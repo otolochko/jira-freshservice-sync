@@ -1,0 +1,82 @@
+// Shapes of the API responses the dashboard reads. Types the server shares live in src/types/index.ts (no
+// imports, safe for browser code); import them with `import type` only.
+export type {
+  DailyStatsDay, DashboardStats, FreshResolveField, HealthReport, InboxDetails, InboxGroup, InboxIntent, InboxJob, InboxLink, InboxPollingItem,
+  InboxRuleItem, InboxSummary, InboxSystemItem, IntegrationRule, IntegrationSummary, InvalidIntegration, LinkedSweepConfig, LinkPendingItem, LinkRow, LinkState, MigrationItemDiagnostic,
+  MigrationTask, PendingWork, PollingState, QueueHourlyStats, QueueJob, RulePreviewResult, SyncLog, SyncLogRun, SyncLogStatus, TriggerFiltersConfig,
+  TriggerFiltersListOrScope,
+} from '../types/index.js';
+
+/** One toast of the notification stack. */
+export interface Toast {
+  id: string;
+  text: string;
+  type: string;
+}
+
+/** Body of POST /api/integrations/:id/links. */
+export interface LinkRequest {
+  jiraKey: string;
+  freshTicketId: number;
+  initialDirection: string;
+  pairingArtifacts: boolean;
+  allowSubtaskMirroring?: boolean;
+}
+
+/** Response of POST /api/integrations/:id/links (a 409 with `subtasks` asks to confirm sub-task mirroring). */
+export interface LinkResponse {
+  link?: { id: string; jiraIssueKey: string; freshTicketId: number };
+  jobId?: string;
+  warnings?: string[];
+  subtasks?: number;
+  tasks?: number;
+  error?: string;
+}
+
+/**
+ * A connection as GET /api/connections returns it: no secrets, plus the rules that use it. One whose stored configuration
+ * cannot be read has no `config`, `unreadable: true` and the fixed reason as `error`.
+ */
+export interface PublicConnection {
+  id: string;
+  name: string;
+  type: 'jira' | 'fresh';
+  createdAt: string;
+  updatedAt: string;
+  usedBy: Array<{ id: string; name: string }>;
+  unreadable?: true;
+  error?: string;
+  config?: {
+    baseUrl?: string;
+    email?: string;
+    serviceAccountId?: string;
+    cloudId?: string;
+    platform?: string;
+    domain?: string;
+    serviceAgentId?: string | number;
+  };
+}
+
+/** An alert destination as GET /api/notifications returns it (the webhook URL only masked). */
+export interface NotificationRecord {
+  id: string;
+  name: string;
+  enabled: boolean;
+  channel: string;
+  webhookConfigured: boolean;
+  webhookUrlMasked?: string;
+  notifyOnFailure: boolean;
+  notifyOnPermanentFailOnly: boolean;
+}
+
+/** Response of GET and POST /api/settings/backup. */
+export interface BackupStatus {
+  config: { enabled: boolean; intervalHours: number; keep: number };
+  supported: boolean;
+  downloadAllowed: boolean;
+  directory: string;
+  running: boolean;
+  lastError: string | null;
+  backups: Array<{ name: string; size: number; createdAt: string }>;
+  [key: string]: unknown;
+}

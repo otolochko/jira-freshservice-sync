@@ -1,0 +1,262 @@
+import crypto from 'node:crypto';
+import type { AppDatabase, SameSiteHolder } from '../../db/database.js';
+import type { JiraClient } from '../jira/jiraClient.js';
+import type { FreshClient } from '../freshservice/freshClient.js';
+import type { FreshTicket, IntegrationRule, JiraIssue, SyncEvent, SyncLink } from '../../types/index.js';
+import { adfToText, stripCreationMarkersAdf, stripCreationMarkersHtml } from '../jira/adfHelper.js';
+import { warnSwallowed } from './handlerContext.js';
+import { InlineImageService } from './inlineImageService.js';
+import { isWithinSchedule, ScheduleDeferredError } from './scheduleHelper.js';
+import { classifyFreshField } from './fieldMapping.js';
+import { recordFreshWrite, recordJiraWrite } from './linkSnapshots.js';
+import { classifySyncError } from '../queue/errorClassifier.js';
+
+/** Steps that are identical in the Jira → Freshworks and Freshworks → Jira event handlers. */
+
+/** Reports the outcome to a caller that asked for diagnostics (manual sync, migration). */
+export function reportDiagnostic(event: SyncEvent, status: 'SKIPPED' | 'SYNCED' | 'FAILED', reason: string): void {
+  if (typeof event.onDiagnostic === 'function') event.onDiagnostic({ status, reason });
+}
+
+/** Who holds a record through another connection to the same site, and what to do about it (Project Pitfalls §18). */
+export function describeSameSiteHolder(provider: 'JIRA' | 'FRESH', recordId: string, h: SameSiteHolder): string {
+  const record = provider === 'JIRA' ? `Jira issue ${recordId}` : `Freshworks ticket #${recordId}`;
+  const owner = `integration '${h.integrationName ?? h.integrationId}' (${h.integrationId}) through connection '${h.connectionName}' (${h.connectionId}), ${h.siteUnknown ? 'whose configuration cannot be read, so it counts as' : 'which points at'} the same ${provider === 'JIRA' ? 'Jira site' : 'Freshworks account'}`;
+  // Nothing can be moved, linked or resolved through a connection that cannot be read: it has to be readable first.
+  const next = (step: string) => h.siteUnknown
+    ? `; make connection '${h.connectionName}' readable again first (start the service with the SETTINGS_ENCRYPTION_KEY it was saved with, replace its configuration on the Connections tab, or restore the database from a backup)`
+    : `; ${step}`;
+  if (h.linkId) return `${record} is already linked to ${provider === 'JIRA' ? `Freshworks ticket #${h.freshTicketId}` : `Jira issue ${h.jiraIssueKey}`} by ${owner}${next('to move the pair, unlink it there and link it manually in this integration')}`;
+  // An intent of the opposite direction created this record (findSameSiteHolder); its source is the counterpart.
+  if (h.intent && h.intent.direction !== (provider === 'JIRA' ? 'JIRA_TO_FRESH' : 'FRESH_TO_JIRA')) {
+    return `${record} was created from ${provider === 'JIRA' ? `Freshworks ticket #${h.intent.sourceId}` : `Jira issue ${h.intent.sourceId}`} by ${owner} and never linked (intent ${h.intent.marker})${next('link that pair manually')}`;
+  }
+  if (h.intent?.result) return `${record} already has a counterpart (${provider === 'JIRA' ? `Freshworks ticket #${h.intent.result}` : `Jira issue ${h.intent.result}`}) created by ${owner} that was never linked (intent ${h.intent.marker})${next('link that pair manually')}`;
+  return `${record} has a creation of unknown outcome (intent ${h.intent!.marker}) by ${owner}${next('resolve or reject that intent first')}`;
+}
+
+/**
+ * Why no counterpart may be created for a record another connection to the same site links or is creating; null when
+ * none does, or when this rule's own creation of the record (an intent of this integration) awaits recovery
+ * (createWithRecovery never POSTs then).
+ * Duck-typed like findExistingLinkByJiraId, so handler test stubs without the lookup are unaffected.
+ */
+export function sameSiteSkipReason(db: AppDatabase, integrationId: string, provider: 'JIRA' | 'FRESH', connectionId: string, recordId: string, jiraIssueId?: string): string | null {
+  if (typeof (db as any).findSameSiteHolder !== 'function') return null;
+  const holder = db.findSameSiteHolder(provider, connectionId, recordId, jiraIssueId);
+  if (!holder) return null;
+  const own = db.getCreationIntent(provider === 'JIRA' ? 'JIRA_TO_FRESH' : 'FRESH_TO_JIRA', recordId, connectionId);
+  // Only this rule's intent: another rule's intent on the same connection makes createWithRecovery throw, not recover.
+  if (own && !own.rejected && own.integrationId === integrationId) return null;
+  return `Not creating a duplicate: ${describeSameSiteHolder(provider, recordId, holder)}`;
+}
+
+/** Skips such a record: one SKIPPED log for every trigger source (POLLING included), the reason to diagnostics callers, no remote write. */
+export function skipSameSiteRecord(db: AppDatabase, event: SyncEvent, integrationId: string, provider: 'JIRA' | 'FRESH',
+  connectionId: string, recordId: string, jiraIssueId?: string): boolean {
+  const reason = sameSiteSkipReason(db, integrationId, provider, connectionId, recordId, jiraIssueId);
+  if (!reason) return false;
+  db.addLog({ id: crypto.randomUUID(), integrationId, ...(provider === 'JIRA' ? { jiraKey: recordId } : { freshId: Number(recordId) }),
+    triggerSource: event.triggerSource || 'POLLING', action: provider === 'JIRA' ? 'UPDATE_TICKET' : 'UPDATE_ISSUE',
+    status: 'SKIPPED', message: `SKIPPED: ${reason}` });
+  reportDiagnostic(event, 'SKIPPED', reason);
+  return true;
+}
+
+/** Defers automatic work outside the rule's operating schedule; manual sync and migration bypass it. */
+export function assertWithinSchedule(integration: IntegrationRule, triggerSource: unknown): void {
+  if (triggerSource !== 'MANUAL' && triggerSource !== 'MIGRATION') {
+    const sched = isWithinSchedule(integration);
+    if (!sched.allowed && sched.nextAvailable) {
+      throw new ScheduleDeferredError(sched.reason || 'Outside schedule', sched.nextAvailable);
+    }
+  }
+}
+
+/**
+ * Posts the pairing comment in Jira and the pairing note in Freshworks; both are recorded so they are never echoed back.
+ * A failure is logged and does not stop the other one; the returned warnings describe the failures.
+ */
+export async function postPairingArtifacts(db: AppDatabase, jiraClient: JiraClient, freshClient: FreshClient, jiraBaseUrl: string,
+  integrationId: string, linkId: string, jiraKey: string, freshTicketId: number): Promise<string[]> {
+  const warnings: string[] = [];
+  const jiraUrl = `${jiraBaseUrl}/browse/${jiraKey}`;
+  const freshUrl = freshClient.getTicketUrl(freshTicketId);
+
+  const jiraPairingComment = InlineImageService.createPairingComment('FRESH', `#${freshTicketId}`, freshUrl, integrationId, linkId);
+  try {
+    const createdJiraComment = await jiraClient.addComment(jiraKey, jiraPairingComment, true);
+    if (createdJiraComment?.id) {
+      const contentHash = crypto.createHash('md5').update(jiraPairingComment).digest('hex');
+      db.recordSyncedComment(linkId, createdJiraComment.id, null, contentHash);
+    }
+  } catch (err: any) {
+    console.warn(`[SyncEngine] Failed to post pairing comment to Jira ${jiraKey}:`, err.message);
+    warnings.push(`Posting the pairing comment to Jira ${jiraKey} failed: ${classifySyncError(err).sanitizedMessage}`);
+  }
+
+  const freshPairingNote = InlineImageService.createPairingComment('JIRA', jiraKey, jiraUrl, integrationId, linkId);
+  try {
+    const createdFreshNote = await freshClient.addNote(freshTicketId, freshPairingNote.replace(/\n/g, '<br/>'), true);
+    if (createdFreshNote?.id) {
+      const contentHash = crypto.createHash('md5').update(freshPairingNote).digest('hex');
+      db.recordSyncedComment(linkId, null, createdFreshNote.id, contentHash);
+    }
+  } catch (err: any) {
+    console.warn(`[SyncEngine] Failed to post pairing note to Freshworks #${freshTicketId}:`, err.message);
+    warnings.push(`Posting the pairing note to Freshworks #${freshTicketId} failed: ${classifySyncError(err).sanitizedMessage}`);
+  }
+  return warnings;
+}
+
+/** Which linking steps to run for a pair; each also needs its setting on the rule. */
+export interface LinkArtifactOptions {
+  integration: IntegrationRule;
+  linkId: string;
+  jiraKey: string;
+  freshTicketId: number;
+  jiraBaseUrl: string;
+  /** Freshworks status shown in the summary of the Jira remote link. */
+  remoteLinkStatus: unknown;
+  /** Write the Freshworks ticket id into `jiraCustomFieldForTicketId`. */
+  ticketIdToJira?: boolean;
+  /** Write the Jira key into `freshCustomFieldForIssueKey`. */
+  issueKeyToFresh?: boolean;
+  /** Write the Jira issue URL into `issueLinking.freshCustomFieldForJiraLink`. */
+  jiraLinkToFresh?: boolean;
+  /** Post the pairing comment and note, unless the rule disables them. */
+  pairing?: boolean;
+  /**
+   * Manual link: the saved link whose baselines already hold both records. A written field that a field mapping
+   * reads is advanced in that baseline and the link is saved, so the next poll does not take the write for an edit;
+   * a write to an unmapped field leaves the checksums alone. The create branches omit it.
+   */
+  baselineLink?: SyncLink;
+  /** The records as read before linking; a field that already holds the value is not written again. */
+  current?: { issue?: JiraIssue; ticket?: FreshTicket };
+}
+
+const jiraFieldIsMapped = (integration: IntegrationRule, field: string): boolean =>
+  integration.fieldMappings.some(m => m.jiraField?.replace(/^fields\./, '').split('.')[0] === field);
+
+const freshFieldIsMapped = (integration: IntegrationRule, field: string): boolean => {
+  const key = classifyFreshField(field).key;
+  return integration.fieldMappings.some(m => {
+    if (!m.freshField) return false;
+    const mapped = classifyFreshField(m.freshField);
+    return mapped.kind === 'custom' && mapped.key.split('.')[0] === key;
+  });
+};
+
+/**
+ * The linking steps after a pair becomes durable, shared by both create branches and manual linking: the ID fields
+ * (always overwritten, so a re-linked record does not keep a stale counterpart id), the Jira remote link (idempotent
+ * by its global id), the Jira link field in Freshworks and the pairing comment/note. Every step is best effort: a
+ * failure is logged, returned as a warning and never undoes the link.
+ */
+export async function writeLinkArtifacts(db: AppDatabase, jiraClient: JiraClient, freshClient: FreshClient,
+  options: LinkArtifactOptions): Promise<{ warnings: string[] }> {
+  const { integration, linkId, jiraKey, freshTicketId, baselineLink, current } = options;
+  const warnings: string[] = [];
+  const failed = (action: string, target: string, error: unknown) => {
+    warnSwallowed(action, target, error);
+    warnings.push(`${action} failed for ${target}: ${classifySyncError(error).sanitizedMessage}`);
+  };
+  let baselineChanged = false;
+  const writeFreshField = async (field: string, value: string, action: string) => {
+    if (current?.ticket && current.ticket.custom_fields?.[classifyFreshField(field).key] === value) return;
+    const payload = { customFields: { [field]: value } };
+    try {
+      const returned = await freshClient.updateTicket(freshTicketId, payload);
+      if (baselineLink && freshFieldIsMapped(integration, field)) {
+        recordFreshWrite(baselineLink, integration, payload, returned);
+        baselineChanged = true;
+      }
+    } catch (error) { failed(action, `#${freshTicketId}`, error); }
+  };
+
+  const ticketIdField = integration.jiraCustomFieldForTicketId;
+  if (options.ticketIdToJira && ticketIdField && !(current?.issue && current.issue.fields?.[ticketIdField] === String(freshTicketId))) {
+    const fields = { [ticketIdField]: String(freshTicketId) };
+    try {
+      await jiraClient.updateIssue(jiraKey, fields);
+      if (baselineLink && jiraFieldIsMapped(integration, ticketIdField)) {
+        recordJiraWrite(baselineLink, integration, fields);
+        baselineChanged = true;
+      }
+    } catch (error) { failed('Writing Freshworks ticket id to Jira custom field', jiraKey, error); }
+  }
+
+  if (options.issueKeyToFresh && integration.freshCustomFieldForIssueKey) {
+    await writeFreshField(integration.freshCustomFieldForIssueKey, jiraKey, 'Writing Jira key to Freshworks custom field');
+  }
+
+  if (integration.issueLinking?.syncRemoteLinks) {
+    try {
+      await jiraClient.createRemoteLink(jiraKey, freshClient.getTicketUrl(freshTicketId), `Freshworks Ticket #${freshTicketId}`, `Status: ${options.remoteLinkStatus}`);
+    } catch (err: any) {
+      console.warn(`[SyncEngine] Failed to create remote link on Jira ${jiraKey}:`, err.message);
+      warnings.push(`Creating the remote link on Jira ${jiraKey} failed: ${classifySyncError(err).sanitizedMessage}`);
+    }
+  }
+
+  const jiraLinkField = integration.issueLinking?.freshCustomFieldForJiraLink;
+  if (options.jiraLinkToFresh && jiraLinkField) {
+    await writeFreshField(jiraLinkField, `${options.jiraBaseUrl}/browse/${jiraKey}`, 'Writing Jira link to Freshworks custom field');
+  }
+
+  if (baselineChanged && baselineLink) db.saveSyncLink(baselineLink);
+
+  if (options.pairing && integration.pairingCommentEnabled !== false) {
+    warnings.push(...await postPairingArtifacts(db, jiraClient, freshClient, options.jiraBaseUrl, integration.id, linkId, jiraKey, freshTicketId));
+  }
+  return { warnings };
+}
+
+/**
+ * Removes the creation marker from the target description once the link is durable. Never fails the
+ * sync: on error the `pendingMarkerCleanup` flag stays and the next run of either handler retries.
+ * Snapshots and checksums are deliberately not touched: description normalization ignores markers,
+ * so this write is neutral for change detection, LAST_WINS and the next poll of the target.
+ */
+export async function cleanupCreationMarker(db: AppDatabase, linkOrJiraKey: SyncLink | { jiraConnectionId: string; jiraKey: string }, jiraClient: JiraClient, freshClient: FreshClient): Promise<void> {
+  const byKey = 'jiraKey' in linkOrJiraKey ? linkOrJiraKey : null;
+  let link: SyncLink | null = byKey ? null : linkOrJiraKey as SyncLink;
+  let pending = link?.metadata?.pendingMarkerCleanup;
+  try {
+    // A key means the link was just created: read it back, since the caller holds no copy.
+    if (byKey) {
+      link = db.getSyncLinkByJiraKey(byKey.jiraConnectionId, byKey.jiraKey);
+      pending = link?.metadata?.pendingMarkerCleanup;
+    }
+    if (!link || !pending) return;
+    if (pending.target === 'FRESH') {
+      const ticket = await freshClient.getTicket(link.freshTicketId);
+      const description = ticket.description;
+      if (typeof description === 'string' && description.includes(pending.marker)) {
+        await freshClient.updateTicket(link.freshTicketId, { description: stripCreationMarkersHtml(description) });
+      }
+    } else {
+      const issue = await jiraClient.getIssue(link.jiraIssueKey);
+      const description = issue.fields?.description;
+      if (description && adfToText(description).includes(pending.marker)) {
+        await jiraClient.updateIssue(link.jiraIssueKey, { description: stripCreationMarkersAdf(description) });
+      }
+    }
+    clearPendingMarkerCleanup(db, link);
+  } catch (error: any) {
+    warnSwallowed('Removing the creation marker', link ? `${link.jiraIssueKey}/#${link.freshTicketId}` : String(byKey?.jiraKey), error);
+    // A definitive rejection will not change on retry; give up instead of repeating it on every run.
+    if (link && [400, 404, 422].includes(error?.response?.status)) {
+      try { clearPendingMarkerCleanup(db, link); } catch (saveError) { warnSwallowed('Clearing the creation marker cleanup', link.jiraIssueKey, saveError); }
+    }
+  }
+}
+
+function clearPendingMarkerCleanup(db: AppDatabase, link: SyncLink): void {
+  // Re-read so metadata written meanwhile (for example by the create branch) is not overwritten.
+  const latest = db.getSyncLinkByJiraKey(link.jiraConnectionId ?? '', link.jiraIssueKey) ?? link;
+  latest.metadata = { ...latest.metadata, pendingMarkerCleanup: undefined };
+  db.saveSyncLink(latest);
+  link.metadata = { ...link.metadata, pendingMarkerCleanup: undefined };
+}

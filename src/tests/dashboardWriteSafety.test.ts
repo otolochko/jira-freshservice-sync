@@ -1,0 +1,356 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import vm from 'node:vm';
+import { loadSyncApp } from './helpers/dashboardHarness.js';
+
+// Pins every request that changes something on the server, the confirmations in front of them and the
+// background requests of init(), so moving the dashboard code into modules cannot change what the dashboard
+// writes. Several of these requests queue Jira or Freshworks writes (manual push, link, resync, migration,
+// manual sync, retry, rule save and import).
+
+type Request = { method: string; url: string; body?: unknown };
+
+function dashboard(options: { answer?: boolean; savedTab?: string | null; pending?: boolean } = {}) {
+  const confirms: string[] = [];
+  const requests: Request[] = [];
+  const intervals: Array<{ fn: () => void; ms: number }> = [];
+  const watched: string[] = [];
+  const release: Array<() => void> = [];
+  const hold = { requests: options.pending ?? false };
+  const context = vm.createContext({
+    localStorage: { getItem: (key: string) => (key === 'syncHub.activeTab' ? options.savedTab ?? null : null), setItem: () => {} },
+    document: { hidden: false, documentElement: { classList: { contains: () => false } }, getElementById: () => null },
+    window: {
+      location: { origin: 'http://127.0.0.1:3000', assign: () => {}, replace: () => {} },
+      addEventListener: () => {},
+      scrollTo: () => {},
+    },
+    Headers,
+    URL,
+    console: { ...console, error: () => {}, warn: () => {} },
+    setInterval: (fn: () => void, ms: number) => { intervals.push({ fn, ms }); return intervals.length; },
+    clearInterval: () => {},
+    setTimeout: () => 0,
+    clearTimeout: () => {},
+  });
+  const app = loadSyncApp(context);
+  context.apiRequest = async (url: string, init: { method?: string; body?: string } = {}) => {
+    let body: unknown = init.body;
+    if (typeof body === 'string') { try { body = JSON.parse(body); } catch { /* keep the raw text */ } }
+    requests.push({ method: init.method || 'GET', url, ...(body === undefined ? {} : { body }) });
+    if (hold.requests) await new Promise<void>(resolve => release.push(resolve));
+    const data = { success: true, jobId: 'job-1', job: { status: 'COMPLETED' }, runs: [], count: 0 };
+    return { ok: true, status: 200, json: async () => data, text: async () => '{}', headers: { get: () => null } };
+  };
+  app.notify = () => {};
+  // The one confirmation seam: every dashboard question goes through askConfirm (the <dialog> in the browser).
+  app.askConfirm = async (request: { message: string }) => { confirms.push(request.message); return options.answer ?? true; };
+  app.$refs = {};
+  app.$nextTick = (fn: () => void) => fn();
+  app.$watch = (name: string) => { watched.push(name); };
+  app.linkPushDelay = async () => {};
+  const mutations = () => requests.filter(r => r.method !== 'GET');
+  return { app, context, confirms, requests, mutations, intervals, watched, release, hold };
+}
+
+/** Replaces the fetch* loaders, so a scenario records only its own requests. */
+function quiet(app: any) {
+  for (const name of Object.keys(app)) {
+    if (/^fetch[A-Z]/.test(name) && typeof app[name] === 'function') app[name] = async () => true;
+  }
+  return app;
+}
+
+const flush = async () => { for (let i = 0; i < 20; i++) await new Promise(resolve => setImmediate(resolve)); };
+
+const rule = { id: 'i1', name: 'Rule', jiraProjectKey: 'SD', enabled: true, jiraConnectionId: 'j', freshConnectionId: 'f', direction: 'BIDIRECTIONAL', conflictResolution: 'LAST_WINS' };
+const link = { id: 'l 1', integrationId: 'i1', jiraIssueKey: 'SD-1', freshTicketId: 105, state: 'ACTIVE', pending: [], missingRemote: null };
+const wizardRule = () => ({
+  name: 'Rule', jiraProjectKey: 'SD', jiraIssueType: 'Task', enabled: false, jiraConnectionId: '', freshConnectionId: '',
+  statusMappings: [], priorityMappings: [], fieldMappings: [], triggerFilters: {}, freshResolveFields: [],
+});
+
+const scenarios: Record<string, (app: any) => Promise<unknown> | unknown> = {
+  logout: app => app.logout(),
+  'pushLink jira': app => { app.integrations = [rule]; return app.pushLink({ ...link }, 'jira'); },
+  'pushLink fresh': app => { app.integrations = [rule]; return app.pushLink({ ...link }, 'fresh'); },
+  submitLinkForm: app => {
+    app.integrations = [rule];
+    Object.assign(app.linkForm, { integrationId: 'i1', jiraKey: ' sd-1 ', freshTicketId: '#105', initialDirection: 'NONE', pairingArtifacts: true });
+    return app.submitLinkForm();
+  },
+  unlinkLink: app => app.unlinkLink({ ...link }),
+  'unlinkLink without suppression': app => { app.unlinkSuppress = { 'l 1': false }; return app.unlinkLink({ ...link }); },
+  'retryFailedJobs all': app => app.retryFailedJobs(),
+  'retryFailedJobs one': app => app.retryFailedJobs('job 1'),
+  'dismissFailedJobs all': app => { app.stats.queueFailedCount = 2; return app.dismissFailedJobs(); },
+  'dismissFailedJobs one': app => app.dismissFailedJobs('job 1'),
+  saveRetentionSettings: app => { app.retentionForm.logsDays = '45'; return app.saveRetentionSettings(); },
+  'setMaintenancePaused pause': app => app.setMaintenancePaused(true),
+  'setMaintenancePaused resume': app => app.setMaintenancePaused(false),
+  saveBackupSettings: app => { Object.assign(app.backupForm, { enabled: 1, intervalHours: '12', keep: '5' }); return app.saveBackupSettings(); },
+  createBackup: app => app.createBackup(),
+  'saveConnection new': app => {
+    app.openConnectionModal('fresh');
+    Object.assign(app.connectionForm, { name: ' Fresh ', domain: ' acme.freshservice.com ', serviceAgentId: '', apiKey: ' KEY ' });
+    return app.saveConnection();
+  },
+  // A connection whose stored configuration cannot be read is replaced whole: the secret is always sent (JFSHD-142).
+  'saveConnection replace unreadable': app => {
+    const row = { id: 'c 1', name: 'Jira', type: 'jira', usedBy: [], unreadable: true, error: 'Jira connection "Jira" (c 1) cannot be read' };
+    app.connections = [row];
+    app.openConnectionModal('jira', row);
+    Object.assign(app.connectionForm, { name: ' Jira ', baseUrl: ' https://acme.atlassian.net ', email: ' bot@acme.test ', apiToken: ' TOKEN ' });
+    return app.saveConnection();
+  },
+  testConnectionById: app => app.testConnectionById({ id: 'c 1', name: 'C' }),
+  deleteConnection: app => app.deleteConnection({ id: 'c 1', name: 'C' }),
+  'saveNotificationSettings new': app => {
+    Object.assign(app.notificationForm, { name: 'Ops', enabled: true, channel: 'SLACK', webhookUrl: 'https://hooks.example/x', notifyOnFailure: true, notifyOnPermanentFailOnly: false });
+    return app.saveNotificationSettings();
+  },
+  'saveNotificationSettings edit': app => {
+    app.notificationEditingId = 'n 1';
+    Object.assign(app.notificationForm, { name: 'Ops', enabled: false, channel: 'TEAMS', webhookUrl: '', notifyOnFailure: true, notifyOnPermanentFailOnly: true });
+    return app.saveNotificationSettings();
+  },
+  deleteNotification: app => app.deleteNotification({ id: 'n 1', name: 'Ops' }),
+  testNotification: app => app.testNotification({ id: 'n 1', name: 'Ops', webhookConfigured: true }),
+  discardNotifications: app => { app.notificationsUnreadable = 'Alert destinations cannot be read'; return app.discardNotifications(); },
+  autoMapWizard: app => {
+    app.mergeAutoMap = () => ({ added: { fields: 0, statuses: 0, priorities: 0 }, skipped: [] });
+    app.wizardForm = { jiraConnectionId: 'j', freshConnectionId: 'f', jiraProjectKey: 'SD', jiraIssueType: 'Task', direction: 'BIDIRECTIONAL' };
+    return app.autoMapWizard();
+  },
+  saveWizardIntegration: app => { app.wizardForm = wizardRule(); return app.saveWizardIntegration(); },
+  'saveWizardIntegration duplicate': app => {
+    app.openWizardDuplicate({ ...rule, jiraIssueType: 'Task', createdAt: '2026-01-01T00:00:00.000Z', updatedAt: '2026-01-02T00:00:00.000Z' });
+    return app.saveWizardIntegration();
+  },
+  toggleIntegration: app => app.toggleIntegration({ ...rule, enabled: false }),
+  deleteIntegration: app => app.deleteIntegration('i1'),
+  runPreview: app => { app.previewIntegration = rule; app.previewSource = 'jira'; app.previewInput = ' SD-1 '; return app.runPreview(); },
+  resyncIntegration: app => app.resyncIntegration('i1'),
+  pollIntegrationNow: app => app.pollIntegrationNow({ ...rule }),
+  runMigrationDryRun: app => { Object.assign(app.migrationForm, { integrationId: 'i1', query: 'project = SD' }); return app.runMigrationDryRun(); },
+  startMigration: app => { Object.assign(app.migrationForm, { integrationId: 'i1', query: 'project = SD' }); return app.startMigration(); },
+  deleteMigrationTask: app => app.deleteMigrationTask('t1'),
+  clearMigrationHistory: app => app.clearMigrationHistory(),
+  cancelMigration: app => app.cancelMigration('t1'),
+  'triggerManualSync ticket': app => { app.manualSyncKey = ' 105 '; app.manualSyncIntegrationId = 'i1'; return app.triggerManualSync(); },
+  'triggerManualSync issue': app => { app.manualSyncKey = 'SD-1'; app.manualSyncIntegrationId = ''; return app.triggerManualSync(); },
+  'importExternalConfig hub': app => {
+    app.importRawJson = JSON.stringify({ format: 'jira-fresh-sync-hub/integrations', integrations: [{ name: 'R' }] });
+    return app.importExternalConfig();
+  },
+  'importExternalConfig external': app => { app.importRawJson = JSON.stringify({ types: [] }); return app.importExternalConfig(); },
+  'resolveInboxIntent jira': app => {
+    app.setInboxResolveTarget('syncintent1', ' #105 ');
+    return app.resolveInboxIntent({ integrationId: 'i1', direction: 'JIRA_TO_FRESH', sourceId: 'SD-1', marker: 'syncintent1' });
+  },
+  'resolveInboxIntent fresh': app => {
+    app.setInboxResolveTarget('syncintent2', ' sd-1 ');
+    return app.resolveInboxIntent({ integrationId: 'i1', direction: 'FRESH_TO_JIRA', sourceId: '105', marker: 'syncintent2' });
+  },
+  retireLink: app => app.retireLink({ ...link, state: 'MISSING_REMOTE' }),
+};
+
+const EXPECTED: Record<string, { confirms: number; requests: Array<[string, string, unknown?]> }> = {
+  logout: { confirms: 0, requests: [['POST', '/api/logout']] },
+  'pushLink jira': { confirms: 1, requests: [['POST', '/api/sync/manual', { jiraKey: 'SD-1', integrationId: 'i1' }]] },
+  'pushLink fresh': { confirms: 1, requests: [['POST', '/api/sync/manual', { freshTicketId: 105, integrationId: 'i1' }]] },
+  submitLinkForm: { confirms: 0, requests: [['POST', '/api/integrations/i1/links', { jiraKey: 'SD-1', freshTicketId: 105, initialDirection: 'NONE', pairingArtifacts: true }]] },
+  unlinkLink: { confirms: 1, requests: [['POST', '/api/integrations/i1/links/l%201/unlink', { jiraKey: 'SD-1', freshTicketId: 105, suppressRediscovery: true }]] },
+  'unlinkLink without suppression': { confirms: 1, requests: [['POST', '/api/integrations/i1/links/l%201/unlink', { jiraKey: 'SD-1', freshTicketId: 105, suppressRediscovery: false }]] },
+  'retryFailedJobs all': { confirms: 0, requests: [['POST', '/api/queue/retry-all']] },
+  'retryFailedJobs one': { confirms: 0, requests: [['POST', '/api/queue/job%201/retry']] },
+  'dismissFailedJobs all': { confirms: 1, requests: [['DELETE', '/api/queue/failed']] },
+  'dismissFailedJobs one': { confirms: 0, requests: [['DELETE', '/api/queue/job%201']] },
+  saveRetentionSettings: { confirms: 0, requests: [['POST', '/api/settings/retention', { logsDays: 45 }]] },
+  'setMaintenancePaused pause': { confirms: 0, requests: [['POST', '/api/settings/maintenance', { paused: true }]] },
+  'setMaintenancePaused resume': { confirms: 0, requests: [['POST', '/api/settings/maintenance', { paused: false }]] },
+  saveBackupSettings: { confirms: 0, requests: [['POST', '/api/settings/backup', { enabled: true, intervalHours: 12, keep: 5 }]] },
+  createBackup: { confirms: 0, requests: [['POST', '/api/backups', {}]] },
+  'saveConnection new': { confirms: 0, requests: [['POST', '/api/connections', { type: 'fresh', name: 'Fresh', config: { platform: 'freshservice', domain: 'acme.freshservice.com', serviceAgentId: '', apiKey: 'KEY' } }]] },
+  'saveConnection replace unreadable': { confirms: 0, requests: [['PUT', '/api/connections/c%201', { name: 'Jira', config: { baseUrl: 'https://acme.atlassian.net', email: 'bot@acme.test', serviceAccountId: '', apiGateway: false, apiToken: 'TOKEN' } }]] },
+  testConnectionById: { confirms: 0, requests: [['POST', '/api/connections/c%201/test']] },
+  deleteConnection: { confirms: 1, requests: [['DELETE', '/api/connections/c%201']] },
+  'saveNotificationSettings new': { confirms: 0, requests: [['POST', '/api/notifications', { name: 'Ops', enabled: true, channel: 'SLACK', webhookUrl: 'https://hooks.example/x', notifyOnFailure: true, notifyOnPermanentFailOnly: false }]] },
+  'saveNotificationSettings edit': { confirms: 0, requests: [['PUT', '/api/notifications/n%201', { name: 'Ops', enabled: false, channel: 'TEAMS', webhookUrl: '', notifyOnFailure: true, notifyOnPermanentFailOnly: true }]] },
+  deleteNotification: { confirms: 1, requests: [['DELETE', '/api/notifications/n%201']] },
+  testNotification: { confirms: 0, requests: [['POST', '/api/notifications/n%201/test']] },
+  discardNotifications: { confirms: 1, requests: [['POST', '/api/notifications/discard']] },
+  autoMapWizard: { confirms: 0, requests: [['POST', '/api/integrations/auto-map', { jiraConnectionId: 'j', freshConnectionId: 'f', jiraProjectKey: 'SD', jiraIssueType: 'Task', direction: 'BIDIRECTIONAL' }]] },
+  saveWizardIntegration: { confirms: 0, requests: [['POST', '/api/integrations', { name: 'Rule', jiraProjectKey: 'SD', jiraIssueType: 'Task', enabled: false, jiraConnectionId: null, freshConnectionId: null, statusMappings: [], priorityMappings: [], fieldMappings: [], triggerFilters: { jiraFilters: { all: [], newItems: [], synced: [] }, freshFilters: { all: [], newItems: [], synced: [] } }, freshResolveFields: [] }]] },
+  // A copy is a new rule: no id (an id would overwrite the original), no timestamps, "(copy)" and disabled.
+  'saveWizardIntegration duplicate': { confirms: 0, requests: [['POST', '/api/integrations', {
+    name: 'Rule (copy)', jiraProjectKey: 'SD', jiraIssueType: 'Task', enabled: false, jiraConnectionId: 'j', freshConnectionId: 'f',
+    direction: 'BIDIRECTIONAL', conflictResolution: 'LAST_WINS', technicalSignaturesEnabled: true, jiraUnflaggedCommentVisibility: 'INTERNAL',
+    freshResolveFields: [], freshBypassMandatoryOnResolve: false, workingOnWeekends: true, pollingIntervalSeconds: 120, resyncChecks: false,
+    linkedSweep: { activeEnabled: true, activeIntervalMinutes: 15, closedEnabled: true, closedIntervalMinutes: 1440 },
+    statusMappings: [], priorityMappings: [], userSync: { autoMapByEmail: true, userMappings: [] }, issueLinking: { syncRemoteLinks: true },
+    subtaskSync: { enabled: false, jiraSubtaskTypeName: 'Sub-task' }, fieldMappings: [],
+    triggerFilters: { jiraFilters: { all: [], newItems: [], synced: [] }, freshFilters: { all: [], newItems: [], synced: [] } },
+  }]] },
+  toggleIntegration: { confirms: 0, requests: [['POST', '/api/integrations', { id: 'i1', name: 'Rule', jiraProjectKey: 'SD', enabled: true, jiraConnectionId: 'j', freshConnectionId: 'f', direction: 'BIDIRECTIONAL', conflictResolution: 'LAST_WINS' }]] },
+  deleteIntegration: { confirms: 1, requests: [['DELETE', '/api/integrations/i1']] },
+  runPreview: { confirms: 0, requests: [['POST', '/api/integrations/i1/preview', { jiraKey: 'SD-1' }]] },
+  resyncIntegration: { confirms: 1, requests: [['POST', '/api/integrations/i1/resync']] },
+  pollIntegrationNow: { confirms: 1, requests: [['POST', '/api/integrations/i1/poll']] },
+  runMigrationDryRun: { confirms: 0, requests: [['POST', '/api/migration/dry-run', { integrationId: 'i1', direction: 'JIRA_TO_FRESH', query: 'project = SD' }]] },
+  startMigration: { confirms: 0, requests: [['POST', '/api/migration/start', { integrationId: 'i1', direction: 'JIRA_TO_FRESH', query: 'project = SD' }]] },
+  deleteMigrationTask: { confirms: 1, requests: [['DELETE', '/api/migration/tasks/t1']] },
+  clearMigrationHistory: { confirms: 1, requests: [['POST', '/api/migration/clear']] },
+  cancelMigration: { confirms: 0, requests: [['POST', '/api/migration/cancel/t1']] },
+  'triggerManualSync ticket': { confirms: 0, requests: [['POST', '/api/sync/manual', { freshTicketId: 105, integrationId: 'i1' }]] },
+  'triggerManualSync issue': { confirms: 0, requests: [['POST', '/api/sync/manual', { jiraKey: 'SD-1' }]] },
+  'importExternalConfig hub': { confirms: 0, requests: [['POST', '/api/integrations/import', { format: 'jira-fresh-sync-hub/integrations', integrations: [{ name: 'R' }] }]] },
+  'importExternalConfig external': { confirms: 0, requests: [['POST', '/api/integrations/import/external', { types: [] }]] },
+  'resolveInboxIntent jira': { confirms: 0, requests: [['POST', '/api/integrations/i1/creation-intents/resolve', { direction: 'JIRA_TO_FRESH', sourceId: 'SD-1', freshTicketId: 105 }]] },
+  'resolveInboxIntent fresh': { confirms: 0, requests: [['POST', '/api/integrations/i1/creation-intents/resolve', { direction: 'FRESH_TO_JIRA', sourceId: '105', jiraKey: 'SD-1' }]] },
+  retireLink: { confirms: 1, requests: [['DELETE', '/api/integrations/i1/links/l%201']] },
+};
+
+test('every request that changes something on the server keeps its method, path and body', async () => {
+  assert.deepEqual(Object.keys(scenarios).sort(), Object.keys(EXPECTED).sort());
+  for (const [name, run] of Object.entries(scenarios)) {
+    const d = dashboard();
+    quiet(d.app);
+    await run(d.app);
+    await flush();
+    const requests = d.mutations().map(r => (r.body === undefined ? [r.method, r.url] : [r.method, r.url, r.body]));
+    assert.deepEqual(requests, EXPECTED[name].requests, name);
+    assert.equal(d.confirms.length, EXPECTED[name].confirms, `${name}: confirmations asked`);
+  }
+});
+
+test('declining a confirmation sends no change and leaves local state alone', async () => {
+  const declined: Record<string, (app: any) => Promise<unknown> | unknown> = {
+    'pushLink jira': scenarios['pushLink jira'],
+    unlinkLink: scenarios.unlinkLink,
+    retireLink: scenarios.retireLink,
+    'dismissFailedJobs all': scenarios['dismissFailedJobs all'],
+    deleteConnection: scenarios.deleteConnection,
+    deleteNotification: scenarios.deleteNotification,
+    discardNotifications: scenarios.discardNotifications,
+    deleteIntegration: scenarios.deleteIntegration,
+    resyncIntegration: scenarios.resyncIntegration,
+    pollIntegrationNow: scenarios.pollIntegrationNow,
+    deleteMigrationTask: scenarios.deleteMigrationTask,
+    clearMigrationHistory: scenarios.clearMigrationHistory,
+  };
+  for (const [name, run] of Object.entries(declined)) {
+    const d = dashboard({ answer: false });
+    quiet(d.app);
+    await run(d.app);
+    await flush();
+    assert.equal(d.confirms.length, 1, `${name}: asked once`);
+    assert.deepEqual(d.mutations(), [], `${name}: nothing sent`);
+  }
+
+  // The site change of a saved connection is confirmed after the server answered the first PUT with 409.
+  const site = dashboard({ answer: false });
+  quiet(site.app);
+  site.app.openConnectionModal('jira');
+  Object.assign(site.app.connectionForm, { id: 'c1', name: 'Jira', baseUrl: 'https://acme.atlassian.net', email: 'a@b.c' });
+  site.context.apiRequest = async (url: string, init: { method: string; body: string }) => {
+    site.requests.push({ method: init.method, url, body: JSON.parse(init.body) });
+    return { ok: false, status: 409, json: async () => ({ error: 'The site changes', requiresConfirmation: true }) };
+  };
+  await site.app.saveConnection();
+  assert.equal(site.confirms.length, 1);
+  assert.deepEqual(site.mutations().map(r => [r.method, r.url]), [['PUT', '/api/connections/c1']]);
+  assert.equal('confirmSiteChange' in (site.requests[0].body as object), false);
+
+  // So is the replacement of a connection that cannot be read, when it has synchronized records (JFSHD-142).
+  const replace = dashboard({ answer: false });
+  quiet(replace.app);
+  replace.context.apiRequest = async (url: string, init: { method: string; body: string }) => {
+    replace.requests.push({ method: init.method, url, body: JSON.parse(init.body) });
+    return { ok: false, status: 409, json: async () => ({ error: 'The configuration cannot be compared', requiresConfirmation: true }) };
+  };
+  await scenarios['saveConnection replace unreadable'](replace.app);
+  assert.equal(replace.confirms.length, 1);
+  assert.deepEqual(replace.mutations().map(r => [r.method, r.url]), [['PUT', '/api/connections/c%201']]);
+  assert.equal('confirmSiteChange' in (replace.requests[0].body as object), false);
+
+  // Three confirmations guard local edits only.
+  const template = dashboard({ answer: false });
+  template.app.wizardForm = { ...wizardRule(), statusMappings: [{ jiraStatus: 'Done', freshStatus: '4' }] };
+  template.app.wizardTemplateSnapshot = 'an older form';
+  const before = JSON.stringify(template.app.wizardForm);
+  await template.app.applyRuleTemplate({ id: 't1', rule: { direction: 'JIRA_TO_FRESH', statusMappings: [] } });
+  assert.equal(template.confirms.length, 1);
+  assert.equal(JSON.stringify(template.app.wizardForm), before);
+  assert.equal(template.app.appliedTemplateId, '');
+
+  const mappings = dashboard({ answer: false });
+  mappings.app.wizardForm = { ...wizardRule(), fieldMappings: [{ jiraField: 'summary', freshField: 'subject' }] };
+  await mappings.app.clearFieldMappings();
+  assert.equal(mappings.confirms.length, 1);
+  assert.equal(mappings.app.wizardForm.fieldMappings.length, 1);
+
+  const discard = dashboard({ answer: false });
+  quiet(discard.app);
+  discard.app.openWizardEdit({ ...rule, jiraIssueType: 'Task' });
+  discard.app.wizardForm.name = 'Renamed';
+  await discard.app.requestCloseWizard(() => { discard.app.tab = 'connections'; });
+  assert.equal(discard.confirms.length, 1);
+  assert.equal(discard.app.wizardOpen, true);
+  assert.equal(discard.app.wizardForm.name, 'Renamed');
+  assert.equal(discard.app.tab, 'dashboard');
+  assert.deepEqual(discard.mutations(), []);
+});
+
+const WATCHED = ['connectionModalOpen', 'fieldSettingsModalOpen', 'importModalOpen', 'migrationDetailsModalOpen', 'previewModalOpen',
+  'sidebarCollapsed', 'tab', 'wizardOpen'];
+
+test('init() only reads, starts one 4-second poll (plus the Queue page refresh on that tab) and registers each watcher once, for every saved tab', async () => {
+  for (const tab of ['dashboard', 'inbox', 'links', 'queue', 'integrations', 'connections', 'migration', 'alerts', 'settings', 'logs']) {
+    const d = dashboard({ savedTab: tab });
+    await d.app.init();
+    await flush();
+    assert.equal(d.app.tab, tab);
+    assert.ok(d.requests.length > 0, `${tab}: init loads data`);
+    assert.deepEqual(d.mutations(), [], `${tab}: init sends only GET requests`);
+    // The Queue page refreshes its own list every 10 s while it is shown.
+    assert.deepEqual(d.intervals.map(i => i.ms), tab === 'queue' ? [10000, 4000] : [4000], `${tab}: one polling interval (and the Queue page refresh)`);
+    assert.deepEqual([...d.watched].sort(), WATCHED, `${tab}: each watcher once`);
+
+    const loaded = d.requests.length;
+    for (let tick = 0; tick < 4; tick++) d.intervals[0].fn();
+    await flush();
+    assert.ok(d.requests.length > loaded, `${tab}: the poll loads data`);
+    assert.deepEqual(d.mutations(), [], `${tab}: the poll sends only GET requests`);
+  }
+});
+
+test('a second click while a request runs sends nothing more', async () => {
+  const guarded: Record<string, (app: any) => Promise<unknown> | unknown> = {
+    logout: scenarios.logout,
+    'pushLink jira': scenarios['pushLink jira'],
+    submitLinkForm: scenarios.submitLinkForm,
+    unlinkLink: scenarios.unlinkLink,
+    retireLink: scenarios.retireLink,
+    'resolveInboxIntent jira': scenarios['resolveInboxIntent jira'],
+    'retryFailedJobs all': scenarios['retryFailedJobs all'],
+    'dismissFailedJobs one': scenarios['dismissFailedJobs one'],
+    'saveNotificationSettings new': scenarios['saveNotificationSettings new'],
+    discardNotifications: scenarios.discardNotifications,
+    autoMapWizard: scenarios.autoMapWizard,
+    'setMaintenancePaused pause': scenarios['setMaintenancePaused pause'],
+    pollIntegrationNow: scenarios.pollIntegrationNow,
+  };
+  for (const [name, run] of Object.entries(guarded)) {
+    const d = dashboard({ pending: true });
+    quiet(d.app);
+    const first = run(d.app);
+    await flush();
+    const second = run(d.app);
+    await flush();
+    assert.equal(d.mutations().length, 1, `${name}: one request while the first runs`);
+    d.hold.requests = false;
+    while (d.release.length) d.release.shift()!();
+    await Promise.all([first, second]);
+  }
+});

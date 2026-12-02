@@ -1,0 +1,782 @@
+export type SyncDirection = 'BIDIRECTIONAL' | 'JIRA_TO_FRESH' | 'FRESH_TO_JIRA';
+
+export type FreshPlatform = 'freshservice' | 'freshdesk';
+
+export type ConflictResolution = 'LAST_WINS' | 'JIRA_WINS' | 'FRESH_WINS';
+
+export type NotificationChannel = 'SLACK' | 'TEAMS' | 'DISCORD' | 'GENERIC_WEBHOOK';
+
+export interface NotificationConfig {
+  enabled: boolean;
+  channel: NotificationChannel;
+  webhookUrl: string;
+  notifyOnFailure: boolean;
+  notifyOnPermanentFailOnly: boolean; // only notify when queue attempts exhausted
+}
+
+/** A saved failure-alert destination. Webhook URLs must be redacted in API responses. */
+export interface AlertNotification extends NotificationConfig {
+  id: string;
+  name: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface JiraConfig {
+  baseUrl: string;
+  email: string;
+  apiToken: string;
+  serviceAccountId?: string; // accountId of the bot user to avoid echo loops
+  /**
+   * Set only by the server (from the site's `/_edge/tenant_info`) for scoped API tokens, which service accounts
+   * must use: REST calls then go through https://api.atlassian.com/ex/jira/{cloudId}. `baseUrl` stays the site URL.
+   */
+  cloudId?: string;
+}
+
+export interface FreshConfig {
+  platform: FreshPlatform;
+  domain: string; // e.g. "mycompany.freshservice.com"
+  apiKey: string;
+  serviceAgentId?: number; // ID of the bot agent in Freshworks to avoid echo loops
+}
+
+/** A named Jira site. `config` holds the credentials and is never returned by the API. */
+export interface JiraConnection {
+  id: string;
+  name: string;
+  type: 'jira';
+  config: JiraConfig;
+  createdAt: string;
+  updatedAt: string;
+}
+
+/** A named Freshservice or Freshdesk account. `config` holds the credentials and is never returned by the API. */
+export interface FreshConnection {
+  id: string;
+  name: string;
+  type: 'fresh';
+  config: FreshConfig;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export type Connection = JiraConnection | FreshConnection;
+
+export interface ValueMapping {
+  from: string;
+  to: string;
+}
+
+export interface StatusMappingItem {
+  jiraStatus: string;
+  freshStatus: number | string;
+  direction?: SyncDirection;
+  isCreationDefault?: boolean; // Set as default status only when creating
+}
+
+export interface PriorityMappingItem {
+  jiraPriority: string;
+  freshPriority: number | string;
+  direction?: SyncDirection;
+}
+
+export interface UserMappingItem {
+  jiraAccountId: string;
+  jiraEmail?: string;
+  jiraDisplayName?: string;
+  freshUserId: number;
+  freshEmail?: string;
+  freshName?: string;
+}
+
+export interface UserSyncConfig {
+  autoMapByEmail: boolean;
+  userMappings: UserMappingItem[];
+  fallbackJiraAccountId?: string;
+  fallbackFreshUserId?: number;
+}
+
+export interface IssueLinkingConfig {
+  syncRemoteLinks: boolean; // Create clickable remote link in Jira with Freshworks icon & URL
+  jiraCustomFieldForFreshLink?: string; // e.g. customfield_10050
+  freshCustomFieldForJiraLink?: string; // e.g. jira_issue_link
+}
+
+export interface SubtaskSyncConfig {
+  enabled: boolean;
+  jiraSubtaskTypeName?: string; // e.g. "Sub-task"
+  direction?: SyncDirection;
+}
+
+/** A Freshworks field and the fixed text written to it when a ticket is resolved or closed. */
+export interface FreshResolveField {
+  /** Freshworks field name, classified like a field-mapping target (`resolution_notes`, `custom_fields.x`). */
+  field: string;
+  /** Fixed text; `{{jiraKey}}` is replaced with the linked Jira issue key. */
+  value: string;
+}
+
+export interface FieldMapping {
+  id?: string;
+  jiraField: string;
+  freshField: string;
+  direction: SyncDirection;
+  valueMapping?: ValueMapping[]; // e.g. custom choices
+  defaultValueOnCreate?: string; // Applied ONLY on creation, not overwriting on updates!
+  syncOnCreate?: boolean; // default true
+  syncOnUpdate?: boolean; // default true
+  emptyFallback?: string;
+}
+
+export type TriggerFilterOperator =
+  'CONTAINS' | 'NOT_CONTAINS' | 'EQUALS' | 'NOT_EQUALS' | 'STARTS_WITH' | 'IN' | 'IS_EMPTY' | 'IS_NOT_EMPTY';
+
+export interface TriggerFilterCondition {
+  field: string;
+  operator: TriggerFilterOperator;
+  value: string;
+}
+
+/** A nested group: ALL = every child matches, ANY = at least one does. */
+export interface TriggerFilterGroup {
+  match: 'ALL' | 'ANY';
+  conditions: TriggerFilterNode[];
+}
+
+export type TriggerFilterNode = TriggerFilterCondition | TriggerFilterGroup;
+
+export interface TriggerFilterScope {
+  all?: TriggerFilterNode[];
+  newItems?: TriggerFilterNode[];
+  synced?: TriggerFilterNode[];
+}
+
+export type TriggerFiltersListOrScope = TriggerFilterNode[] | TriggerFilterScope;
+
+export interface TriggerFiltersConfig {
+  jiraFilters?: TriggerFiltersListOrScope;
+  freshFilters?: TriggerFiltersListOrScope;
+}
+
+export interface IntegrationRule {
+  id: string;
+  name: string;
+  enabled: boolean;
+  jiraProjectKey: string;
+  jiraIssueType: string;
+  freshTicketType?: string; // e.g. Incident, Service Request
+  freshDepartmentId?: number;
+  freshGroupId?: number;
+  /** Jira and Freshworks connections this rule syncs between; null or absent means unassigned (the rule is skipped). */
+  jiraConnectionId?: string | null;
+  freshConnectionId?: string | null;
+  direction: SyncDirection;
+  conflictResolution: ConflictResolution;
+
+  // Granular mappings
+  statusMappings: StatusMappingItem[];
+  priorityMappings: PriorityMappingItem[];
+  userSync: UserSyncConfig;
+  fieldMappings: FieldMapping[];
+  issueLinking: IssueLinkingConfig;
+  subtaskSync: SubtaskSyncConfig;
+
+  // Options
+  syncComments: boolean;
+  syncAttachments: boolean;
+  syncOnlyPublicAttachments?: boolean;
+  syncInternalNotes: boolean; // Jira internal comment <-> Freshservice private note
+  syncInlineImages: boolean;
+  pairingCommentEnabled?: boolean;
+  technicalSignaturesEnabled?: boolean;
+  /** Visibility of Jira comments without an sd.public.comment property (restricted comments are always internal). Default INTERNAL. */
+  jiraUnflaggedCommentVisibility?: 'INTERNAL' | 'PUBLIC';
+
+  jiraCustomFieldForTicketId?: string; // e.g. customfield_10185
+  freshCustomFieldForIssueKey?: string; // e.g. thirdparty_ticket_id
+
+  // Jira -> Freshworks updates that move a ticket to Resolved (4) or Closed (5)
+  freshResolveFields?: FreshResolveField[]; // Sent with that status; never overwrites a value already in the ticket
+  freshBypassMandatoryOnResolve?: boolean; // Freshservice only: send bypass_mandatory=true (admin API key)
+
+  // Filtering
+  filterJiraJql?: string; // JQL query
+  triggerFilters?: TriggerFiltersConfig;
+
+  // Grouping & Scheduling
+  workingOnWeekends?: boolean; // if false, runs are postponed outside Monday-Friday
+  workingHoursFrom?: string; // UTC "HH:mm" (e.g. "08:00")
+  workingHoursTo?: string; // UTC "HH:mm" (e.g. "18:00")
+  resyncChecks?: boolean; // Sweep active linked pairs on every polling cycle, whatever linkedSweep.activeIntervalMinutes says
+  pollingIntervalSeconds?: number; // Automatic discovery interval; default 120 seconds
+  linkedSweep?: LinkedSweepConfig; // Linked-record sweep per group; default active every 15 minutes, closed daily
+
+  createdAt: string;
+  updatedAt: string;
+}
+
+/**
+ * How often polling queues the existing links of an integration. A pair is closed when the Freshworks
+ * ticket is Resolved or Closed and the Jira issue is in a Done status; every other pair is active.
+ */
+export interface LinkedSweepConfig {
+  activeEnabled: boolean;
+  activeIntervalMinutes: number;
+  closedEnabled: boolean;
+  closedIntervalMinutes: number;
+}
+
+export interface EntityFieldSnapshot {
+  summary?: string;
+  description?: string;
+  status?: string | number;
+  /** Jira only: key of the status category (`new`, `indeterminate`, `done`) last read with `status`; unset when not read. */
+  statusCategory?: string;
+  priority?: string | number;
+  /** Jira account ID or Freshworks responder ID; Freshworks reports an unassigned ticket as null. */
+  assignee?: string | number | null;
+  customFields?: Record<string, any>;
+  updatedAt?: string;
+}
+
+export interface SyncLink {
+  id: string;
+  integrationId: string;
+  /** Set when read from the database ('' for links from before connections existed); ignored on save, which uses the integration's. */
+  jiraConnectionId?: string;
+  freshConnectionId?: string;
+  jiraIssueId: string;
+  jiraIssueKey: string;
+  freshTicketId: number;
+  jiraChecksum?: string;
+  freshChecksum?: string;
+  lastSyncedAt: string;
+  metadata?: SyncLinkMetadata;
+}
+
+/**
+ * One Freshworks description image transferred to Jira: the `omittedImageKey` of its tag, the filename of its Jira copy
+ * and that copy's Jira attachment id (absent when unknown, and in entries recorded before JFSHD-105 stored it).
+ */
+export type TransferredDescriptionImage = [key: string, filename: string, jiraAttachmentId?: string];
+
+/** Bookkeeping stored with a sync link: field baselines, mapping baselines and unfinished creation steps. */
+export interface SyncLinkMetadata {
+  jiraSnapshot?: EntityFieldSnapshot;
+  freshSnapshot?: EntityFieldSnapshot;
+  /** Checksums of the mapping configuration last applied per target field, by direction. */
+  jiraMappingSignatures?: Record<string, string>;
+  freshMappingSignatures?: Record<string, string>;
+  /** Direction of a remote creation whose outcome is still unconfirmed; the opposite handler waits for it. */
+  pendingCreationRecovery?: 'JIRA_TO_FRESH' | 'FRESH_TO_JIRA';
+  /** A recovered Jira issue has no reliable pre-create baseline and needs a manually selected source. */
+  creationRecoveryNeedsReview?: true;
+  /** The Jira issue exists but its initial status transition has not run yet. */
+  pendingPostCreate?: boolean;
+  /** The Jira issue was created without its inline images; the hash is the description it was created with. */
+  pendingJiraDescription?: { expectedHash: string };
+  /** Keys (`omittedImageKey`) of the Freshworks description images left out of the Jira description as `[Image omitted]`, in order. */
+  omittedDescriptionImages?: string[];
+  /**
+   * The Freshworks description images transferred to Jira by the last description write, so a Jira -> Freshworks
+   * comparison can tie an image without provider metadata to its Jira copy.
+   */
+  transferredDescriptionImages?: TransferredDescriptionImage[];
+  /** Jira target fields rejected by the last update, retried on the next one. */
+  pendingJiraFields?: string[];
+  /** The creation marker is still in the description of this target and is removed on the next run. */
+  pendingMarkerCleanup?: { target: 'JIRA' | 'FRESH'; marker: string };
+  /** A provider answered 404 for this pair; periodic sweeps skip it until a job completes while both records can be read again. */
+  missingRemote?: { since: string; error: string };
+}
+
+/** One unfinished step recorded in link metadata; carries no markers or hashes. */
+export type PendingWork =
+  | { kind: 'NEEDS_REVIEW' }
+  | { kind: 'CREATION_RECOVERY'; direction: 'JIRA_TO_FRESH' | 'FRESH_TO_JIRA' }
+  | { kind: 'POST_CREATE' }
+  | { kind: 'JIRA_DESCRIPTION' }
+  | { kind: 'MARKER_CLEANUP'; target: 'JIRA' | 'FRESH' }
+  | { kind: 'JIRA_FIELDS'; fields: string[] };
+
+export type LinkState = 'NEEDS_REVIEW' | 'MISSING_REMOTE' | 'RECOVERY_PENDING' | 'CLOSED' | 'ACTIVE';
+
+/** A pending item of a link: unfinished work from its metadata, or a reserved delivery. */
+export type LinkPendingItem = PendingWork | { kind: 'SIDE_EFFECT'; effect: string; since: string };
+
+/** One row of GET /api/links (the Synced issues tab) and of the Inbox links group: a whitelist, never link metadata. */
+export interface LinkRow {
+  id: string;
+  integrationId: string;
+  integrationName: string | null;
+  jiraIssueKey: string;
+  freshTicketId: number;
+  lastSyncedAt: string;
+  jiraUrl: string | null;
+  freshUrl: string | null;
+  state: LinkState;
+  pending: LinkPendingItem[];
+  missingRemote: { since: string; error: string } | null;
+}
+
+// Provider payloads are open-ended. Only the fields the engine reads are typed;
+// everything else stays reachable through the index signature as `unknown`.
+
+export interface JiraUser {
+  accountId?: string;
+  emailAddress?: string;
+  displayName?: string;
+  [key: string]: unknown;
+}
+
+export interface JiraAttachment {
+  id: string;
+  filename: string;
+  size: number;
+  mimeType?: string;
+  content?: string;
+  [key: string]: unknown;
+}
+
+export interface JiraIssueFields {
+  summary?: string;
+  /** ADF document from REST v3; a plain string or null in some payloads. */
+  description?: unknown;
+  status?: { name?: string; [key: string]: unknown } | null;
+  priority?: { name?: string; [key: string]: unknown } | null;
+  assignee?: JiraUser | null;
+  project?: { key?: string; [key: string]: unknown };
+  issuetype?: { name?: string; subtask?: boolean; [key: string]: unknown };
+  parent?: { key?: string; [key: string]: unknown };
+  attachment?: JiraAttachment[];
+  subtasks?: JiraIssue[];
+  updated?: string;
+  [field: string]: unknown;
+}
+
+/** A Jira issue as returned by the REST API, or a bare `{ key }` reference the handler expands itself. */
+export interface JiraIssue {
+  id?: string;
+  key: string;
+  fields?: JiraIssueFields;
+  [key: string]: unknown;
+}
+
+export interface FreshAttachment {
+  id: number;
+  name?: string;
+  file_name?: string;
+  size?: number;
+  content_type?: string;
+  attachment_url?: string;
+  url?: string;
+  [key: string]: unknown;
+}
+
+/** A Freshworks ticket as returned by the REST API, or a bare `{ id }` reference the handler expands itself. */
+export interface FreshTicket {
+  id: number;
+  subject?: string;
+  description?: string | null;
+  description_text?: string | null;
+  status?: number;
+  priority?: number;
+  responder_id?: number | null;
+  type?: string | null;
+  department_id?: number | null;
+  group_id?: number | null;
+  created_at?: string;
+  updated_at?: string;
+  attachments?: FreshAttachment[];
+  tags?: string[];
+  custom_fields?: Record<string, unknown>;
+  [field: string]: unknown;
+}
+
+/** Outcome reported to a caller that asked for per-item diagnostics (manual sync, migration). */
+export interface SyncDiagnostic {
+  status: 'SKIPPED' | 'SYNCED' | 'FAILED';
+  reason: string;
+}
+
+interface SyncEventBase {
+  /** Defaults to POLLING where a log entry needs a source. */
+  triggerSource?: SyncLog['triggerSource'];
+  /** The integration the event belongs to; it determines the Jira and Freshworks connections. */
+  integrationId: string;
+  /** Groups the log entries of this event; a retry of the same work passes the same id. Generated when absent. */
+  runId?: string;
+  /** Rewrites mapped fields even when the source checksum is unchanged (resync checks). */
+  forceFieldSync?: boolean;
+  /** Explicitly selects this record as the source for a creation recovery that needs review. */
+  resumeCreationRecovery?: true;
+  /** Bind a queued recovery to the link the operator reviewed. */
+  resumeCreationRecoveryLinkId?: string;
+  onDiagnostic?: (diagnostic: SyncDiagnostic) => void;
+}
+
+/** Argument of `handleJiraEvent`. */
+export interface JiraSyncEvent extends SyncEventBase {
+  issue?: JiraIssue;
+}
+
+/** Argument of `handleFreshEvent`. */
+export interface FreshSyncEvent extends SyncEventBase {
+  ticket?: FreshTicket;
+}
+
+export type SyncEvent = JiraSyncEvent | FreshSyncEvent;
+
+export interface SyncedTask {
+  id: string;
+  syncLinkId: string;
+  jiraSubtaskKey: string;
+  freshTaskId: number;
+  freshTicketId: number;
+  status: string;
+  lastSyncedAt: string;
+  /** Per-side baselines distinguish source edits from creation defaults and sync echoes. */
+  metadata?: {
+    origin?: 'JIRA' | 'FRESH';
+    jiraSnapshot?: { title: string; status?: string };
+    freshSnapshot?: { title?: string; status: string };
+  };
+}
+
+export type SyncLogStatus = 'SUCCESS' | 'FAILED' | 'SKIPPED' | 'PENDING';
+
+export interface SyncLog {
+  id: string;
+  integrationId?: string;
+  jiraKey?: string;
+  freshId?: number;
+  triggerSource: 'POLLING' | 'MANUAL' | 'MIGRATION' | 'RESYNC_CHECKS';
+  action: 'CREATE_ISSUE' | 'CREATE_TICKET' | 'UPDATE_ISSUE' | 'UPDATE_TICKET' | 'SYNC_COMMENTS' | 'SYNC_ATTACHMENTS' | 'SYNC_SUBTASK' | 'RECONCILE' | 'LINK' | 'UNLINK';
+  status: SyncLogStatus;
+  message: string;
+  payload?: any;
+  error?: string;
+  createdAt: string;
+  /** The run this entry belongs to; an entry written outside a run is a run of its own. */
+  runId: string;
+  /** Execution number within the run, starting at 1; a queue retry is the next attempt. */
+  attempt: number;
+  direction?: 'JIRA_TO_FRESH' | 'FRESH_TO_JIRA';
+}
+
+/** The processing of one record (a queue job, a manual sync, a migration item) with its log entries. */
+export interface SyncLogRun {
+  runId: string;
+  /** Status of the latest attempt: FAILED if any entry failed, else SUCCESS if any succeeded, else SKIPPED. */
+  status: SyncLogStatus;
+  attempts: number;
+  startedAt: string;
+  endedAt: string;
+  triggerSource: SyncLog['triggerSource'];
+  /** The action on the record itself when the run has one, else its first entry's action. */
+  action: SyncLog['action'];
+  direction?: SyncLog['direction'];
+  integrationId?: string;
+  jiraKey?: string;
+  freshId?: number;
+  /** Message and error of the entry that best describes the outcome. */
+  message: string;
+  error?: string;
+  /** In the order they were written. */
+  entries: SyncLog[];
+}
+
+export interface QueueJob {
+  id: string;
+  type: 'POLL_SYNC' | 'MANUAL_SYNC' | 'RESYNC_LINK';
+  payload: any;
+  status: 'PENDING' | 'PROCESSING' | 'COMPLETED' | 'FAILED';
+  attempts: number;
+  maxAttempts: number;
+  lastError?: string;
+  scheduledAt?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+/**
+ * Payload of a RESYNC_LINK job. Without `direction` the engine picks the direction from the rule's policy;
+ * with one (a manual link's initial sync) it syncs that way only, or not at all when the rule forbids it.
+ */
+export interface ResyncLinkJobPayload {
+  integrationId: string;
+  linkId: string;
+  jiraKey: string;
+  freshTicketId: number;
+  direction?: 'JIRA_TO_FRESH' | 'FRESH_TO_JIRA';
+}
+
+/**
+ * A record an operator unlinked and asked not to be re-created by its rule. Scoped to one integration;
+ * a Jira record is also matched by its issue id, so a moved issue (new key) stays ignored.
+ */
+export interface IgnoredRecord {
+  id: string;
+  integrationId: string;
+  provider: 'JIRA' | 'FRESH';
+  connectionId: string;
+  /** Jira issue key or Freshworks ticket id (as text). */
+  recordId: string;
+  jiraIssueId?: string;
+  /** The record it was paired with: a Freshworks ticket id or a Jira key. */
+  counterpart?: string;
+  reason?: string;
+  createdAt: string;
+}
+
+export interface MigrationItemDiagnostic {
+  itemKey: string;
+  status: 'SYNCED' | 'SKIPPED' | 'FAILED';
+  reason: string;
+  timestamp: string;
+}
+
+export interface MigrationTask {
+  id: string;
+  integrationId: string;
+  direction: 'JIRA_TO_FRESH' | 'FRESH_TO_JIRA';
+  query?: string;
+  totalItems: number;
+  processedItems: number;
+  successItems: number;
+  failedItems: number;
+  status: 'QUEUED' | 'RUNNING' | 'COMPLETED' | 'FAILED' | 'CANCELLED';
+  errors?: string[];
+  diagnostics?: MigrationItemDiagnostic[];
+  createdAt: string;
+  updatedAt: string;
+}
+
+/** Per-rule counts beside GET /api/integrations: its linked pairs and the PENDING and FAILED queue jobs deleting the rule removes. */
+export interface IntegrationSummary {
+  links: number;
+  pendingJobs: number;
+  failedJobs: number;
+}
+
+/** An integration row whose stored configuration cannot be parsed. */
+export interface InvalidIntegration {
+  id: string;
+  name: string;
+  enabled: boolean;
+}
+
+/** Durable per-integration, per-direction discovery checkpoint. */
+export interface PollingState {
+  integrationId: string;
+  direction: 'JIRA_TO_FRESH' | 'FRESH_TO_JIRA';
+  cursor: string;
+  lastCompletedAt?: string;
+  /** Last sweep of active linked pairs. */
+  lastReconciledAt?: string;
+  /** Last sweep of closed linked pairs. */
+  lastClosedReconciledAt?: string;
+  nextRunAt: string;
+  lastError?: string;
+}
+
+/** One UTC calendar day of sync_logs aggregates, as returned by GET /api/stats/daily. */
+export interface DailyStatsDay {
+  /** UTC date, YYYY-MM-DD. */
+  date: string;
+  runs: number;
+  failedRuns: number;
+  syncedItems: number;
+  syncs: number;
+  failedSyncs: number;
+  jiraToFresh: number;
+  freshToJira: number;
+}
+
+/** One UTC hour of finished queue jobs, as returned by GET /api/stats/queue-hourly. */
+export interface QueueHourlyStats {
+  /** Start of the UTC hour, YYYY-MM-DDTHH:00:00Z. */
+  hour: string;
+  completed: number;
+  failed: number;
+}
+
+/** One field of a rule preview: the value a sync would write and, for linked records, the value the target has now. */
+export interface RulePreviewField {
+  field: string;
+  current?: unknown;
+  proposed: unknown;
+  changes: boolean;
+}
+
+/** Result of POST /api/integrations/:id/preview: what a rule would do to one record, computed without any write. */
+export interface RulePreviewResult {
+  integrationId: string;
+  direction: 'JIRA_TO_FRESH' | 'FRESH_TO_JIRA';
+  source: { system: 'jira' | 'fresh'; id: string; title: string };
+  action: 'CREATE' | 'UPDATE' | 'SKIP';
+  reasons: string[];
+  target?: { id: string };
+  fields: RulePreviewField[];
+  errors: string[];
+  notPreviewed: string[];
+}
+
+/** One detected problem; `area` tells the dashboard where the operator can act on it. */
+export interface HealthProblem {
+  area: 'database' | 'queue' | 'polling' | 'backups' | 'rules' | 'alerts';
+  message: string;
+}
+
+/** A connection whose site is held back by a provider rate limit (an HTTP 429 or a used-up Freshworks window). */
+export interface RateLimitedConnection {
+  connectionId: string;
+  name: string;
+  provider: Connection['type'];
+  pausedUntil: string;
+}
+
+/**
+ * The global maintenance pause (setting `maintenance_paused`, GET/POST /api/settings/maintenance). While `paused`, polling,
+ * the queue worker and historical migrations hold; `since` is when the current pause began, `resumedAt` when the last one ended
+ * (health measures staleness after a resume from then). ISO 8601 UTC, null when unknown.
+ */
+export interface MaintenanceState {
+  paused: boolean;
+  since: string | null;
+  resumedAt: string | null;
+}
+
+/** Response of GET /api/health/details (also the source of the dashboard health widget). */
+export interface HealthReport {
+  status: 'ok' | 'degraded' | 'error';
+  checkedAt: string;
+  uptimeSeconds: number;
+  problems: HealthProblem[];
+  database: { ok: boolean; sizeBytes: number | null; walBytes: number | null };
+  queue: { pending: number; processing: number; failed: number; oldestDueAgeSeconds: number | null };
+  /** Connections held back by a provider rate limit, same-site siblings included; [] when none. */
+  rateLimits: RateLimitedConnection[];
+  polling: Array<{ integrationId: string; name: string; direction: string; lastCompletedAt: string | null; lastError: string | null; nextRunAt: string | null; stale: boolean }>;
+  backups: { supported: boolean; enabled: boolean; lastBackupAt: string | null; lastError: string | null; overdue: boolean };
+  /** The maintenance pause; while paused, polling staleness and waiting queue jobs are not reported as problems. */
+  maintenance: MaintenanceState;
+  /** Inbox item counts; set only by GET /api/health/details, null when they could not be computed. */
+  inbox?: InboxSummary | null;
+}
+
+/** Groups of the Inbox (GET /api/inbox), in display order. */
+export type InboxGroup = 'system' | 'rules' | 'polling' | 'intents' | 'links' | 'jobs';
+
+/** Item counts of the Inbox. `total` is their sum (the sidebar badge); a group in `unavailable` could not be evaluated and counts 0. */
+export interface InboxSummary {
+  total: number;
+  counts: Record<InboxGroup, number>;
+  unavailable: InboxGroup[];
+}
+
+/** A FAILED queue job as the Inbox lists it: entity ids extracted on the server, never the payload. */
+export interface InboxJob {
+  id: string;
+  type: string;
+  attempts: number;
+  maxAttempts: number;
+  /** Redacted. */
+  lastError: string | null;
+  /** SQLite UTC text (`YYYY-MM-DD HH:MM:SS`). */
+  updatedAt: string;
+  integrationId: string | null;
+  /** null when the rule no longer exists or the job names none. */
+  integrationName: string | null;
+  direction: string | null;
+  jiraKey: string | null;
+  freshTicketId: number | null;
+  /** Whether the Inbox offers Retry; `note` says why it does not. */
+  retryable: boolean;
+  note: string | null;
+}
+
+/** A service-wide problem the Inbox lists. */
+export interface InboxSystemItem {
+  kind: 'ENCRYPTION_KEY_MISSING' | 'ALERTS_UNREADABLE' | 'BACKUP_FAILED' | 'BACKUP_OVERDUE' | 'QUEUE_STALE';
+  severity: 'error' | 'warning';
+  message: string;
+}
+
+/**
+ * A rule without a Jira or Freshworks connection that is enabled or has queued jobs waiting for one, or a rule row whose
+ * stored configuration cannot be parsed (`invalid`).
+ */
+export interface InboxRuleItem {
+  integrationId: string;
+  integrationName: string;
+  enabled: boolean;
+  missing: Array<'jira' | 'fresh'>;
+  /** PENDING or PROCESSING jobs of the rule, postponed until it has both connections. */
+  waitingJobs: number;
+  /** Only for a row whose stored configuration cannot be parsed (polling and sync skip it); `missing` is then [] and its waiting jobs are not postponed. */
+  invalid?: true;
+}
+
+/** A polling direction that failed or has not completed for too long while it is expected to run. */
+export interface InboxPollingItem {
+  integrationId: string;
+  integrationName: string;
+  direction: PollingState['direction'];
+  /** The polled connection: Jira for JIRA_TO_FRESH, Freshworks for FRESH_TO_JIRA. */
+  connectionId: string;
+  connectionName: string | null;
+  /** Redacted. */
+  lastError: string | null;
+  lastCompletedAt: string | null;
+  stale: boolean;
+}
+
+/** An unresolved creation intent: a create request was sent and its outcome is unknown. */
+export interface InboxIntent {
+  integrationId: string;
+  integrationName: string | null;
+  ruleEnabled: boolean;
+  ruleDirection: SyncDirection | null;
+  direction: 'JIRA_TO_FRESH' | 'FRESH_TO_JIRA';
+  sourceId: string;
+  sourceUrl: string | null;
+  marker: string;
+  /** ISO 8601, UTC. */
+  createdAt: string;
+  /** Exact number of FAILED jobs of this source; `jobs` holds at most the newest three. */
+  failedJobs: number;
+  jobs: InboxJob[];
+}
+
+/** A pair that needs a decision, with its FAILED jobs. */
+export interface InboxLink extends LinkRow {
+  /** Exact number of FAILED jobs of this pair; `jobs` holds at most the newest three. */
+  failedJobs: number;
+  jobs: InboxJob[];
+}
+
+/** Response of GET /api/inbox. The intents, links and jobs lists hold at most 100 items; `counts` stay exact. */
+export interface InboxDetails extends InboxSummary {
+  checkedAt: string;
+  items: {
+    system: InboxSystemItem[];
+    rules: InboxRuleItem[];
+    polling: InboxPollingItem[];
+    intents: InboxIntent[];
+    links: InboxLink[];
+    jobs: InboxJob[];
+  };
+}
+
+/** Response of GET /api/stats: the dashboard KPI counters. */
+export interface DashboardStats {
+  syncLinksCount: number;
+  syncedTasksCount: number;
+  queuePendingCount: number;
+  queueFailedCount: number;
+  successLogsCount: number;
+  errorLogsCount: number;
+  activeIntegrationsCount: number;
+}

@@ -1,0 +1,1495 @@
+# Project Pitfalls & Invariants
+
+Non-obvious behaviour of this project that has caused (or nearly caused) bugs. It is a living
+document: **read it before planning any non-trivial feature, and add to it whenever a new pitfall
+is found** — by an agent on its own or together with a maintainer. Each entry states the rule, why
+it holds, and how to check a design against it.
+
+## Planning checklist
+
+Before planning a feature that writes to Jira or Freshworks (fields, descriptions, comments,
+attachments, links, statuses), answer each question in the plan:
+
+1. **Echo loop** — after our write, will the next poll in the *opposite* direction see "no change"?
+   Is the baseline recorded from what the provider *stored*, not from what we *sent*? (see §1)
+2. **Duplicates** — if the same content comes back from the other side, is it recognised (by
+   provider id or content hash) instead of uploaded/created again? Is a record linked, or being created,
+   through another connection to the same site treated as linked? (see §2, §18)
+3. **Lossy representations** — does the change round-trip through a placeholder or a format that
+   loses information (e.g. `[Image: X]`)? (see §3)
+4. **Visibility** — can content from a private/internal context end up in a public one? (see §4)
+5. **Idempotency/recovery** — if the process dies between the remote write and the local record,
+   does a retry find the earlier write (markers, `deliverSideEffect`, `createWithRecovery`)? Can a provider
+   rate limit make it consume an attempt, fail a job, or look like a rejection? (see §7, §20)
+
+If any answer is "not sure", the plan must say how it will be verified (test or live check).
+
+## 1. Echo loops: baselines must come from what the provider stored
+
+There is no circuit breaker that stops a ping-pong. Loops are prevented only because every write
+records the written state as the new baseline of the target side (`recordJiraWrite`,
+`recordFreshWrite` in `src/services/sync/linkSnapshots.ts`; snapshots in `link.metadata.jiraSnapshot`
+/ `freshSnapshot`, checksums in `link.jiraChecksum` / `freshChecksum`). The next poll compares the
+current remote state with that baseline via `normalizeDescription` / `fieldsChangedSince`.
+
+- **Pitfall:** providers rewrite content on save. Jira may change ADF media nodes (drop `alt`, add
+  width); Freshworks may rewrite `<img src>` (signed URLs). A baseline built from the *sent* payload
+  then differs from the next read and is treated as a user edit → echoed back → loop.
+- **Rule:** record the baseline from the provider's response or a readback whenever content can be
+  rewritten (descriptions with images especially). Keep it detectable when a real concurrent edit
+  happened (compare structure, ignoring provider-only attributes).
+- **Check:** a test that runs A→B, then polls B→A, then A→B with fake providers that rewrite the
+  content, and asserts no writes and no new attachments on the second round. Live: after a scenario,
+  wait 2–3 poll cycles; `sync_logs` must show only `SKIPPED … No field changes`.
+- **Manual link (JFSHD-108):** a pair linked without a sync gets its baselines from the records as read,
+  built by `buildJiraBaseline` / `buildFreshBaseline` (`linkSnapshots.ts`), the builders both handlers use.
+  Never build a manual baseline any other way: a snapshot that differs from what a handler would build is an
+  edit on the next poll. The linking artifacts (ID fields, Jira link field) advance a baseline only when a field
+  mapping reads the written field; `recordFreshWrite` clears the checksum, so calling it for an unmapped field
+  would turn the next poll into a full update. A directed initial sync goes through the existing forced-sync
+  path and its readback. Check: `src/tests/manualLinkEngine.test.ts` (two poll rounds in both directions and a
+  sweep under every conflict policy write nothing; mapped artifact field; provider that rewrites content).
+
+## 2. Duplicates: content coming back must be recognised
+
+Images/attachments travel both ways. If the receiving side cannot tell that an incoming image is one
+we sent earlier, each round trip uploads a new copy (the worst kind of loop — it grows).
+
+- `synced_attachments.file_hash` stores `inline:sha:<sha256>` keys used by `inlineImageRegistry`
+  (`src/services/sync/attachmentSync.ts`) to map a downloaded image back to an existing Jira attachment.
+- When provider metadata identifies a Freshworks file referenced inline, share its attachment ID
+  and upload reservation with the regular attachment pass. Store the verified Freshworks ID and
+  Jira REST attachment ID on the inline hash row. Recognize older `inline:id:<id>` rows on replay.
+  Regular files with different IDs stay distinct even when their names and bytes match.
+- Hash fallback can bind one unclaimed inline upload to a regular file on the same link, or let anonymous inline media reuse a unique regular upload.
+- Check with a description image that also appears in `ticket.attachments`. Creation, replay, and
+  recovery after the Jira upload must use the same Jira attachment.
+- Known gaps: Jira→Freshworks attachment rows created before the description-image fix, and uploads
+  recovered through `deliverSideEffect` (bytes never downloaded), have no hash — such an image coming
+  back inside a Freshworks description is uploaded to Jira once more.
+- **Manual link:** everything that already exists on a pair linked by an operator must be recorded as seen,
+  not copied. The link transaction seeds one-sided `synced_comments` rows (Jira comment id or Freshworks
+  conversation id, with the hash the sync compares: `jiraCommentHash` / `freshNoteHash`) and one-sided
+  `synced_attachments` rows (Jira, ticket and conversation attachment ids). The comment sync treats a one-sided
+  row as final: no copy, no edit propagation, no log entry per poll. Children that already mirror each other
+  (a re-link after an unlink: the unlink cascades `synced_tasks`) are recognised by their effect markers or the
+  `[KEY] ` task title prefix and seeded as `synced_tasks` pairs; counting them as unmirrored would duplicate each
+  child in both directions. A link that would mirror other existing children needs `allowSubtaskMirroring: true`
+  (otherwise `409`).
+  Known gap: seeded attachment rows have no `file_hash`, so an image in one side's description is not
+  recognised by content and can be transferred once by a later description sync. Check:
+  `src/tests/manualLinkEngine.test.ts` (no writes or uploads after link; a comment added after the link is
+  synced exactly once; editing a seeded note or comment writes nothing).
+
+## 3. `[Image: X]` placeholders are lossy
+
+`adfToHtml` renders an ADF media node as `<p><em>[Image: X]</em></p>` (X = `alt`, else media id), and
+`processFreshHtmlImagesForJira` replaces `<img>` with the same text. Consequences:
+
+- A real Jira image and a literal text placeholder render to **identical HTML**, so equality checks on
+  `adfToHtml` output cannot tell them apart (a broken description can look "unchanged").
+- Text placeholders must be turned back into real images explicitly: `embedFreshInlineImages`
+  (J→F, `<img>` pointing at the Freshworks attachment) and `embedInlineMedia` (F→J, ADF `mediaSingle`
+  with a Jira media UUID). Any new place that writes rich text must do the same, or images degrade to
+  text after one round trip.
+- Jira Cloud ADF media ids are Media Services UUIDs, not REST attachment ids; resolve them through
+  `jiraClient.getAttachmentMediaId`. Never trust ids or URLs from user-supplied HTML.
+- Freshworks wraps images as `<p><img></p>`; replacing the `<img>` with a `<p>…</p>` placeholder nests
+  paragraphs, which `htmlToAdf` turns into empty paragraphs (blank lines in Jira) around the image.
+  `embedInlineMedia` drops empty paragraphs adjacent to the images it embeds; text-only placeholders
+  still carry them.
+- `[Image omitted]` (an image the download policy rejected, §6) is the same kind of lossy text. In descriptions
+  it is turned back into the original Freshworks `<img>` by `restoreOmittedImages` before any Jira → Freshworks
+  write, with `syncInlineImages` on and off (JFSHD-105); a new path that writes a Jira description to Freshworks
+  must call it too.
+- **Our own `[Image: X]` text for an `<img>` Freshworks still holds is not a Jira change (JFSHD-100).**
+  - **Rule:** every Jira → Freshworks description comparison drops the description when
+    `isLossyImageRendering(proposed, target)` (`src/services/jira/adfHelper.ts`) is true: the Freshworks
+    description holds an `<img>` and both sides are equal after `adfToHtml(descriptionToAdf(…))` and
+    `normalizeDescription`. `freshDescriptionToWrite` (`src/services/sync/descriptionImageSync.ts`, called by
+    `jiraToFresh.ts` and `rulePreview.ts`, §10) checks it next to its placeholder comparison (`sameAsFresh`), after
+    `restoreOmittedImages` but before `restoreTransferredImages`, with `syncInlineImages` on and off. A new path that
+    writes a Jira description to Freshworks must call it too. The order matters: a description that mixes
+    `[Image omitted]` and this text only matches once the omitted tags are back, and a tag `restoreTransferredImages`
+    put back renders here as `[Image: <alt or attached>]`, so images without alt or with the same alt would look
+    alike and a Jira reorder or replacement among them would count as no change.
+  - **Why:** `htmlInlines` writes each `<img>` to Jira as an unmarked text node `[Image: <alt or attached>]` (a
+    link around it is lost) whenever the image is not transferred: a recovered creation never transfers it, and a
+    transfer can fail or be suppressed (`LAST_WINS` after a lost creation response). None of the other comparisons
+    matches that text: the placeholder comparison turns target images into `<em>` placeholders, `restoreOmittedImages`
+    handles only `[Image omitted]` (and `restoreTransferredImages` only the italic placeholders of transferred copies),
+    `embedKnownFreshImages` needs a Jira media node. A resume from Jira or a forced resync
+    then wrote the text over the customer's image, recorded it as the Freshworks baseline and logged `SUCCESS`: a
+    silent, permanent loss. (An ordinary manual push writes only fields that changed, so it does not send an
+    unchanged description.)
+  - **What it ignores:** whatever the Freshworks → Jira conversion cannot carry: image identity (`src`,
+    `data-id`), a link or marks around an image, and HTML that ADF cannot hold. Jira-side text, formatting and alt
+    changes and a real Jira media node (rendered as `<em>[Image: …]</em>`) all still differ, and without an `<img>`
+    in Freshworks the predicate is always false, so typed `[Image: …]` text stays an edit.
+  - **Known remainder:** the predicate compares whole descriptions with the *current* Freshworks description, so
+    the images are kept only while both the Jira text and the Freshworks description are unchanged since the
+    creation. Any edit on either side makes a Jira-side write send the Jira text, which then replaces the `<img>`:
+    a genuine Jira edit of a description that still holds such text (the `pendingJiraDescription` repair skipped
+    because Jira changed, or `syncInlineImages` off), and a Freshworks description edit (text, alt text or images)
+    followed by a Jira-side write — a resume from Jira of a pair in review (Freshworks polls do not reach Jira
+    while the pair is in review) or a forced Resync under `JIRA_WINS` (the Freshworks edit never reached Jira).
+    Restoring the tags would need positional matching (§6), which needs its own decision. Not verified live
+    whether Jira Cloud re-splits the stored text nodes in a way `normalizeDescription` does not merge.
+  - **Check:** `src/tests/descriptionPlaceholderEcho.test.ts` (resume from Jira on both platforms, images on and
+    off, alt text, image in a link, no alt, `FRESH_WINS`; lost creation response with a retitle and a later Resync;
+    a mixed `[Image omitted]` description under a forced Resync; preview; no echo in three later polls; guards for
+    genuine edits and descriptions without images; the Jira-edit and Freshworks-edit remainders pinned), the `isLossyImageRendering` tests in `src/tests/adfHelper.test.ts` and the preview test in
+    `src/tests/rulePreview.test.ts`.
+- **A Freshworks description image transferred to Jira equals the media node of its Jira copy (JFSHD-103).**
+  - **Rule:** in the Jira → Freshworks description comparison an `<img>` that was transferred to Jira is labelled
+    with the filename of its Jira copy, ahead of its alt text, with `syncInlineImages` on and off
+    (`transferredImageLabels` in `src/services/sync/descriptionImageSync.ts`, the `transferred` option of
+    `imagesAsPlaceholders`). The tie comes from the registry (the verified Freshworks id recorded for a Jira attachment
+    is the tag's `data-id`, the ticket attachment whose provider URL its `src` carries, exactly or without signature
+    parameters and only when one attachment has it, or the id in an attachment URL) or, for an image without provider
+    metadata, from
+    `link.metadata.transferredDescriptionImages` (`[omittedImageKey, Jira filename, Jira attachment id]`, written next
+    to `omittedDescriptionImages` by the Freshworks → Jira creation, the `pendingJiraDescription` repair and every update
+    that writes the Jira description). Only copies the Jira issue still holds count; a key recorded for two different
+    files the issue still holds ties neither. With images off only tied images become placeholders (`transferredOnly`), so nothing else
+    changes there. A new path that writes Jira descriptions to Freshworks must go through `freshDescriptionToWrite`.
+  - **Why:** the transfer names the Jira copy `inline_image.sync-<hash>.png` (the side-effect marker name, so it
+    cannot be the original alt) and the media node carries that name, while the Freshworks tag keeps its own alt.
+    The two labels never matched, so the first forced Resync from Jira (`RESYNC_LINK`, the explicit resume) wrote the
+    description with no Jira change: with metadata the `<img>` lost its alt and `data-id`; without metadata the image
+    became `[Image: …]` text, the Jira copy was uploaded as a **private note** and embedded, leaving a duplicate that
+    requesters may not see (§2, §4); with images off the text replaced the image for good. The rule preview reported
+    a change even where the sync wrote nothing, because it did not share the comparison.
+  - **Known remainder:** (1) pairs transferred before this fix without provider metadata have no recorded list, so
+    their first forced Resync still writes the placeholder, uploads the private-note copy and embeds it (once; the
+    next Freshworks → Jira description write records the list); with images off the placeholder text replaces the
+    image for good; (2) without metadata, or with images off, a media node whose alt Jira dropped renders as its
+    media UUID and is not tied (that needs a UUID → attachment lookup, a network call), so its placeholder is not
+    restored either (next entry): with images off the first forced Resync, or any Jira edit, writes
+    `[Image: <media UUID>]` text over the image **for good**; with images on and no metadata the image is replaced by
+    a private-note copy; (3) a genuine Jira edit puts a tied tag back as Freshworks holds it (next entry), except
+    where that restoration stops: two attachments of the Jira issue share the copy's filename, the one attachment
+    with that filename is not the copy transferred for the tag (the copy was replaced by a new upload under its name,
+    also once `syncAttachments` sent that upload to Freshworks and the registry recorded it), two different
+    Freshworks tags tie to one copy, the placeholder lost its italic or sits in a code block, or Jira dropped the
+    media alt (2). There the placeholder is written as before: with images on the Jira → Freshworks image transfer
+    then embeds the copy where it can resolve it (by its page URL, with the Jira filename as alt and no `data-id`,
+    or without metadata as a private-note copy), otherwise, and with images off, it stays `[Image: …]` text. The
+    comparison still ties by filename, so such a replacement with no other Jira edit stays quiet and Freshworks
+    keeps the old image (as before JFSHD-105);
+    (4) a forged `data-id` of a transferred attachment on another `<img>` makes a forced write skip that tag (a
+    suppressed write, nothing exposed). An image whose block the transfer split is covered by the next entry
+    (JFSHD-105). Freshdesk `/inline/attachment?token=` URLs without `data-id` share one recorded key; they are told
+    apart through the ticket's attachment URLs, and without provider metadata they are tied only while all of them
+    map to the same Jira file. An image inside a link is not embedded in Jira (the copy stays linked `[Image: …]`
+    text) and compares equal, so it stays quiet.
+  - **Check:** `src/tests/resyncTransferredImage.test.ts`: two forced Resyncs after the transfer write and upload
+    nothing (Freshservice and Freshdesk, alt / no alt / alt without `data-id` / neither, `JIRA_WINS`, Jira dropping
+    the media alt, images switched off, resume from Jira, pairs with provider metadata transferred before the fix
+    and tied through the registry by `data-id` and by URL, two Freshdesk `?token=` images and a CDN URL without an
+    attachment id tied through the ticket attachments with images on and off, no provider metadata via creation, a creation whose initial
+    status transition is retried, an update that adds an image, and repair), the preview agrees, no echo in three
+    later polls; guards for Jira-origin pairs, text edits, image removal and replacement, an image inside a link;
+    unit tests for the helpers and their false positives (an ambiguous key in both recording orders) and for a
+    non-string mapped description, which is compared as text. Genuine edits and the restoration limits of (3) are
+    checked under the next entry.
+- **A transferred image survives a Jira-side write: it equals its Jira copy also when the transfer split its block,
+  and a genuine Jira edit puts the original tag back (JFSHD-105).**
+  - **Rule:** `freshDescriptionToWrite` (shared with the rule preview, §10) does the first three things, with
+    `syncInlineImages` on and off; the Freshworks → Jira update does the last:
+    - **Restore first.** Before any comparison, `restoreOmittedImages` (§6) and then `restoreTransferredImages`
+      (`src/services/sync/inlineMediaEmbedding.ts`) turn our italic placeholders in the Jira description back into the
+      tags of the current Freshworks description. `restoreTransferredImages` takes the `[Image: <copy filename>]` of
+      each copy tied to a tag (previous entry) wherever Jira holds it: a media node, or the italic text Jira keeps in a
+      list item, table cell, blockquote or heading, inside a link, span or bold text, or in a Freshdesk block styled
+      bold. Other marks stay around the tag. The tag is put back exactly as read, except that a `src` with signature
+      parameters (`SIGNATURE_PARAM`: `token`, `x-amz-*`, …) of a tag tied through its verified Freshworks id becomes
+      that attachment's page URL (`getAttachmentPageUrl`), as generated HTML does (below). Only the value of the `src`
+      attribute itself changes: the attributes are read in order as the HTML tokenizer reads them, so ` src=` inside an
+      earlier quoted value (an alt text) is left alone. A filename names the copy only when one attachment of the Jira
+      issue has it, it is the copy transferred for that tag and the registry recorded it. The copy is the Jira
+      attachment of the registry row that ties the tag through its verified Freshworks id, or the Jira attachment id
+      `transferredDescriptionImages` recorded with the tag's key; an entry without that id (recorded before JFSHD-105
+      stored it) names it only when the registry holds it without a Freshworks id, as the transfer of an image without
+      provider metadata records it. Nothing is restored for a filename two attachments share or for a new upload under
+      the copy's name (a second `screenshot.png`, or a replaced copy, would otherwise show the old image and never be
+      transferred; with `syncAttachments` on a poll between the upload and the description edit sends the upload to
+      Freshworks and records it in the registry, so a registry row alone does not prove the copy), for a copy two
+      different Freshworks tags tie to, or for a tag Freshworks no longer holds. The registry ties both directions, so
+      images embedded from Jira into Freshworks (Jira-origin pairs) are restored too. A restored tag maps back to the same
+      placeholder, so restoring first does not change what the placeholder comparison decides; the JFSHD-100 check
+      (`isLossyImageRendering`) gets the description before this step (previous entries), because it renders a tag
+      by its alt and would hide a reorder of images without alt. A non-string value from a custom mapping skips this
+      step.
+    - **Compare in place or as written to Jira.** The descriptions are the same when the Jira rendering matches the
+      Freshworks description in place (`imagesAsPlaceholders`) or as the Freshworks → Jira write leaves it in Jira
+      (`descriptionAsWrittenToJira`: each tied image becomes the block placeholder `processFreshHtmlImagesForJira`
+      writes, `transferredImagePlaceholder`, shared by both; the other images become placeholders as in
+      `imagesAsPlaceholders`; the result takes `descriptionToAdf`, `embedInlineMedia` and `adfToHtml`). The second
+      form is skipped when no image is tied or an image keeps no label (the round trip would turn it into text and
+      lose its identity). A restored `[Image omitted]` image (§6) keeps no label with images off, or without alt, so
+      the second form is also tried with the recorded omitted images of the Freshworks description as the
+      `[Image omitted]` placeholders the write left in Jira (`omittedImagesAsPlaceholders`, only while Freshworks holds
+      exactly the recorded images in their order), against the Jira description as it holds those placeholders. The
+      in-place form stays: a native Jira image in a list item is a media node in Jira but would be text after the
+      write. Change the transfer placeholder only through `transferredImagePlaceholder`.
+    - **Convert only the Freshworks side.** Jira is compared as rendered, so every Jira change is an edit and is
+      written: text, order, a paragraph merge or split, adding or removing a blank paragraph (maintainer decision,
+      2026-12-01). The write is the description as Jira holds it, so a block the transfer split reaches Freshworks
+      split, with the original tags in it.
+    - **Freshworks → Jira with images off.** `freshToJira.ts` skips a description write when Jira already holds the
+      Freshworks description with each `<img>` as its tied copy or, for an image the download policy rejected (§6), as
+      its `[Image omitted]` placeholder (`jiraHoldsTransferredImages`, the same comparison). The placeholders are
+      turned back into the Freshworks tags first (`restoreOmittedImages`, as `freshDescriptionToWrite` does); for a
+      block the transfer split around a tied image, the recorded omitted images of the Freshworks description become
+      the placeholders instead (`omittedImagesAsPlaceholders`, as in the second item), so the comparison as written
+      to Jira applies. The rule preview from Freshworks applies the same
+      skip (§10). Images off writes an `<img>` as `[Image: <alt>]` text, so without it a forced sync from Freshworks
+      with no Freshworks change (a rule Resync after a restored Jira edit made Freshworks the side updated last under
+      `LAST_WINS`, or any rule Resync under `FRESH_WINS`) replaced the copy's media node, the native image of a
+      Jira-origin pair, or an `[Image omitted]` placeholder (an email signature logo, alone or next to a transferred
+      image) with that text, dropped the recorded image lists, and the next Jira edit wrote the text over the
+      Freshworks images for good. A genuine Freshworks change (text, an image added, removed, replaced or moved) still
+      differs and is written (Not covered (4)).
+  - **Why:** the write gives each transferred image a paragraph of its own, so `<p>Text <img> text</p>` is stored in
+    Jira as separate blocks (on Freshservice plus an empty paragraph, from htmlparser2 closing the `<p>` at the
+    placeholder's `<p>`), while the in-place comparison keeps one block. The first forced Resync from Jira then wrote
+    the description with no Jira change: with images on the block was split, the alt became the Jira filename and
+    `data-id` was dropped; **with images off the `<img>` was replaced by `[Image: …]` text permanently**: the image
+    left the Freshworks description, and every later comparison matched that text, so nothing brought it back. The
+    Freshdesk editor's `<div><span><img></span><br></div>` block, two images in one block and a block styled bold
+    were rewritten the same way, and where Jira keeps placeholder text instead of a media node (a list item, a table
+    cell, a blockquote, a Freshdesk block styled bold) the image was replaced by text even with images on. A genuine
+    Jira edit lost the image too: restoration existed only for `[Image omitted]` and only with images on, so an edit
+    replaced a transferred image with `[Image: …]` text wherever Jira holds it as text, and everywhere with images
+    off; with images on a media node was embedded again with the Jira filename as alt and no `data-id`, or, without
+    metadata, as a private-note copy (§2, §4). With images off a forced Resync also wrote `[Image omitted]` text over
+    a rejected image (§6). Restoring the tags is not enough on its own: the JFSHD-100 check saw restored tags by alt
+    and hid a reorder of images without alt, a filename alone (or a registry row of the new file, once
+    `syncAttachments` sent it to Freshworks) let a new Jira upload under the copy's name restore the old image, a
+    `src` matched as text in the tag could be found inside an alt text, and with images off the next rule Resync from
+    Freshworks turned the restored tag into text in Jira, also next to an `[Image omitted]` logo, and the preview
+    from Freshworks showed a change that sync did not write (Rule, last item). A restored `[Image omitted]` image
+    that keeps no label (any logo with images off, one without alt with images on), anywhere in the description,
+    also turned the comparison as written off, so a forced Resync from Jira still wrote a split block once, in Jira's
+    layout and on Freshdesk with its `<div>` blocks as `<p>` (Rule, second item).
+  - **What it ignores:** only what the Freshworks → Jira write itself erases on the Freshworks side: the block split
+    around tied images, blank paragraphs next to a top-level tied image, `<br>` or whitespace filler next to an image
+    alone in its block, and what HTML → ADF → HTML cannot carry. Typed italic `[Image: <copy filename>]` text in Jira
+    renders like the copy's media node (§3), so it is restored as the tag too.
+  - **Not covered:** (1) an image that is neither tied nor a recorded `[Image omitted]` image and keeps no label
+    (one without alt with images on, any with images off; e.g. an `<img>` without `src`, which the write leaves as
+    `[Image: <alt or attached>]` text) in a description with a tied image: next to a tied image whose block the
+    transfer split, anywhere in the description, the second form is skipped, so the first forced Resync from Jira
+    writes once, in Jira's split layout with every original tag restored (on Freshdesk its `<div>` blocks as `<p>`);
+    with images off a forced sync from Freshworks writes the description to Jira as before, each image as
+    `[Image: <alt or attached>]` text, because `jiraHoldsTransferredImages` needs every image tied or recorded as
+    omitted (traced through the code, not pinned by a test). An `[Image omitted]` logo is no such image (Rule,
+    second item); (2) when Jira
+    resolved no media id at the transfer (Jira Data Center, or a non-transient `getAttachmentMediaId` error), Jira
+    holds the placeholder as italic text between blank paragraphs, so the first forced Resync of an image in its own
+    block writes once, with the tag restored and those blank paragraphs added around it (traced offline through
+    `freshDescriptionToWrite`, not pinned by a test); (3) where restoration stops (previous entry, remainders (2) and
+    (3)) the placeholder is written as before; with images off a media node whose alt Jira dropped still becomes
+    `[Image: <media UUID>]` text for good; (4) with images off a genuine Freshworks description edit still writes
+    each image to Jira as `[Image: <alt>]` text over its copy (images off transfers nothing) and drops the recorded
+    image list, and a later Jira edit then writes that text over the Freshworks image (the JFSHD-100 remainder);
+    (5) with images on a forced sync from Freshworks writes the Jira description again, as before this fix: an image
+    Jira holds as text in a list item gets blank paragraphs around its placeholder, and the native image of a
+    Jira-origin pair comes back as a new Jira copy (§2 known gaps); no image becomes text.
+  - **Verified live** (2026-12-01, Freshdesk sandbox, `--image-next-to-text --edit-next-to-image`, see
+    [Live Testing](live-testing.md#image-next-to-text-jfshd-105)): Jira Cloud keeps the spaces at the ends of the
+    split text (`"… The app shows: "`, `" Please help."`) around the `mediaSingle`; an ordinary polling cycle in both
+    directions after the transfer writes nothing to the pair; a Jira edit next to the image is written once, adds no
+    note or file, and Freshdesk stores the re-sent original tag unchanged (`data-id`, `src` page URL, `alt`).
+  - **Not verified live:** (1) the Freshservice trailing empty paragraph after a `<p>` (the sandbox has no
+    Freshservice rule). If Jira drops it, its readback differs from the sent ADF that `storedJiraDescription` keeps,
+    so the first ordinary Jira poll after the transfer already writes once (as before this fix), in Jira's layout
+    with the tags restored. That write keeps the text and the tags, so the live check's `ordinary_polling` step finds
+    it in the job's log run (`description` in `updatedFields`), not in its record comparison, and fails with
+    `POLL_NOT_QUIET`; the step reads every job of the pair that finished after the creation job, also one that
+    finished before the step started. (2) Whether Freshworks signs description `<img>` URLs anew on every read: a Freshdesk
+    editor `?token=` image without attachment metadata has no verified id, so it is put back with the token it was
+    read with, and if that token expires the image may break after a genuine Jira edit. Check: edit the Jira
+    description of a pair whose Freshdesk description holds an image pasted in the editor, read the Freshdesk
+    description again later, compare the token and see that the image still renders. (3) The forced Resync itself
+    (it needs `--resync-whole-rule`, which resyncs every link of the rule) and images switched off; both are covered
+    offline only, and the live readback above matches the shape the offline tests model.
+  - **Visibility (§4):** a restored tag is copied from the field being written, so nothing new becomes visible; typed
+    italic `[Image: <copy filename>]` text in Jira can at most repeat an image the description already holds. A
+    signed `src` restored as `/helpdesk/attachments/<id>` opens only for signed-in agents (§3). The images-on path
+    already wrote that URL on such an edit, and with images off the image used to become text; a requester who could
+    open the `?token=` URL on the portal still cannot open the page URL.
+  - **Check:** `src/tests/resyncTransferredImage.test.ts`:
+    - quiet: an image next to text in one block (Freshservice `<p>`, Freshdesk `<div>`, image first, middle and last,
+      images on and switched off after the transfer), Jira dropping the media alt (images on), and, on both platforms
+      in both modes, the Freshdesk editor block, an image alone or next to text in a list item, a table cell, a
+      blockquote, two images in one block and a block styled bold: the preview agrees, two forced Resyncs write
+      nothing, no echo; a native Jira image in a list item stays quiet; an image next to text, also in a list item,
+      with an `[Image omitted]` logo in a block of its own, next to text or in the same block (both platforms, a logo
+      with alt and images switched off, a logo without alt and with alt with images on): the preview agrees and two
+      forced Resyncs from Jira write nothing, and with images off rule Resyncs from Freshworks under `FRESH_WINS`
+      write nothing to Jira;
+    - genuine edits: a paragraph added in Jira is written once, uploads nothing, adds no private-note copy and keeps
+      every original tag byte for byte (the preview shows the edit, then is quiet) for 13 shapes (those above, an
+      image in its own block, inside a link, a span or bold text, in a heading next to text) on both platforms in
+      both modes; also the same image twice, two Freshdesk `?token=` images with metadata (page URLs), a Freshdesk
+      editor `?token=` image without metadata (kept as read), no provider metadata, and a Jira-origin pair with
+      images off;
+    - guards: edits next to a split image (a paragraph added, the text after it changed, images off) and blank-line
+      edits (a blank paragraph before the media node, the Freshservice trailing empty paragraph removed) are written
+      once and keep the tag; removal with images on and off (also of an image Jira holds as text in a list item, a
+      table cell or a link) and replacement; two images without alt or with the same alt swapped, or one replaced by
+      a second copy of the other, are written in Jira's order with the original tags and the preview shows it (both
+      platforms, both modes); a copy replaced by a new Jira attachment of the same filename is not restored as the
+      old image (with and without metadata, both modes, `syncAttachments` off and on, also with a poll that sends the
+      upload to Freshworks before the edit, and with an image list recorded without Jira ids); an image list recorded
+      without Jira ids still restores a copy without provider metadata; a Jira edit next to an `[Image omitted]` logo
+      beside a split image (a blank paragraph before it, text after it, the logo moved to the top or removed) is
+      written once, keeps the tags (the logo too, unless removed) and the preview shows it (both platforms, images off
+      and on);
+    - images off, Freshworks → Jira: after a Jira edit, two rule Resyncs from Freshworks write nothing to Jira, the
+      preview from Freshworks agrees and the next Jira edit keeps the `<img>` (an image in its own block, next to text,
+      in a list item, an `[Image omitted]` logo alone, next to a transferred image and next to an image inside a block
+      of text, and a Jira-origin pair, both platforms); under `FRESH_WINS` rule Resyncs right after the creation write
+      nothing; guards: a Freshworks change next to the logo (text, the logo removed, replaced or added twice, the images
+      reordered, an image added) is written and the preview shows it;
+    - unit tests: `descriptionAsWrittenToJira` equals the real write's output for 13 shapes; `restoreTransferredImages`
+      (where Jira holds the placeholder, what it leaves alone, the signed-URL rule, ` src=` inside an earlier alt,
+      title or class value, single-quoted, unquoted and uppercase `src`); `omittedImagesAsPlaceholders` (order, count,
+      an image gone or added); `freshDescriptionToWrite` for the split shapes as stored, their false positives (text, a
+      paragraph added, removal, replacement, reorder, blank paragraphs, no tie) and the restoration limits (shared
+      filename, a new upload under the copy's name also when the registry recorded it, an entry without the Jira id,
+      two tags, tag gone, alt dropped);
+    - `src/tests/descriptionRejectedImages.test.ts`: with images switched off after the creation, a forced resync
+      writes no description and a Jira text edit keeps the original image (both platforms).
+- Freshworks renames uploads (e.g. spaces → `_`); compare filenames with the normalised form used
+  in `commentSync.ts` (`comparableFilename`).
+- Jira comment inline delivery matches native ADF media to the exact source attachment and checks
+  the owning Freshdesk conversation's visibility before reusing a file. Persist an incomplete
+  embedding state so a failed edit can resume on the same note. Freshdesk serializes plain paragraph
+  tags as divs and normalizes line breaks. Allow these changes when comparing note bodies and preserve
+  edits to the text, formatting, or image URLs. Test reuse and interrupted edits independently of
+  description embedding.
+- Both Freshservice and Freshdesk serve `/helpdesk/attachments/<id>` only to signed-in users (302 to login
+  otherwise; unknown ids 404; verified live on Freshdesk 2026-11-23). Requesters on the portal may not
+  see such images; see §4.
+- Freshdesk also issues `/inline/attachment?token=…` URLs. A sandbox request with a valid token
+  reached the image without a session. Treat these URLs as file credentials. Use the attachment
+  page URL for generated HTML and keep tokenized URLs out of logs. To check visibility, inspect
+  what a requester can see or obtain in the portal, including any private attachment references
+  in public content. Test a copied token separately from the attachment page URL.
+
+## 4. Visibility of transferred content
+
+- Jira → Freshworks attachments are uploaded as **private** notes (`addAttachmentAsNote`). Embedding
+  such an attachment in a public field (e.g. the ticket description) may show the image to agents
+  but not to requesters on the portal — verify on a live instance when relying on it.
+- **Never resolve user-typed text against provider content.** A `[Image: X]` placeholder is plain text
+  a requester can type. Matching it against arbitrary Jira issue attachments lets a Freshworks user pull
+  any attachment into the Jira description and, via J→F, into the public ticket description. Placeholders
+  may only resolve to images that are already in the current Jira description or were uploaded by the
+  same sync run; Freshworks attachments may only be taken from notes carrying our side-effect marker,
+  never matched by filename across all conversations.
+- Description images are transferred under `syncInlineImages` alone (like comment inline images), even
+  when `syncAttachments` is off; only images referenced in the description are transferred.
+- **Freshworks → Jira private notes carry their media.** Jira Service Management shows issue
+  attachments on the customer portal only when they are part of a public comment/message
+  (maintainer-confirmed 2026-11-26). Private Freshworks notes are synced as internal Jira comments
+  (only with `syncInternalNotes`) together with their inline images and files, so do not suppress
+  private-note media in this direction. Regular files of private and unknown-visibility conversations
+  are copied only with `syncInternalNotes` and withheld otherwise; bot-authored and pairing
+  conversations stay excluded, and exclusion takes precedence when the same attachment ID also occurs
+  in the ticket's attachment list.
+  - **Check:** `inlinePrivacy.test.ts` and `inlineMediaComments.test.ts` (private-note image uploaded and
+    embedded in an internal comment), `descriptionInlineImages.test.ts` (private-note file copied with
+    `syncInternalNotes` on, withheld off; bot/pairing files withheld).
+- **Never post a marker-only note; an image added by a comment edit goes to the same note (Freshdesk and Freshservice).**
+  Verified live on both a Freshdesk and a Freshservice sandbox 2026-11-26 (Freshservice wraps the response as `{ conversation }`, which `updateNote` unwraps): `PUT /api/v2/conversations/{id}` as `multipart/form-data`
+  with `body` and `attachments[]` **appends** the files to the existing note (HTTP 200, the response is the
+  conversation with the full `attachments` array, privacy unchanged); a second multipart PUT appends again
+  and a later JSON `PUT {body}` keeps every attachment. So when an already-synced Jira comment gains an inline
+  image, `syncJiraCommentsToFresh` uploads it to the comment's own note through
+  `freshClient.updateNote(id, body, files)` (no capability gate), then embeds it
+  with the usual body edit. No text is added for the upload.
+  - **Why:** the earlier delivery created a second note whose body was only
+    `[###jira-sync-hub:comment|…inline…]`. For a public comment that note was public (the requester saw a
+    technical marker), and it was posted even with `technicalSignaturesEnabled: false`.
+  - **Recovery:** the upload is reserved with `deliverSideEffect` (`COMMENT_INLINE_JIRA_TO_FRESH`, source
+    `<commentId>:<attachmentId>`); the reservation stores the note's attachment IDs from before the upload. Only a
+    file of that note that appeared afterwards and is not recorded in `synced_attachments` for anything else can be
+    the upload. How it is bound depends on what is known about the PUT:
+    - **Applied** (response received in this run, or a result stored on the reservation): the sole such file is
+      bound whatever its stored name, so a provider rename cannot hide the upload and cause another one on each
+      later edit; the source's `comparableFilename` only chooses among several, and two candidates fail closed.
+    - **Unknown** (pending reservation without a result): a file is adopted only when its `comparableFilename`
+      matches the source. Nothing proves that a differently named new file is ours, so it is never adopted.
+    An appended file cannot be told apart by a marker, so never widen this to "any attachment with that name". A
+    pending reservation whose marker is the old comment marker is still recovered through its marker note, never
+    uploaded again.
+  - **Failure handling:** a 404 on the multipart update is the deleted-note case (new hash recorded, `SKIPPED`
+    log, reservation released), like a 404 on the body edit. A 5xx/timeout leaves the reservation pending; a retry
+    that finds no matching file fails closed with "outcome unknown", naming the note and filename to inspect (no
+    marker exists on the provider).
+    - **Delayed auto-release** (`FRESH_NOTE_UPLOAD_RELEASE_MS`, 5 minutes from `side_effect_intents.created_at`,
+      this path only): once the reservation is that old and a successful re-read of the note shows **no** new
+      unrecorded file at all, the reservation is deleted and the upload is repeated in the same run. A failed
+      listing releases nothing, and neither does a note listed without an `attachments` array (an unknown list is
+      not an empty one; releasing then would duplicate an applied upload); a re-read without the note releases
+      the reservation and takes the deleted-note path. A `created_at` that cannot be parsed counts as young. Why the delay: releasing at once would allow a duplicate public upload when the provider applied the
+      request late. A new file under another name blocks the release as well (it may be the late upload, renamed),
+      so that one case still waits for an operator to remove the `side_effect_intents` row.
+    - **Definitive rejection** (`FRESH_NOTE_UPLOAD_REJECTIONS`: HTTP 400, 413, 422 on the multipart PUT, e.g. the
+      attachment size limit): the comment is not failed. The image keeps its text placeholder, the body edit still
+      runs, one `SKIPPED` log names the Jira comment, filename and status, and the comment is finished
+      (`inline_media_complete`), so sweeps do not retry it; a later edit of the comment tries the upload again.
+      `deliverSideEffect` has already deleted the reservation, and **no `synced_attachments` row is written**: a
+      row with a null Freshworks ID makes `isAttachmentSynced` true, which would stop
+      `syncJiraAttachmentsToFresh` from ever delivering the file and, for a private comment, drop it from
+      `missing` for good. 401/403/429/5xx/network errors still fail the comment for retry.
+  - Marker notes created by the earlier delivery are not removed on either platform.
+  - **Check:** the `Freshdesk:` and `Freshservice:` cases in `freshInlineImages.test.ts` (same note, no extra
+    note or marker, crash after the accepted upload, pre-existing same-named file, renamed upload with a known and
+    with an unknown outcome, foreign new file next to an applied upload, file recorded for another attachment,
+    deleted note, unknown outcome before and after the release delay, failed re-read, re-read without an
+    attachment list, unreadable timestamp, rejected upload (400/413/422 skip, 401/403/429 fail), visibility) and the
+    `updateNote` case in `freshClient.test.ts`.
+- **Internal Jira attachment filtering (`syncOnlyPublicAttachments`):** reuse `isJiraCommentInternal`
+  (`src/services/sync/commentSync.ts`) rather than ad-hoc flag checks—restricted comments (`visibility`,
+  including `visibility.type === 'role'`) are always internal even when `jiraUnflaggedCommentVisibility`
+  is `PUBLIC`, and unflagged comments follow `jiraUnflaggedCommentVisibility`. Resolve Jira Cloud ADF
+  media UUIDs through `resolveJiraMediaAttachments` / `jiraClient.getAttachmentMediaId` and match
+  comment text with exact ID/filename boundaries (`containsExactId`, `containsExactFilename`), never
+  raw JSON substring matching against `JSON.stringify(comment.body)`.
+  - **Check:** verify in `attachmentVisibility.test.ts` that a role-restricted comment's attachment
+    is withheld under `jiraUnflaggedCommentVisibility: 'PUBLIC'` and that a Cloud ADF media UUID in
+    an internal comment resolves to and excludes the underlying attachment.
+
+## 5. Creation snapshots and recovery
+
+- **Creation snapshots must match polling shapes:** when `jiraToFresh.ts` or `freshToJira.ts` saves
+  initial target baselines on creation, build `customFields` with the same extraction functions as
+  polling (`extractFreshCustomFields` and `extractJiraCustomFields`), and resolve Jira `priority` from
+  the readback's `priority.name` (falling back to the mapped priority name/id only when absent).
+  Never store raw `mappedCustomFields.custom` / `standard` or unextracted payload shapes in the
+  snapshot, or the next poll will see a diff and echo/overwrite fields.
+- **Deferred recovery (`recoveredCreation`):** keep `pendingCreationRecovery` until reconciliation so
+  reverse polling cannot echo the earlier create payload. A recovered Jira issue uses the baseline
+  saved before the create call and adds the resolved Jira key to mapped fields. Leave source checksums
+  unset until reconciliation. When the saved baseline is missing, pause automated field writes in
+  both directions and require explicit direction selection through manual sync. Rebuilding that
+  baseline from the current Freshworks ticket can turn a newer source edit into a false conflict.
+- **Recovering the initial Jira status:** use Jira issue history to distinguish workflow defaults from
+  later transitions. Status names vary by workflow and language. Preserve a detected Jira status
+  change. If history is unavailable, leave the status unchanged on both sides and log the skipped
+  transition. Only complete history can confirm that the pending initial transition is safe.
+  - **Check:** exercise lost responses with a custom initial status, a user transition, missing history,
+    a mapped Jira key, and a legacy intent without a snapshot. Verify that polling in both directions
+    leaves legacy fields intact and that explicit manual selection resumes synchronization.
+  - **Known remainder:** when a newer Jira edit makes `LAST_WINS` suppress the follow-up of a recovered
+    Freshworks → Jira creation, the initial Jira transition is skipped, and the next Jira poll writes the workflow
+    default status to Freshworks (for example Pending becomes Open). Seen in the `descriptionPlaceholderEcho`
+    variant (b) harness (lost creation response, then a Jira retitle); not fixed.
+- **The run that completes a recovered creation ignores the filters of the creating side (JFSHD-98):**
+  - **Rule:** when `pendingCreationRecovery` names the handler's own direction (`freshToJira.ts` with
+    `FRESH_TO_JIRA`, `jiraToFresh.ts` with `JIRA_TO_FRESH`), that run does not apply the trigger filters
+    (`all` + `synced`) of its source side, and in `jiraToFresh.ts` not the `filterJiraJql` check either. A
+    mismatch is logged once as a `SKIPPED` entry "Trigger filters (synced) not applied: ..." and/or "JQL filter not
+    applied: ..." (one entry per filter that does not match), and the run goes on through the normal reconciliation (conflict policy, snapshots), which
+    clears the flag. A pair in review (`creationRecoveryNeedsReview`) gets the bypass only on an explicit
+    `resumeCreationRecovery` run; without one the filters apply as before and the review gate stops the pair.
+    The opposite direction never gets the bypass: it still throws "awaiting ... creation recovery" (or, for a
+    pair in review on the Jira side, is filtered as usual). Rule enablement and direction still apply.
+  - **Why:** the record passed the creation filters when the create was sent; this run is the second half of
+    that creation. When it returned early on a filter, the job completed, nothing ever cleared the flag, and the
+    opposite direction failed on every active sweep (5 attempts, `FAILED`, alert, about 90 a day per pair).
+  - **Consequence for operators:** removing the label or tag (or changing any filtered field) to freeze a pair
+    does **not** stop the completion write of a creation that was already sent. The follow-up writes once
+    (fields subject to `LAST_WINS` / `JIRA_WINS` / `FRESH_WINS`; enabled comments, attachments and sub-tasks of
+    that run flow as well, with the usual visibility rules — tested for public comments in both directions;
+    attachments and sub-tasks run in the same resource step but are traced from code only);
+    afterwards the filters apply again as usual. A retry bypasses (and logs) again only if the follow-up failed
+    before its field reconciliation saved the link. Once the flag is cleared (for example when only comment or
+    attachment delivery failed), the retry applies the filters again, so those resources wait until the record
+    is back in scope. The JQL is still evaluated in the bypassed run (only to log the mismatch), so a JQL
+    evaluation error still fails that run and it is retried.
+  - **Upgrade:** pairs that already carry `pendingCreationRecovery` when this version is deployed are completed
+    by the next own-direction sweep, including comments and attachments added since they left the filter.
+    Operators who froze such a pair on purpose should inspect the "awaiting ... creation recovery" `FAILED` jobs
+    before upgrading.
+  - **Check:** `src/tests/recoveryFollowupFilters.test.ts` (both directions, trigger filter and JQL, logged
+    once, no echo writes in either direction afterwards, a newer Jira edit kept under `LAST_WINS`, filters
+    still applied to ordinary pairs, to the opposite direction — including an explicit resume from Jira of a
+    pair in review — and to a pair in review without a resume; a public comment added while out of scope is
+    delivered once by the completing run in both directions and not again by later polls).
+  - **Known remainders (not covered by this rule):** the rule direction switched to the opposite one-way
+    before the follow-up (the owning handler returns before the filters; the other side throws on every sweep
+    until the direction is switched back); the source record deleted while the recovery is pending; a follow-up
+    that keeps failing permanently (for example Jira answers 400); an *unlinked* started creation whose source
+    leaves the `newItems` scope between the lost POST and the retry (filtered before `createWithRecovery`, so
+    the intent stays unresolved and the created record unlinked); the "awaiting ... creation recovery" throw
+    runs before the schedule check, so an opposite-side job fails after hours instead of being deferred; a
+    follow-up that clears the flag through conflict suppression writes no log entry. The rule preview
+    (`rulePreview.ts`) does not model creation recovery at all (neither this bypass nor the "awaiting" throw),
+    so for a pending pair it can report a filter `SKIP` for a run that writes.
+
+## 6. SSRF and unverified inline image URLs
+
+- **Freshdesk regional attachment links may use `<tenant>.attachments-<region>.freshdesk.com`.**
+  Freshdesk returned this form for a private note attachment in the sandbox. The downloader
+  accepts it for the configured Freshdesk tenant over HTTPS with public-address DNS pinning and
+  without an API key. Check the matching tenant, unrelated hosts and outbound credentials in
+  `attachmentDownloader.test.ts`.
+
+- **Freshdesk native-editor inline images bounce through the tenant origin.** Verified live 2026-11-26:
+  `<img src="https://eucattachment.freshdesk.com/inline/attachment?token=<JWT>" data-id="…">` redirects
+  (302) to `https://<tenant>.freshdesk.com/inline/attachment?token=…` (the configured origin) and then to a
+  signed `<tenant>.attachments-<region>.freshdesk.com/data/helpdesk/attachments/...` URL (200). The note's
+  `attachments` array is empty, so no provider metadata matches the `data-id`. The downloader therefore has one
+  narrow exception (`freshInlineTokenHop`): for `provider === 'fresh'`, a configured-origin URL whose raw
+  path is exactly `/inline/attachment` (no dot segments, encodings or `//`), HTTPS, default port, no userinfo,
+  host ending `.freshdesk.com`/`.freshservice.com`, is an uncredentialed, DNS-pinned public hop. It never gets
+  `Authorization`, is allowed after leaving the origin, and does not clear the left-origin state, so any other
+  same-origin path is still rejected. Never log the token or signed query. The live runner cannot reproduce
+  this (API-created notes always carry attachments plus `data-id`); check it by pasting an image into a
+  Freshdesk note in the UI. Tests: `attachmentDownloader.test.ts` (inline token cases).
+
+- **Freshdesk ticket-level attachments use path-style regional S3, conversation attachments do not.**
+  Files in a ticket description (`GET /api/v2/tickets/<id>` → `attachments[].attachment_url`) are
+  `https://s3.<region>.amazonaws.com/<prefix>-cdn.freshdesk.com/data/helpdesk/attachments/...`
+  (seen: `s3.eu-central-1.amazonaws.com/euc-cdn.freshdesk.com`), while conversation attachments use
+  `<tenant>.attachments-<region>.freshdesk.com`. The downloader accepts only path-style S3 (global or
+  `s3.<region>` endpoint, never virtual-hosted or dualstack) whose first path segment is a Freshworks CDN
+  bucket followed by `/data/helpdesk/attachments/`, with no encoded `%2f`/`%5c`/`%2e`/`%25`, and never
+  sends credentials. S3 bucket names are first-come and not domain-verified, so never allow a wildcard
+  `*-cdn.freshdesk.com` bucket: only the known data-center prefixes (`euc`, `ind`, `aus`, `mec`) or the
+  unprefixed `cdn.*` buckets. A new region needs an explicit addition after a live check. Check the S3
+  cases in `attachmentDownloader.test.ts`.
+
+- **Never send provider credentials to unverified `<img>` `src` URLs:** HTML descriptions and
+  conversation notes come from requesters. In `InlineImageService.processFreshHtmlImagesForJira`
+  (`src/services/sync/inlineImageService.ts`), only URLs backed by provider attachment metadata on the
+  current ticket/conversation (`data-id` or exact `attachment_url`/`content_url`/`url` match) may use
+  credentialed downloads; any unverified `src` must pass `{ allowCredentialed: false }` to
+  `freshClient.downloadAttachment` (and reject Freshworks API attachment paths outright via
+  `isFreshApiAttachmentUrl`), so a requester-supplied same-origin URL cannot exfiltrate API keys or
+  hit authenticated endpoints.
+  - **Check:** `attachmentDownloader.test.ts` and `inlineAttachmentMetadata.test.ts` assert that
+    unverified `src` passes `allowCredentialed: false` and same-origin Freshworks URLs are rejected.
+
+- **One rejected external image must not block a note.** In the comment path
+  (`renderJiraCommentBody` passes `{ omitRejected: true }`), an unverified image rejected by the download
+  policy (email-signature logo on an external host, quoted `/helpdesk/attachments/<id>`, an unverified
+  `/api/v2/attachments/<id>`) degrades to `[Image omitted]` and the comment is delivered. The URL is
+  still never downloaded. Images with verified metadata and transient errors (timeouts, DNS, HTTP, size)
+  still fail so the job retries. Why: the rejection used to throw for the whole note, so it never reached
+  Jira and failed on every sweep.
+  - **Check:** the `omitRejected` tests in `inlineImageUrls.test.ts` and the pipeline test in
+    `inlineMediaComments.test.ts`; `isAttachmentPolicyRejection` matches only pre-fetch policy errors.
+
+- **One rejected external image must not block a description, and must not be lost in Freshworks.** The
+  three description call sites of `freshToJira.ts` (creation, `pendingJiraDescription` repair, update) pass
+  `{ omitRejected: true }` too. Jira gets `<em>[Image omitted]</em>` at the image's position; allowed images are
+  still uploaded and embedded. The guard `No inline images transferred` now fires only when nothing was
+  transferred **and** nothing was omitted (e.g. an `<img>` without `src`), so a description holding only rejected
+  images is written and `pendingJiraDescription` is cleared.
+  - **Why it used to matter:** a ticket created from an email with a signature logo created the Jira issue with
+    `[Image: <alt>]` text and the creation marker left in it, then failed on every poll with
+    `Failed to transfer Freshworks description images`; the link kept `pendingJiraDescription`, so Jira →
+    Freshworks threw `awaiting Jira description image recovery` as well and comments/attachments never ran. On a
+    linked ticket every update failed with `Attachment host rejected` before any field was written.
+  - **Representation:** plain placeholder text, never a link. The rejected URL is requester-supplied and may
+    carry a token or signature; it is not written to Jira, and never logged.
+  - **Echo (§1):** the Jira baseline is the written/readback description (with the placeholder), the Freshworks
+    baseline the original HTML, so both polls see no change. Without more, a *forced* Jira → Freshworks write
+    (`RESYNC_LINK`, manual sync) or a genuine Jira edit would send the placeholder back and replace the customer's
+    `<img>` with text (§3). Therefore the link records `metadata.omittedDescriptionImages` (document order,
+    `omittedImageKey`: SHA-256 of the `data-id`, else of the URL without signature parameters; a digest because the
+    URL may carry a secret in a parameter that is not stripped) with every Freshworks → Jira description
+    write, and `jiraToFresh.ts` calls `restoreOmittedImages` (through `freshDescriptionToWrite`, with
+    `syncInlineImages` on and off) before comparing or writing: each placeholder is replaced by the exact tag found
+    in the *current Freshworks description*. A forced sync then compares equal and writes no description; a genuine
+    Jira text edit reaches Freshworks with the original `<img>` tags.
+  - **Marks around the placeholder:** an image inside `<b>`, `<u>`, `<s>` or a link (a bold signature block with a
+    logo) makes `htmlToAdf` give the placeholder those marks as well, and `adfToHtml` nests the tags in mark order
+    (`<em><strong>[Image omitted]</strong></em>`). `restoreOmittedImages` therefore accepts the italic placeholder
+    inside any balanced run of `em`/`strong`/`u`/`del`/`a` tags and keeps the other tags around the restored image.
+    Never match one fixed nesting: our own converter produces the others.
+  - **URL that differs on every read** (tracking pixel with a cache-buster outside the `stableImageUrl` list): the
+    Freshworks description then looks changed on every poll. When nothing was transferred and the Jira description
+    already equals the text to write, the update path writes nothing and only refreshes the recorded keys.
+  - **Defined lossy remainder:** restoration happens only when the number of placeholders in the Jira description
+    equals the recorded list and every recorded image is still in the Freshworks description. If a Jira user deletes
+    a placeholder or removes its italic, if the image sat inside `<code>`/`<pre>` (ADF code cannot be italic), or if
+    the image's URL changed again between the last Freshworks → Jira run and the Jira → Freshworks write, nothing
+    is restored and the Jira description is written as it is: remaining placeholders become `[Image omitted]` text
+    in Freshworks. Never guess which image a placeholder stands for (no positional matching). A link around the
+    image keeps only its `href` (as any link through ADF).
+  - **Visibility (§4):** a restored tag is copied from the field being written, so nothing new becomes visible; a
+    user-typed `[Image omitted]` can at most move an image that is already in that description.
+  - **Not covered:** `syncInlineImages: false` still writes `[Image: <alt>]` text without restoration when the
+    Jira description was edited (an unedited one is dropped by `isLossyImageRendering`, §3). A transferred
+    (allowed) Freshworks image next to the rejected one is put back as its original tag by
+    `restoreTransferredImages` (§3, JFSHD-105), with images on and off, unless a §3 limit applies (Jira dropped the
+    media alt, two Jira attachments share the copy's filename, two different tags tie to one copy); then it follows
+    §3 (with images on the copy is embedded again where it can be resolved, otherwise and with images off it becomes
+    `[Image: …]` text). When the transfer split the transferred image's block and the rejected image keeps no label
+    (images off, or no alt), anywhere in the description, the comparison as written to Jira takes the rejected image
+    as its `[Image omitted]` placeholder (`omittedImagesAsPlaceholders`, §3 JFSHD-105), so a forced Resync from Jira
+    writes nothing there either; it used to write the description once, in Jira's split layout. Before JFSHD-105
+    `restoreOmittedImages` ran only with images on, so a forced Resync after `syncInlineImages` was switched off
+    wrote `[Image omitted]` text over the logo. With images off a forced sync from Freshworks with no Freshworks
+    change also leaves the placeholder (and a transferred image's copy) in Jira (`jiraHoldsTransferredImages`, §3
+    JFSHD-105); it used to write `[Image: <alt>]` text over it and drop `omittedDescriptionImages`, and the next Jira
+    edit then wrote that text over the logo for good.
+    Re-sending an external `<img>` to Freshworks is not verified live (the fakes return it as stored; the baseline
+    is taken from the response either way).
+  - **Check:** `descriptionRejectedImages.test.ts`, both platforms, with the real download policy: creation, update,
+    mixed, repair of a stuck link, round trip without writes/uploads/downloads, Jira text edit (also after an
+    update and after a repair), forced resync, image inside `<b>`/`<u>`/`<s>`/`<a><strong>`, changing URL, keys
+    without URLs, mixed description after a Jira edit, deleted placeholder, `syncInlineImages` switched off after the
+    creation (forced resync and a Jira text edit); `resyncTransferredImage.test.ts` (images off: rule Resyncs from
+    Freshworks keep the placeholder, alone and next to a transferred image; next to an image whose block the transfer
+    split, in another block or the same one: forced Resyncs from Jira write nothing, images off and on, and Jira edits
+    next to the placeholder are still written). `inlineImageUrls.test.ts` covers all four
+    `isAttachmentPolicyRejection` messages.
+
+## 7. Creation recovery error classification
+
+- **`createWithRecovery` must reject local pre-flight 400s and HTTP 405/413:** in
+  `src/services/sync/creationRecovery.ts`, inspect `err?.response?.status ?? err?.status` and mark the
+  `creation_intents` row `rejected = 1` for `[400, 401, 403, 404, 405, 413, 422, 429]`. Local
+  pre-flight validation errors (e.g. `{ status: 400 }` thrown before an Axios call, without
+  `err.response`) and HTTP `405`/`413` from providers are definitive rejections; treating them as
+  uncertain would leave the intent permanently stuck in manual recovery even though no POST
+  succeeded.
+  - **Check:** `creationRecovery.test.ts` verifies both `err.status = 400` and HTTP 405/413 flip
+    `rejected = 1` so retries remain permitted.
+
+## 8. Truncated scans must not advance the checkpoint past what was seen
+
+- **Never checkpoint a capped or truncated scan past the last record actually seen:** when a listing
+  hits a page cap (Freshdesk: 300 pages), either advance only to the last seen ordering key
+  (`updated_at`, ascending, minus the overlap window) and only if that is real progress, or keep the
+  checkpoint and fail. Checkpointing to "now" silently drops every record on the unread pages.
+  - **Why:** a retained checkpoint alone makes the window grow forever; a "now" checkpoint loses data.
+  - **Check:** `src/services/polling/pollingService.ts` Freshworks loop; the partial cursor is set
+    only when `lastUpdatedAt - OVERLAP_MS > since`, and the sweep is skipped for that cycle.
+
+## 9. Freshworks → Jira custom-field values are written raw
+
+- **Rule:** `mapCustomFieldsFreshToJira` (`src/services/sync/fieldMappers.ts`) passes Freshworks values to Jira
+  unchanged (after `valueMapping`). Jira rejects raw strings for single/multi-select (`{ value }` objects),
+  paragraph fields on Cloud (ADF) and user pickers. Any helper that proposes mappings — the wizard's auto-map
+  (`src/services/setup/autoMapping.ts`), templates, importers — must not propose `FRESH_TO_JIRA` or
+  `BIDIRECTIONAL` for those Jira types until the engine formats them; auto-map downgrades selects to
+  `JIRA_TO_FRESH` and skips the rest.
+  - **Why:** a proposed bidirectional select mapping looks correct in the wizard but fails every Freshworks →
+    Jira update with HTTP 400.
+  - **Check:** `src/tests/autoMapping.test.ts` (select downgrade/skip and the type table).
+
+## 10. Rule preview must not re-implement mapping
+
+- **Rule:** `previewRule` (`src/services/sync/rulePreview.ts`) must call the same `ruleMapping.ts` functions as the
+  handlers. Never copy mapping logic into the preview, or it drifts and shows values the sync would not send. It must
+  stay read-only: no DB writes, locks, logs or remote writes.
+- **Known mirror:** the UPDATE preview's choice of which fields a full sync writes (the no-baseline branch of
+  `jiraToFresh.ts` and the field payload of `freshToJira.ts`) is mirrored in `rulePreview.ts`, not shared. When
+  either handler's update-field conditions change, update the preview in the same change (e.g. the images-off
+  description skip of `freshToJira.ts`, `jiraHoldsTransferredImages`, JFSHD-105).
+  - **Why:** an operator trusts the preview before enabling a rule.
+  - **Check:** `src/tests/rulePreview.test.ts` uses throwing write fakes and unchanged row counts, and the handler
+    suites still pass.
+
+## 11. Trigger filters are a tree, not a list
+
+- **Rule:** a trigger filter scope (`all` / `newItems` / `synced`, or the legacy array) holds conditions *and*
+  `{ match: 'ALL' | 'ANY', conditions }` groups. Read it only through `src/services/sync/triggerFilters.ts`:
+  `matchesTriggerFilters` to evaluate, `extractFilterConditions` to list the fields involved (it flattens groups),
+  `describeTriggerFilters` to show it. Never iterate a scope array and treat each entry as a condition.
+- **Rule:** the nesting depth the API accepts (`src/routes/api.ts`, two group levels) must equal what the
+  dashboard wizard can edit; otherwise a rule saved through the API or an import cannot be edited in the UI.
+- **Why:** code written for flat lists (field lists for Jira searches, live-test fixtures, preview text) silently
+  ignores conditions inside groups — a field is not fetched and the filter never matches, or a summary hides an
+  `OR`. Flat filters stored before groups existed must still evaluate exactly as before.
+- **Check:** `src/tests/triggerFilterGroups.test.ts` (flat-filter parity, groups, flattening, description) and
+  `src/tests/api.test.ts` (deeper nesting and empty groups rejected).
+
+## 12. The linked-record sweep is also the retry path
+
+- **Rule:** the sweep (`src/services/polling/pollingService.ts`) queues links in two groups with their own interval
+  (`linkedSweep`): active pairs and closed pairs. A pair is closed only when `isClosedLink`
+  (`src/services/sync/linkSnapshots.ts`) says so: Freshworks snapshot status 4 or 5 **and** Jira snapshot
+  `statusCategory === 'done'`. The decision uses the link alone, never a remote call, and anything unknown is active.
+- **Rule:** new link state that is finished "on the next run" must keep the pair active. Today that is
+  `pendingCreationRecovery`, `creationRecoveryNeedsReview`, `pendingPostCreate`, `pendingJiraDescription`,
+  `pendingMarkerCleanup`, a non-empty `pendingJiraFields`, and any row in `side_effect_intents` for the link. The
+  metadata flags are listed once, in `pendingWork` (`src/services/sync/linkSnapshots.ts`), which `isClosedLink` and
+  the dashboard state use. When a new pending flag is added to `SyncLinkMetadata`, add it to `pendingWork` in the
+  same change, and its dashboard text to `linkPendingText` (`src/web/parts/links.ts`).
+- **Why:** the closed group runs once a day by default and can be switched off. Unfinished work on a closed pair
+  (a rejected Jira field, an image repair, a reserved comment) would otherwise wait that long or forever, because
+  nothing else re-runs a pair whose update date does not move.
+- **Rule:** `statusCategory` is recorded only from an issue that was actually read (`jiraStatusCategory`); a status
+  written without a matching readback clears it. Never derive it from the status name or a mapping: names differ per
+  workflow and language. It is not part of any checksum or of `fieldsChangedSince`, so it cannot cause an echo.
+- **Known remainder:** a `FAILED` job of a closed pair is retried automatically only by the next closed-group sweep.
+  For a `FRESH_TO_JIRA`-only rule the Jira category is known only after a handler read the issue (for example the
+  readback after a status transition); without that the pair stays active, which is the safe side.
+- **Known remainder:** pending work recorded only in the link metadata (the `pendingWork` kinds other than
+  `NEEDS_REVIEW`: `CREATION_RECOVERY`, `POST_CREATE`, `JIRA_DESCRIPTION`, `MARKER_CLEANUP`, `JIRA_FIELDS`) has
+  no timestamp, so stuck cannot be told from in flight, and the Inbox (§22) does not list it; such pairs stay in the
+  Synced issues "Needs attention" filter. A new flag that can get stuck needs a timestamp before the Inbox can list it.
+- **Check:** `src/tests/linkedSweep.test.ts` (classification, every pending flag, reserved side effect, category
+  recorded by both handlers and backfilled on an unchanged checksum, group intervals and timestamps).
+
+## 13. Manual pushes from the dashboard are gated by link state
+
+- **Rule:** a `MANUAL` trigger bypasses operating hours (`assertWithinSchedule`) and the conflict policy
+  (`JIRA_WINS` / `FRESH_WINS` suppression and the `LAST_WINS` freshness check), but keeps the rule direction, the
+  trigger filters, the checksum early return ("Already in sync") and the "awaiting ... recovery" throws
+  (`awaiting Freshworks creation recovery` and `awaiting Jira description image recovery` in `jiraToFresh.ts`,
+  `awaiting Jira creation recovery` in `freshToJira.ts`). The one exception to the filters, for manual and
+  automatic runs alike, is the run of the owning direction that completes a recovered creation (§5); this
+  includes "Resume from Freshworks" on a pair in review.
+- **Why:** the dashboard must not offer a push that would throw or bypass a protection. A thrown push is retried: it
+  costs three attempts and a `FAILED` log entry per attempt, and raises a failure alert (repeats for the same
+  record are deduplicated for two minutes). A push against the master side of `JIRA_WINS` / `FRESH_WINS` applies
+  every difference accumulated since the last baseline. Resuming from Jira is not offered because it overwrites the
+  ticket with the new Jira issue's values (known remainder below). `linkPushOptions` (`src/web/parts/links.ts`) therefore:
+  offers nothing without an enabled rule with both connections, or when the rule is not found; follows the rule
+  direction; offers only "Resume from Freshworks" (`resumeCreationRecovery: true`) in `NEEDS_REVIEW`, and nothing
+  when the rule direction does not allow a push from Freshworks (the policy hiding below does not apply to a
+  resume); hides the push from Freshworks under `JIRA_WINS` and the push from Jira under `FRESH_WINS` on a
+  bidirectional rule; hides the push from Jira when the key prefix of a moved issue differs from the rule's Jira
+  project; offers nothing while a `CREATION_RECOVERY` is pending; hides the push from Jira while
+  `JIRA_DESCRIPTION` or `POST_CREATE` is pending, and then labels the push from Freshworks "Retry from
+  Freshworks".
+- **Rule:** a new pending flag or a new handler guard must be reflected in `linkPushOptions` in the same change.
+- **Rule:** `GET /api/links` is a whitelist and read-only; its rows come from `linkRow` (`src/services/sync/linkRow.ts`),
+  which the Inbox uses too (§22). Never return link metadata, snapshots, checksums, the
+  marker of `pendingMarkerCleanup` or the `expectedHash` of `pendingJiraDescription`, and never call
+  `needsCreationRecoveryReview` from a read route, because it writes to the link.
+- **Rule:** a `COMPLETED` manual job without a log run (`GET /api/logs/runs?runId=<jobId>`) only means that no log
+  entry was written, not that nothing was written or checked. Paths that write remotely or refuse without
+  logging: the Jira description repair (the `pendingJiraDescription` branch of `freshToJira.ts`), the creation
+  marker cleanup on an unchanged checksum (`handlerSteps.ts`), a resume that no longer matches a link in review,
+  and a source whose updated time is older than the snapshot (stale-source suppression in both handlers). The
+  dashboard therefore says "Completed: no changes were logged" (with "; a record is still missing" when the reloaded
+  pair is still `MISSING_REMOTE`).
+- **Rule:** judge the outcome by the queue job first and the log run second. A failed attempt logs `FAILED` and
+  the job returns to `PENDING` for a retry, and a later attempt that has nothing to do logs nothing, so the run
+  alone can say `FAILED` for a job that is still retrying or that completed.
+- **Rule:** a resume is finished only when the reloaded pair is no longer `NEEDS_REVIEW`. When Jira's edit screen
+  rejects a mapped field, the handler writes the accepted fields but keeps `creationRecoveryNeedsReview`, and the
+  run is graded `SUCCESS`. When the push ran on the Inbox, or the reloaded Synced issues page does not hold the pair
+  (a filter or another page), the pair is read on its own (`GET /api/integrations/:id/links?freshTicketId=`, which
+  returns `state`); the same read decides "a record is still missing". Judged on the page list alone, a resume whose
+  pair had left the page read as done.
+- **Rule:** the Inbox never replays a `MANUAL_SYNC` or `RESYNC_LINK` job; it offers the pair's push buttons instead (§22).
+- **Known remainders:**
+  - A link can keep `pendingCreationRecovery` indefinitely when the follow-up run of the owning direction returns
+    before the filters (rule direction switched to the opposite one-way) or keeps failing (source deleted, a
+    permanent 4xx); the
+    opposite direction then throws "awaiting ... creation recovery" on every run. A filter or JQL mismatch no
+    longer does this (JFSHD-98, §5).
+  - Resuming a recovered Freshworks creation from Jira (API only, `resumeCreationRecovery` with `jiraKey`) copies
+    status, priority, responder and mapped custom fields from the freshly created Jira issue, which usually holds
+    workflow defaults (Pending becomes Open). That is the documented meaning of the action (API reference, the
+    review log message and the dashboard note say so). The description keeps its images only while neither side's
+    description changed since the creation: Jira still holds only the `[Image: ...]` text the creation wrote and
+    the Freshworks description is the one that text was made from (JFSHD-100, §3). A description edited in Jira,
+    or a Freshworks description edited during review (text, alt text or images; Freshworks polls do not reach Jira
+    then), makes the resume write the Jira text, and its `[Image: ...]` text replaces the `<img>` tags. After a
+    resume that kept the images the Freshworks description has no baseline, so with `syncInlineImages` the next
+    Freshworks poll may transfer the image to Jira once (at most one upload; an image inside a link arrives as
+    text).
+  - Retention can purge the resolved creation intent of a pair whose recovery is still pending (resolved, linked
+    intents are purged with the failed-job retention, default 30 days); the pair then turns into review as if it
+    never had a snapshot. Traced from code, not reproduced.
+- **Check:** `src/tests/dashboardLinkStatus.test.ts` (button rules, request bodies, outcomes, the read of the pair),
+  `src/tests/dashboardInbox.test.ts` (pushes on the Inbox), `src/tests/apiMigrationLinks.test.ts` (whitelist, states,
+  attention filter, read-only, `state` of the pair lookup),
+  `src/tests/linkedSweep.test.ts` (`pendingWork` and `isClosedLink` agree).
+
+## 14. A completed job is not proof that both records exist
+
+- **Rule:** `missingRemote` is set and cleared only by the queue worker. It is cleared only after
+  `SyncEngine.linkRecordsReadable` read both records of the pair with the pair's own rule (a ticket reported as
+  deleted or answering with another id counts as missing). Never clear it from a handler result.
+- **Why:** handlers return without contacting the other record on an unchanged checksum, a filter skip, conflict
+  suppression or a disabled rule; a job of another rule can match the same record; a swallowed 404 also
+  completes. Clearing the mark after any completed job re-admitted deleted pairs to the sweep and alerted again
+  on every sweep (JFSHD-99). The check runs under the job watchdog, and a failed check (429, 5xx, timeout) keeps
+  the mark without failing the job.
+- **Known remainders:** any 404 marks the pair, including a 404 from a sub-resource such as an attachment
+  download while both records exist (the next completed job then clears it again); a surviving-side job that does
+  reach the missing record still logs `FAILED` and sends a non-permanent alert on each attempt; a one-way rule
+  does not notice a deleted target while the source is unchanged. A pair with one surviving record cannot be
+  retired with link delete (409); an operator can unlink it instead (§17), which leaves the surviving record as
+  it is. The Inbox offers **Retire pair** only for `MISSING_REMOTE` pairs and calls the same link delete, so the
+  provider reads, not the mark, decide.
+- **Check:** `src/tests/missingRemoteProbe.test.ts`, `src/tests/missingRemote.test.ts`.
+
+## 15. Restoring an older database snapshot
+
+- **Rule:** a database restore (see [Deployment](deployment.md#restore-procedure)) must prefer the newest backup,
+  start with all integrations disabled, and be reviewed before integrations are re-enabled one by one.
+- **Why:** the snapshot lacks every `sync_links` row and creation intent created after it, and its
+  `polling_state` checkpoints are older. Polling then re-discovers records that were already synchronized
+  (their links are gone) and creates a second Jira issue or Freshworks ticket for each. The remote records made
+  after the snapshot still exist, so nothing in the database can tell the new records are duplicates.
+- **Check:** after a restore, compare the newest links and remote records before re-enabling; with rules that
+  create records, expect duplicates for everything created between the snapshot time and the restore.
+  Backups are only consistent per snapshot: never mix files (`sync.db` from one backup with `-wal` from another).
+  The same-site check (§18) only sees links and intents that are in the database, so it does not help here.
+
+## 16. Jira scoped tokens and service accounts go through the API gateway
+
+- **Rule:** a Jira connection with `cloudId` sends every REST call to `https://api.atlassian.com/ex/jira/{cloudId}`;
+  `baseUrl` stays the site URL and is still used for `/browse/` links and the site identity. `cloudId` is only
+  ever set by the server from `<baseUrl>/_edge/tenant_info`, never from a request body. On `api.atlassian.com`
+  the attachment downloader sends the credential only to paths under this connection's `/ex/jira/{cloudId}/`.
+- **Why:** scoped API tokens (the only kind a service account has) are rejected on the site URL. The gateway
+  serves every tenant on one origin, so the usual same-origin rule alone would let a crafted attachment URL take
+  the credential to another tenant's path. Using the gateway URL as `baseUrl` would write unbrowsable links into
+  Freshworks.
+- **Echo loop:** moving a connection to another account (e.g. a service account) changes the bot `accountId`.
+  An unchanged `serviceAccountId` sent with a changed `email` is resolved again from `/myself`. Comment copies the
+  *previous* bot posted no longer match the bot filter; with `technicalSignaturesEnabled: false` nothing else
+  marks them, so check a markerless integration after the switch. Switch by editing the existing connection: a
+  second connection to the same site is a separate link identity, guarded only by the same-site check (§18).
+- **Check:** `src/tests/jiraClient.test.ts`, `src/tests/attachmentDownloader.test.ts` and
+  `src/tests/connections.test.ts` (gateway cases); live: create the connection with a service account, then run
+  the attachment, inline-media and comment checks of `npm run test:live`.
+
+## 17. Unlinking must remove the pair's work and block re-discovery
+
+- **Rule:** removing a live link (`unlinkSyncLink`, also behind `retireSyncLink`) must, in the same
+  transaction, delete the pair's `PENDING` **and** `FAILED` jobs (matched by Jira key, Freshworks id or link id),
+  its `side_effect_intents` and the **resolved** creation intents of both records, matched by source **and** by the
+  record they created (`rekeyMovedJiraIssue` does not change an intent's source key, so an intent under a moved
+  issue's old key would otherwise survive and block every later manual link of its ticket). Unresolved intents stay: their
+  remote outcome is unknown and only an operator may decide it.
+- **Why:** a `FAILED` job left behind is replayed by `POST /api/queue/retry-all` against a pair that no longer
+  exists; an orphaned side-effect reservation keeps pointing at a deleted link; a resolved intent makes
+  `createWithRecovery` (`creationRecovery.ts`) return the old counterpart on the next creation, which silently
+  re-pairs the records the operator just separated. The same leftover intent, pointing at a record that is then
+  linked manually to something else, makes the next creation fail on the unique link constraint on every
+  attempt, so a manual link refuses a resolved intent of another source whose result names one of its records.
+- **Rule:** an unlinked record is re-discovered. Jira polling queues every key updated within the interval plus
+  five minutes, so the record changed just before the unlink is created again on the other side as a new record.
+  Historical migration calls the handlers directly. Suppression therefore lives in the no-link create branch of
+  both handlers (`isRecordIgnored`, after the rule is chosen, Jira also by issue id), not only in the poller. The rule
+  preview applies the same check (§10), so it does not propose a `CREATE` the sync would skip.
+  `suppressRediscovery` is required on the unlink API, so every caller decides; the dashboard defaults it on.
+- **Rule:** a manual link never re-binds an existing link: plain `INSERT`, both sides re-checked inside the
+  transaction (Jira also by issue id), never `saveSyncLink`, which upserts by the Jira side.
+- **Rule:** ignored records are scoped by rule; saving a rule whose Jira or Freshworks connection changed deletes
+  that provider's rows, so a record with the same key or id on the new connection is not skipped.
+- **Known remainders:** unlinking a pair with unfinished work
+  (review, creation recovery, a pending post-create step or marker cleanup) drops that work; a `syncintent`
+  marker can stay in a remote description, and once its intent is gone it is ignored. Without suppression a
+  re-created record is a new record, by design.
+- **Check:** `src/tests/apiUnlinkLive.test.ts` (cleanup counts; nothing left for `retryFailedJobs` and
+  `purgeExpired`; poll whose window covers a fresh update, migration and a moved Jira key create nothing with
+  suppression; without it a new record is created and the old pair is not restored; a manual link lifts the
+  suppression; `DELETE` also removes side-effect intents), `src/tests/apiManualLink.test.ts` (refusals write
+  nothing, a target-pointing resolved intent, the Jira-side link is never re-bound),
+  `src/tests/deleteIntegrationCleanup.test.ts`, `src/tests/schemaMigration.test.ts`.
+
+## 18. Two connections to the same site share one record identity
+
+- **Rule:** a record that is linked, or being created (an open creation intent, or a resolved one whose result was
+  never linked), through one connection counts as linked for every other connection of the same type with the same
+  `connectionSiteKey` (Jira `baseUrl`; Freshworks domain and platform), in any integration, enabled or not. A
+  Jira record also matches by issue id. `AppDatabase.sameSiteConnectionIds` lists those sibling connections and
+  `AppDatabase.findSameSiteHolder` finds the holding link or non-rejected intent (open intents first). A record that
+  a sibling's resolved creation produced counts too: a resolved, non-rejected intent of the opposite direction whose
+  rule has a sibling connection as its target connection and whose result names the record (Jira by key or issue id,
+  Freshworks by ticket id), as `insertManualSyncLink` already blocks it. Without that, a new rule would create a
+  second counterpart for such a record once its `syncintent` marker was removed from the description, and with the
+  marker still there it failed in `guardPendingCreationTarget` (`FAILED`, retries, alert) instead of skipping. The
+  connection itself, rejected intents and legacy `''` links are never matched.
+- **Rule:** a same-type connection whose stored configuration cannot be read (or whose site cannot be determined)
+  counts as the same site (fail closed, JFSHD-139): its links and intents keep blocking a second counterpart, and its
+  holder (`siteUnknown`) is described as `… whose configuration cannot be read, so it counts as the same Jira site`
+  (or `Freshworks account`). Holder names come from the `name` column, never from a read of the configuration (§25).
+  Such a connection may really be another site, where a resolved, unlinked intent is what stops a second POST once it
+  can be read again; on the same site, the same intent kept would let its rule recover a second link of the record
+  (the rule's own intent is exempt from the skip). So a resolved intent through such a connection, as the source of
+  either record or as its rule's target holding either record as its result (also a creation of this very pair), is
+  neither re-homed nor kept beside a new link: a manual link answers `409` for such a holder, and
+  `insertManualSyncLink` refuses it in its transaction too (`intentPending` with `siteUnknown`), whichever holder the
+  check before it met (`findSameSiteHolder` returns one). Rejected intents there do not block and are kept: the
+  transaction removes creation intents only on the rule's connections and the same-site connections that can be read.
+  The next step in these messages is to make that connection readable again (start with the key, replace its
+  configuration on the Connections tab, or restore a backup), never to link, unlink or resolve through it.
+- **Rule:** both handlers check it in the no-link create branch through `skipSameSiteRecord` (`handlerSteps.ts`)
+  twice: after the trigger filters, before the remote JQL and mapping calls, and again right before
+  `createWithRecovery`, with no `await` between that check and `beginCreationIntent`. A concurrent creation through
+  a sibling connection (another rule, bulk migration, manual link) has therefore stored its intent or link by then.
+  The record is `SKIPPED` with one log entry for every trigger, `POLLING` included
+  (`SKIPPED: Not creating a duplicate: …`), and the job completes: no `FAILED` entry, alert, retry or remote write.
+  The reason (`describeSameSiteHolder`) names the holder's integration, connection, link or intent and the next
+  step (for a created record: `… was created from … and never linked (intent …); link that pair manually`). The rule's own creation awaiting recovery (a non-rejected intent of this integration for the record) is
+  exempt: `createWithRecovery` then never POSTs. An intent of another rule on the same connection is not.
+- **Rule:** the rule preview applies the same check (`sameSiteSkipReason`) and reports `SKIP` (§10). A manual link
+  answers `409` for a record linked, or with an open intent, through a sibling connection, and
+  `insertManualSyncLink` repeats its link and intent checks over all same-site connections in its transaction. A
+  resolved, unlinked intent of a sibling whose configuration can be read does not block a manual link: linking
+  re-homes the record and deletes that intent, from either record of the pair (the created record's holder is let
+  through like a resolved source intent), even while its creation marker is still in the created record's
+  description (`guardPendingCreationTarget`
+  accepts the markers of the pair's own resolved creations; markers of open intents, rejected intents and other
+  records' creations still answer `409`). The leftover marker is inert once the intent is deleted. Resolving a creation intent answers `409` when its source or target is already linked through a sibling
+  connection.
+- **Rule:** one counterpart per record per site, whatever the target account: an issue linked through a sibling
+  Jira connection is not mirrored into another Freshworks account either (no fan-out). The `UNIQUE` constraints of
+  `sync_links` stay per connection; the same-site rule is enforced in code.
+- **Why:** on 2026-11-29 the switch to a Jira service account (§16) was made through a new connection to the same
+  site instead of editing the existing one, with a new rule on it while the old rule was disabled. Link identity
+  was scoped by connection only, so the new rule saw the issues already linked by the old rule as unlinked and
+  created duplicate Freshdesk tickets for them.
+- **Move procedure:** prefer editing the existing connection (§16). To move a pair to a rule on a sibling
+  connection, unlink it on the old rule without suppression, then link it manually on the new rule (initial
+  direction `NONE`).
+- **Known remainders:** deleting a rule, or unlinking without linking again, forgets its pairs for every rule.
+  `connectionSiteKey` compares addresses, so two addresses of one site (`http` and `https`, a `*.jira.com` alias,
+  a custom domain, a Data Center context path) count as different sites. After `PUT /api/connections/:id` with
+  `confirmSiteChange`, the connection's links join the new site's group; so do those of a connection whose unreadable
+  configuration is replaced (§25), which needs the confirmation whenever it has links or intents. Locks stay per connection (the
+  synchronous second check covers the race). The migration dry run's `alreadySynced` count stays per connection;
+  the real run skips and reports the reason. The Freshworks poller still queues such tickets, which keeps the skip
+  visible. Unlike this skip, the skip of a record linked under another integration on the same connection writes
+  no log entry for `POLLING`. A resolved, unlinked intent whose created record is read through the SAME connection
+  by another rule (for example two rules on one shared Freshworks connection) is not a same-site holder; only the
+  `syncintent` marker in the created record protects it, through `guardPendingCreationTarget` in the handlers (a
+  `FAILED` job, not a skip), and the rule preview, which does not call `guardPendingCreationTarget`, shows `CREATE`
+  for it. This predates the same-site guard.
+- **Check:** `src/tests/connections.test.ts` (a linked issue, also under a moved key, and a linked ticket; open,
+  resolved and rejected sibling intents; concurrent creations through two same-site connections, in both directions; the rule's own
+  recovery, while another rule's intent on the same connection does not exempt; a record a sibling's resolved
+  creation produced, with and without its marker, in both directions; no fan-out; a trigger-filtered record; `findSameSiteHolder` matching;
+  an unreadable sibling connection, also one whose configuration has no site, counted as the same site for its links,
+  open and resolved intents and created records, with `siteUnknown` and its wording),
+  `src/tests/jiraFreshservice.test.ts` (another Jira connection that cannot be read does not block a creation), `src/tests/apiManualLink.test.ts`
+  (same-site refusals, re-homing over a sibling's or the rule's own resolved intent from either side, also with its
+  marker still in the description, re-homing a sibling-created pair from the created record's side and refusing that
+  record with another counterpart, the transaction re-check; a resolved intent through a connection that cannot be
+  read refused and kept, from either side, also when a readable sibling's resolved intent is the holder met first or the
+  pair's own creation went into a connection that cannot be read, and the transaction refusing such an intent in both
+  directions and removing only the intents of readable same-site connections), `src/tests/rulePreview.test.ts`, `src/tests/creationIntentApi.test.ts`; live: `Not creating a duplicate` entries
+  in `sync_logs` under the new rule.
+
+## 19. Dashboard frontend
+
+- **Rule:** the dashboard root is `<body x-data="syncApp()">` with no `x-init="init()"`. Alpine 3 calls an
+  `init()` method of an `x-data` object itself; an `x-init` that calls it again runs it twice.
+- **Why:** until JFSHD-126 the body had both, so every page load started two 4-second polling loops, registered every
+  `$watch` twice and sent each initial request twice (the health widget refreshed about every 8 s instead of 16 s).
+- **Check:** `src/tests/dashboardBindings.test.ts` (no `x-init` on the `syncApp()` root, no `x-init` that calls
+  `init()`); in the browser, one `GET /api/session` per load and one `/api/stats` request every 4 s.
+- **Rule:** every dashboard request goes through the API client the `syncApp()` object was created with
+  (`syncApp(api = createApiClient())`, `api.request(...)`). The client refuses other origins and paths outside
+  `/api/`, sends the session cookie without following redirects, and after the first 401 redirects once to
+  `/login?expired=1`; its `redirecting` flag stops the 4-second poll. It reads `window`, `fetch` and `URL` when a
+  request is made, never when it is created, and keeps its state in a closure (`request` works unbound).
+- **Why:** a module-level redirect flag and a global `apiRequest` cannot be replaced per test once the code is bundled,
+  and the tests stub the network through `context.apiRequest` (`src/tests/helpers/dashboardHarness.ts`).
+- **Check:** `src/tests/dashboardApiClient.test.ts`; no bare `apiRequest(` in the dashboard code.
+- **Rule:** the theme script (`src/web/theme.ts`, `/assets/theme.js`) is the first `<script>` in `<head>` of
+  `index.html` and `login.html`, a plain blocking `<script src>` without `defer`, `async` or `type`. It is public
+  (the login page needs it before a session exists).
+- **Why:** it must set the `light`/`dark` class before the first paint; a deferred or module script lets light mode
+  flash dark.
+- **Check:** `src/tests/dashboardAssets.test.ts`, `src/tests/sessionAuth.test.ts` (served without a session).
+- **Rule:** browser code lives in `src/web` and is built by `npm run build:web` (`scripts/build-web.mjs`) into the
+  generated, git- and docker-ignored `public/assets`. `src/web` is excluded from both `tsconfig.json` and
+  `tsconfig.build.json` (the build config replaces `exclude`, it does not extend it), has its own
+  `src/web/tsconfig.json` (DOM types, `types: []`), and the Dockerfile's `web` stage runs `npm run build:web`, whose
+  `public/assets` the runtime image copies (§26). Tailwind scans `src/web/**/*.ts`, so class names in browser code must be complete literals
+  (`'text-red-400'`, never `'text-' + color + '-400'`); it also reads comments, so a word such as `inline` in a
+  comment adds an unused utility (compare `public/tailwind.css` before and after a move). Never import `src/web` from `src/tests` or server code:
+  `exclude` does not apply to imported files, so DOM code would enter the server program; tests run the built
+  bundle (`builtAsset` in `src/tests/helpers/dashboardHarness.ts`).
+- **Why:** a missing step ships an image without the dashboard code while the CI health check, which only probes
+  `/api/health`, stays green; a purged class silently loses its style.
+- **Check:** `npm run build`; the CI docker job fetches `/assets/theme.js` from the container; the dashboard tests
+  fail with `run "npm run build:web"` when `public/assets` is missing or stale.
+- **Rule:** `public/index.html` has no inline script. The dashboard code is bundled from `src/web/dashboard.ts` into
+  `/assets/dashboard.js`, a classic `<script src>` (no `defer`, `async` or `type="module"`) at the end of
+  `<body>`; only that entry has a side effect: it assigns `syncApp`, `lineChart` and `createApiClient` to
+  `globalThis`, which the `x-data` attributes call. The bundle is strict-mode code (esbuild follows `strict` in
+  `src/web/tsconfig.json`). `/assets/dashboard.js` is served only with a session (401 otherwise, `no-store`), like
+  `index.html`: it holds the API map and tenant field ids. `theme.js` and `login.js` stay public.
+- **Why:** Alpine (`defer` in `<head>`) starts right after it runs; a deferred or module dashboard script would run
+  later and leave a blank dashboard, while the CI health check stays green.
+- **Check:** `src/tests/dashboardAssets.test.ts` (script order), `src/tests/sessionAuth.test.ts` (gating, including
+  path variants); the dashboard tests run the shipped bundle.
+- **Rule:** the pages have no inline `<script>`, `on*=` handler or `javascript:` URL, and the Content Security Policy
+  (`src/services/http/securityHeaders.ts`) is `script-src 'self' 'unsafe-eval'`. `'unsafe-eval'` stays while the
+  dashboard uses the standard Alpine.js build (its `x-*` expressions are evaluated); dropping it needs the Alpine CSP
+  build and expressions it can parse. `style-src` keeps `'unsafe-inline'` for the `<style>` blocks and `:style`.
+- **Why:** an inline script is blocked without an error the CI notices; the page just stays blank or unstyled.
+- **Check:** `src/tests/apiHardening.test.ts` (exact policy), `src/tests/dashboardAssets.test.ts` (no inline script or
+  handler); in the browser, no CSP violation in the console on `/login` and `/`.
+- **Rule:** `syncApp()` (`src/web/app.ts`) builds the dashboard object from part factories with `compose()`
+  (`src/web/compose.ts`), which copies property descriptors and refuses a member defined twice. Never merge parts
+  with a spread, `Object.assign`, a class or a prototype; each part returns a fresh object, and `App` is an
+  `interface` (a type alias over the parts is circular). Only one part defines `init`.
+- **Why:** a spread or `Object.assign` reads every getter once and stores the value, so the markup stops updating
+  and the `activeSweepChoice` setter is lost; prototype methods are not own keys, which the tests and Alpine's
+  reactivity rely on.
+- **Check:** `src/tests/dashboardShape.test.ts` (members by kind, live getters, the setter, `compose()`).
+- **Rule:** a page that refreshes loads only while it is shown, entered and left through the tab watcher in `shell.ts`
+  (`open…Page`/`leave…Page`). The Inbox adds no `setInterval` of its own (the Queue page keeps its 10-second refresh
+  while it is shown): it reloads on the 16-second health tick only while it is the current tab, and after its own
+  actions; its sidebar badge reads `inbox.total` of the health report, not a request of its own. Leaving a page bumps
+  its sequence counter, so a late answer is dropped.
+- **Why:** every open dashboard runs these requests, and the health and Inbox evaluations run synchronously on
+  SQLite in the server's event loop; a loader per page in the background multiplies that work.
+- **Check:** `src/tests/dashboardWriteSafety.test.ts` (the 4-second interval, plus the Queue refresh on the Queue tab;
+  each watcher once), `src/tests/dashboardInbox.test.ts` (loads only while shown, every fourth tick).
+- **Rule:** bind `:disabled` to a real boolean (`!!expr`) when the expression is a property read that can be
+  `undefined`, such as a per-row entry (`inboxResolve[intent.marker]?.busy`).
+- **Why:** with the vendored Alpine 3.13.3 a property read that yields `undefined` (`o.y`, `o[k]?.busy`) leaves the
+  control disabled (`disabled="disabled"`), while a literal `undefined` or `false` does not. The Inbox Resolve form
+  was disabled before its first use until its bindings got `!!`.
+- **Check:** `src/tests/dashboardInbox.test.ts` (every dotted `:disabled` of the Inbox block starts with `!!`); in the
+  browser, a new form is enabled before its first use.
+- **Rule:** every confirmation goes through `askConfirm` (`src/web/parts/confirm.ts`) and the one top-level
+  `<dialog id="confirm-dialog" x-ref="confirmDialog">` of `index.html`, never the browser's `confirm()` or
+  `window.confirm()`. Busy guards stay in front of the question, busy markers are set only after a yes, and a no
+  sends nothing and changes no state. The actions that leaving a page silences (`pushLink`, `unlinkLink`,
+  `retireLink`) read `linkPushSeq` before they ask and send nothing when the page was left while the dialog was
+  open. A method that asks only sometimes has no `await` on the path that does not ask (`applyRuleTemplate` on an
+  untouched form applies at once). The dialog is never nested in another `<dialog>`: it opens with `showModal()` from
+  `askConfirm` (no `$watch`) above the wizard or the connection dialog that asked, and Esc closes only it. Its
+  `@close` answers no only while it is closed (`$el.open || answerConfirm(false)`), so a late close event cannot
+  answer a newer question; a second question answers the open one no.
+- **Why:** `confirm()` blocks the page and cannot show what an action deletes. Once the question is asynchronous, the
+  page or the busy state can change while it is open, so the order guard, question, send no longer holds by itself.
+  Without the element (`$refs` unset) `askConfirm` answers no, so a broken page never runs a destructive action.
+- **Check:** `src/tests/dashboardConfirm.test.ts` (yes, no, a second question, no element, Esc and backdrop, one
+  open question per dashboard object, the markup, no `confirm(` in `src/web`, the pages or the bundle, the impact
+  details of each confirmation). The other dashboard suites replace `app.askConfirm` with a recorder, the same seam
+  as `app.notify`: `dashboardWriteSafety.test.ts` counts the confirmations in front of every write and declines
+  each, `dashboardLinkStatus.test.ts` and `dashboardManualLink.test.ts` leave the page while the dialog is open.
+- **Rule:** the rule editor closes only through `requestCloseWizard(after?)`: the backdrop, the X button, Cancel,
+  "Open connections" (which switches tab in `after`) and Esc (`@cancel.prevent`). Only a successful save sets
+  `wizardOpen` false directly (and clears `wizardBaseline`). The baseline is `wizardSnapshot()`, taken at the end of
+  `openWizardNew`, `openWizardEdit` and `openWizardDuplicate`: the save body from `wizardPayload()` (the builder
+  `saveWizardIntegration` sends), normalised for the comparison only: keys sorted, `''`, `null`, `[]` and a missing
+  key equal, a numeric string equal to its number, `isCustom` dropped and unset `syncOnCreate`/`syncOnUpdate` of field
+  rows read as true. A changed form asks (`Discard unsaved changes?`, the changed wizard stages as details) and closes,
+  then runs `after`, only on a yes. `isWizardDirty()` is a method, not a getter. A cancel the browser does not let the
+  page prevent (`$event.cancelable` false) is not asked about: the dialog closes, and `onWizardDialogClosed()`
+  (`@close`) shows a form with changes again with `showModal()` and asks; a close of our own reaches it with
+  `wizardOpen` already false.
+- **Why:** every close path used to set `wizardOpen = false`, so Esc or a stray backdrop click lost all edits.
+  Comparing the raw form would ask about edits nobody made: opening the field settings fills row defaults, a select
+  bound with `x-model.number` turns `'5'` into `5` when the same option is picked again, and the save trims filters and
+  drops empty rows anyway. Chrome's close watcher does not let a page cancel a repeated Esc without user activation in
+  between; asking from that cancel would open the question below the wizard that `@close` shows again.
+- **Check:** `src/tests/dashboardWizardGuard.test.ts` (clean closes after opening a new, edited or copied rule; no
+  change after the metadata loads, the field settings, row flags, number/string flips, empty rows and spaces; the
+  changed stages; Keep editing, Discard changes and `after`; a save closes without asking; the re-open after a browser
+  close; the markup and its expressions), `dashboardWriteSafety.test.ts` (a declined discard sends nothing). In the
+  browser: Esc twice quickly on an edited rule leaves the editor and the question on screen.
+- **Rule:** Duplicate (`openWizardDuplicate`) opens a copy through `openWizardEdit`, then deletes `id`, `createdAt` and
+  `updatedAt` (never `''`), names it `<name> (copy)` and sets `enabled: false`; `wizardDuplicate` changes the title
+  and hides the template picker. The rule's ignored records are not copied.
+- **Why:** the save upserts by `id`, so a copy that kept it would overwrite the original rule. An enabled copy on the
+  same connections and project matches the same records: it skips every record the original links (linked under
+  another integration, no log entry for `POLLING`) and new records go to whichever rule handles them first, so the
+  copy starts disabled until its project, issue type or filters differ.
+- **Check:** `src/tests/dashboardWizardGuard.test.ts` and `dashboardWriteSafety.test.ts` (the copy's save body has no
+  `id`), `src/tests/connections.test.ts` (an enabled copy creates and writes nothing for the original's records).
+
+## 20. Provider rate limits are per site; pacing never throws
+
+- **Rule:** an HTTP 429 pauses the site it came from, never the process. `RateLimitPause`
+  (`src/services/queue/rateLimitPause.ts`) is addressed by connection id, but `SyncEngine.getClients` registers every
+  connection under `type + connectionSiteKey`, so connections to the same site (§18) share one pause and one pacer.
+  The queue worker, polling and historical migration all go through `applyRateLimit`: pause the site, then park the
+  PENDING jobs of every integration using it (`parkQueueJobsForConnections`), each site until its own end.
+- **Why:** Freshworks counts its limit per domain and Jira Cloud per tenant, so a pause per connection lets a sibling keep
+  hitting an exhausted limit, while one pause for the process (before JFSHD-123) let a 429 from one tenant stop every
+  unrelated integration for up to 15 minutes.
+- **Check:** `src/tests/queueRetryPolicy.test.ts`, `src/tests/pollingRobustness.test.ts`, `src/tests/clientReuse.test.ts`.
+- **Rule:** a rate limit never consumes an attempt and never moves a job to FAILED. Parking leaves attempts, priority,
+  dedup key and last error alone, a job claimed while one of its connections is paused is postponed with
+  `postponeJob`, and the worker then goes straight on to the next job (`processNext` returns `true`).
+- **Why:** a FAILED job of a closed pair waits a day for the next closed sweep (§12), and a failed push costs attempts,
+  log entries and an alert (§13).
+- **Check:** `src/tests/queueRetryPolicy.test.ts`, `src/tests/resyncQueue.test.ts` (`attempts` stays 0).
+- **Rule:** attribution depends on the error. Clients built by `getClients` tag every axios error with
+  `err.connectionId`; code that rebuilds a provider error must keep `response`, `connectionId` and only an allowlist of
+  rate-limit headers (`retry-after`, `x-ratelimit-reset`; never `location`), as `getAttachmentMediaId` and
+  `throwSideEffectFailures` do. An untagged 429 pauses both connections of the integration (polling: the connection of
+  the direction), which is safe but wider.
+- **Why:** an error without its connection pauses more than needed; an error without `response` is not a rate limit at
+  all and consumes attempts.
+- **Check:** `src/tests/jiraClient.test.ts`, `src/tests/sideEffectRecovery.test.ts`, `src/tests/migrationEngine.test.ts`.
+- **Rule:** pacing waits inside the axios request interceptor, before the request is sent, at most 10 s per request, and
+  never throws. Freshworks: below 20% of `X-Ratelimit-Total` remaining, requests are spaced at the steady per-minute
+  rate; at none remaining the site is held until the window ends (Freshdesk's `X-RateLimit-Account-Window-End-At`,
+  otherwise 60 s; a 429 with `Retry-After` is left to the caller's pause and ends an earlier hold, so the provider's
+  shorter answer wins; an empty `Remaining` counts as not sent), which the scheduler (claim, polling,
+  migration) waits out like a pause, not the request. Jira:
+  `X-RateLimit-NearLimit: true`, or less than 20% of `X-RateLimit-Limit` remaining, delays the next request to the
+  next second.
+  `stop()` (start of shutdown) ends pacing so the 60 s drain is not spent waiting.
+- **Why:** a 429-shaped error from pacing would mark a creation intent `rejected` and allow a second POST (§7); long
+  in-request waits would eat the 120 s polling direction budget, the 15-minute job watchdog and the shutdown drain.
+- **Check:** `src/tests/queueRetryPolicy.test.ts` (pacing arithmetic), `src/tests/freshClient.test.ts` and
+  `src/tests/jiraClient.test.ts` (real axios over a loopback server: stubbing `.client` removes the interceptors).
+  Seen live on 2026-11-29 (sandbox): Freshdesk sends `X-Ratelimit-Total`/`X-RateLimit-Remaining` as decimals (`50.0`)
+  plus the `X-RateLimit-Account-*` window on every response; Jira Cloud through the API gateway with a scoped token
+  sends `X-RateLimit-Limit`/`X-RateLimit-Remaining` (per-second burst) and `RateLimit-Policy: "jira-burst-based"` but
+  no `X-RateLimit-NearLimit` while far from the limit, hence the 20% fallback. Freshservice was not checked live.
+- **Known remainders:** clients built per request in `src/routes/api.ts` (connection checks, metadata, auto-map) and
+  attachment downloads (`attachmentDownloader`) are not paced, and a downloader 429 is not classified as a rate limit;
+  429s swallowed by `getEditMeta`, `createRemoteLink` and `linkRecordsReadable` feed pacing but pause nothing;
+  `creationRecovery.ts` drops `response` from a failed marker lookup, so a 429 there consumes an attempt; address
+  aliases split one site into two buckets (§18); pauses live in memory (parked `scheduled_at` survives a restart);
+  `retry-after: 0` still means 60 s unless an `X-RateLimit-Reset` (ISO date, or digits: a Unix time when above 10^9,
+  otherwise seconds) gives the delay; a job already running while its Freshworks site is held is only spaced and meets
+  the normal 429 path; a process killed during a pacing wait inside a create leaves an intent that needs
+  reconciliation, as a kill during the HTTP call does.
+
+## 21. Jira's issue key has two field ids
+
+- **Rule:** every check for "this mapping's Jira field is the issue key" goes through `isJiraIssueKeyField`
+  (`src/services/sync/fieldMappers.ts`), which accepts `key` and `issuekey`, with or without a `fields.` prefix. The
+  value comes from `issue.key`, never from `issue.fields`. The key is read-only in Jira, so Freshworks to Jira
+  skips it. The custom/snapshot record stays keyed by the mapping's own `jiraField`. Trigger filters
+  (`matchesCondition` in `src/services/sync/triggerFilters.ts`) read the key the same way.
+- **Why:** the wizard lists Jira fields from `/rest/api/3/field`, where the key is `issuekey` (name "Key"); older
+  rules, tests and the external importer use `key`. A check for `key` alone made an `issuekey` mapping read an
+  undefined `issue.fields.issuekey`, so nothing was sent to Freshworks on create, and a trigger filter on `issuekey`
+  saw an empty value (EQUALS never matched, IS_EMPTY always did).
+- **Check:** `src/tests/fieldMappingEdgeCases.test.ts` covers both ids (create payload, snapshot extraction, no write
+  back to Jira); `src/tests/triggerFilterGroups.test.ts` covers filters on `key`, `issuekey` and `fields.key`.
+
+## 22. The Inbox aggregates; it never adds a way around a gate
+
+- **Rule:** the Inbox (`src/services/health/inbox.ts`: `GET /api/inbox` and the `inbox` counts of
+  `GET /api/health/details`) only reads. Pairs go through `linkRow` (`src/services/sync/linkRow.ts`), the whitelist
+  `GET /api/links` uses (§13); jobs are returned without their payload (entity ids are extracted in SQL) and creation
+  intents without `remote_result` or `source_snapshot`; every stored error goes through `redactError`
+  (`src/services/http/logSafety.ts`). No `needsCreationRecoveryReview` (it writes), no `getClients`, no provider call.
+  Connection reads for record URLs go through `connectionReader`, which gives null for credentials it cannot read, so a
+  database with encrypted rows and no key never makes the Inbox or `GET /api/links` answer 500.
+- **Rule:** every Inbox action is an existing gated path: pushes and resumes through `linkPushOptions`/`pushLink` (§13),
+  Unlink through `unlinkLink` with suppression on by default (§17), **Retire pair** through the verifying
+  `DELETE /api/integrations/:id/links/:linkId` and only for `MISSING_REMOTE` pairs (§14), Resolve through
+  `POST /api/integrations/:id/creation-intents/resolve`, which checks the marker (no reject, no reservation delete),
+  Retry and Dismiss through the per-job queue routes, rule and connection fixes in the existing wizard and dialog
+  (a whole-rule save, never a partial `POST /api/integrations`). Retry is offered (`retryable`) only for a
+  `POLL_SYNC` job of an existing rule whose pair is neither `NEEDS_REVIEW` nor `MISSING_REMOTE`; a `MANUAL_SYNC` or
+  `RESYNC_LINK` job is never replayed from the Inbox, and `note` says what to do instead.
+- **Why:** replaying a manual job skips the button rules of §13 (a push against the master side, a push that throws);
+  a retry under review or with a missing record fails again and costs attempts, `FAILED` log entries and an alert; a
+  resolve without the marker check or a deleted reservation can create a duplicate (§5, §7).
+- **Rule:** each `FAILED` job counts once. A listed pair owns the `FAILED` jobs of its dedup keys (`pollJobKey` of
+  both records, `resyncJobKey`), a listed intent the `POLL_SYNC` job of its source; pairs take keys first, and
+  `counts.jobs` is `queue.failed` minus the owned jobs. A job without a dedup key (`MANUAL_SYNC`, legacy rows) is
+  always listed on its own. The queue writers and the Inbox build keys with the same helpers (`pollJobKey`,
+  `resyncJobKey` in `src/db/database.ts`); a new key format must go through them.
+- **Rule:** the counts run inside `GET /api/health/details`, every 16 s per open dashboard, synchronously on SQLite. They
+  never read every `queue_jobs` payload or every `sync_links` metadata into JavaScript: candidate pairs are pre-filtered
+  in SQL by the quoted keys of the two flags (`FLAGGED_LINK_SQL`, a superset that `linkState` then decides), and
+  failed jobs are counted by dedup key. A new flag that makes `linkState` return `NEEDS_REVIEW` or `MISSING_REMOTE`
+  must be added to `FLAGGED_LINK_SQL` in the same change.
+- **Rule:** side-effect reservations and unresolved creation intents count only after `STUCK_AFTER_MS` (the 15-minute
+  job watchdog, `DEFAULT_JOB_TIMEOUT_MS`), an intent earlier when its job failed. A younger one is still in flight;
+  counting it would make the badge flicker on every creation and delivery.
+- **Rule:** the Inbox has no timer of its own (§19): the badge reads the health report, and the page reloads only while
+  it is shown.
+- **Rule:** health polling problems, Inbox polling items and the `sync_hub_polling_*` gauges of `/api/metrics` cover
+  the same directions: those a rule whose configuration parses still polls (`pollsDirection` in
+  `src/services/health/healthReport.ts`). A direction dropped from a rule keeps its `polling_state` row, so its
+  checkpoint survives a switch back, but none of the three reports it. The gauges are not filtered by enabled,
+  connections, schedule or a maintenance pause, so the series stay stable; alert rules join
+  `sync_hub_integration_active` for that.
+- **Why:** a frozen `lastError` or last-success time of a direction nobody polls fired Prometheus alerts for good while
+  health said everything was fine (JFSHD-141).
+- **Known remainders:** pending work recorded only in the link metadata is not listed (§12); a `FAILED` job whose key
+  names a record the pair no longer has (a moved Jira key) is listed on its own, still counted once; after an intent is
+  resolved, its old `FAILED` jobs stay until dismissed and are listed on their own unless their pair is listed; a job's
+  `lastError` can contain provider field text, as on the Queue page; a rejected intent that a later attempt re-uses
+  keeps its `created_at`, so that creation is listed while its new request runs (seconds) and at once when that
+  request's answer is lost; an integration row whose configuration cannot be parsed is one `rules`
+  health problem and one Inbox rules item (`invalid: true`, listed enabled or not), and its `POLL_SYNC` jobs carry the
+  note `The rule of this job has invalid configuration; restore or delete the rule first`; its jobs, pairs and creation
+  intents carry its name (taken from the row's `name` column), but its intents have `ruleEnabled: false` whatever its
+  `enabled`, because polling and sync skip it; see §25.
+- **Check:** `src/tests/inbox.test.ts` (groups and thresholds, the pre-filter superset, each failed job once, the retry
+  notes, caps and order with exact counts, an unavailable group, the key helpers, an item for every health problem,
+  a rule with invalid configuration, its pairs and intents named, also disabled and while paused),
+  `src/tests/inboxApi.test.ts` (read-only byte snapshot, no metadata, payload, snapshot or unredacted error, encrypted
+  rows without the key, a corrupt rule row), `src/tests/observability.test.ts`
+  (one `rules` problem per corrupt row; a dropped direction in health, the Inbox count and the polling gauges),
+  `src/tests/apiSurface.test.ts` (`GET /api/links` with a pair of a corrupt
+  rule), `src/tests/dashboardInbox.test.ts`, `src/tests/dashboardWriteSafety.test.ts`.
+
+## 23. The maintenance pause holds work; it never fails or advances it
+
+- **Rule:** the global maintenance pause (setting `maintenance_paused`, `src/db/maintenance.ts`, `POST /api/settings/maintenance`)
+  is checked by each background loop before it starts work, through the `isPaused` option the server wires to
+  `maintenanceState(db).paused`. The queue worker checks it at the top of `processNext`, **before** `claimNextJob`: no
+  claim, no attempt, no `postponeJob`, no outcome counted, no `last_error`; a job that is already running finishes
+  normally (it may be in the middle of a creation, §5/§7). Never pause by `QueueWorker.stop()`/`start()` (the stop waits
+  up to the watchdog, a start during a running job leaves two tick chains, a start after a watchdog trip is a no-op) or by
+  `parkQueueJobsForConnections` (it rewrites `scheduled_at` and breaks the queue order).
+- **Rule:** polling checks the pause at the top of `scan`, before each rule and each direction, and in `isActive`. A
+  direction that is reading pages stops when its current page request returns, without queueing that page and without
+  `completePollingCycle` (§8: the checkpoint never moves past what was queued). Nothing writes `polling_state` while
+  paused; in particular the no-clients branch (also for a connection that cannot be read) does not call
+  `failPollingCycle`. Keep `PollingService.stop()` for shutdown only (it sets `stopping`, which `start()` must clear).
+- **Rule:** historical migration refuses a start with 409 while paused (also when the pause began while the start
+  counted the items); a dry run only reads and stays allowed. A running task waits in `waitForRateLimit` before each
+  page fetch and each item sync, in 1 s slices so cancellation and shutdown are noticed; it stays `RUNNING`, so
+  connection changes of its rule still return 409. An item whose sync already began finishes it with all its writes,
+  like a running queue job; `queue.processing` does not count it.
+- **Rule:** manual pushes, resyncs, retries, `POST /api/sync/manual`, creation-intent resolutions and the initial sync
+  of a manual link are accepted while paused; their jobs wait in the queue and run after the resume against the state
+  then (normal queue semantics, §13). Rules keep `enabled`.
+- **Rule:** a route that writes to Jira or Freshworks inside the request, not through the queue, must refuse while
+  paused, because no loop can hold it. The only one is the manual link with pairing artifacts
+  (`POST /api/integrations/:id/links`, `pairingArtifacts` defaults to true: ID fields, remote link, pairing comment and
+  note): 409 after the 404 of an unknown rule and before any provider call. Without artifacts the link only reads, stores
+  the pair and queues its initial sync, which waits, so it stays accepted. The creation-intent resolution only reads and
+  queues. A new route that writes inline needs the same check, and the docs must not promise more than the loops hold.
+- **Rule:** health, the Inbox and metrics must not report the pause's own waiting as problems, and must agree.
+  `buildHealthReport` reads the setting once into `report.maintenance`; polling directions are not monitored while
+  paused (rows keep their data, `stale: false`), and `isQueueStale(report, nowMs)` is the one predicate for the
+  waiting-queue problem and the Inbox `QUEUE_STALE` item. The Inbox reads the pause from the same report, never from
+  the database again (§22). After a resume, polling staleness counts from `max(lastCompletedAt, resumedAt)` and the
+  queue wait from `min(age, now - resumedAt)`, so the backlog has the usual window to drain. The pause is not a
+  `HealthProblem` (any problem makes the report `degraded` and needs an Inbox item) and not an Inbox item (it would
+  count in the badge): the dashboard banner and the status label show it. `sync_hub_maintenance_paused` is 1 and
+  `sync_hub_integration_active` 0 while paused; the raw queue-age and polling gauges stay raw, also after the resume, so
+  `sync_hub_maintenance_resumed_timestamp_seconds` (0 before the first resume) lets alert rules count from the resume
+  as health does (`unless on() (time() - sync_hub_maintenance_resumed_timestamp_seconds < 900)`, docs/deployment.md; 900 s is
+  the queue grace, health's polling grace is max(3 × interval, 600 s)).
+- **Why:** a pause that consumed attempts or failed jobs would send alerts and leave closed pairs' work for the daily
+  sweep (§12, §20); a pause that advanced a checkpoint would lose the changes made during it (§8); a pause that raised
+  problems would turn health `degraded` and fill the Inbox badge for a state the operator chose.
+- **Rule:** the pause is persisted, so a restart while paused stays paused (the server logs a warning at startup), and
+  it is read on every check, so no in-memory copy can disagree with the route.
+- **Known remainders:** a provider request already in flight when the pause starts completes, and a polling failure it
+  causes is recorded as usual; a migration item whose sync had begun finishes, and nothing shows it (`processedItems` changes only
+  after the item's whole sync, and a cancel marks the task `CANCELLED` while that item still completes), so a window that
+  allows no write at all needs migrations cancelled well before it; a manual link that passed the check just before the pause
+  began still writes its artifacts; unresolved creation intents and side-effect reservations whose retry job waits behind
+  the pause count in the Inbox once they are 15 minutes old (§22), because they really are unresolved.
+- **Check:** `src/tests/maintenancePause.test.ts` (setting semantics and invalid rows, routes, the manual link 409 and
+  the link without artifacts, worker, polling, migration, health with the post-resume grace, Inbox, metrics with the
+  resume timestamp), `src/tests/serverLifecycle.test.ts` (persists across a restart, the started worker claims nothing
+  until the resume, and the server's polling and migration engine hold too), `src/tests/dashboardHealth.test.ts`
+  (banner, status label), `src/tests/dashboardWriteSafety.test.ts`.
+
+## 24. Poll Now asks the scheduler; it never bypasses a gate
+
+- **Rule:** `POST /api/integrations/:id/poll` only records an in-memory request (`PollingService.requestPoll`, keys
+  `integrationId:direction`); the scheduler, which looks every second, takes it. The route never calls `runOnce()`: a pass
+  can run for minutes, and a `scan()` rejection outside the timer's `catch` is an unhandled rejection, which is the
+  fatal shutdown path of `src/server.ts`.
+- **Rule:** a request makes its direction due whatever `nextRunAt` says, and nothing more. The operating hours, the site's
+  rate limit (§20) and the maintenance pause (§23) are checked first; the request is consumed only when the direction is
+  taken, after those checks and before the first provider call, and put back when that cycle is abandoned without
+  `completePollingCycle` or `failPollingCycle` (a pause that starts, a rule disabled or redirected during it; the next
+  scan drops the key again if the rule no longer polls the direction, and `stop()` is not undone). Otherwise the
+  operator's request is lost while `next_run_at` is unchanged. The route refuses up front what the scan would otherwise
+  hold silently: 409 while paused, for a disabled rule, without clients, when a connection of the rule cannot be read
+  (the `ConnectionUnreadableError` message, §25), outside the UTC hours (`reason`,
+  `nextAvailable`) and when every polled site is rate limited (`pausedUntil`); 503 when polling is not running.
+- **Why:** discovery outside the hours only queues `POLL_SYNC` jobs that `assertWithinSchedule` defers anyway; a call to a
+  rate-limited site earns another 429; the pause must hold every loop. Unlike manual pushes and resyncs (§23), Poll Now
+  queues nothing a pause could hold, so it is refused instead of accepted.
+- **Rule:** a request made while a cycle of the rule runs must survive that cycle. The cycle has already consumed its
+  request and then writes a later `next_run_at` in `completePollingCycle` (or `failPollingCycle`), so writing
+  `next_run_at = now` from the route would be lost; the in-memory key is not. `PollingService.current` (set for the
+  direction being polled, cleared in a `finally` that also covers the early `continue`s) makes the answer
+  `running: true` (and `coalesced: true`), and the `Set` makes repeated clicks one follow-up cycle. A request that is
+  pending but not taken yet (a rate limit, the hours, a pass busy with other rules) answers `coalesced: true` with
+  `running: false`: it still runs once, nothing follows anything, and the dashboard must say so.
+- **Rule:** requests live in memory only. They are dropped at the next pass when the rule is deleted or disabled or no
+  longer polls that direction, and by `stop()`. Do not persist them: the first pass after a start polls every due
+  direction anyway. A forced cycle is a normal cycle: its cursor is the start of the pass (§8), and a sweep runs only
+  when due (§12).
+- **Rule:** the rule row reads last and next poll from the health report (16-second refresh, plus one `setTimeout` read
+  five seconds after a Poll now), never from a new interval (§19). Per-rule counts are the sibling `summary` of
+  `GET /api/integrations`, never fields on the rule objects: `toggleIntegration` posts a row back as it is and the wizard
+  copies it. `summary.pendingJobs`/`failedJobs` count exactly what `deleteIntegration` deletes; keep the two queries
+  in step. The summary is reloaded when the Integrations tab is entered, and the delete question reloads it before it
+  asks: counts shown as facts right before a destructive action must not be hours old, and a failed reload gives the
+  uncounted wording, never the older numbers.
+- **Known remainders:** the dashboard's Next poll does not evaluate the operating hours (it shows "due" outside them; the
+  row shows the hours); a request accepted just before a gate closes waits until it opens; while a pass is busy with
+  other rules (each direction up to its 120 s budget) the request waits for them. After a restart Poll Now skips the
+  persisted 429 backoff: `RateLimitPause` lives in memory and is empty, while the `next_run_at` that `failPollingCycle`
+  wrote from the 429 delay survives and a pending request skips `next_run_at`, so the route answers 202 and the scan
+  calls a site that may still be inside its 429 window (another 429 re-pauses the site, parks its jobs again and adds
+  one to the failure streak).
+- **Check:** `src/tests/pollNow.test.ts` (scheduler requests, a request put back after a pause abandons its cycle,
+  `running` and `coalesced`, every route status, summary counts, the links rule filter),
+  `src/tests/dashboardPollNow.test.ts` (the toasts, the delete question's reload), `src/tests/dashboardLinkStatus.test.ts`
+  (the tab watcher), `src/tests/dashboardWriteSafety.test.ts`.
+
+## 25. One unreadable row never stops the other rules
+
+- **Rule:** a reader that loops over every rule never fails on one row. `AppDatabase.getAllIntegrations` skips rows whose
+  stored configuration cannot be parsed (its optional `onInvalid` callback gets each id; polling logs
+  `Polling skipped invalid integration <id>` once until the row parses again). The readers that must report such rows
+  use `listIntegrations()`, which returns `{ rules, invalid }`, with each invalid row as `{ id, name, enabled }` read
+  from plain columns: health (one `rules` problem per row, enabled or not, also while paused), the Inbox (one rules item
+  with `invalid: true` and `missing: []`) and `GET /api/integrations` (`invalid`, with `summary` counts). The export,
+  the manual-sync candidates, metrics and the handlers' reads of all rules (`jiraToFresh.ts`, `freshToJira.ts`, and the
+  manual link through them) rely on the skip. A per-id reader that serves other rules tolerates such a row:
+  `GET /api/links` gives its pairs `integrationName: null` and no record URLs. Skipping cannot create a duplicate: link
+  identity lookups are SQL, scoped by connection, and never read the rule, so a record linked under the invalid rule is
+  still skipped as linked under another integration (§2, §18).
+- **Rule:** a connection read throws `ConnectionUnreadableError` (`src/db/database.ts`), whose message is built from the
+  row only: `<Jira|Freshworks> connection "<name>" (<id>) cannot be read: ` followed by
+  `SETTINGS_ENCRYPTION_KEY is required to read stored credentials; start the service with the key they were saved with,
+  or replace its configuration on the Connections tab` (an `enc:v1:` row while no key is set) or `its stored
+  configuration is not valid; replace its configuration on the Connections tab, or restore the database from a backup`
+  (any other decrypt or parse failure). The caught error is discarded. Never put the message of a decrypt or parse of
+  stored content into a message, `cause`, log, `last_error`, alert or API answer: V8 quotes the input in a `JSON.parse`
+  error (`Unexpected token 'S', ..."apiToken":SECRET-TOK"... is not valid JSON`), credentials included, and `redactError`
+  does not catch that form.
+- **Rule:** building a rule's clients is isolated per rule. Polling wraps `getClients` for each rule: a
+  `ConnectionUnreadableError` gives its message, and any other error the fixed `Jira or Freshworks connection cannot be
+  read`, to the no-clients branch, which records it as `lastError` on each direction of that rule with the 60 s backoff
+  (no log, alert or failure streak) and continues with the next rule; the branch stays after the pause checks (§23). The
+  queue worker postpones a sync job of such a rule by 60 s without an attempt (outcome `deferred`, no alert, no
+  `sync_logs` entry, the message as `last_error`), like a job of a rule without connections, and rethrows any other
+  error. Poll Now answers 409 with the message (§24). The same-site check fails closed for such a connection (§18).
+- **Rule:** such a connection stays visible and can be replaced (JFSHD-142). `GET /api/connections` reads through
+  `AppDatabase.listConnections`, which returns it as its row columns and the error instead of failing the list, and lists it
+  as `{ id, name, type, createdAt, updatedAt, usedBy, unreadable: true, error }` (the message, no `config`).
+  `POST /api/connections/:id/test` answers 409 with the message. `PUT /api/connections/:id` replaces its configuration
+  whole: nothing stored is reused, so the secret is required (400 on its field otherwise), and a connection with links or
+  non-rejected creation intents needs `confirmSiteChange: true` (409 with `requiresConfirmation`, before any provider
+  call), because its old site cannot be compared with the new one (§18). The new configuration is tested like any other;
+  `AppDatabase.replaceUnreadableConnection` writes it in a transaction that answers `concurrentModification` when the
+  connection can be read by then (every write stores a readable configuration, so one that is still unreadable is
+  unchanged). Without a key the replacement is stored in plaintext, like every write then, and encrypted at the next start
+  with the key. `POST /api/integrations` takes the connection types from the rows and reads the configurations only for an
+  enabled rule, so a rule with such a connection can be saved, and so disabled; an enabled save answers 409
+  `The rule cannot be saved enabled: <message>`. The dashboard lists the connection with `Configuration cannot be read`
+  and the message, hides Test, offers `Replace configuration` (the dialog requires the secret) and Delete, and the wizard
+  shows it as a disabled option that is never preselected.
+- **Rule:** the saved alert destinations (setting `notification_config`) are read the same way. `AppDatabase.getNotifications`
+  throws `NotificationsUnreadableError` (`Alert destinations cannot be read, so no failure alert is sent: ` followed by the
+  key or the not-valid next step, both naming Discard on the Alerts tab) and writes nothing when the value is `enc:v1:`
+  while no key is set, cannot be decrypted or parsed, or has another shape (an element that is not an object with a
+  string `id`, a `webhookUrl` that is not a string). `AlertService.sendFailureAlert` never rejects: when the destinations
+  cannot be loaded it logs the reason once (`console.error`, again only after they loaded in between) and returns false.
+  `AppDatabase.notificationsReadError()` reads without writing (the legacy upgrade in `getNotifications` writes) for health
+  (one problem, area `alerts`) and the Inbox (system item `ALERTS_UNREADABLE`, severity error), also while paused.
+  `GET /api/notifications` answers `{ notifications: [], unreadable: true, error }`, every other notification route 409 with
+  the message (a `preHandler`, before anything is read or written; the destinations cannot become unreadable while the
+  service runs), and `POST /api/notifications/discard` replaces them with none (409 while they can be read). The Alerts tab
+  shows the message with `Discard saved destinations` and disables Add alert.
+- **Why:** JFSHD-139: one connection whose configuration could not be read (the realistic trigger is removing
+  `SETTINGS_ENCRYPTION_KEY`) threw out of the polling loop, so no later rule was polled; it made the jobs of its rule use
+  their attempts and fail with an alert, and, through the same-site check, failed the creations, manual links, intent
+  resolutions and previews of every other rule on that provider. The `JSON.parse` text, which quotes the stored
+  configuration, reached queue `last_error`, alerts and API error bodies. JFSHD-140: one integration row whose
+  configuration could not be parsed made `getAllIntegrations` throw, so health, the Inbox, metrics, the rule list, the
+  export and manual sync answered 500 and the creations of every rule failed (the handlers read all rules to look for
+  links); `GET /api/links` answered 500 whenever a pair of that rule was on the page. JFSHD-142: one such connection
+  made `GET /api/connections` answer 500, so the Connections tab did not load, and it could not be tested or replaced; a
+  rule using it could not even be saved disabled. With the key removed, the encrypted `notification_config` made every
+  notification route answer 500 and `sendFailureAlert` reject: the backup timer's `void` call became an
+  `unhandledRejection`, which shuts the service down, and the sync handlers, which await the alert before they rethrow,
+  lost their own error (a 404 was retried as an unknown error). A `notification_config` that did not parse was silently
+  replaced with `[]`, and an array with a string element was spread character by character into the API answer.
+- **Check:** `src/tests/pollingRobustness.test.ts` (a rule whose connection cannot be read is recorded and skipped while
+  later rules are polled, with the backoff, its health problems and Inbox items, and no stored text in polling state,
+  health, the Inbox or the console; an encrypted connection without the key; a client that cannot be built for another
+  reason gets the fixed fallback text), `src/tests/maintenancePause.test.ts`
+  (nothing written while paused, also for a connection that cannot be read), `src/tests/queueConnectionDeferral.test.ts`
+  (postponed without an attempt, fixed `last_error`, the worker going straight on to other jobs; any other client error
+  takes the normal retry path), `src/tests/pollNow.test.ts` (409 without the stored text),
+  `src/tests/connections.test.ts` (fixed messages from every connection read; an unreadable sibling, also one whose
+  configuration has no site, counts as the same site for its links, intents and created records),
+  `src/tests/jiraFreshservice.test.ts` (creations of a valid rule beside an unreadable connection or a corrupt rule
+  row, both directions), `src/tests/apiManualLink.test.ts` (a manual link in both situations; a record held through a
+  connection that cannot be read refused, also by a resolved intent, which is kept, whichever holder is met first),
+  `src/tests/deleteIntegrationCleanup.test.ts` (the skip and `listIntegrations`), `src/tests/observability.test.ts` (one
+  `rules` problem, metrics still render), `src/tests/inbox.test.ts` and `src/tests/inboxApi.test.ts` (the invalid rules
+  item, also disabled and while paused, its job note, and its pairs and intents named), `src/tests/apiSurface.test.ts`
+  (rule list, export, manual sync, links and delete with a corrupt row), `src/tests/dashboardPollNow.test.ts` (the
+  invalid rows and their Delete), `src/tests/dashboardLinkStatus.test.ts`
+  (health area `rules` opens Integrations), `src/tests/dashboardInbox.test.ts` (the invalid branch of the rules group).
+  JFSHD-142: `src/tests/connections.test.ts` (the list with unreadable rows in place and no `config`, the test 409; the
+  replacement: the secret and type 400s and the confirmation 409 before any provider call, verification with the
+  submitted secret only, the scoped-token cloud ID, and the concurrent repair, deletion and new records during
+  verification; a rule saved disabled, the enabled 409, the type error first), `src/tests/unreadableNotifications.test.ts`
+  (the list, the 409 of every other notification route and the discard; `KEY_MISSING`, `DAMAGED` and other shapes left
+  unwritten and unquoted; the legacy upgrade; `sendFailureAlert` resolving false and logging once; the health problem
+  and Inbox item, also while paused; a sync handler keeping its own error), `src/tests/settingsEncryption.test.ts` (a new
+  key after a lost one, the unread legacy rows not checked), `src/tests/dashboardConnections.test.ts` (the card, the
+  replacement dialog, its request and confirmation, the pickers), `src/tests/dashboardAlerts.test.ts` (the reason, Add
+  alert disabled, the discard), `src/tests/dashboardWriteSafety.test.ts` (the replacement and discard requests and their
+  confirmations), `src/tests/dashboardInbox.test.ts` (`ALERTS_UNREADABLE` opens Alerts, the Alerts tab reloads on entry,
+  Edit connection opens the replacement dialog) and `src/tests/dashboardLinkStatus.test.ts` (health area `alerts` opens
+  Alerts).
+  A test that stores a broken value uses one V8 quotes (`SECRET-TOKEN-123`, `{"x":SECRET-FIELD`) and asserts that no
+  output matches it.
+- **Known remainders:** a replacement keeps nothing of the unreadable configuration: the bot identity
+  (`serviceAccountId` or `serviceAgentId`) comes from the form or is resolved again by the connection test, as for a new
+  connection, so enter the old one when the account is not the one the test signs in with. An unreadable connection that
+  no enabled rule uses inside its operating hours shows only on the Connections tab. The `ENCRYPTION_KEY_MISSING` Inbox
+  item and the startup warning still say that credentials are stored unencrypted when encrypted rows exist, and no
+  metric reports unreadable alert destinations. The rule whose connection cannot be read still fails on its own routes:
+  its wizard metadata (`/api/jira/*`, `/api/fresh/metadata`, where the wizard silently falls back to its default lists)
+  and auto-map, its rule preview,
+  `DELETE /api/integrations/:id/links/:linkId` and manual link answer the generic `500 {"error":"Internal server error"}`
+  of `safeErrorHandler` (`src/server.ts`, `src/services/http/logSafety.ts`), with the fixed text in the server log only;
+  a creation-intent resolution answers 502 with the route's own fixed text, a resync 400 and a migration dry run or start
+  500, both with the fixed text in the body. Its jobs wait without an alert, postponed every 60 s, until the connection
+  can be read or the rule is deleted; only its polling health problems and Inbox items show it, and those only while the
+  rule is enabled and inside its operating hours. Routes that name an invalid rule row itself still fail:
+  `GET /api/integrations/:id`, `/:id/export`, `/:id/links`, `/:id/poll`, `/:id/preview`, `/:id/creation-intents` and a
+  save over it answer the generic 500, with the parse error in the server log only, and a creation-intent resolution
+  answers 502 with its fixed text. `POST /api/integrations/:id/resync` and an external import over its id answer 400, and
+  a migration dry run or start 500, with the parse error in the body, which can quote part of the stored rule (rules
+  hold no credentials). Most test fixtures register the routes without `safeErrorHandler`, so there these 500 bodies
+  carry the message (Fastify's default). Only `DELETE /api/integrations/:id` works, because it never parses the row.
+  Jobs of an invalid rule retry and then fail with an alert. Deleting an invalid rule forgets its pairs (§18);
+  restoring the database from a backup keeps them. `GET /api/integrations/export` leaves invalid rows out without a note
+  in the file. Failing closed can over-block: a record whose key or ticket id matches a link or intent on an unreadable
+  connection to a different site is `SKIPPED` until that connection can be read and the record is synced again, and its
+  manual link answers `409`, also when the holder there is a resolved intent, which on a readable sibling would be
+  re-homed (§18). For a rule whose Jira connection cannot be read, the Inbox `FRESH_TO_JIRA` polling item names the
+  Freshworks connection as the polled side; its `lastError` names the unreadable one.
+
+## 26. Docker build stages copy only their own inputs
+
+- **Rule:** the `Dockerfile` splits the build by input so an edit reruns only what reads it. `deps` copies only
+  `package.json` and `package-lock.json` before `npm ci`; `prod-deps` (`npm prune --omit=dev`), `css`, `web` and
+  `server` each start from `deps`. `css` copies `tailwind.config.cjs`, `public` and `src/web` (the Tailwind `content`
+  paths); `web` copies `scripts/build-web.mjs`, `src/types` and `src/web`; `server` copies the tsconfigs and the src
+  entries `tsconfig.build.json` compiles, one by one: `src/server.ts`, `src/types`, `src/db`, `src/routes`,
+  `src/services` (so a `src/web` or test edit never reruns `tsc`). The runtime image copies `node_modules` first and
+  `dist` last. When a build step gains an input (a new Tailwind `content` path, a file `build-web.mjs` reads, a folder
+  outside `src/web` and `src/types` that browser code imports, a new top-level entry under `src` for the server), add
+  it to that stage's `COPY` lines in the same change. Generated files under copied paths are docker-ignored
+  (`public/tailwind.css`, `public/assets`).
+- **Why:** with one build step after `COPY src` and `COPY public`, any edit (a test, a local `npm run dev:css` output,
+  a tsconfig, which was copied before `npm ci`) reran the whole build, and `npm ci` too for a tsconfig. A missing input
+  fails differently per stage: the web type check and the server build fail loudly (`Cannot find module`), except for
+  a server entry file nothing imports, which would be missing from `dist` (none exists: `dist/server.js` is the only
+  entry); Tailwind does not fail: a `content` path absent from the `css` stage silently drops its classes from the
+  image's `public/tailwind.css`.
+- **Check:** the CI docker job builds the image and probes `/api/health` and `/assets/*.js`. After changing the Tailwind
+  `content` paths, compare the image's CSS with a local build:
+  `docker run --rm --entrypoint cat <image> /app/public/tailwind.css | cmp - public/tailwind.css` after
+  `npm run build:css`.

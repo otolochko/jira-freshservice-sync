@@ -1,0 +1,20 @@
+# Standalone project: do not merge with docker-compose.yml.
+name: jira-freshservice-sync-live-test
+services:
+  sandbox:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    stop_grace_period: 5m
+    ports:
+      - "127.0.0.1:3001:3000"
+    env_file:
+      - .env.live-test
+    environment:
+      NODE_ENV: production
+      PORT: 3000
+      HOST: 0.0.0.0
+      DB_PATH: /app/data/sync.db
+    volumes:
+      - ./data/live-test:/app/data

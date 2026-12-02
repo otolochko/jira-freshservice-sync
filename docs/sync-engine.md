@@ -1,0 +1,846 @@
+# Sync Engine Architecture & Bidirectional Synchronization Guide
+
+This document provides a comprehensive technical reference for the core bidirectional synchronization engine in `jira-freshservice-sync`. It covers synchronization logic, event orchestration, loop prevention, data transformation, conflict resolution, and subsystem handling.
+
+---
+
+## Table of Contents
+
+1. [Overview](#1-overview)
+   - [Connection-scoped identity](#connection-scoped-identity)
+2. [Event Flow](#2-event-flow)
+3. [Anti-Loop Mechanisms (The 4 Defense Layers)](#3-anti-loop-mechanisms)
+   - [Layer 1: Service Bot Account Filtering](#layer-1-service-bot-account-filtering)
+   - [Layer 2: SHA-256 State Hashing & Change Detection](#layer-2-sha-256-state-hashing)
+   - [Layer 3: In-Memory Mutex Locks per Entity Key](#layer-3-in-memory-mutex-locks-per-entity-key)
+   - [Layer 4: Pairing Comment Signatures](#layer-4-pairing-comment-signatures)
+4. [Field Mapping Engine](#4-field-mapping-engine)
+   - [Value Conversion](#value-conversion)
+   - [Lifecycle Controls (`syncOnCreate`, `syncOnUpdate`, `defaultValueOnCreate`, `emptyFallback`)](#lifecycle-controls)
+   - [Value Mapping & ID/Label Resolution](#value-mapping--idlabel-resolution)
+5. [Status Mapping](#5-status-mapping)
+6. [Priority Mapping](#6-priority-mapping)
+7. [User Mapping](#7-user-mapping)
+8. [Trigger Filters](#8-trigger-filters)
+9. [Comment & Note Sync](#9-comment--note-sync)
+10. [Attachment Sync & Public-Only Filtering](#10-attachment-sync--public-only-filtering)
+11. [Inline Image Processing](#11-inline-image-processing)
+12. [Subtask & Task Sync](#12-subtask--task-sync)
+13. [Conflict Resolution](#13-conflict-resolution)
+14. [Code Reference Map](#14-code-reference-map)
+15. [Production Hardening & Error Resilience](#15-production-hardening--error-resilience-phase-3)
+16. [Operating Schedule & Reconciliation](#16-operating-schedule--reconciliation)
+17. [Manual Link, Unlink & Ignored Records](#17-manual-link-unlink--ignored-records)
+
+---
+
+## 1. Overview
+
+The synchronization engine ([`SyncEngine`](../src/services/sync/syncEngine.ts)) coordinates bidirectional data synchronization between **Atlassian Jira Cloud** (REST API v3) and **Freshworks** products (**Freshservice** and **Freshdesk** via REST API v2).
+
+```mermaid
+flowchart LR
+    subgraph Atlassian["Atlassian Jira Cloud"]
+        JI[Jira Issue / Sub-task]
+        JC[Comments]
+        JA[Attachments]
+    end
+
+    subgraph SyncEngineHub["Sync Engine Hub (Local / Node.js)"]
+        direction TB
+        WH[Polling Discovery & Queue]
+        SE[SyncEngine Controller]
+        DB[(SQLite Persistence)]
+        AL[4-Layer Anti-Loop Engine]
+        TR[Field & Value Transformer]
+        IMG[InlineImageService]
+    end
+
+    subgraph FreshworksCloud["Freshworks Service / Desk"]
+        FT[Freshworks Ticket]
+        FN[Notes & Conversations]
+        FA[Ticket Attachments]
+        TT[Ticket Tasks]
+    end
+
+    JI <-->|REST v3 API| SyncEngineHub
+    JC <-->|Comments ↔ Notes| SyncEngineHub
+    JA <-->|Files & Inline Images| SyncEngineHub
+    SyncEngineHub <-->|REST v2 API| FT
+    SyncEngineHub <-->|Conversations ↔ Comments| FN
+    SyncEngineHub <-->|Multipart Attachments| FA
+    SyncEngineHub <-->|Sub-tasks ↔ Tasks| TT
+```
+
+### Core Design Principles
+- **Stateless Core with SQLite Mapping Registry**: The state of linked entities is maintained in a local SQLite database ([`AppDatabase`](../src/db/database.ts)), persisting active link pairs ([`SyncLink`](../src/types/index.ts)), comments ([`synced_comments`](../src/db/database.ts)), attachments ([`synced_attachments`](../src/db/database.ts)), and subtasks ([`synced_tasks`](../src/db/database.ts)).
+- **Connections**: Every integration references one Jira and one Freshworks connection (see [Connection-scoped identity](#connection-scoped-identity)); clients, bot identities, locks and link lookups all derive from them.
+- **Directional Isolation**: Integrations support three modes: `BIDIRECTIONAL`, `JIRA_TO_FRESH`, and `FRESH_TO_JIRA`.
+- **Loop Prevention**: Bot author checks, state checksums, pair locks, and pairing signatures reduce echo loops and duplicate updates.
+
+### Connection-scoped identity
+
+Jira sites and Freshworks accounts are separate named [connections](configuration.md#21-connections), and a record is identified by **connection plus key**, not by key alone: `ABC-1` on two Jira connections are different issues, and ticket `#5` in Freshservice and in Freshdesk are different tickets. Linking stays 1:1 per site: a Jira issue links to at most one ticket and a ticket to at most one issue, also across several connections to the same site (see the same-site bullet below).
+
+- **Handlers start from the integration.** `handleJiraEvent()` / `handleFreshEvent()` call `getClients(event.integrationId)`, which reads the integration's `jiraConnectionId` / `freshConnectionId` and returns the two clients plus the connection IDs. It returns `null` (the handler fails with "Jira or Freshservice connection is missing") when the integration has no connections or one is missing or of the wrong type. Polling skips such integrations before reaching this point (see [Scheduled Synchronization](polling.md)). It throws `ConnectionUnreadableError` when a connection's stored configuration cannot be read (encrypted while `SETTINGS_ENCRYPTION_KEY` is not set, or not valid), with a fixed text that names the connection and the next step and never quotes the stored configuration: polling records it on that rule's directions and goes on with the next rule, the queue worker postpones the rule's sync jobs by 60 s without consuming an attempt, and Poll Now answers `409` (see [Project Pitfalls §25](project-pitfalls.md)).
+- **Clients are cached per connection.** `SyncEngine` keeps one `JiraClient` / `FreshClient` per connection ID, rebuilt only when that connection's stored config changes, so the `/editmeta` cache survives between jobs and integrations on the same connection share a client.
+- **Bot identities per connection.** The comment/note author filters use the `serviceAccountId` of the Jira connection and the `serviceAgentId` of the Freshworks connection that the integration is bound to.
+- **Link lookups are connection-scoped.** `sync_links` is unique on `(jira_connection_id, jira_issue_key)` and on `(fresh_connection_id, fresh_ticket_id)`; `synced_tasks` on `(jira_connection_id, jira_subtask_key)`; `creation_intents` are keyed by `(direction, source_connection_id, source_id)`. `getSyncLinkByJiraKey`, `getSyncLinkByFreshId`, `rekeyMovedJiraIssue`, the creation-intent getters and `getSyncedTaskByJiraKey` take the connection ID; `getSyncedTaskByFreshId` is scoped by the parent `syncLinkId` instead. `saveSyncLink` stamps a link with its integration's connections.
+- **Connections to the same site share one identity.** Two connections of one type with the same `connectionSiteKey` (Jira `baseUrl`; Freshworks domain and platform) see the same records. A record linked, or being created (a non-rejected creation intent), through one of them counts as linked for the others, in any integration, enabled or not (`AppDatabase.findSameSiteHolder`, Jira also by issue id). So does a record that a resolved creation of another rule produced through such a connection and that was never linked (`… was created from … and never linked`), whether or not its `syncintent` marker is still in the description. Both handlers check this in the no-link create branch twice (`skipSameSiteRecord`): after the trigger filters, and again right before `createWithRecovery` with no `await` up to its intent insert, which closes the race with a concurrent creation through the other connection. The record is `SKIPPED` with one log entry for every trigger, `POLLING` included (`SKIPPED: Not creating a duplicate: …`, naming the holder and the next step); there is no retry, alert or remote write. The rule's own creation awaiting recovery (an intent of this integration) is exempt. This holds whatever the target account, so a record is never mirrored into a second Freshworks account (or Jira site) through a sibling connection. A same-type connection whose stored configuration cannot be read counts as the same site (fail closed), and the skip reason then says `… whose configuration cannot be read, so it counts as the same Jira site` (or `Freshworks account`). See [Project Pitfalls §18](project-pitfalls.md).
+- **Locks include the connection**: `jira:<jiraConnectionId>:<KEY>` and `fresh:<freshConnectionId>:<ID>` for unlinked records, `link:<linkId>` for linked ones (see [Layer 3](#layer-3-in-memory-mutex-locks-per-entity-key)).
+- **Connections are fixed once links exist.** Changing an integration's connections after it has links returns `409`, because the stored links would no longer match. Links created before connections existed carry the empty connection ID `''`; the first time connections are assigned to their integration they are stamped with them (and the request is refused with `409` if that would collide with a link already stored for the connection). Schema details are in [Database Schema](database.md#6-schema-migrations--evolution).
+
+---
+
+## 2. Event Flow
+
+Automatic discovery is performed by [`PollingService`](../src/services/polling/pollingService.ts). It queries changed records and commits `POLL_SYNC` jobs before advancing each integration/direction checkpoint. The queue worker fetches current full source data and calls `handleJiraEvent()` or `handleFreshEvent()` with `triggerSource: POLLING` and the explicit integration ID.
+
+The handler resolves the link/rule, checks enablement, direction, UTC schedule and scoped trigger filters, compares snapshots/checksums and conflict timestamps, writes eligible fields, then synchronizes enabled comments, attachments and subtasks. Linked records use a shared pair lock; contention requests retry. Freshworks routing fields qualify new records, while existing pairs keep their bound integration.
+
+Jira subtask discovery includes `subTaskIssueTypes()` when subtask synchronization is enabled. The handler resolves the parent pair before creating/updating the corresponding Freshservice task. An issue is routed as a subtask only when `fields.issuetype.subtask === true` and it has a `fields.parent.key`.
+
+Manual jobs use `MANUAL`; historical backfill uses `MIGRATION`. They share the engine and retain their existing override semantics. An unlinked record that an operator excluded from re-creation (an [ignored record](#17-manual-link-unlink--ignored-records)) is skipped by the create branch of either handler, whatever the trigger, and the Freshworks poller does not queue such a ticket. No inbound webhook route invokes these handlers. See [Scheduled Synchronization](polling.md) for initial activation, catch-up, pagination, cooldowns and linked-record sweeps.
+
+---
+
+## 3. Anti-Loop Mechanisms
+
+Bidirectional synchronization between distributed systems without loop prevention causes **echo storms** or **infinite update cascades**: Platform A updates Platform B, Platform B fires a webhook, Platform A receives it and updates Platform A, which fires another webhook to Platform B, forever.
+
+The engine implements a **4-layer defense in depth**:
+
+```mermaid
+flowchart TD
+    E[Polled Source Record] --> L2{Pair Lock?}
+    L2 -- Key is currently locked --> S2[RETRY: Concurrent update in-flight]
+    L2 -- Lock acquired --> L3{Layer 3: SHA-256 Checksum?}
+    L3 -- Checksum matches stored hash --> S3[BYPASS: No field changes; sync side-effects only]
+    L3 -- Checksum differs --> S4[PROCEED: Core field synchronization]
+    S4 --> L4{Layer 4: Comment / Attachment Filter?}
+    L4 -- Contains pairing token or hash in DB --> S5[DROP: Avoid comment ping-pong]
+    L4 -- Normal user content --> S6[SYNC: Comment / Attachment replicated]
+```
+
+---
+
+### Layer 1: Service Bot Account Filtering
+
+Polling has no inbound event author. Source ticket fields are evaluated using state snapshots and conflict policies, rather than treating an assigned bot as the author of a user change. Comments whose author matches the `serviceAccountId` of the integration's Jira connection or the `serviceAgentId` of its Freshworks connection are skipped. Pairing tokens provide an additional comment echo guard.
+
+---
+
+### Layer 2: SHA-256 State Hashing
+
+- **Source Code**: [`linkSnapshots.ts`](../src/services/sync/linkSnapshots.ts), [`jiraToFresh.ts`](../src/services/sync/jiraToFresh.ts), [`freshToJira.ts`](../src/services/sync/freshToJira.ts)
+- **Concept**: Polling may return records when non-mapped attributes change (e.g. system metadata, unmapped labels, watchers). Comparing SHA-256 checksums of the normalized synchronized fields ensures API calls only occur when relevant data changed.
+- **Implementation**:
+  ```typescript
+  private calculateChecksum(data: any): string {
+    return crypto.createHash('sha256').update(JSON.stringify(data || {})).digest('hex');
+  }
+  ```
+- **State Snapshot (Jira)**:
+  ```typescript
+  const stateSnapshot = {
+    summary: rawSummary,
+    desc: normalizeDescription(rawDescHtml),
+    status: rawStatus,
+    priority: rawPriority,
+    assignee: issue.fields?.assignee?.accountId || assigneeEmail,
+    customFields: jiraCustomFields
+  };
+  const currentChecksum = calculateChecksum(stateSnapshot);
+
+  if (link && link.jiraChecksum === currentChecksum) {
+    // Skip ticket field updates; only sync new comments or attachments
+    if (integration.syncComments || integration.syncInternalNotes) await this.syncJiraCommentsToFresh(...);
+    if (integration.syncAttachments) await this.syncJiraAttachmentsToFresh(...);
+    if (integration.subtaskSync?.enabled) await this.syncJiraSubtasksToFresh(...);
+    return;
+  }
+  ```
+- The stored hash is updated in SQLite table `sync_links` (`jira_checksum` and `fresh_checksum`) upon every successful mutation.
+- Description hashes and snapshot comparisons use normalized supported document structure. Equivalent paragraph wrappers, bold/italic tag aliases, mark order and adjacent text runs do not count as changes; actual supported formatting, links, lists, tables and code whitespace do. Snapshots retain the original provider HTML.
+- Mapped descriptions also use this normalized value inside `customFields` snapshots/checksums; editor node IDs and link attributes such as `rel="noreferrer"` cannot reintroduce a raw-format checksum change through a duplicated mapping.
+- Before updating a linked description, the engine compares the intended value with the current target description and omits an equivalent value. The target read is reused from `LAST_WINS` when available.
+- A successful description write also records the expected target description in the opposite snapshot. This persisted baseline prevents the sync's own conversion from returning as a new edit, including lossy image placeholders. Other target fields and timestamps are not advanced by that description receipt.
+
+---
+
+### Layer 3: In-Memory Mutex Locks per Entity Key
+
+- **Source Code**: [`syncEngine.ts`](../src/services/sync/syncEngine.ts) (locks), [`jiraToFresh.ts`](../src/services/sync/jiraToFresh.ts), [`freshToJira.ts`](../src/services/sync/freshToJira.ts)
+- **Concept**: When an event for issue `DEMO-102` is currently being transformed and synced to Freshworks, any secondary event for `jira:<jiraConnectionId>:DEMO-102` or `fresh:<freshConnectionId>:132442` arriving before completion must not initiate a duplicate concurrent sync thread.
+- **Implementation**:
+  ```typescript
+  private activeLocks: Set<string> = new Set();
+
+  private acquireLock(key: string): boolean {
+    if (this.activeLocks.has(key)) return false;
+    this.activeLocks.add(key);
+    return true;
+  }
+
+  private releaseLock(key: string): void {
+    this.activeLocks.delete(key);
+  }
+  ```
+- Linked records use the same `link:${link.id}` lock in both directions. Unlinked records use `jira:${jiraConnectionId}:${jiraKey}` or `fresh:${freshConnectionId}:${ticketId}`, so the same key on two connections never contends. A Jira subtask uses its parent link/entity lock.
+- Lock contention throws an error; queue processing retries it. Locks are in-process, so each database must have a single server process.
+- A manual link ([§17](#17-manual-link-unlink--ignored-records)) takes `jira:<jiraConnectionId>:<KEY>`, `fresh:<freshConnectionId>:<ID>` and `link:<newLinkId>` together through `SyncEngine.withRecordLocks()`, all or none, and holds them only around its database transaction, the linking artifacts and the enqueue; every remote read happens before. Contention there is answered with `409` instead of a queue retry. An unlink takes the pair's `link:<linkId>` lock.
+- All lock blocks use `try ... finally` guarantees:
+  ```typescript
+  const lockKey = existingLink ? `link:${existingLink.id}` : `jira:${jiraConnectionId}:${jiraKey}`;
+  if (!ctx.acquireLock(lockKey)) throw new Error(`Sync already in progress for ${lockKey}`);
+  try {
+    // Perform synchronization logic
+  } finally {
+    ctx.releaseLock(lockKey);
+  }
+  ```
+
+---
+
+### Layer 4: Pairing Comment Signatures
+
+- **Source Code**: [`inlineImageService.ts`](../src/services/sync/inlineImageService.ts), [`jiraToFresh.ts`](../src/services/sync/jiraToFresh.ts), [`freshToJira.ts`](../src/services/sync/freshToJira.ts), [`commentSync.ts`](../src/services/sync/commentSync.ts)
+- **Concept**: When a ticket is paired, the sync engine creates an audit pairing comment/note in both systems. When sync engine comment synchronization is active, sync bot comments or pairing notifications must not bounce back and forth between systems.
+- **Signature Tokens**:
+  - `[###jira-sync-hub:${integrationId}|${linkId}]`
+  - `[###external-sync:...]` (Full backwards compatibility with legacy synchronization signatures)
+- **Verification Logic**:
+  ```typescript
+  static isPairingComment(text: string): boolean {
+    if (!text || typeof text !== 'string') return false;
+    return text.includes('[###jira-sync-hub:') || text.includes('[###external-sync:') || /\[###[a-z0-9_.-]+:/.test(text);
+  }
+  ```
+- **Generation Logic**:
+  ```typescript
+  static createPairingComment(targetApp, targetId, targetUrl, integrationId, linkId): string {
+    return `Paired with ${targetId} - ${targetUrl}\n\n[###jira-sync-hub:${integrationId}|${linkId}]`;
+  }
+  ```
+- When `syncJiraCommentsToFresh` or `syncFreshConversationsToJira` inspects comments, `InlineImageService.isPairingComment()` detects this token and skips replication.
+- The pairing comment and note are posted by `writeLinkArtifacts()` ([`handlerSteps.ts`](../src/services/sync/handlerSteps.ts)), which both create branches and the manual link share. It also writes the ID fields (`jiraCustomFieldForTicketId`, `freshCustomFieldForIssueKey`), the Jira remote link and the Jira link field in Freshworks. A recovered creation writes the ID fields but no pairing comment and note. Every step is best effort: a failure is logged and never undoes the link.
+
+---
+
+## 4. Field Mapping Engine
+
+Custom field mappings are configured via [`FieldMapping`](../src/types/index.ts) objects and evaluated by [`mapCustomFieldsJiraToFresh`](../src/services/sync/fieldMappers.ts) and [`mapCustomFieldsFreshToJira`](../src/services/sync/fieldMappers.ts).
+
+```typescript
+export interface FieldMapping {
+  id?: string;
+  jiraField: string;
+  freshField: string;
+  direction: SyncDirection;       // 'BIDIRECTIONAL' | 'JIRA_TO_FRESH' | 'FRESH_TO_JIRA'
+  valueMapping?: ValueMapping[];  // custom choice transformations
+  defaultValueOnCreate?: string;  // Applied ONLY when the target entity is created
+  syncOnCreate?: boolean;         // default: true
+  syncOnUpdate?: boolean;         // default: true
+  emptyFallback?: string;         // Fallback value when source field is empty/null
+}
+```
+
+### Value Conversion
+
+Conversion follows field-specific logic and `valueMapping`; the former `transformType` property was removed. Behavior is:
+
+- Jira `description` is converted from ADF to HTML by field name.
+- Jira option objects expose their `value` or `name` when available.
+- Non-empty values use `valueMapping` if provided.
+- Freshworks values are read from root ticket properties or `custom_fields`. Description sync prefers HTML `description`, with `description_text` as a fallback. HTML descriptions are converted into structured ADF by the Jira client; plain-text descriptions keep paragraph/text ADF. Snapshots retain HTML; checksums and description diffs use normalized supported structure so real formatting changes are detected without treating equivalent HTML serialization as an edit.
+
+### Lifecycle Controls
+
+The engine supports granular control over when fields are synchronized during the life of a ticket:
+
+1. **`syncOnCreate` (boolean)**:
+   - When `true`, this field is evaluated during initial ticket/issue creation.
+   - If set to `false`, the field is ignored during creation, leaving it unpopulated or set to target platform defaults.
+2. **`syncOnUpdate` (boolean)**:
+   - When `true`, subsequent updates sync this field.
+   - If set to `false`, the field will only be set on creation and frozen thereafter (useful for fields like Reporter, Creation Source, or Initial Category).
+3. **`defaultValueOnCreate` (string)**:
+   - Applied **only** when `isCreate === true` and the incoming source value is `null`, `undefined`, or `""`.
+   - Never overwrites existing values during subsequent update syncs.
+4. **`emptyFallback` (string)**:
+   - Applied on both creation and updates whenever the source field resolves to empty, ensuring mandatory target fields always have valid content.
+
+### Value Mapping & ID/Label Resolution
+
+Custom fields often use internal numeric IDs in Freshworks (e.g. choice option ID `52000192831`) while Jira uses human-readable labels (e.g. `"Tier 2 Escalation"`).
+
+The engine handles this via [`applyValueMapping`](../src/services/sync/fieldMappers.ts) and [`extractIdAndLabel`](../src/services/sync/fieldMappers.ts):
+
+```typescript
+function extractIdAndLabel(str: string): { id?: string; label?: string } {
+  if (!str) return {};
+  const match = String(str).match(/^(.*?)\s*\(ID:\s*([^\)]+)\)\s*$/i);
+  if (match) {
+    return { label: match[1].trim(), id: match[2].trim() };
+  }
+  return {};
+}
+```
+
+#### Mapping Logic:
+- Without IDs, mapping is strictly directional: Jira→Fresh matches only `from` and returns `to`; Fresh→Jira matches only `to` and returns `from`. A value that matches only the opposite side passes through unchanged.
+- Jira array values (multi-select, labels, components) are unwrapped per element (`value`, else `name`) and `valueMapping` applies to each element; ADF documents in custom fields are converted to HTML. A mapping with `jiraField: "key"` sends the Jira issue key to Freshworks; Freshworks→Jira never writes `key`.
+- If a mapping configuration contains `"Hardware Issue (ID: 52001)"` mapped to `"Hardware"`, [`valueMatches`](../src/services/sync/fieldMappers.ts) matches either the label `"Hardware Issue"` or the ID `"52001"`.
+- When syncing **Jira to Freshworks**:
+  - If target mapping string contains an ID, the ID is chosen.
+  - If the source is matched, target value is returned.
+- When syncing **Freshworks to Jira**:
+  - The reverse lookup selects the appropriate Jira label.
+
+---
+
+## 5. Status Mapping
+
+Status mapping is handled by [`resolveJiraStatusToFresh`](../src/services/sync/statusPriorityMapping.ts) and [`resolveFreshStatusToJira`](../src/services/sync/statusPriorityMapping.ts).
+
+```typescript
+export interface StatusMappingItem {
+  jiraStatus: string;           // e.g. "In Progress", "Closed"
+  freshStatus: number | string; // e.g. 2 (Open), 3 (Pending), 4 (Resolved), 5 (Closed)
+  direction?: SyncDirection;   // default: BIDIRECTIONAL
+  isCreationDefault?: boolean;  // Set as default status only when creating
+}
+```
+
+### Evaluation Logic:
+1. **Creation Default**:
+   ```typescript
+   if (isCreation) {
+     const creationDefault = integration.statusMappings?.find(m => m.isCreationDefault);
+     if (creationDefault) return Number(creationDefault.freshStatus);
+   }
+   ```
+2. **Explicit Mapping**: Searches `statusMappings` where `m.jiraStatus.toLowerCase() === jiraStatus.toLowerCase()` and direction permits.
+3. **Built-in Heuristic Fallback**:
+   - If Jira status contains `'progress'`, `'doing'`, or `'review'` → Freshworks `3` (Pending / In Progress).
+   - If Jira status contains `'done'`, `'resolved'`, or `'closed'` → Freshworks `4` (Resolved).
+   - Default fallback → Freshworks `2` (Open).
+
+In reverse (Freshworks → Jira), Freshworks integer statuses map to Jira workflow states:
+- `2` → `"To Do"`
+- `3` → `"In Progress"`
+- `4`, `5` → `"Done"`
+- Custom status transitions are executed via [`jiraClient.transitionIssueToStatus()`](../src/services/jira/jiraClient.ts).
+
+### Resolve/Close Fields:
+Freshservice can reject a bare `{ status: 4 }` when business rules require, for example, a resolution note. When a Jira → Freshworks update sets status `4` or `5` ([`closesFreshTicket`](../src/services/sync/freshResolveFields.ts)), [`addFreshResolveFields`](../src/services/sync/freshResolveFields.ts) adds the rule's `freshResolveFields` to the same request (`{{jiraKey}}` is replaced by the issue key). A field that already has a value in the ticket, or that the update already sets (for example through a field mapping), is left alone. With `freshBypassMandatoryOnResolve` the request also carries `bypass_mandatory=true`. Other updates and ticket creation are unaffected. See [Configuration §3.5.1](configuration.md#351-resolve-and-close-fields-freshresolvefields-freshbypassmandatoryonresolve).
+
+---
+
+## 6. Priority Mapping
+
+Priority mapping is governed by [`resolveJiraPriorityToFresh`](../src/services/sync/statusPriorityMapping.ts) and [`resolveFreshPriorityToJira`](../src/services/sync/statusPriorityMapping.ts).
+
+```typescript
+export interface PriorityMappingItem {
+  jiraPriority: string;           // "Highest", "High", "Medium", "Low", "Lowest"
+  freshPriority: number | string; // 1 (Low), 2 (Medium), 3 (High), 4 (Urgent)
+  direction?: SyncDirection;
+}
+```
+
+### Freshworks Standard Priority IDs:
+- `1` = Low
+- `2` = Medium
+- `3` = High
+- `4` = Urgent
+
+### Heuristic Fallbacks (when unmapped):
+- **Jira → Freshworks**:
+  - `'urgent'`, `'highest'`, `'blocker'` → `4` (Urgent)
+  - `'high'`, `'critical'` → `3` (High)
+  - `'low'`, `'trivial'` → `1` (Low)
+  - Default → `2` (Medium)
+- **Freshworks → Jira**:
+  - `1` → `'Low'`
+  - `3` → `'High'`
+  - `4` → `'Highest'`
+  - Default → `'Medium'`
+
+---
+
+## 7. User Mapping
+
+User synchronization maps Jira Assignees / Reporters to Freshworks Responders / Requesters using [`UserSyncConfig`](../src/types/index.ts).
+
+### Resolution Pipeline:
+
+```mermaid
+flowchart TD
+    Start[User to Resolve] --> MapTable{Explicit UserMapping Match?}
+    MapTable -- Match Found (by accountId or email) --> DoneUser[Use Assigned Agent / Jira Account]
+    MapTable -- No Match --> AutoEmail{autoMapByEmail == true?}
+    AutoEmail -- Yes --> Lookup[Query API by Email]
+    Lookup -- User Found --> DoneUser
+    Lookup -- Not Found --> Fallback[Assign Fallback User ID / Account ID]
+    AutoEmail -- No --> Fallback
+```
+
+1. **Explicit Mappings Table**:
+   Checked first via `userMappings` matching `jiraAccountId` or `jiraEmail` to `freshUserId`.
+2. **Auto-Map by Email (`autoMapByEmail: true`)**:
+   - Applies only to Jira → Freshworks: looks up a Freshworks agent via `freshClient.findAgentByEmail(jiraUser.emailAddress)`.
+   - Freshworks → Jira uses only `userMappings` and `fallbackJiraAccountId`.
+   - Jira Cloud often hides `emailAddress` for privacy; the lookup is then skipped and explicit `userMappings` are needed.
+3. **Fallback Account**:
+   If no match is found, the engine falls back to `fallbackFreshUserId` or `fallbackJiraAccountId`.
+
+**Unassigning is not propagated (by design).** When the source record has no assignee, or the assignee cannot be mapped, the target receives the fallback user if one is configured; otherwise the target's assignee is left unchanged. Clearing the assignee in Jira never clears the Freshworks responder, and vice versa, so a failed lookup can never wipe an existing assignment.
+
+---
+
+## 8. Trigger Filters
+
+Trigger filters determine whether a ticket or issue qualifies for synchronization before any writes occur ([`matchesTriggerFilters`](../src/services/sync/triggerFilters.ts)).
+
+```typescript
+export type TriggerFilterOperator =
+  'CONTAINS' | 'NOT_CONTAINS' | 'EQUALS' | 'NOT_EQUALS' | 'STARTS_WITH' | 'IN' | 'IS_EMPTY' | 'IS_NOT_EMPTY';
+
+export interface TriggerFilterCondition {
+  field: string;
+  operator: TriggerFilterOperator;
+  value: string;
+}
+
+/** A nested group: ALL = every child matches, ANY = at least one does. */
+export interface TriggerFilterGroup {
+  match: 'ALL' | 'ANY';
+  conditions: TriggerFilterNode[];
+}
+
+export type TriggerFilterNode = TriggerFilterCondition | TriggerFilterGroup;
+
+export interface TriggerFilterScope {
+  all?: TriggerFilterNode[];
+  newItems?: TriggerFilterNode[];
+  synced?: TriggerFilterNode[];
+}
+
+export type TriggerFiltersListOrScope = TriggerFilterNode[] | TriggerFilterScope;
+
+export interface TriggerFiltersConfig {
+  jiraFilters?: TriggerFiltersListOrScope;
+  freshFilters?: TriggerFiltersListOrScope;
+}
+```
+
+A scope list holds conditions and/or groups. The top-level list of a scope is an implicit AND, and `all` is still combined with the scoped list (`newItems` or `synced`) by AND. A group `{ "match": "ALL" | "ANY", "conditions": [...] }` passes when every child matches (`ALL`) or at least one does (`ANY`). Groups nest at most two levels (group → subgroup → conditions only). Flat filters stored before groups existed evaluate exactly as before. Read filters only through `triggerFilters.ts` (`matchesTriggerFilters`, `extractFilterConditions`, `describeTriggerFilters`); see [Project Pitfalls §11](project-pitfalls.md).
+
+Skip reasons in sync logs and the rule preview render the filter with `describeTriggerFilters`, for example `labels CONTAINS "x" AND (status EQUALS "Open" OR priority IS_EMPTY)`.
+
+### Lifecycle Scopes (All vs. New Items vs. Synced Items):
+
+To mirror enterprise synchronization standards, filters can be scoped to specific phases of the entity lifecycle:
+
+| Scope | Evaluation Context | Description |
+| :--- | :--- | :--- |
+| **`all`** | Always (`isLinked` = true OR false) | Universal gate. Must match for both initial ticket creation and every subsequent update. |
+| **`newItems`** | Only when unlinked (`!isLinked`) | Creation gate. Evaluated ONLY when creating the initial link in `sync_links`. |
+| **`synced`** | Only when already linked (`isLinked`) | Update gate. Evaluated for subsequent changes on already synchronized tickets. |
+
+One exception: the run that completes a creation recovered after a lost response (`pendingCreationRecovery` of its own direction) does not apply the filters of its source side (`all` + `synced`), and a Jira → Freshworks run of that kind also skips `filterJiraJql`. The record passed the creation filters when the create was sent, so the second half of that creation runs once even if the record has left the scope meanwhile; the mismatch is logged as a `SKIPPED` entry "... not applied: this run completes the recovered creation ...". A pair in review gets this only through an explicit resume. See [Project Pitfalls §5](project-pitfalls.md#5-creation-snapshots-and-recovery).
+
+#### Real-World Operational Example:
+- **Jira side (`ALL items`)**: `labels CONTAINS "freshservice-integration"`
+  - Only Jira tasks bearing the `freshservice-integration` tag are ever touched by the engine. Removing the label instantly freezes synchronization, except for the one completion write of a recovered creation that was already sent (see above).
+- **Freshworks side (`NEW items`)**: `status CONTAINS "Pending Third-Party"` **AND** `thirdparty_vendor CONTAINS "Acme Vendor"`
+  - An agent transitions a ticket to *Pending Third-Party* and sets the vendor. Only then is a Jira issue spawned.
+- **Freshworks side (`SYNCED items`)**: `thirdparty_vendor CONTAINS "Acme Vendor"`
+  - **Status is deliberately omitted from `synced`**: Once Jira developers take the task into *In Progress* or *Resolved*, ticket updates continue to synchronize smoothly without getting blocked by a stale *Pending Third-Party* requirement.
+
+#### Which side's filters apply
+
+Each handler evaluates only the filters of the side the change comes from: a Freshworks change is checked against `freshFilters`, a Jira change against `jiraFilters`. The engine does not add a label or tag on the other side when it creates a record. A condition in `all` or `synced` therefore blocks updates from the other side for records that were created there: in the example above, a Jira issue created from a Freshworks ticket has no `freshservice-integration` label, so its Jira changes never reach Freshworks until someone adds the label.
+
+To escalate from either system and keep the pair synchronized both ways afterwards, put the qualifying condition only in `newItems` on each side and leave `all` and `synced` empty:
+
+- **Jira `newItems`**: `labels CONTAINS "freshservice-integration"`
+- **Freshworks `newItems`**: `tags CONTAINS "escalate"` (add more conditions, such as the group, to require them all)
+
+The condition then only decides whether a record enters synchronization. Once linked, the pair syncs in both directions regardless of where it was created, and removing the tag or label does not stop it.
+
+### Supported Operators:
+
+| Operator | Evaluation Rule |
+| :--- | :--- |
+| `CONTAINS` | Returns true if any candidate value includes the target string (case-insensitive). Default operator. |
+| `EQUALS` | Returns true if any candidate value strictly equals target string (case-insensitive). |
+| `NOT_EQUALS` | Returns true if all candidate values differ from target string. |
+| `STARTS_WITH` | Returns true if any candidate value starts with target string prefix. |
+| `NOT_CONTAINS` | Returns true if no candidate value includes the target string. Passes when the field is empty. |
+| `IN` | The value is a comma-separated list. Returns true if any candidate value equals any list item (case-insensitive, exact). Fails when the field is empty. |
+| `IS_EMPTY` | Returns true if the field has no value. The value is ignored. `''`, null, missing, `[]` and whitespace-only count as empty. |
+| `IS_NOT_EMPTY` | Returns true if the field has a non-empty value. The value is ignored. |
+
+On an empty field only `NOT_EQUALS`, `NOT_CONTAINS` and `IS_EMPTY` pass; `CONTAINS`, `EQUALS`, `STARTS_WITH`, `IN` and `IS_NOT_EMPTY` fail.
+
+### Advanced Value Resolution Features:
+- **Case-Insensitive Nested Resolution**: Extracts properties from root object, `fields.*` (Jira), or `custom_fields.*` (Freshworks).
+- **Array Resolution**: Automatically unwraps array fields such as Jira `labels`, components, or multi-select dropdowns.
+- **Status Cross-Referencing**: When filtering by `status`, the filter engine cross-references `statusMappings`. For example, a filter for `Pending Third-Party` matches a Freshworks ticket whose numeric status is `6` if `statusMappings` associates `6` with `"Pending Third-Party"`.
+- **Early Bailout**: When a filter fails, the engine logs a `SKIPPED` log and exits immediately before destination writes or checksum updates (except for the run that completes a recovered creation, see above). The handler has already acquired an in-process lock and may have fetched the source record.
+
+---
+
+## 9. Comment & Note Sync
+
+Comment synchronization maintains conversation continuity while respecting privacy boundaries ([`syncJiraCommentsToFresh`](../src/services/sync/commentSync.ts) and [`syncFreshConversationsToJira`](../src/services/sync/commentSync.ts)).
+
+```mermaid
+sequenceDiagram
+    participant J as Jira Comments
+    participant SE as SyncEngine
+    participant DB as SQLite (synced_comments)
+    participant F as Freshworks Conversations/Notes
+
+    Note over J,F: Jira Comment -> Freshworks Private Note
+    J->>SE: getComments(jiraKey)
+    SE->>DB: isCommentSynced(linkId, comment.id)
+    alt Already Synced or Bot Author or Pairing Token
+        SE-->>SE: Skip comment
+    else New User Comment
+        SE->>F: addNote(ticketId, "[Jira | User]: comment text", isInternal)
+        SE->>DB: recordSyncedComment(linkId, jiraCommentId, noteId, md5Hash)
+    end
+
+    Note over J,F: Freshworks Conversation -> Jira Comment
+    F->>SE: getConversations(ticketId)
+    SE->>DB: isCommentSynced(linkId, null, conv.id)
+    alt Already Synced or Bot Agent or Pairing Token
+        SE-->>SE: Skip conversation
+    else New Freshworks Note
+        SE->>J: addComment(jiraKey, ADF doc: bold "[Freshworks | User]:" + converted body + marker, isPrivate)
+        SE->>DB: recordSyncedComment(linkId, jiraCommentId, conv.id, md5Hash)
+    end
+```
+
+Successful comment and standalone attachment deliveries create `SYNC_COMMENTS` / `SYNC_ATTACHMENTS` audit entries with both linked record IDs and the trigger source, including when ticket fields are unchanged. Already synchronized items do not produce repeated success entries.
+
+With `syncInlineImages` enabled, Jira ADF comment media is matched to an attachment on the source issue by REST attachment ID or an unambiguous filename. The comment text and files are sent in one multipart Freshworks note, preserving its privacy. These files are recorded in the attachment ledger so the standalone attachment pass does not copy them again. Missing or ambiguous media metadata fails delivery for retry rather than selecting an arbitrary file. Private comment media is omitted when `syncOnlyPublicAttachments` is enabled. On Freshservice and Freshdesk the note is then edited once (`PUT /api/v2/conversations/{id}`) so each `[Image: filename]` placeholder of a file attached to that note becomes `<img src="https://<domain>/helpdesk/attachments/<id>">`: Freshworks strips `data:` URIs, and a note cannot reference its own uploads before it exists. That URL is served to signed-in portal users. Filenames are compared after Freshworks renaming (non-word characters become `_`); unmatched or ambiguous names, files that were already synced and so not attached to the note, and a failed edit all keep the text placeholder. Edit propagation reapplies the same replacement from the note's attachments. When an edit adds an image to an already-synced comment, the file is uploaded before that replacement: on both Freshdesk and Freshservice (verified live 2026-11-26) it is appended to the comment's own note with a multipart `PUT /api/v2/conversations/{id}` (`body` and `attachments[]`), so no extra note or marker text appears; marker-only notes created by earlier versions are not removed and a reservation still pending from them is recovered by its marker note. The upload is reserved in `side_effect_intents`, so a retry after a crash finds the stored file instead of uploading it again; that is the one file added to the note since the reservation: when the upload is known to have been applied the filename only disambiguates several, while after an unknown outcome (5xx, timeout, crash before the result was stored) the filename must match. A Freshdesk reservation of unknown outcome that is at least five minutes old is released automatically, and the upload repeated, once a successful re-read of the note (with its attachment list) shows no new file; a new file under another name keeps it pending for an operator. A note deleted before the upload (404) is skipped like any deleted target copy. A Freshdesk upload rejected with HTTP 400, 413 or 422 (for example the attachment size limit) does not fail the comment: the image stays a text placeholder, the text edit is delivered, one `SKIPPED` entry names the comment, file and status, and the upload is tried again only when the comment is edited again.
+
+Comments authored by the configured service account are still skipped; use a different account to test human comment synchronization.
+
+A manual link records the comments and conversations that exist at link time as one-sided `synced_comments` rows: a Jira comment with no Freshworks note id, a Freshworks conversation (replies included) with no Jira comment id, each with the hash the sync compares (`jiraCommentHash`, `freshNoteHash` in [`commentSync.ts`](../src/services/sync/commentSync.ts)). Such a row means "seen, not copied": the item is never copied, and an edit of it is not propagated and logs nothing (on the Freshworks side the stored hash is updated silently). The same applies to a Freshworks row whose Jira comment id was not returned on delivery. Comments added after the link are synced normally.
+
+### Privacy & Note Mapping:
+- **Jira Service Desk Internal Comments** (identified by `sd.public.comment` property `internal === true`) map to **Freshservice Private Notes** (`private: true`).
+- **Explicitly public Jira Comments** map to **Freshworks Public Notes**. Unknown Jira visibility is treated as private. Public and private flows are controlled independently by `syncComments` and `syncInternalNotes`.
+- Freshworks private and unknown-visibility notes are synced only when `syncInternalNotes` is enabled. They become internal Jira comments and carry their inline images like public notes: Jira Service Management shows issue attachments on the portal only when they are part of a public comment, so the images of an internal comment are not exposed.
+- Author names are prepended to preserve identity: `<strong>[Jira | John Doe]:</strong><br/>...` for notes, and a bold `[Freshworks | Jane Smith]:` paragraph for Jira comments. The Freshworks author is `from_email`; private notes have none, so the `user_id` is resolved through the agent endpoint, then the requester endpoint (`first_name last_name`, else the email, cached per client), falling back to `Freshworks User` when unknown or when the lookup fails.
+
+### Formatting:
+- **Jira -> Freshworks**: the comment's ADF is rendered with `adfToHtml` (bold, italic, code, strike, underline, links, lists, headings, quotes, code blocks, tables). Text and attribute values are HTML-escaped and only `http(s)`, `mailto` and `tel` links are kept. Media nodes render as an `[Image: filename]` label (never an `<img>`); the files themselves travel as note attachments.
+- **Freshworks -> Jira**: the HTML body is converted with `htmlToAdf` and posted as an ADF document: a bold author paragraph, the converted body, then the marker as its own paragraph (unless technical signatures are disabled). Unsafe links are dropped. Note images (public and private) are transferred as Jira attachments and rendered inline: a paragraph holding only the `[Image: filename]` placeholder (surrounding whitespace and line breaks, as the Freshdesk editor produces, are ignored) of an image transferred by that same call is replaced by a `mediaSingle`/`media` node (`type: file`, the attachment's Media Services UUID resolved by `getAttachmentMediaId`, `alt` = filename). The image is still an issue attachment, because Jira requires that. Without a resolvable UUID (Jira Data Center, unexpected redirect) or after a non-transient lookup error the text placeholder stays; a transient lookup error (429, 5xx, network) is retried before the comment is created. User-typed `[Image: ...]` text is never converted, and media ids never come from HTML attributes. Description images follow the separate embedding flow below. Images become `[Image omitted]` when `syncInlineImages` is off, or when an image without provider metadata is rejected by the download policy (external host, same-origin attachment path; never downloaded), so one such image cannot block the note; verified-metadata failures and transient errors still fail for retry. Notes without an HTML body fall back to `body_text` as plain paragraphs.
+- Checksums and pairing/marker detection remain based on plain text.
+
+### Edit propagation:
+- A source comment that already has a `synced_comments` row is re-checked on every pass, after the bot-author and pairing/marker filters (our own target copies therefore never count as source edits) and after the `syncComments` / `syncInternalNotes` gating.
+- The stored `content_hash` (md5 of the plain text: `adfToText` for Jira comments, the derived body text for Freshworks notes) is compared with the current one. When it differs, the target is re-rendered with the same code as creation (prefix, formatting, marker) and overwritten: Freshworks via `PUT /api/v2/conversations/{id}`, Jira via `PUT /rest/api/3/issue/{key}/comment/{id}`. Attachments are not re-sent on edit: a Jira comment edit uploads only images that were not delivered before (see the inline image paragraph above), and public-note images reuse the inline image registry, so uploads are not duplicated. The hash is then updated and a `SYNC_COMMENTS` success is logged.
+- Formatting-only edits (same text) are not detected. Local edits made on the target copy are overwritten by the next source edit.
+- Deletions are never propagated. If the target copy is gone (404) the new hash is recorded, a `SKIPPED` entry is logged and nothing is recreated. Rows without the counterpart id (older rows) are skipped with a console warning.
+- Visibility changes on edit are not propagated; visibility is decided when the copy is created. The visibility of the copy is stored in `synced_comments.target_private`. If the source is now internal/private but the copy is public or its visibility is unknown (`NULL`, older rows), the edit is not propagated: the new hash is recorded and one `SKIPPED` entry is logged, so internal text never overwrites a possibly public copy. A public source edit still reaches a private copy.
+
+### Unflagged Jira comment visibility (`jiraUnflaggedCommentVisibility`):
+`INTERNAL` (default) or `PUBLIC`. It applies only to Jira comments with no `sd.public.comment` property. A comment with a Jira visibility restriction is always internal, and an explicit `sd.public.comment` flag is always honored.
+
+---
+
+## 10. Attachment Sync & Public-Only Filtering
+
+File attachments are transferred as raw buffers between systems ([`syncJiraAttachmentsToFresh`](../src/services/sync/attachmentSync.ts) and [`syncFreshAttachmentsToJira`](../src/services/sync/attachmentSync.ts)).
+
+### Deduplication Table (`synced_attachments`):
+Attachment sync tracks: `sync_link_id`, `jira_attachment_id`, `fresh_attachment_id`, `file_name`, `file_size`, and `file_hash`. Deduplication matches Jira/Freshworks attachment IDs or an explicitly supplied content hash within the link. Matching file names and sizes alone do not establish identity.
+
+A manual link records the attachments that exist at link time (the Jira issue's, the ticket's and those of every conversation) as one-sided rows by provider id, so they are not copied. These rows have no `file_hash`, so an image of one side's description is not recognised by content and can be transferred once by a later description sync ([Project Pitfalls §2](project-pitfalls.md#2-duplicates-content-coming-back-must-be-recognised)).
+
+In the Freshworks-to-Jira direction, `syncAttachments` copies ordinary files from the ticket
+and conversations independently of comment copying. Files from private and unknown-visibility
+conversations are copied only when `syncInternalNotes` is enabled (mirroring comment sync) and
+withheld otherwise. Files from bot-authored and pairing conversations are always excluded. Exclusion
+takes precedence when the same ID appears in the ticket's attachments.
+
+### Public-Only Attachment Filtering (`syncOnlyPublicAttachments: true`):
+In Jira Service Desk, attachments may be attached to internal comments. To prevent internal attachments from leaking to Freshworks customers:
+1. The engine fetches all Jira comments and filters for internal ones (a restricted comment, or `sd.public.comment.internal == true`; unflagged comments follow `jiraUnflaggedCommentVisibility`).
+2. Scans internal comment body content for referenced attachment IDs and filenames.
+3. Excludes any attachment matching these IDs/filenames from being synced to Freshworks.
+
+---
+
+## 11. Inline Image Processing
+
+Inline images embedded in rich-text ticket descriptions and notes present a specific sync challenge: Freshworks inline images point to short-lived, authenticated JWT URLs (e.g. `https://eucattachment.freshservice.com/inline/attachment?token=...`). Placing these URLs into Jira results in broken images once the token expires.
+
+The [`InlineImageService`](../src/services/sync/inlineImageService.ts) resolves this:
+
+`syncInlineImages` controls description image transfer in both directions and the transfer of inline images in Freshworks conversations to Jira (private notes only with `syncInternalNotes`, as internal comments). It operates independently of `syncAttachments`, which controls ordinary attachments. Creation and updates honor the inline setting. The corresponding comment flag (`syncComments` / `syncInternalNotes`) is checked before any download or upload. Private-note images are uploaded and embedded in the internal Jira comment.
+
+```mermaid
+flowchart TD
+    HTML[Freshworks HTML Description / Note] --> Parse[Regex Parse: img tags]
+    Parse --> Extract[Extract src URL and optional data-id]
+    Extract --> Download[Download Image Buffer via freshClient or axios]
+    Download --> Upload[Upload Permanent Attachment to Jira Issue via multipart POST]
+    Upload --> Replace["Replace img tag with an [Image: filename] HTML placeholder"]
+    Replace --> Out["Clean Output: [Image: inline_dataId_1.png]"]
+```
+
+1. **Tag Discovery**: Matches all `<img\b[^>]*>` elements in Freshworks HTML.
+2. **Download Pipeline**: Downloads the image binary using `freshClient.downloadAttachment(src)`, with automatic fallback to direct `axios` streaming.
+3. **Permanent Attachment**: Uploads the buffer to the linked Jira issue via `jiraClient.addAttachment(jiraKey, filename, buffer)`.
+4. **Content Rewriting**:
+   - Replaces HTML tag with `<p><em>[Image: filename]</em></p>`.
+   - Derives plain comment text from the transformed HTML (images appear as `[Image: inline_52082940555_1.png]`; no wiki markup or tags).
+5. **Upload Once**: The inline registry records an `inline:sha:<sha256 of content>` key for the link. When Freshworks metadata identifies the file, both inline and regular delivery use the same attachment ID and upload reservation. A known ID skips the download, including IDs stored in older `inline:id:<id>` rows. The inline hash can recover an image without an ID. It does not merge distinct regular attachments.
+6. **Inline media in Jira.** The engine resolves transferred attachments to Media Services UUIDs with `jiraClient.getAttachmentMediaId`. It replaces eligible top-level placeholders in comments and descriptions with ADF `mediaSingle` nodes. Placeholders inside lists or tables stay as text.
+7. **Inline media in Freshworks descriptions.** The engine resolves Jira ADF media against issue attachments, uploads or reuses the file on the paired ticket, and embeds the attachment-page URL (`/helpdesk/attachments/<id>`) in the description, on both Freshservice and Freshdesk.
+
+**Rejected description images.** A description image without provider metadata whose URL the download policy rejects (external host such as an email-signature logo, same-origin `/helpdesk/attachments/<id>`, unverified `/api/v2/attachments/<id>`) is never downloaded. On creation, on the `pendingJiraDescription` repair and on updates it becomes `[Image omitted]` text in the Jira description, while allowed images are transferred and embedded as usual, so such an image no longer blocks the issue. The URL is not written to Jira. The link stores a SHA-256 key per omitted image (never the URL) in `metadata.omittedDescriptionImages`; when a Jira description is later compared with or written to Freshworks, `restoreOmittedImages` replaces each placeholder with the original `<img>` tag from the current Freshworks description, with `syncInlineImages` on or off, also when the placeholder inherited bold, underline, strike-through or a link from the image's position. A forced resync therefore writes no description, and a Jira text edit keeps the customer's images. If a placeholder was deleted or lost its italic in Jira, or an image is gone from Freshworks (or its URL changed), nothing is restored and the remaining placeholders reach Freshworks as text. An update whose images were all omitted and whose text Jira already holds writes nothing, so an image URL that differs on every read causes no write per poll. A transferred image next to a rejected one is put back as its original tag too, a forced resync from Jira writes nothing also when the transfer split the transferred image's block, and with `syncInlineImages` off a forced resync from Freshworks leaves both the copy and the placeholder in Jira (see Transferred description images below). Verified in the [rejected description image suite](../src/tests/descriptionRejectedImages.test.ts).
+
+**Untransferred description images.** A Freshworks -> Jira write that does not transfer an image (a recovered creation, a failed or skipped transfer, `syncInlineImages` off) stores each `<img>` in Jira as plain `[Image: <alt or attached>]` text, and a link around the image is lost. Before a Jira description is written to Freshworks, `isLossyImageRendering` (`src/services/jira/adfHelper.ts`) compares it with the current Freshworks description after both went through the same HTML -> ADF -> HTML round trip: when the Freshworks description holds an `<img>` and the two are equal, the Jira description carries no change and is dropped from the update, with `syncInlineImages` on or off. This covers a resume from Jira of a pair in review and a forced resync while neither description changed since that write. The comparison is with the whole current Freshworks description, so any edit on either side makes the Jira description differ: a genuine Jira edit next to such text, or a Freshworks description edit that did not reach Jira (during review, or under `JIRA_WINS`) followed by a Jira-side write, sends the Jira text, and the text then replaces the `<img>` in Freshworks (no positional matching, see [Project Pitfalls §3](project-pitfalls.md#3-image-x-placeholders-are-lossy)). The rule preview uses the same predicate. Verified in the [placeholder echo suite](../src/tests/descriptionPlaceholderEcho.test.ts).
+
+**Transferred description images.** A Freshworks description image transferred to Jira is stored there as a media node named after the Jira copy (`inline_image.sync-<hash>.png`), while the Freshworks `<img>` keeps its own alt. Before a Jira description is written to Freshworks, `freshDescriptionToWrite` (`src/services/sync/descriptionImageSync.ts`, shared with the rule preview) labels such a tag with the filename of its Jira copy, so the tag and the media node compare equal and a forced Resync or resume from Jira with no Jira change writes nothing and uploads nothing, with `syncInlineImages` on or off. The tag is tied to its copy through the attachment registry (the verified Freshworks id of a Jira attachment is the tag's `data-id`, the ticket attachment whose provider URL the tag's `src` carries, or the id in an attachment URL) or, for an image without provider metadata, through `metadata.transferredDescriptionImages` (a SHA-256 key per transferred tag, the Jira filename and the copy's Jira attachment id), which the creation, the `pendingJiraDescription` repair and description updates record next to `omittedDescriptionImages`. A Jira copy that is no longer on the issue, or a key recorded for two different files, ties nothing. Because the transfer gives each image a paragraph of its own, the Freshworks description is also compared as that write leaves it in Jira (`descriptionAsWrittenToJira`, JFSHD-105), so an image next to text in one block, in a list item, a table cell or a blockquote stays quiet too; an image the download policy rejected is compared there as its `[Image omitted]` placeholder (`omittedImagesAsPlaceholders`), so an email signature logo anywhere in the description does not turn that comparison off. Only the Freshworks side is converted, so every Jira change is still written: text, order, blank paragraphs, removed, replaced or added images. Before comparing, `restoreTransferredImages` (JFSHD-105) puts the tag Freshworks holds back in place of the italic `[Image: <copy filename>]` placeholder of each tied copy, wherever Jira holds it (a media node, or text in a list item, table cell, blockquote or heading, or inside a link or other marks), with `syncInlineImages` on or off; a `src` attribute with signature parameters of a verified attachment becomes its attachment page URL (the attributes are read as HTML reads them, so ` src=` inside an alt text is left alone). A genuine Jira edit therefore keeps the customer's image instead of turning it into `[Image: …]` text or a private-note copy, and is written in Jira's layout, so a block the transfer split arrives split. Nothing is restored when two Jira attachments share the copy's filename, the attachment with that filename is not the copy transferred for the tag (a new upload under the copy's name, also once `syncAttachments` sent it to Freshworks and the registry recorded it; an image list recorded before JFSHD-105, without the Jira attachment id, names the copy only through a registry row without a Freshworks id), two different tags tie to one copy, or Jira dropped the media alt. With `syncInlineImages` off, a Freshworks -> Jira update skips a description that Jira already holds with each image as its copy or, for a rejected image, as its `[Image omitted]` placeholder (`jiraHoldsTransferredImages`), so a forced resync from Freshworks does not write `[Image: …]` text over the copies and the placeholders; the Freshworks -> Jira rule preview applies the same skip. These limits and the other remainders are listed in [Project Pitfalls §3](project-pitfalls.md#3-image-x-placeholders-are-lossy). Verified in the [transferred image resync suite](../src/tests/resyncTransferredImage.test.ts).
+
+For placeholder recovery, Jira candidates must already appear in the current Jira description. On Freshservice, legacy records without a recorded attachment ID can recover a file from a note marked for that specific transfer. The description flows use provider readback for the stored baseline to account for normalized media nodes or rewritten URLs. Use the [description image regression suite](../src/tests/descriptionInlineImages.test.ts) to verify provider rewrites, replay, and duplicate prevention, and the [live media checks](live-testing.md#attachments-and-inline-images) to check a rebuilt sandbox.
+
+---
+
+## 12. Subtask & Task Sync
+
+The engine provides full bidirectional mapping between **Jira Sub-tasks** and **Freshservice Ticket Tasks** ([`handleJiraSubtask`](../src/services/sync/subtaskSync.ts), [`syncJiraSubtasksToFresh`](../src/services/sync/subtaskSync.ts), and [`syncFreshTasksToJira`](../src/services/sync/subtaskSync.ts)).
+
+```mermaid
+flowchart LR
+    subgraph JiraParent["Jira Issue (Parent)"]
+        JSub["Jira Sub-task (e.g. DEMO-105)"]
+    end
+
+    subgraph SyncedTasksDB["synced_tasks DB Table"]
+        Link["sync_link_id<br/>jira_subtask_key<br/>fresh_task_id<br/>status"]
+    end
+
+    subgraph FreshParent["Freshservice Ticket (Parent)"]
+        FTask["Ticket Task (e.g. Task #401)"]
+    end
+
+    JSub <-->|Bi-directional Sync| Link
+    Link <-->|Bi-directional Sync| FTask
+```
+
+### Task Status Translation Table:
+
+| Jira Status Name (Case-Insensitive) | Freshservice Task Status ID | Task Status Meaning |
+| :--- | :--- | :--- |
+| Contains `'done'`, `'resolved'`, `'closed'` | `3` | **Completed** |
+| Contains `'progress'`, `'doing'` | `2` | **In Progress** |
+| Any other status (default) | `1` | **Open** |
+
+### Parent-Child Relationship Resolution:
+- A polled Jira issue is treated as a subtask only when `fields.issuetype.subtask === true` and `fields.parent.key` is present; the engine reads `fields.parent.key`.
+- It queries `getSyncLinkByJiraKey(jiraConnectionId, parentKey)` to find the associated Freshworks ticket ID.
+- The task is created directly under that Freshworks ticket (`/api/v2/tickets/{ticketId}/tasks`).
+- The relationship is recorded in `synced_tasks` to ensure subsequent updates modify the existing task rather than creating a duplicate.
+- Parent sweeps update already linked child titles and statuses, including edits missed by individual child discovery. Sparse Jira child references are hydrated before comparing values.
+- Per-side task snapshots distinguish source edits from synchronization echoes. Legacy rows first observe both sides without overwriting either. Fresh-origin titles remain unprefixed; Jira-origin Fresh titles retain `[KEY]`, which is removed when sending a matching prefixed title back to Jira.
+- Fresh task status changes use task values **1 → To Do**, **2 → In Progress**, **3 → Done**. Ticket `statusMappings` do not apply because ticket status IDs have different meanings. Initial Jira creation continues to use the workflow's default status, which is recorded to prevent an echo.
+- Jira summary and workflow changes are acknowledged independently after successful delivery. Failed updates retain their previous baseline for queue retry; an unavailable Jira workflow transition fails for retry rather than silently marking the task synchronized. Other children are still attempted and failures are aggregated.
+- A manually linked pair has no `synced_tasks` rows for its existing children, except children recognised as existing mirrors (seeded by the link), so the first sync would mirror the others. The manual link therefore refuses with `409` and the counts until the operator confirms with `allowSubtaskMirroring: true` ([§17](#17-manual-link-unlink--ignored-records)).
+
+
+---
+
+## Rule preview (dry-run)
+
+`POST /api/integrations/:id/preview` shows what a rule would do to one Jira issue or Freshworks ticket before it is enabled or changed, and the dashboard exposes it as the Preview button on each rule card. `previewRule` (`src/services/sync/rulePreview.ts`) fetches the record, checks scope, trigger filters and the link, then computes the proposed fields (status, priority, assignee, custom fields, subject, description). For a linked record it also reads the target and marks which fields differ.
+
+- **Read-only**: no remote writes, no database writes, no locks, no log entries.
+- **Same mapping as the handlers**: it calls the functions in `src/services/sync/ruleMapping.ts`, which `jiraToFresh.ts` and `freshToJira.ts` also use, so the preview cannot drift from the real sync.
+- **Not previewed**: comments, attachments, inline images and subtasks (listed in `notPreviewed`).
+- **Creation recovery is not modelled**: neither the "awaiting ... creation recovery" throw nor the one-time filter bypass of the run that completes a recovered creation, so for a pending pair the preview can report a filter `SKIP` for a run that writes. See [Project Pitfalls §5](project-pitfalls.md#5-creation-snapshots-and-recovery).
+- **UPDATE is a full sync**: the proposed values are what a forced sync would send. A normal poll writes only the fields whose source changed since the last sync.
+
+---
+
+## 13. Conflict Resolution
+
+When simultaneous updates occur on both Jira and Freshworks before a sync cycle completes, or when fields conflict, the engine uses the integration's [`ConflictResolution`](../src/types/index.ts) strategy:
+
+```typescript
+export type ConflictResolution = 'LAST_WINS' | 'JIRA_WINS' | 'FRESH_WINS';
+```
+
+```mermaid
+flowchart TD
+    Event[Incoming Update Event] --> Strategy{Conflict Resolution Strategy?}
+    
+    Strategy -- LAST_WINS --> LW[Compare source and current target timestamps before field writes.]
+    
+    Strategy -- JIRA_WINS --> JW{Source of Event?}
+    JW -- Jira Event --> JW_Proceed[Apply Jira update to Freshworks]
+    JW -- Freshworks Event --> JW_Check{Is Manual Trigger?}
+    JW_Check -- No --> JW_Drop[Suppress fields: Jira is designated authority]
+    JW_Check -- Yes --> JW_Proceed2[Apply Manual override]
+
+    Strategy -- FRESH_WINS --> FW{Source of Event?}
+    FW -- Freshworks Event --> FW_Proceed[Apply Freshworks update to Jira]
+    FW -- Jira Event --> FW_Check{Is Manual Trigger?}
+    FW_Check -- No --> FW_Drop[Suppress fields: Freshworks is designated authority]
+    FW_Check -- Yes --> FW_Proceed2[Apply Manual override]
+```
+
+### Strategy Behaviors:
+
+1. **`LAST_WINS` (Default)** compares the source update timestamp with the current target timestamp for linked records. A newer target suppresses field writes only if its own fields changed since the stored snapshot (`fieldsChangedSince`); a newer timestamp caused only by comments, attachments or the engine's own writes does not. Missing or invalid timestamps suppress field writes and produce a diagnostic log. This is an entity-level policy, not a field-level merge. Comments and attachments still synchronize. Source events older than the saved source snapshot cannot overwrite fields. The target is fetched only after the unchanged-checksum short-circuit, so an already-synced linked record costs no extra provider read per sweep.
+2. **`JIRA_WINS`** suppresses Freshworks-to-Jira field updates for linked records. Comments and attachments still synchronize within the configured direction.
+3. **`FRESH_WINS`** suppresses Jira-to-Freshworks field updates for linked records. Comments and attachments still synchronize within the configured direction.
+
+Manual synchronization bypasses the master/freshness policy and fetches the current source record. Disabled rules and direction restrictions still apply. Linked records use a shared in-process pair lock; lock contention is retried by the queue. Run one server process per database.
+
+---
+
+## 14. Code Reference Map
+
+| Component / Subsystem | Primary Implementation | Key Methods & Classes |
+| :--- | :--- | :--- |
+| **Sync Engine Core** | [`src/services/sync/syncEngine.ts`](../src/services/sync/syncEngine.ts) | [`SyncEngine`](../src/services/sync/syncEngine.ts), [`handleJiraEvent`](../src/services/sync/jiraToFresh.ts), [`handleFreshEvent`](../src/services/sync/freshToJira.ts) |
+| **Resolve/Close Fields** | [`src/services/sync/freshResolveFields.ts`](../src/services/sync/freshResolveFields.ts) | [`closesFreshTicket`](../src/services/sync/freshResolveFields.ts), [`addFreshResolveFields`](../src/services/sync/freshResolveFields.ts) |
+| **Inline Images & Pairing** | [`src/services/sync/inlineImageService.ts`](../src/services/sync/inlineImageService.ts) | [`InlineImageService`](../src/services/sync/inlineImageService.ts), [`processFreshHtmlImagesForJira`](../src/services/sync/inlineImageService.ts), [`isPairingComment`](../src/services/sync/inlineImageService.ts) |
+| **Manual Link / Unlink** | [`src/services/sync/manualLinkService.ts`](../src/services/sync/manualLinkService.ts) | [`ManualLinkService`](../src/services/sync/manualLinkService.ts), [`insertManualSyncLink`](../src/db/database.ts), [`unlinkSyncLink`](../src/db/database.ts), [`writeLinkArtifacts`](../src/services/sync/handlerSteps.ts) |
+| **Database Persistence** | [`src/db/database.ts`](../src/db/database.ts) | [`AppDatabase`](../src/db/database.ts), [`saveSyncLink`](../src/db/database.ts), [`recordSyncedComment`](../src/db/database.ts) |
+| **ADF Conversion** | [`src/services/jira/adfHelper.ts`](../src/services/jira/adfHelper.ts) | [`adfToHtml`](../src/services/jira/adfHelper.ts), [`adfToText`](../src/services/jira/adfHelper.ts), [`textToAdf`](../src/services/jira/adfHelper.ts) |
+| **Alert Notifications** | [`src/services/notifications/alertService.ts`](../src/services/notifications/alertService.ts) | [`AlertService`](../src/services/notifications/alertService.ts), [`sendFailureAlert`](../src/services/notifications/alertService.ts) |
+| **Type Definitions** | [`src/types/index.ts`](../src/types/index.ts) | [`IntegrationRule`](../src/types/index.ts), [`SyncLink`](../src/types/index.ts), [`FieldMapping`](../src/types/index.ts) |
+| **Feature Verification** | [`src/tests/advancedFeaturesVerification.test.ts`](../src/tests/advancedFeaturesVerification.test.ts) | Comprehensive verification suite covering all Phase 2 features |
+| **Resilience & Production Tests** | [`src/tests/resilienceVerification.test.ts`](../src/tests/resilienceVerification.test.ts) | Verification suite for ErrorClassifier, /editmeta pre-flight checks, and property-level diffing |
+
+---
+
+## 15. Production Hardening & Error Resilience (Phase 3)
+
+### 15.1 Property-by-Property Snapshot Diffing
+Following the reverse-engineered `JiraArtifactsComparator` pattern from commercial sync logs:
+- Rather than pushing the entire entity payload on every update, the engine captures `EntityFieldSnapshot` objects at creation and update time in `sync_links.metadata`.
+- On each polling update, current fields are diffed against the previous snapshot:
+  - If no mapped fields changed, the API update call is completely skipped (saving API calls and preventing echo loops).
+  - When changes exist, **only the fields that actually changed** are included in the PATCH/PUT payload to the destination system.
+  - Conflict selection remains entity-level; snapshot diffing is not a field-level merge of concurrent edits.
+
+### 15.2 Jira `/editmeta` Pre-flight Screen Validation
+- In Jira, attempting to update a custom field that does not belong to the target issue type's edit screen results in an immediate `HTTP 400 Bad Request`: `Field 'customfield_XXXXX' cannot be set. It is not on the appropriate screen, or unknown.`
+- [`JiraClient.validateFieldsAgainstEditMeta`](../src/services/jira/jiraClient.ts) queries `GET /rest/api/3/issue/{key}/editmeta` (cached in-memory for 5 minutes).
+- Any custom field not present on the issue's edit screen is gracefully dropped with a `SKIPPED` log entry, allowing remaining fields to be attempted. If metadata is unavailable or empty, fields pass through unchanged; pre-flight filtering does not guarantee every update succeeds.
+
+### 15.3 Resilient Error Classification & Smart Backoff
+Implemented in [`errorClassifier.ts`](../src/services/queue/errorClassifier.ts):
+- **Fatal Errors (Non-retryable)**:
+  - `HTTP 400`, `405`, `413`, `422` (Validation) and `HTTP 404` (Entity Deleted).
+  - Stops retries immediately, marks job `FAILED`, and sends an instant alert without wasting retry attempts.
+- **Authentication (`HTTP 401/403`)**: Classified as fatal by the classifier, but the queue worker treats it as an outage-class error (a rotated or revoked token is system-wide and the polling checkpoint has already moved past the queued record). It is retried like the outage errors below and raises one alert at the first rejection.
+- **Rate limit (`HTTP 429`)**: Parses `Retry-After` (numeric or HTTP-date), then Jira's `X-RateLimit-Reset` (ISO 8601); default 60s, capped at 15 minutes. The provider client tags the error with its connection; the worker pauses that connection's site (every connection with the same `connectionSiteKey`; both connections of the integration when the error is untagged), parks the PENDING jobs of integrations using it until the pause ends, and puts the job back without consuming an attempt. Jobs of other connections keep running; a job claimed while one of its connections is paused is postponed the same way.
+- **Transient Errors (Retryable with Backoff & Jitter)**:
+  - `HTTP 502/503/504` (Gateway timeouts).
+  - `HTTP 500` with Atlassian AWS RDS Postgres pool exhaustion (`semaphore`), `CircuitBreaker OPEN`, or Lucene index glitches (`SearchInternalException`); other `HTTP 500` and unclassified errors are also retried.
+  - Network disconnection (`ECONNRESET`, `ETIMEDOUT`, `socket hang up`).
+  - Retries with exponential backoff plus randomized jitter, capped at 300 seconds; the classifier's per-category delay is only a minimum.
+  - Gateway/outage, network and authentication errors get twelve attempts ([`queueWorker.ts`](../src/services/queue/queueWorker.ts)); every other transient error stops at the job's own `maxAttempts` (five for polling, three for manual sync).
+- **HTML Error Page Sanitization**:
+  - Automatically extracts `<title>` or `<h1>` from HTML responses during upstream outages, preventing database log bloat.
+
+
+## 16. Operating Schedule & Reconciliation
+
+`isWithinSchedule()` in [`scheduleHelper.ts`](../src/services/sync/scheduleHelper.ts) evaluates UTC weekends and working hours. Both `workingHoursFrom` and `workingHoursTo` are needed for a time window; start is inclusive, end is exclusive, and overnight windows are supported; equal values (e.g. `09:00`–`09:00`) mean no hour restriction. `workingOnWeekends: false` excludes Saturday/Sunday. Manual and migration handlers bypass these checks.
+
+When automatic processing falls outside the window, the handler throws `ScheduleDeferredError`. The queue sets the job back to `PENDING` at `nextAvailable` and restores the consumed attempt. Schedule deferral does not exhaust retries.
+
+`enqueueResync()` is exposed as `POST /api/integrations/:id/resync` and returns immediately: it queues one background-priority `RESYNC_LINK` job per existing link (links already waiting are not queued twice). The queue worker runs each job through `resyncLink()`, which follows a one-way rule's permitted direction, and otherwise chooses Jira for `JIRA_WINS`, Freshworks for `FRESH_WINS`, or the record with the later valid timestamp for `LAST_WINS`. Equal valid timestamps select Jira for explicit resync; invalid timestamps are skipped. Selected handlers use `MANUAL`, so the schedule/master freshness restrictions are bypassed, while rule enablement, direction, and filters remain effective.
+
+The endpoint result is `{ total, queued, alreadyQueued }`, and a summary audit event (`RESYNC_CHECKS` / `RECONCILE`) records the queued count. Per-link outcomes appear in the per-job audit log runs. Provider errors are not caught in `resyncLink()`; the worker classifies them, so retries, backoff, the per-site 429 pause and the missing-remote marking apply. A link retired after queuing is a no-op. A `RESYNC_LINK` job whose payload carries `direction` (the initial sync of a manual link, [§17](#17-manual-link-unlink--ignored-records)) runs that direction instead of the policy's choice, and does nothing when the rule direction does not allow it.
+
+Automatic polling re-checks existing links on a timer set per integration (`linkedSweep`): active pairs every fifteen minutes and closed pairs every 24 hours by default. `resyncChecks` sweeps the active pairs every cycle. These automatic jobs use `POLLING` and retain normal policies. The explicit endpoint/dashboard Resync action above remains a separate manual override. See [Scheduled Synchronization](polling.md).
+
+
+
+### Mapping application and partial delivery
+
+Links retain separate Jira-to-Freshworks and Freshworks-to-Jira mapping signatures. Source comparisons follow each mapping's actual field path, including nested/custom fields. Updating an integration captures old signatures for legacy links before saving the new configuration; later changes replay affected targets even when source data did not change. Newly created pairs record signatures immediately. A manual integration resync forces mapped fields through the allowed direction and authority selection while preserving mapping lifecycle controls.
+
+Mapped Freshworks standard fields (including `resolution_notes`) are serialized at the payload top level; explicitly prefixed `custom_fields.<name>` destinations remain custom fields. Numeric field IDs/codes accept numeric strings and formatted `Label (ID: N)` values and are validated before creating a remote record. Jira priority/assignee mappings produce REST objects; status mappings use transitions rather than an issue-field PUT. Disabled or opposite-direction mappings suppress implicit fallback writes for the same destination.
+
+Jira fields rejected by edit-screen validation remain in `metadata.pendingJiraFields`; the source checksum does not suppress their retry. Accepted unrelated fields are not repeated solely because another field is pending.
+
+A failed image transfer during Freshworks-to-Jira creation records `metadata.pendingJiraDescription` before uploading (an image rejected by the download policy is not a failure; it is omitted, see section 11). Recovery retries only the missing description work, comparing the current Jira description with the expected original creation representation before writing; an observed target edit is preserved and reported as a conflict. Disabling inline images or that description update mapping clears the pending work. This comparison cannot prevent an edit racing between the provider GET and PUT because the current Jira update path has no conditional-write token.
+
+The recovery marker (`syncintent` plus 32 hex characters) that creation appends to the target description exists only until the link is saved. Creation records `metadata.pendingMarkerCleanup`, then removes the marker from the target as its last step; if that write fails, the flag stays and the next run of either handler for the link retries it, without failing the job. Description normalization ignores markers, so the cleanup write changes no checksum or snapshot and is not echoed back, and descriptions sent to the counterpart are always marker-free. An unlinked target that still carries a marker is deferred until its creation intent is resolved. Links created before this behavior keep their marker; there is no backfill.
+
+Successful field writes also advance the opposite provider snapshot for only the fields actually applied. This prevents the next poll from treating our own mirrored values as independent edits and echoing them over a newer user change. Fields dropped by editmeta and unrelated target fields retain their prior state.
+
+## Recovery for comments, attachments and child tasks
+
+Linked-item creates reserve a durable `side_effect_intents` row before POST. Ordinary bridged
+comments carry a deterministic source-ID marker, task descriptions carry a scoped effect
+marker, and Fresh attachment notes carry that marker in their body. Jira-target attachment
+filenames use `<stem>.sync-<24-hex-source-identity><extension>` so a successfully accepted
+upload can be found after a lost response. Separate source IDs remain separate deliveries,
+even when their human text or filenames are identical.
+
+On retry, an accepted intent supplies its minimal result or a positive remote marker match
+recovers the result. The intent is removed after the local synced-item ledger is durable.
+Authoritative listing errors are failures, never evidence that an item is absent. Downloads
+and other preparatory work happen before reserving an attachment POST.
+
+If a reserved POST has an unknown outcome and no matching item is visible, the job reports
+reconciliation required and does not repeat the POST. This also covers a process death
+between reservation and submission. If the marker becomes visible, requeue the failed job
+to recover it. If an operator can establish that the original request did not create an item,
+the specific unresolved reservation can be removed from SQLite before requeueing; removing
+an uncertain reservation without that evidence can create a duplicate. Provider-side
+idempotency is unavailable, so automatic exactly-once delivery is not promised.
+
+Individual comments, attachments and tasks are attempted independently. Failures are logged
+per item and reported after the remaining resource groups run; completed item IDs suppress
+replays. Rate-limit and authentication classifications remain available to the queue worker.
+
+---
+
+## 17. Manual Link, Unlink & Ignored Records
+
+Operators can pair an existing Jira issue with an existing Freshworks ticket, and unlink a live pair, without creating, deleting or copying anything ([`ManualLinkService`](../src/services/sync/manualLinkService.ts); API: [`POST /api/integrations/:id/links`](api-reference.md#post-apiintegrationsidlinks), [`POST /api/integrations/:id/links/:linkId/unlink`](api-reference.md#post-apiintegrationsidlinkslinkidunlink); dashboard: **Link existing pair** and **Unlink** on the Synced issues page; **Unlink** also on the Inbox).
+
+### Manual link
+
+- **Remote reads first.** Both records, their comments, conversations, attachments and (with sub-task sync) tasks are read before any lock is taken; a read failure answers `502` and writes nothing. Only the database transaction, the linking artifacts and the enqueue run under the record locks (see [Layer 3](#layer-3-in-memory-mutex-locks-per-entity-key)).
+- **Plain insert, never a re-bind.** `AppDatabase.insertManualSyncLink()` re-checks, inside its transaction, that neither record is linked in its connection or another connection to the same site (the Jira issue also by issue id), that no job of the pair is `PROCESSING`, and that no creation intent is open for either record or resolved onto either of them from another source. It then uses a plain `INSERT`, never the Jira-side upsert of `saveSyncLink`, so an existing pair is never silently re-bound. Before the transaction, a record linked, or with an open creation intent, through another connection to the same site is refused with `409` naming the holder. A resolved intent of the record under such a connection does not block when that connection's configuration can be read: the link re-homes the record and the transaction deletes that intent. A connection whose configuration cannot be read counts as the same site but may be another one, where its resolved intent stops a second POST once it can be read again: there a resolved intent answers `409` too, also from the transaction whichever holder the earlier check met, and the transaction never deletes that connection's intents ([Project Pitfalls §18](project-pitfalls.md)). The creation marker such a resolved creation of the pair left in its target description does not block either; markers of open or rejected intents and of other records' creations still answer `409`.
+- **Baselines from the stored state.** `buildJiraBaseline()` / `buildFreshBaseline()` ([`linkSnapshots.ts`](../src/services/sync/linkSnapshots.ts)), the same builders both handlers use, turn the records as read into snapshots and checksums; the link also gets the mapping signatures of both directions and no pending flags. With `initialDirection: NONE` the next polls of both directions and the linked-record sweep therefore end at the unchanged-checksum early return and write nothing, whatever the conflict policy.
+- **Seen, not copied.** Existing comments, conversations and attachments are recorded as one-sided ledger rows in the same transaction ([§9](#9-comment--note-sync), [§10](#10-attachment-sync--public-only-filtering)). With sub-task sync, children that already mirror each other (a pair linked before and unlinked) are paired again as `synced_tasks` rows with both current states as baselines: a Freshworks task with a `TASK_JIRA_TO_FRESH` marker or the `[KEY] ` title prefix of one of the issue's sub-tasks, or a Jira sub-task whose description carries a `TASK_FRESH_TO_JIRA` marker of one of the ticket's tasks. When sub-task sync would mirror other existing Jira sub-tasks or Freshworks tasks, the request is refused with `409` and their counts until it is repeated with `allowSubtaskMirroring: true`. A Jira sub-task cannot itself be linked.
+- **Artifacts.** With `pairingArtifacts` (default on) `writeLinkArtifacts()` writes the ID fields (overwriting a stale value), the remote link, the Jira link field and the pairing comment and note, as the rule configures them ([Layer 4](#layer-4-pairing-comment-signatures)). A field that already holds the value is not written. When a field mapping reads a written field, that side's baseline is advanced (`recordJiraWrite` / `recordFreshWrite`) so the write is not echoed; writes to unmapped fields leave the checksums alone. Failures are returned as warnings and keep the link.
+- **Initial direction.** `JIRA_TO_FRESH` or `FRESH_TO_JIRA` first stores the same clean baselines (a lost job leaves a valid `NONE` link), then queues one normal-priority `RESYNC_LINK` job with `direction` in its payload. `resyncLink(…, direction)` runs that handler with `MANUAL` and `forceFieldSync` instead of choosing by policy, and does nothing when the rule does not sync that way.
+- **Audit.** A `LINK` entry (`triggerSource: MANUAL`) records the options, the seeded counts and the auth kind as `actor`.
+
+### Unlink
+
+`AppDatabase.unlinkSyncLink()` runs in one transaction under the pair lock and makes no remote call; both records, the pairing comment and note, the remote link and the ID fields stay. It refuses while a job of the pair is `PROCESSING`, then removes the pair's `PENDING` and `FAILED` jobs (so `POST /api/queue/retry-all` has nothing to replay), its `side_effect_intents`, and the resolved creation intents of both records, as source or as created record (a Jira-to-Freshworks intent keeps the issue's key from before a move): `createWithRecovery` would otherwise return the old counterpart and silently re-pair the records on the next creation. Unresolved intents stay because their remote outcome is unknown. The link's comment, attachment and task rows cascade, and its unfinished work is dropped. An `UNLINK` entry records the counts. `retireSyncLink()` (`DELETE /api/integrations/:id/links/:linkId`, both records gone) is the same cleanup without suppression; the dashboard offers it as **Retire pair** on Inbox rows of pairs in `MISSING_REMOTE`, and the route still reads both records first.
+
+### Ignored records
+
+An unlink with `suppressRediscovery: true` adds both records to `ignored_records` for that rule (a Jira record also by its issue id, so a moved issue stays ignored). Without it, polling re-discovers any record updated within its window (interval plus five minutes) or later and creates a new counterpart. `AppDatabase.isRecordIgnored()` is checked:
+
+- in the no-link create branch of both handlers, after the rule is chosen: the event is `SKIPPED` with a diagnostic, and a log entry is written only for `MANUAL` and `MIGRATION` triggers. Historical migration calls the handlers directly, so it is covered too;
+- by the Freshworks poller, which does not queue such tickets. The Jira poller still queues them; the handler skips them;
+- by the rule preview (`POST /api/integrations/:id/preview`), which reports such a record as `SKIP` with the same reason instead of `CREATE` ([Project Pitfalls §10](project-pitfalls.md)).
+
+The [same-site check](#connection-scoped-identity) runs next to it in both handlers and the preview; unlike this skip, it is logged for `POLLING` too, and the Freshworks poller does not filter for it.
+
+Linked records are never affected. A manual link of either record removes its rows, `DELETE /api/integrations/:id/ignored-records/:recordId` removes one, and deleting the integration removes all. The scope is the rule: when the rule's Jira or Freshworks connection changes, saving it deletes that provider's rows, so a record with the same key or id on the new connection is not skipped.

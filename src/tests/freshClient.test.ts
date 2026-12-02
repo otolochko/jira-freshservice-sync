@@ -1,0 +1,925 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import http from 'node:http';
+import type { AddressInfo } from 'node:net';
+import { assertFreshTicketTypeCanCreate, FreshClient } from '../services/freshservice/freshClient.js';
+import { RateLimitPause } from '../services/queue/rateLimitPause.js';
+import { classifySyncError } from '../services/queue/errorClassifier.js';
+
+function createClient(platform: 'freshservice' | 'freshdesk' = 'freshservice', domain = 'example.freshservice.com') {
+  return new FreshClient({ platform, domain, apiKey: 'test-api-key' });
+}
+
+test('domain normalization strips protocol, port, trailing slashes and paths', () => {
+  const c1 = new FreshClient({ platform: 'freshservice', domain: 'mycompany.freshservice.com', apiKey: 'k' });
+  assert.equal((c1 as any).baseUrl, 'https://mycompany.freshservice.com');
+
+  const c2 = new FreshClient({ platform: 'freshservice', domain: 'https://mycompany.freshservice.com/', apiKey: 'k' });
+  assert.equal((c2 as any).baseUrl, 'https://mycompany.freshservice.com');
+
+  const c3 = new FreshClient({ platform: 'freshservice', domain: 'https://mycompany.freshservice.com/helpdesk/tickets', apiKey: 'k' });
+  assert.equal((c3 as any).baseUrl, 'https://mycompany.freshservice.com');
+
+  const c4 = new FreshClient({ platform: 'freshdesk', domain: 'desk.example.com/a/tickets', apiKey: 'k' });
+  assert.equal((c4 as any).baseUrl, 'https://desk.example.com');
+});
+
+test('getTicketUrl respects platform differences', () => {
+  const service = createClient('freshservice', 'it.freshservice.com');
+  assert.equal(service.getTicketUrl(123), 'https://it.freshservice.com/helpdesk/tickets/123');
+
+  const desk = createClient('freshdesk', 'support.freshdesk.com');
+  assert.equal(desk.getTicketUrl(123), 'https://support.freshdesk.com/a/tickets/123');
+});
+
+test('testConnection succeeds with /api/v2/agents/me and populates agent identity', async () => {
+  const fresh = createClient('freshservice');
+  (fresh as any).client = {
+    get: async (url: string) => {
+      if (url === '/api/v2/agents/me') {
+        return { data: { id: 98765, first_name: 'Sync', last_name: 'Bot', email: 'bot@example.com' } };
+      }
+      throw new Error(`Unexpected url: ${url}`);
+    }
+  };
+
+  const result = await fresh.testConnection();
+  assert.equal(result.success, true);
+  assert.equal(result.agent?.id, 98765);
+  assert.equal(result.agent?.email, 'bot@example.com');
+});
+
+test('testConnection falls back to /api/v2/ticket_form_fields for Freshservice when agents/me 404s', async () => {
+  const fresh = createClient('freshservice');
+  const requestedUrls: string[] = [];
+  (fresh as any).client = {
+    get: async (url: string) => {
+      requestedUrls.push(url);
+      if (url === '/api/v2/agents/me') {
+        const err: any = new Error('Not found');
+        err.response = { status: 404 };
+        throw err;
+      }
+      if (url === '/api/v2/ticket_form_fields') {
+        return { data: { ticket_fields: [{ id: 1, name: 'subject', label: 'Subject' }] } };
+      }
+      throw new Error(`Unexpected url: ${url}`);
+    }
+  };
+
+  const result = await fresh.testConnection();
+  assert.equal(result.success, true);
+  assert.deepEqual(requestedUrls, ['/api/v2/agents/me', '/api/v2/ticket_form_fields']);
+});
+
+test('testConnection falls back to /api/v2/ticket_fields for Freshdesk when agents/me 404s', async () => {
+  const desk = createClient('freshdesk', 'company.freshdesk.com');
+  const requestedUrls: string[] = [];
+  (desk as any).client = {
+    get: async (url: string) => {
+      requestedUrls.push(url);
+      if (url === '/api/v2/agents/me') {
+        const err: any = new Error('Not found');
+        err.response = { status: 404 };
+        throw err;
+      }
+      if (url === '/api/v2/ticket_fields') {
+        return { data: [{ id: 2, name: 'description', label: 'Description' }] };
+      }
+      throw new Error(`Unexpected url: ${url}`);
+    }
+  };
+
+  const result = await desk.testConnection();
+  assert.equal(result.success, true);
+  assert.deepEqual(requestedUrls, ['/api/v2/agents/me', '/api/v2/ticket_fields']);
+});
+
+test('testConnection fails fast with clear message on 401 Unauthorized', async () => {
+  const fresh = createClient('freshservice');
+  (fresh as any).client = {
+    get: async () => {
+      const err: any = new Error('Request failed with status code 401');
+      err.response = { status: 401 };
+      throw err;
+    }
+  };
+
+  const result = await fresh.testConnection();
+  assert.equal(result.success, false);
+  assert.match(result.error!, /401/);
+});
+
+test('testConnection returns actionable message when endpoints return 404', async () => {
+  const fresh = createClient('freshservice');
+  (fresh as any).client = {
+    get: async () => {
+      const err: any = new Error('Request failed with status code 404');
+      err.response = { status: 404 };
+      throw err;
+    }
+  };
+
+  const result = await fresh.testConnection();
+  assert.equal(result.success, false);
+  assert.match(result.error!, /HTTP 404/);
+  assert.match(result.error!, /platform selection/);
+});
+
+test('getTicketFields calls ticket_form_fields for Freshservice and normalizes field shape', async () => {
+  const fresh = createClient('freshservice');
+  (fresh as any).client = {
+    get: async (url: string) => {
+      assert.equal(url, '/api/v2/ticket_form_fields');
+      return {
+        data: {
+          ticket_fields: [
+            { id: 101, name: 'subject', label: 'Ticket Subject', field_type: 'default_subject' },
+            { id: 102, name: 'cf_project', label: 'Project Name', field_type: 'custom_text' }
+          ]
+        }
+      };
+    }
+  };
+
+  const fields = await fresh.getTicketFields();
+  assert.equal(fields.length, 2);
+  assert.equal(fields[0].id, 101);
+  assert.equal(fields[0].name, 'subject');
+  assert.equal(fields[0].label, 'Ticket Subject');
+  assert.equal(fields[0].type, 'default_subject');
+  assert.equal(fields[1].id, 102);
+  assert.equal(fields[1].name, 'cf_project');
+  assert.equal(fields[1].label, 'Project Name');
+  assert.equal(fields[1].type, 'custom_text');
+});
+
+test('findAgentByEmail queries /api/v2/agents on Freshservice and matches e-mail case-insensitively', async () => {
+  const fresh = createClient('freshservice');
+  (fresh as any).client = {
+    get: async (url: string, opts: any) => {
+      assert.equal(url, '/api/v2/agents');
+      assert.equal(opts.params.email, 'user@example.com');
+      return { data: { agents: [{ id: 501, email: 'User@Example.com' }] } };
+    }
+  };
+  const agent = await fresh.findAgentByEmail('user@example.com');
+  assert.equal(agent.id, 501);
+});
+
+test('findAgentByEmail reads Freshdesk agent.contact.email from a bare array', async () => {
+  const desk = createClient('freshdesk', 'company.freshdesk.com');
+  (desk as any).client = {
+    get: async (url: string, opts: any) => {
+      assert.equal(url, '/api/v2/agents');
+      assert.equal(opts.params.email, 'desk@example.com');
+      return { data: [{ id: 601, contact: { email: 'desk@example.com' } }] };
+    }
+  };
+  const agent = await desk.findAgentByEmail('desk@example.com');
+  assert.equal(agent.id, 601);
+});
+
+test('findAgentByEmail returns null when only other e-mails come back', async () => {
+  const fresh = createClient('freshservice');
+  (fresh as any).client = { get: async () => ({ data: { agents: [{ id: 1, email: 'a@example.com' }, { id: 2, email: 'b@example.com' }] } }) };
+  assert.equal(await fresh.findAgentByEmail('user@example.com'), null);
+});
+
+test('findAgentByEmail makes no request for a blank e-mail', async () => {
+  const fresh = createClient('freshservice');
+  let calls = 0;
+  (fresh as any).client = { get: async () => { calls++; return { data: { agents: [] } }; } };
+  assert.equal(await fresh.findAgentByEmail('   '), null);
+  assert.equal(calls, 0);
+});
+
+test('findAgentByEmail returns null on 400/403 and rethrows other errors', async () => {
+  const fresh = createClient('freshservice');
+  const failWith = (status: number) => ({ get: async () => { throw Object.assign(new Error('x'), { response: { status } }); } });
+  for (const status of [400, 403]) {
+    (fresh as any).client = failWith(status);
+    assert.equal(await fresh.findAgentByEmail('user@example.com'), null);
+  }
+  (fresh as any).client = failWith(500);
+  await assert.rejects(() => fresh.findAgentByEmail('user@example.com'));
+});
+
+test('historical migration listing includes an explicit lower bound with or without department', async () => {
+  for (const platform of ['freshservice', 'freshdesk'] as const) {
+    const client = createClient(platform);
+    const requests: any[] = [];
+    (client as any).client = { get: async (url: string, options: any) => {
+      requests.push({ url, ...options.params });
+      return { data: platform === 'freshdesk' ? [{ id: 1 }] : { tickets: [{ id: 1 }] } };
+    } };
+    for (const query of ['', 'department_id:42']) {
+      assert.deepEqual((await client.filterTickets(query)).tickets, [{ id: 1 }]);
+    }
+    assert.equal(requests[0].updated_since, '1970-01-01T00:00:00Z');
+    assert.equal(requests[1].updated_since, requests[0].updated_since);
+    assert.equal(requests[1].department_id, '42');
+  }
+});
+
+test('migration filters use the provider endpoint and response shape, and never fall back on errors', async () => {
+  for (const platform of ['freshservice', 'freshdesk'] as const) {
+    const client = createClient(platform);
+    const requests: string[] = [];
+    (client as any).client = { get: async (url: string, options: any) => {
+      requests.push(url);
+      assert.equal(options.params.query, '"status:2"');
+      return { data: platform === 'freshdesk' ? { results: [{ id: 1 }], total: 1 } : { tickets: [{ id: 1 }], total: 1 } };
+    } };
+    assert.deepEqual(await client.filterTickets('status:2'), { tickets: [{ id: 1 }], total: 1 });
+    assert.deepEqual(requests, [platform === 'freshdesk' ? '/api/v2/search/tickets' : '/api/v2/tickets/filter']);
+    for (const status of [400, 404]) {
+      let calls = 0;
+      (client as any).client = { get: async () => { calls++; throw { response: { status } }; } };
+      await assert.rejects(client.filterTickets('status:2'));
+      assert.equal(calls, 1);
+    }
+  }
+});
+
+test('Freshdesk migration rejects search and listing page limits', async () => {
+  const client = createClient('freshdesk');
+  (client as any).client = { get: async () => ({ data: { results: [], total: 301 } }) };
+  await assert.rejects(client.filterTickets('status:2'), /300 ticket limit/);
+  await assert.rejects(client.filterTickets('status:2', 11), /page limit/);
+  await assert.rejects(client.filterTickets('', 301), /page limit/);
+});
+
+test('metadata lists return [] only for 403/404 and rethrow other errors', async () => {
+  const fresh = createClient('freshservice');
+  for (const status of [403, 404]) {
+    (fresh as any).client = { get: async () => { throw { response: { status } }; } };
+    assert.deepEqual(await fresh.getAgents(), []);
+  }
+  (fresh as any).client = { get: async () => { throw { response: { status: 429 } }; } };
+  await assert.rejects(fresh.getAgents(), (error: any) => error.response.status === 429);
+  await assert.rejects(fresh.getGroups(), (error: any) => error.response.status === 429);
+  await assert.rejects(fresh.getDepartments(), (error: any) => error.response.status === 429);
+});
+
+test('Freshdesk does not request department metadata', async () => {
+  const fresh = createClient('freshdesk');
+  (fresh as any).client = { get: async (path: string) => assert.fail(`Unexpected request to ${path}`) };
+  assert.deepEqual(await fresh.getDepartments(), []);
+});
+
+test('getTicketFields rethrows non-403/404 errors from either request', async () => {
+  const fresh = createClient('freshservice');
+  (fresh as any).client = { get: async () => { throw { response: { status: 500 } }; } };
+  await assert.rejects(fresh.getTicketFields(), (error: any) => error.response.status === 500);
+  (fresh as any).client = { get: async (url: string) => { throw { response: { status: url.endsWith('ticket_form_fields') ? 404 : 500 } }; } };
+  await assert.rejects(fresh.getTicketFields(), (error: any) => error.response.status === 500);
+  (fresh as any).client = { get: async () => { throw { response: { status: 403 } }; } };
+  assert.deepEqual(await fresh.getTicketFields(), []);
+});
+
+test('getConversations stops with an error when every page is full', async () => {
+  const fresh = createClient('freshservice');
+  let calls = 0;
+  (fresh as any).client = { get: async () => { calls++; return { data: { conversations: Array.from({ length: 30 }, (_, i) => ({ id: i })) } }; } };
+  await assert.rejects(fresh.getConversations(1), /exceeded the page limit/);
+  assert.equal(calls, 100);
+});
+
+test('getTicket requests tags for Freshservice only', async () => {
+  for (const [platform, include] of [['freshservice', 'conversations,tags'], ['freshdesk', 'conversations']] as const) {
+    const fresh = createClient(platform);
+    const requests: any[] = [];
+    (fresh as any).client = { get: async (url: string, config: any) => { requests.push({ url, params: config?.params }); return { data: { ticket: { id: 7, tags: ['escalate'] } } }; } };
+    const ticket = await fresh.getTicket(7);
+    assert.deepEqual(requests, [{ url: '/api/v2/tickets/7', params: { include } }]);
+    assert.deepEqual(ticket.tags, ['escalate']);
+  }
+});
+
+test('addNote sends text, privacy and multiple attachments in one multipart request', async () => {
+  const fresh = createClient();
+  const calls: any[] = [];
+  (fresh as any).client = { post: async (...args: any[]) => { calls.push(args); return { data: { conversation: { id: 88 } } }; } };
+  const result = await fresh.addNote(36, '<p>comment with picture</p>', false, [
+    { filename: 'screen.png', buffer: Buffer.from('image-one') },
+    { filename: 'other.png', buffer: Buffer.from('image-two') }
+  ]);
+  assert.equal(result.id, 88);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0][0], '/api/v2/tickets/36/notes');
+  assert.match(calls[0][2].headers['content-type'], /multipart\/form-data; boundary=/);
+  const body = calls[0][1].getBuffer().toString();
+  assert.match(body, /name="body"\r\n\r\n<p>comment with picture<\/p>/);
+  assert.match(body, /name="private"\r\n\r\nfalse/);
+  assert.match(body, /name="attachments\[\]"; filename="screen.png"/);
+  assert.match(body, /name="attachments\[\]"; filename="other.png"/);
+});
+
+test('updateNote sends multipart with body and attachments[] only when files are given', async () => {
+  const fresh = createClient('freshdesk');
+  const calls: any[] = [];
+  (fresh as any).client = { put: async (...args: any[]) => { calls.push(args);
+    return { data: { id: 55, private: false, attachments: calls.length === 1 ? [{ id: 7, name: 'screen.png' }] : [] } }; } };
+  const result = await fresh.updateNote(55, '<p>edited</p>', [{ filename: 'screen.png', buffer: Buffer.from('image-one') }]);
+  assert.deepEqual(result.attachments, [{ id: 7, name: 'screen.png' }]);
+  assert.equal(calls[0][0], '/api/v2/conversations/55');
+  assert.match(calls[0][2].headers['content-type'], /multipart\/form-data; boundary=/);
+  const body = calls[0][1].getBuffer().toString();
+  assert.match(body, /name="body"\r\n\r\n<p>edited<\/p>/);
+  assert.match(body, /name="attachments\[\]"; filename="screen.png"/);
+  assert.doesNotMatch(body, /name="private"/);
+
+  await fresh.updateNote(55, '<p>plain</p>');
+  await fresh.updateNote(55, '<p>plain</p>', []);
+  assert.deepEqual(calls.slice(1), [['/api/v2/conversations/55', { body: '<p>plain</p>' }], ['/api/v2/conversations/55', { body: '<p>plain</p>' }]]);
+});
+
+test('getUserDisplayName uses the agent, falls back to the requester on 404 and caches every result', async () => {
+  const fresh = createClient();
+  const urls: string[] = [];
+  const notFound = () => Object.assign(new Error('nf'), { response: { status: 404 } });
+  (fresh as any).client = { get: async (url: string) => {
+    urls.push(url);
+    if (url === '/api/v2/agents/1') return { data: { agent: { first_name: ' Ada ', last_name: 'Agent', email: 'a@x.test' } } };
+    if (url === '/api/v2/requesters/2') return { data: { requester: { first_name: 'Rita', last_name: '', primary_email: 'r@x.test' } } };
+    if (url === '/api/v2/requesters/3') return { data: { requester: { first_name: '', primary_email: 'only@x.test' } } };
+    throw notFound();
+  } };
+  assert.equal(await fresh.getUserDisplayName(1), 'Ada Agent');
+  assert.equal(await fresh.getUserDisplayName(2), 'Rita');
+  assert.equal(await fresh.getUserDisplayName(3), 'only@x.test');
+  assert.equal(await fresh.getUserDisplayName(4), null);
+  const before = urls.length;
+  for (const id of [1, 2, 3, 4]) await fresh.getUserDisplayName(id);
+  assert.equal(urls.length, before);
+  assert.deepEqual(urls.slice(0, 3), ['/api/v2/agents/1', '/api/v2/agents/2', '/api/v2/requesters/2']);
+});
+
+test('getUserDisplayName propagates unexpected errors without caching them', async () => {
+  const fresh = createClient();
+  let calls = 0;
+  (fresh as any).client = { get: async () => { calls++; throw Object.assign(new Error('down'), { response: { status: 500 } }); } };
+  await assert.rejects(fresh.getUserDisplayName(1), /down/);
+  await assert.rejects(fresh.getUserDisplayName(1), /down/);
+  assert.equal(calls, 2);
+});
+
+test('getUserDisplayName expires cached entries after TTL and caps cache at 500 entries', async t => {
+  const fresh = createClient();
+  let now = 1_000_000;
+  t.mock.method(Date, 'now', () => now);
+  let calls = 0;
+  (fresh as any).client = {
+    get: async (url: string) => {
+      calls++;
+      const id = url.split('/').pop();
+      return { data: { agent: { first_name: 'User', last_name: id } } };
+    }
+  };
+
+  assert.equal(await fresh.getUserDisplayName(1), 'User 1');
+  assert.equal(await fresh.getUserDisplayName(1), 'User 1');
+  assert.equal(calls, 1);
+
+  // Advance past 5-minute TTL -> re-fetches
+  now += 5 * 60 * 1000 + 1;
+  assert.equal(await fresh.getUserDisplayName(1), 'User 1');
+  assert.equal(calls, 2);
+
+  // Insert 500 more distinct IDs -> oldest entry (id=1) is evicted so cache size stays <= 500
+  for (let id = 2; id <= 501; id++) {
+    await fresh.getUserDisplayName(id);
+  }
+  assert.equal((fresh as any).userNames.size, 500);
+  const callsBefore = calls;
+  assert.equal(await fresh.getUserDisplayName(1), 'User 1');
+  assert.equal(calls, callsBefore + 1);
+});
+
+test('createTicket omits null departmentId/groupId and strips blank email/requester_id before serviceAgentId fallback', async () => {
+  const bodies: any[] = [];
+  const fresh = new FreshClient({ platform: 'freshservice', domain: 'example.invalid', apiKey: 'test', serviceAgentId: 77 });
+  (fresh as any).client = {
+    post: async (_url: string, body: any) => {
+      bodies.push(body);
+      return { data: { ticket: { id: bodies.length } } };
+    }
+  };
+
+  await fresh.createTicket({
+    subject: 'S1',
+    description: 'D1',
+    departmentId: null as any,
+    groupId: null as any,
+    responderId: null as any,
+    email: ''
+  });
+  assert.equal('department_id' in bodies[0], false);
+  assert.equal('group_id' in bodies[0], false);
+  assert.equal('responder_id' in bodies[0], false);
+  assert.equal('email' in bodies[0], false);
+  assert.equal(bodies[0].requester_id, 77);
+
+  await fresh.createTicket({
+    subject: 'S2',
+    description: 'D2',
+    standardFields: { email: '   ', requester_id: '' }
+  });
+  assert.equal('email' in bodies[1], false);
+  assert.equal(bodies[1].requester_id, 77);
+
+  await fresh.createTicket({
+    subject: 'S3',
+    description: 'D3',
+    standardFields: { email: 'req@example.com', requester_id: '' }
+  });
+  assert.equal(bodies[2].email, 'req@example.com');
+  assert.equal('requester_id' in bodies[2], false);
+});
+
+
+test('assertFreshTicketTypeCanCreate, getAttachmentPageUrl, and malformed URL normalization', () => {
+  assertFreshTicketTypeCanCreate('freshservice', undefined);
+  assertFreshTicketTypeCanCreate('freshservice', '');
+  assertFreshTicketTypeCanCreate('freshservice', ' Incident ');
+  assertFreshTicketTypeCanCreate('freshdesk', 'Question');
+  assert.throws(() => assertFreshTicketTypeCanCreate('freshservice', 123), (err: any) => err.status === 400 && /must be a string/.test(err.message));
+  assert.throws(() => assertFreshTicketTypeCanCreate('freshservice', 'Service Request'), (err: any) => err.status === 400 && /catalog item/.test(err.message));
+
+  const malformed = new FreshClient({ platform: 'freshservice', domain: 'https://[invalid/', apiKey: 'k' });
+  assert.equal((malformed as any).baseUrl, 'https://[invalid');
+
+  const service = createClient('freshservice', 'it.example.com');
+  assert.equal(service.getAttachmentPageUrl(42), 'https://it.example.com/helpdesk/attachments/42');
+  assert.equal(service.getAttachmentPageUrl(0), null);
+  assert.equal(service.getAttachmentPageUrl(-5), null);
+  assert.equal(service.getAttachmentPageUrl(1.5), null);
+
+  const desk = createClient('freshdesk', 'desk.example.com');
+  assert.equal(desk.getAttachmentPageUrl(42), 'https://desk.example.com/helpdesk/attachments/42');
+  assert.equal(desk.getAttachmentPageUrl(0), null);
+  assert.equal(desk.getAttachmentPageUrl(-5), null);
+  assert.equal(desk.getAttachmentPageUrl(1.5), null);
+});
+
+test('testConnection fallback chain and formatErrorMessage branches', async t => {
+  await t.test('falls back through secondary fields endpoint and tickets endpoint on 404s', async () => {
+    const fresh = createClient('freshservice');
+    (fresh as any).client = {
+      get: async (url: string) => {
+        if (url === '/api/v2/ticket_fields') return { data: { ticket_fields: [{ id: 1 }] } };
+        throw { response: { status: 404 } };
+      }
+    };
+    const fromFallback = await fresh.testConnection();
+    assert.equal(fromFallback.success, true);
+
+    (fresh as any).client = {
+      get: async (url: string, cfg?: any) => {
+        if (url === '/api/v2/tickets') {
+          assert.deepEqual(cfg?.params, { per_page: 1 });
+          return { data: { tickets: [] } };
+        }
+        throw { response: { status: 404 } };
+      }
+    };
+    const fromTickets = await fresh.testConnection();
+    assert.equal(fromTickets.success, true);
+  });
+
+  await t.test('formats 403, Freshdesk 404, network codes, structured payloads, and fallback messages', async () => {
+    const desk = createClient('freshdesk', 'desk.example.com');
+    (desk as any).client = {
+      get: async () => { throw { response: { status: 404 } }; }
+    };
+    const desk404 = await desk.testConnection();
+    assert.equal(desk404.success, false);
+    assert.match(desk404.error!, /Freshdesk/);
+
+    const fresh = createClient('freshservice', 'svc.example.com');
+    (fresh as any).client = {
+      get: async () => { throw { response: { status: 403 } }; }
+    };
+    const err403 = await fresh.testConnection();
+    assert.match(err403.error!, /HTTP 403/);
+
+    const cases: Array<{ err: any; pattern: RegExp }> = [
+      { err: { code: 'ENOTFOUND' }, pattern: /could not be resolved/ },
+      { err: { code: 'ECONNREFUSED' }, pattern: /Connection refused/ },
+      { err: { message: 'fallback', response: { status: 400, data: 'short error text' } }, pattern: /^short error text$/ },
+      { err: { message: 'long fallback', response: { status: 400, data: 'x'.repeat(250) } }, pattern: /^long fallback$/ },
+      { err: { response: { status: 422, data: { description: 'Validation failed' } } }, pattern: /^Validation failed$/ },
+      { err: { response: { status: 500, data: { message: 'Server message' } } }, pattern: /^Server message$/ },
+      { err: { response: { status: 400, data: { errors: [{ message: 'Bad field' }, 'Extra'] } } }, pattern: /^Bad field, Extra$/ },
+      { err: {}, pattern: /^Unknown network error$/ }
+    ];
+
+    for (const { err, pattern } of cases) {
+      (fresh as any).client = {
+        get: async (url: string) => {
+          if (url === '/api/v2/agents/me') throw { response: { status: 404 } };
+          throw err;
+        }
+      };
+      const res = await fresh.testConnection();
+      assert.equal(res.success, false);
+      assert.match(res.error!, pattern);
+    }
+
+    // Also cover non-404 error on secondary fallback endpoint
+    (fresh as any).client = {
+      get: async (url: string) => {
+        if (url === '/api/v2/agents/me' || url === '/api/v2/ticket_form_fields') throw { response: { status: 404 } };
+        throw { response: { status: 502, data: { message: 'Bad Gateway' } } };
+      }
+    };
+    const fbErr = await fresh.testConnection();
+    assert.equal(fbErr.success, false);
+    assert.equal(fbErr.error, 'Bad Gateway');
+  });
+});
+
+test('getAgents, getDepartments, getGroups, and getTicket handle wrapped, bare array, and empty payloads', async () => {
+  const fresh = createClient('freshservice');
+  (fresh as any).client = {
+    get: async (url: string) => {
+      if (url === '/api/v2/agents') return { data: { agents: [{ id: 1 }] } };
+      if (url === '/api/v2/departments') return { data: [{ id: 2 }] };
+      if (url === '/api/v2/groups') return { data: {} };
+      if (url === '/api/v2/tickets/99') return { data: { id: 99, subject: 'Bare ticket' } };
+      throw new Error(`Unexpected ${url}`);
+    }
+  };
+
+  assert.deepEqual(await fresh.getAgents(), [{ id: 1 }]);
+  assert.deepEqual(await fresh.getDepartments(), [{ id: 2 }]);
+  assert.deepEqual(await fresh.getGroups(), []);
+  assert.deepEqual(await fresh.getTicket(99), { id: 99, subject: 'Bare ticket' });
+
+  (fresh as any).client = { get: async () => { throw { response: { status: 404 } }; } };
+  assert.deepEqual(await fresh.getDepartments(), []);
+  assert.deepEqual(await fresh.getGroups(), []);
+});
+
+test('createTicket covers Freshservice, Freshdesk, validation, normalization, and requester checks', async () => {
+  const bodies: any[] = [];
+  const fresh = new FreshClient({ platform: 'freshservice', domain: 'svc.example.com', apiKey: 'k' });
+  (fresh as any).client = {
+    post: async (url: string, body: any) => {
+      assert.equal(url, '/api/v2/tickets');
+      bodies.push(body);
+      return { data: { id: bodies.length, subject: body.subject } };
+    }
+  };
+
+  const created = await fresh.createTicket({
+    subject: 'Incident 1',
+    description: '<p>Body</p>',
+    email: 'req@example.com',
+    responderId: '12 (ID: 12)' as any,
+    departmentId: 34,
+    groupId: 56,
+    status: 3,
+    priority: 4,
+    ticketType: 'Incident',
+    standardFields: { type: 'incident', impact: 2 },
+    customFields: { cf_env: 'prod' }
+  });
+  assert.equal(created.id, 1);
+  assert.equal('type' in bodies[0], false); // stripped on Freshservice
+  assert.equal(bodies[0].responder_id, 12);
+  assert.equal(bodies[0].department_id, 34);
+  assert.equal(bodies[0].group_id, 56);
+  assert.equal(bodies[0].impact, 2);
+  assert.deepEqual(bodies[0].custom_fields, { cf_env: 'prod' });
+
+  // standardFields.requester_id satisfies requester check without serviceAgentId
+  await fresh.createTicket({
+    subject: 'Incident 2',
+    description: 'Body 2',
+    standardFields: { requester_id: '88' }
+  });
+  assert.equal(bodies[1].requester_id, 88);
+
+  // Validation errors
+  await assert.rejects(
+    fresh.createTicket({ subject: 'X', description: 'Y', ticketType: 'Incident', standardFields: { type: 'Problem' } }),
+    (err: any) => err.status === 400 && /conflicts/.test(err.message)
+  );
+  await assert.rejects(
+    fresh.createTicket({ subject: 'X', description: 'Y', ticketType: 'Service Request', email: 'a@b.c' }),
+    (err: any) => err.status === 400 && /catalog item/.test(err.message)
+  );
+  await assert.rejects(
+    fresh.createTicket({ subject: 'X', description: 'Y' }),
+    (err: any) => err.status === 400 && /service agent ID is not configured/.test(err.message)
+  );
+  await assert.rejects(
+    fresh.createTicket({ subject: 'X', description: 'Y', email: 'a@b.c', responderId: -1 }),
+    (err: any) => err.status === 400 && /positive integer/.test(err.message)
+  );
+
+  // Freshdesk preserves ticket type
+  const desk = createClient('freshdesk', 'desk.example.com');
+  let deskPayload: any;
+  (desk as any).client = {
+    post: async (_url: string, body: any) => {
+      deskPayload = body;
+      return { data: { id: 500 } };
+    }
+  };
+  await desk.createTicket({
+    subject: 'Question',
+    description: 'Help',
+    email: 'cust@example.com',
+    ticketType: 'Question'
+  });
+  assert.equal(deskPayload.type, 'Question');
+  assert.equal(deskPayload.status, 2);
+  assert.equal(deskPayload.priority, 2);
+});
+
+test('updateTicket handles bypass_mandatory per platform, field mapping, and response shapes', async () => {
+  const freshCalls: any[] = [];
+  const fresh = createClient('freshservice');
+  (fresh as any).client = {
+    put: async (url: string, body: any, config?: any) => {
+      freshCalls.push({ url, body, config });
+      return { data: freshCalls.length === 1 ? { ticket: { id: 10 } } : { id: 10 } };
+    }
+  };
+
+  const r1 = await fresh.updateTicket(10, {
+    subject: 'New',
+    description: 'Desc',
+    status: 4,
+    priority: 3,
+    responderId: 77,
+    customFields: { cf_a: '1' },
+    tags: ['sync']
+  }, { bypassMandatory: true });
+  assert.deepEqual(r1, { id: 10 });
+  assert.deepEqual(freshCalls[0].config, { params: { bypass_mandatory: true } });
+  assert.deepEqual(freshCalls[0].body, {
+    subject: 'New',
+    description: 'Desc',
+    status: 4,
+    priority: 3,
+    responder_id: 77,
+    custom_fields: { cf_a: '1' },
+    tags: ['sync']
+  });
+
+  await fresh.updateTicket(10, { customFields: {} });
+  assert.equal(freshCalls[1].config, undefined);
+  assert.equal('custom_fields' in freshCalls[1].body, false);
+
+  const deskCalls: any[] = [];
+  const desk = createClient('freshdesk');
+  (desk as any).client = {
+    put: async (url: string, body: any, config?: any) => {
+      deskCalls.push({ url, body, config });
+      return { data: { id: 20 } };
+    }
+  };
+  await desk.updateTicket(20, { status: 5 }, { bypassMandatory: true });
+  assert.equal(deskCalls[0].config, undefined);
+});
+
+test('getUpdatedTickets and filterTickets validate responses and pass platform params', async () => {
+  const fresh = createClient('freshservice');
+  (fresh as any).client = {
+    get: async (_url: string, cfg: any) => {
+      assert.deepEqual(cfg.params, { updated_since: '2026-01-01T00:00:00Z', page: 1, per_page: 30, order_type: 'asc' });
+      return { data: { tickets: [{ id: 1 }] } };
+    }
+  };
+  assert.deepEqual(await fresh.getUpdatedTickets('2026-01-01T00:00:00Z'), [{ id: 1 }]);
+
+  const desk = createClient('freshdesk');
+  (desk as any).client = {
+    get: async (_url: string, cfg: any) => {
+      assert.equal(cfg.params.order_by, 'updated_at');
+      assert.equal(cfg.params.page, 2);
+      return { data: [{ id: 2 }] };
+    }
+  };
+  assert.deepEqual(await desk.getUpdatedTickets('2026-01-01T00:00:00Z', 2), [{ id: 2 }]);
+
+  (desk as any).client = { get: async () => ({ data: { unexpected: true } }) };
+  await assert.rejects(desk.getUpdatedTickets('2026-01-01T00:00:00Z'), /Invalid Freshworks ticket listing response/);
+
+  await assert.rejects(fresh.filterTickets('department_id:0'), /Invalid department ID/);
+  await assert.rejects(desk.filterTickets('department_id:42', 301), /page limit/);
+  (fresh as any).client = { get: async () => ({ data: {} }) };
+  await assert.rejects(fresh.filterTickets(''), /Invalid Freshworks ticket listing response/);
+  await assert.rejects(fresh.filterTickets('department_id:5'), /Invalid Freshworks ticket listing response/);
+  await assert.rejects(fresh.filterTickets('"status:2"'), /Invalid Freshworks filtered ticket response/);
+
+  (fresh as any).client = {
+    get: async (_url: string, cfg: any) => {
+      assert.equal(cfg.params.query, '"status:2"');
+      return { data: { tickets: [{ id: 9 }], total: 1 } };
+    }
+  };
+  assert.deepEqual(await fresh.filterTickets('"status:2"'), { tickets: [{ id: 9 }], total: 1 });
+});
+
+test('addNote without attachments, updateNote, getConversations pagination, and addAttachmentAsNote', async () => {
+  const fresh = createClient('freshservice');
+  const calls: any[] = [];
+  let convPage = 0;
+  (fresh as any).client = {
+    post: async (url: string, body: any, cfg?: any) => {
+      calls.push({ method: 'POST', url, body, cfg });
+      return { data: calls.length === 1 ? { id: 101 } : { conversation: { id: 102 } } };
+    },
+    put: async (url: string, body: any) => {
+      calls.push({ method: 'PUT', url, body });
+      return { data: calls.length === 3 ? { conversation: { id: 55, body: body.body } } : { id: 56, body: body.body } };
+    },
+    get: async (_url: string, cfg: any) => {
+      convPage++;
+      assert.equal(cfg.params.page, convPage);
+      assert.equal(cfg.params.per_page, 30);
+      return {
+        data: convPage === 1
+          ? { conversations: Array.from({ length: 30 }, (_, i) => ({ id: i + 1 })) }
+          : Array.from({ length: 4 }, (_, i) => ({ id: 31 + i }))
+      };
+    }
+  };
+
+  assert.deepEqual(await fresh.addNote(12, '<p>plain</p>'), { id: 101 });
+  assert.deepEqual(calls[0].body, { body: '<p>plain</p>', private: true });
+
+  const att = await fresh.addAttachmentAsNote(12, 'doc.pdf', Buffer.from('pdf-bytes'));
+  assert.deepEqual(att, { conversation: { id: 102 } });
+  const formText = calls[1].body.getBuffer().toString();
+  assert.match(formText, /Attachment synced from Jira/);
+  assert.match(formText, /name="private"\r\n\r\ntrue/);
+  assert.match(formText, /filename="doc\.pdf"/);
+
+  assert.deepEqual(await fresh.updateNote(55, '<p>edited</p>'), { id: 55, body: '<p>edited</p>' });
+  assert.deepEqual(await fresh.updateNote(56, '<p>edited2</p>'), { id: 56, body: '<p>edited2</p>' });
+  assert.equal(calls[2].url, '/api/v2/conversations/55');
+
+  const convs = await fresh.getConversations(12);
+  assert.equal(convs.length, 34);
+
+  (fresh as any).client = { get: async () => ({ data: { conversations: 'bad' } }) };
+  await assert.rejects(fresh.getConversations(12), /Invalid Freshworks conversation listing response/);
+});
+
+test('downloadAttachment downloads over loopback HTTP with Basic auth and blocks allowCredentialed: false', async t => {
+  let seenAuth: string | undefined;
+  const server = http.createServer((req, res) => {
+    seenAuth = req.headers.authorization;
+    res.writeHead(200);
+    res.end(Buffer.from('fresh-bytes'));
+  });
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => {
+    server.closeAllConnections?.();
+    server.close();
+  });
+
+  const { port } = server.address() as AddressInfo;
+  const fresh = new FreshClient({ platform: 'freshservice', domain: `http://127.0.0.1:${port}`, apiKey: 'fresh-key' });
+  const buf = await fresh.downloadAttachment('/api/v2/attachments/77');
+  assert.equal(buf.toString(), 'fresh-bytes');
+  assert.equal(seenAuth, `Basic ${Buffer.from('fresh-key:X').toString('base64')}`);
+
+  await assert.rejects(
+    fresh.downloadAttachment('/api/v2/attachments/77', { allowCredentialed: false }),
+    /Attachment URL rejected/
+  );
+});
+
+test('getTicketFields supports Freshdesk, 404 fallback, 403/404 empty fallback, and defaults', async () => {
+  const desk = createClient('freshdesk');
+  (desk as any).client = {
+    get: async (url: string) => {
+      if (url === '/api/v2/ticket_fields') throw { response: { status: 404 } };
+      assert.equal(url, '/api/v2/ticket_form_fields');
+      return { data: [{ id: 9, type: 'custom_dropdown' }] };
+    }
+  };
+  const fields = await desk.getTicketFields();
+  assert.deepEqual(fields, [{ id: 9, name: '9', label: undefined, type: 'custom_dropdown' }]);
+
+  const fresh = createClient('freshservice');
+  (fresh as any).client = {
+    get: async () => { throw { response: { status: 404 } }; }
+  };
+  assert.deepEqual(await fresh.getTicketFields(), []);
+});
+
+test('createTask, updateTask, and getTasks handle payloads, pagination, invalid payloads, and page cap', async () => {
+  const fresh = createClient('freshservice');
+  const calls: any[] = [];
+  (fresh as any).client = {
+    post: async (url: string, body: any) => {
+      calls.push({ method: 'POST', url, body });
+      return { data: calls.length === 1 ? { task: { id: 1 } } : { id: 2 } };
+    },
+    put: async (url: string, body: any) => {
+      calls.push({ method: 'PUT', url, body });
+      return { data: calls.length === 3 ? { task: { id: 1, title: 'Updated' } } : { id: 2, status: 3 } };
+    }
+  };
+
+  assert.deepEqual(await fresh.createTask(10, { title: 'Minimal' }), { id: 1 });
+  assert.deepEqual(calls[0], { method: 'POST', url: '/api/v2/tickets/10/tasks', body: { title: 'Minimal', status: 1 } });
+
+  assert.deepEqual(await fresh.createTask(10, {
+    title: 'Full',
+    description: 'Details',
+    status: 2,
+    dueDate: '2026-12-01T00:00:00Z',
+    agentId: 11,
+    groupId: 22
+  }), { id: 2 });
+  assert.deepEqual(calls[1].body, {
+    title: 'Full',
+    status: 2,
+    description: 'Details',
+    due_date: '2026-12-01T00:00:00Z',
+    agent_id: 11,
+    group_id: 22
+  });
+
+  assert.deepEqual(await fresh.updateTask(10, 1, { title: 'Updated' }), { id: 1, title: 'Updated' });
+  assert.deepEqual(calls[2], { method: 'PUT', url: '/api/v2/tickets/10/tasks/1', body: { title: 'Updated' } });
+
+  assert.deepEqual(await fresh.updateTask(10, 2, { status: 3 }), { id: 2, status: 3 });
+  assert.deepEqual(calls[3], { method: 'PUT', url: '/api/v2/tickets/10/tasks/2', body: { status: 3 } });
+
+  // getTasks multi-page pagination (30 + 3)
+  let taskPage = 0;
+  (fresh as any).client = {
+    get: async (url: string, cfg: any) => {
+      taskPage++;
+      assert.equal(url, '/api/v2/tickets/10/tasks');
+      assert.deepEqual(cfg.params, { page: taskPage, per_page: 30 });
+      return {
+        data: taskPage === 1
+          ? { tasks: Array.from({ length: 30 }, (_, i) => ({ id: i + 1 })) }
+          : Array.from({ length: 3 }, (_, i) => ({ id: 31 + i }))
+      };
+    }
+  };
+  assert.equal((await fresh.getTasks(10)).length, 33);
+
+  // Invalid task payload
+  (fresh as any).client = { get: async () => ({ data: { tasks: 'invalid' } }) };
+  await assert.rejects(fresh.getTasks(10), /Invalid Freshworks task listing response/);
+
+  // 1000-page cap
+  let capCalls = 0;
+  (fresh as any).client = {
+    get: async () => {
+      capCalls++;
+      return { data: { tasks: Array.from({ length: 30 }, (_, i) => ({ id: i })) } };
+    }
+  };
+  await assert.rejects(fresh.getTasks(10), /exceeded recovery page limit/);
+  assert.equal(capCalls, 1000);
+});
+
+test('a paced client spaces requests from the rate-limit headers, holds the site when the budget is used up and tags errors', async t => {
+  const server = http.createServer((req, res) => {
+    if (req.url?.startsWith('/api/v2/tickets/3')) {
+      res.writeHead(200, { 'Content-Type': 'application/json', 'X-Ratelimit-Total': '100', 'X-RateLimit-Remaining': '0' });
+      res.end(JSON.stringify({ ticket: { id: 3 } }));
+      return;
+    }
+    if (req.url?.startsWith('/api/v2/tickets/2')) {
+      res.writeHead(429, { 'Content-Type': 'application/json', 'Retry-After': '30', 'X-Ratelimit-Total': '100', 'X-RateLimit-Remaining': '0' });
+      res.end('{}');
+      return;
+    }
+    res.writeHead(200, { 'Content-Type': 'application/json', 'X-Ratelimit-Total': '100', 'X-RateLimit-Remaining': '10' });
+    res.end(JSON.stringify({ ticket: { id: 1 } }));
+  });
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => { server.closeAllConnections?.(); server.close(); });
+  const { port } = server.address() as AddressInfo;
+  let clock = 1_000_000;
+  const slept: number[] = [];
+  const rateLimits = new RateLimitPause(() => clock, async ms => { slept.push(ms); clock += ms; });
+  const fresh = new FreshClient({ platform: 'freshservice', domain: `http://127.0.0.1:${port}`, apiKey: 'k' }, { connectionId: 'fresh-1', rateLimits });
+
+  for (let i = 0; i < 3; i++) await fresh.getTicket(1);
+  assert.deepEqual(slept, [600]); // 10 of 100 left: one request per 600 ms from the second paced request on
+
+  const err: any = await fresh.getTicket(2).catch(e => e);
+  assert.equal(err.response.status, 429);
+  assert.equal(err.connectionId, 'fresh-1');
+  assert.equal(classifySyncError(err).retryDelaySec, 30);
+  assert.equal(rateLimits.remainingMs('fresh-1'), 0, "a 429's Retry-After is applied by the caller's pause, not by a hold");
+
+  await fresh.getTicket(3);
+  assert.equal(rateLimits.remainingMs('fresh-1'), 60_000, 'no budget left on a successful response: the site is held for one window');
+});

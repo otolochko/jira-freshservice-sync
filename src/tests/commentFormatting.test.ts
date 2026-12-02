@@ -1,0 +1,98 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { AppDatabase } from '../db/database.js';
+import { SyncEngine } from '../services/sync/syncEngine.js';
+import { adfToHtml, adfToText } from '../services/jira/adfHelper.js';
+
+const rule: any = { id: 'i', jiraConnectionId: 'jira', freshConnectionId: 'fresh', syncComments: true, syncInternalNotes: true };
+const doc = (...content: any[]) => ({ type: 'doc', version: 1, content });
+const text = (t: string, marks?: any[]) => ({ type: 'text', text: t, ...(marks ? { marks } : {}) });
+
+function engineFixture(t: any) {
+  const db: any = new AppDatabase(':memory:');
+  t.after(() => db.close());
+  db.getJiraConnectionConfig = () => ({ serviceAccountId: 'bot' }); db.getFreshConnectionConfig = () => ({}); db.isCommentSynced = () => false; db.getSyncedComment = () => undefined; db.recordSyncedComment = () => {};
+  return { db, engine: new SyncEngine(db, {} as any) as any };
+}
+
+async function jiraToFresh(t: any, body: any, config: any = rule) {
+  const { engine } = engineFixture(t);
+  const notes: any[] = [];
+  const jira: any = { getComments: async () => [{ id: 'c', author: { displayName: 'Ann' }, body, properties: [{ key: 'sd.public.comment', value: { internal: false } }] }] };
+  const fresh: any = { getConversations: async () => [], addNote: async (...a: any[]) => { notes.push(a); return { id: 1 }; } };
+  await engine.syncJiraCommentsToFresh('P-1', 1, 'pair', jira, fresh, config);
+  return notes[0][1] as string;
+}
+
+async function freshToJira(t: any, conv: any, config: any = rule, freshExtra: any = {}) {
+  const { engine } = engineFixture(t);
+  const comments: any[] = [];
+  const jira: any = { getComments: async () => [], addComment: async (...a: any[]) => { comments.push(a); return { id: 'j' }; } };
+  const fresh: any = { getConversations: async () => [{ id: 7, private: true, ...conv }], ...freshExtra };
+  await engine.syncFreshConversationsToJira(1, 'P-1', 'pair', jira, fresh, config);
+  return comments[0][1];
+}
+
+test('Jira comment formatting reaches Freshworks as HTML', async t => {
+  const body = doc(
+    { type: 'paragraph', content: [text('b', [{ type: 'strong' }]), text(' '), text('i', [{ type: 'em' }]), text(' '), text('c', [{ type: 'code' }]),
+      text(' '), text('link', [{ type: 'link', attrs: { href: 'https://example.com/x?a=1&b=2' } }])] },
+    { type: 'bulletList', content: [{ type: 'listItem', content: [{ type: 'paragraph', content: [text('one')] }] }] });
+  const html = await jiraToFresh(t, body);
+  assert.match(html, /<strong>b<\/strong>/);
+  assert.match(html, /<em>i<\/em>/);
+  assert.match(html, /<code>c<\/code>/);
+  assert.match(html, /<a href="https:\/\/example\.com\/x\?a=1&amp;b=2">link<\/a>/);
+  assert.match(html, /<ul><li><p>one<\/p><\/li><\/ul>/);
+  assert.match(html, /<strong>\[Jira \| Ann\]:<\/strong>/);
+  assert.match(html, /\[###jira-sync-hub:/);
+});
+
+test('Jira comment unsafe links, markup and media are neutralized', async t => {
+  const body = doc(
+    { type: 'paragraph', content: [text('x', [{ type: 'link', attrs: { href: 'javascript:alert(1)' } }]), text('<script>alert(1)</script>')] },
+    { type: 'mediaSingle', content: [{ type: 'media', attrs: { id: 'abc', type: 'file', alt: 'a"><img src=x>.png' } }] });
+  const html = await jiraToFresh(t, body, { ...rule, syncInlineImages: false });
+  assert.doesNotMatch(html, /javascript:/);
+  assert.doesNotMatch(html, /<script|<img|<a /);
+  assert.match(html, /&lt;script&gt;/);
+  assert.match(html, /\[Image: a&quot;&gt;&lt;img src=x&gt;\.png\]/);
+  assert.equal(adfToHtml(body).includes('<img'), false);
+});
+
+test('Freshworks note formatting reaches Jira as ADF with a strong author and a marker paragraph', async t => {
+  const adf = await freshToJira(t, { from_email: 'a@b.c', body: '<p><b>bold</b> <a href="https://example.com">site</a> <a href="javascript:alert(1)">bad</a></p><ul><li>one</li></ul>' });
+  assert.equal(adf.type, 'doc');
+  assert.deepEqual(adf.content[0], { type: 'paragraph', content: [{ type: 'text', text: '[Freshworks | a@b.c]:', marks: [{ type: 'strong' }] }] });
+  const json = JSON.stringify(adf);
+  assert.match(json, /"text":"bold","marks":\[\{"type":"strong"\}\]/);
+  assert.match(json, /"type":"link","attrs":\{"href":"https:\/\/example\.com"\}/);
+  assert.doesNotMatch(json, /javascript:/);
+  assert.ok(adf.content.some((n: any) => n.type === 'bulletList'));
+  const last = adf.content.at(-1);
+  assert.equal(last.type, 'paragraph');
+  assert.match(last.content[0].text, /^\[###jira-sync-hub:/);
+  assert.match(adfToText(adf), /\[###jira-sync-hub:/);
+});
+
+test('Freshworks note without HTML falls back to plain text, images are omitted when inline image sync is off, signatures can be disabled', async t => {
+  const adf = await freshToJira(t, { body: '', body_text: 'plain <text>' }, { ...rule, technicalSignaturesEnabled: false });
+  assert.equal(adfToText(adf), '[Freshworks | Freshworks User]:\nplain <text>');
+  const priv = await freshToJira(t, { body: '<p>hi <img src="https://x/y.png"></p>' }, { ...rule, syncInlineImages: false });
+  assert.match(adfToText(priv), /hi \[Image omitted\]/);
+});
+
+const authorOf = (adf: any) => adf.content[0].content[0].text;
+
+test('Freshworks note author: from_email wins, otherwise the user_id is resolved, and a failed lookup does not block delivery', async t => {
+  let lookups = 0;
+  const names: Record<number, string | null> = { 5: 'Ada Agent' };
+  const extra = { getUserDisplayName: async (id: number) => { lookups++; if (id === 9) throw new Error('boom'); return names[id] ?? null; } };
+  assert.equal(authorOf(await freshToJira(t, { body: '<p>x</p>', from_email: 'a@b.c', user_id: 5 }, rule, extra)), '[Freshworks | a@b.c]:');
+  assert.equal(lookups, 0);
+  assert.equal(authorOf(await freshToJira(t, { body: '<p>x</p>', from_email: null, user_id: 5 }, rule, extra)), '[Freshworks | Ada Agent]:');
+  assert.equal(authorOf(await freshToJira(t, { body: '<p>x</p>', from_email: null, user_id: 6 }, rule, extra)), '[Freshworks | Freshworks User]:');
+  const warn = console.warn; console.warn = () => {};
+  try { assert.equal(authorOf(await freshToJira(t, { body: '<p>x</p>', from_email: null, user_id: 9 }, rule, extra)), '[Freshworks | Freshworks User]:'); }
+  finally { console.warn = warn; }
+});

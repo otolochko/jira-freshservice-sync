@@ -1,0 +1,1556 @@
+import { isIP } from 'node:net';
+import { FastifyInstance, FastifyRequest, FastifyReply } from 'fastify';
+import crypto from 'node:crypto';
+import { z } from 'zod';
+import {
+  formatClearSessionCookie,
+  formatSessionCookie,
+  generateSessionToken,
+  hashSessionToken,
+  hasValidRequestSession,
+  isHttpsRequest,
+  isInsecureLocalMode,
+  managementTokenDigest,
+  readSessionCookie,
+  safeTokenEqual,
+  sessionTtlMs,
+  verifySameOrigin
+} from '../services/http/sessionAuth.js';
+import { AppDatabase, ConnectionUnreadableError, DEFAULT_LINKED_SWEEP, LegacyLinkConflictError, connectionSiteKey, connectionTargetKey } from '../db/database.js';
+import type { UnreadableConnection } from '../db/database.js';
+import { logRetention } from '../db/retention.js';
+import { maintenanceState, setMaintenancePaused } from '../db/maintenance.js';
+import { BackupService, BackupInProgressError } from '../db/backup.js';
+import fs from 'node:fs';
+import path from 'node:path';
+import { JiraClient } from '../services/jira/jiraClient.js';
+import { FreshClient, assertFreshTicketTypeCanCreate } from '../services/freshservice/freshClient.js';
+import { MigrationEngine, MigrationError } from '../services/migration/migrationEngine.js';
+import { AlertService } from '../services/notifications/alertService.js';
+import { SyncEngine } from '../services/sync/syncEngine.js';
+import { CreationIntentService, CreationIntentResolutionError } from '../services/sync/creationIntentService.js';
+import { ManualLinkError, ManualLinkService } from '../services/sync/manualLinkService.js';
+import { importExternalConfig, externalConfigWarnings } from '../services/migration/externalConfigImporter.js';
+import { exportIntegrations, parseIntegrationExport } from '../services/migration/integrationTransfer.js';
+import { RULE_TEMPLATES } from '../services/setup/ruleTemplates.js';
+import { suggestFieldMappings, suggestPriorityMappings, suggestStatusMappings } from '../services/setup/autoMapping.js';
+import { classifySyncError } from '../services/queue/errorClassifier.js';
+import { linkState } from '../services/sync/linkSnapshots.js';
+import { connectionReader, linkRow } from '../services/sync/linkRow.js';
+import { previewRule } from '../services/sync/rulePreview.js';
+import { buildHealthReport } from '../services/health/healthReport.js';
+import { inboxDetails, inboxSummary, type InboxErrorHandler } from '../services/health/inbox.js';
+import { redactError, serializeErrorSafely } from '../services/http/logSafety.js';
+import { METRICS_CONTENT_TYPE, renderMetrics } from '../services/health/metrics.js';
+import type { RateLimitPause } from '../services/queue/rateLimitPause.js';
+import type { QueueWorker } from '../services/queue/queueWorker.js';
+import type { PollingService } from '../services/polling/pollingService.js';
+import type { IntegrationClients } from '../services/sync/handlerContext.js';
+import { isWithinSchedule } from '../services/sync/scheduleHelper.js';
+import { IntegrationRule, Connection, JiraConfig, FreshConfig, NotificationConfig, AlertNotification } from '../types/index.js';
+
+/** Failed-authentication limiter: at most this many failures per client IP per window. */
+const AUTH_FAILURE_LIMIT = 20;
+const AUTH_FAILURE_WINDOW_MS = 5 * 60_000;
+const AUTH_FAILURE_MAX_ENTRIES = 1000;
+
+const directionSchema = z.enum(['BIDIRECTIONAL', 'JIRA_TO_FRESH', 'FRESH_TO_JIRA']);
+const text = z.string().trim().min(1);
+const optionalText = z.preprocess(value => value === null ? undefined : value, z.string().trim().optional());
+const positiveId = z.union([z.number(), z.string().regex(/^\d+$/)]).transform(Number).pipe(z.number().int().positive());
+const optionalId = z.preprocess(value => value === null || value === '' ? undefined : value, positiveId.optional());
+const numericCode = z.union([z.number().int().positive(), z.string().regex(/^\d+$/).refine(value => Number(value) > 0)]);
+const filterOperator = z.enum(['CONTAINS', 'NOT_CONTAINS', 'EQUALS', 'NOT_EQUALS', 'STARTS_WITH', 'IN', 'IS_EMPTY', 'IS_NOT_EMPTY']);
+const filterSchema = z.object({ field: text, operator: filterOperator, value: z.string() });
+const filterMatch = z.enum(['ALL', 'ANY']);
+// Groups nest at most two levels deep (a group may hold conditions and one more level of groups).
+const filterGroupLeaf = z.object({ match: filterMatch, conditions: z.array(filterSchema).min(1) });
+const filterGroup = z.object({ match: filterMatch, conditions: z.array(z.union([filterSchema, filterGroupLeaf])).min(1) });
+const filterNode = z.union([filterSchema, filterGroup]);
+const filterScopeSchema = z.union([
+  z.array(filterNode),
+  z.object({
+    all: z.array(filterNode).optional(),
+    newItems: z.array(filterNode).optional(),
+    synced: z.array(filterNode).optional()
+  })
+]);
+const RESERVED_RESOLVE_FIELDS = ['status', 'subject', 'title', 'description'];
+const freshResolveFieldSchema = z.object({
+  field: text.refine(value => !RESERVED_RESOLVE_FIELDS.includes(value.toLowerCase()), 'status, subject, title and description are managed by the sync engine'),
+  value: z.string().refine(value => value.trim().length > 0, 'Value must not be blank')
+});
+// null (or an empty string) explicitly unassigns a connection; absent keeps the stored one.
+const connectionRef = z.preprocess(value => value === '' ? null : value, z.string().trim().min(1).nullable().optional());
+// Sweeps run on polling cycles, so an interval below the polling interval means every cycle. Up to seven days.
+const sweepIntervalMinutes = z.number().int().min(1).max(10080);
+const integrationSchema = z.object({
+  id: text.optional(), name: optionalText, enabled: z.boolean().optional(),
+  jiraConnectionId: connectionRef, freshConnectionId: connectionRef,
+  workingOnWeekends: z.boolean().optional(),
+  workingHoursFrom: optionalText,
+  workingHoursTo: optionalText,
+  resyncChecks: z.boolean().optional(),
+  pollingIntervalSeconds: z.number().int().min(30).max(86400).optional(),
+  linkedSweep: z.object({
+    activeEnabled: z.boolean().optional(), activeIntervalMinutes: sweepIntervalMinutes.optional(),
+    closedEnabled: z.boolean().optional(), closedIntervalMinutes: sweepIntervalMinutes.optional()
+  }).strict().optional(),
+  jiraProjectKey: text, jiraIssueType: text,
+  freshTicketType: optionalText, freshDepartmentId: optionalId, freshGroupId: optionalId,
+  direction: directionSchema.optional(), conflictResolution: z.enum(['LAST_WINS', 'JIRA_WINS', 'FRESH_WINS']).optional(),
+  syncComments: z.boolean().optional(), syncAttachments: z.boolean().optional(), syncOnlyPublicAttachments: z.boolean().optional(),
+  syncInternalNotes: z.boolean().optional(), syncInlineImages: z.boolean().optional(), pairingCommentEnabled: z.boolean().optional(), technicalSignaturesEnabled: z.boolean().optional(), jiraUnflaggedCommentVisibility: z.enum(['INTERNAL', 'PUBLIC']).optional(),
+  jiraCustomFieldForTicketId: optionalText, freshCustomFieldForIssueKey: optionalText,
+  freshResolveFields: z.array(freshResolveFieldSchema).max(20).optional(), freshBypassMandatoryOnResolve: z.boolean().optional(),
+  statusMappings: z.array(z.object({ jiraStatus: text, freshStatus: numericCode, direction: directionSchema.optional(), isCreationDefault: z.boolean().optional() })).optional(),
+  priorityMappings: z.array(z.object({ jiraPriority: text, freshPriority: numericCode, direction: directionSchema.optional() })).optional(),
+  userSync: z.object({ autoMapByEmail: z.boolean(), userMappings: z.array(z.object({ jiraAccountId: text, jiraEmail: optionalText, jiraDisplayName: optionalText, freshUserId: positiveId, freshEmail: optionalText, freshName: optionalText })), fallbackJiraAccountId: optionalText, fallbackFreshUserId: positiveId.optional() }).optional(),
+  issueLinking: z.object({ syncRemoteLinks: z.boolean(), jiraCustomFieldForFreshLink: optionalText, freshCustomFieldForJiraLink: optionalText }).optional(),
+  subtaskSync: z.object({ enabled: z.boolean(), jiraSubtaskTypeName: optionalText, direction: directionSchema.optional() }).optional(),
+  fieldMappings: z.array(z.object({ id: optionalText, jiraField: text, freshField: text, direction: directionSchema, valueMapping: z.array(z.object({ from: z.string(), to: z.string() })).optional(), defaultValueOnCreate: optionalText, syncOnCreate: z.boolean().optional(), syncOnUpdate: z.boolean().optional(), emptyFallback: optionalText })).optional(),
+  triggerFilters: z.object({ jiraFilters: filterScopeSchema.optional(), freshFilters: filterScopeSchema.optional() }).optional(),
+  filterJiraJql: optionalText, createdAt: optionalText, updatedAt: optionalText
+});
+const httpUrl = z.string().trim().url().refine(value => /^https?:\/\//i.test(value), 'HTTP(S) URL required');
+
+/**
+ * Saved provider and webhook targets receive credentials, so by default only the vendors' cloud
+ * hosts over HTTPS are accepted. ALLOW_CUSTOM_PROVIDER_HOSTS=true opts in to self-hosted targets.
+ */
+const customHostsAllowed = () => process.env.ALLOW_CUSTOM_PROVIDER_HOSTS === 'true';
+const CUSTOM_HOST_HINT = 'set ALLOW_CUSTOM_PROVIDER_HOSTS=true to allow self-hosted or internal hosts';
+const hostEndsWith = (host: string, suffixes: string[]) => suffixes.some(suffix => host.toLowerCase().endsWith(suffix));
+const noEmbeddedCredentials = (value: string) => {
+  try {
+    const url = new URL(value);
+    return !url.username && !url.password;
+  } catch { return false; }
+};
+const jiraUrl = httpUrl
+  .refine(noEmbeddedCredentials, 'Jira URL must not contain embedded credentials')
+  .refine(value => {
+    if (customHostsAllowed()) return true;
+    try { const url = new URL(value); return url.protocol === 'https:' && hostEndsWith(url.hostname, ['.atlassian.net', '.jira.com']); } catch { return false; }
+  }, `Jira URL must be an https://*.atlassian.net address; ${CUSTOM_HOST_HINT}`);
+const webhookUrl = httpUrl
+  .refine(noEmbeddedCredentials, 'Webhook URL must not contain embedded credentials')
+  .refine(value => {
+    if (customHostsAllowed()) return true;
+    try {
+      const url = new URL(value);
+      const host = url.hostname.toLowerCase().replace(/\.+$/, '');
+      return url.protocol === 'https:' && isIP(host.replace(/^\[|\]$/g, '')) === 0 && host.includes('.') &&
+        host !== 'localhost' && !hostEndsWith(host, ['.localhost', '.local', '.internal']);
+    } catch { return false; }
+  }, `Webhook URL must be an https:// address on a public host name; ${CUSTOM_HOST_HINT}`);
+const freshDomainSchema = z.preprocess((val) => {
+  if (typeof val !== 'string') return val;
+  const str = val.trim();
+  try {
+    if (str.startsWith('http://') || str.startsWith('https://')) {
+      const u = new URL(str);
+      return u.hostname + (u.port ? `:${u.port}` : '');
+    }
+  } catch { /* unparseable URL: fall back to the plain-host handling below */ }
+  return str.replace(/\/.*$/, '').trim();
+}, text.regex(/^(?:https?:\/\/)?[a-zA-Z0-9.-]+(?::\d+)?$/)
+  .refine(value => customHostsAllowed() || hostEndsWith(value.replace(/^https?:\/\//, ''), ['.freshservice.com', '.freshdesk.com']),
+    `Freshworks domain must be *.freshservice.com or *.freshdesk.com; ${CUSTOM_HOST_HINT}`));
+
+const notificationSchema = z.object({
+  name: text.max(120), enabled: z.boolean(), channel: z.enum(['SLACK', 'TEAMS', 'DISCORD', 'GENERIC_WEBHOOK']),
+  webhookUrl: z.union([webhookUrl, z.string().trim().length(0)]).default(''),
+  notifyOnFailure: z.boolean().default(true), notifyOnPermanentFailOnly: z.boolean().default(true)
+});
+
+/** Never expose webhook credentials from saved notification records. */
+function safeNotification<T extends NotificationConfig>(config: T) {
+  const { webhookUrl: stored, ...rest } = config;
+  let webhookUrlMasked = '';
+  try { if (stored) webhookUrlMasked = `${new URL(stored).origin}/…${stored.slice(-4)}`; } catch { webhookUrlMasked = '…'; }
+  return { ...rest, webhookUrl: '', webhookConfigured: Boolean(stored), webhookUrlMasked };
+}
+
+/**
+ * Body of a 400 validation response. `flatten()` groups issues by the first path segment only, so everything
+ * inside `config` collapses into one key; `fields` adds the full path (`config.baseUrl`) for each failing field.
+ * `formErrors` and `fieldErrors` are kept as they were.
+ */
+function validationDetails(error: z.ZodError) {
+  const fields: Record<string, string[]> = {};
+  for (const issue of error.issues) {
+    const messages = (fields[issue.path.join('.') || '_form'] ??= []);
+    if (!messages.includes(issue.message)) messages.push(issue.message);
+  }
+  return { ...error.flatten(), fields };
+}
+
+const connectionName = text.max(120);
+const serviceAgentId = z.preprocess(value => value === '' ? undefined : value, positiveId.optional());
+/** `apiGateway` (scoped token / service account) is a request flag; the stored `cloudId` is never taken from the body. */
+const jiraConfigFields = { baseUrl: jiraUrl, email: z.string().trim().email(), serviceAccountId: optionalText, apiGateway: z.boolean().optional() };
+const freshConfigFields = { platform: z.enum(['freshservice', 'freshdesk']).default('freshservice'), domain: freshDomainSchema, serviceAgentId };
+/** Body of PUT /connections/:id by connection type: the secret may be blank or absent, which keeps the stored one. */
+const connectionUpdateSchemas = {
+  jira: z.object({ name: connectionName.optional(), confirmSiteChange: z.boolean().optional(), config: z.object({ ...jiraConfigFields, apiToken: z.string().trim().optional() }) }),
+  fresh: z.object({ name: connectionName.optional(), confirmSiteChange: z.boolean().optional(), config: z.object({ ...freshConfigFields, apiKey: z.string().trim().optional() }) })
+};
+
+const bodySchemas: Record<string, z.ZodTypeAny> = {
+  '/connections': z.discriminatedUnion('type', [
+    z.object({ type: z.literal('jira'), name: connectionName, config: z.object({ ...jiraConfigFields, apiToken: text }) }),
+    z.object({ type: z.literal('fresh'), name: connectionName, config: z.object({ ...freshConfigFields, apiKey: text }) })
+  ]),
+  '/settings/retention': z.object({ logsDays: z.number().int().min(1).max(365) }),
+  '/settings/maintenance': z.object({ paused: z.boolean() }).strict(),
+  '/settings/backup': z.object({ enabled: z.boolean(), intervalHours: z.number().int().min(1).max(168), keep: z.number().int().min(1).max(90) }),
+  '/settings/notifications': z.object({ enabled: z.boolean(), channel: z.enum(['SLACK', 'TEAMS', 'DISCORD', 'GENERIC_WEBHOOK']).default('SLACK'), webhookUrl: z.union([webhookUrl, z.literal('')]).default(''), notifyOnFailure: z.boolean().optional(), notifyOnPermanentFailOnly: z.boolean().optional() }),
+  '/notifications': notificationSchema,
+  '/notifications/:id': notificationSchema,
+  '/integrations': integrationSchema,
+  '/integrations/auto-map': z.object({ jiraConnectionId: text, freshConnectionId: text, jiraProjectKey: text, jiraIssueType: text, direction: directionSchema }),
+  '/migration/dry-run': z.object({ integrationId: text, direction: z.enum(['JIRA_TO_FRESH', 'FRESH_TO_JIRA']), query: optionalText }),
+  '/migration/start': z.object({ integrationId: text, direction: z.enum(['JIRA_TO_FRESH', 'FRESH_TO_JIRA']), query: optionalText }),
+  '/sync/manual': z.object({ jiraKey: text.optional(), freshTicketId: positiveId.optional(), integrationId: text.optional(),
+    resumeCreationRecovery: z.literal(true).optional() })
+    .refine(value => Boolean(value.jiraKey) !== Boolean(value.freshTicketId), 'Provide exactly one entity identifier'),
+  '/integrations/:id/preview': z.object({ jiraKey: text.regex(/^[A-Z][A-Z0-9_]*-\d+$/i).optional(), freshTicketId: positiveId.optional() })
+    .refine(value => (value.jiraKey !== undefined) !== (value.freshTicketId !== undefined), 'Provide exactly one of jiraKey or freshTicketId'),
+  '/integrations/:id/creation-intents/resolve': z.discriminatedUnion('direction', [
+    z.object({ direction: z.literal('JIRA_TO_FRESH'), sourceId: text.regex(/^[A-Z][A-Z0-9_]*-\d+$/i), freshTicketId: positiveId }).strict(),
+    z.object({ direction: z.literal('FRESH_TO_JIRA'), sourceId: text.regex(/^[1-9]\d*$/), jiraKey: text.regex(/^[A-Z][A-Z0-9_]*-\d+$/i) }).strict()
+  ]),
+  '/integrations/:id/links': z.object({
+    jiraKey: text.regex(/^[A-Z][A-Z0-9_]*-\d+$/i),
+    freshTicketId: positiveId,
+    initialDirection: z.enum(['NONE', 'JIRA_TO_FRESH', 'FRESH_TO_JIRA']).default('NONE'),
+    pairingArtifacts: z.boolean().default(true),
+    allowSubtaskMirroring: z.boolean().default(false)
+  }).strict(),
+  '/integrations/:id/links/:linkId/unlink': z.object({ jiraKey: text, freshTicketId: positiveId, suppressRediscovery: z.boolean() }).strict()
+};
+
+/** Applies POST /integrations defaults for absent optional fields, preserving values from an existing rule. */
+function buildIntegrationRule(body: Partial<IntegrationRule> & Pick<IntegrationRule, 'jiraProjectKey' | 'jiraIssueType'>, existing: IntegrationRule | null): IntegrationRule {
+  const rule: IntegrationRule = {
+    id: body.id || crypto.randomUUID(),
+    name: body.name || `${body.jiraProjectKey} ⟷ Freshworks`,
+    enabled: body.enabled !== undefined ? body.enabled : true,
+    jiraProjectKey: body.jiraProjectKey,
+    jiraIssueType: body.jiraIssueType,
+    freshTicketType: body.freshTicketType,
+    freshDepartmentId: body.freshDepartmentId,
+    freshGroupId: body.freshGroupId,
+    jiraConnectionId: body.jiraConnectionId !== undefined ? body.jiraConnectionId : existing?.jiraConnectionId ?? null,
+    freshConnectionId: body.freshConnectionId !== undefined ? body.freshConnectionId : existing?.freshConnectionId ?? null,
+    direction: body.direction || 'BIDIRECTIONAL',
+    conflictResolution: body.conflictResolution || 'LAST_WINS',
+    syncComments: body.syncComments !== undefined ? body.syncComments : true,
+    syncAttachments: body.syncAttachments !== undefined ? body.syncAttachments : true,
+    syncOnlyPublicAttachments: body.syncOnlyPublicAttachments !== undefined ? body.syncOnlyPublicAttachments : false,
+    syncInternalNotes: body.syncInternalNotes !== undefined ? body.syncInternalNotes : true,
+    syncInlineImages: body.syncInlineImages !== undefined ? body.syncInlineImages : true,
+    pairingCommentEnabled: body.pairingCommentEnabled ?? existing?.pairingCommentEnabled ?? true,
+    technicalSignaturesEnabled: body.technicalSignaturesEnabled ?? existing?.technicalSignaturesEnabled ?? true,
+    jiraUnflaggedCommentVisibility: body.jiraUnflaggedCommentVisibility ?? existing?.jiraUnflaggedCommentVisibility ?? 'INTERNAL',
+    freshResolveFields: body.freshResolveFields ?? existing?.freshResolveFields ?? [],
+    freshBypassMandatoryOnResolve: body.freshBypassMandatoryOnResolve ?? existing?.freshBypassMandatoryOnResolve ?? false,
+    triggerFilters: body.triggerFilters ?? existing?.triggerFilters,
+    jiraCustomFieldForTicketId: body.jiraCustomFieldForTicketId,
+    freshCustomFieldForIssueKey: body.freshCustomFieldForIssueKey,
+    statusMappings: body.statusMappings || [
+      { jiraStatus: 'To Do', freshStatus: 2, isCreationDefault: true },
+      { jiraStatus: 'In Progress', freshStatus: 3 },
+      { jiraStatus: 'Done', freshStatus: 4 }
+    ],
+    priorityMappings: body.priorityMappings || [
+      { jiraPriority: 'Low', freshPriority: 1 },
+      { jiraPriority: 'Medium', freshPriority: 2 },
+      { jiraPriority: 'High', freshPriority: 3 },
+      { jiraPriority: 'Highest', freshPriority: 4 }
+    ],
+    userSync: body.userSync || { autoMapByEmail: false, userMappings: [] },
+    issueLinking: body.issueLinking || { syncRemoteLinks: true },
+    subtaskSync: body.subtaskSync || { enabled: false, jiraSubtaskTypeName: 'Sub-task' },
+    fieldMappings: body.fieldMappings || [
+      { jiraField: 'summary', freshField: 'subject', direction: 'BIDIRECTIONAL' },
+      { jiraField: 'description', freshField: 'description', direction: 'BIDIRECTIONAL' }
+    ],
+    filterJiraJql: body.filterJiraJql,
+    workingOnWeekends: body.workingOnWeekends !== undefined ? body.workingOnWeekends : (existing?.workingOnWeekends !== undefined ? existing.workingOnWeekends : true),
+    workingHoursFrom: body.workingHoursFrom !== undefined ? body.workingHoursFrom : existing?.workingHoursFrom,
+    workingHoursTo: body.workingHoursTo !== undefined ? body.workingHoursTo : existing?.workingHoursTo,
+    resyncChecks: body.resyncChecks !== undefined ? body.resyncChecks : (existing?.resyncChecks !== undefined ? existing.resyncChecks : false),
+    pollingIntervalSeconds: body.pollingIntervalSeconds ?? existing?.pollingIntervalSeconds ?? 120,
+    linkedSweep: { ...DEFAULT_LINKED_SWEEP, ...existing?.linkedSweep, ...body.linkedSweep },
+    createdAt: existing?.createdAt || new Date().toISOString(),
+    updatedAt: new Date().toISOString()
+  };
+  return rule;
+}
+
+/** Distinct statuses (by name) of a Jira `/project/:key/statuses` payload, with their category name. */
+function collectProjectStatuses(meta: any): Array<{ id: string; name: string; category?: string }> {
+  const map = new Map<string, { id: string; name: string; category?: string }>();
+  if (Array.isArray(meta?.statuses)) {
+    for (const item of meta.statuses) {
+      if (!Array.isArray(item?.statuses)) continue;
+      for (const s of item.statuses) {
+        if (s?.name && !map.has(s.name.toLowerCase())) map.set(s.name.toLowerCase(), { id: String(s.id), name: s.name, category: s.statusCategory?.name });
+      }
+    }
+  }
+  return Array.from(map.values());
+}
+
+export async function apiRoutes(
+  fastify: FastifyInstance,
+  opts: { db: AppDatabase; migrationEngine: MigrationEngine; alertService: AlertService; syncEngine?: SyncEngine; backupService?: BackupService; rateLimitPause?: RateLimitPause; queueWorker?: QueueWorker; pollingService?: PollingService; now?: () => number }
+) {
+  const { db, migrationEngine, alertService } = opts;
+  const syncEngine = opts.syncEngine || new SyncEngine(db, alertService, opts.rateLimitPause);
+  const backupService = opts.backupService ?? new BackupService(db);
+  const creationIntents = new CreationIntentService(db, integrationId => syncEngine.getClients(integrationId));
+  const manualLinks = new ManualLinkService(db, syncEngine);
+  const managementToken = process.env.MANAGEMENT_API_TOKEN?.trim();
+  const now = opts.now ?? Date.now;
+  type AuthMode = 'session' | 'bearer' | 'insecure_local';
+  const requestAuthMode = new WeakMap<FastifyRequest, AuthMode>();
+  type LimiterEntry = { count: number; resetAt: number };
+  const authFailures = new Map<string, LimiterEntry>();
+  const authOverflow: LimiterEntry = { count: 0, resetAt: 0 };
+
+  const getLimiterEntry = (ip: string, current: number): LimiterEntry | undefined => {
+    let entry = authFailures.get(ip);
+    if (entry && entry.resetAt <= current) { authFailures.delete(ip); entry = undefined; }
+    if (!entry && authFailures.size >= AUTH_FAILURE_MAX_ENTRIES) {
+      for (const [addr, item] of authFailures) if (item.resetAt <= current) authFailures.delete(addr);
+      // Still full of active entries: untracked clients share one budget, so their guesses stay counted.
+      if (authFailures.size >= AUTH_FAILURE_MAX_ENTRIES) {
+        if (authOverflow.resetAt <= current) { authOverflow.count = 0; authOverflow.resetAt = current + AUTH_FAILURE_WINDOW_MS; }
+        entry = authOverflow;
+      }
+    }
+    return entry;
+  };
+  const recordAuthFailure = (ip: string, entry: LimiterEntry | undefined, current: number) => {
+    if (entry) entry.count++;
+    else authFailures.set(ip, { count: 1, resetAt: current + AUTH_FAILURE_WINDOW_MS });
+  };
+  const sendLockout = (reply: FastifyReply, entry: LimiterEntry, current: number) =>
+    reply.code(429).header('Retry-After', String(Math.max(1, Math.ceil((entry.resetAt - current) / 1000))))
+      .send({ error: 'Too many failed authentication attempts' });
+
+  const enforceSameOrigin = (req: FastifyRequest, reply: FastifyReply): boolean => {
+    const check = verifySameOrigin(req);
+    if (check.ok) return true;
+    if (check.protocolMismatch) {
+      req.log.warn(
+        { origin: check.origin, expected: check.expected },
+        'Cross-origin request rejected due to protocol mismatch; if running behind a TLS reverse proxy (e.g. Dokploy/Traefik/nginx), configure TRUST_PROXY and forward X-Forwarded-Proto'
+      );
+    } else {
+      req.log.warn({ origin: check.origin, expected: check.expected }, 'Cross-origin request rejected');
+    }
+    void reply.code(403).send({ error: 'Cross-origin request rejected' });
+    return false;
+  };
+
+  fastify.addHook('onSend', async (_req, reply, payload) => {
+    if (!reply.hasHeader('cache-control')) reply.header('cache-control', 'no-store');
+    return payload;
+  });
+
+  fastify.addHook('onRequest', async (req, reply) => {
+    const pathname = req.url.split('?')[0];
+    if (req.method === 'GET' && pathname === '/api/health') return;
+    if (req.method === 'POST' && (pathname === '/api/login' || pathname === '/api/logout')) return;
+    if (isInsecureLocalMode(managementToken)) {
+      requestAuthMode.set(req, 'insecure_local');
+      return;
+    }
+    const current = now();
+    const entry = getLimiterEntry(req.ip, current);
+    // A locked-out client is refused before its token is looked at, so no guess is evaluated during lockout.
+    if (entry && entry.count >= AUTH_FAILURE_LIMIT) {
+      return sendLockout(reply, entry, current);
+    }
+    const supplied = req.headers.authorization?.match(/^Bearer (.+)$/i)?.[1];
+    if (supplied !== undefined) {
+      if (managementToken && safeTokenEqual(supplied, managementToken)) {
+        requestAuthMode.set(req, 'bearer');
+        return;
+      }
+      recordAuthFailure(req.ip, entry, current);
+      return reply.code(401).send({ error: 'Management API authentication required' });
+    }
+    const session = hasValidRequestSession(req, db, managementToken, current);
+    if (session.valid) {
+      if (!['GET', 'HEAD', 'OPTIONS'].includes(req.method) && !enforceSameOrigin(req, reply)) return;
+      requestAuthMode.set(req, 'session');
+      return;
+    }
+    // Missing or expired/revoked cookies never increment the IP failure counter; clear stale cookies so clients stop sending them.
+    if (session.rawCookie) {
+      reply.header('set-cookie', formatClearSessionCookie(isHttpsRequest(req)));
+    }
+    return reply.code(401).send({ error: 'Management API authentication required' });
+  });
+  fastify.addHook('preValidation', async (req, reply) => {
+    const route = req.routeOptions.url?.replace(/^\/api/, '') || '';
+    const schema = req.method === 'POST' || (req.method === 'PUT' && route === '/notifications/:id') ? bodySchemas[route] : undefined;
+    if (req.method === 'GET' && route === '/logs') {
+      const query = z.object({ limit: z.coerce.number().int().min(1).max(500).optional(), offset: z.coerce.number().int().min(0).optional(), status: z.enum(['SUCCESS', 'FAILED', 'SKIPPED']).optional() }).safeParse(req.query);
+      if (!query.success) return reply.code(400).send({ error: 'Invalid log query' });
+    }
+    if (!schema) return;
+    const result = schema.safeParse(req.body);
+    if (!result.success) return reply.code(400).send({ error: 'Invalid request body', details: validationDetails(result.error) });
+    req.body = result.data;
+  });
+
+  // --- Health Check ---
+  fastify.get('/health', async (_req, reply) => {
+    try {
+      db.ping();
+    } catch {
+      return reply.code(503).send({ status: 'error', timestamp: new Date().toISOString() });
+    }
+    return {
+      status: 'ok',
+      uptime: process.uptime(),
+      timestamp: new Date().toISOString()
+    };
+  });
+
+  // Authenticated: the auth hook exempts only the exact path /api/health.
+  const logInboxGroupError = (req: FastifyRequest): InboxErrorHandler => (group, err) =>
+    req.log.error({ group, err: serializeErrorSafely(err) }, 'Inbox group could not be evaluated');
+
+  // The Inbox counts come from the same synchronous snapshot as the report (no await in between).
+  fastify.get('/health/details', async (req, reply) => {
+    const nowMs = now();
+    const report = buildHealthReport(db, backupService, opts.rateLimitPause, nowMs);
+    if (report.status !== 'error') {
+      try {
+        report.inbox = inboxSummary(db, report, nowMs, logInboxGroupError(req));
+      } catch (err) {
+        report.inbox = null;
+        req.log.error({ err: serializeErrorSafely(err) }, 'Inbox summary failed');
+      }
+    }
+    return reply.code(report.status === 'error' ? 503 : 200).send(report);
+  });
+
+  fastify.get('/inbox', async (req, reply) => {
+    if (!z.object({}).strict().safeParse(req.query).success) return reply.code(400).send({ error: 'Invalid inbox query' });
+    const nowMs = now();
+    const report = buildHealthReport(db, backupService, opts.rateLimitPause, nowMs);
+    if (report.status === 'error') return reply.code(503).send({ error: 'Database is not responding' });
+    return inboxDetails(db, report, nowMs, logInboxGroupError(req));
+  });
+
+  fastify.get('/metrics', async (_req, reply) => {
+    return reply.type(METRICS_CONTENT_TYPE).send(renderMetrics(db, backupService, { rateLimitPause: opts.rateLimitPause, queueWorker: opts.queueWorker }));
+  });
+
+  // --- Dashboard Session Authentication ---
+  fastify.post('/login', async (req: FastifyRequest, reply: FastifyReply) => {
+    if (!enforceSameOrigin(req, reply)) return;
+    if (isInsecureLocalMode(managementToken)) {
+      return { authenticated: true, mode: 'insecure_local' as const };
+    }
+    const current = now();
+    const entry = getLimiterEntry(req.ip, current);
+    if (entry && entry.count >= AUTH_FAILURE_LIMIT) {
+      return sendLockout(reply, entry, current);
+    }
+    const parsed = z.object({ token: z.string().trim().min(1) }).safeParse(req.body);
+    if (!parsed.success) {
+      return reply.code(400).send({ error: 'Management token is required' });
+    }
+    if (!managementToken || !safeTokenEqual(parsed.data.token, managementToken)) {
+      recordAuthFailure(req.ip, entry, current);
+      return reply.code(401).send({ error: 'Invalid management token' });
+    }
+    const rawSession = generateSessionToken();
+    const ttlMs = sessionTtlMs();
+    const expiresAt = current + ttlMs;
+    db.createSession(hashSessionToken(rawSession), managementTokenDigest(managementToken), current, expiresAt);
+    reply.header('set-cookie', formatSessionCookie(rawSession, ttlMs / 1000, isHttpsRequest(req)));
+    return { authenticated: true, expiresAt: new Date(expiresAt).toISOString() };
+  });
+
+  fastify.post('/logout', async (req: FastifyRequest, reply: FastifyReply) => {
+    if (!enforceSameOrigin(req, reply)) return;
+    const rawCookie = readSessionCookie(req);
+    if (rawCookie) {
+      db.deleteSession(hashSessionToken(rawCookie));
+    }
+    reply.header('set-cookie', formatClearSessionCookie(isHttpsRequest(req)));
+    return { ok: true };
+  });
+
+  fastify.get('/session', async (req: FastifyRequest) => {
+    const mode = requestAuthMode.get(req) ?? 'session';
+    return { authenticated: true, mode, canLogout: mode === 'session' };
+  });
+
+  // --- Dashboard Statistics ---
+  fastify.get('/polling/status', async () => ({ states: db.getPollingStates() }));
+
+  fastify.get('/stats', async () => {
+    return db.getStats();
+  });
+
+  // Per-day sync_logs aggregates (UTC), zero-filled, oldest first.
+  fastify.get('/stats/daily', async (req: FastifyRequest<{ Querystring: { days?: string } }>, reply: FastifyReply) => {
+    const query = z.object({ days: z.coerce.number().int().min(1).max(90).default(14) }).safeParse(req.query);
+    if (!query.success) return reply.code(400).send({ error: 'Invalid stats query' });
+    return { days: db.getDailyStats(query.data.days) };
+  });
+
+  // Queue jobs finished per UTC hour over the last 24 hours (COMPLETED and FAILED), zero-filled, oldest first.
+  fastify.get('/stats/queue-hourly', async () => ({ hours: db.getQueueHourlyStats(24) }));
+
+  // --- Connections: named Jira sites and Freshworks accounts ---
+  /** Credentials never leave the server: only an allowlist of non-secret fields is returned. */
+  const safeConnection = (connection: Connection) => {
+    const usedBy = db.getIntegrationsUsingConnection(connection.id);
+    const base = { id: connection.id, name: connection.name, type: connection.type, createdAt: connection.createdAt, updatedAt: connection.updatedAt, usedBy };
+    if (connection.type === 'jira') {
+      const { baseUrl, email, serviceAccountId, cloudId } = connection.config;
+      return { ...base, config: { baseUrl, email, serviceAccountId, ...(cloudId ? { cloudId } : {}) } };
+    }
+    const { platform, domain, serviceAgentId } = connection.config;
+    return { ...base, config: { platform, domain, serviceAgentId } };
+  };
+  /** A connection whose configuration cannot be read: no `config`, only the fixed reason (never the stored text). */
+  const unreadableConnection = (connection: UnreadableConnection) => ({
+    id: connection.id, name: connection.name, type: connection.type, createdAt: connection.createdAt, updatedAt: connection.updatedAt,
+    usedBy: db.getIntegrationsUsingConnection(connection.id), unreadable: true as const, error: connection.unreadable.message
+  });
+
+  /** Tests the credentials against the provider and fills in the bot identity when none was given. */
+  const verifyConnection = async (type: Connection['type'], config: JiraConfig | FreshConfig, log: FastifyRequest['log']):
+    Promise<{ ok: true; config: JiraConfig | FreshConfig; user?: any; agent?: any } | { ok: false; error: string }> => {
+    if (type === 'jira') {
+      const jira = config as JiraConfig;
+      const test = await new JiraClient(jira).testConnection();
+      if (!test.success) {
+        // A scoped token (always the case for service accounts) is rejected on the site URL with a bare 401.
+        const hint = test.status === 401 && !jira.cloudId
+          ? '. If this is a scoped API token or a service account, enable "Scoped API token / service account"' : '';
+        return { ok: false, error: `Connection failed: ${test.error}${hint}` };
+      }
+      return { ok: true, user: test.user, config: { ...jira, serviceAccountId: jira.serviceAccountId || test.user?.accountId } };
+    }
+    const fresh = config as FreshConfig;
+    const test = await new FreshClient(fresh).testConnection();
+    if (!test.success) {
+      log.warn({ error: test.error, domain: fresh.domain, platform: fresh.platform }, 'Freshworks connection test failed');
+      return { ok: false, error: `Connection failed: ${test.error}` };
+    }
+    return { ok: true, agent: test.agent, config: { ...fresh, serviceAgentId: fresh.serviceAgentId || test.agent?.id } };
+  };
+
+  /**
+   * Turns the `apiGateway` request flag into the stored route: a resolved `cloudId` for scoped tokens, none otherwise.
+   * Runs after the request checks and right before the credential test, so a rejected request makes no remote call.
+   */
+  const withJiraRoute = async (config: JiraConfig & { apiGateway?: boolean }): Promise<{ ok: true; config: JiraConfig } | { ok: false; error: string }> => {
+    const { apiGateway, ...rest } = config;
+    if (!apiGateway) return { ok: true, config: rest };
+    try {
+      return { ok: true, config: { ...rest, cloudId: await JiraClient.resolveCloudId(rest.baseUrl) } };
+    } catch (err) {
+      return { ok: false, error: `Could not resolve the Jira cloud ID: ${err instanceof Error ? err.message : 'unknown error'}` };
+    }
+  };
+
+  fastify.get('/connections', async (req: FastifyRequest, reply: FastifyReply) => {
+    const query = z.object({ type: z.enum(['jira', 'fresh']).optional() }).strict().safeParse(req.query);
+    if (!query.success) return reply.code(400).send({ error: 'Invalid connections query' });
+    // One connection that cannot be read is listed with its reason instead of failing the list, so it can be replaced.
+    return { connections: db.listConnections(query.data.type).map(entry => 'unreadable' in entry ? unreadableConnection(entry) : safeConnection(entry)) };
+  });
+
+  fastify.post('/connections', async (req: FastifyRequest, reply: FastifyReply) => {
+    const body = req.body as { type: Connection['type']; name: string; config: JiraConfig | FreshConfig };
+    const routed = body.type === 'jira' ? await withJiraRoute(body.config as JiraConfig) : { ok: true as const, config: body.config };
+    if (!routed.ok) return reply.code(400).send({ error: routed.error });
+    const verified = await verifyConnection(body.type, routed.config, req.log);
+    if (!verified.ok) return reply.code(400).send({ error: verified.error });
+    const now = new Date().toISOString();
+    const connection = { id: crypto.randomUUID(), type: body.type, name: body.name, config: verified.config, createdAt: now, updatedAt: now } as Connection;
+    db.saveConnection(connection);
+    return reply.code(201).send({ success: true, connection: safeConnection(db.getConnection(connection.id)!), user: verified.user, agent: verified.agent });
+  });
+
+  const unreadableSiteConflictBody = {
+    error: 'This connection has synchronized records, and its stored configuration cannot be read, so the new site cannot be compared with the old one. ' +
+      'Confirm only if it is the site those records were synchronized with.',
+    requiresConfirmation: true
+  };
+  /**
+   * PUT /connections/:id of a connection whose configuration cannot be read: the body replaces it whole. Nothing stored
+   * is reused, so the secret is required, and a connection with synchronized records needs `confirmSiteChange`, because
+   * its old site cannot be compared with the new one (Project Pitfalls §18, §25).
+   */
+  const replaceUnreadableConnection = async (req: FastifyRequest, reply: FastifyReply, unreadable: ConnectionUnreadableError) => {
+    const type = unreadable.connectionType;
+    const parsed = connectionUpdateSchemas[type].safeParse(req.body);
+    if (!parsed.success) return reply.code(400).send({ error: 'Invalid request body', details: validationDetails(parsed.error) });
+    const { name, config, confirmSiteChange } = parsed.data as { name?: string; config: any; confirmSiteChange?: boolean };
+    const secretField = type === 'jira' ? 'apiToken' : 'apiKey';
+    if (!config[secretField]) {
+      const message = `Enter the API ${type === 'jira' ? 'token' : 'key'}: the stored configuration of this connection cannot be read`;
+      return reply.code(400).send({ error: 'Invalid request body', details: { formErrors: [], fieldErrors: { config: [message] }, fields: { [`config.${secretField}`]: [message] } } });
+    }
+    if (confirmSiteChange !== true && db.connectionHasSyncData(unreadable.connectionId)) return reply.code(409).send(unreadableSiteConflictBody);
+    let replacement: JiraConfig | FreshConfig = config;
+    if (type === 'jira') {
+      const { serviceAccountId, ...rest } = config;
+      const routed = await withJiraRoute({ ...rest, ...(serviceAccountId ? { serviceAccountId } : {}) });
+      if (!routed.ok) return reply.code(400).send({ error: routed.error });
+      replacement = routed.config;
+    }
+    const verified = await verifyConnection(type, replacement, req.log);
+    if (!verified.ok) return reply.code(400).send({ error: verified.error });
+    const result = db.replaceUnreadableConnection({ id: unreadable.connectionId, name, config: verified.config, confirmSiteChange });
+    if (result.status === 'notFound') return reply.code(404).send({ error: 'Connection not found' });
+    if (result.status === 'siteChangeRequiresConfirmation') return reply.code(409).send(unreadableSiteConflictBody);
+    if (result.status === 'concurrentModification') {
+      return reply.code(409).send({ error: 'Connection was modified concurrently; retry the update' });
+    }
+    return { success: true, connection: safeConnection(result.connection), user: verified.user, agent: verified.agent };
+  };
+
+  fastify.put<{ Params: { id: string } }>('/connections/:id', async (req, reply) => {
+    let existing: Connection | null;
+    try {
+      existing = db.getConnection(req.params.id);
+    } catch (error) {
+      if (error instanceof ConnectionUnreadableError) return replaceUnreadableConnection(req, reply, error);
+      throw error;
+    }
+    if (!existing) return reply.code(404).send({ error: 'Connection not found' });
+    const parsed = connectionUpdateSchemas[existing.type].safeParse(req.body);
+    if (!parsed.success) return reply.code(400).send({ error: 'Invalid request body', details: validationDetails(parsed.error) });
+    const { name, config, confirmSiteChange } = parsed.data as { name?: string; config: any; confirmSiteChange?: boolean };
+    // A blank secret keeps the stored one, but only while the credential target is unchanged: otherwise the
+    // stored secret would be sent to the new host by the connection test.
+    const secretField = existing.type === 'jira' ? 'apiToken' : 'apiKey';
+    const reusedSecret = !config[secretField];
+    if (reusedSecret && connectionTargetKey(existing.type, config) !== connectionTargetKey(existing.type, existing.config)) {
+      const message = existing.type === 'jira'
+        ? 'Re-enter the API token when changing the site URL or email'
+        : 'Re-enter the API key when changing the domain or platform';
+      return reply.code(400).send({ error: 'Invalid request body', details: { formErrors: [], fieldErrors: { config: [message] }, fields: { [`config.${secretField}`]: [message] } } });
+    }
+    const siteChangeConflictBody = {
+      error: 'This connection already has synchronized records; pointing it at a different site would pair them with unrelated records. Confirm the site change only if it is the same site under a new address.',
+      requiresConfirmation: true
+    };
+    // Existing links resolve the same keys/ids on whatever site the connection points at, so moving a connection
+    // that has synchronized records to another site needs an explicit confirmation.
+    if (connectionSiteKey(existing.type, config) !== connectionSiteKey(existing.type, existing.config)
+      && confirmSiteChange !== true && db.connectionHasSyncData(existing.id)) {
+      return reply.code(409).send(siteChangeConflictBody);
+    }
+    let merged: JiraConfig | FreshConfig;
+    if (existing.type === 'jira') {
+      const stored = existing.config as JiraConfig;
+      // Another account (e.g. a move to a service account) has another accountId: a bot ID carried over unchanged
+      // would make the echo filter skip the wrong author, so it is resolved again from the new credentials.
+      const staleBotId = config.email.trim().toLowerCase() !== stored.email.trim().toLowerCase()
+        && (config.serviceAccountId || '') === (stored.serviceAccountId || '');
+      const { serviceAccountId, ...rest } = config;
+      const routed = await withJiraRoute({ ...rest, ...(staleBotId || !serviceAccountId ? {} : { serviceAccountId }), apiToken: config.apiToken || stored.apiToken });
+      if (!routed.ok) return reply.code(400).send({ error: routed.error });
+      merged = routed.config;
+    } else {
+      merged = { ...config, apiKey: config.apiKey || (existing.config as FreshConfig).apiKey };
+    }
+    const verified = await verifyConnection(existing.type, merged, req.log);
+    if (!verified.ok) return reply.code(400).send({ error: verified.error });
+    // Re-check existence, concurrent edits, and confirmSiteChange atomically after verification.
+    const result = db.updateConnectionIfSafe({
+      id: existing.id,
+      name,
+      config: verified.config,
+      expectedConfig: existing.config,
+      reusedSecret,
+      confirmSiteChange
+    });
+    if (result.status === 'notFound') return reply.code(404).send({ error: 'Connection not found' });
+    if (result.status === 'siteChangeRequiresConfirmation') return reply.code(409).send(siteChangeConflictBody);
+    if (result.status === 'concurrentModification') {
+      return reply.code(409).send({ error: 'Connection was modified concurrently; retry the update' });
+    }
+    return { success: true, connection: safeConnection(result.connection), user: verified.user, agent: verified.agent };
+  });
+
+  fastify.delete<{ Params: { id: string } }>('/connections/:id', async (req, reply) => {
+    const result = db.deleteConnection(req.params.id);
+    if (result.status === 'notFound') return reply.code(404).send({ error: 'Connection not found' });
+    if (result.status === 'inUse') {
+      return reply.code(409).send({ error: `Connection is used by integrations: ${result.integrations.map(item => item.name).join(', ')}`, usedBy: result.integrations });
+    }
+    return { success: true };
+  });
+
+  fastify.post<{ Params: { id: string } }>('/connections/:id/test', async (req, reply) => {
+    let existing: Connection | null;
+    try {
+      existing = db.getConnection(req.params.id);
+    } catch (error) {
+      // Nothing to test: the stored credentials cannot be read.
+      if (error instanceof ConnectionUnreadableError) return reply.code(409).send({ error: error.message });
+      throw error;
+    }
+    if (!existing) return reply.code(404).send({ error: 'Connection not found' });
+    const verified = await verifyConnection(existing.type, existing.config, req.log);
+    if (!verified.ok) return reply.code(400).send({ error: verified.error });
+    return { success: true, user: verified.user, agent: verified.agent };
+  });
+
+  // --- Settings: Alert Notifications (Slack / Teams / Discord / Webhook) ---
+  /**
+   * preHandler of every notification route except the list and the discard: while the saved destinations cannot be read,
+   * 409 with the fixed reason before anything is read or written. They cannot become unreadable while the service runs.
+   */
+  const requireReadableNotifications = async (_req: FastifyRequest, reply: FastifyReply) => {
+    const unreadable = db.notificationsReadError();
+    if (unreadable) return reply.code(409).send({ error: unreadable.message });
+  };
+  const readableNotifications = { preHandler: requireReadableNotifications };
+
+  fastify.get('/settings/notifications', readableNotifications, async () => {
+    const config = db.getNotificationConfig();
+    if (!config) {
+      return {
+        enabled: false,
+        channel: 'SLACK',
+        webhookUrl: '',
+        notifyOnFailure: true,
+        notifyOnPermanentFailOnly: true
+      };
+    }
+    return safeNotification(config);
+  });
+
+  fastify.post('/settings/notifications', readableNotifications, async (req: FastifyRequest, reply: FastifyReply) => {
+    const body = req.body as NotificationConfig;
+    // An empty URL keeps the stored one: the dashboard never receives it back.
+    const webhookUrl = (body.webhookUrl || '').trim() || db.getNotificationConfig()?.webhookUrl || '';
+    if (body.enabled && !webhookUrl) {
+      return reply.code(400).send({ error: 'Webhook URL is required when notifications are enabled' });
+    }
+
+    db.setNotificationConfig({
+      enabled: Boolean(body.enabled),
+      channel: body.channel || 'SLACK',
+      webhookUrl,
+      notifyOnFailure: body.notifyOnFailure !== undefined ? body.notifyOnFailure : true,
+      notifyOnPermanentFailOnly: body.notifyOnPermanentFailOnly !== undefined ? body.notifyOnPermanentFailOnly : true
+    });
+
+    alertService.refreshDestinations();
+    return { success: true };
+  });
+
+  // --- Settings: Data retention ---
+  fastify.get('/settings/retention', async () => logRetention(db));
+
+  fastify.post('/settings/retention', async (req: FastifyRequest) => {
+    const { logsDays } = req.body as { logsDays: number };
+    db.setSetting('retention_config', { logsDays });
+    return { success: true, logsDays, source: 'settings' };
+  });
+
+  // --- Settings: Maintenance pause (polling, the queue worker and historical migrations hold; rules stay as they are) ---
+  fastify.get('/settings/maintenance', async () => maintenanceState(db));
+
+  fastify.post('/settings/maintenance', async (req: FastifyRequest) => {
+    const { paused } = req.body as { paused: boolean };
+    const state = setMaintenancePaused(db, paused, new Date(now()));
+    req.log.info({ maintenance: state }, paused ? 'Sync paused for maintenance' : 'Sync resumed after maintenance');
+    return { success: true, ...state };
+  });
+
+  // --- Database backups ---
+  const backupStatus = () => ({
+    config: backupService.getConfig(),
+    supported: backupService.supported,
+    downloadAllowed: db.hasEncryptionKey,
+    directory: backupService.directory,
+    running: backupService.running,
+    lastError: backupService.lastError,
+    backups: backupService.list().map(entry => ({ ...entry, downloadable: db.hasEncryptionKey && backupService.secretsEncrypted(path.join(backupService.directory, entry.name)) }))
+  });
+
+  fastify.get('/settings/backup', async () => backupStatus());
+
+  fastify.post('/settings/backup', async (req: FastifyRequest) => {
+    backupService.saveConfig(req.body as { enabled: boolean; intervalHours: number; keep: number });
+    return backupStatus();
+  });
+
+  fastify.post('/backups', async (_req: FastifyRequest, reply: FastifyReply) => {
+    if (!backupService.supported) return reply.code(400).send({ error: 'Backups are not supported for an in-memory database' });
+    try {
+      return reply.code(201).send({ backup: await backupService.create() });
+    } catch (err: any) {
+      if (err instanceof BackupInProgressError) return reply.code(409).send({ error: err.message });
+      return reply.code(500).send({ error: classifySyncError(err).sanitizedMessage });
+    }
+  });
+
+  fastify.get<{ Params: { name: string } }>('/backups/:name/download', async (req, reply) => {
+    if (!db.hasEncryptionKey) return reply.code(403).send({ error: 'Set SETTINGS_ENCRYPTION_KEY to allow backup downloads' });
+    const file = backupService.resolve(req.params.name);
+    if (!file) return reply.code(404).send({ error: 'Backup not found' });
+    if (!backupService.secretsEncrypted(file)) {
+      return reply.code(403).send({ error: 'This backup was made without SETTINGS_ENCRYPTION_KEY and contains plaintext credentials' });
+    }
+    return reply.header('Content-Disposition', `attachment; filename="${req.params.name}"`)
+      .type('application/vnd.sqlite3').send(fs.createReadStream(file));
+  });
+
+  fastify.get('/notifications', async () => {
+    const unreadable = db.notificationsReadError();
+    if (unreadable) return { notifications: [], unreadable: true, error: unreadable.message };
+    return { notifications: db.getNotifications().map(safeNotification) };
+  });
+
+  // Saved destinations that cannot be read are replaced with none, so new ones can be added without the key.
+  fastify.post('/notifications/discard', async (_req, reply) => {
+    if (!db.discardUnreadableNotifications()) return reply.code(409).send({ error: 'Alert destinations can be read; delete them one at a time' });
+    alertService.refreshDestinations();
+    return { success: true };
+  });
+
+  fastify.get<{ Params: { id: string } }>('/notifications/:id', readableNotifications, async (req, reply) => {
+    const notification = db.getNotification(req.params.id);
+    if (!notification) return reply.code(404).send({ error: 'Notification not found' });
+    return safeNotification(notification);
+  });
+
+  fastify.post('/notifications', readableNotifications, async (req, reply) => {
+    const body = req.body as NotificationConfig & { name: string };
+    if (!body.webhookUrl) return reply.code(400).send({ error: 'Webhook URL is required' });
+    const notification = db.createNotification(body);
+    alertService.refreshDestinations();
+    return reply.code(201).send(safeNotification(notification));
+  });
+
+  fastify.put<{ Params: { id: string } }>('/notifications/:id', readableNotifications, async (req, reply) => {
+    const existing = db.getNotification(req.params.id);
+    if (!existing) return reply.code(404).send({ error: 'Notification not found' });
+    const body = req.body as NotificationConfig & { name: string };
+    const notification = db.updateNotification(existing.id, { ...body, webhookUrl: body.webhookUrl || existing.webhookUrl }) as AlertNotification;
+    alertService.refreshDestinations();
+    return safeNotification(notification);
+  });
+
+  fastify.delete<{ Params: { id: string } }>('/notifications/:id', readableNotifications, async (req, reply) => {
+    if (!db.deleteNotification(req.params.id)) return reply.code(404).send({ error: 'Notification not found' });
+    alertService.refreshDestinations();
+    return { success: true };
+  });
+
+  fastify.post<{ Params: { id: string } }>('/notifications/:id/test', readableNotifications, async (req, reply) => {
+    if (!db.getNotification(req.params.id)) return reply.code(404).send({ error: 'Notification not found' });
+    return alertService.sendTestAlert(req.params.id);
+  });
+
+  fastify.post('/notifications/test', readableNotifications, async () => {
+    const result = await alertService.sendTestAlert();
+    return result;
+  });
+
+  // --- Dynamic Live Metadata for Wizard ---
+  /** The Jira or Freshworks credentials named by `?connectionId=`; replies 400 itself when it is missing or of the wrong type. */
+  const metadataConnection = (req: FastifyRequest, reply: FastifyReply, type: Connection['type']): Connection | null => {
+    const query = z.object({ connectionId: text }).safeParse(req.query);
+    if (!query.success) { reply.code(400).send({ error: 'connectionId query parameter is required' }); return null; }
+    const connection = db.getConnection(query.data.connectionId);
+    if (connection?.type !== type) {
+      reply.code(400).send({ error: `connectionId does not refer to a ${type === 'jira' ? 'Jira' : 'Freshworks'} connection` });
+      return null;
+    }
+    return connection;
+  };
+
+  fastify.get('/jira/projects', async (req, reply) => {
+    const connection = metadataConnection(req, reply, 'jira');
+    if (connection?.type !== 'jira') return;
+    const client = new JiraClient(connection.config);
+    try {
+      const projects = await client.getAllProjects();
+      return { projects };
+    } catch (err: any) {
+      return reply.code(500).send({ error: classifySyncError(err).sanitizedMessage });
+    }
+  });
+
+  fastify.get('/jira/issuetypes', async (req, reply) => {
+    const connection = metadataConnection(req, reply, 'jira');
+    if (connection?.type !== 'jira') return;
+    const client = new JiraClient(connection.config);
+    try {
+      const issueTypes = await client.getAllIssueTypes();
+      return { issueTypes };
+    } catch (err: any) {
+      return reply.code(500).send({ error: classifySyncError(err).sanitizedMessage });
+    }
+  });
+
+  fastify.get('/jira/statuses', async (req, reply) => {
+    const connection = metadataConnection(req, reply, 'jira');
+    if (connection?.type !== 'jira') return;
+    const client = new JiraClient(connection.config);
+    try {
+      const statuses = await client.getAllStatuses();
+      return { statuses };
+    } catch (err: any) {
+      return reply.code(500).send({ error: classifySyncError(err).sanitizedMessage });
+    }
+  });
+
+  fastify.get('/jira/priorities', async (req, reply) => {
+    const connection = metadataConnection(req, reply, 'jira');
+    if (connection?.type !== 'jira') return;
+    const client = new JiraClient(connection.config);
+    try {
+      const priorities = await client.getAllPriorities();
+      return { priorities };
+    } catch (err: any) {
+      return reply.code(500).send({ error: classifySyncError(err).sanitizedMessage });
+    }
+  });
+
+  fastify.get('/jira/project/:key/details', async (req: FastifyRequest<{ Params: { key: string } }>, reply) => {
+    const connection = metadataConnection(req, reply, 'jira');
+    if (connection?.type !== 'jira') return;
+    const client = new JiraClient(connection.config);
+    try {
+      const [meta, users] = await Promise.all([
+        client.getProjectFieldsAndStatuses(req.params.key),
+        client.getAssignableUsers(req.params.key)
+      ]);
+
+      const projectStatuses = collectProjectStatuses(meta);
+
+      return {
+        ...meta,
+        issueTypes: meta.issueTypes || meta.project?.issueTypes || [],
+        projectStatuses,
+        priorities: meta.priorities || [],
+        assignableUsers: users
+      };
+    } catch (err: any) {
+      return reply.code(500).send({ error: classifySyncError(err).sanitizedMessage });
+    }
+  });
+
+  fastify.get('/fresh/metadata', async (req, reply) => {
+    const connection = metadataConnection(req, reply, 'fresh');
+    if (connection?.type !== 'fresh') return;
+    const client = new FreshClient(connection.config);
+    try {
+      const [fields, agents, departments, groups] = await Promise.all([
+        client.getTicketFields(),
+        client.getAgents(),
+        client.getDepartments(),
+        client.getGroups()
+      ]);
+      return { fields, agents, departments, groups };
+    } catch (err: any) {
+      return reply.code(500).send({ error: classifySyncError(err).sanitizedMessage });
+    }
+  });
+
+  // --- Integrations ---
+  fastify.get('/integrations', async () => {
+    // Rows whose configuration cannot be parsed are listed apart (`invalid`), only to be deleted.
+    const { rules: integrations, invalid } = db.listIntegrations();
+    // Per-rule counts beside the rules, never on them: the dashboard posts a rule row back as it is.
+    const counts = db.countWorkByIntegration();
+    const summary = Object.fromEntries([...integrations, ...invalid].map(rule => [rule.id, counts.get(rule.id) ?? { links: 0, pendingJobs: 0, failedJobs: 0 }]));
+    return { integrations, summary, invalid };
+  });
+
+  fastify.get('/integrations/templates', async () => ({ templates: RULE_TEMPLATES }));
+
+  fastify.post('/integrations/auto-map', async (req: FastifyRequest, reply: FastifyReply) => {
+    const body = req.body as { jiraConnectionId: string; freshConnectionId: string; jiraProjectKey: string; jiraIssueType: string; direction: IntegrationRule['direction'] };
+    const jira = db.getConnection(body.jiraConnectionId);
+    if (jira?.type !== 'jira') return reply.code(400).send({ error: 'jiraConnectionId does not refer to a Jira connection' });
+    const fresh = db.getConnection(body.freshConnectionId);
+    if (fresh?.type !== 'fresh') return reply.code(400).send({ error: 'freshConnectionId does not refer to a Freshworks connection' });
+    const jiraClient = new JiraClient(jira.config);
+    const freshClient = new FreshClient(fresh.config);
+    try {
+      const meta = await jiraClient.getProjectFieldsAndStatuses(body.jiraProjectKey);
+      const issueTypes: any[] = meta.issueTypes || meta.project?.issueTypes || [];
+      const issueType = issueTypes.find(item => String(item?.name ?? '').toLowerCase() === body.jiraIssueType.toLowerCase());
+      if (!issueType) return reply.code(400).send({ error: `Issue type "${body.jiraIssueType}" is not available in project ${body.jiraProjectKey}` });
+      const [createMeta, freshFields] = await Promise.all([
+        jiraClient.getCreateMetaFields(body.jiraProjectKey, String(issueType.id)),
+        freshClient.getTicketFields()
+      ]);
+      const fields = suggestFieldMappings(createMeta, freshFields, body.direction);
+      const statuses = suggestStatusMappings(collectProjectStatuses(meta));
+      return {
+        fieldMappings: fields.mappings,
+        statusMappings: statuses.mappings,
+        priorityMappings: suggestPriorityMappings(meta.priorities || []),
+        skipped: [...fields.skipped, ...statuses.skipped]
+      };
+    } catch (err: any) {
+      return reply.code(500).send({ error: classifySyncError(err).sanitizedMessage });
+    }
+  });
+
+  const exportHeaders = (reply: FastifyReply, filename: string) =>
+    reply.header('Content-Disposition', `attachment; filename="${filename}"`);
+
+  fastify.get('/integrations/export', async (_req: FastifyRequest, reply: FastifyReply) => {
+    exportHeaders(reply, `sync-hub-integrations-${new Date().toISOString().slice(0, 10)}.json`);
+    return exportIntegrations(db.getAllIntegrations());
+  });
+
+  fastify.get('/integrations/:id/export', async (req: FastifyRequest<{ Params: { id: string } }>, reply: FastifyReply) => {
+    const rule = db.getIntegration(req.params.id);
+    if (!rule) return reply.code(404).send({ error: 'Integration not found' });
+    const slug = rule.name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 60).replace(/-+$/g, '') || 'rule';
+    exportHeaders(reply, `sync-hub-integration-${slug}-${new Date().toISOString().slice(0, 10)}.json`);
+    return exportIntegrations([rule]);
+  });
+
+  fastify.post('/integrations/import', async (req: FastifyRequest, reply: FastifyReply) => {
+    let items;
+    try { items = parseIntegrationExport(req.body, integrationSchema); }
+    catch (err: any) { return reply.code(400).send({ error: err.message }); }
+    // Everything is validated before the first save, so a bad item never leaves a partial import.
+    const stamp = new Date().toISOString();
+    // Connections are instance-specific: imported rules start unassigned.
+    const rules = items.map(item => ({
+      ...buildIntegrationRule({ ...item, enabled: false }, null),
+      id: crypto.randomUUID(), enabled: false, jiraConnectionId: null, freshConnectionId: null, createdAt: stamp, updatedAt: stamp
+    }));
+    db.runInTransaction(() => {
+      for (const rule of rules) db.saveIntegration(rule);
+    });
+    return { success: true, count: rules.length, integrations: rules };
+  });
+
+  fastify.get('/integrations/:id', async (req: FastifyRequest<{ Params: { id: string } }>, reply: FastifyReply) => {
+    const rule = db.getIntegration(req.params.id);
+    if (!rule) return reply.code(404).send({ error: 'Integration not found' });
+    return rule;
+  });
+
+  fastify.post('/integrations', async (req: FastifyRequest, reply: FastifyReply) => {
+    const body = req.body as Partial<IntegrationRule>;
+    if (!body.jiraProjectKey || !body.jiraIssueType) {
+      return reply.code(400).send({ error: 'jiraProjectKey and jiraIssueType are required' });
+    }
+
+    const existing = body.id ? db.getIntegration(body.id) : null;
+    const rule = buildIntegrationRule(body as Parameters<typeof buildIntegrationRule>[0], existing);
+
+    // Types come from the rows: a connection whose configuration cannot be read is still a connection of its type.
+    const connectionTypes = new Map(db.getConnectionSummaries().map(connection => [connection.id, connection.type]));
+    if (rule.jiraConnectionId && connectionTypes.get(rule.jiraConnectionId) !== 'jira') {
+      return reply.code(400).send({ error: 'jiraConnectionId does not refer to a Jira connection' });
+    }
+    if (rule.freshConnectionId && connectionTypes.get(rule.freshConnectionId) !== 'fresh') {
+      return reply.code(400).send({ error: 'freshConnectionId does not refer to a Freshworks connection' });
+    }
+    if (rule.enabled && (!rule.jiraConnectionId || !rule.freshConnectionId)) {
+      return reply.code(400).send({ error: 'An enabled integration requires both a Jira connection and a Freshworks connection' });
+    }
+    // Link identity is scoped by connection, so a rule with links cannot move to other connections.
+    // Assigning connections to a rule that has none (links from before connections existed) is allowed.
+    if (existing) {
+      const changes = (before: string | null | undefined, after: string | null | undefined) => (before || null) !== (after || null);
+      const connectionsChanged = changes(existing.jiraConnectionId, rule.jiraConnectionId) || changes(existing.freshConnectionId, rule.freshConnectionId);
+      // A first assignment (nothing set before on the side that changes) is not a move away from a connection.
+      const connectionsMoved = Boolean(existing.jiraConnectionId && changes(existing.jiraConnectionId, rule.jiraConnectionId)) ||
+        Boolean(existing.freshConnectionId && changes(existing.freshConnectionId, rule.freshConnectionId));
+      if (connectionsChanged) {
+        if (connectionsMoved && db.integrationHasLinks(existing.id)) {
+          return reply.code(409).send({ error: 'The connections of an integration with links cannot be changed; delete its links or the integration first' });
+        }
+        if (db.integrationIsBusy(existing.id)) {
+          return reply.code(409).send({ error: 'The connections of an integration cannot be changed while a sync job or historical migration for it is running; try again when it finishes' });
+        }
+        if (connectionsMoved && db.integrationHasOpenCreationIntents(existing.id)) {
+          return reply.code(409).send({ error: 'The connections of an integration with unresolved creation intents cannot be changed; resolve or reject them first' });
+        }
+      }
+    }
+
+    // A disabled rule can be saved (and so disabled) while a connection of it cannot be read; an enabled rule cannot.
+    let freshConfig: FreshConfig | null = null;
+    if (rule.enabled) {
+      try {
+        db.getConnection(rule.jiraConnectionId!);
+        freshConfig = db.getFreshConnectionConfig(rule.freshConnectionId!);
+      } catch (error) {
+        if (error instanceof ConnectionUnreadableError) return reply.code(409).send({ error: `The rule cannot be saved enabled: ${error.message}` });
+        throw error;
+      }
+    }
+    if (freshConfig && rule.direction !== 'FRESH_TO_JIRA') {
+      try { assertFreshTicketTypeCanCreate(freshConfig.platform, rule.freshTicketType); }
+      catch (error: any) { return reply.code(400).send({ error: error.message }); }
+    }
+    if (existing) syncEngine.initializeMappingSignatures?.(existing.id);
+    try { db.saveIntegration(rule); }
+    catch (error) {
+      if (error instanceof LegacyLinkConflictError) return reply.code(409).send({ error: error.message });
+      throw error;
+    }
+    return { success: true, integration: rule };
+  });
+
+  fastify.post('/integrations/:id/resync', async (req: FastifyRequest<{ Params: { id: string } }>, reply: FastifyReply) => {
+    try {
+      const result = syncEngine.enqueueResync(req.params.id);
+      return reply.code(202).send({ success: true, ...result });
+    } catch (err: any) {
+      return reply.code(400).send({ error: err.message });
+    }
+  });
+
+  // Poll Now: the polling scheduler takes the rule's directions on its next look (within about a second when idle).
+  // Every gate of scheduled polling still applies, so the request is refused here instead of being held silently.
+  fastify.post('/integrations/:id/poll', async (req: FastifyRequest<{ Params: { id: string } }>, reply: FastifyReply) => {
+    const polling = opts.pollingService;
+    if (!polling?.accepting) return reply.code(503).send({ error: 'Polling is not running' });
+    const rule = db.getIntegration(req.params.id);
+    if (!rule) return reply.code(404).send({ error: 'Integration not found' });
+    if (maintenanceState(db).paused) return reply.code(409).send({ error: 'Sync is paused for maintenance; resume it before polling' });
+    if (!rule.enabled) return reply.code(409).send({ error: 'The integration rule is disabled; enable it before polling' });
+    let clients: IntegrationClients | null;
+    try {
+      clients = syncEngine.getClients(rule.id);
+    } catch (error) {
+      // Polling records this rule as unreadable and skips it, so the request would never be taken.
+      if (error instanceof ConnectionUnreadableError) return reply.code(409).send({ error: error.message });
+      throw error;
+    }
+    if (!clients) return reply.code(409).send({ error: 'Jira and Freshworks connections are required for polling' });
+    const schedule = isWithinSchedule(rule, new Date(now()));
+    if (!schedule.allowed) {
+      return reply.code(409).send({ error: `Outside the operating hours of this rule: ${schedule.reason}`,
+        reason: schedule.reason ?? null, nextAvailable: schedule.nextAvailable?.toISOString() ?? null });
+    }
+    const directions: Array<'JIRA_TO_FRESH' | 'FRESH_TO_JIRA'> = rule.direction === 'BIDIRECTIONAL' ? ['JIRA_TO_FRESH', 'FRESH_TO_JIRA'] : [rule.direction];
+    const limits = opts.rateLimitPause;
+    if (limits) {
+      // Each direction reads one provider; a request is refused only when every site it needs is held back.
+      const held = directions.map(direction => direction === 'JIRA_TO_FRESH' ? clients.jiraConnectionId : clients.freshConnectionId)
+        .filter(connectionId => limits.remainingMs(connectionId) > 0).map(connectionId => limits.until(connectionId));
+      if (held.length === directions.length) {
+        return reply.code(409).send({ error: 'The Jira or Freshworks site of this rule is rate limited; polling resumes on its own when the limit ends',
+          pausedUntil: new Date(Math.min(...held)).toISOString() });
+      }
+    }
+    const { coalesced, running } = polling.requestPoll(rule.id, directions);
+    return reply.code(202).send({ success: true, coalesced, running, directions });
+  });
+
+  // Read-only dry run of a rule on one record: nothing is written locally or remotely.
+  fastify.post('/integrations/:id/preview', async (req: FastifyRequest<{ Params: { id: string } }>, reply: FastifyReply) => {
+    const body = req.body as { jiraKey?: string; freshTicketId?: number };
+    const integration = db.getIntegration(req.params.id);
+    if (!integration) return reply.code(404).send({ error: 'Integration not found' });
+    const clients = syncEngine.getClients(integration.id);
+    if (!clients) return reply.code(400).send({ error: 'Integration has no Jira and Freshworks connections assigned' });
+    if ((body.jiraKey && integration.direction === 'FRESH_TO_JIRA') || (body.freshTicketId && integration.direction === 'JIRA_TO_FRESH')) {
+      return reply.code(400).send({ error: 'Integration does not permit the requested sync direction' });
+    }
+    if (body.jiraKey && body.jiraKey.replace(/-\d+$/, '').toUpperCase() !== integration.jiraProjectKey.toUpperCase()) {
+      return reply.code(400).send({ error: `Jira issue ${body.jiraKey} does not belong to project ${integration.jiraProjectKey} of the selected integration` });
+    }
+    try {
+      return await previewRule(db, clients, integration, body);
+    } catch (err: any) {
+      if (err?.response?.status === 404) {
+        return reply.code(404).send({ error: body.jiraKey ? `Jira issue ${body.jiraKey} not found` : `Freshworks ticket ${body.freshTicketId} not found` });
+      }
+      return reply.code(500).send({ error: classifySyncError(err).sanitizedMessage });
+    }
+  });
+
+  fastify.get('/integrations/:id/creation-intents', async (req: FastifyRequest<{ Params: { id: string } }>, reply: FastifyReply) => {
+    try {
+      return { intents: creationIntents.list(req.params.id) };
+    } catch (error) {
+      if (error instanceof CreationIntentResolutionError) return reply.code(error.statusCode).send({ error: error.message });
+      throw error;
+    }
+  });
+
+  fastify.post('/integrations/:id/creation-intents/resolve', async (req: FastifyRequest<{ Params: { id: string } }>, reply: FastifyReply) => {
+    try {
+      const result = await creationIntents.resolve(req.params.id, req.body as Parameters<CreationIntentService['resolve']>[1]);
+      return { success: true, ...result };
+    } catch (error) {
+      if (error instanceof CreationIntentResolutionError) return reply.code(error.statusCode).send({ error: error.message });
+      return reply.code(502).send({ error: 'Recovery could not be completed; inspect the creation intent before retrying' });
+    }
+  });
+
+  fastify.delete('/integrations/:id', async (req: FastifyRequest<{ Params: { id: string } }>, reply: FastifyReply) => {
+    if (!db.integrationExists(req.params.id)) return reply.code(404).send({ error: 'Integration not found' });
+    const result = db.deleteIntegration(req.params.id);
+    if (result.status === 'busy') return reply.code(409).send({ error: 'Integration has a sync job or migration in progress; cancel the migration or retry shortly' });
+    return { success: true, jobsRemoved: result.jobsRemoved };
+  });
+
+  const handleExternalImport = async (req: FastifyRequest, reply: FastifyReply) => {
+    try {
+      const configJson = req.body;
+      const rules = importExternalConfig(configJson);
+      const warnings = externalConfigWarnings(configJson);
+      db.runInTransaction(() => {
+        // Connections are not part of an external configuration: keep those of a rule that is replaced.
+        for (const rule of rules) {
+          const existing = db.getIntegration(rule.id);
+          rule.jiraConnectionId = existing?.jiraConnectionId ?? null;
+          rule.freshConnectionId = existing?.freshConnectionId ?? null;
+          const freshConfig = rule.freshConnectionId ? db.getFreshConnectionConfig(rule.freshConnectionId) : null;
+          if (freshConfig && rule.enabled && rule.direction !== 'FRESH_TO_JIRA') {
+            assertFreshTicketTypeCanCreate(freshConfig.platform, rule.freshTicketType);
+          }
+        }
+        for (const rule of rules) {
+          if (db.getIntegration(rule.id)) syncEngine.initializeMappingSignatures?.(rule.id);
+          db.saveIntegration(rule);
+        }
+      });
+      return { success: true, count: rules.length, integrations: rules, warnings };
+    } catch (err: any) {
+      return reply.code(400).send({ error: err.message });
+    }
+  };
+
+  fastify.post('/integrations/import/external', handleExternalImport);
+
+  // --- Historical Migration / Bulk Sync Endpoints ---
+  fastify.post('/migration/dry-run', async (req: FastifyRequest, reply: FastifyReply) => {
+    const body = req.body as {
+      integrationId: string;
+      direction: 'JIRA_TO_FRESH' | 'FRESH_TO_JIRA';
+      query?: string;
+    };
+
+    if (!body.integrationId || !body.direction) {
+      return reply.code(400).send({ error: 'integrationId and direction are required' });
+    }
+
+    try {
+      const result = await migrationEngine.dryRun(body);
+      return result;
+    } catch (err: any) {
+      if (err instanceof MigrationError) {
+        return reply.code(err.statusCode).send({ error: err.message });
+      }
+      return reply.code(500).send({ error: classifySyncError(err).sanitizedMessage });
+    }
+  });
+
+  fastify.post('/migration/start', async (req: FastifyRequest, reply: FastifyReply) => {
+    const body = req.body as {
+      integrationId: string;
+      direction: 'JIRA_TO_FRESH' | 'FRESH_TO_JIRA';
+      query?: string;
+    };
+
+    if (!body.integrationId || !body.direction) {
+      return reply.code(400).send({ error: 'integrationId and direction are required' });
+    }
+
+    try {
+      const task = await migrationEngine.startMigration(body);
+      return { success: true, task };
+    } catch (err: any) {
+      if (err instanceof MigrationError) {
+        return reply.code(err.statusCode).send({ error: err.message });
+      }
+      return reply.code(500).send({ error: classifySyncError(err).sanitizedMessage });
+    }
+  });
+
+  fastify.get('/migration/tasks', async () => {
+    return { tasks: db.getAllMigrationTasks() };
+  });
+
+  fastify.post('/migration/cancel/:id', async (req: FastifyRequest<{ Params: { id: string } }>, reply: FastifyReply) => {
+    if (!migrationEngine.cancelMigration(req.params.id)) return reply.code(404).send({ error: 'Migration task is not running' });
+    return { success: true };
+  });
+
+  const removeMigrationTask = async (req: FastifyRequest<{ Params: { id: string } }>, reply: FastifyReply) => {
+    const result = db.deleteMigrationTask(req.params.id);
+    if (result === 'NOT_FOUND') return reply.code(404).send({ error: 'Migration task not found' });
+    if (result === 'RUNNING') return reply.code(409).send({ error: 'Cannot delete a running migration task; cancel it first' });
+    return { success: true };
+  };
+
+  fastify.delete('/migration/tasks/:id', removeMigrationTask);
+
+  fastify.post('/migration/tasks/:id/delete', removeMigrationTask);
+
+  fastify.post('/migration/clear', async () => {
+    const cleared = db.clearMigrationTasks();
+    return { success: true, cleared };
+  });
+
+  // --- Logs & Audit ---
+  fastify.get('/logs', async (req: FastifyRequest<{ Querystring: { limit?: string; offset?: string; status?: string } }>) => {
+    const query = z.object({ limit: z.coerce.number().int().min(1).max(500).default(50), offset: z.coerce.number().int().min(0).default(0), status: z.enum(['SUCCESS', 'FAILED', 'SKIPPED']).optional() }).parse(req.query);
+    const { limit, offset, status } = query;
+
+    const logs = db.getLogs(limit, offset, status);
+    return { logs };
+  });
+
+  // One row per processed record, with its entries; the status filter applies to runs.
+  fastify.get('/logs/runs', async (req: FastifyRequest<{ Querystring: { limit?: string; offset?: string; status?: string; runId?: string } }>, reply: FastifyReply) => {
+    const query = z.object({ limit: z.coerce.number().int().min(1).max(200).default(50), offset: z.coerce.number().int().min(0).default(0), status: z.enum(['SUCCESS', 'FAILED', 'SKIPPED']).optional(), runId: z.string().trim().min(1).max(100).optional() }).safeParse(req.query);
+    if (!query.success) return reply.code(400).send({ error: 'Invalid log query' });
+    if (query.data.runId) {
+      const run = db.getLogRun(query.data.runId);
+      return { runs: run ? [run] : [] };
+    }
+    return { runs: db.getLogRuns(query.data.limit, query.data.offset, query.data.status) };
+  });
+
+  // --- Manual Sync Trigger ---
+  fastify.post('/sync/manual', async (req: FastifyRequest, reply: FastifyReply) => {
+    const body = req.body as { jiraKey?: string; freshTicketId?: number; integrationId?: string; resumeCreationRecovery?: true };
+
+    const jiraProject = body.jiraKey?.replace(/-\d+$/, '').toUpperCase();
+
+    // Records are identified within a connection, so the integration must be known: pick it when exactly one fits.
+    if (!body.integrationId) {
+      const candidates = db.getAllIntegrations().filter(rule => rule.enabled && rule.jiraConnectionId && rule.freshConnectionId &&
+        (jiraProject ? rule.direction !== 'FRESH_TO_JIRA' && rule.jiraProjectKey.toUpperCase() === jiraProject : rule.direction !== 'JIRA_TO_FRESH'));
+      // Several rules can match: the one that already links the record is the only sensible target.
+      const linked = candidates.length > 1 ? candidates.filter(c => (body.jiraKey
+        ? db.getSyncLinkByJiraKey(c.jiraConnectionId!, body.jiraKey)
+        : db.getSyncLinkByFreshId(c.freshConnectionId!, Number(body.freshTicketId)))?.integrationId === c.id) : [];
+      const chosen = linked.length === 1 ? linked : candidates;
+      if (chosen.length !== 1) {
+        return reply.code(400).send({ error: `integrationId is required: ${chosen.length ? 'several integrations match' : 'no enabled integration with connections matches'} this record` });
+      }
+      body.integrationId = chosen[0].id;
+    }
+    const integration = db.getIntegration(body.integrationId);
+    if (!integration) return reply.code(404).send({ error: 'Integration not found' });
+    if (!integration.enabled) return reply.code(400).send({ error: 'Integration is disabled' });
+    if (!integration.jiraConnectionId || !integration.freshConnectionId) return reply.code(400).send({ error: 'Integration has no Jira and Freshworks connections assigned' });
+    if ((body.jiraKey && integration.direction === 'FRESH_TO_JIRA') || (body.freshTicketId && integration.direction === 'JIRA_TO_FRESH')) {
+      return reply.code(400).send({ error: 'Integration does not permit the requested sync direction' });
+    }
+    if (body.jiraKey && jiraProject !== integration.jiraProjectKey.toUpperCase()) {
+      return reply.code(400).send({ error: `Jira issue ${body.jiraKey} does not belong to project ${integration.jiraProjectKey} of the selected integration` });
+    }
+    const link = body.jiraKey ? db.getSyncLinkByJiraKey(integration.jiraConnectionId, body.jiraKey) : db.getSyncLinkByFreshId(integration.freshConnectionId, body.freshTicketId!);
+    if (link && link.integrationId !== body.integrationId) return reply.code(409).send({ error: 'Entity is already linked under another integration' });
+    if (body.resumeCreationRecovery && !link?.metadata?.creationRecoveryNeedsReview) {
+      return reply.code(409).send({ error: 'The selected record does not have a linked creation that needs recovery review' });
+    }
+
+    const jobId = crypto.randomUUID();
+    db.pushQueueJob({
+      id: jobId,
+      type: 'MANUAL_SYNC',
+      payload: body.resumeCreationRecovery && link ? { ...body, linkId: link.id } : body,
+      maxAttempts: 3
+    });
+
+    return { success: true, jobId };
+  });
+
+  fastify.get('/queue', async (req: FastifyRequest, reply: FastifyReply) => {
+    const query = z.object({
+      status: z.string().transform(value => value.toUpperCase()).pipe(z.enum(['FAILED', 'PENDING', 'PROCESSING', 'COMPLETED'])).default('FAILED'),
+      limit: z.coerce.number().int().min(1).max(200).default(50),
+      offset: z.coerce.number().int().min(0).default(0)
+    }).strict().safeParse(req.query);
+    if (!query.success) return reply.code(400).send({ error: 'Invalid queue query' });
+    const { jobs, total } = db.listQueueJobs(query.data.status, query.data.limit, query.data.offset);
+    return { jobs: jobs.map(job => ({ ...job, lastError: redactError(job.lastError) })), total };
+  });
+
+  fastify.post('/queue/retry-all', async () => db.retryFailedJobs());
+
+  fastify.post('/queue/:id/retry', async (req: FastifyRequest<{ Params: { id: string } }>, reply: FastifyReply) => {
+    const job = db.getQueueJob(req.params.id);
+    if (!job) return reply.code(404).send({ error: 'Queue job not found' });
+    if (job.status !== 'FAILED') return reply.code(409).send({ error: 'Only FAILED jobs can be retried' });
+    return db.retryFailedJobs([job.id]);
+  });
+
+  fastify.delete('/queue/failed', async (req: FastifyRequest) => {
+    const deleted = db.deleteFailedJobs();
+    req.log.info({ deleted }, 'Dismissed failed queue jobs');
+    return { deleted };
+  });
+
+  fastify.delete('/queue/:id', async (req: FastifyRequest<{ Params: { id: string } }>, reply: FastifyReply) => {
+    const job = db.getQueueJob(req.params.id);
+    if (!job) return reply.code(404).send({ error: 'Queue job not found' });
+    if (job.status !== 'FAILED') return reply.code(409).send({ error: 'Only FAILED jobs can be dismissed' });
+    const deleted = db.deleteFailedJobs([job.id]);
+    req.log.info({ deleted }, 'Dismissed failed queue jobs');
+    return { deleted };
+  });
+
+  fastify.get('/queue/jobs/:id', async (req: FastifyRequest<{ Params: { id: string } }>, reply: FastifyReply) => {
+    const job = db.getQueueJob(req.params.id);
+    if (!job) return reply.code(404).send({ error: 'Queue job not found' });
+    const lastError = redactError(job.lastError);
+    return { job: { ...job, lastError } };
+  });
+
+  fastify.get('/links', async (req: FastifyRequest, reply: FastifyReply) => {
+    const query = z.object({
+      limit: z.coerce.number().int().min(1).max(200).default(50),
+      offset: z.coerce.number().int().min(0).default(0),
+      q: z.string().trim().max(100).optional(),
+      attention: z.literal('1').optional(),
+      integrationId: z.string().trim().min(1).max(200).optional()
+    }).strict().safeParse(req.query);
+    if (!query.success) return reply.code(400).send({ error: 'Invalid links query' });
+    const effects = new Map<string, ReturnType<typeof db.listSideEffectIntents>>();
+    const effectsOf = (integrationId: string) => {
+      if (!effects.has(integrationId)) effects.set(integrationId, db.listSideEffectIntents(integrationId));
+      return effects.get(integrationId)!;
+    };
+    const { attention, ...paging } = query.data;
+    const { links, total } = db.listSyncLinks({
+      ...paging,
+      filter: attention ? link => {
+        const state = linkState(link, effectsOf(link.integrationId).some(effect => effect.linkId === link.id));
+        return state === 'NEEDS_REVIEW' || state === 'MISSING_REMOTE' || state === 'RECOVERY_PENDING';
+      } : undefined
+    });
+    const integrations = new Map<string, IntegrationRule | null>();
+    const integrationOf = (id: string) => {
+      if (!integrations.has(id)) {
+        let rule: IntegrationRule | null;
+        // A rule whose configuration cannot be parsed gives no name and no URLs instead of a failed list.
+        try { rule = db.getIntegration(id); } catch { rule = null; }
+        integrations.set(id, rule);
+      }
+      return integrations.get(id)!;
+    };
+    // Unreadable credentials (encrypted rows without the key) give null URLs instead of a failed list.
+    const connectionOf = connectionReader(db);
+    return {
+      links: links.map(link => {
+        const rule = integrationOf(link.integrationId);
+        return linkRow(link, rule, connectionOf(rule?.jiraConnectionId), connectionOf(rule?.freshConnectionId),
+          effectsOf(link.integrationId).filter(effect => effect.linkId === link.id));
+      }),
+      total
+    };
+  });
+
+  fastify.get('/integrations/:id/links', async (req: FastifyRequest<{ Params: { id: string }; Querystring: { jiraKey?: string; freshTicketId?: string } }>, reply: FastifyReply) => {
+    const rule = db.getIntegration(req.params.id);
+    if (!rule) return reply.code(404).send({ error: 'Integration not found' });
+    const query = z.object({ jiraKey: text.optional(), freshTicketId: positiveId.optional() }).strict()
+      .refine(value => Boolean(value.jiraKey) !== Boolean(value.freshTicketId)).safeParse(req.query);
+    if (!query.success) return reply.code(400).send({ error: 'Provide exactly one valid entity identifier' });
+    if (!rule.jiraConnectionId || !rule.freshConnectionId) return { link: null };
+    const found = query.data.jiraKey ? db.getSyncLinkByJiraKey(rule.jiraConnectionId, query.data.jiraKey) : db.getSyncLinkByFreshId(rule.freshConnectionId, query.data.freshTicketId!);
+    if (!found || found.integrationId !== req.params.id) return { link: null };
+    return { link: { id: found.id, integrationId: found.integrationId, jiraIssueId: found.jiraIssueId,
+      jiraIssueKey: found.jiraIssueKey, freshTicketId: found.freshTicketId, lastSyncedAt: found.lastSyncedAt,
+      creationRecoveryNeedsReview: found.metadata?.creationRecoveryNeedsReview,
+      state: linkState(found, db.getLinkIdsWithSideEffectIntents(found.integrationId).has(found.id)) } };
+  });
+
+  fastify.delete('/integrations/:id/links/:linkId', async (req: FastifyRequest<{ Params: { id: string; linkId: string } }>, reply: FastifyReply) => {
+    const link = db.getSyncLinkById(req.params.id, req.params.linkId);
+    if (!link || link.integrationId !== req.params.id) return reply.code(404).send({ error: 'Sync link not found' });
+    const clients = syncEngine.getClients(link.integrationId);
+    if (!clients) return reply.code(502).send({ error: 'Provider configuration is unavailable' });
+    const result = await syncEngine.withLinkLock(link.id, async () => {
+      const checks = await Promise.allSettled([
+        clients.jiraClient.getIssue(link.jiraIssueKey),
+        clients.freshClient.getTicket(link.freshTicketId)
+      ]);
+      const [jiraCheck, freshCheck] = checks;
+      if (jiraCheck.status === 'fulfilled') return { status: 'exists' as const };
+      if (jiraCheck.reason?.response?.status !== 404) return { status: 'unconfirmed' as const };
+      if (freshCheck.status === 'fulfilled') {
+        const id = freshCheck.value?.id;
+        if (!((typeof id === 'number' && Number.isSafeInteger(id)) || (typeof id === 'string' && /^[1-9]\d*$/.test(id))) || Number(id) !== link.freshTicketId) {
+          return { status: 'unconfirmed' as const };
+        }
+        if (freshCheck.value?.deleted !== true) return { status: 'exists' as const };
+      } else if (freshCheck.reason?.response?.status !== 404) return { status: 'unconfirmed' as const };
+      return db.retireSyncLink(link.integrationId, link.id, link.jiraIssueKey, link.freshTicketId);
+    });
+    if (!result.acquired || result.value?.status === 'processing') return reply.code(409).send({ error: 'Sync link is being processed' });
+    if (result.value?.status === 'exists') return reply.code(409).send({ error: 'A linked provider record still exists' });
+    if (result.value?.status === 'unconfirmed') return reply.code(502).send({ error: 'Unable to confirm that both provider records are absent' });
+    if (result.value?.status !== 'removed') return reply.code(404).send({ error: 'Sync link not found' });
+    return { success: true, removed: true, pendingJobsRemoved: result.value.pendingJobsRemoved };
+  });
+
+  const sendManualLinkError = (reply: FastifyReply, error: unknown) => {
+    if (error instanceof ManualLinkError) return reply.code(error.statusCode).send({ error: error.message, ...error.details });
+    throw error;
+  };
+
+  // Link an existing Jira issue with an existing Freshworks ticket (JFSHD-108).
+  fastify.post('/integrations/:id/links', async (req: FastifyRequest<{ Params: { id: string } }>, reply: FastifyReply) => {
+    const request = req.body as Parameters<ManualLinkService['link']>[1];
+    // The pairing artifacts are written to Jira and Freshworks inside this request, not through the queue, so the
+    // maintenance pause cannot hold them: refuse them instead. Without artifacts a link writes nothing remote.
+    if (request.pairingArtifacts !== false && maintenanceState(db).paused) {
+      if (!db.integrationExists(req.params.id)) return reply.code(404).send({ error: 'Integration not found' });
+      return reply.code(409).send({ error: 'Sync is paused for maintenance; resume it, or link without pairing artifacts (they are written to Jira and Freshworks at once)' });
+    }
+    try {
+      const result = await manualLinks.link(req.params.id, request, requestAuthMode.get(req));
+      return reply.code(201).send(result);
+    } catch (error) {
+      return sendManualLinkError(reply, error);
+    }
+  });
+
+  // Unlink a live pair; both provider records stay as they are.
+  fastify.post('/integrations/:id/links/:linkId/unlink', async (req: FastifyRequest<{ Params: { id: string; linkId: string } }>, reply: FastifyReply) => {
+    try {
+      const result = await manualLinks.unlink(req.params.id, req.params.linkId, req.body as Parameters<ManualLinkService['unlink']>[2], requestAuthMode.get(req));
+      return { success: true, ...result };
+    } catch (error) {
+      return sendManualLinkError(reply, error);
+    }
+  });
+
+  fastify.get('/integrations/:id/ignored-records', async (req: FastifyRequest<{ Params: { id: string } }>, reply: FastifyReply) => {
+    if (!db.integrationExists(req.params.id)) return reply.code(404).send({ error: 'Integration not found' });
+    return { records: db.listIgnoredRecords(req.params.id) };
+  });
+
+  fastify.delete('/integrations/:id/ignored-records/:recordId', async (req: FastifyRequest<{ Params: { id: string; recordId: string } }>, reply: FastifyReply) => {
+    if (!db.integrationExists(req.params.id)) return reply.code(404).send({ error: 'Integration not found' });
+    if (!db.deleteIgnoredRecord(req.params.id, req.params.recordId)) return reply.code(404).send({ error: 'Ignored record not found' });
+    return { success: true };
+  });
+}

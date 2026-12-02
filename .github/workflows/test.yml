@@ -1,0 +1,70 @@
+name: Test
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+      - run: npm ci
+      - run: npm run lint
+      - run: npm audit --omit=dev --audit-level=high
+      - run: npm test
+
+      - name: Publish platform test results to AIO Tests
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && !cancelled()
+        env:
+          AIO_TESTS_API_TOKEN: ${{ secrets.AIO_TESTS_API_TOKEN }}
+          AIO_API_URL: ${{ vars.AIO_API_URL }}
+          AIO_PROJECT_KEY: ${{ vars.AIO_PROJECT_KEY }}
+          AIO_FRESHDESK_CYCLE: ${{ vars.AIO_FRESHDESK_CYCLE }}
+          AIO_FRESHSERVICE_CYCLE: ${{ vars.AIO_FRESHSERVICE_CYCLE }}
+        run: |
+          if [ -z "$AIO_TESTS_API_TOKEN" ]; then
+            echo 'AIO token is not configured, skipping result upload.'
+            exit 0
+          fi
+          test -n "$AIO_API_URL" && test -n "$AIO_PROJECT_KEY" && test -n "$AIO_FRESHDESK_CYCLE" && test -n "$AIO_FRESHSERVICE_CYCLE"
+          status=0
+          node scripts/aio-report.mjs offline freshdesk "$AIO_FRESHDESK_CYCLE" || status=1
+          node scripts/aio-report.mjs offline freshservice "$AIO_FRESHSERVICE_CYCLE" || status=1
+          exit "$status"
+
+  docker:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: docker build -t sync-hub:ci .
+      - name: Start the container and wait for its health check
+        run: |
+          docker run -d --name sync-hub -e MANAGEMENT_API_TOKEN=ci-only-token-not-a-secret-0123456789 sync-hub:ci
+          for attempt in $(seq 1 30); do
+            status=$(docker inspect --format '{{.State.Health.Status}}' sync-hub)
+            [ "$status" = healthy ] && exit 0
+            [ "$status" = unhealthy ] && break
+            sleep 3
+          done
+          docker logs sync-hub
+          exit 1
+      - name: Check that the image serves the built browser assets
+        run: |
+          for asset in theme login; do
+            docker exec sync-hub wget -q -O /dev/null "http://127.0.0.1:3000/assets/$asset.js"
+          done
+          # The dashboard code is built into the image and served only with a session.
+          docker exec sync-hub test -s /app/public/assets/dashboard.js
+          docker exec sync-hub wget -S -O /dev/null http://127.0.0.1:3000/assets/dashboard.js 2>&1 | grep -q ' 401 '

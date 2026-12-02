@@ -1,0 +1,289 @@
+import test, { type TestContext } from 'node:test';
+import assert from 'node:assert/strict';
+import { AppDatabase } from '../db/database.js';
+import { previewRule } from '../services/sync/rulePreview.js';
+import { addFreshConnection, addJiraConnection, saveConnectedIntegration } from './helpers/connections.js';
+import type { IntegrationRule } from '../types/index.js';
+
+/** Read-only rule preview: mapping output, scope/filter skips, link diffs, and proof that nothing is written. */
+
+const rule = (over: Partial<IntegrationRule> = {}): IntegrationRule => ({
+  id: 'i', name: 'rule', enabled: true, jiraProjectKey: 'P', jiraIssueType: 'Task', direction: 'BIDIRECTIONAL', conflictResolution: 'LAST_WINS',
+  fieldMappings: [], statusMappings: [{ jiraStatus: 'Done', freshStatus: 4 }, { jiraStatus: 'In Progress', freshStatus: 3 }],
+  priorityMappings: [{ jiraPriority: 'High', freshPriority: 3 }, { jiraPriority: 'Low', freshPriority: 1 }],
+  userSync: { autoMapByEmail: false, userMappings: [] }, issueLinking: { syncRemoteLinks: false }, subtaskSync: { enabled: false },
+  syncComments: false, syncInternalNotes: false, syncAttachments: false, syncInlineImages: false, createdAt: '', updatedAt: '', ...over
+});
+
+const jiraIssue = (over: any = {}): any => ({ id: '1', key: 'P-1', fields: { project: { key: 'P' }, issuetype: { name: 'Task' }, summary: 'Printer broken',
+  description: null, assignee: null, status: { name: 'In Progress' }, priority: { name: 'High' }, ...over } });
+
+const freshTicket = (over: any = {}): any => ({ id: 5, subject: 'VPN down', description: '<p>cannot connect</p>', status: 3, priority: 3, responder_id: null,
+  type: 'Incident', ...over });
+
+/** A client whose reads come from `reads`; any other method is a write and throws. */
+function readOnlyClient(reads: Record<string, (...args: any[]) => any>): any {
+  return new Proxy({}, {
+    get: (_t, prop) => {
+      if (typeof prop === 'symbol' || prop === 'then') return undefined;
+      if (prop in reads) return reads[prop];
+      return () => { throw new Error(`Preview attempted a write: ${prop}`); };
+    }
+  });
+}
+
+const TABLES = ['sync_links', 'sync_logs', 'creation_intents', 'side_effect_intents', 'queue_jobs'];
+const counts = (db: AppDatabase) => Object.fromEntries(TABLES.map(table =>
+  [table, ((db as any).db.prepare(`SELECT COUNT(*) AS n FROM ${table}`).get() as { n: number }).n]));
+
+function fixture(t: TestContext, ruleOver: Partial<IntegrationRule> = {}, remote: { issue?: any; ticket?: any; jql?: boolean } = {}) {
+  const db = new AppDatabase(':memory:');
+  t.after(() => db.close());
+  const ids = saveConnectedIntegration(db, rule(ruleOver));
+  const integration = db.getIntegration('i')!;
+  const jiraClient = readOnlyClient({ getIssue: async () => remote.issue ?? jiraIssue(), matchesIssueJql: async () => remote.jql ?? true });
+  const freshClient = readOnlyClient({ getTicket: async () => remote.ticket ?? freshTicket() });
+  const clients = { jiraClient, freshClient, ...ids };
+  const link = (over: any = {}) => db.saveSyncLink({ id: 'l1', integrationId: 'i', jiraIssueId: '1', jiraIssueKey: 'P-1', freshTicketId: 5, ...over, ...ids } as any);
+  const run = async (input: { jiraKey?: string; freshTicketId?: number }) => {
+    const before = counts(db);
+    const result = await previewRule(db, clients, integration, input);
+    assert.deepEqual(counts(db), before, 'preview must not change any table');
+    return result;
+  };
+  return { db, run, link, ids };
+}
+
+const field = (result: { fields: any[] }, name: string) => result.fields.find(f => f.field === name);
+
+test('J->F create maps summary, status, priority and custom fields without writing', async t => {
+  const f = fixture(t, {
+    fieldMappings: [{ jiraField: 'customfield_1', freshField: 'custom_fields.cf_site', direction: 'JIRA_TO_FRESH' }],
+    freshDepartmentId: 9, freshCustomFieldForIssueKey: 'cf_jira_key'
+  }, { issue: jiraIssue({ customfield_1: 'Kyiv' }) });
+  const result = await f.run({ jiraKey: 'P-1' });
+  assert.equal(result.action, 'CREATE');
+  assert.equal(result.direction, 'JIRA_TO_FRESH');
+  assert.deepEqual(result.source, { system: 'jira', id: 'P-1', title: 'Printer broken' });
+  assert.deepEqual(result.errors, []);
+  assert.deepEqual(result.notPreviewed, ['comments', 'attachments', 'inline images', 'subtasks']);
+  assert.equal(field(result, 'subject').proposed, 'Printer broken');
+  assert.equal(field(result, 'status').proposed, 3);
+  assert.equal(field(result, 'priority').proposed, 3);
+  assert.equal(field(result, 'department_id').proposed, 9);
+  assert.equal(field(result, 'custom_fields.cf_site').proposed, 'Kyiv');
+  assert.equal(field(result, 'custom_fields.cf_jira_key').proposed, 'P-1');
+  assert.ok(result.fields.every(x => x.changes && x.current === undefined));
+});
+
+test('J->F linked shows a diff against the current ticket and marks equal fields as unchanged', async t => {
+  const f = fixture(t, {}, { issue: jiraIssue(), ticket: freshTicket({ id: 5, subject: 'Old subject', description: '', status: 3, priority: 1 }) });
+  f.link();
+  const result = await f.run({ jiraKey: 'P-1' });
+  assert.equal(result.action, 'UPDATE');
+  assert.deepEqual(result.target, { id: '5' });
+  assert.ok(result.reasons.some(r => r.includes('full sync')));
+  assert.equal(field(result, 'subject').changes, true);
+  assert.equal(field(result, 'subject').current, 'Old subject');
+  assert.equal(field(result, 'status').changes, false);
+  assert.equal(field(result, 'priority').changes, true);
+  assert.equal(field(result, 'priority').current, 1);
+});
+
+test('J->F linked: Jira holding only our "[Image: X]" text for a Freshworks image is no description change (JFSHD-100)', async t => {
+  const html = '<p>The app shows:</p><p><img src="https://test.freshservice.com/helpdesk/attachments/42" data-id="42" alt="error screen.png"></p>';
+  const lossyIssue = (text: string) => jiraIssue({ description: { type: 'doc', version: 1, content: [
+    { type: 'paragraph', content: [{ type: 'text', text: 'The app shows:' }] },
+    { type: 'paragraph', content: [{ type: 'text', text }] }
+  ] } });
+  const f = fixture(t, {}, { issue: lossyIssue('[Image: error screen.png]'), ticket: freshTicket({ description: html }) });
+  f.link();
+  const description = field(await f.run({ jiraKey: 'P-1' }), 'description');
+  assert.equal(description.current, html);
+  assert.equal(description.changes, false, `preview proposes ${description.proposed}`);
+
+  // A genuine Jira edit of the placeholder is still a change.
+  const edited = fixture(t, {}, { issue: lossyIssue('[Image: error screen.png] and more'), ticket: freshTicket({ description: html }) });
+  edited.link();
+  assert.equal(field(await edited.run({ jiraKey: 'P-1' }), 'description').changes, true);
+});
+
+test('J->F linked under FRESH_WINS notes that polling writes are blocked', async t => {
+  const f = fixture(t, { conflictResolution: 'FRESH_WINS' });
+  f.link();
+  const result = await f.run({ jiraKey: 'P-1' });
+  assert.equal(result.action, 'UPDATE');
+  assert.ok(result.reasons.some(r => r.includes('FRESH_WINS') && r.includes('manual sync')));
+});
+
+test('F->J create maps the ticket to a Jira issue without writing', async t => {
+  const f = fixture(t, { freshTicketType: 'Incident', jiraCustomFieldForTicketId: 'customfield_20' });
+  const result = await f.run({ freshTicketId: 5 });
+  assert.equal(result.action, 'CREATE');
+  assert.equal(result.direction, 'FRESH_TO_JIRA');
+  assert.deepEqual(result.source, { system: 'fresh', id: '5', title: 'VPN down' });
+  assert.deepEqual(result.errors, []);
+  assert.equal(field(result, 'summary').proposed, 'VPN down');
+  assert.equal(field(result, 'status').proposed, 'In Progress');
+  assert.equal(field(result, 'priority').proposed, 'High');
+  assert.equal(field(result, 'customfield_20').proposed, '5');
+});
+
+test('F->J linked diffs against the current Jira issue', async t => {
+  const f = fixture(t, {}, {
+    ticket: freshTicket({ subject: 'VPN down', description: '' }),
+    issue: jiraIssue({ summary: 'Different', status: { name: 'in progress' }, priority: { name: 'High' } })
+  });
+  f.link();
+  const result = await f.run({ freshTicketId: 5 });
+  assert.equal(result.action, 'UPDATE');
+  assert.deepEqual(result.target, { id: 'P-1' });
+  assert.equal(field(result, 'summary').changes, true);
+  assert.equal(field(result, 'status').changes, false);
+  assert.equal(field(result, 'priority').changes, false);
+});
+
+test('F->J linked under JIRA_WINS notes that polling writes are blocked', async t => {
+  const f = fixture(t, { conflictResolution: 'JIRA_WINS' });
+  f.link();
+  const result = await f.run({ freshTicketId: 5 });
+  assert.ok(result.reasons.some(r => r.includes('JIRA_WINS') && r.includes('manual sync')));
+});
+
+test('a record failing the trigger filter is skipped with no fields', async t => {
+  const f = fixture(t, { triggerFilters: { jiraFilters: { all: [{ field: 'summary', operator: 'CONTAINS', value: 'nomatch' }] } } as any });
+  const result = await f.run({ jiraKey: 'P-1' });
+  assert.equal(result.action, 'SKIP');
+  assert.deepEqual(result.fields, []);
+  assert.ok(result.reasons.some(r => r.includes('trigger filter')));
+});
+
+test('a grouped trigger filter skips the record and the reason describes the group', async t => {
+  const f = fixture(t, { triggerFilters: { jiraFilters: [{ match: 'ANY', conditions: [
+    { field: 'summary', operator: 'CONTAINS', value: 'nomatch' }, { field: 'description', operator: 'IS_NOT_EMPTY', value: '' }] }] } });
+  const result = await f.run({ jiraKey: 'P-1' });
+  assert.equal(result.action, 'SKIP');
+  assert.ok(result.reasons.some(r => r.includes('(summary CONTAINS "nomatch" OR description IS_NOT_EMPTY)')));
+});
+
+test('a Jira JQL mismatch skips the record', async t => {
+  const f = fixture(t, { filterJiraJql: 'labels = x' }, { jql: false });
+  const result = await f.run({ jiraKey: 'P-1' });
+  assert.equal(result.action, 'SKIP');
+  assert.ok(result.reasons.some(r => r.includes('JQL')));
+});
+
+test('out-of-scope records are skipped', async t => {
+  const jira = fixture(t, {}, { issue: jiraIssue({ issuetype: { name: 'Bug' } }) });
+  const a = await jira.run({ jiraKey: 'P-1' });
+  assert.equal(a.action, 'SKIP');
+  assert.ok(a.reasons.some(r => r.includes('Issue type')));
+  const fresh = fixture(t, { freshTicketType: 'Service Request' });
+  const b = await fresh.run({ freshTicketId: 5 });
+  assert.equal(b.action, 'SKIP');
+  assert.ok(b.reasons.some(r => r.includes('outside the rule scope')));
+});
+
+test('a disabled rule is still previewed with a note', async t => {
+  const f = fixture(t, { enabled: false });
+  const result = await f.run({ jiraKey: 'P-1' });
+  assert.equal(result.action, 'CREATE');
+  assert.ok(result.reasons.includes('Rule is disabled; automatic sync will not run'));
+  assert.ok(result.fields.length > 0);
+});
+
+test('an empty subject is reported in errors instead of thrown', async t => {
+  const f = fixture(t, {}, { issue: jiraIssue({ summary: '' }) });
+  const result = await f.run({ jiraKey: 'P-1' });
+  assert.equal(result.action, 'CREATE');
+  assert.ok(result.errors.some(e => e.includes('subject is required')));
+  const g = fixture(t, {}, { ticket: freshTicket({ subject: '' }) });
+  const other = await g.run({ freshTicketId: 5 });
+  assert.ok(other.errors.some(e => e.includes('summary is required')));
+});
+
+test('a record linked under another rule is skipped', async t => {
+  const f = fixture(t);
+  f.db.saveIntegration({ ...rule({ id: 'other', name: 'other' }), ...f.ids });
+  f.link({ integrationId: 'other' });
+  const jira = await f.run({ jiraKey: 'P-1' });
+  assert.equal(jira.action, 'SKIP');
+  assert.ok(jira.reasons.some(r => r.includes('another integration')));
+  const fresh = await f.run({ freshTicketId: 5 });
+  assert.equal(fresh.action, 'SKIP');
+  assert.ok(fresh.reasons.some(r => r.includes('another integration')));
+});
+
+test('a record unlinked with re-creation suppressed is skipped, also under a moved Jira key (JFSHD-108)', async t => {
+  const f = fixture(t);
+  f.link();
+  assert.equal(f.db.unlinkSyncLink('i', 'l1', 'P-1', 5, { suppressRediscovery: true, reason: 'test' }).status, 'removed');
+  for (const [input, pattern] of [
+    [{ jiraKey: 'P-1' }, /Jira issue P-1 was unlinked with re-creation suppressed/],
+    [{ freshTicketId: 5 }, /Freshworks ticket #5 was unlinked with re-creation suppressed/]
+  ] as const) {
+    const result = await f.run(input);
+    assert.equal(result.action, 'SKIP', JSON.stringify(input));
+    assert.match(result.reasons.join(' '), pattern);
+    assert.deepEqual(result.fields, []);
+  }
+});
+
+test('a Jira issue moved after a suppressed unlink is skipped by its issue id', async t => {
+  const f = fixture(t, {}, { issue: { ...jiraIssue(), key: 'P-9' } });
+  f.link();
+  f.db.unlinkSyncLink('i', 'l1', 'P-1', 5, { suppressRediscovery: true, reason: 'test' });
+  const result = await f.run({ jiraKey: 'P-9' });
+  assert.equal(result.action, 'SKIP');
+  assert.match(result.reasons.join(' '), /P-9 was unlinked with re-creation suppressed/);
+});
+
+test('a record linked through another connection to the same site is previewed as SKIP', async t => {
+  const f = fixture(t);
+  // Default configs: the same Jira site and Freshworks account as the rule's own connections.
+  f.db.saveIntegration({ ...rule({ id: 'old', name: 'old', enabled: false }), jiraConnectionId: addJiraConnection(f.db), freshConnectionId: addFreshConnection(f.db) });
+  f.db.saveSyncLink({ id: 'old-link', integrationId: 'old', jiraIssueId: '1', jiraIssueKey: 'P-1', freshTicketId: 5, lastSyncedAt: '' });
+  for (const input of [{ jiraKey: 'P-1' }, { freshTicketId: 5 }]) {
+    const result = await f.run(input);
+    assert.equal(result.action, 'SKIP');
+    assert.deepEqual(result.fields, []);
+    assert.ok(result.reasons.some(r => /Not creating a duplicate/.test(r)), JSON.stringify(result.reasons));
+  }
+});
+
+test('another rule\'s creation intent on the same connections does not turn a same-site SKIP into CREATE', async t => {
+  const f = fixture(t);
+  f.db.saveIntegration({ ...rule({ id: 'old', name: 'old', enabled: false }), jiraConnectionId: addJiraConnection(f.db), freshConnectionId: addFreshConnection(f.db) });
+  f.db.saveIntegration({ ...rule({ id: 'third', name: 'third', enabled: false }), jiraConnectionId: f.ids.jiraConnectionId, freshConnectionId: f.ids.freshConnectionId });
+  f.db.saveSyncLink({ id: 'old-link', integrationId: 'old', jiraIssueId: '1', jiraIssueKey: 'P-1', freshTicketId: 5, lastSyncedAt: '' });
+  f.db.beginCreationIntent('JIRA_TO_FRESH', 'P-1', 'third', f.ids.jiraConnectionId);
+  f.db.beginCreationIntent('FRESH_TO_JIRA', '5', 'third', f.ids.freshConnectionId);
+  for (const input of [{ jiraKey: 'P-1' }, { freshTicketId: 5 }]) {
+    const result = await f.run(input);
+    assert.equal(result.action, 'SKIP', JSON.stringify(input));
+    assert.deepEqual(result.fields, []);
+    assert.ok(result.reasons.some(r => /Not creating a duplicate/.test(r)), JSON.stringify(result.reasons));
+  }
+});
+
+test('a record a same-site connection created and never linked is previewed as SKIP, not CREATE', async t => {
+  const f = fixture(t);
+  const oldJira = addJiraConnection(f.db);
+  const oldFresh = addFreshConnection(f.db);
+  f.db.saveIntegration({ ...rule({ id: 'old', name: 'old', enabled: false }), jiraConnectionId: oldJira, freshConnectionId: oldFresh });
+  // P-1 was created from ticket #77 and ticket #5 from P-77, both through the old rule's sibling connections.
+  f.db.beginCreationIntent('FRESH_TO_JIRA', '77', 'old', oldFresh);
+  f.db.setCreationIntentResult('FRESH_TO_JIRA', '77', { id: '1', key: 'P-1' }, oldFresh);
+  f.db.beginCreationIntent('JIRA_TO_FRESH', 'P-77', 'old', oldJira);
+  f.db.setCreationIntentResult('JIRA_TO_FRESH', 'P-77', { id: 5 }, oldJira);
+  const cases: Array<[{ jiraKey?: string; freshTicketId?: number }, RegExp]> = [
+    [{ jiraKey: 'P-1' }, /Jira issue P-1 was created from Freshworks ticket #77/],
+    [{ freshTicketId: 5 }, /Freshworks ticket #5 was created from Jira issue P-77/]
+  ];
+  for (const [input, pattern] of cases) {
+    const result = await f.run(input);
+    assert.equal(result.action, 'SKIP', JSON.stringify(input));
+    assert.deepEqual(result.fields, []);
+    assert.ok(result.reasons.some(r => pattern.test(r)), JSON.stringify(result.reasons));
+  }
+});

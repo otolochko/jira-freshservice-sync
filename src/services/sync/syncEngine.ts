@@ -1,0 +1,332 @@
+import crypto from 'node:crypto';
+import { AppDatabase, connectionSiteKey } from '../../db/database.js';
+import { withLogRun } from '../../db/logRun.js';
+import { JiraClient } from '../jira/jiraClient.js';
+import { FreshClient } from '../freshservice/freshClient.js';
+import { AlertService } from '../notifications/alertService.js';
+import type { RateLimitPause } from '../queue/rateLimitPause.js';
+import { FreshSyncEvent, FreshTicket, IntegrationRule, JiraIssue, JiraSyncEvent, SyncLink, SyncLog } from '../../types/index.js';
+import { InlineImageService } from './inlineImageService.js';
+import { runSideEffects } from './sideEffectRecovery.js';
+import { mappingSignatures } from './linkSnapshots.js';
+import { syncFreshAttachmentsToJira as transferFreshAttachmentsToJira, syncJiraAttachmentsToFresh as transferJiraAttachmentsToFresh } from './attachmentSync.js';
+import { syncFreshConversationsToJira as deliverFreshConversationsToJira, syncJiraCommentsToFresh as deliverJiraCommentsToFresh } from './commentSync.js';
+import { syncJiraDescriptionImagesToFresh as embedJiraDescriptionImagesInFresh } from './descriptionImageSync.js';
+import { handleFreshEvent as processFreshEvent } from './freshToJira.js';
+import { handleJiraEvent as processJiraEvent } from './jiraToFresh.js';
+import type { IntegrationClients, JiraResourceSyncOptions, SyncHandlerContext } from './handlerContext.js';
+import { syncFreshTasksToJira as mirrorFreshTasksToJira, syncJiraSubtasksToFresh as mirrorJiraSubtasksToFresh } from './subtaskSync.js';
+
+export class SyncEngine {
+  private db: AppDatabase;
+  private alertService: AlertService;
+  private activeLocks: Set<string> = new Set();
+  private inlineImageService: InlineImageService = new InlineImageService();
+  // One client per connection, reused while its settings are unchanged so the Jira editmeta cache outlives one event.
+  private jiraClients = new Map<string, { fingerprint: string; client: JiraClient }>();
+  private freshClients = new Map<string, { fingerprint: string; client: FreshClient }>();
+
+  /** @param rateLimits Per-site rate limits; when given, provider clients are paced and attribute their errors. */
+  constructor(db: AppDatabase, alertService?: AlertService, private readonly rateLimits?: RateLimitPause) {
+    this.db = db;
+    this.alertService = alertService || new AlertService(db);
+  }
+
+  /**
+   * The clients of the integration's Jira and Freshworks connections, with the connection ids that scope link
+   * identity. Null when the integration is missing or has no (valid) connection of either type.
+   */
+  getClients(integrationId: string): IntegrationClients | null {
+    const integration = integrationId ? this.db.getIntegration(integrationId) : null;
+    if (!integration?.jiraConnectionId || !integration.freshConnectionId) return null;
+    const { jiraConnectionId, freshConnectionId } = integration;
+    const jiraConfig = this.db.getJiraConnectionConfig(jiraConnectionId);
+    const freshConfig = this.db.getFreshConnectionConfig(freshConnectionId);
+    if (!jiraConfig || !freshConfig) return null;
+    // Every call, so a connection moved to another site shares the pause of its new site from now on.
+    this.rateLimits?.register(jiraConnectionId, `jira\n${connectionSiteKey('jira', jiraConfig)}`);
+    this.rateLimits?.register(freshConnectionId, `fresh\n${connectionSiteKey('fresh', freshConfig)}`);
+    const rateLimit = (connectionId: string) => this.rateLimits ? { connectionId, rateLimits: this.rateLimits } : undefined;
+
+    const jiraFingerprint = JSON.stringify(jiraConfig);
+    let jira = this.jiraClients.get(jiraConnectionId);
+    if (jira?.fingerprint !== jiraFingerprint) {
+      jira = { fingerprint: jiraFingerprint, client: new JiraClient(jiraConfig, rateLimit(jiraConnectionId)) };
+      this.jiraClients.set(jiraConnectionId, jira);
+    }
+    const freshFingerprint = JSON.stringify(freshConfig);
+    let fresh = this.freshClients.get(freshConnectionId);
+    if (fresh?.fingerprint !== freshFingerprint) {
+      fresh = { fingerprint: freshFingerprint, client: new FreshClient(freshConfig, rateLimit(freshConnectionId)) };
+      this.freshClients.set(freshConnectionId, fresh);
+    }
+    return { jiraClient: jira.client, freshClient: fresh.client, jiraConnectionId, freshConnectionId };
+  }
+
+  private acquireLock(key: string): boolean {
+    if (this.activeLocks.has(key)) return false;
+    this.activeLocks.add(key);
+    return true;
+  }
+
+  private releaseLock(key: string): void {
+    this.activeLocks.delete(key);
+  }
+
+  /** The engine capabilities the event handlers use. Calls go through `this`, so instance overrides (tests) still apply. */
+  private handlerContext(): SyncHandlerContext {
+    return {
+      db: this.db,
+      alertService: this.alertService,
+      inlineImageService: this.inlineImageService,
+      getClients: integrationId => this.getClients(integrationId),
+      acquireLock: key => this.acquireLock(key),
+      releaseLock: key => this.releaseLock(key),
+      syncJiraResources: (...args) => this.syncJiraResources(...args),
+      syncFreshResources: (...args) => this.syncFreshResources(...args)
+    };
+  }
+
+  /** Serialize link maintenance with normal synchronization in this process. */
+  async withLinkLock<T>(linkId: string, work: () => Promise<T>): Promise<{ acquired: boolean; value?: T }> {
+    const key = `link:${linkId}`;
+    if (!this.acquireLock(key)) return { acquired: false };
+    try { return { acquired: true, value: await work() }; }
+    finally { this.releaseLock(key); }
+  }
+
+  /**
+   * Holds every lock key or none (for example `jira:CONN:KEY`, `fresh:CONN:ID` and `link:ID` while a pair is
+   * linked manually), so the work cannot overlap a handler of either record. Released in all cases.
+   */
+  async withRecordLocks<T>(keys: string[], work: () => Promise<T>): Promise<{ acquired: boolean; value?: T }> {
+    const held: string[] = [];
+    try {
+      for (const key of new Set(keys)) {
+        if (!this.acquireLock(key)) return { acquired: false };
+        held.push(key);
+      }
+      return { acquired: true, value: await work() };
+    } finally {
+      for (const key of held) this.releaseLock(key);
+    }
+  }
+
+  /** Capture legacy link mapping baselines before changing a rule. */
+  public initializeMappingSignatures(integrationId: string): void {
+    const integration = this.db.getIntegration(integrationId);
+    if (!integration) return;
+    for (const link of this.db.getSyncLinksByIntegration(integrationId)) {
+      if (link.metadata?.jiraMappingSignatures && link.metadata?.freshMappingSignatures) continue;
+      link.metadata = { ...link.metadata,
+        jiraMappingSignatures: link.metadata?.jiraMappingSignatures ?? mappingSignatures(integration, 'JIRA_TO_FRESH'),
+        freshMappingSignatures: link.metadata?.freshMappingSignatures ?? mappingSignatures(integration, 'FRESH_TO_JIRA') };
+      this.db.saveSyncLink(link);
+    }
+  }
+
+  // =========================================================================
+  // JIRA -> FRESHSERVICE
+  // =========================================================================
+
+  async handleJiraEvent(event: JiraSyncEvent): Promise<boolean> {
+    return withLogRun({ runId: event.runId, direction: 'JIRA_TO_FRESH' }, () => processJiraEvent(this.handlerContext(), event));
+  }
+
+  // =========================================================================
+  // SUBTASKS: JIRA SUBTASK ⟷ FRESH TICKET TASK
+  // =========================================================================
+
+  private async syncJiraSubtasksToFresh(
+    parentIssue: JiraIssue,
+    freshTicketId: number,
+    syncLinkId: string,
+    freshClient: FreshClient,
+    integration: IntegrationRule,
+    jiraClient: JiraClient
+  ): Promise<void> {
+    return mirrorJiraSubtasksToFresh(this.db, parentIssue, freshTicketId, syncLinkId, freshClient, integration, jiraClient);
+  }
+
+  // =========================================================================
+  // FRESHSERVICE -> JIRA
+  // =========================================================================
+
+  async handleFreshEvent(event: FreshSyncEvent): Promise<boolean> {
+    return withLogRun({ runId: event.runId, direction: 'FRESH_TO_JIRA' }, () => processFreshEvent(this.handlerContext(), event));
+  }
+
+  private async syncFreshTasksToJira(
+    freshTicketId: number,
+    jiraParentKey: string,
+    syncLinkId: string,
+    integration: IntegrationRule,
+    jiraClient: JiraClient,
+    freshClient: FreshClient,
+    triggerSource: SyncLog['triggerSource'] = 'POLLING'
+  ): Promise<void> {
+    return mirrorFreshTasksToJira(this.db, freshTicketId, jiraParentKey, syncLinkId, integration, jiraClient, freshClient, triggerSource);
+  }
+
+  // =========================================================================
+  // COMMENTS & ATTACHMENTS SYNCHRONIZATION
+  // =========================================================================
+
+  private async syncJiraResources(issue: JiraIssue, jiraKey: string, freshId: number, linkId: string, jira: JiraClient, fresh: FreshClient, integration: IntegrationRule, triggerSource: SyncLog['triggerSource'] = 'POLLING', options?: JiraResourceSyncOptions): Promise<void> {
+    await runSideEffects([
+      ...(integration.syncComments || integration.syncInternalNotes ? [() => this.syncJiraCommentsToFresh(jiraKey, freshId, linkId, jira, fresh, integration, triggerSource)] : []),
+      ...(integration.syncAttachments ? [() => this.syncJiraAttachmentsToFresh(jiraKey, freshId, linkId, jira, fresh, integration, triggerSource)] : []),
+      // Sequential after the attachment transfer (runSideEffects awaits each operation), so recorded attachment ids are used.
+      ...(options?.allowDescriptionImageSync !== false && integration.syncInlineImages !== false
+        ? [() => embedJiraDescriptionImagesInFresh(this.db, issue, jiraKey, freshId, linkId, jira, fresh, integration, triggerSource, options?.isCreate ?? false)]
+        : []),
+      ...(integration.subtaskSync?.enabled && integration.subtaskSync.direction !== 'FRESH_TO_JIRA'
+        ? [() => this.syncJiraSubtasksToFresh(issue, freshId, linkId, fresh, integration, jira)]
+        : [])
+    ]);
+  }
+
+  private async syncFreshResources(ticket: FreshTicket, jiraKey: string, linkId: string, jira: JiraClient, fresh: FreshClient, integration: IntegrationRule, triggerSource: SyncLog['triggerSource'] = 'POLLING'): Promise<void> {
+    let conversations: ReturnType<FreshClient['getConversations']> | undefined;
+    const listConversations = () => conversations ??= fresh.getConversations(ticket.id);
+    await runSideEffects([
+      ...(integration.syncComments || integration.syncInternalNotes ? [
+        () => this.syncFreshConversationsToJira(ticket.id, jiraKey, linkId, jira, fresh, integration, triggerSource, listConversations)
+      ] : []),
+      ...(integration.syncAttachments ? [
+        () => this.syncFreshAttachmentsToJira(ticket, jiraKey, linkId, jira, fresh, integration, triggerSource, listConversations)
+      ] : []),
+      ...(integration.subtaskSync?.enabled && integration.subtaskSync.direction !== 'JIRA_TO_FRESH'
+        ? [() => this.syncFreshTasksToJira(ticket.id, jiraKey, linkId, integration, jira, fresh, triggerSource)]
+        : [])
+    ]);
+  }
+
+  private async syncJiraCommentsToFresh(
+    jiraKey: string,
+    freshTicketId: number,
+    syncLinkId: string,
+    jiraClient: JiraClient,
+    freshClient: FreshClient,
+    integration: IntegrationRule,
+    triggerSource: SyncLog['triggerSource'] = 'POLLING'
+  ): Promise<void> {
+    return deliverJiraCommentsToFresh(this.db, jiraKey, freshTicketId, syncLinkId, jiraClient, freshClient, integration, triggerSource);
+  }
+
+  private async syncFreshConversationsToJira(
+    freshTicketId: number,
+    jiraKey: string,
+    syncLinkId: string,
+    jiraClient: JiraClient,
+    freshClient: FreshClient,
+    integration: IntegrationRule,
+    triggerSource: SyncLog['triggerSource'] = 'POLLING',
+    listConversations?: () => ReturnType<FreshClient['getConversations']>
+  ): Promise<void> {
+    return deliverFreshConversationsToJira(this.db, this.inlineImageService, freshTicketId, jiraKey, syncLinkId, jiraClient, freshClient, integration, triggerSource, listConversations);
+  }
+
+  public async syncFreshAttachmentsToJira(
+    freshTicket: FreshTicket,
+    jiraKey: string,
+    syncLinkId: string,
+    jiraClient: JiraClient,
+    freshClient: FreshClient,
+    integration: IntegrationRule,
+    triggerSource: SyncLog['triggerSource'] = 'POLLING',
+    listConversations?: () => ReturnType<FreshClient['getConversations']>
+  ): Promise<void> {
+    return transferFreshAttachmentsToJira(this.db, freshTicket, jiraKey, syncLinkId, jiraClient, freshClient, integration, triggerSource, listConversations);
+  }
+
+  private async syncJiraAttachmentsToFresh(
+    jiraKey: string,
+    freshTicketId: number,
+    syncLinkId: string,
+    jiraClient: JiraClient,
+    freshClient: FreshClient,
+    integration: IntegrationRule,
+    triggerSource: SyncLog['triggerSource'] = 'POLLING'
+  ): Promise<void> {
+    return transferJiraAttachmentsToFresh(this.db, jiraKey, freshTicketId, syncLinkId, jiraClient, freshClient, integration, triggerSource);
+  }
+
+  /**
+   * Queue an explicit resync: one background-priority RESYNC_LINK job per linked record, processed by the QueueWorker
+   * with its retry, backoff and rate-limit pause. Returns immediately; links with a missing-remote flag are included.
+   */
+  public enqueueResync(integrationId: string): { total: number; queued: number; alreadyQueued: number } {
+    const integration = this.db.getIntegration(integrationId);
+    if (!integration) throw new Error(`Integration ${integrationId} not found`);
+    if (!this.getClients(integrationId)) throw new Error('Jira and Freshworks connections are required for resync');
+
+    const links = this.db.getSyncLinksByIntegration(integrationId);
+    const { queued, alreadyQueued } = this.db.enqueueResyncLinks(integrationId, links);
+    this.db.addLog({
+      id: crypto.randomUUID(),
+      integrationId: integration.id,
+      triggerSource: 'RESYNC_CHECKS',
+      action: 'RECONCILE',
+      status: 'SUCCESS',
+      message: `Resync queued for ${queued} linked records (${alreadyQueued} already queued)`
+    });
+    return { total: links.length, queued, alreadyQueued };
+  }
+
+  /** True only when both records of the link can be read with the link's own rule: the check before a "record missing" mark is cleared. */
+  public async linkRecordsReadable(link: SyncLink): Promise<boolean> {
+    const clients = this.getClients(link.integrationId);
+    if (!clients) return false;
+    const [issue, ticket] = await Promise.allSettled([
+      clients.jiraClient.getIssue(link.jiraIssueKey),
+      clients.freshClient.getTicket(link.freshTicketId)
+    ]);
+    return issue.status === 'fulfilled' && Boolean(issue.value?.key) &&
+      ticket.status === 'fulfilled' && Number(ticket.value?.id) === link.freshTicketId && ticket.value?.deleted !== true;
+  }
+
+  /**
+   * Reconcile one linked record (a RESYNC_LINK job). Provider errors propagate so the queue worker classifies them.
+   * Returns false when the link is gone, a record is missing or no direction can be chosen. A given `direction`
+   * (the initial sync of a manual link) replaces the policy's choice; false when the rule does not sync that way.
+   */
+  public async resyncLink(integrationId: string, linkId: string, runId?: string, direction?: 'JIRA_TO_FRESH' | 'FRESH_TO_JIRA'): Promise<boolean> {
+    const integration = this.db.getIntegration(integrationId);
+    if (!integration) throw { status: 404, message: `Integration ${integrationId} not found` };
+    const link = this.db.getSyncLinkById(integrationId, linkId);
+    if (!link) return false;
+
+    const clients = this.getClients(integrationId);
+    if (!clients) throw new Error('Jira and Freshworks connections are required for resync');
+    const { jiraClient, freshClient } = clients;
+
+    const [issue, ticket] = await Promise.all([
+      jiraClient.getIssue(link.jiraIssueKey),
+      freshClient.getTicket(link.freshTicketId)
+    ]);
+    if (!issue || !ticket) return false;
+
+    const jiraUpdated = Date.parse(issue.fields?.updated || '');
+    const freshUpdated = Date.parse(ticket.updated_at || '');
+    const jiraEvent = { triggerSource: 'MANUAL' as const, integrationId: integration.id, runId, issue, forceFieldSync: true };
+    const freshEvent = { triggerSource: 'MANUAL' as const, integrationId: integration.id, runId, ticket, forceFieldSync: true };
+
+    if (direction) {
+      if (integration.direction !== 'BIDIRECTIONAL' && integration.direction !== direction) return false;
+      return direction === 'JIRA_TO_FRESH' ? this.handleJiraEvent(jiraEvent) : this.handleFreshEvent(freshEvent);
+    }
+    if (integration.direction === 'JIRA_TO_FRESH' || (integration.direction !== 'FRESH_TO_JIRA' && integration.conflictResolution === 'JIRA_WINS')) {
+      return this.handleJiraEvent(jiraEvent);
+    }
+    if (integration.direction === 'FRESH_TO_JIRA' || integration.conflictResolution === 'FRESH_WINS') {
+      return this.handleFreshEvent(freshEvent);
+    }
+    // LAST_WINS
+    if (Number.isFinite(jiraUpdated) && Number.isFinite(freshUpdated)) {
+      // Explicit resync uses Jira as the deterministic tie-breaker.
+      return jiraUpdated >= freshUpdated ? this.handleJiraEvent(jiraEvent) : this.handleFreshEvent(freshEvent);
+    }
+    return false;
+  }
+}

@@ -1,0 +1,58 @@
+{
+  "name": "jira-freshservice-sync",
+  "version": "1.0.0",
+  "type": "module",
+  "description": "Self-hosted scheduled two-way sync between Jira and Freshservice / Freshdesk",
+  "main": "dist/server.js",
+  "scripts": {
+    "build": "npm run build:css && npm run build:web && tsc -p tsconfig.json",
+    "build:web": "tsc --noEmit -p src/web/tsconfig.json && node scripts/build-web.mjs",
+    "dev:web": "node scripts/build-web.mjs --watch",
+    "start": "node dist/server.js",
+    "dev": "tsx watch src/server.ts",
+    "lint": "eslint .",
+    "test": "npm run build && node --test dist/tests/*.test.js && node --test scripts/*.test.mjs",
+    "test:freshdesk": "node --import tsx --test src/tests/jiraFreshdesk.test.ts",
+    "test:freshservice": "node --import tsx --test src/tests/jiraFreshservice.test.ts",
+    "test:aio": "node scripts/aio-report.mjs",
+    "test:live": "npm run build && node scripts/test-live.mjs",
+    "test:live:sandbox": "npm run build && node scripts/test-live.mjs --sandbox",
+    "build:css": "tailwindcss -c tailwind.config.cjs -i public/tailwind.input.css -o public/tailwind.css --minify",
+    "dev:css": "tailwindcss -c tailwind.config.cjs -i public/tailwind.input.css -o public/tailwind.css --watch",
+    "test:coverage": "npm run build && node --test --experimental-test-coverage --test-coverage-exclude='dist/tests/**' dist/tests/*.test.js"
+  },
+  "keywords": [
+    "jira",
+    "freshservice",
+    "freshdesk",
+    "sync",
+    "integration",
+    "self-hosted",
+    "polling"
+  ],
+  "author": "",
+  "license": "MIT",
+  "dependencies": {
+    "@fastify/static": "^10.1.12",
+    "axios": "^1.21.1",
+    "better-sqlite3": "^13.2.0",
+    "dotenv": "^18.0.10",
+    "fastify": "^5.12.8",
+    "form-data": "^4.0.2",
+    "htmlparser2": "^12.0.0",
+    "pino": "^10.4.0",
+    "pino-pretty": "^13.0.0",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@eslint/js": "^10.0.1",
+    "@types/better-sqlite3": "^9.6.0",
+    "@types/node": "^22.13.9",
+    "esbuild": "^0.28.2",
+    "eslint": "^10.15.0",
+    "tailwindcss": "^3.4.19",
+    "tsx": "^4.19.3",
+    "typescript": "^5.7.3",
+    "typescript-eslint": "^8.73.0"
+  }
+}

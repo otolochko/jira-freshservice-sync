@@ -1,0 +1,89 @@
+# System Architecture
+
+The Jira ⟷ Freshworks Sync Hub runs scheduled, bidirectional synchronization between Jira and Freshservice/Freshdesk. It is a single Node.js process with an embedded SQLite database, a polling scheduler, a durable execution queue, a management API, and an Alpine.js dashboard.
+
+## Data flow
+
+```mermaid
+flowchart LR
+    Scheduler[PollingService] -->|Search changed records| Jira[Jira REST API v3]
+    Scheduler -->|updated_since listing| Fresh[Freshworks REST API v2]
+    Scheduler -->|IDs and explicit integration| Queue[(SQLite queue_jobs)]
+    Scheduler --> State[(SQLite polling_state)]
+    Manual[Management API manual sync] --> Queue
+    Queue --> Worker[QueueWorker]
+    Worker --> Engine[SyncEngine]
+    Engine --> Jira
+    Engine --> Fresh
+    Engine --> Links[(Links, snapshots, deduplication)]
+    Engine --> Logs[(Audit logs)]
+    Worker --> Alerts[AlertService]
+    Migration[MigrationEngine] --> Engine
+```
+
+Automatic sync makes outbound API calls. There are no inbound webhook receiver routes or webhook token requirements. Notification webhooks remain outbound alert destinations.
+
+## Connections
+
+Jira sites and Freshworks accounts are named **connections** stored in the `connections` table (credentials encrypted when `SETTINGS_ENCRYPTION_KEY` is set). Each integration rule references one Jira and one Freshworks connection; an integration without both is skipped by polling and sync. Every handler, poller and migration run derives its clients and bot identities from the integration's connections, and a record is identified by connection plus key, so two Jira sites (or Freshservice and Freshdesk) can sync side by side without link, lock or creation-intent collisions. Linking stays 1:1 per site: a record linked or being created through one connection counts as linked for every other connection to the same site. See [Sync Engine](sync-engine.md#connection-scoped-identity).
+
+## Runtime modules
+
+| Module | Responsibility |
+|---|---|
+| [`server.ts`](../src/server.ts) | Authenticated Fastify API, static dashboard, service startup and shutdown |
+| [`src/web`](../src/web) | Dashboard browser code: typed TypeScript bundled by esbuild into `public/assets` (`dashboard.js` served only with a session; `theme.js` and `login.js` public). `app.ts` composes the Alpine object from parts in `src/web/parts` |
+| [`pollingService.ts`](../src/services/polling/pollingService.ts) | Non-overlapping discovery passes, per-direction checkpoints, pagination, linked-record sweeps, cooldowns |
+| [`queueWorker.ts`](../src/services/queue/queueWorker.ts) | `POLL_SYNC`, `MANUAL_SYNC` and `RESYNC_LINK` dispatch, classified retries, schedule postponement, shutdown drain |
+| [`syncEngine.ts`](../src/services/sync/syncEngine.ts) | `SyncEngine` facade: provider clients cached per connection (`getClients(integrationId)`), in-memory locks, resource dispatch, manual resync |
+| [`jiraToFresh.ts`](../src/services/sync/jiraToFresh.ts), [`freshToJira.ts`](../src/services/sync/freshToJira.ts) | Event handlers: integration selection, scope, conflict policies, create and update of the paired record |
+| [`fieldMappers.ts`](../src/services/sync/fieldMappers.ts), [`statusPriorityMapping.ts`](../src/services/sync/statusPriorityMapping.ts), [`userMapping.ts`](../src/services/sync/userMapping.ts), [`triggerFilters.ts`](../src/services/sync/triggerFilters.ts) | Field transformations, status/priority/user resolution, trigger filters |
+| [`commentSync.ts`](../src/services/sync/commentSync.ts), [`attachmentSync.ts`](../src/services/sync/attachmentSync.ts), [`subtaskSync.ts`](../src/services/sync/subtaskSync.ts) | Comments, files and tasks delivered after the record itself |
+| [`database.ts`](../src/db/database.ts) | Synchronous SQLite WAL storage and schema evolution |
+| [`backup.ts`](../src/db/backup.ts) | Scheduled online SQLite backups (`db.backup()`), rotation, and encryption-gated downloads |
+| [`api.ts`](../src/routes/api.ts) | Connections, settings, backups, observability, integration rules, metadata, polling status, migration, logs, manual operations |
+| [`healthReport.ts`](../src/services/health/healthReport.ts), [`metrics.ts`](../src/services/health/metrics.ts) | Detailed operational health evaluation (`GET /api/health/details`) and Prometheus text metrics (`GET /api/metrics`) |
+| [`inbox.ts`](../src/services/health/inbox.ts) | Read-only Inbox: failed and blocked work grouped by kind, each failed job counted once (`GET /api/inbox`; the counts also ride in `GET /api/health/details`) |
+| [`linkRow.ts`](../src/services/sync/linkRow.ts) | The whitelisted link row shared by `GET /api/links` and the Inbox, and record URLs from connections that may be unreadable |
+| [`jiraClient.ts`](../src/services/jira/jiraClient.ts) | Jira REST v3, Cloud/legacy search pagination, editable fields, transitions, comments and attachments |
+| [`freshClient.ts`](../src/services/freshservice/freshClient.ts) | Platform-specific Freshworks endpoints, incremental discovery, tickets, notes, attachments and tasks |
+| [`migrationEngine.ts`](../src/services/migration/migrationEngine.ts) | Explicit historical backfill with progress, cancellation and diagnostics |
+| [`externalConfigImporter.ts`](../src/services/migration/externalConfigImporter.ts) | External JSON configuration → native integration rules |
+| [`alertService.ts`](../src/services/notifications/alertService.ts) | Slack, Teams, Discord and generic outbound failure notifications with two-minute deduplication |
+
+## Polling and persistence
+
+`PollingService` checks enabled integrations at their configured interval, default 120 seconds. It uses the existing UTC operating schedule. Each `(integrationId, direction)` has its own durable `polling_state` row, so one failing provider/direction does not advance the other's lower bound.
+
+On first activation a checkpoint is seeded at the current time, with a five-minute discovery overlap. Older unlinked records require Bulk Migration. Existing checkpoints catch up after pauses and restarts. Every completed discovery page is durably queued before the checkpoint can advance to the scan's starting time. A failed/incomplete scan retains its lower bound. Waiting entity jobs coalesce; processing jobs can receive a follow-up to avoid swallowing an update.
+
+Existing linked records are queued on the first successful scan and afterwards in two groups with their own interval (`linkedSweep`): active pairs every fifteen minutes by default, closed pairs (Freshworks Resolved/Closed and Jira Done) every 24 hours; `resyncChecks` sweeps the active group every cycle. Automatic sweeps keep normal conflict/schedule policies. They do not use the manual resync override. See [Scheduled Synchronization](polling.md) for implementation details, limits and status fields.
+
+SQLite stores thirteen tables: `settings`, `connections`, `integrations`, `sync_links`, `creation_intents`, `side_effect_intents`, `synced_tasks`, `synced_comments`, `synced_attachments`, `sync_logs`, `queue_jobs`, `migration_tasks`, and `polling_state`. Foreign keys cascade linked metadata and checkpoints when an integration is deleted. The database uses WAL and synchronous `better-sqlite3` calls.
+
+## Queue and error handling
+
+The worker processes one job at a time, polling every two seconds when idle and immediately continuing through ready backlog. `POLL_SYNC` jobs contain source IDs and the selected rule/direction. The worker fetches full current source state through SyncEngine; `MANUAL_SYNC` jobs use the explicit manual trigger.
+
+HTTP 400, 404, 405, 413 and 422 delivery errors fail immediately. Gateway outages (502/503/504 and transient 500), network errors and authentication errors (401/403) share a budget of twelve attempts, with exponential backoff and jitter capped at 300 seconds; the classifier's cooldown is only a floor. An authentication rejection is therefore no longer fatal on its first attempt and raises one alert at that first rejection. Other transient failures stop at the job's own `maxAttempts` (five for polling, three for manual sync). HTTP 429 honors numeric/HTTP-date `Retry-After` (or Jira's ISO `X-RateLimit-Reset`, capped at 15 minutes) by pausing only the site it came from: the jobs of integrations using that connection (or another connection to the same site) are parked until then without consuming an attempt, while jobs of other connections keep running. Provider clients also pace their requests from the rate-limit headers before a 429 occurs (see [Project Pitfalls §20](project-pitfalls.md)). Fatal/exhausted delivery jobs become `FAILED` and invoke AlertService; failed jobs can be requeued with `POST /api/queue/retry-all` or `POST /api/queue/:id/retry`. Schedule deferrals restore the claimed attempt and postpone until the next allowed UTC window.
+
+Discovery errors have their own durable cooldown and audit entry; they never advance the checkpoint. A completed discovery does not mean all queued writes succeeded. Remote writes can be ambiguous if a provider accepts a write but its response is lost; exactly-once mutation is not guaranteed.
+
+## Loop prevention and conflicts
+
+- SHA-256 checksums and per-source field snapshots suppress unchanged field writes and drive changed-field payloads.
+- Linked records share an in-process `link:ID` lock across both directions; new records use connection-scoped source keys (`jira:<jiraConnectionId>:KEY` / `fresh:<freshConnectionId>:ID`), so the same key on two connections never contends. Contention throws for queue retry.
+- Bot-authored comments/notes and synchronization pairing signatures (e.g. `[###jira-sync-hub:...]` or legacy sync tokens) are skipped.
+- Stored source/destination IDs deduplicate copied comments and attachments. File names/sizes alone are not attachment identity.
+
+`LAST_WINS` compares source and current target update timestamps. A newer target suppresses field writes only when its mapped fields (summary, description, status, priority, assignee, mapped custom fields) also differ from the stored snapshot, because the entity timestamp also moves on comments, attachments and the engine's own writes. Invalid/missing timestamps or a stale source snapshot also suppress field writes; eligible auxiliary synchronization continues. `JIRA_WINS` suppresses linked Freshworks → Jira field writes; `FRESH_WINS` suppresses linked Jira → Freshworks field writes. This is entity-level conflict selection, not a field-level merge.
+
+Manual sync fetches current source state and bypasses operating hours and master/freshness selection. Disabled rules, direction, and trigger filters still apply (trigger filters except for the run that completes a recovered creation, see [Project Pitfalls §5](project-pitfalls.md#5-creation-snapshots-and-recovery)). Explicit manual resync queues one background-priority `RESYNC_LINK` job per existing link and returns immediately; each job chooses a source using the conflict policy.
+
+## Lifecycle and deployment
+
+Run **one server process per database file**. Startup recovers interrupted `PROCESSING` queue jobs to `PENDING` and marks interrupted `RUNNING` historical migrations failed; polling checkpoints remain available for catch-up. SIGINT/SIGTERM stops and drains polling before draining queue/migration work and closing SQLite. An `unhandledRejection` or `uncaughtException` is logged, raises a permanent "Sync server crashed" alert (best effort, it can be cut by the forced exit) and triggers the same shutdown, with a forced exit after 10 s.
+
+Fastify mounts management routes under `/api`. `GET /api/health`, `POST /api/login`, and `POST /api/logout` are exempt from prior auth; other management routes accept either the `HttpOnly` `sync_hub_session` cookie (with same-origin `Origin` checks on mutations) or `Authorization: Bearer <MANAGEMENT_API_TOKEN>`. The optional insecure development mode requires loopback binding. `@fastify/static` serves static assets and session-gated HTML routes (`/`, `/login`), and neither multipart uploads nor CORS are registered. Docker uses `node:22-alpine` and runs as the unprivileged `node` user.
+
+The Jira client remains REST v3 with a legacy search fallback, not a general Data Center REST v2 adapter. Freshservice task endpoints are used for subtask synchronization. See [Configuration](configuration.md), [Database](database.md), [Sync Engine](sync-engine.md), and [Deployment](deployment.md).

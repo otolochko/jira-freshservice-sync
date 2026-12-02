@@ -1,0 +1,166 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import vm from 'node:vm';
+import { loadSyncApp, loadWebModule } from './helpers/dashboardHarness.js';
+
+// The members of the syncApp() object the dashboard markup binds to, by kind. Moving the code into modules must
+// keep this set exactly: a getter turned into a plain value stops updating, and a lost setter breaks x-model.
+// Sorted, so the order in which the parts are put together does not matter.
+const VALUES = [
+  'activeSweepPresets', 'appliedTemplateId', 'autoMapSkipped', 'backupForm', 'backupState', 'canLogout',
+  'chartCards', 'chartDays', 'chartRange', 'chartRanges', 'chartsError', 'chartsLoading', 'closedSweepPresets',
+  'confirmDialog', 'connectionBusyId', 'connectionFieldErrors', 'connectionFieldKeys', 'connectionForm', 'connectionFormError',
+  'connectionModalOpen', 'connectionNotices', 'connectionSaving', 'connectionSections', 'connections',
+  'connectionsError', 'connectionsLoaded', 'dryRunResult', 'engineOnline', 'expandedLinkId', 'expandedPairs',
+  'expandedRuns', 'failedJobs', 'failedJobsBusy', 'fieldSettingsModalOpen', 'filterScopes', 'filterSides',
+  'freshDepartments', 'freshFields', 'freshGroups', 'freshTicketTypes', 'globalJiraIssueTypes', 'globalJiraStatuses',
+  'health', 'healthTick', 'importModalOpen', 'importParseError', 'importParsedPreview', 'importRawJson',
+  'importingRules', 'inbox', 'inboxError', 'inboxLoading', 'inboxResolve', 'inboxSeq', 'integrationSummary', 'integrations', 'invalidIntegrations', 'isAutoMapping', 'isCreatingBackup', 'isDryRunning', 'isLoadingIssueTypes',
+  'isLoadingPriorities', 'isLoadingProjects', 'isLoadingSchema', 'isLoadingStatuses', 'isManualSyncing',
+  'isMigrating', 'isSavingBackup', 'isSavingRetention', 'isSavingWizard', 'jiraFields', 'jiraIssueTypes',
+  'jiraPriorities', 'jiraProjects', 'jiraStatuses', 'linkForm', 'linkFormOpen', 'linkLastPush', 'linkPushSeq',
+  'linkPushes', 'linksAttention', 'linksError', 'linksIntegrationId', 'linksLoading', 'linksOffset', 'linksPageSize', 'linksQuery',
+  'linksRows', 'linksSearched', 'linksSeq', 'linksTimer', 'linksTotal', 'logFilter', 'logRuns', 'logSearch',
+  'logView', 'loggingOut', 'logsExhausted', 'maintenanceBusy', 'manualSyncIntegrationId', 'manualSyncKey', 'migrationDetailsModalOpen',
+  'migrationDiagnosticSearch', 'migrationDiagnosticTab', 'migrationErrorSearch', 'migrationForm', 'migrationTasks',
+  'navItems', 'notificationDeleting', 'notificationEditingId', 'notificationEditorOpen', 'notificationForm',
+  'notificationLoadError', 'notificationLoading', 'notificationRecords', 'notificationSaving', 'notificationTesting',
+  'notifications', 'notificationsUnreadable', 'pollNowBusy', 'pollingIntervalPresets', 'pollingStates', 'previewInput', 'previewIntegration', 'previewLoading',
+  'previewModalOpen', 'previewResult', 'previewSource', 'queueChart', 'queueCounts', 'queueError', 'queueHours',
+  'queueHoursError', 'queueHoursLoading', 'queueInFlight', 'queueJobs', 'queueLoading', 'queueOffset', 'queuePageSize', 'queueSeq', 'queueStatus', 'queueStatuses',
+  'queueTimer', 'queueTotal', 'retentionForm', 'ruleTemplates', 'ruleTemplatesRequested',
+  'savedNotificationSettings', 'selectedFieldIndex', 'selectedFieldMapping', 'selectedMigrationTask',
+  'sidebarCollapsed', 'stats', 'tab', 'theme', 'unlinkSuppress', 'wizardBaseline', 'wizardDuplicate', 'wizardForm', 'wizardLoadedFreshConnectionId',
+  'wizardLoadedJiraConnectionId', 'wizardOpen', 'wizardTab', 'wizardTemplateSnapshot',
+];
+const METHODS = [
+  'addFieldMappingRow', 'addFilterNode', 'addFreshResolveFieldRow', 'addNotification', 'addPresetFilter',
+  'addPriorityMappingRow', 'addStatusMappingRow', 'addValueMappingRow', 'answerConfirm', 'applyBackupState', 'applyRuleTemplate',
+  'askConfirm', 'autoMapWizard', 'cancelMigration', 'cancelNotification', 'clearFieldMappings', 'clearLinksRule', 'clearMigrationHistory',
+  'closeLinkForm', 'connectionById', 'connectionLabel', 'connectionName', 'connectionsOf', 'copy',
+  'copyFilterNodes', 'copyToClipboard', 'countFilterConditions', 'createBackup', 'deleteConnection',
+  'deleteIntegration', 'deleteMigrationTask', 'deleteNotification', 'directionLabel', 'discardNotifications', 'dismissFailedJobs',
+  'downloadBackup', 'editNotification', 'exportIntegrations', 'fetchBackupSettings', 'fetchConnections',
+  'fetchDailyStats', 'fetchFailedJobs', 'fetchGlobalJiraIssueTypes', 'fetchGlobalJiraStatuses', 'fetchHealth',
+  'fetchInbox', 'fetchIntegrations', 'fetchJiraPriorities', 'fetchJiraProjects', 'fetchLinks', 'fetchLogs', 'fetchMigrationTasks',
+  'fetchNotificationSettings', 'fetchPollingStatus', 'fetchQueue', 'fetchQueueHours', 'fetchRetentionSettings', 'fetchSession',
+  'fetchStats', 'filterFieldLabel', 'filterFieldOptions', 'filterFieldUnknown', 'filterListAt', 'filterRows',
+  'filterScopeList', 'filteredFreshFields', 'filteredJiraFields', 'filteredJiraIssueTypes', 'filteredJiraProjects',
+  'filteredMigrationDiagnostics', 'formatBackupSize', 'formatDate', 'formatPollingInterval', 'formatSweepInterval',
+  'getAvailableJiraPriorities', 'getAvailableJiraStatuses', 'getFreshFieldLabel', 'getIntegrationName',
+  'getJiraFieldLabel', 'getJiraIssueTypeLabel', 'getJiraProjectLabel', 'handleImportFileUpload', 'healthAgo',
+  'healthAreaLabel', 'healthAreaTab', 'importExternalConfig', 'init', 'isFilterGroup', 'isWizardDirty', 'itemEntries', 'itemMeta',
+  'leaveInboxPage', 'leaveLinksPage', 'leaveQueuePage', 'linkFormDirections', 'linkPendingText', 'linkPushDelay', 'linkPushFinished', 'linkPushOptions',
+  'linkPushOutcome', 'linkStateClass', 'linkStateLabel', 'linkSubtaskButton', 'linkSubtaskText', 'linkToneClass',
+  'linksPage', 'loadJiraProjectDetails', 'loadMigrationTaskIntoForm', 'loadOlderLogs', 'loadRuleTemplates',
+  'loadSchemaMetadata', 'loadWizardJiraMetadata', 'logStatusClass', 'logout', 'mergeAutoMap', 'newFilterCondition',
+  'newFilterGroup', 'normalizeTriggerFilters', 'notificationChannelIcon', 'notificationChannelLabel', 'notify',
+  'onLinkFormRuleChange', 'onLinksSearch', 'onWizardDialogClosed', 'onWizardFreshConnectionChange', 'onWizardJiraConnectionChange',
+  'openConnectionModal', 'openFieldSettings', 'openHealthArea', 'openImportModal', 'openInboxConnection', 'openInboxPage',
+  'openInboxRule', 'openInboxTab', 'openLinkForm', 'openLinksForRule', 'openLinksPage',
+  'openMigrationDetails', 'openPreview', 'openQueuePage', 'openWizardDuplicate', 'openWizardEdit', 'openWizardNew', 'parseImportJson',
+  'pollIntegrationNow', 'pollNowBlocked', 'previewFull', 'previewValue', 'pushLink', 'pushedLinkState', 'queueDate', 'queueJobAction', 'queuePage', 'refreshAll',
+  'removeFieldMappingRow', 'removeFilterNode', 'removeFreshResolveFieldRow', 'removeNotification',
+  'removePriorityMappingRow', 'removeStatusMappingRow', 'removeValueMappingRow', 'requestCloseWizard', 'resetWizardMetadata',
+  'resolveInboxIntent', 'resyncIntegration', 'retireLink', 'retryFailedJobs', 'rulePolling', 'runMeta', 'runMigrationDryRun', 'runPreview', 'saveBackupSettings',
+  'saveConnection', 'saveFieldSettings', 'saveNotificationSettings', 'saveRetentionSettings',
+  'saveWizardIntegration', 'selectJiraIssueType', 'selectJiraProject', 'setChartRange', 'setCreationDefault',
+  'setInboxResolveTarget', 'setLinksAttention', 'setLogView', 'setMaintenancePaused', 'setQueueStatus', 'setUnlinkSuppress', 'startMigration', 'statusLabel',
+  'submitLinkForm', 'sweepIntervalOptions', 'templateSectionsSnapshot', 'testConnectionById', 'testNotification',
+  'toggleIntegration', 'toggleLink', 'togglePair', 'toggleRun', 'toggleTheme', 'trackLinkJob',
+  'triggerFiltersPayload', 'triggerManualSync', 'unlinkLink', 'validateTriggerFilters', 'withCurrentIdOption', 'wizardPayload',
+  'wizardSnapshot',
+];
+const GETTERS = [
+  'activeSweepOptions', 'closedSweepOptions', 'filteredRuns', 'freshConnections', 'groupedRuns',
+  'hasRequiredConnections', 'healthDotClass', 'healthLabel', 'healthMetrics', 'healthState', 'inboxCount', 'jiraConnections',
+  'linkFormRules', 'linksRangeLabel', 'maintenancePaused', 'maintenanceSince', 'manualSyncIntegrations', 'notificationBusy', 'notificationSettingsDirty',
+  'notificationWebhookHint', 'notificationWebhookPlaceholder', 'pollingIntervalOptions', 'queueRangeLabel',
+  'runSuccess', 'wizardFreshDepartmentOptions', 'wizardFreshGroupOptions', 'wizardFreshName', 'wizardFreshPlatform',
+  'wizardFreshTicketTypeOptions', 'wizardFreshTicketTypeUnavailable',
+];
+const ACCESSORS = ['activeSweepChoice'];
+
+function dashboard() {
+  const context = vm.createContext({
+    localStorage: { getItem: () => null, setItem: () => {} },
+    document: { documentElement: { classList: { contains: () => false } } },
+    window: { addEventListener: () => {} },
+    console,
+    setInterval: () => {},
+  });
+  return { app: loadSyncApp(context), context };
+}
+
+function kinds(app: object) {
+  const found: Record<'value' | 'method' | 'getter' | 'accessor', string[]> = { value: [], method: [], getter: [], accessor: [] };
+  for (const [key, descriptor] of Object.entries(Object.getOwnPropertyDescriptors(app))) {
+    const kind = descriptor.get && descriptor.set ? 'accessor'
+      : descriptor.get ? 'getter'
+        : typeof descriptor.value === 'function' ? 'method' : 'value';
+    found[kind].push(key);
+  }
+  for (const list of Object.values(found)) list.sort();
+  return found;
+}
+
+test('syncApp() has exactly the expected state, methods, getters and accessors', () => {
+  const { app } = dashboard();
+  const found = kinds(app);
+  assert.deepEqual(found.value, VALUES);
+  assert.deepEqual(found.method, METHODS);
+  assert.deepEqual(found.getter, GETTERS);
+  assert.deepEqual(found.accessor, ACCESSORS);
+  assert.equal(Reflect.ownKeys(app).length, VALUES.length + METHODS.length + GETTERS.length + ACCESSORS.length, 'no symbol or hidden keys');
+  for (const key of Object.keys(app)) assert.ok(Object.getOwnPropertyDescriptor(app, key)!.enumerable, `${key} is enumerable`);
+});
+
+test('getters recompute from the current state', () => {
+  const { app } = dashboard();
+  app.chartsLoading = false;
+  app.chartDays = [];
+  assert.equal(app.runSuccess.figure, '—');
+  app.chartDays = [{ runs: 4, failedRuns: 1 }];
+  assert.equal(app.runSuccess.figure, '75%');
+
+  const run = (runId: string, jiraKey: string) => ({ runId, status: 'SUCCESS', integrationId: 'r', jiraKey, freshId: 0, message: runId, entries: [] });
+  app.logRuns = [run('a', 'FS-1')];
+  assert.equal(app.groupedRuns.length, 1);
+  app.logRuns = [run('a', 'FS-1'), run('b', 'FS-2')];
+  assert.equal(app.groupedRuns.length, 2);
+  app.logSearch = 'fs-2';
+  assert.equal(app.groupedRuns.length, 1);
+});
+
+test('the activeSweepChoice setter writes the wizard form', () => {
+  const { app } = dashboard();
+  app.wizardForm = { resyncChecks: false, linkedSweep: { activeIntervalMinutes: 15 } };
+  assert.equal(app.activeSweepChoice, 15);
+  app.activeSweepChoice = 60;
+  assert.equal(app.wizardForm.linkedSweep.activeIntervalMinutes, 60);
+  assert.equal(app.wizardForm.resyncChecks, false);
+  app.activeSweepChoice = 0;
+  assert.equal(app.wizardForm.resyncChecks, true);
+  assert.equal(app.activeSweepChoice, 0);
+});
+
+test('two syncApp() objects share no mutable state', () => {
+  const { context, app: first } = dashboard();
+  const second = vm.runInContext('syncApp()', context);
+  const shared = VALUES.filter(key => first[key] !== null && typeof first[key] === 'object' && first[key] === second[key]);
+  assert.deepEqual(shared, []);
+});
+
+test('compose() keeps getters and setters live and refuses a member defined twice', () => {
+  const { compose } = loadWebModule('src/web/compose.ts');
+  const counter = compose(
+    { count: 1, get double() { return this.count * 2; } },
+    { set half(value: number) { this.count = value * 2; }, increment() { this.count++; } },
+  );
+  counter.increment();
+  assert.equal(counter.double, 4);
+  counter.half = 3;
+  assert.equal(counter.double, 12);
+  assert.deepEqual(Object.keys(counter), ['count', 'double', 'half', 'increment']);
+  assert.throws(() => compose({ a: 1 }, { get a() { return 2; } }), /Duplicate dashboard member: a/);
+});

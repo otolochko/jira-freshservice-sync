@@ -1,0 +1,347 @@
+# Tools & Scripts Reference
+
+This document provides a reference for the command-line scripts, verification suites, container commands, and front-end interface of the **Jira ⟷ Freshworks Sync Hub**.
+
+---
+
+## Table of Contents
+- [1. NPM Scripts](#1-npm-scripts)
+  - [npm run build](#npm-run-build)
+  - [npm start](#npm-start)
+  - [npm run dev](#npm-run-dev)
+  - [npm run lint](#npm-run-lint)
+  - [npm test](#npm-test)
+  - [npm run test:coverage](#npm-run-testcoverage)
+  - [npm run test:live](#npm-run-testlive)
+- [2. Verification Test Suites](#2-verification-test-suites)
+  - [externalImportVerification.test.ts](#externalimportverificationtestts)
+  - [advancedFeaturesVerification.test.ts](#advancedfeaturesverificationtestts)
+  - [resilienceVerification.test.ts](#resilienceverificationtestts)
+  - [Running the Verification Suites](#running-the-verification-suites)
+- [3. Docker Commands](#3-docker-commands)
+  - [Image Build & Standalone Run](#image-build--standalone-run)
+  - [Docker Compose Lifecycle](#docker-compose-lifecycle)
+  - [Container Shell & Debugging](#container-shell--debugging)
+- [4. Dashboard UI Overview](#4-dashboard-ui-overview)
+  - [Architecture & Tech Stack](#architecture--tech-stack)
+  - [Design System](#design-system-atlassian-palette-dark--light-themes)
+  - [Bento Grid KPI Cards](#bento-grid-kpi-cards)
+  - [6-stage Integration Configuration Wizard](#6-stage-integration-configuration-wizard)
+  - [Operational Views](#operational-views)
+
+---
+
+## 1. NPM Scripts
+
+The `package.json` scripts automate the build, development, execution, and testing workflows:
+
+```json
+{
+  "scripts": {
+    "build": "npm run build:css && npm run build:web && tsc -p tsconfig.json",
+    "build:web": "tsc --noEmit -p src/web/tsconfig.json && node scripts/build-web.mjs",
+    "dev:web": "node scripts/build-web.mjs --watch",
+    "start": "node dist/server.js",
+    "dev": "tsx watch src/server.ts",
+    "lint": "eslint .",
+    "test": "npm run build && node --test dist/tests/*.test.js && node --test scripts/*.test.mjs",
+    "test:live": "npm run build && node scripts/test-live.mjs",
+    "test:live:sandbox": "npm run build && node scripts/test-live.mjs --sandbox",
+    "build:css": "tailwindcss -c tailwind.config.cjs -i public/tailwind.input.css -o public/tailwind.css --minify",
+    "dev:css": "tailwindcss -c tailwind.config.cjs -i public/tailwind.input.css -o public/tailwind.css --watch",
+    "test:coverage": "npm run build && node --test --experimental-test-coverage --test-coverage-exclude='dist/tests/**' dist/tests/*.test.js"
+  }
+}
+```
+
+### `npm run build`
+- **Command**: `npm run build:css && npm run build:web && tsc -p tsconfig.json`
+- **Description**: Builds the dashboard stylesheet and browser code, then invokes the TypeScript compiler using the project's `tsconfig.json`.
+- **Details**:
+  - `build:css` compiles Tailwind (config: `tailwind.config.cjs`, input: `public/tailwind.input.css`) into the minified `public/tailwind.css` that `public/index.html` loads. The generated file is git-ignored.
+  - `build:web` type-checks the browser code in `src/web/` (`src/web/tsconfig.json`) and bundles each entry with esbuild into `public/assets/<name>.js` (see below).
+  - Compiles TypeScript files from `src/` into modern ECMAScript modules in `dist/`.
+  - Targets `ES2022` with `NodeNext` module resolution and generates source maps (`.js.map`); declaration file emission is disabled (`declaration: false`).
+  - Strict type checking (`"strict": true`) ensures type safety across Jira, Freshworks, Fastify, and SQLite boundaries.
+
+### `npm run build:css` / `npm run dev:css`
+- **Description**: `build:css` produces `public/tailwind.css` once; `dev:css` rebuilds it on every change to `public/index.html`.
+- **Details**: Run `npm run dev:css` alongside `npm run dev` when editing the dashboard UI, otherwise new Tailwind classes will not appear. Tailwind also scans `src/web/**/*.ts`, so class names used in browser code must be complete literals.
+
+### `npm run build:web` / `npm run dev:web`
+- **Description**: `build:web` runs `tsc --noEmit -p src/web/tsconfig.json`, then `scripts/build-web.mjs`, which bundles every entry of `src/web` with esbuild into one classic script (IIFE, no minification, no source maps) in `public/assets/`. `dev:web` rebuilds on every change (esbuild does not type-check; run `build:web` or `npm run build` for that).
+- **Details**: `src/web` is excluded from `tsconfig.json` and `tsconfig.build.json` (browser code has DOM types and no Node types). `public/assets/` is generated and git- and docker-ignored. The dashboard tests run the shipped files and fail with `run "npm run build:web"` when they are missing or older than the sources.
+
+### `npm start`
+- **Command**: `node dist/server.js`
+- **Description**: Starts the production Fastify sync server from compiled JavaScript artifacts.
+- **Details**:
+  - Requires `npm run build` to have been executed beforehand.
+  - Automatically loads `.env` settings via `dotenv`.
+  - Initialises the SQLite database connection, boots `QueueWorker` and `PollingService`, mounts management API routes, and binds the HTTP server to `HOST` and `PORT`.
+  - Uses structured Pino JSON logging for production log management.
+
+### `npm run dev`
+- **Command**: `tsx watch src/server.ts`
+- **Description**: Starts the local development environment with instant compilation and live hot-reloading.
+- **Details**:
+  - Utilizes [`tsx`](https://github.com/privatenumber/tsx) (powered by esbuild) to execute TypeScript directly without a manual compilation step.
+  - The `watch` flag monitors the filesystem for changes in `src/` and restarts the Fastify server upon file modifications.
+  - Formats terminal logs with colored, human-readable output using `pino-pretty`.
+
+### `npm run lint`
+- **Command**: `eslint .`
+- **Description**: Runs ESLint (`eslint.config.mjs`) with correctness rules only, no formatting; also run in CI before the tests.
+
+### `npm test`
+- **Command**: `npm run build && node --test dist/tests/*.test.js && node --test scripts/*.test.mjs`
+- **Description**: Executes the test suite using Node.js's native test runner (`node:test`).
+- **Details**:
+  - Builds CSS and TypeScript, runs compiled regressions and the three verification suites in `dist/tests/*.test.js`, then the live-test helper unit tests in `scripts/*.test.mjs` (including connection selection in `live-connections.test.mjs`).
+  - Uses native assertion utilities (`node:assert`) with zero heavy test runner overhead (such as Jest or Mocha).
+  - The connection regressions (`connections.test.ts`, shared fixtures in `src/tests/helpers/connections.ts`) and the v1 → v2 schema upgrade cases in `schemaMigration.test.ts` are part of this run; see [Testing](testing.md#regression-suites-srctests).
+
+### `npm run test:coverage`
+- **Command**: `npm run build && node --test --experimental-test-coverage --test-coverage-exclude='dist/tests/**' dist/tests/*.test.js`
+- **Description**: Builds CSS and TypeScript, then runs the compiled `dist/tests/*.test.js` suites with Node's built-in test coverage report (excluding test files themselves).
+
+### `npm run test:live`
+- **Command**: `npm run build && node scripts/test-live.mjs` (`test:live:sandbox` adds `--sandbox`)
+- **Description**: Opt-in end-to-end check against real Jira/Freshworks instances through the running server (see [Live Testing](live-testing.md)).
+- **Connections**: The script reads credentials from the `connections` table of the selected database. It uses the oldest Jira and the oldest Freshworks connection unless you pick one by id or name with `--jira-connection` / `--fresh-connection` or `LIVE_JIRA_CONNECTION` / `LIVE_FRESH_CONNECTION`; the connection names are printed (never secrets). They must be the connections of the selected integration, otherwise the run stops before creating anything. It fails with a clear message when no connection of a type exists.
+
+---
+
+## 2. Verification Test Suites
+
+The codebase contains node:test suites under `src/tests/` (run by `npm test`) that validate complex configuration migrations, image transformation pipelines, trigger filters, and database persistence.
+
+### `externalImportVerification.test.ts`
+- **Path**: `src/tests/externalImportVerification.test.ts`
+- **Purpose**: Validates the migration engine's ability to ingest, parse, and normalize integration definitions exported from external synchronization engines.
+- **Coverage**:
+  1. **Rules Metadata**: Validates extraction of multiple sync rules (Incidents, Service Requests), Jira project keys (`DEMO`), Jira issue types (`[System] Incident`), Freshworks ticket types, and bidirectional synchronization directions.
+  2. **Status Transition Matrix**: Confirms mapping of multiple Jira statuses to Freshworks numerical status codes (`Open` ➔ `2`, `Resolved` ➔ `4`, `Pending Third-Party` ➔ `6`) and verifies the `isCreationDefault` flag for ticket provisioning.
+  3. **Priority Matrix**: Verifies bidirectional translation of priority levels (Jira `Low`, `Medium`, `High`, `Highest` ⟷ Freshworks `1`, `2`, `3`, `4`).
+  4. **User & Assignee Mapping**: Validates Atlassian Account ID to Freshworks User ID mappings alongside fallback user assignments.
+  5. **Dynamic Field & Value Mappings**: Asserts field-to-field mapping rules (e.g. Category `customfield_10191` ⟷ `category`, Support Group `customfield_10180` ⟷ `group_id`), directionality (`FRESH_TO_JIRA`), lifecycle flags (`syncOnCreate`, `syncOnUpdate`), and categorical value transformation tables.
+
+---
+
+### `advancedFeaturesVerification.test.ts`
+- **Path**: `src/tests/advancedFeaturesVerification.test.ts`
+- **Purpose**: Comprehensive test suite covering inline image transformations, Atlassian Document Format (ADF) parsing, trigger filters, and SQLite schema round-trip storage.
+- **Coverage**:
+  1. **InlineImageService & ADF Helpers**:
+     - **Pairing Comments**: Validates generation and regex detection of machine-readable pairing tokens (`[###jira-sync-hub:...]` and backward-compatible legacy pairing tokens).
+     - **Inline Image Processing**: Extracts Freshworks inline attachment URLs (`<img src="...">`), downloads binary payloads, uploads them to Jira attachments via the Jira client, and replaces inline tags with `[Image: filename]` HTML placeholders and derives plain-text comment bodies from that HTML.
+     - **ADF Rendering**: Validates translation of Atlassian Document Format `mediaSingle` and `media` nodes into HTML (`<em>[Image: label]</em>` text placeholder, no `<img>`) and plain text (`[Image: label]`).
+  2. **Trigger Filter Conditions**:
+     - Tests rule qualification criteria on Jira issues (e.g., label array matching `freshservice-integration`).
+     - Tests Freshworks ticket qualification with status mapping cross-referencing (e.g., status code `6` matching `Pending Third-Party`) and custom field values (e.g., vendor matching).
+     - Validates evaluation operators: `CONTAINS`, `EQUALS`, `NOT_EQUALS`, and `STARTS_WITH`. The newer operators (`NOT_CONTAINS`, `IN`, `IS_EMPTY`, `IS_NOT_EMPTY`) and `ALL`/`ANY` groups are covered by `src/tests/triggerFilterGroups.test.ts`; the wizard's inline filter editor by `src/tests/dashboardTriggerFilters.test.ts`.
+  3. **External Config Trigger Filter Parsing**:
+     - Tests extraction of external `itemsFilters` into typed `jiraFilters` and `freshFilters` rule definitions.
+  4. **Database Round-Trip Persistence**:
+     - Persists an integration rule containing complex JSON `trigger_filters` and `pairing_comment_enabled` flags into an SQLite database (`:memory:` and disk) and validates exact object deserialization.
+
+---
+
+### `resilienceVerification.test.ts`
+- **Path**: `src/tests/resilienceVerification.test.ts`
+- **Purpose**: Verifies retry/error classification, rate-limit cooldowns, HTML error extraction, and Jira edit-screen metadata filtering.
+
+### Running the Verification Suites
+
+All three verification suites run as part of `npm test`. To run one on its own, use `npx tsx --test`, or `node --test` on the compiled file after `npm run build`:
+
+```bash
+# Run external integration parser verification
+npx tsx --test src/tests/externalImportVerification.test.ts
+
+# Run advanced features, ADF, and trigger filter verification
+npx tsx --test src/tests/advancedFeaturesVerification.test.ts
+
+# Run retry/error classification and Jira editmeta verification
+npx tsx --test src/tests/resilienceVerification.test.ts
+
+# After a build, e.g.:
+node --test dist/tests/resilienceVerification.test.js
+```
+
+A successful run reports every test as passing (`# fail 0`) in the node:test summary.
+
+---
+
+## 3. Docker Commands
+
+### Image Build & Standalone Run
+
+```bash
+# Build the production Docker image with tag
+docker build -t jira-freshservice-sync:latest .
+
+# Set both tokens in .env and prepare ./data ownership for UID 1000 first.
+# Keep DB_PATH=/app/data/sync.db inside the container.
+# Run container with persistent SQLite volume and environment file
+docker run -d \
+  --name jira-sync \
+  -p 3000:3000 \
+  -v $(pwd)/data:/app/data \
+  --env-file .env \
+  -e DB_PATH=/app/data/sync.db \
+  --stop-timeout 300 \
+  --restart unless-stopped \
+  jira-freshservice-sync:latest
+```
+
+---
+
+### Docker Compose Lifecycle
+
+The recommended deployment method uses Docker Compose:
+
+```bash
+# Build and launch service in background
+docker compose up -d --build
+
+# Check status of running container
+docker compose ps
+
+# Stream logs in real time
+docker compose logs -f jira-freshservice-sync
+
+# Recreate the service after editing .env
+docker compose up -d --force-recreate jira-freshservice-sync
+
+# Shut down service (preserves SQLite data in ./data)
+docker compose down
+```
+
+---
+
+### Container Shell & Debugging
+
+```bash
+# Open an interactive shell inside the runner container
+docker compose exec jira-freshservice-sync sh
+
+# Inspect database file inside container
+docker compose exec jira-freshservice-sync ls -lh /app/data
+
+# Verify Fastify health check / port availability from within container
+docker compose exec jira-freshservice-sync wget -qO- http://127.0.0.1:3000/api/health
+```
+
+---
+
+## 4. Dashboard UI Overview
+
+The web dashboard is an integrated Single Page Application (SPA): the Alpine.js markup is `public/index.html`, the code is in `src/web/` (bundled by `npm run build:web` into `public/assets/dashboard.js`, served only with a session). It provides enterprise administration, real-time sync metrics, rule configuration, and log auditing.
+
+```
+┌──────────────┬─────────────────────────────────────────────────────────┐
+│ Jira ⟷ Fresh │                                                          │
+│ Dashboard    │  ┌───────────┐ ┌───────────┐ ┌───────────┐ ┌──────────┐  │
+│ Inbox     3  │  │ Total     │ │ Subtasks  │ │ Queue     │ │ Success  │  │
+│ Integrations │  │ Synced    │ │ Sync      │ │ Health    │ │ Rate     │  │
+│ Connections  │  └───────────┘ └───────────┘ └───────────┘ └──────────┘  │
+│ Bulk migr.   │  Activity  [7 days] [14 days] [30 days]                  │
+│ Alerts       │  [Synced items] [Runs] [Direction]                       │
+│ Settings     │  Recent Synchronization Activity (last 5 runs)           │
+│ Audit logs   │                                                          │
+│ ● All systems│                                                          │
+│ [☀|☾]     «  │                                                          │
+│              │                                                          │
+└──────────────┴─────────────────────────────────────────────────────────┘
+```
+
+From `md` (768 px) upwards navigation is a left sidebar (240 px) with the brand, the ten tabs (Dashboard, Inbox, Synced issues, Queue, Integrations, Connections, Bulk migration, Alerts, Settings, Audit logs), an engine status line (dot and label), a Light/Dark segmented theme switch and a collapse toggle; new integrations are created from the Integrations tab. The three activity charts sit in one row from `lg` (1024 px) and stack below it. Collapsed, the sidebar is an icon-only rail (64 px) whose state is stored in `localStorage` (`syncHub.sidebarCollapsed`). Below `md` a slim top header and the bottom-style tab bar are used instead.
+
+### Architecture & Tech Stack
+
+| Technology | Purpose | Implementation |
+| :--- | :--- | :--- |
+| **Alpine.js 3.x** | Reactive State Management | Declarative reactivity (`x-data`, `x-model`, `x-show`, `x-transition`) with zero build step |
+| **Tailwind CSS** | Styling & Design System | Utility-first styling compiled at build time (Tailwind v3 CLI) with dark mode and custom color tokens |
+| **Lucide** | Iconography | Outline icon font (`icon-*` classes) for action controls, statuses, and navigation; Font Awesome Brands only for the Jira, Slack, Teams and Discord marks |
+| **Geist / Geist Mono** | Typography | Interface and monospace typefaces (`font-sans`, `font-mono`) |
+| **Fastify Static** | Asset Delivery | Served directly by Fastify (`@fastify/static`) with SPA client-side fallback |
+
+---
+
+### Design System (Vercel Geist style, dark & light themes)
+
+The dashboard follows the style of Vercel's Geist design system (see [Dashboard design](ui-design.md)) and ships two themes:
+- **Theme switch**: the sun/moon button in the sidebar (or the top header on small screens) toggles dark and light. The choice is stored in `localStorage` (`theme`); on first visit the OS `prefers-color-scheme` is used. A small blocking script in `<head>` (`src/web/theme.ts`, served as `/assets/theme.js`) applies the theme before first paint.
+- **Tokens**: theme color variables (RGB channels) are declared in `tailwind.config.cjs` and swapped by the `dark` / `light` class on `<html>`; chart CSS variables (`--viz-*`) are declared in `public/index.html`. Existing Tailwind utilities (`slate-*`, `blue-*`, `emerald-*`, …) therefore adapt automatically; `canvas`, `card`, `fg` and `scrim` are semantic tokens.
+- **Dark**: canvas `#000000`, cards `#0A0A0A`, borders white at 13%, text `#EDEDED`, secondary text `#A1A1A1`, links `#52A8FF`.
+- **Light**: canvas `#FAFAFA`, cards `#FFFFFF`, borders black at 9%, text `#171717`, secondary text `#666666`, links `#0068D6`.
+- **Primary buttons**: monochrome (`bg-fg text-canvas`); blue is used for links and focus only.
+- **Confirmations**: deleting a rule, connection, notification, migration task or failed jobs, clearing migration history or field mappings, applying a template over edits, a push, unlink, retire pair and a connection site change all ask in one dashboard dialog that lists the impact (what is deleted or dropped, what stays, counts); Esc, the backdrop and Cancel send nothing.
+- **Status colors**: green `#45A557`, red `#E5484D`, amber `#FFB224`, with darker text shades in the light theme to keep contrast; run/log statuses are a coloured dot with a sentence-case label.
+- **Typography and icons**: Geist for UI text, Geist Mono for ticket keys, timestamps and JSON payloads; Lucide outline icons, Font Awesome Brands only for brand marks.
+- **Accessibility**: visible focus ring (`--focus` token), keyboard navigation, `prefers-reduced-motion` respected.
+- **Adding a color**: edit the palettes in `tailwind.config.cjs`, then run `npm run build:css`.
+
+---
+
+### Bento Grid KPI Cards
+
+The dashboard top section features Bento-style metric cards that display live operational telemetry:
+1. **Total Synced Issues**: Displays the total count of active pairings stored in `sync_links` with loop protection indicators. Clicking it opens the Synced issues tab.
+2. **Subtask Sync**: Tracks the number of Jira Subtasks mapped to Freshservice Child Tasks.
+3. **Queue Processing**: Displays pending and in-flight queue jobs, with real-time indicators for dead-letter counts. Clicking it opens the Queue tab.
+4. **Sync Success Rate**: Dynamic percentage calculation based on all `SUCCESS` versus `FAILED` audit entries counted by `/api/stats`.
+
+---
+
+### 6-stage Integration Configuration Wizard
+
+The modal wizard (`openWizardNew()`) allows administrators to create and fine-tune synchronization rules through six sequential stages:
+
+```
+[ 1. General & Direction ] ──> [ 2. Features & Subtasks ] ──> [ 3. Trigger Filters ] ──> [ 4. Status Matrix ] ──> [ 5. Priority Matrix ] ──> [ 6. Field Mappings ]
+```
+
+1. **Stage 1: General & Direction**:
+   - The **Jira connection** and **Freshworks connection** the rule syncs with (both required for an enabled rule; created on the Connections tab). Project, issue type, status, priority, user and field pickers load from the selected connections and reload when they change.
+   - Rule name, Jira project key, Jira issue type, and Freshworks ticket type / department / group.
+   - Sync direction: Bidirectional (`↔`), Jira ➔ Freshworks (`→`), or Freshworks ➔ Jira (`←`).
+   - Conflict resolution strategy: *Last Modified Wins*, *Jira Master*, or *Freshworks Master*.
+   - Polling interval (default 120 seconds), UTC operating schedule, and linked-record sweep frequency.
+2. **Stage 2: Features, Subtasks & Linking**:
+   - Toggles for comment synchronization, internal note privacy, and attachment mirroring.
+   - Jira Remote Web Link generation leading to the Freshworks ticket.
+   - Subtask ⟷ Child Task synchronization with customizable Jira subtask issue type name.
+3. **Stage 3: Trigger Filters**:
+   - Separate Jira/Freshworks conditions scoped to all, new, and already-linked records, edited inline, with "+ group" for AND/OR groups ("all of" / "any of", one subgroup level).
+4. **Stage 4: Status Mapping Matrix**:
+   - N-to-1 status mapping table between Jira workflow steps and Freshworks numerical status codes.
+   - **Initial Creation Default**: Flag that designates the default status assigned when a ticket is created.
+5. **Stage 5: Priority Mapping Matrix**:
+   - Bidirectional urgency alignment (e.g., Jira `Highest` ⟷ Freshworks `4 - Urgent`).
+6. **Stage 6: Field Mappings**:
+   - Dynamic field mapping rows for core and custom fields (`customfield_xxxxx` ⟷ `cf_xxxxx`).
+   - Directionality toggle per individual field.
+   - Lifecycle flags, fallback values, and value mappings per field. Feature toggles, including inline images, are configured in Stage 2.
+
+Closing the wizard with unsaved changes (backdrop, Esc, X, Cancel, Open connections) asks *Discard unsaved changes?* with the changed stages; a successful save closes it directly.
+
+---
+
+### Operational Views
+
+The dashboard remembers the last selected main tab in browser `localStorage` (`syncHub.activeTab`) and restores it on reload. Missing or unknown saved values open Dashboard; unavailable browser storage does not block navigation.
+
+- **Activity charts**: three inline-SVG charts on the Dashboard (synced items, runs, direction) fed by `GET /api/stats/daily`, with one 7/14/30-day range control (`localStorage` `syncHub.chartRange`, default 14, UTC days). Hover or arrow keys show a crosshair tooltip; each chart has a "Show data" table. Series colors are the `--viz-*` tokens (validated per theme); failed series always use the critical red.
+- **Integration rules list**: one compact full-width row per rule, laid out like the Connections view: name, Jira project key and direction; the Jira and Freshworks connections (or a "No connection" warning); issue type, conflict policy, status/priority/field mapping counts and UTC operating hours; a telemetry line: the linked pair count ("N linked", from the `summary` of `GET /api/integrations`; it opens the Synced issues tab filtered to the rule), **Last poll** and **Next poll** of the directions the rule polls (from the health report: "never", "5m ago", "due", "in 2m", "paused" under maintenance, "—" for a disabled or unconnected rule) and an amber "last poll failed" marker whose tooltip holds the error; the synced features (comments, attachments, subtasks, web links, resync checks) and the short ID. The enable switch and the actions sit on the right: Resync, Poll now, Preview, Export, Edit, Duplicate and Delete. **Duplicate** opens the wizard on a copy of the rule (`<name> (copy)`, no id, disabled; ignored records are not copied) that is saved as a new rule ([Configuration §4.3](configuration.md#43-duplicate-and-unsaved-changes)). **Poll now** (`POST /api/integrations/:id/poll`) polls the rule on the scheduler's next look instead of waiting for its interval; it is disabled, with the reason as its tooltip, while sync is paused for maintenance, for a disabled rule and without both connections, and the server's refusal (outside the operating hours, rate limited) is shown as a toast. A request during a running cycle says that one more cycle follows it ([Scheduled Synchronization](polling.md#poll-now)). Resync and Poll now ask for confirmation first, so a misclick queues nothing; the Resync confirmation counts the synced pairs it queues a job for (the rule list is reloaded first). The delete confirmation counts the rule's synced pairs and its pending and failed queue jobs. Preview opens a modal that runs the rule's dry-run (`POST /api/integrations/:id/preview`) on one Jira key or Freshworks ticket ID (the source is fixed for one-way rules) and shows the action (CREATE / UPDATE / SKIP), reasons, errors and a current-versus-proposed field table. Nothing is written. Rule rows whose stored configuration cannot be read (`invalid` of `GET /api/integrations`) are listed above the rules with their name, ID, a "Configuration cannot be read" label and **Delete** only: polling and sync skip them, and the row says to restore the database from a backup to keep their synced pairs, or to delete the rule. Their delete confirmation names the rule as `(configuration cannot be read)` and counts its pairs and jobs like any other.
+- **Inbox** (the **Inbox** tab, right after Dashboard): everything failing or blocked across all integrations from `GET /api/inbox`, in six groups: Service (missing `SETTINGS_ENCRYPTION_KEY`, saved alert destinations that cannot be read, failed or overdue backups, a stalled queue), Rules that cannot sync (no connection, enabled or with queued jobs waiting for one, or a rule row whose configuration cannot be read), Polling (a failed or stale direction that should be running), Uncertain creations (unresolved for 15 minutes, or with a failed job), Synced pairs (in review, with a missing record, or with a delivery reserved for more than 15 minutes) and Failed jobs (those that belong to none of these). A pair's or creation's failed jobs are shown under it (the newest three) and counted once. The sidebar item (and the mobile tab) shows the item count as a badge, hidden at 0; it comes with the health report, and the page itself loads only while it is shown (on entering it, every 16 s with the health check and after its own actions). Actions reuse the existing paths: Back up now and Backup settings; Open queue; Open alerts; Edit rule (the wizard; Open integrations for a rule whose configuration cannot be read) and Edit connection (the connection dialog; the replacement dialog for a connection whose configuration cannot be read); for an uncertain creation, Copy marker and Resolve with the record that contains the marker (checked by `POST /api/integrations/:id/creation-intents/resolve`; no reject); for a pair, the same push buttons, Unlink (with "Prevent automatic re-creation", on by default) and confirmations as the Synced issues page, plus **Retire pair** for a pair with a missing record (`DELETE /api/integrations/:id/links/:linkId`, refused while either record exists); for a job, Retry (only a scheduled sync job of an existing rule whose pair is not in review or missing; otherwise a note says why) and Dismiss. Lists stop at 100 with "Showing the first 100 of N". The Synced issues "Needs attention" filter is a different list: it also shows pairs with unfinished work recorded only in the link metadata, which the Inbox leaves out.
+- **Synced issues page** (the **Synced issues** tab, also opened by the "Total synced issues" card): the pairs with search, paging, a State column (`NEEDS_REVIEW`, `MISSING_REMOTE`, `RECOVERY_PENDING`, `CLOSED`, `ACTIVE` from `GET /api/links`, shown as "Needs review", "Record missing", "Recovery pending", "Closed", "Active"), a "Last synced" time and an All / "Needs attention" filter (`attention=1`). Opened from a rule's linked count, the list is narrowed to that rule (`integrationId`), shown as a removable "Rule: <name>" chip that search and the attention filter combine with; the sidebar and the dashboard card open it unfiltered, and leaving the page drops the rule filter. Entering the page also reloads the integration rules, which decide the push buttons. A row expands to show the pending items, the missing-record note, notes on why a push is not offered, the push buttons and the outcome of the last push of that pair; a status line above the table repeats the last outcome as "KEY / #id: outcome". A push asks for confirmation and queues the existing manual sync (`POST /api/sync/manual`); the page then checks the queue job every 2 seconds, up to 30 times, until the user leaves it. The job decides the outcome ("Failed: ...", "Still retrying: ...", "Still queued: check the queue"); for a completed job the log run `GET /api/logs/runs?runId=<jobId>` supplies the message. A completed job without a log run shows "Completed: no changes were logged", or "Completed: no changes were logged; a record is still missing" when the pair is still marked as missing (the reloaded row, or a read of that pair alone when the reloaded page does not hold it) (a log run is not written for every path that checked or wrote something; see [Project Pitfalls](project-pitfalls.md) section 13). A resume is reported as done only when the reloaded pair is no longer in review ("Resume not completed, the pair still needs review: ..."). Buttons are offered only when the rule is enabled with both connections and its direction allows the side: "Push Jira to Freshworks" and "Push Freshworks to Jira"; on a bidirectional rule `JIRA_WINS` hides the push from Freshworks and `FRESH_WINS` hides the push from Jira; a moved issue outside the rule's project offers no push from Jira; a pair with a pending creation recovery offers none; a pending Jira description or post-create step hides the push from Jira and labels the other "Retry from Freshworks"; a pair in `NEEDS_REVIEW` offers only "Resume from Freshworks" (resuming from Jira is API only). See [Project Pitfalls](project-pitfalls.md) section 13. **Link existing pair** in the page header opens a form (rule with both connections, Jira key, Freshworks ID, initial sync, pairing artifacts) for `POST /api/integrations/:id/links`: "None — keep both as they are" is the default, and a direction is offered only when the rule is enabled and syncs that way; a sub-task `409` shows the counts and a "Link and mirror N sub-tasks" button that resends the counted pair, with the initial sync and artifacts option the form shows at that moment, and `allowSubtaskMirroring: true`; a returned job is tracked like a push. An expanded row has **Unlink** with a "Prevent automatic re-creation" checkbox (on by default); a confirmation explains that both records, the pairing comment and note, the remote link and the ID fields stay, that queued and failed jobs and unfinished work are discarded, and what happens with or without suppression ([`POST …/unlink`](api-reference.md#post-apiintegrationsidlinkslinkidunlink)). There is no dashboard view of ignored records yet; use the API.
+- **Queue page** (the **Queue** tab, also opened by the "Queue processing" card, by the health popover's link for a queue problem and by the Inbox's Open queue): a Throughput line chart above the table (completed and failed jobs per hour over the last 24 hours, in local time, from `GET /api/stats/queue-hourly`), then queue jobs by status (Pending, Processing, Completed, Failed, each with its count) from `GET /api/queue`, 50 per page, with entity, type, attempts, scheduled or updated time and the last error; failed jobs have Retry and Dismiss. Entering the page starts from the first page of the selected status (the health link selects Failed when there are failed jobs, otherwise Pending); the page refreshes every 10 seconds while it is shown and stops when the user leaves it.
+- **Manual Trigger Bar** (top of the Integrations tab): Force immediate bidirectional sync for any individual Jira Key (`SD-101`) or Freshworks Ticket ID (`42`).
+- **Bulk Migration View**: Execute historical backfills using Jira JQL and Freshworks query expressions with live dry-run inspection and progress tracking.
+- **Alerts View**: List all saved failure alert destinations with names, provider, enabled state, severity, and masked webhook URL. Add, edit, delete, and test individual Slack, Teams, Discord, or generic webhook destinations. The existing singleton configuration is preserved as one record. The list reloads each time the tab is entered (also from the health popover's Open Alerts and the Inbox's Open alerts). While the saved destinations cannot be read (encrypted while `SETTINGS_ENCRYPTION_KEY` is not set, or not valid), no failure alert is sent: the tab shows the reason in a rose box with **Discard saved destinations** (confirmation *Discard alert destinations*; `POST /api/notifications/discard` replaces them with none, so the webhook URLs are lost) and Add alert is disabled until they are discarded or the service is started with the key again.
+- **Connections View**: Add, edit, test and delete named Jira and Freshworks connections (credentials, platform, bot identity). Each connection shows the integrations that use it; deleting one that is in use is refused (409). Secrets are never shown; leave the secret empty while editing to keep the stored one (re-enter it when the Jira URL/email or the Freshworks domain/platform changes). A connection whose stored configuration cannot be read (encrypted while `SETTINGS_ENCRYPTION_KEY` is not set, or not valid) is listed with the status label "Configuration cannot be read" and the reason, without Test, and offers **Replace configuration** and Delete: the dialog (*Replace configuration of Jira connection* or *Freshworks connection*, with an amber note) keeps only the connection name and requires every configuration field again, the secret included; the new configuration is tested before it replaces the stored one, and for a connection with synchronized records the server's 409 is confirmed with *Replace connection configuration* / **Replace configuration**. The rule wizard shows such a connection as a disabled option "<name> (cannot be read)" and never preselects it; a rule that uses it can be saved only disabled. Integrations that have no connections yet show a "No connection" warning in the Integrations list and are skipped until connections are assigned.
+- **Settings View**: Pause or resume sync for maintenance (the **Maintenance pause** card: polling, the queue worker and historical migrations hold, manual pushes are queued, nothing is lost and no retry attempts are used; while paused an amber banner on every tab offers **Resume sync** and the sidebar status reads "Paused for maintenance"), inspect automatic polling checkpoints and discovery errors (including `No Jira/Freshworks connection assigned`), manage log retention, and configure, create and download database backups (download needs `SETTINGS_ENCRYPTION_KEY`).
+- **Audit Logs View**: Two views, switched with "By ticket" / "Timeline" (stored in `localStorage`, `syncHub.logView`). *By ticket* (default) shows one row per Jira ⟷ Freshworks pair with its last result, the number of syncs and failures and the last message; a click expands the pair to its runs, where consecutive runs with the same outcome are collapsed into one line with a counter (`×9 · since …`), and a run expands to its log entries. *Timeline* shows one row per run (one processed record, with its retries) in order of activity; a click expands the run to its log entries. Both views filter runs by status and search by key, ticket or message, including inside the entries. The 200 most recent runs are loaded; "Load older" adds 200 more.

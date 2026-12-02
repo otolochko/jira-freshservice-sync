@@ -1,0 +1,118 @@
+import type { App } from '../../app.js';
+import type { IdName } from './types.js';
+
+/** A choice of an interval select. */
+export interface IntervalOption {
+  value: number;
+  label: string;
+}
+
+/** Choices of the rule editor: Freshworks routing options, polling and linked-sweep intervals. */
+export function wizardOptionsPart() {
+  return {
+    get wizardFreshPlatform(): string { return this.connectionById(this.wizardForm.freshConnectionId)?.config?.platform || ''; },
+    get wizardFreshTicketTypeOptions(): string[] {
+      // Hardcoded fallback is Freshservice-only; Freshdesk types differ per instance.
+      const fallback = this.wizardFreshPlatform === 'freshservice' ? ['Incident', 'Service Request'] : [];
+      const options: string[] = this.freshTicketTypes.length > 0 ? [...this.freshTicketTypes] : fallback;
+      const current = String(this.wizardForm.freshTicketType ?? '').trim();
+      if (current && !options.some(o => o.toLowerCase() === current.toLowerCase())) {
+        options.push(this.wizardForm.freshTicketType as string);
+      }
+      return options;
+    },
+    get wizardFreshName(): string {
+      const platform = this.wizardFreshPlatform;
+      return platform === 'freshdesk' ? 'Freshdesk' : (platform === 'freshservice' ? 'Freshservice' : 'Freshworks');
+    },
+    /** True when metadata is loaded and the saved ticket type is not one of the instance's types. */
+    get wizardFreshTicketTypeUnavailable(): boolean {
+      const current = String(this.wizardForm.freshTicketType ?? '').trim().toLowerCase();
+      return this.freshTicketTypes.length > 0 && current !== '' && !this.freshTicketTypes.some((t: string) => String(t).toLowerCase() === current);
+    },
+    get wizardFreshDepartmentOptions(): IdName[] {
+      return this.withCurrentIdOption(this.freshDepartments, this.wizardForm.freshDepartmentId);
+    },
+    pollingIntervalPresets: [30, 60, 120, 300, 600, 900, 1800, 3600, 7200, 21600, 43200, 86400],
+
+    /** Formats whole seconds as "1 hour 30 minutes" (no days unit). */
+    formatPollingInterval(seconds: number): string {
+      const total = Math.floor(Number(seconds));
+      const parts: string[] = [];
+      const unit = (n: number, name: string) => `${n} ${name}${n === 1 ? '' : 's'}`;
+      const h = Math.floor(total / 3600);
+      const m = Math.floor((total % 3600) / 60);
+      const s = total % 60;
+      if (h) parts.push(unit(h, 'hour'));
+      if (m) parts.push(unit(m, 'minute'));
+      if (s) parts.push(unit(s, 'second'));
+      return parts.join(' ');
+    },
+
+    /** Preset intervals plus the rule's current value when it is a valid non-preset one. */
+    // Linked-record sweep intervals in minutes. 0 in the active list stands for resyncChecks (every polling cycle).
+    activeSweepPresets: [15, 30, 60, 120, 360, 720, 1440],
+    closedSweepPresets: [15, 60, 360, 720, 1440, 4320, 10080],
+
+    formatSweepInterval(minutes: number): string {
+      return minutes > 1440 && minutes % 1440 === 0 ? (minutes / 1440) + ' days' : this.formatPollingInterval(minutes * 60);
+    },
+
+    sweepIntervalOptions(presets: number[], current: number, fallback: number): IntervalOption[] {
+      const options = presets.map(value => ({
+        value,
+        label: value === fallback ? `${this.formatSweepInterval(value)} (default)` : this.formatSweepInterval(value)
+      }));
+      if (Number.isInteger(current) && current >= 1 && current <= 10080 && !presets.includes(current)) {
+        const custom = { value: current, label: `${this.formatSweepInterval(current)} (custom)` };
+        const idx = options.findIndex(o => o.value > current);
+        options.splice(idx === -1 ? options.length : idx, 0, custom);
+      }
+      return options;
+    },
+
+    get activeSweepOptions(): IntervalOption[] {
+      return [{ value: 0, label: 'Every check' },
+        ...this.sweepIntervalOptions(this.activeSweepPresets, Number(this.wizardForm?.linkedSweep?.activeIntervalMinutes), 15)];
+    },
+
+    get closedSweepOptions(): IntervalOption[] {
+      return this.sweepIntervalOptions(this.closedSweepPresets, Number(this.wizardForm?.linkedSweep?.closedIntervalMinutes), 1440);
+    },
+
+    get activeSweepChoice(): number {
+      return this.wizardForm?.resyncChecks ? 0 : Number(this.wizardForm?.linkedSweep?.activeIntervalMinutes);
+    },
+
+    set activeSweepChoice(value: number) {
+      this.wizardForm.resyncChecks = Number(value) === 0;
+      if (Number(value) > 0) this.wizardForm.linkedSweep.activeIntervalMinutes = Number(value);
+    },
+
+    get pollingIntervalOptions(): IntervalOption[] {
+      const options = this.pollingIntervalPresets.map(value => ({
+        value,
+        label: value === 120 ? `${this.formatPollingInterval(value)} (default)` : this.formatPollingInterval(value)
+      }));
+      const current = Number(this.wizardForm?.pollingIntervalSeconds);
+      if (Number.isInteger(current) && current >= 30 && current <= 86400 && !this.pollingIntervalPresets.includes(current)) {
+        const custom = { value: current, label: `${this.formatPollingInterval(current)} (custom)` };
+        const idx = options.findIndex(o => o.value > current);
+        options.splice(idx === -1 ? options.length : idx, 0, custom);
+      }
+      return options;
+    },
+
+    get wizardFreshGroupOptions(): IdName[] {
+      return this.withCurrentIdOption(this.freshGroups, this.wizardForm.freshGroupId);
+    },
+    /** Copies an id/name list and appends the saved id when it is not in the list, so it is never lost. */
+    withCurrentIdOption(list: IdName[], value: unknown): IdName[] {
+      const options = [...list];
+      if (value !== '' && value !== null && value !== undefined && !options.some(o => o.id === Number(value))) {
+        options.push({ id: Number(value), name: 'ID ' + value + ' (not found)' });
+      }
+      return options;
+    },
+  } satisfies ThisType<App>;
+}

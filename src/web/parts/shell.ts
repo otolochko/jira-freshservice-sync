@@ -1,0 +1,151 @@
+import type { ApiClient } from '../apiClient.js';
+import type { DashboardRefs } from '../alpine.js';
+import type { App } from '../app.js';
+
+/**
+ * The app shell: navigation, sidebar, theme, session and logout, and init(), which Alpine calls once (no other part
+ * defines one): it restores the saved tab, registers the watchers, loads everything and starts the 4-second poll.
+ */
+export function shellPart(api: ApiClient) {
+  return {
+    tab: 'dashboard' as string,
+    navItems: [
+      { id: 'dashboard', label: 'Dashboard', title: 'Dashboard', icon: 'icon-chart-pie' },
+      { id: 'inbox', label: 'Inbox', title: 'Inbox', icon: 'icon-inbox' },
+      { id: 'links', label: 'Synced issues', title: 'Synced issues', icon: 'icon-link' },
+      { id: 'queue', label: 'Queue', title: 'Queue', icon: 'icon-layers' },
+      { id: 'integrations', label: 'Integrations', title: 'Integrations', icon: 'icon-sliders-horizontal' },
+      { id: 'connections', label: 'Connections', title: 'Connections', icon: 'icon-plug' },
+      { id: 'migration', label: 'Bulk migration', title: 'Bulk migration', icon: 'icon-history' },
+      { id: 'alerts', label: 'Alerts', title: 'Alerts', icon: 'icon-bell' },
+      { id: 'settings', label: 'Settings', title: 'Settings', icon: 'icon-settings' },
+      { id: 'logs', label: 'Audit logs', title: 'Audit logs', icon: 'icon-list-checks' }
+    ],
+    sidebarCollapsed: (() => { try { return localStorage.getItem('syncHub.sidebarCollapsed') === '1'; } catch (_e) { return false; } })(),
+    theme: document.documentElement.classList.contains('light') ? 'light' : 'dark',
+    canLogout: false,
+    loggingOut: false,
+
+    async fetchSession(): Promise<void> {
+      try {
+        const res = await api.request('/api/session');
+        if (res.ok) {
+          const data = await res.json();
+          this.canLogout = Boolean(data?.canLogout);
+        }
+      } catch (e) {
+        console.error('Failed to check session state', e);
+      }
+    },
+
+    async logout(): Promise<void> {
+      if (this.loggingOut) return;
+      this.loggingOut = true;
+      try {
+        await api.request('/api/logout', { method: 'POST' });
+      } catch (e) {
+        console.error('Failed to log out', e);
+      } finally {
+        api.redirectToLogin(false);
+      }
+    },
+
+    async refreshAll(): Promise<void> {
+      await Promise.all([
+        this.fetchSession(),
+        this.fetchStats(), this.fetchDailyStats(), this.fetchConnections(), this.fetchRetentionSettings(), this.fetchBackupSettings(), this.fetchNotificationSettings(),
+        this.fetchIntegrations(), this.fetchLogs(), this.fetchMigrationTasks(), this.fetchPollingStatus()
+      ]);
+    },
+
+    async init(): Promise<void> {
+      try {
+        const savedTab = localStorage.getItem('syncHub.activeTab');
+        if ((['dashboard', 'inbox', 'links', 'queue', 'integrations', 'connections', 'migration', 'alerts', 'settings', 'logs'] as Array<string | null>).includes(savedTab)) {
+          this.tab = savedTab!;
+        }
+      } catch (_e) { /* storage unavailable */ }
+      this.$watch('tab', (tab, previous) => {
+        try { localStorage.setItem('syncHub.activeTab', tab); } catch (_e) { /* storage unavailable */ }
+        if (tab === 'connections') void this.fetchConnections();
+        // Whether the saved alert destinations can be read changes only with a restart; an open dashboard outlives one.
+        if (tab === 'alerts' && !this.notificationBusy) void this.fetchNotificationSettings();
+        // The linked counts of the rule rows (and the delete question) come from the rule list's summary.
+        if (tab === 'integrations') void this.fetchIntegrations();
+        if (tab === 'links') this.openLinksPage();
+        else if (previous === 'links') this.leaveLinksPage();
+        if (tab === 'queue') this.openQueuePage();
+        else if (previous === 'queue') this.leaveQueuePage();
+        if (tab === 'inbox') this.openInboxPage();
+        else if (previous === 'inbox') this.leaveInboxPage();
+      });
+      if (this.tab === 'links') void this.fetchLinks();
+      if (this.tab === 'queue') this.openQueuePage();
+      if (this.tab === 'inbox') void this.fetchInbox();
+      this.$watch('sidebarCollapsed', (collapsed) => {
+        try { localStorage.setItem('syncHub.sidebarCollapsed', collapsed ? '1' : '0'); } catch (_e) { /* storage unavailable */ }
+      });
+
+      // Synchronize modal state flags with native HTML <dialog> elements
+      const syncDialog = (dialogRef: keyof DashboardRefs, isOpen: boolean) => {
+        const dlg = this.$refs[dialogRef] as HTMLDialogElement | undefined;
+        if (!dlg) return;
+        if (isOpen && !dlg.open) {
+          dlg.showModal();
+        } else if (!isOpen && dlg.open) {
+          dlg.close();
+        }
+      };
+
+      this.$watch('wizardOpen', (open) => syncDialog('wizardDialog', open));
+      this.$watch('fieldSettingsModalOpen', (open) => syncDialog('fieldSettingsDialog', open));
+      this.$watch('importModalOpen', (open) => syncDialog('importDialog', open));
+      this.$watch('connectionModalOpen', (open) => syncDialog('connectionDialog', open));
+      this.$watch('migrationDetailsModalOpen', (open) => syncDialog('migrationDetailsDialog', open));
+      this.$watch('previewModalOpen', (open) => syncDialog('previewDialog', open));
+
+      await Promise.all([
+        this.fetchSession(),
+        this.fetchStats(),
+        this.fetchHealth(),
+        this.fetchDailyStats(),
+        this.fetchConnections(),
+        this.fetchRetentionSettings(),
+        this.fetchBackupSettings(),
+        this.fetchNotificationSettings(),
+        this.fetchIntegrations(),
+        this.fetchLogs(),
+        this.fetchMigrationTasks(),
+        this.fetchPollingStatus()
+      ]);
+
+      // Auto-polling interval
+      setInterval(() => {
+        if (document.hidden || this.loggingOut || api.redirecting) return;
+        void this.fetchStats();
+        if (++this.healthTick % 4 === 0) {
+          void this.fetchHealth();
+          if (this.tab === 'inbox') void this.fetchInbox();
+        }
+        if (this.tab === 'dashboard') void this.fetchDailyStats({ background: true });
+        if (this.tab === 'logs' || this.tab === 'dashboard') {
+          void this.fetchLogs();
+        }
+        if (this.tab === 'settings') void this.fetchPollingStatus();
+        if (this.tab === 'migration') {
+          void this.fetchMigrationTasks();
+        }
+      }, 4000);
+    },
+
+    toggleTheme(): void {
+      this.theme = this.theme === 'dark' ? 'light' : 'dark';
+      const root = document.documentElement;
+      root.classList.remove('dark', 'light');
+      root.classList.add(this.theme);
+      try { localStorage.setItem('theme', this.theme); } catch (_e) { /* storage unavailable */ }
+      const meta = document.querySelector<HTMLMetaElement>('meta[name="color-scheme"]');
+      if (meta) meta.content = this.theme;
+    },
+  } satisfies ThisType<App>;
+}

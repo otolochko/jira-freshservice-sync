@@ -1,0 +1,510 @@
+# Deployment Guide
+
+This guide details the deployment, configuration, and operation of the **Jira ⟷ Freshworks (Freshservice & Freshdesk) Sync Hub**. The sync engine is designed for high reliability, minimal resource footprint, and zero vendor lock-in.
+
+---
+
+## Table of Contents
+- [1. Prerequisites](#1-prerequisites)
+- [2. Environment Configuration](#2-environment-configuration)
+- [3. Local Development](#3-local-development)
+- [4. Production Build & Execution](#4-production-build--execution)
+- [5. Docker Deployment](#5-docker-deployment)
+  - [Multi-Stage Dockerfile Architecture](#multi-stage-dockerfile-architecture)
+  - [Docker Compose Orchestration](#docker-compose-orchestration)
+  - [Operational Commands](#operational-commands)
+  - [Monitoring](#monitoring)
+- [6. Scheduled Sync Setup](#6-scheduled-sync-setup)
+  - [Maintenance windows](#maintenance-windows)
+- [7. Data Persistence & SQLite Architecture](#7-data-persistence--sqlite-architecture)
+  - [WAL (Write-Ahead Logging) Mode](#wal-write-ahead-logging-mode)
+  - [Persistent Storage & Volume Mounts](#persistent-storage--volume-mounts)
+  - [Database Backups](#database-backups)
+    - [Built-in backups](#built-in-backups)
+    - [Off-site copies with rclone](#off-site-copies-with-rclone)
+    - [Restore procedure](#restore-procedure)
+    - [Lost encryption key](#lost-encryption-key)
+  - [Database Size and VACUUM](#database-size-and-vacuum)
+
+---
+
+## 1. Prerequisites
+
+Before installing and deploying the sync hub, ensure your host environment satisfies the following requirements:
+
+| Requirement | Supported Version | Notes |
+| :--- | :--- | :--- |
+| **Node.js** | `>= 22.0.0 LTS` | `.nvmrc` pins `22.23.5`; Docker uses the exact `node:22.23.5-alpine` tag |
+| **npm** | `>= 10.x` | Bundled with Node.js 22 |
+| **Native Build Tools** *(Local build only)* | `python3`, `make`, `g++` | Required by `better-sqlite3` to compile native C++ Node-API bindings on Linux/macOS |
+| **Docker** *(Container deployment)* | `>= 24.0.0` | With Docker Compose v2 (`docker compose`) |
+
+> [!NOTE]
+> If using `nvm` (Node Version Manager), run `nvm use` in the repository root to automatically switch to the designated Node.js 22 LTS release.
+
+---
+
+## 2. Environment Configuration
+
+The service loads environment variables from a `.env` file located in the root directory. Copy the template to start:
+
+```bash
+cp .env.example .env
+```
+
+### Environment Variable Reference
+
+```ini
+# Runtime configuration
+PORT=3000
+HOST=0.0.0.0
+NODE_ENV=production
+DB_PATH=./data/sync.db   # /app/data/sync.db in Docker
+LOG_LEVEL=info
+MANAGEMENT_API_TOKEN=<independent-random-secret>
+SETTINGS_ENCRYPTION_KEY=<optional-encryption-secret>
+ALLOW_INSECURE_LOCAL=false
+
+# Optional overrides (defaults shown)
+# BIND_ADDRESS=127.0.0.1
+# SESSION_TTL_HOURS=24
+# ALLOW_CUSTOM_PROVIDER_HOSTS=false
+# TRUST_PROXY=
+# RETENTION_COMPLETED_JOBS_HOURS=24
+# RETENTION_FAILED_JOBS_DAYS=30
+# RETENTION_LOGS_DAYS=30
+```
+
+Generate the management secret with `openssl rand -hex 32` and put it in `.env`. Startup requires this token unless the loopback-only development bypass is enabled. Browsers sign in at `/login` (`POST /api/login`), which sets an `HttpOnly`, `SameSite=Strict` session cookie backed by the SQLite `sessions` table (`SESSION_TTL_HOURS`, default 24 hours; `Secure` is added automatically when `req.protocol === 'https'`). API scripts and `curl` clients send `Authorization: Bearer <MANAGEMENT_API_TOKEN>`. `/api/health` is public.
+
+Hardening applied by the server:
+
+- **Failed-auth limiter:** after 20 wrong management tokens from one client IP within 5 minutes (shared across `POST /api/login` and `Authorization: Bearer` requests), every request from that IP gets `429` with `Retry-After` until the window ends, whatever token it sends. Missing or expired session cookies and `/api/health` are never counted. State is in memory (at most 1000 tracked addresses; when full, all untracked addresses share one further budget of 20). The limiter keys on the connection's IP, so **behind a reverse proxy or tunnel set `TRUST_PROXY`** to the proxy's IP/CIDR as seen by the service (or `true` if the port is reachable only through the proxy). Without `TRUST_PROXY`, every client shares the proxy's address and `X-Forwarded-Proto: https` is ignored — causing `Secure` cookies to be omitted and browser `Origin` checks on mutations to fail with `403`. A token shorter than 32 characters logs a startup warning.
+- **CSRF & Cache control:** cookie-authenticated `POST`/`PUT`/`PATCH`/`DELETE` requests (as well as `POST /api/login` and `POST /api/logout`) require an exact same-origin `Origin` header (`403` otherwise); `Authorization: Bearer` calls do not require `Origin`. `/`, `/login`, and `/api/*` send `Cache-Control: no-store`.
+- **Security headers** on every response (API and static files): `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer` and a `Content-Security-Policy` restricted to same-origin resources: scripts load only from files (`script-src 'self' 'unsafe-eval'`; the pages have no inline scripts, and `'unsafe-eval'` is needed by the standard Alpine.js build), while `style-src` still allows inline styles. HSTS is not sent because TLS terminates at the reverse proxy, which should set `Strict-Transport-Security`.
+- **Vendored assets:** Alpine.js, its focus plugin, the Geist fonts, Lucide icons and Font Awesome Brands are served from `public/vendor/` (versions and checksums in `public/vendor/README.md`); the dashboard loads nothing from CDNs.
+
+Jira and Freshworks credentials (named connections on the dashboard's Connections tab) and notification credentials are configured through the dashboard/API and persisted in SQLite; the service does not load `JIRA_*`, `FRESH_*`, or `ALERT_*` environment variables. Set the service account ID / agent ID of each connection for bot echo filtering. On upgrade, the single Jira and Freshworks settings of earlier versions are not carried over: create connections and assign them to your integrations (they are skipped until then).
+
+For isolated local development only, set `HOST=127.0.0.1` and `ALLOW_INSECURE_LOCAL=true`. This bypass is rejected on non-loopback bind addresses. Docker deployments require the management token.
+
+Run **one server process per database file**. Startup recovers interrupted queue jobs and marks interrupted migrations failed; do not share the database between replicas. SIGINT/SIGTERM drains the active queue job, cancels further migration items, and waits for in-flight migration operations before closing SQLite. Compose allows five minutes for shutdown, but the process itself waits at most 60 s for background work and then exits with code 1; interrupted jobs are requeued at the next startup and creation markers cover in-flight creations. Remote operations still have an ambiguity window if a provider accepts a write but the response is lost; monitor recovered work for duplicates.
+
+---
+
+## 3. Local Development
+
+For local development and debugging, execute the following commands:
+
+```bash
+# 1. Install dependencies (including devDependencies)
+npm install
+
+# 2. Build the dashboard stylesheet and browser code (generates public/tailwind.css and public/assets/)
+npm run build:css
+npm run build:web
+
+# 3. Start server in development watch mode
+npm run dev
+
+# 4. (Optional, separate terminals) rebuild CSS when editing public/index.html, and browser code when editing src/web
+npm run dev:css
+npm run dev:web
+```
+
+The `npm run dev` script leverages `tsx watch` to monitor changes in `src/` and hot-reload the Fastify server. Output is piped through `pino-pretty` with syntax highlighting and timestamps.
+
+Once started, access the real-time dark console interface at:
+```
+http://localhost:3000
+```
+
+---
+
+## 4. Production Build & Execution
+
+To run the application natively in a production environment without containers:
+
+```bash
+# 1. Clean install production and build dependencies
+npm ci
+
+# 2. Build Tailwind CSS (public/tailwind.css), bundle the browser code (public/assets) and compile TypeScript into dist/
+npm run build
+
+# 3. Prune devDependencies to reduce memory footprint
+npm prune --omit=dev
+
+# 4. Start the production server
+NODE_ENV=production npm start
+```
+
+In production mode (`NODE_ENV=production`), Fastify disables pretty-printing and outputs structured JSON logs suitable for log aggregators (e.g., Datadog, Grafana Loki, AWS CloudWatch).
+
+---
+
+## 5. Docker Deployment
+
+### Multi-Stage Dockerfile Architecture
+
+The included `Dockerfile` uses a multi-stage Alpine build to minimize image size, harden security, and isolate build-time dependencies:
+
+```dockerfile
+# Keep in sync with .nvmrc (22.23.5). Tag pinned; no digest pinned (not verified).
+# Each build stage copies only its own inputs, so an edit reruns only the stages that read it:
+# package*.json -> deps (and everything); src/web -> css, web; public/** -> css;
+# src/types -> web, server; other server code and tsconfig*.json -> server; src/tests, docs -> nothing.
+FROM node:22.23.5-alpine AS deps
+
+WORKDIR /app
+
+# Install build dependencies for better-sqlite3 native compilation
+RUN apk add --no-cache python3 make g++
+
+# Manifests only: a source or config edit never reinstalls dependencies.
+COPY package.json package-lock.json ./
+RUN npm ci
+
+# Runtime dependencies depend on the manifests only, so code edits reuse this layer.
+FROM deps AS prod-deps
+RUN npm prune --omit=dev
+
+# Tailwind scans public/index.html, public/login.html and src/web/**/*.ts (content in tailwind.config.cjs);
+# keep these COPY lines in step with it. The chmod repairs local file modes for the non-root runtime user.
+FROM deps AS css
+COPY tailwind.config.cjs ./
+COPY public ./public
+COPY src/web ./src/web
+RUN npm run build:css && chmod -R a+rX ./public
+
+# Browser bundles: src/web and the shared API types it imports (src/types).
+FROM deps AS web
+COPY scripts/build-web.mjs ./scripts/
+COPY src/types ./src/types
+COPY src/web ./src/web
+RUN npm run build:web
+
+# Server: the src entries tsconfig.build.json compiles (not web, tests or fixtures). Add a new top-level src entry here.
+FROM deps AS server
+COPY tsconfig.json tsconfig.build.json ./
+COPY src/server.ts ./src/
+COPY src/types ./src/types
+COPY src/db ./src/db
+COPY src/routes ./src/routes
+COPY src/services ./src/services
+RUN npx tsc -p tsconfig.build.json
+
+# Production runtime image
+FROM node:22.23.5-alpine AS runner
+
+WORKDIR /app
+ENV NODE_ENV=production
+ENV PORT=3000
+ENV HOST=0.0.0.0
+ENV DB_PATH=/app/data/sync.db
+
+RUN apk add --no-cache tzdata
+
+# Directory for SQLite database persistence
+RUN mkdir -p /app/data && chown -R node:node /app/data
+
+# Least to most often changed: an edit rebuilds only the layers from its own down.
+# Reuse native modules compiled on the same Node/Alpine image.
+COPY --from=prod-deps /app/node_modules ./node_modules
+COPY package*.json ./
+COPY --from=css /app/public ./public
+COPY --from=web /app/public/assets ./public/assets
+COPY --from=server /app/dist ./dist
+
+USER node
+EXPOSE 3000
+
+# /api/health is public; busybox wget ships with alpine (no extra packages).
+# wget exits non-zero on non-2xx responses. Shell form so ${PORT} expands.
+HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
+  CMD wget -q -O /dev/null "http://127.0.0.1:${PORT}/api/health" || exit 1
+
+CMD ["node", "dist/server.js"]
+```
+
+#### Key Highlights of the Container Architecture:
+- **Zero Native Build Tools in Runner**: `python3`, `make`, and `g++` are completely stripped from the final runtime image, drastically reducing the CVE attack surface.
+- **Non-Root Execution**: Runs under the unprivileged `node` user (UID 1000).
+- **Pinned Base Image**: Both `FROM node:…` lines (`deps` and `runner`; the other stages build on `deps`) use `node:22.23.5-alpine`, matching `.nvmrc`. Only the tag is pinned; no digest is pinned. Bump the tag and `.nvmrc` together.
+- **Layer Caching**: Each build stage copies only its own inputs, so a rebuild reruns only the stages an edit touches: a server change recompiles only `dist`, a dashboard change in `src/web` rebuilds only the CSS and the browser bundles, a test or docs change rebuilds nothing, `npm ci` reruns only when `package.json` or `package-lock.json` changes, and the 70 MB `node_modules` layer is reused while the installed packages stay the same. The generated `public/tailwind.css` and `public/assets` are docker-ignored for the same reason. Nothing needs BuildKit: the legacy builder builds the same image, only sequentially. When a build gains an input (for example a new Tailwind `content` path or a new top-level folder under `src` for the server), add it to that stage's `COPY` lines ([Project Pitfalls §26](project-pitfalls.md)).
+- **Health Check**: The runner stage defines a `HEALTHCHECK` (busybox `wget` against `http://127.0.0.1:${PORT}/api/health`; every 30s, 5s timeout, 20s start period, 3 retries). `docker compose ps` shows `healthy`/`unhealthy`.
+- **Embedded Static Dashboard**: Front-end assets from `public/` are served directly by Fastify (`@fastify/static`), requiring no separate Nginx reverse proxy for static files.
+
+---
+
+### Docker Compose Orchestration
+
+The `docker-compose.yml` provides a production-ready container definition with named Docker volume storage for database durability:
+
+```yaml
+services:
+  jira-freshservice-sync:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: jira-freshservice-sync
+    restart: unless-stopped
+    stop_grace_period: 5m
+    ports:
+      # Loopback by default: the management API is plain HTTP. Put a TLS reverse proxy in front
+      # for remote access; set BIND_ADDRESS=0.0.0.0 only behind a firewall / TLS proxy on another host.
+      - "${BIND_ADDRESS:-127.0.0.1}:${PORT:-3000}:3000"
+    environment:
+      - NODE_ENV=production
+      - PORT=3000
+      - HOST=0.0.0.0
+      - DB_PATH=/app/data/sync.db
+      - LOG_LEVEL=${LOG_LEVEL:-info}
+      - MANAGEMENT_API_TOKEN=${MANAGEMENT_API_TOKEN:?Set MANAGEMENT_API_TOKEN}
+      - SESSION_TTL_HOURS=${SESSION_TTL_HOURS:-24}
+      - SETTINGS_ENCRYPTION_KEY=${SETTINGS_ENCRYPTION_KEY:-}
+      - TRUST_PROXY=${TRUST_PROXY:-}
+      - ALLOW_CUSTOM_PROVIDER_HOSTS=${ALLOW_CUSTOM_PROVIDER_HOSTS:-false}
+      - RETENTION_COMPLETED_JOBS_HOURS=${RETENTION_COMPLETED_JOBS_HOURS:-24}
+      - RETENTION_FAILED_JOBS_DAYS=${RETENTION_FAILED_JOBS_DAYS:-30}
+      - RETENTION_LOGS_DAYS=${RETENTION_LOGS_DAYS:-30}
+    volumes:
+      # Persistent storage for SQLite database (mappings, sync links, logs)
+      - ./data:/app/data
+```
+
+#### Network Exposure, SSH Tunneling, and TLS
+
+The container serves plain HTTP on port `3000`. By default Compose publishes the port on the host loopback only (`BIND_ADDRESS=127.0.0.1`, so `http://127.0.0.1:3000`).
+
+Two supported deployment patterns:
+
+1. **Private VPS without HTTPS (SSH tunnel — recommended when no domain/TLS is configured):** keep `BIND_ADDRESS=127.0.0.1` and `TRUST_PROXY` unset, and forward the port locally over SSH:
+   ```bash
+   ssh -L 3000:127.0.0.1:3000 user@your-vps
+   ```
+   Open `http://localhost:3000` in your browser. Traffic is encrypted over SSH, and session cookies work over HTTP without `Secure`. (If you expose plain HTTP directly on a private network with `BIND_ADDRESS=0.0.0.0` behind an IP allowlist, keep `TRUST_PROXY` unset so cookies omit `Secure` and `Origin` checks match `http://`.)
+2. **Reverse proxy / Dokploy (Traefik, nginx, Caddy) with HTTPS:** terminate TLS at the proxy and forward `X-Forwarded-Proto: https` and `X-Forwarded-For`. Set **`TRUST_PROXY=true`** (when the container port is reachable only through the proxy network, as in Dokploy/Traefik) or the proxy IP/CIDR. This enables `Secure` on session cookies, aligns `Origin` CSRF validation with `https://`, and preserves real client IPs for the failed-login limiter. Run the proxy on the same host against `127.0.0.1:${PORT}`, or set `BIND_ADDRESS=0.0.0.0` only behind a firewall or trusted proxy network.
+
+---
+
+### Operational Commands
+
+```bash
+# Build image and start container in background
+docker compose up -d --build
+
+# Inspect running container status
+docker compose ps
+
+# Follow real-time application logs
+docker compose logs -f jira-freshservice-sync
+
+# Recreate after editing environment variables in .env
+docker compose up -d --force-recreate jira-freshservice-sync
+
+# Stop and remove containers (data remains intact in ./data)
+docker compose down
+
+# Execute a shell inside the container for diagnostics
+docker compose exec jira-freshservice-sync sh
+```
+
+---
+
+### Monitoring
+
+`GET /api/health` is the public liveness probe (Docker `HEALTHCHECK`); it answers 503 when SQLite does not respond. `GET /api/health/details` and `GET /api/metrics` need the management token. Scrape metrics with Prometheus:
+
+```yaml
+scrape_configs:
+  - job_name: sync-hub
+    metrics_path: /api/metrics
+    authorization:
+      type: Bearer
+      credentials_file: /etc/prometheus/sync-hub-token   # file containing MANAGEMENT_API_TOKEN
+    static_configs:
+      - targets: ['sync-hub:3000']
+```
+
+Suggested alerts:
+
+- `sync_hub_up == 0` - the database is not answering.
+- `sync_hub_polling_error == 1 and on(integration_id) sync_hub_integration_active == 1` - a polling cycle of an active integration is failing (for longer than a few minutes).
+- `sync_hub_queue_jobs{status="FAILED"} > 0` - failed jobs need attention (retry from the dashboard or `POST /api/queue/retry-all`).
+- `sync_hub_queue_oldest_due_job_age_seconds > 900 unless on() (sync_hub_maintenance_paused == 1 or time() - sync_hub_maintenance_resumed_timestamp_seconds < 900)` - the queue is stuck (jobs of a rate-limited site are parked, not due, so a rate-limit pause does not trigger it; the `unless` keeps a [maintenance pause](#maintenance-windows) quiet, and the 15 minutes after its resume while the backlog drains, the same grace health gives).
+- `increase(sync_hub_rate_limit_pauses_total[30m]) > 10` - a provider keeps rate limiting that connection's site (pick the threshold for your traffic; the remaining-seconds gauge drops to 0 between pauses, so it is not suited to a `for:` duration).
+- `(time() - sync_hub_polling_last_success_timestamp_seconds > 900) and on(integration_id) sync_hub_integration_active == 1 unless on() (time() - sync_hub_maintenance_resumed_timestamp_seconds < 900)` - polling stalled. The join skips disabled integrations, integrations without connections, those outside their UTC operating schedule, where polling deliberately does not run, and every integration while sync is paused for maintenance; the `unless` gives the first catch-up cycles 15 minutes after a resume (health uses its own polling grace, max(3 × interval, 600 s) counted from the resume).
+
+See the [API reference](api-reference.md#get-apimetrics) for all metrics.
+
+## 6. Scheduled Sync Setup
+
+Create a Jira and a Freshworks connection on the dashboard's Connections tab, create an integration that uses them, and enable it. Pick the polling interval in the rule's General stage (default 2 minutes). Initial activation picks up recent changes; use Bulk Migration for older unlinked tickets. Existing checkpoints catch up after downtime.
+
+No provider webhook, public callback URL, tunnel, or inbound token is needed. Old `/api/webhooks/*` endpoints have been removed. The dashboard's Settings page displays polling progress and discovery errors. See [Scheduled Synchronization](polling.md) for checkpointing, scheduling, retries, and linked-record checks.
+
+### Maintenance windows
+
+Before a planned Jira or Freshworks outage, or while you rework several rules, pause sync instead of disabling rules: **Settings → Maintenance pause → Pause sync**, or
+
+```bash
+curl -H "Authorization: Bearer $MANAGEMENT_API_TOKEN" -H "Content-Type: application/json" \
+  -X POST http://localhost:3000/api/settings/maintenance -d '{"paused": true}'
+```
+
+1. Polling, the queue worker and historical migrations hold, and an amber banner on every dashboard tab shows since when. A queue job or a migration item that was running finishes first: a running migration finishes the item it is on (with its comments, attachments and sub-tasks) and then waits, and `queue.processing` does not count it. If no write may happen any more, wait until `queue.processing` in `GET /api/health/details` is 0, and do not run a historical migration across the window: no field shows a migration item in flight. `processedItems` changes only after an item's whole sync has finished, and a cancel marks the task `CANCELLED` at once while the item already being synced still completes its writes, so neither proves that writing has stopped. Cancel running migrations well before the window, or let them finish first.
+2. Waiting jobs use no retry attempts and nothing fails, so no failure alerts are sent. Manual pushes, resyncs, retries and manual sync are accepted and queued. Poll Now, starting a migration and linking an existing pair with pairing artifacts (the dashboard's default) are refused with 409, because the artifacts would be written to Jira and Freshworks at once; link without pairing artifacts, or after the resume. Health stays `ok`, `sync_hub_maintenance_paused` is 1 and `sync_hub_integration_active` is 0, which keeps the suggested alerts above quiet.
+3. The pause is stored in the database, so restarts keep it (the log says `Sync is paused for maintenance` at startup).
+4. Resume with **Resume sync** (banner or Settings) or `{"paused": false}`. Polling checkpoints did not move, so the first cycle reads the whole paused window, and the queue drains its backlog; health counts staleness and the queue wait from the resume. The raw metrics do not: the suggested alerts stay quiet for 15 minutes through `sync_hub_maintenance_resumed_timestamp_seconds`; alert rules of your own built on `sync_hub_queue_oldest_due_job_age_seconds` or `sync_hub_polling_last_success_timestamp_seconds` need the same `unless`.
+
+---
+
+## 7. Data Persistence & SQLite Architecture
+
+### WAL (Write-Ahead Logging) Mode
+
+The sync hub uses [`better-sqlite3`](https://github.com/WiseLibs/better-sqlite3) running in **WAL (Write-Ahead Logging) mode**:
+
+```typescript
+this.db.pragma('journal_mode = WAL');
+this.db.pragma('foreign_keys = ON');
+```
+
+#### Operational Advantages of WAL:
+- **High Concurrency**: Readers never block writers, and writers never block readers. Polling job enqueue continues without delay even while background workers process jobs.
+- **Fast Sequential I/O**: Changes are committed by appending to a `-wal` file rather than rewriting pages in the main database file.
+- **Crash Recovery**: Transactions committed to the WAL are durable across power failures or container restarts.
+
+In addition to `sync.db`, SQLite generates two temporary companion files in `./data`:
+- `sync.db-wal` (Write-ahead transaction log)
+- `sync.db-shm` (Shared memory index)
+
+---
+
+### Persistent Storage & Volume Mounts
+
+The database stores all critical state:
+- `connections`: Named Jira and Freshworks credentials (encrypted when `SETTINGS_ENCRYPTION_KEY` is set).
+- `settings`: Notification configurations and retention.
+- `integrations`: Mapping rules, status/priority matrices, trigger filters.
+- `sync_links`: Jira issue key ⟷ Freshworks ticket ID pairings and payload hashes.
+- `creation_intents`: Pre-POST remote creation reservations and marker recovery state.
+- `side_effect_intents`: Durable reservations for non-idempotent comment, attachment, and task writes.
+- `synced_tasks`: Jira subtasks ⟷ Freshservice child tasks hierarchy.
+- `synced_comments`: Bridged comment/note IDs, content hashes (for edit detection), and visibility flags.
+- `synced_attachments`: Transferred regular attachments and inline-image hash/ID registry.
+- `queue_jobs`: Asynchronous jobs, retry counters, and dead-letter queue.
+- `migration_tasks`: Historical migration progress, counters, and errors; no automatic checkpoint resume.
+- `polling_state`: Per-rule/direction incremental checkpoints, completed discovery times, reconciliation times, cooldowns, and errors.
+- `sync_logs`: Historical audit trails.
+
+#### Volume Permissions:
+`docker-compose.yml` mounts `./data:/app/data` (which exists in git checkouts via `data/.gitkeep`). The container runs as `node` (UID `1000`), so ensure the host `./data` directory is readable and writable by UID `1000`:
+
+```bash
+mkdir -p data
+sudo chown -R 1000:1000 data
+```
+
+Without this ownership on a bind mount, the container user cannot create or write `sync.db` (and its `-wal`/`-shm` files) and startup fails.
+
+---
+
+### Database Backups
+
+#### Built-in backups
+
+The service creates consistent online backups of the SQLite database (SQLite's backup API, safe while synchronization is running; no downtime).
+
+- **Location:** `backups/` next to the database file, i.e. `./data/backups` on the host with the default compose bind mount.
+- **File names:** `sync-YYYYMMDDTHHMMSSZ.db` (UTC). A backup is written to a hidden `.sync-....db.tmp` file and renamed when complete, with mode `0600`; leftover temp files are removed at startup.
+- **Schedule:** enabled by default, every 24 hours, keeping the newest 7. A timer checks every 10 minutes (first check about 2 minutes after startup) and backs up when the newest backup is older than the interval.
+- **Rotation:** only the newest N files matching the naming pattern are kept; other files in the directory are never touched.
+- **Settings:** Settings tab, "Database backup" card (enable, interval 1-168 hours, keep 1-90, "Back up now", list of backups). Failures are logged and raise a "Database backup failed" alert through the configured alert channels.
+- **Download:** the dashboard offers downloads only when `SETTINGS_ENCRYPTION_KEY` is set. Without it the file would contain the Jira and Freshworks credentials in plaintext. Each file is checked on its own: a backup written before the key was set (any stored credential not `enc:v1:`) stays non-downloadable (403) even after the key is configured; it rotates out normally. Even with the key, the file still contains ticket data (field snapshots, sync logs) in plaintext, so treat it as confidential.
+- **Keep the encryption key separately:** with encryption on, a backup is useless without the same `SETTINGS_ENCRYPTION_KEY`. Store the key in a password manager, not only in the server's `.env`. If it is lost anyway, see [Lost encryption key](#lost-encryption-key).
+- **Same disk:** these backups protect against corruption and mistakes, not against losing the disk. Use the off-site copy below.
+
+Manual hot backup (fallback, for example before an upgrade):
+
+```bash
+# Create an instantaneous consistent snapshot
+docker compose exec jira-freshservice-sync \
+  node -e "const Database = require('better-sqlite3'); const db = new Database('/app/data/sync.db'); db.backup('/app/data/manual-backup-' + Date.now() + '.db');"
+```
+
+Or from the host with the `sqlite3` CLI:
+```bash
+sqlite3 ./data/sync.db ".backup ./data/manual-backup-$(date +%Y%m%d%H%M%S).db"
+```
+
+Name manual files differently from `sync-*.db` so rotation and the off-site copy do not pick them up.
+
+#### Off-site copies with rclone
+
+The optional `backup-offsite` service in `docker-compose.yml` (image `rclone/rclone`, profile `offsite`) copies `./data/backups` to any rclone remote on a loop. It is not started by a plain `docker compose up -d`.
+
+1. **Create the remote.** Run `rclone config` (install rclone on the host, or `docker run --rm -it -v "$PWD/rclone:/config/rclone" rclone/rclone config`), choose `n` (new remote) and:
+   - Google Drive: type `drive`, scope `drive.file` (access only to files rclone creates).
+   - OneDrive: type `onedrive`.
+
+   You do not need a Google Cloud Console project or a Microsoft Entra app registration: rclone ships its own OAuth client. (For heavy use Google recommends your own client ID; it is optional.)
+2. **Headless server.** When `rclone config` asks "Use web browser to automatically authenticate?", answer `n`. On a machine with a browser run `rclone authorize "drive"` (or `rclone authorize "onedrive"`) and paste the printed token into the prompt.
+3. **Optional encryption.** Add a second remote of type `crypt` that wraps the drive remote (for example `gdrive:sync-hub-backups`) so the whole file is encrypted before upload, and use the crypt remote below. Back up the crypt passwords separately; without them the copies cannot be read.
+4. **Protect the config.** The config lives in `./rclone/rclone.conf` and contains OAuth tokens (the directory is git-ignored): `chmod 600 rclone/rclone.conf`.
+5. **Configure and start** (variables in `.env`, see `.env.example`):
+
+   ```bash
+   # .env
+   RCLONE_REMOTE=gdrive:sync-hub-backups   # remote:path, or a crypt remote
+   RCLONE_INTERVAL=3600                    # seconds between runs (default 3600)
+   RCLONE_KEEP_DAYS=30                     # delete remote copies older than this (default 30)
+
+   docker compose --profile offsite up -d
+   docker compose logs -f backup-offsite
+   ```
+
+The sidecar uses `rclone copy`, never `rclone sync`: if the local backup directory is emptied or lost, a sync would delete the cloud copies too. Remote retention is age-based instead: `rclone delete --min-age ${RCLONE_KEEP_DAYS}d` removes only `sync-*.db` files older than `RCLONE_KEEP_DAYS`. The sidecar mounts `./data` read-only and copies `./data/backups` from it (mounting `./data/backups` directly would make Docker create a root-owned directory the service could not write to).
+
+#### Restore procedure
+
+Restoring is manual and replaces the whole database.
+
+> [!WARNING]
+> A snapshot older than the latest state lacks the sync links and creation intents made after it, and its polling checkpoints are older. After the restore, polling may re-discover records that were already synchronized and create duplicate tickets or issues. Prefer the newest backup, and review before re-enabling integrations (see [Project Pitfalls](project-pitfalls.md)).
+
+1. Stop the service: `docker compose stop`.
+2. Move the current database files aside (do not delete them):
+   ```bash
+   mkdir -p data/replaced
+   mv data/sync.db data/sync.db-wal data/sync.db-shm data/replaced/ 2>/dev/null
+   ```
+3. Copy the chosen backup into place and fix ownership:
+   ```bash
+   cp data/backups/sync-20260101T020000Z.db data/sync.db   # or a file downloaded from the dashboard / cloud
+   sudo chown 1000:1000 data/sync.db
+   chmod 600 data/sync.db
+   ```
+4. Keep the same `SETTINGS_ENCRYPTION_KEY` as when the backup was made; with a different key the service refuses to start. If that key is lost, follow [Lost encryption key](#lost-encryption-key) after the restore.
+5. Recommended: disable all integrations before the first start so nothing syncs until you have checked the state:
+   ```bash
+   sqlite3 data/sync.db "UPDATE integrations SET enabled = 0"
+   ```
+6. Start the service: `docker compose up -d`.
+7. Review links, the queue and the logs, then re-enable the integrations one at a time and watch the first polling cycles for duplicates.
+
+#### Lost encryption key
+
+Nothing encrypted with a lost `SETTINGS_ENCRYPTION_KEY` can be decrypted again, neither in the database nor in backups made with it; the credentials have to be entered again. Starting with a new key fails with `Stored credentials could not be decrypted; check SETTINGS_ENCRYPTION_KEY` as long as a connection or the alert destinations are still encrypted with the old one. To move to a new key:
+
+1. Leave `SETTINGS_ENCRYPTION_KEY` empty in `.env` and recreate the container (`docker compose up -d --force-recreate jira-freshservice-sync`). The service starts: rules whose connection cannot be read are skipped, and no failure alert is sent while the alert destinations cannot be read.
+2. On the **Connections** tab, use **Replace configuration** on every connection marked **Configuration cannot be read**, entering all its fields and the secret again (confirm only if it is the site its synced records came from), or delete the ones no rule uses. See [Configuration](configuration.md#21-connections).
+3. On the **Alerts** tab, click **Discard saved destinations**.
+4. Put a new key in `.env` (and in the password manager) and recreate the container again. What was saved in steps 2 and 3 is stored in plaintext until this start encrypts it. Then add the alert destinations again.
+
+If the start in step 4 fails, a connection or the alert destinations still hold a value encrypted with the old key: go back to step 1. The legacy `jira_config` / `fresh_config` rows of earlier versions are not checked at startup and do not block it. Backups written with the old key still need it; after restoring one, repeat this procedure.
+
+### Database Size and VACUUM
+
+`VACUUM` is not scheduled: SQLite reuses freed pages, so at steady retention the file stops growing, and the retention purge runs `wal_checkpoint(TRUNCATE)` after deleting rows. To actually shrink the file, stop the service and run a one-off `sqlite3 ./data/sync.db "VACUUM;"` (free disk space of about the database size is required).

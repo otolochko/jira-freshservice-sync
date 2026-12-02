@@ -1,0 +1,2735 @@
+# Jira ⟷ Freshworks Sync Hub — REST API Reference
+
+The **Jira ⟷ Freshworks Sync Hub** exposes a RESTful management API and polling status endpoints built on Fastify. This document provides a comprehensive reference for all available endpoints, request/response schemas, validation rules, and integration examples.
+
+---
+
+## Table of Contents
+
+- [Overview & Conventions](#overview--conventions)
+  - [Base URLs & Routing Prefixes](#base-urls--routing-prefixes)
+  - [Authentication](#authentication)
+  - [Common Data Types & Enums](#common-data-types--enums)
+  - [Standard Error Format](#standard-error-format)
+- [System & Monitoring](#system--monitoring)
+  - [GET /api/health](#get-apihealth)
+  - [GET /api/health/details](#get-apihealthdetails)
+  - [GET /api/inbox](#get-apiinbox)
+  - [GET /api/metrics](#get-apimetrics)
+  - [GET /api/stats](#get-apistats)
+  - [GET /api/stats/daily](#get-apistatsdaily)
+  - [GET /api/stats/queue-hourly](#get-apistatsqueue-hourly)
+  - [GET /api/polling/status](#get-apipollingstatus)
+- [Connections](#connections)
+  - [GET /api/connections](#get-apiconnections)
+  - [POST /api/connections](#post-apiconnections)
+  - [PUT /api/connections/:id](#put-apiconnectionsid)
+  - [DELETE /api/connections/:id](#delete-apiconnectionsid)
+  - [POST /api/connections/:id/test](#post-apiconnectionsidtest)
+- [Settings & Notifications](#settings--notifications)
+  - [Saved Failure Alert Notifications](#saved-failure-alert-notifications)
+  - [GET /api/settings/notifications](#get-apisettingsnotifications)
+  - [POST /api/settings/notifications](#post-apisettingsnotifications)
+  - [POST /api/notifications/test](#post-apinotificationstest)
+  - [POST /api/notifications/discard](#post-apinotificationsdiscard)
+  - [GET /api/settings/retention](#get-apisettingsretention)
+  - [POST /api/settings/retention](#post-apisettingsretention)
+  - [GET /api/settings/maintenance](#get-apisettingsmaintenance)
+  - [POST /api/settings/maintenance](#post-apisettingsmaintenance)
+  - [GET /api/settings/backup](#get-apisettingsbackup)
+  - [POST /api/settings/backup](#post-apisettingsbackup)
+  - [POST /api/backups](#post-apibackups)
+  - [GET /api/backups/:name/download](#get-apibackupsnamedownload)
+- [Metadata Discovery (Wizard APIs)](#metadata-discovery-wizard-apis)
+  - [GET /api/jira/projects](#get-apijiraprojects)
+  - [GET /api/jira/issuetypes](#metadata-discovery-wizard-apis)
+  - [GET /api/jira/statuses](#metadata-discovery-wizard-apis)
+  - [GET /api/jira/priorities](#metadata-discovery-wizard-apis)
+  - [GET /api/jira/project/:key/details](#get-apijiraprojectkeydetails)
+  - [GET /api/fresh/metadata](#get-apifreshmetadata)
+- [Integration Rules Management](#integration-rules-management)
+  - [GET /api/integrations](#get-apiintegrations)
+  - [GET /api/integrations/templates](#get-apiintegrationstemplates)
+  - [POST /api/integrations/auto-map](#post-apiintegrationsauto-map)
+  - [GET /api/integrations/export](#get-apiintegrationsexport)
+  - [GET /api/integrations/:id/export](#get-apiintegrationsidexport)
+  - [POST /api/integrations/import](#post-apiintegrationsimport)
+  - [GET /api/integrations/:id](#get-apiintegrationsid)
+  - [POST /api/integrations](#post-apiintegrations)
+  - [POST /api/integrations/:id/resync](#post-apiintegrationsidresync)
+  - [POST /api/integrations/:id/poll](#post-apiintegrationsidpoll)
+  - [POST /api/integrations/:id/preview](#post-apiintegrationsidpreview)
+  - [GET /api/integrations/:id/creation-intents](#resolving-uncertain-remote-creations)
+  - [POST /api/integrations/:id/creation-intents/resolve](#resolving-uncertain-remote-creations)
+  - [DELETE /api/integrations/:id](#delete-apiintegrationsid)
+  - [POST /api/integrations/import/external](#post-apiintegrationsimportexternal)
+- [Historical Migration & Backfill Engine](#historical-migration--backfill-engine)
+  - [POST /api/migration/dry-run](#post-apimigrationdry-run)
+  - [POST /api/migration/start](#post-apimigrationstart)
+  - [GET /api/migration/tasks](#get-apimigrationtasks)
+  - [POST /api/migration/cancel/:id](#post-apimigrationcancelid)
+  - [DELETE /api/migration/tasks/:id](#delete-apimigrationtasksid)
+  - [POST /api/migration/clear](#post-apimigrationclear)
+- [Audit Logs & Manual Synchronization](#audit-logs--manual-synchronization)
+  - [GET /api/logs](#get-apilogs)
+  - [GET /api/logs/runs](#get-apilogsruns)
+  - [POST /api/sync/manual](#post-apisyncmanual)
+  - [GET /api/queue](#get-apiqueue)
+  - [POST /api/queue/retry-all](#post-apiqueueretry-all)
+  - [POST /api/queue/:id/retry](#post-apiqueueidretry)
+  - [DELETE /api/queue/failed](#delete-apiqueuefailed)
+  - [DELETE /api/queue/:id](#delete-apiqueueid)
+  - [GET /api/queue/jobs/:id](#get-apiqueuejobsid)
+  - [GET /api/links](#get-apilinks)
+  - [GET /api/integrations/:id/links](#get-apiintegrationsidlinks)
+  - [DELETE /api/integrations/:id/links/:linkId](#delete-apiintegrationsidlinkslinkid)
+  - [POST /api/integrations/:id/links](#post-apiintegrationsidlinks)
+  - [POST /api/integrations/:id/links/:linkId/unlink](#post-apiintegrationsidlinkslinkidunlink)
+  - [GET /api/integrations/:id/ignored-records](#get-apiintegrationsidignored-records)
+  - [DELETE /api/integrations/:id/ignored-records/:recordId](#delete-apiintegrationsidignored-recordsrecordid)
+- [Resolving uncertain remote creations](#resolving-uncertain-remote-creations)
+
+---
+
+## Overview & Conventions
+
+### Base URLs & Routing Prefixes
+
+By default, the server listens on `http://0.0.0.0:3000` (configurable via `HOST` and `PORT` environment variables).
+
+| Route Namespace | Base Path | Description |
+|---|---|---|
+| **Management API** | `/api` | Configuration, dynamic metadata discovery, integration rules, migration tasks, logs, and stats |
+
+Unless otherwise noted, all request bodies must be JSON with `Content-Type: application/json`. All responses return JSON with UTF-8 encoding.
+
+### Authentication
+
+All management endpoints except `GET /api/health`, `POST /api/login`, and `POST /api/logout` accept either:
+
+1. **Dashboard session cookie (`sync_hub_session`)**: obtained from `POST /api/login` (`HttpOnly`, `SameSite=Strict`, `Secure` over HTTPS, fixed TTL via `SESSION_TTL_HOURS`, default 24h, stored as a SHA-256 hash in SQLite and invalidated if `MANAGEMENT_API_TOKEN` changes). Cookie-authenticated state-changing requests (`POST`, `PUT`, `PATCH`, `DELETE`) also require an exact same-origin `Origin` header (`403` otherwise).
+2. **Bearer token header** (for scripts, `npm run test:live`, and `curl`):
+
+```http
+Authorization: Bearer <MANAGEMENT_API_TOKEN>
+```
+
+Bearer requests do not require an `Origin` header.
+
+Set `MANAGEMENT_API_TOKEN` before starting the server. Missing or invalid authentication returns `401` with `{ "error": "Management API authentication required" }`. Unauthenticated browser requests to `/` or `/index.html` redirect (`302`) to `/login`. The loopback-only bypass (`ALLOW_INSECURE_LOCAL=true`) skips login and Bearer checks on `127.0.0.1`/`::1`/`localhost`.
+
+The token is trimmed of surrounding whitespace before comparison. Failed authentication is limited per client IP: after 20 wrong tokens within 5 minutes across `POST /api/login` and `Authorization: Bearer` requests (counted from the first failure; missing/expired session cookies and empty login payloads are not counted) every further request from that IP, whatever its token, returns `429` with `{ "error": "Too many failed authentication attempts" }` and a `Retry-After` header (seconds) until the window ends. `GET /api/health` is exempt. Behind a reverse proxy set `TRUST_PROXY` so the limiter sees real client addresses and HTTPS `Secure` cookies / `Origin` checks work properly. State is in memory and resets on restart.
+
+Automatic sync is outbound polling. Inbound `/api/webhooks/*` receivers are removed; a webhook token is not used.
+
+### Common Data Types & Enums
+
+- **`SyncDirection`**: Direction of entity changes synchronization:
+  - `"BIDIRECTIONAL"`: Syncs updates from Jira to Freshworks and Freshworks to Jira.
+  - `"JIRA_TO_FRESH"`: Unidirectional sync from Jira to Freshworks.
+  - `"FRESH_TO_JIRA"`: Unidirectional sync from Freshworks to Jira.
+- **`ConflictResolution`**: Race condition resolution policy when both systems update concurrently:
+  - `"LAST_WINS"`: Most recent modification timestamp prevails (default).
+  - `"JIRA_WINS"`: Jira issue state overrides Freshworks ticket state.
+  - `"FRESH_WINS"`: Freshworks ticket state overrides Jira issue state.
+- **`FreshPlatform`**: Target Freshworks product:
+  - `"freshservice"` (ITSM)
+  - `"freshdesk"` (Customer Support)
+- **`NotificationChannel`**: Transport mechanism for failure alerts:
+  - `"SLACK"`: Formatted Slack attachments and block cards.
+  - `"TEAMS"`: Microsoft Teams MessageCard format.
+  - `"DISCORD"`: Discord incoming webhook with a rich embed and mentions disabled.
+  - `"GENERIC_WEBHOOK"`: Standard JSON POST alert payloads.
+- **`SyncLogStatus`**:
+  - `"SUCCESS"`, `"FAILED"`, `"SKIPPED"`, `"PENDING"`
+
+### Standard Error Format
+
+When an API request fails, the server responds with an appropriate HTTP status code (`400`, `401`, `404`, `409`, or `500`) and a JSON object containing the `error` message string:
+
+```json
+{
+  "error": "Invalid request body",
+  "details": {
+    "formErrors": [],
+    "fieldErrors": { "config": ["Invalid URL"] },
+    "fields": { "config.baseUrl": ["Invalid URL"] }
+  }
+}
+```
+
+`details.fieldErrors` groups issues by the first path segment only (everything inside `config` lands under `config`). `details.fields` is keyed by the **full path** (`config.baseUrl`, `config.email`, `name`; a body-level problem uses `_form`), with one list of messages per field, so a client can show each message next to its input. Messages never contain submitted values, so secrets are not echoed.
+
+When a Jira or Freshworks request behind a route fails (metadata lookups, migration dry-run and start), `error` is the sanitized reason, for example `HTTP 401 Authentication/Permission Denied: ...`: the HTTP status with the provider's detail, credentials redacted, at most 1000 characters. Unhandled errors answer `{ "error": "Internal server error" }`.
+
+---
+
+## System & Monitoring
+
+### GET /api/health
+
+Verifies server health, uptime, and operational readiness.
+
+- **Method**: `GET`
+- **Path**: `/api/health`
+- **Authentication**: None required
+- **Query Parameters**: None
+- **Request Body**: None
+
+#### Response (200 OK)
+
+```json
+{
+  "status": "ok",
+  "uptime": 12485.42,
+  "timestamp": "2026-11-05T14:30:00.000Z"
+}
+```
+
+#### Response (503 Service Unavailable)
+
+Returned when the SQLite probe (`SELECT 1`) fails. No error details are exposed publicly.
+
+```json
+{ "status": "error", "timestamp": "2026-11-05T14:30:00.000Z" }
+```
+
+#### Example cURL
+
+```bash
+curl -X GET http://localhost:3000/api/health
+```
+
+---
+
+### GET /api/health/details
+
+Detailed, read-only health evaluation. Requires the management token (Bearer or session cookie).
+
+- **Response**: `200` with `status` `ok` or `degraded`; `503` with `status: "error"` when the database does not answer.
+
+```json
+{
+  "status": "degraded",
+  "checkedAt": "2026-11-05T14:30:00.000Z",
+  "uptimeSeconds": 12485.4,
+  "problems": [{ "area": "queue", "message": "1 failed queue job needs attention" }],
+  "database": { "ok": true, "sizeBytes": 50331648, "walBytes": 4120032 },
+  "queue": { "pending": 3, "processing": 0, "failed": 1, "oldestDueAgeSeconds": 4 },
+  "rateLimits": [{ "connectionId": "c1", "name": "Freshservice prod", "provider": "fresh", "pausedUntil": "2026-11-05T14:34:00.000Z" }],
+  "polling": [{ "integrationId": "abc", "name": "IT desk", "direction": "JIRA_TO_FRESH", "lastCompletedAt": "2026-11-05T14:29:10.000Z", "lastError": null, "nextRunAt": "2026-11-05T14:31:10.000Z", "stale": false }],
+  "backups": { "supported": true, "enabled": true, "lastBackupAt": "2026-11-05T02:00:00.000Z", "lastError": null, "overdue": false },
+  "maintenance": { "paused": false, "since": null, "resumedAt": null },
+  "inbox": { "total": 2, "counts": { "system": 0, "rules": 0, "polling": 0, "intents": 0, "links": 1, "jobs": 1 }, "unavailable": [] }
+}
+```
+
+Problems are reported only for enabled integrations that have both connections and are inside their UTC operating schedule (polling does not run outside it), and only for the directions the rule still polls: a polling `lastError`, or no completed cycle for `max(3 x pollingIntervalSeconds, 600)` seconds; FAILED queue jobs; the oldest due PENDING job waiting more than 900 s (jobs of a rate-limited site are parked until its pause ends, so they are not due); and, when backups are enabled, a backup error or no backup for `2 x intervalHours` (or none at all after 30 minutes of uptime). `database.sizeBytes` is the SQLite file size from `page_count x page_size`; `database.walBytes` is the size of the `-wal` file (null for an in-memory database or when it does not exist). Any problem yields `degraded`. `rateLimits` lists the connections held back by a provider rate limit (an HTTP 429, or a Freshworks window whose budget the headers reported as used up), same-site siblings included; a pause alone is not a problem. Each integration row whose stored configuration cannot be parsed is one `rules` problem, whether the rule is enabled or not and also while sync is paused: `Rule "<name>" (<id>) has invalid configuration; polling and sync skip it. Restore the database from a backup to keep its synced pairs, or delete the rule on the Integrations tab (its pairs are forgotten)`. Saved alert destinations that cannot be read (setting `notification_config` encrypted while `SETTINGS_ENCRYPTION_KEY` is not set, or not valid) are one `alerts` problem, also while sync is paused, with the fixed text of [`GET /api/notifications`](#saved-failure-alert-notifications) (`Alert destinations cannot be read, so no failure alert is sent: …`). Each problem is `{ area, message }` with `area` one of `database`, `queue`, `polling`, `backups`, `rules`, `alerts`; the dashboard uses it to link to the tab where the operator can act (`rules` opens Integrations, `alerts` opens Alerts).
+
+`maintenance` is the [maintenance pause](#get-apisettingsmaintenance) (`{ paused: false, since: null, resumedAt: null }` in a `503` answer). While paused, polling and the queue wait on purpose: the `polling` rows keep their data with `stale: false` and raise no problem (not even a recorded `lastError`), and the oldest due job raises none however long it waits; `queue.oldestDueAgeSeconds` stays the raw age, and FAILED jobs, backups, the alert destinations and the database are still checked. The pause itself is not a problem, so it alone leaves `status` at `ok`. After a resume, polling staleness counts from `resumedAt` when that is later than `lastCompletedAt`, and the oldest due job counts as waiting at most since `resumedAt`, so the backlog has the usual 900 s to drain.
+
+A rule switched from bidirectional to one-way keeps the `polling_state` row of the dropped direction: `polling` still lists it, with `stale: false` and the `lastError` it last recorded, but it raises no problem, and `GET /api/metrics` does not export it. The row keeps the direction's checkpoint, so switching the rule back to bidirectional continues from it.
+
+`inbox` holds the counts of [`GET /api/inbox`](#get-apiinbox) (`total`, `counts`, `unavailable`), computed from the same database state as the rest of the report; the dashboard's Inbox badge reads it, so the badge costs no request of its own. It is absent from a `503` answer and `null` when the counts could not be computed (the server logs `Inbox summary failed`). Inbox items never change `status` or `problems`, and the two count different things: `"3 failed queue jobs need attention"` is one problem, while the Inbox counts each failed job once, under the pair or creation it belongs to or on its own, and also lists things that are not health problems (a missing `SETTINGS_ENCRYPTION_KEY`, rules without a connection, uncertain creations, pairs in review).
+
+---
+
+### GET /api/inbox
+
+Everything failing or blocked that needs an operator decision, across all integrations ([`inbox.ts`](../src/services/health/inbox.ts)); the dashboard shows it on the **Inbox** tab. Requires the management token. The route accepts no query parameters (any parameter returns 400 `{ "error": "Invalid inbox query" }`) and returns 503 `{ "error": "Database is not responding" }` when the database does not answer. It is read-only and makes no provider call.
+
+```json
+{
+  "total": 3,
+  "counts": { "system": 1, "rules": 0, "polling": 0, "intents": 0, "links": 1, "jobs": 1 },
+  "unavailable": [],
+  "checkedAt": "2026-11-05T14:30:00.000Z",
+  "items": {
+    "system": [{ "kind": "BACKUP_OVERDUE", "severity": "warning", "message": "Database backups are overdue" }],
+    "rules": [],
+    "polling": [],
+    "intents": [],
+    "links": [{
+      "id": "LINK_ID", "integrationId": "abc", "integrationName": "IT desk", "jiraIssueKey": "ITSM-104", "freshTicketId": 2048,
+      "lastSyncedAt": "2026-11-05T12:00:00.000Z", "jiraUrl": "https://example.atlassian.net/browse/ITSM-104", "freshUrl": "https://example.freshservice.com/helpdesk/tickets/2048",
+      "state": "MISSING_REMOTE", "pending": [], "missingRemote": { "since": "2026-11-05T13:00:00.000Z", "error": "Request failed with status code 404" },
+      "failedJobs": 1,
+      "jobs": [{ "id": "JOB_ID", "type": "POLL_SYNC", "attempts": 1, "maxAttempts": 5, "lastError": "Request failed with status code 404",
+        "updatedAt": "2026-11-05 13:00:00", "integrationId": "abc", "integrationName": "IT desk", "direction": "FRESH_TO_JIRA",
+        "jiraKey": null, "freshTicketId": 2048, "retryable": false, "note": "Push, retire or unlink the pair instead; a retry fails while a record is missing" }]
+    }],
+    "jobs": [{ "id": "JOB_ID_2", "type": "MANUAL_SYNC", "attempts": 3, "maxAttempts": 3, "lastError": "Request failed with status code 500",
+      "updatedAt": "2026-11-05 14:10:00", "integrationId": "abc", "integrationName": "IT desk", "direction": null,
+      "jiraKey": "ITSM-7", "freshTicketId": null, "retryable": false, "note": "A manual push is not replayed from the Inbox; push the pair again from its row" }]
+  }
+}
+```
+
+`total` is the sum of `counts`, one per item; it is the number on the dashboard's Inbox badge, which reads it from [`GET /api/health/details`](#get-apihealthdetails). The groups, in display order:
+
+| Group | One item per | Listed when |
+|---|---|---|
+| `system` | service problem | `ENCRYPTION_KEY_MISSING` (warning): `SETTINGS_ENCRYPTION_KEY` is not set. `ALERTS_UNREADABLE` (error): the saved alert destinations cannot be read, so no failure alert is sent (the `alerts` problem of `GET /api/health/details`, with the same message; also while sync is paused). `BACKUP_FAILED` (error) and `BACKUP_OVERDUE` (warning): the backup problems of `GET /api/health/details`, when backups are supported and enabled. `QUEUE_STALE` (warning): the oldest due `PENDING` job has waited more than 900 s (the same check as the health problem: never while sync is paused for maintenance, and counted from the resume after it). |
+| `rules` | rule | The rule has no Jira or no Freshworks connection (`missing`: `jira`, `fresh`) and is enabled, or has `PENDING`/`PROCESSING` jobs (`waitingJobs`) that the worker postpones until both connections are assigned. A disabled rule without jobs is a draft and is not listed. An integration row whose stored configuration cannot be parsed is always listed, enabled or not, with `invalid: true` and `missing: []`; polling and sync skip it, and its `waitingJobs` are not postponed. |
+| `polling` | rule and direction | Polling is expected (sync is not paused for maintenance, the rule is enabled, has both connections, is inside its UTC operating schedule and still polls this direction) and the direction's last cycle failed (`lastError`) or none completed within `max(3 x pollingIntervalSeconds, 600)` seconds (`stale`); one item when both apply. `connectionId` is the polled side: the Jira connection for `JIRA_TO_FRESH`, the Freshworks connection for `FRESH_TO_JIRA`. |
+| `intents` | unresolved creation intent | A create request was sent and its outcome is unknown (no recorded result, not rejected), and the intent is older than 15 minutes or the `POLL_SYNC` job of its source has failed. A younger intent is a creation in flight. |
+| `links` | pair | The pair is `NEEDS_REVIEW` or `MISSING_REMOTE` (at any age), or a comment, attachment or task delivery reserved for it by its own rule (`side_effect_intents`) is older than 15 minutes. |
+| `jobs` | `FAILED` job | The `FAILED` job belongs to no listed intent or pair. |
+
+Fifteen minutes is the job watchdog (`DEFAULT_JOB_TIMEOUT_MS`): no running job holds a reservation or an in-flight creation longer, so an older one is stuck.
+
+**Each failed job counts once.** A pair owns the `FAILED` jobs whose queue dedup key is one of its keys: the `POLL_SYNC` job of its Jira issue (`JIRA_TO_FRESH`), the `POLL_SYNC` job of its Freshworks ticket (`FRESH_TO_JIRA`) and its `RESYNC_LINK` job; an intent owns the `POLL_SYNC` job of its source. Pairs take their keys first. Owned jobs are listed under their owner (`failedJobs` is their exact number, `jobs` the newest three) and do not count in `counts.jobs`, which is `queue.failed` of the health report minus the owned jobs. A `MANUAL_SYNC` job has no dedup key, so it is always listed on its own, even when it names a listed pair.
+
+**Not listed:** pending work recorded only in the link metadata (a pending creation recovery, post-create step, Jira description repair or marker cleanup, fields Jira rejected): it has no timestamp, so stuck cannot be told from in flight; the sweep retries it and the Synced issues "Needs attention" filter (`GET /api/links?attention=1`) shows it. Also not listed: rate-limit pauses (they end on their own), resolved creation intents that were never linked, failed historical migrations, alert delivery failures, ignored records, and records skipped because another rule on the same site holds them.
+
+**Fields.** `items.system`: `{ kind, severity, message }`. `items.rules`: `{ integrationId, integrationName, enabled, missing, waitingJobs }`, plus `invalid: true` only for a row whose configuration cannot be parsed. `items.polling`: `{ integrationId, integrationName, direction, connectionId, connectionName, lastError, lastCompletedAt, stale }`. `items.intents`: `{ integrationId, integrationName (null when the rule is gone), ruleEnabled (false when the rule is gone or its row cannot be parsed), ruleDirection, direction, sourceId, sourceUrl, marker, createdAt (ISO), failedJobs, jobs }`; resolve one with [`POST /api/integrations/:id/creation-intents/resolve`](#resolving-uncertain-remote-creations). `items.links`: the row of [`GET /api/links`](#get-apilinks) (the same whitelist) plus `failedJobs` and `jobs`; unlike that list, `integrationName` is filled in for a rule whose row cannot be parsed. A job is `{ id, type, attempts, maxAttempts, lastError, updatedAt (SQLite UTC text, YYYY-MM-DD HH:MM:SS), integrationId, integrationName (null when the rule is gone), direction, jiraKey, freshTicketId, retryable, note }`; the entity ids are read from the payload on the server and the payload is never returned. Every stored error (backup, polling, missing record, job) is redacted as in `GET /api/queue`. A record URL is null when the connection is missing or its credentials cannot be read (encrypted rows without the key).
+
+**`retryable`** is true only for a `POLL_SYNC` job of an existing rule whose pair is neither `NEEDS_REVIEW` nor `MISSING_REMOTE`; the dashboard offers Retry only then. Otherwise `note` says why: "A manual push is not replayed from the Inbox; push the pair again from its row" (`MANUAL_SYNC`), "A resync is not replayed from the Inbox; the next sweep or a new resync runs the pair again" (`RESYNC_LINK`), "Only scheduled sync jobs can be retried here" (another type), "The rule of this job no longer exists", "The rule of this job has invalid configuration; restore or delete the rule first" (its row cannot be parsed; the job's `integrationName` is still filled in), "Resume the pair instead; a retry fails while it needs review", "Push, retire or unlink the pair instead; a retry fails while a record is missing". [`POST /api/queue/:id/retry`](#post-apiqueueidretry) itself does not check this flag.
+
+**Lists and order.** `items.intents`, `items.links` and `items.jobs` hold at most 100 entries each; `counts` stay exact. `system` follows the order of the kinds above, `rules` is sorted by name, `polling` by rule name and direction, `intents` oldest first, `links` in the order of `GET /api/links` (newest sync first), `jobs` newest update first.
+
+**`unavailable`** names the groups whose evaluation failed. Such a group counts 0 and has an empty list; the server logs `Inbox group could not be evaluated` with the group, and the error never reaches the response. The `FAILED` jobs its intents or pairs would own then count as jobs of their own, so each one still counts once.
+
+```bash
+curl -H "Authorization: Bearer $MANAGEMENT_API_TOKEN" http://localhost:3000/api/inbox
+```
+
+---
+
+### GET /api/metrics
+
+Prometheus text exposition format 0.0.4 (`Content-Type: text/plain; version=0.0.4; charset=utf-8`). Requires the management token. Gauges are computed from SQLite at scrape time; counters live in memory and reset on restart.
+
+| Metric | Type | Labels |
+|---|---|---|
+| `sync_hub_up` | gauge | none |
+| `sync_hub_maintenance_paused` | gauge | none (1 while sync is paused for maintenance) |
+| `sync_hub_maintenance_resumed_timestamp_seconds` | gauge | none (Unix time of the last resume after a maintenance pause, 0 before the first resume) |
+| `sync_hub_database_size_bytes` | gauge | `file` (`main`: allocated pages of the SQLite file; `wal`: write-ahead log, omitted for an in-memory database or when the file does not exist) |
+| `sync_hub_queue_jobs` | gauge | `status`, `type` |
+| `sync_hub_queue_oldest_due_job_age_seconds` | gauge | none |
+| `sync_hub_integrations` | gauge | `enabled` |
+| `sync_hub_integration_info` | gauge | `integration_id`, `name` |
+| `sync_hub_integration_active` | gauge | `integration_id` (1 when enabled, both connections assigned, inside the UTC operating schedule and sync is not paused for maintenance) |
+| `sync_hub_sync_links` | gauge | none |
+| `sync_hub_polling_last_success_timestamp_seconds` | gauge | `integration_id`, `direction` |
+| `sync_hub_polling_error` | gauge | `integration_id`, `direction` |
+| `sync_hub_rate_limit_pause_remaining_seconds` | gauge | `connection_id` (one series per connection, 0 when its site is not paused) |
+| `sync_hub_backup_last_success_timestamp_seconds` | gauge | none |
+| `sync_hub_queue_job_outcomes_total` | counter | `type`, `outcome` (`completed`, `failed`, `retried`, `deferred`) |
+| `sync_hub_rate_limit_pauses_total` | counter | `connection_id` (an untagged 429 counts on each connection of the integration) |
+
+`sync_hub_integrations`, `sync_hub_integration_info` and `sync_hub_integration_active` cover only the integrations whose stored configuration can be parsed; a row that cannot be parsed is left out of them and reported by `GET /api/health/details` as a `rules` problem.
+
+`sync_hub_polling_last_success_timestamp_seconds` and `sync_hub_polling_error` have one series per direction that a parsed integration polls (both for a bidirectional rule, one for a one-way rule), the same directions `GET /api/health/details` checks. A direction dropped from a rule is no longer exported, and neither are the polling states of a row that cannot be parsed. The series are exported whether or not the integration is enabled, has connections or is inside its schedule; join `sync_hub_integration_active` for that, as the [suggested alerts](deployment.md#monitoring) do.
+
+`failed` means a job moved to FAILED, `retried` means it was rescheduled and consumed an attempt, `deferred` means it was postponed without consuming one (429 pause of its connection, schedule deferral, missing connections or a connection that cannot be read). A maintenance pause counts no outcome: the worker claims no job while it lasts.
+
+`sync_hub_queue_oldest_due_job_age_seconds` and the `sync_hub_polling_*` gauges stay raw during a maintenance pause and after it: unlike `GET /api/health/details`, they do not count from the resume. Silence alerts built on them with `unless on() sync_hub_maintenance_paused == 1` while paused and with `unless on() (time() - sync_hub_maintenance_resumed_timestamp_seconds < 900)` for the 15 minutes after a resume that health gives the backlog (see [Deployment](deployment.md#monitoring)).
+
+```text
+# HELP sync_hub_up Whether the SQLite database answers queries (1) or not (0).
+# TYPE sync_hub_up gauge
+sync_hub_up 1
+# HELP sync_hub_queue_jobs Queue jobs by status and type.
+# TYPE sync_hub_queue_jobs gauge
+sync_hub_queue_jobs{status="PENDING",type="POLL_SYNC"} 3
+sync_hub_queue_jobs{status="FAILED",type="POLL_SYNC"} 1
+# HELP sync_hub_polling_error Whether the last polling cycle failed (1) or not (0).
+# TYPE sync_hub_polling_error gauge
+sync_hub_polling_error{integration_id="abc",direction="JIRA_TO_FRESH"} 0
+```
+
+Prometheus scrape configuration:
+
+```yaml
+scrape_configs:
+  - job_name: sync-hub
+    metrics_path: /api/metrics
+    authorization:
+      type: Bearer
+      credentials_file: /etc/prometheus/sync-hub-token
+    static_configs:
+      - targets: ['sync-hub:3000']
+```
+
+---
+
+### POST /api/login
+
+Validates the management token, creates a server-side session in SQLite, and sets the `sync_hub_session` `HttpOnly` cookie. Requires a matching same-origin `Origin` header (`403` otherwise) and shares the 20-failure/5-minute IP rate limiter.
+
+- **Method**: `POST`
+- **Path**: `/api/login`
+- **Authentication**: Public (rate-limited, same-origin `Origin` required)
+- **Request Body**: `{ "token": "<MANAGEMENT_API_TOKEN>" }`
+
+#### Response (200 OK)
+
+```json
+{
+  "authenticated": true,
+  "expiresAt": "2026-11-26T12:00:00.000Z"
+}
+```
+
+---
+
+### POST /api/logout
+
+Idempotently revokes the current session in SQLite (if present) and clears the `sync_hub_session` cookie. Requires a matching same-origin `Origin` header (`403` otherwise).
+
+- **Method**: `POST`
+- **Path**: `/api/logout`
+- **Authentication**: None required (same-origin `Origin` required)
+
+#### Response (200 OK)
+
+```json
+{
+  "ok": true
+}
+```
+
+---
+
+### GET /api/session
+
+Returns the active authentication mode for the current request (`session`, `bearer`, or `insecure_local`) and whether dashboard logout is applicable (`canLogout`).
+
+- **Method**: `GET`
+- **Path**: `/api/session`
+
+#### Response (200 OK)
+
+```json
+{
+  "authenticated": true,
+  "mode": "session",
+  "canLogout": true
+}
+```
+
+---
+
+### GET /api/stats
+
+Returns consolidated statistics across synced entities, active queue jobs, historical sync logs, and active integration configurations.
+
+- **Method**: `GET`
+- **Path**: `/api/stats`
+- **Query Parameters**: None
+- **Request Body**: None
+
+#### Response (200 OK)
+
+| Field | Type | Description |
+|---|---|---|
+| `syncLinksCount` | number | Total number of linked Jira Issue ⟷ Freshworks Ticket pairs |
+| `syncedTasksCount` | number | Total number of linked Jira Sub-tasks ⟷ Freshworks child Tasks |
+| `queuePendingCount` | number | Count of jobs currently `PENDING` or `PROCESSING` in the queue |
+| `queueFailedCount` | number | Count of permanently failed jobs, including fatal errors stopped before exhausting attempts |
+| `successLogsCount` | number | Total sync executions logged with `SUCCESS` status |
+| `errorLogsCount` | number | Total sync executions logged with `FAILED` status |
+| `activeIntegrationsCount` | number | Count of integration rules currently enabled (`enabled = 1`) |
+
+```json
+{
+  "syncLinksCount": 412,
+  "syncedTasksCount": 85,
+  "queuePendingCount": 2,
+  "queueFailedCount": 0,
+  "successLogsCount": 1845,
+  "errorLogsCount": 3,
+  "activeIntegrationsCount": 4
+}
+```
+
+#### Example cURL
+
+```bash
+curl -H "Authorization: Bearer $MANAGEMENT_API_TOKEN" -X GET http://localhost:3000/api/stats
+```
+
+---
+
+### GET /api/stats/daily
+
+Returns per-day aggregates of the sync log for the last `days` UTC calendar days, for the dashboard charts. Days without log entries are zero-filled.
+
+- **Method**: `GET`
+- **Path**: `/api/stats/daily`
+- **Query Parameters**: `days` (integer 1-90, default 14)
+- **Request Body**: None
+
+#### Response (200 OK)
+
+`days` holds exactly the requested number of entries, oldest first; the last entry is today (UTC). A day is `date(created_at)` of the log entry.
+
+| Field | Type | Description |
+|---|---|---|
+| `date` | string | UTC calendar day, `YYYY-MM-DD` |
+| `runs` | number | Distinct log runs with an entry that day |
+| `failedRuns` | number | Distinct runs with at least one `FAILED` entry that day |
+| `syncedItems` | number | Distinct records (Jira key, else Freshworks id) with a `SUCCESS` entry that day |
+| `syncs` | number | Entries with `SUCCESS` or `FAILED` status |
+| `failedSyncs` | number | Entries with `FAILED` status |
+| `jiraToFresh` | number | Distinct runs in the Jira to Freshworks direction |
+| `freshToJira` | number | Distinct runs in the Freshworks to Jira direction |
+
+```json
+{ "days": [ { "date": "2026-11-07", "runs": 0, "failedRuns": 0, "syncedItems": 0, "syncs": 0, "failedSyncs": 0, "jiraToFresh": 0, "freshToJira": 0 } ] }
+```
+
+An out-of-range or non-integer `days` returns `400` with `{ "error": "Invalid stats query" }`.
+
+#### Example cURL
+
+```bash
+curl -H "Authorization: Bearer $MANAGEMENT_API_TOKEN" "http://localhost:3000/api/stats/daily?days=7"
+```
+
+---
+
+### GET /api/stats/queue-hourly
+
+Returns the queue jobs finished in each of the last 24 UTC hours, for the throughput chart on the Queue page. Hours without finished jobs are zero-filled.
+
+- **Method**: `GET`
+- **Path**: `/api/stats/queue-hourly`
+- **Query Parameters**: None
+- **Request Body**: None
+
+#### Response (200 OK)
+
+`hours` holds 24 entries, oldest first; the last entry is the current (partial) hour. A job is counted in the hour of its `updated_at`. COMPLETED jobs are purged after the completed-job retention (`RETENTION_COMPLETED_JOBS_HOURS`, 24 h by default), so a shorter retention leaves the older hours empty; FAILED jobs that were retried or dismissed are no longer counted.
+
+| Field | Type | Description |
+|---|---|---|
+| `hour` | string | Start of the UTC hour, `YYYY-MM-DDTHH:00:00Z` |
+| `completed` | number | Jobs with status `COMPLETED` updated in that hour |
+| `failed` | number | Jobs with status `FAILED` updated in that hour |
+
+```json
+{ "hours": [ { "hour": "2026-11-30T11:00:00Z", "completed": 202, "failed": 0 } ] }
+```
+
+#### Example cURL
+
+```bash
+curl -H "Authorization: Bearer $MANAGEMENT_API_TOKEN" "http://localhost:3000/api/stats/queue-hourly"
+```
+
+---
+
+### GET /api/polling/status
+
+Returns `{ "states": PollingState[] }` for initialized integration/direction checkpoints. Requires management authentication. Each state contains `integrationId`, `direction`, `cursor`, `nextRunAt`, and optional `lastCompletedAt`, `lastReconciledAt` (last sweep of active linked pairs), `lastClosedReconciledAt` (last sweep of closed linked pairs), `lastError`. This reports discovery progress, not completion of queued destination writes. See [Scheduled Synchronization](polling.md#status-and-failures).
+
+---
+
+## Connections
+
+A connection is a named set of Jira or Freshworks credentials. Each integration rule references one Jira connection (`jiraConnectionId`) and one Freshworks connection (`freshConnectionId`). Credentials are stored in the `connections` table, encrypted when `SETTINGS_ENCRYPTION_KEY` is set. The API never returns `apiToken` or `apiKey`. See [Configuration](configuration.md#21-connections). All endpoints require management authentication.
+
+The earlier `GET/POST /api/settings/jira` and `GET/POST /api/settings/fresh` endpoints were removed.
+
+### GET /api/connections
+
+Lists connections, oldest first.
+
+- **Method**: `GET`
+- **Path**: `/api/connections`
+- **Query Parameters**: `type` (optional): `jira` or `fresh`. Any other value or any other parameter returns `400` with `{ "error": "Invalid connections query" }`.
+- **Request Body**: None
+
+#### Response (200 OK)
+
+```json
+{
+  "connections": [
+    {
+      "id": "3c2f0a38-6b1d-4a8e-9a57-0f0b2d6c9e11",
+      "name": "Company Jira",
+      "type": "jira",
+      "createdAt": "2026-11-01T09:00:00.000Z",
+      "updatedAt": "2026-11-01T09:00:00.000Z",
+      "usedBy": [
+        { "id": "7f8b9c1d-2e3a-4b5c-6d7e-8f9a0b1c2d3e", "name": "ITSM Incidents ⟷ Freshservice" }
+      ],
+      "config": {
+        "baseUrl": "https://company.atlassian.net",
+        "email": "sync-bot@company.com",
+        "serviceAccountId": "557058:c3029f62-8172-4d04-bf83-f8ac80234a91"
+      }
+    },
+    {
+      "id": "9d4e7b52-1c3a-4f60-8e2b-5a6c7d8e9f01",
+      "name": "Company Freshservice",
+      "type": "fresh",
+      "createdAt": "2026-11-01T09:05:00.000Z",
+      "updatedAt": "2026-11-01T09:05:00.000Z",
+      "usedBy": [],
+      "config": {
+        "platform": "freshservice",
+        "domain": "company.freshservice.com",
+        "serviceAgentId": 19000123456
+      }
+    }
+  ]
+}
+```
+
+`usedBy` lists the integrations (`id`, `name`) that reference the connection. `config` carries only the non-secret fields.
+
+A connection whose stored configuration cannot be read (encrypted while `SETTINGS_ENCRYPTION_KEY` is not set, or it does not decrypt or parse) does not fail the list: it is listed in its place, also with `?type=`, without `config` and with `unreadable: true` and the reason as `error`:
+
+```json
+{
+  "id": "5b7e2c90-4d1f-4a3b-8c6e-2f9a1b0d7e44",
+  "name": "Old Jira",
+  "type": "jira",
+  "createdAt": "2026-10-01T09:00:00.000Z",
+  "updatedAt": "2026-10-01T09:00:00.000Z",
+  "usedBy": [
+    { "id": "7f8b9c1d-2e3a-4b5c-6d7e-8f9a0b1c2d3e", "name": "ITSM Incidents ⟷ Freshservice" }
+  ],
+  "unreadable": true,
+  "error": "Jira connection \"Old Jira\" (5b7e2c90-4d1f-4a3b-8c6e-2f9a1b0d7e44) cannot be read: SETTINGS_ENCRYPTION_KEY is required to read stored credentials; start the service with the key they were saved with, or replace its configuration on the Connections tab"
+}
+```
+
+`error` is a fixed text built from the row, never the stored value. For a configuration that does not decrypt or parse it ends `cannot be read: its stored configuration is not valid; replace its configuration on the Connections tab, or restore the database from a backup` (`Freshworks connection …` for a Freshworks connection). Such a connection cannot be tested ([`409`](#post-apiconnectionsidtest)); its configuration can be replaced with [`PUT /api/connections/:id`](#put-apiconnectionsid), or it can be deleted ([Project Pitfalls §25](project-pitfalls.md)).
+
+#### Example cURL
+
+```bash
+curl -H "Authorization: Bearer $MANAGEMENT_API_TOKEN" -X GET "http://localhost:3000/api/connections?type=jira"
+```
+
+---
+
+### POST /api/connections
+
+Tests the credentials against the provider (Jira `/rest/api/3/myself`; Freshworks `/api/v2/agents/me`, with a ticket-fields fallback) and, only if the test succeeds, saves a new connection. When `serviceAccountId` (Jira) or `serviceAgentId` (Freshworks) is omitted it is filled in from the authenticated user/agent.
+
+- **Method**: `POST`
+- **Path**: `/api/connections`
+- **Headers**: `Content-Type: application/json`
+
+#### Request Body
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `type` | string | **Yes** | `"jira"` or `"fresh"` |
+| `name` | string | **Yes** | Display name, 1-120 characters |
+| `config` | object | **Yes** | Credentials; fields depend on `type`, see below |
+
+`config` for `type: "jira"`:
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `baseUrl` | string | **Yes** | Jira URL. By default only `https://*.atlassian.net` or `*.jira.com`; set `ALLOW_CUSTOM_PROVIDER_HOSTS=true` for self-hosted hosts |
+| `email` | string | **Yes** | Account email for basic authentication |
+| `apiToken` | string | **Yes** | Atlassian API token |
+| `serviceAccountId` | string | No | Atlassian Account ID of the bot, used to detect and prevent copied comment echoes. Resolved automatically when omitted |
+| `apiGateway` | boolean | No | Scoped API token / service account: the cloud ID is read from `<baseUrl>/_edge/tenant_info` (HTTPS `*.atlassian.net` only), stored as `cloudId` and every REST call goes through `https://api.atlassian.com/ex/jira/{cloudId}`. A failure returns `400 { "error": "Could not resolve the Jira cloud ID: …" }` before the credential test. A `cloudId` sent in the body is ignored |
+
+`config` for `type: "fresh"`:
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `domain` | string | **Yes** | Freshworks domain (e.g. `company.freshservice.com` or `company.freshdesk.com`); a full URL is reduced to its host. By default only `*.freshservice.com` or `*.freshdesk.com` |
+| `apiKey` | string | **Yes** | Freshworks API key |
+| `platform` | string | No | `"freshservice"` or `"freshdesk"` (default `"freshservice"`) |
+| `serviceAgentId` | number | No | ID of the bot agent in Freshworks to suppress copied comment echoes; also the requester of tickets created from Jira unless a mapping supplies `requester_id`/`email` (creation fails without it). Resolved automatically when omitted |
+
+```json
+{
+  "type": "jira",
+  "name": "Company Jira",
+  "config": {
+    "baseUrl": "https://company.atlassian.net",
+    "email": "sync-bot@company.com",
+    "apiToken": "ATATT3xFfGF0exampletoken1234567890abcdef"
+  }
+}
+```
+
+#### Responses
+
+- **201 Created**: Credentials verified and the connection saved. `user` is present for Jira connections, `agent` for Freshworks connections.
+  ```json
+  {
+    "success": true,
+    "connection": {
+      "id": "3c2f0a38-6b1d-4a8e-9a57-0f0b2d6c9e11",
+      "name": "Company Jira",
+      "type": "jira",
+      "createdAt": "2026-11-01T09:00:00.000Z",
+      "updatedAt": "2026-11-01T09:00:00.000Z",
+      "usedBy": [],
+      "config": {
+        "baseUrl": "https://company.atlassian.net",
+        "email": "sync-bot@company.com",
+        "serviceAccountId": "557058:c3029f62-8172-4d04-bf83-f8ac80234a91"
+      }
+    },
+    "user": {
+      "accountId": "557058:c3029f62-8172-4d04-bf83-f8ac80234a91",
+      "emailAddress": "sync-bot@company.com",
+      "displayName": "Jira Freshworks Sync Bot",
+      "active": true
+    }
+  }
+  ```
+- **400 Bad Request**: Invalid body (`{ "error": "Invalid request body", "details": { ... } }`, where `details.fields` names each failing field by its full path, e.g. `config.baseUrl`; see [Standard Error Format](#standard-error-format)) or the credential test failed; nothing is saved.
+  ```json
+  {
+    "error": "Connection failed: Client error - 401 Unauthorized"
+  }
+  ```
+
+#### Example cURL
+
+```bash
+curl -H "Authorization: Bearer $MANAGEMENT_API_TOKEN" -X POST http://localhost:3000/api/connections \
+  -H "Content-Type: application/json" \
+  -d '{
+    "type": "fresh",
+    "name": "Company Freshservice",
+    "config": {
+      "platform": "freshservice",
+      "domain": "company.freshservice.com",
+      "apiKey": "f8a9d1c3b4e5f6a7b8c9d0e1f2",
+      "serviceAgentId": 19000123456
+    }
+  }'
+```
+
+---
+
+### PUT /api/connections/:id
+
+Updates a connection and re-tests the merged credentials before saving. A blank or omitted `apiToken` / `apiKey` keeps the stored secret only while the credential target is unchanged (Jira: `baseUrl` and `email`, compared case-insensitively and ignoring trailing slashes; Freshworks: `domain` and `platform`). Changing the target without supplying a new secret returns `400` before any provider call, with the error under `details.fields['config.apiToken']` / `['config.apiKey']`, so the stored secret never reaches a different site. (A Jira `cloudId` is resolved from `baseUrl`, so the API gateway route reaches the same site as the URL.) The type of a connection cannot be changed, so `config` must use the fields of the stored type. The `config` object replaces the stored one (apart from the secret), so resend `serviceAccountId` / `serviceAgentId` to keep a custom value; when it is omitted it is resolved again from the authenticated user. A Jira `serviceAccountId` that is unchanged while `email` changes is also resolved again, since another account has another `accountId`. Resend `apiGateway: true` to keep a scoped-token connection on the gateway: without it `cloudId` is dropped. The cloud ID is read after the `400` and `409` checks, right before the credential test.
+
+**A connection whose configuration cannot be read** (listed with `unreadable: true` by [`GET /api/connections`](#get-apiconnections)) gets the same request body, but the body replaces its whole configuration: nothing stored is reused. `config` uses the fields of the connection's type and must carry the secret; a blank or omitted `apiToken` / `apiKey` returns `400` before any provider call (bodies under Responses below). Because its old site cannot be compared with the new one, a connection with sync links or non-rejected creation intents needs `confirmSiteChange: true` even for the same site (`409` with `requiresConfirmation` otherwise, also before any provider call); confirm only if it is the site those records were synchronized with. Then `apiGateway: true` resolves the cloud ID as usual, the credentials are tested (`400` when either fails, nothing changed) and one transaction writes the configuration. `serviceAccountId` / `serviceAgentId` come from the body or are filled in from the authenticated user/agent, as for a new connection, so enter the old bot ID when the test does not sign in as the bot. An omitted `name` keeps the current one. Without `SETTINGS_ENCRYPTION_KEY` the replacement is stored in plaintext, like every write without the key, and encrypted at the next start with the key. After the replacement the connection's links count for the new site in the same-site check ([Project Pitfalls §18, §25](project-pitfalls.md)).
+
+- **Method**: `PUT`
+- **Path**: `/api/connections/:id`
+- **Path Parameters**: `id` (string, required): connection UUID
+- **Headers**: `Content-Type: application/json`
+
+#### Request Body
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `name` | string | No | New display name (1-120 characters); omitted keeps the current name |
+| `config` | object | **Yes** | Same fields as in `POST /api/connections`, except the secret is optional (required when the stored configuration cannot be read) |
+| `confirmSiteChange` | boolean | No | Set `true` to confirm moving a connection that has synchronized records to a different site (Jira: `baseUrl`; Freshworks: `domain` or `platform`), or replacing the configuration of such a connection when it cannot be read |
+
+```json
+{
+  "name": "Company Jira (rotated token)",
+  "config": {
+    "baseUrl": "https://company.atlassian.net",
+    "email": "sync-bot@company.com",
+    "apiToken": ""
+  }
+}
+```
+
+#### Responses
+
+- **200 OK**: `{ "success": true, "connection": { ... }, "user": { ... } }` (`agent` instead of `user` for Freshworks). `connection` has the shape returned by `GET /api/connections`.
+- **400 Bad Request**: Invalid body, or `Connection failed: ...` when the merged credentials do not authenticate (nothing is changed). Replacing a configuration that cannot be read without its secret returns (`Enter the API key: …` under `config.apiKey` for Freshworks):
+  ```json
+  {
+    "error": "Invalid request body",
+    "details": {
+      "formErrors": [],
+      "fieldErrors": { "config": ["Enter the API token: the stored configuration of this connection cannot be read"] },
+      "fields": { "config.apiToken": ["Enter the API token: the stored configuration of this connection cannot be read"] }
+    }
+  }
+  ```
+- **404 Not Found**: `{ "error": "Connection not found" }`, also returned when the connection was deleted while its credentials were being verified (it is never re-created).
+- **409 Conflict**: `{ "error": "This connection already has synchronized records; ...", "requiresConfirmation": true }` when the site changes (Jira `baseUrl`, compared case-insensitively and ignoring trailing slashes; Freshworks `domain` or `platform`; `email` is not part of it) while the connection has sync links or non-rejected creation intents, and `confirmSiteChange` is not `true`. The check runs after the secret check and before any provider call. Resend the request with `confirmSiteChange: true` only if it is the same site under a new address, since existing links would otherwise pair with unrelated records. Credential-only edits (name, email, secret, `serviceAccountId` / `serviceAgentId`) are never affected.
+- **409 Conflict** (replacing a configuration that cannot be read): when the connection has sync links or non-rejected creation intents and `confirmSiteChange` is not `true`, checked before any provider call and again in the transaction (records gained meanwhile):
+  ```json
+  {
+    "error": "This connection has synchronized records, and its stored configuration cannot be read, so the new site cannot be compared with the old one. Confirm only if it is the site those records were synchronized with.",
+    "requiresConfirmation": true
+  }
+  ```
+  `{ "error": "Connection was modified concurrently; retry the update" }` when the connection can be read by the time the transaction runs (another replacement got there first); nothing is written.
+
+Changing the credentials of a connection takes effect for all integrations that use it. The in-process client for that connection is rebuilt on the next sync.
+
+#### Example cURL
+
+```bash
+curl -H "Authorization: Bearer $MANAGEMENT_API_TOKEN" -X PUT http://localhost:3000/api/connections/3c2f0a38-6b1d-4a8e-9a57-0f0b2d6c9e11 \
+  -H "Content-Type: application/json" \
+  -d '{ "config": { "baseUrl": "https://company.atlassian.net", "email": "sync-bot@company.com", "apiToken": "ATATT3xFfGF0newtoken..." } }'
+```
+
+---
+
+### DELETE /api/connections/:id
+
+Deletes a connection that no integration references.
+
+- **Method**: `DELETE`
+- **Path**: `/api/connections/:id`
+- **Request Body**: None
+
+#### Responses
+
+- **200 OK**: `{ "success": true }`
+- **404 Not Found**: `{ "error": "Connection not found" }`
+- **409 Conflict**: an integration still references the connection. Nothing is deleted.
+  ```json
+  {
+    "error": "Connection is used by integrations: ITSM Incidents ⟷ Freshservice",
+    "usedBy": [
+      { "id": "7f8b9c1d-2e3a-4b5c-6d7e-8f9a0b1c2d3e", "name": "ITSM Incidents ⟷ Freshservice" }
+    ]
+  }
+  ```
+
+#### Example cURL
+
+```bash
+curl -H "Authorization: Bearer $MANAGEMENT_API_TOKEN" -X DELETE http://localhost:3000/api/connections/9d4e7b52-1c3a-4f60-8e2b-5a6c7d8e9f01
+```
+
+---
+
+### POST /api/connections/:id/test
+
+Re-tests the stored credentials of a connection against the provider. Nothing is changed.
+
+- **Method**: `POST`
+- **Path**: `/api/connections/:id/test`
+- **Request Body**: None
+
+#### Responses
+
+- **200 OK**: `{ "success": true, "user": { ... } }` for Jira, `{ "success": true, "agent": { ... } }` for Freshworks.
+- **400 Bad Request**: `{ "error": "Connection failed: ..." }`
+- **404 Not Found**: `{ "error": "Connection not found" }`
+- **409 Conflict**: the stored configuration cannot be read, so there is nothing to test and no provider is called: `{ "error": "Jira connection \"<name>\" (<id>) cannot be read: …" }` (or `Freshworks connection …`; the `error` of the [unreadable row](#get-apiconnections)). Replace the configuration with [`PUT /api/connections/:id`](#put-apiconnectionsid).
+
+#### Example cURL
+
+```bash
+curl -H "Authorization: Bearer $MANAGEMENT_API_TOKEN" -X POST http://localhost:3000/api/connections/3c2f0a38-6b1d-4a8e-9a57-0f0b2d6c9e11/test
+```
+
+---
+
+## Settings & Notifications
+
+### Saved Failure Alert Notifications
+
+The dashboard uses a collection of named destinations. Each configured enabled destination receives matching failures independently. An existing singleton configuration with a saved webhook is automatically preserved as one record on first access. All endpoints require management authentication.
+
+| Method | Endpoint | Result |
+|---|---|---|
+| `GET` | `/api/notifications` | `200 { "notifications": [...] }` with all saved records (`{ "notifications": [], "unreadable": true, "error": "..." }` while they cannot be read) |
+| `GET` | `/api/notifications/:id` | `200` with one safe record |
+| `POST` | `/api/notifications` | `201` with the created safe record |
+| `PUT` | `/api/notifications/:id` | `200` with the updated safe record |
+| `DELETE` | `/api/notifications/:id` | `200 { "success": true }` |
+| `POST` | `/api/notifications/:id/test` | `200 { "success": true }` or `{ "success": false, "error": "..." }` |
+| `POST` | `/api/notifications/discard` | `200 { "success": true }`; see [below](#post-apinotificationsdiscard) |
+
+Unknown record IDs return `404`. Creating/updating validates the same public HTTPS webhook target rules as the legacy settings endpoint. Invalid bodies return `400 { "error": "Invalid request body", "details": { "formErrors": [], "fieldErrors": { ... } } }` without echoing submitted secrets.
+
+Create/update body:
+
+```json
+{
+  "name": "Operations Discord",
+  "enabled": true,
+  "channel": "DISCORD",
+  "webhookUrl": "https://discord.com/api/webhooks/WEBHOOK_ID/WEBHOOK_TOKEN",
+  "notifyOnFailure": true,
+  "notifyOnPermanentFailOnly": false
+}
+```
+
+`name` is required (trimmed, 1–120 characters), as is the boolean `enabled`. `channel` is required: `SLACK`, `TEAMS`, `DISCORD`, or `GENERIC_WEBHOOK`. The two filter preferences default to `true` when omitted. Boolean fields must be JSON booleans, including `false`, rather than strings. Create requires a nonblank webhook URL even for a disabled record; on update, an empty/omitted URL preserves only that record's saved secret. Updates keep the ID and creation timestamp.
+
+A safe record returned by list/create/update has this shape:
+
+```json
+{
+  "id": "6d1314eb-a8e1-4540-a16e-79c38425ba69",
+  "name": "Operations Discord",
+  "enabled": true,
+  "channel": "DISCORD",
+  "webhookUrl": "",
+  "webhookConfigured": true,
+  "webhookUrlMasked": "https://discord.com/…OKEN",
+  "notifyOnFailure": true,
+  "notifyOnPermanentFailOnly": false,
+  "createdAt": "2026-11-12T16:00:00.000Z",
+  "updatedAt": "2026-11-12T16:00:00.000Z"
+}
+```
+
+**Saved destinations that cannot be read.** When the setting `notification_config` is encrypted while `SETTINGS_ENCRYPTION_KEY` is not set, does not decrypt or parse, or has another shape (an element that is not an object with a string `id`, or a `webhookUrl` that is not a string), nothing is written to it until it is discarded, no failure alert is sent, and `GET /api/notifications` answers `200`:
+
+```json
+{
+  "notifications": [],
+  "unreadable": true,
+  "error": "Alert destinations cannot be read, so no failure alert is sent: SETTINGS_ENCRYPTION_KEY is required to read stored credentials; start the service with the key they were saved with, or discard them on the Alerts tab"
+}
+```
+
+For a value that does not decrypt, parse or have the right shape, `error` ends `…: their stored configuration is not valid; discard them on the Alerts tab, or restore the database from a backup`. The text is fixed and never quotes the stored value. Every other notification route (`GET`/`PUT`/`DELETE /api/notifications/:id`, `POST /api/notifications`, `POST /api/notifications/:id/test`, and the legacy `GET`/`POST /api/settings/notifications` and `POST /api/notifications/test`) then answers `409 { "error": "<the same text>" }` before anything is read or written; a body that fails validation (`400 Invalid request body`) still gets its `400` first, while the handlers' own `Webhook URL is required` checks come after the `409`. Start the service with the key they were saved with, or replace them with none through [`POST /api/notifications/discard`](#post-apinotificationsdiscard). A missing setting or JSON `null` means no destinations, and the legacy single-object form is still upgraded. The same text is the `alerts` problem of [`GET /api/health/details`](#get-apihealthdetails) and the `ALERTS_UNREADABLE` item of [`GET /api/inbox`](#get-apiinbox); the alert service logs it once (again only after the destinations loaded in between) and sends nothing, without failing the caller.
+
+Use the returned `id` to edit, delete, or test a specific record. Tests use the saved URL and can run while automatic delivery is disabled. Deleting a record removes its saved secret; deleting the last record leaves an empty list after restart. The following legacy endpoints remain first-record compatibility aliases and do not manage the entire list.
+
+---
+
+### GET /api/settings/notifications
+
+Legacy compatibility endpoint: retrieves the first saved destination’s failure alerting configuration, or disabled defaults if none exists. Use `GET /api/notifications` to list every saved destination.
+
+The stored webhook URL is a secret and is never returned: `webhookUrl` is always empty, `webhookConfigured` tells whether one is stored and `webhookUrlMasked` shows its origin and last four characters.
+
+- **Method**: `GET`
+- **Path**: `/api/settings/notifications`
+- **Query Parameters**: None
+- **Request Body**: None
+
+#### Response (200 OK)
+
+```json
+{
+  "enabled": true,
+  "channel": "SLACK",
+  "webhookUrl": "",
+  "webhookConfigured": true,
+  "webhookUrlMasked": "https://hooks.slack.com/…XXXX",
+  "notifyOnFailure": true,
+  "notifyOnPermanentFailOnly": true
+}
+```
+
+#### Response (409 Conflict)
+
+Returned while the saved destinations [cannot be read](#saved-failure-alert-notifications): `{ "error": "Alert destinations cannot be read, so no failure alert is sent: …" }`.
+
+#### Example cURL
+
+```bash
+curl -H "Authorization: Bearer $MANAGEMENT_API_TOKEN" -X GET http://localhost:3000/api/settings/notifications
+```
+
+---
+
+### POST /api/settings/notifications
+
+Legacy compatibility endpoint: updates the first saved destination (or creates one if none exists) and preserves the remaining destinations. Use `POST /api/notifications` to add a separate record, and `PUT /api/notifications/:id` to edit one by ID.
+
+- **Method**: `POST`
+- **Path**: `/api/settings/notifications`
+- **Headers**: `Content-Type: application/json`
+
+#### Request Body
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `enabled` | boolean | **Yes** | Enables or disables outbound alert delivery |
+| `channel` | string | No | Target transport: `"SLACK"`, `"TEAMS"`, `"DISCORD"`, or `"GENERIC_WEBHOOK"` (default: `"SLACK"`) |
+| `webhookUrl` | string | Conditional | Destination incoming webhook URL (mandatory when `enabled` is `true` and none is stored). An empty value keeps the stored URL. Must be HTTPS on a public host name unless `ALLOW_CUSTOM_PROVIDER_HOSTS=true`; redirects are not followed. |
+| `notifyOnFailure` | boolean | No | Default `true`; setting `false` suppresses failure alerts |
+| `notifyOnPermanentFailOnly` | boolean | No | Default `true`; only permanent failures are sent unless explicitly `false` |
+
+```json
+{
+  "enabled": true,
+  "channel": "SLACK",
+  "webhookUrl": "https://hooks.slack.com/services/T00000000/B00000000/XXXXXXXXXXXXXXXXXXXXXXXX",
+  "notifyOnFailure": true,
+  "notifyOnPermanentFailOnly": true
+}
+```
+
+#### Responses
+
+- **200 OK**:
+  ```json
+  {
+    "success": true
+  }
+  ```
+- **400 Bad Request**:
+  ```json
+  {
+    "error": "Webhook URL is required when notifications are enabled"
+  }
+  ```
+- **409 Conflict**: the saved destinations [cannot be read](#saved-failure-alert-notifications); nothing is written: `{ "error": "Alert destinations cannot be read, so no failure alert is sent: …" }`.
+
+#### Example cURL
+
+```bash
+curl -H "Authorization: Bearer $MANAGEMENT_API_TOKEN" -X POST http://localhost:3000/api/settings/notifications \
+  -H "Content-Type: application/json" \
+  -d '{
+    "enabled": true,
+    "channel": "SLACK",
+    "webhookUrl": "https://hooks.slack.com/services/T00000000/B00000000/XXXXXXXXXXXXXXXXXXXXXXXX",
+    "notifyOnFailure": true,
+    "notifyOnPermanentFailOnly": true
+  }'
+```
+
+---
+
+### POST /api/notifications/test
+
+Legacy compatibility endpoint: triggers an immediate test alert to the first saved destination. Use `POST /api/notifications/:id/test` to choose a saved destination explicitly.
+
+- **Method**: `POST`
+- **Path**: `/api/notifications/test`
+- **Headers**: `Content-Type: application/json`
+- **Request Body**: None
+
+#### Responses
+
+- **200 OK (Success)**:
+  ```json
+  {
+    "success": true
+  }
+  ```
+- **200 OK (Failed Upstream Delivery)**:
+  ```json
+  {
+    "success": false,
+    "error": "Webhook delivery failed; check the destination and try again"
+  }
+  ```
+- **409 Conflict**: the saved destinations [cannot be read](#saved-failure-alert-notifications); nothing is sent: `{ "error": "Alert destinations cannot be read, so no failure alert is sent: …" }`.
+
+#### Example cURL
+
+```bash
+curl -H "Authorization: Bearer $MANAGEMENT_API_TOKEN" -X POST http://localhost:3000/api/notifications/test
+```
+
+---
+
+### POST /api/notifications/discard
+
+Replaces saved alert destinations that [cannot be read](#saved-failure-alert-notifications) with none, so new ones can be added without the key they were saved with. Their webhook URLs are lost: add the destinations again afterwards. If the service only lacks the `SETTINGS_ENCRYPTION_KEY` they were saved with, start it with that key instead. The dashboard offers it on the Alerts tab as **Discard saved destinations**.
+
+- **Method**: `POST`
+- **Path**: `/api/notifications/discard`
+- **Request Body**: None
+
+#### Responses
+
+- **200 OK**: the destinations could not be read and were replaced with an empty list.
+  ```json
+  {
+    "success": true
+  }
+  ```
+- **409 Conflict**: the destinations can be read (or none are saved); nothing is changed.
+  ```json
+  {
+    "error": "Alert destinations can be read; delete them one at a time"
+  }
+  ```
+
+#### Example cURL
+
+```bash
+curl -H "Authorization: Bearer $MANAGEMENT_API_TOKEN" -X POST http://localhost:3000/api/notifications/discard
+```
+
+---
+
+### GET /api/settings/retention
+
+Returns the effective number of days sync log entries are kept and where the value comes from.
+
+- **Method**: `GET`
+- **Path**: `/api/settings/retention`
+- **Response** (`200 OK`): `{ "logsDays": 30, "source": "default" }`. `source` is `settings` (saved in the dashboard), `environment` (`RETENTION_LOGS_DAYS`) or `default`.
+
+---
+
+### POST /api/settings/retention
+
+Saves the log retention in days. It applies at the next hourly cleanup; saving does not purge anything.
+
+- **Method**: `POST`
+- **Path**: `/api/settings/retention`
+- **Body**: `{ "logsDays": 14 }`. `logsDays` must be an integer from 1 to 365.
+- **Response** (`200 OK`): `{ "success": true, "logsDays": 14, "source": "settings" }`
+- **Validation**: any other body answers `400 { "error": "Invalid request body", "details": ... }`.
+
+---
+
+### GET /api/settings/maintenance
+
+Returns the maintenance pause (setting `maintenance_paused`, [`maintenance.ts`](../src/db/maintenance.ts)).
+
+- **Method**: `GET`
+- **Path**: `/api/settings/maintenance`
+- **Response** (`200 OK`): `{ "paused": true, "since": "2026-11-05T14:00:00.000Z", "resumedAt": null }`. `since` is when the current pause began (null when not paused), `resumedAt` when the last pause ended (null before the first resume). A missing or unreadable setting reads as `{ "paused": false, "since": null, "resumedAt": null }`.
+
+---
+
+### POST /api/settings/maintenance
+
+Pauses or resumes sync for maintenance. Rules keep their `enabled` flag. The state is stored in SQLite, so a restart keeps it (the server logs a warning at startup while paused).
+
+- **Held:** polling starts no pass (a running direction stops at its next page without completing, so its checkpoint stays), the queue worker claims no job (waiting jobs use no attempt) and historical migrations wait before their next page or item. These background loops write nothing to Jira or Freshworks until the resume, except work that was already running when the pause started: a queue job finishes, and so does a migration item whose sync had begun (fields, comments, attachments, sub-tasks).
+- **Queued:** manual pushes, resyncs, retries, `POST /api/sync/manual`, creation-intent resolutions and the initial sync of a manual link are accepted; their jobs wait in the queue until the resume.
+- **Refused with 409:** `POST /api/migration/start` (a dry run is allowed), Poll Now (`POST /api/integrations/:id/poll`) and a manual link with pairing artifacts (`POST /api/integrations/:id/links` with `pairingArtifacts` true, the default), whose ID fields, remote link and pairing comment and note would be written to Jira and Freshworks inside the request. A manual link with `pairingArtifacts: false` only reads both records and is accepted.
+- **Not held:** read-only requests (connection tests, metadata, rule previews, dry runs, the record reads of a manual link without artifacts or of retiring a pair) still call the providers.
+
+- **Method**: `POST`
+- **Path**: `/api/settings/maintenance`
+- **Body**: `{ "paused": true }` (no other field).
+- **Response** (`200 OK`): `{ "success": true, "paused": true, "since": "2026-11-05T14:00:00.000Z", "resumedAt": null }`. Pausing while paused keeps the original `since`; resuming sets `since` to null and `resumedAt` to now; resuming while not paused changes nothing.
+- **Validation**: any other body answers `400 { "error": "Invalid request body", "details": ... }`.
+
+```bash
+curl -H "Authorization: Bearer $MANAGEMENT_API_TOKEN" -H "Content-Type: application/json" \
+  -X POST http://localhost:3000/api/settings/maintenance -d '{"paused": true}'
+```
+
+---
+
+### GET /api/settings/backup
+
+Returns the backup configuration, the backup state and the list of existing backups (newest first).
+
+- **Method**: `GET`
+- **Path**: `/api/settings/backup`
+- **Response** (`200 OK`):
+  ```json
+  {
+    "config": { "enabled": true, "intervalHours": 24, "keep": 7 },
+    "supported": true,
+    "downloadAllowed": false,
+    "directory": "/app/data/backups",
+    "running": false,
+    "lastError": null,
+    "backups": [{ "name": "sync-20260101T020000Z.db", "size": 1048576, "createdAt": "2026-01-01T02:00:00.000Z", "downloadable": false }]
+  }
+  ```
+  `downloadAllowed` is `true` only when `SETTINGS_ENCRYPTION_KEY` is set; `downloadable` is additionally `false` for a backup whose stored credentials are not all encrypted (made before the key was set). `directory` is the path inside the service's file system.
+
+---
+
+### POST /api/settings/backup
+
+Saves the backup configuration (`backup_config`).
+
+- **Method**: `POST`
+- **Path**: `/api/settings/backup`
+- **Body**: `{ "enabled": true, "intervalHours": 24, "keep": 7 }`. `intervalHours` is an integer from 1 to 168, `keep` an integer from 1 to 90.
+- **Response** (`200 OK`): same shape as `GET /api/settings/backup`.
+- **Validation**: invalid input answers `400 { "error": "..." }`.
+
+---
+
+### POST /api/backups
+
+Creates a backup now.
+
+- **Method**: `POST`
+- **Path**: `/api/backups`
+- **Body**: `{}`
+- **Response** (`201 Created`): `{ "backup": { "name": "sync-20260101T020000Z.db", "size": 1048576, "createdAt": "2026-01-01T02:00:00.000Z" } }`
+- **Errors**: `409 { "error" }` when a backup is already running, `400 { "error" }` when backups are not supported, `500 { "error" }` when the backup fails.
+
+---
+
+### GET /api/backups/:name/download
+
+Downloads one backup file (`Content-Disposition: attachment`).
+
+- **Method**: `GET`
+- **Path**: `/api/backups/:name/download`
+- **Response** (`200 OK`): the SQLite file bytes.
+- **Errors**: `403 { "error" }` when `SETTINGS_ENCRYPTION_KEY` is not set, or when this backup was written before it was set (its credentials are plaintext), `404 { "error" }` when no backup has that name. The file still contains ticket data in plaintext even with the key.
+
+---
+
+## Metadata Discovery (Wizard APIs)
+
+Every metadata endpoint needs a `connectionId` query parameter: the ID of a Jira connection for `/api/jira/*` and of a Freshworks connection for `/api/fresh/metadata` (see [Connections](#connections)). The wizard passes the connection chosen for the integration. A missing parameter returns `400 { "error": "connectionId query parameter is required" }`; an unknown ID or one of the wrong type returns `400 { "error": "connectionId does not refer to a Jira connection" }` (or `... a Freshworks connection`).
+
+Additional global Jira catalogs use the same authentication and `connectionId` requirement as `/api/jira/projects`:
+
+| Method | Path | Success response |
+|---|---|---|
+| `GET` | `/api/jira/issuetypes` | `{ "issueTypes": [...] }` |
+| `GET` | `/api/jira/statuses` | `{ "statuses": [...] }` |
+| `GET` | `/api/jira/priorities` | `{ "priorities": [...] }` |
+
+
+These endpoints query upstream Atlassian and Freshworks instances live to populate dropdowns and mapping matrices in the UI setup wizard.
+
+### GET /api/jira/projects
+
+Fetches all accessible Jira projects via Jira REST API `/rest/api/3/project`.
+
+- **Method**: `GET`
+- **Path**: `/api/jira/projects`
+- **Query Parameters**: `connectionId` (string, required): Jira connection ID
+- **Request Body**: None
+
+#### Responses
+
+- **200 OK**:
+  ```json
+  {
+    "projects": [
+      {
+        "id": "10001",
+        "key": "ITSM",
+        "name": "IT Service Management",
+        "projectTypeKey": "service_desk",
+        "simplified": false,
+        "avatarUrls": {
+          "48x48": "https://company.atlassian.net/rest/api/3/universal_avatar/view/type/project/avatar/10400"
+        }
+      },
+      {
+        "id": "10002",
+        "key": "DEV",
+        "name": "Software Engineering",
+        "projectTypeKey": "software",
+        "simplified": false
+      }
+    ]
+  }
+  ```
+- **400 Bad Request**: `connectionId` is missing or does not refer to a Jira connection.
+- **500 Internal Server Error**: Jira API request failure.
+
+#### Example cURL
+
+```bash
+curl -H "Authorization: Bearer $MANAGEMENT_API_TOKEN" -X GET "http://localhost:3000/api/jira/projects?connectionId=$JIRA_CONNECTION_ID"
+```
+
+---
+
+### GET /api/jira/project/:key/details
+
+Performs parallel lookups to retrieve:
+1. Project details and issue types (`/rest/api/3/project/:key`)
+2. Workflow statuses per issue type (`/rest/api/3/project/:key/statuses`)
+3. Jira field schema definitions (`/rest/api/3/field`)
+4. Assignable users in the project (`/rest/api/3/user/assignable/search?project=:key`)
+
+- **Method**: `GET`
+- **Path**: `/api/jira/project/:key/details`
+- **Path Parameters**:
+  - `key` (string, required): Jira project key (e.g. `ITSM`)
+- **Query Parameters**: `connectionId` (string, required): Jira connection ID
+- **Request Body**: None
+
+#### Responses
+
+- **200 OK**:
+  ```json
+  {
+    "project": {
+      "id": "10001",
+      "key": "ITSM",
+      "name": "IT Service Management",
+      "issueTypes": [
+        { "id": "10005", "name": "Incident", "subtask": false },
+        { "id": "10006", "name": "Service Request", "subtask": false },
+        { "id": "10007", "name": "Sub-task", "subtask": true }
+      ]
+    },
+    "statuses": [
+      {
+        "id": "10005",
+        "name": "Incident",
+        "statuses": [
+          { "id": "1", "name": "Open", "statusCategory": { "key": "new" } },
+          { "id": "3", "name": "In Progress", "statusCategory": { "key": "indeterminate" } },
+          { "id": "5", "name": "Resolved", "statusCategory": { "key": "done" } },
+          { "id": "6", "name": "Closed", "statusCategory": { "key": "done" } }
+        ]
+      }
+    ],
+    "fields": [
+      { "id": "summary", "name": "Summary", "custom": false, "schema": { "type": "string" } },
+      { "id": "description", "name": "Description", "custom": false, "schema": { "type": "string" } },
+      { "id": "priority", "name": "Priority", "custom": false, "schema": { "type": "priority" } },
+      { "id": "customfield_10050", "name": "Freshworks Ticket ID", "custom": true, "schema": { "type": "string" } }
+    ],
+    "issueTypes": [
+      { "id": "10005", "name": "Incident", "subtask": false },
+      { "id": "10006", "name": "Service Request", "subtask": false },
+      { "id": "10007", "name": "Sub-task", "subtask": true }
+    ],
+    "projectStatuses": [
+      { "id": "1", "name": "Open", "category": "To Do" },
+      { "id": "3", "name": "In Progress", "category": "In Progress" },
+      { "id": "5", "name": "Resolved", "category": "Done" },
+      { "id": "6", "name": "Closed", "category": "Done" }
+    ],
+    "priorities": [
+      { "id": "1", "name": "Highest" },
+      { "id": "2", "name": "High" },
+      { "id": "3", "name": "Medium" },
+      { "id": "4", "name": "Low" }
+    ],
+    "assignableUsers": [
+      {
+        "accountId": "557058:c3029f62-8172-4d04-bf83-f8ac80234a91",
+        "emailAddress": "alex.engineer@company.com",
+        "displayName": "Alex Engineer",
+        "active": true
+      }
+    ]
+  }
+  ```
+- **400 Bad Request**: `connectionId` is missing or does not refer to a Jira connection.
+- **500 Internal Server Error**: Error querying Jira.
+
+#### Example cURL
+
+```bash
+curl -H "Authorization: Bearer $MANAGEMENT_API_TOKEN" -X GET "http://localhost:3000/api/jira/project/ITSM/details?connectionId=$JIRA_CONNECTION_ID"
+```
+
+---
+
+### GET /api/fresh/metadata
+
+Fetches live Freshworks metadata in parallel:
+1. Ticket fields schema (`/api/v2/ticket_fields`)
+2. Agents list (`/api/v2/agents`)
+3. Departments list (`/api/v2/departments`)
+4. Support groups (`/api/v2/groups`)
+
+- **Method**: `GET`
+- **Path**: `/api/fresh/metadata`
+- **Query Parameters**: `connectionId` (string, required): Freshworks connection ID
+- **Request Body**: None
+
+#### Responses
+
+- **200 OK**:
+  ```json
+  {
+    "fields": [
+      {
+        "id": 1,
+        "name": "status",
+        "label": "Status",
+        "type": "default_status",
+        "choices": {
+          "2": "Open",
+          "3": "Pending",
+          "4": "Resolved",
+          "5": "Closed"
+        }
+      },
+      {
+        "id": 2,
+        "name": "priority",
+        "label": "Priority",
+        "type": "default_priority",
+        "choices": {
+          "1": "Low",
+          "2": "Medium",
+          "3": "High",
+          "4": "Urgent"
+        }
+      },
+      {
+        "id": 3,
+        "name": "subject",
+        "label": "Subject",
+        "type": "default_subject"
+      },
+      {
+        "id": 4,
+        "name": "description",
+        "label": "Description",
+        "type": "default_description"
+      },
+      {
+        "id": 105,
+        "name": "cf_jira_key",
+        "label": "Jira Issue Key",
+        "type": "custom_text"
+      }
+    ],
+    "agents": [
+      {
+        "id": 19000123456,
+        "first_name": "Jane",
+        "last_name": "Support",
+        "email": "jane.support@company.com",
+        "active": true
+      }
+    ],
+    "departments": [
+      { "id": 19000045678, "name": "IT Infrastructure" },
+      { "id": 19000045679, "name": "Customer Success" }
+    ],
+    "groups": [
+      { "id": 19000078901, "name": "Tier 1 Service Desk" },
+      { "id": 19000078902, "name": "Cloud Platform Team" }
+    ]
+  }
+  ```
+- **400 Bad Request**: `connectionId` is missing or does not refer to a Freshworks connection.
+
+#### Example cURL
+
+```bash
+curl -H "Authorization: Bearer $MANAGEMENT_API_TOKEN" -X GET "http://localhost:3000/api/fresh/metadata?connectionId=$FRESH_CONNECTION_ID"
+```
+
+---
+
+## Integration Rules Management
+
+### GET /api/integrations
+
+Lists all synchronization rules stored in the database. A rule that has no connections yet (for example one created before connections existed) has `jiraConnectionId` / `freshConnectionId` of `null` and is skipped by polling until they are assigned.
+
+`summary` holds per-rule counts beside the rules (the rule objects themselves stay as stored): `links` is the number of sync links of the rule, `pendingJobs` and `failedJobs` count its `PENDING` and `FAILED` queue jobs by the integration named in the job payload, which are exactly the jobs `DELETE /api/integrations/:id` removes. Every listed rule and every invalid row has an entry, with zeros when it has nothing. Each count is one grouped query per table.
+
+`invalid` lists the integration rows whose stored configuration cannot be parsed, as `{ id, name, enabled }` (plain columns; the parse error is never returned). They are not in `integrations`; polling and sync skip them, and the dashboard shows them on the Integrations tab only to be deleted (`DELETE /api/integrations/:id` works for them). Restoring the database from a backup keeps their synced pairs; deleting the rule forgets them. Normally `[]`.
+
+- **Method**: `GET`
+- **Path**: `/api/integrations`
+- **Query Parameters**: None
+- **Request Body**: None
+
+#### Response (200 OK)
+
+```json
+{
+  "integrations": [
+    {
+      "id": "7f8b9c1d-2e3a-4b5c-6d7e-8f9a0b1c2d3e",
+      "name": "ITSM Incidents ⟷ Freshservice",
+      "enabled": true,
+      "jiraConnectionId": "3c2f0a38-6b1d-4a8e-9a57-0f0b2d6c9e11",
+      "freshConnectionId": "9d4e7b52-1c3a-4f60-8e2b-5a6c7d8e9f01",
+      "jiraProjectKey": "ITSM",
+      "jiraIssueType": "Incident",
+      "freshTicketType": "Incident",
+      "freshDepartmentId": 19000045678,
+      "freshGroupId": 19000078901,
+      "direction": "BIDIRECTIONAL",
+      "conflictResolution": "LAST_WINS",
+      "syncComments": true,
+      "syncAttachments": true,
+      "syncOnlyPublicAttachments": false,
+      "syncInternalNotes": true,
+      "syncInlineImages": true,
+      "jiraCustomFieldForTicketId": "customfield_10050",
+      "freshCustomFieldForIssueKey": "cf_jira_key",
+      "createdAt": "2026-11-01T10:00:00.000Z",
+      "updatedAt": "2026-11-04T12:00:00.000Z"
+    }
+  ],
+  "summary": {
+    "7f8b9c1d-2e3a-4b5c-6d7e-8f9a0b1c2d3e": { "links": 128, "pendingJobs": 3, "failedJobs": 1 }
+  },
+  "invalid": []
+}
+```
+
+#### Example cURL
+
+```bash
+curl -H "Authorization: Bearer $MANAGEMENT_API_TOKEN" -X GET http://localhost:3000/api/integrations
+```
+
+---
+
+### GET /api/integrations/:id
+
+Retrieves a single integration rule with all child mapping objects (statuses, priorities, fields, user mappings, subtask sync, issue linking).
+
+- **Method**: `GET`
+- **Path**: `/api/integrations/:id`
+- **Path Parameters**:
+  - `id` (string, required): Integration rule UUID
+- **Query Parameters**: None
+- **Request Body**: None
+
+#### Responses
+
+- **200 OK**: Full `IntegrationRule` object.
+- **404 Not Found**:
+  ```json
+  {
+    "error": "Integration not found"
+  }
+  ```
+
+#### Response Example (200 OK)
+
+```json
+{
+  "id": "7f8b9c1d-2e3a-4b5c-6d7e-8f9a0b1c2d3e",
+  "name": "ITSM Incidents ⟷ Freshservice",
+  "enabled": true,
+  "jiraConnectionId": "3c2f0a38-6b1d-4a8e-9a57-0f0b2d6c9e11",
+  "freshConnectionId": "9d4e7b52-1c3a-4f60-8e2b-5a6c7d8e9f01",
+  "jiraProjectKey": "ITSM",
+  "jiraIssueType": "Incident",
+  "freshTicketType": "Incident",
+  "freshDepartmentId": 19000045678,
+  "freshGroupId": 19000078901,
+  "direction": "BIDIRECTIONAL",
+  "conflictResolution": "LAST_WINS",
+  "syncComments": true,
+  "syncAttachments": true,
+  "syncOnlyPublicAttachments": false,
+  "syncInternalNotes": true,
+  "syncInlineImages": true,
+  "jiraCustomFieldForTicketId": "customfield_10050",
+  "freshCustomFieldForIssueKey": "cf_jira_key",
+  "statusMappings": [
+    { "jiraStatus": "Open", "freshStatus": 2, "isCreationDefault": true },
+    { "jiraStatus": "In Progress", "freshStatus": 3 },
+    { "jiraStatus": "Resolved", "freshStatus": 4 },
+    { "jiraStatus": "Closed", "freshStatus": 5 }
+  ],
+  "priorityMappings": [
+    { "jiraPriority": "Lowest", "freshPriority": 1 },
+    { "jiraPriority": "Low", "freshPriority": 1 },
+    { "jiraPriority": "Medium", "freshPriority": 2 },
+    { "jiraPriority": "High", "freshPriority": 3 },
+    { "jiraPriority": "Highest", "freshPriority": 4 }
+  ],
+  "userSync": {
+    "autoMapByEmail": true,
+    "userMappings": [
+      {
+        "jiraAccountId": "557058:c3029f62-8172-4d04-bf83-f8ac80234a91",
+        "jiraEmail": "alex.engineer@company.com",
+        "jiraDisplayName": "Alex Engineer",
+        "freshUserId": 19000123456,
+        "freshEmail": "alex.engineer@company.com",
+        "freshName": "Alex Engineer"
+      }
+    ],
+    "fallbackFreshUserId": 19000123456
+  },
+  "issueLinking": {
+    "syncRemoteLinks": true,
+    "jiraCustomFieldForFreshLink": "customfield_10051",
+    "freshCustomFieldForJiraLink": "cf_jira_link"
+  },
+  "subtaskSync": {
+    "enabled": true,
+    "jiraSubtaskTypeName": "Sub-task",
+    "direction": "BIDIRECTIONAL"
+  },
+  "fieldMappings": [
+    {
+      "jiraField": "summary",
+      "freshField": "subject",
+      "direction": "BIDIRECTIONAL"
+    },
+    {
+      "jiraField": "description",
+      "freshField": "description",
+      "direction": "BIDIRECTIONAL"
+    }
+  ],
+  "filterJiraJql": "labels = \"freshworks-sync\"",
+  "createdAt": "2026-11-01T10:00:00.000Z",
+  "updatedAt": "2026-11-04T12:00:00.000Z"
+}
+```
+
+#### Example cURL
+
+```bash
+curl -H "Authorization: Bearer $MANAGEMENT_API_TOKEN" -X GET http://localhost:3000/api/integrations/7f8b9c1d-2e3a-4b5c-6d7e-8f9a0b1c2d3e
+```
+
+---
+
+### POST /api/integrations
+
+Creates a new integration rule or updates an existing rule (upsert). This is not a partial PATCH: send the complete rule on edits because most omitted properties are reset to defaults. Filters, pairing-comment settings, and schedule preferences have explicit preservation behavior in the route. If an `id` is supplied, that ID is used for the upsert; a UUID is generated only when `id` is omitted.
+
+- **Method**: `POST`
+- **Path**: `/api/integrations`
+- **Headers**: `Content-Type: application/json`
+
+#### Request Body Structure
+
+| Field | Type | Required | Default | Description |
+|---|---|---|---|---|
+| `id` | string | No | Auto-generated UUID | Unique integration rule identifier |
+| `name` | string | No | `${jiraProjectKey} ⟷ Freshworks` | Descriptive name |
+| `enabled` | boolean | No | `true` | Active synchronization flag. An enabled rule requires both connection IDs and both connection configurations readable, so send `enabled: false` when saving a rule that has none yet, or one whose connection [cannot be read](#get-apiconnections) (that is also how such a rule is disabled) |
+| `jiraConnectionId` | string \| null | No | Stored value, else `null` | ID of the [Jira connection](#connections) the rule syncs with. Omitted edits keep the stored value; `null` or `""` unassigns |
+| `freshConnectionId` | string \| null | No | Stored value, else `null` | ID of the [Freshworks connection](#connections) the rule syncs with. Omitted edits keep the stored value; `null` or `""` unassigns |
+| `jiraProjectKey` | string | **Yes** | — | Target Jira project key (e.g. `"ITSM"`) |
+| `jiraIssueType` | string | **Yes** | — | Target Jira issue type (e.g. `"Incident"`) |
+| `freshTicketType` | string | No | `null` | Target Freshworks ticket type |
+| `freshDepartmentId` | number | No | `null` | Freshworks Department ID filter/assignment |
+| `freshGroupId` | number | No | `null` | Freshworks Support Group ID filter/assignment |
+| `direction` | string | No | `"BIDIRECTIONAL"` | `"BIDIRECTIONAL"`, `"JIRA_TO_FRESH"`, or `"FRESH_TO_JIRA"` |
+| `conflictResolution` | string | No | `"LAST_WINS"` | `"LAST_WINS"`, `"JIRA_WINS"`, or `"FRESH_WINS"` |
+| `syncComments` | boolean | No | `true` | Synchronize comments and public notes |
+| `syncAttachments` | boolean | No | `true` | Synchronize file attachments |
+| `syncOnlyPublicAttachments` | boolean | No | `false` | When true, ignore attachments in internal comments |
+| `syncInternalNotes` | boolean | No | `true` | Bidirectional sync between Jira internal comments and Freshworks private notes |
+| `syncInlineImages` | boolean | No | `true` | Detect and sync inline image attachments |
+| `jiraCustomFieldForTicketId` | string | No | `null` | Jira custom field ID storing Freshworks ticket ID |
+| `freshCustomFieldForIssueKey` | string | No | `null` | Freshworks custom field key storing Jira issue key |
+| `statusMappings` | StatusMappingItem[] | No | Default 3-status matrix | Status mappings array |
+| `priorityMappings` | PriorityMappingItem[] | No | Default 4-priority matrix | Priority mappings array |
+| `userSync` | UserSyncConfig | No | `{ autoMapByEmail: false }` | User auto-resolution and explicit user mapping |
+| `issueLinking` | IssueLinkingConfig | No | `{ syncRemoteLinks: true }` | Web linking configuration |
+| `subtaskSync` | SubtaskSyncConfig | No | `{ enabled: false }` | Subtask to Task sync configuration |
+| `fieldMappings` | FieldMapping[] | No | Summary & Description defaults | Dynamic field mappings |
+| `filterJiraJql` | string | No | `null` | Optional JQL filter clause |
+| `triggerFilters` | TriggerFiltersConfig | No | `null` | Scoped qualification filters (`all`, `newItems`, `synced`) for Jira and Freshworks. A list holds conditions and `{ match: "ALL" \| "ANY", conditions }` groups (top level is an implicit AND; at most two group levels). Operators: `CONTAINS`, `NOT_CONTAINS`, `EQUALS`, `NOT_EQUALS`, `STARTS_WITH`, `IN`, `IS_EMPTY`, `IS_NOT_EMPTY`. Deeper nesting, empty groups and unknown operators return `400` |
+| `pairingCommentEnabled` | boolean | No | `true` | Post pairing comments on initial linking; omitted edits preserve the existing value |
+| `jiraUnflaggedCommentVisibility` | string | No | `INTERNAL` | `INTERNAL` or `PUBLIC`: visibility of Jira comments without a `sd.public.comment` property (restricted comments stay internal); omitted edits preserve the existing value |
+| `technicalSignaturesEnabled` | boolean | No | `true` | Add technical signatures to new synced comments and Freshworks attachment notes; omitted edits preserve the existing value |
+| `freshResolveFields` | `{ field, value }[]` | No | `[]` | At most 20 Freshworks fields sent with the status when a Jira → Freshworks update sets Resolved (4) or Closed (5). `field` and `value` must not be blank; `{{jiraKey}}` in `value` is replaced with the issue key. `status`, `subject`, `title` and `description` are rejected. Omitted edits preserve the existing value |
+| `freshBypassMandatoryOnResolve` | boolean | No | `false` | Send `bypass_mandatory=true` on that same update (Freshservice only; needs an admin API key). Omitted edits preserve the existing value |
+| `workingOnWeekends` | boolean | No | `true` | Permit automatic processing on weekends (UTC) |
+| `workingHoursFrom`, `workingHoursTo` | string | No | Unset | UTC `HH:mm` operating window; both values are needed |
+| `resyncChecks` | boolean | No | `false` | Sweep active linked pairs every polling cycle, whatever `linkedSweep.activeIntervalMinutes` says |
+| `linkedSweep` | object | No | `{ activeEnabled: true, activeIntervalMinutes: 15, closedEnabled: true, closedIntervalMinutes: 1440 }` | Linked-record sweep per group. Booleans switch a group on or off; intervals are integers 1–10080 minutes. Unknown keys are rejected (400). Omitted keys, and an omitted object, preserve the stored values. See [Scheduled Synchronization](polling.md#linked-record-checks) |
+| `pollingIntervalSeconds` | integer | No | `120` | Discovery interval, 30–86400 seconds; omitted edits preserve the existing value |
+
+Technical signatures apply only to future messages. Disabling them requires correctly configured bot accounts on relevant target systems. Uncertain writes are not automatically republished and may require manual review. Pairing comments, creation and task markers, and recovery filenames are unaffected.
+
+#### Request Example
+
+```json
+{
+  "name": "DevOps Incidents ⟷ Freshservice Tier 2",
+  "jiraConnectionId": "3c2f0a38-6b1d-4a8e-9a57-0f0b2d6c9e11",
+  "freshConnectionId": "9d4e7b52-1c3a-4f60-8e2b-5a6c7d8e9f01",
+  "jiraProjectKey": "DEVOPS",
+  "jiraIssueType": "Bug",
+  "freshTicketType": "Incident",
+  "direction": "BIDIRECTIONAL",
+  "conflictResolution": "LAST_WINS",
+  "syncComments": true,
+  "syncAttachments": true,
+  "syncInternalNotes": true,
+  "jiraCustomFieldForTicketId": "customfield_10050",
+  "freshCustomFieldForIssueKey": "cf_jira_key",
+  "freshResolveFields": [
+    { "field": "resolution_notes", "value": "Resolved in Jira {{jiraKey}}" }
+  ],
+  "freshBypassMandatoryOnResolve": false,
+  "statusMappings": [
+    { "jiraStatus": "To Do", "freshStatus": 2, "isCreationDefault": true },
+    { "jiraStatus": "In Progress", "freshStatus": 3 },
+    { "jiraStatus": "Done", "freshStatus": 4 }
+  ],
+  "priorityMappings": [
+    { "jiraPriority": "Low", "freshPriority": 1 },
+    { "jiraPriority": "Medium", "freshPriority": 2 },
+    { "jiraPriority": "High", "freshPriority": 3 },
+    { "jiraPriority": "Highest", "freshPriority": 4 }
+  ],
+  "fieldMappings": [
+    { "jiraField": "summary", "freshField": "subject", "direction": "BIDIRECTIONAL" },
+    { "jiraField": "description", "freshField": "description", "direction": "BIDIRECTIONAL" }
+  ]
+}
+```
+
+#### Responses
+
+- **200 OK**:
+  ```json
+  {
+    "success": true,
+    "integration": {
+      "id": "e4f8b2c1-...",
+      "name": "DevOps Incidents ⟷ Freshservice Tier 2",
+      "enabled": true,
+      "jiraProjectKey": "DEVOPS",
+      "jiraIssueType": "Bug",
+      ...
+    }
+  }
+  ```
+- **400 Bad Request**:
+  ```json
+  {
+    "error": "jiraProjectKey and jiraIssueType are required"
+  }
+  ```
+  Other `400` errors: `jiraConnectionId does not refer to a Jira connection`, `freshConnectionId does not refer to a Freshworks connection`, `An enabled integration requires both a Jira connection and a Freshworks connection`, and the Freshservice Service Request creation error (checked against the platform of the chosen Freshworks connection). The connection types are taken from the connection rows, so they are checked also for a connection whose configuration cannot be read; the configurations are read only for an enabled rule.
+- **409 Conflict**: the rule already has links and the request changes one of its assigned connections. Link identity is scoped by connection, so delete the links or the integration first. The same status is returned (with the errors `The connections of an integration cannot be changed while a sync job or historical migration for it is running; try again when it finishes` and `The connections of an integration with unresolved creation intents cannot be changed; resolve or reject them first`) when a job or historical migration of the integration is running, or when it has a non-rejected creation intent and one of its existing connections changes. A saved change of the Jira or Freshworks connection deletes the rule's [ignored records](#get-apiintegrationsidignored-records) of that provider.
+  ```json
+  {
+    "error": "The connections of an integration with links cannot be changed; delete its links or the integration first"
+  }
+  ```
+  A `409` is also returned when assigning connections to a rule with links from before connections existed would collide with links already stored for the chosen connection. Assigning connections to a rule that has none is allowed and stamps its existing links with them.
+
+  A rule saved enabled (also with `enabled` omitted, which defaults to `true`) while one of its connections [cannot be read](#get-apiconnections) answers `409` and nothing is saved; the Jira connection is read first. The same body with `enabled: false` is saved, connections included, so a rule whose connection became unreadable can be disabled:
+  ```json
+  {
+    "error": "The rule cannot be saved enabled: Jira connection \"Old Jira\" (5b7e2c90-4d1f-4a3b-8c6e-2f9a1b0d7e44) cannot be read: SETTINGS_ENCRYPTION_KEY is required to read stored credentials; start the service with the key they were saved with, or replace its configuration on the Connections tab"
+  }
+  ```
+
+#### Example cURL
+
+```bash
+curl -H "Authorization: Bearer $MANAGEMENT_API_TOKEN" -X POST http://localhost:3000/api/integrations \
+  -H "Content-Type: application/json" \
+  -d '{
+    "jiraConnectionId": "3c2f0a38-6b1d-4a8e-9a57-0f0b2d6c9e11",
+    "freshConnectionId": "9d4e7b52-1c3a-4f60-8e2b-5a6c7d8e9f01",
+    "jiraProjectKey": "DEVOPS",
+    "jiraIssueType": "Bug"
+  }'
+```
+
+---
+
+### POST /api/integrations/:id/resync
+
+Queues a reconciliation of every existing link of the selected integration and returns immediately. One `RESYNC_LINK` job per link is added at background priority (claimed only when no normal job is due), so real-time changes are not delayed. The queue worker processes the jobs one at a time with its usual retries, backoff and per-site HTTP 429 pause. This endpoint does not require `resyncChecks: true`.
+
+- **Request body**: None.
+- **202 Accepted**:
+
+```json
+{ "success": true, "total": 10, "queued": 8, "alreadyQueued": 2 }
+```
+
+`total` is the number of links; `alreadyQueued` counts links that already have a waiting `RESYNC_LINK` job. Links flagged as missing a remote record are included. Progress is visible in the queue (`GET /api/queue`) and in the per-record audit log runs; a summary entry (`RESYNC_CHECKS` / `RECONCILE`) records how many jobs were queued. Failed jobs can be requeued with the queue retry endpoints.
+
+Each job fetches both records and applies the same authority rules as before: `JIRA_WINS` selects Jira; `FRESH_WINS` selects Freshworks. `LAST_WINS` selects the record with the later valid update timestamp (Jira on ties); invalid timestamps are skipped. A failed fetch is retried by the queue; a record that is not found fails the job and flags the pair as missing a remote record. Disabled rules, direction, and filters still apply. A link retired after queuing is skipped.
+
+Unknown integration or an integration without Jira and Freshworks connections return `400` with `{ "error": "..." }`. So do a connection of the rule that cannot be read (its fixed `… cannot be read: …` text) and a rule row whose configuration cannot be parsed (the parse error, which can quote part of the stored rule; [Project Pitfalls §25](project-pitfalls.md)). See [Sync Engine](sync-engine.md#16-operating-schedule--reconciliation) for details.
+
+```bash
+curl -H "Authorization: Bearer $MANAGEMENT_API_TOKEN" -X POST http://localhost:3000/api/integrations/7f8b9c1d-2e3a-4b5c-6d7e-8f9a0b1c2d3e/resync
+```
+
+---
+
+### POST /api/integrations/:id/poll
+
+Poll Now: asks the polling scheduler to run discovery for the rule's directions (both for `BIDIRECTIONAL`) on its next look, instead of waiting for `pollingIntervalSeconds`. The route never runs a pass itself: the scheduler checks every second, so an idle server starts within about a second, and a pass already running takes the request when it reaches the rule. The cycle is a normal polling cycle (checkpoint, overlap window, due linked-record sweeps, queued `POLL_SYNC` jobs). Requests live in memory only; a restart loses them, and the first pass after a start polls every due direction anyway.
+
+- **Request body**: None.
+- **202 Accepted**:
+
+```json
+{ "success": true, "coalesced": false, "running": false, "directions": ["JIRA_TO_FRESH", "FRESH_TO_JIRA"] }
+```
+
+`running` is `true` when a cycle of the rule is running right now: exactly one more cycle per direction follows it, however often the request is repeated. `coalesced` is `true` then and also when a request of the rule is pending but not taken yet (held by a rate limit or the operating hours, or the pass is busy with other rules); that request still runs once. Every gate of scheduled polling still applies; a direction whose site becomes rate limited, or a pause that starts, holds the request until it lifts, also when the pause stops a cycle that had already taken the request (it is put back).
+
+**Known remainder:** the rate-limit gate is the in-memory pause of the site. After a restart it is empty, while the `nextRunAt` that the 429 wrote survives and a request skips it, so Poll Now can call a site that is still inside a 429 window from before the restart ([Project Pitfalls §24](project-pitfalls.md)).
+
+| Status | When | Body |
+|---|---|---|
+| `503` | The server has no polling service, it is not started yet, or it is shutting down | `{ "error": "Polling is not running" }` |
+| `404` | Unknown integration | `{ "error": "Integration not found" }` |
+| `409` | Sync is paused for maintenance | `{ "error": "Sync is paused for maintenance; resume it before polling" }` |
+| `409` | The rule is disabled | `{ "error": "The integration rule is disabled; enable it before polling" }` |
+| `409` | A connection of the rule cannot be read (encrypted while `SETTINGS_ENCRYPTION_KEY` is not set, or not valid) | `{ "error": "Jira connection \"<name>\" (<id>) cannot be read: …" }` (or `Freshworks connection …`; never the stored text) |
+| `409` | The rule has no usable Jira and Freshworks connections | `{ "error": "Jira and Freshworks connections are required for polling" }` |
+| `409` | Outside the rule's UTC operating hours | `{ "error": "Outside the operating hours of this rule: …", "reason": "…", "nextAvailable": "2030-01-07T08:00:00.000Z" }` |
+| `409` | The site of every polled direction is rate limited (HTTP 429 pause or used-up Freshworks window) | `{ "error": "…rate limited…", "pausedUntil": "<ISO, earliest end>" }` |
+
+The checks run in this order. When only one of two directions is rate limited the request is accepted; that direction runs when its limit ends.
+
+```bash
+curl -H "Authorization: Bearer $MANAGEMENT_API_TOKEN" -X POST http://localhost:3000/api/integrations/7f8b9c1d-2e3a-4b5c-6d7e-8f9a0b1c2d3e/poll
+```
+
+---
+
+### POST /api/integrations/:id/preview
+
+Rule dry-run: computes what the rule would do to one Jira issue or Freshworks ticket without writing anything (no remote writes, no database writes, no locks, no log entries). It uses the same mapping functions as the sync handlers. See [Sync Engine](sync-engine.md#rule-preview-dry-run).
+
+- **Path Parameters**: `id` (string, required): Integration rule UUID.
+- **Request body**: exactly one of `jiraKey` (string) or `freshTicketId` (string or number).
+
+```json
+{ "jiraKey": "ITSM-304" }
+```
+
+- **200 OK**:
+
+```json
+{
+  "integrationId": "7f8b9c1d-2e3a-4b5c-6d7e-8f9a0b1c2d3e",
+  "direction": "JIRA_TO_FRESH",
+  "source": { "system": "jira", "id": "ITSM-304", "title": "VPN gateway packet drops in US-East" },
+  "action": "UPDATE",
+  "reasons": ["A normal poll writes only fields whose source changed since the last sync; this preview shows a full sync."],
+  "target": { "id": "4521" },
+  "fields": [
+    { "field": "subject", "current": "VPN gateway drops", "proposed": "VPN gateway packet drops in US-East", "changes": true },
+    { "field": "priority", "current": 3, "proposed": 3, "changes": false }
+  ],
+  "errors": [],
+  "notPreviewed": ["comments", "attachments", "inline images", "subtasks"]
+}
+```
+
+| Field | Description |
+|---|---|
+| `direction` | Direction the record would sync in. |
+| `action` | `CREATE` (no link yet), `UPDATE` (linked) or `SKIP` (see `reasons`: trigger filter or JQL not matched, out of rule scope, linked under another rule, unlinked with re-creation suppressed ([ignored records](#get-apiintegrationsidignored-records)), conflict policy blocks the write). |
+| `reasons` | Why the action was chosen, plus notes such as a disabled rule. |
+| `target` | The linked record, when one exists. |
+| `fields` | Proposed value per field. `current` is omitted for `CREATE`; `changes` marks fields that differ from the target. |
+| `errors` | Validation failures the real create or update would hit (for example an empty subject). |
+| `notPreviewed` | Parts of the sync that are not simulated. |
+
+For `UPDATE`, `proposed` is a full sync. A normal poll writes only the fields whose source changed since the last sync.
+
+- **Errors** (`{ "error": "..." }`): `404` unknown integration or source record not found; `400` both or neither key, a key that does not fit the rule's direction, a Jira key from another project, or missing connections; `500` provider failure (sanitized).
+
+```bash
+curl -H "Authorization: Bearer $MANAGEMENT_API_TOKEN" -X POST http://localhost:3000/api/integrations/7f8b9c1d-2e3a-4b5c-6d7e-8f9a0b1c2d3e/preview \
+  -H "Content-Type: application/json" \
+  -d '{ "jiraKey": "ITSM-304" }'
+```
+
+---
+
+### DELETE /api/integrations/:id
+
+Deletes an integration rule from SQLite by ID. Sync links, synced tasks/comments/attachments, migration tasks and polling state cascade. Its `PENDING` and `FAILED` queue jobs, creation intents and side-effect intents are removed explicitly (no foreign key); `COMPLETED` jobs are left to retention and `sync_logs` are kept. It never parses the rule, so it also deletes a row whose stored configuration cannot be parsed (listed in `invalid` of `GET /api/integrations`); its synced pairs are then forgotten.
+
+- **Method**: `DELETE`
+- **Path**: `/api/integrations/:id`
+- **Path Parameters**:
+  - `id` (string, required): Integration rule UUID
+- **Request Body**: None
+
+#### Response (200 OK)
+
+```json
+{
+  "success": true,
+  "jobsRemoved": 3
+}
+```
+
+`jobsRemoved` is the number of queue jobs deleted.
+
+**404 Not Found**: `{ "error": "Integration not found" }` when no integration has this ID.
+
+**409 Conflict**: `{ "error": "Integration has a sync job or migration in progress; cancel the migration or retry shortly" }` when a `PROCESSING` queue job or a `RUNNING` migration belongs to it. Nothing is deleted.
+
+#### Example cURL
+
+```bash
+curl -H "Authorization: Bearer $MANAGEMENT_API_TOKEN" -X DELETE http://localhost:3000/api/integrations/7f8b9c1d-2e3a-4b5c-6d7e-8f9a0b1c2d3e
+```
+
+---
+
+### GET /api/integrations/templates
+
+Starter rule templates for the setup wizard: `itsm-incident`, `service-request` (one-way `FRESH_TO_JIRA`, because Freshservice cannot create Service Requests) and `bug-escalation` (tag/label trigger filters on new items). A template carries no connections, project key or name.
+
+- **Response `(200 OK)`**:
+  ```json
+  { "templates": [ { "id": "itsm-incident", "name": "ITSM incident", "description": "...",
+      "jiraIssueTypeCandidates": ["Incident", "[System] Incident", "Task"], "freshTicketType": "Incident",
+      "rule": { "direction": "BIDIRECTIONAL", "conflictResolution": "LAST_WINS", "statusMappings": [], "priorityMappings": [],
+                "fieldMappings": [], "triggerFilters": {}, "...": "..." } } ] }
+  ```
+
+### POST /api/integrations/auto-map
+
+Suggests mappings for a rule from live metadata. Nothing is saved; the wizard adds the suggestions as unsaved rows. Reads the Jira project (statuses, priorities, issue types), the Jira create screen of the issue type (`createmeta`, for writable fields and option values) and the Freshworks ticket fields.
+
+- **Request body**: `{ "jiraConnectionId": "...", "freshConnectionId": "...", "jiraProjectKey": "IT", "jiraIssueType": "Task", "direction": "BIDIRECTIONAL" }`
+- **Response `(200 OK)`**: every suggestion carries a human-readable `reason`.
+  ```json
+  {
+    "fieldMappings": [ { "jiraField": "customfield_10050", "freshField": "cf_tier", "direction": "JIRA_TO_FRESH",
+                         "syncOnCreate": true, "syncOnUpdate": true, "valueMapping": [ { "from": "Bronze plan", "to": "Bronze-plan" } ], "reason": "..." } ],
+    "statusMappings": [ { "jiraStatus": "To Do", "freshStatus": "2", "isCreationDefault": true, "reason": "..." } ],
+    "priorityMappings": [ { "jiraPriority": "Highest", "freshPriority": 4, "reason": "..." } ],
+    "skipped": [ { "side": "both", "field": "customfield_10060", "reason": "\"Due\": type not auto-mappable (...); map manually" } ]
+  }
+  ```
+- **Response `(400)`**: a connection id of the wrong type, or `Issue type "X" is not available in project KEY`. Provider failures return `500` with a sanitized message.
+
+Matching rules are described in [Configuration § Setup Wizard](configuration.md#4-setup-wizard-dashboard-ui).
+
+### GET /api/integrations/export
+
+Downloads every integration rule in Sync Hub's own export format. Rows whose stored configuration cannot be parsed are left out, without a note in the file. Rules are exported as stored, minus `id`, `createdAt`, `updatedAt`, `jiraConnectionId` and `freshConnectionId`. Rules contain no credentials (those live in connections, which are instance-specific and not exported). An empty list is allowed.
+
+- **Response `(200 OK)`**, header `Content-Disposition: attachment; filename="sync-hub-integrations-YYYY-MM-DD.json"`:
+  ```json
+  {
+    "format": "jira-fresh-sync-hub/integrations",
+    "version": 1,
+    "exportedAt": "2026-01-15T10:00:00.000Z",
+    "integrations": [
+      { "name": "SD ⟷ Freshworks", "enabled": true, "jiraProjectKey": "SD", "jiraIssueType": "Bug", "direction": "BIDIRECTIONAL", "statusMappings": [], "...": "..." }
+    ]
+  }
+  ```
+
+### GET /api/integrations/:id/export
+
+Same envelope with a single rule. Filename: `sync-hub-integration-<slug-of-name>-YYYY-MM-DD.json` (slug is lowercase, non-alphanumerics become `-`, at most 60 characters, fallback `rule`). Unknown id returns `404 { "error": "Integration not found" }`.
+
+### POST /api/integrations/import
+
+Imports a file produced by the export endpoints. The body is the envelope itself. `version` must be `1` and `integrations` a non-empty array of at most 200 rules; each rule is validated with the same schema as `POST /api/integrations`. Every rule is saved as a NEW integration: new id, `enabled: false` (enable after review), no connections (assign a Jira and a Freshworks connection before enabling), fresh `createdAt`/`updatedAt`; `id`, timestamps, `enabled` and connection IDs inside the file are ignored. Absent optional fields get the same defaults as `POST /api/integrations`. All rules are validated before any is saved, so a bad file imports nothing.
+
+- **Response `(200 OK)`**: `{ "success": true, "count": 1, "integrations": [ ...saved rules... ] }`
+- **Response `(400)`**: `{ "error": "Integration #3 (index 2) is invalid at jiraProjectKey: ..." }` (also for a wrong `format`, unsupported `version`, or a missing/empty/oversized `integrations` array)
+
+### POST /api/integrations/import/external
+
+Imports exported configuration JSON from external sync engines. Automatically translates status transition configurations, priority tables, user sync configs, field mappings, and trigger filters into native Integration Rules and stores them in SQLite.
+
+Imported rules are always saved disabled (`enabled: false`); enable each one after review to start synchronization. An external configuration carries no connections: a new rule starts with none (assign them before enabling), and a rule that replaces an existing one keeps that rule's connections.
+
+- **Method**: `POST`
+- **Path**: `/api/integrations/import/external`
+- **Headers**: `Content-Type: application/json`
+
+#### Request Body
+
+A valid exported configuration JSON object containing `triggers`, `types`, and `propertiesConfiguration`.
+
+```json
+{
+  "name": "Exported External Integration",
+  "triggers": {
+    "left": {
+      "configuration": {
+        "project": { "key": "ITSM" },
+        "jql": "labels = \"synced\""
+      }
+    },
+    "right": {
+      "configuration": {
+        "query": "status:2"
+      }
+    }
+  },
+  "types": [
+    {
+      "left": { "name": "Incident" },
+      "right": { "name": "Incident" },
+      "direction": "BIDIRECTIONAL",
+      "statusTransitionConfiguration": {
+        "groups": [
+          {
+            "leftValue": "In Progress",
+            "rightValue": 3
+          }
+        ]
+      }
+    }
+  ]
+}
+```
+
+#### Responses
+
+- **200 OK**:
+  ```json
+  {
+    "success": true,
+    "count": 1,
+    "integrations": [
+      {
+        "id": "a9b8c7d6-...",
+        "name": "ITSM ⟷ Freshworks",
+        "jiraProjectKey": "ITSM",
+        "jiraIssueType": "Incident",
+        "freshTicketType": "Incident",
+        "statusMappings": [ ... ],
+        "fieldMappings": [ ... ]
+      }
+    ],
+    "warnings": []
+  }
+  ```
+  `warnings` is always an array. It lists parts of the configuration that were not imported, for example a non-empty Freshworks trigger `query` (the hub does not evaluate Freshworks query strings; recreate it as Freshworks trigger filters before enabling the rule).
+- **400 Bad Request**:
+  ```json
+  {
+    "error": "Invalid configuration: expected JSON object"
+  }
+  ```
+
+#### Example cURL
+
+```bash
+curl -H "Authorization: Bearer $MANAGEMENT_API_TOKEN" -X POST http://localhost:3000/api/integrations/import/external \
+  -H "Content-Type: application/json" \
+  -d @config-export.json
+```
+
+---
+
+## Historical Migration & Backfill Engine
+
+### POST /api/migration/dry-run
+
+Simulates a migration query against Jira or Freshworks to preview the matched items, record count, and sample data without modifying database state or creating entities.
+
+- **Method**: `POST`
+- **Path**: `/api/migration/dry-run`
+- **Headers**: `Content-Type: application/json`
+
+#### Request Body
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `integrationId` | string | **Yes** | Integration rule UUID |
+| `direction` | string | **Yes** | `"JIRA_TO_FRESH"` or `"FRESH_TO_JIRA"` |
+| `query` | string | No | Custom query string. When migrating `JIRA_TO_FRESH`, this is a JQL string. When migrating `FRESH_TO_JIRA`, this is a Freshworks filter query. If omitted, the default query from the integration rule is used. |
+
+```json
+{
+  "integrationId": "7f8b9c1d-2e3a-4b5c-6d7e-8f9a0b1c2d3e",
+  "direction": "JIRA_TO_FRESH",
+  "query": "project = \"ITSM\" AND created >= \"2026-01-01\" ORDER BY created DESC"
+}
+```
+
+#### Responses
+
+- **200 OK**:
+  ```json
+  {
+    "total": 42,
+    "preview": [
+      {
+        "key": "ITSM-304",
+        "summary": "VPN gateway packet drops in US-East",
+        "status": "In Progress",
+        "priority": "High",
+        "created": "2026-10-24T14:12:00.000Z",
+        "alreadySynced": false
+      },
+      {
+        "key": "ITSM-303",
+        "summary": "Okta SSO authentication failure on mobile",
+        "status": "Open",
+        "priority": "Highest",
+        "created": "2026-10-23T09:45:00.000Z",
+        "alreadySynced": true
+      }
+    ]
+  }
+  ```
+- **400 Bad Request**: Missing `integrationId` or `direction`.
+- **404 Not Found**: Unknown integration rule.
+- **500 Internal Server Error**: API failure.
+
+Each `preview` item carries `alreadySynced` (boolean): `true` when the record already has a sync link under the rule's connection. The Freshworks direction returns `id`, `subject`, `status`, `priority`, `created` instead of `key`, `summary`.
+
+#### Example cURL
+
+```bash
+curl -H "Authorization: Bearer $MANAGEMENT_API_TOKEN" -X POST http://localhost:3000/api/migration/dry-run \
+  -H "Content-Type: application/json" \
+  -d '{
+    "integrationId": "7f8b9c1d-2e3a-4b5c-6d7e-8f9a0b1c2d3e",
+    "direction": "JIRA_TO_FRESH"
+  }'
+```
+
+---
+
+### POST /api/migration/start
+
+Starts an asynchronous bulk historical migration task. The task runs in the background and processes items batch-by-batch with state tracking in SQLite.
+
+- **Method**: `POST`
+- **Path**: `/api/migration/start`
+- **Headers**: `Content-Type: application/json`
+
+#### Request Body
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `integrationId` | string | **Yes** | Integration rule UUID |
+| `direction` | string | **Yes** | `"JIRA_TO_FRESH"` or `"FRESH_TO_JIRA"` |
+| `query` | string | No | Optional custom JQL or Freshworks query filter |
+
+```json
+{
+  "integrationId": "7f8b9c1d-2e3a-4b5c-6d7e-8f9a0b1c2d3e",
+  "direction": "JIRA_TO_FRESH",
+  "query": "project = \"ITSM\" AND status != \"Closed\""
+}
+```
+
+#### Responses
+
+- **200 OK**:
+  ```json
+  {
+    "success": true,
+    "task": {
+      "id": "c1a2b3c4-d5e6-7f8a-9b0c-1d2e3f4a5b6c",
+      "integrationId": "7f8b9c1d-2e3a-4b5c-6d7e-8f9a0b1c2d3e",
+      "direction": "JIRA_TO_FRESH",
+      "query": "project = \"ITSM\" AND status != \"Closed\"",
+      "totalItems": 85,
+      "processedItems": 0,
+      "successItems": 0,
+      "failedItems": 0,
+      "status": "RUNNING",
+      "errors": [],
+      "createdAt": "2026-11-05T14:45:00.000Z",
+      "updatedAt": "2026-11-05T14:45:00.000Z"
+    }
+  }
+  ```
+- **400 Bad Request**: Missing mandatory parameters.
+- **409 Conflict**: A migration of the rule is already running, or sync is paused for maintenance (`Sync is paused for maintenance; resume it before starting a migration`). A task that is already running when the pause starts stays `RUNNING` and waits before its next page or item until the resume (an item whose sync had begun finishes first); it can still be cancelled.
+- **500 Internal Server Error**: Upstream failure or integration not found.
+
+#### Example cURL
+
+```bash
+curl -H "Authorization: Bearer $MANAGEMENT_API_TOKEN" -X POST http://localhost:3000/api/migration/start \
+  -H "Content-Type: application/json" \
+  -d '{
+    "integrationId": "7f8b9c1d-2e3a-4b5c-6d7e-8f9a0b1c2d3e",
+    "direction": "JIRA_TO_FRESH"
+  }'
+```
+
+---
+
+### GET /api/migration/tasks
+
+Returns recent migration tasks (up to 50, ordered newest first) with live progress counters.
+
+- **Method**: `GET`
+- **Path**: `/api/migration/tasks`
+- **Query Parameters**: None
+- **Request Body**: None
+
+#### Response (200 OK)
+
+```json
+{
+  "tasks": [
+    {
+      "id": "c1a2b3c4-d5e6-7f8a-9b0c-1d2e3f4a5b6c",
+      "integrationId": "7f8b9c1d-2e3a-4b5c-6d7e-8f9a0b1c2d3e",
+      "direction": "JIRA_TO_FRESH",
+      "query": "project = \"ITSM\" AND status != \"Closed\"",
+      "totalItems": 85,
+      "processedItems": 85,
+      "successItems": 84,
+      "failedItems": 1,
+      "status": "COMPLETED",
+      "errors": [
+        "ITSM-210: Unable to resolve requester email 'unknown@external.org'"
+      ],
+      "diagnostics": [
+        {
+          "itemKey": "ITSM-209",
+          "status": "SYNCED",
+          "reason": "Created Freshworks ticket #1052 from Jira ITSM-209",
+          "timestamp": "2026-11-05T14:46:10.000Z"
+        },
+        {
+          "itemKey": "ITSM-210",
+          "status": "FAILED",
+          "reason": "Unable to resolve requester email 'unknown@external.org'",
+          "timestamp": "2026-11-05T14:47:00.000Z"
+        },
+        {
+          "itemKey": "ITSM-211",
+          "status": "SKIPPED",
+          "reason": "Issue type '[System] Change' does not match rule configured type 'Task'",
+          "timestamp": "2026-11-05T14:47:30.000Z"
+        }
+      ],
+      "createdAt": "2026-11-05T14:45:00.000Z",
+      "updatedAt": "2026-11-05T14:48:22.000Z"
+    }
+  ]
+}
+```
+
+#### Task Status Values
+
+| Status | Description |
+|---|---|
+| `QUEUED` | Task registered, awaiting execution |
+| `RUNNING` | Batch processing currently active |
+| `COMPLETED` | All items processed |
+| `FAILED` | Unrecoverable error halted execution |
+| `CANCELLED` | Task explicitly aborted by administrator |
+
+#### Example cURL
+
+```bash
+curl -H "Authorization: Bearer $MANAGEMENT_API_TOKEN" -X GET http://localhost:3000/api/migration/tasks
+```
+
+---
+
+### POST /api/migration/cancel/:id
+
+Signals cancellation to an active bulk migration task. The worker halts upon finishing the current item.
+
+- **Method**: `POST`
+- **Path**: `/api/migration/cancel/:id`
+- **Path Parameters**:
+  - `id` (string, required): Migration task UUID
+- **Query Parameters**: None
+- **Request Body**: None
+
+#### Response (200 OK)
+
+```json
+{
+  "success": true
+}
+```
+
+**404 Not Found**: `{ "error": "Migration task is not running" }` when the task is unknown or already finished.
+
+#### Example cURL
+
+```bash
+curl -H "Authorization: Bearer $MANAGEMENT_API_TOKEN" -X POST http://localhost:3000/api/migration/cancel/c1a2b3c4-d5e6-7f8a-9b0c-1d2e3f4a5b6c
+```
+
+---
+
+### DELETE /api/migration/tasks/:id
+
+Deletes an individual migration task record from SQLite execution history. This does not cancel execution or enforce finished status; cancel and wait for in-flight work before deleting an active task. Also accessible via `POST /api/migration/tasks/:id/delete`.
+
+- **Method**: `DELETE` or `POST`
+- **Path**: `/api/migration/tasks/:id` (or `/api/migration/tasks/:id/delete`)
+- **Path Parameters**:
+  - `id` (string, required): Migration task UUID
+
+#### Response (200 OK)
+
+```json
+{
+  "success": true
+}
+```
+
+- **404 Not Found**: Migration task not found.
+
+#### Example cURL
+
+```bash
+curl -H "Authorization: Bearer $MANAGEMENT_API_TOKEN" -X DELETE http://localhost:3000/api/migration/tasks/c1a2b3c4-d5e6-7f8a-9b0c-1d2e3f4a5b6c
+```
+
+---
+
+### POST /api/migration/clear
+
+Bulk clears all historical migration tasks whose status is `COMPLETED`, `FAILED`, or `CANCELLED`. Tasks currently `RUNNING` or `QUEUED` are preserved.
+
+- **Method**: `POST`
+- **Path**: `/api/migration/clear`
+- **Request Body**: None
+
+#### Response (200 OK)
+
+```json
+{
+  "success": true,
+  "cleared": 3
+}
+```
+
+#### Example cURL
+
+```bash
+curl -H "Authorization: Bearer $MANAGEMENT_API_TOKEN" -X POST http://localhost:3000/api/migration/clear
+```
+
+---
+
+## Audit Logs & Manual Synchronization
+
+### GET /api/logs
+
+Retrieves paginated synchronization audit logs with optional status filtering. Logs record polling activity, created/updated entities, comment syncs, attachment transfers, and error traces.
+
+For linked-record field synchronization, `UPDATE_TICKET` / `UPDATE_ISSUE` logs use `SUCCESS` only when a target write was performed (including Jira status transitions). The message lists the sent field names, and `payload` contains `{ "remoteWrite": true, "updatedFields": ["description"] }`. A snapshot refresh with no target field update uses `SKIPPED`, `remoteWrite: false` and an empty field list. These entries do not include field contents. Older log rows are unchanged and may have reported `SUCCESS` for a snapshot-only refresh.
+
+- **Method**: `GET`
+- **Path**: `/api/logs`
+- **Query Parameters**:
+
+| Parameter | Type | Required | Default | Description |
+|---|---|---|---|---|
+| `limit` | integer | No | `50` | Maximum number of log records to return (`1`–`500`) |
+| `offset` | integer | No | `0` | Number of records to skip for pagination (`>= 0`) |
+| `status` | string | No | `null` | Filter by execution status (`"SUCCESS"`, `"FAILED"`, `"SKIPPED"`); other values return `400` |
+
+#### Response (200 OK)
+
+```json
+{
+  "logs": [
+    {
+      "id": "e8a9d1c2-3b4a-5c6d-7e8f-9a0b1c2d3e4f",
+      "integrationId": "7f8b9c1d-2e3a-4b5c-6d7e-8f9a0b1c2d3e",
+      "jiraKey": "ITSM-104",
+      "freshId": 2048,
+      "triggerSource": "POLLING",
+      "action": "UPDATE_TICKET",
+      "status": "SUCCESS",
+      "message": "Updated Freshworks ticket #2048 from Jira ITSM-104 (fields: status)",
+      "payload": {
+        "remoteWrite": true,
+        "updatedFields": ["status"]
+      },
+      "error": null,
+      "createdAt": "2026-11-05T14:50:12",
+      "runId": "0d6a6f0e-5d0a-4a57-9a43-0c2a6e1c7b11",
+      "attempt": 1,
+      "direction": "JIRA_TO_FRESH"
+    },
+    {
+      "id": "f9b0c1d2-4c5b-6d7e-8f9a-0b1c2d3e4f5a",
+      "integrationId": "7f8b9c1d-2e3a-4b5c-6d7e-8f9a0b1c2d3e",
+      "jiraKey": "ITSM-105",
+      "freshId": null,
+      "triggerSource": "POLLING",
+      "action": "CREATE_TICKET",
+      "status": "FAILED",
+      "message": "Failed to create Freshworks ticket for ITSM-105",
+      "payload": {
+        "summary": "Database connectivity loss"
+      },
+      "error": "Requester email address cannot be blank",
+      "createdAt": "2026-11-05T14:48:05",
+      "runId": "5b1f0c9a-7f43-4d0e-8a2b-3f1f6f0e9c22",
+      "attempt": 1,
+      "direction": "JIRA_TO_FRESH"
+    }
+  ]
+}
+```
+
+Every entry carries `runId` and `attempt`; see [GET /api/logs/runs](#get-apilogsruns) for the grouped view.
+
+#### Example cURL
+
+```bash
+# Get the first 20 failed logs
+curl -H "Authorization: Bearer $MANAGEMENT_API_TOKEN" -X GET "http://localhost:3000/api/logs?limit=20&status=FAILED"
+```
+
+---
+
+### GET /api/logs/runs
+
+Lists the audit log grouped by run, most recent activity first. A run is the processing of one record: one queue job (polling, manual sync or link resync) with all its retries, or one migration item. An entry written outside a run (a polling failure, a resync queuing summary, rows that predate runs) is a run with one entry. The dashboard shows one row per run and expands it to `entries`.
+
+- **Method**: `GET`
+- **Path**: `/api/logs/runs`
+- **Query Parameters**:
+
+| Parameter | Type | Required | Default | Description |
+|---|---|---|---|---|
+| `limit` | integer | No | `50` | Maximum number of runs to return (`1`–`200`) |
+| `offset` | integer | No | `0` | Number of runs to skip for pagination (`>= 0`) |
+| `status` | string | No | `null` | Filter by run status (`"SUCCESS"`, `"FAILED"`, `"SKIPPED"`); other values return `400` |
+| `runId` | string | No | none | Return only the run with this ID (1-100 characters): `{ "runs": [run] }`, or `{ "runs": [] }` when no entry carries it. `limit`, `offset` and `status` are ignored. The dashboard uses it to read the outcome of a manual push, since a manual sync job uses its job ID as the run ID |
+
+#### Response (200 OK)
+
+```json
+{
+  "runs": [
+    {
+      "runId": "0d6a6f0e-5d0a-4a57-9a43-0c2a6e1c7b11",
+      "status": "SUCCESS",
+      "attempts": 2,
+      "startedAt": "2026-11-05T14:48:05",
+      "endedAt": "2026-11-05T14:50:12",
+      "triggerSource": "POLLING",
+      "action": "UPDATE_TICKET",
+      "direction": "JIRA_TO_FRESH",
+      "integrationId": "7f8b9c1d-2e3a-4b5c-6d7e-8f9a0b1c2d3e",
+      "jiraKey": "ITSM-104",
+      "freshId": 2048,
+      "message": "Updated Freshworks ticket #2048 from Jira ITSM-104 (fields: status)",
+      "entries": [
+        { "id": "…", "attempt": 1, "action": "UPDATE_TICKET", "status": "FAILED", "message": "Error syncing Jira ITSM-104 to Freshworks", "error": "HTTP 502 Upstream Service Outage / Gateway Timeout: Bad Gateway", "createdAt": "2026-11-05T14:48:05" },
+        { "id": "…", "attempt": 2, "action": "UPDATE_TICKET", "status": "SUCCESS", "message": "Updated Freshworks ticket #2048 from Jira ITSM-104 (fields: status)", "createdAt": "2026-11-05T14:50:12" }
+      ]
+    }
+  ]
+}
+```
+
+- `status` is the status of the latest attempt: `FAILED` if any of its entries failed, otherwise `SUCCESS` if any succeeded, otherwise `SKIPPED`. A run that failed and then succeeded on a retry is `SUCCESS`.
+- `message` and `error` come from the entry that best describes the outcome: the last failed entry of a failed run, otherwise the entry about the record itself.
+- `jiraKey`, `freshId` and `action` describe the record; sub-task entries keep their own key inside `entries`.
+- `entries` are full log entries (the fields of [GET /api/logs](#get-apilogs)) in the order they were written.
+
+---
+
+### POST /api/sync/manual
+
+Enqueues an on-demand synchronization job for a single Jira issue or Freshworks ticket (`maxAttempts = 3`). The request pushes a job into the queue worker, which resolves linked records and updates fields, comments, and attachments.
+
+- **Method**: `POST`
+- **Path**: `/api/sync/manual`
+- **Headers**: `Content-Type: application/json`
+
+Manual jobs fetch the current full source record and bypass operating hours and master/freshness policies. Disabled rules, direction, and trigger filters still apply; the only exception to the filters is the run of the creating side that completes a recovered creation, including `resumeCreationRecovery` from Freshworks (see [Project Pitfalls §5](project-pitfalls.md#5-creation-snapshots-and-recovery)). Supply exactly one identifier. Records are identified by connection plus key, so the job needs an integration. When `integrationId` is omitted the route picks the single enabled rule that has both connections, permits the direction and (for `jiraKey`) matches the issue's project (a rule whose stored configuration cannot be parsed is never a candidate); if none or several match it returns `400` and asks for `integrationId`. The rule must be enabled, have both connections assigned (`400` otherwise) and permit the direction; a record already linked under a different rule is rejected with `409`. When several rules match, the one that already has a sync link for the record is chosen if exactly one does; otherwise `400`. When `jiraKey` is sent together with `integrationId`, the issue's project must match the integration's `jiraProjectKey` (case-insensitive), otherwise `400`.
+
+#### Request Body
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `jiraKey` | string | Conditional | Jira issue key (e.g. `"ITSM-104"`). Required if `freshTicketId` is omitted. |
+| `freshTicketId` | number | Conditional | Freshworks ticket ID (e.g. `2048`). Required if `jiraKey` is omitted. |
+| `integrationId` | string | Conditional | Integration to run the job under. Optional only when exactly one enabled integration with connections matches the record; required otherwise. |
+| `resumeCreationRecovery` | `true` | No | Selects the supplied record as the source of truth for a linked creation marked `creationRecoveryNeedsReview`. The job applies the enabled mappings from that record and resumes automatic field sync after successful reconciliation. Returns `409` if the link does not need review. |
+
+When a recovered Jira creation has no saved baseline, inspect both records before resuming. Send `jiraKey` to keep Jira's values or `freshTicketId` to keep Freshworks' values for the enabled mappings. The selected direction must be allowed by the rule. Ordinary manual jobs and integration-wide resync leave the review state in place. A resume from Jira copies every enabled mapping from the Jira issue, which was only just created and usually holds workflow defaults: the ticket's status, priority, responder and mapped custom fields are overwritten (for example Pending becomes Open, and the responder becomes whatever the Jira assignee maps to). Note the ticket's values first if you need to restore them. The description is the exception only while neither side's description changed since the creation: when Jira holds only the `[Image: ...]` text the creation wrote and the Freshworks description is still the one that text was made from, that text is not written, so the `<img>` tags stay (see [Project Pitfalls §13](project-pitfalls.md#13-manual-pushes-from-the-dashboard-are-gated-by-link-state)). If the description was edited in Jira, or edited in Freshworks after the creation (text, alt text or images, also during the review), the Jira description is written as it is, and its `[Image: ...]` text then replaces the images. The dashboard offers only the resume from Freshworks.
+
+```json
+{
+  "jiraKey": "ITSM-104"
+}
+```
+
+or:
+
+```json
+{
+  "freshTicketId": 2048
+}
+```
+
+#### Responses
+
+- **200 OK**:
+  ```json
+  {
+    "success": true,
+    "jobId": "a1b2c3d4-e5f6-7a8b-9c0d-1e2f3a4b5c6d"
+  }
+  ```
+- **400 Bad Request**:
+  ```json
+  {
+    "error": "Invalid request body"
+  }
+  ```
+
+#### Example cURL
+
+```bash
+curl -H "Authorization: Bearer $MANAGEMENT_API_TOKEN" -X POST http://localhost:3000/api/sync/manual \
+  -H "Content-Type: application/json" \
+  -d '{ "jiraKey": "ITSM-104" }'
+```
+
+### GET /api/queue
+
+Lists queue jobs. Query: `status` (`failed` default, `pending`, `processing`, `completed`; case-insensitive), `limit` (1-200, default 50), `offset` (default 0). Returns `{ "jobs": [...], "total": N }`, newest update first. Each job has `id`, `type`, `status`, `attempts`, `maxAttempts`, `lastError` (redacted as in `GET /api/queue/jobs/:id`), `scheduledAt`, `createdAt`, `updatedAt` and `entity`, a short label such as `ITSM-104 integration-id JIRA_TO_FRESH` or `#42 integration-id FRESH_TO_JIRA`. `createdAt` and `updatedAt` are SQLite UTC text (`YYYY-MM-DD HH:MM:SS`, whole seconds, no zone); read them as UTC, because `Date.parse` alone takes that form as local time. The payload is never returned. Invalid query values return 400.
+
+### POST /api/queue/retry-all
+
+Requeues every `FAILED` job: status `PENDING`, `attempts = 0`, `scheduledAt = now`, `lastError` kept. A failed job whose dedup key (polling jobs are keyed by integration, direction and entity) already has a `PENDING` job is left unchanged and counted as skipped. Returns `{ "requeued": N, "skipped": M }`.
+
+### POST /api/queue/:id/retry
+
+Same as above for a single job. Returns `{ "requeued", "skipped" }`, 404 if the job does not exist, 409 if it is not `FAILED`.
+
+### DELETE /api/queue/failed
+
+Permanently deletes every `FAILED` job (dismiss). Jobs in any other status are never touched. Returns `{ "deleted": N }`. Only the queue row is removed; links, logs and recovery records are unaffected.
+
+```bash
+curl -H "Authorization: Bearer $MANAGEMENT_API_TOKEN" -X DELETE http://localhost:3000/api/queue/failed
+```
+
+### DELETE /api/queue/:id
+
+Dismisses one `FAILED` job. Returns `{ "deleted": 1 }`, 404 `{ "error": "Queue job not found" }` if the job does not exist, 409 `{ "error": "Only FAILED jobs can be dismissed" }` if it is not `FAILED`.
+
+```bash
+curl -H "Authorization: Bearer $MANAGEMENT_API_TOKEN" -X DELETE http://localhost:3000/api/queue/JOB_ID
+```
+
+### GET /api/queue/jobs/:id
+
+Returns `{ "job": { "id", "type", "status", "attempts", "maxAttempts", "lastError", "scheduledAt", "createdAt", "updatedAt" } }`, or 404 if absent. The payload is excluded and credential-like values in the error are redacted. A `COMPLETED` job has finished processing; check the link and logs to distinguish a synchronized item from a skipped one.
+
+### GET /api/links
+
+Lists all sync links across integrations, most recently synced first (never-synced last), for the dashboard link browser. Query parameters (unknown ones are rejected): `limit` (1-200, default 50), `offset` (default 0), `q` (optional, up to 100 characters), `attention` (optional, only the value `1`), `integrationId` (optional, 1-200 characters: only the links of that rule; combined with `q` and `attention`, an unknown id lists nothing). `q` is a case-insensitive substring match on the Jira key (`sd-1` matches `SD-101`); if it is all digits, with an optional leading `#`, it also matches the Freshworks ticket id exactly or as a prefix (`10` matches 10, 105, 1023). `%`, `_` and `\` are matched literally. `attention=1` keeps only links whose `state` is `NEEDS_REVIEW`, `MISSING_REMOTE` or `RECOVERY_PENDING`; `total` then counts the filtered links. Invalid parameters, including any other `attention` value, return 400 `{ "error": "Invalid links query" }`.
+
+Returns `{ "links": [...], "total": n }`, where `total` counts all matches regardless of paging. Each link has `id`, `integrationId`, `integrationName` (null if the integration is missing or its stored configuration cannot be parsed), `jiraIssueKey`, `freshTicketId`, `lastSyncedAt`, `jiraUrl` and `freshUrl` (null when the integration has no matching connection, when its configuration cannot be parsed, or when its credentials cannot be read: encrypted rows without `SETTINGS_ENCRYPTION_KEY`; the list still answers 200), plus three status fields:
+
+- `state`: `NEEDS_REVIEW` (a recovered creation waits for an operator decision), `MISSING_REMOTE` (a record of the pair was found missing), `RECOVERY_PENDING` (unfinished work in the link metadata or a reserved comment, attachment or task delivery), `CLOSED` (the pair is in the closed sweep group) or `ACTIVE`. The first match in this order wins.
+- `pending`: the unfinished items, each `{ "kind" }` with extra fields: `NEEDS_REVIEW`; `CREATION_RECOVERY` with `direction` (`JIRA_TO_FRESH` or `FRESH_TO_JIRA`); `POST_CREATE`; `JIRA_DESCRIPTION`; `MARKER_CLEANUP` with `target` (`JIRA` or `FRESH`); `JIRA_FIELDS` with `fields` (names Jira rejected); `SIDE_EFFECT` with `effect` (the delivery kind) and `since`. Empty for a pair without unfinished work.
+- `missingRemote`: `{ "since", "error" }` (error redacted), or null.
+
+The endpoint is read-only and returns only these fields: no credentials, link metadata, snapshots, checksums or creation markers.
+
+```bash
+curl -H "Authorization: Bearer $MANAGEMENT_API_TOKEN" "http://localhost:3000/api/links?q=%23105&limit=20&offset=0"
+```
+
+### GET /api/integrations/:id/links
+
+Supply exactly one query parameter, `jiraKey` or `freshTicketId`. Returns `{ "link": null }` when the entity has no link under that integration, otherwise its link ID, integration ID, Jira ID and key, Freshworks ID, last sync time and `state` (as in [`GET /api/links`](#get-apilinks), counting only the reserved deliveries of this integration). A paused link includes `creationRecoveryNeedsReview: true`. The dashboard reads `state` to judge a push of a pair that is not on the reloaded Synced issues page or that ran from the Inbox. Returns 404 for an unknown integration. Both endpoints require the management bearer token.
+
+### DELETE /api/integrations/:id/links/:linkId
+
+Retires a local link only when Jira returns HTTP 404 and Freshworks returns HTTP 404 or the matching ticket with `deleted: true`. This operation does not delete provider records. It returns 409 if either record exists or a matching job is processing, 502 if either absence cannot be confirmed, and 404 if the scoped link is missing. To unlink a pair whose records still exist, use [`POST /api/integrations/:id/links/:linkId/unlink`](#post-apiintegrationsidlinkslinkidunlink). On success it returns `{ "success": true, "removed": true, "pendingJobsRemoved": 0 }` and, in one transaction, removes the same work as an unlink without suppression: the pair's `PENDING` and `FAILED` jobs (matched by Jira key, Freshworks ticket id or link id), its reserved comment, attachment and task deliveries (`side_effect_intents`) and the resolved creation intents of both records; it writes an `UNLINK` audit entry. Unresolved creation intents, completed jobs and logs are retained. Link-owned synced comment, attachment, and task records follow the database's cascade rules. Neither record is added to the ignored records. The dashboard offers this as **Retire pair** on Inbox rows of pairs in `MISSING_REMOTE`, after a confirmation.
+
+### POST /api/integrations/:id/links
+
+Links an existing Jira issue with an existing Freshworks ticket under one integration rule, without creating either record ([`ManualLinkService`](../src/services/sync/manualLinkService.ts)). By default nothing is copied between the records: both are recorded as they are now, so the next polls in both directions find no change. The dashboard offers this as **Link existing pair** on the dashboard's Synced issues page.
+
+- **Method**: `POST`
+- **Path**: `/api/integrations/:id/links`
+- **Headers**: `Content-Type: application/json`
+
+#### Request Body
+
+Unknown keys are rejected with `400`.
+
+| Field | Type | Required | Default | Description |
+|---|---|---|---|---|
+| `jiraKey` | string | Yes | | Jira issue key (`PROJ-123`, case-insensitive). The link stores the key and issue id Jira returns. |
+| `freshTicketId` | number | Yes | | Freshworks ticket ID (positive integer). |
+| `initialDirection` | `"NONE"` \| `"JIRA_TO_FRESH"` \| `"FRESH_TO_JIRA"` | No | `"NONE"` | `NONE` records both records as the baseline and writes no fields. A direction also queues one `RESYNC_LINK` job that pushes the mapped fields that way once (see below). |
+| `pairingArtifacts` | boolean | No | `true` | Write the linking artifacts the rule configures: the Freshworks ticket id into `jiraCustomFieldForTicketId`, the Jira key into `freshCustomFieldForIssueKey`, the Jira remote link (`issueLinking.syncRemoteLinks`), the Jira URL into `issueLinking.freshCustomFieldForJiraLink`, and the internal pairing comment and private pairing note (unless `pairingCommentEnabled` is `false`). ID fields are overwritten, so a re-linked record does not keep a stale counterpart id; a field that already holds the value is not written. `false` writes nothing to either provider. |
+| `allowSubtaskMirroring` | boolean | No | `false` | Confirms that sub-task sync may mirror the pair's existing Jira sub-tasks and Freshworks tasks (see the `409` below). Children that already mirror each other are paired again (`seeded.tasks`) and not counted. |
+
+```json
+{ "jiraKey": "ITSM-104", "freshTicketId": 2048, "initialDirection": "NONE", "pairingArtifacts": true }
+```
+
+#### Processing
+
+1. The rule must exist and have both connections. A direction other than `NONE` needs an enabled rule whose direction allows it; `NONE` also works on a disabled rule.
+2. Both records are read (without a lock). The issue must belong to the rule's Jira project and, when the rule sets one, its issue type; a Jira sub-task cannot be a record of a pair. The Freshworks routing filters of the rule (ticket type, department, group) are not checked.
+3. Neither record may be linked already in its connection or in another connection to the same site (the Jira issue also by its issue id, so a moved issue is found), neither may have an open creation intent (also through such a connection; a same-type connection whose configuration cannot be read counts as such a connection, and through it a resolved creation intent naming either record refuses the link too, because that connection may be another site), and neither description may carry the `syncintent` marker of a stored creation intent from the other side, except the marker of a resolved creation of this very pair (its source record on this or a same-site connection, its result the other record), which the link re-homes.
+4. The comments, conversations and attachments of both records (ticket attachments and those of every conversation) are listed and recorded as already seen, so the first sync does not copy them. With sub-task sync enabled, the Jira sub-tasks without a `synced_tasks` row (unless the sub-task direction or the rule direction is `FRESH_TO_JIRA`) and the Freshworks tasks (unless either is `JIRA_TO_FRESH`) are counted: a one-way rule never runs the other handler, so that side's children are never mirrored. When no side is mirrored, the tasks are not listed. A damaged mirror marker in a child's description counts as no marker.
+5. Under the record locks `jira:<connection>:<KEY>`, `fresh:<connection>:<ID>` and `link:<new id>` (all or none), one transaction repeats the decisive checks, inserts the link with both snapshots, checksums and mapping signatures, removes resolved and rejected creation intents of both records (on the rule's connections and every connection to the same site whose configuration can be read, so a record created through a sibling connection is re-homed here) and their ignored-record rows, records the seen items and writes a `LINK` audit entry (`triggerSource: MANUAL`, payload with the options, the seeded counts and `actor`: `session`, `bearer` or `insecure_local`). The artifacts and the initial sync job follow under the same locks. An artifact write into a field that a field mapping reads also moves that side's baseline, so it is not echoed; other artifact writes leave the checksums alone.
+
+With a direction, the job is a normal-priority `RESYNC_LINK` job whose payload carries `direction`; it runs the chosen handler with `MANUAL` and forced field sync, so trigger filters and the rule's enabled state and direction still apply when it runs. If the link already has a waiting resync job (a bulk resync started while the link was being written), that job is returned instead; it takes the chosen direction and normal priority. Track it with [`GET /api/queue/jobs/:id`](#get-apiqueuejobsid) and [`GET /api/logs/runs?runId=`](#get-apilogsruns).
+
+#### Responses
+
+- **201 Created**:
+  ```json
+  {
+    "link": { "id": "…", "integrationId": "…", "jiraIssueId": "10023", "jiraIssueKey": "ITSM-104", "freshTicketId": 2048, "lastSyncedAt": "2026-11-29T10:00:00.000Z" },
+    "seeded": { "comments": 3, "notes": 2, "jiraAttachments": 1, "freshAttachments": 0, "tasks": 0 },
+    "artifacts": true,
+    "jobId": "a1b2c3d4-…",
+    "warnings": []
+  }
+  ```
+  `artifacts` says whether the artifact steps ran. `jobId` is present only with a direction. A failed artifact step does not undo the link; it is listed in `warnings` (sanitized provider error).
+- **400**: invalid body; rule without both connections; a direction on a disabled rule or one the rule does not sync; a Jira sub-task; an issue from another project or of another issue type.
+- **404**: unknown integration; Jira issue or Freshworks ticket not found (including a deleted ticket or a response for another id).
+- **409** (nothing is written), `error` plus, where shown, extra top-level fields:
+  - sync is [paused for maintenance](#post-apisettingsmaintenance) and `pairingArtifacts` is `true` (the default), checked after the body and the rule and before either record is read: `{ "error": "Sync is paused for maintenance; resume it, or link without pairing artifacts (they are written to Jira and Freshworks at once)" }`. With `pairingArtifacts: false` the link is accepted while paused (it writes nothing to either provider); its initial sync job waits in the queue until the resume;
+  - already linked: `{ "error": "Jira issue ITSM-104 is already linked", "existingLinkId": "…" }` (or the Freshworks ticket);
+  - linked or being created through another connection to the same site (Jira `baseUrl`; Freshworks domain and platform): `{ "error": "Jira issue ITSM-104 is already linked to Freshworks ticket #2048 by integration 'Old rule' (…) through connection 'Old Jira' (…), which points at the same Jira site; to move the pair, unlink it there and link it manually in this integration", "integrationId": "…", "existingLinkId": "…" }`, or `"intent": { "direction", "sourceId" }` instead of `existingLinkId` for an open creation intent there ([Project Pitfalls §18](project-pitfalls.md)). A same-type connection whose configuration cannot be read counts as the same site (`…, whose configuration cannot be read, so it counts as the same Jira site …; make connection '<name>' readable again first (start the service with the SETTINGS_ENCRYPTION_KEY it was saved with, replace its configuration on the Connections tab, or restore the database from a backup)`), and there a resolved creation intent that names either record also answers `409` with `intent`; the transaction repeats that check, also for a creation of this very pair into such a connection (`A creation from JIRA_TO_FRESH ITSM-104 has a counterpart that was never linked, and a connection it used cannot be read; make that connection readable again first (…)`);
+  - a creation intent: `{ "error": "…", "intent": { "direction", "sourceId" } }` for an open intent of either record, or a resolved intent of another source whose result is one of these records (resolve or reject it first);
+  - a `syncintent` marker in either description;
+  - sub-tasks: `{ "error": "Sub-task sync would mirror …", "subtasks": 2, "tasks": 1 }`; send the same request with `allowSubtaskMirroring: true` to continue;
+  - a record lock is busy or a job of either record is `PROCESSING` (retry shortly).
+- **502**: reading either record, or listing comments, conversations or tasks, failed for a reason other than 404. Nothing is written.
+
+```bash
+curl -H "Authorization: Bearer $MANAGEMENT_API_TOKEN" -X POST http://localhost:3000/api/integrations/INTEGRATION_ID/links \
+  -H "Content-Type: application/json" \
+  -d '{ "jiraKey": "ITSM-104", "freshTicketId": 2048 }'
+```
+
+### POST /api/integrations/:id/links/:linkId/unlink
+
+Unlinks a live pair. Nothing is sent to Jira or Freshworks: both records stay as they are, and so do the pairing comment and note, the remote link and the ID fields. The body must name the pair as it is stored, so a stale dashboard row cannot unlink a pair that changed since it was loaded.
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `jiraKey` | string | Yes | The link's current Jira key. |
+| `freshTicketId` | number | Yes | The link's Freshworks ticket ID. |
+| `suppressRediscovery` | boolean | Yes | `true` adds both records to the rule's [ignored records](#get-apiintegrationsidignored-records), so polling, manual sync and migration under this rule do not create a counterpart for either. With `false`, a record changed within the polling window (interval plus five minutes) or later is created again on the other side as a new record. |
+
+Under the pair lock, one transaction removes the link and its work: `PENDING` and `FAILED` jobs of the pair (by Jira key, Freshworks ticket id or link id), reserved comment, attachment and task deliveries (`side_effect_intents`), and the resolved creation intents of both records, by source or by the record they created (a resolved intent left in place would re-pair the records on the next creation). Unresolved intents stay: their remote outcome is unknown. The synced comment, attachment and task rows cascade, and unfinished work of the pair (review, creation recovery, pending post-create steps, a pending marker cleanup) is dropped, not completed. An `UNLINK` audit entry records the counts, `suppressRediscovery` and `actor`.
+
+- **200 OK**:
+  ```json
+  { "success": true, "removed": true, "suppressRediscovery": true, "pendingJobsRemoved": 1, "failedJobsRemoved": 0, "sideEffectIntentsRemoved": 0, "creationIntentsRemoved": 1 }
+  ```
+- **400**: invalid body (unknown keys or a missing `suppressRediscovery`).
+- **404**: unknown integration or link.
+- **409**: `{ "error": "Link changed; reload" }` when the identifiers do not match the stored link (or it disappeared meanwhile); `{ "error": "Sync link is being processed; retry shortly" }` when the pair lock is held or a job of the pair is `PROCESSING`.
+
+```bash
+curl -H "Authorization: Bearer $MANAGEMENT_API_TOKEN" -X POST http://localhost:3000/api/integrations/INTEGRATION_ID/links/LINK_ID/unlink \
+  -H "Content-Type: application/json" \
+  -d '{ "jiraKey": "ITSM-104", "freshTicketId": 2048, "suppressRediscovery": true }'
+```
+
+### GET /api/integrations/:id/ignored-records
+
+Returns `{ "records": [...] }`, newest first: the records an unlink with `suppressRediscovery` excluded from re-creation under this rule. Each has `id`, `integrationId`, `provider` (`JIRA` or `FRESH`), `connectionId`, `recordId` (Jira key or ticket id as text), `jiraIssueId` (Jira only; a moved issue with a new key still matches), `counterpart` (the record it was paired with), `reason` and `createdAt`. 404 for an unknown integration. A manual link of either record removes its rows; deleting the integration removes all of them.
+
+### DELETE /api/integrations/:id/ignored-records/:recordId
+
+Removes one ignored record by its `id`, so the rule may create a counterpart for it again. Only that side is affected; the row of its former counterpart stays until it is removed too. Returns `{ "success": true }`; 404 `{ "error": "Ignored record not found" }` or `{ "error": "Integration not found" }`.
+
+---
+
+## Endpoint Quick Reference
+
+| Method | Endpoint | Description | Request Body | Response (Success) |
+|---|---|---|---|---|
+| `GET` | `/api/health` | Healthcheck with database probe (status, uptime, timestamp; 503 when the database fails) | None | `{ status, uptime, timestamp }` |
+| `GET` | `/api/health/details` | Authenticated health evaluation (503 when the database is down) | None | `{ status, problems, queue, polling, backups, maintenance, inbox, ... }` |
+| `GET` | `/api/inbox` | Failed and blocked work across all integrations, grouped and counted (read-only) | None | `{ total, counts, unavailable, checkedAt, items }` |
+| `GET` | `/api/metrics` | Authenticated Prometheus metrics | None | Prometheus text format |
+| `GET` | `/api/polling/status` | Discovery checkpoints, timestamps, cooldowns and errors | None | `{ states: [...] }` |
+| `GET` | `/api/stats` | Dashboard statistics (link count, queue depth, error/success counts) | None | `{ syncLinksCount, queuePendingCount, ... }` |
+| `GET` | `/api/stats/daily` | Per-day sync log aggregates (UTC, zero-filled) | Query: `days` (1-90, default 14) | `{ days: [...] }` |
+| `GET` | `/api/stats/queue-hourly` | Queue jobs finished per UTC hour, last 24 hours (zero-filled) | None | `{ hours: [...] }` |
+| `GET` | `/api/connections` | List Jira/Freshworks connections (secrets never returned; one whose configuration cannot be read is listed with `unreadable: true` and `error`, without `config`) | Query: `type?` (`jira` \| `fresh`) | `{ connections: [...] }` |
+| `POST` | `/api/connections` | Test credentials and save a connection | `{ type, name, config }` | `{ success: true, connection, user? \| agent? }` (201) |
+| `PUT` | `/api/connections/:id` | Update a connection (blank secret keeps the stored one); replace the whole configuration of one that cannot be read (secret required) | `{ name?, config, confirmSiteChange? }` | `{ success: true, connection, user? \| agent? }` |
+| `DELETE` | `/api/connections/:id` | Delete a connection (409 while an integration uses it) | None | `{ success: true }` |
+| `POST` | `/api/connections/:id/test` | Re-test stored credentials (409 when they cannot be read) | None | `{ success: true, user? \| agent? }` |
+| `GET` | `/api/notifications` | List all saved failure alert destinations (masked URLs) | None | `{ notifications: [...] }`, or `{ notifications: [], unreadable: true, error }` while they cannot be read |
+| `GET` | `/api/notifications/:id` | Fetch one saved destination (masked URL) | None | Safe record |
+| `POST` | `/api/notifications` | Create a saved destination | `{ name, enabled, channel, webhookUrl, flags }` | Safe record (201) |
+| `PUT` | `/api/notifications/:id` | Edit one saved destination | `{ name, enabled, channel, webhookUrl?, flags }` | Safe record |
+| `DELETE` | `/api/notifications/:id` | Delete one saved destination | None | `{ success: true }` |
+| `POST` | `/api/notifications/:id/test` | Test only the selected saved destination | None | `{ success, error? }` |
+| `GET` | `/api/settings/notifications` | Fetch alert config | None | `{ enabled, channel, webhookUrl: "", webhookConfigured, webhookUrlMasked, flags }` |
+| `POST` | `/api/settings/notifications` | Save alert settings | `{ enabled, channel, webhookUrl, flags }` | `{ success: true }` |
+| `POST` | `/api/notifications/test` | Trigger test alert | None | `{ success: true }` |
+| `POST` | `/api/notifications/discard` | Replace saved alert destinations that cannot be read with none (409 while they can be read) | None | `{ success: true }` |
+| `GET` | `/api/settings/retention` | Fetch effective log retention | None | `{ logsDays, source }` |
+| `POST` | `/api/settings/retention` | Save log retention (1-365 days) | `{ logsDays }` | `{ success: true, logsDays, source: "settings" }` |
+| `GET` | `/api/settings/maintenance` | Fetch the maintenance pause | None | `{ paused, since, resumedAt }` |
+| `POST` | `/api/settings/maintenance` | Pause or resume polling, the queue worker and historical migrations | `{ paused }` | `{ success: true, paused, since, resumedAt }` |
+| `GET` | `/api/settings/backup` | Fetch backup config, state and backup list | None | `{ config, supported, downloadAllowed, directory, running, lastError, backups }` |
+| `POST` | `/api/settings/backup` | Save backup config | `{ enabled, intervalHours, keep }` | Same as `GET` |
+| `POST` | `/api/backups` | Create a backup now | `{}` | `{ backup: { name, size, createdAt } }` (201) |
+| `GET` | `/api/backups/:name/download` | Download a backup (needs `SETTINGS_ENCRYPTION_KEY`) | None | SQLite file |
+| `GET` | `/api/jira/projects` | List all Jira projects | Query: `connectionId` | `{ projects: [...] }` |
+| `GET` | `/api/jira/project/:key/details` | Get project issue types, statuses, fields, assignable users | Query: `connectionId` | `{ project, statuses, fields, assignableUsers }` |
+| `GET` | `/api/jira/issuetypes` | List Jira issue types | Query: `connectionId` | `{ issueTypes: [...] }` |
+| `GET` | `/api/jira/statuses` | List Jira statuses | Query: `connectionId` | `{ statuses: [...] }` |
+| `GET` | `/api/jira/priorities` | List Jira priorities | Query: `connectionId` | `{ priorities: [...] }` |
+| `GET` | `/api/fresh/metadata` | Get Freshworks ticket fields, agents, departments, groups | Query: `connectionId` | `{ fields, agents, departments, groups }` |
+| `GET` | `/api/integrations` | List all integration rules, with per-rule link and job counts and the rows that cannot be parsed | None | `{ integrations: [...], summary: { [id]: { links, pendingJobs, failedJobs } }, invalid: [{ id, name, enabled }] }` |
+| `GET` | `/api/integrations/export` | Export all integration rules as JSON | None | `{ format, version, exportedAt, integrations }` |
+| `GET` | `/api/integrations/:id/export` | Export a single integration rule as JSON | None | `{ format, version, exportedAt, integrations }` |
+| `POST` | `/api/integrations/import` | Import native integration export JSON | Export envelope JSON | `{ success: true, count, integrations }` |
+| `GET` | `/api/integrations/:id` | Get integration rule details | None | `IntegrationRule` object |
+| `POST` | `/api/integrations` | Create/update integration rule | `Partial<IntegrationRule>` | `{ success: true, integration }` |
+| `POST` | `/api/integrations/:id/resync` | Queue a background `RESYNC_LINK` job per linked record (`202`) | None | `{ success: true, total, queued, alreadyQueued }` |
+| `POST` | `/api/integrations/:id/poll` | Poll Now: poll the rule on the scheduler's next look (`202`; `409` paused, disabled, no connections or one that cannot be read, outside hours or rate limited; `503` polling not running) | None | `{ success: true, coalesced, running, directions }` |
+| `POST` | `/api/integrations/:id/preview` | Read-only rule dry-run on one Jira issue or Freshworks ticket | `{ jiraKey }` or `{ freshTicketId }` | `{ integrationId, direction, source, action, reasons, target?, fields, errors, notPreviewed }` |
+| `DELETE` | `/api/integrations/:id` | Delete integration rule (404 if unknown) | None | `{ success: true }` |
+| `POST` | `/api/integrations/import/external` | Import external config JSON | Configuration JSON object | `{ success: true, count, integrations, warnings }` |
+| `POST` | `/api/migration/dry-run` | Preview migration query results | `{ integrationId, direction, query? }` | `{ total, preview: [...] }` |
+| `POST` | `/api/migration/start` | Start background bulk migration (409 while sync is paused for maintenance) | `{ integrationId, direction, query? }` | `{ success: true, task }` |
+| `GET` | `/api/migration/tasks` | Get migration tasks and progress | None | `{ tasks: [...] }` |
+| `POST` | `/api/migration/cancel/:id` | Cancel active migration (404 if not running) | None | `{ success: true }` |
+| `DELETE` | `/api/migration/tasks/:id` | Delete migration task record | None | `{ success: true }` |
+| `POST` | `/api/migration/tasks/:id/delete` | Delete migration task record (DELETE alias) | None | `{ success: true }` |
+| `POST` | `/api/migration/clear` | Clear finished migration tasks | None | `{ success: true, cleared }` |
+| `GET` | `/api/logs` | Paginated sync audit logs | Query: `limit`, `offset`, `status` | `{ logs: [...] }` |
+| `POST` | `/api/sync/manual` | Manual sync trigger | `{ jiraKey?, freshTicketId?, integrationId?, resumeCreationRecovery? }` | `{ success: true, jobId }` |
+| `GET` | `/api/logs/runs` | Audit log grouped by run (one processed record) | Query: `limit`, `offset`, `status`, `runId` | `{ runs: [...] }` |
+| `GET` | `/api/queue` | List queue jobs by status (default `failed`) | Query: `status`, `limit`, `offset` | `{ jobs: [...], total }` |
+| `POST` | `/api/queue/retry-all` | Requeue every `FAILED` job | None | `{ requeued, skipped }` |
+| `POST` | `/api/queue/:id/retry` | Requeue one `FAILED` job | None | `{ requeued, skipped }` |
+| `DELETE` | `/api/queue/failed` | Dismiss (delete) every `FAILED` job | None | `{ deleted }` |
+| `DELETE` | `/api/queue/:id` | Dismiss one `FAILED` job | None | `{ deleted: 1 }` |
+| `GET` | `/api/queue/jobs/:id` | Read one queue job (payload excluded) | None | `{ job }` |
+| `GET` | `/api/links` | List and search all sync links | Query: `limit`, `offset`, `q`, `attention`, `integrationId` | `{ links, total }` |
+| `GET` | `/api/integrations/:id/links` | Look up a sync link by entity | Query: `jiraKey` or `freshTicketId` | `{ link }` |
+| `DELETE` | `/api/integrations/:id/links/:linkId` | Retire a link whose provider records are both gone | None | `{ success: true, removed: true, pendingJobsRemoved }` |
+| `POST` | `/api/integrations/:id/links` | Link an existing Jira issue with an existing Freshworks ticket (`201`; `409` with pairing artifacts while sync is paused for maintenance) | `{ jiraKey, freshTicketId, initialDirection?, pairingArtifacts?, allowSubtaskMirroring? }` | `{ link, seeded, artifacts, jobId?, warnings }` |
+| `POST` | `/api/integrations/:id/links/:linkId/unlink` | Unlink a live pair; no remote writes | `{ jiraKey, freshTicketId, suppressRediscovery }` | `{ success: true, removed: true, suppressRediscovery, ...counts }` |
+| `GET` | `/api/integrations/:id/ignored-records` | List records excluded from re-creation by an unlink | None | `{ records: [...] }` |
+| `DELETE` | `/api/integrations/:id/ignored-records/:recordId` | Allow re-creation of one ignored record again | None | `{ success: true }` |
+| `GET` | `/api/integrations/:id/creation-intents` | List unresolved creation intents | None | `{ intents: [...] }` |
+| `POST` | `/api/integrations/:id/creation-intents/resolve` | Verify and attach a target for an uncertain create | `{ direction, sourceId, freshTicketId \| jiraKey }` | `{ success: true, queued }` |
+
+## Resolving uncertain remote creations
+
+The following management endpoints require the same bearer token as the other protected API routes. They recover a remote creation whose response was lost without issuing another create request.
+
+`GET /api/integrations/:id/creation-intents` returns unresolved intents for one integration. Each item has `direction`, `sourceId`, `marker`, and `createdAt`. Resolved targets and definitively rejected requests are excluded; ticket bodies and credentials are not returned.
+
+`POST /api/integrations/:id/creation-intents/resolve` verifies an administrator-supplied target against the stored creation marker and existing pair ownership. For a Jira source, send:
+
+```json
+{ "direction": "JIRA_TO_FRESH", "sourceId": "PROJ-123", "freshTicketId": 456 }
+```
+
+For a Freshworks source, send:
+
+```json
+{ "direction": "FRESH_TO_JIRA", "sourceId": "456", "jiraKey": "PROJ-123" }
+```
+
+The remote description must contain the exact persisted marker. A Jira target must also belong to the configured project and issue type. A target already paired with a different source is rejected, and so is a source or target already paired through another connection to the same site (`409` `The source or target is already paired through another connection to the same site`). Successful resolution stores the verified result and queues the original source for recovery if the rule is enabled and permits that direction. The response is `{ "success": true, "queued": true }`; `queued` is false for disabled or incompatible rules. Queue schedule restrictions still apply. No remote create is performed by this endpoint.
+
+Errors are `400` for invalid input or missing connection configuration, `404` for a missing integration/intent, `409` for a marker, project, or pairing conflict, and `502` when recovery cannot be completed. A `502` does not authorize repeating a create: inspect the intent and retry verification.
+
+On first upgrade, identifiable previously attempted queue jobs are conservatively quarantined. Their new markers were not sent with the old request. An administrator must first inspect the provider to establish the intended counterpart, then add the displayed marker to that target's description before resolving it. Do not select an unrelated target or remove the intent to bypass verification. Older untracked creations from completed jobs or migrations require separate reconciliation.
+

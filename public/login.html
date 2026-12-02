@@ -1,0 +1,128 @@
+<!DOCTYPE html>
+<html lang="en" class="dark">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Sign in — Jira ⟷ Freshworks Sync Hub</title>
+
+  <meta name="color-scheme" content="light dark">
+
+  <!-- Apply saved/system theme before first paint (avoids a dark flash in light mode); blocking on purpose -->
+  <script src="/assets/theme.js"></script>
+
+  <link rel="icon" type="image/svg+xml" href="/sync-hub-favicon.svg">
+  <link rel="stylesheet" href="/tailwind.css">
+  <link rel="stylesheet" href="/vendor/lucide/lucide.css">
+
+  <style>
+    :root {
+      color-scheme: light dark;
+      accent-color: rgb(var(--focus));
+    }
+    :root:has(> head > meta[name="color-scheme"][content="dark"]) {
+      color-scheme: dark;
+    }
+    :root:has(> head > meta[name="color-scheme"][content="light"]) {
+      color-scheme: light;
+    }
+    .glass-card {
+      background: rgb(var(--card));
+      border: 1px solid rgb(var(--hairline));
+    }
+    .login-control {
+      font: inherit;
+      font-size: max(1rem, 1em);
+    }
+  </style>
+</head>
+<body class="bg-canvas text-fg min-h-screen antialiased selection:bg-blue-500/30">
+  <div class="fixed top-4 right-4 z-10">
+    <button
+      type="button"
+      id="theme-toggle"
+      aria-label="Switch theme"
+      title="Switch theme"
+      class="w-11 h-11 rounded-lg glass-card flex items-center justify-center text-slate-400 hover:text-fg transition-colors cursor-pointer"
+    >
+      <i id="theme-icon" class="icon-sun" aria-hidden="true"></i>
+    </button>
+  </div>
+
+  <main class="min-h-screen flex flex-col items-center justify-start sm:justify-center px-4 pt-14 pb-10 sm:py-12">
+    <section class="w-full max-w-md glass-card rounded-xl shadow-2xl p-6 sm:p-8" aria-labelledby="login-heading">
+      <div class="flex items-center gap-3.5 mb-6">
+        <img src="/sync-hub-icon-light.svg" alt="" width="44" height="44" class="w-11 h-11 rounded-md shrink-0 dark:hidden">
+        <img src="/sync-hub-icon-dark.svg" alt="" width="44" height="44" class="w-11 h-11 rounded-md shrink-0 hidden dark:block">
+        <div>
+          <h1 id="login-heading" class="text-lg font-semibold tracking-tight text-fg">
+            Jira <i class="icon-arrow-left-right mx-1 text-xs text-slate-500" aria-hidden="true"></i> Freshworks Sync
+          </h1>
+          <p class="text-xs text-slate-400">Self-hosted sync</p>
+        </div>
+      </div>
+
+      <div id="expired-banner" hidden role="status" class="mb-5 flex items-start gap-2.5 rounded-lg border border-amber-500/30 bg-amber-500/10 px-3.5 py-2.5 text-sm text-amber-200">
+        <i class="icon-history mt-0.5 shrink-0" aria-hidden="true"></i>
+        <span>Your session has expired. Please sign in again.</span>
+      </div>
+
+      <form id="login-form" action="/api/login" method="post" novalidate class="space-y-5">
+        <!-- Static username field helps browser password managers store and autofill the management token -->
+        <input
+          type="text"
+          name="username"
+          autocomplete="username"
+          value="sync-hub-admin"
+          readonly
+          tabindex="-1"
+          aria-hidden="true"
+          class="sr-only"
+        >
+
+        <div>
+          <label for="token" class="block text-sm font-medium text-fg mb-2">
+            Management API token
+          </label>
+          <div class="relative">
+            <input
+              type="password"
+              id="token"
+              name="token"
+              autocomplete="current-password"
+              required
+              spellcheck="false"
+              autocorrect="off"
+              autocapitalize="none"
+              enterkeyhint="done"
+              aria-invalid="false"
+              placeholder="Enter MANAGEMENT_API_TOKEN"
+              class="login-control w-full min-h-[48px] rounded-lg border border-slate-700 bg-slate-900/70 px-3.5 pr-12 text-fg placeholder:text-slate-500 focus:outline-none focus:ring-2 focus:ring-blue-500 focus:border-blue-500"
+            >
+            <button
+              type="button"
+              id="toggle-token"
+              aria-pressed="false"
+              aria-label="Show token"
+              title="Show token"
+              class="absolute inset-y-0 right-0 w-12 flex items-center justify-center text-slate-400 hover:text-fg transition-colors cursor-pointer rounded-r-lg"
+            >
+              <i id="toggle-token-icon" class="icon-eye" aria-hidden="true"></i>
+            </button>
+          </div>
+          <p id="login-error" hidden role="alert" aria-live="polite" class="mt-2 flex items-start gap-2 text-sm text-rose-400"></p>
+        </div>
+
+        <button
+          type="submit"
+          id="submit-btn"
+          class="login-control w-full min-h-[48px] rounded-lg bg-fg hover:bg-fg/90 disabled:opacity-60 disabled:cursor-not-allowed text-canvas font-medium px-4 py-2.5 flex items-center justify-center gap-2 transition-colors cursor-pointer"
+        >
+          <span id="submit-label">Sign in</span>
+        </button>
+      </form>
+    </section>
+  </main>
+
+  <script src="/assets/login.js"></script>
+</body>
+</html>

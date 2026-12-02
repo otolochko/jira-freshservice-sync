@@ -1,0 +1,147 @@
+import type { AppDatabase } from '../../db/database.js';
+import type { BackupService } from '../../db/backup.js';
+import type { RateLimitPause } from '../queue/rateLimitPause.js';
+import type { HealthProblem, HealthReport, IntegrationRule } from '../../types/index.js';
+
+export type { HealthProblem, HealthReport };
+import { isWithinSchedule } from '../sync/scheduleHelper.js';
+import { maintenanceState } from '../../db/maintenance.js';
+
+/** Polling counts as stale after this many polling intervals without a completed cycle... */
+export const POLLING_STALE_INTERVALS = 3;
+/** ...but never sooner than this many seconds. */
+export const POLLING_STALE_MIN_SECONDS = 600;
+/** A due PENDING job older than this means the worker is stuck or overloaded (jobs of rate-limited sites are parked, not due). */
+export const QUEUE_STALE_SECONDS = 900;
+/** Without any backup, only report overdue once the process has been up this long. */
+export const BACKUP_GRACE_SECONDS = 1800;
+/** A backup is overdue after this many configured intervals. */
+export const BACKUP_OVERDUE_INTERVALS = 2;
+const DEFAULT_POLLING_INTERVAL_SECONDS = 120;
+
+/**
+ * Whether polling is expected to run for the rule right now: enabled, both connections assigned and inside
+ * its UTC operating schedule (polling skips cycles outside it, so an old last cycle is then not a problem).
+ */
+export function isPollingExpected(rule: IntegrationRule, nowMs: number): boolean {
+  return rule.enabled && Boolean(rule.jiraConnectionId) && Boolean(rule.freshConnectionId) && isWithinSchedule(rule, new Date(nowMs)).allowed;
+}
+
+/** Whether the rule polls this direction; a direction dropped from the rule keeps its state row (and checkpoint). */
+export function pollsDirection(rule: IntegrationRule, direction: string): boolean {
+  return rule.direction === 'BIDIRECTIONAL' || rule.direction === direction;
+}
+
+/** Polling is expected for the rule and the rule still polls this direction (a dropped direction keeps its state row). */
+export function isPollingMonitored(rule: IntegrationRule, direction: string, nowMs: number): boolean {
+  return isPollingExpected(rule, nowMs) && pollsDirection(rule, direction);
+}
+
+/** Unix ms of the last resume from a maintenance pause, -Infinity when unknown. */
+function resumedAtMs(report: Pick<HealthReport, 'maintenance'>): number {
+  const ms = report.maintenance.resumedAt ? Date.parse(report.maintenance.resumedAt) : NaN;
+  return Number.isFinite(ms) ? ms : -Infinity;
+}
+
+/**
+ * Whether the oldest due queue job has waited too long: never while paused for maintenance, and after a resume its wait
+ * counts from the resume. The health problem and the Inbox QUEUE_STALE item both use this on the same report.
+ */
+export function isQueueStale(report: Pick<HealthReport, 'queue' | 'maintenance'>, nowMs: number): boolean {
+  const age = report.queue.oldestDueAgeSeconds;
+  if (age === null || report.maintenance.paused) return false;
+  return Math.min(age, (nowMs - resumedAtMs(report)) / 1000) > QUEUE_STALE_SECONDS;
+}
+
+/**
+ * Evaluates the operational health of the service from SQLite, the backup service and the per-site rate limits.
+ * Read-only. `error` means the database is unusable (the other sections are then empty); `degraded` means
+ * at least one problem was detected.
+ */
+export function buildHealthReport(
+  db: AppDatabase,
+  backupService: BackupService,
+  rateLimitPause: RateLimitPause | undefined,
+  nowMs: number = Date.now()
+): HealthReport {
+  const report: HealthReport = {
+    status: 'ok', checkedAt: new Date(nowMs).toISOString(), uptimeSeconds: process.uptime(), problems: [],
+    database: { ok: true, sizeBytes: null, walBytes: null },
+    queue: { pending: 0, processing: 0, failed: 0, oldestDueAgeSeconds: null },
+    rateLimits: [],
+    polling: [],
+    backups: { supported: backupService.supported, enabled: false, lastBackupAt: null, lastError: null, overdue: false },
+    maintenance: { paused: false, since: null, resumedAt: null }
+  };
+  try {
+    db.ping();
+  } catch {
+    report.status = 'error';
+    report.database.ok = false;
+    report.problems.push({ area: 'database', message: 'Database is not responding' });
+    return report;
+  }
+  report.database = { ok: true, ...db.getStorageInfo() };
+  // While paused, polling and the queue wait on purpose: staleness is not a problem then, and counts from the resume after it.
+  const maintenance = maintenanceState(db);
+  report.maintenance = maintenance;
+
+  const groups = db.getQueueJobGroups();
+  const countOf = (status: string) => groups.filter(g => g.status === status).reduce((sum, g) => sum + g.count, 0);
+  report.queue = {
+    pending: countOf('PENDING'), processing: countOf('PROCESSING'), failed: countOf('FAILED'),
+    oldestDueAgeSeconds: db.getOldestDueJobAgeSeconds(nowMs)
+  };
+  const paused = new Set(rateLimitPause?.pausedConnectionIds(nowMs) ?? []);
+  if (rateLimitPause && paused.size) {
+    report.rateLimits = db.getConnectionSummaries().filter(c => paused.has(c.id)).map(c => ({
+      connectionId: c.id, name: c.name, provider: c.type, pausedUntil: new Date(rateLimitPause.until(c.id)).toISOString()
+    }));
+  }
+  if (report.queue.failed > 0) {
+    report.problems.push({ area: 'queue', message: `${report.queue.failed} failed queue ${report.queue.failed === 1 ? 'job needs' : 'jobs need'} attention` });
+  }
+  if (isQueueStale(report, nowMs)) {
+    report.problems.push({ area: 'queue', message: `The oldest due queue job has been waiting ${report.queue.oldestDueAgeSeconds}s` });
+  }
+
+  const { rules, invalid } = db.listIntegrations();
+  const integrations = new Map(rules.map(rule => [rule.id, rule]));
+  // Enabled or not and also while paused: polling and sync skip such a row until it is restored or deleted.
+  for (const row of invalid) {
+    report.problems.push({ area: 'rules', message: `Rule "${row.name}" (${row.id}) has invalid configuration; polling and sync skip it. ` +
+      'Restore the database from a backup to keep its synced pairs, or delete the rule on the Integrations tab (its pairs are forgotten)' });
+  }
+  for (const state of db.getPollingStates()) {
+    const rule = integrations.get(state.integrationId);
+    if (!rule) continue;
+    const monitored = !maintenance.paused && isPollingMonitored(rule, state.direction, nowMs);
+    const staleAfterSec = Math.max(POLLING_STALE_INTERVALS * (rule.pollingIntervalSeconds ?? DEFAULT_POLLING_INTERVAL_SECONDS), POLLING_STALE_MIN_SECONDS);
+    const completedMs = state.lastCompletedAt ? Date.parse(state.lastCompletedAt) : NaN;
+    const stale = monitored && Number.isFinite(completedMs) && nowMs - Math.max(completedMs, resumedAtMs(report)) > staleAfterSec * 1000;
+    report.polling.push({ integrationId: rule.id, name: rule.name ?? rule.id, direction: state.direction,
+      lastCompletedAt: state.lastCompletedAt ?? null, lastError: state.lastError ?? null, nextRunAt: state.nextRunAt ?? null, stale });
+    if (!monitored) continue;
+    const label = `Polling ${state.direction} of "${rule.name ?? rule.id}"`;
+    if (state.lastError) report.problems.push({ area: 'polling', message: `${label} failed: ${state.lastError}` });
+    if (stale) report.problems.push({ area: 'polling', message: `${label} has not completed since ${state.lastCompletedAt}` });
+  }
+
+  const config = backupService.getConfig();
+  const newest = backupService.supported ? backupService.list()[0] : undefined;
+  report.backups = { supported: backupService.supported, enabled: config.enabled, lastBackupAt: newest?.createdAt ?? null, lastError: backupService.lastError, overdue: false };
+  if (backupService.supported && config.enabled) {
+    if (backupService.lastError) report.problems.push({ area: 'backups', message: `Database backup failed: ${backupService.lastError}` });
+    report.backups.overdue = newest
+      ? nowMs - Date.parse(newest.createdAt) > BACKUP_OVERDUE_INTERVALS * config.intervalHours * 3600_000
+      : report.uptimeSeconds > BACKUP_GRACE_SECONDS;
+    if (report.backups.overdue) report.problems.push({ area: 'backups', message: 'Database backups are overdue' });
+  }
+
+  // Also while paused: no failure alert is sent until the saved destinations can be read again or are discarded.
+  const alerts = db.notificationsReadError();
+  if (alerts) report.problems.push({ area: 'alerts', message: alerts.message });
+
+  if (report.problems.length > 0) report.status = 'degraded';
+  return report;
+}

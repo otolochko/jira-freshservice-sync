@@ -1,0 +1,524 @@
+# External Integrations Architecture & API Specifications
+
+This document outlines the external API integrations used by the Jira ⟷ Freshworks Synchronization Engine (`jira-freshservice-sync`). It provides detailed protocol specifications, endpoint inventories, payload schemas, document format translations, and incident notification dispatch mechanisms.
+
+---
+
+## Table of Contents
+
+1. [Jira REST API v3 Integration](#1-jira-rest-api-v3-integration)
+   - [Authentication & Client Initialization](#jira-authentication--client-initialization)
+   - [API Endpoint Reference](#jira-api-endpoint-reference)
+   - [Issue CRUD & State Transitions](#issue-crud--state-transitions)
+   - [Remote Issue Links (Clickable Linkage)](#remote-issue-links-clickable-linkage)
+   - [Comments & Attachments Transfer](#jira-comments--attachments-transfer)
+2. [Freshworks REST API v2 Integration](#2-freshworks-rest-api-v2-integration)
+   - [Multi-Platform Support (Freshservice vs Freshdesk)](#multi-platform-support-freshservice-vs-freshdesk)
+   - [Authentication Method](#freshworks-authentication-method)
+   - [API Endpoint Reference](#freshworks-api-endpoint-reference)
+   - [Task Synchronization (Child Tasks)](#task-synchronization-child-tasks)
+3. [ADF (Atlassian Document Format) Conversion](#3-adf-atlassian-document-format-conversion)
+   - [ADF → HTML Translation (`adfToHtml`)](#adf--html-translation-adftohtml)
+   - [ADF → Plain Text Translation (`adfToText`)](#adf--plain-text-translation-adftotext)
+   - [Text → ADF Translation (`textToAdf`)](#text--adf-translation-texttoadf)
+4. [Alert Channels & Notification Subsystem](#4-alert-channels--notification-subsystem)
+   - [Slack Connector (Block / Attachment Format)](#1-slack-connector-slack)
+   - [Microsoft Teams (Office 365 Connector MessageCards)](#2-microsoft-teams-connector-teams)
+   - [Generic Webhook (PagerDuty / Opsgenie Integration)](#3-generic-webhook-generic_webhook)
+   - [Discord (Incoming Webhook)](#4-discord-discord)
+   - [2-Minute Deduplication Rate Limiting](#2-minute-deduplication-rate-limiting)
+5. [Code Reference Map](#5-code-reference-map)
+
+---
+
+## 1. Jira REST API v3 Integration
+
+The Jira client ([`JiraClient`](../src/services/jira/jiraClient.ts)) communicates with REST API v3. It has a legacy search fallback but no general REST v2 adapter for Jira Data Center; validate the required endpoints for the target instance.
+
+### Jira Authentication & Client Initialization
+
+Authentication uses HTTP Basic Auth with an Atlassian account email address and an API token generated via Atlassian account security settings. The credentials come from the Jira [connection](configuration.md#21-connections) of the integration being processed; the engine keeps one client per connection, so several Jira sites can be used side by side:
+
+- **Header Format**: `Authorization: Basic base64(email:apiToken)`
+- **Scoped tokens / service accounts**: when the connection has a `cloudId`, every call goes to `https://api.atlassian.com/ex/jira/{cloudId}` instead of the site URL (same Basic header). The cloud ID is read once, when the connection is saved, with an anonymous `GET https://<site>.atlassian.net/_edge/tenant_info` (HTTPS `*.atlassian.net` only, no redirects, 10 s timeout). Attachment `content` URLs then come back in gateway form, and the downloader sends the credential only to paths under this connection's `/ex/jira/{cloudId}/`. See [Configuration](configuration.md#service-accounts-and-scoped-api-tokens).
+- **Timeout**: 30,000 ms
+- **Base Client Construction**:
+  ```typescript
+  const authHeader = `Basic ${Buffer.from(`${config.email}:${config.apiToken}`).toString('base64')}`;
+  this.apiBase = config.cloudId ? `${JIRA_API_GATEWAY}/${config.cloudId}` : config.baseUrl.replace(/\/+$/, '');
+
+  this.client = axios.create({
+    baseURL: this.apiBase,
+    headers: {
+      Authorization: authHeader,
+      Accept: 'application/json',
+      'Content-Type': 'application/json'
+    },
+    timeout: 30000
+  });
+  ```
+
+---
+
+### Jira API Endpoint Reference
+
+| Category | HTTP Method | Endpoint | Source Method | Description |
+| :--- | :--- | :--- | :--- | :--- |
+| **Auth** | `GET` | `/rest/api/3/myself` | [`testConnection()`](../src/services/jira/jiraClient.ts) | Verifies credentials and retrieves authenticated bot profile |
+| **Projects** | `GET` | `/rest/api/3/project` | [`getAllProjects()`](../src/services/jira/jiraClient.ts) | Fetches all accessible Jira projects |
+| **Projects** | `GET` | `/rest/api/3/project/{key}` | [`getProjectFieldsAndStatuses()`](../src/services/jira/jiraClient.ts) | Fetches project configuration and issue types |
+| **Statuses** | `GET` | `/rest/api/3/project/{key}/statuses` | [`getProjectFieldsAndStatuses()`](../src/services/jira/jiraClient.ts) | Fetches valid workflow statuses for the project |
+| **Fields** | `GET` | `/rest/api/3/field` | [`getProjectFieldsAndStatuses()`](../src/services/jira/jiraClient.ts) | Lists system and custom fields available in Jira instance |
+| **Issues** | `GET` | `/rest/api/3/issue/{key}` | [`getIssue()`](../src/services/jira/jiraClient.ts) | Retrieves full issue details with expanded schema and rendered fields |
+| **Issues** | `POST` | `/rest/api/3/issue` | [`createIssue()`](../src/services/jira/jiraClient.ts) | Creates a standard issue or subtask |
+| **Issues** | `PUT` | `/rest/api/3/issue/{key}` | [`updateIssue()`](../src/services/jira/jiraClient.ts) | Updates fields and/or ADF description |
+| **Transitions** | `GET` | `/rest/api/3/issue/{key}/transitions` | [`getTransitions()`](../src/services/jira/jiraClient.ts) | Retrieves available workflow transitions for an issue |
+| **Transitions** | `POST` | `/rest/api/3/issue/{key}/transitions` | [`transitionIssueToStatus()`](../src/services/jira/jiraClient.ts) | Executes state transition |
+| **Remote Links**| `POST` | `/rest/api/3/issue/{key}/remotelink` | [`createRemoteLink()`](../src/services/jira/jiraClient.ts) | Registers an external clickable link to Freshworks ticket |
+| **Search** | `POST` | `/rest/api/3/search/jql` (fallback `/rest/api/3/search`) | [`searchIssues()`](../src/services/jira/jiraClient.ts) | Executes cursor-based Cloud search (`nextPageToken`), falling back to offsets on HTTP 404/405 |
+| **Search** | `POST` | `/rest/api/3/search/approximate-count` | `countIssues()` | Estimates Cloud totals; falls back to legacy search with `maxResults=0`; fallback errors propagate to the caller |
+| **JQL** | `POST` | `/rest/api/3/jql/match` | `matchesIssueJql()` | Evaluates configured Jira issue qualification on the provider |
+| **Fields** | `GET` | `/rest/api/3/issue/createmeta/{projectKey}/issuetypes/{issueTypeId}` | [`getCreateMetaFields()`](../src/services/jira/jiraClient.ts) | Lists create-screen fields of one issue type with schema and `allowedValues` (paged, at most 20 pages of 200); used only by the wizard's auto-map |
+| **Fields** | `GET` | `/rest/api/3/issue/{key}/editmeta` | `getEditMeta()` | Fetches editable fields with a five-minute cache (up to 200 issues) on the client, which the engine reuses until that connection's credentials change |
+| **Users** | `GET` | `/rest/api/3/user/assignable/search` | [`getAssignableUsers()`](../src/services/jira/jiraClient.ts) | Lists users assignable to a specific project; returns `[]` only on 403/404, other errors propagate |
+| **Comments** | `GET` | `/rest/api/3/issue/{key}/comment` | [`getComments()`](../src/services/jira/jiraClient.ts) | Retrieves all comments on an issue |
+| **Comments** | `POST` | `/rest/api/3/issue/{key}/comment` | [`addComment()`](../src/services/jira/jiraClient.ts) | Adds public or internal comment in ADF format |
+| **Attachments** | `POST` | `/rest/api/3/issue/{key}/attachments` | [`addAttachment()`](../src/services/jira/jiraClient.ts) | Uploads binary attachment via multipart form-data |
+| **Attachments** | `GET` | Content URL | [`downloadAttachment()`](../src/services/jira/jiraClient.ts) | Downloads binary attachment payload as an `ArrayBuffer` |
+
+---
+
+### Issue CRUD & State Transitions
+
+When creating issues, subtasks, or updates:
+1. **Creation Payload**:
+   ```json
+   {
+     "fields": {
+       "project": { "key": "DEMO" },
+       "issuetype": { "name": "Incident" },
+       "summary": "Database connectivity loss",
+       "description": { "type": "doc", "version": 1, "content": [...] },
+       "priority": { "name": "High" },
+       "assignee": { "accountId": "5b10ac8d82e05b22cc7d4ef5" },
+       "customfield_10050": "132442"
+     }
+   }
+   ```
+2. **Subtask Linking**: When creating a child task, Jira requires `fields.parent: { key: parentKey }`.
+3. **Workflow Transitions**: Jira does not allow setting statuses directly via update requests. [`transitionIssueToStatus()`](../src/services/jira/jiraClient.ts) performs a two-step transition:
+   - Fetches available transitions via `GET /rest/api/3/issue/{key}/transitions`.
+   - Matches target status name against `t.to.name` or `t.name`.
+   - Posts `POST /rest/api/3/issue/{key}/transitions` with `{ transition: { id: target.id } }`.
+
+---
+
+### Remote Issue Links (Clickable Linkage)
+
+To provide direct visibility in the Jira sidebar, [`createRemoteLink()`](../src/services/jira/jiraClient.ts) registers a clickable hyperlink with Freshworks branding:
+
+```json
+{
+  "globalId": "freshworks:https://mycompany.freshservice.com/helpdesk/tickets/132442",
+  "application": {
+    "type": "com.freshworks.freshservice",
+    "name": "Freshworks Ticket"
+  },
+  "object": {
+    "url": "https://mycompany.freshservice.com/helpdesk/tickets/132442",
+    "title": "Freshworks Ticket #132442",
+    "summary": "Status: 2",
+    "icon": {
+      "url16x16": "https://freshservice.com/favicon.ico",
+      "title": "Freshworks"
+    }
+  }
+}
+```
+
+---
+
+### Jira Comments & Attachments Transfer
+
+- **Public vs. Internal Comments**:
+  Jira Cloud Service Management marks private comments via an entity property:
+  ```json
+  {
+    "body": { ...ADF... },
+    "properties": [
+      {
+        "key": "sd.public.comment",
+        "value": { "internal": true }
+      }
+    ]
+  }
+  ```
+- **Attachment Upload Protocol**:
+  Jira attachments require `multipart/form-data` and an explicit security header to prevent CSRF:
+  ```typescript
+  const form = new FormData();
+  form.append('file', buffer, { filename });
+
+  await this.client.post(`/rest/api/3/issue/${key}/attachments`, form, {
+    headers: {
+      ...form.getHeaders(),
+      'X-Atlassian-Token': 'no-check'
+    }
+  });
+  ```
+
+---
+
+## 2. Freshworks REST API v2 Integration
+
+The Freshworks client ([`FreshClient`](../src/services/freshservice/freshClient.ts)) manages integration with Freshservice IT Service Management and Freshdesk Customer Support platforms.
+
+### Multi-Platform Support (Freshservice vs Freshdesk)
+
+The client supports both products using the shared Freshworks REST API v2 architecture:
+- **Freshservice**: Domain structured as `https://<company>.freshservice.com`
+- **Freshdesk**: Domain structured as `https://<company>.freshdesk.com`
+- **Ticket URL Resolution**:
+  ```typescript
+  getTicketUrl(ticketId: number): string {
+    return this.config.platform === 'freshdesk'
+      ? `${this.baseUrl}/a/tickets/${ticketId}`
+      : `${this.baseUrl}/helpdesk/tickets/${ticketId}`;
+  }
+  ```
+
+### Freshworks Authentication Method
+
+Freshworks uses HTTP Basic Authentication where the **API Key** serves as the username and `X` is provided as the dummy password. The key, domain and platform come from the Freshworks [connection](configuration.md#22-freshworks-connection-type-fresh) of the integration, with one client per connection (Freshservice and Freshdesk accounts can be used side by side):
+
+- **Header Format**: `Authorization: Basic base64(apiKey + ":X")`
+- **Code Implementation**:
+  ```typescript
+  const authHeader = `Basic ${Buffer.from(`${config.apiKey}:X`).toString('base64')}`;
+  ```
+
+---
+
+### Freshworks API Endpoint Reference
+
+| Category | HTTP Method | Endpoint | Source Method | Description |
+| :--- | :--- | :--- | :--- | :--- |
+| **Metadata** | `GET` | `/api/v2/ticket_form_fields` (Freshservice) or `/api/v2/ticket_fields` (Freshdesk) | [`getTicketFields()`](../src/services/freshservice/freshClient.ts) | Lists all ticket schema fields, choices, and custom field keys; empty on 403 (or 403/404 from the 404 fallback), other errors propagate |
+| **Metadata** | `GET` | `/api/v2/agents` | [`getAgents()`](../src/services/freshservice/freshClient.ts) | Fetches list of agents for assignee mapping; returns `[]` only on 403/404, other errors propagate |
+| **Metadata** | `GET` | `/api/v2/departments`| [`getDepartments()`](../src/services/freshservice/freshClient.ts) | Lists departments for ticket routing; returns `[]` only on 403/404, other errors propagate |
+| **Metadata** | `GET` | `/api/v2/groups` | [`getGroups()`](../src/services/freshservice/freshClient.ts) | Lists agent groups for team routing; returns `[]` only on 403/404, other errors propagate |
+| **Users** | `GET` | `/api/v2/agents` | [`findAgentByEmail()`](../src/services/freshservice/freshClient.ts) | Finds an agent by `email` (both platforms); the id is used as `responder_id` |
+| **Tickets** | `GET` | `/api/v2/tickets/{id}` | [`getTicket()`](../src/services/freshservice/freshClient.ts) | Retrieves ticket with `include=conversations,tags` (Freshdesk: `include=conversations`; it returns `tags` by default). Freshservice omits `tags` without the include, so `tags` trigger filters would never match |
+| **Tickets** | `POST` | `/api/v2/tickets` | [`createTicket()`](../src/services/freshservice/freshClient.ts) | Creates a ticket with status, priority, responder, custom fields |
+| **Tickets** | `PUT` | `/api/v2/tickets/{id}` | [`updateTicket()`](../src/services/freshservice/freshClient.ts) | Updates ticket properties and custom field values |
+| **Tickets** | `GET` | `/api/v2/tickets` | [`filterTickets()`](../src/services/freshservice/freshClient.ts) | Lists tickets with pagination (`per_page=30`); custom expressions use Freshservice `/api/v2/tickets/filter` or Freshdesk `/api/v2/search/tickets` |
+| **Notes** | `POST` | `/api/v2/tickets/{id}/notes` | [`addNote()`](../src/services/freshservice/freshClient.ts) | Adds public or private note (`private: true/false`) |
+| **Notes** | `POST` | `/api/v2/tickets/{id}/notes` | [`addAttachmentAsNote()`](../src/services/freshservice/freshClient.ts) | Uploads file attachment as a private note via multipart form-data |
+| **Conversations**| `GET`| `/api/v2/tickets/{id}/conversations` | [`getConversations()`](../src/services/freshservice/freshClient.ts) | Fetches conversation stream (replies and notes); fails if more than 100 pages (3000 conversations) are returned |
+| **Conversations**| `PUT`| `/api/v2/conversations/{id}` | [`updateNote()`](../src/services/freshservice/freshClient.ts) | Replaces a note body (JSON `{ body }`). With files it is sent as multipart form-data (`body`, `attachments[]`), which appends them to the note; used on both platforms (verified live on Freshdesk and Freshservice, 2026-11-26) |
+| **Tasks** | `POST` | `/api/v2/tickets/{id}/tasks` | [`createTask()`](../src/services/freshservice/freshClient.ts) | Creates a child task inside a ticket |
+| **Tasks** | `PUT` | `/api/v2/tickets/{id}/tasks/{taskId}` | [`updateTask()`](../src/services/freshservice/freshClient.ts) | Updates task status or title |
+| **Tasks** | `GET` | `/api/v2/tickets/{id}/tasks` | [`getTasks()`](../src/services/freshservice/freshClient.ts) | Retrieves all child tasks linked to a ticket |
+
+---
+
+### Incremental Polling Discovery
+
+`getUpdatedTickets(updatedSince, page)` calls `/api/v2/tickets` with `updated_since`, `page`, and `per_page=30`. It validates the wrapped Freshservice or array Freshdesk response and propagates errors without an unfiltered fallback. Automatic polling uses this method; migration uses `filterTickets()` as described below.
+
+### Connection Checks, Pagination & Query Fallbacks
+
+`testConnection()` first tries `/api/v2/agents/me`. HTTP 401/403 stops immediately; otherwise it tries the platform-specific field endpoint, the alternate field endpoint on 404, then a one-ticket listing if both field endpoints return 404. An agent ID can be inferred only when the profile endpoint returns one; otherwise configure `serviceAgentId` explicitly for bot filtering.
+
+Jira comments and Freshworks conversations are paginated. Freshworks `filterTickets()` lists 30 tickets per page for empty/department queries with `updated_since=1970-01-01T00:00:00Z`. Other strings are passed to the selected provider's filter endpoint; HTTP errors propagate without an unfiltered fallback. Freshdesk searches exceeding 300 tickets and listings exceeding 300 pages fail instead of silently truncating. The client does not parse `updated_since=...` into a listing query parameter. Provider workspace, archive, indexing, and access restrictions still apply.
+
+### Task Synchronization (Child Tasks)
+
+Freshservice child tasks map directly to Jira subtasks.
+- **Task Payload**:
+  ```json
+  {
+    "title": "[DEMO-105] Provision staging database",
+    "status": 1,
+    "description": "Created from Jira subtask DEMO-105"
+  }
+  ```
+- **Task Status Values**:
+  - `1`: Open
+  - `2`: In Progress
+  - `3`: Completed
+
+---
+
+## 3. ADF (Atlassian Document Format) Conversion
+
+Jira Cloud API v3 exclusively uses **Atlassian Document Format (ADF)** JSON structures for descriptions and comments, whereas Freshworks uses standard **HTML**.
+
+The converter ([`adfHelper.ts`](../src/services/jira/adfHelper.ts)) provides bidirectional translation:
+
+```mermaid
+flowchart LR
+    JiraADF[Jira Cloud ADF JSON]
+    FreshHTML[Freshworks Rich HTML]
+    Plain[Plain Text]
+
+    JiraADF -->|adfToHtml()| FreshHTML
+    JiraADF -->|adfToText()| Plain
+    Plain -->|textToAdf()| JiraADF
+    FreshHTML -->|htmlToAdf()| JiraADF
+```
+
+---
+
+### ADF → HTML Translation (`adfToHtml`)
+
+- **Source Code**: [`adfHelper.ts`](../src/services/jira/adfHelper.ts)
+- Recursively traverses ADF tree nodes and marks.
+- Text marks are transformed into semantic HTML tags:
+  ```typescript
+  if (node.type === 'text') {
+    let text = escapeHtml(node.text || '');
+    if (node.marks) {
+      for (const mark of node.marks) {
+        if (mark.type === 'strong') text = `<strong>${text}</strong>`;
+        else if (mark.type === 'em') text = `<em>${text}</em>`;
+        else if (mark.type === 'code') text = `<code>${text}</code>`;
+        else if (mark.type === 'strike') text = `<del>${text}</del>`;
+        else if (mark.type === 'link' && mark.attrs?.href) {
+          text = `<a href="${escapeHtml(mark.attrs.href)}">${text}</a>`;
+        }
+      }
+    }
+    return text;
+  }
+  ```
+- Structural nodes:
+  - `paragraph` → `<p>...</p>` (or `<p><br/></p>` if empty)
+  - `heading` → `<h{level}>...</h{level}>` (defaults to `<h2>`)
+  - `bulletList` → `<ul>...</ul>`
+  - `orderedList` → `<ol>...</ol>`
+  - `listItem` → `<li>...</li>`
+  - `codeBlock` → `<pre><code>...</code></pre>`
+  - `blockquote` → `<blockquote>...</blockquote>`
+  - `hardBreak` → `<br/>`
+  - `table` / `tableRow` / `tableCell` / `tableHeader` → HTML tables, retaining row/column spans
+  - `rule` → `<hr/>`
+  - `mediaSingle` / `media` → `<p><em>[Image: {alt or id or attached}]</em></p>` (bare `media` → `<em>…</em>`)
+
+---
+
+### ADF → Plain Text Translation (`adfToText`)
+
+- **Source Code**: [`adfHelper.ts`](../src/services/jira/adfHelper.ts)
+- Extracts raw textual content while preserving line breaks for paragraphs, headings, and list items.
+- Media nodes are formatted as inline tokens: `[Image: att-9988]`.
+
+---
+
+### HTML → ADF Translation (`htmlToAdf`)
+
+- Descriptions on issue creation and updates use `descriptionToAdf`: HTML is parsed with `htmlparser2`, while plain text uses `textToAdf`.
+- Preserves paragraphs, line breaks, headings, nested lists, ordered-list starts, blockquotes, code blocks, tables, links, bold, italic, underline and strikethrough. Basic inline CSS for bold/italic/underline/strikethrough is also recognized.
+- Decodes HTML entities once. Script/style content is omitted; unsupported inline wrappers retain their text. Other CSS/layout and provider-specific nodes are not reproduced exactly.
+- `normalizeDescription` compares the supported document structure rather than raw tag serialization, sorting marks and merging equivalent text runs. Image identity uses `data-id` when supplied, otherwise its URL without known signing/token query parameters; other query parameters remain significant. This normalization is for change detection and does not rewrite the stored source HTML.
+- Freshworks `description` is HTML; `description_text` is a fallback when HTML is absent. Inline-image transfer uses the transformed HTML so it does not overwrite text formatting. In descriptions, images remain attachment placeholders rather than native Jira media nodes. In Freshworks note → Jira comment sync, top-level placeholders of transferred images are replaced by `mediaSingle`/`media` nodes (see [Sync Engine § Comments](sync-engine.md)).
+- API contracts: [Freshservice v2 ticket properties](https://api.freshservice.com/v2/#tickets) and [Jira v3 issue descriptions](https://developer.atlassian.com/cloud/jira/platform/rest/v3/api-group-issues/).
+
+### Text → ADF Translation (`textToAdf`)
+
+- **Source Code**: [`adfHelper.ts`](../src/services/jira/adfHelper.ts)
+- Parses multi-line text strings and constructs a compliant version 1 ADF document tree:
+  ```json
+  {
+    "type": "doc",
+    "version": 1,
+    "content": [
+      {
+        "type": "paragraph",
+        "content": [{ "type": "text", "text": "First line of text" }]
+      },
+      {
+        "type": "paragraph",
+        "content": []
+      }
+    ]
+  }
+  ```
+
+---
+
+## 4. Alert Channels & Notification Subsystem
+
+The notification service ([`AlertService`](../src/services/notifications/alertService.ts)) dispatches automated alerts to all matching enabled saved destinations upon synchronization errors or queue failures. Each destination has independent filtering, deduplication, and rate limits; one failed delivery cannot block another destination. Manage individual records on **Alerts** or through `/api/notifications`. Sending an alert never fails its caller: when the saved destinations cannot be read (encrypted while `SETTINGS_ENCRYPTION_KEY` is not set, or not valid), `sendFailureAlert` logs the reason once, sends nothing and returns `false`, and health and the Inbox report it (see [Configuration](configuration.md#23-alert--notification-configuration-notification_config)).
+
+```mermaid
+flowchart TD
+    Err[Sync Error Occurred] --> Limit{Within 2-minute dedupe window?}
+    Limit -- Yes --> Suppress[Suppress repeated alert]
+    Limit -- No --> CheckChan{Notification Channel?}
+
+    CheckChan -- SLACK --> SlackMsg[Format Slack Attachment Card & POST]
+    CheckChan -- TEAMS --> TeamsMsg[Format O365 MessageCard & POST]
+    CheckChan -- DISCORD --> DiscordMsg[Format Discord Embed & POST]
+    CheckChan -- GENERIC_WEBHOOK --> GenMsg[Format PagerDuty/Opsgenie JSON & POST]
+```
+
+### Supported Channels & Payload Specifications
+
+#### 1. Slack Connector (`SLACK`)
+Formats rich card attachments using Slack Incoming Webhook specifications:
+```json
+{
+  "text": "🚨 *Jira ⟷ Freshworks Sync Error: Jira DEMO-102 Sync Failure*",
+  "attachments": [
+    {
+      "color": "#ef4444",
+      "title": "Jira DEMO-102 Sync Failure",
+      "text": "Failed to synchronize Jira issue DEMO-102 to Freshworks.",
+      "fields": [
+        { "title": "Entity", "value": "DEMO-102", "short": true },
+        { "title": "Source", "value": "POLLING", "short": true },
+        { "title": "Error", "value": "```Ticket fields validation failed: Department not found```", "short": false }
+      ],
+      "footer": "Jira ⟷ Freshworks Sync Engine",
+      "ts": 1730818800
+    }
+  ]
+}
+```
+
+#### 2. Microsoft Teams Connector (`TEAMS`)
+Uses the Office 365 Connector `MessageCard` specification:
+```json
+{
+  "@type": "MessageCard",
+  "@context": "https://schema.org/extensions",
+  "themeColor": "EF4444",
+  "title": "🚨 Jira DEMO-102 Sync Failure",
+  "summary": "Jira DEMO-102 Sync Failure",
+  "sections": [
+    {
+      "activityTitle": "Jira ⟷ Freshworks Sync Failure",
+      "activitySubtitle": "2026-11-05T14:30:00.000Z",
+      "facts": [
+        { "name": "Entity", "value": "DEMO-102" },
+        { "name": "Source", "value": "POLLING" },
+        { "name": "Error", "value": "Ticket fields validation failed: Department not found" }
+      ],
+      "text": "Failed to synchronize Jira issue DEMO-102 to Freshworks."
+    }
+  ]
+}
+```
+
+#### 3. Generic Webhook (`GENERIC_WEBHOOK`)
+Standard JSON format designed for ingestion by **PagerDuty**, **Opsgenie**, **Datadog**, or custom automation webhooks:
+```json
+{
+  "event": "sync_failure",
+  "title": "Jira DEMO-102 Sync Failure",
+  "message": "Failed to synchronize Jira issue DEMO-102 to Freshworks.",
+  "entityKey": "DEMO-102",
+  "triggerSource": "POLLING",
+  "error": "Ticket fields validation failed: Department not found",
+  "timestamp": "2026-11-05T14:30:00.000Z"
+}
+```
+
+#### 4. Discord (`DISCORD`)
+Configure a Discord incoming webhook URL on the dashboard's **Alerts** page. Failure alerts use a red embed; test alerts use a green verification embed. Both disable mentions and request delivery confirmation with `wait=true`, preserving other URL parameters such as `thread_id`.
+
+```json
+{
+  "allowed_mentions": { "parse": [] },
+  "embeds": [{
+    "title": "Jira DEMO-102 Sync Failure",
+    "description": "Failed to synchronize Jira issue DEMO-102 to Freshworks.",
+    "color": 15680580,
+    "fields": [
+      { "name": "Entity", "value": "DEMO-102", "inline": true },
+      { "name": "Source", "value": "POLLING", "inline": true },
+      { "name": "Error", "value": "Ticket fields validation failed: Department not found" }
+    ],
+    "timestamp": "2026-11-05T14:30:00.000Z"
+  }]
+}
+```
+
+The formatter caps titles at 256 characters, descriptions at 3000, entity/source values at 256, and errors at 1024 (the shared sanitizer currently caps errors at 1000). This keeps the combined embed text below Discord's 6000-character limit. See the official [Execute Webhook](https://docs.discord.com/developers/resources/webhook#execute-webhook) and [Embed Limits](https://docs.discord.com/developers/resources/message#embed-limits) documentation.
+
+---
+
+### 2-Minute Deduplication Rate Limiting
+
+To prevent notification spam during cascading outages or rapid retries, [`sendFailureAlert`](../src/services/notifications/alertService.ts) applies the notification preferences, a 2-minute per-entity cooldown and a rate cap independently for each destination:
+
+```typescript
+// Rate-limiting: suppress repeated alerts for the same entity within 2 minutes
+const dedupeKey = `${details.entityKey || 'global'}:${details.error.substring(0, 50)}`;
+const now = Date.now();
+const lastSent = this.lastAlertTimes.get(dedupeKey);
+
+if (lastSent && now - lastSent < DEDUPE_MS) { // 120_000
+  return false;
+}
+```
+
+- **Filters**: Nothing is sent unless `enabled` and `webhookUrl` are set. `notifyOnFailure: false` suppresses all failure alerts. Unless `notifyOnPermanentFailOnly` is explicitly `false`, only alerts flagged `permanent` are sent (fatal and exhausted queue jobs, the first authentication rejection of a job, and a server crash).
+- **Key Construction**: Combines `entityKey` (e.g. `DEMO-102` or `#132442`) and the first 50 characters of the error message string.
+- **Window**: 120,000 milliseconds (2 minutes). Repeated occurrences within this timeframe are discarded.
+- **Redaction**: The error text is passed through the classifier's provider-text sanitizer before any channel payload is built: control characters are stripped, `Bearer`/`Basic` credentials and `token=`/`api_key=`/`password=`/`authorization=` values are replaced with `[REDACTED]`, and the text is capped at 1000 characters.
+- **Per-destination cap**: At most 10 alerts per destination per 10-minute window (`MAX_ALERTS_PER_WINDOW`, `WINDOW_MS`). Excess alerts are dropped and counted; the first alert sent after the window rolls over appends `(N further alerts were suppressed in the previous period.)` to its message.
+- **Non-blocking delivery**: Each destination’s webhook POST is started in the background (10 s timeout, redirects refused) and `sendFailureAlert` returns immediately, so a slow channel cannot stall the queue worker or sync handlers. If delivery fails, the entity's dedup entry is removed so the next failure can alert again.
+
+---
+
+## 5. Code Reference Map
+
+| Integration Area | Source Code Path | Key Classes & Methods |
+| :--- | :--- | :--- |
+| **Jira REST Client** | [`src/services/jira/jiraClient.ts`](../src/services/jira/jiraClient.ts) | [`JiraClient`](../src/services/jira/jiraClient.ts), [`createIssue`](../src/services/jira/jiraClient.ts), [`transitionIssueToStatus`](../src/services/jira/jiraClient.ts), [`createRemoteLink`](../src/services/jira/jiraClient.ts) |
+| **Freshworks REST Client**| [`src/services/freshservice/freshClient.ts`](../src/services/freshservice/freshClient.ts) | [`FreshClient`](../src/services/freshservice/freshClient.ts), [`createTicket`](../src/services/freshservice/freshClient.ts), [`addNote`](../src/services/freshservice/freshClient.ts), [`createTask`](../src/services/freshservice/freshClient.ts) |
+| **ADF Translator** | [`src/services/jira/adfHelper.ts`](../src/services/jira/adfHelper.ts) | [`adfToHtml`](../src/services/jira/adfHelper.ts), [`adfToText`](../src/services/jira/adfHelper.ts), [`textToAdf`](../src/services/jira/adfHelper.ts) |
+| **Alert Service** | [`src/services/notifications/alertService.ts`](../src/services/notifications/alertService.ts) | [`AlertService`](../src/services/notifications/alertService.ts), [`sendFailureAlert`](../src/services/notifications/alertService.ts), [`sendTestAlert`](../src/services/notifications/alertService.ts) |
+| **Inline Image Service** | [`src/services/sync/inlineImageService.ts`](../src/services/sync/inlineImageService.ts) | [`InlineImageService`](../src/services/sync/inlineImageService.ts), [`processFreshHtmlImagesForJira`](../src/services/sync/inlineImageService.ts) |
+| **Configuration Types** | [`src/types/index.ts`](../src/types/index.ts) | [`JiraConfig`](../src/types/index.ts), [`FreshConfig`](../src/types/index.ts), [`NotificationConfig`](../src/types/index.ts) |
+
+
+### Attachment download policy
+
+Attachment downloads share a bounded Axios transport. Only the configured provider origin receives its Basic authorization header; private/on-prem configured origins remain supported. External URLs must be HTTPS on the default port and match the supported Freshworks attachment hosts (including tenant regional attachment hosts), path-style S3 (`s3.amazonaws.com` or `s3.<region>.amazonaws.com`) with a Freshworks CDN bucket such as `cdn.freshservice.com` or a Freshworks data-center bucket (`euc|ind|aus|mec-cdn.freshdesk.com` / `.freshservice.com`) under `/data/helpdesk/attachments/`, or Atlassian media hosts. External downloads never receive provider credentials. Unknown hosts, URL user information and unsafe redirects fail closed.
+
+Every external redirect resolves and validates public DNS addresses and pins the selected address for the connection. Proxy environment variables are not used. Downloads allow at most five redirects, 25 MiB and 30 seconds total including DNS; encoded responses are rejected to avoid unbounded decompression. Errors omit signed URLs and credentials. A newly encountered CDN host needs explicit implementation review rather than a fallback fetch.
+
+Inline-image download/upload failures propagate and leave the comment unsynchronized for retry. A partial multi-image attempt can leave an earlier uploaded attachment before a later failure; a retry may upload that earlier image again. Issue creation remains protected by durable creation intents.
+
+
+## Freshworks attachment download policy
+
+Credentialed downloads use a platform-specific allowlist. Freshservice permits only the exact
+`/api/v2/attachments/<positive-decimal-id>` path, including when it appears in a same-origin
+redirect. Query strings, fragments, encoded or normalized path variants, and legacy
+`/helpdesk/attachments/...` paths are rejected. This GET endpoint is documented under
+[Download Attachment](https://api.freshservice.com/#download_attachment).
+The [Freshdesk reference](https://developers.freshdesk.com/api/#delete_attachment) documents
+DELETE at that path, so Freshdesk has no credentialed same-origin download paths enabled.
+
+Provider-approved external attachment hosts are downloaded without Authorization, with DNS
+validation and address pinning on every hop. These include the exact `cdn.freshdesk.com`
+host, the existing legacy and regional Freshworks attachment hosts, and the restricted legacy
+Freshworks path-style S3 bucket paths (global and regional). Redirects cannot return from an external host to the configured origin, except the Freshworks SaaS `/inline/attachment` token hop (exact path, HTTPS, no credentials, DNS-pinned).
+
+For inline images, a positive decimal `data-id` is matched only against attachments returned
+by the current ticket or current conversation API response. A match selects the provider's
+`attachment_url` (or `content_url` / `url`) instead of HTML `src`. Missing metadata URLs fail
+closed. Without a match, `src` still passes through the downloader policy and cannot authorize
+registry reuse by ID. No API path is constructed from an unverified HTML ID. Private conversation
+images remain excluded from Jira attachments.
+
+Validation on 2026-11-11 confirmed that a retained Freshservice test ticket's conversation
+attachments use signed regional `*-attachments.freshservice.com` URLs, and the documented
+GET attachment API redirects to an external host. The live runner additionally checks byte
+identity through both routes and metadata-based inline resolution with synthetic hostile HTML
+and an in-memory Jira upload sink. This does not verify the native editor's `data-id` contract;
+Freshdesk runtime behavior also requires a configured Freshdesk test tenant.

@@ -1,0 +1,131 @@
+import test, { type TestContext } from 'node:test';
+import assert from 'node:assert/strict';
+import Fastify from 'fastify';
+import { apiRoutes } from '../routes/api.js';
+import { AppDatabase } from '../db/database.js';
+import { AlertService } from '../services/notifications/alertService.js';
+import { FreshClient } from '../services/freshservice/freshClient.js';
+import { JiraClient } from '../services/jira/jiraClient.js';
+import { RULE_TEMPLATES } from '../services/setup/ruleTemplates.js';
+import { addFreshConnection, addJiraConnection } from './helpers/connections.js';
+
+const TOKEN = 'templates-management-token';
+const admin = { authorization: `Bearer ${TOKEN}` };
+
+async function fixture(t: TestContext) {
+  const prior = { management: process.env.MANAGEMENT_API_TOKEN, insecure: process.env.ALLOW_INSECURE_LOCAL };
+  process.env.MANAGEMENT_API_TOKEN = TOKEN;
+  process.env.ALLOW_INSECURE_LOCAL = 'false';
+  const db = new AppDatabase(':memory:');
+  const app = Fastify();
+  await app.register(apiRoutes, { prefix: '/api', db, migrationEngine: {} as any, alertService: new AlertService(db) });
+  await app.ready();
+  t.after(async () => {
+    await app.close();
+    db.close();
+    for (const [name, value] of [['MANAGEMENT_API_TOKEN', prior.management], ['ALLOW_INSECURE_LOCAL', prior.insecure]]) {
+      if (value === undefined) delete process.env[name!]; else process.env[name!] = value;
+    }
+  });
+  const call = (method: 'GET' | 'POST', url: string, payload?: unknown) => app.inject({ method, url, headers: admin, payload: payload as object | undefined });
+  return { db, call };
+}
+
+test('GET /api/integrations/templates lists the three templates without connection or project data', async t => {
+  const f = await fixture(t);
+  const res = await f.call('GET', '/api/integrations/templates');
+  assert.equal(res.statusCode, 200);
+  const { templates } = res.json();
+  assert.deepEqual(templates.map((x: any) => x.id), ['itsm-incident', 'service-request', 'bug-escalation']);
+  for (const template of templates) {
+    for (const key of ['jiraConnectionId', 'freshConnectionId', 'jiraProjectKey', 'name', 'id']) assert.equal(template.rule[key], undefined, key);
+  }
+});
+
+test('every template saves through POST /api/integrations on Freshservice and Freshdesk connections', async t => {
+  const f = await fixture(t);
+  const jiraConnectionId = addJiraConnection(f.db);
+  for (const platform of ['freshservice', 'freshdesk'] as const) {
+    const freshConnectionId = addFreshConnection(f.db, { config: { platform, domain: `test.${platform}.com` } });
+    for (const template of RULE_TEMPLATES) {
+      const payload = { ...template.rule, name: `${platform} ${template.id}`, jiraProjectKey: 'P', jiraIssueType: template.jiraIssueTypeCandidates[0], freshTicketType: template.freshTicketType, jiraConnectionId, freshConnectionId };
+      const res = await f.call('POST', '/api/integrations', payload);
+      assert.equal(res.statusCode, 200, `${platform} ${template.id}: ${res.body}`);
+      const saved = res.json().integration;
+      assert.equal(saved.direction, template.rule.direction);
+      assert.deepEqual(saved.triggerFilters, template.rule.triggerFilters);
+    }
+  }
+});
+
+function stubProviders(t: TestContext, createMetaPages: any[][]) {
+  const pages: Array<{ startAt: number }> = [];
+  t.mock.method(JiraClient.prototype, 'getProjectFieldsAndStatuses', async () => ({
+    issueTypes: [{ id: '10001', name: 'Incident' }],
+    statuses: [{ statuses: [{ id: '1', name: 'To Do', statusCategory: { name: 'To Do' } }, { id: '2', name: 'Done', statusCategory: { name: 'Done' } }] }],
+    priorities: [{ name: 'High' }, { name: 'Low' }]
+  }));
+  // Stub the HTTP layer so the real pagination loop runs.
+  const original = JiraClient.prototype.getCreateMetaFields;
+  t.mock.method(JiraClient.prototype, 'getCreateMetaFields', async function (this: any, key: string, id: string) {
+    this.client = { get: async (url: string, options: any) => {
+      assert.equal(url, `/rest/api/3/issue/createmeta/${key}/issuetypes/${id}`);
+      const index = pages.length;
+      pages.push({ startAt: options.params.startAt });
+      return { data: { values: createMetaPages[index] ?? [], isLast: index === createMetaPages.length - 1 } };
+    } };
+    return original.call(this, key, id);
+  });
+  t.mock.method(FreshClient.prototype, 'getTicketFields', async () => [
+    { name: 'cf_site', label: 'Site', type: 'custom_text', default: false },
+    { name: 'cf_tier', label: 'Tier', type: 'custom_dropdown', default: false, choices: [{ id: 1, value: 'gold' }, { id: 2, value: 'Silver tier' }] }
+  ]);
+  return pages;
+}
+
+test('auto-map returns field, status and priority suggestions and paginates createmeta', async t => {
+  const f = await fixture(t);
+  const jiraConnectionId = addJiraConnection(f.db);
+  const freshConnectionId = addFreshConnection(f.db);
+  const pages = stubProviders(t, [
+    [{ fieldId: 'customfield_1', name: 'Site', required: false, schema: { type: 'string', custom: 'x:textfield' } }],
+    [{ fieldId: 'customfield_2', name: 'Tier', required: false, schema: { type: 'option' }, allowedValues: [{ value: 'Gold' }, { value: 'Silver-tier' }, { value: 'Other' }] }]
+  ]);
+  const res = await f.call('POST', '/api/integrations/auto-map', { jiraConnectionId, freshConnectionId, jiraProjectKey: 'P', jiraIssueType: 'incident', direction: 'BIDIRECTIONAL' });
+  assert.equal(res.statusCode, 200, res.body);
+  const body = res.json();
+  assert.equal(pages.length, 2);
+  assert.deepEqual(body.fieldMappings.map((m: any) => [m.jiraField, m.freshField, m.direction]), [['customfield_1', 'cf_site', 'BIDIRECTIONAL'], ['customfield_2', 'cf_tier', 'JIRA_TO_FRESH']]);
+  assert.deepEqual(body.fieldMappings[1].valueMapping, [{ from: 'Silver-tier', to: 'Silver tier' }]);
+  assert.deepEqual(body.statusMappings.map((m: any) => [m.jiraStatus, m.freshStatus, Boolean(m.isCreationDefault)]), [['To Do', '2', true], ['Done', '4', false]]);
+  assert.deepEqual(body.priorityMappings.map((m: any) => [m.jiraPriority, m.freshPriority]), [['High', 3], ['Low', 1]]);
+  assert.deepEqual(body.skipped.map((s: any) => s.value), ['Other']);
+});
+
+test('auto-map rejects wrong connection types, bad bodies and unknown issue types', async t => {
+  const f = await fixture(t);
+  const jiraConnectionId = addJiraConnection(f.db);
+  const freshConnectionId = addFreshConnection(f.db);
+  stubProviders(t, [[]]);
+  const base = { jiraConnectionId, freshConnectionId, jiraProjectKey: 'P', jiraIssueType: 'Incident', direction: 'BIDIRECTIONAL' };
+  assert.equal((await f.call('POST', '/api/integrations/auto-map', { ...base, jiraConnectionId: freshConnectionId })).statusCode, 400);
+  assert.equal((await f.call('POST', '/api/integrations/auto-map', { ...base, freshConnectionId: jiraConnectionId })).statusCode, 400);
+  assert.equal((await f.call('POST', '/api/integrations/auto-map', { ...base, direction: 'NOPE' })).statusCode, 400);
+  const unknown = await f.call('POST', '/api/integrations/auto-map', { ...base, jiraIssueType: 'Epic' });
+  assert.equal(unknown.statusCode, 400);
+  assert.match(unknown.json().error, /Epic/);
+});
+
+test('getCreateMetaFields reads fields or values and stops on an empty page', async () => {
+  const jira = new JiraClient({ baseUrl: 'https://example.invalid', email: 'x', apiToken: 'x' });
+  const calls: number[] = [];
+  const responses = [
+    { fields: [{ fieldId: 'a', name: 'A', required: true }] },
+    { values: [{ fieldId: 'b', name: 'B' }] },
+    { values: [] }
+  ];
+  (jira as any).client = { get: async (_url: string, options: any) => { calls.push(options.params.startAt); return { data: responses[calls.length - 1] }; } };
+  const fields = await jira.getCreateMetaFields('P', '1');
+  assert.deepEqual(calls, [0, 1, 2]);
+  assert.deepEqual(fields.map(field => [field.fieldId, field.required]), [['a', true], ['b', false]]);
+});

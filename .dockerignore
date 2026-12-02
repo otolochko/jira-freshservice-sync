@@ -1,0 +1,11 @@
+node_modules
+dist
+data
+.env
+.env.*
+!.env.example
+.git
+*.log
+.artifacts/
+public/assets/
+public/tailwind.css

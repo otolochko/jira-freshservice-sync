@@ -1,0 +1,389 @@
+import type { ApiClient } from '../../apiClient.js';
+import type { App } from '../../app.js';
+import type { IntegrationRule } from '../../dto.js';
+import { plural } from '../confirm.js';
+import type { AutoMapResult, AutoMapSkip, FilterScopeName, FilterSide, JiraIssueType, PriorityRow, RuleTemplate, StatusRow } from './types.js';
+
+/** Opening a rule in the editor, rule templates and auto-mapping, and switching connections. */
+export function wizardEditorPart(api: ApiClient) {
+  return {
+    ruleTemplates: [] as RuleTemplate[],
+    ruleTemplatesRequested: false,
+    appliedTemplateId: '',
+    wizardTemplateSnapshot: '',
+    isAutoMapping: false,
+    autoMapSkipped: [] as AutoMapSkip[],
+
+    openWizardNew(): void {
+      this.wizardForm = {
+        name: '',
+        jiraProjectKey: '',
+        jiraIssueType: 'Task',
+        freshTicketType: '',
+        freshDepartmentId: '',
+        freshGroupId: '',
+        // A single connection of a kind is preselected, unless it cannot be read; otherwise the user chooses.
+        jiraConnectionId: this.jiraConnections.length === 1 && !this.jiraConnections[0].unreadable ? this.jiraConnections[0].id : '',
+        freshConnectionId: this.freshConnections.length === 1 && !this.freshConnections[0].unreadable ? this.freshConnections[0].id : '',
+        direction: 'BIDIRECTIONAL',
+        conflictResolution: 'LAST_WINS',
+        syncComments: true,
+        technicalSignaturesEnabled: true,
+        jiraUnflaggedCommentVisibility: 'INTERNAL',
+        freshResolveFields: [],
+        freshBypassMandatoryOnResolve: false,
+        syncInternalNotes: true,
+        syncAttachments: true,
+        syncInlineImages: true,
+        workingOnWeekends: true,
+        workingHoursFrom: '',
+        workingHoursTo: '',
+        resyncChecks: false,
+        pollingIntervalSeconds: 120,
+        linkedSweep: { activeEnabled: true, activeIntervalMinutes: 15, closedEnabled: true, closedIntervalMinutes: 1440 },
+        statusMappings: [
+          { jiraStatus: 'To Do', freshStatus: '2', isCreationDefault: true },
+          { jiraStatus: 'In Progress', freshStatus: '3', isCreationDefault: false },
+          { jiraStatus: 'Done', freshStatus: '4', isCreationDefault: false }
+        ],
+        priorityMappings: [
+          { jiraPriority: 'Low', freshPriority: 1 },
+          { jiraPriority: 'Medium', freshPriority: 2 },
+          { jiraPriority: 'High', freshPriority: 3 },
+          { jiraPriority: 'Highest', freshPriority: 4 }
+        ],
+        userSync: {
+          autoMapByEmail: false,
+          userMappings: []
+        },
+        issueLinking: {
+          syncRemoteLinks: true,
+          freshCustomFieldForJiraLink: ''
+        },
+        subtaskSync: {
+          enabled: false,
+          jiraSubtaskTypeName: 'Sub-task'
+        },
+        fieldMappings: [
+          { jiraField: 'summary', freshField: 'subject', direction: 'BIDIRECTIONAL', syncOnCreate: true, syncOnUpdate: true },
+          { jiraField: 'description', freshField: 'description', direction: 'BIDIRECTIONAL', syncOnCreate: true, syncOnUpdate: true }
+        ],
+        triggerFilters: {
+          jiraFilters: {
+            all: [{ field: 'labels', operator: 'CONTAINS', value: 'freshservice-integration' }],
+            newItems: [],
+            synced: []
+          },
+          freshFilters: {
+            all: [],
+            newItems: [
+              { field: 'status', operator: 'CONTAINS', value: 'Pending Third-Party' }
+            ],
+            synced: []
+          }
+        }
+      };
+      this.resetWizardMetadata();
+      this.appliedTemplateId = '';
+      this.wizardDuplicate = false;
+      this.wizardTemplateSnapshot = this.templateSectionsSnapshot();
+      void this.loadRuleTemplates();
+      this.wizardLoadedJiraConnectionId = this.wizardForm.jiraConnectionId;
+      this.wizardLoadedFreshConnectionId = this.wizardForm.freshConnectionId;
+      this.wizardTab = 'general';
+      this.wizardOpen = true;
+      void this.fetchConnections();
+      this.loadWizardJiraMetadata();
+      void this.loadSchemaMetadata();
+      this.wizardBaseline = this.wizardSnapshot();
+    },
+
+    /** Rule sections a template overwrites; used to detect manual edits before applying one. */
+    templateSectionsSnapshot(): string {
+      const f = this.wizardForm;
+      return JSON.stringify([f.direction, f.conflictResolution, f.syncComments, f.syncAttachments, f.syncInlineImages,
+        f.technicalSignaturesEnabled, f.jiraUnflaggedCommentVisibility, f.statusMappings, f.priorityMappings,
+        f.fieldMappings, f.triggerFilters]);
+    },
+
+    /** Fetches the rule templates once; a failure quietly hides the picker. */
+    async loadRuleTemplates(): Promise<void> {
+      if (this.ruleTemplatesRequested) return;
+      this.ruleTemplatesRequested = true;
+      try {
+        const res = await api.request('/api/integrations/templates');
+        if (!res.ok) throw new Error('HTTP ' + res.status);
+        const data = await res.json();
+        this.ruleTemplates = Array.isArray(data.templates) ? data.templates : [];
+      } catch (e) {
+        this.ruleTemplatesRequested = false;
+        this.ruleTemplates = [];
+        console.warn('Failed to load rule templates', e);
+      }
+    },
+
+    /**
+     * Applies a template to a new rule. An untouched form takes it at once (no await before the writes); edited
+     * sections are overwritten only after a confirmation.
+     */
+    async applyRuleTemplate(t: RuleTemplate): Promise<void> {
+      if (this.wizardForm.id || !t || !t.rule) return;
+      // The issue and ticket types the template sets (undefined: kept), worked out once so the question names what is applied.
+      const candidates = t.jiraIssueTypeCandidates || [];
+      const known = (this.jiraIssueTypes || ([] as JiraIssueType[])).map(i => i.name);
+      const issueType = !candidates.length ? undefined : known.length
+        ? candidates.map(c => known.find(n => n.toLowerCase() === String(c).toLowerCase())).find(Boolean)
+        : candidates[0];
+      const ticketType = t.freshTicketType || undefined;
+      if (this.templateSectionsSnapshot() !== this.wizardTemplateSnapshot) {
+        const f = this.wizardForm;
+        const sides: FilterSide[] = ['jiraFilters', 'freshFilters'];
+        const scopes: FilterScopeName[] = ['all', 'newItems', 'synced'];
+        const conditions = sides.reduce((sum, side) => sum + scopes.reduce((n, scope) => n + this.countFilterConditions(side, scope), 0), 0);
+        const issueTypeChanges = !!issueType && issueType !== f.jiraIssueType;
+        const ticketTypeChanges = !!ticketType && ticketType !== f.freshTicketType;
+        const replacedTypes = [
+          ...(issueTypeChanges ? ['the Jira issue type (' + (f.jiraIssueType || 'none') + ' → ' + issueType + ')'] : []),
+          ...(ticketTypeChanges ? ['the Freshworks ticket type (' + (f.freshTicketType || 'none') + ' → ' + ticketType + ')'] : [])
+        ];
+        const kept = ['the rule name', 'the Jira project', ...(issueTypeChanges ? [] : ['the Jira issue type']),
+          ...(ticketTypeChanges ? [] : ['the Freshworks ticket type']), 'the connections'];
+        if (!await this.askConfirm({
+          title: 'Apply rule template',
+          message: 'Applying this template overwrites your current mappings, filters and feature settings. Continue?',
+          details: [
+            ...(t.name ? ['Template: ' + t.name] : []),
+            'Replaced: ' + plural(f.statusMappings.length, 'status mapping') + ', ' + plural(f.priorityMappings.length, 'priority mapping') + ', '
+              + plural(f.fieldMappings.length, 'field mapping') + ' and ' + plural(conditions, 'trigger filter condition'),
+            'Replaced: the direction, the conflict policy and the comment, attachment and image sync settings',
+            ...(replacedTypes.length ? ['Replaced: ' + replacedTypes.join(' and ')] : []),
+            'Kept: ' + kept.slice(0, -1).join(', ') + ' and ' + kept[kept.length - 1] + '; nothing is saved until you save the rule'
+          ],
+          confirmLabel: 'Apply template',
+          tone: 'default'
+        })) return;
+      }
+      const rule = JSON.parse(JSON.stringify(t.rule));
+      for (const key of ['direction', 'conflictResolution', 'syncComments', 'syncAttachments', 'syncInlineImages',
+        'technicalSignaturesEnabled', 'jiraUnflaggedCommentVisibility']) {
+        if (rule[key] !== undefined) this.wizardForm[key] = rule[key];
+      }
+      this.wizardForm.statusMappings = (rule.statusMappings || []).map((r: StatusRow) => ({
+        ...r, freshStatus: String(r.freshStatus), isCreationDefault: !!r.isCreationDefault, isCustom: false
+      }));
+      this.wizardForm.priorityMappings = (rule.priorityMappings || []).map((r: PriorityRow) => ({
+        ...r, freshPriority: Number(r.freshPriority), isCustom: false
+      }));
+      this.wizardForm.fieldMappings = rule.fieldMappings || [];
+      this.wizardForm.triggerFilters = this.normalizeTriggerFilters(rule.triggerFilters);
+      if (ticketType) this.wizardForm.freshTicketType = ticketType;
+      if (issueType) this.wizardForm.jiraIssueType = issueType;
+      this.appliedTemplateId = t.id;
+      this.autoMapSkipped = [];
+      this.wizardTemplateSnapshot = this.templateSectionsSnapshot();
+    },
+
+    /** Adds auto-mapped rows without overwriting existing ones; returns counts. */
+    mergeAutoMap(result: AutoMapResult): { added: { fields: number; statuses: number; priorities: number }; skipped: AutoMapSkip[] } {
+      const f = this.wizardForm;
+      const lower = (v: unknown) => String(v ?? '').trim().toLowerCase();
+      const skipped = [...(result.skipped || [])];
+      const added = { fields: 0, statuses: 0, priorities: 0 };
+      const localSkip = (side: string, field?: string, value?: string) => skipped.push({ side, field, value, reason: 'already mapped' });
+
+      const jiraUsed = new Set(f.fieldMappings.map(r => lower(r.jiraField)));
+      const freshUsed = new Set(f.fieldMappings.map(r => lower(r.freshField)));
+      for (const row of result.fieldMappings || []) {
+        if (jiraUsed.has(lower(row.jiraField)) || freshUsed.has(lower(row.freshField))) {
+          localSkip('field', row.jiraField + ' / ' + row.freshField);
+          continue;
+        }
+        jiraUsed.add(lower(row.jiraField));
+        freshUsed.add(lower(row.freshField));
+        f.fieldMappings.push({ ...row, _auto: true });
+        added.fields++;
+      }
+
+      const statusUsed = new Set(f.statusMappings.map(r => lower(r.jiraStatus)));
+      let hasDefault = f.statusMappings.some(r => r.isCreationDefault);
+      for (const row of result.statusMappings || []) {
+        if (statusUsed.has(lower(row.jiraStatus))) {
+          localSkip('status', undefined, row.jiraStatus);
+          continue;
+        }
+        statusUsed.add(lower(row.jiraStatus));
+        const makeDefault = !!row.isCreationDefault && !hasDefault;
+        if (makeDefault) hasDefault = true;
+        f.statusMappings.push({ ...row, freshStatus: String(row.freshStatus), isCreationDefault: makeDefault, isCustom: false, _auto: true });
+        added.statuses++;
+      }
+
+      const priorityUsed = new Set(f.priorityMappings.map(r => lower(r.jiraPriority)));
+      for (const row of result.priorityMappings || []) {
+        if (priorityUsed.has(lower(row.jiraPriority))) {
+          localSkip('priority', undefined, row.jiraPriority);
+          continue;
+        }
+        priorityUsed.add(lower(row.jiraPriority));
+        f.priorityMappings.push({ ...row, freshPriority: Number(row.freshPriority), isCustom: false, _auto: true });
+        added.priorities++;
+      }
+      return { added, skipped };
+    },
+
+    async autoMapWizard(): Promise<void> {
+      if (this.isAutoMapping) return;
+      const f = this.wizardForm;
+      const missing: string[] = [];
+      if (!f.jiraConnectionId) missing.push('Jira connection');
+      if (!f.freshConnectionId) missing.push('Freshworks connection');
+      if (!f.jiraProjectKey?.trim()) missing.push('Jira project key');
+      if (!f.jiraIssueType?.trim()) missing.push('Jira issue type');
+      if (missing.length) {
+        this.notify('Auto-map needs: ' + missing.join(', '), 'error');
+        return;
+      }
+      this.isAutoMapping = true;
+      const request = {
+        jiraConnectionId: f.jiraConnectionId,
+        freshConnectionId: f.freshConnectionId,
+        jiraProjectKey: f.jiraProjectKey!.trim(),
+        jiraIssueType: f.jiraIssueType!.trim(),
+        direction: f.direction
+      };
+      try {
+        const res = await api.request('/api/integrations/auto-map', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(request)
+        });
+        if (!res.ok) {
+          const err = await res.json().catch(() => ({}));
+          throw new Error(err.error || err.message || 'Auto-map failed');
+        }
+        const result = await res.json();
+        // The user may have switched rule, connection or project while the request ran.
+        const now = this.wizardForm;
+        if (now !== f || now.jiraConnectionId !== request.jiraConnectionId || now.freshConnectionId !== request.freshConnectionId
+          || now.jiraProjectKey?.trim() !== request.jiraProjectKey || now.jiraIssueType?.trim() !== request.jiraIssueType) return;
+        const { added, skipped } = this.mergeAutoMap(result);
+        this.autoMapSkipped = skipped;
+        this.notify(`Auto-map added ${added.fields} fields, ${added.statuses} statuses, ${added.priorities} priorities; ${skipped.length} skipped`);
+      } catch (e) {
+        this.notify((e as Error).message, 'error');
+      } finally {
+        this.isAutoMapping = false;
+      }
+    },
+
+    openWizardEdit(item: IntegrationRule): void {
+      this.wizardForm = JSON.parse(JSON.stringify(item));
+      // Integrations created before connections existed have none assigned.
+      this.wizardForm.jiraConnectionId = this.wizardForm.jiraConnectionId || '';
+      this.wizardForm.freshConnectionId = this.wizardForm.freshConnectionId || '';
+      if (this.wizardForm.technicalSignaturesEnabled === undefined) this.wizardForm.technicalSignaturesEnabled = true;
+      if (!this.wizardForm.jiraUnflaggedCommentVisibility) this.wizardForm.jiraUnflaggedCommentVisibility = 'INTERNAL';
+      if (!this.wizardForm.freshResolveFields) this.wizardForm.freshResolveFields = [];
+      if (this.wizardForm.freshBypassMandatoryOnResolve === undefined) this.wizardForm.freshBypassMandatoryOnResolve = false;
+      delete this.wizardForm.group;
+      if (this.wizardForm.workingOnWeekends === undefined) this.wizardForm.workingOnWeekends = true;
+      if (this.wizardForm.pollingIntervalSeconds === undefined) this.wizardForm.pollingIntervalSeconds = 120;
+      if (this.wizardForm.resyncChecks === undefined) this.wizardForm.resyncChecks = false;
+      this.wizardForm.linkedSweep = { activeEnabled: true, activeIntervalMinutes: 15, closedEnabled: true, closedIntervalMinutes: 1440, ...this.wizardForm.linkedSweep };
+      if (!this.wizardForm.statusMappings) this.wizardForm.statusMappings = [];
+      if (!this.wizardForm.priorityMappings) this.wizardForm.priorityMappings = [];
+      if (!this.wizardForm.userSync) this.wizardForm.userSync = { autoMapByEmail: true, userMappings: [] };
+      if (!this.wizardForm.issueLinking) this.wizardForm.issueLinking = { syncRemoteLinks: true };
+      if (!this.wizardForm.subtaskSync) this.wizardForm.subtaskSync = { enabled: false, jiraSubtaskTypeName: 'Sub-task' };
+      if (!this.wizardForm.fieldMappings) this.wizardForm.fieldMappings = [];
+      this.wizardForm.triggerFilters = this.normalizeTriggerFilters(this.wizardForm.triggerFilters);
+
+      this.resetWizardMetadata();
+      this.appliedTemplateId = '';
+      this.wizardDuplicate = false;
+      this.wizardLoadedJiraConnectionId = this.wizardForm.jiraConnectionId;
+      this.wizardLoadedFreshConnectionId = this.wizardForm.freshConnectionId;
+      this.wizardTab = 'general';
+      this.wizardOpen = true;
+      void this.fetchConnections();
+      this.loadWizardJiraMetadata();
+      void this.loadSchemaMetadata(this.wizardForm.jiraProjectKey);
+      this.wizardBaseline = this.wizardSnapshot();
+    },
+
+    /**
+     * Opens the editor on a copy of a rule, normalised like an edit: a new rule (no id or timestamps, so the save creates
+     * one) named "<name> (copy)" and disabled, with the same connections, project, mappings and filters. Ignored records
+     * belong to the original rule and are not copied.
+     */
+    openWizardDuplicate(item: IntegrationRule): void {
+      this.openWizardEdit(item);
+      delete this.wizardForm.id;
+      delete this.wizardForm.createdAt;
+      delete this.wizardForm.updatedAt;
+      this.wizardForm.name = `${item.name} (copy)`;
+      this.wizardForm.enabled = false;
+      this.wizardDuplicate = true;
+      this.wizardBaseline = this.wizardSnapshot();
+    },
+
+    /** Drops metadata loaded for another connection so the pickers never show stale lists. */
+    resetWizardMetadata(): void {
+      this.jiraProjects = [];
+      this.jiraIssueTypes = [];
+      this.globalJiraIssueTypes = [];
+      this.jiraStatuses = [];
+      this.globalJiraStatuses = [];
+      this.jiraPriorities = [];
+      this.jiraFields = [];
+      this.freshFields = [];
+      this.freshTicketTypes = [];
+      this.freshDepartments = [];
+      this.freshGroups = [];
+      this.autoMapSkipped = [];
+      this.isAutoMapping = false;
+    },
+
+    loadWizardJiraMetadata(): void {
+      void this.fetchJiraProjects();
+      void this.fetchGlobalJiraIssueTypes();
+      void this.fetchGlobalJiraStatuses();
+      void this.fetchJiraPriorities();
+    },
+
+    onWizardJiraConnectionChange(): void {
+      const previous = this.wizardLoadedJiraConnectionId;
+      this.wizardLoadedJiraConnectionId = this.wizardForm.jiraConnectionId;
+      this.jiraProjects = [];
+      this.jiraIssueTypes = [];
+      this.globalJiraIssueTypes = [];
+      this.jiraStatuses = [];
+      this.globalJiraStatuses = [];
+      this.jiraPriorities = [];
+      this.jiraFields = [];
+      // Projects belong to one Jira site; assigning a first connection to a legacy rule keeps its project.
+      if (previous) {
+        this.wizardForm.jiraProjectKey = '';
+        this.wizardForm.jiraIssueType = '';
+      }
+      this.loadWizardJiraMetadata();
+      if (this.wizardForm.jiraProjectKey) void this.loadJiraProjectDetails(this.wizardForm.jiraProjectKey);
+    },
+
+    onWizardFreshConnectionChange(): void {
+      const previous = this.wizardLoadedFreshConnectionId;
+      this.wizardLoadedFreshConnectionId = this.wizardForm.freshConnectionId;
+      this.freshFields = [];
+      this.freshTicketTypes = [];
+      this.freshDepartments = [];
+      this.freshGroups = [];
+      // Types, departments and groups belong to one instance; assigning a first connection to a legacy rule keeps them.
+      if (previous) {
+        this.wizardForm.freshTicketType = '';
+        this.wizardForm.freshDepartmentId = '';
+        this.wizardForm.freshGroupId = '';
+      }
+      void this.loadSchemaMetadata();
+    },
+  } satisfies ThisType<App>;
+}

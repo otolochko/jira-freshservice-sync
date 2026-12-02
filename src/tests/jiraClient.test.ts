@@ -1,0 +1,870 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import http from 'node:http';
+import type { AddressInfo } from 'node:net';
+import axios from 'axios';
+import { JiraClient } from '../services/jira/jiraClient.js';
+import { classifySyncError } from '../services/queue/errorClassifier.js';
+import { RateLimitPause } from '../services/queue/rateLimitPause.js';
+
+function client() { return new JiraClient({ baseUrl: 'https://example.invalid', email: 'test', apiToken: 'test' }); }
+
+test('Cloud attachment media lookup uses a fixed tenant endpoint without following or reading signed URLs', async () => {
+  const jira = client();
+  const uuid = '12345678-1234-1234-1234-123456789abc';
+  let calls = 0;
+  let closed = 0;
+  let location = `https://api.media.atlassian.com/file/${uuid}/binary?token=secret`;
+  (jira as any).client = { get: async (url: string, options: any) => {
+    calls++;
+    assert.equal(url, '/rest/api/3/attachment/content/10136');
+    assert.equal(options.maxRedirects, 0);
+    assert.equal(options.responseType, 'stream');
+    assert.deepEqual(options.params, { redirect: true });
+    return { status: 303, headers: { location }, data: { destroy: () => { closed++; } } };
+  } };
+  assert.equal(await jira.getAttachmentMediaId('10136'), uuid);
+  for (location of [
+    `https://evil.invalid/file/${uuid}/binary`, `http://api.media.atlassian.com/file/${uuid}/binary`,
+    `https://api.media.atlassian.com:444/file/${uuid}/binary`, `https://secret@api.media.atlassian.com/file/${uuid}/binary`,
+    `https://api.media.atlassian.com/file/not-a-uuid/binary`, '/rest/api/3/attachment/content/10136'
+  ]) assert.equal(await jira.getAttachmentMediaId('10136'), undefined);
+  await assert.rejects(jira.getAttachmentMediaId('../10136'), /Invalid Jira attachment ID/);
+  assert.equal(calls, 7);
+  assert.equal(closed, calls);
+});
+
+test('attachment media lookup preserves provider retry classification without retaining signed headers', async () => {
+  const jira = client();
+  (jira as any).client = { get: async () => ({ status: 429, headers: { 'retry-after': '173', location: 'secret' }, data: { destroy() {} } }) };
+  await assert.rejects(jira.getAttachmentMediaId('10136'), (error: any) => {
+    assert.equal(classifySyncError(error).retryDelaySec, 173);
+    assert.equal(error.response.headers.location, undefined);
+    return true;
+  });
+});
+
+test('issue creation and updates send HTML description formatting as ADF marks', async () => {
+  const jira = client();
+  const requests: any[] = [];
+  (jira as any).client = {
+    post: async (_url: string, body: any) => { requests.push(body); return { data: { id: '1', key: 'P-1' } }; },
+    put: async (_url: string, body: any) => { requests.push(body); }
+  };
+  await jira.createIssue({ projectKey: 'P', issueType: 'Task', summary: 'test', description: '<p><strong>Formatted</strong></p>' });
+  await jira.updateIssue('P-1', {}, '<p><strong>Formatted</strong></p>');
+  for (const request of requests) {
+    assert.deepEqual(request.fields.description.content[0].content, [{ type: 'text', text: 'Formatted', marks: [{ type: 'strong' }] }]);
+  }
+  await jira.updateIssue('P-1', {}, '');
+  assert.deepEqual(requests[2].fields.description.content, []);
+});
+
+test('JQL matching uses Jira evaluation and surfaces invalid queries', async () => {
+  const jira = client();
+  const requests: any[] = [];
+  (jira as any).client = {
+    get: async () => ({ data: { id: '42' } }),
+    post: async (url: string, body: any) => {
+      requests.push({ url, body });
+      return { data: { matches: [{ matchedIssues: [42] }] } };
+    }
+  };
+  assert.equal(await jira.matchesIssueJql('TEST-1', 'priority = High'), true);
+  assert.deepEqual(requests[0], { url: '/rest/api/3/jql/match', body: { issueIds: [42], jqls: ['priority = High'] } });
+  (jira as any).client.post = async () => ({ data: { matches: [{ errors: ['invalid JQL'] }] } });
+  await assert.rejects(jira.matchesIssueJql('TEST-1', 'broken'), /invalid JQL/);
+});
+
+test('comments include visibility properties and all pages', async () => {
+  const jira = client();
+  (jira as any).client = { get: async (_url: string, options: any) => {
+    assert.equal(options.params.expand, 'properties');
+    return { data: { total: 2, comments: [{ id: String(options.params.startAt + 1) }] } };
+  } };
+  assert.deepEqual((await jira.getComments('TEST-1')).map(c => c.id), ['1', '2']);
+});
+
+test('creation status history checks all pages before accepting an unchanged status', async () => {
+  const jira = client();
+  const offsets: number[] = [];
+  let secondPageItem: { field?: string; fieldId?: string } = { field: 'assignee' };
+  (jira as any).client = {
+    get: async (url: string, { params }: { params: { startAt: number } }) => {
+      assert.equal(url, '/rest/api/3/issue/P-1/changelog');
+      const { startAt } = params;
+      offsets.push(startAt);
+      return { data: { startAt, maxResults: 1, total: 2, isLast: startAt === 1,
+        values: [{ id: String(startAt + 1), items: [startAt === 0 ? { fieldId: 'summary' } : secondPageItem] }] } };
+    }
+  };
+  assert.equal(await jira.getCreationStatusHistory('P-1'), 'unchanged');
+  secondPageItem = { fieldId: 'status', field: 'Localized status' };
+  assert.equal(await jira.getCreationStatusHistory('P-1'), 'changed');
+  assert.deepEqual(offsets, [0, 1, 0, 1]);
+});
+
+test('creation status history treats incomplete or unsupported responses as unknown and propagates rate limits', async () => {
+  const jira = client();
+  (jira as any).client = { get: async () => ({ data: { startAt: 0, maxResults: 100, total: 1, isLast: true, values: [] } }) };
+  assert.equal(await jira.getCreationStatusHistory('P-1'), 'unknown');
+  (jira as any).client = { get: async () => { throw { response: { status: 404 } }; } };
+  assert.equal(await jira.getCreationStatusHistory('P-1'), 'unknown');
+  (jira as any).client = { get: async () => { throw { response: { status: 429 } }; } };
+  await assert.rejects(jira.getCreationStatusHistory('P-1'), (err: any) => err.response?.status === 429);
+});
+
+test('rate limit cooldown respects long and HTTP-date Retry-After values', () => {
+  const classify = (value: string) => classifySyncError({ response: { status: 429, headers: { 'retry-after': value } } });
+  assert.equal(classify('900').retryDelaySec, 900);
+  const seconds = classify(new Date(Date.now() + 600_000).toUTCString()).retryDelaySec!;
+  assert.ok(seconds >= 599 && seconds <= 600);
+});
+
+test('getAssignableUsers returns [] only for 403/404 and rethrows other errors', async () => {
+  const jira = client();
+  for (const status of [403, 404]) {
+    (jira as any).client = { get: async () => { throw { response: { status } }; } };
+    assert.deepEqual(await jira.getAssignableUsers('P'), []);
+  }
+  (jira as any).client = { get: async () => { throw { response: { status: 429 } }; } };
+  await assert.rejects(jira.getAssignableUsers('P'), (error: any) => error.response.status === 429);
+});
+
+test('countIssues propagates errors from the legacy search fallback', async () => {
+  const jira = client();
+  (jira as any).client = { post: async (url: string) => { throw { response: { status: url.endsWith('approximate-count') ? 404 : 500 } }; } };
+  await assert.rejects(jira.countIssues('project = P'), (error: any) => error.response.status === 500);
+});
+
+test('transitionIssueToStatus prefers matching target status to.name across all transitions before falling back to t.name', async () => {
+  const jira = client();
+  const posted: string[] = [];
+  (jira as any).client = {
+    get: async () => ({
+      data: {
+        transitions: [
+          { id: '1', name: 'Done', to: { name: 'Cancelled' } },
+          { id: '2', name: 'Complete Work', to: { name: 'Done' } },
+          { id: '3', name: 'Reopen Only', to: { name: 'Open' } }
+        ]
+      }
+    }),
+    post: async (_url: string, body: any) => { posted.push(body.transition.id); }
+  };
+
+  assert.equal(await jira.transitionIssueToStatus('P-1', 'Done'), true);
+  assert.deepEqual(posted, ['2']);
+
+  // Falls back to t.name when no t.to.name matches
+  assert.equal(await jira.transitionIssueToStatus('P-1', 'Reopen Only'), true);
+  assert.deepEqual(posted, ['2', '3']);
+});
+
+test('getComments paginates when total is omitted until a short page is returned', async () => {
+  const jira = client();
+  const calls: number[] = [];
+  (jira as any).client = {
+    get: async (_url: string, options: any) => {
+      const startAt = options.params.startAt;
+      calls.push(startAt);
+      const count = startAt === 0 ? 100 : 25;
+      return {
+        data: {
+          comments: Array.from({ length: count }, (_, i) => ({ id: String(startAt + i + 1) }))
+        }
+      };
+    }
+  };
+  const comments = await jira.getComments('TEST-1');
+  assert.deepEqual(calls, [0, 100]);
+  assert.equal(comments.length, 125);
+  assert.equal(comments[0].id, '1');
+  assert.equal(comments[124].id, '125');
+});
+
+
+test('testConnection returns user on success and formats errors from errorMessages or message', async () => {
+  const jira = client();
+  (jira as any).client = {
+    get: async (url: string) => {
+      assert.equal(url, '/rest/api/3/myself');
+      return { data: { accountId: 'acc-1', displayName: 'Sync Bot' } };
+    }
+  };
+  assert.deepEqual(await jira.testConnection(), {
+    success: true,
+    user: { accountId: 'acc-1', displayName: 'Sync Bot' }
+  });
+
+  (jira as any).client = {
+    get: async () => {
+      throw { message: 'Request failed', response: { data: { errorMessages: ['Bad auth', 'Token expired'] } } };
+    }
+  };
+  assert.deepEqual(await jira.testConnection(), {
+    success: false,
+    error: 'Bad auth, Token expired'
+  });
+
+  (jira as any).client = {
+    get: async () => {
+      throw new Error('ECONNREFUSED');
+    }
+  };
+  assert.deepEqual(await jira.testConnection(), {
+    success: false,
+    error: 'ECONNREFUSED'
+  });
+});
+
+test('metadata listing methods call expected endpoints and default falsy data to []', async () => {
+  const jira = client();
+  const seen: string[] = [];
+  (jira as any).client = {
+    get: async (url: string) => {
+      seen.push(url);
+      return { data: [{ id: url }] };
+    }
+  };
+
+  assert.deepEqual(await jira.getAllProjects(), [{ id: '/rest/api/3/project' }]);
+  assert.deepEqual(await jira.getAllIssueTypes(), [{ id: '/rest/api/3/issuetype' }]);
+  assert.deepEqual(await jira.getAllStatuses(), [{ id: '/rest/api/3/status' }]);
+  assert.deepEqual(await jira.getAllPriorities(), [{ id: '/rest/api/3/priority' }]);
+  assert.deepEqual(seen, [
+    '/rest/api/3/project',
+    '/rest/api/3/issuetype',
+    '/rest/api/3/status',
+    '/rest/api/3/priority'
+  ]);
+
+  (jira as any).client = { get: async () => ({ data: null }) };
+  assert.deepEqual(await jira.getAllProjects(), []);
+  assert.deepEqual(await jira.getAllIssueTypes(), []);
+  assert.deepEqual(await jira.getAllStatuses(), []);
+  assert.deepEqual(await jira.getAllPriorities(), []);
+});
+
+test('getIssue encodes key and requests expected expand parameters', async () => {
+  const jira = client();
+  let capturedUrl = '';
+  let capturedParams: any;
+  (jira as any).client = {
+    get: async (url: string, config: any) => {
+      capturedUrl = url;
+      capturedParams = config?.params;
+      return { data: { id: '10', key: 'PRJ-10' } };
+    }
+  };
+
+  const issue = await jira.getIssue('PRJ 10');
+  assert.equal(capturedUrl, '/rest/api/3/issue/PRJ%2010');
+  assert.deepEqual(capturedParams, { expand: 'renderedFields,transitions,names,schema' });
+  assert.deepEqual(issue, { id: '10', key: 'PRJ-10' });
+});
+
+test('findCreationMarker validates marker, filters matches, paginates with cursor and offset, and enforces safety limits', async t => {
+  const marker = `syncintent${'a1b2c3d4'.repeat(4)}`;
+
+  await t.test('rejects invalid marker formats', async () => {
+    const jira = client();
+    for (const bad of ['', 'syncintent123', `syncintent${'A'.repeat(32)}`, `other${'a'.repeat(32)}`]) {
+      await assert.rejects(jira.findCreationMarker(bad), /Invalid creation marker/);
+    }
+  });
+
+  await t.test('single-page match filters non-matching issues', async () => {
+    const jira = client();
+    (jira as any).client = {
+      post: async (url: string, body: any) => {
+        assert.equal(url, '/rest/api/3/search/jql');
+        assert.equal(body.jql, `description ~ "${marker}"`);
+        assert.deepEqual(body.fields, ['description']);
+        return {
+          data: {
+            isLast: true,
+            issues: [
+              { id: '1', key: 'P-1', fields: { description: 'no marker here' } },
+              {
+                id: '2',
+                key: 'P-2',
+                fields: {
+                  description: {
+                    type: 'doc',
+                    version: 1,
+                    content: [{ type: 'paragraph', content: [{ type: 'text', text: `created [${marker}]` }] }]
+                  }
+                }
+              }
+            ]
+          }
+        };
+      }
+    };
+    assert.deepEqual(await jira.findCreationMarker(marker), [{ id: '2', key: 'P-2' }]);
+  });
+
+  await t.test('multi-page Cloud cursor pagination', async () => {
+    const jira = client();
+    const tokens: Array<string | undefined> = [];
+    (jira as any).client = {
+      post: async (_url: string, body: any) => {
+        tokens.push(body.nextPageToken);
+        if (!body.nextPageToken) {
+          return {
+            data: {
+              isLast: false,
+              nextPageToken: 'cursor-2',
+              issues: [{ id: '10', key: 'P-10', fields: { description: 'unrelated' } }]
+            }
+          };
+        }
+        return {
+          data: {
+            isLast: true,
+            issues: [{ id: '11', key: 'P-11', fields: { description: marker } }]
+          }
+        };
+      }
+    };
+    assert.deepEqual(await jira.findCreationMarker(marker), [{ id: '11', key: 'P-11' }]);
+    assert.deepEqual(tokens, [undefined, 'cursor-2']);
+  });
+
+  await t.test('multi-page offset pagination when nextPageToken is absent (legacy fallback)', async () => {
+    const jira = client();
+    const starts: number[] = [];
+    (jira as any).client = {
+      post: async (url: string, body: any) => {
+        if (url === '/rest/api/3/search/jql') {
+          throw { response: { status: 404 } };
+        }
+        starts.push(body.startAt);
+        if (body.startAt === 0) {
+          return {
+            data: {
+              total: 3,
+              issues: [
+                { id: '1', key: 'P-1', fields: { description: 'none' } },
+                { id: '2', key: 'P-2', fields: { description: marker } }
+              ]
+            }
+          };
+        }
+        return {
+          data: {
+            total: 3,
+            issues: [{ id: '3', key: 'P-3', fields: { description: 'none' } }]
+          }
+        };
+      }
+    };
+    assert.deepEqual(await jira.findCreationMarker(marker), [{ id: '2', key: 'P-2' }]);
+    assert.deepEqual(starts, [0, 2]);
+  });
+
+  await t.test('detects repeated cursor loops', async () => {
+    const jira = client();
+    let page = 0;
+    (jira as any).client = {
+      post: async () => {
+        page++;
+        return {
+          data: {
+            isLast: false,
+            nextPageToken: 'stuck-cursor',
+            issues: [{ id: String(page), key: `P-${page}`, fields: { description: 'x' } }]
+          }
+        };
+      }
+    };
+    await assert.rejects(jira.findCreationMarker(marker), /Repeated Jira search cursor/);
+  });
+
+  await t.test('rejects duplicate issue IDs across pages and missing issue IDs', async () => {
+    const jira = client();
+    let page = 0;
+    (jira as any).client = {
+      post: async () => {
+        page++;
+        return {
+          data: {
+            isLast: false,
+            nextPageToken: `tok-${page}`,
+            issues: [{ id: '99', key: 'P-99', fields: { description: 'x' } }]
+          }
+        };
+      }
+    };
+    await assert.rejects(jira.findCreationMarker(marker), /Invalid or repeated Jira issue in creation scan/);
+
+    (jira as any).client = {
+      post: async () => ({ data: { isLast: true, issues: [{ key: 'P-1', fields: {} }] } })
+    };
+    await assert.rejects(jira.findCreationMarker(marker), /Invalid or repeated Jira issue in creation scan/);
+  });
+
+  await t.test('rejects incomplete scan with empty issues and no cursor', async () => {
+    const jira = client();
+    (jira as any).client = {
+      post: async (url: string) => {
+        if (url === '/rest/api/3/search/jql') throw { response: { status: 404 } };
+        return { data: { total: 5, issues: [] } };
+      }
+    };
+    await assert.rejects(jira.findCreationMarker(marker), /Incomplete Jira creation marker search/);
+  });
+
+  await t.test('enforces 100-page scan cap and propagates transport errors', async () => {
+    const jira = client();
+    let page = 0;
+    (jira as any).client = {
+      post: async () => {
+        page++;
+        return {
+          data: {
+            isLast: false,
+            nextPageToken: `cursor-${page}`,
+            issues: [{ id: String(page), key: `P-${page}`, fields: { description: 'other' } }]
+          }
+        };
+      }
+    };
+    await assert.rejects(jira.findCreationMarker(marker), /Jira creation scan exceeded 100 pages/);
+    assert.equal(page, 100);
+
+    (jira as any).client = {
+      post: async () => {
+        throw { response: { status: 503 }, message: 'Unavailable' };
+      }
+    };
+    await assert.rejects(jira.findCreationMarker(marker), (err: any) => err.response?.status === 503);
+  });
+});
+
+test('searchIssues handles Cloud cursor pagination, countTotal fallback, legacy 404/405 fallback, and malformed payloads', async t => {
+  await t.test('Cloud cursor pagination uses countIssues on first page and falls back to issues.length if count fails', async () => {
+    const jira = client();
+    const calls: any[] = [];
+    (jira as any).client = {
+      post: async (url: string, body: any) => {
+        calls.push({ url, body });
+        if (url === '/rest/api/3/search/jql' && !body.nextPageToken) {
+          return { data: { issues: [{ id: '1' }], nextPageToken: 't2' } };
+        }
+        if (url === '/rest/api/3/search/approximate-count') {
+          return { data: { count: 12 } };
+        }
+        return { data: { issues: [{ id: '2' }], isLast: true } };
+      }
+    };
+
+    const page1 = await jira.searchIssues('project = P');
+    assert.equal(page1.total, 12);
+    assert.equal(page1.nextPageToken, 't2');
+    assert.equal(page1.isLast, false);
+
+    const page2 = await jira.searchIssues('project = P', 0, 50, ['summary'], 't2');
+    assert.equal(page2.total, 1);
+    assert.equal(page2.isLast, true);
+    assert.equal(calls.filter(c => c.url.endsWith('approximate-count')).length, 1);
+
+    // When countIssues fails, total falls back to issues.length
+    (jira as any).client = {
+      post: async (url: string) => {
+        if (url === '/rest/api/3/search/jql') return { data: { issues: [{ id: '1' }, { id: '2' }] } };
+        throw { response: { status: 500 } };
+      }
+    };
+    const withCountErr = await jira.searchIssues('project = P');
+    assert.equal(withCountErr.total, 2);
+    assert.equal(withCountErr.isLast, true);
+  });
+
+  await t.test('Cloud search throws on malformed response and propagates non-404/405 errors', async () => {
+    const jira = client();
+    (jira as any).client = { post: async () => ({ data: { issues: 'not-an-array' } }) };
+    await assert.rejects(jira.searchIssues('project = P'), /Invalid Jira search response: missing issues array/);
+
+    (jira as any).client = { post: async () => ({ data: { issues: [{ id: '1' }], isLast: false } }) };
+    await assert.rejects(jira.searchIssues('project = P'), /non-final page is missing nextPageToken/);
+
+    (jira as any).client = { post: async () => { throw { response: { status: 401 } }; } };
+    await assert.rejects(jira.searchIssues('project = P'), (err: any) => err.response?.status === 401);
+  });
+
+  await t.test('falls back to /rest/api/3/search on 404 and 405 and validates legacy payload', async () => {
+    for (const status of [404, 405]) {
+      const jira = client();
+      (jira as any).client = {
+        post: async (url: string, body: any) => {
+          if (url === '/rest/api/3/search/jql') throw { response: { status } };
+          assert.equal(url, '/rest/api/3/search');
+          assert.equal(body.startAt, 1);
+          assert.equal(body.maxResults, 2);
+          return { data: { total: 5, issues: [{ id: '2' }, { id: '3' }] } };
+        }
+      };
+      const res = await jira.searchIssues('project = P', 1, 2, ['summary']);
+      assert.deepEqual(res, { total: 5, issues: [{ id: '2' }, { id: '3' }], isLast: false });
+    }
+
+    const jira = client();
+    (jira as any).client = {
+      post: async (url: string) => {
+        if (url === '/rest/api/3/search/jql') throw { response: { status: 404 } };
+        return { data: { total: 'bad', issues: [] } };
+      }
+    };
+    await assert.rejects(jira.searchIssues('project = P'), /Invalid Jira offset search response: missing total/);
+
+    (jira as any).client = {
+      post: async (url: string) => {
+        if (url === '/rest/api/3/search/jql') throw { response: { status: 404 } };
+        return { data: { total: 1, issues: null } };
+      }
+    };
+    await assert.rejects(jira.searchIssues('project = P'), /Invalid Jira search response: missing issues array/);
+  });
+});
+
+test('countIssues uses approximate-count and falls back on 404/405/410 or missing count', async () => {
+  const jira = client();
+  (jira as any).client = {
+    post: async (url: string) => {
+      assert.equal(url, '/rest/api/3/search/approximate-count');
+      return { data: { count: 77 } };
+    }
+  };
+  assert.equal(await jira.countIssues('project = P'), 77);
+
+  for (const status of [404, 405, 410]) {
+    (jira as any).client = {
+      post: async (url: string, body: any) => {
+        if (url === '/rest/api/3/search/approximate-count') throw { response: { status } };
+        assert.equal(url, '/rest/api/3/search');
+        assert.equal(body.maxResults, 0);
+        return { data: { total: 19 } };
+      }
+    };
+    assert.equal(await jira.countIssues('project = P'), 19);
+  }
+
+  // Non-numeric count also falls back to legacy /search; missing total defaults to 0
+  (jira as any).client = {
+    post: async (url: string) => (url.endsWith('approximate-count') ? { data: {} } : { data: {} })
+  };
+  assert.equal(await jira.countIssues('project = P'), 0);
+
+  // Non-fallback status rethrows immediately
+  let calls = 0;
+  (jira as any).client = {
+    post: async () => {
+      calls++;
+      throw { response: { status: 403 } };
+    }
+  };
+  await assert.rejects(jira.countIssues('project = P'), (err: any) => err.response?.status === 403);
+  assert.equal(calls, 1);
+});
+
+test('getEditMeta caches within TTL, expires after TTL, evicts past 200 entries, and returns {} on error', async t => {
+  const jira = client();
+  let now = 5_000_000;
+  t.mock.method(Date, 'now', () => now);
+  let calls = 0;
+  (jira as any).client = {
+    get: async (url: string) => {
+      calls++;
+      const key = url.split('/')[5];
+      return { data: { fields: { [`cf_${key}`]: { name: key } } } };
+    }
+  };
+
+  // Cache hit within TTL
+  const first = await jira.getEditMeta('P-1');
+  assert.deepEqual(first, { 'cf_P-1': { name: 'P-1' } });
+  assert.deepEqual(await jira.getEditMeta('P-1'), first);
+  assert.equal(calls, 1);
+
+  // Expiry after 5-minute TTL
+  now += 5 * 60 * 1000;
+  await jira.getEditMeta('P-1');
+  assert.equal(calls, 2);
+
+  // Fill remaining 199 slots up to 200, then insert P-201 -> oldest (P-1) evicted
+  for (let i = 2; i <= 200; i++) {
+    await jira.getEditMeta(`P-${i}`);
+  }
+  assert.equal((jira as any).editMetaCache.size, 200);
+  await jira.getEditMeta('P-201');
+  assert.equal((jira as any).editMetaCache.size, 200);
+  assert.equal((jira as any).editMetaCache.has('P-1'), false);
+  assert.equal((jira as any).editMetaCache.has('P-2'), true);
+
+  // When entries have expired at cap, expired entries are purged before adding new one
+  now += 5 * 60 * 1000;
+  await jira.getEditMeta('P-202');
+  assert.equal((jira as any).editMetaCache.size, 1);
+  assert.equal((jira as any).editMetaCache.has('P-202'), true);
+
+  // Transport failure returns {} and is not cached; validateFieldsAgainstEditMeta passes all fields
+  const callsBeforeErr = calls;
+  (jira as any).client = {
+    get: async () => {
+      calls++;
+      throw new Error('forbidden');
+    }
+  };
+  assert.deepEqual(await jira.getEditMeta('P-ERR'), {});
+  assert.deepEqual(await jira.getEditMeta('P-ERR'), {});
+  assert.equal(calls, callsBeforeErr + 2);
+
+  const passthrough = await jira.validateFieldsAgainstEditMeta('P-ERR', { summary: 'A', customfield_1: 'X' });
+  assert.deepEqual(passthrough, { validFields: { summary: 'A', customfield_1: 'X' }, droppedFields: [] });
+});
+
+test('createIssue and updateIssue support optional fields, ADF passthrough, and undefined description', async () => {
+  const jira = client();
+  const requests: any[] = [];
+  (jira as any).client = {
+    post: async (url: string, body: any) => {
+      requests.push({ method: 'POST', url, body });
+      return { data: { id: '1', key: 'P-1' } };
+    },
+    put: async (url: string, body: any) => {
+      requests.push({ method: 'PUT', url, body });
+    }
+  };
+
+  await jira.createIssue({
+    projectKey: 'PRJ',
+    issueType: 'Sub-task',
+    summary: 'Child',
+    parentKey: 'PRJ-1',
+    priorityName: 'High',
+    assigneeAccountId: 'acc-9',
+    customFields: { customfield_10010: 'val' }
+  });
+  assert.deepEqual(requests[0].body.fields, {
+    project: { key: 'PRJ' },
+    issuetype: { name: 'Sub-task' },
+    summary: 'Child',
+    customfield_10010: 'val',
+    parent: { key: 'PRJ-1' },
+    priority: { name: 'High' },
+    assignee: { accountId: 'acc-9' }
+  });
+
+  const adfDoc = { type: 'doc', version: 1, content: [{ type: 'paragraph', content: [{ type: 'text', text: 'ADF' }] }] };
+  await jira.updateIssue('PRJ 1', { summary: 'New' });
+  assert.equal(requests[1].url, '/rest/api/3/issue/PRJ%201');
+  assert.equal('description' in requests[1].body.fields, false);
+
+  await jira.updateIssue('PRJ-1', {}, adfDoc);
+  assert.deepEqual(requests[2].body.fields.description, adfDoc);
+});
+
+test('getTransitions, transitionIssueToStatus false path, and createRemoteLink', async () => {
+  const jira = client();
+  let postCount = 0;
+  (jira as any).client = {
+    get: async () => ({ data: {} }),
+    post: async (url: string, body: any) => {
+      postCount++;
+      return { data: { url, body } };
+    }
+  };
+
+  assert.deepEqual(await jira.getTransitions('P-1'), []);
+  assert.equal(await jira.transitionIssueToStatus('P-1', 'Nonexistent'), false);
+  assert.equal(postCount, 0);
+
+  const link = await jira.createRemoteLink('P-1', 'https://help.example/tickets/5', 'Ticket #5');
+  assert.equal(link.url, '/rest/api/3/issue/P-1/remotelink');
+  assert.equal(link.body.globalId, 'freshworks:https://help.example/tickets/5');
+  assert.equal(link.body.object.summary, 'Linked Ticket');
+  assert.equal(link.body.object.icon.url16x16, 'https://freshservice.com/favicon.ico');
+
+  (jira as any).client.post = async () => { throw new Error('boom'); };
+  assert.equal(await jira.createRemoteLink('P-1', 'https://help.example/tickets/5', 'Ticket #5', 'Summary', 'https://icon'), null);
+});
+
+test('matchesIssueJql handles invalid IDs, missing match entry, and false match', async () => {
+  const jira = client();
+  (jira as any).client = { get: async () => ({ data: { id: 'not-a-number' } }) };
+  await assert.rejects(jira.matchesIssueJql('P-1', 'project = P'), /Invalid Jira issue ID/);
+
+  (jira as any).client = {
+    get: async () => ({ data: { id: '55' } }),
+    post: async () => ({ data: { matches: [] } })
+  };
+  await assert.rejects(jira.matchesIssueJql('P-1', 'project = P'), /missing result/);
+
+  (jira as any).client.post = async () => ({ data: { matches: [{ matchedIssues: [99] }] } });
+  assert.equal(await jira.matchesIssueJql('P-1', 'project = P'), false);
+});
+
+test('addComment, updateComment, getComments validation, and addAttachment', async () => {
+  const jira = client();
+  const requests: any[] = [];
+  (jira as any).client = {
+    post: async (url: string, body: any, config?: any) => {
+      requests.push({ method: 'POST', url, body, config });
+      return { data: { id: 'c-1' } };
+    },
+    put: async (url: string, body: any) => {
+      requests.push({ method: 'PUT', url, body });
+      return { data: { id: 'c-1', updated: true } };
+    },
+    get: async () => ({ data: { comments: null } })
+  };
+
+  await jira.addComment('P-1', 'Hello', true);
+  assert.equal(requests[0].url, '/rest/api/3/issue/P-1/comment');
+  assert.deepEqual(requests[0].body.properties, [{ key: 'sd.public.comment', value: { internal: true } }]);
+
+  const adfBody = { type: 'doc', version: 1, content: [] };
+  await jira.addComment('P-1', adfBody, false);
+  assert.deepEqual(requests[1].body, { body: adfBody });
+
+  const updated = await jira.updateComment('P-1', '100', adfBody);
+  assert.deepEqual(updated, { id: 'c-1', updated: true });
+  assert.equal(requests[2].url, '/rest/api/3/issue/P-1/comment/100');
+  assert.deepEqual(requests[2].body, { body: adfBody });
+
+  await assert.rejects(jira.getComments('P-1'), /Invalid Jira comment listing response/);
+
+  await jira.addAttachment('P-1', 'note.txt', Buffer.from('payload-bytes'));
+  assert.equal(requests[3].url, '/rest/api/3/issue/P-1/attachments');
+  assert.equal(requests[3].config.headers['X-Atlassian-Token'], 'no-check');
+  assert.match(requests[3].config.headers['content-type'], /multipart\/form-data; boundary=/);
+  const formText = requests[3].body.getBuffer().toString();
+  assert.match(formText, /filename="note\.txt"/);
+  assert.match(formText, /payload-bytes/);
+});
+
+test('downloadAttachment uses configured baseUrl and Basic auth over HTTP and rejects unapproved URLs', async t => {
+  let seenAuth: string | undefined;
+  const server = http.createServer((req, res) => {
+    seenAuth = req.headers.authorization;
+    res.writeHead(200, { 'Content-Type': 'application/octet-stream' });
+    res.end(Buffer.from('jira-attachment-bytes'));
+  });
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => {
+    server.closeAllConnections?.();
+    server.close();
+  });
+
+  const { port } = server.address() as AddressInfo;
+  const jira = new JiraClient({ baseUrl: `http://127.0.0.1:${port}`, email: 'bot@example.com', apiToken: 'secret-tok' });
+  const buf = await jira.downloadAttachment('/rest/api/3/attachment/content/42');
+  assert.equal(buf.toString(), 'jira-attachment-bytes');
+  assert.equal(seenAuth, `Basic ${Buffer.from('bot@example.com:secret-tok').toString('base64')}`);
+
+  await assert.rejects(jira.downloadAttachment('/rest/api/3/myself'), /Attachment URL rejected/);
+});
+
+test('a cloud ID routes REST calls and attachment downloads through the Atlassian API gateway', () => {
+  const site = new JiraClient({ baseUrl: 'https://tenant.atlassian.net/', email: 'bot@example.com', apiToken: 'tok' });
+  assert.equal((site as any).client.defaults.baseURL, 'https://tenant.atlassian.net');
+  assert.equal((site as any).apiBase, 'https://tenant.atlassian.net');
+  const gateway = new JiraClient({ baseUrl: 'https://tenant.atlassian.net', email: 'sa@serviceaccount.atlassian.com', apiToken: 'tok', cloudId: 'fff89a1a-52c8-ecosystem' });
+  assert.equal((gateway as any).client.defaults.baseURL, 'https://api.atlassian.com/ex/jira/fff89a1a-52c8-ecosystem');
+  assert.equal((gateway as any).apiBase, 'https://api.atlassian.com/ex/jira/fff89a1a-52c8-ecosystem');
+  assert.equal((gateway as any).client.defaults.headers.Authorization, `Basic ${Buffer.from('sa@serviceaccount.atlassian.com:tok').toString('base64')}`);
+  for (const cloudId of ['', '../x', 'a/b', 'a?b', 'x'.repeat(101)]) {
+    assert.throws(() => new JiraClient({ baseUrl: 'https://tenant.atlassian.net', email: 'e', apiToken: 't', cloudId }), /Invalid Jira cloud ID/, cloudId);
+  }
+});
+
+test('testConnection reports the HTTP status of a rejected credential', async () => {
+  const jira = client();
+  (jira as any).client = { get: async () => { throw { message: 'Request failed with status code 401', response: { status: 401, data: {} } }; } };
+  assert.deepEqual(await jira.testConnection(), { success: false, error: 'Request failed with status code 401', status: 401 });
+});
+
+test('resolveCloudId reads tenant_info anonymously from Atlassian Cloud sites only', async t => {
+  const get = t.mock.method(axios, 'get', async (): Promise<any> => ({ data: { cloudId: 'fff89a1a-52c8-ecosystem' } }));
+  assert.equal(await JiraClient.resolveCloudId('https://Tenant.atlassian.net/some/path'), 'fff89a1a-52c8-ecosystem');
+  assert.equal(get.mock.calls.length, 1);
+  const [url, options] = get.mock.calls[0].arguments as [string, any];
+  assert.equal(url, 'https://tenant.atlassian.net/_edge/tenant_info');
+  assert.equal(options.maxRedirects, 0);
+  assert.equal(options.headers, undefined);
+  assert.ok(options.timeout > 0 && options.maxContentLength > 0);
+
+  for (const baseUrl of ['http://tenant.atlassian.net', 'https://tenant.atlassian.net:8443', 'https://u:p@tenant.atlassian.net',
+    'https://jira.example.com', 'https://atlassian.net.evil.com', 'https://tenant.jira.com', 'not a url']) {
+    await assert.rejects(JiraClient.resolveCloudId(baseUrl), /site URL/, baseUrl);
+  }
+  assert.equal(get.mock.calls.length, 1);
+
+  for (const data of [{}, { cloudId: '' }, { cloudId: '../x' }, { cloudId: 42 }, 'cloudId']) {
+    get.mock.mockImplementation(async (): Promise<any> => ({ data }));
+    await assert.rejects(JiraClient.resolveCloudId('https://tenant.atlassian.net'), /valid cloud ID/, JSON.stringify(data));
+  }
+});
+
+test('getProjectFieldsAndStatuses aggregates endpoints and falls back when priority fails', async () => {
+  const jira = client();
+  (jira as any).client = {
+    get: async (url: string) => {
+      if (url === '/rest/api/3/project/PRJ') return { data: { key: 'PRJ', issueTypes: [{ id: '1', name: 'Task' }] } };
+      if (url === '/rest/api/3/project/PRJ/statuses') return { data: [{ id: '1', statuses: [] }] };
+      if (url === '/rest/api/3/field') return { data: [{ id: 'summary', name: 'Summary' }] };
+      if (url === '/rest/api/3/priority') return { data: [{ id: '1', name: 'High' }] };
+      throw new Error(`Unexpected ${url}`);
+    }
+  };
+  assert.deepEqual(await jira.getProjectFieldsAndStatuses('PRJ'), {
+    project: { key: 'PRJ', issueTypes: [{ id: '1', name: 'Task' }] },
+    statuses: [{ id: '1', statuses: [] }],
+    fields: [{ id: 'summary', name: 'Summary' }],
+    priorities: [{ id: '1', name: 'High' }],
+    issueTypes: [{ id: '1', name: 'Task' }]
+  });
+
+  (jira as any).client = {
+    get: async (url: string) => {
+      if (url === '/rest/api/3/priority') throw { response: { status: 403 } };
+      if (url === '/rest/api/3/project/PRJ') return { data: { key: 'PRJ' } };
+      return { data: [] };
+    }
+  };
+  const fallback = await jira.getProjectFieldsAndStatuses('PRJ');
+  assert.deepEqual(fallback.priorities, []);
+  assert.deepEqual(fallback.issueTypes, []);
+});
+
+test('a paced Jira client waits after X-RateLimit-NearLimit and tags the attachment metadata error with its connection', async t => {
+  const reset = new Date(Date.now() + 40_000).toISOString();
+  const server = http.createServer((req, res) => {
+    if (req.url?.startsWith('/rest/api/3/attachment/content/5')) {
+      res.writeHead(429, { 'Retry-After': '7', 'X-RateLimit-Reset': reset, Location: 'https://api.media.atlassian.com/secret' });
+      res.end();
+      return;
+    }
+    res.writeHead(200, { 'Content-Type': 'application/json', 'X-RateLimit-NearLimit': 'true' });
+    res.end(JSON.stringify({ accountId: 'bot' }));
+  });
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => { server.closeAllConnections?.(); server.close(); });
+  const { port } = server.address() as AddressInfo;
+  let clock = 1_000_250;
+  const slept: number[] = [];
+  const rateLimits = new RateLimitPause(() => clock, async ms => { slept.push(ms); clock += ms; });
+  const jira = new JiraClient({ baseUrl: `http://127.0.0.1:${port}`, email: 'e', apiToken: 't' }, { connectionId: 'jira-1', rateLimits });
+
+  assert.equal((await jira.testConnection()).success, true);
+  assert.equal((await jira.testConnection()).success, true);
+  assert.deepEqual(slept, [750]); // the burst limit is per second: wait for the next one
+
+  const err: any = await jira.getAttachmentMediaId('5').catch(e => e);
+  assert.equal(err.connectionId, 'jira-1');
+  assert.equal(err.response.status, 429);
+  assert.deepEqual(err.response.headers, { 'retry-after': '7', 'x-ratelimit-reset': reset });
+  assert.equal(classifySyncError(err).retryDelaySec, 7);
+});

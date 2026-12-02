@@ -1,0 +1,306 @@
+/** Field extraction and Jira/Freshworks custom-field mapping helpers. */
+import { adfToHtml, normalizeDescription, stripCreationMarkersHtml } from '../jira/adfHelper.js';
+import type { FieldMapping, FreshTicket, IntegrationRule, JiraIssueFields, ValueMapping } from '../../types/index.js';
+import { classifyFreshField } from './fieldMapping.js';
+
+function extractIdAndLabel(str: string): { id?: string; label?: string } {
+  if (!str) return {};
+  const match = String(str).match(/^(.*?)\s*\(ID:\s*([^)]+)\)\s*$/i);
+  if (match) {
+    return { label: match[1].trim(), id: match[2].trim() };
+  }
+  return {};
+}
+
+export function jiraMappedPriority(value: any): { name: string } | { id: string } | null | undefined {
+  if (value === undefined) return undefined;
+  if (value === null || value === '') return null;
+  if (typeof value === 'object') {
+    if (value.id != null) return { id: String(value.id) };
+    if (value.name != null) return { name: String(value.name) };
+    throw new Error('Mapped Jira priority requires a name or id');
+  }
+  const raw = String(value);
+  const parsed = extractIdAndLabel(raw);
+  return parsed.id ? { id: parsed.id } : /^\d+$/.test(raw) ? { id: raw } : { name: raw };
+}
+
+export function jiraMappedAssignee(value: any): { accountId: string } | null | undefined {
+  if (value === undefined) return undefined;
+  if (value === null || value === '') return null;
+  if (typeof value === 'object') {
+    if (value.accountId != null) return { accountId: String(value.accountId) };
+    throw new Error('Mapped Jira assignee requires an accountId');
+  }
+  const raw = String(value);
+  return { accountId: extractIdAndLabel(raw).id || raw };
+}
+
+export function jiraMappedStatus(value: any): string | undefined {
+  if (value === undefined) return undefined;
+  const raw = typeof value === 'object' && value !== null ? value.name : value;
+  if (raw === undefined || raw === null || String(raw).trim() === '') throw new Error('Mapped Jira status requires a status name');
+  return extractIdAndLabel(String(raw)).label || String(raw);
+}
+
+function valueMatches(valStr: string, targetStr: string): boolean {
+  if (valStr === undefined || valStr === null || targetStr === undefined || targetStr === null) return false;
+  const v = String(valStr).trim().toLowerCase();
+  const t = String(targetStr).trim().toLowerCase();
+  if (v === t) return true;
+
+  const targetParsed = extractIdAndLabel(targetStr);
+  if (targetParsed.id && targetParsed.id.toLowerCase() === v) return true;
+  if (targetParsed.label && targetParsed.label.toLowerCase() === v) return true;
+
+  const valParsed = extractIdAndLabel(valStr);
+  if (valParsed.id && valParsed.id.toLowerCase() === t) return true;
+  if (valParsed.label && valParsed.label.toLowerCase() === t) return true;
+
+  return false;
+}
+
+export function applyValueMapping(
+  val: any,
+  valueMappings: ValueMapping[],
+  direction: 'JIRA_TO_FRESH' | 'FRESH_TO_JIRA'
+): any {
+  if (val === undefined || val === null || val === '') return val;
+  const valStr = String(val);
+
+  for (const m of valueMappings) {
+    const fromMatches = valueMatches(valStr, m.from);
+    const toMatches = valueMatches(valStr, m.to);
+
+    if (!fromMatches && !toMatches) continue;
+
+    const fromHasId = Boolean(extractIdAndLabel(m.from).id);
+    const toHasId = Boolean(extractIdAndLabel(m.to).id);
+
+    if (direction === 'JIRA_TO_FRESH') {
+      // Target is Fresh
+      if (toHasId) return m.to;
+      if (fromHasId) return m.from;
+      // Default: from is Jira, to is Fresh; only the Jira side maps forward
+      if (fromMatches) return m.to;
+    } else {
+      // FRESH_TO_JIRA: Target is Jira
+      if (toHasId) return m.from;
+      if (fromHasId) return m.to;
+      // Default: to is Fresh, from is Jira; only the Fresh side maps back
+      if (toMatches) return m.from;
+    }
+  }
+
+  return val;
+}
+
+export function extractFieldValue(data: any, fieldKey: string): any {
+  if (!data || typeof data !== 'object') return undefined;
+
+  const parts = fieldKey.split('.');
+  if (parts.length > 1) {
+    const read = (root: any) => parts.reduce((value: any, part: string) => value == null ? undefined : value[part], root);
+    for (const root of [data, data.fields, data.custom_fields]) {
+      const value = read(root);
+      if (value !== undefined) return value;
+    }
+    if (parts[0] === 'fields' || parts[0] === 'custom_fields') {
+      const value = parts.slice(1).reduce((item: any, part: string) => item == null ? undefined : item[part], data);
+      if (value !== undefined) return value;
+    }
+  }
+
+  // Direct property
+  if (data[fieldKey] !== undefined) return data[fieldKey];
+
+  // Inside fields (Jira issue)
+  if (data.fields && typeof data.fields === 'object' && data.fields[fieldKey] !== undefined) {
+    return data.fields[fieldKey];
+  }
+
+  // Inside custom_fields (Freshworks ticket)
+  if (data.custom_fields && typeof data.custom_fields === 'object' && data.custom_fields[fieldKey] !== undefined) {
+    return data.custom_fields[fieldKey];
+  }
+
+  // Case-insensitive fallback
+  const lowerKey = fieldKey.toLowerCase();
+  for (const [k, v] of Object.entries(data)) {
+    if (k.toLowerCase() === lowerKey) return v;
+  }
+  if (data.fields && typeof data.fields === 'object') {
+    for (const [k, v] of Object.entries(data.fields)) {
+      if (k.toLowerCase() === lowerKey) return v;
+    }
+  }
+  if (data.custom_fields && typeof data.custom_fields === 'object') {
+    for (const [k, v] of Object.entries(data.custom_fields)) {
+      if (k.toLowerCase() === lowerKey) return v;
+    }
+  }
+
+  return undefined;
+}
+
+export function findPreferredFieldMapping(
+  mappings: FieldMapping[],
+  direction: 'JIRA_TO_FRESH' | 'FRESH_TO_JIRA',
+  isCreate: boolean,
+  predicate: (m: FieldMapping) => boolean
+): FieldMapping | undefined {
+  const opposite = direction === 'JIRA_TO_FRESH' ? 'FRESH_TO_JIRA' : 'JIRA_TO_FRESH';
+  const candidates = mappings.filter(predicate);
+  return candidates.find(m => m.direction !== opposite && (isCreate ? m.syncOnCreate !== false : m.syncOnUpdate !== false))
+    ?? candidates.find(m => m.direction !== opposite)
+    ?? candidates[0];
+}
+
+/** True when a mapping's Jira field is the issue key ("key" or Jira's /field id "issuekey", optionally prefixed with "fields."). */
+export function isJiraIssueKeyField(jiraField: string): boolean {
+  const canonical = jiraField.replace(/^fields\./, '').toLowerCase();
+  return canonical === 'key' || canonical === 'issuekey';
+}
+
+export function extractJiraCustomFields(fields: JiraIssueFields | undefined, mappings: FieldMapping[], issueKey?: string): Record<string, any> {
+  const custom: Record<string, any> = {};
+  if (!fields) return custom;
+  for (const m of mappings) {
+    if (!m.jiraField) continue;
+    const canonical = m.jiraField.replace(/^fields\./, '');
+    const value = isJiraIssueKeyField(m.jiraField) && issueKey !== undefined
+      ? issueKey
+      : extractFieldValue(fields, m.jiraField);
+    if (value !== undefined) {
+      // Built-in fields can also be mapped. Do not reintroduce raw ADF metadata
+      // into the checksum through this second copy of the description.
+      custom[m.jiraField] = canonical === 'description'
+        ? normalizeDescription(adfToHtml(value)) : value;
+    }
+  }
+  return custom;
+}
+
+export function extractFreshCustomFields(ticket: Partial<FreshTicket> | undefined, mappings: FieldMapping[]): Record<string, any> {
+  const custom: Record<string, any> = {};
+  if (!ticket) return custom;
+  for (const m of mappings) {
+    if (m.freshField) {
+      if (m.freshField === 'description') {
+        custom[m.freshField] = normalizeDescription(ticket.description ?? ticket.description_text ?? '');
+      } else {
+        const value = extractFieldValue(ticket, m.freshField);
+        if (value !== undefined) custom[m.freshField] = value;
+      }
+    }
+  }
+  return custom;
+}
+
+export function mapCustomFieldsJiraToFresh(
+  integration: IntegrationRule,
+  jiraFields: JiraIssueFields,
+  isCreate: boolean = false,
+  issueKey?: string
+): { subject?: string; description?: string; standard: Record<string, any>; custom: Record<string, any> } {
+  const res: { subject?: string; description?: string; standard: Record<string, any>; custom: Record<string, any> } = { standard: {}, custom: {} };
+
+  for (const mapping of integration.fieldMappings) {
+    if (mapping.direction === 'FRESH_TO_JIRA') continue;
+    if (isCreate && mapping.syncOnCreate === false) continue;
+    if (!isCreate && mapping.syncOnUpdate === false) continue;
+
+    let val = extractFieldValue(jiraFields, mapping.jiraField);
+    if (val === undefined && mapping.jiraField === 'summary') val = jiraFields['title'];
+    if (val === undefined && mapping.jiraField === 'title') val = jiraFields['summary'];
+    if (isJiraIssueKeyField(mapping.jiraField) && issueKey) val = issueKey;
+    if (val === undefined && isJiraIssueKeyField(mapping.jiraField) && jiraFields['key']) val = jiraFields['key'];
+
+    const unwrap = (v: any): any => {
+      if (typeof v === 'object' && v !== null && v.value !== undefined) return v.value;
+      if (typeof v === 'object' && v !== null && v.name !== undefined) return v.name;
+      return v;
+    };
+    if (mapping.jiraField.replace(/^fields\./, '') === 'description') {
+      val = stripCreationMarkersHtml(adfToHtml(val));
+    } else if (val && typeof val === 'object' && val.type === 'doc' && Array.isArray(val.content)) {
+      val = adfToHtml(val);
+    } else if (Array.isArray(val)) {
+      val = val.map(unwrap);
+    } else {
+      val = unwrap(val);
+    }
+
+    if (val === undefined || val === null || val === '') {
+      if (isCreate && mapping.defaultValueOnCreate !== undefined) {
+        val = mapping.defaultValueOnCreate;
+      } else if (mapping.emptyFallback !== undefined) {
+        val = mapping.emptyFallback;
+      }
+    }
+
+    if (val !== undefined && val !== null && val !== '' && mapping.valueMapping && mapping.valueMapping.length > 0) {
+      const valueMapping = mapping.valueMapping;
+      val = Array.isArray(val) ? val.map(v => applyValueMapping(v, valueMapping, 'JIRA_TO_FRESH')) : applyValueMapping(val, valueMapping, 'JIRA_TO_FRESH');
+    }
+
+    if (mapping.freshField === 'subject' || mapping.freshField === 'title') res.subject = val;
+    else if (mapping.freshField === 'description') res.description = val;
+    else if (val !== undefined) {
+      const field = classifyFreshField(mapping.freshField);
+      res[field.kind][field.key] = val;
+    }
+  }
+
+  return res;
+}
+
+export function mapCustomFieldsFreshToJira(
+  integration: IntegrationRule,
+  freshTicket: Partial<FreshTicket>,
+  isCreate: boolean = false
+): { summary?: string; description?: string; system: Record<string, any>; custom: Record<string, any> } {
+  const res: { summary?: string; description?: string; system: Record<string, any>; custom: Record<string, any> } = { system: {}, custom: {} };
+
+  for (const mapping of integration.fieldMappings) {
+    if (mapping.direction === 'JIRA_TO_FRESH') continue;
+    if (isJiraIssueKeyField(mapping.jiraField)) continue; // Jira key is read-only
+    if (isCreate && mapping.syncOnCreate === false) continue;
+    if (!isCreate && mapping.syncOnUpdate === false) continue;
+
+    let val = extractFieldValue(freshTicket, mapping.freshField);
+    if (mapping.freshField === 'description') {
+      val = freshTicket.description ?? freshTicket.description_text;
+      if (typeof val === 'string') val = stripCreationMarkersHtml(val);
+    }
+    if (val === undefined && freshTicket.custom_fields) {
+      val = freshTicket.custom_fields[mapping.freshField];
+    }
+    if (val === undefined && (mapping.freshField === 'subject' || mapping.freshField === 'title')) {
+      val = freshTicket.subject ?? freshTicket.title;
+    }
+
+    if (val === undefined || val === null || val === '') {
+      if (isCreate && mapping.defaultValueOnCreate !== undefined) {
+        val = mapping.defaultValueOnCreate;
+      } else if (mapping.emptyFallback !== undefined) {
+        val = mapping.emptyFallback;
+      }
+    }
+
+    if (val !== undefined && val !== null && val !== '' && mapping.valueMapping && mapping.valueMapping.length > 0) {
+      const valueMapping = mapping.valueMapping;
+      val = Array.isArray(val)
+        ? val.map(v => applyValueMapping(v, valueMapping, 'FRESH_TO_JIRA'))
+        : applyValueMapping(val, valueMapping, 'FRESH_TO_JIRA');
+    }
+
+    const target = mapping.jiraField.replace(/^fields\./, '');
+    if (target === 'summary' || target === 'title') res.summary = val;
+    else if (target === 'description') res.description = val;
+    else if (['priority', 'assignee', 'status'].includes(target)) res.system[target] = val;
+    else if (val !== undefined) res.custom[target] = val;
+  }
+
+  return res;
+}

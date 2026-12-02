@@ -1,0 +1,453 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import Database from 'better-sqlite3';
+import { AppDatabase } from '../db/database.js';
+
+const NEW_INDEXES = ['idx_sync_links_integration', 'idx_synced_tasks_link', 'idx_comments_link', 'idx_attachments_link_hash', 'idx_logs_status_created'];
+const DROPPED_INDEXES = ['idx_sync_links_jira_key', 'idx_sync_links_fresh_id'];
+
+function withTempDb(fn: (file: string) => void): void {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'schema-migration-'));
+  try { fn(path.join(dir, 'sync.db')); } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+}
+
+function indexNames(raw: Database.Database): string[] {
+  return (raw.prepare("SELECT name FROM sqlite_master WHERE type = 'index'").all() as Array<{ name: string }>).map(r => r.name);
+}
+
+function userVersion(file: string): number {
+  const raw = new Database(file);
+  try { return raw.pragma('user_version', { simple: true }) as number; } finally { raw.close(); }
+}
+
+test('fresh database has schema version, new indexes, no duplicate indexes and busy_timeout', () => {
+  const db = new AppDatabase(':memory:');
+  const raw: Database.Database = (db as any).db;
+  try {
+    assert.equal(raw.pragma('user_version', { simple: true }), 2);
+    assert.equal(raw.pragma('busy_timeout', { simple: true }), 5000);
+    const names = indexNames(raw);
+    for (const name of NEW_INDEXES) assert.ok(names.includes(name), `missing ${name}`);
+    for (const name of DROPPED_INDEXES) assert.ok(!names.includes(name), `unexpected ${name}`);
+  } finally { db.close(); }
+});
+
+test('upgrade restores a missing column, drops old indexes, sets version and keeps data', () => {
+  withTempDb(file => {
+    const first = new AppDatabase(file);
+    first.setSetting('keep_me', 'yes');
+    first.close();
+    const raw = new Database(file);
+    raw.pragma('user_version = 0');
+    raw.exec('ALTER TABLE synced_tasks DROP COLUMN metadata');
+    raw.exec('CREATE INDEX idx_sync_links_jira_key ON sync_links(jira_issue_key)');
+    raw.close();
+
+    const upgraded = new AppDatabase(file);
+    try {
+      const h: Database.Database = (upgraded as any).db;
+      const cols = (h.prepare('PRAGMA table_info(synced_tasks)').all() as Array<{ name: string }>).map(c => c.name);
+      assert.ok(cols.includes('metadata'));
+      assert.ok(!indexNames(h).includes('idx_sync_links_jira_key'));
+      assert.equal(h.pragma('user_version', { simple: true }), 2);
+      assert.equal(upgraded.getSetting('keep_me'), 'yes');
+    } finally { upgraded.close(); }
+  });
+});
+
+test('reopening a current database is idempotent', () => {
+  withTempDb(file => {
+    new AppDatabase(file).close();
+    const again = new AppDatabase(file);
+    again.close();
+    assert.equal(userVersion(file), 2);
+  });
+});
+
+test('database with a newer schema version is refused and left untouched', () => {
+  withTempDb(file => {
+    new AppDatabase(file).close();
+    const raw = new Database(file);
+    raw.pragma('user_version = 99');
+    raw.close();
+    assert.throws(() => new AppDatabase(file), /newer than this build/);
+    assert.equal(userVersion(file), 99);
+  });
+});
+
+test('non-duplicate ALTER failure propagates and rolls back the whole schema step', () => {
+  withTempDb(file => {
+    new AppDatabase(file).close();
+    const raw = new Database(file);
+    raw.pragma('user_version = 0');
+    // CREATE TABLE IF NOT EXISTS is a no-op for a view, so the first failure is the ensureColumn ALTER
+    // on creation_intents ("Cannot add a column to a view"), not a duplicate column.
+    raw.exec('DROP TABLE creation_intents');
+    raw.exec('CREATE VIEW creation_intents AS SELECT 1 AS direction');
+    raw.exec('DROP INDEX idx_sync_links_integration');
+    raw.exec('CREATE INDEX idx_sync_links_jira_key ON sync_links(jira_issue_key)');
+    raw.close();
+
+    assert.throws(() => new AppDatabase(file), /Cannot add a column to a view/);
+    assert.equal(userVersion(file), 0);
+    const check = new Database(file);
+    try {
+      const names = indexNames(check);
+      // Steps that ran before the failure (index created) were rolled back.
+      assert.ok(!names.includes('idx_sync_links_integration'));
+      assert.ok(names.includes('idx_sync_links_jira_key'));
+    } finally { check.close(); }
+  });
+});
+
+test('query planner uses the new indexes', () => {
+  const db = new AppDatabase(':memory:');
+  const raw: Database.Database = (db as any).db;
+  try {
+    const plan = (sql: string) => (raw.prepare(`EXPLAIN QUERY PLAN ${sql}`).all(...(sql.includes('?') ? ['x'] : [])) as Array<{ detail: string }>).map(r => r.detail).join('\n');
+    assert.match(plan("SELECT COUNT(*) FROM sync_logs WHERE status = 'FAILED'"), /idx_logs_status_created/);
+    assert.match(plan('SELECT * FROM sync_links WHERE integration_id = ?'), /idx_sync_links_integration/);
+  } finally { db.close(); }
+});
+
+
+test('unflagged comment visibility column is added to an old database and persists', () => {
+  withTempDb(file => {
+    const initial = new AppDatabase(file);
+    initial.saveIntegration({ id: 'legacy', name: 'Legacy', enabled: true, jiraProjectKey: 'P', jiraIssueType: 'Task', direction: 'BIDIRECTIONAL', conflictResolution: 'LAST_WINS', fieldMappings: [] } as any);
+    initial.close();
+    const raw = new Database(file);
+    raw.exec('ALTER TABLE integrations DROP COLUMN jira_unflagged_comment_visibility');
+    raw.close();
+    const migrated = new AppDatabase(file);
+    const legacy = migrated.getIntegration('legacy')!;
+    assert.equal(legacy.jiraUnflaggedCommentVisibility, 'INTERNAL');
+    migrated.saveIntegration({ ...legacy, jiraUnflaggedCommentVisibility: 'PUBLIC' });
+    migrated.close();
+    const reopened = new AppDatabase(file);
+    try { assert.equal(reopened.getIntegration('legacy')!.jiraUnflaggedCommentVisibility, 'PUBLIC'); }
+    finally { reopened.close(); }
+  });
+});
+
+test('synced_comments.target_private is added to an old database and stays NULL for old rows', () => {
+  withTempDb(file => {
+    const initial = new AppDatabase(file);
+    initial.saveIntegration({ id: 'i', name: 'I', enabled: true, jiraProjectKey: 'P', jiraIssueType: 'Task', direction: 'BIDIRECTIONAL', conflictResolution: 'LAST_WINS', fieldMappings: [] } as any);
+    initial.saveSyncLink({ id: 'l', integrationId: 'i', jiraIssueId: '1', jiraIssueKey: 'P-1', freshTicketId: 1 } as any);
+    initial.recordSyncedComment('l', 'c1', 5, 'h', true);
+    initial.close();
+    const raw = new Database(file);
+    raw.exec('ALTER TABLE synced_comments DROP COLUMN target_private');
+    raw.close();
+    const migrated = new AppDatabase(file);
+    try {
+      assert.equal(migrated.getSyncedComment('l', 'c1')!.targetPrivate, null);
+      migrated.recordSyncedComment('l', 'c2', 6, 'h', false);
+      assert.equal(migrated.getSyncedComment('l', 'c2')!.targetPrivate, false);
+    } finally { migrated.close(); }
+  });
+});
+
+test('ignored_records is created on an existing database without a schema version change', () => {
+  withTempDb(file => {
+    const initial = new AppDatabase(file);
+    initial.saveIntegration({ id: 'i', name: 'I', enabled: true, jiraProjectKey: 'P', jiraIssueType: 'Task', direction: 'BIDIRECTIONAL', conflictResolution: 'LAST_WINS', fieldMappings: [] } as any);
+    initial.close();
+    const raw = new Database(file);
+    raw.exec('DROP TABLE ignored_records');
+    raw.close();
+
+    const migrated = new AppDatabase(file);
+    try {
+      const h: Database.Database = (migrated as any).db;
+      assert.equal(h.pragma('user_version', { simple: true }), 2);
+      const columns = (h.prepare('PRAGMA table_info(ignored_records)').all() as Array<{ name: string }>).map(c => c.name);
+      assert.deepEqual(columns, ['id', 'integration_id', 'provider', 'connection_id', 'record_id', 'jira_issue_id', 'counterpart', 'reason', 'created_at']);
+      assert.deepEqual(migrated.listIgnoredRecords('i'), []);
+      h.prepare("INSERT INTO ignored_records (id, integration_id, provider, connection_id, record_id, jira_issue_id) VALUES ('r', 'i', 'JIRA', 'c', 'P-1', '10')").run();
+      assert.equal(migrated.isRecordIgnored('i', 'JIRA', 'P-9', '10'), true, 'a moved issue matches by issue id');
+      assert.throws(() => h.prepare("INSERT INTO ignored_records (id, integration_id, provider, connection_id, record_id) VALUES ('r2', 'i', 'JIRA', 'c', 'P-1')").run(), /UNIQUE/);
+      assert.throws(() => h.prepare("INSERT INTO ignored_records (id, integration_id, provider, connection_id, record_id) VALUES ('r3', 'i', 'OTHER', 'c', 'P-2')").run(), /CHECK/);
+    } finally { migrated.close(); }
+
+    const reopened = new AppDatabase(file);
+    try { assert.equal(reopened.listIgnoredRecords('i').length, 1, 'reopening keeps the rows'); } finally { reopened.close(); }
+  });
+});
+
+test('technical signature setting migrates legacy rules and persists disabled values', () => {
+  withTempDb(file => {
+    const initial = new AppDatabase(file);
+    initial.saveIntegration({ id: 'legacy', name: 'Legacy', enabled: true, jiraProjectKey: 'P', jiraIssueType: 'Task', direction: 'BIDIRECTIONAL', conflictResolution: 'LAST_WINS', fieldMappings: [] } as any);
+    initial.close();
+    const raw = new Database(file);
+    raw.exec('ALTER TABLE integrations DROP COLUMN technical_signatures_enabled');
+    raw.close();
+    const migrated = new AppDatabase(file);
+    const legacy = migrated.getIntegration('legacy')!;
+    assert.equal(legacy.technicalSignaturesEnabled, true);
+    migrated.saveIntegration({ ...legacy, technicalSignaturesEnabled: false });
+    migrated.close();
+    const reopened = new AppDatabase(file);
+    try { assert.equal(reopened.getIntegration('legacy')!.technicalSignaturesEnabled, false); }
+    finally { reopened.close(); }
+  });
+});
+
+test('resolve field settings migrate legacy rules and round-trip', () => {
+  withTempDb(file => {
+    const initial = new AppDatabase(file);
+    initial.saveIntegration({ id: 'legacy', name: 'Legacy', enabled: true, jiraProjectKey: 'P', jiraIssueType: 'Task', direction: 'BIDIRECTIONAL', conflictResolution: 'LAST_WINS', fieldMappings: [] } as any);
+    initial.close();
+    const raw = new Database(file);
+    raw.exec('ALTER TABLE integrations DROP COLUMN fresh_resolve_fields');
+    raw.exec('ALTER TABLE integrations DROP COLUMN fresh_bypass_mandatory_on_resolve');
+    raw.close();
+    const migrated = new AppDatabase(file);
+    const legacy = migrated.getIntegration('legacy')!;
+    assert.deepEqual(legacy.freshResolveFields, []);
+    assert.equal(legacy.freshBypassMandatoryOnResolve, false);
+    const freshResolveFields = [{ field: 'resolution_notes', value: 'Done {{jiraKey}}' }];
+    migrated.saveIntegration({ ...legacy, freshResolveFields, freshBypassMandatoryOnResolve: true });
+    migrated.close();
+    const reopened = new AppDatabase(file);
+    try {
+      assert.deepEqual(reopened.getIntegration('legacy')!.freshResolveFields, freshResolveFields);
+      assert.equal(reopened.getIntegration('legacy')!.freshBypassMandatoryOnResolve, true);
+    } finally { reopened.close(); }
+  });
+});
+
+// ---------------------------------------------------------------------------------------------
+// Schema v2: connection-scoped identity
+// ---------------------------------------------------------------------------------------------
+
+/** The schema-v1 shape of the three tables whose uniqueness became connection-scoped. */
+const v1Tables = (syncLinksForeignKey: boolean) => `
+  DROP TABLE sync_links; DROP TABLE synced_tasks; DROP TABLE creation_intents;
+  CREATE TABLE sync_links (
+    id TEXT PRIMARY KEY,
+    integration_id TEXT NOT NULL,
+    jira_issue_id TEXT NOT NULL,
+    jira_issue_key TEXT NOT NULL UNIQUE,
+    fresh_ticket_id INTEGER NOT NULL UNIQUE,
+    jira_checksum TEXT,
+    fresh_checksum TEXT,
+    last_synced_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+    metadata TEXT
+    ${syncLinksForeignKey ? ', FOREIGN KEY (integration_id) REFERENCES integrations(id) ON DELETE CASCADE' : ''}
+  );
+  CREATE TABLE synced_tasks (
+    id TEXT PRIMARY KEY,
+    sync_link_id TEXT NOT NULL,
+    jira_subtask_key TEXT NOT NULL UNIQUE,
+    fresh_task_id INTEGER NOT NULL,
+    fresh_ticket_id INTEGER NOT NULL,
+    status TEXT,
+    metadata TEXT,
+    last_synced_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+    FOREIGN KEY (sync_link_id) REFERENCES sync_links(id) ON DELETE CASCADE
+  );
+  CREATE TABLE creation_intents (
+    direction TEXT NOT NULL,
+    source_id TEXT NOT NULL,
+    integration_id TEXT NOT NULL,
+    marker TEXT NOT NULL UNIQUE,
+    remote_result TEXT,
+    rejected INTEGER NOT NULL DEFAULT 0,
+    created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (direction, source_id)
+  );`;
+
+/** Builds a schema-v1 database with one integration, a link, a comment, an attachment, a sub-task task and two intents. */
+function buildV1Database(file: string, { syncLinksForeignKey = true } = {}): void {
+  const first = new AppDatabase(file);
+  first.saveIntegration({ id: 'rule', name: 'Rule', enabled: false, jiraProjectKey: 'P', jiraIssueType: 'Task', direction: 'BIDIRECTIONAL', conflictResolution: 'LAST_WINS', fieldMappings: [] } as any);
+  first.close();
+  const raw = new Database(file);
+  raw.exec(v1Tables(syncLinksForeignKey));
+  raw.exec(`
+    INSERT INTO sync_links (id, integration_id, jira_issue_id, jira_issue_key, fresh_ticket_id, metadata) VALUES ('link', 'rule', '1', 'P-1', 7, '{"pendingPostCreate":true}');
+    INSERT INTO synced_comments (sync_link_id, jira_comment_id, fresh_note_id, content_hash) VALUES ('link', 'c1', 5, 'hash');
+    INSERT INTO synced_attachments (sync_link_id, jira_attachment_id, fresh_attachment_id, file_name, file_size) VALUES ('link', 'a1', 9, 'f.txt', 3);
+    INSERT INTO synced_tasks (id, sync_link_id, jira_subtask_key, fresh_task_id, fresh_ticket_id, status) VALUES ('task', 'link', 'P-2', 11, 7, '1');
+    INSERT INTO creation_intents (direction, source_id, integration_id, marker) VALUES ('JIRA_TO_FRESH', 'P-9', 'rule', 'syncintent1');
+    INSERT INTO creation_intents (direction, source_id, integration_id, marker, remote_result, rejected) VALUES ('FRESH_TO_JIRA', '70', 'rule', 'syncintent2', '{"key":"P-70"}', 0);`);
+  raw.pragma('user_version = 1');
+  raw.close();
+}
+
+const rowCount = (raw: Database.Database, table: string) => (raw.prepare(`SELECT COUNT(*) AS n FROM ${table}`).get() as { n: number }).n;
+
+test('a v1 database is rebuilt to connection-scoped identity without losing child rows', () => {
+  withTempDb(file => {
+    buildV1Database(file);
+    const db = new AppDatabase(file);
+    try {
+      const raw: Database.Database = (db as any).db;
+      assert.equal(raw.pragma('user_version', { simple: true }), 2);
+      assert.equal(raw.pragma('foreign_keys', { simple: true }), 1, 'foreign keys are back on');
+      assert.deepEqual(raw.pragma('foreign_key_check'), []);
+
+      // Child rows of the dropped-and-recreated parent survive: nothing was cascade-deleted.
+      assert.equal(rowCount(raw, 'sync_links'), 1);
+      assert.equal(rowCount(raw, 'synced_comments'), 1);
+      assert.equal(rowCount(raw, 'synced_attachments'), 1);
+      assert.equal(rowCount(raw, 'synced_tasks'), 1);
+      assert.equal(rowCount(raw, 'creation_intents'), 2);
+
+      // Rows keep their data and carry the '' legacy connection id.
+      const link = db.getSyncLinkByJiraKey('', 'P-1')!;
+      assert.deepEqual([link.id, link.integrationId, link.freshTicketId, link.jiraConnectionId, link.freshConnectionId], ['link', 'rule', 7, '', '']);
+      assert.deepEqual(link.metadata, { pendingPostCreate: true });
+      assert.equal(db.getSyncLinkByFreshId('', 7)!.id, 'link');
+      assert.equal(db.getSyncedTaskByJiraKey('P-2', '')!.syncLinkId, 'link');
+      assert.equal(db.getCreationIntent('JIRA_TO_FRESH', 'P-9', '')!.marker, 'syncintent1');
+      assert.deepEqual(db.getCreationIntent('FRESH_TO_JIRA', '70', '')!.remoteResult, { key: 'P-70' });
+      assert.ok(db.isCommentSynced('link', 'c1'));
+      assert.ok(db.isAttachmentSynced('link', 'f.txt', 3, undefined, 'a1'));
+
+      // The uniqueness is now per connection, and the children are attached to the rebuilt table.
+      const tableSql = (name: string) => (raw.prepare('SELECT sql FROM sqlite_master WHERE name = ?').get(name) as { sql: string }).sql;
+      assert.match(tableSql('sync_links'), /UNIQUE \(jira_connection_id, jira_issue_key\)/);
+      assert.match(tableSql('sync_links'), /UNIQUE \(fresh_connection_id, fresh_ticket_id\)/);
+      assert.match(tableSql('synced_tasks'), /UNIQUE \(jira_connection_id, jira_subtask_key\)/);
+      assert.match(tableSql('creation_intents'), /PRIMARY KEY \(direction, source_connection_id, source_id\)/);
+      assert.match(tableSql('synced_comments'), /REFERENCES sync_links\(id\)/);
+      assert.ok(indexNames(raw).includes('idx_sync_links_integration'));
+      assert.ok(indexNames(raw).includes('idx_synced_tasks_link'));
+      assert.throws(() => raw.prepare("INSERT INTO sync_links (id, integration_id, jira_issue_id, jira_issue_key, fresh_ticket_id) VALUES ('dup', 'rule', '2', 'P-1', 8)").run(), /UNIQUE/);
+      raw.prepare("INSERT INTO sync_links (id, integration_id, jira_connection_id, jira_issue_id, jira_issue_key, fresh_ticket_id) VALUES ('other', 'rule', 'jira-2', '2', 'P-1', 8)").run();
+
+      // Deleting the integration still cascades to the rebuilt tables and their children.
+      assert.equal(db.deleteIntegration('rule').status, 'removed');
+      for (const table of ['sync_links', 'synced_comments', 'synced_attachments', 'synced_tasks', 'creation_intents']) assert.equal(rowCount(raw, table), 0, table);
+    } finally { db.close(); }
+
+    // Reopening does not rebuild again.
+    const again = new AppDatabase(file);
+    try { assert.equal((again as any).db.pragma('user_version', { simple: true }), 2); } finally { again.close(); }
+  });
+});
+
+test('assigning connections to the integration of a v1 database backfills its links, sub-tasks and intents', () => {
+  withTempDb(file => {
+    buildV1Database(file);
+    const db = new AppDatabase(file);
+    try {
+      const connections = { jiraConnectionId: 'jira-1', freshConnectionId: 'fresh-1' };
+      const now = new Date().toISOString();
+      db.saveConnection({ id: 'jira-1', type: 'jira', name: 'Jira', config: { baseUrl: 'https://x.atlassian.net', email: 'a@b.c', apiToken: 't' }, createdAt: now, updatedAt: now });
+      db.saveConnection({ id: 'fresh-1', type: 'fresh', name: 'Fresh', config: { platform: 'freshservice', domain: 'x.freshservice.com', apiKey: 'k' }, createdAt: now, updatedAt: now });
+      db.saveIntegration({ ...db.getIntegration('rule')!, ...connections });
+
+      assert.equal(db.getSyncLinkByJiraKey('', 'P-1'), null);
+      assert.equal(db.getSyncLinkByJiraKey('jira-1', 'P-1')!.id, 'link');
+      assert.equal(db.getSyncLinkByFreshId('fresh-1', 7)!.id, 'link');
+      assert.equal(db.getSyncedTaskByJiraKey('P-2', 'jira-1')!.id, 'task');
+      assert.equal(db.getSyncedTaskByJiraKey('P-2', ''), null);
+      // A Jira-sourced intent takes the Jira connection, a Freshworks-sourced one the Freshworks connection.
+      assert.equal(db.getCreationIntent('JIRA_TO_FRESH', 'P-9', 'jira-1')!.marker, 'syncintent1');
+      assert.equal(db.getCreationIntent('FRESH_TO_JIRA', '70', 'fresh-1')!.marker, 'syncintent2');
+      assert.equal(db.getCreationIntent('JIRA_TO_FRESH', 'P-9', ''), null);
+      // The link keeps its children.
+      assert.ok(db.isCommentSynced('link', 'c1'));
+    } finally { db.close(); }
+  });
+});
+
+test('v2 migration preserves and warns about an orphan in synced_comments', t => {
+  const warn = t.mock.method(console, 'warn', () => {});
+  withTempDb(file => {
+    buildV1Database(file);
+    const raw = new Database(file);
+    const comment = "SELECT * FROM synced_comments WHERE jira_comment_id = 'c2'";
+    let before;
+    let violations;
+    try {
+      raw.pragma('foreign_keys = OFF');
+      raw.exec("INSERT INTO synced_comments (sync_link_id, jira_comment_id, fresh_note_id, content_hash) VALUES ('ghost', 'c2', 6, 'hash')");
+      before = raw.prepare(comment).get();
+      violations = raw.pragma('foreign_key_check');
+      assert.deepEqual(violations, [{ table: 'synced_comments', rowid: 2, parent: 'sync_links', fkid: 0 }]);
+    } finally { raw.close(); }
+
+    const db = new AppDatabase(file);
+    try {
+      const upgraded: Database.Database = (db as any).db;
+      assert.equal(upgraded.pragma('user_version', { simple: true }), 2);
+      assert.equal(upgraded.pragma('foreign_keys', { simple: true }), 1);
+      assert.deepEqual(upgraded.prepare(comment).get(), before);
+      assert.deepEqual(upgraded.pragma('foreign_key_check'), violations);
+      assert.deepEqual(warn.mock.calls.map(call => call.arguments), [
+        ['Schema migration left 1 pre-existing foreign key violation(s) untouched'],
+      ]);
+    } finally { db.close(); }
+  });
+});
+
+test('v2 migration preserves an orphan in rebuilt sync_links when its rowid changes', t => {
+  const warn = t.mock.method(console, 'warn', () => {});
+  withTempDb(file => {
+    buildV1Database(file);
+    const raw = new Database(file);
+    try {
+      raw.pragma('foreign_keys = OFF');
+      raw.exec(`
+        INSERT INTO sync_links (id, integration_id, jira_issue_id, jira_issue_key, fresh_ticket_id) VALUES
+          ('temporary-1', 'rule', '2', 'P-2', 8),
+          ('temporary-2', 'rule', '3', 'P-3', 9),
+          ('orphan', 'ghost', '4', 'P-4', 10);
+        DELETE FROM sync_links WHERE id IN ('temporary-1', 'temporary-2');
+      `);
+      assert.deepEqual(raw.pragma('foreign_key_check'), [{ table: 'sync_links', rowid: 4, parent: 'integrations', fkid: 0 }]);
+    } finally { raw.close(); }
+
+    const db = new AppDatabase(file);
+    try {
+      const upgraded: Database.Database = (db as any).db;
+      assert.equal(upgraded.pragma('user_version', { simple: true }), 2);
+      assert.equal(rowCount(upgraded, 'sync_links'), 2);
+      const link = db.getSyncLinkByJiraKey('', 'P-4');
+      assert.equal(link?.id, 'orphan');
+      assert.equal(link?.integrationId, 'ghost');
+      assert.equal(link?.jiraIssueId, '4');
+      assert.equal(link?.freshTicketId, 10);
+      assert.deepEqual(upgraded.pragma('foreign_key_check'), [{ table: 'sync_links', rowid: 2, parent: 'integrations', fkid: 0 }]);
+      assert.deepEqual(warn.mock.calls.map(call => call.arguments), [
+        ['Schema migration left 1 pre-existing foreign key violation(s) untouched'],
+      ]);
+    } finally { db.close(); }
+  });
+});
+
+test('a foreign key violation introduced by the v2 rebuild rolls back and leaves the database at v1', () => {
+  withTempDb(file => {
+    // The legacy table lacks the foreign key that the rebuilt table enforces.
+    buildV1Database(file, { syncLinksForeignKey: false });
+    const raw = new Database(file);
+    try {
+      raw.pragma('foreign_keys = OFF');
+      raw.exec(`
+        INSERT INTO sync_links (id, integration_id, jira_issue_id, jira_issue_key, fresh_ticket_id)
+          VALUES ('orphan', 'ghost', '2', 'P-2', 8);
+      `);
+      assert.deepEqual(raw.pragma('foreign_key_check'), []);
+    } finally { raw.close(); }
+
+    assert.throws(() => new AppDatabase(file), {
+      message: 'Schema migration introduced 1 foreign key violation(s): sync_links rowid 2 -> integrations',
+    });
+    assert.equal(userVersion(file), 1);
+    const check = new Database(file, { readonly: true });
+    try {
+      const columns = (check.prepare('PRAGMA table_info(sync_links)').all() as Array<{ name: string }>).map(c => c.name);
+      assert.ok(!columns.includes('jira_connection_id'), 'the old table is untouched');
+      assert.equal(rowCount(check, 'sync_links'), 2);
+    } finally { check.close(); }
+  });
+});

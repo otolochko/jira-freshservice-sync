@@ -1,0 +1,196 @@
+import type { ApiClient } from '../../apiClient.js';
+import type { App } from '../../app.js';
+
+/** The wizard stages in order, with the top-level rule keys each one edits; the unsaved-changes question names them. */
+const WIZARD_SECTIONS: Array<[label: string, keys: string[]]> = [
+  ['General & direction', ['name', 'jiraConnectionId', 'freshConnectionId', 'jiraProjectKey', 'jiraIssueType', 'freshTicketType',
+    'freshDepartmentId', 'freshGroupId', 'direction', 'conflictResolution', 'pollingIntervalSeconds', 'resyncChecks', 'linkedSweep',
+    'workingOnWeekends', 'workingHoursFrom', 'workingHoursTo']],
+  ['Features & subtasks', ['syncComments', 'syncInternalNotes', 'syncAttachments', 'syncInlineImages', 'technicalSignaturesEnabled',
+    'jiraUnflaggedCommentVisibility', 'issueLinking', 'userSync', 'subtaskSync']],
+  ['Trigger filters', ['triggerFilters']],
+  ['Status matrix', ['statusMappings', 'freshResolveFields', 'freshBypassMandatoryOnResolve']],
+  ['Priority matrix', ['priorityMappings']],
+  ['Field mappings', ['fieldMappings']]
+];
+
+/** Values that compare equal to a missing key: an unset select, a cleared input, an empty list. */
+const isEmptyValue = (v: unknown): boolean => v === undefined || v === null || v === '' || (Array.isArray(v) && v.length === 0);
+
+/**
+ * Stable text of a value for the unsaved-changes comparison only (the save payload itself is not changed): object keys
+ * sorted, empty values dropped, and numeric strings read as numbers, since a select bound with x-model.number turns
+ * '5' into 5 when the same option is picked again.
+ */
+function canonical(value: unknown): string {
+  return JSON.stringify(value, (_key, v: unknown) => {
+    if (typeof v === 'string' && v !== '' && String(Number(v)) === v) return Number(v);
+    if (v && typeof v === 'object' && !Array.isArray(v)) {
+      return Object.fromEntries(Object.entries(v).filter(([, x]) => !isEmptyValue(x)).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)));
+    }
+    return v;
+  }) ?? '';
+}
+
+/**
+ * The save payload without what the editor writes on its own: the `isCustom` flag of mapping rows (a picker mode), the
+ * `isCreationDefault: false` that setCreationDefault writes on the other status rows (read like a missing flag) and
+ * the field-mapping defaults that opening the field settings fills in (both flags true; an empty value mapping is
+ * already dropped by `canonical`).
+ */
+function comparable(payload: Record<string, unknown>): Record<string, unknown> {
+  const rows = (list: unknown): Array<Record<string, unknown>> =>
+    (Array.isArray(list) ? list as Array<Record<string, unknown>> : []).map(({ isCustom: _isCustom, ...row }) => row);
+  return {
+    ...payload,
+    statusMappings: rows(payload.statusMappings).map(row => ({ ...row, isCreationDefault: !!row.isCreationDefault })),
+    priorityMappings: rows(payload.priorityMappings),
+    fieldMappings: rows(payload.fieldMappings).map(row => ({ ...row, syncOnCreate: row.syncOnCreate ?? true, syncOnUpdate: row.syncOnUpdate ?? true }))
+  };
+}
+
+/** Saving the edited rule (POST /api/integrations) and the guard against closing the editor with unsaved changes. */
+export function wizardSavePart(api: ApiClient) {
+  return {
+    /**
+     * The body of POST /api/integrations for the form: editor-only row fields removed, trigger filters trimmed, unset
+     * connections null and empty resolve-field rows dropped. The unsaved-changes guard compares the same body.
+     */
+    wizardPayload(): Record<string, unknown> {
+      const stripAuto = (rows: Array<Record<string, unknown>> | undefined) => (rows || []).map(({ _auto, reason: _reason, ...row }) => row);
+      return {
+        ...this.wizardForm,
+        statusMappings: stripAuto(this.wizardForm.statusMappings),
+        priorityMappings: stripAuto(this.wizardForm.priorityMappings),
+        fieldMappings: stripAuto(this.wizardForm.fieldMappings),
+        triggerFilters: this.triggerFiltersPayload(),
+        jiraConnectionId: this.wizardForm.jiraConnectionId || null,
+        freshConnectionId: this.wizardForm.freshConnectionId || null,
+        freshResolveFields: (this.wizardForm.freshResolveFields || []).filter(row => row.field.trim() || row.value.trim())
+      };
+    },
+
+    /** The form as the unsaved-changes guard compares it: the save payload, normalised for comparison only. */
+    wizardSnapshot(): string {
+      return canonical(comparable(this.wizardPayload()));
+    },
+
+    /** True when the form differs from what it was when the editor opened (`wizardBaseline`); a method, so it runs only on close. */
+    isWizardDirty(): boolean {
+      return !!this.wizardBaseline && this.wizardSnapshot() !== this.wizardBaseline;
+    },
+
+    /**
+     * The one way the editor closes (backdrop, Esc, X, Cancel, "Open connections"); only a successful save closes it
+     * directly. Unsaved changes are discarded only after a yes, which names the changed stages; `after` runs only once
+     * the editor is closed. While a save runs nothing is asked or closed: the request cannot be taken back.
+     */
+    async requestCloseWizard(after?: () => void): Promise<void> {
+      if (this.isSavingWizard) return;
+      if (this.isWizardDirty()) {
+        const before: Record<string, unknown> = JSON.parse(this.wizardBaseline);
+        const now: Record<string, unknown> = JSON.parse(this.wizardSnapshot());
+        const changed = [...new Set([...Object.keys(before), ...Object.keys(now)])].filter(key => canonical(before[key]) !== canonical(now[key]));
+        const sections = WIZARD_SECTIONS.filter(([, keys]) => keys.some(key => changed.includes(key))).map(([label]) => label);
+        if (changed.some(key => !WIZARD_SECTIONS.some(([, keys]) => keys.includes(key)))) sections.push('Other settings');
+        if (!await this.askConfirm({
+          title: 'Discard unsaved changes?',
+          message: 'Your changes to this rule are not saved. Closing the editor discards them.',
+          details: sections.map(label => 'Changed: ' + label),
+          confirmLabel: 'Discard changes',
+          cancelLabel: 'Keep editing',
+          tone: 'danger'
+        })) return;
+      }
+      this.wizardOpen = false;
+      after?.();
+    },
+
+    /**
+     * `@close` of the wizard dialog. Each close of ours sets `wizardOpen` false first, so this acts only when the
+     * browser closed the dialog itself (Chrome does not let a repeated Esc without user activation be cancelled): a form
+     * with unsaved changes is shown again and the question asked; otherwise the state follows the dialog.
+     */
+    onWizardDialogClosed(): void {
+      if (!this.wizardOpen) return;
+      const dialog = this.$refs?.wizardDialog;
+      if (dialog && this.isWizardDirty()) {
+        if (!dialog.open) dialog.showModal();
+        void this.requestCloseWizard();
+        return;
+      }
+      this.wizardOpen = false;
+    },
+
+    async saveWizardIntegration(): Promise<void> {
+      if (!this.wizardForm.jiraProjectKey?.trim()) {
+        this.notify('Please specify Jira Project Key', 'error');
+        this.wizardTab = 'general';
+        return;
+      }
+      if (!this.wizardForm.jiraIssueType?.trim()) {
+        this.notify('Please specify Jira Issue Type', 'error');
+        this.wizardTab = 'general';
+        return;
+      }
+      if (this.wizardForm.enabled !== false && (!this.wizardForm.jiraConnectionId || !this.wizardForm.freshConnectionId)) {
+        this.notify('Select a Jira connection and a Freshworks connection before saving an enabled integration rule.', 'error');
+        this.wizardTab = 'general';
+        return;
+      }
+
+      const filterProblem = this.validateTriggerFilters();
+      if (filterProblem) {
+        this.notify(filterProblem, 'error');
+        this.wizardTab = 'filters';
+        return;
+      }
+
+      // The editor is closed below only if it still shows this form when the answer arrives.
+      const form = this.wizardForm;
+      this.isSavingWizard = true;
+      try {
+        const res = await api.request('/api/integrations', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(this.wizardPayload())
+        });
+        if (!res.ok) {
+          const err = await res.json().catch(() => ({}));
+          const details = [];
+          if (err.details?.fields) {
+            for (const [path, messages] of Object.entries(err.details.fields)) {
+              const text = ([] as string[]).concat(messages as string | string[]).filter(Boolean).join(' ');
+              if (text) details.push((path === '_form' ? '' : path + ': ') + text);
+            }
+          } else if (err.details?.fieldErrors) {
+            for (const [key, messages] of Object.entries(err.details.fieldErrors)) {
+              const text = ([] as string[]).concat(messages as string | string[]).filter(Boolean).join(', ');
+              if (text) details.push(key + ': ' + text);
+            }
+          }
+          for (const msg of [].concat(err.details?.formErrors || [])) {
+            if (msg && !details.includes(msg)) details.push(msg);
+          }
+          const baseMessage = err.error || 'Failed to save integration rule';
+          const fullMessage = details.length ? `${baseMessage} (${details.join('; ')})` : baseMessage;
+          if (/connection|jiraProjectKey|jiraIssueType/i.test(fullMessage)) this.wizardTab = 'general';
+          throw new Error(fullMessage);
+        }
+        // Saved: close directly, without the unsaved-changes question.
+        if (this.wizardForm === form) {
+          this.wizardBaseline = '';
+          this.wizardOpen = false;
+        }
+        this.notify('Integration rule saved successfully!');
+        await this.fetchIntegrations();
+        await this.fetchConnections();
+        await this.fetchStats();
+      } catch (e) {
+        this.notify((e as Error).message, 'error');
+      } finally {
+        this.isSavingWizard = false;
+      }
+    },
+  } satisfies ThisType<App>;
+}

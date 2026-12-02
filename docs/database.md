@@ -1,0 +1,1090 @@
+# Database Architecture & Schema Specification
+
+This document provides a comprehensive specification of the SQLite database architecture, entity schemas, indexes, TypeScript mappings, and automatic migration system implemented in [`AppDatabase`](../src/db/database.ts) ([`src/db/database.ts`](../src/db/database.ts)) and [`src/types/index.ts`](../src/types/index.ts).
+
+---
+
+## 1. Overview
+
+The synchronization engine employs an embedded **SQLite 3** relational database managed via the [`better-sqlite3`](https://github.com/WiseLibs/better-sqlite3) native C++ binding for Node.js. It requires zero external database daemon infrastructure and provides high-throughput, low-latency synchronous operations.
+
+### Key Database Properties
+
+* **File Storage**: Defaults to `./data/sync.db`. The parent directory is created recursively on startup if missing ([`src/db/database.ts`](../src/db/database.ts)).
+* **Write-Ahead Logging (WAL)**: Enabled on connection via `PRAGMA journal_mode = WAL;` ([`src/db/database.ts`](../src/db/database.ts)). WAL provides concurrent reads during active writes, significantly reduces disk I/O bottlenecks, and guarantees ACID compliance.
+* **Foreign Key Constraints**: Enabled on connection via `PRAGMA foreign_keys = ON;` ([`src/db/database.ts`](../src/db/database.ts)). Enforces referential integrity with cascading deletions (`ON DELETE CASCADE`) across child entities. `queue_jobs` (payload `integrationId`), `creation_intents` and `side_effect_intents` have no foreign key to `integrations`, so `deleteIntegration` removes their `PENDING`/`FAILED` jobs and intents explicitly in one transaction (it also deletes the rule's `ignored_records` explicitly, although they cascade, so the cleanup does not depend on the foreign-key pragma) (and refuses while a job is `PROCESSING` or a migration `RUNNING`). `countWorkByIntegration` (the `summary` of `GET /api/integrations`) counts the same `PENDING`/`FAILED` jobs per payload `integrationId`, next to the links per rule, with one grouped query per table.
+* **Concurrency & Job Locking**: Uses atomic SQLite transactions (`db.transaction(...)`) for FIFO queue job reservation and status updates ([`claimNextJob()`](../src/db/database.ts)).
+* **JSON Serialization**: Complex relational properties (mappings, trigger filters, user mappings, payloads) are stored as UTF-8 `TEXT` JSON columns and mapped into strongly typed TypeScript structures on hydration.
+
+---
+
+## 2. Entity-Relationship Diagram
+
+The following Mermaid diagram outlines the relational structure, primary keys, foreign keys, and cardinalities between tables:
+
+```mermaid
+erDiagram
+    connections ||--o{ integrations : "jira_connection_id / fresh_connection_id (logical, no FK)"
+    integrations ||--o{ polling_state : "discovery checkpoints"
+    integrations ||--o{ sync_links : "defines pairing for"
+    integrations ||--o{ migration_tasks : "target of batch"
+    sync_links ||--o{ synced_tasks : "has subtasks"
+    sync_links ||--o{ synced_comments : "tracks synced notes"
+    sync_links ||--o{ synced_attachments : "tracks synced files"
+    integrations ||--o{ sync_logs : "records logs (logical)"
+    integrations ||--o{ creation_intents : "owns create attempts (logical, no FK)"
+    integrations ||--o{ side_effect_intents : "reserves side effects (logical, no FK)"
+    sync_links ||--o{ side_effect_intents : "link-scoped effects (logical, no FK)"
+    integrations ||--o{ ignored_records : "records excluded from re-creation"
+
+    settings {
+        TEXT key PK "Configuration key identifier"
+        TEXT value "JSON or raw string configuration payload"
+        DATETIME updated_at "Timestamp of last modification"
+    }
+
+    connections {
+        TEXT id PK "Connection UUID"
+        TEXT type "jira | fresh"
+        TEXT name "Display name"
+        TEXT config "JSON JiraConfig or FreshConfig (enc:v1 when a key is set)"
+        DATETIME created_at "Creation timestamp"
+        DATETIME updated_at "Last modification timestamp"
+    }
+
+    integrations {
+        TEXT id PK "Rule UUID"
+        TEXT name "Human-readable rule name"
+        INTEGER enabled "Flag: 1 active, 0 disabled"
+        TEXT jira_connection_id "Jira connection (NULL = unassigned)"
+        TEXT fresh_connection_id "Freshworks connection (NULL = unassigned)"
+        TEXT jira_project_key "Jira project identifier"
+        TEXT jira_issue_type "Jira issue type name"
+        TEXT fresh_ticket_type "Freshworks ticket type"
+        INTEGER fresh_department_id "Freshservice department ID"
+        INTEGER fresh_group_id "Freshworks assignment group ID"
+        TEXT direction "BIDIRECTIONAL | JIRA_TO_FRESH | FRESH_TO_JIRA"
+        TEXT conflict_resolution "LAST_WINS | JIRA_WINS | FRESH_WINS"
+        INTEGER sync_comments "Flag: 1 enables comment sync"
+        INTEGER sync_attachments "Flag: 1 enables attachment sync"
+        INTEGER sync_only_public_attachments "Flag: 1 syncs public attachments only"
+        INTEGER sync_internal_notes "Flag: 1 mirrors internal comments/notes"
+        INTEGER sync_inline_images "Flag: 1 parses & transforms inline images"
+        INTEGER pairing_comment_enabled "Flag: 1 posts reciprocal pairing comment"
+        INTEGER technical_signatures_enabled "Flag: 1 adds technical signatures to new synced comments"
+        TEXT jira_unflagged_comment_visibility "INTERNAL | PUBLIC for unflagged Jira comments"
+        TEXT fresh_resolve_fields "JSON array of FreshResolveField"
+        INTEGER fresh_bypass_mandatory_on_resolve "Flag: 1 sends bypass_mandatory=true on resolve"
+        TEXT trigger_filters "JSON TriggerFiltersConfig object"
+        TEXT jira_custom_field_for_ticket_id "Jira custom field key for Fresh ticket ID"
+        TEXT fresh_custom_field_for_issue_key "Fresh custom field key for Jira issue key"
+        TEXT status_mappings "JSON array of StatusMappingItem"
+        TEXT priority_mappings "JSON array of PriorityMappingItem"
+        TEXT user_sync "JSON UserSyncConfig object"
+        TEXT issue_linking "JSON IssueLinkingConfig object"
+        TEXT subtask_sync "JSON SubtaskSyncConfig object"
+        TEXT field_mappings "JSON array of FieldMapping"
+        TEXT filter_jira_jql "Optional JQL filter condition"
+        TEXT filter_fresh_condition "Legacy, no longer read or written"
+        INTEGER working_on_weekends "Allow UTC weekend processing"
+        TEXT working_hours_from "UTC HH:mm start"
+        TEXT working_hours_to "UTC HH:mm end"
+        INTEGER resync_checks "Sweep linked records every polling cycle"
+        INTEGER polling_interval_seconds "Discovery interval; default 120"
+        TEXT linked_sweep "JSON: linked-record sweep per group"
+        DATETIME created_at "Creation timestamp"
+        DATETIME updated_at "Last update timestamp"
+    }
+
+    sync_links {
+        TEXT id PK "Sync link UUID"
+        TEXT integration_id FK "References integrations(id)"
+        TEXT jira_connection_id "Jira connection of the issue ('' = legacy)"
+        TEXT fresh_connection_id "Freshworks connection of the ticket ('' = legacy)"
+        TEXT jira_issue_id "Jira numerical issue ID"
+        TEXT jira_issue_key UK "Jira issue key; UNIQUE with jira_connection_id"
+        INTEGER fresh_ticket_id UK "Freshworks ticket ID; UNIQUE with fresh_connection_id"
+        TEXT jira_checksum "SHA-256 hash of last synced Jira issue state"
+        TEXT fresh_checksum "SHA-256 hash of last synced Freshworks state"
+        DATETIME last_synced_at "Timestamp of last successful synchronization"
+        TEXT metadata "JSON object for arbitrary link metadata"
+    }
+
+    synced_tasks {
+        TEXT id PK "Synced task UUID"
+        TEXT sync_link_id FK "References sync_links(id)"
+        TEXT jira_connection_id "Jira connection of the subtask ('' = legacy)"
+        TEXT jira_subtask_key UK "Jira subtask key; UNIQUE with jira_connection_id"
+        INTEGER fresh_task_id "Freshservice task ID"
+        INTEGER fresh_ticket_id "Freshservice parent ticket ID"
+        TEXT status "Cached task status"
+        TEXT metadata "JSON origin and per-side title/status snapshots"
+        DATETIME last_synced_at "Timestamp of last subtask sync"
+    }
+
+    synced_comments {
+        INTEGER id PK "Autoincrementing surrogate ID"
+        TEXT sync_link_id FK "References sync_links(id)"
+        TEXT jira_comment_id "Jira comment ID"
+        INTEGER fresh_note_id "Freshworks conversation note ID"
+        TEXT content_hash "Cryptographic hash of normalized comment text"
+        INTEGER target_private "Target copy visibility (1 private/internal, 0 public, NULL legacy)"
+        DATETIME created_at "Creation timestamp"
+    }
+
+    synced_attachments {
+        INTEGER id PK "Autoincrementing surrogate ID"
+        TEXT sync_link_id FK "References sync_links(id)"
+        TEXT jira_attachment_id "Jira attachment ID"
+        INTEGER fresh_attachment_id "Freshworks attachment ID"
+        TEXT file_name "Original file name"
+        INTEGER file_size "File size in bytes"
+        TEXT file_hash "Cryptographic SHA256 content hash"
+        DATETIME created_at "Creation timestamp"
+    }
+
+    sync_logs {
+        TEXT id PK "Audit log entry UUID"
+        TEXT integration_id "Associated integration ID (optional)"
+        TEXT jira_key "Associated Jira issue key (optional)"
+        INTEGER fresh_id "Associated Freshworks ticket ID (optional)"
+        TEXT trigger_source "POLLING | MANUAL | MIGRATION"
+        TEXT action "CREATE_ISSUE | CREATE_TICKET | UPDATE_... | SYNC_... | RECONCILE | LINK | UNLINK"
+        TEXT status "SUCCESS | FAILED | SKIPPED | PENDING"
+        TEXT message "Descriptive summary message"
+        TEXT payload "JSON dump of request/event context"
+        TEXT error "Error message or stack trace"
+        DATETIME created_at "Creation timestamp"
+        TEXT run_id "Run (processed record) the entry belongs to"
+        INTEGER attempt "Execution number within the run"
+        TEXT direction "JIRA_TO_FRESH | FRESH_TO_JIRA (optional)"
+    }
+
+    queue_jobs {
+        TEXT id PK "Queue job UUID"
+        TEXT type "POLL_SYNC | MANUAL_SYNC | RESYNC_LINK"
+        TEXT payload "JSON payload arguments"
+        TEXT status "PENDING | PROCESSING | COMPLETED | FAILED"
+        INTEGER attempts "Current attempt counter"
+        INTEGER max_attempts "Retry threshold limit (default 5; outage-class errors allow 12)"
+        INTEGER retry_budget "Effective retry limit persisted for crash recovery"
+        TEXT last_error "Error details from last failed execution"
+        TEXT dedup_key "Polling integration/direction/entity identity"
+        INTEGER priority "0 normal, 1 background (sweep)"
+        DATETIME scheduled_at "Timestamp when job is eligible for processing"
+        DATETIME created_at "Creation timestamp"
+        DATETIME updated_at "Status change timestamp"
+    }
+
+    creation_intents {
+        TEXT direction PK "JIRA_TO_FRESH | FRESH_TO_JIRA (composite PK with source_connection_id, source_id)"
+        TEXT source_connection_id PK "Connection the source record lives in ('' = legacy)"
+        TEXT source_id PK "Source record identity (composite PK)"
+        TEXT integration_id "Owning integration ID (no foreign key)"
+        TEXT marker UK "Random marker embedded in the target description"
+        TEXT remote_result "JSON provider creation response or recovered target"
+        TEXT source_snapshot "JSON creation baseline snapshot recorded before create"
+        INTEGER rejected "Flag: 1 when the provider definitively rejected the create"
+        DATETIME created_at "Creation timestamp"
+    }
+
+    side_effect_intents {
+        TEXT intent_key PK "Composite identity across kind, integration, link, and source ID"
+        TEXT kind "Effect kind (COMMENT_*, ATTACHMENT_*, INLINE_*, TASK_*)"
+        TEXT integration_id "Owning integration ID (no foreign key)"
+        TEXT sync_link_id "Owning sync_links.id (no foreign key)"
+        TEXT source_id "Source comment, attachment, or task identifier"
+        TEXT marker "Deterministic recovery marker"
+        TEXT remote_result "JSON minimal acceptance envelope"
+        TEXT source_snapshot "Optional JSON metadata snapshot (e.g. fileHash)"
+        DATETIME created_at "Reservation timestamp"
+    }
+
+    migration_tasks {
+        TEXT id PK "Migration task UUID"
+        TEXT integration_id FK "References integrations(id)"
+        TEXT direction "JIRA_TO_FRESH | FRESH_TO_JIRA"
+        TEXT query "JQL or Freshworks query expression"
+        INTEGER total_items "Total count of items targeted for migration"
+        INTEGER processed_items "Number of items processed"
+        INTEGER success_items "Number of successful item migrations"
+        INTEGER failed_items "Number of failed item migrations"
+        TEXT status "QUEUED | RUNNING | COMPLETED | FAILED | CANCELLED"
+        TEXT errors "JSON array of error detail strings"
+        TEXT diagnostics "JSON array of MigrationItemDiagnostic"
+        DATETIME created_at "Creation timestamp"
+        DATETIME updated_at "Progress update timestamp"
+    }
+
+    ignored_records {
+        TEXT id PK "Row UUID"
+        TEXT integration_id FK "References integrations(id) ON DELETE CASCADE"
+        TEXT provider "JIRA | FRESH"
+        TEXT connection_id "Connection the record lives in"
+        TEXT record_id "Jira key or Freshworks ticket id (unique per integration and provider)"
+        TEXT jira_issue_id "Jira issue id (JIRA rows), matches a moved issue"
+        TEXT counterpart "Record it was paired with"
+        TEXT reason "Why it is ignored"
+        DATETIME created_at "Creation timestamp"
+    }
+
+    sessions {
+        TEXT token_hash PK "SHA-256 hex digest of the session cookie token"
+        TEXT token_digest "SHA-256 digest binding the session to MANAGEMENT_API_TOKEN"
+        INTEGER created_at "Session creation epoch ms"
+        INTEGER expires_at "Absolute session expiry epoch ms"
+    }
+```
+
+---
+
+## 3. Table Schemas
+
+### 3.1 `settings`
+
+Key-value storage for alert settings and other application-level configuration. Jira and Freshworks credentials are no longer stored here: they live in [`connections`](#31a-connections).
+
+| Column | Type | Constraints | Default | Description |
+| :--- | :--- | :--- | :--- | :--- |
+| `key` | `TEXT` | `PRIMARY KEY` | *None* | Configuration identifier (e.g. `'notification_config'`, `'retention_config'`, `'maintenance_paused'`). |
+| `value` | `TEXT` | `NOT NULL` | *None* | Serialized JSON object, array, or raw string configuration payload. |
+| `updated_at` | `DATETIME` | `NULL` | `CURRENT_TIMESTAMP` | Timestamp of the most recent configuration update. |
+
+#### Stored Keys & Value Formats
+
+1. **`notification_config`**: Serialized `AlertNotification[]`. Each entry includes `id`, `name`, `createdAt`, `updatedAt` and the [`NotificationConfig`](../src/types/index.ts) fields (`enabled`, `channel`, `webhookUrl`, `notifyOnFailure`, `notifyOnPermanentFailOnly`). A legacy singleton with a saved webhook is converted into one record on first access, preserving its settings and secret. The conversion persists stable IDs, and an empty array remains empty after restart; a missing row or JSON `null` means no destinations. No new table is needed. Legacy `getNotificationConfig` / `setNotificationConfig` access only the first record and preserve the rest. A value that is encrypted while no key is set, does not decrypt or parse, or has another shape (an element that is not an object with a string `id`, a `webhookUrl` that is not a string) makes `getNotifications` throw `NotificationsUnreadableError` and write nothing (`Alert destinations cannot be read, so no failure alert is sent: …`, never quoting the stored text); `notificationsReadError()` reports it without writing (health, the Inbox), and `discardUnreadableNotifications()` replaces such a value with `[]` (false, and nothing written, while it can be read). See [Configuration](configuration.md#23-alert--notification-configuration-notification_config).
+
+2. **`retention_config`**: `{ "logsDays": n }`, never encrypted.
+
+3. **`backup_config`**: `{ "enabled": boolean, "intervalHours": 1-168, "keep": 1-90 }` (defaults `true`, 24, 7), never encrypted. Controls the scheduled online backups written to `backups/` next to the database file; see [Deployment](deployment.md#database-backups).
+
+4. **`maintenance_paused`**: `{ "paused": boolean, "since": ISO string | null, "resumedAt": ISO string | null }`, never encrypted, written by `POST /api/settings/maintenance` ([`src/db/maintenance.ts`](../src/db/maintenance.ts)). While `paused`, polling, the queue worker and historical migrations hold; the queue worker, polling and migration read it on every check, so it survives restarts. A missing or invalid row reads as not paused. See [Configuration](configuration.md#26-maintenance-pause-maintenance_paused).
+
+**Legacy rows.** Databases created before connections existed may still hold `jira_config` and `fresh_config` rows (a single Jira site and Freshworks account). They are ignored: nothing reads them, they are not migrated into `connections` and they are not deleted. If a key is configured, a plaintext row is still encrypted at startup, but an encrypted one is not checked against the key, so a row encrypted with a lost key does not block a start with a new key (it keeps its old value).
+
+#### Encryption at Rest
+
+When `SETTINGS_ENCRYPTION_KEY` is configured, `setSetting` stores `notification_config` (and any surviving legacy `jira_config` / `fresh_config` row) as `enc:v1:<iv>:<tag>:<ciphertext>` (base64 parts; AES-256-GCM with a random 12-byte IV, key derived from the secret with scrypt). Other settings are never encrypted, and `getSetting` still reads plaintext rows with or without a key (implemented in [`src/db/settingsCrypto.ts`](../src/db/settingsCrypto.ts)).
+
+- **Startup migration:** on start with a key, one transaction validates already-encrypted rows (decrypting each once; not the unread legacy rows above) and encrypts plaintext rows, both in `settings` and in `connections.config`. `secure_delete` is enabled for it and the WAL is checkpointed afterwards so the old plaintext is not left in the database file.
+- **Wrong or changed key:** the constructor throws `Stored credentials could not be decrypted; check SETTINGS_ENCRYPTION_KEY` and the service does not start. Restore the old key. If it is lost, start without a key, replace (or delete) every connection that cannot be read and discard the alert destinations, then start with the new key ([Configuration](configuration.md#2-connections-and-application-settings), **Lost key**).
+- **No key on an encrypted database:** the database opens, but reading the credentials throws: an encrypted setting `SETTINGS_ENCRYPTION_KEY is required to read stored credentials` (`notification_config` a `NotificationsUnreadableError`, see above), an encrypted `connections.config` a `ConnectionUnreadableError` (`<Jira|Freshworks> connection "<name>" (<id>) cannot be read: SETTINGS_ENCRYPTION_KEY is required to read stored credentials; start the service with the key they were saved with, or replace its configuration on the Connections tab`). A connection config that cannot be decrypted or parsed gives `… cannot be read: its stored configuration is not valid; replace its configuration on the Connections tab, or restore the database from a backup`; the message never quotes the stored text ([Project Pitfalls §25](project-pitfalls.md)). Writes without a key store plaintext, also a replaced connection configuration; the next start with a key encrypts it.
+- **No key at all:** values stay plaintext, as before. Back up the key separately from database backups.
+
+---
+
+### 3.1a `connections`
+
+Named Jira sites and Freshworks accounts. Integrations reference them by ID (columns `integrations.jira_connection_id` / `fresh_connection_id`, a logical reference without a foreign key; `deleteConnection` refuses while an integration uses the connection).
+
+| Column | Type | Constraints | Default | Description |
+| :--- | :--- | :--- | :--- | :--- |
+| `id` | `TEXT` | `PRIMARY KEY` | *None* | Connection UUID. |
+| `type` | `TEXT` | `NOT NULL`, `CHECK (type IN ('jira', 'fresh'))` | *None* | Provider kind; fixed after creation. |
+| `name` | `TEXT` | `NOT NULL` | *None* | Display name chosen by the operator (1-120 characters through the API). |
+| `config` | `TEXT` | `NOT NULL` | *None* | Serialized [`JiraConfig`](../src/types/index.ts) (`baseUrl`, `email`, `apiToken`, `serviceAccountId`) or [`FreshConfig`](../src/types/index.ts) (`platform`, `domain`, `apiKey`, `serviceAgentId`). Stored as `enc:v1:...` when `SETTINGS_ENCRYPTION_KEY` is set. |
+| `created_at` | `DATETIME` | `NULL` | `CURRENT_TIMESTAMP` | Creation time; connections are listed oldest first. |
+| `updated_at` | `DATETIME` | `NULL` | `CURRENT_TIMESTAMP` | Last modification. |
+
+Access goes through `getConnections(type?)`, `getConnection(id)`, `getJiraConnectionConfig(id)`, `getFreshConnectionConfig(id)` (null for a missing connection or one of the other type), `saveConnection`, `deleteConnection` (result `removed`, `notFound` or `inUse` with the integrations) and `getIntegrationsUsingConnection(id)`. Reading a configuration that cannot be read throws `ConnectionUnreadableError`; `listConnections(type?)` (`GET /api/connections`) returns such a connection, oldest first in its place, as its row columns and the error instead of failing the list, and `replaceUnreadableConnection({ id, name?, config, confirmSiteChange? })` replaces its whole configuration in one transaction (result `updated`, `notFound`, `concurrentModification` when it can be read by then, or `siteChangeRequiresConfirmation` when it has links or non-rejected creation intents and `confirmSiteChange` is not `true`). `connectionSiteKey(type, config)` names the site a connection points at (Jira `baseUrl`, trimmed, lowercase, without trailing slashes; Freshworks domain and platform). `sameSiteConnectionIds(id)` returns the other connections of the same type and site (none for an unknown or `''` id), and `findSameSiteHolder(provider, connectionId, recordId, jiraIssueId?)` the live link or non-rejected creation intent of a record under one of them, in any integration, open intents first, then a resolved, non-rejected intent of the opposite direction that created the record through one of them (its rule's target connection) and was never linked, or `null` ([Project Pitfalls §18](project-pitfalls.md)). Encryption of `config` is described under [Encryption at Rest](#encryption-at-rest). The management API never returns the secret fields.
+
+---
+
+### 3.2 `integrations`
+
+Stores synchronization rules, routing parameters, field transformation maps, and feature toggles defining how tickets synchronize between Jira and Freshworks.
+
+Databases created before the removal of the cosmetic rule group label keep an unused `group_name` column (with a default, so inserts without it work); it is no longer read or written.
+
+| Column | Type | Constraints | Default | Description |
+| :--- | :--- | :--- | :--- | :--- |
+| `id` | `TEXT` | `PRIMARY KEY` | *None* | Unique rule identifier (UUID). |
+| `name` | `TEXT` | `NOT NULL` | *None* | Descriptive label for the integration rule. |
+| `enabled` | `INTEGER` | `NOT NULL` | `1` | Boolean flag (`1` = enabled, `0` = disabled). |
+| `jira_connection_id` | `TEXT` | `NULL` (added via `ensureColumn`) | `NULL` | Jira [connection](#31a-connections) the rule syncs with. `NULL` means unassigned: polling and sync skip the rule. |
+| `fresh_connection_id` | `TEXT` | `NULL` (added via `ensureColumn`) | `NULL` | Freshworks [connection](#31a-connections) the rule syncs with. `NULL` means unassigned. |
+| `jira_project_key` | `TEXT` | `NOT NULL` | *None* | Jira project key (e.g., `'IT'`, `'DEV'`). |
+| `jira_issue_type` | `TEXT` | `NOT NULL` | *None* | Jira issue type name (e.g., `'Task'`, `'Bug'`, `'Incident'`). |
+| `fresh_ticket_type` | `TEXT` | `NULL` | `NULL` | Target Freshworks ticket type (e.g., `'Incident'`, `'Service Request'`). |
+| `fresh_department_id` | `INTEGER`| `NULL` | `NULL` | Target Freshservice department ID. |
+| `fresh_group_id` | `INTEGER`| `NULL` | `NULL` | Target Freshworks assignment group ID. |
+| `direction` | `TEXT` | `NOT NULL` | *None* | Synchronization direction: `'BIDIRECTIONAL'`, `'JIRA_TO_FRESH'`, or `'FRESH_TO_JIRA'`. |
+| `conflict_resolution` | `TEXT` | `NULL` | `'LAST_WINS'` | Strategy for write conflicts: `'LAST_WINS'`, `'JIRA_WINS'`, or `'FRESH_WINS'`. |
+| `sync_comments` | `INTEGER` | `NOT NULL` | `1` | Boolean flag (`1`/`0`) controlling comment replication. |
+| `sync_attachments` | `INTEGER` | `NOT NULL` | `1` | Boolean flag (`1`/`0`) controlling file attachment syncing. |
+| `sync_only_public_attachments` | `INTEGER` | `NULL` | `0` | Boolean flag (`1`/`0`) to filter out private attachments. |
+| `sync_internal_notes` | `INTEGER` | `NOT NULL` | `1` | Boolean flag (`1`/`0`) syncing Jira internal comments with Freshworks private notes. |
+| `sync_inline_images` | `INTEGER` | `NOT NULL` | `1` | Boolean flag (`1`/`0`) converting and mirroring inline images in descriptions/notes. |
+| `pairing_comment_enabled` | `INTEGER` | `NULL` | `1` | Boolean flag (`1`/`0`) posting a reciprocal link comment when items are linked. |
+| `technical_signatures_enabled` | `INTEGER` | `NOT NULL` | `1` | Boolean flag (`1`/`0`) including technical signatures in newly synced comments and Freshworks attachment notes. |
+| `jira_unflagged_comment_visibility` | `TEXT` | `NOT NULL` | `'INTERNAL'` | `INTERNAL` or `PUBLIC`: visibility of Jira comments without an `sd.public.comment` property; added by migration. |
+| `trigger_filters` | `TEXT` | `NULL` | `'{"jiraFilters":[],"freshFilters":[]}'` | JSON serialized [`TriggerFiltersConfig`](../src/types/index.ts) evaluating criteria before triggering sync. |
+| `jira_custom_field_for_ticket_id` | `TEXT` | `NULL` | `NULL` | Jira custom field key storing the Freshworks Ticket ID (e.g. `'customfield_10185'`). |
+| `fresh_custom_field_for_issue_key`| `TEXT` | `NULL` | `NULL` | Freshworks custom field key storing the Jira Issue Key (e.g. `'thirdparty_ticket_id'`). |
+| `fresh_resolve_fields` | `TEXT` | `NULL` | `'[]'` | JSON array of [`FreshResolveField`](../src/types/index.ts): fields sent with status 4/5 on a Jira → Freshworks update. |
+| `fresh_bypass_mandatory_on_resolve` | `INTEGER` | `NOT NULL` | `0` | Boolean flag (`1`/`0`) sending `bypass_mandatory=true` on that update (Freshservice only). |
+| `status_mappings` | `TEXT` | `NULL` | `'[]'` | JSON array of [`StatusMappingItem`](../src/types/index.ts). |
+| `priority_mappings` | `TEXT` | `NULL` | `'[]'` | JSON array of [`PriorityMappingItem`](../src/types/index.ts). |
+| `user_sync` | `TEXT` | `NULL` | `'{"autoMapByEmail":true,"userMappings":[]}'` | JSON serialized [`UserSyncConfig`](../src/types/index.ts). |
+| `issue_linking` | `TEXT` | `NULL` | `'{"syncRemoteLinks":true}'` | JSON serialized [`IssueLinkingConfig`](../src/types/index.ts). |
+| `subtask_sync` | `TEXT` | `NULL` | `'{"enabled":false}'` | JSON serialized [`SubtaskSyncConfig`](../src/types/index.ts). |
+| `field_mappings` | `TEXT` | `NOT NULL` | *None* | JSON array of [`FieldMapping`](../src/types/index.ts). |
+| `filter_jira_jql` | `TEXT` | `NULL` | `NULL` | Additional JQL query expression to restrict sync scope. |
+| `filter_fresh_condition` | `TEXT` | `NULL` | `NULL` | Legacy column, no longer read or written. Use `trigger_filters` to qualify live events. |
+| `working_on_weekends` | `INTEGER` | `NOT NULL` | `1` | Allow Saturday/Sunday automatic processing (UTC). |
+| `working_hours_from` | `TEXT` | `NULL` | `NULL` | UTC `HH:mm` start of operating window. |
+| `working_hours_to` | `TEXT` | `NULL` | `NULL` | UTC `HH:mm` end of operating window. |
+| `resync_checks` | `INTEGER` | `NOT NULL` | `0` | Sweep active links every polling cycle, whatever the active interval in `linked_sweep` says. |
+| `polling_interval_seconds` | `INTEGER` | `NOT NULL` | `120` | Seconds between successful discovery passes. |
+| `linked_sweep` | `TEXT` | `NULL` | `NULL` | JSON `LinkedSweepConfig`; `NULL` and missing keys read as active enabled / 15 min, closed enabled / 1440 min. |
+| `created_at` | `DATETIME` | `NULL` | `CURRENT_TIMESTAMP` | Rule creation timestamp. |
+| `updated_at` | `DATETIME` | `NULL` | `CURRENT_TIMESTAMP` | Rule modification timestamp. |
+
+---
+
+### 3.3 `sync_links`
+
+Maintains the authoritative bidirectional 1:1 mapping between a Jira issue and a Freshworks ticket, including state checksums to prevent update loops and detect changes. Identity is scoped by connection: the same key or ticket number on a different connection is a different record. The `UNIQUE` constraints stay per connection; that a record has one counterpart across all connections to the same site is enforced in code by `findSameSiteHolder` (handlers, rule preview, manual link, creation-intent resolution).
+
+| Column | Type | Constraints | Default | Description |
+| :--- | :--- | :--- | :--- | :--- |
+| `id` | `TEXT` | `PRIMARY KEY` | *None* | Unique pairing record ID (UUID). |
+| `integration_id` | `TEXT` | `NOT NULL`, `FOREIGN KEY REFERENCES integrations(id) ON DELETE CASCADE` | *None* | Target integration rule applied to this link. |
+| `jira_connection_id` | `TEXT` | `NOT NULL` | `''` | Jira connection the issue lives in. Set from the link's integration on save; `''` marks a link from before connections existed (see [Schema Version 2](#2b-schema-version-2-connection-scoped-identity)). |
+| `fresh_connection_id` | `TEXT` | `NOT NULL` | `''` | Freshworks connection the ticket lives in; `''` for legacy links. |
+| `jira_issue_id` | `TEXT` | `NOT NULL` | *None* | Jira internal numerical ID (e.g., `'10023'`). Stable when an issue is moved; a link is found by it and re-keyed when the key changed. |
+| `jira_issue_key` | `TEXT` | `NOT NULL`, `UNIQUE (jira_connection_id, jira_issue_key)` | *None* | Jira human-readable issue key (e.g., `'PROJ-101'`). |
+| `fresh_ticket_id` | `INTEGER`| `NOT NULL`, `UNIQUE (fresh_connection_id, fresh_ticket_id)` | *None* | Freshworks ticket number (e.g., `4501`). |
+| `jira_checksum` | `TEXT` | `NULL` | `NULL` | SHA-256 hash of last synced Jira issue payload for echo suppression. |
+| `fresh_checksum` | `TEXT` | `NULL` | `NULL` | SHA-256 hash of last synced Freshworks ticket payload for echo suppression. |
+| `last_synced_at` | `DATETIME` | `NULL` | `CURRENT_TIMESTAMP` | Timestamp when fields were last synchronized. |
+| `metadata` | `TEXT` | `NULL` | `NULL` | JSON `SyncLinkMetadata`: `jiraSnapshot`, `freshSnapshot`, mapping signatures and pending-recovery flags (including `pendingMarkerCleanup`, the target whose description still carries a creation marker); snapshots drive field diffs and stale-event checks. |
+
+---
+
+### 3.4 `synced_tasks`
+
+Maps child items between systems (Jira Sub-tasks ↔ Freshservice Child Tasks).
+
+| Column | Type | Constraints | Default | Description |
+| :--- | :--- | :--- | :--- | :--- |
+| `id` | `TEXT` | `PRIMARY KEY` | *None* | Synced task record ID (UUID). |
+| `sync_link_id` | `TEXT` | `NOT NULL`, `FOREIGN KEY REFERENCES sync_links(id) ON DELETE CASCADE` | *None* | Reference to the parent ticket sync link. |
+| `jira_connection_id` | `TEXT` | `NOT NULL` | `''` | Jira connection of the sub-task, taken from the link's integration; `''` for legacy rows. |
+| `jira_subtask_key` | `TEXT` | `NOT NULL`, `UNIQUE (jira_connection_id, jira_subtask_key)` | *None* | Jira subtask key (e.g., `'PROJ-102'`), unique within its connection. |
+| `fresh_task_id` | `INTEGER`| `NOT NULL` | *None* | Freshservice child task ID. |
+| `fresh_ticket_id` | `INTEGER`| `NOT NULL` | *None* | Freshservice parent ticket ID. |
+| `status` | `TEXT` | `NULL` | `NULL` | Cached Freshworks task status string. |
+| `metadata` | `TEXT` | `NULL` | `NULL` | JSON origin and per-side title/status snapshots; legacy rows establish baselines before writing. |
+| `last_synced_at` | `DATETIME` | `NULL` | `CURRENT_TIMESTAMP` | Timestamp of the last subtask synchronization. |
+
+---
+
+### 3.5 `synced_comments`
+
+Tracks synced comments and conversation notes to prevent infinite duplicate loops and avoid reposting comments.
+
+| Column | Type | Constraints | Default | Description |
+| :--- | :--- | :--- | :--- | :--- |
+| `id` | `INTEGER` | `PRIMARY KEY AUTOINCREMENT` | *Auto* | Surrogate sequence ID. |
+| `sync_link_id` | `TEXT` | `NOT NULL`, `FOREIGN KEY REFERENCES sync_links(id) ON DELETE CASCADE` | *None* | Reference to the parent sync link. |
+| `jira_comment_id` | `TEXT` | `NULL` | `NULL` | Jira comment identifier. |
+| `fresh_note_id` | `INTEGER`| `NULL` | `NULL` | Freshworks conversation note identifier. |
+| `target_private` | `INTEGER` | `NULL` | `NULL` | Visibility the target copy was created with (`1` private/internal, `0` public); `NULL` for rows created before this column existed. Edits from an internal/private source are propagated only when this is `1`. Added by migration. |
+| `content_hash` | `TEXT` | `NOT NULL` | *None* | md5 of the source comment's plain text (`jiraCommentHash` / `freshNoteHash`). A row with only one id set is a comment or note seen but not copied: a manual link seeds one for every existing comment and conversation, and such a row is never copied or edited. Compared on every pass to detect source edits (formatting-only edits are not detected) and updated after an edit is propagated. |
+| `created_at` | `DATETIME` | `NULL` | `CURRENT_TIMESTAMP` | Timestamp of comment sync. |
+
+---
+
+### 3.6 `synced_attachments`
+
+Maintains a registry of replicated file attachments between paired tickets to prevent repeated downloads and duplicate uploads.
+
+| Column | Type | Constraints | Default | Description |
+| :--- | :--- | :--- | :--- | :--- |
+| `id` | `INTEGER` | `PRIMARY KEY AUTOINCREMENT` | *Auto* | Surrogate sequence ID. |
+| `sync_link_id` | `TEXT` | `NOT NULL`, `FOREIGN KEY REFERENCES sync_links(id) ON DELETE CASCADE` | *None* | Reference to the parent sync link. |
+| `jira_attachment_id` | `TEXT` | `NULL` | `NULL` | Jira attachment identifier. |
+| `fresh_attachment_id`| `INTEGER`| `NULL` | `NULL` | Freshworks attachment identifier. |
+| `file_name` | `TEXT` | `NOT NULL` | *None* | Base file name (including extension). |
+| `file_size` | `INTEGER` | `NOT NULL` | *None* | File size in bytes. |
+| `file_hash` | `TEXT` | `NULL` | `NULL` | `NULL` also for the one-sided rows a manual link seeds for existing attachments (one provider id set). Lookup key for inline images: `inline:id:<data-id>` or `inline:sha:<SHA-256 of content>` (see [Sync Engine](sync-engine.md#11-inline-image-processing)); `NULL` for ordinary attachments. |
+| `created_at` | `DATETIME` | `NULL` | `CURRENT_TIMESTAMP` | Timestamp when attachment was recorded. |
+
+---
+
+### 3.7 `sync_logs`
+
+Comprehensive append-only audit log capturing all polling activity, polling cycles, field updates, errors, and skipped operations.
+
+| Column | Type | Constraints | Default | Description |
+| :--- | :--- | :--- | :--- | :--- |
+| `id` | `TEXT` | `PRIMARY KEY` | *None* | Log entry UUID. |
+| `integration_id` | `TEXT` | `NULL` | `NULL` | Associated integration ID if known. |
+| `jira_key` | `TEXT` | `NULL` | `NULL` | Jira issue key involved in the operation. |
+| `fresh_id` | `INTEGER`| `NULL` | `NULL` | Freshworks ticket ID involved in the operation. |
+| `trigger_source` | `TEXT` | `NOT NULL` | *None* | Origin of trigger: `'POLLING'`, `'MANUAL'`, `'MIGRATION'`, `'RESYNC_CHECKS'`. |
+| `action` | `TEXT` | `NOT NULL` | *None* | Action type: `'CREATE_ISSUE'`, `'CREATE_TICKET'`, `'UPDATE_ISSUE'`, `'UPDATE_TICKET'`, `'SYNC_COMMENTS'`, `'SYNC_ATTACHMENTS'`, `'SYNC_SUBTASK'`, `'RECONCILE'`, `'LINK'` (manual link of an existing pair), `'UNLINK'` (unlink or retirement of a pair). `LINK`/`UNLINK` entries use `trigger_source` `'MANUAL'`; their payload holds the options or removal counts and `actor` (`session`, `bearer` or `insecure_local`; absent for a retirement). |
+| `status` | `TEXT` | `NOT NULL` | *None* | Execution status: `'SUCCESS'`, `'FAILED'`, `'SKIPPED'`, `'PENDING'`. |
+| `message` | `TEXT` | `NOT NULL` | *None* | Human-readable log narrative or outcome description. |
+| `payload` | `TEXT` | `NULL` | `NULL` | JSON dump of the payload or contextual data. |
+| `error` | `TEXT` | `NULL` | `NULL` | Failure reason if the execution failed: HTTP status with the provider's validation detail, credentials redacted, at most 1000 characters ([`classifySyncError`](../src/services/queue/errorClassifier.ts)). |
+| `created_at` | `DATETIME` | `NULL` | `CURRENT_TIMESTAMP` | Entry creation timestamp. |
+| `run_id` | `TEXT` | `NULL` | `NULL` | The run the entry belongs to. A run is the processing of one record: a queue job (its id), a manual sync or a migration item. An entry written outside a run uses its own `id`; rows that predate runs are backfilled the same way at startup. |
+| `attempt` | `INTEGER` | `NOT NULL` | `1` | Execution number within the run, starting at 1. A queue retry or a migration retry of the same record is the next attempt. |
+| `direction` | `TEXT` | `NULL` | `NULL` | `'JIRA_TO_FRESH'` or `'FRESH_TO_JIRA'` for entries written while an event handler runs. |
+
+The run comes from the execution context ([`src/db/logRun.ts`](../src/db/logRun.ts)): `SyncEngine.handleJiraEvent` / `handleFreshEvent` open it and `AppDatabase.addLog` reads it, so call sites do not pass it. `AppDatabase.getLogRuns()` lists runs by latest activity; a run's status is that of its latest attempt (`FAILED` if any entry failed, else `SUCCESS` if any succeeded, else `SKIPPED`).
+
+---
+
+### 3.8 `queue_jobs`
+
+Persistent, retryable job queue for automatic `POLL_SYNC` jobs, manual sync, and delayed retries. Historical migrations execute in the separate migration engine.
+
+| Column | Type | Constraints | Default | Description |
+| :--- | :--- | :--- | :--- | :--- |
+| `id` | `TEXT` | `PRIMARY KEY` | *None* | Queue job UUID. |
+| `type` | `TEXT` | `NOT NULL` | *None* | Job category: `'POLL_SYNC'`, `'MANUAL_SYNC'`, `'RESYNC_LINK'`. |
+| `payload` | `TEXT` | `NOT NULL` | *None* | JSON serialized arguments and event payload. A `RESYNC_LINK` payload (`ResyncLinkJobPayload`) may carry `direction`: the initial sync of a manual link, run that way only. |
+| `status` | `TEXT` | `NOT NULL` | `'PENDING'` | Lifecycle state: `'PENDING'`, `'PROCESSING'`, `'COMPLETED'`, `'FAILED'`. |
+| `attempts` | `INTEGER` | `NOT NULL` | `0` | Number of executed execution attempts. |
+| `max_attempts` | `INTEGER` | `NOT NULL` | `5` | Maximum attempts before marking permanently `FAILED`. Gateway outage, network and authentication errors use `max(max_attempts, 12)`. |
+| `retry_budget` | `INTEGER` | `NULL` | `NULL` | Effective retry limit persisted for crash recovery; null uses `max_attempts`. Manual retry clears it. |
+| `last_error` | `TEXT` | `NULL` | `NULL` | Description of the most recent error. |
+| `dedup_key` | `TEXT` | `NULL` | `NULL` | Polling entity identity for coalescing waiting jobs; indexed with status. |
+| `priority` | `INTEGER` | `NOT NULL` | `0` | Claim priority: `0` normal, `1` background (linked-record sweep). `claimNextJob()` orders by `priority ASC, scheduled_at ASC`; a discovered change raises a waiting background job to `0`. |
+| `scheduled_at` | `DATETIME` | `NULL` | `CURRENT_TIMESTAMP` | Scheduled execution time (used for exponential backoff delays capped at 300 s, and for rate-limit parking and schedule postponement). |
+| `created_at` | `DATETIME` | `NULL` | `CURRENT_TIMESTAMP` | Job creation timestamp. |
+| `updated_at` | `DATETIME` | `NULL` | `CURRENT_TIMESTAMP` | Last status transition timestamp. |
+
+---
+
+### 3.9 `migration_tasks`
+
+Tracks asynchronous bulk migration tasks importing historical tickets between Jira and Freshworks.
+
+| Column | Type | Constraints | Default | Description |
+| :--- | :--- | :--- | :--- | :--- |
+| `id` | `TEXT` | `PRIMARY KEY` | *None* | Migration task UUID. |
+| `integration_id` | `TEXT` | `NOT NULL`, `FOREIGN KEY REFERENCES integrations(id) ON DELETE CASCADE` | *None* | Target integration rule used for mapping. |
+| `direction` | `TEXT` | `NOT NULL` | *None* | Migration direction: `'JIRA_TO_FRESH'` or `'FRESH_TO_JIRA'`. |
+| `query` | `TEXT` | `NULL` | `NULL` | Filter query expression (JQL or Freshworks query). |
+| `total_items` | `INTEGER` | `NULL` | `0` | Total number of candidate items discovered. |
+| `processed_items`| `INTEGER` | `NULL` | `0` | Total number of items processed. |
+| `success_items` | `INTEGER` | `NULL` | `0` | Total number of successfully migrated items. |
+| `failed_items` | `INTEGER` | `NULL` | `0` | Total number of failed item migrations. |
+| `status` | `TEXT` | `NOT NULL` | `'QUEUED'` | Migration status: `'QUEUED'`, `'RUNNING'`, `'COMPLETED'`, `'FAILED'`, `'CANCELLED'`. |
+| `errors` | `TEXT` | `NULL` | `NULL` | JSON error array; creation/reading methods normalize missing values to `[]`. |
+| `diagnostics` | `TEXT` | `NULL` | `'[]'` | JSON array of `MigrationItemDiagnostic` ({ itemKey, status, reason, timestamp }), populated by `MigrationEngine` with exact sync/skip/failure reasons. |
+| `created_at` | `DATETIME` | `NULL` | `CURRENT_TIMESTAMP` | Migration initiation timestamp. |
+| `updated_at` | `DATETIME` | `NULL` | `CURRENT_TIMESTAMP` | Progress update timestamp. |
+
+---
+
+### 3.10 `polling_state`
+
+| Column | Type | Description |
+|---|---|---|
+| `integration_id` | TEXT | Foreign key to integrations with cascade delete; part of composite primary key |
+| `direction` | TEXT | `JIRA_TO_FRESH` or `FRESH_TO_JIRA`; part of composite primary key |
+| `cursor` | TEXT NOT NULL | UTC ISO lower-bound checkpoint; updated to scan start only after all work is queued |
+| `last_completed_at` | TEXT | Last successful discovery completion |
+| `last_reconciled_at` | TEXT | Last completed enqueue sweep of active linked pairs |
+| `last_closed_reconciled_at` | TEXT | Last completed enqueue sweep of closed linked pairs |
+| `next_run_at` | TEXT NOT NULL | Next eligible discovery time or error cooldown |
+| `last_error` | TEXT | Last discovery error; cleared on success |
+
+`getOrCreatePollingState()` seeds the lower bound before the first request. `enqueuePollingEntities()` transactionally coalesces waiting identities; processing identities may receive follow-up work. `completePollingCycle()` advances progress only after all pages/sweeps are queued. A failed scan retains its cursor. Checkpoints survive process restart. See [Scheduled Synchronization](polling.md).
+
+### 3.11 `creation_intents`
+
+Durable record of each remote create attempt, written before the POST so a restart can recover instead of creating a duplicate. It has no foreign keys and no explicit indexes beyond its primary key and the `UNIQUE` marker. Recovery semantics are described in [Startup Data Normalization & Recovery](#4-startup-data-normalization--recovery).
+
+| Column | Type | Constraints | Default | Description |
+| :--- | :--- | :--- | :--- | :--- |
+| `direction` | `TEXT` | `NOT NULL`, part of `PRIMARY KEY (direction, source_connection_id, source_id)` | *None* | `JIRA_TO_FRESH` or `FRESH_TO_JIRA`. |
+| `source_connection_id` | `TEXT` | `NOT NULL`, part of the primary key | `''` | Connection the source record lives in: the integration's Jira connection for `JIRA_TO_FRESH`, its Freshworks connection for `FRESH_TO_JIRA`. `''` for legacy intents. |
+| `source_id` | `TEXT` | `NOT NULL`, part of the primary key | *None* | Identity of the source record being created on the other side, unique within `source_connection_id`. |
+| `integration_id` | `TEXT` | `NOT NULL` | *None* | Integration that owns the attempt (not a foreign key; retained if the rule is deleted). |
+| `marker` | `TEXT` | `NOT NULL`, `UNIQUE` | *None* | Random marker embedded in the target description. |
+| `remote_result` | `TEXT` | `NULL` | `NULL` | JSON creation response or verified recovered target. |
+| `source_snapshot` | `TEXT` | `NULL` | `NULL` | JSON creation baseline snapshot recorded before calling create, used on recovery. |
+| `rejected` | `INTEGER` | `NOT NULL` (added via `ensureColumn`) | `0` | `1` after a definitive HTTP rejection, which permits a later retry. |
+| `created_at` | `DATETIME` | `NULL` | `CURRENT_TIMESTAMP` | Start of the intent. |
+
+---
+
+### 3.12 `side_effect_intents`
+
+Durable reservation table for non-idempotent comment, attachment, inline-image, and child-task creations on linked records. Like `creation_intents`, it has no foreign keys (integration deletion removes its rows explicitly). See [Durable linked-item delivery](#durable-linked-item-delivery-side_effect_intents).
+
+| Column | Type | Constraints | Default | Description |
+| :--- | :--- | :--- | :--- | :--- |
+| `intent_key` | `TEXT` | `PRIMARY KEY` | *None* | Deterministic composite key across `kind`, `integration_id`, `sync_link_id`, and `source_id`. |
+| `kind` | `TEXT` | `NOT NULL` | *None* | Side-effect kind (`COMMENT_*`, `ATTACHMENT_*`, `INLINE_*`, `TASK_*`). |
+| `integration_id` | `TEXT` | `NOT NULL` | *None* | Integration that owns the reservation. |
+| `sync_link_id` | `TEXT` | `NOT NULL` | *None* | Parent `sync_links.id`. |
+| `source_id` | `TEXT` | `NOT NULL` | *None* | Source comment, attachment, or task identifier. |
+| `marker` | `TEXT` | `NOT NULL` | *None* | Deterministic marker (or recovery filename) used to locate an unconfirmed write. |
+| `remote_result` | `TEXT` | `NULL` | `NULL` | Minimal JSON acceptance envelope once the provider confirmed creation. |
+| `source_snapshot` | `TEXT` | `NULL` (added via `ensureColumn`) | `NULL` | Optional JSON metadata snapshot (e.g. `fileHash` for attachments). |
+| `created_at` | `DATETIME` | `NULL` | `CURRENT_TIMESTAMP` | Reservation creation timestamp. |
+
+---
+
+### 3.13 `sessions`
+
+Server-side dashboard sessions created by `POST /api/login`. Only the SHA-256 hash of the session token is stored, and every row is bound to a digest of `MANAGEMENT_API_TOKEN` so rotating the token invalidates existing sessions on the next check or purge.
+
+| Column | Type | Constraints | Default | Description |
+| :--- | :--- | :--- | :--- | :--- |
+| `token_hash` | `TEXT` | `PRIMARY KEY` | *None* | SHA-256 hex hash of the random 256-bit `sync_hub_session` cookie value. |
+| `token_digest` | `TEXT` | `NOT NULL` | *None* | SHA-256 binding digest of the active `MANAGEMENT_API_TOKEN`. |
+| `created_at` | `INTEGER` | `NOT NULL` | *None* | Session creation timestamp (Unix epoch ms). |
+| `expires_at` | `INTEGER` | `NOT NULL` | *None* | Absolute session expiration timestamp (Unix epoch ms). |
+
+---
+
+### 3.14 `ignored_records`
+
+Records an operator unlinked with `suppressRediscovery: true` ([`POST /api/integrations/:id/links/:linkId/unlink`](api-reference.md#post-apiintegrationsidlinkslinkidunlink)); the rule does not create a counterpart for them. Created with `CREATE TABLE IF NOT EXISTS` (no schema version bump). Read by `isRecordIgnored()` in the no-link create branch of both handlers and by the Freshworks poller; see [Sync Engine §17](sync-engine.md#17-manual-link-unlink--ignored-records).
+
+| Column | Type | Constraints | Default | Description |
+| :--- | :--- | :--- | :--- | :--- |
+| `id` | `TEXT` | `PRIMARY KEY` | *None* | Row UUID; `DELETE /api/integrations/:id/ignored-records/:recordId` takes it. |
+| `integration_id` | `TEXT` | `NOT NULL`, `FOREIGN KEY REFERENCES integrations(id) ON DELETE CASCADE` | *None* | Rule the record is ignored for. The lookup matches the rule only; `saveIntegration()` deletes a provider's rows when the rule's connection for that provider changes. |
+| `provider` | `TEXT` | `NOT NULL`, `CHECK (provider IN ('JIRA', 'FRESH'))` | *None* | Side of the record. |
+| `connection_id` | `TEXT` | `NOT NULL` | *None* | Connection the record lived in when it was unlinked (informational). |
+| `record_id` | `TEXT` | `NOT NULL`, `UNIQUE (integration_id, provider, record_id)` | *None* | Jira issue key or Freshworks ticket id as text. Unlinking again refreshes the row. |
+| `jira_issue_id` | `TEXT` | `NULL` | `NULL` | Jira issue id of a `JIRA` row; a moved issue (new key) still matches. |
+| `counterpart` | `TEXT` | `NULL` | `NULL` | The record it was paired with (ticket id or Jira key). |
+| `reason` | `TEXT` | `NULL` | `NULL` | Why it is ignored (`unlinked by an operator`). |
+| `created_at` | `DATETIME` | `NULL` | `CURRENT_TIMESTAMP` | When the row was added or last refreshed. |
+
+A manual link of either record deletes its rows; `deleteIntegration` deletes all rows of the rule.
+
+---
+
+## 4. Indexes
+
+The following database indexes are explicitly defined in [`AppDatabase.initSchema()`](../src/db/database.ts) to guarantee optimal query performance. `sync_links` `(jira_connection_id, jira_issue_key)` and `(fresh_connection_id, fresh_ticket_id)` are served by the automatic indexes of their `UNIQUE` constraints; the former explicit `idx_sync_links_jira_key` / `idx_sync_links_fresh_id` duplicates are dropped on startup.
+
+| Index Name | Table | Columns | Purpose |
+| :--- | :--- | :--- | :--- |
+| `idx_sync_links_integration` | `sync_links` | `(integration_id)` | Speeds up per-integration link lookups, the per-rule link counts, the rule filter of `GET /api/links` and cascade deletes. |
+| `idx_sync_links_jira_issue_id` | `sync_links` | `(jira_issue_id)` | Speeds up link lookup by stable Jira numerical issue ID (including moved-issue re-keying). |
+| `idx_effect_marker` | `side_effect_intents` | `(integration_id, sync_link_id, marker)` | Looks up active side-effect markers on a link to prevent duplicate uploads/notes. |
+| `idx_synced_tasks_link` | `synced_tasks` | `(sync_link_id)` | Speeds up subtask lookups per sync link and cascade deletes. |
+| `idx_synced_tasks_jira` | `synced_tasks` | `(jira_subtask_key)` | Subtask lookups by key (the `UNIQUE (jira_connection_id, jira_subtask_key)` constraint serves the connection-scoped lookup). |
+| `idx_synced_tasks_fresh` | `synced_tasks` | `(fresh_ticket_id, fresh_task_id)` | Composite index for finding subtask links given a Freshservice parent ticket and child task ID. |
+| `idx_comments_link` | `synced_comments` | `(sync_link_id)` | Speeds up comment lookups per sync link and cascade deletes. |
+| `idx_comments_jira` | `synced_comments` | `(jira_comment_id)` | Prevents duplicate comment creation by performing indexed lookups on incoming Jira comment IDs. |
+| `idx_comments_fresh` | `synced_comments` | `(fresh_note_id)` | Prevents duplicate note creation by performing indexed lookups on incoming Freshworks note IDs. |
+| `idx_attachments_link_hash` | `synced_attachments` | `(sync_link_id, file_hash)` | Speeds up attachment duplicate checks by content hash within a link. |
+| `idx_attachments_jira` | `synced_attachments` | `(jira_attachment_id)` | Accelerates attachment duplication checks using Jira attachment IDs. |
+| `idx_attachments_fresh` | `synced_attachments` | `(fresh_attachment_id)` | Accelerates attachment duplication checks using Freshworks attachment IDs. |
+| `idx_logs_created_at` | `sync_logs` | `(created_at DESC)` | Speeds up audit log pagination and chronological UI dashboards. |
+| `idx_logs_status_created` | `sync_logs` | `(status, created_at DESC)` | Serves status-filtered log counts and listings (e.g. failed-log statistics). |
+| `idx_logs_run` | `sync_logs` | `(run_id, attempt, status)` | Groups log entries into runs and grades each run without reading the rows. |
+| `idx_queue_dedup` | `queue_jobs` | `(dedup_key, status)` | Coalesces pending polling identities. |
+| `idx_queue_claim` | `queue_jobs` | `(status, priority, scheduled_at)` | Serves the `claimNextJob()` ordering (`priority ASC, scheduled_at ASC`). |
+| `idx_queue_status_updated` | `queue_jobs` | `(status, updated_at)` | Serves the retention purge of COMPLETED/FAILED jobs. |
+| `idx_queue_status_sched` | `queue_jobs` | `(status, scheduled_at)` | Crucial composite index used by [`claimNextJob()`](../src/db/database.ts) to retrieve pending jobs eligible for execution (`status = 'PENDING' AND scheduled_at <= ?`). |
+| `idx_migrations_created` | `migration_tasks` | `(created_at DESC)` | Optimizes listing and status monitoring for bulk migration tasks. |
+| `idx_sessions_expires_at` | `sessions` | `(expires_at)` | Speeds up periodic cleanup of expired dashboard sessions. |
+
+---
+
+## 5. TypeScript Interfaces
+
+The database layer interfaces directly with core TypeScript types defined in [`src/types/index.ts`](../src/types/index.ts).
+
+### 5.1 Core Types & Enums
+
+```typescript
+// Conflict resolution strategies
+export type ConflictResolution = 'LAST_WINS' | 'JIRA_WINS' | 'FRESH_WINS';
+
+// Synchronization direction
+export type SyncDirection = 'BIDIRECTIONAL' | 'JIRA_TO_FRESH' | 'FRESH_TO_JIRA';
+
+// Freshworks platform variants
+export type FreshPlatform = 'freshservice' | 'freshdesk';
+
+// Notification channels
+export type NotificationChannel = 'SLACK' | 'TEAMS' | 'DISCORD' | 'GENERIC_WEBHOOK';
+
+// Audit log status
+export type SyncLogStatus = 'SUCCESS' | 'FAILED' | 'SKIPPED' | 'PENDING';
+```
+
+### 5.2 Settings & Notifications
+
+Defined in [`src/types/index.ts`](../src/types/index.ts):
+
+```typescript
+export interface NotificationConfig {
+  enabled: boolean;
+  channel: NotificationChannel;
+  webhookUrl: string;
+  notifyOnFailure: boolean;
+  notifyOnPermanentFailOnly: boolean; // only notify when queue attempts exhausted
+}
+
+export interface AlertNotification extends NotificationConfig {
+  id: string;
+  name: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface JiraConfig {
+  baseUrl: string;
+  email: string;
+  apiToken: string;
+  serviceAccountId?: string; // accountId of the bot user to avoid echo loops
+}
+
+export interface FreshConfig {
+  platform: FreshPlatform;
+  domain: string; // e.g. "mycompany.freshservice.com"
+  apiKey: string;
+  serviceAgentId?: number; // ID of the bot agent in Freshworks to avoid echo loops
+}
+
+// A named Jira site / Freshworks account; `config` holds the credentials and is never returned by the API
+export interface JiraConnection {
+  id: string;
+  name: string;
+  type: 'jira';
+  config: JiraConfig;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface FreshConnection {
+  id: string;
+  name: string;
+  type: 'fresh';
+  config: FreshConfig;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export type Connection = JiraConnection | FreshConnection;
+```
+
+### 5.3 Integration Rules & Field Mappings
+
+Defined in [`src/types/index.ts`](../src/types/index.ts):
+
+```typescript
+export interface ValueMapping {
+  from: string;
+  to: string;
+}
+
+export interface StatusMappingItem {
+  jiraStatus: string;
+  freshStatus: number | string;
+  direction?: SyncDirection;
+  isCreationDefault?: boolean; // Set as default status only when creating
+}
+
+export interface PriorityMappingItem {
+  jiraPriority: string;
+  freshPriority: number | string;
+  direction?: SyncDirection;
+}
+
+export interface UserMappingItem {
+  jiraAccountId: string;
+  jiraEmail?: string;
+  jiraDisplayName?: string;
+  freshUserId: number;
+  freshEmail?: string;
+  freshName?: string;
+}
+
+export interface UserSyncConfig {
+  autoMapByEmail: boolean;
+  userMappings: UserMappingItem[];
+  fallbackJiraAccountId?: string;
+  fallbackFreshUserId?: number;
+}
+
+export interface IssueLinkingConfig {
+  syncRemoteLinks: boolean; // Create clickable remote link in Jira with Freshworks icon & URL
+  jiraCustomFieldForFreshLink?: string; // e.g. customfield_10050
+  freshCustomFieldForJiraLink?: string; // e.g. jira_issue_link
+}
+
+export interface SubtaskSyncConfig {
+  enabled: boolean;
+  jiraSubtaskTypeName?: string; // e.g. "Sub-task"
+  direction?: SyncDirection;
+}
+
+export interface FieldMapping {
+  id?: string;
+  jiraField: string;
+  freshField: string;
+  direction: SyncDirection;
+  valueMapping?: ValueMapping[]; // e.g. custom choices
+  defaultValueOnCreate?: string; // Applied ONLY on creation, not overwriting on updates!
+  syncOnCreate?: boolean; // default true
+  syncOnUpdate?: boolean; // default true
+  emptyFallback?: string;
+}
+
+export type TriggerFilterOperator =
+  'CONTAINS' | 'NOT_CONTAINS' | 'EQUALS' | 'NOT_EQUALS' | 'STARTS_WITH' | 'IN' | 'IS_EMPTY' | 'IS_NOT_EMPTY';
+
+export interface TriggerFilterCondition {
+  field: string;
+  operator: TriggerFilterOperator;
+  value: string;
+}
+
+/** A nested group: ALL = every child matches, ANY = at least one does. */
+export interface TriggerFilterGroup {
+  match: 'ALL' | 'ANY';
+  conditions: TriggerFilterNode[];
+}
+
+export type TriggerFilterNode = TriggerFilterCondition | TriggerFilterGroup;
+
+export interface TriggerFilterScope {
+  all?: TriggerFilterNode[];
+  newItems?: TriggerFilterNode[];
+  synced?: TriggerFilterNode[];
+}
+
+export type TriggerFiltersListOrScope = TriggerFilterNode[] | TriggerFilterScope;
+
+export interface TriggerFiltersConfig {
+  jiraFilters?: TriggerFiltersListOrScope;
+  freshFilters?: TriggerFiltersListOrScope;
+}
+
+export interface IntegrationRule {
+  id: string;
+  name: string;
+  enabled: boolean;
+  jiraProjectKey: string;
+  jiraIssueType: string;
+  freshTicketType?: string; // e.g. Incident, Service Request
+  freshDepartmentId?: number;
+  freshGroupId?: number;
+  jiraConnectionId?: string | null;
+  freshConnectionId?: string | null;
+  direction: SyncDirection;
+  conflictResolution: ConflictResolution;
+
+  // Granular mappings
+  statusMappings: StatusMappingItem[];
+  priorityMappings: PriorityMappingItem[];
+  userSync: UserSyncConfig;
+  fieldMappings: FieldMapping[];
+  issueLinking: IssueLinkingConfig;
+  subtaskSync: SubtaskSyncConfig;
+
+  // Options
+  syncComments: boolean;
+  syncAttachments: boolean;
+  syncOnlyPublicAttachments?: boolean;
+  syncInternalNotes: boolean; // Jira internal comment <-> Freshservice private note
+  syncInlineImages: boolean;
+  pairingCommentEnabled?: boolean;
+  technicalSignaturesEnabled?: boolean;
+  jiraUnflaggedCommentVisibility?: 'INTERNAL' | 'PUBLIC';
+
+  jiraCustomFieldForTicketId?: string; // e.g. customfield_10185
+  freshCustomFieldForIssueKey?: string; // e.g. thirdparty_ticket_id
+
+  // Jira -> Freshworks updates that move a ticket to Resolved (4) or Closed (5)
+  freshResolveFields?: FreshResolveField[]; // Sent with that status; never overwrites a value already in the ticket
+  freshBypassMandatoryOnResolve?: boolean; // Freshservice only: send bypass_mandatory=true (admin API key)
+
+  // Filtering
+  filterJiraJql?: string; // JQL query
+  triggerFilters?: TriggerFiltersConfig;
+
+  // Grouping & Scheduling
+  workingOnWeekends?: boolean; // if false, runs are postponed outside Monday-Friday
+  workingHoursFrom?: string; // UTC "HH:mm" (e.g. "08:00")
+  workingHoursTo?: string; // UTC "HH:mm" (e.g. "18:00")
+  resyncChecks?: boolean; // Sweep active linked pairs on every polling cycle, whatever linkedSweep.activeIntervalMinutes says
+  pollingIntervalSeconds?: number; // Automatic discovery interval; default 120 seconds
+  linkedSweep?: LinkedSweepConfig; // Linked-record sweep per group; default active every 15 minutes, closed daily
+
+  createdAt: string;
+  updatedAt: string;
+}
+```
+
+### 5.4 Operational Entities
+
+Defined in [`src/types/index.ts`](../src/types/index.ts):
+
+```typescript
+export interface EntityFieldSnapshot {
+  summary?: string;
+  description?: string;
+  status?: string | number;
+  priority?: string | number;
+  assignee?: string | number | null; // Freshworks reports an unassigned ticket as null
+  customFields?: Record<string, any>;
+  updatedAt?: string;
+}
+
+export interface SyncLink {
+  id: string;
+  integrationId: string;
+  jiraConnectionId?: string; // set when read from the database ('' for links from before connections existed)
+  freshConnectionId?: string;
+  jiraIssueId: string;
+  jiraIssueKey: string;
+  freshTicketId: number;
+  jiraChecksum?: string;
+  freshChecksum?: string;
+  lastSyncedAt: string;
+  metadata?: SyncLinkMetadata;
+}
+
+export interface SyncLinkMetadata {
+  jiraSnapshot?: EntityFieldSnapshot;
+  freshSnapshot?: EntityFieldSnapshot;
+  jiraMappingSignatures?: Record<string, string>; // Mapping configuration last applied per target field
+  freshMappingSignatures?: Record<string, string>;
+  pendingCreationRecovery?: 'JIRA_TO_FRESH' | 'FRESH_TO_JIRA'; // Remote creation with an unconfirmed outcome
+  creationRecoveryNeedsReview?: true; // Recovered Jira issue needs an operator to select a field sync source
+  pendingPostCreate?: boolean; // Initial Jira status transition has not run yet
+  pendingJiraDescription?: { expectedHash: string }; // Jira issue created without its inline images
+  omittedDescriptionImages?: string[]; // Freshworks description images written to Jira as "[Image omitted]", in order
+  transferredDescriptionImages?: Array<[string, string, string?]>; // [omittedImageKey, Jira filename, Jira attachment id] of the description images transferred to Jira (no id in entries recorded before JFSHD-105)
+  pendingMarkerCleanup?: { target: 'JIRA' | 'FRESH'; marker: string }; // creation marker still in the target description
+  pendingJiraFields?: string[]; // Jira target fields rejected by the last update
+}
+
+export interface SyncedTask {
+  id: string;
+  syncLinkId: string;
+  jiraSubtaskKey: string;
+  freshTaskId: number;
+  freshTicketId: number;
+  status: string;
+  lastSyncedAt: string;
+}
+
+export type SyncLogStatus = 'SUCCESS' | 'FAILED' | 'SKIPPED' | 'PENDING';
+
+export interface SyncLog {
+  id: string;
+  integrationId?: string;
+  jiraKey?: string;
+  freshId?: number;
+  triggerSource: 'POLLING' | 'MANUAL' | 'MIGRATION' | 'RESYNC_CHECKS';
+  action: 'CREATE_ISSUE' | 'CREATE_TICKET' | 'UPDATE_ISSUE' | 'UPDATE_TICKET' | 'SYNC_COMMENTS' | 'SYNC_ATTACHMENTS' | 'SYNC_SUBTASK' | 'RECONCILE' | 'LINK' | 'UNLINK';
+  status: SyncLogStatus;
+  message: string;
+  payload?: any;
+  error?: string;
+  createdAt: string;
+  runId: string;
+  attempt: number;
+  direction?: 'JIRA_TO_FRESH' | 'FRESH_TO_JIRA';
+}
+
+export interface QueueJob {
+  id: string;
+  type: 'POLL_SYNC' | 'MANUAL_SYNC' | 'RESYNC_LINK';
+  payload: any;
+  status: 'PENDING' | 'PROCESSING' | 'COMPLETED' | 'FAILED';
+  attempts: number;
+  maxAttempts: number;
+  lastError?: string;
+  scheduledAt?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface ResyncLinkJobPayload {
+  integrationId: string;
+  linkId: string;
+  jiraKey: string;
+  freshTicketId: number;
+  direction?: 'JIRA_TO_FRESH' | 'FRESH_TO_JIRA'; // manual link's initial sync; without it the policy chooses
+}
+
+export interface IgnoredRecord {
+  id: string;
+  integrationId: string;
+  provider: 'JIRA' | 'FRESH';
+  connectionId: string;
+  recordId: string; // Jira issue key or Freshworks ticket id (as text)
+  jiraIssueId?: string;
+  counterpart?: string; // the record it was paired with
+  reason?: string;
+  createdAt: string;
+}
+
+export interface MigrationItemDiagnostic {
+  itemKey: string;
+  status: 'SYNCED' | 'SKIPPED' | 'FAILED';
+  reason: string;
+  timestamp: string;
+}
+
+export interface MigrationTask {
+  id: string;
+  integrationId: string;
+  direction: 'JIRA_TO_FRESH' | 'FRESH_TO_JIRA';
+  query?: string;
+  totalItems: number;
+  processedItems: number;
+  successItems: number;
+  failedItems: number;
+  status: 'QUEUED' | 'RUNNING' | 'COMPLETED' | 'FAILED' | 'CANCELLED';
+  errors?: string[];
+  diagnostics?: MigrationItemDiagnostic[];
+  createdAt: string;
+  updatedAt: string;
+}
+```
+
+---
+
+## Retention
+
+`AppDatabase.purgeExpired()` runs about one minute after startup and then hourly from `src/server.ts`. It deletes COMPLETED `queue_jobs` older than `RETENTION_COMPLETED_JOBS_HOURS` (24), FAILED jobs older than `RETENTION_FAILED_JOBS_DAYS` (30) and `sync_logs` older than the log retention (the dashboard setting `retention_config` when saved, otherwise `RETENTION_LOGS_DAYS`, default 30), in batches of 5000 rows, then truncates the WAL. Alongside it, `AppDatabase.purgeExpiredSessions()` removes expired `sessions` rows and any rows bound to a previous `MANAGEMENT_API_TOKEN` (also run once at startup). PENDING and PROCESSING jobs are never purged. Age is compared directly on `updated_at` / `created_at` (every writer uses `CURRENT_TIMESTAMP`, the same text format as the cutoff) so the `idx_logs_created_at` and `idx_queue_status_updated` indexes are used. Resolved `creation_intents` (stored `remote_result`) whose source has a `sync_links` row are purged once older than the failed-job window; unresolved and rejected intents are never purged. Dashboard failed-job and log counters only reflect rows still retained.
+
+## 6. Schema Migrations & Evolution
+
+The system applies an **automatic self-migrating schema pattern** embedded directly in [`AppDatabase.initSchema()`](../src/db/database.ts). This eliminates the requirement for separate external migration scripts while preventing breaking changes during upgrades:
+
+### 1. Idempotent DDL
+Tables and indexes are initialized with `CREATE TABLE IF NOT EXISTS` and `CREATE INDEX IF NOT EXISTS`. Tables added later without a data change, such as `ignored_records`, are created this way on existing databases and do not change the schema version.
+
+### 2. Runtime Dynamic Column Patching (`ensureColumn`)
+When updating existing databases from older versions, new columns are dynamically injected without modifying existing table data using a wrapped `ALTER TABLE` routine:
+
+```typescript
+// Extracted from src/db/database.ts
+const ensureColumn = (table: string, column: string, typeDef: string) => {
+  try {
+    this.db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${typeDef};`);
+  } catch (error) {
+    if (!/duplicate column name/i.test(error instanceof Error ? error.message : String(error))) throw error;
+  }
+};
+
+// Safe non-destructive column additions
+ensureColumn('synced_tasks', 'metadata', 'TEXT');
+ensureColumn('queue_jobs', 'retry_budget', 'INTEGER');
+ensureColumn('synced_comments', 'target_private', 'INTEGER');
+ensureColumn('side_effect_intents', 'source_snapshot', 'TEXT');
+ensureColumn('creation_intents', 'source_snapshot', 'TEXT');
+ensureColumn('integrations', 'conflict_resolution', "TEXT DEFAULT 'LAST_WINS'");
+ensureColumn('integrations', 'sync_inline_images', 'INTEGER NOT NULL DEFAULT 1');
+ensureColumn('integrations', 'sync_only_public_attachments', 'INTEGER DEFAULT 0');
+ensureColumn('integrations', 'pairing_comment_enabled', 'INTEGER DEFAULT 1');
+ensureColumn('integrations', 'technical_signatures_enabled', 'INTEGER NOT NULL DEFAULT 1');
+ensureColumn('integrations', 'jira_unflagged_comment_visibility', "TEXT NOT NULL DEFAULT 'INTERNAL'");
+ensureColumn('integrations', 'fresh_resolve_fields', "TEXT DEFAULT '[]'");
+ensureColumn('integrations', 'fresh_bypass_mandatory_on_resolve', 'INTEGER NOT NULL DEFAULT 0');
+ensureColumn('integrations', 'trigger_filters', "TEXT DEFAULT '{\"jiraFilters\":[],\"freshFilters\":[]}'");
+ensureColumn('integrations', 'jira_custom_field_for_ticket_id', 'TEXT');
+ensureColumn('integrations', 'fresh_custom_field_for_issue_key', 'TEXT');
+ensureColumn('integrations', 'status_mappings', "TEXT DEFAULT '[]'");
+ensureColumn('integrations', 'priority_mappings', "TEXT DEFAULT '[]'");
+ensureColumn('integrations', 'user_sync', "TEXT DEFAULT '{\"autoMapByEmail\":true,\"userMappings\":[]}'");
+ensureColumn('integrations', 'issue_linking', "TEXT DEFAULT '{\"syncRemoteLinks\":true}'");
+ensureColumn('integrations', 'subtask_sync', "TEXT DEFAULT '{\"enabled\":false}'");
+ensureColumn('integrations', 'working_on_weekends', 'INTEGER NOT NULL DEFAULT 1');
+ensureColumn('integrations', 'working_hours_from', 'TEXT');
+ensureColumn('integrations', 'working_hours_to', 'TEXT');
+ensureColumn('integrations', 'resync_checks', 'INTEGER NOT NULL DEFAULT 0');
+ensureColumn('migration_tasks', 'diagnostics', "TEXT DEFAULT '[]'");
+ensureColumn('integrations', 'polling_interval_seconds', 'INTEGER NOT NULL DEFAULT 120');
+ensureColumn('integrations', 'linked_sweep', 'TEXT');
+ensureColumn('integrations', 'jira_connection_id', 'TEXT');
+ensureColumn('integrations', 'fresh_connection_id', 'TEXT');
+ensureColumn('queue_jobs', 'dedup_key', 'TEXT');
+ensureColumn('queue_jobs', 'priority', 'INTEGER NOT NULL DEFAULT 0');
+ensureColumn('creation_intents', 'rejected', 'INTEGER NOT NULL DEFAULT 0');
+ensureColumn('sync_logs', 'run_id', 'TEXT');
+ensureColumn('sync_logs', 'attempt', 'INTEGER NOT NULL DEFAULT 1');
+ensureColumn('sync_logs', 'direction', 'TEXT');
+```
+
+If the column already exists, SQLite throws an error (`duplicate column name`), which is caught and ignored; any other error is rethrown. If the column is missing, it is appended with its default value.
+
+### 2a. Schema Version, Transaction and Busy Timeout
+`PRAGMA user_version` stores the schema version (`SCHEMA_VERSION` in `src/db/database.ts`, bumped whenever the schema changes). On startup, a database whose version is newer than the build supports is refused with an error before anything is changed. Otherwise the version-gated steps run once (see 2b) and then all schema steps (table/index DDL, `ensureColumn` calls, index drops) run on every start inside a single transaction that sets `user_version` last, so a failing step leaves the database untouched. The connection also sets `busy_timeout = 5000` (ms) so brief lock contention waits instead of failing immediately.
+
+### 2b. Schema Version 2: connection-scoped identity
+`SCHEMA_VERSION` is `2`. Version 2 is the first version-gated step: `migrateToConnectionScopedIdentity()` runs only when `user_version < 2`, before the idempotent schema above. SQLite cannot alter a `UNIQUE` constraint or a primary key, so `sync_links`, `synced_tasks` and `creation_intents` are rebuilt following SQLite's documented procedure:
+
+1. `PRAGMA foreign_keys = OFF` is set **outside** the transaction (the pragma is a no-op inside one). With foreign keys on, dropping `sync_links` would cascade-delete `synced_comments`, `synced_tasks` and `synced_attachments`.
+2. In one transaction, for each table that exists and does not yet have its marker column: create `<table>_v2` with the new definition, copy the shared columns, `DROP TABLE` the old table and `ALTER TABLE ... RENAME` the new one. Its indexes are recreated by the normal schema step that follows.
+3. `PRAGMA foreign_key_check` runs inside the transaction; any violation throws, rolling everything back (the database stays at version 1).
+4. `PRAGMA foreign_keys = ON` is restored in a `finally` block, whether or not the rebuild succeeded.
+
+What changes:
+
+| Table | New column | New key |
+|---|---|---|
+| `sync_links` | `jira_connection_id`, `fresh_connection_id` (`TEXT NOT NULL DEFAULT ''`) | `UNIQUE (jira_connection_id, jira_issue_key)` and `UNIQUE (fresh_connection_id, fresh_ticket_id)` replace the column-level `UNIQUE`s |
+| `synced_tasks` | `jira_connection_id` (`TEXT NOT NULL DEFAULT ''`) | `UNIQUE (jira_connection_id, jira_subtask_key)` |
+| `creation_intents` | `source_connection_id` (`TEXT NOT NULL DEFAULT ''`) | `PRIMARY KEY (direction, source_connection_id, source_id)`; `marker` stays `UNIQUE` |
+
+`side_effect_intents` is unchanged: its `intent_key` already includes the sync link ID, which is unique. The new keys are per connection, so they do not stop the same record from being linked through two connections to the same site; the same-site check in code (`findSameSiteHolder`) treats such connections as one record identity (see [`connections`](#31a-connections)). The `connections` table and `integrations.jira_connection_id` / `fresh_connection_id` are added by the idempotent steps (`CREATE TABLE IF NOT EXISTS`, `ensureColumn`).
+
+**Legacy rows.** Existing rows keep the empty-string connection ID `''` (NULL is not used because NULLs never conflict under `UNIQUE`). When `saveIntegration` assigns a Jira and/or Freshworks connection to an integration, it stamps that integration's `''` links, their sub-tasks and its creation intents with the chosen connection IDs in one transaction. If the stamped identities would collide with rows already stored for that connection, `LegacyLinkConflictError` is raised and the API answers `409`. After links exist the API refuses to change an integration's connections (`409`). Existing integrations start with `NULL` connections and are skipped by polling and sync until connections are assigned.
+
+### 3. ORM Mapping & Resilience
+Data reading methods (such as [`mapIntegrationRow()`](../src/db/database.ts)) provide safe defaults when parsing JSON columns:
+- Missing or null JSON fields gracefully fall back to default arrays or empty objects (e.g. `r.status_mappings ? JSON.parse(r.status_mappings) : []`).
+- Boolean flags stored as SQLite integers (`0` or `1`) are cast via `Boolean(r.field)` or tri-state comparisons (`r.pairing_comment_enabled !== false ? 1 : 0`).
+
+
+### 4. Startup Data Normalization & Recovery
+
+After schema initialization, the constructor normalizes legacy conflict values (`JIRA_MASTER` → `JIRA_WINS`, `FRESH_MASTER` → `FRESH_WINS`), returns all interrupted `PROCESSING` queue jobs to `PENDING`, and marks interrupted `RUNNING` migrations `FAILED` with a restart explanation. Migration progress is retained, but pagination is not automatically resumed.
+
+`creation_intents` records a unique marker and source identity before each remote create. A stored `remote_result` allows a restart to reuse the returned target; a missing result means the POST may have succeeded. Definitive HTTP 400, 401, 403, 404, 422 and 429 responses mark the intent `rejected` and permit a later retry; timeouts, connection errors and server errors remain uncertain. Recovery accepts a uniquely matched marker, but an empty, incomplete, failed, or ambiguous lookup never authorizes another create. Operators can inspect and resolve uncertain intents through the management API. Markers are added to the target description only until the link is saved: the link records `pendingMarkerCleanup`, and the sync removes the marker from the target (a Freshworks description PUT or a Jira ADF PUT that keeps all formatting) at the end of the create and, if that failed, on the next run of either handler. Description normalization ignores markers, so this write does not change checksums, snapshots, conflict decisions or what is synced back, and outbound descriptions never carry a marker. Links created before this behavior keep their marker (no backfill).
+
+During the first upgrade, identifiable unlinked `POLL_SYNC` jobs that were processing or had already been attempted are quarantined with an intent before queue recovery. Those legacy markers were not included in the original POST; an operator must inspect the provider and add the marker to the intended target before resolving it. Unattributable manual jobs, previously completed or failed jobs, and interrupted migrations can have older orphaned remote records that this upgrade cannot identify automatically; inspect those records before restarting historical work.
+
+| `creation_intents` column | Purpose |
+|---|---|
+| `direction`, `source_connection_id`, `source_id` | Composite primary key identifying the source creation within its connection |
+| `integration_id` | Integration that owns the attempt; retained even if a rule is removed |
+| `marker` | Unique random identity embedded in the target description |
+| `remote_result` | Provider creation response or verified recovered target, as JSON |
+| `source_snapshot` | Field baseline captured before creating the Jira issue, as JSON |
+| `rejected` | Explicit HTTP rejection permits a retry; ambiguous failures leave this false |
+| `created_at` | UTC start of the intent, used to bound Freshworks recovery discovery |
+
+Persisting a verified result clears rejection state. Recovered pairs retain `metadata.pendingCreationRecovery` until source reconciliation, preventing the opposite polling direction from copying the older create payload back to its source. The reconciling run of the creating direction does not apply that side's trigger filters or `filterJiraJql`, so a record that left the filter scope meanwhile cannot keep the flag forever (except for a pair in review, which needs an explicit resume). Freshworks→Jira recovery uses the saved pre-create snapshot and adds the resolved Jira key for key mappings. A legacy pair without a reliable snapshot records `metadata.creationRecoveryNeedsReview` on its durable link. Automatic field writes pause in both directions until an operator selects the source through the [manual sync endpoint](api-reference.md#post-apisyncmanual).
+
+These recovery updates assume **one server process per database file**. The application also holds in-memory pair locks, which are not shared across processes. SIGINT/SIGTERM closes Fastify, drains the active queue job and in-flight migration operations, and then closes SQLite. Use the online backup procedure in [Deployment](deployment.md#zero-downtime-database-backups) for a consistent snapshot while the service runs.
+
+
+### Durable linked-item delivery (`side_effect_intents`)
+
+`side_effect_intents` reserves non-idempotent comment, attachment and child-task creations before
+POST. `intent_key` is the primary identity across kind, integration, link and source ID; the row
+also stores those fields, a deterministic `marker`, optional `source_snapshot` JSON, a minimal
+`remote_result` acceptance envelope, and `created_at`. Accepted results survive a subsequent
+local ledger failure and are cleared only after `synced_comments`, `synced_attachments` or
+`synced_tasks` is durable. Uncertain results without a positive remote marker match remain
+reserved for reconciliation; they are not silently repeated or automatically purged.
+
+### Manual link and unlink (`insertManualSyncLink`, `unlinkSyncLink`)
+
+Both run as one transaction each. `insertManualSyncLink()` checks the rule's connections and every other connection to the same site (`sameSiteConnectionIds`, passed as JSON arrays to `json_each`). It re-checks that neither record is linked on them (Jira also by `jira_issue_id`), that no job of the pair is `PROCESSING` and that no creation intent blocks it (an open intent of either record on them, or a resolved intent of another source whose `remote_result` names either record: `$.id` of a ticket for `JIRA_TO_FRESH`, `$.id`/`$.key` of an issue for `FRESH_TO_JIRA`; the same record on a same-site connection is not another source). It then inserts the link with a plain `INSERT` (connection ids from the rule), deletes resolved and rejected intents of both records on those connections and the `ignored_records` rows of both records, seeds one-sided `synced_comments` and `synced_attachments` rows, pairs children that already mirror each other as `synced_tasks` rows and writes a `LINK` log entry.
+
+`unlinkSyncLink()` refuses while a job of the pair is `PROCESSING`, deletes the pair's `PENDING` and `FAILED` jobs (payload `jiraKey`, `issue.key`, `freshTicketId`, `ticket.id` or `linkId`, within the integration), its `side_effect_intents` and the resolved `creation_intents` of both records (by source, and by `remote_result` naming either record in the target connection of the intent's rule), optionally adds two `ignored_records` rows, deletes the link (ledger rows cascade) and writes an `UNLINK` log entry. Unresolved creation intents are kept. `retireSyncLink()` calls it without suppression.

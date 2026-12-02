@@ -1,0 +1,31 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+/* Geist and Geist Mono (SIL OFL 1.1, vendored in public/vendor/geist) */
+@font-face {
+  font-family: 'Geist';
+  src: url('/vendor/geist/Geist-Variable.woff2') format('woff2');
+  font-weight: 100 900;
+  font-style: normal;
+  font-display: swap;
+}
+@font-face {
+  font-family: 'Geist Mono';
+  src: url('/vendor/geist/GeistMono-Variable.woff2') format('woff2');
+  font-weight: 100 900;
+  font-style: normal;
+  font-display: swap;
+}
+
+/* Lucide icon font glyphs (public/vendor/lucide) sit on the text baseline like inline SVG icons */
+[class^="icon-"], [class*=" icon-"] {
+  display: inline-block;
+  line-height: 1;
+  vertical-align: -0.125em;
+}
+
+/* Geist-style weights: 400/500/600 only; inline emphasis is medium, not bold */
+@layer base {
+  b, strong { font-weight: 500; }
+}

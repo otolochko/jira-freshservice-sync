@@ -1,0 +1,516 @@
+import crypto from 'node:crypto';
+import type { AppDatabase } from '../../db/database.js';
+import type { JiraClient } from '../jira/jiraClient.js';
+import type { FreshClient } from '../freshservice/freshClient.js';
+import { adfToHtml, adfToText, htmlToAdf, textToAdf } from '../jira/adfHelper.js';
+import type { IntegrationRule, SyncLog } from '../../types/index.js';
+import { InlineImageService } from './inlineImageService.js';
+import { deliverSideEffect, sideEffectKey, throwSideEffectFailures } from './sideEffectRecovery.js';
+import { completeEffect, effectIdentity, escapeHtml, itemFailure, requireMarkerlessTargetBot } from './sideEffectHelpers.js';
+import { inlineImageRegistry } from './attachmentSync.js';
+import { collectAdfMedia, comparableFilename, embedInlineMedia, resolveInlineMediaIds, resolveJiraMediaAttachments, unescapeHtml } from './inlineMediaEmbedding.js';
+
+/** Comment and note delivery: Jira comments to Freshworks notes, Freshworks conversations to Jira comments. */
+
+/** Age after which a Freshdesk same-note upload of unknown outcome that left no new file on the note is repeated. */
+const FRESH_NOTE_UPLOAD_RELEASE_MS = 5 * 60_000;
+/** Statuses with which Freshdesk definitively rejects a same-note upload; the image then stays a text placeholder. */
+const FRESH_NOTE_UPLOAD_REJECTIONS = [400, 413, 422];
+
+/** Content hash of a Jira comment as kept in `synced_comments`: MD5 of its plain text. */
+export function jiraCommentHash(comment: { body?: unknown }): string {
+  return crypto.createHash('md5').update(adfToText(comment.body)).digest('hex');
+}
+
+/** Plain text of a Freshworks conversation; without body_text it is derived from the HTML, with images omitted. */
+function freshNoteText(conv: { body?: string | null; body_text?: string | null }): string {
+  return conv.body_text || adfToText(htmlToAdf((conv.body || '').replace(/<img\b[^>]*>/gi, '[Image omitted]'))).trim();
+}
+
+/** Content hash of a Freshworks conversation as kept in `synced_comments`: MD5 of its plain text. */
+export function freshNoteHash(conv: { body?: string | null; body_text?: string | null }): string {
+  return crypto.createHash('md5').update(freshNoteText(conv)).digest('hex');
+}
+
+export async function syncJiraCommentsToFresh(
+  db: AppDatabase,
+  jiraKey: string,
+  freshTicketId: number,
+  syncLinkId: string,
+  jiraClient: JiraClient,
+  freshClient: FreshClient,
+  integration: IntegrationRule,
+  triggerSource: SyncLog['triggerSource'] = 'POLLING'
+): Promise<void> {
+  const comments = await jiraClient.getComments(jiraKey);
+  const jiraConfig = integration.jiraConnectionId ? db.getJiraConnectionConfig(integration.jiraConnectionId) : null;
+  const failures: unknown[] = [];
+  const attachmentMediaIds = new Map<string, Promise<string | undefined>>();
+  for (const comment of comments) {
+    try {
+      // Our own target copies (bot-authored or marker-bearing) must never count as a source edit, so the
+      // synced-row check follows the bot and pairing filters.
+      const syncedRow = db.getSyncedComment(syncLinkId, comment.id);
+      if (syncedRow) completeEffect(db, 'COMMENT_JIRA_TO_FRESH', integration.id, syncLinkId, comment.id);
+      if (jiraConfig?.serviceAccountId && comment.author?.accountId === jiraConfig.serviceAccountId) continue;
+
+      const commentText = adfToText(comment.body);
+
+      // Pairing and bridged-item markers survive polling even without bot IDs.
+      if (InlineImageService.isPairingComment(commentText)) {
+        continue;
+      }
+
+      const isInternal = isJiraCommentInternal(comment, integration);
+      if (isInternal ? !integration.syncInternalNotes : !integration.syncComments) continue;
+
+      const authorName = comment.author?.displayName || 'Jira User';
+      const marker = InlineImageService.createCommentMarker('JIRA', integration.id, syncLinkId, comment.id);
+      const noteBody = renderFreshNoteBody(comment, authorName, marker, integration);
+
+      const contentHash = jiraCommentHash(comment);
+      const media = collectAdfMedia(comment.body);
+      const inlineAllowed = integration.syncInlineImages !== false && (!isInternal || !integration.syncOnlyPublicAttachments);
+      const unchanged = syncedRow?.contentHash === contentHash;
+      if (syncedRow && unchanged && (!media.length || !inlineAllowed || syncedRow.inlineMediaComplete === true)) continue;
+      // Seen without a copy (a manual link's existing comment): never delivered, so neither edits nor visibility apply.
+      if (syncedRow && syncedRow.freshNoteId == null) continue;
+      if (syncedRow && isInternal && syncedRow.targetPrivate !== true) {
+        db.updateSyncedCommentHash(syncedRow.id, contentHash);
+        db.addLog({ id: crypto.randomUUID(), integrationId: integration.id, jiraKey, freshId: freshTicketId,
+          action: 'SYNC_COMMENTS', status: 'SKIPPED', triggerSource,
+          message: `Jira comment ${comment.id}: visibility tightened (or unknown for older rows); edit not propagated to a possibly public copy` });
+        continue;
+      }
+
+      let conversations: any[] = [];
+      const attachments: any[] = [];
+      const mediaAttachments = new Map<any, any>();
+      if (inlineAllowed && media.length) {
+        const issue = await jiraClient.getIssue(jiraKey);
+        // Resolve each native node independently: neither literal placeholders nor a shared filename
+        // are allowed to choose the source file for another media node.
+        for (const attrs of media) {
+          const resolved = await resolveJiraMediaAttachments(jiraClient, issue, [attrs], attachmentMediaIds);
+          const attachment = resolved.attachments[0];
+          if (!attachment) continue;
+          mediaAttachments.set(attrs, attachment);
+          if (!attachments.some(item => String(item.id) === String(attachment.id))) attachments.push(attachment);
+        }
+        conversations = await freshClient.getConversations(freshTicketId);
+      }
+      const destinations = new Map<string, any>();
+      const targetPrivate = syncedRow ? syncedRow.targetPrivate === true : isInternal;
+      const safe = (id: number): any | undefined => {
+        const owners = conversations.filter(note => note.attachments?.some((att: any) => Number(att.id) === id));
+        if (!owners.length || owners.some(note => targetPrivate ? typeof note.private !== 'boolean' : note.private !== false)) return undefined;
+        return owners.flatMap(note => note.attachments || []).find(att => Number(att.id) === id);
+      };
+      for (const att of attachments) {
+        for (const id of db.getSyncedFreshAttachmentCandidates(syncLinkId, String(att.id))) {
+          const candidate = safe(id);
+          if (candidate) { destinations.set(String(att.id), candidate); break; }
+        }
+      }
+      const missing = attachments.filter(att => !destinations.has(String(att.id)) &&
+        !(targetPrivate && db.isAttachmentSynced(syncLinkId, att.filename, att.size, undefined, String(att.id)) &&
+          !db.getSyncedFreshAttachmentCandidates(syncLinkId, String(att.id)).length));
+      const fileHashes = new Map<string, string>();
+      let files: Array<{ filename: string; buffer: Buffer }> = [];
+      const download = async (selected = missing) => {
+        files = await Promise.all(selected.map(async att => {
+          if (!att.content) throw new Error('Jira comment attachment has no download URL');
+          const buffer = await jiraClient.downloadAttachment(att.content);
+          fileHashes.set(String(att.id), `inline:sha:${crypto.createHash('sha256').update(buffer).digest('hex')}`);
+          return { filename: att.filename, buffer };
+        }));
+      };
+      const remember = (note: any, uploaded: any[]) => {
+        for (const att of uploaded) {
+          const named = (note?.attachments || []).filter((item: any) => comparableFilename(String(item.name ?? item.file_name ?? '')) === comparableFilename(att.filename));
+          const uniqueSourceName = uploaded.filter(item => comparableFilename(item.filename) === comparableFilename(att.filename)).length === 1;
+          const match = named.length === 1 && uniqueSourceName ? named[0] : uploaded.length === 1 && note?.attachments?.length === 1 ? note.attachments[0] : undefined;
+          if (!match || !Number.isSafeInteger(Number(match.id)) || Number(match.id) <= 0) {
+            if (!db.isAttachmentSynced(syncLinkId, att.filename, att.size, undefined, String(att.id))) {
+              db.recordSyncedAttachment(syncLinkId, String(att.id), null, att.filename, att.size, fileHashes.get(String(att.id)) ?? null);
+            }
+            continue;
+          }
+          destinations.set(String(att.id), match);
+          if (!db.getSyncedFreshAttachmentCandidates(syncLinkId, String(att.id)).includes(Number(match.id))) {
+            db.recordSyncedAttachment(syncLinkId, String(att.id), Number(match.id), att.filename, att.size, fileHashes.get(String(att.id)) ?? null);
+          }
+        }
+      };
+      const skipDeletedNote = (rowId: number | undefined, noteId: unknown) => {
+        if (rowId) db.updateSyncedCommentHash(rowId, contentHash);
+        db.addLog({ id: crypto.randomUUID(), integrationId: integration.id, jiraKey, freshId: freshTicketId,
+          action: 'SYNC_COMMENTS', status: 'SKIPPED', triggerSource,
+          message: `Freshworks note ${noteId} for Jira comment ${comment.id} no longer exists; edit not propagated` });
+      };
+      let note: any;
+      if (syncedRow) {
+        if (!conversations.length) conversations = await freshClient.getConversations(freshTicketId);
+        note = conversations.find(item => Number(item.id) === syncedRow.freshNoteId);
+        if (!note) continue; // Never recreate a deleted target comment.
+        if (attachments.length && note.private !== targetPrivate) {
+          remember(note, missing);
+          db.setSyncedCommentInlineMediaComplete(syncedRow.id, true);
+          completeEffect(db, 'COMMENT_JIRA_TO_FRESH', integration.id, syncLinkId, comment.id);
+          continue;
+        }
+        // Recovery must not overwrite a later destination edit. Legacy rows receive the same guard.
+        if (unchanged && !equivalentFreshNoteBodies(note.body, noteBody)) {
+          const alreadyEmbedded = renderFreshNoteBodyWithMedia(comment, authorName, marker, integration, mediaAttachments, destinations, freshClient);
+          if (equivalentFreshNoteBodies(note.body, alreadyEmbedded)) db.setSyncedCommentInlineMediaComplete(syncedRow.id, true);
+          continue;
+        }
+        // Own note uploads can recover a crash before attachment rows were committed. Only the
+        // recorded pending target note qualifies, never a legacy delivery or an edited source file.
+        if (unchanged && syncedRow.inlineMediaComplete === false) remember(note, missing);
+        const stillMissing = missing.filter(att => !destinations.has(String(att.id)));
+        let noteGone = false;
+        for (const att of stillMissing) {
+          const uploadMarker = InlineImageService.createCommentMarker('JIRA', integration.id, syncLinkId, `${comment.id}:inline:${att.id}`);
+          const inlineIdentity = effectIdentity('COMMENT_INLINE_JIRA_TO_FRESH', integration.id, syncLinkId, `${comment.id}:${att.id}`);
+          const pending = db.getSideEffectIntent(sideEffectKey(inlineIdentity));
+          // Freshdesk and Freshservice append the files of a multipart update to the note itself, so no
+          // marker-only note is posted. Only a pending intent left by the earlier marker-note delivery
+          // (its marker equals uploadMarker) is still recovered by its marker note below.
+          if (pending?.marker !== uploadMarker) {
+            // The note's attachment IDs are persisted before the upload: only a file that appeared afterwards
+            // and is not recorded for another item can be this upload.
+            const before: number[] = Array.isArray(pending?.sourceSnapshot?.before) ? pending.sourceSnapshot.before.map(Number)
+              : (note.attachments || []).map((item: any) => Number(item.id));
+            const added = (item: any): any[] => (item?.attachments || []).filter((file: any) => !before.includes(Number(file.id)) &&
+              !db.isFreshAttachmentRecordedForOther(syncLinkId, Number(file.id), String(att.id)));
+            // An applied upload binds the sole new file whatever its stored name (the name only disambiguates
+            // several); an upload of unknown outcome binds a new file only when its name matches the source.
+            const own = (item: any, applied: boolean): any[] => {
+              const named = added(item).filter((file: any) => comparableFilename(String(file.name ?? file.file_name ?? '')) === comparableFilename(att.filename));
+              return named.length || !applied ? named : added(item);
+            };
+            const current = async () => (await freshClient.getConversations(freshTicketId)).find(item => Number(item.id) === Number(note.id));
+            let reserved = pending;
+            let reread: any;
+            if (reserved && !reserved.remoteResult) {
+              // A failed listing propagates, so it never releases the reservation.
+              reread = await current();
+              // The request never reached the note: after the delay no new file exists (or the note is gone),
+              // so the upload is repeated. A new file under another name, or a note listed without its
+              // attachments, keeps the reservation (fail closed).
+              if (Date.now() - Date.parse(reserved.createdAt ?? '') >= FRESH_NOTE_UPLOAD_RELEASE_MS &&
+                  (!reread || Array.isArray(reread.attachments)) && !added(reread).length) {
+                db.deleteUnacceptedSideEffectIntent(sideEffectKey(inlineIdentity));
+                if (!reread) { noteGone = true; break; }
+                reserved = null;
+              }
+            }
+            let rejected: number | undefined;
+            const uploaded = await deliverSideEffect<any>({ db,
+              // No marker is posted, so the reservation names what an operator has to inspect.
+              identity: { ...inlineIdentity, marker: reserved?.marker ?? `attachment "${att.filename}" on Freshworks note ${note.id} of ticket ${freshTicketId}`,
+                sourceSnapshot: { noteId: Number(note.id), before } },
+              // One entry per candidate, so an ambiguous note fails closed inside deliverSideEffect.
+              find: async () => reserved ? own(reread, false).map(() => reread) : [],
+              prepare: async () => { requireMarkerlessTargetBot(db, integration, 'FRESH'); await download([att]); },
+              create: () => freshClient.updateNote(Number(note.id), noteBody, files).catch((error: any) => {
+                const status = error?.response?.status;
+                noteGone = status === 404;
+                if (FRESH_NOTE_UPLOAD_REJECTIONS.includes(status)) rejected = status;
+                throw error;
+              })
+            }).catch((error: unknown) => { if (!noteGone && !rejected) throw error; });
+            if (noteGone) break; // deliverSideEffect already released the reservation.
+            if (rejected) {
+              // Definitive rejection (size limit and the like): deliverSideEffect released the reservation and no
+              // ledger row is written, so the placeholder stays and the standalone attachment pass is not suppressed.
+              db.addLog({ id: crypto.randomUUID(), integrationId: integration.id, jiraKey, freshId: freshTicketId,
+                action: 'SYNC_COMMENTS', status: 'SKIPPED', triggerSource,
+                message: `Jira comment ${comment.id}: Freshworks rejected inline image "${att.filename}" (HTTP ${rejected}); text placeholder kept` });
+              continue;
+            }
+            const target = Array.isArray(uploaded?.attachments) && typeof uploaded.private === 'boolean' ? uploaded : await current();
+            if (!target || target.private !== targetPrivate) throw new Error('Cannot verify recovered comment image upload visibility');
+            // An unknown outcome gets here only through find(), whose candidate already matched by name.
+            const mine = own(target, true);
+            if (mine.length > 1) throw new Error(`Multiple attachments of Freshworks note ${note.id} match Jira attachment ${att.id}; operator reconciliation required`);
+            remember({ attachments: mine }, [att]);
+            note = { ...note, attachments: target.attachments };
+            completeEffect(db, 'COMMENT_INLINE_JIRA_TO_FRESH', integration.id, syncLinkId, `${comment.id}:${att.id}`);
+            continue;
+          }
+          const uploaded = await deliverSideEffect({ db,
+            identity: effectIdentity('COMMENT_INLINE_JIRA_TO_FRESH', integration.id, syncLinkId, `${comment.id}:${att.id}`, uploadMarker),
+            find: async () => (await freshClient.getConversations(freshTicketId)).filter(item =>
+              item.private === targetPrivate && String(item.body || item.body_text || '').includes(uploadMarker)),
+            prepare: async () => { requireMarkerlessTargetBot(db, integration, 'FRESH'); await download([att]); },
+            create: () => freshClient.addNote(freshTicketId, escapeHtml(uploadMarker), targetPrivate,
+              files)
+          });
+          const recovered = uploaded.attachments ? uploaded : (await freshClient.getConversations(freshTicketId)).find(item => Number(item.id) === Number(uploaded.id));
+          if (!recovered || recovered.private !== targetPrivate) throw new Error('Cannot verify recovered comment image upload visibility');
+          remember(recovered, [att]);
+          completeEffect(db, 'COMMENT_INLINE_JIRA_TO_FRESH', integration.id, syncLinkId, `${comment.id}:${att.id}`);
+        }
+        if (noteGone) { skipDeletedNote(syncedRow.id, Number(note.id)); continue; }
+      } else {
+        note = await deliverSideEffect({ db,
+          identity: effectIdentity('COMMENT_JIRA_TO_FRESH', integration.id, syncLinkId, comment.id, marker),
+          find: async () => (await freshClient.getConversations(freshTicketId)).filter(item =>
+            String(item.body || '').includes(marker) || String(item.body_text || '').includes(marker)),
+          prepare: async () => { requireMarkerlessTargetBot(db, integration, 'FRESH'); await download(); },
+          create: () => freshClient.addNote(freshTicketId, noteBody, isInternal, files)
+        });
+        if (!note?.attachments && attachments.length) note = (await freshClient.getConversations(freshTicketId)).find(item => Number(item.id) === Number(note.id)) ?? note;
+        if (attachments.length && !note?.id) throw new Error('Delivered Freshworks comment has no recoverable note identity');
+        // Store the target identity before the follow-up edit. NULL/false completion is replayable.
+        db.recordSyncedComment(syncLinkId, comment.id, note?.id ? Number(note.id) : null, contentHash, isInternal);
+        const pendingRow = db.getSyncedComment(syncLinkId, comment.id);
+        if (pendingRow && attachments.length) db.setSyncedCommentInlineMediaComplete(pendingRow.id, false);
+        remember(note, missing);
+      }
+      const row = db.getSyncedComment(syncLinkId, comment.id);
+      if (row && attachments.length) db.setSyncedCommentInlineMediaComplete(row.id, false);
+      // A recovered response with unknown visibility must not authorize sharing attachment URLs.
+      if (attachments.length && note.private !== targetPrivate) destinations.clear();
+      const editedBody = renderFreshNoteBodyWithMedia(comment, authorName, marker, integration, mediaAttachments, destinations, freshClient);
+      if (syncedRow || editedBody !== noteBody) {
+        try { await freshClient.updateNote(Number(note.id), editedBody); }
+        catch (error: any) {
+          if (error?.response?.status !== 404) throw error;
+          skipDeletedNote(row?.id, note.id);
+          continue;
+        }
+      }
+      if (row) {
+        db.updateSyncedCommentHash(row.id, contentHash);
+        if (attachments.length) db.setSyncedCommentInlineMediaComplete(row.id, true);
+      }
+      completeEffect(db, 'COMMENT_JIRA_TO_FRESH', integration.id, syncLinkId, comment.id);
+      db.addLog({ id: crypto.randomUUID(), integrationId: integration.id, jiraKey, freshId: freshTicketId,
+        action: 'SYNC_COMMENTS', status: 'SUCCESS', triggerSource,
+        message: `Synced Jira comment ${comment.id} to Freshworks #${freshTicketId} (${attachments.length} attachments)` });
+
+    } catch (error) { itemFailure(db, failures, error, 'SYNC_COMMENTS', syncLinkId, comment.id); }
+  }
+  throwSideEffectFailures(failures);
+}
+
+export async function syncFreshConversationsToJira(
+  db: AppDatabase,
+  inlineImageService: InlineImageService,
+  freshTicketId: number,
+  jiraKey: string,
+  syncLinkId: string,
+  jiraClient: JiraClient,
+  freshClient: FreshClient,
+  integration: IntegrationRule,
+  triggerSource: SyncLog['triggerSource'] = 'POLLING',
+  listConversations = () => freshClient.getConversations(freshTicketId)
+): Promise<void> {
+  const conversations = await listConversations();
+  const freshConfig = integration.freshConnectionId ? db.getFreshConnectionConfig(integration.freshConnectionId) : null;
+  const failures: unknown[] = [];
+  for (const conv of conversations) {
+    try {
+      // As in the other direction, the synced-row check follows the bot and pairing filters.
+      const syncedRow = db.getSyncedComment(syncLinkId, undefined, conv.id);
+      if (syncedRow) completeEffect(db, 'COMMENT_FRESH_TO_JIRA', integration.id, syncLinkId, conv.id);
+      if (freshConfig?.serviceAgentId && Number(conv.user_id) === Number(freshConfig.serviceAgentId)) continue;
+
+      const rawBody = conv.body || conv.body_text || '';
+      const bodyText = freshNoteText(conv);
+
+      // Skip pairing comments / anti-loop tokens
+      if (InlineImageService.isPairingComment(bodyText) || InlineImageService.isPairingComment(rawBody)) {
+        continue;
+      }
+
+      const isPrivate = conv.private !== false;
+      if (isPrivate ? !integration.syncInternalNotes : !integration.syncComments) continue;
+
+      const marker = InlineImageService.createCommentMarker('FRESH', integration.id, syncLinkId, conv.id);
+      const newHash = freshNoteHash(conv);
+
+      if (syncedRow) {
+        // Edits only: the hash basis is the plain text stored at creation. Deletes and visibility changes are not propagated.
+        if (newHash === syncedRow.contentHash) continue;
+        // Seen without a copy (a manual link's existing note, or a delivery whose Jira id was not returned): nothing to edit.
+        if (!syncedRow.jiraCommentId) { db.updateSyncedCommentHash(syncedRow.id, newHash); continue; }
+        // A copy created public (or of unknown visibility) must not receive text from a source that is now internal.
+        if (isPrivate && syncedRow.targetPrivate !== true) {
+          db.updateSyncedCommentHash(syncedRow.id, newHash);
+          db.addLog({ id: crypto.randomUUID(), integrationId: integration.id, jiraKey, freshId: freshTicketId,
+            action: 'SYNC_COMMENTS', status: 'SKIPPED', triggerSource,
+            message: `Freshworks note ${conv.id}: visibility tightened (or unknown for older rows); edit not propagated to a possibly public copy` });
+          continue;
+        }
+        const updated = await renderJiraCommentBody(db, inlineImageService, conv, bodyText, marker, jiraKey, syncLinkId, jiraClient, freshClient, integration);
+        try {
+          await jiraClient.updateComment(jiraKey, syncedRow.jiraCommentId, updated);
+        } catch (err: any) {
+          if (err?.response?.status !== 404) throw err;
+          db.updateSyncedCommentHash(syncedRow.id, newHash);
+          db.addLog({ id: crypto.randomUUID(), integrationId: integration.id, jiraKey, freshId: freshTicketId,
+            action: 'SYNC_COMMENTS', status: 'SKIPPED', triggerSource,
+            message: `Jira comment ${syncedRow.jiraCommentId} for Freshworks note ${conv.id} no longer exists; edit not propagated` });
+          continue;
+        }
+        db.updateSyncedCommentHash(syncedRow.id, newHash);
+        db.addLog({ id: crypto.randomUUID(), integrationId: integration.id, jiraKey, freshId: freshTicketId,
+          action: 'SYNC_COMMENTS', status: 'SUCCESS', triggerSource,
+          message: `Updated Jira comment ${syncedRow.jiraCommentId} after source edit of Freshworks note ${conv.id}` });
+        continue;
+      }
+
+      const formattedComment = await renderJiraCommentBody(db, inlineImageService, conv, bodyText, marker, jiraKey, syncLinkId, jiraClient, freshClient, integration);
+
+      const createdComment = await deliverSideEffect({ db,
+        identity: effectIdentity('COMMENT_FRESH_TO_JIRA', integration.id, syncLinkId, conv.id, marker),
+        find: async () => (await jiraClient.getComments(jiraKey)).filter(item => adfToText(item.body).includes(marker)),
+        prepare: async () => { requireMarkerlessTargetBot(db, integration, 'JIRA'); },
+        create: () => jiraClient.addComment(jiraKey, formattedComment, isPrivate)
+      });
+      db.recordSyncedComment(syncLinkId, createdComment?.id || null, conv.id, newHash, isPrivate);
+      db.addLog({ id: crypto.randomUUID(), integrationId: integration.id, jiraKey, freshId: freshTicketId,
+        action: 'SYNC_COMMENTS', status: 'SUCCESS', triggerSource,
+        message: `Synced Freshworks conversation ${conv.id} to Jira ${jiraKey}` });
+      completeEffect(db, 'COMMENT_FRESH_TO_JIRA', integration.id, syncLinkId, conv.id);
+    } catch (error) { itemFailure(db, failures, error, 'SYNC_COMMENTS', syncLinkId, conv.id); }
+  }
+  throwSideEffectFailures(failures);
+}
+
+/** Whether a Jira comment becomes a private Freshworks note. A restriction or explicit flag always wins; unflagged comments follow the rule. */
+export function isJiraCommentInternal(comment: any, integration: IntegrationRule): boolean {
+  if (comment.visibility) return true;
+  const flag = comment.properties?.find((p: any) => p.key === 'sd.public.comment');
+  if (!flag) return integration.jiraUnflaggedCommentVisibility !== 'PUBLIC';
+  // A flag without an explicit internal=false must never turn an internal comment into a public note.
+  return flag.value?.internal !== false;
+}
+
+
+/**
+ * Replaces `[Image: label]` placeholders of images attached to the note itself with `<img>` tags
+ * pointing at the attachment page URL. A label is a Jira filename (alt) or a media id resolved through
+ * `filenames`. Unmatched or ambiguous labels keep the placeholder. Returns null when nothing changed.
+ */
+export function embedFreshInlineImages(
+  body: string, attachments: any[] | undefined, filenames: Map<string, string>,
+  freshClient: Pick<FreshClient, 'getAttachmentPageUrl'>
+): string | null {
+  if (!Array.isArray(attachments) || !attachments.length) return null;
+  let changed = false;
+  const result = body.replace(/<em>\[Image: ([^<\]]*)\]<\/em>/g, (whole, escaped: string) => {
+    const label = unescapeHtml(escaped);
+    const filename = filenames.get(label) ?? label;
+    const matches = attachments.filter(att => comparableFilename(String(att?.name ?? att?.file_name ?? '')) === comparableFilename(filename));
+    const url = matches.length === 1 ? freshClient.getAttachmentPageUrl?.(Number(matches[0].id)) : null;
+    if (!url) return whole;
+    changed = true;
+    return `<img src="${escapeHtml(url)}" alt="${escapeHtml(filename)}">`;
+  });
+  return changed ? result : null;
+}
+
+/** Account for Freshworks' note serialization while preserving edits to content and attributes. */
+function equivalentFreshNoteBodies(actual: unknown, expected: string): boolean {
+  const normalize = (body: string): string => {
+    let result = body.trim();
+    // Only strip a balanced single outer div, never a pair of adjacent divs.
+    while (/^<div>/i.test(result) && /<\/div>$/i.test(result)) {
+      const tags = [...result.matchAll(/<\/?div\b[^>]*>/gi)];
+      let depth = 0;
+      let wraps = true;
+      for (let i = 0; i < tags.length; i++) {
+        depth += /^<\//.test(tags[i][0]) ? -1 : 1;
+        if (depth === 0 && i < tags.length - 1) { wraps = false; break; }
+      }
+      if (!wraps || depth !== 0) break;
+      result = result.replace(/^<div>/i, '').replace(/<\/div>$/i, '').trim();
+    }
+    return result
+      .replace(/<\/?(?:p|div)>/gi, tag => tag.startsWith('</') ? '</div>' : '<div>')
+      .replace(/<br\s*\/?>/gi, '<br>')
+      .replace(/<\/div>\r?\n(?=<(?:div|br)>)/g, '</div>');
+  };
+  return typeof actual === 'string' && normalize(actual) === normalize(expected);
+}
+
+/** Render only provider-native ADF media nodes; user-written placeholder text stays text. */
+function renderFreshNoteBodyWithMedia(
+  comment: any, authorName: string, marker: string, integration: IntegrationRule,
+  mediaAttachments: Map<any, any>, destinations: Map<string, any>, freshClient: FreshClient
+): string {
+  const replacements = new Map<string, string>();
+  const transform = (node: any): any => {
+    if (!node || typeof node !== 'object') return node;
+    if (node.type === 'media') {
+      const attachment = mediaAttachments.get(node.attrs);
+      const destination = attachment && destinations.get(String(attachment.id));
+      const url = destination && freshClient.getAttachmentPageUrl(Number(destination.id));
+      if (url) {
+        const token = crypto.randomUUID();
+        replacements.set(`<em>[Image: ${token}]</em>`, `<img src="${escapeHtml(url)}" alt="${escapeHtml(attachment.filename)}">`);
+        return { ...node, attrs: { ...node.attrs, alt: token } };
+      }
+    }
+    return { ...node, ...(Array.isArray(node.content) ? { content: node.content.map(transform) } : {}) };
+  };
+  let body = renderFreshNoteBody({ ...comment, body: transform(comment.body) }, authorName, marker, integration);
+  for (const [token, image] of replacements) body = body.replace(token, image);
+  return body;
+}
+
+/** Freshworks note HTML for a Jira comment; shared by creation and edit propagation. */
+function renderFreshNoteBody(comment: any, authorName: string, marker: string, integration: IntegrationRule): string {
+  return `<strong>[Jira | ${escapeHtml(authorName)}]:</strong><br/>${adfToHtml(comment.body)}${integration.technicalSignaturesEnabled === false ? '' : `<br/><br/>${marker}`}`;
+}
+
+/**
+ * ADF comment body for a Freshworks note; shared by creation and edit propagation.
+ * Private notes become internal Jira comments and carry their inline images like public ones:
+ * Jira Service Management shows issue attachments on the portal only when they belong to a public comment.
+ */
+async function renderJiraCommentBody(
+  db: AppDatabase, inlineImageService: InlineImageService, conv: any, bodyText: string, marker: string,
+  jiraKey: string, syncLinkId: string, jiraClient: JiraClient, freshClient: FreshClient, integration: IntegrationRule
+): Promise<any> {
+  const rawBody = conv.body || conv.body_text || '';
+  const hasHtml = Boolean(conv.body);
+  let processedHtml = (conv.body || '').replace(/<img\b[^>]*>/gi, '[Image omitted]');
+  const plainFallback = bodyText.replace(/<img\b[^>]*>/gi, '[Image omitted]');
+  let mediaIds = new Map<string, string>();
+  if (integration.syncInlineImages !== false && /<img\b/i.test(rawBody)) {
+    try {
+      const imgResult = await inlineImageService.processFreshHtmlImagesForJira(
+        rawBody, jiraKey, jiraClient, freshClient, inlineImageRegistry(db, syncLinkId, integration.id), conv.attachments, { omitRejected: true }
+      );
+      processedHtml = imgResult.transformedHtml;
+      // Resolved before the comment is created, so a transient failure here is retried without a side effect.
+      mediaIds = await resolveInlineMediaIds(imgResult.media, jiraClient);
+    } catch (imgErr: any) {
+      console.warn(`[SyncEngine] Error processing conversation inline images for ${jiraKey}:`, imgErr.message);
+      throw imgErr;
+    }
+  }
+  let authorName: string = conv.from_email || '';
+  if (!authorName && conv.user_id != null) {
+    // Private notes carry no from_email; the name is cosmetic, so a failed lookup must not fail delivery.
+    try { authorName = (await freshClient.getUserDisplayName(Number(conv.user_id))) || ''; }
+    catch (err: any) { console.warn(`[SyncEngine] Could not resolve Freshworks user ${conv.user_id}:`, err?.message); }
+  }
+  authorName ||= 'Freshworks User';
+  const bodyAdf = hasHtml ? embedInlineMedia(htmlToAdf(processedHtml), mediaIds) : textToAdf(plainFallback);
+  return {
+    type: 'doc',
+    version: 1,
+    content: [
+      { type: 'paragraph', content: [{ type: 'text', text: `[Freshworks | ${authorName}]:`, marks: [{ type: 'strong' }] }] },
+      ...(bodyAdf.content || []),
+      ...(integration.technicalSignaturesEnabled === false ? [] : [{ type: 'paragraph', content: [{ type: 'text', text: marker }] }])
+    ]
+  };
+}

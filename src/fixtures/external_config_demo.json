@@ -1,0 +1,3714 @@
+{
+  "types": [
+    {
+      "direction": "Both",
+      "propertiesConfiguration": {
+        "properties": [
+          {
+            "left": {
+              "internalFieldId": "",
+              "finalFieldId": null,
+              "options": {
+                "field": null,
+                "internalFieldId": "",
+                "selectable": false,
+                "readonly": false,
+                "tableName": null,
+                "additionalInfo": "",
+                "internalType": ""
+              },
+              "internalType": "",
+              "id": "customfield_10185",
+              "name": "Freshservice ticket ID",
+              "dataType": "String"
+            },
+            "right": {
+              "dataType": "String",
+              "id": "_predefined",
+              "name": "_predefined"
+            },
+            "direction": "Both",
+            "options": {
+              "left": {
+                "onCreate": false,
+                "onUpdate": false,
+                "postCreate": false,
+                "filterOptionsQuery": "",
+                "predefinedValue": "",
+                "predefinedValueLabel": ""
+              },
+              "right": {
+                "onCreate": false,
+                "onUpdate": false,
+                "postCreate": false,
+                "filterOptionsQuery": "",
+                "predefinedValue": "n/a",
+                "predefinedValueLabel": ""
+              }
+            },
+            "groups": [],
+            "defaults": {
+              "left": {
+                "label": "",
+                "mode": "Skip",
+                "value": ""
+              },
+              "right": {
+                "label": "",
+                "mode": "Skip",
+                "value": ""
+              }
+            },
+            "empty": {
+              "left": "",
+              "right": ""
+            },
+            "additional": {
+              "azureEmailIsJiraUsername": false
+            },
+            "isNewlyCreated": true
+          },
+          {
+            "left": {
+              "options": {
+                "field": null,
+                "tableName": null,
+                "additionalInfo": "",
+                "readonly": false,
+                "selectable": true,
+                "internalType": "Select",
+                "internalFieldId": ""
+              },
+              "finalFieldId": null,
+              "internalFieldId": "",
+              "internalType": "Select",
+              "id": "customfield_10191",
+              "name": "Category",
+              "dataType": "IdLabel"
+            },
+            "right": {
+              "options": {
+                "field": null,
+                "tableName": null,
+                "additionalInfo": "category",
+                "readonly": false,
+                "selectable": false,
+                "internalType": "Cascading",
+                "internalFieldId": ""
+              },
+              "finalFieldId": null,
+              "internalFieldId": "",
+              "internalType": "Cascading",
+              "id": "category",
+              "name": "Category",
+              "dataType": "IdLabel"
+            },
+            "direction": "ToLeft",
+            "options": {
+              "left": {
+                "onCreate": true,
+                "onUpdate": true,
+                "postCreate": false,
+                "filterOptionsQuery": "",
+                "predefinedValue": "",
+                "predefinedValueLabel": ""
+              },
+              "right": {
+                "onCreate": true,
+                "onUpdate": true,
+                "postCreate": false,
+                "filterOptionsQuery": "",
+                "predefinedValue": "",
+                "predefinedValueLabel": ""
+              }
+            },
+            "groups": [
+              {
+                "valueMappings": [
+                  {
+                    "left": {
+                      "name": "Application",
+                      "value": "10279",
+                      "additionalData": {
+                        "data": {}
+                      }
+                    },
+                    "right": {
+                      "name": "Application",
+                      "value": "Application (ID: 52000095855)",
+                      "additionalData": {
+                        "data": {}
+                      }
+                    },
+                    "isDefault": false
+                  }
+                ],
+                "leftValue": "10279",
+                "rightValue": "Application (ID: 52000095855)",
+                "multipleSide": "",
+                "properties": []
+              },
+              {
+                "valueMappings": [
+                  {
+                    "left": {
+                      "name": "Infrastructure",
+                      "value": "10280",
+                      "additionalData": {
+                        "data": {}
+                      }
+                    },
+                    "right": {
+                      "name": "Infrastructure",
+                      "value": "Infrastructure (ID: 52000095961)",
+                      "additionalData": {
+                        "data": {}
+                      }
+                    },
+                    "isDefault": false
+                  }
+                ],
+                "leftValue": "10280",
+                "rightValue": "Infrastructure (ID: 52000095961)",
+                "multipleSide": "",
+                "properties": []
+              },
+              {
+                "valueMappings": [
+                  {
+                    "left": {
+                      "name": "Security",
+                      "value": "10281",
+                      "additionalData": {
+                        "data": {}
+                      }
+                    },
+                    "right": {
+                      "name": "Security",
+                      "value": "Security (ID: 52000095915)",
+                      "additionalData": {
+                        "data": {}
+                      }
+                    },
+                    "isDefault": false
+                  }
+                ],
+                "leftValue": "10281",
+                "rightValue": "Security (ID: 52000095915)",
+                "multipleSide": "",
+                "properties": []
+              },
+              {
+                "valueMappings": [
+                  {
+                    "left": {
+                      "name": "Workplace",
+                      "value": "10282",
+                      "additionalData": {
+                        "data": {}
+                      }
+                    },
+                    "right": {
+                      "name": "Workplace",
+                      "value": "Workplace (ID: 52000095927)",
+                      "additionalData": {
+                        "data": {}
+                      }
+                    },
+                    "isDefault": false
+                  }
+                ],
+                "leftValue": "10282",
+                "rightValue": "Workplace (ID: 52000095927)",
+                "multipleSide": "",
+                "properties": []
+              }
+            ],
+            "defaults": {
+              "left": {
+                "label": "",
+                "mode": "Skip",
+                "value": ""
+              },
+              "right": {
+                "label": "",
+                "mode": "Skip",
+                "value": ""
+              }
+            },
+            "empty": {
+              "left": "",
+              "right": ""
+            },
+            "additional": {
+              "azureEmailIsJiraUsername": false
+            },
+            "isNewlyCreated": true
+          },
+          {
+            "direction": "Both",
+            "left": {
+              "dataType": "String",
+              "id": "title",
+              "name": "Title"
+            },
+            "options": {
+              "left": {
+                "filterOptionsQuery": "",
+                "onCreate": true,
+                "onUpdate": true,
+                "predefinedValue": "",
+                "postCreate": false
+              },
+              "right": {
+                "filterOptionsQuery": "",
+                "onCreate": true,
+                "onUpdate": true,
+                "predefinedValue": "",
+                "postCreate": false
+              }
+            },
+            "right": {
+              "dataType": "String",
+              "id": "title",
+              "name": "Title"
+            },
+            "groups": [],
+            "defaults": {
+              "left": {
+                "label": "",
+                "mode": "Skip",
+                "value": ""
+              },
+              "right": {
+                "label": "",
+                "mode": "Skip",
+                "value": ""
+              }
+            },
+            "empty": {
+              "left": "",
+              "right": ""
+            },
+            "additional": {
+              "azureEmailIsJiraUsername": false
+            }
+          },
+          {
+            "direction": "Both",
+            "left": {
+              "dataType": "String",
+              "id": "description",
+              "name": "Description"
+            },
+            "options": {
+              "left": {
+                "filterOptionsQuery": "",
+                "onCreate": true,
+                "onUpdate": true,
+                "predefinedValue": "",
+                "postCreate": false
+              },
+              "right": {
+                "filterOptionsQuery": "",
+                "onCreate": true,
+                "onUpdate": true,
+                "predefinedValue": "",
+                "postCreate": false
+              }
+            },
+            "right": {
+              "dataType": "String",
+              "id": "description",
+              "name": "Description"
+            },
+            "groups": [],
+            "defaults": {
+              "left": {
+                "label": "",
+                "mode": "Skip",
+                "value": ""
+              },
+              "right": {
+                "label": "",
+                "mode": "Skip",
+                "value": ""
+              }
+            },
+            "empty": {
+              "left": "",
+              "right": ""
+            },
+            "additional": {
+              "azureEmailIsJiraUsername": false
+            }
+          },
+          {
+            "left": {
+              "options": {
+                "field": null,
+                "selectable": true,
+                "tableName": null,
+                "additionalInfo": "",
+                "readonly": false,
+                "internalType": "Select",
+                "internalFieldId": ""
+              },
+              "internalFieldId": "",
+              "internalType": "Select",
+              "finalFieldId": null,
+              "id": "priority",
+              "name": "Priority",
+              "dataType": "IdLabel"
+            },
+            "right": {
+              "options": {
+                "field": null,
+                "selectable": false,
+                "tableName": null,
+                "additionalInfo": "",
+                "readonly": false,
+                "internalType": "",
+                "internalFieldId": ""
+              },
+              "internalFieldId": "",
+              "internalType": "",
+              "finalFieldId": null,
+              "id": "priority",
+              "name": "Priority",
+              "dataType": "IdLabel"
+            },
+            "direction": "Both",
+            "options": {
+              "left": {
+                "onCreate": true,
+                "onUpdate": true,
+                "postCreate": true,
+                "filterOptionsQuery": "",
+                "predefinedValue": ""
+              },
+              "right": {
+                "onCreate": true,
+                "onUpdate": true,
+                "postCreate": true,
+                "filterOptionsQuery": "",
+                "predefinedValue": ""
+              }
+            },
+            "groups": [
+              {
+                "valueMappings": [
+                  {
+                    "left": {
+                      "name": "Low",
+                      "value": "4",
+                      "additionalData": {
+                        "data": {}
+                      }
+                    },
+                    "right": {
+                      "name": "Low",
+                      "value": "1",
+                      "additionalData": {
+                        "data": {}
+                      }
+                    },
+                    "isDefault": false
+                  }
+                ],
+                "leftValue": "4",
+                "rightValue": "1",
+                "multipleSide": "",
+                "properties": []
+              },
+              {
+                "valueMappings": [
+                  {
+                    "left": {
+                      "name": "Medium",
+                      "value": "3",
+                      "additionalData": {
+                        "data": {}
+                      }
+                    },
+                    "right": {
+                      "name": "Medium",
+                      "value": "2",
+                      "additionalData": {
+                        "data": {}
+                      }
+                    },
+                    "isDefault": false
+                  }
+                ],
+                "leftValue": "3",
+                "rightValue": "2",
+                "multipleSide": "",
+                "properties": []
+              },
+              {
+                "valueMappings": [
+                  {
+                    "left": {
+                      "name": "High",
+                      "value": "2",
+                      "additionalData": {
+                        "data": {}
+                      }
+                    },
+                    "right": {
+                      "name": "High",
+                      "value": "3",
+                      "additionalData": {
+                        "data": {}
+                      }
+                    },
+                    "isDefault": false
+                  }
+                ],
+                "leftValue": "2",
+                "rightValue": "3",
+                "multipleSide": "",
+                "properties": []
+              },
+              {
+                "valueMappings": [
+                  {
+                    "left": {
+                      "name": "Highest",
+                      "value": "1",
+                      "additionalData": {
+                        "data": {}
+                      }
+                    },
+                    "right": {
+                      "name": "Urgent",
+                      "value": "4",
+                      "additionalData": {
+                        "data": {}
+                      }
+                    },
+                    "isDefault": false
+                  }
+                ],
+                "leftValue": "1",
+                "rightValue": "4",
+                "multipleSide": "",
+                "properties": []
+              }
+            ],
+            "defaults": {
+              "left": {
+                "label": "",
+                "mode": "Skip",
+                "value": ""
+              },
+              "right": {
+                "label": "",
+                "mode": "Skip",
+                "value": ""
+              }
+            },
+            "empty": {
+              "left": "",
+              "right": ""
+            },
+            "additional": {
+              "azureEmailIsJiraUsername": false
+            }
+          },
+          {
+            "left": {
+              "options": {
+                "field": null,
+                "tableName": null,
+                "selectable": true,
+                "additionalInfo": "",
+                "readonly": false,
+                "internalType": "",
+                "internalFieldId": "status"
+              },
+              "finalFieldId": null,
+              "internalFieldId": "status",
+              "internalType": "",
+              "id": "status",
+              "name": "Status",
+              "dataType": "IdLabel"
+            },
+            "right": {
+              "options": {
+                "field": null,
+                "tableName": null,
+                "selectable": false,
+                "additionalInfo": "",
+                "readonly": false,
+                "internalType": "",
+                "internalFieldId": ""
+              },
+              "finalFieldId": null,
+              "internalFieldId": "",
+              "internalType": "",
+              "id": "status",
+              "name": "Status",
+              "dataType": "IdLabel"
+            },
+            "direction": "Both",
+            "options": {
+              "left": {
+                "onCreate": true,
+                "onUpdate": false,
+                "postCreate": false,
+                "filterOptionsQuery": "",
+                "predefinedValue": ""
+              },
+              "right": {
+                "onCreate": true,
+                "onUpdate": false,
+                "postCreate": false,
+                "filterOptionsQuery": "",
+                "predefinedValue": ""
+              }
+            },
+            "groups": [],
+            "defaults": {
+              "left": {
+                "label": "",
+                "mode": "Skip",
+                "value": ""
+              },
+              "right": {
+                "label": "6",
+                "mode": "Predefined",
+                "value": "6"
+              }
+            },
+            "empty": {
+              "left": "",
+              "right": "2"
+            },
+            "additional": {
+              "azureEmailIsJiraUsername": false
+            }
+          },
+          {
+            "left": {
+              "options": {
+                "field": null,
+                "tableName": null,
+                "selectable": true,
+                "internalFieldId": "",
+                "internalType": "Select",
+                "additionalInfo": "",
+                "readonly": false
+              },
+              "finalFieldId": null,
+              "internalFieldId": "",
+              "internalType": "Select",
+              "id": "customfield_10180",
+              "name": "Group",
+              "dataType": "IdLabel"
+            },
+            "right": {
+              "options": {
+                "field": null,
+                "tableName": null,
+                "selectable": true,
+                "internalFieldId": "group_id",
+                "internalType": "",
+                "additionalInfo": "",
+                "readonly": false
+              },
+              "finalFieldId": null,
+              "internalFieldId": "group_id",
+              "internalType": "",
+              "id": "group",
+              "name": "Group",
+              "dataType": "IdLabel"
+            },
+            "direction": "Both",
+            "options": {
+              "left": {
+                "onCreate": true,
+                "onUpdate": true,
+                "postCreate": false,
+                "filterOptionsQuery": "",
+                "predefinedValue": ""
+              },
+              "right": {
+                "onCreate": true,
+                "onUpdate": true,
+                "postCreate": false,
+                "filterOptionsQuery": "",
+                "predefinedValue": ""
+              }
+            },
+            "groups": [
+              {
+                "valueMappings": [
+                  {
+                    "left": {
+                      "name": "Logistics Support",
+                      "value": "10257",
+                      "additionalData": null
+                    },
+                    "right": {
+                      "name": "Logistics Support",
+                      "value": "52000117366",
+                      "additionalData": null
+                    },
+                    "isDefault": false,
+                    "leftCondition": "",
+                    "rightCondition": ""
+                  }
+                ],
+                "leftValue": "10257",
+                "rightValue": "52000117366",
+                "multipleSide": "",
+                "properties": []
+              },
+              {
+                "valueMappings": [
+                  {
+                    "left": {
+                      "name": "ERP First Line Support",
+                      "value": "10261",
+                      "additionalData": {
+                        "data": {}
+                      }
+                    },
+                    "right": {
+                      "name": "ERP First Line Support",
+                      "value": "52000116768",
+                      "additionalData": {
+                        "data": {}
+                      }
+                    },
+                    "isDefault": false
+                  }
+                ],
+                "leftValue": "10261",
+                "rightValue": "52000116768",
+                "multipleSide": "",
+                "properties": []
+              },
+              {
+                "valueMappings": [
+                  {
+                    "left": {
+                      "name": "ERP Second Line Support",
+                      "value": "10262",
+                      "additionalData": {
+                        "data": {}
+                      }
+                    },
+                    "right": {
+                      "name": "ERP Second Line Support",
+                      "value": "52000116835",
+                      "additionalData": {
+                        "data": {}
+                      }
+                    },
+                    "isDefault": false
+                  }
+                ],
+                "leftValue": "10262",
+                "rightValue": "52000116835",
+                "multipleSide": "",
+                "properties": []
+              },
+              {
+                "valueMappings": [
+                  {
+                    "left": {
+                      "name": "Operations IT Support",
+                      "value": "10263",
+                      "additionalData": {
+                        "data": {}
+                      }
+                    },
+                    "right": {
+                      "name": "Operations IT Support",
+                      "value": "52000146234",
+                      "additionalData": {
+                        "data": {}
+                      }
+                    },
+                    "isDefault": false
+                  }
+                ],
+                "leftValue": "10263",
+                "rightValue": "52000146234",
+                "multipleSide": "",
+                "properties": []
+              },
+              {
+                "valueMappings": [
+                  {
+                    "left": {
+                      "name": "Analytics Support",
+                      "value": "10264",
+                      "additionalData": {
+                        "data": {}
+                      }
+                    },
+                    "right": {
+                      "name": "Analytics Support",
+                      "value": "52000116999",
+                      "additionalData": {
+                        "data": {}
+                      }
+                    },
+                    "isDefault": false
+                  }
+                ],
+                "leftValue": "10264",
+                "rightValue": "52000116999",
+                "multipleSide": "",
+                "properties": []
+              },
+              {
+                "valueMappings": [
+                  {
+                    "left": {
+                      "name": "Platform Change Team",
+                      "value": "10265",
+                      "additionalData": {
+                        "data": {}
+                      }
+                    },
+                    "right": {
+                      "name": "Platform Change Team",
+                      "value": "52000238930",
+                      "additionalData": {
+                        "data": {}
+                      }
+                    },
+                    "isDefault": false
+                  }
+                ],
+                "leftValue": "10265",
+                "rightValue": "52000238930",
+                "multipleSide": "",
+                "properties": []
+              },
+              {
+                "valueMappings": [
+                  {
+                    "left": {
+                      "name": "Platform First Line Support",
+                      "value": "10266",
+                      "additionalData": {
+                        "data": {}
+                      }
+                    },
+                    "right": {
+                      "name": "Platform First Line Support",
+                      "value": "52000149580",
+                      "additionalData": {
+                        "data": {}
+                      }
+                    },
+                    "isDefault": false
+                  }
+                ],
+                "leftValue": "10266",
+                "rightValue": "52000149580",
+                "multipleSide": "",
+                "properties": []
+              },
+              {
+                "valueMappings": [
+                  {
+                    "left": {
+                      "name": "Platform Second Line Support",
+                      "value": "10267",
+                      "additionalData": {
+                        "data": {}
+                      }
+                    },
+                    "right": {
+                      "name": "Platform Second Line Support",
+                      "value": "52000149581",
+                      "additionalData": {
+                        "data": {}
+                      }
+                    },
+                    "isDefault": false
+                  }
+                ],
+                "leftValue": "10267",
+                "rightValue": "52000149581",
+                "multipleSide": "",
+                "properties": []
+              },
+              {
+                "valueMappings": [
+                  {
+                    "left": {
+                      "name": "Infrastructure Second Line",
+                      "value": "10268",
+                      "additionalData": {
+                        "data": {}
+                      }
+                    },
+                    "right": {
+                      "name": "Infrastructure Second Line",
+                      "value": "52000073244",
+                      "additionalData": {
+                        "data": {}
+                      }
+                    },
+                    "isDefault": false
+                  }
+                ],
+                "leftValue": "10268",
+                "rightValue": "52000073244",
+                "multipleSide": "",
+                "properties": []
+              },
+              {
+                "valueMappings": [
+                  {
+                    "left": {
+                      "name": "IT Support",
+                      "value": "10269",
+                      "additionalData": {
+                        "data": {}
+                      }
+                    },
+                    "right": {
+                      "name": "IT Support",
+                      "value": "52000116697",
+                      "additionalData": {
+                        "data": {}
+                      }
+                    },
+                    "isDefault": false
+                  }
+                ],
+                "leftValue": "10269",
+                "rightValue": "52000116697",
+                "multipleSide": "",
+                "properties": []
+              },
+              {
+                "valueMappings": [
+                  {
+                    "left": {
+                      "name": "Local IT North",
+                      "value": "10270",
+                      "additionalData": {
+                        "data": {}
+                      }
+                    },
+                    "right": {
+                      "name": "Local IT North",
+                      "value": "52000141162",
+                      "additionalData": {
+                        "data": {}
+                      }
+                    },
+                    "isDefault": false
+                  }
+                ],
+                "leftValue": "10270",
+                "rightValue": "52000141162",
+                "multipleSide": "",
+                "properties": []
+              },
+              {
+                "valueMappings": [
+                  {
+                    "left": {
+                      "name": "Local IT South",
+                      "value": "10271",
+                      "additionalData": {
+                        "data": {}
+                      }
+                    },
+                    "right": {
+                      "name": "Local IT South",
+                      "value": "52000229799",
+                      "additionalData": {
+                        "data": {}
+                      }
+                    },
+                    "isDefault": false
+                  }
+                ],
+                "leftValue": "10271",
+                "rightValue": "52000229799",
+                "multipleSide": "",
+                "properties": []
+              },
+              {
+                "valueMappings": [
+                  {
+                    "left": {
+                      "name": "Marketing",
+                      "value": "10272",
+                      "additionalData": {
+                        "data": {}
+                      }
+                    },
+                    "right": {
+                      "name": "Marketing",
+                      "value": "52000142805",
+                      "additionalData": {
+                        "data": {}
+                      }
+                    },
+                    "isDefault": false
+                  }
+                ],
+                "leftValue": "10272",
+                "rightValue": "52000142805",
+                "multipleSide": "",
+                "properties": []
+              },
+              {
+                "valueMappings": [
+                  {
+                    "left": {
+                      "name": "Network Second Line",
+                      "value": "10273",
+                      "additionalData": {
+                        "data": {}
+                      }
+                    },
+                    "right": {
+                      "name": "Network Second Line",
+                      "value": "52000007943",
+                      "additionalData": {
+                        "data": {}
+                      }
+                    },
+                    "isDefault": false
+                  }
+                ],
+                "leftValue": "10273",
+                "rightValue": "52000007943",
+                "multipleSide": "",
+                "properties": []
+              },
+              {
+                "valueMappings": [
+                  {
+                    "left": {
+                      "name": "Engineering Support",
+                      "value": "10274",
+                      "additionalData": {
+                        "data": {}
+                      }
+                    },
+                    "right": {
+                      "name": "Engineering Support",
+                      "value": "52000117519",
+                      "additionalData": {
+                        "data": {}
+                      }
+                    },
+                    "isDefault": false
+                  }
+                ],
+                "leftValue": "10274",
+                "rightValue": "52000117519",
+                "multipleSide": "",
+                "properties": []
+              },
+              {
+                "valueMappings": [
+                  {
+                    "left": {
+                      "name": "People & Culture",
+                      "value": "10275",
+                      "additionalData": {
+                        "data": {}
+                      }
+                    },
+                    "right": {
+                      "name": "People & Culture",
+                      "value": "52000237995",
+                      "additionalData": {
+                        "data": {}
+                      }
+                    },
+                    "isDefault": false
+                  }
+                ],
+                "leftValue": "10275",
+                "rightValue": "52000237995",
+                "multipleSide": "",
+                "properties": []
+              },
+              {
+                "valueMappings": [
+                  {
+                    "left": {
+                      "name": "Quality",
+                      "value": "10276",
+                      "additionalData": {
+                        "data": {}
+                      }
+                    },
+                    "right": {
+                      "name": "Quality",
+                      "value": "52000117546",
+                      "additionalData": {
+                        "data": {}
+                      }
+                    },
+                    "isDefault": false
+                  }
+                ],
+                "leftValue": "10276",
+                "rightValue": "52000117546",
+                "multipleSide": "",
+                "properties": []
+              },
+              {
+                "valueMappings": [
+                  {
+                    "left": {
+                      "name": "Security Second Line",
+                      "value": "10277",
+                      "additionalData": {
+                        "data": {}
+                      }
+                    },
+                    "right": {
+                      "name": "Security Second Line",
+                      "value": "52000072223",
+                      "additionalData": {
+                        "data": {}
+                      }
+                    },
+                    "isDefault": false
+                  }
+                ],
+                "leftValue": "10277",
+                "rightValue": "52000072223",
+                "multipleSide": "",
+                "properties": []
+              },
+              {
+                "valueMappings": [
+                  {
+                    "left": {
+                      "name": "Workplace Second Line",
+                      "value": "10278",
+                      "additionalData": {
+                        "data": {}
+                      }
+                    },
+                    "right": {
+                      "name": "Workplace Second Line",
+                      "value": "52000116734",
+                      "additionalData": {
+                        "data": {}
+                      }
+                    },
+                    "isDefault": false
+                  }
+                ],
+                "leftValue": "10278",
+                "rightValue": "52000116734",
+                "multipleSide": "",
+                "properties": []
+              }
+            ],
+            "defaults": {
+              "left": {
+                "label": "",
+                "mode": "Skip",
+                "value": ""
+              },
+              "right": {
+                "label": "",
+                "mode": "Skip",
+                "value": ""
+              }
+            },
+            "empty": {
+              "left": "",
+              "right": ""
+            },
+            "additional": {
+              "azureEmailIsJiraUsername": false
+            }
+          },
+          {
+            "left": {
+              "options": {
+                "field": null,
+                "tableName": null,
+                "selectable": true,
+                "internalFieldId": "",
+                "internalType": "Select",
+                "additionalInfo": "",
+                "readonly": false
+              },
+              "finalFieldId": null,
+              "internalFieldId": "",
+              "internalType": "Select",
+              "id": "customfield_10179",
+              "name": "Third-Party Vendor",
+              "dataType": "IdLabel"
+            },
+            "right": {
+              "options": {
+                "field": null,
+                "tableName": null,
+                "selectable": false,
+                "internalFieldId": "",
+                "internalType": "CustomField",
+                "additionalInfo": "",
+                "readonly": false
+              },
+              "finalFieldId": null,
+              "internalFieldId": "",
+              "internalType": "CustomField",
+              "id": "thirdparty_vendor",
+              "name": "Third-Party Vendor",
+              "dataType": "IdLabel"
+            },
+            "direction": "Both",
+            "options": {
+              "left": {
+                "onCreate": true,
+                "onUpdate": true,
+                "postCreate": false,
+                "filterOptionsQuery": "",
+                "predefinedValue": ""
+              },
+              "right": {
+                "onCreate": true,
+                "onUpdate": true,
+                "postCreate": false,
+                "filterOptionsQuery": "",
+                "predefinedValue": ""
+              }
+            },
+            "groups": [
+              {
+                "valueMappings": [
+                  {
+                    "left": {
+                      "name": "Acme Vendor",
+                      "value": "10256",
+                      "additionalData": null
+                    },
+                    "right": {
+                      "name": "Acme Vendor",
+                      "value": "Acme Vendor",
+                      "additionalData": null
+                    },
+                    "isDefault": false,
+                    "leftCondition": "",
+                    "rightCondition": ""
+                  }
+                ],
+                "leftValue": "10256",
+                "rightValue": "Acme Vendor",
+                "multipleSide": "",
+                "properties": []
+              },
+              {
+                "valueMappings": [
+                  {
+                    "left": {
+                      "name": " Partner Vendor",
+                      "value": "10283",
+                      "additionalData": null
+                    },
+                    "right": {
+                      "name": "Partner Vendor",
+                      "value": "Partner Vendor",
+                      "additionalData": null
+                    },
+                    "isDefault": false,
+                    "leftCondition": "",
+                    "rightCondition": ""
+                  }
+                ],
+                "leftValue": "10283",
+                "rightValue": "Partner Vendor",
+                "multipleSide": "",
+                "properties": []
+              },
+              {
+                "valueMappings": [
+                  {
+                    "left": {
+                      "name": "Acme Vendor 2",
+                      "value": "10284",
+                      "additionalData": null
+                    },
+                    "right": {
+                      "name": "Acme Vendor 2",
+                      "value": "Acme Vendor 2",
+                      "additionalData": null
+                    },
+                    "isDefault": false,
+                    "leftCondition": "",
+                    "rightCondition": ""
+                  }
+                ],
+                "leftValue": "10284",
+                "rightValue": "Acme Vendor 2",
+                "multipleSide": "",
+                "properties": []
+              }
+            ],
+            "defaults": {
+              "left": {
+                "label": "",
+                "mode": "Skip",
+                "value": ""
+              },
+              "right": {
+                "label": "",
+                "mode": "Skip",
+                "value": ""
+              }
+            },
+            "empty": {
+              "left": "",
+              "right": ""
+            },
+            "additional": {
+              "azureEmailIsJiraUsername": false
+            }
+          },
+          {
+            "left": {
+              "options": {
+                "field": null,
+                "tableName": null,
+                "selectable": true,
+                "internalFieldId": "reporter",
+                "internalType": "User",
+                "additionalInfo": "",
+                "readonly": false
+              },
+              "finalFieldId": null,
+              "internalFieldId": "reporter",
+              "internalType": "User",
+              "id": "reporter",
+              "name": "Reporter",
+              "dataType": "IdLabel"
+            },
+            "right": {
+              "options": {
+                "field": null,
+                "tableName": null,
+                "selectable": false,
+                "internalFieldId": "requester_id",
+                "internalType": "",
+                "additionalInfo": "",
+                "readonly": false
+              },
+              "finalFieldId": null,
+              "internalFieldId": "requester_id",
+              "internalType": "",
+              "id": "requester",
+              "name": "Requester",
+              "dataType": "IdLabel"
+            },
+            "direction": "Both",
+            "options": {
+              "left": {
+                "onCreate": true,
+                "onUpdate": true,
+                "postCreate": false,
+                "filterOptionsQuery": "",
+                "predefinedValue": ""
+              },
+              "right": {
+                "onCreate": true,
+                "onUpdate": true,
+                "postCreate": false,
+                "filterOptionsQuery": "",
+                "predefinedValue": ""
+              }
+            },
+            "groups": [
+              {
+                "valueMappings": [
+                  {
+                    "left": {
+                      "name": "Alex Rivera",
+                      "value": "61dc00000000000000000001",
+                      "additionalData": null
+                    },
+                    "right": {
+                      "name": "Alex Rivera",
+                      "value": "10000000001",
+                      "additionalData": null
+                    },
+                    "isDefault": false,
+                    "leftCondition": "",
+                    "rightCondition": ""
+                  }
+                ],
+                "leftValue": "61dc00000000000000000001",
+                "rightValue": "10000000001",
+                "multipleSide": "",
+                "properties": []
+              },
+              {
+                "valueMappings": [
+                  {
+                    "left": {
+                      "name": "Sam Jordan",
+                      "value": "61dc00000000000000000002",
+                      "additionalData": null
+                    },
+                    "right": {
+                      "name": "Sam Jordan",
+                      "value": "10000000002",
+                      "additionalData": null
+                    },
+                    "isDefault": false,
+                    "leftCondition": "",
+                    "rightCondition": ""
+                  }
+                ],
+                "leftValue": "61dc00000000000000000002",
+                "rightValue": "10000000002",
+                "multipleSide": "",
+                "properties": []
+              },
+              {
+                "valueMappings": [
+                  {
+                    "left": {
+                      "name": "Morgan Taylor",
+                      "value": "712020:00000000-0000-4000-8000-000000000003",
+                      "additionalData": null
+                    },
+                    "right": {
+                      "name": "Morgan Taylor Ext",
+                      "value": "10000000003",
+                      "additionalData": null
+                    },
+                    "isDefault": false,
+                    "leftCondition": "",
+                    "rightCondition": ""
+                  }
+                ],
+                "leftValue": "712020:00000000-0000-4000-8000-000000000003",
+                "rightValue": "10000000003",
+                "multipleSide": "",
+                "properties": []
+              },
+              {
+                "valueMappings": [
+                  {
+                    "left": {
+                      "name": "casey.lee@example.com",
+                      "value": "qm:00000000-0000-4000-8000-000000000001:00000000-0000-4000-8000-000000000004",
+                      "additionalData": null
+                    },
+                    "right": {
+                      "name": "Casey Lee",
+                      "value": "10000000004",
+                      "additionalData": null
+                    },
+                    "isDefault": false,
+                    "leftCondition": "",
+                    "rightCondition": ""
+                  }
+                ],
+                "leftValue": "qm:00000000-0000-4000-8000-000000000001:00000000-0000-4000-8000-000000000004",
+                "rightValue": "10000000004",
+                "multipleSide": "",
+                "properties": []
+              }
+            ],
+            "defaults": {
+              "left": {
+                "label": "712020:00000000-0000-4000-8000-000000000099",
+                "mode": "Predefined",
+                "value": "712020:00000000-0000-4000-8000-000000000099"
+              },
+              "right": {
+                "label": "10000000099",
+                "mode": "Predefined",
+                "value": "10000000099"
+              }
+            },
+            "empty": {
+              "left": "",
+              "right": ""
+            },
+            "additional": {
+              "azureEmailIsJiraUsername": false
+            },
+            "formatters": {
+              "left": [],
+              "right": []
+            }
+          },
+          {
+            "left": {
+              "options": {
+                "field": null,
+                "tableName": null,
+                "selectable": false,
+                "internalFieldId": "",
+                "internalType": "",
+                "additionalInfo": "",
+                "readonly": true
+              },
+              "finalFieldId": null,
+              "internalFieldId": "",
+              "internalType": "",
+              "id": "key",
+              "name": "Issue Key",
+              "dataType": "String"
+            },
+            "right": {
+              "options": {
+                "field": null,
+                "tableName": null,
+                "selectable": false,
+                "internalFieldId": "",
+                "internalType": "CustomField",
+                "additionalInfo": "",
+                "readonly": false
+              },
+              "finalFieldId": null,
+              "internalFieldId": "",
+              "internalType": "CustomField",
+              "id": "thirdparty_ticket_id",
+              "name": "Third-Party Ticket ID",
+              "dataType": "String"
+            },
+            "direction": "ToRight",
+            "options": {
+              "left": {
+                "onCreate": true,
+                "onUpdate": true,
+                "postCreate": false,
+                "filterOptionsQuery": "",
+                "predefinedValue": ""
+              },
+              "right": {
+                "onCreate": true,
+                "onUpdate": true,
+                "postCreate": false,
+                "filterOptionsQuery": "",
+                "predefinedValue": ""
+              }
+            },
+            "groups": [],
+            "defaults": {
+              "left": {
+                "label": "",
+                "mode": "Skip",
+                "value": ""
+              },
+              "right": {
+                "label": "",
+                "mode": "Skip",
+                "value": ""
+              }
+            },
+            "empty": {
+              "left": "",
+              "right": ""
+            },
+            "additional": {
+              "azureEmailIsJiraUsername": false
+            }
+          }
+        ],
+        "configurationType": "PropertyMappings"
+      },
+      "commentsConfiguration": {
+        "asPrivate": {
+          "left": false,
+          "right": false
+        },
+        "insertOriginalAuthor": true,
+        "insertOriginalCreationDate": true,
+        "disablePairingComment": false,
+        "enabled": true,
+        "configurationType": "Comments",
+        "conditions": {
+          "left": "",
+          "right": ""
+        },
+        "direction": "Both",
+        "privatePublic": {
+          "left": {
+            "privateComment": "Private",
+            "publicComment": "Public"
+          },
+          "right": {
+            "privateComment": "Private",
+            "publicComment": "Public"
+          }
+        },
+        "insertItemId": true
+      },
+      "ciConfiguration": {
+        "configurationType": "CI",
+        "pullRequests": {
+          "enabled": false,
+          "captureRegExp": ""
+        }
+      },
+      "hierarchyConfiguration": {
+        "configurationType": "Hierarchy",
+        "epics": {
+          "enabled": false,
+          "options": {
+            "left": "",
+            "right": ""
+          }
+        }
+      },
+      "attachmentsConfiguration": {
+        "configurationType": "Attachments",
+        "enabled": true,
+        "onlyPublicCommentsAttachments": {
+          "left": true,
+          "right": false
+        },
+        "insertInPublicComment": {
+          "left": false,
+          "right": false
+        },
+        "left": {
+          "storage": {
+            "s3": {
+              "region": "",
+              "bucketName": "",
+              "key": "",
+              "secret": ""
+            }
+          }
+        },
+        "right": {
+          "storage": {
+            "s3": {
+              "region": "",
+              "bucketName": "",
+              "key": "",
+              "secret": ""
+            }
+          }
+        },
+        "direction": "Both"
+      },
+      "left": {
+        "id": "10039",
+        "name": "[System] Incident",
+        "internal": {
+          "id": "10039",
+          "name": "[System] Incident"
+        }
+      },
+      "right": {
+        "id": "Incident",
+        "name": "Incident",
+        "internal": {
+          "id": "Incident",
+          "name": "Incident",
+          "additionalData": null
+        }
+      },
+      "advancedConfiguration": {
+        "configurationType": "Advanced",
+        "postCreate": {
+          "left": "{\n   \"Freshservice ticket ID\": \"${right.id}\"\n}",
+          "right": ""
+        },
+        "syncConfiguration": {
+          "enabled": true,
+          "left": {
+            "create": true,
+            "update": true
+          },
+          "right": {
+            "create": true,
+            "update": true
+          }
+        }
+      },
+      "statusTransitionConfiguration": {
+        "statusFieldsIds": {
+          "left": "status",
+          "right": "status"
+        },
+        "configurationType": "StatusTransition",
+        "enabled": true,
+        "groups": [
+          {
+            "valueMappings": [
+              {
+                "left": {
+                  "name": "Open",
+                  "value": "1",
+                  "additionalData": null
+                },
+                "right": {
+                  "name": "Open",
+                  "value": "2",
+                  "additionalData": null
+                },
+                "isDefault": false,
+                "leftCondition": "",
+                "rightCondition": ""
+              }
+            ],
+            "leftValue": "1",
+            "rightValue": "2",
+            "multipleSide": "",
+            "properties": []
+          },
+          {
+            "valueMappings": [
+              {
+                "left": {
+                  "name": "Resolved",
+                  "value": "5",
+                  "additionalData": null
+                },
+                "right": {
+                  "name": "Resolved",
+                  "value": "4",
+                  "additionalData": null
+                },
+                "isDefault": false,
+                "leftCondition": "",
+                "rightCondition": ""
+              }
+            ],
+            "leftValue": "5",
+            "rightValue": "4",
+            "multipleSide": "",
+            "properties": []
+          },
+          {
+            "valueMappings": [
+              {
+                "left": {
+                  "name": "Pending Third-Party",
+                  "value": "10049",
+                  "additionalData": null
+                },
+                "right": {
+                  "name": "Pending Third-Party",
+                  "value": "6",
+                  "additionalData": null
+                },
+                "isDefault": false,
+                "leftCondition": "",
+                "rightCondition": ""
+              }
+            ],
+            "leftValue": "10049",
+            "rightValue": "6",
+            "multipleSide": "",
+            "properties": []
+          },
+          {
+            "valueMappings": [
+              {
+                "left": {
+                  "name": "Closed",
+                  "value": "6",
+                  "additionalData": null
+                },
+                "right": {
+                  "name": "Closed",
+                  "value": "5",
+                  "additionalData": null
+                },
+                "isDefault": false,
+                "leftCondition": "",
+                "rightCondition": ""
+              }
+            ],
+            "leftValue": "6",
+            "rightValue": "5",
+            "multipleSide": "",
+            "properties": []
+          }
+        ],
+        "defaults": {
+          "left": {
+            "label": "10049",
+            "mode": "Predefined",
+            "value": "10049"
+          },
+          "right": {
+            "label": "6",
+            "mode": "Predefined",
+            "value": "6"
+          }
+        },
+        "mapping": {
+          "left": {
+            "dataType": "IdLabel",
+            "id": "status",
+            "name": "Status",
+            "options": {
+              "selectable": true,
+              "internalType": "",
+              "internalFieldId": "status"
+            }
+          },
+          "right": {
+            "dataType": "IdLabel",
+            "id": "status",
+            "name": "Status",
+            "options": {
+              "selectable": true,
+              "internalType": "",
+              "internalFieldId": "status"
+            }
+          }
+        }
+      },
+      "status": "Enabled"
+    },
+    {
+      "direction": "Both",
+      "propertiesConfiguration": {
+        "properties": [
+          {
+            "left": {
+              "internalFieldId": "",
+              "finalFieldId": null,
+              "options": {
+                "field": null,
+                "internalFieldId": "",
+                "selectable": false,
+                "readonly": false,
+                "tableName": null,
+                "additionalInfo": "",
+                "internalType": ""
+              },
+              "internalType": "",
+              "id": "customfield_10185",
+              "name": "Freshservice ticket ID",
+              "dataType": "String"
+            },
+            "right": {
+              "dataType": "String",
+              "id": "_predefined",
+              "name": "_predefined"
+            },
+            "direction": "Both",
+            "options": {
+              "left": {
+                "onCreate": false,
+                "onUpdate": false,
+                "postCreate": false,
+                "filterOptionsQuery": "",
+                "predefinedValue": "",
+                "predefinedValueLabel": ""
+              },
+              "right": {
+                "onCreate": false,
+                "onUpdate": false,
+                "postCreate": false,
+                "filterOptionsQuery": "",
+                "predefinedValue": "n/a",
+                "predefinedValueLabel": ""
+              }
+            },
+            "groups": [],
+            "defaults": {
+              "left": {
+                "label": "",
+                "mode": "Skip",
+                "value": ""
+              },
+              "right": {
+                "label": "",
+                "mode": "Skip",
+                "value": ""
+              }
+            },
+            "empty": {
+              "left": "",
+              "right": ""
+            },
+            "additional": {
+              "azureEmailIsJiraUsername": false
+            },
+            "isNewlyCreated": true
+          },
+          {
+            "direction": "Both",
+            "left": {
+              "dataType": "String",
+              "id": "title",
+              "name": "Title"
+            },
+            "options": {
+              "left": {
+                "filterOptionsQuery": "",
+                "onCreate": true,
+                "onUpdate": true,
+                "predefinedValue": "",
+                "postCreate": false
+              },
+              "right": {
+                "filterOptionsQuery": "",
+                "onCreate": true,
+                "onUpdate": true,
+                "predefinedValue": "",
+                "postCreate": false
+              }
+            },
+            "right": {
+              "dataType": "String",
+              "id": "title",
+              "name": "Title"
+            },
+            "groups": [],
+            "defaults": {
+              "left": {
+                "label": "",
+                "mode": "Skip",
+                "value": ""
+              },
+              "right": {
+                "label": "",
+                "mode": "Skip",
+                "value": ""
+              }
+            },
+            "empty": {
+              "left": "",
+              "right": ""
+            },
+            "additional": {
+              "azureEmailIsJiraUsername": false
+            }
+          },
+          {
+            "direction": "Both",
+            "left": {
+              "dataType": "String",
+              "id": "description",
+              "name": "Description"
+            },
+            "options": {
+              "left": {
+                "filterOptionsQuery": "",
+                "onCreate": true,
+                "onUpdate": true,
+                "predefinedValue": "",
+                "postCreate": false
+              },
+              "right": {
+                "filterOptionsQuery": "",
+                "onCreate": true,
+                "onUpdate": true,
+                "predefinedValue": "",
+                "postCreate": false
+              }
+            },
+            "right": {
+              "dataType": "String",
+              "id": "description",
+              "name": "Description"
+            },
+            "groups": [],
+            "defaults": {
+              "left": {
+                "label": "",
+                "mode": "Skip",
+                "value": ""
+              },
+              "right": {
+                "label": "",
+                "mode": "Skip",
+                "value": ""
+              }
+            },
+            "empty": {
+              "left": "",
+              "right": ""
+            },
+            "additional": {
+              "azureEmailIsJiraUsername": false
+            }
+          },
+          {
+            "left": {
+              "options": {
+                "field": null,
+                "selectable": true,
+                "tableName": null,
+                "additionalInfo": "",
+                "readonly": false,
+                "internalType": "Select",
+                "internalFieldId": ""
+              },
+              "internalFieldId": "",
+              "internalType": "Select",
+              "finalFieldId": null,
+              "id": "priority",
+              "name": "Priority",
+              "dataType": "IdLabel"
+            },
+            "right": {
+              "options": {
+                "field": null,
+                "selectable": false,
+                "tableName": null,
+                "additionalInfo": "",
+                "readonly": false,
+                "internalType": "",
+                "internalFieldId": ""
+              },
+              "internalFieldId": "",
+              "internalType": "",
+              "finalFieldId": null,
+              "id": "priority",
+              "name": "Priority",
+              "dataType": "IdLabel"
+            },
+            "direction": "Both",
+            "options": {
+              "left": {
+                "onCreate": true,
+                "onUpdate": true,
+                "postCreate": true,
+                "filterOptionsQuery": "",
+                "predefinedValue": ""
+              },
+              "right": {
+                "onCreate": true,
+                "onUpdate": true,
+                "postCreate": true,
+                "filterOptionsQuery": "",
+                "predefinedValue": ""
+              }
+            },
+            "groups": [
+              {
+                "valueMappings": [
+                  {
+                    "left": {
+                      "name": "Medium",
+                      "value": "3",
+                      "additionalData": {
+                        "data": {}
+                      }
+                    },
+                    "right": {
+                      "name": "Medium",
+                      "value": "2",
+                      "additionalData": {
+                        "data": {}
+                      }
+                    },
+                    "isDefault": false
+                  }
+                ],
+                "leftValue": "3",
+                "rightValue": "2",
+                "multipleSide": "",
+                "properties": []
+              },
+              {
+                "valueMappings": [
+                  {
+                    "left": {
+                      "name": "High",
+                      "value": "2",
+                      "additionalData": null
+                    },
+                    "right": {
+                      "name": "High",
+                      "value": "3",
+                      "additionalData": null
+                    },
+                    "isDefault": false,
+                    "leftCondition": "",
+                    "rightCondition": ""
+                  }
+                ],
+                "leftValue": "2",
+                "rightValue": "3",
+                "multipleSide": "",
+                "properties": []
+              },
+              {
+                "valueMappings": [
+                  {
+                    "left": {
+                      "name": "Highest",
+                      "value": "1",
+                      "additionalData": null
+                    },
+                    "right": {
+                      "name": "Urgent",
+                      "value": "4",
+                      "additionalData": null
+                    },
+                    "isDefault": false,
+                    "leftCondition": "",
+                    "rightCondition": ""
+                  }
+                ],
+                "leftValue": "1",
+                "rightValue": "4",
+                "multipleSide": "",
+                "properties": []
+              },
+              {
+                "valueMappings": [
+                  {
+                    "left": {
+                      "name": "Low",
+                      "value": "4",
+                      "additionalData": null
+                    },
+                    "right": {
+                      "name": "Low",
+                      "value": "1",
+                      "additionalData": null
+                    },
+                    "isDefault": false,
+                    "leftCondition": "",
+                    "rightCondition": ""
+                  }
+                ],
+                "leftValue": "4",
+                "rightValue": "1",
+                "multipleSide": "",
+                "properties": []
+              }
+            ],
+            "defaults": {
+              "left": {
+                "label": "Medium",
+                "mode": "Value",
+                "value": "3"
+              },
+              "right": {
+                "label": "2",
+                "mode": "Value",
+                "value": "2"
+              }
+            },
+            "empty": {
+              "left": "3",
+              "right": "2"
+            },
+            "additional": {
+              "azureEmailIsJiraUsername": false
+            }
+          },
+          {
+            "left": {
+              "options": {
+                "field": null,
+                "tableName": null,
+                "selectable": true,
+                "additionalInfo": "",
+                "readonly": false,
+                "internalType": "",
+                "internalFieldId": "status"
+              },
+              "finalFieldId": null,
+              "internalFieldId": "status",
+              "internalType": "",
+              "id": "status",
+              "name": "Status",
+              "dataType": "IdLabel"
+            },
+            "right": {
+              "options": {
+                "field": null,
+                "tableName": null,
+                "selectable": false,
+                "additionalInfo": "",
+                "readonly": false,
+                "internalType": "",
+                "internalFieldId": ""
+              },
+              "finalFieldId": null,
+              "internalFieldId": "",
+              "internalType": "",
+              "id": "status",
+              "name": "Status",
+              "dataType": "IdLabel"
+            },
+            "direction": "Both",
+            "options": {
+              "left": {
+                "onCreate": true,
+                "onUpdate": false,
+                "postCreate": false,
+                "filterOptionsQuery": "",
+                "predefinedValue": ""
+              },
+              "right": {
+                "onCreate": true,
+                "onUpdate": false,
+                "postCreate": false,
+                "filterOptionsQuery": "",
+                "predefinedValue": ""
+              }
+            },
+            "groups": [],
+            "defaults": {
+              "left": {
+                "label": "",
+                "mode": "Skip",
+                "value": ""
+              },
+              "right": {
+                "label": "6",
+                "mode": "Predefined",
+                "value": "6"
+              }
+            },
+            "empty": {
+              "left": "",
+              "right": "6"
+            },
+            "additional": {
+              "azureEmailIsJiraUsername": false
+            }
+          },
+          {
+            "left": {
+              "options": {
+                "field": null,
+                "tableName": null,
+                "selectable": true,
+                "internalFieldId": "",
+                "internalType": "Select",
+                "additionalInfo": "",
+                "readonly": false
+              },
+              "finalFieldId": null,
+              "internalFieldId": "",
+              "internalType": "Select",
+              "id": "customfield_10180",
+              "name": "Group",
+              "dataType": "IdLabel"
+            },
+            "right": {
+              "options": {
+                "field": null,
+                "tableName": null,
+                "selectable": true,
+                "internalFieldId": "group_id",
+                "internalType": "",
+                "additionalInfo": "",
+                "readonly": false
+              },
+              "finalFieldId": null,
+              "internalFieldId": "group_id",
+              "internalType": "",
+              "id": "group",
+              "name": "Group",
+              "dataType": "IdLabel"
+            },
+            "direction": "Both",
+            "options": {
+              "left": {
+                "onCreate": true,
+                "onUpdate": true,
+                "postCreate": false,
+                "filterOptionsQuery": "",
+                "predefinedValue": ""
+              },
+              "right": {
+                "onCreate": true,
+                "onUpdate": true,
+                "postCreate": false,
+                "filterOptionsQuery": "",
+                "predefinedValue": ""
+              }
+            },
+            "groups": [
+              {
+                "valueMappings": [
+                  {
+                    "left": {
+                      "name": "Logistics Support",
+                      "value": "10257",
+                      "additionalData": null
+                    },
+                    "right": {
+                      "name": "Logistics Support",
+                      "value": "52000117366",
+                      "additionalData": null
+                    },
+                    "isDefault": false,
+                    "leftCondition": "",
+                    "rightCondition": ""
+                  }
+                ],
+                "leftValue": "10257",
+                "rightValue": "52000117366",
+                "multipleSide": "",
+                "properties": []
+              },
+              {
+                "valueMappings": [
+                  {
+                    "left": {
+                      "name": "ERP First Line Support",
+                      "value": "10261",
+                      "additionalData": {
+                        "data": {}
+                      }
+                    },
+                    "right": {
+                      "name": "ERP First Line Support",
+                      "value": "52000116768",
+                      "additionalData": {
+                        "data": {}
+                      }
+                    },
+                    "isDefault": false
+                  }
+                ],
+                "leftValue": "10261",
+                "rightValue": "52000116768",
+                "multipleSide": "",
+                "properties": []
+              },
+              {
+                "valueMappings": [
+                  {
+                    "left": {
+                      "name": "ERP Second Line Support",
+                      "value": "10262",
+                      "additionalData": {
+                        "data": {}
+                      }
+                    },
+                    "right": {
+                      "name": "ERP Second Line Support",
+                      "value": "52000116835",
+                      "additionalData": {
+                        "data": {}
+                      }
+                    },
+                    "isDefault": false
+                  }
+                ],
+                "leftValue": "10262",
+                "rightValue": "52000116835",
+                "multipleSide": "",
+                "properties": []
+              },
+              {
+                "valueMappings": [
+                  {
+                    "left": {
+                      "name": "Operations IT Support",
+                      "value": "10263",
+                      "additionalData": {
+                        "data": {}
+                      }
+                    },
+                    "right": {
+                      "name": "Operations IT Support",
+                      "value": "52000146234",
+                      "additionalData": {
+                        "data": {}
+                      }
+                    },
+                    "isDefault": false
+                  }
+                ],
+                "leftValue": "10263",
+                "rightValue": "52000146234",
+                "multipleSide": "",
+                "properties": []
+              },
+              {
+                "valueMappings": [
+                  {
+                    "left": {
+                      "name": "Analytics Support",
+                      "value": "10264",
+                      "additionalData": {
+                        "data": {}
+                      }
+                    },
+                    "right": {
+                      "name": "Analytics Support",
+                      "value": "52000116999",
+                      "additionalData": {
+                        "data": {}
+                      }
+                    },
+                    "isDefault": false
+                  }
+                ],
+                "leftValue": "10264",
+                "rightValue": "52000116999",
+                "multipleSide": "",
+                "properties": []
+              },
+              {
+                "valueMappings": [
+                  {
+                    "left": {
+                      "name": "Platform Change Team",
+                      "value": "10265",
+                      "additionalData": {
+                        "data": {}
+                      }
+                    },
+                    "right": {
+                      "name": "Platform Change Team",
+                      "value": "52000238930",
+                      "additionalData": {
+                        "data": {}
+                      }
+                    },
+                    "isDefault": false
+                  }
+                ],
+                "leftValue": "10265",
+                "rightValue": "52000238930",
+                "multipleSide": "",
+                "properties": []
+              },
+              {
+                "valueMappings": [
+                  {
+                    "left": {
+                      "name": "Platform First Line Support",
+                      "value": "10266",
+                      "additionalData": {
+                        "data": {}
+                      }
+                    },
+                    "right": {
+                      "name": "Platform First Line Support",
+                      "value": "52000149580",
+                      "additionalData": {
+                        "data": {}
+                      }
+                    },
+                    "isDefault": false
+                  }
+                ],
+                "leftValue": "10266",
+                "rightValue": "52000149580",
+                "multipleSide": "",
+                "properties": []
+              },
+              {
+                "valueMappings": [
+                  {
+                    "left": {
+                      "name": "Platform Second Line Support",
+                      "value": "10267",
+                      "additionalData": {
+                        "data": {}
+                      }
+                    },
+                    "right": {
+                      "name": "Platform Second Line Support",
+                      "value": "52000149581",
+                      "additionalData": {
+                        "data": {}
+                      }
+                    },
+                    "isDefault": false
+                  }
+                ],
+                "leftValue": "10267",
+                "rightValue": "52000149581",
+                "multipleSide": "",
+                "properties": []
+              },
+              {
+                "valueMappings": [
+                  {
+                    "left": {
+                      "name": "Infrastructure Second Line",
+                      "value": "10268",
+                      "additionalData": {
+                        "data": {}
+                      }
+                    },
+                    "right": {
+                      "name": "Infrastructure Second Line",
+                      "value": "52000073244",
+                      "additionalData": {
+                        "data": {}
+                      }
+                    },
+                    "isDefault": false
+                  }
+                ],
+                "leftValue": "10268",
+                "rightValue": "52000073244",
+                "multipleSide": "",
+                "properties": []
+              },
+              {
+                "valueMappings": [
+                  {
+                    "left": {
+                      "name": "IT Support",
+                      "value": "10269",
+                      "additionalData": {
+                        "data": {}
+                      }
+                    },
+                    "right": {
+                      "name": "IT Support",
+                      "value": "52000116697",
+                      "additionalData": {
+                        "data": {}
+                      }
+                    },
+                    "isDefault": false
+                  }
+                ],
+                "leftValue": "10269",
+                "rightValue": "52000116697",
+                "multipleSide": "",
+                "properties": []
+              },
+              {
+                "valueMappings": [
+                  {
+                    "left": {
+                      "name": "Local IT North",
+                      "value": "10270",
+                      "additionalData": {
+                        "data": {}
+                      }
+                    },
+                    "right": {
+                      "name": "Local IT North",
+                      "value": "52000141162",
+                      "additionalData": {
+                        "data": {}
+                      }
+                    },
+                    "isDefault": false
+                  }
+                ],
+                "leftValue": "10270",
+                "rightValue": "52000141162",
+                "multipleSide": "",
+                "properties": []
+              },
+              {
+                "valueMappings": [
+                  {
+                    "left": {
+                      "name": "Local IT South",
+                      "value": "10271",
+                      "additionalData": {
+                        "data": {}
+                      }
+                    },
+                    "right": {
+                      "name": "Local IT South",
+                      "value": "52000229799",
+                      "additionalData": {
+                        "data": {}
+                      }
+                    },
+                    "isDefault": false
+                  }
+                ],
+                "leftValue": "10271",
+                "rightValue": "52000229799",
+                "multipleSide": "",
+                "properties": []
+              },
+              {
+                "valueMappings": [
+                  {
+                    "left": {
+                      "name": "Marketing",
+                      "value": "10272",
+                      "additionalData": {
+                        "data": {}
+                      }
+                    },
+                    "right": {
+                      "name": "Marketing",
+                      "value": "52000142805",
+                      "additionalData": {
+                        "data": {}
+                      }
+                    },
+                    "isDefault": false
+                  }
+                ],
+                "leftValue": "10272",
+                "rightValue": "52000142805",
+                "multipleSide": "",
+                "properties": []
+              },
+              {
+                "valueMappings": [
+                  {
+                    "left": {
+                      "name": "Network Second Line",
+                      "value": "10273",
+                      "additionalData": {
+                        "data": {}
+                      }
+                    },
+                    "right": {
+                      "name": "Network Second Line",
+                      "value": "52000007943",
+                      "additionalData": {
+                        "data": {}
+                      }
+                    },
+                    "isDefault": false
+                  }
+                ],
+                "leftValue": "10273",
+                "rightValue": "52000007943",
+                "multipleSide": "",
+                "properties": []
+              },
+              {
+                "valueMappings": [
+                  {
+                    "left": {
+                      "name": "Engineering Support",
+                      "value": "10274",
+                      "additionalData": {
+                        "data": {}
+                      }
+                    },
+                    "right": {
+                      "name": "Engineering Support",
+                      "value": "52000117519",
+                      "additionalData": {
+                        "data": {}
+                      }
+                    },
+                    "isDefault": false
+                  }
+                ],
+                "leftValue": "10274",
+                "rightValue": "52000117519",
+                "multipleSide": "",
+                "properties": []
+              },
+              {
+                "valueMappings": [
+                  {
+                    "left": {
+                      "name": "People & Culture",
+                      "value": "10275",
+                      "additionalData": {
+                        "data": {}
+                      }
+                    },
+                    "right": {
+                      "name": "People & Culture",
+                      "value": "52000237995",
+                      "additionalData": {
+                        "data": {}
+                      }
+                    },
+                    "isDefault": false
+                  }
+                ],
+                "leftValue": "10275",
+                "rightValue": "52000237995",
+                "multipleSide": "",
+                "properties": []
+              },
+              {
+                "valueMappings": [
+                  {
+                    "left": {
+                      "name": "Quality",
+                      "value": "10276",
+                      "additionalData": {
+                        "data": {}
+                      }
+                    },
+                    "right": {
+                      "name": "Quality",
+                      "value": "52000117546",
+                      "additionalData": {
+                        "data": {}
+                      }
+                    },
+                    "isDefault": false
+                  }
+                ],
+                "leftValue": "10276",
+                "rightValue": "52000117546",
+                "multipleSide": "",
+                "properties": []
+              },
+              {
+                "valueMappings": [
+                  {
+                    "left": {
+                      "name": "Security Second Line",
+                      "value": "10277",
+                      "additionalData": {
+                        "data": {}
+                      }
+                    },
+                    "right": {
+                      "name": "Security Second Line",
+                      "value": "52000072223",
+                      "additionalData": {
+                        "data": {}
+                      }
+                    },
+                    "isDefault": false
+                  }
+                ],
+                "leftValue": "10277",
+                "rightValue": "52000072223",
+                "multipleSide": "",
+                "properties": []
+              },
+              {
+                "valueMappings": [
+                  {
+                    "left": {
+                      "name": "Workplace Second Line",
+                      "value": "10278",
+                      "additionalData": {
+                        "data": {}
+                      }
+                    },
+                    "right": {
+                      "name": "Workplace Second Line",
+                      "value": "52000116734",
+                      "additionalData": {
+                        "data": {}
+                      }
+                    },
+                    "isDefault": false
+                  }
+                ],
+                "leftValue": "10278",
+                "rightValue": "52000116734",
+                "multipleSide": "",
+                "properties": []
+              }
+            ],
+            "defaults": {
+              "left": {
+                "label": "",
+                "mode": "Skip",
+                "value": ""
+              },
+              "right": {
+                "label": "",
+                "mode": "Skip",
+                "value": ""
+              }
+            },
+            "empty": {
+              "left": "",
+              "right": ""
+            },
+            "additional": {
+              "azureEmailIsJiraUsername": false
+            }
+          },
+          {
+            "left": {
+              "options": {
+                "field": null,
+                "tableName": null,
+                "selectable": true,
+                "internalFieldId": "",
+                "internalType": "Select",
+                "additionalInfo": "",
+                "readonly": false
+              },
+              "finalFieldId": null,
+              "internalFieldId": "",
+              "internalType": "Select",
+              "id": "customfield_10179",
+              "name": "Third-Party Vendor",
+              "dataType": "IdLabel"
+            },
+            "right": {
+              "options": {
+                "field": null,
+                "tableName": null,
+                "selectable": false,
+                "internalFieldId": "",
+                "internalType": "CustomField",
+                "additionalInfo": "",
+                "readonly": false
+              },
+              "finalFieldId": null,
+              "internalFieldId": "",
+              "internalType": "CustomField",
+              "id": "thirdparty_vendor",
+              "name": "Third-Party Vendor",
+              "dataType": "IdLabel"
+            },
+            "direction": "Both",
+            "options": {
+              "left": {
+                "onCreate": true,
+                "onUpdate": true,
+                "postCreate": false,
+                "filterOptionsQuery": "",
+                "predefinedValue": ""
+              },
+              "right": {
+                "onCreate": true,
+                "onUpdate": true,
+                "postCreate": false,
+                "filterOptionsQuery": "",
+                "predefinedValue": ""
+              }
+            },
+            "groups": [
+              {
+                "valueMappings": [
+                  {
+                    "left": {
+                      "name": "Acme Vendor",
+                      "value": "10256",
+                      "additionalData": null
+                    },
+                    "right": {
+                      "name": "Acme Vendor",
+                      "value": "Acme Vendor",
+                      "additionalData": null
+                    },
+                    "isDefault": false,
+                    "leftCondition": "",
+                    "rightCondition": ""
+                  }
+                ],
+                "leftValue": "10256",
+                "rightValue": "Acme Vendor",
+                "multipleSide": "",
+                "properties": []
+              },
+              {
+                "valueMappings": [
+                  {
+                    "left": {
+                      "name": " Partner Vendor",
+                      "value": "10283",
+                      "additionalData": null
+                    },
+                    "right": {
+                      "name": "Partner Vendor",
+                      "value": "Partner Vendor",
+                      "additionalData": null
+                    },
+                    "isDefault": false,
+                    "leftCondition": "",
+                    "rightCondition": ""
+                  }
+                ],
+                "leftValue": "10283",
+                "rightValue": "Partner Vendor",
+                "multipleSide": "",
+                "properties": []
+              },
+              {
+                "valueMappings": [
+                  {
+                    "left": {
+                      "name": "Acme Vendor 2",
+                      "value": "10284",
+                      "additionalData": null
+                    },
+                    "right": {
+                      "name": "Acme Vendor 2",
+                      "value": "Acme Vendor 2",
+                      "additionalData": null
+                    },
+                    "isDefault": false,
+                    "leftCondition": "",
+                    "rightCondition": ""
+                  }
+                ],
+                "leftValue": "10284",
+                "rightValue": "Acme Vendor 2",
+                "multipleSide": "",
+                "properties": []
+              }
+            ],
+            "defaults": {
+              "left": {
+                "label": "",
+                "mode": "Skip",
+                "value": ""
+              },
+              "right": {
+                "label": "",
+                "mode": "Skip",
+                "value": ""
+              }
+            },
+            "empty": {
+              "left": "",
+              "right": ""
+            },
+            "additional": {
+              "azureEmailIsJiraUsername": false
+            }
+          },
+          {
+            "left": {
+              "options": {
+                "field": null,
+                "tableName": null,
+                "selectable": true,
+                "internalFieldId": "reporter",
+                "internalType": "User",
+                "additionalInfo": "",
+                "readonly": false
+              },
+              "finalFieldId": null,
+              "internalFieldId": "reporter",
+              "internalType": "User",
+              "id": "reporter",
+              "name": "Reporter",
+              "dataType": "IdLabel"
+            },
+            "right": {
+              "options": {
+                "field": null,
+                "tableName": null,
+                "selectable": false,
+                "internalFieldId": "requester_id",
+                "internalType": "",
+                "additionalInfo": "",
+                "readonly": false
+              },
+              "finalFieldId": null,
+              "internalFieldId": "requester_id",
+              "internalType": "",
+              "id": "requester",
+              "name": "Requester",
+              "dataType": "IdLabel"
+            },
+            "direction": "Both",
+            "options": {
+              "left": {
+                "onCreate": true,
+                "onUpdate": true,
+                "postCreate": false,
+                "filterOptionsQuery": "",
+                "predefinedValue": ""
+              },
+              "right": {
+                "onCreate": true,
+                "onUpdate": true,
+                "postCreate": false,
+                "filterOptionsQuery": "",
+                "predefinedValue": ""
+              }
+            },
+            "groups": [
+              {
+                "valueMappings": [
+                  {
+                    "left": {
+                      "name": "Alex Rivera",
+                      "value": "61dc00000000000000000001",
+                      "additionalData": null
+                    },
+                    "right": {
+                      "name": "Alex Rivera",
+                      "value": "10000000001",
+                      "additionalData": null
+                    },
+                    "isDefault": false,
+                    "leftCondition": "",
+                    "rightCondition": ""
+                  }
+                ],
+                "leftValue": "61dc00000000000000000001",
+                "rightValue": "10000000001",
+                "multipleSide": "",
+                "properties": []
+              },
+              {
+                "valueMappings": [
+                  {
+                    "left": {
+                      "name": "Sam Jordan",
+                      "value": "61dc00000000000000000002",
+                      "additionalData": null
+                    },
+                    "right": {
+                      "name": "Sam Jordan",
+                      "value": "10000000002",
+                      "additionalData": null
+                    },
+                    "isDefault": false,
+                    "leftCondition": "",
+                    "rightCondition": ""
+                  }
+                ],
+                "leftValue": "61dc00000000000000000002",
+                "rightValue": "10000000002",
+                "multipleSide": "",
+                "properties": []
+              },
+              {
+                "valueMappings": [
+                  {
+                    "left": {
+                      "name": "Morgan Taylor",
+                      "value": "712020:00000000-0000-4000-8000-000000000003",
+                      "additionalData": null
+                    },
+                    "right": {
+                      "name": "Morgan Taylor Ext",
+                      "value": "10000000003",
+                      "additionalData": null
+                    },
+                    "isDefault": false,
+                    "leftCondition": "",
+                    "rightCondition": ""
+                  }
+                ],
+                "leftValue": "712020:00000000-0000-4000-8000-000000000003",
+                "rightValue": "10000000003",
+                "multipleSide": "",
+                "properties": []
+              },
+              {
+                "valueMappings": [
+                  {
+                    "left": {
+                      "name": "casey.lee@example.com",
+                      "value": "qm:00000000-0000-4000-8000-000000000001:00000000-0000-4000-8000-000000000004",
+                      "additionalData": null
+                    },
+                    "right": {
+                      "name": "Casey Lee",
+                      "value": "10000000004",
+                      "additionalData": null
+                    },
+                    "isDefault": false,
+                    "leftCondition": "",
+                    "rightCondition": ""
+                  }
+                ],
+                "leftValue": "qm:00000000-0000-4000-8000-000000000001:00000000-0000-4000-8000-000000000004",
+                "rightValue": "10000000004",
+                "multipleSide": "",
+                "properties": []
+              }
+            ],
+            "defaults": {
+              "left": {
+                "label": "712020:00000000-0000-4000-8000-000000000099",
+                "mode": "Predefined",
+                "value": "712020:00000000-0000-4000-8000-000000000099"
+              },
+              "right": {
+                "label": "10000000099",
+                "mode": "Predefined",
+                "value": "10000000099"
+              }
+            },
+            "empty": {
+              "left": "",
+              "right": ""
+            },
+            "additional": {
+              "azureEmailIsJiraUsername": false
+            },
+            "formatters": {
+              "left": [],
+              "right": []
+            }
+          },
+          {
+            "left": {
+              "options": {
+                "field": null,
+                "tableName": null,
+                "selectable": false,
+                "internalFieldId": "",
+                "internalType": "",
+                "additionalInfo": "",
+                "readonly": true
+              },
+              "finalFieldId": null,
+              "internalFieldId": "",
+              "internalType": "",
+              "id": "key",
+              "name": "Issue Key",
+              "dataType": "String"
+            },
+            "right": {
+              "options": {
+                "field": null,
+                "tableName": null,
+                "selectable": false,
+                "internalFieldId": "",
+                "internalType": "CustomField",
+                "additionalInfo": "",
+                "readonly": false
+              },
+              "finalFieldId": null,
+              "internalFieldId": "",
+              "internalType": "CustomField",
+              "id": "thirdparty_ticket_id",
+              "name": "Third-Party Ticket ID",
+              "dataType": "String"
+            },
+            "direction": "ToRight",
+            "options": {
+              "left": {
+                "onCreate": true,
+                "onUpdate": true,
+                "postCreate": false,
+                "filterOptionsQuery": "",
+                "predefinedValue": ""
+              },
+              "right": {
+                "onCreate": true,
+                "onUpdate": true,
+                "postCreate": false,
+                "filterOptionsQuery": "",
+                "predefinedValue": ""
+              }
+            },
+            "groups": [],
+            "defaults": {
+              "left": {
+                "label": "",
+                "mode": "Skip",
+                "value": ""
+              },
+              "right": {
+                "label": "",
+                "mode": "Skip",
+                "value": ""
+              }
+            },
+            "empty": {
+              "left": "",
+              "right": ""
+            },
+            "additional": {
+              "azureEmailIsJiraUsername": false
+            }
+          },
+          {
+            "left": {
+              "options": {
+                "field": null,
+                "selectable": true,
+                "additionalInfo": "",
+                "readonly": false,
+                "internalType": "Select",
+                "tableName": null,
+                "internalFieldId": ""
+              },
+              "finalFieldId": null,
+              "internalFieldId": "",
+              "internalType": "Select",
+              "id": "customfield_10191",
+              "name": "Category",
+              "dataType": "IdLabel"
+            },
+            "right": {
+              "options": {
+                "field": null,
+                "selectable": false,
+                "additionalInfo": "category",
+                "readonly": false,
+                "internalType": "Cascading",
+                "tableName": null,
+                "internalFieldId": ""
+              },
+              "finalFieldId": null,
+              "internalFieldId": "",
+              "internalType": "Cascading",
+              "id": "category",
+              "name": "Category",
+              "dataType": "IdLabel"
+            },
+            "direction": "ToLeft",
+            "options": {
+              "left": {
+                "onCreate": true,
+                "onUpdate": true,
+                "postCreate": false,
+                "filterOptionsQuery": "",
+                "predefinedValue": ""
+              },
+              "right": {
+                "onCreate": true,
+                "onUpdate": true,
+                "postCreate": false,
+                "filterOptionsQuery": "",
+                "predefinedValue": ""
+              }
+            },
+            "groups": [
+              {
+                "valueMappings": [
+                  {
+                    "left": {
+                      "name": "Application",
+                      "value": "10279",
+                      "additionalData": {
+                        "data": {}
+                      }
+                    },
+                    "right": {
+                      "name": "Application",
+                      "value": "Application (ID: 52000095855)",
+                      "additionalData": {
+                        "data": {}
+                      }
+                    },
+                    "isDefault": false
+                  }
+                ],
+                "leftValue": "10279",
+                "rightValue": "Application (ID: 52000095855)",
+                "multipleSide": "",
+                "properties": []
+              },
+              {
+                "valueMappings": [
+                  {
+                    "left": {
+                      "name": "Infrastructure",
+                      "value": "10280",
+                      "additionalData": {
+                        "data": {}
+                      }
+                    },
+                    "right": {
+                      "name": "Infrastructure",
+                      "value": "Infrastructure (ID: 52000095961)",
+                      "additionalData": {
+                        "data": {}
+                      }
+                    },
+                    "isDefault": false
+                  }
+                ],
+                "leftValue": "10280",
+                "rightValue": "Infrastructure (ID: 52000095961)",
+                "multipleSide": "",
+                "properties": []
+              },
+              {
+                "valueMappings": [
+                  {
+                    "left": {
+                      "name": "Security",
+                      "value": "10281",
+                      "additionalData": {
+                        "data": {}
+                      }
+                    },
+                    "right": {
+                      "name": "Security",
+                      "value": "Security (ID: 52000095915)",
+                      "additionalData": {
+                        "data": {}
+                      }
+                    },
+                    "isDefault": false
+                  }
+                ],
+                "leftValue": "10281",
+                "rightValue": "Security (ID: 52000095915)",
+                "multipleSide": "",
+                "properties": []
+              },
+              {
+                "valueMappings": [
+                  {
+                    "left": {
+                      "name": "Workplace",
+                      "value": "10282",
+                      "additionalData": {
+                        "data": {}
+                      }
+                    },
+                    "right": {
+                      "name": "Workplace",
+                      "value": "Workplace (ID: 52000095927)",
+                      "additionalData": {
+                        "data": {}
+                      }
+                    },
+                    "isDefault": false
+                  }
+                ],
+                "leftValue": "10282",
+                "rightValue": "Workplace (ID: 52000095927)",
+                "multipleSide": "",
+                "properties": []
+              }
+            ],
+            "defaults": {
+              "left": {
+                "label": "",
+                "mode": "Skip",
+                "value": ""
+              },
+              "right": {
+                "label": "",
+                "mode": "Skip",
+                "value": ""
+              }
+            },
+            "empty": {
+              "left": "10279",
+              "right": "52000095855"
+            },
+            "additional": {
+              "azureEmailIsJiraUsername": false
+            }
+          }
+        ],
+        "configurationType": "PropertyMappings"
+      },
+      "commentsConfiguration": {
+        "asPrivate": {
+          "left": false,
+          "right": false
+        },
+        "insertOriginalAuthor": true,
+        "insertOriginalCreationDate": true,
+        "disablePairingComment": false,
+        "enabled": true,
+        "configurationType": "Comments",
+        "conditions": {
+          "left": "",
+          "right": ""
+        },
+        "direction": "Both",
+        "privatePublic": {
+          "left": {
+            "privateComment": "Private",
+            "publicComment": "Public"
+          },
+          "right": {
+            "privateComment": "Private",
+            "publicComment": "Public"
+          }
+        },
+        "insertItemId": true
+      },
+      "ciConfiguration": {
+        "configurationType": "CI",
+        "pullRequests": {
+          "enabled": false,
+          "captureRegExp": ""
+        }
+      },
+      "hierarchyConfiguration": {
+        "configurationType": "Hierarchy",
+        "epics": {
+          "enabled": false,
+          "options": {
+            "left": "",
+            "right": ""
+          }
+        }
+      },
+      "attachmentsConfiguration": {
+        "configurationType": "Attachments",
+        "enabled": true,
+        "onlyPublicCommentsAttachments": {
+          "left": true,
+          "right": false
+        },
+        "insertInPublicComment": {
+          "left": false,
+          "right": false
+        },
+        "left": {
+          "storage": {
+            "s3": {
+              "region": "",
+              "bucketName": "",
+              "key": "",
+              "secret": ""
+            }
+          }
+        },
+        "right": {
+          "storage": {
+            "s3": {
+              "region": "",
+              "bucketName": "",
+              "key": "",
+              "secret": ""
+            }
+          }
+        },
+        "direction": "Both"
+      },
+      "left": {
+        "id": "10041",
+        "name": "[System] Service request",
+        "internal": {
+          "id": "10041",
+          "name": "[System] Service request"
+        }
+      },
+      "right": {
+        "id": "Service Request",
+        "name": "Service Request",
+        "internal": {
+          "id": "Service Request",
+          "name": "Service Request",
+          "additionalData": null
+        }
+      },
+      "advancedConfiguration": {
+        "configurationType": "Advanced",
+        "postCreate": {
+          "left": "{\n   \"Freshservice ticket ID\": \"${right.id}\"\n}",
+          "right": ""
+        },
+        "syncConfiguration": {
+          "enabled": true,
+          "left": {
+            "create": true,
+            "update": true
+          },
+          "right": {
+            "create": true,
+            "update": true
+          }
+        }
+      },
+      "statusTransitionConfiguration": {
+        "statusFieldsIds": {
+          "left": "status",
+          "right": "status"
+        },
+        "configurationType": "StatusTransition",
+        "enabled": true,
+        "groups": [
+          {
+            "valueMappings": [
+              {
+                "left": {
+                  "name": "Open",
+                  "value": "1",
+                  "additionalData": null
+                },
+                "right": {
+                  "name": "Open",
+                  "value": "2",
+                  "additionalData": null
+                },
+                "isDefault": false,
+                "leftCondition": "",
+                "rightCondition": ""
+              }
+            ],
+            "leftValue": "1",
+            "rightValue": "2",
+            "multipleSide": "",
+            "properties": []
+          },
+          {
+            "valueMappings": [
+              {
+                "left": {
+                  "name": "Resolved",
+                  "value": "5",
+                  "additionalData": null
+                },
+                "right": {
+                  "name": "Resolved",
+                  "value": "4",
+                  "additionalData": null
+                },
+                "isDefault": false,
+                "leftCondition": "",
+                "rightCondition": ""
+              }
+            ],
+            "leftValue": "5",
+            "rightValue": "4",
+            "multipleSide": "",
+            "properties": []
+          },
+          {
+            "valueMappings": [
+              {
+                "left": {
+                  "name": "Pending Third-Party",
+                  "value": "10049",
+                  "additionalData": null
+                },
+                "right": {
+                  "name": "Pending Third-Party",
+                  "value": "6",
+                  "additionalData": null
+                },
+                "isDefault": false,
+                "leftCondition": "",
+                "rightCondition": ""
+              }
+            ],
+            "leftValue": "10049",
+            "rightValue": "6",
+            "multipleSide": "",
+            "properties": []
+          },
+          {
+            "valueMappings": [
+              {
+                "left": {
+                  "name": "Closed",
+                  "value": "6",
+                  "additionalData": null
+                },
+                "right": {
+                  "name": "Closed",
+                  "value": "5",
+                  "additionalData": null
+                },
+                "isDefault": false,
+                "leftCondition": "",
+                "rightCondition": ""
+              }
+            ],
+            "leftValue": "6",
+            "rightValue": "5",
+            "multipleSide": "",
+            "properties": []
+          },
+          {
+            "valueMappings": [
+              {
+                "left": {
+                  "name": "Pending",
+                  "value": "10003",
+                  "additionalData": null
+                },
+                "right": {
+                  "name": "Pending",
+                  "value": "3",
+                  "additionalData": null
+                },
+                "isDefault": false,
+                "leftCondition": "",
+                "rightCondition": ""
+              }
+            ],
+            "leftValue": "10003",
+            "rightValue": "3",
+            "multipleSide": "",
+            "properties": []
+          }
+        ],
+        "defaults": {
+          "left": {
+            "label": "1",
+            "mode": "Predefined",
+            "value": "1"
+          },
+          "right": {
+            "label": "6",
+            "mode": "Predefined",
+            "value": "6"
+          }
+        },
+        "mapping": {
+          "left": {
+            "dataType": "IdLabel",
+            "id": "status",
+            "name": "Status",
+            "options": {
+              "selectable": true,
+              "internalType": "",
+              "internalFieldId": "status"
+            }
+          },
+          "right": {
+            "dataType": "IdLabel",
+            "id": "status",
+            "name": "Status",
+            "options": {
+              "selectable": true,
+              "internalType": "",
+              "internalFieldId": "status"
+            }
+          }
+        }
+      },
+      "status": "Enabled"
+    }
+  ],
+  "configurations": [],
+  "plugins": {
+    "shared": []
+  },
+  "triggers": {
+    "left": {
+      "app": "Jira",
+      "artifactName": "left",
+      "className": "",
+      "configuration": {
+        "project": {
+          "id": "10059",
+          "key": "DEMO",
+          "name": "Acme Corp"
+        },
+        "jql": ""
+      },
+      "connectionId": 10,
+      "itemsFilters": {
+        "sets": {
+          "all": [
+            {
+              "field": {
+                "options": {
+                  "additionalInfo": "",
+                  "internalType": "Labels",
+                  "readonly": false,
+                  "internalFieldId": "",
+                  "selectable": true
+                },
+                "name": "Labels",
+                "internalType": "Labels",
+                "id": "labels",
+                "internalFieldId": "",
+                "dataType": "IdLabelArray"
+              },
+              "value": "freshservice-integration",
+              "operator": "contains"
+            }
+          ],
+          "newItems": [],
+          "synced": []
+        },
+        "filters": []
+      }
+    },
+    "right": {
+      "app": "Freshdesk",
+      "artifactName": "right",
+      "className": "",
+      "configuration": {
+        "query": ""
+      },
+      "connectionId": 11,
+      "itemsFilters": {
+        "sets": {
+          "all": [],
+          "newItems": [
+            {
+              "field": {
+                "options": {
+                  "additionalInfo": "",
+                  "internalType": "",
+                  "readonly": false,
+                  "internalFieldId": "",
+                  "selectable": false
+                },
+                "name": "Status",
+                "internalType": "",
+                "id": "status",
+                "internalFieldId": "",
+                "dataType": "IdLabel"
+              },
+              "value": "Pending Third-Party",
+              "operator": "contains"
+            },
+            {
+              "field": {
+                "options": {
+                  "additionalInfo": "",
+                  "internalType": "CustomField",
+                  "readonly": false,
+                  "internalFieldId": "",
+                  "selectable": false
+                },
+                "name": "Third-Party Vendor",
+                "internalType": "CustomField",
+                "id": "thirdparty_vendor",
+                "internalFieldId": "",
+                "dataType": "IdLabel"
+              },
+              "value": "Acme Vendor",
+              "operator": "contains"
+            }
+          ],
+          "synced": [
+            {
+              "field": {
+                "options": {
+                  "additionalInfo": "",
+                  "internalType": "CustomField",
+                  "readonly": false,
+                  "internalFieldId": "",
+                  "selectable": false
+                },
+                "name": "Third-Party Vendor",
+                "internalType": "CustomField",
+                "id": "thirdparty_vendor",
+                "internalFieldId": "",
+                "dataType": "IdLabel"
+              },
+              "value": "Acme Vendor",
+              "operator": "contains"
+            }
+          ]
+        },
+        "filters": []
+      }
+    }
+  },
+  "advancedConfiguration": {
+    "scripting": {
+      "onBeforeStatusTransition": {
+        "left": "",
+        "right": ""
+      },
+      "onBeforeRequestObjectSent": {
+        "left": "",
+        "right": ""
+      },
+      "onBeforeCommentCreated": {
+        "left": "",
+        "right": ""
+      },
+      "onAfterItemFetched": {
+        "left": "",
+        "right": ""
+      },
+      "onBeforeIntegrationRuns": ""
+    },
+    "customProperties": {
+      "serviceNowImageBaseUrl": ""
+    }
+  }
+}

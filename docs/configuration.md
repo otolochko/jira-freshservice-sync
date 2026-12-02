@@ -1,0 +1,698 @@
+# Configuration Guide
+
+This document provides a comprehensive reference for configuring the **Jira ⟷ Freshworks (Freshservice & Freshdesk)** bidirectional synchronization engine.
+
+Configuration is architected into two tiers:
+1. **Infrastructure & Runtime Environment Variables**: Defined in `.env` or system environment variables for low-level server startup ([`src/server.ts`](../src/server.ts)).
+2. **Dynamic Application Settings & Integration Rules**: Persisted in SQLite tables ([`src/db/database.ts`](../src/db/database.ts)) and configured via the web UI or REST API without requiring application restarts.
+
+---
+
+## 1. Environment Variables
+
+Runtime infrastructure parameters are loaded at process startup using `dotenv` in [`src/server.ts`](../src/server.ts).
+
+| Variable Name | Type | Default | Description |
+| :--- | :--- | :--- | :--- |
+| `PORT` | Number | `3000` | The TCP port the Fastify HTTP server listens on. |
+| `HOST` | String | `0.0.0.0` | The network interface IP to bind to (`0.0.0.0` binds to all IPv4 interfaces). |
+| `BIND_ADDRESS` | String | `127.0.0.1` | Docker Compose only: host interface the container port is published on (`0.0.0.0` only behind a firewall or TLS proxy on another host). |
+| `DB_PATH` | String | `./data/sync.db` | Filesystem path to the SQLite database file. Automatically creates parent directories. |
+| `LOG_LEVEL` | String | `info` | Minimum log level for Pino logger (`trace`, `debug`, `info`, `warn`, `error`, `fatal`). |
+| `NODE_ENV` | String | Unset | Only `production` disables pretty logging; other values use `pino-pretty`. |
+| `MANAGEMENT_API_TOKEN` | String | None | Required management secret for dashboard login and `Authorization: Bearer` API requests except `GET /api/health`. |
+| `SESSION_TTL_HOURS` | Number | `24` | Lifetime of dashboard `HttpOnly` session cookies in hours (`1`–`168`). Invalid or non-positive values fall back to `24`. |
+| `SETTINGS_ENCRYPTION_KEY` | String | Unset | Optional but recommended. Any long random string (e.g. `openssl rand -base64 48`); encrypts the connection credentials (`connections.config`) and the `notification_config` setting at rest. See section 2. |
+| `TRUST_PROXY` | String | Unset | Set only behind a reverse proxy or tunnel: the proxy's IP/CIDR as seen by the service (comma-separated), or `true` if the port is reachable only through the proxy. Makes the failed-login limiter use the real client address from `X-Forwarded-For` and lets HTTPS `Secure` cookies and `Origin` checks honor `X-Forwarded-Proto` / `X-Forwarded-Host`. |
+| `RETENTION_COMPLETED_JOBS_HOURS` | Number | `24` | Age after which COMPLETED queue jobs are purged. Invalid or non-positive values use the default. |
+| `RETENTION_FAILED_JOBS_DAYS` | Number | `30` | Age after which FAILED queue jobs are purged. |
+| `RETENTION_LOGS_DAYS` | Number | `30` | Age after which `sync_logs` rows are purged. A value saved in the dashboard (`retention_config`) takes precedence. |
+| `RCLONE_REMOTE` | String | Unset | Compose-only, used by the optional `backup-offsite` service (`--profile offsite`): rclone destination such as `gdrive:sync-hub-backups`. Required when the profile is started. |
+| `RCLONE_INTERVAL` | Number | `3600` | Compose-only: seconds between off-site copy runs. |
+| `RCLONE_KEEP_DAYS` | Number | `30` | Compose-only: remote `sync-*.db` copies older than this many days are deleted. |
+| `ALLOW_CUSTOM_PROVIDER_HOSTS` | Boolean | `false` | By default the connections and settings APIs accept only `https://*.atlassian.net` (or `*.jira.com`) for Jira, `*.freshservice.com` / `*.freshdesk.com` for Freshworks, and HTTPS webhook URLs on public host names. Set to `true` for Jira Data Center or other self-hosted/internal hosts. Applies when connections or settings are saved; already stored ones keep working. |
+| `ALLOW_INSECURE_LOCAL` | Boolean string | `false` | Set `true` only for isolated development on `127.0.0.1`, `::1`, or `localhost`; allows missing tokens and skips dashboard login. |
+
+Generate the management secret with `openssl rand -hex 32`. The dashboard presents a login page (`/login`) that validates the management token via `POST /api/login` and stores an `HttpOnly`, `SameSite=Strict` session cookie in SQLite for `SESSION_TTL_HOURS` (default 24 hours). See [Deployment](deployment.md#2-environment-configuration) for startup and management authentication.
+
+Jira/Freshworks credentials (named connections) and alert settings are stored in SQLite through the dashboard/API. The service does not read `JIRA_*`, `FRESH_*`, or `ALERT_*` environment variables.
+
+### Logging Output Format by Environment
+
+As configured in [`src/server.ts`](../src/server.ts):
+
+- **Development (`NODE_ENV !== 'production'`)**: Logs are formatted with `pino-pretty` with colorized output, human-readable ISO timestamps, and formatted stack traces for local development and debugging.
+- **Production (`NODE_ENV=production`)**: Outputs structured, single-line JSON log events directly to `stdout`. This format is optimized for log shippers and aggregators (such as Datadog, Grafana Loki, AWS CloudWatch, and ELK Stack).
+
+```typescript
+// From src/server.ts
+const fastify = Fastify({
+  logger: {
+    level: process.env.LOG_LEVEL || 'info',
+    transport:
+      process.env.NODE_ENV !== 'production'
+        ? {
+            target: 'pino-pretty',
+            options: { colorize: true }
+          }
+        : undefined
+  }
+});
+```
+
+---
+
+## 2. Connections and Application Settings
+
+Jira and Freshworks credentials live in the `connections` table; alerting targets and other application settings are JSON records in the `settings` table. Both are defined in [`src/db/database.ts`](../src/db/database.ts) and are managed through the dashboard or REST API without restarts.
+
+```sql
+CREATE TABLE IF NOT EXISTS settings (
+  key TEXT PRIMARY KEY,
+  value TEXT NOT NULL,
+  updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
+);
+```
+
+Settings are retrieved and persisted using [`AppDatabase.getSetting`](../src/db/database.ts) and [`AppDatabase.setSetting`](../src/db/database.ts); connections use `getConnections`, `getConnection`, `saveConnection` and `deleteConnection`.
+
+**Encryption at rest.** When `SETTINGS_ENCRYPTION_KEY` is set, every `connections.config` value and the `notification_config` setting are stored as `enc:v1:<iv>:<tag>:<ciphertext>` (AES-256-GCM, key derived with scrypt). Credentials already stored as plaintext are encrypted on the next start. With a wrong or changed key the service refuses to start (`Stored credentials could not be decrypted; check SETTINGS_ENCRYPTION_KEY`): the key is checked against every encrypted connection and the encrypted `notification_config`. If the key is removed later, the service starts, but the encrypted connections cannot be read: their rules show `… cannot be read: SETTINGS_ENCRYPTION_KEY is required to read stored credentials; …` and are skipped, and the Connections tab lists them as **Configuration cannot be read** ([§2.1](#21-connections)); the encrypted `notification_config` cannot be read either, so no alert is sent ([§2.3](#23-alert--notification-configuration-notification_config)). Every start with the key encrypts all stored connections, so removing it normally stops every rule; only connections saved after the key was removed still work. Set the key again and restart ([Project Pitfalls §25](project-pitfalls.md)). Without the key, values stay plaintext and the service logs a warning at startup; the dashboard's Inbox also lists the missing key as a warning, counted in its badge, until the key is set. See [Database Schema](database.md).
+
+**Lost key.** What was encrypted with a lost key cannot be recovered; it has to be entered again. To move to a new key:
+
+1. Start the service without `SETTINGS_ENCRYPTION_KEY`.
+2. On the **Connections** tab, replace the configuration of every connection that cannot be read (or delete it); see [§2.1](#21-connections).
+3. On the **Alerts** tab, discard the saved destinations (**Discard saved destinations**); see [§2.3](#23-alert--notification-configuration-notification_config).
+4. Start the service with the new key. Everything saved without a key is stored in plaintext until then and is encrypted at this start. Add the alert destinations again.
+
+A connection or `notification_config` still encrypted with the old key makes the start with the new key fail with `Stored credentials could not be decrypted; check SETTINGS_ENCRYPTION_KEY`; start without the key again and finish steps 2 and 3. The legacy rows below do not block it.
+
+**Legacy settings.** Earlier versions kept one Jira and one Freshworks account in the `jira_config` and `fresh_config` settings rows. Those rows are no longer read. They are not migrated or deleted (and stay encrypted if a key is set): create connections instead, then assign them to your integrations. Startup does not check their encrypted values against the key, so a row encrypted with a lost key does not stop a start with a new key.
+
+### 2.1 Connections
+
+A connection is a named set of credentials for one Jira site or one Freshworks account. You can create several of each (for example two Jira sites, one Freshservice and one Freshdesk account). An integration rule picks exactly one Jira connection and one Freshworks connection; several integrations can share a connection. Connections are managed on the dashboard's **Connections** tab or through [`/api/connections`](api-reference.md#connections).
+
+Each connection is stored in the `connections` table as `{ id, type: 'jira' | 'fresh', name, config, createdAt, updatedAt }` ([`JiraConnection` / `FreshConnection`](../src/types/index.ts)); `config` is the JSON described below. Saving a connection (`POST` and `PUT`) always tests the credentials against the provider first, so a connection that cannot authenticate is never stored. The API never returns `apiToken` or `apiKey`; editing with a blank secret keeps the stored one, unless the Jira site URL or email, or the Freshworks domain or platform, changes: then the secret must be re-entered (`400` otherwise, before any provider call). The type of an existing connection cannot be changed.
+
+**A connection that cannot be read.** A connection whose stored configuration cannot be read (encrypted while `SETTINGS_ENCRYPTION_KEY` is not set, or not valid) stays listed: `GET /api/connections` returns it in its place as `{ id, name, type, createdAt, updatedAt, usedBy, unreadable: true, error }`, without `config`, where `error` is `<Jira|Freshworks> connection "<name>" (<id>) cannot be read: ` followed by the next step (see [§3.0](#30-connections-jiraconnectionid-freshconnectionid)). The **Connections** tab shows it as **Configuration cannot be read** with that message and offers **Replace configuration** (also opened by **Edit connection** on its polling item in the Inbox) and **Delete**, but no **Test** (`POST /api/connections/:id/test` answers `409` with the message). If the service only lacks the key the connection was saved with, start it with that key instead of replacing it.
+
+- **Replace configuration** (`PUT /api/connections/:id`, same body as an edit) replaces the whole configuration; nothing stored is reused. Every field is entered again and the secret is required (`400` on `config.apiToken` or `config.apiKey` otherwise: `Enter the API token: the stored configuration of this connection cannot be read`, or `Enter the API key: …`). The bot ID comes from the form or is filled in by the credential test, as for a new connection, so enter the old one when the bot is not the account the test signs in with.
+- A connection with links or non-rejected creation intents also needs `confirmSiteChange: true`: its old site cannot be compared with the new one, so the request answers `409` with `requiresConfirmation` before any provider call, and the dashboard asks **Replace connection configuration** first. Confirm only if it is the site those records were synchronized with; the connection's links then join the new site's group ([Project Pitfalls §18](project-pitfalls.md)).
+- The new configuration is tested like any other (`400` with the test error) and written only while the connection still cannot be read (`409 Connection was modified concurrently; retry the update` otherwise). Without the key it is stored in plaintext and encrypted at the next start with the key.
+- The wizard lists such a connection as a disabled option `<name> (cannot be read)`, which a new rule never preselects. A rule using it can still be saved disabled (so the **Integrations** toggle can disable it); saving it enabled answers `409 The rule cannot be saved enabled: <message>`.
+
+Deleting a connection that an integration references is refused with `409`. Changing the connections of an integration that already has links is refused with `409`; see [Integration rules](#3-integration-rules-configuration-model).
+
+Records are identified by connection plus key: `ABC-1` on two Jira connections are different issues, and ticket `#5` in Freshservice and in Freshdesk are different tickets. See [Sync Engine](sync-engine.md#connection-scoped-identity).
+
+Linking is 1:1 per site: a record linked, or being created, through one connection counts as linked for every other connection to the same site (Jira `baseUrl`; Freshworks domain and platform). A rule on a second connection to that site skips such a record instead of creating a duplicate, whatever its target account, so each record has one counterpart per site. To switch credentials (for example to a service account), edit the existing connection instead of adding a second one to the same site ([Project Pitfalls §18](project-pitfalls.md)).
+
+#### Jira connection (`type: 'jira'`)
+
+Typed by [`JiraConfig`](../src/types/index.ts).
+
+| Field | Type | Required | Description |
+| :--- | :--- | :--- | :--- |
+| `baseUrl` | string | Yes | Fully qualified URL of the Jira instance (e.g., `https://your-domain.atlassian.net`). |
+| `email` | string | Yes | Email address of the service account used for Jira Basic Auth. |
+| `apiToken` | string | Yes (on create) | Atlassian API token generated for the service account. |
+| `serviceAccountId` | string | Recommended | Jira Atlassian Account ID (`accountId`, e.g., `557058:c3029f64-...`) of the bot/service user. Filled in automatically from the credential test when left blank, and resolved again when the email changes while the ID stays the same. |
+| `apiGateway` | boolean | No (request only) | "Scoped API token / service account". When `true`, the server reads the site's cloud ID and routes REST calls through the Atlassian API gateway; see below. Not stored: send it on every update. |
+| `cloudId` | string | Read-only | Set by the server from `<baseUrl>/_edge/tenant_info` when `apiGateway` is `true`; a value in the request body is ignored. |
+
+##### Service account identity
+
+`serviceAccountId` identifies comments authored by the sync bot so copied comments do not bounce back. It belongs to the connection, so each Jira site has its own bot identity. Automatic polling reads ticket state without a webhook author; checksums, snapshots, and conflict policies govern field writes.
+
+```json
+{
+  "baseUrl": "https://company.atlassian.net",
+  "email": "jira-sync-bot@company.com",
+  "apiToken": "ATATT3xFfGF0...",
+  "serviceAccountId": "712020:00000000-0000-4000-8000-000000000001"
+}
+```
+
+##### Service accounts and scoped API tokens
+
+Atlassian [service accounts](https://support.atlassian.com/user-management/docs/manage-api-tokens-for-service-accounts/) can only use *scoped* API tokens, and scoped tokens only authenticate through the API gateway `https://api.atlassian.com/ex/jira/{cloudId}`; on the site URL Jira answers 401 (or empty results). Authentication stays Basic `email:token`, with the generated `…@serviceaccount.atlassian.com` email. OAuth 2.0 credentials are not supported.
+
+- Tick **Scoped API token / service account** on the connection (API: `config.apiGateway: true`) and keep `baseUrl` as the site URL (`https://<site>.atlassian.net`). The server reads the cloud ID anonymously from `https://<site>.atlassian.net/_edge/tenant_info` (HTTPS `*.atlassian.net` only, no redirects), stores it as `cloudId`, and tests the credentials through the gateway.
+- `baseUrl` stays the site URL: `/browse/` links written to Freshworks, the dashboard links and the site identity of the connection keep using it. Switching an existing connection between the site URL and the gateway on the same site does not need `confirmSiteChange` and may keep the stored token.
+- Create the token with the classic scopes `read:jira-work`, `write:jira-work` and `read:jira-user`. Granular scopes have been reported to reject issue and comment creation with "scope does not match".
+- The service account needs the same project roles (and, for Jira Service Management, agent access) as the user account it replaces; issues it cannot browse are invisible to polling and to creation recovery.
+- Jira Cloud only: Data Center has no gateway.
+
+### 2.2 Freshworks connection (`type: 'fresh'`)
+
+Typed by [`FreshConfig`](../src/types/index.ts).
+
+| Field | Type | Required | Description |
+| :--- | :--- | :--- | :--- |
+| `platform` | `'freshservice' \| 'freshdesk'` | Yes | Target Freshworks product API flavor (`freshservice` or `freshdesk`). Defaults to `freshservice`. |
+| `domain` | string | Yes | Domain of the Freshworks instance (e.g., `helpdesk.freshservice.com` or `company.freshdesk.com`). |
+| `apiKey` | string | Yes (on create) | Freshworks API key generated from an admin/agent profile. |
+| `serviceAgentId` | number | Required for Jira → Freshworks creation | Freshworks Agent User ID (numeric, e.g., `19001234567`) of the sync bot. Filled in automatically from the credential test when left blank. |
+
+#### Service agent identity
+
+`serviceAgentId` identifies notes authored by the sync bot and skips them during conversation synchronization. It belongs to the connection, so each Freshworks account has its own bot identity. It is not an assigned-agent filter for polling. Tickets created from Jira are raised with this agent as the requester unless a field mapping supplies `requester_id` or `email`; creation fails with a validation error when it is not set.
+
+```json
+{
+  "platform": "freshservice",
+  "domain": "company.freshservice.com",
+  "apiKey": "f8a7d90e6b5c4a3b2a1",
+  "serviceAgentId": 19001234567
+}
+```
+
+### 2.3 Alert & Notification Configuration (`notification_config`)
+
+Stored as an array of `AlertNotification` records under the existing encrypted setting key `'notification_config'`. Each record extends [`NotificationConfig`](../src/types/index.ts) with a UUID, name, and timestamps. On first access, an existing singleton configuration with a webhook becomes one saved record; subsequent reads keep its ID. Deleting the last record leaves an empty array.
+
+On **Alerts**, use **Add alert** to create a destination, or edit, delete, and test individual saved destinations. Polling status remains on **Settings**; provider credentials are on **Connections**. Webhook URLs are masked on reads; leaving the URL empty while editing preserves that record’s saved URL. Creating a destination requires a webhook URL, including when disabled.
+
+| Field | Type | Default | Description |
+| :--- | :--- | :--- | :--- |
+| `id` | UUID | Generated | Stable record identifier. |
+| `name` | string | Required | Display name (1–120 characters). |
+| `createdAt`, `updatedAt` | ISO timestamp | Generated | Record creation and last update times. |
+| `enabled` | boolean | Required | Enables automatic delivery for this destination. |
+| `channel` | `'SLACK' \| 'TEAMS' \| 'DISCORD' \| 'GENERIC_WEBHOOK'` | `'SLACK'` | Target alerting webhook protocol and message formatting. |
+| `webhookUrl` | string | `""` | Incoming webhook target endpoint URL. |
+| `notifyOnFailure` | boolean | `true` | When explicitly `false`, `sendFailureAlert()` sends nothing. |
+| `notifyOnPermanentFailOnly` | boolean | `true` | Unless explicitly `false`, only alerts flagged `permanent` are sent: fatal and exhausted queue jobs, the first authentication rejection of a job, and a server crash. Per-attempt sync-handler failures are not flagged and are dropped; set `false` to receive them as well. |
+
+Alerts come from the queue worker (fatal errors, exhausted jobs, and one alert on the first authentication rejection of a job), from the process crash handler (an `uncaughtException` or `unhandledRejection` sends a permanent "Sync server crashed" alert before shutdown) and from the sync handlers (every caught failure, before the job is retried). Dispatch checks `enabled`, `webhookUrl`, `notifyOnFailure`, `notifyOnPermanentFailOnly`, the per-entity deduplication window and a rate cap separately for each destination. All matching enabled destinations receive the failure; a failed or slow destination does not block the others. Delivery is non-blocking: `sendFailureAlert()` queues the webhook call and returns without waiting for it, and a failed delivery does not start a deduplication window.
+
+**Saved destinations that cannot be read.** The stored value cannot be read when it is encrypted while `SETTINGS_ENCRYPTION_KEY` is not set, or does not decrypt, parse or have the expected shape (an array of objects with a string `id`, or the legacy single object; any `webhookUrl` a string). A missing row or JSON `null` means no destinations. The service then writes nothing to the setting and sends no failure alert: `sendFailureAlert()` never fails its caller, logs the reason once and returns `false`. The reason is `Alert destinations cannot be read, so no failure alert is sent: ` followed by `SETTINGS_ENCRYPTION_KEY is required to read stored credentials; start the service with the key they were saved with, or discard them on the Alerts tab`, or `their stored configuration is not valid; discard them on the Alerts tab, or restore the database from a backup`. Health (`GET /api/health/details`) reports it as a problem in area `alerts` (status `degraded`, also during a maintenance pause) and the Inbox as an error in its **Service** group, each with a button that opens the **Alerts** tab.
+
+- `GET /api/notifications` answers `{ notifications: [], unreadable: true, error }`; the other notification routes (`/api/settings/notifications`, `/api/notifications/:id` and the create and test routes) answer `409` with the reason before reading or writing anything.
+- The **Alerts** tab (reloaded each time it is opened) shows the reason with **Discard saved destinations** and disables **Add alert**. Discarding (`POST /api/notifications/discard`, after the confirmation **Discard alert destinations**) replaces them with none, so destinations can be added again; their webhook URLs are lost. While the destinations can be read it answers `409 Alert destinations can be read; delete them one at a time`.
+- If the service only lacks the key they were saved with, start it with that key instead of discarding them.
+
+### 2.4 Data Retention (`retention_config`)
+
+`{ "logsDays": 14 }`, saved from Settings → Data retention or `POST /api/settings/retention`. Not a secret and never encrypted.
+
+- `logsDays` is an integer from 1 to 365. The effective value is the saved setting, then `RETENTION_LOGS_DAYS`, then 30.
+- It applies at the next hourly purge, no restart needed. Lowering it permanently deletes older `sync_logs` rows at that purge.
+- `RETENTION_COMPLETED_JOBS_HOURS` and `RETENTION_FAILED_JOBS_DAYS` stay environment-only.
+
+### 2.5 Database Backups (`backup_config`)
+
+`{ "enabled": true, "intervalHours": 24, "keep": 7 }`, saved from Settings → Database backup or `POST /api/settings/backup`. Not a secret and never encrypted.
+
+- Defaults: enabled, every 24 hours, keep 7. `intervalHours` is an integer from 1 to 168, `keep` from 1 to 90.
+- A timer checks every 10 minutes and backs up when the newest backup is older than `intervalHours`. Changes apply without a restart.
+- Backups go to `backups/` next to `DB_PATH`. Downloads need `SETTINGS_ENCRYPTION_KEY`. See [Deployment](deployment.md#database-backups) for off-site copies and restore.
+
+#### Alert Channel Payloads
+- **Slack**: Sends a rich Slack Block Kit message card with error traces, entity key, trigger source, and red danger accent (`#ef4444`).
+- **Microsoft Teams**: Sends an Office 365 Connector `MessageCard` with structured key-value section facts.
+- **Discord**: Sends a rich embed with the entity key, trigger source, sanitized error, and timestamp. Payload text is bounded to Discord limits and mentions are disabled.
+- **Generic Webhook**: Sends a clean JSON payload (`POST`) with fields `{ event: "sync_failure", title, message, entityKey, triggerSource, error, timestamp }`.
+- **Deduplication Rate Limit**: For each saved destination, automatically suppresses duplicate alerts for the same entity and error signature within a 2-minute (120,000 ms) window to prevent webhook floods during network outages.
+- **Per-Destination Cap**: At most 10 alerts are sent per destination per 10-minute window. Further alerts are dropped and counted; the next alert sent after the window ends carries a note with the number suppressed.
+
+Create via `POST /api/notifications` (edit via `PUT /api/notifications/:id`):
+
+```json
+{
+  "name": "Operations Slack",
+  "enabled": true,
+  "channel": "SLACK",
+  "webhookUrl": "https://hooks.slack.com/services/T00000000/B00000000/XXXXXXXXXXXXXXXXXXXXXXXX",
+  "notifyOnFailure": true,
+  "notifyOnPermanentFailOnly": true
+}
+```
+
+### 2.6 Maintenance Pause (`maintenance_paused`)
+
+`{ "paused": true, "since": "2026-11-05T14:00:00.000Z", "resumedAt": null }`, set from Settings → Maintenance pause (or the **Resume sync** button of the dashboard banner) or `POST /api/settings/maintenance` with `{ "paused": true }` or `{ "paused": false }`. Not a secret and never encrypted.
+
+- While paused, polling starts no pass, the queue worker claims no job and historical migrations wait before their next page or item (an item already being synced finishes, like a running queue job); starting a migration returns 409 (a dry run is allowed). Rules keep their `enabled` flag.
+- Manual pushes, resyncs, retries, manual sync, creation-intent resolutions and the initial sync of a manual link are accepted and wait in the queue. Waiting jobs use no attempts, and polling checkpoints do not move, so the first cycle after the resume catches up the paused window. Poll Now (`POST /api/integrations/:id/poll`) is refused with 409 instead, and so is a manual link with pairing artifacts (the default), whose artifacts are written to Jira and Freshworks inside the request; a link without them is accepted.
+- `since` is when the current pause began; `resumedAt` is when the last pause ended (health counts polling and queue waits from it after a resume).
+- Read on every check: a pause or resume applies at once and survives restarts. A missing or invalid row means not paused.
+- See [Deployment](deployment.md#maintenance-windows) for a maintenance-window procedure and [Project Pitfalls §23](project-pitfalls.md).
+
+---
+
+## 3. Integration Rules Configuration Model
+
+Integration rules define how a specific Jira Project and Issue Type pair maps to a Freshworks ticket category or department. They are persisted in the `integrations` table in [`src/db/database.ts`](../src/db/database.ts) and modeled by [`IntegrationRule`](../src/types/index.ts).
+
+```typescript
+export interface IntegrationRule {
+  id: string;
+  name: string;
+  enabled: boolean;
+  jiraConnectionId?: string | null;
+  freshConnectionId?: string | null;
+  jiraProjectKey: string;
+  jiraIssueType: string;
+  freshTicketType?: string;
+  freshDepartmentId?: number;
+  freshGroupId?: number;
+  direction: SyncDirection;
+  conflictResolution: ConflictResolution;
+  statusMappings: StatusMappingItem[];
+  priorityMappings: PriorityMappingItem[];
+  userSync: UserSyncConfig;
+  fieldMappings: FieldMapping[];
+  issueLinking: IssueLinkingConfig;
+  subtaskSync: SubtaskSyncConfig;
+  syncComments: boolean;
+  syncAttachments: boolean;
+  syncOnlyPublicAttachments?: boolean;
+  syncInternalNotes: boolean;
+  syncInlineImages: boolean;
+  pairingCommentEnabled?: boolean;
+  technicalSignaturesEnabled?: boolean;
+  jiraUnflaggedCommentVisibility?: 'INTERNAL' | 'PUBLIC';
+  jiraCustomFieldForTicketId?: string;
+  freshCustomFieldForIssueKey?: string;
+  freshResolveFields?: FreshResolveField[];
+  freshBypassMandatoryOnResolve?: boolean;
+  filterJiraJql?: string;
+  triggerFilters?: TriggerFiltersConfig;
+  workingOnWeekends?: boolean;
+  workingHoursFrom?: string;
+  workingHoursTo?: string;
+  resyncChecks?: boolean;
+  pollingIntervalSeconds?: number;
+  linkedSweep?: { activeEnabled: boolean; activeIntervalMinutes: number; closedEnabled: boolean; closedIntervalMinutes: number };
+  createdAt: string;
+  updatedAt: string;
+}
+```
+
+### 3.0 Connections (`jiraConnectionId`, `freshConnectionId`)
+Each rule references one [Jira connection](#21-connections) and one [Freshworks connection](#22-freshworks-connection-type-fresh) by ID (columns `jira_connection_id`, `fresh_connection_id`). `null` or absent means unassigned.
+
+- `POST /api/integrations` validates that each ID exists and has the right type (`400` otherwise), and an **enabled** rule requires both (`400`). The type comes from the connection row, so a connection that cannot be read still counts; only an enabled rule reads the configurations, and is refused with `409 The rule cannot be saved enabled: <message>` when one cannot be read.
+- A rule without both connections is skipped by polling and sync until they are assigned; its polling state shows `No Jira/Freshworks connection assigned`. Integrations that existed before connections were introduced start in this state. A rule whose connection cannot be read is skipped the same way, and its polling state shows `<Jira|Freshworks> connection "<name>" (<id>) cannot be read: ` followed by the next step: `SETTINGS_ENCRYPTION_KEY is required to read stored credentials; start the service with the key they were saved with, or replace its configuration on the Connections tab`, or `its stored configuration is not valid; replace its configuration on the Connections tab, or restore the database from a backup`. When one connection is damaged, other rules keep running; when the key was removed, normally no rule runs (see **Encryption at rest** in [§2](#2-connections-and-application-settings), and [§2.1](#21-connections) for replacing the configuration).
+- Once the rule has links, its connections cannot be changed (`409`): link identity is scoped by connection, so unlink the records or delete the integration first. Assigning connections to a rule that has none (including one with links from before connections existed) is allowed and stamps those existing links with the chosen connections; if that would collide with links already stored for the connection, the request fails with `409`. Any connection change is also refused with `409` while a sync job or historical migration of the rule is running, and moving away from an existing connection is refused while the rule has non-rejected creation intents (resolve or reject them first).
+- The Freshservice/Freshdesk ticket-type check uses the platform of the chosen Freshworks connection.
+- Export omits both IDs and import (and external import of a new rule) leaves them unassigned; reassign them on the target instance. Replacing an existing rule through external import keeps its connections.
+
+### 3.1 Direction (`direction`)
+Specifies which way the synchronization flow operates:
+- `BIDIRECTIONAL`: Full two-way sync. Changes in Jira mirror to Freshworks, and changes in Freshworks mirror to Jira.
+- `JIRA_TO_FRESH`: One-way sync. Jira issues create and update Freshworks tickets; inbound Freshworks events are ignored.
+- `FRESH_TO_JIRA`: One-way sync. Freshworks tickets create and update Jira issues; inbound Jira events are ignored.
+
+### 3.2 Conflict Resolution (`conflictResolution`)
+Controls precedence when concurrent changes occur on both systems:
+- `LAST_WINS` (Default): Compares SHA-256 state hashes and update timestamps. The most recent modification updates the opposite platform.
+- `JIRA_WINS`: Suppresses Freshworks-to-Jira field writes on linked records; enabled comment and attachment synchronization continues.
+- `FRESH_WINS`: Suppresses Jira-to-Freshworks field writes on linked records; enabled comment and attachment synchronization continues.
+
+### 3.3 Feature Flags & Toggles
+Stored as boolean integer columns in SQLite:
+
+| Flag Name | DB Column | Default | Description |
+| :--- | :--- | :--- | :--- |
+| `syncComments` | `sync_comments` | `1` (true) | Synchronize public replies and user comments bidirectionally. |
+| `syncAttachments` | `sync_attachments` | `1` (true) | Mirror files, attachments, and logs between systems. |
+| `syncOnlyPublicAttachments`| `sync_only_public_attachments`| `0` (false) | When enabled, only public attachments are synced; internal files are skipped. |
+| `syncInternalNotes` | `sync_internal_notes` | `1` (true) | Map Jira internal comments (`jsdPublic: false`) to Freshservice private notes. |
+| `syncInlineImages` | `sync_inline_images` | `1` (true) | Extract inline images from Jira ADF / Freshworks HTML and embed reciprocally. |
+| `pairingCommentEnabled` | `pairing_comment_enabled` | `1` (true) | Automatically post a pairing confirmation comment/note containing the reciprocal ticket link and anti-loop token upon initial creation. |
+| `jiraUnflaggedCommentVisibility` | `jira_unflagged_comment_visibility` | `'INTERNAL'` | Visibility of Jira comments that have no `sd.public.comment` property: `INTERNAL` (private note) or `PUBLIC`. Restricted comments are always internal; explicit flags are always honored. |
+| `technicalSignaturesEnabled` | `technical_signatures_enabled` | `1` (true) | Include technical signatures in newly synced comments and Freshworks attachment notes. |
+| `freshBypassMandatoryOnResolve` | `fresh_bypass_mandatory_on_resolve` | `0` (false) | Send `bypass_mandatory=true` on the Jira-to-Freshservice update that resolves or closes a ticket (see [3.5.1](#351-resolve-and-close-fields-freshresolvefields-freshbypassmandatoryonresolve)). The list `freshResolveFields` is stored as JSON in `fresh_resolve_fields`. |
+
+Disabling technical signatures requires correctly configured bot accounts on the relevant target systems for loop prevention. The setting affects only future messages; existing messages are not changed. An uncertain write is not automatically republished and may require manual review. Pairing comments, creation and task markers, and recovery filenames are unaffected.
+
+`freshTicketType` selects the ticket type for new records and routing. Freshservice incident creation uses the ticket API. Freshservice Service Request creation is not supported: its catalog API needs an item and item-specific fields, and safely recovering an uncertain create requires a separate idempotency design. Such requests fail before a create is attempted. Existing Service Requests may still sync to Jira. Freshdesk types use its regular ticket API.
+
+### 3.4 Dynamic Field Mappings (`fieldMappings`)
+Configured as an array of [`FieldMapping`](../src/types/index.ts) objects.
+
+```typescript
+export interface FieldMapping {
+  id?: string;
+  jiraField: string;
+  freshField: string;
+  direction: SyncDirection;
+  valueMapping?: ValueMapping[];
+  defaultValueOnCreate?: string;
+  syncOnCreate?: boolean;
+  syncOnUpdate?: boolean;
+  emptyFallback?: string;
+}
+```
+
+- **Conversion**: Mappers apply `valueMapping` when present and convert the Jira `description` field from ADF to HTML based on its field name. The former `transformType` property was removed; old exports that still contain it import fine (the key is dropped).
+- **Lifecycle Control**:
+  - `syncOnCreate` (boolean, default: `true`): If `false`, the field is ignored during initial ticket creation.
+  - `syncOnUpdate` (boolean, default: `true`): If `false`, subsequent modifications will not overwrite the destination field.
+  - `defaultValueOnCreate` (string): Applied **only** during initial ticket/issue creation if the source field is blank. It never overwrites values on updates.
+  - `emptyFallback` (string): Fallback string used whenever the source field is empty or `null` during any sync event.
+- **Value Mappings (`valueMapping`)**: Array of `{ from: string, to: string }` pairs for mapping discrete choices (e.g., custom dropdowns).
+- Standard Freshworks fields such as `group_id`, `department_id`, `responder_id`, `requester_id`, `email`, `category`, `sub_category`, `item_category`, `status`, `priority`, and `type` are sent as top-level fields. Other names go under `custom_fields`. Prefix a name with `custom_fields.` to explicitly select a custom field with a standard-looking name (for example, Freshdesk `custom_fields.category`). Configured target values must be valid for the selected provider.
+
+```json
+[
+  {
+    "jiraField": "summary",
+    "freshField": "subject",
+    "direction": "BIDIRECTIONAL",
+    "syncOnCreate": true,
+    "syncOnUpdate": true
+  },
+  {
+    "jiraField": "description",
+    "freshField": "description",
+    "direction": "BIDIRECTIONAL"
+  },
+  {
+    "jiraField": "customfield_10020",
+    "freshField": "cf_environment",
+    "direction": "BIDIRECTIONAL",
+    "defaultValueOnCreate": "Production",
+    "valueMapping": [
+      { "from": "Prod", "to": "Production" },
+      { "from": "Staging", "to": "Staging" },
+      { "from": "Dev", "to": "Development" }
+    ]
+  }
+]
+```
+
+### 3.5 Status Mappings (`statusMappings`)
+Modeled by [`StatusMappingItem`](../src/types/index.ts).
+
+```typescript
+export interface StatusMappingItem {
+  jiraStatus: string;
+  freshStatus: number | string;
+  direction?: SyncDirection;
+  isCreationDefault?: boolean;
+}
+```
+
+- **Freshworks Status Codes**: `2` (Open), `3` (Pending), `4` (Resolved), `5` (Closed).
+- **Initial Creation Default (`isCreationDefault`)**: Exactly one mapping entry can be designated as `isCreationDefault: true`. When a new ticket is generated from a Jira issue, [`resolveJiraStatusToFresh`](../src/services/sync/statusPriorityMapping.ts) assigns this default initial status (a mapping with `direction: 'FRESH_TO_JIRA'` is not used as the creation default), ensuring proper ticket intake lifecycle without triggering premature workflow transitions.
+
+```json
+[
+  { "jiraStatus": "To Do", "freshStatus": 2, "isCreationDefault": true },
+  { "jiraStatus": "In Progress", "freshStatus": 3, "isCreationDefault": false },
+  { "jiraStatus": "Resolved", "freshStatus": 4, "isCreationDefault": false },
+  { "jiraStatus": "Done", "freshStatus": 5, "isCreationDefault": false }
+]
+```
+
+#### 3.5.1 Resolve and Close Fields (`freshResolveFields`, `freshBypassMandatoryOnResolve`)
+A Freshservice instance can reject `{ "status": 4 }` with HTTP 400 (for example `Business Rules Violated - Resolution Note is required`). The queue does not retry 400, so the ticket stays open while the Jira issue is done. Two optional settings address this:
+
+```json
+{
+  "freshResolveFields": [{ "field": "resolution_notes", "value": "Resolved in Jira {{jiraKey}}" }],
+  "freshBypassMandatoryOnResolve": false
+}
+```
+
+- **When they apply**: only on the Jira-to-Freshworks update that sets status `4` (Resolved) or `5` (Closed). Other updates are unchanged. Creating a ticket directly in Resolved or Closed is not covered.
+- **`freshResolveFields`** (at most 20 rows): `field` is a Freshworks field name classified like a field-mapping target (`resolution_notes` is a top-level field; `custom_fields.<name>` or an unknown name is a custom field). `value` is fixed text; `{{jiraKey}}` is replaced with the Jira issue key. `status`, `subject`, `title` and `description` are rejected because the engine owns them.
+- **Existing values are kept**: a field that already has a value in the ticket is not overwritten, and a field mapping that sets the same field in that update wins over the fixed value.
+- **`freshBypassMandatoryOnResolve`**: sends `?bypass_mandatory=true` with that update. Freshservice only; it needs an admin API key and skips mandatory fields and business rules.
+- Required fields differ per instance, and business rules are only visible in the 400 response, so the fields to configure must be found by trying a resolve on the instance.
+
+### 3.6 Priority Mappings (`priorityMappings`)
+Modeled by [`PriorityMappingItem`](../src/types/index.ts).
+
+- **Freshworks Priority Codes**: `1` (Low), `2` (Medium), `3` (High), `4` (Urgent).
+- Maps textual Jira priorities (e.g., `Highest`, `High`, `Medium`, `Low`, `Lowest`) to numeric Freshworks priorities.
+
+```json
+[
+  { "jiraPriority": "Lowest", "freshPriority": 1 },
+  { "jiraPriority": "Low", "freshPriority": 1 },
+  { "jiraPriority": "Medium", "freshPriority": 2 },
+  { "jiraPriority": "High", "freshPriority": 3 },
+  { "jiraPriority": "Highest", "freshPriority": 4 }
+]
+```
+
+### 3.7 User & Assignee Synchronization (`userSync`)
+Modeled by [`UserSyncConfig`](../src/types/index.ts).
+
+```typescript
+export interface UserSyncConfig {
+  autoMapByEmail: boolean;
+  userMappings: UserMappingItem[];
+  fallbackJiraAccountId?: string;
+  fallbackFreshUserId?: number;
+}
+```
+
+1. **Explicit Mappings (`userMappings`)**: Checks if the user's `jiraAccountId` or `freshUserId` is explicitly registered in the mapping table.
+2. **Dynamic Email Lookup (`autoMapByEmail`)**: If `autoMapByEmail` is `true`, the engine looks up a Freshworks agent by the Jira assignee's e-mail address (`freshClient.findAgentByEmail`). It applies only to Jira → Freshworks; Freshworks → Jira uses only `userMappings` and `fallbackJiraAccountId`. Jira Cloud often hides `emailAddress` for privacy; the lookup is then skipped and explicit `userMappings` are needed. It is off by default for new and imported rules (dashboard: **Features → Match Assignee by E-mail**); rules saved earlier keep their stored value. An explicit Assignee row in Field Mappings takes precedence over the whole resolver.
+3. **Fallback Assignees**:
+   - `fallbackFreshUserId`: Assigned in Freshworks if the Jira assignee has no matching Freshworks account.
+   - `fallbackJiraAccountId`: Assigned in Jira if the Freshworks responder has no matching Jira account.
+4. **Unassigning is not propagated**: if the source record has no assignee and no fallback is configured, the target's assignee is left unchanged; it is never cleared.
+
+```json
+{
+  "autoMapByEmail": true,
+  "fallbackJiraAccountId": "557058:c3029f64-...",
+  "fallbackFreshUserId": 19000987654,
+  "userMappings": [
+    {
+      "jiraAccountId": "557058:abc...",
+      "jiraEmail": "alex@company.com",
+      "freshUserId": 19000111222,
+      "freshEmail": "alex@company.com"
+    }
+  ]
+}
+```
+
+### 3.8 Trigger Filters (`triggerFilters`)
+Modeled by [`TriggerFiltersConfig`](../src/types/index.ts) and evaluated in [`matchesTriggerFilters`](../src/services/sync/triggerFilters.ts). Configurable visually in Stage 3 of the Integration Wizard.
+
+Trigger filters allow granular qualification inside the sync handler after polling enqueue, source hydration, and lock acquisition, before destination writes:
+- `jiraFilters`: Conditions evaluated against incoming Jira issue data.
+- `freshFilters`: Conditions evaluated against incoming Freshworks ticket data.
+
+#### Scoped Structure (`all`, `newItems`, `synced`)
+Filters support lifecycle scoping for both platforms (or a legacy flat array):
+- `all`: Conditions evaluated for all tickets (both initial creation and subsequent updates).
+- `newItems`: Conditions evaluated **only** when creating an initial link (`sync_links` entry does not exist).
+- `synced`: Conditions evaluated **only** when updating an already-linked ticket.
+
+Exception for `all` and `synced`: the run that completes a creation recovered after a lost response ignores the source side's filters (and `filterJiraJql`) once; see [Sync Engine → Trigger Filters](sync-engine.md#8-trigger-filters).
+
+Only the filters of the side a change comes from are evaluated, and the engine does not copy labels or tags to the other side. A condition in `all` or `synced` therefore blocks updates from the other side for records created there; for two-way escalation keep the qualifying condition in `newItems` only. See [Sync Engine → Which side's filters apply](sync-engine.md#which-sides-filters-apply).
+
+#### Condition Structure
+| Field | Type | Description |
+| :--- | :--- | :--- |
+| `field` | string | Target field name (e.g., `labels`, `status`, `priority`, `components`, `thirdparty_vendor`). |
+| `operator` | `'CONTAINS' \| 'NOT_CONTAINS' \| 'EQUALS' \| 'NOT_EQUALS' \| 'STARTS_WITH' \| 'IN' \| 'IS_EMPTY' \| 'IS_NOT_EMPTY'` | Evaluation operator. `NOT_CONTAINS` passes when no value contains the text (and when the field is empty); `IN` takes a comma-separated list and matches any item exactly; `IS_EMPTY` / `IS_NOT_EMPTY` ignore `value`. |
+| `value` | string | Target value to test against (case-insensitive). |
+
+#### Groups (AND / OR)
+A scope list may also contain groups `{ "match": "ALL" | "ANY", "conditions": [...] }`. `ALL` requires every child to match, `ANY` at least one. The top-level list stays an implicit AND, and `all` is still combined with the scoped list by AND. Groups nest at most two levels (group → subgroup → conditions only). The API rejects deeper nesting, empty groups and unknown operators with `400`. Existing flat filters work unchanged.
+
+```json
+{
+  "jiraFilters": {
+    "newItems": [
+      { "field": "labels", "operator": "CONTAINS", "value": "escalate" },
+      {
+        "match": "ANY",
+        "conditions": [
+          { "field": "status", "operator": "EQUALS", "value": "Open" },
+          { "field": "priority", "operator": "IS_EMPTY", "value": "" }
+        ]
+      }
+    ]
+  }
+}
+```
+
+This reads as `labels CONTAINS "escalate" AND (status EQUALS "Open" OR priority IS_EMPTY)`; the same text appears in skip reasons and the rule preview. In the wizard (Stage 3) filter rows are edited inline; "+ group" adds an `ANY` group, each group has an "all of / any of" selector, and subgroups go one level deep.
+
+```json
+{
+  "jiraFilters": {
+    "all": [
+      { "field": "labels", "operator": "CONTAINS", "value": "freshservice-integration" }
+    ],
+    "newItems": [],
+    "synced": []
+  },
+  "freshFilters": {
+    "all": [],
+    "newItems": [
+      { "field": "status", "operator": "CONTAINS", "value": "Pending Third-Party" },
+      { "field": "thirdparty_vendor", "operator": "CONTAINS", "value": "Acme Vendor" }
+    ],
+    "synced": [
+      { "field": "thirdparty_vendor", "operator": "CONTAINS", "value": "Acme Vendor" }
+    ]
+  }
+}
+```
+
+### 3.9 Subtask Synchronization & Remote Issue Linking
+
+#### Subtask Sync (`subtaskSync`)
+Modeled by [`SubtaskSyncConfig`](../src/types/index.ts).
+- `enabled`: When `true`, Jira Sub-tasks mirror into Freshservice child Tasks, and Freshservice tasks mirror back into Jira subtasks ([`synced_tasks` table](../src/db/database.ts)).
+- `jiraSubtaskTypeName`: The Jira issue type name used when creating new subtasks (e.g., `"Sub-task"`).
+
+#### Remote Issue Linking (`issueLinking`)
+Modeled by [`IssueLinkingConfig`](../src/types/index.ts).
+- `syncRemoteLinks`: When `true`, automatically adds a clickable Jira Remote Web Link pointing directly to the Freshworks ticket URL (`https://<domain>/helpdesk/tickets/<id>`).
+- `freshCustomFieldForJiraLink`: Optional Freshworks custom field key (e.g., `cf_jira_link`) populated with the full URL to the Jira issue.
+- `jiraCustomFieldForFreshLink`: Optional Jira custom field populated with the Freshworks ticket URL.
+
+### 3.10 Reciprocal Custom Field Keys
+- `jiraCustomFieldForTicketId`: Jira custom field key (e.g., `customfield_10185`) that stores the integer ID of the linked Freshworks ticket.
+- `freshCustomFieldForIssueKey`: Freshworks custom field key (e.g., `jira_issue_key` or `cf_jira_key`) that stores the string key of the linked Jira issue (e.g., `"SD-104"`).
+
+### 3.11 Query Filters
+- `filterJiraJql`: Evaluated by the sync handler through Jira `/jql/match`, including when migration invokes the handler. It does not replace the migration search query; pass `query` to select migration candidates.
+- Freshworks-side qualification: use `triggerFilters.freshFilters` to qualify sync events and the migration request `query` to select backfill candidates. The former `filterFreshCondition` property was removed; old exports that still contain it import fine (the key is dropped).
+
+---
+
+### 3.12 Operating Schedule & Reconciliation
+
+| Field | Default | Behavior |
+|---|---|---|
+| `workingOnWeekends` | `true` | Set `false` to postpone automatic processing on Saturday/Sunday (UTC). |
+| `workingHoursFrom`, `workingHoursTo` | Unset | UTC `HH:mm` window, start inclusive and end exclusive. Both values are needed; overnight windows such as `22:00`–`06:00` are supported; equal values mean no hour restriction (weekend setting still applies). |
+| `resyncChecks` | `false` | Sweep active linked pairs every cycle, whatever `linkedSweep.activeIntervalMinutes` says. Closed pairs keep their own interval. |
+| `linkedSweep` | Active: enabled, 15 min. Closed: enabled, 1440 min | Linked-record sweep per group: `activeEnabled`, `activeIntervalMinutes`, `closedEnabled`, `closedIntervalMinutes` (1–10080 minutes). A pair is closed when the Freshworks ticket is Resolved/Closed and the Jira issue is in a Done status; see [Scheduled Synchronization](polling.md#linked-record-checks). In the wizard: "Re-check linked tickets"; "Every check" for active tickets sets `resyncChecks`. |
+| `pollingIntervalSeconds` | `120` | Discovery interval in seconds; API accepts integers 30–86400. Omitted edits preserve the stored value. |
+
+Outside the operating window, `ScheduleDeferredError` causes the queue to postpone the job until the next allowed time without consuming a retry attempt. Manual sync and historical migration bypass schedule checks. Rule enablement, direction, and trigger filters still apply (trigger filters except for the run that completes a recovered creation, see [Project Pitfalls §5](project-pitfalls.md#5-creation-snapshots-and-recovery)).
+
+See [Scheduled Synchronization](polling.md) for automatic discovery, checkpoints, and linked-record sweeps. Initial activation picks up recent changes; historical backfill remains a separate migration action.
+
+`POST /api/integrations/:id/resync` explicitly scans existing links using the conflict policy to choose a source. It returns immediately with `{ total, queued, alreadyQueued }` after queuing one background `RESYNC_LINK` job per link. See [Sync Engine](sync-engine.md#16-operating-schedule--reconciliation).
+
+`POST /api/integrations/:id/poll` (the **Poll now** button of a rule row) runs the rule's next discovery cycle now instead of after `pollingIntervalSeconds`. Unlike manual sync it does not bypass the operating window: outside it the request returns 409 with the next window, and so it does for a disabled rule, missing connections or one that cannot be read, a rate-limited site or the maintenance pause. See [Scheduled Synchronization](polling.md#poll-now).
+
+---
+
+## 4. Setup Wizard (Dashboard UI)
+
+The web dashboard UI includes an interactive 6-stage setup modal ([`public/index.html`](../public/index.html), code in [`src/web/parts/wizard/`](../src/web/parts/wizard)) to configure integration rules without manual JSON authoring:
+
+```
+┌────────────────────────────────────────────────────────────────────────────────────────────┐
+│                               Integration Rule Setup Wizard                                │
+├───────────────┬──────────────┬───────────────┬───────────────┬────────────────┬────────────┤
+│ 1. General    │ 2. Features  │ 3. Filters    │ 4. Statuses   │ 5. Priorities  │ 6. Fields  │
+└───────────────┴──────────────┴───────────────┴───────────────┴────────────────┴────────────┘
+```
+
+1. **Stage 1 — General & Direction**: Choose the **Jira connection** and the **Freshworks connection** (create them first on the **Connections** tab; the project, issue type, status, priority, user and field pickers load their options from the selected connections and reload when the selection changes). Then configure rule name, target Jira Project Key (e.g., `IT`), Jira Issue Type (e.g., `Incident`), sync direction (`BIDIRECTIONAL`, `JIRA_TO_FRESH`, `FRESH_TO_JIRA`), and conflict resolution strategy (`LAST_WINS`, `JIRA_WINS`, `FRESH_WINS`). Wizard labels name the platform of the selected Freshworks connection (Freshservice or Freshdesk). The Freshworks ticket type list comes from that connection's `ticket_type` field; only Freshservice falls back to `Incident` / `Service Request` while metadata is unavailable. A saved type the connection does not offer stays selected but is marked as not available, with a warning. Switching from one Freshworks connection to another clears the ticket type, department and group, because they belong to one instance; assigning a first connection to a rule keeps them.
+2. **Stage 2 — Features, Subtasks & Linking**: Toggle synchronization for comments & private notes, file attachments, Jira clickable remote web links, and subtask-to-task mirroring with Jira subtask type name definition.
+3. **Stage 3 — Trigger Filters**: Define dual-column qualification criteria for Jira (left) and Freshworks (right) partitioned into `ALL`, `NEW items`, and `SYNCED items` lifecycle scopes, with optional AND/OR groups.
+4. **Stage 4 — Status Mapping Matrix**: Dynamic row builder pairing Jira statuses (dropdown with project statuses) with Freshworks status codes (`2: Open`, `3: Pending`, `4: Resolved`, `5: Closed`). Includes a **"Set Default"** toggle to designate the initial creation status. Below the matrix, a **"Fields on resolve / close"** block edits `freshResolveFields` and the **"Bypass mandatory fields"** checkbox (see [3.5.1](#351-resolve-and-close-fields-freshresolvefields-freshbypassmandatoryonresolve)).
+5. **Stage 5 — Priority Mapping Matrix**: Define mappings between Jira priority names (dropdown with project priorities) and Freshworks priority numbers (`1: Low`, `2: Medium`, `3: High`, `4: Urgent`).
+6. **Stage 6 — Field Mappings**: Map standard and custom fields (e.g., `summary` ⟷ `subject`, `description` ⟷ `description`, `customfield_10010` ⟷ `cf_asset_tag`) along with individual sync direction controls (`↔`, `→`, `←`).
+
+### 4.1 Rule templates
+
+A new rule (not an edited one or a copy of one) can start from a template in Stage 1 (`GET /api/integrations/templates`, [`src/services/setup/ruleTemplates.ts`](../src/services/setup/ruleTemplates.ts)):
+
+| Template | Direction | Jira issue type (first the project offers) | Freshworks type | Trigger filters |
+|---|---|---|---|---|
+| ITSM incident | `BIDIRECTIONAL` | Incident, `[System] Incident`, Task | Incident | none |
+| Service request | `FRESH_TO_JIRA` | Service Request, `[System] Service request`, Task | Service Request | none |
+| Bug escalation | `BIDIRECTIONAL` | Bug | Incident | new Freshworks tickets tagged `jira-escalation`; new Jira issues labelled `freshworks-escalation` |
+
+Applying a template overwrites direction, conflict policy, comment/attachment flags, status, priority and field mappings and trigger filters, and sets the template's Jira issue type (the first candidate the project offers) and Freshworks ticket type (after a confirmation if those sections were edited; it names a type it changes); name, connections, project, department, group and schedule are kept. Templates map only To Do / In Progress / Done, because not every Jira workflow has a Closed status; Freshworks `5` falls back to Done. The Service request template is one-way because Freshservice cannot create Service Requests (see `freshTicketType` in [3.3](#33-feature-flags--toggles)). An ITSM incident rule without filters syncs every new record of its type in both directions — add filters before enabling if that is too broad.
+
+### 4.2 Auto-map
+
+The **Auto-map** button (Stages 4–6) needs both connections, the project key and the issue type. It calls `POST /api/integrations/auto-map` ([`src/services/setup/autoMapping.ts`](../src/services/setup/autoMapping.ts)) and **adds only missing rows**: a field row is skipped when its Jira or Freshworks field is already mapped, a status or priority row when its Jira name is already mapped, and a suggested creation default is kept only if no row is the default yet. Added rows show an `auto` badge (hover for the reason); skipped items are listed under **Not auto-mapped** in Stage 6. Nothing is saved until **Save**.
+
+- **Fields**: Jira custom fields on the issue type's create screen are paired with Freshworks custom fields whose names match uniquely after normalisation (case, accents, punctuation, `cf_` prefix). Only type pairs the engine writes correctly are proposed:
+
+  | Jira | Freshworks | Direction |
+  |---|---|---|
+  | single-line text | `custom_text` | rule direction |
+  | number | `custom_number`, `custom_decimal` | rule direction |
+  | single select | `custom_dropdown` | Jira → Freshworks only |
+  | anything else (paragraph, date, multi-select, user, cascading) | — | skipped, map manually |
+
+  Freshworks → Jira writes raw values, which Jira select fields reject, so selects are downgraded to `JIRA_TO_FRESH` (and skipped for `FRESH_TO_JIRA` rules); see [Project Pitfalls §9](project-pitfalls.md#9-freshworks--jira-custom-field-values-are-written-raw).
+- **Option values**: Jira select options are matched to Freshworks dropdown choices by normalised name; a `valueMapping` row is added only when the spellings differ beyond case. Unmatched options are listed as skipped (they would pass through unchanged).
+- **Statuses** map to Freshworks `2`–`5` by keyword (open/new/to do/backlog → 2; pending/waiting/on hold/blocked → 3; resolved/done/fixed → 4; closed/cancelled/rejected/declined/won't do → 5), else by Jira status category. The preferred Jira status for each code comes first, because Freshworks → Jira uses the first matching row.
+- **Priorities** use the engine's own name rules (`resolveJiraPriorityToFresh`).
+
+Adding mappings to a rule that already has links changes its mapping signature, so the next sync re-sends the newly mapped fields once — the same as a manual edit.
+
+### 4.3 Duplicate and unsaved changes
+
+**Duplicate** on a rule row opens the wizard on a copy of the rule, titled *Duplicate integration rule*: the same connections, project, issue type, mappings, filters and schedule, named `<name> (copy)`, without an `id` and with `enabled: false`. Saving creates a new rule and leaves the original unchanged. The template picker is hidden for a copy, and the original's ignored records ([Sync Engine §17](sync-engine.md#17-manual-link-unlink--ignored-records)) are not copied. Enable the copy only after changing what it matches (project, issue type or trigger filters): while it matches the same records, it skips every record the original links and competes with it for new ones ([Project Pitfalls §19](project-pitfalls.md#19-dashboard-frontend)).
+
+Closing the wizard with unsaved changes (a backdrop click, Esc, the X button, **Cancel** or **Open connections**) asks *Discard unsaved changes?* and lists the changed stages; **Keep editing** returns to the form and **Discard changes** closes it. The comparison uses the body the save would send, so edits the save drops anyway (spaces around filter values, empty resolve-field rows) and values the editor fills in by itself (field-mapping defaults, a select picking the same option again) do not count. A successful save closes the wizard without asking.
+
+---
+
+## 5. Example `.env` File
+
+The repository template [`.env.example`](../.env.example) contains:
+
+```env
+PORT=3000
+HOST=0.0.0.0
+DB_PATH=./data/sync.db
+LOG_LEVEL=info
+
+# Required: generate a random management secret before starting.
+MANAGEMENT_API_TOKEN=
+
+# Optional but recommended: encrypts the stored Jira/Freshworks connection credentials and notification webhook URL.
+# Use any long random string, e.g. `openssl rand -base64 48`. Existing credentials are encrypted on the next start.
+# With a wrong or changed key the service refuses to start. If the key is lost: start without it, replace the
+# connections that cannot be read (Connections tab), discard the alert destinations (Alerts tab), then start
+# with a new key (docs/configuration.md, "Lost key").
+# Keep a backup of the key separately from database backups.
+SETTINGS_ENCRYPTION_KEY=
+# Development only: requires HOST=127.0.0.1 (never use for shared deployments).
+ALLOW_INSECURE_LOCAL=false
+
+# Retention of finished queue jobs and sync logs (invalid/non-positive values use defaults).
+# RETENTION_COMPLETED_JOBS_HOURS=24
+# RETENTION_FAILED_JOBS_DAYS=30
+# RETENTION_LOGS_DAYS=30
+
+# Docker Compose only: host interface the container port is published on (default 127.0.0.1).
+# Traffic is plain HTTP; use 0.0.0.0 only behind a firewall or a TLS-terminating reverse proxy on another host.
+# BIND_ADDRESS=127.0.0.1
+
+# Jira/Freshworks/webhook targets are limited to the vendors' cloud hosts over HTTPS.
+# Set to true for Jira Data Center or other self-hosted/internal hosts.
+# ALLOW_CUSTOM_PROVIDER_HOSTS=false
+
+# Only when the service is reached through a reverse proxy or tunnel: trust its X-Forwarded-For so
+# the failed-login limiter sees real client addresses. Use the proxy's IP/CIDR as seen by the
+# service (comma-separated), or true only if the port cannot be reached except through the proxy.
+# TRUST_PROXY=
+```
+
+To run the application:
+1. Copy the example file:
+   ```bash
+   cp .env.example .env
+   ```
+2. Set the management token and adjust runtime variables for your host environment.
+3. Start the server (`npm run dev` or `npm start`).
+4. Access the dashboard at `http://localhost:3000`, enter the management token, and create Jira and Freshworks connections on the **Connections** tab, then configure alert notifications and integration rules (each rule chooses its connections).

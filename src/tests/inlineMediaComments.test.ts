@@ -1,0 +1,177 @@
+import test, { type TestContext } from 'node:test';
+import assert from 'node:assert/strict';
+import { AppDatabase } from '../db/database.js';
+import { SyncEngine } from '../services/sync/syncEngine.js';
+import { adfToText } from '../services/jira/adfHelper.js';
+
+const UUID_A = '0bbbcebc-9722-4bc3-921c-01a166201dda';
+const UUID_B = '11111111-2222-4333-8444-555555555555';
+
+/** Real in-memory database with fake providers; every uploaded image gets a distinct Jira attachment id. */
+function fixture(t: TestContext, mediaLookup: (attachmentId: string) => Promise<string | undefined>, download?: (url: string) => Promise<Buffer>) {
+  const db = new AppDatabase(':memory:');
+  t.after(() => db.close());
+  const rule: any = { id: 'i', name: 'i', enabled: true, jiraProjectKey: 'P', jiraIssueType: 'Task', direction: 'BIDIRECTIONAL', conflictResolution: 'LAST_WINS',
+    fieldMappings: [], syncComments: true, syncInternalNotes: true, syncInlineImages: true, technicalSignaturesEnabled: true };
+  db.saveIntegration(rule);
+  db.saveSyncLink({ id: 'pair', integrationId: 'i', jiraIssueId: '1', jiraIssueKey: 'P-1', freshTicketId: 1 } as any);
+  db.getJiraConnectionConfig = () => ({ serviceAccountId: 'jira-bot' }) as any;
+  db.getFreshConnectionConfig = () => ({ serviceAgentId: 77 }) as any;
+  const jiraComments: any[] = [];
+  const visibility: Array<[string, any, boolean]> = [];
+  const conversations: any[] = [];
+  const attachments: any[] = [];
+  const calls = { updates: [] as any[], lookups: [] as string[], uploads: 0 };
+  const jira: any = {
+    getComments: async () => jiraComments,
+    getIssue: async () => ({ fields: { attachment: attachments } }),
+    addAttachment: async (_k: string, filename: string) => {
+      calls.uploads++;
+      const a = { id: String(100 + calls.uploads), filename }; attachments.push(a); return [a];
+    },
+    getAttachmentMediaId: async (id: string) => { calls.lookups.push(id); return mediaLookup(id); },
+    addComment: async (_k: string, body: any, internal?: boolean) => { visibility.push(['P-1', body, Boolean(internal)]); const c = { id: `j${jiraComments.length + 1}`, body, author: { accountId: 'jira-bot' } }; jiraComments.push(c); return c; },
+    updateComment: async (_k: string, id: string, body: any) => { calls.updates.push({ id, body }); jiraComments.find(c => c.id === id).body = body; }
+  };
+  let downloads = 0;
+  const fresh: any = {
+    getConversations: async () => conversations,
+    // Distinct bytes per URL so each image gets its own hash and attachment.
+    downloadAttachment: async (url: string) => { downloads++; return download ? download(url) : Buffer.from(`bytes:${url}`); }
+  };
+  const engine: any = new SyncEngine(db);
+  return { db, jiraComments, visibility, conversations, calls, downloads: () => downloads,
+    toJira: () => engine.syncFreshConversationsToJira(1, 'P-1', 'pair', jira, fresh, rule) };
+}
+
+const note = (body: string, extra: Record<string, unknown> = {}) =>
+  ({ id: 900, body, body_text: 'hello', private: false, from_email: 'h@x.invalid', user_id: 5, ...extra });
+const img = (n: number) => `<img src="https://example.invalid/img${n}.png">`;
+const mediaNodes = (adf: any) => (adf.content as any[]).filter(n => n.type === 'mediaSingle');
+const paragraphTexts = (adf: any) => (adf.content as any[]).filter(n => n.type === 'paragraph').map(n => adfToText(n));
+
+test('a transferred inline image becomes an inline mediaSingle with the resolved id and alt', async t => {
+  const f = fixture(t, async () => UUID_A);
+  f.conversations.push(note(`<p>hello</p>${img(1)}`));
+  await f.toJira();
+  const body = f.jiraComments[0].body;
+  const media = mediaNodes(body);
+  assert.equal(media.length, 1);
+  assert.deepEqual(f.calls.lookups, ['101']);
+  const attrs = media[0].content[0].attrs;
+  assert.equal(attrs.id, UUID_A);
+  assert.equal(attrs.type, 'file');
+  assert.match(attrs.alt, /^inline_image\..*\.png$/);
+  assert.ok(!paragraphTexts(body).some(text => text.includes('[Image:')));
+  // The recovery/anti-loop lookups read the comment through adfToText and must still see the marker.
+  assert.match(adfToText(body), /jira-sync-hub:comment/);
+});
+
+test('an image without a media id keeps its placeholder while another is embedded', async t => {
+  const f = fixture(t, async id => (id === '101' ? UUID_A : undefined));
+  f.conversations.push(note(`<p>hello</p>${img(1)}${img(2)}`));
+  await f.toJira();
+  const body = f.jiraComments[0].body;
+  assert.equal(mediaNodes(body).length, 1);
+  assert.equal(mediaNodes(body)[0].content[0].attrs.id, UUID_A);
+  assert.equal(paragraphTexts(body).filter(text => text.includes('[Image:')).length, 1);
+});
+
+test('a user-typed [Image: ...] paragraph that is not a transferred image is untouched', async t => {
+  const f = fixture(t, async () => UUID_A);
+  f.conversations.push(note(`<p>hello</p>${img(1)}<p><em>[Image: other.png]</em></p>`));
+  await f.toJira();
+  const body = f.jiraComments[0].body;
+  assert.equal(mediaNodes(body).length, 1);
+  assert.ok(paragraphTexts(body).some(text => text.includes('[Image: other.png]')));
+});
+
+test('registry reuse resolves the stored attachment id without uploading again', async t => {
+  const f = fixture(t, async () => UUID_B);
+  f.conversations.push(note(`<p>one</p>${img(1)}`));
+  await f.toJira();
+  assert.equal(f.calls.uploads, 1);
+  // A second note carrying the same image bytes reuses the registered attachment.
+  f.conversations.push(note(`<p>two</p>${img(1)}`, { id: 901 }));
+  await f.toJira();
+  assert.equal(f.calls.uploads, 1);
+  assert.deepEqual(f.calls.lookups, ['101', '101']);
+  const second = mediaNodes(f.jiraComments[1].body);
+  assert.equal(second.length, 1);
+  assert.equal(second[0].content[0].attrs.id, UUID_B);
+});
+
+test('a rate limit while resolving the media id propagates and creates no comment', async t => {
+  const f = fixture(t, async () => { throw Object.assign(new Error('Too many'), { response: { status: 429, headers: {} } }); });
+  f.conversations.push(note(`<p>hello</p>${img(1)}`));
+  await assert.rejects(f.toJira());
+  assert.equal(f.jiraComments.length, 0);
+});
+
+test('a non-transient lookup error keeps the placeholder', async t => {
+  const f = fixture(t, async () => { throw Object.assign(new Error('Forbidden thing'), { response: { status: 404, headers: {} } }); });
+  const warn = console.warn; console.warn = () => {}; t.after(() => { console.warn = warn; });
+  f.conversations.push(note(`<p>hello</p>${img(1)}`));
+  await f.toJira();
+  assert.equal(mediaNodes(f.jiraComments[0].body).length, 0);
+  assert.ok(paragraphTexts(f.jiraComments[0].body).some(text => text.includes('[Image:')));
+});
+
+test('private notes upload and embed images like public ones', async t => {
+  const f = fixture(t, async () => UUID_A);
+  f.conversations.push(note(`<p>hello</p>${img(1)}`, { private: true }));
+  await f.toJira();
+  assert.equal(f.calls.uploads, 1);
+  assert.equal(f.downloads(), 1);
+  assert.deepEqual(f.calls.lookups, ['101']);
+  const media = mediaNodes(f.jiraComments[0].body);
+  assert.equal(media.length, 1);
+  assert.equal(media[0].content[0].attrs.id, UUID_A);
+  assert.doesNotMatch(adfToText(f.jiraComments[0].body), /Image omitted/);
+});
+
+test('a private Freshdesk note with a data-id image and no conversation attachments becomes an internal comment with media', async t => {
+  const f = fixture(t, async () => UUID_A);
+  f.conversations.push(note('<p>secret</p><img src="https://eucattachment.freshdesk.com/inline/attachment?token=abc" data-id="55">', { private: true }));
+  await f.toJira();
+  assert.equal(f.jiraComments.length, 1);
+  assert.equal(mediaNodes(f.jiraComments[0].body).length, 1);
+  assert.doesNotMatch(adfToText(f.jiraComments[0].body), /Image omitted/);
+  assert.deepEqual(f.visibility.map(v => v[2]), [true]);
+});
+
+test('an edit re-render embeds the media as well', async t => {
+  const f = fixture(t, async () => UUID_A);
+  f.conversations.push(note(`<p>first</p>${img(1)}`, { body_text: 'first' }));
+  await f.toJira();
+  f.conversations[0].body = `<p>second</p>${img(1)}`; f.conversations[0].body_text = 'second';
+  await f.toJira();
+  assert.equal(f.calls.updates.length, 1);
+  const media = mediaNodes(f.calls.updates[0].body);
+  assert.equal(media.length, 1);
+  assert.equal(media[0].content[0].attrs.id, UUID_A);
+  assert.equal(f.calls.uploads, 1);
+});
+
+test('a native-editor Freshdesk token image with no conversation attachments is embedded', async t => {
+  const f = fixture(t, async () => UUID_A);
+  f.conversations.push(note('<p>hello</p><img src="https://eucattachment.freshdesk.com/inline/attachment?token=t" data-id="55">', { attachments: [] }));
+  await f.toJira();
+  assert.equal(f.downloads(), 1);
+  assert.equal(mediaNodes(f.jiraComments[0].body).length, 1);
+  assert.doesNotMatch(JSON.stringify(f.jiraComments[0].body), /token=/);
+});
+
+test('a policy-rejected external image degrades to [Image omitted] and the note is still delivered once', async t => {
+  const f = fixture(t, async () => UUID_A, async () => { throw new Error('Attachment host rejected'); });
+  f.conversations.push(note('<p>Please advise</p><img src="https://www.acme-corp.com/logo.png">', { body_text: 'Please advise' }));
+  await f.toJira();
+  assert.equal(f.jiraComments.length, 1);
+  const text = adfToText(f.jiraComments[0].body);
+  assert.match(text, /Please advise/);
+  assert.match(text, /\[Image omitted\]/);
+  assert.equal(f.calls.uploads, 0);
+  await f.toJira();
+  assert.equal(f.jiraComments.length, 1);
+  assert.equal(f.calls.uploads, 0);
+});

@@ -1,0 +1,63 @@
+services:
+  jira-freshservice-sync:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: jira-freshservice-sync
+    restart: unless-stopped
+    stop_grace_period: 5m
+    ports:
+      # Loopback by default: the management API is plain HTTP. Put a TLS reverse proxy in front
+      # for remote access; set BIND_ADDRESS=0.0.0.0 only behind a firewall / TLS proxy on another host.
+      - "${BIND_ADDRESS:-127.0.0.1}:${PORT:-3000}:3000"
+    environment:
+      - NODE_ENV=production
+      - PORT=3000
+      - HOST=0.0.0.0
+      - DB_PATH=/app/data/sync.db
+      - LOG_LEVEL=${LOG_LEVEL:-info}
+      - MANAGEMENT_API_TOKEN=${MANAGEMENT_API_TOKEN:?Set MANAGEMENT_API_TOKEN}
+      - SESSION_TTL_HOURS=${SESSION_TTL_HOURS:-24}
+      - SETTINGS_ENCRYPTION_KEY=${SETTINGS_ENCRYPTION_KEY:-}
+      - TRUST_PROXY=${TRUST_PROXY:-}
+      - ALLOW_CUSTOM_PROVIDER_HOSTS=${ALLOW_CUSTOM_PROVIDER_HOSTS:-false}
+      - RETENTION_COMPLETED_JOBS_HOURS=${RETENTION_COMPLETED_JOBS_HOURS:-24}
+      - RETENTION_FAILED_JOBS_DAYS=${RETENTION_FAILED_JOBS_DAYS:-30}
+      - RETENTION_LOGS_DAYS=${RETENTION_LOGS_DAYS:-30}
+    volumes:
+      # Persistent storage for SQLite database (mappings, sync links, logs)
+      - ./data:/app/data
+
+  # Optional off-site copy of the built-in database backups (see docs/deployment.md).
+  # Start with: docker compose --profile offsite up -d
+  backup-offsite:
+    profiles: ["offsite"]
+    image: rclone/rclone:1.68.2
+    container_name: jira-freshservice-sync-offsite
+    restart: unless-stopped
+    environment:
+      # Required for this profile; checked by the script below (compose would evaluate ":?" even when the profile is off).
+      - RCLONE_REMOTE=${RCLONE_REMOTE:-}
+      - RCLONE_INTERVAL=${RCLONE_INTERVAL:-3600}
+      - RCLONE_KEEP_DAYS=${RCLONE_KEEP_DAYS:-30}
+    volumes:
+      # The whole data dir, read-only: mounting ./data/backups directly would make Docker create it
+      # as root when missing, and the service (uid 1000) could then not write its backups.
+      - ./data:/data:ro
+      - ./rclone:/config/rclone
+    # "copy", never "sync": a wiped or emptied local backup directory must not delete the cloud copies.
+    # Old remote copies are removed only by age (RCLONE_KEEP_DAYS). "$$" is expanded by the container shell.
+    entrypoint:
+      - /bin/sh
+      - -c
+      - |
+        if [ -z "$$RCLONE_REMOTE" ]; then
+          echo "RCLONE_REMOTE is not set (e.g. gdrive:sync-hub-backups); set it in .env" >&2
+          exit 1
+        fi
+        while true; do
+          echo "$$(date -u +%FT%TZ) copying backups to $$RCLONE_REMOTE"
+          rclone copy /data/backups "$$RCLONE_REMOTE" --include 'sync-*.db' || echo "copy failed"
+          rclone delete "$$RCLONE_REMOTE" --min-age "$${RCLONE_KEEP_DAYS}d" --include 'sync-*.db' || echo "cleanup failed"
+          sleep "$$RCLONE_INTERVAL"
+        done
