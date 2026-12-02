@@ -33,7 +33,7 @@
   "author": "",
   "license": "MIT",
   "dependencies": {
-    "@fastify/static": "^10.1.12",
+    "@fastify/static": "^11.0.0",
     "axios": "^1.21.1",
     "better-sqlite3": "^13.2.0",
     "dotenv": "^18.0.10",
