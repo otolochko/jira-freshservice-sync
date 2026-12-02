@@ -12,7 +12,7 @@ Enterprise-grade two-way sync between Atlassian Jira and Freshworks (Freshservic
 ![UI](https://img.shields.io/badge/UI-Alpine.js%20%2B%20Tailwind%20CSS-06B6D4?logo=alpinejs&logoColor=white)
 ![Storage](https://img.shields.io/badge/storage-SQLite%20%28better--sqlite3%29-003B57?logo=sqlite&logoColor=white)
 ![Egress](https://img.shields.io/badge/external%20egress-Jira%20%2B%20Freshworks-FF6900?logo=atlassian&logoColor=white)
-![Distribution](https://img.shields.io/badge/distribution-private-lightgrey)
+[![Release](https://img.shields.io/github/v/release/otolochko/jira-freshservice-sync)](https://github.com/otolochko/jira-freshservice-sync/releases)
 ![License](https://img.shields.io/badge/license-MIT-green)
 
 </div>
@@ -428,10 +428,25 @@ See [docs/architecture.md](docs/architecture.md) for detailed architecture diagr
 
 ## 🚀 Deployment
 
-### Docker Compose (Recommended)
+### Prebuilt Image from GHCR (Recommended for Production)
+
+Every stable [GitHub Release](https://github.com/otolochko/jira-freshservice-sync/releases) publishes a multi-arch (`linux/amd64`, `linux/arm64`) Docker image to GitHub Container Registry (`ghcr.io/otolochko/jira-freshservice-sync`) tagged with `X.Y.Z`, `X.Y`, `X`, and `latest`. Pin an exact version (e.g. `:1.0.0`) or major line (`:1`) in production, and see [CHANGELOG.md](CHANGELOG.md) for release notes.
 
 ```bash
-# Clone and configure
+docker run -d \
+  --name jira-freshservice-sync \
+  --restart unless-stopped \
+  -p 127.0.0.1:3000:3000 \
+  -v "$(pwd)/data:/app/data" \
+  -e MANAGEMENT_API_TOKEN=your_strong_random_string \
+  -e LOG_LEVEL=info \
+  ghcr.io/otolochko/jira-freshservice-sync:1
+```
+
+### Docker Compose (Build from Source)
+
+```bash
+# Clone and configure (check out a release tag such as v1.0.0 for stable deployments)
 git clone https://github.com/otolochko/jira-freshservice-sync.git
 cd jira-freshservice-sync
 
@@ -459,7 +474,7 @@ docker compose down
 > [!IMPORTANT]
 > For remote access, **always** put a TLS-terminating reverse proxy (nginx, Apache, Caddy) in front. The management API uses plain HTTP.
 
-### Production Docker
+### Production Docker (Local Build)
 
 ```bash
 # Build the image
