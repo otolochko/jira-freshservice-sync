@@ -1514,6 +1514,18 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
 - **Rule:** record URLs on runs and queue jobs (`jiraUrl`, `freshUrl`) are resolved from the rule's connections at read
   time and are `null` when the rule or connection is missing or cannot be read (§25); a list never fails because of a
   URL. The logs page offers no push of its own: "Show in Synced issues" leads to the gated push buttons (§13).
+- **Rule:** a failed or refused load is said, never shown as an empty log: `logsError` (list and summary) for the Audit
+  logs, `recentRunsFailed` for the recent activity; a From date after the To date is not sent at all; "Load older" needs
+  a cursor. A 401 stays silent (the API client is redirecting to the login page). Date bounds are checked part by part
+  (`Date.parse` rolls `2026-02-30` over to March) and capped at year 9999 (`toISOString` writes `+010000-…`, which sorts
+  below every `created_at`).
+- **Rule:** a pair, and the quick actions of a sub-task run, are named by the parent's record: a `SYNC_SUBTASK` run
+  carries the sub-task's Jira key with the parent's ticket, so its key and URL never stand for the pair
+  (`groupedRuns`, `logRecordKey`).
+- **Known remainders:** `jiraUrl`/`freshUrl` of old runs follow the rule's *current* connections (the log does not
+  record the site), so after a rule moves to another connection or a connection moves site (`confirmSiteChange`), old
+  keys link to the new site. "Show in Synced issues" searches the Synced issues list, whose `q` is a substring match, so
+  the pair can share the result with similar keys (`FS-1`, `FS-10…`).
 - **Why:** with 30 days of linked-record sweeps the log reaches millions of rows; a `LIKE '%…%'` over all of them, or a
   `GROUP BY run_id` of the table, would block every request (and the 4-second dashboard poll) for seconds.
 - **Check:** `src/tests/logSearch.test.ts` (index and window modes, budget exhaustion and continuation, cursor paging

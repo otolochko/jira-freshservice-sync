@@ -39,6 +39,8 @@ export function logsPart(api: ApiClient) {
     logRuns: [] as SyncLogRun[],
     /** The newest few runs of the dashboard's recent activity: never filtered. */
     recentRuns: [] as SyncLogRun[],
+    /** The last load of the recent activity failed: its empty table must not read as an empty log. */
+    recentRunsFailed: false,
     logsExhausted: false,
     /** Where "Load older" continues (`nextCursor` of the last page); null when nothing older matches. */
     logsCursor: null as number | null,
@@ -47,6 +49,8 @@ export function logsPart(api: ApiClient) {
     logsLoading: false,
     logsLoadingOlder: false,
     logsExporting: false,
+    /** Why the list could not be loaded ('' when it could): an invalid date range or a refused request. */
+    logsError: '',
     /** Query string of the filters the list was loaded for, and its generation: an answer for an older one is dropped. */
     logsQuery: '',
     logsSeq: 0,
@@ -75,6 +79,16 @@ export function logsPart(api: ApiClient) {
       return logFilterQuery(this.logFilters);
     },
 
+    /** The list is narrowed to a rule that is not among the loaded rules (deleted, or its row cannot be read). */
+    get logIntegrationMissing(): boolean {
+      return Boolean(this.logIntegrationId) && !(this.integrations || []).some(rule => rule.id === this.logIntegrationId);
+    },
+
+    /** From after To: the server would refuse the query (400), so it is not sent. */
+    get logsRangeInvalid(): boolean {
+      return Boolean(this.logFrom && this.logTo && this.logFrom > this.logTo);
+    },
+
     get logFiltersActive(): boolean {
       return Boolean(this.logQuery || this.logSearch.trim());
     },
@@ -85,12 +99,14 @@ export function logsPart(api: ApiClient) {
     },
 
     get logsSummary(): string {
+      if (this.logsError) return this.logsError;
       const count = this.logRuns.length === 1 ? '1 sync' : this.logRuns.length + ' syncs';
       if (!this.logFiltersActive) return 'Loaded the latest ' + count;
       return 'Found ' + count + (this.logsExhausted ? '' : ' so far') + ' matching the filters';
     },
 
     get logsEmptyText(): string {
+      if (this.logsError) return this.logsError;
       if (this.logsCursor !== null) return 'No matches yet: the newest part of the log was searched. Search older logs to keep looking.';
       return this.logFiltersActive ? 'No matching syncs.' : 'No synchronization events recorded yet.';
     },
@@ -123,8 +139,10 @@ export function logsPart(api: ApiClient) {
         }
         pair.jiraKey = pair.jiraKey || ref.jiraKey;
         pair.freshId = pair.freshId || run.freshId || null;
-        pair.jiraUrl = pair.jiraUrl || run.jiraUrl || null;
-        pair.freshUrl = pair.freshUrl || run.freshUrl || null;
+        // A URL only from a run about the pair's own key and ticket: a sub-task run carries the sub-task's key and URL,
+        // which must not end up behind the parent's key.
+        if (!pair.jiraUrl && ref.jiraKey && ref.jiraKey === pair.jiraKey) pair.jiraUrl = run.jiraUrl || null;
+        if (!pair.freshUrl && run.freshId && run.freshId === pair.freshId) pair.freshUrl = run.freshUrl || null;
         pair.total++;
         if (run.status === 'FAILED') pair.failed++;
         const streak = pair.streaks[run.direction || ''];
@@ -193,15 +211,29 @@ export function logsPart(api: ApiClient) {
         this.logsShortPage = false;
         this.logsLoadingOlder = false;
         this.logsFetchingQuery = null;
+        this.logsError = '';
       } else if (this.logsFetchingQuery === query) return;
+      if (this.logsRangeInvalid) {
+        this.logsError = 'The From date is after the To date: pick a range that ends on or after its first day.';
+        this.logsLoading = false;
+        return;
+      }
       const seq = this.logsSeq;
       this.logsFetchingQuery = query;
       this.logsLoading = true;
       try {
         const res = await api.request(this.logsUrl(query, { limit: String(LOG_PAGE_SIZE) }));
-        if (seq !== this.logsSeq || !res.ok) return;
+        if (seq !== this.logsSeq || res.status === 401) return;
+        if (!res.ok) {
+          // Shown in the list rather than as a notice: the 4-second refresh would repeat a notice.
+          let reason = 'HTTP ' + res.status;
+          try { reason = (await res.json()).error || reason; } catch (_e) { /* not JSON */ }
+          if (seq === this.logsSeq) this.logsError = 'The logs could not be loaded: ' + reason + '.';
+          return;
+        }
         const data = await res.json();
         if (seq !== this.logsSeq) return;
+        this.logsError = '';
         const runs: SyncLogRun[] = data.runs || [];
         const cursor: number | null = data.nextCursor ?? null;
         const latest = new Set(runs.map(run => run.runId));
@@ -220,6 +252,7 @@ export function logsPart(api: ApiClient) {
         }
       } catch (e) {
         console.error('Failed to load logs', e);
+        if (seq === this.logsSeq) this.logsError = 'The logs could not be loaded: ' + (e as Error).message + '.';
       } finally {
         if (seq === this.logsSeq) {
           this.logsLoading = false;
@@ -235,7 +268,12 @@ export function logsPart(api: ApiClient) {
       this.logsLoadingOlder = true;
       try {
         const res = await api.request(this.logsUrl(this.logsQuery, { limit: String(LOG_PAGE_SIZE), cursor: String(this.logsCursor) }));
-        if (seq !== this.logsSeq || !res.ok) return;
+        if (seq !== this.logsSeq || res.status === 401) return;
+        if (!res.ok) {
+          let reason = 'HTTP ' + res.status;
+          try { reason = (await res.json()).error || reason; } catch (_e) { /* not JSON */ }
+          throw new Error(reason);
+        }
         const data = await res.json();
         if (seq !== this.logsSeq) return;
         const runs: SyncLogRun[] = data.runs || [];
@@ -246,6 +284,7 @@ export function logsPart(api: ApiClient) {
         this.logsShortPage = this.logsCursor !== null && runs.length < LOG_PAGE_SIZE;
       } catch (e) {
         console.error('Failed to load older logs', e);
+        if (seq === this.logsSeq) this.notify('Older logs could not be loaded: ' + (e as Error).message, 'error');
       } finally {
         if (seq === this.logsSeq) this.logsLoadingOlder = false;
       }
@@ -255,9 +294,13 @@ export function logsPart(api: ApiClient) {
     async fetchRecentRuns(): Promise<void> {
       try {
         const res = await api.request('/api/logs/runs?limit=5');
-        if (res.ok) this.recentRuns = (await res.json()).runs || [];
+        if (res.status === 401) return;
+        if (!res.ok) throw new Error('HTTP ' + res.status);
+        this.recentRuns = (await res.json()).runs || [];
+        this.recentRunsFailed = false;
       } catch (e) {
         console.error('Failed to load recent activity', e);
+        this.recentRunsFailed = true;
       }
     },
 
@@ -292,6 +335,10 @@ export function logsPart(api: ApiClient) {
     /** Downloads the runs that match the filters (at most 10,000) through the API client. */
     async exportLogs(format: 'csv' | 'json'): Promise<void> {
       if (this.logsExporting) return;
+      if (this.logsRangeInvalid) {
+        this.notify('The From date is after the To date.', 'error');
+        return;
+      }
       this.logsExporting = true;
       try {
         const query = this.logQuery;
@@ -320,6 +367,11 @@ export function logsPart(api: ApiClient) {
     showLogRecordInLinks(integrationId: string, jiraKey?: string, freshId?: number | null): void {
       const query = jiraKey || (freshId ? '#' + freshId : '');
       if (integrationId && query) this.openLinksForRecord(integrationId, query);
+    },
+
+    /** The Jira key that names a run's pair: a sub-task run (with its parent's ticket) carries the sub-task's key instead. */
+    logRecordKey(run: SyncLogRun): string {
+      return run.action === 'SYNC_SUBTASK' && run.freshId ? '' : (run.jiraKey || '');
     },
 
     /** Whether the rule of a record is loaded, so its preview can run. */

@@ -321,6 +321,9 @@ const logFilterShape = {
   to: blankAsAbsent(z.string().max(40).optional())
 };
 
+/** The last second a 'YYYY-MM-DD HH:MM:SS' bound can name. */
+const LOG_BOUND_MAX_MS = Date.UTC(9999, 11, 31, 23, 59, 59);
+
 /**
  * 'YYYY-MM-DD' or an ISO 8601 datetime (UTC when it has no offset) as the 'YYYY-MM-DD HH:MM:SS' UTC text of
  * `created_at`. A date-only `to` is the start of the next day, so it includes the whole day; the upper bound is
@@ -334,13 +337,20 @@ function parseLogBound(value: string, isTo: boolean): string | null {
     if (new Date(ms).toISOString().slice(0, 10) !== value) return null;
     if (isTo) ms += 86_400_000;
   } else {
-    if (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2}(\.\d+)?)?(Z|[+-]\d{2}:?\d{2})?$/i.test(value)) return null;
+    const parts = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2})(?:\.\d+)?)?(?:Z|[+-](\d{2}):?(\d{2}))?$/i.exec(value);
+    if (!parts) return null;
+    // Date.parse rolls impossible values over (2026-02-30 becomes 2026-03-02, 24:00 the next day): check each part.
+    const day = Date.UTC(Number(parts[1]), Number(parts[2]) - 1, Number(parts[3]));
+    if (new Date(day).toISOString().slice(0, 10) !== value.slice(0, 10)) return null;
+    if (Number(parts[4]) > 23 || Number(parts[5]) > 59 || Number(parts[6] ?? 0) > 59) return null;
+    if (Number(parts[7] ?? 0) > 23 || Number(parts[8] ?? 0) > 59) return null;
     ms = Date.parse(/(Z|[+-]\d{2}:?\d{2})$/i.test(value) ? value : `${value}Z`);
     if (!Number.isFinite(ms)) return null;
     // created_at has whole seconds: round down a lower bound and up the exclusive upper bound.
     ms = isTo ? Math.ceil(ms / 1000) * 1000 : Math.floor(ms / 1000) * 1000;
   }
-  return new Date(ms).toISOString().slice(0, 19).replace('T', ' ');
+  // Past year 9999 toISOString writes '+010000-…', which sorts before every created_at: cap at the last representable second.
+  return new Date(Math.min(ms, LOG_BOUND_MAX_MS)).toISOString().slice(0, 19).replace('T', ' ');
 }
 
 /** Normalised search filters of a validated query, or null for an invalid date or a `from` that is not before `to`. */

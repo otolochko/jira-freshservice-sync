@@ -197,7 +197,10 @@ function rule(id: string, overrides: Partial<IntegrationRule> = {}): Integration
 test('GET /api/logs/runs validates the query and accepts blank params', async t => {
   const f = await fixture(); t.after(() => f.close());
   for (const query of ['from=nope', 'to=2026-02-30', 'from=2026-03-02&to=2026-03-01', 'from=2026-03-01&to=2026-03-01T00:00:00Z',
-    'offset=1&cursor=5', 'bogus=1', 'status=OTHER', 'limit=0', 'cursor=0', 'direction=SIDEWAYS']) {
+    'offset=1&cursor=5', 'bogus=1', 'status=OTHER', 'limit=0', 'cursor=0', 'direction=SIDEWAYS',
+    // Impossible datetimes that Date.parse would roll over to a real instant.
+    'to=2026-02-30T00:00:00Z', 'from=2026-04-31T10:00', 'from=2026-03-01T24:00:00Z', 'from=2026-03-01T10:60Z',
+    'from=2026-03-01T10:00:60Z', 'from=2026-03-01T10:00%2B24:00', 'from=2026-03-01T10:00%2B02:60']) {
     const response = await f.get(`/api/logs/runs?${query}`);
     assert.equal(response.statusCode, 400, query);
     assert.deepEqual(response.json(), { error: 'Invalid log query' });
@@ -206,6 +209,17 @@ test('GET /api/logs/runs validates the query and accepts blank params', async t 
   assert.equal(blank.statusCode, 200);
   assert.deepEqual(blank.json(), { runs: [], nextCursor: null });
   assert.equal((await f.get('/api/logs/runs?from=2026-03-01&to=2026-03-01')).statusCode, 200);
+  for (const query of ['from=2028-02-29T23:59:59Z', 'to=2026-03-01T10:00%2B02:00', 'from=2026-03-01T10:00:59.999']) {
+    assert.equal((await f.get(`/api/logs/runs?${query}`)).statusCode, 200, query);
+  }
+
+  // A far-future To is open-ended, not a bound that sorts below every created_at ('+010000-…').
+  f.db.addLog({ id: 'far-future', triggerSource: 'MANUAL', action: 'UPDATE_ISSUE', status: 'SUCCESS', message: 'kept' });
+  for (const query of ['to=9999-12-31', 'from=2026-01-01&to=9999-12-31', 'to=9999-12-31T23:59:59.5Z']) {
+    const response = await f.get(`/api/logs/runs?${query}`);
+    assert.equal(response.statusCode, 200, query);
+    assert.ok(response.json().runs.some((r: { runId: string }) => r.runId === 'far-future'), query);
+  }
 });
 
 test('GET /api/logs/runs adds the rule name and record URLs, with nulls for missing or corrupt rules', async t => {

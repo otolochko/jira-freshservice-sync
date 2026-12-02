@@ -730,7 +730,8 @@
               <tr>
                 <td colspan="7" class="py-8 text-center text-slate-500">
                   <i class="icon-inbox text-2xl mb-2 text-slate-600"></i>
-                  <p>No synchronization events recorded yet</p>
+                  <p x-show="!recentRunsFailed">No synchronization events recorded yet</p>
+                  <p x-show="recentRunsFailed" class="text-rose-400">Recent activity could not be loaded.</p>
                 </td>
               </tr>
             </tbody>
@@ -2357,6 +2358,9 @@
           <label for="audit-log-integration" class="block text-[11px] font-medium text-slate-400 mb-1">Integration</label>
           <select id="audit-log-integration" x-model="logIntegrationId" class="bg-slate-900 border border-slate-700/80 rounded-md px-3 py-1.5 text-sm text-fg focus:border-blue-500 transition-colors max-w-[14rem]">
             <option value="">All integrations</option>
+            <template x-if="logIntegrationMissing">
+              <option :value="logIntegrationId" selected>Deleted or unreadable rule</option>
+            </template>
             <template x-for="rule in integrations" :key="rule.id">
               <option :value="rule.id" :selected="rule.id === logIntegrationId" x-text="rule.name"></option>
             </template>
@@ -2382,11 +2386,11 @@
         </div>
         <div>
           <label for="audit-log-from" class="block text-[11px] font-medium text-slate-400 mb-1">From (UTC)</label>
-          <input id="audit-log-from" type="date" x-model="logFrom" title="First day, UTC" class="bg-slate-900 border border-slate-700/80 rounded-md px-3 py-1.5 text-sm text-fg focus:border-blue-500 transition-colors">
+          <input id="audit-log-from" type="date" x-model="logFrom" :max="logTo || null" :aria-invalid="logsRangeInvalid ? 'true' : 'false'" title="First day, UTC" class="bg-slate-900 border border-slate-700/80 rounded-md px-3 py-1.5 text-sm text-fg focus:border-blue-500 transition-colors">
         </div>
         <div>
           <label for="audit-log-to" class="block text-[11px] font-medium text-slate-400 mb-1">To (UTC)</label>
-          <input id="audit-log-to" type="date" x-model="logTo" title="Last day, UTC, included" class="bg-slate-900 border border-slate-700/80 rounded-md px-3 py-1.5 text-sm text-fg focus:border-blue-500 transition-colors">
+          <input id="audit-log-to" type="date" x-model="logTo" :min="logFrom || null" :aria-invalid="logsRangeInvalid ? 'true' : 'false'" title="Last day, UTC, included" class="bg-slate-900 border border-slate-700/80 rounded-md px-3 py-1.5 text-sm text-fg focus:border-blue-500 transition-colors">
         </div>
         <button type="button" x-show="logFiltersActive" x-cloak @click="clearLogFilters()" class="px-3 py-2 text-xs text-slate-400 hover:text-fg underline decoration-slate-600 underline-offset-2 cursor-pointer">Clear filters</button>
         <div class="flex items-center gap-2 ml-auto" role="group" aria-label="Export the matching logs">
@@ -2481,10 +2485,10 @@
                 </tr>
               </tbody>
             </template>
-            <tbody x-show="groupedRuns.length === 0 && !logsLoading">
+            <tbody x-show="groupedRuns.length === 0 && (!logsLoading || !!logsError)">
               <tr>
                 <td colspan="6" class="py-8 text-center text-slate-500 font-sans">
-                  <span x-text="logsEmptyText"></span>
+                  <span :class="logsError ? 'text-rose-400' : ''" x-text="logsEmptyText"></span>
                 </td>
               </tr>
             </tbody>
@@ -2527,8 +2531,8 @@
                     <a x-show="run.freshId && run.freshUrl" @click.stop :href="run.freshUrl" target="_blank" rel="noopener noreferrer" class="text-slate-200 hover:text-fg underline decoration-slate-600 underline-offset-2" x-text="'#' + run.freshId"></a><span x-show="run.freshId && !run.freshUrl" class="text-slate-200" x-text="'#' + run.freshId"></span>
                     <span x-show="!run.jiraKey && !run.freshId" class="text-slate-600">-</span>
                     <span x-show="run.integrationId && (run.jiraKey || run.freshId)" class="ml-2 font-sans text-[11px] text-slate-500 whitespace-nowrap">
-                      <button type="button" @click.stop="showLogRecordInLinks(run.integrationId, run.jiraKey, run.freshId)" title="Show this record in Synced issues" class="hover:text-fg underline decoration-slate-700 underline-offset-2 cursor-pointer">Synced issues</button>
-                      <button x-show="canPreviewLogRecord(run.integrationId, run.jiraKey, run.freshId)" type="button" @click.stop="openPreviewForRecord(run.integrationId, run.jiraKey, run.freshId)" title="Dry-run the rule for this record (read-only)" class="ml-2 hover:text-fg underline decoration-slate-700 underline-offset-2 cursor-pointer">Preview</button>
+                      <button type="button" @click.stop="showLogRecordInLinks(run.integrationId, logRecordKey(run), run.freshId)" title="Show this record in Synced issues" class="hover:text-fg underline decoration-slate-700 underline-offset-2 cursor-pointer">Synced issues</button>
+                      <button x-show="canPreviewLogRecord(run.integrationId, logRecordKey(run), run.freshId)" type="button" @click.stop="openPreviewForRecord(run.integrationId, logRecordKey(run), run.freshId)" title="Dry-run the rule for this record (read-only)" class="ml-2 hover:text-fg underline decoration-slate-700 underline-offset-2 cursor-pointer">Preview</button>
                     </span>
                   </td>
                   <td class="py-2.5 px-4 font-sans text-slate-300 max-w-md">
@@ -2557,10 +2561,10 @@
                 </tr>
               </tbody>
             </template>
-            <tbody x-show="logRuns.length === 0 && !logsLoading">
+            <tbody x-show="logRuns.length === 0 && (!logsLoading || !!logsError)">
               <tr>
                 <td colspan="7" class="py-8 text-center text-slate-500 font-sans">
-                  <span x-text="logsEmptyText"></span>
+                  <span :class="logsError ? 'text-rose-400' : ''" x-text="logsEmptyText"></span>
                 </td>
               </tr>
             </tbody>
@@ -2569,9 +2573,9 @@
       </div>
 
       <div class="flex items-center justify-between gap-3 text-xs text-slate-400">
-        <span x-text="logsSummary"></span>
+        <span :class="logsError ? 'text-rose-400' : ''" x-text="logsSummary"></span>
         <button
-          x-show="!logsExhausted"
+          x-show="logsCursor !== null && !logsError"
           type="button"
           @click="loadOlderLogs()"
           :disabled="!!logsLoadingOlder"

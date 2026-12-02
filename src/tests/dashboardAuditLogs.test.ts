@@ -47,8 +47,8 @@ function dashboard(options: { hash?: string; savedTab?: string; handler?: Handle
     requests.push(url);
     if (init.body) bodies.push({ url, body: JSON.parse(init.body) });
     const answer: any = await Promise.resolve((options.handler ?? (() => ({})))(url, init));
-    const { ok = true, ...data } = answer;
-    return { ok, status: ok ? 200 : 400, json: async () => (data.runs ? data : { runs: [], ...data }), blob: async () => ({ size: 1 }) };
+    const { ok = true, status, ...data } = answer;
+    return { ok, status: status ?? (ok ? 200 : 400), json: async () => (data.runs ? data : { runs: [], ...data }), blob: async () => ({ size: 1 }) };
   };
   app.notify = (text: string) => { app.notices.push(text); };
   app.notices = [];
@@ -438,8 +438,126 @@ test('a pair takes its rule and record URLs from a run that has them', () => {
   assert.equal(pair.freshUrl, 'https://f.example/a/tickets/1');
 });
 
+test('a sub-task run ahead of the parent run does not give the parent key the sub-task URL', () => {
+  const { app } = dashboard();
+  app.logRuns = [
+    run({ action: 'SYNC_SUBTASK', jiraKey: 'FS-2', freshId: 1, jiraUrl: 'https://j.example/browse/FS-2', freshUrl: 'https://f.example/a/tickets/1' }),
+    run({ jiraKey: 'FS-1', freshId: 1, jiraUrl: 'https://j.example/browse/FS-1', freshUrl: 'https://f.example/a/tickets/1' }),
+  ];
+  const pairs = plain(app.groupedRuns);
+  assert.equal(pairs.length, 1);
+  assert.equal(pairs[0].jiraKey, 'FS-1');
+  assert.equal(pairs[0].jiraUrl, 'https://j.example/browse/FS-1');
+  assert.equal(pairs[0].freshUrl, 'https://f.example/a/tickets/1');
+  // Only the sub-task run loaded: the pair has no Jira key, so no Jira link either.
+  app.logRuns = [run({ action: 'SYNC_SUBTASK', jiraKey: 'FS-2', freshId: 1, jiraUrl: 'https://j.example/browse/FS-2' })];
+  const [only] = plain(app.groupedRuns);
+  assert.equal(only.jiraKey, '');
+  assert.equal(only.jiraUrl, null);
+});
+
+test('a refused or failed load says why, and "Load older" stays hidden without a cursor', async () => {
+  let answer: any = { ok: false, error: 'Invalid log query' };
+  const { app, requests } = dashboard({ handler: () => answer });
+  app.logFilter = 'FAILED';
+  await app.fetchLogs();
+  assert.match(app.logsError, /could not be loaded: Invalid log query/);
+  assert.equal(app.logsEmptyText, app.logsError);
+  assert.equal(app.logsSummary, app.logsError);
+  assert.equal(app.logsCursor, null, 'no cursor: the Load older button (x-show="logsCursor !== null && !logsError") is hidden');
+  answer = { runs: [run({ runId: 'a' })], nextCursor: 5 };
+  await app.fetchLogs();
+  assert.equal(app.logsError, '', 'a later successful load clears the error');
+  assert.equal(app.logsCursor, 5);
+  // A failed refresh keeps the loaded list and says so; a network error too.
+  answer = { ok: false };
+  await app.fetchLogs();
+  assert.equal(app.logRuns.length, 1);
+  assert.match(app.logsError, /HTTP 400/);
+  answer = Promise.reject(new Error('offline'));
+  await app.fetchLogs();
+  assert.match(app.logsError, /offline/);
+  // A failed "Load older" is reported once and keeps the cursor for another try.
+  answer = { runs: [run({ runId: 'a' })], nextCursor: 5 };
+  await app.fetchLogs();
+  answer = { ok: false, error: 'boom' };
+  const before = requests.length;
+  await app.loadOlderLogs();
+  assert.equal(requests.length, before + 1);
+  assert.match(app.notices.at(-1), /Older logs could not be loaded: boom/);
+  assert.equal(app.logsCursor, 5);
+});
+
+test('a From date after the To date is not sent: the list says so, the poll stays quiet, export refuses', async () => {
+  const { app, requests } = dashboard({ handler: () => ({ runs: [run()], nextCursor: null }) });
+  await app.fetchLogs();
+  assert.equal(app.logRuns.length, 1);
+  const sent = requests.length;
+  app.logFrom = '2026-11-30';
+  app.logTo = '2026-11-01';
+  assert.equal(app.logsRangeInvalid, true);
+  await app.fetchLogs();
+  await app.fetchLogs(); // the 4-second refresh
+  assert.equal(requests.length, sent, 'no request for an invalid range');
+  assert.equal(app.logRuns.length, 0, 'the old list is not shown as if it matched');
+  assert.match(app.logsEmptyText, /From date is after the To date/);
+  assert.equal(app.logsCursor, null);
+  await app.exportLogs('csv');
+  assert.equal(requests.length, sent, 'no export request either');
+  assert.match(app.notices.at(-1), /From date is after the To date/);
+  app.logTo = '2026-11-30'; // the same day is a valid range
+  await app.fetchLogs();
+  assert.equal(requests.length, sent + 1);
+  assert.equal(app.logsError, '');
+});
+
+test('sweep follow-ups: sub-task record key, 401 silence, unknown rule, recent activity failure', async () => {
+  let status = 200;
+  const { app, requests } = dashboard({ handler: () => (status === 200 ? { runs: [run()], nextCursor: 9 } : { ok: false, status, error: 'Management API authentication required' }) });
+  // A sub-task run's quick actions name its pair (the parent's ticket), not the sub-task.
+  assert.equal(app.logRecordKey(run({ action: 'SYNC_SUBTASK', jiraKey: 'FS-2', freshId: 1 })), '');
+  assert.equal(app.logRecordKey(run({ action: 'SYNC_SUBTASK', jiraKey: 'FS-2', freshId: undefined })), 'FS-2');
+  assert.equal(app.logRecordKey(run({ jiraKey: 'FS-1' })), 'FS-1');
+  // A 401 means the client is on its way to the login page: no error text, no notice.
+  status = 401;
+  app.notices = [];
+  await app.fetchLogs();
+  assert.equal(app.logsError, '');
+  status = 200;
+  await app.fetchLogs();
+  status = 401;
+  await app.loadOlderLogs();
+  assert.deepEqual(plain(app.notices), []);
+  // A rule that is not loaded is flagged, so the select names it instead of showing "All integrations".
+  app.integrations = [{ id: 'r1', name: 'Rule 1' }];
+  app.logIntegrationId = 'r1';
+  assert.equal(app.logIntegrationMissing, false);
+  app.logIntegrationId = 'gone';
+  assert.equal(app.logIntegrationMissing, true);
+  app.logIntegrationId = '';
+  assert.equal(app.logIntegrationMissing, false);
+  // Recent activity: a failed load is flagged, a later success clears it; a 401 changes nothing.
+  status = 500;
+  await app.fetchRecentRuns();
+  assert.equal(app.recentRunsFailed, true);
+  status = 200;
+  await app.fetchRecentRuns();
+  assert.equal(app.recentRunsFailed, false);
+  assert.equal(app.recentRuns.length, 1);
+  status = 401;
+  await app.fetchRecentRuns();
+  assert.equal(app.recentRunsFailed, false);
+  assert.ok(requests.length > 0);
+});
+
 test('markup: record keys link out safely, quick actions are not pushes, export and clear controls exist', () => {
   const logs = dashboardHtml.slice(dashboardHtml.indexOf('TAB 6: AUDIT LOGS'));
+  assert.ok(logs.includes(':max="logTo || null"') && logs.includes(':min="logFrom || null"'), 'the date inputs constrain each other');
+  assert.ok(logs.includes('x-show="logsCursor !== null && !logsError"'), 'Load older needs a cursor');
+  assert.ok(logs.includes('logRecordKey(run)'), 'timeline quick actions use the pair record');
+  assert.equal((logs.match(/\(!logsLoading \|\| !!logsError\)/g) || []).length, 2, 'error rows stay up during a retry');
+  assert.ok(logs.includes('<template x-if="logIntegrationMissing">'));
+  assert.ok(dashboardHtml.includes('x-show="recentRunsFailed"'));
   for (const field of ['pair.jiraUrl', 'pair.freshUrl', 'run.jiraUrl', 'run.freshUrl']) {
     assert.ok(logs.includes(`:href="${field}" target="_blank" rel="noopener noreferrer"`), field);
   }
