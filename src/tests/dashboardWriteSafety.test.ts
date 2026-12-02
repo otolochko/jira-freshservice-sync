@@ -65,6 +65,7 @@ const flush = async () => { for (let i = 0; i < 20; i++) await new Promise(resol
 
 const rule = { id: 'i1', name: 'Rule', jiraProjectKey: 'SD', enabled: true, jiraConnectionId: 'j', freshConnectionId: 'f', direction: 'BIDIRECTIONAL', conflictResolution: 'LAST_WINS' };
 const link = { id: 'l 1', integrationId: 'i1', jiraIssueKey: 'SD-1', freshTicketId: 105, state: 'ACTIVE', pending: [], missingRemote: null };
+const intent = { integrationId: 'i1', integrationName: 'Rule', ruleEnabled: true, ruleDirection: 'BIDIRECTIONAL', sourceUrl: null, createdAt: '2026-11-30T10:00:00Z', failedJobs: 0, jobs: [] };
 const wizardRule = () => ({
   name: 'Rule', jiraProjectKey: 'SD', jiraIssueType: 'Task', enabled: false, jiraConnectionId: '', freshConnectionId: '',
   statusMappings: [], priorityMappings: [], fieldMappings: [], triggerFilters: {}, freshResolveFields: [],
@@ -153,6 +154,8 @@ const scenarios: Record<string, (app: any) => Promise<unknown> | unknown> = {
     return app.resolveInboxIntent({ integrationId: 'i1', direction: 'FRESH_TO_JIRA', sourceId: '105', marker: 'syncintent2' });
   },
   retireLink: app => app.retireLink({ ...link, state: 'MISSING_REMOTE' }),
+  'rejectInboxIntent jira': app => app.rejectInboxIntent({ ...intent, direction: 'JIRA_TO_FRESH', sourceId: 'SD-1', marker: 'syncintent1' }),
+  'rejectInboxIntent fresh': app => app.rejectInboxIntent({ ...intent, integrationId: 'i 1', direction: 'FRESH_TO_JIRA', sourceId: '105', marker: 'syncintent2' }),
 };
 
 const EXPECTED: Record<string, { confirms: number; requests: Array<[string, string, unknown?]> }> = {
@@ -209,6 +212,8 @@ const EXPECTED: Record<string, { confirms: number; requests: Array<[string, stri
   'resolveInboxIntent jira': { confirms: 0, requests: [['POST', '/api/integrations/i1/creation-intents/resolve', { direction: 'JIRA_TO_FRESH', sourceId: 'SD-1', freshTicketId: 105 }]] },
   'resolveInboxIntent fresh': { confirms: 0, requests: [['POST', '/api/integrations/i1/creation-intents/resolve', { direction: 'FRESH_TO_JIRA', sourceId: '105', jiraKey: 'SD-1' }]] },
   retireLink: { confirms: 1, requests: [['DELETE', '/api/integrations/i1/links/l%201']] },
+  'rejectInboxIntent jira': { confirms: 1, requests: [['POST', '/api/integrations/i1/creation-intents/reject', { direction: 'JIRA_TO_FRESH', sourceId: 'SD-1', marker: 'syncintent1', createdAt: '2026-11-30T10:00:00Z', noRecordContainsMarker: true }]] },
+  'rejectInboxIntent fresh': { confirms: 1, requests: [['POST', '/api/integrations/i%201/creation-intents/reject', { direction: 'FRESH_TO_JIRA', sourceId: '105', marker: 'syncintent2', createdAt: '2026-11-30T10:00:00Z', noRecordContainsMarker: true }]] },
 };
 
 test('every request that changes something on the server keeps its method, path and body', async () => {
@@ -229,6 +234,8 @@ test('declining a confirmation sends no change and leaves local state alone', as
     'pushLink jira': scenarios['pushLink jira'],
     unlinkLink: scenarios.unlinkLink,
     retireLink: scenarios.retireLink,
+    'rejectInboxIntent jira': scenarios['rejectInboxIntent jira'],
+    'rejectInboxIntent fresh': scenarios['rejectInboxIntent fresh'],
     'dismissFailedJobs all': scenarios['dismissFailedJobs all'],
     deleteConnection: scenarios.deleteConnection,
     deleteNotification: scenarios.deleteNotification,
@@ -333,6 +340,7 @@ test('a second click while a request runs sends nothing more', async () => {
     unlinkLink: scenarios.unlinkLink,
     retireLink: scenarios.retireLink,
     'resolveInboxIntent jira': scenarios['resolveInboxIntent jira'],
+    'rejectInboxIntent jira': scenarios['rejectInboxIntent jira'],
     'retryFailedJobs all': scenarios['retryFailedJobs all'],
     'dismissFailedJobs one': scenarios['dismissFailedJobs one'],
     'saveNotificationSettings new': scenarios['saveNotificationSettings new'],

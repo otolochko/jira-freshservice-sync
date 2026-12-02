@@ -322,7 +322,7 @@ src/
 │   ├── maintenance.ts                 # Global maintenance pause setting
 │   └── settingsCrypto.ts              # AES-256-GCM encryption at rest for credentials
 ├── routes/
-│   └── api.ts                         # Management REST API (78 routes under /api)
+│   └── api.ts                         # Management REST API (80 routes under /api)
 ├── services/
 │   ├── sync/
 │   │   ├── syncEngine.ts              # SyncEngine facade: clients, locks, dispatch
@@ -333,7 +333,7 @@ src/
 │   │   ├── inlineImageService.ts      # Inline image extraction & transfer
 │   │   ├── inlineMediaEmbedding.ts    # Jira ADF media embedding & resolution
 │   │   ├── descriptionImageSync.ts    # Jira description image transfer & embedding; Jira → Freshworks description comparison
-│   │   ├── creationIntentService.ts   # Operator resolution for uncertain creations
+│   │   ├── creationIntentService.ts   # Operator resolution and rejection of uncertain creations
 │   │   ├── creationRecovery.ts        # Persist-before-POST with marker recovery
 │   │   ├── manualLinkService.ts       # Manual link of an existing pair, unlink
 │   │   ├── sideEffectRecovery.ts      # Durable reservations for comment/attachment/task writes
@@ -550,7 +550,7 @@ The service provides a comprehensive REST API for configuration, monitoring, and
 | **Settings & Backups** | `GET/POST /api/settings/notifications`, `GET/POST /api/settings/retention`, `GET/POST /api/settings/maintenance`, `GET/POST /api/settings/backup`, `POST /api/backups`, `GET /api/backups/:name/download` | Notification compatibility settings, log retention, the maintenance pause, and SQLite backups |
 | **Integrations** | `GET/POST /api/integrations`, `GET/DELETE /api/integrations/:id`, `GET /api/integrations/export`, `GET /api/integrations/:id/export`, `POST /api/integrations/import`, `POST /api/integrations/import/external` | Integration rule upsert, deletion, export, and import |
 | **Sync Links** | `GET/POST /api/integrations/:id/links`, `DELETE /api/integrations/:id/links/:linkId`, `POST /api/integrations/:id/links/:linkId/unlink`, `GET /api/integrations/:id/ignored-records`, `DELETE /api/integrations/:id/ignored-records/:recordId` | Inspect, link existing records, unlink or retire record pairings; ignored records |
-| **Creation Intents** | `GET /api/integrations/:id/creation-intents`, `POST /api/integrations/:id/creation-intents/resolve` | Resolve uncertain creations |
+| **Creation Intents** | `GET /api/integrations/:id/creation-intents`, `POST /api/integrations/:id/creation-intents/resolve`, `POST /api/integrations/:id/creation-intents/reject` | Resolve uncertain creations, or reject one so the next sync creates the record again |
 | **Manual Sync** | `POST /api/sync/manual`, `POST /api/integrations/:id/resync` | Trigger immediate sync or queue link resync |
 | **Queue** | `GET /api/queue`, `GET /api/queue/jobs/:id`, `POST /api/queue/retry-all`, `POST /api/queue/:id/retry` | Inspect and retry failed jobs |
 | **Migration** | `POST /api/migration/dry-run`, `POST /api/migration/start`, `GET /api/migration/tasks`, `POST /api/migration/cancel/:id` | Bulk historical backfill |

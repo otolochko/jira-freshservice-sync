@@ -1,12 +1,14 @@
 import type { ApiClient } from '../apiClient.js';
 import type { App } from '../app.js';
-import type { InboxDetails, InboxIntent } from '../dto.js';
+import type { InboxDetails, InboxIntent, RejectIntentResponse } from '../dto.js';
 
 /** The Resolve form of one uncertain creation, keyed by its marker. */
 export interface InboxResolveEntry {
   target: string;
   busy: boolean;
   error: string;
+  /** The request the row last sent (Resolve or Reject); its button shows the spinner while `busy`. */
+  action?: 'resolve' | 'reject';
 }
 
 /**
@@ -88,7 +90,7 @@ export function inboxPart(api: ApiClient) {
     },
 
     setInboxResolveTarget(marker: string, target: string): void {
-      this.inboxResolve = { ...this.inboxResolve, [marker]: { target, busy: this.inboxResolve[marker]?.busy ?? false, error: '' } };
+      this.inboxResolve = { ...this.inboxResolve, [marker]: { ...this.inboxResolve[marker], target, busy: this.inboxResolve[marker]?.busy ?? false, error: '' } };
     },
 
     /**
@@ -112,7 +114,7 @@ export function inboxPart(api: ApiClient) {
         if (!/^[A-Z][A-Z0-9_]*-\d+$/.test(key)) { update({ error: 'Enter the Jira issue key that contains the marker, such as SD-101' }); return; }
         body = { direction: intent.direction, sourceId: intent.sourceId, jiraKey: key };
       }
-      update({ busy: true, error: '' });
+      update({ busy: true, action: 'resolve', error: '' });
       try {
         const res = await api.request('/api/integrations/' + encodeURIComponent(intent.integrationId) + '/creation-intents/resolve', {
           method: 'POST',
@@ -126,6 +128,78 @@ export function inboxPart(api: ApiClient) {
         this.inboxResolve = rest;
         await this.fetchInbox();
         void this.fetchHealth();
+      } catch (e) {
+        update({ busy: false, error: (e as Error).message });
+      }
+    },
+
+    /**
+     * Rejects an uncertain creation so the next sync creates the record again with the same marker. The server first
+     * searches the target for the marker and refuses when a record has it (that one is resolved instead); when the
+     * search cannot be completed, a second question asks whether the operator searched for the marker.
+     */
+    async rejectInboxIntent(intent: InboxIntent): Promise<void> {
+      const marker = intent.marker;
+      if (this.inboxResolve[marker]?.busy) return;
+      const update = (next: Partial<InboxResolveEntry>) => {
+        this.inboxResolve = { ...this.inboxResolve, [marker]: { ...(this.inboxResolve[marker] ?? { target: '', busy: false, error: '' }), ...next } };
+      };
+      const toFresh = intent.direction === 'JIRA_TO_FRESH';
+      const source = toFresh ? 'Jira ' + intent.sourceId : 'Freshworks ticket #' + intent.sourceId;
+      const queues = intent.ruleEnabled && (intent.ruleDirection === 'BIDIRECTIONAL' || intent.ruleDirection === intent.direction);
+      const details = [
+        'Marker: ' + marker,
+        'Source: ' + source,
+        'Rule: ' + (intent.integrationName || intent.integrationId),
+        queues ? 'The next sync creates the record again with the same marker' : 'Nothing is queued: the rule is disabled or does not sync this direction',
+        // The server deletes every FAILED job of the source record in this rule, also ones listed elsewhere in the Inbox.
+        'Deleted: the failed sync jobs of this record' + (intent.failedJobs > 0 ? ' (' + intent.failedJobs + ' listed under it)' : ''),
+      ];
+      // Leaving the page while a dialog is open bumps linkPushSeq: then nothing is sent.
+      const seq = this.linkPushSeq;
+      if (!await this.askConfirm({
+        title: 'Reject uncertain creation',
+        message: 'Reject the uncertain creation of ' + source + '?\n\n'
+          + 'The server first searches the ' + (toFresh ? 'Freshworks tickets' : 'Jira issues') + ' for the marker and refuses if one has it. '
+          + 'A record that lost its marker or is not yet indexed is not found, and would be duplicated.',
+        details,
+        confirmLabel: 'Reject and allow retry',
+        tone: 'danger'
+      }) || seq !== this.linkPushSeq) return;
+
+      const url = '/api/integrations/' + encodeURIComponent(intent.integrationId) + '/creation-intents/reject';
+      // createdAt names the attempt: a reopened one keeps the marker but restarts it, so an old row cannot reject it.
+      const body: Record<string, unknown> = { direction: intent.direction, sourceId: intent.sourceId, marker, createdAt: intent.createdAt, noRecordContainsMarker: true };
+      try {
+        for (;;) {
+          update({ busy: true, action: 'reject', error: '' });
+          const res = await api.request(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+          const data: RejectIntentResponse = await res.json().catch(() => ({}));
+          if (res.ok) {
+            this.notify(data.queued ? 'Rejected: the queued sync creates the record again' : 'Rejected; nothing was queued because the rule is disabled or does not sync this direction', data.queued ? 'success' : 'info');
+            const { [marker]: _rejected, ...rest } = this.inboxResolve;
+            this.inboxResolve = rest;
+            await this.fetchInbox();
+            void this.fetchHealth();
+            return;
+          }
+          const found = res.status === 409 && Array.isArray(data.found) ? data.found.map(r => (r.jiraKey ? r.jiraKey : '#' + r.freshTicketId)) : [];
+          if (found.length) {
+            update({ target: found[0].replace(/^#/, ''), busy: false, error: 'A record containing the marker exists: ' + found.join(', ') + '; resolve the creation with it instead' });
+            return;
+          }
+          const error = data.error || 'Reject failed (HTTP ' + res.status + ')';
+          update({ busy: false, error });
+          if (res.status !== 409 || !data.searchIncomplete || body.markerSearchedManually || seq !== this.linkPushSeq) return;
+          if (!await this.askConfirm({
+            title: 'Marker search incomplete',
+            message: error + '\n\nReject anyway only if you searched for the marker yourself and no record contains it; otherwise a duplicate is created.',
+            details,
+            confirmLabel: 'I searched; reject anyway',
+            tone: 'danger'
+          }) || seq !== this.linkPushSeq) return;
+          body.markerSearchedManually = true;
+        }
       } catch (e) {
         update({ busy: false, error: (e as Error).message });
       }

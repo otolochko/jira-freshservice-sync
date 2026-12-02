@@ -665,6 +665,11 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
   succeeded.
   - **Check:** `creationRecovery.test.ts` verifies both `err.status = 400` and HTTP 405/413 flip
     `rejected = 1` so retries remain permitted.
+- **An operator reject is the only other way to `rejected = 1`:** an uncertain outcome (timeout, network or server
+  error, lost response) never flips the flag automatically. `POST /api/integrations/:id/creation-intents/reject`
+  (`CreationIntentService.reject`, `AppDatabase.rejectCreationIntent`) sets it after a server marker search on the
+  target provider, under the guards of §28. Both kinds of rejection behave the same afterwards: the next
+  `createWithRecovery` reopens the intent with the same marker, resets its `created_at` and POSTs without a lookup.
 
 ## 8. Truncated scans must not advance the checkpoint past what was seen
 
@@ -870,7 +875,8 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
   its `side_effect_intents` and the **resolved** creation intents of both records, matched by source **and** by the
   record they created (`rekeyMovedJiraIssue` does not change an intent's source key, so an intent under a moved
   issue's old key would otherwise survive and block every later manual link of its ticket). Unresolved intents stay: their
-  remote outcome is unknown and only an operator may decide it.
+  remote outcome is unknown and only an operator may decide it, by Resolve (the record with the marker) or Reject
+  (no record has it, §28).
 - **Why:** a `FAILED` job left behind is replayed by `POST /api/queue/retry-all` against a pair that no longer
   exists; an orphaned side-effect reservation keeps pointing at a deleted link; a resolved intent makes
   `createWithRecovery` (`creationRecovery.ts`) return the old counterpart on the next creation, which silently
@@ -944,6 +950,14 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
   accepts the markers of the pair's own resolved creations; markers of open intents, rejected intents and other
   records' creations still answer `409`). The leftover marker is inert once the intent is deleted. Resolving a creation intent answers `409` when its source or target is already linked through a sibling
   connection.
+- **Rule:** an operator reject (§28) releases the record in this check: a rejected intent is no holder. On the
+  intent's own source connection the record is still freed only for the rule that owns the intent:
+  `createWithRecovery` reads the intent of the source connection first and throws (`already reserved by integration
+  …`, a `FAILED` job) for an intent of another integration, rejected or not, before any POST. A rule on a sibling
+  connection has its own intent row, so it may create the record instead (for example while the owning rule is
+  disabled). Either way the first new attempt reopens or begins an intent synchronously before its POST, which holds
+  the record again, so the two rules do not both create it; what protects against the record of the lost request is
+  only the marker search the reject ran.
 - **Rule:** one counterpart per record per site, whatever the target account: an issue linked through a sibling
   Jira connection is not mirrored into another Freshworks account either (no fan-out). The `UNIQUE` constraints of
   `sync_links` stay per connection; the same-site rule is enforced in code.
@@ -1062,8 +1076,9 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
   `<dialog id="confirm-dialog" x-ref="confirmDialog">` of `index.html`, never the browser's `confirm()` or
   `window.confirm()`. Busy guards stay in front of the question, busy markers are set only after a yes, and a no
   sends nothing and changes no state. The actions that leaving a page silences (`pushLink`, `unlinkLink`,
-  `retireLink`) read `linkPushSeq` before they ask and send nothing when the page was left while the dialog was
-  open. A method that asks only sometimes has no `await` on the path that does not ask (`applyRuleTemplate` on an
+  `retireLink`, `rejectInboxIntent`) read `linkPushSeq` before they ask and send nothing when the page was left while
+  the dialog was open; `rejectInboxIntent` checks it again after its second question ("Marker search incomplete"), and
+  a declined second question sends nothing more and leaves the server's error under the row. A method that asks only sometimes has no `await` on the path that does not ask (`applyRuleTemplate` on an
   untouched form applies at once). The dialog is never nested in another `<dialog>`: it opens with `showModal()` from
   `askConfirm` (no `$watch`) above the wizard or the connection dialog that asked, and Esc closes only it. Its
   `@close` answers no only while it is closed (`$el.open || answerConfirm(false)`), so a late close event cannot
@@ -1185,14 +1200,18 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
 - **Rule:** every Inbox action is an existing gated path: pushes and resumes through `linkPushOptions`/`pushLink` (§13),
   Unlink through `unlinkLink` with suppression on by default (§17), **Retire pair** through the verifying
   `DELETE /api/integrations/:id/links/:linkId` and only for `MISSING_REMOTE` pairs (§14), Resolve through
-  `POST /api/integrations/:id/creation-intents/resolve`, which checks the marker (no reject, no reservation delete),
+  `POST /api/integrations/:id/creation-intents/resolve`, which checks the marker, **Reject and allow retry** through
+  `POST /api/integrations/:id/creation-intents/reject`, which sends the listed marker (a changed intent answers 409),
+  refuses after a server marker search finds the marker or cannot complete, and runs under the source record's lock
+  with a `PROCESSING` check in its transaction (§28; no reservation delete, no create inside the request),
   Retry and Dismiss through the per-job queue routes, rule and connection fixes in the existing wizard and dialog
   (a whole-rule save, never a partial `POST /api/integrations`). Retry is offered (`retryable`) only for a
   `POLL_SYNC` job of an existing rule whose pair is neither `NEEDS_REVIEW` nor `MISSING_REMOTE`; a `MANUAL_SYNC` or
   `RESYNC_LINK` job is never replayed from the Inbox, and `note` says what to do instead.
 - **Why:** replaying a manual job skips the button rules of §13 (a push against the master side, a push that throws);
   a retry under review or with a missing record fails again and costs attempts, `FAILED` log entries and an alert; a
-  resolve without the marker check or a deleted reservation can create a duplicate (§5, §7).
+  resolve without the marker check, a reject without the marker search or a deleted reservation can create a duplicate
+  (§5, §7, §28).
 - **Rule:** each `FAILED` job counts once. A listed pair owns the `FAILED` jobs of its dedup keys (`pollJobKey` of
   both records, `resyncJobKey`), a listed intent the `POLL_SYNC` job of its source; pairs take keys first, and
   `counts.jobs` is `queue.failed` minus the owned jobs. A job without a dedup key (`MANUAL_SYNC`, legacy rows) is
@@ -1218,10 +1237,10 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
   health said everything was fine (JFSHD-141).
 - **Known remainders:** pending work recorded only in the link metadata is not listed (§12); a `FAILED` job whose key
   names a record the pair no longer has (a moved Jira key) is listed on its own, still counted once; after an intent is
-  resolved, its old `FAILED` jobs stay until dismissed and are listed on their own unless their pair is listed; a job's
-  `lastError` can contain provider field text, as on the Queue page; a rejected intent that a later attempt re-uses
-  keeps its `created_at`, so that creation is listed while its new request runs (seconds) and at once when that
-  request's answer is lost; an integration row whose configuration cannot be parsed is one `rules`
+  resolved, its old `FAILED` jobs stay until dismissed and are listed on their own unless their pair is listed (a
+  reject deletes them); a job's `lastError` can contain provider field text, as on the Queue page; a rejected intent
+  that a later attempt re-uses gets a new `created_at` (`setCreationIntentRejected` with `false`), so that creation
+  is in flight again for 15 minutes; an integration row whose configuration cannot be parsed is one `rules`
   health problem and one Inbox rules item (`invalid: true`, listed enabled or not), and its `POLL_SYNC` jobs carry the
   note `The rule of this job has invalid configuration; restore or delete the rule first`; its jobs, pairs and creation
   intents carry its name (taken from the row's `name` column), but its intents have `ruleEnabled: false` whatever its
@@ -1254,15 +1273,15 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
   page fetch and each item sync, in 1 s slices so cancellation and shutdown are noticed; it stays `RUNNING`, so
   connection changes of its rule still return 409. An item whose sync already began finishes it with all its writes,
   like a running queue job; `queue.processing` does not count it.
-- **Rule:** manual pushes, resyncs, retries, `POST /api/sync/manual`, creation-intent resolutions and the initial sync
-  of a manual link are accepted while paused; their jobs wait in the queue and run after the resume against the state
+- **Rule:** manual pushes, resyncs, retries, `POST /api/sync/manual`, creation-intent resolutions and rejections and
+  the initial sync of a manual link are accepted while paused; their jobs wait in the queue and run after the resume against the state
   then (normal queue semantics, §13). Rules keep `enabled`.
 - **Rule:** a route that writes to Jira or Freshworks inside the request, not through the queue, must refuse while
   paused, because no loop can hold it. The only one is the manual link with pairing artifacts
   (`POST /api/integrations/:id/links`, `pairingArtifacts` defaults to true: ID fields, remote link, pairing comment and
   note): 409 after the 404 of an unknown rule and before any provider call. Without artifacts the link only reads, stores
-  the pair and queues its initial sync, which waits, so it stays accepted. The creation-intent resolution only reads and
-  queues. A new route that writes inline needs the same check, and the docs must not promise more than the loops hold.
+  the pair and queues its initial sync, which waits, so it stays accepted. The creation-intent resolution and rejection only read
+  (the reject's marker search) and queue. A new route that writes inline needs the same check, and the docs must not promise more than the loops hold.
 - **Rule:** health, the Inbox and metrics must not report the pause's own waiting as problems, and must agree.
   `buildHealthReport` reads the setting once into `report.maintenance`; polling directions are not monitored while
   paused (rows keep their data, `stale: false`), and `isQueueStale(report, nowMs)` is the one predicate for the
@@ -1531,3 +1550,69 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
 - **Check:** `src/tests/logSearch.test.ts` (index and window modes, budget exhaustion and continuation, cursor paging
   without duplicates, CSV escaping, export filters), `src/tests/dashboardAuditLogs.test.ts` (short page keeps "Load
   older", URL state, export through the API client).
+
+## 28. Rejecting an uncertain creation asserts that no record has its marker
+
+- **Rule:** an operator reject (`POST /api/integrations/:id/creation-intents/reject`, `CreationIntentService.reject`,
+  JFSHD-116) is an assertion that the lost create request created nothing. After it, the next sync POSTs again with
+  the **same marker** and without a lookup (`createWithRecovery` treats a rejected intent like a definitive provider
+  rejection, §7), so a record the lost request did create becomes a duplicate.
+- **Rule:** a positive marker search is evidence; an empty one is not proof. The Jira description search depends on
+  the search index (new issues appear after a delay) and on what the connection can browse; the Freshworks scan reads
+  only tickets updated since five minutes before the intent's `created_at`; anyone may have removed the marker from the
+  description. The server therefore searches the target provider first and refuses on **any** match (`409` with
+  `found`, so the operator resolves with that record instead) and on **any** incomplete search (`searchIncomplete`:
+  the page bound of 10 Freshworks pages, the ~20 s deadline checked before each provider call, a provider error, an
+  HTTP 429 or a site that is already rate limited). A bounded scan reports `CreationScanIncompleteError`, never an
+  empty result, and returns at its first match, so a later bound or provider error cannot discard a found ticket; the unbounded default of `findFreshCreationMarker` (100 pages, used by creation recovery) is unchanged.
+- **Rule:** on Freshdesk the bounded scan lists by creation time (`getUpdatedTickets(since, page, { orderBy:
+  'created_at' })`: `order_by=created_at`, `order_type=asc`). The polling order would skip tickets: Freshdesk polling
+  lists by `updated_at`, so a ticket updated during the scan moves to the end and shifts every later ticket up one
+  place, and one of them lands on a page already read. By creation time an update moves nothing, a new ticket is
+  appended, and a ticket that newly matches `updated_since` only repeats one already read (de-duplicated). The default
+  scan and the polling request stay byte-identical (no third argument).
+- **Rule:** on Freshservice only a match counts. Its ticket listing documents no `order_by` (the client never sends
+  one there) and, without `workspace_id`, covers only the primary workspace, while a rule may create tickets in another
+  workspace (`workspace_id` is a mappable field). A Freshservice scan without a match therefore answers
+  `searchIncomplete`, so every Freshservice reject without a match needs the operator's second confirmation. Listing
+  all workspaces (`workspace_id=0`, documented to return only global fields) is unverified on a live account.
+- **Rule:** only an explicit second decision bypasses an incomplete search: `markerSearchedManually: true`, which the
+  dashboard sends only after a second confirmation ("Marker search incomplete", "I searched; reject anyway"). The body
+  must also carry `noRecordContainsMarker: true`, the listed `marker` and the listed `createdAt`; a different stored
+  marker or `createdAt` answers `409`, so a decision never applies to an intent that was replaced meanwhile (a new
+  intent gets a new marker) or to a later attempt of the same intent (a reopened intent keeps its marker but restarts
+  `createdAt`). The `RECONCILE` log entry records `markerSearch`
+  (`none-found` or `skipped`) and the `actor`.
+- **Rule:** the source record's lock (`jira:<connection>:<KEY>` / `fresh:<connection>:<ID>`, the handlers' key for an
+  unlinked record) is taken **before** the search and held through it and the write: under it the intent is read and
+  checked again, the target searched, and one transaction refuses while a job of the source record is `PROCESSING`
+  and rejects only `WHERE marker = ? AND created_at = <the checked one> AND remote_result IS NULL AND rejected = 0`.
+  A lock taken only after the search let an attempt start and finish (or recover its result) during the search and
+  then be rejected. A sync of the record during the search is refused the lock and retried by the queue, using an
+  attempt like any lock contention (a migration item retries contention only twice, 5 s apart). The hold is not hard
+  bounded: the Freshworks deadline (~20 s) is checked before each call, so a call already running can add its HTTP
+  timeout (30 s) and pacing (up to 10 s); the Jira search has no deadline (usually one request).
+- **Rule:** the reject deletes the rule's `FAILED` jobs of the source record (otherwise they stay as standalone Inbox
+  jobs, §22) and keeps `PENDING` ones. Search failures are reported with fixed reasons (at most an HTTP status), never
+  provider text (§25, `logSafety.ts`). An HTTP 429 from the search pauses the site through `applyRateLimit`, as every
+  other caller does (§20).
+- **Rule:** a reopened intent (`setCreationIntentRejected(..., false)`) restarts `created_at`, so the Inbox in-flight
+  window (§22) and the Freshworks scan window of the next lookup start from the new attempt.
+- **Why:** before JFSHD-116 an uncertain creation whose request created nothing could only be cleared by editing the
+  database; the dashboard offers the decision now, and a one-click reject that trusted an empty search would turn
+  every indexing delay into a duplicate record.
+- **Known remainders:** a record that lost its marker, or that no search reaches yet, is duplicated by a reject; a
+  ticket deleted or moved to spam during the Freshworks scan, on a page already read, shifts the next ticket onto that
+  page, where it is not read, and the listing cannot show it (rare: it needs a deletion within the scan's seconds);
+  `created_at` has one-second resolution, so an attempt rejected and reopened within the second of the listed one is
+  not told apart from it; legacy
+  quarantined intents (whose marker was never sent) can never be found by the search, so the reject of one needs a
+  manual check of the provider first. The reject is not held by the maintenance pause (§23): it reads the target
+  provider inside the request, and its queued job waits.
+- **Check:** `src/tests/creationIntentApi.test.ts` (validation, ordering of the 404/409 answers, a found marker, every
+  incomplete-search reason with and without `markerSearchedManually`, Freshservice counting only a match, the 429 pause, lock and `PROCESSING` refusals,
+  the lock held during the search, a different or reopened `createdAt`, the conditional update, removed `FAILED` and
+  kept `PENDING` jobs, the `RECONCILE` entry), `src/tests/creationRecovery.test.ts` (bounded scan errors and
+  `created_at` ordering, the unchanged default, `created_at` reset on reopen), `src/tests/freshClient.test.ts` (the
+  ordering parameter on Freshdesk only, unchanged polling params), `src/tests/dashboardInbox.test.ts`,
+  `src/tests/dashboardWriteSafety.test.ts` (confirmations, sequence checks, the second confirmation).

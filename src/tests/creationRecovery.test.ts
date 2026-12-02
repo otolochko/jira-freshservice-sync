@@ -6,7 +6,7 @@ import path from 'node:path';
 import Database from 'better-sqlite3';
 import { AppDatabase } from '../db/database.js';
 import { FreshClient } from '../services/freshservice/freshClient.js';
-import { createWithRecovery, findFreshCreationMarker, guardPendingCreationTarget } from '../services/sync/creationRecovery.js';
+import { CreationScanIncompleteError, createWithRecovery, findFreshCreationMarker, guardPendingCreationTarget } from '../services/sync/creationRecovery.js';
 import { SyncEngine } from '../services/sync/syncEngine.js';
 import { descriptionToAdf } from '../services/jira/adfHelper.js';
 import { saveConnectedIntegration } from './helpers/connections.js';
@@ -156,6 +156,89 @@ test('Freshworks scan tolerates a ticket repeated on the next page and rejects i
   assert.equal(hydrated.filter(id => id === 5).length, 1);
   client.getUpdatedTickets = async () => [{ id: 'abc' }];
   await assert.rejects(findFreshCreationMarker(client, marker, new Date().toISOString()), /Invalid Freshworks ticket in creation scan/);
+});
+
+test('Freshworks scan without bounds still allows 100 pages; bounds stop it with an incomplete-scan error', async () => {
+  const marker = `syncintent${'c'.repeat(32)}`;
+  let calls = 0;
+  let args: unknown[][] = [];
+  const client: any = { getUpdatedTickets: async (...call: unknown[]) => {
+    calls++;
+    args.push(call);
+    const page = call[1] as number;
+    return Array.from({ length: 30 }, (_, i) => ({ id: page * 100 + i, description: 'x' }));
+  }, getTicket: async () => { throw new Error('unexpected hydration'); } };
+  await assert.rejects(findFreshCreationMarker(client, marker, new Date().toISOString()),
+    (err: Error) => !(err instanceof CreationScanIncompleteError) && err.message === 'Freshworks creation scan exceeded 100 pages');
+  assert.equal(calls, 100);
+  // The default scan (creation recovery) keeps the polling request: no ordering argument.
+  assert.ok(args.every(call => call.length === 2));
+
+  calls = 0;
+  args = [];
+  await assert.rejects(findFreshCreationMarker(client, marker, new Date().toISOString(), { maxPages: 3 }),
+    (err: Error) => err instanceof CreationScanIncompleteError && /more than 3 pages/.test(err.message));
+  assert.equal(calls, 3);
+  // A bounded scan lists by creation time, so a ticket updated during the scan keeps its place.
+  assert.deepEqual(args.map(call => [call[1], call[2]]), [[1, { orderBy: 'created_at' }], [2, { orderBy: 'created_at' }], [3, { orderBy: 'created_at' }]]);
+
+  // The deadline is checked before every provider call, hydration included.
+  let clock = 1_000;
+  const hydrating: any = { getUpdatedTickets: async () => [{ id: 1 }, { id: 2 }],
+    getTicket: async (id: number) => { clock += 600; return { id, description: 'x' }; } };
+  await assert.rejects(findFreshCreationMarker(hydrating, marker, new Date().toISOString(), { deadline: 1_500, now: () => clock }),
+    (err: Error) => err instanceof CreationScanIncompleteError && /ran out of time/.test(err.message));
+  assert.equal(clock, 1_600);
+  // A bounded scan returns at its first match: a later page limit, deadline or provider error cannot discard it.
+  for (const later of ['pages', 'deadline', 'error'] as const) {
+    let listed = 0;
+    let hydrated = 0;
+    let time = 0;
+    const found: any = {
+      getUpdatedTickets: async () => {
+        listed++;
+        if (later === 'error' && listed > 1) throw Object.assign(new Error('rate limited'), { response: { status: 429 } });
+        return Array.from({ length: 30 }, (_, i) => ({ id: listed * 100 + i }));
+      },
+      getTicket: async (id: number) => { hydrated++; time += later === 'deadline' ? 1_000 : 0; return { id, description: id === 105 ? `<p>${marker}</p>` : 'x' }; }
+    };
+    assert.deepEqual(await findFreshCreationMarker(found, marker, new Date().toISOString(),
+      { maxPages: later === 'pages' ? 1 : 10, deadline: 5_500, now: () => time }), [{ id: 105, description: `<p>${marker}</p>` }], later);
+    assert.equal(listed, 1, later);
+    assert.equal(hydrated, 6, later);
+  }
+  // A scan that ends within its bounds returns its matches.
+  const short: any = { getUpdatedTickets: async () => [{ id: 7, description: `<p>${marker}</p>` }], getTicket: async () => ({}) };
+  assert.deepEqual(await findFreshCreationMarker(short, marker, new Date().toISOString(), { maxPages: 1, deadline: Date.now() + 60_000 }),
+    [{ id: 7, description: `<p>${marker}</p>` }]);
+});
+
+test('reopening a rejected creation intent restarts its creation time and keeps its marker', async () => {
+  const db = new AppDatabase(':memory:');
+  try {
+    const intent = db.beginCreationIntent('JIRA_TO_FRESH', 'P-5', 'rule', 'jira-conn');
+    (db as any).db.prepare("UPDATE creation_intents SET created_at = '2020-01-01 00:00:00'").run();
+    db.setCreationIntentRejected('JIRA_TO_FRESH', 'P-5', true, 'jira-conn');
+    assert.equal(db.getCreationIntent('JIRA_TO_FRESH', 'P-5', 'jira-conn')!.createdAt, '2020-01-01T00:00:00Z');
+    let createdAtDuringCreate = '';
+    let markerUsed = '';
+    await createWithRecovery({ db, direction: 'JIRA_TO_FRESH', sourceId: 'P-5', sourceConnectionId: 'jira-conn', integrationId: 'rule',
+      valid: (value: any) => Boolean(value?.id),
+      create: async (marker: string) => {
+        markerUsed = marker;
+        createdAtDuringCreate = db.getCreationIntent('JIRA_TO_FRESH', 'P-5', 'jira-conn')!.createdAt;
+        return { id: 9 };
+      } });
+    assert.equal(markerUsed, intent.marker);
+    // Same format as the INSERT default (SQLite CURRENT_TIMESTAMP), now instead of 2020.
+    assert.match(createdAtDuringCreate, /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$/);
+    assert.ok(Math.abs(Date.parse(createdAtDuringCreate) - Date.now()) < 60_000);
+    const stored = db.getCreationIntent('JIRA_TO_FRESH', 'P-5', 'jira-conn')!;
+    assert.equal(stored.marker, intent.marker);
+    assert.equal(stored.rejected, false);
+    assert.equal(stored.remoteResult.id, 9);
+    assert.equal(stored.createdAt, createdAtDuringCreate);
+  } finally { db.close(); }
 });
 
 test('upgrade quarantines identifiable in-flight legacy work but not unattempted or malformed jobs', () => {

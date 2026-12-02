@@ -66,7 +66,7 @@ const METHODS = [
   'openLinksForRule', 'openLinksPage', 'openMigrationDetails', 'openPreview', 'openPreviewForRecord', 'openQueuePage',
   'openWizardDuplicate', 'openWizardEdit', 'openWizardNew', 'parseImportJson', 'pollIntegrationNow', 'pollNowBlocked',
   'previewFull', 'previewValue', 'pushLink', 'pushedLinkState', 'queueDate', 'queueJobAction', 'queuePage', 'refreshAll',
-  'removeFieldMappingRow', 'removeFilterNode', 'removeFreshResolveFieldRow', 'removeNotification',
+  'rejectInboxIntent', 'removeFieldMappingRow', 'removeFilterNode', 'removeFreshResolveFieldRow', 'removeNotification',
   'removePriorityMappingRow', 'removeStatusMappingRow', 'removeValueMappingRow', 'requestCloseWizard',
   'resetWizardMetadata', 'resolveInboxIntent', 'resyncIntegration', 'retireLink', 'retryFailedJobs', 'rulePolling',
   'runMeta', 'runMigrationDryRun', 'runPreview', 'saveBackupSettings', 'saveConnection', 'saveFieldSettings',

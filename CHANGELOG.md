@@ -12,6 +12,11 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - **Audit Logs export**: `GET /api/logs/export?format=csv|json` with the same filters (at most 10,000 runs, streamed; CSV cells are escaped against spreadsheet formula injection). Export buttons on the Audit logs tab.
 - **Clickable records**: Jira keys and Freshworks ticket ids in Audit logs, recent activity and failed queue jobs open the remote record (`jiraUrl`, `freshUrl` on log runs and queue jobs), with quick actions to show the pair in Synced issues or preview the rule for it.
 - **Shareable dashboard URLs**: the active tab and the Audit logs filters are kept in the URL (`#logs?q=…&status=FAILED…`), survive a refresh and work with the browser's back and forward buttons.
+- **Reject and allow retry for uncertain creations**: an uncertain creation in the Inbox can now be rejected when no record contains its marker, so the next sync creates the record again (`POST /api/integrations/:id/creation-intents/reject`). The server first searches the target Jira issues or Freshworks tickets for the marker and refuses when one has it, naming the record to resolve with instead. When the search cannot be completed (rate limit, provider error, too many tickets), and on Freshservice whenever it finds nothing (its ticket listing covers only the primary workspace), the reject needs a second confirmation that you searched yourself. The rejection is written to the audit log, and the creation's failed jobs are removed with it.
+
+### Fixed
+
+- **Retried creations no longer look stuck at once**: when a rejected creation is attempted again, its start time now restarts, so the Inbox no longer lists the new attempt as an uncertain creation while it runs, and the Freshworks marker search after a lost response starts from the new attempt.
 
 ### Upgrade Notes
 

@@ -184,7 +184,7 @@ erDiagram
         TEXT marker UK "Random marker embedded in the target description"
         TEXT remote_result "JSON provider creation response or recovered target"
         TEXT source_snapshot "JSON creation baseline snapshot recorded before create"
-        INTEGER rejected "Flag: 1 when the provider definitively rejected the create"
+        INTEGER rejected "Flag: 1 when the provider definitively rejected the create or an operator rejected it"
         DATETIME created_at "Creation timestamp"
     }
 
@@ -424,7 +424,7 @@ Comprehensive append-only audit log capturing all polling activity, polling cycl
 | `jira_key` | `TEXT` | `NULL` | `NULL` | Jira issue key involved in the operation. |
 | `fresh_id` | `INTEGER`| `NULL` | `NULL` | Freshworks ticket ID involved in the operation. |
 | `trigger_source` | `TEXT` | `NOT NULL` | *None* | Origin of trigger: `'POLLING'`, `'MANUAL'`, `'MIGRATION'`, `'RESYNC_CHECKS'`. |
-| `action` | `TEXT` | `NOT NULL` | *None* | Action type: `'CREATE_ISSUE'`, `'CREATE_TICKET'`, `'UPDATE_ISSUE'`, `'UPDATE_TICKET'`, `'SYNC_COMMENTS'`, `'SYNC_ATTACHMENTS'`, `'SYNC_SUBTASK'`, `'RECONCILE'`, `'LINK'` (manual link of an existing pair), `'UNLINK'` (unlink or retirement of a pair). `LINK`/`UNLINK` entries use `trigger_source` `'MANUAL'`; their payload holds the options or removal counts and `actor` (`session`, `bearer` or `insecure_local`; absent for a retirement). |
+| `action` | `TEXT` | `NOT NULL` | *None* | Action type: `'CREATE_ISSUE'`, `'CREATE_TICKET'`, `'UPDATE_ISSUE'`, `'UPDATE_TICKET'`, `'SYNC_COMMENTS'`, `'SYNC_ATTACHMENTS'`, `'SYNC_SUBTASK'`, `'RECONCILE'`, `'LINK'` (manual link of an existing pair), `'UNLINK'` (unlink or retirement of a pair). `LINK`/`UNLINK` entries use `trigger_source` `'MANUAL'`; their payload holds the options or removal counts and `actor` (`session`, `bearer` or `insecure_local`; absent for a retirement). An operator reject of an uncertain creation writes a `RECONCILE` entry with `trigger_source` `'MANUAL'` and a payload of `direction`, `sourceId`, `marker`, `markerSearch`, `failedJobsRemoved`, `queued` and `actor`. |
 | `status` | `TEXT` | `NOT NULL` | *None* | Execution status: `'SUCCESS'`, `'FAILED'`, `'SKIPPED'`, `'PENDING'`. |
 | `message` | `TEXT` | `NOT NULL` | *None* | Human-readable log narrative or outcome description. |
 | `payload` | `TEXT` | `NULL` | `NULL` | JSON dump of the payload or contextual data. |
@@ -510,8 +510,8 @@ Durable record of each remote create attempt, written before the POST so a resta
 | `marker` | `TEXT` | `NOT NULL`, `UNIQUE` | *None* | Random marker embedded in the target description. |
 | `remote_result` | `TEXT` | `NULL` | `NULL` | JSON creation response or verified recovered target. |
 | `source_snapshot` | `TEXT` | `NULL` | `NULL` | JSON creation baseline snapshot recorded before calling create, used on recovery. |
-| `rejected` | `INTEGER` | `NOT NULL` (added via `ensureColumn`) | `0` | `1` after a definitive HTTP rejection, which permits a later retry. |
-| `created_at` | `DATETIME` | `NULL` | `CURRENT_TIMESTAMP` | Start of the intent. |
+| `rejected` | `INTEGER` | `NOT NULL` (added via `ensureColumn`) | `0` | `1` after a definitive HTTP rejection or an operator reject (`POST /api/integrations/:id/creation-intents/reject`), which permits a later retry with the same marker. |
+| `created_at` | `DATETIME` | `NULL` | `CURRENT_TIMESTAMP` | Start of the current attempt: reset to `CURRENT_TIMESTAMP` when a rejected intent is reopened for a retry. |
 
 ---
 
@@ -1056,7 +1056,7 @@ Data reading methods (such as [`mapIntegrationRow()`](../src/db/database.ts)) pr
 
 After schema initialization, the constructor normalizes legacy conflict values (`JIRA_MASTER` → `JIRA_WINS`, `FRESH_MASTER` → `FRESH_WINS`), returns all interrupted `PROCESSING` queue jobs to `PENDING`, and marks interrupted `RUNNING` migrations `FAILED` with a restart explanation. Migration progress is retained, but pagination is not automatically resumed.
 
-`creation_intents` records a unique marker and source identity before each remote create. A stored `remote_result` allows a restart to reuse the returned target; a missing result means the POST may have succeeded. Definitive HTTP 400, 401, 403, 404, 422 and 429 responses mark the intent `rejected` and permit a later retry; timeouts, connection errors and server errors remain uncertain. Recovery accepts a uniquely matched marker, but an empty, incomplete, failed, or ambiguous lookup never authorizes another create. Operators can inspect and resolve uncertain intents through the management API. Markers are added to the target description only until the link is saved: the link records `pendingMarkerCleanup`, and the sync removes the marker from the target (a Freshworks description PUT or a Jira ADF PUT that keeps all formatting) at the end of the create and, if that failed, on the next run of either handler. Description normalization ignores markers, so this write does not change checksums, snapshots, conflict decisions or what is synced back, and outbound descriptions never carry a marker. Links created before this behavior keep their marker (no backfill).
+`creation_intents` records a unique marker and source identity before each remote create. A stored `remote_result` allows a restart to reuse the returned target; a missing result means the POST may have succeeded. Definitive HTTP 400, 401, 403, 404, 405, 413, 422 and 429 responses (and local pre-flight errors with such a `status`) mark the intent `rejected` and permit a later retry; timeouts, connection errors and server errors remain uncertain. Recovery accepts a uniquely matched marker, but an empty, incomplete, failed, or ambiguous lookup never authorizes another create. Operators can inspect uncertain intents through the management API and either resolve one with its target or reject it ([`POST /api/integrations/:id/creation-intents/reject`](api-reference.md#post-apiintegrationsidcreation-intentsreject)): `rejectCreationIntent()` sets `rejected = 1` in one transaction only while the intent still has the expected marker and `created_at` (sent as `createdAt`), no `remote_result` and `rejected = 0` and no job of its source record is `PROCESSING`, deletes the `FAILED` jobs of that source record in the integration (`PENDING` ones stay), queues the source when the rule syncs that direction and writes a `RECONCILE` log entry. A retry reopens a rejected intent (`rejected = 0`) with the same marker and resets its `created_at` to `CURRENT_TIMESTAMP`, so the Inbox in-flight window and the Freshworks marker scan start from the new attempt. Markers are added to the target description only until the link is saved: the link records `pendingMarkerCleanup`, and the sync removes the marker from the target (a Freshworks description PUT or a Jira ADF PUT that keeps all formatting) at the end of the create and, if that failed, on the next run of either handler. Description normalization ignores markers, so this write does not change checksums, snapshots, conflict decisions or what is synced back, and outbound descriptions never carry a marker. Links created before this behavior keep their marker (no backfill).
 
 During the first upgrade, identifiable unlinked `POLL_SYNC` jobs that were processing or had already been attempted are quarantined with an intent before queue recovery. Those legacy markers were not included in the original POST; an operator must inspect the provider and add the marker to the intended target before resolving it. Unattributable manual jobs, previously completed or failed jobs, and interrupted migrations can have older orphaned remote records that this upgrade cannot identify automatically; inspect those records before restarting historical work.
 
@@ -1067,8 +1067,8 @@ During the first upgrade, identifiable unlinked `POLL_SYNC` jobs that were proce
 | `marker` | Unique random identity embedded in the target description |
 | `remote_result` | Provider creation response or verified recovered target, as JSON |
 | `source_snapshot` | Field baseline captured before creating the Jira issue, as JSON |
-| `rejected` | Explicit HTTP rejection permits a retry; ambiguous failures leave this false |
-| `created_at` | UTC start of the intent, used to bound Freshworks recovery discovery |
+| `rejected` | Explicit HTTP rejection or an operator reject permits a retry; ambiguous failures leave this false |
+| `created_at` | UTC start of the current attempt (reset when a rejected intent is reopened), used to bound Freshworks recovery discovery |
 
 Persisting a verified result clears rejection state. Recovered pairs retain `metadata.pendingCreationRecovery` until source reconciliation, preventing the opposite polling direction from copying the older create payload back to its source. The reconciling run of the creating direction does not apply that side's trigger filters or `filterJiraJql`, so a record that left the filter scope meanwhile cannot keep the flag forever (except for a pair in review, which needs an explicit resume). Freshworks→Jira recovery uses the saved pre-create snapshot and adds the resolved Jira key for key mappings. A legacy pair without a reliable snapshot records `metadata.creationRecoveryNeedsReview` on its durable link. Automatic field writes pause in both directions until an operator selects the source through the [manual sync endpoint](api-reference.md#post-apisyncmanual).
 

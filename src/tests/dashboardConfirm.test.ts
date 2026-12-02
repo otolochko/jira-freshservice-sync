@@ -324,6 +324,20 @@ test('unlink and retire list the unfinished work and, on the Inbox, the failed j
   assert.deepEqual(retire.request.details, ['Deleted: the pending and failed queue jobs of this pair, including 1 failed sync job listed in the Inbox']);
 });
 
+test('rejecting an uncertain creation names the marker, source and rule, what the next sync does and the failed jobs it deletes', async () => {
+  const intent = { integrationId: 'i1', integrationName: 'Service desk', ruleEnabled: true, ruleDirection: 'BIDIRECTIONAL', direction: 'JIRA_TO_FRESH',
+    sourceId: 'SD-1', sourceUrl: null, marker: 'syncintenta', createdAt: '2026-11-30T10:00:00.000Z', failedJobs: 0, jobs: [] };
+  const queued = await ask(() => {}, app => app.rejectInboxIntent(intent));
+  assert.deepEqual(queued.requests, []);
+  assert.deepEqual([queued.request.title, queued.request.confirmLabel, queued.request.tone], ['Reject uncertain creation', 'Reject and allow retry', 'danger']);
+  // The server deletes every failed job of the record in the rule (also MANUAL_SYNC ones listed on their own).
+  assert.deepEqual(queued.request.details, ['Marker: syncintenta', 'Source: Jira SD-1', 'Rule: Service desk', 'The next sync creates the record again with the same marker',
+    'Deleted: the failed sync jobs of this record']);
+  const idle = await ask(() => {}, app => app.rejectInboxIntent({ ...intent, direction: 'FRESH_TO_JIRA', sourceId: '105', ruleEnabled: false, failedJobs: 3 }));
+  assert.deepEqual(idle.request.details, ['Marker: syncintenta', 'Source: Freshworks ticket #105', 'Rule: Service desk',
+    'Nothing is queued: the rule is disabled or does not sync this direction', 'Deleted: the failed sync jobs of this record (3 listed under it)']);
+});
+
 test('connections: the site change names the rules using it; deleting names the rules that block it', async () => {
   const connection = { id: 'c1', name: 'Jira', type: 'jira', usedBy: [{ id: 'i1', name: 'Service desk' }, { id: 'i2', name: 'HR' }], config: { baseUrl: 'https://acme.atlassian.net' } };
   const d = dashboard();

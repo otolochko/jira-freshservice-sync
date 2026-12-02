@@ -858,7 +858,7 @@
                     </p>
                     <span class="text-slate-400" x-text="(intent.integrationName || 'Rule no longer exists') + ' · started ' + formatDate(intent.createdAt)"></span>
                   </div>
-                  <p class="text-slate-300">A create request was sent but its answer was lost. No second create is sent, and the source is not synced until you name the record it created.</p>
+                  <p class="text-slate-300">A create request was sent but its answer was lost. No second create is sent until you resolve it with the record that contains the marker, or reject it when no record does.</p>
                   <div class="flex flex-wrap items-center gap-2">
                     <span class="text-slate-400">Marker</span>
                     <span class="font-mono text-[11px] text-slate-200 select-all break-all" x-text="intent.marker"></span>
@@ -873,10 +873,15 @@
                         :value="inboxResolve[intent.marker]?.target || ''" @input="setInboxResolveTarget(intent.marker, $event.target.value)" :disabled="!!inboxResolve[intent.marker]?.busy"
                         class="w-full sm:w-48 bg-slate-900 border border-slate-700/80 rounded-md px-3 py-1.5 text-sm text-fg focus:border-blue-500 transition-colors font-mono placeholder-slate-500">
                       <button type="submit" :disabled="!!inboxResolve[intent.marker]?.busy" class="px-3 py-1.5 bg-fg hover:bg-fg/90 disabled:opacity-40 disabled:cursor-not-allowed text-canvas font-medium rounded-md transition-colors flex items-center gap-2 cursor-pointer">
-                        <i x-show="inboxResolve[intent.marker]?.busy" class="icon-loader-circle animate-spin" aria-hidden="true"></i>
+                        <i x-show="inboxResolve[intent.marker]?.busy && inboxResolve[intent.marker]?.action === 'resolve'" class="icon-loader-circle animate-spin" aria-hidden="true"></i>
                         <span>Resolve</span>
                       </button>
+                      <button type="button" @click="rejectInboxIntent(intent)" :disabled="!!inboxResolve[intent.marker]?.busy" class="px-3 py-1.5 rounded-md border border-rose-500/30 text-rose-300 hover:bg-rose-500/10 transition-colors flex items-center gap-2 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed">
+                        <i x-show="inboxResolve[intent.marker]?.busy && inboxResolve[intent.marker]?.action === 'reject'" class="icon-loader-circle animate-spin" aria-hidden="true"></i>
+                        <span>Reject and allow retry</span>
+                      </button>
                     </div>
+                    <p class="text-slate-400">Reject only when no record contains the marker: the server searches for it first, then allows a new creation</p>
                     <p x-show="inboxResolve[intent.marker]?.error" role="alert" class="text-rose-300 break-words" x-text="inboxResolve[intent.marker]?.error"></p>
                   </form>
                   <div x-show="intent.jobs.length" class="rounded-md border border-slate-800 px-3">

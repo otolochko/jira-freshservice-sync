@@ -29,24 +29,54 @@ export function guardPendingCreationTarget(db: AppDatabase, sourceDirection: Dir
   }
 }
 
-/** Bounded positive lookup. Empty, incomplete, or failed scans do not authorize another POST. */
-export async function findFreshCreationMarker(client: FreshClient, marker: string, createdAt: string): Promise<FreshTicket[]> {
+/** A bounded marker scan stopped at its page or time limit before it could tell that no ticket has the marker. */
+export class CreationScanIncompleteError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'CreationScanIncompleteError';
+  }
+}
+
+/**
+ * Bounded positive lookup. Empty, incomplete, or failed scans do not authorize another POST. `bounds` (an operator
+ * request) stops the scan after `maxPages` listing pages or at `deadline` (epoch ms, checked before each provider call)
+ * with a CreationScanIncompleteError, returns at its first match, and lists Freshdesk by creation time (a ticket deleted or moved to spam on a page
+ * already read still shifts the next one up unseen); without bounds the scan allows 100 pages in the polling order.
+ */
+export async function findFreshCreationMarker(client: Pick<FreshClient, 'getUpdatedTickets' | 'getTicket'>, marker: string, createdAt: string,
+  bounds?: { maxPages?: number; deadline?: number; now?: () => number }): Promise<FreshTicket[]> {
   const timestamp = Date.parse(createdAt);
   if (!Number.isFinite(timestamp)) throw new Error('Invalid creation intent timestamp');
   const since = new Date(timestamp - 300_000).toISOString();
   const matches: FreshTicket[] = [];
   const seen = new Set<number>();
-  for (let page = 1; page <= 100; page++) {
-    const tickets = await client.getUpdatedTickets(since, page);
+  const checkDeadline = () => {
+    if (bounds?.deadline !== undefined && (bounds.now ?? Date.now)() >= bounds.deadline) {
+      throw new CreationScanIncompleteError('the Freshworks scan ran out of time');
+    }
+  };
+  for (let page = 1; page <= (bounds?.maxPages ?? 100); page++) {
+    checkDeadline();
+    // A bounded (operator) scan lists Freshdesk by creation time, so a ticket updated meanwhile keeps its place and
+    // cannot push an unread one onto a page already read; the default scan keeps the polling order.
+    const tickets = bounds ? await client.getUpdatedTickets(since, page, { orderBy: 'created_at' }) : await client.getUpdatedTickets(since, page);
     for (const candidate of tickets) {
       if (!Number.isSafeInteger(Number(candidate.id))) throw new Error('Invalid Freshworks ticket in creation scan');
       // Listings shift while tickets are updated during paging, so repeats are expected and harmless here.
       if (seen.has(Number(candidate.id))) continue;
       seen.add(Number(candidate.id));
+      if (candidate.description === undefined) checkDeadline();
       const ticket = candidate.description === undefined ? await client.getTicket(Number(candidate.id)) : candidate;
-      if (String(ticket.description ?? ticket.description_text ?? '').includes(marker)) matches.push(ticket);
+      if (String(ticket.description ?? ticket.description_text ?? '').includes(marker)) {
+        // One match already refuses an operator's reject: stop, so a later bound or provider error cannot discard it.
+        if (bounds) return [ticket];
+        matches.push(ticket);
+      }
     }
     if (tickets.length < 30) return matches;
+  }
+  if (bounds?.maxPages !== undefined) {
+    throw new CreationScanIncompleteError(`more than ${bounds.maxPages} pages of Freshworks tickets changed since the creation attempt`);
   }
   throw new Error('Freshworks creation scan exceeded 100 pages');
 }

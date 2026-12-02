@@ -224,6 +224,12 @@ const bodySchemas: Record<string, z.ZodTypeAny> = {
     z.object({ direction: z.literal('JIRA_TO_FRESH'), sourceId: text.regex(/^[A-Z][A-Z0-9_]*-\d+$/i), freshTicketId: positiveId }).strict(),
     z.object({ direction: z.literal('FRESH_TO_JIRA'), sourceId: text.regex(/^[1-9]\d*$/), jiraKey: text.regex(/^[A-Z][A-Z0-9_]*-\d+$/i) }).strict()
   ]),
+  '/integrations/:id/creation-intents/reject': z.discriminatedUnion('direction', [
+    z.object({ direction: z.literal('JIRA_TO_FRESH'), sourceId: text.regex(/^[A-Z][A-Z0-9_]*-\d+$/i), marker: z.string().regex(/^syncintent[a-f0-9]{32}$/),
+      createdAt: z.string().min(1).max(40), noRecordContainsMarker: z.literal(true), markerSearchedManually: z.literal(true).optional() }).strict(),
+    z.object({ direction: z.literal('FRESH_TO_JIRA'), sourceId: text.regex(/^[1-9]\d*$/), marker: z.string().regex(/^syncintent[a-f0-9]{32}$/),
+      createdAt: z.string().min(1).max(40), noRecordContainsMarker: z.literal(true), markerSearchedManually: z.literal(true).optional() }).strict()
+  ]),
   '/integrations/:id/links': z.object({
     jiraKey: text.regex(/^[A-Z][A-Z0-9_]*-\d+$/i),
     freshTicketId: positiveId,
@@ -371,7 +377,8 @@ export async function apiRoutes(
   const { db, migrationEngine, alertService } = opts;
   const syncEngine = opts.syncEngine || new SyncEngine(db, alertService, opts.rateLimitPause);
   const backupService = opts.backupService ?? new BackupService(db);
-  const creationIntents = new CreationIntentService(db, integrationId => syncEngine.getClients(integrationId));
+  const creationIntents = new CreationIntentService(db, integrationId => syncEngine.getClients(integrationId),
+    { withRecordLocks: (keys, work) => syncEngine.withRecordLocks(keys, work), rateLimitPause: opts.rateLimitPause, now: opts.now });
   const manualLinks = new ManualLinkService(db, syncEngine);
   const managementToken = process.env.MANAGEMENT_API_TOKEN?.trim();
   const now = opts.now ?? Date.now;
@@ -1265,6 +1272,18 @@ export async function apiRoutes(
     } catch (error) {
       if (error instanceof CreationIntentResolutionError) return reply.code(error.statusCode).send({ error: error.message });
       return reply.code(502).send({ error: 'Recovery could not be completed; inspect the creation intent before retrying' });
+    }
+  });
+
+  // Reject an uncertain creation so the next sync creates the record again (JFSHD-116). Not held by the maintenance
+  // pause: it only reads the providers and writes SQLite, and the job it queues waits like any other.
+  fastify.post('/integrations/:id/creation-intents/reject', async (req: FastifyRequest<{ Params: { id: string } }>, reply: FastifyReply) => {
+    try {
+      const result = await creationIntents.reject(req.params.id, req.body as Parameters<CreationIntentService['reject']>[1], { actor: requestAuthMode.get(req) });
+      return { success: true, ...result };
+    } catch (error) {
+      if (error instanceof CreationIntentResolutionError) return reply.code(error.statusCode).send({ error: error.message, ...error.details });
+      return reply.code(502).send({ error: 'The creation intent could not be rejected; inspect it before retrying' });
     }
   });
 
