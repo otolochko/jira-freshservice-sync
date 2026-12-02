@@ -1,6 +1,7 @@
 import type { ApiClient } from '../apiClient.js';
 import type { DashboardRefs } from '../alpine.js';
 import type { App } from '../app.js';
+import { parseHash, serializeHash, TABS } from '../urlState.js';
 
 /**
  * The app shell: navigation, sidebar, theme, session and logout, and init(), which Alpine calls once (no other part
@@ -50,23 +51,56 @@ export function shellPart(api: ApiClient) {
       }
     },
 
+    /**
+     * Applies the URL hash to the state: the tab, and for the Audit logs tab its filters (an unknown tab or
+     * invalid value is ignored). Returns whether the hash named a tab. Reads `location` when called.
+     */
+    applyHash(): boolean {
+      if (typeof location === 'undefined') return false;
+      const { tab, filters } = parseHash(location.hash);
+      if (!tab) return false;
+      this.tab = tab;
+      if (tab === 'logs') this.setLogFilters(filters);
+      return true;
+    },
+
+    /**
+     * Writes the tab and the Audit logs filters to the hash. 'push' (a tab change) adds a history entry,
+     * 'replace' (a filter change, only within the tab the hash names) and 'init' rewrite the current one.
+     * Nothing is written when the hash already says the same, so applying a URL never adds an entry.
+     */
+    syncUrl(mode: 'push' | 'replace' | 'init'): void {
+      if (typeof location === 'undefined' || typeof history === 'undefined') return;
+      try {
+        const desired = serializeHash(this.tab, this.logFilters);
+        const current = parseHash(location.hash);
+        if (current.tab && serializeHash(current.tab, current.filters) === desired) return;
+        if (mode === 'push') history.pushState(null, '', desired);
+        else if (mode === 'init' || current.tab === this.tab) history.replaceState(null, '', desired);
+      } catch (_e) { /* the URL cannot be changed here */ }
+    },
+
     async refreshAll(): Promise<void> {
       await Promise.all([
         this.fetchSession(),
         this.fetchStats(), this.fetchDailyStats(), this.fetchConnections(), this.fetchRetentionSettings(), this.fetchBackupSettings(), this.fetchNotificationSettings(),
-        this.fetchIntegrations(), this.fetchLogs(), this.fetchMigrationTasks(), this.fetchPollingStatus()
+        this.fetchIntegrations(), this.fetchLogs(), this.fetchRecentRuns(), this.fetchMigrationTasks(), this.fetchPollingStatus()
       ]);
     },
 
     async init(): Promise<void> {
       try {
         const savedTab = localStorage.getItem('syncHub.activeTab');
-        if ((['dashboard', 'inbox', 'links', 'queue', 'integrations', 'connections', 'migration', 'alerts', 'settings', 'logs'] as Array<string | null>).includes(savedTab)) {
+        if ((TABS as readonly (string | null)[]).includes(savedTab)) {
           this.tab = savedTab!;
         }
       } catch (_e) { /* storage unavailable */ }
+      // A tab (and the Audit logs filters) in the URL wins over the saved tab.
+      this.applyHash();
       this.$watch('tab', (tab, previous) => {
         try { localStorage.setItem('syncHub.activeTab', tab); } catch (_e) { /* storage unavailable */ }
+        this.syncUrl('push');
+        if (tab === 'logs') void this.fetchLogs();
         if (tab === 'connections') void this.fetchConnections();
         // Whether the saved alert destinations can be read changes only with a restart; an open dashboard outlives one.
         if (tab === 'alerts' && !this.notificationBusy) void this.fetchNotificationSettings();
@@ -82,6 +116,15 @@ export function shellPart(api: ApiClient) {
       if (this.tab === 'links') void this.fetchLinks();
       if (this.tab === 'queue') this.openQueuePage();
       if (this.tab === 'inbox') void this.fetchInbox();
+      // The filters apply at once; the search box follows typing after a pause. Only the Audit logs tab loads them.
+      this.$watch('logSearch', () => this.scheduleLogSearch());
+      this.$watch('logQuery', () => {
+        if (this.tab === 'logs') void this.fetchLogs();
+        this.syncUrl('replace');
+      });
+      // Back and forward (and an edited hash) apply the URL to the state; the watchers then find the URL already matching.
+      if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') window.addEventListener('popstate', () => { this.applyHash(); });
+      this.syncUrl('init');
       this.$watch('sidebarCollapsed', (collapsed) => {
         try { localStorage.setItem('syncHub.sidebarCollapsed', collapsed ? '1' : '0'); } catch (_e) { /* storage unavailable */ }
       });
@@ -114,7 +157,8 @@ export function shellPart(api: ApiClient) {
         this.fetchBackupSettings(),
         this.fetchNotificationSettings(),
         this.fetchIntegrations(),
-        this.fetchLogs(),
+        this.tab === 'logs' ? this.fetchLogs() : undefined,
+        this.fetchRecentRuns(),
         this.fetchMigrationTasks(),
         this.fetchPollingStatus()
       ]);
@@ -127,10 +171,11 @@ export function shellPart(api: ApiClient) {
           void this.fetchHealth();
           if (this.tab === 'inbox') void this.fetchInbox();
         }
-        if (this.tab === 'dashboard') void this.fetchDailyStats({ background: true });
-        if (this.tab === 'logs' || this.tab === 'dashboard') {
-          void this.fetchLogs();
+        if (this.tab === 'dashboard') {
+          void this.fetchDailyStats({ background: true });
+          void this.fetchRecentRuns();
         }
+        if (this.tab === 'logs') void this.fetchLogs();
         if (this.tab === 'settings') void this.fetchPollingStatus();
         if (this.tab === 'migration') {
           void this.fetchMigrationTasks();

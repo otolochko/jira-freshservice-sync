@@ -302,7 +302,7 @@ test('declining a confirmation sends no change and leaves local state alone', as
   assert.deepEqual(discard.mutations(), []);
 });
 
-const WATCHED = ['connectionModalOpen', 'fieldSettingsModalOpen', 'importModalOpen', 'migrationDetailsModalOpen', 'previewModalOpen',
+const WATCHED = ['connectionModalOpen', 'fieldSettingsModalOpen', 'importModalOpen', 'logQuery', 'logSearch', 'migrationDetailsModalOpen', 'previewModalOpen',
   'sidebarCollapsed', 'tab', 'wizardOpen'];
 
 test('init() only reads, starts one 4-second poll (plus the Queue page refresh on that tab) and registers each watcher once, for every saved tab', async () => {

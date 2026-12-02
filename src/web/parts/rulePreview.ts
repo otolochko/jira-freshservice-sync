@@ -20,6 +20,17 @@ export function rulePreviewPart(api: ApiClient) {
       this.previewModalOpen = true;
     },
 
+    /** Opens the preview of a rule for one record of a log run or pair and runs it; nothing when the rule is not loaded. */
+    openPreviewForRecord(integrationId: string, jiraKey?: string, freshId?: number | null): void {
+      const rule = (this.integrations || []).find(item => item.id === integrationId);
+      if (!rule || !(jiraKey || freshId)) return;
+      this.openPreview(rule);
+      const fresh = Boolean(freshId) && (this.previewSource === 'fresh' || !jiraKey);
+      this.previewSource = fresh ? 'fresh' : 'jira';
+      this.previewInput = fresh ? String(freshId) : String(jiraKey);
+      void this.runPreview();
+    },
+
     previewValue(v: unknown): string {
       if (v === undefined || v === null) return '-';
       const text = typeof v === 'string' ? v : JSON.stringify(v);

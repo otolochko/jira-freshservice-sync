@@ -39,6 +39,8 @@ export function linksPart(api: ApiClient) {
     linksAttention: false,
     /** The rule the list is narrowed to ('' for all): set by openLinksForRule, kept by openLinksPage, cleared on leaving. */
     linksIntegrationId: '',
+    /** A search for the next entry into the page (openLinksForRecord): openLinksPage resets the box, then takes it. */
+    linksOpenQuery: '',
     expandedLinkId: null as string | null,
     linkPushes: {} as Record<string, LinkPushOutcome & { busy: boolean }>,
     linkLastPush: null as (LinkPushOutcome & { label: string }) | null,
@@ -55,7 +57,8 @@ export function linksPart(api: ApiClient) {
 
     /** Entering the Synced issues page starts it fresh and reloads the rules, which decide the push buttons. */
     openLinksPage(): void {
-      this.linksQuery = '';
+      this.linksQuery = this.linksOpenQuery;
+      this.linksOpenQuery = '';
       this.linksSearched = '';
       this.linksOffset = 0;
       this.linksRows = [];
@@ -87,6 +90,20 @@ export function linksPart(api: ApiClient) {
         this.tab = 'links';
         return;
       }
+      this.linksOffset = 0;
+      void this.fetchLinks();
+    },
+
+    /** Opens the Synced issues page narrowed to one rule and searching one record (a Jira key or `#id`). */
+    openLinksForRecord(integrationId: string, query: string): void {
+      this.linksIntegrationId = integrationId;
+      if (this.tab !== 'links') {
+        // Entering the page resets the search box; openLinksPage takes this one instead.
+        this.linksOpenQuery = query;
+        this.tab = 'links';
+        return;
+      }
+      this.linksQuery = query;
       this.linksOffset = 0;
       void this.fetchLinks();
     },

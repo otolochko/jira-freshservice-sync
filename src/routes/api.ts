@@ -1,6 +1,7 @@
 import { isIP } from 'node:net';
 import { FastifyInstance, FastifyRequest, FastifyReply } from 'fastify';
 import crypto from 'node:crypto';
+import { Readable } from 'node:stream';
 import { z } from 'zod';
 import {
   formatClearSessionCookie,
@@ -16,7 +17,7 @@ import {
   sessionTtlMs,
   verifySameOrigin
 } from '../services/http/sessionAuth.js';
-import { AppDatabase, ConnectionUnreadableError, DEFAULT_LINKED_SWEEP, LegacyLinkConflictError, connectionSiteKey, connectionTargetKey } from '../db/database.js';
+import { AppDatabase, ConnectionUnreadableError, type LogRunFilters, DEFAULT_LINKED_SWEEP, LegacyLinkConflictError, connectionSiteKey, connectionTargetKey } from '../db/database.js';
 import type { UnreadableConnection } from '../db/database.js';
 import { logRetention } from '../db/retention.js';
 import { maintenanceState, setMaintenancePaused } from '../db/maintenance.js';
@@ -37,6 +38,8 @@ import { suggestFieldMappings, suggestPriorityMappings, suggestStatusMappings } 
 import { classifySyncError } from '../services/queue/errorClassifier.js';
 import { linkState } from '../services/sync/linkSnapshots.js';
 import { connectionReader, linkRow } from '../services/sync/linkRow.js';
+import { recordRefResolver } from '../services/sync/logRunUrls.js';
+import { exportLogs } from '../services/http/logExport.js';
 import { previewRule } from '../services/sync/rulePreview.js';
 import { buildHealthReport } from '../services/health/healthReport.js';
 import { inboxDetails, inboxSummary, type InboxErrorHandler } from '../services/health/inbox.js';
@@ -302,6 +305,53 @@ function collectProjectStatuses(meta: any): Array<{ id: string; name: string; ca
     }
   }
   return Array.from(map.values());
+}
+
+/** A browser sends empty or blank fields for unset filters: they mean "absent", not an invalid value. */
+const blankAsAbsent = <T extends z.ZodType>(schema: T) =>
+  z.preprocess(value => (typeof value === 'string' ? (value.trim() === '' ? undefined : value.trim()) : value), schema);
+
+const logFilterShape = {
+  status: blankAsAbsent(z.enum(['SUCCESS', 'FAILED', 'SKIPPED']).optional()),
+  q: blankAsAbsent(z.string().max(200).optional()),
+  integrationId: blankAsAbsent(z.string().min(1).max(200).optional()),
+  triggerSource: blankAsAbsent(z.enum(['POLLING', 'MANUAL', 'MIGRATION', 'RESYNC_CHECKS']).optional()),
+  direction: blankAsAbsent(z.enum(['JIRA_TO_FRESH', 'FRESH_TO_JIRA']).optional()),
+  from: blankAsAbsent(z.string().max(40).optional()),
+  to: blankAsAbsent(z.string().max(40).optional())
+};
+
+/**
+ * 'YYYY-MM-DD' or an ISO 8601 datetime (UTC when it has no offset) as the 'YYYY-MM-DD HH:MM:SS' UTC text of
+ * `created_at`. A date-only `to` is the start of the next day, so it includes the whole day; the upper bound is
+ * exclusive. Null when the value is not a valid date.
+ */
+function parseLogBound(value: string, isTo: boolean): string | null {
+  const dateOnly = /^(\d{4})-(\d{2})-(\d{2})$/.exec(value);
+  let ms: number;
+  if (dateOnly) {
+    ms = Date.UTC(Number(dateOnly[1]), Number(dateOnly[2]) - 1, Number(dateOnly[3]));
+    if (new Date(ms).toISOString().slice(0, 10) !== value) return null;
+    if (isTo) ms += 86_400_000;
+  } else {
+    if (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2}(\.\d+)?)?(Z|[+-]\d{2}:?\d{2})?$/i.test(value)) return null;
+    ms = Date.parse(/(Z|[+-]\d{2}:?\d{2})$/i.test(value) ? value : `${value}Z`);
+    if (!Number.isFinite(ms)) return null;
+    // created_at has whole seconds: round down a lower bound and up the exclusive upper bound.
+    ms = isTo ? Math.ceil(ms / 1000) * 1000 : Math.floor(ms / 1000) * 1000;
+  }
+  return new Date(ms).toISOString().slice(0, 19).replace('T', ' ');
+}
+
+/** Normalised search filters of a validated query, or null for an invalid date or a `from` that is not before `to`. */
+function toLogFilters(query: { status?: LogRunFilters['status']; q?: string; integrationId?: string; triggerSource?: LogRunFilters['triggerSource']; direction?: LogRunFilters['direction']; from?: string; to?: string }): LogRunFilters | null {
+  const from = query.from === undefined ? undefined : parseLogBound(query.from, false);
+  const to = query.to === undefined ? undefined : parseLogBound(query.to, true);
+  if (from === null || to === null) return null;
+  if (from !== undefined && to !== undefined && from >= to) return null;
+  const filters: LogRunFilters = { status: query.status, q: query.q, integrationId: query.integrationId, triggerSource: query.triggerSource, direction: query.direction, from, to };
+  for (const key of Object.keys(filters) as Array<keyof LogRunFilters>) if (filters[key] === undefined) delete filters[key];
+  return filters;
 }
 
 export async function apiRoutes(
@@ -1323,15 +1373,40 @@ export async function apiRoutes(
     return { logs };
   });
 
-  // One row per processed record, with its entries; the status filter applies to runs.
-  fastify.get('/logs/runs', async (req: FastifyRequest<{ Querystring: { limit?: string; offset?: string; status?: string; runId?: string } }>, reply: FastifyReply) => {
-    const query = z.object({ limit: z.coerce.number().int().min(1).max(200).default(50), offset: z.coerce.number().int().min(0).default(0), status: z.enum(['SUCCESS', 'FAILED', 'SKIPPED']).optional(), runId: z.string().trim().min(1).max(100).optional() }).safeParse(req.query);
+  // One row per processed record, with its entries; the status filter applies to runs, the other filters to entries.
+  fastify.get('/logs/runs', async (req: FastifyRequest, reply: FastifyReply) => {
+    const query = z.object({
+      limit: blankAsAbsent(z.coerce.number().int().min(1).max(200).default(50)),
+      offset: blankAsAbsent(z.coerce.number().int().min(0).optional()),
+      cursor: blankAsAbsent(z.coerce.number().int().min(1).optional()),
+      runId: z.string().trim().min(1).max(100).optional(),
+      ...logFilterShape
+    }).strict().safeParse(req.query);
     if (!query.success) return reply.code(400).send({ error: 'Invalid log query' });
-    if (query.data.runId) {
-      const run = db.getLogRun(query.data.runId);
-      return { runs: run ? [run] : [] };
+    const { limit, offset, cursor, runId } = query.data;
+    const resolver = recordRefResolver(db);
+    if (runId) {
+      const run = db.getLogRun(runId);
+      return { runs: run ? [resolver.enrich(run)] : [], nextCursor: null };
     }
-    return { runs: db.getLogRuns(query.data.limit, query.data.offset, query.data.status) };
+    const filters = toLogFilters(query.data);
+    if (!filters || (offset !== undefined && cursor !== undefined)) return reply.code(400).send({ error: 'Invalid log query' });
+    const result = db.searchLogRuns({ limit, offset, cursor, filters });
+    return { runs: result.runs.map(resolver.enrich), nextCursor: result.nextCursor };
+  });
+
+  // Streams the filtered audit log as CSV (one row per entry) or JSON (runs), at most LOG_EXPORT_MAX_RUNS runs.
+  fastify.get('/logs/export', async (req: FastifyRequest, reply: FastifyReply) => {
+    const query = z.object({ format: z.enum(['csv', 'json']), ...logFilterShape }).strict().safeParse(req.query);
+    if (!query.success) return reply.code(400).send({ error: 'Invalid log query' });
+    const filters = toLogFilters(query.data);
+    if (!filters) return reply.code(400).send({ error: 'Invalid log query' });
+    const { format } = query.data;
+    const stamp = new Date().toISOString().replace(/[-:]/g, '').replace(/\.\d+/, '');
+    reply.header('content-type', format === 'csv' ? 'text/csv; charset=utf-8' : 'application/json; charset=utf-8');
+    reply.header('content-disposition', `attachment; filename="sync-logs-${stamp}.${format}"`);
+    reply.header('cache-control', 'no-store');
+    return reply.send(Readable.from(exportLogs(db, format, filters)));
   });
 
   // --- Manual Sync Trigger ---
@@ -1389,7 +1464,14 @@ export async function apiRoutes(
     }).strict().safeParse(req.query);
     if (!query.success) return reply.code(400).send({ error: 'Invalid queue query' });
     const { jobs, total } = db.listQueueJobs(query.data.status, query.data.limit, query.data.offset);
-    return { jobs: jobs.map(job => ({ ...job, lastError: redactError(job.lastError) })), total };
+    const resolver = recordRefResolver(db);
+    return {
+      jobs: jobs.map(({ integrationId, jiraKey, freshTicketId, ...job }) => {
+        const { jiraUrl, freshUrl } = resolver.refs(integrationId, jiraKey, freshTicketId);
+        return { ...job, lastError: redactError(job.lastError), jiraUrl, freshUrl };
+      }),
+      total
+    };
   });
 
   fastify.post('/queue/retry-all', async () => db.retryFailedJobs());
