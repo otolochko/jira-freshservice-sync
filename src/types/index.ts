@@ -485,6 +485,10 @@ export interface SyncLogRun {
   error?: string;
   /** In the order they were written. */
   entries: SyncLog[];
+  /** Added by the API: the rule's name, and browser URLs of the records (null when unknown or unreadable). */
+  integrationName?: string | null;
+  jiraUrl?: string | null;
+  freshUrl?: string | null;
 }
 
 export interface QueueJob {

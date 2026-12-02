@@ -21,7 +21,7 @@ Self-hosted, enterprise-grade bidirectional synchronization engine between **Atl
 │   ├── db/maintenance.ts                  # Global maintenance pause (setting maintenance_paused)
 │   ├── db/settingsCrypto.ts               # AES-256-GCM encryption at rest for stored credentials
 │   ├── routes/
-│   │   ├── api.ts                         # Management REST API (78 routes under /api)
+│   │   ├── api.ts                         # Management REST API (79 routes under /api)
 │   │   └── dashboard.ts                   # Session-gated HTML dashboard & /login routes + static assets
 │   ├── fixtures/
 │   │   └── external_config_demo.json      # Sample external configuration used by the verification test suites

@@ -706,7 +706,7 @@ test('tab watcher enters and leaves the Synced issues page', async () => {
   assert.deepEqual(d.calls, ['openLinksPage']);
   d.calls.length = 0;
   watch('logs', 'links');
-  assert.deepEqual(d.calls, ['leaveLinksPage']);
+  assert.deepEqual(d.calls, ['fetchLogs', 'leaveLinksPage']);
   d.calls.length = 0;
   watch('settings', 'logs');
   assert.deepEqual(d.calls, []);

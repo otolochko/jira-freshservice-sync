@@ -3,7 +3,7 @@ import { test } from 'node:test';
 import vm from 'node:vm';
 import { loadSyncApp } from './helpers/dashboardHarness.js';
 
-function dashboard(pages: Record<string, any[]> = {}) {
+function dashboard(pages: Record<string, any[]> = {}, cursors: Record<string, number> = {}) {
   const requests: string[] = [];
   const context = vm.createContext({
     sessionStorage: { getItem: () => '' },
@@ -16,7 +16,7 @@ function dashboard(pages: Record<string, any[]> = {}) {
   const app = loadSyncApp(context);
   context.apiRequest = async (url: string) => {
     requests.push(url);
-    return { ok: true, json: async () => ({ runs: pages[url] ?? [] }) };
+    return { ok: true, json: async () => ({ runs: pages[url] ?? [], nextCursor: cursors[url] ?? null }) };
   };
 
   return { app, requests, pages };
@@ -106,7 +106,7 @@ test('runs repeating the previous outcome of their direction collapse, also when
     [pair.items[1].runs[2], pair.items[1].runs[1], pair.items[1].runs[0]].map((item: any) => `${item.runId}-entry`));
 });
 
-test('the status filter and the search apply before grouping', () => {
+test('grouping covers the loaded runs: the server applies the filters', () => {
   const { app } = dashboard();
   app.logRuns = [
     run({ jiraKey: 'FS-1', freshId: 1 }),
@@ -114,10 +114,8 @@ test('the status filter and the search apply before grouping', () => {
     run({ jiraKey: 'FS-2', freshId: 2 }),
   ];
   app.logFilter = 'FAILED';
-  assert.deepEqual(plain(app.groupedRuns.map((pair: any) => [pair.jiraKey, pair.total])), [['FS-2', 1]]);
-  app.logFilter = 'ALL';
   app.logSearch = 'fs-1';
-  assert.deepEqual(plain(app.groupedRuns.map((pair: any) => [pair.jiraKey, pair.total])), [['FS-1', 1]]);
+  assert.deepEqual(plain(app.groupedRuns.map((pair: any) => [pair.jiraKey, pair.total])), [['FS-1', 1], ['FS-2', 2]]);
 });
 
 test('refreshing keeps older pages without duplicates, and restarts when the newest page no longer connects', async () => {
@@ -125,14 +123,14 @@ test('refreshing keeps older pages without duplicates, and restarts when the new
   const older = [first[199], run(), run()];
   const { app, requests, pages } = dashboard({
     '/api/logs/runs?limit=200': first,
-    '/api/logs/runs?limit=200&offset=200': older,
-  });
+    '/api/logs/runs?limit=200&cursor=500': older,
+  }, { '/api/logs/runs?limit=200': 500 });
   await app.fetchLogs();
   assert.equal(app.logRuns.length, 200);
   assert.equal(app.logsExhausted, false);
 
   await app.loadOlderLogs();
-  assert.equal(requests[1], '/api/logs/runs?limit=200&offset=200');
+  assert.equal(requests[1], '/api/logs/runs?limit=200&cursor=500');
   assert.equal(app.logRuns.length, 202, 'a run already loaded is not added twice');
   assert.equal(app.logsExhausted, true);
 

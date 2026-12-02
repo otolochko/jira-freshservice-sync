@@ -297,6 +297,48 @@ const LOG_GRADE_SQL = `
   FROM sync_logs WHERE run_id = ?
 `;
 
+/** Filters of the audit log search. `from`/`to` are 'YYYY-MM-DD HH:MM:SS' UTC strings, `to` exclusive. */
+export interface LogRunFilters {
+  status?: SyncLogStatus;
+  q?: string;
+  integrationId?: string;
+  triggerSource?: SyncLog['triggerSource'];
+  direction?: NonNullable<SyncLog['direction']>;
+  from?: string;
+  to?: string;
+}
+
+/** Rowids one search request scans at most when it walks windows (free-text or no `q`). */
+export const LOG_SCAN_BUDGET = 100_000;
+const LOG_SCAN_WINDOW = 5_000;
+
+const escapeLike = (value: string): string => value.replace(/[\\%_]/g, char => `\\${char}`);
+
+/** Entry-level predicates of a search; `indexed` is set when `q` is an exact Jira key or Freshworks id (index mode). */
+function logEntryFilter(filters: LogRunFilters): { clauses: string[]; params: Array<string | number>; indexed: boolean } {
+  const clauses: string[] = [];
+  const params: Array<string | number> = [];
+  let indexed = false;
+  const q = filters.q?.trim();
+  if (q) {
+    if (/^[A-Za-z][A-Za-z0-9_]*-\d+$/.test(q)) {
+      clauses.push('jira_key = ?'); params.push(q.toUpperCase()); indexed = true;
+    } else if (/^#?\d+$/.test(q) && Number.isSafeInteger(Number(q.replace('#', '')))) {
+      clauses.push('fresh_id = ?'); params.push(Number(q.replace('#', ''))); indexed = true;
+    } else {
+      const like = `%${escapeLike(q)}%`;
+      clauses.push("(jira_key LIKE ? ESCAPE '\\' OR CAST(fresh_id AS TEXT) LIKE ? ESCAPE '\\' OR message LIKE ? ESCAPE '\\' OR error LIKE ? ESCAPE '\\')");
+      params.push(like, like, like, like);
+    }
+  }
+  if (filters.integrationId) { clauses.push('integration_id = ?'); params.push(filters.integrationId); }
+  if (filters.triggerSource) { clauses.push('trigger_source = ?'); params.push(filters.triggerSource); }
+  if (filters.direction) { clauses.push('direction = ?'); params.push(filters.direction); }
+  if (filters.from) { clauses.push('created_at >= ?'); params.push(filters.from); }
+  if (filters.to) { clauses.push('created_at < ?'); params.push(filters.to); }
+  return { clauses, params, indexed };
+}
+
 export class AppDatabase {
   private db: Database.Database;
   private settingsKey: Buffer | null = null;
@@ -639,6 +681,9 @@ export class AppDatabase {
     ensureColumn('sync_logs', 'direction', 'TEXT');
     this.db.exec(`
       CREATE INDEX IF NOT EXISTS idx_logs_run ON sync_logs(run_id, attempt, status);
+      -- Single column on purpose: the rowid is implicit, so "key = ? AND rowid < ? ORDER BY rowid DESC" is served in index order.
+      CREATE INDEX IF NOT EXISTS idx_logs_jira_key ON sync_logs(jira_key);
+      CREATE INDEX IF NOT EXISTS idx_logs_fresh_id ON sync_logs(fresh_id);
       -- Entries written before runs existed each form a run of their own.
       UPDATE sync_logs SET run_id = id WHERE run_id IS NULL;
       DROP INDEX IF EXISTS idx_sync_links_jira_key;
@@ -2164,37 +2209,94 @@ export class AppDatabase {
     return (this.db.prepare(query).all(...params) as any[]).map(logFromRow);
   }
 
-  /**
-   * Lists log runs, most recent activity first, each with its entries in the order they were written.
-   * A run's status is that of its latest attempt: FAILED if any entry failed, else SUCCESS if any
-   * succeeded, else SKIPPED. `status` filters runs, not entries.
-   */
+  /** Lists log runs, newest first; see {@link searchLogRuns}. `status` filters runs, not entries. */
   getLogRuns(limit = 50, offset = 0, status?: SyncLogStatus): SyncLogRun[] {
-    const grades = LOG_GRADES;
-    const wanted = status ? Number(Object.keys(grades).find(grade => grades[Number(grade)] === status)) : null;
-    // Walk the log newest-first: a run's first sighting is at its MAX(rowid), so this is the recency order
-    // without grouping the whole table. Each new run is graded through idx_logs_run.
-    const chunk = this.db.prepare('SELECT rowid AS row, run_id FROM sync_logs WHERE rowid < ? ORDER BY rowid DESC LIMIT 500');
+    return this.searchLogRuns({ limit, offset, filters: { status }, scanBudget: Infinity }).runs;
+  }
+
+  /**
+   * Searches log runs, most recent activity first, each with all its entries in the order they were written.
+   * A run's status is that of its latest attempt (FAILED if any entry failed, else SUCCESS if any succeeded, else
+   * SKIPPED). A run matches when that status equals `filters.status` (if given) and at least one entry matches all
+   * entry filters; runs are ordered by their newest matching entry.
+   *
+   * An exact Jira key or Freshworks id in `q` walks the single-column index. Otherwise rowid windows are scanned
+   * downward, at most `scanBudget` rowids per call: when the budget runs out first, fewer runs than `limit` come back
+   * with a `nextCursor` (possibly with zero runs) to continue from. `cursor` is the rowid below which to continue;
+   * runs with a matching entry at or above it were already considered and are skipped. `offset` (without cursor)
+   * skips the first N matching runs. `nextCursor` is null when nothing matching is left.
+   */
+  searchLogRuns(options: { limit: number; offset?: number; cursor?: number; filters?: LogRunFilters; scanBudget?: number; scanWindow?: number }): { runs: SyncLogRun[]; nextCursor: number | null } {
+    const { limit, offset = 0, cursor, filters = {} } = options;
+    const budget = options.scanBudget ?? LOG_SCAN_BUDGET;
+    const windowSize = options.scanWindow ?? LOG_SCAN_WINDOW;
+    const wanted = filters.status ? Number(Object.keys(LOG_GRADES).find(grade => LOG_GRADES[Number(grade)] === filters.status)) : null;
+    const entry = logEntryFilter(filters);
+    const where = entry.clauses.length ? ` AND ${entry.clauses.join(' AND ')}` : '';
+
+    // Rowid bounds from the date filters. Rowids and created_at grow together, so this only narrows the scan; the
+    // created_at predicates stay in the WHERE and decide.
+    let lo = (this.db.prepare('SELECT MIN(rowid) AS row FROM sync_logs').get() as { row: number | null }).row;
+    if (lo === null) return { runs: [], nextCursor: null };
+    let hi = cursor ?? (this.db.prepare('SELECT MAX(rowid) AS row FROM sync_logs').get() as { row: number }).row + 1;
+    if (filters.to) {
+      const row = (this.db.prepare('SELECT rowid AS row FROM sync_logs WHERE created_at < ? ORDER BY created_at DESC, rowid DESC LIMIT 1').get(filters.to) as { row: number } | undefined)?.row;
+      if (row === undefined) return { runs: [], nextCursor: null };
+      hi = Math.min(hi, row + 1);
+    }
+    if (filters.from) {
+      const row = (this.db.prepare('SELECT rowid AS row FROM sync_logs WHERE created_at >= ? ORDER BY created_at ASC, rowid ASC LIMIT 1').get(filters.from) as { row: number } | undefined)?.row;
+      if (row === undefined) return { runs: [], nextCursor: null };
+      lo = Math.max(lo, row);
+    }
+
     const gradeOf = this.db.prepare(LOG_GRADE_SQL);
-    const seen = new Set<string | null>();
-    const runs: Array<{ run_id: string; grade: number }> = [];
+    // Forced onto idx_logs_run: a run has few entries, while a key index could hold thousands above the cursor.
+    const alreadyConsidered = this.db.prepare(`SELECT 1 FROM sync_logs INDEXED BY idx_logs_run WHERE run_id = ? AND rowid >= ?${where} LIMIT 1`);
+    const seen = new Set<string>();
+    // One more than `limit` is collected: it tells whether anything is left without a separate probe.
+    const found: Array<{ run_id: string; grade: number; row: number }> = [];
     let skipped = 0;
-    let before = Number.MAX_SAFE_INTEGER;
-    while (runs.length < limit) {
-      const page = chunk.all(before) as Array<{ row: number; run_id: string | null }>;
-      if (page.length === 0) break;
-      before = page[page.length - 1].row;
-      for (const { run_id } of page) {
+    const consider = (rows: Array<{ row: number; run_id: string }>): void => {
+      for (const { row, run_id } of rows) {
+        if (found.length > limit) return;
         if (seen.has(run_id)) continue;
         seen.add(run_id);
+        if (cursor !== undefined && alreadyConsidered.get(run_id, cursor, ...entry.params)) continue;
         const grade = (gradeOf.get(run_id) as { grade: number }).grade;
         if (wanted !== null && grade % 4 !== wanted) continue;
         if (skipped < offset) { skipped++; continue; }
-        runs.push({ run_id: run_id as string, grade });
-        if (runs.length >= limit) break;
+        found.push({ run_id, grade, row });
+      }
+    };
+
+    let exhausted = false;
+    if (entry.indexed) {
+      const chunk = this.db.prepare(`SELECT rowid AS row, run_id FROM sync_logs WHERE rowid < ? AND rowid >= ?${where} ORDER BY rowid DESC LIMIT 500`);
+      while (found.length <= limit) {
+        const page = chunk.all(hi, lo, ...entry.params) as Array<{ row: number; run_id: string }>;
+        if (page.length === 0) { exhausted = true; break; }
+        hi = page[page.length - 1].row;
+        consider(page);
+      }
+    } else {
+      const window = this.db.prepare(`SELECT rowid AS row, run_id FROM sync_logs WHERE rowid < ? AND rowid >= ?${where} ORDER BY rowid DESC`);
+      let scanned = 0;
+      while (found.length <= limit) {
+        if (hi <= lo) { exhausted = true; break; }
+        if (scanned >= budget) break;
+        const bottom = Math.max(lo, hi - windowSize);
+        consider(window.all(hi, bottom, ...entry.params) as Array<{ row: number; run_id: string }>);
+        scanned += hi - bottom;
+        hi = bottom;
       }
     }
-    if (runs.length === 0) return [];
+
+    let nextCursor: number | null = null;
+    if (found.length > limit) nextCursor = found[limit - 1].row;
+    else if (!exhausted) nextCursor = hi;
+    const runs = found.slice(0, limit);
+    if (runs.length === 0) return { runs: [], nextCursor };
 
     const rows = this.db.prepare(`SELECT * FROM sync_logs WHERE run_id IN (${runs.map(() => '?').join(', ')}) ORDER BY rowid`)
       .all(...runs.map(run => run.run_id)) as any[];
@@ -2204,7 +2306,10 @@ export class AppDatabase {
       list.push(logFromRow(row));
       entriesByRun.set(row.run_id, list);
     }
-    return runs.map(run => summarizeLogRun(run.run_id, grades[run.grade % 4], Math.floor(run.grade / 4), entriesByRun.get(run.run_id) ?? []));
+    return {
+      runs: runs.map(run => summarizeLogRun(run.run_id, LOG_GRADES[run.grade % 4], Math.floor(run.grade / 4), entriesByRun.get(run.run_id) ?? [])),
+      nextCursor
+    };
   }
 
   /** One log run with its entries, or null when no entry carries the run id. */
@@ -2333,7 +2438,7 @@ export class AppDatabase {
   }
 
   /** List queue jobs for the dashboard; only a short entity label is derived from the payload. */
-  listQueueJobs(status: string, limit: number, offset: number): { jobs: Array<NonNullable<ReturnType<AppDatabase['getQueueJob']>> & { entity: string }>; total: number } {
+  listQueueJobs(status: string, limit: number, offset: number): { jobs: Array<NonNullable<ReturnType<AppDatabase['getQueueJob']>> & { entity: string; integrationId?: string; jiraKey?: string; freshTicketId?: number }>; total: number } {
     const rows = this.db.prepare(`SELECT id, type, status, attempts, max_attempts, last_error, scheduled_at, created_at, updated_at, payload
       FROM queue_jobs WHERE status = ? ORDER BY updated_at DESC, id LIMIT ? OFFSET ?`).all(status, limit, offset) as any[];
     const total = (this.db.prepare('SELECT COUNT(*) AS count FROM queue_jobs WHERE status = ?').get(status) as any).count as number;
@@ -2343,7 +2448,11 @@ export class AppDatabase {
       const entity = [payload.jiraKey ?? (payload.freshTicketId != null ? `#${payload.freshTicketId}` : undefined),
         payload.integrationId, payload.direction].filter(part => typeof part === 'string' || typeof part === 'number').join(' ');
       return { id: row.id, type: row.type, status: row.status, attempts: row.attempts, maxAttempts: row.max_attempts,
-        lastError: row.last_error, scheduledAt: row.scheduled_at, createdAt: row.created_at, updatedAt: row.updated_at, entity };
+        lastError: row.last_error, scheduledAt: row.scheduled_at, createdAt: row.created_at, updatedAt: row.updated_at, entity,
+        // The record the job is about, for display URLs; the API route strips these.
+        integrationId: typeof payload.integrationId === 'string' ? payload.integrationId : undefined,
+        jiraKey: typeof payload.jiraKey === 'string' ? payload.jiraKey : undefined,
+        freshTicketId: Number.isSafeInteger(Number(payload.freshTicketId)) && Number(payload.freshTicketId) > 0 ? Number(payload.freshTicketId) : undefined };
     });
     return { jobs, total };
   }

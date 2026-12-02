@@ -6,6 +6,17 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Added
+
+- **Audit Logs search across the whole retention window**: `GET /api/logs/runs` now searches on the server (`q` matches a Jira key or Freshworks ticket id exactly, other text in keys, ids, messages and errors) and filters by `integrationId`, `triggerSource`, `direction` and a UTC date range (`from`, `to`), with cursor paging (`cursor`, `nextCursor`). Free-text searches scan a bounded slice of the log per request; "Load older" continues the search.
+- **Audit Logs export**: `GET /api/logs/export?format=csv|json` with the same filters (at most 10,000 runs, streamed; CSV cells are escaped against spreadsheet formula injection). Export buttons on the Audit logs tab.
+- **Clickable records**: Jira keys and Freshworks ticket ids in Audit logs, recent activity and failed queue jobs open the remote record (`jiraUrl`, `freshUrl` on log runs and queue jobs), with quick actions to show the pair in Synced issues or preview the rule for it.
+- **Shareable dashboard URLs**: the active tab and the Audit logs filters are kept in the URL (`#logs?q=…&status=FAILED…`), survive a refresh and work with the browser's back and forward buttons.
+
+### Upgrade Notes
+
+- Startup creates two new `sync_logs` indexes (`idx_logs_jira_key`, `idx_logs_fresh_id`). On a large log table the first start after the upgrade takes a little longer.
+
 ## [1.0.0] - 2026-12-02
 
 Initial public release of **Jira ⟷ Freshworks Sync Hub** — a self-hosted, bidirectional synchronization engine between Atlassian Jira (Cloud & Data Center) and Freshworks (Freshservice ITSM & Freshdesk Support).

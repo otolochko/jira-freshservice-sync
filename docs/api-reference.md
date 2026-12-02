@@ -73,6 +73,7 @@ The **Jira ⟷ Freshworks Sync Hub** exposes a RESTful management API and pollin
 - [Audit Logs & Manual Synchronization](#audit-logs--manual-synchronization)
   - [GET /api/logs](#get-apilogs)
   - [GET /api/logs/runs](#get-apilogsruns)
+  - [GET /api/logs/export](#get-apilogsexport)
   - [POST /api/sync/manual](#post-apisyncmanual)
   - [GET /api/queue](#get-apiqueue)
   - [POST /api/queue/retry-all](#post-apiqueueretry-all)
@@ -2377,9 +2378,21 @@ Lists the audit log grouped by run, most recent activity first. A run is the pro
 | Parameter | Type | Required | Default | Description |
 |---|---|---|---|---|
 | `limit` | integer | No | `50` | Maximum number of runs to return (`1`–`200`) |
-| `offset` | integer | No | `0` | Number of runs to skip for pagination (`>= 0`) |
-| `status` | string | No | `null` | Filter by run status (`"SUCCESS"`, `"FAILED"`, `"SKIPPED"`); other values return `400` |
-| `runId` | string | No | none | Return only the run with this ID (1-100 characters): `{ "runs": [run] }`, or `{ "runs": [] }` when no entry carries it. `limit`, `offset` and `status` are ignored. The dashboard uses it to read the outcome of a manual push, since a manual sync job uses its job ID as the run ID |
+| `offset` | integer | No | `0` | Number of matching runs to skip (`>= 0`). Cannot be combined with `cursor` |
+| `cursor` | integer | No | none | The `nextCursor` of the previous page: continue below it (`>= 1`). Cannot be combined with `offset` |
+| `status` | string | No | none | Filter by run status (`"SUCCESS"`, `"FAILED"`, `"SKIPPED"`); other values return `400` |
+| `q` | string | No | none | Search text (trimmed, 1-200 characters). A Jira key (`ITSM-104`, case-insensitive) matches that key exactly; `2048` or `#2048` matches that Freshworks ticket ID exactly; anything else is a case-insensitive substring search over the Jira key, the Freshworks ID, the message and the error (`%`, `_` and `\` are literal) |
+| `integrationId` | string | No | none | Only entries of this rule |
+| `triggerSource` | string | No | none | `POLLING`, `MANUAL`, `MIGRATION` or `RESYNC_CHECKS` |
+| `direction` | string | No | none | `JIRA_TO_FRESH` or `FRESH_TO_JIRA` |
+| `from`, `to` | string | No | none | `YYYY-MM-DD` or an ISO 8601 datetime, read as UTC when it has no offset. `from` is inclusive; `to` is exclusive, except that a date-only `to` includes that whole day. An invalid date or `from >= to` returns `400` |
+| `runId` | string | No | none | Return only the run with this ID (1-100 characters): `{ "runs": [run], "nextCursor": null }`, or `{ "runs": [], "nextCursor": null }` when no entry carries it. All other parameters are ignored. The dashboard uses it to read the outcome of a manual push, since a manual sync job uses its job ID as the run ID |
+
+The query is strict: an unknown parameter, an invalid value or `offset` with `cursor` returns `400 { "error": "Invalid log query" }`. An empty value (`integrationId=`) counts as absent, except for `runId`.
+
+A run matches when its status equals `status` and at least one of its entries matches **all** entry filters (`q`, `integrationId`, `triggerSource`, `direction`, `from`/`to`). A returned run always carries all its entries. Runs are ordered by their newest matching entry, and each run appears once across pages.
+
+**Paging and the scan budget.** The response has `nextCursor`: pass it as `cursor` for the next page; `null` means nothing matching is left. A Jira key or Freshworks ID in `q` is served from an index and always completes. Any other search (free text, or no `q`) scans the log downward in windows and looks at no more than 100,000 log rows (`LOG_SCAN_BUDGET`) per request. When that budget is spent before `limit` runs are found, the response holds the runs found so far (possibly none) and a non-null `nextCursor`; request the next page ("load older") to keep searching. A page with zero runs and a non-null `nextCursor` is valid.
 
 #### Response (200 OK)
 
@@ -2399,19 +2412,41 @@ Lists the audit log grouped by run, most recent activity first. A run is the pro
       "jiraKey": "ITSM-104",
       "freshId": 2048,
       "message": "Updated Freshworks ticket #2048 from Jira ITSM-104 (fields: status)",
+      "integrationName": "ITSM to Freshservice",
+      "jiraUrl": "https://example.atlassian.net/browse/ITSM-104",
+      "freshUrl": "https://example.freshservice.com/a/tickets/2048",
       "entries": [
         { "id": "…", "attempt": 1, "action": "UPDATE_TICKET", "status": "FAILED", "message": "Error syncing Jira ITSM-104 to Freshworks", "error": "HTTP 502 Upstream Service Outage / Gateway Timeout: Bad Gateway", "createdAt": "2026-11-05T14:48:05" },
         { "id": "…", "attempt": 2, "action": "UPDATE_TICKET", "status": "SUCCESS", "message": "Updated Freshworks ticket #2048 from Jira ITSM-104 (fields: status)", "createdAt": "2026-11-05T14:50:12" }
       ]
     }
-  ]
+  ],
+  "nextCursor": 4211
 }
 ```
 
+- `integrationName`, `jiraUrl` and `freshUrl` are added per request from the rule and its connections; each is `null` when the rule was deleted, its stored configuration cannot be parsed, the connection is missing or its credentials cannot be read, or the record id is unknown.
 - `status` is the status of the latest attempt: `FAILED` if any of its entries failed, otherwise `SUCCESS` if any succeeded, otherwise `SKIPPED`. A run that failed and then succeeded on a retry is `SUCCESS`.
 - `message` and `error` come from the entry that best describes the outcome: the last failed entry of a failed run, otherwise the entry about the record itself.
 - `jiraKey`, `freshId` and `action` describe the record; sub-task entries keep their own key inside `entries`.
 - `entries` are full log entries (the fields of [GET /api/logs](#get-apilogs)) in the order they were written.
+
+---
+
+### GET /api/logs/export
+
+Downloads the filtered audit log as a file, streamed page by page (200 runs at a time) so a large log is never held in memory. Requires the management token like every other route.
+
+- **Method**: `GET`
+- **Path**: `/api/logs/export?format=csv|json`
+- **Query Parameters**: `format` (required, `csv` or `json`) and the filters of [GET /api/logs/runs](#get-apilogsruns): `status`, `q`, `integrationId`, `triggerSource`, `direction`, `from`, `to`. `limit`, `offset`, `cursor` and `runId` are not accepted; an invalid query returns `400 { "error": "Invalid log query" }`.
+- **Response headers**: `Content-Type: text/csv; charset=utf-8` or `application/json; charset=utf-8`, `Content-Disposition: attachment; filename="sync-logs-YYYYMMDDTHHMMSSZ.csv"` (or `.json`, UTC time of the export) and `Cache-Control: no-store`.
+
+At most 10,000 runs are exported (`LOG_EXPORT_MAX_RUNS`), newest first, with the same scan budget per page as the list.
+
+**JSON.** One object written incrementally: `{ "exportedAt": "<ISO>", "filters": { ... }, "runs": [ ... ], "truncated": false }`. `filters` are the normalised filters (`from`/`to` as `YYYY-MM-DD HH:MM:SS` UTC, `to` exclusive); `runs` are the runs of the list, with `integrationName`, `jiraUrl` and `freshUrl`; `truncated` is written last and is `true` when the cap stopped the export with more runs left.
+
+**CSV.** UTF-8 with a byte order mark, CRLF line endings, a header row and one row per log entry (runs newest first, entries in the order they were written); the payload is not included. Columns: `runId,runStatus,attempt,createdAt,integrationId,integrationName,direction,triggerSource,action,status,jiraKey,freshId,jiraUrl,freshUrl,message,error`. A cell is quoted when it contains a comma, a quote or a line break (quotes doubled), and a cell starting with `=`, `+`, `-`, `@`, a tab or a carriage return is prefixed with `'` so a spreadsheet does not run it as a formula.
 
 ---
 
@@ -2476,7 +2511,7 @@ curl -H "Authorization: Bearer $MANAGEMENT_API_TOKEN" -X POST http://localhost:3
 
 ### GET /api/queue
 
-Lists queue jobs. Query: `status` (`failed` default, `pending`, `processing`, `completed`; case-insensitive), `limit` (1-200, default 50), `offset` (default 0). Returns `{ "jobs": [...], "total": N }`, newest update first. Each job has `id`, `type`, `status`, `attempts`, `maxAttempts`, `lastError` (redacted as in `GET /api/queue/jobs/:id`), `scheduledAt`, `createdAt`, `updatedAt` and `entity`, a short label such as `ITSM-104 integration-id JIRA_TO_FRESH` or `#42 integration-id FRESH_TO_JIRA`. `createdAt` and `updatedAt` are SQLite UTC text (`YYYY-MM-DD HH:MM:SS`, whole seconds, no zone); read them as UTC, because `Date.parse` alone takes that form as local time. The payload is never returned. Invalid query values return 400.
+Lists queue jobs. Query: `status` (`failed` default, `pending`, `processing`, `completed`; case-insensitive), `limit` (1-200, default 50), `offset` (default 0). Returns `{ "jobs": [...], "total": N }`, newest update first. Each job has `id`, `type`, `status`, `attempts`, `maxAttempts`, `lastError` (redacted as in `GET /api/queue/jobs/:id`), `scheduledAt`, `createdAt`, `updatedAt`, `entity` (a short label such as `ITSM-104 integration-id JIRA_TO_FRESH` or `#42 integration-id FRESH_TO_JIRA`), and `jiraUrl` and `freshUrl` (browser URLs of the record the job is about, read from the job payload and the rule's connections; `null` when the payload names no such record, the rule is gone or unparsable, or the connection cannot be read). `createdAt` and `updatedAt` are SQLite UTC text (`YYYY-MM-DD HH:MM:SS`, whole seconds, no zone); read them as UTC, because `Date.parse` alone takes that form as local time. The payload is never returned. Invalid query values return 400.
 
 ### POST /api/queue/retry-all
 
@@ -2692,7 +2727,8 @@ Removes one ignored record by its `id`, so the rule may create a counterpart for
 | `POST` | `/api/migration/clear` | Clear finished migration tasks | None | `{ success: true, cleared }` |
 | `GET` | `/api/logs` | Paginated sync audit logs | Query: `limit`, `offset`, `status` | `{ logs: [...] }` |
 | `POST` | `/api/sync/manual` | Manual sync trigger | `{ jiraKey?, freshTicketId?, integrationId?, resumeCreationRecovery? }` | `{ success: true, jobId }` |
-| `GET` | `/api/logs/runs` | Audit log grouped by run (one processed record) | Query: `limit`, `offset`, `status`, `runId` | `{ runs: [...] }` |
+| `GET` | `/api/logs/runs` | Audit log grouped by run (one processed record), searchable | Query: `limit`, `offset`, `cursor`, `status`, `q`, `integrationId`, `triggerSource`, `direction`, `from`, `to`, `runId` | `{ runs: [...], nextCursor }` |
+| `GET` | `/api/logs/export` | Download the filtered audit log (streamed) | Query: `format` (`csv`/`json`) and the filters | CSV or JSON file |
 | `GET` | `/api/queue` | List queue jobs by status (default `failed`) | Query: `status`, `limit`, `offset` | `{ jobs: [...], total }` |
 | `POST` | `/api/queue/retry-all` | Requeue every `FAILED` job | None | `{ requeued, skipped }` |
 | `POST` | `/api/queue/:id/retry` | Requeue one `FAILED` job | None | `{ requeued, skipped }` |

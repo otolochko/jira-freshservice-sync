@@ -1493,3 +1493,41 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
   `content` paths, compare the image's CSS with a local build:
   `docker run --rm --entrypoint cat <image> /app/public/tailwind.css | cmp - public/tailwind.css` after
   `npm run build:css`.
+
+## 27. Audit log search is bounded; a short page is not the end
+
+- **Rule:** `GET /api/logs/runs` and `GET /api/logs/export` run synchronously on SQLite in the server's event loop, so
+  no log query may scan the whole `sync_logs` table in one call. An exact record reference in `q` (a Jira key, or
+  `#123`/`123` for a Freshworks ticket) walks `idx_logs_jira_key` / `idx_logs_fresh_id` in rowid order; any other
+  search walks rowid windows of 5,000 and stops after `LOG_SCAN_BUDGET` rowids per request, returning the runs found so
+  far with a non-null `nextCursor`. The export pages through the same search and yields the event loop between pages
+  (at most `LOG_EXPORT_MAX_RUNS` runs). A new filter must keep one of these two shapes: an indexed equality walked in
+  rowid order, or a predicate checked inside the bounded window.
+- **Rule:** a page with fewer runs than `limit` (even zero) and a non-null `nextCursor` means "nothing in the slice
+  scanned so far", not "no matches". The dashboard keeps "Load older" available and never shows a final empty state
+  until `nextCursor` is `null`.
+- **Rule:** a run is listed at its newest *matching* entry; the next page (`cursor`) skips a run that has a matching
+  entry at or above the cursor, so a run whose entries straddle a page boundary appears once. The status filter grades
+  the whole run (latest attempt), not the matching entries; listed runs always carry all their entries.
+- **Rule:** CSV export cells go through `csvCell`: a cell starting with `=`, `+`, `-`, `@`, tab or CR gets a leading
+  `'` (spreadsheet formula injection; log messages and errors contain provider text), then RFC 4180 quoting.
+- **Rule:** record URLs on runs and queue jobs (`jiraUrl`, `freshUrl`) are resolved from the rule's connections at read
+  time and are `null` when the rule or connection is missing or cannot be read (§25); a list never fails because of a
+  URL. The logs page offers no push of its own: "Show in Synced issues" leads to the gated push buttons (§13).
+- **Rule:** a failed or refused load is said, never shown as an empty log: `logsError` (list and summary) for the Audit
+  logs, `recentRunsFailed` for the recent activity; a From date after the To date is not sent at all; "Load older" needs
+  a cursor. A 401 stays silent (the API client is redirecting to the login page). Date bounds are checked part by part
+  (`Date.parse` rolls `2026-02-30` over to March) and capped at year 9999 (`toISOString` writes `+010000-…`, which sorts
+  below every `created_at`).
+- **Rule:** a pair, and the quick actions of a sub-task run, are named by the parent's record: a `SYNC_SUBTASK` run
+  carries the sub-task's Jira key with the parent's ticket, so its key and URL never stand for the pair
+  (`groupedRuns`, `logRecordKey`).
+- **Known remainders:** `jiraUrl`/`freshUrl` of old runs follow the rule's *current* connections (the log does not
+  record the site), so after a rule moves to another connection or a connection moves site (`confirmSiteChange`), old
+  keys link to the new site. "Show in Synced issues" searches the Synced issues list, whose `q` is a substring match, so
+  the pair can share the result with similar keys (`FS-1`, `FS-10…`).
+- **Why:** with 30 days of linked-record sweeps the log reaches millions of rows; a `LIKE '%…%'` over all of them, or a
+  `GROUP BY run_id` of the table, would block every request (and the 4-second dashboard poll) for seconds.
+- **Check:** `src/tests/logSearch.test.ts` (index and window modes, budget exhaustion and continuation, cursor paging
+  without duplicates, CSV escaping, export filters), `src/tests/dashboardAuditLogs.test.ts` (short page keeps "Load
+  older", URL state, export through the API client).

@@ -587,6 +587,8 @@ The following database indexes are explicitly defined in [`AppDatabase.initSchem
 | `idx_logs_created_at` | `sync_logs` | `(created_at DESC)` | Speeds up audit log pagination and chronological UI dashboards. |
 | `idx_logs_status_created` | `sync_logs` | `(status, created_at DESC)` | Serves status-filtered log counts and listings (e.g. failed-log statistics). |
 | `idx_logs_run` | `sync_logs` | `(run_id, attempt, status)` | Groups log entries into runs and grades each run without reading the rows. |
+| `idx_logs_jira_key` | `sync_logs` | `(jira_key)` | Audit log search by exact Jira key; the implicit rowid makes `jira_key = ? AND rowid < ? ORDER BY rowid DESC` an index-order walk. Single column on purpose. |
+| `idx_logs_fresh_id` | `sync_logs` | `(fresh_id)` | The same for an exact Freshworks ticket ID. |
 | `idx_queue_dedup` | `queue_jobs` | `(dedup_key, status)` | Coalesces pending polling identities. |
 | `idx_queue_claim` | `queue_jobs` | `(status, priority, scheduled_at)` | Serves the `claimNextJob()` ordering (`priority ASC, scheduled_at ASC`). |
 | `idx_queue_status_updated` | `queue_jobs` | `(status, updated_at)` | Serves the retention purge of COMPLETED/FAILED jobs. |

@@ -485,7 +485,7 @@
           </div>
           <div class="mt-1 text-xs text-slate-500 flex flex-wrap items-center gap-x-2">
             <span class="tabular-nums" x-text="runSuccess.line"></span>
-            <button type="button" x-show="runSuccess.failed > 0" x-cloak @click="logFilter = 'FAILED'; tab = 'logs'" class="text-blue-400 hover:text-blue-300 font-medium cursor-pointer">View failures</button>
+            <button type="button" x-show="runSuccess.failed > 0" x-cloak @click="clearLogFilters(); logFilter = 'FAILED'; tab = 'logs'" class="text-blue-400 hover:text-blue-300 font-medium cursor-pointer">View failures</button>
           </div>
         </div>
 
@@ -620,7 +620,10 @@
             <tbody class="divide-y divide-slate-800/60 font-mono text-[11px]">
               <template x-for="job in failedJobs" :key="job.id">
                 <tr class="hover:bg-slate-800/40">
-                  <td class="py-2 px-4 text-slate-200 font-medium" x-text="job.entity || job.id"></td>
+                  <td class="py-2 px-4 text-slate-200 font-medium"><span x-text="job.entity || job.id"></span>
+                    <a x-show="job.jiraUrl" :href="job.jiraUrl" target="_blank" rel="noopener noreferrer" class="ml-2 font-sans text-slate-400 hover:text-fg underline decoration-slate-600 underline-offset-2">Jira</a>
+                    <a x-show="job.freshUrl" :href="job.freshUrl" target="_blank" rel="noopener noreferrer" class="ml-2 font-sans text-slate-400 hover:text-fg underline decoration-slate-600 underline-offset-2">Freshworks</a>
+                  </td>
                   <td class="py-2 px-4 text-slate-400" x-text="job.type"></td>
                   <td class="py-2 px-4 text-slate-400" x-text="job.attempts + '/' + job.maxAttempts"></td>
                   <td class="py-2 px-4 text-slate-200 font-sans" x-text="(job.lastError || '').slice(0, 120)"></td>
@@ -645,7 +648,7 @@
           </div>
           <div class="flex items-center gap-4">
             <button @click="tab = 'logs'" class="text-xs text-blue-400 hover:text-blue-300 font-medium transition-colors cursor-pointer whitespace-nowrap">View all logs</button>
-            <button @click="fetchLogs()" class="text-xs text-slate-400 hover:text-fg transition-colors flex items-center gap-1.5 cursor-pointer">
+            <button @click="fetchRecentRuns()" class="text-xs text-slate-400 hover:text-fg transition-colors flex items-center gap-1.5 cursor-pointer">
               <i class="icon-rotate-cw text-xs"></i>
               <span>Refresh</span>
             </button>
@@ -665,7 +668,7 @@
                 <th scope="col" class="py-2 px-4 font-medium">Message</th>
               </tr>
             </thead>
-            <template x-for="run in logRuns.slice(0, 5)" :key="run.runId">
+            <template x-for="run in recentRuns" :key="run.runId">
               <tbody class="border-b border-slate-800/60">
                 <tr @click="toggleRun(run.runId)" class="hover:bg-slate-800/30 transition-colors cursor-pointer">
                   <td class="py-2 pl-4 pr-0 w-6">
@@ -689,11 +692,11 @@
                     </span>
                   </td>
                   <td class="py-2 px-4">
-                    <span x-show="run.jiraKey" class="font-mono text-slate-200" x-text="run.jiraKey"></span>
+                    <a x-show="run.jiraKey && run.jiraUrl" @click.stop :href="run.jiraUrl" target="_blank" rel="noopener noreferrer" class="font-mono text-slate-200 hover:text-fg underline decoration-slate-600 underline-offset-2" x-text="run.jiraKey"></a><span x-show="run.jiraKey && !run.jiraUrl" class="font-mono text-slate-200" x-text="run.jiraKey"></span>
                     <span x-show="!run.jiraKey" class="text-slate-600">-</span>
                   </td>
                   <td class="py-2 px-4">
-                    <span x-show="run.freshId" class="font-mono text-slate-200" x-text="'#' + run.freshId"></span>
+                    <a x-show="run.freshId && run.freshUrl" @click.stop :href="run.freshUrl" target="_blank" rel="noopener noreferrer" class="font-mono text-slate-200 hover:text-fg underline decoration-slate-600 underline-offset-2" x-text="'#' + run.freshId"></a><span x-show="run.freshId && !run.freshUrl" class="font-mono text-slate-200" x-text="'#' + run.freshId"></span>
                     <span x-show="!run.freshId" class="text-slate-600">-</span>
                   </td>
                   <td class="py-2 px-4">
@@ -723,11 +726,12 @@
                 </tr>
               </tbody>
             </template>
-            <tbody x-show="logRuns.length === 0">
+            <tbody x-show="recentRuns.length === 0">
               <tr>
                 <td colspan="7" class="py-8 text-center text-slate-500">
                   <i class="icon-inbox text-2xl mb-2 text-slate-600"></i>
-                  <p>No synchronization events recorded yet</p>
+                  <p x-show="!recentRunsFailed">No synchronization events recorded yet</p>
+                  <p x-show="recentRunsFailed" class="text-rose-400">Recent activity could not be loaded.</p>
                 </td>
               </tr>
             </tbody>
@@ -1339,7 +1343,10 @@
               <tbody class="divide-y divide-slate-800/60">
                 <template x-for="job in queueJobs" :key="job.id">
                   <tr class="hover:bg-slate-800/40">
-                    <td class="py-2 px-4 font-mono text-[11px] text-slate-200 whitespace-nowrap" x-text="job.entity || job.id"></td>
+                    <td class="py-2 px-4 font-mono text-[11px] text-slate-200 whitespace-nowrap"><span x-text="job.entity || job.id"></span>
+                      <a x-show="job.jiraUrl" :href="job.jiraUrl" target="_blank" rel="noopener noreferrer" class="ml-2 font-sans text-slate-400 hover:text-fg underline decoration-slate-600 underline-offset-2">Jira</a>
+                      <a x-show="job.freshUrl" :href="job.freshUrl" target="_blank" rel="noopener noreferrer" class="ml-2 font-sans text-slate-400 hover:text-fg underline decoration-slate-600 underline-offset-2">Freshworks</a>
+                    </td>
                     <td class="py-2 px-4 font-mono text-[11px] text-slate-400 whitespace-nowrap" x-text="job.type"></td>
                     <td class="py-2 px-4 text-slate-400 tabular-nums" x-text="job.attempts + '/' + job.maxAttempts"></td>
                     <td class="py-2 px-4 text-slate-400 whitespace-nowrap tabular-nums" x-text="queueDate(queueStatus === 'PENDING' ? job.scheduledAt : job.updatedAt)"></td>
@@ -2330,6 +2337,7 @@
               id="audit-log-search"
               type="search" 
               x-model="logSearch" 
+              maxlength="200"
               placeholder="Search by key, ticket or message..."
               class="w-full bg-slate-900 border border-slate-700/80 rounded-md pl-9 pr-4 py-1.5 text-sm text-fg placeholder-slate-500 focus:border-blue-500 transition-colors">
           </search>
@@ -2341,6 +2349,54 @@
             <i class="icon-rotate-cw text-xs"></i>
             <span class="hidden sm:inline">Refresh</span>
           </button>
+        </div>
+      </div>
+
+      <!-- Server-side filters and export -->
+      <div class="glass-card rounded-lg p-4 flex flex-wrap items-end gap-3">
+        <div>
+          <label for="audit-log-integration" class="block text-[11px] font-medium text-slate-400 mb-1">Integration</label>
+          <select id="audit-log-integration" x-model="logIntegrationId" class="bg-slate-900 border border-slate-700/80 rounded-md px-3 py-1.5 text-sm text-fg focus:border-blue-500 transition-colors max-w-[14rem]">
+            <option value="">All integrations</option>
+            <template x-if="logIntegrationMissing">
+              <option :value="logIntegrationId" selected>Deleted or unreadable rule</option>
+            </template>
+            <template x-for="rule in integrations" :key="rule.id">
+              <option :value="rule.id" :selected="rule.id === logIntegrationId" x-text="rule.name"></option>
+            </template>
+          </select>
+        </div>
+        <div>
+          <label for="audit-log-source" class="block text-[11px] font-medium text-slate-400 mb-1">Source</label>
+          <select id="audit-log-source" x-model="logTriggerSource" class="bg-slate-900 border border-slate-700/80 rounded-md px-3 py-1.5 text-sm text-fg focus:border-blue-500 transition-colors">
+            <option value="">Any source</option>
+            <option value="POLLING">Polling</option>
+            <option value="MANUAL">Manual</option>
+            <option value="MIGRATION">Migration</option>
+            <option value="RESYNC_CHECKS">Resync checks</option>
+          </select>
+        </div>
+        <div>
+          <label for="audit-log-direction" class="block text-[11px] font-medium text-slate-400 mb-1">Direction</label>
+          <select id="audit-log-direction" x-model="logDirection" class="bg-slate-900 border border-slate-700/80 rounded-md px-3 py-1.5 text-sm text-fg focus:border-blue-500 transition-colors">
+            <option value="">Any direction</option>
+            <option value="JIRA_TO_FRESH">Jira to Freshworks</option>
+            <option value="FRESH_TO_JIRA">Freshworks to Jira</option>
+          </select>
+        </div>
+        <div>
+          <label for="audit-log-from" class="block text-[11px] font-medium text-slate-400 mb-1">From (UTC)</label>
+          <input id="audit-log-from" type="date" x-model="logFrom" :max="logTo || null" :aria-invalid="logsRangeInvalid ? 'true' : 'false'" title="First day, UTC" class="bg-slate-900 border border-slate-700/80 rounded-md px-3 py-1.5 text-sm text-fg focus:border-blue-500 transition-colors">
+        </div>
+        <div>
+          <label for="audit-log-to" class="block text-[11px] font-medium text-slate-400 mb-1">To (UTC)</label>
+          <input id="audit-log-to" type="date" x-model="logTo" :min="logFrom || null" :aria-invalid="logsRangeInvalid ? 'true' : 'false'" title="Last day, UTC, included" class="bg-slate-900 border border-slate-700/80 rounded-md px-3 py-1.5 text-sm text-fg focus:border-blue-500 transition-colors">
+        </div>
+        <button type="button" x-show="logFiltersActive" x-cloak @click="clearLogFilters()" class="px-3 py-2 text-xs text-slate-400 hover:text-fg underline decoration-slate-600 underline-offset-2 cursor-pointer">Clear filters</button>
+        <div class="flex items-center gap-2 ml-auto" role="group" aria-label="Export the matching logs">
+          <span class="text-[11px] text-slate-400">Export (up to 10,000 syncs)</span>
+          <button type="button" @click="exportLogs('csv')" :disabled="!!logsExporting" class="px-3 py-1.5 border border-slate-700 hover:bg-slate-800 text-slate-200 text-xs font-medium rounded-md transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed">CSV</button>
+          <button type="button" @click="exportLogs('json')" :disabled="!!logsExporting" class="px-3 py-1.5 border border-slate-700 hover:bg-slate-800 text-slate-200 text-xs font-medium rounded-md transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed">JSON</button>
         </div>
       </div>
 
@@ -2367,10 +2423,14 @@
                     </button>
                   </td>
                   <td class="py-2.5 px-4 font-mono whitespace-nowrap">
-                    <span x-show="pair.jiraKey" class="text-slate-200" x-text="pair.jiraKey"></span>
+                    <a x-show="pair.jiraKey && pair.jiraUrl" @click.stop :href="pair.jiraUrl" target="_blank" rel="noopener noreferrer" class="text-slate-200 hover:text-fg underline decoration-slate-600 underline-offset-2" x-text="pair.jiraKey"></a><span x-show="pair.jiraKey && !pair.jiraUrl" class="text-slate-200" x-text="pair.jiraKey"></span>
                     <i x-show="pair.jiraKey && pair.freshId" class="icon-arrow-left-right text-[11px] text-slate-500 mx-1" aria-hidden="true"></i>
-                    <span x-show="pair.freshId" class="text-slate-200" x-text="'#' + pair.freshId"></span>
+                    <a x-show="pair.freshId && pair.freshUrl" @click.stop :href="pair.freshUrl" target="_blank" rel="noopener noreferrer" class="text-slate-200 hover:text-fg underline decoration-slate-600 underline-offset-2" x-text="'#' + pair.freshId"></a><span x-show="pair.freshId && !pair.freshUrl" class="text-slate-200" x-text="'#' + pair.freshId"></span>
                     <span x-show="!pair.jiraKey && !pair.freshId" class="text-slate-500 font-sans">No record</span>
+                    <span x-show="pair.integrationId && (pair.jiraKey || pair.freshId)" class="ml-2 font-sans text-[11px] text-slate-500 whitespace-nowrap">
+                      <button type="button" @click.stop="showLogRecordInLinks(pair.integrationId, pair.jiraKey, pair.freshId)" title="Show this pair in Synced issues" class="hover:text-fg underline decoration-slate-700 underline-offset-2 cursor-pointer">Synced issues</button>
+                      <button x-show="canPreviewLogRecord(pair.integrationId, pair.jiraKey, pair.freshId)" type="button" @click.stop="openPreviewForRecord(pair.integrationId, pair.jiraKey, pair.freshId)" title="Dry-run the rule for this record (read-only)" class="ml-2 hover:text-fg underline decoration-slate-700 underline-offset-2 cursor-pointer">Preview</button>
+                    </span>
                   </td>
                   <td class="py-2.5 px-4">
                     <span class="status-label text-xs" :class="logStatusClass(pair.status)" x-text="statusLabel(pair.status)"></span>
@@ -2425,10 +2485,10 @@
                 </tr>
               </tbody>
             </template>
-            <tbody x-show="groupedRuns.length === 0">
+            <tbody x-show="groupedRuns.length === 0 && (!logsLoading || !!logsError)">
               <tr>
                 <td colspan="6" class="py-8 text-center text-slate-500 font-sans">
-                  No matching log records found.
+                  <span :class="logsError ? 'text-rose-400' : ''" x-text="logsEmptyText"></span>
                 </td>
               </tr>
             </tbody>
@@ -2451,7 +2511,7 @@
                 <th scope="col" class="py-3 px-4 font-medium">Message & error details</th>
               </tr>
             </thead>
-            <template x-for="run in filteredRuns" :key="run.runId">
+            <template x-for="run in logRuns" :key="run.runId">
               <tbody class="border-b border-slate-800/60 font-mono text-[11px]">
                 <tr @click="toggleRun(run.runId)" class="hover:bg-slate-800/30 transition-colors cursor-pointer">
                   <td class="py-2.5 pl-4 pr-0 w-6">
@@ -2466,10 +2526,14 @@
                   <td class="py-2.5 px-4 text-slate-300 font-sans" x-text="run.triggerSource"></td>
                   <td class="py-2.5 px-4 font-sans font-medium text-fg" x-text="run.action"></td>
                   <td class="py-2.5 px-4 whitespace-nowrap">
-                    <span x-show="run.jiraKey" class="text-slate-200" x-text="run.jiraKey"></span>
+                    <a x-show="run.jiraKey && run.jiraUrl" @click.stop :href="run.jiraUrl" target="_blank" rel="noopener noreferrer" class="text-slate-200 hover:text-fg underline decoration-slate-600 underline-offset-2" x-text="run.jiraKey"></a><span x-show="run.jiraKey && !run.jiraUrl" class="text-slate-200" x-text="run.jiraKey"></span>
                     <i x-show="run.jiraKey && run.freshId && run.direction" class="text-[11px] text-slate-500 mx-1" :class="run.direction === 'FRESH_TO_JIRA' ? 'icon-arrow-left' : 'icon-arrow-right'" :title="run.direction === 'FRESH_TO_JIRA' ? 'Freshworks to Jira' : 'Jira to Freshworks'"></i>
-                    <span x-show="run.freshId" class="text-slate-200" x-text="'#' + run.freshId"></span>
+                    <a x-show="run.freshId && run.freshUrl" @click.stop :href="run.freshUrl" target="_blank" rel="noopener noreferrer" class="text-slate-200 hover:text-fg underline decoration-slate-600 underline-offset-2" x-text="'#' + run.freshId"></a><span x-show="run.freshId && !run.freshUrl" class="text-slate-200" x-text="'#' + run.freshId"></span>
                     <span x-show="!run.jiraKey && !run.freshId" class="text-slate-600">-</span>
+                    <span x-show="run.integrationId && (run.jiraKey || run.freshId)" class="ml-2 font-sans text-[11px] text-slate-500 whitespace-nowrap">
+                      <button type="button" @click.stop="showLogRecordInLinks(run.integrationId, logRecordKey(run), run.freshId)" title="Show this record in Synced issues" class="hover:text-fg underline decoration-slate-700 underline-offset-2 cursor-pointer">Synced issues</button>
+                      <button x-show="canPreviewLogRecord(run.integrationId, logRecordKey(run), run.freshId)" type="button" @click.stop="openPreviewForRecord(run.integrationId, logRecordKey(run), run.freshId)" title="Dry-run the rule for this record (read-only)" class="ml-2 hover:text-fg underline decoration-slate-700 underline-offset-2 cursor-pointer">Preview</button>
+                    </span>
                   </td>
                   <td class="py-2.5 px-4 font-sans text-slate-300 max-w-md">
                     <div x-text="run.message"></div>
@@ -2497,10 +2561,10 @@
                 </tr>
               </tbody>
             </template>
-            <tbody x-show="filteredRuns.length === 0">
+            <tbody x-show="logRuns.length === 0 && (!logsLoading || !!logsError)">
               <tr>
                 <td colspan="7" class="py-8 text-center text-slate-500 font-sans">
-                  No matching log records found.
+                  <span :class="logsError ? 'text-rose-400' : ''" x-text="logsEmptyText"></span>
                 </td>
               </tr>
             </tbody>
@@ -2509,13 +2573,14 @@
       </div>
 
       <div class="flex items-center justify-between gap-3 text-xs text-slate-400">
-        <span x-text="'Loaded the latest ' + (logRuns.length === 1 ? '1 sync' : logRuns.length + ' syncs')"></span>
+        <span :class="logsError ? 'text-rose-400' : ''" x-text="logsSummary"></span>
         <button
-          x-show="!logsExhausted"
+          x-show="logsCursor !== null && !logsError"
           type="button"
           @click="loadOlderLogs()"
-          class="px-3.5 py-2 bg-card hover:bg-slate-800 text-fg text-xs font-medium rounded-md border border-slate-700 transition-colors cursor-pointer">
-          Load older
+          :disabled="!!logsLoadingOlder"
+          class="px-3.5 py-2 bg-card hover:bg-slate-800 text-fg text-xs font-medium rounded-md border border-slate-700 transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
+          x-text="logsOlderLabel">
         </button>
       </div>
 

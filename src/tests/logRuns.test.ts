@@ -164,7 +164,7 @@ test('GET /api/logs/runs returns runs with their entries and validates its query
   assert.equal((await get('?status=SUCCESS')).json().runs.length, 0);
   const single = (await get('?runId=job-1&limit=1&offset=5&status=SUCCESS')).json().runs;
   assert.deepEqual(single.map((run: any) => [run.runId, run.status, run.entries.length]), [['job-1', 'FAILED', 2]]);
-  assert.deepEqual((await get('?runId=unknown')).json(), { runs: [] });
+  assert.deepEqual((await get('?runId=unknown')).json(), { runs: [], nextCursor: null });
   assert.equal((await get('?runId=')).statusCode, 400);
   assert.equal((await get(`?runId=${'x'.repeat(101)}`)).statusCode, 400);
   assert.equal((await get('?limit=0')).statusCode, 400);
