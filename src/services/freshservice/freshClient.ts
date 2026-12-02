@@ -307,11 +307,15 @@ export class FreshClient {
     return res.data.ticket || res.data;
   }
 
-  /** Incremental discovery; never falls back to an unfiltered listing on errors. */
-  async getUpdatedTickets(updatedSince: string, page = 1): Promise<FreshTicket[]> {
+  /**
+   * Incremental discovery; never falls back to an unfiltered listing on errors. Freshdesk lists by `updated_at`, or by
+   * creation time with `orderBy: 'created_at'` (an operator's marker scan: an update then does not move a ticket
+   * between pages). Freshservice documents no `order_by` for tickets, so it always gets its default order.
+   */
+  async getUpdatedTickets(updatedSince: string, page = 1, options: { orderBy?: 'created_at' } = {}): Promise<FreshTicket[]> {
+    const order = this.config.platform === 'freshdesk' ? { order_by: options.orderBy ?? 'updated_at' } : {};
     const res = await this.client.get('/api/v2/tickets', {
-      params: { updated_since: updatedSince, page, per_page: 30, order_type: 'asc',
-        ...(this.config.platform === 'freshdesk' ? { order_by: 'updated_at' } : {}) }
+      params: { updated_since: updatedSince, page, per_page: 30, order_type: 'asc', ...order }
     });
     const tickets = Array.isArray(res.data) ? res.data : res.data?.tickets;
     if (!Array.isArray(tickets)) throw new Error('Invalid Freshworks ticket listing response');

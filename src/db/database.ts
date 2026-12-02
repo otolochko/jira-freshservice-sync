@@ -1413,10 +1413,52 @@ export class AppDatabase {
     if (updated.changes !== 1) throw new Error(`Creation intent missing or already resolved: ${direction} ${sourceId}`);
   }
 
+  /**
+   * Marks an unresolved intent rejected, or reopens it for a new creation attempt. Reopening restarts `created_at`,
+   * so the Inbox in-flight window and the Freshworks marker scan start from the new attempt.
+   */
   setCreationIntentRejected(direction: CreationDirection, sourceId: string, rejected: boolean, sourceConnectionId: string): void {
-    const changed = this.db.prepare('UPDATE creation_intents SET rejected = ? WHERE direction = ? AND source_connection_id = ? AND source_id = ? AND remote_result IS NULL')
+    const changed = this.db.prepare(`UPDATE creation_intents SET rejected = ?${rejected ? '' : ', created_at = CURRENT_TIMESTAMP'}
+      WHERE direction = ? AND source_connection_id = ? AND source_id = ? AND remote_result IS NULL`)
       .run(rejected ? 1 : 0, direction, sourceConnectionId, sourceId);
     if (changed.changes !== 1) throw new Error(`Creation intent missing or already resolved: ${direction} ${sourceId}`);
+  }
+
+  /**
+   * An operator's reject of an uncertain creation (JFSHD-116), atomically: refuses while a job of the source record
+   * is PROCESSING, rejects the intent only while it is still the unresolved, not rejected attempt with `marker` and
+   * `createdAt` (ISO, as `getCreationIntent` returns it; a reopened attempt restarts it), deletes
+   * the FAILED jobs of the source record (they belonged to the intent; PENDING ones stay), queues the source record
+   * when `queue` is set and writes a `RECONCILE` log entry.
+   */
+  rejectCreationIntent(integrationId: string, direction: CreationDirection, sourceId: string, sourceConnectionId: string, marker: string, createdAt: string,
+    options: { queue: boolean; markerSearch: 'none-found' | 'skipped'; actor?: string }):
+    { status: 'rejected'; failedJobsRemoved: number } | { status: 'processing' } | { status: 'changed' } {
+    return this.db.transaction(() => {
+      const matches = this.recordJobMatcher();
+      // Only the source side: null never matches, so jobs of the other side or of a link are not touched.
+      const args = { jiraKey: direction === 'JIRA_TO_FRESH' ? sourceId : null, freshId: direction === 'FRESH_TO_JIRA' ? sourceId : null,
+        linkId: null, integrationId };
+      if (this.db.prepare(`SELECT 1 FROM queue_jobs WHERE status = 'PROCESSING' AND ${matches} LIMIT 1`).get(args)) {
+        return { status: 'processing' as const };
+      }
+      const rejected = this.db.prepare(`UPDATE creation_intents SET rejected = 1 WHERE direction = ? AND source_connection_id = ?
+        AND source_id = ? AND marker = ? AND replace(created_at, ' ', 'T') || 'Z' = ? AND remote_result IS NULL AND rejected = 0`)
+        .run(direction, sourceConnectionId, sourceId, marker, createdAt);
+      if (rejected.changes !== 1) return { status: 'changed' as const };
+      const failedJobsRemoved = this.db.prepare(`DELETE FROM queue_jobs WHERE status = 'FAILED' AND ${matches}`).run(args).changes;
+      if (options.queue) this.enqueuePollingEntities(integrationId, direction, [direction === 'JIRA_TO_FRESH' ? sourceId : Number(sourceId)]);
+      const record = direction === 'JIRA_TO_FRESH' ? `Jira ${sourceId}` : `Freshworks #${sourceId}`;
+      this.addLog({
+        id: crypto.randomUUID(), integrationId, triggerSource: 'MANUAL', action: 'RECONCILE', status: 'SUCCESS',
+        jiraKey: direction === 'JIRA_TO_FRESH' ? sourceId : undefined, freshId: direction === 'FRESH_TO_JIRA' ? Number(sourceId) : undefined,
+        message: `Rejected uncertain creation of ${record} (marker ${marker}): ${options.markerSearch === 'none-found'
+          ? 'marker search found nothing' : 'operator searched manually'}; ${options.queue
+          ? 'the next sync creates it again' : 'nothing was queued because the rule is disabled or does not sync this direction'}`,
+        payload: { direction, sourceId, marker, markerSearch: options.markerSearch, failedJobsRemoved, queued: options.queue, actor: options.actor }
+      });
+      return { status: 'rejected' as const, failedJobsRemoved };
+    })();
   }
 
   private syncLinkFromRow(row: any): SyncLink {

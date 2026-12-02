@@ -224,7 +224,7 @@ Freshworks uses HTTP Basic Authentication where the **API Key** serves as the us
 
 ### Incremental Polling Discovery
 
-`getUpdatedTickets(updatedSince, page)` calls `/api/v2/tickets` with `updated_since`, `page`, and `per_page=30`. It validates the wrapped Freshservice or array Freshdesk response and propagates errors without an unfiltered fallback. Automatic polling uses this method; migration uses `filterTickets()` as described below.
+`getUpdatedTickets(updatedSince, page)` calls `/api/v2/tickets` with `updated_since`, `page`, `per_page=30` and `order_type=asc` (Freshdesk also `order_by=updated_at`; Freshservice gets no `order_by`). The optional third argument `{ orderBy: 'created_at' }`, used only by the marker search of a creation reject, sends `order_by=created_at` instead on Freshdesk; Freshservice documents no `order_by` for tickets and never gets one. It validates the wrapped Freshservice or array Freshdesk response and propagates errors without an unfiltered fallback. Automatic polling uses this method; migration uses `filterTickets()` as described below.
 
 ### Connection Checks, Pagination & Query Fallbacks
 

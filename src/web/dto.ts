@@ -34,6 +34,21 @@ export interface LinkResponse {
 }
 
 /**
+ * Response of POST /api/integrations/:id/creation-intents/reject. A 409 with `found` names the records that contain the
+ * marker; one with `searchIncomplete` asks to confirm that the operator searched for the marker.
+ */
+export interface RejectIntentResponse {
+  success?: boolean;
+  queued?: boolean;
+  markerSearch?: 'none-found' | 'skipped';
+  failedJobsRemoved?: number;
+  found?: Array<{ freshTicketId?: number; jiraKey?: string }>;
+  searchIncomplete?: boolean;
+  pausedUntil?: string;
+  error?: string;
+}
+
+/**
  * A connection as GET /api/connections returns it: no secrets, plus the rules that use it. One whose stored configuration
  * cannot be read has no `config`, `unreadable: true` and the fixed reason as `error`.
  */

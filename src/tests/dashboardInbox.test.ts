@@ -295,7 +295,7 @@ test('resolveInboxIntent: a refusal of the server is shown under the form and no
     const d = resolveSetup(() => replies[i]);
     d.app.setInboxResolveTarget(J2F.marker, '105');
     await d.app.resolveInboxIntent(J2F);
-    assert.deepEqual(plain(d.app.inboxResolve[J2F.marker]), { target: '105', busy: false, error: texts[i] });
+    assert.deepEqual(plain(d.app.inboxResolve[J2F.marker]), { target: '105', busy: false, action: 'resolve', error: texts[i] });
     assert.deepEqual(d.notices, []);
     assert.deepEqual(plain(d.calls), {});
   }
@@ -327,6 +327,7 @@ test('resolveInboxIntent: a second click while the request runs sends nothing mo
   const first = d.app.resolveInboxIntent(J2F);
   await settle();
   assert.equal(d.app.inboxResolve[J2F.marker].busy, true);
+  assert.equal(d.app.inboxResolve[J2F.marker].action, 'resolve');
   d.app.setInboxResolveTarget(J2F.marker, '106');
   assert.equal(d.app.inboxResolve[J2F.marker].busy, true);
   await d.app.resolveInboxIntent(J2F);
@@ -334,6 +335,198 @@ test('resolveInboxIntent: a second click while the request runs sends nothing mo
   release(jsonRes({ success: true, queued: true }));
   await first;
   assert.equal(d.app.inboxResolve[J2F.marker], undefined);
+});
+
+// --- Reject an uncertain creation ----------------------------------------------
+
+const intentRow = (over: Record<string, unknown> = {}) => ({
+  ...J2F, integrationName: 'Service desk', ruleEnabled: true, ruleDirection: 'BIDIRECTIONAL', sourceUrl: null, createdAt: '2026-11-30T10:00:00Z',
+  failedJobs: 0, jobs: [], ...over,
+});
+const F2J_ROW = (over: Record<string, unknown> = {}) => intentRow({ ...F2J, ...over });
+
+/** resolveSetup with every confirmation recorded and answered from `answers` (yes when they run out). */
+function rejectSetup(reply: (n: number) => unknown, answers: boolean[] = []) {
+  const d = resolveSetup();
+  const asked: any[] = [];
+  d.app.askConfirm = async (request: unknown) => { asked.push(plain(request)); return answers.length ? answers.shift()! : true; };
+  let n = 0;
+  d.context.apiRequest = async (url: string, init: any) => { d.requests.push({ url, init }); return reply(n++); };
+  const bodies = () => d.requests.map(r => [r.url, r.init.method, r.init.headers['Content-Type'], JSON.parse(r.init.body)]);
+  return { ...d, asked, bodies };
+}
+
+const REJECTED = () => jsonRes({ success: true, queued: true, markerSearch: 'none-found', failedJobsRemoved: 0 });
+
+test('rejectInboxIntent asks once, as a danger question with the marker, source and rule, then posts the reject of each direction', async () => {
+  const d = rejectSetup(REJECTED);
+  await d.app.rejectInboxIntent(intentRow());
+  await d.app.rejectInboxIntent(F2J_ROW({ integrationName: null, ruleEnabled: false, failedJobs: 2 }));
+  assert.deepEqual(d.asked.map(r => [r.title, r.confirmLabel, r.tone]), [
+    ['Reject uncertain creation', 'Reject and allow retry', 'danger'],
+    ['Reject uncertain creation', 'Reject and allow retry', 'danger'],
+  ]);
+  assert.equal(d.asked[0].message, 'Reject the uncertain creation of Jira SD-1?\n\nThe server first searches the Freshworks tickets for the marker and refuses if one has it. '
+    + 'A record that lost its marker or is not yet indexed is not found, and would be duplicated.');
+  assert.match(d.asked[1].message, /^Reject the uncertain creation of Freshworks ticket #105\?\n\nThe server first searches the Jira issues for the marker/);
+  // The server deletes every failed job of the record in the rule, so the line is there even when none is listed.
+  assert.deepEqual(d.asked[0].details, ['Marker: syncintenta', 'Source: Jira SD-1', 'Rule: Service desk', 'The next sync creates the record again with the same marker',
+    'Deleted: the failed sync jobs of this record']);
+  assert.deepEqual(d.asked[1].details, ['Marker: syncintentb', 'Source: Freshworks ticket #105', 'Rule: i1',
+    'Nothing is queued: the rule is disabled or does not sync this direction', 'Deleted: the failed sync jobs of this record (2 listed under it)']);
+  // createdAt names the attempt the row shows, exactly as the Inbox listed it.
+  assert.deepEqual(d.bodies(), [
+    ['/api/integrations/i%201/creation-intents/reject', 'POST', 'application/json', { direction: 'JIRA_TO_FRESH', sourceId: 'SD-1', marker: 'syncintenta', createdAt: '2026-11-30T10:00:00Z', noRecordContainsMarker: true }],
+    ['/api/integrations/i1/creation-intents/reject', 'POST', 'application/json', { direction: 'FRESH_TO_JIRA', sourceId: '105', marker: 'syncintentb', createdAt: '2026-11-30T10:00:00Z', noRecordContainsMarker: true }],
+  ]);
+});
+
+test('rejectInboxIntent says nothing is queued when the rule does not sync the direction of the intent', async () => {
+  const d = rejectSetup(REJECTED, [false, false]);
+  await d.app.rejectInboxIntent(intentRow({ ruleDirection: 'FRESH_TO_JIRA' }));
+  await d.app.rejectInboxIntent(intentRow({ ruleDirection: 'JIRA_TO_FRESH', failedJobs: 1 }));
+  assert.deepEqual(d.asked.map(r => r.details.slice(3)), [
+    ['Nothing is queued: the rule is disabled or does not sync this direction', 'Deleted: the failed sync jobs of this record'],
+    ['The next sync creates the record again with the same marker', 'Deleted: the failed sync jobs of this record (1 listed under it)'],
+  ]);
+});
+
+test('rejectInboxIntent: a declined question, or a click while the row is busy, sends nothing and changes nothing', async () => {
+  const d = rejectSetup(REJECTED, [false]);
+  d.app.setInboxResolveTarget(J2F.marker, '105');
+  const before = JSON.stringify(d.app.inboxResolve);
+  await d.app.rejectInboxIntent(intentRow());
+  assert.equal(d.asked.length, 1);
+  assert.equal(d.requests.length, 0);
+  assert.equal(JSON.stringify(d.app.inboxResolve), before);
+  assert.deepEqual(d.notices, []);
+  assert.deepEqual(plain(d.calls), {});
+
+  const busy = rejectSetup(REJECTED);
+  busy.app.inboxResolve = { [J2F.marker]: { target: '', busy: true, error: '' } };
+  await busy.app.rejectInboxIntent(intentRow());
+  assert.equal(busy.asked.length, 0);
+  assert.equal(busy.requests.length, 0);
+});
+
+test('rejectInboxIntent and resolveInboxIntent never overlap on the same row', async () => {
+  let release: (res: unknown) => void = () => {};
+  const d = rejectSetup(() => new Promise(resolve => { release = resolve; }));
+  const first = d.app.rejectInboxIntent(intentRow());
+  await settle();
+  assert.equal(d.app.inboxResolve[J2F.marker].busy, true);
+  // The spinner of the Reject button, not of Resolve; typing a target keeps it.
+  assert.equal(d.app.inboxResolve[J2F.marker].action, 'reject');
+  d.app.setInboxResolveTarget(J2F.marker, '105');
+  assert.equal(d.app.inboxResolve[J2F.marker].action, 'reject');
+  await d.app.resolveInboxIntent(J2F);
+  await d.app.rejectInboxIntent(intentRow());
+  assert.equal(d.requests.length, 1);
+  assert.equal(d.asked.length, 1);
+  release(REJECTED());
+  await first;
+  assert.equal(d.app.inboxResolve[J2F.marker], undefined);
+});
+
+test('rejectInboxIntent: leaving the Inbox while the question is open sends nothing', async () => {
+  const d = rejectSetup(REJECTED);
+  let answer: (yes: boolean) => void = () => {};
+  d.app.askConfirm = () => new Promise<boolean>(resolve => { answer = resolve; });
+  const run = d.app.rejectInboxIntent(intentRow());
+  await settle();
+  d.app.leaveInboxPage();
+  answer(true);
+  await run;
+  assert.equal(d.requests.length, 0);
+  assert.equal(d.app.inboxResolve[J2F.marker], undefined);
+});
+
+test('rejectInboxIntent: a record with the marker is named under the row and prefills the resolve target; nothing reloads', async () => {
+  for (const [row, found, text, target] of [
+    [intentRow(), [{ freshTicketId: 105 }, { freshTicketId: 106 }], 'A record containing the marker exists: #105, #106; resolve the creation with it instead', '105'],
+    [F2J_ROW(), [{ jiraKey: 'SD-101' }], 'A record containing the marker exists: SD-101; resolve the creation with it instead', 'SD-101'],
+  ] as const) {
+    const d = rejectSetup(() => jsonRes({ error: 'A record containing the creation marker exists; resolve the creation with it instead of rejecting', found }, false, 409));
+    await d.app.rejectInboxIntent(row);
+    assert.deepEqual(plain(d.app.inboxResolve[row.marker]), { target, busy: false, action: 'reject', error: text });
+    assert.equal(d.requests.length, 1);
+    assert.equal(d.asked.length, 1);
+    assert.deepEqual(d.notices, []);
+    assert.deepEqual(plain(d.calls), {});
+  }
+});
+
+test('rejectInboxIntent: an incomplete search asks again and resends with markerSearchedManually only after a yes', async () => {
+  const incomplete = jsonRes({ error: 'The marker search could not be completed: the Freshworks site is rate limited', searchIncomplete: true, pausedUntil: '2026-11-30T10:05:00.000Z' }, false, 409);
+  const d = rejectSetup(n => (n === 0 ? incomplete : REJECTED()));
+  await d.app.rejectInboxIntent(intentRow());
+  assert.deepEqual(d.asked.map(r => [r.title, r.confirmLabel, r.tone]), [
+    ['Reject uncertain creation', 'Reject and allow retry', 'danger'],
+    ['Marker search incomplete', 'I searched; reject anyway', 'danger'],
+  ]);
+  assert.equal(d.asked[1].message, 'The marker search could not be completed: the Freshworks site is rate limited\n\n'
+    + 'Reject anyway only if you searched for the marker yourself and no record contains it; otherwise a duplicate is created.');
+  const base = { direction: 'JIRA_TO_FRESH', sourceId: 'SD-1', marker: 'syncintenta', createdAt: '2026-11-30T10:00:00Z', noRecordContainsMarker: true };
+  assert.deepEqual(d.bodies().map(b => b[3]), [base, { ...base, markerSearchedManually: true }]);
+  assert.deepEqual(d.notices, [{ text: 'Rejected: the queued sync creates the record again', type: 'success' }]);
+  assert.equal(d.app.inboxResolve[J2F.marker], undefined);
+  assert.deepEqual(plain(d.calls), { fetchInbox: 1, fetchHealth: 1 });
+
+  const declined = rejectSetup(() => incomplete, [true, false]);
+  await declined.app.rejectInboxIntent(intentRow());
+  assert.equal(declined.asked.length, 2);
+  assert.equal(declined.requests.length, 1);
+  assert.deepEqual(plain(declined.app.inboxResolve[J2F.marker]), { target: '', busy: false, action: 'reject', error: 'The marker search could not be completed: the Freshworks site is rate limited' });
+  assert.deepEqual(plain(declined.calls), {});
+
+  // Leaving the Inbox while the second question is open sends nothing more.
+  const left = rejectSetup(() => incomplete);
+  left.app.askConfirm = async (request: { title: string }) => { if (request.title === 'Marker search incomplete') left.app.leaveInboxPage(); return true; };
+  await left.app.rejectInboxIntent(intentRow());
+  assert.equal(left.requests.length, 1);
+
+  // The resend is never asked about again.
+  const again = rejectSetup(() => incomplete);
+  await again.app.rejectInboxIntent(intentRow());
+  assert.equal(again.asked.length, 2);
+  assert.equal(again.requests.length, 2);
+  assert.equal(again.app.inboxResolve[J2F.marker].error, 'The marker search could not be completed: the Freshworks site is rate limited');
+});
+
+test('rejectInboxIntent: other refusals, an empty error body and a network error are shown under the row', async () => {
+  const replies = [
+    jsonRes({ error: 'Creation intent is already resolved' }, false, 409),
+    jsonRes({ error: 'The creation intent could not be rejected; inspect it before retrying' }, false, 502),
+    jsonRes({}, false, 500),
+    { ok: false, status: 500, json: async () => { throw new SyntaxError('Unexpected end of JSON input'); } },
+  ];
+  const texts = ['Creation intent is already resolved', 'The creation intent could not be rejected; inspect it before retrying', 'Reject failed (HTTP 500)', 'Reject failed (HTTP 500)'];
+  for (let i = 0; i < replies.length; i++) {
+    const d = rejectSetup(() => replies[i]);
+    await d.app.rejectInboxIntent(intentRow());
+    assert.deepEqual(plain(d.app.inboxResolve[J2F.marker]), { target: '', busy: false, action: 'reject', error: texts[i] });
+    assert.equal(d.asked.length, 1);
+    assert.deepEqual(d.notices, []);
+    assert.deepEqual(plain(d.calls), {});
+  }
+  const d = rejectSetup(() => Promise.reject(new Error('network down')));
+  await d.app.rejectInboxIntent(intentRow());
+  assert.deepEqual(plain(d.app.inboxResolve[J2F.marker]), { target: '', busy: false, action: 'reject', error: 'network down' });
+});
+
+test('rejectInboxIntent: success says whether a sync was queued, clears the row and reloads the Inbox and health', async () => {
+  for (const [queued, text, type] of [
+    [true, 'Rejected: the queued sync creates the record again', 'success'],
+    [false, 'Rejected; nothing was queued because the rule is disabled or does not sync this direction', 'info'],
+  ] as const) {
+    const d = rejectSetup(() => jsonRes({ success: true, queued, markerSearch: 'none-found', failedJobsRemoved: 1 }));
+    d.app.setInboxResolveTarget(F2J.marker, 'SD-1');
+    d.app.setInboxResolveTarget('other', '7');
+    await d.app.rejectInboxIntent(F2J_ROW());
+    assert.deepEqual(d.notices, [{ text, type }]);
+    assert.deepEqual(Object.keys(d.app.inboxResolve), ['other']);
+    assert.deepEqual(plain(d.calls), { fetchInbox: 1, fetchHealth: 1 });
+  }
 });
 
 // --- Actions on the Inbox tab ----------------------------------------------------
@@ -490,10 +683,24 @@ test('the Inbox markup renders text only, offers Retire for missing records only
   const { app } = dashboard();
   const globals = new Set(['if', 'in', 'String', 'Number', 'Boolean', 'Array', 'Object', 'Math', 'Date', 'JSON']);
   const called = [...names].filter(n => !globals.has(n));
-  for (const name of ['resolveInboxIntent', 'setInboxResolveTarget', 'pushLink', 'unlinkLink', 'retireLink', 'queueJobAction', 'openInboxRule', 'openInboxConnection', 'openInboxTab', 'createBackup', 'copyToClipboard', 'fetchInbox']) {
+  for (const name of ['resolveInboxIntent', 'rejectInboxIntent', 'setInboxResolveTarget', 'pushLink', 'unlinkLink', 'retireLink', 'queueJobAction', 'openInboxRule', 'openInboxConnection', 'openInboxTab', 'createBackup', 'copyToClipboard', 'fetchInbox']) {
     assert.ok(called.includes(name), name + ' is used');
   }
   for (const name of called) assert.equal(typeof app[name], 'function', `${name} is not a method of syncApp()`);
+});
+
+test('each uncertain creation offers Reject next to Resolve, disabled while the row is busy, with one alert for both', () => {
+  const section = block.slice(block.indexOf('aria-labelledby="inbox-intents-heading"'), block.indexOf('</section>', block.indexOf('aria-labelledby="inbox-intents-heading"')));
+  const form = section.slice(section.indexOf('<form @submit.prevent="resolveInboxIntent(intent)"'), section.indexOf('</form>'));
+  assert.match(form, /<button type="button" @click="rejectInboxIntent\(intent\)" :disabled="!!inboxResolve\[intent\.marker\]\?\.busy" class="[^"]*border-rose-500\/30 text-rose-300 hover:bg-rose-500\/10[^"]*">\s*<i x-show="inboxResolve\[intent\.marker\]\?\.busy && inboxResolve\[intent\.marker\]\?\.action === 'reject'" class="icon-loader-circle animate-spin" aria-hidden="true"><\/i>\s*<span>Reject and allow retry<\/span>\s*<\/button>/);
+  assert.match(form, /<button type="submit" :disabled="!!inboxResolve\[intent\.marker\]\?\.busy"[^>]*>\s*<i x-show="inboxResolve\[intent\.marker\]\?\.busy && inboxResolve\[intent\.marker\]\?\.action === 'resolve'" class="icon-loader-circle animate-spin" aria-hidden="true"><\/i>\s*<span>Resolve<\/span>/);
+  // One spinner per button: a Reject never spins the Resolve button and the other way round.
+  assert.equal((form.match(/icon-loader-circle/g) || []).length, 2);
+  assert.match(section, /No second create is sent until you resolve it with the record that contains the marker, or reject it when no record does\./);
+  assert.doesNotMatch(section, /until you name the record it created/);
+  assert.match(form, /Reject only when no record contains the marker/);
+  assert.equal((section.match(/role="alert"/g) || []).length, 1);
+  assert.match(form, /<p x-show="inboxResolve\[intent\.marker\]\?\.error" role="alert"[^>]*x-text="inboxResolve\[intent\.marker\]\?\.error"><\/p>/);
 });
 
 test('the rules group names a rule whose configuration cannot be read and sends it to the Integrations tab (JFSHD-140)', () => {
