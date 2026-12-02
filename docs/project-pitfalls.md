@@ -1564,7 +1564,7 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
   `found`, so the operator resolves with that record instead) and on **any** incomplete search (`searchIncomplete`:
   the page bound of 10 Freshworks pages, the ~20 s deadline checked before each provider call, a provider error, an
   HTTP 429 or a site that is already rate limited). A bounded scan reports `CreationScanIncompleteError`, never an
-  empty result; the unbounded default of `findFreshCreationMarker` (100 pages, used by creation recovery) is unchanged.
+  empty result, and returns at its first match, so a later bound or provider error cannot discard a found ticket; the unbounded default of `findFreshCreationMarker` (100 pages, used by creation recovery) is unchanged.
 - **Rule:** on Freshdesk the bounded scan lists by creation time (`getUpdatedTickets(since, page, { orderBy:
   'created_at' })`: `order_by=created_at`, `order_type=asc`). The polling order would skip tickets: Freshdesk polling
   lists by `updated_at`, so a ticket updated during the scan moves to the end and shifts every later ticket up one

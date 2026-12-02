@@ -496,6 +496,26 @@ test('reject refuses when the target provider has a record with the marker, in b
   } finally { await f.close(); }
 });
 
+test('a match on the first page refuses the reject with found even when the next page would fail (HTTP 429)', async () => {
+  const f = await fixture({ freshPlatform: 'freshdesk' });
+  try {
+    const intent = f.db.beginCreationIntent('JIRA_TO_FRESH', 'P-1', 'rule', f.ids.jiraConnectionId);
+    let listed = 0;
+    f.clients.freshClient.getUpdatedTickets = async () => {
+      listed++;
+      if (listed > 1) throw Object.assign(new Error('rate limited'), { response: { status: 429, headers: {} } });
+      // A full page, so a scan that kept going would ask for the next one.
+      return Array.from({ length: 30 }, (_, i) => ({ id: 100 + i, description: i === 0 ? `<p>${intent.marker}</p>` : 'other' }));
+    };
+    const res = await f.app.inject(rejectRequest(rejectBody(intent)));
+    assert.equal(res.statusCode, 409);
+    assert.deepEqual(res.json(), { error: 'A record containing the creation marker exists; resolve the creation with it instead of rejecting',
+      found: [{ freshTicketId: 100 }] });
+    assert.equal(listed, 1);
+    assertOpen(f, intent);
+  } finally { await f.close(); }
+});
+
 test('on Freshservice only a match counts: a scan without one is incomplete (primary workspace only)', async () => {
   const f = await fixture();
   try {

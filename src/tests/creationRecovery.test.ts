@@ -189,6 +189,24 @@ test('Freshworks scan without bounds still allows 100 pages; bounds stop it with
   await assert.rejects(findFreshCreationMarker(hydrating, marker, new Date().toISOString(), { deadline: 1_500, now: () => clock }),
     (err: Error) => err instanceof CreationScanIncompleteError && /ran out of time/.test(err.message));
   assert.equal(clock, 1_600);
+  // A bounded scan returns at its first match: a later page limit, deadline or provider error cannot discard it.
+  for (const later of ['pages', 'deadline', 'error'] as const) {
+    let listed = 0;
+    let hydrated = 0;
+    let time = 0;
+    const found: any = {
+      getUpdatedTickets: async () => {
+        listed++;
+        if (later === 'error' && listed > 1) throw Object.assign(new Error('rate limited'), { response: { status: 429 } });
+        return Array.from({ length: 30 }, (_, i) => ({ id: listed * 100 + i }));
+      },
+      getTicket: async (id: number) => { hydrated++; time += later === 'deadline' ? 1_000 : 0; return { id, description: id === 105 ? `<p>${marker}</p>` : 'x' }; }
+    };
+    assert.deepEqual(await findFreshCreationMarker(found, marker, new Date().toISOString(),
+      { maxPages: later === 'pages' ? 1 : 10, deadline: 5_500, now: () => time }), [{ id: 105, description: `<p>${marker}</p>` }], later);
+    assert.equal(listed, 1, later);
+    assert.equal(hydrated, 6, later);
+  }
   // A scan that ends within its bounds returns its matches.
   const short: any = { getUpdatedTickets: async () => [{ id: 7, description: `<p>${marker}</p>` }], getTicket: async () => ({}) };
   assert.deepEqual(await findFreshCreationMarker(short, marker, new Date().toISOString(), { maxPages: 1, deadline: Date.now() + 60_000 }),

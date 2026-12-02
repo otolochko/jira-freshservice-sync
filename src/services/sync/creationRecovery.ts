@@ -40,7 +40,7 @@ export class CreationScanIncompleteError extends Error {
 /**
  * Bounded positive lookup. Empty, incomplete, or failed scans do not authorize another POST. `bounds` (an operator
  * request) stops the scan after `maxPages` listing pages or at `deadline` (epoch ms, checked before each provider call)
- * with a CreationScanIncompleteError, and lists Freshdesk by creation time (a ticket deleted or moved to spam on a page
+ * with a CreationScanIncompleteError, returns at its first match, and lists Freshdesk by creation time (a ticket deleted or moved to spam on a page
  * already read still shifts the next one up unseen); without bounds the scan allows 100 pages in the polling order.
  */
 export async function findFreshCreationMarker(client: Pick<FreshClient, 'getUpdatedTickets' | 'getTicket'>, marker: string, createdAt: string,
@@ -67,7 +67,11 @@ export async function findFreshCreationMarker(client: Pick<FreshClient, 'getUpda
       seen.add(Number(candidate.id));
       if (candidate.description === undefined) checkDeadline();
       const ticket = candidate.description === undefined ? await client.getTicket(Number(candidate.id)) : candidate;
-      if (String(ticket.description ?? ticket.description_text ?? '').includes(marker)) matches.push(ticket);
+      if (String(ticket.description ?? ticket.description_text ?? '').includes(marker)) {
+        // One match already refuses an operator's reject: stop, so a later bound or provider error cannot discard it.
+        if (bounds) return [ticket];
+        matches.push(ticket);
+      }
     }
     if (tickets.length < 30) return matches;
   }
