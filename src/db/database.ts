@@ -1510,7 +1510,8 @@ export class AppDatabase {
   }
 
   /**
-   * Pages through all sync links for the dashboard, newest sync first (never-synced last).
+   * Pages through all sync links for the dashboard, newest sync first (never-synced last); with `q`, the pairs whose
+   * Jira key (case-insensitive) or Freshworks ticket id equals it come before the partial matches.
    * `q` matches the Jira key as a case-insensitive substring; when it is all digits (optional leading `#`)
    * it also matches the Freshworks ticket id exactly or as a prefix. LIKE wildcards in `q` are escaped.
    * `integrationId` keeps the links of that rule only (ANDed with the search).
@@ -1519,14 +1520,21 @@ export class AppDatabase {
     const q = (options.q ?? '').trim();
     const where: string[] = [];
     const params: Array<string | number> = [];
+    // An exact key or ticket id comes first, so newer pairs whose longer keys or ids contain it never push it off a page.
+    const exact: string[] = [];
+    const exactParams: Array<string | number> = [];
     if (q) {
       const like = (value: string) => value.replace(/[\\%_]/g, '\\$&');
       where.push(`jira_issue_key LIKE ? ESCAPE '\\'`);
       params.push(`%${like(q)}%`);
+      exact.push('jira_issue_key = ? COLLATE NOCASE');
+      exactParams.push(q);
       const digits = q.startsWith('#') ? q.slice(1) : q;
       if (/^\d+$/.test(digits)) {
         where.push(`CAST(fresh_ticket_id AS TEXT) LIKE ? ESCAPE '\\'`);
         params.push(`${like(digits)}%`);
+        exact.push('CAST(fresh_ticket_id AS TEXT) = ?');
+        exactParams.push(digits);
       }
     }
     // The search terms are alternatives; the rule narrows all of them.
@@ -1536,16 +1544,16 @@ export class AppDatabase {
       params.unshift(options.integrationId);
     }
     const clause = conditions.length ? `WHERE ${conditions.join(' AND ')}` : '';
-    const order = 'ORDER BY last_synced_at IS NULL, last_synced_at DESC, id';
+    const order = `ORDER BY ${exact.length ? `(${exact.join(' OR ')}) DESC, ` : ''}last_synced_at IS NULL, last_synced_at DESC, id`;
     if (options.filter) {
       // Evaluated in JS so the pending-work flags are listed in one place (pendingWork), not again in SQL.
-      const all = (this.db.prepare(`SELECT * FROM sync_links ${clause} ${order}`).all(...params) as any[])
+      const all = (this.db.prepare(`SELECT * FROM sync_links ${clause} ${order}`).all(...params, ...exactParams) as any[])
         .map(row => this.syncLinkFromRow(row)).filter(options.filter);
       return { links: all.slice(options.offset, options.offset + options.limit), total: all.length };
     }
     const total = (this.db.prepare(`SELECT COUNT(*) AS n FROM sync_links ${clause}`).get(...params) as { n: number }).n;
     const rows = this.db.prepare(`SELECT * FROM sync_links ${clause} ${order} LIMIT ? OFFSET ?`)
-      .all(...params, options.limit, options.offset) as any[];
+      .all(...params, ...exactParams, options.limit, options.offset) as any[];
     return { links: rows.map(row => this.syncLinkFromRow(row)), total };
   }
 
@@ -1556,6 +1564,12 @@ export class AppDatabase {
 
   getSyncLinkById(integrationId: string, linkId: string): SyncLink | null {
     const row = this.db.prepare('SELECT * FROM sync_links WHERE integration_id = ? AND id = ?').get(integrationId, linkId) as any;
+    return row ? this.syncLinkFromRow(row) : null;
+  }
+
+  /** A link by its id alone, whatever its integration (the link details of the Synced issues page). */
+  getSyncLinkByLinkId(linkId: string): SyncLink | null {
+    const row = this.db.prepare('SELECT * FROM sync_links WHERE id = ?').get(linkId) as any;
     return row ? this.syncLinkFromRow(row) : null;
   }
 
@@ -2491,7 +2505,7 @@ export class AppDatabase {
         payload.integrationId, payload.direction].filter(part => typeof part === 'string' || typeof part === 'number').join(' ');
       return { id: row.id, type: row.type, status: row.status, attempts: row.attempts, maxAttempts: row.max_attempts,
         lastError: row.last_error, scheduledAt: row.scheduled_at, createdAt: row.created_at, updatedAt: row.updated_at, entity,
-        // The record the job is about, for display URLs; the API route strips these.
+        // The record the job is about, for display URLs; the API route returns only the integrationId (error hints).
         integrationId: typeof payload.integrationId === 'string' ? payload.integrationId : undefined,
         jiraKey: typeof payload.jiraKey === 'string' ? payload.jiraKey : undefined,
         freshTicketId: Number.isSafeInteger(Number(payload.freshTicketId)) && Number(payload.freshTicketId) > 0 ? Number(payload.freshTicketId) : undefined };

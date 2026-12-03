@@ -6,8 +6,10 @@ export interface DashboardRefs {
   connectionDialog: HTMLDialogElement;
   migrationDetailsDialog: HTMLDialogElement;
   previewDialog: HTMLDialogElement;
+  paletteDialog: HTMLDialogElement;
   confirmDialog: HTMLDialogElement;
   notificationName: HTMLInputElement;
+  manualSyncButton: HTMLButtonElement;
 }
 
 /** The Alpine magics the dashboard code uses on its x-data object `T`. */

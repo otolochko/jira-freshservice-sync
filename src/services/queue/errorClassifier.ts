@@ -52,7 +52,9 @@ function extractProviderDetail(data: any): string {
       else if (error && typeof error === 'object') {
         const field = error.field || error.name || error.code;
         const message = error.message || error.description || error.error;
-        if (field && message) parts.push(`${field}: ${message}`);
+        // A named field keeps the provider's code (Freshworks `missing_field`): its message often says only the type.
+        const code = typeof error.code === 'string' && error.code && error.code !== field ? ` (${error.code})` : '';
+        if (field && message) parts.push(`${field}: ${message}${code}`);
         else if (message) parts.push(String(message));
       }
     }

@@ -11,7 +11,9 @@ import { chartsPart } from './parts/charts.js';
 import { logsPart } from './parts/logs.js';
 import { queuePart } from './parts/queue.js';
 import { inboxPart } from './parts/inbox.js';
+import { errorHintsPart } from './parts/errorHints.js';
 import { linksPart } from './parts/links.js';
+import { palettePart } from './parts/palette.js';
 import { manualLinkPart } from './parts/manualLink.js';
 import { connectionsPart } from './parts/connections.js';
 import { alertsPart } from './parts/alerts.js';
@@ -38,7 +40,9 @@ type ChartsPart = ReturnType<typeof chartsPart>;
 type LogsPart = ReturnType<typeof logsPart>;
 type QueuePart = ReturnType<typeof queuePart>;
 type InboxPart = ReturnType<typeof inboxPart>;
+type ErrorHintsPart = ReturnType<typeof errorHintsPart>;
 type LinksPart = ReturnType<typeof linksPart>;
+type PalettePart = ReturnType<typeof palettePart>;
 type ManualLinkPart = ReturnType<typeof manualLinkPart>;
 type ConnectionsPart = ReturnType<typeof connectionsPart>;
 type AlertsPart = ReturnType<typeof alertsPart>;
@@ -56,9 +60,9 @@ type WizardMetadataPart = ReturnType<typeof wizardMetadataPart>;
 type WizardSavePart = ReturnType<typeof wizardSavePart>;
 
 /** The dashboard object the markup binds to (`x-data="syncApp()"`): every part plus the Alpine magics. */
-export interface App extends ShellPart, ToastsPart, ConfirmPart, FormatPart, HealthPart, StatsPart, ChartsPart, LogsPart, QueuePart, InboxPart, LinksPart, ManualLinkPart, ConnectionsPart, AlertsPart, SettingsPart, IntegrationsPart, RulePreviewPart, ImportExportPart, MigrationPart, WizardStatePart, WizardOptionsPart, WizardFiltersPart, WizardMappingsPart, WizardEditorPart, WizardMetadataPart, WizardSavePart, AlpineMagics<App> {}
+export interface App extends ShellPart, ToastsPart, ConfirmPart, FormatPart, HealthPart, StatsPart, ChartsPart, LogsPart, QueuePart, InboxPart, ErrorHintsPart, LinksPart, PalettePart, ManualLinkPart, ConnectionsPart, AlertsPart, SettingsPart, IntegrationsPart, RulePreviewPart, ImportExportPart, MigrationPart, WizardStatePart, WizardOptionsPart, WizardFiltersPart, WizardMappingsPart, WizardEditorPart, WizardMetadataPart, WizardSavePart, AlpineMagics<App> {}
 
 /** Creates the dashboard object. Alpine calls it without arguments; the tests pass their own client. */
 export function syncApp(api: ApiClient = createApiClient()): App {
-  return compose<App>(shellPart(api), toastsPart(), confirmPart(), formatPart(), healthPart(api), statsPart(api), chartsPart(api), logsPart(api), queuePart(api), inboxPart(api), linksPart(api), manualLinkPart(api), connectionsPart(api), alertsPart(api), settingsPart(api), integrationsPart(api), rulePreviewPart(api), importExportPart(api), migrationPart(api), wizardStatePart(), wizardOptionsPart(), wizardFiltersPart(), wizardMappingsPart(), wizardEditorPart(api), wizardMetadataPart(api), wizardSavePart(api));
+  return compose<App>(shellPart(api), toastsPart(), confirmPart(), formatPart(), healthPart(api), statsPart(api), chartsPart(api), logsPart(api), queuePart(api), inboxPart(api), errorHintsPart(), linksPart(api), palettePart(api), manualLinkPart(api), connectionsPart(api), alertsPart(api), settingsPart(api), integrationsPart(api), rulePreviewPart(api), importExportPart(api), migrationPart(api), wizardStatePart(), wizardOptionsPart(), wizardFiltersPart(), wizardMappingsPart(), wizardEditorPart(api), wizardMetadataPart(api), wizardSavePart(api));
 }

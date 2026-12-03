@@ -27,6 +27,14 @@ export function redactError(error: string | null): string | null {
     .replace(/\b(api[_-]?key|token|password|authorization)\s*[:=]\s*[^\s,;]+/gi, '$1=[redacted]') ?? null;
 }
 
+/**
+ * Replaces creation markers (`syncintent` + 32 hex digits) and pairing, delivery and comment markers (`[###name:…]`)
+ * with `[marker]`, for log text returned next to a pair (GET /api/links/:id/details).
+ */
+export function redactMarkers(text: string): string {
+  return text.replace(/syncintent[0-9a-f]{32}/gi, '[marker]').replace(/\[###[a-z0-9_.-]+:[^\]]*\]/gi, '[marker]');
+}
+
 /** Logger options fragment: allowlist error serializer plus header redaction as defence in depth. */
 export const safeLoggerOptions = {
   serializers: { err: serializeErrorSafely },

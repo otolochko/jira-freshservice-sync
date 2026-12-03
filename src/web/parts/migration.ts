@@ -25,6 +25,15 @@ export function migrationPart(api: ApiClient) {
       query: ''
     } as { integrationId: string; direction: string; query: string },
 
+    /**
+     * Whether a migration is queued or running, in the list or in the open details dialog; only then does the
+     * 4-second poll reload the list (entering the tab, a return to the browser tab and the actions load it too).
+     */
+    get migrationInProgress(): boolean {
+      const inProgress = (task: MigrationTask | null) => task?.status === 'QUEUED' || task?.status === 'RUNNING';
+      return this.migrationTasks.some(task => inProgress(task)) || (this.migrationDetailsModalOpen && inProgress(this.selectedMigrationTask));
+    },
+
     async runMigrationDryRun(): Promise<void> {
       if (!this.migrationForm.integrationId) {
         this.notify('Please select an integration rule first', 'error');

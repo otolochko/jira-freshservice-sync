@@ -49,6 +49,7 @@ test('listing returns failed jobs with a label, redacted error and no payload', 
     assert.equal(body.jobs[0].id, id);
     assert.equal(body.jobs[0].entity, 'ITSM-1 rule-1 JIRA_TO_FRESH');
     assert.equal(body.jobs[0].payload, undefined);
+    assert.equal(body.jobs[0].integrationId, 'rule-1');
     assert.doesNotMatch(body.jobs[0].lastError, /secret\.example|abc/);
     assert.equal((await f.app.inject({ method: 'GET', url: '/api/queue?limit=0', headers: admin })).statusCode, 400);
     assert.equal((await f.app.inject({ method: 'GET', url: '/api/queue?status=pending', headers: admin })).json().jobs.length, 1);

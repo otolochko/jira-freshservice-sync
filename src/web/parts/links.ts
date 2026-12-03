@@ -1,6 +1,7 @@
 import type { ApiClient } from '../apiClient.js';
 import type { App } from '../app.js';
-import type { IntegrationRule, LinkPendingItem, LinkRow, LinkState, QueueJob, SyncLogRun } from '../dto.js';
+import type { IntegrationRule, LinkDetails, LinkPendingItem, LinkRow, LinkState, QueueJob, SyncLogRun } from '../dto.js';
+import { NO_LOG_FILTERS } from '../urlState.js';
 
 /** A manual push a pair offers from one side. */
 export interface LinkPushOption {
@@ -24,6 +25,13 @@ export interface LinkPushOutcome {
 /** The queue job of a push as far as its tracking reads it. */
 export type TrackedJob = Pick<QueueJob, 'status' | 'attempts'> & { lastError?: string | null };
 
+/** A field of the last synced state of one record of a pair. */
+export type LinkSideField = 'status' | 'priority' | 'assignee' | 'updatedAt';
+
+const FRESH_STATUSES: Record<number, string> = { 2: 'Open', 3: 'Pending', 4: 'Resolved', 5: 'Closed' };
+const FRESH_PRIORITIES: Record<number, string> = { 1: 'Low', 2: 'Medium', 3: 'High', 4: 'Urgent' };
+const JIRA_STATUS_CATEGORIES: Record<string, string> = { new: 'To Do', indeterminate: 'In Progress', done: 'Done' };
+
 /** The Synced issues tab: the paginated link list (GET /api/links), link state labels, manual pushes and their job tracking. */
 export function linksPart(api: ApiClient) {
   return {
@@ -42,6 +50,13 @@ export function linksPart(api: ApiClient) {
     /** A search for the next entry into the page (openLinksForRecord): openLinksPage resets the box, then takes it. */
     linksOpenQuery: '',
     expandedLinkId: null as string | null,
+    /** A pair to expand on the next entry into the page or load (openLinksForPair); fetchLinks takes it. */
+    linksOpenPairId: '',
+    /** Details of the expanded pair (GET /api/links/:id/details); a request answers only while its sequence is current. */
+    linkDetails: null as LinkDetails | null,
+    linkDetailsLoading: false,
+    linkDetailsError: '',
+    linkDetailsSeq: 0,
     linkPushes: {} as Record<string, LinkPushOutcome & { busy: boolean }>,
     linkLastPush: null as (LinkPushOutcome & { label: string }) | null,
     linkPushSeq: 0,
@@ -65,6 +80,7 @@ export function linksPart(api: ApiClient) {
       this.linksTotal = 0;
       this.linksAttention = false;
       this.expandedLinkId = null;
+      this.resetLinkDetails();
       this.linkPushes = {};
       this.linkLastPush = null;
       this.linkFormOpen = false;
@@ -81,6 +97,8 @@ export function linksPart(api: ApiClient) {
       this.linkPushSeq++;
       this.linksLoading = false;
       this.linksIntegrationId = '';
+      this.linksOpenPairId = '';
+      this.resetLinkDetails();
     },
 
     /** Opens the Synced issues page narrowed to one rule (the linked count of a rule row). */
@@ -108,6 +126,16 @@ export function linksPart(api: ApiClient) {
       void this.fetchLinks();
     },
 
+    /**
+     * Opens the Synced issues page on one pair, expanded with its details (the command palette): narrowed to its rule
+     * and searching its Jira key, with the attention filter off. The pair expands once a load lists it (fetchLinks).
+     */
+    openLinksForPair(pair: Pick<LinkRow, 'id' | 'integrationId' | 'jiraIssueKey' | 'freshTicketId'>): void {
+      this.linksOpenPairId = pair.id;
+      this.linksAttention = false;
+      this.openLinksForRecord(pair.integrationId, pair.jiraIssueKey || '#' + pair.freshTicketId);
+    },
+
     /** Removes the rule filter (its chip) and reloads from the first page. */
     clearLinksRule(): void {
       if (!this.linksIntegrationId) return;
@@ -124,9 +152,105 @@ export function linksPart(api: ApiClient) {
       void this.fetchLinks();
     },
 
-    /** Expands one pair at a time; a second click on it collapses it. */
+    /** Expands one pair at a time and loads its details; a second click on it collapses it. */
     toggleLink(id: string): void {
-      this.expandedLinkId = this.expandedLinkId === id ? null : id;
+      if (this.expandedLinkId === id) {
+        this.expandedLinkId = null;
+        this.resetLinkDetails();
+        return;
+      }
+      this.expandedLinkId = id;
+      void this.fetchLinkDetails(id);
+    },
+
+    /** Drops the details of the expanded pair; a request still running is ignored when it answers. */
+    resetLinkDetails(): void {
+      this.linkDetailsSeq++;
+      this.linkDetails = null;
+      this.linkDetailsLoading = false;
+      this.linkDetailsError = '';
+    },
+
+    /**
+     * Loads the details of one pair for its expanded row. Collapsing it, expanding another pair or leaving the page
+     * drops a late answer; a 401 stays silent (the client is redirecting to the login page).
+     */
+    async fetchLinkDetails(id: string): Promise<void> {
+      const seq = ++this.linkDetailsSeq;
+      if (this.linkDetails?.link?.id !== id) this.linkDetails = null;
+      this.linkDetailsLoading = true;
+      this.linkDetailsError = '';
+      try {
+        const res = await api.request('/api/links/' + encodeURIComponent(id) + '/details');
+        if (seq !== this.linkDetailsSeq || res.status === 401) return;
+        if (res.status === 404) {
+          this.linkDetails = null;
+          this.linkDetailsError = 'This pair no longer exists';
+          return;
+        }
+        if (!res.ok) throw new Error('HTTP ' + res.status);
+        const data: LinkDetails = await res.json();
+        if (seq !== this.linkDetailsSeq) return;
+        this.linkDetails = data;
+      } catch (e) {
+        if (seq !== this.linkDetailsSeq) return;
+        this.linkDetailsError = 'The details of this pair could not be loaded';
+        console.error('Failed to load the details of a synced pair', e);
+      } finally {
+        if (seq === this.linkDetailsSeq) this.linkDetailsLoading = false;
+      }
+    },
+
+    /**
+     * Text of one field of the last synced state of a pair: Freshworks status and priority numbers by name, a Jira
+     * status with its category, an assignee by the name in the rule's user mappings (else the raw id). '—' when the
+     * side or the value was not recorded.
+     */
+    linkSideText(details: LinkDetails | null, side: 'jira' | 'fresh', field: LinkSideField): string {
+      const state = details?.[side];
+      const value = state?.[field];
+      if (!state || value === undefined) return '—';
+      if (field === 'assignee') {
+        if (value === null) return 'Unassigned';
+        const rule = (this.integrations || ([] as IntegrationRule[])).find((i: IntegrationRule) => i.id === details!.link.integrationId);
+        const mapped = (rule?.userSync?.userMappings || []).find(m => side === 'jira' ? m.jiraAccountId === String(value) : Number(m.freshUserId) === Number(value));
+        return (side === 'jira' ? mapped?.jiraDisplayName : mapped?.freshName) || String(value);
+      }
+      if (value === null || value === '') return '—';
+      if (field === 'updatedAt') return this.formatDate(String(value));
+      const code = /^\d+$/.test(String(value)) ? Number(value) : null;
+      if (side === 'fresh' && code !== null) {
+        return field === 'status' ? FRESH_STATUSES[code] || 'Status ' + code : FRESH_PRIORITIES[code] || 'Priority ' + code;
+      }
+      if (field === 'status' && side === 'jira' && state.statusCategory) {
+        return String(value) + ' (' + (JIRA_STATUS_CATEGORIES[state.statusCategory] || state.statusCategory) + ')';
+      }
+      return String(value);
+    },
+
+    /**
+     * The record the rule preview of a pair runs on: its Jira key only while the key is in the rule's Jira project (the
+     * server refuses a moved issue's key), else its Freshworks ticket; null when the rule is not loaded, or when the
+     * only record left is one the rule direction does not preview.
+     */
+    linkPreviewRecord(link: LinkRow): { jiraKey?: string; freshId?: number } | null {
+      if (!this.canPreviewLogRecord(link.integrationId, link.jiraIssueKey, link.freshTicketId)) return null;
+      const rule = (this.integrations || ([] as IntegrationRule[])).find((i: IntegrationRule) => i.id === link.integrationId)!;
+      const project = String(link.jiraIssueKey || '').replace(/-\d+$/, '').toUpperCase();
+      if (link.jiraIssueKey && project === String(rule.jiraProjectKey || '').toUpperCase()) return { jiraKey: link.jiraIssueKey, freshId: link.freshTicketId };
+      return rule.direction === 'JIRA_TO_FRESH' ? null : { freshId: link.freshTicketId };
+    },
+
+    /** Opens the read-only rule preview for a pair (see linkPreviewRecord). */
+    previewLink(link: LinkRow): void {
+      const record = this.linkPreviewRecord(link);
+      if (record) this.openPreviewForRecord(link.integrationId, record.jiraKey, record.freshId);
+    },
+
+    /** Opens the Audit logs filtered to a pair: its Freshworks ticket under its rule, as its details list the runs. */
+    openLinkLogs(link: LinkRow): void {
+      this.setLogFilters({ ...NO_LOG_FILTERS, search: '#' + link.freshTicketId, integrationId: link.integrationId });
+      this.tab = 'logs';
     },
 
     /** Sentence-case label of a link state; empty for an unknown state. */
@@ -290,6 +414,7 @@ export function linksPart(api: ApiClient) {
         void this.fetchInbox();
         void this.fetchHealth();
       } else if (!reloaded) void this.fetchLinks();
+      if (this.tab === 'links' && this.expandedLinkId === id) void this.fetchLinkDetails(id);
       void this.fetchStats();
     },
 
@@ -426,7 +551,16 @@ export function linksPart(api: ApiClient) {
           this.linksOffset = Math.floor((this.linksTotal - 1) / this.linksPageSize) * this.linksPageSize;
           return this.fetchLinks(true);
         }
-        if (this.expandedLinkId && !this.linksRows.some(l => l.id === this.expandedLinkId)) this.expandedLinkId = null;
+        if (this.expandedLinkId && !this.linksRows.some(l => l.id === this.expandedLinkId)) {
+          this.expandedLinkId = null;
+          this.resetLinkDetails();
+        }
+        const pairId = this.linksOpenPairId;
+        this.linksOpenPairId = '';
+        if (pairId && this.linksRows.some(l => l.id === pairId)) {
+          this.expandedLinkId = pairId;
+          void this.fetchLinkDetails(pairId);
+        }
         this.linksSearched = q;
         this.linksError = false;
         return true;

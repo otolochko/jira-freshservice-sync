@@ -1,5 +1,5 @@
 import type { AppDatabase } from '../../db/database.js';
-import type { Connection, IntegrationRule, LinkRow, SyncLink } from '../../types/index.js';
+import type { Connection, IntegrationRule, LinkRow, LinkSideState, SyncLink } from '../../types/index.js';
 import { buildFreshTicketUrl } from '../freshservice/freshClient.js';
 import { redactError } from '../http/logSafety.js';
 import { linkState, pendingWork } from './linkSnapshots.js';
@@ -55,5 +55,25 @@ export function linkRow(link: SyncLink, rule: IntegrationRule | null, jira: Conn
     missingRemote: link.metadata?.missingRemote
       ? { since: link.metadata.missingRemote.since, error: redactError(link.metadata.missingRemote.error) ?? '' }
       : null
+  };
+}
+
+/**
+ * The last synced state of one record of a pair (GET /api/links/:id/details) from its link snapshot: only the status,
+ * status category, priority, assignee and updated time, each kept only as a string (or a finite number where one is
+ * stored), so a corrupt object or array gives null. Null without a snapshot. Never the summary, description or
+ * custom fields: they hold user content (and a creation snapshot's description its marker).
+ */
+export function linkSideState(snapshot: unknown): LinkSideState | null {
+  if (!snapshot || typeof snapshot !== 'object' || Array.isArray(snapshot)) return null;
+  const stored = snapshot as Record<string, unknown>;
+  const text = (value: unknown) => typeof value === 'string' ? value : null;
+  const scalar = (value: unknown) => typeof value === 'number' && Number.isFinite(value) ? value : text(value);
+  return {
+    status: scalar(stored.status),
+    statusCategory: text(stored.statusCategory),
+    priority: scalar(stored.priority),
+    assignee: scalar(stored.assignee),
+    updatedAt: text(stored.updatedAt)
   };
 }

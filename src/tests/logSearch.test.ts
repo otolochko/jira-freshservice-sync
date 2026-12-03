@@ -336,5 +336,7 @@ test('GET /api/queue jobs carry record URLs', async t => {
   assert.equal(by.j1.jiraUrl, 'https://test.atlassian.net/browse/SD-5');
   assert.match(by.j1.freshUrl, /42/);
   assert.deepEqual([by.j2.jiraUrl, by.j2.freshUrl], [null, null]);
-  assert.ok(!('integrationId' in by.j1) && !('jiraKey' in by.j1));
+  // The rule id is returned (the Queue page's error hints open it); the payload and its record ids are not.
+  assert.equal(by.j1.integrationId, 'r1');
+  assert.ok(!('integrationId' in by.j2) && !('jiraKey' in by.j1) && !('payload' in by.j1));
 });

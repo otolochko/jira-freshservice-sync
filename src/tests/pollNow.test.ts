@@ -433,8 +433,9 @@ test('GET /api/links?integrationId narrows the list, the search and the attentio
     };
     assert.deepEqual(await list('integrationId=r1'), [2, ['b', 'a']]);
     assert.deepEqual(await list('integrationId=r2&limit=1&offset=1'), [2, ['c']]);
-    assert.deepEqual(await list('q=10'), [3, ['b', 'c', 'a']], 'without the rule: key or ticket matches of every rule');
-    assert.deepEqual(await list('q=10&integrationId=r1'), [2, ['b', 'a']], 'the rule narrows both search terms');
+    // Ticket 10 itself comes first (an exact match), then the partial matches newest first.
+    assert.deepEqual(await list('q=10'), [3, ['a', 'b', 'c']], 'without the rule: key or ticket matches of every rule');
+    assert.deepEqual(await list('q=10&integrationId=r1'), [2, ['a', 'b']], 'the rule narrows both search terms');
     assert.deepEqual(await list('q=10&integrationId=r2'), [1, ['c']]);
     assert.deepEqual(await list('q=sd&integrationId=r2'), [1, ['d']]);
     assert.deepEqual(await list('attention=1'), [2, ['b', 'c']]);

@@ -21,7 +21,7 @@ Self-hosted, enterprise-grade bidirectional synchronization engine between **Atl
 │   ├── db/maintenance.ts                  # Global maintenance pause (setting maintenance_paused)
 │   ├── db/settingsCrypto.ts               # AES-256-GCM encryption at rest for stored credentials
 │   ├── routes/
-│   │   ├── api.ts                         # Management REST API (80 routes under /api)
+│   │   ├── api.ts                         # Management REST API (81 routes under /api)
 │   │   └── dashboard.ts                   # Session-gated HTML dashboard & /login routes + static assets
 │   ├── fixtures/
 │   │   └── external_config_demo.json      # Sample external configuration used by the verification test suites
@@ -49,7 +49,7 @@ Self-hosted, enterprise-grade bidirectional synchronization engine between **Atl
 │       │   ├── statusPriorityMapping.ts   # Status and priority resolution in both directions
 │       │   ├── userMapping.ts             # Jira user ⟷ Freshworks agent resolution
 │       │   ├── linkSnapshots.ts           # Checksums, mapping signatures, field snapshots, pending work and state of links
-│       │   ├── linkRow.ts                 # Whitelisted link row of GET /api/links and the Inbox; record URLs from readable connections
+│       │   ├── linkRow.ts                 # Whitelisted link row of GET /api/links and the Inbox, side states of GET /api/links/:id/details; record URLs from readable connections
 │       │   ├── commentSync.ts             # Comment and note delivery in both directions
 │       │   ├── attachmentSync.ts          # Attachment transfer and the inline-image registry
 │       │   ├── subtaskSync.ts             # Jira sub-task ⟷ Freshworks child-task mirroring
@@ -97,11 +97,14 @@ Self-hosted, enterprise-grade bidirectional synchronization engine between **Atl
 │   ├── apiClient.ts                       # Per-dashboard API client (same-origin /api/, one redirect after a 401)
 │   ├── lineChart.ts                       # SVG charts of the Activity section (x-data="lineChart(chart)")
 │   ├── dto.ts                             # API response shapes the dashboard reads (shared ones re-exported from src/types)
+│   ├── errorHints.ts                      # Error hint matcher: stored classifier text → fixed hint and the rule stage or connection to open
 │   └── parts/                             # Typed parts of the dashboard object, one per area, composed by app.ts
-│       ├── shell.ts                       # Navigation, theme, session, logout and init() (the only one)
+│       ├── shell.ts                       # Navigation, theme, session, logout, the 4-second poll with the Auto-refresh switch, and init() (the only one)
 │       ├── confirm.ts                     # The one confirmation dialog: askConfirm()/answerConfirm(), never confirm()
 │       ├── inbox.ts                       # Inbox tab: badge count, page loads, rule/connection jumps, resolve and reject of uncertain creations
-│       ├── links.ts, manualLink.ts        # Synced issues tab: link list, pushes, link, unlink and retire of a pair
+│       ├── links.ts, manualLink.ts        # Synced issues tab: link list, pair details (GET /api/links/:id/details), pushes, link, unlink and retire of a pair
+│       ├── palette.ts                     # Command palette (Ctrl/⌘+K): tabs, rules, connections and pairs; navigates, prefills Manual sync, sends no write
+│       ├── errorHints.ts                  # errorHintFor()/openErrorHint(): hint rows under stored errors and their jump to the rule editor or connection
 │       ├── integrations.ts, rulePreview.ts, importExport.ts, migration.ts, connections.ts, alerts.ts, settings.ts, ...
 │       └── wizard/                        # Rule editor: state, options, filters, mappings, editor (incl. Duplicate), metadata, catalogues, save (incl. the unsaved-changes guard)
 ├── scripts/

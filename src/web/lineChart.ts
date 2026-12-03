@@ -10,7 +10,7 @@ export interface ChartConfig {
   id: string;
   title: string;
   type?: 'line' | 'bar' | 'stacked';
-  /** Points are UTC days (YYYY-MM-DD, the default) or hours (ISO start of the hour, shown in local time). */
+  /** Points are UTC days (YYYY-MM-DD, the default) or hours (ISO start of the hour, shown in the time zone `zone`). */
   unit?: 'day' | 'hour';
   series: ChartSeries[];
   [key: string]: unknown;
@@ -70,6 +70,8 @@ function chartMembers(config: ChartConfig) {
     config,
     kind: config.type || 'line',
     days: [] as ChartDay[],
+    /** The dashboard's Local/UTC choice for hourly points (`setZone`); daily points are always UTC days. */
+    zone: 'local' as 'local' | 'utc',
     width: 520,
     height: HEIGHT,
     active: null as number | null,
@@ -98,6 +100,14 @@ function chartMembers(config: ChartConfig) {
     },
 
     destroy(): void { if (this.observer) this.observer.disconnect(); },
+
+    /** Called from the chart's x-effect with the dashboard's `timeZone`; a change redraws the axis labels. */
+    setZone(zone: string): void {
+      const next = zone === 'utc' ? 'utc' : 'local';
+      if (next === this.zone) return;
+      this.zone = next;
+      void this.$nextTick(() => this.draw());
+    },
 
     get hasData(): boolean {
       return this.days.some(day => this.config.series.some(s => Number(day[s.key]) > 0));
@@ -138,13 +148,13 @@ function chartMembers(config: ChartConfig) {
     },
     y(value: number): number { return MARGIN.top + this.plotHeight * (1 - value / this.scale.top); },
     shortDate(date: string): string {
-      if (this.config.unit === 'hour') return new Date(date).toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit', hourCycle: 'h23' });
+      if (this.config.unit === 'hour') return new Date(date).toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit', hourCycle: 'h23', timeZone: this.zone === 'utc' ? 'UTC' : undefined });
       return date.slice(5, 7) + '/' + date.slice(8, 10);
     },
     longDate(i: number): string {
       const day = this.days[i];
       if (!day) return '';
-      if (this.config.unit === 'hour') return new Date(day.date).toLocaleString('en-US', { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' });
+      if (this.config.unit === 'hour') return new Date(day.date).toLocaleString('en-US', { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit', hourCycle: 'h23', timeZone: this.zone === 'utc' ? 'UTC' : undefined });
       const [yy, mm, dd] = day.date.split('-').map(Number);
       return new Date(Date.UTC(yy, mm - 1, dd)).toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric', timeZone: 'UTC' });
     },

@@ -320,6 +320,50 @@ export interface LinkRow {
   missingRemote: { since: string; error: string } | null;
 }
 
+/**
+ * What the hub recorded about one record of a pair at its last sync (a whitelist of the link's field snapshot), not
+ * live provider data. A value of another type in the snapshot is null.
+ */
+export interface LinkSideState {
+  /** Jira status name; Freshworks status number (2 Open, 3 Pending, 4 Resolved, 5 Closed, or a custom value). */
+  status: string | number | null;
+  /** Jira only: `new`, `indeterminate` or `done` when last read; null otherwise. */
+  statusCategory: string | null;
+  /** Jira priority name (sometimes an id, `''` when cleared); Freshworks priority number (1 Low to 4 Urgent). */
+  priority: string | number | null;
+  /** Jira account ID or Freshworks responder ID; null when unassigned or not recorded. */
+  assignee: string | number | null;
+  /** The record's own updated time when it was last read. */
+  updatedAt: string | null;
+}
+
+/** A log run of a pair without its entries or payloads; markers in `message` and `error` are masked. */
+export interface LinkRunSummary {
+  runId: string;
+  status: SyncLogStatus;
+  attempts: number;
+  startedAt: string;
+  endedAt: string;
+  triggerSource: SyncLog['triggerSource'];
+  action: SyncLog['action'];
+  direction?: SyncLog['direction'];
+  jiraKey?: string;
+  freshId?: number;
+  message: string;
+  error?: string;
+}
+
+/** Response of GET /api/links/:id/details (the expanded row of the Synced issues page). */
+export interface LinkDetails {
+  link: LinkRow;
+  jira: LinkSideState | null;
+  fresh: LinkSideState | null;
+  /** The newest runs of the pair's Freshworks ticket under its rule, newest first (at most 5). */
+  runs: LinkRunSummary[];
+  /** More runs exist (open the Audit logs for them). */
+  moreRuns: boolean;
+}
+
 // Provider payloads are open-ended. Only the fields the engine reads are typed;
 // everything else stays reachable through the index signature as `unknown`.
 

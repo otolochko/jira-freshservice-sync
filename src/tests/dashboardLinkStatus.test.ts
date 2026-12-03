@@ -708,8 +708,8 @@ test('tab watcher enters and leaves the Synced issues page', async () => {
   watch('logs', 'links');
   assert.deepEqual(d.calls, ['fetchLogs', 'leaveLinksPage']);
   d.calls.length = 0;
-  watch('settings', 'logs');
-  assert.deepEqual(d.calls, []);
+  watch('connections', 'logs');
+  assert.deepEqual(d.calls, ['fetchConnections'], 'leaving loads nothing');
 });
 
 test('tab watcher reloads the rules and their summary when the Integrations tab is entered', async () => {
@@ -719,8 +719,15 @@ test('tab watcher reloads the rules and their summary when the Integrations tab 
   watch('integrations', 'dashboard');
   assert.deepEqual(d.calls, ['fetchIntegrations']);
   d.calls.length = 0;
-  watch('dashboard', 'integrations');
-  assert.deepEqual(d.calls, [], 'leaving loads nothing');
+  watch('connections', 'integrations');
+  assert.deepEqual(d.calls, ['fetchConnections'], 'leaving loads nothing');
+  // Entering the Dashboard or Settings loads it once, so it is current even with Auto-refresh off.
+  d.calls.length = 0;
+  watch('dashboard', 'connections');
+  assert.deepEqual(d.calls, ['fetchDailyStats', 'fetchRecentRuns']);
+  d.calls.length = 0;
+  watch('settings', 'dashboard');
+  assert.deepEqual(d.calls, ['fetchPollingStatus']);
 });
 
 test('Total synced issues card and both navigations open the links tab', () => {

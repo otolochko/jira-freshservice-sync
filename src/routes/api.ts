@@ -37,20 +37,20 @@ import { RULE_TEMPLATES } from '../services/setup/ruleTemplates.js';
 import { suggestFieldMappings, suggestPriorityMappings, suggestStatusMappings } from '../services/setup/autoMapping.js';
 import { classifySyncError } from '../services/queue/errorClassifier.js';
 import { linkState } from '../services/sync/linkSnapshots.js';
-import { connectionReader, linkRow } from '../services/sync/linkRow.js';
+import { connectionReader, linkRow, linkSideState } from '../services/sync/linkRow.js';
 import { recordRefResolver } from '../services/sync/logRunUrls.js';
 import { exportLogs } from '../services/http/logExport.js';
 import { previewRule } from '../services/sync/rulePreview.js';
 import { buildHealthReport } from '../services/health/healthReport.js';
 import { inboxDetails, inboxSummary, type InboxErrorHandler } from '../services/health/inbox.js';
-import { redactError, serializeErrorSafely } from '../services/http/logSafety.js';
+import { redactError, redactMarkers, serializeErrorSafely } from '../services/http/logSafety.js';
 import { METRICS_CONTENT_TYPE, renderMetrics } from '../services/health/metrics.js';
 import type { RateLimitPause } from '../services/queue/rateLimitPause.js';
 import type { QueueWorker } from '../services/queue/queueWorker.js';
 import type { PollingService } from '../services/polling/pollingService.js';
 import type { IntegrationClients } from '../services/sync/handlerContext.js';
 import { isWithinSchedule } from '../services/sync/scheduleHelper.js';
-import { IntegrationRule, Connection, JiraConfig, FreshConfig, NotificationConfig, AlertNotification } from '../types/index.js';
+import { IntegrationRule, Connection, JiraConfig, FreshConfig, NotificationConfig, AlertNotification, type LinkDetails } from '../types/index.js';
 
 /** Failed-authentication limiter: at most this many failures per client IP per window. */
 const AUTH_FAILURE_LIMIT = 20;
@@ -1497,7 +1497,8 @@ export async function apiRoutes(
     return {
       jobs: jobs.map(({ integrationId, jiraKey, freshTicketId, ...job }) => {
         const { jiraUrl, freshUrl } = resolver.refs(integrationId, jiraKey, freshTicketId);
-        return { ...job, lastError: redactError(job.lastError), jiraUrl, freshUrl };
+        // The rule lets the Queue page offer the error hint's fix; the payload itself is never returned.
+        return { ...job, integrationId, lastError: redactError(job.lastError), jiraUrl, freshUrl };
       }),
       total
     };
@@ -1576,6 +1577,36 @@ export async function apiRoutes(
       }),
       total
     };
+  });
+
+  // One pair for the expanded row of the Synced issues page: read-only, no provider call, a whitelist (Project Pitfalls §13).
+  fastify.get('/links/:id/details', async (req: FastifyRequest, reply: FastifyReply) => {
+    const params = z.object({ id: z.string().trim().min(1).max(200) }).safeParse(req.params);
+    const query = z.object({}).strict().safeParse(req.query);
+    if (!params.success || !query.success) return reply.code(400).send({ error: 'Invalid link details query' });
+    const link = db.getSyncLinkByLinkId(params.data.id);
+    if (!link) return reply.code(404).send({ error: 'Sync link not found' });
+    let rule: IntegrationRule | null;
+    // A rule whose configuration cannot be parsed gives no name and no URLs (Project Pitfalls §25).
+    try { rule = db.getIntegration(link.integrationId); } catch { rule = null; }
+    const connectionOf = connectionReader(db);
+    // The pair's history: the runs of its Freshworks ticket under its rule (an indexed walk, §27). The ticket id stays
+    // when the Jira issue moves, and sub-task runs carry their parent's ticket.
+    const { runs, nextCursor } = db.searchLogRuns({ limit: 5, filters: { q: `#${link.freshTicketId}`, integrationId: link.integrationId } });
+    const details: LinkDetails = {
+      link: linkRow(link, rule, connectionOf(rule?.jiraConnectionId), connectionOf(rule?.freshConnectionId),
+        db.listSideEffectIntents(link.integrationId).filter(effect => effect.linkId === link.id)),
+      jira: linkSideState(link.metadata?.jiraSnapshot),
+      fresh: linkSideState(link.metadata?.freshSnapshot),
+      runs: runs.map(run => ({
+        runId: run.runId, status: run.status, attempts: run.attempts, startedAt: run.startedAt, endedAt: run.endedAt,
+        triggerSource: run.triggerSource, action: run.action, direction: run.direction, jiraKey: run.jiraKey, freshId: run.freshId,
+        message: redactMarkers(run.message ?? ''),
+        error: run.error ? redactMarkers(redactError(run.error) ?? '') : undefined
+      })),
+      moreRuns: nextCursor !== null
+    };
+    return details;
   });
 
   fastify.get('/integrations/:id/links', async (req: FastifyRequest<{ Params: { id: string }; Querystring: { jiraKey?: string; freshTicketId?: string } }>, reply: FastifyReply) => {

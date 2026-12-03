@@ -258,6 +258,8 @@ export async function handleJiraEvent(ctx: SyncHandlerContext, event: JiraSyncEv
             id: crypto.randomUUID(),
             integrationId: integration.id,
             jiraKey,
+            // A linked pair's skip carries its ticket, so the pair's history (link details, Audit logs) lists it.
+            freshId: link?.freshTicketId,
             triggerSource: event.triggerSource || 'POLLING',
             action: 'UPDATE_TICKET',
             status: 'SKIPPED',
@@ -282,6 +284,7 @@ export async function handleJiraEvent(ctx: SyncHandlerContext, event: JiraSyncEv
           id: crypto.randomUUID(),
           integrationId: integration.id,
           jiraKey,
+          freshId: link?.freshTicketId,
           triggerSource: event.triggerSource || 'POLLING',
           action: 'UPDATE_TICKET',
           status: 'SKIPPED',

@@ -44,7 +44,7 @@ Jira sites and Freshworks accounts are named **connections** stored in the `conn
 | [`api.ts`](../src/routes/api.ts) | Connections, settings, backups, observability, integration rules, metadata, polling status, migration, logs, manual operations |
 | [`healthReport.ts`](../src/services/health/healthReport.ts), [`metrics.ts`](../src/services/health/metrics.ts) | Detailed operational health evaluation (`GET /api/health/details`) and Prometheus text metrics (`GET /api/metrics`) |
 | [`inbox.ts`](../src/services/health/inbox.ts) | Read-only Inbox: failed and blocked work grouped by kind, each failed job counted once (`GET /api/inbox`; the counts also ride in `GET /api/health/details`) |
-| [`linkRow.ts`](../src/services/sync/linkRow.ts) | The whitelisted link row shared by `GET /api/links` and the Inbox, and record URLs from connections that may be unreadable |
+| [`linkRow.ts`](../src/services/sync/linkRow.ts) | The whitelisted link row shared by `GET /api/links`, `GET /api/links/:id/details` and the Inbox, the details route's side states (`linkSideState`), and record URLs from connections that may be unreadable |
 | [`jiraClient.ts`](../src/services/jira/jiraClient.ts) | Jira REST v3, Cloud/legacy search pagination, editable fields, transitions, comments and attachments |
 | [`freshClient.ts`](../src/services/freshservice/freshClient.ts) | Platform-specific Freshworks endpoints, incremental discovery, tickets, notes, attachments and tasks |
 | [`migrationEngine.ts`](../src/services/migration/migrationEngine.ts) | Explicit historical backfill with progress, cancellation and diagnostics |
