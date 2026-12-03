@@ -83,6 +83,38 @@ const freshResolveFieldSchema = z.object({
   field: text.refine(value => !RESERVED_RESOLVE_FIELDS.includes(value.toLowerCase()), 'status, subject, title and description are managed by the sync engine'),
   value: z.string().refine(value => value.trim().length > 0, 'Value must not be blank')
 });
+const statusName = text.pipe(z.string().max(255));
+const RESERVED_TRANSITION_FIELDS = ['status', 'summary', 'description', 'issuetype', 'project', 'comment'];
+const jiraTransitionFieldSchema = z.object({
+  jiraStatus: statusName,
+  field: text.pipe(z.string().max(255).regex(/^[A-Za-z0-9_.-]+$/, 'Use a Jira field id such as resolution or customfield_10010'))
+    .refine(value => !RESERVED_TRANSITION_FIELDS.includes(value.toLowerCase()), 'status, summary, description, issuetype, project and comment are managed by the sync engine'),
+  value: z.string().max(2000).refine(value => value.trim().length > 0, 'Value must not be blank')
+});
+const jiraTransitionFieldsSchema = z.array(jiraTransitionFieldSchema).max(20).superRefine((rows, ctx) => {
+  const seen = new Set<string>();
+  rows.forEach((row, index) => {
+    const key = row.jiraStatus.toLowerCase() + '\u0000' + row.field.toLowerCase();
+    if (seen.has(key)) ctx.addIssue({ code: 'custom', path: [index, 'field'], message: 'Each field may be set once per Jira status' });
+    seen.add(key);
+  });
+});
+const jiraTransitionPathSchema = z.object({ jiraStatus: statusName, via: z.array(statusName).min(1).max(2) })
+  .superRefine((row, ctx) => {
+    const names = [row.jiraStatus, ...row.via].map(name => name.toLowerCase());
+    if (new Set(names).size !== names.length) ctx.addIssue({ code: 'custom', path: ['via'], message: 'Intermediate statuses must differ from each other and from the target status' });
+  });
+const jiraTransitionPathsSchema = z.array(jiraTransitionPathSchema).max(20).superRefine((rows, ctx) => {
+  const seen = new Set<string>();
+  rows.forEach((row, index) => {
+    const key = row.jiraStatus.toLowerCase();
+    if (seen.has(key)) ctx.addIssue({ code: 'custom', path: [index, 'jiraStatus'], message: 'Each Jira status may have one path' });
+    seen.add(key);
+  });
+});
+// Codes 2-5 are the Freshworks defaults (4 and 5 always count as closed); custom statuses start at 6.
+const freshClosedStatusesSchema = z.array(z.union([z.number(), z.string().regex(/^\d+$/)]).transform(Number).pipe(z.number().int().min(6).max(2147483647)))
+  .max(50).transform(codes => [...new Set(codes)].sort((a, b) => a - b));
 // null (or an empty string) explicitly unassigns a connection; absent keeps the stored one.
 const connectionRef = z.preprocess(value => value === '' ? null : value, z.string().trim().min(1).nullable().optional());
 // Sweeps run on polling cycles, so an interval below the polling interval means every cycle. Up to seven days.
@@ -106,6 +138,8 @@ const integrationSchema = z.object({
   syncInternalNotes: z.boolean().optional(), syncInlineImages: z.boolean().optional(), pairingCommentEnabled: z.boolean().optional(), technicalSignaturesEnabled: z.boolean().optional(), jiraUnflaggedCommentVisibility: z.enum(['INTERNAL', 'PUBLIC']).optional(),
   jiraCustomFieldForTicketId: optionalText, freshCustomFieldForIssueKey: optionalText,
   freshResolveFields: z.array(freshResolveFieldSchema).max(20).optional(), freshBypassMandatoryOnResolve: z.boolean().optional(),
+  jiraTransitionFields: jiraTransitionFieldsSchema.optional(), jiraTransitionPaths: jiraTransitionPathsSchema.optional(),
+  freshClosedStatuses: freshClosedStatusesSchema.optional(),
   statusMappings: z.array(z.object({ jiraStatus: text, freshStatus: numericCode, direction: directionSchema.optional(), isCreationDefault: z.boolean().optional() })).optional(),
   priorityMappings: z.array(z.object({ jiraPriority: text, freshPriority: numericCode, direction: directionSchema.optional() })).optional(),
   userSync: z.object({ autoMapByEmail: z.boolean(), userMappings: z.array(z.object({ jiraAccountId: text, jiraEmail: optionalText, jiraDisplayName: optionalText, freshUserId: positiveId, freshEmail: optionalText, freshName: optionalText })), fallbackJiraAccountId: optionalText, fallbackFreshUserId: positiveId.optional() }).optional(),
@@ -265,6 +299,9 @@ function buildIntegrationRule(body: Partial<IntegrationRule> & Pick<IntegrationR
     jiraUnflaggedCommentVisibility: body.jiraUnflaggedCommentVisibility ?? existing?.jiraUnflaggedCommentVisibility ?? 'INTERNAL',
     freshResolveFields: body.freshResolveFields ?? existing?.freshResolveFields ?? [],
     freshBypassMandatoryOnResolve: body.freshBypassMandatoryOnResolve ?? existing?.freshBypassMandatoryOnResolve ?? false,
+    jiraTransitionFields: body.jiraTransitionFields ?? existing?.jiraTransitionFields ?? [],
+    jiraTransitionPaths: body.jiraTransitionPaths ?? existing?.jiraTransitionPaths ?? [],
+    freshClosedStatuses: body.freshClosedStatuses ?? existing?.freshClosedStatuses ?? [],
     triggerFilters: body.triggerFilters ?? existing?.triggerFilters,
     jiraCustomFieldForTicketId: body.jiraCustomFieldForTicketId,
     freshCustomFieldForIssueKey: body.freshCustomFieldForIssueKey,

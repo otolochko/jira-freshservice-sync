@@ -496,6 +496,9 @@ export class AppDatabase {
         jira_unflagged_comment_visibility TEXT NOT NULL DEFAULT 'INTERNAL',
         fresh_resolve_fields TEXT DEFAULT '[]',
         fresh_bypass_mandatory_on_resolve INTEGER NOT NULL DEFAULT 0,
+        jira_transition_fields TEXT DEFAULT '[]',
+        jira_transition_paths TEXT DEFAULT '[]',
+        fresh_closed_statuses TEXT DEFAULT '[]',
         trigger_filters TEXT DEFAULT '{"jiraFilters":[],"freshFilters":[]}',
         jira_custom_field_for_ticket_id TEXT,
         fresh_custom_field_for_issue_key TEXT,
@@ -656,6 +659,9 @@ export class AppDatabase {
     ensureColumn('integrations', 'jira_unflagged_comment_visibility', "TEXT NOT NULL DEFAULT 'INTERNAL'");
     ensureColumn('integrations', 'fresh_resolve_fields', "TEXT DEFAULT '[]'");
     ensureColumn('integrations', 'fresh_bypass_mandatory_on_resolve', 'INTEGER NOT NULL DEFAULT 0');
+    ensureColumn('integrations', 'jira_transition_fields', "TEXT DEFAULT '[]'");
+    ensureColumn('integrations', 'jira_transition_paths', "TEXT DEFAULT '[]'");
+    ensureColumn('integrations', 'fresh_closed_statuses', "TEXT DEFAULT '[]'");
     ensureColumn('integrations', 'trigger_filters', "TEXT DEFAULT '{\"jiraFilters\":[],\"freshFilters\":[]}'");
     ensureColumn('integrations', 'jira_custom_field_for_ticket_id', 'TEXT');
     ensureColumn('integrations', 'fresh_custom_field_for_issue_key', 'TEXT');
@@ -1149,6 +1155,9 @@ export class AppDatabase {
       jiraUnflaggedCommentVisibility: r.jira_unflagged_comment_visibility === 'PUBLIC' ? 'PUBLIC' : 'INTERNAL',
       freshResolveFields: r.fresh_resolve_fields ? JSON.parse(r.fresh_resolve_fields) : [],
       freshBypassMandatoryOnResolve: Boolean(r.fresh_bypass_mandatory_on_resolve),
+      jiraTransitionFields: r.jira_transition_fields ? JSON.parse(r.jira_transition_fields) : [],
+      jiraTransitionPaths: r.jira_transition_paths ? JSON.parse(r.jira_transition_paths) : [],
+      freshClosedStatuses: r.fresh_closed_statuses ? JSON.parse(r.fresh_closed_statuses) : [],
       jiraCustomFieldForTicketId: r.jira_custom_field_for_ticket_id || undefined,
       freshCustomFieldForIssueKey: r.fresh_custom_field_for_issue_key || undefined,
       statusMappings: r.status_mappings ? JSON.parse(r.status_mappings) : [],
@@ -1246,8 +1255,9 @@ export class AppDatabase {
         status_mappings, priority_mappings, user_sync, issue_linking, subtask_sync,
         field_mappings, filter_jira_jql,
         working_on_weekends, working_hours_from, working_hours_to, resync_checks, polling_interval_seconds, linked_sweep,
-        fresh_resolve_fields, fresh_bypass_mandatory_on_resolve, jira_connection_id, fresh_connection_id, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+        fresh_resolve_fields, fresh_bypass_mandatory_on_resolve, jira_transition_fields, jira_transition_paths, fresh_closed_statuses,
+        jira_connection_id, fresh_connection_id, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
       ON CONFLICT(id) DO UPDATE SET
         name = excluded.name,
         enabled = excluded.enabled,
@@ -1284,6 +1294,9 @@ export class AppDatabase {
         linked_sweep = excluded.linked_sweep,
         fresh_resolve_fields = excluded.fresh_resolve_fields,
         fresh_bypass_mandatory_on_resolve = excluded.fresh_bypass_mandatory_on_resolve,
+        jira_transition_fields = excluded.jira_transition_fields,
+        jira_transition_paths = excluded.jira_transition_paths,
+        fresh_closed_statuses = excluded.fresh_closed_statuses,
         jira_connection_id = excluded.jira_connection_id,
         fresh_connection_id = excluded.fresh_connection_id,
         updated_at = CURRENT_TIMESTAMP
@@ -1324,6 +1337,9 @@ export class AppDatabase {
       JSON.stringify({ ...DEFAULT_LINKED_SWEEP, ...rule.linkedSweep }),
       JSON.stringify(rule.freshResolveFields || []),
       rule.freshBypassMandatoryOnResolve ? 1 : 0,
+      JSON.stringify(rule.jiraTransitionFields || []),
+      JSON.stringify(rule.jiraTransitionPaths || []),
+      JSON.stringify(rule.freshClosedStatuses || []),
       rule.jiraConnectionId || null,
       rule.freshConnectionId || null
     );
