@@ -2400,17 +2400,19 @@ Lists the audit log grouped by run, most recent activity first. A run is the pro
 | Parameter | Type | Required | Default | Description |
 |---|---|---|---|---|
 | `limit` | integer | No | `50` | Maximum number of runs to return (`1`–`200`) |
-| `offset` | integer | No | `0` | Number of matching runs to skip (`>= 0`). Cannot be combined with `cursor` |
-| `cursor` | integer | No | none | The `nextCursor` of the previous page: continue below it (`>= 1`). Cannot be combined with `offset` |
+| `offset` | integer | No | `0` | Number of matching runs to skip (`>= 0`) |
+| `cursor` | integer | No | none | Continue below the previous page's `nextCursor` (`>= 1`) |
 | `status` | string | No | none | Filter by run status (`"SUCCESS"`, `"FAILED"`, `"SKIPPED"`); other values return `400` |
 | `q` | string | No | none | Search text (trimmed, 1-200 characters). A Jira key (`ITSM-104`, case-insensitive) matches that key exactly; `2048` or `#2048` matches that Freshworks ticket ID exactly; anything else is a case-insensitive substring search over the Jira key, the Freshworks ID, the message and the error (`%`, `_` and `\` are literal) |
 | `integrationId` | string | No | none | Only entries of this rule |
 | `triggerSource` | string | No | none | `POLLING`, `MANUAL`, `MIGRATION` or `RESYNC_CHECKS` |
 | `direction` | string | No | none | `JIRA_TO_FRESH` or `FRESH_TO_JIRA` |
-| `from`, `to` | string | No | none | `YYYY-MM-DD` or an ISO 8601 datetime, read as UTC when it has no offset. `from` is inclusive; `to` is exclusive, except that a date-only `to` includes that whole day. An invalid date or `from >= to` returns `400` |
-| `runId` | string | No | none | Return only the run with this ID (1-100 characters): `{ "runs": [run], "nextCursor": null }`, or `{ "runs": [], "nextCursor": null }` when no entry carries it. All other parameters are ignored. The dashboard uses it to read the outcome of a manual push, since a manual sync job uses its job ID as the run ID |
+| `from`, `to` | string | No | none | `YYYY-MM-DD` or an ISO 8601 datetime, read as UTC when it has no offset. `from` is inclusive. `to` is exclusive, except that a date-only `to` includes that whole day |
+| `runId` | string | No | none | Return only the run with this ID (1-100 characters), as `{ "runs": [run], "nextCursor": null }` or `{ "runs": [], "nextCursor": null }` when no entry carries it. The dashboard uses it to read the outcome of a manual push, since a manual sync job uses its job ID as the run ID |
 
-The query is strict: an unknown parameter, an invalid value or `offset` with `cursor` returns `400 { "error": "Invalid log query" }`. An empty value (`integrationId=`) counts as absent, except for `runId`.
+The strict query schema applies before any lookup, including one by `runId`. Unknown parameters and values outside the schema (for example, `runId=job-1&limit=0`) return `400 { "error": "Invalid log query" }`. A blank value (`integrationId=`) counts as absent, except for `runId`.
+
+A valid `runId` looks up that run directly, skipping filter and pagination processing. Without `runId`, the server validates and normalises the date filters before applying the filters and pagination. The list search returns the same `400` for an invalid date, `from >= to` after normalisation, or a request that supplies both `offset` and `cursor`.
 
 A run matches when its status equals `status` and at least one of its entries matches **all** entry filters (`q`, `integrationId`, `triggerSource`, `direction`, `from`/`to`). A returned run always carries all its entries. Runs are ordered by their newest matching entry, and each run appears once across pages.
 
@@ -2436,7 +2438,7 @@ A run matches when its status equals `status` and at least one of its entries ma
       "message": "Updated Freshworks ticket #2048 from Jira ITSM-104 (fields: status)",
       "integrationName": "ITSM to Freshservice",
       "jiraUrl": "https://example.atlassian.net/browse/ITSM-104",
-      "freshUrl": "https://example.freshservice.com/a/tickets/2048",
+      "freshUrl": "https://example.freshservice.com/helpdesk/tickets/2048",
       "entries": [
         { "id": "…", "attempt": 1, "action": "UPDATE_TICKET", "status": "FAILED", "message": "Error syncing Jira ITSM-104 to Freshworks", "error": "HTTP 502 Upstream Service Outage / Gateway Timeout: Bad Gateway", "createdAt": "2026-11-05T14:48:05" },
         { "id": "…", "attempt": 2, "action": "UPDATE_TICKET", "status": "SUCCESS", "message": "Updated Freshworks ticket #2048 from Jira ITSM-104 (fields: status)", "createdAt": "2026-11-05T14:50:12" }
@@ -2447,7 +2449,9 @@ A run matches when its status equals `status` and at least one of its entries ma
 }
 ```
 
-- `integrationName`, `jiraUrl` and `freshUrl` are added per request from the rule and its connections; each is `null` when the rule was deleted, its stored configuration cannot be parsed, the connection is missing or its credentials cannot be read, or the record id is unknown.
+- `integrationName` is the name of the run's rule, regardless of record identifiers or connection availability. It is `null` if the run has no rule ID, the rule no longer exists, or its stored configuration cannot be parsed.
+- `jiraUrl` is computed from the run's Jira key and the rule's Jira connection. It is `null` if the key is missing or the Jira connection is unassigned, missing, unreadable, or of the wrong type.
+- `freshUrl` is computed independently from the run's Freshworks ticket ID and the rule's Freshworks connection. It is `null` if the ticket ID is missing or zero, or if the Freshworks connection is unassigned, missing, unreadable, or of the wrong type.
 - `status` is the status of the latest attempt: `FAILED` if any of its entries failed, otherwise `SUCCESS` if any succeeded, otherwise `SKIPPED`. A run that failed and then succeeded on a retry is `SUCCESS`.
 - `message` and `error` come from the entry that best describes the outcome: the last failed entry of a failed run, otherwise the entry about the record itself.
 - `jiraKey`, `freshId` and `action` describe the record; sub-task entries keep their own key inside `entries`.
@@ -2457,7 +2461,7 @@ A run matches when its status equals `status` and at least one of its entries ma
 
 ### GET /api/logs/export
 
-Downloads the filtered audit log as a file, streamed page by page (200 runs at a time) so a large log is never held in memory. Requires the management token like every other route.
+Downloads the filtered audit log as a file, streamed page by page (200 runs at a time) so a large log is never held in memory. The route accepts a dashboard session cookie or a Bearer token under the standard Management API rules. See [Authentication](#authentication).
 
 - **Method**: `GET`
 - **Path**: `/api/logs/export?format=csv|json`
@@ -2796,11 +2800,13 @@ Removes one ignored record by its `id`, so the rule may create a counterpart for
 | `DELETE` | `/api/integrations/:id/ignored-records/:recordId` | Allow re-creation of one ignored record again | None | `{ success: true }` |
 | `GET` | `/api/integrations/:id/creation-intents` | List unresolved creation intents | None | `{ intents: [...] }` |
 | `POST` | `/api/integrations/:id/creation-intents/resolve` | Verify and attach a target for an uncertain create | `{ direction, sourceId, freshTicketId \| jiraKey }` | `{ success: true, queued }` |
-| `POST` | `/api/integrations/:id/creation-intents/reject` | Reject an uncertain create after a marker search, so the next sync creates the record again | `{ direction, sourceId, marker, createdAt, noRecordContainsMarker: true, markerSearchedManually? }` | `{ success: true, queued, markerSearch, failedJobsRemoved }` |
+| `POST` | `/api/integrations/:id/creation-intents/reject` | Reject an uncertain create after a marker search. Queue a retry if the rule is enabled and permits the direction | `{ direction, sourceId, marker, createdAt, noRecordContainsMarker: true, markerSearchedManually? }` | `{ success: true, queued, markerSearch, failedJobsRemoved }` |
 
 ## Resolving uncertain remote creations
 
-The following management endpoints require the same bearer token as the other protected API routes. They settle a remote creation whose response was lost: resolving attaches the record that the request created, rejecting records the operator's decision that it created nothing, so the next sync of the source creates the record again. Neither route issues a create request itself.
+The following routes accept a dashboard session cookie or a Bearer token under the standard Management API rules. Cookie-authenticated resolve and reject requests require an exact same-origin `Origin` header. See [Authentication](#authentication).
+
+These routes settle a remote creation whose response was lost. Resolving attaches the record that the request created. Rejecting records the operator's decision that it created nothing and allows a later sync of the source to create the record again.
 
 `GET /api/integrations/:id/creation-intents` returns unresolved intents for one integration. Each item has `direction`, `sourceId`, `marker`, and `createdAt`. Resolved targets and rejected requests (rejected definitively by the provider or by an operator) are excluded; ticket bodies and credentials are not returned.
 
