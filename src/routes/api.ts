@@ -361,10 +361,12 @@ function projectIssueType(meta: any, name: string): any {
  * The JQL a wizard JQL test sends: the project and issue type scoped as polling scopes them, then the operator's JQL in
  * parentheses. A trailing `ORDER BY ...` (nothing quoted or parenthesised after it) is removed first, because it cannot
  * stand inside the parentheses; one this simple pattern misses makes Jira answer 400, which the test shows as invalid.
+ * Null when nothing is left after the ORDER BY is removed.
  */
-function scopedTestJql(jql: string, projectKey?: string, issueType?: string): string {
+function scopedTestJql(jql: string, projectKey?: string, issueType?: string): string | null {
   const filter = jql.replace(/(?:^|\s)order\s+by\s[^"'()]*$/i, '').trim();
-  return [projectKey && `project = ${JSON.stringify(projectKey)}`, issueType && `issuetype = ${JSON.stringify(issueType)}`, filter && `(${filter})`]
+  if (!filter) return null;
+  return [projectKey && `project = ${JSON.stringify(projectKey)}`, issueType && `issuetype = ${JSON.stringify(issueType)}`, `(${filter})`]
     .filter(Boolean).join(' AND ');
 }
 
@@ -1133,6 +1135,12 @@ export async function apiRoutes(
     const connection = connectionOfType(body.connectionId, reply, 'jira');
     if (connection?.type !== 'jira') return;
     const jql = scopedTestJql(body.jql, body.projectKey, body.issueType);
+    // Only an ORDER BY: the filter selects nothing by itself, so nothing is sent (the scope alone would match every issue).
+    if (jql === null) {
+      const result: JqlTestResult = { valid: false, jql: '', count: null, sampleKeys: [],
+        error: 'The JQL has only an ORDER BY clause, so it selects no issues by itself; add a condition or clear the filter' };
+      return result;
+    }
     const client = new JiraClient(connection.config);
     try {
       const [count, sample] = await Promise.all([client.countIssues(jql), client.searchIssues(jql, 0, 5, ['summary'], undefined, false)]);

@@ -88,7 +88,8 @@ function unusedRows(
     const jiraToFresh = row.direction !== 'FRESH_TO_JIRA' && ruleDirection !== 'FRESH_TO_JIRA';
     const freshToJira = row.direction !== 'JIRA_TO_FRESH' && ruleDirection !== 'JIRA_TO_FRESH';
     if (!jiraToFresh && !freshToJira) return;
-    const earlier = rows.slice(0, index);
+    // A row still being filled in is rejected by the save, so it never takes part at runtime.
+    const earlier = rows.slice(0, index).filter(r => !blank(r.jira) && !blank(r.fresh));
     // The creation default is used for every ticket created from Jira, whatever its name.
     const shadowedJiraToFresh = index !== usedOnCreate
       && earlier.some(r => r.direction !== 'FRESH_TO_JIRA' && r.jira.trim().toLowerCase() === row.jira.trim().toLowerCase());

@@ -340,6 +340,14 @@ test('POST /api/jira/jql/test scopes the JQL like polling and reports invalid JQ
 
     assert.equal((await post({ jql: 'summary ~ "order by x"' })).json().jql, '(summary ~ "order by x")', 'a quoted ORDER BY stays');
     assert.equal((await post({ jql: 'labels = a order by rank', projectKey: 'TEST' })).json().jql, 'project = "TEST" AND (labels = a)');
+    // Only an ORDER BY selects nothing: the scope alone would count the whole project, so nothing is sent.
+    const sentBefore = sent.length;
+    const orderOnly = await post({ jql: 'ORDER BY created DESC', projectKey: 'TEST', issueType: 'Task' });
+    assert.equal(orderOnly.statusCode, 200);
+    const { error: orderOnlyError, ...orderOnlyRest } = orderOnly.json() as { error: string };
+    assert.deepEqual(orderOnlyRest, { valid: false, jql: '', count: null, sampleKeys: [] });
+    assert.match(orderOnlyError, /only an ORDER BY clause/);
+    assert.equal(sent.length, sentBefore);
 
     failure = Object.assign(new Error('Request failed with status code 400'),
       { response: { status: 400, data: { errorMessages: ["Error in the JQL Query: Expecting operator but got 'Open'."] } } });

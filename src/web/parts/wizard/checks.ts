@@ -30,13 +30,16 @@ export function wizardChecksPart(api: ApiClient) {
     jqlTestSeq: 0,
 
     /**
-     * Loads the create screen of the form's Jira issue type once per connection, project and issue type; a later
-     * request or a change of the form drops a late answer. A failure leaves it unknown, which only skips its warnings.
+     * Loads the create screen of the form's Jira issue type once per connection, project and issue type (not for a type
+     * the loaded project does not have); a later request or a change of the form drops a late answer. A failure leaves it unknown, which only skips its warnings.
      */
     async loadJiraCreateMeta(): Promise<void> {
       const form = this.wizardForm;
       const key = createMetaKey(form);
       if (!key || key === this.jiraCreateMetaKey) return;
+      // The project's issue types are loaded and lack the form's type (selectJiraProject is about to pick another one).
+      const type = (form.jiraIssueType || '').trim().toLowerCase();
+      if (this.jiraIssueTypes.length > 0 && !this.jiraIssueTypes.some(t => t.name.toLowerCase() === type)) return;
       const seq = ++this.jiraCreateMetaSeq;
       this.jiraCreateMetaKey = key;
       this.jiraCreateMeta = null;

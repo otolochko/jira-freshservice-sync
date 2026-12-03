@@ -368,6 +368,19 @@ test('the editor loads the create screen once per connection, project and issue 
   assert.equal(d.app.jiraCreateMetaKey, '');
 });
 
+test('choosing another project loads the create screen only for an issue type that project has', async () => {
+  const d = dashboard();
+  d.app.openWizardEdit(savedRule());
+  await flush();
+  d.app.wizardForm.jiraIssueType = 'Story'; // not an issue type of the next project (Task, Bug)
+  const before = d.requests.length;
+  await d.app.selectJiraProject({ id: '2', key: 'OPS', name: 'Operations' });
+  await flush();
+  assert.equal(d.app.wizardForm.jiraIssueType, 'Task');
+  assert.deepEqual(d.requests.slice(before).filter(r => r.url.startsWith('/api/jira/createmeta')).map(r => r.url),
+    ['/api/jira/createmeta?connectionId=j1&projectKey=OPS&issueType=Task']);
+});
+
 test('a create screen that cannot be loaded only skips its warnings', async () => {
   const d = dashboard();
   d.answers['/api/jira/createmeta'] = { ok: false, status: 400, data: { error: 'Issue type "Task" is not available in project SD' } };
@@ -509,6 +522,9 @@ test('status and priority rows: only rows shadowed in every direction they take 
   assert.deepEqual(statuses([{ jiraStatus: 'Open', freshStatus: '2' }, { jiraStatus: 'Open', freshStatus: '3', isCreationDefault: true, direction: 'JIRA_TO_FRESH' }]), []);
   // Incomplete rows are left to the save.
   assert.deepEqual(statuses([{ jiraStatus: 'To Do', freshStatus: '2', isCreationDefault: true }, { jiraStatus: '', freshStatus: '2' }, { jiraStatus: '', freshStatus: '2' }]), []);
+  // ...and never shadow a complete row below them (the save rejects them, so they never match at runtime).
+  assert.deepEqual(statuses([{ jiraStatus: '', freshStatus: '2' }, { jiraStatus: 'Open', freshStatus: '2' }], 'FRESH_TO_JIRA'), []);
+  assert.deepEqual(statuses([{ jiraStatus: 'To Do', freshStatus: '2', isCreationDefault: true }, { jiraStatus: 'Open', freshStatus: '' }, { jiraStatus: 'Open', freshStatus: '3' }], 'JIRA_TO_FRESH'), []);
 
   const priorities = (rows: unknown[], direction = 'BIDIRECTIONAL') => warn({ direction, priorityMappings: rows }).filter(w => w.stage === 'priorities').map(w => w.message);
   assert.deepEqual(priorities([{ jiraPriority: 'Highest', freshPriority: 4 }, { jiraPriority: 'Blocker', freshPriority: 4 }, { jiraPriority: 'High', freshPriority: 3 }]), []);

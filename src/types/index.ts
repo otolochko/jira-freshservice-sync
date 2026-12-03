@@ -707,7 +707,7 @@ export interface RulePreviewResult {
 /** Result of POST /api/jira/jql/test: whether Jira accepts the JQL and what it matches (count is approximate on Cloud). */
 export interface JqlTestResult {
   valid: boolean;
-  /** The JQL actually sent: the input scoped to the project and issue type, a trailing ORDER BY removed. */
+  /** The JQL actually sent: the input scoped to the project and issue type, a trailing ORDER BY removed ('' when the input is only an ORDER BY and nothing is sent). */
   jql: string;
   count: number | null;
   sampleKeys: string[];
