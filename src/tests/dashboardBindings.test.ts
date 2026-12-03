@@ -172,3 +172,41 @@ test('the markup call check reports unknown functions, calls outside a chart sco
   assert.deepEqual(missing.sort(), ['notAMethod', 'onKey']);
   assert.equal(chartCalls, 1);
 });
+
+test('a select whose options come from x-for marks the selected option itself (x-model alone loses it when the options change)', () => {
+  // Alpine sets the select's value when the model changes, not when x-for re-renders its options (statuses arriving
+  // after the rule opened): the browser then shows another option than the one stored. `:selected` on the option
+  // re-applies the stored value on every render.
+  const missing: string[] = [];
+  const selects: Array<{ model: string; line: number; options: Array<Record<string, string>> }> = [];
+  let current: (typeof selects)[number] | null = null;
+  // Templates opened inside the current select: true for x-for (its options are rendered by the loop).
+  const templates: boolean[] = [];
+  const parser = new Parser({
+    onopentag(name, attrs) {
+      if (name === 'select') {
+        const model = Object.entries(attrs).find(([key]) => key === 'x-model' || key.startsWith('x-model.'))?.[1];
+        current = model ? { model, line: html.slice(0, parser.startIndex).split('\n').length, options: [] } : null;
+        if (current) selects.push(current);
+        templates.length = 0;
+      } else if (name === 'template' && current) {
+        templates.push(Boolean(attrs['x-for']));
+      } else if (name === 'option' && current && templates.includes(true)) {
+        current.options.push(attrs);
+      }
+    },
+    onclosetag(name) {
+      if (name === 'template' && current) templates.pop();
+      if (name === 'select') current = null;
+    }
+  }, { lowerCaseAttributeNames: false });
+  parser.write(html);
+  parser.end();
+
+  const looped = selects.filter(select => select.options.length > 0);
+  assert.ok(looped.length >= 10, `found ${looped.length} selects with x-for options`);
+  for (const select of looped) {
+    if (!select.options.every(option => option[':selected'])) missing.push(`line ${select.line}: ${select.model}`);
+  }
+  assert.deepEqual(missing, [], 'selects with x-for options and no :selected');
+});

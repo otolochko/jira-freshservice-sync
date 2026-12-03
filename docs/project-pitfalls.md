@@ -1217,6 +1217,14 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
   sequenced search, each action's helper after the close, the prefill sending nothing, only GETs in the whole flow, no
   interval or watcher, the dialog order), `src/tests/dashboardConfirm.test.ts` (the confirmation is still the last
   dialog), `src/tests/dashboardWriteSafety.test.ts` (no new write, the exact watcher list).
+- **Rule:** a `<select x-model>` whose options come from `<template x-for>` binds `:selected` on that option to the
+  same model (`<option :value="st.name" :selected="st.name === row.jiraStatus">`). Static options need nothing.
+- **Why:** Alpine sets the select's value when the model changes, not when the loop renders or reorders its options.
+  The rule editor's Jira status and priority rows render their options before the project's statuses arrive; once the
+  list is rebuilt the browser showed another option than the stored one ("In Progress" on rows saved as Open, Pending
+  or Closed) while the saved value stayed unchanged, so a save after touching the row could store the wrong status.
+- **Check:** `src/tests/dashboardBindings.test.ts` (every select with `x-for` options has `:selected`); in the browser,
+  open a rule with saved statuses on the Status and Priority matrix and compare each shown option with the rule.
 
 ## 20. Provider rate limits are per site; pacing never throws
 

@@ -1911,7 +1911,7 @@
               class="w-full bg-slate-900 border border-slate-700/80 rounded-md px-3.5 py-2 text-sm text-fg focus:border-blue-500 transition-colors">
               <option value="" disabled>Select a rule</option>
               <template x-for="item in integrations" :key="item.id">
-                <option :value="item.id" x-text="`${item.name} (Jira: ${item.jiraProjectKey})`"></option>
+                <option :value="item.id" :selected="item.id === migrationForm.integrationId" x-text="`${item.name} (Jira: ${item.jiraProjectKey})`"></option>
               </template>
             </select>
           </div>
@@ -3432,7 +3432,7 @@
                       class="w-full bg-slate-900 border border-slate-700 rounded-lg px-2.5 py-1.5 text-xs text-fg focus:border-blue-500">
                       <option value="" disabled>Select Jira status...</option>
                       <template x-for="st in getAvailableJiraStatuses(row.jiraStatus)" :key="st.name">
-                        <option :value="st.name" x-text="st.name + (st.category ? ' (' + st.category + ')' : '')"></option>
+                        <option :value="st.name" :selected="st.name === row.jiraStatus" x-text="st.name + (st.category ? ' (' + st.category + ')' : '')"></option>
                       </template>
                     </select>
                   </div>
@@ -3823,7 +3823,7 @@
                       class="w-full bg-slate-900 border border-slate-700 rounded-lg px-2.5 py-1.5 text-xs text-fg focus:border-blue-500">
                       <option value="" disabled>Select Jira priority...</option>
                       <template x-for="p in getAvailableJiraPriorities(row.jiraPriority)" :key="p.name">
-                        <option :value="p.name" x-text="p.name"></option>
+                        <option :value="p.name" :selected="p.name === row.jiraPriority" x-text="p.name"></option>
                       </template>
                     </select>
                   </div>
