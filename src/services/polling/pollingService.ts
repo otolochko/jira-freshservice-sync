@@ -252,7 +252,7 @@ export class PollingService {
             const pendingEffects = this.db.getLinkIdsWithSideEffectIntents(rule.id);
             // A pair whose remote record was not found is left to discovery and manual sync.
             const links = this.db.getSyncLinksByIntegration(rule.id).filter(link => !link.metadata?.missingRemote &&
-              (isClosedLink(link, pendingEffects.has(link.id)) ? sweepClosed : sweepActive));
+              (isClosedLink(link, pendingEffects.has(link.id), rule.freshClosedStatuses) ? sweepClosed : sweepActive));
             for (let offset = 0; offset < links.length; offset += 250) {
               this.db.enqueuePollingEntities(rule.id, direction, links.slice(offset, offset + 250)
                 .map(link => direction === 'JIRA_TO_FRESH' ? link.jiraIssueKey : link.freshTicketId), { background: true });

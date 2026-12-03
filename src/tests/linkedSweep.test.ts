@@ -33,7 +33,7 @@ test('a closed pair with unfinished work stays active', () => {
   const unfinished: SyncLinkMetadata[] = [
     { pendingCreationRecovery: 'FRESH_TO_JIRA' }, { creationRecoveryNeedsReview: true }, { pendingPostCreate: true },
     { pendingJiraDescription: { expectedHash: 'hash' } }, { pendingMarkerCleanup: { target: 'JIRA', marker: 'marker' } },
-    { pendingJiraFields: ['priority'] }
+    { pendingJiraFields: ['priority'] }, { pendingJiraTransition: true }
   ];
   for (const extra of unfinished) {
     assert.equal(isClosedLink(link({ ...closedMetadata(), ...extra })), false, Object.keys(extra)[0]);
@@ -237,6 +237,19 @@ test('each group honours its switch and its configured interval', async t => {
   assert.deepEqual(await custom.cycle(61, 10), { keys: ACTIVE_KEYS, activeSwept: true, closedSwept: false });
 });
 
+test('a custom Freshworks status counts as closed in the sweep only when the rule lists it', async t => {
+  const plain = sweepFixture(t);
+  plain.db.saveSyncLink({ id: 'link-6', integrationId: 'rule', jiraIssueId: '6', jiraIssueKey: 'P-CUSTOM', freshTicketId: 6, lastSyncedAt: '',
+    metadata: { ...closedMetadata(), freshSnapshot: { status: 6 } } });
+  assert.deepEqual((await plain.cycle(16, 60)).keys, [...ACTIVE_KEYS, 'P-CUSTOM']);
+
+  const custom = sweepFixture(t, { freshClosedStatuses: [6] });
+  custom.db.saveSyncLink({ id: 'link-6', integrationId: 'rule', jiraIssueId: '6', jiraIssueKey: 'P-CUSTOM', freshTicketId: 6, lastSyncedAt: '',
+    metadata: { ...closedMetadata(), freshSnapshot: { status: 6 } } });
+  assert.deepEqual((await custom.cycle(16, 60)).keys, ACTIVE_KEYS);
+  assert.deepEqual((await custom.cycle(5, 25 * 60)).keys, ['P-CLOSED', 'P-CUSTOM']);
+});
+
 test('resyncChecks sweeps the active group every cycle and leaves the closed group on its interval', async t => {
   const f = sweepFixture(t, { resyncChecks: true });
   assert.deepEqual(await f.cycle(1, 60), { keys: ACTIVE_KEYS, activeSwept: true, closedSwept: false });
@@ -249,11 +262,11 @@ test('pendingWork lists every unfinished step without markers or hashes', () => 
   assert.deepEqual(pendingWork(undefined), []);
   assert.deepEqual(pendingWork({ pendingJiraFields: [] }), [], 'an empty retry list is no work');
   assert.deepEqual(pendingWork({
-    pendingCreationRecovery: 'JIRA_TO_FRESH', creationRecoveryNeedsReview: true, pendingPostCreate: true,
+    pendingCreationRecovery: 'JIRA_TO_FRESH', creationRecoveryNeedsReview: true, pendingPostCreate: true, pendingJiraTransition: true,
     pendingJiraDescription: { expectedHash: 'secret-hash' }, pendingMarkerCleanup: { target: 'FRESH', marker: 'secret-marker' },
     pendingJiraFields: ['priority']
   }), [
-    { kind: 'CREATION_RECOVERY', direction: 'JIRA_TO_FRESH' }, { kind: 'NEEDS_REVIEW' }, { kind: 'POST_CREATE' },
+    { kind: 'CREATION_RECOVERY', direction: 'JIRA_TO_FRESH' }, { kind: 'NEEDS_REVIEW' }, { kind: 'POST_CREATE' }, { kind: 'JIRA_TRANSITION' },
     { kind: 'JIRA_DESCRIPTION' }, { kind: 'MARKER_CLEANUP', target: 'FRESH' }, { kind: 'JIRA_FIELDS', fields: ['priority'] }
   ]);
   assert.deepEqual(pendingWork({ missingRemote: { since: 's', error: 'e' } }), [], 'a missing remote is not pending work');
@@ -274,7 +287,7 @@ test('a link with pending work is never closed', () => {
   const unfinished: SyncLinkMetadata[] = [
     { pendingCreationRecovery: 'FRESH_TO_JIRA' }, { creationRecoveryNeedsReview: true }, { pendingPostCreate: true },
     { pendingJiraDescription: { expectedHash: 'hash' } }, { pendingMarkerCleanup: { target: 'JIRA', marker: 'marker' } },
-    { pendingJiraFields: ['priority'] }
+    { pendingJiraFields: ['priority'] }, { pendingJiraTransition: true }
   ];
   for (const extra of unfinished) {
     const candidate = link({ ...closedMetadata(), ...extra });

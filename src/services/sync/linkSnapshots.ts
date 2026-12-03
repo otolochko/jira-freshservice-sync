@@ -25,6 +25,7 @@ export function pendingWork(metadata: SyncLinkMetadata | undefined): PendingWork
   if (metadata.pendingCreationRecovery) work.push({ kind: 'CREATION_RECOVERY', direction: metadata.pendingCreationRecovery });
   if (metadata.creationRecoveryNeedsReview) work.push({ kind: 'NEEDS_REVIEW' });
   if (metadata.pendingPostCreate) work.push({ kind: 'POST_CREATE' });
+  if (metadata.pendingJiraTransition) work.push({ kind: 'JIRA_TRANSITION' });
   if (metadata.pendingJiraDescription) work.push({ kind: 'JIRA_DESCRIPTION' });
   if (metadata.pendingMarkerCleanup) work.push({ kind: 'MARKER_CLEANUP', target: metadata.pendingMarkerCleanup.target });
   if (metadata.pendingJiraFields?.length) work.push({ kind: 'JIRA_FIELDS', fields: [...metadata.pendingJiraFields] });
@@ -32,26 +33,30 @@ export function pendingWork(metadata: SyncLinkMetadata | undefined): PendingWork
 }
 
 /**
- * Whether the linked-record sweep treats the pair as closed: the Freshworks ticket was last seen Resolved (4)
- * or Closed (5) and the Jira issue in a Done status. Decided from the link alone, without a remote call.
+ * Whether the linked-record sweep treats the pair as closed: the Freshworks ticket was last seen Resolved (4),
+ * Closed (5) or in one of the rule's `closedStatuses` (`freshClosedStatuses`), and the Jira issue in a Done status.
+ * Decided from the link alone, without a remote call, and never from status labels.
  * Anything unknown counts as active, and so does a pair with unfinished work, which relies on the sweep to
  * be retried. `hasPendingEffect`: a comment, attachment or task delivery of the link is still reserved.
  */
-export function isClosedLink(link: SyncLink, hasPendingEffect = false): boolean {
+export function isClosedLink(link: SyncLink, hasPendingEffect = false, closedStatuses: number[] = []): boolean {
   const metadata = link.metadata;
   if (!metadata || hasPendingEffect) return false;
   if (pendingWork(metadata).length) return false;
   const freshStatus = Number(metadata.freshSnapshot?.status);
-  return (freshStatus === 4 || freshStatus === 5) && metadata.jiraSnapshot?.statusCategory === 'done';
+  return (freshStatus === 4 || freshStatus === 5 || closedStatuses.includes(freshStatus)) && metadata.jiraSnapshot?.statusCategory === 'done';
 }
 
-/** Single status of a link for the dashboard: review beats a missing remote, which beats pending work, which beats closed. */
-export function linkState(link: SyncLink, hasPendingEffect = false): LinkState {
+/**
+ * Single status of a link for the dashboard: review beats a missing remote, which beats pending work, which beats closed.
+ * `closedStatuses`: the rule's custom closed Freshworks statuses, see {@link isClosedLink}.
+ */
+export function linkState(link: SyncLink, hasPendingEffect = false, closedStatuses?: number[]): LinkState {
   const metadata = link.metadata;
   if (metadata?.creationRecoveryNeedsReview) return 'NEEDS_REVIEW';
   if (metadata?.missingRemote) return 'MISSING_REMOTE';
   if (hasPendingEffect || pendingWork(metadata).length) return 'RECOVERY_PENDING';
-  return isClosedLink(link, false) ? 'CLOSED' : 'ACTIVE';
+  return isClosedLink(link, false, closedStatuses) ? 'CLOSED' : 'ACTIVE';
 }
 
 /**

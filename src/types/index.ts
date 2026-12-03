@@ -298,6 +298,8 @@ export interface SyncLinkMetadata {
   creationRecoveryNeedsReview?: true;
   /** The Jira issue exists but its initial status transition has not run yet. */
   pendingPostCreate?: boolean;
+  /** A configured Jira transition path stopped part way; the next Freshworks -> Jira run finishes it into the mapped status. */
+  pendingJiraTransition?: true;
   /** The Jira issue was created without its inline images; the hash is the description it was created with. */
   pendingJiraDescription?: { expectedHash: string };
   /** Keys (`omittedImageKey`) of the Freshworks description images left out of the Jira description as `[Image omitted]`, in order. */
@@ -320,6 +322,7 @@ export type PendingWork =
   | { kind: 'NEEDS_REVIEW' }
   | { kind: 'CREATION_RECOVERY'; direction: 'JIRA_TO_FRESH' | 'FRESH_TO_JIRA' }
   | { kind: 'POST_CREATE' }
+  | { kind: 'JIRA_TRANSITION' }
   | { kind: 'JIRA_DESCRIPTION' }
   | { kind: 'MARKER_CLEANUP'; target: 'JIRA' | 'FRESH' }
   | { kind: 'JIRA_FIELDS'; fields: string[] };

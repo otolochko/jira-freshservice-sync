@@ -47,7 +47,7 @@ export function linkRow(link: SyncLink, rule: IntegrationRule | null, jira: Conn
     lastSyncedAt: link.lastSyncedAt,
     jiraUrl: jiraIssueUrl(jira, link.jiraIssueKey),
     freshUrl: freshTicketUrl(fresh, link.freshTicketId),
-    state: linkState(link, sideEffects.length > 0),
+    state: linkState(link, sideEffects.length > 0, rule?.freshClosedStatuses),
     pending: [
       ...pendingWork(link.metadata),
       ...sideEffects.map(effect => ({ kind: 'SIDE_EFFECT' as const, effect: effect.kind, since: effect.createdAt }))

@@ -161,6 +161,31 @@ test('transitionIssueToStatus prefers matching target status to.name across all 
   assert.deepEqual(posted, ['2', '3']);
 });
 
+test('getTransitions expands the screen fields only when asked; transitionIssue sends fields only when there are some', async () => {
+  const jira = client();
+  const gets: unknown[][] = [];
+  const posts: Array<[string, unknown]> = [];
+  (jira as any).client = {
+    get: async (...args: unknown[]) => { gets.push(args); return { data: { transitions: [{ id: '3' }] } }; },
+    post: async (url: string, body: unknown) => { posts.push([url, body]); }
+  };
+  assert.deepEqual(await jira.getTransitions('P-1'), [{ id: '3' }]);
+  assert.deepEqual(await jira.getTransitions('P-1', { expandFields: true }), [{ id: '3' }]);
+  assert.deepEqual(gets, [
+    ['/rest/api/3/issue/P-1/transitions'],
+    ['/rest/api/3/issue/P-1/transitions', { params: { expand: 'transitions.fields' } }]
+  ]);
+
+  await jira.transitionIssue('P-1', '111', { resolution: { id: '10005' } });
+  await jira.transitionIssue('P-1', '3', {});
+  await jira.transitionIssue('P-1', '3');
+  assert.deepEqual(posts, [
+    ['/rest/api/3/issue/P-1/transitions', { transition: { id: '111' }, fields: { resolution: { id: '10005' } } }],
+    ['/rest/api/3/issue/P-1/transitions', { transition: { id: '3' } }],
+    ['/rest/api/3/issue/P-1/transitions', { transition: { id: '3' } }]
+  ]);
+});
+
 test('getComments paginates when total is omitted until a short page is returned', async () => {
   const jira = client();
   const calls: number[] = [];

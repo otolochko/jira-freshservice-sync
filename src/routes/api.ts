@@ -1658,7 +1658,7 @@ export async function apiRoutes(
     return { link: { id: found.id, integrationId: found.integrationId, jiraIssueId: found.jiraIssueId,
       jiraIssueKey: found.jiraIssueKey, freshTicketId: found.freshTicketId, lastSyncedAt: found.lastSyncedAt,
       creationRecoveryNeedsReview: found.metadata?.creationRecoveryNeedsReview,
-      state: linkState(found, db.getLinkIdsWithSideEffectIntents(found.integrationId).has(found.id)) } };
+      state: linkState(found, db.getLinkIdsWithSideEffectIntents(found.integrationId).has(found.id), rule.freshClosedStatuses) } };
   });
 
   fastify.delete('/integrations/:id/links/:linkId', async (req: FastifyRequest<{ Params: { id: string; linkId: string } }>, reply: FastifyReply) => {

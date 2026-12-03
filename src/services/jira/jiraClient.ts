@@ -303,9 +303,23 @@ export class JiraClient {
     return { validFields, droppedFields };
   }
 
-  async getTransitions(issueIdOrKey: string): Promise<any[]> {
-    const res = await this.client.get(`/rest/api/3/issue/${encodeURIComponent(issueIdOrKey)}/transitions`);
+  /**
+   * Transitions available for the issue. `expandFields` adds each transition's screen fields (schema, `required`,
+   * `allowedValues`) through `expand=transitions.fields`.
+   */
+  async getTransitions(issueIdOrKey: string, options?: { expandFields?: boolean }): Promise<any[]> {
+    const res = options?.expandFields
+      ? await this.client.get(`/rest/api/3/issue/${encodeURIComponent(issueIdOrKey)}/transitions`, { params: { expand: 'transitions.fields' } })
+      : await this.client.get(`/rest/api/3/issue/${encodeURIComponent(issueIdOrKey)}/transitions`);
     return res.data.transitions || [];
+  }
+
+  /** Runs one transition by id; `fields` (when not empty) are set on its screen. */
+  async transitionIssue(issueIdOrKey: string, transitionId: string, fields?: Record<string, unknown>): Promise<void> {
+    await this.client.post(`/rest/api/3/issue/${encodeURIComponent(issueIdOrKey)}/transitions`, {
+      transition: { id: transitionId },
+      ...(fields && Object.keys(fields).length ? { fields } : {})
+    });
   }
 
   async transitionIssueToStatus(issueIdOrKey: string, targetStatusName: string): Promise<boolean> {
