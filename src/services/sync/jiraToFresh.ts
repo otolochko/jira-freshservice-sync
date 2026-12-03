@@ -483,6 +483,11 @@ export async function handleJiraEvent(ctx: SyncHandlerContext, event: JiraSyncEv
           return classified.kind === 'standard' && classified.key === field;
         });
         const hasStandardMapping = (field: string) => Boolean(findStandardMapping(field));
+        // While a Freshworks -> Jira status write is unfinished (a transition path stopped part way, or a creation's initial
+        // status), the baseline holds a status the sync reached on the way: only a real Jira change since then is copied,
+        // never that status itself (a forced run or a mapping change would revert the ticket). Not for a Jira -> Freshworks rule
+        // or an explicit creation-recovery resume, which hands the pair to Jira.
+        const jiraStatusHeld = !explicitRecoveryResume && integration.direction !== 'JIRA_TO_FRESH' && Boolean(link.metadata?.pendingJiraTransition || link.metadata?.pendingPostCreate);
 
         if (!prevJiraSnapshot) {
           // No baseline snapshot: full sync
@@ -505,9 +510,7 @@ export async function handleJiraEvent(ctx: SyncHandlerContext, event: JiraSyncEv
           };
           const summaryChanged = event.forceFieldSync || (summaryMapping ? mappingSourceChanged(summaryMapping) || jiraMappingChanged(summaryMapping.freshField) : prevJiraSnapshot.summary !== currentJiraSnapshot.summary);
           const descChanged = event.forceFieldSync || (descriptionMapping ? mappingSourceChanged(descriptionMapping) || jiraMappingChanged(descriptionMapping.freshField) : normalizeDescription(prevJiraSnapshot.description) !== descriptionState);
-          // While a Freshworks -> Jira transition path is unfinished, the baseline holds the intermediate status it reached:
-          // only a real Jira change since then is copied, never that status (a forced run would revert the ticket).
-          const statusChanged = link.metadata?.pendingJiraTransition
+          const statusChanged = jiraStatusHeld
             ? prevJiraSnapshot.status !== currentJiraSnapshot.status
             : event.forceFieldSync || jiraMappingChanged('@status') || prevJiraSnapshot.status !== currentJiraSnapshot.status;
           const priorityChanged = event.forceFieldSync || jiraMappingChanged('@priority') || prevJiraSnapshot.priority !== currentJiraSnapshot.priority;
@@ -548,7 +551,9 @@ export async function handleJiraEvent(ctx: SyncHandlerContext, event: JiraSyncEv
           }
           for (const [freshKey, value] of Object.entries(mappedCustomFields.standard || {})) {
             const mapping = findStandardMapping(freshKey);
-            if (event.forceFieldSync || (mapping && (jiraMappingChanged(mapping.freshField) || mappingSourceChanged(mapping)))) {
+            if (jiraStatusHeld && mapping && /^(?:fields\.)?status(?:\.|$)/.test(mapping.jiraField)
+              ? mappingSourceChanged(mapping)
+              : event.forceFieldSync || (mapping && (jiraMappingChanged(mapping.freshField) || mappingSourceChanged(mapping)))) {
               updatePayload[freshKey] = value;
             }
           }
@@ -618,8 +623,9 @@ export async function handleJiraEvent(ctx: SyncHandlerContext, event: JiraSyncEv
           pendingPostCreate: explicitRecoveryResume ? undefined : link.metadata?.pendingPostCreate,
           pendingJiraDescription: explicitRecoveryResume ? undefined : link.metadata?.pendingJiraDescription,
           // Someone moved the issue away from the status an unfinished transition path reached: that change is Jira's
-          // (copied above), so Freshworks -> Jira no longer finishes the path.
-          pendingJiraTransition: prevJiraSnapshot && prevJiraSnapshot.status !== currentJiraSnapshot.status ? undefined : link.metadata?.pendingJiraTransition,
+          // (copied above), so Freshworks -> Jira no longer finishes the path; a Jira -> Freshworks rule never would.
+          pendingJiraTransition: integration.direction === 'JIRA_TO_FRESH' || (prevJiraSnapshot && prevJiraSnapshot.status !== currentJiraSnapshot.status)
+            ? undefined : link.metadata?.pendingJiraTransition,
           jiraMappingSignatures,
           jiraSnapshot: currentJiraSnapshot
         };

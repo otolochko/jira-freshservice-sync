@@ -334,6 +334,64 @@ test('a rule resync after a partial chain finishes it from Freshworks instead of
   assert.equal(f.stored().metadata!.pendingJiraTransition, undefined);
 });
 
+test('a rule resync during an unfinished chain forces nothing else: a newer Jira edit stays (LAST_WINS)', async t => {
+  const { f, control } = await partialChain(t);
+  control.failing = false;
+  Object.assign(f.jira.issue.fields, { summary: 'edited in Jira', updated: new Date(Date.parse(f.jira.issue.fields.updated) + 60_000).toISOString() });
+  await f.engine().resyncLink('rule', 'link');
+  assert.equal(f.jira.issue.fields.status.name, 'Done', 'the chain is finished');
+  assert.equal(f.jira.issue.fields.summary, 'edited in Jira', 'the Freshworks subject is not forced over the newer Jira edit');
+  assert.deepEqual(f.writes.fresh, []);
+});
+
+test('a rule resync during an unfinished chain does not override a Jira user who moved the issue (LAST_WINS)', async t => {
+  const { f, control } = await partialChain(t);
+  control.failing = false;
+  f.moveJira('Review');
+  CHAIN.Review = [{ id: '41', name: 'Approve', to: to('Done') }];
+  t.after(() => { delete CHAIN.Review; });
+  await f.engine().resyncLink('rule', 'link');
+  assert.equal(f.jira.issue.fields.status.name, 'Review');
+  assert.equal(f.stored().metadata!.pendingJiraTransition, undefined);
+});
+
+test('a status mapped by a field mapping is held back too while a chain is unfinished', async t => {
+  const control = { failing: true };
+  const f = handlerFixture(t, {
+    statusMappings: [],
+    fieldMappings: [{ jiraField: 'status', freshField: 'status', direction: 'BIDIRECTIONAL',
+      valueMapping: [{ from: 'To Do', to: '2' }, { from: 'In Progress', to: '3' }, { from: 'Done', to: '5' }] }]
+  } as any, { fail: hop => control.failing && hop === 2 ? unavailable() : undefined });
+  f.editFresh(5);
+  await assert.rejects(f.poll('fresh'), /Service Unavailable/);
+  assert.equal(f.stored().metadata!.pendingJiraTransition, true);
+  await f.engine().handleJiraEvent({ issue: { key: 'P-1' }, triggerSource: 'MANUAL', forceFieldSync: true });
+  assert.ok(f.writes.fresh.every(payload => payload.status === undefined), JSON.stringify(f.writes.fresh));
+  assert.equal(f.ticket.status, 5);
+});
+
+test('a creation whose initial path stopped part way is not reverted by a forced Jira run or a resync', async t => {
+  const control = { failing: true };
+  const f = handlerFixture(t, {}, { fail: hop => control.failing && hop === 2 ? unavailable() : undefined }, { linked: false, ticketStatus: 5 });
+  await assert.rejects(f.poll('fresh'), /Service Unavailable/);
+  assert.equal(f.stored().metadata!.pendingPostCreate, true);
+  await f.engine().handleJiraEvent({ issue: { key: 'P-1' }, triggerSource: 'MANUAL', forceFieldSync: true });
+  assert.ok(f.writes.fresh.every(payload => payload.status === undefined), JSON.stringify(f.writes.fresh));
+  control.failing = false;
+  // Jira is the newer side (as after a hop with a later timestamp): a LAST_WINS resync would otherwise pick it.
+  f.jira.issue.fields.updated = new Date(Date.parse(f.ticket.updated_at) + 3_600_000).toISOString();
+  await f.engine().resyncLink('rule', f.stored().id);
+  assert.deepEqual([f.jira.issue.fields.status.name, f.ticket.status], ['Done', 5]);
+  assert.equal(f.stored().metadata!.pendingPostCreate, undefined);
+});
+
+test('a rule switched to Jira -> Freshworks drops the mark of an unfinished chain', async t => {
+  const { f } = await partialChain(t);
+  f.db.saveIntegration({ ...f.db.getIntegration('rule')!, direction: 'JIRA_TO_FRESH' });
+  await f.poll('jira');
+  assert.equal(f.stored().metadata!.pendingJiraTransition, undefined);
+});
+
 test('a forced Jira -> Freshworks run during an unfinished chain does not copy the intermediate status', async t => {
   const { f } = await partialChain(t);
   await f.engine().handleJiraEvent({ issue: { key: 'P-1' }, triggerSource: 'MANUAL', forceFieldSync: true });
