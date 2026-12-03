@@ -47,14 +47,18 @@ function extractProviderDetail(data: any): string {
   const parts: string[] = [];
   if (Array.isArray(data.errorMessages)) parts.push(...data.errorMessages.map(String));
   if (Array.isArray(data.errors)) {
-    for (const error of data.errors) {
+    // Missing and rule-required fields first (Freshworks `missing_field`, Freshservice `business_rules`): the text is
+    // cut at 1000 characters, and a long message before them (a dropdown's allowed values) would cut them off.
+    const required = (error: any) => !!error && typeof error === 'object' && (error.code === 'missing_field' || error.field === 'business_rules');
+    for (const error of [...data.errors.filter(required), ...data.errors.filter((error: any) => !required(error))]) {
       if (typeof error === 'string') parts.push(error);
       else if (error && typeof error === 'object') {
         const field = error.field || error.name || error.code;
         const message = error.message || error.description || error.error;
-        // A named field keeps the provider's code (Freshworks `missing_field`): its message often says only the type.
+        // A named field keeps the provider's code (Freshworks `missing_field`) right after it: the message often says
+        // only the type, and a long one (the allowed values of a dropdown) would push a trailing code past the cut.
         const code = typeof error.code === 'string' && error.code && error.code !== field ? ` (${error.code})` : '';
-        if (field && message) parts.push(`${field}: ${message}${code}`);
+        if (field && message) parts.push(`${field}${code}: ${message}`);
         else if (message) parts.push(String(message));
       }
     }

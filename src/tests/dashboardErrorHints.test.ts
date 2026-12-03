@@ -153,6 +153,50 @@ test('CONTRACT: the stored classifier text of each case reaches its hint, also a
   }
 });
 
+test('CONTRACT: a Freshworks body longer than the 1000-character cut lists the missing fields first, so the hint stays', () => {
+  const values = Array.from({ length: 200 }, (_, i) => 'Category value ' + i).join(',');
+  const choices = `It should be one of these values: '${values}'`;
+  const cases: Array<[string, unknown, RegExp]> = [
+    // One mandatory dropdown whose message lists every allowed value.
+    ['one long choice message', { response: { status: 400, data: { description: 'Validation failed', errors: [
+      { field: 'category', message: choices, code: 'missing_field' },
+    ] } } }, /^HTTP 400 Field Validation Error: category \(missing_field\): It should be one of these values: /],
+    // Several missing fields: the text runs past the cut before the end of the list.
+    ['many missing fields', { response: { status: 422, data: { description: 'Validation failed', errors: Array.from({ length: 40 }, (_, i) => (
+      { field: 'cf_required_field_' + i, message: 'It should be a/an String', code: 'missing_field' })) } } }, /^HTTP 422 Unprocessable Entity: cf_required_field_0 \(missing_field\): /],
+    // A long wrong value listed first by Freshworks: the missing field moves ahead of it.
+    ['a long invalid value before a missing field', { response: { status: 400, data: { description: 'Validation failed', errors: [
+      { field: 'cf_subcategory', message: choices, code: 'invalid_value' },
+      { field: 'cf_reason', message: 'It should be a/an String', code: 'missing_field' },
+    ] } } }, /^HTTP 400 Field Validation Error: cf_reason \(missing_field\): It should be a\/an String; cf_subcategory \(invalid_value\): /],
+    ['a long invalid value before a business rule', { response: { status: 400, data: { description: 'Validation failed', errors: [
+      { field: 'cf_subcategory', message: choices, code: 'invalid_value' },
+      { field: 'business_rules', message: 'Resolution Note is required', code: 'invalid_value' },
+    ] } } }, /^HTTP 400 Field Validation Error: business_rules \(invalid_value\): Resolution Note is required; cf_subcategory /],
+  ];
+  for (const [name, error, start] of cases) {
+    const stored = classifySyncError(error).sanitizedMessage;
+    assert.ok(stored.length > 1000, `${name}: the provider detail is cut (${stored.length})`);
+    assert.match(stored, start, name);
+    assert.doesNotMatch(stored, /Validation failed/, `${name}: the trailing summary is cut, the hint does not need it`);
+    for (const text of [stored, redactError(stored)]) {
+      assert.equal(errorHint(text)?.code ?? null, 'FRESH_RESOLVE_REQUIRED', `${name}: ${text?.slice(0, 120)}`);
+    }
+  }
+  // A long wrong value alone gets no hint.
+  const wrong = classifySyncError({ response: { status: 400, data: { description: 'Validation failed', errors: [{ field: 'cf_subcategory', message: choices, code: 'invalid_value' }] } } }).sanitizedMessage;
+  assert.equal(errorHint(wrong), null);
+});
+
+test('CONTRACT: the first 50 characters of a Freshworks validation error (the alert dedup key) still name the field', () => {
+  const stored = (field: string, code: string) => classifySyncError({ response: { status: 400, data: { description: 'Validation failed', errors: [
+    { field, message: 'It should be a/an String', code },
+  ] } } }).sanitizedMessage;
+  const keys = [stored('cf_category', 'missing_field'), stored('priority', 'invalid_value')].map(text => text.substring(0, 50));
+  assert.notEqual(keys[0], keys[1]);
+  assert.ok(keys[0].includes('cf_category') && keys[1].includes('priority'), keys.join(' | '));
+});
+
 test('CONTRACT: the editmeta skip message of the Freshworks → Jira handler reaches the field hint', () => {
   const source = readFileSync('src/services/sync/freshToJira.ts', 'utf8');
   assert.ok(source.includes("status: 'SKIPPED',\n            message: `Editmeta validation: dropped ${droppedFields.length} field(s) not on Jira edit screen: ${droppedFields.join(', ')}`"),

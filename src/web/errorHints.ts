@@ -37,8 +37,11 @@ const EDITMETA_DROPPED = /^Editmeta validation: dropped /;
 // Freshworks answers a rejected update with 400 (Freshservice resolve rules) or 422, and "Validation failed".
 const FRESH_VALIDATION = /^HTTP (?:400|422) /;
 const VALIDATION_FAILED = /Validation failed/i;
-// The classifier keeps the provider code after a named field (`cf_x: It should be a/an String (missing_field)`).
 const REQUIRED_FIELD = /mandatory|is required|business_rules|missing_field/i;
+// Freshworks' own markers alone: the classifier lists these errors first, with the code right after the field
+// (`cf_x (missing_field): It should be a/an String`), so they survive the 1000-character cut of a long body, which can
+// drop the trailing "Validation failed".
+const FRESH_REQUIRED_CODE = /\(missing_field\)|\bbusiness_rules\b/;
 // The same prefix isAuthErrorMessage (errorClassifier.ts) reads.
 const AUTH_REJECTED = /^HTTP (?:401|403) Authentication\/Permission Denied:/;
 const RATE_LIMITED = /^HTTP 429 /;
@@ -62,7 +65,7 @@ export function errorHint(text: string | null | undefined, ctx: ErrorHintContext
     };
   }
 
-  if (FRESH_VALIDATION.test(text) && VALIDATION_FAILED.test(text) && REQUIRED_FIELD.test(text)) {
+  if (FRESH_VALIDATION.test(text) && (FRESH_REQUIRED_CODE.test(text) || (VALIDATION_FAILED.test(text) && REQUIRED_FIELD.test(text)))) {
     // The bypass exists only on Freshservice (freshClient.ts sends bypass_mandatory there only).
     const bypass = ctx.fresh?.config?.platform === 'freshservice' && !!ctx.rule && ctx.rule.freshBypassMandatoryOnResolve !== true;
     return {

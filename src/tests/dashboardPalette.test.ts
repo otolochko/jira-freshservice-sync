@@ -125,11 +125,13 @@ test('with a non-Latin layout the physical K key opens the palette; a Latin layo
   assert.deepEqual(palette.calls, []);
 });
 
-test('other keys, key repeat, IME composition and Alt are ignored and keep the browser default', () => {
+test('other keys, key repeat, IME composition, Shift and Alt are ignored and keep the browser default', () => {
   const { app, palette } = dashboard();
   for (const event of [
     key('k'), key('j', { ctrlKey: true }), key('k', { ctrlKey: true, repeat: true }), key('k', { metaKey: true, isComposing: true }),
     key('k', { ctrlKey: true, altKey: true }), key('Enter', { ctrlKey: true }),
+    // Ctrl+Shift+K is Firefox's Web Console; Shift with a non-Latin layout too.
+    key('K', { ctrlKey: true, shiftKey: true }), key('K', { metaKey: true, shiftKey: true }), key('Л', { ctrlKey: true, shiftKey: true, code: 'KeyK' }),
   ]) {
     app.onPaletteHotkey(event);
     assert.equal(event.prevented, false, JSON.stringify(event));

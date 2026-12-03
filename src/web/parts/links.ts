@@ -171,6 +171,13 @@ export function linksPart(api: ApiClient) {
       this.linkDetailsError = '';
     },
 
+    /** A pair that was unlinked or retired: its row collapses first, so the reload after it asks for no details (404). */
+    forgetExpandedLink(id: string): void {
+      if (this.expandedLinkId !== id) return;
+      this.expandedLinkId = null;
+      this.resetLinkDetails();
+    },
+
     /**
      * Loads the details of one pair for its expanded row. Collapsing it, expanding another pair or leaving the page
      * drops a late answer; a 401 stays silent (the client is redirecting to the login page).
@@ -566,6 +573,8 @@ export function linksPart(api: ApiClient) {
         return true;
       } catch (e) {
         if (seq !== this.linksSeq) return;
+        // A pair the palette asked for is used up, so a later load does not expand it unasked.
+        this.linksOpenPairId = '';
         this.linksError = true;
         console.error('Failed to load synced issues', e);
       } finally {

@@ -1178,7 +1178,8 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
 - **Rule:** the command palette (`src/web/parts/palette.ts`, `<dialog id="palette-dialog" x-ref="paletteDialog">`)
   opens with `showModal()` from `openPalette()` (no `$watch`), only while no other dialog is open (the wizard,
   connection, field settings, import, preview and migration details flags, `$refs.confirmDialog.open`) and not after a
-  login redirect or while logging out; the shortcut then keeps the browser's default. It is a top-level dialog before
+  login redirect or while logging out; the shortcut then keeps the browser's default, and so does any Shift or Alt
+  combination (`Ctrl+Shift+K` is Firefox's Web Console). It is a top-level dialog before
   the confirmation, never nested, and closes before it acts. Every entry calls an existing helper (`tab`,
   `openInboxRule`, `openInboxConnection`, `openLinksForPair`); Manual sync is `prefillManualSync`, which fills in the
   form and focuses **Sync now**, and never calls `triggerManualSync` or sends a write. Its pair search uses its own
@@ -1726,7 +1727,11 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
   rejects a resolve or close with 400 ([Configuration §3.5.1](configuration.md)), a 422 is classified as the same fatal
   validation error, and Jira's own required-field 400 carries no `Validation failed`. Freshworks names the missing field
   and its message often gives only the type (`It should be a/an String`), so the classifier keeps the provider's code
-  after a named field (`cf_x: It should be a/an String (missing_field)`); without it the code would be lost.
+  right after a named field (`cf_x (missing_field): It should be a/an String; Validation failed`) and lists
+  `missing_field` and `business_rules` errors first. The provider text is cut at 1000 characters: a long message (a
+  dropdown's allowed values) or many fields cut off the trailing `Validation failed` and anything listed after them, so
+  `(missing_field)` or `business_rules` on a 400/422 is enough for the hint. The summary stays last on purpose: alert
+  deduplication keys on the first 50 characters of the error, which must still name the field.
 - **Rule:** a 429 hint says that work resumes on its own (at most 15 minutes, no attempt used, §20); it never suggests
   a retry, which for a creation could look like permission to create again (§7).
 - **Why:** before JFSHD-122 an operator saw only the raw text and had to know which wizard stage or connection option

@@ -53,7 +53,7 @@ const METHODS = [
   'fetchPollingStatus', 'fetchQueue', 'fetchQueueHours', 'fetchRecentRuns', 'fetchRetentionSettings', 'fetchSession',
   'fetchStats', 'filterFieldLabel', 'filterFieldOptions', 'filterFieldUnknown', 'filterListAt', 'filterRows',
   'filterScopeList', 'filteredFreshFields', 'filteredJiraFields', 'filteredJiraIssueTypes', 'filteredJiraProjects',
-  'filteredMigrationDiagnostics', 'formatBackupSize', 'formatDate', 'formatPollingInterval', 'formatSweepInterval',
+  'filteredMigrationDiagnostics', 'forgetExpandedLink', 'formatBackupSize', 'formatDate', 'formatPollingInterval', 'formatSweepInterval',
   'getAvailableJiraPriorities', 'getAvailableJiraStatuses', 'getFreshFieldLabel', 'getIntegrationName', 'getJiraFieldLabel',
   'getJiraIssueTypeLabel', 'getJiraProjectLabel', 'handleImportFileUpload', 'healthAgo', 'healthAreaLabel', 'healthAreaTab',
   'importExternalConfig', 'init', 'isFilterGroup', 'isWizardDirty', 'itemEntries', 'itemMeta', 'leaveInboxPage',

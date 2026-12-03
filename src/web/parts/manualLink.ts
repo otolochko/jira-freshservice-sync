@@ -205,6 +205,7 @@ export function manualLinkPart(api: ApiClient) {
         const data = await res.json().catch(() => ({}));
         if (seq !== this.linkPushSeq) return;
         if (!res.ok) throw new Error(data.error || 'Unlink failed (HTTP ' + res.status + ')');
+        this.forgetExpandedLink(id);
         this.linkPushFinished(id, label, { tone: 'success', text: suppress ? 'Unlinked; this rule ignores both records from now on' : 'Unlinked' });
       } catch (e) {
         if (seq !== this.linkPushSeq) return;
@@ -240,6 +241,7 @@ export function manualLinkPart(api: ApiClient) {
         const data = await res.json().catch(() => ({}));
         if (seq !== this.linkPushSeq) return;
         if (!res.ok) throw new Error(data.error || 'Retire failed (HTTP ' + res.status + ')');
+        this.forgetExpandedLink(id);
         this.linkPushFinished(id, label, { tone: 'success', text: 'Retired; both records were gone' });
       } catch (e) {
         if (seq !== this.linkPushSeq) return;

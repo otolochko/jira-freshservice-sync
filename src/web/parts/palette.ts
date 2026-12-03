@@ -152,14 +152,15 @@ export function palettePart(api: ApiClient) {
     },
 
     /**
-     * The window's keydown: Ctrl+K or ⌘K (no Alt, no key repeat, not while composing) opens the palette, or closes it
-     * when it is open. The default action (the browser's own search shortcut) is prevented only when the palette acts.
+     * The window's keydown: Ctrl+K or ⌘K (no Shift, no Alt, no key repeat, not while composing) opens the palette, or
+     * closes it when it is open. The default action (the browser's own search shortcut) is prevented only when the
+     * palette acts; Ctrl+Shift+K (Firefox's Web Console) stays the browser's. Caps Lock still opens it (a capital K).
      */
     onPaletteHotkey(e: KeyboardEvent): void {
       // A non-Latin layout (Ukrainian, Russian, Greek) reports its own letter for the K key, so the physical key counts
       // then; a Latin layout (Dvorak, AZERTY) keeps its own letter, so its physical K never opens the palette.
       const isK = e.key === 'k' || e.key === 'K' || (e.code === 'KeyK' && !/^[a-z]$/i.test(e.key));
-      if (!isK || !(e.ctrlKey || e.metaKey) || e.altKey || e.repeat || e.isComposing) return;
+      if (!isK || !(e.ctrlKey || e.metaKey) || e.shiftKey || e.altKey || e.repeat || e.isComposing) return;
       if (this.$refs?.paletteDialog?.open) {
         e.preventDefault();
         this.closePalette();

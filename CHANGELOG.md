@@ -25,7 +25,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - The Bulk migration list refreshes every 4 seconds only while a migration is queued or running; it loads on entering the tab, after its own actions and on Refresh.
 - A **Poll now** refused outside the operating hours now says when the next window starts.
 - `GET /api/links` lists the pairs whose Jira key or Freshworks ticket id equals `q` before the partial matches, so searching `SD-101` or `#42` (on the Synced issues page or in the command palette) is no longer crowded out by newer pairs such as `SD-1010` or `#420`.
-- Freshworks validation errors keep the provider's error code after the field name (for example `cf_category: It should be a/an String (missing_field)`), so a missing mandatory field is recognizable and gets its error hint.
+- Freshworks validation errors keep the provider's error code right after the field name and list missing mandatory fields first (for example `cf_category (missing_field): It should be a/an String; Validation failed`), so a missing mandatory field is recognizable and gets its error hint, also when a long list of allowed values runs past the 1000-character limit of the stored text.
 - A Jira trigger-filter or JQL skip of a linked pair is now logged with the pair's Freshworks ticket, so it appears in the pair's recent syncs and under the pair in the Audit logs.
 
 ### Fixed

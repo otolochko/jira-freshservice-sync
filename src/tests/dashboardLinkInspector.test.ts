@@ -129,6 +129,75 @@ test('a push, link or unlink that ends reloads the details of the pair still exp
   assert.equal(app.linkDetails.link.id, 'l1');
 });
 
+test('an unlink or retire of the expanded pair collapses it and asks for no details of the removed pair', async () => {
+  for (const action of ['unlinkLink', 'retireLink'] as const) {
+    const { app, context } = dashboard();
+    const urls: string[] = [];
+    context.apiRequest = async (url: string, init?: { method?: string }) => {
+      urls.push((init?.method || 'GET') + ' ' + url);
+      if (url.startsWith('/api/links?')) return jsonRes({ links: [], total: 0 });
+      if (url.endsWith('/details')) return jsonRes({ error: 'Sync link not found' }, 404);
+      return jsonRes({ success: true });
+    };
+    app.askConfirm = async () => true;
+    app.tab = 'links';
+    app.expandedLinkId = 'l1';
+    app.linkDetails = details();
+    await app[action](pair({ state: 'MISSING_REMOTE' }));
+    await settle();
+    assert.equal(urls.some(url => url.endsWith('/details')), false, `${action}: ${urls.join(', ')}`);
+    assert.ok(urls.includes('GET /api/links?limit=50&offset=0'), `${action} reloads the list`);
+    assert.equal(app.expandedLinkId, null, action);
+    assert.equal(app.linkDetails, null, action);
+    assert.equal(app.linkDetailsError, '', action);
+    assert.equal(app.linkLastPush.tone, 'success', action);
+  }
+});
+
+test('a refused unlink keeps the pair expanded and reloads its details', async () => {
+  const { app, context } = dashboard();
+  const urls: string[] = [];
+  context.apiRequest = async (url: string, init?: { method?: string }) => {
+    urls.push((init?.method || 'GET') + ' ' + url);
+    if (url.startsWith('/api/links?')) return jsonRes({ links: [pair()], total: 1 });
+    if (url.endsWith('/details')) return jsonRes(details());
+    return jsonRes({ error: 'The pair changed' }, 409);
+  };
+  app.askConfirm = async () => true;
+  app.tab = 'links';
+  app.expandedLinkId = 'l1';
+  await app.unlinkLink(pair());
+  await settle();
+  assert.ok(urls.includes('GET /api/links/l1/details'), urls.join(', '));
+  assert.equal(app.expandedLinkId, 'l1');
+  assert.equal(app.linkLastPush.tone, 'failed');
+});
+
+test('a failed load after openLinksForPair uses the request up: a later load does not expand the pair', async () => {
+  const { app, context, errors } = dashboard();
+  const urls: string[] = [];
+  let fail = true;
+  context.apiRequest = async (url: string) => {
+    urls.push(url);
+    if (url.startsWith('/api/links?')) return fail ? jsonRes({ error: 'boom' }, 500) : jsonRes({ links: [pair()], total: 1 });
+    return jsonRes(details());
+  };
+  app.tab = 'links';
+  app.openLinksForPair(pair());
+  await settle();
+  assert.equal(app.linksError, true);
+  assert.equal(app.linksOpenPairId, '');
+  assert.equal(app.expandedLinkId, null);
+  assert.ok(errors.length >= 1);
+  fail = false;
+  urls.length = 0;
+  await app.fetchLinks();
+  await settle();
+  assert.deepEqual(urls, ['/api/links?limit=50&offset=0&q=SD-1&integrationId=i1']);
+  assert.equal(app.expandedLinkId, null);
+  assert.equal(app.linkDetails, null);
+});
+
 test('openLinksForPair from another tab expands the pair once the entered page lists it', async () => {
   const { app, context } = dashboard();
   const urls: string[] = [];
