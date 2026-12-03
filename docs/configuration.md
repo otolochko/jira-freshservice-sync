@@ -278,6 +278,9 @@ export interface IntegrationRule {
   freshCustomFieldForIssueKey?: string;
   freshResolveFields?: FreshResolveField[];
   freshBypassMandatoryOnResolve?: boolean;
+  jiraTransitionFields?: JiraTransitionField[];
+  jiraTransitionPaths?: JiraTransitionPath[];
+  freshClosedStatuses?: number[];
   filterJiraJql?: string;
   triggerFilters?: TriggerFiltersConfig;
   workingOnWeekends?: boolean;
@@ -397,8 +400,9 @@ export interface StatusMappingItem {
 }
 ```
 
-- **Freshworks Status Codes**: `2` (Open), `3` (Pending), `4` (Resolved), `5` (Closed).
-- **Initial Creation Default (`isCreationDefault`)**: Exactly one mapping entry can be designated as `isCreationDefault: true`. When a new ticket is generated from a Jira issue, [`resolveJiraStatusToFresh`](../src/services/sync/statusPriorityMapping.ts) assigns this default initial status (a mapping with `direction: 'FRESH_TO_JIRA'` is not used as the creation default), ensuring proper ticket intake lifecycle without triggering premature workflow transitions.
+- **Freshworks Status Codes**: the defaults are `2` (Open), `3` (Pending), `4` (Resolved), `5` (Closed). Custom statuses of the Freshworks account have their own codes, from `6` up (Freshdesk can also use larger codes such as `9000`). `freshStatus` accepts any positive integer (or digit string). The rule editor offers the statuses of the rule's Freshworks connection (`statuses` of [`GET /api/fresh/metadata`](api-reference.md#get-apifreshmetadata), read from the `status` ticket field; Freshdesk statuses use the agent label), or the four defaults while they cannot be loaded; **+ Custom** on a row types a code instead. A saved code the connection does not offer stays selected as `Status N (not found)`. A Freshworks code without a row is not mapped to Jira (`2`–`5` fall back to To Do / In Progress / Done, a custom code leaves the Jira status unchanged).
+- **Direction (`direction`)**: per row, `BIDIRECTIONAL` (also when unset), `JIRA_TO_FRESH` (the row is used only for Jira → Freshworks) or `FRESH_TO_JIRA` (only for Freshworks → Jira). Freshworks → Jira uses the first row with the ticket's code whose direction is not `JIRA_TO_FRESH`; Jira → Freshworks the first row with the issue's status whose direction is not `FRESH_TO_JIRA`. The rule editor shows the three direction buttons on every status and priority row and never sends an empty direction.
+- **Initial Creation Default (`isCreationDefault`)**: Exactly one mapping entry can be designated as `isCreationDefault: true`. When a new ticket is generated from a Jira issue, [`resolveJiraStatusToFresh`](../src/services/sync/statusPriorityMapping.ts) assigns this default initial status, ensuring proper ticket intake lifecycle without triggering premature workflow transitions. A row with `direction: 'FRESH_TO_JIRA'` is ignored as the creation default (the next default row that allows Jira → Freshworks is used, else the row of the issue's status); the editor disables **Set Default** on such a row and warns on a default row switched to that direction.
 
 ```json
 [
@@ -424,12 +428,78 @@ A Freshservice instance can reject `{ "status": 4 }` with HTTP 400 (for example 
 - **Existing values are kept**: a field that already has a value in the ticket is not overwritten, and a field mapping that sets the same field in that update wins over the fixed value.
 - **`freshBypassMandatoryOnResolve`**: sends `?bypass_mandatory=true` with that update. Freshservice only; it needs an admin API key and skips mandatory fields and business rules.
 - Required fields differ per instance, and business rules are only visible in the 400 response, so the fields to configure must be found by trying a resolve on the instance.
+- Only codes `4` and `5` trigger these fields. A custom status listed in `freshClosedStatuses` ([3.5.4](#354-custom-closed-statuses-freshclosedstatuses)) does not.
+
+#### 3.5.2 Jira Transition Fields (`jiraTransitionFields`)
+A Jira transition can open a screen with required fields (for example `resolution` on a Resolve transition); a transition sent without them fails with HTTP 400. These rows give the fields to send with the transition into a Jira status (stored as JSON in `jira_transition_fields`):
+
+```json
+{
+  "jiraTransitionFields": [
+    { "jiraStatus": "Done", "field": "resolution", "value": "Done" },
+    { "jiraStatus": "Done", "field": "customfield_10116", "value": "Freshworks #{{freshId}}" }
+  ]
+}
+```
+
+- **When they apply**: whenever a Freshworks → Jira update or creation moves the issue into `jiraStatus` (case-insensitive): a status change, the initial status of a new issue and its post-create resume. A row also applies when a [transition path](#353-multi-step-jira-transitions-jiratransitionpaths) passes through that status. Sub-tasks are not covered (their transitions are unchanged, see [Sync Engine §12](sync-engine.md#12-subtask--task-sync)).
+- **Only fields on the transition screen**: the engine reads the issue's transitions with their screen fields (`expand=transitions.fields`). A configured field that is not on the screen of the transition used is not sent; an update names it in its `UPDATE_ISSUE` log entry (`transition fields not on the Jira transition screen: …`).
+- **Existing values are kept**: a field that already has a value on the issue (not `null`, `''` or `[]`) is not sent.
+- **Value**: fixed text. `{{freshId}}` is replaced with the Freshworks ticket ID. A value that parses as a JSON object or array (after trimming, starting with `{` or `[`) is sent as is. Any other text is shaped by the field's schema on the screen:
+
+  | Screen field schema | Sent |
+  |---|---|
+  | `resolution`, `priority`, `securitylevel`, `option`, `option-with-child`, and arrays of `option`, `component`, `version`, when the screen lists `allowedValues` | the allowed value whose name, value or ID equals the text (case-insensitive), as `{ "id": "…" }` (in an array for array fields); no match: the field is not sent and the update log names it (`transition fields with a value the Jira transition screen does not allow: …`) |
+  | `resolution`, `priority`, `securitylevel` without `allowedValues` | `{ "name": text }` |
+  | `option`, `option-with-child` without `allowedValues` | `{ "value": text }` |
+  | array of `option` / `string` (labels) / `component` or `version` without `allowedValues` | `[{ "value": text }]` / `[text]` / `[{ "name": text }]` |
+  | `user` | `{ "accountId": text }` |
+  | `number` | the number, or the text when it is not one |
+  | `string` with a `…:textarea` custom type, or the `environment` field | the text as an ADF document |
+  | anything else | the text |
+
+- **Several transitions into one status** (for example a global *Completed* without a screen and a *Resolve* with a required resolution): transitions with a required screen field (without a default) that would stay empty are dropped, unless that drops all of them; then the transition whose screen holds the most configured fields wins; a tie keeps Jira's order.
+- **Validation** (`POST /api/integrations`, `400`): at most 20 rows; each field once per status (case-insensitive); `jiraStatus` and `field` not blank and at most 255 characters, `field` a Jira field ID (`A–Z`, `a–z`, `0–9`, `_`, `.`, `-`); `value` not blank and at most 2000 characters. `status`, `summary`, `description`, `issuetype`, `project` and `comment` are rejected because the engine owns them.
+- **Without a row or a path for the status** the transition works as before: the first transition whose destination status (else whose name) matches, without fields.
+- **Echo**: the values a transition writes are not recorded as written by the hub. When the field is mapped Jira → Freshworks, the next Jira → Freshworks poll copies it to Freshworks once, the same as a change made by a workflow post-function; after that both sides are stable ([Project Pitfalls §30](project-pitfalls.md#30-jira-transitions-fields-paths-and-partial-chains)).
+
+#### 3.5.3 Multi-step Jira Transitions (`jiraTransitionPaths`)
+Some workflows have no direct transition between two statuses (To Do → Done only through In Progress). A path names the intermediate statuses to walk, in order (stored as JSON in `jira_transition_paths`):
+
+```json
+{
+  "jiraTransitionPaths": [
+    { "jiraStatus": "Done", "via": ["In Progress", "In Review"] }
+  ]
+}
+```
+
+- **Used only without a direct transition**: before every step the engine looks for a transition into `jiraStatus` and takes it when there is one. Otherwise it moves to the furthest intermediate status after the current one that a transition leads to directly (matched by the destination status name, never by the transition name), and looks again. An issue already in an intermediate status continues from there. At most `via.length + 1` transitions (three) are made.
+- **Each step is a real transition**: its validators, conditions and post-functions run (for example an assignee set on *Start progress*), and the [transition fields](#352-jira-transition-fields-jiratransitionfields) configured for the intermediate status are sent with it.
+- **No way on**: when no step can continue, an update fails with `No Jira transition to status Done for KEY`, followed by ` (stopped at "In Progress" after 1 transition)` when steps were made, and the job is retried like other errors. For a new issue the failure is logged (`Initial status transition to "Done" is not available in the Jira workflow for KEY; …`) and the issue keeps the status it reached. The dashboard's error hint for both opens **Status matrix → Jira transition paths**.
+- **A chain that stops part way** (no further transition, or an HTTP 400, 5xx, network error or 429 on a later step): the status reached is recorded as the Jira baseline, so the next Jira → Freshworks poll does not copy the intermediate status to Freshworks, and the pair is marked as having an unfinished transition (`pendingJiraTransition`; Synced issues shows it as pending work and offers no push from Jira meanwhile). The next Freshworks → Jira run of the pair (the retry, discovery, the active sweep or a rule **Resync**, which takes the Freshworks side while the mark is set) finishes the chain into the status the ticket maps to at that moment, also under `JIRA_WINS` or when a post-function changed other Jira fields under `LAST_WINS`; without a mapped status the mark is only cleared. If someone moves the Jira issue to another status meanwhile, that change is Jira's: the mark is cleared instead and the change syncs as usual. Until then a Jira → Freshworks run, even a forced one, does not copy the intermediate status. A 429 parks the job as usual, without using an attempt. For a new issue, an error on a later step (400, 5xx, network, 429) records the reached status the same way and the post-create resume continues from it; a missing transition is logged as above.
+- **Validation** (`400`): at most 20 rows, one per target status (case-insensitive); `via` holds one or two names, which differ from each other and from the target; every name is not blank and at most 255 characters.
+- Sub-tasks are not covered.
+
+#### 3.5.4 Custom Closed Statuses (`freshClosedStatuses`)
+Custom Freshworks status codes that the [linked-record sweep](polling.md#linked-record-checks) counts as closed, besides Resolved (`4`) and Closed (`5`) (stored as JSON in `fresh_closed_statuses`):
+
+```json
+{ "freshClosedStatuses": [6, 9000] }
+```
+
+- A pair is in the closed sweep group (and shown `CLOSED` on Synced issues) when its Freshworks ticket was last seen in `4`, `5` or one of these codes **and** its Jira issue in a status of the Done category. Closedness is never derived from status labels.
+- That is all these codes do: `freshResolveFields` and `freshBypassMandatoryOnResolve` still apply only to `4` and `5`.
+- **Validation** (`400`): integers of 6 or more (digit strings are accepted), at most 50; duplicates are removed and the list is stored sorted.
+
+The three settings above are optional; an omitted property keeps the stored value on an edit, and `[]` clears it. They are exported and imported with the rule ([Migration](migration.md#sync-hub-exportimport)); an external import of a rule ([`POST /api/integrations/import/external`](api-reference.md#post-apiintegrationsimportexternal)) saves them empty, like `freshResolveFields`, also when it replaces an existing rule.
 
 ### 3.6 Priority Mappings (`priorityMappings`)
 Modeled by [`PriorityMappingItem`](../src/types/index.ts).
 
 - **Freshworks Priority Codes**: `1` (Low), `2` (Medium), `3` (High), `4` (Urgent).
 - Maps textual Jira priorities (e.g., `Highest`, `High`, `Medium`, `Low`, `Lowest`) to numeric Freshworks priorities.
+- `direction` per row works as for status mappings: `BIDIRECTIONAL` (also when unset), `JIRA_TO_FRESH` or `FRESH_TO_JIRA`.
 
 ```json
 [
@@ -574,7 +644,7 @@ Modeled by [`IssueLinkingConfig`](../src/types/index.ts).
 | `workingOnWeekends` | `true` | Set `false` to postpone automatic processing on Saturday/Sunday (UTC). |
 | `workingHoursFrom`, `workingHoursTo` | Unset | UTC `HH:mm` window, start inclusive and end exclusive. Both values are needed; overnight windows such as `22:00`–`06:00` are supported; equal values mean no hour restriction (weekend setting still applies). |
 | `resyncChecks` | `false` | Sweep active linked pairs every cycle, whatever `linkedSweep.activeIntervalMinutes` says. Closed pairs keep their own interval. |
-| `linkedSweep` | Active: enabled, 15 min. Closed: enabled, 1440 min | Linked-record sweep per group: `activeEnabled`, `activeIntervalMinutes`, `closedEnabled`, `closedIntervalMinutes` (1–10080 minutes). A pair is closed when the Freshworks ticket is Resolved/Closed and the Jira issue is in a Done status; see [Scheduled Synchronization](polling.md#linked-record-checks). In the wizard: "Re-check linked tickets"; "Every check" for active tickets sets `resyncChecks`. |
+| `linkedSweep` | Active: enabled, 15 min. Closed: enabled, 1440 min | Linked-record sweep per group: `activeEnabled`, `activeIntervalMinutes`, `closedEnabled`, `closedIntervalMinutes` (1–10080 minutes). A pair is closed when the Freshworks ticket is Resolved/Closed or in one of the rule's `freshClosedStatuses` ([3.5.4](#354-custom-closed-statuses-freshclosedstatuses)) and the Jira issue is in a Done status; see [Scheduled Synchronization](polling.md#linked-record-checks). In the wizard: "Re-check linked tickets"; "Every check" for active tickets sets `resyncChecks`. |
 | `pollingIntervalSeconds` | `120` | Discovery interval in seconds; API accepts integers 30–86400. Omitted edits preserve the stored value. |
 
 Outside the operating window, `ScheduleDeferredError` causes the queue to postpone the job until the next allowed time without consuming a retry attempt. Manual sync and historical migration bypass schedule checks. Rule enablement, direction, and trigger filters still apply (trigger filters except for the run that completes a recovered creation, see [Project Pitfalls §5](project-pitfalls.md#5-creation-snapshots-and-recovery)).
@@ -602,8 +672,8 @@ The web dashboard UI includes an interactive 6-stage setup modal ([`public/index
 1. **Stage 1 — General & Direction**: Choose the **Jira connection** and the **Freshworks connection** (create them first on the **Connections** tab; the project, issue type, status, priority, user and field pickers load their options from the selected connections and reload when the selection changes). Then configure rule name, target Jira Project Key (e.g., `IT`), Jira Issue Type (e.g., `Incident`), sync direction (`BIDIRECTIONAL`, `JIRA_TO_FRESH`, `FRESH_TO_JIRA`), and conflict resolution strategy (`LAST_WINS`, `JIRA_WINS`, `FRESH_WINS`). Wizard labels name the platform of the selected Freshworks connection (Freshservice or Freshdesk). The Freshworks ticket type list comes from that connection's `ticket_type` field; only Freshservice falls back to `Incident` / `Service Request` while metadata is unavailable. A saved type the connection does not offer stays selected but is marked as not available, with a warning. Switching from one Freshworks connection to another clears the ticket type, department and group, because they belong to one instance; assigning a first connection to a rule keeps them.
 2. **Stage 2 — Features, Subtasks & Linking**: Toggle synchronization for comments & private notes, file attachments, Jira clickable remote web links, and subtask-to-task mirroring with Jira subtask type name definition.
 3. **Stage 3 — Trigger Filters**: Define dual-column qualification criteria for Jira (left) and Freshworks (right) partitioned into `ALL`, `NEW items`, and `SYNCED items` lifecycle scopes, with optional AND/OR groups.
-4. **Stage 4 — Status Mapping Matrix**: Dynamic row builder pairing Jira statuses (dropdown with project statuses) with Freshworks status codes (`2: Open`, `3: Pending`, `4: Resolved`, `5: Closed`). Includes a **"Set Default"** toggle to designate the initial creation status. Below the matrix, a **"Fields on resolve / close"** block edits `freshResolveFields` and the **"Bypass mandatory fields"** checkbox (see [3.5.1](#351-resolve-and-close-fields-freshresolvefields-freshbypassmandatoryonresolve)).
-5. **Stage 5 — Priority Mapping Matrix**: Define mappings between Jira priority names (dropdown with project priorities) and Freshworks priority numbers (`1: Low`, `2: Medium`, `3: High`, `4: Urgent`).
+4. **Stage 4 — Status Mapping Matrix**: Dynamic row builder pairing Jira statuses (dropdown with project statuses) with Freshworks statuses (the connection's statuses, custom ones included, as `N - Name`; the defaults `2 - Open` to `5 - Closed` while they cannot be loaded; **+ Custom** types a code). Each row has three direction buttons (Freshworks → Jira only, both, Jira → Freshworks only; see [3.5](#35-status-mappings-statusmappings)) and a **"Set Default"** toggle to designate the initial creation status, disabled on a Freshworks → Jira only row. Below the matrix: a **"Fields on resolve / close"** block edits `freshResolveFields` and the **"Bypass mandatory fields"** checkbox (see [3.5.1](#351-resolve-and-close-fields-freshresolvefields-freshbypassmandatoryonresolve)); **"Custom statuses counted as closed (linked sweep)"** ticks the connection's custom statuses or adds a code (`freshClosedStatuses`, [3.5.4](#354-custom-closed-statuses-freshclosedstatuses)); **"Jira transition fields"** (Jira status, field ID, value; [3.5.2](#352-jira-transition-fields-jiratransitionfields)) and **"Jira transition paths"** (target status, first through, then through; [3.5.3](#353-multi-step-jira-transitions-jiratransitionpaths)), whose status inputs suggest the project's statuses and accept any name. The add buttons stop at the API limits (20 rows, 50 codes). A save rejected for one of these lists, or for the status mappings, opens this stage (priority mappings open Stage 5).
+5. **Stage 5 — Priority Mapping Matrix**: Define mappings between Jira priority names (dropdown with project priorities) and Freshworks priority numbers (`1: Low`, `2: Medium`, `3: High`, `4: Urgent`), each row with the same three direction buttons as the status rows.
 6. **Stage 6 — Field Mappings**: Map standard and custom fields (e.g., `summary` ⟷ `subject`, `description` ⟷ `description`, `customfield_10010` ⟷ `cf_asset_tag`) along with individual sync direction controls (`↔`, `→`, `←`).
 
 ### 4.1 Rule templates
@@ -633,7 +703,7 @@ The **Auto-map** button (Stages 4–6) needs both connections, the project key a
 
   Freshworks → Jira writes raw values, which Jira select fields reject, so selects are downgraded to `JIRA_TO_FRESH` (and skipped for `FRESH_TO_JIRA` rules); see [Project Pitfalls §9](project-pitfalls.md#9-freshworks--jira-custom-field-values-are-written-raw).
 - **Option values**: Jira select options are matched to Freshworks dropdown choices by normalised name; a `valueMapping` row is added only when the spellings differ beyond case. Unmatched options are listed as skipped (they would pass through unchanged).
-- **Statuses** map to Freshworks `2`–`5` by keyword (open/new/to do/backlog → 2; pending/waiting/on hold/blocked → 3; resolved/done/fixed → 4; closed/cancelled/rejected/declined/won't do → 5), else by Jira status category. The preferred Jira status for each code comes first, because Freshworks → Jira uses the first matching row.
+- **Statuses**: a Jira status whose name equals the label of a Freshworks status of the connection after normalisation (custom statuses included; Freshdesk's agent label) maps to that code, so a custom status literally named like a Jira status (for example *Waiting on Customer*) wins over the keyword code. Other Jira statuses map to Freshworks `2`–`5` by keyword (open/new/to do/backlog → 2; pending/waiting/on hold/blocked → 3; resolved/done/fixed → 4; closed/cancelled/rejected/declined/won't do → 5), else by Jira status category. The preferred Jira status for each code comes first (name matches before keywords), because Freshworks → Jira uses the first matching row; the suggested creation default is the first row with code `2`. Suggested rows carry no direction (both directions).
 - **Priorities** use the engine's own name rules (`resolveJiraPriorityToFresh`).
 
 Adding mappings to a rule that already has links changes its mapping signature, so the next sync re-sends the newly mapped fields once — the same as a manual edit.
@@ -642,7 +712,7 @@ Adding mappings to a rule that already has links changes its mapping signature, 
 
 **Duplicate** on a rule row opens the wizard on a copy of the rule, titled *Duplicate integration rule*: the same connections, project, issue type, mappings, filters and schedule, named `<name> (copy)`, without an `id` and with `enabled: false`. Saving creates a new rule and leaves the original unchanged. The template picker is hidden for a copy, and the original's ignored records ([Sync Engine §17](sync-engine.md#17-manual-link-unlink--ignored-records)) are not copied. Enable the copy only after changing what it matches (project, issue type or trigger filters): while it matches the same records, it skips every record the original links and competes with it for new ones ([Project Pitfalls §19](project-pitfalls.md#19-dashboard-frontend)).
 
-Closing the wizard with unsaved changes (a backdrop click, Esc, the X button, **Cancel** or **Open connections**) asks *Discard unsaved changes?* and lists the changed stages; **Keep editing** returns to the form and **Discard changes** closes it. The comparison uses the body the save would send, so edits the save drops anyway (spaces around filter values, empty resolve-field rows) and values the editor fills in by itself (field-mapping defaults, a select picking the same option again) do not count. A successful save closes the wizard without asking.
+Closing the wizard with unsaved changes (a backdrop click, Esc, the X button, **Cancel** or **Open connections**) asks *Discard unsaved changes?* and lists the changed stages; **Keep editing** returns to the form and **Discard changes** closes it. The comparison uses the body the save would send, so edits the save drops anyway (spaces around filter values, empty resolve-field, transition-field and transition-path rows) and values the editor fills in by itself (field-mapping defaults, a select picking the same option again, a status or priority direction left unset, which reads as both directions, the **+ Custom** toggle) do not count. A successful save closes the wizard without asking.
 
 ---
 

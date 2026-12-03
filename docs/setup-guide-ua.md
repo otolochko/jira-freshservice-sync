@@ -327,7 +327,7 @@ Enable the integration after creating and selecting both connections. In the fir
 
 The first run checks roughly the last five minutes. Use Bulk Migration for older unlinked tickets. Subsequent cycles use the SQLite checkpoint and pick up changes after downtime. A page read error does not advance progress.
 
-Linked records are also re-checked on a timer set under **Re-check linked tickets** in the integration: active tickets every 15 minutes by default (or **Every check**), closed tickets (Freshworks Resolved/Closed and Jira Done) every 24 hours by default. Either group can be switched off. View progress and read errors under **Settings → Scheduled Sync** or with an authorized `GET /api/polling/status` request.
+Linked records are also re-checked on a timer set under **Re-check linked tickets** in the integration: active tickets every 15 minutes by default (or **Every check**), closed tickets (Freshworks Resolved/Closed, or a custom status ticked under **Custom statuses counted as closed** in the Status matrix, and Jira Done) every 24 hours by default. Either group can be switched off. View progress and read errors under **Settings → Scheduled Sync** or with an authorized `GET /api/polling/status` request.
 
 Jira and Freshworks webhooks and a public callback URL are no longer needed. The old `/api/webhooks/*` routes return 404. See [Scheduled Synchronization](polling.md) for details.
 
@@ -387,7 +387,15 @@ Map statuses between systems. For example, the following values may be used if t
 | Done | → | `4` (Resolved) |
 | Closed | → | `5` (Closed) |
 
-One status can be marked **Creation Default** for new records.
+One status can be marked **Creation Default** for new records. The Freshworks list shows the statuses of the selected connection, custom ones included; **+ Custom** accepts a status code. Each row has a direction (both ways, Freshworks → Jira only, Jira → Freshworks only); a Freshworks → Jira only row cannot be the creation default.
+
+Below the matrix, optional blocks:
+
+- **Custom statuses counted as closed (linked sweep)**: custom Freshworks statuses whose pairs are re-checked on the closed-ticket schedule.
+- **Jira transition fields**: fields the Jira transition into a status needs on its screen (for example `resolution` = `Done` for *Done*).
+- **Jira transition paths**: intermediate statuses for a Jira workflow without a direct transition (for example *Done* through *In Progress*).
+
+See [Configuration §3.5](configuration.md#35-status-mappings-statusmappings).
 
 ### Step 5 — Priority matrix
 

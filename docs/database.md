@@ -75,6 +75,9 @@ erDiagram
         TEXT jira_unflagged_comment_visibility "INTERNAL | PUBLIC for unflagged Jira comments"
         TEXT fresh_resolve_fields "JSON array of FreshResolveField"
         INTEGER fresh_bypass_mandatory_on_resolve "Flag: 1 sends bypass_mandatory=true on resolve"
+        TEXT jira_transition_fields "JSON array of JiraTransitionField"
+        TEXT jira_transition_paths "JSON array of JiraTransitionPath"
+        TEXT fresh_closed_statuses "JSON array of custom closed Freshworks codes"
         TEXT trigger_filters "JSON TriggerFiltersConfig object"
         TEXT jira_custom_field_for_ticket_id "Jira custom field key for Fresh ticket ID"
         TEXT fresh_custom_field_for_issue_key "Fresh custom field key for Jira issue key"
@@ -323,6 +326,9 @@ Databases created before the removal of the cosmetic rule group label keep an un
 | `fresh_custom_field_for_issue_key`| `TEXT` | `NULL` | `NULL` | Freshworks custom field key storing the Jira Issue Key (e.g. `'thirdparty_ticket_id'`). |
 | `fresh_resolve_fields` | `TEXT` | `NULL` | `'[]'` | JSON array of [`FreshResolveField`](../src/types/index.ts): fields sent with status 4/5 on a Jira → Freshworks update. |
 | `fresh_bypass_mandatory_on_resolve` | `INTEGER` | `NOT NULL` | `0` | Boolean flag (`1`/`0`) sending `bypass_mandatory=true` on that update (Freshservice only). |
+| `jira_transition_fields` | `TEXT` | `NULL` (added via `ensureColumn`) | `'[]'` | JSON array of [`JiraTransitionField`](../src/types/index.ts): fields sent with the Jira transition into a status on Freshworks → Jira updates and creations. `NULL` or empty reads as `[]`. |
+| `jira_transition_paths` | `TEXT` | `NULL` (added via `ensureColumn`) | `'[]'` | JSON array of [`JiraTransitionPath`](../src/types/index.ts): intermediate statuses walked when the workflow has no direct transition. `NULL` or empty reads as `[]`. |
+| `fresh_closed_statuses` | `TEXT` | `NULL` (added via `ensureColumn`) | `'[]'` | JSON array of custom Freshworks status codes the linked-record sweep counts as closed besides 4 and 5. `NULL` or empty reads as `[]`. |
 | `status_mappings` | `TEXT` | `NULL` | `'[]'` | JSON array of [`StatusMappingItem`](../src/types/index.ts). |
 | `priority_mappings` | `TEXT` | `NULL` | `'[]'` | JSON array of [`PriorityMappingItem`](../src/types/index.ts). |
 | `user_sync` | `TEXT` | `NULL` | `'{"autoMapByEmail":true,"userMappings":[]}'` | JSON serialized [`UserSyncConfig`](../src/types/index.ts). |
@@ -700,6 +706,19 @@ export interface PriorityMappingItem {
   direction?: SyncDirection;
 }
 
+/** A field sent with the Jira transition into `jiraStatus` (Freshworks -> Jira updates and creations). */
+export interface JiraTransitionField {
+  jiraStatus: string; // Destination Jira status name, case-insensitive; also applies when a path passes through it
+  field: string; // Jira field id as on the transition screen: resolution, assignee, customfield_10116
+  value: string; // Text shaped by the screen's field schema; a JSON object or array is sent as is; {{freshId}} is replaced
+}
+
+/** Intermediate statuses walked, in order, when the Jira workflow has no direct transition into `jiraStatus`. */
+export interface JiraTransitionPath {
+  jiraStatus: string;
+  via: string[]; // One or two intermediate status names (at most three transitions in total)
+}
+
 export interface UserMappingItem {
   jiraAccountId: string;
   jiraEmail?: string;
@@ -809,6 +828,13 @@ export interface IntegrationRule {
   freshResolveFields?: FreshResolveField[]; // Sent with that status; never overwrites a value already in the ticket
   freshBypassMandatoryOnResolve?: boolean; // Freshservice only: send bypass_mandatory=true (admin API key)
 
+  // Freshworks -> Jira status transitions
+  jiraTransitionFields?: JiraTransitionField[]; // Sent with the transition into a status; only fields on its screen, never overwriting a value
+  jiraTransitionPaths?: JiraTransitionPath[]; // Intermediate statuses used when no direct transition exists
+
+  /** Custom Freshworks status codes the linked sweep counts as closed, besides Resolved (4) and Closed (5). */
+  freshClosedStatuses?: number[];
+
   // Filtering
   filterJiraJql?: string; // JQL query
   triggerFilters?: TriggerFiltersConfig;
@@ -863,6 +889,7 @@ export interface SyncLinkMetadata {
   pendingCreationRecovery?: 'JIRA_TO_FRESH' | 'FRESH_TO_JIRA'; // Remote creation with an unconfirmed outcome
   creationRecoveryNeedsReview?: true; // Recovered Jira issue needs an operator to select a field sync source
   pendingPostCreate?: boolean; // Initial Jira status transition has not run yet
+  pendingJiraTransition?: true; // A Jira transition path stopped part way; the next Freshworks -> Jira run finishes it into the mapped status
   pendingJiraDescription?: { expectedHash: string }; // Jira issue created without its inline images
   omittedDescriptionImages?: string[]; // Freshworks description images written to Jira as "[Image omitted]", in order
   transferredDescriptionImages?: Array<[string, string, string?]>; // [omittedImageKey, Jira filename, Jira attachment id] of the description images transferred to Jira (no id in entries recorded before JFSHD-105)
@@ -996,6 +1023,9 @@ ensureColumn('integrations', 'technical_signatures_enabled', 'INTEGER NOT NULL D
 ensureColumn('integrations', 'jira_unflagged_comment_visibility', "TEXT NOT NULL DEFAULT 'INTERNAL'");
 ensureColumn('integrations', 'fresh_resolve_fields', "TEXT DEFAULT '[]'");
 ensureColumn('integrations', 'fresh_bypass_mandatory_on_resolve', 'INTEGER NOT NULL DEFAULT 0');
+ensureColumn('integrations', 'jira_transition_fields', "TEXT DEFAULT '[]'");
+ensureColumn('integrations', 'jira_transition_paths', "TEXT DEFAULT '[]'");
+ensureColumn('integrations', 'fresh_closed_statuses', "TEXT DEFAULT '[]'");
 ensureColumn('integrations', 'trigger_filters', "TEXT DEFAULT '{\"jiraFilters\":[],\"freshFilters\":[]}'");
 ensureColumn('integrations', 'jira_custom_field_for_ticket_id', 'TEXT');
 ensureColumn('integrations', 'fresh_custom_field_for_issue_key', 'TEXT');

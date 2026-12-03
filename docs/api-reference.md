@@ -1327,6 +1327,8 @@ Fetches live Freshworks metadata in parallel:
 3. Departments list (`/api/v2/departments`)
 4. Support groups (`/api/v2/groups`)
 
+`statuses` is derived from the `status` ticket field (no extra request): every choice with a positive integer code and a label, custom statuses included, once per code, sorted by code. Freshservice choices (`[{ "id": 2, "value": "Open" }, ...]`), Freshdesk choices (`{ "2": ["Open", "Open"], "6": ["Waiting on Customer", "Awaiting your Reply"], ... }`, the first (agent) label is used) and `{ "<code>": "label" }` maps are read. It is `[]` when the account exposes no `status` field. The rule editor offers these statuses in the Status matrix.
+
 - **Method**: `GET`
 - **Path**: `/api/fresh/metadata`
 - **Query Parameters**: `connectionId` (string, required): Freshworks connection ID
@@ -1397,6 +1399,12 @@ Fetches live Freshworks metadata in parallel:
     "groups": [
       { "id": 19000078901, "name": "Tier 1 Service Desk" },
       { "id": 19000078902, "name": "Cloud Platform Team" }
+    ],
+    "statuses": [
+      { "id": 2, "name": "Open" },
+      { "id": 3, "name": "Pending" },
+      { "id": 4, "name": "Resolved" },
+      { "id": 5, "name": "Closed" }
     ]
   }
   ```
@@ -1620,6 +1628,9 @@ Creates a new integration rule or updates an existing rule (upsert). This is not
 | `technicalSignaturesEnabled` | boolean | No | `true` | Add technical signatures to new synced comments and Freshworks attachment notes; omitted edits preserve the existing value |
 | `freshResolveFields` | `{ field, value }[]` | No | `[]` | At most 20 Freshworks fields sent with the status when a Jira → Freshworks update sets Resolved (4) or Closed (5). `field` and `value` must not be blank; `{{jiraKey}}` in `value` is replaced with the issue key. `status`, `subject`, `title` and `description` are rejected. Omitted edits preserve the existing value |
 | `freshBypassMandatoryOnResolve` | boolean | No | `false` | Send `bypass_mandatory=true` on that same update (Freshservice only; needs an admin API key). Omitted edits preserve the existing value |
+| `jiraTransitionFields` | `{ jiraStatus, field, value }[]` | No | `[]` | At most 20 Jira fields sent with the transition into `jiraStatus` (Freshworks → Jira updates and creations, also as an intermediate status of a path; not sub-tasks). Only fields on the transition screen are sent, never over a value the issue already has; `value` is shaped by the screen schema, a JSON object or array is sent as is, `{{freshId}}` is replaced with the ticket ID. `jiraStatus` and `field` not blank, at most 255 characters, `field` matching `^[A-Za-z0-9_.-]+$`; `value` not blank, at most 2000 characters; each field once per status (case-insensitive). `status`, `summary`, `description`, `issuetype`, `project` and `comment` are rejected. Omitted edits preserve the existing value. See [Configuration §3.5.2](configuration.md#352-jira-transition-fields-jiratransitionfields) |
+| `jiraTransitionPaths` | `{ jiraStatus, via }[]` | No | `[]` | At most 20 paths, one per target status (case-insensitive): `via` holds one or two intermediate status names, distinct and different from the target (each at most 255 characters), walked in order when the workflow has no direct transition into `jiraStatus` (at most three transitions). Omitted edits preserve the existing value. See [Configuration §3.5.3](configuration.md#353-multi-step-jira-transitions-jiratransitionpaths) |
+| `freshClosedStatuses` | integer[] | No | `[]` | Custom Freshworks status codes (6 or more; digit strings accepted) that the linked-record sweep counts as closed besides 4 and 5; at most 50, stored deduplicated and sorted. Resolve fields still apply only to 4 and 5. Omitted edits preserve the existing value. See [Configuration §3.5.4](configuration.md#354-custom-closed-statuses-freshclosedstatuses) |
 | `workingOnWeekends` | boolean | No | `true` | Permit automatic processing on weekends (UTC) |
 | `workingHoursFrom`, `workingHoursTo` | string | No | Unset | UTC `HH:mm` operating window; both values are needed |
 | `resyncChecks` | boolean | No | `false` | Sweep active linked pairs every polling cycle, whatever `linkedSweep.activeIntervalMinutes` says |
@@ -1649,10 +1660,18 @@ Technical signatures apply only to future messages. Disabling them requires corr
     { "field": "resolution_notes", "value": "Resolved in Jira {{jiraKey}}" }
   ],
   "freshBypassMandatoryOnResolve": false,
+  "jiraTransitionFields": [
+    { "jiraStatus": "Done", "field": "resolution", "value": "Done" }
+  ],
+  "jiraTransitionPaths": [
+    { "jiraStatus": "Done", "via": ["In Progress"] }
+  ],
+  "freshClosedStatuses": [6],
   "statusMappings": [
     { "jiraStatus": "To Do", "freshStatus": 2, "isCreationDefault": true },
     { "jiraStatus": "In Progress", "freshStatus": 3 },
-    { "jiraStatus": "Done", "freshStatus": 4 }
+    { "jiraStatus": "Done", "freshStatus": 4 },
+    { "jiraStatus": "Waiting for customer", "freshStatus": 6, "direction": "FRESH_TO_JIRA" }
   ],
   "priorityMappings": [
     { "jiraPriority": "Low", "freshPriority": 1 },
@@ -1876,7 +1895,7 @@ Starter rule templates for the setup wizard: `itsm-incident`, `service-request` 
 
 ### POST /api/integrations/auto-map
 
-Suggests mappings for a rule from live metadata. Nothing is saved; the wizard adds the suggestions as unsaved rows. Reads the Jira project (statuses, priorities, issue types), the Jira create screen of the issue type (`createmeta`, for writable fields and option values) and the Freshworks ticket fields.
+Suggests mappings for a rule from live metadata. Nothing is saved; the wizard adds the suggestions as unsaved rows. Reads the Jira project (statuses, priorities, issue types), the Jira create screen of the issue type (`createmeta`, for writable fields and option values) and the Freshworks ticket fields. A Jira status whose name matches a Freshworks status label of the connection (custom statuses included, the same list as `statuses` of [`GET /api/fresh/metadata`](#get-apifreshmetadata)) is suggested with that code (`reason`: `Status name "X" matches Freshworks status "Y"`) before the keyword and category rules for codes 2–5.
 
 - **Request body**: `{ "jiraConnectionId": "...", "freshConnectionId": "...", "jiraProjectKey": "IT", "jiraIssueType": "Task", "direction": "BIDIRECTIONAL" }`
 - **Response `(200 OK)`**: every suggestion carries a human-readable `reason`.
@@ -1924,7 +1943,7 @@ Imports a file produced by the export endpoints. The body is the envelope itself
 
 Imports exported configuration JSON from external sync engines. Automatically translates status transition configurations, priority tables, user sync configs, field mappings, and trigger filters into native Integration Rules and stores them in SQLite.
 
-Imported rules are always saved disabled (`enabled: false`); enable each one after review to start synchronization. An external configuration carries no connections: a new rule starts with none (assign them before enabling), and a rule that replaces an existing one keeps that rule's connections.
+Imported rules are always saved disabled (`enabled: false`); enable each one after review to start synchronization. An external configuration carries no connections: a new rule starts with none (assign them before enabling), and a rule that replaces an existing one keeps that rule's connections. The external format carries no resolve fields, Jira transition fields or paths and no custom closed statuses: `freshResolveFields`, `jiraTransitionFields`, `jiraTransitionPaths` and `freshClosedStatuses` are saved empty, also when the import replaces an existing rule, so re-enter them after a re-import.
 
 - **Method**: `POST`
 - **Path**: `/api/integrations/import/external`
@@ -2550,7 +2569,7 @@ Lists all sync links across integrations, most recently synced first (never-sync
 Returns `{ "links": [...], "total": n }`, where `total` counts all matches regardless of paging. Each link has `id`, `integrationId`, `integrationName` (null if the integration is missing or its stored configuration cannot be parsed), `jiraIssueKey`, `freshTicketId`, `lastSyncedAt`, `jiraUrl` and `freshUrl` (null when the integration has no matching connection, when its configuration cannot be parsed, or when its credentials cannot be read: encrypted rows without `SETTINGS_ENCRYPTION_KEY`; the list still answers 200), plus three status fields:
 
 - `state`: `NEEDS_REVIEW` (a recovered creation waits for an operator decision), `MISSING_REMOTE` (a record of the pair was found missing), `RECOVERY_PENDING` (unfinished work in the link metadata or a reserved comment, attachment or task delivery), `CLOSED` (the pair is in the closed sweep group) or `ACTIVE`. The first match in this order wins.
-- `pending`: the unfinished items, each `{ "kind" }` with extra fields: `NEEDS_REVIEW`; `CREATION_RECOVERY` with `direction` (`JIRA_TO_FRESH` or `FRESH_TO_JIRA`); `POST_CREATE`; `JIRA_DESCRIPTION`; `MARKER_CLEANUP` with `target` (`JIRA` or `FRESH`); `JIRA_FIELDS` with `fields` (names Jira rejected); `SIDE_EFFECT` with `effect` (the delivery kind) and `since`. Empty for a pair without unfinished work.
+- `pending`: the unfinished items, each `{ "kind" }` with extra fields: `NEEDS_REVIEW`; `CREATION_RECOVERY` with `direction` (`JIRA_TO_FRESH` or `FRESH_TO_JIRA`); `POST_CREATE`; `JIRA_TRANSITION` (a Jira transition path stopped part way); `JIRA_DESCRIPTION`; `MARKER_CLEANUP` with `target` (`JIRA` or `FRESH`); `JIRA_FIELDS` with `fields` (names Jira rejected); `SIDE_EFFECT` with `effect` (the delivery kind) and `since`. Empty for a pair without unfinished work.
 - `missingRemote`: `{ "since", "error" }` (error redacted), or null.
 
 The endpoint is read-only and returns only these fields: no credentials, link metadata, snapshots, checksums or creation markers.
@@ -2737,7 +2756,7 @@ Removes one ignored record by its `id`, so the rule may create a counterpart for
 | `GET` | `/api/jira/issuetypes` | List Jira issue types | Query: `connectionId` | `{ issueTypes: [...] }` |
 | `GET` | `/api/jira/statuses` | List Jira statuses | Query: `connectionId` | `{ statuses: [...] }` |
 | `GET` | `/api/jira/priorities` | List Jira priorities | Query: `connectionId` | `{ priorities: [...] }` |
-| `GET` | `/api/fresh/metadata` | Get Freshworks ticket fields, agents, departments, groups | Query: `connectionId` | `{ fields, agents, departments, groups }` |
+| `GET` | `/api/fresh/metadata` | Get Freshworks ticket fields, agents, departments, groups, statuses | Query: `connectionId` | `{ fields, agents, departments, groups, statuses }` |
 | `GET` | `/api/integrations` | List all integration rules, with per-rule link and job counts and the rows that cannot be parsed | None | `{ integrations: [...], summary: { [id]: { links, pendingJobs, failedJobs } }, invalid: [{ id, name, enabled }] }` |
 | `GET` | `/api/integrations/export` | Export all integration rules as JSON | None | `{ format, version, exportedAt, integrations }` |
 | `GET` | `/api/integrations/:id/export` | Export a single integration rule as JSON | None | `{ format, version, exportedAt, integrations }` |

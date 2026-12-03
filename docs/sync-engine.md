@@ -306,7 +306,7 @@ Status mapping is handled by [`resolveJiraStatusToFresh`](../src/services/sync/s
 ```typescript
 export interface StatusMappingItem {
   jiraStatus: string;           // e.g. "In Progress", "Closed"
-  freshStatus: number | string; // e.g. 2 (Open), 3 (Pending), 4 (Resolved), 5 (Closed)
+  freshStatus: number | string; // e.g. 2 (Open), 3 (Pending), 4 (Resolved), 5 (Closed), or a custom code (6 and up)
   direction?: SyncDirection;   // default: BIDIRECTIONAL
   isCreationDefault?: boolean;  // Set as default status only when creating
 }
@@ -316,7 +316,7 @@ export interface StatusMappingItem {
 1. **Creation Default**:
    ```typescript
    if (isCreation) {
-     const creationDefault = integration.statusMappings?.find(m => m.isCreationDefault);
+     const creationDefault = integration.statusMappings?.find(m => m.isCreationDefault && m.direction !== 'FRESH_TO_JIRA');
      if (creationDefault) return Number(creationDefault.freshStatus);
    }
    ```
@@ -326,14 +326,31 @@ export interface StatusMappingItem {
    - If Jira status contains `'done'`, `'resolved'`, or `'closed'` → Freshworks `4` (Resolved).
    - Default fallback → Freshworks `2` (Open).
 
-In reverse (Freshworks → Jira), Freshworks integer statuses map to Jira workflow states:
+In reverse (Freshworks → Jira), the first row with the ticket's code whose direction is not `JIRA_TO_FRESH` gives the Jira status. Without such a row, the default codes fall back to Jira workflow states and a custom code (6 and up) leaves the Jira status unchanged:
 - `2` → `"To Do"`
 - `3` → `"In Progress"`
 - `4`, `5` → `"Done"`
-- Custom status transitions are executed via [`jiraClient.transitionIssueToStatus()`](../src/services/jira/jiraClient.ts).
+
+Custom Freshworks statuses are plain codes in `statusMappings`; the rule editor lists them from the connection's `status` ticket field (`freshStatusChoices`, [`src/services/setup/autoMapping.ts`](../src/services/setup/autoMapping.ts)). Freshworks → Jira never derives anything from a status label.
+
+### Jira Transitions:
+Jira statuses change only through workflow transitions. [`transitionJiraIssue`](../src/services/sync/jiraTransitions.ts) moves the issue into the mapped status for every Freshworks → Jira status change, the initial status of a created issue (`applyInitialJiraStatus`) and its post-create resume:
+
+1. **Without configuration for the status** (no `jiraTransitionFields` row for it or for an intermediate status of its path, and no `jiraTransitionPaths` row), it calls [`transitionIssueToStatus`](../src/services/jira/jiraClient.ts) as before: the first transition whose destination status (else whose name) matches. When none matches and the issue is not already in the status, it throws `JiraTransitionUnavailableError` (`No Jira transition to status <status> for <key>`).
+2. **With configuration**, it reads the issue once (current status and field values) and the transitions with their screens (`expand=transitions.fields` when field rows apply), then:
+   - **Several transitions into the status**: drops those with a required screen field (without a default) that would stay empty, unless that drops all; then prefers the one whose screen holds the most configured fields; a tie keeps Jira's order.
+   - **Fields** (`shapeTransitionFields`): each row for the destination that is on the chosen transition's screen and empty on the issue is shaped by the screen schema (allowed values matched to `{ id }`, users to `{ accountId }`, textareas to ADF, JSON passed as is, `{{freshId}}` replaced) and sent in the same `POST /transitions`. Rows not on the screen (`skippedFields`) and values the screen does not allow (`unmatchedFields`) are not sent; the update's `UPDATE_ISSUE` log entry names them. The issue is read again after a step only when a later screen has a configured field.
+   - **Paths**: without a direct transition (the transition name counts only on the first lookup), it moves to the furthest intermediate status of the path after the current one that a transition reaches directly (destination name only), and repeats, at most `via.length + 1` transitions. When no step can continue it throws `JiraTransitionUnavailableError` with ` (stopped at "<status>" after N transition(s))` appended.
+3. **Partial chains**: an error after at least one step (the unavailable error, a 400, 5xx, network error or 429) carries `jiraTransitionHops` (the statuses reached) on the original error object, so a 429 keeps its response and connection tag ([Project Pitfalls §20](project-pitfalls.md#20-provider-rate-limits-are-per-site-pacing-never-throws)). `freshToJira.ts` then records the reached status as the Jira baseline (`recordJiraWrite` with the readback, which gives the status category; without a readback the category is cleared), so the next Jira → Freshworks poll writes nothing to Freshworks, and leaves the Freshworks snapshot as it was. On an update it also sets `pendingJiraTransition`: the next Freshworks → Jira run, before and regardless of the conflict policy and the unchanged-checksum shortcut, transitions into the status the ticket maps to then (a ticket moved meanwhile wins), records it and clears the flag (only clears it when nothing is mapped, or when the Jira issue is no longer in the reached status because someone moved it). When a conflict policy suppresses the other field updates of that run, the finished transition is still logged (`Finished the Jira transition path of <key> …`). While the flag is set, Jira → Freshworks copies the status only when it changed since the reached status (never on `forceFieldSync` alone), and such a change clears the flag; `SyncEngine.resyncLink` takes the Freshworks side, so a rule resync finishes the chain instead of copying its intermediate status. On a creation the saved link keeps `pendingPostCreate`, so the post-create resume continues from the reached status. An unavailable initial transition is logged `Initial status transition to "<status>" is not available in the Jira workflow for <key>; status left unchanged` (or `status stopped at "<status>"`) and the snapshot claims the status reached.
+4. **Echo**: after a successful transition the baseline records the status and its category from the readback only. Fields set by the transition (configured transition fields, or workflow post-functions such as an assignee change) are therefore seen as Jira changes: when mapped Jira → Freshworks they are copied to Freshworks once by the next Jira → Freshworks poll and then stay stable; unmapped ones are invisible to the sync. The new rule settings are not part of the mapping signatures, so changing them re-sends nothing.
+
+See [Configuration §3.5.2–3.5.3](configuration.md#352-jira-transition-fields-jiratransitionfields) and [Project Pitfalls §30](project-pitfalls.md#30-jira-transitions-fields-paths-and-partial-chains).
+
+### Closed custom statuses:
+`freshClosedStatuses` lists custom codes that [`isClosedLink`](../src/services/sync/linkSnapshots.ts) counts as closed besides `4` and `5` (only for the linked-record sweep groups and the `CLOSED` link state). They do not trigger resolve/close fields.
 
 ### Resolve/Close Fields:
-Freshservice can reject a bare `{ status: 4 }` when business rules require, for example, a resolution note. When a Jira → Freshworks update sets status `4` or `5` ([`closesFreshTicket`](../src/services/sync/freshResolveFields.ts)), [`addFreshResolveFields`](../src/services/sync/freshResolveFields.ts) adds the rule's `freshResolveFields` to the same request (`{{jiraKey}}` is replaced by the issue key). A field that already has a value in the ticket, or that the update already sets (for example through a field mapping), is left alone. With `freshBypassMandatoryOnResolve` the request also carries `bypass_mandatory=true`. Other updates and ticket creation are unaffected. See [Configuration §3.5.1](configuration.md#351-resolve-and-close-fields-freshresolvefields-freshbypassmandatoryonresolve).
+Freshservice can reject a bare `{ status: 4 }` when business rules require, for example, a resolution note. When a Jira → Freshworks update sets status `4` or `5` ([`closesFreshTicket`](../src/services/sync/freshResolveFields.ts)), [`addFreshResolveFields`](../src/services/sync/freshResolveFields.ts) adds the rule's `freshResolveFields` to the same request (`{{jiraKey}}` is replaced by the issue key). A field that already has a value in the ticket, or that the update already sets (for example through a field mapping), is left alone. With `freshBypassMandatoryOnResolve` the request also carries `bypass_mandatory=true`. Other updates, custom closed statuses (`freshClosedStatuses`) and ticket creation are unaffected. See [Configuration §3.5.1](configuration.md#351-resolve-and-close-fields-freshresolvefields-freshbypassmandatoryonresolve).
 
 ---
 
@@ -654,7 +671,7 @@ flowchart LR
 - The relationship is recorded in `synced_tasks` to ensure subsequent updates modify the existing task rather than creating a duplicate.
 - Parent sweeps update already linked child titles and statuses, including edits missed by individual child discovery. Sparse Jira child references are hydrated before comparing values.
 - Per-side task snapshots distinguish source edits from synchronization echoes. Legacy rows first observe both sides without overwriting either. Fresh-origin titles remain unprefixed; Jira-origin Fresh titles retain `[KEY]`, which is removed when sending a matching prefixed title back to Jira.
-- Fresh task status changes use task values **1 → To Do**, **2 → In Progress**, **3 → Done**. Ticket `statusMappings` do not apply because ticket status IDs have different meanings. Initial Jira creation continues to use the workflow's default status, which is recorded to prevent an echo.
+- Fresh task status changes use task values **1 → To Do**, **2 → In Progress**, **3 → Done**. Ticket `statusMappings` do not apply because ticket status IDs have different meanings, and neither do `jiraTransitionFields` or `jiraTransitionPaths`: a sub-task moves through the first transition whose destination (else name) matches, as before. Initial Jira creation continues to use the workflow's default status, which is recorded to prevent an echo.
 - Jira summary and workflow changes are acknowledged independently after successful delivery. Failed updates retain their previous baseline for queue retry; an unavailable Jira workflow transition fails for retry rather than silently marking the task synchronized. Other children are still attempted and failures are aggregated.
 - A manually linked pair has no `synced_tasks` rows for its existing children, except children recognised as existing mirrors (seeded by the link), so the first sync would mirror the others. The manual link therefore refuses with `409` and the counts until the operator confirms with `allowSubtaskMirroring: true` ([§17](#17-manual-link-unlink--ignored-records)).
 
@@ -715,6 +732,7 @@ Manual synchronization bypasses the master/freshness policy and fetches the curr
 | Component / Subsystem | Primary Implementation | Key Methods & Classes |
 | :--- | :--- | :--- |
 | **Sync Engine Core** | [`src/services/sync/syncEngine.ts`](../src/services/sync/syncEngine.ts) | [`SyncEngine`](../src/services/sync/syncEngine.ts), [`handleJiraEvent`](../src/services/sync/jiraToFresh.ts), [`handleFreshEvent`](../src/services/sync/freshToJira.ts) |
+| **Jira Transitions** | [`src/services/sync/jiraTransitions.ts`](../src/services/sync/jiraTransitions.ts) | [`transitionJiraIssue`](../src/services/sync/jiraTransitions.ts), [`shapeTransitionFields`](../src/services/sync/jiraTransitions.ts), [`ensureJiraStatus`](../src/services/sync/jiraTransitions.ts), [`applyInitialJiraStatus`](../src/services/sync/jiraTransitions.ts), [`JiraTransitionUnavailableError`](../src/services/sync/jiraTransitions.ts), [`jiraTransitionHops`](../src/services/sync/jiraTransitions.ts) |
 | **Resolve/Close Fields** | [`src/services/sync/freshResolveFields.ts`](../src/services/sync/freshResolveFields.ts) | [`closesFreshTicket`](../src/services/sync/freshResolveFields.ts), [`addFreshResolveFields`](../src/services/sync/freshResolveFields.ts) |
 | **Inline Images & Pairing** | [`src/services/sync/inlineImageService.ts`](../src/services/sync/inlineImageService.ts) | [`InlineImageService`](../src/services/sync/inlineImageService.ts), [`processFreshHtmlImagesForJira`](../src/services/sync/inlineImageService.ts), [`isPairingComment`](../src/services/sync/inlineImageService.ts) |
 | **Manual Link / Unlink** | [`src/services/sync/manualLinkService.ts`](../src/services/sync/manualLinkService.ts) | [`ManualLinkService`](../src/services/sync/manualLinkService.ts), [`insertManualSyncLink`](../src/db/database.ts), [`unlinkSyncLink`](../src/db/database.ts), [`writeLinkArtifacts`](../src/services/sync/handlerSteps.ts) |
