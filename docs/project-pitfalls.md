@@ -1787,8 +1787,8 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
   no path exists for it, the original `JiraClient.transitionIssueToStatus` runs unchanged. Sub-tasks
   (`subtaskSync.ts`) always use the original path.
 - **Rule:** never send a field that is not on the selected transition's screen (`expand=transitions.fields`), never
-  overwrite a value the issue already has, and never send a value outside the screen's `allowedValues` (it is skipped
-  and named in the update log instead). Of several transitions into one status, those with a required, empty screen
+  overwrite a value the issue already has, and never send a text value outside the screen's `allowedValues` (it is
+  skipped and named in the update log instead; a JSON object or array is sent as is, unchecked). Of several transitions into one status, those with a required, empty screen
   field that would not be sent are avoided.
 - **Why:** Jira answers such a request with HTTP 400, which the queue does not retry, so the issue would stay in its
   old status while the ticket moved on.
@@ -1814,10 +1814,13 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
   same run does not transition again, and a run whose field updates the policy suppresses still logs the transition.
   Without a mapped status, when creation recovery preserves the Jira status, or when the issue is no longer in the
   reached status (someone moved it), the flag is only cleared.
-- **Rule:** while `pendingJiraTransition` is set, nothing copies the reached (intermediate) status to Freshworks:
-  Jira → Freshworks writes the status only when it changed since the recorded reached status (a forced run or a
-  mapping change alone does not), and such a real Jira change clears the flag, so the resume never sends the copied
-  status back as an echo; `SyncEngine.resyncLink` (rule Resync) takes the Freshworks side while the flag is set.
+- **Rule:** while `pendingJiraTransition` or `pendingPostCreate` is set, nothing copies the reached (intermediate)
+  status to Freshworks: Jira → Freshworks writes the status (Status matrix or a field mapping to `status`) only when it
+  changed since the recorded reached status (a forced run or a mapping change alone does not), and such a real Jira
+  change clears `pendingJiraTransition`, so the resume never sends the copied status back as an echo. A rule that no
+  longer syncs Freshworks → Jira drops the flag on its next Jira → Freshworks run. `SyncEngine.resyncLink` (rule
+  Resync) then runs Freshworks → Jira like a scheduled check (`RESYNC_CHECKS`: nothing forced, the conflict policy
+  applies), so it finishes the pending status without overwriting a newer Jira edit.
 - **Why:** the first hop makes Jira the newer side, so a `LAST_WINS` resync or a forced Jira push would otherwise revert
   the ticket to the intermediate status and lose the Freshworks change the chain was writing. It is in `pendingWork` (the pair stays in the active sweep group, §12), `linkPendingText`, and
   `linkPushOptions` hides the push from Jira while it is set (§13).
@@ -1834,14 +1837,16 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
   - The rule preview shows only the target status (§10), and the transition error hint also matches sub-task errors
     (§29).
   - `pendingJiraTransition` has no timestamp, so the Inbox does not list it (§12). A rule switched to `JIRA_TO_FRESH`
-    never runs the Freshworks → Jira handler, so a set flag stays (the pair stays active and offers no push from Jira)
-    until the direction allows Freshworks → Jira again or the pair is unlinked. Traced from code, not tested.
+    keeps a set flag (the pair stays active and offers no push from Jira) until its next Jira → Freshworks run drops it;
+    that run does not copy the intermediate status unless Jira changed or the run is forced.
 - **Check:** `src/tests/jiraTransitionFields.test.ts` (value shaping per schema, JSON, `{{freshId}}`, ADF, allowed
   values; skipped and filled fields; the legacy path untouched; selection among several transitions; paths: furthest
   reachable intermediate status, no transition-name match, at most `via.length + 1` steps, the error text; the original
   error object with its hops; 400 and 429 on the second step recording the reached status with no Freshworks write
   after it and the resume finishing the chain, also under `LAST_WINS` after a post-function changed the assignee and
-  for a ticket moved meanwhile; a rule resync and a forced Jira → Freshworks run during an unfinished chain; a Jira
+  for a ticket moved meanwhile; a rule resync (finishing the chain, forcing nothing else, not overriding a Jira move) and a forced Jira → Freshworks
+  run during an unfinished chain, also with the status mapped by a field mapping and for a creation; a rule switched to
+  Jira → Freshworks; a Jira
   user moving the issue meanwhile (copied once, never resumed over); creation paths with the category of the finished
   status; the one-time copy of a transition-written mapped field and no echo
   after it; the update log), `src/tests/jiraClient.test.ts` (`expand` and the transition body),

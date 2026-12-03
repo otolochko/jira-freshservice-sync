@@ -1671,7 +1671,8 @@ Technical signatures apply only to future messages. Disabling them requires corr
     { "jiraStatus": "To Do", "freshStatus": 2, "isCreationDefault": true },
     { "jiraStatus": "In Progress", "freshStatus": 3 },
     { "jiraStatus": "Done", "freshStatus": 4 },
-    { "jiraStatus": "Waiting for customer", "freshStatus": 6, "direction": "FRESH_TO_JIRA" }
+    { "jiraStatus": "Done", "freshStatus": 5, "direction": "FRESH_TO_JIRA" },
+    { "jiraStatus": "Waiting for customer", "freshStatus": 6 }
   ],
   "priorityMappings": [
     { "jiraPriority": "Low", "freshPriority": 1 },
