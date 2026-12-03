@@ -145,7 +145,7 @@ flowchart LR
 
 | Layer | Technology | Where | Responsibility |
 |---|---|---|---|
-| **Frontend** | Alpine.js, Tailwind CSS, Geist fonts, Lucide icons, Font Awesome Brands (vendored, no CDN) | `public/index.html`, `src/web/`, `public/vendor/` | Single-page dashboard: KPIs and activity charts, the Inbox of failed and blocked work, setup wizard, integration rules and mappings, sync links, queue, logs, alerts. Tailwind is compiled to `public/tailwind.css` by `npm run build:css`; the typed browser code in `src/web/` is bundled by esbuild into `public/assets/` by `npm run build:web` |
+| **Frontend** | Alpine.js, Tailwind CSS, Geist fonts, Lucide icons, Font Awesome Brands (vendored, no CDN) | `public/index.html`, `src/web/`, `public/vendor/` | Single-page dashboard: KPIs and activity charts, the Inbox of failed and blocked work, setup wizard, integration rules and mappings, sync links with per-pair details, queue, logs, alerts, a command palette (`Ctrl+K` / `⌘K`), error hints, a Local/UTC date switch and an Auto-refresh switch. Tailwind is compiled to `public/tailwind.css` by `npm run build:css`; the typed browser code in `src/web/` is bundled by esbuild into `public/assets/` by `npm run build:web` |
 | **HTTP server** | Fastify v5, `@fastify/static`, Pino | `src/server.ts` | Serves the static dashboard (unknown non-API paths fall back to `index.html`), registers the API under `/api`, starts the workers, purges old data, drains everything on `SIGTERM` |
 | **Management API** | Fastify routes, Zod | `src/routes/api.ts` | Connections, settings, backups, observability, integrations, links, queue, migration, logs, alerts. Session-cookie or Bearer-token check with failed-auth throttling; `GET /api/health`, `POST /api/login`, and `POST /api/logout` are exempt from prior auth |
 | **Background workers** | `setTimeout` loops inside the process | `src/services/polling/`, `src/services/queue/`, `src/services/migration/` | `PollingService` discovers changes and enqueues jobs; `QueueWorker` claims and executes them with retries/backoff/per-site 429 parking; `MigrationEngine` runs bulk backfills |
@@ -322,7 +322,7 @@ src/
 │   ├── maintenance.ts                 # Global maintenance pause setting
 │   └── settingsCrypto.ts              # AES-256-GCM encryption at rest for credentials
 ├── routes/
-│   └── api.ts                         # Management REST API (80 routes under /api)
+│   └── api.ts                         # Management REST API (81 routes under /api)
 ├── services/
 │   ├── sync/
 │   │   ├── syncEngine.ts              # SyncEngine facade: clients, locks, dispatch
@@ -549,7 +549,7 @@ The service provides a comprehensive REST API for configuration, monitoring, and
 | **Connections** | `GET/POST /api/connections`, `PUT/DELETE /api/connections/:id`, `POST /api/connections/:id/test` | Named Jira/Freshworks connections |
 | **Settings & Backups** | `GET/POST /api/settings/notifications`, `GET/POST /api/settings/retention`, `GET/POST /api/settings/maintenance`, `GET/POST /api/settings/backup`, `POST /api/backups`, `GET /api/backups/:name/download` | Notification compatibility settings, log retention, the maintenance pause, and SQLite backups |
 | **Integrations** | `GET/POST /api/integrations`, `GET/DELETE /api/integrations/:id`, `GET /api/integrations/export`, `GET /api/integrations/:id/export`, `POST /api/integrations/import`, `POST /api/integrations/import/external` | Integration rule upsert, deletion, export, and import |
-| **Sync Links** | `GET/POST /api/integrations/:id/links`, `DELETE /api/integrations/:id/links/:linkId`, `POST /api/integrations/:id/links/:linkId/unlink`, `GET /api/integrations/:id/ignored-records`, `DELETE /api/integrations/:id/ignored-records/:recordId` | Inspect, link existing records, unlink or retire record pairings; ignored records |
+| **Sync Links** | `GET /api/links`, `GET /api/links/:id/details`, `GET/POST /api/integrations/:id/links`, `DELETE /api/integrations/:id/links/:linkId`, `POST /api/integrations/:id/links/:linkId/unlink`, `GET /api/integrations/:id/ignored-records`, `DELETE /api/integrations/:id/ignored-records/:recordId` | List and inspect pairs (last synced state and recent syncs), link existing records, unlink or retire record pairings; ignored records |
 | **Creation Intents** | `GET /api/integrations/:id/creation-intents`, `POST /api/integrations/:id/creation-intents/resolve`, `POST /api/integrations/:id/creation-intents/reject` | Resolve uncertain creations, or reject one so the next sync creates the record again |
 | **Manual Sync** | `POST /api/sync/manual`, `POST /api/integrations/:id/resync` | Trigger immediate sync or queue link resync |
 | **Queue** | `GET /api/queue`, `GET /api/queue/jobs/:id`, `POST /api/queue/retry-all`, `POST /api/queue/:id/retry` | Inspect and retry failed jobs |

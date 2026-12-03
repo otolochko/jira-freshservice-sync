@@ -520,6 +520,17 @@ test('GET /api/links lists, paginates, searches and never exposes secrets', asyn
     assert.deepEqual(await ids1('_'), ['c']);
     assert.deepEqual(await ids1('OPS_'), ['c']);
     assert.equal((await f.call('GET', '/api/links?q=%25&limit=1')).json().total, 0);
+    // An exact key or ticket id comes first, before newer pairs whose keys or ids only contain it (the palette's
+    // eight results and the Synced issues page searched for one pair).
+    const ordered = async (q: string, limit = 50) => (await f.call('GET', `/api/links?q=${encodeURIComponent(q)}&limit=${limit}`)).json().links.map((l: any) => l.id);
+    add('e', 'rule-1', 'SD-1010', 101, '2026-01-05T00:00:00.000Z');
+    add('f', 'rule-1', 'SD-1011', 1010, '2026-01-06T00:00:00.000Z');
+    assert.deepEqual(await ordered('SD-101'), ['a', 'f', 'e'], 'exact key first, then newest');
+    assert.deepEqual(await ordered('sd-101', 1), ['a'], 'case-insensitive');
+    assert.deepEqual(await ordered('#10', 1), ['a'], 'exact ticket id 10 before 1010, 1023, 101 and 105');
+    assert.deepEqual(await ordered('101'), ['e', 'f', 'a'], 'ticket 101 first, then newest of the partial matches');
+    assert.equal((await f.call('GET', '/api/links?q=SD-101&limit=1')).json().total, 3, 'the count is unchanged');
+    for (const id of ['e', 'f']) (f.db as any).db.prepare('DELETE FROM sync_links WHERE id = ?').run(id);
 
     const byId = Object.fromEntries(body.links.map((l: any) => [l.id, l]));
     assert.equal(byId.a.jiraUrl, 'https://test.atlassian.net/browse/SD-101');

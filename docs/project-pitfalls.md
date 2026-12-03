@@ -775,6 +775,18 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
   which the Inbox uses too (§22). Never return link metadata, snapshots, checksums, the
   marker of `pendingMarkerCleanup` or the `expectedHash` of `pendingJiraDescription`, and never call
   `needsCreationRecoveryReview` from a read route, because it writes to the link.
+- **Rule:** `GET /api/links/:id/details` (the expanded row of the Synced issues page, JFSHD-122) is the same kind of
+  whitelist and only reads. Its `link` is `linkRow`; its two side states come from `linkSideState`
+  (`src/services/sync/linkRow.ts`), which copies only `status`, `statusCategory`, `priority`, `assignee` and `updatedAt`
+  of a snapshot, each only as a string or finite number (an object or array gives null); its runs are summaries
+  without entries or payloads, whose `message` and `error` go through `redactMarkers`
+  (`src/services/http/logSafety.ts`; the error through `redactError` first). It reads the rule in a try/catch and
+  the connections through `connectionReader` (§25), and never calls `getClients`, a provider or the sync engine. A
+  snapshot field shown there is added to `linkSideState` by name, never by copying the snapshot.
+- **Why:** the snapshots also hold the summary, description and custom fields (user content; the description of a
+  Freshworks creation snapshot holds the creation marker), and the `RECONCILE` entry of a reject carries the marker that
+  the next attempt reuses (§28). The side states are what the hub recorded at the last sync, not live data, and the
+  dashboard says so ("not read live from Jira or Freshworks").
 - **Rule:** a `COMPLETED` manual job without a log run (`GET /api/logs/runs?runId=<jobId>`) only means that no log
   entry was written, not that nothing was written or checked. Paths that write remotely or refuse without
   logging: the Jira description repair (the `pendingJiraDescription` branch of `freshToJira.ts`), the creation
@@ -815,7 +827,10 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
 - **Check:** `src/tests/dashboardLinkStatus.test.ts` (button rules, request bodies, outcomes, the read of the pair),
   `src/tests/dashboardInbox.test.ts` (pushes on the Inbox), `src/tests/apiMigrationLinks.test.ts` (whitelist, states,
   attention filter, read-only, `state` of the pair lookup),
-  `src/tests/linkedSweep.test.ts` (`pendingWork` and `isClosedLink` agree).
+  `src/tests/linkedSweep.test.ts` (`pendingWork` and `isClosedLink` agree), `src/tests/linkDetailsApi.test.ts` (the
+  details whitelist: exact keys, no snapshot text, checksums, signatures, markers, hash, payloads or entries, masked
+  markers in runs, read-only, nulls for corrupt snapshots, unreadable credentials and a corrupt rule row),
+  `src/tests/dashboardLinkInspector.test.ts` (one request per expand, late answers dropped, no payload rendered).
 
 ## 14. A completed job is not proof that both records exist
 
@@ -1065,6 +1080,32 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
   SQLite in the server's event loop; a loader per page in the background multiplies that work.
 - **Check:** `src/tests/dashboardWriteSafety.test.ts` (the 4-second interval, plus the Queue refresh on the Queue tab;
   each watcher once), `src/tests/dashboardInbox.test.ts` (loads only while shown, every fourth tick).
+- **Rule:** the dashboard has one 4-second timer (`setInterval(() => this.pollTick(), 4000)` in `init()`) plus the Queue
+  page's 10-second one (`queueTick`) while that page is shown; there is no push channel (no SSE). The Auto-refresh
+  switch (`autoRefresh`, `localStorage` `syncHub.autoRefresh`, only `'0'` turns it off, changed only through
+  `setAutoRefresh`, no `$watch`) gates every page refresh, read inside the tick: `refreshPage` (Dashboard charts and
+  recent activity, Audit logs, Settings polling status, Bulk migration), the Inbox reload on the health tick and
+  `queueTick`. It never gates `fetchStats` (the engine state) or `fetchHealth` (the Inbox badge, the health widget, the
+  maintenance banner, the rule rows' poll times). Bulk migration reloads on a tick only while `migrationInProgress`
+  (a task `QUEUED` or `RUNNING` in the list, or in the open details dialog); entering its tab, a return to the browser
+  tab and its own actions load it. Entering the Dashboard or Settings tab loads it once whatever the switch says, so a
+  page shown while the switch is off never keeps the data of the dashboard's first load. `init()` registers one `visibilitychange` listener, only when
+  `document.addEventListener` is a function (the test stubs have none): when the tab is shown again (not
+  `loggingOut`, not `redirecting`) it calls `fetchStats` and `fetchHealth` and `refreshPage(true)`, which with the
+  switch on also reloads the Inbox, the Queue page (through `queueTick`, so a load in flight is not doubled) and the
+  migration list; it starts no timer. A new page refresh goes into `refreshPage` (and, if it has its own timer, checks
+  `autoRefresh` there), never into a new `setInterval` or a watcher on the switch.
+- **Why:** an operator who switches the refresh off must still see the maintenance banner, the Inbox badge and an
+  engine that stopped answering (§22, §23); the page loaders are the expensive part (§27: a text search scans up to
+  100,000 log rows per refresh). A hidden tab skips the ticks, so without the listener a returning operator looks at
+  the data of the moment the tab was hidden for up to 4 s (16 s for health). An SSE stream would need its own shutdown
+  hook, per-heartbeat session checks and proxy settings and would bypass the API client's 401 redirect, while polling
+  discovers changes every 30 s or more anyway.
+- **Check:** `src/tests/dashboardAutoRefresh.test.ts` (default and strict parse, stats and health only while off on
+  every tab and on the Queue tick, unchanged reloads while on, the return refresh and its guards, one listener and no
+  new timer, migration only while one runs or is shown, loaded on entering the tab and after its actions, the four
+  switches), `src/tests/dashboardWriteSafety.test.ts` (intervals `[4000]`, `[10000, 4000]` on the Queue tab, the
+  exact watcher list).
 - **Rule:** bind `:disabled` to a real boolean (`!!expr`) when the expression is a property read that can be
   `undefined`, such as a per-row entry (`inboxResolve[intent.marker]?.busy`).
 - **Why:** with the vendored Alpine 3.13.3 a property read that yields `undefined` (`o.y`, `o[k]?.busy`) leaves the
@@ -1121,6 +1162,38 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
   copy starts disabled until its project, issue type or filters differ.
 - **Check:** `src/tests/dashboardWizardGuard.test.ts` and `dashboardWriteSafety.test.ts` (the copy's save body has no
   `id`), `src/tests/connections.test.ts` (an enabled copy creates and writes nothing for the original's records).
+- **Rule:** a date shown to the user goes through `formatDate` (ISO text, and SQLite `YYYY-MM-DD HH:MM:SS`, which is UTC
+  without a zone and is read as UTC, never as browser time) or `queueDate` (the same for any value), never raw or cut text (`.replace('T', ' ')`), so it follows the Local/UTC switch
+  (`timeZone`, `localStorage` `syncHub.timeZone`, changed only through `setTimeZone`, no `$watch`). Values that are UTC
+  by definition stay UTC and say so: the Audit logs From/To days (§27), the daily chart buckets (`Days are in UTC`), the
+  rule schedule (`HH:MM-HH:MM UTC`, shown only when both ends are set because the server ignores one alone;
+  `scheduleHint` only adds the local window for today) and the CSV/JSON exports. The hourly Throughput chart is its own
+  `x-data`: its `x-effect` passes `timeZone` to the chart's `setZone`, which redraws the SVG labels.
+- **Why:** before JFSHD-122 the failed-jobs card and the Bulk migration list, details and diagnostics printed UTC text
+  without a zone next to local times, and the Audit logs, recent activity and the Inbox's uncertain creations read
+  SQLite text as browser time (off by the browser's UTC offset). A date filter or daily bucket that followed the switch would change what a query
+  or a chart means while the server keeps counting UTC days.
+- **Check:** `src/tests/dashboardTimeZone.test.ts` (runs with `TZ=Asia/Kolkata`, so the two modes differ on a UTC CI
+  machine; no cut date text in the markup), `src/tests/dashboardAuditLogs.test.ts` (the UTC filter labels).
+- **Rule:** the command palette (`src/web/parts/palette.ts`, `<dialog id="palette-dialog" x-ref="paletteDialog">`)
+  opens with `showModal()` from `openPalette()` (no `$watch`), only while no other dialog is open (the wizard,
+  connection, field settings, import, preview and migration details flags, `$refs.confirmDialog.open`) and not after a
+  login redirect or while logging out; the shortcut then keeps the browser's default, and so does any Shift or Alt
+  combination (`Ctrl+Shift+K` is Firefox's Web Console). It is a top-level dialog before
+  the confirmation, never nested, and closes before it acts. Every entry calls an existing helper (`tab`,
+  `openInboxRule`, `openInboxConnection`, `openLinksForPair`); Manual sync is `prefillManualSync`, which fills in the
+  form and focuses **Sync now**, and never calls `triggerManualSync` or sends a write. Its pair search uses its own
+  members (`paletteLinks`, `paletteSeq`, `paletteTimer`, never `linksRows` or `linksSeq`), waits 300 ms, sends nothing
+  under two characters, and typing or closing bumps `paletteSeq`, so a late answer is dropped.
+- **Why:** `triggerManualSync` has no confirmation and its `MANUAL_SYNC` job bypasses the operating hours and the
+  conflict policy (§13) and can create a counterpart for an unlinked record; one keystroke on a substring match must
+  not send it (§22: no new way around a gate). Opening above the wizard would let a jump overwrite its unsaved form
+  (`openWizardEdit` does not ask), and above the confirmation Esc would no longer answer only the question. Sharing the
+  Synced issues members would replace the page's rows behind the palette.
+- **Check:** `src/tests/dashboardPalette.test.ts` (the hotkey and its refusals, one `showModal`, the debounced and
+  sequenced search, each action's helper after the close, the prefill sending nothing, only GETs in the whole flow, no
+  interval or watcher, the dialog order), `src/tests/dashboardConfirm.test.ts` (the confirmation is still the last
+  dialog), `src/tests/dashboardWriteSafety.test.ts` (no new write, the exact watcher list).
 
 ## 20. Provider rate limits are per site; pacing never throws
 
@@ -1541,15 +1614,26 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
 - **Rule:** a pair, and the quick actions of a sub-task run, are named by the parent's record: a `SYNC_SUBTASK` run
   carries the sub-task's Jira key with the parent's ticket, so its key and URL never stand for the pair
   (`groupedRuns`, `logRecordKey`).
+- **Rule:** the history of a pair (the `runs` of `GET /api/links/:id/details` and its "Open in Audit logs") is the
+  indexed search of its Freshworks ticket under its rule (`q: '#<ticket>'` with `integrationId`): the ticket id stays
+  when the Jira issue moves (`rekeyMovedJiraIssue`), and sub-task runs carry the parent's ticket. Never search the
+  pair by `jira_key OR fresh_id`: SQLite answers it with a multi-index OR and a temporary B-tree that reads and sorts
+  every match.
 - **Known remainders:** `jiraUrl`/`freshUrl` of old runs follow the rule's *current* connections (the log does not
   record the site), so after a rule moves to another connection or a connection moves site (`confirmSiteChange`), old
   keys link to the new site. "Show in Synced issues" searches the Synced issues list, whose `q` is a substring match, so
-  the pair can share the result with similar keys (`FS-1`, `FS-10…`).
+  the pair can share the result with similar keys (`FS-1`, `FS-10…`); an exact key or ticket id is listed first
+  (`listSyncLinks`), so neither the page nor the palette's eight results lose it to newer partial matches. The history
+  of a pair also lists the runs of an earlier pair of the same ticket under the same rule (unlinked, then linked again)
+  and skips logged before the link existed (`sync_links` has no creation time to cut them off). The Jira trigger-filter
+  and JQL skips of a linked pair carry its ticket (since JFSHD-122; older entries do not); a skip logged with the Jira
+  key alone ("already linked under another integration", manual and migration skips) is not listed.
 - **Why:** with 30 days of linked-record sweeps the log reaches millions of rows; a `LIKE '%…%'` over all of them, or a
   `GROUP BY run_id` of the table, would block every request (and the 4-second dashboard poll) for seconds.
 - **Check:** `src/tests/logSearch.test.ts` (index and window modes, budget exhaustion and continuation, cursor paging
   without duplicates, CSV escaping, export filters), `src/tests/dashboardAuditLogs.test.ts` (short page keeps "Load
-  older", URL state, export through the API client).
+  older", URL state, export through the API client), `src/tests/linkDetailsApi.test.ts` (a pair's runs: sub-task runs,
+  another rule's runs of the ticket left out, runs kept after a key move).
 
 ## 28. Rejecting an uncertain creation asserts that no record has its marker
 
@@ -1616,3 +1700,50 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
   `created_at` ordering, the unchanged default, `created_at` reset on reopen), `src/tests/freshClient.test.ts` (the
   ordering parameter on Freshdesk only, unchanged polling params), `src/tests/dashboardInbox.test.ts`,
   `src/tests/dashboardWriteSafety.test.ts` (confirmations, sequence checks, the second confirmation).
+
+## 29. Error hints read stored classifier text; they never fix anything
+
+- **Rule:** the dashboard's error hints (`errorHint` in `src/web/errorHints.ts`, used by `errorHintFor`/`openErrorHint`
+  in `src/web/parts/errorHints.ts`, JFSHD-122) match the text the server stored, which records neither the provider,
+  the status code as a field, nor what the request was: the `classifySyncError(...).sanitizedMessage` templates
+  (`HTTP 400 Field Validation Error:`, `HTTP 422 Unprocessable Entity:`, `HTTP 401|403 Authentication/Permission
+  Denied:` (the prefix `isAuthErrorMessage` reads), `HTTP 429 Rate Limit Exceeded:`) and the editmeta skip message of
+  `freshToJira.ts` (`Editmeta validation: dropped N field(s) …`). Changing one of these templates must update
+  `errorHints.ts` and the contract tests in the same change.
+- **Rule:** a hint is fixed wording; it never repeats provider text (field names, messages, URLs), which the stored
+  error may still carry (`GET /api/logs/runs` does not redact URLs, §27), and it never shows a stored configuration
+  value such as the `cloudId` (§16, §25).
+- **Rule:** a hint's button only opens what an operator would open by hand: `openWizardEdit` and then the stage
+  (`openWizardEdit` starts at General, so the stage is set after it), or `openConnectionModal` for the rule's
+  connection, then focuses `wizard-resolve-fields` or `connection-jira-api-gateway` on `$nextTick`. It sends no write
+  and never a partial `POST /api/integrations` or `PUT /api/connections/:id`; the fix is the operator's whole-rule or
+  whole-connection save (§22). A rule that is not loaded (deleted, or a row whose configuration cannot be parsed, §25)
+  or a connection that is not loaded opens the Integrations or Connections tab instead; nothing happens while a
+  dialog is open.
+- **Rule:** **Bypass mandatory fields** is mentioned only when the rule's Freshworks connection is Freshservice
+  (`config.platform`) and the rule has it off: `FreshClient.updateTicket` sends `bypass_mandatory` only on Freshservice,
+  so suggesting it for Freshdesk would do nothing. A resolve rejection is matched as HTTP 400 *or* 422 with
+  Freshworks' `Validation failed` and a mandatory, required, `business_rules` or `missing_field` text: Freshservice
+  rejects a resolve or close with 400 ([Configuration §3.5.1](configuration.md)), a 422 is classified as the same fatal
+  validation error, and Jira's own required-field 400 carries no `Validation failed`. Freshworks names the missing field
+  and its message often gives only the type (`It should be a/an String`), so the classifier keeps the provider's code
+  right after a named field (`cf_x (missing_field): It should be a/an String; Validation failed`) and lists
+  `missing_field` and `business_rules` errors first. The provider text is cut at 1000 characters: a long message (a
+  dropdown's allowed values) or many fields cut off the trailing `Validation failed` and anything listed after them, so
+  `(missing_field)` or `business_rules` on a 400/422 is enough for the hint. The summary stays last on purpose: alert
+  deduplication keys on the first 50 characters of the error, which must still name the field.
+- **Rule:** a 429 hint says that work resumes on its own (at most 15 minutes, no attempt used, §20); it never suggests
+  a retry, which for a creation could look like permission to create again (§7).
+- **Why:** before JFSHD-122 an operator saw only the raw text and had to know which wizard stage or connection option
+  fixes it. A hint that echoed provider text could leak what the redaction keeps out, and a one-click fix that saved
+  part of a rule would skip the editor's validation and overwrite fields another tab changed.
+- **Known remainders:** the stored text does not say which provider answered a 401/403 (the error's `connectionId` is
+  not persisted), so outside polling items (whose polled side is known) the hint names both and its button opens the
+  Jira connection; it does not say whether the rejected Freshworks update resolved or closed the ticket, so the resolve
+  hint starts with "If this happened when the ticket was resolved or closed" and may show for a mandatory field on
+  another update. The Freshworks `missing_field` and gateway 401 bodies are inferred, not taken from a live account
+  (verify with `npm run test:live:sandbox`). The dashboard's recent activity, the failed-jobs card and health problems
+  show no hints.
+- **Check:** `src/tests/dashboardErrorHints.test.ts` (each code and non-matches, no provider text, the bypass only for
+  Freshservice with it off, the Jira advice by `cloudId`, the contract with `classifySyncError` and `redactError`, the
+  pinned editmeta template, `openErrorHint` with no write and its fallbacks, the markup on every surface).

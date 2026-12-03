@@ -2,7 +2,8 @@
 // imports, safe for browser code); import them with `import type` only.
 export type {
   DailyStatsDay, DashboardStats, FreshResolveField, HealthReport, InboxDetails, InboxGroup, InboxIntent, InboxJob, InboxLink, InboxPollingItem,
-  InboxRuleItem, InboxSummary, InboxSystemItem, IntegrationRule, IntegrationSummary, InvalidIntegration, LinkedSweepConfig, LinkPendingItem, LinkRow, LinkState, MigrationItemDiagnostic,
+  InboxRuleItem, InboxSummary, InboxSystemItem, IntegrationRule, IntegrationSummary, InvalidIntegration, LinkDetails, LinkedSweepConfig, LinkPendingItem, LinkRow, LinkRunSummary,
+  LinkSideState, LinkState, MigrationItemDiagnostic,
   MigrationTask, PendingWork, PollingState, QueueHourlyStats, QueueJob, RulePreviewResult, SyncLog, SyncLogRun, SyncLogStatus, TriggerFiltersConfig,
   TriggerFiltersListOrScope,
 } from '../types/index.js';

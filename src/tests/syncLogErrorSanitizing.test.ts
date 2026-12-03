@@ -42,7 +42,7 @@ function fixture() {
 }
 
 function assertSanitized(text: string) {
-  assert.match(text, /^HTTP 400 Field Validation Error: business_rules: Resolution Note is required/);
+  assert.match(text, /^HTTP 400 Field Validation Error: business_rules \(invalid_value\): Resolution Note is required/);
   assert.doesNotMatch(text, SECRETS);
 }
 

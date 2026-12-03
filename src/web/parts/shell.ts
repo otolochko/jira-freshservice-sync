@@ -6,6 +6,8 @@ import { parseHash, serializeHash, TABS } from '../urlState.js';
 /**
  * The app shell: navigation, sidebar, theme, session and logout, and init(), which Alpine calls once (no other part
  * defines one): it restores the saved tab, registers the watchers, loads everything and starts the 4-second poll.
+ * The poll always refreshes the engine state and (every fourth tick) the health report; the page shown refreshes
+ * only while Auto-refresh is on.
  */
 export function shellPart(api: ApiClient) {
   return {
@@ -26,6 +28,8 @@ export function shellPart(api: ApiClient) {
     theme: document.documentElement.classList.contains('light') ? 'light' : 'dark',
     canLogout: false,
     loggingOut: false,
+    // Only a stored '0' turns it off, so a missing or unreadable value keeps the pages refreshing.
+    autoRefresh: (() => { try { return localStorage.getItem('syncHub.autoRefresh') !== '0'; } catch (_e) { return true; } })(),
 
     async fetchSession(): Promise<void> {
       try {
@@ -112,6 +116,14 @@ export function shellPart(api: ApiClient) {
         else if (previous === 'queue') this.leaveQueuePage();
         if (tab === 'inbox') this.openInboxPage();
         else if (previous === 'inbox') this.leaveInboxPage();
+        // The poll reloads the migration list only while a migration runs, and these pages not at all while
+        // Auto-refresh is off, so entering one loads it once.
+        if (tab === 'migration') void this.fetchMigrationTasks();
+        if (tab === 'dashboard') {
+          void this.fetchDailyStats({ background: true });
+          void this.fetchRecentRuns();
+        }
+        if (tab === 'settings') void this.fetchPollingStatus();
       });
       if (this.tab === 'links') void this.fetchLinks();
       if (this.tab === 'queue') this.openQueuePage();
@@ -163,24 +175,57 @@ export function shellPart(api: ApiClient) {
         this.fetchPollingStatus()
       ]);
 
-      // Auto-polling interval
-      setInterval(() => {
-        if (document.hidden || this.loggingOut || api.redirecting) return;
-        void this.fetchStats();
-        if (++this.healthTick % 4 === 0) {
+      // A hidden browser tab skips the ticks; showing it again refreshes at once instead of at the next tick.
+      if (typeof document.addEventListener === 'function') {
+        document.addEventListener('visibilitychange', () => {
+          if (document.hidden || this.loggingOut || api.redirecting) return;
+          void this.fetchStats();
           void this.fetchHealth();
-          if (this.tab === 'inbox') void this.fetchInbox();
-        }
-        if (this.tab === 'dashboard') {
-          void this.fetchDailyStats({ background: true });
-          void this.fetchRecentRuns();
-        }
-        if (this.tab === 'logs') void this.fetchLogs();
-        if (this.tab === 'settings') void this.fetchPollingStatus();
-        if (this.tab === 'migration') {
-          void this.fetchMigrationTasks();
-        }
-      }, 4000);
+          this.refreshPage(true);
+        });
+      }
+      // Auto-polling interval
+      setInterval(() => this.pollTick(), 4000);
+    },
+
+    /**
+     * One tick of the 4-second poll. The engine state (stats) and, every fourth tick, the health report (the Inbox
+     * badge, the maintenance banner, the rule rows' poll times) refresh whatever Auto-refresh says; the page shown
+     * refreshes only while it is on. Nothing runs while the browser tab is hidden or the dashboard is leaving.
+     */
+    pollTick(): void {
+      if (document.hidden || this.loggingOut || api.redirecting) return;
+      void this.fetchStats();
+      if (++this.healthTick % 4 === 0) {
+        void this.fetchHealth();
+        if (this.tab === 'inbox' && this.autoRefresh) void this.fetchInbox();
+      }
+      this.refreshPage(false);
+    },
+
+    /**
+     * Reloads the page shown while Auto-refresh is on: on each tick, and at once when the browser tab is shown again
+     * (`returning`). On a tick Bulk migration reloads only while a migration is queued or running, and the Inbox and
+     * the Queue page are left to the health refresh and their own 10-second tick.
+     */
+    refreshPage(returning: boolean): void {
+      if (!this.autoRefresh) return;
+      if (this.tab === 'dashboard') {
+        void this.fetchDailyStats({ background: true });
+        void this.fetchRecentRuns();
+      }
+      if (this.tab === 'logs') void this.fetchLogs();
+      if (this.tab === 'settings') void this.fetchPollingStatus();
+      if (this.tab === 'migration' && (returning || this.migrationInProgress)) void this.fetchMigrationTasks();
+      if (!returning) return;
+      if (this.tab === 'inbox') void this.fetchInbox();
+      if (this.tab === 'queue') this.queueTick();
+    },
+
+    /** Turns the page refreshes on or off and keeps the choice in this browser. */
+    setAutoRefresh(on: boolean): void {
+      this.autoRefresh = on;
+      try { localStorage.setItem('syncHub.autoRefresh', on ? '1' : '0'); } catch (_e) { /* storage unavailable */ }
     },
 
     toggleTheme(): void {

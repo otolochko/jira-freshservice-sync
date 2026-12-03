@@ -139,7 +139,7 @@ function world(t: TestContext, source: Side, over: Record<string, unknown> = {})
   const fromFresh = (type: 'POLL_SYNC' | 'MANUAL_SYNC' = 'POLL_SYNC', extra: Record<string, unknown> = {}) =>
     push(type, { direction: 'FRESH_TO_JIRA', freshTicketId: 7, ...extra });
   const link = () => db.getSyncLinkByFreshId(ids.freshConnectionId, 7);
-  const logs = (pattern: string) => (raw.prepare('SELECT status, message FROM sync_logs WHERE message LIKE ? ORDER BY rowid').all(`%${pattern}%`) as any[]);
+  const logs = (pattern: string) => (raw.prepare('SELECT status, message, fresh_id FROM sync_logs WHERE message LIKE ? ORDER BY rowid').all(`%${pattern}%`) as any[]);
   /** Postpones the queued follow-up so another job can run before it. */
   const holdFollowUp = () => raw.prepare("UPDATE queue_jobs SET scheduled_at = '2999-01-01T00:00:00.000Z' WHERE status = 'PENDING'").run();
   const pendingFollowUps = () => (raw.prepare("SELECT COUNT(*) AS n FROM queue_jobs WHERE status = 'PENDING'").get() as any).n as number;
@@ -334,6 +334,8 @@ for (const v of oppositeResumeVariants) {
     assert.deepEqual(w.writes, before, 'nothing written');
     assert.deepEqual(w.logs('not applied'), [], 'no bypass for the opposite direction');
     assert.equal(w.logs(v.skipLog).length, 1, 'the Jira resume is filtered');
+    // The skip of a linked pair carries its ticket, so the pair's history (GET /api/links/:id/details) lists it.
+    assert.equal(w.logs(v.skipLog)[0].fresh_id, 7);
     const stillInReview = w.link()!;
     assert.equal(stillInReview.metadata?.creationRecoveryNeedsReview, true);
     assert.equal(stillInReview.metadata?.pendingCreationRecovery, 'FRESH_TO_JIRA');

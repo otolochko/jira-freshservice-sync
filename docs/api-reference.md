@@ -83,6 +83,7 @@ The **Jira ⟷ Freshworks Sync Hub** exposes a RESTful management API and pollin
   - [DELETE /api/queue/:id](#delete-apiqueueid)
   - [GET /api/queue/jobs/:id](#get-apiqueuejobsid)
   - [GET /api/links](#get-apilinks)
+  - [GET /api/links/:id/details](#get-apilinksiddetails)
   - [GET /api/integrations/:id/links](#get-apiintegrationsidlinks)
   - [DELETE /api/integrations/:id/links/:linkId](#delete-apiintegrationsidlinkslinkid)
   - [POST /api/integrations/:id/links](#post-apiintegrationsidlinks)
@@ -2512,7 +2513,7 @@ curl -H "Authorization: Bearer $MANAGEMENT_API_TOKEN" -X POST http://localhost:3
 
 ### GET /api/queue
 
-Lists queue jobs. Query: `status` (`failed` default, `pending`, `processing`, `completed`; case-insensitive), `limit` (1-200, default 50), `offset` (default 0). Returns `{ "jobs": [...], "total": N }`, newest update first. Each job has `id`, `type`, `status`, `attempts`, `maxAttempts`, `lastError` (redacted as in `GET /api/queue/jobs/:id`), `scheduledAt`, `createdAt`, `updatedAt`, `entity` (a short label such as `ITSM-104 integration-id JIRA_TO_FRESH` or `#42 integration-id FRESH_TO_JIRA`), and `jiraUrl` and `freshUrl` (browser URLs of the record the job is about, read from the job payload and the rule's connections; `null` when the payload names no such record, the rule is gone or unparsable, or the connection cannot be read). `createdAt` and `updatedAt` are SQLite UTC text (`YYYY-MM-DD HH:MM:SS`, whole seconds, no zone); read them as UTC, because `Date.parse` alone takes that form as local time. The payload is never returned. Invalid query values return 400.
+Lists queue jobs. Query: `status` (`failed` default, `pending`, `processing`, `completed`; case-insensitive), `limit` (1-200, default 50), `offset` (default 0). Returns `{ "jobs": [...], "total": N }`, newest update first. Each job has `id`, `type`, `status`, `attempts`, `maxAttempts`, `lastError` (redacted as in `GET /api/queue/jobs/:id`), `scheduledAt`, `createdAt`, `updatedAt`, `entity` (a short label such as `ITSM-104 integration-id JIRA_TO_FRESH` or `#42 integration-id FRESH_TO_JIRA`), `integrationId` (the rule named in the job payload; absent when the payload names none; the dashboard's error hints open that rule), and `jiraUrl` and `freshUrl` (browser URLs of the record the job is about, read from the job payload and the rule's connections; `null` when the payload names no such record, the rule is gone or unparsable, or the connection cannot be read). `createdAt` and `updatedAt` are SQLite UTC text (`YYYY-MM-DD HH:MM:SS`, whole seconds, no zone); read them as UTC, because `Date.parse` alone takes that form as local time. The payload is never returned. Invalid query values return 400.
 
 ### POST /api/queue/retry-all
 
@@ -2544,7 +2545,7 @@ Returns `{ "job": { "id", "type", "status", "attempts", "maxAttempts", "lastErro
 
 ### GET /api/links
 
-Lists all sync links across integrations, most recently synced first (never-synced last), for the dashboard link browser. Query parameters (unknown ones are rejected): `limit` (1-200, default 50), `offset` (default 0), `q` (optional, up to 100 characters), `attention` (optional, only the value `1`), `integrationId` (optional, 1-200 characters: only the links of that rule; combined with `q` and `attention`, an unknown id lists nothing). `q` is a case-insensitive substring match on the Jira key (`sd-1` matches `SD-101`); if it is all digits, with an optional leading `#`, it also matches the Freshworks ticket id exactly or as a prefix (`10` matches 10, 105, 1023). `%`, `_` and `\` are matched literally. `attention=1` keeps only links whose `state` is `NEEDS_REVIEW`, `MISSING_REMOTE` or `RECOVERY_PENDING`; `total` then counts the filtered links. Invalid parameters, including any other `attention` value, return 400 `{ "error": "Invalid links query" }`.
+Lists all sync links across integrations, most recently synced first (never-synced last), for the dashboard link browser. Query parameters (unknown ones are rejected): `limit` (1-200, default 50), `offset` (default 0), `q` (optional, up to 100 characters), `attention` (optional, only the value `1`), `integrationId` (optional, 1-200 characters: only the links of that rule; combined with `q` and `attention`, an unknown id lists nothing). `q` is a case-insensitive substring match on the Jira key (`sd-1` matches `SD-101`); if it is all digits, with an optional leading `#`, it also matches the Freshworks ticket id exactly or as a prefix (`10` matches 10, 105, 1023). Links whose Jira key or ticket id equals `q` come first, then the rest in the usual order, so an exact match is never paged out by newer partial matches. `%`, `_` and `\` are matched literally. `attention=1` keeps only links whose `state` is `NEEDS_REVIEW`, `MISSING_REMOTE` or `RECOVERY_PENDING`; `total` then counts the filtered links. Invalid parameters, including any other `attention` value, return 400 `{ "error": "Invalid links query" }`.
 
 Returns `{ "links": [...], "total": n }`, where `total` counts all matches regardless of paging. Each link has `id`, `integrationId`, `integrationName` (null if the integration is missing or its stored configuration cannot be parsed), `jiraIssueKey`, `freshTicketId`, `lastSyncedAt`, `jiraUrl` and `freshUrl` (null when the integration has no matching connection, when its configuration cannot be parsed, or when its credentials cannot be read: encrypted rows without `SETTINGS_ENCRYPTION_KEY`; the list still answers 200), plus three status fields:
 
@@ -2556,6 +2557,35 @@ The endpoint is read-only and returns only these fields: no credentials, link me
 
 ```bash
 curl -H "Authorization: Bearer $MANAGEMENT_API_TOKEN" "http://localhost:3000/api/links?q=%23105&limit=20&offset=0"
+```
+
+### GET /api/links/:id/details
+
+One pair for the expanded row of the dashboard's Synced issues page (the link inspector). Read-only: no provider call and no write. It takes no query parameters: any key, or an id that is blank after trimming, returns 400 `{ "error": "Invalid link details query" }`; an id over 100 characters gets 414 from Fastify before the route runs. An unknown id returns 404 `{ "error": "Sync link not found" }`.
+
+Returns `{ "link", "jira", "fresh", "runs", "moreRuns" }`:
+
+- `link`: the row of [`GET /api/links`](#get-apilinks) for this pair, the same whitelist (`state` and `pending` count only this pair's reserved deliveries).
+- `jira`, `fresh`: what the hub recorded about each record at its last sync (the link's field snapshot), not live provider data: `{ "status", "statusCategory", "priority", "assignee", "updatedAt" }`, or null when no snapshot is stored (a pair in review, a recovered creation). Jira: the status name, `statusCategory` (`new`, `indeterminate` or `done`, set only when the issue was read), the priority name (an id when it was written by id, `""` when cleared) and the assignee's account ID. Freshworks: the status and priority numbers (2-5 and 1-4, or a custom value) and the responder ID; `statusCategory` is null. `assignee` is null when unassigned or not recorded; `updatedAt` is the record's own updated time when it was last read. A value of another type in the snapshot (an object or array) is null. The summary, description and custom fields are never returned.
+- `runs`: the five newest log runs of the pair's Freshworks ticket under its rule, newest first: the indexed search of [`GET /api/logs/runs`](#get-apilogsruns)`?q=%23<ticket>&integrationId=<rule>` ([Project Pitfalls §27](project-pitfalls.md)). Each run is `{ "runId", "status", "attempts", "startedAt", "endedAt", "triggerSource", "action", "direction", "jiraKey", "freshId", "message", "error" }` (`direction`, `jiraKey`, `freshId` and `error` only when set; times are SQLite UTC text, `YYYY-MM-DD HH:MM:SS`), without its entries or payloads. Creation markers (`syncintent…`) and pairing, delivery and comment markers (`[###…:…]`) in `message` and `error` read `[marker]`, and `error` is redacted like the queue errors. The ticket id stays when the Jira issue moves, and sub-task runs carry their parent's ticket, so both are listed; so are the runs of an earlier pair of the same ticket under the same rule and skips logged before the link existed. The Jira trigger-filter and JQL skips of a linked pair carry its ticket and are listed; a skip logged with the Jira key alone (already linked under another integration, manual and migration skips, and filter skips logged before JFSHD-122) is not.
+- `moreRuns`: true when older runs exist (the dashboard opens the Audit logs with the same filter).
+
+A rule whose stored configuration cannot be parsed gives `integrationName: null` and null URLs, and credentials that cannot be read give null URLs; the route still answers 200 ([Project Pitfalls §25](project-pitfalls.md)).
+
+```json
+{
+  "link": { "id": "3f2c…", "integrationId": "a1b2…", "integrationName": "Service desk", "jiraIssueKey": "SD-101", "freshTicketId": 105,
+    "lastSyncedAt": "2026-11-30 10:02:11", "jiraUrl": "https://example.atlassian.net/browse/SD-101",
+    "freshUrl": "https://example.freshservice.com/helpdesk/tickets/105", "state": "ACTIVE", "pending": [], "missingRemote": null },
+  "jira": { "status": "In Review", "statusCategory": "indeterminate", "priority": "High", "assignee": "5b10ac8d82e05b22cc7d4ef5", "updatedAt": "2026-11-30T10:01:58.000+0000" },
+  "fresh": { "status": 3, "statusCategory": null, "priority": 3, "assignee": null, "updatedAt": "2026-11-30T10:02:10Z" },
+  "runs": [
+    { "runId": "c9e1…", "status": "SUCCESS", "attempts": 1, "startedAt": "2026-11-30 10:02:10", "endedAt": "2026-11-30 10:02:11",
+      "triggerSource": "POLLING", "action": "UPDATE_TICKET", "direction": "JIRA_TO_FRESH", "jiraKey": "SD-101", "freshId": 105,
+      "message": "Updated Freshworks ticket #105 from Jira SD-101 (fields: status)" }
+  ],
+  "moreRuns": true
+}
 ```
 
 ### GET /api/integrations/:id/links
@@ -2737,6 +2767,7 @@ Removes one ignored record by its `id`, so the rule may create a counterpart for
 | `DELETE` | `/api/queue/:id` | Dismiss one `FAILED` job | None | `{ deleted: 1 }` |
 | `GET` | `/api/queue/jobs/:id` | Read one queue job (payload excluded) | None | `{ job }` |
 | `GET` | `/api/links` | List and search all sync links | Query: `limit`, `offset`, `q`, `attention`, `integrationId` | `{ links, total }` |
+| `GET` | `/api/links/:id/details` | One pair's last synced state (whitelisted snapshot fields) and its five newest runs, read-only | None (any query or a blank id: 400; unknown: 404; id over 100 characters: 414) | `{ link, jira, fresh, runs, moreRuns }` |
 | `GET` | `/api/integrations/:id/links` | Look up a sync link by entity | Query: `jiraKey` or `freshTicketId` | `{ link }` |
 | `DELETE` | `/api/integrations/:id/links/:linkId` | Retire a link whose provider records are both gone | None | `{ success: true, removed: true, pendingJobsRemoved }` |
 | `POST` | `/api/integrations/:id/links` | Link an existing Jira issue with an existing Freshworks ticket (`201`; `409` with pairing artifacts while sync is paused for maintenance) | `{ jiraKey, freshTicketId, initialDirection?, pairingArtifacts?, allowSubtaskMirroring? }` | `{ link, seeded, artifacts, jobId?, warnings }` |

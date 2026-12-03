@@ -36,7 +36,7 @@ export function queuePart(api: ApiClient) {
     queueHoursLoading: true,
     queueHoursError: false,
 
-    // Queue page: loaded on entering the page and refreshed every 10 s while it is shown.
+    // Queue page: loaded on entering the page and refreshed every 10 s while it is shown and Auto-refresh is on.
     get queueRangeLabel(): string {
       if (!this.queueTotal) return '';
       const from = this.queueOffset + 1;
@@ -44,11 +44,9 @@ export function queuePart(api: ApiClient) {
       return `${from.toLocaleString()}–${to.toLocaleString()} of ${this.queueTotal.toLocaleString()}`;
     },
 
-    // SQLite timestamps carry no zone and are UTC.
+    // SQLite timestamps carry no zone and are UTC (formatDate reads them so).
     queueDate(value: unknown): string {
-      if (!value) return '';
-      const raw = String(value);
-      return this.formatDate(/^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d$/.test(raw) ? raw.replace(' ', 'T') + 'Z' : raw);
+      return value ? this.formatDate(String(value)) : '';
     },
 
     /** Entering the Queue page starts from the first page of the selected status and refreshes it every 10 s. */
@@ -58,12 +56,18 @@ export function queuePart(api: ApiClient) {
       this.queueTotal = 0;
       this.queueCounts = {};
       clearInterval(this.queueTimer ?? undefined);
-      this.queueTimer = setInterval(() => {
-        if (this.queueInFlight || document.hidden || this.loggingOut || api.redirecting) return;
-        void this.fetchQueue({ background: true });
-        void this.fetchQueueHours();
-      }, 10000);
+      this.queueTimer = setInterval(() => this.queueTick(), 10000);
       void this.fetchQueue();
+      void this.fetchQueueHours();
+    },
+
+    /**
+     * Refreshes the Queue page (its 10-second tick, and at once when the browser tab is shown again); skipped while
+     * Auto-refresh is off, a load runs, the browser tab is hidden or the dashboard is leaving.
+     */
+    queueTick(): void {
+      if (!this.autoRefresh || this.queueInFlight || document.hidden || this.loggingOut || api.redirecting) return;
+      void this.fetchQueue({ background: true });
       void this.fetchQueueHours();
     },
 

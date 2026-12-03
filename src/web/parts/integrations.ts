@@ -185,7 +185,8 @@ export function integrationsPart(api: ApiClient) {
       try {
         const res = await api.request('/api/integrations/' + encodeURIComponent(item.id) + '/poll', { method: 'POST' });
         const data = await res.json().catch(() => ({}));
-        if (!res.ok) throw new Error(data.error || 'Poll request failed');
+        // Outside the operating hours the refusal carries the start of the next window (ISO), shown as the dates are.
+        if (!res.ok) throw new Error((data.error || 'Poll request failed') + (Number.isFinite(Date.parse(data.nextAvailable)) ? '. Next window: ' + this.formatDate(data.nextAvailable) : ''));
         this.notify(data.running ? 'A poll of ' + item.name + ' is running; another one follows right after it'
           : data.coalesced ? 'A poll of ' + item.name + ' is already requested; it runs as soon as polling reaches it'
             : 'Poll requested for ' + item.name);
