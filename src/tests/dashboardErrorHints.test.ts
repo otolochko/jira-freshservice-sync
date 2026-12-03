@@ -215,14 +215,15 @@ test('CONTRACT: the first 50 characters of a Freshworks validation error (the al
 test('CONTRACT: the transition messages of jiraTransitions.ts reach the transition hint, stored through the classifier', async () => {
   const source = readFileSync('src/services/sync/jiraTransitions.ts', 'utf8');
   assert.ok(source.includes('`No Jira transition to status ${'), 'the error the hint matches starts with this text');
-  assert.ok(source.includes('message: `Initial status transition to "${status}" is not available in the Jira workflow for ${issueKey}; status left unchanged`'),
-    'the log entry the hint matches is unchanged');
+  assert.ok(source.includes('message: `Initial status transition to "${status}" is not available in the Jira workflow for ${issueKey}; ` +'),
+    'the log entry the hint matches starts with this text');
   const { JiraTransitionUnavailableError } = await import('../services/sync/jiraTransitions.js');
   for (const message of [NO_TRANSITION, NO_TRANSITION_STOPPED]) {
     const stored = classifySyncError(new JiraTransitionUnavailableError(message, 'In Progress')).sanitizedMessage;
     for (const text of [stored, redactError(stored)]) assert.equal(errorHint(text)?.code, 'JIRA_TRANSITION_UNAVAILABLE', String(text));
   }
   assert.equal(errorHint(INITIAL_TRANSITION).code, 'JIRA_TRANSITION_UNAVAILABLE');
+  assert.equal(errorHint(INITIAL_TRANSITION.replace('status left unchanged', 'status stopped at "In Progress"')).code, 'JIRA_TRANSITION_UNAVAILABLE');
 });
 
 test('CONTRACT: the editmeta skip message of the Freshworks → Jira handler reaches the field hint', () => {
