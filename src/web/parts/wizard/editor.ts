@@ -181,7 +181,10 @@ export function wizardEditorPart(api: ApiClient) {
       this.wizardForm.fieldMappings = rule.fieldMappings || [];
       this.wizardForm.triggerFilters = this.normalizeTriggerFilters(rule.triggerFilters);
       if (ticketType) this.wizardForm.freshTicketType = ticketType;
-      if (issueType) this.wizardForm.jiraIssueType = issueType;
+      if (issueType) {
+        this.wizardForm.jiraIssueType = issueType;
+        void this.loadJiraCreateMeta();
+      }
       this.appliedTemplateId = t.id;
       this.autoMapSkipped = [];
       this.wizardTemplateSnapshot = this.templateSectionsSnapshot();
@@ -351,6 +354,13 @@ export function wizardEditorPart(api: ApiClient) {
       this.freshStatuses = [];
       this.autoMapSkipped = [];
       this.isAutoMapping = false;
+      // A late create screen or JQL test answer of the rule opened before is dropped.
+      this.jiraCreateMeta = null;
+      this.jiraCreateMetaKey = '';
+      this.jiraCreateMetaSeq++;
+      this.jqlTest = null;
+      this.jqlTestLoading = false;
+      this.jqlTestSeq++;
     },
 
     loadWizardJiraMetadata(): void {
@@ -370,6 +380,9 @@ export function wizardEditorPart(api: ApiClient) {
       this.globalJiraStatuses = [];
       this.jiraPriorities = [];
       this.jiraFields = [];
+      this.jiraCreateMeta = null;
+      this.jiraCreateMetaKey = '';
+      this.jiraCreateMetaSeq++;
       // Projects belong to one Jira site; assigning a first connection to a legacy rule keeps its project.
       if (previous) {
         this.wizardForm.jiraProjectKey = '';

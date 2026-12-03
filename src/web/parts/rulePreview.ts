@@ -2,7 +2,10 @@ import type { ApiClient } from '../apiClient.js';
 import type { App } from '../app.js';
 import type { IntegrationRule, RulePreviewResult } from '../dto.js';
 
-/** The rule preview dialog: a read-only dry run of one rule for one Jira issue or Freshworks ticket. */
+/**
+ * The rule preview dialog: a read-only dry run of one rule for one Jira issue or Freshworks ticket, either a saved rule
+ * or the rule editor's unsaved draft (the save body, POST /api/integrations/preview-draft).
+ */
 export function rulePreviewPart(api: ApiClient) {
   return {
     previewModalOpen: false,
@@ -11,12 +14,44 @@ export function rulePreviewPart(api: ApiClient) {
     previewInput: '',
     previewLoading: false,
     previewResult: null as RulePreviewResult | null,
+    // The save body of the rule editor when the dialog previews the unsaved draft (taken when it opened); null for a saved rule.
+    previewDraft: null as Record<string, unknown> | null,
+    // Bumped by every open and run, so a late answer of an earlier preview is dropped.
+    previewSeq: 0,
 
     openPreview(item: IntegrationRule): void {
       this.previewIntegration = item;
+      this.previewDraft = null;
+      this.previewSeq++;
+      this.previewLoading = false;
       this.previewSource = item.direction === 'FRESH_TO_JIRA' ? 'fresh' : 'jira';
       this.previewInput = '';
       this.previewResult = null;
+      this.previewModalOpen = true;
+    },
+
+    /**
+     * Opens the preview above the rule editor for the form as Save would send it (`wizardPayload()`), without changing
+     * the form. Like the save, it first needs the project key and issue type, and it also needs both connections.
+     */
+    openDraftPreview(): void {
+      const form = this.wizardForm;
+      const problem = !form.jiraProjectKey?.trim() ? 'Please specify Jira Project Key'
+        : !form.jiraIssueType?.trim() ? 'Please specify Jira Issue Type'
+          : !form.jiraConnectionId || !form.freshConnectionId ? 'Select a Jira connection and a Freshworks connection to preview the rule.' : '';
+      if (problem) {
+        this.notify(problem, 'error');
+        this.wizardTab = 'general';
+        return;
+      }
+      const draft = this.wizardPayload();
+      this.previewIntegration = null;
+      this.previewDraft = draft;
+      this.previewSource = draft.direction === 'FRESH_TO_JIRA' ? 'fresh' : 'jira';
+      this.previewInput = '';
+      this.previewResult = null;
+      this.previewSeq++;
+      this.previewLoading = false;
       this.previewModalOpen = true;
     },
 
@@ -44,23 +79,29 @@ export function rulePreviewPart(api: ApiClient) {
 
     async runPreview(): Promise<void> {
       const value = this.previewInput.trim();
-      if (!value || !this.previewIntegration) return;
+      const draft = this.previewDraft;
+      if (!value || !(draft || this.previewIntegration)) return;
+      const seq = ++this.previewSeq;
+      // A late answer is dropped once a newer preview ran or opened, or the dialog was closed (the editor may show
+      // another rule or stage by then, and a draft error would move its stage).
+      const current = () => seq === this.previewSeq && this.previewModalOpen && this.previewDraft === draft;
       this.previewLoading = true;
       this.previewResult = null;
       try {
-        const body = this.previewSource === 'jira' ? { jiraKey: value } : { freshTicketId: value };
-        const res = await api.request('/api/integrations/' + this.previewIntegration.id + '/preview', {
+        const target = this.previewSource === 'jira' ? { jiraKey: value } : { freshTicketId: value };
+        const res = await api.request(draft ? '/api/integrations/preview-draft' : '/api/integrations/' + this.previewIntegration!.id + '/preview', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(body)
+          body: JSON.stringify(draft ? { rule: draft, ...target } : target)
         });
         const data = await res.json().catch(() => ({}));
-        if (!res.ok) throw new Error(data.error || 'Preview failed');
+        if (!current()) return;
+        if (!res.ok) throw new Error(draft ? this.wizardRequestError(data, 'Preview failed') : (data.error || 'Preview failed'));
         this.previewResult = data;
       } catch (e) {
-        this.notify((e as Error).message, 'error');
+        if (current()) this.notify((e as Error).message, 'error');
       } finally {
-        this.previewLoading = false;
+        if (seq === this.previewSeq) this.previewLoading = false;
       }
     },
   } satisfies ThisType<App>;

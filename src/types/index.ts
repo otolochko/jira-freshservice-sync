@@ -688,9 +688,12 @@ export interface RulePreviewField {
   changes: boolean;
 }
 
-/** Result of POST /api/integrations/:id/preview: what a rule would do to one record, computed without any write. */
+/**
+ * Result of POST /api/integrations/:id/preview and POST /api/integrations/preview-draft: what a rule would do to one
+ * record, computed without any write. `integrationId` is null for the draft of a rule that is not saved yet.
+ */
 export interface RulePreviewResult {
-  integrationId: string;
+  integrationId: string | null;
   direction: 'JIRA_TO_FRESH' | 'FRESH_TO_JIRA';
   source: { system: 'jira' | 'fresh'; id: string; title: string };
   action: 'CREATE' | 'UPDATE' | 'SKIP';
@@ -699,6 +702,32 @@ export interface RulePreviewResult {
   fields: RulePreviewField[];
   errors: string[];
   notPreviewed: string[];
+}
+
+/** Result of POST /api/jira/jql/test: whether Jira accepts the JQL and what it matches (count is approximate on Cloud). */
+export interface JqlTestResult {
+  valid: boolean;
+  /** The JQL actually sent: the input scoped to the project and issue type, a trailing ORDER BY removed. */
+  jql: string;
+  count: number | null;
+  sampleKeys: string[];
+  error: string | null;
+}
+
+/** One field of a Jira create screen, as returned by GET /api/jira/createmeta. */
+export interface JiraCreateMetaFieldInfo {
+  fieldId: string;
+  name: string;
+  required: boolean;
+  /** Jira fills the field itself when it is left out (e.g. reporter). */
+  hasDefaultValue: boolean;
+  schema?: { type?: string; custom?: string; items?: string };
+}
+
+/** Result of GET /api/jira/createmeta. */
+export interface JiraCreateMetaResult {
+  issueTypeId: string;
+  fields: JiraCreateMetaFieldInfo[];
 }
 
 /** One detected problem; `area` tells the dashboard where the operator can act on it. */

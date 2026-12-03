@@ -29,6 +29,7 @@ import { wizardMappingsPart } from './parts/wizard/mappings.js';
 import { wizardEditorPart } from './parts/wizard/editor.js';
 import { wizardMetadataPart } from './parts/wizard/metadata.js';
 import { wizardSavePart } from './parts/wizard/save.js';
+import { wizardChecksPart } from './parts/wizard/checks.js';
 
 type ShellPart = ReturnType<typeof shellPart>;
 type ToastsPart = ReturnType<typeof toastsPart>;
@@ -58,11 +59,12 @@ type WizardMappingsPart = ReturnType<typeof wizardMappingsPart>;
 type WizardEditorPart = ReturnType<typeof wizardEditorPart>;
 type WizardMetadataPart = ReturnType<typeof wizardMetadataPart>;
 type WizardSavePart = ReturnType<typeof wizardSavePart>;
+type WizardChecksPart = ReturnType<typeof wizardChecksPart>;
 
 /** The dashboard object the markup binds to (`x-data="syncApp()"`): every part plus the Alpine magics. */
-export interface App extends ShellPart, ToastsPart, ConfirmPart, FormatPart, HealthPart, StatsPart, ChartsPart, LogsPart, QueuePart, InboxPart, ErrorHintsPart, LinksPart, PalettePart, ManualLinkPart, ConnectionsPart, AlertsPart, SettingsPart, IntegrationsPart, RulePreviewPart, ImportExportPart, MigrationPart, WizardStatePart, WizardOptionsPart, WizardFiltersPart, WizardMappingsPart, WizardEditorPart, WizardMetadataPart, WizardSavePart, AlpineMagics<App> {}
+export interface App extends ShellPart, ToastsPart, ConfirmPart, FormatPart, HealthPart, StatsPart, ChartsPart, LogsPart, QueuePart, InboxPart, ErrorHintsPart, LinksPart, PalettePart, ManualLinkPart, ConnectionsPart, AlertsPart, SettingsPart, IntegrationsPart, RulePreviewPart, ImportExportPart, MigrationPart, WizardStatePart, WizardOptionsPart, WizardFiltersPart, WizardMappingsPart, WizardEditorPart, WizardMetadataPart, WizardSavePart, WizardChecksPart, AlpineMagics<App> {}
 
 /** Creates the dashboard object. Alpine calls it without arguments; the tests pass their own client. */
 export function syncApp(api: ApiClient = createApiClient()): App {
-  return compose<App>(shellPart(api), toastsPart(), confirmPart(), formatPart(), healthPart(api), statsPart(api), chartsPart(api), logsPart(api), queuePart(api), inboxPart(api), errorHintsPart(), linksPart(api), palettePart(api), manualLinkPart(api), connectionsPart(api), alertsPart(api), settingsPart(api), integrationsPart(api), rulePreviewPart(api), importExportPart(api), migrationPart(api), wizardStatePart(), wizardOptionsPart(), wizardFiltersPart(), wizardMappingsPart(), wizardEditorPart(api), wizardMetadataPart(api), wizardSavePart(api));
+  return compose<App>(shellPart(api), toastsPart(), confirmPart(), formatPart(), healthPart(api), statsPart(api), chartsPart(api), logsPart(api), queuePart(api), inboxPart(api), errorHintsPart(), linksPart(api), palettePart(api), manualLinkPart(api), connectionsPart(api), alertsPart(api), settingsPart(api), integrationsPart(api), rulePreviewPart(api), importExportPart(api), migrationPart(api), wizardStatePart(), wizardOptionsPart(), wizardFiltersPart(), wizardMappingsPart(), wizardEditorPart(api), wizardMetadataPart(api), wizardSavePart(api), wizardChecksPart(api));
 }

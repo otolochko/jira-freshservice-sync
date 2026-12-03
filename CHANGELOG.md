@@ -24,6 +24,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - **Custom closed statuses** (`freshClosedStatuses`): custom Freshworks statuses that the linked-record sweep treats as closed, like Resolved and Closed, so their pairs are re-checked on the closed schedule.
 - **Error hint for unavailable Jira transitions**: `No Jira transition to status …` and the failed initial status of a new issue now open **Status matrix → Jira transition paths**.
 - **Local/UTC dates**: a Local/UTC switch in the sidebar (and in the collapsed rail and the mobile header) shows the dashboard's timestamps in the browser's time zone or in UTC, remembered in the browser. The rule editor shows the UTC operating hours of a rule as a window in local time too, and so does the rule list in Local mode.
+- **Preview draft**: the rule editor can preview the rule as edited, before saving it, on one Jira issue or Freshworks ticket, in the same read-only preview dialog (new `POST /api/integrations/preview-draft`). An edited rule sees its own synced pairs, so a linked record shows an update; nothing is saved or written.
+- **Jira JQL filter in the rule editor**: the Filters stage has a **Jira JQL filter** input with **Test JQL**, which shows how many issues of the rule's project and issue type the filter matches (approximate), a few sample keys and the JQL sent, or Jira's error for invalid JQL (new `POST /api/jira/jql/test`).
+- **Rule editor warnings**: the Statuses, Priorities and Fields stages warn, without blocking Save, about Freshworks → Jira mappings into Jira field types that reject raw values (selects, user pickers, paragraphs), required Jira create fields an issue created from Freshworks would leave empty (from the new `GET /api/jira/createmeta`), status and priority rows that can never be used, and a missing or repeated creation-default status.
 
 ### Changed
 
@@ -34,6 +37,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - Freshworks validation errors keep the provider's error code right after the field name and list missing mandatory fields first (for example `cf_category (missing_field): It should be a/an String; Validation failed`), so a missing mandatory field is recognizable and gets its error hint, also when a long list of allowed values runs past the 1000-character limit of the stored text.
 - A Jira trigger-filter or JQL skip of a linked pair is now logged with the pair's Freshworks ticket, so it appears in the pair's recent syncs and under the pair in the Audit logs.
 - A Freshworks → Jira status change whose transition had to leave configured fields out names them in its audit log entry. A pair with an unfinished Jira transition path shows it as pending work on the Synced issues page and offers no push from Jira until it is finished.
+- A rule preview, the wizard metadata routes (`/api/jira/*`, `/api/fresh/metadata`) and the new JQL test and create-screen routes answer `409` with the fixed "cannot be read" reason when the connection's stored configuration cannot be read, instead of a generic `500`.
 
 ### Fixed
 

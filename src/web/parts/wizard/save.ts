@@ -8,7 +8,7 @@ const WIZARD_SECTIONS: Array<[label: string, keys: string[]]> = [
     'workingOnWeekends', 'workingHoursFrom', 'workingHoursTo']],
   ['Features & subtasks', ['syncComments', 'syncInternalNotes', 'syncAttachments', 'syncInlineImages', 'technicalSignaturesEnabled',
     'jiraUnflaggedCommentVisibility', 'issueLinking', 'userSync', 'subtaskSync']],
-  ['Trigger filters', ['triggerFilters']],
+  ['Trigger filters', ['triggerFilters', 'filterJiraJql']],
   ['Status matrix', ['statusMappings', 'freshResolveFields', 'freshBypassMandatoryOnResolve', 'jiraTransitionFields', 'jiraTransitionPaths',
     'freshClosedStatuses']],
   ['Priority matrix', ['priorityMappings']],
@@ -50,6 +50,12 @@ function comparable(payload: Record<string, unknown>): Record<string, unknown> {
     priorityMappings: rows(payload.priorityMappings).map(withDirection),
     fieldMappings: rows(payload.fieldMappings).map(row => ({ ...row, syncOnCreate: row.syncOnCreate ?? true, syncOnUpdate: row.syncOnUpdate ?? true }))
   };
+}
+
+/** The error body of a rejected save or draft preview (400 `Invalid request body` carries the details). */
+interface WizardRequestError {
+  error?: string;
+  details?: { fields?: Record<string, unknown>; fieldErrors?: Record<string, unknown>; formErrors?: string | string[] };
 }
 
 /** Saving the edited rule (POST /api/integrations) and the guard against closing the editor with unsaved changes. */
@@ -135,6 +141,35 @@ export function wizardSavePart(api: ApiClient) {
       this.wizardOpen = false;
     },
 
+    /**
+     * The message of a rejected save or draft preview: the server's error plus the details of a 400 by field (a draft
+     * preview names them under `rule.`, which is left out). Opens the stage the message names.
+     */
+    wizardRequestError(err: WizardRequestError, fallback: string): string {
+      const details: string[] = [];
+      if (err.details?.fields) {
+        for (const [path, messages] of Object.entries(err.details.fields)) {
+          const name = path.replace(/^rule\./, '');
+          const text = ([] as string[]).concat(messages as string | string[]).filter(Boolean).join(' ');
+          if (text) details.push((name === '_form' ? '' : name + ': ') + text);
+        }
+      } else if (err.details?.fieldErrors) {
+        for (const [key, messages] of Object.entries(err.details.fieldErrors)) {
+          const text = ([] as string[]).concat(messages as string | string[]).filter(Boolean).join(', ');
+          if (text) details.push(key + ': ' + text);
+        }
+      }
+      for (const msg of ([] as string[]).concat(err.details?.formErrors || [])) {
+        if (msg && !details.includes(msg)) details.push(msg);
+      }
+      const baseMessage = err.error || fallback;
+      const fullMessage = details.length ? `${baseMessage} (${details.join('; ')})` : baseMessage;
+      if (/connection|jiraProjectKey|jiraIssueType/i.test(fullMessage)) this.wizardTab = 'general';
+      else if (/statusMappings|freshResolveFields|jiraTransitionFields|jiraTransitionPaths|freshClosedStatuses/.test(fullMessage)) this.wizardTab = 'statuses';
+      else if (/priorityMappings/.test(fullMessage)) this.wizardTab = 'priorities';
+      return fullMessage;
+    },
+
     async saveWizardIntegration(): Promise<void> {
       if (!this.wizardForm.jiraProjectKey?.trim()) {
         this.notify('Please specify Jira Project Key', 'error');
@@ -168,30 +203,7 @@ export function wizardSavePart(api: ApiClient) {
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify(this.wizardPayload())
         });
-        if (!res.ok) {
-          const err = await res.json().catch(() => ({}));
-          const details = [];
-          if (err.details?.fields) {
-            for (const [path, messages] of Object.entries(err.details.fields)) {
-              const text = ([] as string[]).concat(messages as string | string[]).filter(Boolean).join(' ');
-              if (text) details.push((path === '_form' ? '' : path + ': ') + text);
-            }
-          } else if (err.details?.fieldErrors) {
-            for (const [key, messages] of Object.entries(err.details.fieldErrors)) {
-              const text = ([] as string[]).concat(messages as string | string[]).filter(Boolean).join(', ');
-              if (text) details.push(key + ': ' + text);
-            }
-          }
-          for (const msg of [].concat(err.details?.formErrors || [])) {
-            if (msg && !details.includes(msg)) details.push(msg);
-          }
-          const baseMessage = err.error || 'Failed to save integration rule';
-          const fullMessage = details.length ? `${baseMessage} (${details.join('; ')})` : baseMessage;
-          if (/connection|jiraProjectKey|jiraIssueType/i.test(fullMessage)) this.wizardTab = 'general';
-          else if (/statusMappings|freshResolveFields|jiraTransitionFields|jiraTransitionPaths|freshClosedStatuses/.test(fullMessage)) this.wizardTab = 'statuses';
-          else if (/priorityMappings/.test(fullMessage)) this.wizardTab = 'priorities';
-          throw new Error(fullMessage);
-        }
+        if (!res.ok) throw new Error(this.wizardRequestError(await res.json().catch(() => ({})), 'Failed to save integration rule'));
         // Saved: close directly, without the unsaved-changes question.
         if (this.wizardForm === form) {
           this.wizardBaseline = '';

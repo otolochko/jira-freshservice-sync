@@ -39,7 +39,14 @@ export class SyncEngine {
   getClients(integrationId: string): IntegrationClients | null {
     const integration = integrationId ? this.db.getIntegration(integrationId) : null;
     if (!integration?.jiraConnectionId || !integration.freshConnectionId) return null;
-    const { jiraConnectionId, freshConnectionId } = integration;
+    return this.clientsForConnections(integration.jiraConnectionId, integration.freshConnectionId);
+  }
+
+  /**
+   * The cached, paced clients of a Jira and a Freshworks connection (also for a rule that is not saved yet). Null when
+   * either connection is missing or of the wrong type; throws ConnectionUnreadableError when one cannot be read.
+   */
+  clientsForConnections(jiraConnectionId: string, freshConnectionId: string): IntegrationClients | null {
     const jiraConfig = this.db.getJiraConnectionConfig(jiraConnectionId);
     const freshConfig = this.db.getFreshConnectionConfig(freshConnectionId);
     if (!jiraConfig || !freshConfig) return null;

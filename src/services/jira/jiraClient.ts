@@ -10,6 +10,8 @@ export interface CreateMetaField {
   fieldId: string;
   name: string;
   required: boolean;
+  /** Jira fills the field itself when a create leaves it out. */
+  hasDefaultValue: boolean;
   schema?: { type?: string; custom?: string; items?: string };
   allowedValues?: any[];
 }
@@ -620,6 +622,7 @@ export class JiraClient {
           fieldId: String(fieldId),
           name: String(item.name ?? fieldId),
           required: Boolean(item.required),
+          hasDefaultValue: Boolean(item.hasDefaultValue),
           schema: item.schema,
           allowedValues: Array.isArray(item.allowedValues) ? item.allowedValues : undefined
         });

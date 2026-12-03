@@ -46,6 +46,8 @@ The **Jira ⟷ Freshworks Sync Hub** exposes a RESTful management API and pollin
   - [GET /api/jira/statuses](#metadata-discovery-wizard-apis)
   - [GET /api/jira/priorities](#metadata-discovery-wizard-apis)
   - [GET /api/jira/project/:key/details](#get-apijiraprojectkeydetails)
+  - [GET /api/jira/createmeta](#get-apijiracreatemeta)
+  - [POST /api/jira/jql/test](#post-apijirajqltest)
   - [GET /api/fresh/metadata](#get-apifreshmetadata)
 - [Integration Rules Management](#integration-rules-management)
   - [GET /api/integrations](#get-apiintegrations)
@@ -59,6 +61,7 @@ The **Jira ⟷ Freshworks Sync Hub** exposes a RESTful management API and pollin
   - [POST /api/integrations/:id/resync](#post-apiintegrationsidresync)
   - [POST /api/integrations/:id/poll](#post-apiintegrationsidpoll)
   - [POST /api/integrations/:id/preview](#post-apiintegrationsidpreview)
+  - [POST /api/integrations/preview-draft](#post-apiintegrationspreview-draft)
   - [GET /api/integrations/:id/creation-intents](#resolving-uncertain-remote-creations)
   - [POST /api/integrations/:id/creation-intents/resolve](#resolving-uncertain-remote-creations)
   - [POST /api/integrations/:id/creation-intents/reject](#post-apiintegrationsidcreation-intentsreject)
@@ -1100,7 +1103,7 @@ Pauses or resumes sync for maintenance. Rules keep their `enabled` flag. The sta
 - **Held:** polling starts no pass (a running direction stops at its next page without completing, so its checkpoint stays), the queue worker claims no job (waiting jobs use no attempt) and historical migrations wait before their next page or item. These background loops write nothing to Jira or Freshworks until the resume, except work that was already running when the pause started: a queue job finishes, and so does a migration item whose sync had begun (fields, comments, attachments, sub-tasks).
 - **Queued:** manual pushes, resyncs, retries, `POST /api/sync/manual`, creation-intent resolutions and rejections and the initial sync of a manual link are accepted; their jobs wait in the queue until the resume. A rejection's marker search still reads the target provider inside the request.
 - **Refused with 409:** `POST /api/migration/start` (a dry run is allowed), Poll Now (`POST /api/integrations/:id/poll`) and a manual link with pairing artifacts (`POST /api/integrations/:id/links` with `pairingArtifacts` true, the default), whose ID fields, remote link and pairing comment and note would be written to Jira and Freshworks inside the request. A manual link with `pairingArtifacts: false` only reads both records and is accepted.
-- **Not held:** read-only requests (connection tests, metadata, rule previews, dry runs, the record reads of a manual link without artifacts or of retiring a pair) still call the providers.
+- **Not held:** read-only requests (connection tests, metadata including the Jira create screen, JQL tests, rule previews of saved rules and of drafts, dry runs, the record reads of a manual link without artifacts or of retiring a pair) still call the providers.
 
 - **Method**: `POST`
 - **Path**: `/api/settings/maintenance`
@@ -1174,7 +1177,7 @@ Downloads one backup file (`Content-Disposition: attachment`).
 
 ## Metadata Discovery (Wizard APIs)
 
-Every metadata endpoint needs a `connectionId` query parameter: the ID of a Jira connection for `/api/jira/*` and of a Freshworks connection for `/api/fresh/metadata` (see [Connections](#connections)). The wizard passes the connection chosen for the integration. A missing parameter returns `400 { "error": "connectionId query parameter is required" }`; an unknown ID or one of the wrong type returns `400 { "error": "connectionId does not refer to a Jira connection" }` (or `... a Freshworks connection`).
+Every metadata endpoint needs a `connectionId` query parameter: the ID of a Jira connection for `/api/jira/*` and of a Freshworks connection for `/api/fresh/metadata` (see [Connections](#connections)); [`POST /api/jira/jql/test`](#post-apijirajqltest) takes it in the body. The wizard passes the connection chosen for the integration. A missing parameter returns `400 { "error": "connectionId query parameter is required" }`; an unknown ID or one of the wrong type returns `400 { "error": "connectionId does not refer to a Jira connection" }` (or `... a Freshworks connection`). A connection of the requested type whose stored configuration [cannot be read](#get-apiconnections) returns `409 { "error": "Jira connection \"<name>\" (<id>) cannot be read: …" }` (or `Freshworks connection …`) without a provider call; one of the other type counts as the wrong type (`400`). These routes are read-only and also answer while sync is paused for maintenance.
 
 Additional global Jira catalogs use the same authentication and `connectionId` requirement as `/api/jira/projects`:
 
@@ -1315,6 +1318,79 @@ Performs parallel lookups to retrieve:
 
 ```bash
 curl -H "Authorization: Bearer $MANAGEMENT_API_TOKEN" -X GET "http://localhost:3000/api/jira/project/ITSM/details?connectionId=$JIRA_CONNECTION_ID"
+```
+
+---
+
+### GET /api/jira/createmeta
+
+Returns the fields of the create screen of one issue type in one project, so the rule editor can warn about required Jira fields that an issue created from Freshworks would leave empty ([Configuration §4.4](configuration.md#44-draft-preview-jql-test-and-warnings)). The issue type is found by name, case-insensitively, among the project's issue types (`getProjectFieldsAndStatuses`, the same lookup as [auto-map](#post-apiintegrationsauto-map)); the fields come from `/rest/api/3/issue/createmeta/:projectKey/issuetypes/:issueTypeId`. Read-only, with a plain (unpaced) Jira client.
+
+- **Method**: `GET`
+- **Path**: `/api/jira/createmeta`
+- **Query Parameters**: `connectionId` (string, required): Jira connection ID; `projectKey` (string, required); `issueType` (string, required): issue type name
+- **Request Body**: None
+
+#### Responses
+
+- **200 OK**: `hasDefaultValue` is Jira's own flag (Jira fills the field when a create leaves it out); option lists (`allowedValues`) are not returned.
+  ```json
+  {
+    "issueTypeId": "10004",
+    "fields": [
+      { "fieldId": "summary", "name": "Summary", "required": true, "hasDefaultValue": false, "schema": { "type": "string", "system": "summary" } },
+      { "fieldId": "reporter", "name": "Reporter", "required": true, "hasDefaultValue": true, "schema": { "type": "user", "system": "reporter" } },
+      { "fieldId": "customfield_10050", "name": "Impact", "required": true, "hasDefaultValue": false, "schema": { "type": "option", "custom": "com.atlassian.jira.plugin.system.customfieldtypes:select", "customId": 10050 } }
+    ]
+  }
+  ```
+- **400 Bad Request**: `connectionId` missing or not a Jira connection; `{ "error": "projectKey and issueType query parameters are required" }`; `{ "error": "Issue type \"Bug\" is not available in project ITSM" }`.
+- **409 Conflict**: the connection's configuration cannot be read (see above).
+- **500 Internal Server Error**: Jira API request failure (sanitized text).
+
+#### Example cURL
+
+```bash
+curl -H "Authorization: Bearer $MANAGEMENT_API_TOKEN" -X GET "http://localhost:3000/api/jira/createmeta?connectionId=$JIRA_CONNECTION_ID&projectKey=ITSM&issueType=Incident"
+```
+
+---
+
+### POST /api/jira/jql/test
+
+Checks a rule's Jira JQL filter (`filterJiraJql`) without saving anything: counts the issues it matches and returns up to five sample keys. The JQL is scoped the way polling scopes its discovery search: `project = "<projectKey>" AND issuetype = "<issueType>" AND (<jql>)`, each part left out when it is not given. A trailing `ORDER BY ...` is removed first because it cannot stand inside the parentheses; the pattern only removes one with nothing quoted or parenthesised after it, and any other ordering clause makes Jira answer 400, which the test reports as invalid JQL. The count comes from `countIssues` (Jira Cloud's approximate count, `/rest/api/3/search/approximate-count`, else the legacy search total), the samples from a search for at most five issues with only `summary`; both are sent at once. The sync itself checks the saved `filterJiraJql` as it is, per Jira issue the rule already selected, through `/rest/api/3/jql/match` ([Configuration §3.11](configuration.md#311-query-filters)); the test only shows what the filter selects within the rule's project and issue type. Read-only, with a plain (unpaced) Jira client.
+
+- **Method**: `POST`
+- **Path**: `/api/jira/jql/test`
+- **Request Body**: `connectionId` (string, required): Jira connection ID; `jql` (string, required, not blank); `projectKey` (string, optional); `issueType` (string, optional)
+
+```json
+{ "connectionId": "8d1f...", "jql": "labels = support ORDER BY created DESC", "projectKey": "ITSM", "issueType": "Incident" }
+```
+
+#### Responses
+
+- **200 OK** (`JqlTestResult`): `jql` is exactly what was sent to Jira.
+  ```json
+  {
+    "valid": true,
+    "jql": "project = \"ITSM\" AND issuetype = \"Incident\" AND (labels = support)",
+    "count": 42,
+    "sampleKeys": ["ITSM-311", "ITSM-310", "ITSM-307", "ITSM-305", "ITSM-304"],
+    "error": null
+  }
+  ```
+  When Jira rejects the query with HTTP 400 (invalid JQL, an unknown field or value), the answer is still `200`, with `valid: false`, `count: null`, `sampleKeys: []` and the sanitized Jira message as `error` (for example `HTTP 400 ... Error in the JQL Query: ...`).
+- **400 Bad Request**: invalid body (missing `connectionId`, blank `jql`), or `connectionId` does not refer to a Jira connection.
+- **409 Conflict**: the connection's configuration cannot be read (see above); Jira is not called.
+- **500 Internal Server Error**: any other Jira failure (401/403, 5xx, network), with the sanitized text, so a rejected token is never shown as invalid JQL.
+
+#### Example cURL
+
+```bash
+curl -H "Authorization: Bearer $MANAGEMENT_API_TOKEN" -H "Content-Type: application/json" \
+  -X POST http://localhost:3000/api/jira/jql/test \
+  -d '{"connectionId": "'"$JIRA_CONNECTION_ID"'", "jql": "labels = support", "projectKey": "ITSM", "issueType": "Incident"}'
 ```
 
 ---
@@ -1839,12 +1915,41 @@ Rule dry-run: computes what the rule would do to one Jira issue or Freshworks ti
 
 For `UPDATE`, `proposed` is a full sync. A normal poll writes only the fields whose source changed since the last sync.
 
-- **Errors** (`{ "error": "..." }`): `404` unknown integration or source record not found; `400` both or neither key, a key that does not fit the rule's direction, a Jira key from another project, or missing connections; `500` provider failure (sanitized).
+- **Errors** (`{ "error": "..." }`): `404` unknown integration or source record not found; `400` both or neither key, a key that does not fit the rule's direction, a Jira key from another project, or missing connections; `409` a connection of the rule [cannot be read](#get-apiconnections) (the fixed `Jira connection "<name>" (<id>) cannot be read: …` text, never the stored value; [Project Pitfalls §25](project-pitfalls.md)); `500` provider failure (sanitized).
 
 ```bash
 curl -H "Authorization: Bearer $MANAGEMENT_API_TOKEN" -X POST http://localhost:3000/api/integrations/7f8b9c1d-2e3a-4b5c-6d7e-8f9a0b1c2d3e/preview \
   -H "Content-Type: application/json" \
   -d '{ "jiraKey": "ITSM-304" }'
+```
+
+---
+
+### POST /api/integrations/preview-draft
+
+The same read-only dry run as [`POST /api/integrations/:id/preview`](#post-apiintegrationsidpreview), on a rule that is not saved: the rule editor's **Preview draft** sends the body its Save would send. The draft is validated and normalised exactly as [`POST /api/integrations`](#post-apiintegrations) would save it (`buildIntegrationRule`: the same defaults, and for an existing `id` the same values kept from the stored rule, such as connections that are left out), but nothing is saved: no mapping baselines are initialised, and the save's 409 guards against moving connections of a rule with links, jobs or intents do not apply. Clients come from `SyncEngine.clientsForConnections` (the same cached, paced clients the rule's sync uses). Nothing is written locally or remotely, no lock is taken and nothing is logged; it also answers while sync is paused for maintenance.
+
+- **Request body**: `rule` (object, required): the body of `POST /api/integrations`; plus exactly one of `jiraKey` (string) or `freshTicketId` (string or number).
+
+```json
+{
+  "rule": { "id": "7f8b9c1d-2e3a-4b5c-6d7e-8f9a0b1c2d3e", "jiraProjectKey": "ITSM", "jiraIssueType": "Incident", "jiraConnectionId": "8d1f...", "freshConnectionId": "c2a4...", "direction": "BIDIRECTIONAL", "statusMappings": [ ... ] },
+  "jiraKey": "ITSM-304"
+}
+```
+
+- **200 OK**: the result of [`POST /api/integrations/:id/preview`](#post-apiintegrationsidpreview). `integrationId` is the saved rule's id when `rule.id` names an existing rule, otherwise `null`.
+- **Which links apply**: with the `id` of a saved rule, the draft is that rule: its own links (so a linked record shows `UPDATE`), [ignored records](#get-apiintegrationsidignored-records) and creation intents count as its own, as they are stored now. When the draft changes the Jira or Freshworks connection, the preview still applies that provider's ignored records and does not find links from before connections existed (empty connection ids), although the save deletes the former and assigns the latter; save first to preview that state. Without an `id` (a new rule or a copy), every existing link is another rule's, so a linked record shows `SKIP` (linked under another integration). A disabled draft is previewed with the usual note in `reasons`.
+- **Errors** (`{ "error": "..." }`):
+  - `400` `Invalid request body` with `details`; the field names in `details.fields` carry the `rule.` prefix (for example `rule.jiraProjectKey`). Also both or neither record key.
+  - `400` `Select a Jira and a Freshworks connection to preview the rule` when either connection is missing after normalisation; `400` `jiraConnectionId does not refer to a Jira connection` (or `freshConnectionId ...`) for an unknown connection or one of the wrong type, checked from the rows as in the save (nothing is decrypted).
+  - `400`, `404`, `409` and `500` as for [`POST /api/integrations/:id/preview`](#post-apiintegrationsidpreview): a record outside the rule's direction or project, a missing source record, a connection that cannot be read, a provider failure.
+- **Not checked** (only the save checks it): that a Freshservice connection can create the rule's Freshworks ticket type.
+
+```bash
+curl -H "Authorization: Bearer $MANAGEMENT_API_TOKEN" -X POST http://localhost:3000/api/integrations/preview-draft \
+  -H "Content-Type: application/json" \
+  -d '{ "rule": { "jiraProjectKey": "ITSM", "jiraIssueType": "Incident", "jiraConnectionId": "'"$JIRA_CONNECTION_ID"'", "freshConnectionId": "'"$FRESH_CONNECTION_ID"'" }, "freshTicketId": 4521 }'
 ```
 
 ---
@@ -2758,6 +2863,8 @@ Removes one ignored record by its `id`, so the rule may create a counterpart for
 | `GET` | `/api/backups/:name/download` | Download a backup (needs `SETTINGS_ENCRYPTION_KEY`) | None | SQLite file |
 | `GET` | `/api/jira/projects` | List all Jira projects | Query: `connectionId` | `{ projects: [...] }` |
 | `GET` | `/api/jira/project/:key/details` | Get project issue types, statuses, fields, assignable users | Query: `connectionId` | `{ project, statuses, fields, assignableUsers }` |
+| `GET` | `/api/jira/createmeta` | Fields of an issue type's create screen (required, Jira default) | Query: `connectionId`, `projectKey`, `issueType` | `{ issueTypeId, fields: [...] }` |
+| `POST` | `/api/jira/jql/test` | Count and sample the issues a JQL filter matches in the project and issue type (read-only; invalid JQL is `valid: false`) | `{ connectionId, jql, projectKey?, issueType? }` | `{ valid, jql, count, sampleKeys, error }` |
 | `GET` | `/api/jira/issuetypes` | List Jira issue types | Query: `connectionId` | `{ issueTypes: [...] }` |
 | `GET` | `/api/jira/statuses` | List Jira statuses | Query: `connectionId` | `{ statuses: [...] }` |
 | `GET` | `/api/jira/priorities` | List Jira priorities | Query: `connectionId` | `{ priorities: [...] }` |
@@ -2770,7 +2877,8 @@ Removes one ignored record by its `id`, so the rule may create a counterpart for
 | `POST` | `/api/integrations` | Create/update integration rule | `Partial<IntegrationRule>` | `{ success: true, integration }` |
 | `POST` | `/api/integrations/:id/resync` | Queue a background `RESYNC_LINK` job per linked record (`202`) | None | `{ success: true, total, queued, alreadyQueued }` |
 | `POST` | `/api/integrations/:id/poll` | Poll Now: poll the rule on the scheduler's next look (`202`; `409` paused, disabled, no connections or one that cannot be read, outside hours or rate limited; `503` polling not running) | None | `{ success: true, coalesced, running, directions }` |
-| `POST` | `/api/integrations/:id/preview` | Read-only rule dry-run on one Jira issue or Freshworks ticket | `{ jiraKey }` or `{ freshTicketId }` | `{ integrationId, direction, source, action, reasons, target?, fields, errors, notPreviewed }` |
+| `POST` | `/api/integrations/:id/preview` | Read-only rule dry-run on one Jira issue or Freshworks ticket (409 when a connection cannot be read) | `{ jiraKey }` or `{ freshTicketId }` | `{ integrationId, direction, source, action, reasons, target?, fields, errors, notPreviewed }` |
+| `POST` | `/api/integrations/preview-draft` | The same dry-run on an unsaved rule (normalised like a save, never saved) | `{ rule, jiraKey }` or `{ rule, freshTicketId }` | Same as `/:id/preview`; `integrationId` null for a rule not saved yet |
 | `DELETE` | `/api/integrations/:id` | Delete integration rule (404 if unknown) | None | `{ success: true }` |
 | `POST` | `/api/integrations/import/external` | Import external config JSON | Configuration JSON object | `{ success: true, count, integrations, warnings }` |
 | `POST` | `/api/migration/dry-run` | Preview migration query results | `{ integrationId, direction, query? }` | `{ total, preview: [...] }` |

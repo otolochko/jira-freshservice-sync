@@ -222,6 +222,7 @@ test('a change asks before closing and names the changed stages in wizard order'
   d.app.wizardForm.freshBypassMandatoryOnResolve = true;
   d.app.wizardForm.priorityMappings[0].freshPriority = 4;
   d.app.wizardForm.filterJiraJql = 'project = SD';
+  d.app.wizardForm.freshCustomFieldForIssueKey = 'cf_jira_key';
   await d.app.requestCloseWizard();
   assert.deepEqual(d.asked[1].details, [
     'Changed: General & direction', 'Changed: Features & subtasks', 'Changed: Trigger filters', 'Changed: Status matrix',
