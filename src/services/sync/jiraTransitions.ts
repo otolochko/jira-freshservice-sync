@@ -165,7 +165,11 @@ export async function transitionJiraIssue(client: JiraClient, issueKey: string, 
       }
       if (!candidates.length) break;
       const destinationRows = rows.filter(row => sameName(row.jiraStatus, destination));
-      if (!fieldsCurrent && destinationRows.some(row => candidates.some((t: any) => t?.fields?.[row.field]))) {
+      // The field values decide which configured fields are sent and, among several candidates, which ones a required
+      // field would block; after a transition (whose fields or post-functions may have filled some) they are read again.
+      const requiresField = (t: any) => Object.values(t?.fields ?? {}).some((field: any) => field?.required && !field.hasDefaultValue);
+      if (!fieldsCurrent && (destinationRows.some(row => candidates.some((t: any) => t?.fields?.[row.field])) ||
+        (candidates.length > 1 && candidates.some(requiresField)))) {
         issueFields = (await client.getIssue(issueKey)).fields ?? {};
         fieldsCurrent = true;
       }

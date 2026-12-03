@@ -242,6 +242,24 @@ test('a path stops after at most via.length + 1 transitions with the reached sta
     (error: any) => error instanceof JiraTransitionUnavailableError && error.message === 'No Jira transition to status Done for P-1' && error.currentStatus === 'To Do');
 });
 
+test('after a hop the issue is read again before a required screen field decides between several transitions', async () => {
+  const REQUIRED_TEAM = { required: true, schema: { type: 'string', custom: 'x:textfield' }, operations: ['set'] };
+  const workflow: Record<string, Transition[]> = {
+    'To Do': [{ id: '11', name: 'Start', to: to('In Progress'), hasScreen: true, fields: { resolution: RESOLUTION } }],
+    // Jira's order puts the screen transition first; it needs a team, which the first hop's post-function sets.
+    'In Progress': [{ id: '21', name: 'Finish with team', to: to('Done'), hasScreen: true, fields: { customfield_team: REQUIRED_TEAM } },
+      { id: '22', name: 'Finish', to: to('Done') }]
+  };
+  const jira = fakeJira(workflow, 'To Do', { postFunction: (transition, fields) => { if (transition.id === '11') fields.customfield_team = 'Ops'; } });
+  const result = await transitionJiraIssue(jira.client, 'P-1', 'Done', {
+    paths: [{ jiraStatus: 'Done', via: ['In Progress'] }],
+    fields: [{ jiraStatus: 'In Progress', field: 'resolution', value: 'Done' }]
+  });
+  assert.equal(result.moved, true);
+  assert.deepEqual(jira.calls.transitionIssue.map(call => call.id), ['11', '21'], 'the team set by the first hop no longer blocks the first transition');
+  assert.equal(jira.calls.getIssue, 2);
+});
+
 test('an error after a hop keeps its identity and carries the statuses reached', async () => {
   const limited = Object.assign(new Error('Too Many Requests'), { response: { status: 429, headers: { 'retry-after': '30' } }, connectionId: 'jira-1' });
   const jira = fakeJira(CHAIN, 'To Do', { fail: hop => hop === 2 ? limited : undefined });
@@ -319,7 +337,7 @@ async function partialChain(t: TestContext) {
   const f = handlerFixture(t, {}, { fail: hop => control.failing && hop === 2 ? unavailable() : undefined });
   f.editFresh(5);
   await assert.rejects(f.poll('fresh'), /Service Unavailable/);
-  assert.equal(f.stored().metadata!.pendingJiraTransition, true);
+  assert.equal(f.stored().metadata!.pendingJiraTransition, 'Done');
   return { f, control };
 }
 
@@ -364,7 +382,7 @@ test('a status mapped by a field mapping is held back too while a chain is unfin
   } as any, { fail: hop => control.failing && hop === 2 ? unavailable() : undefined });
   f.editFresh(5);
   await assert.rejects(f.poll('fresh'), /Service Unavailable/);
-  assert.equal(f.stored().metadata!.pendingJiraTransition, true);
+  assert.equal(f.stored().metadata!.pendingJiraTransition, 'Done');
   await f.engine().handleJiraEvent({ issue: { key: 'P-1' }, triggerSource: 'MANUAL', forceFieldSync: true });
   assert.ok(f.writes.fresh.every(payload => payload.status === undefined), JSON.stringify(f.writes.fresh));
   assert.equal(f.ticket.status, 5);
@@ -392,12 +410,64 @@ test('a rule switched to Jira -> Freshworks drops the mark of an unfinished chai
   assert.equal(f.stored().metadata!.pendingJiraTransition, undefined);
 });
 
+test('a Jira user moving the issue during an unfinished chain wins over a newer, unrelated Freshworks edit (LAST_WINS)', async t => {
+  const { f, control } = await partialChain(t);
+  control.failing = false;
+  f.moveJira('Review');
+  Object.assign(f.ticket, { subject: 'edited in Freshworks', updated_at: new Date(Date.parse(f.jira.issue.fields.updated) + 60_000).toISOString() });
+  const transitions = f.jira.calls.transitionIssue.length + f.jira.calls.legacy.length;
+  await f.poll('fresh');
+  assert.equal(f.jira.calls.transitionIssue.length + f.jira.calls.legacy.length, transitions, 'the Jira move is not reverted');
+  assert.deepEqual([f.jira.issue.fields.status.name, f.jira.issue.fields.summary], ['Review', 'edited in Freshworks']);
+  assert.equal(f.stored().metadata!.pendingJiraTransition, undefined);
+  await f.poll('jira');
+  assert.equal(f.ticket.status, 3, 'the Jira status is copied to Freshworks');
+});
+
+test('a Freshworks status changed after the Jira move still moves Jira (LAST_WINS), and FRESH_WINS keeps Freshworks', async t => {
+  const { f, control } = await partialChain(t);
+  control.failing = false;
+  f.moveJira('Review');
+  CHAIN.Review = [{ id: '41', name: 'Reopen', to: to('To Do') }];
+  t.after(() => { delete CHAIN.Review; });
+  f.editFresh(2);
+  await f.poll('fresh');
+  assert.equal(f.jira.issue.fields.status.name, 'To Do', 'the newer Freshworks status wins');
+
+  const fresh = handlerFixture(t, { conflictResolution: 'FRESH_WINS' }, { fail: hop => hop === 2 ? unavailable() : undefined });
+  fresh.editFresh(5);
+  await assert.rejects(fresh.poll('fresh'), /Service Unavailable/);
+  fresh.moveJira('Review');
+  CHAIN.Review = [{ id: '41', name: 'Approve', to: to('Done') }];
+  fresh.jira.client.transitionIssue = async (_key: string, id: string) => {
+    const t2 = (CHAIN[fresh.jira.issue.fields.status.name] ?? []).find(candidate => candidate.id === id)!;
+    fresh.jira.calls.transitionIssue.push({ id });
+    fresh.jira.issue.fields.status = status(t2.to.name);
+  };
+  await fresh.poll('fresh');
+  assert.equal(fresh.jira.issue.fields.status.name, 'Done', 'FRESH_WINS: Freshworks stays the source of truth');
+});
+
+test('a status mapped to a Freshworks custom field is held back too while a chain is unfinished', async t => {
+  const control = { failing: true };
+  const f = handlerFixture(t, {
+    fieldMappings: [{ jiraField: 'status.name', freshField: 'custom_fields.cf_jira_status', direction: 'JIRA_TO_FRESH' }]
+  } as any, { fail: hop => control.failing && hop === 2 ? unavailable() : undefined });
+  f.editFresh(5);
+  await assert.rejects(f.poll('fresh'), /Service Unavailable/);
+  await f.engine().handleJiraEvent({ issue: { key: 'P-1' }, triggerSource: 'MANUAL', forceFieldSync: true });
+  assert.ok(f.writes.fresh.every(payload => payload.customFields?.cf_jira_status === undefined && payload.status === undefined), JSON.stringify(f.writes.fresh));
+  f.moveJira('Review');
+  await f.poll('jira');
+  assert.equal(f.ticket.custom_fields.cf_jira_status, 'Review', 'a real Jira change is still copied');
+});
+
 test('a forced Jira -> Freshworks run during an unfinished chain does not copy the intermediate status', async t => {
   const { f } = await partialChain(t);
   await f.engine().handleJiraEvent({ issue: { key: 'P-1' }, triggerSource: 'MANUAL', forceFieldSync: true });
   assert.ok(f.writes.fresh.every(payload => payload.status === undefined), JSON.stringify(f.writes.fresh));
   assert.equal(f.ticket.status, 5);
-  assert.equal(f.stored().metadata!.pendingJiraTransition, true, 'the chain is still to be finished');
+  assert.equal(f.stored().metadata!.pendingJiraTransition, 'Done', 'the chain is still to be finished');
 });
 
 test('a Jira user moving the issue during an unfinished chain wins once Jira -> Freshworks copies it', async t => {
@@ -437,7 +507,7 @@ for (const [name, failure] of [
     assert.equal(f.jira.issue.fields.status.name, 'In Progress');
     const partial = f.stored();
     assert.deepEqual([partial.metadata!.jiraSnapshot!.status, partial.metadata!.jiraSnapshot!.statusCategory], ['In Progress', 'indeterminate']);
-    assert.equal(partial.metadata!.pendingJiraTransition, true);
+    assert.equal(partial.metadata!.pendingJiraTransition, 'Done');
     assert.equal(partial.metadata!.freshSnapshot!.status, 2, 'the Freshworks snapshot is not advanced');
     assert.deepEqual(pendingWork(partial.metadata), [{ kind: 'JIRA_TRANSITION' }]);
     assert.equal(linkState(partial), 'RECOVERY_PENDING');
@@ -469,7 +539,7 @@ test('when the readback after a partial chain fails, the last destination is rec
   f.jira.client.getIssue = async (key: string) => { if (f.jira.calls.transitionIssue.length) throw new Error('read failed'); return getIssue(key); };
   await assert.rejects(f.poll('fresh'), /boom/);
   assert.deepEqual([f.stored().metadata!.jiraSnapshot!.status, f.stored().metadata!.jiraSnapshot!.statusCategory], ['In Progress', undefined]);
-  assert.equal(f.stored().metadata!.pendingJiraTransition, true);
+  assert.equal(f.stored().metadata!.pendingJiraTransition, 'Done');
 });
 
 test('LAST_WINS: a retry after a partial chain finishes it although a post-function changed the assignee', async t => {
@@ -584,5 +654,5 @@ test('custom Freshworks statuses count as closed only when configured, and only 
   assert.equal(isClosedLink(link(4), false, [6]), true, 'Resolved stays closed');
   assert.equal(linkState(link(6), false, [6]), 'CLOSED');
   assert.equal(linkState(link(6)), 'ACTIVE');
-  assert.equal(isClosedLink({ ...link(6), metadata: { ...link(6).metadata, pendingJiraTransition: true } }, false, [6]), false, 'unfinished chain');
+  assert.equal(isClosedLink({ ...link(6), metadata: { ...link(6).metadata, pendingJiraTransition: 'Done' } }, false, [6]), false, 'unfinished chain');
 });

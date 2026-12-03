@@ -488,6 +488,9 @@ export async function handleJiraEvent(ctx: SyncHandlerContext, event: JiraSyncEv
         // never that status itself (a forced run or a mapping change would revert the ticket). Not for a Jira -> Freshworks rule
         // or an explicit creation-recovery resume, which hands the pair to Jira.
         const jiraStatusHeld = !explicitRecoveryResume && integration.direction !== 'JIRA_TO_FRESH' && Boolean(link.metadata?.pendingJiraTransition || link.metadata?.pendingPostCreate);
+        /** A field mapping that copies the Jira status (to the Freshworks status or a custom field) while it is held. */
+        const heldStatusMapping = (mapping: FieldMapping | undefined): boolean =>
+          jiraStatusHeld && Boolean(mapping && /^(?:fields\.)?status(?:\.|$)/.test(mapping.jiraField));
 
         if (!prevJiraSnapshot) {
           // No baseline snapshot: full sync
@@ -538,9 +541,9 @@ export async function handleJiraEvent(ctx: SyncHandlerContext, event: JiraSyncEv
               const mapping = findPreferredFieldMapping(integration.fieldMappings, 'JIRA_TO_FRESH', false, m => m.freshField === freshKey || m.freshField === `custom_fields.${freshKey}`);
               const jiraFieldKey = mapping?.jiraField;
               if (
-                event.forceFieldSync || (mapping && jiraMappingChanged(mapping.freshField)) || !jiraFieldKey ||
-                JSON.stringify(prevJiraSnapshot.customFields?.[jiraFieldKey]) !==
-                  JSON.stringify(currentJiraSnapshot.customFields?.[jiraFieldKey])
+                (!heldStatusMapping(mapping) && (event.forceFieldSync || (mapping && jiraMappingChanged(mapping.freshField)) || !jiraFieldKey)) ||
+                JSON.stringify(prevJiraSnapshot.customFields?.[jiraFieldKey!]) !==
+                  JSON.stringify(currentJiraSnapshot.customFields?.[jiraFieldKey!])
               ) {
                 changedCustoms[freshKey] = freshVal;
               }
@@ -551,8 +554,8 @@ export async function handleJiraEvent(ctx: SyncHandlerContext, event: JiraSyncEv
           }
           for (const [freshKey, value] of Object.entries(mappedCustomFields.standard || {})) {
             const mapping = findStandardMapping(freshKey);
-            if (jiraStatusHeld && mapping && /^(?:fields\.)?status(?:\.|$)/.test(mapping.jiraField)
-              ? mappingSourceChanged(mapping)
+            if (heldStatusMapping(mapping)
+              ? mappingSourceChanged(mapping!)
               : event.forceFieldSync || (mapping && (jiraMappingChanged(mapping.freshField) || mappingSourceChanged(mapping)))) {
               updatePayload[freshKey] = value;
             }

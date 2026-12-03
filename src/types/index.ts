@@ -298,8 +298,11 @@ export interface SyncLinkMetadata {
   creationRecoveryNeedsReview?: true;
   /** The Jira issue exists but its initial status transition has not run yet. */
   pendingPostCreate?: boolean;
-  /** A configured Jira transition path stopped part way; the next Freshworks -> Jira run finishes it into the mapped status. */
-  pendingJiraTransition?: true;
+  /**
+   * A configured Jira transition path stopped part way: the Jira status it was moving to. The next Freshworks -> Jira
+   * run finishes it into the status the ticket maps to then.
+   */
+  pendingJiraTransition?: string;
   /** The Jira issue was created without its inline images; the hash is the description it was created with. */
   pendingJiraDescription?: { expectedHash: string };
   /** Keys (`omittedImageKey`) of the Freshworks description images left out of the Jira description as `[Image omitted]`, in order. */

@@ -1796,8 +1796,9 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
   (`subtaskSync.ts`) always use the original path.
 - **Rule:** never send a field that is not on the selected transition's screen (`expand=transitions.fields`), never
   overwrite a value the issue already has, and never send a text value outside the screen's `allowedValues` (it is
-  skipped and named in the update log instead; a JSON object or array is sent as is, unchecked). Of several transitions into one status, those with a required, empty screen
-  field that would not be sent are avoided.
+  skipped and named in the update log instead; a JSON object or array is sent as is, unchecked). Of several
+  transitions into one status, those with a required, empty screen field that would not be sent are avoided; after a
+  step the issue is read again before that check (a step's fields or post-functions may have filled the field).
 - **Why:** Jira answers such a request with HTTP 400, which the queue does not retry, so the issue would stay in its
   old status while the ticket moved on.
 - **Rule (echo, §1):** after a transition the Jira baseline records the status and its category from the readback
@@ -1821,9 +1822,13 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
   unchanged checksum, into the status the ticket maps to now (a ticket moved meanwhile wins); the status block of the
   same run does not transition again, and a run whose field updates the policy suppresses still logs the transition.
   Without a mapped status, when creation recovery preserves the Jira status, or when the issue is no longer in the
-  reached status (someone moved it), the flag is only cleared.
+  reached status (someone moved it), the flag is only cleared. The flag holds the Jira status the path was moving to:
+  after such a move, while the ticket still maps to it, a `LAST_WINS` run that is not a manual push does not move the
+  issue back even when a newer, unrelated Freshworks edit lets it update Jira (the later Jira move wins); a ticket
+  status changed since counts as a Freshworks status change (the Freshworks snapshot still holds the status from before
+  the path), and `FRESH_WINS` writes the Freshworks status.
 - **Rule:** while `pendingJiraTransition` or `pendingPostCreate` is set, nothing copies the reached (intermediate)
-  status to Freshworks: Jira → Freshworks writes the status (Status matrix or a field mapping to `status`) only when it
+  status to Freshworks: Jira → Freshworks writes the status (Status matrix, or a field mapping from the Jira status to `status` or a custom field) only when it
   changed since the recorded reached status (a forced run or a mapping change alone does not), and such a real Jira
   change clears `pendingJiraTransition`, so the resume never sends the copied status back as an echo. A rule that no
   longer syncs Freshworks → Jira drops the flag on its next Jira → Freshworks run. `SyncEngine.resyncLink` (rule

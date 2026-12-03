@@ -30,12 +30,13 @@ async function readBackJiraIssue(jiraClient: JiraClient, jiraKey: string): Promi
  * Records the status a Jira transition chain reached before it stopped as the Jira baseline (the readback gives
  * its category; without one the category is cleared), so the next Jira -> Freshworks poll does not copy an
  * intermediate status to Freshworks. The Freshworks snapshot is not advanced, so a retry continues from there.
- * `pendingTransition` marks the chain for the next run to finish (update path; a creation keeps pendingPostCreate).
+ * `pendingTarget`, the status the chain was moving to, marks it for the next run to finish (update path; a creation
+ * keeps pendingPostCreate).
  */
-async function recordReachedJiraStatus(ctx: SyncHandlerContext, jiraClient: JiraClient, integration: IntegrationRule, link: SyncLink, hops: string[], pendingTransition: boolean): Promise<void> {
+async function recordReachedJiraStatus(ctx: SyncHandlerContext, jiraClient: JiraClient, integration: IntegrationRule, link: SyncLink, hops: string[], pendingTarget?: string): Promise<void> {
   const observed = await readBackJiraIssue(jiraClient, link.jiraIssueKey);
   recordJiraWrite(link, integration, {}, undefined, hops[hops.length - 1], observed);
-  if (pendingTransition) link.metadata = { ...link.metadata, pendingJiraTransition: true };
+  if (pendingTarget) link.metadata = { ...link.metadata, pendingJiraTransition: pendingTarget };
   ctx.db.saveSyncLink(link);
 }
 
@@ -599,7 +600,7 @@ export async function handleFreshEvent(ctx: SyncHandlerContext, event: FreshSync
         snapshotStatus = await applyInitialJiraStatus(ctx.db, jiraClient, integration, event, jiraKey, ticketId, targetJiraStatus, async hops => {
           // The saved link keeps pendingPostCreate, so the retry continues from the status reached.
           const saved = ctx.db.getSyncLinkByFreshId(freshConnectionId, ticketId);
-          if (saved) await recordReachedJiraStatus(ctx, jiraClient, integration, saved, hops, false);
+          if (saved) await recordReachedJiraStatus(ctx, jiraClient, integration, saved, hops);
         });
         finalReadBack = await readBackJiraIssue(jiraClient, jiraKey);
       } else if (!recoveredCreation && !finalReadBack) {
@@ -662,7 +663,7 @@ export async function handleFreshEvent(ctx: SyncHandlerContext, event: FreshSync
         postCreateAttemptedStatus = createStatusMapping;
         const resumedStatus = createStatusMapping
           ? await applyInitialJiraStatus(ctx.db, jiraClient, integration, event, link.jiraIssueKey, ticketId, createStatusMapping,
-            hops => recordReachedJiraStatus(ctx, jiraClient, integration, link, hops, false))
+            hops => recordReachedJiraStatus(ctx, jiraClient, integration, link, hops))
           : link.metadata.jiraSnapshot?.status;
         const observed = await readBackJiraIssue(jiraClient, link.jiraIssueKey);
         const observedStatus = observed?.fields?.status?.name;
@@ -689,11 +690,13 @@ export async function handleFreshEvent(ctx: SyncHandlerContext, event: FreshSync
           return result.moved;
         } catch (error) {
           const hops = jiraTransitionHops(error);
-          if (hops) await recordReachedJiraStatus(ctx, jiraClient, integration, link, hops, true);
+          if (hops) await recordReachedJiraStatus(ctx, jiraClient, integration, link, hops, status);
           throw error;
         }
       };
       let resumedTransition = false;
+      // The Freshworks snapshot still holds the status from before the path, so a status changed since is marked here.
+      let freshStatusChangedSincePath = false;
       if (link.metadata?.pendingJiraTransition && !explicitRecoveryResume) {
         // Finish a transition chain that stopped part way, into the status the ticket maps to now (a ticket moved
         // meanwhile wins). Like the post-create resume, conflict policies do not apply to it. Without a mapped
@@ -707,6 +710,17 @@ export async function handleFreshEvent(ctx: SyncHandlerContext, event: FreshSync
           recordJiraWrite(link, integration, {}, undefined, targetJiraStatus, await readBackJiraIssue(jiraClient, link.jiraIssueKey));
           // The status block below must not transition a second time.
           postCreateAttemptedStatus = targetJiraStatus;
+        } else if (movedInJira && targetJiraStatus) {
+          if (link.metadata.pendingJiraTransition.toLowerCase() !== targetJiraStatus.toLowerCase()) {
+            // The Freshworks status changed after the path stopped: a change of its own, for the conflict policy to weigh.
+            freshStatusChangedSincePath = true;
+          } else if (integration.conflictResolution === 'LAST_WINS' && event.triggerSource !== 'MANUAL') {
+            // The ticket still maps to the status the path was writing, so the Jira move came later: under LAST_WINS
+            // it wins, even when another, newer Freshworks edit lets this run update Jira. The status block below must
+            // not move the issue back; the next Jira -> Freshworks run copies the Jira status. FRESH_WINS and a manual
+            // push from Freshworks still write the Freshworks status.
+            postCreateAttemptedStatus = targetJiraStatus;
+          }
         }
         link.metadata = { ...link.metadata, pendingJiraTransition: undefined };
         ctx.db.saveSyncLink(link);
@@ -742,7 +756,7 @@ export async function handleFreshEvent(ctx: SyncHandlerContext, event: FreshSync
           };
           const subjectChanged = event.forceFieldSync || pendingJiraFields.includes('summary') || (summaryMapping ? mappingSourceChanged(summaryMapping) || freshMappingChanged(summaryMapping.jiraField) : prevFreshSnapshot.summary !== currentFreshSnapshot.summary);
           const descChanged = event.forceFieldSync || (descriptionMapping ? mappingSourceChanged(descriptionMapping) || freshMappingChanged(descriptionMapping.jiraField) : normalizeDescription(prevFreshSnapshot.description) !== descriptionState);
-          const statusChanged = event.forceFieldSync || (statusMapping ? mappingSourceChanged(statusMapping) || freshMappingChanged(statusMapping.jiraField) : freshMappingChanged('@status') || prevFreshSnapshot.status !== currentFreshSnapshot.status);
+          const statusChanged = event.forceFieldSync || freshStatusChangedSincePath || (statusMapping ? mappingSourceChanged(statusMapping) || freshMappingChanged(statusMapping.jiraField) : freshMappingChanged('@status') || prevFreshSnapshot.status !== currentFreshSnapshot.status);
           const priorityChanged = event.forceFieldSync || pendingJiraFields.includes('priority') || (priorityMapping ? mappingSourceChanged(priorityMapping) || freshMappingChanged(priorityMapping.jiraField) : freshMappingChanged('@priority') || prevFreshSnapshot.priority !== currentFreshSnapshot.priority);
           const assigneeChanged = event.forceFieldSync || pendingJiraFields.includes('assignee') || (assigneeMapping ? mappingSourceChanged(assigneeMapping) || freshMappingChanged(assigneeMapping.jiraField) : freshMappingChanged('@assignee') || prevFreshSnapshot.assignee !== currentFreshSnapshot.assignee);
 

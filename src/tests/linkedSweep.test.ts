@@ -33,7 +33,7 @@ test('a closed pair with unfinished work stays active', () => {
   const unfinished: SyncLinkMetadata[] = [
     { pendingCreationRecovery: 'FRESH_TO_JIRA' }, { creationRecoveryNeedsReview: true }, { pendingPostCreate: true },
     { pendingJiraDescription: { expectedHash: 'hash' } }, { pendingMarkerCleanup: { target: 'JIRA', marker: 'marker' } },
-    { pendingJiraFields: ['priority'] }, { pendingJiraTransition: true }
+    { pendingJiraFields: ['priority'] }, { pendingJiraTransition: 'Done' }
   ];
   for (const extra of unfinished) {
     assert.equal(isClosedLink(link({ ...closedMetadata(), ...extra })), false, Object.keys(extra)[0]);
@@ -262,7 +262,7 @@ test('pendingWork lists every unfinished step without markers or hashes', () => 
   assert.deepEqual(pendingWork(undefined), []);
   assert.deepEqual(pendingWork({ pendingJiraFields: [] }), [], 'an empty retry list is no work');
   assert.deepEqual(pendingWork({
-    pendingCreationRecovery: 'JIRA_TO_FRESH', creationRecoveryNeedsReview: true, pendingPostCreate: true, pendingJiraTransition: true,
+    pendingCreationRecovery: 'JIRA_TO_FRESH', creationRecoveryNeedsReview: true, pendingPostCreate: true, pendingJiraTransition: 'Done',
     pendingJiraDescription: { expectedHash: 'secret-hash' }, pendingMarkerCleanup: { target: 'FRESH', marker: 'secret-marker' },
     pendingJiraFields: ['priority']
   }), [
@@ -287,7 +287,7 @@ test('a link with pending work is never closed', () => {
   const unfinished: SyncLinkMetadata[] = [
     { pendingCreationRecovery: 'FRESH_TO_JIRA' }, { creationRecoveryNeedsReview: true }, { pendingPostCreate: true },
     { pendingJiraDescription: { expectedHash: 'hash' } }, { pendingMarkerCleanup: { target: 'JIRA', marker: 'marker' } },
-    { pendingJiraFields: ['priority'] }, { pendingJiraTransition: true }
+    { pendingJiraFields: ['priority'] }, { pendingJiraTransition: 'Done' }
   ];
   for (const extra of unfinished) {
     const candidate = link({ ...closedMetadata(), ...extra });
