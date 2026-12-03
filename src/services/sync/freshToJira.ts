@@ -666,19 +666,20 @@ export async function handleFreshEvent(ctx: SyncHandlerContext, event: FreshSync
           : link.metadata.jiraSnapshot?.status;
         const observed = await readBackJiraIssue(jiraClient, link.jiraIssueKey);
         const observedStatus = observed?.fields?.status?.name;
+        const statusMatches = resumedStatus !== undefined && observedStatus !== undefined && observedStatus.toLowerCase() === String(resumedStatus).toLowerCase();
+        // The category is known only from a readback showing the status; a category of an earlier status would be wrong.
+        const statusCategory = statusMatches ? jiraStatusCategory(observed?.fields?.status) : undefined;
         const jiraSnapshot = link.metadata.jiraSnapshot
-          ? {
-              ...link.metadata.jiraSnapshot,
-              status: resumedStatus !== undefined && observedStatus !== undefined && observedStatus.toLowerCase() === String(resumedStatus).toLowerCase()
-                ? observedStatus
-                : resumedStatus
-            }
-          : (resumedStatus !== undefined ? { status: resumedStatus } : undefined);
+          ? { ...link.metadata.jiraSnapshot, status: statusMatches ? observedStatus : resumedStatus, statusCategory }
+          : (resumedStatus !== undefined ? { status: resumedStatus, statusCategory } : undefined);
         link.metadata = { ...link.metadata, pendingPostCreate: undefined, ...(jiraSnapshot ? { jiraSnapshot } : {}) };
         ctx.db.saveSyncLink(link);
       }
       const transitionSkipped = new Set<string>();
       const transitionUnmatched = new Set<string>();
+      const transitionNotes = (): string =>
+        (transitionSkipped.size ? `; transition fields not on the Jira transition screen: ${[...transitionSkipped].join(', ')}` : '') +
+        (transitionUnmatched.size ? `; transition fields with a value the Jira transition screen does not allow: ${[...transitionUnmatched].join(', ')}` : '');
       /** Moves the issue into a mapped status with the rule's transition fields and paths; see recordReachedJiraStatus. */
       const moveJiraStatus = async (status: string): Promise<boolean> => {
         try {
@@ -696,8 +697,12 @@ export async function handleFreshEvent(ctx: SyncHandlerContext, event: FreshSync
       if (link.metadata?.pendingJiraTransition && !explicitRecoveryResume) {
         // Finish a transition chain that stopped part way, into the status the ticket maps to now (a ticket moved
         // meanwhile wins). Like the post-create resume, conflict policies do not apply to it. Without a mapped
-        // status, or when creation recovery preserves the Jira status, the flag is only cleared.
-        if (!skipRecoveryStatus && targetJiraStatus && targetJiraStatus !== postCreateAttemptedStatus) {
+        // status, when creation recovery preserves the Jira status, or when someone moved the issue away from the
+        // status the chain reached (that change is Jira's to sync), the flag is only cleared.
+        const reached = link.metadata.jiraSnapshot?.status;
+        const currentStatus = reached ? (await readBackJiraIssue(jiraClient, link.jiraIssueKey))?.fields?.status?.name : undefined;
+        const movedInJira = Boolean(reached && currentStatus && currentStatus.toLowerCase() !== String(reached).toLowerCase());
+        if (!skipRecoveryStatus && !movedInJira && targetJiraStatus && targetJiraStatus !== postCreateAttemptedStatus) {
           resumedTransition = await moveJiraStatus(targetJiraStatus);
           recordJiraWrite(link, integration, {}, undefined, targetJiraStatus, await readBackJiraIssue(jiraClient, link.jiraIssueKey));
           // The status block below must not transition a second time.
@@ -914,9 +919,7 @@ export async function handleFreshEvent(ctx: SyncHandlerContext, event: FreshSync
           action: 'UPDATE_ISSUE',
           status: hasFieldUpdates ? 'SUCCESS' : 'SKIPPED',
           message: hasFieldUpdates
-            ? `Updated Jira issue ${link.jiraIssueKey} from Freshworks ticket #${ticketId} (fields: ${updatedFields.join(', ')})` +
-              (transitionSkipped.size ? `; transition fields not on the Jira transition screen: ${[...transitionSkipped].join(', ')}` : '') +
-              (transitionUnmatched.size ? `; transition fields with a value the Jira transition screen does not allow: ${[...transitionUnmatched].join(', ')}` : '')
+            ? `Updated Jira issue ${link.jiraIssueKey} from Freshworks ticket #${ticketId} (fields: ${updatedFields.join(', ')})` + transitionNotes()
             : `No field changes for Jira issue ${link.jiraIssueKey}; refreshed Freshworks #${ticketId} snapshot without an issue update`,
           payload: { remoteWrite: hasFieldUpdates, updatedFields }
         });
@@ -935,7 +938,23 @@ export async function handleFreshEvent(ctx: SyncHandlerContext, event: FreshSync
           link.freshChecksum = currentChecksum;
           ctx.db.saveSyncLink(link);
         }
-        reportDiagnostic(event, 'SKIPPED', `Skipped field updates: Jira issue ${link.jiraIssueKey} is more recent (${integration.conflictResolution})`);
+        if (resumedTransition) {
+          ctx.db.addLog({
+            id: crypto.randomUUID(),
+            integrationId: integration.id,
+            jiraKey: link.jiraIssueKey,
+            freshId: ticketId,
+            triggerSource: event.triggerSource || 'POLLING',
+            action: 'UPDATE_ISSUE',
+            status: 'SUCCESS',
+            message: `Finished the Jira transition path of ${link.jiraIssueKey} from Freshworks ticket #${ticketId} (fields: status); ` +
+              `other field updates skipped, Jira issue is more recent (${integration.conflictResolution})` + transitionNotes(),
+            payload: { remoteWrite: true, updatedFields: ['status'] }
+          });
+        }
+        reportDiagnostic(event, resumedTransition ? 'SYNCED' : 'SKIPPED', resumedTransition
+          ? `Finished the Jira transition path of ${link.jiraIssueKey}; skipped other field updates: Jira issue is more recent (${integration.conflictResolution})`
+          : `Skipped field updates: Jira issue ${link.jiraIssueKey} is more recent (${integration.conflictResolution})`);
       }
 
       await ctx.syncFreshResources(ticket, link.jiraIssueKey, link.id, jiraClient, freshClient, integration, event.triggerSource);

@@ -505,7 +505,11 @@ export async function handleJiraEvent(ctx: SyncHandlerContext, event: JiraSyncEv
           };
           const summaryChanged = event.forceFieldSync || (summaryMapping ? mappingSourceChanged(summaryMapping) || jiraMappingChanged(summaryMapping.freshField) : prevJiraSnapshot.summary !== currentJiraSnapshot.summary);
           const descChanged = event.forceFieldSync || (descriptionMapping ? mappingSourceChanged(descriptionMapping) || jiraMappingChanged(descriptionMapping.freshField) : normalizeDescription(prevJiraSnapshot.description) !== descriptionState);
-          const statusChanged = event.forceFieldSync || jiraMappingChanged('@status') || prevJiraSnapshot.status !== currentJiraSnapshot.status;
+          // While a Freshworks -> Jira transition path is unfinished, the baseline holds the intermediate status it reached:
+          // only a real Jira change since then is copied, never that status (a forced run would revert the ticket).
+          const statusChanged = link.metadata?.pendingJiraTransition
+            ? prevJiraSnapshot.status !== currentJiraSnapshot.status
+            : event.forceFieldSync || jiraMappingChanged('@status') || prevJiraSnapshot.status !== currentJiraSnapshot.status;
           const priorityChanged = event.forceFieldSync || jiraMappingChanged('@priority') || prevJiraSnapshot.priority !== currentJiraSnapshot.priority;
           const assigneeChanged = event.forceFieldSync || jiraMappingChanged('@assignee') || prevJiraSnapshot.assignee !== currentJiraSnapshot.assignee;
 
@@ -613,6 +617,9 @@ export async function handleJiraEvent(ctx: SyncHandlerContext, event: JiraSyncEv
           creationRecoveryNeedsReview: undefined,
           pendingPostCreate: explicitRecoveryResume ? undefined : link.metadata?.pendingPostCreate,
           pendingJiraDescription: explicitRecoveryResume ? undefined : link.metadata?.pendingJiraDescription,
+          // Someone moved the issue away from the status an unfinished transition path reached: that change is Jira's
+          // (copied above), so Freshworks -> Jira no longer finishes the path.
+          pendingJiraTransition: prevJiraSnapshot && prevJiraSnapshot.status !== currentJiraSnapshot.status ? undefined : link.metadata?.pendingJiraTransition,
           jiraMappingSignatures,
           jiraSnapshot: currentJiraSnapshot
         };

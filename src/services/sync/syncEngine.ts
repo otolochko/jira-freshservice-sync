@@ -316,6 +316,8 @@ export class SyncEngine {
       if (integration.direction !== 'BIDIRECTIONAL' && integration.direction !== direction) return false;
       return direction === 'JIRA_TO_FRESH' ? this.handleJiraEvent(jiraEvent) : this.handleFreshEvent(freshEvent);
     }
+    // Only Freshworks -> Jira finishes a transition path that stopped part way; choosing Jira would copy its intermediate status.
+    if (link.metadata?.pendingJiraTransition && integration.direction !== 'JIRA_TO_FRESH') return this.handleFreshEvent(freshEvent);
     if (integration.direction === 'JIRA_TO_FRESH' || (integration.direction !== 'FRESH_TO_JIRA' && integration.conflictResolution === 'JIRA_WINS')) {
       return this.handleJiraEvent(jiraEvent);
     }

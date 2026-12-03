@@ -23,7 +23,7 @@ const RATE = 'HTTP 429 Rate Limit Exceeded: Too many requests. Retrying in 60s.'
 // jiraTransitions.ts (JFSHD-107): the error of an unreachable status (a multi-step path adds where it stopped) and the
 // FAILED log entry of an initial status left unchanged after a creation.
 const NO_TRANSITION = 'No Jira transition to status Done for SD-1';
-const NO_TRANSITION_STOPPED = 'No Jira transition to status Done for SD-1 (stopped at "In Progress" after 1 of 2 steps)';
+const NO_TRANSITION_STOPPED = 'No Jira transition to status Done for SD-1 (stopped at "In Progress" after 1 transition)';
 const INITIAL_TRANSITION = 'Initial status transition to "Done" is not available in the Jira workflow for SD-1; status left unchanged';
 
 const rule = (over: Record<string, unknown> = {}) => ({
@@ -215,6 +215,7 @@ test('CONTRACT: the first 50 characters of a Freshworks validation error (the al
 test('CONTRACT: the transition messages of jiraTransitions.ts reach the transition hint, stored through the classifier', async () => {
   const source = readFileSync('src/services/sync/jiraTransitions.ts', 'utf8');
   assert.ok(source.includes('`No Jira transition to status ${'), 'the error the hint matches starts with this text');
+  assert.ok(source.includes('(stopped at "${'), 'the stopped suffix of the sample above');
   assert.ok(source.includes('message: `Initial status transition to "${status}" is not available in the Jira workflow for ${issueKey}; ` +'),
     'the log entry the hint matches starts with this text');
   const { JiraTransitionUnavailableError } = await import('../services/sync/jiraTransitions.js');

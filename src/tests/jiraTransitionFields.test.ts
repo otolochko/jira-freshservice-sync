@@ -297,17 +297,75 @@ function handlerFixture(t: TestContext, overrides: Partial<IntegrationRule> = {}
     },
     writes: writes.fresh
   };
-  const poll = async (side: 'jira' | 'fresh') => {
-    const engine: any = new SyncEngine(db);
-    engine.getClients = () => ({ jiraClient: jira.client, freshClient: fresh, ...ids });
-    return side === 'jira'
-      ? engine.handleJiraEvent({ issue: { key: 'P-1' }, triggerSource: 'POLLING' })
-      : engine.handleFreshEvent({ ticket: { id: 1 }, triggerSource: 'POLLING' });
+  const engine = () => {
+    const instance: any = new SyncEngine(db);
+    instance.getClients = () => ({ jiraClient: jira.client, freshClient: fresh, ...ids });
+    return instance;
   };
+  const poll = async (side: 'jira' | 'fresh') => side === 'jira'
+    ? engine().handleJiraEvent({ issue: { key: 'P-1' }, triggerSource: 'POLLING' })
+    : engine().handleFreshEvent({ ticket: { id: 1 }, triggerSource: 'POLLING' });
   const stored = (): SyncLink => db.getSyncLinkByFreshId(ids.freshConnectionId, 1)!;
   const editFresh = (status: number) => Object.assign(ticket, { status, updated_at: tick() });
-  return { db, jira, ticket, writes, poll, stored, editFresh };
+  const moveJira = (name: string) => Object.assign(jira.issue.fields, { status: status(name), updated: tick() });
+  return { db, jira, ticket, writes, engine, poll, stored, editFresh, moveJira };
 }
+
+const unavailable = () => Object.assign(new Error('Service Unavailable'), { response: { status: 503 } });
+
+/** A rule whose Done path stopped after its first transition: Jira in In Progress, the ticket Closed (5). */
+async function partialChain(t: TestContext) {
+  const control = { failing: true };
+  const f = handlerFixture(t, {}, { fail: hop => control.failing && hop === 2 ? unavailable() : undefined });
+  f.editFresh(5);
+  await assert.rejects(f.poll('fresh'), /Service Unavailable/);
+  assert.equal(f.stored().metadata!.pendingJiraTransition, true);
+  return { f, control };
+}
+
+test('a rule resync after a partial chain finishes it from Freshworks instead of copying the intermediate status (LAST_WINS)', async t => {
+  const { f, control } = await partialChain(t);
+  control.failing = false;
+  // The hop made Jira the newer side; without the flag a LAST_WINS resync would push Jira to Freshworks.
+  assert.equal(await f.engine().resyncLink('rule', 'link'), true);
+  assert.equal(f.jira.issue.fields.status.name, 'Done');
+  assert.deepEqual(f.writes.fresh, []);
+  assert.equal(f.ticket.status, 5);
+  assert.equal(f.stored().metadata!.pendingJiraTransition, undefined);
+});
+
+test('a forced Jira -> Freshworks run during an unfinished chain does not copy the intermediate status', async t => {
+  const { f } = await partialChain(t);
+  await f.engine().handleJiraEvent({ issue: { key: 'P-1' }, triggerSource: 'MANUAL', forceFieldSync: true });
+  assert.ok(f.writes.fresh.every(payload => payload.status === undefined), JSON.stringify(f.writes.fresh));
+  assert.equal(f.ticket.status, 5);
+  assert.equal(f.stored().metadata!.pendingJiraTransition, true, 'the chain is still to be finished');
+});
+
+test('a Jira user moving the issue during an unfinished chain wins once Jira -> Freshworks copies it', async t => {
+  const { f, control } = await partialChain(t);
+  control.failing = false;
+  f.moveJira('Review');
+  await f.poll('jira');
+  assert.deepEqual(f.writes.fresh.map(payload => payload.status), [3], 'the real Jira change is copied');
+  assert.equal(f.stored().metadata!.pendingJiraTransition, undefined);
+  const transitions = f.jira.calls.transitionIssue.length + f.jira.calls.legacy.length;
+  await f.poll('fresh');
+  assert.equal(f.jira.calls.transitionIssue.length + f.jira.calls.legacy.length, transitions, 'no echo of the copied status');
+  assert.equal(f.jira.issue.fields.status.name, 'Review');
+});
+
+test('a Jira user moving the issue during an unfinished chain is not overridden by the resume (LAST_WINS)', async t => {
+  const { f, control } = await partialChain(t);
+  control.failing = false;
+  f.moveJira('Review');
+  const transitions = f.jira.calls.transitionIssue.length + f.jira.calls.legacy.length;
+  await f.poll('fresh');
+  assert.equal(f.jira.calls.transitionIssue.length + f.jira.calls.legacy.length, transitions);
+  assert.equal(f.stored().metadata!.pendingJiraTransition, undefined);
+  await f.poll('jira');
+  assert.deepEqual([f.jira.issue.fields.status.name, f.ticket.status], ['Review', 3]);
+});
 
 for (const [name, failure] of [
   ['HTTP 400', Object.assign(new Error('Request failed with status code 400'), { response: { status: 400, data: { errorMessages: ['Field resolution is required'] } } })],
@@ -369,7 +427,10 @@ test('LAST_WINS: a retry after a partial chain finishes it although a post-funct
   assert.equal(f.jira.issue.fields.status.name, 'Done', 'the conflict policy suppresses field writes, not the unfinished chain');
   assert.equal(f.stored().metadata!.pendingJiraTransition, undefined);
   assert.equal(f.stored().metadata!.jiraSnapshot!.status, 'Done');
-  assert.deepEqual(f.writes.fresh, []);
+  const log = f.db.getLogs(50).find((entry: any) => entry.action === 'UPDATE_ISSUE' && entry.status === 'SUCCESS');
+  assert.match(log?.message ?? '', /^Finished the Jira transition path of P-1 from Freshworks ticket #1 \(fields: status\); other field updates skipped/);
+  await f.poll('jira');
+  assert.deepEqual(f.writes.fresh, [], 'neither the reached status nor the post-function assignee is copied back');
 });
 
 test('a ticket moved while a chain was unfinished is resumed into its current status', async t => {
@@ -404,6 +465,8 @@ test('a creation whose initial path fails part way records the reached status an
   assert.equal(f.jira.issue.fields.status.name, 'Done');
   assert.equal(f.stored().metadata!.pendingPostCreate, undefined);
   assert.equal(f.stored().metadata!.jiraSnapshot!.status, 'Done');
+  assert.equal(f.stored().metadata!.jiraSnapshot!.statusCategory, 'done', 'the category of the intermediate status is not kept');
+  assert.equal(isClosedLink(f.stored()), true);
 });
 
 test('a creation whose path is unavailable part way logs the reached status and claims only it', async t => {
