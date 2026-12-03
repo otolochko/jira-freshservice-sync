@@ -3131,7 +3131,7 @@
                         <option :value="o.value" :selected="o.value === Number(wizardForm.linkedSweep.closedIntervalMinutes)" x-text="o.label"></option>
                       </template>
                     </select>
-                    <p class="text-[11px] text-slate-400 mt-1" x-text="wizardFreshName + ' ticket Resolved or Closed and Jira issue in a Done status'"></p>
+                    <p class="text-[11px] text-slate-400 mt-1" x-text="wizardFreshName + ' ticket Resolved, Closed or in a custom closed status (Status matrix) and Jira issue in a Done status'"></p>
                   </div>
                 </div>
               </div>
@@ -3411,7 +3411,7 @@
 
           <div class="space-y-2.5">
             <template x-for="(row, idx) in wizardForm.statusMappings" :key="idx">
-              <div class="flex items-center gap-2 bg-slate-950 p-2.5 rounded-md border border-slate-800">
+              <div class="flex flex-wrap items-center gap-2 bg-slate-950 p-2.5 rounded-md border border-slate-800">
                 <div class="flex-1">
                   <div class="flex items-center justify-between mb-1">
                     <div class="flex items-center gap-1.5">
@@ -3445,20 +3445,71 @@
                   </div>
                 </div>
 
-                <div class="text-slate-500 pt-5 px-1">
-                  <i class="icon-arrow-right-left text-xs"></i>
+                <!-- Direction -->
+                <div class="pt-5 shrink-0">
+                  <div class="inline-flex rounded-md bg-slate-950 p-1 border border-slate-800" role="group" aria-label="Status mapping direction">
+                    <button
+                      type="button"
+                      @click="row.direction = 'FRESH_TO_JIRA'"
+                      :title="wizardFreshName + ' ⟶ Jira only'"
+                      :aria-pressed="(row.direction || 'BIDIRECTIONAL') === 'FRESH_TO_JIRA' ? 'true' : 'false'"
+                      class="px-2.5 py-1.5 rounded-lg text-xs font-medium transition-colors cursor-pointer flex items-center justify-center"
+                      :class="(row.direction || 'BIDIRECTIONAL') === 'FRESH_TO_JIRA' ? 'bg-fg text-canvas' : 'text-slate-400 hover:text-slate-200 hover:bg-slate-900'">
+                      <i class="icon-chevron-left text-[11px]" aria-hidden="true"></i>
+                    </button>
+                    <button
+                      type="button"
+                      @click="row.direction = 'BIDIRECTIONAL'"
+                      :title="'Both directions (Jira ⟷ ' + wizardFreshName + ')'"
+                      :aria-pressed="(row.direction || 'BIDIRECTIONAL') === 'BIDIRECTIONAL' ? 'true' : 'false'"
+                      class="px-2.5 py-1.5 rounded-lg text-xs font-medium transition-colors cursor-pointer flex items-center justify-center"
+                      :class="(row.direction || 'BIDIRECTIONAL') === 'BIDIRECTIONAL' ? 'bg-fg text-canvas' : 'text-slate-400 hover:text-slate-200 hover:bg-slate-900'">
+                      <i class="icon-arrow-right-left text-[11px]" aria-hidden="true"></i>
+                    </button>
+                    <button
+                      type="button"
+                      @click="row.direction = 'JIRA_TO_FRESH'"
+                      :title="'Jira ⟶ ' + wizardFreshName + ' only'"
+                      :aria-pressed="(row.direction || 'BIDIRECTIONAL') === 'JIRA_TO_FRESH' ? 'true' : 'false'"
+                      class="px-2.5 py-1.5 rounded-lg text-xs font-medium transition-colors cursor-pointer flex items-center justify-center"
+                      :class="(row.direction || 'BIDIRECTIONAL') === 'JIRA_TO_FRESH' ? 'bg-fg text-canvas' : 'text-slate-400 hover:text-slate-200 hover:bg-slate-900'">
+                      <i class="icon-chevron-right text-[11px]" aria-hidden="true"></i>
+                    </button>
+                  </div>
                 </div>
 
                 <div class="flex-1">
-                  <label class="block text-[11px] text-slate-400 font-medium mb-1"><span x-text="wizardFreshName + ' Status Code'"></span></label>
-                  <select 
-                    x-model="row.freshStatus"
-                    class="w-full bg-slate-900 border border-slate-700 rounded-lg px-2.5 py-1.5 text-xs text-fg">
-                    <option value="2">2 - Open</option>
-                    <option value="3">3 - Pending</option>
-                    <option value="4">4 - Resolved</option>
-                    <option value="5">5 - Closed</option>
-                  </select>
+                  <div class="flex items-center justify-between mb-1">
+                    <label class="block text-[11px] text-slate-400 font-medium"><span x-text="wizardFreshName + ' Status Code'"></span></label>
+                    <button
+                      type="button"
+                      @click="row.isFreshCustom = !row.isFreshCustom"
+                      class="text-[11px] text-blue-400 hover:text-blue-300 font-medium transition-colors cursor-pointer"
+                      :title="row.isFreshCustom ? 'Switch back to dropdown' : 'Enter a status code'"
+                      x-text="row.isFreshCustom ? 'Select from list' : '+ Custom'">
+                    </button>
+                  </div>
+                  <div x-show="!row.isFreshCustom">
+                    <select
+                      x-model="row.freshStatus"
+                      :aria-label="wizardFreshName + ' status'"
+                      class="w-full bg-slate-900 border border-slate-700 rounded-lg px-2.5 py-1.5 text-xs text-fg">
+                      <template x-for="st in getAvailableFreshStatuses(row.freshStatus)" :key="st.id">
+                        <option :value="String(st.id)" :selected="String(st.id) === String(row.freshStatus)" x-text="st.id + ' - ' + st.name"></option>
+                      </template>
+                    </select>
+                  </div>
+                  <div x-show="row.isFreshCustom" x-cloak>
+                    <input
+                      type="number"
+                      min="1"
+                      step="1"
+                      inputmode="numeric"
+                      x-model="row.freshStatus"
+                      placeholder="e.g. 6"
+                      :aria-label="wizardFreshName + ' status code'"
+                      class="w-full bg-slate-900 border border-slate-700 rounded-lg px-2.5 py-1.5 text-xs text-fg focus:border-blue-500">
+                  </div>
                 </div>
 
                 <!-- Creation default toggle -->
@@ -3466,9 +3517,10 @@
                   <button 
                     type="button"
                     @click="setCreationDefault(idx)" 
-                    class="px-2.5 py-1.5 rounded-lg text-xs font-medium transition-colors cursor-pointer flex items-center gap-1"
+                    :disabled="row.direction === 'FRESH_TO_JIRA'"
+                    class="px-2.5 py-1.5 rounded-lg text-xs font-medium transition-colors cursor-pointer flex items-center gap-1 disabled:opacity-50 disabled:cursor-not-allowed"
                     :class="row.isCreationDefault ? 'bg-amber-500/20 text-amber-300 border border-amber-500/40' : 'bg-slate-900 text-slate-500 border border-slate-800 hover:text-slate-300'"
-                    :title="row.isCreationDefault ? 'Default initial status when creating tickets' : 'Click to make default on ticket create'">
+                    :title="row.direction === 'FRESH_TO_JIRA' ? 'A ' + wizardFreshName + ' ⟶ Jira only row cannot be the default on ticket create' : (row.isCreationDefault ? 'Default initial status when creating tickets' : 'Click to make default on ticket create')">
                     <i class="icon-star text-[11px]" :class="{ 'text-amber-400': row.isCreationDefault }"></i>
                     <span class="text-[11px]" x-text="row.isCreationDefault ? 'Default' : 'Set Default'"></span>
                   </button>
@@ -3483,6 +3535,9 @@
                     <i class="icon-trash-2 text-xs"></i>
                   </button>
                 </div>
+
+                <p x-show="row.isCreationDefault && row.direction === 'FRESH_TO_JIRA'" x-cloak class="basis-full text-[11px] text-amber-300"
+                  x-text="'This row maps only ' + wizardFreshName + ' ⟶ Jira, so it is not used as the default on ticket create. Make a row that maps Jira ⟶ ' + wizardFreshName + ' the default.'"></p>
               </div>
             </template>
           </div>
@@ -3541,6 +3596,182 @@
                 <span class="block text-[11px] text-slate-400 mt-0.5">Freshservice only; requires an admin API key. Skips mandatory fields and business rules on the update that resolves or closes the ticket.</span>
               </div>
             </label>
+          </div>
+
+          <!-- Custom Freshworks statuses counted as closed by the linked sweep -->
+          <div class="pt-4 space-y-3 border-t border-slate-800">
+            <div>
+              <h3 class="text-xs font-semibold  text-slate-400">Custom statuses counted as closed (linked sweep)</h3>
+              <p class="text-[11px] text-slate-500" x-text="'Only decides which pairs the closed-tickets re-check handles (General &amp; direction → Re-check linked tickets): a ' + wizardFreshName + ' ticket in a status ticked here whose Jira issue is in a Done status. Resolved (4) and Closed (5) always count as closed; fields on resolve / close still apply only to those two.'"></p>
+            </div>
+            <div class="flex flex-wrap gap-2">
+              <template x-for="st in wizardFreshClosedStatusOptions" :key="st.id">
+                <label class="flex items-center gap-2 cursor-pointer text-xs text-slate-300 bg-slate-950 px-2.5 py-1.5 rounded-md border border-slate-800">
+                  <input type="checkbox" :value="st.id" x-model.number="wizardForm.freshClosedStatuses"
+                    :disabled="wizardForm.freshClosedStatuses.length >= 50 && !wizardForm.freshClosedStatuses.includes(st.id)"
+                    class="rounded bg-slate-900 border-slate-700 text-blue-600 focus:ring-0">
+                  <span x-text="st.id + ' - ' + st.name"></span>
+                </label>
+              </template>
+              <p x-show="wizardFreshClosedStatusOptions.length === 0" class="text-[11px] text-slate-500" x-text="'No custom ' + wizardFreshName + ' statuses are loaded; add a status code below.'"></p>
+            </div>
+            <div x-show="wizardForm.freshClosedStatuses.length < 50" class="flex items-center gap-2">
+              <input
+                type="number"
+                min="6"
+                step="1"
+                inputmode="numeric"
+                x-model.number="freshClosedStatusInput"
+                @keydown.enter.prevent="addFreshClosedStatus()"
+                placeholder="Status code, e.g. 6"
+                aria-label="Custom status code counted as closed"
+                class="w-40 bg-slate-900 border border-slate-700 rounded-lg px-2.5 py-1.5 text-xs text-fg focus:border-blue-500">
+              <button
+                type="button"
+                @click="addFreshClosedStatus()"
+                class="px-3 py-1.5 bg-card hover:bg-slate-800 text-fg border border-slate-700 rounded-md text-xs font-medium transition-colors cursor-pointer flex items-center gap-1.5">
+                <i class="icon-plus text-xs" aria-hidden="true"></i> Add code
+              </button>
+            </div>
+          </div>
+
+          <!-- Jira transition fields -->
+          <div id="wizard-jira-transition-fields" tabindex="-1" class="pt-4 space-y-3 border-t border-slate-800">
+            <div class="flex items-center justify-between gap-4">
+              <div>
+                <h3 class="text-xs font-semibold  text-slate-400">Jira transition fields</h3>
+                <p class="text-[11px] text-slate-500" x-text="'Sent with the Jira transition into the status when a ' + wizardFreshName + ' change moves the issue there, also when a transition path passes through it. Only fields on the screen of that transition are sent, and a field that already has a value is left alone. Fixed text, read by the field type (a name for a resolution or an option, an account ID for a user); {{freshId}} inserts the ticket ID; a JSON object or array is sent as is.'"></p>
+              </div>
+              <button
+                x-show="wizardForm.jiraTransitionFields.length < 20"
+                @click="addJiraTransitionFieldRow()"
+                type="button"
+                class="px-3 py-1.5 bg-fg hover:bg-fg/90 text-canvas rounded-lg text-xs font-medium flex items-center gap-1.5 cursor-pointer shrink-0 whitespace-nowrap">
+                <i class="icon-plus text-xs"></i> Add Row
+              </button>
+            </div>
+
+            <div class="space-y-2.5">
+              <template x-for="(row, idx) in wizardForm.jiraTransitionFields" :key="idx">
+                <div class="flex items-center gap-2 bg-slate-950 p-2.5 rounded-md border border-slate-800">
+                  <div class="flex-1">
+                    <label class="block text-[11px] text-slate-400 font-medium mb-1">Jira status</label>
+                    <input
+                      type="text"
+                      x-model="row.jiraStatus"
+                      list="wizard-jira-status-names"
+                      maxlength="255"
+                      placeholder="Done"
+                      class="w-full bg-slate-900 border border-slate-700 rounded-lg px-2.5 py-1.5 text-xs text-fg focus:border-blue-500">
+                  </div>
+
+                  <div class="flex-1">
+                    <label class="block text-[11px] text-slate-400 font-medium mb-1">Jira field ID</label>
+                    <input
+                      type="text"
+                      x-model="row.field"
+                      maxlength="255"
+                      placeholder="resolution"
+                      class="w-full bg-slate-900 border border-slate-700 rounded-lg px-2.5 py-1.5 text-xs text-fg focus:border-blue-500">
+                  </div>
+
+                  <div class="flex-1">
+                    <label class="block text-[11px] text-slate-400 font-medium mb-1">Value</label>
+                    <input
+                      type="text"
+                      x-model="row.value"
+                      maxlength="2000"
+                      placeholder="Done"
+                      class="w-full bg-slate-900 border border-slate-700 rounded-lg px-2.5 py-1.5 text-xs text-fg focus:border-blue-500">
+                  </div>
+
+                  <!-- Remove row -->
+                  <div class="pt-5 pl-1">
+                    <button
+                      @click="removeJiraTransitionFieldRow(idx)"
+                      type="button"
+                      class="p-1.5 text-slate-500 hover:text-rose-400 transition-colors cursor-pointer"
+                      aria-label="Remove transition field row">
+                      <i class="icon-trash-2 text-xs"></i>
+                    </button>
+                  </div>
+                </div>
+              </template>
+            </div>
+          </div>
+
+          <!-- Jira transition paths -->
+          <div id="wizard-jira-transition-paths" tabindex="-1" class="pt-4 space-y-3 border-t border-slate-800">
+            <div class="flex items-center justify-between gap-4">
+              <div>
+                <h3 class="text-xs font-semibold  text-slate-400">Jira transition paths</h3>
+                <p class="text-[11px] text-slate-500" x-text="'Used only when the Jira workflow has no direct transition into the status a ' + wizardFreshName + ' change maps to: the issue is moved through the intermediate statuses in order, at most three transitions in all. Each intermediate transition runs its own validators and post-functions. Paths and transition fields apply to the Jira issues of ' + wizardFreshName + ' tickets, not to sub-tasks.'"></p>
+              </div>
+              <button
+                x-show="wizardForm.jiraTransitionPaths.length < 20"
+                @click="addJiraTransitionPathRow()"
+                type="button"
+                class="px-3 py-1.5 bg-fg hover:bg-fg/90 text-canvas rounded-lg text-xs font-medium flex items-center gap-1.5 cursor-pointer shrink-0 whitespace-nowrap">
+                <i class="icon-plus text-xs"></i> Add Row
+              </button>
+            </div>
+
+            <div class="space-y-2.5">
+              <template x-for="(row, idx) in wizardForm.jiraTransitionPaths" :key="idx">
+                <div class="flex items-center gap-2 bg-slate-950 p-2.5 rounded-md border border-slate-800">
+                  <div class="flex-1">
+                    <label class="block text-[11px] text-slate-400 font-medium mb-1">Target Jira status</label>
+                    <input
+                      type="text"
+                      x-model="row.jiraStatus"
+                      list="wizard-jira-status-names"
+                      maxlength="255"
+                      placeholder="Done"
+                      class="w-full bg-slate-900 border border-slate-700 rounded-lg px-2.5 py-1.5 text-xs text-fg focus:border-blue-500">
+                  </div>
+
+                  <div class="flex-1">
+                    <label class="block text-[11px] text-slate-400 font-medium mb-1">First through</label>
+                    <input
+                      type="text"
+                      x-model="row.via[0]"
+                      list="wizard-jira-status-names"
+                      maxlength="255"
+                      placeholder="In Progress"
+                      class="w-full bg-slate-900 border border-slate-700 rounded-lg px-2.5 py-1.5 text-xs text-fg focus:border-blue-500">
+                  </div>
+
+                  <div class="flex-1">
+                    <label class="block text-[11px] text-slate-400 font-medium mb-1">Then through (optional)</label>
+                    <input
+                      type="text"
+                      x-model="row.via[1]"
+                      list="wizard-jira-status-names"
+                      maxlength="255"
+                      placeholder="In Review"
+                      class="w-full bg-slate-900 border border-slate-700 rounded-lg px-2.5 py-1.5 text-xs text-fg focus:border-blue-500">
+                  </div>
+
+                  <!-- Remove row -->
+                  <div class="pt-5 pl-1">
+                    <button
+                      @click="removeJiraTransitionPathRow(idx)"
+                      type="button"
+                      class="p-1.5 text-slate-500 hover:text-rose-400 transition-colors cursor-pointer"
+                      aria-label="Remove transition path row">
+                      <i class="icon-trash-2 text-xs"></i>
+                    </button>
+                  </div>
+                </div>
+              </template>
+            </div>
+
+            <!-- Jira status names offered by the transition field and path inputs; any other name can be typed -->
+            <datalist id="wizard-jira-status-names">
+              <template x-for="st in getAvailableJiraStatuses('')" :key="st.name">
+                <option :value="st.name"></option>
+              </template>
+            </datalist>
           </div>
         </div>
 
@@ -3605,8 +3836,37 @@
                   </div>
                 </div>
 
-                <div class="text-slate-500 pt-5 px-1">
-                  <i class="icon-arrow-right-left text-xs"></i>
+                <!-- Direction -->
+                <div class="pt-5 shrink-0">
+                  <div class="inline-flex rounded-md bg-slate-950 p-1 border border-slate-800" role="group" aria-label="Priority mapping direction">
+                    <button
+                      type="button"
+                      @click="row.direction = 'FRESH_TO_JIRA'"
+                      :title="wizardFreshName + ' ⟶ Jira only'"
+                      :aria-pressed="(row.direction || 'BIDIRECTIONAL') === 'FRESH_TO_JIRA' ? 'true' : 'false'"
+                      class="px-2.5 py-1.5 rounded-lg text-xs font-medium transition-colors cursor-pointer flex items-center justify-center"
+                      :class="(row.direction || 'BIDIRECTIONAL') === 'FRESH_TO_JIRA' ? 'bg-fg text-canvas' : 'text-slate-400 hover:text-slate-200 hover:bg-slate-900'">
+                      <i class="icon-chevron-left text-[11px]" aria-hidden="true"></i>
+                    </button>
+                    <button
+                      type="button"
+                      @click="row.direction = 'BIDIRECTIONAL'"
+                      :title="'Both directions (Jira ⟷ ' + wizardFreshName + ')'"
+                      :aria-pressed="(row.direction || 'BIDIRECTIONAL') === 'BIDIRECTIONAL' ? 'true' : 'false'"
+                      class="px-2.5 py-1.5 rounded-lg text-xs font-medium transition-colors cursor-pointer flex items-center justify-center"
+                      :class="(row.direction || 'BIDIRECTIONAL') === 'BIDIRECTIONAL' ? 'bg-fg text-canvas' : 'text-slate-400 hover:text-slate-200 hover:bg-slate-900'">
+                      <i class="icon-arrow-right-left text-[11px]" aria-hidden="true"></i>
+                    </button>
+                    <button
+                      type="button"
+                      @click="row.direction = 'JIRA_TO_FRESH'"
+                      :title="'Jira ⟶ ' + wizardFreshName + ' only'"
+                      :aria-pressed="(row.direction || 'BIDIRECTIONAL') === 'JIRA_TO_FRESH' ? 'true' : 'false'"
+                      class="px-2.5 py-1.5 rounded-lg text-xs font-medium transition-colors cursor-pointer flex items-center justify-center"
+                      :class="(row.direction || 'BIDIRECTIONAL') === 'JIRA_TO_FRESH' ? 'bg-fg text-canvas' : 'text-slate-400 hover:text-slate-200 hover:bg-slate-900'">
+                      <i class="icon-chevron-right text-[11px]" aria-hidden="true"></i>
+                    </button>
+                  </div>
                 </div>
 
                 <div class="flex-1">

@@ -318,3 +318,39 @@ test('switching the Freshworks connection clears type, department and group; a f
   assert.equal(app.wizardForm.freshDepartmentId, 11);
   assert.equal(app.wizardForm.freshGroupId, 21);
 });
+
+test('Freshworks statuses load from the metadata of the selected connection; a stale response, a reset or a connection change leaves none (JFSHD-107)', async () => {
+  const { app, context } = dashboard();
+  app.wizardForm.freshConnectionId = 'old-fresh';
+  let releaseOld!: () => void;
+  const oldPending = new Promise<void>((resolve) => { releaseOld = resolve; });
+  context.apiRequest = async (url: string) => {
+    if (url === '/api/fresh/metadata?connectionId=old-fresh') {
+      await oldPending;
+      return response({ fields: [], statuses: [{ id: 7, name: 'Old custom' }] });
+    }
+    return response({
+      fields: [],
+      statuses: [{ id: 2, name: 'Open' }, { id: '6', name: 'Waiting on Customer' }, { id: 9000, name: '' }, { id: 0, name: 'Zero' }, { id: 'x', name: 'Bad' }, null],
+    });
+  };
+  const oldLoad = app.loadSchemaMetadata();
+  app.wizardForm.freshConnectionId = 'new-fresh';
+  await app.loadSchemaMetadata();
+  releaseOld();
+  await oldLoad;
+  assert.deepEqual(plain(app.freshStatuses), [{ id: 2, name: 'Open' }, { id: 6, name: 'Waiting on Customer' }, { id: 9000, name: 'Status 9000' }]);
+
+  context.apiRequest = async () => response({ fields: [] });
+  await app.loadSchemaMetadata();
+  assert.deepEqual(plain(app.freshStatuses), [], 'a response without statuses: the defaults apply');
+
+  app.freshStatuses = [{ id: 6, name: 'Waiting on Customer' }];
+  app.resetWizardMetadata();
+  assert.deepEqual(plain(app.freshStatuses), []);
+
+  app.freshStatuses = [{ id: 6, name: 'Waiting on Customer' }];
+  context.apiRequest = async () => response({}, false);
+  await app.onWizardFreshConnectionChange();
+  assert.deepEqual(plain(app.freshStatuses), []);
+});

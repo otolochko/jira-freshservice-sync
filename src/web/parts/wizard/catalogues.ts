@@ -1,5 +1,5 @@
 // Fallback catalogues of the rule editor, shown while (or when) the connection's metadata cannot be loaded.
-import type { FieldOption } from './types.js';
+import type { FieldOption, FreshStatus } from './types.js';
 
 export const defaultJiraFields: FieldOption[] = [
   { id: 'summary', name: 'Summary / Title' },
@@ -80,4 +80,12 @@ export const defaultJiraPriorities = [
   { name: 'High' },
   { name: 'Highest' },
   { name: 'Blocker' }
+];
+
+/** The Freshworks default statuses; custom statuses (code 6 and up) come only from the connection's metadata. */
+export const defaultFreshStatuses: FreshStatus[] = [
+  { id: 2, name: 'Open' },
+  { id: 3, name: 'Pending' },
+  { id: 4, name: 'Resolved' },
+  { id: 5, name: 'Closed' }
 ];

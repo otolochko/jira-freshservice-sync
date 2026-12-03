@@ -14,7 +14,9 @@ export function wizardStatePart() {
     wizardBaseline: '',
     wizardLoadedJiraConnectionId: '' as string | null | undefined,
     wizardLoadedFreshConnectionId: '' as string | null | undefined,
-    // Nested groups exist before a rule is opened so wizard bindings never read undefined.
-    wizardForm: { userSync: {}, issueLinking: {}, subtaskSync: {}, linkedSweep: {} } as unknown as WizardForm,
+    // Nested groups and the lists bound outside row templates exist before a rule is opened so wizard bindings never read undefined.
+    wizardForm: { userSync: {}, issueLinking: {}, subtaskSync: {}, linkedSweep: {}, jiraTransitionFields: [], jiraTransitionPaths: [], freshClosedStatuses: [] } as unknown as WizardForm,
+    // The code typed in the "add a closed status" input of the Status matrix; not part of the rule.
+    freshClosedStatusInput: '' as number | string,
   } satisfies ThisType<App>;
 }

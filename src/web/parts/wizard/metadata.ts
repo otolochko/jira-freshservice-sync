@@ -1,7 +1,7 @@
 import type { ApiClient } from '../../apiClient.js';
 import type { App } from '../../app.js';
-import { defaultJiraIssueTypes, defaultJiraPriorities, defaultJiraProjects, defaultJiraStatuses } from './catalogues.js';
-import type { FieldOption, IdName, JiraIssueType, JiraPriority, JiraProject, JiraStatus } from './types.js';
+import { defaultFreshStatuses, defaultJiraIssueTypes, defaultJiraPriorities, defaultJiraProjects, defaultJiraStatuses } from './catalogues.js';
+import type { FieldOption, FreshStatus, IdName, JiraIssueType, JiraPriority, JiraProject, JiraStatus } from './types.js';
 
 /** The parts of a Jira status the loaders read. */
 interface RawJiraStatus {
@@ -37,6 +37,8 @@ export function wizardMetadataPart(api: ApiClient) {
     freshTicketTypes: [] as string[],
     freshDepartments: [] as IdName[],
     freshGroups: [] as IdName[],
+    // Statuses of the Freshworks connection (GET /api/fresh/metadata `statuses`); empty until loaded.
+    freshStatuses: [] as FreshStatus[],
     isLoadingSchema: false,
 
     filteredJiraProjects(search: string): JiraProject[] {
@@ -200,6 +202,21 @@ export function wizardMetadataPart(api: ApiClient) {
       return list;
     },
 
+    /**
+     * Freshworks status choices of a status row: the connection's statuses, or the four defaults while none are loaded,
+     * plus the row's saved code when it is not among them, so a saved value is never lost or silently changed.
+     */
+    getAvailableFreshStatuses(currentValue: unknown): FreshStatus[] {
+      const loaded = this.freshStatuses.length > 0;
+      const list = [...(loaded ? this.freshStatuses : defaultFreshStatuses)];
+      const code = Number(currentValue);
+      if (currentValue !== '' && currentValue !== null && currentValue !== undefined && Number.isInteger(code) && code > 0
+        && !list.some(s => s.id === code)) {
+        list.push({ id: code, name: 'Status ' + code + (loaded ? ' (not found)' : '') });
+      }
+      return list;
+    },
+
     async loadJiraProjectDetails(projectKey: string): Promise<void> {
       const connectionId = this.wizardForm.jiraConnectionId;
       if (!projectKey || !connectionId) return;
@@ -286,6 +303,9 @@ export function wizardMetadataPart(api: ApiClient) {
                   : [];
                 this.freshDepartments = toIdNameList(data.departments);
                 this.freshGroups = toIdNameList(data.groups);
+                this.freshStatuses = (Array.isArray(data.statuses) ? data.statuses : [])
+                  .map((x: { id?: unknown; name?: unknown } | null) => ({ id: Number(x?.id), name: String(x?.name || ('Status ' + x?.id)) }))
+                  .filter((x: FreshStatus) => Number.isInteger(x.id) && x.id > 0);
               }
             }
           } catch (e) {

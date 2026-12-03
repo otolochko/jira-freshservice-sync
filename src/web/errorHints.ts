@@ -1,7 +1,8 @@
 // Actionable hints for stored sync errors. The server persists only the classifier's text
-// (`classifySyncError(...).sanitizedMessage`, src/services/queue/errorClassifier.ts) and the editmeta skip message of
-// src/services/sync/freshToJira.ts, so the hints match those templates. A hint is fixed wording: it never repeats
-// provider text, and its action only opens the existing rule editor or connection dialog.
+// (`classifySyncError(...).sanitizedMessage`, src/services/queue/errorClassifier.ts), the editmeta skip message of
+// src/services/sync/freshToJira.ts and the transition messages of src/services/sync/jiraTransitions.ts, so the hints
+// match those templates. A hint is fixed wording: it never repeats provider text, and its action only opens the
+// existing rule editor or connection dialog.
 import type { IntegrationRule, PublicConnection } from './dto.js';
 
 /** A stage of the rule editor (`wizardTab`). */
@@ -13,7 +14,7 @@ export type ErrorHintAction =
   | { label: string; kind: 'connection'; side: 'jira' | 'fresh'; focusId?: string };
 
 export interface ErrorHint {
-  code: 'JIRA_FIELD_NOT_ON_SCREEN' | 'FRESH_RESOLVE_REQUIRED' | 'AUTH_REJECTED' | 'RATE_LIMITED';
+  code: 'JIRA_FIELD_NOT_ON_SCREEN' | 'FRESH_RESOLVE_REQUIRED' | 'JIRA_TRANSITION_UNAVAILABLE' | 'AUTH_REJECTED' | 'RATE_LIMITED';
   text: string;
   action?: ErrorHintAction;
 }
@@ -28,6 +29,7 @@ export interface ErrorHintContext {
 
 /** Element ids the actions focus (public/index.html). */
 export const RESOLVE_FIELDS_ID = 'wizard-resolve-fields';
+export const TRANSITION_PATHS_ID = 'wizard-jira-transition-paths';
 export const JIRA_API_GATEWAY_ID = 'connection-jira-api-gateway';
 
 // Jira's 400 text for a field missing from the screen (the classifier keeps Jira's own sentence).
@@ -42,6 +44,10 @@ const REQUIRED_FIELD = /mandatory|is required|business_rules|missing_field/i;
 // (`cf_x (missing_field): It should be a/an String`), so they survive the 1000-character cut of a long body, which can
 // drop the trailing "Validation failed".
 const FRESH_REQUIRED_CODE = /\(missing_field\)|\bbusiness_rules\b/;
+// jiraTransitions.ts: the error of a status the workflow cannot reach (stored as is by the classifier, possibly followed
+// by where a multi-step path stopped) and the FAILED log entry of an initial status left unchanged after a creation.
+const NO_TRANSITION = /^No Jira transition to status /;
+const INITIAL_TRANSITION = /^Initial status transition to ".*" is not available in the Jira workflow /;
 // The same prefix isAuthErrorMessage (errorClassifier.ts) reads.
 const AUTH_REJECTED = /^HTTP (?:401|403) Authentication\/Permission Denied:/;
 const RATE_LIMITED = /^HTTP 429 /;
@@ -73,6 +79,14 @@ export function errorHint(text: string | null | undefined, ctx: ErrorHintContext
       text: 'If this happened when the ticket was resolved or closed, Freshworks requires these fields at that point: add them under Status matrix → Fields on resolve / close.'
         + (bypass ? ' On Freshservice, Bypass mandatory fields there skips them instead (it needs an admin API key).' : ''),
       action: { label: 'Edit resolve fields', kind: 'rule', stage: 'statuses', focusId: RESOLVE_FIELDS_ID }
+    };
+  }
+
+  if (NO_TRANSITION.test(text) || INITIAL_TRANSITION.test(text)) {
+    return {
+      code: 'JIRA_TRANSITION_UNAVAILABLE',
+      text: 'The Jira workflow has no transition from the issue\'s current status into the mapped status. If it gets there through other statuses, add them under Status matrix → Jira transition paths; otherwise change the status mapping. Transition paths and fields apply to the Jira issues of Freshworks tickets, not to sub-tasks.',
+      action: { label: 'Edit transition paths', kind: 'rule', stage: 'statuses', focusId: TRANSITION_PATHS_ID }
     };
   }
 

@@ -12,8 +12,8 @@ const VALUES = [
   'connectionBusyId', 'connectionFieldErrors', 'connectionFieldKeys', 'connectionForm', 'connectionFormError',
   'connectionModalOpen', 'connectionNotices', 'connectionSaving', 'connectionSections', 'connections', 'connectionsError',
   'connectionsLoaded', 'dryRunResult', 'engineOnline', 'expandedLinkId', 'expandedPairs', 'expandedRuns', 'failedJobs',
-  'failedJobsBusy', 'fieldSettingsModalOpen', 'filterScopes', 'filterSides', 'freshDepartments', 'freshFields',
-  'freshGroups', 'freshTicketTypes', 'globalJiraIssueTypes', 'globalJiraStatuses', 'health', 'healthTick',
+  'failedJobsBusy', 'fieldSettingsModalOpen', 'filterScopes', 'filterSides', 'freshClosedStatusInput', 'freshDepartments', 'freshFields',
+  'freshGroups', 'freshStatuses', 'freshTicketTypes', 'globalJiraIssueTypes', 'globalJiraStatuses', 'health', 'healthTick',
   'importModalOpen', 'importParseError', 'importParsedPreview', 'importRawJson', 'importingRules', 'inbox', 'inboxError',
   'inboxLoading', 'inboxResolve', 'inboxSeq', 'integrationSummary', 'integrations', 'invalidIntegrations', 'isAutoMapping',
   'isCreatingBackup', 'isDryRunning', 'isLoadingIssueTypes', 'isLoadingPriorities', 'isLoadingProjects', 'isLoadingSchema',
@@ -40,7 +40,8 @@ const VALUES = [
   'wizardTab', 'wizardTemplateSnapshot',
 ];
 const METHODS = [
-  'addFieldMappingRow', 'addFilterNode', 'addFreshResolveFieldRow', 'addNotification', 'addPresetFilter',
+  'addFieldMappingRow', 'addFilterNode', 'addFreshClosedStatus', 'addFreshResolveFieldRow', 'addJiraTransitionFieldRow',
+  'addJiraTransitionPathRow', 'addNotification', 'addPresetFilter',
   'addPriorityMappingRow', 'addStatusMappingRow', 'addValueMappingRow', 'answerConfirm', 'applyBackupState', 'applyHash',
   'applyRuleTemplate', 'askConfirm', 'autoMapWizard', 'canPreviewLogRecord', 'cancelMigration', 'cancelNotification',
   'clearFieldMappings', 'clearLinksRule', 'clearLogFilters', 'clearMigrationHistory', 'closeLinkForm', 'closePalette', 'connectionById',
@@ -54,7 +55,7 @@ const METHODS = [
   'fetchStats', 'filterFieldLabel', 'filterFieldOptions', 'filterFieldUnknown', 'filterListAt', 'filterRows',
   'filterScopeList', 'filteredFreshFields', 'filteredJiraFields', 'filteredJiraIssueTypes', 'filteredJiraProjects',
   'filteredMigrationDiagnostics', 'forgetExpandedLink', 'formatBackupSize', 'formatDate', 'formatPollingInterval', 'formatSweepInterval',
-  'getAvailableJiraPriorities', 'getAvailableJiraStatuses', 'getFreshFieldLabel', 'getIntegrationName', 'getJiraFieldLabel',
+  'getAvailableFreshStatuses', 'getAvailableJiraPriorities', 'getAvailableJiraStatuses', 'getFreshFieldLabel', 'getIntegrationName', 'getJiraFieldLabel',
   'getJiraIssueTypeLabel', 'getJiraProjectLabel', 'handleImportFileUpload', 'healthAgo', 'healthAreaLabel', 'healthAreaTab',
   'importExternalConfig', 'init', 'isFilterGroup', 'isWizardDirty', 'itemEntries', 'itemMeta', 'leaveInboxPage',
   'leaveLinksPage', 'leaveQueuePage', 'linkFormDirections', 'linkPendingText', 'linkPreviewRecord', 'linkPushDelay', 'linkPushFinished',
@@ -70,7 +71,8 @@ const METHODS = [
   'openLinksForRule', 'openLinksPage', 'openMigrationDetails', 'openPalette', 'openPreview', 'openPreviewForRecord', 'openQueuePage',
   'openWizardDuplicate', 'openWizardEdit', 'openWizardNew', 'parseImportJson', 'pollIntegrationNow', 'pollNowBlocked', 'pollTick',
   'prefillManualSync', 'previewFull', 'previewLink', 'previewValue', 'pushLink', 'pushedLinkState', 'queueDate', 'queueJobAction', 'queuePage', 'queueTick', 'refreshAll', 'refreshPage',
-  'rejectInboxIntent', 'removeFieldMappingRow', 'removeFilterNode', 'removeFreshResolveFieldRow', 'removeNotification',
+  'rejectInboxIntent', 'removeFieldMappingRow', 'removeFilterNode', 'removeFreshResolveFieldRow', 'removeJiraTransitionFieldRow',
+  'removeJiraTransitionPathRow', 'removeNotification',
   'removePriorityMappingRow', 'removeStatusMappingRow', 'removeValueMappingRow', 'requestCloseWizard',
   'resetLinkDetails', 'resetWizardMetadata', 'resolveInboxIntent', 'resyncIntegration', 'retireLink', 'retryFailedJobs', 'rulePolling',
   'runMeta', 'runMigrationDryRun', 'runPaletteItem', 'runPreview', 'saveBackupSettings', 'saveConnection', 'saveFieldSettings',
@@ -88,7 +90,7 @@ const GETTERS = [
   'logFilters', 'logFiltersActive', 'logIntegrationMissing', 'logQuery', 'logsEmptyText', 'logsOlderLabel', 'logsRangeInvalid', 'logsSummary', 'maintenancePaused',
   'maintenanceSince', 'manualSyncIntegrations', 'migrationInProgress', 'notificationBusy', 'notificationSettingsDirty', 'notificationWebhookHint',
   'notificationWebhookPlaceholder', 'paletteGroups', 'paletteItems', 'pollingIntervalOptions', 'queueRangeLabel', 'runSuccess', 'timeZoneToggleLabel',
-  'wizardFreshDepartmentOptions', 'wizardFreshGroupOptions', 'wizardFreshName', 'wizardFreshPlatform',
+  'wizardFreshClosedStatusOptions', 'wizardFreshDepartmentOptions', 'wizardFreshGroupOptions', 'wizardFreshName', 'wizardFreshPlatform',
   'wizardFreshTicketTypeOptions', 'wizardFreshTicketTypeUnavailable',
 ];
 const ACCESSORS = ['activeSweepChoice'];
