@@ -143,6 +143,14 @@ const scenarios: Record<string, (app: any) => Promise<unknown> | unknown> = {
   toggleIntegration: app => app.toggleIntegration({ ...rule, enabled: false }),
   deleteIntegration: app => app.deleteIntegration('i1'),
   runPreview: app => { app.previewIntegration = rule; app.previewSource = 'jira'; app.previewInput = ' SD-1 '; return app.runPreview(); },
+  // The rule editor's read-only checks: the draft preview (the save body, nothing saved) and the JQL filter test.
+  'runPreview draft': app => {
+    app.wizardForm = { ...wizardRule(), jiraConnectionId: 'j', freshConnectionId: 'f' };
+    app.openDraftPreview();
+    app.previewInput = ' SD-1 ';
+    return app.runPreview();
+  },
+  testWizardJql: app => { app.wizardForm = { ...wizardRule(), jiraConnectionId: 'j', filterJiraJql: ' labels = support ' }; return app.testWizardJql(); },
   resyncIntegration: app => app.resyncIntegration('i1'),
   pollIntegrationNow: app => app.pollIntegrationNow({ ...rule }),
   runMigrationDryRun: app => { Object.assign(app.migrationForm, { integrationId: 'i1', query: 'project = SD' }); return app.runMigrationDryRun(); },
@@ -221,6 +229,8 @@ const EXPECTED: Record<string, { confirms: number; requests: Array<[string, stri
   toggleIntegration: { confirms: 0, requests: [['POST', '/api/integrations', { id: 'i1', name: 'Rule', jiraProjectKey: 'SD', enabled: true, jiraConnectionId: 'j', freshConnectionId: 'f', direction: 'BIDIRECTIONAL', conflictResolution: 'LAST_WINS' }]] },
   deleteIntegration: { confirms: 1, requests: [['DELETE', '/api/integrations/i1']] },
   runPreview: { confirms: 0, requests: [['POST', '/api/integrations/i1/preview', { jiraKey: 'SD-1' }]] },
+  'runPreview draft': { confirms: 0, requests: [['POST', '/api/integrations/preview-draft', { rule: { name: 'Rule', jiraProjectKey: 'SD', jiraIssueType: 'Task', enabled: false, jiraConnectionId: 'j', freshConnectionId: 'f', statusMappings: [], priorityMappings: [], fieldMappings: [], triggerFilters: { jiraFilters: { all: [], newItems: [], synced: [] }, freshFilters: { all: [], newItems: [], synced: [] } }, freshResolveFields: [], jiraTransitionFields: [], jiraTransitionPaths: [], freshClosedStatuses: [] }, jiraKey: 'SD-1' }]] },
+  testWizardJql: { confirms: 0, requests: [['POST', '/api/jira/jql/test', { connectionId: 'j', jql: 'labels = support', projectKey: 'SD', issueType: 'Task' }]] },
   resyncIntegration: { confirms: 1, requests: [['POST', '/api/integrations/i1/resync']] },
   pollIntegrationNow: { confirms: 1, requests: [['POST', '/api/integrations/i1/poll']] },
   runMigrationDryRun: { confirms: 0, requests: [['POST', '/api/migration/dry-run', { integrationId: 'i1', direction: 'JIRA_TO_FRESH', query: 'project = SD' }]] },

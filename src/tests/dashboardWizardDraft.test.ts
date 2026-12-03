@@ -1,0 +1,611 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import vm from 'node:vm';
+import { Parser } from 'htmlparser2';
+import { dashboardHtml as html, loadSyncApp, loadWebModule, plain } from './helpers/dashboardHarness.js';
+
+// The rule editor's read-only checks (JFSHD-120): the preview of the unsaved draft (POST /api/integrations/preview-draft
+// with exactly the save body), the Test JQL button of the Jira JQL filter (POST /api/jira/jql/test), the create screen
+// (GET /api/jira/createmeta) and the non-blocking pre-save warnings of src/web/wizardWarnings.ts. The request bodies of
+// the two POSTs are also pinned in dashboardWriteSafety.
+
+type Answer = { ok?: boolean; status?: number; data: unknown };
+
+/** Metadata the editor loads when it opens; `answers` overrides a URL prefix. */
+function metadata(url: string): unknown {
+  if (url.startsWith('/api/connections')) {
+    return { connections: [{ id: 'j1', type: 'jira', name: 'Jira', config: {} }, { id: 'f1', type: 'fresh', name: 'Fresh', config: { platform: 'freshservice' } }] };
+  }
+  if (url.startsWith('/api/jira/project/')) {
+    return { fields: [{ id: 'summary', name: 'Summary', schema: { type: 'string', system: 'summary' } },
+      { id: 'customfield_1', name: 'Team', custom: true, schema: { type: 'option', custom: 'com.atlassian.jira.plugin.system.customfieldtypes:select' } }],
+    issueTypes: [{ id: '10', name: 'Task', subtask: false }, { id: '11', name: 'Bug', subtask: false }] };
+  }
+  if (url.startsWith('/api/jira/createmeta')) {
+    return { issueTypeId: '10', fields: [{ fieldId: 'customfield_9', name: 'Customer', required: true, hasDefaultValue: false, schema: { type: 'string' } }] };
+  }
+  if (url.startsWith('/api/jira/')) return { projects: [], issueTypes: [], statuses: [], priorities: [] };
+  if (url.startsWith('/api/fresh/metadata')) return { fields: [], departments: [], groups: [], statuses: [] };
+  if (url.startsWith('/api/integrations/templates')) return { templates: [] };
+  return { success: true };
+}
+
+function dashboard() {
+  const context = vm.createContext({
+    localStorage: { getItem: () => null, setItem: () => {} },
+    document: { hidden: false, documentElement: { classList: { contains: () => false } } },
+    window: { location: { origin: 'http://127.0.0.1:3000', assign: () => {}, replace: () => {} }, addEventListener: () => {} },
+    Headers,
+    URL,
+    console: { ...console, error: () => {}, warn: () => {} },
+    setInterval: () => {},
+    setTimeout: () => 0,
+    clearTimeout: () => {},
+  });
+  const app = loadSyncApp(context);
+  const requests: Array<{ method: string; url: string; body?: any }> = [];
+  const answers: Record<string, Answer> = {};
+  const held: Record<string, Array<() => void>> = {};
+  context.apiRequest = async (url: string, init: { method?: string; body?: string } = {}) => {
+    const method = init.method || 'GET';
+    requests.push({ method, url, ...(init.body === undefined ? {} : { body: JSON.parse(init.body) }) });
+    const prefix = Object.keys(held).find(p => url.startsWith(p));
+    if (prefix) await new Promise<void>(resolve => held[prefix].push(resolve));
+    const answer = Object.entries(answers).find(([p]) => url.startsWith(p))?.[1];
+    const data = answer ? answer.data : metadata(url);
+    return { ok: answer?.ok ?? true, status: answer?.status ?? 200, json: async () => data };
+  };
+  const notified: Array<[string, string]> = [];
+  app.notify = (text: string, type = 'success') => { notified.push([text, type]); };
+  const asked: unknown[] = [];
+  app.askConfirm = async (request: unknown) => { asked.push(request); return false; };
+  app.$refs = {};
+  return { app, context, requests, answers, held, notified, asked };
+}
+
+const flush = async () => { for (let i = 0; i < 20; i++) await new Promise(resolve => setImmediate(resolve)); };
+const posts = (requests: Array<{ method: string; url: string; body?: any }>) => requests.filter(r => r.method === 'POST');
+
+/** A rule as GET /api/integrations returns it. */
+const savedRule = () => ({
+  id: 'r1', name: 'Service desk', enabled: true, jiraProjectKey: 'SD', jiraIssueType: 'Task', jiraConnectionId: 'j1', freshConnectionId: 'f1',
+  freshTicketType: 'Incident', direction: 'BIDIRECTIONAL', conflictResolution: 'LAST_WINS',
+  statusMappings: [{ jiraStatus: 'To Do', freshStatus: 2, isCreationDefault: true }, { jiraStatus: 'Done', freshStatus: 4, isCreationDefault: false }],
+  priorityMappings: [{ jiraPriority: 'High', freshPriority: 3 }],
+  fieldMappings: [{ jiraField: 'summary', freshField: 'subject', direction: 'BIDIRECTIONAL' }],
+  userSync: { autoMapByEmail: false, userMappings: [] }, issueLinking: { syncRemoteLinks: false }, subtaskSync: { enabled: false },
+  triggerFilters: { jiraFilters: { all: [], newItems: [], synced: [] } },
+  createdAt: '2026-01-01T00:00:00.000Z', updatedAt: '2026-01-02T00:00:00.000Z',
+});
+
+const previewResult = (integrationId: string | null) => ({ integrationId, direction: 'JIRA_TO_FRESH', source: { system: 'jira', id: 'SD-5', title: 'T' },
+  action: 'UPDATE', reasons: [], fields: [], errors: [], notPreviewed: [] });
+
+// --- Draft preview -------------------------------------------------------------------
+
+test('Preview draft posts exactly the save body to preview-draft and leaves the editor clean', async () => {
+  const d = dashboard();
+  d.app.openWizardEdit(savedRule());
+  await flush();
+  const before = JSON.stringify(d.app.wizardForm);
+  d.answers['/api/integrations/preview-draft'] = { data: previewResult('r1') };
+
+  d.app.openDraftPreview();
+  assert.equal(d.app.previewModalOpen, true);
+  assert.equal(d.app.previewIntegration, null);
+  assert.deepEqual(plain(d.app.previewDraft), plain(d.app.wizardPayload()));
+  assert.equal(d.app.previewSource, 'jira');
+  d.app.previewInput = ' SD-5 ';
+  await d.app.runPreview();
+
+  const [request] = posts(d.requests);
+  assert.equal(request.url, '/api/integrations/preview-draft');
+  assert.deepEqual(request.body, { rule: plain(d.app.wizardPayload()), jiraKey: 'SD-5' });
+  assert.equal(request.body.rule.id, 'r1', 'a saved rule keeps its id, so its own links apply');
+  assert.deepEqual(plain(d.app.previewResult), previewResult('r1'));
+  assert.equal(JSON.stringify(d.app.wizardForm), before, 'the form is not changed');
+  assert.equal(d.app.isWizardDirty(), false);
+  assert.equal(d.app.wizardOpen, true);
+  assert.deepEqual(d.asked, []);
+
+  // Closing the preview leaves the editor open.
+  d.app.previewModalOpen = false;
+  assert.equal(d.app.wizardOpen, true);
+
+  // A Freshworks ticket of an edited, unsaved form: the edit is in the draft, and the form is still dirty only by the edit.
+  d.app.wizardForm.name = 'Renamed';
+  d.app.openDraftPreview();
+  assert.equal(d.app.previewResult, null);
+  d.app.previewSource = 'fresh';
+  d.app.previewInput = '105';
+  await d.app.runPreview();
+  const second = posts(d.requests)[1];
+  assert.deepEqual(second.body, { rule: plain(d.app.wizardPayload()), freshTicketId: '105' });
+  assert.equal(second.body.rule.name, 'Renamed');
+});
+
+test('a new rule is previewed without an id; a Freshworks-only draft starts on the ticket source', async () => {
+  const d = dashboard();
+  d.app.openWizardNew();
+  await flush();
+  Object.assign(d.app.wizardForm, { jiraProjectKey: 'SD', jiraConnectionId: 'j1', freshConnectionId: 'f1', direction: 'FRESH_TO_JIRA' });
+  d.app.openDraftPreview();
+  assert.equal(d.app.previewSource, 'fresh');
+  assert.equal('id' in d.app.previewDraft, false);
+  d.app.previewInput = '7';
+  await d.app.runPreview();
+  const [request] = posts(d.requests);
+  assert.equal(request.url, '/api/integrations/preview-draft');
+  assert.equal('id' in request.body.rule, false);
+  assert.equal(request.body.freshTicketId, '7');
+});
+
+test('Preview draft needs a project key, an issue type and both connections, and then opens nothing and sends nothing', () => {
+  const cases: Array<[Record<string, unknown>, string]> = [
+    [{ jiraProjectKey: ' ' }, 'Please specify Jira Project Key'],
+    [{ jiraIssueType: '' }, 'Please specify Jira Issue Type'],
+    [{ jiraConnectionId: '' }, 'Select a Jira connection and a Freshworks connection to preview the rule.'],
+    [{ freshConnectionId: '', enabled: false }, 'Select a Jira connection and a Freshworks connection to preview the rule.'],
+  ];
+  for (const [change, message] of cases) {
+    const d = dashboard();
+    d.app.openWizardEdit(savedRule());
+    Object.assign(d.app.wizardForm, change);
+    d.app.wizardTab = 'fields';
+    d.app.openDraftPreview();
+    assert.deepEqual(d.notified, [[message, 'error']]);
+    assert.equal(d.app.wizardTab, 'general');
+    assert.equal(d.app.previewModalOpen, false);
+    assert.deepEqual(posts(d.requests), []);
+  }
+});
+
+test('a rejected draft shows the field details like a rejected save and opens the stage they name', async () => {
+  const d = dashboard();
+  d.app.openWizardEdit(savedRule());
+  d.answers['/api/integrations/preview-draft'] = { ok: false, status: 400, data: {
+    error: 'Invalid request body', details: { fields: { 'rule.statusMappings.0.freshStatus': ['Expected a positive integer'] } } } };
+  d.app.openDraftPreview();
+  d.app.previewInput = 'SD-5';
+  await d.app.runPreview();
+  assert.deepEqual(d.notified, [['Invalid request body (statusMappings.0.freshStatus: Expected a positive integer)', 'error']]);
+  assert.equal(d.app.wizardTab, 'statuses');
+  assert.equal(d.app.previewResult, null);
+  assert.equal(d.app.previewLoading, false);
+
+  // The same formatting still serves the save.
+  d.answers['/api/integrations'] = { ok: false, status: 400, data: { error: 'Invalid request body', details: { fields: { priorityMappings: ['Required'] } } } };
+  await d.app.saveWizardIntegration();
+  assert.deepEqual(d.notified[1], ['Invalid request body (priorityMappings: Required)', 'error']);
+  assert.equal(d.app.wizardTab, 'priorities');
+
+  // Other errors are shown as the server words them.
+  d.answers['/api/integrations/preview-draft'] = { ok: false, status: 404, data: { error: 'Jira issue SD-5 not found' } };
+  await d.app.runPreview();
+  assert.deepEqual(d.notified[2], ['Jira issue SD-5 not found', 'error']);
+});
+
+test('a saved rule is previewed as before, and a late answer of an earlier preview is dropped', async () => {
+  const d = dashboard();
+  d.app.openWizardEdit(savedRule());
+  d.app.openDraftPreview();
+  d.app.previewModalOpen = false;
+
+  // The Integrations list (and openPreviewForRecord) previews the saved rule, not the draft.
+  d.app.integrations = [savedRule()];
+  d.answers['/api/integrations/r1/preview'] = { data: previewResult('r1') };
+  d.app.openPreviewForRecord('r1', 'SD-5');
+  await flush();
+  assert.equal(d.app.previewDraft, null);
+  assert.deepEqual(posts(d.requests).map(r => [r.url, r.body]), [['/api/integrations/r1/preview', { jiraKey: 'SD-5' }]]);
+  assert.deepEqual(plain(d.app.previewResult), previewResult('r1'));
+
+  // A draft preview still running when the dialog is opened for another rule: its answer is not shown.
+  d.held['/api/integrations/preview-draft'] = [];
+  d.answers['/api/integrations/preview-draft'] = { ok: false, status: 500, data: { error: 'late' } };
+  d.app.openDraftPreview();
+  d.app.previewInput = 'SD-6';
+  const late = d.app.runPreview();
+  await flush();
+  assert.equal(d.app.previewLoading, true);
+  d.app.openPreview(savedRule());
+  assert.equal(d.app.previewLoading, false);
+  d.held['/api/integrations/preview-draft'].shift()!();
+  await late;
+  assert.deepEqual(d.notified, [], 'the late error is not shown');
+  assert.equal(d.app.previewResult, null);
+  assert.equal(d.app.previewLoading, false);
+
+  // Nor once the dialog was closed: a late draft error neither moves the editor's stage nor shows a toast.
+  d.answers['/api/integrations/preview-draft'] = { ok: false, status: 409, data: { error: 'Jira connection "J" (j1) cannot be read: start the service with its key' } };
+  d.app.openDraftPreview();
+  d.app.previewInput = 'SD-7';
+  const closed = d.app.runPreview();
+  await flush();
+  d.app.previewModalOpen = false;
+  d.app.wizardTab = 'fields';
+  d.held['/api/integrations/preview-draft'].shift()!();
+  await closed;
+  assert.deepEqual(d.notified, []);
+  assert.equal(d.app.wizardTab, 'fields');
+});
+
+// --- Test JQL --------------------------------------------------------------------
+
+test('Test JQL sends the JQL with the connection, project and issue type and shows the answer', async () => {
+  const d = dashboard();
+  d.app.openWizardEdit(savedRule());
+  await flush();
+  d.app.wizardForm.filterJiraJql = '  labels = support ORDER BY created  ';
+  const result = { valid: true, jql: 'project = "SD" AND issuetype = "Task" AND (labels = support)', count: 12, sampleKeys: ['SD-1', 'SD-2'], error: null };
+  d.answers['/api/jira/jql/test'] = { data: result };
+  await d.app.testWizardJql();
+  assert.deepEqual(posts(d.requests).map(r => [r.url, r.body]), [['/api/jira/jql/test',
+    { connectionId: 'j1', jql: 'labels = support ORDER BY created', projectKey: 'SD', issueType: 'Task' }]]);
+  assert.deepEqual(plain(d.app.wizardJqlTest), { key: plain(d.app.jqlTest.key), result, error: '' });
+  assert.equal(d.app.jqlTestLoading, false);
+  assert.equal(d.app.isWizardDirty(), true, 'the JQL itself is a change of the rule');
+
+  // A change of the JQL, connection, project or issue type hides it; changing back shows it again.
+  for (const [key, value] of [['filterJiraJql', 'labels = other'], ['jiraProjectKey', 'OPS'], ['jiraIssueType', 'Bug'], ['jiraConnectionId', 'j2']]) {
+    const was = d.app.wizardForm[key];
+    d.app.wizardForm[key] = value;
+    assert.equal(d.app.wizardJqlTest, null, key);
+    d.app.wizardForm[key] = was;
+    assert.notEqual(d.app.wizardJqlTest, null, key);
+  }
+
+  // Opening another rule clears it.
+  d.app.openWizardEdit({ ...savedRule(), filterJiraJql: 'labels = support ORDER BY created' });
+  assert.equal(d.app.jqlTest, null);
+  assert.equal(d.app.wizardJqlTest, null);
+});
+
+test('invalid JQL and a failed test are shown as errors; nothing is sent without a connection or JQL', async () => {
+  const d = dashboard();
+  d.app.openWizardEdit({ ...savedRule(), filterJiraJql: 'labels = ' });
+  d.answers['/api/jira/jql/test'] = { data: { valid: false, jql: 'project = "SD" AND issuetype = "Task" AND (labels =)', count: null, sampleKeys: [], error: 'Error in the JQL Query' } };
+  await d.app.testWizardJql();
+  assert.equal(d.app.wizardJqlTest.result.valid, false);
+  assert.equal(d.app.wizardJqlTest.result.error, 'Error in the JQL Query');
+
+  d.answers['/api/jira/jql/test'] = { ok: false, status: 500, data: { error: 'Request failed with status code 401' } };
+  await d.app.testWizardJql();
+  assert.deepEqual(plain(d.app.wizardJqlTest), { key: plain(d.app.jqlTest.key), result: null, error: 'Request failed with status code 401' });
+  assert.deepEqual(d.notified, [], 'shown under the input, not as a toast');
+
+  const sent = posts(d.requests).length;
+  d.app.wizardForm.filterJiraJql = '   ';
+  await d.app.testWizardJql();
+  d.app.wizardForm.filterJiraJql = 'labels = x';
+  d.app.wizardForm.jiraConnectionId = '';
+  await d.app.testWizardJql();
+  assert.equal(posts(d.requests).length, sent);
+});
+
+test('a late Test JQL answer is dropped when a newer test or another rule took its place', async () => {
+  const d = dashboard();
+  d.app.openWizardEdit({ ...savedRule(), filterJiraJql: 'labels = a' });
+  d.held['/api/jira/jql/test'] = [];
+  d.answers['/api/jira/jql/test'] = { data: { valid: true, jql: 'x', count: 1, sampleKeys: [], error: null } };
+  const first = d.app.testWizardJql();
+  await flush();
+  const second = d.app.testWizardJql();
+  await flush();
+  d.held['/api/jira/jql/test'][1]();
+  await second;
+  assert.equal(d.app.wizardJqlTest.result.count, 1);
+  assert.equal(d.app.jqlTestLoading, false);
+  d.answers['/api/jira/jql/test'] = { data: { valid: true, jql: 'x', count: 99, sampleKeys: [], error: null } };
+  d.held['/api/jira/jql/test'][0]();
+  await first;
+  assert.equal(d.app.wizardJqlTest.result.count, 1, 'the older answer does not replace the newer one');
+
+  const third = d.app.testWizardJql();
+  await flush();
+  assert.equal(d.app.jqlTestLoading, true);
+  d.app.openWizardEdit({ ...savedRule(), filterJiraJql: 'labels = a' });
+  assert.equal(d.app.jqlTestLoading, false);
+  d.held['/api/jira/jql/test'][2]();
+  await third;
+  assert.equal(d.app.jqlTest, null, 'an answer for the rule opened before is not shown');
+});
+
+test('an empty JQL filter is no change and is saved as before', async () => {
+  const d = dashboard();
+  d.app.openWizardEdit(savedRule());
+  d.app.wizardForm.filterJiraJql = 'labels = support';
+  d.app.wizardForm.filterJiraJql = '';
+  assert.equal(d.app.isWizardDirty(), false);
+  d.app.wizardForm.filterJiraJql = 'labels = support';
+  await d.app.requestCloseWizard();
+  assert.deepEqual(plain((d.asked[0] as { details: string[] }).details), ['Changed: Trigger filters']);
+});
+
+// --- Create screen and warnings in the editor -------------------------------------------------------
+
+test('the editor loads the create screen once per connection, project and issue type, and keeps the Jira field schema', async () => {
+  const d = dashboard();
+  d.app.openWizardEdit({ ...savedRule(), fieldMappings: [{ jiraField: 'customfield_1', freshField: 'cf_team', direction: 'BIDIRECTIONAL' }] });
+  await flush();
+  const createMeta = () => d.requests.filter(r => r.url.startsWith('/api/jira/createmeta')).map(r => r.url);
+  assert.deepEqual(createMeta(), ['/api/jira/createmeta?connectionId=j1&projectKey=SD&issueType=Task']);
+  assert.deepEqual(plain(d.app.jiraFields[1].schema), { type: 'option', custom: 'com.atlassian.jira.plugin.system.customfieldtypes:select' });
+  assert.deepEqual(plain(d.app.wizardWarnings.map((w: { stage: string }) => w.stage)), ['fields', 'fields']);
+  assert.match(d.app.wizardWarnings[0].message, /"Team" \(customfield_1\) is a Jira single select field/);
+  assert.match(d.app.wizardWarnings[1].message, /Jira requires "Customer" \(customfield_9\) to create a Task/);
+
+  // The Fields tab reloads the project details, not the same create screen again.
+  await d.app.loadSchemaMetadata('SD');
+  await flush();
+  assert.equal(createMeta().length, 1);
+
+  // Another issue type: the old screen no longer counts, the new one is loaded.
+  d.answers['/api/jira/createmeta'] = { data: { issueTypeId: '11', fields: [] } };
+  d.app.selectJiraIssueType({ id: '11', name: 'Bug', subtask: false });
+  assert.equal(d.app.wizardWarnings.length, 1, 'only the field type warning while the Bug screen loads');
+  await flush();
+  assert.deepEqual(createMeta().at(-1), '/api/jira/createmeta?connectionId=j1&projectKey=SD&issueType=Bug');
+  assert.equal(d.app.wizardWarnings.length, 1);
+
+  // A late answer for the old issue type is dropped.
+  d.held['/api/jira/createmeta'] = [];
+  d.app.selectJiraIssueType({ id: '10', name: 'Task', subtask: false });
+  d.app.selectJiraIssueType({ id: '11', name: 'Bug', subtask: false });
+  await flush();
+  d.answers['/api/jira/createmeta'] = { data: { issueTypeId: '11', fields: [{ fieldId: 'customfield_7', name: 'Area', required: true, hasDefaultValue: false }] } };
+  d.held['/api/jira/createmeta'][1]();
+  await flush();
+  d.answers['/api/jira/createmeta'] = { data: { issueTypeId: '10', fields: [{ fieldId: 'customfield_8', name: 'Late', required: true, hasDefaultValue: false }] } };
+  d.held['/api/jira/createmeta'][0]();
+  await flush();
+  assert.deepEqual(plain(d.app.jiraCreateMeta.map((f: { fieldId: string }) => f.fieldId)), ['customfield_7']);
+
+  // A new Jira connection drops the screen.
+  d.app.wizardForm.jiraConnectionId = 'j2';
+  d.app.onWizardJiraConnectionChange();
+  assert.equal(d.app.jiraCreateMeta, null);
+  assert.equal(d.app.jiraCreateMetaKey, '');
+});
+
+test('choosing another project loads the create screen only for an issue type that project has', async () => {
+  const d = dashboard();
+  d.app.openWizardEdit(savedRule());
+  await flush();
+  d.app.wizardForm.jiraIssueType = 'Story'; // not an issue type of the next project (Task, Bug)
+  const before = d.requests.length;
+  await d.app.selectJiraProject({ id: '2', key: 'OPS', name: 'Operations' });
+  await flush();
+  assert.equal(d.app.wizardForm.jiraIssueType, 'Task');
+  assert.deepEqual(d.requests.slice(before).filter(r => r.url.startsWith('/api/jira/createmeta')).map(r => r.url),
+    ['/api/jira/createmeta?connectionId=j1&projectKey=OPS&issueType=Task']);
+});
+
+test('a create screen that cannot be loaded only skips its warnings', async () => {
+  const d = dashboard();
+  d.answers['/api/jira/createmeta'] = { ok: false, status: 400, data: { error: 'Issue type "Task" is not available in project SD' } };
+  d.app.openWizardEdit(savedRule());
+  await flush();
+  assert.equal(d.app.jiraCreateMeta, null);
+  assert.equal(d.app.jiraCreateMetaKey, '', 'tried again on the next load');
+  assert.deepEqual(plain(d.app.wizardWarnings.filter((w: { stage: string }) => w.stage === 'fields')), []);
+  assert.deepEqual(d.notified, []);
+});
+
+test('the initial dashboard has no warnings and no JQL result; warnings never block or confirm the save', async () => {
+  const d = dashboard();
+  assert.deepEqual(plain(d.app.wizardWarnings), []);
+  assert.equal(d.app.wizardJqlTest, null);
+
+  d.app.openWizardEdit({ ...savedRule(), statusMappings: [] });
+  assert.ok(d.app.wizardWarnings.some((w: { message: string }) => w.message.startsWith('No status row is the default')));
+  d.app.wizardForm.name = 'Renamed';
+  await d.app.saveWizardIntegration();
+  assert.deepEqual(d.asked, []);
+  assert.deepEqual(posts(d.requests).map(r => r.url), ['/api/integrations']);
+  assert.equal(d.app.wizardOpen, false);
+});
+
+// --- The warning rules (src/web/wizardWarnings.ts) -------------------------------------------------
+
+const { collectWizardWarnings } = loadWebModule('src/web/wizardWarnings.ts');
+const warn = (rule: Record<string, unknown>, jiraFields: unknown[] = [], createMeta: unknown[] | null = null): Array<{ stage: string; message: string }> =>
+  plain(collectWizardWarnings({ statusMappings: [{ jiraStatus: 'To Do', freshStatus: '2', isCreationDefault: true }], ...rule }, jiraFields, createMeta));
+
+test('field types: Jira select, cascading, multi select, user picker and paragraph fields are warned about only when Freshworks writes them', () => {
+  const fields = [
+    { id: 'customfield_1', name: 'Team', schema: { type: 'option' } },
+    { id: 'customfield_2', name: 'Area', schema: { type: 'option-with-child' } },
+    { id: 'customfield_3', name: 'Tags', schema: { type: 'array', items: 'option' } },
+    { id: 'customfield_4', name: 'Owner', schema: { type: 'user' } },
+    { id: 'customfield_5', name: 'Watchers', schema: { type: 'array', items: 'user' } },
+    { id: 'customfield_6', name: 'Notes', schema: { type: 'string', custom: 'com.atlassian.jira.plugin.system.customfieldtypes:textarea' } },
+    { id: 'customfield_7', name: 'Code', schema: { type: 'string', custom: 'com.atlassian.jira.plugin.system.customfieldtypes:textfield' } },
+    { id: 'customfield_8', name: 'Count', schema: { type: 'number' } },
+    { id: 'labels', name: 'Labels', schema: { type: 'array', items: 'string' } },
+    { id: 'customfield_9', name: 'No schema' },
+    { id: 'assignee', name: 'Assignee', schema: { type: 'user' } },
+    { id: 'priority', name: 'Priority', schema: { type: 'priority' } },
+  ];
+  const mappings = fields.map((f, i) => ({ jiraField: (i % 2 ? 'fields.' : '') + f.id, freshField: 'cf_' + i, direction: 'BIDIRECTIONAL' }));
+  const kinds = warn({ direction: 'BIDIRECTIONAL', fieldMappings: mappings }, fields).filter(w => w.stage === 'fields')
+    .map(w => w.message.match(/^"([^"]+)" \((\w+)\) is a Jira ([a-z ]+) field/)!.slice(1));
+  assert.deepEqual(kinds, [
+    ['Team', 'customfield_1', 'single select'], ['Area', 'customfield_2', 'cascading select'], ['Tags', 'customfield_3', 'multi select'],
+    ['Owner', 'customfield_4', 'user picker'], ['Watchers', 'customfield_5', 'user picker'], ['Notes', 'customfield_6', 'paragraph'],
+  ]);
+  const [first] = warn({ fieldMappings: [{ jiraField: 'customfield_1', freshField: 'cf_team', direction: 'FRESH_TO_JIRA' }] }, fields);
+  assert.equal(first.message, '"Team" (customfield_1) is a Jira single select field. Freshworks → Jira writes the value of cf_team unchanged, '
+    + 'which Jira rejects for this type, so every Freshworks → Jira create or update with it fails. Map it Jira → Freshworks only.');
+
+  // Not written from Freshworks: a Jira -> Freshworks mapping, a Jira -> Freshworks rule, or a mapping with both switches off.
+  const select = { jiraField: 'customfield_1', freshField: 'cf_team' };
+  assert.deepEqual(warn({ fieldMappings: [{ ...select, direction: 'JIRA_TO_FRESH' }] }, fields), []);
+  assert.deepEqual(warn({ direction: 'JIRA_TO_FRESH', fieldMappings: [{ ...select, direction: 'BIDIRECTIONAL' }] }, fields), []);
+  assert.deepEqual(warn({ fieldMappings: [{ ...select, direction: 'BIDIRECTIONAL', syncOnCreate: false, syncOnUpdate: false }] }, fields), []);
+  assert.equal(warn({ fieldMappings: [{ ...select, direction: 'BIDIRECTIONAL', syncOnCreate: false }] }, fields).length, 1);
+  // The schema of the create screen serves when the catalogue has none.
+  assert.equal(warn({ fieldMappings: [{ ...select, direction: 'BIDIRECTIONAL' }] }, [], [{ fieldId: 'customfield_1', name: 'Team', required: false, hasDefaultValue: false, schema: { type: 'option' } }]).length, 1);
+});
+
+test('required create fields: warned only when a Freshworks -> Jira create leaves them empty', () => {
+  const screen = [
+    { fieldId: 'project', name: 'Project', required: true, hasDefaultValue: false },
+    { fieldId: 'issuetype', name: 'Issue Type', required: true, hasDefaultValue: false },
+    { fieldId: 'summary', name: 'Summary', required: true, hasDefaultValue: false },
+    { fieldId: 'description', name: 'Description', required: true, hasDefaultValue: false },
+    { fieldId: 'priority', name: 'Priority', required: true, hasDefaultValue: false },
+    { fieldId: 'reporter', name: 'Reporter', required: true, hasDefaultValue: false },
+    { fieldId: 'status', name: 'Status', required: true, hasDefaultValue: false },
+    { fieldId: 'customfield_10', name: 'Ticket id', required: true, hasDefaultValue: false },
+    { fieldId: 'customfield_11', name: 'Team', required: true, hasDefaultValue: false },
+    { fieldId: 'customfield_12', name: 'Severity', required: true, hasDefaultValue: true },
+    { fieldId: 'customfield_13', name: 'Optional', required: false, hasDefaultValue: false },
+    { fieldId: 'customfield_14', name: 'Link field', required: true, hasDefaultValue: false },
+    { fieldId: 'assignee', name: 'Assignee', required: true, hasDefaultValue: false },
+  ];
+  const named = (rule: Record<string, unknown>, createMeta: unknown[] | null = screen) =>
+    warn({ jiraIssueType: 'Task', jiraCustomFieldForTicketId: 'customfield_10', issueLinking: { jiraCustomFieldForFreshLink: 'customfield_14' }, ...rule }, [], createMeta)
+      .filter(w => w.stage === 'fields').map(w => w.message.match(/\(([\w]+)\)/)![1]);
+  // The link field of issueLinking is not written on create; matching by e-mail does not assign Freshworks -> Jira.
+  assert.deepEqual(named({ userSync: { autoMapByEmail: true, userMappings: [] } }), ['customfield_11', 'customfield_14', 'assignee']);
+  assert.match(warn({ jiraIssueType: 'Task' }, [], [screen[8]])[0].message,
+    /^Jira requires "Team" \(customfield_11\) to create a Task, but an issue created from Freshworks leaves it empty, so that create fails\. Map a Freshworks field to it \(Freshworks → Jira\); a default value on create can be set in the field settings\.$/);
+  // Filled by a mapping that writes on create, and the assignee by the user mappings or the fallback account.
+  assert.deepEqual(named({ fieldMappings: [{ jiraField: 'fields.customfield_11', freshField: 'cf_team', direction: 'FRESH_TO_JIRA' }],
+    userSync: { userMappings: [{ jiraAccountId: 'a', freshUserId: 1 }] } }), ['customfield_14']);
+  assert.deepEqual(named({ fieldMappings: [{ jiraField: 'customfield_11', freshField: 'cf_team', direction: 'BIDIRECTIONAL' }],
+    userSync: { fallbackJiraAccountId: 'acc-1', userMappings: [] } }), ['customfield_14']);
+  // Not filled: a Jira -> Freshworks mapping, or one that is off on create.
+  assert.deepEqual(named({ fieldMappings: [{ jiraField: 'customfield_11', freshField: 'a', direction: 'JIRA_TO_FRESH' },
+    { jiraField: 'customfield_14', freshField: 'b', direction: 'FRESH_TO_JIRA', syncOnCreate: false }, { jiraField: 'assignee', freshField: 'responder_id', direction: 'FRESH_TO_JIRA' }] }),
+  ['customfield_11', 'customfield_14']);
+  // A mapping that owns the assignee keeps the user mappings from assigning: one off on create, or the default pair Jira -> Freshworks.
+  const users = { userSync: { userMappings: [{ jiraAccountId: 'a', freshUserId: 1 }] } };
+  assert.deepEqual(named({ ...users, fieldMappings: [{ jiraField: 'assignee', freshField: 'responder_id', direction: 'JIRA_TO_FRESH' }] }),
+    ['customfield_11', 'customfield_14', 'assignee']);
+  assert.deepEqual(named({ ...users, fieldMappings: [{ jiraField: 'assignee', freshField: 'cf_owner', direction: 'FRESH_TO_JIRA', syncOnCreate: false }] }),
+    ['customfield_11', 'customfield_14', 'assignee']);
+  assert.deepEqual(named({ ...users, fieldMappings: [{ jiraField: 'assignee', freshField: 'cf_owner', direction: 'JIRA_TO_FRESH' }] }),
+    ['customfield_11', 'customfield_14'], 'a Jira -> Freshworks mapping into another field owns nothing');
+  // A required parent (a sub-task issue type) is never sent by the create.
+  assert.deepEqual(warn({ direction: 'BIDIRECTIONAL', jiraIssueType: 'Sub-task' }, [], [{ fieldId: 'parent', name: 'Parent', required: true, hasDefaultValue: false }])
+    .map(w => [w.stage, w.message]), [['fields', 'Jira requires a parent to create a Sub-task, a sub-task type, but an issue created from Freshworks never has one, '
+    + 'so every Freshworks → Jira create fails. Choose an issue type that is not a sub-task.']]);
+  // Nothing without the create screen or when the rule never creates in Jira.
+  assert.deepEqual(named({}, null), []);
+  assert.deepEqual(named({ direction: 'JIRA_TO_FRESH' }), []);
+});
+
+test('status and priority rows: only rows shadowed in every direction they take part in are warned about', () => {
+  const statuses = (rows: unknown[], direction = 'BIDIRECTIONAL') => warn({ direction, statusMappings: rows }).filter(w => w.stage === 'statuses').map(w => w.message);
+  // Several Jira statuses for one Freshworks code (what auto-map emits) is intended.
+  assert.deepEqual(statuses([
+    { jiraStatus: 'To Do', freshStatus: '2', isCreationDefault: true }, { jiraStatus: 'Backlog', freshStatus: '2' }, { jiraStatus: 'Open', freshStatus: 2 },
+    { jiraStatus: 'In Progress', freshStatus: '3' }, { jiraStatus: 'Done', freshStatus: '4' }, { jiraStatus: 'Closed', freshStatus: '5' },
+  ]), []);
+  // The same Jira status for another code: still used Freshworks -> Jira for its code.
+  assert.deepEqual(statuses([{ jiraStatus: 'Done', freshStatus: '4', isCreationDefault: true }, { jiraStatus: 'done', freshStatus: '5' }]), []);
+  // The same pair twice is never used.
+  assert.deepEqual(statuses([{ jiraStatus: 'Done', freshStatus: '4', isCreationDefault: true }, { jiraStatus: ' done ', freshStatus: 4 }]), [
+    'Status row 2 (done ⟷ 4) is never used: an earlier row already maps Jira status "done" to Freshworks and an earlier row already maps Freshworks status 4 to Jira. The first matching row wins.',
+  ]);
+  // A one-way row is judged only in its own direction, and only in the directions the rule syncs.
+  assert.equal(statuses([{ jiraStatus: 'To Do', freshStatus: '2', isCreationDefault: true }, { jiraStatus: 'Open', freshStatus: '2', direction: 'FRESH_TO_JIRA' }]).length, 1);
+  assert.equal(statuses([{ jiraStatus: 'To Do', freshStatus: '2', isCreationDefault: true }, { jiraStatus: 'To Do', freshStatus: '3', direction: 'JIRA_TO_FRESH' }]).length, 1);
+  assert.equal(statuses([{ jiraStatus: 'To Do', freshStatus: '2', isCreationDefault: true }, { jiraStatus: 'To Do', freshStatus: '3' }], 'JIRA_TO_FRESH').length, 1);
+  assert.equal(statuses([{ jiraStatus: 'To Do', freshStatus: '2', isCreationDefault: true }, { jiraStatus: 'Open', freshStatus: '2' }], 'FRESH_TO_JIRA').length, 1);
+  assert.deepEqual(statuses([{ jiraStatus: 'To Do', freshStatus: '2', isCreationDefault: true }, { jiraStatus: 'To Do', freshStatus: '2', direction: 'JIRA_TO_FRESH' }], 'FRESH_TO_JIRA'), []);
+  // An earlier row of the other direction shadows nothing.
+  assert.deepEqual(statuses([{ jiraStatus: 'To Do', freshStatus: '2', direction: 'FRESH_TO_JIRA' }, { jiraStatus: 'To Do', freshStatus: '2', isCreationDefault: true }]), []);
+  // The creation default is used for every ticket created from Jira, even after a row of the same name.
+  assert.deepEqual(statuses([{ jiraStatus: 'Open', freshStatus: '2' }, { jiraStatus: 'Open', freshStatus: '3', isCreationDefault: true, direction: 'JIRA_TO_FRESH' }]), []);
+  // Incomplete rows are left to the save.
+  assert.deepEqual(statuses([{ jiraStatus: 'To Do', freshStatus: '2', isCreationDefault: true }, { jiraStatus: '', freshStatus: '2' }, { jiraStatus: '', freshStatus: '2' }]), []);
+  // ...and never shadow a complete row below them (the save rejects them, so they never match at runtime).
+  assert.deepEqual(statuses([{ jiraStatus: '', freshStatus: '2' }, { jiraStatus: 'Open', freshStatus: '2' }], 'FRESH_TO_JIRA'), []);
+  assert.deepEqual(statuses([{ jiraStatus: 'To Do', freshStatus: '2', isCreationDefault: true }, { jiraStatus: 'Open', freshStatus: '' }, { jiraStatus: 'Open', freshStatus: '3' }], 'JIRA_TO_FRESH'), []);
+
+  const priorities = (rows: unknown[], direction = 'BIDIRECTIONAL') => warn({ direction, priorityMappings: rows }).filter(w => w.stage === 'priorities').map(w => w.message);
+  assert.deepEqual(priorities([{ jiraPriority: 'Highest', freshPriority: 4 }, { jiraPriority: 'Blocker', freshPriority: 4 }, { jiraPriority: 'High', freshPriority: 3 }]), []);
+  assert.deepEqual(priorities([{ jiraPriority: 'High', freshPriority: 3 }, { jiraPriority: 'HIGH', freshPriority: '3' }]), [
+    'Priority row 2 (HIGH ⟷ 3) is never used: an earlier row already maps Jira priority "HIGH" to Freshworks and an earlier row already maps Freshworks priority 3 to Jira. The first matching row wins.',
+  ]);
+  assert.deepEqual(priorities([{ jiraPriority: 'High', freshPriority: 3 }, { jiraPriority: 'Major', freshPriority: 3 }], 'FRESH_TO_JIRA').length, 1);
+});
+
+test('the status of new Freshworks tickets: a note without a default row, and only the first of several is used', () => {
+  const notes = (rule: Record<string, unknown>) => warn(rule).filter(w => w.stage === 'statuses').map(w => w.message);
+  const none = 'No status row is the default for new Freshworks tickets: a ticket created from Jira gets the status of the first Jira → Freshworks row '
+    + 'for the issue\'s Jira status, otherwise one by keyword (progress, doing or review: 3; done, resolved or closed: 4; anything else: 2).';
+  assert.deepEqual(notes({ statusMappings: [{ jiraStatus: 'To Do', freshStatus: '2' }] }), [none]);
+  assert.deepEqual(notes({ statusMappings: [] }), [none]);
+  assert.deepEqual(notes({ statusMappings: undefined }), [], 'without status rows the save stores the default matrix');
+  // A default row that maps only Freshworks -> Jira is not used on create (the row's own hint stays).
+  assert.deepEqual(notes({ statusMappings: [{ jiraStatus: 'To Do', freshStatus: '2', isCreationDefault: true, direction: 'FRESH_TO_JIRA' }] }), [none]);
+  assert.deepEqual(notes({ direction: 'FRESH_TO_JIRA', statusMappings: [{ jiraStatus: 'To Do', freshStatus: '2' }] }), []);
+  assert.deepEqual(notes({ direction: 'JIRA_TO_FRESH', statusMappings: [{ jiraStatus: 'To Do', freshStatus: '2', isCreationDefault: true }] }), []);
+  // A field mapping that owns the Freshworks status sets it on create; the status rows are not used for it.
+  assert.deepEqual(notes({ statusMappings: [{ jiraStatus: 'To Do', freshStatus: '2' }],
+    fieldMappings: [{ jiraField: 'status', freshField: 'status', direction: 'FRESH_TO_JIRA' }] }), []);
+  assert.deepEqual(notes({ statusMappings: [{ jiraStatus: 'To Do', freshStatus: '2' }],
+    fieldMappings: [{ jiraField: 'customfield_1', freshField: 'status', direction: 'JIRA_TO_FRESH' }] }), []);
+  assert.deepEqual(notes({ statusMappings: [{ jiraStatus: 'To Do', freshStatus: '2' }],
+    fieldMappings: [{ jiraField: 'customfield_1', freshField: 'status', direction: 'FRESH_TO_JIRA' }] }), [none]);
+  assert.deepEqual(notes({ statusMappings: [{ jiraStatus: 'To Do', freshStatus: '2', isCreationDefault: true }, { jiraStatus: 'Open', freshStatus: '3', isCreationDefault: true }] }), [
+    '2 status rows are marked as the default for new Freshworks tickets; only the first (row 1, To Do ⟷ 2) is used.',
+  ]);
+});
+
+// --- Markup --------------------------------------------------------------------
+
+/** The open tags of public/index.html with their attributes and the id of the innermost enclosing <dialog>. */
+function tags() {
+  const found: Array<{ name: string; attrs: Record<string, string>; inDialog: string | null }> = [];
+  const dialogs: string[] = [];
+  const parser = new Parser({
+    onopentag(name, attrs) {
+      found.push({ name, attrs, inDialog: dialogs.at(-1) ?? null });
+      if (name === 'dialog') dialogs.push(attrs.id);
+    },
+    onclosetag(name) {
+      if (name === 'dialog') dialogs.pop();
+    },
+  });
+  parser.write(html);
+  parser.end();
+  return found;
+}
+
+test('markup: Preview draft in the editor footer, the JQL input above the trigger filters, warnings per stage, the preview dialog on its own', () => {
+  const all = tags();
+  const preview = all.filter(t => t.attrs['@click'] === 'openDraftPreview()');
+  assert.equal(preview.length, 1);
+  assert.equal(preview[0].inDialog, 'wizard-dialog');
+  assert.equal(preview[0].attrs[':disabled'], 'isSavingWizard');
+
+  const jql = all.filter(t => t.attrs['x-model'] === 'wizardForm.filterJiraJql');
+  assert.equal(jql.length, 1);
+  assert.equal(jql[0].inDialog, 'wizard-dialog');
+  const filtersStage = html.indexOf('x-show="wizardTab === \'filters\'"');
+  const jqlAt = html.indexOf('x-model="wizardForm.filterJiraJql"');
+  assert.ok(filtersStage < jqlAt && jqlAt < html.indexOf('x-for="sd in filterSides"'), 'in the Filters stage, above the trigger filter columns');
+  const button = all.find(t => t.attrs['@click'] === 'testWizardJql()')!;
+  assert.equal(button.attrs[':disabled'], "jqlTestLoading || !wizardForm.jiraConnectionId || !String(wizardForm.filterJiraJql || '').trim()");
+
+  for (const stage of ['statuses', 'priorities', 'fields']) {
+    const list = all.find(t => t.attrs['x-show'] === `wizardWarnings.some(w => w.stage === '${stage}')`)!;
+    assert.equal(list.attrs.role, 'status', stage);
+    const stageAt = html.indexOf(`x-show="wizardTab === '${stage}'"`);
+    assert.ok(html.indexOf(`wizardWarnings.some(w => w.stage === '${stage}')`) - stageAt < 200, `${stage}: at the top of the stage`);
+  }
+  assert.ok(all.some(t => t.attrs['x-text'] === "wizardWarnings.length === 1 ? '1 warning' : wizardWarnings.length + ' warnings'" && t.inDialog === 'wizard-dialog'));
+
+  // The preview is a top-level dialog after the editor's, so it opens above it and Esc closes only it.
+  const previewDialog = all.find(t => t.name === 'dialog' && t.attrs.id === 'preview-dialog')!;
+  assert.equal(previewDialog.inDialog, null);
+  assert.ok(all.indexOf(previewDialog) > all.findIndex(t => t.attrs.id === 'wizard-dialog'));
+  assert.equal(previewDialog.attrs['@close'], 'previewModalOpen = false');
+  assert.equal(all.find(t => t.attrs.id === 'preview-modal-title')!.attrs['x-text'], "previewDraft ? 'Rule preview: unsaved draft' : 'Rule preview'");
+  assert.equal(all.find(t => t.attrs.id === 'preview-source')!.name, 'select');
+});

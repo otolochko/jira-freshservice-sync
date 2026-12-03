@@ -2,6 +2,7 @@ import type { ApiClient } from '../../apiClient.js';
 import type { App } from '../../app.js';
 import { defaultFreshStatuses, defaultJiraIssueTypes, defaultJiraPriorities, defaultJiraProjects, defaultJiraStatuses } from './catalogues.js';
 import type { FieldOption, FreshStatus, IdName, JiraIssueType, JiraPriority, JiraProject, JiraStatus } from './types.js';
+import type { JiraFieldSchema } from '../../wizardWarnings.js';
 
 /** The parts of a Jira status the loaders read. */
 interface RawJiraStatus {
@@ -83,10 +84,12 @@ export function wizardMetadataPart(api: ApiClient) {
           if (standard) this.wizardForm.jiraIssueType = standard.name;
         }
       }
+      void this.loadJiraCreateMeta();
     },
 
     selectJiraIssueType(type: JiraIssueType): void {
       this.wizardForm.jiraIssueType = type.name;
+      void this.loadJiraCreateMeta();
     },
 
     async fetchJiraProjects(): Promise<void> {
@@ -227,10 +230,11 @@ export function wizardMetadataPart(api: ApiClient) {
         if (res.ok && connectionId === this.wizardForm.jiraConnectionId) {
           const data = await res.json();
           if (Array.isArray(data.fields)) {
-            this.jiraFields = data.fields.map((f: { id: string; name?: string; custom?: boolean }) => ({
+            this.jiraFields = data.fields.map((f: { id: string; name?: string; custom?: boolean; schema?: JiraFieldSchema }) => ({
               id: f.id,
               name: f.name || f.id,
-              custom: Boolean(f.custom)
+              custom: Boolean(f.custom),
+              schema: f.schema
             }));
           }
           const rawTypes = data.issueTypes || data.project?.issueTypes || data.statuses;
@@ -264,6 +268,7 @@ export function wizardMetadataPart(api: ApiClient) {
               name: p.name
             }));
           }
+          void this.loadJiraCreateMeta();
         }
       } catch (e) {
         console.warn('Could not load Jira project details', e);

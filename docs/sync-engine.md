@@ -687,6 +687,9 @@ flowchart LR
 - **Not previewed**: comments, attachments, inline images and subtasks (listed in `notPreviewed`).
 - **Creation recovery is not modelled**: neither the "awaiting ... creation recovery" throw nor the one-time filter bypass of the run that completes a recovered creation, so for a pending pair the preview can report a filter `SKIP` for a run that writes. See [Project Pitfalls §5](project-pitfalls.md#5-creation-snapshots-and-recovery).
 - **UPDATE is a full sync**: the proposed values are what a forced sync would send. A normal poll writes only the fields whose source changed since the last sync.
+- **Connections that cannot be read**: the preview answers `409` with the fixed `… cannot be read: …` text ([Project Pitfalls §25](project-pitfalls.md#25-one-unreadable-row-never-stops-the-other-rules)).
+
+**Draft preview.** `POST /api/integrations/preview-draft` runs the same `previewRule` on a rule that is not saved: the rule editor's **Preview draft** sends the body its Save would send. The route normalises it with `buildIntegrationRule`, the same function `POST /api/integrations` uses, and builds the clients with `SyncEngine.clientsForConnections` (the cached, paced clients `getClients` returns for a saved rule), but writes nothing: no save, no mapping baselines, no connection-move checks. A draft with the `id` of a saved rule is that rule, so its links (UPDATE), ignored records and creation intents apply and the result carries its `integrationId`; a draft without one gets a random id, so every existing link belongs to another rule (SKIP) and `integrationId` is null. An edited draft sees the rule's records as they are stored now, not as its save would leave them after a connection change. Not modelled: another rule that matches the same new Freshworks ticket ([Project Pitfalls §10](project-pitfalls.md#10-rule-preview-must-not-re-implement-mapping)).
 
 ---
 

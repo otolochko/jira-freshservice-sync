@@ -50,7 +50,8 @@ import type { QueueWorker } from '../services/queue/queueWorker.js';
 import type { PollingService } from '../services/polling/pollingService.js';
 import type { IntegrationClients } from '../services/sync/handlerContext.js';
 import { isWithinSchedule } from '../services/sync/scheduleHelper.js';
-import { IntegrationRule, Connection, JiraConfig, FreshConfig, NotificationConfig, AlertNotification, type LinkDetails } from '../types/index.js';
+import { IntegrationRule, Connection, JiraConfig, FreshConfig, NotificationConfig, AlertNotification, type LinkDetails, type JiraCreateMetaResult,
+  type JqlTestResult, type RulePreviewResult } from '../types/index.js';
 
 /** Failed-authentication limiter: at most this many failures per client IP per window. */
 const AUTH_FAILURE_LIMIT = 20;
@@ -234,6 +235,10 @@ const connectionUpdateSchemas = {
   fresh: z.object({ name: connectionName.optional(), confirmSiteChange: z.boolean().optional(), config: z.object({ ...freshConfigFields, apiKey: z.string().trim().optional() }) })
 };
 
+/** The one record a rule preview runs on (saved rule or draft). */
+const previewTargetSchema = z.object({ jiraKey: text.regex(/^[A-Z][A-Z0-9_]*-\d+$/i).optional(), freshTicketId: positiveId.optional() });
+const onePreviewTarget = (value: z.infer<typeof previewTargetSchema>) => (value.jiraKey !== undefined) !== (value.freshTicketId !== undefined);
+
 const bodySchemas: Record<string, z.ZodTypeAny> = {
   '/connections': z.discriminatedUnion('type', [
     z.object({ type: z.literal('jira'), name: connectionName, config: z.object({ ...jiraConfigFields, apiToken: text }) }),
@@ -252,8 +257,10 @@ const bodySchemas: Record<string, z.ZodTypeAny> = {
   '/sync/manual': z.object({ jiraKey: text.optional(), freshTicketId: positiveId.optional(), integrationId: text.optional(),
     resumeCreationRecovery: z.literal(true).optional() })
     .refine(value => Boolean(value.jiraKey) !== Boolean(value.freshTicketId), 'Provide exactly one entity identifier'),
-  '/integrations/:id/preview': z.object({ jiraKey: text.regex(/^[A-Z][A-Z0-9_]*-\d+$/i).optional(), freshTicketId: positiveId.optional() })
-    .refine(value => (value.jiraKey !== undefined) !== (value.freshTicketId !== undefined), 'Provide exactly one of jiraKey or freshTicketId'),
+  '/integrations/:id/preview': previewTargetSchema.refine(onePreviewTarget, 'Provide exactly one of jiraKey or freshTicketId'),
+  '/integrations/preview-draft': previewTargetSchema.extend({ rule: integrationSchema })
+    .refine(onePreviewTarget, 'Provide exactly one of jiraKey or freshTicketId'),
+  '/jira/jql/test': z.object({ connectionId: text, jql: text, projectKey: optionalText, issueType: optionalText }),
   '/integrations/:id/creation-intents/resolve': z.discriminatedUnion('direction', [
     z.object({ direction: z.literal('JIRA_TO_FRESH'), sourceId: text.regex(/^[A-Z][A-Z0-9_]*-\d+$/i), freshTicketId: positiveId }).strict(),
     z.object({ direction: z.literal('FRESH_TO_JIRA'), sourceId: text.regex(/^[1-9]\d*$/), jiraKey: text.regex(/^[A-Z][A-Z0-9_]*-\d+$/i) }).strict()
@@ -334,6 +341,33 @@ function buildIntegrationRule(body: Partial<IntegrationRule> & Pick<IntegrationR
     updatedAt: new Date().toISOString()
   };
   return rule;
+}
+
+/** The 400 message when a rule names a connection of the wrong type. Types come from the rows, so nothing is decrypted. */
+function connectionTypeError(db: AppDatabase, rule: Pick<IntegrationRule, 'jiraConnectionId' | 'freshConnectionId'>): string | null {
+  const connectionTypes = new Map(db.getConnectionSummaries().map(connection => [connection.id, connection.type]));
+  if (rule.jiraConnectionId && connectionTypes.get(rule.jiraConnectionId) !== 'jira') return 'jiraConnectionId does not refer to a Jira connection';
+  if (rule.freshConnectionId && connectionTypes.get(rule.freshConnectionId) !== 'fresh') return 'freshConnectionId does not refer to a Freshworks connection';
+  return null;
+}
+
+/** The issue type of a `getProjectFieldsAndStatuses` payload with this name (case-insensitive), if the project has it. */
+function projectIssueType(meta: any, name: string): any {
+  const issueTypes: any[] = meta.issueTypes || meta.project?.issueTypes || [];
+  return issueTypes.find(item => String(item?.name ?? '').toLowerCase() === name.toLowerCase());
+}
+
+/**
+ * The JQL a wizard JQL test sends: the project and issue type scoped as polling scopes them, then the operator's JQL in
+ * parentheses. A trailing `ORDER BY ...` (nothing quoted or parenthesised after it) is removed first, because it cannot
+ * stand inside the parentheses; one this simple pattern misses makes Jira answer 400, which the test shows as invalid.
+ * Null when nothing is left after the ORDER BY is removed.
+ */
+function scopedTestJql(jql: string, projectKey?: string, issueType?: string): string | null {
+  const filter = jql.replace(/(?:^|\s)order\s+by\s[^"'()]*$/i, '').trim();
+  if (!filter) return null;
+  return [projectKey && `project = ${JSON.stringify(projectKey)}`, issueType && `issuetype = ${JSON.stringify(issueType)}`, `(${filter})`]
+    .filter(Boolean).join(' AND ');
 }
 
 /** Distinct statuses (by name) of a Jira `/project/:key/statuses` payload, with their category name. */
@@ -976,16 +1010,31 @@ export async function apiRoutes(
   });
 
   // --- Dynamic Live Metadata for Wizard ---
-  /** The Jira or Freshworks credentials named by `?connectionId=`; replies 400 itself when it is missing or of the wrong type. */
-  const metadataConnection = (req: FastifyRequest, reply: FastifyReply, type: Connection['type']): Connection | null => {
-    const query = z.object({ connectionId: text }).safeParse(req.query);
-    if (!query.success) { reply.code(400).send({ error: 'connectionId query parameter is required' }); return null; }
-    const connection = db.getConnection(query.data.connectionId);
+  /**
+   * The connection with this id when it is of `type`. Replies itself otherwise: 400 when it is missing or of the wrong
+   * type, 409 with the fixed reason when it cannot be read (never the decrypt or parse text, Project Pitfalls §25).
+   */
+  const connectionOfType = (connectionId: string, reply: FastifyReply, type: Connection['type']): Connection | null => {
+    let connection: Connection | null;
+    try {
+      connection = db.getConnection(connectionId);
+    } catch (error) {
+      if (!(error instanceof ConnectionUnreadableError)) throw error;
+      if (error.connectionType === type) { reply.code(409).send({ error: error.message }); return null; }
+      connection = null;
+    }
     if (connection?.type !== type) {
       reply.code(400).send({ error: `connectionId does not refer to a ${type === 'jira' ? 'Jira' : 'Freshworks'} connection` });
       return null;
     }
     return connection;
+  };
+
+  /** The Jira or Freshworks credentials named by `?connectionId=`; replies itself when they cannot be used (see connectionOfType). */
+  const metadataConnection = (req: FastifyRequest, reply: FastifyReply, type: Connection['type']): Connection | null => {
+    const query = z.object({ connectionId: text }).safeParse(req.query);
+    if (!query.success) { reply.code(400).send({ error: 'connectionId query parameter is required' }); return null; }
+    return connectionOfType(query.data.connectionId, reply, type);
   };
 
   fastify.get('/jira/projects', async (req, reply) => {
@@ -1060,6 +1109,51 @@ export async function apiRoutes(
     }
   });
 
+  // Fields of the issue type's create screen, so the wizard can warn about required fields a Freshworks -> Jira create leaves empty.
+  fastify.get('/jira/createmeta', async (req, reply) => {
+    const connection = metadataConnection(req, reply, 'jira');
+    if (connection?.type !== 'jira') return;
+    const query = z.object({ projectKey: text, issueType: text }).safeParse(req.query);
+    if (!query.success) return reply.code(400).send({ error: 'projectKey and issueType query parameters are required' });
+    const { projectKey, issueType: issueTypeName } = query.data;
+    const client = new JiraClient(connection.config);
+    try {
+      const issueType = projectIssueType(await client.getProjectFieldsAndStatuses(projectKey), issueTypeName);
+      if (!issueType) return reply.code(400).send({ error: `Issue type "${issueTypeName}" is not available in project ${projectKey}` });
+      const fields = await client.getCreateMetaFields(projectKey, String(issueType.id));
+      const result: JiraCreateMetaResult = { issueTypeId: String(issueType.id), fields: fields.map(({ allowedValues: _allowedValues, ...field }) => field) };
+      return result;
+    } catch (err: any) {
+      return reply.code(500).send({ error: classifySyncError(err).sanitizedMessage });
+    }
+  });
+
+  // Read-only check of the rule's Jira JQL filter, scoped like polling. Invalid JQL is an answer (valid: false), not an
+  // error; any other failure (authentication, outage) stays a 500 so a bad token never reads as invalid JQL.
+  fastify.post('/jira/jql/test', async (req, reply) => {
+    const body = req.body as { connectionId: string; jql: string; projectKey?: string; issueType?: string };
+    const connection = connectionOfType(body.connectionId, reply, 'jira');
+    if (connection?.type !== 'jira') return;
+    const jql = scopedTestJql(body.jql, body.projectKey, body.issueType);
+    // Only an ORDER BY: the filter selects nothing by itself, so nothing is sent (the scope alone would match every issue).
+    if (jql === null) {
+      const result: JqlTestResult = { valid: false, jql: '', count: null, sampleKeys: [],
+        error: 'The JQL has only an ORDER BY clause, so it selects no issues by itself; add a condition or clear the filter' };
+      return result;
+    }
+    const client = new JiraClient(connection.config);
+    try {
+      const [count, sample] = await Promise.all([client.countIssues(jql), client.searchIssues(jql, 0, 5, ['summary'], undefined, false)]);
+      const result: JqlTestResult = { valid: true, jql, count, sampleKeys: sample.issues.slice(0, 5).map(issue => issue.key), error: null };
+      return result;
+    } catch (err: any) {
+      const error = classifySyncError(err).sanitizedMessage;
+      if (err?.response?.status !== 400) return reply.code(500).send({ error });
+      const result: JqlTestResult = { valid: false, jql, count: null, sampleKeys: [], error };
+      return result;
+    }
+  });
+
   fastify.get('/fresh/metadata', async (req, reply) => {
     const connection = metadataConnection(req, reply, 'fresh');
     if (connection?.type !== 'fresh') return;
@@ -1099,8 +1193,7 @@ export async function apiRoutes(
     const freshClient = new FreshClient(fresh.config);
     try {
       const meta = await jiraClient.getProjectFieldsAndStatuses(body.jiraProjectKey);
-      const issueTypes: any[] = meta.issueTypes || meta.project?.issueTypes || [];
-      const issueType = issueTypes.find(item => String(item?.name ?? '').toLowerCase() === body.jiraIssueType.toLowerCase());
+      const issueType = projectIssueType(meta, body.jiraIssueType);
       if (!issueType) return reply.code(400).send({ error: `Issue type "${body.jiraIssueType}" is not available in project ${body.jiraProjectKey}` });
       const [createMeta, freshFields] = await Promise.all([
         jiraClient.getCreateMetaFields(body.jiraProjectKey, String(issueType.id)),
@@ -1168,13 +1261,8 @@ export async function apiRoutes(
     const rule = buildIntegrationRule(body as Parameters<typeof buildIntegrationRule>[0], existing);
 
     // Types come from the rows: a connection whose configuration cannot be read is still a connection of its type.
-    const connectionTypes = new Map(db.getConnectionSummaries().map(connection => [connection.id, connection.type]));
-    if (rule.jiraConnectionId && connectionTypes.get(rule.jiraConnectionId) !== 'jira') {
-      return reply.code(400).send({ error: 'jiraConnectionId does not refer to a Jira connection' });
-    }
-    if (rule.freshConnectionId && connectionTypes.get(rule.freshConnectionId) !== 'fresh') {
-      return reply.code(400).send({ error: 'freshConnectionId does not refer to a Freshworks connection' });
-    }
+    const typeError = connectionTypeError(db, rule);
+    if (typeError) return reply.code(400).send({ error: typeError });
     if (rule.enabled && (!rule.jiraConnectionId || !rule.freshConnectionId)) {
       return reply.code(400).send({ error: 'An enabled integration requires both a Jira connection and a Freshworks connection' });
     }
@@ -1270,27 +1358,61 @@ export async function apiRoutes(
     return reply.code(202).send({ success: true, coalesced, running, directions });
   });
 
-  // Read-only dry run of a rule on one record: nothing is written locally or remotely.
-  fastify.post('/integrations/:id/preview', async (req: FastifyRequest<{ Params: { id: string } }>, reply: FastifyReply) => {
-    const body = req.body as { jiraKey?: string; freshTicketId?: number };
-    const integration = db.getIntegration(req.params.id);
-    if (!integration) return reply.code(404).send({ error: 'Integration not found' });
-    const clients = syncEngine.getClients(integration.id);
-    if (!clients) return reply.code(400).send({ error: 'Integration has no Jira and Freshworks connections assigned' });
-    if ((body.jiraKey && integration.direction === 'FRESH_TO_JIRA') || (body.freshTicketId && integration.direction === 'JIRA_TO_FRESH')) {
+  /**
+   * Read-only dry run of a rule (saved or draft) on one record: nothing is written locally or remotely. Replies 409 with
+   * the fixed reason when a connection cannot be read (Project Pitfalls §25), 400 when there are no clients
+   * (`noClients`), the record's direction is not synced or a Jira key is outside the rule's project, 404 when the
+   * provider has no such record. `integrationId` replaces the result's (null for a draft of a rule not saved yet).
+   */
+  const sendRulePreview = async (reply: FastifyReply, rule: IntegrationRule, body: { jiraKey?: string; freshTicketId?: number },
+    resolveClients: () => IntegrationClients | null, noClients: string, integrationId: string | null) => {
+    let clients: IntegrationClients | null;
+    try {
+      clients = resolveClients();
+    } catch (error) {
+      if (error instanceof ConnectionUnreadableError) return reply.code(409).send({ error: error.message });
+      throw error;
+    }
+    if (!clients) return reply.code(400).send({ error: noClients });
+    if ((body.jiraKey && rule.direction === 'FRESH_TO_JIRA') || (body.freshTicketId && rule.direction === 'JIRA_TO_FRESH')) {
       return reply.code(400).send({ error: 'Integration does not permit the requested sync direction' });
     }
-    if (body.jiraKey && body.jiraKey.replace(/-\d+$/, '').toUpperCase() !== integration.jiraProjectKey.toUpperCase()) {
-      return reply.code(400).send({ error: `Jira issue ${body.jiraKey} does not belong to project ${integration.jiraProjectKey} of the selected integration` });
+    if (body.jiraKey && body.jiraKey.replace(/-\d+$/, '').toUpperCase() !== rule.jiraProjectKey.toUpperCase()) {
+      return reply.code(400).send({ error: `Jira issue ${body.jiraKey} does not belong to project ${rule.jiraProjectKey} of the selected integration` });
     }
     try {
-      return await previewRule(db, clients, integration, body);
+      const result: RulePreviewResult = { ...await previewRule(db, clients, rule, body), integrationId };
+      return result;
     } catch (err: any) {
       if (err?.response?.status === 404) {
         return reply.code(404).send({ error: body.jiraKey ? `Jira issue ${body.jiraKey} not found` : `Freshworks ticket ${body.freshTicketId} not found` });
       }
       return reply.code(500).send({ error: classifySyncError(err).sanitizedMessage });
     }
+  };
+
+  fastify.post('/integrations/:id/preview', async (req: FastifyRequest<{ Params: { id: string } }>, reply: FastifyReply) => {
+    const integration = db.getIntegration(req.params.id);
+    if (!integration) return reply.code(404).send({ error: 'Integration not found' });
+    return sendRulePreview(reply, integration, req.body as { jiraKey?: string; freshTicketId?: number }, () => syncEngine.getClients(integration.id),
+      'Integration has no Jira and Freshworks connections assigned', integration.id);
+  });
+
+  // The same dry run on the wizard's unsaved rule, normalised exactly as POST /integrations would save it, but never
+  // saved: no mapping baselines, no save, and no connection-move guards. An existing id keeps that rule's links,
+  // ignored records and creation intents in view (so an UPDATE shows), as they are stored now; a new rule answers
+  // integrationId null.
+  fastify.post('/integrations/preview-draft', async (req: FastifyRequest, reply: FastifyReply) => {
+    const { rule: draft, ...target } = req.body as { rule: Parameters<typeof buildIntegrationRule>[0]; jiraKey?: string; freshTicketId?: number };
+    const existing = draft.id ? db.getIntegration(draft.id) : null;
+    const rule = buildIntegrationRule(draft, existing);
+    const noConnections = 'Select a Jira and a Freshworks connection to preview the rule';
+    if (!rule.jiraConnectionId || !rule.freshConnectionId) return reply.code(400).send({ error: noConnections });
+    const typeError = connectionTypeError(db, rule);
+    if (typeError) return reply.code(400).send({ error: typeError });
+    const { jiraConnectionId, freshConnectionId } = rule;
+    return sendRulePreview(reply, rule, target, () => syncEngine.clientsForConnections(jiraConnectionId, freshConnectionId),
+      noConnections, existing?.id ?? null);
   });
 
   fastify.get('/integrations/:id/creation-intents', async (req: FastifyRequest<{ Params: { id: string } }>, reply: FastifyReply) => {

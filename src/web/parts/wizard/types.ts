@@ -1,6 +1,7 @@
 // Types of the rule editor (wizard). The form keeps values the way its inputs hold them: ids as strings,
 // '' for unset, and editor-only fields (`isCustom`, `isFreshCustom`, `_auto`, `reason`) on mapping rows, stripped on save.
 import type { FreshResolveField, JiraTransitionField, JiraTransitionPath, LinkedSweepConfig } from '../../dto.js';
+import type { JiraFieldSchema } from '../../wizardWarnings.js';
 
 /** An id/name pair of a picker (fields, departments, groups, issue types). */
 export interface IdName {
@@ -13,6 +14,8 @@ export interface IdName {
 export interface FieldOption {
   id: string;
   name: string;
+  /** Jira fields only: the field's schema from GET /rest/api/3/field (read by the pre-save warnings). */
+  schema?: JiraFieldSchema;
   [key: string]: unknown;
 }
 
@@ -106,6 +109,8 @@ export interface WizardForm {
   jiraTransitionPaths: JiraTransitionPath[];
   freshClosedStatuses: number[];
   triggerFilters?: EditorTriggerFilters;
+  /** Jira issues sync to Freshworks only when they match this JQL as well; '' or missing: no JQL filter. */
+  filterJiraJql?: string;
   userSync: { autoMapByEmail?: boolean; userMappings?: unknown[]; [key: string]: unknown };
   issueLinking: { syncRemoteLinks?: boolean; [key: string]: unknown };
   subtaskSync: { enabled?: boolean; jiraSubtaskTypeName?: string; [key: string]: unknown };

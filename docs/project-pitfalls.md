@@ -688,7 +688,7 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
   paragraph fields on Cloud (ADF) and user pickers. Any helper that proposes mappings — the wizard's auto-map
   (`src/services/setup/autoMapping.ts`), templates, importers — must not propose `FRESH_TO_JIRA` or
   `BIDIRECTIONAL` for those Jira types until the engine formats them; auto-map downgrades selects to
-  `JIRA_TO_FRESH` and skips the rest.
+  `JIRA_TO_FRESH` and skips the rest. The rule editor warns about existing mappings of these types (§32).
   - **Why:** a proposed bidirectional select mapping looks correct in the wizard but fails every Freshworks →
     Jira update with HTTP 400.
   - **Check:** `src/tests/autoMapping.test.ts` (select downgrade/skip and the type table).
@@ -704,10 +704,34 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
   description skip of `freshToJira.ts`, `jiraHoldsTransferredImages`, JFSHD-105).
   - **Why:** an operator trusts the preview before enabling a rule.
   - **Check:** `src/tests/rulePreview.test.ts` uses throwing write fakes and unchanged row counts, and the handler
-    suites still pass.
+    suites still pass; `src/tests/apiRulePreview.test.ts` does the same for both routes (a new draft, an edited saved
+    rule, the contents of every written table, so an upsert such as `initializeMappingSignatures` is caught, throwing
+    clients) and `src/tests/dashboardWizardDraft.test.ts` checks
+    that Preview draft posts `wizardPayload()` and leaves the editor clean.
+- **Rule:** the draft preview (`POST /api/integrations/preview-draft`, the rule editor's **Preview draft**, JFSHD-120) is
+  the same `previewRule` on the rule normalised by `buildIntegrationRule` (`src/routes/api.ts`, the normaliser of
+  `POST /api/integrations`), with clients from `SyncEngine.clientsForConnections` (the body of `getClients` after its
+  rule lookup, so cache, pacing and rate-limit registration are the same). Never normalise a draft or build its
+  clients another way, and never call the save's write steps (`initializeMappingSignatures`, `saveIntegration`) from
+  it. Both preview routes share `sendRulePreview` (direction and project checks, 404, 409, sanitized 500).
+- **Rule:** the draft's `id` decides whose records it sees. With the id of a saved rule (an edited rule) the draft is
+  that rule: its links (UPDATE), ignored records and creation intents are its own and `integrationId` is that id.
+  Without one (a new rule or a Duplicate copy) `buildIntegrationRule` gives a random id, so every existing link is
+  another rule's (SKIP "linked under another integration") and `integrationId` is null. The dashboard sends exactly
+  `wizardPayload()`, the body Save would send, and never changes the form.
 - **Known remainder:** for a Freshworks ticket the preview shows only the target Jira status. It does not show which
   transition would be used, the `jiraTransitionFields` it would send, a `jiraTransitionPaths` walk, or whether the
   workflow can reach the status at all (that needs the issue's transitions, §30).
+- **Known remainders (draft):** only the draft's own Freshworks routing (ticket type,
+  department, group, `matchesFreshNewItem`) is checked: another enabled rule that matches the same new ticket and may
+  take it first is not modelled. The save's checks that are not about mapping (the connection-move 409s and whether a
+  Freshservice connection can create the ticket type) are not run.
+  An edited draft sees the rule's records as they are stored now, not as its save would leave them: when the draft
+  changes a connection, the save deletes that provider's ignored records and assigns the new connection ids to links and
+  creation intents that still carry the legacy `''` id, but the preview still applies those ignored records (SKIP where
+  the saved rule would create) and does not find those legacy links (CREATE where it would update). Deliberately not
+  mirrored, so the save's link-identity logic has one home; save first, then preview. A rule with links cannot
+  move an assigned connection anyway (409), so the legacy case only arises when a rule gets its first connections.
 
 ## 11. Trigger filters are a tree, not a list
 
@@ -1491,7 +1515,10 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
   (no log, alert or failure streak) and continues with the next rule; the branch stays after the pause checks (§23). The
   queue worker postpones a sync job of such a rule by 60 s without an attempt (outcome `deferred`, no alert, no
   `sync_logs` entry, the message as `last_error`), like a job of a rule without connections, and rethrows any other
-  error. Poll Now answers 409 with the message (§24). The same-site check fails closed for such a connection (§18).
+  error. Poll Now answers 409 with the message (§24), and so do (JFSHD-120) the wizard metadata routes for a connection
+  of their type (`connectionOfType` in `src/routes/api.ts`: `/api/jira/*` including `GET /api/jira/createmeta` and
+  `POST /api/jira/jql/test`, and `/api/fresh/metadata`) and both rule previews (`sendRulePreview`: `/:id/preview` and
+  `preview-draft`). The same-site check fails closed for such a connection (§18).
 - **Rule:** such a connection stays visible and can be replaced (JFSHD-142). `GET /api/connections` reads through
   `AppDatabase.listConnections`, which returns it as its row columns and the error instead of failing the list, and lists it
   as `{ id, name, type, createdAt, updatedAt, usedBy, unreadable: true, error }` (the message, no `config`).
@@ -1563,7 +1590,8 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
   alert disabled, the discard), `src/tests/dashboardWriteSafety.test.ts` (the replacement and discard requests and their
   confirmations), `src/tests/dashboardInbox.test.ts` (`ALERTS_UNREADABLE` opens Alerts, the Alerts tab reloads on entry,
   Edit connection opens the replacement dialog) and `src/tests/dashboardLinkStatus.test.ts` (health area `alerts` opens
-  Alerts).
+  Alerts). JFSHD-120: `src/tests/apiRulePreview.test.ts` (409 without the stored text and no provider call from both
+  previews, the JQL test, the create screen and `/api/fresh/metadata`; 400 for an unreadable connection of the other type).
   A test that stores a broken value uses one V8 quotes (`SECRET-TOKEN-123`, `{"x":SECRET-FIELD`) and asserts that no
   output matches it.
 - **Known remainders:** a replacement keeps nothing of the unreadable configuration: the bot identity
@@ -1571,17 +1599,17 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
   connection, so enter the old one when the account is not the one the test signs in with. An unreadable connection that
   no enabled rule uses inside its operating hours shows only on the Connections tab. The `ENCRYPTION_KEY_MISSING` Inbox
   item and the startup warning still say that credentials are stored unencrypted when encrypted rows exist, and no
-  metric reports unreadable alert destinations. The rule whose connection cannot be read still fails on its own routes:
-  its wizard metadata (`/api/jira/*`, `/api/fresh/metadata`, where the wizard silently falls back to its default lists)
-  and auto-map, its rule preview,
+  metric reports unreadable alert destinations. The wizard still falls back silently to its default lists when a
+  metadata route answers 409 (Test JQL and both previews show the message). The rule whose connection cannot be read
+  still fails on its other routes: auto-map,
   `DELETE /api/integrations/:id/links/:linkId` and manual link answer the generic `500 {"error":"Internal server error"}`
   of `safeErrorHandler` (`src/server.ts`, `src/services/http/logSafety.ts`), with the fixed text in the server log only;
   a creation-intent resolution answers 502 with the route's own fixed text, a resync 400 and a migration dry run or start
   500, both with the fixed text in the body. Its jobs wait without an alert, postponed every 60 s, until the connection
   can be read or the rule is deleted; only its polling health problems and Inbox items show it, and those only while the
   rule is enabled and inside its operating hours. Routes that name an invalid rule row itself still fail:
-  `GET /api/integrations/:id`, `/:id/export`, `/:id/links`, `/:id/poll`, `/:id/preview`, `/:id/creation-intents` and a
-  save over it answer the generic 500, with the parse error in the server log only, and a creation-intent resolution
+  `GET /api/integrations/:id`, `/:id/export`, `/:id/links`, `/:id/poll`, `/:id/preview`, `/:id/creation-intents`, a
+  draft preview with its id and a save over it answer the generic 500, with the parse error in the server log only, and a creation-intent resolution
   answers 502 with its fixed text. `POST /api/integrations/:id/resync` and an external import over its id answer 400, and
   a migration dry run or start 500, with the parse error in the body, which can quote part of the stored rule (rules
   hold no credentials). Most test fixtures register the routes without `safeErrorHandler`, so there these 500 bodies
@@ -1889,3 +1917,45 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
 - **Check:** `src/tests/oneWayMappingClaims.test.ts` (the lookup, both directions, create and linked updates, mirrors
   synced and same pairs claimed), `src/tests/jiraSystemMappings.test.ts`, `src/tests/forwardCreationControls.test.ts`,
   `src/tests/fieldMappingEdgeCases.test.ts`.
+
+## 32. Rule editor warnings mirror runtime rules
+
+- **Rule:** the rule editor's pre-save warnings come from one pure function, `collectWizardWarnings`
+  (`src/web/wizardWarnings.ts`, JFSHD-120), shown at the top of the Statuses, Priorities and Fields stages and counted in
+  the footer. They only inform: Save is never blocked or confirmed. Each check restates a runtime rule, so a change to
+  that rule updates the module in the same change:
+  - **Field types** (§9, `mapCustomFieldsFreshToJira` in `fieldMappers.ts`): a mapping that writes Freshworks → Jira (rule
+    and mapping not Jira → Freshworks only, not off on both create and update) into a Jira single select, cascading
+    select, multi select, user picker or paragraph (`:textarea`) field. Targets the engine shapes or skips (summary,
+    description, priority, assignee, status, key) and fields without a known schema are not checked. When the engine
+    starts formatting a type, remove it from `rawRejectedKind`.
+  - **Required create fields** (`buildFreshToJiraCreateInput` in `ruleMapping.ts`, the create call of `freshToJira.ts`,
+    `JiraClient.createIssue`): fields of `GET /api/jira/createmeta` that are `required` without `hasDefaultValue` and
+    that a Freshworks → Jira create leaves empty. `FILLED_ON_CREATE` lists what the create always sends or Jira handles
+    (project, issue type, summary, description with its marker, priority, reporter, status); the rule's
+    `jiraCustomFieldForTicketId` and every mapping that writes the field on create also fill it. A parent is never sent
+    (only subtask sync sets one), so a sub-task issue type whose screen requires it gets its own warning. The assignee
+    counts only with user mappings or a fallback account (`resolveFreshAgentToJiraUser` ignores `autoMapByEmail`) and no
+    mapping that owns the assignee (`findPreferredFieldMapping`: one into it that is not Jira → Freshworks, even off on
+    create, or the pair assignee ⟷ `responder_id` in any direction, which replaces the user mappings), and
+    `issueLinking.jiraCustomFieldForFreshLink` does not count (nothing writes it).
+  - **Status and priority rows** (`statusPriorityMapping.ts`, the first matching row wins): a row is reported only when
+    every direction it takes part in that the rule syncs is shadowed by an earlier row (same Jira name for Jira →
+    Freshworks, same `Number(code)` for Freshworks → Jira). Several Jira names for one Freshworks code is intended
+    (auto-map emits it) and must not warn; the creation default row is never shadowed Jira → Freshworks.
+  - **Creation status** (`resolveJiraStatusToFresh`): without an `isCreationDefault` row usable Jira → Freshworks a new
+    ticket gets the code of the first Jira → Freshworks row for its Jira status, else the keyword fallback
+    (progress/doing/review 3, done/resolved/closed 4, else 2); with several such rows only the first is used. A field
+    mapping that owns the Freshworks `status` (`resolveJiraToFreshValues`: one into it that is not Freshworks → Jira, or
+    the pair status ⟷ status in any direction) replaces the status rows on create, so then neither this note nor the
+    creation-default exemption of the row check applies.
+- **Why:** a warning that disagrees with the engine is worse than none. A missing one lets a rule fail every Freshworks
+  → Jira create or update with HTTP 400; a wrong one teaches operators to ignore the list or to "fix" a correct
+  many-to-one status matrix.
+- **Known remainders:** priority always counts as filled on create, although a Jira → Freshworks only priority mapping
+  (or one off on create) takes it over and the create then sends none. The create screen is loaded only when the Jira
+  connection, project and issue type are known; while it cannot be loaded the required-field check is skipped.
+- **Check:** `src/tests/dashboardWizardDraft.test.ts` (unit cases for each check, including several Jira statuses for
+  one code not warning; the create screen loaded once per key, late answers dropped; warnings never block or confirm the
+  save). Re-read the module against `fieldMappers.ts`, `ruleMapping.ts`, `freshToJira.ts` and
+  `statusPriorityMapping.ts` whenever one of them changes.

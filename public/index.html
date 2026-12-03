@@ -3260,6 +3260,36 @@
             </div>
           </div>
 
+          <!-- Jira JQL filter (filterJiraJql): evaluated per issue in Jira, Jira to Freshworks only -->
+          <div class="glass-card rounded-lg p-4 border border-slate-800 space-y-2">
+            <label for="wizard-jira-jql" class="block text-xs font-medium text-slate-300">Jira JQL filter <span class="text-slate-500 font-normal">(optional)</span></label>
+            <p class="text-[11px] text-slate-400">A Jira issue syncs to <span x-text="wizardFreshName"></span> only when it also matches this JQL. Leave it empty for no JQL filter.</p>
+            <div class="flex flex-col sm:flex-row gap-2">
+              <input id="wizard-jira-jql" type="text" x-model="wizardForm.filterJiraJql" autocomplete="off" spellcheck="false"
+                placeholder='e.g. labels = "support" AND priority in (High, Highest)'
+                class="flex-1 bg-slate-950 border border-slate-700/80 rounded-md px-3.5 py-2 text-sm text-fg font-mono focus:border-blue-500 transition-colors">
+              <button type="button" @click="testWizardJql()"
+                :disabled="jqlTestLoading || !wizardForm.jiraConnectionId || !String(wizardForm.filterJiraJql || '').trim()"
+                title="Count the Jira issues of the rule's project and issue type that match this JQL (read-only)"
+                class="shrink-0 px-3 py-1.5 bg-card hover:bg-slate-800 text-fg border border-slate-700 rounded-md text-xs font-medium transition-colors cursor-pointer flex items-center justify-center gap-1.5 disabled:opacity-50 disabled:cursor-not-allowed">
+                <i :class="jqlTestLoading ? 'icon-loader-circle animate-spin' : 'icon-play'" aria-hidden="true"></i>
+                <span x-text="jqlTestLoading ? 'Testing…' : 'Test JQL'"></span>
+              </button>
+            </div>
+            <div role="status" aria-live="polite">
+              <template x-if="wizardJqlTest">
+                <div class="space-y-1 text-[11px]">
+                  <p x-show="wizardJqlTest.result?.valid" class="text-emerald-400"
+                    x-text="(wizardJqlTest.result?.count === 1 ? '1 matching issue' : wizardJqlTest.result?.count + ' matching issues') + ' (approximate)'"></p>
+                  <p x-show="wizardJqlTest.result?.valid &amp;&amp; wizardJqlTest.result?.sampleKeys.length" class="text-slate-300 font-mono"
+                    x-text="'Sample: ' + (wizardJqlTest.result?.sampleKeys || []).join(', ')"></p>
+                  <p x-show="!wizardJqlTest.result?.valid" class="text-rose-400" x-text="wizardJqlTest.error || wizardJqlTest.result?.error || 'Jira did not accept the JQL'"></p>
+                  <p x-show="wizardJqlTest.result" class="text-slate-500 font-mono break-all" x-text="'JQL sent: ' + (wizardJqlTest.result?.jql || '')"></p>
+                </div>
+              </template>
+            </div>
+          </div>
+
           <!-- Dual Column: Jira Filters (Left) vs Freshworks Filters (Right); one markup for both sides and all scopes -->
           <div class="grid grid-cols-1 lg:grid-cols-2 gap-6">
             <template x-for="sd in filterSides" :key="sd.side">
@@ -3386,6 +3416,13 @@
 
         <!-- STEP 4: Status Matrix -->
         <div x-show="wizardTab === 'statuses'" class="space-y-4">
+          <div x-show="wizardWarnings.some(w => w.stage === 'statuses')" x-cloak role="status" class="rounded-md border border-amber-500/30 bg-amber-500/10 px-4 py-3 text-xs text-amber-200">
+            <ul class="space-y-1">
+              <template x-for="(w, i) in wizardWarnings.filter(w => w.stage === 'statuses')" :key="'statuses-warning-' + i">
+                <li class="flex gap-2"><i class="icon-triangle-alert mt-0.5 shrink-0" aria-hidden="true"></i><span x-text="w.message"></span></li>
+              </template>
+            </ul>
+          </div>
           <div class="flex items-center justify-between">
             <div>
               <h3 class="text-xs font-semibold  text-slate-400">Status mapping matrix</h3>
@@ -3777,6 +3814,13 @@
 
         <!-- STEP 5: Priority Matrix -->
         <div x-show="wizardTab === 'priorities'" class="space-y-4">
+          <div x-show="wizardWarnings.some(w => w.stage === 'priorities')" x-cloak role="status" class="rounded-md border border-amber-500/30 bg-amber-500/10 px-4 py-3 text-xs text-amber-200">
+            <ul class="space-y-1">
+              <template x-for="(w, i) in wizardWarnings.filter(w => w.stage === 'priorities')" :key="'priorities-warning-' + i">
+                <li class="flex gap-2"><i class="icon-triangle-alert mt-0.5 shrink-0" aria-hidden="true"></i><span x-text="w.message"></span></li>
+              </template>
+            </ul>
+          </div>
           <div class="flex items-center justify-between">
             <div>
               <h3 class="text-xs font-semibold  text-slate-400">Priority mapping matrix</h3>
@@ -3896,6 +3940,13 @@
 
         <!-- STEP 6: Field Mappings (Fields Manager) -->
         <div x-show="wizardTab === 'fields'" class="space-y-4">
+          <div x-show="wizardWarnings.some(w => w.stage === 'fields')" x-cloak role="status" class="rounded-md border border-amber-500/30 bg-amber-500/10 px-4 py-3 text-xs text-amber-200">
+            <ul class="space-y-1">
+              <template x-for="(w, i) in wizardWarnings.filter(w => w.stage === 'fields')" :key="'fields-warning-' + i">
+                <li class="flex gap-2"><i class="icon-triangle-alert mt-0.5 shrink-0" aria-hidden="true"></i><span x-text="w.message"></span></li>
+              </template>
+            </ul>
+          </div>
           <!-- Header Bar -->
           <div class="glass-card rounded-lg p-4 border border-slate-800 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
             <div>
@@ -4180,6 +4231,15 @@
         </button>
 
         <div class="flex items-center gap-2">
+          <span x-show="wizardWarnings.length" x-cloak class="text-[11px] text-amber-300" title="Shown at the top of the stages they concern; they do not block saving"
+            x-text="wizardWarnings.length === 1 ? '1 warning' : wizardWarnings.length + ' warnings'"></span>
+          <button type="button"
+            @click="openDraftPreview()" :disabled="isSavingWizard"
+            title="Dry-run the rule as edited, not saved, on one record (read-only)"
+            class="disabled:opacity-50 disabled:cursor-not-allowed px-4 py-2 bg-card hover:bg-slate-800 text-fg text-xs font-medium rounded-md transition-colors cursor-pointer border border-slate-700 flex items-center gap-1.5">
+            <i class="icon-play" aria-hidden="true"></i>
+            <span>Preview draft</span>
+          </button>
           <button 
             @click="saveWizardIntegration()" :disabled="isSavingWizard"
             class="disabled:opacity-50 disabled:cursor-not-allowed px-6 py-2.5 bg-fg hover:bg-fg/90 text-canvas text-xs font-medium rounded-md transition-colors duration-200 cursor-pointer">
@@ -4720,8 +4780,8 @@
     <div class="bg-slate-900 border border-slate-700/80 rounded-lg max-w-3xl w-full shadow-2xl overflow-hidden flex flex-col max-h-[90vh]">
       <div class="p-5 border-b border-slate-800 flex items-center justify-between bg-slate-950/60">
         <div>
-          <h3 id="preview-modal-title" class="font-semibold text-sm text-fg">Rule preview</h3>
-          <p class="text-xs text-slate-400 mt-0.5">Shows what this rule would send for one record. Nothing is written.</p>
+          <h3 id="preview-modal-title" class="font-semibold text-sm text-fg" x-text="previewDraft ? 'Rule preview: unsaved draft' : 'Rule preview'">Rule preview</h3>
+          <p class="text-xs text-slate-400 mt-0.5" x-text="previewDraft ? 'Shows what the rule as edited in the editor, not saved yet, would send for one record. Nothing is saved or written.' : 'Shows what this rule would send for one record. Nothing is written.'">Shows what this rule would send for one record. Nothing is written.</p>
         </div>
         <button @click="previewModalOpen = false" class="text-slate-400 hover:text-fg transition-colors cursor-pointer p-1" aria-label="Close preview">
           <i class="icon-x text-lg"></i>
@@ -4730,7 +4790,7 @@
 
       <div class="p-5 overflow-y-auto flex-1 space-y-4 custom-scrollbar">
         <form @submit.prevent="runPreview()" class="flex flex-wrap items-end gap-3">
-          <div x-show="previewIntegration?.direction === 'BIDIRECTIONAL'">
+          <div x-show="(previewDraft || previewIntegration)?.direction === 'BIDIRECTIONAL'">
             <label for="preview-source" class="block text-xs font-medium text-slate-300 mb-1.5">Source</label>
             <select id="preview-source" x-model="previewSource" class="px-3 py-1.5 bg-slate-950 border border-slate-800 rounded-md text-sm text-fg">
               <option value="jira">Jira issue</option>

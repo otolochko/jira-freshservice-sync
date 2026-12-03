@@ -1,0 +1,182 @@
+// Pre-save warnings of the rule editor: pure rules over the form, the Jira field catalogue and the create screen.
+// They only inform (the save is never blocked) and mirror what the sync engine does at runtime:
+// - field types: mapCustomFieldsFreshToJira (src/services/sync/fieldMappers.ts) writes Freshworks values into Jira
+//   fields unchanged (Project Pitfalls §9);
+// - required create fields: buildFreshToJiraCreateInput (src/services/sync/ruleMapping.ts), the create call of
+//   freshToJira.ts and JiraClient.createIssue;
+// - status and priority rows: src/services/sync/statusPriorityMapping.ts, where the first matching row wins.
+import type { JiraCreateMetaFieldInfo } from './dto.js';
+
+export type WizardStage = 'general' | 'features' | 'filters' | 'statuses' | 'priorities' | 'fields';
+
+export interface WizardWarning {
+  stage: WizardStage;
+  message: string;
+}
+
+/** The schema of a Jira field (GET /rest/api/3/field or the create screen). */
+export interface JiraFieldSchema {
+  type?: string;
+  custom?: string;
+  items?: string;
+}
+
+/** A field of the Jira catalogue the editor loaded for the project. */
+export interface WarningJiraField {
+  id: string;
+  name: string;
+  schema?: JiraFieldSchema;
+}
+
+/** The parts of the rule (the form or its save payload) the warnings read. */
+export interface WarningRule {
+  direction?: string;
+  jiraIssueType?: string;
+  jiraCustomFieldForTicketId?: unknown;
+  statusMappings?: Array<{ jiraStatus?: string; freshStatus?: unknown; direction?: string; isCreationDefault?: boolean }>;
+  priorityMappings?: Array<{ jiraPriority?: string; freshPriority?: unknown; direction?: string }>;
+  fieldMappings?: Array<{ jiraField?: string; freshField?: string; direction?: string; syncOnCreate?: boolean; syncOnUpdate?: boolean }>;
+  userSync?: { userMappings?: unknown[]; fallbackJiraAccountId?: unknown; [key: string]: unknown };
+}
+
+/** Jira targets a Freshworks -> Jira mapping does not write raw: summary and description, and the system fields it shapes. */
+const SHAPED_TARGETS = ['summary', 'title', 'description', 'priority', 'assignee', 'status'];
+
+/**
+ * Required create fields a Freshworks -> Jira create always fills, or Jira fills or handles itself: project, issue type
+ * and summary are always sent; the description always carries the creation marker; the priority is sent from the
+ * priority matrix (default Medium); the reporter defaults to the caller; the status is reached by a transition after the
+ * create. A parent is never sent (only subtask sync sets one), so a sub-task issue type that requires it is reported.
+ */
+const FILLED_ON_CREATE = ['project', 'issuetype', 'summary', 'description', 'priority', 'reporter', 'status'];
+
+/** The kind of Jira field that rejects a raw Freshworks value, or null for a type the engine writes successfully (or an unknown one). */
+function rawRejectedKind(schema: JiraFieldSchema | undefined): string | null {
+  if (!schema) return null;
+  if (schema.type === 'option') return 'single select';
+  if (schema.type === 'option-with-child') return 'cascading select';
+  if (schema.type === 'array' && schema.items === 'option') return 'multi select';
+  if (schema.type === 'user' || (schema.type === 'array' && schema.items === 'user')) return 'user picker';
+  if ((schema.custom || '').endsWith(':textarea')) return 'paragraph';
+  return null;
+}
+
+const jiraTarget = (field: string | undefined) => String(field ?? '').replace(/^fields\./, '');
+/** The Freshworks standard field `status` or `responder_id` a mapping names (as classifyFreshField reads it), else null. */
+const freshStandard = (field: string | undefined): string | null => {
+  const key = String(field ?? '').trim().toLowerCase();
+  return key === 'status' ? 'status' : key === 'responder_id' || key === 'responderid' ? 'responder_id' : null;
+};
+const blank = (value: unknown) => value === undefined || value === null || String(value).trim() === '';
+
+/**
+ * Status or priority rows that can never be used. A row's Jira -> Freshworks use is shadowed by an earlier row usable
+ * Jira -> Freshworks with the same Jira name (case-insensitive); its Freshworks -> Jira use by an earlier row usable
+ * Freshworks -> Jira with the same Freshworks code. Only a row shadowed in every direction it takes part in that the rule
+ * syncs is reported: several Jira names for one Freshworks code is intended (the first row is the Freshworks -> Jira one).
+ */
+function unusedRows(
+  rows: Array<{ jira: string; fresh: unknown; direction?: string }>,
+  ruleDirection: string | undefined,
+  usedOnCreate: number,
+  label: string,
+  stage: WizardStage
+): WizardWarning[] {
+  const warnings: WizardWarning[] = [];
+  rows.forEach((row, index) => {
+    if (blank(row.jira) || blank(row.fresh)) return;
+    const jiraToFresh = row.direction !== 'FRESH_TO_JIRA' && ruleDirection !== 'FRESH_TO_JIRA';
+    const freshToJira = row.direction !== 'JIRA_TO_FRESH' && ruleDirection !== 'JIRA_TO_FRESH';
+    if (!jiraToFresh && !freshToJira) return;
+    // A row still being filled in is rejected by the save, so it never takes part at runtime.
+    const earlier = rows.slice(0, index).filter(r => !blank(r.jira) && !blank(r.fresh));
+    // The creation default is used for every ticket created from Jira, whatever its name.
+    const shadowedJiraToFresh = index !== usedOnCreate
+      && earlier.some(r => r.direction !== 'FRESH_TO_JIRA' && r.jira.trim().toLowerCase() === row.jira.trim().toLowerCase());
+    const shadowedFreshToJira = earlier.some(r => r.direction !== 'JIRA_TO_FRESH' && Number(r.fresh) === Number(row.fresh));
+    if ((jiraToFresh && !shadowedJiraToFresh) || (freshToJira && !shadowedFreshToJira)) return;
+    const name = row.jira.trim();
+    const reasons = [
+      ...(jiraToFresh ? [`an earlier row already maps Jira ${label} "${name}" to Freshworks`] : []),
+      ...(freshToJira ? [`an earlier row already maps Freshworks ${label} ${row.fresh} to Jira`] : [])
+    ];
+    const title = label.charAt(0).toUpperCase() + label.slice(1);
+    warnings.push({ stage, message: `${title} row ${index + 1} (${name} ⟷ ${row.fresh}) is never used: ${reasons.join(' and ')}. The first matching row wins.` });
+  });
+  return warnings;
+}
+
+/**
+ * The warnings for a rule: Jira field types a Freshworks -> Jira mapping cannot write, required Jira create fields a
+ * Freshworks -> Jira create leaves empty (only when the create screen is known), status and priority rows that are never
+ * used, and the status of new Freshworks tickets. `jiraFields` is the field catalogue with schema (a field without one
+ * is skipped); `createMeta` the create screen of the rule's issue type, or null while unknown.
+ */
+export function collectWizardWarnings(rule: WarningRule, jiraFields: WarningJiraField[], createMeta: JiraCreateMetaFieldInfo[] | null): WizardWarning[] {
+  const warnings: WizardWarning[] = [];
+  const direction = rule.direction;
+  const fieldMappings = rule.fieldMappings || [];
+  const statusRows = rule.statusMappings || [];
+
+  if (direction !== 'JIRA_TO_FRESH') {
+    // a. Field types Freshworks -> Jira writes raw and Jira rejects.
+    for (const mapping of fieldMappings) {
+      if (mapping.direction === 'JIRA_TO_FRESH' || (mapping.syncOnCreate === false && mapping.syncOnUpdate === false)) continue;
+      const target = jiraTarget(mapping.jiraField);
+      if (!target || SHAPED_TARGETS.includes(target) || ['key', 'issuekey'].includes(target.toLowerCase())) continue;
+      const field = jiraFields.find(f => f.id === target);
+      const created = createMeta?.find(f => f.fieldId === target);
+      const kind = rawRejectedKind(field?.schema ?? created?.schema);
+      if (!kind) continue;
+      const name = field?.name || created?.name || target;
+      warnings.push({ stage: 'fields', message: `"${name}" (${target}) is a Jira ${kind} field. Freshworks → Jira writes the value of ${mapping.freshField || 'the Freshworks field'} unchanged, which Jira rejects for this type, so every Freshworks → Jira create or update with it fails. Map it Jira → Freshworks only.` });
+    }
+
+    // b. Required create fields a Freshworks -> Jira create leaves empty.
+    if (createMeta) {
+      const filled = new Set(FILLED_ON_CREATE);
+      if (!blank(rule.jiraCustomFieldForTicketId)) filled.add(String(rule.jiraCustomFieldForTicketId));
+      // Freshworks -> Jira assigns from the user mappings (or the fallback account); matching by e-mail is Jira -> Freshworks
+      // only. A mapping that owns the assignee (findPreferredFieldMapping: one into it that is not Jira -> Freshworks, even
+      // off on create, or the pair assignee <-> responder_id in any direction) replaces them; it fills only when it writes on create.
+      const assigneeOwned = fieldMappings.some(m => jiraTarget(m.jiraField) === 'assignee'
+        && (m.direction !== 'JIRA_TO_FRESH' || freshStandard(m.freshField) === 'responder_id'));
+      if (!assigneeOwned && ((rule.userSync?.userMappings || []).length > 0 || !blank(rule.userSync?.fallbackJiraAccountId))) filled.add('assignee');
+      for (const mapping of fieldMappings) {
+        if (mapping.direction !== 'JIRA_TO_FRESH' && mapping.syncOnCreate !== false) filled.add(jiraTarget(mapping.jiraField));
+      }
+      for (const field of createMeta) {
+        if (!field.required || field.hasDefaultValue || filled.has(field.fieldId)) continue;
+        if (field.fieldId === 'parent') {
+          warnings.push({ stage: 'fields', message: `Jira requires a parent to create ${rule.jiraIssueType ? 'a ' + rule.jiraIssueType : 'an issue'}, a sub-task type, but an issue created from Freshworks never has one, so every Freshworks → Jira create fails. Choose an issue type that is not a sub-task.` });
+          continue;
+        }
+        warnings.push({ stage: 'fields', message: `Jira requires "${field.name}" (${field.fieldId}) to create ${rule.jiraIssueType ? 'a ' + rule.jiraIssueType : 'an issue'}, but an issue created from Freshworks leaves it empty, so that create fails. Map a Freshworks field to it (Freshworks → Jira); a default value on create can be set in the field settings.` });
+      }
+    }
+  }
+
+  // A mapping that owns the Freshworks status (resolveJiraToFreshValues, findPreferredFieldMapping: one into it that is not
+  // Freshworks -> Jira, or the pair status <-> status in any direction) sets it on create; the status rows are not used then.
+  const freshStatusOwned = fieldMappings.some(m => freshStandard(m.freshField) === 'status'
+    && (m.direction !== 'FRESH_TO_JIRA' || jiraTarget(m.jiraField) === 'status'));
+
+  // c. Status and priority rows that are never used.
+  const usedOnCreate = direction === 'FRESH_TO_JIRA' || freshStatusOwned ? -1 : statusRows.findIndex(r => r.isCreationDefault && r.direction !== 'FRESH_TO_JIRA');
+  warnings.push(...unusedRows(statusRows.map(r => ({ jira: String(r.jiraStatus ?? ''), fresh: r.freshStatus, direction: r.direction })),
+    direction, usedOnCreate, 'status', 'statuses'));
+  warnings.push(...unusedRows((rule.priorityMappings || []).map(r => ({ jira: String(r.jiraPriority ?? ''), fresh: r.freshPriority, direction: r.direction })),
+    direction, -1, 'priority', 'priorities'));
+
+  // d. The status of a Freshworks ticket created from Jira (a rule without status rows at all is saved with the default matrix).
+  if (direction !== 'FRESH_TO_JIRA' && rule.statusMappings && !freshStatusOwned) {
+    const defaults = statusRows.filter(r => r.isCreationDefault && r.direction !== 'FRESH_TO_JIRA');
+    if (defaults.length === 0) {
+      warnings.push({ stage: 'statuses', message: 'No status row is the default for new Freshworks tickets: a ticket created from Jira gets the status of the first Jira → Freshworks row for the issue\'s Jira status, otherwise one by keyword (progress, doing or review: 3; done, resolved or closed: 4; anything else: 2).' });
+    } else if (defaults.length > 1) {
+      const first = defaults[0];
+      warnings.push({ stage: 'statuses', message: `${defaults.length} status rows are marked as the default for new Freshworks tickets; only the first (row ${statusRows.indexOf(first) + 1}, ${first.jiraStatus} ⟷ ${first.freshStatus}) is used.` });
+    }
+  }
+  return warnings;
+}
