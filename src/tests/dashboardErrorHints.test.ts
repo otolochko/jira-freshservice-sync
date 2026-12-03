@@ -11,7 +11,7 @@ import { dashboardHtml as html, loadSyncApp, loadWebModule, plain } from './help
 // dashboard part opens the rule editor at a stage or the connection dialog, and the hint sits under the stored error on
 // the Audit logs, the Link Inspector, the Inbox and the Queue page.
 
-const { errorHint, RESOLVE_FIELDS_ID, JIRA_API_GATEWAY_ID } = loadWebModule('src/web/errorHints.ts');
+const { errorHint, RESOLVE_FIELDS_ID, TRANSITION_PATHS_ID, JIRA_API_GATEWAY_ID } = loadWebModule('src/web/errorHints.ts');
 
 const JIRA_SCREEN = "HTTP 400 Field Validation Error: customfield_10191: Field 'customfield_10191' cannot be set. It is not on the appropriate screen, or unknown.";
 const EDITMETA = 'Editmeta validation: dropped 2 field(s) not on Jira edit screen: customfield_2, customfield_3';
@@ -20,6 +20,11 @@ const FRESH_422 = 'HTTP 422 Unprocessable Entity: custom_field_x: It should not 
 const AUTH_401 = 'HTTP 401 Authentication/Permission Denied: Unauthorized';
 const AUTH_403 = 'HTTP 403 Authentication/Permission Denied: Request failed with status code 403';
 const RATE = 'HTTP 429 Rate Limit Exceeded: Too many requests. Retrying in 60s.';
+// jiraTransitions.ts (JFSHD-107): the error of an unreachable status (a multi-step path adds where it stopped) and the
+// FAILED log entry of an initial status left unchanged after a creation.
+const NO_TRANSITION = 'No Jira transition to status Done for SD-1';
+const NO_TRANSITION_STOPPED = 'No Jira transition to status Done for SD-1 (stopped at "In Progress" after 1 transition)';
+const INITIAL_TRANSITION = 'Initial status transition to "Done" is not available in the Jira workflow for SD-1; status left unchanged';
 
 const rule = (over: Record<string, unknown> = {}) => ({
   id: 'i1', name: 'Rule', enabled: true, jiraProjectKey: 'SD', jiraConnectionId: 'cj', freshConnectionId: 'cf', direction: 'BIDIRECTIONAL',
@@ -44,11 +49,18 @@ test('each classifier template gives its hint and action', () => {
     assert.deepEqual(hint(text).action, { label: 'Edit resolve fields', kind: 'rule', stage: 'statuses', focusId: RESOLVE_FIELDS_ID });
     assert.match(hint(text).text, /Status matrix → Fields on resolve \/ close/);
   }
+  for (const text of [NO_TRANSITION, NO_TRANSITION_STOPPED, INITIAL_TRANSITION]) {
+    assert.equal(hint(text).code, 'JIRA_TRANSITION_UNAVAILABLE', text);
+    assert.deepEqual(hint(text).action, { label: 'Edit transition paths', kind: 'rule', stage: 'statuses', focusId: TRANSITION_PATHS_ID });
+    assert.match(hint(text).text, /Status matrix → Jira transition paths/);
+    assert.match(hint(text).text, /apply to the Jira issues of Freshworks tickets, not to sub-tasks\.$/);
+  }
   for (const text of [AUTH_401, AUTH_403]) assert.equal(hint(text).code, 'AUTH_REJECTED', text);
   assert.equal(hint(RATE).code, 'RATE_LIMITED');
   assert.deepEqual(hint(RATE).action, { label: 'Edit polling interval', kind: 'rule', stage: 'general' });
   assert.match(hint(RATE).text, /at most 15 minutes, and then resume on their own without using retry attempts/);
   assert.equal(RESOLVE_FIELDS_ID, 'wizard-resolve-fields');
+  assert.equal(TRANSITION_PATHS_ID, 'wizard-jira-transition-paths');
   assert.equal(JIRA_API_GATEWAY_ID, 'connection-jira-api-gateway');
 });
 
@@ -67,6 +79,8 @@ test('other errors and messages give no hint', () => {
     'Error syncing SD-1: HTTP 429 Rate Limit Exceeded: x. Retrying in 60s.',
     'Updated Freshworks ticket #105',
     'Editmeta validation: nothing dropped',
+    'Error syncing SD-1: No Jira transition to status Done for SD-1',
+    'Initial status transition to "Done" was applied',
   ]) {
     assert.equal(errorHint(text), null, String(text));
   }
@@ -75,11 +89,12 @@ test('other errors and messages give no hint', () => {
 test('a hint is fixed wording: it never repeats provider text', () => {
   const leak = ' LEAKME https://evil.example/x?token=abc customfield_99';
   for (const [base, ctx] of [[JIRA_SCREEN, {}], [EDITMETA, {}], [FRESH_400, { rule: rule(), fresh: fresh() }], [FRESH_422, {}],
-    [AUTH_401, { side: 'jira', jira: jira() }], [AUTH_401, { side: 'fresh' }], [AUTH_403, {}], [RATE, {}]] as const) {
+    [AUTH_401, { side: 'jira', jira: jira() }], [AUTH_401, { side: 'fresh' }], [AUTH_403, {}], [RATE, {}],
+    [NO_TRANSITION, {}], [INITIAL_TRANSITION, {}]] as const) {
     const plainHint = hint(base, ctx);
     const leaked = hint(base + leak, ctx);
     assert.deepEqual(leaked, plainHint, base);
-    for (const word of ['LEAKME', 'evil', 'token=', 'customfield', 'Resolution Note', 'Unauthorized', 'Too many requests']) {
+    for (const word of ['LEAKME', 'evil', 'token=', 'customfield', 'Resolution Note', 'Unauthorized', 'Too many requests', 'SD-1', 'Done', 'In Progress']) {
       assert.ok(!JSON.stringify(leaked).includes(word), `${base}: ${word}`);
     }
   }
@@ -197,6 +212,21 @@ test('CONTRACT: the first 50 characters of a Freshworks validation error (the al
   assert.ok(keys[0].includes('cf_category') && keys[1].includes('priority'), keys.join(' | '));
 });
 
+test('CONTRACT: the transition messages of jiraTransitions.ts reach the transition hint, stored through the classifier', async () => {
+  const source = readFileSync('src/services/sync/jiraTransitions.ts', 'utf8');
+  assert.ok(source.includes('`No Jira transition to status ${'), 'the error the hint matches starts with this text');
+  assert.ok(source.includes('(stopped at "${'), 'the stopped suffix of the sample above');
+  assert.ok(source.includes('message: `Initial status transition to "${status}" is not available in the Jira workflow for ${issueKey}; ` +'),
+    'the log entry the hint matches starts with this text');
+  const { JiraTransitionUnavailableError } = await import('../services/sync/jiraTransitions.js');
+  for (const message of [NO_TRANSITION, NO_TRANSITION_STOPPED]) {
+    const stored = classifySyncError(new JiraTransitionUnavailableError(message, 'In Progress')).sanitizedMessage;
+    for (const text of [stored, redactError(stored)]) assert.equal(errorHint(text)?.code, 'JIRA_TRANSITION_UNAVAILABLE', String(text));
+  }
+  assert.equal(errorHint(INITIAL_TRANSITION).code, 'JIRA_TRANSITION_UNAVAILABLE');
+  assert.equal(errorHint(INITIAL_TRANSITION.replace('status left unchanged', 'status stopped at "In Progress"')).code, 'JIRA_TRANSITION_UNAVAILABLE');
+});
+
 test('CONTRACT: the editmeta skip message of the Freshworks → Jira handler reaches the field hint', () => {
   const source = readFileSync('src/services/sync/freshToJira.ts', 'utf8');
   assert.ok(source.includes("status: 'SKIPPED',\n            message: `Editmeta validation: dropped ${droppedFields.length} field(s) not on Jira edit screen: ${droppedFields.join(', ')}`"),
@@ -266,6 +296,14 @@ test('a rule hint opens the wizard, then its stage, and focuses the resolve bloc
   assert.deepEqual(focused, [['scroll', 'wizard-resolve-fields'], ['focus', 'wizard-resolve-fields']]);
   await settle();
   assert.ok(requests.every(request => request.method === 'GET'), JSON.stringify(requests));
+
+  const t = dashboard();
+  t.app.integrations = [rule()];
+  t.app.openErrorHint(t.app.errorHintFor(NO_TRANSITION, 'i1'), 'i1');
+  assert.deepEqual([t.app.wizardOpen, t.app.wizardTab], [true, 'statuses']);
+  assert.deepEqual(t.focused, [['scroll', TRANSITION_PATHS_ID], ['focus', TRANSITION_PATHS_ID]]);
+  await settle();
+  assert.ok(t.requests.every(request => request.method === 'GET'), JSON.stringify(t.requests));
 
   for (const [text, stage] of [[JIRA_SCREEN, 'fields'], [RATE, 'general']] as const) {
     const d = dashboard();
@@ -420,7 +458,7 @@ test('the hint templates evaluate against the dashboard and call its methods', (
   assert.deepEqual(plain(vm.runInContext('with (app) { with (scope) { [errorHintFor(job.lastError, job.integrationId)].filter(Boolean) } }', context)), []);
 });
 
-test('the elements the hints focus exist: the resolve block of the wizard and the Jira scoped-token option', () => {
+test('the elements the hints focus exist: the resolve and transition-path blocks of the wizard and the Jira scoped-token option', () => {
   const ids: Record<string, Record<string, string>> = {};
   const parser = new Parser({ onopentag(_name, attrs) { if (attrs.id) ids[attrs.id] = attrs; } });
   parser.write(html);
@@ -429,6 +467,10 @@ test('the elements the hints focus exist: the resolve block of the wizard and th
   const block = html.slice(html.indexOf(`id="${RESOLVE_FIELDS_ID}"`), html.indexOf('<!-- STEP 5: Priority Matrix -->'));
   assert.ok(block.includes('Fields on resolve / close') && block.includes('x-model="wizardForm.freshBypassMandatoryOnResolve"'));
   assert.ok(html.indexOf(`id="${RESOLVE_FIELDS_ID}"`) > html.indexOf('<div x-show="wizardTab === \'statuses\'"'));
+  assert.equal(ids[TRANSITION_PATHS_ID].tabindex, '-1');
+  const paths = html.slice(html.indexOf(`id="${TRANSITION_PATHS_ID}"`), html.indexOf('<!-- STEP 5: Priority Matrix -->'));
+  assert.ok(paths.includes('Jira transition paths') && paths.includes('x-model="row.via[0]"'));
+  assert.ok(html.indexOf(`id="${TRANSITION_PATHS_ID}"`) > html.indexOf('<div x-show="wizardTab === \'statuses\'"'));
   assert.equal(ids[JIRA_API_GATEWAY_ID]['x-model'], 'connectionForm.apiGateway');
   assert.equal(ids[JIRA_API_GATEWAY_ID].type, 'checkbox');
 });

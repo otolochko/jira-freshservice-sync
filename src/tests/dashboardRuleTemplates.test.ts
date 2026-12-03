@@ -173,6 +173,34 @@ test('mergeAutoMap skips rows that are already mapped and keeps a single default
   assert.equal(app.wizardForm.priorityMappings[1]._auto, true);
 });
 
+test('a template keeps the direction of its status and priority rows and leaves the transition and closed-status lists alone (JFSHD-107)', () => {
+  const { app } = dashboard();
+  const kept = {
+    jiraTransitionFields: [{ jiraStatus: 'Done', field: 'resolution', value: 'Done' }],
+    jiraTransitionPaths: [{ jiraStatus: 'Done', via: ['In Progress'] }],
+    freshClosedStatuses: [6],
+  };
+  app.wizardForm = { direction: 'BIDIRECTIONAL', statusMappings: [], priorityMappings: [], fieldMappings: [], triggerFilters: {}, ...structuredClone(kept) };
+  app.wizardTemplateSnapshot = app.templateSectionsSnapshot();
+  app.applyRuleTemplate({ id: 't', rule: {
+    statusMappings: [{ jiraStatus: 'Waiting', freshStatus: 6, direction: 'FRESH_TO_JIRA' }],
+    priorityMappings: [{ jiraPriority: 'High', freshPriority: 3, direction: 'JIRA_TO_FRESH' }],
+  } });
+  assert.deepEqual(plain(app.wizardForm.statusMappings), [{ jiraStatus: 'Waiting', freshStatus: '6', direction: 'FRESH_TO_JIRA', isCreationDefault: false, isCustom: false }]);
+  assert.deepEqual(plain(app.wizardForm.priorityMappings), [{ jiraPriority: 'High', freshPriority: 3, direction: 'JIRA_TO_FRESH', isCustom: false }]);
+  for (const key of Object.keys(kept) as Array<keyof typeof kept>) assert.deepEqual(plain(app.wizardForm[key]), kept[key], key);
+});
+
+test('an auto-mapped custom Freshworks status code is kept and offered in its row', () => {
+  const { app } = dashboard();
+  app.wizardForm = { fieldMappings: [], statusMappings: [], priorityMappings: [] };
+  app.freshStatuses = [{ id: 2, name: 'Open' }, { id: 6, name: 'Waiting on Customer' }];
+  app.mergeAutoMap({ statusMappings: [{ jiraStatus: 'Waiting on Customer', freshStatus: 6, reason: 'Status name matches' }] });
+  const row = app.wizardForm.statusMappings[0];
+  assert.equal(row.freshStatus, '6');
+  assert.ok(app.getAvailableFreshStatuses(row.freshStatus).some((s: { id: number; name: string }) => s.id === 6 && s.name === 'Waiting on Customer'));
+});
+
 test('autoMapWizard names missing prerequisites and does not call the API', async () => {
   const { app, messages } = dashboard();
   app.wizardForm = { jiraConnectionId: '', freshConnectionId: 'f', jiraProjectKey: '', jiraIssueType: 'Task' };

@@ -124,6 +124,18 @@ const scenarios: Record<string, (app: any) => Promise<unknown> | unknown> = {
     return app.autoMapWizard();
   },
   saveWizardIntegration: app => { app.wizardForm = wizardRule(); return app.saveWizardIntegration(); },
+  // Status matrix lists (JFSHD-107): empty rows dropped, blank intermediate statuses removed, closed codes sorted and distinct.
+  'saveWizardIntegration status matrix': app => {
+    app.wizardForm = {
+      ...wizardRule(),
+      statusMappings: [{ jiraStatus: 'Done', freshStatus: '6', direction: 'JIRA_TO_FRESH', isCreationDefault: false }],
+      priorityMappings: [{ jiraPriority: 'High', freshPriority: 3, direction: '' }],
+      jiraTransitionFields: [{ jiraStatus: 'Done', field: 'resolution', value: 'Done' }, { jiraStatus: ' ', field: '', value: '' }, { jiraStatus: '', field: 'labels', value: '' }],
+      jiraTransitionPaths: [{ jiraStatus: 'Done', via: ['', 'In Progress'] }, { jiraStatus: ' ', via: ['', ''] }, { jiraStatus: '', via: ['Review'] }],
+      freshClosedStatuses: [7, 6, 7],
+    };
+    return app.saveWizardIntegration();
+  },
   'saveWizardIntegration duplicate': app => {
     app.openWizardDuplicate({ ...rule, jiraIssueType: 'Task', createdAt: '2026-01-01T00:00:00.000Z', updatedAt: '2026-01-02T00:00:00.000Z' });
     return app.saveWizardIntegration();
@@ -184,12 +196,23 @@ const EXPECTED: Record<string, { confirms: number; requests: Array<[string, stri
   testNotification: { confirms: 0, requests: [['POST', '/api/notifications/n%201/test']] },
   discardNotifications: { confirms: 1, requests: [['POST', '/api/notifications/discard']] },
   autoMapWizard: { confirms: 0, requests: [['POST', '/api/integrations/auto-map', { jiraConnectionId: 'j', freshConnectionId: 'f', jiraProjectKey: 'SD', jiraIssueType: 'Task', direction: 'BIDIRECTIONAL' }]] },
-  saveWizardIntegration: { confirms: 0, requests: [['POST', '/api/integrations', { name: 'Rule', jiraProjectKey: 'SD', jiraIssueType: 'Task', enabled: false, jiraConnectionId: null, freshConnectionId: null, statusMappings: [], priorityMappings: [], fieldMappings: [], triggerFilters: { jiraFilters: { all: [], newItems: [], synced: [] }, freshFilters: { all: [], newItems: [], synced: [] } }, freshResolveFields: [] }]] },
+  saveWizardIntegration: { confirms: 0, requests: [['POST', '/api/integrations', { name: 'Rule', jiraProjectKey: 'SD', jiraIssueType: 'Task', enabled: false, jiraConnectionId: null, freshConnectionId: null, statusMappings: [], priorityMappings: [], fieldMappings: [], triggerFilters: { jiraFilters: { all: [], newItems: [], synced: [] }, freshFilters: { all: [], newItems: [], synced: [] } }, freshResolveFields: [], jiraTransitionFields: [], jiraTransitionPaths: [], freshClosedStatuses: [] }]] },
+  // A partly filled row is sent so the server names what is missing; a priority row's empty direction is left out.
+  'saveWizardIntegration status matrix': { confirms: 0, requests: [['POST', '/api/integrations', {
+    name: 'Rule', jiraProjectKey: 'SD', jiraIssueType: 'Task', enabled: false, jiraConnectionId: null, freshConnectionId: null,
+    statusMappings: [{ jiraStatus: 'Done', freshStatus: '6', direction: 'JIRA_TO_FRESH', isCreationDefault: false }],
+    priorityMappings: [{ jiraPriority: 'High', freshPriority: 3 }], fieldMappings: [],
+    triggerFilters: { jiraFilters: { all: [], newItems: [], synced: [] }, freshFilters: { all: [], newItems: [], synced: [] } }, freshResolveFields: [],
+    jiraTransitionFields: [{ jiraStatus: 'Done', field: 'resolution', value: 'Done' }, { jiraStatus: '', field: 'labels', value: '' }],
+    jiraTransitionPaths: [{ jiraStatus: 'Done', via: ['In Progress'] }, { jiraStatus: '', via: ['Review'] }],
+    freshClosedStatuses: [6, 7],
+  }]] },
   // A copy is a new rule: no id (an id would overwrite the original), no timestamps, "(copy)" and disabled.
   'saveWizardIntegration duplicate': { confirms: 0, requests: [['POST', '/api/integrations', {
     name: 'Rule (copy)', jiraProjectKey: 'SD', jiraIssueType: 'Task', enabled: false, jiraConnectionId: 'j', freshConnectionId: 'f',
     direction: 'BIDIRECTIONAL', conflictResolution: 'LAST_WINS', technicalSignaturesEnabled: true, jiraUnflaggedCommentVisibility: 'INTERNAL',
-    freshResolveFields: [], freshBypassMandatoryOnResolve: false, workingOnWeekends: true, pollingIntervalSeconds: 120, resyncChecks: false,
+    freshResolveFields: [], freshBypassMandatoryOnResolve: false, jiraTransitionFields: [], jiraTransitionPaths: [], freshClosedStatuses: [],
+    workingOnWeekends: true, pollingIntervalSeconds: 120, resyncChecks: false,
     linkedSweep: { activeEnabled: true, activeIntervalMinutes: 15, closedEnabled: true, closedIntervalMinutes: 1440 },
     statusMappings: [], priorityMappings: [], userSync: { autoMapByEmail: true, userMappings: [] }, issueLinking: { syncRemoteLinks: true },
     subtaskSync: { enabled: false, jiraSubtaskTypeName: 'Sub-task' }, fieldMappings: [],

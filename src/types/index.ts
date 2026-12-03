@@ -117,6 +117,23 @@ export interface FreshResolveField {
   value: string;
 }
 
+/** A field sent with the Jira transition into `jiraStatus` (Freshworks -> Jira updates and creations). */
+export interface JiraTransitionField {
+  /** Destination Jira status name, case-insensitive. Applies to every transition into it, intermediate steps included. */
+  jiraStatus: string;
+  /** Jira field id as on the transition screen: `resolution`, `assignee`, `customfield_10116`. */
+  field: string;
+  /** Text shaped by the transition screen's field schema; a JSON object or array is sent as is. `{{freshId}}` is replaced with the ticket id. */
+  value: string;
+}
+
+/** Intermediate statuses walked, in order, when the Jira workflow has no direct transition into `jiraStatus`. */
+export interface JiraTransitionPath {
+  jiraStatus: string;
+  /** One or two intermediate status names (at most three transitions in total). */
+  via: string[];
+}
+
 export interface FieldMapping {
   id?: string;
   jiraField: string;
@@ -200,6 +217,13 @@ export interface IntegrationRule {
   freshResolveFields?: FreshResolveField[]; // Sent with that status; never overwrites a value already in the ticket
   freshBypassMandatoryOnResolve?: boolean; // Freshservice only: send bypass_mandatory=true (admin API key)
 
+  // Freshworks -> Jira status transitions
+  jiraTransitionFields?: JiraTransitionField[]; // Sent with the transition into a status; only fields on its screen, never overwriting a value
+  jiraTransitionPaths?: JiraTransitionPath[]; // Intermediate statuses used when no direct transition exists
+
+  /** Custom Freshworks status codes the linked sweep counts as closed, besides Resolved (4) and Closed (5). */
+  freshClosedStatuses?: number[];
+
   // Filtering
   filterJiraJql?: string; // JQL query
   triggerFilters?: TriggerFiltersConfig;
@@ -274,6 +298,11 @@ export interface SyncLinkMetadata {
   creationRecoveryNeedsReview?: true;
   /** The Jira issue exists but its initial status transition has not run yet. */
   pendingPostCreate?: boolean;
+  /**
+   * A configured Jira transition path stopped part way: the Jira status it was moving to. The next Freshworks -> Jira
+   * run finishes it into the status the ticket maps to then.
+   */
+  pendingJiraTransition?: string;
   /** The Jira issue was created without its inline images; the hash is the description it was created with. */
   pendingJiraDescription?: { expectedHash: string };
   /** Keys (`omittedImageKey`) of the Freshworks description images left out of the Jira description as `[Image omitted]`, in order. */
@@ -296,6 +325,7 @@ export type PendingWork =
   | { kind: 'NEEDS_REVIEW' }
   | { kind: 'CREATION_RECOVERY'; direction: 'JIRA_TO_FRESH' | 'FRESH_TO_JIRA' }
   | { kind: 'POST_CREATE' }
+  | { kind: 'JIRA_TRANSITION' }
   | { kind: 'JIRA_DESCRIPTION' }
   | { kind: 'MARKER_CLEANUP'; target: 'JIRA' | 'FRESH' }
   | { kind: 'JIRA_FIELDS'; fields: string[] };

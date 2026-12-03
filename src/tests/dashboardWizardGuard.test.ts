@@ -20,7 +20,8 @@ function metadata(url: string): unknown {
   if (url.startsWith('/api/jira/priorities')) return { priorities: [{ id: 1, name: 'High' }] };
   if (url.startsWith('/api/jira/project/')) return { fields: [{ id: 'summary', name: 'Summary' }], issueTypes: [{ id: '1', name: 'Task', subtask: false }] };
   if (url.startsWith('/api/fresh/metadata')) {
-    return { fields: [{ name: 'ticket_type', label: 'Type', choices: ['Incident'] }], departments: [{ id: 5, name: 'IT' }], groups: [{ id: 7, name: 'Ops' }] };
+    return { fields: [{ name: 'ticket_type', label: 'Type', choices: ['Incident'] }], departments: [{ id: 5, name: 'IT' }], groups: [{ id: 7, name: 'Ops' }],
+      statuses: [{ id: 2, name: 'Open' }, { id: 4, name: 'Resolved' }, { id: 6, name: 'Waiting on Customer' }] };
   }
   if (url.startsWith('/api/integrations/templates')) return { templates: [{ id: 't1', name: 'Template' }] };
   return { success: true };
@@ -109,6 +110,7 @@ test('what the editor writes by itself, or the save drops anyway, is not a chang
   assert.ok(d.requests.some(r => r.url.startsWith('/api/fresh/metadata')));
   assert.equal(d.app.jiraProjects.length, 1);
   assert.equal(d.app.freshGroups.length, 1);
+  assert.equal(d.app.freshStatuses.length, 3);
   assert.equal(d.app.isWizardDirty(), false);
 
   // The field settings dialog fills the row's defaults when it opens; Cancel or an unchanged Save is no change.
@@ -135,6 +137,51 @@ test('what the editor writes by itself, or the save drops anyway, is not a chang
   await d.app.requestCloseWizard();
   assert.deepEqual(d.asked, []);
   assert.equal(d.app.wizardOpen, false);
+});
+
+test('Status matrix: an unset direction set to both directions, the custom toggles and empty rows are no change (JFSHD-107)', async () => {
+  const d = dashboard({ answer: false });
+  // Saved rows carry no direction (BIDIRECTIONAL), and a code the connection does not list.
+  d.app.openWizardEdit({ ...savedRule(), statusMappings: [{ jiraStatus: 'Done', freshStatus: 9, isCreationDefault: true }, { jiraStatus: 'To Do', freshStatus: 2 }],
+    jiraTransitionPaths: [{ jiraStatus: 'Done', via: ['In Progress'] }], freshClosedStatuses: [9, 6] });
+  await flush();
+  assert.equal(d.app.isWizardDirty(), false, 'metadata with statuses loaded; nothing inferred into the rows');
+  assert.deepEqual(plain(d.app.wizardForm.statusMappings[0]), { jiraStatus: 'Done', freshStatus: 9, isCreationDefault: true });
+
+  d.app.wizardForm.statusMappings[0].direction = 'BIDIRECTIONAL';
+  d.app.wizardForm.priorityMappings[0].direction = 'BIDIRECTIONAL';
+  d.app.wizardForm.statusMappings[1].isFreshCustom = true;
+  d.app.wizardForm.statusMappings[1].freshStatus = '2';
+  d.app.addJiraTransitionFieldRow();
+  d.app.addJiraTransitionPathRow();
+  d.app.wizardForm.jiraTransitionPaths[0].via.push(' ');
+  d.app.wizardForm.freshClosedStatuses = [6, 9, 6];
+  assert.equal(d.app.isWizardDirty(), false);
+  assert.equal('isFreshCustom' in plain(d.app.wizardForm.statusMappings[1]), true, 'the form keeps its editor flag');
+
+  d.app.wizardForm.statusMappings[1].direction = 'FRESH_TO_JIRA';
+  await d.app.requestCloseWizard();
+  assert.deepEqual(d.asked.at(-1).details, ['Changed: Status matrix']);
+  d.app.wizardForm.statusMappings[1].direction = undefined;
+  d.app.wizardForm.priorityMappings[0].direction = 'JIRA_TO_FRESH';
+  await d.app.requestCloseWizard();
+  assert.deepEqual(d.asked.at(-1).details, ['Changed: Priority matrix']);
+  d.app.wizardForm.priorityMappings[0].direction = '';
+  assert.equal(d.app.isWizardDirty(), false);
+
+  for (const change of [
+    (f: any) => { f.jiraTransitionFields[0].field = 'resolution'; },
+    (f: any) => { f.jiraTransitionPaths[0].via[1] = 'Review'; },
+    (f: any) => { f.freshClosedStatuses.push(12); },
+    (f: any) => { f.statusMappings[1].freshStatus = '6'; },
+  ]) {
+    const before = JSON.stringify(d.app.wizardForm);
+    change(d.app.wizardForm);
+    await d.app.requestCloseWizard();
+    assert.deepEqual(d.asked.at(-1).details, ['Changed: Status matrix'], String(change));
+    d.app.wizardForm = JSON.parse(before);
+    assert.equal(d.app.isWizardDirty(), false);
+  }
 });
 
 test('making the row that is already the creation default the default again is no change, also when the other rows carry no flag', async () => {

@@ -1,6 +1,6 @@
 // Types of the rule editor (wizard). The form keeps values the way its inputs hold them: ids as strings,
-// '' for unset, and editor-only fields (`isCustom`, `_auto`, `reason`) on mapping rows, stripped on save.
-import type { FreshResolveField, LinkedSweepConfig } from '../../dto.js';
+// '' for unset, and editor-only fields (`isCustom`, `isFreshCustom`, `_auto`, `reason`) on mapping rows, stripped on save.
+import type { FreshResolveField, JiraTransitionField, JiraTransitionPath, LinkedSweepConfig } from '../../dto.js';
 
 /** An id/name pair of a picker (fields, departments, groups, issue types). */
 export interface IdName {
@@ -19,16 +19,28 @@ export interface FieldOption {
 export interface StatusRow {
   jiraStatus: string;
   freshStatus: string;
+  /** BIDIRECTIONAL when unset. */
+  direction?: string;
   isCreationDefault: boolean;
   isCustom?: boolean;
+  /** The Freshworks status is typed as a number instead of picked from the list. */
+  isFreshCustom?: boolean;
   [key: string]: unknown;
 }
 
 export interface PriorityRow {
   jiraPriority: string;
   freshPriority: number;
+  /** BIDIRECTIONAL when unset. */
+  direction?: string;
   isCustom?: boolean;
   [key: string]: unknown;
+}
+
+/** A Freshworks ticket status: its code and label. */
+export interface FreshStatus {
+  id: number;
+  name: string;
 }
 
 export interface ValueMappingRow {
@@ -90,6 +102,9 @@ export interface WizardForm {
   priorityMappings: PriorityRow[];
   fieldMappings: FieldRow[];
   freshResolveFields: FreshResolveField[];
+  jiraTransitionFields: JiraTransitionField[];
+  jiraTransitionPaths: JiraTransitionPath[];
+  freshClosedStatuses: number[];
   triggerFilters?: EditorTriggerFilters;
   userSync: { autoMapByEmail?: boolean; userMappings?: unknown[]; [key: string]: unknown };
   issueLinking: { syncRemoteLinks?: boolean; [key: string]: unknown };

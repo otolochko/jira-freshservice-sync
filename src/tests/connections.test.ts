@@ -1059,7 +1059,11 @@ test('metadata routes require the connectionId of a connection of the right type
   t.mock.method(JiraClient.prototype, 'getAllPriorities', async () => [{ name: 'High' }]);
   t.mock.method(JiraClient.prototype, 'getProjectFieldsAndStatuses', async () => ({ statuses: [], issueTypes: [] }));
   t.mock.method(JiraClient.prototype, 'getAssignableUsers', async () => []);
-  t.mock.method(FreshClient.prototype, 'getTicketFields', async () => []);
+  const ticketFields = [
+    { name: 'subject', label: 'Subject' },
+    { name: 'status', label: 'Status', choices: [{ id: 3, value: 'Pending' }, { id: 2, value: 'Open' }, { id: 6, value: 'On hold' }] }
+  ];
+  t.mock.method(FreshClient.prototype, 'getTicketFields', async () => ticketFields);
   t.mock.method(FreshClient.prototype, 'getAgents', async () => []);
   t.mock.method(FreshClient.prototype, 'getDepartments', async () => []);
   t.mock.method(FreshClient.prototype, 'getGroups', async () => []);
@@ -1077,7 +1081,13 @@ test('metadata routes require the connectionId of a connection of the right type
     assert.equal(wrong.json().error, url.startsWith('/api/jira') ? 'connectionId does not refer to a Jira connection' : 'connectionId does not refer to a Freshworks connection');
   }
   for (const url of jiraUrls) assert.equal((await f.call('GET', `${url}?connectionId=${ids.jiraConnectionId}`)).statusCode, 200, url);
-  assert.equal((await f.call('GET', `/api/fresh/metadata?connectionId=${ids.freshConnectionId}`)).statusCode, 200);
+  const freshMetadata = await f.call('GET', `/api/fresh/metadata?connectionId=${ids.freshConnectionId}`);
+  assert.equal(freshMetadata.statusCode, 200);
+  // The status choices are offered beside the unchanged raw fields.
+  assert.deepEqual(freshMetadata.json(), {
+    fields: ticketFields, agents: [], departments: [], groups: [],
+    statuses: [{ id: 2, name: 'Open' }, { id: 3, name: 'Pending' }, { id: 6, name: 'On hold' }]
+  });
 
   // The metadata of the requested connection is read, not of a global one.
   const second = addJiraConnection(f.db, { config: { baseUrl: 'https://second.atlassian.net' } });

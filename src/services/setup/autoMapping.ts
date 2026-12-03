@@ -61,6 +61,36 @@ export function choiceLabels(choices: unknown): string[] {
   return labels;
 }
 
+/**
+ * Statuses offered by the Freshworks `status` ticket field, sorted by code: Freshservice `[{ id, value }]`,
+ * Freshdesk `{ "<id>": [agentLabel, customerLabel] }` (the agent label is used), `[[id, label]]` or `{ "<id>": label }`.
+ * Only positive integer codes with a label are kept, each once; `[]` when the field is absent.
+ */
+export function freshStatusChoices(fields: unknown): Array<{ id: number; name: string }> {
+  const field = Array.isArray(fields) ? fields.find(item => item?.name === 'status') : undefined;
+  const choices: unknown = field?.choices;
+  const entries: Array<[unknown, unknown]> = [];
+  if (Array.isArray(choices)) {
+    for (const item of choices) {
+      if (Array.isArray(item)) entries.push([item[0], item.slice(1)]);
+      else if (item && typeof item === 'object') {
+        const record = item as Record<string, unknown>;
+        entries.push([record.id, ['value', 'label', 'name'].map(key => record[key])]);
+      }
+    }
+  } else if (choices && typeof choices === 'object') {
+    for (const [id, value] of Object.entries(choices)) entries.push([id, Array.isArray(value) ? value : [value]]);
+  }
+  const statuses = new Map<number, string>();
+  for (const [rawId, labels] of entries) {
+    const id = typeof rawId === 'string' && /^\d+$/.test(rawId.trim()) ? Number(rawId) : rawId;
+    const name = (labels as unknown[]).find((label): label is string => typeof label === 'string' && label.trim().length > 0);
+    if (typeof id !== 'number' || !Number.isSafeInteger(id) || id < 1 || name === undefined || statuses.has(id)) continue;
+    statuses.set(id, name.trim());
+  }
+  return [...statuses].sort((a, b) => a[0] - b[0]).map(([id, name]) => ({ id, name }));
+}
+
 const freshLabel = (field: any): string => String(field?.label || field?.name || '');
 /** Freshdesk marks custom fields with `default: false`, Freshservice with `default_field: false`. */
 const isFreshCustom = (field: any): boolean =>
@@ -168,11 +198,21 @@ const STATUS_KEYWORDS: Array<[number, string[]]> = [
 ];
 const CATEGORY_CODES: Record<string, number> = { 'to do': 2, new: 2, 'in progress': 3, indeterminate: 3, done: 4 };
 
-/** Maps Jira statuses to Freshworks codes 2-5, preferred status first for each code (Fresh to Jira uses the first row). */
+/**
+ * Maps Jira statuses to Freshworks codes, preferred status first for each code (Fresh to Jira uses the first row).
+ * A Freshworks status (custom ones included, see `freshStatusChoices`) with the same normalized name wins;
+ * otherwise keywords and the Jira status category pick one of the default codes 2-5.
+ */
 export function suggestStatusMappings(
-  jiraStatuses: Array<{ name: string; category?: string }>
+  jiraStatuses: Array<{ name: string; category?: string }>,
+  freshStatuses: Array<{ id: number; name: string }> = []
 ): { mappings: StatusSuggestion[]; skipped: SkippedSuggestion[] } {
   const skipped: SkippedSuggestion[] = [];
+  const freshByName = new Map<string, { id: number; name: string }>();
+  for (const status of freshStatuses) {
+    const key = normalizeName(status.name);
+    if (key && !freshByName.has(key)) freshByName.set(key, status);
+  }
   const ranked: Array<{ code: number; rank: number; index: number; row: StatusSuggestion }> = [];
   const seen = new Set<string>();
   (jiraStatuses || []).forEach((status, index) => {
@@ -180,6 +220,11 @@ export function suggestStatusMappings(
     if (!name || seen.has(name.toLowerCase())) return;
     seen.add(name.toLowerCase());
     const normalized = normalizeName(name);
+    const named = freshByName.get(normalized);
+    if (named) {
+      ranked.push({ code: named.id, rank: 0, index, row: { jiraStatus: name, freshStatus: String(named.id), reason: `Status name "${name}" matches Freshworks status "${named.name}"` } });
+      return;
+    }
     const keyword = STATUS_KEYWORDS.find(([, words]) => phrase(normalized, words));
     const categoryCode = CATEGORY_CODES[normalizeName(status.category ?? '')];
     const code = keyword?.[0] ?? categoryCode;

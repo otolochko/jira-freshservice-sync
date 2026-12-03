@@ -1,5 +1,5 @@
 import type { App } from '../../app.js';
-import type { IdName } from './types.js';
+import type { FreshStatus, IdName } from './types.js';
 
 /** A choice of an interval select. */
 export interface IntervalOption {
@@ -103,6 +103,19 @@ export function wizardOptionsPart() {
       return options;
     },
 
+    /**
+     * The checkboxes of "Custom statuses counted as closed": the connection's custom statuses (code 6 and up) and every
+     * saved code that is not among them, so it can be unchecked; sorted by code.
+     */
+    get wizardFreshClosedStatusOptions(): FreshStatus[] {
+      const loaded = this.freshStatuses.length > 0;
+      const options = this.freshStatuses.filter(s => s.id >= 6);
+      for (const value of this.wizardForm.freshClosedStatuses || []) {
+        const code = Number(value);
+        if (Number.isInteger(code) && !options.some(o => o.id === code)) options.push({ id: code, name: 'Status ' + code + (loaded ? ' (not found)' : '') });
+      }
+      return options.sort((a, b) => a.id - b.id);
+    },
     get wizardFreshGroupOptions(): IdName[] {
       return this.withCurrentIdOption(this.freshGroups, this.wizardForm.freshGroupId);
     },

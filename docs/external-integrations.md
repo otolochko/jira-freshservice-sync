@@ -72,8 +72,8 @@ Authentication uses HTTP Basic Auth with an Atlassian account email address and 
 | **Issues** | `GET` | `/rest/api/3/issue/{key}` | [`getIssue()`](../src/services/jira/jiraClient.ts) | Retrieves full issue details with expanded schema and rendered fields |
 | **Issues** | `POST` | `/rest/api/3/issue` | [`createIssue()`](../src/services/jira/jiraClient.ts) | Creates a standard issue or subtask |
 | **Issues** | `PUT` | `/rest/api/3/issue/{key}` | [`updateIssue()`](../src/services/jira/jiraClient.ts) | Updates fields and/or ADF description |
-| **Transitions** | `GET` | `/rest/api/3/issue/{key}/transitions` | [`getTransitions()`](../src/services/jira/jiraClient.ts) | Retrieves available workflow transitions for an issue |
-| **Transitions** | `POST` | `/rest/api/3/issue/{key}/transitions` | [`transitionIssueToStatus()`](../src/services/jira/jiraClient.ts) | Executes state transition |
+| **Transitions** | `GET` | `/rest/api/3/issue/{key}/transitions` | [`getTransitions()`](../src/services/jira/jiraClient.ts) | Retrieves available workflow transitions for an issue; with `expand=transitions.fields` (option `expandFields`) also each transition's screen fields |
+| **Transitions** | `POST` | `/rest/api/3/issue/{key}/transitions` | [`transitionIssueToStatus()`](../src/services/jira/jiraClient.ts), [`transitionIssue()`](../src/services/jira/jiraClient.ts) | Executes a state transition, by destination status name or by transition id with screen fields |
 | **Remote Links**| `POST` | `/rest/api/3/issue/{key}/remotelink` | [`createRemoteLink()`](../src/services/jira/jiraClient.ts) | Registers an external clickable link to Freshworks ticket |
 | **Search** | `POST` | `/rest/api/3/search/jql` (fallback `/rest/api/3/search`) | [`searchIssues()`](../src/services/jira/jiraClient.ts) | Executes cursor-based Cloud search (`nextPageToken`), falling back to offsets on HTTP 404/405 |
 | **Search** | `POST` | `/rest/api/3/search/approximate-count` | `countIssues()` | Estimates Cloud totals; falls back to legacy search with `maxResults=0`; fallback errors propagate to the caller |
@@ -110,6 +110,20 @@ When creating issues, subtasks, or updates:
    - Fetches available transitions via `GET /rest/api/3/issue/{key}/transitions`.
    - Matches target status name against `t.to.name` or `t.name`.
    - Posts `POST /rest/api/3/issue/{key}/transitions` with `{ transition: { id: target.id } }`.
+
+   This is used whenever the rule has no transition fields or path for the status, and always for sub-tasks. With [`jiraTransitionFields` or `jiraTransitionPaths`](configuration.md#352-jira-transition-fields-jiratransitionfields), [`transitionJiraIssue`](../src/services/sync/jiraTransitions.ts) instead:
+   - Reads the issue once (`GET /rest/api/3/issue/{key}`) for its status and field values.
+   - Fetches `GET /rest/api/3/issue/{key}/transitions?expand=transitions.fields` (the `expand` only when field rows apply). Each transition then lists its screen fields:
+     ```json
+     { "id": "111", "name": "Resolve", "to": { "name": "Completed", "statusCategory": { "key": "done" } }, "hasScreen": true,
+       "fields": { "resolution": { "required": true, "schema": { "type": "resolution", "system": "resolution" },
+                                   "allowedValues": [{ "id": "10005", "name": "As Design" }] } } }
+     ```
+   - Picks one of the transitions into the status, shapes the configured values by each field's `schema` and `allowedValues`, and posts them with it via [`transitionIssue()`](../src/services/jira/jiraClient.ts) (the `fields` key is omitted when nothing is sent):
+     ```json
+     { "transition": { "id": "111" }, "fields": { "resolution": { "id": "10005" } } }
+     ```
+   - Without a direct transition, walks the rule's intermediate statuses: one `GET …/transitions` and one `POST …/transitions` per step, at most three steps, re-reading the issue only when a later screen has a configured field. See [Sync Engine §5](sync-engine.md#5-status-mapping).
 
 ---
 
@@ -203,7 +217,7 @@ Freshworks uses HTTP Basic Authentication where the **API Key** serves as the us
 
 | Category | HTTP Method | Endpoint | Source Method | Description |
 | :--- | :--- | :--- | :--- | :--- |
-| **Metadata** | `GET` | `/api/v2/ticket_form_fields` (Freshservice) or `/api/v2/ticket_fields` (Freshdesk) | [`getTicketFields()`](../src/services/freshservice/freshClient.ts) | Lists all ticket schema fields, choices, and custom field keys; empty on 403 (or 403/404 from the 404 fallback), other errors propagate |
+| **Metadata** | `GET` | `/api/v2/ticket_form_fields` (Freshservice) or `/api/v2/ticket_fields` (Freshdesk) | [`getTicketFields()`](../src/services/freshservice/freshClient.ts) | Lists all ticket schema fields, choices, and custom field keys; empty on 403 (or 403/404 from the 404 fallback), other errors propagate. The `status` field's choices (Freshservice `[{ id, value }]`, Freshdesk `{ "<code>": [agentLabel, customerLabel] }`) give the account's statuses, custom ones included |
 | **Metadata** | `GET` | `/api/v2/agents` | [`getAgents()`](../src/services/freshservice/freshClient.ts) | Fetches list of agents for assignee mapping; returns `[]` only on 403/404, other errors propagate |
 | **Metadata** | `GET` | `/api/v2/departments`| [`getDepartments()`](../src/services/freshservice/freshClient.ts) | Lists departments for ticket routing; returns `[]` only on 403/404, other errors propagate |
 | **Metadata** | `GET` | `/api/v2/groups` | [`getGroups()`](../src/services/freshservice/freshClient.ts) | Lists agent groups for team routing; returns `[]` only on 403/404, other errors propagate |
@@ -477,7 +491,7 @@ if (lastSent && now - lastSent < DEDUPE_MS) { // 120_000
 
 | Integration Area | Source Code Path | Key Classes & Methods |
 | :--- | :--- | :--- |
-| **Jira REST Client** | [`src/services/jira/jiraClient.ts`](../src/services/jira/jiraClient.ts) | [`JiraClient`](../src/services/jira/jiraClient.ts), [`createIssue`](../src/services/jira/jiraClient.ts), [`transitionIssueToStatus`](../src/services/jira/jiraClient.ts), [`createRemoteLink`](../src/services/jira/jiraClient.ts) |
+| **Jira REST Client** | [`src/services/jira/jiraClient.ts`](../src/services/jira/jiraClient.ts) | [`JiraClient`](../src/services/jira/jiraClient.ts), [`createIssue`](../src/services/jira/jiraClient.ts), [`transitionIssueToStatus`](../src/services/jira/jiraClient.ts), [`transitionIssue`](../src/services/jira/jiraClient.ts), [`createRemoteLink`](../src/services/jira/jiraClient.ts) |
 | **Freshworks REST Client**| [`src/services/freshservice/freshClient.ts`](../src/services/freshservice/freshClient.ts) | [`FreshClient`](../src/services/freshservice/freshClient.ts), [`createTicket`](../src/services/freshservice/freshClient.ts), [`addNote`](../src/services/freshservice/freshClient.ts), [`createTask`](../src/services/freshservice/freshClient.ts) |
 | **ADF Translator** | [`src/services/jira/adfHelper.ts`](../src/services/jira/adfHelper.ts) | [`adfToHtml`](../src/services/jira/adfHelper.ts), [`adfToText`](../src/services/jira/adfHelper.ts), [`textToAdf`](../src/services/jira/adfHelper.ts) |
 | **Alert Service** | [`src/services/notifications/alertService.ts`](../src/services/notifications/alertService.ts) | [`AlertService`](../src/services/notifications/alertService.ts), [`sendFailureAlert`](../src/services/notifications/alertService.ts), [`sendTestAlert`](../src/services/notifications/alertService.ts) |

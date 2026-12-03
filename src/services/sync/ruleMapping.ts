@@ -26,12 +26,12 @@ export async function resolveJiraToFreshValues(
   const rawStatus = issue.fields?.status?.name || '';
   const rawPriority = issue.fields?.priority?.name || '';
 
-  // Explicit Fresh field mappings take precedence over implicit Jira resolvers,
-  // even when their direction or create lifecycle currently disables them.
-  const hasExplicitFreshStandardMapping = (field: string) => integration.fieldMappings.some(mapping => {
+  // Explicit Fresh field mappings take precedence over implicit Jira resolvers, even when their create/update
+  // switch is off; a Freshworks -> Jira mapping does so only for its default pair (see findPreferredFieldMapping).
+  const hasExplicitFreshStandardMapping = (field: string) => Boolean(findPreferredFieldMapping(integration.fieldMappings, 'JIRA_TO_FRESH', isCreate, mapping => {
     const classified = classifyFreshField(mapping.freshField);
     return classified.kind === 'standard' && classified.key === field;
-  });
+  }));
 
   // Resolve user / assignee mapping unless an explicit responder mapping owns it.
   const mappedResponderId = hasExplicitFreshStandardMapping('responder_id')

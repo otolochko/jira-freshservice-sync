@@ -9,7 +9,8 @@ const WIZARD_SECTIONS: Array<[label: string, keys: string[]]> = [
   ['Features & subtasks', ['syncComments', 'syncInternalNotes', 'syncAttachments', 'syncInlineImages', 'technicalSignaturesEnabled',
     'jiraUnflaggedCommentVisibility', 'issueLinking', 'userSync', 'subtaskSync']],
   ['Trigger filters', ['triggerFilters']],
-  ['Status matrix', ['statusMappings', 'freshResolveFields', 'freshBypassMandatoryOnResolve']],
+  ['Status matrix', ['statusMappings', 'freshResolveFields', 'freshBypassMandatoryOnResolve', 'jiraTransitionFields', 'jiraTransitionPaths',
+    'freshClosedStatuses']],
   ['Priority matrix', ['priorityMappings']],
   ['Field mappings', ['fieldMappings']]
 ];
@@ -33,18 +34,20 @@ function canonical(value: unknown): string {
 }
 
 /**
- * The save payload without what the editor writes on its own: the `isCustom` flag of mapping rows (a picker mode), the
- * `isCreationDefault: false` that setCreationDefault writes on the other status rows (read like a missing flag) and
- * the field-mapping defaults that opening the field settings fills in (both flags true; an empty value mapping is
- * already dropped by `canonical`).
+ * The save payload without what the editor writes on its own: the `isCustom` and `isFreshCustom` flags of mapping rows
+ * (picker modes), the `isCreationDefault: false` that setCreationDefault writes on the other status rows (read like a
+ * missing flag), a status or priority direction set to BIDIRECTIONAL (what an unset one means) and the field-mapping
+ * defaults that opening the field settings fills in (both flags true; an empty value mapping is already dropped by
+ * `canonical`).
  */
 function comparable(payload: Record<string, unknown>): Record<string, unknown> {
   const rows = (list: unknown): Array<Record<string, unknown>> =>
-    (Array.isArray(list) ? list as Array<Record<string, unknown>> : []).map(({ isCustom: _isCustom, ...row }) => row);
+    (Array.isArray(list) ? list as Array<Record<string, unknown>> : []).map(({ isCustom: _isCustom, isFreshCustom: _isFreshCustom, ...row }) => row);
+  const withDirection = (row: Record<string, unknown>) => ({ ...row, direction: row.direction || 'BIDIRECTIONAL' });
   return {
     ...payload,
-    statusMappings: rows(payload.statusMappings).map(row => ({ ...row, isCreationDefault: !!row.isCreationDefault })),
-    priorityMappings: rows(payload.priorityMappings),
+    statusMappings: rows(payload.statusMappings).map(row => withDirection({ ...row, isCreationDefault: !!row.isCreationDefault })),
+    priorityMappings: rows(payload.priorityMappings).map(withDirection),
     fieldMappings: rows(payload.fieldMappings).map(row => ({ ...row, syncOnCreate: row.syncOnCreate ?? true, syncOnUpdate: row.syncOnUpdate ?? true }))
   };
 }
@@ -53,20 +56,30 @@ function comparable(payload: Record<string, unknown>): Record<string, unknown> {
 export function wizardSavePart(api: ApiClient) {
   return {
     /**
-     * The body of POST /api/integrations for the form: editor-only row fields removed, trigger filters trimmed, unset
-     * connections null and empty resolve-field rows dropped. The unsaved-changes guard compares the same body.
+     * The body of POST /api/integrations for the form: editor-only row fields removed, an empty status or priority
+     * direction left out, trigger filters trimmed, unset connections null, empty resolve-field, transition-field and
+     * transition-path rows dropped (a partly filled row is sent, so the server names what is missing), blank
+     * intermediate statuses removed, and the closed status codes as sorted, distinct numbers. The unsaved-changes guard
+     * compares the same body.
      */
     wizardPayload(): Record<string, unknown> {
       const stripAuto = (rows: Array<Record<string, unknown>> | undefined) => (rows || []).map(({ _auto, reason: _reason, ...row }) => row);
+      const dropEmptyDirection = (rows: Array<Record<string, unknown>>) => rows.map(({ direction, ...row }) => (direction ? { ...row, direction } : row));
+      const filled = (value: unknown) => String(value ?? '').trim() !== '';
       return {
         ...this.wizardForm,
-        statusMappings: stripAuto(this.wizardForm.statusMappings),
-        priorityMappings: stripAuto(this.wizardForm.priorityMappings),
+        statusMappings: dropEmptyDirection(stripAuto(this.wizardForm.statusMappings)),
+        priorityMappings: dropEmptyDirection(stripAuto(this.wizardForm.priorityMappings)),
         fieldMappings: stripAuto(this.wizardForm.fieldMappings),
         triggerFilters: this.triggerFiltersPayload(),
         jiraConnectionId: this.wizardForm.jiraConnectionId || null,
         freshConnectionId: this.wizardForm.freshConnectionId || null,
-        freshResolveFields: (this.wizardForm.freshResolveFields || []).filter(row => row.field.trim() || row.value.trim())
+        freshResolveFields: (this.wizardForm.freshResolveFields || []).filter(row => row.field.trim() || row.value.trim()),
+        jiraTransitionFields: (this.wizardForm.jiraTransitionFields || []).filter(row => filled(row.jiraStatus) || filled(row.field) || filled(row.value)),
+        jiraTransitionPaths: (this.wizardForm.jiraTransitionPaths || [])
+          .filter(row => filled(row.jiraStatus) || (row.via || []).some(filled))
+          .map(row => ({ ...row, via: (row.via || []).filter(filled) })),
+        freshClosedStatuses: [...new Set((this.wizardForm.freshClosedStatuses || []).map(Number))].sort((a, b) => a - b)
       };
     },
 
@@ -175,6 +188,8 @@ export function wizardSavePart(api: ApiClient) {
           const baseMessage = err.error || 'Failed to save integration rule';
           const fullMessage = details.length ? `${baseMessage} (${details.join('; ')})` : baseMessage;
           if (/connection|jiraProjectKey|jiraIssueType/i.test(fullMessage)) this.wizardTab = 'general';
+          else if (/statusMappings|freshResolveFields|jiraTransitionFields|jiraTransitionPaths|freshClosedStatuses/.test(fullMessage)) this.wizardTab = 'statuses';
+          else if (/priorityMappings/.test(fullMessage)) this.wizardTab = 'priorities';
           throw new Error(fullMessage);
         }
         // Saved: close directly, without the unsaved-changes question.

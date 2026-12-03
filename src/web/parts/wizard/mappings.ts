@@ -3,7 +3,15 @@ import { plural } from '../confirm.js';
 import { defaultFreshFields, defaultJiraFields } from './catalogues.js';
 import type { FieldOption, FieldRow } from './types.js';
 
-/** Mapping rows of the rule editor: statuses, priorities, fields with their value mappings and settings, and resolve fields. */
+/** The most rows or codes the API accepts in each Status matrix list (src/routes/api.ts); the add buttons stop there. */
+export const MAX_TRANSITION_FIELD_ROWS = 20;
+export const MAX_TRANSITION_PATH_ROWS = 20;
+export const MAX_CLOSED_STATUSES = 50;
+
+/**
+ * Mapping rows of the rule editor: statuses, priorities, fields with their value mappings and settings, resolve fields,
+ * Jira transition fields and paths, and the custom Freshworks statuses counted as closed.
+ */
 export function wizardMappingsPart() {
   return {
     fieldSettingsModalOpen: false,
@@ -21,6 +29,34 @@ export function wizardMappingsPart() {
     },
     removeFreshResolveFieldRow(idx: number): void {
       this.wizardForm.freshResolveFields.splice(idx, 1);
+    },
+    addJiraTransitionFieldRow(): void {
+      if (this.wizardForm.jiraTransitionFields.length >= MAX_TRANSITION_FIELD_ROWS) return;
+      this.wizardForm.jiraTransitionFields.push({ jiraStatus: '', field: '', value: '' });
+    },
+    removeJiraTransitionFieldRow(idx: number): void {
+      this.wizardForm.jiraTransitionFields.splice(idx, 1);
+    },
+    addJiraTransitionPathRow(): void {
+      if (this.wizardForm.jiraTransitionPaths.length >= MAX_TRANSITION_PATH_ROWS) return;
+      this.wizardForm.jiraTransitionPaths.push({ jiraStatus: '', via: ['', ''] });
+    },
+    removeJiraTransitionPathRow(idx: number): void {
+      this.wizardForm.jiraTransitionPaths.splice(idx, 1);
+    },
+    /** Adds the typed code (6 or more, the custom statuses) to the statuses counted as closed; a code already there is kept once. */
+    addFreshClosedStatus(): void {
+      const code = Number(this.freshClosedStatusInput);
+      const codes = this.wizardForm.freshClosedStatuses;
+      if (this.freshClosedStatusInput === '' || !Number.isInteger(code) || code < 6 || code > 2147483647) {
+        this.notify('Enter a custom status code: a whole number of 6 or more (2-5 are the default statuses).', 'error');
+        return;
+      }
+      if (!codes.some(c => Number(c) === code)) {
+        if (codes.length >= MAX_CLOSED_STATUSES) return;
+        codes.push(code);
+      }
+      this.freshClosedStatusInput = '';
     },
     setCreationDefault(selectedIdx: number): void {
       this.wizardForm.statusMappings.forEach((row, idx) => {

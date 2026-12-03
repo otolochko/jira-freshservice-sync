@@ -222,6 +222,29 @@ test('resolve field settings migrate legacy rules and round-trip', () => {
   });
 });
 
+test('Jira transition settings and closed Freshworks statuses migrate legacy rules and round-trip', () => {
+  withTempDb(file => {
+    const initial = new AppDatabase(file);
+    initial.saveIntegration({ id: 'legacy', name: 'Legacy', enabled: true, jiraProjectKey: 'P', jiraIssueType: 'Task', direction: 'BIDIRECTIONAL', conflictResolution: 'LAST_WINS', fieldMappings: [] } as any);
+    initial.close();
+    const raw = new Database(file);
+    for (const column of ['jira_transition_fields', 'jira_transition_paths', 'fresh_closed_statuses']) raw.exec(`ALTER TABLE integrations DROP COLUMN ${column}`);
+    raw.close();
+    const migrated = new AppDatabase(file);
+    const legacy = migrated.getIntegration('legacy')!;
+    assert.deepEqual([legacy.jiraTransitionFields, legacy.jiraTransitionPaths, legacy.freshClosedStatuses], [[], [], []]);
+    const jiraTransitionFields = [{ jiraStatus: 'Completed', field: 'resolution', value: 'As Design' }];
+    const jiraTransitionPaths = [{ jiraStatus: 'Done', via: ['In Progress', 'In Review'] }];
+    migrated.saveIntegration({ ...legacy, jiraTransitionFields, jiraTransitionPaths, freshClosedStatuses: [6, 9000] });
+    migrated.close();
+    const reopened = new AppDatabase(file);
+    try {
+      const rule = reopened.getIntegration('legacy')!;
+      assert.deepEqual([rule.jiraTransitionFields, rule.jiraTransitionPaths, rule.freshClosedStatuses], [jiraTransitionFields, jiraTransitionPaths, [6, 9000]]);
+    } finally { reopened.close(); }
+  });
+});
+
 // ---------------------------------------------------------------------------------------------
 // Schema v2: connection-scoped identity
 // ---------------------------------------------------------------------------------------------

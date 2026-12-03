@@ -32,6 +32,9 @@ export function wizardEditorPart(api: ApiClient) {
         jiraUnflaggedCommentVisibility: 'INTERNAL',
         freshResolveFields: [],
         freshBypassMandatoryOnResolve: false,
+        jiraTransitionFields: [],
+        jiraTransitionPaths: [],
+        freshClosedStatuses: [],
         syncInternalNotes: true,
         syncAttachments: true,
         syncInlineImages: true,
@@ -84,6 +87,7 @@ export function wizardEditorPart(api: ApiClient) {
         }
       };
       this.resetWizardMetadata();
+      this.freshClosedStatusInput = '';
       this.appliedTemplateId = '';
       this.wizardDuplicate = false;
       this.wizardTemplateSnapshot = this.templateSectionsSnapshot();
@@ -285,6 +289,9 @@ export function wizardEditorPart(api: ApiClient) {
       if (!this.wizardForm.jiraUnflaggedCommentVisibility) this.wizardForm.jiraUnflaggedCommentVisibility = 'INTERNAL';
       if (!this.wizardForm.freshResolveFields) this.wizardForm.freshResolveFields = [];
       if (this.wizardForm.freshBypassMandatoryOnResolve === undefined) this.wizardForm.freshBypassMandatoryOnResolve = false;
+      if (!this.wizardForm.jiraTransitionFields) this.wizardForm.jiraTransitionFields = [];
+      this.wizardForm.jiraTransitionPaths = (this.wizardForm.jiraTransitionPaths || []).map(row => ({ ...row, via: Array.isArray(row.via) ? row.via : [] }));
+      if (!this.wizardForm.freshClosedStatuses) this.wizardForm.freshClosedStatuses = [];
       delete this.wizardForm.group;
       if (this.wizardForm.workingOnWeekends === undefined) this.wizardForm.workingOnWeekends = true;
       if (this.wizardForm.pollingIntervalSeconds === undefined) this.wizardForm.pollingIntervalSeconds = 120;
@@ -299,6 +306,7 @@ export function wizardEditorPart(api: ApiClient) {
       this.wizardForm.triggerFilters = this.normalizeTriggerFilters(this.wizardForm.triggerFilters);
 
       this.resetWizardMetadata();
+      this.freshClosedStatusInput = '';
       this.appliedTemplateId = '';
       this.wizardDuplicate = false;
       this.wizardLoadedJiraConnectionId = this.wizardForm.jiraConnectionId;
@@ -340,6 +348,7 @@ export function wizardEditorPart(api: ApiClient) {
       this.freshTicketTypes = [];
       this.freshDepartments = [];
       this.freshGroups = [];
+      this.freshStatuses = [];
       this.autoMapSkipped = [];
       this.isAutoMapping = false;
     },
@@ -377,6 +386,7 @@ export function wizardEditorPart(api: ApiClient) {
       this.freshTicketTypes = [];
       this.freshDepartments = [];
       this.freshGroups = [];
+      this.freshStatuses = [];
       // Types, departments and groups belong to one instance; assigning a first connection to a legacy rule keeps them.
       if (previous) {
         this.wizardForm.freshTicketType = '';

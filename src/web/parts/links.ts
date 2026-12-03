@@ -294,6 +294,7 @@ export function linksPart(api: ApiClient) {
         case 'NEEDS_REVIEW': return 'The creation was recovered without a baseline and waits for a manual resume';
         case 'CREATION_RECOVERY': return 'A creation is still being confirmed (' + (item.direction === 'FRESH_TO_JIRA' ? 'Freshworks to Jira' : 'Jira to Freshworks') + ')';
         case 'POST_CREATE': return 'The initial Jira status transition has not been applied yet';
+        case 'JIRA_TRANSITION': return 'A Jira status transition path stopped part way and is finished on the next Freshworks check';
         case 'JIRA_DESCRIPTION': return 'The Jira description images have not been transferred yet';
         case 'MARKER_CLEANUP': return 'The creation marker is still in the ' + (item.target === 'FRESH' ? 'Freshworks' : 'Jira') + ' description';
         case 'JIRA_FIELDS': return 'Jira rejected these fields: ' + (item.fields || []).join(', ');
@@ -338,11 +339,13 @@ export function linksPart(api: ApiClient) {
         return none('A creation is still being confirmed; it completes when its queued sync job succeeds (check the queue and the audit logs)');
       }
       let freshLabel = 'Push Freshworks to Jira';
-      const unfinished = pending.some(p => p.kind === 'JIRA_DESCRIPTION' || p.kind === 'POST_CREATE');
+      const creating = pending.some(p => p.kind === 'JIRA_DESCRIPTION' || p.kind === 'POST_CREATE');
+      // A push from Jira would copy the intermediate status of an unfinished transition path to Freshworks.
+      const unfinished = creating || pending.some(p => p.kind === 'JIRA_TRANSITION');
       if (unfinished) {
-        if (jira) { jira = false; notes.push('A push from Jira waits until the Jira issue creation is finished'); }
+        if (jira) { jira = false; notes.push(creating ? 'A push from Jira waits until the Jira issue creation is finished' : 'A push from Jira waits until the Jira status transition path is finished'); }
         freshLabel = 'Retry from Freshworks';
-        if (!fresh) notes.push('The next scheduled check retries the unfinished creation');
+        if (!fresh) notes.push(creating ? 'The next scheduled check retries the unfinished creation' : 'The next scheduled check finishes the transition path');
       }
       return {
         jira: jira ? { label: 'Push Jira to Freshworks', resume: false, retry: false } : null,
