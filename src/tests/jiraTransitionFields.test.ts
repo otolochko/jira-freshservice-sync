@@ -451,7 +451,7 @@ test('a Freshworks status changed after the Jira move still moves Jira (LAST_WIN
 test('a status mapped to a Freshworks custom field is held back too while a chain is unfinished', async t => {
   const control = { failing: true };
   const f = handlerFixture(t, {
-    fieldMappings: [{ jiraField: 'status.name', freshField: 'custom_fields.cf_jira_status', direction: 'JIRA_TO_FRESH' }]
+    fieldMappings: [{ jiraField: 'status', freshField: 'custom_fields.cf_jira_status', direction: 'JIRA_TO_FRESH' }]
   } as any, { fail: hop => control.failing && hop === 2 ? unavailable() : undefined });
   f.editFresh(5);
   await assert.rejects(f.poll('fresh'), /Service Unavailable/);

@@ -5,9 +5,9 @@ import { SyncEngine } from '../services/sync/syncEngine.js';
 import { saveConnectedIntegration } from './helpers/connections.js';
 import { descriptionToAdf } from '../services/jira/adfHelper.js';
 
-function fixture(mappings: any[], linked = false) {
+function fixture(mappings: any[], linked = false, extra: Record<string, unknown> = {}) {
   const intents = new AppDatabase(':memory:');
-  const rule: any = { id: 'rule', enabled: true, jiraProjectKey: 'P', jiraIssueType: 'Task', direction: 'BIDIRECTIONAL', conflictResolution: 'FRESH_WINS', fieldMappings: mappings, pairingCommentEnabled: false };
+  const rule: any = { id: 'rule', enabled: true, jiraProjectKey: 'P', jiraIssueType: 'Task', direction: 'BIDIRECTIONAL', conflictResolution: 'FRESH_WINS', fieldMappings: mappings, pairingCommentEnabled: false, ...extra };
   const ticket: any = { id: 7, subject: 'ticket', description: '<p>body</p>', status: 2, priority: 2, responder_id: 1, custom_fields: { priority: 'High', assignee: 'account-a', status: 'Done' }, updated_at: '2026-01-02T00:00:00Z' };
   const ids = saveConnectedIntegration(intents, { ...rule, name: 'Rule' });
   let link: any = linked ? { id: 'link', integrationId: 'rule', jiraIssueId: '1', jiraIssueKey: 'P-1', freshTicketId: 7, metadata: { freshSnapshot: { summary: 'ticket', description: '<p>body</p>', status: 2, priority: 2, assignee: 1, customFields: {} } } } : null;
@@ -75,10 +75,12 @@ test('changing a priority mapping replays only the affected system field', async
 test('disabled or opposite-direction system mappings suppress implicit defaults on create and update', async () => {
   const fields = mappings();
   fields[0].syncOnCreate = false; fields[0].syncOnUpdate = false;
-  fields[1].direction = 'JIRA_TO_FRESH';
+  // The same pair, one-way the other way; with user mappings the responder would otherwise be written.
+  fields[1] = { freshField: 'responder_id', jiraField: 'assignee', direction: 'JIRA_TO_FRESH' };
   fields[2].syncOnCreate = false; fields[2].syncOnUpdate = false;
+  const userSync = { autoMapByEmail: false, userMappings: [{ jiraAccountId: 'acc-1', freshUserId: 1 }, { jiraAccountId: 'acc-5', freshUserId: 5 }] };
   for (const linked of [false, true]) {
-    const f = fixture(fields, linked);
+    const f = fixture(fields, linked, { userSync });
     try {
       await f.poll();
       if (linked) {

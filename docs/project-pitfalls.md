@@ -1864,3 +1864,28 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
   status; the one-time copy of a transition-written mapped field and no echo
   after it; the update log), `src/tests/jiraClient.test.ts` (`expand` and the transition body),
   `src/tests/dashboardErrorHints.test.ts` (the hint and its pinned templates).
+
+## 31. One-way mappings claim only their own field pair
+
+- **Rule:** summary/subject, description, status, priority and assignee/responder sync without a field mapping (the
+  status and priority matrices, user mappings). `findPreferredFieldMapping` (`fieldMappers.ts`) decides which mapping
+  owns such a destination in a direction: an active mapping of that direction (or bidirectional), else one of that
+  direction whose `syncOnCreate`/`syncOnUpdate` is off (it owns the destination and writes nothing), else an
+  opposite-direction mapping **of the same default pair** (`isDefaultFieldPair`: `summary`/`title` ↔ `subject`/`title`,
+  `description` ↔ `description`, `status` ↔ `status`, `priority` ↔ `priority`, `assignee` ↔ `responder_id`, Freshworks
+  names through `classifyFreshField`). `hasExplicitFreshStandardMapping` (`ruleMapping.ts`) uses the same lookup for the
+  Freshworks status, priority and responder.
+- **Why:** until JFSHD-107 any opposite-direction mapping touching the destination claimed it. A Jira → Freshworks
+  mirror of the Jira status into a Freshworks custom field stopped every Freshworks status change from reaching Jira
+  (no initial transition, no updates); a mirror of the summary made every Freshworks → Jira creation fail with
+  "summary is required"; a description mirror created issues with an empty description; the same held for priority
+  and assignee, and in the other direction for subject, description, status, priority and responder mirrors into Jira
+  custom fields. A same-pair one-way mapping (`summary` → `subject`, Jira → Freshworks only) still means "do not write
+  this pair the other way", which the tests below keep.
+- **Known remainder:** after a Freshworks → Jira write of a field, `recordJiraWrite` (and `recordFreshWrite` the other
+  way) records the new value as the baseline of every mapping on that field, including a one-way mirror the other way:
+  a Jira → Freshworks mirror of the status into a custom field then catches up only with the next real Jira change of
+  the status. No echo, only a lagging mirror.
+- **Check:** `src/tests/oneWayMappingClaims.test.ts` (the lookup, both directions, create and linked updates, mirrors
+  synced and same pairs claimed), `src/tests/jiraSystemMappings.test.ts`, `src/tests/forwardCreationControls.test.ts`,
+  `src/tests/fieldMappingEdgeCases.test.ts`.

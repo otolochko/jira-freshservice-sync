@@ -42,10 +42,13 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - **Rule operating hours**: a rule with only one end of its operating hours set no longer shows `08:00-undefined UTC`; the hours are shown only when both ends are set, as the server applies them only then.
 - **Retried creations no longer look stuck at once**: when a rejected creation is attempted again, its start time now restarts, so the Inbox no longer lists the new attempt as an uncertain creation while it runs, and the Freshworks marker search after a lost response starts from the new attempt.
 
+- **One-way field mappings into another field no longer switch off the default sync the other way**: a Jira → Freshworks mapping that mirrors the Jira status, priority, assignee, summary or description into a Freshworks custom field stopped that field from syncing Freshworks → Jira (no status transitions, no priority or assignee, creations failing with "summary is required" or created with an empty description); the same held the other way for Freshworks subject, description, status, priority or responder mirrored into a Jira custom field. Only a one-way mapping of the same pair (for example `summary` → `subject`) still keeps the other direction from writing it.
+
 ### Upgrade Notes
 
 - Startup creates two new `sync_logs` indexes (`idx_logs_jira_key`, `idx_logs_fresh_id`). On a large log table the first start after the upgrade takes a little longer.
 - Startup adds three columns to `integrations` (`jira_transition_fields`, `jira_transition_paths`, `fresh_closed_statuses`, each defaulting to `[]`); the schema version does not change and existing rules behave as before. Rules exported from this version and imported into an older one lose these three settings. An external configuration import saves them empty, also when it replaces an existing rule.
+- Rules with a one-way mapping that mirrors a status, priority, assignee/responder, summary/subject or description into a custom field of the other side now sync that field in the other direction again, through the status and priority matrices, user mappings or the default summary and description. On linked pairs this happens with the next change of that field; creations that failed with "summary is required" or "subject is required" need a retry. To keep a direction from writing it, add a one-way mapping of the same pair (for example Jira → Freshworks `status` → `status`).
 
 ## [1.0.0] - 2026-12-02
 
