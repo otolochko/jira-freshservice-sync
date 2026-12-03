@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { choiceLabels, normalizeName, suggestFieldMappings, suggestPriorityMappings, suggestStatusMappings } from '../services/setup/autoMapping.js';
+import { choiceLabels, freshStatusChoices, normalizeName, suggestFieldMappings, suggestPriorityMappings, suggestStatusMappings } from '../services/setup/autoMapping.js';
 import { matchesTriggerFilters } from '../services/sync/triggerFilters.js';
 import { RULE_TEMPLATES } from '../services/setup/ruleTemplates.js';
 
@@ -101,6 +101,79 @@ test('statuses: keywords beat categories, preferred status first, one creation d
   assert.deepEqual(skipped.map(s => s.value), ['Weird']);
   assert.ok(mappings.every(m => m.reason));
   assert.equal(suggestStatusMappings([{ name: 'Custom', category: 'new' }]).mappings[0].freshStatus, '2');
+});
+
+// Shapes verified on the live sandboxes (2026-12-03).
+const FRESHSERVICE_STATUS = { name: 'status', label: 'Status', choices: [
+  { id: 3, value: 'Pending', requester_display_value: 'Awaiting your reply' },
+  { id: 2, value: 'Open', requester_display_value: 'Being processed' },
+  { id: 4, value: 'Resolved', requester_display_value: 'This request has been resolved' },
+  { id: 5, value: 'Closed', requester_display_value: 'This request has been closed' }
+] };
+const FRESHDESK_STATUS = { name: 'status', label: 'Status', choices: {
+  2: ['Open', 'Open'], 3: ['Pending', 'Awaiting your Reply'], 4: ['Resolved', 'This ticket has been Resolved'], 5: ['Closed', 'This ticket has been Closed'],
+  6: ['Waiting on Customer', 'Awaiting your Reply'], 7: ['Waiting on Third Party', 'Being Processed'], 9000: ['Assigned to AI Agent', 'Being Processed']
+} };
+
+test('freshStatusChoices reads the Freshservice and Freshdesk status shapes, sorted by code', () => {
+  const other = { name: 'priority', choices: [{ id: 1, value: 'Low' }] };
+  assert.deepEqual(freshStatusChoices([other, FRESHSERVICE_STATUS]), [
+    { id: 2, name: 'Open' }, { id: 3, name: 'Pending' }, { id: 4, name: 'Resolved' }, { id: 5, name: 'Closed' }
+  ]);
+  // Freshdesk: id -> [agent label, customer label]; the agent label is the status name.
+  assert.deepEqual(freshStatusChoices([FRESHDESK_STATUS, other]), [
+    { id: 2, name: 'Open' }, { id: 3, name: 'Pending' }, { id: 4, name: 'Resolved' }, { id: 5, name: 'Closed' },
+    { id: 6, name: 'Waiting on Customer' }, { id: 7, name: 'Waiting on Third Party' }, { id: 9000, name: 'Assigned to AI Agent' }
+  ]);
+});
+
+test('freshStatusChoices accepts [id, label] pairs, plain string values and label/name keys', () => {
+  assert.deepEqual(freshStatusChoices([{ name: 'status', choices: [[6, 'On hold'], ['2', 'Open']] }]), [{ id: 2, name: 'Open' }, { id: 6, name: 'On hold' }]);
+  assert.deepEqual(freshStatusChoices([{ name: 'status', choices: { 2: 'Open', 8: ' Escalated ' } }]), [{ id: 2, name: 'Open' }, { id: 8, name: 'Escalated' }]);
+  assert.deepEqual(freshStatusChoices([{ name: 'status', choices: [{ id: '6', label: 'On hold' }, { id: 7, name: 'Parked' }] }]), [{ id: 6, name: 'On hold' }, { id: 7, name: 'Parked' }]);
+});
+
+test('freshStatusChoices keeps positive integer codes with a label, each once, and is empty without a status field', () => {
+  assert.deepEqual(freshStatusChoices([{ name: 'status', choices: [
+    { id: 2, value: 'Open' }, { id: 2, value: 'Duplicate' }, { id: 0, value: 'Zero' }, { id: -6, value: 'Negative' }, { id: 6.5, value: 'Fraction' },
+    { id: 'x', value: 'Letters' }, { id: 7, value: '  ' }, { id: 8 }, { value: 'No id' }, { id: Number.MAX_SAFE_INTEGER + 1, value: 'Huge' }, null, 'Open'
+  ] }]), [{ id: 2, name: 'Open' }]);
+  for (const fields of [[], [{ name: 'priority', choices: [{ id: 2, value: 'Open' }] }], [{ name: 'status' }], [{ name: 'status', choices: 'Open' }], undefined, null, {}]) {
+    assert.deepEqual(freshStatusChoices(fields), [], JSON.stringify(fields));
+  }
+});
+
+test('statuses: a Freshworks status with the same name wins, custom codes included; keywords stay the fallback', () => {
+  const { mappings, skipped } = suggestStatusMappings([
+    { name: 'To Do', category: 'To Do' },
+    { name: 'Waiting on customer', category: 'In Progress' },
+    { name: 'Assigned to AI agent', category: 'In Progress' },
+    { name: 'Working', category: 'In Progress' },
+    { name: 'Done', category: 'Done' },
+    { name: 'Closed', category: 'Done' },
+    { name: 'Weird' }
+  ], freshStatusChoices([FRESHDESK_STATUS]));
+  assert.deepEqual(mappings.map(m => [m.jiraStatus, m.freshStatus]), [
+    ['To Do', '2'], ['Working', '3'], ['Done', '4'], ['Closed', '5'], ['Waiting on customer', '6'], ['Assigned to AI agent', '9000']
+  ]);
+  assert.equal(mappings.find(m => m.jiraStatus === 'Waiting on customer')!.reason, 'Status name "Waiting on customer" matches Freshworks status "Waiting on Customer"');
+  assert.equal(mappings.find(m => m.jiraStatus === 'Closed')!.reason, 'Status name "Closed" matches Freshworks status "Closed"');
+  assert.match(mappings.find(m => m.jiraStatus === 'Working')!.reason, /category/);
+  assert.deepEqual(mappings.filter(m => m.isCreationDefault).map(m => m.jiraStatus), ['To Do']);
+  assert.deepEqual(skipped.map(s => s.value), ['Weird']);
+});
+
+test('statuses: a name match is preferred for its code and the creation default stays the first code-2 row', () => {
+  const fresh = [{ id: 2, name: 'Open' }, { id: 3, name: 'Pending' }];
+  const { mappings } = suggestStatusMappings([
+    { name: 'Backlog', category: 'To Do' }, { name: 'In review', category: 'In Progress' }, { name: 'Open', category: 'To Do' }, { name: 'Pending', category: 'In Progress' }
+  ], fresh);
+  assert.deepEqual(mappings.map(m => [m.jiraStatus, m.freshStatus, Boolean(m.isCreationDefault)]), [
+    ['Open', '2', true], ['Backlog', '2', false], ['Pending', '3', false], ['In review', '3', false]
+  ]);
+  // Without Freshworks statuses the result is unchanged from the keyword rules.
+  assert.deepEqual(suggestStatusMappings([{ name: 'Waiting on customer', category: 'In Progress' }]).mappings.map(m => m.freshStatus), ['3']);
+  assert.deepEqual(suggestStatusMappings([{ name: 'Waiting on customer', category: 'In Progress' }], []).mappings.map(m => m.freshStatus), ['3']);
 });
 
 test('priorities reuse the engine name rules and dedupe by name', () => {

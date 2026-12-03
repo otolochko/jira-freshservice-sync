@@ -51,7 +51,10 @@ const richRules = [
     fieldMappings: [{ id: 'm1', jiraField: 'labels', freshField: 'tags', direction: 'BIDIRECTIONAL', valueMapping: [{ from: 'a', to: 'b' }], syncOnCreate: true, syncOnUpdate: false, emptyFallback: 'n/a' }],
     triggerFilters: { jiraFilters: { all: [{ field: 'labels', operator: 'CONTAINS', value: 'sync' }], newItems: [] }, freshFilters: [{ field: 'tags', operator: 'EQUALS', value: 'x' }] },
     filterJiraJql: 'labels = sync',
-    freshResolveFields: [{ field: 'resolution_notes', value: 'Resolved in Jira {{jiraKey}}' }], freshBypassMandatoryOnResolve: true
+    freshResolveFields: [{ field: 'resolution_notes', value: 'Resolved in Jira {{jiraKey}}' }], freshBypassMandatoryOnResolve: true,
+    jiraTransitionFields: [{ jiraStatus: 'Completed', field: 'resolution', value: 'As Design' }],
+    jiraTransitionPaths: [{ jiraStatus: 'Done', via: ['In Progress', 'In Review'] }],
+    freshClosedStatuses: [6, 9000]
   },
   { name: 'Second', jiraProjectKey: 'OPS', jiraIssueType: 'Task', enabled: true }
 ];
@@ -81,6 +84,7 @@ test('export then import into a fresh database round-trips rules as new disabled
     const exported = file.integrations.find((r: any) => r.name === richRules[0].name);
     assert.deepEqual(exported.freshResolveFields, richRules[0].freshResolveFields);
     assert.equal(exported.freshBypassMandatoryOnResolve, true);
+    for (const key of ['jiraTransitionFields', 'jiraTransitionPaths', 'freshClosedStatuses'] as const) assert.deepEqual(exported[key], richRules[0][key], key);
     assert.deepEqual(Object.keys(file).slice(0, 3), ['format', 'version', 'exportedAt']);
     const imported = await importPost(b, file);
     assert.equal(imported.statusCode, 200, imported.body);
@@ -93,6 +97,7 @@ test('export then import into a fresh database round-trips rules as new disabled
       if (original.name === richRules[0].name) {
         assert.deepEqual(copy.freshResolveFields, richRules[0].freshResolveFields);
         assert.equal(copy.freshBypassMandatoryOnResolve, true);
+        for (const key of ['jiraTransitionFields', 'jiraTransitionPaths', 'freshClosedStatuses'] as const) assert.deepEqual(copy[key], richRules[0][key], key);
       }
       assert.equal(copy.enabled, false);
       // Connections belong to an instance: an imported rule starts unassigned.

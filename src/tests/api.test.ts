@@ -218,6 +218,109 @@ test('freshResolveFields validation rejects blank, oversized and engine-owned fi
   } finally { await f.close(); }
 });
 
+test('jiraTransitionFields, jiraTransitionPaths and freshClosedStatuses are stored, returned and preserved when omitted', async () => {
+  const f = await fixture();
+  try {
+    const post = (payload: any) => f.app.inject({ method: 'POST', url: '/api/integrations', headers: admin, payload });
+    const base = { id: 'transition-rule', jiraProjectKey: 'TEST', jiraIssueType: 'Task', ...addConnections(f.db) };
+    assert.equal((await post(base)).statusCode, 200);
+    const created = f.db.getIntegration(base.id)!;
+    assert.deepEqual([created.jiraTransitionFields, created.jiraTransitionPaths, created.freshClosedStatuses], [[], [], []]);
+
+    const jiraTransitionFields = [
+      { jiraStatus: 'Completed', field: 'resolution', value: 'As Design' },
+      { jiraStatus: 'Completed', field: 'customfield_10116', value: '{"id":"10020"}' },
+      { jiraStatus: 'In Progress', field: 'assignee', value: 'Ticket {{freshId}}' }
+    ];
+    const jiraTransitionPaths = [{ jiraStatus: 'Done', via: ['In Progress', 'In Review'] }, { jiraStatus: 'Completed', via: ['In Progress'] }];
+    const saved = await post({ ...base, jiraTransitionFields, jiraTransitionPaths, freshClosedStatuses: [9000, '6', 7, 6] });
+    assert.equal(saved.statusCode, 200, saved.body);
+    // Closed codes are numbers, deduplicated and sorted.
+    assert.deepEqual(saved.json().integration.freshClosedStatuses, [6, 7, 9000]);
+    const listed = (await f.app.inject({ url: '/api/integrations', headers: admin })).json().integrations.find((r: any) => r.id === base.id);
+    assert.deepEqual([listed.jiraTransitionFields, listed.jiraTransitionPaths, listed.freshClosedStatuses], [jiraTransitionFields, jiraTransitionPaths, [6, 7, 9000]]);
+
+    assert.equal((await post(base)).statusCode, 200);
+    const kept = f.db.getIntegration(base.id)!;
+    assert.deepEqual([kept.jiraTransitionFields, kept.jiraTransitionPaths, kept.freshClosedStatuses], [jiraTransitionFields, jiraTransitionPaths, [6, 7, 9000]]);
+    // What the API returns validates again unchanged (the dashboard posts a rule row back as it is).
+    const again = await post(listed);
+    assert.equal(again.statusCode, 200, again.body);
+    assert.deepEqual(f.db.getIntegration(base.id), { ...kept, updatedAt: f.db.getIntegration(base.id)!.updatedAt });
+
+    assert.equal((await post({ ...base, jiraTransitionFields: [], jiraTransitionPaths: [], freshClosedStatuses: [] })).statusCode, 200);
+    const cleared = f.db.getIntegration(base.id)!;
+    assert.deepEqual([cleared.jiraTransitionFields, cleared.jiraTransitionPaths, cleared.freshClosedStatuses], [[], [], []]);
+  } finally { await f.close(); }
+});
+
+test('jiraTransitionFields validation rejects blank, oversized, duplicate and engine-owned fields', async () => {
+  const f = await fixture();
+  try {
+    const connections = addConnections(f.db);
+    const post = (jiraTransitionFields: unknown) => f.app.inject({ method: 'POST', url: '/api/integrations', headers: admin, payload: { jiraProjectKey: 'TEST', jiraIssueType: 'Task', jiraTransitionFields, ...connections } });
+    const row = { jiraStatus: 'Done', field: 'resolution', value: 'Fixed' };
+    const rejected: unknown[] = [
+      [{ ...row, jiraStatus: '  ' }], [{ ...row, jiraStatus: 'x'.repeat(256) }],
+      [{ ...row, field: '' }], [{ ...row, field: 'custom field' }], [{ ...row, field: 'resolution;' }], [{ ...row, field: 'x'.repeat(256) }],
+      [{ ...row, value: '' }], [{ ...row, value: '   ' }], [{ ...row, value: 'x'.repeat(2001) }],
+      [row, { ...row, jiraStatus: ' done ', field: 'Resolution', value: 'Other' }],
+      Array.from({ length: 21 }, (_, index) => ({ ...row, field: `customfield_${index}` })),
+      ...['status', 'summary', 'description', 'issuetype', 'project', 'comment', ' Status ', 'ISSUETYPE'].map(field => [{ ...row, field }]),
+      [{ jiraStatus: 'Done', field: 'resolution' }], 'resolution'
+    ];
+    for (const body of rejected) assert.equal((await post(body)).statusCode, 400, JSON.stringify(body).slice(0, 120));
+    const accepted: unknown[] = [
+      Array.from({ length: 20 }, (_, index) => ({ ...row, field: `customfield_${index}` })),
+      [row, { ...row, jiraStatus: 'Closed' }], [{ ...row, field: 'custom-field.1_x', value: 'x'.repeat(2000) }], [{ ...row, jiraStatus: 'x'.repeat(255) }]
+    ];
+    for (const body of accepted) assert.equal((await post(body)).statusCode, 200, JSON.stringify(body).slice(0, 120));
+  } finally { await f.close(); }
+});
+
+test('jiraTransitionPaths validation rejects blank, oversized, duplicate and self-referencing paths', async () => {
+  const f = await fixture();
+  try {
+    const connections = addConnections(f.db);
+    const post = (jiraTransitionPaths: unknown) => f.app.inject({ method: 'POST', url: '/api/integrations', headers: admin, payload: { jiraProjectKey: 'TEST', jiraIssueType: 'Task', jiraTransitionPaths, ...connections } });
+    const row = { jiraStatus: 'Done', via: ['In Progress'] };
+    const rejected: unknown[] = [
+      [{ ...row, jiraStatus: ' ' }], [{ ...row, via: [] }], [{ ...row, via: ['A', 'B', 'C'] }], [{ ...row, via: ['  '] }], [{ ...row, via: 'In Progress' }],
+      [{ ...row, via: ['x'.repeat(256)] }], [{ ...row, jiraStatus: 'x'.repeat(256) }],
+      [{ ...row, via: ['done'] }], [{ ...row, via: ['In Progress', 'in progress'] }],
+      [row, { jiraStatus: ' DONE ', via: ['In Review'] }],
+      Array.from({ length: 21 }, (_, index) => ({ ...row, jiraStatus: `Status ${index}` }))
+    ];
+    for (const body of rejected) assert.equal((await post(body)).statusCode, 400, JSON.stringify(body).slice(0, 120));
+    const accepted: unknown[] = [
+      Array.from({ length: 20 }, (_, index) => ({ ...row, jiraStatus: `Status ${index}` })),
+      [{ ...row, via: ['In Progress', 'In Review'] }], [row, { jiraStatus: 'Closed', via: ['In Progress'] }]
+    ];
+    for (const body of accepted) assert.equal((await post(body)).statusCode, 200, JSON.stringify(body).slice(0, 120));
+  } finally { await f.close(); }
+});
+
+test('freshClosedStatuses accepts custom codes from 6 as numbers or digit strings and rejects anything else', async () => {
+  const f = await fixture();
+  try {
+    const connections = addConnections(f.db);
+    const post = (freshClosedStatuses: unknown) => f.app.inject({ method: 'POST', url: '/api/integrations', headers: admin, payload: { id: 'closed-rule', jiraProjectKey: 'TEST', jiraIssueType: 'Task', freshClosedStatuses, ...connections } });
+    const rejected: unknown[] = [
+      [2], [4], [5], [0], [-6], ['5'], [6.5], ['6.5'], ['-7'], [''], [' 6'], ['six'], [null], [2147483648], 6,
+      Array.from({ length: 51 }, (_, index) => 6 + index)
+    ];
+    for (const body of rejected) assert.equal((await post(body)).statusCode, 400, JSON.stringify(body));
+    for (const [body, stored] of [
+      [['6'], [6]], [[2147483647], [2147483647]], [[8, '7', 8, '6'], [6, 7, 8]],
+      [Array.from({ length: 50 }, (_, index) => 6 + index), Array.from({ length: 50 }, (_, index) => 6 + index)]
+    ] as const) {
+      const res = await post(body);
+      assert.equal(res.statusCode, 200, JSON.stringify(body));
+      assert.deepEqual(f.db.getIntegration('closed-rule')!.freshClosedStatuses, stored);
+    }
+  } finally { await f.close(); }
+});
+
 test('invalid integration, settings and migration bodies are rejected before side effects', async () => {
   const f = await fixture();
   try {

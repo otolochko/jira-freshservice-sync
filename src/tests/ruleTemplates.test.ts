@@ -58,7 +58,7 @@ test('every template saves through POST /api/integrations on Freshservice and Fr
   }
 });
 
-function stubProviders(t: TestContext, createMetaPages: any[][]) {
+function stubProviders(t: TestContext, createMetaPages: any[][], extraFreshFields: any[] = []) {
   const pages: Array<{ startAt: number }> = [];
   t.mock.method(JiraClient.prototype, 'getProjectFieldsAndStatuses', async () => ({
     issueTypes: [{ id: '10001', name: 'Incident' }],
@@ -78,7 +78,8 @@ function stubProviders(t: TestContext, createMetaPages: any[][]) {
   });
   t.mock.method(FreshClient.prototype, 'getTicketFields', async () => [
     { name: 'cf_site', label: 'Site', type: 'custom_text', default: false },
-    { name: 'cf_tier', label: 'Tier', type: 'custom_dropdown', default: false, choices: [{ id: 1, value: 'gold' }, { id: 2, value: 'Silver tier' }] }
+    { name: 'cf_tier', label: 'Tier', type: 'custom_dropdown', default: false, choices: [{ id: 1, value: 'gold' }, { id: 2, value: 'Silver tier' }] },
+    ...extraFreshFields
   ]);
   return pages;
 }
@@ -100,6 +101,19 @@ test('auto-map returns field, status and priority suggestions and paginates crea
   assert.deepEqual(body.statusMappings.map((m: any) => [m.jiraStatus, m.freshStatus, Boolean(m.isCreationDefault)]), [['To Do', '2', true], ['Done', '4', false]]);
   assert.deepEqual(body.priorityMappings.map((m: any) => [m.jiraPriority, m.freshPriority]), [['High', 3], ['Low', 1]]);
   assert.deepEqual(body.skipped.map((s: any) => s.value), ['Other']);
+});
+
+test('auto-map suggests a custom Freshworks status whose name matches a Jira status', async t => {
+  const f = await fixture(t);
+  const jiraConnectionId = addJiraConnection(f.db);
+  const freshConnectionId = addFreshConnection(f.db, { config: { platform: 'freshdesk', domain: 'test.freshdesk.com' } });
+  stubProviders(t, [[]], [{ name: 'status', label: 'Status', type: 'default_status', default: true, choices: { 2: ['Open', 'Open'], 4: ['Resolved', 'Resolved'], 6: ['Done', 'Awaiting your Reply'] } }]);
+  const res = await f.call('POST', '/api/integrations/auto-map', { jiraConnectionId, freshConnectionId, jiraProjectKey: 'P', jiraIssueType: 'Incident', direction: 'BIDIRECTIONAL' });
+  assert.equal(res.statusCode, 200, res.body);
+  assert.deepEqual(res.json().statusMappings.map((m: any) => [m.jiraStatus, m.freshStatus, m.reason]), [
+    ['To Do', '2', 'Status name "To Do" matches a Freshworks status keyword'],
+    ['Done', '6', 'Status name "Done" matches Freshworks status "Done"']
+  ]);
 });
 
 test('auto-map rejects wrong connection types, bad bodies and unknown issue types', async t => {

@@ -34,7 +34,7 @@ import { ManualLinkError, ManualLinkService } from '../services/sync/manualLinkS
 import { importExternalConfig, externalConfigWarnings } from '../services/migration/externalConfigImporter.js';
 import { exportIntegrations, parseIntegrationExport } from '../services/migration/integrationTransfer.js';
 import { RULE_TEMPLATES } from '../services/setup/ruleTemplates.js';
-import { suggestFieldMappings, suggestPriorityMappings, suggestStatusMappings } from '../services/setup/autoMapping.js';
+import { freshStatusChoices, suggestFieldMappings, suggestPriorityMappings, suggestStatusMappings } from '../services/setup/autoMapping.js';
 import { classifySyncError } from '../services/queue/errorClassifier.js';
 import { linkState } from '../services/sync/linkSnapshots.js';
 import { connectionReader, linkRow, linkSideState } from '../services/sync/linkRow.js';
@@ -1071,7 +1071,7 @@ export async function apiRoutes(
         client.getDepartments(),
         client.getGroups()
       ]);
-      return { fields, agents, departments, groups };
+      return { fields, agents, departments, groups, statuses: freshStatusChoices(fields) };
     } catch (err: any) {
       return reply.code(500).send({ error: classifySyncError(err).sanitizedMessage });
     }
@@ -1107,7 +1107,7 @@ export async function apiRoutes(
         freshClient.getTicketFields()
       ]);
       const fields = suggestFieldMappings(createMeta, freshFields, body.direction);
-      const statuses = suggestStatusMappings(collectProjectStatuses(meta));
+      const statuses = suggestStatusMappings(collectProjectStatuses(meta), freshStatusChoices(freshFields));
       return {
         fieldMappings: fields.mappings,
         statusMappings: statuses.mappings,
