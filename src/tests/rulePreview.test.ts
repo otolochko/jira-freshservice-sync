@@ -36,13 +36,13 @@ const TABLES = ['sync_links', 'sync_logs', 'creation_intents', 'side_effect_inte
 const counts = (db: AppDatabase) => Object.fromEntries(TABLES.map(table =>
   [table, ((db as any).db.prepare(`SELECT COUNT(*) AS n FROM ${table}`).get() as { n: number }).n]));
 
-function fixture(t: TestContext, ruleOver: Partial<IntegrationRule> = {}, remote: { issue?: any; ticket?: any; jql?: boolean; editMeta?: any; createMeta?: any } = {}) {
+function fixture(t: TestContext, ruleOver: Partial<IntegrationRule> = {}, remote: { issue?: any; ticket?: any; jql?: boolean; editMeta?: any; editMetaError?: Error; createMeta?: any } = {}) {
   const db = new AppDatabase(':memory:');
   t.after(() => db.close());
   const ids = saveConnectedIntegration(db, rule(ruleOver));
   const integration = db.getIntegration('i')!;
   const jiraClient = readOnlyClient({ getIssue: async () => remote.issue ?? jiraIssue(), matchesIssueJql: async () => remote.jql ?? true,
-    getEditMeta: async () => remote.editMeta ?? {}, getCreateFieldMeta: async () => remote.createMeta });
+    getEditMeta: async () => { if (remote.editMetaError) throw remote.editMetaError; return remote.editMeta ?? {}; }, getCreateFieldMeta: async () => remote.createMeta });
   const freshClient = readOnlyClient({ getTicket: async () => remote.ticket ?? freshTicket() });
   const clients = { jiraClient, freshClient, ...ids };
   const link = (over: any = {}) => db.saveSyncLink({ id: 'l1', integrationId: 'i', jiraIssueId: '1', jiraIssueKey: 'P-1', freshTicketId: 5, ...over, ...ids } as any);
@@ -142,6 +142,18 @@ test('F->J linked diffs against the current Jira issue', async t => {
   assert.equal(field(result, 'summary').changes, true);
   assert.equal(field(result, 'status').changes, false);
   assert.equal(field(result, 'priority').changes, false);
+});
+
+test('F->J linked: a rate limit on the edit screen is reported in errors, not thrown', async t => {
+  const f = fixture(t, { fieldMappings: [{ jiraField: 'customfield_1', freshField: 'cf_tier', direction: 'BIDIRECTIONAL' }] as any }, {
+    ticket: freshTicket({ custom_fields: { cf_tier: 'Gold' } }),
+    editMetaError: Object.assign(new Error('HTTP 429 Too Many Requests'), { response: { status: 429 } })
+  });
+  f.link();
+  const result = await f.run({ freshTicketId: 5 });
+  assert.equal(result.action, 'UPDATE');
+  assert.ok(result.errors.some(error => error.includes('429')), JSON.stringify(result.errors));
+  assert.equal(field(result, 'customfield_1').proposed, 'Gold', 'the value is shown as mapped');
 });
 
 test('F->J linked under JIRA_WINS notes that polling writes are blocked', async t => {

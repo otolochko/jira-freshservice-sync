@@ -845,12 +845,14 @@ export async function handleFreshEvent(ctx: SyncHandlerContext, event: FreshSync
         // Mapped values (and the ticket-id field) shaped by the issue's edit screen schema (JFSHD-106).
         const shapedKeys = [...Object.keys(mappedCustomFields.custom || {}), integration.jiraCustomFieldForTicketId]
           .filter((key): key is string => Boolean(key) && Object.hasOwn(fieldsToUpdate, key!));
+        // Logged after the write and its baseline, so a retried run does not repeat the entry.
+        let logShaping = () => {};
         if (shapedKeys.length > 0) {
           const editMeta = await readJiraFieldMeta(jiraClient, client => client.getEditMeta(link!.jiraIssueKey));
           const shaped = shapeFreshToJiraFields(integration, Object.fromEntries(shapedKeys.map(key => [key, fieldsToUpdate[key]])), editMeta ?? undefined);
           for (const key of shapedKeys) delete fieldsToUpdate[key];
           Object.assign(fieldsToUpdate, shaped.fields);
-          logJiraFieldShaping(ctx, event, integration.id, link.jiraIssueKey, ticketId, 'UPDATE_ISSUE', shaped.skipped, editMeta, shaped.fields);
+          logShaping = () => logJiraFieldShaping(ctx, event, integration.id, link!.jiraIssueKey, ticketId, 'UPDATE_ISSUE', shaped.skipped, editMeta, shaped.fields);
         }
 
         // Pre-flight edit screen validation against /editmeta (Part 11)
@@ -918,6 +920,7 @@ export async function handleFreshEvent(ctx: SyncHandlerContext, event: FreshSync
           observed = await readBackJiraIssue(jiraClient, link.jiraIssueKey);
           recordJiraWrite(link, integration, validFields, descriptionAdf ?? descToUpdate, undefined, observed);
         }
+        logShaping();
         if (wasCreationRecovery) {
           const snapshotSource = observed ?? descReadTarget ?? targetJiraIssue ?? await readBackJiraIssue(jiraClient, link.jiraIssueKey);
           if (snapshotSource?.fields) {

@@ -371,19 +371,17 @@ export async function handleJiraEvent(ctx: SyncHandlerContext, event: JiraSyncEv
     const { mappedResponderId, mappedStatus, mappedPriority, mappedCustomFields } =
       await resolveJiraToFreshValues(integration, issue, freshClient, isCreate);
     // A Jira user with no Freshworks agent leaves its field out (JFSHD-106). Named once per Jira change, only by a run
-    // that syncs fields (its baseline then advances), and on a create only once the ticket exists.
+    // that syncs fields, after its write and baseline (a retried run does not repeat it), and on a create only once
+    // the ticket exists.
     const previousJiraFields = link?.metadata?.jiraSnapshot?.customFields;
-    const newlySkipped = mappedCustomFields.skipped.filter(entry => {
-      const jiraField = integration.fieldMappings.find(m => m.freshField === entry.field && m.direction !== 'FRESH_TO_JIRA')?.jiraField;
-      return !previousJiraFields || !jiraField || event.forceFieldSync || !jiraFieldMatches(previousJiraFields[jiraField], currentJiraSnapshot.customFields?.[jiraField]);
-    });
+    const newlySkipped = mappedCustomFields.skipped.filter(entry => !previousJiraFields || event.forceFieldSync ||
+      !jiraFieldMatches(previousJiraFields[entry.jiraField], currentJiraSnapshot.customFields?.[entry.jiraField]));
     const logSkippedFreshFields = (freshId: number, action: 'CREATE_TICKET' | 'UPDATE_TICKET') => {
       if (newlySkipped.length === 0) return;
       ctx.db.addLog({ id: crypto.randomUUID(), integrationId: integration.id, jiraKey, freshId, triggerSource: event.triggerSource || 'POLLING',
         action, status: 'SKIPPED',
         message: `Freshworks field value not written: ${newlySkipped.map(entry => `${entry.field} (${entry.reason})`).join('; ')}` });
     };
-    if (link && !suppressFieldSync) logSkippedFreshFields(link.freshTicketId, 'UPDATE_TICKET');
 
     if (!link) {
       // --- CREATE TICKET IN FRESHSERVICE ---
@@ -663,6 +661,7 @@ export async function handleJiraEvent(ctx: SyncHandlerContext, event: JiraSyncEv
             : `No field changes for Freshworks ticket #${link.freshTicketId}; refreshed Jira ${jiraKey} snapshot without a ticket update`,
           payload: { remoteWrite: hasFieldUpdates, updatedFields }
         });
+        logSkippedFreshFields(link.freshTicketId, 'UPDATE_TICKET');
         if (explicitRecoveryResume && link.metadata?.pendingMarkerCleanup) {
           await cleanupCreationMarker(ctx.db, link, jiraClient, freshClient);
         }

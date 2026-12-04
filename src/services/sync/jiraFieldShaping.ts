@@ -43,12 +43,16 @@ function findAllowed(allowed: any[], value: unknown): any | undefined {
     || allowed.find(option => same(option?.value, parsed.label ?? text) || same(option?.name, parsed.label ?? text));
 }
 
-/** `{ id }` of an allowed reference value, else `{ [key]: text }` when the screen lists none. */
+/**
+ * `{ id }` of an allowed reference value, else `{ [key]: text }` when the screen lists none. A disabled option is
+ * listed by editmeta and createmeta but rejected by Jira (HTTP 400): an enabled one is preferred, and a value that
+ * matches only a disabled option skips the field.
+ */
 function reference(meta: JiraFieldMeta, value: unknown, key: 'value' | 'name'): ShapedJiraValue {
   const allowed = Array.isArray(meta.allowedValues) && meta.allowedValues.length ? meta.allowedValues : undefined;
   if (allowed) {
-    const match = findAllowed(allowed, value);
-    if (!match) return { skip: `${quoted(value)} is not an allowed value` };
+    const match = findAllowed(allowed.filter(option => option?.disabled !== true), value);
+    if (!match) return { skip: findAllowed(allowed, value) ? `${quoted(value)} is a disabled option` : `${quoted(value)} is not an allowed value` };
     return { value: match.id != null ? { id: String(match.id) } : match.value != null ? { value: match.value } : { name: match.name } };
   }
   if (value !== null && typeof value === 'object') return { value };

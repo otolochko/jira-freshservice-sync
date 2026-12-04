@@ -699,7 +699,9 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
   shapes, also for the rule's `jiraCustomFieldForTicketId`:
   - single select and cascading select (`option`, `option-with-child`): `{ id }` of the allowed value that matches by
     id, value or name, case-insensitively (also `Label (ID: x)` from a value mapping); `{ value }` when the screen lists
-    no allowed values. Multi select (`array` of `option`) is a list of these. Versions and components: `{ id }`, or
+    no allowed values. A disabled option (`disabled: true`, still listed by editmeta and createmeta, rejected by Jira
+    with HTTP 400) is never written: an enabled option of the same name wins, else the field is skipped. Multi select
+    (`array` of `option`) is a list of these. Versions and components: `{ id }`, or
     `{ name }` without allowed values;
   - user picker (`user`, `array` of `user`): `{ accountId }` from `resolveFreshValueToJiraAccount` (`userMapping.ts`):
     a Freshworks agent id or e-mail found in `userSync.userMappings` (`freshUserId`, `freshEmail` or `jiraEmail`), or a
@@ -716,7 +718,8 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
 - **Invalid values skip only their field:** a value that is not allowed, not a number or date, an unmatched user, a
   label with whitespace, or a list or object where one value is expected leaves that field out (a list skips when one of
   its items does); the other fields are still written, and a `SKIPPED` entry `Jira field value not written: <field> (<reason>)`
-  names it. The job does not fail and nothing is kept pending: the Freshworks baseline advances, so the value reaches
+  names it, written after the update and its baseline (on a create, after the record exists), so a retried job does
+  not repeat it; Jira → Freshworks names its skipped fields the same way. The job does not fail and nothing is kept pending: the Freshworks baseline advances, so the value reaches
   Jira only after the next Freshworks change of the field or a forced sync (Resync, or a push on the Synced issues page).
 - **Metadata that cannot be read:** when editmeta answers `{}` or the create screen cannot be read (permissions, an
   unknown issue type, older Jira), the values are sent as mapped and a `SKIPPED` entry `Jira edit|create screen metadata

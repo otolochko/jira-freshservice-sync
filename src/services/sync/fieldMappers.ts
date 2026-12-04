@@ -241,8 +241,8 @@ export function mapCustomFieldsJiraToFresh(
   isCreate: boolean = false,
   issueKey?: string,
   freshAgents: Map<string, number | undefined> = new Map()
-): { subject?: string; description?: string; standard: Record<string, any>; custom: Record<string, any>; skipped: Array<{ field: string; reason: string }> } {
-  const res: { subject?: string; description?: string; standard: Record<string, any>; custom: Record<string, any>; skipped: Array<{ field: string; reason: string }> } = { standard: {}, custom: {}, skipped: [] };
+): { subject?: string; description?: string; standard: Record<string, any>; custom: Record<string, any>; skipped: Array<{ field: string; jiraField: string; reason: string }> } {
+  const res: { subject?: string; description?: string; standard: Record<string, any>; custom: Record<string, any>; skipped: Array<{ field: string; jiraField: string; reason: string }> } = { standard: {}, custom: {}, skipped: [] };
 
   for (const mapping of integration.fieldMappings) {
     if (mapping.direction === 'FRESH_TO_JIRA') continue;
@@ -278,7 +278,7 @@ export function mapCustomFieldsJiraToFresh(
       val = unwrap(val);
     }
     if (unmatchedUser !== undefined) {
-      res.skipped.push({ field: mapping.freshField, reason: `no Freshworks agent is mapped to Jira user ${JSON.stringify(unmatchedUser)}` });
+      res.skipped.push({ field: mapping.freshField, jiraField: mapping.jiraField, reason: `no Freshworks agent is mapped to Jira user ${JSON.stringify(unmatchedUser)}` });
       continue;
     }
 

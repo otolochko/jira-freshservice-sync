@@ -320,7 +320,13 @@ async function previewFreshToJira(db: AppDatabase, clients: IntegrationClients, 
   const unshaped: Record<string, any> = { ...mappedCustomFields.custom };
   if (idField && !mappedCustomFields.custom?.[idField] && !tf[idField]) unshaped[idField] = String(ticketId);
   if (Object.keys(unshaped).length > 0) {
-    const editMeta = await readPreviewFieldMeta(jiraClient, client => client.getEditMeta(link.jiraIssueKey));
+    let editMeta: JiraFieldMetaMap | undefined;
+    try {
+      editMeta = await readPreviewFieldMeta(jiraClient, client => client.getEditMeta(link.jiraIssueKey));
+    } catch (error) {
+      // A rate limit (429) on the edit screen is reported like the create screen's, not thrown.
+      result.errors.push(messageOf(error));
+    }
     const shaped = shapeFreshToJiraFields(integration, unshaped, editMeta);
     for (const [key, value] of Object.entries(shaped.fields)) {
       result.fields.push({ field: key, current: tf[key], proposed: value, changes: key === idField && !Object.hasOwn(mappedCustomFields.custom ?? {}, key) ? true : !jiraFieldMatches(value, tf[key]) });

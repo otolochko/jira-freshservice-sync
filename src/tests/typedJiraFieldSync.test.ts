@@ -124,6 +124,8 @@ function fixture(t: TestContext, options: { linked?: boolean; editMeta?: boolean
     ...EMPTY_JIRA, ...(options.synced ? storeAll(SHAPED) : {}), updated: tick()
   } };
   const jiraWrites = { updates: [] as Array<{ fields: Record<string, any>; description?: unknown }>, creates: [] as any[], createMeta: [] as string[][] };
+  /** Remote writes that fail (HTTP 503) before the next one succeeds, as a job that is retried sees them. */
+  const fail = { jira: 0, fresh: 0 };
   const jira: any = {
     getIssue: async () => structuredClone(issue),
     getEditMeta: async () => options.editMeta === false ? {} : structuredClone(SCREEN),
@@ -133,6 +135,7 @@ function fixture(t: TestContext, options: { linked?: boolean; editMeta?: boolean
     },
     validateFieldsAgainstEditMeta: async (_key: string, fields: any) => ({ validFields: fields, droppedFields: [] }),
     updateIssue: async (_key: string, fields: Record<string, any>, description?: unknown) => {
+      if (fail.jira > 0) { fail.jira--; throw Object.assign(new Error('Jira is down'), { response: { status: 503 } }); }
       jiraWrites.updates.push(structuredClone(description === undefined ? { fields } : { fields, description }));
       Object.assign(issue.fields, storeAll(fields), { updated: tick() });
       if (description !== undefined) issue.fields.description = typeof description === 'string' ? descriptionToAdf(description) : structuredClone(description);
@@ -158,6 +161,7 @@ function fixture(t: TestContext, options: { linked?: boolean; editMeta?: boolean
     // Freshdesk clears a text or paragraph field with '' and rejects null.
     getTicketFieldTypes: async () => new Map([['cf_notes', 'custom_paragraph'], ['cf_tier', 'custom_dropdown'], ['cf_count', 'custom_number']]),
     updateTicket: async (_id: number, payload: any) => {
+      if (fail.fresh > 0) { fail.fresh--; throw Object.assign(new Error('Freshworks is down'), { response: { status: 503 } }); }
       freshWrites.push(structuredClone(payload));
       const { customFields, responderId, ...rest } = payload;
       Object.assign(ticket, structuredClone(rest), { updated_at: tick() });
@@ -195,7 +199,7 @@ function fixture(t: TestContext, options: { linked?: boolean; editMeta?: boolean
   const editJira = (fields: Record<string, unknown>) => Object.assign(issue.fields, storeAll(fields), { updated: tick() });
   const logs = (prefix: string) => db.getLogs(500).filter(log => log.message.startsWith(prefix));
   const stored = (): SyncLink => db.getSyncLinkByFreshId(ids.freshConnectionId, 1)!;
-  return { db, issue, ticket, jiraWrites, freshWrites, poll, pollAround, editFresh, editJira, logs, stored, saveLink, rule, tick };
+  return { db, issue, ticket, jiraWrites, freshWrites, poll, pollAround, editFresh, editJira, logs, stored, saveLink, rule, tick, fail };
 }
 
 // --- Freshworks -> Jira ---
@@ -339,6 +343,24 @@ test('an emptied Jira paragraph clears a Freshworks paragraph with an empty stri
   assert.equal(f.freshWrites.length, 1);
   assert.equal(f.freshWrites[0].customFields.cf_notes, '');
   assert.equal(f.freshWrites[0].customFields.cf_tier, null);
+});
+
+test('a failed write that is retried names its skipped fields once, in both directions', async t => {
+  const f = fixture(t);
+  f.editFresh({ cf_tier: 'Platinum', cf_count: 5 });
+  f.fail.jira = 1;
+  await assert.rejects(f.poll('fresh'), /Jira is down/);
+  assert.deepEqual(f.logs('Jira field value not written'), [], 'nothing is logged before the write succeeds');
+  await f.poll('fresh');
+  assert.deepEqual(f.jiraWrites.updates.map(update => update.fields), [{ customfield_13: 5 }]);
+  assert.equal(f.logs('Jira field value not written').length, 1);
+
+  f.editJira({ customfield_16: { accountId: STRANGER_ACCOUNT }, summary: 'renamed' });
+  f.fail.fresh = 1;
+  await assert.rejects(f.poll('jira'), /Freshworks is down/);
+  assert.deepEqual(f.logs('Freshworks field value not written'), []);
+  await f.poll('jira');
+  assert.equal(f.logs('Freshworks field value not written').length, 1);
 });
 
 // --- Upgrade ---

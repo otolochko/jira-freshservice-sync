@@ -394,3 +394,12 @@ test('a missing baseline is the empty value: it never matches a value that is se
   assert.equal(jiraFieldMatches(undefined, 0), false);
   for (const empty of [undefined, null, '', []]) assert.equal(jiraFieldMatches(undefined, empty), true);
 });
+
+test('a disabled option is never written: an enabled one with the same name wins, else the field is skipped', () => {
+  const meta: JiraFieldMeta = { schema: { type: 'option' }, allowedValues: [
+    { id: '1', value: 'Gold', disabled: true }, { id: '2', value: 'gold' }, { id: '3', value: 'Retired', disabled: true }] };
+  ok(meta, 'Gold', { id: '2' });
+  skips(meta, 'Retired', /"Retired" is a disabled option/);
+  skips(meta, 'Retired (ID: 3)', /is a disabled option/);
+  skips({ schema: { type: 'array', items: 'option' }, allowedValues: meta.allowedValues }, ['gold', 'Retired'], /"Retired" is a disabled option/);
+});
