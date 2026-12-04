@@ -4,7 +4,7 @@ import { normalizeFreshPayload } from './freshPayload.js';
 import { FreshConfig, FreshTicket } from '../../types/index.js';
 import { downloadAttachment } from '../http/attachmentDownloader.js';
 import { installRateLimitInterceptors, type ClientRateLimit } from '../queue/rateLimitPause.js';
-import { MetadataListCache, type MetadataList } from '../http/metadataList.js';
+import { assertSiteNotRateLimited, MetadataListCache, type MetadataList } from '../http/metadataList.js';
 
 const MAX_CONVERSATION_PAGES = 100;
 /** Freshworks list endpoints accept at most 100 per page. */
@@ -57,12 +57,15 @@ export class FreshClient {
   private baseUrl: string;
   private userNames = new Map<number, { name: string | null; timestamp: number }>();
   private metadataLists = new MetadataListCache();
+  /** Set when the client is paced (`SyncEngine` clients); catalogue reads stop at a paused site. */
+  private readonly rateLimit?: ClientRateLimit;
   private readonly USER_NAME_TTL_MS = 5 * 60 * 1000;
   private readonly USER_NAME_MAX_ENTRIES = 500;
 
   /** @param rateLimit Paces requests and attributes errors to the connection (Project Pitfalls §20). */
   constructor(config: FreshConfig, rateLimit?: ClientRateLimit) {
     this.config = config;
+    this.rateLimit = rateLimit;
     this.baseUrl = normalizeFreshBaseUrl(config.domain);
 
     const authHeader = `Basic ${Buffer.from(`${config.apiKey}:X`).toString('base64')}`;
@@ -182,18 +185,23 @@ export class FreshClient {
   }
 
   /**
-   * Reads a catalogue until a page is shorter than the page size, or up to METADATA_MAX_PAGES (then `truncated`).
-   * 403/404 mean no permission or no such catalogue on this platform and give an empty list; other errors propagate.
+   * Reads a catalogue page by page while the `Link` header names a next page (Freshworks sets it only when there is one)
+   * or the page was full, up to METADATA_MAX_PAGES (then `truncated`); an empty page always ends it. Following `Link` too
+   * keeps an endpoint that caps `per_page` below 100 from ending the read after its first page. No page is sent to a
+   * site paused for its rate limit (`assertSiteNotRateLimited`). 403/404 mean no permission or no such catalogue on this
+   * platform and give an empty list; other errors propagate.
    */
   private async listAllPages(path: string, key: string): Promise<MetadataList> {
     const items: any[] = [];
     try {
       for (let page = 1; page <= METADATA_MAX_PAGES; page++) {
+        assertSiteNotRateLimited(this.rateLimit, 'Freshworks');
         const res = await this.client.get(path, { params: { page, per_page: METADATA_PAGE_SIZE } });
         const batch = res.data?.[key] || (Array.isArray(res.data) ? res.data : []);
-        if (!Array.isArray(batch)) return { items, truncated: false };
+        if (!Array.isArray(batch) || batch.length === 0) return { items, truncated: false };
         items.push(...batch);
-        if (batch.length < METADATA_PAGE_SIZE) return { items, truncated: false };
+        const nextLinked = /rel="?next"?/i.test(String(res.headers?.link ?? ''));
+        if (!nextLinked && batch.length < METADATA_PAGE_SIZE) return { items, truncated: false };
       }
     } catch (err: any) {
       if (isMissingOrForbidden(err)) return { items: [], truncated: false };

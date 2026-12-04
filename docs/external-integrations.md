@@ -246,7 +246,7 @@ Freshworks uses HTTP Basic Authentication where the **API Key** serves as the us
 
 Jira comments and Freshworks conversations are paginated. Freshworks `filterTickets()` lists 30 tickets per page for empty/department queries with `updated_since=1970-01-01T00:00:00Z`. Other strings are passed to the selected provider's filter endpoint; HTTP errors propagate without an unfiltered fallback. Freshdesk searches exceeding 300 tickets and listings exceeding 300 pages fail instead of silently truncating. The client does not parse `updated_since=...` into a listing query parameter. Provider workspace, archive, indexing, and access restrictions still apply.
 
-Freshworks agents, departments and groups are read with `page`/`per_page=100` until a page is shorter than 100, at most 50 pages each, and Jira projects with `/rest/api/3/project/search` by `startAt` until `isLast`, at most 100 pages. A list that stops at its cap is returned with `truncated: true` instead of failing, and each client keeps the lists for 60 seconds ([Project Pitfalls §33](project-pitfalls.md)).
+Freshworks agents, departments and groups are read with `page`/`per_page=100` while the `Link` header names a next page or the page was full, until an empty page, at most 50 pages each, and Jira projects with `/rest/api/3/project/search` by `startAt` until `isLast`, at most 100 pages. A list that stops at its cap is returned with `truncated: true` instead of failing, each client keeps the lists for 60 seconds after a read finishes, and no page is sent to a site paused for its rate limit ([Project Pitfalls §33](project-pitfalls.md)).
 
 ### Task Synchronization (Child Tasks)
 

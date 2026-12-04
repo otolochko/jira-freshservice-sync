@@ -1404,7 +1404,7 @@ Fetches live Freshworks metadata in parallel:
 3. Departments list (`/api/v2/departments`, Freshservice only; `[]` on Freshdesk)
 4. Support groups (`/api/v2/groups`)
 
-Agents, departments and groups are read page by page (100 per page, at most 50 pages each). `truncated` names the lists that stopped at that cap (for example `["groups"]`; `[]` when every list is complete), and the rule editor then notes under the picker that only the first 5,000 are listed. A 403 or 404 gives an empty list.
+Agents, departments and groups are read page by page (100 per page, following the `Link` header, at most 50 pages each). While the site is paused for a rate limit no list page is sent and the request answers `500`. `truncated` names the lists that stopped at that cap (for example `["groups"]`; `[]` when every list is complete), and the rule editor then notes under the picker that only the first 5,000 are listed. A 403 or 404 gives an empty list.
 
 `statuses` is derived from the `status` ticket field (no extra request): every choice with a positive integer code and a label, custom statuses included, once per code, sorted by code. Freshservice choices (`[{ "id": 2, "value": "Open" }, ...]`), Freshdesk choices (`{ "2": ["Open", "Open"], "6": ["Waiting on Customer", "Awaiting your Reply"], ... }`, the first (agent) label is used) and `{ "<code>": "label" }` maps are read. It is `[]` when the account exposes no `status` field. The rule editor offers these statuses in the Status matrix.
 

@@ -4,7 +4,7 @@ import { JiraConfig, JiraIssue } from '../../types/index.js';
 import { adfToText, descriptionToAdf, textToAdf } from './adfHelper.js';
 import { downloadAttachment } from '../http/attachmentDownloader.js';
 import { installRateLimitInterceptors, type ClientRateLimit } from '../queue/rateLimitPause.js';
-import { MetadataListCache, type MetadataList } from '../http/metadataList.js';
+import { assertSiteNotRateLimited, MetadataListCache, type MetadataList } from '../http/metadataList.js';
 
 /** One field of a Jira create screen (createmeta). */
 export interface CreateMetaField {
@@ -38,6 +38,8 @@ export class JiraClient {
   private readonly apiBase: string;
   /** The connection this client belongs to, when it is paced (set by `SyncEngine.getClients`). */
   private readonly connectionId?: string;
+  /** Set when the client is paced; the project list stops at a paused site. */
+  private readonly rateLimit?: ClientRateLimit;
 
   /** @param rateLimit Paces requests and attributes errors to the connection (Project Pitfalls §20). */
   constructor(config: JiraConfig, rateLimit?: ClientRateLimit) {
@@ -56,6 +58,7 @@ export class JiraClient {
       timeout: 30000
     });
     this.connectionId = rateLimit?.connectionId;
+    this.rateLimit = rateLimit;
     if (rateLimit) installRateLimitInterceptors(this.client, 'jira', rateLimit);
   }
 
@@ -94,13 +97,15 @@ export class JiraClient {
   /**
    * Every project the account can browse, from the paged `/rest/api/3/project/search` until `isLast`, an empty page,
    * `total`, or PROJECT_MAX_PAGES (then `truncated`). A Jira without that endpoint (404/405 on the first page, Data
-   * Center) is read once from the unpaged `/rest/api/3/project` (Project Pitfalls §33).
+   * Center) is read once from the unpaged `/rest/api/3/project`. No page is sent to a site paused for its rate limit
+   * (Project Pitfalls §33).
    */
   getAllProjects(): Promise<MetadataList> {
     return this.metadataLists.get('projects', async () => {
       const items: any[] = [];
       let startAt = 0;
       for (let page = 0; page < PROJECT_MAX_PAGES; page++) {
+        assertSiteNotRateLimited(this.rateLimit, 'Jira');
         let data: any;
         try {
           data = (await this.client.get('/rest/api/3/project/search', { params: { startAt, maxResults: PROJECT_PAGE_SIZE } })).data;

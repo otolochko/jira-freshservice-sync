@@ -344,6 +344,21 @@ test('getAllProjects falls back to the unpaged /project only when the first /pro
   await assert.rejects(limited.getAllProjects(), (error: any) => error.response.status === 429);
 });
 
+test('getAllProjects sends no page to a site paused for its rate limit', async () => {
+  const pause = new RateLimitPause();
+  const jira = new JiraClient({ baseUrl: 'https://example.invalid', email: 'test', apiToken: 'test' }, { connectionId: 'jira-1', rateLimits: pause });
+  let calls = 0;
+  (jira as any).client = {
+    get: async () => {
+      calls++;
+      pause.pause('jira-1', 30); // the sync hit the limit while this page was in flight
+      return { data: { values: [{ key: 'A' }], isLast: false } };
+    }
+  };
+  await assert.rejects(jira.getAllProjects(), /Jira site is rate limited/);
+  assert.equal(calls, 1);
+});
+
 test('getAllProjects is reused for 60 seconds and a failed read is not cached', async t => {
   let now = 7_000_000;
   t.mock.method(Date, 'now', () => now);

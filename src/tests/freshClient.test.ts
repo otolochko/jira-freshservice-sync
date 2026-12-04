@@ -263,6 +263,57 @@ test('metadata lists are empty only for 403/404 and rethrow other errors', async
   await assert.rejects(fresh.getDepartments(), (error: any) => error.response.status === 429);
 });
 
+test('metadata lists follow the Link header when an endpoint returns fewer than 100 per page, and stop at an empty page', async () => {
+  const fresh = createClient('freshservice');
+  const pages: number[] = [];
+  (fresh as any).client = {
+    get: async (_url: string, config: any) => {
+      const page = config.params.page;
+      pages.push(page);
+      const link = page < 3 ? `<https://example.freshservice.com/api/v2/groups?page=${page + 1}&per_page=30>; rel="next"` : undefined;
+      return { data: { groups: Array.from({ length: page < 3 ? 30 : 12 }, (_, i) => ({ id: page * 100 + i })) }, headers: link ? { link } : {} };
+    }
+  };
+  const groups = await fresh.getGroups();
+  assert.deepEqual(pages, [1, 2, 3]);
+  assert.equal(groups.items.length, 72);
+  assert.equal(groups.truncated, false);
+
+  const empty = createClient('freshservice');
+  let calls = 0;
+  (empty as any).client = { get: async () => { calls++; return { data: { agents: [] }, headers: { link: '<x?page=2>; rel="next"' } }; } };
+  assert.deepEqual(await empty.getAgents(), { items: [], truncated: false });
+  assert.equal(calls, 1);
+});
+
+test('a metadata list sends no page to a site paused for its rate limit, also when a parallel read paused it', async () => {
+  const pause = new RateLimitPause();
+  const fresh = new FreshClient({ platform: 'freshservice', domain: 'example.freshservice.com', apiKey: 'k' }, { connectionId: 'fresh-1', rateLimits: pause });
+  const requested: string[] = [];
+  let groupsFailed!: () => void;
+  const afterGroups = new Promise<void>(resolve => { groupsFailed = resolve; });
+  (fresh as any).client = {
+    get: async (url: string, config: any) => {
+      requested.push(`${url}#${config.params.page}`);
+      if (url === '/api/v2/groups') throw Object.assign(new Error('Too Many Requests'), { response: { status: 429 } });
+      await afterGroups; // the first agents page is still in flight when the groups read is rate limited
+      return { data: { agents: Array.from({ length: 100 }, (_, i) => ({ id: i })) } };
+    }
+  };
+  const agentsRead = fresh.getAgents();
+  // The route answers the groups 429 by pausing the site (metadataFailure), while the agents read is still paging.
+  await assert.rejects(fresh.getGroups(), (error: any) => error.response.status === 429);
+  pause.pause('fresh-1', 30);
+  groupsFailed();
+  const [agents] = await Promise.allSettled([agentsRead]);
+  assert.equal(agents.status, 'rejected');
+  assert.match(String((agents as PromiseRejectedResult).reason.message), /Freshworks site is rate limited/);
+  assert.deepEqual(requested.sort(), ['/api/v2/agents#1', '/api/v2/groups#1'], 'no second agents page');
+
+  await assert.rejects(fresh.getDepartments(), /rate limited/);
+  assert.equal(requested.length, 2, 'a read started during the pause sends nothing');
+});
+
 test('Freshdesk does not request department metadata', async () => {
   const fresh = createClient('freshdesk');
   (fresh as any).client = { get: async (path: string) => assert.fail(`Unexpected request to ${path}`) };
@@ -303,6 +354,32 @@ test('metadata lists stop at 50 full pages and say they are truncated; a 403 on 
     }
   };
   assert.deepEqual(await forbidden.getDepartments(), { items: [], truncated: false });
+});
+
+test('a slow metadata read is shared however long it takes, and is reused for 60 seconds from its end', async t => {
+  let now = 1_000_000;
+  t.mock.method(Date, 'now', () => now);
+  const fresh = createClient('freshservice');
+  let calls = 0;
+  let release!: () => void;
+  (fresh as any).client = {
+    get: async () => {
+      calls++;
+      if (calls === 1) await new Promise<void>(resolve => { release = resolve; });
+      return { data: { groups: [{ id: calls }] } };
+    }
+  };
+  const first = fresh.getGroups();
+  now += 90_000; // paced paging can outlast the TTL
+  const second = fresh.getGroups();
+  assert.equal(second, first, 'the running read is shared, not started again');
+  release();
+  await first;
+  now += 59_999;
+  assert.equal(fresh.getGroups(), first, 'the TTL counts from the end of the read');
+  now += 1;
+  assert.deepEqual((await fresh.getGroups()).items, [{ id: 2 }]);
+  assert.equal(calls, 2);
 });
 
 test('metadata lists are reused for 60 seconds, shared while loading, and a failed read is not cached', async t => {
