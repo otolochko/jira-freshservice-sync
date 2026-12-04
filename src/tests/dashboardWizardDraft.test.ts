@@ -18,7 +18,7 @@ function metadata(url: string): unknown {
   }
   if (url.startsWith('/api/jira/project/')) {
     return { fields: [{ id: 'summary', name: 'Summary', schema: { type: 'string', system: 'summary' } },
-      { id: 'customfield_1', name: 'Team', custom: true, schema: { type: 'option', custom: 'com.atlassian.jira.plugin.system.customfieldtypes:select' } }],
+      { id: 'customfield_1', name: 'Team', custom: true, schema: { type: 'option-with-child', custom: 'com.atlassian.jira.plugin.system.customfieldtypes:cascadingselect' } }],
     issueTypes: [{ id: '10', name: 'Task', subtask: false }, { id: '11', name: 'Bug', subtask: false }] };
   }
   if (url.startsWith('/api/jira/createmeta')) {
@@ -330,9 +330,9 @@ test('the editor loads the create screen once per connection, project and issue 
   await flush();
   const createMeta = () => d.requests.filter(r => r.url.startsWith('/api/jira/createmeta')).map(r => r.url);
   assert.deepEqual(createMeta(), ['/api/jira/createmeta?connectionId=j1&projectKey=SD&issueType=Task']);
-  assert.deepEqual(plain(d.app.jiraFields[1].schema), { type: 'option', custom: 'com.atlassian.jira.plugin.system.customfieldtypes:select' });
+  assert.deepEqual(plain(d.app.jiraFields[1].schema), { type: 'option-with-child', custom: 'com.atlassian.jira.plugin.system.customfieldtypes:cascadingselect' });
   assert.deepEqual(plain(d.app.wizardWarnings.map((w: { stage: string }) => w.stage)), ['fields', 'fields']);
-  assert.match(d.app.wizardWarnings[0].message, /"Team" \(customfield_1\) is a Jira single select field/);
+  assert.match(d.app.wizardWarnings[0].message, /"Team" \(customfield_1\) is a Jira cascading select field/);
   assert.match(d.app.wizardWarnings[1].message, /Jira requires "Customer" \(customfield_9\) to create a Task/);
 
   // The Fields tab reloads the project details, not the same create screen again.
@@ -412,7 +412,7 @@ const { collectWizardWarnings } = loadWebModule('src/web/wizardWarnings.ts');
 const warn = (rule: Record<string, unknown>, jiraFields: unknown[] = [], createMeta: unknown[] | null = null): Array<{ stage: string; message: string }> =>
   plain(collectWizardWarnings({ statusMappings: [{ jiraStatus: 'To Do', freshStatus: '2', isCreationDefault: true }], ...rule }, jiraFields, createMeta));
 
-test('field types: Jira select, cascading, multi select, user picker and paragraph fields are warned about only when Freshworks writes them', () => {
+test('field types: only cascading selects, and user pickers of a rule without user mappings, are warned about when Freshworks writes them', () => {
   const fields = [
     { id: 'customfield_1', name: 'Team', schema: { type: 'option' } },
     { id: 'customfield_2', name: 'Area', schema: { type: 'option-with-child' } },
@@ -426,26 +426,35 @@ test('field types: Jira select, cascading, multi select, user picker and paragra
     { id: 'customfield_9', name: 'No schema' },
     { id: 'assignee', name: 'Assignee', schema: { type: 'user' } },
     { id: 'priority', name: 'Priority', schema: { type: 'priority' } },
+    { id: 'customfield_10', name: 'Due', schema: { type: 'date' } },
+    { id: 'customfield_11', name: 'Start', schema: { type: 'datetime' } },
   ];
   const mappings = fields.map((f, i) => ({ jiraField: (i % 2 ? 'fields.' : '') + f.id, freshField: 'cf_' + i, direction: 'BIDIRECTIONAL' }));
-  const kinds = warn({ direction: 'BIDIRECTIONAL', fieldMappings: mappings }, fields).filter(w => w.stage === 'fields')
-    .map(w => w.message.match(/^"([^"]+)" \((\w+)\) is a Jira ([a-z ]+) field/)!.slice(1));
-  assert.deepEqual(kinds, [
-    ['Team', 'customfield_1', 'single select'], ['Area', 'customfield_2', 'cascading select'], ['Tags', 'customfield_3', 'multi select'],
-    ['Owner', 'customfield_4', 'user picker'], ['Watchers', 'customfield_5', 'user picker'], ['Notes', 'customfield_6', 'paragraph'],
-  ]);
-  const [first] = warn({ fieldMappings: [{ jiraField: 'customfield_1', freshField: 'cf_team', direction: 'FRESH_TO_JIRA' }] }, fields);
-  assert.equal(first.message, '"Team" (customfield_1) is a Jira single select field. Freshworks → Jira writes the value of cf_team unchanged, '
-    + 'which Jira rejects for this type, so every Freshworks → Jira create or update with it fails. Map it Jira → Freshworks only.');
+  const kinds = (userSync?: Record<string, unknown>) => warn({ direction: 'BIDIRECTIONAL', fieldMappings: mappings, ...(userSync ? { userSync } : {}) }, fields)
+    .filter(w => w.stage === 'fields').map(w => w.message.match(/^"([^"]+)" \((\w+)\) is a Jira ([a-z ]+) field/)!.slice(1));
+  // Single and multi selects and paragraphs are shaped by the engine (jiraFieldShaping.ts): no warning.
+  assert.deepEqual(kinds(), [['Area', 'customfield_2', 'cascading select'], ['Owner', 'customfield_4', 'user picker'], ['Watchers', 'customfield_5', 'user picker']]);
+  assert.deepEqual(kinds({ userMappings: [] }), kinds());
+  // With user mappings the engine resolves agent ids and e-mails: only the cascading select is left.
+  assert.deepEqual(kinds({ userMappings: [{ jiraAccountId: 'a1', freshUserId: 7 }] }), [['Area', 'customfield_2', 'cascading select']]);
+  // The fallback account and e-mail matching are never used for a user field.
+  assert.equal(kinds({ userMappings: [], fallbackJiraAccountId: 'a1', autoMapByEmail: true }).length, 3);
+
+  const [cascading] = warn({ fieldMappings: [{ jiraField: 'customfield_2', freshField: 'cf_area', direction: 'FRESH_TO_JIRA' }] }, fields);
+  assert.equal(cascading.message, '"Area" (customfield_2) is a Jira cascading select field. Freshworks → Jira writes only the parent option from cf_area; the child option is never set.');
+  const [user] = warn({ fieldMappings: [{ jiraField: 'customfield_4', freshField: 'cf_owner', direction: 'FRESH_TO_JIRA' }] }, fields);
+  assert.equal(user.message, '"Owner" (customfield_4) is a Jira user picker field. Freshworks → Jira resolves the value of cf_owner only through the rule\'s user mappings '
+    + '(Freshworks agent id or e-mail) or as a Jira account id, and this rule has no user mappings, so any other value is not written (the field is skipped with a log entry).');
 
   // Not written from Freshworks: a Jira -> Freshworks mapping, a Jira -> Freshworks rule, or a mapping with both switches off.
-  const select = { jiraField: 'customfield_1', freshField: 'cf_team' };
-  assert.deepEqual(warn({ fieldMappings: [{ ...select, direction: 'JIRA_TO_FRESH' }] }, fields), []);
-  assert.deepEqual(warn({ direction: 'JIRA_TO_FRESH', fieldMappings: [{ ...select, direction: 'BIDIRECTIONAL' }] }, fields), []);
-  assert.deepEqual(warn({ fieldMappings: [{ ...select, direction: 'BIDIRECTIONAL', syncOnCreate: false, syncOnUpdate: false }] }, fields), []);
-  assert.equal(warn({ fieldMappings: [{ ...select, direction: 'BIDIRECTIONAL', syncOnCreate: false }] }, fields).length, 1);
+  const area = { jiraField: 'customfield_2', freshField: 'cf_area' };
+  assert.deepEqual(warn({ fieldMappings: [{ ...area, direction: 'JIRA_TO_FRESH' }] }, fields), []);
+  assert.deepEqual(warn({ direction: 'JIRA_TO_FRESH', fieldMappings: [{ ...area, direction: 'BIDIRECTIONAL' }] }, fields), []);
+  assert.deepEqual(warn({ fieldMappings: [{ ...area, direction: 'BIDIRECTIONAL', syncOnCreate: false, syncOnUpdate: false }] }, fields), []);
+  assert.equal(warn({ fieldMappings: [{ ...area, direction: 'BIDIRECTIONAL', syncOnCreate: false }] }, fields).length, 1);
   // The schema of the create screen serves when the catalogue has none.
-  assert.equal(warn({ fieldMappings: [{ ...select, direction: 'BIDIRECTIONAL' }] }, [], [{ fieldId: 'customfield_1', name: 'Team', required: false, hasDefaultValue: false, schema: { type: 'option' } }]).length, 1);
+  assert.equal(warn({ fieldMappings: [{ ...area, direction: 'BIDIRECTIONAL' }] }, [], [{ fieldId: 'customfield_2', name: 'Area', required: false, hasDefaultValue: false, schema: { type: 'option-with-child' } }]).length, 1);
+  assert.deepEqual(warn({ fieldMappings: [{ ...area, direction: 'BIDIRECTIONAL' }] }, [], [{ fieldId: 'customfield_2', name: 'Area', required: false, hasDefaultValue: false, schema: { type: 'option' } }]), []);
 });
 
 test('required create fields: warned only when a Freshworks -> Jira create leaves them empty', () => {

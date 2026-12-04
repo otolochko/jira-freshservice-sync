@@ -8,6 +8,7 @@ const TEXT = 'com.atlassian.jira.plugin.system.customfieldtypes:textfield';
 const jText = (id: string, name: string) => ({ fieldId: id, name, schema: { type: 'string', custom: TEXT } });
 const jNumber = (id: string, name: string) => ({ fieldId: id, name, schema: { type: 'number' } });
 const jSelect = (id: string, name: string, values: string[]) => ({ fieldId: id, name, schema: { type: 'option' }, allowedValues: values.map(value => ({ value })) });
+const jMulti = (id: string, name: string, values: string[]) => ({ fieldId: id, name, schema: { type: 'array', items: 'option' }, allowedValues: values.map(value => ({ value })) });
 const fField = (name: string, label: string, type: string, extra: Record<string, unknown> = {}) => ({ name, label, type, default: false, ...extra });
 
 test('normalizeName strips case, diacritics, cf_ prefix and punctuation', () => {
@@ -40,28 +41,72 @@ test('Freshservice custom fields are recognised by default_field: false without 
   assert.deepEqual(mappings.map(m => [m.jiraField, m.freshField]), [['customfield_1', 'asset_tag']]);
 });
 
-test('type table: text, number and decimal follow the rule direction; other types are skipped', () => {
+test('type table: text, number, decimal, paragraph and date follow the rule direction; other types are skipped', () => {
   const jira = [jText('customfield_1', 'A'), jNumber('customfield_2', 'B'), jNumber('customfield_3', 'C'),
     { fieldId: 'customfield_4', name: 'D', schema: { type: 'string', custom: 'x:textarea' } },
-    { fieldId: 'customfield_5', name: 'E', schema: { type: 'string', custom: TEXT } }];
+    { fieldId: 'customfield_5', name: 'E', schema: { type: 'string', custom: TEXT } },
+    { fieldId: 'customfield_6', name: 'F', schema: { type: 'date', custom: 'x:datepicker' } },
+    { fieldId: 'customfield_7', name: 'G', schema: { type: 'datetime', custom: 'x:datetime' } },
+    { fieldId: 'customfield_8', name: 'H', schema: { type: 'user', custom: 'x:userpicker' } },
+    { fieldId: 'customfield_9', name: 'I', schema: { type: 'array', items: 'user', custom: 'x:multiuserpicker' } },
+    { fieldId: 'customfield_10', name: 'J', schema: { type: 'option-with-child', custom: 'x:cascadingselect' }, allowedValues: [{ value: 'Gold' }] },
+    { fieldId: 'customfield_11', name: 'K', schema: { type: 'string', custom: 'x:textarea' } },
+    { fieldId: 'customfield_12', name: 'L', schema: { type: 'date', custom: 'x:datepicker' } }];
   const fresh = [fField('cf_a', 'A', 'custom_text'), fField('cf_b', 'B', 'custom_number'), fField('cf_c', 'C', 'custom_decimal'),
-    fField('cf_d', 'D', 'custom_paragraph'), fField('cf_e', 'E', 'custom_number')];
-  const { mappings, skipped } = suggestFieldMappings(jira, fresh, 'FRESH_TO_JIRA');
-  assert.deepEqual(mappings.map(m => [m.jiraField, m.direction]), [['customfield_1', 'FRESH_TO_JIRA'], ['customfield_2', 'FRESH_TO_JIRA'], ['customfield_3', 'FRESH_TO_JIRA']]);
-  assert.deepEqual(skipped.map(s => s.field).sort(), ['customfield_4', 'customfield_5']);
-  for (const s of skipped) assert.match(s.reason, /map manually/);
+    fField('cf_d', 'D', 'custom_paragraph'), fField('cf_e', 'E', 'custom_number'), fField('cf_f', 'F', 'custom_date'),
+    fField('cf_g', 'G', 'custom_date'), fField('cf_h', 'H', 'custom_text'), fField('cf_i', 'I', 'custom_text'),
+    fField('cf_j', 'J', 'custom_dropdown', { choices: ['Gold'] }), fField('cf_k', 'K', 'custom_text'), fField('cf_l', 'L', 'custom_text')];
+  for (const direction of ['FRESH_TO_JIRA', 'JIRA_TO_FRESH', 'BIDIRECTIONAL'] as const) {
+    const { mappings, skipped } = suggestFieldMappings(jira, fresh, direction);
+    assert.deepEqual(mappings.map(m => [m.jiraField, m.direction]), ['customfield_1', 'customfield_2', 'customfield_3', 'customfield_4', 'customfield_6'].map(id => [id, direction]));
+    assert.match(mappings.find(m => m.jiraField === 'customfield_4')!.reason, /^Paragraph fields with the same name "D"$/);
+    assert.match(mappings.find(m => m.jiraField === 'customfield_6')!.reason, /^Date fields with the same name "F"$/);
+    assert.deepEqual(skipped.map(s => s.field).sort(), ['customfield_10', 'customfield_11', 'customfield_12', 'customfield_5', 'customfield_7', 'customfield_8', 'customfield_9']);
+    for (const s of skipped) assert.match(s.reason, /type not auto-mappable \(Jira [a-z-]+, Freshworks custom_[a-z]+\); map manually$/);
+  }
 });
 
-test('select to dropdown is JIRA_TO_FRESH only: downgraded under BIDIRECTIONAL, skipped under FRESH_TO_JIRA', () => {
-  const jira = [jSelect('customfield_9', 'Tier', ['Gold'])];
-  const fresh = [fField('cf_tier', 'Tier', 'custom_dropdown', { choices: ['Gold'] })];
+test('select to dropdown follows the rule direction, value mapping included', () => {
+  const jira = [jSelect('customfield_9', 'Tier', ['Gold', 'Bronze plan'])];
+  const fresh = [fField('cf_tier', 'Tier', 'custom_dropdown', { choices: ['gold', 'Bronze-plan'] })];
+  for (const direction of ['FRESH_TO_JIRA', 'JIRA_TO_FRESH', 'BIDIRECTIONAL'] as const) {
+    const { mappings, skipped } = suggestFieldMappings(jira, fresh, direction);
+    assert.deepEqual(mappings.map(m => [m.jiraField, m.freshField, m.direction]), [['customfield_9', 'cf_tier', direction]]);
+    assert.deepEqual(mappings[0].valueMapping, [{ from: 'Bronze plan', to: 'Bronze-plan' }]);
+    assert.equal(mappings[0].reason, 'Select to dropdown with the same name "Tier"');
+    assert.deepEqual(skipped, []);
+  }
+});
+
+test('multi select to a Freshworks multi select follows the rule direction', () => {
+  const jira = [jMulti('customfield_9', 'Products', ['Mail', 'VPN access'])];
+  const fresh = [fField('cf_products', 'Products', 'custom_multi_select', { choices: ['Mail', 'VPN-access'] })];
+  for (const direction of ['BIDIRECTIONAL', 'JIRA_TO_FRESH', 'FRESH_TO_JIRA'] as const) {
+    const result = suggestFieldMappings(jira, fresh, direction);
+    assert.deepEqual(result.mappings.map(m => [m.jiraField, m.freshField, m.direction]), [['customfield_9', 'cf_products', direction]]);
+    assert.deepEqual(result.mappings[0].valueMapping, [{ from: 'VPN access', to: 'VPN-access' }]);
+  }
+});
+
+test('multi select to dropdown is FRESH_TO_JIRA only: downgraded under BIDIRECTIONAL, skipped under JIRA_TO_FRESH', () => {
+  const jira = [jMulti('customfield_9', 'Products', ['Mail', 'VPN access', 'Printer'])];
+  const fresh = [fField('cf_products', 'Products', 'custom_dropdown', { choices: ['mail', 'VPN-access'] })];
   const both = suggestFieldMappings(jira, fresh, 'BIDIRECTIONAL');
-  assert.equal(both.mappings[0].direction, 'JIRA_TO_FRESH');
-  assert.match(both.mappings[0].reason, /downgraded/);
-  assert.equal(suggestFieldMappings(jira, fresh, 'JIRA_TO_FRESH').mappings[0].direction, 'JIRA_TO_FRESH');
+  assert.deepEqual(both.mappings.map(m => [m.jiraField, m.freshField, m.direction]), [['customfield_9', 'cf_products', 'FRESH_TO_JIRA']]);
+  assert.match(both.mappings[0].reason, /downgraded to Freshworks to Jira/);
+  assert.deepEqual(both.mappings[0].valueMapping, [{ from: 'VPN access', to: 'VPN-access' }]);
+  assert.deepEqual(both.skipped.map(s => [s.side, s.field, s.value]), [['jira', 'customfield_9', 'Printer']]);
   const inbound = suggestFieldMappings(jira, fresh, 'FRESH_TO_JIRA');
-  assert.equal(inbound.mappings.length, 0);
-  assert.equal(inbound.skipped.length, 1);
+  assert.equal(inbound.mappings[0].direction, 'FRESH_TO_JIRA');
+  assert.equal(inbound.mappings[0].reason, 'Dropdown to multi select with the same name "Products"');
+  const outbound = suggestFieldMappings(jira, fresh, 'JIRA_TO_FRESH');
+  assert.deepEqual(outbound.mappings, []);
+  assert.deepEqual(outbound.skipped.map(s => [s.side, s.field]), [['both', 'customfield_9']]);
+  assert.match(outbound.skipped[0].reason, /multi select cannot be written to a single Freshworks dropdown; map manually/);
+  // A multi select and a Freshworks field of another type are not auto-mappable.
+  const text = suggestFieldMappings(jira, [fField('cf_products', 'Products', 'custom_text')], 'BIDIRECTIONAL');
+  assert.deepEqual(text.mappings, []);
+  assert.match(text.skipped[0].reason, /type not auto-mappable \(Jira array, Freshworks custom_text\)/);
 });
 
 test('select value mapping handles string and object choices, omits case-only differences and reports unmatched options', () => {

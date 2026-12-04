@@ -96,7 +96,7 @@ test('auto-map returns field, status and priority suggestions and paginates crea
   assert.equal(res.statusCode, 200, res.body);
   const body = res.json();
   assert.equal(pages.length, 2);
-  assert.deepEqual(body.fieldMappings.map((m: any) => [m.jiraField, m.freshField, m.direction]), [['customfield_1', 'cf_site', 'BIDIRECTIONAL'], ['customfield_2', 'cf_tier', 'JIRA_TO_FRESH']]);
+  assert.deepEqual(body.fieldMappings.map((m: any) => [m.jiraField, m.freshField, m.direction]), [['customfield_1', 'cf_site', 'BIDIRECTIONAL'], ['customfield_2', 'cf_tier', 'BIDIRECTIONAL']]);
   assert.deepEqual(body.fieldMappings[1].valueMapping, [{ from: 'Silver-tier', to: 'Silver tier' }]);
   assert.deepEqual(body.statusMappings.map((m: any) => [m.jiraStatus, m.freshStatus, Boolean(m.isCreationDefault)]), [['To Do', '2', true], ['Done', '4', false]]);
   assert.deepEqual(body.priorityMappings.map((m: any) => [m.jiraPriority, m.freshPriority]), [['High', 3], ['Low', 1]]);

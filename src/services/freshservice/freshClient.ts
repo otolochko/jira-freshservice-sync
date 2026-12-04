@@ -510,6 +510,15 @@ export class FreshClient {
     });
   }
 
+  /**
+   * Field name -> type of every ticket field, cached like the other catalogues (60 seconds). Used to clear a text field
+   * with '' instead of null, which Freshdesk rejects for text and paragraph fields (JFSHD-106).
+   */
+  async getTicketFieldTypes(): Promise<Map<string, string>> {
+    const list = await this.metadataLists.get('ticketFieldTypes', async () => ({ items: await this.getTicketFields(), truncated: false }));
+    return new Map(list.items.map((field: any) => [String(field.name), String(field.type)]));
+  }
+
   async getTicketFields(): Promise<any[]> {
     const isDesk = this.config.platform === 'freshdesk';
     const primary = isDesk ? '/api/v2/ticket_fields' : '/api/v2/ticket_form_fields';

@@ -1,8 +1,13 @@
 /**
  * Pure auto-mapping suggestions for the setup wizard: no I/O.
  *
- * Only pairs the sync engine writes correctly are proposed. `freshToJira` writes raw values into Jira custom
- * fields, so Jira select and textarea fields would reject them; selects are therefore proposed JIRA_TO_FRESH only.
+ * Only pairs the sync engine writes correctly in the proposed direction are suggested (Project Pitfalls §9).
+ * Freshworks -> Jira values are shaped by the Jira field schema (`jiraFieldShaping.ts`: a select option as `{ id }`,
+ * a paragraph as ADF, a date as YYYY-MM-DD), and Jira -> Freshworks writes a paragraph as plain text, so text,
+ * number, single select, multi select (to a Freshworks multi select), paragraph and date pairs follow the rule
+ * direction. A Jira multi select paired with a single Freshworks dropdown is proposed Freshworks -> Jira only:
+ * Jira -> Freshworks would write a list into it. Date-time, user
+ * and cascading fields have no Freshworks counterpart the engine writes without loss and are skipped.
  */
 import type { FieldMapping, PriorityMappingItem, StatusMappingItem, SyncDirection, ValueMapping } from '../../types/index.js';
 import { resolveJiraPriorityToFresh } from '../sync/statusPriorityMapping.js';
@@ -96,14 +101,27 @@ const freshLabel = (field: any): string => String(field?.label || field?.name ||
 const isFreshCustom = (field: any): boolean =>
   field?.default === false || field?.default_field === false || String(field?.name ?? '').startsWith('cf_');
 
-type JiraKind = 'text' | 'number' | 'select' | 'other';
+type JiraKind = 'text' | 'textarea' | 'number' | 'select' | 'multiselect' | 'date' | 'datetime' | 'user' | 'other';
 function jiraKind(field: CreateMetaFieldLike): JiraKind {
   const type = field.schema?.type;
-  if (type === 'string' && String(field.schema?.custom ?? '').endsWith(':textfield')) return 'text';
+  const items = field.schema?.items;
+  const custom = String(field.schema?.custom ?? '');
+  if (type === 'string' && custom.endsWith(':textfield')) return 'text';
+  if (type === 'string' && custom.endsWith(':textarea')) return 'textarea';
   if (type === 'number') return 'number';
   if (type === 'option') return 'select';
+  if (type === 'array' && items === 'option') return 'multiselect';
+  if (type === 'date') return 'date';
+  if (type === 'datetime') return 'datetime';
+  if (type === 'user' || (type === 'array' && items === 'user')) return 'user';
   return 'other';
 }
+
+/**
+ * Freshworks custom field types auto-map knows. The Freshdesk admin ticket field API lists `custom_date` and
+ * `custom_multi_select` among its types (checked on a sandbox, JFSHD-106; multi select depends on the plan).
+ */
+const KNOWN_FRESH_TYPES = ['custom_text', 'custom_number', 'custom_decimal', 'custom_dropdown', 'custom_paragraph', 'custom_date', 'custom_multi_select'];
 
 function groupBy<T>(items: T[], key: (item: T) => string): Map<string, T[]> {
   const groups = new Map<string, T[]>();
@@ -129,7 +147,7 @@ function buildValueMapping(jiraField: CreateMetaFieldLike, freshField: any, skip
         reason: matches.length ? `Option matches several ${freshLabel(freshField)} choices` : `No ${freshLabel(freshField)} choice with this name` });
       continue;
     }
-    // Case-only differences already pass through applyValueMapping.
+    // Case-only differences need no row: applyValueMapping, and the Jira option matching of jiraFieldShaping, ignore case.
     if (matches[0].trim().toLowerCase() !== jiraValue.trim().toLowerCase()) mapping.push({ from: jiraValue, to: matches[0] });
   }
   return mapping;
@@ -166,19 +184,29 @@ export function suggestFieldMappings(
       mappings.push({ ...base, direction, reason: `Single-line text fields with the same name "${jira.name}"` });
     } else if (kind === 'number' && (freshType === 'custom_number' || freshType === 'custom_decimal')) {
       mappings.push({ ...base, direction, reason: `Number fields with the same name "${jira.name}"` });
+    } else if (kind === 'textarea' && freshType === 'custom_paragraph') {
+      mappings.push({ ...base, direction, reason: `Paragraph fields with the same name "${jira.name}"` });
+    } else if (kind === 'date' && freshType === 'custom_date') {
+      mappings.push({ ...base, direction, reason: `Date fields with the same name "${jira.name}"` });
     } else if (kind === 'select' && freshType === 'custom_dropdown') {
-      if (direction === 'FRESH_TO_JIRA') {
-        skip(`"${jira.name}": Jira select fields cannot be written from Freshworks yet; map manually if needed`);
+      const valueMapping = buildValueMapping(jira, fresh, skipped);
+      mappings.push({ ...base, direction, ...(valueMapping.length ? { valueMapping } : {}), reason: `Select to dropdown with the same name "${jira.name}"` });
+    } else if (kind === 'multiselect' && freshType === 'custom_multi_select') {
+      const valueMapping = buildValueMapping(jira, fresh, skipped);
+      mappings.push({ ...base, direction, ...(valueMapping.length ? { valueMapping } : {}), reason: `Multi select fields with the same name "${jira.name}"` });
+    } else if (kind === 'multiselect' && freshType === 'custom_dropdown') {
+      if (direction === 'JIRA_TO_FRESH') {
+        skip(`"${jira.name}": a Jira multi select cannot be written to a single Freshworks dropdown; map manually if needed`);
         continue;
       }
       const valueMapping = buildValueMapping(jira, fresh, skipped);
       mappings.push({
-        ...base, direction: 'JIRA_TO_FRESH', ...(valueMapping.length ? { valueMapping } : {}),
+        ...base, direction: 'FRESH_TO_JIRA', ...(valueMapping.length ? { valueMapping } : {}),
         reason: direction === 'BIDIRECTIONAL'
-          ? `Select to dropdown with the same name "${jira.name}"; downgraded to Jira to Freshworks because Freshworks values cannot be written to Jira select fields`
-          : `Select to dropdown with the same name "${jira.name}"`
+          ? `Dropdown to multi select with the same name "${jira.name}"; downgraded to Freshworks to Jira because a Jira multi select cannot be written to a single Freshworks dropdown`
+          : `Dropdown to multi select with the same name "${jira.name}"`
       });
-    } else if (kind === 'other' || freshType === 'custom_text' || freshType === 'custom_number' || freshType === 'custom_decimal' || freshType === 'custom_dropdown') {
+    } else if (kind === 'other' || kind === 'datetime' || kind === 'user' || KNOWN_FRESH_TYPES.includes(freshType)) {
       skip(`"${jira.name}": type not auto-mappable (Jira ${jira.schema?.type ?? 'unknown'}, Freshworks ${freshType || 'unknown'}); map manually`);
     } else {
       skip(`"${jira.name}": type not auto-mappable; map manually`);

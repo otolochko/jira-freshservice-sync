@@ -2,9 +2,10 @@ import { assertFreshTicketTypeCanCreate, type FreshClient } from '../freshservic
 import { normalizeFreshPayload } from '../freshservice/freshPayload.js';
 import type { FreshConfig, FreshTicket, IntegrationRule, JiraIssue } from '../../types/index.js';
 import { classifyFreshField } from './fieldMapping.js';
-import { findPreferredFieldMapping, jiraMappedAssignee, jiraMappedPriority, jiraMappedStatus, mapCustomFieldsFreshToJira, mapCustomFieldsJiraToFresh } from './fieldMappers.js';
+import { findPreferredFieldMapping, jiraMappedAssignee, jiraMappedPriority, jiraMappedStatus, mapCustomFieldsFreshToJira, mapCustomFieldsJiraToFresh, mappedJiraUsers } from './fieldMappers.js';
+import { shapeJiraFields, type JiraFieldMetaMap } from './jiraFieldShaping.js';
 import { resolveFreshPriorityToJira, resolveFreshStatusToJira, resolveJiraPriorityToFresh, resolveJiraStatusToFresh } from './statusPriorityMapping.js';
-import { resolveFreshAgentToJiraUser, resolveJiraUserToFreshAgent } from './userMapping.js';
+import { resolveFreshAgentToJiraUser, resolveFreshValueToJiraAccount, resolveJiraUserToFreshAgent, resolveJiraUserToFreshAgentStrict } from './userMapping.js';
 
 /**
  * Mapping core shared by the sync handlers and the read-only rule preview, so the preview
@@ -46,12 +47,38 @@ export async function resolveJiraToFreshValues(
     ? undefined
     : resolveJiraPriorityToFresh(rawPriority, integration);
 
-  // Custom fields mapping
-  const mappedCustomFields = mapCustomFieldsJiraToFresh(integration, issue.fields, isCreate, issue.key);
+  // Custom fields mapping; a Jira user in a mapped field becomes its Freshworks agent (JFSHD-106).
+  const freshAgents = new Map<string, number | undefined>();
+  for (const [accountId, user] of mappedJiraUsers(integration, issue.fields)) {
+    freshAgents.set(accountId, (await resolveJiraUserToFreshAgentStrict(user, integration, freshClient)) ?? undefined);
+  }
+  const mappedCustomFields = mapCustomFieldsJiraToFresh(integration, issue.fields, isCreate, issue.key, freshAgents);
+  await clearFreshTextFieldsWithEmptyString(mappedCustomFields.custom, freshClient);
   if (isCreate && integration.freshCustomFieldForIssueKey) {
     mappedCustomFields.custom[integration.freshCustomFieldForIssueKey] = jiraKey;
   }
   return { mappedResponderId, mappedStatus, mappedPriority, mappedCustomFields };
+}
+
+/** Freshworks field types whose value is text: Freshdesk clears them with '' and rejects null (HTTP 400). */
+const FRESH_TEXT_TYPES = new Set(['custom_text', 'custom_paragraph']);
+
+/**
+ * An empty Jira value is null; a Freshworks text or paragraph field is cleared with '' instead (JFSHD-106, checked on a
+ * Freshdesk sandbox). The field types are read only when a mapped value is null; when they cannot be read the value
+ * stays null, as before. A rate limit (429) is thrown (Project Pitfalls §20).
+ */
+async function clearFreshTextFieldsWithEmptyString(custom: Record<string, any>, freshClient: FreshClient): Promise<void> {
+  const cleared = Object.keys(custom).filter(key => custom[key] === null);
+  if (!cleared.length || typeof freshClient.getTicketFieldTypes !== 'function') return;
+  let types: Map<string, string>;
+  try {
+    types = await freshClient.getTicketFieldTypes();
+  } catch (error: any) {
+    if (error?.response?.status === 429) throw error;
+    return;
+  }
+  for (const key of cleared) if (FRESH_TEXT_TYPES.has(types.get(key) ?? '')) custom[key] = '';
 }
 
 /** Selects and validates the subject and description of a Freshworks ticket created from Jira. Throws like the real create. */
@@ -106,19 +133,43 @@ export async function resolveFreshToJiraValues(
   const statusMapping = systemMapping('status');
   const targetJiraPriority = priorityMapping ? jiraMappedPriority(mappedCustomFields.system.priority) : { name: resolveFreshPriorityToJira(rawPriority, integration) };
   const mappedAssigneeAccountId = assigneeMapping ? undefined : await resolveFreshAgentToJiraUser(ticket.responder_id, integration);
-  const targetJiraAssignee = assigneeMapping ? jiraMappedAssignee(mappedCustomFields.system.assignee) : mappedAssigneeAccountId ? { accountId: mappedAssigneeAccountId } : undefined;
+  const targetJiraAssignee = assigneeMapping ? mappedAssignee(mappedCustomFields.system.assignee, integration) : mappedAssigneeAccountId ? { accountId: mappedAssigneeAccountId } : undefined;
   const targetJiraStatus = statusMapping ? jiraMappedStatus(mappedCustomFields.system.status) : resolveFreshStatusToJira(rawStatus, integration);
   return { mappedCustomFields, systemMapping, priorityMapping, assigneeMapping, statusMapping, mappedAssigneeAccountId, targetJiraPriority, targetJiraAssignee, targetJiraStatus };
 }
 
-/** Selects and validates the summary, description and create fields of a Jira issue created from Freshworks. Throws like the real create. */
+/**
+ * The Jira assignee of an explicit mapping into it: an agent id or e-mail found in the user mappings becomes its
+ * account (JFSHD-106); anything else keeps the earlier reading (an account id, or `Name (ID: accountId)`).
+ */
+function mappedAssignee(value: any, integration: IntegrationRule): { accountId: string } | null | undefined {
+  const account = value !== undefined && (value === null || typeof value !== 'object') ? resolveFreshValueToJiraAccount(value, integration) : undefined;
+  if (account === null) return null;
+  return account ? { accountId: account } : jiraMappedAssignee(value);
+}
+
+/**
+ * Freshworks -> Jira field values shaped by the Jira screen metadata (JFSHD-106): `meta` is the issue's editmeta on
+ * an update and the create screen on a create; undefined when it could not be read, which keeps the values as
+ * mapped. Fields that cannot be written are left out and returned in `skipped`. Shared by the handler and the
+ * rule preview (Project Pitfalls §10).
+ */
+export function shapeFreshToJiraFields(integration: IntegrationRule, fields: Record<string, any>, meta: JiraFieldMetaMap | undefined) {
+  return shapeJiraFields(fields, meta && Object.keys(meta).length ? meta : undefined, integration);
+}
+
+/**
+ * Selects and validates the summary, description and create fields of a Jira issue created from Freshworks; the
+ * fields are shaped by the create screen `createMeta`. Throws like the real create.
+ */
 export function buildFreshToJiraCreateInput(
   integration: IntegrationRule,
   ticketId: number,
   rawSubject: string,
   rawDescription: string,
   resolved: Pick<Awaited<ReturnType<typeof resolveFreshToJiraValues>>,
-    'mappedCustomFields' | 'systemMapping' | 'priorityMapping' | 'assigneeMapping' | 'targetJiraPriority' | 'targetJiraAssignee'>
+    'mappedCustomFields' | 'systemMapping' | 'priorityMapping' | 'assigneeMapping' | 'targetJiraPriority' | 'targetJiraAssignee'>,
+  createMeta?: JiraFieldMetaMap
 ) {
   const { mappedCustomFields, systemMapping, priorityMapping, assigneeMapping, targetJiraPriority, targetJiraAssignee } = resolved;
   if (integration.jiraCustomFieldForTicketId) {
@@ -130,8 +181,8 @@ export function buildFreshToJiraCreateInput(
   const createSummary = createSummaryMapping ? mappedCustomFields.summary : rawSubject;
   if (!createSummary) throw new Error('Jira issue summary is required; enable a creation mapping or provide a non-empty mapped value');
   const description = createDescriptionMapping ? (mappedCustomFields.description ?? '') : rawDescription;
-  const createFields: Record<string, any> = { ...mappedCustomFields.custom };
+  const { fields: createFields, skipped: skippedFields } = shapeFreshToJiraFields(integration, mappedCustomFields.custom, createMeta);
   if (priorityMapping && targetJiraPriority !== undefined) createFields.priority = targetJiraPriority;
   if (assigneeMapping && targetJiraAssignee !== undefined) createFields.assignee = targetJiraAssignee;
-  return { createSummary, description, createFields };
+  return { createSummary, description, createFields, skippedFields };
 }

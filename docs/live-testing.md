@@ -37,7 +37,7 @@ Set `LIVE_TEST_INTEGRATION_ID`, `LIVE_TEST_JIRA_URL`, `LIVE_TEST_FRESH_DOMAIN`, 
 docker compose -f docker-compose.live-test.yml up -d --build
 npm run test:live:sandbox -- --platform freshservice
 npm run test:live:sandbox -- --platform freshdesk
-npm run test:live:sandbox -- --keep --timeout 300
+npm run test:live:sandbox -- --keep --timeout 300   # without typed custom field mappings; see below
 ```
 
 Rebuild the sandbox container before validating server code changes. The npm command separately builds the local runner dependencies. To stop the sandbox and preserve its database, use `docker compose -f docker-compose.live-test.yml down`.
@@ -121,6 +121,42 @@ The runner never changes `syncInlineImages`, because the rule is shared sandbox 
 #### Cleanup
 
 Without `--keep`, ordinary cleanup deletes the ticket and the Jira issue (both carry the run prefix) and then their link, as for the main fixture. With `--keep`, together with `--media`, or when a creation or job outcome is uncertain, both records and the link remain.
+
+### Typed custom fields (JFSHD-106)
+
+Every run includes eight optional checks of Freshworks → Jira values written to typed Jira fields ([Project Pitfalls §9](project-pitfalls.md)): `fresh_custom_option_to_jira`, `fresh_custom_multiselect_to_jira`, `fresh_custom_textarea_to_jira`, `fresh_custom_number_to_jira`, `fresh_custom_date_to_jira`, `fresh_custom_datetime_to_jira`, `fresh_custom_user_to_jira` and `fresh_custom_labels_to_jira`. They run on the open test pair after the comment and media checks and before the priority and status checks. A check is `skipped`, never failed, when the rule has no suitable mapping for its type, and none of them is a required sandbox check. A check that runs and fails still fails the run.
+
+The runner reads the edit screen of the test issue (`GET /rest/api/3/issue/<key>/editmeta`) and selects the rule's field mappings that write a `customfield_*` field (other than the rule's ticket-ID field) or `labels`, are not `JIRA_TO_FRESH` only and have **Sync on update** on. It classifies each by the Jira field schema and records why a mapping cannot be checked:
+
+- the Jira field is not on the edit screen, or has a type these checks do not cover, such as a short text field or a cascading select (the report's `limitations` lists these mappings);
+- more than one mapping writes the Jira field, the mapping has a value mapping, or its Freshworks field is a standard field other than `tags`;
+- a trigger filter for **All items** or **Synced items** names the Jira or the Freshworks field (writing the test value could stop the pair from syncing);
+- the rule is `JIRA_TO_FRESH` or `JIRA_WINS`, or the edit screen could not be read: every check is skipped.
+
+#### Sandbox fields and mappings
+
+On the Jira project of the sandbox rule (`LIVE_TEST_JIRA_PROJECT_KEY`), add these fields to the create and edit screens of the rule's issue type. On the Freshworks tenant, add the matching custom ticket fields, then map each pair in the rule editor as `BIDIRECTIONAL` (or `FRESH_TO_JIRA`), with update sync on and no value mapping. The Jira field is its ID, such as `customfield_10050`.
+
+| Check | Jira field | Freshworks field | Value the runner writes in Freshworks | Jira value compared |
+|---|---|---|---|---|
+| `option` | Select List (single choice), at least two options | Dropdown with the same choices, spelled exactly like the Jira options | The value of the first, then the second enabled Jira option | The option value |
+| `multiselect` | Select List (multiple choices), at least two options | Another dropdown with the same choices | One option value per step | The option values, sorted |
+| `textarea` | Paragraph (multi-line text) | Paragraph (multi-line text) | `<run prefix> first` and a second line | The ADF text, line by line (empty lines and edge spaces ignored) |
+| `number` | Number | Number | `17`, then `42` | The number |
+| `date` | Date Picker | Date | Today and yesterday (UTC), `YYYY-MM-DD` | The date |
+| `datetime` | Date Time Picker | Date | Today and yesterday (UTC) | The instant: midnight UTC of that date, whatever offset Jira answers with |
+| `user` | User Picker (single user) | Number holding a Freshworks agent ID | The `freshUserId` of the rule's user mappings | `accountId` |
+| `labels` | Labels (system field) | `tags`, or a single-line text field | Two labels (`tags`) or one label (text field) made from the run prefix, without spaces | The labels, sorted |
+
+The user check needs **User mappings** on the rule (`userSync.userMappings`) with both a Freshworks agent ID and a Jira account ID, ideally two rows for two different users; the runner writes the first two. With one row it clears the field in between, so the user is always a change. A Freshworks dropdown accepts only its own choices, so a choice spelled differently from the Jira option fails the Freshworks write and the check. The `labels` check overwrites the tags of the test ticket.
+
+#### What a check does
+
+For each selected mapping of its type the check uses the same steps as the priority and status checks (`runFieldScenario`): it writes a value to the Freshworks ticket, waits until Freshworks returns it, runs a manual sync from Freshworks and waits until Jira holds the expected value while the Freshworks value stays put. It does this for both values, first switching to the other value when the field already holds one. `checks.<name>.steps` lists one entry per Jira field with its steps. A value the Hub does not write (a `SKIPPED` entry `Jira field value not written: <field> (<reason>)` in **Logs**) fails the check with `MAPPING_CHECK_INCOMPLETE`; the failed step's `reason` is `MAPPING_VALUE_NOT_OBSERVED`.
+
+Then the `no_echo` step waits for two polling cycles of the rule that start after the last manual sync and for the pair to have no waiting or running job. It reads the log run of every other job of the pair that finished since the first test write (`runs`: `jobId`, `type`, `direction`, `updatedFields`) and reads both records again. The check fails with `CUSTOM_FIELD_NOT_QUIET` when a Jira → Freshworks run lists the Freshworks field (`tags`, or `customFields`, which names all custom fields of an update together), when a run that finished after the last manual sync lists the Jira or the Freshworks field (`echoes`), or when a value differs from the last one written (`changed`). It fails with `CUSTOM_FIELD_JOB_FAILED` when a job of the pair failed (`failedJobs`). A Freshworks → Jira run before the last manual sync can be a poll that saw the test write first and does not count. With `--manual-only`, during a maintenance pause or outside the rule's operating hours, the step is `not_checked` and the check passes on the mapping steps alone.
+
+Each running check waits for two polling cycles, so allow time: with a 30-second polling interval and all eight types mapped, run with `--timeout 1800`. Cleanup is unchanged: the values stay on the fixture records, which are deleted unless the run keeps them.
 
 ## Test accounts for comments
 

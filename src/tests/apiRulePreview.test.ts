@@ -183,7 +183,7 @@ const breakConnection = (db: AppDatabase, id: string) => (db as any).db.prepare(
 /** Draft clients built from the connection ids, read-only; records which connections were asked for. */
 function mockDraftClients(t: any, f: Awaited<ReturnType<typeof createFixture>>, over: { jira?: any; fresh?: any } = {}) {
   return t.mock.method(f.syncEngine, 'clientsForConnections', (jiraConnectionId: string, freshConnectionId: string) => ({
-    jiraClient: over.jira ?? readOnlyClient({ getIssue: async () => issue, matchesIssueJql: async () => true }),
+    jiraClient: over.jira ?? readOnlyClient({ getIssue: async () => issue, matchesIssueJql: async () => true, getEditMeta: async () => ({}), getCreateFieldMeta: async () => undefined }),
     freshClient: over.fresh ?? readOnlyClient({ getTicket: async () => ticket }),
     jiraConnectionId, freshConnectionId }));
 }

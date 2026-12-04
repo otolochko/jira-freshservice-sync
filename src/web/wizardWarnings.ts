@@ -1,7 +1,8 @@
 // Pre-save warnings of the rule editor: pure rules over the form, the Jira field catalogue and the create screen.
 // They only inform (the save is never blocked) and mirror what the sync engine does at runtime:
-// - field types: mapCustomFieldsFreshToJira (src/services/sync/fieldMappers.ts) writes Freshworks values into Jira
-//   fields unchanged (Project Pitfalls §9);
+// - field types: shapeJiraFieldValue (src/services/sync/jiraFieldShaping.ts) shapes Freshworks values by the Jira
+//   field schema; a user picker resolves only through the user mappings, a cascading select gets only its parent
+//   option (Project Pitfalls §9);
 // - required create fields: buildFreshToJiraCreateInput (src/services/sync/ruleMapping.ts), the create call of
 //   freshToJira.ts and JiraClient.createIssue;
 // - status and priority rows: src/services/sync/statusPriorityMapping.ts, where the first matching row wins.
@@ -39,7 +40,7 @@ export interface WarningRule {
   userSync?: { userMappings?: unknown[]; fallbackJiraAccountId?: unknown; [key: string]: unknown };
 }
 
-/** Jira targets a Freshworks -> Jira mapping does not write raw: summary and description, and the system fields it shapes. */
+/** Jira targets the engine writes by its own rules rather than by the field schema: summary, description and the system fields. */
 const SHAPED_TARGETS = ['summary', 'title', 'description', 'priority', 'assignee', 'status'];
 
 /**
@@ -50,14 +51,15 @@ const SHAPED_TARGETS = ['summary', 'title', 'description', 'priority', 'assignee
  */
 const FILLED_ON_CREATE = ['project', 'issuetype', 'summary', 'description', 'priority', 'reporter', 'status'];
 
-/** The kind of Jira field that rejects a raw Freshworks value, or null for a type the engine writes successfully (or an unknown one). */
-function rawRejectedKind(schema: JiraFieldSchema | undefined): string | null {
+/**
+ * What a Freshworks -> Jira mapping into a field of this schema leaves out (shapeJiraFieldValue), or null for a type
+ * the engine writes in full (or an unknown one). A user picker is resolved only through the user mappings (agent id
+ * or e-mail) or a value that already is a Jira account id, so it is reported only for a rule without user mappings.
+ */
+function partlyWrittenKind(schema: JiraFieldSchema | undefined, hasUserMappings: boolean): 'cascading select' | 'user picker' | null {
   if (!schema) return null;
-  if (schema.type === 'option') return 'single select';
   if (schema.type === 'option-with-child') return 'cascading select';
-  if (schema.type === 'array' && schema.items === 'option') return 'multi select';
-  if (schema.type === 'user' || (schema.type === 'array' && schema.items === 'user')) return 'user picker';
-  if ((schema.custom || '').endsWith(':textarea')) return 'paragraph';
+  if (!hasUserMappings && (schema.type === 'user' || (schema.type === 'array' && schema.items === 'user'))) return 'user picker';
   return null;
 }
 
@@ -107,7 +109,7 @@ function unusedRows(
 }
 
 /**
- * The warnings for a rule: Jira field types a Freshworks -> Jira mapping cannot write, required Jira create fields a
+ * The warnings for a rule: Jira field types a Freshworks -> Jira mapping writes only in part, required Jira create fields a
  * Freshworks -> Jira create leaves empty (only when the create screen is known), status and priority rows that are never
  * used, and the status of new Freshworks tickets. `jiraFields` is the field catalogue with schema (a field without one
  * is skipped); `createMeta` the create screen of the rule's issue type, or null while unknown.
@@ -119,17 +121,21 @@ export function collectWizardWarnings(rule: WarningRule, jiraFields: WarningJira
   const statusRows = rule.statusMappings || [];
 
   if (direction !== 'JIRA_TO_FRESH') {
-    // a. Field types Freshworks -> Jira writes raw and Jira rejects.
+    // a. Field types Freshworks -> Jira writes only in part.
+    const hasUserMappings = (rule.userSync?.userMappings || []).length > 0;
     for (const mapping of fieldMappings) {
       if (mapping.direction === 'JIRA_TO_FRESH' || (mapping.syncOnCreate === false && mapping.syncOnUpdate === false)) continue;
       const target = jiraTarget(mapping.jiraField);
       if (!target || SHAPED_TARGETS.includes(target) || ['key', 'issuekey'].includes(target.toLowerCase())) continue;
       const field = jiraFields.find(f => f.id === target);
       const created = createMeta?.find(f => f.fieldId === target);
-      const kind = rawRejectedKind(field?.schema ?? created?.schema);
+      const kind = partlyWrittenKind(field?.schema ?? created?.schema, hasUserMappings);
       if (!kind) continue;
       const name = field?.name || created?.name || target;
-      warnings.push({ stage: 'fields', message: `"${name}" (${target}) is a Jira ${kind} field. Freshworks → Jira writes the value of ${mapping.freshField || 'the Freshworks field'} unchanged, which Jira rejects for this type, so every Freshworks → Jira create or update with it fails. Map it Jira → Freshworks only.` });
+      const source = mapping.freshField || 'the Freshworks field';
+      warnings.push({ stage: 'fields', message: kind === 'cascading select'
+        ? `"${name}" (${target}) is a Jira cascading select field. Freshworks → Jira writes only the parent option from ${source}; the child option is never set.`
+        : `"${name}" (${target}) is a Jira user picker field. Freshworks → Jira resolves the value of ${source} only through the rule's user mappings (Freshworks agent id or e-mail) or as a Jira account id, and this rule has no user mappings, so any other value is not written (the field is skipped with a log entry).` });
     }
 
     // b. Required create fields a Freshworks -> Jira create leaves empty.

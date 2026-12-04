@@ -7,7 +7,9 @@ import { matchesFreshNewItem } from './freshRouting.js';
 import { classifyFreshField } from './fieldMapping.js';
 import { findPreferredFieldMapping } from './fieldMappers.js';
 import { jiraFieldMatches } from './linkSnapshots.js';
-import { buildFreshToJiraCreateInput, buildJiraToFreshCreateInput, preflightFreshCreatePayload, resolveFreshToJiraValues, resolveJiraToFreshValues } from './ruleMapping.js';
+import { buildFreshToJiraCreateInput, buildJiraToFreshCreateInput, preflightFreshCreatePayload, resolveFreshToJiraValues, resolveJiraToFreshValues, shapeFreshToJiraFields } from './ruleMapping.js';
+import type { JiraFieldMetaMap } from './jiraFieldShaping.js';
+import type { JiraClient } from '../jira/jiraClient.js';
 import { describeTriggerFilters, matchesTriggerFilters, resolveActiveTriggerFilters } from './triggerFilters.js';
 import { sameSiteSkipReason } from './handlerSteps.js';
 
@@ -19,6 +21,20 @@ const messageOf = (error: unknown): string => error instanceof Error ? error.mes
 
 function describeFilters(integration: IntegrationRule, side: 'jiraFilters' | 'freshFilters', linked: boolean): string {
   return describeTriggerFilters(resolveActiveTriggerFilters(integration.triggerFilters?.[side], linked));
+}
+
+/** Jira screen metadata for shaping, as freshToJira.ts reads it; undefined when it cannot be read. */
+async function readPreviewFieldMeta(jiraClient: JiraClient, read: (client: JiraClient) => Promise<JiraFieldMetaMap | undefined>): Promise<JiraFieldMetaMap | undefined> {
+  if (typeof jiraClient.getEditMeta !== 'function' || typeof jiraClient.getCreateFieldMeta !== 'function') return undefined;
+  const meta = await read(jiraClient);
+  return meta && Object.keys(meta).length ? meta : undefined;
+}
+
+/** The fields a sync would leave out, and those it would send unshaped because no screen metadata could be read. */
+function pushShapingNotes(result: RulePreviewResult, skipped: Array<{ field: string; reason: string }>, meta: JiraFieldMetaMap | undefined, sent: Record<string, any>): void {
+  for (const entry of skipped) result.reasons.push(`Not written: ${entry.field} (${entry.reason})`);
+  const unshaped = Object.keys(sent).filter(key => key.startsWith('customfield_'));
+  if (!meta && unshaped.length > 0) result.reasons.push(`Jira screen metadata could not be read; ${unshaped.join(', ')} would be sent without shaping by field type`);
 }
 
 /** Priority of a Jira write is `{ name }` or `{ id }` (or null to clear it). */
@@ -104,6 +120,7 @@ async function previewJiraToFresh(db: AppDatabase, clients: IntegrationClients, 
     if (link) result.target = { id: String(link.freshTicketId) };
     return result;
   }
+  for (const entry of mapped.mappedCustomFields.skipped) result.reasons.push(`Not written: ${entry.field} (${entry.reason})`);
   const { mappedResponderId, mappedStatus, mappedPriority, mappedCustomFields } = mapped;
 
   if (!link) {
@@ -227,11 +244,18 @@ async function previewFreshToJira(db: AppDatabase, clients: IntegrationClients, 
     let summary: unknown = rawSubject;
     let description: unknown = rawDescription;
     let createFields: Record<string, any> = { ...mappedCustomFields.custom };
+    let createMeta: JiraFieldMetaMap | undefined;
     try {
-      const built = buildFreshToJiraCreateInput(integration, ticketId, rawSubject, rawDescription, resolved);
+      createMeta = await readPreviewFieldMeta(jiraClient, client => client.getCreateFieldMeta(integration.jiraProjectKey, integration.jiraIssueType));
+    } catch (error) {
+      result.errors.push(messageOf(error));
+    }
+    try {
+      const built = buildFreshToJiraCreateInput(integration, ticketId, rawSubject, rawDescription, resolved, createMeta);
       summary = built.createSummary;
       description = built.description;
       createFields = built.createFields;
+      pushShapingNotes(result, built.skippedFields, createMeta, createFields);
     } catch (error) {
       result.errors.push(messageOf(error));
     }
@@ -291,12 +315,23 @@ async function previewFreshToJira(db: AppDatabase, clients: IntegrationClients, 
     const proposed = targetJiraAssignee === null ? null : targetJiraAssignee.accountId;
     result.fields.push({ field: 'assignee', current, proposed, changes: current !== proposed });
   }
-  for (const [key, value] of Object.entries(mappedCustomFields.custom ?? {})) {
-    result.fields.push({ field: key, current: tf[key], proposed: value, changes: !jiraFieldMatches(value, tf[key]) });
-  }
+  // The same shaping by the edit screen as freshToJira.ts (JFSHD-106); the id field is shaped with the mapped ones.
   const idField = integration.jiraCustomFieldForTicketId;
-  if (idField && !mappedCustomFields.custom?.[idField] && !tf[idField]) {
-    result.fields.push({ field: idField, current: tf[idField], proposed: String(ticketId), changes: true });
+  const unshaped: Record<string, any> = { ...mappedCustomFields.custom };
+  if (idField && !mappedCustomFields.custom?.[idField] && !tf[idField]) unshaped[idField] = String(ticketId);
+  if (Object.keys(unshaped).length > 0) {
+    let editMeta: JiraFieldMetaMap | undefined;
+    try {
+      editMeta = await readPreviewFieldMeta(jiraClient, client => client.getEditMeta(link.jiraIssueKey));
+    } catch (error) {
+      // A rate limit (429) on the edit screen is reported like the create screen's, not thrown.
+      result.errors.push(messageOf(error));
+    }
+    const shaped = shapeFreshToJiraFields(integration, unshaped, editMeta);
+    for (const [key, value] of Object.entries(shaped.fields)) {
+      result.fields.push({ field: key, current: tf[key], proposed: value, changes: key === idField && !Object.hasOwn(mappedCustomFields.custom ?? {}, key) ? true : !jiraFieldMatches(value, tf[key]) });
+    }
+    pushShapingNotes(result, shaped.skipped, editMeta, shaped.fields);
   }
   return result;
 }
