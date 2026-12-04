@@ -1292,8 +1292,11 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
   plus the `X-RateLimit-Account-*` window on every response; Jira Cloud through the API gateway with a scoped token
   sends `X-RateLimit-Limit`/`X-RateLimit-Remaining` (per-second burst) and `RateLimit-Policy: "jira-burst-based"` but
   no `X-RateLimit-NearLimit` while far from the limit, hence the 20% fallback. Freshservice was not checked live.
-- **Known remainders:** clients built per request in `src/routes/api.ts` (connection checks, metadata, auto-map) and
+- **Known remainders:** clients built per request in `src/routes/api.ts` (connection checks, auto-map) and
   attachment downloads (`attachmentDownloader`) are not paced, and a downloader 429 is not classified as a rate limit;
+  the metadata routes (`/api/jira/*`, `/api/fresh/metadata`) use the engine's paced clients and pause the site on a 429
+  (`metadataFailure`, §33), but they do not wait for a pause or hold already in force, so a request sent during one can
+  meet a 429;
   429s swallowed by `getEditMeta`, `createRemoteLink` and `linkRecordsReadable` feed pacing but pause nothing;
   `creationRecovery.ts` drops `response` from a failed marker lookup, so a 429 there consumes an attempt; address
   aliases split one site into two buckets (§18); pauses live in memory (parked `scheduled_at` survives a restart);
@@ -1959,3 +1962,43 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
   one code not warning; the create screen loaded once per key, late answers dropped; warnings never block or confirm the
   save). Re-read the module against `fieldMappers.ts`, `ruleMapping.ts`, `freshToJira.ts` and
   `statusPriorityMapping.ts` whenever one of them changes.
+
+## 33. Metadata catalogues are paged, capped and say when they are cut
+
+- **Rule:** catalogues that fill the rule editor's pickers are read page by page, never as one default page:
+  `FreshClient.getAgents`, `getDepartments` and `getGroups` page with `page`/`per_page=100` until a page is shorter
+  than 100, up to 50 pages; `JiraClient.getAllProjects` reads `/rest/api/3/project/search` by `startAt`, advancing by the
+  number of projects Jira returned (it may return fewer than `maxResults`), until `isLast`, an empty page or `total`, up
+  to 100 pages. A 404/405 on the *first* `/project/search` page (Jira Data Center) falls back to the unpaged
+  `/rest/api/3/project`; any later failure propagates. Each returns `{ items, truncated }`.
+- **Why:** Freshworks returns 30 records per page by default, so before JFSHD-109 the 31st group or department was
+  never offered, and `/rest/api/3/project` is deprecated on Jira Cloud.
+- **Rule:** a capped read is a picker list, not a checkpoint (§8), so it returns what it read and says so: `truncated` is
+  true when the cap stopped the read before the end (Freshworks: the 50th page was still full, so a catalogue of exactly
+  5,000 also reports it; Jira: 100 pages passed without `isLast`, an empty page or `total`, whatever their size). `GET /api/jira/projects` answers `truncated: boolean` and
+  `GET /api/fresh/metadata` `truncated: ["groups", …]` (the catalogues that stopped at the cap); the rule editor shows a
+  note under the picker (`jiraProjectsTruncated`, `freshListsTruncated`). Never cut a catalogue silently and never fail the whole response for it: the editor would
+  then show an empty list with the error only in the console.
+- **Rule:** the metadata routes (`/api/jira/*`, `POST /api/jira/jql/test`, `/api/fresh/metadata`) take their clients
+  from `SyncEngine.jiraClientFor`/`freshClientFor`, the same cached, paced, site-registered clients the sync uses
+  (`clientsForConnections` is built on them), never `new JiraClient(...)`. The catalogues are cached in the client
+  (`MetadataListCache`, `src/services/http/metadataList.ts`) for 60 seconds per key, shared by parallel loads while the
+  read runs; a failed read is dropped at once. A changed connection configuration replaces the client and so the
+  cache. A Freshworks 403/404 gives an empty list, cached like any answer; a Jira error other than the first-page
+  404/405 fallback fails the read, which is not cached.
+- **Rule:** a failed metadata request answers 500 through `metadataFailure` (`src/routes/api.ts`), which on a provider
+  rate limit also pauses the connection's site and parks its jobs (`applyRateLimit`), like the sync. The shared client's
+  429 ends a Freshworks budget hold (§20), so answering without the pause would let the worker and polling call the
+  exhausted site at once.
+- **Why:** a client per request was neither paced nor attributed to its site (§20), and the editor loads the same lists
+  several times while a rule is edited; a short TTL keeps a group or project created a minute ago visible.
+- **Known remainders:** the 60-second cache can hide a group, department or project created a moment ago until it
+  expires or the connection is changed; `agents` of `GET /api/fresh/metadata` is read in full (up to 50 paced requests
+  per load, shared with the sync's budget for that site) although the rule editor does not use it, because the API
+  documents the list; `getAssignableUsers` still reads one page of 100 (the editor does not use it),
+  and `getCreateMetaFields` still stops silently after 20 pages of 200 fields.
+- **Check:** `src/tests/freshClient.test.ts` and `src/tests/jiraClient.test.ts` (paging parameters, caps and
+  `truncated`, the Data Center fallback only on the first page, TTL, shared in-flight read, failures not cached),
+  `src/tests/connections.test.ts` (one paced client per connection across the metadata routes, replaced on a
+  configuration change, `truncated` in both responses, a 429 pausing the site and other failures not), `src/tests/clientReuse.test.ts`,
+  `src/tests/dashboardFreshRouting.test.ts` (editor state and notes).

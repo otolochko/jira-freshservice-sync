@@ -341,6 +341,7 @@ export function wizardEditorPart(api: ApiClient) {
     /** Drops metadata loaded for another connection so the pickers never show stale lists. */
     resetWizardMetadata(): void {
       this.jiraProjects = [];
+      this.jiraProjectsTruncated = false;
       this.jiraIssueTypes = [];
       this.globalJiraIssueTypes = [];
       this.jiraStatuses = [];
@@ -351,6 +352,7 @@ export function wizardEditorPart(api: ApiClient) {
       this.freshTicketTypes = [];
       this.freshDepartments = [];
       this.freshGroups = [];
+      this.freshListsTruncated = [];
       this.freshStatuses = [];
       this.autoMapSkipped = [];
       this.isAutoMapping = false;
@@ -374,6 +376,7 @@ export function wizardEditorPart(api: ApiClient) {
       const previous = this.wizardLoadedJiraConnectionId;
       this.wizardLoadedJiraConnectionId = this.wizardForm.jiraConnectionId;
       this.jiraProjects = [];
+      this.jiraProjectsTruncated = false;
       this.jiraIssueTypes = [];
       this.globalJiraIssueTypes = [];
       this.jiraStatuses = [];
@@ -399,6 +402,7 @@ export function wizardEditorPart(api: ApiClient) {
       this.freshTicketTypes = [];
       this.freshDepartments = [];
       this.freshGroups = [];
+      this.freshListsTruncated = [];
       this.freshStatuses = [];
       // Types, departments and groups belong to one instance; assigning a first connection to a legacy rule keeps them.
       if (previous) {

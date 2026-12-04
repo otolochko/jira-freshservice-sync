@@ -2879,6 +2879,7 @@
                   <i class="icon-loader-circle animate-spin"></i> Loading...
                 </span>
               </label>
+              <p x-show="jiraProjectsTruncated" x-cloak class="text-[11px] text-amber-400 mb-1.5">Only the first projects of this Jira are listed. Type the key of another project to use it.</p>
 
               <!-- Trigger Button -->
               <div 
@@ -3037,6 +3038,7 @@
                   <option :value="d.id" :selected="d.id === Number(wizardForm.freshDepartmentId)" x-text="d.name"></option>
                 </template>
               </select>
+              <p x-show="freshListsTruncated.includes('departments')" x-cloak class="text-[11px] text-amber-400 mt-1">Only the first 5,000 departments are listed.</p>
             </div>
             <div>
               <label class="block text-xs font-medium text-slate-300 mb-1.5"><span x-text="wizardFreshName + ' Group (optional)'"></span></label>
@@ -3047,6 +3049,7 @@
                   <option :value="g.id" :selected="g.id === Number(wizardForm.freshGroupId)" x-text="g.name"></option>
                 </template>
               </select>
+              <p x-show="freshListsTruncated.includes('groups')" x-cloak class="text-[11px] text-amber-400 mt-1">Only the first 5,000 groups are listed.</p>
             </div>
               </div>
             </section>

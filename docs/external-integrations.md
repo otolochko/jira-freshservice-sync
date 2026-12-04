@@ -65,7 +65,7 @@ Authentication uses HTTP Basic Auth with an Atlassian account email address and 
 | Category | HTTP Method | Endpoint | Source Method | Description |
 | :--- | :--- | :--- | :--- | :--- |
 | **Auth** | `GET` | `/rest/api/3/myself` | [`testConnection()`](../src/services/jira/jiraClient.ts) | Verifies credentials and retrieves authenticated bot profile |
-| **Projects** | `GET` | `/rest/api/3/project` | [`getAllProjects()`](../src/services/jira/jiraClient.ts) | Fetches all accessible Jira projects |
+| **Projects** | `GET` | `/rest/api/3/project/search` | [`getAllProjects()`](../src/services/jira/jiraClient.ts) | Pages through every browsable project (`startAt`, up to 100 pages, then `truncated`); a 404/405 on the first page falls back to the unpaged `/rest/api/3/project` (Data Center). Cached for 60 s per client |
 | **Projects** | `GET` | `/rest/api/3/project/{key}` | [`getProjectFieldsAndStatuses()`](../src/services/jira/jiraClient.ts) | Fetches project configuration and issue types |
 | **Statuses** | `GET` | `/rest/api/3/project/{key}/statuses` | [`getProjectFieldsAndStatuses()`](../src/services/jira/jiraClient.ts) | Fetches valid workflow statuses for the project |
 | **Fields** | `GET` | `/rest/api/3/field` | [`getProjectFieldsAndStatuses()`](../src/services/jira/jiraClient.ts) | Lists system and custom fields available in Jira instance |
@@ -218,9 +218,9 @@ Freshworks uses HTTP Basic Authentication where the **API Key** serves as the us
 | Category | HTTP Method | Endpoint | Source Method | Description |
 | :--- | :--- | :--- | :--- | :--- |
 | **Metadata** | `GET` | `/api/v2/ticket_form_fields` (Freshservice) or `/api/v2/ticket_fields` (Freshdesk) | [`getTicketFields()`](../src/services/freshservice/freshClient.ts) | Lists all ticket schema fields, choices, and custom field keys; empty on 403 (or 403/404 from the 404 fallback), other errors propagate. The `status` field's choices (Freshservice `[{ id, value }]`, Freshdesk `{ "<code>": [agentLabel, customerLabel] }`) give the account's statuses, custom ones included |
-| **Metadata** | `GET` | `/api/v2/agents` | [`getAgents()`](../src/services/freshservice/freshClient.ts) | Fetches list of agents for assignee mapping; returns `[]` only on 403/404, other errors propagate |
-| **Metadata** | `GET` | `/api/v2/departments`| [`getDepartments()`](../src/services/freshservice/freshClient.ts) | Lists departments for ticket routing; returns `[]` only on 403/404, other errors propagate |
-| **Metadata** | `GET` | `/api/v2/groups` | [`getGroups()`](../src/services/freshservice/freshClient.ts) | Lists agent groups for team routing; returns `[]` only on 403/404, other errors propagate |
+| **Metadata** | `GET` | `/api/v2/agents` | [`getAgents()`](../src/services/freshservice/freshClient.ts) | Lists agents for `GET /api/fresh/metadata`; paged (see [Pagination](#connection-checks-pagination--query-fallbacks)); empty only on 403/404, other errors propagate |
+| **Metadata** | `GET` | `/api/v2/departments`| [`getDepartments()`](../src/services/freshservice/freshClient.ts) | Lists departments for ticket routing (Freshservice only); paged (see [Pagination](#connection-checks-pagination--query-fallbacks)); empty only on 403/404, other errors propagate |
+| **Metadata** | `GET` | `/api/v2/groups` | [`getGroups()`](../src/services/freshservice/freshClient.ts) | Lists agent groups for team routing; paged (see [Pagination](#connection-checks-pagination--query-fallbacks)); empty only on 403/404, other errors propagate |
 | **Users** | `GET` | `/api/v2/agents` | [`findAgentByEmail()`](../src/services/freshservice/freshClient.ts) | Finds an agent by `email` (both platforms); the id is used as `responder_id` |
 | **Tickets** | `GET` | `/api/v2/tickets/{id}` | [`getTicket()`](../src/services/freshservice/freshClient.ts) | Retrieves ticket with `include=conversations,tags` (Freshdesk: `include=conversations`; it returns `tags` by default). Freshservice omits `tags` without the include, so `tags` trigger filters would never match |
 | **Tickets** | `POST` | `/api/v2/tickets` | [`createTicket()`](../src/services/freshservice/freshClient.ts) | Creates a ticket with status, priority, responder, custom fields |
@@ -245,6 +245,8 @@ Freshworks uses HTTP Basic Authentication where the **API Key** serves as the us
 `testConnection()` first tries `/api/v2/agents/me`. HTTP 401/403 stops immediately; otherwise it tries the platform-specific field endpoint, the alternate field endpoint on 404, then a one-ticket listing if both field endpoints return 404. An agent ID can be inferred only when the profile endpoint returns one; otherwise configure `serviceAgentId` explicitly for bot filtering.
 
 Jira comments and Freshworks conversations are paginated. Freshworks `filterTickets()` lists 30 tickets per page for empty/department queries with `updated_since=1970-01-01T00:00:00Z`. Other strings are passed to the selected provider's filter endpoint; HTTP errors propagate without an unfiltered fallback. Freshdesk searches exceeding 300 tickets and listings exceeding 300 pages fail instead of silently truncating. The client does not parse `updated_since=...` into a listing query parameter. Provider workspace, archive, indexing, and access restrictions still apply.
+
+Freshworks agents, departments and groups are read with `page`/`per_page=100` until a page is shorter than 100, at most 50 pages each, and Jira projects with `/rest/api/3/project/search` by `startAt` until `isLast`, at most 100 pages. A list that stops at its cap is returned with `truncated: true` instead of failing, and each client keeps the lists for 60 seconds ([Project Pitfalls §33](project-pitfalls.md)).
 
 ### Task Synchronization (Child Tasks)
 

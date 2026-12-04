@@ -4,6 +4,7 @@ import { JiraConfig, JiraIssue } from '../../types/index.js';
 import { adfToText, descriptionToAdf, textToAdf } from './adfHelper.js';
 import { downloadAttachment } from '../http/attachmentDownloader.js';
 import { installRateLimitInterceptors, type ClientRateLimit } from '../queue/rateLimitPause.js';
+import { MetadataListCache, type MetadataList } from '../http/metadataList.js';
 
 /** One field of a Jira create screen (createmeta). */
 export interface CreateMetaField {
@@ -18,6 +19,10 @@ export interface CreateMetaField {
 
 /** Scoped API tokens (and so service accounts) only authenticate through this gateway, never on the site URL. */
 export const JIRA_API_GATEWAY = 'https://api.atlassian.com/ex/jira';
+/** Projects per `/project/search` page; Jira may return fewer, so paging follows the count it returned. */
+const PROJECT_PAGE_SIZE = 100;
+/** The project list stops after this many pages and says so (`truncated`, Project Pitfalls §33). */
+const PROJECT_MAX_PAGES = 100;
 /** Not always a plain UUID (e.g. `…-ecosystem`), but never anything outside this set. */
 const CLOUD_ID = /^[A-Za-z0-9-]{1,100}$/;
 
@@ -27,6 +32,7 @@ export class JiraClient {
   private editMetaCache = new Map<string, { data: Record<string, any>; timestamp: number }>();
   private readonly EDIT_META_TTL_MS = 5 * 60 * 1000; // 5 minutes
   private readonly EDIT_META_MAX_ENTRIES = 200;
+  private metadataLists = new MetadataListCache();
 
   /** Where REST calls go: the site URL, or the Atlassian API gateway for scoped tokens (see `cloudId`). */
   private readonly apiBase: string;
@@ -85,9 +91,34 @@ export class JiraClient {
     }
   }
 
-  async getAllProjects(): Promise<any[]> {
-    const res = await this.client.get('/rest/api/3/project');
-    return res.data || [];
+  /**
+   * Every project the account can browse, from the paged `/rest/api/3/project/search` until `isLast`, an empty page,
+   * `total`, or PROJECT_MAX_PAGES (then `truncated`). A Jira without that endpoint (404/405 on the first page, Data
+   * Center) is read once from the unpaged `/rest/api/3/project` (Project Pitfalls §33).
+   */
+  getAllProjects(): Promise<MetadataList> {
+    return this.metadataLists.get('projects', async () => {
+      const items: any[] = [];
+      let startAt = 0;
+      for (let page = 0; page < PROJECT_MAX_PAGES; page++) {
+        let data: any;
+        try {
+          data = (await this.client.get('/rest/api/3/project/search', { params: { startAt, maxResults: PROJECT_PAGE_SIZE } })).data;
+        } catch (err: any) {
+          if (page === 0 && (err.response?.status === 404 || err.response?.status === 405)) {
+            const res = await this.client.get('/rest/api/3/project');
+            return { items: Array.isArray(res.data) ? res.data : [], truncated: false };
+          }
+          throw err;
+        }
+        const values: any[] = Array.isArray(data?.values) ? data.values : [];
+        items.push(...values);
+        if (data?.isLast === true || values.length === 0) return { items, truncated: false };
+        startAt += values.length;
+        if (typeof data.total === 'number' && startAt >= data.total) return { items, truncated: false };
+      }
+      return { items, truncated: true };
+    });
   }
 
   async getAllIssueTypes(): Promise<any[]> {

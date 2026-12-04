@@ -48,6 +48,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 - **One-way field mappings into another field no longer switch off the default sync the other way**: a Jira → Freshworks mapping that mirrors the Jira status, priority, assignee, summary or description into a Freshworks custom field stopped that field from syncing Freshworks → Jira (no status transitions, no priority or assignee, creations failing with "summary is required" or created with an empty description); the same held the other way for Freshworks subject, description, status, priority or responder mirrored into a Jira custom field. Only a one-way mapping of the same pair (for example `summary` → `subject`) still keeps the other direction from writing it.
 
+- **More than 30 Freshworks groups, departments or agents, and large Jira project lists**: the rule editor listed only the first 30 Freshworks groups and departments (one default page). They are now read page by page (up to 5,000 each), Jira projects come from the paged `/rest/api/3/project/search` (with a fallback for Jira Data Center), and the editor says when a list was cut short. `GET /api/jira/projects` and `GET /api/fresh/metadata` add a `truncated` field. The metadata requests now share the paced client of each connection with the sync, and the lists are reused for 60 seconds.
+
 ### Upgrade Notes
 
 - Startup creates two new `sync_logs` indexes (`idx_logs_jira_key`, `idx_logs_fresh_id`). On a large log table the first start after the upgrade takes a little longer.

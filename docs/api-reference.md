@@ -1177,7 +1177,7 @@ Downloads one backup file (`Content-Disposition: attachment`).
 
 ## Metadata Discovery (Wizard APIs)
 
-Every metadata endpoint needs a `connectionId` query parameter: the ID of a Jira connection for `/api/jira/*` and of a Freshworks connection for `/api/fresh/metadata` (see [Connections](#connections)); [`POST /api/jira/jql/test`](#post-apijirajqltest) takes it in the body. The wizard passes the connection chosen for the integration. A missing parameter returns `400 { "error": "connectionId query parameter is required" }`; an unknown ID or one of the wrong type returns `400 { "error": "connectionId does not refer to a Jira connection" }` (or `... a Freshworks connection`). A connection of the requested type whose stored configuration [cannot be read](#get-apiconnections) returns `409 { "error": "Jira connection \"<name>\" (<id>) cannot be read: …" }` (or `Freshworks connection …`) without a provider call; one of the other type counts as the wrong type (`400`). These routes are read-only and also answer while sync is paused for maintenance.
+Every metadata endpoint needs a `connectionId` query parameter: the ID of a Jira connection for `/api/jira/*` and of a Freshworks connection for `/api/fresh/metadata` (see [Connections](#connections)); [`POST /api/jira/jql/test`](#post-apijirajqltest) takes it in the body. The wizard passes the connection chosen for the integration. A missing parameter returns `400 { "error": "connectionId query parameter is required" }`; an unknown ID or one of the wrong type returns `400 { "error": "connectionId does not refer to a Jira connection" }` (or `... a Freshworks connection`). A connection of the requested type whose stored configuration [cannot be read](#get-apiconnections) returns `409 { "error": "Jira connection \"<name>\" (<id>) cannot be read: …" }` (or `Freshworks connection …`) without a provider call; one of the other type counts as the wrong type (`400`). These routes are read-only and also answer while sync is paused for maintenance. They use the same paced client per connection as the sync (provider rate-limit headers slow them down like sync requests), and the paged catalogues (Jira projects, Freshworks agents, departments and groups) are reused for 60 seconds per connection, so an entry created in the provider a moment ago can take up to a minute to appear ([Project Pitfalls §33](project-pitfalls.md)).
 
 Additional global Jira catalogs use the same authentication and `connectionId` requirement as `/api/jira/projects`:
 
@@ -1192,7 +1192,7 @@ These endpoints query upstream Atlassian and Freshworks instances live to popula
 
 ### GET /api/jira/projects
 
-Fetches all accessible Jira projects via Jira REST API `/rest/api/3/project`.
+Fetches all Jira projects the connection can browse, page by page from `/rest/api/3/project/search` (on a Jira without that endpoint, such as Data Center, from the unpaged `/rest/api/3/project`). The read stops after 100 pages; `truncated` is then `true` and the rule editor says that only the first projects are listed (another project can still be typed by key).
 
 - **Method**: `GET`
 - **Path**: `/api/jira/projects`
@@ -1222,7 +1222,8 @@ Fetches all accessible Jira projects via Jira REST API `/rest/api/3/project`.
         "projectTypeKey": "software",
         "simplified": false
       }
-    ]
+    ],
+    "truncated": false
   }
   ```
 - **400 Bad Request**: `connectionId` is missing or does not refer to a Jira connection.
@@ -1324,7 +1325,7 @@ curl -H "Authorization: Bearer $MANAGEMENT_API_TOKEN" -X GET "http://localhost:3
 
 ### GET /api/jira/createmeta
 
-Returns the fields of the create screen of one issue type in one project, so the rule editor can warn about required Jira fields that an issue created from Freshworks would leave empty ([Configuration §4.4](configuration.md#44-draft-preview-jql-test-and-warnings)). The issue type is found by name, case-insensitively, among the project's issue types (`getProjectFieldsAndStatuses`, the same lookup as [auto-map](#post-apiintegrationsauto-map)); the fields come from `/rest/api/3/issue/createmeta/:projectKey/issuetypes/:issueTypeId`. Read-only, with a plain (unpaced) Jira client.
+Returns the fields of the create screen of one issue type in one project, so the rule editor can warn about required Jira fields that an issue created from Freshworks would leave empty ([Configuration §4.4](configuration.md#44-draft-preview-jql-test-and-warnings)). The issue type is found by name, case-insensitively, among the project's issue types (`getProjectFieldsAndStatuses`, the same lookup as [auto-map](#post-apiintegrationsauto-map)); the fields come from `/rest/api/3/issue/createmeta/:projectKey/issuetypes/:issueTypeId`. Read-only, with the connection's paced client shared with the sync; a provider rate limit pauses the site (`500` to the caller).
 
 - **Method**: `GET`
 - **Path**: `/api/jira/createmeta`
@@ -1358,7 +1359,7 @@ curl -H "Authorization: Bearer $MANAGEMENT_API_TOKEN" -X GET "http://localhost:3
 
 ### POST /api/jira/jql/test
 
-Checks a rule's Jira JQL filter (`filterJiraJql`) without saving anything: counts the issues it matches and returns up to five sample keys. The JQL is scoped the way polling scopes its discovery search: `project = "<projectKey>" AND issuetype = "<issueType>" AND (<jql>)`, each part left out when it is not given. A trailing `ORDER BY ...` is removed first because it cannot stand inside the parentheses; the pattern only removes one with nothing quoted or parenthesised after it, and any other ordering clause makes Jira answer 400, which the test reports as invalid JQL. A JQL that is only an `ORDER BY` selects nothing by itself (the scope alone would count the whole project), so it is answered `valid: false` with `jql: ""` without calling Jira. The count comes from `countIssues` (Jira Cloud's approximate count, `/rest/api/3/search/approximate-count`, else the legacy search total), the samples from a search for at most five issues with only `summary`; both are sent at once. The sync itself checks the saved `filterJiraJql` as it is, per Jira issue the rule already selected, through `/rest/api/3/jql/match` ([Configuration §3.11](configuration.md#311-query-filters)); the test only shows what the filter selects within the rule's project and issue type. Read-only, with a plain (unpaced) Jira client.
+Checks a rule's Jira JQL filter (`filterJiraJql`) without saving anything: counts the issues it matches and returns up to five sample keys. The JQL is scoped the way polling scopes its discovery search: `project = "<projectKey>" AND issuetype = "<issueType>" AND (<jql>)`, each part left out when it is not given. A trailing `ORDER BY ...` is removed first because it cannot stand inside the parentheses; the pattern only removes one with nothing quoted or parenthesised after it, and any other ordering clause makes Jira answer 400, which the test reports as invalid JQL. A JQL that is only an `ORDER BY` selects nothing by itself (the scope alone would count the whole project), so it is answered `valid: false` with `jql: ""` without calling Jira. The count comes from `countIssues` (Jira Cloud's approximate count, `/rest/api/3/search/approximate-count`, else the legacy search total), the samples from a search for at most five issues with only `summary`; both are sent at once. The sync itself checks the saved `filterJiraJql` as it is, per Jira issue the rule already selected, through `/rest/api/3/jql/match` ([Configuration §3.11](configuration.md#311-query-filters)); the test only shows what the filter selects within the rule's project and issue type. Read-only, with the connection's paced client shared with the sync; a provider rate limit pauses the site (`500` to the caller).
 
 - **Method**: `POST`
 - **Path**: `/api/jira/jql/test`
@@ -1400,8 +1401,10 @@ curl -H "Authorization: Bearer $MANAGEMENT_API_TOKEN" -H "Content-Type: applicat
 Fetches live Freshworks metadata in parallel:
 1. Ticket fields schema (`/api/v2/ticket_fields`)
 2. Agents list (`/api/v2/agents`)
-3. Departments list (`/api/v2/departments`)
+3. Departments list (`/api/v2/departments`, Freshservice only; `[]` on Freshdesk)
 4. Support groups (`/api/v2/groups`)
+
+Agents, departments and groups are read page by page (100 per page, at most 50 pages each). `truncated` names the lists that stopped at that cap (for example `["groups"]`; `[]` when every list is complete), and the rule editor then notes under the picker that only the first 5,000 are listed. A 403 or 404 gives an empty list.
 
 `statuses` is derived from the `status` ticket field (no extra request): every choice with a positive integer code and a label, custom statuses included, once per code, sorted by code. Freshservice choices (`[{ "id": 2, "value": "Open" }, ...]`), Freshdesk choices (`{ "2": ["Open", "Open"], "6": ["Waiting on Customer", "Awaiting your Reply"], ... }`, the first (agent) label is used) and `{ "<code>": "label" }` maps are read. It is `[]` when the account exposes no `status` field. The rule editor offers these statuses in the Status matrix.
 
@@ -1481,7 +1484,8 @@ Fetches live Freshworks metadata in parallel:
       { "id": 3, "name": "Pending" },
       { "id": 4, "name": "Resolved" },
       { "id": 5, "name": "Closed" }
-    ]
+    ],
+    "truncated": []
   }
   ```
 - **400 Bad Request**: `connectionId` is missing or does not refer to a Freshworks connection.

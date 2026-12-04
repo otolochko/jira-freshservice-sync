@@ -69,6 +69,7 @@ Self-hosted, enterprise-grade bidirectional synchronization engine between **Atl
 │       ├── http/
 │       │   ├── attachmentDownloader.ts    # SSRF-safe, credential-safe attachment downloads
 │       │   ├── logSafety.ts               # Safe error serialization and log redaction
+│       │   ├── metadataList.ts            # Paged provider catalogues ({ items, truncated }) and their 60-second client cache
 │       │   ├── securityHeaders.ts         # HTTP security headers and Content-Security-Policy
 │       │   └── sessionAuth.ts             # HttpOnly session cookies, token digest binding, CSRF Origin check
 │       ├── health/

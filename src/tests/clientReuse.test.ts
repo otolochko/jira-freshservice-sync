@@ -51,6 +51,26 @@ test('the engine puts each connection into the rate-limit bucket of its site, al
   assert.equal(pause.remainingMs(j2), 0, 'after moving to another site it no longer does');
 });
 
+test('metadata routes and sync share one client per connection', (t) => {
+  const db = new AppDatabase(':memory:');
+  t.after(() => db.close());
+  const pause = new RateLimitPause();
+  const engine = new SyncEngine(db, undefined, pause);
+  const jiraConnectionId = addJiraConnection(db, { config: { baseUrl: 'https://one.atlassian.net' } });
+  const freshConnectionId = addFreshConnection(db);
+  const jira = engine.jiraClientFor(jiraConnectionId, db.getJiraConnectionConfig(jiraConnectionId)!);
+  const fresh = engine.freshClientFor(freshConnectionId, db.getFreshConnectionConfig(freshConnectionId)!);
+  const both = engine.clientsForConnections(jiraConnectionId, freshConnectionId)!;
+  assert.equal(both.jiraClient, jira);
+  assert.equal(both.freshClient, fresh);
+
+  // A connection reached only through a metadata route is registered under its site, like one used by a rule.
+  const sibling = addJiraConnection(db, { config: { baseUrl: 'https://ONE.atlassian.net/', email: 'other@example.com' } });
+  engine.jiraClientFor(sibling, db.getJiraConnectionConfig(sibling)!);
+  pause.pause(jiraConnectionId, 60);
+  assert.ok(pause.remainingMs(sibling) > 0);
+});
+
 test('editmeta is fetched once per issue within its lifetime and the cache stays bounded', async () => {
   const jira: any = new JiraClient({ baseUrl: 'https://example.invalid', email: 'test', apiToken: 'test' });
   let calls = 0;

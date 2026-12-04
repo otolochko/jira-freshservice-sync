@@ -5,7 +5,7 @@ import { JiraClient } from '../jira/jiraClient.js';
 import { FreshClient } from '../freshservice/freshClient.js';
 import { AlertService } from '../notifications/alertService.js';
 import type { RateLimitPause } from '../queue/rateLimitPause.js';
-import { FreshSyncEvent, FreshTicket, IntegrationRule, JiraIssue, JiraSyncEvent, SyncLink, SyncLog } from '../../types/index.js';
+import { FreshConfig, FreshSyncEvent, FreshTicket, IntegrationRule, JiraConfig, JiraIssue, JiraSyncEvent, SyncLink, SyncLog } from '../../types/index.js';
 import { InlineImageService } from './inlineImageService.js';
 import { runSideEffects } from './sideEffectRecovery.js';
 import { mappingSignatures } from './linkSnapshots.js';
@@ -50,24 +50,41 @@ export class SyncEngine {
     const jiraConfig = this.db.getJiraConnectionConfig(jiraConnectionId);
     const freshConfig = this.db.getFreshConnectionConfig(freshConnectionId);
     if (!jiraConfig || !freshConfig) return null;
-    // Every call, so a connection moved to another site shares the pause of its new site from now on.
-    this.rateLimits?.register(jiraConnectionId, `jira\n${connectionSiteKey('jira', jiraConfig)}`);
-    this.rateLimits?.register(freshConnectionId, `fresh\n${connectionSiteKey('fresh', freshConfig)}`);
-    const rateLimit = (connectionId: string) => this.rateLimits ? { connectionId, rateLimits: this.rateLimits } : undefined;
+    return {
+      jiraClient: this.jiraClientFor(jiraConnectionId, jiraConfig),
+      freshClient: this.freshClientFor(freshConnectionId, freshConfig),
+      jiraConnectionId,
+      freshConnectionId
+    };
+  }
 
-    const jiraFingerprint = JSON.stringify(jiraConfig);
-    let jira = this.jiraClients.get(jiraConnectionId);
-    if (jira?.fingerprint !== jiraFingerprint) {
-      jira = { fingerprint: jiraFingerprint, client: new JiraClient(jiraConfig, rateLimit(jiraConnectionId)) };
-      this.jiraClients.set(jiraConnectionId, jira);
+  /** The cached, paced client of one Jira connection, replaced when its configuration changes. */
+  jiraClientFor(connectionId: string, config: JiraConfig): JiraClient {
+    // Every call, so a connection moved to another site shares the pause of its new site from now on.
+    this.rateLimits?.register(connectionId, `jira\n${connectionSiteKey('jira', config)}`);
+    const fingerprint = JSON.stringify(config);
+    let entry = this.jiraClients.get(connectionId);
+    if (entry?.fingerprint !== fingerprint) {
+      entry = { fingerprint, client: new JiraClient(config, this.clientRateLimit(connectionId)) };
+      this.jiraClients.set(connectionId, entry);
     }
-    const freshFingerprint = JSON.stringify(freshConfig);
-    let fresh = this.freshClients.get(freshConnectionId);
-    if (fresh?.fingerprint !== freshFingerprint) {
-      fresh = { fingerprint: freshFingerprint, client: new FreshClient(freshConfig, rateLimit(freshConnectionId)) };
-      this.freshClients.set(freshConnectionId, fresh);
+    return entry.client;
+  }
+
+  /** The cached, paced client of one Freshworks connection, replaced when its configuration changes. */
+  freshClientFor(connectionId: string, config: FreshConfig): FreshClient {
+    this.rateLimits?.register(connectionId, `fresh\n${connectionSiteKey('fresh', config)}`);
+    const fingerprint = JSON.stringify(config);
+    let entry = this.freshClients.get(connectionId);
+    if (entry?.fingerprint !== fingerprint) {
+      entry = { fingerprint, client: new FreshClient(config, this.clientRateLimit(connectionId)) };
+      this.freshClients.set(connectionId, entry);
     }
-    return { jiraClient: jira.client, freshClient: fresh.client, jiraConnectionId, freshConnectionId };
+    return entry.client;
+  }
+
+  private clientRateLimit(connectionId: string) {
+    return this.rateLimits ? { connectionId, rateLimits: this.rateLimits } : undefined;
   }
 
   private acquireLock(key: string): boolean {
