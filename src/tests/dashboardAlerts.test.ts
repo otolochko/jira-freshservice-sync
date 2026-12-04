@@ -217,7 +217,7 @@ test('declining the discard sends nothing and keeps the reason (JFSHD-142)', asy
     title: 'Discard alert destinations',
     message: 'Discard the saved alert destinations that cannot be read?',
     details: [
-      'Their webhook URLs are lost; add the destinations again afterwards',
+      'Their webhook URLs and API keys are lost; add the destinations again afterwards',
       'If the service only lacks the SETTINGS_ENCRYPTION_KEY they were saved with, start it with that key instead',
     ],
     confirmLabel: 'Discard destinations',
@@ -339,4 +339,90 @@ test('a save refused with 409 shows the server reason; other failures keep the g
     await app.saveNotificationSettings();
     assert.deepEqual(toasts, [[shown, 'error']], String(status));
   }
+});
+
+// --- Opsgenie and Teams Workflows (JFSHD-113) ---------------------------------
+
+const opsgenie = { id: 'og', name: 'On-call', enabled: true, channel: 'OPSGENIE', webhookUrl: '', webhookConfigured: false, webhookUrlMasked: '', apiKeyConfigured: true, apiKeyMasked: '…a1b2', opsgenieRegion: 'EU', notifyOnFailure: true, notifyOnPermanentFailOnly: true };
+
+test('an Opsgenie destination is saved with its key and region and no webhook URL', async () => {
+  const { app, context } = dashboard();
+  app.addNotification();
+  Object.assign(app.notificationForm, { name: 'On-call', channel: 'OPSGENIE', webhookUrl: 'https://leak.example/x', apiKey: 'abc-123', opsgenieRegion: 'JSM' });
+  const calls: Array<{ url: string; options?: { method?: string; body?: string } }> = [];
+  context.apiRequest = async (url: string, options?: { method?: string; body?: string }) => {
+    calls.push({ url, options });
+    return options ? response(opsgenie) : response({ notifications: [opsgenie] });
+  };
+  await app.saveNotificationSettings();
+  const payload = JSON.parse(calls[0].options!.body!);
+  assert.equal(payload.webhookUrl, '');
+  assert.equal(payload.apiKey, 'abc-123');
+  assert.equal(payload.opsgenieRegion, 'JSM');
+  assert.equal('apiKeyMasked' in payload, false);
+});
+
+test('editing an Opsgenie record sends a blank key to keep it, and other channels send no key', async () => {
+  const { app, context } = dashboard();
+  app.editNotification(opsgenie);
+  assert.equal(app.notificationForm.apiKey, '');
+  assert.equal(app.notificationForm.apiKeyMasked, '…a1b2');
+  assert.equal(app.notificationForm.opsgenieRegion, 'EU');
+  const bodies: Array<Record<string, unknown>> = [];
+  context.apiRequest = async (_url: string, options?: { body?: string }) => {
+    if (options?.body) bodies.push(JSON.parse(options.body));
+    return options ? response({}) : response({ notifications: [opsgenie] });
+  };
+  await app.saveNotificationSettings();
+  assert.equal(bodies[0].apiKey, '');
+  assert.equal(bodies[0].opsgenieRegion, 'EU');
+  app.editNotification(record);
+  await app.saveNotificationSettings();
+  assert.equal('apiKey' in bodies[1], false);
+  assert.equal('opsgenieRegion' in bodies[1], false);
+});
+
+test('Opsgenie key errors are shown and the Opsgenie test is allowed with a saved key only', async () => {
+  const { app, context, messages } = dashboard();
+  app.addNotification();
+  app.notificationForm.channel = 'OPSGENIE';
+  context.apiRequest = async () => response({ error: 'Opsgenie API key is required' }, false);
+  await app.saveNotificationSettings();
+  assert.equal(messages[0], 'Opsgenie API key is required');
+  context.apiRequest = async () => response({ details: { fieldErrors: { apiKey: ['x'], opsgenieRegion: ['x'] } } }, false);
+  await app.saveNotificationSettings();
+  assert.match(messages[1], /Opsgenie API integration/);
+  assert.match(messages[1], /Opsgenie region/);
+
+  const calls: string[] = [];
+  context.apiRequest = async (url: string) => { calls.push(url); return response({ success: true }); };
+  await app.testNotification({ ...opsgenie, apiKeyConfigured: false });
+  assert.deepEqual(calls, []);
+  await app.testNotification(opsgenie);
+  assert.deepEqual(calls, ['/api/notifications/og/test']);
+  assert.equal(messages.at(-1), 'Test alert sent to Opsgenie. Close it there after checking.');
+});
+
+test('labels and hints cover Teams Workflows, the deprecated connector and Opsgenie regions', () => {
+  const { app } = dashboard();
+  assert.equal(app.notificationChannelLabel('TEAMS_WORKFLOW'), 'Microsoft Teams (Workflows)');
+  assert.match(app.notificationChannelLabel('TEAMS'), /deprecated/);
+  assert.equal(app.notificationChannelLabel('OPSGENIE'), 'Opsgenie');
+  assert.deepEqual(['US', 'EU', 'JSM'].map(r => app.notificationRegionLabel(r)), ['Opsgenie (US)', 'Opsgenie (EU)', 'Jira Service Management Operations']);
+  app.notificationForm.channel = 'TEAMS_WORKFLOW';
+  assert.match(app.notificationWebhookPlaceholder, /logic\.azure\.com/);
+  assert.match(app.notificationWebhookHint, /Send webhook alerts to a channel/);
+  app.notificationForm.channel = 'TEAMS';
+  assert.match(app.notificationWebhookHint, /retiring/);
+});
+
+test('markup: the provider list has Teams Workflows and Opsgenie, and the fields follow the channel', () => {
+  assert.match(html, /<option value="TEAMS_WORKFLOW">Microsoft Teams \(Workflows\)<\/option>/);
+  assert.match(html, /<option value="OPSGENIE">/);
+  assert.match(html, /x-show="notificationForm\.channel !== 'OPSGENIE'"/);
+  assert.match(html, /x-show="notificationForm\.channel === 'OPSGENIE'"/);
+  assert.match(html, /id="notification-api-key" name="notificationApiKey" x-model="notificationForm\.apiKey"/);
+  assert.match(html, /id="notification-opsgenie-region"[^>]*x-model="notificationForm\.opsgenieRegion"/);
+  assert.match(html, /!\(record\.webhookConfigured \|\| record\.apiKeyConfigured\)/);
+  assert.match(html, /type="password" id="notification-api-key"/);
 });

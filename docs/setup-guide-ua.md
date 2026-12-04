@@ -254,7 +254,7 @@ When using the API, pass `jiraConnectionId` and `freshConnectionId` from `GET /a
 
 ### 5.4 Step 4 — Configure notifications
 
-Go to **Alerts** and click **Add alert**. Enter a name, channel, webhook URL, enabled state and error filter. After saving, the notification appears in the list. Each entry can be edited, deleted or tested. Leave the URL blank while editing to retain its current value.
+Go to **Alerts** and click **Add alert**. Enter a name, channel, webhook URL (or, for Opsgenie, API key and region), enabled state and error filter. After saving, the notification appears in the list. Each entry can be edited, deleted or tested. Leave the URL or API key blank while editing to retain its current value.
 
 An existing configuration with a saved webhook is automatically migrated to one entry. You can create several entries, including multiple entries for one provider. All matching enabled entries receive notifications independently. Jira and Freshworks connections are configured on **Connections**, while polling status remains in **Settings**.
 
@@ -276,7 +276,26 @@ curl -X POST http://localhost:3000/api/notifications \
   }'
 ```
 
-**Microsoft Teams**
+**Microsoft Teams (Workflows)**
+
+In Teams, add the "Send webhook alerts to a channel" workflow to the channel, copy its URL and select **Microsoft Teams (Workflows)** on **Alerts**. Or use the API:
+
+```bash
+curl -X POST http://localhost:3000/api/notifications \
+  -H "Authorization: Bearer $MANAGEMENT_API_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "name": "Operations Teams",
+    "enabled": true,
+    "channel": "TEAMS_WORKFLOW",
+    "webhookUrl": "https://prod-00.westeurope.logic.azure.com:443/workflows/...",
+    "notifyOnFailure": true
+  }'
+```
+
+**Microsoft Teams (Office 365 Connector, deprecated)**
+
+Microsoft is retiring Office 365 Connectors. Existing `TEAMS` destinations keep working; use Workflows above for new ones. A connector URL does not work as a workflow URL, so create a new destination instead of editing the URL.
 
 ```bash
 curl -X POST http://localhost:3000/api/notifications \
@@ -304,6 +323,25 @@ curl -X POST http://localhost:3000/api/notifications \
     "enabled": true,
     "channel": "DISCORD",
     "webhookUrl": "https://discord.com/api/webhooks/WEBHOOK_ID/WEBHOOK_TOKEN",
+    "notifyOnFailure": true,
+    "notifyOnPermanentFailOnly": true
+  }'
+```
+
+**Opsgenie / Jira Service Management Operations**
+
+Create an "API" integration in Opsgenie (or in Jira Service Management Operations), copy its API key, select **Opsgenie** on **Alerts**, choose the region (`US`, `EU`, or `JSM` for Jira Service Management Operations) and save. Repeats of one failure on one record update a single open Opsgenie alert. The test button opens a real alert that you close in Opsgenie.
+
+```bash
+curl -X POST http://localhost:3000/api/notifications \
+  -H "Authorization: Bearer $MANAGEMENT_API_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "name": "Operations Opsgenie",
+    "enabled": true,
+    "channel": "OPSGENIE",
+    "apiKey": "11111111-2222-3333-4444-555555555555",
+    "opsgenieRegion": "US",
     "notifyOnFailure": true,
     "notifyOnPermanentFailOnly": true
   }'

@@ -49,7 +49,7 @@ Jira sites and Freshworks accounts are named **connections** stored in the `conn
 | [`freshClient.ts`](../src/services/freshservice/freshClient.ts) | Platform-specific Freshworks endpoints, incremental discovery, tickets, notes, attachments and tasks |
 | [`migrationEngine.ts`](../src/services/migration/migrationEngine.ts) | Explicit historical backfill with progress, cancellation and diagnostics |
 | [`externalConfigImporter.ts`](../src/services/migration/externalConfigImporter.ts) | External JSON configuration → native integration rules |
-| [`alertService.ts`](../src/services/notifications/alertService.ts) | Slack, Teams, Discord and generic outbound failure notifications with two-minute deduplication |
+| [`alertService.ts`](../src/services/notifications/alertService.ts) | Slack, Teams, Discord, Opsgenie and generic outbound failure notifications with two-minute deduplication |
 
 ## Polling and persistence
 

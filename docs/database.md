@@ -255,7 +255,7 @@ Key-value storage for alert settings and other application-level configuration. 
 
 #### Stored Keys & Value Formats
 
-1. **`notification_config`**: Serialized `AlertNotification[]`. Each entry includes `id`, `name`, `createdAt`, `updatedAt` and the [`NotificationConfig`](../src/types/index.ts) fields (`enabled`, `channel`, `webhookUrl`, `notifyOnFailure`, `notifyOnPermanentFailOnly`). A legacy singleton with a saved webhook is converted into one record on first access, preserving its settings and secret. The conversion persists stable IDs, and an empty array remains empty after restart; a missing row or JSON `null` means no destinations. No new table is needed. Legacy `getNotificationConfig` / `setNotificationConfig` access only the first record and preserve the rest. A value that is encrypted while no key is set, does not decrypt or parse, or has another shape (an element that is not an object with a string `id`, a `webhookUrl` that is not a string) makes `getNotifications` throw `NotificationsUnreadableError` and write nothing (`Alert destinations cannot be read, so no failure alert is sent: …`, never quoting the stored text); `notificationsReadError()` reports it without writing (health, the Inbox), and `discardUnreadableNotifications()` replaces such a value with `[]` (false, and nothing written, while it can be read). See [Configuration](configuration.md#23-alert--notification-configuration-notification_config).
+1. **`notification_config`**: Serialized `AlertNotification[]`. Each entry includes `id`, `name`, `createdAt`, `updatedAt` and the [`NotificationConfig`](../src/types/index.ts) fields (`enabled`, `channel`, `webhookUrl`, `notifyOnFailure`, `notifyOnPermanentFailOnly`, and for `OPSGENIE` `apiKey` and `opsgenieRegion`; the API key is encrypted with the rest of the setting). A legacy singleton with a saved webhook is converted into one record on first access, preserving its settings and secret. The conversion persists stable IDs, and an empty array remains empty after restart; a missing row or JSON `null` means no destinations. No new table is needed. Legacy `getNotificationConfig` / `setNotificationConfig` access only the first record and preserve the rest. A value that is encrypted while no key is set, does not decrypt or parse, or has another shape (an element that is not an object with a string `id`, a `webhookUrl` or `apiKey` that is not a string) makes `getNotifications` throw `NotificationsUnreadableError` and write nothing (`Alert destinations cannot be read, so no failure alert is sent: …`, never quoting the stored text); `notificationsReadError()` reports it without writing (health, the Inbox), and `discardUnreadableNotifications()` replaces such a value with `[]` (false, and nothing written, while it can be read). See [Configuration](configuration.md#23-alert--notification-configuration-notification_config).
 
 2. **`retention_config`**: `{ "logsDays": n }`, never encrypted.
 
@@ -621,7 +621,7 @@ export type SyncDirection = 'BIDIRECTIONAL' | 'JIRA_TO_FRESH' | 'FRESH_TO_JIRA';
 export type FreshPlatform = 'freshservice' | 'freshdesk';
 
 // Notification channels
-export type NotificationChannel = 'SLACK' | 'TEAMS' | 'DISCORD' | 'GENERIC_WEBHOOK';
+export type NotificationChannel = 'SLACK' | 'TEAMS' | 'TEAMS_WORKFLOW' | 'DISCORD' | 'OPSGENIE' | 'GENERIC_WEBHOOK';
 
 // Audit log status
 export type SyncLogStatus = 'SUCCESS' | 'FAILED' | 'SKIPPED' | 'PENDING';
@@ -635,7 +635,9 @@ Defined in [`src/types/index.ts`](../src/types/index.ts):
 export interface NotificationConfig {
   enabled: boolean;
   channel: NotificationChannel;
-  webhookUrl: string;
+  webhookUrl: string; // '' for OPSGENIE
+  apiKey?: string; // OPSGENIE only
+  opsgenieRegion?: 'US' | 'EU' | 'JSM'; // OPSGENIE only, default US
   notifyOnFailure: boolean;
   notifyOnPermanentFailOnly: boolean; // only notify when queue attempts exhausted
 }

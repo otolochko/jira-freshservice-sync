@@ -197,17 +197,24 @@ const freshDomainSchema = z.preprocess((val) => {
     `Freshworks domain must be *.freshservice.com or *.freshdesk.com; ${CUSTOM_HOST_HINT}`));
 
 const notificationSchema = z.object({
-  name: text.max(120), enabled: z.boolean(), channel: z.enum(['SLACK', 'TEAMS', 'DISCORD', 'GENERIC_WEBHOOK']),
+  name: text.max(120), enabled: z.boolean(), channel: z.enum(['SLACK', 'TEAMS', 'TEAMS_WORKFLOW', 'DISCORD', 'OPSGENIE', 'GENERIC_WEBHOOK']),
   webhookUrl: z.union([webhookUrl, z.string().trim().length(0)]).default(''),
+  // Sent in an Authorization header: only characters of an Opsgenie key, so it cannot inject headers.
+  apiKey: z.string().trim().regex(/^(?:[A-Za-z0-9-]{1,128})?$/, 'API key may contain only letters, digits and hyphens (max 128)').default(''),
+  opsgenieRegion: z.enum(['US', 'EU', 'JSM']).optional(),
   notifyOnFailure: z.boolean().default(true), notifyOnPermanentFailOnly: z.boolean().default(true)
 });
 
 /** Never expose webhook credentials from saved notification records. */
 function safeNotification<T extends NotificationConfig>(config: T) {
-  const { webhookUrl: stored, ...rest } = config;
+  const { webhookUrl: stored, apiKey: storedKey, ...rest } = config;
   let webhookUrlMasked = '';
   try { if (stored) webhookUrlMasked = `${new URL(stored).origin}/…${stored.slice(-4)}`; } catch { webhookUrlMasked = '…'; }
-  return { ...rest, webhookUrl: '', webhookConfigured: Boolean(stored), webhookUrlMasked };
+  return {
+    ...rest, webhookUrl: '', webhookConfigured: Boolean(stored), webhookUrlMasked,
+    // A short key would be mostly visible in its last four characters.
+    apiKey: '', apiKeyConfigured: Boolean(storedKey), apiKeyMasked: storedKey ? (storedKey.length >= 16 ? `…${storedKey.slice(-4)}` : '…') : ''
+  };
 }
 
 /**
@@ -854,7 +861,7 @@ export async function apiRoutes(
     return { success: true, user: verified.user, agent: verified.agent };
   });
 
-  // --- Settings: Alert Notifications (Slack / Teams / Discord / Webhook) ---
+  // --- Settings: Alert Notifications (Slack / Teams / Discord / Opsgenie / Webhook) ---
   /**
    * preHandler of every notification route except the list and the discard: while the saved destinations cannot be read,
    * 409 with the fixed reason before anything is read or written. They cannot become unreadable while the service runs.
@@ -977,7 +984,13 @@ export async function apiRoutes(
   });
 
   fastify.post('/notifications', readableNotifications, async (req, reply) => {
-    const body = req.body as NotificationConfig & { name: string };
+    const { apiKey, opsgenieRegion, ...body } = req.body as NotificationConfig & { name: string };
+    if (body.channel === 'OPSGENIE') {
+      if (!apiKey) return reply.code(400).send({ error: 'Opsgenie API key is required' });
+      const notification = db.createNotification({ ...body, webhookUrl: '', apiKey, opsgenieRegion: opsgenieRegion ?? 'US' });
+      alertService.refreshDestinations();
+      return reply.code(201).send(safeNotification(notification));
+    }
     if (!body.webhookUrl) return reply.code(400).send({ error: 'Webhook URL is required' });
     const notification = db.createNotification(body);
     alertService.refreshDestinations();
@@ -987,8 +1000,19 @@ export async function apiRoutes(
   fastify.put<{ Params: { id: string } }>('/notifications/:id', readableNotifications, async (req, reply) => {
     const existing = db.getNotification(req.params.id);
     if (!existing) return reply.code(404).send({ error: 'Notification not found' });
-    const body = req.body as NotificationConfig & { name: string };
-    const notification = db.updateNotification(existing.id, { ...body, webhookUrl: body.webhookUrl || existing.webhookUrl }) as AlertNotification;
+    const { apiKey, opsgenieRegion, ...body } = req.body as NotificationConfig & { name: string };
+    let update: NotificationConfig & { name: string };
+    if (body.channel === 'OPSGENIE') {
+      // A blank key keeps the stored one, but only from an Opsgenie destination: a type change never carries a secret over.
+      const key = apiKey || (existing.channel === 'OPSGENIE' ? existing.apiKey : '') || '';
+      if (!key) return reply.code(400).send({ error: 'Opsgenie API key is required' });
+      update = { ...body, webhookUrl: '', apiKey: key, opsgenieRegion: opsgenieRegion ?? existing.opsgenieRegion ?? 'US' };
+    } else {
+      const url = body.webhookUrl || existing.webhookUrl;
+      if (!url) return reply.code(400).send({ error: 'Webhook URL is required' });
+      update = { ...body, webhookUrl: url };
+    }
+    const notification = db.updateNotification(existing.id, update) as AlertNotification;
     alertService.refreshDestinations();
     return safeNotification(notification);
   });

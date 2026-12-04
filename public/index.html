@@ -2203,10 +2203,10 @@
         <div class="space-y-3">
           <template x-for="record in notificationRecords" :key="record.id">
             <article class="rounded-md border border-slate-700 p-4 space-y-3">
-              <div class="flex flex-wrap items-center gap-2"><h3 class="font-semibold text-fg min-w-0 break-all" x-text="record.name"></h3><span class="text-xs rounded px-2 py-1 bg-slate-700 text-slate-200" x-text="record.enabled ? 'Enabled' : 'Disabled'"></span></div>
+              <div class="flex flex-wrap items-center gap-2"><h3 class="font-semibold text-fg min-w-0 break-all" x-text="record.name"></h3><span class="text-xs rounded px-2 py-1 bg-slate-700 text-slate-200" x-text="record.enabled ? 'Enabled' : 'Disabled'"></span><span x-show="record.channel === 'TEAMS'" class="text-xs rounded px-2 py-1 bg-amber-500/10 text-amber-400">Deprecated</span></div>
               <p class="text-xs text-slate-400"><i :class="notificationChannelIcon(record.channel)" aria-hidden="true"></i> <span x-text="notificationChannelLabel(record.channel)"></span> · <span x-text="!record.notifyOnFailure ? 'Failure alerts off' : record.notifyOnPermanentFailOnly ? 'Dead-letter only' : 'All failures'"></span></p>
-              <p class="text-xs text-slate-400 break-all" x-text="record.webhookUrlMasked || 'No webhook configured'"></p>
-              <div class="flex flex-wrap gap-3 text-xs"><button @click="editNotification(record)" :disabled="notificationBusy" class="min-h-[44px] cursor-pointer text-blue-400 disabled:opacity-40">Edit</button><button @click="deleteNotification(record)" :disabled="notificationBusy" class="min-h-[44px] cursor-pointer text-red-400 disabled:opacity-40">Delete</button><button @click="testNotification(record)" :disabled="notificationBusy || !record.webhookConfigured || (notificationEditingId === record.id && notificationSettingsDirty)" class="min-h-[44px] cursor-pointer text-blue-400 disabled:opacity-40">Send test</button></div>
+              <p class="text-xs text-slate-400 break-all" x-text="record.channel === 'OPSGENIE' ? (record.apiKeyConfigured ? notificationRegionLabel(record.opsgenieRegion) + ' · key ' + (record.apiKeyMasked || '') : 'No API key configured') : (record.webhookUrlMasked || 'No webhook configured')"></p>
+              <div class="flex flex-wrap gap-3 text-xs"><button @click="editNotification(record)" :disabled="notificationBusy" class="min-h-[44px] cursor-pointer text-blue-400 disabled:opacity-40">Edit</button><button @click="deleteNotification(record)" :disabled="notificationBusy" class="min-h-[44px] cursor-pointer text-red-400 disabled:opacity-40">Delete</button><button @click="testNotification(record)" :disabled="notificationBusy || !(record.webhookConfigured || record.apiKeyConfigured) || (notificationEditingId === record.id && notificationSettingsDirty)" class="min-h-[44px] cursor-pointer text-blue-400 disabled:opacity-40">Send test</button></div>
             </article>
           </template>
         </div>
@@ -2228,7 +2228,9 @@
                 class="w-full bg-slate-900 border border-slate-700/80 rounded-md px-3.5 py-2 text-sm text-fg focus:border-blue-500 transition-colors">
                 <option value="SLACK">Slack (Incoming Webhook)</option>
                 <option value="DISCORD">Discord (Incoming Webhook)</option>
-                <option value="TEAMS">Microsoft Teams (Office 365 Connector)</option>
+                <option value="TEAMS_WORKFLOW">Microsoft Teams (Workflows)</option>
+                <option value="TEAMS">Microsoft Teams (Office 365 Connector, deprecated)</option>
+                <option value="OPSGENIE">Opsgenie / JSM Operations (Alerts API)</option>
                 <option value="GENERIC_WEBHOOK">Generic HTTP webhook (JSON POST)</option>
               </select>
             </div>
@@ -2247,7 +2249,7 @@
         </div>
 
         <!-- Webhook URL -->
-        <div>
+        <div x-show="notificationForm.channel !== 'OPSGENIE'">
           <label for="notification-webhook" class="block text-xs font-medium text-slate-300 mb-1.5">Incoming webhook URL</label>
           <div class="relative">
             <input 
@@ -2257,11 +2259,33 @@
               :placeholder="notificationForm.webhookUrlMasked ? notificationForm.webhookUrlMasked + ' (saved — leave empty to keep)' : notificationWebhookPlaceholder"
               class="w-full bg-slate-900 border border-slate-700/80 rounded-md px-4 py-2 text-sm text-fg font-mono placeholder-slate-500 focus:border-blue-500 transition-colors">
           </div>
-          <p id="notification-webhook-hint" class="text-xs text-slate-400 mt-2" x-text="notificationWebhookHint"></p>
+          <p id="notification-webhook-hint" class="text-xs mt-2" :class="notificationForm.channel === 'TEAMS' ? 'text-amber-400' : 'text-slate-400'" x-text="notificationWebhookHint"></p>
           <p class="text-[11px] text-slate-500 mt-1 flex items-center gap-1.5">
             <i class="icon-history"></i>
             <span>Includes 2-minute deduplication rate limiting to prevent notification flood.</span>
           </p>
+        </div>
+
+        <!-- Opsgenie / JSM Operations -->
+        <div x-show="notificationForm.channel === 'OPSGENIE'" x-cloak class="space-y-4">
+          <div>
+            <label for="notification-opsgenie-region" class="block text-xs font-medium text-slate-300 mb-1.5">Opsgenie region</label>
+            <select id="notification-opsgenie-region" name="notificationOpsgenieRegion" x-model="notificationForm.opsgenieRegion" :disabled="notificationBusy"
+              class="w-full bg-slate-900 border border-slate-700/80 rounded-md px-3.5 py-2 text-sm text-fg focus:border-blue-500 transition-colors">
+              <option value="US">Opsgenie (US) — api.opsgenie.com</option>
+              <option value="EU">Opsgenie (EU) — api.eu.opsgenie.com</option>
+              <option value="JSM">Jira Service Management Operations — api.atlassian.com</option>
+            </select>
+          </div>
+          <div>
+            <label for="notification-api-key" class="block text-xs font-medium text-slate-300 mb-1.5">API key</label>
+            <input type="password" id="notification-api-key" name="notificationApiKey" x-model="notificationForm.apiKey" :disabled="notificationBusy"
+              aria-describedby="notification-api-key-hint" autocomplete="off" spellcheck="false"
+              :placeholder="notificationForm.apiKeyMasked ? notificationForm.apiKeyMasked + ' (saved — leave empty to keep)' : 'API integration key'"
+              class="w-full bg-slate-900 border border-slate-700/80 rounded-md px-4 py-2 text-sm text-fg font-mono placeholder-slate-500 focus:border-blue-500 transition-colors">
+            <p id="notification-api-key-hint" class="text-xs text-slate-400 mt-2">In Opsgenie or Jira Service Management → Operations, add an API integration to the team that should receive the alerts and copy its API key. Repeats of the same failure update one open alert.</p>
+            <p class="text-[11px] text-slate-500 mt-1">Opsgenie ends support on 5 April 2027; after moving to Jira Service Management, choose Jira Service Management Operations.</p>
+          </div>
         </div>
 
         <div class="pt-3 border-t border-slate-800 flex gap-3"><button type="submit" :disabled="notificationBusy" class="min-h-[44px] cursor-pointer px-5 py-2 bg-fg hover:bg-fg/90 disabled:opacity-40 text-canvas text-xs font-medium rounded-md" x-text="notificationSaving ? 'Saving…' : 'Save Notification'"></button><button type="button" @click="cancelNotification()" :disabled="notificationBusy" class="min-h-[44px] cursor-pointer px-4 py-2 text-slate-300 text-xs">Cancel</button></div>

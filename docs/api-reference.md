@@ -143,8 +143,10 @@ Automatic sync is outbound polling. Inbound `/api/webhooks/*` receivers are remo
   - `"freshdesk"` (Customer Support)
 - **`NotificationChannel`**: Transport mechanism for failure alerts:
   - `"SLACK"`: Formatted Slack attachments and block cards.
-  - `"TEAMS"`: Microsoft Teams MessageCard format.
+  - `"TEAMS"`: Microsoft Teams Office 365 Connector MessageCard format (deprecated; Microsoft is retiring Connectors).
+  - `"TEAMS_WORKFLOW"`: Microsoft Teams Workflows (Power Automate) webhook with an Adaptive Card.
   - `"DISCORD"`: Discord incoming webhook with a rich embed and mentions disabled.
+  - `"OPSGENIE"`: Opsgenie / Jira Service Management Operations Alerts API v2 (API key instead of a webhook URL).
   - `"GENERIC_WEBHOOK"`: Standard JSON POST alert payloads.
 - **`SyncLogStatus`**:
   - `"SUCCESS"`, `"FAILED"`, `"SKIPPED"`, `"PENDING"`
@@ -866,9 +868,30 @@ Create/update body:
 }
 ```
 
-`name` is required (trimmed, 1–120 characters), as is the boolean `enabled`. `channel` is required: `SLACK`, `TEAMS`, `DISCORD`, or `GENERIC_WEBHOOK`. The two filter preferences default to `true` when omitted. Boolean fields must be JSON booleans, including `false`, rather than strings. Create requires a nonblank webhook URL even for a disabled record; on update, an empty/omitted URL preserves only that record's saved secret. Updates keep the ID and creation timestamp.
+`name` is required (trimmed, 1–120 characters), as is the boolean `enabled`. `channel` is required: `SLACK`, `TEAMS` (deprecated Office 365 Connector), `TEAMS_WORKFLOW`, `DISCORD`, `OPSGENIE`, or `GENERIC_WEBHOOK`. The two filter preferences default to `true` when omitted. Boolean fields must be JSON booleans, including `false`, rather than strings. Create requires a nonblank webhook URL even for a disabled record; on update, an empty/omitted URL preserves only that record's saved secret. Updates keep the ID and creation timestamp.
 
-A safe record returned by list/create/update has this shape:
+`OPSGENIE` destinations use two more fields instead of a webhook URL:
+
+```json
+{
+  "name": "Operations Opsgenie",
+  "enabled": true,
+  "channel": "OPSGENIE",
+  "apiKey": "11111111-2222-3333-4444-555555555555",
+  "opsgenieRegion": "EU",
+  "notifyOnFailure": true,
+  "notifyOnPermanentFailOnly": true
+}
+```
+
+- `apiKey` is a string that is empty or matches `^[A-Za-z0-9-]{1,128}$` (the key of an Opsgenie or Jira Service Management Operations "API" integration). `opsgenieRegion` is `US` (default, `https://api.opsgenie.com/v2/alerts`), `EU` (`https://api.eu.opsgenie.com/v2/alerts`) or `JSM` (`https://api.atlassian.com/jsm/ops/integration/v2/alerts`). `webhookUrl` is stored as `""` for `OPSGENIE`.
+- `POST` with channel `OPSGENIE` and no `apiKey` answers `400 { "error": "Opsgenie API key is required" }`.
+- `PUT` with channel `OPSGENIE`: a blank `apiKey` keeps the stored key, but only when the stored record is already `OPSGENIE`; otherwise `400` with the same error. `PUT` with a webhook channel: a blank `webhookUrl` keeps the stored URL; when none is stored (for example when switching from `OPSGENIE`) it answers `400 { "error": "Webhook URL is required" }`.
+- Switching the channel type drops the other type's secret: `apiKey` and `opsgenieRegion` are removed for webhook channels, `webhookUrl` becomes `""` for `OPSGENIE`.
+- `POST /api/notifications/:id/test` for `OPSGENIE` opens a real alert (priority P5, alias `jira-freshworks-sync:test`) that you close in Opsgenie. A failure answers `{ "success": false, "error": "Opsgenie delivery failed; check the API key and region and try again" }`, and a record without a key `Opsgenie API key is not configured`; error texts never contain the key.
+- The legacy `GET`/`POST /api/settings/notifications` endpoints are unchanged and do not know `TEAMS_WORKFLOW` or `OPSGENIE`.
+
+A safe record returned by list/create/update has this shape. Neither the webhook URL nor the Opsgenie key is returned: `apiKey` is always `""`, `apiKeyConfigured` tells whether one is stored, `apiKeyMasked` is `…` followed by its last four characters (only `…` for a key shorter than 16 characters; `""` when none), and `opsgenieRegion` is returned as stored.
 
 ```json
 {
@@ -879,6 +902,9 @@ A safe record returned by list/create/update has this shape:
   "webhookUrl": "",
   "webhookConfigured": true,
   "webhookUrlMasked": "https://discord.com/…OKEN",
+  "apiKey": "",
+  "apiKeyConfigured": false,
+  "apiKeyMasked": "",
   "notifyOnFailure": true,
   "notifyOnPermanentFailOnly": false,
   "createdAt": "2026-11-12T16:00:00.000Z",
@@ -886,7 +912,7 @@ A safe record returned by list/create/update has this shape:
 }
 ```
 
-**Saved destinations that cannot be read.** When the setting `notification_config` is encrypted while `SETTINGS_ENCRYPTION_KEY` is not set, does not decrypt or parse, or has another shape (an element that is not an object with a string `id`, or a `webhookUrl` that is not a string), nothing is written to it until it is discarded, no failure alert is sent, and `GET /api/notifications` answers `200`:
+**Saved destinations that cannot be read.** When the setting `notification_config` is encrypted while `SETTINGS_ENCRYPTION_KEY` is not set, does not decrypt or parse, or has another shape (an element that is not an object with a string `id`, or a `webhookUrl` or `apiKey` that is not a string), nothing is written to it until it is discarded, no failure alert is sent, and `GET /api/notifications` answers `200`:
 
 ```json
 {

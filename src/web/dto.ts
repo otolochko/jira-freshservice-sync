@@ -81,6 +81,9 @@ export interface NotificationRecord {
   channel: string;
   webhookConfigured: boolean;
   webhookUrlMasked?: string;
+  apiKeyConfigured?: boolean;
+  apiKeyMasked?: string;
+  opsgenieRegion?: 'US' | 'EU' | 'JSM';
   notifyOnFailure: boolean;
   notifyOnPermanentFailOnly: boolean;
 }
