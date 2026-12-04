@@ -59,7 +59,7 @@ RUN mkdir -p /app/data && chown -R node:node /app/data
 # Least to most often changed: an edit rebuilds only the layers from its own down.
 # Reuse native modules compiled on the same Node/Alpine image.
 COPY --from=prod-deps /app/node_modules ./node_modules
-COPY package*.json ./
+COPY package*.json LICENSE ./
 COPY --from=css /app/public ./public
 COPY --from=web /app/public/assets ./public/assets
 COPY --from=server /app/dist ./dist

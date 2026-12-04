@@ -756,7 +756,9 @@ POST /api/queue/:id/retry
 
 ## 📜 License
 
-This project is licensed under the **MIT License** (as declared in `package.json`).
+This project is licensed under the **[MIT License](LICENSE)**.
+
+Vendored third-party front-end assets in [`public/vendor/`](public/vendor/README.md) remain under their respective licenses (MIT, ISC, SIL OFL 1.1, and CC BY 4.0), with full license texts included in each package directory.
 
 ---
 

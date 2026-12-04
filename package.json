@@ -30,8 +30,16 @@
     "self-hosted",
     "polling"
   ],
-  "author": "",
+  "author": "Oleksandr Tolochko",
   "license": "MIT",
+  "homepage": "https://github.com/otolochko/jira-freshservice-sync#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/otolochko/jira-freshservice-sync.git"
+  },
+  "bugs": {
+    "url": "https://github.com/otolochko/jira-freshservice-sync/issues"
+  },
   "dependencies": {
     "@fastify/static": "^11.0.0",
     "axios": "^1.21.1",
