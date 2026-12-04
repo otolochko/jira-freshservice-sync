@@ -2017,9 +2017,11 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
   stripped by `safeNotification` and replaced by `<field>Configured` and `<field>Masked` (`webhookUrl: ''`, `apiKey: ''`);
   no notification response (list, create, update, test errors, legacy settings routes) contains a raw secret, and error
   texts never quote one. A blank secret on `PUT /api/notifications/:id` keeps the stored one only when the stored record
-  has the same channel type (a blank `apiKey` needs a stored `OPSGENIE` record, a blank `webhookUrl` a stored webhook
-  URL; otherwise 400 `Opsgenie API key is required` / `Webhook URL is required`). Switching the channel type drops the
-  other type's secret (`apiKey` and `opsgenieRegion` removed for webhook channels, `webhookUrl` `''` for `OPSGENIE`).
+  has the same channel (a blank `apiKey` needs a stored `OPSGENIE` record, a blank `webhookUrl` a stored record of the
+  same webhook channel, so a `TEAMS` connector URL never becomes a `TEAMS_WORKFLOW` destination; otherwise 400
+  `Opsgenie API key is required` / `Webhook URL is required`). Switching the channel type drops the other type's
+  secret (`apiKey` and `opsgenieRegion` removed for webhook channels, `webhookUrl` `''` for `OPSGENIE`). The legacy
+  `POST /api/settings/notifications` still keeps a blank URL across webhook channels (it has no Opsgenie channel).
 - **Why:** a secret returned to the browser can leak through screenshots, logs and shared sessions, and a secret kept
   across channel types would send alerts, or an Opsgenie key, to the wrong destination with stale credentials. The
   Opsgenie alias is a hash of the entity and error key, so it exposes neither the key nor the record text beyond the

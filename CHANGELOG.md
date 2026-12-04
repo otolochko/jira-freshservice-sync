@@ -33,6 +33,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ### Changed
 
 - The Office 365 Connector Teams channel (`TEAMS`) is now labelled deprecated in the dashboard, with a "Deprecated" badge on saved destinations and a hint to switch to Microsoft Teams (Workflows), because Microsoft is retiring Office 365 Connectors. It keeps working unchanged; there is no automatic migration.
+- Editing an alert destination and switching it to another channel now requires its new webhook URL (or API key): a blank one is kept only when the channel stays the same, so a Teams connector URL cannot be saved as a Teams Workflows destination by mistake (`400 Webhook URL is required`).
 - `GET /api/queue` rows now include `integrationId`, the rule named in the job payload, for the Queue page's error hints. The payload is still never returned.
 - The Bulk migration list refreshes every 4 seconds only while a migration is queued or running; it loads on entering the tab, after its own actions and on Refresh.
 - A **Poll now** refused outside the operating hours now says when the next window starts.

@@ -2256,7 +2256,7 @@
               type="url" 
               id="notification-webhook" name="notificationWebhook" x-model="notificationForm.webhookUrl" :disabled="notificationBusy"
               aria-describedby="notification-webhook-hint" autocomplete="off" spellcheck="false"
-              :placeholder="notificationForm.webhookUrlMasked ? notificationForm.webhookUrlMasked + ' (saved — leave empty to keep)' : notificationWebhookPlaceholder"
+              :placeholder="notificationForm.webhookUrlMasked && notificationRecords.find(r => r.id === notificationEditingId)?.channel === notificationForm.channel ? notificationForm.webhookUrlMasked + ' (saved — leave empty to keep)' : notificationWebhookPlaceholder"
               class="w-full bg-slate-900 border border-slate-700/80 rounded-md px-4 py-2 text-sm text-fg font-mono placeholder-slate-500 focus:border-blue-500 transition-colors">
           </div>
           <p id="notification-webhook-hint" class="text-xs mt-2" :class="notificationForm.channel === 'TEAMS' ? 'text-amber-400' : 'text-slate-400'" x-text="notificationWebhookHint"></p>

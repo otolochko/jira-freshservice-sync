@@ -240,6 +240,21 @@ test('a Teams Workflows destination accepts a Power Automate URL and stores no A
   } finally { await f.close(); }
 });
 
+test('PUT keeps a blank webhook URL only for the same channel, so a Teams connector URL never becomes a workflow', async () => {
+  const f = await apiFixture();
+  try {
+    const connectorUrl = 'https://contoso.webhook.office.com/webhookb2/abc/IncomingWebhook/def/ghi';
+    const { id } = (await f.request('POST', '/notifications', { ...base, name: 'Teams', channel: 'TEAMS', webhookUrl: connectorUrl })).json();
+    assert.equal((await f.request('PUT', `/notifications/${id}`, { ...base, name: 'Teams renamed', channel: 'TEAMS', webhookUrl: '' })).statusCode, 200);
+    assert.equal(f.db.getNotification(id)!.webhookUrl, connectorUrl);
+    const migrated = await f.request('PUT', `/notifications/${id}`, { ...base, name: 'Teams', channel: 'TEAMS_WORKFLOW', webhookUrl: '' });
+    assert.deepEqual(migrated.json(), { error: 'Webhook URL is required' });
+    assert.equal(f.db.getNotification(id)!.channel, 'TEAMS');
+    assert.equal((await f.request('PUT', `/notifications/${id}`, { ...base, name: 'Teams', channel: 'TEAMS_WORKFLOW', webhookUrl: TEAMS_URLS[0] })).statusCode, 200);
+    assert.equal(f.db.getNotification(id)!.webhookUrl, TEAMS_URLS[0]);
+  } finally { await f.close(); }
+});
+
 test('a stored destination whose apiKey is not a string cannot be read', () => {
   const db = new AppDatabase(':memory:');
   try {

@@ -1008,7 +1008,9 @@ export async function apiRoutes(
       if (!key) return reply.code(400).send({ error: 'Opsgenie API key is required' });
       update = { ...body, webhookUrl: '', apiKey: key, opsgenieRegion: opsgenieRegion ?? existing.opsgenieRegion ?? 'US' };
     } else {
-      const url = body.webhookUrl || existing.webhookUrl;
+      // Likewise a blank URL keeps the stored one only for the same channel: a Teams connector URL saved as a
+      // Teams Workflows destination would look migrated while alerts still go to the retiring connector.
+      const url = body.webhookUrl || (existing.channel === body.channel ? existing.webhookUrl : '');
       if (!url) return reply.code(400).send({ error: 'Webhook URL is required' });
       update = { ...body, webhookUrl: url };
     }
