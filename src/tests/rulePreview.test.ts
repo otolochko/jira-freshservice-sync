@@ -36,12 +36,13 @@ const TABLES = ['sync_links', 'sync_logs', 'creation_intents', 'side_effect_inte
 const counts = (db: AppDatabase) => Object.fromEntries(TABLES.map(table =>
   [table, ((db as any).db.prepare(`SELECT COUNT(*) AS n FROM ${table}`).get() as { n: number }).n]));
 
-function fixture(t: TestContext, ruleOver: Partial<IntegrationRule> = {}, remote: { issue?: any; ticket?: any; jql?: boolean } = {}) {
+function fixture(t: TestContext, ruleOver: Partial<IntegrationRule> = {}, remote: { issue?: any; ticket?: any; jql?: boolean; editMeta?: any; createMeta?: any } = {}) {
   const db = new AppDatabase(':memory:');
   t.after(() => db.close());
   const ids = saveConnectedIntegration(db, rule(ruleOver));
   const integration = db.getIntegration('i')!;
-  const jiraClient = readOnlyClient({ getIssue: async () => remote.issue ?? jiraIssue(), matchesIssueJql: async () => remote.jql ?? true });
+  const jiraClient = readOnlyClient({ getIssue: async () => remote.issue ?? jiraIssue(), matchesIssueJql: async () => remote.jql ?? true,
+    getEditMeta: async () => remote.editMeta ?? {}, getCreateFieldMeta: async () => remote.createMeta });
   const freshClient = readOnlyClient({ getTicket: async () => remote.ticket ?? freshTicket() });
   const clients = { jiraClient, freshClient, ...ids };
   const link = (over: any = {}) => db.saveSyncLink({ id: 'l1', integrationId: 'i', jiraIssueId: '1', jiraIssueKey: 'P-1', freshTicketId: 5, ...over, ...ids } as any);

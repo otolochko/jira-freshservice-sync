@@ -1004,3 +1004,127 @@ test('a paced Jira client waits after X-RateLimit-NearLimit and tags the attachm
   assert.deepEqual(err.response.headers, { 'retry-after': '7', 'x-ratelimit-reset': reset });
   assert.equal(classifySyncError(err).retryDelaySec, 7);
 });
+
+test('getCreateFieldMeta finds the issue type by name across pages and maps the create screen by field id, cached for 5 minutes', async t => {
+  const jira = client();
+  let now = 9_000_000;
+  t.mock.method(Date, 'now', () => now);
+  const requests: Array<{ url: string; startAt: number }> = [];
+  const typePages = [
+    { issueTypes: [{ id: '1', name: 'Bug' }, { id: '2', name: 'Story' }], total: 3, isLast: false },
+    { issueTypes: [{ id: '3', name: 'Service Request' }], total: 3, isLast: true }
+  ];
+  (jira as any).client = {
+    get: async (url: string, options: any) => {
+      requests.push({ url, startAt: options.params.startAt });
+      if (url === '/rest/api/3/issue/createmeta/P%20X/issuetypes') return { data: typePages[options.params.startAt === 0 ? 0 : 1] };
+      assert.equal(url, '/rest/api/3/issue/createmeta/P%20X/issuetypes/3');
+      return { data: options.params.startAt === 0
+        ? { fields: [
+          { fieldId: 'summary', name: 'Summary', required: true, schema: { type: 'string', system: 'summary' } },
+          { fieldId: 'customfield_1', name: 'Tier', schema: { type: 'option' }, allowedValues: [{ id: '10', value: 'Gold' }] }
+        ], isLast: false }
+        : { fields: [{ key: 'customfield_2', name: 'Notes', schema: { type: 'string', custom: 'x:textarea' } }], isLast: true } };
+    }
+  };
+
+  const meta = await jira.getCreateFieldMeta('P X', 'service REQUEST');
+  assert.deepEqual(Object.keys(meta!), ['summary', 'customfield_1', 'customfield_2']);
+  assert.deepEqual(meta!.customfield_1, {
+    fieldId: 'customfield_1', name: 'Tier', required: false, hasDefaultValue: false,
+    schema: { type: 'option' }, allowedValues: [{ id: '10', value: 'Gold' }]
+  });
+  assert.equal(meta!.summary.required, true);
+  assert.deepEqual(meta!.customfield_2.schema, { type: 'string', custom: 'x:textarea' });
+  assert.deepEqual(requests.map(r => [r.url.split('/').pop(), r.startAt]), [['issuetypes', 0], ['issuetypes', 2], ['3', 0], ['3', 2]]);
+
+  // Cached per project and issue type name (case-insensitive) within the TTL.
+  assert.equal(await jira.getCreateFieldMeta('P X', 'Service Request'), meta);
+  assert.equal(requests.length, 4);
+  now += 5 * 60 * 1000;
+  await jira.getCreateFieldMeta('P X', 'Service Request');
+  assert.equal(requests.length, 8, 'read again after the TTL');
+});
+
+test('getCreateFieldMeta reads issue types from values and stops on an empty page or the total', async () => {
+  const jira = client();
+  const starts: number[] = [];
+  (jira as any).client = {
+    get: async (url: string, options: any) => {
+      if (url.endsWith('/issuetypes')) {
+        starts.push(options.params.startAt);
+        return { data: starts.length === 1 ? { values: [{ id: '7', name: 'Task' }] } : { values: [] } };
+      }
+      return { data: { values: [{ fieldId: 'summary', name: 'Summary' }], isLast: true } };
+    }
+  };
+  assert.deepEqual(Object.keys((await jira.getCreateFieldMeta('P', 'task'))!), ['summary']);
+  assert.deepEqual(starts, [0, 1]);
+
+  const totals: number[] = [];
+  (jira as any).client = {
+    get: async (url: string, options: any) => {
+      if (url.endsWith('/issuetypes')) {
+        totals.push(options.params.startAt);
+        return { data: { issueTypes: [{ id: '8', name: 'Epic' }], total: 1 } };
+      }
+      return { data: { fields: [], isLast: true } };
+    }
+  };
+  assert.deepEqual(await jira.getCreateFieldMeta('Q', 'Epic'), {});
+  assert.deepEqual(totals, [0]);
+});
+
+test('getCreateFieldMeta is undefined for a missing issue type or a failed read, uncached, and rethrows 429', async () => {
+  const jira = client();
+  let calls = 0;
+  (jira as any).client = { get: async () => { calls++; return { data: { issueTypes: [{ id: '1', name: 'Bug' }], isLast: true } }; } };
+  assert.equal(await jira.getCreateFieldMeta('P', 'Incident'), undefined);
+  assert.equal(await jira.getCreateFieldMeta('P', 'Incident'), undefined);
+  assert.equal(calls, 2, 'a missing issue type is not cached');
+
+  (jira as any).client = { get: async () => ({ data: { issueTypes: [{ name: 'No id' }], isLast: true } }) };
+  assert.equal(await jira.getCreateFieldMeta('P', 'No id'), undefined);
+
+  for (const status of [403, 404, 500]) {
+    (jira as any).client = { get: async () => { throw { response: { status } }; } };
+    assert.equal(await jira.getCreateFieldMeta('P', 'Bug'), undefined, `HTTP ${status}`);
+  }
+  (jira as any).client = { get: async () => { throw new Error('socket hang up'); } };
+  assert.equal(await jira.getCreateFieldMeta('P', 'Bug'), undefined);
+
+  // The issue type list loads, the create screen of the type fails.
+  (jira as any).client = {
+    get: async (url: string) => {
+      if (url.endsWith('/issuetypes')) return { data: { issueTypes: [{ id: '1', name: 'Bug' }], isLast: true } };
+      throw { response: { status: 500 } };
+    }
+  };
+  assert.equal(await jira.getCreateFieldMeta('P', 'Bug'), undefined);
+
+  const limited = { response: { status: 429, headers: { 'retry-after': '30' } } };
+  (jira as any).client = { get: async () => { throw limited; } };
+  await assert.rejects(jira.getCreateFieldMeta('P', 'Bug'), (error: any) => error === limited);
+  (jira as any).client = {
+    get: async (url: string) => {
+      if (url.endsWith('/issuetypes')) return { data: { issueTypes: [{ id: '1', name: 'Bug' }], isLast: true } };
+      throw limited;
+    }
+  };
+  await assert.rejects(jira.getCreateFieldMeta('P', 'Bug'), (error: any) => error === limited);
+});
+
+test('getEditMeta rethrows a rate limit (429) but still returns {} for other failures', async () => {
+  const jira = client();
+  const limited = { response: { status: 429, headers: { 'retry-after': '12' } } };
+  (jira as any).client = { get: async () => { throw limited; } };
+  await assert.rejects(jira.getEditMeta('P-1'), (error: any) => error === limited);
+  assert.equal((jira as any).editMetaCache.has('P-1'), false);
+
+  for (const status of [403, 500]) {
+    (jira as any).client = { get: async () => { throw { response: { status } }; } };
+    assert.deepEqual(await jira.getEditMeta('P-1'), {}, `HTTP ${status}`);
+  }
+  (jira as any).client = { get: async () => ({ data: { fields: { customfield_1: { schema: { type: 'number' } } } } }) };
+  assert.deepEqual(await jira.getEditMeta('P-1'), { customfield_1: { schema: { type: 'number' } } });
+});

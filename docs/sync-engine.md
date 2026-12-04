@@ -249,9 +249,10 @@ export interface FieldMapping {
 
 Conversion follows field-specific logic and `valueMapping`; the former `transformType` property was removed. Behavior is:
 
-- Jira `description` is converted from ADF to HTML by field name.
-- Jira option objects expose their `value` or `name` when available.
+- Jira `description` is converted from ADF to HTML by field name. Other Jira ADF values (paragraph fields) become plain text in a Freshworks custom field and HTML elsewhere.
+- Jira option objects expose their `value` or `name` when available. A Jira user in a field mapped to Freshworks becomes its Freshworks agent id (`userMappings`, then the agent with the user's e-mail when `autoMapByEmail` is on; never `fallbackFreshUserId`); when no agent matches, the field is left out and a `SKIPPED` entry `Freshworks field value not written: …` is logged once per Jira change.
 - Non-empty values use `valueMapping` if provided.
+- Freshworks → Jira values are then shaped by the Jira field's schema (JFSHD-106, [`jiraFieldShaping.ts`](../src/services/sync/jiraFieldShaping.ts)), read from the issue's editmeta on an update and from the create screen of the rule's project and issue type on a create: a select option becomes `{ id }` of the allowed value matching by id, value or name (case-insensitive, also `Label (ID: x)`), a multi select a list of them, a user picker `{ accountId }` (a Freshworks agent id or e-mail found in `userMappings`, or a Jira account id; never the fallback account), a version or component `{ id }` or `{ name }`, a number a JSON number, a date `YYYY-MM-DD`, a date-time `YYYY-MM-DDTHH:mm:ss.SSS+0000` in UTC, labels a list, a paragraph field ADF, other text a string; an empty value clears the field. A value that cannot be written (not allowed, not a number or date, no mapped user, a label with a space) leaves only that field out, with a `SKIPPED` entry `Jira field value not written: <field> (<reason>)`; the job does not fail and the value is written again only after the next Freshworks change or a forced sync. When the screen metadata cannot be read, the values are sent as mapped with a `SKIPPED` diagnostic; a 429 on that read parks the job. A cascading select gets only its parent option. See [Project Pitfalls §9](project-pitfalls.md#9-freshworks--jira-field-values-are-shaped-by-the-jira-field-schema).
 - Freshworks values are read from root ticket properties or `custom_fields`. Description sync prefers HTML `description`, with `description_text` as a fallback. HTML descriptions are converted into structured ADF by the Jira client; plain-text descriptions keep paragraph/text ADF. Snapshots retain HTML; checksums and description diffs use normalized supported structure so real formatting changes are detected without treating equivalent HTML serialization as an edit.
 
 ### Lifecycle Controls
@@ -289,7 +290,7 @@ function extractIdAndLabel(str: string): { id?: string; label?: string } {
 
 #### Mapping Logic:
 - Without IDs, mapping is strictly directional: Jira→Fresh matches only `from` and returns `to`; Fresh→Jira matches only `to` and returns `from`. A value that matches only the opposite side passes through unchanged.
-- Jira array values (multi-select, labels, components) are unwrapped per element (`value`, else `name`) and `valueMapping` applies to each element; ADF documents in custom fields are converted to HTML. A mapping with `jiraField: "key"` sends the Jira issue key to Freshworks; Freshworks→Jira never writes `key`.
+- Jira array values (multi-select, labels, components) are unwrapped per element (`value`, else `name`) and `valueMapping` applies to each element; ADF documents in custom fields become plain text in a Freshworks custom field and HTML otherwise. A mapping with `jiraField: "key"` sends the Jira issue key to Freshworks; Freshworks→Jira never writes `key`.
 - If a mapping configuration contains `"Hardware Issue (ID: 52001)"` mapped to `"Hardware"`, [`valueMatches`](../src/services/sync/fieldMappers.ts) matches either the label `"Hardware Issue"` or the ID `"52001"`.
 - When syncing **Jira to Freshworks**:
   - If target mapping string contains an ID, the ID is chosen.
@@ -408,6 +409,7 @@ flowchart TD
 2. **Auto-Map by Email (`autoMapByEmail: true`)**:
    - Applies only to Jira → Freshworks: looks up a Freshworks agent via `freshClient.findAgentByEmail(jiraUser.emailAddress)`.
    - Freshworks → Jira uses only `userMappings` and `fallbackJiraAccountId`.
+   - User fields in field mappings (JFSHD-106) never use a fallback: Jira → Freshworks uses `userMappings`, then the e-mail lookup when `autoMapByEmail` is on; Freshworks → Jira uses `userMappings` (agent id or e-mail) or a value that already is a Jira account id. An unmatched user leaves the field out with a `SKIPPED` log entry ([Value Conversion](#value-conversion)).
    - Jira Cloud often hides `emailAddress` for privacy; the lookup is then skipped and explicit `userMappings` are needed.
 3. **Fallback Account**:
    If no match is found, the engine falls back to `fallbackFreshUserId` or `fallbackJiraAccountId`.
@@ -761,6 +763,7 @@ Following the reverse-engineered `JiraArtifactsComparator` pattern from commerci
 ### 15.2 Jira `/editmeta` Pre-flight Screen Validation
 - In Jira, attempting to update a custom field that does not belong to the target issue type's edit screen results in an immediate `HTTP 400 Bad Request`: `Field 'customfield_XXXXX' cannot be set. It is not on the appropriate screen, or unknown.`
 - [`JiraClient.validateFieldsAgainstEditMeta`](../src/services/jira/jiraClient.ts) queries `GET /rest/api/3/issue/{key}/editmeta` (cached in-memory for 5 minutes).
+- Before this check, the mapped values are shaped by the field schema of the same editmeta ([Value Conversion](#value-conversion)).
 - Any custom field not present on the issue's edit screen is gracefully dropped with a `SKIPPED` log entry, allowing remaining fields to be attempted. If metadata is unavailable or empty, fields pass through unchanged; pre-flight filtering does not guarantee every update succeeds.
 
 ### 15.3 Resilient Error Classification & Smart Backoff

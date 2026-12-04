@@ -4,7 +4,8 @@ import type { EntityFieldSnapshot, FieldMapping, IntegrationRule, FreshSyncEvent
 import { ScheduleDeferredError } from './scheduleHelper.js';
 import { assertWithinSchedule, cleanupCreationMarker, reportDiagnostic, skipSameSiteRecord, writeLinkArtifacts } from './handlerSteps.js';
 import { matchesFreshNewItem } from './freshRouting.js';
-import { buildFreshToJiraCreateInput, resolveFreshToJiraValues } from './ruleMapping.js';
+import { buildFreshToJiraCreateInput, resolveFreshToJiraValues, shapeFreshToJiraFields } from './ruleMapping.js';
+import { describeSkippedJiraFields, type JiraFieldMetaMap } from './jiraFieldShaping.js';
 import { createWithRecovery, needsCreationRecoveryReview, guardPendingCreationTarget, CREATION_RECOVERY_REVIEW_MESSAGE } from './creationRecovery.js';
 import { extractJiraCustomFields, findPreferredFieldMapping, isJiraIssueKeyField, jiraMappedStatus, mapCustomFieldsFreshToJira } from './fieldMappers.js';
 import { describeTriggerFilters, matchesTriggerFilters, resolveActiveTriggerFilters } from './triggerFilters.js';
@@ -38,6 +39,31 @@ async function recordReachedJiraStatus(ctx: SyncHandlerContext, jiraClient: Jira
   recordJiraWrite(link, integration, {}, undefined, hops[hops.length - 1], observed);
   if (pendingTarget) link.metadata = { ...link.metadata, pendingJiraTransition: pendingTarget };
   ctx.db.saveSyncLink(link);
+}
+
+/**
+ * Jira screen metadata through `read`; undefined when the screen could not be read, null when the client reads no
+ * metadata at all (test doubles), which leaves the values as mapped without a log entry.
+ */
+async function readJiraFieldMeta(jiraClient: JiraClient, read: (client: JiraClient) => Promise<JiraFieldMetaMap | undefined>): Promise<JiraFieldMetaMap | null | undefined> {
+  if (typeof jiraClient.getEditMeta !== 'function' || typeof jiraClient.getCreateFieldMeta !== 'function') return null;
+  const meta = await read(jiraClient);
+  return meta && Object.keys(meta).length ? meta : undefined;
+}
+
+/**
+ * Logs mapped fields left out because Jira cannot accept their value, and fields sent as mapped because no screen
+ * metadata could be read (JFSHD-106). Neither stops the other fields.
+ */
+function logJiraFieldShaping(ctx: SyncHandlerContext, event: FreshSyncEvent, integrationId: string, jiraKey: string | undefined, ticketId: number,
+  action: 'CREATE_ISSUE' | 'UPDATE_ISSUE', skipped: Array<{ field: string; reason: string }>, meta: JiraFieldMetaMap | null | undefined, sent: Record<string, any>): void {
+  const log = (message: string) => ctx.db.addLog({ id: crypto.randomUUID(), integrationId, jiraKey, freshId: ticketId,
+    triggerSource: event.triggerSource || 'POLLING', action, status: 'SKIPPED', message });
+  if (skipped.length > 0) log(describeSkippedJiraFields(skipped));
+  const unshaped = Object.keys(sent).filter(key => key.startsWith('customfield_'));
+  if (meta === undefined && unshaped.length > 0) {
+    log(`Jira ${action === 'CREATE_ISSUE' ? 'create' : 'edit'} screen metadata could not be read; sent ${unshaped.join(', ')} without shaping them by field type`);
+  }
 }
 
 export async function handleFreshEvent(ctx: SyncHandlerContext, event: FreshSyncEvent): Promise<boolean> {
@@ -393,12 +419,17 @@ export async function handleFreshEvent(ctx: SyncHandlerContext, event: FreshSync
 
     if (!link) {
       // --- CREATE ISSUE IN JIRA ---
+      // The create screen shapes the mapped values (JFSHD-106). Read before the same-site check below: no await may
+      // come between that check and the creation intent (Project Pitfalls §18).
+      const createMeta = Object.keys(mappedCustomFields.custom).length > 0 || integration.jiraCustomFieldForTicketId
+        ? await readJiraFieldMeta(jiraClient, client => client.getCreateFieldMeta(integration.jiraProjectKey, integration.jiraIssueType))
+        : undefined;
       guardPendingCreationTarget(ctx.db, 'FRESH_TO_JIRA', unstrippedDescription);
       // Again with no await before createWithRecovery begins its intent: a concurrent creation through a same-site
       // connection (bulk migration, manual link) has begun its intent or saved its link by now (Project Pitfalls §18).
       if (skipSameSiteRecord(ctx.db, event, integration.id, 'FRESH', freshConnectionId, String(ticketId))) return false;
       let recoveredCreation = false;
-      const built = buildFreshToJiraCreateInput(integration, ticketId, rawSubject, rawDescription, resolved);
+      const built = buildFreshToJiraCreateInput(integration, ticketId, rawSubject, rawDescription, resolved, createMeta ?? undefined);
       const { createSummary, createFields } = built;
       let description = built.description;
 
@@ -643,6 +674,8 @@ export async function handleFreshEvent(ctx: SyncHandlerContext, event: FreshSync
         status: 'SUCCESS',
         message: `Created Jira issue ${jiraKey} from Freshworks ticket #${ticketId}`
       });
+      // Once the issue exists, so a retried create does not name its skipped fields again.
+      logJiraFieldShaping(ctx, event, integration.id, jiraKey, ticketId, 'CREATE_ISSUE', built.skippedFields, createMeta, createFields);
       reportDiagnostic(event, 'SYNCED', `Created Jira issue ${jiraKey} from Freshworks ticket #${ticketId}`);
 
       if (!recoveredCreation) await ctx.syncFreshResources(ticket, jiraKey, newLinkId, jiraClient, freshClient, integration, event.triggerSource);
@@ -807,6 +840,17 @@ export async function handleFreshEvent(ctx: SyncHandlerContext, event: FreshSync
               fieldsToUpdate[integration.jiraCustomFieldForTicketId] = String(ticketId);
             }
           } catch (error) { warnSwallowed('Reading Jira issue to check the ticket-id custom field', link.jiraIssueKey, error); }
+        }
+
+        // Mapped values (and the ticket-id field) shaped by the issue's edit screen schema (JFSHD-106).
+        const shapedKeys = [...Object.keys(mappedCustomFields.custom || {}), integration.jiraCustomFieldForTicketId]
+          .filter((key): key is string => Boolean(key) && Object.hasOwn(fieldsToUpdate, key!));
+        if (shapedKeys.length > 0) {
+          const editMeta = await readJiraFieldMeta(jiraClient, client => client.getEditMeta(link!.jiraIssueKey));
+          const shaped = shapeFreshToJiraFields(integration, Object.fromEntries(shapedKeys.map(key => [key, fieldsToUpdate[key]])), editMeta ?? undefined);
+          for (const key of shapedKeys) delete fieldsToUpdate[key];
+          Object.assign(fieldsToUpdate, shaped.fields);
+          logJiraFieldShaping(ctx, event, integration.id, link.jiraIssueKey, ticketId, 'UPDATE_ISSUE', shaped.skipped, editMeta, shaped.fields);
         }
 
         // Pre-flight edit screen validation against /editmeta (Part 11)

@@ -13,7 +13,7 @@ export interface CreateMetaField {
   required: boolean;
   /** Jira fills the field itself when a create leaves it out. */
   hasDefaultValue: boolean;
-  schema?: { type?: string; custom?: string; items?: string };
+  schema?: { type?: string; custom?: string; items?: string; system?: string };
   allowedValues?: any[];
 }
 
@@ -32,6 +32,7 @@ export class JiraClient {
   private editMetaCache = new Map<string, { data: Record<string, any>; timestamp: number }>();
   private readonly EDIT_META_TTL_MS = 5 * 60 * 1000; // 5 minutes
   private readonly EDIT_META_MAX_ENTRIES = 200;
+  private createMetaCache = new Map<string, { data: Record<string, CreateMetaField>; timestamp: number }>();
   private metadataLists = new MetadataListCache();
 
   /** Where REST calls go: the site URL, or the Atlassian API gateway for scoped tokens (see `cloudId`). */
@@ -299,7 +300,9 @@ export class JiraClient {
       }
       this.editMetaCache.set(issueIdOrKey, { data: fields, timestamp: Date.now() });
       return fields;
-    } catch {
+    } catch (error: any) {
+      // A rate limit must park the job (Project Pitfalls §20); writing without the schema would send unshaped values.
+      if (error?.response?.status === 429) throw error;
       // If editmeta fails (e.g. permission or older Jira), return empty object so we don't block sync
       return {};
     }
@@ -632,6 +635,37 @@ export class JiraClient {
       priorities: prioritiesRes.data || [],
       issueTypes: projectRes.data?.issueTypes || []
     };
+  }
+
+  /**
+   * Create screen fields of the project's issue type with this name (case-insensitive), by field id, for shaping
+   * Freshworks -> Jira values on create (JFSHD-106). Cached for 5 minutes per project and issue type. Undefined
+   * when the issue type is not found or the screen cannot be read; a rate limit (429) is thrown (Project Pitfalls §20).
+   */
+  async getCreateFieldMeta(projectKey: string, issueTypeName: string): Promise<Record<string, CreateMetaField> | undefined> {
+    const cacheKey = `${projectKey}\u0000${issueTypeName.toLowerCase()}`;
+    const cached = this.createMetaCache.get(cacheKey);
+    if (cached && Date.now() - cached.timestamp < this.EDIT_META_TTL_MS) return cached.data;
+    try {
+      const issueTypes: any[] = [];
+      for (let startAt = 0, page = 0; page < 20; page++) {
+        const res = await this.client.get(`/rest/api/3/issue/createmeta/${encodeURIComponent(projectKey)}/issuetypes`, { params: { startAt, maxResults: 200 } });
+        const items: any[] = Array.isArray(res.data?.issueTypes) ? res.data.issueTypes : Array.isArray(res.data?.values) ? res.data.values : [];
+        issueTypes.push(...items);
+        if (!items.length || res.data?.isLast === true) break;
+        startAt += items.length;
+        if (typeof res.data?.total === 'number' && startAt >= res.data.total) break;
+      }
+      const issueType = issueTypes.find(type => String(type?.name ?? '').toLowerCase() === issueTypeName.toLowerCase());
+      if (!issueType?.id) return undefined;
+      const fields = Object.fromEntries((await this.getCreateMetaFields(projectKey, String(issueType.id))).map(field => [field.fieldId, field]));
+      if (this.createMetaCache.size >= this.EDIT_META_MAX_ENTRIES) this.createMetaCache.delete(this.createMetaCache.keys().next().value!);
+      this.createMetaCache.set(cacheKey, { data: fields, timestamp: Date.now() });
+      return fields;
+    } catch (error: any) {
+      if (error?.response?.status === 429) throw error;
+      return undefined;
+    }
   }
 
   /**

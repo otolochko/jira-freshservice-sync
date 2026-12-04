@@ -11,7 +11,7 @@ import { classifyFreshField } from './fieldMapping.js';
 import { addFreshResolveFields, closesFreshTicket } from './freshResolveFields.js';
 import { extractFreshCustomFields, findPreferredFieldMapping } from './fieldMappers.js';
 import { describeTriggerFilters, matchesTriggerFilters, resolveActiveTriggerFilters } from './triggerFilters.js';
-import { buildJiraBaseline, fieldsChangedSince, mappingSignatures, recordFreshWrite } from './linkSnapshots.js';
+import { buildJiraBaseline, fieldsChangedSince, jiraFieldMatches, mappingSignatures, recordFreshWrite } from './linkSnapshots.js';
 import { handleJiraSubtask } from './subtaskSync.js';
 import { freshDescriptionToWrite } from './descriptionImageSync.js';
 import { warnSwallowed, type SyncHandlerContext } from './handlerContext.js';
@@ -370,6 +370,20 @@ export async function handleJiraEvent(ctx: SyncHandlerContext, event: JiraSyncEv
     const isCreate = !link;
     const { mappedResponderId, mappedStatus, mappedPriority, mappedCustomFields } =
       await resolveJiraToFreshValues(integration, issue, freshClient, isCreate);
+    // A Jira user with no Freshworks agent leaves its field out (JFSHD-106). Named once per Jira change, only by a run
+    // that syncs fields (its baseline then advances), and on a create only once the ticket exists.
+    const previousJiraFields = link?.metadata?.jiraSnapshot?.customFields;
+    const newlySkipped = mappedCustomFields.skipped.filter(entry => {
+      const jiraField = integration.fieldMappings.find(m => m.freshField === entry.field && m.direction !== 'FRESH_TO_JIRA')?.jiraField;
+      return !previousJiraFields || !jiraField || event.forceFieldSync || !jiraFieldMatches(previousJiraFields[jiraField], currentJiraSnapshot.customFields?.[jiraField]);
+    });
+    const logSkippedFreshFields = (freshId: number, action: 'CREATE_TICKET' | 'UPDATE_TICKET') => {
+      if (newlySkipped.length === 0) return;
+      ctx.db.addLog({ id: crypto.randomUUID(), integrationId: integration.id, jiraKey, freshId, triggerSource: event.triggerSource || 'POLLING',
+        action, status: 'SKIPPED',
+        message: `Freshworks field value not written: ${newlySkipped.map(entry => `${entry.field} (${entry.reason})`).join('; ')}` });
+    };
+    if (link && !suppressFieldSync) logSkippedFreshFields(link.freshTicketId, 'UPDATE_TICKET');
 
     if (!link) {
       // --- CREATE TICKET IN FRESHSERVICE ---
@@ -457,6 +471,7 @@ export async function handleJiraEvent(ctx: SyncHandlerContext, event: JiraSyncEv
         status: 'SUCCESS',
         message: `Created Freshworks ticket #${freshTicketId} from Jira ${jiraKey}`
       });
+      logSkippedFreshFields(freshTicketId, 'CREATE_TICKET');
 
       if (!recoveredCreation) {
         await ctx.syncJiraResources(issue, jiraKey, freshTicketId, newLinkId, jiraClient, freshClient, integration, event.triggerSource, {
@@ -509,7 +524,7 @@ export async function handleJiraEvent(ctx: SyncHandlerContext, event: JiraSyncEv
             const key = mapping.jiraField;
             const canonical = key.replace(/^fields\./, '');
             const previous = Object.hasOwn(prevJiraSnapshot.customFields || {}, key) ? prevJiraSnapshot.customFields![key] : (canonical === 'summary' ? prevJiraSnapshot.summary : canonical === 'description' ? normalizeDescription(prevJiraSnapshot.description) : undefined);
-            return JSON.stringify(previous) !== JSON.stringify(currentJiraSnapshot.customFields?.[key]);
+            return !jiraFieldMatches(previous, currentJiraSnapshot.customFields?.[key]);
           };
           const summaryChanged = event.forceFieldSync || (summaryMapping ? mappingSourceChanged(summaryMapping) || jiraMappingChanged(summaryMapping.freshField) : prevJiraSnapshot.summary !== currentJiraSnapshot.summary);
           const descChanged = event.forceFieldSync || (descriptionMapping ? mappingSourceChanged(descriptionMapping) || jiraMappingChanged(descriptionMapping.freshField) : normalizeDescription(prevJiraSnapshot.description) !== descriptionState);
@@ -542,8 +557,7 @@ export async function handleJiraEvent(ctx: SyncHandlerContext, event: JiraSyncEv
               const jiraFieldKey = mapping?.jiraField;
               if (
                 (!heldStatusMapping(mapping) && (event.forceFieldSync || (mapping && jiraMappingChanged(mapping.freshField)) || !jiraFieldKey)) ||
-                JSON.stringify(prevJiraSnapshot.customFields?.[jiraFieldKey!]) !==
-                  JSON.stringify(currentJiraSnapshot.customFields?.[jiraFieldKey!])
+                !jiraFieldMatches(prevJiraSnapshot.customFields?.[jiraFieldKey!], currentJiraSnapshot.customFields?.[jiraFieldKey!])
               ) {
                 changedCustoms[freshKey] = freshVal;
               }

@@ -49,6 +49,13 @@ current remote state with that baseline via `normalizeDescription` / `fieldsChan
   would turn the next poll into a full update. A directed initial sync goes through the existing forced-sync
   path and its readback. Check: `src/tests/manualLinkEngine.test.ts` (two poll rounds in both directions and a
   sweep under every conflict policy write nothing; mapped artifact field; provider that rewrites content).
+- **Tolerant field comparison (JFSHD-106):** `jiraFieldMatches` (`linkSnapshots.ts`) treats a Jira value as unchanged
+  when Jira only rewrote it: expanded option, user and reference objects (extra keys; `self`, `avatarUrls`, `iconUrl`
+  ignored), lists in another order, `null`/`''`/`[]` and a missing value as the same empty value, the same instant in
+  another offset (`+0000`, `Z`, `+02:00`), ADF documents that render the same, and users by `accountId` alone. Jira →
+  Freshworks custom-field change detection (`jiraToFresh.ts`) uses it instead of comparing JSON text, so the stored
+  snapshots stay as read (raw) and existing links see no change after the upgrade. Check:
+  `src/tests/jiraFieldShaping.test.ts`, `src/tests/typedJiraFieldSync.test.ts`.
 
 ## 2. Duplicates: content coming back must be recognised
 
@@ -681,17 +688,72 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
   - **Check:** `src/services/polling/pollingService.ts` Freshworks loop; the partial cursor is set
     only when `lastUpdatedAt - OVERLAP_MS > since`, and the sweep is skipped for that cycle.
 
-## 9. Freshworks → Jira custom-field values are written raw
+## 9. Freshworks → Jira field values are shaped by the Jira field schema
 
-- **Rule:** `mapCustomFieldsFreshToJira` (`src/services/sync/fieldMappers.ts`) passes Freshworks values to Jira
-  unchanged (after `valueMapping`). Jira rejects raw strings for single/multi-select (`{ value }` objects),
-  paragraph fields on Cloud (ADF) and user pickers. Any helper that proposes mappings — the wizard's auto-map
-  (`src/services/setup/autoMapping.ts`), templates, importers — must not propose `FRESH_TO_JIRA` or
-  `BIDIRECTIONAL` for those Jira types until the engine formats them; auto-map downgrades selects to
-  `JIRA_TO_FRESH` and skips the rest. The rule editor warns about existing mappings of these types (§32).
-  - **Why:** a proposed bidirectional select mapping looks correct in the wizard but fails every Freshworks →
-    Jira update with HTTP 400.
-  - **Check:** `src/tests/autoMapping.test.ts` (select downgrade/skip and the type table).
+- **Rule:** `mapCustomFieldsFreshToJira` (`src/services/sync/fieldMappers.ts`) returns the Freshworks values after
+  `valueMapping`; before they are written, `shapeJiraFields` (`src/services/sync/jiraFieldShaping.ts`, JFSHD-106) turns
+  each one into the shape of the Jira field's `schema`. An update reads the issue's editmeta (`JiraClient.getEditMeta`);
+  a create reads the create screen of the rule's project and issue type (`JiraClient.getCreateFieldMeta`, cached for 5
+  minutes) before the same-site check, because no await may come between that check and the creation intent (§18). The
+  handler (`freshToJira.ts`) and the rule preview call the same `shapeFreshToJiraFields` (`ruleMapping.ts`, §10). The
+  shapes, also for the rule's `jiraCustomFieldForTicketId`:
+  - single select and cascading select (`option`, `option-with-child`): `{ id }` of the allowed value that matches by
+    id, value or name, case-insensitively (also `Label (ID: x)` from a value mapping); `{ value }` when the screen lists
+    no allowed values. Multi select (`array` of `option`) is a list of these. Versions and components: `{ id }`, or
+    `{ name }` without allowed values;
+  - user picker (`user`, `array` of `user`): `{ accountId }` from `resolveFreshValueToJiraAccount` (`userMapping.ts`):
+    a Freshworks agent id or e-mail found in `userSync.userMappings` (`freshUserId`, `freshEmail` or `jiraEmail`), or a
+    value that already is a Jira account id. `fallbackJiraAccountId` is never used here, so an unmatched value never
+    overwrites a real user. An explicit assignee mapping resolves an agent id or e-mail the same way, otherwise it reads
+    an account id or `Name (ID: accountId)` as before;
+  - number: a JSON number; date: `YYYY-MM-DD`; date-time: `YYYY-MM-DDTHH:mm:ss.SSS+0000` in UTC (a date alone is
+    midnight UTC);
+  - labels (system `labels` or a `:labels` custom field): a list, a label with a space is not written; another list of
+    text (`array` of `string`, e.g. an app field): a list of strings; paragraph (`:textarea`) and the system `environment` field: ADF
+    (`descriptionToAdf`); other text fields: a string (a list of plain values joined with `, `);
+  - an empty value clears the field (`[]` for a list, `null` otherwise); list duplicates are dropped; a schema type
+    the module does not know, and a field without a schema in the metadata, keep the value as mapped.
+- **Invalid values skip only their field:** a value that is not allowed, not a number or date, an unmatched user, a
+  label with whitespace, or a list or object where one value is expected leaves that field out (a list skips when one of
+  its items does); the other fields are still written, and a `SKIPPED` entry `Jira field value not written: <field> (<reason>)`
+  names it. The job does not fail and nothing is kept pending: the Freshworks baseline advances, so the value reaches
+  Jira only after the next Freshworks change of the field or a forced sync (Resync, or a push on the Synced issues page).
+- **Metadata that cannot be read:** when editmeta answers `{}` or the create screen cannot be read (permissions, an
+  unknown issue type, older Jira), the values are sent as mapped and a `SKIPPED` entry `Jira edit|create screen metadata
+  could not be read; sent … without shaping them by field type` is written; Jira may then reject them. A 429 on either
+  read is thrown, so the job is parked like any rate limit (§20) instead of writing unshaped values.
+- **Jira → Freshworks:** a Jira user in a mapped field becomes its Freshworks agent id
+  (`resolveJiraUserToFreshAgentStrict`: `userMappings`, then the agent with the user's e-mail when `autoMapByEmail` is
+  on; never `fallbackFreshUserId`). A field whose user has no agent is left out with a `SKIPPED` entry `Freshworks field
+  value not written: …`, logged once per Jira change of the field (or forced sync), not on every poll. A Jira ADF value
+  written into a Freshworks custom field becomes plain text (`adfToText`); `description` keeps HTML. An empty Jira
+  value clears a Freshworks `custom_text` or `custom_paragraph` field with `''`, because Freshdesk rejects `null` for
+  them with HTTP 400 (checked on a sandbox; it reads both back as `null`). The field types come from
+  `FreshClient.getTicketFieldTypes` (the ticket field catalogue, cached 60 seconds) and are read only when a mapped
+  value is `null`; when they cannot be read the value stays `null`.
+- **Proposals and warnings:** helpers that propose mappings (the wizard's auto-map in
+  `src/services/setup/autoMapping.ts`, templates, importers) propose only pairs the engine writes in the proposed
+  direction. Auto-map proposes text, number, single select, paragraph and date pairs in the rule direction, a Jira multi
+  select with a Freshworks dropdown Freshworks → Jira only (Jira → Freshworks would write a list into one dropdown), and
+  skips date-time, user and cascading fields. The rule editor warns about types written only in part (§32).
+- **Why:** Jira Cloud REST v3 rejects raw strings for selects, user pickers, paragraphs (ADF), labels with spaces,
+  numbers sent as text and dates in other formats with HTTP 400, which failed every Freshworks → Jira create or update
+  of the pair, not just the field. HTML in a Freshworks custom text field shows its tags.
+- **Known remainders:** a cascading select gets only its parent option (one Freshworks field holds no child).
+  A Jira paragraph paired both ways with a Freshworks paragraph is lossy (§3): Jira → Freshworks writes `adfToText`
+  (marks dropped, links as `text (url)`, images as `[Image: X]`), and the next Freshworks → Jira write of that field
+  (an edit of the Freshworks field, a forced sync or a push from Freshworks) puts the flat text back into Jira,
+  replacing its images and formatting with text.
+  Date-times are written to the millisecond in UTC (a value without an offset is read as UTC). A Freshworks e-mail
+  that is not in the user mappings is not looked up in Jira (no user search API). Fields not on the issue's edit screen
+  are still dropped by `validateFieldsAgainstEditMeta` (§15.2 of Sync Engine), although Jira Cloud may accept some of
+  them. Of the Freshworks field types auto-map uses, `custom_date` and `custom_multi_select` were checked against the
+  Freshdesk admin ticket field API only (a multi select needs a plan that has it); Freshservice was not checked.
+- **Check:** `src/tests/jiraFieldShaping.test.ts` (each schema type, skips, empty values, user resolution),
+  `src/tests/typedJiraFieldSync.test.ts` (create and update shaping in the handler, skipped fields logged and the
+  others written, unreadable metadata, 429, Jira users and ADF into Freshworks), `src/tests/autoMapping.test.ts`
+  (the type table and directions), `src/tests/dashboardWizardDraft.test.ts` (the field-type warnings) and
+  `src/tests/rulePreview.test.ts` (the same shaping and `Not written:` reasons in the preview).
 
 ## 10. Rule preview must not re-implement mapping
 
@@ -1927,11 +1989,13 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
   (`src/web/wizardWarnings.ts`, JFSHD-120), shown at the top of the Statuses, Priorities and Fields stages and counted in
   the footer. They only inform: Save is never blocked or confirmed. Each check restates a runtime rule, so a change to
   that rule updates the module in the same change:
-  - **Field types** (§9, `mapCustomFieldsFreshToJira` in `fieldMappers.ts`): a mapping that writes Freshworks → Jira (rule
-    and mapping not Jira → Freshworks only, not off on both create and update) into a Jira single select, cascading
-    select, multi select, user picker or paragraph (`:textarea`) field. Targets the engine shapes or skips (summary,
+  - **Field types** (§9, `shapeJiraFieldValue` in `jiraFieldShaping.ts`): a mapping that writes Freshworks → Jira (rule
+    and mapping not Jira → Freshworks only, not off on both create and update) into a Jira field the engine writes only in
+    part: a cascading select (only the parent option is written) and, for a rule without user mappings, a user picker
+    (only a value that already is a Jira account id can be written). Single and multi selects, paragraphs and user
+    pickers with user mappings are shaped and not warned. Targets the engine writes by its own rules (summary,
     description, priority, assignee, status, key) and fields without a known schema are not checked. When the engine
-    starts formatting a type, remove it from `rawRejectedKind`.
+    starts writing a type in full, remove it from `partlyWrittenKind`.
   - **Required create fields** (`buildFreshToJiraCreateInput` in `ruleMapping.ts`, the create call of `freshToJira.ts`,
     `JiraClient.createIssue`): fields of `GET /api/jira/createmeta` that are `required` without `hasDefaultValue` and
     that a Freshworks → Jira create leaves empty. `FILLED_ON_CREATE` lists what the create always sends or Jira handles

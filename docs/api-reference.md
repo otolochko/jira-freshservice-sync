@@ -2037,11 +2037,11 @@ Suggests mappings for a rule from live metadata. Nothing is saved; the wizard ad
 - **Response `(200 OK)`**: every suggestion carries a human-readable `reason`.
   ```json
   {
-    "fieldMappings": [ { "jiraField": "customfield_10050", "freshField": "cf_tier", "direction": "JIRA_TO_FRESH",
+    "fieldMappings": [ { "jiraField": "customfield_10050", "freshField": "cf_tier", "direction": "BIDIRECTIONAL",
                          "syncOnCreate": true, "syncOnUpdate": true, "valueMapping": [ { "from": "Bronze plan", "to": "Bronze-plan" } ], "reason": "..." } ],
     "statusMappings": [ { "jiraStatus": "To Do", "freshStatus": "2", "isCreationDefault": true, "reason": "..." } ],
     "priorityMappings": [ { "jiraPriority": "Highest", "freshPriority": 4, "reason": "..." } ],
-    "skipped": [ { "side": "both", "field": "customfield_10060", "reason": "\"Due\": type not auto-mappable (...); map manually" } ]
+    "skipped": [ { "side": "both", "field": "customfield_10060", "reason": "\"Approver\": type not auto-mappable (...); map manually" } ]
   }
   ```
 - **Response `(400)`**: a connection id of the wrong type, or `Issue type "X" is not available in project KEY`. Provider failures return `500` with a sanitized message.

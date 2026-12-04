@@ -202,17 +202,47 @@ export function storedJiraDescription(written: any, observed?: JiraIssue): any {
   return render(written) === render(stored) ? stored : written;
 }
 
-/** Returns true when an observed Jira field value still matches what we wrote, supporting expanded option objects and arrays. */
+/** Provider links and pictures that change with the connection's address or the user's profile, never with the value. */
+const VOLATILE_KEYS = new Set(['self', 'avatarUrls', 'iconUrl']);
+
+const isEmptyFieldValue = (value: unknown): boolean => value === null || value === undefined || (Array.isArray(value) && value.length === 0);
+
+const isAdfDoc = (value: unknown): boolean =>
+  value !== null && typeof value === 'object' && (value as any).type === 'doc' && Array.isArray((value as any).content);
+
+/** Jira's datetime form (`2026-12-04T10:00:00.000+0000`, also `Z` or `+02:00`); a date alone is not one. */
+const DATETIME = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})$/;
+const instant = (text: string): number => Date.parse(text.replace(/([+-]\d{2})(\d{2})$/, '$1:$2'));
+
+/**
+ * Returns true when an observed Jira field value still matches what we wrote (or a stored baseline still matches
+ * the current value). Tolerates the ways Jira rewrites a value on save (JFSHD-106, Project Pitfalls §1): expanded
+ * option, user and reference objects (extra keys, `self` and avatar links), list order, `null` for an emptied
+ * list, the same instant in another offset, and ADF documents that render the same.
+ */
 export function jiraFieldMatches(expected: unknown, actual: unknown): boolean {
-  if (expected === null) return actual === null;
+  // A missing baseline is the empty value: it matches nothing that holds a value (an option, a user, a document).
+  if (expected === undefined || expected === null || expected === '' || (Array.isArray(expected) && expected.length === 0)) return isEmptyFieldValue(actual) || actual === '';
   if (Array.isArray(expected)) {
-    return Array.isArray(actual) && actual.length === expected.length &&
-      expected.every((item, index) => jiraFieldMatches(item, actual[index]));
+    if (!Array.isArray(actual) || actual.length !== expected.length) return false;
+    // Order-free: each expected item claims a different actual item.
+    const unclaimed = [...actual];
+    return expected.every(item => {
+      const index = unclaimed.findIndex(candidate => jiraFieldMatches(item, candidate));
+      if (index < 0) return false;
+      unclaimed.splice(index, 1);
+      return true;
+    });
   }
   if (typeof expected === 'object' && expected !== null) {
     if (actual == null || typeof actual !== 'object' || Array.isArray(actual)) return false;
+    if (isAdfDoc(expected) && isAdfDoc(actual)) return normalizeDescription(adfToHtml(expected)) === normalizeDescription(adfToHtml(actual));
     const record = actual as Record<string, unknown>;
-    return Object.entries(expected).every(([part, value]) => jiraFieldMatches(value, record[part]));
+    if (typeof (expected as any).accountId === 'string') return (expected as any).accountId === record.accountId;
+    return Object.entries(expected).every(([part, value]) => VOLATILE_KEYS.has(part) || jiraFieldMatches(value, record[part]));
+  }
+  if (typeof expected === 'string' && typeof actual === 'string' && DATETIME.test(expected) && DATETIME.test(actual)) {
+    return instant(expected) === instant(actual);
   }
   if (actual === expected) return true;
   if (actual != null && typeof actual === 'object' && !Array.isArray(actual)) {

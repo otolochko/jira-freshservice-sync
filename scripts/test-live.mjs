@@ -7,9 +7,9 @@ import { createRequire } from 'node:module';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { fieldScenario, runFieldScenario, UnsupportedFieldCheck } from './live-field-checks.mjs';
+import { customFieldChecks, customFieldQuiet, customFieldScenarios, customFieldTypes, fieldScenario, runFieldScenario, UnsupportedFieldCheck } from './live-field-checks.mjs';
 import { CommentCheckError, runCommentScenario, verifyCommentAuthors } from './live-comment-checks.mjs';
-import { deleteScenarioLinks, imageNextToTextCheck, imageNextToTextScenario, mediaChecks, mediaScenarioRunner, mediaStagingAllowed } from './live-media-checks.mjs';
+import { deleteScenarioLinks, imageNextToTextCheck, imageNextToTextScenario, mediaChecks, mediaScenarioRunner, mediaStagingAllowed, pairJobs } from './live-media-checks.mjs';
 import { loadSandboxProfile, assertSandboxTargets, acquireSandboxLock, validateFreshPlatform } from './live-test-profile.mjs';
 import { listConnections, selectConnection, loadConnection, selectSandboxCommentAuthors } from './live-connections.mjs';
 
@@ -52,6 +52,8 @@ if (media) {
   keep = true;
   checks.splice(checks.indexOf('jira_priority_to_fresh'), 0, ...mediaChecks.map(spec => spec.name));
 }
+// Optional typed custom field checks (JFSHD-106): skipped without a suitable mapping, never required.
+checks.splice(checks.indexOf('jira_priority_to_fresh'), 0, ...customFieldChecks);
 if ((resyncWholeRule || editNextToImage) && !imageNextToText) throw new Error('--resync-whole-rule and --edit-next-to-image require --image-next-to-text');
 if (imageNextToText) {
   if (!sandbox) throw new Error('--image-next-to-text requires --sandbox');
@@ -85,7 +87,7 @@ dbPath = path.resolve(root, dbPath || setting('DB_PATH') || './data/sync.db');
 const dist = path.join(root, 'dist/services');
 const settingsCryptoPath = path.join(root, 'dist/db/settingsCrypto.js');
 if (!fs.existsSync(path.join(dist, 'jira/jiraClient.js')) || !fs.existsSync(path.join(dist, 'freshservice/freshClient.js')) || !fs.existsSync(settingsCryptoPath)) throw new Error('Compiled provider clients missing; run npm run build first');
-const [{ JiraClient }, { FreshClient }, { isWithinSchedule }, { InlineImageService }, { closesFreshTicket, addFreshResolveFields }, { decryptSetting, deriveSettingsKey, isEncryptedSetting }, { adfToText, htmlToAdf, textToAdf }, { matchesTriggerFilters }] = await Promise.all([
+const [{ JiraClient }, { FreshClient }, { isWithinSchedule }, { InlineImageService }, { closesFreshTicket, addFreshResolveFields }, { decryptSetting, deriveSettingsKey, isEncryptedSetting }, { adfToText, htmlToAdf, textToAdf }, { matchesTriggerFilters }, { classifyFreshField }] = await Promise.all([
   import(pathToFileURL(path.join(dist, 'jira/jiraClient.js')).href),
   import(pathToFileURL(path.join(dist, 'freshservice/freshClient.js')).href),
   import(pathToFileURL(path.join(dist, 'sync/scheduleHelper.js')).href),
@@ -93,7 +95,8 @@ const [{ JiraClient }, { FreshClient }, { isWithinSchedule }, { InlineImageServi
   import(pathToFileURL(path.join(dist, 'sync/freshResolveFields.js')).href),
   import(pathToFileURL(settingsCryptoPath).href),
   import(pathToFileURL(path.join(dist, 'jira/adfHelper.js')).href),
-  import(pathToFileURL(path.join(dist, 'sync/triggerFilters.js')).href)
+  import(pathToFileURL(path.join(dist, 'sync/triggerFilters.js')).href),
+  import(pathToFileURL(path.join(dist, 'sync/fieldMapping.js')).href)
 ]);
 const Database = require('better-sqlite3');
 const sqlite = new Database(dbPath, { readonly: true, fileMustExist: true });
@@ -167,7 +170,9 @@ const safeErrorMessages = {
   COMMENT_SOURCE_TIMEOUT: 'The original comment could not be verified before the deadline.',
   COMMENT_DESTINATION_TIMEOUT: 'The synchronized copy could not be verified before the deadline.',
   COMMENT_REPLAY_TIMEOUT: 'The original and its copy could not be verified after replay.',
-  COMMENT_OPERATION_FAILED: 'A provider operation or manual sync failed during the comment check.'
+  COMMENT_OPERATION_FAILED: 'A provider operation or manual sync failed during the comment check.',
+  CUSTOM_FIELD_JOB_FAILED: 'A job of the pair failed while the typed custom field check waited for polling; see steps.',
+  CUSTOM_FIELD_NOT_QUIET: 'A polled job wrote the custom field again, or a value changed, after the field was synced; see steps.'
 };
 const safeError = e => ({ name: typeof e?.name === 'string' ? e.name.slice(0, 80) : 'Error', status: Number(e?.response?.status || e?.status) || undefined,
   code: typeof e?.code === 'string' && /^[\w-]{1,40}$/.test(e.code) ? e.code : undefined,
@@ -511,6 +516,83 @@ try {
       });
     }
   }
+  // Values of the field checks: numbers compare as numbers, everything else as case-insensitive text.
+  const equalValue = (a, b) => typeof a === 'number' || typeof b === 'number'
+    ? Number(a) === Number(b) : String(a ?? '').toLowerCase() === String(b ?? '').toLowerCase();
+  const waitSource = async (expected, read) => {
+    const until = Math.min(deadline, Date.now() + 30000);
+    for (;;) {
+      checkAbort(); if (equalValue(await read(), expected)) return;
+      if (Date.now() >= until) throw Object.assign(new Error('Source value not observed'), { code: 'MAPPING_VALUE_NOT_OBSERVED' });
+      await sleep(Math.min(1000, Math.max(1, deadline - Date.now())));
+    }
+  };
+  const waitMapped = async (source, target, getSource, getTarget) => {
+    const until = Math.min(deadline, Date.now() + 30000);
+    for (;;) {
+      checkAbort();
+      if (!equalValue(await getSource(), source)) throw Object.assign(new Error('Source changed'), { code: 'SOURCE_CHANGED_DURING_TEST' });
+      if (equalValue(await getTarget(), target)) {
+        if (!equalValue(await getSource(), source)) throw Object.assign(new Error('Source changed'), { code: 'SOURCE_CHANGED_DURING_TEST' });
+        return;
+      }
+      if (Date.now() >= until) throw Object.assign(new Error('Mapped value not observed'), { code: 'MAPPING_VALUE_NOT_OBSERVED' });
+      await sleep(Math.min(1000, Math.max(1, deadline - Date.now())));
+    }
+  };
+  // Typed custom fields (JFSHD-106): optional, skipped without a suitable mapping. Before the status checks, which can close the pair.
+  let customScenarios;
+  for (const type of customFieldTypes) {
+    const name = `fresh_custom_${type}_to_jira`;
+    await runCheck(name, async () => {
+      needPair();
+      // Optional: never take the time the required priority and status checks after it need.
+      if (deadline - Date.now() < (3 * (Number(rule.pollingIntervalSeconds) || 120) + 120) * 1000) skip('Not enough time left before the required checks; raise --timeout');
+      if (!customScenarios) {
+        customScenarios = customFieldScenarios(rule, await jira.getEditMeta(jiraKey), { prefix, classifyFreshField });
+        for (const entry of customScenarios.filter(entry => entry.jiraField && !entry.type)) report.limitations.push(`Typed custom field check: ${entry.jiraField} (${entry.reason})`);
+      }
+      const entries = customScenarios.filter(entry => !entry.jiraField || entry.type === type);
+      const scenarios = entries.filter(entry => !entry.reason);
+      if (!scenarios.length) skip(entries.find(entry => entry.reason)?.reason || `No Freshworks -> Jira mapping to a Jira ${type} field`);
+      const steps = [];
+      report.checks[name] = { status: 'running', steps }; persist();
+      const since = Date.now();
+      const readTicket = () => fresh.getTicket(freshId);
+      const readIssue = async () => (await jira.getIssue(jiraKey)).fields;
+      let incomplete = false;
+      for (const scenario of scenarios) {
+        const field = { jiraField: scenario.jiraField, freshField: scenario.freshField, steps: [] };
+        steps.push(field); persist();
+        const failures = await runFieldScenario({ mappings: scenario.mappings, checkAbort, waitSource, waitMapped,
+          readSource: async () => scenario.readFresh(await readTicket()), readTarget: async () => scenario.readJira(await readIssue()),
+          writeSource: async value => { checkAbort(); await fresh.updateTicket(freshId, scenario.freshUpdate(value)); },
+          sync: () => manual({ freshTicketId: freshId }),
+          record: step => { if (!field.steps.includes(step)) field.steps.push(step); persist(); } });
+        if (failures.length) incomplete = true;
+      }
+      if (incomplete) throw Object.assign(new Error('One or more values could not be verified'), { code: 'MAPPING_CHECK_INCOMPLETE' });
+      // No echo: two polling cycles later no job of the pair lists the field and both values are unchanged.
+      const notChecked = manualOnly ? 'Polling disabled with --manual-only'
+        : (await api('GET', '/settings/maintenance')).paused ? 'Maintenance pause holds polling'
+          : !isWithinSchedule(rule, new Date()).allowed ? 'Rule is outside its UTC operating schedule' : undefined;
+      if (notChecked) { steps.push({ step: 'no_echo', status: 'not_checked', reason: notChecked }); return { steps }; }
+      const quiet = await customFieldQuiet({ api, integrationId, pair: { jiraKey, freshId, integrationId },
+        directions: rule.direction === 'BIDIRECTIONAL' ? ['JIRA_TO_FRESH', 'FRESH_TO_JIRA'] : [rule.direction],
+        since, settledAt: Date.now(), exclude: new Set(report.jobs.map(job => job.id)),
+        echoFields: { jira: scenarios.flatMap(scenario => scenario.echoFields.jira), fresh: [...new Set(scenarios.flatMap(scenario => scenario.echoFields.fresh))] },
+        pause: () => sleep(Math.min(1000, Math.max(1, deadline - Date.now()))), checkAbort, pairJobs });
+      const ticket = await readTicket(), issue = await readIssue();
+      const changed = scenarios.filter((scenario, index) => {
+        const last = steps[index].steps.at(-1);
+        return !equalValue(scenario.readFresh(ticket), last.source) || !equalValue(scenario.readJira(issue), last.target);
+      }).map(scenario => scenario.jiraField);
+      steps.push({ step: 'no_echo', ...quiet, changed }); persist();
+      if (quiet.failedJobs.length) throw Object.assign(new Error('Job of the pair failed'), { code: 'CUSTOM_FIELD_JOB_FAILED' });
+      if (quiet.echoes.length || changed.length) throw Object.assign(new Error('Custom field written again'), { code: 'CUSTOM_FIELD_NOT_QUIET' });
+      return { steps };
+    });
+  }
   // Status changes come last: some workflows close the fixture and restrict further edits.
   for (const [name, field, direction] of [
     ['jira_priority_to_fresh', 'priority', 'JIRA_TO_FRESH'],
@@ -528,8 +610,6 @@ try {
       const readFresh = async () => Number((await fresh.getTicket(freshId))[field]);
       const readSource = jiraOrigin ? readJira : readFresh;
       const readTarget = jiraOrigin ? readFresh : readJira;
-      const equalValue = (a, b) => typeof a === 'number' || typeof b === 'number'
-        ? Number(a) === Number(b) : String(a ?? '').toLowerCase() === String(b ?? '').toLowerCase();
       const writeSource = async value => {
         checkAbort();
         if (!jiraOrigin) {
@@ -556,27 +636,6 @@ try {
           const transition = transitions.find(item => String(item.to?.name || '').toLowerCase() === String(value).toLowerCase());
           if (!transition) throw new UnsupportedFieldCheck('Jira status is unreachable from the current workflow state');
           await jira.client.post(`/rest/api/3/issue/${encodeURIComponent(jiraKey)}/transitions`, { transition: { id: transition.id } });
-        }
-      };
-      const waitSource = async (expected, read) => {
-        const until = Math.min(deadline, Date.now() + 30000);
-        for (;;) {
-          checkAbort(); if (equalValue(await read(), expected)) return;
-          if (Date.now() >= until) throw Object.assign(new Error('Source value not observed'), { code: 'MAPPING_VALUE_NOT_OBSERVED' });
-          await sleep(Math.min(1000, Math.max(1, deadline - Date.now())));
-        }
-      };
-      const waitMapped = async (source, target, getSource, getTarget) => {
-        const until = Math.min(deadline, Date.now() + 30000);
-        for (;;) {
-          checkAbort();
-          if (!equalValue(await getSource(), source)) throw Object.assign(new Error('Source changed'), { code: 'SOURCE_CHANGED_DURING_TEST' });
-          if (equalValue(await getTarget(), target)) {
-            if (!equalValue(await getSource(), source)) throw Object.assign(new Error('Source changed'), { code: 'SOURCE_CHANGED_DURING_TEST' });
-            return;
-          }
-          if (Date.now() >= until) throw Object.assign(new Error('Mapped value not observed'), { code: 'MAPPING_VALUE_NOT_OBSERVED' });
-          await sleep(Math.min(1000, Math.max(1, deadline - Date.now())));
         }
       };
       const steps = [];
@@ -633,7 +692,7 @@ finally {
     persist();
   }
   report.interrupted = interrupted; report.finishedAt = new Date().toISOString(); persist();
-  const requiredChecks = selectedChecks.filter(name => name !== 'fresh_inline_metadata_download' && (commentConnections || name !== 'bot_comments_and_private_notes'));
+  const requiredChecks = selectedChecks.filter(name => name !== 'fresh_inline_metadata_download' && !customFieldChecks.includes(name) && (commentConnections || name !== 'bot_comments_and_private_notes'));
   if (sandbox) {
     report.requiredChecks = requiredChecks;
     report.requiredChecksPassed = requiredChecks.every(name => report.checks[name]?.status === 'passed');

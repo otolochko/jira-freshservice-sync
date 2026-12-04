@@ -1,9 +1,10 @@
 /** Field extraction and Jira/Freshworks custom-field mapping helpers. */
-import { adfToHtml, normalizeDescription, stripCreationMarkersHtml } from '../jira/adfHelper.js';
+import { adfToHtml, adfToText, normalizeDescription, stripCreationMarkersHtml } from '../jira/adfHelper.js';
 import type { FieldMapping, FreshTicket, IntegrationRule, JiraIssueFields, ValueMapping } from '../../types/index.js';
 import { classifyFreshField } from './fieldMapping.js';
 
-function extractIdAndLabel(str: string): { id?: string; label?: string } {
+/** Splits a value-mapping entry such as `Gold (ID: 10257)` into its label and id. */
+export function extractIdAndLabel(str: string): { id?: string; label?: string } {
   if (!str) return {};
   const match = String(str).match(/^(.*?)\s*\(ID:\s*([^)]+)\)\s*$/i);
   if (match) {
@@ -216,13 +217,32 @@ export function extractFreshCustomFields(ticket: Partial<FreshTicket> | undefine
   return custom;
 }
 
+/** Account ids of the Jira users held by fields that `integration` maps Jira -> Freshworks, for `freshAgents`. */
+export function mappedJiraUsers(integration: IntegrationRule, jiraFields: JiraIssueFields): Map<string, any> {
+  const users = new Map<string, any>();
+  for (const mapping of integration.fieldMappings) {
+    if (mapping.direction === 'FRESH_TO_JIRA') continue;
+    const value = extractFieldValue(jiraFields, mapping.jiraField);
+    for (const item of Array.isArray(value) ? value : [value]) {
+      if (item && typeof item === 'object' && typeof item.accountId === 'string') users.set(item.accountId, item);
+    }
+  }
+  return users;
+}
+
+/**
+ * Jira fields shaped for Freshworks. `freshAgents` holds the Freshworks agent of each Jira account id the mapped
+ * fields hold (`undefined` when none matches); a Jira user becomes that agent id, and a field whose user has none
+ * is left out and named in `skipped` (JFSHD-106).
+ */
 export function mapCustomFieldsJiraToFresh(
   integration: IntegrationRule,
   jiraFields: JiraIssueFields,
   isCreate: boolean = false,
-  issueKey?: string
-): { subject?: string; description?: string; standard: Record<string, any>; custom: Record<string, any> } {
-  const res: { subject?: string; description?: string; standard: Record<string, any>; custom: Record<string, any> } = { standard: {}, custom: {} };
+  issueKey?: string,
+  freshAgents: Map<string, number | undefined> = new Map()
+): { subject?: string; description?: string; standard: Record<string, any>; custom: Record<string, any>; skipped: Array<{ field: string; reason: string }> } {
+  const res: { subject?: string; description?: string; standard: Record<string, any>; custom: Record<string, any>; skipped: Array<{ field: string; reason: string }> } = { standard: {}, custom: {}, skipped: [] };
 
   for (const mapping of integration.fieldMappings) {
     if (mapping.direction === 'FRESH_TO_JIRA') continue;
@@ -235,19 +255,31 @@ export function mapCustomFieldsJiraToFresh(
     if (isJiraIssueKeyField(mapping.jiraField) && issueKey) val = issueKey;
     if (val === undefined && isJiraIssueKeyField(mapping.jiraField) && jiraFields['key']) val = jiraFields['key'];
 
+    let unmatchedUser: string | undefined;
     const unwrap = (v: any): any => {
+      if (typeof v === 'object' && v !== null && typeof v.accountId === 'string') {
+        const agent = freshAgents.get(v.accountId);
+        if (agent === undefined) unmatchedUser ??= String(v.displayName ?? v.accountId);
+        return agent;
+      }
       if (typeof v === 'object' && v !== null && v.value !== undefined) return v.value;
       if (typeof v === 'object' && v !== null && v.name !== undefined) return v.name;
       return v;
     };
+    const freshTarget = classifyFreshField(mapping.freshField);
     if (mapping.jiraField.replace(/^fields\./, '') === 'description') {
       val = stripCreationMarkersHtml(adfToHtml(val));
     } else if (val && typeof val === 'object' && val.type === 'doc' && Array.isArray(val.content)) {
-      val = adfToHtml(val);
+      // A Freshworks custom paragraph field holds plain text; HTML would show its tags (JFSHD-106).
+      val = freshTarget.kind === 'custom' && mapping.freshField !== 'description' ? adfToText(val).replace(/\n+$/, '') : adfToHtml(val);
     } else if (Array.isArray(val)) {
       val = val.map(unwrap);
     } else {
       val = unwrap(val);
+    }
+    if (unmatchedUser !== undefined) {
+      res.skipped.push({ field: mapping.freshField, reason: `no Freshworks agent is mapped to Jira user ${JSON.stringify(unmatchedUser)}` });
+      continue;
     }
 
     if (val === undefined || val === null || val === '') {
@@ -266,8 +298,7 @@ export function mapCustomFieldsJiraToFresh(
     if (mapping.freshField === 'subject' || mapping.freshField === 'title') res.subject = val;
     else if (mapping.freshField === 'description') res.description = val;
     else if (val !== undefined) {
-      const field = classifyFreshField(mapping.freshField);
-      res[field.kind][field.key] = val;
+      res[freshTarget.kind][freshTarget.key] = val;
     }
   }
 
