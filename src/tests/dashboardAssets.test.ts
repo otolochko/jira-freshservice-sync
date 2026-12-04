@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync } from 'node:fs';
+import path from 'node:path';
 import { test } from 'node:test';
 import vm from 'node:vm';
 import { Parser } from 'htmlparser2';
@@ -221,5 +222,17 @@ test('no page needs inline script: no inline handlers or javascript: URLs', () =
     assert.deepEqual(handlers, [], page);
     const inline = [...readFileSync(page, 'utf8').matchAll(/<script(?![^>]*\ssrc=)[^>]*>/g)].map(m => m[0]);
     assert.deepEqual(inline, [], `${page}: every <script> has a src`);
+  }
+});
+
+test('every vendored package directory includes a non-empty license file', () => {
+  const vendorRoot = 'public/vendor';
+  const dirs = readdirSync(vendorRoot, { withFileTypes: true }).filter(d => d.isDirectory()).map(d => d.name).sort();
+  assert.ok(dirs.length > 0, 'public/vendor contains vendored packages');
+  for (const dir of dirs) {
+    const candidates = ['LICENSE', 'LICENSE.txt', 'LICENSE.md', 'OFL.txt'].map(name => path.join(vendorRoot, dir, name));
+    const found = candidates.find(file => existsSync(file));
+    assert.ok(found, `${vendorRoot}/${dir} is missing a license file`);
+    assert.ok(readFileSync(found, 'utf8').trim().length > 100, `${found} must contain the license text`);
   }
 });
