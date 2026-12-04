@@ -12,6 +12,7 @@ import { AlertService } from '../services/notifications/alertService.js';
 import { FreshClient } from '../services/freshservice/freshClient.js';
 import { JiraClient } from '../services/jira/jiraClient.js';
 import { PollingService } from '../services/polling/pollingService.js';
+import { RateLimitPause } from '../services/queue/rateLimitPause.js';
 import { SyncEngine } from '../services/sync/syncEngine.js';
 import { connectionReader } from '../services/sync/linkRow.js';
 import { describeSameSiteHolder } from '../services/sync/handlerSteps.js';
@@ -21,13 +22,13 @@ import { addConnections, addFreshConnection, addJiraConnection, saveConnectedInt
 const TOKEN = 'connections-management-token';
 const admin = { authorization: `Bearer ${TOKEN}` };
 
-async function fixture(t: TestContext, options: { encryptionKey?: string; dbPath?: string } = {}) {
+async function fixture(t: TestContext, options: { encryptionKey?: string; dbPath?: string; rateLimitPause?: RateLimitPause } = {}) {
   const prior = { management: process.env.MANAGEMENT_API_TOKEN, insecure: process.env.ALLOW_INSECURE_LOCAL };
   process.env.MANAGEMENT_API_TOKEN = TOKEN;
   process.env.ALLOW_INSECURE_LOCAL = 'false';
   const db = new AppDatabase(options.dbPath ?? ':memory:', { encryptionKey: options.encryptionKey });
   const app = Fastify();
-  await app.register(apiRoutes, { prefix: '/api', db, migrationEngine: {} as any, alertService: new AlertService(db) });
+  await app.register(apiRoutes, { prefix: '/api', db, migrationEngine: {} as any, alertService: new AlertService(db), rateLimitPause: options.rateLimitPause });
   await app.ready();
   t.after(async () => {
     await app.close();
@@ -1053,7 +1054,7 @@ test('metadata routes require the connectionId of a connection of the right type
   const f = await fixture(t);
   const ids = addConnections(f.db);
   const jiraCalls: string[] = [];
-  t.mock.method(JiraClient.prototype, 'getAllProjects', async function (this: any) { jiraCalls.push(this.config.baseUrl); return [{ key: 'P' }]; });
+  t.mock.method(JiraClient.prototype, 'getAllProjects', async function (this: any) { jiraCalls.push(this.config.baseUrl); return { items: [{ key: 'P' }], truncated: false }; });
   t.mock.method(JiraClient.prototype, 'getAllIssueTypes', async () => [{ name: 'Task' }]);
   t.mock.method(JiraClient.prototype, 'getAllStatuses', async () => [{ name: 'Open' }]);
   t.mock.method(JiraClient.prototype, 'getAllPriorities', async () => [{ name: 'High' }]);
@@ -1064,9 +1065,9 @@ test('metadata routes require the connectionId of a connection of the right type
     { name: 'status', label: 'Status', choices: [{ id: 3, value: 'Pending' }, { id: 2, value: 'Open' }, { id: 6, value: 'On hold' }] }
   ];
   t.mock.method(FreshClient.prototype, 'getTicketFields', async () => ticketFields);
-  t.mock.method(FreshClient.prototype, 'getAgents', async () => []);
-  t.mock.method(FreshClient.prototype, 'getDepartments', async () => []);
-  t.mock.method(FreshClient.prototype, 'getGroups', async () => []);
+  t.mock.method(FreshClient.prototype, 'getAgents', async () => ({ items: [], truncated: false }));
+  t.mock.method(FreshClient.prototype, 'getDepartments', async () => ({ items: [], truncated: false }));
+  t.mock.method(FreshClient.prototype, 'getGroups', async () => ({ items: [], truncated: false }));
 
   const jiraUrls = ['/api/jira/projects', '/api/jira/issuetypes', '/api/jira/statuses', '/api/jira/priorities', '/api/jira/project/P/details'];
   for (const url of [...jiraUrls, '/api/fresh/metadata']) {
@@ -1086,13 +1087,67 @@ test('metadata routes require the connectionId of a connection of the right type
   // The status choices are offered beside the unchanged raw fields.
   assert.deepEqual(freshMetadata.json(), {
     fields: ticketFields, agents: [], departments: [], groups: [],
-    statuses: [{ id: 2, name: 'Open' }, { id: 3, name: 'Pending' }, { id: 6, name: 'On hold' }]
+    statuses: [{ id: 2, name: 'Open' }, { id: 3, name: 'Pending' }, { id: 6, name: 'On hold' }], truncated: []
   });
 
   // The metadata of the requested connection is read, not of a global one.
   const second = addJiraConnection(f.db, { config: { baseUrl: 'https://second.atlassian.net' } });
   await f.call('GET', `/api/jira/projects?connectionId=${second}`);
   assert.equal(jiraCalls.at(-1), 'https://second.atlassian.net');
+});
+
+test('metadata routes reuse one paced client per connection until its configuration changes, and report truncated lists', async t => {
+  const pause = new RateLimitPause();
+  const f = await fixture(t, { rateLimitPause: pause });
+  const ids = addConnections(f.db);
+  const jiraClients: any[] = [];
+  const freshClients: any[] = [];
+  t.mock.method(JiraClient.prototype, 'getAllProjects', async function (this: any) { jiraClients.push(this); return { items: [{ key: 'P' }], truncated: true }; });
+  t.mock.method(JiraClient.prototype, 'getAllStatuses', async function (this: any) { jiraClients.push(this); return []; });
+  t.mock.method(FreshClient.prototype, 'getTicketFields', async function (this: any) { freshClients.push(this); return []; });
+  t.mock.method(FreshClient.prototype, 'getAgents', async () => ({ items: [{ id: 1 }], truncated: false }));
+  t.mock.method(FreshClient.prototype, 'getDepartments', async () => ({ items: [], truncated: true }));
+  t.mock.method(FreshClient.prototype, 'getGroups', async () => ({ items: [{ id: 7 }], truncated: true }));
+
+  const projects = await f.call('GET', `/api/jira/projects?connectionId=${ids.jiraConnectionId}`);
+  assert.deepEqual(projects.json(), { projects: [{ key: 'P' }], truncated: true });
+  await f.call('GET', `/api/jira/statuses?connectionId=${ids.jiraConnectionId}`);
+  const fresh = await f.call('GET', `/api/fresh/metadata?connectionId=${ids.freshConnectionId}`);
+  assert.deepEqual(fresh.json(), { fields: [], agents: [{ id: 1 }], departments: [], groups: [{ id: 7 }], statuses: [], truncated: ['departments', 'groups'] });
+  await f.call('GET', `/api/fresh/metadata?connectionId=${ids.freshConnectionId}`);
+
+  assert.equal(jiraClients.length, 2);
+  assert.equal(jiraClients[0], jiraClients[1], 'one Jira client for both routes');
+  assert.equal(jiraClients[0].connectionId, ids.jiraConnectionId, 'the client is paced and tags its errors with the connection');
+  assert.equal(freshClients[0], freshClients[1], 'one Freshworks client across requests');
+
+  // A new secret replaces the client, and with it the cached lists.
+  const jira = f.db.getConnection(ids.jiraConnectionId)!;
+  addJiraConnection(f.db, { id: ids.jiraConnectionId, config: { ...(jira.config as any), apiToken: 'rotated' } });
+  await f.call('GET', `/api/jira/projects?connectionId=${ids.jiraConnectionId}`);
+  assert.notEqual(jiraClients[2], jiraClients[0]);
+});
+
+test('a rate limit on a metadata route pauses the connection site like a sync request', async t => {
+  const pause = new RateLimitPause();
+  const f = await fixture(t, { rateLimitPause: pause });
+  const ids = addConnections(f.db);
+  t.mock.method(FreshClient.prototype, 'getTicketFields', async function (this: any) {
+    throw Object.assign(new Error('Too Many Requests'), { response: { status: 429, headers: { 'retry-after': '30' } }, connectionId: this.connectionId });
+  });
+  t.mock.method(FreshClient.prototype, 'getAgents', async () => ({ items: [], truncated: false }));
+  t.mock.method(FreshClient.prototype, 'getDepartments', async () => ({ items: [], truncated: false }));
+  t.mock.method(FreshClient.prototype, 'getGroups', async () => ({ items: [], truncated: false }));
+  t.mock.method(JiraClient.prototype, 'getAllStatuses', async () => { throw Object.assign(new Error('boom'), { response: { status: 500 } }); });
+
+  const limited = await f.call('GET', `/api/fresh/metadata?connectionId=${ids.freshConnectionId}`);
+  assert.equal(limited.statusCode, 500);
+  const remaining = pause.remainingMs(ids.freshConnectionId);
+  assert.ok(remaining > 25_000 && remaining <= 30_000, `paused for Retry-After, got ${remaining}`);
+
+  const failed = await f.call('GET', `/api/jira/statuses?connectionId=${ids.jiraConnectionId}`);
+  assert.equal(failed.statusCode, 500);
+  assert.equal(pause.remainingMs(ids.jiraConnectionId), 0, 'other failures pause nothing');
 });
 
 // ---------------------------------------------------------------------------------------------

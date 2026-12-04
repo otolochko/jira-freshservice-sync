@@ -250,22 +250,166 @@ test('Freshdesk migration rejects search and listing page limits', async () => {
   await assert.rejects(client.filterTickets('', 301), /page limit/);
 });
 
-test('metadata lists return [] only for 403/404 and rethrow other errors', async () => {
-  const fresh = createClient('freshservice');
+test('metadata lists are empty only for 403/404 and rethrow other errors', async () => {
   for (const status of [403, 404]) {
+    const fresh = createClient('freshservice');
     (fresh as any).client = { get: async () => { throw { response: { status } }; } };
-    assert.deepEqual(await fresh.getAgents(), []);
+    assert.deepEqual(await fresh.getAgents(), { items: [], truncated: false });
   }
+  const fresh = createClient('freshservice');
   (fresh as any).client = { get: async () => { throw { response: { status: 429 } }; } };
   await assert.rejects(fresh.getAgents(), (error: any) => error.response.status === 429);
   await assert.rejects(fresh.getGroups(), (error: any) => error.response.status === 429);
   await assert.rejects(fresh.getDepartments(), (error: any) => error.response.status === 429);
 });
 
+test('metadata lists follow the Link header when an endpoint returns fewer than 100 per page, and stop at an empty page', async () => {
+  const fresh = createClient('freshservice');
+  const pages: number[] = [];
+  (fresh as any).client = {
+    get: async (_url: string, config: any) => {
+      const page = config.params.page;
+      pages.push(page);
+      const link = page < 3 ? `<https://example.freshservice.com/api/v2/groups?page=${page + 1}&per_page=30>; rel="next"` : undefined;
+      return { data: { groups: Array.from({ length: page < 3 ? 30 : 12 }, (_, i) => ({ id: page * 100 + i })) }, headers: link ? { link } : {} };
+    }
+  };
+  const groups = await fresh.getGroups();
+  assert.deepEqual(pages, [1, 2, 3]);
+  assert.equal(groups.items.length, 72);
+  assert.equal(groups.truncated, false);
+
+  const empty = createClient('freshservice');
+  let calls = 0;
+  (empty as any).client = { get: async () => { calls++; return { data: { agents: [] }, headers: { link: '<x?page=2>; rel="next"' } }; } };
+  assert.deepEqual(await empty.getAgents(), { items: [], truncated: false });
+  assert.equal(calls, 1);
+});
+
+test('a metadata list sends no page to a site paused for its rate limit, also when a parallel read paused it', async () => {
+  const pause = new RateLimitPause();
+  const fresh = new FreshClient({ platform: 'freshservice', domain: 'example.freshservice.com', apiKey: 'k' }, { connectionId: 'fresh-1', rateLimits: pause });
+  const requested: string[] = [];
+  let groupsFailed!: () => void;
+  const afterGroups = new Promise<void>(resolve => { groupsFailed = resolve; });
+  (fresh as any).client = {
+    get: async (url: string, config: any) => {
+      requested.push(`${url}#${config.params.page}`);
+      if (url === '/api/v2/groups') throw Object.assign(new Error('Too Many Requests'), { response: { status: 429 } });
+      await afterGroups; // the first agents page is still in flight when the groups read is rate limited
+      return { data: { agents: Array.from({ length: 100 }, (_, i) => ({ id: i })) } };
+    }
+  };
+  const agentsRead = fresh.getAgents();
+  // The route answers the groups 429 by pausing the site (metadataFailure), while the agents read is still paging.
+  await assert.rejects(fresh.getGroups(), (error: any) => error.response.status === 429);
+  pause.pause('fresh-1', 30);
+  groupsFailed();
+  const [agents] = await Promise.allSettled([agentsRead]);
+  assert.equal(agents.status, 'rejected');
+  assert.match(String((agents as PromiseRejectedResult).reason.message), /Freshworks site is rate limited/);
+  assert.deepEqual(requested.sort(), ['/api/v2/agents#1', '/api/v2/groups#1'], 'no second agents page');
+
+  await assert.rejects(fresh.getDepartments(), /rate limited/);
+  assert.equal(requested.length, 2, 'a read started during the pause sends nothing');
+});
+
 test('Freshdesk does not request department metadata', async () => {
   const fresh = createClient('freshdesk');
   (fresh as any).client = { get: async (path: string) => assert.fail(`Unexpected request to ${path}`) };
-  assert.deepEqual(await fresh.getDepartments(), []);
+  assert.deepEqual(await fresh.getDepartments(), { items: [], truncated: false });
+});
+
+test('metadata lists read every page of 100 until a short page, with the page and per_page parameters', async () => {
+  const fresh = createClient('freshservice');
+  const requests: Array<{ url: string; params: any }> = [];
+  const sizes: Record<number, number> = { 1: 100, 2: 100, 3: 7 };
+  (fresh as any).client = {
+    get: async (url: string, config: any) => {
+      requests.push({ url, params: config?.params });
+      const page = config.params.page;
+      return { data: { groups: Array.from({ length: sizes[page] }, (_, i) => ({ id: page * 1000 + i })) } };
+    }
+  };
+  const groups = await fresh.getGroups();
+  assert.equal(groups.items.length, 207);
+  assert.equal(groups.truncated, false);
+  assert.deepEqual(requests, [1, 2, 3].map(page => ({ url: '/api/v2/groups', params: { page, per_page: 100 } })));
+});
+
+test('metadata lists stop at 50 full pages and say they are truncated; a 403 on a later page gives an empty list', async () => {
+  const fresh = createClient('freshservice');
+  let calls = 0;
+  (fresh as any).client = { get: async () => { calls++; return { data: { agents: Array.from({ length: 100 }, (_, i) => ({ id: i })) } }; } };
+  const agents = await fresh.getAgents();
+  assert.equal(calls, 50);
+  assert.equal(agents.items.length, 5000);
+  assert.equal(agents.truncated, true);
+
+  const forbidden = createClient('freshservice');
+  (forbidden as any).client = {
+    get: async (_url: string, config: any) => {
+      if (config.params.page === 2) throw { response: { status: 403 } };
+      return { data: { departments: Array.from({ length: 100 }, (_, i) => ({ id: i })) } };
+    }
+  };
+  assert.deepEqual(await forbidden.getDepartments(), { items: [], truncated: false });
+});
+
+test('a slow metadata read is shared however long it takes, and is reused for 60 seconds from its end', async t => {
+  let now = 1_000_000;
+  t.mock.method(Date, 'now', () => now);
+  const fresh = createClient('freshservice');
+  let calls = 0;
+  let release!: () => void;
+  (fresh as any).client = {
+    get: async () => {
+      calls++;
+      if (calls === 1) await new Promise<void>(resolve => { release = resolve; });
+      return { data: { groups: [{ id: calls }] } };
+    }
+  };
+  const first = fresh.getGroups();
+  now += 90_000; // paced paging can outlast the TTL
+  const second = fresh.getGroups();
+  assert.equal(second, first, 'the running read is shared, not started again');
+  release();
+  await first;
+  now += 59_999;
+  assert.equal(fresh.getGroups(), first, 'the TTL counts from the end of the read');
+  now += 1;
+  assert.deepEqual((await fresh.getGroups()).items, [{ id: 2 }]);
+  assert.equal(calls, 2);
+});
+
+test('metadata lists are reused for 60 seconds, shared while loading, and a failed read is not cached', async t => {
+  let now = 9_000_000;
+  t.mock.method(Date, 'now', () => now);
+  const fresh = createClient('freshservice');
+  let calls = 0;
+  let fail = false;
+  (fresh as any).client = {
+    get: async () => {
+      calls++;
+      if (fail) throw { response: { status: 503 } };
+      return { data: { groups: [{ id: calls }] } };
+    }
+  };
+  const [first, concurrent] = await Promise.all([fresh.getGroups(), fresh.getGroups()]);
+  assert.equal(calls, 1, 'parallel loads share one read');
+  assert.equal(concurrent, first);
+  now += 59_999;
+  assert.equal(await fresh.getGroups(), first);
+  assert.equal(calls, 1);
+  assert.deepEqual((await fresh.getAgents()).items, [], 'each catalogue has its own entry');
+  assert.equal(calls, 2);
+
+  now += 1;
+  fail = true;
+  await assert.rejects(fresh.getGroups(), (error: any) => error.response.status === 503);
+  fail = false;
+  assert.deepEqual((await fresh.getGroups()).items, [{ id: 4 }], 'the failure was not cached');
+  assert.equal(calls, 4);
 });
 
 test('getTicketFields rethrows non-403/404 errors from either request', async () => {
@@ -552,14 +696,15 @@ test('getAgents, getDepartments, getGroups, and getTicket handle wrapped, bare a
     }
   };
 
-  assert.deepEqual(await fresh.getAgents(), [{ id: 1 }]);
-  assert.deepEqual(await fresh.getDepartments(), [{ id: 2 }]);
-  assert.deepEqual(await fresh.getGroups(), []);
+  assert.deepEqual(await fresh.getAgents(), { items: [{ id: 1 }], truncated: false });
+  assert.deepEqual(await fresh.getDepartments(), { items: [{ id: 2 }], truncated: false });
+  assert.deepEqual(await fresh.getGroups(), { items: [], truncated: false });
   assert.deepEqual(await fresh.getTicket(99), { id: 99, subject: 'Bare ticket' });
 
-  (fresh as any).client = { get: async () => { throw { response: { status: 404 } }; } };
-  assert.deepEqual(await fresh.getDepartments(), []);
-  assert.deepEqual(await fresh.getGroups(), []);
+  const missing = createClient('freshservice');
+  (missing as any).client = { get: async () => { throw { response: { status: 404 } }; } };
+  assert.deepEqual(await missing.getDepartments(), { items: [], truncated: false });
+  assert.deepEqual(await missing.getGroups(), { items: [], truncated: false });
 });
 
 test('createTicket covers Freshservice, Freshdesk, validation, normalization, and requester checks', async () => {

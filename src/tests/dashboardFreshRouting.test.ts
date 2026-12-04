@@ -354,3 +354,26 @@ test('Freshworks statuses load from the metadata of the selected connection; a s
   await app.onWizardFreshConnectionChange();
   assert.deepEqual(plain(app.freshStatuses), []);
 });
+
+test('the rule editor keeps the truncated catalogues of the connection it loaded and drops them on a reset', async () => {
+  const { app, context } = dashboard();
+  app.wizardForm.freshConnectionId = 'fresh-a';
+  app.wizardForm.jiraConnectionId = 'jira-a';
+  context.apiRequest = async (url: string) => url.startsWith('/api/jira/projects')
+    ? response({ projects: [{ id: '1', key: 'P', name: 'Project' }], truncated: true })
+    : url.startsWith('/api/fresh/metadata')
+      ? response({ fields: [], departments: [], groups: [{ id: 21, name: 'Support' }], truncated: ['groups', 7] })
+      : response({}, false);
+
+  await app.fetchJiraProjects();
+  await app.loadSchemaMetadata();
+  assert.equal(app.jiraProjectsTruncated, true);
+  assert.deepEqual(plain(app.freshListsTruncated), ['groups']);
+  assert.match(html, /x-show="jiraProjectsTruncated"/);
+  assert.match(html, /x-show="freshListsTruncated\.includes\('groups'\)"/);
+  assert.match(html, /x-show="freshListsTruncated\.includes\('departments'\)"/);
+
+  app.resetWizardMetadata();
+  assert.equal(app.jiraProjectsTruncated, false);
+  assert.deepEqual(plain(app.freshListsTruncated), []);
+});

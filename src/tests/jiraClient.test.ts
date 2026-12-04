@@ -249,26 +249,137 @@ test('metadata listing methods call expected endpoints and default falsy data to
   (jira as any).client = {
     get: async (url: string) => {
       seen.push(url);
-      return { data: [{ id: url }] };
+      return { data: url === '/rest/api/3/project/search' ? { values: [{ id: url }], isLast: true } : [{ id: url }] };
     }
   };
 
-  assert.deepEqual(await jira.getAllProjects(), [{ id: '/rest/api/3/project' }]);
+  assert.deepEqual(await jira.getAllProjects(), { items: [{ id: '/rest/api/3/project/search' }], truncated: false });
   assert.deepEqual(await jira.getAllIssueTypes(), [{ id: '/rest/api/3/issuetype' }]);
   assert.deepEqual(await jira.getAllStatuses(), [{ id: '/rest/api/3/status' }]);
   assert.deepEqual(await jira.getAllPriorities(), [{ id: '/rest/api/3/priority' }]);
   assert.deepEqual(seen, [
-    '/rest/api/3/project',
+    '/rest/api/3/project/search',
     '/rest/api/3/issuetype',
     '/rest/api/3/status',
     '/rest/api/3/priority'
   ]);
 
+  const empty = client();
+  (empty as any).client = { get: async () => ({ data: null }) };
+  assert.deepEqual(await empty.getAllProjects(), { items: [], truncated: false });
   (jira as any).client = { get: async () => ({ data: null }) };
-  assert.deepEqual(await jira.getAllProjects(), []);
   assert.deepEqual(await jira.getAllIssueTypes(), []);
   assert.deepEqual(await jira.getAllStatuses(), []);
   assert.deepEqual(await jira.getAllPriorities(), []);
+});
+
+test('getAllProjects pages /project/search by the count Jira returned until isLast, total or an empty page', async () => {
+  const pages = (sizes: number[], last: (page: number) => Record<string, unknown>) => {
+    const jira = client();
+    const params: any[] = [];
+    (jira as any).client = {
+      get: async (url: string, config: any) => {
+        assert.equal(url, '/rest/api/3/project/search');
+        params.push(config.params);
+        const page = params.length - 1;
+        return { data: { values: Array.from({ length: sizes[page] ?? 0 }, (_, i) => ({ key: `P${page}_${i}` })), ...last(page) } };
+      }
+    };
+    return { jira, params };
+  };
+
+  // Jira caps maxResults at 50 here: the next page starts after what came back, and isLast ends it.
+  const byIsLast = pages([50, 50, 3], page => ({ isLast: page === 2 }));
+  const projects = await byIsLast.jira.getAllProjects();
+  assert.equal(projects.items.length, 103);
+  assert.equal(projects.truncated, false);
+  assert.deepEqual(byIsLast.params, [0, 50, 100].map(startAt => ({ startAt, maxResults: 100 })));
+
+  const byTotal = pages([100, 20], () => ({ total: 120 }));
+  assert.equal((await byTotal.jira.getAllProjects()).items.length, 120);
+  assert.equal(byTotal.params.length, 2);
+
+  const byEmptyPage = pages([100], () => ({}));
+  assert.equal((await byEmptyPage.jira.getAllProjects()).items.length, 100);
+  assert.equal(byEmptyPage.params.length, 2);
+});
+
+test('getAllProjects stops after 100 pages and says it is truncated', async () => {
+  const jira = client();
+  let calls = 0;
+  (jira as any).client = { get: async () => { calls++; return { data: { values: Array.from({ length: 100 }, (_, i) => ({ key: `P${calls}_${i}` })), isLast: false } }; } };
+  const projects = await jira.getAllProjects();
+  assert.equal(calls, 100);
+  assert.equal(projects.items.length, 10_000);
+  assert.equal(projects.truncated, true);
+});
+
+test('getAllProjects falls back to the unpaged /project only when the first /project/search page is 404 or 405', async () => {
+  for (const status of [404, 405]) {
+    const jira = client();
+    const seen: string[] = [];
+    (jira as any).client = {
+      get: async (url: string) => {
+        seen.push(url);
+        if (url === '/rest/api/3/project/search') throw { response: { status } };
+        return { data: [{ key: 'DC' }] };
+      }
+    };
+    assert.deepEqual(await jira.getAllProjects(), { items: [{ key: 'DC' }], truncated: false });
+    assert.deepEqual(seen, ['/rest/api/3/project/search', '/rest/api/3/project']);
+  }
+
+  const later = client();
+  (later as any).client = {
+    get: async (url: string, config: any) => {
+      if (url !== '/rest/api/3/project/search') assert.fail(`Unexpected request to ${url}`);
+      if (config.params.startAt > 0) throw { response: { status: 404 } };
+      return { data: { values: [{ key: 'A' }], isLast: false } };
+    }
+  };
+  await assert.rejects(later.getAllProjects(), (error: any) => error.response.status === 404);
+
+  const limited = client();
+  (limited as any).client = { get: async (url: string) => { if (url !== '/rest/api/3/project/search') assert.fail(url); throw { response: { status: 429 } }; } };
+  await assert.rejects(limited.getAllProjects(), (error: any) => error.response.status === 429);
+});
+
+test('getAllProjects sends no page to a site paused for its rate limit', async () => {
+  const pause = new RateLimitPause();
+  const jira = new JiraClient({ baseUrl: 'https://example.invalid', email: 'test', apiToken: 'test' }, { connectionId: 'jira-1', rateLimits: pause });
+  let calls = 0;
+  (jira as any).client = {
+    get: async () => {
+      calls++;
+      pause.pause('jira-1', 30); // the sync hit the limit while this page was in flight
+      return { data: { values: [{ key: 'A' }], isLast: false } };
+    }
+  };
+  await assert.rejects(jira.getAllProjects(), /Jira site is rate limited/);
+  assert.equal(calls, 1);
+});
+
+test('getAllProjects is reused for 60 seconds and a failed read is not cached', async t => {
+  let now = 7_000_000;
+  t.mock.method(Date, 'now', () => now);
+  const jira = client();
+  let calls = 0;
+  let fail = false;
+  (jira as any).client = {
+    get: async () => {
+      calls++;
+      if (fail) throw { response: { status: 500 } };
+      return { data: { values: [{ key: `P${calls}` }], isLast: true } };
+    }
+  };
+  const first = await jira.getAllProjects();
+  assert.equal(await jira.getAllProjects(), first);
+  now += 60_000;
+  fail = true;
+  await assert.rejects(jira.getAllProjects(), (error: any) => error.response.status === 500);
+  fail = false;
+  assert.deepEqual((await jira.getAllProjects()).items, [{ key: 'P3' }]);
+  assert.equal(calls, 3);
 });
 
 test('getIssue encodes key and requests expected expand parameters', async () => {

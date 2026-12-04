@@ -24,6 +24,8 @@ interface RawFreshField {
 export function wizardMetadataPart(api: ApiClient) {
   return {
     jiraProjects: [] as JiraProject[],
+    // The project list stopped at the server's page cap (GET /api/jira/projects `truncated`, Project Pitfalls §33).
+    jiraProjectsTruncated: false,
     jiraIssueTypes: [] as JiraIssueType[],
     globalJiraIssueTypes: [] as JiraIssueType[],
     jiraStatuses: [] as JiraStatus[],
@@ -38,6 +40,8 @@ export function wizardMetadataPart(api: ApiClient) {
     freshTicketTypes: [] as string[],
     freshDepartments: [] as IdName[],
     freshGroups: [] as IdName[],
+    // Freshworks catalogues that stopped at the page cap (GET /api/fresh/metadata `truncated`), e.g. ['groups'].
+    freshListsTruncated: [] as string[],
     // Statuses of the Freshworks connection (GET /api/fresh/metadata `statuses`); empty until loaded.
     freshStatuses: [] as FreshStatus[],
     isLoadingSchema: false,
@@ -101,6 +105,7 @@ export function wizardMetadataPart(api: ApiClient) {
         if (res.ok) {
           const data = await res.json();
           if (connectionId === this.wizardForm.jiraConnectionId && Array.isArray(data.projects)) {
+            this.jiraProjectsTruncated = data.truncated === true;
             this.jiraProjects = data.projects.map((p: JiraProject) => ({
               id: p.id,
               key: p.key,
@@ -308,6 +313,7 @@ export function wizardMetadataPart(api: ApiClient) {
                   : [];
                 this.freshDepartments = toIdNameList(data.departments);
                 this.freshGroups = toIdNameList(data.groups);
+                this.freshListsTruncated = Array.isArray(data.truncated) ? data.truncated.filter((x: unknown): x is string => typeof x === 'string') : [];
                 this.freshStatuses = (Array.isArray(data.statuses) ? data.statuses : [])
                   .map((x: { id?: unknown; name?: unknown } | null) => ({ id: Number(x?.id), name: String(x?.name || ('Status ' + x?.id)) }))
                   .filter((x: FreshStatus) => Number.isInteger(x.id) && x.id > 0);

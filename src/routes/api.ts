@@ -45,7 +45,7 @@ import { buildHealthReport } from '../services/health/healthReport.js';
 import { inboxDetails, inboxSummary, type InboxErrorHandler } from '../services/health/inbox.js';
 import { redactError, redactMarkers, serializeErrorSafely } from '../services/http/logSafety.js';
 import { METRICS_CONTENT_TYPE, renderMetrics } from '../services/health/metrics.js';
-import type { RateLimitPause } from '../services/queue/rateLimitPause.js';
+import { applyRateLimit, rateLimitedConnections, type RateLimitPause } from '../services/queue/rateLimitPause.js';
 import type { QueueWorker } from '../services/queue/queueWorker.js';
 import type { PollingService } from '../services/polling/pollingService.js';
 import type { IntegrationClients } from '../services/sync/handlerContext.js';
@@ -1037,58 +1037,70 @@ export async function apiRoutes(
     return connectionOfType(query.data.connectionId, reply, type);
   };
 
+  /**
+   * A failed metadata request answers 500. A provider rate limit also pauses the connection's site and parks its jobs,
+   * as a sync request would: the route shares the sync's paced client, whose 429 ends a Freshworks budget hold (§20, §33).
+   */
+  const metadataFailure = (reply: FastifyReply, err: unknown, connectionId: string) => {
+    const classified = classifySyncError(err);
+    if (classified.category === 'RATE_LIMIT' && opts.rateLimitPause) {
+      applyRateLimit(opts.rateLimitPause, db, rateLimitedConnections(err, [connectionId]), classified.retryDelaySec ?? 60);
+    }
+    return reply.code(500).send({ error: classified.sanitizedMessage });
+  };
+
   fastify.get('/jira/projects', async (req, reply) => {
     const connection = metadataConnection(req, reply, 'jira');
     if (connection?.type !== 'jira') return;
-    const client = new JiraClient(connection.config);
+    const client = syncEngine.jiraClientFor(connection.id, connection.config);
     try {
-      const projects = await client.getAllProjects();
-      return { projects };
+      const { items: projects, truncated } = await client.getAllProjects();
+      return { projects, truncated };
     } catch (err: any) {
-      return reply.code(500).send({ error: classifySyncError(err).sanitizedMessage });
+      return metadataFailure(reply, err, connection.id);
     }
   });
 
   fastify.get('/jira/issuetypes', async (req, reply) => {
     const connection = metadataConnection(req, reply, 'jira');
     if (connection?.type !== 'jira') return;
-    const client = new JiraClient(connection.config);
+    const client = syncEngine.jiraClientFor(connection.id, connection.config);
     try {
       const issueTypes = await client.getAllIssueTypes();
       return { issueTypes };
     } catch (err: any) {
-      return reply.code(500).send({ error: classifySyncError(err).sanitizedMessage });
+      return metadataFailure(reply, err, connection.id);
     }
   });
 
   fastify.get('/jira/statuses', async (req, reply) => {
     const connection = metadataConnection(req, reply, 'jira');
     if (connection?.type !== 'jira') return;
-    const client = new JiraClient(connection.config);
+    const client = syncEngine.jiraClientFor(connection.id, connection.config);
     try {
       const statuses = await client.getAllStatuses();
       return { statuses };
     } catch (err: any) {
-      return reply.code(500).send({ error: classifySyncError(err).sanitizedMessage });
+      return metadataFailure(reply, err, connection.id);
     }
   });
 
   fastify.get('/jira/priorities', async (req, reply) => {
     const connection = metadataConnection(req, reply, 'jira');
     if (connection?.type !== 'jira') return;
-    const client = new JiraClient(connection.config);
+    const client = syncEngine.jiraClientFor(connection.id, connection.config);
     try {
       const priorities = await client.getAllPriorities();
       return { priorities };
     } catch (err: any) {
-      return reply.code(500).send({ error: classifySyncError(err).sanitizedMessage });
+      return metadataFailure(reply, err, connection.id);
     }
   });
 
   fastify.get('/jira/project/:key/details', async (req: FastifyRequest<{ Params: { key: string } }>, reply) => {
     const connection = metadataConnection(req, reply, 'jira');
     if (connection?.type !== 'jira') return;
-    const client = new JiraClient(connection.config);
+    const client = syncEngine.jiraClientFor(connection.id, connection.config);
     try {
       const [meta, users] = await Promise.all([
         client.getProjectFieldsAndStatuses(req.params.key),
@@ -1105,7 +1117,7 @@ export async function apiRoutes(
         assignableUsers: users
       };
     } catch (err: any) {
-      return reply.code(500).send({ error: classifySyncError(err).sanitizedMessage });
+      return metadataFailure(reply, err, connection.id);
     }
   });
 
@@ -1116,7 +1128,7 @@ export async function apiRoutes(
     const query = z.object({ projectKey: text, issueType: text }).safeParse(req.query);
     if (!query.success) return reply.code(400).send({ error: 'projectKey and issueType query parameters are required' });
     const { projectKey, issueType: issueTypeName } = query.data;
-    const client = new JiraClient(connection.config);
+    const client = syncEngine.jiraClientFor(connection.id, connection.config);
     try {
       const issueType = projectIssueType(await client.getProjectFieldsAndStatuses(projectKey), issueTypeName);
       if (!issueType) return reply.code(400).send({ error: `Issue type "${issueTypeName}" is not available in project ${projectKey}` });
@@ -1124,7 +1136,7 @@ export async function apiRoutes(
       const result: JiraCreateMetaResult = { issueTypeId: String(issueType.id), fields: fields.map(({ allowedValues: _allowedValues, ...field }) => field) };
       return result;
     } catch (err: any) {
-      return reply.code(500).send({ error: classifySyncError(err).sanitizedMessage });
+      return metadataFailure(reply, err, connection.id);
     }
   });
 
@@ -1141,15 +1153,14 @@ export async function apiRoutes(
         error: 'The JQL has only an ORDER BY clause, so it selects no issues by itself; add a condition or clear the filter' };
       return result;
     }
-    const client = new JiraClient(connection.config);
+    const client = syncEngine.jiraClientFor(connection.id, connection.config);
     try {
       const [count, sample] = await Promise.all([client.countIssues(jql), client.searchIssues(jql, 0, 5, ['summary'], undefined, false)]);
       const result: JqlTestResult = { valid: true, jql, count, sampleKeys: sample.issues.slice(0, 5).map(issue => issue.key), error: null };
       return result;
     } catch (err: any) {
-      const error = classifySyncError(err).sanitizedMessage;
-      if (err?.response?.status !== 400) return reply.code(500).send({ error });
-      const result: JqlTestResult = { valid: false, jql, count: null, sampleKeys: [], error };
+      if (err?.response?.status !== 400) return metadataFailure(reply, err, connection.id);
+      const result: JqlTestResult = { valid: false, jql, count: null, sampleKeys: [], error: classifySyncError(err).sanitizedMessage };
       return result;
     }
   });
@@ -1157,7 +1168,7 @@ export async function apiRoutes(
   fastify.get('/fresh/metadata', async (req, reply) => {
     const connection = metadataConnection(req, reply, 'fresh');
     if (connection?.type !== 'fresh') return;
-    const client = new FreshClient(connection.config);
+    const client = syncEngine.freshClientFor(connection.id, connection.config);
     try {
       const [fields, agents, departments, groups] = await Promise.all([
         client.getTicketFields(),
@@ -1165,9 +1176,11 @@ export async function apiRoutes(
         client.getDepartments(),
         client.getGroups()
       ]);
-      return { fields, agents, departments, groups, statuses: freshStatusChoices(fields) };
+      // The catalogues that stopped at the page cap (Project Pitfalls §33).
+      const truncated = Object.entries({ agents, departments, groups }).filter(([, list]) => list.truncated).map(([name]) => name);
+      return { fields, agents: agents.items, departments: departments.items, groups: groups.items, statuses: freshStatusChoices(fields), truncated };
     } catch (err: any) {
-      return reply.code(500).send({ error: classifySyncError(err).sanitizedMessage });
+      return metadataFailure(reply, err, connection.id);
     }
   });
 
