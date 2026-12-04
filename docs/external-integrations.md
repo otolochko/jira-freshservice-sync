@@ -23,7 +23,9 @@ This document outlines the external API integrations used by the Jira ⟷ Freshw
    - [Text → ADF Translation (`textToAdf`)](#text--adf-translation-texttoadf)
 4. [Alert Channels & Notification Subsystem](#4-alert-channels--notification-subsystem)
    - [Slack Connector (Block / Attachment Format)](#1-slack-connector-slack)
-   - [Microsoft Teams (Office 365 Connector MessageCards)](#2-microsoft-teams-connector-teams)
+   - [Microsoft Teams (Office 365 Connector MessageCards, deprecated)](#2-microsoft-teams-connector-teams-legacy)
+   - [Microsoft Teams Workflows (Adaptive Cards)](#5-microsoft-teams-workflows-teams_workflow)
+   - [Opsgenie / Jira Service Management Operations](#6-opsgenie-opsgenie)
    - [Generic Webhook (PagerDuty / Opsgenie Integration)](#3-generic-webhook-generic_webhook)
    - [Discord (Incoming Webhook)](#4-discord-discord)
    - [2-Minute Deduplication Rate Limiting](#2-minute-deduplication-rate-limiting)
@@ -375,6 +377,8 @@ flowchart TD
 
     CheckChan -- SLACK --> SlackMsg[Format Slack Attachment Card & POST]
     CheckChan -- TEAMS --> TeamsMsg[Format O365 MessageCard & POST]
+    CheckChan -- TEAMS_WORKFLOW --> TeamsWf[Format Adaptive Card & POST]
+    CheckChan -- OPSGENIE --> OpsMsg[Format Opsgenie alert & POST with GenieKey]
     CheckChan -- DISCORD --> DiscordMsg[Format Discord Embed & POST]
     CheckChan -- GENERIC_WEBHOOK --> GenMsg[Format PagerDuty/Opsgenie JSON & POST]
 ```
@@ -403,8 +407,8 @@ Formats rich card attachments using Slack Incoming Webhook specifications:
 }
 ```
 
-#### 2. Microsoft Teams Connector (`TEAMS`)
-Uses the Office 365 Connector `MessageCard` specification:
+#### 2. Microsoft Teams Connector (`TEAMS`, legacy)
+Deprecated: Microsoft is retiring Office 365 Connectors. The channel keeps working unchanged, the dashboard labels it deprecated and shows a "Deprecated" badge with a hint to switch to Microsoft Teams (Workflows) on saved destinations. There is no automatic migration, because a connector URL does not work as a workflow URL. Uses the Office 365 Connector `MessageCard` specification:
 ```json
 {
   "@type": "MessageCard",
@@ -462,6 +466,61 @@ Configure a Discord incoming webhook URL on the dashboard's **Alerts** page. Fai
 ```
 
 The formatter caps titles at 256 characters, descriptions at 3000, entity/source values at 256, and errors at 1024 (the shared sanitizer currently caps errors at 1000). This keeps the combined embed text below Discord's 6000-character limit. See the official [Execute Webhook](https://docs.discord.com/developers/resources/webhook#execute-webhook) and [Embed Limits](https://docs.discord.com/developers/resources/message#embed-limits) documentation.
+
+#### 5. Microsoft Teams Workflows (`TEAMS_WORKFLOW`)
+Create the URL in Teams with the "Send webhook alerts to a channel" workflow (Power Automate). The payload is a `message` carrying one Adaptive Card (v1.4) attachment: a bold red (`Attention`) title, the message, a FactSet (Entity, Source, Time) and the error in a monospace block. Message and error are clipped to 3000 characters each to stay below Teams' 28 KB limit. The test alert uses a green (`Good`) title "✅ Jira ⟷ Freshworks Sync Hub: Test Alert".
+
+```json
+{
+  "type": "message",
+  "attachments": [{
+    "contentType": "application/vnd.microsoft.card.adaptive",
+    "contentUrl": null,
+    "content": {
+      "$schema": "http://adaptivecards.io/schemas/adaptive-card.json",
+      "type": "AdaptiveCard",
+      "version": "1.4",
+      "body": [
+        { "type": "TextBlock", "text": "🚨 Jira DEMO-102 Sync Failure", "weight": "Bolder", "size": "Medium", "color": "Attention", "wrap": true },
+        { "type": "TextBlock", "text": "Failed to synchronize Jira issue DEMO-102 to Freshworks.", "wrap": true },
+        { "type": "FactSet", "facts": [
+          { "title": "Entity", "value": "DEMO-102" },
+          { "title": "Source", "value": "POLLING" },
+          { "title": "Time", "value": "2026-11-05T14:30:00.000Z" }
+        ] },
+        { "type": "TextBlock", "text": "Ticket fields validation failed: Department not found", "fontType": "Monospace", "wrap": true }
+      ]
+    }
+  }]
+}
+```
+
+Workflow URLs (`*.logic.azure.com:443/workflows/...`, `*.environment.api.powerplatform.com:443/powerautomate/...`) go through the same webhook URL validation, SSRF/DNS pinning and `maxRedirects: 0` as every other webhook.
+
+#### 6. Opsgenie (`OPSGENIE`)
+Calls the Opsgenie Alerts API v2 "create alert" with `Authorization: GenieKey <apiKey>`. The destination stores `apiKey` (the key of an Opsgenie or Jira Service Management Operations "API" integration) and `opsgenieRegion` instead of a webhook URL:
+
+| `opsgenieRegion` | Endpoint |
+|---|---|
+| `US` (default) | `https://api.opsgenie.com/v2/alerts` |
+| `EU` | `https://api.eu.opsgenie.com/v2/alerts` |
+| `JSM` | `https://api.atlassian.com/jsm/ops/integration/v2/alerts` |
+
+`JSM` targets Jira Service Management Operations, which accepts the same payload and `GenieKey`; Opsgenie ends support on 5 April 2027. The `alias` is `jira-freshworks-sync:` plus the first 32 hex characters of the SHA-256 of the same entity and error key the 2-minute deduplication uses, so repeats of one failure on one record update one open Opsgenie alert (Opsgenie increments its count) instead of opening new ones. No priority is sent (Opsgenie default P3).
+
+```json
+{
+  "message": "Jira ⟷ Freshworks Sync: Jira DEMO-102 Sync Failure",
+  "alias": "jira-freshworks-sync:3b1f0c9e5a7d4e2c8f6a1b0d9c3e7a54",
+  "description": "Failed to synchronize Jira issue DEMO-102 to Freshworks.\nEntity: DEMO-102\nSource: POLLING\nError: Ticket fields validation failed: Department not found",
+  "source": "Jira ⟷ Freshworks Sync Hub",
+  "entity": "DEMO-102",
+  "tags": ["jira-freshworks-sync", "permanent-failure"],
+  "details": { "entity": "DEMO-102", "source": "POLLING", "error": "Ticket fields validation failed: Department not found" }
+}
+```
+
+`message` is at most 130 characters, `description` 15000, `details.error` 1000; `entity` is omitted when there is none; the second tag is `transient-failure` for a failure that is not permanent. The test alert has message "Jira ⟷ Freshworks Sync Hub: Test alert", alias `jira-freshworks-sync:test`, priority `P5` and tags `["jira-freshworks-sync", "test"]`; it opens a real alert that the operator closes. The same SSRF pinning, `maxRedirects: 0`, 2-minute deduplication and 10-per-10-minutes cap apply. Error texts never contain the key: a failed test answers `Opsgenie delivery failed; check the API key and region and try again`, a missing key `Opsgenie API key is not configured`.
 
 ---
 

@@ -63,7 +63,7 @@ const METHODS = [
   'linkPushOptions', 'linkPushOutcome', 'linkSideText', 'linkStateClass', 'linkStateLabel', 'linkSubtaskButton', 'linkSubtaskText',
   'linkToneClass', 'linksPage', 'loadJiraCreateMeta', 'loadJiraProjectDetails', 'loadMigrationTaskIntoForm', 'loadOlderLogs', 'loadRuleTemplates',
   'loadSchemaMetadata', 'loadWizardJiraMetadata', 'logRecordKey', 'logStatusClass', 'logout', 'logsUrl', 'mergeAutoMap',
-  'newFilterCondition', 'newFilterGroup', 'normalizeTriggerFilters', 'notificationChannelIcon', 'notificationChannelLabel',
+  'newFilterCondition', 'newFilterGroup', 'normalizeTriggerFilters', 'notificationChannelIcon', 'notificationChannelLabel', 'notificationRegionLabel',
   'notify', 'onLinkFormRuleChange', 'onLinksSearch', 'onPaletteClosed', 'onPaletteHotkey', 'onPaletteInput',
   'onPaletteKeydown', 'onWizardDialogClosed', 'onWizardFreshConnectionChange',
   'onWizardJiraConnectionChange', 'openConnectionModal', 'openDraftPreview', 'openErrorHint', 'openFieldSettings', 'openHealthArea', 'openImportModal',

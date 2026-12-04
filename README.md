@@ -71,6 +71,7 @@ flowchart TB
         S[Slack]
         D[Discord]
         T[Teams]
+        O[Opsgenie]
         W[Webhooks]
     end
     
@@ -96,7 +97,7 @@ flowchart TB
 2. **Discovered changes** are enqueued as jobs in SQLite with durability guarantees
 3. **Queue Worker** processes jobs with automatic retries, exponential backoff, and per-site 429 rate limit handling
 4. **Sync Engine** applies field mappings, resolves conflicts, prevents loops, and performs bidirectional synchronization
-5. **Alert Service** sends notifications to Slack, Teams, Discord, or webhooks on failures or important events
+5. **Alert Service** sends notifications to Slack, Teams, Discord, Opsgenie, or webhooks on failures or important events
 
 ---
 
@@ -125,7 +126,7 @@ flowchart LR
     end
 
     SQL[("SQLite (WAL)<br/>data/sync.db")]
-    EXT["Jira Cloud / DC<br/>Freshservice / Freshdesk<br/>Slack · Teams · Discord · Webhooks"]
+    EXT["Jira Cloud / DC<br/>Freshservice / Freshdesk<br/>Slack · Teams · Discord · Opsgenie · Webhooks"]
 
     UI -- "GET /, /tailwind.css, /vendor/*" --> STATIC
     UI -- "fetch /api/* + Authorization: Bearer" --> API
@@ -256,7 +257,7 @@ Configure through the web dashboard or REST API:
 - **Status/Priority/User Mappings**: Custom mapping tables for workflow alignment
 - **Subtask Sync**: Enable/disable subtask synchronization
 - **Inline Images**: Extract and transfer inline images between platforms
-- **Notifications**: Slack, Teams, Discord, or webhook endpoints with deduplication (2-min window, 10/10min cap per destination)
+- **Notifications**: Slack, Teams, Discord, Opsgenie / Jira Service Management Operations, or webhook endpoints with deduplication (2-min window, 10/10min cap per destination)
 - **Maintenance Pause**: Hold polling, the queue worker and historical migrations without disabling any rule (Settings tab or `POST /api/settings/maintenance`); nothing is lost and no retry attempts are used
 
 ---
@@ -372,7 +373,7 @@ src/
 │   │   ├── externalConfigImporter.ts  # External config → native rules importer
 │   │   └── integrationTransfer.ts     # Native integration JSON export & import
 │   └── notifications/
-│       └── alertService.ts            # Multi-channel alerts (Slack, Teams, Discord, Webhooks)
+│       └── alertService.ts            # Multi-channel alerts (Slack, Teams, Discord, Opsgenie, Webhooks)
 ├── fixtures/
 │   └── external_config_demo.json      # Sample external configuration
 ├── tests/                             # Node.js test-runner regression suites
@@ -666,8 +667,10 @@ On the dashboard’s **Alerts** page, add named failure notification destination
 
 **Supported Channels:**
 - **Slack**: Webhook URLs with Block Kit formatting
-- **Microsoft Teams**: Webhook URLs with MessageCard formatting
+- **Microsoft Teams (Workflows)**: Workflow webhook URLs (the "Send webhook alerts to a channel" template) with Adaptive Card formatting
+- **Microsoft Teams (Office 365 Connector, deprecated)**: Webhook URLs with MessageCard formatting; Microsoft is retiring Connectors, so use Workflows for new destinations
 - **Discord**: Incoming webhook URLs with rich embeds
+- **Opsgenie / Jira Service Management Operations**: Alerts API v2 with an API key and a region (US, EU or JSM); repeats of one failure update one open alert
 - **Generic Webhooks**: Any HTTPS endpoint with JSON payload
 
 **Alert Features:**

@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto';
 import { Agent as HttpAgent } from 'node:http';
 import { Agent as HttpsAgent } from 'node:https';
 import { isIP } from 'node:net';
-import type { AlertNotification } from '../../types/index.js';
+import type { AlertNotification, OpsgenieRegion } from '../../types/index.js';
 import { AppDatabase, NotificationsUnreadableError } from '../../db/database.js';
 import { serializeErrorSafely } from '../http/logSafety.js';
 import { sanitizeProviderDetail } from '../queue/errorClassifier.js';
@@ -33,6 +33,41 @@ const MAX_ALERTS_PER_WINDOW = 10;
 // Keep each embed component and the combined text under Discord's limits.
 function discordText(value: string | undefined, fallback: string, limit: number): string {
   return (value?.trim() || fallback).slice(0, limit);
+}
+
+// Fixed Alerts API endpoints: the region selects one of them, a destination never supplies a URL.
+const OPSGENIE_URLS: Record<OpsgenieRegion, string> = {
+  US: 'https://api.opsgenie.com/v2/alerts',
+  EU: 'https://api.eu.opsgenie.com/v2/alerts',
+  JSM: 'https://api.atlassian.com/jsm/ops/integration/v2/alerts'
+};
+const OPSGENIE_SOURCE = 'Jira ⟷ Freshworks Sync Hub';
+
+// Keep Teams Adaptive Card text and Opsgenie fields under the providers' size limits.
+function clip(value: string, limit: number): string {
+  return value.slice(0, limit);
+}
+
+/** A destination can deliver when it holds its credential: the API key for Opsgenie, the webhook URL otherwise. */
+function isConfigured(config: { channel: string; webhookUrl: string; apiKey?: string }): boolean {
+  return config.channel === 'OPSGENIE' ? Boolean(config.apiKey) : Boolean(config.webhookUrl);
+}
+
+function teamsWorkflowCard(body: unknown[]) {
+  return {
+    type: 'message',
+    attachments: [{
+      contentType: 'application/vnd.microsoft.card.adaptive',
+      contentUrl: null,
+      content: {
+        $schema: 'http://adaptivecards.io/schemas/adaptive-card.json',
+        type: 'AdaptiveCard',
+        version: '1.4',
+        msteams: { width: 'Full' },
+        body
+      }
+    }]
+  };
 }
 
 function discordWebhookUrl(webhookUrl: string): string {
@@ -81,11 +116,11 @@ export class AlertService {
     this.deps = dependencies;
   }
 
-  private async postWebhook(targetUrl: string, payload: unknown): Promise<void> {
+  private async postWebhook(targetUrl: string, payload: unknown, headers?: Record<string, string>): Promise<void> {
     const parsed = validateWebhookTarget(targetUrl);
     const post = this.deps.post ?? ((url: string, data: unknown, config?: AxiosRequestConfig) => axios.post(url, data, config));
     if (process.env.ALLOW_CUSTOM_PROVIDER_HOSTS === 'true') {
-      await post(targetUrl, payload, { ...WEBHOOK_REQUEST, proxy: false });
+      await post(targetUrl, payload, { ...WEBHOOK_REQUEST, proxy: false, ...(headers && { headers }) });
       return;
     }
     const address = await resolvePublicAddress(parsed.hostname, {
@@ -96,7 +131,7 @@ export class AlertService {
     const httpAgent = new HttpAgent(agentOptions);
     const httpsAgent = new HttpsAgent(agentOptions);
     try {
-      await post(targetUrl, payload, { ...WEBHOOK_REQUEST, httpAgent, httpsAgent, proxy: false });
+      await post(targetUrl, payload, { ...WEBHOOK_REQUEST, httpAgent, httpsAgent, proxy: false, ...(headers && { headers }) });
     } finally {
       httpAgent.destroy();
       httpsAgent.destroy();
@@ -109,8 +144,8 @@ export class AlertService {
     const ids = new Set(notifications.map(notification => notification.id));
     for (const id of this.destinations.keys()) if (!ids.has(id)) this.destinations.delete(id);
     for (const notification of notifications) {
-      const { enabled, channel, webhookUrl, notifyOnFailure, notifyOnPermanentFailOnly } = notification;
-      const fingerprint = createHash('sha256').update(JSON.stringify({ enabled, channel, webhookUrl, notifyOnFailure, notifyOnPermanentFailOnly })).digest('hex');
+      const { enabled, channel, webhookUrl, apiKey, opsgenieRegion, notifyOnFailure, notifyOnPermanentFailOnly } = notification;
+      const fingerprint = createHash('sha256').update(JSON.stringify({ enabled, channel, webhookUrl, apiKey, opsgenieRegion, notifyOnFailure, notifyOnPermanentFailOnly })).digest('hex');
       if (this.destinations.get(notification.id)?.fingerprint !== fingerprint) {
         this.destinations.set(notification.id, { fingerprint, lastAlertTimes: new Map(), windowStart: Date.now(), windowCount: 0, suppressed: 0 });
       }
@@ -146,7 +181,7 @@ export class AlertService {
     const dedupeKey = `${details.entityKey || 'global'}:${details.error.substring(0, 50)}`;
     let queued = false;
     for (const config of notifications) {
-      if (!config.enabled || !config.webhookUrl || config.notifyOnFailure === false) continue;
+      if (!config.enabled || !isConfigured(config) || config.notifyOnFailure === false) continue;
       if (config.notifyOnPermanentFailOnly !== false && !details.permanent) continue;
       const state = this.destinations.get(config.id)!;
       const lastSent = state.lastAlertTimes.get(dedupeKey);
@@ -164,7 +199,7 @@ export class AlertService {
       if (state.windowCount >= MAX_ALERTS_PER_WINDOW) { state.suppressed++; continue; }
       state.windowCount++;
       state.lastAlertTimes.set(dedupeKey, now);
-      void this.deliver(config, { ...details, message }, now).then(sent => {
+      void this.deliver(config, { ...details, message }, now, dedupeKey).then(sent => {
         if (!sent && state.lastAlertTimes.get(dedupeKey) === now) state.lastAlertTimes.delete(dedupeKey);
       });
       queued = true;
@@ -172,7 +207,7 @@ export class AlertService {
     return queued;
   }
 
-  private async deliver(config: { channel: string; webhookUrl: string }, details: AlertDetails, now: number): Promise<boolean> {
+  private async deliver(config: { channel: string; webhookUrl: string; apiKey?: string; opsgenieRegion?: OpsgenieRegion }, details: AlertDetails, now: number, dedupeKey: string): Promise<boolean> {
     try {
       if (config.channel === 'SLACK') {
         await this.postWebhook(config.webhookUrl, {
@@ -212,6 +247,29 @@ export class AlertService {
             }
           ]
         });
+      } else if (config.channel === 'TEAMS_WORKFLOW') {
+        await this.postWebhook(config.webhookUrl, teamsWorkflowCard([
+          { type: 'TextBlock', text: `🚨 ${clip(details.title.trim() || 'Sync failure', 256)}`, weight: 'Bolder', size: 'Medium', color: 'Attention', wrap: true },
+          { type: 'TextBlock', text: discordText(details.message, 'Synchronization failed.', 3000), wrap: true },
+          { type: 'FactSet', facts: [
+            { title: 'Entity', value: discordText(details.entityKey, 'N/A', 256) },
+            { title: 'Source', value: discordText(details.triggerSource, 'SYSTEM', 256) },
+            { title: 'Time', value: new Date(now).toISOString() }
+          ] },
+          { type: 'TextBlock', text: discordText(details.error, 'Unknown error', 3000), wrap: true, fontType: 'Monospace' }
+        ]));
+      } else if (config.channel === 'OPSGENIE') {
+        const entity = details.entityKey?.trim();
+        await this.postWebhook(OPSGENIE_URLS[config.opsgenieRegion ?? 'US'] ?? OPSGENIE_URLS.US, {
+          message: clip(`Jira ⟷ Freshworks Sync: ${details.title}`, 130),
+          // The same failure keeps one open alert, which Opsgenie counts instead of opening another.
+          alias: `jira-freshworks-sync:${createHash('sha256').update(dedupeKey).digest('hex').slice(0, 32)}`,
+          description: clip(`${details.message}\n\nEntity: ${entity || 'N/A'}\nSource: ${details.triggerSource || 'SYSTEM'}\nError: ${details.error}`, 15000),
+          source: OPSGENIE_SOURCE,
+          ...(entity && { entity: clip(entity, 512) }),
+          tags: ['jira-freshworks-sync', details.permanent ? 'permanent-failure' : 'transient-failure'],
+          details: { entity: entity || 'N/A', source: details.triggerSource || 'SYSTEM', error: clip(details.error, 1000) }
+        }, { Authorization: `GenieKey ${config.apiKey}` });
       } else if (config.channel === 'DISCORD') {
         await this.postWebhook(discordWebhookUrl(config.webhookUrl), {
           allowed_mentions: { parse: [] },
@@ -249,8 +307,8 @@ export class AlertService {
   async sendTestAlert(id?: string): Promise<{ success: boolean; error?: string }> {
     const notifications = this.refreshDestinations();
     const config = id ? notifications.find(notification => notification.id === id) : notifications[0];
-    if (!config || !config.webhookUrl) {
-      return { success: false, error: 'Webhook URL is not configured' };
+    if (!config || !isConfigured(config)) {
+      return { success: false, error: config?.channel === 'OPSGENIE' ? 'Opsgenie API key is not configured' : 'Webhook URL is not configured' };
     }
 
     try {
@@ -282,6 +340,20 @@ export class AlertService {
             }
           ]
         });
+      } else if (config.channel === 'TEAMS_WORKFLOW') {
+        await this.postWebhook(config.webhookUrl, teamsWorkflowCard([
+          { type: 'TextBlock', text: '✅ Jira ⟷ Freshworks Sync Hub: Test Alert', weight: 'Bolder', size: 'Medium', color: 'Good', wrap: true },
+          { type: 'TextBlock', text: 'This test message confirms that your Microsoft Teams Workflows webhook is working properly.', wrap: true }
+        ]));
+      } else if (config.channel === 'OPSGENIE') {
+        await this.postWebhook(OPSGENIE_URLS[config.opsgenieRegion ?? 'US'] ?? OPSGENIE_URLS.US, {
+          message: 'Jira ⟷ Freshworks Sync Hub: Test alert',
+          alias: 'jira-freshworks-sync:test',
+          description: 'This test alert confirms that your Opsgenie integration is configured correctly. Close it in Opsgenie.',
+          source: OPSGENIE_SOURCE,
+          tags: ['jira-freshworks-sync', 'test'],
+          priority: 'P5'
+        }, { Authorization: `GenieKey ${config.apiKey}` });
       } else if (config.channel === 'DISCORD') {
         await this.postWebhook(discordWebhookUrl(config.webhookUrl), {
           allowed_mentions: { parse: [] },
@@ -303,7 +375,12 @@ export class AlertService {
       return { success: true };
     } catch {
       // HTTP errors can contain the complete webhook URL and its secret token.
-      return { success: false, error: 'Webhook delivery failed; check the destination and try again' };
+      return {
+        success: false,
+        error: config.channel === 'OPSGENIE'
+          ? 'Opsgenie delivery failed; check the API key and region and try again'
+          : 'Webhook delivery failed; check the destination and try again'
+      };
     }
   }
 }

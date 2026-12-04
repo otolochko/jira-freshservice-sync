@@ -2,18 +2,21 @@ import type { ApiClient } from '../apiClient.js';
 import type { App } from '../app.js';
 import type { NotificationRecord } from '../dto.js';
 
-/** The alert editor's form; the webhook URL of a saved destination is shown masked and sent only when replaced. */
+/** The alert editor's form; the webhook URL or Opsgenie API key of a saved destination is shown masked and sent only when replaced. */
 export interface NotificationForm {
   name: string;
   enabled: boolean;
   channel: string;
   webhookUrl: string;
   webhookUrlMasked?: string;
+  apiKey: string;
+  apiKeyMasked?: string;
+  opsgenieRegion: 'US' | 'EU' | 'JSM';
   notifyOnFailure: boolean;
   notifyOnPermanentFailOnly: boolean;
 }
 
-/** The Alerts tab: failure-alert destinations (Slack, Teams, Discord, webhooks), their editor and test sends. */
+/** The Alerts tab: failure-alert destinations (Slack, Teams, Discord, Opsgenie, webhooks), their editor and test sends. */
 export function alertsPart(api: ApiClient) {
   return {
     notificationForm: { 
@@ -21,6 +24,8 @@ export function alertsPart(api: ApiClient) {
       enabled: false, 
       channel: 'SLACK', 
       webhookUrl: '', 
+      apiKey: '',
+      opsgenieRegion: 'US',
       notifyOnFailure: true, 
       notifyOnPermanentFailOnly: true 
     } as NotificationForm,
@@ -48,6 +53,8 @@ export function alertsPart(api: ApiClient) {
         SLACK: 'fa-brands fa-slack text-purple-400',
         DISCORD: 'fa-brands fa-discord text-indigo-400',
         TEAMS: 'fa-brands fa-microsoft text-indigo-400',
+        TEAMS_WORKFLOW: 'fa-brands fa-microsoft text-indigo-400',
+        OPSGENIE: 'icon-bell text-amber-400',
         GENERIC_WEBHOOK: 'icon-link text-slate-400'
       } as Record<string, string>)[channel] || 'icon-link text-slate-400';
     },
@@ -56,9 +63,19 @@ export function alertsPart(api: ApiClient) {
       return ({
         SLACK: 'Slack',
         DISCORD: 'Discord',
-        TEAMS: 'Microsoft Teams',
+        TEAMS: 'Microsoft Teams (Connector, deprecated)',
+        TEAMS_WORKFLOW: 'Microsoft Teams (Workflows)',
+        OPSGENIE: 'Opsgenie',
         GENERIC_WEBHOOK: 'Generic HTTP Webhook'
       } as Record<string, string>)[channel] || channel;
+    },
+
+    notificationRegionLabel(region?: string): string {
+      return ({
+        US: 'Opsgenie (US)',
+        EU: 'Opsgenie (EU)',
+        JSM: 'Jira Service Management Operations'
+      } as Record<string, string>)[region || 'US'] || 'Opsgenie';
     },
 
     get notificationWebhookPlaceholder(): string {
@@ -66,6 +83,7 @@ export function alertsPart(api: ApiClient) {
         SLACK: 'https://hooks.slack.com/services/...',
         DISCORD: 'https://discord.com/api/webhooks/...',
         TEAMS: 'https://outlook.office.com/webhook/...',
+        TEAMS_WORKFLOW: 'https://prod-00.westus.logic.azure.com:443/workflows/...',
         GENERIC_WEBHOOK: 'https://example.com/alerts'
       } as Record<string, string>)[this.notificationForm.channel] || 'https://example.com/alerts';
     },
@@ -74,7 +92,8 @@ export function alertsPart(api: ApiClient) {
       return ({
         SLACK: 'Paste the incoming webhook URL from your Slack app.',
         DISCORD: 'In Discord, open Channel Settings → Integrations → Webhooks, then copy the webhook URL.',
-        TEAMS: 'Paste the incoming webhook URL from your Microsoft Teams connector.',
+        TEAMS: 'Microsoft is retiring Office 365 Connectors. Create a Teams workflow instead and choose Microsoft Teams (Workflows).',
+        TEAMS_WORKFLOW: 'In Teams, add the "Send webhook alerts to a channel" workflow to the channel and paste its webhook URL.',
         GENERIC_WEBHOOK: 'Use an endpoint that accepts JSON alert payloads via HTTP POST.'
       } as Record<string, string>)[this.notificationForm.channel] || '';
     },
@@ -103,7 +122,7 @@ export function alertsPart(api: ApiClient) {
     addNotification(): void {
       if (this.notificationBusy || this.notificationsUnreadable) return;
       this.notificationEditingId = null;
-      this.notificationForm = { name: '', enabled: false, channel: 'SLACK', webhookUrl: '', webhookUrlMasked: '', notifyOnFailure: true, notifyOnPermanentFailOnly: true };
+      this.notificationForm = { name: '', enabled: false, channel: 'SLACK', webhookUrl: '', webhookUrlMasked: '', apiKey: '', apiKeyMasked: '', opsgenieRegion: 'US', notifyOnFailure: true, notifyOnPermanentFailOnly: true };
       this.savedNotificationSettings = JSON.stringify(this.notificationForm);
       this.notificationEditorOpen = true;
       void this.$nextTick(() => this.$refs.notificationName?.focus());
@@ -112,7 +131,7 @@ export function alertsPart(api: ApiClient) {
     editNotification(record: NotificationRecord): void {
       if (this.notificationBusy) return;
       this.notificationEditingId = record.id;
-      this.notificationForm = { name: record.name, enabled: record.enabled, channel: record.channel, webhookUrl: '', webhookUrlMasked: record.webhookUrlMasked || '', notifyOnFailure: record.notifyOnFailure, notifyOnPermanentFailOnly: record.notifyOnPermanentFailOnly };
+      this.notificationForm = { name: record.name, enabled: record.enabled, channel: record.channel, webhookUrl: '', webhookUrlMasked: record.webhookUrlMasked || '', apiKey: '', apiKeyMasked: record.apiKeyMasked || '', opsgenieRegion: record.opsgenieRegion || 'US', notifyOnFailure: record.notifyOnFailure, notifyOnPermanentFailOnly: record.notifyOnPermanentFailOnly };
       this.savedNotificationSettings = JSON.stringify(this.notificationForm);
       this.notificationEditorOpen = true;
       void this.$nextTick(() => this.$refs.notificationName?.focus());
@@ -122,7 +141,7 @@ export function alertsPart(api: ApiClient) {
       if (this.notificationBusy) return;
       this.notificationEditorOpen = false;
       this.notificationEditingId = null;
-      this.notificationForm = { name: '', enabled: false, channel: 'SLACK', webhookUrl: '', webhookUrlMasked: '', notifyOnFailure: true, notifyOnPermanentFailOnly: true };
+      this.notificationForm = { name: '', enabled: false, channel: 'SLACK', webhookUrl: '', webhookUrlMasked: '', apiKey: '', apiKeyMasked: '', opsgenieRegion: 'US', notifyOnFailure: true, notifyOnPermanentFailOnly: true };
       this.savedNotificationSettings = JSON.stringify(this.notificationForm);
     },
 
@@ -133,15 +152,15 @@ export function alertsPart(api: ApiClient) {
         const form = this.notificationForm;
         const res = await api.request(this.notificationEditingId ? '/api/notifications/' + encodeURIComponent(this.notificationEditingId) : '/api/notifications', {
           method: this.notificationEditingId ? 'PUT' : 'POST', headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ name: form.name, enabled: form.enabled, channel: form.channel, webhookUrl: form.webhookUrl, notifyOnFailure: form.notifyOnFailure, notifyOnPermanentFailOnly: form.notifyOnPermanentFailOnly })
+          body: JSON.stringify({ name: form.name, enabled: form.enabled, channel: form.channel, ...(form.channel === 'OPSGENIE' ? { webhookUrl: '', apiKey: form.apiKey, opsgenieRegion: form.opsgenieRegion } : { webhookUrl: form.webhookUrl }), notifyOnFailure: form.notifyOnFailure, notifyOnPermanentFailOnly: form.notifyOnPermanentFailOnly })
         });
         const data = await res.json();
         if (!res.ok) {
           const fieldErrors = data.details?.fieldErrors;
-          const guidance = { name: 'Enter a notification name of 1 to 120 characters', enabled: 'Alert enabled setting must be true or false', channel: 'Select a valid notification provider', webhookUrl: 'Enter a valid public HTTPS webhook URL', notifyOnFailure: 'Failure alert setting must be true or false', notifyOnPermanentFailOnly: 'Select a valid alert severity filter' };
+          const guidance = { name: 'Enter a notification name of 1 to 120 characters', enabled: 'Alert enabled setting must be true or false', channel: 'Select a valid notification provider', webhookUrl: 'Enter a valid public HTTPS webhook URL', apiKey: 'Enter the API key of an Opsgenie API integration (letters, digits and dashes)', opsgenieRegion: 'Select an Opsgenie region', notifyOnFailure: 'Failure alert setting must be true or false', notifyOnPermanentFailOnly: 'Select a valid alert severity filter' };
           const issues = fieldErrors && typeof fieldErrors === 'object' ? Object.entries(guidance).filter(([field]) => Array.isArray(fieldErrors[field]) && fieldErrors[field].length).map(([, message]) => message) : [];
           // A 409 carries a fixed reason (saved destinations that cannot be read).
-          throw new Error(issues.length ? issues.join('. ') : ['Webhook URL is required', 'Webhook URL is required when notifications are enabled'].includes(data.error) || (res.status === 409 && data.error) ? data.error : 'Failed to save notification');
+          throw new Error(issues.length ? issues.join('. ') : ['Webhook URL is required', 'Opsgenie API key is required', 'Webhook URL is required when notifications are enabled'].includes(data.error) || (res.status === 409 && data.error) ? data.error : 'Failed to save notification');
         }
         this.notificationEditorOpen = false;
         this.notificationEditingId = null;
@@ -158,7 +177,7 @@ export function alertsPart(api: ApiClient) {
         title: 'Delete notification',
         message: 'Delete notification "' + record.name + '"?',
         details: [
-          'Channel: ' + this.notificationChannelLabel(record.channel) + (record.webhookUrlMasked ? ' (' + record.webhookUrlMasked + ')' : ''),
+          'Channel: ' + this.notificationChannelLabel(record.channel) + (record.channel === 'OPSGENIE' ? ' (' + this.notificationRegionLabel(record.opsgenieRegion) + (record.apiKeyMasked ? ', key ' + record.apiKeyMasked : '') + ')' : record.webhookUrlMasked ? ' (' + record.webhookUrlMasked + ')' : ''),
           ...(lastEnabled ? ['This is the only enabled alert destination: after deleting it, sync failures raise no alerts'] : [])
         ],
         confirmLabel: 'Delete notification',
@@ -183,7 +202,7 @@ export function alertsPart(api: ApiClient) {
         title: 'Discard alert destinations',
         message: 'Discard the saved alert destinations that cannot be read?',
         details: [
-          'Their webhook URLs are lost; add the destinations again afterwards',
+          'Their webhook URLs and API keys are lost; add the destinations again afterwards',
           'If the service only lacks the SETTINGS_ENCRYPTION_KEY they were saved with, start it with that key instead'
         ],
         confirmLabel: 'Discard destinations',
@@ -206,13 +225,13 @@ export function alertsPart(api: ApiClient) {
     },
 
     async testNotification(record: NotificationRecord): Promise<void> {
-      if (this.notificationBusy || !record.webhookConfigured || (this.notificationEditingId === record.id && this.notificationSettingsDirty)) return;
+      if (this.notificationBusy || !(record.webhookConfigured || record.apiKeyConfigured) || (this.notificationEditingId === record.id && this.notificationSettingsDirty)) return;
       this.notificationTesting = true;
       try {
         const res = await api.request('/api/notifications/' + encodeURIComponent(record.id) + '/test', { method: 'POST' });
         const data = await res.json();
         if (!res.ok || !data.success) throw new Error(data.error || 'Failed to send test notification');
-        this.notify('Test alert sent to the saved webhook. Check your notification channel.');
+        this.notify(record.channel === 'OPSGENIE' ? 'Test alert sent to Opsgenie. Close it there after checking.' : 'Test alert sent to the saved webhook. Check your notification channel.');
       } catch (e) { this.notify((e as Error).message, 'error'); }
       finally { this.notificationTesting = false; }
     },

@@ -4,7 +4,8 @@ export type FreshPlatform = 'freshservice' | 'freshdesk';
 
 export type ConflictResolution = 'LAST_WINS' | 'JIRA_WINS' | 'FRESH_WINS';
 
-export type NotificationChannel = 'SLACK' | 'TEAMS' | 'DISCORD' | 'GENERIC_WEBHOOK';
+export type NotificationChannel = 'SLACK' | 'TEAMS' | 'TEAMS_WORKFLOW' | 'DISCORD' | 'OPSGENIE' | 'GENERIC_WEBHOOK';
+export type OpsgenieRegion = 'US' | 'EU' | 'JSM';
 
 export interface NotificationConfig {
   enabled: boolean;
@@ -12,6 +13,10 @@ export interface NotificationConfig {
   webhookUrl: string;
   notifyOnFailure: boolean;
   notifyOnPermanentFailOnly: boolean; // only notify when queue attempts exhausted
+  /** OPSGENIE only: API key of an Opsgenie / JSM Operations API integration (GenieKey). A secret: never returned by the API. */
+  apiKey?: string;
+  /** OPSGENIE only: which Alerts API receives the alert (default US). */
+  opsgenieRegion?: OpsgenieRegion;
 }
 
 /** A saved failure-alert destination. Webhook URLs must be redacted in API responses. */

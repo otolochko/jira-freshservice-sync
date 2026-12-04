@@ -976,7 +976,7 @@ export class AppDatabase {
   /**
    * The stored `notification_config`: the collection, the legacy singleton object, or null when none is stored. Throws
    * NotificationsUnreadableError when it is encrypted without a key, cannot be decrypted or parsed, or has another shape
-   * (an element that is not an object with a string id, a webhookUrl that is not a string); the caught error is discarded.
+   * (an element that is not an object with a string id, a webhookUrl or apiKey that is not a string); the caught error is discarded.
    */
   private readStoredNotifications(): AlertNotification[] | NotificationConfig | null {
     const row = this.db.prepare("SELECT value FROM settings WHERE key = 'notification_config'").get() as { value: string } | undefined;
@@ -990,8 +990,8 @@ export class AppDatabase {
     try { stored = JSON.parse(text); } catch { throw new NotificationsUnreadableError('DAMAGED'); }
     const record = (value: unknown): value is Record<string, unknown> => {
       if (typeof value !== 'object' || value === null || Array.isArray(value)) return false;
-      const { webhookUrl } = value as { webhookUrl?: unknown };
-      return webhookUrl === undefined || typeof webhookUrl === 'string';
+      const { webhookUrl, apiKey } = value as { webhookUrl?: unknown; apiKey?: unknown };
+      return (webhookUrl === undefined || typeof webhookUrl === 'string') && (apiKey === undefined || typeof apiKey === 'string');
     };
     if (stored === null) return null;
     if (Array.isArray(stored) ? stored.every(item => record(item) && typeof item.id === 'string') : record(stored)) {

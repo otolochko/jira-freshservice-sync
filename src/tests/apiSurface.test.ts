@@ -63,7 +63,8 @@ for (const encrypted of [false, true]) {
       for (const secret of [SECRETS.jiraToken, SECRETS.freshKey, SECRETS.webhook, 'FAKE-WEBHOOK-SECRET']) {
         assert.ok(!all.includes(secret), `leaked ${secret}`);
       }
-      assert.ok(!/apiToken|apiKey/.test(all));
+      // Notification records carry an always-empty `apiKey` (Opsgenie); only a filled one would be a leak.
+      assert.ok(!/apiToken|"apiKey":"[^"]/.test(all));
       // Non-secret fields stay visible so the dashboard can show what is configured.
       assert.deepEqual(JSON.parse(bodies[0]).connections[0].config, { baseUrl: 'https://fake.atlassian.net', email: 'fake@example.com', serviceAccountId: 'acc-1' });
       assert.equal(JSON.parse(bodies[1]).connections[0].config.domain, 'fake.freshservice.com');

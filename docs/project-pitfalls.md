@@ -1541,7 +1541,7 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
   throws `NotificationsUnreadableError` (`Alert destinations cannot be read, so no failure alert is sent: ` followed by the
   key or the not-valid next step, both naming Discard on the Alerts tab) and writes nothing when the value is `enc:v1:`
   while no key is set, cannot be decrypted or parsed, or has another shape (an element that is not an object with a
-  string `id`, a `webhookUrl` that is not a string). `AlertService.sendFailureAlert` never rejects: when the destinations
+  string `id`, a `webhookUrl` or an `apiKey` that is not a string). `AlertService.sendFailureAlert` never rejects: when the destinations
   cannot be loaded it logs the reason once (`console.error`, again only after they loaded in between) and returns false.
   `AppDatabase.notificationsReadError()` reads without writing (the legacy upgrade in `getNotifications` writes) for health
   (one problem, area `alerts`) and the Inbox (system item `ALERTS_UNREADABLE`, severity error), also while paused.
@@ -2010,3 +2010,22 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
   `src/tests/connections.test.ts` (one paced client per connection across the metadata routes, replaced on a
   configuration change, `truncated` in both responses, a 429 pausing the site and other failures not), `src/tests/clientReuse.test.ts`,
   `src/tests/dashboardFreshRouting.test.ts` (editor state and notes).
+
+## 34. Alert destination secrets never leave the server and never cross channel types
+
+- **Rule:** every secret field of an alert destination (`webhookUrl`, and `apiKey` of an `OPSGENIE` destination) is
+  stripped by `safeNotification` and replaced by `<field>Configured` and `<field>Masked` (`webhookUrl: ''`, `apiKey: ''`);
+  no notification response (list, create, update, test errors, legacy settings routes) contains a raw secret, and error
+  texts never quote one. A blank secret on `PUT /api/notifications/:id` keeps the stored one only when the stored record
+  has the same channel (a blank `apiKey` needs a stored `OPSGENIE` record, a blank `webhookUrl` a stored record of the
+  same webhook channel, so a `TEAMS` connector URL never becomes a `TEAMS_WORKFLOW` destination; otherwise 400
+  `Opsgenie API key is required` / `Webhook URL is required`). Switching the channel type drops the other type's
+  secret (`apiKey` and `opsgenieRegion` removed for webhook channels, `webhookUrl` `''` for `OPSGENIE`). The legacy
+  `POST /api/settings/notifications` still keeps a blank URL across webhook channels (it has no Opsgenie channel).
+- **Why:** a secret returned to the browser can leak through screenshots, logs and shared sessions, and a secret kept
+  across channel types would send alerts, or an Opsgenie key, to the wrong destination with stale credentials. The
+  Opsgenie alias is a hash of the entity and error key, so it exposes neither the key nor the record text beyond the
+  alert itself.
+- **Check:** `src/tests/teamsWorkflowOpsgenie.test.ts` and `src/tests/apiSurface.test.ts` assert that no raw key or webhook
+  URL appears in any notification response, that a blank key is kept only for an `OPSGENIE` record, and that a type
+  switch drops the other secret.
