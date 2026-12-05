@@ -3203,7 +3203,7 @@
               <input type="checkbox" x-model="wizardForm.syncComments" class="mt-0.5 rounded bg-slate-900 border-slate-700 text-blue-600 focus:ring-0">
               <div>
                 <span class="block text-xs font-semibold text-fg">Sync comments & notes</span>
-                <span class="block text-[11px] text-slate-400 mt-0.5">Bidirectional synchronization of public replies and internal agent notes.</span>
+                <span class="block text-[11px] text-slate-400 mt-0.5">Public comments and replies in both directions. Internal comments and private notes are set under Advanced.</span>
               </div>
             </label>
 
@@ -3256,7 +3256,7 @@
               <input type="checkbox" x-model="wizardForm.subtaskSync.enabled" class="mt-0.5 rounded bg-slate-900 border-slate-700 text-blue-600 focus:ring-0">
               <div>
                 <span class="block text-xs font-semibold text-fg">Subtask ⟷ task synchronization</span>
-                <span class="block text-[11px] text-slate-400 mt-0.5">Sync Jira sub-tasks into Freshservice child tasks bidirectionally.</span>
+                <span class="block text-[11px] text-slate-400 mt-0.5">Mirror Jira sub-tasks and Freshservice child tasks, in the direction chosen below.</span>
               </div>
             </label>
           </div>
@@ -3270,7 +3270,177 @@
               placeholder="Sub-task"
               class="w-full bg-slate-900 border border-slate-700/80 rounded-md px-3.5 py-1.5 text-sm text-fg focus:border-blue-500">
             <p class="text-[11px] text-slate-400">Specifies the exact Jira issue type name used when creating child subtasks.</p>
+            <label for="wizard-subtask-direction" class="block text-xs font-medium text-emerald-400 pt-2">Subtask direction</label>
+            <select id="wizard-subtask-direction" x-model="wizardForm.subtaskSync.direction" aria-describedby="wizard-subtask-direction-help"
+              class="w-full bg-slate-900 border border-slate-700/80 rounded-md px-3 py-1.5 text-sm text-fg focus:border-blue-500">
+              <option value="BIDIRECTIONAL">Both directions</option>
+              <option value="JIRA_TO_FRESH" x-text="'Jira sub-tasks → ' + wizardFreshName + ' tasks only'"></option>
+              <option value="FRESH_TO_JIRA" x-text="wizardFreshName + ' tasks → Jira sub-tasks only'"></option>
+            </select>
+            <p id="wizard-subtask-direction-help" class="text-[11px] text-slate-400">Which side's children are mirrored to the other. The rule's own direction still applies.</p>
           </div>
+
+          <!-- Pickers of the User mappings and Advanced panels: native datalists, so any id can still be typed (JFSHD-117) -->
+          <datalist id="wizard-jira-users">
+            <template x-for="u in jiraAssignableUsers" :key="u.accountId">
+              <option :value="u.accountId" :label="u.displayName + (u.email ? ' <' + u.email + '>' : '')"></option>
+            </template>
+          </datalist>
+          <datalist id="wizard-fresh-agents">
+            <template x-for="a in freshAgents" :key="a.id">
+              <option :value="a.id" :label="a.name + (a.email ? ' <' + a.email + '>' : '')"></option>
+            </template>
+          </datalist>
+          <datalist id="wizard-jira-custom-fields">
+            <template x-for="f in jiraFields.filter(f => f.id.startsWith('customfield_'))" :key="f.id">
+              <option :value="f.id" :label="f.name"></option>
+            </template>
+          </datalist>
+          <datalist id="wizard-fresh-custom-fields">
+            <template x-for="f in freshFields.filter(f => f.id.startsWith('cf_'))" :key="f.id">
+              <option :value="f.id" :label="f.name"></option>
+            </template>
+          </datalist>
+
+          <!-- User mappings (userSync): explicit pairs and the two fallbacks -->
+          <details class="glass-card rounded-lg border border-slate-800 group">
+            <summary class="cursor-pointer px-4 py-3 flex items-center justify-between gap-3">
+              <span>
+                <span class="block text-xs font-semibold text-fg">User mappings</span>
+                <span class="block text-[11px] text-slate-400 mt-0.5" x-text="'Which ' + wizardFreshName + ' agent stands for which Jira user, for the assignee and for user fields.'"></span>
+              </span>
+              <span class="text-[11px] font-mono px-2 py-0.5 rounded bg-slate-800 text-slate-300 border border-slate-700 shrink-0"
+                x-text="(wizardForm.userSync.userMappings || []).length + ((wizardForm.userSync.userMappings || []).length === 1 ? ' pair' : ' pairs')"></span>
+            </summary>
+            <div class="px-4 pb-4 space-y-4 border-t border-slate-800 pt-4">
+              <p class="text-[11px] text-slate-400">
+                Pick from the project's assignable users and the connection's agents, or type an id. A row matches the Jira
+                account id, or the Jira e-mail when Jira shares it. Rows are checked before matching by e-mail.
+              </p>
+              <p x-show="!wizardForm.jiraProjectKey || !wizardForm.jiraConnectionId" class="text-[11px] text-slate-500">Choose a Jira connection and project on the General stage to list its users.</p>
+              <p x-show="jiraAssignableUsersTruncated" x-cloak class="text-[11px] text-amber-400">Only the first 100 assignable Jira users are listed; type the account id of anyone else.</p>
+              <p x-show="freshListsTruncated.includes('agents')" x-cloak class="text-[11px] text-amber-400">Only the first 5,000 agents are listed; type the id of anyone else.</p>
+
+              <div class="space-y-2">
+                <div x-show="(wizardForm.userSync.userMappings || []).length > 0" class="hidden sm:grid grid-cols-[1fr_auto_1fr_auto] gap-2 text-[11px] font-medium text-slate-400 px-2">
+                  <span>Jira account id</span><span class="w-3"></span><span x-text="wizardFreshName + ' agent id'"></span><span class="w-7"></span>
+                </div>
+                <template x-for="(um, uIdx) in (wizardForm.userSync.userMappings || [])" :key="uIdx">
+                  <div class="grid grid-cols-1 sm:grid-cols-[1fr_auto_1fr_auto] gap-2 items-start bg-slate-950 p-2 rounded-md border border-slate-800">
+                    <div>
+                      <input type="text" list="wizard-jira-users" x-model="um.jiraAccountId" @change="onUserMappingJiraChange(um)" autocomplete="off" spellcheck="false"
+                        :aria-label="'Jira account id, pair ' + (uIdx + 1)" placeholder="Jira user or account id"
+                        class="w-full bg-slate-900 border border-slate-700 rounded-md px-2.5 py-1.5 text-xs text-fg font-mono focus:border-blue-500">
+                      <span class="block text-[11px] mt-1 truncate" :class="jiraUserLabel(um.jiraAccountId, um.jiraDisplayName) ? 'text-slate-400' : 'text-slate-600'"
+                        x-text="jiraUserLabel(um.jiraAccountId, um.jiraDisplayName) || (String(um.jiraAccountId || '').trim() ? 'Not in the loaded list' : '')"></span>
+                    </div>
+                    <i class="icon-arrow-left-right text-slate-500 text-xs mt-2 hidden sm:block" aria-hidden="true"></i>
+                    <div>
+                      <input type="text" list="wizard-fresh-agents" x-model="um.freshUserId" @change="onUserMappingFreshChange(um)" autocomplete="off" inputmode="numeric"
+                        :aria-label="wizardFreshName + ' agent id, pair ' + (uIdx + 1)" placeholder="Agent or agent id"
+                        class="w-full bg-slate-900 border border-slate-700 rounded-md px-2.5 py-1.5 text-xs text-fg font-mono focus:border-blue-500">
+                      <span class="block text-[11px] mt-1 truncate" :class="freshAgentLabel(um.freshUserId, um.freshName) ? 'text-slate-400' : 'text-slate-600'"
+                        x-text="freshAgentLabel(um.freshUserId, um.freshName) || (String(um.freshUserId ?? '').trim() ? 'Not in the loaded list' : '')"></span>
+                    </div>
+                    <button type="button" @click="removeUserMappingRow(uIdx)" class="p-1.5 text-slate-500 hover:text-rose-400 transition-colors cursor-pointer justify-self-end"
+                      :aria-label="'Remove user pair ' + (uIdx + 1)" title="Remove user pair">
+                      <i class="icon-trash-2 text-xs" aria-hidden="true"></i>
+                    </button>
+                  </div>
+                </template>
+                <button type="button" @click="addUserMappingRow()"
+                  class="px-3 py-1 bg-card hover:bg-slate-800 text-fg border border-slate-700 rounded-md text-xs font-medium flex items-center gap-1 cursor-pointer">
+                  <i class="icon-plus text-[11px]" aria-hidden="true"></i> Add user pair
+                </button>
+              </div>
+
+              <div class="grid grid-cols-1 sm:grid-cols-2 gap-4 pt-3 border-t border-slate-800">
+                <div>
+                  <label for="wizard-fallback-fresh-agent" class="block text-xs font-medium text-slate-300 mb-1.5" x-text="'Fallback ' + wizardFreshName + ' agent'"></label>
+                  <input id="wizard-fallback-fresh-agent" type="text" list="wizard-fresh-agents" x-model="wizardForm.userSync.fallbackFreshUserId" autocomplete="off" inputmode="numeric"
+                    placeholder="None" aria-describedby="wizard-fallback-fresh-agent-help"
+                    class="w-full bg-slate-950 border border-slate-700/80 rounded-md px-3 py-1.5 text-xs text-fg font-mono focus:border-blue-500">
+                  <span class="block text-[11px] text-slate-400 mt-1 truncate" x-text="freshAgentLabel(wizardForm.userSync.fallbackFreshUserId)"></span>
+                  <p id="wizard-fallback-fresh-agent-help" class="text-[11px] text-slate-500 mt-1" x-text="'Jira → ' + wizardFreshName + ': the assignee when the Jira issue is unassigned or its assignee matches no pair (nor an agent e-mail, with e-mail matching on). Not used by field mappings.'"></p>
+                </div>
+                <div>
+                  <label for="wizard-fallback-jira-user" class="block text-xs font-medium text-slate-300 mb-1.5">Fallback Jira user</label>
+                  <input id="wizard-fallback-jira-user" type="text" list="wizard-jira-users" x-model="wizardForm.userSync.fallbackJiraAccountId" autocomplete="off" spellcheck="false"
+                    placeholder="None" aria-describedby="wizard-fallback-jira-user-help"
+                    class="w-full bg-slate-950 border border-slate-700/80 rounded-md px-3 py-1.5 text-xs text-fg font-mono focus:border-blue-500">
+                  <span class="block text-[11px] text-slate-400 mt-1 truncate" x-text="jiraUserLabel(wizardForm.userSync.fallbackJiraAccountId)"></span>
+                  <p id="wizard-fallback-jira-user-help" class="text-[11px] text-slate-500 mt-1" x-text="wizardFreshName + ' → Jira: the assignee when the ticket has no agent or its agent matches no pair. Not used by field mappings.'"></p>
+                </div>
+              </div>
+            </div>
+          </details>
+
+          <!-- Advanced: options most rules keep at their defaults -->
+          <details class="glass-card rounded-lg border border-slate-800">
+            <summary class="cursor-pointer px-4 py-3">
+              <span class="text-xs font-semibold text-fg">Advanced</span>
+              <span class="block text-[11px] text-slate-400 mt-0.5">Internal notes, inline images, attachment visibility, pairing comments and cross-reference fields.</span>
+            </summary>
+            <div class="px-4 pb-4 pt-4 border-t border-slate-800 space-y-4">
+              <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <label class="rounded-md p-3 flex items-start gap-3 cursor-pointer bg-slate-950 border border-slate-800 hover:border-slate-700 transition-colors">
+                  <input type="checkbox" x-model="wizardForm.syncInternalNotes" class="mt-0.5 rounded bg-slate-900 border-slate-700 text-blue-600 focus:ring-0">
+                  <span>
+                    <span class="block text-xs font-semibold text-fg">Sync internal comments &amp; private notes</span>
+                    <span class="block text-[11px] text-slate-400 mt-0.5">Internal Jira comments ⟷ private notes, kept internal on the other side. Attachments of private notes travel only with this on.</span>
+                  </span>
+                </label>
+                <label class="rounded-md p-3 flex items-start gap-3 cursor-pointer bg-slate-950 border border-slate-800 hover:border-slate-700 transition-colors">
+                  <input type="checkbox" x-model="wizardForm.syncInlineImages" class="mt-0.5 rounded bg-slate-900 border-slate-700 text-blue-600 focus:ring-0">
+                  <span>
+                    <span class="block text-xs font-semibold text-fg">Sync inline images</span>
+                    <span class="block text-[11px] text-slate-400 mt-0.5">Transfer images embedded in descriptions and comments. Off: a text placeholder stands where each image was.</span>
+                  </span>
+                </label>
+                <label class="rounded-md p-3 flex items-start gap-3 cursor-pointer bg-slate-950 border border-slate-800 hover:border-slate-700 transition-colors">
+                  <input type="checkbox" x-model="wizardForm.syncOnlyPublicAttachments" class="mt-0.5 rounded bg-slate-900 border-slate-700 text-blue-600 focus:ring-0">
+                  <span>
+                    <span class="block text-xs font-semibold text-fg">Only public attachments</span>
+                    <span class="block text-[11px] text-slate-400 mt-0.5" x-text="'Jira → ' + wizardFreshName + ': skip files and inline images that belong to internal Jira comments.'"></span>
+                  </span>
+                </label>
+                <label class="rounded-md p-3 flex items-start gap-3 cursor-pointer bg-slate-950 border border-slate-800 hover:border-slate-700 transition-colors">
+                  <input type="checkbox" x-model="wizardForm.pairingCommentEnabled" class="mt-0.5 rounded bg-slate-900 border-slate-700 text-blue-600 focus:ring-0">
+                  <span>
+                    <span class="block text-xs font-semibold text-fg">Pairing comment &amp; note</span>
+                    <span class="block text-[11px] text-slate-400 mt-0.5">When a pair is created or linked, post an internal Jira comment and a private note naming the other record.</span>
+                  </span>
+                </label>
+              </div>
+
+              <div class="space-y-3 pt-3 border-t border-slate-800">
+                <div>
+                  <span class="block text-xs font-medium text-slate-300">Cross-reference fields</span>
+                  <span class="block text-[11px] text-slate-400 mt-0.5">Custom fields written with the other record's id, key or link when a pair is created or linked. Leave empty for none.</span>
+                </div>
+                <div class="grid grid-cols-1 sm:grid-cols-3 gap-4">
+                  <div>
+                    <label for="wizard-jira-ticket-id-field" class="block text-[11px] font-medium text-slate-300 mb-1.5" x-text="'Jira field for the ' + wizardFreshName + ' ticket id'"></label>
+                    <input id="wizard-jira-ticket-id-field" type="text" list="wizard-jira-custom-fields" x-model="wizardForm.jiraCustomFieldForTicketId" autocomplete="off" spellcheck="false"
+                      placeholder="e.g. customfield_10185"
+                      class="w-full bg-slate-950 border border-slate-700/80 rounded-md px-3 py-1.5 text-xs text-fg font-mono focus:border-blue-500">
+                  </div>
+                  <div>
+                    <label for="wizard-fresh-issue-key-field" class="block text-[11px] font-medium text-slate-300 mb-1.5" x-text="wizardFreshName + ' field for the Jira key'"></label>
+                    <input id="wizard-fresh-issue-key-field" type="text" list="wizard-fresh-custom-fields" x-model="wizardForm.freshCustomFieldForIssueKey" autocomplete="off" spellcheck="false"
+                      placeholder="e.g. cf_jira_key"
+                      class="w-full bg-slate-950 border border-slate-700/80 rounded-md px-3 py-1.5 text-xs text-fg font-mono focus:border-blue-500">
+                  </div>
+                  <div>
+                    <label for="wizard-fresh-jira-link-field" class="block text-[11px] font-medium text-slate-300 mb-1.5" x-text="wizardFreshName + ' field for the Jira link'"></label>
+                    <input id="wizard-fresh-jira-link-field" type="text" list="wizard-fresh-custom-fields" x-model="wizardForm.issueLinking.freshCustomFieldForJiraLink" autocomplete="off" spellcheck="false"
+                      placeholder="e.g. cf_jira_link"
+                      class="w-full bg-slate-950 border border-slate-700/80 rounded-md px-3 py-1.5 text-xs text-fg font-mono focus:border-blue-500">
+                  </div>
+                </div>
+              </div>
+            </div>
+          </details>
         </div>
 
         <!-- STEP 3: Trigger Filters -->
@@ -3290,9 +3460,13 @@
           <!-- Jira JQL filter (filterJiraJql): evaluated per issue in Jira, Jira to Freshworks only -->
           <div class="glass-card rounded-lg p-4 border border-slate-800 space-y-2">
             <label for="wizard-jira-jql" class="block text-xs font-medium text-slate-300">Jira JQL filter <span class="text-slate-500 font-normal">(optional)</span></label>
-            <p class="text-[11px] text-slate-400">A Jira issue syncs to <span x-text="wizardFreshName"></span> only when it also matches this JQL. Leave it empty for no JQL filter.</p>
+            <p id="wizard-jira-jql-help" class="text-[11px] text-slate-400">
+              A Jira issue syncs to <span x-text="wizardFreshName"></span> only when it matches the Jira trigger filters below
+              <strong class="text-slate-300 font-medium">and</strong> this JQL, for new and synced issues alike. Jira checks the JQL after the trigger
+              filters pass, one request per issue; <span x-text="wizardFreshName"></span> tickets are never checked against it. Leave it empty for no JQL filter.
+            </p>
             <div class="flex flex-col sm:flex-row gap-2">
-              <input id="wizard-jira-jql" type="text" x-model="wizardForm.filterJiraJql" autocomplete="off" spellcheck="false"
+              <input id="wizard-jira-jql" type="text" x-model="wizardForm.filterJiraJql" autocomplete="off" spellcheck="false" aria-describedby="wizard-jira-jql-help"
                 placeholder='e.g. labels = "support" AND priority in (High, Highest)'
                 class="flex-1 bg-slate-950 border border-slate-700/80 rounded-md px-3.5 py-2 text-sm text-fg font-mono focus:border-blue-500 transition-colors">
               <button type="button" @click="testWizardJql()"
@@ -4601,26 +4775,63 @@
             </button>
           </div>
 
+          <!-- Native datalists: the loaded options are offered and any value can still be typed (JFSHD-117) -->
+          <datalist id="value-mapping-jira-options">
+            <template x-for="option in valueMappingOptions('jira')" :key="option"><option :value="option"></option></template>
+          </datalist>
+          <datalist id="value-mapping-fresh-options">
+            <template x-for="option in valueMappingOptions('fresh')" :key="option"><option :value="option"></option></template>
+          </datalist>
+          <p class="text-[11px] text-slate-500"
+            x-text="(valueMappingOptions('jira').length ? valueMappingOptions('jira').length + ' Jira options' : 'No Jira options loaded (only fields on the issue type\'s create screen list them)')
+              + ' · ' + (valueMappingOptions('fresh').length ? valueMappingOptions('fresh').length + ' ' + wizardFreshName + ' choices' : 'no ' + wizardFreshName + ' choices loaded')
+              + '. Type any other value.'"></p>
+
+          <template x-for="sd in [{ side: 'jira', label: 'Jira options without a mapping' }, { side: 'fresh', label: wizardFreshName + ' choices without a mapping' }]" :key="sd.side">
+            <div x-show="unmappedValueOptions(sd.side).length > 0" class="rounded-md border border-amber-500/30 bg-amber-500/5 p-2.5 space-y-1.5">
+              <p class="text-[11px] text-amber-400"
+                x-text="sd.label + ' (' + unmappedValueOptions(sd.side).length + '): no row and no choice of the same name on the other side, so the value is sent as is. Select one to add a row.'"></p>
+              <div class="flex flex-wrap gap-1.5">
+                <template x-for="option in unmappedValueOptions(sd.side)" :key="option">
+                  <button type="button" @click="sd.side === 'jira' ? addValueMappingRow(option, '') : addValueMappingRow('', option)"
+                    class="px-2 py-0.5 rounded border border-amber-500/40 text-[11px] text-amber-300 hover:bg-amber-500/10 cursor-pointer"
+                    :aria-label="'Add a row for ' + option" x-text="option"></button>
+                </template>
+              </div>
+            </div>
+          </template>
+
           <div class="space-y-2 max-h-48 overflow-y-auto pr-1">
             <template x-for="(vm, vIdx) in (selectedFieldMapping.valueMapping || [])" :key="vIdx">
               <div class="flex items-center gap-2 bg-slate-950 p-2 rounded-md border border-slate-800">
                 <input 
                   type="text" 
+                  list="value-mapping-jira-options"
                   x-model="vm.from" 
+                  autocomplete="off"
                   placeholder="Jira Option Value"
-                  class="flex-1 bg-slate-900 border border-slate-700 rounded-lg px-2.5 py-1.5 text-xs text-fg">
-                <i class="icon-arrow-right text-slate-500 text-xs shrink-0"></i>
+                  :aria-label="'Jira option value, row ' + (vIdx + 1)"
+                  :title="isUnknownValueOption('jira', vm.from) ? 'Not one of the loaded Jira options' : ''"
+                  :class="isUnknownValueOption('jira', vm.from) ? 'border-amber-500/60' : 'border-slate-700'"
+                  class="flex-1 min-w-0 bg-slate-900 border rounded-lg px-2.5 py-1.5 text-xs text-fg">
+                <i class="icon-arrow-right text-slate-500 text-xs shrink-0" aria-hidden="true"></i>
                 <input 
                   type="text" 
+                  list="value-mapping-fresh-options"
                   x-model="vm.to" 
+                  autocomplete="off"
                   placeholder="Freshworks Option Value"
-                  class="flex-1 bg-slate-900 border border-slate-700 rounded-lg px-2.5 py-1.5 text-xs text-fg">
+                  :aria-label="wizardFreshName + ' option value, row ' + (vIdx + 1)"
+                  :title="isUnknownValueOption('fresh', vm.to) ? 'Not one of the loaded ' + wizardFreshName + ' choices' : ''"
+                  :class="isUnknownValueOption('fresh', vm.to) ? 'border-amber-500/60' : 'border-slate-700'"
+                  class="flex-1 min-w-0 bg-slate-900 border rounded-lg px-2.5 py-1.5 text-xs text-fg">
                 <button 
                   type="button" 
                   @click="removeValueMappingRow(vIdx)"
                   class="p-1.5 text-slate-500 hover:text-rose-400 transition-colors cursor-pointer"
+                  :aria-label="'Remove option mapping row ' + (vIdx + 1)"
                   title="Remove option mapping">
-                  <i class="icon-trash-2 text-xs"></i>
+                  <i class="icon-trash-2 text-xs" aria-hidden="true"></i>
                 </button>
               </div>
             </template>

@@ -412,7 +412,7 @@ test('GET /api/jira/createmeta returns the create fields of the issue type with 
           { fieldId: 'summary', name: 'Summary', required: true, hasDefaultValue: false, schema: { type: 'string', system: 'summary' } },
           { fieldId: 'reporter', name: 'Reporter', required: true, hasDefaultValue: true, schema: { type: 'user', system: 'reporter' } },
           { fieldId: 'customfield_10050', name: 'Site', required: false, schema: { type: 'option', custom: 'com.atlassian.jira.plugin.system.customfieldtypes:select' },
-            allowedValues: [{ id: '1', value: 'Kyiv' }] }
+            allowedValues: [{ id: '1', value: 'Kyiv' }, { id: '2', value: 'Lviv', disabled: true }, { id: '3', value: ' Kyiv ' }, { id: '4', name: 'Odesa' }] }
         ] } };
       } };
       return original.call(this, key, id);
@@ -427,6 +427,8 @@ test('GET /api/jira/createmeta returns the create fields of the issue type with 
       [['summary', true, false], ['reporter', true, true], ['customfield_10050', false, false]]);
     assert.equal(res.json().fields[2].schema.type, 'option');
     assert.ok(res.json().fields.every((field: any) => !('allowedValues' in field)), 'allowed values are dropped');
+    // Only their labels are kept, for the value mapping pickers: enabled ones, each once (JFSHD-117).
+    assert.deepEqual(res.json().fields.map((field: any) => field.options), [undefined, undefined, ['Kyiv', 'Odesa']]);
 
     const unknown = await get('projectKey=TEST&issueType=Epic');
     assert.equal(unknown.statusCode, 400);

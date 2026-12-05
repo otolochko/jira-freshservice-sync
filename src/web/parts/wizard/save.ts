@@ -6,8 +6,9 @@ const WIZARD_SECTIONS: Array<[label: string, keys: string[]]> = [
   ['General & direction', ['name', 'jiraConnectionId', 'freshConnectionId', 'jiraProjectKey', 'jiraIssueType', 'freshTicketType',
     'freshDepartmentId', 'freshGroupId', 'direction', 'conflictResolution', 'pollingIntervalSeconds', 'resyncChecks', 'linkedSweep',
     'workingOnWeekends', 'workingHoursFrom', 'workingHoursTo']],
-  ['Features & subtasks', ['syncComments', 'syncInternalNotes', 'syncAttachments', 'syncInlineImages', 'technicalSignaturesEnabled',
-    'jiraUnflaggedCommentVisibility', 'issueLinking', 'userSync', 'subtaskSync']],
+  ['Features & subtasks', ['syncComments', 'syncInternalNotes', 'syncAttachments', 'syncInlineImages', 'syncOnlyPublicAttachments',
+    'pairingCommentEnabled', 'technicalSignaturesEnabled', 'jiraUnflaggedCommentVisibility', 'jiraCustomFieldForTicketId',
+    'freshCustomFieldForIssueKey', 'issueLinking', 'userSync', 'subtaskSync']],
   ['Trigger filters', ['triggerFilters', 'filterJiraJql']],
   ['Status matrix', ['statusMappings', 'freshResolveFields', 'freshBypassMandatoryOnResolve', 'jiraTransitionFields', 'jiraTransitionPaths',
     'freshClosedStatuses']],
@@ -65,8 +66,8 @@ export function wizardSavePart(api: ApiClient) {
      * The body of POST /api/integrations for the form: editor-only row fields removed, an empty status or priority
      * direction left out, trigger filters trimmed, unset connections null, empty resolve-field, transition-field and
      * transition-path rows dropped (a partly filled row is sent, so the server names what is missing), blank
-     * intermediate statuses removed, and the closed status codes as sorted, distinct numbers. The unsaved-changes guard
-     * compares the same body.
+     * intermediate statuses removed, the closed status codes as sorted, distinct numbers, and `userSync` cleaned up by
+     * `userSyncPayload`. The unsaved-changes guard compares the same body.
      */
     wizardPayload(): Record<string, unknown> {
       const stripAuto = (rows: Array<Record<string, unknown>> | undefined) => (rows || []).map(({ _auto, reason: _reason, ...row }) => row);
@@ -85,7 +86,8 @@ export function wizardSavePart(api: ApiClient) {
         jiraTransitionPaths: (this.wizardForm.jiraTransitionPaths || [])
           .filter(row => filled(row.jiraStatus) || (row.via || []).some(filled))
           .map(row => ({ ...row, via: (row.via || []).filter(filled) })),
-        freshClosedStatuses: [...new Set((this.wizardForm.freshClosedStatuses || []).map(Number))].sort((a, b) => a - b)
+        freshClosedStatuses: [...new Set((this.wizardForm.freshClosedStatuses || []).map(Number))].sort((a, b) => a - b),
+        ...(this.wizardForm.userSync ? { userSync: this.userSyncPayload() } : {})
       };
     },
 
@@ -167,6 +169,7 @@ export function wizardSavePart(api: ApiClient) {
       if (/connection|jiraProjectKey|jiraIssueType/i.test(fullMessage)) this.wizardTab = 'general';
       else if (/statusMappings|freshResolveFields|jiraTransitionFields|jiraTransitionPaths|freshClosedStatuses/.test(fullMessage)) this.wizardTab = 'statuses';
       else if (/priorityMappings/.test(fullMessage)) this.wizardTab = 'priorities';
+      else if (/userSync|issueLinking|subtaskSync|jiraCustomFieldForTicketId|freshCustomFieldForIssueKey/.test(fullMessage)) this.wizardTab = 'features';
       return fullMessage;
     },
 

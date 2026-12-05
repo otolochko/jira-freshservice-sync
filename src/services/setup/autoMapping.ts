@@ -67,6 +67,34 @@ export function choiceLabels(choices: unknown): string[] {
 }
 
 /**
+ * The option labels of each Freshworks ticket field with choices (`choiceLabels`, each once), by field name, for the
+ * rule editor's value mapping pickers (JFSHD-117). Fields without a name or without labels are left out.
+ */
+export function freshFieldOptions(fields: unknown): Record<string, string[]> {
+  const options: Record<string, string[]> = {};
+  for (const field of Array.isArray(fields) ? fields : []) {
+    const name = typeof field?.name === 'string' ? field.name : '';
+    const labels = [...new Set(choiceLabels(field?.choices).map(label => label.trim()))];
+    if (name && labels.length) options[name] = labels;
+  }
+  return options;
+}
+
+/**
+ * The labels of a Jira create-screen field's `allowedValues` (`value`, else `name`, as a mapped Jira value is read),
+ * each once, without disabled options, which a Freshworks -> Jira write skips (`jiraFieldShaping.ts`).
+ */
+export function allowedValueLabels(allowedValues: unknown): string[] {
+  const labels = new Set<string>();
+  for (const option of Array.isArray(allowedValues) ? allowedValues : []) {
+    if (option?.disabled === true) continue;
+    const label = typeof option === 'string' ? option : String(option?.value ?? option?.name ?? '');
+    if (label.trim()) labels.add(label.trim());
+  }
+  return [...labels];
+}
+
+/**
  * Statuses offered by the Freshworks `status` ticket field, sorted by code: Freshservice `[{ id, value }]`,
  * Freshdesk `{ "<id>": [agentLabel, customerLabel] }` (the agent label is used), `[[id, label]]` or `{ "<id>": label }`.
  * Only positive integer codes with a label are kept, each once; `[]` when the field is absent.

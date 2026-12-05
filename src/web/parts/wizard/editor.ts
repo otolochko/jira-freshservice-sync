@@ -38,6 +38,8 @@ export function wizardEditorPart(api: ApiClient) {
         syncInternalNotes: true,
         syncAttachments: true,
         syncInlineImages: true,
+        syncOnlyPublicAttachments: false,
+        pairingCommentEnabled: true,
         workingOnWeekends: true,
         workingHoursFrom: '',
         workingHoursTo: '',
@@ -65,7 +67,8 @@ export function wizardEditorPart(api: ApiClient) {
         },
         subtaskSync: {
           enabled: false,
-          jiraSubtaskTypeName: 'Sub-task'
+          jiraSubtaskTypeName: 'Sub-task',
+          direction: 'BIDIRECTIONAL'
         },
         fieldMappings: [
           { jiraField: 'summary', freshField: 'subject', direction: 'BIDIRECTIONAL', syncOnCreate: true, syncOnUpdate: true },
@@ -305,6 +308,12 @@ export function wizardEditorPart(api: ApiClient) {
       if (!this.wizardForm.userSync) this.wizardForm.userSync = { autoMapByEmail: true, userMappings: [] };
       if (!this.wizardForm.issueLinking) this.wizardForm.issueLinking = { syncRemoteLinks: true };
       if (!this.wizardForm.subtaskSync) this.wizardForm.subtaskSync = { enabled: false, jiraSubtaskTypeName: 'Sub-task' };
+      // Unset means both directions to the engine; the select shows it as such.
+      if (!this.wizardForm.subtaskSync.direction) this.wizardForm.subtaskSync.direction = 'BIDIRECTIONAL';
+      if (!Array.isArray(this.wizardForm.userSync.userMappings)) this.wizardForm.userSync.userMappings = [];
+      // The engine reads a missing flag as on (pairing) or off (public attachments only); the checkboxes need a boolean.
+      if (this.wizardForm.pairingCommentEnabled === undefined) this.wizardForm.pairingCommentEnabled = true;
+      if (this.wizardForm.syncOnlyPublicAttachments === undefined) this.wizardForm.syncOnlyPublicAttachments = false;
       if (!this.wizardForm.fieldMappings) this.wizardForm.fieldMappings = [];
       this.wizardForm.triggerFilters = this.normalizeTriggerFilters(this.wizardForm.triggerFilters);
 
@@ -354,6 +363,9 @@ export function wizardEditorPart(api: ApiClient) {
       this.freshGroups = [];
       this.freshListsTruncated = [];
       this.freshStatuses = [];
+      this.jiraAssignableUsers = [];
+      this.jiraAssignableUsersTruncated = false;
+      this.freshAgents = [];
       this.autoMapSkipped = [];
       this.isAutoMapping = false;
       // A late create screen or JQL test answer of the rule opened before is dropped.
@@ -383,6 +395,8 @@ export function wizardEditorPart(api: ApiClient) {
       this.globalJiraStatuses = [];
       this.jiraPriorities = [];
       this.jiraFields = [];
+      this.jiraAssignableUsers = [];
+      this.jiraAssignableUsersTruncated = false;
       this.jiraCreateMeta = null;
       this.jiraCreateMetaKey = '';
       this.jiraCreateMetaSeq++;
@@ -404,6 +418,7 @@ export function wizardEditorPart(api: ApiClient) {
       this.freshGroups = [];
       this.freshListsTruncated = [];
       this.freshStatuses = [];
+      this.freshAgents = [];
       // Types, departments and groups belong to one instance; assigning a first connection to a legacy rule keeps them.
       if (previous) {
         this.wizardForm.freshTicketType = '';

@@ -1274,6 +1274,22 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
 - **Check:** `src/tests/dashboardStatusMatrix.test.ts` (caps, normalisation, the stage a rejected save opens, the
   markup), `src/tests/dashboardWizardGuard.test.ts` (an unset direction, the **+ Custom** toggles and empty rows are
   no change), `src/tests/dashboardBindings.test.ts`.
+- **Rule:** the save body is the whole form (`wizardPayload()` spreads `wizardForm`), so a setting the editor does not
+  show is sent back as saved; never build the body from a list of known keys. Every key of `IntegrationRule` (and of
+  `userSync`, `issueLinking` and `subtaskSync`) is bound in the editor, except `id`, `createdAt`, `updatedAt`, `enabled`
+  (switched on the rule list) and `issueLinking.jiraCustomFieldForFreshLink` (nothing in the engine reads it, §32). A
+  new rule setting gets a control in the same change, or an entry in the test's exception list with its reason. Id and
+  option pickers (user pairs and fallbacks, cross-reference fields, option value mappings; JFSHD-117) are an
+  `<input list>` with a `<datalist>`: the loaded list only suggests, any value can be typed, and a saved value missing
+  from the list is kept and marked (`Not in the loaded list`, an amber border). Picking a Jira user or an agent stores
+  its name and e-mail with the pair; an id outside the loaded list drops them, because `jiraEmail` and `freshEmail` also
+  match users (`userMapping.ts`).
+- **Why:** before JFSHD-117 eleven settings could be changed only by exporting, editing and re-importing JSON, and a
+  body built from known keys would have cleared them on the next save. An e-mail left on a pair whose account changed
+  would match the previous person.
+- **Check:** `src/tests/dashboardWizardAdvanced.test.ts` (every `IntegrationRule` key bound, an unchanged save sending
+  every shown and hidden setting, a legacy rule opening clean, the user pair payload, names and e-mails, the option
+  pickers and the list of options without a mapping).
 - **Rule:** a date shown to the user goes through `formatDate` (ISO text, and SQLite `YYYY-MM-DD HH:MM:SS`, which is UTC
   without a zone and is read as UTC, never as browser time) or `queueDate` (the same for any value), never raw or cut text (`.replace('T', ' ')`), so it follows the Local/UTC switch
   (`timeZone`, `localStorage` `syncHub.timeZone`, changed only through `setTimeZone`, no `$watch`). Values that are UTC
@@ -1996,7 +2012,8 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
     and mapping not Jira → Freshworks only, not off on both create and update) into a Jira field the engine writes only in
     part: a cascading select (only the parent option is written) and, for a rule without user mappings, a user picker
     (only a value that already is a Jira account id can be written). Single and multi selects, paragraphs and user
-    pickers with user mappings are shaped and not warned. Targets the engine writes by its own rules (summary,
+    pickers with user mappings are shaped and not warned. User mappings count as the save sends them
+    (`userSyncPayload`): a pair left blank in the editor is none. Targets the engine writes by its own rules (summary,
     description, priority, assignee, status, key) and fields without a known schema are not checked. When the engine
     starts writing a type in full, remove it from `partlyWrittenKind`.
   - **Required create fields** (`buildFreshToJiraCreateInput` in `ruleMapping.ts`, the create call of `freshToJira.ts`,
@@ -2068,15 +2085,18 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
   several times while a rule is edited; a short TTL keeps a group or project created a minute ago visible.
 - **Known remainders:** the 60-second cache can hide a group, department or project created a moment ago until it
   expires or the connection is changed; `agents` of `GET /api/fresh/metadata` is read in full (up to 50 paced requests
-  per load, shared with the sync's budget for that site) although the rule editor does not use it, because the API
-  documents the list; `getAssignableUsers` still reads one page of 100 (the editor does not use it),
-  and `getCreateMetaFields` still stops silently after 20 pages of 200 fields.
+  per load, shared with the sync's budget for that site) and fills the **User mappings** pickers (JFSHD-117), with the
+  editor's note when `truncated` names it; `getAssignableUsers` still reads one page of 100 (`ASSIGNABLE_USERS_PAGE`):
+  `GET /api/jira/project/:key/details` answers `assignableUsersTruncated: true` when that page was full and the editor
+  notes it, and any other account id can be typed; `getCreateMetaFields` still stops silently after 20 pages of 200
+  fields.
 - **Check:** `src/tests/freshClient.test.ts` and `src/tests/jiraClient.test.ts` (paging parameters, caps and
   `truncated`, `Link` paging below 100 per page, the Data Center fallback only on the first page, TTL from the end of
   the read, a slow read shared, failures not cached, no page to a paused site),
   `src/tests/connections.test.ts` (one paced client per connection across the metadata routes, replaced on a
   configuration change, `truncated` in both responses, a 429 pausing the site and other failures not), `src/tests/clientReuse.test.ts`,
-  `src/tests/dashboardFreshRouting.test.ts` (editor state and notes).
+  `src/tests/dashboardFreshRouting.test.ts` (editor state and notes), `src/tests/dashboardWizardAdvanced.test.ts` (users
+  and agents loaded and dropped on a connection change).
 
 ## 34. Alert destination secrets never leave the server and never cross channel types
 

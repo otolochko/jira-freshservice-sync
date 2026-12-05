@@ -727,6 +727,8 @@ export interface JiraCreateMetaFieldInfo {
   /** Jira fills the field itself when it is left out (e.g. reporter). */
   hasDefaultValue: boolean;
   schema?: { type?: string; custom?: string; items?: string };
+  /** Labels of the field's enabled `allowedValues` (option `value`, else `name`); absent when it lists none. */
+  options?: string[];
 }
 
 /** Result of GET /api/jira/createmeta. */

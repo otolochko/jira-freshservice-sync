@@ -315,8 +315,11 @@ The modal wizard (`openWizardNew()`) allows administrators to create and fine-tu
 2. **Stage 2: Features, Subtasks & Linking**:
    - Toggles for comment synchronization, internal note privacy, and attachment mirroring.
    - Jira Remote Web Link generation leading to the Freshworks ticket.
-   - Subtask ⟷ Child Task synchronization with customizable Jira subtask issue type name.
+   - Subtask ⟷ Child Task synchronization with customizable Jira subtask issue type name and direction.
+   - **User mappings** (collapsed): Jira user ⟷ Freshworks agent pairs and fallback assignees, suggested from the project's assignable users and the connection's agents.
+   - **Advanced** (collapsed): internal comments and private notes, inline images, public attachments only, pairing comment, and the cross-reference custom fields ([Configuration §4](configuration.md#4-setup-wizard-dashboard-ui)).
 3. **Stage 3: Trigger Filters**:
+   - Optional Jira JQL filter with **Test JQL**, combined with the Jira trigger filters by AND.
    - Separate Jira/Freshworks conditions scoped to all, new, and already-linked records, edited inline, with "+ group" for AND/OR groups ("all of" / "any of", one subgroup level).
 4. **Stage 4: Status Mapping Matrix**:
    - N-to-1 status mapping table between Jira workflow steps and Freshworks status codes (the connection's statuses, custom ones included, or a typed code), with a direction per row.
@@ -327,7 +330,7 @@ The modal wizard (`openWizardNew()`) allows administrators to create and fine-tu
 6. **Stage 6: Field Mappings**:
    - Dynamic field mapping rows for core and custom fields (`customfield_xxxxx` ⟷ `cf_xxxxx`).
    - Directionality toggle per individual field.
-   - Lifecycle flags, fallback values, and value mappings per field. Feature toggles, including inline images, are configured in Stage 2.
+   - Lifecycle flags, fallback values, and value mappings per field; option values are suggested from the Jira field's allowed values and the Freshworks field's choices, with the options no row maps listed. Feature toggles, including inline images, are configured in Stage 2.
 
 Closing the wizard with unsaved changes (backdrop, Esc, X, Cancel, Open connections) asks *Discard unsaved changes?* with the changed stages; a successful save closes it directly.
 

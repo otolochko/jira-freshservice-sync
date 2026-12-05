@@ -23,6 +23,8 @@ export const JIRA_API_GATEWAY = 'https://api.atlassian.com/ex/jira';
 const PROJECT_PAGE_SIZE = 100;
 /** The project list stops after this many pages and says so (`truncated`, Project Pitfalls §33). */
 const PROJECT_MAX_PAGES = 100;
+/** Assignable users read in one request; a full page may have more behind it (`assignableUsersTruncated`). */
+export const ASSIGNABLE_USERS_PAGE = 100;
 /** Not always a plain UUID (e.g. `…-ecosystem`), but never anything outside this set. */
 const CLOUD_ID = /^[A-Za-z0-9-]{1,100}$/;
 
@@ -515,10 +517,11 @@ export class JiraClient {
     }
   }
 
+  /** One page of the project's assignable users (at most ASSIGNABLE_USERS_PAGE); 403/404 give an empty list. */
   async getAssignableUsers(projectKey: string): Promise<any[]> {
     try {
       const res = await this.client.get('/rest/api/3/user/assignable/search', {
-        params: { project: projectKey, maxResults: 100 }
+        params: { project: projectKey, maxResults: ASSIGNABLE_USERS_PAGE }
       });
       return res.data || [];
     } catch (err: any) {

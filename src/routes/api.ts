@@ -24,7 +24,7 @@ import { maintenanceState, setMaintenancePaused } from '../db/maintenance.js';
 import { BackupService, BackupInProgressError } from '../db/backup.js';
 import fs from 'node:fs';
 import path from 'node:path';
-import { JiraClient } from '../services/jira/jiraClient.js';
+import { ASSIGNABLE_USERS_PAGE, JiraClient } from '../services/jira/jiraClient.js';
 import { FreshClient, assertFreshTicketTypeCanCreate } from '../services/freshservice/freshClient.js';
 import { MigrationEngine, MigrationError } from '../services/migration/migrationEngine.js';
 import { AlertService } from '../services/notifications/alertService.js';
@@ -34,7 +34,7 @@ import { ManualLinkError, ManualLinkService } from '../services/sync/manualLinkS
 import { importExternalConfig, externalConfigWarnings } from '../services/migration/externalConfigImporter.js';
 import { exportIntegrations, parseIntegrationExport } from '../services/migration/integrationTransfer.js';
 import { RULE_TEMPLATES } from '../services/setup/ruleTemplates.js';
-import { freshStatusChoices, suggestFieldMappings, suggestPriorityMappings, suggestStatusMappings } from '../services/setup/autoMapping.js';
+import { allowedValueLabels, freshFieldOptions, freshStatusChoices, suggestFieldMappings, suggestPriorityMappings, suggestStatusMappings } from '../services/setup/autoMapping.js';
 import { classifySyncError } from '../services/queue/errorClassifier.js';
 import { linkState } from '../services/sync/linkSnapshots.js';
 import { connectionReader, linkRow, linkSideState } from '../services/sync/linkRow.js';
@@ -1140,7 +1140,9 @@ export async function apiRoutes(
         issueTypes: meta.issueTypes || meta.project?.issueTypes || [],
         projectStatuses,
         priorities: meta.priorities || [],
-        assignableUsers: users
+        assignableUsers: users,
+        // getAssignableUsers reads one page; a full page may have more behind it (Project Pitfalls §33).
+        assignableUsersTruncated: users.length >= ASSIGNABLE_USERS_PAGE
       };
     } catch (err: any) {
       return metadataFailure(reply, err, connection.id);
@@ -1159,7 +1161,10 @@ export async function apiRoutes(
       const issueType = projectIssueType(await client.getProjectFieldsAndStatuses(projectKey), issueTypeName);
       if (!issueType) return reply.code(400).send({ error: `Issue type "${issueTypeName}" is not available in project ${projectKey}` });
       const fields = await client.getCreateMetaFields(projectKey, String(issueType.id));
-      const result: JiraCreateMetaResult = { issueTypeId: String(issueType.id), fields: fields.map(({ allowedValues: _allowedValues, ...field }) => field) };
+      const result: JiraCreateMetaResult = { issueTypeId: String(issueType.id), fields: fields.map(({ allowedValues, ...field }) => {
+        const options = allowedValueLabels(allowedValues);
+        return options.length ? { ...field, options } : field;
+      }) };
       return result;
     } catch (err: any) {
       return metadataFailure(reply, err, connection.id);
@@ -1204,7 +1209,8 @@ export async function apiRoutes(
       ]);
       // The catalogues that stopped at the page cap (Project Pitfalls §33).
       const truncated = Object.entries({ agents, departments, groups }).filter(([, list]) => list.truncated).map(([name]) => name);
-      return { fields, agents: agents.items, departments: departments.items, groups: groups.items, statuses: freshStatusChoices(fields), truncated };
+      return { fields, agents: agents.items, departments: departments.items, groups: groups.items, statuses: freshStatusChoices(fields),
+        fieldOptions: freshFieldOptions(fields), truncated };
     } catch (err: any) {
       return metadataFailure(reply, err, connection.id);
     }
