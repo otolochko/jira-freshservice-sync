@@ -11,7 +11,7 @@ export function fieldScenario(rule, field, direction) {
   // Explicit field mappings own the field and can override these dedicated mapping rows.
   if ((rule.fieldMappings || []).some(m => direction === 'JIRA_TO_FRESH'
     ? String(m.freshField).trim().toLowerCase() === field
-    : String(m.jiraField).replace(/^fields\./, '').toLowerCase() === field)) {
+    : String(m.jiraField).replace(/^fields\./, '').split('.')[0].toLowerCase() === field)) {
     throw new UnsupportedFieldCheck('Explicit field mapping owns this field; dedicated mappings cannot be verified safely');
   }
   const rows = rule[`${field}Mappings`] || [];

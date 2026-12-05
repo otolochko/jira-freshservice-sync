@@ -63,7 +63,12 @@ function partlyWrittenKind(schema: JiraFieldSchema | undefined, hasUserMappings:
   return null;
 }
 
-const jiraTarget = (field: string | undefined) => String(field ?? '').replace(/^fields\./, '');
+/** The Jira field a mapping names, as `jiraTargetField` (fieldMappers.ts) reads it: a property of status, priority or assignee is that field. */
+const jiraTarget = (field: string | undefined) => {
+  const canonical = String(field ?? '').replace(/^fields\./, '');
+  const root = canonical.split('.')[0];
+  return root === 'status' || root === 'priority' || root === 'assignee' ? root : canonical;
+};
 /** The Freshworks standard field `status` or `responder_id` a mapping names (as classifyFreshField reads it), else null. */
 const freshStandard = (field: string | undefined): string | null => {
   const key = String(field ?? '').trim().toLowerCase();

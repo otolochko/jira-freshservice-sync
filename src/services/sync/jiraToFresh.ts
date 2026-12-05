@@ -373,7 +373,8 @@ export async function handleJiraEvent(ctx: SyncHandlerContext, event: JiraSyncEv
         if (targetTime > sourceTime && fieldsChangedSince(link.metadata?.freshSnapshot, {
           summary: target.subject || '', description: target.description ?? target.description_text ?? '',
           status: target.status, priority: target.priority, assignee: target.responder_id,
-          customFields: extractFreshCustomFields(target, integration.fieldMappings) })) suppressFieldSync = true;
+          // Only fields this direction maps: a Freshworks -> Jira only mapping may keep an older baseline (JFSHD-144).
+          customFields: extractFreshCustomFields(target, integration.fieldMappings.filter(m => m.direction !== 'FRESH_TO_JIRA')) })) suppressFieldSync = true;
       } else {
         suppressFieldSync = true;
         ctx.db.addLog({ id: crypto.randomUUID(), integrationId: integration.id, jiraKey, freshId: link.freshTicketId, triggerSource: event.triggerSource || 'POLLING', action: 'UPDATE_TICKET', status: 'SKIPPED', message: 'LAST_WINS freshness could not be compared: a timestamp is missing or invalid' });
@@ -629,7 +630,7 @@ export async function handleJiraEvent(ctx: SyncHandlerContext, event: JiraSyncEv
           const updatedTicket = bypassMandatory
             ? await freshClient.updateTicket(link.freshTicketId, updatePayload, { bypassMandatory: true })
             : await freshClient.updateTicket(link.freshTicketId, updatePayload);
-          recordFreshWrite(link, integration, updatePayload, updatedTicket);
+          recordFreshWrite(link, integration, updatePayload, updatedTicket, true);
         }
 
         // Write Fresh ticket ID into Jira custom field if configured and not yet set
