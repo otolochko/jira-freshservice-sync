@@ -946,6 +946,11 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
   queue slots (§35) a run of the pair can hold a copy of the link read before another slot's 404 set the mark (that
   404 comes from a read, before the failing run took the pair's lock) or before a probe cleared it, and its snapshot
   save replaced the whole metadata.
+- **Rule:** the probe clears the mark only when no job of the pair met a 404 while it read. The worker numbers every
+  404 of a pair (`lastNotFound`, also when the pair is already marked) and compares the number before and after the
+  probe; otherwise a probe whose 200s were read before another slot's newer 404 would clear the mark and re-admit the
+  missing record to the sweeps. A pair lock would not cover this: that 404 comes from a read made before its run takes
+  the lock.
 - **Why:** handlers return without contacting the other record on an unchanged checksum, a filter skip, conflict
   suppression or a disabled rule; a job of another rule can match the same record; a swallowed 404 also
   completes. Clearing the mark after any completed job re-admitted deleted pairs to the sweep and alerted again
@@ -959,7 +964,7 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
   it is. The Inbox offers **Retire pair** only for `MISSING_REMOTE` pairs and calls the same link delete, so the
   provider reads, not the mark, decide. A sub-task job (it holds the parent's link), a migration item or an API
   operation never re-checks, so the mark stays until a later completed job of the pair.
-- **Check:** `src/tests/missingRemoteProbe.test.ts` (also a save of a copy read before the mark or the clear, JFSHD-124), `src/tests/missingRemote.test.ts`.
+- **Check:** `src/tests/missingRemoteProbe.test.ts` (also a save of a copy read before the mark or the clear, and a 404 during the probe, JFSHD-124), `src/tests/missingRemote.test.ts`.
 
 ## 15. Restoring an older database snapshot
 

@@ -225,6 +225,34 @@ test('JFSHD-124: a run of the pair in another slot cannot undo the mark or the c
   assert.ok(await w.sweep(16) > 0, 'sweeps reach the pair again');
 });
 
+test('JFSHD-124: a probe does not clear the mark when another slot met the 404 again while the probe read', async t => {
+  const w = world(t);
+  await w.markedPair('fresh');
+  w.state.freshGone = false; // the probe's reads both answer 200 ...
+  const realProbe = w.engine.linkRecordsReadable.bind(w.engine);
+  let newer: Promise<{ status: string }> | undefined;
+  w.engine.linkRecordsReadable = async (link: any) => {
+    const readable = await realProbe(link);
+    // ... but before it can clear, the ticket is gone again and a job in another slot meets the 404.
+    w.state.freshGone = true;
+    newer = w.fromFresh();
+    await newer;
+    return readable;
+  };
+  assert.equal((await w.fromJira()).status, 'COMPLETED');
+  assert.equal((await newer!).status, 'FAILED');
+  assert.ok(w.mark(), 'the older reads do not undo the newer 404');
+  assert.equal(await w.sweep(16), 0, 'sweeps still skip the pair');
+
+  w.engine.linkRecordsReadable = realProbe;
+  w.state.freshGone = false;
+  assert.equal((await w.fromJira()).status, 'COMPLETED');
+  assert.equal(w.mark(), null, 'a probe with no 404 during its reads clears the mark');
+  w.state.freshGone = true;
+  assert.equal((await w.fromFresh()).status, 'FAILED');
+  assert.ok(w.mark(), 'a 404 after the clear marks the pair again');
+});
+
 test('saveSyncLink writes the given mark only for a new link and otherwise leaves metadata as given', t => {
   const db = new AppDatabase(':memory:');
   t.after(() => db.close());

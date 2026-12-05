@@ -73,6 +73,12 @@ export class QueueWorker {
   private readonly busyWaits = new Map<string, { count: number; waitedMs: number; touched: number }>();
   /** Jobs whose run in progress ended in a busy wait (deferred or expired), so their wait record stays. */
   private readonly busyRuns = new Set<string>();
+  /**
+   * Per link, the sequence number of the latest 404 of its jobs (`notFoundSeq` only grows). A readability probe clears the
+   * "record missing" mark only when no 404 came in while it read, so its older 200s cannot undo a newer 404 of another slot.
+   */
+  private readonly lastNotFound = new Map<string, number>();
+  private notFoundSeq = 0;
   private readonly rateLimitPause: RateLimitPause;
   private unhealthy = false;
   private readonly jobTimeoutMs: number;
@@ -309,13 +315,17 @@ export class QueueWorker {
       const synced = this.linkOf(job.payload);
       if (synced?.metadata?.missingRemote) {
         let readable = false;
+        const notFoundBefore = this.lastNotFound.get(synced.id);
         try {
           readable = await this.syncEngine.linkRecordsReadable(synced);
         } catch (err) {
           console.warn(`Could not verify the records of link ${synced.id}; it stays marked as missing`, serializeErrorSafely(err));
         }
         if (timedOut) return false;
-        if (readable) this.db.setSyncLinkMissingRemote(synced.id, null);
+        if (readable && this.lastNotFound.get(synced.id) === notFoundBefore) {
+          this.db.setSyncLinkMissingRemote(synced.id, null);
+          this.lastNotFound.delete(synced.id);
+        }
       }
       clearTimeout(watchdog);
       this.db.completeJob(job.id);
@@ -379,6 +389,7 @@ export class QueueWorker {
         // A deleted record keeps failing on every sweep: mark the pair once, then stay quiet.
         if (classification.category === 'NOT_FOUND') {
           const link = this.linkOf(job.payload);
+          if (link) this.lastNotFound.set(link.id, ++this.notFoundSeq);
           if (link?.metadata?.missingRemote) return true;
           if (link) {
             this.db.setSyncLinkMissingRemote(link.id, { since: new Date().toISOString(), error: errorMsg });
