@@ -124,6 +124,11 @@ export function wizardMetadataPart(api: ApiClient) {
     },
 
     async selectJiraProject(proj: JiraProject): Promise<void> {
+      if (proj.key.toUpperCase() !== (this.wizardForm.jiraProjectKey || '').trim().toUpperCase()) {
+        // The users of the old project are not assignable in the new one; keep none if its details fail to load.
+        this.jiraAssignableUsers = [];
+        this.jiraAssignableUsersTruncated = false;
+      }
       this.wizardForm.jiraProjectKey = proj.key;
       await this.loadJiraProjectDetails(proj.key);
       if (this.jiraIssueTypes.length > 0) {
@@ -277,7 +282,8 @@ export function wizardMetadataPart(api: ApiClient) {
       this.isLoadingIssueTypes = true;
       try {
         const res = await api.request(`/api/jira/project/${encodeURIComponent(key)}/details?connectionId=${encodeURIComponent(connectionId)}`);
-        if (res.ok && connectionId === this.wizardForm.jiraConnectionId) {
+        // A late answer for another connection or project (switched while it loaded) is dropped.
+        if (res.ok && connectionId === this.wizardForm.jiraConnectionId && key === (this.wizardForm.jiraProjectKey || '').trim().toUpperCase()) {
           const data = await res.json();
           if (Array.isArray(data.fields)) {
             this.jiraFields = data.fields.map((f: { id: string; name?: string; custom?: boolean; schema?: JiraFieldSchema }) => ({

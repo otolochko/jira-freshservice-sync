@@ -118,10 +118,41 @@ test('a blank user pair is no change for the unsaved-changes guard; a filled one
   assert.equal(app.isWizardDirty(), false);
 });
 
+test('switching the Jira project drops the old project\'s users, also when the new details fail or the old ones answer late', async () => {
+  const { app, context } = dashboard();
+  app.wizardForm.jiraConnectionId = 'j';
+  app.wizardForm.jiraProjectKey = 'AAA';
+  app.loadJiraCreateMeta = async () => {};
+  app.jiraAssignableUsers = [{ accountId: 'acc-a', displayName: 'Ann', email: '' }];
+  app.jiraAssignableUsersTruncated = true;
+
+  // Re-picking the same project keeps the list while it reloads.
+  let release!: () => void;
+  context.apiRequest = (url: string) => new Promise(resolve => {
+    release = () => resolve(response({ fields: [], issueTypes: [], assignableUsers: [{ accountId: 'acc-a2', displayName: 'Late A' }] }));
+    assert.match(url, /\/api\/jira\/project\/AAA\//);
+  });
+  const pendingA = app.selectJiraProject({ key: 'AAA', name: 'A' });
+  assert.equal(app.jiraAssignableUsers.length, 1);
+  assert.equal(app.jiraAssignableUsersTruncated, true);
+
+  // Switching to B (its details fail) leaves no users of A, and A's late answer is dropped.
+  context.apiRequest = async () => response({ error: 'boom' }, false);
+  await app.selectJiraProject({ key: 'BBB', name: 'B' });
+  assert.deepEqual(plain(app.jiraAssignableUsers), []);
+  assert.equal(app.jiraAssignableUsersTruncated, false);
+  release();
+  await pendingA;
+  assert.equal(app.wizardForm.jiraProjectKey, 'BBB');
+  assert.deepEqual(plain(app.jiraAssignableUsers), []);
+  assert.equal(app.jiraAssignableUsersTruncated, false);
+});
+
 test('assignable users and agents load with the project and the connection, normalised, and are dropped on a connection change', async () => {
   const { app, context } = dashboard();
   app.wizardForm.jiraConnectionId = 'j';
   app.wizardForm.freshConnectionId = 'f';
+  app.wizardForm.jiraProjectKey = 'SD';
   app.loadJiraCreateMeta = async () => {};
   context.apiRequest = async (url: string) => {
     if (url.startsWith('/api/jira/project/')) {
