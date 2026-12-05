@@ -397,7 +397,8 @@ export async function handleFreshEvent(ctx: SyncHandlerContext, event: FreshSync
           summary: target.fields?.summary || '', description: adfToHtml(target.fields?.description),
           status: target.fields?.status?.name || '', priority: normalizedTargetPriority,
           assignee: target.fields?.assignee?.accountId,
-          customFields: extractJiraCustomFields(target.fields, integration.fieldMappings, target.key)
+          // Only fields this direction maps: a Jira -> Freshworks only mapping may keep an older baseline (JFSHD-144).
+          customFields: extractJiraCustomFields(target.fields, integration.fieldMappings.filter(m => m.direction !== 'JIRA_TO_FRESH'), target.key)
         };
         if (wasCreationRecovery && previous) {
           // Only status has independent creation-history evidence. Other changes,
@@ -740,7 +741,7 @@ export async function handleFreshEvent(ctx: SyncHandlerContext, event: FreshSync
         const movedInJira = Boolean(reached && currentStatus && currentStatus.toLowerCase() !== String(reached).toLowerCase());
         if (!skipRecoveryStatus && !movedInJira && targetJiraStatus && targetJiraStatus !== postCreateAttemptedStatus) {
           resumedTransition = await moveJiraStatus(targetJiraStatus);
-          recordJiraWrite(link, integration, {}, undefined, targetJiraStatus, await readBackJiraIssue(jiraClient, link.jiraIssueKey));
+          recordJiraWrite(link, integration, {}, undefined, targetJiraStatus, await readBackJiraIssue(jiraClient, link.jiraIssueKey), true);
           // The status block below must not transition a second time.
           postCreateAttemptedStatus = targetJiraStatus;
         } else if (movedInJira && targetJiraStatus) {
@@ -828,7 +829,7 @@ export async function handleFreshEvent(ctx: SyncHandlerContext, event: FreshSync
         if (statusUpdated) {
           let observed: JiraIssue | undefined;
           try { observed = await jiraClient.getIssue(link.jiraIssueKey); } catch (error) { warnSwallowed('Reading back Jira issue after update', link.jiraIssueKey, error); }
-          recordJiraWrite(link, integration, {}, undefined, targetJiraStatus, observed);
+          recordJiraWrite(link, integration, {}, undefined, targetJiraStatus, observed, true);
           ctx.db.saveSyncLink(link);
         }
 
@@ -918,7 +919,7 @@ export async function handleFreshEvent(ctx: SyncHandlerContext, event: FreshSync
         if (updatedFields.length > 0) {
           await jiraClient.updateIssue(link.jiraIssueKey, validFields, descriptionAdf ?? descToUpdate);
           observed = await readBackJiraIssue(jiraClient, link.jiraIssueKey);
-          recordJiraWrite(link, integration, validFields, descriptionAdf ?? descToUpdate, undefined, observed);
+          recordJiraWrite(link, integration, validFields, descriptionAdf ?? descToUpdate, undefined, observed, true);
         }
         logShaping();
         if (wasCreationRecovery) {

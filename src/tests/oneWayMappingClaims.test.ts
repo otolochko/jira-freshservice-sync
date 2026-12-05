@@ -3,6 +3,7 @@ import { test } from 'node:test';
 import { AppDatabase } from '../db/database.js';
 import { SyncEngine } from '../services/sync/syncEngine.js';
 import { findPreferredFieldMapping, mapCustomFieldsJiraToFresh } from '../services/sync/fieldMappers.js';
+import { buildFreshBaseline, buildJiraBaseline, mappingSignatures, recordFreshWrite, recordJiraWrite } from '../services/sync/linkSnapshots.js';
 import { buildFreshToJiraCreateInput, buildJiraToFreshCreateInput, resolveFreshToJiraValues, resolveJiraToFreshValues } from '../services/sync/ruleMapping.js';
 import type { FieldMapping, FreshTicket, IntegrationRule, JiraIssue } from '../types/index.js';
 import { addConnections } from './helpers/connections.js';
@@ -180,4 +181,268 @@ test('a linked pair: a one-way mapping of the same pair still keeps the other di
   Object.assign(f.fresh, { status: 3, subject: 'Edited in Freshworks' });
   await f.fromFresh();
   assert.deepEqual([f.writes.transitions, f.writes.jira.map(fields => fields.summary).filter(Boolean)], [[], []]);
+});
+
+// --- Handlers: one-way mirrors refreshed after a write the other way (JFSHD-144) ---
+
+/**
+ * A linked pair whose baselines are built as the handlers build them, with a clock that stamps every write and user
+ * edit (LAST_WINS compares them), fake clients that record writes, and hooks for an edit made while a write is in flight
+ * and for one failing Jira field update.
+ */
+function mirrorFixture(t: import('node:test').TestContext, fieldMappings: Partial<FieldMapping>[],
+  init: { jira?: Record<string, unknown>; freshCustom?: Record<string, unknown>; rule?: Partial<IntegrationRule> } = {}) {
+  const db = new AppDatabase(':memory:');
+  t.after(() => db.close());
+  const ids = addConnections(db);
+  const integration = { ...rule(fieldMappings), ...init.rule, ...ids };
+  db.saveIntegration(integration);
+  let minute = 0;
+  const clock = () => new Date(Date.UTC(2026, 0, 1, 10, minute++)).toISOString();
+  const jira: any = { id: '1', key: 'P-1', fields: { project: { key: 'P' }, issuetype: { name: 'Task' }, summary: 'Initial', description: null,
+    status: { name: 'Open' }, priority: { name: 'Medium' }, assignee: null, ...init.jira, updated: clock() } };
+  const fresh: any = { id: 30, subject: 'Initial', description: '', status: 2, priority: 2, responder_id: null, custom_fields: { ...init.freshCustom }, updated_at: clock() };
+  const jb = buildJiraBaseline(jira, integration);
+  const fb = buildFreshBaseline(fresh, integration);
+  db.saveSyncLink({ id: 'l', integrationId: 'r', jiraIssueId: '1', jiraIssueKey: 'P-1', freshTicketId: 30, jiraChecksum: jb.checksum, freshChecksum: fb.checksum,
+    metadata: { jiraSnapshot: jb.snapshot, freshSnapshot: fb.snapshot,
+      jiraMappingSignatures: mappingSignatures(integration, J2F), freshMappingSignatures: mappingSignatures(integration, F2J) } } as any);
+  const writes = { jira: [] as any[], transitions: [] as string[], fresh: [] as any[] };
+  const hooks: { inFlight?: () => void; failJiraUpdate?: boolean } = {};
+  const inFlight = () => { const edit = hooks.inFlight; hooks.inFlight = undefined; edit?.(); };
+  const engine: any = new SyncEngine(db, { sendFailureAlert: async () => {} } as any);
+  engine.getClients = () => ({ ...ids,
+    jiraClient: { getIssue: async () => structuredClone(jira), validateFieldsAgainstEditMeta: async (_k: string, f: any) => ({ validFields: f, droppedFields: [] }),
+      updateIssue: async (_k: string, f: any) => {
+        if (hooks.failJiraUpdate) { hooks.failJiraUpdate = false; throw Object.assign(new Error('Service Unavailable'), { response: { status: 503 } }); }
+        writes.jira.push(f); inFlight(); Object.assign(jira.fields, structuredClone(f)); jira.fields.updated = clock();
+      },
+      transitionIssueToStatus: async (_k: string, name: string) => {
+        writes.transitions.push(name); inFlight(); jira.fields.status = { name }; jira.fields.updated = clock(); return true;
+      } },
+    freshClient: { getTicket: async () => structuredClone(fresh), updateTicket: async (_id: number, p: any) => {
+      writes.fresh.push(p); inFlight();
+      const { customFields, responderId, ...top } = p;
+      Object.assign(fresh, top, responderId !== undefined ? { responder_id: responderId } : {});
+      Object.assign(fresh.custom_fields, customFields);
+      fresh.updated_at = clock();
+      return structuredClone(fresh);
+    } } });
+  const total = () => writes.jira.length + writes.transitions.length + writes.fresh.length;
+  return { jira, fresh, writes, hooks, clock, total,
+    fromJira: () => engine.handleJiraEvent({ integrationId: 'r', issue: structuredClone(jira) }),
+    fromFresh: () => engine.handleFreshEvent({ integrationId: 'r', ticket: structuredClone(fresh) }) };
+}
+
+test('Jira -> Freshworks mirrors of status, priority and assignee are refreshed once after a Freshworks -> Jira write, with no echo', async t => {
+  // Freshworks 6 also maps to In Progress, which maps back to 3: an echo of the status would overwrite the 6.
+  const f = mirrorFixture(t, [
+    { jiraField: 'status', freshField: 'custom_fields.cf_jira_status', direction: J2F },
+    { jiraField: 'priority', freshField: 'custom_fields.cf_jira_priority', direction: J2F },
+    { jiraField: 'assignee', freshField: 'custom_fields.cf_jira_assignee', direction: J2F }
+  ], { freshCustom: { cf_jira_status: 'Open', cf_jira_priority: 'Medium' },
+    rule: { statusMappings: [{ jiraStatus: 'Open', freshStatus: 2 }, { jiraStatus: 'In Progress', freshStatus: 3 }, { jiraStatus: 'In Progress', freshStatus: 6 }] } });
+  Object.assign(f.fresh, { status: 6, priority: 4, responder_id: 5, updated_at: f.clock() });
+  await f.fromFresh();
+  assert.deepEqual([f.writes.transitions, f.writes.jira], [['In Progress'], [{ priority: { name: 'Highest' }, assignee: { accountId: 'acc-5' } }]]);
+  await f.fromJira();
+  assert.deepEqual(f.writes.fresh, [{ customFields: { cf_jira_status: 'In Progress', cf_jira_priority: 'Highest', cf_jira_assignee: 5 } }]);
+  const settled = f.total();
+  await f.fromFresh(); await f.fromJira(); await f.fromFresh();
+  assert.equal(f.total(), settled, 'no echo in the following rounds');
+  assert.equal(f.fresh.status, 6);
+});
+
+test('a mirror into a Freshworks standard field the other side does not sync by default is refreshed too, beside a custom-field mirror of the same Jira field', async t => {
+  const f = mirrorFixture(t, [
+    { jiraField: 'priority', freshField: 'urgency', direction: J2F, valueMapping: [{ from: 'Medium', to: '2' }, { from: 'Highest', to: '3' }] as any },
+    { jiraField: 'priority', freshField: 'custom_fields.cf_jira_priority', direction: J2F }
+  ], { freshCustom: { cf_jira_priority: 'Medium' } });
+  Object.assign(f.fresh, { priority: 4, updated_at: f.clock() });
+  await f.fromFresh();
+  assert.deepEqual(f.writes.jira, [{ priority: { name: 'Highest' } }]);
+  await f.fromJira();
+  assert.equal(f.writes.fresh.length, 1);
+  assert.deepEqual([f.fresh.urgency, f.fresh.custom_fields.cf_jira_priority], ['3', 'Highest']);
+  const settled = f.total();
+  await f.fromFresh(); await f.fromJira();
+  assert.equal(f.total(), settled, 'no echo');
+});
+
+test('Freshworks -> Jira mirrors of status, priority and responder are refreshed once after a Jira -> Freshworks write, with no echo', async t => {
+  const f = mirrorFixture(t, [
+    { jiraField: 'customfield_9', freshField: 'status', direction: F2J },
+    { jiraField: 'customfield_10', freshField: 'priority', direction: F2J },
+    { jiraField: 'customfield_11', freshField: 'responder_id', direction: F2J }
+  ], { jira: { customfield_9: 2, customfield_10: 2 } });
+  Object.assign(f.jira.fields, { status: { name: 'In Progress' }, priority: { name: 'Highest' }, assignee: { accountId: 'acc-5' }, updated: f.clock() });
+  await f.fromJira();
+  assert.deepEqual(f.writes.fresh.map(p => [p.status, p.priority, p.responderId]), [[3, 4, 5]]);
+  await f.fromFresh();
+  assert.deepEqual([f.writes.transitions, f.writes.jira], [[], [{ customfield_9: 3, customfield_10: 4, customfield_11: 5 }]]);
+  const settled = f.total();
+  await f.fromJira(); await f.fromFresh(); await f.fromJira();
+  assert.equal(f.total(), settled, 'no echo in the following rounds');
+});
+
+test('LAST_WINS: a mirror waiting for its refresh is not taken for a Jira edit (retry after a partly applied run)', async t => {
+  const f = mirrorFixture(t, [{ jiraField: 'status', freshField: 'custom_fields.cf_jira_status', direction: J2F }], { freshCustom: { cf_jira_status: 'Open' } });
+  Object.assign(f.fresh, { status: 3, priority: 4, updated_at: f.clock() });
+  f.hooks.failJiraUpdate = true;
+  await assert.rejects(f.fromFresh(), /Service Unavailable/);
+  assert.deepEqual([f.writes.transitions, f.writes.jira], [['In Progress'], []]);
+  await f.fromFresh(); // the retry: Jira is newer (our transition), but none of its fields changed
+  assert.deepEqual(f.writes.jira, [{ priority: { name: 'Highest' } }]);
+  await f.fromJira();
+  assert.deepEqual(f.writes.fresh, [{ customFields: { cf_jira_status: 'In Progress' } }]);
+});
+
+test('LAST_WINS: an edit made while the other direction was writing still syncs at once in both directions', async t => {
+  const j2f = mirrorFixture(t, [{ jiraField: 'status', freshField: 'custom_fields.cf_jira_status', direction: J2F }], { freshCustom: { cf_jira_status: 'Open' } });
+  Object.assign(j2f.fresh, { status: 3, updated_at: j2f.clock() });
+  j2f.hooks.inFlight = () => { j2f.fresh.subject = 'Edited in flight'; j2f.fresh.updated_at = j2f.clock(); };
+  await j2f.fromFresh();
+  await j2f.fromFresh();
+  assert.deepEqual(j2f.writes.jira, [{ summary: 'Edited in flight' }]);
+
+  const f2j = mirrorFixture(t, [{ jiraField: 'customfield_9', freshField: 'status', direction: F2J }], { jira: { customfield_9: 2 } });
+  Object.assign(f2j.jira.fields, { status: { name: 'In Progress' }, updated: f2j.clock() });
+  f2j.hooks.inFlight = () => { f2j.jira.fields.summary = 'Edited in flight'; f2j.jira.fields.updated = f2j.clock(); };
+  await f2j.fromJira();
+  await f2j.fromJira();
+  assert.deepEqual(f2j.writes.fresh.map(p => p.subject), [undefined, 'Edited in flight']);
+});
+
+// Rotation: Jira -> Freshworks A -> a, B -> b, C -> c; Freshworks -> Jira a -> B, b -> C, c -> A (not inverses).
+const SAME_DIRECTION_VM = [{ from: 'A', to: 'a' }, { from: 'B', to: 'b' }, { from: 'C', to: 'c' }];
+const ROTATION_VM = [{ from: 'B', to: 'a' }, { from: 'C', to: 'b' }, { from: 'A', to: 'c' }];
+for (const spelled of ['the same', 'differently'] as const) {
+  test(`one-way mappings that form a pair or a cycle (fields spelled ${spelled}) write once and never ping-pong`, async t => {
+    const prefixed = spelled === 'differently';
+    const pair = mirrorFixture(t, [
+      { jiraField: 'customfield_1', freshField: prefixed ? 'cf_y' : 'custom_fields.cf_y', direction: J2F, valueMapping: SAME_DIRECTION_VM as any },
+      { jiraField: prefixed ? 'fields.customfield_1' : 'customfield_1', freshField: 'custom_fields.cf_y', direction: F2J, valueMapping: ROTATION_VM as any }
+    ], { jira: { customfield_1: 'A' }, freshCustom: { cf_y: 'a' } });
+    pair.fresh.custom_fields.cf_y = 'b'; pair.fresh.updated_at = pair.clock();
+    for (let round = 0; round < 4; round++) { await pair.fromFresh(); await pair.fromJira(); }
+    assert.deepEqual([pair.writes.jira, pair.writes.fresh, pair.fresh.custom_fields.cf_y], [[{ customfield_1: 'C' }], [], 'b']);
+
+    const cycle = mirrorFixture(t, [
+      { jiraField: 'customfield_1', freshField: 'custom_fields.cf_y', direction: J2F },
+      { jiraField: 'customfield_2', freshField: prefixed ? 'cf_y' : 'custom_fields.cf_y', direction: F2J },
+      { jiraField: prefixed ? 'fields.customfield_2' : 'customfield_2', freshField: 'custom_fields.cf_v', direction: J2F },
+      { jiraField: prefixed ? 'fields.customfield_1' : 'customfield_1', freshField: prefixed ? 'cf_v' : 'custom_fields.cf_v', direction: F2J, valueMapping: ROTATION_VM as any }
+    ], { jira: { customfield_1: 'a', customfield_2: 'a' }, freshCustom: { cf_y: 'a', cf_v: 'a' } });
+    cycle.jira.fields.customfield_1 = 'b'; cycle.jira.fields.updated = cycle.clock();
+    for (let round = 0; round < 5; round++) { await cycle.fromJira(); await cycle.fromFresh(); }
+    assert.equal(cycle.total(), 1, JSON.stringify(cycle.writes));
+  });
+}
+
+test('a one-way mapping into a field the other direction syncs by default never writes back what that sync brought from it', async t => {
+  // `status.name` is not recognised as the status pair (Project Pitfalls §31), so the status matrix still writes Jira.
+  // Freshworks 6 and 3 both map to Jira In Progress; In Progress maps back to 3.
+  const f = mirrorFixture(t, [{ jiraField: 'status.name', freshField: 'status', direction: J2F, valueMapping: [{ from: 'Open', to: '2' }, { from: 'In Progress', to: '3' }] as any }],
+    { rule: { statusMappings: [{ jiraStatus: 'Open', freshStatus: 2 }, { jiraStatus: 'In Progress', freshStatus: 3 }, { jiraStatus: 'In Progress', freshStatus: 6 }] } });
+  Object.assign(f.fresh, { status: 6, updated_at: f.clock() });
+  for (let round = 0; round < 3; round++) { await f.fromFresh(); await f.fromJira(); }
+  assert.deepEqual([f.writes.fresh, f.fresh.status], [[], 6]);
+
+  // The other way: the Jira status matrix writes the Freshworks status, which a Freshworks -> Jira mapping reads.
+  const back = mirrorFixture(t, [{ jiraField: 'status.name', freshField: 'status', direction: F2J }]);
+  Object.assign(back.jira.fields, { status: { name: 'In Progress' }, updated: back.clock() });
+  for (let round = 0; round < 3; round++) { await back.fromJira(); await back.fromFresh(); }
+  assert.deepEqual([back.writes.fresh.map(p => p.status), back.writes.jira, back.writes.transitions], [[3], [], []]);
+});
+
+test('one-way pairs through the title alias keep the value the user set', async t => {
+  // Jira -> Freshworks customfield_1 -> `title` (the subject) with Freshworks -> Jira `subject` -> customfield_1.
+  const fresh = mirrorFixture(t, [
+    { jiraField: 'customfield_1', freshField: 'title', direction: J2F, valueMapping: SAME_DIRECTION_VM as any },
+    { jiraField: 'customfield_1', freshField: 'subject', direction: F2J, valueMapping: ROTATION_VM as any }
+  ], { jira: { customfield_1: 'A' } });
+  fresh.jira.fields.customfield_1 = 'B'; fresh.jira.fields.updated = fresh.clock();
+  for (let round = 0; round < 4; round++) { await fresh.fromJira(); await fresh.fromFresh(); }
+  assert.deepEqual([fresh.writes.fresh.map(p => p.subject), fresh.writes.jira, fresh.jira.fields.customfield_1], [['b'], [], 'B']);
+
+  // Jira -> Freshworks `summary` -> cf_y with Freshworks -> Jira cf_y -> `title` (the summary).
+  const jira = mirrorFixture(t, [
+    { jiraField: 'summary', freshField: 'custom_fields.cf_y', direction: J2F, valueMapping: ROTATION_VM.map(({ from, to }) => ({ from: to, to: from })) as any },
+    { jiraField: 'title', freshField: 'custom_fields.cf_y', direction: F2J, valueMapping: ROTATION_VM as any }
+  ], { freshCustom: { cf_y: 'a' } });
+  jira.fresh.custom_fields.cf_y = 'b'; jira.fresh.updated_at = jira.clock();
+  for (let round = 0; round < 4; round++) { await jira.fromFresh(); await jira.fromJira(); }
+  assert.deepEqual([jira.writes.jira.map(p => p.summary), jira.writes.fresh, jira.fresh.custom_fields.cf_y], [['C'], [], 'b']);
+
+  // A Freshworks -> Jira mapping reading `title` still gets the subject a Jira -> Freshworks run wrote.
+  const source = mirrorFixture(t, [{ jiraField: 'customfield_t', freshField: 'title', direction: F2J }], { jira: { customfield_t: 'Initial' } });
+  Object.assign(source.jira.fields, { summary: 'Edited in Jira', updated: source.clock() });
+  await source.fromJira();
+  await source.fromFresh();
+  assert.deepEqual([source.writes.fresh.map(p => p.subject), source.writes.jira], [['Edited in Jira'], [{ customfield_t: 'Edited in Jira' }]]);
+});
+
+test('mirrors both ways under every conflict policy: refreshed where that direction syncs fields, then settled', async t => {
+  // JIRA_WINS and FRESH_WINS never run field updates the other way on a linked pair, so those mirrors keep their value.
+  const expected = { LAST_WINS: ['In Progress', 4], JIRA_WINS: ['Open', 2], FRESH_WINS: ['Open', 2] };
+  for (const conflictResolution of ['LAST_WINS', 'JIRA_WINS', 'FRESH_WINS'] as const) {
+    const f = mirrorFixture(t, [
+      { jiraField: 'status', freshField: 'custom_fields.cf_jira_status', direction: J2F },
+      { jiraField: 'customfield_9', freshField: 'priority', direction: F2J }
+    ], { freshCustom: { cf_jira_status: 'Open' }, jira: { customfield_9: 2 }, rule: { conflictResolution } });
+    Object.assign(f.fresh, { status: 3, updated_at: f.clock() });
+    Object.assign(f.jira.fields, { priority: { name: 'Highest' }, updated: f.clock() });
+    for (let round = 0; round < 3; round++) { await f.fromFresh(); await f.fromJira(); }
+    const settled = f.total();
+    for (let round = 0; round < 3; round++) { await f.fromFresh(); await f.fromJira(); }
+    assert.equal(f.total(), settled, `${conflictResolution}: ${JSON.stringify(f.writes)}`);
+    assert.deepEqual([f.fresh.custom_fields.cf_jira_status, f.jira.fields.customfield_9], expected[conflictResolution], conflictResolution);
+  }
+});
+
+test('the baselines a handler write leaves behind: one-way mirrors of the other direction, not into a default-synced field, not of a field a mapping of the write direction writes', () => {
+  const blank = () => ({ metadata: { jiraSnapshot: { customFields: {} }, freshSnapshot: { customFields: {} } } }) as any;
+  // A Freshworks -> Jira write of customfield_1: a recorded key is a baseline advanced, a missing one is left behind.
+  const afterJiraWrite = (mappings: Partial<FieldMapping>[]) => {
+    const link = blank();
+    recordJiraWrite(link, rule(mappings), { customfield_1: 'x' }, undefined, undefined, undefined, true);
+    return link.metadata.jiraSnapshot.customFields;
+  };
+  for (const target of ['subject', 'title', 'description', 'status', 'priority', 'responder_id', 'responderId']) {
+    assert.deepEqual(afterJiraWrite([{ jiraField: 'customfield_1', freshField: target, direction: J2F }]), { customfield_1: 'x' }, target);
+  }
+  for (const target of ['custom_fields.cf_z', 'cf_z', 'urgency', 'custom_fields.status']) {
+    assert.deepEqual(afterJiraWrite([{ jiraField: 'customfield_1', freshField: target, direction: J2F }]), {}, target);
+  }
+  assert.deepEqual(afterJiraWrite([{ jiraField: 'fields.customfield_1', freshField: 'cf_y', direction: 'BIDIRECTIONAL' as never },
+    { jiraField: 'customfield_1', freshField: 'cf_z', direction: J2F }]), { 'fields.customfield_1': 'x', customfield_1: 'x' }, 'a bidirectional mapping may have written it');
+  assert.deepEqual(afterJiraWrite([{ jiraField: 'customfield_1', freshField: 'cf_z', direction: J2F }]).customfield_1, undefined);
+
+  // A Jira -> Freshworks write of cf_a.
+  const afterFreshWrite = (mappings: Partial<FieldMapping>[]) => {
+    const link = blank();
+    recordFreshWrite(link, rule(mappings), { customFields: { cf_a: 'x' } }, undefined, true);
+    return link.metadata.freshSnapshot.customFields;
+  };
+  for (const target of ['summary', 'title', 'fields.description', 'status', 'status.name', 'priority', 'assignee', 'assignee.accountId']) {
+    assert.deepEqual(afterFreshWrite([{ jiraField: target, freshField: 'cf_a', direction: F2J }]), { cf_a: 'x' }, target);
+  }
+  for (const target of ['customfield_9', 'fields.customfield_9', 'labels']) {
+    assert.deepEqual(afterFreshWrite([{ jiraField: target, freshField: 'cf_a', direction: F2J }]), {}, target);
+  }
+  assert.deepEqual(afterFreshWrite([{ jiraField: 'customfield_2', freshField: 'custom_fields.cf_a.value', direction: J2F },
+    { jiraField: 'customfield_9', freshField: 'cf_a', direction: F2J }]).cf_a, 'x', 'a mapping of the write direction into a sub-path of cf_a');
+});
+
+test('the Freshworks ticket id written by a Freshworks -> Jira update reaches a Jira -> Freshworks mirror of that field', async t => {
+  const f = mirrorFixture(t, [{ jiraField: 'customfield_300', freshField: 'custom_fields.cf_ticket_ref', direction: J2F }],
+    { rule: { jiraCustomFieldForTicketId: 'customfield_300' } });
+  Object.assign(f.fresh, { subject: 'Edited', updated_at: f.clock() });
+  await f.fromFresh();
+  assert.deepEqual(f.writes.jira, [{ summary: 'Edited', customfield_300: '30' }]);
+  await f.fromJira();
+  assert.deepEqual(f.writes.fresh, [{ customFields: { cf_ticket_ref: '30' } }]);
+  const settled = f.total();
+  await f.fromFresh(); await f.fromJira();
+  assert.equal(f.total(), settled);
 });

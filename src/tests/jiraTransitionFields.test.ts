@@ -462,6 +462,27 @@ test('a status mapped to a Freshworks custom field is held back too while a chai
   assert.equal(f.ticket.custom_fields.cf_jira_status, 'Review', 'a real Jira change is still copied');
 });
 
+test('a status mirror held while a chain is unfinished gets the final status once the chain finishes (JFSHD-144)', async t => {
+  const control = { failing: true };
+  const f = handlerFixture(t, {
+    fieldMappings: [{ jiraField: 'status', freshField: 'custom_fields.cf_jira_status', direction: 'JIRA_TO_FRESH' }]
+  } as any, { fail: hop => control.failing && hop === 2 ? unavailable() : undefined });
+  f.editFresh(5);
+  await assert.rejects(f.poll('fresh'), /Service Unavailable/);
+  await f.poll('jira');
+  assert.equal(f.ticket.custom_fields.cf_jira_status, undefined, 'the intermediate status is held back');
+  control.failing = false;
+  await f.poll('fresh');
+  assert.equal(f.jira.issue.fields.status.name, 'Done');
+  const before = f.writes.fresh.length;
+  await f.poll('jira');
+  assert.deepEqual(f.writes.fresh.slice(before).map(payload => payload.customFields), [{ cf_jira_status: 'Done' }]);
+  const settled = [f.writes.jira(), f.writes.fresh.length];
+  await f.poll('fresh');
+  await f.poll('jira');
+  assert.deepEqual([f.writes.jira(), f.writes.fresh.length], settled, 'no echo');
+});
+
 test('a forced Jira -> Freshworks run during an unfinished chain does not copy the intermediate status', async t => {
   const { f } = await partialChain(t);
   await f.engine().handleJiraEvent({ issue: { key: 'P-1' }, triggerSource: 'MANUAL', forceFieldSync: true });
