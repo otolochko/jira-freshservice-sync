@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { AppDatabase } from '../db/database.js';
 import { SyncEngine } from '../services/sync/syncEngine.js';
-import { findPreferredFieldMapping, mapCustomFieldsJiraToFresh } from '../services/sync/fieldMappers.js';
+import { findPreferredFieldMapping, mapCustomFieldsFreshToJira, mapCustomFieldsJiraToFresh } from '../services/sync/fieldMappers.js';
 import { buildFreshBaseline, buildJiraBaseline, mappingSignatures, recordFreshWrite, recordJiraWrite } from '../services/sync/linkSnapshots.js';
 import { buildFreshToJiraCreateInput, buildJiraToFreshCreateInput, resolveFreshToJiraValues, resolveJiraToFreshValues } from '../services/sync/ruleMapping.js';
 import type { FieldMapping, FreshTicket, IntegrationRule, JiraIssue } from '../types/index.js';
@@ -98,6 +98,29 @@ test('Freshworks -> Jira: a one-way Jira -> Freshworks mapping of the same pair 
   /summary is required/);
 });
 
+test('a property path of the Jira status, priority or assignee counts as that field (claims and writes)', async () => {
+  // Jira -> Freshworks only: claims the Freshworks -> Jira default sync like the plain field does.
+  const claimed = await resolveFreshToJiraValues(rule([
+    { jiraField: 'status.name', freshField: 'status', direction: J2F },
+    { jiraField: 'fields.priority.name', freshField: 'priority', direction: J2F },
+    { jiraField: 'assignee.accountId', freshField: 'responder_id', direction: J2F }
+  ]), ticket(), false);
+  assert.deepEqual([claimed.targetJiraStatus, claimed.targetJiraPriority, claimed.targetJiraAssignee], [undefined, undefined, undefined]);
+  // Freshworks -> Jira only: claims the Jira -> Freshworks default sync.
+  const back = await resolveJiraToFreshValues(rule([
+    { jiraField: 'status.name', freshField: 'status', direction: F2J },
+    { jiraField: 'priority.name', freshField: 'priority', direction: F2J },
+    { jiraField: 'assignee.accountId', freshField: 'responder_id', direction: F2J }
+  ]), issue(), noFresh, false);
+  assert.deepEqual([back.mappedStatus, back.mappedPriority, back.mappedResponderId], [undefined, undefined, undefined]);
+  // Written as the field itself, not sent as a field named `status.name` (which the edit screen check drops).
+  const mapped = mapCustomFieldsFreshToJira(rule([{ jiraField: 'status.name', freshField: 'status', direction: 'BIDIRECTIONAL' as never,
+    valueMapping: [{ from: 'In Progress', to: '3' }] as never }]), ticket(), false);
+  assert.deepEqual([mapped.system, mapped.custom], [{ status: 'In Progress' }, {}]);
+  // Other dotted paths keep their own name.
+  assert.deepEqual(Object.keys(mapCustomFieldsFreshToJira(rule([{ jiraField: 'customfield_1.value', freshField: 'status', direction: F2J }]), ticket(), false).custom), ['customfield_1.value']);
+});
+
 // --- Jira -> Freshworks ---
 
 test('Jira -> Freshworks: a Freshworks field mirrored one-way into a Jira custom field keeps its default sync', async () => {
@@ -173,6 +196,13 @@ test('a linked pair: Jira status, priority and summary reach Freshworks despite 
   await f.fromJira();
   assert.equal(f.writes.fresh.length, 1);
   assert.deepEqual([f.writes.fresh[0].status, f.writes.fresh[0].priority, f.writes.fresh[0].subject], [3, 4, 'Edited in Jira']);
+});
+
+test('a linked pair: a Jira -> Freshworks only `status.name` -> `status` keeps Freshworks status changes from reaching Jira', async t => {
+  const f = linkedFixture(t, [{ jiraField: 'status.name', freshField: 'status', direction: J2F }]);
+  Object.assign(f.fresh, { status: 3 });
+  await f.fromFresh();
+  assert.deepEqual(f.writes.transitions, []);
 });
 
 test('a linked pair: a one-way mapping of the same pair still keeps the other direction from writing it', async t => {
@@ -340,16 +370,16 @@ for (const spelled of ['the same', 'differently'] as const) {
 }
 
 test('a one-way mapping into a field the other direction syncs by default never writes back what that sync brought from it', async t => {
-  // `status.name` is not recognised as the status pair (Project Pitfalls §31), so the status matrix still writes Jira.
-  // Freshworks 6 and 3 both map to Jira In Progress; In Progress maps back to 3.
-  const f = mirrorFixture(t, [{ jiraField: 'status.name', freshField: 'status', direction: J2F, valueMapping: [{ from: 'Open', to: '2' }, { from: 'In Progress', to: '3' }] as any }],
-    { rule: { statusMappings: [{ jiraStatus: 'Open', freshStatus: 2 }, { jiraStatus: 'In Progress', freshStatus: 3 }, { jiraStatus: 'In Progress', freshStatus: 6 }] } });
-  Object.assign(f.fresh, { status: 6, updated_at: f.clock() });
+  // Jira status -> Freshworks priority is no default pair, so the status matrix still writes Jira both ways. The user
+  // sets the Freshworks status and priority at once; a refresh of the mapping would overwrite that priority with 4.
+  const f = mirrorFixture(t, [{ jiraField: 'status', freshField: 'priority', direction: J2F, valueMapping: [{ from: 'Open', to: '2' }, { from: 'In Progress', to: '4' }] as any }]);
+  Object.assign(f.fresh, { status: 3, priority: 1, updated_at: f.clock() });
   for (let round = 0; round < 3; round++) { await f.fromFresh(); await f.fromJira(); }
-  assert.deepEqual([f.writes.fresh, f.fresh.status], [[], 6]);
+  assert.deepEqual([f.writes.transitions, f.writes.fresh, f.fresh.priority], [['In Progress'], [], 1]);
 
-  // The other way: the Jira status matrix writes the Freshworks status, which a Freshworks -> Jira mapping reads.
-  const back = mirrorFixture(t, [{ jiraField: 'status.name', freshField: 'status', direction: F2J }]);
+  // The other way: the Jira status matrix writes the Freshworks status, which a Freshworks -> Jira mapping into the Jira
+  // priority reads.
+  const back = mirrorFixture(t, [{ jiraField: 'priority', freshField: 'status', direction: F2J }]);
   Object.assign(back.jira.fields, { status: { name: 'In Progress' }, updated: back.clock() });
   for (let round = 0; round < 3; round++) { await back.fromJira(); await back.fromFresh(); }
   assert.deepEqual([back.writes.fresh.map(p => p.status), back.writes.jira, back.writes.transitions], [[3], [], []]);

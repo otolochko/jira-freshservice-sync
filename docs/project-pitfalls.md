@@ -1991,7 +1991,12 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
   opposite-direction mapping **of the same default pair** (`isDefaultFieldPair`: `summary`/`title` ↔ `subject`/`title`,
   `description` ↔ `description`, `status` ↔ `status`, `priority` ↔ `priority`, `assignee` ↔ `responder_id`, Freshworks
   names through `classifyFreshField`). `hasExplicitFreshStandardMapping` (`ruleMapping.ts`) uses the same lookup for the
-  Freshworks status, priority and responder.
+  Freshworks status, priority and responder. A property path of the Jira status, priority or assignee (`status.name`,
+  `fields.priority.name`, `assignee.accountId`) is that field everywhere a mapping's Jira field is matched
+  (`jiraTargetField` in `fieldMappers.ts`: the pair check, the Freshworks → Jira lookups and
+  `mapCustomFieldsFreshToJira`, which writes it as the status, priority or assignee; `jiraTarget` in
+  `wizardWarnings.ts`). Until JFSHD-144 such a mapping claimed nothing, and one writing Freshworks → Jira was sent as a
+  field named `status.name`, which the edit screen check dropped.
 - **Why:** until JFSHD-107 any opposite-direction mapping touching the destination claimed it. A Jira → Freshworks
   mirror of the Jira status into a Freshworks custom field stopped every Freshworks status change from reaching Jira
   (no initial transition, no updates); a mirror of the summary made every Freshworks → Jira creation fail with
@@ -2020,9 +2025,9 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
   refresh is a mapping's write, so it never starts another (a Freshworks `title` source aside, see below). Skipping by
   direction alone made one-way pairs and cycles whose fields are spelled differently (`customfield_1` /
   `fields.customfield_1`, `cf_y` / `custom_fields.cf_y`, `title` / `subject`) ping-pong or overwrite the user's value
-  when their value mappings are not inverses, and made a Jira → Freshworks only `status.name` → `status` write the
-  mapped status back over the Freshworks one after every Freshworks status change (with a many-to-one matrix, over the
-  operator's value).
+  when their value mappings are not inverses, and made a one-way mapping into a default-synced field write back over
+  the value the default sync had just brought from it (a Jira → Freshworks `status` → `priority` over the priority the
+  user set in Freshworks).
 - **Rule (`LAST_WINS`):** both conflict checks compare the custom-field values only of mappings that are not one-way the
   other way (`extractJiraCustomFields` / `extractFreshCustomFields` over those mappings); system fields as before.
 - **Why:** a mirror's baseline is behind on purpose until its refresh. Read as a target edit, it held back a legitimate
@@ -2053,15 +2058,13 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
   - A one-way mapping into a default-synced field (Jira → Freshworks `customfield_9` → Freshworks `status`) does not
     move the field the default sync writes the other way (the Jira status): `recordFreshWrite` records the status
     itself.
-  - Property paths of the default fields (`status.name`, `priority.name`, `assignee.accountId`, …) claim nothing in the
-    other direction (`isDefaultFieldPair` and the Freshworks → Jira lookups compare `status`, `priority`, `assignee`
-    exactly), so a Jira → Freshworks only `status.name` → `status` still lets Freshworks status changes reach Jira.
   - The refresh needs a field-syncing run in the mirror's direction, like any other change: none under `FRESH_WINS`
     (Jira → Freshworks mirrors) or `JIRA_WINS` (Freshworks → Jira mirrors) on linked pairs, and none in a one-way rule.
 - **Check:** `src/tests/oneWayMappingClaims.test.ts` (the lookup, both directions, create and linked updates, mirrors
   synced and same pairs claimed; mirrors refreshed once both ways with no echo, also beside a mirror into a standard
   field; the `LAST_WINS` retry and in-flight edits; one-way pairs and cycles spelled alike, differently or through the
-  `title` alias as a target writing once; a `title` source still copied; no write-back into a default-synced field; the
+  `title` alias as a target writing once; property paths of the status, priority and assignee claiming and writing as
+  those fields; a `title` source still copied; no write-back into a default-synced field; the
   ticket-id field; every conflict policy settling; which baselines a write leaves behind),
   `src/tests/jiraTransitionFields.test.ts` (a status mirror held during an unfinished chain and refreshed after it),
   `src/tests/manualLinkEngine.test.ts` (ID-field mirrors untouched by a manual link),

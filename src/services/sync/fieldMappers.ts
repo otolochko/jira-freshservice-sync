@@ -164,9 +164,19 @@ export function findPreferredFieldMapping(
     ?? candidates.find(isDefaultFieldPair);
 }
 
+/**
+ * The Jira field a mapping names: without `fields.`, and a property of the status, priority or assignee (`status.name`,
+ * `assignee.accountId`) as that field, since Jira writes none of those properties on its own (Project Pitfalls §31).
+ */
+export function jiraTargetField(jiraField: string): string {
+  const canonical = jiraField.replace(/^fields\./, '');
+  const root = canonical.split('.')[0];
+  return root === 'status' || root === 'priority' || root === 'assignee' ? root : canonical;
+}
+
 /** True when a mapping pairs a Jira field with the Freshworks field the handlers sync it with when no mapping exists. */
 function isDefaultFieldPair(mapping: FieldMapping): boolean {
-  const jira = mapping.jiraField.replace(/^fields\./, '');
+  const jira = jiraTargetField(mapping.jiraField);
   const fresh = mapping.freshField.trim();
   if (jira === 'summary' || jira === 'title') return fresh === 'subject' || fresh === 'title';
   if (jira === 'description') return fresh === 'description';
@@ -345,7 +355,7 @@ export function mapCustomFieldsFreshToJira(
         : applyValueMapping(val, valueMapping, 'FRESH_TO_JIRA');
     }
 
-    const target = mapping.jiraField.replace(/^fields\./, '');
+    const target = jiraTargetField(mapping.jiraField);
     if (target === 'summary' || target === 'title') res.summary = val;
     else if (target === 'description') res.description = val;
     else if (['priority', 'assignee', 'status'].includes(target)) res.system[target] = val;

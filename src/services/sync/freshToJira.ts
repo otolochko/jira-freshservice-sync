@@ -7,7 +7,7 @@ import { matchesFreshNewItem } from './freshRouting.js';
 import { buildFreshToJiraCreateInput, resolveFreshToJiraValues, shapeFreshToJiraFields } from './ruleMapping.js';
 import { describeSkippedJiraFields, type JiraFieldMetaMap } from './jiraFieldShaping.js';
 import { createWithRecovery, needsCreationRecoveryReview, guardPendingCreationTarget, CREATION_RECOVERY_REVIEW_MESSAGE } from './creationRecovery.js';
-import { extractJiraCustomFields, findPreferredFieldMapping, isJiraIssueKeyField, jiraMappedStatus, mapCustomFieldsFreshToJira } from './fieldMappers.js';
+import { extractJiraCustomFields, findPreferredFieldMapping, isJiraIssueKeyField, jiraMappedStatus, jiraTargetField, mapCustomFieldsFreshToJira } from './fieldMappers.js';
 import { describeTriggerFilters, matchesTriggerFilters, resolveActiveTriggerFilters } from './triggerFilters.js';
 import type { JiraClient } from '../jira/jiraClient.js';
 import { buildFreshBaseline, calculateChecksum, fieldsChangedSince, jiraFieldMatches, jiraStatusCategory, mappingSignatures, recordJiraWrite, storedJiraDescription } from './linkSnapshots.js';
@@ -692,7 +692,7 @@ export async function handleFreshEvent(ctx: SyncHandlerContext, event: FreshSync
       if (link.metadata?.pendingPostCreate && !explicitRecoveryResume && !skipRecoveryStatus && !(wasCreationRecovery && suppressFieldSync)) {
         // Resume an interrupted creation: only the initial status transition remains. Conflict policies
         // do not apply to it, so it runs before (and independently of) the field update below.
-        const createStatusMappingSpec = findPreferredFieldMapping(integration.fieldMappings, 'FRESH_TO_JIRA', true, m => m.jiraField.replace(/^fields\./, '') === 'status');
+        const createStatusMappingSpec = findPreferredFieldMapping(integration.fieldMappings, 'FRESH_TO_JIRA', true, m => jiraTargetField(m.jiraField) === 'status');
         const createStatusMapping = createStatusMappingSpec ? jiraMappedStatus(mapCustomFieldsFreshToJira(integration, ticket, true).system.status) : targetJiraStatus;
         postCreateAttemptedStatus = createStatusMapping;
         const resumedStatus = createStatusMapping

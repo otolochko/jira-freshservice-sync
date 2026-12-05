@@ -497,6 +497,11 @@ test('required create fields: warned only when a Freshworks -> Jira create leave
     ['customfield_11', 'customfield_14', 'assignee']);
   assert.deepEqual(named({ ...users, fieldMappings: [{ jiraField: 'assignee', freshField: 'cf_owner', direction: 'JIRA_TO_FRESH' }] }),
     ['customfield_11', 'customfield_14'], 'a Jira -> Freshworks mapping into another field owns nothing');
+  // A property path of the assignee is the assignee (jiraTargetField, Project Pitfalls §31).
+  assert.deepEqual(named({ ...users, fieldMappings: [{ jiraField: 'assignee.accountId', freshField: 'responder_id', direction: 'JIRA_TO_FRESH' }] }),
+    ['customfield_11', 'customfield_14', 'assignee']);
+  assert.deepEqual(named({ fieldMappings: [{ jiraField: 'fields.assignee.accountId', freshField: 'cf_owner', direction: 'FRESH_TO_JIRA' }] }),
+    ['customfield_11', 'customfield_14'], 'a Freshworks -> Jira mapping into the assignee fills it');
   // A required parent (a sub-task issue type) is never sent by the create.
   assert.deepEqual(warn({ direction: 'BIDIRECTIONAL', jiraIssueType: 'Sub-task' }, [], [{ fieldId: 'parent', name: 'Parent', required: true, hasDefaultValue: false }])
     .map(w => [w.stage, w.message]), [['fields', 'Jira requires a parent to create a Sub-task, a sub-task type, but an issue created from Freshworks never has one, '

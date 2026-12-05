@@ -2,7 +2,7 @@ import { assertFreshTicketTypeCanCreate, type FreshClient } from '../freshservic
 import { normalizeFreshPayload } from '../freshservice/freshPayload.js';
 import type { FreshConfig, FreshTicket, IntegrationRule, JiraIssue } from '../../types/index.js';
 import { classifyFreshField } from './fieldMapping.js';
-import { findPreferredFieldMapping, jiraMappedAssignee, jiraMappedPriority, jiraMappedStatus, mapCustomFieldsFreshToJira, mapCustomFieldsJiraToFresh, mappedJiraUsers } from './fieldMappers.js';
+import { findPreferredFieldMapping, jiraTargetField, jiraMappedAssignee, jiraMappedPriority, jiraMappedStatus, mapCustomFieldsFreshToJira, mapCustomFieldsJiraToFresh, mappedJiraUsers } from './fieldMappers.js';
 import { shapeJiraFields, type JiraFieldMetaMap } from './jiraFieldShaping.js';
 import { resolveFreshPriorityToJira, resolveFreshStatusToJira, resolveJiraPriorityToFresh, resolveJiraStatusToFresh } from './statusPriorityMapping.js';
 import { resolveFreshAgentToJiraUser, resolveFreshValueToJiraAccount, resolveJiraUserToFreshAgent, resolveJiraUserToFreshAgentStrict } from './userMapping.js';
@@ -127,7 +127,7 @@ export async function resolveFreshToJiraValues(
   const rawStatus = ticket.status;
   const rawPriority = ticket.priority;
   const mappedCustomFields = mapCustomFieldsFreshToJira(integration, ticket, isCreate);
-  const systemMapping = (field: string) => findPreferredFieldMapping(integration.fieldMappings, 'FRESH_TO_JIRA', isCreate, m => m.jiraField.replace(/^fields\./, '') === field);
+  const systemMapping = (field: string) => findPreferredFieldMapping(integration.fieldMappings, 'FRESH_TO_JIRA', isCreate, m => jiraTargetField(m.jiraField) === field);
   const priorityMapping = systemMapping('priority');
   const assigneeMapping = systemMapping('assignee');
   const statusMapping = systemMapping('status');
