@@ -21,6 +21,9 @@ attachments, links, statuses), answer each question in the plan:
 5. **Idempotency/recovery** — if the process dies between the remote write and the local record,
    does a retry find the earlier write (markers, `deliverSideEffect`, `createWithRecovery`)? Can a provider
    rate limit make it consume an attempt, fail a job, or look like a rejection? (see §7, §20)
+6. **Concurrency** — can a job of the same record or pair run in another queue slot meanwhile? Is the record read
+   before its lock checked against writes made during the read, and is `RecordBusyError` thrown only before any
+   write? (see §35)
 
 If any answer is "not sure", the plan must say how it will be verified (test or live check).
 
@@ -863,7 +866,8 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
   includes "Resume from Freshworks" on a pair in review.
 - **Why:** the dashboard must not offer a push that would throw or bypass a protection. A thrown push is retried: it
   costs three attempts and a `FAILED` log entry per attempt, and raises a failure alert (repeats for the same
-  record are deduplicated for two minutes). A push against the master side of `JIRA_WINS` / `FRESH_WINS` applies
+  record are deduplicated for two minutes). Meeting another run of the same record is not such a throw: the push
+  waits for it without an attempt, log entry or alert (`RecordBusyError`, §35). A push against the master side of `JIRA_WINS` / `FRESH_WINS` applies
   every difference accumulated since the last baseline. Resuming from Jira is not offered because it overwrites the
   ticket with the new Jira issue's values (known remainder below). `linkPushOptions` (`src/web/parts/links.ts`) therefore:
   offers nothing without an enabled rule with both connections, or when the rule is not found; follows the rule
@@ -942,6 +946,16 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
 - **Rule:** `missingRemote` is set and cleared only by the queue worker. It is cleared only after
   `SyncEngine.linkRecordsReadable` read both records of the pair with the pair's own rule (a ticket reported as
   deleted or answering with another id counts as missing). Never clear it from a handler result.
+- **Rule:** only `setSyncLinkMissingRemote` changes the mark. An update through `saveSyncLink` keeps the stored mark
+  (or its absence) whatever the saved copy carries; only a new link takes the mark it is saved with. With several
+  queue slots (§35) a run of the pair can hold a copy of the link read before another slot's 404 set the mark (that
+  404 comes from a read, before the failing run took the pair's lock) or before a probe cleared it, and its snapshot
+  save replaced the whole metadata.
+- **Rule:** the probe clears the mark only when no job of the pair met a 404 while it read. The worker numbers every
+  404 of a pair (`lastNotFound`, also when the pair is already marked) and compares the number before and after the
+  probe; otherwise a probe whose 200s were read before another slot's newer 404 would clear the mark and re-admit the
+  missing record to the sweeps. A pair lock would not cover this: that 404 comes from a read made before its run takes
+  the lock.
 - **Why:** handlers return without contacting the other record on an unchanged checksum, a filter skip, conflict
   suppression or a disabled rule; a job of another rule can match the same record; a swallowed 404 also
   completes. Clearing the mark after any completed job re-admitted deleted pairs to the sweep and alerted again
@@ -953,8 +967,9 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
   does not notice a deleted target while the source is unchanged. A pair with one surviving record cannot be
   retired with link delete (409); an operator can unlink it instead (§17), which leaves the surviving record as
   it is. The Inbox offers **Retire pair** only for `MISSING_REMOTE` pairs and calls the same link delete, so the
-  provider reads, not the mark, decide.
-- **Check:** `src/tests/missingRemoteProbe.test.ts`, `src/tests/missingRemote.test.ts`.
+  provider reads, not the mark, decide. A sub-task job (it holds the parent's link), a migration item or an API
+  operation never re-checks, so the mark stays until a later completed job of the pair.
+- **Check:** `src/tests/missingRemoteProbe.test.ts` (also a save of a copy read before the mark or the clear, and a 404 during the probe, JFSHD-124), `src/tests/missingRemote.test.ts`.
 
 ## 15. Restoring an older database snapshot
 
@@ -1372,6 +1387,14 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
   `stop()` (start of shutdown) ends pacing so the 60 s drain is not spent waiting.
 - **Why:** a 429-shaped error from pacing would mark a creation intent `rejected` and allow a second POST (§7); long
   in-request waits would eat the 120 s polling direction budget, the 15-minute job watchdog and the shutdown drain.
+- **Rule:** responses to requests of several jobs (queue slots, polling, migration) arrive out of order. The client
+  interceptors pass each request's send time to `observe`; while a Freshworks hold is active, a response to a request
+  sent before or at the instant the hold was armed changes neither the hold nor the spacing. Apart from a 429 with
+  `Retry-After` (which replaces the hold whenever its request was sent, see above), only a response to a request sent
+  after that instant can end the hold early (budget again means a new window). Without this, the late
+  answer of an older request ended the hold and the worker claimed jobs for a site with no budget left (JFSHD-124
+  review). A stale answer that arrives after the hold has ended still counts: a used-up budget arms a new hold, which
+  the next current answer ends.
 - **Check:** `src/tests/queueRetryPolicy.test.ts` (pacing arithmetic), `src/tests/freshClient.test.ts` and
   `src/tests/jiraClient.test.ts` (real axios over a loopback server: stubbing `.client` removes the interceptors).
   Seen live on 2026-11-29 (sandbox): Freshdesk sends `X-Ratelimit-Total`/`X-RateLimit-Remaining` as decimals (`50.0`)
@@ -1390,6 +1413,13 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
   otherwise seconds) gives the delay; a job already running while its Freshworks site is held is only spaced and meets
   the normal 429 path; a process killed during a pacing wait inside a create leaves an intent that needs
   reconciliation, as a kill during the HTTP call does.
+- **Known remainders (concurrent queue, §35):** the `QUEUE_CONCURRENCY` slots share each site's pacing budget, so
+  the wall time of a job on a throttled site grows with the number of slots using it (each wait is still capped at
+  10 s per request), which brings request-heavy jobs closer to the 15-minute watchdog; lower `QUEUE_CONCURRENCY` for
+  low rate-limit plans. Up to N running jobs can each meet a 429 in one throttling event, and each counts in
+  `sync_hub_rate_limit_pauses_total`. With requests of several jobs in flight, a 429's `Retry-After` clears the hold
+  until the caller pauses the site, and Jira `NearLimit` releases all waiting requests at the next second. All of
+  these end in the normal 429 path (no attempt consumed).
 
 ## 21. Jira's issue key has two field ids
 
@@ -1475,10 +1505,11 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
 
 - **Rule:** the global maintenance pause (setting `maintenance_paused`, `src/db/maintenance.ts`, `POST /api/settings/maintenance`)
   is checked by each background loop before it starts work, through the `isPaused` option the server wires to
-  `maintenanceState(db).paused`. The queue worker checks it at the top of `processNext`, **before** `claimNextJob`: no
-  claim, no attempt, no `postponeJob`, no outcome counted, no `last_error`; a job that is already running finishes
-  normally (it may be in the middle of a creation, §5/§7). Never pause by `QueueWorker.stop()`/`start()` (the stop waits
-  up to the watchdog, a start during a running job leaves two tick chains, a start after a watchdog trip is a no-op) or by
+  `maintenanceState(db).paused`. The queue worker checks it at the top of `processNext`, in every slot, **before**
+  `claimNextJob`: no claim, no attempt, no `postponeJob`, no outcome counted, no `last_error`; jobs that are already
+  running finish normally (one may be in the middle of a creation, §5/§7). Never pause by `QueueWorker.stop()`/`start()`
+  (the stop waits for every running job, up to the watchdog; a start re-arms only idle slots while a slot still
+  finishing a job re-arms itself, §35; a start after a watchdog trip is a no-op) or by
   `parkQueueJobsForConnections` (it rewrites `scheduled_at` and breaks the queue order).
 - **Rule:** polling checks the pause at the top of `scan`, before each rule and each direction, and in `isActive`. A
   direction that is reading pages stops when its current page request returns, without queueing that page and without
@@ -1820,8 +1851,9 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
   checked again, the target searched, and one transaction refuses while a job of the source record is `PROCESSING`
   and rejects only `WHERE marker = ? AND created_at = <the checked one> AND remote_result IS NULL AND rejected = 0`.
   A lock taken only after the search let an attempt start and finish (or recover its result) during the search and
-  then be rejected. A sync of the record during the search is refused the lock and retried by the queue, using an
-  attempt like any lock contention (a migration item retries contention only twice, 5 s apart). The hold is not hard
+  then be rejected. A sync of the record during the search finds the lock held before its provider read and waits in
+  the queue without using an attempt (`RecordBusyError`, §35), and one whose read overlapped the hold starts over
+  after it; a migration item retries contention only twice, 5 s apart. The hold is not hard
   bounded: the Freshworks deadline (~20 s) is checked before each call, so a call already running can add its HTTP
   timeout (30 s) and pacing (up to 10 s); the Jira search has no deadline (usually one request).
 - **Rule:** the reject deletes the rule's `FAILED` jobs of the source record (otherwise they stay as standalone Inbox
@@ -2189,3 +2221,91 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
 - **Check:** `src/tests/teamsWorkflowOpsgenie.test.ts` and `src/tests/apiSurface.test.ts` assert that no raw key or webhook
   URL appears in any notification response, that a blank key is kept only for an `OPSGENIE` record, and that a type
   switch drops the other secret.
+
+## 35. Queue jobs run concurrently: claims, locks and reads
+
+- **Rule:** the queue worker runs up to `QUEUE_CONCURRENCY` jobs at once (1–10, default 3; `queueConcurrency()` in
+  `src/services/queue/queueWorker.ts`; `QueueWorkerOptions.concurrency` defaults to 1 for direct callers and tests).
+  Each slot claims one job, runs it, and re-arms after 0 ms when it processed a job or after `pollIntervalMs` when
+  idle. `queue_jobs.priority` holds the tier (`QUEUE_PRIORITY` in `src/db/database.ts`: `MANUAL` 10, `DISCOVERY` 20,
+  `RESYNC` 30, `SWEEP` 40; lower is claimed first, strictly). Every insert sets the tier and `integration_id`; an
+  enqueue of a record that already waits sets `MIN(priority, tier)` and never lowers it. Work an operator starts and
+  waits for is `MANUAL`: `MANUAL_SYNC`, a manual link's initial sync (`enqueueLinkSync`, also when it takes over a
+  waiting bulk resync job) and the requeue of a creation-intent resolve or reject. A new enqueue path chooses its tier
+  deliberately (`DISCOVERY` is the default of `enqueuePollingEntities`, and of `pushQueueJob` for types other than
+  `MANUAL_SYNC`). Every start maps the `0`/`1` of older builds to the tiers and backfills `integration_id`
+  (docs/database.md, `queue_jobs`).
+- **Rule:** the worker claims with `claimNextJob(fairness)`. PENDING rows whose `dedup_key` belongs to a running job are
+  skipped, so a record's follow-up waits for its run instead of contending for its lock. The background tiers
+  (`RESYNC`, `SWEEP`) are skipped while `maxBackground` (N − 1, only with N ≥ 2) of them run. Within the most urgent
+  tier that has an eligible due job, each `integration_id` (NULL is a group of its own) offers its oldest job, and the
+  winner is the integration with the fewest running jobs, then the one claimed least recently (`lastClaimed`, never
+  claimed first), then the oldest job, then rowid. `claimNextJob()` without arguments keeps the plain order (tier,
+  `scheduled_at`, rowid) for direct callers. The claim reads only index probes (`MIN()` skip scans over
+  `idx_queue_claim` and `idx_queue_fair`, one ordered probe per integration): it runs on the event loop, and a sweep
+  or bulk resync can queue tens of thousands of rows.
+- **Why:** with one job at a time (before JFSHD-124) a large sweep or bulk resync of one rule delayed every rule's
+  discovery and manual pushes. Strict tiers keep operator work and discovered changes ahead of background work, the
+  N − 1 cap keeps a slot for them while background work fills the others, and the per-integration choice keeps one
+  rule's backlog from starving the other rules of the same tier.
+- **Rule:** lock contention is not a failure. `RecordBusyError` (`src/services/sync/handlerSteps.ts`, message
+  `Sync already in progress for <key>`, the prefix historical migration retries on) is thrown only before a handler
+  wrote anything: by the pre-read check of both handlers, by `acquireRecordLocks` after the read, and by
+  `SyncEngine.resyncLink` around its two reads. The worker postpones the job (`postponeJob`: attempt restored, outcome
+  `deferred`, no alert, no log entry, `last_error` `Waiting for another sync of the same record`) by 5 s, doubling per
+  consecutive wait up to 60 s, plus up to 1 s of jitter, and the slot goes straight on. A job that has waited longer
+  than twice the job watchdog (30 minutes by default) takes the normal retry path (attempts with backoff, then
+  `FAILED` and a "Critical Sync Job Failure" alert), so a lock nobody releases surfaces. Never throw
+  `RecordBusyError` after a remote or local write: the job would re-run silently over a partial write. The lock
+  sites inside the handlers' `try` blocks (a moved issue's new-key lock, the lock of a link created during the run)
+  throw a plain error for that reason.
+- **Rule:** a record read before its lock is taken is checked against writes made during the read. A handler takes
+  `ctx.lockMark()` and checks the key it expects (`link:ID` when the event's record is linked, otherwise
+  `jira:CONN:KEY` / `fresh:CONN:ID`) with `ctx.lockBusySince(key, mark)` **before** the provider read: a held key
+  waits without a read. After the read, `acquireRecordLocks(ctx, keys, readMark)` takes every key, all or none, and
+  throws when one is held or was released after the mark, because the other run may have written the pair after this
+  run's read. `SyncEngine` remembers each release for 10 minutes (`releasedLocks`), longer than any read lasts (30 s
+  request timeout, 10 s pacing). An unlinked Jira issue also takes `jiraid:<site>:<issue id>` (the Jira site key,
+  `connectionSiteKey`) with its key lock and releases it in the same `finally`, so an issue moved to another project
+  during its creation, polled under its new key by another rule on the same connection or on another connection to the
+  same site (§18), is not created twice: that run waits, and its rerun finds the link by issue id or the same-site holder.
+- **Why:** with N slots a Jira job and a Freshworks job of one pair, or a job and a resync, overlap. A run that read
+  the issue before the other run wrote it and then wrote with that copy would apply stale values (and could echo
+  them back, §1); a lock check only at write time cannot see that.
+- **Rule:** slots are armed only from `start()` and from their own continuation (`runSlot`), never from code inside a
+  job: a timer carries the AsyncLocalStorage context it was created in, and `withLogRun` joins an active run, so every
+  later job of that slot would log under that job's run. `stop()` clears every slot timer synchronously and then waits
+  for all running slots (or a watchdog trip); a `start()` re-arms only idle slots, and a slot still finishing a job
+  re-arms itself, so no slot gets two chains. Each job has its own watchdog: the first trip marks the worker unhealthy,
+  stops all claims and calls `terminate()` once.
+- **Rule:** the `missingRemote` mark is changed only by `setSyncLinkMissingRemote`; `saveSyncLink` keeps the stored
+  one, so a run that saves a copy of the link read before another slot set or cleared the mark cannot undo it (§14).
+- **Rule:** shutdown (`src/server.ts`) starts `queueWorker.stop()` first, whose synchronous part stops every slot's
+  claims, then stops pacing (`rateLimitPause.stop()`) and drains polling, then awaits the queue drain with the
+  migration drain. Stopping pacing while slots could still claim would let a job start unpaced during the drain. The
+  60 s forced exit covers the slowest running job.
+- **Known remainders:**
+  - A watchdog exit takes the jobs of the other slots with it: their claimed attempts count at the next start, a job on
+    its last attempt becomes `FAILED` (`Interrupted job exhausted its retry budget`), and an interrupted creation goes
+    to marker recovery (§5, §7).
+  - The slots share each site's pacing budget and can each meet the same 429 (§20); lower `QUEUE_CONCURRENCY` for low
+    rate-limit plans.
+  - Attachment transfers buffer up to 25 MB per download, so peak memory grows with `QUEUE_CONCURRENCY`.
+  - A busy wait overwrites `last_error` with `Waiting for another sync of the same record` (the Queue page shows why
+    the job waits); the first-auth-rejection alert can repeat once after such a wait.
+  - Historical migration items run next to the slots and meet `RecordBusyError` more often; an item retries it twice,
+    5 s apart, and then fails. Jira → Freshworks migration items use the issue objects of a search page, which can be
+    minutes old (before JFSHD-124 too; the read guard does not cover them), and a moved issue whose new key is not
+    linked has no pre-read key to compare (the id lock still serializes its creations).
+  - API operations that refuse while a record is locked or `PROCESSING` (manual link, unlink, retire, creation-intent
+    reject, connection changes, rule delete) answer 409 more often while several jobs run.
+  - A sub-task moved to another parent while jobs of both parents run can lose one `synced_tasks` baseline update,
+    which costs one redundant task write.
+  - Tiers are strict: a large bulk resync holds back every rule's sweep until it drains; fairness applies only within
+    a tier.
+  - A schedule deferral idles its slot for `pollIntervalMs` (as before); the other slots continue.
+- **Check:** `src/tests/queueConcurrency.test.ts` (slots, drain, watchdog, log runs, busy waits, background cap, both
+  fairness rules), `src/tests/queueFairness.test.ts` (tiers, claim order, upgrade), `src/tests/staleSourceRead.test.ts`
+  (read guards, the id lock across same-site connections), `src/tests/missingRemoteProbe.test.ts` (saves of copies
+  read before the mark or the clear), `src/tests/serverLifecycle.test.ts` (QUEUE_CONCURRENCY wiring, shutdown order),
+  `src/tests/queuePriority.test.ts`, `src/tests/lockRelease.test.ts`.

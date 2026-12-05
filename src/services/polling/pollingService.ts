@@ -1,5 +1,5 @@
 import crypto from 'node:crypto';
-import { AppDatabase, ConnectionUnreadableError, DEFAULT_LINKED_SWEEP } from '../../db/database.js';
+import { AppDatabase, ConnectionUnreadableError, DEFAULT_LINKED_SWEEP, QUEUE_PRIORITY } from '../../db/database.js';
 import { SyncEngine } from '../sync/syncEngine.js';
 import type { IntegrationClients } from '../sync/handlerContext.js';
 import { isWithinSchedule } from '../sync/scheduleHelper.js';
@@ -255,7 +255,7 @@ export class PollingService {
               (isClosedLink(link, pendingEffects.has(link.id), rule.freshClosedStatuses) ? sweepClosed : sweepActive));
             for (let offset = 0; offset < links.length; offset += 250) {
               this.db.enqueuePollingEntities(rule.id, direction, links.slice(offset, offset + 250)
-                .map(link => direction === 'JIRA_TO_FRESH' ? link.jiraIssueKey : link.freshTicketId), { background: true });
+                .map(link => direction === 'JIRA_TO_FRESH' ? link.jiraIssueKey : link.freshTicketId), { priority: QUEUE_PRIORITY.SWEEP });
             }
           }
           checkBudget();

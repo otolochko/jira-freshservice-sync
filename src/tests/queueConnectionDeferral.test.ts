@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { AppDatabase } from '../db/database.js';
+import { AppDatabase, QUEUE_PRIORITY } from '../db/database.js';
 import { QueueWorker } from '../services/queue/queueWorker.js';
 import { SyncEngine } from '../services/sync/syncEngine.js';
 import type { IntegrationRule } from '../types/index.js';
@@ -132,7 +132,7 @@ test('after a connection deferral the worker goes straight on: a healthy rule\'s
     (f.db as any).db.prepare("UPDATE connections SET config = 'SECRET-TOKEN-123' WHERE id = ?").run(ids.jiraConnectionId);
     f.db.saveIntegration({ ...rule, id: 'healthy', name: 'Healthy', ...addConnections(f.db) });
     f.db.enqueuePollingEntities('rule', 'JIRA_TO_FRESH', ['P-1', 'P-2', 'P-3', 'P-4', 'P-5']);
-    f.db.enqueuePollingEntities('healthy', 'JIRA_TO_FRESH', ['H-1'], { background: true });
+    f.db.enqueuePollingEntities('healthy', 'JIRA_TO_FRESH', ['H-1'], { priority: QUEUE_PRIORITY.SWEEP });
 
     // The worker claims again at once after true and idles pollIntervalMs after false: one burst, no idle tick.
     const results: boolean[] = [];

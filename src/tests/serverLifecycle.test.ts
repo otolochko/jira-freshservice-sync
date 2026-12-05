@@ -215,6 +215,33 @@ test('a crash alert that cannot be sent does not prevent the shutdown', TIMEOUT,
   } finally { await server.dispose(); }
 });
 
+test('the server runs QUEUE_CONCURRENCY queue slots (default 3) and stops claiming before pacing stops at shutdown', TIMEOUT, async () => {
+  const workerModule = pathToFileURL(path.resolve(here, '..', 'services', 'queue', compiled ? 'queueWorker.js' : 'queueWorker.ts')).href;
+  const pauseModule = pathToFileURL(path.resolve(here, '..', 'services', 'queue', compiled ? 'rateLimitPause.js' : 'rateLimitPause.ts')).href;
+  const preload = `
+    import { QueueWorker } from ${JSON.stringify(workerModule)};
+    import { RateLimitPause } from ${JSON.stringify(pauseModule)};
+
+    const start = QueueWorker.prototype.start;
+    QueueWorker.prototype.start = function () { process.stdout.write('QUEUE_SLOTS ' + this.slots.length + '\\n'); return start.call(this); };
+    const stop = QueueWorker.prototype.stop;
+    QueueWorker.prototype.stop = function () { process.stdout.write('QUEUE_STOP\\n'); return stop.call(this); };
+    const stopPacing = RateLimitPause.prototype.stop;
+    RateLimitPause.prototype.stop = function () { process.stdout.write('PACING_STOP\\n'); return stopPacing.call(this); };
+  `;
+  for (const [value, slots] of [[undefined, 3], ['4', 4]] as const) {
+    const server = await ServerProcess.start({ MANAGEMENT_API_TOKEN: randomToken(), QUEUE_CONCURRENCY: value }, preload);
+    try {
+      await server.waitUntilListening();
+      assert.match(server.output, new RegExp(`QUEUE_SLOTS ${slots}\\n`), `QUEUE_CONCURRENCY=${String(value)}`);
+      assert.equal(server.child.kill('SIGTERM'), true);
+      assert.deepEqual(await exitWithin(server, 10_000), { code: 0, signal: null });
+      const queueStop = server.output.indexOf('QUEUE_STOP');
+      assert.ok(queueStop >= 0 && queueStop < server.output.indexOf('PACING_STOP'), `the queue stops claiming before pacing stops; output:\n${server.output}`);
+    } finally { await server.dispose(); }
+  }
+});
+
 test('server refuses to start without MANAGEMENT_API_TOKEN', TIMEOUT, async () => {
   const server = await ServerProcess.start({});
   try {

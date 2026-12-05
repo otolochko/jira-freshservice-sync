@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import Fastify from 'fastify';
 import { apiRoutes } from '../routes/api.js';
-import { AppDatabase } from '../db/database.js';
+import { AppDatabase, QUEUE_PRIORITY } from '../db/database.js';
 import { MigrationEngine } from '../services/migration/migrationEngine.js';
 import { AlertService } from '../services/notifications/alertService.js';
 import { SyncEngine } from '../services/sync/syncEngine.js';
@@ -728,7 +728,7 @@ test('POST /links with a direction stores baselines and queues one RESYNC_LINK j
     const { jobId, link } = res.json();
     assert.equal(typeof jobId, 'string');
     const job = f.raw.prepare('SELECT * FROM queue_jobs WHERE id = ?').get(jobId);
-    assert.deepEqual([job.type, job.status, job.priority], ['RESYNC_LINK', 'PENDING', 0]);
+    assert.deepEqual([job.type, job.status, job.priority], ['RESYNC_LINK', 'PENDING', QUEUE_PRIORITY.MANUAL]);
     assert.deepEqual(JSON.parse(job.payload), { integrationId: 'rule-1', linkId: link.id, jiraKey: 'TEST-1', freshTicketId: 42, direction: 'JIRA_TO_FRESH' });
     assert.equal(f.raw.prepare('SELECT COUNT(*) AS n FROM queue_jobs').get().n, 1);
 

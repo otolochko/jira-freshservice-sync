@@ -198,6 +198,86 @@ for (const [provider, status] of [['jiraError', 503], ['freshError', 429]] as co
   });
 }
 
+test('JFSHD-124: a run of the pair in another slot cannot undo the mark or the clear by saving a copy of the link read before it', async t => {
+  const w = world(t);
+  await w.healthyPair();
+  const link = () => w.db.getSyncLinkById('rule', 'link')!;
+  // Another slot's run read the link, then this slot meets the deleted ticket and marks the pair (outside any lock: the
+  // 404 came from a read, before this run took the pair).
+  const readBeforeMark = link();
+  w.state.freshGone = true;
+  assert.equal((await w.fromFresh()).status, 'FAILED');
+  assert.ok(w.mark());
+  w.db.saveSyncLink({ ...readBeforeMark, jiraChecksum: 'saved-by-the-other-run' });
+  assert.equal(link().jiraChecksum, 'saved-by-the-other-run', 'the rest of the save is written');
+  assert.ok(w.mark(), 'the save keeps the stored mark');
+  assert.equal(await w.sweep(16), 0, 'sweeps still skip the pair');
+  assert.equal(w.fatalAlerts(), 1);
+
+  // The other way round: a copy read while the pair was marked, saved after the probe cleared the mark.
+  const readBeforeClear = link();
+  assert.ok(readBeforeClear.metadata?.missingRemote);
+  w.state.freshGone = false;
+  assert.equal((await w.fromJira()).status, 'COMPLETED');
+  assert.equal(w.mark(), null, 'the probe cleared the mark');
+  w.db.saveSyncLink({ ...readBeforeClear, jiraChecksum: 'saved-later' });
+  assert.equal(w.mark(), null, 'the save does not bring the mark back');
+  assert.ok(await w.sweep(16) > 0, 'sweeps reach the pair again');
+});
+
+test('JFSHD-124: a probe does not clear the mark when another slot met the 404 again while the probe read', async t => {
+  const w = world(t);
+  await w.markedPair('fresh');
+  w.state.freshGone = false; // the probe's reads both answer 200 ...
+  const realProbe = w.engine.linkRecordsReadable.bind(w.engine);
+  let newer: Promise<{ status: string }> | undefined;
+  w.engine.linkRecordsReadable = async (link: any) => {
+    const readable = await realProbe(link);
+    // ... but before it can clear, the ticket is gone again and a job in another slot meets the 404.
+    w.state.freshGone = true;
+    newer = w.fromFresh();
+    await newer;
+    return readable;
+  };
+  assert.equal((await w.fromJira()).status, 'COMPLETED');
+  assert.equal((await newer!).status, 'FAILED');
+  assert.ok(w.mark(), 'the older reads do not undo the newer 404');
+  assert.equal(await w.sweep(16), 0, 'sweeps still skip the pair');
+
+  w.engine.linkRecordsReadable = realProbe;
+  w.state.freshGone = false;
+  assert.equal((await w.fromJira()).status, 'COMPLETED');
+  assert.equal(w.mark(), null, 'a probe with no 404 during its reads clears the mark');
+  w.state.freshGone = true;
+  assert.equal((await w.fromFresh()).status, 'FAILED');
+  assert.ok(w.mark(), 'a 404 after the clear marks the pair again');
+});
+
+test('saveSyncLink writes the given mark only for a new link and otherwise leaves metadata as given', t => {
+  const db = new AppDatabase(':memory:');
+  t.after(() => db.close());
+  saveConnectedIntegration(db, rule());
+  const raw = (db as any).db;
+  const base = { integrationId: 'rule', jiraIssueId: '1', freshTicketId: 1, lastSyncedAt: '' };
+  const missingRemote = { since: '2026-11-27T10:00:00.000Z', error: 'HTTP 404' };
+  db.saveSyncLink({ ...base, id: 'seeded', jiraIssueKey: 'P-1', metadata: { missingRemote } } as any);
+  assert.deepEqual(db.getSyncLinkById('rule', 'seeded')!.metadata, { missingRemote }, 'a new link takes the mark it is saved with');
+  db.saveSyncLink({ ...base, id: 'seeded', jiraIssueKey: 'P-1', metadata: undefined } as any);
+  assert.deepEqual(db.getSyncLinkById('rule', 'seeded')!.metadata, { missingRemote }, 'an update without metadata keeps the mark');
+
+  db.saveSyncLink({ ...base, id: 'plain', jiraIssueKey: 'P-2', freshTicketId: 2 } as any);
+  db.saveSyncLink({ ...base, id: 'plain', jiraIssueKey: 'P-2', freshTicketId: 2, metadata: { missingRemote } } as any);
+  assert.equal(raw.prepare("SELECT metadata FROM sync_links WHERE id = 'plain'").get().metadata, '{}', 'an update cannot set the mark');
+  db.saveSyncLink({ ...base, id: 'plain', jiraIssueKey: 'P-2', freshTicketId: 2, metadata: { pendingPostCreate: true } } as any);
+  assert.equal(raw.prepare("SELECT metadata FROM sync_links WHERE id = 'plain'").get().metadata, '{"pendingPostCreate":true}', 'unmarked metadata is written as given');
+  db.saveSyncLink({ ...base, id: 'plain', jiraIssueKey: 'P-2', freshTicketId: 2 } as any);
+  assert.equal(raw.prepare("SELECT metadata FROM sync_links WHERE id = 'plain'").get().metadata, null);
+
+  raw.prepare("UPDATE sync_links SET metadata = 'not json' WHERE id = 'plain'").run();
+  db.saveSyncLink({ ...base, id: 'plain', jiraIssueKey: 'P-2', freshTicketId: 2, metadata: { pendingPostCreate: true } } as any);
+  assert.deepEqual(db.getSyncLinkById('rule', 'plain')!.metadata, { pendingPostCreate: true }, 'corrupt stored metadata does not block a save');
+});
+
 test('the probe uses the pair\'s own rule, not the rule of the completed job', async t => {
   const w = world(t);
   await w.markedPair('fresh');

@@ -173,7 +173,8 @@ erDiagram
         INTEGER retry_budget "Effective retry limit persisted for crash recovery"
         TEXT last_error "Error details from last failed execution"
         TEXT dedup_key "Polling integration/direction/entity identity"
-        INTEGER priority "0 normal, 1 background (sweep)"
+        INTEGER priority "Claim tier: 10 manual, 20 discovery, 30 resync, 40 sweep"
+        TEXT integration_id "Rule from the payload, for fair claims"
         DATETIME scheduled_at "Timestamp when job is eligible for processing"
         DATETIME created_at "Creation timestamp"
         DATETIME updated_at "Status change timestamp"
@@ -459,10 +460,19 @@ Persistent, retryable job queue for automatic `POLL_SYNC` jobs, manual sync, and
 | `retry_budget` | `INTEGER` | `NULL` | `NULL` | Effective retry limit persisted for crash recovery; null uses `max_attempts`. Manual retry clears it. |
 | `last_error` | `TEXT` | `NULL` | `NULL` | Description of the most recent error. |
 | `dedup_key` | `TEXT` | `NULL` | `NULL` | Polling entity identity for coalescing waiting jobs; indexed with status. |
-| `priority` | `INTEGER` | `NOT NULL` | `0` | Claim priority: `0` normal, `1` background (linked-record sweep). `claimNextJob()` orders by `priority ASC, scheduled_at ASC`; a discovered change raises a waiting background job to `0`. |
+| `priority` | `INTEGER` | `NOT NULL` | `0` | Claim tier (`QUEUE_PRIORITY` in `src/db/database.ts`; lower is claimed first): `10` `MANUAL` (`MANUAL_SYNC`, a manual link's initial `RESYNC_LINK`, the requeue of a creation-intent resolve or reject), `20` `DISCOVERY` (polling discovery and handler follow-ups; the default of `enqueuePollingEntities` and of `pushQueueJob` for types other than `MANUAL_SYNC`), `30` `RESYNC` (`enqueueResyncLinks`, the bulk resync), `40` `SWEEP` (the linked-record sweep). An enqueue of a record that already has a `PENDING` job sets `priority = MIN(priority, tier)`: a discovered change raises a waiting sweep job to `20`, and nothing lowers a tier. Every writer sets the tier explicitly; the column default `0` only exists for rows of older builds, which every start remaps (see below). |
+| `integration_id` | `TEXT` | `NULL` (added via `ensureColumn`) | `NULL` | The payload's `integrationId`, set by every insert, so the fair claim can group jobs by rule with an index. `NULL` (a payload without one) is a group of its own. |
 | `scheduled_at` | `DATETIME` | `NULL` | `CURRENT_TIMESTAMP` | Scheduled execution time (used for exponential backoff delays capped at 300 s, and for rate-limit parking and schedule postponement). |
 | `created_at` | `DATETIME` | `NULL` | `CURRENT_TIMESTAMP` | Job creation timestamp. |
 | `updated_at` | `DATETIME` | `NULL` | `CURRENT_TIMESTAMP` | Last status transition timestamp. |
+
+**Claiming.** `claimNextJob()` without arguments (direct callers and tests) takes the most urgent tier first, then the oldest job (`scheduled_at`, then insertion order). The queue worker, which runs up to `QUEUE_CONCURRENCY` jobs at once, calls `claimNextJob(fairness)` with its running jobs and its claim history (`ClaimFairness`): it skips `PENDING` jobs whose `dedup_key` belongs to a running job (that record's follow-up waits instead of contending for its lock), skips the background tiers (`RESYNC`, `SWEEP`) while `maxBackground` (N−1 with two or more slots) of them run, and within the most urgent tier with an eligible due job lets each `integration_id` offer its oldest one; the winner is the integration with the fewest running jobs, then the one claimed least recently (never claimed first), then the oldest job. With nothing running and no history this is oldest-first. The candidate is read with `MIN()` skip scans over `idx_queue_claim` and `idx_queue_fair` and one ordered probe per integration, so a claim stays in the low milliseconds with tens of thousands of `PENDING` rows. Tiers are strict: a large bulk resync holds back every rule's sweep jobs until it drains.
+
+**Every start** (inside the schema transaction, idempotent because the old and new values are disjoint) remaps rows that an older build wrote with `priority` `0` (normal) or `1` (background): `MANUAL_SYNC` → `10`, `RESYNC_LINK` at `0` (a manual link's initial sync) → `10`, `RESYNC_LINK` at `1` → `30`, any other row at `1` (a sweep `POLL_SYNC`) → `40`, everything else → `20`. It also backfills `integration_id` from the payload for rows that are not `COMPLETED` and still have none (a corrupt payload gives `NULL`). `SCHEMA_VERSION` stays `2`. An older build orders by `priority ASC` as well, so after a downgrade it would claim the rows this build wrote (10–40) after its own `0`/`1` rows; to restore its order, run this before starting the older build:
+
+```sql
+UPDATE queue_jobs SET priority = CASE WHEN priority <= 20 THEN 0 ELSE 1 END WHERE priority >= 10;
+```
 
 ---
 
@@ -596,7 +606,8 @@ The following database indexes are explicitly defined in [`AppDatabase.initSchem
 | `idx_logs_jira_key` | `sync_logs` | `(jira_key)` | Audit log search by exact Jira key; the implicit rowid makes `jira_key = ? AND rowid < ? ORDER BY rowid DESC` an index-order walk. Single column on purpose. |
 | `idx_logs_fresh_id` | `sync_logs` | `(fresh_id)` | The same for an exact Freshworks ticket ID. |
 | `idx_queue_dedup` | `queue_jobs` | `(dedup_key, status)` | Coalesces pending polling identities. |
-| `idx_queue_claim` | `queue_jobs` | `(status, priority, scheduled_at)` | Serves the `claimNextJob()` ordering (`priority ASC, scheduled_at ASC`). |
+| `idx_queue_claim` | `queue_jobs` | `(status, priority, scheduled_at)` | Serves the plain `claimNextJob()` ordering (`priority ASC, scheduled_at ASC, rowid ASC`) and the skip scan over the tiers of the fair claim. |
+| `idx_queue_fair` | `queue_jobs` | `(status, priority, integration_id, scheduled_at)` | Serves the fair claim of the queue worker: the skip scan over each tier's integrations and the probe for each integration's oldest due job. |
 | `idx_queue_status_updated` | `queue_jobs` | `(status, updated_at)` | Serves the retention purge of COMPLETED/FAILED jobs. |
 | `idx_queue_status_sched` | `queue_jobs` | `(status, scheduled_at)` | Crucial composite index used by [`claimNextJob()`](../src/db/database.ts) to retrieve pending jobs eligible for execution (`status = 'PENDING' AND scheduled_at <= ?`). |
 | `idx_migrations_created` | `migration_tasks` | `(created_at DESC)` | Optimizes listing and status monitoring for bulk migration tasks. |
@@ -1047,6 +1058,7 @@ ensureColumn('integrations', 'jira_connection_id', 'TEXT');
 ensureColumn('integrations', 'fresh_connection_id', 'TEXT');
 ensureColumn('queue_jobs', 'dedup_key', 'TEXT');
 ensureColumn('queue_jobs', 'priority', 'INTEGER NOT NULL DEFAULT 0');
+ensureColumn('queue_jobs', 'integration_id', 'TEXT');
 ensureColumn('creation_intents', 'rejected', 'INTEGER NOT NULL DEFAULT 0');
 ensureColumn('sync_logs', 'run_id', 'TEXT');
 ensureColumn('sync_logs', 'attempt', 'INTEGER NOT NULL DEFAULT 1');
@@ -1086,7 +1098,7 @@ Data reading methods (such as [`mapIntegrationRow()`](../src/db/database.ts)) pr
 
 ### 4. Startup Data Normalization & Recovery
 
-After schema initialization, the constructor normalizes legacy conflict values (`JIRA_MASTER` → `JIRA_WINS`, `FRESH_MASTER` → `FRESH_WINS`), returns all interrupted `PROCESSING` queue jobs to `PENDING`, and marks interrupted `RUNNING` migrations `FAILED` with a restart explanation. Migration progress is retained, but pagination is not automatically resumed.
+After schema initialization, the constructor normalizes legacy conflict values (`JIRA_MASTER` → `JIRA_WINS`, `FRESH_MASTER` → `FRESH_WINS`), returns all interrupted `PROCESSING` queue jobs to `PENDING`, and marks interrupted `RUNNING` migrations `FAILED` with a restart explanation. The schema step before it maps queue priorities written by older builds to the current tiers and backfills `queue_jobs.integration_id` (see [`queue_jobs`](#38-queue_jobs)). Migration progress is retained, but pagination is not automatically resumed.
 
 `creation_intents` records a unique marker and source identity before each remote create. A stored `remote_result` allows a restart to reuse the returned target; a missing result means the POST may have succeeded. Definitive HTTP 400, 401, 403, 404, 405, 413, 422 and 429 responses (and local pre-flight errors with such a `status`) mark the intent `rejected` and permit a later retry; timeouts, connection errors and server errors remain uncertain. Recovery accepts a uniquely matched marker, but an empty, incomplete, failed, or ambiguous lookup never authorizes another create. Operators can inspect uncertain intents through the management API and either resolve one with its target or reject it ([`POST /api/integrations/:id/creation-intents/reject`](api-reference.md#post-apiintegrationsidcreation-intentsreject)): `rejectCreationIntent()` sets `rejected = 1` in one transaction only while the intent still has the expected marker and `created_at` (sent as `createdAt`), no `remote_result` and `rejected = 0` and no job of its source record is `PROCESSING`, deletes the `FAILED` jobs of that source record in the integration (`PENDING` ones stay), queues the source when the rule syncs that direction and writes a `RECONCILE` log entry. A retry reopens a rejected intent (`rejected = 0`) with the same marker and resets its `created_at` to `CURRENT_TIMESTAMP`, so the Inbox in-flight window and the Freshworks marker scan start from the new attempt. Markers are added to the target description only until the link is saved: the link records `pendingMarkerCleanup`, and the sync removes the marker from the target (a Freshworks description PUT or a Jira ADF PUT that keeps all formatting) at the end of the create and, if that failed, on the next run of either handler. Description normalization ignores markers, so this write does not change checksums, snapshots, conflict decisions or what is synced back, and outbound descriptions never carry a marker. Links created before this behavior keep their marker (no backfill).
 
@@ -1104,7 +1116,7 @@ During the first upgrade, identifiable unlinked `POLL_SYNC` jobs that were proce
 
 Persisting a verified result clears rejection state. Recovered pairs retain `metadata.pendingCreationRecovery` until source reconciliation, preventing the opposite polling direction from copying the older create payload back to its source. The reconciling run of the creating direction does not apply that side's trigger filters or `filterJiraJql`, so a record that left the filter scope meanwhile cannot keep the flag forever (except for a pair in review, which needs an explicit resume). Freshworks→Jira recovery uses the saved pre-create snapshot and adds the resolved Jira key for key mappings. A legacy pair without a reliable snapshot records `metadata.creationRecoveryNeedsReview` on its durable link. Automatic field writes pause in both directions until an operator selects the source through the [manual sync endpoint](api-reference.md#post-apisyncmanual).
 
-These recovery updates assume **one server process per database file**. The application also holds in-memory pair locks, which are not shared across processes. SIGINT/SIGTERM closes Fastify, drains the active queue job and in-flight migration operations, and then closes SQLite. Use the online backup procedure in [Deployment](deployment.md#zero-downtime-database-backups) for a consistent snapshot while the service runs.
+These recovery updates assume **one server process per database file**. The application also holds in-memory pair locks, which are not shared across processes. SIGINT/SIGTERM closes Fastify, stops every queue slot from claiming, drains all running queue jobs (up to `QUEUE_CONCURRENCY`) and in-flight migration operations, and then closes SQLite. Use the online backup procedure in [Deployment](deployment.md#zero-downtime-database-backups) for a consistent snapshot while the service runs.
 
 
 ### Durable linked-item delivery (`side_effect_intents`)

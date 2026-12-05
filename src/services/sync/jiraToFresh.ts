@@ -1,10 +1,10 @@
 import crypto from 'node:crypto';
-import type { AppDatabase } from '../../db/database.js';
+import { connectionSiteKey, type AppDatabase } from '../../db/database.js';
 import type { FreshClient } from '../freshservice/freshClient.js';
 import { adfToHtml, normalizeDescription, stripCreationMarkersHtml } from '../jira/adfHelper.js';
 import type { FieldMapping, FreshTicket, IntegrationRule, JiraSyncEvent, SyncLink } from '../../types/index.js';
 import { ScheduleDeferredError } from './scheduleHelper.js';
-import { assertWithinSchedule, cleanupCreationMarker, reportDiagnostic, skipSameSiteRecord, writeLinkArtifacts } from './handlerSteps.js';
+import { acquireRecordLocks, assertWithinSchedule, cleanupCreationMarker, RecordBusyError, reportDiagnostic, skipSameSiteRecord, writeLinkArtifacts } from './handlerSteps.js';
 import { buildJiraToFreshCreateInput, preflightFreshCreatePayload, resolveJiraToFreshValues } from './ruleMapping.js';
 import { createWithRecovery, findFreshCreationMarker, needsCreationRecoveryReview, guardPendingCreationTarget, CREATION_RECOVERY_REVIEW_MESSAGE } from './creationRecovery.js';
 import { classifyFreshField } from './fieldMapping.js';
@@ -70,6 +70,13 @@ export async function handleJiraEvent(ctx: SyncHandlerContext, event: JiraSyncEv
 
   let issue = event.issue;
   if (!issue || !issue.key) return false;
+  // The issue is read before its lock is taken: a run of the pair that holds the lock now is waited for without a read, and
+  // one that releases it during the read makes this run start over (acquireRecordLocks), because the read may predate its
+  // writes (Project Pitfalls §35).
+  const readMark = ctx.lockMark();
+  const eventLink = ctx.db.getSyncLinkByJiraKey(jiraConnectionId, issue.key);
+  const eventLockKey = eventLink ? `link:${eventLink.id}` : `jira:${jiraConnectionId}:${issue.key}`;
+  if (ctx.lockBusySince(eventLockKey, readMark)) throw new RecordBusyError(eventLockKey);
   let fetchedIssue = false;
   if (event.triggerSource === 'MANUAL' || !issue.fields ||
       issue.fields.summary === undefined || issue.fields.status === undefined ||
@@ -84,7 +91,7 @@ export async function handleJiraEvent(ctx: SyncHandlerContext, event: JiraSyncEv
   if (issue.fields?.issuetype?.subtask === true && issue.fields?.parent?.key) {
     const parentLink = ctx.db.getSyncLinkByJiraKey(jiraConnectionId, issue.fields.parent.key);
     const subtaskLock = parentLink ? `link:${parentLink.id}` : `jira:${jiraConnectionId}:${issue.fields.parent.key}`;
-    if (!ctx.acquireLock(subtaskLock)) throw new Error(`Sync already in progress for ${subtaskLock}`);
+    acquireRecordLocks(ctx, [subtaskLock], readMark);
     try {
       return await handleJiraSubtask(ctx.db, issue, jiraClient, freshClient, jiraConnectionId, event.integrationId, event.triggerSource);
     } finally {
@@ -98,7 +105,13 @@ export async function handleJiraEvent(ctx: SyncHandlerContext, event: JiraSyncEv
     existingLink = findExistingLinkByJiraId(ctx.db, jiraConnectionId, String(issue.id));
   }
   const lockKey = existingLink ? `link:${existingLink.id}` : `jira:${jiraConnectionId}:${jiraKey}`;
-  if (!ctx.acquireLock(lockKey)) throw new Error(`Sync already in progress for ${lockKey}`);
+  // An unlinked issue is also locked by its id on its site: moved to another project while its creation is in flight, it
+  // is polled under a new key that another rule on this connection, or on another connection to the same site (§18), could
+  // create a second ticket for. A configuration without a site address (the connections API never stores one) keeps the
+  // lock to its connection.
+  const idSite = jiraConfig?.baseUrl ? connectionSiteKey('jira', jiraConfig) : jiraConnectionId;
+  const idLockKey = !existingLink && issue.id ? `jiraid:${idSite}:${issue.id}` : undefined;
+  acquireRecordLocks(ctx, idLockKey ? [lockKey, idLockKey] : [lockKey], readMark);
 
   let acquiredLinkLockKey: string | undefined;
   let failedIntegrationId: string | undefined = event.integrationId;
@@ -714,6 +727,7 @@ export async function handleJiraEvent(ctx: SyncHandlerContext, event: JiraSyncEv
     throw err;
   } finally {
     if (acquiredLinkLockKey) ctx.releaseLock(acquiredLinkLockKey);
+    if (idLockKey) ctx.releaseLock(idLockKey);
     ctx.releaseLock(lockKey);
   }
 }

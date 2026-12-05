@@ -96,7 +96,7 @@ Jira sites and Freshworks accounts are separate named [connections](configuratio
 
 Automatic discovery is performed by [`PollingService`](../src/services/polling/pollingService.ts). It queries changed records and commits `POLL_SYNC` jobs before advancing each integration/direction checkpoint. The queue worker fetches current full source data and calls `handleJiraEvent()` or `handleFreshEvent()` with `triggerSource: POLLING` and the explicit integration ID.
 
-The handler resolves the link/rule, checks enablement, direction, UTC schedule and scoped trigger filters, compares snapshots/checksums and conflict timestamps, writes eligible fields, then synchronizes enabled comments, attachments and subtasks. Linked records use a shared pair lock; contention requests retry. Freshworks routing fields qualify new records, while existing pairs keep their bound integration.
+The handler resolves the link/rule, checks enablement, direction, UTC schedule and scoped trigger filters, compares snapshots/checksums and conflict timestamps, writes eligible fields, then synchronizes enabled comments, attachments and subtasks. Linked records use a shared pair lock; a job that meets another run of the same record waits for it in the queue without using an attempt. Freshworks routing fields qualify new records, while existing pairs keep their bound integration.
 
 Jira subtask discovery includes `subTaskIssueTypes()` when subtask synchronization is enabled. The handler resolves the parent pair before creating/updating the corresponding Freshservice task. An issue is routed as a subtask only when `fields.issuetype.subtask === true` and it has a `fields.parent.key`.
 
@@ -113,7 +113,7 @@ The engine implements a **4-layer defense in depth**:
 ```mermaid
 flowchart TD
     E[Polled Source Record] --> L2{Pair Lock?}
-    L2 -- Key is currently locked --> S2[RETRY: Concurrent update in-flight]
+    L2 -- Key locked, or released during the read --> S2[WAIT: job postponed without an attempt, re-read later]
     L2 -- Lock acquired --> L3{Layer 3: SHA-256 Checksum?}
     L3 -- Checksum matches stored hash --> S3[BYPASS: No field changes; sync side-effects only]
     L3 -- Checksum differs --> S4[PROCEED: Core field synchronization]
@@ -175,6 +175,9 @@ Polling has no inbound event author. Source ticket fields are evaluated using st
 - **Implementation**:
   ```typescript
   private activeLocks: Set<string> = new Set();
+  /** When each lock key was last released (pruned after 10 minutes). */
+  private releasedLocks = new Map<string, { mark: number; at: number }>();
+  private lockSequence = 0;
 
   private acquireLock(key: string): boolean {
     if (this.activeLocks.has(key)) return false;
@@ -184,18 +187,26 @@ Polling has no inbound event author. Source ticket fields are evaluated using st
 
   private releaseLock(key: string): void {
     this.activeLocks.delete(key);
+    this.releasedLocks.set(key, { mark: ++this.lockSequence, at: Date.now() });
+  }
+
+  /** True while `key` is held, or when it was released after `mark`. */
+  private lockBusySince(key: string, mark: number): boolean {
+    return this.activeLocks.has(key) || (this.releasedLocks.get(key)?.mark ?? 0) > mark;
   }
   ```
-- Linked records use the same `link:${link.id}` lock in both directions. Unlinked records use `jira:${jiraConnectionId}:${jiraKey}` or `fresh:${freshConnectionId}:${ticketId}`, so the same key on two connections never contends. A Jira subtask uses its parent link/entity lock.
-- Lock contention throws an error; queue processing retries it. Locks are in-process, so each database must have a single server process.
+- Linked records use the same `link:${link.id}` lock in both directions. Unlinked records use `jira:${jiraConnectionId}:${jiraKey}` or `fresh:${freshConnectionId}:${ticketId}`, so the same key on two connections never contends. A Jira subtask uses its parent link/entity lock. An unlinked Jira issue is also locked by its issue id on its Jira site, `jiraid:${connectionSiteKey('jira', jiraConfig)}:${issue.id}` (all or none with the key lock), so an issue moved to another project while its creation is in flight cannot be created a second time under its new key by another rule on the same connection or on another connection to the same site (Project Pitfalls §18).
+- The queue runs up to `QUEUE_CONCURRENCY` jobs at once, so two runs of one pair can overlap (a Jira and a Freshworks job of the same link, or a job and a resync). Each handler takes a lock mark (`ctx.lockMark()`) and checks the key it expects (`link:ID` when the event's record is linked, otherwise the connection-scoped key) **before** it reads the source record; a key that is held throws `RecordBusyError` without any provider call. After the read, `acquireRecordLocks(ctx, keys, readMark)` (`handlerSteps.ts`) takes every key, all or none, and throws `RecordBusyError` when one is held or was released after the mark: the other run may have written the pair after this run's read, so the read is stale. `SyncEngine.resyncLink()` checks `link:ID` the same way around its two reads. These throws happen before the handlers' `try` blocks, so only reads happened: no `FAILED` log entry and no alert. The queue worker postpones the job without consuming an attempt (5 s, doubling per consecutive wait up to 60 s, plus jitter; `last_error` `Waiting for another sync of the same record`) and the next run reads the record again; after 30 minutes of waiting the job takes the normal retry path, so a lock nobody releases ends `FAILED` with an alert. The worker also does not claim a waiting job whose dedup key belongs to a running job, so a record's follow-up job waits for the run instead of contending for its lock. See [Project Pitfalls §35](project-pitfalls.md).
+- The lock sites inside the handlers' `try` blocks (a moved issue's new-key lock, the lock of a link created during the run) still throw a plain `Sync already in progress for …` error, which the queue retries like any other error, using an attempt. Historical migration retries an item on the same message prefix (`RecordBusyError` keeps it) twice, 5 s apart. Locks are in-process, so each database must have a single server process.
 - A manual link ([§17](#17-manual-link-unlink--ignored-records)) takes `jira:<jiraConnectionId>:<KEY>`, `fresh:<freshConnectionId>:<ID>` and `link:<newLinkId>` together through `SyncEngine.withRecordLocks()`, all or none, and holds them only around its database transaction, the linking artifacts and the enqueue; every remote read happens before. Contention there is answered with `409` instead of a queue retry. An unlink takes the pair's `link:<linkId>` lock.
 - All lock blocks use `try ... finally` guarantees:
   ```typescript
   const lockKey = existingLink ? `link:${existingLink.id}` : `jira:${jiraConnectionId}:${jiraKey}`;
-  if (!ctx.acquireLock(lockKey)) throw new Error(`Sync already in progress for ${lockKey}`);
+  acquireRecordLocks(ctx, idLockKey ? [lockKey, idLockKey] : [lockKey], readMark); // throws RecordBusyError
   try {
     // Perform synchronization logic
   } finally {
+    if (idLockKey) ctx.releaseLock(idLockKey);
     ctx.releaseLock(lockKey);
   }
   ```
@@ -728,7 +739,7 @@ flowchart TD
 2. **`JIRA_WINS`** suppresses Freshworks-to-Jira field updates for linked records. Comments and attachments still synchronize within the configured direction.
 3. **`FRESH_WINS`** suppresses Jira-to-Freshworks field updates for linked records. Comments and attachments still synchronize within the configured direction.
 
-Manual synchronization bypasses the master/freshness policy and fetches the current source record. Disabled rules and direction restrictions still apply. Linked records use a shared in-process pair lock; lock contention is retried by the queue. Run one server process per database.
+Manual synchronization bypasses the master/freshness policy and fetches the current source record. Disabled rules and direction restrictions still apply. Linked records use a shared in-process pair lock; a job that meets another run of the pair is postponed by the queue without using an attempt and re-read when it runs again. Run one server process per database.
 
 ---
 
@@ -779,6 +790,7 @@ Implemented in [`errorClassifier.ts`](../src/services/queue/errorClassifier.ts):
   - Network disconnection (`ECONNRESET`, `ETIMEDOUT`, `socket hang up`).
   - Retries with exponential backoff plus randomized jitter, capped at 300 seconds; the classifier's per-category delay is only a minimum.
   - Gateway/outage, network and authentication errors get twelve attempts ([`queueWorker.ts`](../src/services/queue/queueWorker.ts)); every other transient error stops at the job's own `maxAttempts` (five for polling, three for manual sync).
+- **Record busy (`RecordBusyError`)**: not a provider error. Another run holds the record's lock, or released it while this run read the record ([Layer 3](#layer-3-in-memory-mutex-locks-per-entity-key)). The worker restores the attempt and postpones the job 5 s, doubling per consecutive wait up to 60 s (plus up to 1 s jitter), without an alert or log entry; a job that has waited longer than twice the job watchdog (30 minutes) takes the normal retry path and ends `FAILED` with an alert.
 - **HTML Error Page Sanitization**:
   - Automatically extracts `<title>` or `<h1>` from HTML responses during upstream outages, preventing database log bloat.
 
@@ -789,7 +801,7 @@ Implemented in [`errorClassifier.ts`](../src/services/queue/errorClassifier.ts):
 
 When automatic processing falls outside the window, the handler throws `ScheduleDeferredError`. The queue sets the job back to `PENDING` at `nextAvailable` and restores the consumed attempt. Schedule deferral does not exhaust retries.
 
-`enqueueResync()` is exposed as `POST /api/integrations/:id/resync` and returns immediately: it queues one background-priority `RESYNC_LINK` job per existing link (links already waiting are not queued twice). The queue worker runs each job through `resyncLink()`, which follows a one-way rule's permitted direction, and otherwise chooses Jira for `JIRA_WINS`, Freshworks for `FRESH_WINS`, or the record with the later valid timestamp for `LAST_WINS`. Equal valid timestamps select Jira for explicit resync; invalid timestamps are skipped. Selected handlers use `MANUAL`, so the schedule/master freshness restrictions are bypassed, while rule enablement, direction, and filters remain effective.
+`enqueueResync()` is exposed as `POST /api/integrations/:id/resync` and returns immediately: it queues one `RESYNC_LINK` job per existing link in the `RESYNC` queue tier, after manual and discovery work and before linked-record sweeps (links already waiting are not queued twice). The queue worker runs each job through `resyncLink()`, which follows a one-way rule's permitted direction, and otherwise chooses Jira for `JIRA_WINS`, Freshworks for `FRESH_WINS`, or the record with the later valid timestamp for `LAST_WINS`. Equal valid timestamps select Jira for explicit resync; invalid timestamps are skipped. Selected handlers use `MANUAL`, so the schedule/master freshness restrictions are bypassed, while rule enablement, direction, and filters remain effective.
 
 The endpoint result is `{ total, queued, alreadyQueued }`, and a summary audit event (`RESYNC_CHECKS` / `RECONCILE`) records the queued count. Per-link outcomes appear in the per-job audit log runs. Provider errors are not caught in `resyncLink()`; the worker classifies them, so retries, backoff, the per-site 429 pause and the missing-remote marking apply. A link retired after queuing is a no-op. A `RESYNC_LINK` job whose payload carries `direction` (the initial sync of a manual link, [§17](#17-manual-link-unlink--ignored-records)) runs that direction instead of the policy's choice, and does nothing when the rule direction does not allow it.
 
@@ -850,7 +862,7 @@ Operators can pair an existing Jira issue with an existing Freshworks ticket, an
 - **Baselines from the stored state.** `buildJiraBaseline()` / `buildFreshBaseline()` ([`linkSnapshots.ts`](../src/services/sync/linkSnapshots.ts)), the same builders both handlers use, turn the records as read into snapshots and checksums; the link also gets the mapping signatures of both directions and no pending flags. With `initialDirection: NONE` the next polls of both directions and the linked-record sweep therefore end at the unchanged-checksum early return and write nothing, whatever the conflict policy.
 - **Seen, not copied.** Existing comments, conversations and attachments are recorded as one-sided ledger rows in the same transaction ([§9](#9-comment--note-sync), [§10](#10-attachment-sync--public-only-filtering)). With sub-task sync, children that already mirror each other (a pair linked before and unlinked) are paired again as `synced_tasks` rows with both current states as baselines: a Freshworks task with a `TASK_JIRA_TO_FRESH` marker or the `[KEY] ` title prefix of one of the issue's sub-tasks, or a Jira sub-task whose description carries a `TASK_FRESH_TO_JIRA` marker of one of the ticket's tasks. When sub-task sync would mirror other existing Jira sub-tasks or Freshworks tasks, the request is refused with `409` and their counts until it is repeated with `allowSubtaskMirroring: true`. A Jira sub-task cannot itself be linked.
 - **Artifacts.** With `pairingArtifacts` (default on) `writeLinkArtifacts()` writes the ID fields (overwriting a stale value), the remote link, the Jira link field and the pairing comment and note, as the rule configures them ([Layer 4](#layer-4-pairing-comment-signatures)). A field that already holds the value is not written. When a field mapping reads a written field, that side's baseline is advanced (`recordJiraWrite` / `recordFreshWrite`) so the write is not echoed; writes to unmapped fields leave the checksums alone. Failures are returned as warnings and keep the link.
-- **Initial direction.** `JIRA_TO_FRESH` or `FRESH_TO_JIRA` first stores the same clean baselines (a lost job leaves a valid `NONE` link), then queues one normal-priority `RESYNC_LINK` job with `direction` in its payload. `resyncLink(…, direction)` runs that handler with `MANUAL` and `forceFieldSync` instead of choosing by policy, and does nothing when the rule does not sync that way.
+- **Initial direction.** `JIRA_TO_FRESH` or `FRESH_TO_JIRA` first stores the same clean baselines (a lost job leaves a valid `NONE` link), then queues one `RESYNC_LINK` job in the `MANUAL` queue tier with `direction` in its payload. `resyncLink(…, direction)` runs that handler with `MANUAL` and `forceFieldSync` instead of choosing by policy, and does nothing when the rule does not sync that way.
 - **Audit.** A `LINK` entry (`triggerSource: MANUAL`) records the options, the seeded counts and the auth kind as `actor`.
 
 ### Unlink

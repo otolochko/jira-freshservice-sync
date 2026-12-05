@@ -153,8 +153,9 @@ test('worker drains backlog without the idle polling delay between jobs', async 
     for (const id of ['first', 'second']) db.pushQueueJob({ id, type: 'POLL_SYNC', payload: { direction: 'JIRA_TO_FRESH', jiraKey: 'TEST-1' }, maxAttempts: 3 });
     worker.start();
     // Trigger the initial poll now; the idle interval remains deliberately long.
-    clearTimeout((worker as any).timer);
-    (worker as any).scheduleNextTick(0);
+    const slot = (worker as any).slots[0];
+    clearTimeout(slot.timer);
+    (worker as any).arm(slot, 0);
     await Promise.race([processed.promise, new Promise((_, reject) => { timeout = setTimeout(() => reject(new Error('backlog waited for idle interval')), 500); })]);
     assert.equal(calls, 2);
   } finally { clearTimeout(timeout); await worker.stop(); db.close(); }

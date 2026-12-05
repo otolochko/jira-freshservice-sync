@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import Database from 'better-sqlite3';
-import { AppDatabase } from '../db/database.js';
+import { AppDatabase, QUEUE_PRIORITY } from '../db/database.js';
 import { PollingService } from '../services/polling/pollingService.js';
 import type { IntegrationRule } from '../types/index.js';
 
@@ -22,7 +22,7 @@ function stagger(db: AppDatabase): void {
 test('a due background job is claimed after a normal job enqueued later', () => {
   const db = new AppDatabase(':memory:');
   try {
-    db.enqueuePollingEntities('r', 'JIRA_TO_FRESH', ['BG-1'], { background: true });
+    db.enqueuePollingEntities('r', 'JIRA_TO_FRESH', ['BG-1'], { priority: QUEUE_PRIORITY.SWEEP });
     db.enqueuePollingEntities('r', 'JIRA_TO_FRESH', ['N-1']);
     stagger(db);
     assert.equal(db.claimNextJob()!.payload.jiraKey, 'N-1');
@@ -33,7 +33,7 @@ test('a due background job is claimed after a normal job enqueued later', () => 
 test('background jobs are claimed in scheduled order when no normal job is due', () => {
   const db = new AppDatabase(':memory:');
   try {
-    db.enqueuePollingEntities('r', 'JIRA_TO_FRESH', ['BG-1', 'BG-2'], { background: true });
+    db.enqueuePollingEntities('r', 'JIRA_TO_FRESH', ['BG-1', 'BG-2'], { priority: QUEUE_PRIORITY.SWEEP });
     stagger(db);
     assert.equal(db.claimNextJob()!.payload.jiraKey, 'BG-1');
     assert.equal(db.claimNextJob()!.payload.jiraKey, 'BG-2');
@@ -44,12 +44,12 @@ test('background jobs are claimed in scheduled order when no normal job is due',
 test('a normal enqueue raises a waiting background job without adding a second one', () => {
   const db = new AppDatabase(':memory:');
   try {
-    db.enqueuePollingEntities('r', 'JIRA_TO_FRESH', ['X-1'], { background: true });
-    assert.equal(rowFor(db, 'X-1')[0].priority, 1);
+    db.enqueuePollingEntities('r', 'JIRA_TO_FRESH', ['X-1'], { priority: QUEUE_PRIORITY.SWEEP });
+    assert.equal(rowFor(db, 'X-1')[0].priority, QUEUE_PRIORITY.SWEEP);
     db.enqueuePollingEntities('r', 'JIRA_TO_FRESH', ['X-1']);
     const pending = rowFor(db, 'X-1');
     assert.equal(pending.length, 1);
-    assert.equal(pending[0].priority, 0);
+    assert.equal(pending[0].priority, QUEUE_PRIORITY.DISCOVERY);
   } finally { db.close(); }
 });
 
@@ -57,10 +57,10 @@ test('a background enqueue never lowers a waiting normal job', () => {
   const db = new AppDatabase(':memory:');
   try {
     db.enqueuePollingEntities('r', 'JIRA_TO_FRESH', ['X-1']);
-    db.enqueuePollingEntities('r', 'JIRA_TO_FRESH', ['X-1'], { background: true });
+    db.enqueuePollingEntities('r', 'JIRA_TO_FRESH', ['X-1'], { priority: QUEUE_PRIORITY.SWEEP });
     const pending = rowFor(db, 'X-1');
     assert.equal(pending.length, 1);
-    assert.equal(pending[0].priority, 0);
+    assert.equal(pending[0].priority, QUEUE_PRIORITY.DISCOVERY);
   } finally { db.close(); }
 });
 
@@ -83,8 +83,8 @@ test('polling queues discovered records as normal and sweep-only links as backgr
     await new PollingService(db, { getClients: () => clients } as any).runOnce();
     const byKey = new Map(rows(db).map(row => [JSON.parse(row.payload).jiraKey, row]));
     assert.equal(byKey.size, 2);
-    assert.equal(byKey.get('P-1').priority, 0);
-    assert.equal(byKey.get('P-2').priority, 1);
+    assert.equal(byKey.get('P-1').priority, QUEUE_PRIORITY.DISCOVERY);
+    assert.equal(byKey.get('P-2').priority, QUEUE_PRIORITY.SWEEP);
   } finally { db.close(); }
 });
 
@@ -94,7 +94,7 @@ test('a database created before the priority column gains it on open', () => {
   try {
     new AppDatabase(file).close();
     const raw = new Database(file);
-    raw.exec('DROP INDEX idx_queue_claim; ALTER TABLE queue_jobs DROP COLUMN priority');
+    raw.exec('DROP INDEX idx_queue_claim; DROP INDEX idx_queue_fair; ALTER TABLE queue_jobs DROP COLUMN priority');
     raw.close();
     const upgraded = new AppDatabase(file);
     try {
@@ -102,7 +102,7 @@ test('a database created before the priority column gains it on open', () => {
       const cols = (h.prepare('PRAGMA table_info(queue_jobs)').all() as Array<{ name: string }>).map(c => c.name);
       assert.ok(cols.includes('priority'));
       upgraded.enqueuePollingEntities('r', 'JIRA_TO_FRESH', ['X-1']);
-      assert.equal(rows(upgraded)[0].priority, 0);
+      assert.equal(rows(upgraded)[0].priority, QUEUE_PRIORITY.DISCOVERY);
     } finally { upgraded.close(); }
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });

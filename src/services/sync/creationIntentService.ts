@@ -1,4 +1,4 @@
-import { AppDatabase, ConnectionUnreadableError } from '../../db/database.js';
+import { AppDatabase, ConnectionUnreadableError, QUEUE_PRIORITY } from '../../db/database.js';
 import { adfToText } from '../jira/adfHelper.js';
 import type { JiraClient } from '../jira/jiraClient.js';
 import type { FreshTicket, IntegrationRule, JiraIssue } from '../../types/index.js';
@@ -101,7 +101,7 @@ export class CreationIntentService {
     if (intent.remoteResult === undefined) this.db.setCreationIntentResult(resolution.direction, resolution.sourceId, remote, sourceConnectionId);
     const queued = rule.enabled && (rule.direction === 'BIDIRECTIONAL' || rule.direction === resolution.direction);
     if (queued) this.db.enqueuePollingEntities(integrationId, resolution.direction,
-      [resolution.direction === 'JIRA_TO_FRESH' ? resolution.sourceId : Number(resolution.sourceId)]);
+      [resolution.direction === 'JIRA_TO_FRESH' ? resolution.sourceId : Number(resolution.sourceId)], { priority: QUEUE_PRIORITY.MANUAL });
     return { queued };
   }
 

@@ -539,8 +539,8 @@ test('image next to text: a pair job that failed during the polling cycle fails 
 });
 
 test('image next to text: a pair job that finished before the polling step started still counts, the creation job does not', async () => {
-  // The worker runs one job at a time, so a poll queued during the creation runs right after it, before the runner
-  // sees the creation complete; a poll retried after a lock collision can finish while the runner checks the transfer.
+  // A poll of the record queued during the creation waits for it and runs right after it, before the runner sees the
+  // creation complete; a poll that waited for the record's lock can finish while the runner checks the transfer.
   const echo = () => [{ id: 'poll-1', type: 'POLL_SYNC', status: 'COMPLETED', entity: 'T-9 rule JIRA_TO_FRESH', updatedAt: sqliteTime(Date.now()) }];
   const runs = { 'poll-1': { direction: 'JIRA_TO_FRESH', entries: [{ action: 'UPDATE_TICKET', status: 'SUCCESS', payload: { remoteWrite: true, updatedFields: ['description'] } }] } };
   for (const platform of ['freshservice', 'freshdesk']) {

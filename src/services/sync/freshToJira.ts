@@ -2,7 +2,7 @@ import crypto from 'node:crypto';
 import { adfToHtml, descriptionToAdf, normalizeDescription, stripCreationMarkersHtml } from '../jira/adfHelper.js';
 import type { EntityFieldSnapshot, FieldMapping, IntegrationRule, FreshSyncEvent, FreshTicket, JiraIssue, SyncLink, TransferredDescriptionImage } from '../../types/index.js';
 import { ScheduleDeferredError } from './scheduleHelper.js';
-import { assertWithinSchedule, cleanupCreationMarker, reportDiagnostic, skipSameSiteRecord, writeLinkArtifacts } from './handlerSteps.js';
+import { acquireRecordLocks, assertWithinSchedule, cleanupCreationMarker, RecordBusyError, reportDiagnostic, skipSameSiteRecord, writeLinkArtifacts } from './handlerSteps.js';
 import { matchesFreshNewItem } from './freshRouting.js';
 import { buildFreshToJiraCreateInput, resolveFreshToJiraValues, shapeFreshToJiraFields } from './ruleMapping.js';
 import { describeSkippedJiraFields, type JiraFieldMetaMap } from './jiraFieldShaping.js';
@@ -77,6 +77,11 @@ export async function handleFreshEvent(ctx: SyncHandlerContext, event: FreshSync
   let ticket: FreshTicket = event.ticket;
   const ticketId = ticket.id;
   if (!ticketId) return false;
+  // The ticket is read before its lock is taken: see handleJiraEvent (Project Pitfalls §35).
+  const readMark = ctx.lockMark();
+  const eventLink = ctx.db.getSyncLinkByFreshId(freshConnectionId, ticketId);
+  const eventLockKey = eventLink ? `link:${eventLink.id}` : `fresh:${freshConnectionId}:${ticketId}`;
+  if (ctx.lockBusySince(eventLockKey, readMark)) throw new RecordBusyError(eventLockKey);
   if (event.triggerSource === 'MANUAL' || event.triggerSource === 'MIGRATION' || ticket.subject === undefined ||
       ticket.status === undefined || ticket.priority === undefined ||
       (ticket.description === undefined && ticket.description_text === undefined) || ticket.responder_id === undefined) {
@@ -85,7 +90,7 @@ export async function handleFreshEvent(ctx: SyncHandlerContext, event: FreshSync
 
   const existingLink = ctx.db.getSyncLinkByFreshId(freshConnectionId, ticketId);
   const lockKey = existingLink ? `link:${existingLink.id}` : `fresh:${freshConnectionId}:${ticketId}`;
-  if (!ctx.acquireLock(lockKey)) throw new Error(`Sync already in progress for ${lockKey}`);
+  acquireRecordLocks(ctx, [lockKey], readMark);
 
   let acquiredLinkLockKey: string | undefined;
   let failedIntegrationId: string | undefined = event.integrationId;

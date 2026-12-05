@@ -8,6 +8,7 @@ import type { RateLimitPause } from '../queue/rateLimitPause.js';
 import { FreshConfig, FreshSyncEvent, FreshTicket, IntegrationRule, JiraConfig, JiraIssue, JiraSyncEvent, SyncLink, SyncLog } from '../../types/index.js';
 import { InlineImageService } from './inlineImageService.js';
 import { runSideEffects } from './sideEffectRecovery.js';
+import { RecordBusyError } from './handlerSteps.js';
 import { mappingSignatures } from './linkSnapshots.js';
 import { syncFreshAttachmentsToJira as transferFreshAttachmentsToJira, syncJiraAttachmentsToFresh as transferJiraAttachmentsToFresh } from './attachmentSync.js';
 import { syncFreshConversationsToJira as deliverFreshConversationsToJira, syncJiraCommentsToFresh as deliverJiraCommentsToFresh } from './commentSync.js';
@@ -17,10 +18,19 @@ import { handleJiraEvent as processJiraEvent } from './jiraToFresh.js';
 import type { IntegrationClients, JiraResourceSyncOptions, SyncHandlerContext } from './handlerContext.js';
 import { syncFreshTasksToJira as mirrorFreshTasksToJira, syncJiraSubtasksToFresh as mirrorJiraSubtasksToFresh } from './subtaskSync.js';
 
+/**
+ * How long a released lock is remembered. A run compares it with the mark it took before reading its record, and no read
+ * inside a queue job, a migration item or a resync lasts this long (requests time out after 30 s, pacing waits 10 s).
+ */
+const RELEASED_LOCK_MEMORY_MS = 10 * 60_000;
+
 export class SyncEngine {
   private db: AppDatabase;
   private alertService: AlertService;
   private activeLocks: Set<string> = new Set();
+  /** When each lock key was last released, so a run can tell that the pair was written while it read the record. */
+  private releasedLocks = new Map<string, { mark: number; at: number }>();
+  private lockSequence = 0;
   private inlineImageService: InlineImageService = new InlineImageService();
   // One client per connection, reused while its settings are unchanged so the Jira editmeta cache outlives one event.
   private jiraClients = new Map<string, { fingerprint: string; client: JiraClient }>();
@@ -95,6 +105,22 @@ export class SyncEngine {
 
   private releaseLock(key: string): void {
     this.activeLocks.delete(key);
+    // Re-inserted, so the map stays in release order and the oldest entries are pruned from the front.
+    this.releasedLocks.delete(key);
+    this.releasedLocks.set(key, { mark: ++this.lockSequence, at: Date.now() });
+    for (const [oldest, { at }] of this.releasedLocks) {
+      if (Date.now() - at <= RELEASED_LOCK_MEMORY_MS) break;
+      this.releasedLocks.delete(oldest);
+    }
+  }
+
+  private lockMark(): number {
+    return this.lockSequence;
+  }
+
+  /** True while `key` is held, or when it was released after `mark`. */
+  private lockBusySince(key: string, mark: number): boolean {
+    return this.activeLocks.has(key) || (this.releasedLocks.get(key)?.mark ?? 0) > mark;
   }
 
   /** The engine capabilities the event handlers use. Calls go through `this`, so instance overrides (tests) still apply. */
@@ -106,6 +132,8 @@ export class SyncEngine {
       getClients: integrationId => this.getClients(integrationId),
       acquireLock: key => this.acquireLock(key),
       releaseLock: key => this.releaseLock(key),
+      lockMark: () => this.lockMark(),
+      lockBusySince: (key, mark) => this.lockBusySince(key, mark),
       syncJiraResources: (...args) => this.syncJiraResources(...args),
       syncFreshResources: (...args) => this.syncFreshResources(...args)
     };
@@ -325,11 +353,17 @@ export class SyncEngine {
     if (!clients) throw new Error('Jira and Freshworks connections are required for resync');
     const { jiraClient, freshClient } = clients;
 
+    // The ticket read here goes to the handler unread again (RESYNC_CHECKS), and the direction is chosen from both reads:
+    // neither may predate a write of the pair by another run (Project Pitfalls §35).
+    const lockKey = `link:${link.id}`;
+    const readMark = this.lockMark();
+    if (this.lockBusySince(lockKey, readMark)) throw new RecordBusyError(lockKey);
     const [issue, ticket] = await Promise.all([
       jiraClient.getIssue(link.jiraIssueKey),
       freshClient.getTicket(link.freshTicketId)
     ]);
     if (!issue || !ticket) return false;
+    if (this.lockBusySince(lockKey, readMark)) throw new RecordBusyError(lockKey);
 
     const jiraUpdated = Date.parse(issue.fields?.updated || '');
     const freshUpdated = Date.parse(ticket.updated_at || '');

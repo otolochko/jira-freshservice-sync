@@ -58,6 +58,34 @@ export const pollJobKey = (integrationId: string, direction: string, entityId: s
 export const resyncJobKey = (integrationId: string, linkId: string): string => JSON.stringify(['RESYNC_LINK', integrationId, linkId]);
 
 /**
+ * Priority tiers of `queue_jobs.priority`; a lower value is claimed first. Disjoint from the 0 (normal) and 1 (background)
+ * of older builds, which every start maps to these tiers.
+ * MANUAL: work an operator started and waits for (manual sync and pushes, a manual link's initial sync, creation-intent
+ * resolve and reject). DISCOVERY: records polling found changed, and handler follow-ups. RESYNC: a rule's bulk resync.
+ * SWEEP: the linked-record sweep.
+ */
+export const QUEUE_PRIORITY = { MANUAL: 10, DISCOVERY: 20, RESYNC: 30, SWEEP: 40 } as const;
+export type QueuePriority = typeof QUEUE_PRIORITY[keyof typeof QUEUE_PRIORITY];
+
+/** A job the queue worker is running, as the fair claim weighs it. */
+export interface RunningJob {
+  integrationId: string | null;
+  dedupKey: string | null;
+  priority: number;
+}
+
+/**
+ * What the queue worker passes to `claimNextJob` for a fair claim: its running jobs (their records' follow-ups wait, and
+ * an integration with fewer running jobs goes first), when it last claimed a job of each integration (`''` for none),
+ * and how many background jobs (RESYNC and SWEEP) may run at once.
+ */
+export interface ClaimFairness {
+  running: RunningJob[];
+  lastClaimed: ReadonlyMap<string, number>;
+  maxBackground?: number;
+}
+
+/**
  * Superset of the links `linkState` puts in NEEDS_REVIEW or MISSING_REMOTE. Both flags are cleared with `undefined`, so
  * their key is absent from the stored JSON when unset; the key is matched with its quotes, which an occurrence escaped
  * inside a string value never has. linkState decides.
@@ -681,6 +709,7 @@ export class AppDatabase {
     ensureColumn('integrations', 'fresh_connection_id', 'TEXT');
     ensureColumn('queue_jobs', 'dedup_key', 'TEXT');
     ensureColumn('queue_jobs', 'priority', 'INTEGER NOT NULL DEFAULT 0');
+    ensureColumn('queue_jobs', 'integration_id', 'TEXT');
     ensureColumn('creation_intents', 'rejected', 'INTEGER NOT NULL DEFAULT 0');
     ensureColumn('sync_logs', 'run_id', 'TEXT');
     ensureColumn('sync_logs', 'attempt', 'INTEGER NOT NULL DEFAULT 1');
@@ -696,6 +725,18 @@ export class AppDatabase {
       DROP INDEX IF EXISTS idx_sync_links_fresh_id;
       CREATE INDEX IF NOT EXISTS idx_queue_dedup ON queue_jobs(dedup_key, status);
       CREATE INDEX IF NOT EXISTS idx_queue_claim ON queue_jobs(status, priority, scheduled_at);
+      CREATE INDEX IF NOT EXISTS idx_queue_fair ON queue_jobs(status, priority, integration_id, scheduled_at);
+      -- Every start, so rows an older build wrote land in the tiers too: its 0 (normal) and 1 (background) by job type.
+      -- A RESYNC_LINK at 0 was a manual link's initial sync; a POLL_SYNC at 0 was discovery or an operator's requeue.
+      UPDATE queue_jobs SET priority = CASE
+          WHEN type = 'MANUAL_SYNC' THEN ${QUEUE_PRIORITY.MANUAL}
+          WHEN type = 'RESYNC_LINK' AND priority = 0 THEN ${QUEUE_PRIORITY.MANUAL}
+          WHEN type = 'RESYNC_LINK' THEN ${QUEUE_PRIORITY.RESYNC}
+          WHEN priority = 1 THEN ${QUEUE_PRIORITY.SWEEP}
+          ELSE ${QUEUE_PRIORITY.DISCOVERY} END
+        WHERE priority IN (0, 1);
+      UPDATE queue_jobs SET integration_id = json_extract(${JOB_PAYLOAD_SQL}, '$.integrationId')
+        WHERE integration_id IS NULL AND status <> 'COMPLETED';
       CREATE INDEX IF NOT EXISTS idx_queue_status_updated ON queue_jobs(status, updated_at);
       CREATE INDEX IF NOT EXISTS idx_effect_marker ON side_effect_intents(integration_id, sync_link_id, marker);
       CREATE TABLE IF NOT EXISTS polling_state (
@@ -1463,7 +1504,7 @@ export class AppDatabase {
         .run(direction, sourceConnectionId, sourceId, marker, createdAt);
       if (rejected.changes !== 1) return { status: 'changed' as const };
       const failedJobsRemoved = this.db.prepare(`DELETE FROM queue_jobs WHERE status = 'FAILED' AND ${matches}`).run(args).changes;
-      if (options.queue) this.enqueuePollingEntities(integrationId, direction, [direction === 'JIRA_TO_FRESH' ? sourceId : Number(sourceId)]);
+      if (options.queue) this.enqueuePollingEntities(integrationId, direction, [direction === 'JIRA_TO_FRESH' ? sourceId : Number(sourceId)], { priority: QUEUE_PRIORITY.MANUAL });
       const record = direction === 'JIRA_TO_FRESH' ? `Jira ${sourceId}` : `Freshworks #${sourceId}`;
       this.addLog({
         id: crypto.randomUUID(), integrationId, triggerSource: 'MANUAL', action: 'RECONCILE', status: 'SUCCESS',
@@ -1937,6 +1978,13 @@ export class AppDatabase {
   }
 
   saveSyncLink(link: SyncLink): void {
+    // The "record not found" mark belongs to setSyncLinkMissingRemote: an update keeps the stored mark, so a copy of the
+    // link read before the mark was set or cleared (a run of the pair in another queue slot) cannot undo it.
+    const stored = this.db.prepare(`SELECT CASE WHEN json_valid(metadata) THEN metadata -> '$.missingRemote' END AS mark
+      FROM sync_links WHERE jira_connection_id = (SELECT COALESCE(jira_connection_id, '') FROM integrations WHERE id = ?)
+        AND jira_issue_key = ?`).get(link.integrationId, link.jiraIssueKey) as { mark: string | null } | undefined;
+    const missingRemote = stored?.mark ? JSON.parse(stored.mark) ?? undefined : undefined;
+    const metadata = stored && (missingRemote || link.metadata?.missingRemote) ? { ...link.metadata, missingRemote } : link.metadata;
     this.db.prepare(`
       INSERT INTO sync_links (
         id, integration_id, jira_connection_id, fresh_connection_id, jira_issue_id, jira_issue_key, fresh_ticket_id,
@@ -1964,7 +2012,7 @@ export class AppDatabase {
       link.freshTicketId,
       link.jiraChecksum || null,
       link.freshChecksum || null,
-      link.metadata ? JSON.stringify(link.metadata) : null
+      metadata ? JSON.stringify(metadata) : null
     );
   }
 
@@ -2429,35 +2477,35 @@ export class AppDatabase {
   }
 
   /**
-   * Coalesce waiting jobs; an in-flight record can still acquire one follow-up job.
-   * `background` jobs (the linked-record sweep) get priority 1 and are claimed only when no normal job is due.
-   * A normal enqueue raises a waiting background job for the same record to priority 0; a background enqueue never lowers one.
+   * Coalesce waiting jobs; an in-flight record can still acquire one follow-up job. Jobs are queued at `priority`
+   * (default DISCOVERY; the linked-record sweep passes SWEEP, operator requeues MANUAL). A waiting job of the same record
+   * is raised to the more urgent of its tier and this one, never lowered.
    */
   enqueuePollingEntities(integrationId: string, direction: PollingState['direction'], ids: Array<string | number>,
-    options?: { background?: boolean }): void {
-    const background = options?.background === true;
+    options?: { priority?: QueuePriority }): void {
+    const priority = options?.priority ?? QUEUE_PRIORITY.DISCOVERY;
     this.db.transaction(() => {
       const waiting = this.db.prepare("SELECT 1 FROM queue_jobs WHERE dedup_key = ? AND status = 'PENDING'");
-      const raise = this.db.prepare("UPDATE queue_jobs SET priority = 0 WHERE dedup_key = ? AND status = 'PENDING' AND priority > 0");
+      const raise = this.db.prepare("UPDATE queue_jobs SET priority = ? WHERE dedup_key = ? AND status = 'PENDING' AND priority > ?");
       const insert = this.db.prepare(`INSERT INTO queue_jobs
-        (id, type, payload, status, attempts, max_attempts, scheduled_at, dedup_key, priority)
-        VALUES (?, 'POLL_SYNC', ?, 'PENDING', 0, 5, ?, ?, ?)`);
+        (id, type, payload, status, attempts, max_attempts, scheduled_at, dedup_key, priority, integration_id)
+        VALUES (?, 'POLL_SYNC', ?, 'PENDING', 0, 5, ?, ?, ?, ?)`);
       for (const entityId of ids) {
         const key = pollJobKey(integrationId, direction, entityId);
         if (waiting.get(key)) {
-          if (!background) raise.run(key);
+          raise.run(priority, key, priority);
           continue;
         }
         const payload = direction === 'JIRA_TO_FRESH'
           ? { integrationId, direction, jiraKey: String(entityId) }
           : { integrationId, direction, freshTicketId: Number(entityId) };
-        insert.run(crypto.randomUUID(), JSON.stringify(payload), new Date().toISOString(), key, background ? 1 : 0);
+        insert.run(crypto.randomUUID(), JSON.stringify(payload), new Date().toISOString(), key, priority, integrationId);
       }
     })();
   }
 
   /**
-   * Queue one background-priority RESYNC_LINK job per link, atomically. A link that already has a PENDING
+   * Queue one RESYNC-tier RESYNC_LINK job per link, atomically. A link that already has a PENDING
    * resync job is counted as alreadyQueued instead of being queued twice.
    */
   enqueueResyncLinks(integrationId: string, links: SyncLink[]): { queued: number; alreadyQueued: number } {
@@ -2466,13 +2514,13 @@ export class AppDatabase {
     this.db.transaction(() => {
       const waiting = this.db.prepare("SELECT 1 FROM queue_jobs WHERE dedup_key = ? AND status = 'PENDING'");
       const insert = this.db.prepare(`INSERT INTO queue_jobs
-        (id, type, payload, status, attempts, max_attempts, scheduled_at, dedup_key, priority)
-        VALUES (?, 'RESYNC_LINK', ?, 'PENDING', 0, 5, ?, ?, 1)`);
+        (id, type, payload, status, attempts, max_attempts, scheduled_at, dedup_key, priority, integration_id)
+        VALUES (?, 'RESYNC_LINK', ?, 'PENDING', 0, 5, ?, ?, ${QUEUE_PRIORITY.RESYNC}, ?)`);
       for (const link of links) {
         const key = resyncJobKey(integrationId, link.id);
         if (waiting.get(key)) { alreadyQueued++; continue; }
         const payload = { integrationId, linkId: link.id, jiraKey: link.jiraIssueKey, freshTicketId: link.freshTicketId };
-        insert.run(crypto.randomUUID(), JSON.stringify(payload), new Date().toISOString(), key);
+        insert.run(crypto.randomUUID(), JSON.stringify(payload), new Date().toISOString(), key, integrationId);
         queued++;
       }
     })();
@@ -2480,23 +2528,23 @@ export class AppDatabase {
   }
 
   /**
-   * Queue the initial one-way sync of a manually linked pair: a normal-priority RESYNC_LINK job that carries the
+   * Queue the initial one-way sync of a manually linked pair: a MANUAL-tier RESYNC_LINK job that carries the
    * direction. A link that already has a waiting resync job (a bulk resync started while the link was being written)
-   * keeps that job, which takes this direction and normal priority (its id is returned, `queued` false).
+   * keeps that job, which takes this direction and the MANUAL tier (its id is returned, `queued` false).
    */
   enqueueLinkSync(integrationId: string, link: SyncLink, direction: CreationDirection): { jobId: string; queued: boolean } {
     return this.db.transaction(() => {
       const key = resyncJobKey(integrationId, link.id);
       const waiting = this.db.prepare("SELECT id FROM queue_jobs WHERE dedup_key = ? AND status = 'PENDING'").get(key) as { id: string } | undefined;
       if (waiting) {
-        this.db.prepare("UPDATE queue_jobs SET payload = json_set(payload, '$.direction', ?), priority = 0 WHERE id = ?").run(direction, waiting.id);
+        this.db.prepare(`UPDATE queue_jobs SET payload = json_set(payload, '$.direction', ?), priority = ${QUEUE_PRIORITY.MANUAL} WHERE id = ?`).run(direction, waiting.id);
         return { jobId: waiting.id, queued: false };
       }
       const jobId = crypto.randomUUID();
       const payload: ResyncLinkJobPayload = { integrationId, linkId: link.id, jiraKey: link.jiraIssueKey, freshTicketId: link.freshTicketId, direction };
       this.db.prepare(`INSERT INTO queue_jobs
-        (id, type, payload, status, attempts, max_attempts, scheduled_at, dedup_key, priority)
-        VALUES (?, 'RESYNC_LINK', ?, 'PENDING', 0, 5, ?, ?, 0)`).run(jobId, JSON.stringify(payload), new Date().toISOString(), key);
+        (id, type, payload, status, attempts, max_attempts, scheduled_at, dedup_key, priority, integration_id)
+        VALUES (?, 'RESYNC_LINK', ?, 'PENDING', 0, 5, ?, ?, ${QUEUE_PRIORITY.MANUAL}, ?)`).run(jobId, JSON.stringify(payload), new Date().toISOString(), key, integrationId);
       return { jobId, queued: true };
     })();
   }
@@ -2615,29 +2663,44 @@ export class AppDatabase {
     })();
   }
 
-  pushQueueJob(job: Omit<QueueJob, 'status' | 'attempts' | 'createdAt' | 'updatedAt'>): void {
+  /**
+   * Queues one job. Its tier is `job.priority` when given, otherwise MANUAL for a MANUAL_SYNC (the only job type the
+   * routes push directly) and DISCOVERY for any other type. The integration comes from the payload.
+   */
+  pushQueueJob(job: Omit<QueueJob, 'status' | 'attempts' | 'createdAt' | 'updatedAt' | 'dedupKey' | 'integrationId'>): void {
+    const priority = job.priority ?? (job.type === 'MANUAL_SYNC' ? QUEUE_PRIORITY.MANUAL : QUEUE_PRIORITY.DISCOVERY);
+    const integrationId = typeof job.payload?.integrationId === 'string' ? job.payload.integrationId : null;
     this.db.prepare(`
       INSERT INTO queue_jobs (
-        id, type, payload, status, attempts, max_attempts, scheduled_at, created_at, updated_at
-      ) VALUES (?, ?, ?, 'PENDING', 0, ?, ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
+        id, type, payload, status, attempts, max_attempts, scheduled_at, priority, integration_id, created_at, updated_at
+      ) VALUES (?, ?, ?, 'PENDING', 0, ?, ?, ?, ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
     `).run(
       job.id,
       job.type,
       JSON.stringify(job.payload),
       job.maxAttempts || 5,
-      job.scheduledAt || new Date().toISOString()
+      job.scheduledAt || new Date().toISOString(),
+      priority,
+      integrationId
     );
   }
 
-  claimNextJob(): QueueJob | null {
+  /**
+   * Claims the next due PENDING job and marks it PROCESSING (one attempt). Without `fairness` (direct callers): the most
+   * urgent tier first, then the oldest job (`scheduled_at`, then insertion order). With `fairness` (the queue worker):
+   * jobs whose dedup key a running job holds are skipped (that record's follow-up waits instead of contending for its
+   * lock), background tiers (RESYNC, SWEEP) are skipped while `maxBackground` of them run, and within the most urgent
+   * tier left each integration offers its oldest job; the integration with the fewest running jobs wins, then the one
+   * claimed least recently, then the oldest job. A corrupt payload is failed in place so it cannot block later jobs.
+   */
+  claimNextJob(fairness?: ClaimFairness): QueueJob | null {
     const job = this.db.transaction(() => {
       const now = new Date().toISOString();
-      // A corrupt payload is failed in place so it cannot block later jobs.
       for (;;) {
-        const row = this.db.prepare(`
+        const row = fairness ? this.fairClaimCandidate(now, fairness) : this.db.prepare(`
           SELECT * FROM queue_jobs
           WHERE status = 'PENDING' AND scheduled_at <= ?
-          ORDER BY priority ASC, scheduled_at ASC LIMIT 1
+          ORDER BY priority ASC, scheduled_at ASC, rowid ASC LIMIT 1
         `).get(now) as any;
 
         if (!row) return null;
@@ -2670,12 +2733,61 @@ export class AppDatabase {
           lastError: row.last_error,
           scheduledAt: row.scheduled_at,
           createdAt: row.created_at,
-          updatedAt: row.updated_at
+          updatedAt: row.updated_at,
+          priority: row.priority,
+          dedupKey: row.dedup_key ?? null,
+          integrationId: row.integration_id ?? null
         } as QueueJob;
       }
     })();
 
     return job;
+  }
+
+  /**
+   * The job a fair claim takes, read with index probes only (a claim runs on the event loop, and a sweep or bulk resync
+   * can queue tens of thousands of rows): the tiers and each tier's integrations are walked with MIN() skip scans over
+   * idx_queue_claim and idx_queue_fair, and each integration's oldest eligible job is one ordered probe.
+   */
+  private fairClaimCandidate(now: string, fairness: ClaimFairness): any {
+    const runningKeys = JSON.stringify(fairness.running.map(job => job.dedupKey).filter((key): key is string => Boolean(key)));
+    const runningBackground = fairness.running.filter(job => job.priority >= QUEUE_PRIORITY.RESYNC).length;
+    const tiers = (this.db.prepare(`
+      WITH RECURSIVE t(p) AS (
+        SELECT (SELECT MIN(priority) FROM queue_jobs WHERE status = 'PENDING')
+        UNION ALL
+        SELECT (SELECT MIN(priority) FROM queue_jobs WHERE status = 'PENDING' AND priority > t.p) FROM t WHERE t.p IS NOT NULL
+      ) SELECT p FROM t WHERE p IS NOT NULL
+    `).all() as Array<{ p: number }>).map(row => row.p);
+    const groupsOf = this.db.prepare(`
+      WITH RECURSIVE g(id) AS (
+        SELECT (SELECT MIN(integration_id) FROM queue_jobs WHERE status = 'PENDING' AND priority = @tier)
+        UNION ALL
+        SELECT (SELECT MIN(integration_id) FROM queue_jobs WHERE status = 'PENDING' AND priority = @tier AND integration_id > g.id)
+          FROM g WHERE g.id IS NOT NULL
+      ) SELECT id FROM g WHERE id IS NOT NULL
+    `);
+    const headOf = this.db.prepare(`
+      SELECT rowid AS claim_rowid, * FROM queue_jobs
+      WHERE status = 'PENDING' AND priority = @tier AND integration_id IS @group AND scheduled_at <= @now
+        AND (dedup_key IS NULL OR dedup_key NOT IN (SELECT value FROM json_each(@runningKeys)))
+      ORDER BY scheduled_at ASC, rowid ASC LIMIT 1
+    `);
+    const runningOf = (group: string | null) => fairness.running.filter(job => (job.integrationId ?? null) === group).length;
+    for (const tier of tiers) {
+      // Tiers ascend, so every later tier is background too.
+      if (fairness.maxBackground !== undefined && tier >= QUEUE_PRIORITY.RESYNC && runningBackground >= fairness.maxBackground) break;
+      const groups: Array<string | null> = [null, ...(groupsOf.all({ tier }) as Array<{ id: string }>).map(row => row.id)];
+      const heads = groups
+        .map(group => headOf.get({ tier, group, now, runningKeys }) as any)
+        .filter(Boolean)
+        .map(row => ({ row, running: runningOf(row.integration_id ?? null), claimed: fairness.lastClaimed.get(row.integration_id ?? '') ?? -1 }));
+      if (!heads.length) continue;
+      heads.sort((a, b) => a.running - b.running || a.claimed - b.claimed ||
+        (a.row.scheduled_at < b.row.scheduled_at ? -1 : a.row.scheduled_at > b.row.scheduled_at ? 1 : 0) || a.row.claim_rowid - b.row.claim_rowid);
+      return heads[0]!.row;
+    }
+    return null;
   }
 
   completeJob(id: string): void {

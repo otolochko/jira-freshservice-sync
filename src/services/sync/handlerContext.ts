@@ -29,6 +29,10 @@ export interface SyncHandlerContext {
   getClients(integrationId: string): IntegrationClients | null;
   acquireLock(key: string): boolean;
   releaseLock(key: string): void;
+  /** A mark of the lock state now; pass it to `lockBusySince` later. */
+  lockMark(): number;
+  /** True while `key` is held, or when it was released after `mark` was taken. */
+  lockBusySince(key: string, mark: number): boolean;
   syncJiraResources(issue: JiraIssue, jiraKey: string, freshId: number, linkId: string, jira: JiraClient, fresh: FreshClient, integration: IntegrationRule, triggerSource?: SyncLog['triggerSource'], options?: JiraResourceSyncOptions): Promise<void>;
   syncFreshResources(ticket: FreshTicket, jiraKey: string, linkId: string, jira: JiraClient, fresh: FreshClient, integration: IntegrationRule, triggerSource?: SyncLog['triggerSource']): Promise<void>;
 }

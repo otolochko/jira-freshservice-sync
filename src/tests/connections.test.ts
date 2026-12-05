@@ -15,7 +15,7 @@ import { PollingService } from '../services/polling/pollingService.js';
 import { RateLimitPause } from '../services/queue/rateLimitPause.js';
 import { SyncEngine } from '../services/sync/syncEngine.js';
 import { connectionReader } from '../services/sync/linkRow.js';
-import { describeSameSiteHolder } from '../services/sync/handlerSteps.js';
+import { describeSameSiteHolder, RecordBusyError } from '../services/sync/handlerSteps.js';
 import type { FreshConfig, IntegrationRule } from '../types/index.js';
 import { addConnections, addFreshConnection, addJiraConnection, saveConnectedIntegration, TEST_FRESH_CONFIG, TEST_JIRA_CONFIG } from './helpers/connections.js';
 
@@ -1507,12 +1507,23 @@ test('a ticket a sibling Freshworks connection\'s rule created and never linked 
 
 test('concurrent creations through two same-site connections create one ticket', async t => {
   const s = sameSiteFixture(t, { oldEnabled: true, rule: { filterJiraJql: 'x' } });
-  // Both handlers pass the early check, then meet here: only the check right before the creation can stop one.
-  const barrier = sharedBarrier(2);
-  s.state.matchesIssueJql = async () => { await barrier(); return true; };
+  // The first run holds the issue's id lock on the site (JFSHD-124) until it has linked the issue, so the second run, on
+  // another connection to the same site, waits (RecordBusyError: a queue job is postponed without an attempt) and its rerun
+  // is stopped by the same-site check.
+  let release!: () => void;
+  const open = new Promise<void>(resolve => { release = resolve; });
+  let entered!: () => void;
+  const inside = new Promise<void>(resolve => { entered = resolve; });
+  s.state.matchesIssueJql = async () => { entered(); await open; return true; };
 
-  const results = await Promise.all([s.engine.handleJiraEvent(s.jiraEvent('old', 'ABC-5')), s.engine.handleJiraEvent(s.jiraEvent('new', 'ABC-5'))]);
-  assert.deepEqual([...results].sort(), [false, true]);
+  const first = s.engine.handleJiraEvent(s.jiraEvent('old', 'ABC-5'));
+  await inside;
+  await assert.rejects(s.engine.handleJiraEvent(s.jiraEvent('new', 'ABC-5')),
+    (error: unknown) => error instanceof RecordBusyError && error.lockKey.startsWith('jiraid:'));
+  s.state.matchesIssueJql = async () => true;
+  release();
+  assert.equal(await first, true);
+  assert.equal(await s.engine.handleJiraEvent(s.jiraEvent('new', 'ABC-5')), false);
   assert.equal(s.state.creates, 1);
   const skipped = [...s.logs('old'), ...s.logs('new')].filter(log => /Not creating a duplicate/.test(log.message));
   assert.equal(skipped.length, 1);

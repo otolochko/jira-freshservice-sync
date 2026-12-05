@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { AppDatabase } from '../db/database.js';
+import { AppDatabase, QUEUE_PRIORITY } from '../db/database.js';
 import { PollingService } from '../services/polling/pollingService.js';
 import { QueueWorker } from '../services/queue/queueWorker.js';
 import { FreshClient } from '../services/freshservice/freshClient.js';
@@ -153,7 +153,7 @@ test('Freshdesk checkpoints the last ticket at the page limit and resumes immedi
   assert.ok(Date.parse(state.nextRunAt) <= Date.now() + 1000, `expected an immediately due poll, got ${state.nextRunAt}`);
   assert.equal(state.lastReconciledAt, f.cursor);
   const jobs = queue(f.db);
-  assert.ok(jobs.every(job => job.type === 'POLL_SYNC' && job.priority === 0), 'only discovery jobs are queued');
+  assert.ok(jobs.every(job => job.type === 'POLL_SYNC' && job.priority === QUEUE_PRIORITY.DISCOVERY), 'only discovery jobs are queued');
   const queuedIds = new Set(jobs.map(job => job.payload.freshTicketId));
   assert.equal(queuedIds.size, f.fullPageTicketCount);
   assert.ok(queuedIds.has(1), 'first page was queued');

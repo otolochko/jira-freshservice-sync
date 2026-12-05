@@ -23,6 +23,8 @@ interface Bucket {
   pausedUntil: number;
   /** End of a Freshworks window whose budget the headers reported as used up (not a 429). */
   heldUntil: number;
+  /** When the hold was armed: while it lasts, responses to requests sent until then leave it and the spacing alone (a 429 with `Retry-After` excepted). */
+  heldSince: number;
   /** No request before this instant (Jira `X-RateLimit-NearLimit`). */
   notBefore: number;
   /** Next free request slot while spacing applies. */
@@ -110,8 +112,12 @@ export class RateLimitPause {
    * response is a 429 with `Retry-After`, which the caller's pause covers. Jira:
    * `X-RateLimit-NearLimit: true`, or below 20% of `X-RateLimit-Limit` remaining, delays the next request to the
    * next second (burst limits are per second). Missing or malformed headers change nothing.
+   * @param sentAt When the request was sent (the client interceptors pass it). Requests of several queue slots overlap,
+   * so a response to a request sent before an active Freshworks hold was armed is older news than the used-up budget
+   * and changes neither the hold nor the spacing; a 429 with `Retry-After` still replaces the hold (see above). Without
+   * it the response counts as current.
    */
-  observe(connectionId: string, provider: RateLimitProvider, headers: unknown, now: number = this.now()): void {
+  observe(connectionId: string, provider: RateLimitProvider, headers: unknown, now: number = this.now(), sentAt?: number): void {
     if (!connectionId || !headers || typeof headers !== 'object') return;
     const read = (name: string) => (headers as Record<string, unknown>)[name];
     // A missing, empty or non-numeric header is "not sent" (NaN), never 0.
@@ -132,10 +138,14 @@ export class RateLimitPause {
       const remaining = num('x-ratelimit-remaining');
       if (!Number.isFinite(total) || total <= 0 || !Number.isFinite(remaining)) return;
       const bucket = this.bucketOf(connectionId);
+      if (sentAt !== undefined && bucket.heldUntil > now && sentAt <= bucket.heldSince) return;
       bucket.spacingMs = remaining < PACING_THRESHOLD * total ? Math.ceil(FRESH_WINDOW_MS / total) : 0;
       const windowEnd = Date.parse(String(read('x-ratelimit-account-window-end-at')));
       if (remaining > 0) bucket.heldUntil = 0;
-      else if (bucket.heldUntil <= now && !retryAfter) bucket.heldUntil = windowEnd > now && windowEnd <= now + FRESH_WINDOW_MS ? windowEnd : now + FRESH_WINDOW_MS;
+      else if (bucket.heldUntil <= now && !retryAfter) {
+        bucket.heldUntil = windowEnd > now && windowEnd <= now + FRESH_WINDOW_MS ? windowEnd : now + FRESH_WINDOW_MS;
+        bucket.heldSince = now;
+      }
     } else if (String(read('x-ratelimit-nearlimit')).toLowerCase() === 'true'
       || num('x-ratelimit-remaining') < PACING_THRESHOLD * num('x-ratelimit-limit')) {
       const bucket = this.bucketOf(connectionId);
@@ -174,7 +184,7 @@ export class RateLimitPause {
     const key = this.keyOf(connectionId);
     let bucket = this.buckets.get(key);
     if (!bucket) {
-      bucket = { pausedUntil: 0, heldUntil: 0, notBefore: 0, nextSlot: 0, spacingMs: 0 };
+      bucket = { pausedUntil: 0, heldUntil: 0, heldSince: 0, notBefore: 0, nextSlot: 0, spacingMs: 0 };
       this.buckets.set(key, bucket);
     }
     return bucket;
@@ -225,16 +235,20 @@ export function applyRateLimit(pause: RateLimitPause, db: Pick<AppDatabase, 'par
  * the connection id (`err.connectionId`) so callers can pause the right site; they are rethrown unchanged otherwise.
  */
 export function installRateLimitInterceptors(client: AxiosInstance, provider: RateLimitProvider, { connectionId, rateLimits }: ClientRateLimit): void {
+  // Send time per request config (axios hands the same object to the response and to its error).
+  const sentAt = new WeakMap<object, number>();
   client.interceptors.request.use(async config => {
     await rateLimits.pace(connectionId);
+    sentAt.set(config, rateLimits.now());
     return config;
   });
   client.interceptors.response.use(response => {
-    rateLimits.observe(connectionId, provider, response.headers);
+    rateLimits.observe(connectionId, provider, response.headers, undefined, response.config && sentAt.get(response.config));
     return response;
   }, (error: unknown) => {
     if (error && typeof error === 'object') {
-      rateLimits.observe(connectionId, provider, (error as { response?: { headers?: unknown } }).response?.headers);
+      const { response, config } = error as { response?: { headers?: unknown }; config?: object };
+      rateLimits.observe(connectionId, provider, response?.headers, undefined, config && sentAt.get(config));
       (error as { connectionId?: string }).connectionId = connectionId;
     }
     return Promise.reject(error);

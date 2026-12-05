@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test, type TestContext } from 'node:test';
-import { AppDatabase } from '../db/database.js';
+import { AppDatabase, QUEUE_PRIORITY } from '../db/database.js';
 import { QueueWorker } from '../services/queue/queueWorker.js';
 import { SyncEngine } from '../services/sync/syncEngine.js';
 import type { IntegrationRule, SyncLink } from '../types/index.js';
@@ -40,22 +40,22 @@ test('enqueueResyncLinks creates one background job per link with the resync pay
   })), links.map(item => ({
     type: 'RESYNC_LINK', status: 'PENDING',
     payload: { integrationId: rule.id, linkId: item.id, jiraKey: item.jiraIssueKey, freshTicketId: item.freshTicketId },
-    priority: 1, maxAttempts: 5, dedupKey: JSON.stringify(['RESYNC_LINK', rule.id, item.id])
+    priority: QUEUE_PRIORITY.RESYNC, maxAttempts: 5, dedupKey: JSON.stringify(['RESYNC_LINK', rule.id, item.id])
   })));
 });
 
-test('enqueueLinkSync gives a waiting background resync job of the link its direction and normal priority', (t) => {
+test('enqueueLinkSync gives a waiting background resync job of the link its direction and the MANUAL tier', (t) => {
   const db = openDb(t);
   db.saveIntegration({ ...rule, ...addConnections(db) });
   // A bulk resync queued while the manual link was writing its artifacts.
   db.enqueueResyncLinks(rule.id, [link]);
   const [waiting] = rows(db);
-  assert.equal(waiting.priority, 1);
+  assert.equal(waiting.priority, QUEUE_PRIORITY.RESYNC);
 
   assert.deepEqual(db.enqueueLinkSync(rule.id, link, 'JIRA_TO_FRESH'), { jobId: waiting.id, queued: false });
   const [job, ...rest] = rows(db);
   assert.equal(rest.length, 0);
-  assert.equal(job.priority, 0);
+  assert.equal(job.priority, QUEUE_PRIORITY.MANUAL);
   assert.deepEqual(JSON.parse(job.payload), { integrationId: rule.id, linkId: link.id, jiraKey: 'P-1', freshTicketId: 7, direction: 'JIRA_TO_FRESH' });
 });
 
