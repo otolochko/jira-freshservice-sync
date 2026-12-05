@@ -1978,6 +1978,13 @@ export class AppDatabase {
   }
 
   saveSyncLink(link: SyncLink): void {
+    // The "record not found" mark belongs to setSyncLinkMissingRemote: an update keeps the stored mark, so a copy of the
+    // link read before the mark was set or cleared (a run of the pair in another queue slot) cannot undo it.
+    const stored = this.db.prepare(`SELECT CASE WHEN json_valid(metadata) THEN metadata -> '$.missingRemote' END AS mark
+      FROM sync_links WHERE jira_connection_id = (SELECT COALESCE(jira_connection_id, '') FROM integrations WHERE id = ?)
+        AND jira_issue_key = ?`).get(link.integrationId, link.jiraIssueKey) as { mark: string | null } | undefined;
+    const missingRemote = stored?.mark ? JSON.parse(stored.mark) ?? undefined : undefined;
+    const metadata = stored && (missingRemote || link.metadata?.missingRemote) ? { ...link.metadata, missingRemote } : link.metadata;
     this.db.prepare(`
       INSERT INTO sync_links (
         id, integration_id, jira_connection_id, fresh_connection_id, jira_issue_id, jira_issue_key, fresh_ticket_id,
@@ -2005,7 +2012,7 @@ export class AppDatabase {
       link.freshTicketId,
       link.jiraChecksum || null,
       link.freshChecksum || null,
-      link.metadata ? JSON.stringify(link.metadata) : null
+      metadata ? JSON.stringify(metadata) : null
     );
   }
 

@@ -18,8 +18,7 @@ function fixture() {
   const alerts: any[] = [];
   let outcome: () => Promise<boolean> = async () => { throw { response: { status: 404 } }; };
   let probe: () => Promise<boolean> = async () => true;
-  const engine = { getClients: () => ({}), handleJiraEvent: () => outcome(), handleFreshEvent: () => outcome(), linkRecordsReadable: () => probe(),
-    withLinkLock: async <T>(_linkId: string, work: () => Promise<T>) => ({ acquired: true, value: await work() }) };
+  const engine = { getClients: () => ({}), handleJiraEvent: () => outcome(), handleFreshEvent: () => outcome(), linkRecordsReadable: () => probe() };
   const alertService = { sendFailureAlert: async (a: any) => { alerts.push(a); return true; } } as any;
   const worker: any = new QueueWorker(db, engine as any, alertService);
   const run = async (id: string) => {

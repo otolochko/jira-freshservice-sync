@@ -940,10 +940,12 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
 
 - **Rule:** `missingRemote` is set and cleared only by the queue worker. It is cleared only after
   `SyncEngine.linkRecordsReadable` read both records of the pair with the pair's own rule (a ticket reported as
-  deleted or answering with another id counts as missing). Never clear it from a handler result. The probe and the
-  clear run under the pair's lock (`syncEngine.withLinkLock`), so a run of the pair in another queue slot cannot save
-  a copy of the link read before the clear (§35); while another run holds the pair the probe is skipped and the mark
-  stays.
+  deleted or answering with another id counts as missing). Never clear it from a handler result.
+- **Rule:** only `setSyncLinkMissingRemote` changes the mark. An update through `saveSyncLink` keeps the stored mark
+  (or its absence) whatever the saved copy carries; only a new link takes the mark it is saved with. With several
+  queue slots (§35) a run of the pair can hold a copy of the link read before another slot's 404 set the mark (that
+  404 comes from a read, before the failing run took the pair's lock) or before a probe cleared it, and its snapshot
+  save replaced the whole metadata.
 - **Why:** handlers return without contacting the other record on an unchanged checksum, a filter skip, conflict
   suppression or a disabled rule; a job of another rule can match the same record; a swallowed 404 also
   completes. Clearing the mark after any completed job re-admitted deleted pairs to the sweep and alerted again
@@ -955,10 +957,9 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
   does not notice a deleted target while the source is unchanged. A pair with one surviving record cannot be
   retired with link delete (409); an operator can unlink it instead (§17), which leaves the surviving record as
   it is. The Inbox offers **Retire pair** only for `MISSING_REMOTE` pairs and calls the same link delete, so the
-  provider reads, not the mark, decide. The clear is skipped while another run holds the pair, and a sub-task job
-  (it holds the parent's link), a migration item or an API operation never re-checks, so the mark then stays until a
-  later completed job of the pair.
-- **Check:** `src/tests/missingRemoteProbe.test.ts` (also the clear under the pair lock and its skip while another run holds the pair), `src/tests/missingRemote.test.ts`.
+  provider reads, not the mark, decide. A sub-task job (it holds the parent's link), a migration item or an API
+  operation never re-checks, so the mark stays until a later completed job of the pair.
+- **Check:** `src/tests/missingRemoteProbe.test.ts` (also a save of a copy read before the mark or the clear, JFSHD-124), `src/tests/missingRemote.test.ts`.
 
 ## 15. Restoring an older database snapshot
 
@@ -1376,6 +1377,14 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
   `stop()` (start of shutdown) ends pacing so the 60 s drain is not spent waiting.
 - **Why:** a 429-shaped error from pacing would mark a creation intent `rejected` and allow a second POST (§7); long
   in-request waits would eat the 120 s polling direction budget, the 15-minute job watchdog and the shutdown drain.
+- **Rule:** responses to requests of several jobs (queue slots, polling, migration) arrive out of order. The client
+  interceptors pass each request's send time to `observe`; while a Freshworks hold is active, a response to a request
+  sent before or at the instant the hold was armed changes neither the hold nor the spacing. Apart from a 429 with
+  `Retry-After` (which replaces the hold whenever its request was sent, see above), only a response to a request sent
+  after that instant can end the hold early (budget again means a new window). Without this, the late
+  answer of an older request ended the hold and the worker claimed jobs for a site with no budget left (JFSHD-124
+  review). A stale answer that arrives after the hold has ended still counts: a used-up budget arms a new hold, which
+  the next current answer ends.
 - **Check:** `src/tests/queueRetryPolicy.test.ts` (pacing arithmetic), `src/tests/freshClient.test.ts` and
   `src/tests/jiraClient.test.ts` (real axios over a loopback server: stubbing `.client` removes the interceptors).
   Seen live on 2026-11-29 (sandbox): Freshdesk sends `X-Ratelimit-Total`/`X-RateLimit-Remaining` as decimals (`50.0`)
@@ -1398,10 +1407,9 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
   the wall time of a job on a throttled site grows with the number of slots using it (each wait is still capped at
   10 s per request), which brings request-heavy jobs closer to the 15-minute watchdog; lower `QUEUE_CONCURRENCY` for
   low rate-limit plans. Up to N running jobs can each meet a 429 in one throttling event, and each counts in
-  `sync_hub_rate_limit_pauses_total`. With requests of several jobs in flight, a late, out-of-order Freshworks
-  response can clear a hold early, a 429's `Retry-After` clears the hold until the caller pauses the site, and Jira
-  `NearLimit` releases all waiting requests at the next second. All of these end in the normal 429 path (no attempt
-  consumed).
+  `sync_hub_rate_limit_pauses_total`. With requests of several jobs in flight, a 429's `Retry-After` clears the hold
+  until the caller pauses the site, and Jira `NearLimit` releases all waiting requests at the next second. All of
+  these end in the normal 429 path (no attempt consumed).
 
 ## 21. Jira's issue key has two field ids
 
@@ -2192,7 +2200,8 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
   for all running slots (or a watchdog trip); a `start()` re-arms only idle slots, and a slot still finishing a job
   re-arms itself, so no slot gets two chains. Each job has its own watchdog: the first trip marks the worker unhealthy,
   stops all claims and calls `terminate()` once.
-- **Rule:** the `missingRemote` clear runs under the pair's lock (§14).
+- **Rule:** the `missingRemote` mark is changed only by `setSyncLinkMissingRemote`; `saveSyncLink` keeps the stored
+  one, so a run that saves a copy of the link read before another slot set or cleared the mark cannot undo it (§14).
 - **Rule:** shutdown (`src/server.ts`) starts `queueWorker.stop()` first, whose synchronous part stops every slot's
   claims, then stops pacing (`rateLimitPause.stop()`) and drains polling, then awaits the queue drain with the
   migration drain. Stopping pacing while slots could still claim would let a job start unpaced during the drain. The
@@ -2219,6 +2228,6 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
   - A schedule deferral idles its slot for `pollIntervalMs` (as before); the other slots continue.
 - **Check:** `src/tests/queueConcurrency.test.ts` (slots, drain, watchdog, log runs, busy waits, background cap, both
   fairness rules), `src/tests/queueFairness.test.ts` (tiers, claim order, upgrade), `src/tests/staleSourceRead.test.ts`
-  (read guards, the id lock across same-site connections), `src/tests/missingRemoteProbe.test.ts` (the clear under the
-  pair lock), `src/tests/serverLifecycle.test.ts` (QUEUE_CONCURRENCY wiring, shutdown order),
+  (read guards, the id lock across same-site connections), `src/tests/missingRemoteProbe.test.ts` (saves of copies
+  read before the mark or the clear), `src/tests/serverLifecycle.test.ts` (QUEUE_CONCURRENCY wiring, shutdown order),
   `src/tests/queuePriority.test.ts`, `src/tests/lockRelease.test.ts`.

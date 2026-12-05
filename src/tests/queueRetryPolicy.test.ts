@@ -319,6 +319,30 @@ test('Freshworks pacing spaces requests below 20% of the budget, never past the 
   assert.equal(pause.remainingMs('f1'), 0);
 });
 
+test('JFSHD-124: a late Freshworks response to a request sent before the hold changes neither the hold nor the spacing', () => {
+  let now = 1_000_000;
+  const pause = new RateLimitPause(() => now);
+  const sentA = now - 200; // slot 1's request, still in flight
+  const sentB = now - 100; // slot 2's request, answered first with the budget used up
+  pause.observe('f1', 'fresh', { 'x-ratelimit-total': '100', 'x-ratelimit-remaining': '0' }, now, sentB);
+  assert.equal(pause.remainingMs('f1'), 60_000);
+  now += 50;
+  pause.observe('f1', 'fresh', { 'x-ratelimit-total': '100', 'x-ratelimit-remaining': '50' }, now, sentA);
+  assert.equal(pause.remainingMs('f1'), 59_950, 'the older answer does not end the hold');
+  assert.deepEqual([pause.reserve('f1'), pause.reserve('f1')], [0, 600], 'nor the spacing');
+  pause.observe('f1', 'fresh', { 'x-ratelimit-total': '100', 'x-ratelimit-remaining': '50' }, now, 1_000_000);
+  assert.equal(pause.remainingMs('f1'), 59_950, 'a request sent the instant the hold was armed is not known to be later');
+  pause.observe('f1', 'fresh', { 'x-ratelimit-total': '100', 'x-ratelimit-remaining': '50' }, now, 1_000_001);
+  assert.equal(pause.remainingMs('f1'), 0, 'a request sent after the hold was armed reports a new window');
+  assert.equal(pause.reserve('f1', now + MAX_PACING_WAIT_MS), 0, 'and ends the spacing');
+
+  // Once the hold is over, any response counts again.
+  pause.observe('f1', 'fresh', { 'x-ratelimit-total': '100', 'x-ratelimit-remaining': '0' }, now, now);
+  now += 60_000;
+  pause.observe('f1', 'fresh', { 'x-ratelimit-total': '100', 'x-ratelimit-remaining': '0' }, now, now - 70_000);
+  assert.equal(pause.remainingMs('f1'), 60_000, 'a used-up budget after the hold arms the next one');
+});
+
 test('Jira X-RateLimit-NearLimit delays the next request to the next second; stop() ends pacing', async () => {
   const now = 1_000_250;
   const slept: number[] = [];

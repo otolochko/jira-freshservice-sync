@@ -1085,3 +1085,39 @@ test('a paced client spaces requests from the rate-limit headers, holds the site
   await fresh.getTicket(3);
   assert.equal(rateLimits.remainingMs('fresh-1'), 60_000, 'no budget left on a successful response: the site is held for one window');
 });
+
+test('JFSHD-124: a paced client keeps the hold when an older request is answered after a newer one that used up the budget', async t => {
+  let answerSlow!: () => void;
+  const slowMayAnswer = new Promise<void>(resolve => { answerSlow = resolve; });
+  let slowArrived!: () => void;
+  const slowSent = new Promise<void>(resolve => { slowArrived = resolve; });
+  const server = http.createServer((req, res) => {
+    const remaining = req.url?.startsWith('/api/v2/tickets/1') ? '50' : req.url?.startsWith('/api/v2/tickets/2') ? '0' : '40';
+    const answer = () => {
+      res.writeHead(200, { 'Content-Type': 'application/json', 'X-Ratelimit-Total': '100', 'X-RateLimit-Remaining': remaining });
+      res.end(JSON.stringify({ ticket: { id: 1 } }));
+    };
+    if (!req.url?.startsWith('/api/v2/tickets/1')) return answer();
+    slowArrived();
+    void slowMayAnswer.then(answer);
+  });
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => { server.closeAllConnections?.(); server.close(); });
+  const { port } = server.address() as AddressInfo;
+  let clock = 1_000_000;
+  const rateLimits = new RateLimitPause(() => clock, async ms => { clock += ms; });
+  const fresh = new FreshClient({ platform: 'freshservice', domain: `http://127.0.0.1:${port}`, apiKey: 'k' }, { connectionId: 'fresh-1', rateLimits });
+
+  const slow = fresh.getTicket(1); // sent first, answered last with the budget of before
+  await slowSent;
+  clock += 10;
+  await fresh.getTicket(2); // sent later, answered first: no budget left
+  assert.equal(rateLimits.remainingMs('fresh-1'), 60_000);
+  clock += 10;
+  answerSlow();
+  await slow;
+  assert.equal(rateLimits.remainingMs('fresh-1'), 59_990, 'the late answer of the older request does not end the hold');
+  clock += 10;
+  await fresh.getTicket(3); // sent after the hold: a budget again means a new window
+  assert.equal(rateLimits.remainingMs('fresh-1'), 0);
+});

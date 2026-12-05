@@ -305,20 +305,17 @@ export class QueueWorker {
       }
 
       if (timedOut) return false;
-      // A job can complete without reaching the other record, so the mark is cleared only after both were read. Under the
-      // pair's lock, so a run of the pair in another slot cannot save a copy of the link read before the clear. While
-      // another run holds it the mark stays, for a later completed job of the pair to clear.
+      // A job can complete without reaching the other record, so the mark is cleared only after both were read.
       const synced = this.linkOf(job.payload);
       if (synced?.metadata?.missingRemote) {
+        let readable = false;
         try {
-          await this.syncEngine.withLinkLock(synced.id, async () => {
-            const readable = await this.syncEngine.linkRecordsReadable(synced);
-            if (readable && !timedOut) this.db.setSyncLinkMissingRemote(synced.id, null);
-          });
+          readable = await this.syncEngine.linkRecordsReadable(synced);
         } catch (err) {
           console.warn(`Could not verify the records of link ${synced.id}; it stays marked as missing`, serializeErrorSafely(err));
         }
         if (timedOut) return false;
+        if (readable) this.db.setSyncLinkMissingRemote(synced.id, null);
       }
       clearTimeout(watchdog);
       this.db.completeJob(job.id);
