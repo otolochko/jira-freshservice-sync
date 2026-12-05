@@ -68,6 +68,7 @@ ALLOW_INSECURE_LOCAL=false
 # Optional overrides (defaults shown)
 # BIND_ADDRESS=127.0.0.1
 # SESSION_TTL_HOURS=24
+# QUEUE_CONCURRENCY=3
 # ALLOW_CUSTOM_PROVIDER_HOSTS=false
 # TRUST_PROXY=
 # RETENTION_COMPLETED_JOBS_HOURS=24
@@ -88,7 +89,9 @@ Jira and Freshworks credentials (named connections on the dashboard's Connection
 
 For isolated local development only, set `HOST=127.0.0.1` and `ALLOW_INSECURE_LOCAL=true`. This bypass is rejected on non-loopback bind addresses. Docker deployments require the management token.
 
-Run **one server process per database file**. Startup recovers interrupted queue jobs and marks interrupted migrations failed; do not share the database between replicas. SIGINT/SIGTERM drains the active queue job, cancels further migration items, and waits for in-flight migration operations before closing SQLite. Compose allows five minutes for shutdown, but the process itself waits at most 60 s for background work and then exits with code 1; interrupted jobs are requeued at the next startup and creation markers cover in-flight creations. Remote operations still have an ambiguity window if a provider accepts a write but the response is lost; monitor recovered work for duplicates.
+`QUEUE_CONCURRENCY` (default 3, `1`–`10`) is how many queue jobs run at once. The running jobs share each provider site's rate limit: the clients pace themselves per site, so on a throttled site each job takes longer, several jobs can meet the same HTTP 429, and request-heavy jobs come closer to the 15-minute job watchdog. Each attachment transfer buffers up to 25 MB, so peak memory grows with the value. Lower it (or set `1`, one job at a time as before) for low rate-limit plans (Jira Cloud Free, trial Freshworks plans) or small containers.
+
+Run **one server process per database file**. Startup recovers interrupted queue jobs and marks interrupted migrations failed; do not share the database between replicas. SIGINT/SIGTERM stops every queue slot from claiming at once, waits for all running queue jobs (up to `QUEUE_CONCURRENCY`), cancels further migration items, and waits for in-flight migration operations before closing SQLite. Compose allows five minutes for shutdown, but the process itself waits at most 60 s for the slowest running job and other background work and then exits with code 1; interrupted jobs are requeued at the next startup and creation markers cover in-flight creations. Remote operations still have an ambiguity window if a provider accepts a write but the response is lost; monitor recovered work for duplicates.
 
 ---
 
@@ -262,6 +265,7 @@ services:
       - LOG_LEVEL=${LOG_LEVEL:-info}
       - MANAGEMENT_API_TOKEN=${MANAGEMENT_API_TOKEN:?Set MANAGEMENT_API_TOKEN}
       - SESSION_TTL_HOURS=${SESSION_TTL_HOURS:-24}
+      - QUEUE_CONCURRENCY=${QUEUE_CONCURRENCY:-3}
       - SETTINGS_ENCRYPTION_KEY=${SETTINGS_ENCRYPTION_KEY:-}
       - TRUST_PROXY=${TRUST_PROXY:-}
       - ALLOW_CUSTOM_PROVIDER_HOSTS=${ALLOW_CUSTOM_PROVIDER_HOSTS:-false}
@@ -300,7 +304,11 @@ docker compose pull
 docker compose up -d
 ```
 
-Before upgrading across minor or major versions, review [CHANGELOG.md](../CHANGELOG.md) for upgrade notes and ensure a recent SQLite backup exists in `./data/backups/`. To roll back, point `image:` at the previous version tag (and restore the matching backup if a schema migration ran).
+Before upgrading across minor or major versions, review [CHANGELOG.md](../CHANGELOG.md) for upgrade notes and ensure a recent SQLite backup exists in `./data/backups/`. To roll back, point `image:` at the previous version tag (and restore the matching backup if a schema migration ran). When rolling back from a release with the concurrent queue (JFSHD-124) to an earlier one, run this first, with the service stopped, so the older build claims the waiting jobs in its own order (it would otherwise run the jobs written by the newer build, tiers 10–40, after its own `0`/`1` jobs):
+
+```bash
+sqlite3 ./data/sync.db "UPDATE queue_jobs SET priority = CASE WHEN priority <= 20 THEN 0 ELSE 1 END WHERE priority >= 10;"
+```
 
 ---
 
@@ -349,7 +357,7 @@ Suggested alerts:
 - `sync_hub_polling_error == 1 and on(integration_id) sync_hub_integration_active == 1` - a polling cycle of an active integration is failing (for longer than a few minutes).
 - `sync_hub_queue_jobs{status="FAILED"} > 0` - failed jobs need attention (retry from the dashboard or `POST /api/queue/retry-all`).
 - `sync_hub_queue_oldest_due_job_age_seconds > 900 unless on() (sync_hub_maintenance_paused == 1 or time() - sync_hub_maintenance_resumed_timestamp_seconds < 900)` - the queue is stuck (jobs of a rate-limited site are parked, not due, so a rate-limit pause does not trigger it; the `unless` keeps a [maintenance pause](#maintenance-windows) quiet, and the 15 minutes after its resume while the backlog drains, the same grace health gives).
-- `increase(sync_hub_rate_limit_pauses_total[30m]) > 10` - a provider keeps rate limiting that connection's site (pick the threshold for your traffic; the remaining-seconds gauge drops to 0 between pauses, so it is not suited to a `for:` duration).
+- `increase(sync_hub_rate_limit_pauses_total[30m]) > 10` - a provider keeps rate limiting that connection's site (pick the threshold for your traffic; with `QUEUE_CONCURRENCY` above 1, several running jobs can each meet and count the same throttling event; the remaining-seconds gauge drops to 0 between pauses, so it is not suited to a `for:` duration).
 - `(time() - sync_hub_polling_last_success_timestamp_seconds > 900) and on(integration_id) sync_hub_integration_active == 1 unless on() (time() - sync_hub_maintenance_resumed_timestamp_seconds < 900)` - polling stalled. The join skips disabled integrations, integrations without connections, those outside their UTC operating schedule, where polling deliberately does not run, and every integration while sync is paused for maintenance; the `unless` gives the first catch-up cycles 15 minutes after a resume (health uses its own polling grace, max(3 × interval, 600 s) counted from the resume).
 
 See the [API reference](api-reference.md#get-apimetrics) for all metrics.
@@ -369,7 +377,7 @@ curl -H "Authorization: Bearer $MANAGEMENT_API_TOKEN" -H "Content-Type: applicat
   -X POST http://localhost:3000/api/settings/maintenance -d '{"paused": true}'
 ```
 
-1. Polling, the queue worker and historical migrations hold, and an amber banner on every dashboard tab shows since when. A queue job or a migration item that was running finishes first: a running migration finishes the item it is on (with its comments, attachments and sub-tasks) and then waits, and `queue.processing` does not count it. If no write may happen any more, wait until `queue.processing` in `GET /api/health/details` is 0, and do not run a historical migration across the window: no field shows a migration item in flight. `processedItems` changes only after an item's whole sync has finished, and a cancel marks the task `CANCELLED` at once while the item already being synced still completes its writes, so neither proves that writing has stopped. Cancel running migrations well before the window, or let them finish first.
+1. Polling, the queue worker and historical migrations hold, and an amber banner on every dashboard tab shows since when. The queue jobs (up to `QUEUE_CONCURRENCY`) and a migration item that were running finish first: a running migration finishes the item it is on (with its comments, attachments and sub-tasks) and then waits, and `queue.processing` does not count it. If no write may happen any more, wait until `queue.processing` in `GET /api/health/details` is 0, and do not run a historical migration across the window: no field shows a migration item in flight. `processedItems` changes only after an item's whole sync has finished, and a cancel marks the task `CANCELLED` at once while the item already being synced still completes its writes, so neither proves that writing has stopped. Cancel running migrations well before the window, or let them finish first.
 2. Waiting jobs use no retry attempts and nothing fails, so no failure alerts are sent. Manual pushes, resyncs, retries and manual sync are accepted and queued. Poll Now, starting a migration and linking an existing pair with pairing artifacts (the dashboard's default) are refused with 409, because the artifacts would be written to Jira and Freshworks at once; link without pairing artifacts, or after the resume. Health stays `ok`, `sync_hub_maintenance_paused` is 1 and `sync_hub_integration_active` is 0, which keeps the suggested alerts above quiet.
 3. The pause is stored in the database, so restarts keep it (the log says `Sync is paused for maintenance` at startup).
 4. Resume with **Resume sync** (banner or Settings) or `{"paused": false}`. Polling checkpoints did not move, so the first cycle reads the whole paused window, and the queue drains its backlog; health counts staleness and the queue wait from the resume. The raw metrics do not: the suggested alerts stay quiet for 15 minutes through `sync_hub_maintenance_resumed_timestamp_seconds`; alert rules of your own built on `sync_hub_queue_oldest_due_job_age_seconds` or `sync_hub_polling_last_success_timestamp_seconds` need the same `unless`.

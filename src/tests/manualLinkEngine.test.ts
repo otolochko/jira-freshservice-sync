@@ -1,6 +1,7 @@
 import test, { type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import { QueueWorker } from '../services/queue/queueWorker.js';
+import { QUEUE_PRIORITY } from '../db/database.js';
 import { ManualLinkError, ManualLinkService, type ManualLinkRequest } from '../services/sync/manualLinkService.js';
 import { descriptionToAdf, textToAdf } from '../services/jira/adfHelper.js';
 import type { FieldMapping, FreshTicket, IntegrationRule } from '../types/index.js';
@@ -154,8 +155,8 @@ function manualLinkScenario(t: TestContext, options: Options = {}) {
   const pollFresh = () => s.engine.handleFreshEvent({ triggerSource: 'POLLING', integrationId: rule.id, ticket: { id: s.ticket.id } });
   /** The linked-record sweep: background POLL_SYNC jobs for both records, processed by the real queue worker. */
   const sweep = async () => {
-    s.db.enqueuePollingEntities(rule.id, 'JIRA_TO_FRESH', [issue.key], { background: true });
-    s.db.enqueuePollingEntities(rule.id, 'FRESH_TO_JIRA', [s.ticket.id], { background: true });
+    s.db.enqueuePollingEntities(rule.id, 'JIRA_TO_FRESH', [issue.key], { priority: QUEUE_PRIORITY.SWEEP });
+    s.db.enqueuePollingEntities(rule.id, 'FRESH_TO_JIRA', [s.ticket.id], { priority: QUEUE_PRIORITY.SWEEP });
     return runQueue();
   };
   const reset = () => { writes.length = 0; uploads.length = 0; downloads.length = 0; };

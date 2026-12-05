@@ -198,6 +198,41 @@ for (const [provider, status] of [['jiraError', 503], ['freshError', 429]] as co
   });
 }
 
+test('JFSHD-124: the probe and the clear run under the pair lock; while another run holds the pair the mark stays', async t => {
+  const w = world(t);
+  await w.markedPair('fresh');
+  w.state.freshGone = false; // the ticket can be read again
+  let probes = 0;
+  const realProbe = w.engine.linkRecordsReadable.bind(w.engine);
+  w.engine.linkRecordsReadable = async (link: any) => {
+    probes++;
+    assert.ok(w.engine.activeLocks.has(`link:${link.id}`), 'the probe runs while the worker holds the pair lock');
+    return realProbe(link);
+  };
+  // Another run (an API operation, a sub-task job, a slot's job of the pair) takes the pair right after the handler
+  // released it, before the worker's probe.
+  const realHandle = w.engine.handleJiraEvent.bind(w.engine);
+  let release!: () => void;
+  const open = new Promise<void>(resolve => { release = resolve; });
+  let holder: Promise<unknown> | undefined;
+  w.engine.handleJiraEvent = async (event: any) => {
+    const result = await realHandle(event);
+    holder = w.engine.withLinkLock('link', () => open);
+    return result;
+  };
+  assert.equal((await w.fromJira()).status, 'COMPLETED');
+  assert.equal(probes, 0, 'no probe while another run holds the pair');
+  assert.ok(w.mark(), 'the mark stays for a later completed job');
+
+  w.engine.handleJiraEvent = realHandle;
+  release();
+  await holder;
+  assert.equal((await w.fromJira()).status, 'COMPLETED');
+  assert.equal(probes, 1);
+  assert.equal(w.mark(), null, 'the next completed job clears it under the pair lock');
+  assert.equal(w.engine.activeLocks.size, 0);
+});
+
 test('the probe uses the pair\'s own rule, not the rule of the completed job', async t => {
   const w = world(t);
   await w.markedPair('fresh');

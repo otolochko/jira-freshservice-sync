@@ -581,6 +581,11 @@ export interface QueueJob {
   scheduledAt?: string;
   createdAt: string;
   updatedAt: string;
+  /** Tier (`QUEUE_PRIORITY`, lower is claimed first); set by a claim, optional when queuing. */
+  priority?: number;
+  /** Set by a claim: the job's dedup key and the integration column (null when the payload has none). */
+  dedupKey?: string | null;
+  integrationId?: string | null;
 }
 
 /**

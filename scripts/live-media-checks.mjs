@@ -571,8 +571,9 @@ export async function imageNextToTextScenario({ jira, fresh, freshPlatform, rule
     if (!source?.textBefore.trim() || !source.textAfter.trim()) throw new MediaFixtureError('MEDIA_SOURCE_SHAPE_MISSING', true);
     await fresh.updateTicket(ticketId, { tags: [mediaGates.freshTag] });
     detail.phase = 'fresh_description_sync';
-    // The polling step counts every job of the pair that finishes from here on except the creation job itself: the
-    // worker runs one job at a time, so a poll queued during the creation can finish before `manual` sees it complete.
+    // The polling step counts every job of the pair that finishes from here on except the creation job itself: a poll
+    // of the record queued during the creation waits for it and runs right after it, so it can finish before `manual`
+    // sees the creation complete.
     const creationFrom = Date.now();
     const finishedBefore = new Set([...await listJobs('COMPLETED', 1), ...await listJobs('FAILED', 1)].map(job => job.id));
     const creationJobId = await manual({ freshTicketId: ticketId });

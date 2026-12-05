@@ -95,7 +95,7 @@ flowchart TB
 **Data Flow:**
 1. **Polling Service** periodically checks Jira and Freshworks for new or updated records using stored checkpoints
 2. **Discovered changes** are enqueued as jobs in SQLite with durability guarantees
-3. **Queue Worker** processes jobs with automatic retries, exponential backoff, and per-site 429 rate limit handling
+3. **Queue Worker** runs up to `QUEUE_CONCURRENCY` jobs at once (default 3), manual work first and rules taking turns, with automatic retries, exponential backoff, and per-site 429 rate limit handling
 4. **Sync Engine** applies field mappings, resolves conflicts, prevents loops, and performs bidirectional synchronization
 5. **Alert Service** sends notifications to Slack, Teams, Discord, Opsgenie, or webhooks on failures or important events
 
@@ -149,7 +149,7 @@ flowchart LR
 | **Frontend** | Alpine.js, Tailwind CSS, Geist fonts, Lucide icons, Font Awesome Brands (vendored, no CDN) | `public/index.html`, `src/web/`, `public/vendor/` | Single-page dashboard: KPIs and activity charts, the Inbox of failed and blocked work, setup wizard, integration rules and mappings, sync links with per-pair details, queue, logs, alerts, a command palette (`Ctrl+K` / `⌘K`), error hints, a Local/UTC date switch and an Auto-refresh switch. Tailwind is compiled to `public/tailwind.css` by `npm run build:css`; the typed browser code in `src/web/` is bundled by esbuild into `public/assets/` by `npm run build:web` |
 | **HTTP server** | Fastify v5, `@fastify/static`, Pino | `src/server.ts` | Serves the static dashboard (unknown non-API paths fall back to `index.html`), registers the API under `/api`, starts the workers, purges old data, drains everything on `SIGTERM` |
 | **Management API** | Fastify routes, Zod | `src/routes/api.ts` | Connections, settings, backups, observability, integrations, links, queue, migration, logs, alerts. Session-cookie or Bearer-token check with failed-auth throttling; `GET /api/health`, `POST /api/login`, and `POST /api/logout` are exempt from prior auth |
-| **Background workers** | `setTimeout` loops inside the process | `src/services/polling/`, `src/services/queue/`, `src/services/migration/` | `PollingService` discovers changes and enqueues jobs; `QueueWorker` claims and executes them with retries/backoff/per-site 429 parking; `MigrationEngine` runs bulk backfills |
+| **Background workers** | `setTimeout` loops inside the process | `src/services/polling/`, `src/services/queue/`, `src/services/migration/` | `PollingService` discovers changes and enqueues jobs; `QueueWorker` claims and executes them in `QUEUE_CONCURRENCY` slots (priority tiers, fair across rules) with retries/backoff/per-site 429 parking; `MigrationEngine` runs bulk backfills |
 | **Sync core** | TypeScript modules | `src/services/sync/` | Field/status/priority/user mapping, conflict policy, anti-loop checks, comments, attachments, inline images, subtasks |
 | **Provider clients** | Axios, `form-data` | `src/services/jira/`, `src/services/freshservice/`, `src/services/notifications/` | Jira REST v3, Freshworks REST v2, alert webhooks; SSRF-safe attachment downloads in `src/services/http/` |
 | **Storage** | SQLite via `better-sqlite3` (synchronous, WAL) | `src/db/` | Connections and settings (optionally AES-256-GCM encrypted), rules, links, queue, checkpoints, logs |
@@ -230,6 +230,7 @@ All synchronization state, configuration, and history are stored in a **SQLite d
 |---|---|---|---|
 | `MANAGEMENT_API_TOKEN` | ✅ Yes | - | Secret token for dashboard login and REST API authentication (unless `ALLOW_INSECURE_LOCAL=true` on loopback) |
 | `SESSION_TTL_HOURS` | No | `24` | Dashboard `HttpOnly` session cookie lifetime in hours (`1`–`168`) |
+| `QUEUE_CONCURRENCY` | No | `3` | Queue jobs run at once (`1`–`10`). The jobs share each provider site's rate limit and each attachment transfer buffers up to 25 MB, so lower it for low rate-limit plans or small containers |
 | `SETTINGS_ENCRYPTION_KEY` | No (recommended) | - | Encrypts `connections.config` and `notification_config` at rest using AES-256-GCM |
 | `PORT` | No | `3000` | HTTP server port |
 | `HOST` | No | `0.0.0.0` | HTTP server bind address |
@@ -365,7 +366,7 @@ src/
 │   ├── polling/
 │   │   └── pollingService.ts          # Scheduled incremental discovery
 │   ├── queue/
-│   │   ├── queueWorker.ts             # Background SQLite queue with retries
+│   │   ├── queueWorker.ts             # Background SQLite queue: concurrent slots, fair claims, retries
 │   │   ├── errorClassifier.ts         # HTTP/network error classification
 │   │   └── rateLimitPause.ts          # Per-site 429 pauses and header-based request pacing
 │   ├── migration/

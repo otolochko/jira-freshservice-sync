@@ -1,10 +1,11 @@
 import crypto from 'node:crypto';
-import { AppDatabase, ConnectionUnreadableError } from '../../db/database.js';
-import type { IntegrationRule, SyncLink } from '../../types/index.js';
+import { AppDatabase, ConnectionUnreadableError, QUEUE_PRIORITY, type ClaimFairness, type RunningJob } from '../../db/database.js';
+import type { IntegrationRule, QueueJob, SyncLink } from '../../types/index.js';
 import { SyncEngine } from '../sync/syncEngine.js';
 import { AlertService } from '../notifications/alertService.js';
 import { classifySyncError, isAuthErrorMessage } from './errorClassifier.js';
 import { ScheduleDeferredError } from '../sync/scheduleHelper.js';
+import { RecordBusyError } from '../sync/handlerSteps.js';
 import { serializeErrorSafely } from '../http/logSafety.js';
 import { MAX_RATE_LIMIT_PAUSE_SEC, RateLimitPause, applyRateLimit, parkPausedJobs, rateLimitedConnections } from './rateLimitPause.js';
 
@@ -20,6 +21,20 @@ const OUTAGE_CATEGORIES = new Set(['UPSTREAM_OUTAGE', 'NETWORK_ERROR', 'AUTH']);
 /** Longest a job may run: the watchdog then terminates the process, so no running job holds a reservation longer. */
 export const DEFAULT_JOB_TIMEOUT_MS = 15 * 60 * 1000;
 const MISSING_CONNECTION_DELAY_MS = 60_000;
+/** A job whose record another run holds waits 5 s, doubling per consecutive wait up to a minute (plus up to 1 s jitter). */
+const BUSY_BASE_DELAY_MS = 5_000;
+const BUSY_MAX_DELAY_MS = 60_000;
+
+export const DEFAULT_QUEUE_CONCURRENCY = 3;
+export const MIN_QUEUE_CONCURRENCY = 1;
+export const MAX_QUEUE_CONCURRENCY = 10;
+
+/** Parses `QUEUE_CONCURRENCY` (jobs run at once, 1–10, default 3); a value that is not a positive number gives the default. */
+export function queueConcurrency(rawValue: string | undefined = process.env.QUEUE_CONCURRENCY): number {
+  const value = Number(rawValue);
+  if (!Number.isFinite(value) || value <= 0) return DEFAULT_QUEUE_CONCURRENCY;
+  return Math.min(MAX_QUEUE_CONCURRENCY, Math.max(MIN_QUEUE_CONCURRENCY, Math.floor(value)));
+}
 
 export type JobOutcome = 'completed' | 'failed' | 'retried' | 'deferred';
 
@@ -28,6 +43,14 @@ export interface QueueWorkerOptions {
   terminate?: () => void;
   /** The maintenance pause: while it returns true no job is claimed (default: never paused). */
   isPaused?: () => boolean;
+  /** Jobs run at once, each in its own slot (1–10; default 1, the server passes `QUEUE_CONCURRENCY`). */
+  concurrency?: number;
+}
+
+/** One job at a time: the timer of its next claim, or the run in progress. */
+interface Slot {
+  timer: NodeJS.Timeout | null;
+  running: Promise<void> | null;
 }
 
 export class QueueWorker {
@@ -35,9 +58,21 @@ export class QueueWorker {
   private syncEngine: SyncEngine;
   private alertService: AlertService;
   private isRunning: boolean = false;
-  private timer: NodeJS.Timeout | null = null;
   private pollIntervalMs: number;
-  private activeJob: Promise<boolean> | null = null;
+  private readonly concurrency: number;
+  private readonly slots: Slot[];
+  /** Jobs in progress, by id, as the fair claim weighs them. */
+  private readonly running = new Map<string, RunningJob>();
+  /** Claim sequence number of the last job claimed per integration (`''`: none), for round-robin claiming. */
+  private readonly lastClaimed = new Map<string, number>();
+  private claimSequence = 0;
+  /**
+   * Jobs postponed because another run held their record: consecutive waits, the time they were told to wait in total
+   * (time spent unclaimable for other reasons, such as a pause or a backlog, does not count), and the last update.
+   */
+  private readonly busyWaits = new Map<string, { count: number; waitedMs: number; touched: number }>();
+  /** Jobs whose run in progress ended in a busy wait (deferred or expired), so their wait record stays. */
+  private readonly busyRuns = new Set<string>();
   private readonly rateLimitPause: RateLimitPause;
   private unhealthy = false;
   private readonly jobTimeoutMs: number;
@@ -64,6 +99,11 @@ export class QueueWorker {
     if (!Number.isFinite(this.jobTimeoutMs) || this.jobTimeoutMs <= 0) throw new RangeError('jobTimeoutMs must be positive and finite');
     this.terminate = options.terminate ?? (() => process.exit(1));
     this.isPaused = options.isPaused ?? (() => false);
+    this.concurrency = options.concurrency ?? 1;
+    if (!Number.isInteger(this.concurrency) || this.concurrency < MIN_QUEUE_CONCURRENCY || this.concurrency > MAX_QUEUE_CONCURRENCY) {
+      throw new RangeError(`concurrency must be an integer from ${MIN_QUEUE_CONCURRENCY} to ${MAX_QUEUE_CONCURRENCY}`);
+    }
+    this.slots = Array.from({ length: this.concurrency }, () => ({ timer: null, running: null }));
     this.watchdogStopped = new Promise(resolve => { this.signalWatchdogStopped = resolve; });
   }
 
@@ -83,38 +123,61 @@ export class QueueWorker {
     this.outcomes.set(key, (this.outcomes.get(key) ?? 0) + 1);
   }
 
+  /** Starts every slot that is idle; a slot still finishing a job from before a stop() goes on by itself. */
   start(): void {
     if (this.isRunning || this.unhealthy) return;
     this.isRunning = true;
-    this.scheduleNextTick();
+    for (const slot of this.slots) if (!slot.timer && !slot.running) this.arm(slot, this.pollIntervalMs);
   }
 
+  /** Stops claiming in every slot at once, then waits for the running jobs (or a watchdog trip). */
   async stop(): Promise<void> {
     this.isRunning = false;
-    if (this.timer) {
-      clearTimeout(this.timer);
-      this.timer = null;
+    for (const slot of this.slots) {
+      if (slot.timer) clearTimeout(slot.timer);
+      slot.timer = null;
     }
-    if (this.activeJob) await Promise.race([this.activeJob, this.watchdogStopped]);
+    const running = this.slots.map(slot => slot.running).filter((run): run is Promise<void> => run !== null);
+    if (running.length) await Promise.race([Promise.all(running), this.watchdogStopped]);
   }
 
-  private scheduleNextTick(delayMs = this.pollIntervalMs): void {
+  /**
+   * Arms a slot's next claim. Called only from start() and from the slot's own continuation, never from code that runs
+   * inside a job: a timer carries the async context it was created in, and withLogRun joins an active run, so every later
+   * job of the slot would log under that job's run.
+   */
+  private arm(slot: Slot, delayMs: number): void {
     if (!this.isRunning) return;
-    // eslint-disable-next-line @typescript-eslint/no-misused-promises -- timer callback; the tick handles its own errors
-    this.timer = setTimeout(async () => {
-      this.timer = null;
-      this.activeJob = this.processNext();
-      let processed = false;
-      try {
-        processed = await this.activeJob;
-      } catch (err) {
-        // Database/notification failures must not terminate the polling loop.
-        console.error('Queue worker processing failed', serializeErrorSafely(err));
-      } finally {
-        this.activeJob = null;
-        this.scheduleNextTick(processed ? 0 : this.pollIntervalMs);
-      }
+    slot.timer = setTimeout(() => {
+      slot.timer = null;
+      if (this.isRunning) slot.running = this.runSlot(slot);
     }, delayMs);
+  }
+
+  /** One claim and its job; never rejects. Goes straight on after a job, or waits the poll interval when idle. */
+  private async runSlot(slot: Slot): Promise<void> {
+    let processed = false;
+    try {
+      processed = await this.processNext();
+    } catch (err) {
+      // Database/notification failures must not terminate the polling loop.
+      console.error('Queue worker processing failed', serializeErrorSafely(err));
+    } finally {
+      slot.running = null;
+      this.arm(slot, processed ? 0 : this.pollIntervalMs);
+    }
+  }
+
+  /**
+   * The worker's side of a fair claim: its running jobs, its round-robin history, and at most N - 1 background jobs at
+   * once, so with two or more slots a manual or discovery job always finds a slot free of sweeps and bulk resyncs.
+   */
+  private claimFairness(): ClaimFairness {
+    return {
+      running: [...this.running.values()],
+      lastClaimed: this.lastClaimed,
+      maxBackground: this.concurrency > 1 ? this.concurrency - 1 : undefined
+    };
   }
 
   /** The link a job's record belongs to, if it is linked. */
@@ -150,15 +213,29 @@ export class QueueWorker {
       ? 'Jira or Freshworks connection is unavailable' : 'No Jira/Freshworks connection assigned';
   }
 
+  /** Claims one job and runs it; false when nothing was claimed (or the job was abandoned to the watchdog). */
   private async processNext(): Promise<boolean> {
     // The maintenance pause holds jobs before the claim: no attempt is used and no outcome counted; a running job finishes.
     if (this.isPaused()) return false;
-    const job = this.db.claimNextJob();
+    const job = this.db.claimNextJob(this.claimFairness());
     if (!job) return false;
+    this.lastClaimed.set(job.integrationId ?? '', ++this.claimSequence);
+    this.running.set(job.id, { integrationId: job.integrationId ?? null, dedupKey: job.dedupKey ?? null, priority: job.priority ?? QUEUE_PRIORITY.DISCOVERY });
+    try {
+      return await this.runJob(job);
+    } finally {
+      this.running.delete(job.id);
+      // Any outcome other than another busy wait ends the job's wait.
+      if (!this.busyRuns.delete(job.id)) this.busyWaits.delete(job.id);
+    }
+  }
 
+  private async runJob(job: QueueJob): Promise<boolean> {
     let timedOut = false;
     const watchdog = setTimeout(() => {
       timedOut = true;
+      // Each slot has its own watchdog; the first trip stops the worker and the process.
+      if (this.unhealthy) return;
       this.unhealthy = true;
       this.isRunning = false;
       console.error(`Queue job ${job.id} exceeded its watchdog timeout; terminating worker`);
@@ -228,17 +305,20 @@ export class QueueWorker {
       }
 
       if (timedOut) return false;
-      // A job can complete without reaching the other record, so the mark is cleared only after both were read.
+      // A job can complete without reaching the other record, so the mark is cleared only after both were read. Under the
+      // pair's lock, so a run of the pair in another slot cannot save a copy of the link read before the clear. While
+      // another run holds it the mark stays, for a later completed job of the pair to clear.
       const synced = this.linkOf(job.payload);
       if (synced?.metadata?.missingRemote) {
-        let readable = false;
         try {
-          readable = await this.syncEngine.linkRecordsReadable(synced);
+          await this.syncEngine.withLinkLock(synced.id, async () => {
+            const readable = await this.syncEngine.linkRecordsReadable(synced);
+            if (readable && !timedOut) this.db.setSyncLinkMissingRemote(synced.id, null);
+          });
         } catch (err) {
           console.warn(`Could not verify the records of link ${synced.id}; it stays marked as missing`, serializeErrorSafely(err));
         }
         if (timedOut) return false;
-        if (readable) this.db.setSyncLinkMissingRemote(synced.id, null);
       }
       clearTimeout(watchdog);
       this.db.completeJob(job.id);
@@ -250,6 +330,27 @@ export class QueueWorker {
         this.db.postponeJob(job.id, err.nextAvailable, err.message);
         this.countOutcome(job.type, 'deferred');
         return false;
+      }
+      // Another run holds the record, or wrote it while this run read it: wait for it without consuming an attempt (only
+      // reads happened), longer after each consecutive wait. Once the job was told to wait longer in total than any run
+      // lasts (twice the watchdog), a lock nobody releases is the likelier cause, so it takes the normal retry path and ends
+      // FAILED with an alert.
+      if (err instanceof RecordBusyError) {
+        const now = Date.now();
+        // Records of jobs deleted while they waited (unlink, rule delete) are dropped once nothing touched them for long.
+        for (const [id, old] of this.busyWaits) if (now - old.touched > 6 * this.jobTimeoutMs) this.busyWaits.delete(id);
+        const wait = this.busyWaits.get(job.id) ?? { count: 0, waitedMs: 0, touched: now };
+        wait.touched = now;
+        this.busyWaits.set(job.id, wait);
+        this.busyRuns.add(job.id);
+        if (wait.waitedMs < 2 * this.jobTimeoutMs) {
+          wait.count++;
+          const delayMs = Math.min(BUSY_MAX_DELAY_MS, BUSY_BASE_DELAY_MS * 2 ** (wait.count - 1)) + Math.floor(Math.random() * 1000);
+          wait.waitedMs += delayMs;
+          this.db.postponeJob(job.id, new Date(now + delayMs), 'Waiting for another sync of the same record');
+          this.countOutcome(job.type, 'deferred');
+          return true;
+        }
       }
 
       const classification = classifySyncError(err);

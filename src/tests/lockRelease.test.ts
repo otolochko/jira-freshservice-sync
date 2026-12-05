@@ -118,7 +118,7 @@ test('Jira handler releases the new-record lock after a failed create', async t 
   const f = fixture(t, false);
   f.hooks.createTicket.push(async () => { throw rejection(); });
   await assert.rejects(f.jiraEvent(), /Provider rejected 400/);
-  assert.equal(f.engine.activeLocks.has('jira:P-1'), false);
+  assert.equal(f.engine.activeLocks.size, 0);
   assert.equal(await f.jiraEvent(), true);
   assert.equal(f.calls.createTicket, 2);
 });
@@ -136,7 +136,7 @@ test('Freshworks handler releases the new-record lock after a failed create', as
   const f = fixture(t, false);
   f.hooks.createIssue.push(async () => { throw rejection(); });
   await assert.rejects(f.freshEvent(), /Provider rejected 400/);
-  assert.equal(f.engine.activeLocks.has('fresh:1'), false);
+  assert.equal(f.engine.activeLocks.size, 0);
   assert.equal(await f.freshEvent(), true);
   assert.equal(f.calls.createIssue, 2);
 });

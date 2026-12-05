@@ -4,7 +4,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import Database from 'better-sqlite3';
-import { AppDatabase, DEFAULT_LINKED_SWEEP } from '../db/database.js';
+import { AppDatabase, DEFAULT_LINKED_SWEEP, QUEUE_PRIORITY } from '../db/database.js';
 import { PollingService } from '../services/polling/pollingService.js';
 import { SyncEngine } from '../services/sync/syncEngine.js';
 import { isClosedLink, linkState, pendingWork, recordJiraWrite } from '../services/sync/linkSnapshots.js';
@@ -172,7 +172,7 @@ function sweepFixture(t: TestContext, overrides: Partial<IntegrationRule> = {}) 
     await polling.runOnce();
     const after = db.getPollingStates()[0];
     const jobs = raw.prepare('SELECT payload, priority FROM queue_jobs ORDER BY rowid').all() as Array<{ payload: string; priority: number }>;
-    assert.ok(jobs.every(job => job.priority === 1), 'sweep jobs are background work');
+    assert.ok(jobs.every(job => job.priority === QUEUE_PRIORITY.SWEEP), 'sweep jobs are background work');
     return {
       keys: jobs.map(job => JSON.parse(job.payload).jiraKey as string),
       activeSwept: after.lastReconciledAt !== before.lastReconciledAt,

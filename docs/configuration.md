@@ -22,6 +22,7 @@ Runtime infrastructure parameters are loaded at process startup using `dotenv` i
 | `NODE_ENV` | String | Unset | Only `production` disables pretty logging; other values use `pino-pretty`. |
 | `MANAGEMENT_API_TOKEN` | String | None | Required management secret for dashboard login and `Authorization: Bearer` API requests except `GET /api/health`. |
 | `SESSION_TTL_HOURS` | Number | `24` | Lifetime of dashboard `HttpOnly` session cookies in hours (`1`–`168`). Invalid or non-positive values fall back to `24`. |
+| `QUEUE_CONCURRENCY` | Number | `3` | Queue jobs run at once (`1`–`10`). A value that is not a positive number uses `3`; fractions are rounded down and values above `10` use `10`. The running jobs share each site's provider rate limit (the clients pace themselves per site, so each job on a throttled site takes longer) and each attachment transfer buffers up to 25 MB in memory, so lower it for low rate-limit plans or small containers; `1` restores one job at a time. See [Project Pitfalls §35](project-pitfalls.md). |
 | `SETTINGS_ENCRYPTION_KEY` | String | Unset | Optional but recommended. Any long random string (e.g. `openssl rand -base64 48`); encrypts the connection credentials (`connections.config`) and the `notification_config` setting at rest. See section 2. |
 | `TRUST_PROXY` | String | Unset | Set only behind a reverse proxy or tunnel: the proxy's IP/CIDR as seen by the service (comma-separated), or `true` if the port is reachable only through the proxy. Makes the failed-login limiter use the real client address from `X-Forwarded-For` and lets HTTPS `Secure` cookies and `Origin` checks honor `X-Forwarded-Proto` / `X-Forwarded-Host`. |
 | `RETENTION_COMPLETED_JOBS_HOURS` | Number | `24` | Age after which COMPLETED queue jobs are purged. Invalid or non-positive values use the default. |
@@ -238,7 +239,7 @@ Create via `POST /api/notifications` (edit via `PUT /api/notifications/:id`):
 
 `{ "paused": true, "since": "2026-11-05T14:00:00.000Z", "resumedAt": null }`, set from Settings → Maintenance pause (or the **Resume sync** button of the dashboard banner) or `POST /api/settings/maintenance` with `{ "paused": true }` or `{ "paused": false }`. Not a secret and never encrypted.
 
-- While paused, polling starts no pass, the queue worker claims no job and historical migrations wait before their next page or item (an item already being synced finishes, like a running queue job); starting a migration returns 409 (a dry run is allowed). Rules keep their `enabled` flag.
+- While paused, polling starts no pass, the queue worker claims no job and historical migrations wait before their next page or item (an item already being synced finishes, like the running queue jobs); starting a migration returns 409 (a dry run is allowed). Rules keep their `enabled` flag.
 - Manual pushes, resyncs, retries, manual sync, creation-intent resolutions and rejections and the initial sync of a manual link are accepted and wait in the queue. Waiting jobs use no attempts, and polling checkpoints do not move, so the first cycle after the resume catches up the paused window. Poll Now (`POST /api/integrations/:id/poll`) is refused with 409 instead, and so is a manual link with pairing artifacts (the default), whose artifacts are written to Jira and Freshworks inside the request; a link without them is accepted.
 - `since` is when the current pause began; `resumedAt` is when the last pause ended (health counts polling and queue waits from it after a resume).
 - Read on every check: a pause or resume applies at once and survives restarts. A missing or invalid row means not paused.
@@ -660,7 +661,7 @@ Outside the operating window, `ScheduleDeferredError` causes the queue to postpo
 
 See [Scheduled Synchronization](polling.md) for automatic discovery, checkpoints, and linked-record sweeps. Initial activation picks up recent changes; historical backfill remains a separate migration action.
 
-`POST /api/integrations/:id/resync` explicitly scans existing links using the conflict policy to choose a source. It returns immediately with `{ total, queued, alreadyQueued }` after queuing one background `RESYNC_LINK` job per link. See [Sync Engine](sync-engine.md#16-operating-schedule--reconciliation).
+`POST /api/integrations/:id/resync` explicitly scans existing links using the conflict policy to choose a source. It returns immediately with `{ total, queued, alreadyQueued }` after queuing one `RESYNC_LINK` job per link in the `RESYNC` queue tier (after manual and discovery work, before linked-record sweeps). See [Sync Engine](sync-engine.md#16-operating-schedule--reconciliation).
 
 `POST /api/integrations/:id/poll` (the **Poll now** button of a rule row) runs the rule's next discovery cycle now instead of after `pollingIntervalSeconds`. Unlike manual sync it does not bypass the operating window: outside it the request returns 409 with the next window, and so it does for a disabled rule, missing connections or one that cannot be read, a rate-limited site or the maintenance pause. See [Scheduled Synchronization](polling.md#poll-now).
 
@@ -757,6 +758,9 @@ LOG_LEVEL=info
 
 # Required: generate a random management secret before starting.
 MANAGEMENT_API_TOKEN=
+# Optional: queue jobs run at once (1-10, default 3). Lower it for low provider rate-limit plans or small
+# containers: the jobs share each site's rate limit, and each attachment transfer can buffer up to 25 MB.
+# QUEUE_CONCURRENCY=3
 
 # Optional but recommended: encrypts the stored Jira/Freshworks connection credentials and notification webhook URL.
 # Use any long random string, e.g. `openssl rand -base64 48`. Existing credentials are encrypted on the next start.

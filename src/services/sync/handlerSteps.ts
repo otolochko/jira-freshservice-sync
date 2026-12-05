@@ -4,7 +4,7 @@ import type { JiraClient } from '../jira/jiraClient.js';
 import type { FreshClient } from '../freshservice/freshClient.js';
 import type { FreshTicket, IntegrationRule, JiraIssue, SyncEvent, SyncLink } from '../../types/index.js';
 import { adfToText, stripCreationMarkersAdf, stripCreationMarkersHtml } from '../jira/adfHelper.js';
-import { warnSwallowed } from './handlerContext.js';
+import { warnSwallowed, type SyncHandlerContext } from './handlerContext.js';
 import { InlineImageService } from './inlineImageService.js';
 import { isWithinSchedule, ScheduleDeferredError } from './scheduleHelper.js';
 import { classifyFreshField } from './fieldMapping.js';
@@ -61,6 +61,30 @@ export function skipSameSiteRecord(db: AppDatabase, event: SyncEvent, integratio
     status: 'SKIPPED', message: `SKIPPED: ${reason}` });
   reportDiagnostic(event, 'SKIPPED', reason);
   return true;
+}
+
+/**
+ * Another run holds the record's lock, or released it after this run read the record from the provider (so the copy may
+ * predate that run's writes). Thrown only before a handler has written anything; the queue worker postpones the job
+ * without consuming an attempt. The message keeps the prefix historical migration retries on.
+ */
+export class RecordBusyError extends Error {
+  constructor(readonly lockKey: string) {
+    super(`Sync already in progress for ${lockKey}`);
+    this.name = 'RecordBusyError';
+  }
+}
+
+/**
+ * Takes the lock keys a handler needs before it writes, all or none. `readMark` is the engine's lock mark taken before
+ * the source record was read: a key released since then means another run wrote the pair meanwhile, and a key held now
+ * means one is writing it. Either throws RecordBusyError, so the job is re-run with a fresh read.
+ */
+export function acquireRecordLocks(ctx: Pick<SyncHandlerContext, 'acquireLock' | 'lockBusySince'>, keys: string[], readMark: number): void {
+  const busy = keys.find(key => ctx.lockBusySince(key, readMark));
+  if (busy) throw new RecordBusyError(busy);
+  // No await since the check, so every key is free.
+  for (const key of keys) ctx.acquireLock(key);
 }
 
 /** Defers automatic work outside the rule's operating schedule; manual sync and migration bypass it. */

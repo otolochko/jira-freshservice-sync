@@ -9,7 +9,7 @@ import { retentionOptions } from './db/retention.js';
 import { maintenanceState } from './db/maintenance.js';
 import { BackupService, BackupInProgressError } from './db/backup.js';
 import { SyncEngine } from './services/sync/syncEngine.js';
-import { QueueWorker } from './services/queue/queueWorker.js';
+import { QueueWorker, queueConcurrency } from './services/queue/queueWorker.js';
 import { RateLimitPause } from './services/queue/rateLimitPause.js';
 import { MigrationEngine } from './services/migration/migrationEngine.js';
 import { AlertService } from './services/notifications/alertService.js';
@@ -88,7 +88,7 @@ async function bootstrap() {
   if (maintenance.paused) {
     fastify.log.warn({ since: maintenance.since }, 'Sync is paused for maintenance: polling, the queue worker and historical migrations hold until it is resumed');
   }
-  const queueWorker = new QueueWorker(db, syncEngine, alertService, undefined, { isPaused }, rateLimitPause);
+  const queueWorker = new QueueWorker(db, syncEngine, alertService, undefined, { isPaused, concurrency: queueConcurrency() }, rateLimitPause);
   const migrationEngine = new MigrationEngine(db, syncEngine, rateLimitPause, { isPaused });
   const pollingService = new PollingService(db, syncEngine, {
     onRepeatedFailure: async (integrationId, direction, error) => {
@@ -144,9 +144,11 @@ async function bootstrap() {
     clearInterval(retentionTimer);
     clearTimeout(backupStartup);
     clearInterval(backupTimer);
+    // Every queue slot stops claiming at once (the stop's synchronous part), so no job starts unpaced or eats the drain.
+    const queueDrained = queueWorker.stop();
     rateLimitPause.stop(); // requests still in flight are no longer paced, so the drain is not held up
     await pollingService.stop();
-    await Promise.all([queueWorker.stop(), migrationEngine.stop()]);
+    await Promise.all([queueDrained, migrationEngine.stop()]);
     await backupService.idle(); // closing SQLite during an online backup would break it
     db.close();
   });
