@@ -37,8 +37,9 @@ export function jiraMappedAssignee(value: any): { accountId: string } | null | u
   return { accountId: extractIdAndLabel(raw).id || raw };
 }
 
+/** The Jira status a mapping names; undefined (no transition, the other fields still sync) for an empty source value. */
 export function jiraMappedStatus(value: any): string | undefined {
-  if (value === undefined) return undefined;
+  if (value === undefined || value === null || (typeof value === 'string' && value.trim() === '')) return undefined;
   const raw = typeof value === 'object' && value !== null ? value.name : value;
   if (raw === undefined || raw === null || String(raw).trim() === '') throw new Error('Mapped Jira status requires a status name');
   return extractIdAndLabel(String(raw)).label || String(raw);
@@ -321,12 +322,19 @@ export function mapCustomFieldsFreshToJira(
   isCreate: boolean = false
 ): { summary?: string; description?: string; system: Record<string, any>; custom: Record<string, any> } {
   const res: { summary?: string; description?: string; system: Record<string, any>; custom: Record<string, any> } = { system: {}, custom: {} };
+  // The first active mapping into a Jira field writes it, the one findPreferredFieldMapping gives the handlers for its
+  // change detection; a later one into the same field (`status` and `status.name`) is ignored.
+  const written = new Set<string>();
 
   for (const mapping of integration.fieldMappings) {
     if (mapping.direction === 'JIRA_TO_FRESH') continue;
     if (isJiraIssueKeyField(mapping.jiraField)) continue; // Jira key is read-only
     if (isCreate && mapping.syncOnCreate === false) continue;
     if (!isCreate && mapping.syncOnUpdate === false) continue;
+    const target = jiraTargetField(mapping.jiraField);
+    const owner = target === 'title' ? 'summary' : target;
+    if (written.has(owner)) continue;
+    written.add(owner);
 
     let val = extractFieldValue(freshTicket, mapping.freshField);
     if (mapping.freshField === 'description') {
@@ -355,7 +363,6 @@ export function mapCustomFieldsFreshToJira(
         : applyValueMapping(val, valueMapping, 'FRESH_TO_JIRA');
     }
 
-    const target = jiraTargetField(mapping.jiraField);
     if (target === 'summary' || target === 'title') res.summary = val;
     else if (target === 'description') res.description = val;
     else if (['priority', 'assignee', 'status'].includes(target)) res.system[target] = val;

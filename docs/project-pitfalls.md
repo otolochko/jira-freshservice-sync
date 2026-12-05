@@ -1996,7 +1996,11 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
   (`jiraTargetField` in `fieldMappers.ts`: the pair check, the Freshworks → Jira lookups and
   `mapCustomFieldsFreshToJira`, which writes it as the status, priority or assignee; `jiraTarget` in
   `wizardWarnings.ts`). Until JFSHD-144 such a mapping claimed nothing, and one writing Freshworks → Jira was sent as a
-  field named `status.name`, which the edit screen check dropped.
+  field named `status.name`, which the edit screen check dropped. When several active mappings write one Jira field
+  (`status` and `status.name`), `mapCustomFieldsFreshToJira` takes the value of the first, the one
+  `findPreferredFieldMapping` gives the change detection; taking the last one's let a change of one source move the
+  issue to the other's value. An empty source of a mapping into the status moves nothing (`jiraMappedStatus` returns
+  undefined), so the other fields of the update still sync.
 - **Why:** until JFSHD-107 any opposite-direction mapping touching the destination claimed it. A Jira → Freshworks
   mirror of the Jira status into a Freshworks custom field stopped every Freshworks status change from reaching Jira
   (no initial transition, no updates); a mirror of the summary made every Freshworks → Jira creation fail with
@@ -2064,8 +2068,8 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
   synced and same pairs claimed; mirrors refreshed once both ways with no echo, also beside a mirror into a standard
   field; the `LAST_WINS` retry and in-flight edits; one-way pairs and cycles spelled alike, differently or through the
   `title` alias as a target writing once; property paths of the status, priority and assignee claiming and writing as
-  those fields; a `title` source still copied; no write-back into a default-synced field; the
-  ticket-id field; every conflict policy settling; which baselines a write leaves behind),
+  those fields; an empty status source; two mappings into the status; a `title` source still copied; no write-back into
+  a default-synced field; the ticket-id field; every conflict policy settling; which baselines a write leaves behind),
   `src/tests/jiraTransitionFields.test.ts` (a status mirror held during an unfinished chain and refreshed after it),
   `src/tests/manualLinkEngine.test.ts` (ID-field mirrors untouched by a manual link),
   `src/tests/jiraSystemMappings.test.ts`, `src/tests/forwardCreationControls.test.ts`,

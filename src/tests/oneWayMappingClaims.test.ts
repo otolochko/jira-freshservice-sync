@@ -385,6 +385,33 @@ test('a one-way mapping into a field the other direction syncs by default never 
   assert.deepEqual([back.writes.fresh.map(p => p.status), back.writes.jira, back.writes.transitions], [[3], [], []]);
 });
 
+test('an empty source of a mapping into the Jira status skips the transition, and the other fields still sync', async t => {
+  for (const empty of [null, '', '  ']) {
+    const values = await resolveFreshToJiraValues(rule([{ jiraField: 'status.name', freshField: 'custom_fields.cf_state', direction: 'BIDIRECTIONAL' as never }]),
+      ticket({ custom_fields: { cf_state: empty } }), false);
+    assert.equal(values.targetJiraStatus, undefined, JSON.stringify(empty));
+  }
+  const f = mirrorFixture(t, [{ jiraField: 'status.name', freshField: 'custom_fields.cf_state', direction: F2J }], { freshCustom: { cf_state: null } });
+  Object.assign(f.fresh, { subject: 'Edited in Freshworks', updated_at: f.clock() });
+  await f.fromFresh();
+  assert.deepEqual([f.writes.transitions, f.writes.jira], [[], [{ summary: 'Edited in Freshworks' }]]);
+});
+
+test('two mappings into the Jira status: the first one decides both the change and the value', async t => {
+  const mappings = [
+    { jiraField: 'status', freshField: 'custom_fields.cf_a', direction: F2J },
+    { jiraField: 'status.name', freshField: 'custom_fields.cf_b', direction: F2J }
+  ];
+  assert.deepEqual(mapCustomFieldsFreshToJira(rule(mappings), ticket({ custom_fields: { cf_a: 'In Progress', cf_b: 'Done' } }), false).system, { status: 'In Progress' });
+  const f = mirrorFixture(t, mappings, { freshCustom: { cf_a: 'Open', cf_b: 'Open' } });
+  f.fresh.custom_fields.cf_b = 'Done'; f.fresh.updated_at = f.clock();
+  await f.fromFresh();
+  assert.deepEqual(f.writes.transitions, [], 'a change of the second mapping\'s source moves nothing');
+  f.fresh.custom_fields.cf_a = 'In Progress'; f.fresh.updated_at = f.clock();
+  await f.fromFresh();
+  assert.deepEqual(f.writes.transitions, ['In Progress'], 'the first mapping\'s value, not the second one\'s');
+});
+
 test('one-way pairs through the title alias keep the value the user set', async t => {
   // Jira -> Freshworks customfield_1 -> `title` (the subject) with Freshworks -> Jira `subject` -> customfield_1.
   const fresh = mirrorFixture(t, [
