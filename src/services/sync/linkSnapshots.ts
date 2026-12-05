@@ -148,8 +148,45 @@ export function fieldsChangedSince(previous: EntityFieldSnapshot | undefined, cu
     !jiraFieldMatches(previous.customFields?.[key], value));
 }
 
-/** Advance only target fields actually accepted by Freshworks, preserving unrelated edits. */
-export function recordFreshWrite(link: SyncLink, integration: IntegrationRule, payload: Record<string, any>, returned: FreshTicket | null | undefined): void {
+/** A Jira field's root for comparing mappings: without `fields.` and sub-path, and `summary` for its `title` alias. */
+const jiraFieldRoot = (field: string): string => {
+  const root = field.replace(/^fields\./, '').split('.')[0];
+  return root === 'title' ? 'summary' : root;
+};
+
+/** A Freshworks field's root for comparing mappings: its classified key without sub-path, and `subject` for its `title` alias. */
+const freshFieldRoot = (field: string): string => field.trim() === 'title' ? 'subject' : classifyFreshField(field).key.split('.')[0];
+
+/** Fields the handlers sync without a field mapping (the pairs of `isDefaultFieldPair` in `fieldMappers.ts`). */
+const DEFAULT_JIRA_FIELDS = new Set(['summary', 'description', 'status', 'priority', 'assignee']);
+const isDefaultFreshField = (field: string): boolean => {
+  const classified = classifyFreshField(field);
+  return classified.kind === 'standard' ? ['status', 'priority', 'responder_id'].includes(classified.key) : ['subject', 'title', 'description'].includes(field.trim());
+};
+
+/**
+ * One-way mappings of the other direction whose baseline a handler's own write of their source field leaves behind,
+ * so the next run in their direction copies the written value once (JFSHD-144, Project Pitfalls §31). Left out: a
+ * mapping whose source field a mapping of the write's direction (or a bidirectional one) writes, since that one may
+ * have written it (a one-way pair or cycle with value mappings that are not inverses would ping-pong); one into a
+ * field the write's direction syncs by default, which the written value may have come from; and one reading the
+ * Freshworks `title`, which no ticket field holds, so only its recorded value lets the next run copy the subject.
+ */
+function mirrorsToRefresh(integration: IntegrationRule, written: 'JIRA' | 'FRESH'): Set<FieldMapping> {
+  const mirror = written === 'JIRA' ? 'JIRA_TO_FRESH' : 'FRESH_TO_JIRA';
+  const source = (m: FieldMapping) => written === 'JIRA' ? jiraFieldRoot(m.jiraField) : freshFieldRoot(m.freshField);
+  const defaultTarget = (m: FieldMapping) => written === 'JIRA' ? isDefaultFreshField(m.freshField) : DEFAULT_JIRA_FIELDS.has(jiraFieldRoot(m.jiraField));
+  const mapped = new Set(integration.fieldMappings.filter(m => m.direction !== mirror).map(source));
+  return new Set(integration.fieldMappings.filter(m => m.direction === mirror && !mapped.has(source(m)) && !defaultTarget(m) &&
+    !(written === 'FRESH' && m.freshField.trim() === 'title')));
+}
+
+/**
+ * Advance only target fields actually accepted by Freshworks, preserving unrelated edits. `refreshMirrors` (the Jira ->
+ * Freshworks handler's own field write) keeps the old baseline of the Freshworks -> Jira mirrors of the written fields
+ * (see {@link mirrorsToRefresh}).
+ */
+export function recordFreshWrite(link: SyncLink, integration: IntegrationRule, payload: Record<string, any>, returned: FreshTicket | null | undefined, refreshMirrors = false): void {
   const applied: Record<string, any> = { ...payload, custom_fields: payload.customFields || {} };
   if (Object.hasOwn(payload, 'responderId')) applied.responder_id = payload.responderId;
   const snapshot: EntityFieldSnapshot = { ...link.metadata?.freshSnapshot, customFields: { ...link.metadata?.freshSnapshot?.customFields } };
@@ -159,6 +196,7 @@ export function recordFreshWrite(link: SyncLink, integration: IntegrationRule, p
   if (Object.hasOwn(payload, 'status')) snapshot.status = valueFor('status');
   if (Object.hasOwn(payload, 'priority')) snapshot.priority = valueFor('priority');
   if (Object.hasOwn(payload, 'responderId') || Object.hasOwn(payload, 'responder_id')) snapshot.assignee = valueFor('responder_id');
+  const mirrors = refreshMirrors ? mirrorsToRefresh(integration, 'FRESH') : undefined;
   for (const mapping of integration.fieldMappings) {
     const source = mapping.freshField;
     const field = classifyFreshField(source);
@@ -167,7 +205,7 @@ export function recordFreshWrite(link: SyncLink, integration: IntegrationRule, p
       : source === 'description' ? Object.hasOwn(payload, 'description')
       : field.kind === 'custom' ? Object.hasOwn(payload.customFields || {}, root)
       : Object.hasOwn(applied, field.key);
-    if (!written) continue;
+    if (!written || mirrors?.has(mapping)) continue;
     let value = extractFieldValue(returned, source);
     if (value === undefined) value = source === 'title' ? applied.subject : extractFieldValue(applied, source);
     if (value !== undefined) snapshot.customFields![source] = source === 'description' ? normalizeDescription(value ?? '') : value;
@@ -252,8 +290,12 @@ export function jiraFieldMatches(expected: unknown, actual: unknown): boolean {
   return false;
 }
 
-/** Record Jira field writes without treating other, independently edited fields as ours. The description may be HTML/text or an ADF document. */
-export function recordJiraWrite(link: SyncLink, integration: IntegrationRule, fields: Record<string, any>, description?: string | Record<string, any>, status?: string, observed?: JiraIssue): void {
+/**
+ * Record Jira field writes without treating other, independently edited fields as ours. The description may be
+ * HTML/text or an ADF document. `refreshMirrors` (the Freshworks -> Jira handler's own field and status writes) keeps
+ * the old baseline of the Jira -> Freshworks mirrors of the written fields (see {@link mirrorsToRefresh}).
+ */
+export function recordJiraWrite(link: SyncLink, integration: IntegrationRule, fields: Record<string, any>, description?: string | Record<string, any>, status?: string, observed?: JiraIssue, refreshMirrors = false): void {
   const applied: Record<string, any> = { ...fields };
   if (description !== undefined) applied.description = storedJiraDescription(typeof description === 'string' ? descriptionToAdf(description) : description, observed);
   if (status !== undefined) applied.status = { name: status };
@@ -274,10 +316,11 @@ export function recordJiraWrite(link: SyncLink, integration: IntegrationRule, fi
   }
   if (Object.hasOwn(applied, 'priority') && (applied.priority === null || applied.priority?.name !== undefined)) snapshot.priority = applied.priority === null ? '' : applied.priority.name;
   if (Object.hasOwn(applied, 'assignee')) snapshot.assignee = applied.assignee?.accountId;
+  const mirrors = refreshMirrors ? mirrorsToRefresh(integration, 'JIRA') : undefined;
   for (const mapping of integration.fieldMappings) {
     const canonical = mapping.jiraField.replace(/^fields\./, '');
     const root = canonical.split('.')[0];
-    if (!Object.hasOwn(applied, root) && !Object.hasOwn(applied, canonical)) continue;
+    if ((!Object.hasOwn(applied, root) && !Object.hasOwn(applied, canonical)) || mirrors?.has(mapping)) continue;
     const value = extractFieldValue(applied, canonical);
     if (value !== undefined) snapshot.customFields![mapping.jiraField] = canonical === 'description' ? normalizeDescription(adfToHtml(value)) : value;
   }

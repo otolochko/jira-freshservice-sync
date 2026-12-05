@@ -37,8 +37,9 @@ export function jiraMappedAssignee(value: any): { accountId: string } | null | u
   return { accountId: extractIdAndLabel(raw).id || raw };
 }
 
+/** The Jira status a mapping names; undefined (no transition, the other fields still sync) for an empty source value. */
 export function jiraMappedStatus(value: any): string | undefined {
-  if (value === undefined) return undefined;
+  if (value === undefined || value === null || (typeof value === 'string' && value.trim() === '')) return undefined;
   const raw = typeof value === 'object' && value !== null ? value.name : value;
   if (raw === undefined || raw === null || String(raw).trim() === '') throw new Error('Mapped Jira status requires a status name');
   return extractIdAndLabel(String(raw)).label || String(raw);
@@ -164,9 +165,19 @@ export function findPreferredFieldMapping(
     ?? candidates.find(isDefaultFieldPair);
 }
 
+/**
+ * The Jira field a mapping names: without `fields.`, and a property of the status, priority or assignee (`status.name`,
+ * `assignee.accountId`) as that field, since Jira writes none of those properties on its own (Project Pitfalls §31).
+ */
+export function jiraTargetField(jiraField: string): string {
+  const canonical = jiraField.replace(/^fields\./, '');
+  const root = canonical.split('.')[0];
+  return root === 'status' || root === 'priority' || root === 'assignee' ? root : canonical;
+}
+
 /** True when a mapping pairs a Jira field with the Freshworks field the handlers sync it with when no mapping exists. */
 function isDefaultFieldPair(mapping: FieldMapping): boolean {
-  const jira = mapping.jiraField.replace(/^fields\./, '');
+  const jira = jiraTargetField(mapping.jiraField);
   const fresh = mapping.freshField.trim();
   if (jira === 'summary' || jira === 'title') return fresh === 'subject' || fresh === 'title';
   if (jira === 'description') return fresh === 'description';
@@ -311,12 +322,19 @@ export function mapCustomFieldsFreshToJira(
   isCreate: boolean = false
 ): { summary?: string; description?: string; system: Record<string, any>; custom: Record<string, any> } {
   const res: { summary?: string; description?: string; system: Record<string, any>; custom: Record<string, any> } = { system: {}, custom: {} };
+  // The first active mapping into a Jira field writes it, the one findPreferredFieldMapping gives the handlers for its
+  // change detection; a later one into the same field (`status` and `status.name`) is ignored.
+  const written = new Set<string>();
 
   for (const mapping of integration.fieldMappings) {
     if (mapping.direction === 'JIRA_TO_FRESH') continue;
     if (isJiraIssueKeyField(mapping.jiraField)) continue; // Jira key is read-only
     if (isCreate && mapping.syncOnCreate === false) continue;
     if (!isCreate && mapping.syncOnUpdate === false) continue;
+    const target = jiraTargetField(mapping.jiraField);
+    const owner = target === 'title' ? 'summary' : target;
+    if (written.has(owner)) continue;
+    written.add(owner);
 
     let val = extractFieldValue(freshTicket, mapping.freshField);
     if (mapping.freshField === 'description') {
@@ -345,7 +363,6 @@ export function mapCustomFieldsFreshToJira(
         : applyValueMapping(val, valueMapping, 'FRESH_TO_JIRA');
     }
 
-    const target = mapping.jiraField.replace(/^fields\./, '');
     if (target === 'summary' || target === 'title') res.summary = val;
     else if (target === 'description') res.description = val;
     else if (['priority', 'assignee', 'status'].includes(target)) res.system[target] = val;

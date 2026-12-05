@@ -49,6 +49,11 @@ current remote state with that baseline via `normalizeDescription` / `fieldsChan
   would turn the next poll into a full update. A directed initial sync goes through the existing forced-sync
   path and its readback. Check: `src/tests/manualLinkEngine.test.ts` (two poll rounds in both directions and a
   sweep under every conflict policy write nothing; mapped artifact field; provider that rewrites content).
+- **One-way mirrors (JFSHD-144, §31):** a deliberate exception, like the transition fields of §30. After a handler's own
+  write, a one-way mapping of the other direction that reads the written field keeps its old baseline, so the next poll
+  copies the new value once. It ends there: a field a mapping may have written leaves no mirror behind (a Freshworks
+  `title` source aside, §31), and no refresh writes a field the other direction syncs by default. Check: the round-based
+  tests in `src/tests/oneWayMappingClaims.test.ts`.
 - **Tolerant field comparison (JFSHD-106):** `jiraFieldMatches` (`linkSnapshots.ts`) treats a Jira value as unchanged
   when Jira only rewrote it: expanded option, user and reference objects (extra keys; `self`, `avatarUrls`, `iconUrl`
   ignored), lists in another order, `null`/`''`/`[]` and a missing value as the same empty value, the same instant in
@@ -1986,7 +1991,16 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
   opposite-direction mapping **of the same default pair** (`isDefaultFieldPair`: `summary`/`title` ↔ `subject`/`title`,
   `description` ↔ `description`, `status` ↔ `status`, `priority` ↔ `priority`, `assignee` ↔ `responder_id`, Freshworks
   names through `classifyFreshField`). `hasExplicitFreshStandardMapping` (`ruleMapping.ts`) uses the same lookup for the
-  Freshworks status, priority and responder.
+  Freshworks status, priority and responder. A property path of the Jira status, priority or assignee (`status.name`,
+  `fields.priority.name`, `assignee.accountId`) is that field everywhere a mapping's Jira field is matched
+  (`jiraTargetField` in `fieldMappers.ts`: the pair check, the Freshworks → Jira lookups and
+  `mapCustomFieldsFreshToJira`, which writes it as the status, priority or assignee; `jiraTarget` in
+  `wizardWarnings.ts`). Until JFSHD-144 such a mapping claimed nothing, and one writing Freshworks → Jira was sent as a
+  field named `status.name`, which the edit screen check dropped. When several active mappings write one Jira field
+  (`status` and `status.name`), `mapCustomFieldsFreshToJira` takes the value of the first, the one
+  `findPreferredFieldMapping` gives the change detection; taking the last one's let a change of one source move the
+  issue to the other's value. An empty source of a mapping into the status moves nothing (`jiraMappedStatus` returns
+  undefined), so the other fields of the update still sync.
 - **Why:** until JFSHD-107 any opposite-direction mapping touching the destination claimed it. A Jira → Freshworks
   mirror of the Jira status into a Freshworks custom field stopped every Freshworks status change from reaching Jira
   (no initial transition, no updates); a mirror of the summary made every Freshworks → Jira creation fail with
@@ -1994,12 +2008,71 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
   and assignee, and in the other direction for subject, description, status, priority and responder mirrors into Jira
   custom fields. A same-pair one-way mapping (`summary` → `subject`, Jira → Freshworks only) still means "do not write
   this pair the other way", which the tests below keep.
-- **Known remainder:** after a Freshworks → Jira write of a field, `recordJiraWrite` (and `recordFreshWrite` the other
-  way) records the new value as the baseline of every mapping on that field, including a one-way mirror the other way:
-  a Jira → Freshworks mirror of the status into a custom field then catches up only with the next real Jira change of
-  the status. No echo, only a lagging mirror.
+- **Rule (mirrors catch up, JFSHD-144):** the handlers' own field writes record their baseline with `refreshMirrors`
+  (`recordFreshWrite` after the Jira → Freshworks field update; `recordJiraWrite` after the Freshworks → Jira status
+  transition, the finished transition chain and the field update). `mirrorsToRefresh` (`linkSnapshots.ts`) then leaves
+  the old baseline to each one-way mapping of the other direction that reads a written field, so the next run in its
+  direction sees a change and copies the value once. Left out, so they record the written value as before: a mapping
+  whose source field a mapping of the write's direction (or a bidirectional one) writes, compared by root (Jira without
+  `fields.` and sub-path, Freshworks through `classifyFreshField`, `title` as `summary`/`subject`); a mapping into a
+  field the write's direction syncs by default (Freshworks subject, description, status, priority, responder; Jira
+  summary, description, status, priority, assignee); and a Freshworks → Jira mapping reading the Freshworks `title`,
+  which no ticket field holds, so only its recorded value makes the next run copy the subject. Every other caller
+  records every mapping: `recordReachedJiraStatus` (§30: an intermediate status is held back), `writeLinkArtifacts` (it
+  records a baseline only for a manual link, which copies nothing, §1) and the image embedding of
+  `descriptionImageSync.ts`.
+- **Why:** the baseline is kept per field, so recording the written value for every mapping on it also covered a mirror
+  whose own field was never written: Jira → Freshworks `status` → `cf_jira_status` kept "To Do" after a Freshworks
+  status change moved the issue to "In Progress", until the next Jira status change. The same held for priority,
+  assignee and ticket-id mirrors, and the other way round. The first two exclusions keep it echo-free (§1): only a field
+  written without a mapping (default sync, ID field, transition or resolve fields) leaves a mirror behind, and the
+  refresh is a mapping's write, so it never starts another (a Freshworks `title` source aside, see below). Skipping by
+  direction alone made one-way pairs and cycles whose fields are spelled differently (`customfield_1` /
+  `fields.customfield_1`, `cf_y` / `custom_fields.cf_y`, `title` / `subject`) ping-pong or overwrite the user's value
+  when their value mappings are not inverses, and made a one-way mapping into a default-synced field write back over
+  the value the default sync had just brought from it (a Jira → Freshworks `status` → `priority` over the priority the
+  user set in Freshworks).
+- **Rule (`LAST_WINS`):** both conflict checks compare the custom-field values only of mappings that are not one-way the
+  other way (`extractJiraCustomFields` / `extractFreshCustomFields` over those mappings); system fields as before.
+- **Why:** a mirror's baseline is behind on purpose until its refresh. Read as a target edit, it held back a legitimate
+  update: an edit made while our write was in flight, the retry of a run whose transition succeeded and whose field
+  update failed, a comment on the target before the refresh. The sync never overwrites such a field the other way
+  (transition and resolve fields fill only empty ones; the ID fields are linking artifacts).
+- **Known remainders:**
+  - A mirror whose source field a mapping of the other direction (or a bidirectional one) writes, such as a
+    bidirectional `status` ↔ `status` mapping or a Freshworks → Jira mapping into `customfield_1` next to a Jira →
+    Freshworks mirror of that field, still catches up only with the next real change of the field; so does a mirror of
+    a refreshed mirror, and a mirror that shares its exact field name with a mapping left out (baselines are kept per
+    field name).
+  - A mirror into a field the other side syncs by default (Jira → Freshworks `status` → Freshworks `priority`) is not
+    refreshed: the written value may have come from that field, and a refresh could overwrite what the user set there.
+  - New pairs: creation baselines (`buildJiraSnapshot` in `freshToJira.ts`, the created ticket's snapshot in
+    `jiraToFresh.ts`) cover every mapping, so a mirror of a value the creation set (the Jira field that receives the
+    Freshworks ticket ID included) fills only with the next real change or a rule Resync from that side. A manually
+    linked pair never fills a mirror of its ID fields.
+  - A transition chain that stops part way records the reached status for every mapping (§30). When the hold then ends
+    without a further move (the ticket now maps to the reached status or to no Jira status, or creation recovery keeps
+    the Jira status), a status mirror keeps its value from before the chain until the next Jira status change.
+  - A Freshworks → Jira mapping that reads the Freshworks `title` compares no ticket value (`extractFreshCustomFields`
+    reads `ticket.title`, which tickets lack): it copies the subject after every Jira → Freshworks subject write, also
+    one a mapping made (a one-way pair through it writes back once, over the user's value when the value mappings are
+    not inverses), and never after a subject edit in Freshworks. The same holds without this change.
+  - A mirror of the Freshworks description is not refreshed when the same Jira → Freshworks run embeds Jira images in
+    the description (that write records every mapping).
+  - A one-way mapping into a default-synced field (Jira → Freshworks `customfield_9` → Freshworks `status`) does not
+    move the field the default sync writes the other way (the Jira status): `recordFreshWrite` records the status
+    itself.
+  - The refresh needs a field-syncing run in the mirror's direction, like any other change: none under `FRESH_WINS`
+    (Jira → Freshworks mirrors) or `JIRA_WINS` (Freshworks → Jira mirrors) on linked pairs, and none in a one-way rule.
 - **Check:** `src/tests/oneWayMappingClaims.test.ts` (the lookup, both directions, create and linked updates, mirrors
-  synced and same pairs claimed), `src/tests/jiraSystemMappings.test.ts`, `src/tests/forwardCreationControls.test.ts`,
+  synced and same pairs claimed; mirrors refreshed once both ways with no echo, also beside a mirror into a standard
+  field; the `LAST_WINS` retry and in-flight edits; one-way pairs and cycles spelled alike, differently or through the
+  `title` alias as a target writing once; property paths of the status, priority and assignee claiming and writing as
+  those fields; an empty status source; two mappings into the status; a `title` source still copied; no write-back into
+  a default-synced field; the ticket-id field; every conflict policy settling; which baselines a write leaves behind),
+  `src/tests/jiraTransitionFields.test.ts` (a status mirror held during an unfinished chain and refreshed after it),
+  `src/tests/manualLinkEngine.test.ts` (ID-field mirrors untouched by a manual link),
+  `src/tests/jiraSystemMappings.test.ts`, `src/tests/forwardCreationControls.test.ts`,
   `src/tests/fieldMappingEdgeCases.test.ts`.
 
 ## 32. Rule editor warnings mirror runtime rules
