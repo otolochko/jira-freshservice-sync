@@ -16,7 +16,37 @@ export interface FieldOption {
   name: string;
   /** Jira fields only: the field's schema from GET /rest/api/3/field (read by the pre-save warnings). */
   schema?: JiraFieldSchema;
+  /** Freshworks fields only: the labels of its choices (GET /api/fresh/metadata `fieldOptions`); absent without choices. */
+  options?: string[];
   [key: string]: unknown;
+}
+
+/** A Jira user the project can assign (GET /api/jira/project/:key/details `assignableUsers`). */
+export interface JiraUserOption {
+  accountId: string;
+  displayName: string;
+  /** Often hidden by the user's Atlassian privacy settings: '' then. */
+  email: string;
+}
+
+/** A Freshworks agent (GET /api/fresh/metadata `agents`): Freshservice names and e-mail, or Freshdesk `contact`. */
+export interface FreshAgentOption {
+  id: number;
+  name: string;
+  email: string;
+}
+
+/**
+ * One row of `userSync.userMappings` as the form holds it: the ids as typed (the save sends the agent id as a number)
+ * and the names and e-mails filled in from the pickers. The e-mails take part in matching (`userMapping.ts`).
+ */
+export interface UserMappingRow {
+  jiraAccountId: string;
+  jiraEmail?: string;
+  jiraDisplayName?: string;
+  freshUserId: number | string;
+  freshEmail?: string;
+  freshName?: string;
 }
 
 export interface StatusRow {
@@ -111,9 +141,18 @@ export interface WizardForm {
   triggerFilters?: EditorTriggerFilters;
   /** Jira issues sync to Freshworks only when they match this JQL as well; '' or missing: no JQL filter. */
   filterJiraJql?: string;
-  userSync: { autoMapByEmail?: boolean; userMappings?: unknown[]; [key: string]: unknown };
-  issueLinking: { syncRemoteLinks?: boolean; [key: string]: unknown };
-  subtaskSync: { enabled?: boolean; jiraSubtaskTypeName?: string; [key: string]: unknown };
+  userSync: {
+    autoMapByEmail?: boolean;
+    userMappings?: UserMappingRow[];
+    fallbackJiraAccountId?: string;
+    /** The agent id as typed ('' for none); the save sends a number or leaves it out. */
+    fallbackFreshUserId?: number | string;
+    [key: string]: unknown;
+  };
+  issueLinking: { syncRemoteLinks?: boolean; freshCustomFieldForJiraLink?: string; [key: string]: unknown };
+  subtaskSync: { enabled?: boolean; jiraSubtaskTypeName?: string; direction?: string; [key: string]: unknown };
+  jiraCustomFieldForTicketId?: string;
+  freshCustomFieldForIssueKey?: string;
   linkedSweep: Partial<LinkedSweepConfig>;
   resyncChecks?: boolean;
   pollingIntervalSeconds?: number;

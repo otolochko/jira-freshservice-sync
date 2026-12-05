@@ -1269,7 +1269,9 @@ Performs parallel lookups to retrieve:
 1. Project details and issue types (`/rest/api/3/project/:key`)
 2. Workflow statuses per issue type (`/rest/api/3/project/:key/statuses`)
 3. Jira field schema definitions (`/rest/api/3/field`)
-4. Assignable users in the project (`/rest/api/3/user/assignable/search?project=:key`)
+4. Assignable users in the project (`/rest/api/3/user/assignable/search?project=:key`), one page of at most 100
+
+`assignableUsersTruncated` is `true` when that page was full, so more users may exist; the rule editor's **User mappings** panel then notes that only the first 100 are listed and that other account ids can be typed ([Project Pitfalls §33](project-pitfalls.md#33-metadata-catalogues-are-paged-capped-and-say-when-they-are-cut)).
 
 - **Method**: `GET`
 - **Path**: `/api/jira/project/:key/details`
@@ -1335,7 +1337,8 @@ Performs parallel lookups to retrieve:
         "displayName": "Alex Engineer",
         "active": true
       }
-    ]
+    ],
+    "assignableUsersTruncated": false
   }
   ```
 - **400 Bad Request**: `connectionId` is missing or does not refer to a Jira connection.
@@ -1360,14 +1363,14 @@ Returns the fields of the create screen of one issue type in one project, so the
 
 #### Responses
 
-- **200 OK**: `hasDefaultValue` is Jira's own flag (Jira fills the field when a create leaves it out); option lists (`allowedValues`) are not returned.
+- **200 OK**: `hasDefaultValue` is Jira's own flag (Jira fills the field when a create leaves it out). Raw `allowedValues` are not returned; `options` lists their labels (each option's `value`, else its `name`, trimmed, once, disabled options left out) for the rule editor's value mapping pickers, and is absent for a field without allowed values.
   ```json
   {
     "issueTypeId": "10004",
     "fields": [
       { "fieldId": "summary", "name": "Summary", "required": true, "hasDefaultValue": false, "schema": { "type": "string", "system": "summary" } },
       { "fieldId": "reporter", "name": "Reporter", "required": true, "hasDefaultValue": true, "schema": { "type": "user", "system": "reporter" } },
-      { "fieldId": "customfield_10050", "name": "Impact", "required": true, "hasDefaultValue": false, "schema": { "type": "option", "custom": "com.atlassian.jira.plugin.system.customfieldtypes:select", "customId": 10050 } }
+      { "fieldId": "customfield_10050", "name": "Impact", "required": true, "hasDefaultValue": false, "schema": { "type": "option", "custom": "com.atlassian.jira.plugin.system.customfieldtypes:select", "customId": 10050 }, "options": ["High", "Medium", "Low"] }
     ]
   }
   ```
@@ -1433,6 +1436,8 @@ Fetches live Freshworks metadata in parallel:
 Agents, departments and groups are read page by page (100 per page, following the `Link` header, at most 50 pages each). While the site is paused for a rate limit no list page is sent and the request answers `500`. `truncated` names the lists that stopped at that cap (for example `["groups"]`; `[]` when every list is complete), and the rule editor then notes under the picker that only the first 5,000 are listed. A 403 or 404 gives an empty list.
 
 `statuses` is derived from the `status` ticket field (no extra request): every choice with a positive integer code and a label, custom statuses included, once per code, sorted by code. Freshservice choices (`[{ "id": 2, "value": "Open" }, ...]`), Freshdesk choices (`{ "2": ["Open", "Open"], "6": ["Waiting on Customer", "Awaiting your Reply"], ... }`, the first (agent) label is used) and `{ "<code>": "label" }` maps are read. It is `[]` when the account exposes no `status` field. The rule editor offers these statuses in the Status matrix.
+
+`fieldOptions` is also derived from the fields (no extra request): for each field with choices, by field `name`, the labels the auto-map compares option values by (`choiceLabels`: a string, an object's `value`, `label` or `name`, the label of an `[id, label]` pair, or the keys of a `{ key: … }` map, so an id-keyed map such as the example's `status` gives its codes), trimmed, once each. Fields without choices are left out. The rule editor suggests them in the field settings' **Option value mappings**. The raw `fields` are returned unchanged.
 
 - **Method**: `GET`
 - **Path**: `/api/fresh/metadata`
@@ -1511,6 +1516,10 @@ Agents, departments and groups are read page by page (100 per page, following th
       { "id": 4, "name": "Resolved" },
       { "id": 5, "name": "Closed" }
     ],
+    "fieldOptions": {
+      "status": ["2", "3", "4", "5"],
+      "priority": ["1", "2", "3", "4"]
+    },
     "truncated": []
   }
   ```

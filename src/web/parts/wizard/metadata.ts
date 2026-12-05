@@ -1,7 +1,7 @@
 import type { ApiClient } from '../../apiClient.js';
 import type { App } from '../../app.js';
 import { defaultFreshStatuses, defaultJiraIssueTypes, defaultJiraPriorities, defaultJiraProjects, defaultJiraStatuses } from './catalogues.js';
-import type { FieldOption, FreshStatus, IdName, JiraIssueType, JiraPriority, JiraProject, JiraStatus } from './types.js';
+import type { FieldOption, FreshAgentOption, FreshStatus, IdName, JiraIssueType, JiraPriority, JiraProject, JiraStatus, JiraUserOption } from './types.js';
 import type { JiraFieldSchema } from '../../wizardWarnings.js';
 
 /** The parts of a Jira status the loaders read. */
@@ -18,6 +18,46 @@ interface RawFreshField {
   label?: string;
   type?: string;
   choices?: Array<string | { value?: unknown; label?: unknown; name?: unknown } | null>;
+}
+
+/** The parts of a Jira user (GET /api/jira/project/:key/details `assignableUsers`) the loader reads. */
+interface RawJiraUser {
+  accountId?: unknown;
+  displayName?: unknown;
+  emailAddress?: unknown;
+}
+
+/** The parts of a Freshservice (`first_name`, `last_name`, `email`) or Freshdesk (`contact`) agent the loader reads. */
+interface RawFreshAgent {
+  id?: unknown;
+  first_name?: unknown;
+  last_name?: unknown;
+  email?: unknown;
+  contact?: { name?: unknown; email?: unknown } | null;
+}
+
+const textOf = (value: unknown): string => (typeof value === 'string' ? value.trim() : '');
+
+/** Assignable users with an account id, each once, in the order Jira listed them. */
+export function toJiraUserOptions(list: unknown): JiraUserOption[] {
+  const seen = new Set<string>();
+  return (Array.isArray(list) ? list as Array<RawJiraUser | null> : [])
+    .map(u => ({ accountId: textOf(u?.accountId), displayName: textOf(u?.displayName), email: textOf(u?.emailAddress) }))
+    .filter(u => u.accountId && !seen.has(u.accountId) && seen.add(u.accountId))
+    .map(u => ({ ...u, displayName: u.displayName || u.accountId }));
+}
+
+/** Agents with a positive integer id, each once, named from Freshservice or Freshdesk fields (else by e-mail or id). */
+export function toFreshAgentOptions(list: unknown): FreshAgentOption[] {
+  const seen = new Set<number>();
+  return (Array.isArray(list) ? list as Array<RawFreshAgent | null> : [])
+    .map(a => {
+      const id = Number(a?.id);
+      const email = textOf(a?.email) || textOf(a?.contact?.email);
+      const name = textOf(a?.contact?.name) || [textOf(a?.first_name), textOf(a?.last_name)].filter(Boolean).join(' ');
+      return { id, name: name || email || 'Agent ' + a?.id, email };
+    })
+    .filter(a => Number.isSafeInteger(a.id) && a.id > 0 && !seen.has(a.id) && seen.add(a.id));
 }
 
 /** Jira and Freshworks metadata of the rule editor: projects, issue types, statuses, priorities and fields. */
@@ -44,6 +84,11 @@ export function wizardMetadataPart(api: ApiClient) {
     freshListsTruncated: [] as string[],
     // Statuses of the Freshworks connection (GET /api/fresh/metadata `statuses`); empty until loaded.
     freshStatuses: [] as FreshStatus[],
+    // Users the rule's Jira project can assign, and whether the one page read was full (more may exist).
+    jiraAssignableUsers: [] as JiraUserOption[],
+    jiraAssignableUsersTruncated: false,
+    // Agents of the Freshworks connection; cut at the page cap when freshListsTruncated holds 'agents'.
+    freshAgents: [] as FreshAgentOption[],
     isLoadingSchema: false,
 
     filteredJiraProjects(search: string): JiraProject[] {
@@ -79,6 +124,11 @@ export function wizardMetadataPart(api: ApiClient) {
     },
 
     async selectJiraProject(proj: JiraProject): Promise<void> {
+      if (proj.key.toUpperCase() !== (this.wizardForm.jiraProjectKey || '').trim().toUpperCase()) {
+        // The users of the old project are not assignable in the new one; keep none if its details fail to load.
+        this.jiraAssignableUsers = [];
+        this.jiraAssignableUsersTruncated = false;
+      }
       this.wizardForm.jiraProjectKey = proj.key;
       await this.loadJiraProjectDetails(proj.key);
       if (this.jiraIssueTypes.length > 0) {
@@ -232,7 +282,8 @@ export function wizardMetadataPart(api: ApiClient) {
       this.isLoadingIssueTypes = true;
       try {
         const res = await api.request(`/api/jira/project/${encodeURIComponent(key)}/details?connectionId=${encodeURIComponent(connectionId)}`);
-        if (res.ok && connectionId === this.wizardForm.jiraConnectionId) {
+        // A late answer for another connection or project (switched while it loaded) is dropped.
+        if (res.ok && connectionId === this.wizardForm.jiraConnectionId && key === (this.wizardForm.jiraProjectKey || '').trim().toUpperCase()) {
           const data = await res.json();
           if (Array.isArray(data.fields)) {
             this.jiraFields = data.fields.map((f: { id: string; name?: string; custom?: boolean; schema?: JiraFieldSchema }) => ({
@@ -267,6 +318,8 @@ export function wizardMetadataPart(api: ApiClient) {
             });
             this.jiraStatuses = Array.from(sMap.values());
           }
+          this.jiraAssignableUsers = toJiraUserOptions(data.assignableUsers);
+          this.jiraAssignableUsersTruncated = data.assignableUsersTruncated === true;
           if (Array.isArray(data.priorities) && data.priorities.length > 0) {
             this.jiraPriorities = data.priorities.map((p: { id: string | number; name: string }) => ({
               id: String(p.id),
@@ -294,12 +347,19 @@ export function wizardMetadataPart(api: ApiClient) {
               const data = await res.json();
               if (freshConnectionId === this.wizardForm.freshConnectionId) {
                 if (Array.isArray(data.fields)) {
-                  this.freshFields = data.fields.map((f: RawFreshField) => ({
-                    id: f.name || String(f.id),
-                    name: f.label || f.name || String(f.id),
-                    type: f.type || 'text'
-                  }));
+                  const fieldOptions: Record<string, unknown> = data.fieldOptions && typeof data.fieldOptions === 'object' ? data.fieldOptions : {};
+                  this.freshFields = data.fields.map((f: RawFreshField) => {
+                    const options = f.name && Array.isArray(fieldOptions[f.name])
+                      ? (fieldOptions[f.name] as unknown[]).filter((o): o is string => typeof o === 'string') : [];
+                    return {
+                      id: f.name || String(f.id),
+                      name: f.label || f.name || String(f.id),
+                      type: f.type || 'text',
+                      ...(options.length ? { options } : {})
+                    };
+                  });
                 }
+                this.freshAgents = toFreshAgentOptions(data.agents);
                 const fields: Array<RawFreshField | null> = Array.isArray(data.fields) ? data.fields : [];
                 const typeField = fields.find(f => f?.name === 'ticket_type')
                   ?? (this.wizardFreshPlatform === 'freshdesk' ? fields.find(f => f?.name === 'type') : undefined);

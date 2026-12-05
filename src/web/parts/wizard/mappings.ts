@@ -3,6 +3,9 @@ import { plural } from '../confirm.js';
 import { defaultFreshFields, defaultJiraFields } from './catalogues.js';
 import type { FieldOption, FieldRow } from './types.js';
 
+/** An option value without the `Label (ID: x)` suffix a value mapping may carry (`extractIdAndLabel` in fieldMappers.ts). */
+const optionKey = (value: unknown): string => String(value ?? '').replace(/\s*\(ID:\s*[^)]*\)\s*$/i, '').trim().toLowerCase();
+
 /** The most rows or codes the API accepts in each Status matrix list (src/routes/api.ts); the add buttons stop there. */
 export const MAX_TRANSITION_FIELD_ROWS = 20;
 export const MAX_TRANSITION_PATH_ROWS = 20;
@@ -174,11 +177,51 @@ export function wizardMappingsPart() {
       this.selectedFieldIndex = -1;
     },
 
-    addValueMappingRow(): void {
+    addValueMappingRow(from = '', to = ''): void {
       if (this.selectedFieldMapping) {
         if (!this.selectedFieldMapping.valueMapping) this.selectedFieldMapping.valueMapping = [];
-        this.selectedFieldMapping.valueMapping.push({ from: '', to: '' });
+        this.selectedFieldMapping.valueMapping.push({ from, to });
       }
+    },
+
+    /**
+     * The option values of one side of the field mapping open in the field settings (JFSHD-117): the Jira field's
+     * allowed values on the rule's create screen (GET /api/jira/createmeta, so only fields on that screen), or the
+     * Freshworks field's choices. Empty when not loaded or the field has none; any value can still be typed.
+     */
+    valueMappingOptions(side: 'jira' | 'fresh'): string[] {
+      const row = this.selectedFieldMapping;
+      if (!row) return [];
+      if (side === 'jira') {
+        const id = String(row.jiraField || '').replace(/^fields\./, '');
+        return (this.wizardCreateMeta || []).find(f => f.fieldId === id)?.options || [];
+      }
+      const id = String(row.freshField || '').replace(/^custom_fields\./, '');
+      return this.freshFields.find(f => f.id === id)?.options || [];
+    },
+
+    /**
+     * Options of one side that no row maps and that the other side has no option of the same name for (case
+     * ignored, as `applyValueMapping` does), only while both sides have options and the mapping writes from that side.
+     */
+    unmappedValueOptions(side: 'jira' | 'fresh'): string[] {
+      const row = this.selectedFieldMapping;
+      if (!row) return [];
+      if (row.direction === (side === 'jira' ? 'FRESH_TO_JIRA' : 'JIRA_TO_FRESH')) return [];
+      const own = this.valueMappingOptions(side);
+      const other = this.valueMappingOptions(side === 'jira' ? 'fresh' : 'jira');
+      if (!own.length || !other.length) return [];
+      const covered = new Set([
+        ...other.map(optionKey),
+        ...(row.valueMapping || []).map(vm => optionKey(side === 'jira' ? vm.from : vm.to))
+      ]);
+      return own.filter(option => !covered.has(optionKey(option)));
+    },
+
+    /** True for a typed value that is not one of the loaded options of its side (case ignored); false while none are loaded. */
+    isUnknownValueOption(side: 'jira' | 'fresh', value: unknown): boolean {
+      const options = this.valueMappingOptions(side);
+      return options.length > 0 && optionKey(value) !== '' && !options.some(option => optionKey(option) === optionKey(value));
     },
 
     removeValueMappingRow(idx: number): void {

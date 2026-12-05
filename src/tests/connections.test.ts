@@ -1087,13 +1087,30 @@ test('metadata routes require the connectionId of a connection of the right type
   // The status choices are offered beside the unchanged raw fields.
   assert.deepEqual(freshMetadata.json(), {
     fields: ticketFields, agents: [], departments: [], groups: [],
-    statuses: [{ id: 2, name: 'Open' }, { id: 3, name: 'Pending' }, { id: 6, name: 'On hold' }], truncated: []
+    statuses: [{ id: 2, name: 'Open' }, { id: 3, name: 'Pending' }, { id: 6, name: 'On hold' }],
+    fieldOptions: { status: ['Pending', 'Open', 'On hold'] }, truncated: []
   });
+  // One page of assignable users is all the details read; a full page says the list may be cut (Project Pitfalls §33).
+  assert.equal((await f.call('GET', `/api/jira/project/P/details?connectionId=${ids.jiraConnectionId}`)).json().assignableUsersTruncated, false);
 
   // The metadata of the requested connection is read, not of a global one.
   const second = addJiraConnection(f.db, { config: { baseUrl: 'https://second.atlassian.net' } });
   await f.call('GET', `/api/jira/projects?connectionId=${second}`);
   assert.equal(jiraCalls.at(-1), 'https://second.atlassian.net');
+});
+
+test('project details say the assignable users may be cut when the one page read is full', async t => {
+  const f = await fixture(t);
+  const ids = addConnections(f.db);
+  t.mock.method(JiraClient.prototype, 'getProjectFieldsAndStatuses', async () => ({ statuses: [], issueTypes: [] }));
+  let users = Array.from({ length: 99 }, (_, i) => ({ accountId: 'a' + i }));
+  t.mock.method(JiraClient.prototype, 'getAssignableUsers', async () => users);
+  const details = async () => (await f.call('GET', `/api/jira/project/P/details?connectionId=${ids.jiraConnectionId}`)).json();
+  assert.equal((await details()).assignableUsersTruncated, false);
+  users = Array.from({ length: 100 }, (_, i) => ({ accountId: 'a' + i }));
+  const full = await details();
+  assert.equal(full.assignableUsers.length, 100);
+  assert.equal(full.assignableUsersTruncated, true);
 });
 
 test('metadata routes reuse one paced client per connection until its configuration changes, and report truncated lists', async t => {
@@ -1113,7 +1130,7 @@ test('metadata routes reuse one paced client per connection until its configurat
   assert.deepEqual(projects.json(), { projects: [{ key: 'P' }], truncated: true });
   await f.call('GET', `/api/jira/statuses?connectionId=${ids.jiraConnectionId}`);
   const fresh = await f.call('GET', `/api/fresh/metadata?connectionId=${ids.freshConnectionId}`);
-  assert.deepEqual(fresh.json(), { fields: [], agents: [{ id: 1 }], departments: [], groups: [{ id: 7 }], statuses: [], truncated: ['departments', 'groups'] });
+  assert.deepEqual(fresh.json(), { fields: [], agents: [{ id: 1 }], departments: [], groups: [{ id: 7 }], statuses: [], fieldOptions: {}, truncated: ['departments', 'groups'] });
   await f.call('GET', `/api/fresh/metadata?connectionId=${ids.freshConnectionId}`);
 
   assert.equal(jiraClients.length, 2);

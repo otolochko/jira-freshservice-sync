@@ -222,7 +222,9 @@ test('a change asks before closing and names the changed stages in wizard order'
   d.app.wizardForm.freshBypassMandatoryOnResolve = true;
   d.app.wizardForm.priorityMappings[0].freshPriority = 4;
   d.app.wizardForm.filterJiraJql = 'project = SD';
+  // Edited in the Advanced panel of Features (JFSHD-117); `enabled` is switched on the rule list, not in any stage.
   d.app.wizardForm.freshCustomFieldForIssueKey = 'cf_jira_key';
+  d.app.wizardForm.enabled = !d.app.wizardForm.enabled;
   await d.app.requestCloseWizard();
   assert.deepEqual(d.asked[1].details, [
     'Changed: General & direction', 'Changed: Features & subtasks', 'Changed: Trigger filters', 'Changed: Status matrix',

@@ -1,0 +1,339 @@
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { test } from 'node:test';
+import vm from 'node:vm';
+import { dashboardHtml as html, loadSyncApp, plain } from './helpers/dashboardHarness.js';
+
+// JFSHD-117: the rule settings the editor used to hide — the User mappings panel (pairs and fallbacks from the
+// project's assignable users and the connection's agents), the Advanced panel of the Features stage, the subtask
+// direction, and the option value pickers of the field settings. The save body as a whole is pinned in
+// dashboardWriteSafety and the unsaved-changes guard in dashboardWizardGuard.
+
+function dashboard() {
+  const context = vm.createContext({
+    localStorage: { getItem: () => null, setItem: () => {} },
+    document: { documentElement: { classList: { contains: () => false } } },
+    window: { addEventListener: () => {} },
+    console,
+    setInterval: () => {},
+  });
+  const app = loadSyncApp(context);
+  app.notify = () => {};
+  app.fetchConnections = async () => {};
+  return { app, context };
+}
+
+const response = (data: unknown, ok = true) => ({ ok, json: async () => data });
+
+/** A saved rule with every setting this ticket exposes, plus one the editor deliberately does not show. */
+function savedRule() {
+  return {
+    id: 'r1', name: 'Service desk', enabled: true, jiraProjectKey: 'SD', jiraIssueType: 'Task', jiraConnectionId: 'j', freshConnectionId: 'f',
+    direction: 'BIDIRECTIONAL', conflictResolution: 'LAST_WINS', statusMappings: [], priorityMappings: [], fieldMappings: [],
+    syncComments: true, syncAttachments: true, syncInternalNotes: false, syncInlineImages: false, syncOnlyPublicAttachments: true,
+    pairingCommentEnabled: false, technicalSignaturesEnabled: true, jiraUnflaggedCommentVisibility: 'INTERNAL',
+    jiraCustomFieldForTicketId: 'customfield_10185', freshCustomFieldForIssueKey: 'cf_jira_key', filterJiraJql: 'labels = support',
+    userSync: {
+      autoMapByEmail: false,
+      userMappings: [{ jiraAccountId: 'acc-1', jiraDisplayName: 'Ann', jiraEmail: 'ann@example.com', freshUserId: 11, freshName: 'Ann F', freshEmail: 'ann@example.com' }],
+      fallbackJiraAccountId: 'acc-9', fallbackFreshUserId: 99
+    },
+    // Not shown by the editor (nothing in the engine reads it); a save must still keep it.
+    issueLinking: { syncRemoteLinks: true, freshCustomFieldForJiraLink: 'cf_jira_link', jiraCustomFieldForFreshLink: 'customfield_10050' },
+    subtaskSync: { enabled: true, jiraSubtaskTypeName: 'Sub-task', direction: 'FRESH_TO_JIRA' },
+    createdAt: '2026-01-01T00:00:00Z', updatedAt: '2026-01-01T00:00:00Z'
+  };
+}
+
+test('opening a saved rule and saving it unchanged sends every exposed and hidden setting as saved', () => {
+  const { app } = dashboard();
+  const rule = savedRule();
+  app.openWizardEdit(rule);
+  assert.equal(app.isWizardDirty(), false);
+  const body = plain(app.wizardPayload());
+  for (const key of ['syncInternalNotes', 'syncInlineImages', 'syncOnlyPublicAttachments', 'pairingCommentEnabled',
+    'jiraCustomFieldForTicketId', 'freshCustomFieldForIssueKey', 'filterJiraJql', 'issueLinking', 'subtaskSync', 'userSync'] as const) {
+    assert.deepEqual(body[key], rule[key], key);
+  }
+});
+
+test('a legacy rule without the newer flags opens with the defaults the engine already reads them as, and is unchanged', () => {
+  const { app } = dashboard();
+  const { pairingCommentEnabled: _p, syncOnlyPublicAttachments: _s, ...legacy } = savedRule();
+  app.openWizardEdit({ ...legacy, subtaskSync: { enabled: false, jiraSubtaskTypeName: 'Sub-task' }, userSync: { autoMapByEmail: true } });
+  assert.equal(app.wizardForm.pairingCommentEnabled, true, 'a missing pairing flag is on (handlerSteps: !== false)');
+  assert.equal(app.wizardForm.syncOnlyPublicAttachments, false);
+  assert.equal(app.wizardForm.subtaskSync.direction, 'BIDIRECTIONAL', 'unset subtask direction means both');
+  assert.deepEqual(plain(app.wizardForm.userSync.userMappings), []);
+  assert.equal(app.isWizardDirty(), false);
+
+  app.openWizardNew();
+  assert.equal(app.wizardForm.pairingCommentEnabled, true);
+  assert.equal(app.wizardForm.syncOnlyPublicAttachments, false);
+  assert.equal(app.wizardForm.subtaskSync.direction, 'BIDIRECTIONAL');
+});
+
+test('userSync as the save sends it: blank pairs dropped, half pairs kept, ids trimmed, agent ids as numbers, blank fallbacks left out', () => {
+  const { app } = dashboard();
+  app.wizardForm.userSync = {
+    autoMapByEmail: true,
+    userMappings: [
+      { jiraAccountId: ' acc-1 ', freshUserId: ' 11 ', jiraDisplayName: 'Ann', jiraEmail: '', freshName: 'Ann F' },
+      { jiraAccountId: ' ', freshUserId: '' },
+      { jiraAccountId: 'acc-2', freshUserId: '' },
+      { jiraAccountId: '', freshUserId: 'x7' },
+    ],
+    fallbackJiraAccountId: '  ',
+    fallbackFreshUserId: '',
+  };
+  assert.deepEqual(plain(app.wizardPayload().userSync), {
+    autoMapByEmail: true,
+    userMappings: [
+      { jiraAccountId: 'acc-1', freshUserId: 11, jiraDisplayName: 'Ann', freshName: 'Ann F' },
+      // Sent as typed, so the server's 400 names what is missing or wrong.
+      { jiraAccountId: 'acc-2', freshUserId: '' },
+      { jiraAccountId: '', freshUserId: 'x7' },
+    ],
+  });
+  app.wizardForm.userSync.fallbackJiraAccountId = ' acc-9 ';
+  app.wizardForm.userSync.fallbackFreshUserId = '99';
+  const sent = plain(app.wizardPayload().userSync);
+  assert.equal(sent.fallbackJiraAccountId, 'acc-9');
+  assert.equal(sent.fallbackFreshUserId, 99);
+});
+
+test('a blank user pair is no change for the unsaved-changes guard; a filled one changes Features & subtasks', async () => {
+  const { app } = dashboard();
+  const asked: any[] = [];
+  app.askConfirm = async (q: unknown) => { asked.push(q); return false; };
+  app.openWizardEdit(savedRule());
+  app.addUserMappingRow();
+  assert.equal(app.isWizardDirty(), false);
+  const row = app.wizardForm.userSync.userMappings.at(-1);
+  row.freshUserId = '12';
+  row.jiraAccountId = 'acc-2';
+  await app.requestCloseWizard();
+  assert.deepEqual(plain(asked[0].details), ['Changed: Features & subtasks']);
+  app.removeUserMappingRow(1);
+  assert.equal(app.isWizardDirty(), false);
+});
+
+test('switching the Jira project drops the old project\'s users, also when the new details fail or the old ones answer late', async () => {
+  const { app, context } = dashboard();
+  app.wizardForm.jiraConnectionId = 'j';
+  app.wizardForm.jiraProjectKey = 'AAA';
+  app.loadJiraCreateMeta = async () => {};
+  app.jiraAssignableUsers = [{ accountId: 'acc-a', displayName: 'Ann', email: '' }];
+  app.jiraAssignableUsersTruncated = true;
+
+  // Re-picking the same project keeps the list while it reloads.
+  let release!: () => void;
+  context.apiRequest = (url: string) => new Promise(resolve => {
+    release = () => resolve(response({ fields: [], issueTypes: [], assignableUsers: [{ accountId: 'acc-a2', displayName: 'Late A' }] }));
+    assert.match(url, /\/api\/jira\/project\/AAA\//);
+  });
+  const pendingA = app.selectJiraProject({ key: 'AAA', name: 'A' });
+  assert.equal(app.jiraAssignableUsers.length, 1);
+  assert.equal(app.jiraAssignableUsersTruncated, true);
+
+  // Switching to B (its details fail) leaves no users of A, and A's late answer is dropped.
+  context.apiRequest = async () => response({ error: 'boom' }, false);
+  await app.selectJiraProject({ key: 'BBB', name: 'B' });
+  assert.deepEqual(plain(app.jiraAssignableUsers), []);
+  assert.equal(app.jiraAssignableUsersTruncated, false);
+  release();
+  await pendingA;
+  assert.equal(app.wizardForm.jiraProjectKey, 'BBB');
+  assert.deepEqual(plain(app.jiraAssignableUsers), []);
+  assert.equal(app.jiraAssignableUsersTruncated, false);
+});
+
+test('assignable users and agents load with the project and the connection, normalised, and are dropped on a connection change', async () => {
+  const { app, context } = dashboard();
+  app.wizardForm.jiraConnectionId = 'j';
+  app.wizardForm.freshConnectionId = 'f';
+  app.wizardForm.jiraProjectKey = 'SD';
+  app.loadJiraCreateMeta = async () => {};
+  context.apiRequest = async (url: string) => {
+    if (url.startsWith('/api/jira/project/')) {
+      return response({ fields: [], issueTypes: [], assignableUsersTruncated: true, assignableUsers: [
+        { accountId: 'acc-1', displayName: ' Ann ', emailAddress: 'ann@example.com' },
+        { accountId: 'acc-2' }, { accountId: 'acc-1', displayName: 'Duplicate' }, { displayName: 'No id' }, null,
+      ] });
+    }
+    return response({
+      fields: [{ name: 'cf_tier', label: 'Tier', type: 'custom_dropdown', choices: ['Gold'] }, { name: 'subject', label: 'Subject' }],
+      fieldOptions: { cf_tier: ['Gold', 'Silver', 7] },
+      agents: [
+        { id: 11, first_name: 'Ann', last_name: 'F', email: 'ann@example.com' },
+        { id: '12', contact: { name: 'Bob D', email: 'bob@example.com' } },
+        { id: 13, email: 'only@example.com' }, { id: 14 }, { id: 11, first_name: 'Duplicate' }, { id: 0 }, { id: 'x' }, null,
+      ],
+      truncated: ['agents'],
+    });
+  };
+  await app.loadSchemaMetadata('SD');
+  assert.deepEqual(plain(app.jiraAssignableUsers), [
+    { accountId: 'acc-1', displayName: 'Ann', email: 'ann@example.com' },
+    { accountId: 'acc-2', displayName: 'acc-2', email: '' },
+  ]);
+  assert.equal(app.jiraAssignableUsersTruncated, true);
+  assert.deepEqual(plain(app.freshAgents), [
+    { id: 11, name: 'Ann F', email: 'ann@example.com' },
+    { id: 12, name: 'Bob D', email: 'bob@example.com' },
+    { id: 13, name: 'only@example.com', email: 'only@example.com' },
+    { id: 14, name: 'Agent 14', email: '' },
+  ]);
+  assert.deepEqual(plain(app.freshListsTruncated), ['agents']);
+  assert.deepEqual(plain(app.freshFields), [
+    { id: 'cf_tier', name: 'Tier', type: 'custom_dropdown', options: ['Gold', 'Silver'] },
+    { id: 'subject', name: 'Subject', type: 'text' },
+  ]);
+
+  app.wizardForm.jiraConnectionId = 'j2';
+  app.onWizardJiraConnectionChange();
+  assert.deepEqual(plain(app.jiraAssignableUsers), []);
+  assert.equal(app.jiraAssignableUsersTruncated, false);
+  app.wizardForm.freshConnectionId = '';
+  app.onWizardFreshConnectionChange();
+  assert.deepEqual(plain(app.freshAgents), []);
+});
+
+test('picking a user or agent fills in its name and e-mail; an id outside the loaded list clears the old ones', () => {
+  const { app } = dashboard();
+  app.jiraAssignableUsers = [{ accountId: 'acc-1', displayName: 'Ann', email: 'ann@example.com' }, { accountId: 'acc-2', displayName: 'Ben', email: '' }];
+  app.freshAgents = [{ id: 11, name: 'Ann F', email: 'ann@example.com' }];
+  const row: any = { jiraAccountId: 'acc-1', freshUserId: '11' };
+  app.onUserMappingJiraChange(row);
+  app.onUserMappingFreshChange(row);
+  assert.deepEqual(row, { jiraAccountId: 'acc-1', freshUserId: '11', jiraDisplayName: 'Ann', jiraEmail: 'ann@example.com', freshName: 'Ann F', freshEmail: 'ann@example.com' });
+
+  // Ben's e-mail is hidden by Jira: Ann's must not stay behind, it would match Ann (userMapping.ts).
+  row.jiraAccountId = 'acc-2';
+  app.onUserMappingJiraChange(row);
+  assert.equal(row.jiraDisplayName, 'Ben');
+  assert.equal('jiraEmail' in row, false);
+
+  row.jiraAccountId = 'acc-unknown';
+  row.freshUserId = ' 77 ';
+  app.onUserMappingJiraChange(row);
+  app.onUserMappingFreshChange(row);
+  assert.deepEqual(row, { jiraAccountId: 'acc-unknown', freshUserId: ' 77 ' });
+
+  assert.equal(app.jiraUserLabel('acc-1'), 'Ann <ann@example.com>');
+  assert.equal(app.jiraUserLabel('acc-x', 'Saved name'), 'Saved name', 'a saved name while the user is not loaded');
+  assert.equal(app.jiraUserLabel(' '), '');
+  assert.equal(app.freshAgentLabel(11), 'Ann F <ann@example.com>');
+  assert.equal(app.freshAgentLabel('11'), 'Ann F <ann@example.com>');
+  assert.equal(app.freshAgentLabel(5), '');
+});
+
+test('value mapping options: the Jira create screen of the form and the Freshworks choices of the selected field', () => {
+  const { app } = dashboard();
+  Object.assign(app.wizardForm, { jiraConnectionId: 'j', jiraProjectKey: 'SD', jiraIssueType: 'Task' });
+  app.jiraCreateMeta = [{ fieldId: 'customfield_1', name: 'Tier', required: false, hasDefaultValue: false, options: ['Gold', 'Silver', 'Bronze'] }];
+  app.freshFields = [{ id: 'cf_tier', name: 'Tier', options: ['gold', 'Platinum', 'Silver plus'] }];
+  app.selectedFieldMapping = { jiraField: 'fields.customfield_1', freshField: 'custom_fields.cf_tier', direction: 'BIDIRECTIONAL', valueMapping: [] };
+
+  assert.deepEqual(plain(app.valueMappingOptions('jira')), [], 'a create screen loaded for another form is not used');
+  app.jiraCreateMetaKey = 'j\nSD\nTask';
+  assert.deepEqual(plain(app.valueMappingOptions('jira')), ['Gold', 'Silver', 'Bronze']);
+  assert.deepEqual(plain(app.valueMappingOptions('fresh')), ['gold', 'Platinum', 'Silver plus']);
+
+  // Gold has a choice of the same name (case ignored, like applyValueMapping): not unmapped.
+  assert.deepEqual(plain(app.unmappedValueOptions('jira')), ['Silver', 'Bronze']);
+  assert.deepEqual(plain(app.unmappedValueOptions('fresh')), ['Platinum', 'Silver plus']);
+  app.addValueMappingRow('Silver', 'Silver plus');
+  app.addValueMappingRow('', 'Platinum (ID: 4)');
+  assert.deepEqual(plain(app.selectedFieldMapping.valueMapping), [{ from: 'Silver', to: 'Silver plus' }, { from: '', to: 'Platinum (ID: 4)' }]);
+  assert.deepEqual(plain(app.unmappedValueOptions('jira')), ['Bronze']);
+  assert.deepEqual(plain(app.unmappedValueOptions('fresh')), [], 'a row with the `(ID: x)` form covers its option');
+
+  // Only the side the mapping writes from is listed.
+  app.selectedFieldMapping.direction = 'FRESH_TO_JIRA';
+  assert.deepEqual(plain(app.unmappedValueOptions('jira')), []);
+  app.selectedFieldMapping.direction = 'JIRA_TO_FRESH';
+  assert.deepEqual(plain(app.unmappedValueOptions('jira')), ['Bronze']);
+  assert.deepEqual(plain(app.unmappedValueOptions('fresh')), []);
+
+  assert.equal(app.isUnknownValueOption('jira', 'silver'), false);
+  assert.equal(app.isUnknownValueOption('jira', 'Silvr'), true);
+  assert.equal(app.isUnknownValueOption('jira', ' '), false);
+  assert.equal(app.isUnknownValueOption('fresh', 'Platinum (ID: 4)'), false);
+
+  // Without options on one side nothing is unmapped and nothing is unknown: a text field passes values as they are.
+  app.freshFields = [{ id: 'cf_tier', name: 'Tier' }];
+  assert.deepEqual(plain(app.unmappedValueOptions('jira')), []);
+  assert.equal(app.isUnknownValueOption('fresh', 'Anything'), false);
+  app.selectedFieldMapping = null;
+  assert.deepEqual(plain(app.valueMappingOptions('jira')), []);
+});
+
+test('a rejected save naming a user mapping or cross-reference field opens the Features stage', () => {
+  const { app } = dashboard();
+  app.wizardTab = 'fields';
+  app.wizardRequestError({ error: 'Invalid request body', details: { fields: { 'userSync.userMappings.0.freshUserId': ['Expected number'] } } }, 'x');
+  assert.equal(app.wizardTab, 'features');
+  app.wizardTab = 'fields';
+  app.wizardRequestError({ error: 'Invalid request body', details: { fields: { 'subtaskSync.direction': ['Invalid'] } } }, 'x');
+  assert.equal(app.wizardTab, 'features');
+});
+
+test('the warnings count user pairs as the save sends them: a blank row is no mapping yet', () => {
+  const { app } = dashboard();
+  app.openWizardEdit({ ...savedRule(), userSync: { autoMapByEmail: false, userMappings: [] } });
+  app.jiraFields = [{ id: 'customfield_9', name: 'Approver', schema: { type: 'user', custom: 'com.atlassian.jira.plugin.system.customfieldtypes:userpicker' } }];
+  app.wizardForm.fieldMappings = [{ jiraField: 'customfield_9', freshField: 'cf_approver', direction: 'FRESH_TO_JIRA' }];
+  const userWarnings = () => app.wizardWarnings.filter((w: { message: string }) => /user/i.test(w.message)).length;
+  const before = userWarnings();
+  assert.ok(before > 0, 'a user picker without user mappings is warned');
+  app.addUserMappingRow();
+  assert.equal(userWarnings(), before);
+  Object.assign(app.wizardForm.userSync.userMappings[0], { jiraAccountId: 'acc-1', freshUserId: '11' });
+  assert.equal(userWarnings(), 0);
+});
+
+// ---------------------------------------------------------------------------------------------
+// Markup
+// ---------------------------------------------------------------------------------------------
+
+/** The keys of an interface in src/types/index.ts, read from its source. */
+function interfaceKeys(name: string): string[] {
+  const source = readFileSync('src/types/index.ts', 'utf8');
+  const body = source.match(new RegExp(`export interface ${name} \\{([\\s\\S]*?)\\n\\}`))?.[1];
+  assert.ok(body, name);
+  return [...body.matchAll(/^ {2}(\w+)\??:/gm)].map(m => m[1]);
+}
+
+test('every configurable setting of IntegrationRule is bound in the rule editor', () => {
+  // Not edited in the editor, each for a reason: identity and timestamps; `enabled` is switched on the rule list.
+  const notEdited = new Set(['id', 'createdAt', 'updatedAt', 'enabled']);
+  // Nothing in the engine reads it (Project Pitfalls §32), so the editor does not offer it; a save keeps it.
+  const unused = new Set(['issueLinking.jiraCustomFieldForFreshLink']);
+  const nested: Record<string, string> = { userSync: 'UserSyncConfig', issueLinking: 'IssueLinkingConfig', subtaskSync: 'SubtaskSyncConfig' };
+  const paths: string[] = [];
+  for (const key of interfaceKeys('IntegrationRule')) {
+    if (notEdited.has(key)) continue;
+    if (nested[key]) paths.push(...interfaceKeys(nested[key]).map(sub => key + '.' + sub));
+    else paths.push(key);
+  }
+  // Edited through a helper of the editor rather than bound directly.
+  const viaHelper: Record<string, string> = { triggerFilters: 'filterRows(', resyncChecks: 'activeSweepChoice' };
+  const missing = paths.filter(path => !unused.has(path) && !html.includes(viaHelper[path] ?? 'wizardForm.' + path));
+  assert.deepEqual(missing, []);
+  assert.equal(html.includes('jiraCustomFieldForFreshLink'), false);
+});
+
+test('the new pickers are native datalists that exist, with labelled inputs that accept any value', () => {
+  for (const id of ['wizard-jira-users', 'wizard-fresh-agents', 'wizard-jira-custom-fields', 'wizard-fresh-custom-fields',
+    'value-mapping-jira-options', 'value-mapping-fresh-options']) {
+    assert.equal(html.split(`<datalist id="${id}">`).length, 2, id);
+    assert.ok(html.includes(`list="${id}"`), id);
+  }
+  for (const id of ['wizard-fallback-fresh-agent', 'wizard-fallback-jira-user', 'wizard-jira-ticket-id-field', 'wizard-fresh-issue-key-field',
+    'wizard-fresh-jira-link-field', 'wizard-subtask-direction']) {
+    assert.ok(html.includes(`for="${id}"`) && html.includes(`id="${id}"`), id);
+  }
+  assert.match(html, /x-model="wizardForm\.syncInternalNotes"/);
+  assert.ok(html.includes('aria-describedby="wizard-jira-jql-help"') && html.includes('id="wizard-jira-jql-help"'));
+});

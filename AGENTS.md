@@ -108,7 +108,7 @@ Self-hosted, enterprise-grade bidirectional synchronization engine between **Atl
 │       ├── palette.ts                     # Command palette (Ctrl/⌘+K): tabs, rules, connections and pairs; navigates, prefills Manual sync, sends no write
 │       ├── errorHints.ts                  # errorHintFor()/openErrorHint(): hint rows under stored errors and their jump to the rule editor or connection
 │       ├── integrations.ts, rulePreview.ts, importExport.ts, migration.ts, connections.ts, alerts.ts, settings.ts, ...
-│       └── wizard/                        # Rule editor: state, options, filters, mappings, editor (incl. Duplicate), metadata, catalogues, save (incl. the unsaved-changes guard), checks (Test JQL, Jira create screen, warnings)
+│       └── wizard/                        # Rule editor: state, options, filters, mappings, editor (incl. Duplicate), metadata, catalogues, save (incl. the unsaved-changes guard), checks (Test JQL, Jira create screen, warnings), users (User mappings panel)
 ├── scripts/
 │   ├── build-web.mjs                      # esbuild bundling of src/web into public/assets (npm run build:web / dev:web)
 │   ├── test-live.mjs                      # Live-instance test runner (npm run test:live)

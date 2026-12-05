@@ -223,7 +223,9 @@ const EXPECTED: Record<string, { confirms: number; requests: Array<[string, stri
     workingOnWeekends: true, pollingIntervalSeconds: 120, resyncChecks: false,
     linkedSweep: { activeEnabled: true, activeIntervalMinutes: 15, closedEnabled: true, closedIntervalMinutes: 1440 },
     statusMappings: [], priorityMappings: [], userSync: { autoMapByEmail: true, userMappings: [] }, issueLinking: { syncRemoteLinks: true },
-    subtaskSync: { enabled: false, jiraSubtaskTypeName: 'Sub-task' }, fieldMappings: [],
+    subtaskSync: { enabled: false, jiraSubtaskTypeName: 'Sub-task', direction: 'BIDIRECTIONAL' }, fieldMappings: [],
+    // Engine defaults the editor fills in for the Advanced panel (JFSHD-117); the same meaning as unset.
+    pairingCommentEnabled: true, syncOnlyPublicAttachments: false,
     triggerFilters: { jiraFilters: { all: [], newItems: [], synced: [] }, freshFilters: { all: [], newItems: [], synced: [] } },
   }]] },
   toggleIntegration: { confirms: 0, requests: [['POST', '/api/integrations', { id: 'i1', name: 'Rule', jiraProjectKey: 'SD', enabled: true, jiraConnectionId: 'j', freshConnectionId: 'f', direction: 'BIDIRECTIONAL', conflictResolution: 'LAST_WINS' }]] },

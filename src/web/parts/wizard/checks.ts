@@ -57,11 +57,18 @@ export function wizardChecksPart(api: ApiClient) {
       }
     },
 
+    /** The loaded create screen while it belongs to the form's connection, project and issue type; otherwise null. */
+    get wizardCreateMeta(): JiraCreateMetaFieldInfo[] | null {
+      const key = createMetaKey(this.wizardForm);
+      return key && key === this.jiraCreateMetaKey ? this.jiraCreateMeta : null;
+    },
+
     /** The non-blocking warnings of the form, by stage; the create screen counts only while it belongs to the form. */
     get wizardWarnings(): WizardWarning[] {
-      const key = createMetaKey(this.wizardForm);
-      const createMeta = key && key === this.jiraCreateMetaKey ? this.jiraCreateMeta : null;
-      return collectWizardWarnings(this.wizardForm, this.jiraFields, createMeta);
+      const createMeta = this.wizardCreateMeta;
+      // User mappings as the save sends them: a blank row added in the editor is no mapping yet.
+      const form = this.wizardForm.userSync ? { ...this.wizardForm, userSync: this.userSyncPayload() } : this.wizardForm;
+      return collectWizardWarnings(form, this.jiraFields, createMeta);
     },
 
     /** The Test JQL answer while the connection, project, issue type and JQL are those it was sent for; otherwise null. */

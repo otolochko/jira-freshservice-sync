@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { choiceLabels, freshStatusChoices, normalizeName, suggestFieldMappings, suggestPriorityMappings, suggestStatusMappings } from '../services/setup/autoMapping.js';
+import { allowedValueLabels, choiceLabels, freshFieldOptions, freshStatusChoices, normalizeName, suggestFieldMappings, suggestPriorityMappings, suggestStatusMappings } from '../services/setup/autoMapping.js';
 import { matchesTriggerFilters } from '../services/sync/triggerFilters.js';
 import { RULE_TEMPLATES } from '../services/setup/ruleTemplates.js';
 
@@ -233,4 +233,25 @@ test('bug escalation filters match Freshworks tags and Jira labels arrays', () =
   assert.equal(matchesTriggerFilters({ tags: ['x'] } as any, t.rule.triggerFilters!.freshFilters, undefined, false), false);
   assert.equal(matchesTriggerFilters({ fields: { labels: ['freshworks-escalation'] } } as any, t.rule.triggerFilters!.jiraFilters, undefined, false), true);
   assert.equal(matchesTriggerFilters({ fields: { labels: [] } } as any, t.rule.triggerFilters!.jiraFilters, undefined, false), false);
+});
+
+test('freshFieldOptions lists the choice labels of each field by name, each once, and skips fields without any', () => {
+  assert.deepEqual(freshFieldOptions([
+    { name: 'subject' },
+    { name: 'cf_site', choices: ['Kyiv', ' Kyiv', 'Lviv'] },
+    { name: 'cf_tier', choices: [{ id: 1, value: 'Gold' }, { id: 2, value: 'Silver' }] },
+    { name: 'priority', choices: { Low: 1, High: 3 } },
+    { name: 'cf_empty', choices: [] },
+    { choices: ['No name'] },
+    null
+  ]), { cf_site: ['Kyiv', 'Lviv'], cf_tier: ['Gold', 'Silver'], priority: ['Low', 'High'] });
+  assert.deepEqual(freshFieldOptions(undefined), {});
+});
+
+test('allowedValueLabels reads value, else name, trimmed and once, without disabled options', () => {
+  assert.deepEqual(allowedValueLabels([
+    { id: '1', value: 'Kyiv' }, { id: '2', value: 'Kyiv ' }, { id: '3', value: 'Lviv', disabled: true },
+    { id: '4', name: 'High' }, 'Plain', { id: '5', value: '  ' }, null
+  ]), ['Kyiv', 'High', 'Plain']);
+  assert.deepEqual(allowedValueLabels(undefined), []);
 });
