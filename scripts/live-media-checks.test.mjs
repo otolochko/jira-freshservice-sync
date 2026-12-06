@@ -94,12 +94,17 @@ test('flags a new same-byte attachment after reverse replay', async () => {
   assert.equal(result.code, 'MEDIA_REPLAY_CHANGED');
 });
 
-test('a file in a Freshservice note counts for description delivery without claiming inline rendering', async () => {
+/**
+ * The Jira description fixture with its Freshworks partner. `onResync(direction, world)` stands in for one forced resync of
+ * the pair and returns the job status and log run; by default the job completes in the requested direction and writes nothing.
+ */
+function jiraDescriptionScenario(onResync, { deliver = true } = {}) {
   const issue = { key: 'T-3', fields: { attachment: [] } };
   const ticket = { attachments: [] };
-  const notes = [], records = [];
+  const notes = [], records = [], resyncs = [];
   const link = { id: 'link', jiraIssueKey: issue.key, freshTicketId: 15 };
   let marker, payload, linked = false;
+  const world = { issue, ticket, notes };
   const runCheck = mediaScenarioRunner({
     jira: {
       createIssue: async ({ summary }) => { marker = summary; return issue; },
@@ -109,11 +114,12 @@ test('a file in a Freshservice note counts for description delivery without clai
         return issue.fields.attachment;
       },
       getAttachmentMediaId: async () => 'media-id',
-      getIssue: async () => issue,
+      getIssue: async () => structuredClone(issue),
+      getComments: async () => [],
       updateIssue: async (_key, fields) => { Object.assign(issue.fields, fields); },
       downloadAttachment: async () => payload
     },
-    fresh: { getTicket: async () => ticket, getConversations: async () => notes,
+    fresh: { getTicket: async () => structuredClone(ticket), getConversations: async () => structuredClone(notes),
       downloadAttachment: async () => payload, getAttachmentPageUrl: () => 'https://example.invalid/attachments/21' },
     rule: { jiraProjectKey: 'T', jiraIssueType: 'Task' },
     prefix: 'fixture', png, mediaGates: { jiraLabel: 'custom-label', freshTag: 'custom tag' },
@@ -122,19 +128,81 @@ test('a file in a Freshservice note counts for description delivery without clai
       assert.deepEqual(issue.fields.labels, ['custom-label']);
       if (linked) return;
       linked = true;
+      if (!deliver) { ticket.description = `<p>${marker}</p>`; return; }
       ticket.description = `<p>${marker}</p><p>[Image: fixture.png]</p>`;
-      notes.push({ attachments: [{ id: '21', name: 'fixture.png', size: payload.length }] });
+      notes.push({ id: 30, attachments: [{ id: '21', name: 'fixture.png', size: payload.length }] });
+    },
+    resyncPair: async (linkId, direction) => {
+      resyncs.push([linkId, direction]);
+      const jobId = `job-${resyncs.length}`;
+      return onResync?.(direction, world) ?? { jobId, status: 'COMPLETED', run: { direction, triggerSource: 'MANUAL', entries: [] } };
     },
     adfToText: doc => doc?.content?.[0]?.text || '',
     textToAdf: text => ({ type: 'doc', content: [{ text }] }),
     record: (...entry) => records.push(entry), checkAbort() {}, save() {}
   });
-  const result = await runCheck(mediaChecks.find(spec => spec.name === 'jira_description_inline_on_create'));
+  return { world, records, resyncs, run: () => runCheck(mediaChecks.find(spec => spec.name === 'jira_description_inline_on_create')) };
+}
+
+test('a file in a Freshservice note counts for description delivery without claiming inline rendering', async () => {
+  const scenario = jiraDescriptionScenario();
+  const result = await scenario.run();
   assert.equal(result.phase, 'verified');
+  assert.equal(result.status, undefined);
   assert.equal(result.outcome, 'attachment_only');
   assert.equal(result.bytesMatch, true);
   assert.deepEqual(result.targetAttachmentIds, ['21']);
-  assert.deepEqual(records, [['jira', 'T-3'], ['fresh', 15]]);
+  assert.deepEqual(scenario.records, [['jira', 'T-3'], ['fresh', 15]]);
+  // Two forced resyncs of the pair from the target back to the source, both quiet.
+  assert.deepEqual(scenario.resyncs, [['link', 'FRESH_TO_JIRA'], ['link', 'FRESH_TO_JIRA']]);
+  assert.deepEqual(result.resyncs.map(row => [row.jobId, row.status, row.direction]), [['job-1', 'COMPLETED', 'FRESH_TO_JIRA'], ['job-2', 'COMPLETED', 'FRESH_TO_JIRA']]);
+  assert.deepEqual(result.resyncChanges, []);
+});
+
+test('a forced resync that rewrites a description or adds a note, comment or file fails the description check', async () => {
+  const writes = {
+    // The JFSHD-103 rewrite: the tag still renders, so only the exact HTML shows it.
+    freshDescriptionExact: world => { world.ticket.description = world.ticket.description.replace('<p>[Image', '<p> [Image'); },
+    freshNotes: world => { world.notes.push({ id: 31, attachments: [] }); },
+    freshAttachments: world => { world.ticket.attachments.push({ id: 22 }); },
+    jiraDescription: world => { world.issue.fields.description = { type: 'doc', content: [{ text: 'rewritten' }] }; },
+    jiraAttachments: world => { world.issue.fields.attachment.push({ id: '11' }); }
+  };
+  for (const [name, write] of Object.entries(writes)) {
+    const scenario = jiraDescriptionScenario((direction, world) => {
+      write(world);
+      return { jobId: 'job', status: 'COMPLETED', run: { direction, triggerSource: 'MANUAL', entries: [] } };
+    });
+    const result = await scenario.run();
+    assert.equal(result.status, 'failed', name);
+    assert.equal(result.code, 'RESYNC_NOT_QUIET', name);
+    assert.ok(result.resyncChanges.includes(name), `${name}: ${result.resyncChanges}`);
+  }
+  // A description write that restored the same bytes is still a write: the job's log run lists it.
+  {
+    const scenario = jiraDescriptionScenario(direction => ({ jobId: 'job', status: 'COMPLETED',
+      run: { direction, triggerSource: 'MANUAL', entries: [{ payload: { updatedFields: ['summary', 'description'] } }] } }));
+    const result = await scenario.run();
+    assert.deepEqual([result.status, result.code, result.resyncChanges], ['failed', 'RESYNC_NOT_QUIET', ['descriptionWritten']]);
+  }
+});
+
+test('a description image that never arrived is reported as such, without forced resyncs of the pair', async () => {
+  const scenario = jiraDescriptionScenario(undefined, { deliver: false });
+  const result = await scenario.run();
+  assert.deepEqual([result.status, result.code, result.outcome], ['failed', 'MEDIA_DESCRIPTION_IMAGE_MISSING', 'missing']);
+  assert.deepEqual(scenario.resyncs, []);
+});
+
+test('a failed resync job fails the check, and a resync that did not run forced in the direction under test skips it', async () => {
+  const failed = await jiraDescriptionScenario(() => ({ jobId: 'job', status: 'FAILED', run: null })).run();
+  assert.deepEqual([failed.status, failed.code, failed.resyncs.length], ['failed', 'RESYNC_JOB_FAILED', 1]);
+
+  for (const run of [null, { direction: 'JIRA_TO_FRESH', triggerSource: 'MANUAL', entries: [] }, { direction: 'FRESH_TO_JIRA', triggerSource: 'RESYNC_CHECKS', entries: [] }]) {
+    const result = await jiraDescriptionScenario(() => ({ jobId: 'job', status: 'COMPLETED', run })).run();
+    assert.deepEqual([result.status, result.phase, result.code], ['skipped', 'verified', 'RESYNC_DIRECTION_NOT_UNDER_TEST'], JSON.stringify(run));
+    assert.equal(result.resyncs.length, 2);
+  }
 });
 
 test('Freshworks description staging writes the configured tag only after its image is ready', async () => {

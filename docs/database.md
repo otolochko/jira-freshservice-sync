@@ -979,7 +979,7 @@ export interface ResyncLinkJobPayload {
   linkId: string;
   jiraKey: string;
   freshTicketId: number;
-  direction?: 'JIRA_TO_FRESH' | 'FRESH_TO_JIRA'; // manual link's initial sync; without it the policy chooses
+  direction?: 'JIRA_TO_FRESH' | 'FRESH_TO_JIRA'; // manual link's initial sync or a per-pair resync; without it the policy chooses
 }
 
 export interface IgnoredRecord {

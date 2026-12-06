@@ -14,7 +14,7 @@ import type { JiraClient } from '../jira/jiraClient.js';
 import { buildFreshBaseline, calculateChecksum, fieldsChangedSince, jiraFieldMatches, jiraStatusCategory, mappingSignatures, recordJiraWrite, storedJiraDescription } from './linkSnapshots.js';
 import { applyInitialJiraStatus, jiraTransitionHops, jiraTransitionOptions, transitionJiraIssue } from './jiraTransitions.js';
 import { inlineImageRegistry } from './attachmentSync.js';
-import { jiraHoldsTransferredImages } from './descriptionImageSync.js';
+import { jiraHoldsTransferredImages, registryTiedCopy } from './descriptionImageSync.js';
 import { buildJiraDescriptionAdf, hasMediaSingle } from './inlineMediaEmbedding.js';
 import { transferredDescriptionImages, type InlineImageMedia } from './inlineImageService.js';
 import { warnSwallowed, type SyncHandlerContext } from './handlerContext.js';
@@ -910,9 +910,9 @@ export async function handleFreshEvent(ctx: SyncHandlerContext, event: FreshSync
           if (!(integration.syncInlineImages !== false && /<img\b/i.test(descToUpdate)) &&
               normalizeDescription(adfToHtml(target.fields?.description)) === normalizeDescription(expected)) {
             descToUpdate = undefined;
-          } else if (integration.syncInlineImages === false && typeof descToUpdate === 'string' &&
-              jiraHoldsTransferredImages(ctx.db, link, target, ticket, descToUpdate)) {
-            // Images off would write each <img> as text over the media node of its Jira copy (JFSHD-105).
+          } else if (typeof descToUpdate === 'string' && jiraHoldsTransferredImages(ctx.db, link, target, ticket, descToUpdate)) {
+            // Jira already holds each image as its copy: images off would write each <img> as text over its media node
+            // (JFSHD-105), images on a Jira image the transfer embedded in Freshworks as `[Image omitted]` (JFSHD-104).
             descToUpdate = undefined;
           }
         }
@@ -926,9 +926,9 @@ export async function handleFreshEvent(ctx: SyncHandlerContext, event: FreshSync
           if (/<img\b/i.test(descToUpdate)) {
             const imgResult = await ctx.inlineImageService.processFreshHtmlImagesForJira(
               descToUpdate, link.jiraIssueKey, jiraClient, freshClient, inlineImageRegistry(ctx.db, link.id, integration.id), ticket.attachments,
-              { omitRejected: true }
+              { omitRejected: true, tied: descReadTarget ? registryTiedCopy(ctx.db, link, descReadTarget, ticket) : undefined }
             );
-            if (imgResult.downloadedCount > 0 || imgResult.omitted.length) { descToUpdate = imgResult.transformedHtml; uploaded = imgResult.media; }
+            if (imgResult.downloadedCount > 0 || imgResult.omitted.length || imgResult.tiedCount) { descToUpdate = imgResult.transformedHtml; uploaded = imgResult.media; }
             if (imgResult.omitted.length) omittedDescriptionImages = imgResult.omitted;
             transferredImages = transferredDescriptionImages(imgResult.media);
             // Nothing was transferred and Jira already holds this text: an omitted image whose URL differs on

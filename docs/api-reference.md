@@ -91,6 +91,7 @@ The **Jira ⟷ Freshworks Sync Hub** exposes a RESTful management API and pollin
   - [DELETE /api/integrations/:id/links/:linkId](#delete-apiintegrationsidlinkslinkid)
   - [POST /api/integrations/:id/links](#post-apiintegrationsidlinks)
   - [POST /api/integrations/:id/links/:linkId/unlink](#post-apiintegrationsidlinkslinkidunlink)
+  - [POST /api/integrations/:id/links/:linkId/resync](#post-apiintegrationsidlinkslinkidresync)
   - [GET /api/integrations/:id/ignored-records](#get-apiintegrationsidignored-records)
   - [DELETE /api/integrations/:id/ignored-records/:recordId](#delete-apiintegrationsidignored-recordsrecordid)
 - [Resolving uncertain remote creations](#resolving-uncertain-remote-creations)
@@ -1881,7 +1882,7 @@ Queues a reconciliation of every existing link of the selected integration and r
 
 `total` is the number of links; `alreadyQueued` counts links that already have a waiting `RESYNC_LINK` job. Links flagged as missing a remote record are included. Progress is visible in the queue (`GET /api/queue`) and in the per-record audit log runs; a summary entry (`RESYNC_CHECKS` / `RECONCILE`) records how many jobs were queued. Failed jobs can be requeued with the queue retry endpoints.
 
-Each job fetches both records and applies the same authority rules as before: `JIRA_WINS` selects Jira; `FRESH_WINS` selects Freshworks. `LAST_WINS` selects the record with the later valid update timestamp (Jira on ties); invalid timestamps are skipped. A failed fetch is retried by the queue; a record that is not found fails the job and flags the pair as missing a remote record. Disabled rules, direction, and filters still apply. A link retired after queuing is skipped.
+Each job fetches both records and applies the same authority rules as before: `JIRA_WINS` selects Jira; `FRESH_WINS` selects Freshworks. `LAST_WINS` selects the record with the later valid update timestamp (Jira on ties); invalid timestamps are skipped. A failed fetch is retried by the queue; a record that is not found fails the job and flags the pair as missing a remote record. Disabled rules, direction, and filters still apply. A link retired after queuing is skipped. To resync one pair, use [`POST /api/integrations/:id/links/:linkId/resync`](#post-apiintegrationsidlinkslinkidresync).
 
 Unknown integration or an integration without Jira and Freshworks connections return `400` with `{ "error": "..." }`. So do a connection of the rule that cannot be read (its fixed `… cannot be read: …` text) and a rule row whose configuration cannot be parsed (the parse error, which can quote part of the stored rule; [Project Pitfalls §25](project-pitfalls.md)). See [Sync Engine](sync-engine.md#16-operating-schedule--reconciliation) for details.
 
@@ -2868,6 +2869,30 @@ curl -H "Authorization: Bearer $MANAGEMENT_API_TOKEN" -X POST http://localhost:3
   -d '{ "jiraKey": "ITSM-104", "freshTicketId": 2048, "suppressRediscovery": true }'
 ```
 
+### POST /api/integrations/:id/links/:linkId/resync
+
+Queues a forced resync of one pair and returns immediately: one `RESYNC_LINK` job in the `MANUAL` queue tier (work an operator waits for, claimed before discovery, resync and sweep jobs), which reads both records and runs the handler of the chosen direction with `forceFieldSync`, so every mapped field is written again even when the checksums match. It is the per-pair form of [`POST /api/integrations/:id/resync`](#post-apiintegrationsidresync), with the same retries, backoff, per-site HTTP 429 pause and wait for another run of the pair. A manual push (`POST /api/sync/manual`) is not forced. The body is optional.
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `direction` | `JIRA_TO_FRESH` \| `FRESH_TO_JIRA` | No | The side to resync from. Without it the job chooses as the rule's resync does: the rule direction, then `JIRA_WINS` / `FRESH_WINS`, then `LAST_WINS` by the update timestamps (Jira on ties); while a Jira status of the pair is still being written (`POST_CREATE`, `JIRA_TRANSITION`), Freshworks → Jira runs unforced instead, under the conflict policy. |
+
+When a resync job of the pair is already waiting, its id is returned with `queued: false` and the job moves to the `MANUAL` tier. A waiting job without a direction takes the requested one; a request without a direction keeps the waiting job's. A job of the pair that is already running does not count: a new job is queued and runs after it. The job id is also the run id of its audit log entries (`GET /api/logs/runs?runId=<jobId>`), whose `direction` tells which side ran; a job that found nothing to log (for example the link was retired meanwhile, or the rule no longer syncs the requested direction) completes without a run. The request is accepted while sync is paused for maintenance; the job waits in the queue.
+
+- **202 Accepted**:
+  ```json
+  { "success": true, "jobId": "0b6c1c8e-6f0a-4f5e-9d3e-2b1f3c4d5e6f", "queued": true }
+  ```
+- **400**: invalid body (unknown keys or another `direction` value); the rule is disabled or has no Jira and Freshworks connections assigned; the rule does not sync the requested direction.
+- **404**: `{ "error": "Integration not found" }` or `{ "error": "Sync link not found" }` (also for a link of another rule).
+- **409**: a connection of the rule cannot be read (its fixed `… cannot be read: …` text, [Project Pitfalls §25](project-pitfalls.md)); the pair is in creation recovery review (resume it with [`POST /api/sync/manual`](#post-apisyncmanual) and `resumeCreationRecovery`), its creation is still being recovered, or a record of it was reported missing; a Jira description image repair is pending and the direction is not `FRESH_TO_JIRA` (that direction finishes it); a Jira status is still being written and the direction is `JIRA_TO_FRESH`; a waiting resync job of the pair carries the other direction. These are the link state gates of the dashboard's push buttons ([Project Pitfalls §13](project-pitfalls.md)).
+
+```bash
+curl -H "Authorization: Bearer $MANAGEMENT_API_TOKEN" -X POST http://localhost:3000/api/integrations/INTEGRATION_ID/links/LINK_ID/resync \
+  -H "Content-Type: application/json" \
+  -d '{ "direction": "JIRA_TO_FRESH" }'
+```
+
 ### GET /api/integrations/:id/ignored-records
 
 Returns `{ "records": [...] }`, newest first: the records an unlink with `suppressRediscovery` excluded from re-creation under this rule. Each has `id`, `integrationId`, `provider` (`JIRA` or `FRESH`), `connectionId`, `recordId` (Jira key or ticket id as text), `jiraIssueId` (Jira only; a moved issue with a new key still matches), `counterpart` (the record it was paired with), `reason` and `createdAt`. 404 for an unknown integration. A manual link of either record removes its rows; deleting the integration removes all of them.
@@ -2956,6 +2981,7 @@ Removes one ignored record by its `id`, so the rule may create a counterpart for
 | `DELETE` | `/api/integrations/:id/links/:linkId` | Retire a link whose provider records are both gone | None | `{ success: true, removed: true, pendingJobsRemoved }` |
 | `POST` | `/api/integrations/:id/links` | Link an existing Jira issue with an existing Freshworks ticket (`201`; `409` with pairing artifacts while sync is paused for maintenance) | `{ jiraKey, freshTicketId, initialDirection?, pairingArtifacts?, allowSubtaskMirroring? }` | `{ link, seeded, artifacts, jobId?, warnings }` |
 | `POST` | `/api/integrations/:id/links/:linkId/unlink` | Unlink a live pair; no remote writes | `{ jiraKey, freshTicketId, suppressRediscovery }` | `{ success: true, removed: true, suppressRediscovery, ...counts }` |
+| `POST` | `/api/integrations/:id/links/:linkId/resync` | Queue a forced resync of one pair (`RESYNC_LINK`, `MANUAL` tier, `202`); a waiting job of the pair is returned | `{ direction? }` | `{ success: true, jobId, queued }` |
 | `GET` | `/api/integrations/:id/ignored-records` | List records excluded from re-creation by an unlink | None | `{ records: [...] }` |
 | `DELETE` | `/api/integrations/:id/ignored-records/:recordId` | Allow re-creation of one ignored record again | None | `{ success: true }` |
 | `GET` | `/api/integrations/:id/creation-intents` | List unresolved creation intents | None | `{ intents: [...] }` |

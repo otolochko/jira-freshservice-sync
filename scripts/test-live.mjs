@@ -245,6 +245,19 @@ const manual = async body => {
     await sleep(Math.min(1000, Math.max(1, deadline - Date.now())));
   }
 };
+/** Queues a forced resync of one pair (JFSHD-104), waits for its job and returns its final status and log run (null without one). */
+const resyncPair = async (linkId, direction) => {
+  checkAbort();
+  const { jobId } = await api('POST', `/integrations/${encodeURIComponent(integrationId)}/links/${encodeURIComponent(linkId)}/resync`, { direction });
+  if (!jobId) throw new Error('Resync did not return a job ID');
+  const job = { id: jobId, status: 'PENDING' }; report.jobs.push(job); persist();
+  while (!['COMPLETED', 'FAILED'].includes(job.status)) {
+    await sleep(Math.min(1000, Math.max(1, deadline - Date.now())));
+    checkAbort(); job.status = (await api('GET', `/queue/jobs/${encodeURIComponent(jobId)}`)).job?.status || 'UNKNOWN'; persist();
+  }
+  const [run] = (await api('GET', `/logs/runs?runId=${encodeURIComponent(jobId)}`)).runs || [];
+  return { jobId, status: job.status, run: run ?? null };
+};
 const findLink = async (key, cleanup = false) => (await api('GET', `/integrations/${encodeURIComponent(integrationId)}/links?jiraKey=${encodeURIComponent(key)}`, undefined, cleanup)).link;
 const findMediaLink = async (identifiers, finalRead = false) => (await api('GET', `/integrations/${encodeURIComponent(integrationId)}/links?${new URLSearchParams(identifiers)}`, undefined, finalRead)).link;
 /** Links of pairs created by a check other than fixture_and_link; cleanup removes them once both records are deleted. */
@@ -511,7 +524,7 @@ try {
       await runCheck(spec.name, async () => {
         if (spec.kind !== 'description') needPair();
         return mediaScenarioRunner({ jira, fresh, freshPlatform, ...commentAuthors, rule, requesterId: freshConfig.serviceAgentId,
-          prefix, png, pair: { jiraKey, freshId }, mediaGates: profile.mediaGates, manual, findLink: findMediaLink, record, adfToText, textToAdf, checkAbort,
+          prefix, png, pair: { jiraKey, freshId }, mediaGates: profile.mediaGates, manual, resyncPair, findLink: findMediaLink, record, adfToText, textToAdf, checkAbort,
           save: detail => { report.checks[spec.name] = { status: 'running', ...detail }; persist(); } })(spec);
       });
     }

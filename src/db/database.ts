@@ -61,7 +61,7 @@ export const resyncJobKey = (integrationId: string, linkId: string): string => J
  * Priority tiers of `queue_jobs.priority`; a lower value is claimed first. Disjoint from the 0 (normal) and 1 (background)
  * of older builds, which every start maps to these tiers.
  * MANUAL: work an operator started and waits for (manual sync and pushes, a manual link's initial sync, creation-intent
- * resolve and reject). DISCOVERY: records polling found changed, and handler follow-ups. RESYNC: a rule's bulk resync.
+ * resolve and reject, a forced resync of one pair). DISCOVERY: records polling found changed, and handler follow-ups. RESYNC: a rule's bulk resync.
  * SWEEP: the linked-record sweep.
  */
 export const QUEUE_PRIORITY = { MANUAL: 10, DISCOVERY: 20, RESYNC: 30, SWEEP: 40 } as const;
@@ -2571,6 +2571,32 @@ export class AppDatabase {
       }
       const jobId = crypto.randomUUID();
       const payload: ResyncLinkJobPayload = { integrationId, linkId: link.id, jiraKey: link.jiraIssueKey, freshTicketId: link.freshTicketId, direction };
+      this.db.prepare(`INSERT INTO queue_jobs
+        (id, type, payload, status, attempts, max_attempts, scheduled_at, dedup_key, priority, integration_id)
+        VALUES (?, 'RESYNC_LINK', ?, 'PENDING', 0, 5, ?, ?, ${QUEUE_PRIORITY.MANUAL}, ?)`).run(jobId, JSON.stringify(payload), new Date().toISOString(), key, integrationId);
+      return { jobId, queued: true };
+    })();
+  }
+
+  /**
+   * Queue a forced resync of one link (`POST /api/integrations/:id/links/:linkId/resync`): a MANUAL-tier RESYNC_LINK
+   * job, carrying `direction` when one is given. A waiting resync job of the link is returned instead (`queued` false),
+   * raised to the MANUAL tier and given the direction when it has none. Null when the waiting job carries the other
+   * direction: answering with it would run the pair the way the caller did not ask for.
+   */
+  enqueueLinkResync(integrationId: string, link: SyncLink, direction?: CreationDirection): { jobId: string; queued: boolean } | null {
+    return this.db.transaction(() => {
+      const key = resyncJobKey(integrationId, link.id);
+      const waiting = this.db.prepare("SELECT id, json_extract(payload, '$.direction') AS direction FROM queue_jobs WHERE dedup_key = ? AND status = 'PENDING'")
+        .get(key) as { id: string; direction: string | null } | undefined;
+      if (waiting) {
+        if (direction && waiting.direction && waiting.direction !== direction) return null;
+        if (direction && !waiting.direction) this.db.prepare("UPDATE queue_jobs SET payload = json_set(payload, '$.direction', ?) WHERE id = ?").run(direction, waiting.id);
+        this.db.prepare(`UPDATE queue_jobs SET priority = ${QUEUE_PRIORITY.MANUAL} WHERE id = ? AND priority > ${QUEUE_PRIORITY.MANUAL}`).run(waiting.id);
+        return { jobId: waiting.id, queued: false };
+      }
+      const jobId = crypto.randomUUID();
+      const payload: ResyncLinkJobPayload = { integrationId, linkId: link.id, jiraKey: link.jiraIssueKey, freshTicketId: link.freshTicketId, ...(direction ? { direction } : {}) };
       this.db.prepare(`INSERT INTO queue_jobs
         (id, type, payload, status, attempts, max_attempts, scheduled_at, dedup_key, priority, integration_id)
         VALUES (?, 'RESYNC_LINK', ?, 'PENDING', 0, 5, ?, ?, ${QUEUE_PRIORITY.MANUAL}, ?)`).run(jobId, JSON.stringify(payload), new Date().toISOString(), key, integrationId);
