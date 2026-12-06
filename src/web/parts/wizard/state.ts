@@ -16,7 +16,7 @@ export function wizardStatePart() {
     wizardLoadedFreshConnectionId: '' as string | null | undefined,
     // Nested groups and the lists bound outside row templates exist before a rule is opened so wizard bindings never read undefined.
     wizardForm: { userSync: {}, issueLinking: {}, subtaskSync: {}, linkedSweep: {}, titleTemplates: {}, commentHeaderTemplates: {}, labelTagFilter: { mode: '', patterns: [] },
-      jiraTransitionFields: [], jiraTransitionPaths: [], freshClosedStatuses: [] } as unknown as WizardForm,
+      jiraTransitionFields: [], jiraTransitionPaths: [], freshClosedStatuses: [], workingDays: [], holidayDates: [] } as unknown as WizardForm,
     // The code typed in the "add a closed status" input of the Status matrix; not part of the rule.
     freshClosedStatusInput: '' as number | string,
   } satisfies ThisType<App>;

@@ -1,4 +1,5 @@
 import type { App } from '../app.js';
+import { effectiveTimeZone, localTime } from '../../services/sync/scheduleHelper.js';
 
 /** How dates are shown: in the browser's time zone or in UTC. */
 export type TimeZoneMode = 'local' | 'utc';
@@ -50,25 +51,31 @@ export function formatPart() {
     },
 
     /**
-     * The UTC operating hours of a rule in the browser's time zone, with today's offset (it can change with daylight
-     * saving time). '' when either value is missing or not HH:MM; equal values mean no hour restriction, as on the
-     * server (src/services/sync/scheduleHelper.ts), and a start after the end is an overnight window.
+     * The operating hours of a rule, set in its schedule zone (`zone`, UTC when unset or unknown), in the browser's time
+     * zone for today in the rule's zone, with the offsets of today (they can change with daylight saving time). '' when
+     * either value is missing or not HH:MM, and when the browser's clock shows the same hours as the rule's zone; equal
+     * values mean no hour restriction, as on the server (src/services/sync/scheduleHelper.ts), and a start after the end
+     * is an overnight window.
      */
-    scheduleHint(from: string | null | undefined, to: string | null | undefined): string {
+    scheduleHint(from: string | null | undefined, to: string | null | undefined, zone?: string | null): string {
       const start = clockMinutes(from);
       const end = clockMinutes(to);
       if (start === null || end === null) return '';
-      // No '24/7': the weekend switch still applies (scheduleHelper.ts checks it first).
+      // No '24/7': the working days and holidays still apply.
       if (start === end) return 'No hour restriction';
       const now = new Date();
-      const today = Date.UTC(now.getFullYear(), now.getMonth(), now.getDate());
-      const first = new Date(today + start * 60000);
-      const last = new Date(today + (end < start ? end + 1440 : end) * 60000);
-      const clock = (d: Date) => pad(d.getHours()) + ':' + pad(d.getMinutes());
+      const local = localTime(now, effectiveTimeZone({ scheduleTimezone: zone ?? undefined }));
+      // Minutes the rule's zone is ahead of UTC now.
+      const ruleOffset = Math.round((Date.UTC(local.year, local.month - 1, local.day, local.hour, local.minute) - Math.floor(now.getTime() / 60000) * 60000) / 60000);
+      const today = Date.UTC(local.year, local.month - 1, local.day);
+      const first = new Date(today + (start - ruleOffset) * 60000);
+      const last = new Date(today + ((end < start ? end + 1440 : end) - ruleOffset) * 60000);
       const offset = -first.getTimezoneOffset();
-      const zone = 'UTC' + (offset < 0 ? '-' : '+') + pad(Math.floor(Math.abs(offset) / 60)) + ':' + pad(Math.abs(offset) % 60);
+      if (offset === ruleOffset) return '';
+      const clock = (d: Date) => pad(d.getHours()) + ':' + pad(d.getMinutes());
+      const label = 'UTC' + (offset < 0 ? '-' : '+') + pad(Math.floor(Math.abs(offset) / 60)) + ':' + pad(Math.abs(offset) % 60);
       const nextDay = last.toDateString() !== first.toDateString();
-      return clock(first) + '–' + clock(last) + (nextDay ? ' (next day)' : '') + ' local time today (' + zone + ')';
+      return clock(first) + '–' + clock(last) + (nextDay ? ' (next day)' : '') + ' local time today (' + label + ')';
     },
 
     // Readable label for an integration direction.

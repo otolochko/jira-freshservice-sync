@@ -203,6 +203,25 @@ test('disabled rules, missing credentials, and UTC schedule do not advance check
   } finally { f.db.close(); }
 });
 
+test('polling follows a time-zone schedule with working days and holidays (JFSHD-112)', async () => {
+  const f = fixture();
+  try {
+    // New York 09:00-17:00, Monday to Friday, Tuesday 2026-03-10 a holiday. Every instant below is inside a UTC 09:00-17:00 window.
+    f.rule.scheduleTimezone = 'America/New_York'; f.rule.workingHoursFrom = '09:00'; f.rule.workingHoursTo = '17:00';
+    f.rule.workingDays = [1, 2, 3, 4, 5]; f.rule.holidayDates = ['2026-03-10'];
+    f.db.saveIntegration(f.rule);
+    await f.polling.runOnce(new Date('2026-03-09T12:30:00Z')); // Monday 08:30 EDT: before the window
+    await f.polling.runOnce(new Date('2026-03-10T15:00:00Z')); // Tuesday 11:00 EDT: holiday
+    await f.polling.runOnce(new Date('2026-03-14T15:00:00Z')); // Saturday 11:00 EDT: not a working day
+    await f.polling.runOnce(new Date('2026-03-09T21:00:00Z')); // Monday 17:00 EDT: after the window
+    assert.equal(f.calls.length, 0);
+    assert.ok(f.db.getPollingStates().every(state => !state.lastCompletedAt));
+    await f.polling.runOnce(new Date('2026-03-09T13:00:00Z')); // Monday 09:00 EDT: inside
+    assert.equal(f.calls.length, 2);
+    assert.equal(f.db.getPollingStates().filter(state => state.lastCompletedAt).length, 2);
+  } finally { f.db.close(); }
+});
+
 test('one failing direction does not prevent the other direction from polling', async () => {
   const f = fixture();
   f.clients.jiraClient.searchIssues = async () => { throw { status: 403 }; };

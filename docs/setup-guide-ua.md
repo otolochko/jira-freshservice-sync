@@ -362,7 +362,7 @@ curl -X POST "http://localhost:3000/api/notifications/$NOTIFICATION_ID/test" \
 
 ## 6. Configure polling
 
-Enable the integration after creating and selecting both connections. In the first wizard step, choose **Check for changes every** from the list. The default is 2 minutes and the range is 30 seconds to 24 hours. Operating hours and weekends use UTC.
+Enable the integration after creating and selecting both connections. In the first wizard step, choose **Check for changes every** from the list. The default is 2 minutes and the range is 30 seconds to 24 hours. The operating schedule (hours, working days and holidays) uses the rule's time zone, UTC unless you choose another, and follows daylight saving time on its own.
 
 The first run checks roughly the last five minutes. Use Bulk Migration for older unlinked tickets. Subsequent cycles use the SQLite checkpoint and pick up changes after downtime. A page read error does not advance progress.
 
@@ -388,7 +388,7 @@ Click **+ New Integration** on the dashboard to open the six-step wizard.
 | **Department / Group** | Freshworks department and group |
 | **Sync direction** | `↔ Bidirectional`, `→ Jira→Fresh` or `← Fresh→Jira` |
 | **Conflict resolution** | `LAST_WINS`, `JIRA_WINS` or `FRESH_WINS` |
-| **Schedule** | Operating hours in UTC and weekend synchronization |
+| **Schedule** | Time zone (UTC by default), working days, holidays and operating hours; the preview shows the local time and whether the rule is active now or paused until when |
 
 ### Step 2 — Features and subtasks
 
@@ -604,7 +604,7 @@ npx tsx --test src/tests/resilienceVerification.test.ts          # Error handlin
 
 | Problem | Solution |
 |---|---|
-| Polling does not find changes | Check connections, direction, filters, the UTC schedule and the latest error in Scheduled Sync. |
+| Polling does not find changes | Check connections, direction, filters, the operating schedule (time zone, working days, holidays, hours) and the latest error in Scheduled Sync. |
 | `No Jira/Freshworks connection assigned` in Scheduled Sync | Create connections on **Connections** and select them in the rule. This can occur with integrations created before connections were introduced. |
 | `… connection "…" (…) cannot be read: SETTINGS_ENCRYPTION_KEY is required …` in Scheduled Sync or the Inbox | The connection was saved encrypted and the service now runs without the key. Start the service again with the `SETTINGS_ENCRYPTION_KEY` the credentials were saved with. This normally stops every rule: every start with the key encrypts all stored connections, so only connections saved after the key was removed still work. If the key is lost, use **Replace configuration** on **Connections** and enter the connection again (see [Deployment](deployment.md#lost-encryption-key)). |
 | `… connection "…" (…) cannot be read: its stored configuration is not valid …` | The stored connection is damaged. Use **Replace configuration** on **Connections** and enter the connection again, or restore the database from a backup (see [Deployment](deployment.md#restore-procedure)). Other rules keep running meanwhile. |

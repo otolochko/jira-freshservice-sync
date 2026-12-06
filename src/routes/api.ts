@@ -50,7 +50,7 @@ import { applyRateLimit, rateLimitedConnections, type RateLimitPause } from '../
 import type { QueueWorker } from '../services/queue/queueWorker.js';
 import type { PollingService } from '../services/polling/pollingService.js';
 import type { IntegrationClients } from '../services/sync/handlerContext.js';
-import { isWithinSchedule } from '../services/sync/scheduleHelper.js';
+import { isWithinSchedule, isValidTimeZone, isValidDateKey, canonicalTimeZoneCase, MAX_HOLIDAY_DATES } from '../services/sync/scheduleHelper.js';
 import { IntegrationRule, Connection, JiraConfig, FreshConfig, NotificationConfig, AlertNotification, type LinkDetails,
   type TitleTemplates, type CommentHeaderTemplates, type LabelTagFilter, type JiraCreateMetaResult,
   type JqlTestResult, type RulePreviewResult } from '../types/index.js';
@@ -155,6 +155,13 @@ const labelTagFilterSchema = z.object({
   patterns: z.array(z.string().trim().min(1, 'labelTagFilter patterns must not be blank').max(100, 'labelTagFilter patterns must be at most 100 characters'))
     .min(1, 'labelTagFilter needs at least one pattern').max(50, 'labelTagFilter takes at most 50 patterns')
 }).strict().nullable().optional();
+// Operating schedule (JFSHD-112). null (or an empty string for the time zone) removes the setting; absent keeps the stored one.
+const scheduleTimezoneSchema = z.preprocess(value => value === '' ? null : value, z.string().trim()
+  .refine(isValidTimeZone, 'scheduleTimezone must be an IANA time zone name such as Europe/Kyiv or UTC').transform(canonicalTimeZoneCase).nullable().optional());
+const workingDaysSchema = z.array(z.number().int().min(0, 'workingDays takes 0 (Sunday) to 6 (Saturday)').max(6, 'workingDays takes 0 (Sunday) to 6 (Saturday)'))
+  .min(1, 'workingDays needs at least one day').transform(days => [...new Set(days)].sort((a, b) => a - b)).nullable().optional();
+const holidayDatesSchema = z.array(z.string().trim().refine(isValidDateKey, 'holidayDates takes calendar dates written YYYY-MM-DD'))
+  .max(MAX_HOLIDAY_DATES, `holidayDates takes at most ${MAX_HOLIDAY_DATES} dates`).transform(dates => [...new Set(dates)].sort()).nullable().optional();
 // null (or an empty string) explicitly unassigns a connection; absent keeps the stored one.
 const connectionRef = z.preprocess(value => value === '' ? null : value, z.string().trim().min(1).nullable().optional());
 // Sweeps run on polling cycles, so an interval below the polling interval means every cycle. Up to seven days.
@@ -165,6 +172,7 @@ const integrationSchema = z.object({
   workingOnWeekends: z.boolean().optional(),
   workingHoursFrom: optionalText,
   workingHoursTo: optionalText,
+  scheduleTimezone: scheduleTimezoneSchema, workingDays: workingDaysSchema, holidayDates: holidayDatesSchema,
   resyncChecks: z.boolean().optional(),
   pollingIntervalSeconds: z.number().int().min(30).max(86400).optional(),
   linkedSweep: z.object({
@@ -345,7 +353,8 @@ function normalizeCommentHeaderTemplates(value: CommentHeaderTemplates | null): 
 }
 
 /** Rule settings that a request may remove with null (absent keeps the stored value). */
-type NullableRuleSettings = { titleTemplates?: TitleTemplates | null; commentHeaderTemplates?: CommentHeaderTemplates | null; labelTagFilter?: LabelTagFilter | null };
+type NullableRuleSettings = { titleTemplates?: TitleTemplates | null; commentHeaderTemplates?: CommentHeaderTemplates | null; labelTagFilter?: LabelTagFilter | null;
+  scheduleTimezone?: string | null; workingDays?: number[] | null; holidayDates?: string[] | null };
 
 /** Applies POST /integrations defaults for absent optional fields, preserving values from an existing rule. */
 function buildIntegrationRule(body: Omit<Partial<IntegrationRule>, keyof NullableRuleSettings> & NullableRuleSettings & Pick<IntegrationRule, 'jiraProjectKey' | 'jiraIssueType'>,
@@ -404,6 +413,9 @@ function buildIntegrationRule(body: Omit<Partial<IntegrationRule>, keyof Nullabl
     workingOnWeekends: body.workingOnWeekends !== undefined ? body.workingOnWeekends : (existing?.workingOnWeekends !== undefined ? existing.workingOnWeekends : true),
     workingHoursFrom: body.workingHoursFrom !== undefined ? body.workingHoursFrom : existing?.workingHoursFrom,
     workingHoursTo: body.workingHoursTo !== undefined ? body.workingHoursTo : existing?.workingHoursTo,
+    scheduleTimezone: body.scheduleTimezone !== undefined ? body.scheduleTimezone ?? undefined : existing?.scheduleTimezone,
+    workingDays: body.workingDays !== undefined ? body.workingDays ?? undefined : existing?.workingDays,
+    holidayDates: body.holidayDates !== undefined ? (body.holidayDates?.length ? body.holidayDates : undefined) : existing?.holidayDates,
     resyncChecks: body.resyncChecks !== undefined ? body.resyncChecks : (existing?.resyncChecks !== undefined ? existing.resyncChecks : false),
     pollingIntervalSeconds: body.pollingIntervalSeconds ?? existing?.pollingIntervalSeconds ?? 120,
     linkedSweep: { ...DEFAULT_LINKED_SWEEP, ...existing?.linkedSweep, ...body.linkedSweep },

@@ -162,6 +162,12 @@ export interface WizardForm {
   labelTagFilter: { mode: '' | 'ALLOW' | 'DENY'; patterns: string[] };
   resyncChecks?: boolean;
   pollingIntervalSeconds?: number;
+  /** The schedule's IANA time zone as typed; '' is UTC (the save sends null). */
+  scheduleTimezone?: string;
+  /** The weekday toggles, 0 = Sunday … 6 = Saturday; the save derives `workingOnWeekends` from them. */
+  workingDays?: number[];
+  /** Holiday dates `YYYY-MM-DD`, sorted. */
+  holidayDates?: string[];
   [key: string]: unknown;
 }
 

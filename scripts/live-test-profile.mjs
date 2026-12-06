@@ -40,7 +40,9 @@ export function assertSandboxTargets(profile, jira, fresh, rule) {
     throw Object.assign(new Error('Sandbox provider or project mismatch; no test records were created'), { code: 'SANDBOX_TARGET_MISMATCH' });
   }
   if (rule.direction !== 'BIDIRECTIONAL' || rule.conflictResolution !== 'LAST_WINS' || !rule.syncAttachments ||
-      rule.workingOnWeekends === false || (rule.workingHoursFrom && rule.workingHoursTo && rule.workingHoursFrom !== rule.workingHoursTo)) {
+      rule.workingOnWeekends === false || (rule.workingHoursFrom && rule.workingHoursTo && rule.workingHoursFrom !== rule.workingHoursTo) ||
+      (Array.isArray(rule.workingDays) && rule.workingDays.length > 0 && new Set(rule.workingDays).size < 7) ||
+      (Array.isArray(rule.holidayDates) && rule.holidayDates.length > 0)) {
     throw Object.assign(new Error('Sandbox requires two-way LAST_WINS, attachments and unrestricted schedule'), { code: 'SANDBOX_RULE_INVALID' });
   }
 }

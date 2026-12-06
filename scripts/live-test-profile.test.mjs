@@ -46,8 +46,12 @@ test('tenant, platform, project and required rule guards reject before provider 
     [jira, { ...fresh, platform: 'freshdesk' }, rule],
     [jira, fresh, { ...rule, jiraProjectKey: 'PROD' }],
   ]) assert.throws(() => assertSandboxTargets(profile, j, f, r), { code: 'SANDBOX_TARGET_MISMATCH' });
-  for (const change of [{ direction: 'JIRA_TO_FRESH' }, { syncAttachments: false }, { workingOnWeekends: false }, { workingHoursFrom: '09:00', workingHoursTo: '18:00' }]) {
+  for (const change of [{ direction: 'JIRA_TO_FRESH' }, { syncAttachments: false }, { workingOnWeekends: false }, { workingHoursFrom: '09:00', workingHoursTo: '18:00' },
+    { workingDays: [1, 2, 3, 4, 5] }, { workingDays: [0, 1, 2, 3, 4, 5, 5] }, { holidayDates: ['2026-12-25'] }]) {
     assert.throws(() => assertSandboxTargets(profile, jira, fresh, { ...rule, ...change }), { code: 'SANDBOX_RULE_INVALID' });
+  }
+  for (const change of [{ workingDays: [0, 1, 2, 3, 4, 5, 6] }, { workingDays: [] }, { holidayDates: [] }, { scheduleTimezone: 'Europe/Kyiv' }]) {
+    assert.doesNotThrow(() => assertSandboxTargets(profile, jira, fresh, { ...rule, ...change }));
   }
   const desk = { domain: 'support.freshdesk.com', platform: 'freshdesk' };
   const deskProfile = { env: { ...env, LIVE_TEST_FRESH_DOMAIN: desk.domain }, freshPlatform: 'freshdesk' };

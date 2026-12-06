@@ -241,9 +241,12 @@ export interface IntegrationRule {
   triggerFilters?: TriggerFiltersConfig;
 
   // Grouping & Scheduling
-  workingOnWeekends?: boolean; // if false, runs are postponed outside Monday-Friday
-  workingHoursFrom?: string; // UTC "HH:mm" (e.g. "08:00")
-  workingHoursTo?: string; // UTC "HH:mm" (e.g. "18:00")
+  workingOnWeekends?: boolean; // if false (and workingDays is unset), runs are postponed outside Monday-Friday
+  workingHoursFrom?: string; // "HH:mm" in scheduleTimezone (e.g. "08:00")
+  workingHoursTo?: string; // "HH:mm" in scheduleTimezone (e.g. "18:00")
+  scheduleTimezone?: string; // IANA time zone of the schedule (e.g. "Europe/Kyiv"); absent means UTC
+  workingDays?: number[]; // Days the rule runs on, 0 = Sunday … 6 = Saturday; absent derives them from workingOnWeekends
+  holidayDates?: string[]; // "YYYY-MM-DD" dates in scheduleTimezone on which the rule does not run
   resyncChecks?: boolean; // Sweep active linked pairs on every polling cycle, whatever linkedSweep.activeIntervalMinutes says
   pollingIntervalSeconds?: number; // Automatic discovery interval; default 120 seconds
   linkedSweep?: LinkedSweepConfig; // Linked-record sweep per group; default active every 15 minutes, closed daily

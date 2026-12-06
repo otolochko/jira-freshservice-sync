@@ -318,8 +318,8 @@ test('POST /api/integrations/:id/poll outside the UTC operating hours is 409 wit
     const res = await f.poll('rule');
     assert.equal(res.statusCode, 409);
     assert.deepEqual(res.json(), {
-      error: 'Outside the operating hours of this rule: Weekend execution disabled (paused until Monday 08:00 UTC)',
-      reason: 'Weekend execution disabled (paused until Monday 08:00 UTC)',
+      error: 'Outside the operating hours of this rule: Weekend execution disabled (paused until Monday 2030-01-07 08:00 UTC)',
+      reason: 'Weekend execution disabled (paused until Monday 2030-01-07 08:00 UTC)',
       nextAvailable: '2030-01-07T08:00:00.000Z'
     });
     assert.deepEqual(f.requests, []);

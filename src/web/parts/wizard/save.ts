@@ -1,12 +1,13 @@
 import type { ApiClient } from '../../apiClient.js';
 import type { App } from '../../app.js';
+import { schedulePayload } from './schedule.js';
 import type { WizardForm } from './types.js';
 
 /** The wizard stages in order, with the top-level rule keys each one edits; the unsaved-changes question names them. */
 const WIZARD_SECTIONS: Array<[label: string, keys: string[]]> = [
   ['General & direction', ['name', 'jiraConnectionId', 'freshConnectionId', 'jiraProjectKey', 'jiraIssueType', 'freshTicketType',
     'freshDepartmentId', 'freshGroupId', 'direction', 'conflictResolution', 'pollingIntervalSeconds', 'resyncChecks', 'linkedSweep',
-    'workingOnWeekends', 'workingHoursFrom', 'workingHoursTo']],
+    'workingOnWeekends', 'workingHoursFrom', 'workingHoursTo', 'scheduleTimezone', 'workingDays', 'holidayDates']],
   ['Features & subtasks', ['syncComments', 'syncInternalNotes', 'syncAttachments', 'syncInlineImages', 'syncOnlyPublicAttachments',
     'pairingCommentEnabled', 'technicalSignaturesEnabled', 'jiraUnflaggedCommentVisibility', 'jiraCustomFieldForTicketId',
     'freshCustomFieldForIssueKey', 'issueLinking', 'userSync', 'subtaskSync', 'titleTemplates', 'commentHeaderTemplates', 'labelTagFilter']],
@@ -106,8 +107,9 @@ export function wizardSavePart(api: ApiClient) {
      * direction left out, trigger filters trimmed, unset connections null, empty resolve-field, transition-field and
      * transition-path rows dropped (a partly filled row is sent, so the server names what is missing), blank
      * intermediate statuses removed, the closed status codes as sorted, distinct numbers, `userSync` cleaned up by
-     * `userSyncPayload`, and the title templates, comment headers and labels <-> tags filter normalised (null when unset,
-     * since an absent key keeps the stored value). The unsaved-changes guard compares the same body.
+     * `userSyncPayload`, the title templates, comment headers and labels <-> tags filter normalised (null when unset,
+     * since an absent key keeps the stored value), and the operating schedule as `schedulePayload` sends it (working days
+     * with `workingOnWeekends` derived from them). The unsaved-changes guard compares the same body.
      */
     wizardPayload(): Record<string, unknown> {
       const stripAuto = (rows: Array<Record<string, unknown>> | undefined) => (rows || []).map(({ _auto, reason: _reason, ...row }) => row);
@@ -130,7 +132,8 @@ export function wizardSavePart(api: ApiClient) {
         ...(this.wizardForm.userSync ? { userSync: this.userSyncPayload() } : {}),
         ...(this.wizardForm.titleTemplates ? { titleTemplates: titleTemplatesPayload(this.wizardForm.titleTemplates) } : {}),
         ...(this.wizardForm.commentHeaderTemplates ? { commentHeaderTemplates: commentHeadersPayload(this.wizardForm.commentHeaderTemplates) } : {}),
-        ...(this.wizardForm.labelTagFilter ? { labelTagFilter: labelTagFilterPayload(this.wizardForm.labelTagFilter) } : {})
+        ...(this.wizardForm.labelTagFilter ? { labelTagFilter: labelTagFilterPayload(this.wizardForm.labelTagFilter) } : {}),
+        ...schedulePayload(this.wizardForm)
       };
     },
 
@@ -209,7 +212,7 @@ export function wizardSavePart(api: ApiClient) {
       }
       const baseMessage = err.error || fallback;
       const fullMessage = details.length ? `${baseMessage} (${details.join('; ')})` : baseMessage;
-      if (/connection|jiraProjectKey|jiraIssueType/i.test(fullMessage)) this.wizardTab = 'general';
+      if (/connection|jiraProjectKey|jiraIssueType|scheduleTimezone|workingDays|holidayDates|workingHours/i.test(fullMessage)) this.wizardTab = 'general';
       else if (/statusMappings|freshResolveFields|jiraTransitionFields|jiraTransitionPaths|freshClosedStatuses/.test(fullMessage)) this.wizardTab = 'statuses';
       else if (/priorityMappings/.test(fullMessage)) this.wizardTab = 'priorities';
       else if (/userSync|issueLinking|subtaskSync|jiraCustomFieldForTicketId|freshCustomFieldForIssueKey|titleTemplates|commentHeaderTemplates|labelTagFilter/.test(fullMessage)) this.wizardTab = 'features';
@@ -229,6 +232,12 @@ export function wizardSavePart(api: ApiClient) {
       }
       if (this.wizardForm.enabled !== false && (!this.wizardForm.jiraConnectionId || !this.wizardForm.freshConnectionId)) {
         this.notify('Select a Jira connection and a Freshworks connection before saving an enabled integration rule.', 'error');
+        this.wizardTab = 'general';
+        return;
+      }
+
+      if (this.scheduleTimeZoneError) {
+        this.notify(this.scheduleTimeZoneError, 'error');
         this.wizardTab = 'general';
         return;
       }

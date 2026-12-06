@@ -228,6 +228,8 @@ const EXPECTED: Record<string, { confirms: number; requests: Array<[string, stri
     pairingCommentEnabled: true, syncOnlyPublicAttachments: false,
     // Unset formatting settings (JFSHD-110) are sent as null: an absent key would keep what the server has stored.
     titleTemplates: null, commentHeaderTemplates: null, labelTagFilter: null,
+    // The operating schedule (JFSHD-112): UTC, the days workingOnWeekends gave the rule, no holidays.
+    scheduleTimezone: null, workingDays: null, holidayDates: [],
     triggerFilters: { jiraFilters: { all: [], newItems: [], synced: [] }, freshFilters: { all: [], newItems: [], synced: [] } },
   }]] },
   toggleIntegration: { confirms: 0, requests: [['POST', '/api/integrations', { id: 'i1', name: 'Rule', jiraProjectKey: 'SD', enabled: true, jiraConnectionId: 'j', freshConnectionId: 'f', direction: 'BIDIRECTIONAL', conflictResolution: 'LAST_WINS' }]] },

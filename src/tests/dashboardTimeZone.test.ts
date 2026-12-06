@@ -94,7 +94,7 @@ test('the titles of the toggles name the browser zone for local time', () => {
   assert.equal(app.timeZoneToggleLabel, 'Dates in UTC; switch to local time (' + zone + ')');
 });
 
-test('scheduleHint converts the UTC operating hours to local time with today\'s offset', () => {
+test('scheduleHint converts the operating hours of a UTC rule to local time with today\'s offset', () => {
   const { app } = dashboard();
   assert.equal(app.scheduleHint('09:00', '17:00'), '14:30–22:30 local time today (UTC+05:30)');
   assert.equal(app.scheduleHint('8:00', ' 17:00 '), '13:30–22:30 local time today (UTC+05:30)', 'one-digit hours and spaces, as the server reads them');
@@ -107,6 +107,20 @@ test('scheduleHint converts the UTC operating hours to local time with today\'s 
   for (const [from, to] of [['', '17:00'], [undefined, '17:00'], ['08:00', null], ['24:00', '17:00'], ['08:60', '17:00'], ['8am', '17:00'], ['08:00', '5pm'], ['0800', '17:00']]) {
     assert.equal(app.scheduleHint(from, to), '', `${from} - ${to}`);
   }
+});
+
+test('scheduleHint reads the hours in the rule zone (JFSHD-112); an unknown zone is UTC, as on the server', () => {
+  const { app } = dashboard();
+  // Zones without daylight saving time, so the expectations hold on every date.
+  assert.equal(app.scheduleHint('09:00', '17:00', 'Asia/Tokyo'), '05:30–13:30 local time today (UTC+05:30)');
+  assert.equal(app.scheduleHint('09:00', '17:00', 'America/Bogota'), '19:30–03:30 (next day) local time today (UTC+05:30)');
+  assert.equal(app.scheduleHint('22:00', '06:00', 'Asia/Tokyo'), '18:30–02:30 (next day) local time today (UTC+05:30)', 'an overnight window');
+  assert.equal(app.scheduleHint('09:00', '17:00', 'UTC'), app.scheduleHint('09:00', '17:00'));
+  for (const unknown of ['', null, undefined, 'Mars/Olympus']) {
+    assert.equal(app.scheduleHint('09:00', '17:00', unknown), '14:30–22:30 local time today (UTC+05:30)', String(unknown));
+  }
+  assert.equal(app.scheduleHint('09:00', '17:00', 'Asia/Kolkata'), '', 'the same clock as the browser: nothing to convert');
+  assert.equal(app.scheduleHint('09:00', '09:00', 'Asia/Tokyo'), 'No hour restriction');
 });
 
 test('scheduleHint writes a negative offset and the next day of a zone west of UTC', () => {
@@ -206,32 +220,35 @@ test('dates in the markup go through formatDate or queueDate', () => {
   assert.ok(html.includes(`x-text="zone === 'utc' ? 'Hours are in UTC' : 'Hours are in local time'"`));
 });
 
-test('the rule row shows the hours only when both are set, with the local hint in Local mode', () => {
+test('the rule row shows the schedule summary, with the local hint in Local mode', () => {
   const { app, context } = dashboard();
   const all = elements();
-  const hours = all.find(el => el.attrs['x-text']?.includes("' UTC'") && el.attrs['x-text'].includes('item.workingHoursTo'))!;
-  const box = all.find(el => el.attrs['x-show']?.includes('item.workingOnWeekends === false'))!;
-  const hint = all.find(el => el.attrs['x-text']?.includes('scheduleHint(item.workingHoursFrom, item.workingHoursTo)'))!;
-  assert.ok(hours && box && hint);
+  const box = all.find(el => el.attrs['x-show'] === 'scheduleSummary(item)')!;
+  const summary = all.find(el => el.attrs['x-text'] === 'scheduleSummary(item)')!;
+  const hint = all.find(el => el.attrs['x-text']?.includes('scheduleHint(item.workingHoursFrom, item.workingHoursTo, item.scheduleTimezone)'))!;
+  assert.ok(box && summary && hint);
+  assert.ok(!html.includes("' UTC' : ''"), 'the summary is a typed method, not an inline expression');
   context.app = app;
   const run = (expression: string, item: Record<string, unknown>) => {
     context.item = item;
     return vm.runInContext(`with (app) { with ({ item }) { (${expression}) } }`, context);
   };
-  assert.equal(run(hours.attrs['x-text'], { workingHoursFrom: '08:00' }), '', 'never "08:00-undefined UTC"');
+  assert.equal(run(summary.attrs['x-text'], { workingHoursFrom: '08:00' }), '', 'never "08:00-undefined UTC"');
   assert.ok(!run(box.attrs['x-show'], { workingHoursFrom: '08:00' }), 'only a start is ignored by the server');
-  assert.equal(run(hours.attrs['x-text'], { workingHoursFrom: '08:00', workingHoursTo: '18:00' }), '08:00-18:00 UTC');
-  assert.equal(run(hours.attrs['x-text'], { workingOnWeekends: false }), ' [No weekends]');
+  assert.equal(run(summary.attrs['x-text'], { workingHoursFrom: '08:00', workingHoursTo: '18:00' }), '08:00-18:00 UTC');
+  assert.equal(run(summary.attrs['x-text'], { workingOnWeekends: false }), 'Mon–Fri');
 
   const both = { workingHoursFrom: '09:00', workingHoursTo: '17:00' };
   assert.equal(run(hint.attrs['x-text'], both), '(14:30–22:30 local time today (UTC+05:30))');
   assert.ok(run(hint.attrs['x-show'], both));
+  assert.equal(run(hint.attrs['x-text'], { ...both, scheduleTimezone: 'Asia/Tokyo' }), '(05:30–13:30 local time today (UTC+05:30))', 'hours in the rule zone');
+  assert.ok(!run(hint.attrs['x-show'], { ...both, scheduleTimezone: 'Asia/Kolkata' }), 'no hint when the browser clock shows the same hours');
   assert.ok(!run(hint.attrs['x-show'], { workingHoursFrom: '09:00' }));
   app.setTimeZone('utc');
-  assert.ok(!run(hint.attrs['x-show'], both), 'UTC mode shows the UTC hours only');
+  assert.ok(!run(hint.attrs['x-show'], both), 'UTC mode shows the hours in the rule zone only');
 
-  const wizard = all.find(el => el.attrs['x-text'] === 'scheduleHint(wizardForm.workingHoursFrom, wizardForm.workingHoursTo)');
-  assert.equal(wizard?.attrs['x-show'], 'scheduleHint(wizardForm.workingHoursFrom, wizardForm.workingHoursTo)', 'the wizard shows the hint under its inputs');
+  const wizard = all.find(el => el.attrs['x-text'] === 'scheduleHint(wizardForm.workingHoursFrom, wizardForm.workingHoursTo, wizardForm.scheduleTimezone)');
+  assert.equal(wizard?.attrs['x-show'], 'scheduleHint(wizardForm.workingHoursFrom, wizardForm.workingHoursTo, wizardForm.scheduleTimezone)', 'the wizard shows the hint under its inputs');
 });
 
 test('the Local/UTC toggle is reachable in the expanded sidebar, the collapsed rail and the mobile header', () => {

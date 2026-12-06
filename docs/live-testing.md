@@ -25,7 +25,7 @@ Sign in to the dashboard at `http://127.0.0.1:3001` with the sandbox token. In *
 
 - `BIDIRECTIONAL`, `LAST_WINS`, and attachment sync enabled.
 - Jira summary and Freshworks subject updates enabled in both directions.
-- Weekend polling enabled, no operating-hours restriction, and a short polling interval such as 30 seconds.
+- An unrestricted operating schedule: every working day on (weekends included), no holidays, no operating-hours restriction (any time zone). Use a short polling interval such as 30 seconds.
 - An existing Jira project, issue type, and initial status. For Freshservice, use `Incident` or leave the ticket type empty. For Freshdesk, select a type configured on the test tenant, such as `Question` if available.
 - Trigger filters the test fixtures can satisfy. See [Media test rule settings](#media-test-rule-settings) for the filters required by `--media`.
 
