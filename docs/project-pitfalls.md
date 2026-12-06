@@ -1774,11 +1774,13 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
 - **Rule:** the `Dockerfile` splits the build by input so an edit reruns only what reads it. `deps` copies only
   `package.json` and `package-lock.json` before `npm ci`; `prod-deps` (`npm prune --omit=dev`), `css`, `web` and
   `server` each start from `deps`. `css` copies `tailwind.config.cjs`, `public` and `src/web` (the Tailwind `content`
-  paths); `web` copies `scripts/build-web.mjs`, `src/types` and `src/web`; `server` copies the tsconfigs and the src
+  paths); `web` copies `scripts/build-web.mjs`, `src/types`, `src/services/sync/scheduleHelper.ts` (the operating
+  schedule check the rule editor's preview imports, §37) and `src/web`; `server` copies the tsconfigs and the src
   entries `tsconfig.build.json` compiles, one by one: `src/server.ts`, `src/types`, `src/db`, `src/routes`,
   `src/services` (so a `src/web` or test edit never reruns `tsc`). The runtime image copies `node_modules` first and
   `dist` last. When a build step gains an input (a new Tailwind `content` path, a file `build-web.mjs` reads, a folder
-  outside `src/web` and `src/types` that browser code imports, a new top-level entry under `src` for the server), add
+  outside `src/web` and `src/types` that browser code imports (or, like `scheduleHelper.ts`, a single server
+  file it imports, which must then import nothing outside the `web` stage), a new top-level entry under `src` for the server), add
   it to that stage's `COPY` lines in the same change. Generated files under copied paths are docker-ignored
   (`public/tailwind.css`, `public/assets`).
 - **Why:** with one build step after `COPY src` and `COPY public`, any edit (a test, a local `npm run dev:css` output,
@@ -2479,7 +2481,9 @@ monitoring and Poll Now. Configuration: docs/configuration.md §3.12; evaluation
   /api/integrations/:id/poll`), `isPollingExpected` (health problems, Inbox polling items, `sync_hub_integration_active`),
   the live runner (`scripts/test-live.mjs`, from `dist`) and the rule editor's preview all call it. The module imports
   only a type from `src/types`, so the browser bundle imports it directly; never re-implement the check, the next-window
-  search or the reason text in `src/web` or anywhere else, and keep the module free of server-only imports.
+  search or the reason text in `src/web` or anywhere else, and keep the module free of server-only imports. The
+  Dockerfile's `web` stage copies this one file next to `src/types` and `src/web` (§26), so a new import in it from
+  elsewhere under `src` breaks the image build (`Cannot find module` in `npm run build:web`).
   - **Why:** a second copy drifts on exactly the cases that are hard to see (DST days, overnight windows before a
     non-working day, holidays in another zone than the browser's), and the preview then says Active while the server
     defers, or the reverse.

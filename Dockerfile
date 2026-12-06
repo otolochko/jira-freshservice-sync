@@ -1,7 +1,8 @@
 # Keep in sync with .nvmrc (22.23.5). Tag pinned; no digest pinned (not verified).
 # Each build stage copies only its own inputs, so an edit reruns only the stages that read it:
 # package*.json -> deps (and everything); src/web -> css, web; public/** -> css;
-# src/types -> web, server; other server code and tsconfig*.json -> server; src/tests, docs -> nothing.
+# src/types, src/services/sync/scheduleHelper.ts -> web, server; other server code and tsconfig*.json -> server;
+# src/tests, docs -> nothing.
 FROM node:22.23.5-alpine AS deps
 
 WORKDIR /app
@@ -25,10 +26,12 @@ COPY public ./public
 COPY src/web ./src/web
 RUN npm run build:css && chmod -R a+rX ./public
 
-# Browser bundles: src/web and the shared API types it imports (src/types).
+# Browser bundles: src/web, the shared API types it imports (src/types) and the operating schedule check the rule
+# editor's preview shares with the server (scheduleHelper.ts, which imports only src/types).
 FROM deps AS web
 COPY scripts/build-web.mjs ./scripts/
 COPY src/types ./src/types
+COPY src/services/sync/scheduleHelper.ts ./src/services/sync/
 COPY src/web ./src/web
 RUN npm run build:web
 
