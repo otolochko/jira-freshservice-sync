@@ -655,10 +655,12 @@ export async function handleJiraEvent(ctx: SyncHandlerContext, event: JiraSyncEv
         }
         // The written tags also hold the ticket's own tag edits not yet copied to Jira; a tags baseline that took them in
         // would hide them from the Freshworks -> Jira run. That baseline only moves by this run's difference, also when
-        // the ticket already held the result and nothing was written (JFSHD-110).
+        // the ticket already held the result and nothing was written (JFSHD-110). The checksum is cleared as by
+        // recordFreshWrite, so the Freshworks -> Jira run compares against the moved baseline instead of returning early.
         const freshSnapshot = link.metadata?.freshSnapshot;
         if (tagsDelta && freshSnapshot && labelTagsSyncedBack(integration, 'JIRA_TO_FRESH')) {
           link.metadata = { ...link.metadata, freshSnapshot: { ...freshSnapshot, customFields: { ...freshSnapshot.customFields, tags: mergeLabelTags({ ...tagsDelta, target: previousTags }) } } };
+          link.freshChecksum = undefined;
         }
 
         // Write Fresh ticket ID into Jira custom field if configured and not yet set

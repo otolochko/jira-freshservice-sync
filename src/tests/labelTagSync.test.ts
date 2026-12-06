@@ -29,9 +29,10 @@ function rule(options: { filter?: LabelTagFilter; policy?: ConflictResolution; d
 
 /**
  * A pair whose first record is `start` (Jira P-1 with `items` as labels, or Freshworks ticket #7 with `items` as tags);
- * the handler creates its counterpart. `writes` collects every label/tag list written by an update.
+ * the handler creates its counterpart. `writes` collects every label/tag list written by an update. With `labelsScreen`
+ * the Jira screens describe `labels`, so Freshworks -> Jira values are shaped (a tag with a space leaves labels out).
  */
-async function pair(t: TestContext, options: Parameters<typeof rule>[0] & { start: 'JIRA' | 'FRESH'; items: string[] }) {
+async function pair(t: TestContext, options: Parameters<typeof rule>[0] & { start: 'JIRA' | 'FRESH'; items: string[]; labelsScreen?: boolean }) {
   const db = new AppDatabase(':memory:');
   t.after(() => {
     assert.deepEqual(db.getLogs(100, 0, 'FAILED').map(log => log.message), [], 'no handler run failed');
@@ -57,6 +58,10 @@ async function pair(t: TestContext, options: Parameters<typeof rule>[0] & { star
       return { id: '501', key: 'P-50' };
     },
     getIssue: async () => structuredClone(issue),
+    ...(options.labelsScreen ? {
+      getEditMeta: async () => ({ labels: { name: 'Labels', schema: { type: 'array', items: 'string', system: 'labels' } } }),
+      getCreateFieldMeta: async () => ({ labels: { name: 'Labels', schema: { type: 'array', items: 'string', system: 'labels' } } })
+    } : {}),
     transitionIssueToStatus: async (_key: string, name: string) => { issue.fields.status = { name }; issue.fields.updated = stamp(); return true; },
     validateFieldsAgainstEditMeta: async (_key: string, fields: any) => ({ validFields: fields, droppedFields: [] }),
     updateIssue: async (_key: string, fields: any, description?: any) => {
@@ -307,6 +312,8 @@ test('a difference the target already holds still moves its baseline, so a later
   // that removal must reach the other side instead of leaving the pair diverged (JFSHD-110).
   for (const start of ['JIRA', 'FRESH'] as const) {
     const p = await pair(t, { policy: 'LAST_WINS', start, items: ['d'] });
+    // Both sides polled once, so both checksums are set: the moved baseline must not be hidden behind a stale one.
+    await p.rounds('JIRA', 2);
     if (start === 'JIRA') {
       p.setTags(['d', 'a']); p.setLabels(['d', 'a']);
       await p.fromJira();
@@ -323,4 +330,18 @@ test('a difference the target already holds still moves its baseline, so a later
     await p.rounds('FRESH', 4);
     assert.deepEqual(p.writes, { jira: [], fresh: [] }, `created from ${start}: quiet`);
   }
+});
+
+test('a tag shaping leaves out (a space) does not move the Jira baseline, so a later Jira change keeps that tag in Freshworks', async t => {
+  const p = await pair(t, { policy: 'LAST_WINS', start: 'JIRA', items: ['d'], labelsScreen: true });
+  await p.rounds('FRESH', 2);
+  // Jira labels cannot hold a space, so this run writes no labels.
+  p.setTags(['d', 'has space']);
+  await p.fromFresh();
+  assert.deepEqual(p.labels(), ['d']);
+  // A later Jira change must not count the unwritten tag as removed in Jira.
+  p.setLabels(['d', 'b']);
+  await p.fromJira();
+  assert.deepEqual(p.tags(), ['d', 'has space', 'b']);
+  assert.deepEqual(p.labels(), ['d', 'b']);
 });

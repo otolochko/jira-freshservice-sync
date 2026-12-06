@@ -2397,16 +2397,20 @@ that the opposite poll reads back, so each needs its own echo and loss guard. Co
 - **Rule (the target baseline moves by this run's difference, not by the written list):** when the opposite direction
   also syncs labels ⟷ tags (`labelTagsSyncedBack` in `labelTagMerge.ts`: the rule runs it and a labels ⟷ tags mapping
   serves it on update), the target-side baseline becomes `mergeLabelTags` of this run's inputs applied to the
-  **previous** target baseline, also when nothing was written because the target already held the result (not when
-  the conflict policy skipped the field or Jira's edit screen dropped `labels`). A one-way rule or mapping records
-  what was written, as before.
+  **previous** target baseline, also when nothing was written because the target already held the result (an explicit
+  `labelsAlreadyMatched` in `freshToJira.ts`; not when the conflict policy skipped the field, or when shaping, e.g. a
+  tag with a space, or Jira's edit screen left `labels` out). Moving it clears that side's checksum, as
+  `recordFreshWrite` / `recordJiraWrite` do. A one-way rule or mapping records what was written, as before.
   - **Why:** the read target can hold the target side's own unsynced edits (an agent added or removed a tag since the
     last opposite poll). Recording the written list would take them into the baseline, so the opposite poll would
     never see them and the pair would stay diverged; recording nothing on a no-op merge loses the next edit there the
     same way. With the previous baseline moved by the delta, the opposite poll sees exactly the target's own edits,
-    and our items, already on the other side, are not copied back (§1).
+    and our items, already on the other side, are not copied back (§1). A baseline moved behind an unchanged checksum
+    is never read: the opposite run returns early on the checksum. A baseline moved for labels that were never written
+    makes the next Jira change remove that tag from Freshworks.
   - **Check:** `src/tests/labelTagSync.test.ts` ("edits on both sides between polls …": 192 cases of edits on both sides,
-    every policy and poll order, then quiet rounds; "a difference the target already holds still moves its baseline").
+    every policy and poll order, then quiet rounds; "a difference the target already holds still moves its baseline",
+    with both checksums set first; "a tag shaping leaves out … does not move the Jira baseline").
 - **Rule (a signature that does not rewrite on upgrade):** `mappingSignatures` adds `@labelTagFilter` only for a rule
   with a filter; `jiraConfigChanged` / `freshConfigChanged` also check that key by name, so removing a filter counts as a
   change.
