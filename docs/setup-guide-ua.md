@@ -255,7 +255,7 @@ When using the API, pass `jiraConnectionId` and `freshConnectionId` from `GET /a
 
 ### 5.4 Step 4 — Configure notifications
 
-Go to **Alerts** and click **Add alert**. Enter a name, channel, webhook URL (or, for Opsgenie, API key and region), enabled state and error filter. After saving, the notification appears in the list. Each entry can be edited, deleted or tested. Leave the URL or API key blank while editing to retain its current value.
+Go to **Alerts** and click **Add alert**. Enter a name, channel, webhook URL (or, for Opsgenie, API key and region), enabled state and error filter. After saving, the notification appears in the list. Each entry can be edited, deleted or tested. When editing, leaving the URL or API key blank keeps the saved value only if the channel stays the same. If you change channels, enter the new channel's webhook URL or Opsgenie API key.
 
 An existing configuration with a saved webhook is automatically migrated to one entry. You can create several entries, including multiple entries for one provider. All matching enabled entries receive notifications independently. Jira and Freshworks connections are configured on **Connections**, while polling status remains in **Settings**.
 
@@ -458,7 +458,7 @@ Configure fields to synchronize. For example, a rule might use these mappings.
 Each mapping can specify direction, `syncOnCreate`, `syncOnUpdate`, `defaultValueOnCreate` and a **Value Mapping** table. Conversion follows field-specific logic and `valueMapping`.
 
 > [!NOTE]
-> Saving is an upsert that fully overwrites the rule. When editing through the API, send all fields, since omitted fields reset to defaults.
+> To edit through the API, send the complete rule with its existing `id` to `POST /api/integrations`. Many omitted fields revert to defaults or are cleared. Omitted `jiraTransitionFields`, `jiraTransitionPaths`, `freshClosedStatuses`, `titleTemplates`, `commentHeaderTemplates` and `labelTagFilter` keep their saved values. Send `null` to clear `titleTemplates`, `commentHeaderTemplates` or `labelTagFilter`. See the [API reference](api-reference.md#post-apiintegrations) for field-specific behavior.
 
 ---
 

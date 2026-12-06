@@ -559,7 +559,8 @@ sequenceDiagram
     alt Already Synced or Bot Author or Pairing Token
         SE-->>SE: Skip comment
     else New User Comment
-        SE->>F: addNote(ticketId, "[Jira | User]: comment text", isInternal)
+        Note over SE,F: Default header [Jira | User]: (freshNote can customize or omit it)
+        SE->>F: addNote(ticketId, optional bold header + comment text, isInternal)
         SE->>DB: recordSyncedComment(linkId, jiraCommentId, noteId, md5Hash)
     end
 
@@ -569,7 +570,8 @@ sequenceDiagram
     alt Already Synced or Bot Agent or Pairing Token
         SE-->>SE: Skip conversation
     else New Freshworks Note
-        SE->>J: addComment(jiraKey, ADF doc: bold "[Freshworks | User]:" + converted body + marker, isPrivate)
+        Note over SE,J: Default header [Freshworks | User]: (jiraComment can customize or omit it)
+        SE->>J: addComment(jiraKey, ADF doc: optional bold header + converted body + marker, isPrivate)
         SE->>DB: recordSyncedComment(linkId, jiraCommentId, conv.id, md5Hash)
     end
 ```
@@ -586,7 +588,7 @@ A manual link records the comments and conversations that exist at link time as 
 - **Jira Service Desk Internal Comments** (identified by `sd.public.comment` property `internal === true`) map to **Freshservice Private Notes** (`private: true`).
 - **Explicitly public Jira Comments** map to **Freshworks Public Notes**. Unknown Jira visibility is treated as private. Public and private flows are controlled independently by `syncComments` and `syncInternalNotes`.
 - Freshworks private and unknown-visibility notes are synced only when `syncInternalNotes` is enabled. They become internal Jira comments and carry their inline images like public notes: Jira Service Management shows issue attachments on the portal only when they are part of a public comment, so the images of an internal comment are not exposed.
-- A bold header line names the author: by default `<strong>[Jira | John Doe]:</strong><br/>...` for notes, and a bold `[Freshworks | Jane Smith]:` paragraph for Jira comments (see Header templates below). The Freshworks author is `from_email`; private notes have none, so the `user_id` is resolved through the agent endpoint, then the requester endpoint (`first_name last_name`, else the email, cached per client), falling back to `Freshworks User` when unknown or when the lookup fails.
+- By default, Freshworks notes start with an author header such as `<strong>[Jira | John Doe]:</strong><br/>`, and Jira comments start with a bold paragraph such as `[Freshworks | Jane Smith]:`. The direction's template can customize or omit the header (see Header templates below). The Freshworks author is `from_email`; private notes have none, so the `user_id` is resolved through the agent endpoint, then the requester endpoint (`first_name last_name`, else the email, cached per client), falling back to `Freshworks User` when unknown or when the lookup fails.
 
 ### Header templates (`commentHeaderTemplates`):
 - `renderCommentHeader` (`commentSync.ts`) renders the rule's `freshNote` (Jira → Freshworks) or `jiraComment` (Freshworks → Jira) template with `renderTemplate` and trims it; an absent template is the default `[Jira | {{author}}]:` / `[Freshworks | {{author}}]:`, so default copies are byte-for-byte those of earlier versions. Values: `{{author}}` as above (Jira display name, else `Jira User`), `{{timestamp}}` from the source comment's `created` / `created_at` as `YYYY-MM-DD HH:mm UTC` (empty when missing or unparseable), `{{jiraKey}}` and `{{freshId}}` of the pair. `false`, or a header that renders empty, writes no header.
@@ -596,7 +598,7 @@ A manual link records the comments and conversations that exist at link time as 
 
 ### Formatting:
 - **Jira -> Freshworks**: the comment's ADF is rendered with `adfToHtml` (bold, italic, code, strike, underline, links, lists, headings, quotes, code blocks, tables). Text and attribute values are HTML-escaped and only `http(s)`, `mailto` and `tel` links are kept. Media nodes render as an `[Image: filename]` label (never an `<img>`); the files themselves travel as note attachments.
-- **Freshworks -> Jira**: the HTML body is converted with `htmlToAdf` and posted as an ADF document: a bold author paragraph, the converted body, then the marker as its own paragraph (unless technical signatures are disabled). Unsafe links are dropped. Note images (public and private) are transferred as Jira attachments and rendered inline: a paragraph holding only the `[Image: filename]` placeholder (surrounding whitespace and line breaks, as the Freshdesk editor produces, are ignored) of an image transferred by that same call is replaced by a `mediaSingle`/`media` node (`type: file`, the attachment's Media Services UUID resolved by `getAttachmentMediaId`, `alt` = filename). The image is still an issue attachment, because Jira requires that. Without a resolvable UUID (Jira Data Center, unexpected redirect) or after a non-transient lookup error the text placeholder stays; a transient lookup error (429, 5xx, network) is retried before the comment is created. User-typed `[Image: ...]` text is never converted, and media ids never come from HTML attributes. Description images follow the separate embedding flow below. Images become `[Image omitted]` when `syncInlineImages` is off, or when an image without provider metadata is rejected by the download policy (external host, same-origin attachment path; never downloaded), so one such image cannot block the note; verified-metadata failures and transient errors still fail for retry. Notes without an HTML body fall back to `body_text` as plain paragraphs.
+- **Freshworks -> Jira**: the HTML body is converted with `htmlToAdf` and posted as an ADF document with an optional bold header paragraph, followed by the converted body and the marker as its own paragraph (unless technical signatures are disabled). Unsafe links are dropped. Note images (public and private) are transferred as Jira attachments and rendered inline: a paragraph holding only the `[Image: filename]` placeholder (surrounding whitespace and line breaks, as the Freshdesk editor produces, are ignored) of an image transferred by that same call is replaced by a `mediaSingle`/`media` node (`type: file`, the attachment's Media Services UUID resolved by `getAttachmentMediaId`, `alt` = filename). The image is still an issue attachment, because Jira requires that. Without a resolvable UUID (Jira Data Center, unexpected redirect) or after a non-transient lookup error the text placeholder stays; a transient lookup error (429, 5xx, network) is retried before the comment is created. User-typed `[Image: ...]` text is never converted, and media ids never come from HTML attributes. Description images follow the separate embedding flow below. Images become `[Image omitted]` when `syncInlineImages` is off, or when an image without provider metadata is rejected by the download policy (external host, same-origin attachment path; never downloaded), so one such image cannot block the note; verified-metadata failures and transient errors still fail for retry. Notes without an HTML body fall back to `body_text` as plain paragraphs.
 - Checksums and pairing/marker detection remain based on plain text.
 
 ### Edit propagation:
