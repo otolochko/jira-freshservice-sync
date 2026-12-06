@@ -4,7 +4,8 @@ import type { EntityFieldSnapshot, FieldMapping, IntegrationRule, FreshSyncEvent
 import { ScheduleDeferredError } from './scheduleHelper.js';
 import { acquireRecordLocks, assertWithinSchedule, cleanupCreationMarker, RecordBusyError, reportDiagnostic, skipSameSiteRecord, writeLinkArtifacts } from './handlerSteps.js';
 import { matchesFreshNewItem } from './freshRouting.js';
-import { buildFreshToJiraCreateInput, resolveFreshToJiraValues, shapeFreshToJiraFields } from './ruleMapping.js';
+import { isLabelTagMapping, labelTagsSyncedBack, mergeLabelTags, sameLabelTagSet } from './labelTagMerge.js';
+import { buildFreshToJiraCreateInput, freshToJiraUpdateSummary, resolveFreshToJiraValues, shapeFreshToJiraFields } from './ruleMapping.js';
 import { describeSkippedJiraFields, type JiraFieldMetaMap } from './jiraFieldShaping.js';
 import { createWithRecovery, needsCreationRecoveryReview, guardPendingCreationTarget, CREATION_RECOVERY_REVIEW_MESSAGE } from './creationRecovery.js';
 import { extractJiraCustomFields, findPreferredFieldMapping, isJiraIssueKeyField, jiraMappedStatus, jiraTargetField, mapCustomFieldsFreshToJira } from './fieldMappers.js';
@@ -323,7 +324,8 @@ export async function handleFreshEvent(ctx: SyncHandlerContext, event: FreshSync
     const freshMappingSignatures = mappingSignatures(integration, 'FRESH_TO_JIRA');
     const previousFreshMappings: Record<string, string> | undefined = link?.metadata?.freshMappingSignatures;
     const freshMappingChanged = (key: string) => Boolean(previousFreshMappings && previousFreshMappings[key] !== freshMappingSignatures[key]);
-    const freshConfigChanged = Boolean(previousFreshMappings && Object.keys(freshMappingSignatures).some(freshMappingChanged));
+    // A removed label/tag filter leaves no current key, so it is checked by name.
+    const freshConfigChanged = Boolean(previousFreshMappings && [...Object.keys(freshMappingSignatures), '@labelTagFilter'].some(freshMappingChanged));
     const activeJiraTargets = new Set([
       'summary',
       'priority',
@@ -771,7 +773,7 @@ export async function handleFreshEvent(ctx: SyncHandlerContext, event: FreshSync
         let statusUpdated = false;
         const summaryMapping = findPreferredFieldMapping(integration.fieldMappings, 'FRESH_TO_JIRA', false, m => ['summary', 'title'].includes(m.jiraField.replace(/^fields\./, '')));
         const descriptionMapping = systemMapping('description');
-        const summary = summaryMapping ? mappedCustomFields.summary : rawSubject;
+        const summary = freshToJiraUpdateSummary(integration, summaryMapping, mappedCustomFields, rawSubject, link.jiraIssueKey);
         const mappedDescription = descriptionMapping ? mappedCustomFields.description : rawDescription;
         const description = mappedDescription === null ? '' : mappedDescription;
 
@@ -822,6 +824,7 @@ export async function handleFreshEvent(ctx: SyncHandlerContext, event: FreshSync
               const freshFieldKey = mapping?.freshField;
               if (
                 event.forceFieldSync || pendingJiraFields.includes(jiraKey) || (mapping && freshMappingChanged(mapping.jiraField)) || !freshFieldKey ||
+                (mapping && isLabelTagMapping(mapping) && freshMappingChanged('@labelTagFilter')) ||
                 JSON.stringify(prevFreshSnapshot.customFields?.[freshFieldKey]) !==
                   JSON.stringify(currentFreshSnapshot.customFields?.[freshFieldKey])
               ) {
@@ -829,6 +832,27 @@ export async function handleFreshEvent(ctx: SyncHandlerContext, event: FreshSync
               }
             }
           }
+        }
+
+        // Tags -> labels: only the tags added or removed since the last sync change the issue's current labels, so labels
+        // that never came from Freshworks stay; without a usable baseline (or after an unwritten change) nothing is
+        // removed (JFSHD-110). Nothing in this run writes labels before this point, so an issue already read is current.
+        const labelsMapping = findPreferredFieldMapping(integration.fieldMappings, 'FRESH_TO_JIRA', false, m => m.jiraField.replace(/^fields\./, '') === 'labels');
+        let labelsDelta: Omit<Parameters<typeof mergeLabelTags>[0], 'target'> | undefined;
+        let labelsAlreadyMatched = false;
+        if (fieldsToUpdate.labels !== undefined && labelsMapping && isLabelTagMapping(labelsMapping)) {
+          const unionOnly = !prevFreshSnapshot || event.forceFieldSync || pendingJiraFields.includes('labels') ||
+            freshMappingChanged(labelsMapping.jiraField) || freshMappingChanged('@labelTagFilter');
+          const target = targetJiraIssue ??= await jiraClient.getIssue(link.jiraIssueKey);
+          labelsDelta = {
+            mapping: labelsMapping, direction: 'FRESH_TO_JIRA', filter: integration.labelTagFilter,
+            source: currentFreshSnapshot.customFields?.[labelsMapping.freshField],
+            base: unionOnly ? undefined : prevFreshSnapshot.customFields?.[labelsMapping.freshField]
+          };
+          const merged = mergeLabelTags({ ...labelsDelta, target: target.fields?.labels });
+          labelsAlreadyMatched = sameLabelTagSet(merged, target.fields?.labels);
+          if (labelsAlreadyMatched) delete fieldsToUpdate.labels;
+          else fieldsToUpdate.labels = merged;
         }
 
         if (statusUpdated) {
@@ -921,10 +945,26 @@ export async function handleFreshEvent(ctx: SyncHandlerContext, event: FreshSync
         }
         const updatedFields = [...Object.keys(validFields), ...(descToUpdate !== undefined ? ['description'] : [])];
         let observed: JiraIssue | undefined;
+        const previousJiraFields = link.metadata?.jiraSnapshot?.customFields;
         if (updatedFields.length > 0) {
           await jiraClient.updateIssue(link.jiraIssueKey, validFields, descriptionAdf ?? descToUpdate);
           observed = await readBackJiraIssue(jiraClient, link.jiraIssueKey);
           recordJiraWrite(link, integration, validFields, descriptionAdf ?? descToUpdate, undefined, observed, true);
+        }
+        // The written labels also hold the issue's own label edits not yet copied to Freshworks; a labels baseline that
+        // took them in would hide them from the Jira -> Freshworks run. That baseline only moves by this run's difference
+        // (JFSHD-110), under every key a labels <-> tags mapping reads: after a write, or when the issue already held the
+        // result; not when shaping (a tag with a space) or the edit screen left labels out. The checksum is cleared as by
+        // recordJiraWrite, so the Jira -> Freshworks run compares against the moved baseline instead of returning early.
+        const jiraSnapshot = link.metadata?.jiraSnapshot;
+        if (labelsDelta && jiraSnapshot && (Object.hasOwn(validFields, 'labels') || labelsAlreadyMatched) &&
+          labelTagsSyncedBack(integration, 'FRESH_TO_JIRA')) {
+          const customFields = { ...jiraSnapshot.customFields };
+          for (const mapping of integration.fieldMappings.filter(isLabelTagMapping)) {
+            customFields[mapping.jiraField] = mergeLabelTags({ ...labelsDelta, target: previousJiraFields?.[mapping.jiraField] });
+          }
+          link.metadata = { ...link.metadata, jiraSnapshot: { ...jiraSnapshot, customFields } };
+          link.jiraChecksum = undefined;
         }
         logShaping();
         if (wasCreationRecovery) {

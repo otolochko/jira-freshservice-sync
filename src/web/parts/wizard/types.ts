@@ -154,6 +154,12 @@ export interface WizardForm {
   jiraCustomFieldForTicketId?: string;
   freshCustomFieldForIssueKey?: string;
   linkedSweep: Partial<LinkedSweepConfig>;
+  /** Create-only title templates as typed; a blank one is left out by the save. */
+  titleTemplates: { freshSubject?: string; jiraSummary?: string };
+  /** Comment headers: absent is the default header, false no header, a string a custom header. */
+  commentHeaderTemplates: { freshNote?: string | false; jiraComment?: string | false };
+  /** The labels <-> tags filter; mode '' is Off (the save sends null). */
+  labelTagFilter: { mode: '' | 'ALLOW' | 'DENY'; patterns: string[] };
   resyncChecks?: boolean;
   pollingIntervalSeconds?: number;
   [key: string]: unknown;

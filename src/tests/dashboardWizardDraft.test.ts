@@ -591,6 +591,24 @@ function tags() {
   return found;
 }
 
+test('the labels <-> tags filter: warned only when it is on and no mapping between Jira labels and Freshworks tags exists', () => {
+  const filter = { mode: 'DENY', patterns: ['jira-escalation'] };
+  const features = (rule: Record<string, unknown>) => warn(rule).filter(w => w.stage === 'features');
+  assert.deepEqual(features({ labelTagFilter: filter, fieldMappings: [{ jiraField: 'summary', freshField: 'subject' }] }), [{ stage: 'features',
+    message: 'The labels ⟷ tags filter has no effect: the rule has no field mapping between Jira labels and Freshworks tags. Add one under Field mappings, or turn the filter off.' }]);
+  // Labels to another Freshworks field, or tags from another Jira field, are not a labels <-> tags mapping.
+  assert.equal(features({ labelTagFilter: { ...filter, mode: 'ALLOW' }, fieldMappings: [{ jiraField: 'labels', freshField: 'cf_labels' }, { jiraField: 'components', freshField: 'tags' }] }).length, 1);
+  for (const jiraField of ['labels', 'fields.labels']) {
+    for (const direction of ['BIDIRECTIONAL', 'JIRA_TO_FRESH', 'FRESH_TO_JIRA']) {
+      assert.deepEqual(features({ labelTagFilter: filter, fieldMappings: [{ jiraField, freshField: 'tags', direction }] }), [], jiraField + ' ' + direction);
+    }
+  }
+  // Off: the form's mode '' or the payload's null.
+  assert.deepEqual(features({ labelTagFilter: { mode: '', patterns: ['x'] }, fieldMappings: [] }), []);
+  assert.deepEqual(features({ labelTagFilter: null, fieldMappings: [] }), []);
+  assert.deepEqual(features({ fieldMappings: [] }), []);
+});
+
 test('markup: Preview draft in the editor footer, the JQL input above the trigger filters, warnings per stage, the preview dialog on its own', () => {
   const all = tags();
   const preview = all.filter(t => t.attrs['@click'] === 'openDraftPreview()');
@@ -607,7 +625,7 @@ test('markup: Preview draft in the editor footer, the JQL input above the trigge
   const button = all.find(t => t.attrs['@click'] === 'testWizardJql()')!;
   assert.equal(button.attrs[':disabled'], "jqlTestLoading || !wizardForm.jiraConnectionId || !String(wizardForm.filterJiraJql || '').trim()");
 
-  for (const stage of ['statuses', 'priorities', 'fields']) {
+  for (const stage of ['features', 'statuses', 'priorities', 'fields']) {
     const list = all.find(t => t.attrs['x-show'] === `wizardWarnings.some(w => w.stage === '${stage}')`)!;
     assert.equal(list.attrs.role, 'status', stage);
     const stageAt = html.indexOf(`x-show="wizardTab === '${stage}'"`);

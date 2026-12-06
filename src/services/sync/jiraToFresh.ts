@@ -5,7 +5,7 @@ import { adfToHtml, normalizeDescription, stripCreationMarkersHtml } from '../ji
 import type { FieldMapping, FreshTicket, IntegrationRule, JiraSyncEvent, SyncLink } from '../../types/index.js';
 import { ScheduleDeferredError } from './scheduleHelper.js';
 import { acquireRecordLocks, assertWithinSchedule, cleanupCreationMarker, RecordBusyError, reportDiagnostic, skipSameSiteRecord, writeLinkArtifacts } from './handlerSteps.js';
-import { buildJiraToFreshCreateInput, preflightFreshCreatePayload, resolveJiraToFreshValues } from './ruleMapping.js';
+import { buildJiraToFreshCreateInput, jiraToFreshUpdateSubject, preflightFreshCreatePayload, resolveJiraToFreshValues } from './ruleMapping.js';
 import { createWithRecovery, findFreshCreationMarker, needsCreationRecoveryReview, guardPendingCreationTarget, CREATION_RECOVERY_REVIEW_MESSAGE } from './creationRecovery.js';
 import { classifyFreshField } from './fieldMapping.js';
 import { addFreshResolveFields, closesFreshTicket } from './freshResolveFields.js';
@@ -16,6 +16,7 @@ import { handleJiraSubtask } from './subtaskSync.js';
 import { freshDescriptionToWrite } from './descriptionImageSync.js';
 import { warnSwallowed, type SyncHandlerContext } from './handlerContext.js';
 import { classifySyncError } from '../queue/errorClassifier.js';
+import { isLabelTagMapping, labelTagsSyncedBack, mergeLabelTags, sameLabelTagSet } from './labelTagMerge.js';
 
 /** The link of a Jira issue by its id within a connection, so a moved issue (new key) is still found. */
 export function findExistingLinkByJiraId(db: AppDatabase, jiraConnectionId: string, jiraIssueId: string): SyncLink | null {
@@ -343,7 +344,8 @@ export async function handleJiraEvent(ctx: SyncHandlerContext, event: JiraSyncEv
     const jiraMappingSignatures = mappingSignatures(integration, 'JIRA_TO_FRESH');
     const previousJiraMappings: Record<string, string> | undefined = link?.metadata?.jiraMappingSignatures;
     const jiraMappingChanged = (key: string) => Boolean(previousJiraMappings && previousJiraMappings[key] !== jiraMappingSignatures[key]);
-    const jiraConfigChanged = Boolean(previousJiraMappings && Object.keys(jiraMappingSignatures).some(jiraMappingChanged));
+    // A removed label/tag filter leaves no current key, so it is checked by name.
+    const jiraConfigChanged = Boolean(previousJiraMappings && [...Object.keys(jiraMappingSignatures), '@labelTagFilter'].some(jiraMappingChanged));
 
     if (link && link.jiraChecksum === currentChecksum && !jiraConfigChanged && !event.forceFieldSync && !(wasRekeyed && integration.freshCustomFieldForIssueKey)) {
       // The status category only places the pair in a sweep group; a link saved before it was recorded gets it here.
@@ -503,7 +505,7 @@ export async function handleJiraEvent(ctx: SyncHandlerContext, event: JiraSyncEv
         const descriptionMapping = findPreferredFieldMapping(integration.fieldMappings, 'JIRA_TO_FRESH', false, m => m.freshField === 'description');
         const syncSummary = !summaryMapping || (summaryMapping.direction !== 'FRESH_TO_JIRA' && summaryMapping.syncOnUpdate !== false);
         const syncDescription = !descriptionMapping || (descriptionMapping.direction !== 'FRESH_TO_JIRA' && descriptionMapping.syncOnUpdate !== false);
-        const summaryValue = summaryMapping ? mappedCustomFields.subject : rawSummary;
+        const summaryValue = jiraToFreshUpdateSubject(integration, summaryMapping, mappedCustomFields, rawSummary, link.freshTicketId);
         const descriptionValue = descriptionMapping ? mappedCustomFields.description : rawDescHtml;
         const findStandardMapping = (field: string) => findPreferredFieldMapping(integration.fieldMappings, 'JIRA_TO_FRESH', false, m => {
           const classified = classifyFreshField(m.freshField);
@@ -582,10 +584,28 @@ export async function handleJiraEvent(ctx: SyncHandlerContext, event: JiraSyncEv
             const mapping = findStandardMapping(freshKey);
             if (heldStatusMapping(mapping)
               ? mappingSourceChanged(mapping!)
-              : event.forceFieldSync || (mapping && (jiraMappingChanged(mapping.freshField) || mappingSourceChanged(mapping)))) {
+              : event.forceFieldSync || (mapping && (jiraMappingChanged(mapping.freshField) || mappingSourceChanged(mapping) ||
+                (isLabelTagMapping(mapping) && jiraMappingChanged('@labelTagFilter'))))) {
               updatePayload[freshKey] = value;
             }
           }
+        }
+
+        // Labels -> tags: only the labels added or removed since the last sync change the ticket's current tags, so tags
+        // that never came from Jira stay; without a usable baseline nothing is removed (JFSHD-110). Read before any write.
+        const tagsMapping = findStandardMapping('tags');
+        let tagsDelta: Omit<Parameters<typeof mergeLabelTags>[0], 'target'> | undefined;
+        if (updatePayload.tags !== undefined && tagsMapping && isLabelTagMapping(tagsMapping)) {
+          const unionOnly = !prevJiraSnapshot || event.forceFieldSync || jiraMappingChanged(tagsMapping.freshField) || jiraMappingChanged('@labelTagFilter');
+          const target = targetFreshTicket ??= await freshClient.getTicket(link.freshTicketId);
+          tagsDelta = {
+            mapping: tagsMapping, direction: 'JIRA_TO_FRESH', filter: integration.labelTagFilter,
+            source: currentJiraSnapshot.customFields?.[tagsMapping.jiraField],
+            base: unionOnly ? undefined : prevJiraSnapshot.customFields?.[tagsMapping.jiraField]
+          };
+          const merged = mergeLabelTags({ ...tagsDelta, target: target.tags });
+          if (sameLabelTagSet(merged, target.tags)) delete updatePayload.tags;
+          else updatePayload.tags = merged;
         }
 
         for (const key of Object.keys(updatePayload)) {
@@ -626,11 +646,21 @@ export async function handleJiraEvent(ctx: SyncHandlerContext, event: JiraSyncEv
         }
         const updatedFields = Object.keys(updatePayload);
         const hasFieldUpdates = updatedFields.length > 0;
+        const previousTags = link.metadata?.freshSnapshot?.customFields?.tags;
         if (hasFieldUpdates) {
           const updatedTicket = bypassMandatory
             ? await freshClient.updateTicket(link.freshTicketId, updatePayload, { bypassMandatory: true })
             : await freshClient.updateTicket(link.freshTicketId, updatePayload);
           recordFreshWrite(link, integration, updatePayload, updatedTicket, true);
+        }
+        // The written tags also hold the ticket's own tag edits not yet copied to Jira; a tags baseline that took them in
+        // would hide them from the Freshworks -> Jira run. That baseline only moves by this run's difference, also when
+        // the ticket already held the result and nothing was written (JFSHD-110). The checksum is cleared as by
+        // recordFreshWrite, so the Freshworks -> Jira run compares against the moved baseline instead of returning early.
+        const freshSnapshot = link.metadata?.freshSnapshot;
+        if (tagsDelta && freshSnapshot && labelTagsSyncedBack(integration, 'JIRA_TO_FRESH')) {
+          link.metadata = { ...link.metadata, freshSnapshot: { ...freshSnapshot, customFields: { ...freshSnapshot.customFields, tags: mergeLabelTags({ ...tagsDelta, target: previousTags }) } } };
+          link.freshChecksum = undefined;
         }
 
         // Write Fresh ticket ID into Jira custom field if configured and not yet set

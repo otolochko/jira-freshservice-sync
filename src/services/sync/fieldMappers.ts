@@ -2,6 +2,7 @@
 import { adfToHtml, adfToText, normalizeDescription, stripCreationMarkersHtml } from '../jira/adfHelper.js';
 import type { FieldMapping, FreshTicket, IntegrationRule, JiraIssueFields, ValueMapping } from '../../types/index.js';
 import { classifyFreshField } from './fieldMapping.js';
+import { filterLabelTags, isLabelTagMapping } from './labelTagMerge.js';
 
 /** Splits a value-mapping entry such as `Gold (ID: 10257)` into its label and id. */
 export function extractIdAndLabel(str: string): { id?: string; label?: string } {
@@ -292,6 +293,8 @@ export function mapCustomFieldsJiraToFresh(
       res.skipped.push({ field: mapping.freshField, jiraField: mapping.jiraField, reason: `no Freshworks agent is mapped to Jira user ${JSON.stringify(unmatchedUser)}` });
       continue;
     }
+    // Jira labels the rule's label/tag filter keeps out are not copied, before the value mapping (JFSHD-110).
+    if (integration.labelTagFilter && isLabelTagMapping(mapping) && val != null) val = filterLabelTags(val, integration.labelTagFilter);
 
     if (val === undefined || val === null || val === '') {
       if (isCreate && mapping.defaultValueOnCreate !== undefined) {
@@ -347,6 +350,8 @@ export function mapCustomFieldsFreshToJira(
     if (val === undefined && (mapping.freshField === 'subject' || mapping.freshField === 'title')) {
       val = freshTicket.subject ?? freshTicket.title;
     }
+    // Freshworks tags the rule's label/tag filter keeps out are not copied, before the value mapping (JFSHD-110).
+    if (integration.labelTagFilter && isLabelTagMapping(mapping) && val != null) val = filterLabelTags(val, integration.labelTagFilter);
 
     if (val === undefined || val === null || val === '') {
       if (isCreate && mapping.defaultValueOnCreate !== undefined) {

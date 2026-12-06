@@ -36,14 +36,15 @@ const TABLES = ['sync_links', 'sync_logs', 'creation_intents', 'side_effect_inte
 const counts = (db: AppDatabase) => Object.fromEntries(TABLES.map(table =>
   [table, ((db as any).db.prepare(`SELECT COUNT(*) AS n FROM ${table}`).get() as { n: number }).n]));
 
-function fixture(t: TestContext, ruleOver: Partial<IntegrationRule> = {}, remote: { issue?: any; ticket?: any; jql?: boolean; editMeta?: any; editMetaError?: Error; createMeta?: any } = {}) {
+function fixture(t: TestContext, ruleOver: Partial<IntegrationRule> = {}, remote: { issue?: any; ticket?: any; jql?: boolean; editMeta?: any; editMetaError?: Error; createMeta?: any; comments?: any[]; conversations?: any[] } = {}) {
   const db = new AppDatabase(':memory:');
   t.after(() => db.close());
   const ids = saveConnectedIntegration(db, rule(ruleOver));
   const integration = db.getIntegration('i')!;
   const jiraClient = readOnlyClient({ getIssue: async () => remote.issue ?? jiraIssue(), matchesIssueJql: async () => remote.jql ?? true,
-    getEditMeta: async () => { if (remote.editMetaError) throw remote.editMetaError; return remote.editMeta ?? {}; }, getCreateFieldMeta: async () => remote.createMeta });
-  const freshClient = readOnlyClient({ getTicket: async () => remote.ticket ?? freshTicket() });
+    getEditMeta: async () => { if (remote.editMetaError) throw remote.editMetaError; return remote.editMeta ?? {}; }, getCreateFieldMeta: async () => remote.createMeta,
+    getComments: async () => remote.comments ?? [] });
+  const freshClient = readOnlyClient({ getTicket: async () => remote.ticket ?? freshTicket(), getConversations: async () => remote.conversations ?? [] });
   const clients = { jiraClient, freshClient, ...ids };
   const link = (over: any = {}) => db.saveSyncLink({ id: 'l1', integrationId: 'i', jiraIssueId: '1', jiraIssueKey: 'P-1', freshTicketId: 5, ...over, ...ids } as any);
   const run = async (input: { jiraKey?: string; freshTicketId?: number }) => {
@@ -299,4 +300,109 @@ test('a record a same-site connection created and never linked is previewed as S
     assert.deepEqual(result.fields, []);
     assert.ok(result.reasons.some(r => pattern.test(r)), JSON.stringify(result.reasons));
   }
+});
+
+test('title templates: CREATE shows the rendered title and UPDATE the title without this pair\'s creation affix (JFSHD-110)', async t => {
+  const titleTemplates = { freshSubject: '[{{jiraKey}}] {{summary}}', jiraSummary: '[FS-#{{freshId}}] {{subject}}' };
+  // CREATE: the shared create builders render the template.
+  const created = fixture(t, { titleTemplates });
+  assert.equal(field(await created.run({ jiraKey: 'P-1' }), 'subject').proposed, '[P-1] Printer broken');
+  assert.equal(field(await created.run({ freshTicketId: 5 }), 'summary').proposed, '[FS-#5] VPN down');
+
+  // UPDATE J->F: the Jira summary loses the affix rendered with this pair's ticket id; equal to the ticket subject, so no change.
+  const toFresh = fixture(t, { titleTemplates }, { issue: jiraIssue({ summary: '[FS-#5] VPN down' }), ticket: freshTicket({ subject: 'VPN down' }) });
+  toFresh.link();
+  const subject = field(await toFresh.run({ jiraKey: 'P-1' }), 'subject');
+  assert.deepEqual([subject.proposed, subject.changes], ['VPN down', false]);
+
+  // UPDATE F->J: the Freshworks subject loses the affix rendered with this pair's Jira key.
+  const toJira = fixture(t, { titleTemplates }, { ticket: freshTicket({ subject: '[P-1] Printer broken', description: '' }), issue: jiraIssue({ summary: 'Old' }) });
+  toJira.link();
+  const summary = field(await toJira.run({ freshTicketId: 5 }), 'summary');
+  assert.deepEqual([summary.proposed, summary.changes], ['Printer broken', true]);
+
+  // Another record's affix is not stripped.
+  const other = fixture(t, { titleTemplates }, { ticket: freshTicket({ subject: '[P-2] Printer broken', description: '' }) });
+  other.link();
+  assert.equal(field(await other.run({ freshTicketId: 5 }), 'summary').proposed, '[P-2] Printer broken');
+});
+
+test('labels <-> tags: CREATE shows the filtered list and UPDATE the full-sync union, unchanged when the set is equal (JFSHD-110)', async t => {
+  const labelTagFilter = { mode: 'DENY' as const, patterns: ['*-escalation'] };
+  const fieldMappings = [{ jiraField: 'labels', freshField: 'tags', direction: 'BIDIRECTIONAL' as const }];
+  // CREATE: the filter keeps the routing label or tag out.
+  const created = fixture(t, { fieldMappings, labelTagFilter }, { issue: jiraIssue({ labels: ['a', 'jira-escalation'] }), ticket: freshTicket({ tags: ['b', 'freshworks-escalation'] }) });
+  assert.deepEqual(field(await created.run({ jiraKey: 'P-1' }), 'tags').proposed, ['a']);
+  assert.deepEqual(field(await created.run({ freshTicketId: 5 }), 'labels').proposed, ['b']);
+
+  /** A linked pair; its baseline does not matter, since the UPDATE preview shows a full sync. */
+  const linked = (remote: { issue: any; ticket: any }) => {
+    const f = fixture(t, { fieldMappings, labelTagFilter }, remote);
+    f.link({ metadata: { jiraSnapshot: { customFields: { labels: ['a'] } }, freshSnapshot: { customFields: { tags: ['a', 'b'] } } } });
+    return f;
+  };
+
+  // J->F: like a forced sync, the managed labels are added to the ticket's own tags; nothing is removed.
+  const toFresh = linked({ issue: jiraIssue({ labels: ['a', 'b', 'jira-escalation'] }), ticket: freshTicket({ tags: ['a', 'x', 'freshworks-escalation'] }) });
+  const tags = field(await toFresh.run({ jiraKey: 'P-1' }), 'tags');
+  assert.deepEqual([tags.current, tags.proposed, tags.changes], [['a', 'x', 'freshworks-escalation'], ['a', 'x', 'freshworks-escalation', 'b'], true]);
+
+  // F->J: tag "c" is added; label "b", gone from the ticket since the baseline, is not removed by a full sync.
+  const toJira = linked({ ticket: freshTicket({ tags: ['a', 'c'] }), issue: jiraIssue({ labels: ['a', 'b', 'jira-escalation'] }) });
+  const labels = field(await toJira.run({ freshTicketId: 5 }), 'labels');
+  assert.deepEqual([labels.proposed, labels.changes], [['a', 'b', 'jira-escalation', 'c'], true]);
+
+  // Only the order differs: no change.
+  const reordered = linked({ issue: jiraIssue({ labels: ['b', 'a'] }), ticket: freshTicket({ tags: ['a', 'b'] }) });
+  assert.equal(field(await reordered.run({ jiraKey: 'P-1' }), 'tags').changes, false);
+  assert.equal(field(await reordered.run({ freshTicketId: 5 }), 'labels').changes, false);
+});
+
+test('comment header row: rendered for the newest comment the rule copies, bot and pairing comments skipped, absent when comments are off', async t => {
+  const adf = (text: string) => ({ type: 'doc', version: 1, content: [{ type: 'paragraph', content: [{ type: 'text', text }] }] });
+  const publicFlag = [{ key: 'sd.public.comment', value: { internal: false } }];
+  const comments = [
+    { id: '1', author: { accountId: 'u1', displayName: 'Ann' }, created: '2024-03-05T07:08:00.000+0000', body: adf('first'), properties: publicFlag },
+    { id: '2', author: { accountId: 'u2', displayName: 'Bob' }, created: '2024-03-06T07:08:00.000+0000', body: adf('internal') },
+    { id: '3', author: { accountId: 'jira-bot', displayName: 'Bot' }, created: '2024-03-07T07:08:00.000+0000', body: adf('copy'), properties: publicFlag },
+    { id: '4', author: { accountId: 'u3', displayName: 'Cy' }, created: '2024-03-08T07:08:00.000+0000', body: adf('x [###jira-sync-hub:abc]'), properties: publicFlag }
+  ];
+  const conversations = [
+    { id: 10, private: false, from_email: 'a@b.c', created_at: '2024-03-05T10:00:00Z', body: '<p>note</p>' },
+    { id: 11, private: false, user_id: 77, created_at: '2024-03-06T10:00:00Z', body: '<p>bot copy</p>' },
+    { id: 12, private: false, from_email: 'z@b.c', created_at: '2024-03-07T10:00:00Z', body: '<p>[###jira-sync-hub:def]</p>' }
+  ];
+  const headers = { freshNote: '{{author}} ({{jiraKey}} / #{{freshId}}) {{timestamp}}', jiraComment: '{{author}} #{{freshId}} {{jiraKey}} {{timestamp}}' };
+  const remote = { comments, conversations };
+
+  // Public comments only: the internal comment 2 is skipped like the bot's 3 and the pairing 4.
+  const create = fixture(t, { syncComments: true, commentHeaderTemplates: headers }, remote);
+  const jiraCreate = await create.run({ jiraKey: 'P-1' });
+  assert.deepEqual(field(jiraCreate, 'comment header'), { field: 'comment header', proposed: 'Ann (P-1 / #{{freshId}}) 2024-03-05 07:08 UTC', changes: true });
+  assert.deepEqual(jiraCreate.notPreviewed, ['comments', 'attachments', 'inline images', 'subtasks']);
+  const freshCreate = await create.run({ freshTicketId: 5 });
+  assert.equal(field(freshCreate, 'comment header').proposed, 'a@b.c #5 {{jiraKey}} 2024-03-05 10:00 UTC');
+
+  const linked = fixture(t, { syncComments: true, syncInternalNotes: true, commentHeaderTemplates: headers }, remote);
+  linked.link();
+  assert.equal(field(await linked.run({ jiraKey: 'P-1' }), 'comment header').proposed, 'Bob (P-1 / #5) 2024-03-06 07:08 UTC');
+  assert.equal(field(await linked.run({ freshTicketId: 5 }), 'comment header').proposed, 'a@b.c #5 P-1 2024-03-05 10:00 UTC');
+
+  const defaults = fixture(t, { syncComments: true }, remote);
+  assert.equal(field(await defaults.run({ jiraKey: 'P-1' }), 'comment header').proposed, '[Jira | Ann]:');
+  assert.equal(field(await defaults.run({ freshTicketId: 5 }), 'comment header').proposed, '[Freshworks | a@b.c]:');
+
+  const none = fixture(t, { syncComments: true, commentHeaderTemplates: { freshNote: false, jiraComment: false } }, remote);
+  assert.equal(field(await none.run({ jiraKey: 'P-1' }), 'comment header').proposed, '(no header)');
+  assert.equal(field(await none.run({ freshTicketId: 5 }), 'comment header').proposed, '(no header)');
+
+  // Comments off, or nothing the rule would copy: no row.
+  const off = fixture(t, { commentHeaderTemplates: headers }, remote);
+  assert.equal(field(await off.run({ jiraKey: 'P-1' }), 'comment header'), undefined);
+  assert.equal(field(await off.run({ freshTicketId: 5 }), 'comment header'), undefined);
+  const onlyOwn = fixture(t, { syncComments: true }, { comments: comments.slice(1), conversations: conversations.slice(1) });
+  const ownJira = await onlyOwn.run({ jiraKey: 'P-1' });
+  assert.equal(field(ownJira, 'comment header'), undefined);
+  assert.deepEqual(ownJira.errors, []);
+  assert.equal(field(await onlyOwn.run({ freshTicketId: 5 }), 'comment header'), undefined);
 });

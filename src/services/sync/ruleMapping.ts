@@ -1,10 +1,11 @@
 import { assertFreshTicketTypeCanCreate, type FreshClient } from '../freshservice/freshClient.js';
 import { normalizeFreshPayload } from '../freshservice/freshPayload.js';
-import type { FreshConfig, FreshTicket, IntegrationRule, JiraIssue } from '../../types/index.js';
+import type { FieldMapping, FreshConfig, FreshTicket, IntegrationRule, JiraIssue } from '../../types/index.js';
 import { classifyFreshField } from './fieldMapping.js';
 import { findPreferredFieldMapping, jiraTargetField, jiraMappedAssignee, jiraMappedPriority, jiraMappedStatus, mapCustomFieldsFreshToJira, mapCustomFieldsJiraToFresh, mappedJiraUsers } from './fieldMappers.js';
 import { shapeJiraFields, type JiraFieldMetaMap } from './jiraFieldShaping.js';
 import { resolveFreshPriorityToJira, resolveFreshStatusToJira, resolveJiraPriorityToFresh, resolveJiraStatusToFresh } from './statusPriorityMapping.js';
+import { renderFreshSubjectOnCreate, renderJiraSummaryOnCreate, stripFreshSubject, stripJiraSummary } from './textTemplate.js';
 import { resolveFreshAgentToJiraUser, resolveFreshValueToJiraAccount, resolveJiraUserToFreshAgent, resolveJiraUserToFreshAgentStrict } from './userMapping.js';
 
 /**
@@ -81,7 +82,10 @@ async function clearFreshTextFieldsWithEmptyString(custom: Record<string, any>, 
   for (const key of cleared) if (FRESH_TEXT_TYPES.has(types.get(key) ?? '')) custom[key] = '';
 }
 
-/** Selects and validates the subject and description of a Freshworks ticket created from Jira. Throws like the real create. */
+/**
+ * Selects and validates the subject and description of a Freshworks ticket created from Jira; the subject is rendered
+ * with the rule's `titleTemplates.freshSubject`. Throws like the real create.
+ */
 export function buildJiraToFreshCreateInput(
   integration: IntegrationRule,
   jiraKey: string,
@@ -92,10 +96,11 @@ export function buildJiraToFreshCreateInput(
 ): { createSubject: string; description: string } {
   const subjectMapping = findPreferredFieldMapping(integration.fieldMappings, 'JIRA_TO_FRESH', true, m => m.freshField === 'subject' || m.freshField === 'title');
   const descriptionMapping = findPreferredFieldMapping(integration.fieldMappings, 'JIRA_TO_FRESH', true, m => m.freshField === 'description');
-  const createSubject = subjectMapping ? mappedCustomFields.subject : rawSummary;
-  if (typeof createSubject !== 'string' || !createSubject.trim()) {
+  const chosenSubject = subjectMapping ? mappedCustomFields.subject : rawSummary;
+  if (typeof chosenSubject !== 'string' || !chosenSubject.trim()) {
     throw new Error('Freshworks ticket subject is required; enable a Jira-to-Freshworks subject mapping for creation and provide a non-empty value');
   }
+  const createSubject = renderFreshSubjectOnCreate(integration, chosenSubject, jiraKey);
   const mappedType = mappedCustomFields.standard.type;
   if (integration.freshTicketType && mappedType && String(integration.freshTicketType).trim().toLowerCase() !== String(mappedType).trim().toLowerCase()) {
     throw Object.assign(new Error('Mapped Freshworks type conflicts with the integration ticket type'), { status: 400 });
@@ -105,6 +110,16 @@ export function buildJiraToFreshCreateInput(
     ? (mappedCustomFields.description ?? '')
     : (rawDescHtml || `Created from Jira ${jiraKey}`);
   return { createSubject, description };
+}
+
+/**
+ * The Freshworks subject a Jira -> Freshworks update of a linked pair writes: the mapped (with `summaryMapping`) or raw
+ * Jira summary without the affix `titleTemplates.jiraSummary` added when the issue was created from this pair's
+ * ticket `freshTicketId`. Shared by the handler and the rule preview (Project Pitfalls §10).
+ */
+export function jiraToFreshUpdateSubject(integration: IntegrationRule, summaryMapping: FieldMapping | undefined, mappedCustomFields: JiraToFreshMapped,
+  rawSummary: string, freshTicketId: number): string | undefined {
+  return stripJiraSummary(integration, summaryMapping ? mappedCustomFields.subject : rawSummary, freshTicketId);
 }
 
 /** Rejects invalid local mappings before a remote create is reserved. */
@@ -159,8 +174,19 @@ export function shapeFreshToJiraFields(integration: IntegrationRule, fields: Rec
 }
 
 /**
+ * The Jira summary a Freshworks -> Jira update of a linked pair writes: the mapped (with `summaryMapping`) or raw
+ * Freshworks subject without the affix `titleTemplates.freshSubject` added when the ticket was created from this
+ * pair's issue `jiraIssueKey`. Shared by the handler and the rule preview (Project Pitfalls §10).
+ */
+export function freshToJiraUpdateSummary(integration: IntegrationRule, summaryMapping: FieldMapping | undefined, mappedCustomFields: FreshToJiraMapped,
+  rawSubject: string, jiraIssueKey: string): string | undefined {
+  return stripFreshSubject(integration, summaryMapping ? mappedCustomFields.summary : rawSubject, jiraIssueKey);
+}
+
+/**
  * Selects and validates the summary, description and create fields of a Jira issue created from Freshworks; the
- * fields are shaped by the create screen `createMeta`. Throws like the real create.
+ * summary is rendered with the rule's `titleTemplates.jiraSummary` and the fields are shaped by the create screen
+ * `createMeta`. Throws like the real create.
  */
 export function buildFreshToJiraCreateInput(
   integration: IntegrationRule,
@@ -178,8 +204,9 @@ export function buildFreshToJiraCreateInput(
 
   const createSummaryMapping = findPreferredFieldMapping(integration.fieldMappings, 'FRESH_TO_JIRA', true, m => ['summary', 'title'].includes(m.jiraField.replace(/^fields\./, '')));
   const createDescriptionMapping = systemMapping('description');
-  const createSummary = createSummaryMapping ? mappedCustomFields.summary : rawSubject;
-  if (!createSummary) throw new Error('Jira issue summary is required; enable a creation mapping or provide a non-empty mapped value');
+  const chosenSummary = createSummaryMapping ? mappedCustomFields.summary : rawSubject;
+  if (!chosenSummary) throw new Error('Jira issue summary is required; enable a creation mapping or provide a non-empty mapped value');
+  const createSummary = renderJiraSummaryOnCreate(integration, chosenSummary, ticketId);
   const description = createDescriptionMapping ? (mappedCustomFields.description ?? '') : rawDescription;
   const { fields: createFields, skipped: skippedFields } = shapeFreshToJiraFields(integration, mappedCustomFields.custom, createMeta);
   if (priorityMapping && targetJiraPriority !== undefined) createFields.priority = targetJiraPriority;

@@ -294,6 +294,113 @@ test('the warnings count user pairs as the save sends them: a blank row is no ma
 });
 
 // ---------------------------------------------------------------------------------------------
+// Formatting (JFSHD-110): title templates on create, comment headers, labels <-> tags filter
+// ---------------------------------------------------------------------------------------------
+
+const formatting = () => ({
+  titleTemplates: { freshSubject: '[{{jiraKey}}] {{summary}}', jiraSummary: '[FS-#{{freshId}}] {{subject}}' },
+  commentHeaderTemplates: { freshNote: false, jiraComment: '[{{freshId}} | {{author}}]:' },
+  labelTagFilter: { mode: 'DENY', patterns: ['jira-escalation', 'sync-*'] },
+});
+
+test('formatting settings open as saved, are no change, and an unchanged save sends them as saved', () => {
+  const { app } = dashboard();
+  const rule = { ...savedRule(), ...formatting() };
+  app.openWizardEdit(rule);
+  assert.equal(app.isWizardDirty(), false);
+  assert.equal(app.commentHeaderMode('freshNote'), 'NONE');
+  assert.equal(app.commentHeaderMode('jiraComment'), 'CUSTOM');
+  const body = plain(app.wizardPayload());
+  for (const key of ['titleTemplates', 'commentHeaderTemplates', 'labelTagFilter'] as const) assert.deepEqual(body[key], rule[key], key);
+});
+
+test('a rule without formatting settings opens unchanged with none set, and the save removes none by sending null', () => {
+  const { app } = dashboard();
+  app.openWizardEdit(savedRule());
+  assert.deepEqual(plain([app.wizardForm.titleTemplates, app.wizardForm.commentHeaderTemplates, app.wizardForm.labelTagFilter]), [{}, {}, { mode: '', patterns: [] }]);
+  assert.deepEqual([app.commentHeaderMode('freshNote'), app.commentHeaderMode('jiraComment')], ['DEFAULT', 'DEFAULT']);
+  assert.equal(app.isWizardDirty(), false);
+  const body = plain(app.wizardPayload());
+  assert.deepEqual([body.titleTemplates, body.commentHeaderTemplates, body.labelTagFilter], [null, null, null]);
+
+  app.openWizardNew();
+  assert.deepEqual(plain([app.wizardForm.titleTemplates, app.wizardForm.commentHeaderTemplates, app.wizardForm.labelTagFilter]), [{}, {}, { mode: '', patterns: [] }]);
+  assert.equal(app.wizardWarnings.some((w: { stage: string }) => w.stage === 'features'), false);
+});
+
+test('formatting as the save sends it: trimmed, blank titles and Default headers left out, No header false, filter Off null, patterns cleaned', () => {
+  const { app } = dashboard();
+  app.openWizardEdit(savedRule());
+  const f = app.wizardForm;
+  f.titleTemplates = { freshSubject: '  [{{jiraKey}}] {{summary}} ', jiraSummary: '   ' };
+  f.commentHeaderTemplates = { freshNote: ' [Jira | {{author}}]: ' };
+  f.labelTagFilter = { mode: 'ALLOW', patterns: [' sync-* ', '', 'SYNC-*', '  ', 'team-a'] };
+  let body = plain(app.wizardPayload());
+  assert.deepEqual(body.titleTemplates, { freshSubject: '[{{jiraKey}}] {{summary}}' });
+  assert.deepEqual(body.commentHeaderTemplates, { freshNote: '[Jira | {{author}}]:' });
+  assert.deepEqual(body.labelTagFilter, { mode: 'ALLOW', patterns: ['sync-*', 'team-a'] });
+
+  // Both titles blank: removed. A blank Custom header and a filter without patterns are sent, so the server names them.
+  f.titleTemplates = { freshSubject: '', jiraSummary: ' ' };
+  f.commentHeaderTemplates = { freshNote: '  ', jiraComment: false };
+  f.labelTagFilter = { mode: 'DENY', patterns: [' '] };
+  body = plain(app.wizardPayload());
+  assert.equal(body.titleTemplates, null);
+  assert.deepEqual(body.commentHeaderTemplates, { freshNote: '', jiraComment: false });
+  assert.deepEqual(body.labelTagFilter, { mode: 'DENY', patterns: [] });
+
+  // Off keeps the typed patterns in the form but sends null; Default on both sides sends null.
+  f.labelTagFilter = { mode: '', patterns: ['sync-*'] };
+  f.commentHeaderTemplates = {};
+  body = plain(app.wizardPayload());
+  assert.deepEqual([body.commentHeaderTemplates, body.labelTagFilter], [null, null]);
+  assert.deepEqual(plain(app.wizardForm.labelTagFilter.patterns), ['sync-*']);
+});
+
+test('the comment header choice: No header is a change of Features & subtasks, Custom starts from the default header, Default removes it', async () => {
+  const { app } = dashboard();
+  const asked: any[] = [];
+  app.askConfirm = async (q: unknown) => { asked.push(q); return false; };
+  app.openWizardEdit(savedRule());
+  app.setCommentHeaderMode('jiraComment', 'NONE');
+  assert.equal(app.wizardForm.commentHeaderTemplates.jiraComment, false);
+  assert.equal(app.isWizardDirty(), true, 'false is not an empty value for the comparison');
+  await app.requestCloseWizard();
+  assert.deepEqual(plain(asked[0].details), ['Changed: Features & subtasks']);
+
+  app.setCommentHeaderMode('jiraComment', 'CUSTOM');
+  assert.equal(app.wizardForm.commentHeaderTemplates.jiraComment, '[Freshworks | {{author}}]:');
+  app.setCommentHeaderMode('freshNote', 'CUSTOM');
+  assert.equal(app.wizardForm.commentHeaderTemplates.freshNote, '[Jira | {{author}}]:');
+  app.wizardForm.commentHeaderTemplates.freshNote = '[{{jiraKey}}]:';
+  app.setCommentHeaderMode('freshNote', 'CUSTOM');
+  assert.equal(app.wizardForm.commentHeaderTemplates.freshNote, '[{{jiraKey}}]:', 'choosing Custom again keeps the typed header');
+  app.setCommentHeaderMode('freshNote', 'DEFAULT');
+  app.setCommentHeaderMode('jiraComment', 'DEFAULT');
+  assert.deepEqual(plain(app.wizardForm.commentHeaderTemplates), {});
+  assert.equal(app.isWizardDirty(), false);
+
+  // A title template or a filter is a change of the same stage; switching the filter back Off is none.
+  app.wizardForm.labelTagFilter.mode = 'ALLOW';
+  app.wizardForm.labelTagFilter.patterns.push('sync-*');
+  assert.equal(app.isWizardDirty(), true);
+  app.wizardForm.labelTagFilter.mode = '';
+  assert.equal(app.isWizardDirty(), false);
+  app.wizardForm.titleTemplates.jiraSummary = '[#{{freshId}}] {{subject}}';
+  await app.requestCloseWizard();
+  assert.deepEqual(plain(asked[1].details), ['Changed: Features & subtasks']);
+});
+
+test('a rejected save naming a title template, comment header or the labels <-> tags filter opens the Features stage', () => {
+  const { app } = dashboard();
+  for (const path of ['titleTemplates.freshSubject', 'commentHeaderTemplates.jiraComment', 'labelTagFilter.patterns']) {
+    app.wizardTab = 'fields';
+    app.wizardRequestError({ error: 'Invalid request body', details: { fields: { [path]: ['Invalid'] } } }, 'x');
+    assert.equal(app.wizardTab, 'features', path);
+  }
+});
+
+// ---------------------------------------------------------------------------------------------
 // Markup
 // ---------------------------------------------------------------------------------------------
 
@@ -310,7 +417,8 @@ test('every configurable setting of IntegrationRule is bound in the rule editor'
   const notEdited = new Set(['id', 'createdAt', 'updatedAt', 'enabled']);
   // Nothing in the engine reads it (Project Pitfalls §32), so the editor does not offer it; a save keeps it.
   const unused = new Set(['issueLinking.jiraCustomFieldForFreshLink']);
-  const nested: Record<string, string> = { userSync: 'UserSyncConfig', issueLinking: 'IssueLinkingConfig', subtaskSync: 'SubtaskSyncConfig' };
+  const nested: Record<string, string> = { userSync: 'UserSyncConfig', issueLinking: 'IssueLinkingConfig', subtaskSync: 'SubtaskSyncConfig',
+    titleTemplates: 'TitleTemplates', commentHeaderTemplates: 'CommentHeaderTemplates', labelTagFilter: 'LabelTagFilter' };
   const paths: string[] = [];
   for (const key of interfaceKeys('IntegrationRule')) {
     if (notEdited.has(key)) continue;
@@ -331,7 +439,8 @@ test('the new pickers are native datalists that exist, with labelled inputs that
     assert.ok(html.includes(`list="${id}"`), id);
   }
   for (const id of ['wizard-fallback-fresh-agent', 'wizard-fallback-jira-user', 'wizard-jira-ticket-id-field', 'wizard-fresh-issue-key-field',
-    'wizard-fresh-jira-link-field', 'wizard-subtask-direction']) {
+    'wizard-fresh-jira-link-field', 'wizard-subtask-direction', 'wizard-title-fresh-subject', 'wizard-title-jira-summary', 'wizard-header-fresh-note',
+    'wizard-header-jira-comment', 'wizard-label-tag-filter-mode']) {
     assert.ok(html.includes(`for="${id}"`) && html.includes(`id="${id}"`), id);
   }
   assert.match(html, /x-model="wizardForm\.syncInternalNotes"/);

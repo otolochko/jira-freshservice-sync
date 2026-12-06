@@ -7,6 +7,9 @@ export interface IntervalOption {
   label: string;
 }
 
+/** The header each side writes when its comment header is Default (src/services/sync/commentSync.ts). */
+const DEFAULT_COMMENT_HEADERS = { freshNote: '[Jira | {{author}}]:', jiraComment: '[Freshworks | {{author}}]:' } as const;
+
 /** Choices of the rule editor: Freshworks routing options, polling and linked-sweep intervals. */
 export function wizardOptionsPart() {
   return {
@@ -32,6 +35,18 @@ export function wizardOptionsPart() {
     },
     get wizardFreshDepartmentOptions(): IdName[] {
       return this.withCurrentIdOption(this.freshDepartments, this.wizardForm.freshDepartmentId);
+    },
+    /** The comment header choice of one side: DEFAULT (unset), NONE (false) or CUSTOM (a template). */
+    commentHeaderMode(side: 'freshNote' | 'jiraComment'): 'DEFAULT' | 'NONE' | 'CUSTOM' {
+      const value = this.wizardForm.commentHeaderTemplates[side];
+      return value === undefined ? 'DEFAULT' : value === false ? 'NONE' : 'CUSTOM';
+    },
+    /** Sets the comment header choice of one side; Custom starts from the default header, so it is edited rather than typed. */
+    setCommentHeaderMode(side: 'freshNote' | 'jiraComment', mode: string): void {
+      const headers = this.wizardForm.commentHeaderTemplates;
+      if (mode === 'NONE') headers[side] = false;
+      else if (mode === 'CUSTOM') { if (typeof headers[side] !== 'string') headers[side] = DEFAULT_COMMENT_HEADERS[side]; }
+      else delete headers[side];
     },
     pollingIntervalPresets: [30, 60, 120, 300, 600, 900, 1800, 3600, 7200, 21600, 43200, 86400],
 

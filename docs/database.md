@@ -78,6 +78,9 @@ erDiagram
         TEXT jira_transition_fields "JSON array of JiraTransitionField"
         TEXT jira_transition_paths "JSON array of JiraTransitionPath"
         TEXT fresh_closed_statuses "JSON array of custom closed Freshworks codes"
+        TEXT title_templates "JSON TitleTemplates (NULL = unset)"
+        TEXT comment_header_templates "JSON CommentHeaderTemplates (NULL = default headers)"
+        TEXT label_tag_filter "JSON LabelTagFilter (NULL = no filter)"
         TEXT trigger_filters "JSON TriggerFiltersConfig object"
         TEXT jira_custom_field_for_ticket_id "Jira custom field key for Fresh ticket ID"
         TEXT fresh_custom_field_for_issue_key "Fresh custom field key for Jira issue key"
@@ -330,6 +333,9 @@ Databases created before the removal of the cosmetic rule group label keep an un
 | `jira_transition_fields` | `TEXT` | `NULL` (added via `ensureColumn`) | `'[]'` | JSON array of [`JiraTransitionField`](../src/types/index.ts): fields sent with the Jira transition into a status on Freshworks → Jira updates and creations. `NULL` or empty reads as `[]`. |
 | `jira_transition_paths` | `TEXT` | `NULL` (added via `ensureColumn`) | `'[]'` | JSON array of [`JiraTransitionPath`](../src/types/index.ts): intermediate statuses walked when the workflow has no direct transition. `NULL` or empty reads as `[]`. |
 | `fresh_closed_statuses` | `TEXT` | `NULL` (added via `ensureColumn`) | `'[]'` | JSON array of custom Freshworks status codes the linked-record sweep counts as closed besides 4 and 5. `NULL` or empty reads as `[]`. |
+| `title_templates` | `TEXT` | `NULL` (added via `ensureColumn`) | `NULL` | JSON [`TitleTemplates`](../src/types/index.ts) (`freshSubject`, `jiraSummary`): titles of records the rule creates. `NULL` (written for an unset value) reads as unset. |
+| `comment_header_templates` | `TEXT` | `NULL` (added via `ensureColumn`) | `NULL` | JSON [`CommentHeaderTemplates`](../src/types/index.ts) (`freshNote`, `jiraComment`, each a template or `false`). `NULL` reads as unset: the default headers. |
+| `label_tag_filter` | `TEXT` | `NULL` (added via `ensureColumn`) | `NULL` | JSON [`LabelTagFilter`](../src/types/index.ts) (`mode`, `patterns`) for labels ⟷ tags field mappings. `NULL` reads as no filter. |
 | `status_mappings` | `TEXT` | `NULL` | `'[]'` | JSON array of [`StatusMappingItem`](../src/types/index.ts). |
 | `priority_mappings` | `TEXT` | `NULL` | `'[]'` | JSON array of [`PriorityMappingItem`](../src/types/index.ts). |
 | `user_sync` | `TEXT` | `NULL` | `'{"autoMapByEmail":true,"userMappings":[]}'` | JSON serialized [`UserSyncConfig`](../src/types/index.ts). |
@@ -848,6 +854,13 @@ export interface IntegrationRule {
   /** Custom Freshworks status codes the linked sweep counts as closed, besides Resolved (4) and Closed (5). */
   freshClosedStatuses?: number[];
 
+  /** Titles of records this rule creates; absent means the source title is copied unchanged. */
+  titleTemplates?: TitleTemplates; // { freshSubject?: string; jiraSummary?: string }
+  /** Header line of copied comments and notes; absent means the default headers. */
+  commentHeaderTemplates?: CommentHeaderTemplates; // { freshNote?: string | false; jiraComment?: string | false }
+  /** Which Jira labels / Freshworks tags a labels <-> tags field mapping syncs; absent means all. */
+  labelTagFilter?: LabelTagFilter; // { mode: 'ALLOW' | 'DENY'; patterns: string[] }
+
   // Filtering
   filterJiraJql?: string; // JQL query
   triggerFilters?: TriggerFiltersConfig;
@@ -1039,6 +1052,9 @@ ensureColumn('integrations', 'fresh_bypass_mandatory_on_resolve', 'INTEGER NOT N
 ensureColumn('integrations', 'jira_transition_fields', "TEXT DEFAULT '[]'");
 ensureColumn('integrations', 'jira_transition_paths', "TEXT DEFAULT '[]'");
 ensureColumn('integrations', 'fresh_closed_statuses', "TEXT DEFAULT '[]'");
+ensureColumn('integrations', 'title_templates', 'TEXT');
+ensureColumn('integrations', 'comment_header_templates', 'TEXT');
+ensureColumn('integrations', 'label_tag_filter', 'TEXT');
 ensureColumn('integrations', 'trigger_filters', "TEXT DEFAULT '{\"jiraFilters\":[],\"freshFilters\":[]}'");
 ensureColumn('integrations', 'jira_custom_field_for_ticket_id', 'TEXT');
 ensureColumn('integrations', 'fresh_custom_field_for_issue_key', 'TEXT');

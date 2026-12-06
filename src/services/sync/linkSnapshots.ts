@@ -130,6 +130,8 @@ export function mappingSignatures(integration: IntegrationRule, direction: 'JIRA
   signatures['@status'] = calculateChecksum(integration.statusMappings || []);
   signatures['@priority'] = calculateChecksum(integration.priorityMappings || []);
   signatures['@assignee'] = calculateChecksum(integration.userSync || {});
+  // Only a rule with a filter has the key: links saved before it existed see no change for a rule without one.
+  if (integration.labelTagFilter) signatures['@labelTagFilter'] = calculateChecksum(integration.labelTagFilter);
   return signatures;
 }
 

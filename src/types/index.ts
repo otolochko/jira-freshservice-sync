@@ -229,6 +229,13 @@ export interface IntegrationRule {
   /** Custom Freshworks status codes the linked sweep counts as closed, besides Resolved (4) and Closed (5). */
   freshClosedStatuses?: number[];
 
+  /** Titles of records this rule creates; absent means the source title is copied unchanged. */
+  titleTemplates?: TitleTemplates;
+  /** Header line of copied comments and notes; absent means the default headers. */
+  commentHeaderTemplates?: CommentHeaderTemplates;
+  /** Which Jira labels / Freshworks tags a labels <-> tags field mapping syncs; absent means all. */
+  labelTagFilter?: LabelTagFilter;
+
   // Filtering
   filterJiraJql?: string; // JQL query
   triggerFilters?: TriggerFiltersConfig;
@@ -243,6 +250,39 @@ export interface IntegrationRule {
 
   createdAt: string;
   updatedAt: string;
+}
+
+/**
+ * Title of a record when the rule creates it (create only: later title updates copy the plain text).
+ * `freshSubject` (Jira -> Freshworks create): `{{summary}}` exactly once, optional `{{jiraKey}}`.
+ * `jiraSummary` (Freshworks -> Jira create): `{{subject}}` exactly once, optional `{{freshId}}`.
+ * When a linked pair is updated, the affix built with the pair's own counterpart id is stripped from the
+ * templated title before it is copied back.
+ */
+export interface TitleTemplates {
+  freshSubject?: string;
+  jiraSummary?: string;
+}
+
+/**
+ * Header of copied comments: `freshNote` for Freshworks notes written from Jira comments (default
+ * `[Jira | {{author}}]:`), `jiraComment` for Jira comments written from Freshworks notes (default
+ * `[Freshworks | {{author}}]:`); `false` writes no header. Placeholders: `{{author}}`, `{{timestamp}}`
+ * (source comment creation, `YYYY-MM-DD HH:mm UTC`), `{{jiraKey}}`, `{{freshId}}`.
+ */
+export interface CommentHeaderTemplates {
+  freshNote?: string | false;
+  jiraComment?: string | false;
+}
+
+/**
+ * Filter on the source items of a labels <-> tags field mapping (Jira labels in Jira -> Freshworks,
+ * Freshworks tags in Freshworks -> Jira). Patterns match the whole item, case-insensitively, `*` matching
+ * any run of characters. ALLOW syncs only matching items, DENY syncs every item except matching ones.
+ */
+export interface LabelTagFilter {
+  mode: 'ALLOW' | 'DENY';
+  patterns: string[];
 }
 
 /**

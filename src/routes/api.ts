@@ -41,6 +41,7 @@ import { connectionReader, linkRow, linkSideState } from '../services/sync/linkR
 import { recordRefResolver } from '../services/sync/logRunUrls.js';
 import { exportLogs } from '../services/http/logExport.js';
 import { previewRule } from '../services/sync/rulePreview.js';
+import { templatePlaceholders } from '../services/sync/textTemplate.js';
 import { buildHealthReport } from '../services/health/healthReport.js';
 import { inboxDetails, inboxSummary, type InboxErrorHandler } from '../services/health/inbox.js';
 import { redactError, redactMarkers, serializeErrorSafely } from '../services/http/logSafety.js';
@@ -50,7 +51,8 @@ import type { QueueWorker } from '../services/queue/queueWorker.js';
 import type { PollingService } from '../services/polling/pollingService.js';
 import type { IntegrationClients } from '../services/sync/handlerContext.js';
 import { isWithinSchedule } from '../services/sync/scheduleHelper.js';
-import { IntegrationRule, Connection, JiraConfig, FreshConfig, NotificationConfig, AlertNotification, type LinkDetails, type JiraCreateMetaResult,
+import { IntegrationRule, Connection, JiraConfig, FreshConfig, NotificationConfig, AlertNotification, type LinkDetails,
+  type TitleTemplates, type CommentHeaderTemplates, type LabelTagFilter, type JiraCreateMetaResult,
   type JqlTestResult, type RulePreviewResult } from '../types/index.js';
 
 /** Failed-authentication limiter: at most this many failures per client IP per window. */
@@ -116,6 +118,43 @@ const jiraTransitionPathsSchema = z.array(jiraTransitionPathSchema).max(20).supe
 // Codes 2-5 are the Freshworks defaults (4 and 5 always count as closed); custom statuses start at 6.
 const freshClosedStatusesSchema = z.array(z.union([z.number(), z.string().regex(/^\d+$/)]).transform(Number).pipe(z.number().int().min(6).max(2147483647)))
   .max(50).transform(codes => [...new Set(codes)].sort((a, b) => a - b));
+/** Adds an issue for each placeholder of `value` not in `allowed`, and for "[###" (the sync's own marker prefix). */
+function checkTemplateText(value: string, field: string, allowed: string[], ctx: z.RefinementCtx): void {
+  const unknown = templatePlaceholders(value).filter(name => !allowed.includes(name));
+  if (unknown.length) ctx.addIssue({ code: 'custom', message: `${field} may only use ${allowed.map(name => `{{${name}}}`).join(', ')}; unknown {{${unknown[0]}}}` });
+  if (value.includes('[###')) ctx.addIssue({ code: 'custom', message: `${field} must not contain "[###"` });
+}
+/** A create-only title template: `{{titleKey}}` exactly once, optionally `{{idKey}}`; blank means unset. */
+const titleTemplate = (field: string, titleKey: string, idKey: string) => z.preprocess(
+  value => typeof value === 'string' && value.trim() === '' ? undefined : value,
+  z.string().max(255, `${field} must be at most 255 characters`).superRefine((value, ctx) => {
+    checkTemplateText(value, field, [titleKey, idKey], ctx);
+    if (/[\r\n]/.test(value)) ctx.addIssue({ code: 'custom', message: `${field} must be a single line` });
+    if (templatePlaceholders(value).filter(name => name === titleKey).length !== 1) {
+      ctx.addIssue({ code: 'custom', message: `${field} must contain {{${titleKey}}} exactly once` });
+    }
+  }).optional());
+/** A comment header template, or false for no header. */
+const COMMENT_HEADER_PLACEHOLDERS = ['author', 'timestamp', 'jiraKey', 'freshId'];
+const commentHeaderTemplate = (field: string) => z.union([z.literal(false), z.string()
+  .refine(value => value.trim().length > 0, `${field} must not be blank; use false for no header`)
+  .refine(value => value.length <= 200, `${field} must be at most 200 characters`)
+  .refine(value => !/[\r\n]/.test(value), `${field} must be a single line`)
+  .superRefine((value, ctx) => checkTemplateText(value, field, COMMENT_HEADER_PLACEHOLDERS, ctx))]).optional();
+// null explicitly removes the setting; absent keeps the stored one.
+const titleTemplatesSchema = z.object({
+  freshSubject: titleTemplate('titleTemplates.freshSubject', 'summary', 'jiraKey'),
+  jiraSummary: titleTemplate('titleTemplates.jiraSummary', 'subject', 'freshId')
+}).strict().nullable().optional();
+const commentHeaderTemplatesSchema = z.object({
+  freshNote: commentHeaderTemplate('commentHeaderTemplates.freshNote'),
+  jiraComment: commentHeaderTemplate('commentHeaderTemplates.jiraComment')
+}).strict().nullable().optional();
+const labelTagFilterSchema = z.object({
+  mode: z.enum(['ALLOW', 'DENY']),
+  patterns: z.array(z.string().trim().min(1, 'labelTagFilter patterns must not be blank').max(100, 'labelTagFilter patterns must be at most 100 characters'))
+    .min(1, 'labelTagFilter needs at least one pattern').max(50, 'labelTagFilter takes at most 50 patterns')
+}).strict().nullable().optional();
 // null (or an empty string) explicitly unassigns a connection; absent keeps the stored one.
 const connectionRef = z.preprocess(value => value === '' ? null : value, z.string().trim().min(1).nullable().optional());
 // Sweeps run on polling cycles, so an interval below the polling interval means every cycle. Up to seven days.
@@ -141,6 +180,7 @@ const integrationSchema = z.object({
   freshResolveFields: z.array(freshResolveFieldSchema).max(20).optional(), freshBypassMandatoryOnResolve: z.boolean().optional(),
   jiraTransitionFields: jiraTransitionFieldsSchema.optional(), jiraTransitionPaths: jiraTransitionPathsSchema.optional(),
   freshClosedStatuses: freshClosedStatusesSchema.optional(),
+  titleTemplates: titleTemplatesSchema, commentHeaderTemplates: commentHeaderTemplatesSchema, labelTagFilter: labelTagFilterSchema,
   statusMappings: z.array(z.object({ jiraStatus: text, freshStatus: numericCode, direction: directionSchema.optional(), isCreationDefault: z.boolean().optional() })).optional(),
   priorityMappings: z.array(z.object({ jiraPriority: text, freshPriority: numericCode, direction: directionSchema.optional() })).optional(),
   userSync: z.object({ autoMapByEmail: z.boolean(), userMappings: z.array(z.object({ jiraAccountId: text, jiraEmail: optionalText, jiraDisplayName: optionalText, freshUserId: positiveId, freshEmail: optionalText, freshName: optionalText })), fallbackJiraAccountId: optionalText, fallbackFreshUserId: positiveId.optional() }).optional(),
@@ -288,8 +328,28 @@ const bodySchemas: Record<string, z.ZodTypeAny> = {
   '/integrations/:id/links/:linkId/unlink': z.object({ jiraKey: text, freshTicketId: positiveId, suppressRediscovery: z.boolean() }).strict()
 };
 
+/** Title templates without blank entries; undefined (unset) when none is left. */
+function normalizeTitleTemplates(value: TitleTemplates | null): TitleTemplates | undefined {
+  const freshSubject = value?.freshSubject?.trim() ? value.freshSubject : undefined;
+  const jiraSummary = value?.jiraSummary?.trim() ? value.jiraSummary : undefined;
+  if (!freshSubject && !jiraSummary) return undefined;
+  return { ...(freshSubject ? { freshSubject } : {}), ...(jiraSummary ? { jiraSummary } : {}) };
+}
+
+/** Comment header templates without absent entries; undefined (the default headers) when none is left. */
+function normalizeCommentHeaderTemplates(value: CommentHeaderTemplates | null): CommentHeaderTemplates | undefined {
+  if (!value) return undefined;
+  const { freshNote, jiraComment } = value;
+  if (freshNote === undefined && jiraComment === undefined) return undefined;
+  return { ...(freshNote !== undefined ? { freshNote } : {}), ...(jiraComment !== undefined ? { jiraComment } : {}) };
+}
+
+/** Rule settings that a request may remove with null (absent keeps the stored value). */
+type NullableRuleSettings = { titleTemplates?: TitleTemplates | null; commentHeaderTemplates?: CommentHeaderTemplates | null; labelTagFilter?: LabelTagFilter | null };
+
 /** Applies POST /integrations defaults for absent optional fields, preserving values from an existing rule. */
-function buildIntegrationRule(body: Partial<IntegrationRule> & Pick<IntegrationRule, 'jiraProjectKey' | 'jiraIssueType'>, existing: IntegrationRule | null): IntegrationRule {
+function buildIntegrationRule(body: Omit<Partial<IntegrationRule>, keyof NullableRuleSettings> & NullableRuleSettings & Pick<IntegrationRule, 'jiraProjectKey' | 'jiraIssueType'>,
+  existing: IntegrationRule | null): IntegrationRule {
   const rule: IntegrationRule = {
     id: body.id || crypto.randomUUID(),
     name: body.name || `${body.jiraProjectKey} ⟷ Freshworks`,
@@ -316,6 +376,9 @@ function buildIntegrationRule(body: Partial<IntegrationRule> & Pick<IntegrationR
     jiraTransitionFields: body.jiraTransitionFields ?? existing?.jiraTransitionFields ?? [],
     jiraTransitionPaths: body.jiraTransitionPaths ?? existing?.jiraTransitionPaths ?? [],
     freshClosedStatuses: body.freshClosedStatuses ?? existing?.freshClosedStatuses ?? [],
+    titleTemplates: body.titleTemplates !== undefined ? normalizeTitleTemplates(body.titleTemplates) : existing?.titleTemplates,
+    commentHeaderTemplates: body.commentHeaderTemplates !== undefined ? normalizeCommentHeaderTemplates(body.commentHeaderTemplates) : existing?.commentHeaderTemplates,
+    labelTagFilter: body.labelTagFilter !== undefined ? body.labelTagFilter ?? undefined : existing?.labelTagFilter,
     triggerFilters: body.triggerFilters ?? existing?.triggerFilters,
     jiraCustomFieldForTicketId: body.jiraCustomFieldForTicketId,
     freshCustomFieldForIssueKey: body.freshCustomFieldForIssueKey,

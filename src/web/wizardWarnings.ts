@@ -5,7 +5,8 @@
 //   option (Project Pitfalls §9);
 // - required create fields: buildFreshToJiraCreateInput (src/services/sync/ruleMapping.ts), the create call of
 //   freshToJira.ts and JiraClient.createIssue;
-// - status and priority rows: src/services/sync/statusPriorityMapping.ts, where the first matching row wins.
+// - status and priority rows: src/services/sync/statusPriorityMapping.ts, where the first matching row wins;
+// - the labels <-> tags filter: isLabelTagMapping (src/services/sync/labelTagMerge.ts), the only mappings it applies to.
 import type { JiraCreateMetaFieldInfo } from './dto.js';
 
 export type WizardStage = 'general' | 'features' | 'filters' | 'statuses' | 'priorities' | 'fields';
@@ -38,6 +39,8 @@ export interface WarningRule {
   priorityMappings?: Array<{ jiraPriority?: string; freshPriority?: unknown; direction?: string }>;
   fieldMappings?: Array<{ jiraField?: string; freshField?: string; direction?: string; syncOnCreate?: boolean; syncOnUpdate?: boolean }>;
   userSync?: { userMappings?: unknown[]; fallbackJiraAccountId?: unknown; [key: string]: unknown };
+  /** The form's filter (mode '' is Off) or the payload's (null is Off). */
+  labelTagFilter?: { mode?: string; patterns?: unknown[] } | null;
 }
 
 /** Jira targets the engine writes by its own rules rather than by the field schema: summary, description and the system fields. */
@@ -74,6 +77,9 @@ const freshStandard = (field: string | undefined): string | null => {
   const key = String(field ?? '').trim().toLowerCase();
   return key === 'status' ? 'status' : key === 'responder_id' || key === 'responderid' ? 'responder_id' : null;
 };
+/** A mapping between Jira labels and Freshworks tags, in any direction, as isLabelTagMapping (labelTagMerge.ts) reads it. */
+const isLabelTagMapping = (m: { jiraField?: string; freshField?: string }) =>
+  (m.jiraField === 'labels' || m.jiraField === 'fields.labels') && m.freshField === 'tags';
 const blank = (value: unknown) => value === undefined || value === null || String(value).trim() === '';
 
 /**
@@ -116,7 +122,7 @@ function unusedRows(
 /**
  * The warnings for a rule: Jira field types a Freshworks -> Jira mapping writes only in part, required Jira create fields a
  * Freshworks -> Jira create leaves empty (only when the create screen is known), status and priority rows that are never
- * used, and the status of new Freshworks tickets. `jiraFields` is the field catalogue with schema (a field without one
+ * used, the status of new Freshworks tickets, and a labels <-> tags filter without a mapping to apply to. `jiraFields` is the field catalogue with schema (a field without one
  * is skipped); `createMeta` the create screen of the rule's issue type, or null while unknown.
  */
 export function collectWizardWarnings(rule: WarningRule, jiraFields: WarningJiraField[], createMeta: JiraCreateMetaFieldInfo[] | null): WizardWarning[] {
@@ -188,6 +194,12 @@ export function collectWizardWarnings(rule: WarningRule, jiraFields: WarningJira
       const first = defaults[0];
       warnings.push({ stage: 'statuses', message: `${defaults.length} status rows are marked as the default for new Freshworks tickets; only the first (row ${statusRows.indexOf(first) + 1}, ${first.jiraStatus} ⟷ ${first.freshStatus}) is used.` });
     }
+  }
+
+  // e. A labels <-> tags filter applies only to a mapping between Jira labels and Freshworks tags.
+  const filterMode = rule.labelTagFilter?.mode;
+  if ((filterMode === 'ALLOW' || filterMode === 'DENY') && !fieldMappings.some(isLabelTagMapping)) {
+    warnings.push({ stage: 'features', message: 'The labels ⟷ tags filter has no effect: the rule has no field mapping between Jira labels and Freshworks tags. Add one under Field mappings, or turn the filter off.' });
   }
   return warnings;
 }

@@ -46,6 +46,9 @@ export function wizardEditorPart(api: ApiClient) {
         resyncChecks: false,
         pollingIntervalSeconds: 120,
         linkedSweep: { activeEnabled: true, activeIntervalMinutes: 15, closedEnabled: true, closedIntervalMinutes: 1440 },
+        titleTemplates: {},
+        commentHeaderTemplates: {},
+        labelTagFilter: { mode: '', patterns: [] },
         statusMappings: [
           { jiraStatus: 'To Do', freshStatus: '2', isCreationDefault: true },
           { jiraStatus: 'In Progress', freshStatus: '3', isCreationDefault: false },
@@ -110,7 +113,7 @@ export function wizardEditorPart(api: ApiClient) {
       const f = this.wizardForm;
       return JSON.stringify([f.direction, f.conflictResolution, f.syncComments, f.syncAttachments, f.syncInlineImages,
         f.technicalSignaturesEnabled, f.jiraUnflaggedCommentVisibility, f.statusMappings, f.priorityMappings,
-        f.fieldMappings, f.triggerFilters]);
+        f.fieldMappings, f.triggerFilters, f.labelTagFilter]);
     },
 
     /** Fetches the rule templates once; a failure quietly hides the picker. */
@@ -162,7 +165,7 @@ export function wizardEditorPart(api: ApiClient) {
             ...(t.name ? ['Template: ' + t.name] : []),
             'Replaced: ' + plural(f.statusMappings.length, 'status mapping') + ', ' + plural(f.priorityMappings.length, 'priority mapping') + ', '
               + plural(f.fieldMappings.length, 'field mapping') + ' and ' + plural(conditions, 'trigger filter condition'),
-            'Replaced: the direction, the conflict policy and the comment, attachment and image sync settings',
+            'Replaced: the direction, the conflict policy, the comment, attachment and image sync settings and the labels ⟷ tags filter',
             ...(replacedTypes.length ? ['Replaced: ' + replacedTypes.join(' and ')] : []),
             'Kept: ' + kept.slice(0, -1).join(', ') + ' and ' + kept[kept.length - 1] + '; nothing is saved until you save the rule'
           ],
@@ -183,6 +186,8 @@ export function wizardEditorPart(api: ApiClient) {
       }));
       this.wizardForm.fieldMappings = rule.fieldMappings || [];
       this.wizardForm.triggerFilters = this.normalizeTriggerFilters(rule.triggerFilters);
+      // A template without a labels <-> tags filter turns it off: its patterns belong to the template that set them.
+      this.wizardForm.labelTagFilter = rule.labelTagFilter || { mode: '', patterns: [] };
       if (ticketType) this.wizardForm.freshTicketType = ticketType;
       if (issueType) {
         this.wizardForm.jiraIssueType = issueType;
@@ -316,6 +321,10 @@ export function wizardEditorPart(api: ApiClient) {
       if (this.wizardForm.syncOnlyPublicAttachments === undefined) this.wizardForm.syncOnlyPublicAttachments = false;
       if (!this.wizardForm.fieldMappings) this.wizardForm.fieldMappings = [];
       this.wizardForm.triggerFilters = this.normalizeTriggerFilters(this.wizardForm.triggerFilters);
+      // Unset formatting settings become the empty objects the inputs bind to; the save reads those as unset again.
+      if (!this.wizardForm.titleTemplates) this.wizardForm.titleTemplates = {};
+      if (!this.wizardForm.commentHeaderTemplates) this.wizardForm.commentHeaderTemplates = {};
+      if (!this.wizardForm.labelTagFilter) this.wizardForm.labelTagFilter = { mode: '', patterns: [] };
 
       this.resetWizardMetadata();
       this.freshClosedStatusInput = '';

@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { AppDatabase } from '../db/database.js';
 import { SyncEngine } from '../services/sync/syncEngine.js';
 import { adfToHtml, adfToText } from '../services/jira/adfHelper.js';
+import { freshNoteHash, jiraCommentHash } from '../services/sync/commentSync.js';
 
 const rule: any = { id: 'i', jiraConnectionId: 'jira', freshConnectionId: 'fresh', syncComments: true, syncInternalNotes: true };
 const doc = (...content: any[]) => ({ type: 'doc', version: 1, content });
@@ -95,4 +96,61 @@ test('Freshworks note author: from_email wins, otherwise the user_id is resolved
   const warn = console.warn; console.warn = () => {};
   try { assert.equal(authorOf(await freshToJira(t, { body: '<p>x</p>', from_email: null, user_id: 9 }, rule, extra)), '[Freshworks | Freshworks User]:'); }
   finally { console.warn = warn; }
+});
+
+/** Comment header templates (JFSHD-110): rendered with the source's author and time and the pair's ids, escaped, or left out. */
+async function jiraToFreshNote(t: any, config: any, comment: any = {}) {
+  const { engine } = engineFixture(t);
+  const notes: any[] = [];
+  const jira: any = { getComments: async () => [{ id: 'c', author: { displayName: 'Ann' }, created: '2024-03-05T07:08:09.000+0200',
+    body: doc({ type: 'paragraph', content: [text('hello')] }), properties: [{ key: 'sd.public.comment', value: { internal: false } }], ...comment }] };
+  const fresh: any = { getConversations: async () => [], addNote: async (...a: any[]) => { notes.push(a); return { id: 1 }; } };
+  await engine.syncJiraCommentsToFresh('P-1', 42, 'pair', jira, fresh, config);
+  // The body without its technical signature (signatures stay on: a markerless note needs a bot agent).
+  return (notes[0][1] as string).split('<br/><br/>[###jira-sync-hub:')[0];
+}
+
+test('Jira -> Freshworks note header follows the rule template (timestamp in UTC, both ids), and false writes no header', async t => {
+  const custom = await jiraToFreshNote(t, { ...rule,
+    commentHeaderTemplates: { freshNote: '{{author}} on {{jiraKey}} -> #{{freshId}} at {{timestamp}}' } });
+  assert.equal(custom, '<strong>Ann on P-1 -&gt; #42 at 2024-03-05 05:08 UTC</strong><br/><p>hello</p>');
+  const none = await jiraToFreshNote(t, { ...rule, commentHeaderTemplates: { freshNote: false } });
+  assert.equal(none, '<p>hello</p>');
+  const missingTime = await jiraToFreshNote(t, { ...rule, commentHeaderTemplates: { freshNote: '[{{timestamp}}] {{author}}' } }, { created: 'soon' });
+  assert.equal(missingTime, '<strong>[] Ann</strong><br/><p>hello</p>');
+  const byDefault = await jiraToFreshNote(t, rule);
+  assert.equal(byDefault, '<strong>[Jira | Ann]:</strong><br/><p>hello</p>');
+});
+
+test('Jira -> Freshworks note header escapes the template and the author, and never expands placeholders inside values', async t => {
+  const html = await jiraToFreshNote(t, { ...rule, commentHeaderTemplates: { freshNote: '<i>{{author}}</i> & co' } },
+    { author: { displayName: '<b>{{summary}} {{jiraKey}}</b>' } });
+  assert.equal(html, '<strong>&lt;i&gt;&lt;b&gt;{{summary}} {{jiraKey}}&lt;/b&gt;&lt;/i&gt; &amp; co</strong><br/><p>hello</p>');
+});
+
+test('Freshworks -> Jira comment header follows the rule template, false writes no header paragraph, and values stay literal', async t => {
+  const conv = { body: '<p>hi</p>', from_email: 'a@b.c', created_at: '2024-03-05T23:59:30Z' };
+  const custom = await freshToJira(t, conv, { ...rule, technicalSignaturesEnabled: false,
+    commentHeaderTemplates: { jiraComment: 'FS #{{freshId}} / {{jiraKey}} / {{author}} / {{timestamp}}' } });
+  assert.deepEqual(custom.content[0], { type: 'paragraph', content: [{ type: 'text', text: 'FS #1 / P-1 / a@b.c / 2024-03-05 23:59 UTC', marks: [{ type: 'strong' }] }] });
+  assert.equal(adfToText(custom), 'FS #1 / P-1 / a@b.c / 2024-03-05 23:59 UTC\nhi');
+  const none = await freshToJira(t, conv, { ...rule, technicalSignaturesEnabled: false, commentHeaderTemplates: { jiraComment: false } });
+  assert.deepEqual(none.content, [{ type: 'paragraph', content: [{ type: 'text', text: 'hi' }] }]);
+  const literal = await freshToJira(t, { ...conv, from_email: '<b>{{summary}}</b>' }, { ...rule, commentHeaderTemplates: { jiraComment: '{{author}} said' } });
+  assert.equal(authorOf(literal), '<b>{{summary}}</b> said');
+  assert.match(literal.content.at(-1).content[0].text, /^\[###jira-sync-hub:/);
+});
+
+test('a changed header template does not edit existing copies: an unchanged source is not rewritten', async t => {
+  const { db, engine } = engineFixture(t);
+  const comment = { id: 'c', author: { displayName: 'Ann' }, body: doc({ type: 'paragraph', content: [text('hello')] }), properties: [{ key: 'sd.public.comment', value: { internal: false } }] };
+  const conv = { id: 7, private: false, from_email: 'a@b.c', body: '<p>hi</p>' };
+  const rows: Record<string, any> = { c: { id: 1, contentHash: jiraCommentHash(comment), freshNoteId: 1 }, 7: { id: 2, contentHash: freshNoteHash(conv), jiraCommentId: 'j' } };
+  db.getSyncedComment = (_link: string, jiraId?: string, freshId?: number) => rows[jiraId ?? String(freshId)];
+  const write = async () => { throw new Error('existing copy rewritten'); };
+  const config = { ...rule, commentHeaderTemplates: { freshNote: 'New {{author}}', jiraComment: false } };
+  await engine.syncJiraCommentsToFresh('P-1', 1, 'pair', { getComments: async () => [comment] } as any,
+    { getConversations: write, addNote: write, updateNote: write } as any, config);
+  await engine.syncFreshConversationsToJira(1, 'P-1', 'pair', { getComments: write, addComment: write, updateComment: write } as any,
+    { getConversations: async () => [conv] } as any, config);
 });
