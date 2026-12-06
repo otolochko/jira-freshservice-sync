@@ -2,6 +2,7 @@ import type { ApiClient } from '../../apiClient.js';
 import type { App } from '../../app.js';
 import type { IntegrationRule } from '../../dto.js';
 import { plural } from '../confirm.js';
+import { effectiveWorkingDays } from '../../../services/sync/scheduleHelper.js';
 import type { AutoMapResult, AutoMapSkip, FilterScopeName, FilterSide, JiraIssueType, PriorityRow, RuleTemplate, StatusRow } from './types.js';
 
 /** Opening a rule in the editor, rule templates and auto-mapping, and switching connections. */
@@ -43,6 +44,9 @@ export function wizardEditorPart(api: ApiClient) {
         workingOnWeekends: true,
         workingHoursFrom: '',
         workingHoursTo: '',
+        scheduleTimezone: '',
+        workingDays: [0, 1, 2, 3, 4, 5, 6],
+        holidayDates: [],
         resyncChecks: false,
         pollingIntervalSeconds: 120,
         linkedSweep: { activeEnabled: true, activeIntervalMinutes: 15, closedEnabled: true, closedIntervalMinutes: 1440 },
@@ -94,6 +98,8 @@ export function wizardEditorPart(api: ApiClient) {
       };
       this.resetWizardMetadata();
       this.freshClosedStatusInput = '';
+      this.holidayDateInput = '';
+      this.scheduleClock = Date.now();
       this.appliedTemplateId = '';
       this.wizardDuplicate = false;
       this.wizardTemplateSnapshot = this.templateSectionsSnapshot();
@@ -305,6 +311,10 @@ export function wizardEditorPart(api: ApiClient) {
       if (!this.wizardForm.freshClosedStatuses) this.wizardForm.freshClosedStatuses = [];
       delete this.wizardForm.group;
       if (this.wizardForm.workingOnWeekends === undefined) this.wizardForm.workingOnWeekends = true;
+      // The schedule controls (JFSHD-112): '' is UTC; a rule without workingDays shows the days workingOnWeekends gives it.
+      this.wizardForm.scheduleTimezone = this.wizardForm.scheduleTimezone || '';
+      this.wizardForm.workingDays = effectiveWorkingDays(this.wizardForm);
+      this.wizardForm.holidayDates = Array.isArray(this.wizardForm.holidayDates) ? [...this.wizardForm.holidayDates].sort() : [];
       if (this.wizardForm.pollingIntervalSeconds === undefined) this.wizardForm.pollingIntervalSeconds = 120;
       if (this.wizardForm.resyncChecks === undefined) this.wizardForm.resyncChecks = false;
       this.wizardForm.linkedSweep = { activeEnabled: true, activeIntervalMinutes: 15, closedEnabled: true, closedIntervalMinutes: 1440, ...this.wizardForm.linkedSweep };
@@ -328,6 +338,8 @@ export function wizardEditorPart(api: ApiClient) {
 
       this.resetWizardMetadata();
       this.freshClosedStatusInput = '';
+      this.holidayDateInput = '';
+      this.scheduleClock = Date.now();
       this.appliedTemplateId = '';
       this.wizardDuplicate = false;
       this.wizardLoadedJiraConnectionId = this.wizardForm.jiraConnectionId;

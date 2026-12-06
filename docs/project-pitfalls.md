@@ -1327,8 +1327,11 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
   without a zone and is read as UTC, never as browser time) or `queueDate` (the same for any value), never raw or cut text (`.replace('T', ' ')`), so it follows the Local/UTC switch
   (`timeZone`, `localStorage` `syncHub.timeZone`, changed only through `setTimeZone`, no `$watch`). Values that are UTC
   by definition stay UTC and say so: the Audit logs From/To days (§27), the daily chart buckets (`Days are in UTC`), the
-  rule schedule (`HH:MM-HH:MM UTC`, shown only when both ends are set because the server ignores one alone;
-  `scheduleHint` only adds the local window for today) and the CSV/JSON exports. The hourly Throughput chart is its own
+  rule schedule (wall clock in the rule's own zone, §37: the rule list's `scheduleSummary` gives
+  `HH:MM-HH:MM <zone>`, hours only when both ends are set because the server ignores one alone, then the days unless
+  all seven and the holiday count; `scheduleHint` only adds the local window for today, and nothing when the browser's
+  offset equals the rule zone's; the editor's preview names the next window in the rule's zone and adds it once in the
+  dashboard's format) and the CSV/JSON exports. The hourly Throughput chart is its own
   `x-data`: its `x-effect` passes `timeZone` to the chart's `setZone`, which redraws the SVG labels.
 - **Why:** before JFSHD-122 the failed-jobs card and the Bulk migration list, details and diagnostics printed UTC text
   without a zone next to local times, and the Audit logs, recent activity and the Inbox's uncertain creations read
@@ -1336,6 +1339,17 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
   or a chart means while the server keeps counting UTC days.
 - **Check:** `src/tests/dashboardTimeZone.test.ts` (runs with `TZ=Asia/Kolkata`, so the two modes differ on a UTC CI
   machine; no cut date text in the markup), `src/tests/dashboardAuditLogs.test.ts` (the UTC filter labels).
+- **Rule:** the operating schedule card (`src/web/parts/wizard/schedule.ts`, JFSHD-112) has no weekend checkbox: a
+  rule opens with `workingDays` shown as `effectiveWorkingDays` gives them (a rule without a list shows Monday–Friday
+  or every day from `workingOnWeekends`), at least one toggle stays on, and `schedulePayload` sends
+  `workingOnWeekends` derived from the toggles (true when Saturday or Sunday is on) and `workingDays: null` when the
+  toggles equal what that flag alone gives (Monday–Friday or every day). The preview and the rule list call the server's
+  own `isWithinSchedule`, `effectiveWorkingDays` and `describeInstant` (§37), never a copy.
+- **Why:** older readers of `workingOnWeekends` (exports to an older version, the live runner's sandbox check) must
+  agree with the days, and a rule saved without changing its days must store no list, so it keeps its `Weekend
+  execution disabled` reason and opens as no change.
+- **Check:** `src/tests/dashboardSchedule.test.ts` (toggles and derived flag, an old rule opening as no change, the
+  preview for a fixed clock, the rule list summary, the markup).
 - **Rule:** the command palette (`src/web/parts/palette.ts`, `<dialog id="palette-dialog" x-ref="paletteDialog">`)
   opens with `showModal()` from `openPalette()` (no `$watch`), only while no other dialog is open (the wizard,
   connection, field settings, import, preview and migration details flags, `$refs.confirmDialog.open`) and not after a
@@ -1585,7 +1599,7 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
   scan drops the key again if the rule no longer polls the direction, and `stop()` is not undone). Otherwise the
   operator's request is lost while `next_run_at` is unchanged. The route refuses up front what the scan would otherwise
   hold silently: 409 while paused, for a disabled rule, without clients, when a connection of the rule cannot be read
-  (the `ConnectionUnreadableError` message, §25), outside the UTC hours (`reason`,
+  (the `ConnectionUnreadableError` message, §25), outside the operating schedule (`reason`,
   `nextAvailable`) and when every polled site is rate limited (`pausedUntil`); 503 when polling is not running.
 - **Why:** discovery outside the hours only queues `POLL_SYNC` jobs that `assertWithinSchedule` defers anyway; a call to a
   rate-limited site earns another 429; the pause must hold every loop. Unlike manual pushes and resyncs (§23), Poll Now
@@ -1760,11 +1774,13 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
 - **Rule:** the `Dockerfile` splits the build by input so an edit reruns only what reads it. `deps` copies only
   `package.json` and `package-lock.json` before `npm ci`; `prod-deps` (`npm prune --omit=dev`), `css`, `web` and
   `server` each start from `deps`. `css` copies `tailwind.config.cjs`, `public` and `src/web` (the Tailwind `content`
-  paths); `web` copies `scripts/build-web.mjs`, `src/types` and `src/web`; `server` copies the tsconfigs and the src
+  paths); `web` copies `scripts/build-web.mjs`, `src/types`, `src/services/sync/scheduleHelper.ts` (the operating
+  schedule check the rule editor's preview imports, §37) and `src/web`; `server` copies the tsconfigs and the src
   entries `tsconfig.build.json` compiles, one by one: `src/server.ts`, `src/types`, `src/db`, `src/routes`,
   `src/services` (so a `src/web` or test edit never reruns `tsc`). The runtime image copies `node_modules` first and
   `dist` last. When a build step gains an input (a new Tailwind `content` path, a file `build-web.mjs` reads, a folder
-  outside `src/web` and `src/types` that browser code imports, a new top-level entry under `src` for the server), add
+  outside `src/web` and `src/types` that browser code imports (or, like `scheduleHelper.ts`, a single server
+  file it imports, which must then import nothing outside the `web` stage), a new top-level entry under `src` for the server), add
   it to that stage's `COPY` lines in the same change. Generated files under copied paths are docker-ignored
   (`public/tailwind.css`, `public/assets`).
 - **Why:** with one build step after `COPY src` and `COPY public`, any edit (a test, a local `npm run dev:css` output,
@@ -2453,3 +2469,71 @@ that the opposite poll reads back, so each needs its own echo and loss guard. Co
   DENY and ALLOW, order, no echo under every conflict policy, filter edits writing once), `src/tests/commentFormatting.test.ts`
   (custom headers, `false`, escaping, no rewrite after a template change), `src/tests/rulePreview.test.ts` (rendered and
   stripped titles, merged tags, the header row), `src/tests/api.test.ts` (validation, `null` removal).
+
+## 37. Operating schedules are evaluated in the rule's time zone
+
+A rule's operating schedule (JFSHD-112: `scheduleTimezone`, `workingDays`, `holidayDates`, `workingHoursFrom` /
+`workingHoursTo`, `workingOnWeekends`) holds automatic work: polling directions, queued `POLLING` jobs, health
+monitoring and Poll Now. Configuration: docs/configuration.md §3.12; evaluation: docs/sync-engine.md §16.
+
+- **Rule (one implementation):** `isWithinSchedule` in `src/services/sync/scheduleHelper.ts` is the only evaluation of a
+  schedule. `PollingService`, `assertWithinSchedule` (both handlers), sub-task sync, Poll Now (`POST
+  /api/integrations/:id/poll`), `isPollingExpected` (health problems, Inbox polling items, `sync_hub_integration_active`),
+  the live runner (`scripts/test-live.mjs`, from `dist`) and the rule editor's preview all call it. The module imports
+  only a type from `src/types`, so the browser bundle imports it directly; never re-implement the check, the next-window
+  search or the reason text in `src/web` or anywhere else, and keep the module free of server-only imports. The
+  Dockerfile's `web` stage copies this one file next to `src/types` and `src/web` (§26), so a new import in it from
+  elsewhere under `src` breaks the image build (`Cannot find module` in `npm run build:web`).
+  - **Why:** a second copy drifts on exactly the cases that are hard to see (DST days, overnight windows before a
+    non-working day, holidays in another zone than the browser's), and the preview then says Active while the server
+    defers, or the reverse.
+- **Rule (local wall clock, the instant's own day):** the day, the holiday (`YYYY-MM-DD`) and the time of day are read
+  in the rule's zone (`localTime` through `Intl.DateTimeFormat`, no extra dependency). The day of the instant decides:
+  an overnight window stops at midnight before a non-working day or holiday, and its after-midnight part runs on a
+  working day that follows one. `workingDays`, when set, replaces `workingOnWeekends`.
+  - **Why:** evaluating the window against "the day it started" would need a second calendar rule for every overnight
+    case; one predicate per instant is what both the deferral and its confirmation can share.
+- **Rule (`nextAvailable` is confirmed, positive and terminating):** `findNextAvailable` tries only the instants where
+  allowed time can begin (local midnight and the window start of each working, non-holiday day, mapped to instants by
+  `wallInstants`: a time in a DST gap becomes the end of the gap, a repeated time gives both occurrences; plus the
+  clock change of that local day, `clockChangeBetween`, since a fall-back change can set the clock back into the window,
+  e.g. `00:30`–`01:30` at 01:45 reopens at the change) and returns
+  the first one strictly after `now` that the same predicate allows. The search is bounded (`7 × (holidays + 4)` days);
+  past it the result is `now + 24 h`. Never return a computed instant without that confirmation, and never return
+  `now` or earlier.
+  - **Why:** `QueueWorker` postpones a `ScheduleDeferredError` to `nextAvailable` without using an attempt. An instant
+    that the predicate refuses (a start inside a spring-forward gap, the wrong occurrence of a repeated hour, a holiday
+    in the rule's zone) defers again at once: an endless loop that never fails the job; a zero or negative delay spins
+    the slot. The confirmation turns every DST corner case into "later, but allowed".
+- **Rule (legacy rules unchanged):** with no `scheduleTimezone` (or `UTC`) the wall clock is read with the `getUTC*`
+  methods and `wallInstants` returns the instant itself, so UTC rules make exactly the old allow/deny decisions;
+  `workingOnWeekends: false` without `workingDays` still yields `Weekend execution disabled (…)`. The new columns are
+  nullable (`ensureColumn`), an empty list is stored as `NULL`, and the dashboard sends `workingDays: null` when its
+  toggles equal what `workingOnWeekends` gives (§19), so an untouched rule reads back as before.
+  - **Why:** existing deployments must see no change after the upgrade. Only some next-window times differ: they are
+    now the first allowed instant (Sunday evening with Monday–Friday and `22:00`–`06:00` defers to Monday 00:00, not
+    Monday 22:00), and the reason names the date (`paused until Monday 2026-12-07 08:00 UTC`).
+- **Rule (validated on save, tolerant on read):** the API accepts only IANA names (`isValidTimeZone`; fixed offsets
+  such as `+02:00`, which `Intl` would take, are refused), weekdays 0–6 (at least one; duplicates removed) and real
+  dates, at most 366. A zone that differs from the runtime's name only in letter case is stored in the runtime's case
+  (`canonicalTimeZoneCase`: `utc` → `UTC`); any other name, such as the alias `Europe/Kyiv` (resolved by the runtime to `Europe/Kiev`), is stored exactly as
+  written, letter case included. On read,
+  `effectiveTimeZone` falls back to UTC and invalid days and dates are dropped; the evaluation never throws.
+  - **Why:** a stored rule with a bad value must still be polled and deferred deterministically, not fail every job.
+- **Known remainders:**
+  - The day of the instant decides for overnight windows (above): with Monday–Friday and `22:00`–`06:00`, Monday
+    00:00–06:00 runs and Saturday 00:00–06:00 does not. A shift that "belongs" to the day it started cannot be expressed.
+  - A stored zone that a later Node/ICU release drops or renames without an alias is evaluated as UTC without a
+    warning, and every save of that rule (editor, enable switch, native import of its export) returns `400` until the
+    zone is corrected or cleared. Node 22 lists `Europe/Kiev` in `Intl.supportedValuesOf('timeZone')` but
+    accepts `Europe/Kyiv` and `UTC`, which that list leaves out; validation therefore uses `Intl.DateTimeFormat`, not
+    the list.
+  - Health staleness counts from the direction's last completed cycle (or the maintenance resume), not from the moment
+    the schedule opened. Right after the schedule opens (each morning, after a weekend or a holiday) a direction whose
+    last cycle is older than `max(3 × pollingIntervalSeconds, 600)` seconds is reported stale until its first cycle
+    completes, usually seconds later. The expression of the Prometheus polling-stalled alert in docs/deployment.md is
+    true in the same window.
+- **Check:** `src/tests/scheduleAndSettings.test.ts` (UTC parity, time zones, working days, holidays, overnight
+  windows, DST spring-forward and fall-back dates, `nextAvailable` strictly later and allowed, persistence),
+  `src/tests/pollNow.test.ts` (the 409 reason). When changing the module, run the
+  suite and check that every `nextAvailable` it returns is allowed by `isWithinSchedule`.

@@ -247,3 +247,42 @@ test('all transfer routes require the management token', async () => {
     assert.equal(f.db.getAllIntegrations().length, 2);
   } finally { await f.close(); }
 });
+
+test('export and import carry the operating schedule time zone, working days and holiday dates (JFSHD-112)', async () => {
+  const a = await fixture(); const b = await fixture();
+  try {
+    const schedule = { scheduleTimezone: 'Europe/Kyiv', workingDays: [0, 1, 2, 3, 4], holidayDates: ['2026-12-25', '2027-01-01'] };
+    const created = await a.app.inject({ method: 'POST', url: '/api/integrations', headers: admin,
+      payload: { ...minimal, enabled: false, workingHoursFrom: '09:00', workingHoursTo: '18:00', ...schedule } });
+    assert.equal(created.statusCode, 200, created.body);
+    await a.app.inject({ method: 'POST', url: '/api/integrations', headers: admin, payload: { ...minimal, name: 'Plain', enabled: false } });
+    const file = (await a.app.inject({ url: '/api/integrations/export', headers: admin })).json();
+    const exported = file.integrations.find((r: any) => r.name === minimal.name);
+    for (const [key, value] of Object.entries(schedule)) assert.deepEqual(exported[key], value, key);
+    const plain = file.integrations.find((r: any) => r.name === 'Plain');
+    for (const key of Object.keys(schedule)) assert.equal(plain[key], undefined, key);
+
+    const imported = await importPost(b, file);
+    assert.equal(imported.statusCode, 200, imported.body);
+    const copy = b.db.getAllIntegrations().find(r => r.name === minimal.name)!;
+    for (const [key, value] of Object.entries(schedule)) assert.deepEqual((copy as any)[key], value, key);
+    const plainCopy = b.db.getAllIntegrations().find(r => r.name === 'Plain')!;
+    for (const key of Object.keys(schedule)) assert.equal((plainCopy as any)[key], undefined, key);
+  } finally { await a.close(); await b.close(); }
+});
+
+test('import refuses an invalid operating schedule and creates nothing (JFSHD-112)', async () => {
+  const f = await fixture();
+  try {
+    for (const [item, pattern] of [
+      [{ scheduleTimezone: 'Bogus/Zone' }, /index 0\) is invalid at scheduleTimezone/],
+      [{ workingDays: [7] }, /index 0\) is invalid at workingDays\.0/],
+      [{ holidayDates: ['2026-02-30'] }, /index 0\) is invalid at holidayDates\.0/]
+    ] as const) {
+      const res = await importPost(f, envelope([{ ...minimal, ...item }]));
+      assert.equal(res.statusCode, 400, JSON.stringify(item));
+      assert.match(res.json().error, pattern);
+      assert.equal(f.db.getAllIntegrations().length, 0);
+    }
+  } finally { await f.close(); }
+});

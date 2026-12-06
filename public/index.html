@@ -1658,10 +1658,10 @@
                   <span>Statuses: <b class="text-slate-200 font-mono font-medium" x-text="(item.statusMappings || []).length"></b></span>
                   <span>Priorities: <b class="text-slate-200 font-mono font-medium" x-text="(item.priorityMappings || []).length"></b></span>
                   <span>Fields: <b class="text-slate-200 font-mono font-medium" x-text="(item.fieldMappings || []).length"></b></span>
-                  <span x-show="(item.workingHoursFrom && item.workingHoursTo) || item.workingOnWeekends === false" class="text-amber-400 flex items-center gap-1 font-mono">
-                    <i class="icon-clock" aria-hidden="true"></i>
-                    <span x-text="(item.workingHoursFrom && item.workingHoursTo ? item.workingHoursFrom + '-' + item.workingHoursTo + ' UTC' : '') + (item.workingOnWeekends === false ? ' [No weekends]' : '')"></span>
-                    <span x-show="timeZone === 'local' && scheduleHint(item.workingHoursFrom, item.workingHoursTo)" class="font-sans text-slate-400" x-text="'(' + scheduleHint(item.workingHoursFrom, item.workingHoursTo) + ')'"></span>
+                  <span x-show="scheduleSummary(item)" class="text-amber-400 flex items-center gap-1 font-mono">
+                    <i class="icon-clock" aria-hidden="true"></i><span class="sr-only">Operating schedule:</span>
+                    <span x-text="scheduleSummary(item)"></span>
+                    <span x-show="timeZone === 'local' && scheduleHint(item.workingHoursFrom, item.workingHoursTo, item.scheduleTimezone)" class="font-sans text-slate-400" x-text="'(' + scheduleHint(item.workingHoursFrom, item.workingHoursTo, item.scheduleTimezone) + ')'"></span>
                   </span>
                 </p>
 
@@ -3162,35 +3162,109 @@
                   </div>
                 </div>
               </div>
-              <!-- Operating schedule -->
+              <!-- Operating schedule (JFSHD-112): hours, working days and holidays in the rule's time zone -->
               <div class="border-t border-slate-800 pt-3 space-y-3">
-                <div class="flex items-center justify-between">
-                  <span class="text-[11px] font-semibold text-slate-400">Operating schedule (UTC)</span>
-              <label class="flex items-center gap-2 cursor-pointer text-xs text-slate-300">
-                <input type="checkbox" x-model="wizardForm.workingOnWeekends" class="rounded bg-slate-900 border-slate-700 text-blue-600 focus:ring-0">
-                <span>Run on weekends (Sat & Sun)</span>
-              </label>
+                <div>
+                  <span class="block text-[11px] font-semibold text-slate-400">Operating schedule</span>
+                  <p class="text-[11px] text-slate-400 mt-1">Outside the working hours, on days off and on holidays, sync jobs wait in the queue without consuming retry attempts. Manual sync and bulk migration ignore the schedule.</p>
+                </div>
+                <div>
+                  <label for="wizard-schedule-timezone" class="block text-[11px] text-slate-400 mb-1">Time zone</label>
+                  <input
+                    id="wizard-schedule-timezone"
+                    type="text"
+                    list="wizard-time-zones"
+                    x-model="wizardForm.scheduleTimezone"
+                    placeholder="UTC"
+                    autocomplete="off"
+                    spellcheck="false"
+                    aria-describedby="wizard-schedule-timezone-help"
+                    :aria-invalid="scheduleTimeZoneError ? 'true' : 'false'"
+                    :class="scheduleTimeZoneError ? 'border-rose-500/60' : 'border-slate-700/80'"
+                    class="w-full bg-slate-950 border rounded-md px-3 py-1.5 text-sm text-fg font-mono focus:border-blue-500 transition-colors">
+                  <datalist id="wizard-time-zones">
+                    <template x-for="zone in scheduleTimeZones" :key="zone">
+                      <option :value="zone"></option>
+                    </template>
+                  </datalist>
+                  <p id="wizard-schedule-timezone-help" class="text-[11px] mt-1" :class="scheduleTimeZoneError ? 'text-rose-400' : 'text-slate-500'"
+                    x-text="scheduleTimeZoneError || 'An IANA name such as Europe/Kyiv or America/New_York; hours, days and holidays follow its daylight saving time. Empty is UTC.'"></p>
                 </div>
             <div class="grid grid-cols-2 gap-4">
               <div>
-                <label class="block text-[11px] text-slate-400 mb-1">Working hours from (UTC)</label>
-                <input 
-                  type="text" 
-                  x-model="wizardForm.workingHoursFrom" 
-                  placeholder="e.g. 08:00 (empty = 24/7)"
+                <label for="wizard-working-hours-from" class="block text-[11px] text-slate-400 mb-1">Working hours from</label>
+                <input
+                  id="wizard-working-hours-from"
+                  type="text"
+                  x-model="wizardForm.workingHoursFrom"
+                  placeholder="e.g. 08:00 (empty = all day)"
                   class="w-full bg-slate-950 border border-slate-700/80 rounded-md px-3 py-1.5 text-sm text-fg font-mono focus:border-blue-500 transition-colors">
               </div>
               <div>
-                <label class="block text-[11px] text-slate-400 mb-1">Working hours to (UTC)</label>
-                <input 
-                  type="text" 
-                  x-model="wizardForm.workingHoursTo" 
-                  placeholder="e.g. 18:00 (empty = 24/7)"
+                <label for="wizard-working-hours-to" class="block text-[11px] text-slate-400 mb-1">Working hours to</label>
+                <input
+                  id="wizard-working-hours-to"
+                  type="text"
+                  x-model="wizardForm.workingHoursTo"
+                  placeholder="e.g. 18:00 (empty = all day)"
                   class="w-full bg-slate-950 border border-slate-700/80 rounded-md px-3 py-1.5 text-sm text-fg font-mono focus:border-blue-500 transition-colors">
               </div>
             </div>
-            <p x-show="scheduleHint(wizardForm.workingHoursFrom, wizardForm.workingHoursTo)" class="text-[11px] text-slate-400" x-text="scheduleHint(wizardForm.workingHoursFrom, wizardForm.workingHoursTo)"></p>
-            <p class="text-[11px] text-slate-500">Outside specified hours or on weekends, sync jobs are deferred in the queue without consuming retry attempts.</p>
+            <p x-show="scheduleHint(wizardForm.workingHoursFrom, wizardForm.workingHoursTo, wizardForm.scheduleTimezone)" class="text-[11px] text-slate-400" x-text="scheduleHint(wizardForm.workingHoursFrom, wizardForm.workingHoursTo, wizardForm.scheduleTimezone)"></p>
+                <div>
+                  <span id="wizard-working-days-label" class="block text-[11px] text-slate-400 mb-1">Working days</span>
+                  <div role="group" aria-labelledby="wizard-working-days-label" class="flex flex-wrap gap-1.5">
+                    <template x-for="d in scheduleWeekdays" :key="d.day">
+                      <button
+                        type="button"
+                        @click="toggleWorkingDay(d.day)"
+                        :aria-pressed="isWorkingDay(d.day) ? 'true' : 'false'"
+                        :aria-label="d.label"
+                        :disabled="isWorkingDay(d.day) && wizardForm.workingDays.length === 1"
+                        :title="isWorkingDay(d.day) && wizardForm.workingDays.length === 1 ? 'At least one working day is needed' : d.label + (isWorkingDay(d.day) ? ': runs' : ': off')"
+                        :class="isWorkingDay(d.day) ? 'bg-fg text-canvas border-transparent' : 'bg-card text-slate-400 border-slate-700 hover:bg-slate-800 hover:text-fg'"
+                        class="h-8 px-3 rounded-md border text-xs font-medium transition-colors cursor-pointer disabled:cursor-not-allowed"
+                        x-text="d.short"></button>
+                    </template>
+                  </div>
+                </div>
+                <div>
+                  <label for="wizard-holiday-date" class="block text-[11px] text-slate-400 mb-1">Holidays (dates in the time zone above)</label>
+                  <div x-show="wizardForm.holidayDates.length < 366" class="flex items-center gap-2">
+                    <input
+                      id="wizard-holiday-date"
+                      type="date"
+                      x-model="holidayDateInput"
+                      @keydown.enter.prevent="addHolidayDate()"
+                      class="bg-slate-900 border border-slate-700 rounded-lg px-2.5 py-1.5 text-xs text-fg focus:border-blue-500">
+                    <button
+                      type="button"
+                      @click="addHolidayDate()"
+                      class="px-3 py-1.5 bg-card hover:bg-slate-800 text-fg border border-slate-700 rounded-md text-xs font-medium transition-colors cursor-pointer flex items-center gap-1.5">
+                      <i class="icon-plus text-xs" aria-hidden="true"></i> Add date
+                    </button>
+                  </div>
+                  <ul x-show="wizardForm.holidayDates.length" aria-label="Holidays" class="flex flex-wrap gap-1.5 mt-2">
+                    <template x-for="date in wizardForm.holidayDates" :key="date">
+                      <li class="flex items-center gap-1 pl-2.5 pr-1 py-0.5 rounded-md bg-slate-950 border border-slate-800 text-xs text-slate-300 font-mono">
+                        <span x-text="date"></span>
+                        <button type="button" @click="removeHolidayDate(date)" :aria-label="'Remove holiday ' + date" :title="'Remove holiday ' + date"
+                          class="p-1 rounded text-slate-400 hover:text-fg hover:bg-slate-800 transition-colors cursor-pointer">
+                          <i class="icon-x text-xs" aria-hidden="true"></i>
+                        </button>
+                      </li>
+                    </template>
+                  </ul>
+                </div>
+                <!-- Live preview from the server's own schedule check (scheduleHelper.ts), refreshed on the 4-second poll tick -->
+                <div x-show="schedulePreview" class="rounded-md border border-slate-800 bg-slate-950 px-3 py-2 text-[11px] text-slate-400 space-y-1">
+                  <p>Now: <span class="font-mono text-slate-300" x-text="schedulePreview?.now"></span></p>
+                  <p class="flex items-center gap-x-2 gap-y-0.5 flex-wrap">
+                    <span class="status-label text-xs" :class="schedulePreview?.active ? 'status-success' : 'status-skipped'" x-text="schedulePreview?.status"></span>
+                    <span x-show="schedulePreview?.reason" x-text="schedulePreview?.reason"></span>
+                  </p>
+                  <p x-show="schedulePreview?.nextShown" x-text="'Resumes ' + schedulePreview?.nextShown + ' (dashboard time)'"></p>
+                </div>
               </div>
             </div>
           </section>

@@ -32,13 +32,15 @@ export function rulePreviewPart(api: ApiClient) {
 
     /**
      * Opens the preview above the rule editor for the form as Save would send it (`wizardPayload()`), without changing
-     * the form. Like the save, it first needs the project key and issue type, and it also needs both connections.
+     * the form. Like the save, it first needs the project key, the issue type and a valid schedule time zone, and it also
+     * needs both connections.
      */
     openDraftPreview(): void {
       const form = this.wizardForm;
       const problem = !form.jiraProjectKey?.trim() ? 'Please specify Jira Project Key'
         : !form.jiraIssueType?.trim() ? 'Please specify Jira Issue Type'
-          : !form.jiraConnectionId || !form.freshConnectionId ? 'Select a Jira connection and a Freshworks connection to preview the rule.' : '';
+          : !form.jiraConnectionId || !form.freshConnectionId ? 'Select a Jira connection and a Freshworks connection to preview the rule.'
+            : this.scheduleTimeZoneError;
       if (problem) {
         this.notify(problem, 'error');
         this.wizardTab = 'general';

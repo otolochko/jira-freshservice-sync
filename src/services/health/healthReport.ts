@@ -21,7 +21,7 @@ const DEFAULT_POLLING_INTERVAL_SECONDS = 120;
 
 /**
  * Whether polling is expected to run for the rule right now: enabled, both connections assigned and inside
- * its UTC operating schedule (polling skips cycles outside it, so an old last cycle is then not a problem).
+ * its operating schedule (polling skips cycles outside it, so an old last cycle is then not a problem).
  */
 export function isPollingExpected(rule: IntegrationRule, nowMs: number): boolean {
   return rule.enabled && Boolean(rule.jiraConnectionId) && Boolean(rule.freshConnectionId) && isWithinSchedule(rule, new Date(nowMs)).allowed;

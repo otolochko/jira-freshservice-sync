@@ -77,3 +77,24 @@ test('Freshworks event outside schedule is deferred, not logged or alerted as fa
   assert.deepEqual(f.alerts, []);
   assert.equal(f.engine.activeLocks.size, 0);
 });
+
+test('a time-zone schedule defers both handlers to the end of a DST gap (JFSHD-112)', async t => {
+  // Sunday 2026-03-08 06:30Z is 01:30 EST in New York; the 02:30 window start does not exist that day (02:00 -> 03:00 EDT).
+  t.mock.timers.enable({ apis: ['Date'], now: Date.parse('2026-03-08T06:30:00Z') });
+  const f = build({ scheduleTimezone: 'America/New_York', workingHoursFrom: '02:30', workingHoursTo: '10:00', workingDays: [0, 1, 2, 3, 4, 5, 6] });
+  const ticket = { id: 7, subject: 't', description: '<p>b</p>', status: 2, priority: 2, responder_id: null };
+  for (const run of [() => f.engine.handleJiraEvent({ issue: issue(false), triggerSource: 'POLLING' }),
+    () => f.engine.handleFreshEvent({ ticket, triggerSource: 'POLLING' })]) {
+    await assert.rejects(run(), (e: any) => e instanceof ScheduleDeferredError &&
+      e.nextAvailable.toISOString() === '2026-03-08T07:00:00.000Z' &&
+      e.message === 'Before working hours (paused until Sunday 2026-03-08 03:00 America/New_York)');
+  }
+  assert.equal(f.logs.some(l => l.status === 'FAILED'), false);
+  assert.deepEqual(f.alerts, []);
+  assert.equal(f.engine.activeLocks.size, 0);
+  // A holiday in the rule's zone defers too, to the next day's window start (2026-03-09 02:30 EDT = 06:30Z).
+  f.rule.holidayDates = ['2026-03-08'];
+  t.mock.timers.setTime(Date.parse('2026-03-08T15:00:00Z'));
+  await assert.rejects(f.engine.handleJiraEvent({ issue: issue(false), triggerSource: 'POLLING' }), (e: any) =>
+    e instanceof ScheduleDeferredError && e.nextAvailable.toISOString() === '2026-03-09T06:30:00.000Z' && /^Holiday 2026-03-08 /.test(e.message));
+});

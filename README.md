@@ -352,7 +352,7 @@ src/
 │   │   ├── jiraTransitions.ts         # Jira workflow transitions
 │   │   ├── freshRouting.ts            # New-record routing for Freshworks
 │   │   ├── freshResolveFields.ts      # Rule-defined fields for resolve/close updates
-│   │   └── scheduleHelper.ts          # UTC operating-hours / weekend checks
+│   │   └── scheduleHelper.ts          # Operating schedule in the rule's time zone (days, holidays, hours)
 │   ├── jira/
 │   │   ├── jiraClient.ts              # Jira REST API v3 client
 │   │   └── adfHelper.ts               # ADF ↔ HTML/text bidirectional converter
@@ -721,7 +721,7 @@ POST /api/queue/:id/retry
 - **Polling Only**: No inbound webhooks; sync is outbound polling-based
 - **Single Process**: Run one server process per database
 - **Checkpoint Recovery**: Historical migrations do not automatically resume pagination checkpoints
-- **Schedule Checks**: Operating hours use UTC; weekends are excluded by default
+- **Schedule Checks**: Operating schedules (hours, working days, holidays) use the rule's IANA time zone, UTC when unset; rules run every day by default
 - **Schedule Bypass**: Manual sync and migration operations bypass schedule checks
 - **Retention**: Default cleanup of COMPLETED jobs (24h), FAILED jobs (30d), sync_logs (30d)
 - **Data Center**: Set `ALLOW_CUSTOM_PROVIDER_HOSTS=true` for Jira Data Center

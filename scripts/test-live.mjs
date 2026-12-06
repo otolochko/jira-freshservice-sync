@@ -414,7 +414,7 @@ try {
     needPair();
     if (manualOnly) skip('Automatic polling check disabled with --manual-only');
     if (rule.direction === 'FRESH_TO_JIRA' || rule.conflictResolution === 'FRESH_WINS' || !allowsMapping(rule, 'JIRA_TO_FRESH')) skip('Current direction, authority or title mapping prevents this update');
-    if (!isWithinSchedule(rule, new Date()).allowed) skip('Rule is outside its UTC operating schedule');
+    if (!isWithinSchedule(rule, new Date()).allowed) skip('Rule is outside its operating schedule');
     const title = `${prefix} polling`;
     await jira.updateIssue(jiraKey, { summary: title });
     await waitForSourceTitle(title, async () => (await jira.getIssue(jiraKey)).fields?.summary);
@@ -575,7 +575,7 @@ try {
       // No echo: two polling cycles later no job of the pair lists the field and both values are unchanged.
       const notChecked = manualOnly ? 'Polling disabled with --manual-only'
         : (await api('GET', '/settings/maintenance')).paused ? 'Maintenance pause holds polling'
-          : !isWithinSchedule(rule, new Date()).allowed ? 'Rule is outside its UTC operating schedule' : undefined;
+          : !isWithinSchedule(rule, new Date()).allowed ? 'Rule is outside its operating schedule' : undefined;
       if (notChecked) { steps.push({ step: 'no_echo', status: 'not_checked', reason: notChecked }); return { steps }; }
       const quiet = await customFieldQuiet({ api, integrationId, pair: { jiraKey, freshId, integrationId },
         directions: rule.direction === 'BIDIRECTIONAL' ? ['JIRA_TO_FRESH', 'FRESH_TO_JIRA'] : [rule.direction],

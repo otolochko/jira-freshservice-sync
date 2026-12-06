@@ -11,7 +11,7 @@ import { apiRoutes } from '../routes/api.js';
 import { AlertService } from '../services/notifications/alertService.js';
 import { QueueWorker } from '../services/queue/queueWorker.js';
 import { RateLimitPause } from '../services/queue/rateLimitPause.js';
-import { buildHealthReport } from '../services/health/healthReport.js';
+import { buildHealthReport, isPollingExpected } from '../services/health/healthReport.js';
 import { inboxSummary } from '../services/health/inbox.js';
 import { METRICS_CONTENT_TYPE, renderMetrics } from '../services/health/metrics.js';
 import type { IntegrationRule } from '../types/index.js';
@@ -39,6 +39,11 @@ function setup(ruleOverrides: Partial<IntegrationRule> = {}, connected = true) {
   return { db, backups: new BackupService(db) };
 }
 const raw = (db: AppDatabase) => (db as any).db;
+/** The connection ids the stored rule already uses. */
+const connectionsOf = (db: AppDatabase) => {
+  const stored = db.getIntegration('rule')!;
+  return { jiraConnectionId: stored.jiraConnectionId, freshConnectionId: stored.freshConnectionId };
+};
 
 test('healthReport is ok when nothing is wrong', () => {
   const { db, backups } = setup();
@@ -158,6 +163,31 @@ test('healthReport and the active gauge ignore polling outside the UTC operating
   db.saveIntegration({ ...db.getIntegration('rule')!, workingHoursFrom: undefined, workingHoursTo: undefined });
   assert.equal(buildHealthReport(db, backups, undefined, NOW).status, 'degraded');
   assert.match(renderMetrics(db, backups, {}, NOW), /sync_hub_integration_active\{integration_id="rule"\} 1/);
+  db.close();
+});
+
+test('healthReport and isPollingExpected follow the rule time zone, working days and holidays (JFSHD-112)', () => {
+  // NOW is Tuesday 2030-01-01 12:00 UTC: 21:00 in Tokyo, 07:00 in New York, 14:00 in Kyiv.
+  const window = { pollingIntervalSeconds: 120, workingHoursFrom: '08:00', workingHoursTo: '18:00' };
+  const { db, backups } = setup(window);
+  db.getOrCreatePollingState('rule', 'JIRA_TO_FRESH', iso(-9000));
+  db.completePollingCycle('rule', 'JIRA_TO_FRESH', 'c', iso(-7200), iso(-7000), false);
+  const cases: Array<[Partial<IntegrationRule>, boolean]> = [
+    [{}, true], // UTC 12:00
+    [{ scheduleTimezone: 'Asia/Tokyo' }, false],
+    [{ scheduleTimezone: 'America/New_York' }, false],
+    [{ scheduleTimezone: 'Europe/Kyiv' }, true],
+    [{ scheduleTimezone: 'Europe/Kyiv', holidayDates: ['2030-01-01'] }, false],
+    [{ scheduleTimezone: 'Europe/Kyiv', workingDays: [1, 3, 4, 5] }, false],
+    [{ scheduleTimezone: 'Bogus/Zone' }, true] // an unknown stored zone reads as UTC
+  ];
+  for (const [overrides, expected] of cases) {
+    const stored = rule({ ...connectionsOf(db), ...window, ...overrides });
+    db.saveIntegration(stored);
+    assert.equal(isPollingExpected(db.getIntegration('rule')!, NOW), expected, JSON.stringify(overrides));
+    assert.equal(buildHealthReport(db, backups, undefined, NOW).status, expected ? 'degraded' : 'ok', JSON.stringify(overrides));
+    assert.match(renderMetrics(db, backups, {}, NOW), new RegExp(`sync_hub_integration_active\\{integration_id="rule"\\} ${expected ? 1 : 0}`), JSON.stringify(overrides));
+  }
   db.close();
 });
 

@@ -426,7 +426,8 @@ test('every configurable setting of IntegrationRule is bound in the rule editor'
     else paths.push(key);
   }
   // Edited through a helper of the editor rather than bound directly.
-  const viaHelper: Record<string, string> = { triggerFilters: 'filterRows(', resyncChecks: 'activeSweepChoice' };
+  // workingOnWeekends is derived from the weekday toggles on save (JFSHD-112).
+  const viaHelper: Record<string, string> = { triggerFilters: 'filterRows(', resyncChecks: 'activeSweepChoice', workingOnWeekends: 'toggleWorkingDay(' };
   const missing = paths.filter(path => !unused.has(path) && !html.includes(viaHelper[path] ?? 'wizardForm.' + path));
   assert.deepEqual(missing, []);
   assert.equal(html.includes('jiraCustomFieldForFreshLink'), false);

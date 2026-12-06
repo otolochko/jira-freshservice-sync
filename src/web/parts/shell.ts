@@ -195,6 +195,8 @@ export function shellPart(api: ApiClient) {
      */
     pollTick(): void {
       if (document.hidden || this.loggingOut || api.redirecting) return;
+      // The rule editor's schedule preview reads this clock (no timer of its own).
+      if (this.wizardOpen) this.scheduleClock = Date.now();
       void this.fetchStats();
       if (++this.healthTick % 4 === 0) {
         void this.fetchHealth();

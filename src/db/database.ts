@@ -707,6 +707,9 @@ export class AppDatabase {
     ensureColumn('integrations', 'working_on_weekends', 'INTEGER NOT NULL DEFAULT 1');
     ensureColumn('integrations', 'working_hours_from', 'TEXT');
     ensureColumn('integrations', 'working_hours_to', 'TEXT');
+    ensureColumn('integrations', 'schedule_timezone', 'TEXT');
+    ensureColumn('integrations', 'working_days', 'TEXT');
+    ensureColumn('integrations', 'holiday_dates', 'TEXT');
     ensureColumn('integrations', 'resync_checks', 'INTEGER NOT NULL DEFAULT 0');
     ensureColumn('migration_tasks', 'diagnostics', "TEXT DEFAULT '[]'");
     ensureColumn('integrations', 'polling_interval_seconds', 'INTEGER NOT NULL DEFAULT 120');
@@ -1221,6 +1224,9 @@ export class AppDatabase {
       workingOnWeekends: r.working_on_weekends !== undefined && r.working_on_weekends !== null ? Boolean(r.working_on_weekends) : true,
       workingHoursFrom: r.working_hours_from || undefined,
       workingHoursTo: r.working_hours_to || undefined,
+      scheduleTimezone: r.schedule_timezone || undefined,
+      workingDays: r.working_days ? JSON.parse(r.working_days) : undefined,
+      holidayDates: r.holiday_dates ? JSON.parse(r.holiday_dates) : undefined,
       resyncChecks: Boolean(r.resync_checks),
       pollingIntervalSeconds: r.polling_interval_seconds ?? 120,
       linkedSweep: { ...DEFAULT_LINKED_SWEEP, ...(r.linked_sweep ? JSON.parse(r.linked_sweep) : {}) },
@@ -1304,11 +1310,12 @@ export class AppDatabase {
         jira_custom_field_for_ticket_id, fresh_custom_field_for_issue_key,
         status_mappings, priority_mappings, user_sync, issue_linking, subtask_sync,
         field_mappings, filter_jira_jql,
-        working_on_weekends, working_hours_from, working_hours_to, resync_checks, polling_interval_seconds, linked_sweep,
+        working_on_weekends, working_hours_from, working_hours_to, schedule_timezone, working_days, holiday_dates,
+        resync_checks, polling_interval_seconds, linked_sweep,
         fresh_resolve_fields, fresh_bypass_mandatory_on_resolve, jira_transition_fields, jira_transition_paths, fresh_closed_statuses,
         title_templates, comment_header_templates, label_tag_filter,
         jira_connection_id, fresh_connection_id, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
       ON CONFLICT(id) DO UPDATE SET
         name = excluded.name,
         enabled = excluded.enabled,
@@ -1340,6 +1347,9 @@ export class AppDatabase {
         working_on_weekends = excluded.working_on_weekends,
         working_hours_from = excluded.working_hours_from,
         working_hours_to = excluded.working_hours_to,
+        schedule_timezone = excluded.schedule_timezone,
+        working_days = excluded.working_days,
+        holiday_dates = excluded.holiday_dates,
         resync_checks = excluded.resync_checks,
         polling_interval_seconds = excluded.polling_interval_seconds,
         linked_sweep = excluded.linked_sweep,
@@ -1386,6 +1396,9 @@ export class AppDatabase {
       rule.workingOnWeekends !== false ? 1 : 0,
       rule.workingHoursFrom || null,
       rule.workingHoursTo || null,
+      rule.scheduleTimezone || null,
+      rule.workingDays?.length ? JSON.stringify(rule.workingDays) : null,
+      rule.holidayDates?.length ? JSON.stringify(rule.holidayDates) : null,
       rule.resyncChecks ? 1 : 0,
       rule.pollingIntervalSeconds ?? 120,
       JSON.stringify({ ...DEFAULT_LINKED_SWEEP, ...rule.linkedSweep }),

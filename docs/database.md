@@ -92,9 +92,12 @@ erDiagram
         TEXT field_mappings "JSON array of FieldMapping"
         TEXT filter_jira_jql "Optional JQL filter condition"
         TEXT filter_fresh_condition "Legacy, no longer read or written"
-        INTEGER working_on_weekends "Allow UTC weekend processing"
-        TEXT working_hours_from "UTC HH:mm start"
-        TEXT working_hours_to "UTC HH:mm end"
+        INTEGER working_on_weekends "Allow weekend processing (when working_days is NULL)"
+        TEXT working_hours_from "HH:mm start in schedule_timezone"
+        TEXT working_hours_to "HH:mm end in schedule_timezone"
+        TEXT schedule_timezone "IANA time zone of the schedule (NULL = UTC)"
+        TEXT working_days "JSON array of weekdays 0-6 (NULL = from working_on_weekends)"
+        TEXT holiday_dates "JSON array of YYYY-MM-DD local dates (NULL = none)"
         INTEGER resync_checks "Sweep linked records every polling cycle"
         INTEGER polling_interval_seconds "Discovery interval; default 120"
         TEXT linked_sweep "JSON: linked-record sweep per group"
@@ -344,9 +347,12 @@ Databases created before the removal of the cosmetic rule group label keep an un
 | `field_mappings` | `TEXT` | `NOT NULL` | *None* | JSON array of [`FieldMapping`](../src/types/index.ts). |
 | `filter_jira_jql` | `TEXT` | `NULL` | `NULL` | Additional JQL query expression to restrict sync scope. |
 | `filter_fresh_condition` | `TEXT` | `NULL` | `NULL` | Legacy column, no longer read or written. Use `trigger_filters` to qualify live events. |
-| `working_on_weekends` | `INTEGER` | `NOT NULL` | `1` | Allow Saturday/Sunday automatic processing (UTC). |
-| `working_hours_from` | `TEXT` | `NULL` | `NULL` | UTC `HH:mm` start of operating window. |
-| `working_hours_to` | `TEXT` | `NULL` | `NULL` | UTC `HH:mm` end of operating window. |
+| `working_on_weekends` | `INTEGER` | `NOT NULL` | `1` | Allow Saturday/Sunday automatic processing (local days in `schedule_timezone`). Read only while `working_days` is `NULL`. |
+| `working_hours_from` | `TEXT` | `NULL` | `NULL` | `HH:mm` start of operating window, wall clock in `schedule_timezone`. |
+| `working_hours_to` | `TEXT` | `NULL` | `NULL` | `HH:mm` end of operating window, wall clock in `schedule_timezone`. |
+| `schedule_timezone` | `TEXT` | `NULL` (added via `ensureColumn`) | `NULL` | IANA time zone of the operating schedule (`Europe/Kyiv`). `NULL` reads as UTC; a stored name the runtime does not know is evaluated as UTC. |
+| `working_days` | `TEXT` | `NULL` (added via `ensureColumn`) | `NULL` | JSON array of weekdays the rule runs on (`0` = Sunday … `6` = Saturday). `NULL` (written for an empty list) derives them from `working_on_weekends`. |
+| `holiday_dates` | `TEXT` | `NULL` (added via `ensureColumn`) | `NULL` | JSON array of `YYYY-MM-DD` dates in `schedule_timezone` on which the rule does not run. `NULL` (written for an empty list) means none. |
 | `resync_checks` | `INTEGER` | `NOT NULL` | `0` | Sweep active links every polling cycle, whatever the active interval in `linked_sweep` says. |
 | `polling_interval_seconds` | `INTEGER` | `NOT NULL` | `120` | Seconds between successful discovery passes. |
 | `linked_sweep` | `TEXT` | `NULL` | `NULL` | JSON `LinkedSweepConfig`; `NULL` and missing keys read as active enabled / 15 min, closed enabled / 1440 min. |
@@ -866,9 +872,12 @@ export interface IntegrationRule {
   triggerFilters?: TriggerFiltersConfig;
 
   // Grouping & Scheduling
-  workingOnWeekends?: boolean; // if false, runs are postponed outside Monday-Friday
-  workingHoursFrom?: string; // UTC "HH:mm" (e.g. "08:00")
-  workingHoursTo?: string; // UTC "HH:mm" (e.g. "18:00")
+  workingOnWeekends?: boolean; // if false (and workingDays is unset), runs are postponed outside Monday-Friday
+  workingHoursFrom?: string; // "HH:mm" in scheduleTimezone (e.g. "08:00")
+  workingHoursTo?: string; // "HH:mm" in scheduleTimezone (e.g. "18:00")
+  scheduleTimezone?: string; // IANA time zone of the schedule (e.g. "Europe/Kyiv"); absent means UTC
+  workingDays?: number[]; // Days the rule runs on, 0 = Sunday … 6 = Saturday; absent derives them from workingOnWeekends
+  holidayDates?: string[]; // "YYYY-MM-DD" dates in scheduleTimezone on which the rule does not run
   resyncChecks?: boolean; // Sweep active linked pairs on every polling cycle, whatever linkedSweep.activeIntervalMinutes says
   pollingIntervalSeconds?: number; // Automatic discovery interval; default 120 seconds
   linkedSweep?: LinkedSweepConfig; // Linked-record sweep per group; default active every 15 minutes, closed daily
@@ -1066,6 +1075,9 @@ ensureColumn('integrations', 'subtask_sync', "TEXT DEFAULT '{\"enabled\":false}'
 ensureColumn('integrations', 'working_on_weekends', 'INTEGER NOT NULL DEFAULT 1');
 ensureColumn('integrations', 'working_hours_from', 'TEXT');
 ensureColumn('integrations', 'working_hours_to', 'TEXT');
+ensureColumn('integrations', 'schedule_timezone', 'TEXT');
+ensureColumn('integrations', 'working_days', 'TEXT');
+ensureColumn('integrations', 'holiday_dates', 'TEXT');
 ensureColumn('integrations', 'resync_checks', 'INTEGER NOT NULL DEFAULT 0');
 ensureColumn('migration_tasks', 'diagnostics', "TEXT DEFAULT '[]'");
 ensureColumn('integrations', 'polling_interval_seconds', 'INTEGER NOT NULL DEFAULT 120');
