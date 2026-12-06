@@ -853,7 +853,7 @@ The dashboard uses a collection of named destinations. Each configured enabled d
 | `POST` | `/api/notifications/:id/test` | `200 { "success": true }` or `{ "success": false, "error": "..." }` |
 | `POST` | `/api/notifications/discard` | `200 { "success": true }`; see [below](#post-apinotificationsdiscard) |
 
-Unknown record IDs return `404`. Creating/updating validates the same public HTTPS webhook target rules as the legacy settings endpoint. Invalid bodies return `400 { "error": "Invalid request body", "details": { "formErrors": [], "fieldErrors": { ... } } }` without echoing submitted secrets.
+Unknown record IDs return `404`. Webhook URLs follow the same public HTTPS target rules as the legacy settings endpoint. Invalid bodies return `400 { "error": "Invalid request body", "details": { "formErrors": [], "fieldErrors": { ... } } }` without echoing submitted secrets.
 
 Create/update body:
 
@@ -868,7 +868,7 @@ Create/update body:
 }
 ```
 
-`name` is required (trimmed, 1–120 characters), as is the boolean `enabled`. `channel` is required: `SLACK`, `TEAMS` (deprecated Office 365 Connector), `TEAMS_WORKFLOW`, `DISCORD`, `OPSGENIE`, or `GENERIC_WEBHOOK`. The two filter preferences default to `true` when omitted. Boolean fields must be JSON booleans, including `false`, rather than strings. Create requires a nonblank webhook URL even for a disabled record; on update, an empty/omitted URL preserves only that record's saved secret. Updates keep the ID and creation timestamp.
+`name` is required (trimmed, 1–120 characters), as is the boolean `enabled`. `channel` is required: `SLACK`, `TEAMS` (deprecated Office 365 Connector), `TEAMS_WORKFLOW`, `DISCORD`, `OPSGENIE`, or `GENERIC_WEBHOOK`. The two filter preferences default to `true` when omitted. Boolean fields must be JSON booleans, including `false`, rather than strings. Creating a destination for a webhook channel requires a nonblank `webhookUrl` even for a disabled record. On update, an empty or omitted URL keeps the saved URL only if the channel stays the same. Updates keep the ID and creation timestamp.
 
 `OPSGENIE` destinations use two more fields instead of a webhook URL:
 
@@ -888,7 +888,7 @@ Create/update body:
 - `POST` with channel `OPSGENIE` and no `apiKey` answers `400 { "error": "Opsgenie API key is required" }`.
 - `PUT` with channel `OPSGENIE`: a blank `apiKey` keeps the stored key, but only when the stored record is already `OPSGENIE`; otherwise `400` with the same error. `PUT` with a webhook channel: a blank `webhookUrl` keeps the stored URL only when the channel is unchanged; switching channels (for example from `TEAMS` to `TEAMS_WORKFLOW`, or from `OPSGENIE`) without a new URL answers `400 { "error": "Webhook URL is required" }`.
 - Switching the channel type drops the other type's secret: `apiKey` and `opsgenieRegion` are removed for webhook channels, `webhookUrl` becomes `""` for `OPSGENIE`.
-- `POST /api/notifications/:id/test` for `OPSGENIE` opens a real alert (priority P5, alias `jira-freshworks-sync:test`) that you close in Opsgenie. A failure answers `{ "success": false, "error": "Opsgenie delivery failed; check the API key and region and try again" }`, and a record without a key `Opsgenie API key is not configured`; error texts never contain the key.
+- `POST /api/notifications/:id/test` for `OPSGENIE` uses the saved API key and region (default `US`) and opens a real alert (priority P5, alias `jira-freshworks-sync:test`) that you close in Opsgenie. A failure answers `{ "success": false, "error": "Opsgenie delivery failed; check the API key and region and try again" }`, and a record without a key `Opsgenie API key is not configured`; error texts never contain the key.
 - The legacy `GET`/`POST /api/settings/notifications` endpoints are unchanged and do not know `TEAMS_WORKFLOW` or `OPSGENIE`.
 
 A safe record returned by list/create/update has this shape. Neither the webhook URL nor the Opsgenie key is returned: `apiKey` is always `""`, `apiKeyConfigured` tells whether one is stored, `apiKeyMasked` is `…` followed by its last four characters (only `…` for a key shorter than 16 characters; `""` when none), and `opsgenieRegion` is returned as stored.
@@ -924,7 +924,7 @@ A safe record returned by list/create/update has this shape. Neither the webhook
 
 For a value that does not decrypt, parse or have the right shape, `error` ends `…: their stored configuration is not valid; discard them on the Alerts tab, or restore the database from a backup`. The text is fixed and never quotes the stored value. Every other notification route (`GET`/`PUT`/`DELETE /api/notifications/:id`, `POST /api/notifications`, `POST /api/notifications/:id/test`, and the legacy `GET`/`POST /api/settings/notifications` and `POST /api/notifications/test`) then answers `409 { "error": "<the same text>" }` before anything is read or written; a body that fails validation (`400 Invalid request body`) still gets its `400` first, while the handlers' own `Webhook URL is required` checks come after the `409`. Start the service with the key they were saved with, or replace them with none through [`POST /api/notifications/discard`](#post-apinotificationsdiscard). A missing setting or JSON `null` means no destinations, and the legacy single-object form is still upgraded. The same text is the `alerts` problem of [`GET /api/health/details`](#get-apihealthdetails) and the `ALERTS_UNREADABLE` item of [`GET /api/inbox`](#get-apiinbox); the alert service logs it once (again only after the destinations loaded in between) and sends nothing, without failing the caller.
 
-Use the returned `id` to edit, delete, or test a specific record. Tests use the saved URL and can run while automatic delivery is disabled. Deleting a record removes its saved secret; deleting the last record leaves an empty list after restart. The following legacy endpoints remain first-record compatibility aliases and do not manage the entire list.
+Use the returned `id` to edit, delete, or test a specific record. Tests can run while automatic delivery is disabled. Webhook channels use the saved URL, and Opsgenie uses the saved credentials as described above. Deleting a record removes its saved secret; deleting the last record leaves an empty list after restart. The following legacy endpoints remain first-record compatibility aliases and do not manage the entire list.
 
 ---
 
@@ -1218,7 +1218,7 @@ These endpoints query upstream Atlassian and Freshworks instances live to popula
 
 ### GET /api/jira/projects
 
-Fetches all Jira projects the connection can browse, page by page from `/rest/api/3/project/search` (on a Jira without that endpoint, such as Data Center, from the unpaged `/rest/api/3/project`). The read stops after 100 pages; `truncated` is then `true` and the rule editor says that only the first projects are listed (another project can still be typed by key).
+Fetches browsable Jira projects page by page from `/rest/api/3/project/search`. If the first page returns `404` or `405` (for example on Data Center), it falls back to the unpaged `/rest/api/3/project` with `truncated: false`. If pagination hits the 100-page cap before reaching the end of the list, `truncated` is `true` and the rule editor says that only the first projects are listed (another project can still be typed by key).
 
 - **Method**: `GET`
 - **Path**: `/api/jira/projects`
@@ -2897,8 +2897,8 @@ Removes one ignored record by its `id`, so the rule may create a counterpart for
 | `POST` | `/api/connections/:id/test` | Re-test stored credentials (409 when they cannot be read) | None | `{ success: true, user? \| agent? }` |
 | `GET` | `/api/notifications` | List all saved failure alert destinations (masked URLs) | None | `{ notifications: [...] }`, or `{ notifications: [], unreadable: true, error }` while they cannot be read |
 | `GET` | `/api/notifications/:id` | Fetch one saved destination (masked URL) | None | Safe record |
-| `POST` | `/api/notifications` | Create a saved destination | `{ name, enabled, channel, webhookUrl, flags }` | Safe record (201) |
-| `PUT` | `/api/notifications/:id` | Edit one saved destination | `{ name, enabled, channel, webhookUrl?, flags }` | Safe record |
+| `POST` | `/api/notifications` | Create a saved destination | `{ name, enabled, channel, flags }` plus `webhookUrl` or Opsgenie `apiKey` and optional `opsgenieRegion` | Safe record (201) |
+| `PUT` | `/api/notifications/:id` | Edit one saved destination (changing channels requires the new channel's credential) | `{ name, enabled, channel, webhookUrl?, apiKey?, opsgenieRegion?, flags }` | Safe record |
 | `DELETE` | `/api/notifications/:id` | Delete one saved destination | None | `{ success: true }` |
 | `POST` | `/api/notifications/:id/test` | Test only the selected saved destination | None | `{ success, error? }` |
 | `GET` | `/api/settings/notifications` | Fetch alert config | None | `{ enabled, channel, webhookUrl: "", webhookConfigured, webhookUrlMasked, flags }` |
@@ -2913,7 +2913,7 @@ Removes one ignored record by its `id`, so the rule may create a counterpart for
 | `POST` | `/api/settings/backup` | Save backup config | `{ enabled, intervalHours, keep }` | Same as `GET` |
 | `POST` | `/api/backups` | Create a backup now | `{}` | `{ backup: { name, size, createdAt } }` (201) |
 | `GET` | `/api/backups/:name/download` | Download a backup (needs `SETTINGS_ENCRYPTION_KEY`) | None | SQLite file |
-| `GET` | `/api/jira/projects` | List all Jira projects | Query: `connectionId` | `{ projects: [...] }` |
+| `GET` | `/api/jira/projects` | List browsable Jira projects (up to 100 pages) | Query: `connectionId` | `{ projects: [...], truncated }` |
 | `GET` | `/api/jira/project/:key/details` | Get project issue types, statuses, fields, assignable users | Query: `connectionId` | `{ project, statuses, fields, assignableUsers }` |
 | `GET` | `/api/jira/createmeta` | Fields of an issue type's create screen (required, Jira default) | Query: `connectionId`, `projectKey`, `issueType` | `{ issueTypeId, fields: [...] }` |
 | `POST` | `/api/jira/jql/test` | Count and sample the issues a JQL filter matches in the project and issue type (read-only; invalid JQL is `valid: false`) | `{ connectionId, jql, projectKey?, issueType? }` | `{ valid, jql, count, sampleKeys, error }` |
