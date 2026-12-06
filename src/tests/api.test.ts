@@ -321,6 +321,95 @@ test('freshClosedStatuses accepts custom codes from 6 as numbers or digit string
   } finally { await f.close(); }
 });
 
+test('titleTemplates, commentHeaderTemplates and labelTagFilter are stored, preserved when omitted, cleared by null and normalised', async () => {
+  const f = await fixture();
+  try {
+    const post = (payload: any) => f.app.inject({ method: 'POST', url: '/api/integrations', headers: admin, payload });
+    const base = { id: 'template-rule', jiraProjectKey: 'TEST', jiraIssueType: 'Task', ...addConnections(f.db) };
+    assert.equal((await post(base)).statusCode, 200);
+    const created = f.db.getIntegration(base.id)!;
+    assert.deepEqual([created.titleTemplates, created.commentHeaderTemplates, created.labelTagFilter], [undefined, undefined, undefined]);
+
+    const titleTemplates = { freshSubject: '[{{jiraKey}}] {{summary}}', jiraSummary: '[FS-#{{freshId}}] {{subject}}' };
+    const commentHeaderTemplates = { freshNote: '{{author}} on {{jiraKey}} at {{timestamp}}:', jiraComment: false };
+    const labelTagFilter = { mode: 'DENY', patterns: ['internal-*', 'Routing'] };
+    const saved = await post({ ...base, titleTemplates, commentHeaderTemplates, labelTagFilter: { ...labelTagFilter, patterns: [' internal-* ', 'Routing'] } });
+    assert.equal(saved.statusCode, 200, saved.body);
+    const stored = f.db.getIntegration(base.id)!;
+    assert.deepEqual([stored.titleTemplates, stored.commentHeaderTemplates, stored.labelTagFilter], [titleTemplates, commentHeaderTemplates, labelTagFilter]);
+
+    assert.equal((await post(base)).statusCode, 200);
+    const kept = f.db.getIntegration(base.id)!;
+    assert.deepEqual([kept.titleTemplates, kept.commentHeaderTemplates, kept.labelTagFilter], [titleTemplates, commentHeaderTemplates, labelTagFilter]);
+    // What the API returns validates again unchanged.
+    const listed = (await f.app.inject({ url: '/api/integrations', headers: admin })).json().integrations.find((r: any) => r.id === base.id);
+    const again = await post(listed);
+    assert.equal(again.statusCode, 200, again.body);
+    assert.deepEqual(f.db.getIntegration(base.id), { ...kept, updatedAt: f.db.getIntegration(base.id)!.updatedAt });
+
+    // A blank title template is unset; an object left without entries is no setting at all.
+    assert.equal((await post({ ...base, titleTemplates: { freshSubject: '   ', jiraSummary: titleTemplates.jiraSummary }, commentHeaderTemplates: {} })).statusCode, 200);
+    const normalised = f.db.getIntegration(base.id)!;
+    assert.deepEqual(normalised.titleTemplates, { jiraSummary: titleTemplates.jiraSummary });
+    assert.equal(normalised.commentHeaderTemplates, undefined);
+    assert.equal((await post({ ...base, titleTemplates: { jiraSummary: '' } })).statusCode, 200);
+    assert.equal(f.db.getIntegration(base.id)!.titleTemplates, undefined);
+
+    assert.equal((await post({ ...base, titleTemplates, commentHeaderTemplates })).statusCode, 200);
+    assert.equal((await post({ ...base, titleTemplates: null, commentHeaderTemplates: null, labelTagFilter: null })).statusCode, 200);
+    const cleared = f.db.getIntegration(base.id)!;
+    assert.deepEqual([cleared.titleTemplates, cleared.commentHeaderTemplates, cleared.labelTagFilter], [undefined, undefined, undefined]);
+  } finally { await f.close(); }
+});
+
+test('titleTemplates, commentHeaderTemplates and labelTagFilter validation names the field and rejects invalid templates and patterns', async () => {
+  const f = await fixture();
+  try {
+    const connections = addConnections(f.db);
+    const post = (payload: any) => f.app.inject({ method: 'POST', url: '/api/integrations', headers: admin, payload: { jiraProjectKey: 'TEST', jiraIssueType: 'Task', ...payload, ...connections } });
+    const rejected: Array<[unknown, string]> = [
+      [{ titleTemplates: { freshSubject: '[{{jiraKey}}]' } }, 'titleTemplates.freshSubject must contain {{summary}} exactly once'],
+      [{ titleTemplates: { freshSubject: '{{summary}} {{summary}}' } }, 'titleTemplates.freshSubject must contain {{summary}} exactly once'],
+      [{ titleTemplates: { jiraSummary: '{{subject}} {{jiraKey}}' } }, 'titleTemplates.jiraSummary may only use {{subject}}, {{freshId}}; unknown {{jiraKey}}'],
+      [{ titleTemplates: { freshSubject: '{{summary}} {{freshId}}' } }, 'unknown {{freshId}}'],
+      [{ titleTemplates: { freshSubject: '[###{{jiraKey}}] {{summary}}' } }, 'titleTemplates.freshSubject must not contain "[###"'],
+      [{ titleTemplates: { freshSubject: '{{summary}}' + 'x'.repeat(245) } }, 'titleTemplates.freshSubject must be at most 255 characters'],
+      [{ titleTemplates: { freshSubject: '{{summary}}', other: 'x' } }, ''],
+      [{ titleTemplates: { freshSubject: 5 } }, ''],
+      [{ titleTemplates: { jiraSummary: 'FS-{{freshId}}\n{{subject}}' } }, 'titleTemplates.jiraSummary must be a single line'],
+      [{ commentHeaderTemplates: { freshNote: 'By {{author}}\non {{jiraKey}}' } }, 'commentHeaderTemplates.freshNote must be a single line'],
+      [{ commentHeaderTemplates: { jiraComment: 'From {{author}}\r' } }, 'commentHeaderTemplates.jiraComment must be a single line'],
+      [{ commentHeaderTemplates: { jiraComment: '   ' } }, 'commentHeaderTemplates.jiraComment must not be blank'],
+      [{ commentHeaderTemplates: { jiraComment: '{{author}} {{email}}' } }, 'unknown {{email}}'],
+      [{ commentHeaderTemplates: { freshNote: '[###x] {{author}}' } }, 'commentHeaderTemplates.freshNote must not contain "[###"'],
+      [{ commentHeaderTemplates: { freshNote: 'x'.repeat(201) } }, 'commentHeaderTemplates.freshNote must be at most 200 characters'],
+      [{ commentHeaderTemplates: { freshNote: true } }, ''],
+      [{ commentHeaderTemplates: { freshNote: 'a', jiraNote: 'b' } }, ''],
+      [{ labelTagFilter: { mode: 'ALLOW', patterns: [] } }, 'labelTagFilter needs at least one pattern'],
+      [{ labelTagFilter: { mode: 'ALLOW', patterns: ['  '] } }, 'labelTagFilter patterns must not be blank'],
+      [{ labelTagFilter: { mode: 'ALLOW', patterns: ['x'.repeat(101)] } }, 'labelTagFilter patterns must be at most 100 characters'],
+      [{ labelTagFilter: { mode: 'ALLOW', patterns: Array.from({ length: 51 }, (_, index) => `p${index}`) } }, 'labelTagFilter takes at most 50 patterns'],
+      [{ labelTagFilter: { mode: 'BLOCK', patterns: ['a'] } }, ''],
+      [{ labelTagFilter: { patterns: ['a'] } }, ''],
+      [{ labelTagFilter: { mode: 'ALLOW', patterns: ['a'], extra: true } }, '']
+    ];
+    for (const [body, message] of rejected) {
+      const res = await post(body);
+      assert.equal(res.statusCode, 400, JSON.stringify(body).slice(0, 120));
+      if (message) assert.ok(res.body.includes(JSON.stringify(message).slice(1, -1)), `${JSON.stringify(body).slice(0, 120)}: ${res.body.slice(0, 400)}`);
+    }
+    const accepted: unknown[] = [
+      { titleTemplates: { freshSubject: '{{summary}}' } }, { titleTemplates: { jiraSummary: '{{subject}} (FS-{{freshId}}) {{freshId}}' } },
+      { titleTemplates: { freshSubject: '{{summary}}' + 'x'.repeat(244) } }, { titleTemplates: { freshSubject: '{{ summary }} {{summary}}' } },
+      { commentHeaderTemplates: { freshNote: false, jiraComment: '{{author}} {{timestamp}} {{jiraKey}} {{freshId}}' } },
+      { commentHeaderTemplates: { freshNote: 'x'.repeat(200) } },
+      { labelTagFilter: { mode: 'ALLOW', patterns: ['sync-*'] } },
+      { labelTagFilter: { mode: 'DENY', patterns: Array.from({ length: 50 }, (_, index) => `${'p'.repeat(98)}${index}`.slice(-100)) } }
+    ];
+    for (const body of accepted) assert.equal((await post(body)).statusCode, 200, JSON.stringify(body).slice(0, 120));
+  } finally { await f.close(); }
+});
+
 test('invalid integration, settings and migration bodies are rejected before side effects', async () => {
   const f = await fixture();
   try {

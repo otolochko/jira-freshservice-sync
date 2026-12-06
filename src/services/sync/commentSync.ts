@@ -9,6 +9,7 @@ import { deliverSideEffect, sideEffectKey, throwSideEffectFailures } from './sid
 import { completeEffect, effectIdentity, escapeHtml, itemFailure, requireMarkerlessTargetBot } from './sideEffectHelpers.js';
 import { inlineImageRegistry } from './attachmentSync.js';
 import { collectAdfMedia, comparableFilename, embedInlineMedia, resolveInlineMediaIds, resolveJiraMediaAttachments, unescapeHtml } from './inlineMediaEmbedding.js';
+import { renderTemplate } from './textTemplate.js';
 
 /** Comment and note delivery: Jira comments to Freshworks notes, Freshworks conversations to Jira comments. */
 
@@ -52,21 +53,13 @@ export async function syncJiraCommentsToFresh(
       // synced-row check follows the bot and pairing filters.
       const syncedRow = db.getSyncedComment(syncLinkId, comment.id);
       if (syncedRow) completeEffect(db, 'COMMENT_JIRA_TO_FRESH', integration.id, syncLinkId, comment.id);
-      if (jiraConfig?.serviceAccountId && comment.author?.accountId === jiraConfig.serviceAccountId) continue;
-
-      const commentText = adfToText(comment.body);
-
-      // Pairing and bridged-item markers survive polling even without bot IDs.
-      if (InlineImageService.isPairingComment(commentText)) {
-        continue;
-      }
+      if (!copiesJiraComment(comment, jiraConfig?.serviceAccountId, integration)) continue;
 
       const isInternal = isJiraCommentInternal(comment, integration);
-      if (isInternal ? !integration.syncInternalNotes : !integration.syncComments) continue;
-
-      const authorName = comment.author?.displayName || 'Jira User';
+      const header = renderCommentHeader(integration, 'JIRA_TO_FRESH',
+        { author: comment.author?.displayName || 'Jira User', created: comment.created, jiraKey, freshId: freshTicketId });
       const marker = InlineImageService.createCommentMarker('JIRA', integration.id, syncLinkId, comment.id);
-      const noteBody = renderFreshNoteBody(comment, authorName, marker, integration);
+      const noteBody = renderFreshNoteBody(comment, header, marker, integration);
 
       const contentHash = jiraCommentHash(comment);
       const media = collectAdfMedia(comment.body);
@@ -161,7 +154,7 @@ export async function syncJiraCommentsToFresh(
         }
         // Recovery must not overwrite a later destination edit. Legacy rows receive the same guard.
         if (unchanged && !equivalentFreshNoteBodies(note.body, noteBody)) {
-          const alreadyEmbedded = renderFreshNoteBodyWithMedia(comment, authorName, marker, integration, mediaAttachments, destinations, freshClient);
+          const alreadyEmbedded = renderFreshNoteBodyWithMedia(comment, header, marker, integration, mediaAttachments, destinations, freshClient);
           if (equivalentFreshNoteBodies(note.body, alreadyEmbedded)) db.setSyncedCommentInlineMediaComplete(syncedRow.id, true);
           continue;
         }
@@ -274,7 +267,7 @@ export async function syncJiraCommentsToFresh(
       if (row && attachments.length) db.setSyncedCommentInlineMediaComplete(row.id, false);
       // A recovered response with unknown visibility must not authorize sharing attachment URLs.
       if (attachments.length && note.private !== targetPrivate) destinations.clear();
-      const editedBody = renderFreshNoteBodyWithMedia(comment, authorName, marker, integration, mediaAttachments, destinations, freshClient);
+      const editedBody = renderFreshNoteBodyWithMedia(comment, header, marker, integration, mediaAttachments, destinations, freshClient);
       if (syncedRow || editedBody !== noteBody) {
         try { await freshClient.updateNote(Number(note.id), editedBody); }
         catch (error: any) {
@@ -317,18 +310,10 @@ export async function syncFreshConversationsToJira(
       // As in the other direction, the synced-row check follows the bot and pairing filters.
       const syncedRow = db.getSyncedComment(syncLinkId, undefined, conv.id);
       if (syncedRow) completeEffect(db, 'COMMENT_FRESH_TO_JIRA', integration.id, syncLinkId, conv.id);
-      if (freshConfig?.serviceAgentId && Number(conv.user_id) === Number(freshConfig.serviceAgentId)) continue;
+      if (!copiesFreshConversation(conv, freshConfig?.serviceAgentId, integration)) continue;
 
-      const rawBody = conv.body || conv.body_text || '';
       const bodyText = freshNoteText(conv);
-
-      // Skip pairing comments / anti-loop tokens
-      if (InlineImageService.isPairingComment(bodyText) || InlineImageService.isPairingComment(rawBody)) {
-        continue;
-      }
-
       const isPrivate = conv.private !== false;
-      if (isPrivate ? !integration.syncInternalNotes : !integration.syncComments) continue;
 
       const marker = InlineImageService.createCommentMarker('FRESH', integration.id, syncLinkId, conv.id);
       const newHash = freshNoteHash(conv);
@@ -346,7 +331,7 @@ export async function syncFreshConversationsToJira(
             message: `Freshworks note ${conv.id}: visibility tightened (or unknown for older rows); edit not propagated to a possibly public copy` });
           continue;
         }
-        const updated = await renderJiraCommentBody(db, inlineImageService, conv, bodyText, marker, jiraKey, syncLinkId, jiraClient, freshClient, integration);
+        const updated = await renderJiraCommentBody(db, inlineImageService, conv, bodyText, marker, jiraKey, freshTicketId, syncLinkId, jiraClient, freshClient, integration);
         try {
           await jiraClient.updateComment(jiraKey, syncedRow.jiraCommentId, updated);
         } catch (err: any) {
@@ -364,7 +349,7 @@ export async function syncFreshConversationsToJira(
         continue;
       }
 
-      const formattedComment = await renderJiraCommentBody(db, inlineImageService, conv, bodyText, marker, jiraKey, syncLinkId, jiraClient, freshClient, integration);
+      const formattedComment = await renderJiraCommentBody(db, inlineImageService, conv, bodyText, marker, jiraKey, freshTicketId, syncLinkId, jiraClient, freshClient, integration);
 
       const createdComment = await deliverSideEffect({ db,
         identity: effectIdentity('COMMENT_FRESH_TO_JIRA', integration.id, syncLinkId, conv.id, marker),
@@ -380,6 +365,73 @@ export async function syncFreshConversationsToJira(
     } catch (error) { itemFailure(db, failures, error, 'SYNC_COMMENTS', syncLinkId, conv.id); }
   }
   throwSideEffectFailures(failures);
+}
+
+/**
+ * Whether the Jira -> Freshworks pass copies this comment: not written by the service account, without a pairing or
+ * bridged-item marker (they survive polling even without bot IDs), and of a visibility the rule syncs.
+ */
+function copiesJiraComment(comment: any, serviceAccountId: string | undefined, integration: IntegrationRule): boolean {
+  if (serviceAccountId && comment.author?.accountId === serviceAccountId) return false;
+  if (InlineImageService.isPairingComment(adfToText(comment.body))) return false;
+  return isJiraCommentInternal(comment, integration) ? Boolean(integration.syncInternalNotes) : Boolean(integration.syncComments);
+}
+
+/**
+ * Whether the Freshworks -> Jira pass copies this conversation: not written by the service agent, without a pairing
+ * comment or anti-loop token, and of a visibility the rule syncs.
+ */
+function copiesFreshConversation(conv: any, serviceAgentId: number | undefined, integration: IntegrationRule): boolean {
+  if (serviceAgentId && Number(conv.user_id) === Number(serviceAgentId)) return false;
+  if (InlineImageService.isPairingComment(freshNoteText(conv)) || InlineImageService.isPairingComment(conv.body || conv.body_text || '')) return false;
+  return conv.private !== false ? Boolean(integration.syncInternalNotes) : Boolean(integration.syncComments);
+}
+
+/** Header templates used when the rule sets none; they reproduce the headers written before JFSHD-110. */
+const DEFAULT_COMMENT_HEADERS = { JIRA_TO_FRESH: '[Jira | {{author}}]:', FRESH_TO_JIRA: '[Freshworks | {{author}}]:' } as const;
+
+/** `YYYY-MM-DD HH:mm UTC` of a provider timestamp; empty when it is missing or cannot be parsed. */
+function headerTimestamp(value: unknown): string {
+  const time = typeof value === 'string' ? Date.parse(value) : NaN;
+  return Number.isNaN(time) ? '' : `${new Date(time).toISOString().slice(0, 16).replace('T', ' ')} UTC`;
+}
+
+/**
+ * Header line of a comment copy (JFSHD-110): the rule's template for the direction (absent: the default) rendered with
+ * the source comment's author and creation time and the pair's ids, trimmed. Null when the rule writes no header (or it
+ * renders empty). Plain text, escaped by the caller; never part of a comment hash.
+ */
+function renderCommentHeader(
+  integration: IntegrationRule, direction: 'JIRA_TO_FRESH' | 'FRESH_TO_JIRA',
+  values: { author: string; created: unknown; jiraKey?: string; freshId?: number }
+): string | null {
+  const configured = direction === 'JIRA_TO_FRESH' ? integration.commentHeaderTemplates?.freshNote : integration.commentHeaderTemplates?.jiraComment;
+  if (configured === false) return null;
+  const header = renderTemplate(configured ?? DEFAULT_COMMENT_HEADERS[direction],
+    { author: values.author, timestamp: headerTimestamp(values.created), jiraKey: values.jiraKey, freshId: values.freshId }).trim();
+  return header || null;
+}
+
+/**
+ * Header the comment pass would write on the copy of the record's newest comment it copies, for the rule preview
+ * (JFSHD-110). Undefined when the record has no such comment, null when the rule writes no header. Read-only; the
+ * comments are filtered by the same predicates as the pass. An id not known yet (a record still to be created) leaves
+ * its placeholder verbatim.
+ */
+export async function newestCommentHeader(
+  db: AppDatabase, integration: IntegrationRule, direction: 'JIRA_TO_FRESH' | 'FRESH_TO_JIRA',
+  ids: { jiraKey?: string; freshTicketId?: number }, jiraClient: JiraClient, freshClient: FreshClient
+): Promise<string | null | undefined> {
+  if (direction === 'JIRA_TO_FRESH') {
+    const serviceAccountId = integration.jiraConnectionId ? db.getJiraConnectionConfig(integration.jiraConnectionId)?.serviceAccountId : undefined;
+    const comment = (await jiraClient.getComments(ids.jiraKey!)).filter(item => copiesJiraComment(item, serviceAccountId, integration)).at(-1);
+    return comment && renderCommentHeader(integration, direction,
+      { author: comment.author?.displayName || 'Jira User', created: comment.created, jiraKey: ids.jiraKey, freshId: ids.freshTicketId });
+  }
+  const serviceAgentId = integration.freshConnectionId ? db.getFreshConnectionConfig(integration.freshConnectionId)?.serviceAgentId : undefined;
+  const conv = (await freshClient.getConversations(ids.freshTicketId!)).filter(item => copiesFreshConversation(item, serviceAgentId, integration)).at(-1);
+  return conv && renderCommentHeader(integration, direction,
+    { author: await freshNoteAuthor(conv, freshClient), created: conv.created_at, jiraKey: ids.jiraKey, freshId: ids.freshTicketId });
 }
 
 /** Whether a Jira comment becomes a private Freshworks note. A restriction or explicit flag always wins; unflagged comments follow the rule. */
@@ -441,7 +493,7 @@ function equivalentFreshNoteBodies(actual: unknown, expected: string): boolean {
 
 /** Render only provider-native ADF media nodes; user-written placeholder text stays text. */
 function renderFreshNoteBodyWithMedia(
-  comment: any, authorName: string, marker: string, integration: IntegrationRule,
+  comment: any, header: string | null, marker: string, integration: IntegrationRule,
   mediaAttachments: Map<any, any>, destinations: Map<string, any>, freshClient: FreshClient
 ): string {
   const replacements = new Map<string, string>();
@@ -459,14 +511,14 @@ function renderFreshNoteBodyWithMedia(
     }
     return { ...node, ...(Array.isArray(node.content) ? { content: node.content.map(transform) } : {}) };
   };
-  let body = renderFreshNoteBody({ ...comment, body: transform(comment.body) }, authorName, marker, integration);
+  let body = renderFreshNoteBody({ ...comment, body: transform(comment.body) }, header, marker, integration);
   for (const [token, image] of replacements) body = body.replace(token, image);
   return body;
 }
 
-/** Freshworks note HTML for a Jira comment; shared by creation and edit propagation. */
-function renderFreshNoteBody(comment: any, authorName: string, marker: string, integration: IntegrationRule): string {
-  return `<strong>[Jira | ${escapeHtml(authorName)}]:</strong><br/>${adfToHtml(comment.body)}${integration.technicalSignaturesEnabled === false ? '' : `<br/><br/>${marker}`}`;
+/** Freshworks note HTML for a Jira comment; shared by creation and edit propagation. The whole header is escaped, so neither template nor values add markup. */
+function renderFreshNoteBody(comment: any, header: string | null, marker: string, integration: IntegrationRule): string {
+  return `${header === null ? '' : `<strong>${escapeHtml(header)}</strong><br/>`}${adfToHtml(comment.body)}${integration.technicalSignaturesEnabled === false ? '' : `<br/><br/>${marker}`}`;
 }
 
 /**
@@ -476,7 +528,7 @@ function renderFreshNoteBody(comment: any, authorName: string, marker: string, i
  */
 async function renderJiraCommentBody(
   db: AppDatabase, inlineImageService: InlineImageService, conv: any, bodyText: string, marker: string,
-  jiraKey: string, syncLinkId: string, jiraClient: JiraClient, freshClient: FreshClient, integration: IntegrationRule
+  jiraKey: string, freshTicketId: number, syncLinkId: string, jiraClient: JiraClient, freshClient: FreshClient, integration: IntegrationRule
 ): Promise<any> {
   const rawBody = conv.body || conv.body_text || '';
   const hasHtml = Boolean(conv.body);
@@ -496,21 +548,27 @@ async function renderJiraCommentBody(
       throw imgErr;
     }
   }
+  const header = renderCommentHeader(integration, 'FRESH_TO_JIRA',
+    { author: await freshNoteAuthor(conv, freshClient), created: conv.created_at, jiraKey, freshId: freshTicketId });
+  const bodyAdf = hasHtml ? embedInlineMedia(htmlToAdf(processedHtml), mediaIds) : textToAdf(plainFallback);
+  return {
+    type: 'doc',
+    version: 1,
+    content: [
+      ...(header === null ? [] : [{ type: 'paragraph', content: [{ type: 'text', text: header, marks: [{ type: 'strong' }] }] }]),
+      ...(bodyAdf.content || []),
+      ...(integration.technicalSignaturesEnabled === false ? [] : [{ type: 'paragraph', content: [{ type: 'text', text: marker }] }])
+    ]
+  };
+}
+
+/** Author shown in the header of a Freshworks note's Jira copy: from_email, else the user's name, else a generic label. */
+async function freshNoteAuthor(conv: any, freshClient: FreshClient): Promise<string> {
   let authorName: string = conv.from_email || '';
   if (!authorName && conv.user_id != null) {
     // Private notes carry no from_email; the name is cosmetic, so a failed lookup must not fail delivery.
     try { authorName = (await freshClient.getUserDisplayName(Number(conv.user_id))) || ''; }
     catch (err: any) { console.warn(`[SyncEngine] Could not resolve Freshworks user ${conv.user_id}:`, err?.message); }
   }
-  authorName ||= 'Freshworks User';
-  const bodyAdf = hasHtml ? embedInlineMedia(htmlToAdf(processedHtml), mediaIds) : textToAdf(plainFallback);
-  return {
-    type: 'doc',
-    version: 1,
-    content: [
-      { type: 'paragraph', content: [{ type: 'text', text: `[Freshworks | ${authorName}]:`, marks: [{ type: 'strong' }] }] },
-      ...(bodyAdf.content || []),
-      ...(integration.technicalSignaturesEnabled === false ? [] : [{ type: 'paragraph', content: [{ type: 'text', text: marker }] }])
-    ]
-  };
+  return authorName || 'Freshworks User';
 }

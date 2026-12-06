@@ -2,6 +2,7 @@
 import { normalizeFreshPayload } from '../freshservice/freshPayload.js';
 import type { FreshResolveField, FreshTicket } from '../../types/index.js';
 import { classifyFreshField } from './fieldMapping.js';
+import { renderTemplate } from './textTemplate.js';
 
 /** The shape `FreshClient.updateTicket` accepts: top-level fields plus `customFields`. */
 type FreshUpdate = { customFields?: Record<string, any>; [key: string]: any };
@@ -31,7 +32,7 @@ export function addFreshResolveFields(
   const added: string[] = [];
   for (const { field, value } of fields || []) {
     const target = classifyFreshField(field);
-    const text = value.replaceAll('{{jiraKey}}', jiraKey);
+    const text = renderTemplate(value, { jiraKey });
     if (target.kind === 'standard') {
       // The handlers set the responder as `responderId`; the client turns it into `responder_id`.
       const key = target.key === 'responder_id' ? 'responderId' : target.key;

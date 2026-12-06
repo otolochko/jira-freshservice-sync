@@ -3,11 +3,13 @@ import type { FreshTicket, IntegrationRule, JiraIssue, RulePreviewResult } from 
 import { adfToHtml, descriptionToAdf, normalizeDescription, stripCreationMarkersHtml } from '../jira/adfHelper.js';
 import { freshDescriptionToWrite, jiraHoldsTransferredImages } from './descriptionImageSync.js';
 import type { IntegrationClients } from './handlerContext.js';
+import { newestCommentHeader } from './commentSync.js';
 import { matchesFreshNewItem } from './freshRouting.js';
 import { classifyFreshField } from './fieldMapping.js';
-import { findPreferredFieldMapping } from './fieldMappers.js';
+import { extractFieldValue, findPreferredFieldMapping } from './fieldMappers.js';
+import { isLabelTagMapping, mergeLabelTags, sameLabelTagSet } from './labelTagMerge.js';
 import { jiraFieldMatches } from './linkSnapshots.js';
-import { buildFreshToJiraCreateInput, buildJiraToFreshCreateInput, preflightFreshCreatePayload, resolveFreshToJiraValues, resolveJiraToFreshValues, shapeFreshToJiraFields } from './ruleMapping.js';
+import { buildFreshToJiraCreateInput, buildJiraToFreshCreateInput, freshToJiraUpdateSummary, jiraToFreshUpdateSubject, preflightFreshCreatePayload, resolveFreshToJiraValues, resolveJiraToFreshValues, shapeFreshToJiraFields } from './ruleMapping.js';
 import type { JiraFieldMetaMap } from './jiraFieldShaping.js';
 import type { JiraClient } from '../jira/jiraClient.js';
 import { describeTriggerFilters, matchesTriggerFilters, resolveActiveTriggerFilters } from './triggerFilters.js';
@@ -18,6 +20,23 @@ const FULL_SYNC_NOTE = 'Shows a full sync. A normal poll writes only the fields 
 
 const same = (a: unknown, b: unknown): boolean => JSON.stringify(a ?? null) === JSON.stringify(b ?? null);
 const messageOf = (error: unknown): string => error instanceof Error ? error.message : String(error);
+
+/**
+ * The header the comment copies would get (JFSHD-110), shown for the record's newest comment the rule would copy; nothing
+ * when the rule syncs no comments or there is no such comment. A failed comment read is reported as an error.
+ */
+async function pushCommentHeaderRow(
+  result: RulePreviewResult, db: AppDatabase, clients: IntegrationClients, integration: IntegrationRule,
+  direction: 'JIRA_TO_FRESH' | 'FRESH_TO_JIRA', ids: { jiraKey?: string; freshTicketId?: number }
+): Promise<void> {
+  if (!integration.syncComments && !integration.syncInternalNotes) return;
+  try {
+    const header = await newestCommentHeader(db, integration, direction, ids, clients.jiraClient, clients.freshClient);
+    if (header !== undefined) result.fields.push({ field: 'comment header', proposed: header ?? '(no header)', changes: true });
+  } catch (error) {
+    result.errors.push(messageOf(error));
+  }
+}
 
 function describeFilters(integration: IntegrationRule, side: 'jiraFilters' | 'freshFilters', linked: boolean): string {
   return describeTriggerFilters(resolveActiveTriggerFilters(integration.triggerFilters?.[side], linked));
@@ -146,6 +165,7 @@ async function previewJiraToFresh(db: AppDatabase, clients: IntegrationClients, 
     for (const [field, value] of proposed) {
       if (value !== undefined) result.fields.push({ field, proposed: value, changes: true });
     }
+    await pushCommentHeaderRow(result, db, clients, integration, 'JIRA_TO_FRESH', { jiraKey: issue.key ?? jiraKey });
     return result;
   }
 
@@ -167,19 +187,32 @@ async function previewJiraToFresh(db: AppDatabase, clients: IntegrationClients, 
   }));
 
   const payload = new Map<string, unknown>();
-  if (syncSummary) payload.set('subject', summaryMapping ? mappedCustomFields.subject : rawSummary);
+  if (syncSummary) payload.set('subject', jiraToFreshUpdateSubject(integration, summaryMapping, mappedCustomFields, rawSummary, link.freshTicketId));
   if (syncDescription) payload.set('description', descriptionMapping ? mappedCustomFields.description : rawDescHtml);
   if (!hasStandardMapping('status')) payload.set('status', mappedStatus);
   if (!hasStandardMapping('priority')) payload.set('priority', mappedPriority);
   if (!hasStandardMapping('responder_id')) payload.set('responder_id', mappedResponderId);
   for (const [key, value] of Object.entries(mappedCustomFields.custom ?? {})) payload.set(`custom_fields.${key}`, value);
   for (const [key, value] of Object.entries(mappedCustomFields.standard ?? {})) payload.set(key, value);
+  // Labels -> tags: the merge the handler writes, so tags that never came from Jira stay (JFSHD-110).
+  const tagsMapping = findPreferredFieldMapping(integration.fieldMappings, 'JIRA_TO_FRESH', false, m => {
+    const classified = classifyFreshField(m.freshField);
+    return classified.kind === 'standard' && classified.key === 'tags';
+  });
+  const mergesTags = payload.get('tags') !== undefined && tagsMapping !== undefined && isLabelTagMapping(tagsMapping);
+  if (mergesTags) {
+    payload.set('tags', mergeLabelTags({ mapping: tagsMapping, direction: 'JIRA_TO_FRESH', filter: integration.labelTagFilter,
+      source: extractFieldValue(fields, tagsMapping.jiraField), base: undefined, target: target.tags }));
+  }
 
   for (const [field, value] of payload) {
     if (value === undefined) continue;
     let current: unknown;
     let changes: boolean;
-    if (field === 'description') {
+    if (field === 'tags' && mergesTags) {
+      current = target.tags;
+      changes = !sameLabelTagSet(current, value);
+    } else if (field === 'description') {
       current = target.description ?? target.description_text ?? '';
       // The same comparison as jiraToFresh.ts (omitted, embedded, transferred images; our own "[Image: ...]" text).
       changes = await freshDescriptionToWrite(db, issue, issue.key ?? jiraKey, link, jiraClient, freshClient, integration, value, target) !== undefined;
@@ -189,6 +222,7 @@ async function previewJiraToFresh(db: AppDatabase, clients: IntegrationClients, 
     }
     result.fields.push({ field, current, proposed: value, changes });
   }
+  await pushCommentHeaderRow(result, db, clients, integration, 'JIRA_TO_FRESH', { jiraKey: issue.key ?? jiraKey, freshTicketId: link.freshTicketId });
   return result;
 }
 
@@ -269,6 +303,7 @@ async function previewFreshToJira(db: AppDatabase, clients: IntegrationClients, 
     for (const [field, value] of proposed) {
       if (value !== undefined) result.fields.push({ field, proposed: value, changes: true });
     }
+    await pushCommentHeaderRow(result, db, clients, integration, 'FRESH_TO_JIRA', { freshTicketId: ticketId });
     return result;
   }
 
@@ -282,7 +317,7 @@ async function previewFreshToJira(db: AppDatabase, clients: IntegrationClients, 
   const tf = target.fields ?? {};
   const summaryMapping = findPreferredFieldMapping(integration.fieldMappings, 'FRESH_TO_JIRA', false, m => ['summary', 'title'].includes(m.jiraField.replace(/^fields\./, '')));
   const descriptionMapping = resolved.systemMapping('description');
-  const summary = summaryMapping ? mappedCustomFields.summary : rawSubject;
+  const summary = freshToJiraUpdateSummary(integration, summaryMapping, mappedCustomFields, rawSubject, link.jiraIssueKey);
   const mappedDescription = descriptionMapping ? mappedCustomFields.description : rawDescription;
   const description = mappedDescription === null ? '' : mappedDescription;
 
@@ -318,6 +353,13 @@ async function previewFreshToJira(db: AppDatabase, clients: IntegrationClients, 
   // The same shaping by the edit screen as freshToJira.ts (JFSHD-106); the id field is shaped with the mapped ones.
   const idField = integration.jiraCustomFieldForTicketId;
   const unshaped: Record<string, any> = { ...mappedCustomFields.custom };
+  // Tags -> labels: the merge the handler writes, so labels that never came from Freshworks stay (JFSHD-110).
+  const labelsMapping = findPreferredFieldMapping(integration.fieldMappings, 'FRESH_TO_JIRA', false, m => m.jiraField.replace(/^fields\./, '') === 'labels');
+  const mergesLabels = unshaped.labels !== undefined && labelsMapping !== undefined && isLabelTagMapping(labelsMapping);
+  if (mergesLabels) {
+    unshaped.labels = mergeLabelTags({ mapping: labelsMapping, direction: 'FRESH_TO_JIRA', filter: integration.labelTagFilter,
+      source: extractFieldValue(ticket, labelsMapping.freshField), base: undefined, target: tf.labels });
+  }
   if (idField && !mappedCustomFields.custom?.[idField] && !tf[idField]) unshaped[idField] = String(ticketId);
   if (Object.keys(unshaped).length > 0) {
     let editMeta: JiraFieldMetaMap | undefined;
@@ -329,9 +371,12 @@ async function previewFreshToJira(db: AppDatabase, clients: IntegrationClients, 
     }
     const shaped = shapeFreshToJiraFields(integration, unshaped, editMeta);
     for (const [key, value] of Object.entries(shaped.fields)) {
-      result.fields.push({ field: key, current: tf[key], proposed: value, changes: key === idField && !Object.hasOwn(mappedCustomFields.custom ?? {}, key) ? true : !jiraFieldMatches(value, tf[key]) });
+      const changes = key === idField && !Object.hasOwn(mappedCustomFields.custom ?? {}, key) ? true
+        : key === 'labels' && mergesLabels ? !sameLabelTagSet(value, tf.labels) : !jiraFieldMatches(value, tf[key]);
+      result.fields.push({ field: key, current: tf[key], proposed: value, changes });
     }
     pushShapingNotes(result, shaped.skipped, editMeta, shaped.fields);
   }
+  await pushCommentHeaderRow(result, db, clients, integration, 'FRESH_TO_JIRA', { jiraKey: link.jiraIssueKey, freshTicketId: ticketId });
   return result;
 }

@@ -1,5 +1,6 @@
 import type { ApiClient } from '../../apiClient.js';
 import type { App } from '../../app.js';
+import type { WizardForm } from './types.js';
 
 /** The wizard stages in order, with the top-level rule keys each one edits; the unsaved-changes question names them. */
 const WIZARD_SECTIONS: Array<[label: string, keys: string[]]> = [
@@ -8,7 +9,7 @@ const WIZARD_SECTIONS: Array<[label: string, keys: string[]]> = [
     'workingOnWeekends', 'workingHoursFrom', 'workingHoursTo']],
   ['Features & subtasks', ['syncComments', 'syncInternalNotes', 'syncAttachments', 'syncInlineImages', 'syncOnlyPublicAttachments',
     'pairingCommentEnabled', 'technicalSignaturesEnabled', 'jiraUnflaggedCommentVisibility', 'jiraCustomFieldForTicketId',
-    'freshCustomFieldForIssueKey', 'issueLinking', 'userSync', 'subtaskSync']],
+    'freshCustomFieldForIssueKey', 'issueLinking', 'userSync', 'subtaskSync', 'titleTemplates', 'commentHeaderTemplates', 'labelTagFilter']],
   ['Trigger filters', ['triggerFilters', 'filterJiraJql']],
   ['Status matrix', ['statusMappings', 'freshResolveFields', 'freshBypassMandatoryOnResolve', 'jiraTransitionFields', 'jiraTransitionPaths',
     'freshClosedStatuses']],
@@ -53,6 +54,44 @@ function comparable(payload: Record<string, unknown>): Record<string, unknown> {
   };
 }
 
+/** Title templates as the save sends them: trimmed, blank ones left out; null (removes them) when none is left. */
+function titleTemplatesPayload(templates: WizardForm['titleTemplates']): WizardForm['titleTemplates'] | null {
+  const freshSubject = String(templates.freshSubject ?? '').trim();
+  const jiraSummary = String(templates.jiraSummary ?? '').trim();
+  if (!freshSubject && !jiraSummary) return null;
+  return { ...(freshSubject ? { freshSubject } : {}), ...(jiraSummary ? { jiraSummary } : {}) };
+}
+
+/**
+ * Comment headers as the save sends them: Default left out, No header false, Custom trimmed (a blank one is sent, so
+ * the server names it); null (the default headers) when both are Default.
+ */
+function commentHeadersPayload(headers: WizardForm['commentHeaderTemplates']): WizardForm['commentHeaderTemplates'] | null {
+  const sent: WizardForm['commentHeaderTemplates'] = {};
+  for (const side of ['freshNote', 'jiraComment'] as const) {
+    const value = headers[side];
+    if (value === false) sent[side] = false;
+    else if (typeof value === 'string') sent[side] = value.trim();
+  }
+  return Object.keys(sent).length ? sent : null;
+}
+
+/**
+ * The labels <-> tags filter as the save sends it: null (removes it) when Off; otherwise the patterns trimmed, blank
+ * ones dropped and duplicates (case-insensitive, as they match) left out. A filter without patterns is sent, so the
+ * server names it.
+ */
+function labelTagFilterPayload(filter: WizardForm['labelTagFilter']): { mode: 'ALLOW' | 'DENY'; patterns: string[] } | null {
+  if (filter.mode !== 'ALLOW' && filter.mode !== 'DENY') return null;
+  const seen = new Set<string>();
+  const patterns = (filter.patterns || []).map(p => String(p ?? '').trim()).filter(p => {
+    if (!p || seen.has(p.toLowerCase())) return false;
+    seen.add(p.toLowerCase());
+    return true;
+  });
+  return { mode: filter.mode, patterns };
+}
+
 /** The error body of a rejected save or draft preview (400 `Invalid request body` carries the details). */
 interface WizardRequestError {
   error?: string;
@@ -66,8 +105,9 @@ export function wizardSavePart(api: ApiClient) {
      * The body of POST /api/integrations for the form: editor-only row fields removed, an empty status or priority
      * direction left out, trigger filters trimmed, unset connections null, empty resolve-field, transition-field and
      * transition-path rows dropped (a partly filled row is sent, so the server names what is missing), blank
-     * intermediate statuses removed, the closed status codes as sorted, distinct numbers, and `userSync` cleaned up by
-     * `userSyncPayload`. The unsaved-changes guard compares the same body.
+     * intermediate statuses removed, the closed status codes as sorted, distinct numbers, `userSync` cleaned up by
+     * `userSyncPayload`, and the title templates, comment headers and labels <-> tags filter normalised (null when unset,
+     * since an absent key keeps the stored value). The unsaved-changes guard compares the same body.
      */
     wizardPayload(): Record<string, unknown> {
       const stripAuto = (rows: Array<Record<string, unknown>> | undefined) => (rows || []).map(({ _auto, reason: _reason, ...row }) => row);
@@ -87,7 +127,10 @@ export function wizardSavePart(api: ApiClient) {
           .filter(row => filled(row.jiraStatus) || (row.via || []).some(filled))
           .map(row => ({ ...row, via: (row.via || []).filter(filled) })),
         freshClosedStatuses: [...new Set((this.wizardForm.freshClosedStatuses || []).map(Number))].sort((a, b) => a - b),
-        ...(this.wizardForm.userSync ? { userSync: this.userSyncPayload() } : {})
+        ...(this.wizardForm.userSync ? { userSync: this.userSyncPayload() } : {}),
+        ...(this.wizardForm.titleTemplates ? { titleTemplates: titleTemplatesPayload(this.wizardForm.titleTemplates) } : {}),
+        ...(this.wizardForm.commentHeaderTemplates ? { commentHeaderTemplates: commentHeadersPayload(this.wizardForm.commentHeaderTemplates) } : {}),
+        ...(this.wizardForm.labelTagFilter ? { labelTagFilter: labelTagFilterPayload(this.wizardForm.labelTagFilter) } : {})
       };
     },
 
@@ -169,7 +212,7 @@ export function wizardSavePart(api: ApiClient) {
       if (/connection|jiraProjectKey|jiraIssueType/i.test(fullMessage)) this.wizardTab = 'general';
       else if (/statusMappings|freshResolveFields|jiraTransitionFields|jiraTransitionPaths|freshClosedStatuses/.test(fullMessage)) this.wizardTab = 'statuses';
       else if (/priorityMappings/.test(fullMessage)) this.wizardTab = 'priorities';
-      else if (/userSync|issueLinking|subtaskSync|jiraCustomFieldForTicketId|freshCustomFieldForIssueKey/.test(fullMessage)) this.wizardTab = 'features';
+      else if (/userSync|issueLinking|subtaskSync|jiraCustomFieldForTicketId|freshCustomFieldForIssueKey|titleTemplates|commentHeaderTemplates|labelTagFilter/.test(fullMessage)) this.wizardTab = 'features';
       return fullMessage;
     },
 

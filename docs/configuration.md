@@ -286,6 +286,9 @@ export interface IntegrationRule {
   jiraTransitionFields?: JiraTransitionField[];
   jiraTransitionPaths?: JiraTransitionPath[];
   freshClosedStatuses?: number[];
+  titleTemplates?: { freshSubject?: string; jiraSummary?: string };
+  commentHeaderTemplates?: { freshNote?: string | false; jiraComment?: string | false };
+  labelTagFilter?: { mode: 'ALLOW' | 'DENY'; patterns: string[] };
   filterJiraJql?: string;
   triggerFilters?: TriggerFiltersConfig;
   workingOnWeekends?: boolean;
@@ -364,6 +367,7 @@ export interface FieldMapping {
   - `emptyFallback` (string): Fallback string used whenever the source field is empty or `null` during any sync event.
 - **Ownership of the default sync**: summary/subject, description, status, priority and assignee/responder sync without a mapping (the status and priority matrices, user mappings). A mapping whose destination is one of them takes that destination over in its direction, also while its `syncOnCreate`/`syncOnUpdate` is off (then nothing is written there). A one-way mapping keeps the other direction from writing only its own pair: Jira → Freshworks `summary` → `subject` stops the Freshworks subject from reaching the Jira summary, while Jira → Freshworks `status` → `custom_fields.cf_jira_status` (a mirror into another field; `status.name`, `priority.name` or `assignee.accountId` count as the status, priority or assignee) leaves the Freshworks status → Jira status sync of the matrix as it is; on a linked pair, after such a status change the next Jira → Freshworks sync that updates fields (not under `FRESH_WINS`) updates the mirror (exceptions: [Project Pitfalls §31](project-pitfalls.md#31-one-way-mappings-claim-only-their-own-field-pair)).
 - **Value Mappings (`valueMapping`)**: Array of `{ from: string, to: string }` pairs for mapping discrete choices (e.g., custom dropdowns). Freshworks → Jira into a Jira select, the mapped value (the row's `from`, or the Freshworks value itself when no row matches) is matched to the field's allowed values by option id, value or name, ignoring case, so `Gold`, `gold` and `Gold (ID: 10257)` select the same option; a value that matches no allowed option leaves the field out of that write.
+- **Jira labels ⟷ Freshworks tags**: a mapping between Jira `labels` (or `fields.labels`) and Freshworks `tags`, in any direction, creates the target with the source's list, and on updates changes only the items added to or removed from the source since the last sync, so labels or tags that exist only on the target are kept. The rule's `labelTagFilter` decides which items such a mapping syncs. See [3.13](#313-title-templates-comment-headers-and-labels--tags).
 - Standard Freshworks fields such as `group_id`, `department_id`, `responder_id`, `requester_id`, `email`, `category`, `sub_category`, `item_category`, `status`, `priority`, and `type` are sent as top-level fields. Other names go under `custom_fields`. Prefix a name with `custom_fields.` to explicitly select a custom field with a standard-looking name (for example, Freshdesk `custom_fields.category`). Configured target values must be valid for the selected provider.
 
 ```json
@@ -570,7 +574,7 @@ Filters support lifecycle scoping for both platforms (or a legacy flat array):
 
 Exception for `all` and `synced`: the run that completes a creation recovered after a lost response ignores the source side's filters (and `filterJiraJql`) once; see [Sync Engine → Trigger Filters](sync-engine.md#8-trigger-filters).
 
-Only the filters of the side a change comes from are evaluated, and the engine does not copy labels or tags to the other side. A condition in `all` or `synced` therefore blocks updates from the other side for records created there; for two-way escalation keep the qualifying condition in `newItems` only. See [Sync Engine → Which side's filters apply](sync-engine.md#which-sides-filters-apply).
+Only the filters of the side a change comes from are evaluated. The engine never adds a label or tag of its own on the other side: labels and tags are copied only by a field mapping between Jira `labels` and Freshworks `tags` ([3.13](#313-title-templates-comment-headers-and-labels--tags)), and only the items the source record holds that the rule's `labelTagFilter` lets through. A condition in `all` or `synced` therefore blocks updates from the other side for records created there, unless such a mapping happens to copy the qualifying label or tag; for two-way escalation keep the qualifying condition in `newItems` only. See [Sync Engine → Which side's filters apply](sync-engine.md#which-sides-filters-apply).
 
 #### Condition Structure
 | Field | Type | Description |
@@ -665,6 +669,62 @@ See [Scheduled Synchronization](polling.md) for automatic discovery, checkpoints
 
 `POST /api/integrations/:id/poll` (the **Poll now** button of a rule row) runs the rule's next discovery cycle now instead of after `pollingIntervalSeconds`. Unlike manual sync it does not bypass the operating window: outside it the request returns 409 with the next window, and so it does for a disabled rule, missing connections or one that cannot be read, a rate-limited site or the maintenance pause. See [Scheduled Synchronization](polling.md#poll-now).
 
+### 3.13 Title Templates, Comment Headers and Labels ⟷ Tags
+
+Three optional settings (JFSHD-110), each stored as JSON in its own column (`title_templates`, `comment_header_templates`, `label_tag_filter`). Absent means the behaviour before they existed, except the labels ⟷ tags merge, which applies to every labels ⟷ tags mapping. In `POST /api/integrations` an omitted setting keeps the stored value and `null` removes it ([API Reference](api-reference.md#post-apiintegrations)). Edited in Stage 2 of the wizard, panel **Formatting** ([§4](#4-setup-wizard-dashboard-ui)). Placeholders are rendered by `renderTemplate` ([`src/services/sync/textTemplate.ts`](../src/services/sync/textTemplate.ts)) in one pass: a value is inserted as plain text and never expanded again, so a title that contains `{{jiraKey}}` stays as it is.
+
+#### Title templates (`titleTemplates`)
+
+```typescript
+titleTemplates?: { freshSubject?: string; jiraSummary?: string };
+```
+
+| Key | Used when | Placeholders | Example |
+|---|---|---|---|
+| `freshSubject` | Jira → Freshworks creates a Freshworks ticket | `{{summary}}` (required, exactly once), `{{jiraKey}}` | `[{{jiraKey}}] {{summary}}` → `[IT-42] Printer offline` |
+| `jiraSummary` | Freshworks → Jira creates a Jira issue | `{{subject}}` (required, exactly once), `{{freshId}}` | `[FS-#{{freshId}}] {{subject}}` → `[FS-#1234] Printer offline` |
+
+- The title placeholder holds the title the create would use without a template: the mapped value when a field mapping owns the subject or summary, otherwise the source title. The rendered title is trimmed. A rendered Jira summary longer than 255 characters is cut by shortening the subject part; the prefix and suffix are kept.
+- **Create only.** Later updates copy the plain title and never add the template again, so the prefix disappears from the created record at the next title change on the source side, or at a forced sync (**Resync**, a push) from it. Only the id of the counterpart is available, because the record being created has no id before the create call.
+- **Removed when copied back.** When the title of a created record is copied to the other side on an update of the pair (Freshworks subject → Jira summary for `freshSubject`, Jira summary → Freshworks subject for `jiraSummary`), the prefix and suffix rendered with **this pair's** id are removed first: an agent's edit of `[IT-42] Printer offline` to `[IT-42] Printer offline in room 4` reaches Jira as `Printer offline in room 4`. Only that exact affix is removed, once, and only when it is at both ends (outer spaces a provider trimmed are tolerated); a title with another record's affix (`[IT-41] …`) is copied unchanged, and so is a title that is only the affix (an empty title is never written).
+- Changing or removing a template renders nothing again: stored titles, snapshots and checksums are never rewritten. The removal on copy-back always uses the rule's **current** template, so after a change or removal the affix of records created earlier is no longer removed, and an edit of such a title reaches the other side with it.
+- Validation: at most 255 characters, a single line, only the placeholders of the key, the title placeholder exactly once, no `[###` (the start of the sync's own markers). A blank template is unset.
+
+#### Comment headers (`commentHeaderTemplates`)
+
+```typescript
+commentHeaderTemplates?: { freshNote?: string | false; jiraComment?: string | false };
+```
+
+| Key | Header of | Absent | `false` |
+|---|---|---|---|
+| `freshNote` | Freshworks notes written from Jira comments | `[Jira \| {{author}}]:` | no header |
+| `jiraComment` | Jira comments written from Freshworks notes | `[Freshworks \| {{author}}]:` | no header paragraph |
+
+- Placeholders: `{{author}}` (Jira: the author's display name, else `Jira User`; Freshworks: `from_email`, else the agent's or requester's name, else `Freshworks User`), `{{timestamp}}` (when the source comment was created, in UTC, `YYYY-MM-DD HH:mm UTC`; empty when unknown), `{{jiraKey}}` and `{{freshId}}` (the pair's records). The defaults write exactly the headers of earlier versions.
+- The header stays bold: in Freshworks `<strong>…</strong><br/>` with the whole rendered text HTML-escaped (neither the template nor a value can add markup), in Jira a paragraph of its own with one bold text. A header that renders empty is left out.
+- A changed template applies to new copies. An existing copy gets the new header only when its source comment is edited, because the header is not part of the comment hash; changing the template never edits copies by itself.
+- Validation: not blank, at most 200 characters, one line, only the four placeholders, no `[###`.
+
+#### Labels ⟷ tags filter (`labelTagFilter`)
+
+```typescript
+labelTagFilter?: { mode: 'ALLOW' | 'DENY'; patterns: string[] };
+```
+
+- `ALLOW` syncs only the items that match a pattern; `DENY` syncs every item except those that match. `patterns`: 1–50, each trimmed, not blank, at most 100 characters. A pattern matches the whole item, ignoring case; `*` matches any run of characters (`sync-*` matches `SYNC-hr`, not `pre-sync-hr`).
+- It applies to the source items of each direction (Jira labels in Jira → Freshworks, Freshworks tags in Freshworks → Jira), before the mapping's `valueMapping`, and only to field mappings between Jira `labels` (or `fields.labels`) and Freshworks `tags`. Without such a mapping it does nothing (the wizard warns).
+- Items the filter keeps out are never copied and never removed on the other side. The Bug escalation template ([4.1](#41-rule-templates)) uses `DENY` for its two routing items, so `jira-escalation` stays in Freshworks and `freshworks-escalation` in Jira.
+- Adding, changing or removing the filter changes the rule's mapping signature (`@labelTagFilter`): each existing pair has its labels or tags written once at its next sync, adding the items the new filter lets through and removing nothing. Rules without a filter are not affected by the upgrade.
+
+#### Labels ⟷ tags merge
+
+Every field mapping between Jira labels and Freshworks tags merges, with or without a filter ([`src/services/sync/labelTagMerge.ts`](../src/services/sync/labelTagMerge.ts)):
+
+- **Create**: the new record gets the source's items after the filter and the value mapping.
+- **Update** (when the field is due: its source changed, a forced sync, or the mapping or filter changed): the target's current list is read before any write, and only the difference since the last sync is applied. Source items added since then (filtered and value-mapped) are appended; items removed from the source since then are removed from the target; every other target item stays, in its order. Without a usable previous source value (no baseline, a forced sync such as **Resync** or a push, a changed mapping or filter) nothing is removed and the target gets the union. The result is written only when it differs from the target as a set (order and repetitions are ignored).
+- Labels or tags that exist only on the target, for example a routing tag added by a Freshworks automation, are therefore never removed by the sync.
+
 ---
 
 ## 4. Setup Wizard (Dashboard UI)
@@ -680,15 +740,16 @@ The web dashboard UI includes an interactive 6-stage setup modal ([`public/index
 ```
 
 1. **Stage 1 — General & Direction**: Choose the **Jira connection** and the **Freshworks connection** (create them first on the **Connections** tab; the project, issue type, status, priority, user and field pickers load their options from the selected connections and reload when the selection changes). Then configure rule name, target Jira Project Key (e.g., `IT`), Jira Issue Type (e.g., `Incident`), sync direction (`BIDIRECTIONAL`, `JIRA_TO_FRESH`, `FRESH_TO_JIRA`), and conflict resolution strategy (`LAST_WINS`, `JIRA_WINS`, `FRESH_WINS`). Wizard labels name the platform of the selected Freshworks connection (Freshservice or Freshdesk). The Freshworks ticket type list comes from that connection's `ticket_type` field; only Freshservice falls back to `Incident` / `Service Request` while metadata is unavailable. A saved type the connection does not offer stays selected but is marked as not available, with a warning. Switching from one Freshworks connection to another clears the ticket type, department and group, because they belong to one instance; assigning a first connection to a rule keeps them.
-2. **Stage 2 — Features, Subtasks & Linking**: Toggle synchronization for public comments, file attachments, Jira clickable remote web links, e-mail matching of assignees, and subtask-to-task mirroring with the Jira subtask type name and the **Subtask direction** (`subtaskSync.direction`). Two collapsed panels hold the rest:
+2. **Stage 2 — Features, Subtasks & Linking**: Toggle synchronization for public comments, file attachments, Jira clickable remote web links, e-mail matching of assignees, and subtask-to-task mirroring with the Jira subtask type name and the **Subtask direction** (`subtaskSync.direction`). Three collapsed panels hold the rest:
    - **User mappings** edits `userSync.userMappings` ([3.7](#37-user--assignee-synchronization-usersync)) and the two fallbacks. The Jira inputs suggest the project's assignable users (`GET /api/jira/project/:key/details`, one page of 100; a note says when the page was full) and the Freshworks inputs the connection's agents (`GET /api/fresh/metadata`); any account or agent id can still be typed. Picking a user or agent stores its name and e-mail with the row (`jiraDisplayName`, `jiraEmail`, `freshName`, `freshEmail`); an id outside the loaded list drops the ones of the previous account, because the e-mails also match users. The save leaves out rows blank on both sides and sends agent ids as numbers; a half-filled row is sent so the server names what is missing.
    - **Advanced** edits `syncInternalNotes`, `syncInlineImages`, `syncOnlyPublicAttachments`, `pairingCommentEnabled` and the cross-reference fields `jiraCustomFieldForTicketId`, `freshCustomFieldForIssueKey` and `issueLinking.freshCustomFieldForJiraLink` ([3.9](#39-subtask-synchronization--remote-issue-linking), [3.10](#310-reciprocal-custom-field-keys)), whose inputs suggest the custom fields of the selected connections. A rule opened without `pairingCommentEnabled`, `syncOnlyPublicAttachments` or `subtaskSync.direction` shows the value the engine reads it as (on, off, both directions); saving it stores that value.
+   - **Formatting** edits the settings of [3.13](#313-title-templates-comment-headers-and-labels--tags): the two create-only title templates (empty means the plain title), the two comment headers (**Default**, **No header** or **Custom**; Custom starts from the default text) and the labels ⟷ tags filter (**Off**, **Only sync matching**, **Exclude matching**, with up to 50 patterns). The save trims the templates and patterns, drops blank patterns and patterns repeated in another case, and sends `null` for a setting that is off or empty, so turning it off in the wizard removes it from the rule; **Off** keeps the typed patterns in the form. A rejected save that names one of these settings opens this stage.
 3. **Stage 3 — Trigger Filters**: Above the filter columns, the optional **Jira JQL filter** (`filterJiraJql`, [3.11](#311-query-filters)) with **Test JQL** ([4.4](#44-draft-preview-jql-test-and-warnings)). It is combined with the Jira trigger filters by AND: Jira checks it, one request per issue, only after the trigger filters match, for new and synced issues of the Jira → Freshworks direction; Freshworks tickets are never checked against it. Then define dual-column qualification criteria for Jira (left) and Freshworks (right) partitioned into `ALL`, `NEW items`, and `SYNCED items` lifecycle scopes, with optional AND/OR groups.
 4. **Stage 4 — Status Mapping Matrix**: Dynamic row builder pairing Jira statuses (dropdown with project statuses) with Freshworks statuses (the connection's statuses, custom ones included, as `N - Name`; the defaults `2 - Open` to `5 - Closed` while they cannot be loaded; **+ Custom** types a code). Each row has three direction buttons (Freshworks → Jira only, both, Jira → Freshworks only; see [3.5](#35-status-mappings-statusmappings)) and a **"Set Default"** toggle to designate the initial creation status, disabled on a Freshworks → Jira only row. Below the matrix: a **"Fields on resolve / close"** block edits `freshResolveFields` and the **"Bypass mandatory fields"** checkbox (see [3.5.1](#351-resolve-and-close-fields-freshresolvefields-freshbypassmandatoryonresolve)); **"Custom statuses counted as closed (linked sweep)"** ticks the connection's custom statuses or adds a code (`freshClosedStatuses`, [3.5.4](#354-custom-closed-statuses-freshclosedstatuses)); **"Jira transition fields"** (Jira status, field ID, value; [3.5.2](#352-jira-transition-fields-jiratransitionfields)) and **"Jira transition paths"** (target status, first through, then through; [3.5.3](#353-multi-step-jira-transitions-jiratransitionpaths)), whose status inputs suggest the project's statuses and accept any name. The add buttons stop at the API limits (20 rows, 50 codes). A save rejected for one of these lists, or for the status mappings, opens this stage (priority mappings open Stage 5).
 5. **Stage 5 — Priority Mapping Matrix**: Define mappings between Jira priority names (dropdown with project priorities) and Freshworks priority numbers (`1: Low`, `2: Medium`, `3: High`, `4: Urgent`), each row with the same three direction buttons as the status rows.
 6. **Stage 6 — Field Mappings**: Map standard and custom fields (e.g., `summary` ⟷ `subject`, `description` ⟷ `description`, `customfield_10010` ⟷ `cf_asset_tag`) along with individual sync direction controls (`↔`, `→`, `←`). In a row's settings (gear), the **Option value mappings** inputs suggest the Jira field's allowed values from the issue type's create screen (`GET /api/jira/createmeta` `options`; fields not on that screen list none) and the Freshworks field's choices (`GET /api/fresh/metadata` `fieldOptions`), and accept any other value. A typed value that is not one of the loaded options gets an amber border. While both sides list options, the options of the side the mapping writes from that no row maps and that have no option of the same name on the other side (case ignored) are listed in amber; selecting one adds a row for it.
 
-Stages 4–6 show the editor's warnings at the top, and the footer has **Preview draft** next to Save; see [4.4](#44-draft-preview-jql-test-and-warnings).
+Stages 2 and 4–6 show the editor's warnings at the top, and the footer has **Preview draft** next to Save; see [4.4](#44-draft-preview-jql-test-and-warnings).
 
 ### 4.1 Rule templates
 
@@ -698,9 +759,9 @@ A new rule (not an edited one or a copy of one) can start from a template in Sta
 |---|---|---|---|---|
 | ITSM incident | `BIDIRECTIONAL` | Incident, `[System] Incident`, Task | Incident | none |
 | Service request | `FRESH_TO_JIRA` | Service Request, `[System] Service request`, Task | Service Request | none |
-| Bug escalation | `BIDIRECTIONAL` | Bug | Incident | new Freshworks tickets tagged `jira-escalation`; new Jira issues labelled `freshworks-escalation` |
+| Bug escalation | `BIDIRECTIONAL` | Bug | Incident | new Freshworks tickets tagged `jira-escalation`; new Jira issues labelled `freshworks-escalation`. Also maps labels ⟷ tags both ways with the filter `DENY` `jira-escalation`, `freshworks-escalation`, so the routing items stay on their own side |
 
-Applying a template overwrites direction, conflict policy, comment/attachment flags, status, priority and field mappings and trigger filters, and sets the template's Jira issue type (the first candidate the project offers) and Freshworks ticket type (after a confirmation if those sections were edited; it names a type it changes); name, connections, project, department, group and schedule are kept. Templates map only To Do / In Progress / Done, because not every Jira workflow has a Closed status; Freshworks `5` falls back to Done. The Service request template is one-way because Freshservice cannot create Service Requests (see `freshTicketType` in [3.3](#33-feature-flags--toggles)). An ITSM incident rule without filters syncs every new record of its type in both directions — add filters before enabling if that is too broad.
+Applying a template overwrites direction, conflict policy, comment/attachment flags, status, priority and field mappings, trigger filters and the labels ⟷ tags filter (turned off when the template has none), and sets the template's Jira issue type (the first candidate the project offers) and Freshworks ticket type (after a confirmation if those sections were edited; it names a type it changes); name, connections, project, department, group and schedule are kept. Templates map only To Do / In Progress / Done, because not every Jira workflow has a Closed status; Freshworks `5` falls back to Done. The Service request template is one-way because Freshservice cannot create Service Requests (see `freshTicketType` in [3.3](#33-feature-flags--toggles)). An ITSM incident rule without filters syncs every new record of its type in both directions — add filters before enabling if that is too broad.
 
 ### 4.2 Auto-map
 
@@ -738,11 +799,12 @@ Three read-only aids in the editor; none of them saves, changes the form or bloc
 
 - **Preview draft** (footer, next to Save) opens the rule preview dialog, titled *Rule preview: unsaved draft*, for the rule as edited, on one Jira key or Freshworks ticket ID: it posts the body Save would send to `POST /api/integrations/preview-draft` ([API Reference](api-reference.md#post-apiintegrationspreview-draft)). It needs the project key, the issue type and both connections; when one is missing it shows an error and opens Stage 1 without sending anything. A rejected draft (`400` with field details) is reported like a rejected save and opens the stage the details name. For an edited rule the preview sees the rule's own links, so a linked record shows UPDATE; a new rule or a copy sees every existing link as another rule's (SKIP). The dialog opens above the editor; Esc or its close button closes only the dialog.
 - **Test JQL** (Stage 3, next to **Jira JQL filter**; disabled without a Jira connection or with an empty filter) sends the filter with the connection, project key and issue type to `POST /api/jira/jql/test` ([API Reference](api-reference.md#post-apijirajqltest)) and shows `N matching issues (approximate)`, up to five sample keys and the JQL sent (`project = "…" AND issuetype = "…" AND (<filter>)`, a trailing `ORDER BY` removed), or the error: Jira's message for invalid JQL, the request's error for anything else (an authentication failure is never shown as invalid JQL). The result is hidden as soon as the filter, the Jira connection, the project or the issue type changes, and when another rule is opened; an older answer arriving after a newer test is dropped.
-- **Warnings** (amber list at the top of Stages 4–6, `N warnings` in the footer) point out what would not work at runtime ([Project Pitfalls §32](project-pitfalls.md#32-rule-editor-warnings-mirror-runtime-rules)):
+- **Warnings** (amber list at the top of Stages 2 and 4–6, `N warnings` in the footer) point out what would not work at runtime ([Project Pitfalls §32](project-pitfalls.md#32-rule-editor-warnings-mirror-runtime-rules)):
   - a field mapping that writes Freshworks → Jira into a Jira cascading select, of which only the parent option is written, or, in a rule without user mappings, into a Jira user picker, which then takes only a value that already is a Jira account id ([Project Pitfalls §9](project-pitfalls.md#9-freshworks--jira-field-values-are-shaped-by-the-jira-field-schema)); fields whose type the editor does not know are not checked;
   - a field the Jira create screen of the issue type requires, without a Jira default, that an issue created from Freshworks would leave empty (map a Freshworks field to it, Freshworks → Jira; its field settings can set a default value on create), including the parent a sub-task issue type requires, which such a create never sends. The create screen is loaded with `GET /api/jira/createmeta` once the Jira connection, project and issue type are known; while it cannot be loaded this check is skipped;
   - a status or priority row that is never used because earlier rows already match it in every direction it syncs (the first matching row wins). Several Jira statuses mapped to one Freshworks status is intended and not reported;
   - for a rule that creates Freshworks tickets and has no field mapping that sets the Freshworks status: no status row marked as the creation default (new tickets then get the status mapped from the issue's Jira status, otherwise one by keyword), or several (only the first is used).
+  - in Stage 2: a labels ⟷ tags filter that is on while the rule has no field mapping between Jira `labels` (or `fields.labels`) and Freshworks `tags` in any direction, so the filter has no effect ([3.13](#313-title-templates-comment-headers-and-labels--tags)).
 
 ---
 

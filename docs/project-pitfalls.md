@@ -64,6 +64,10 @@ current remote state with that baseline via `normalizeDescription` / `fieldsChan
   Freshworks custom-field change detection (`jiraToFresh.ts`) uses it instead of comparing JSON text, so the stored
   snapshots stay as read (raw) and existing links see no change after the upgrade. Check:
   `src/tests/jiraFieldShaping.test.ts`, `src/tests/typedJiraFieldSync.test.ts`.
+- **Text templates and labels ⟷ tags (JFSHD-110, §36):** a created record's snapshot holds its stored, rendered title;
+  a copy back removes only this pair's creation affix and leaves the snapshots raw; a labels ⟷ tags write records the
+  merged list it wrote, and an equal set is not written. Check: the round tests of `src/tests/titleTemplates.test.ts` and
+  `src/tests/labelTagSync.test.ts`.
 
 ## 2. Duplicates: content coming back must be recognised
 
@@ -742,6 +746,9 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
   them with HTTP 400 (checked on a sandbox; it reads both back as `null`). The field types come from
   `FreshClient.getTicketFieldTypes` (the ticket field catalogue, cached 60 seconds) and are read only when a mapped
   value is `null`; when they cannot be read the value stays `null`.
+- **Labels ⟷ tags (JFSHD-110):** a Freshworks tags → Jira labels mapping is filtered by `labelTagFilter` before its
+  value mapping and merged with the issue's current labels before `shapeFreshToJiraFields`, so labels that never came
+  from Freshworks stay (§36).
 - **Proposals and warnings:** helpers that propose mappings (the wizard's auto-map in
   `src/services/setup/autoMapping.ts`, templates, importers) propose only pairs the engine writes in the proposed
   direction. Auto-map proposes text, number, single select, paragraph and date pairs in the rule direction, a Jira multi
@@ -774,7 +781,8 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
 - **Known mirror:** the UPDATE preview's choice of which fields a full sync writes (the no-baseline branch of
   `jiraToFresh.ts` and the field payload of `freshToJira.ts`) is mirrored in `rulePreview.ts`, not shared. When
   either handler's update-field conditions change, update the preview in the same change (e.g. the images-off
-  description skip of `freshToJira.ts`, `jiraHoldsTransferredImages`, JFSHD-105).
+  description skip of `freshToJira.ts`, `jiraHoldsTransferredImages`, JFSHD-105). The labels ⟷ tags row
+  merges without a base, as a forced sync does (§36): it adds the managed items and removes nothing.
   - **Why:** an operator trusts the preview before enabling a rule.
   - **Check:** `src/tests/rulePreview.test.ts` uses throwing write fakes and unchanged row counts, and the handler
     suites still pass; `src/tests/apiRulePreview.test.ts` does the same for both routes (a new draft, an edited saved
@@ -792,6 +800,11 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
   Without one (a new rule or a Duplicate copy) `buildIntegrationRule` gives a random id, so every existing link is
   another rule's (SKIP "linked under another integration") and `integrationId` is null. The dashboard sends exactly
   `wizardPayload()`, the body Save would send, and never changes the form.
+- **Rule (JFSHD-110):** titles, labels ⟷ tags and comment headers in the preview call the sync's own code: the create
+  builders render `titleTemplates`, `jiraToFreshUpdateSubject` / `freshToJiraUpdateSummary` strip this pair's affix,
+  `mergeLabelTags` / `sameLabelTagSet` give the tags or labels row, and `newestCommentHeader` (`commentSync.ts`) picks
+  the comment with `copiesJiraComment` / `copiesFreshConversation`, the predicates of the comment passes, and renders it
+  with `renderCommentHeader` (§36).
 - **Known remainder:** for a Freshworks ticket the preview shows only the target Jira status. It does not show which
   transition would be used, the `jiraTransitionFields` it would send, a `jiraTransitionPaths` walk, or whether the
   workflow can reach the status at all (that needs the issue's transitions, §30).
@@ -2110,8 +2123,8 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
 ## 32. Rule editor warnings mirror runtime rules
 
 - **Rule:** the rule editor's pre-save warnings come from one pure function, `collectWizardWarnings`
-  (`src/web/wizardWarnings.ts`, JFSHD-120), shown at the top of the Statuses, Priorities and Fields stages and counted in
-  the footer. They only inform: Save is never blocked or confirmed. Each check restates a runtime rule, so a change to
+  (`src/web/wizardWarnings.ts`, JFSHD-120), shown at the top of the Features, Statuses, Priorities and Fields stages and
+  counted in the footer. They only inform: Save is never blocked or confirmed. Each check restates a runtime rule, so a change to
   that rule updates the module in the same change:
   - **Field types** (§9, `shapeJiraFieldValue` in `jiraFieldShaping.ts`): a mapping that writes Freshworks → Jira (rule
     and mapping not Jira → Freshworks only, not off on both create and update) into a Jira field the engine writes only in
@@ -2141,6 +2154,10 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
     mapping that owns the Freshworks `status` (`resolveJiraToFreshValues`: one into it that is not Freshworks → Jira, or
     the pair status ⟷ status in any direction) replaces the status rows on create, so then neither this note nor the
     creation-default exemption of the row check applies.
+  - **Labels ⟷ tags filter** (`isLabelTagMapping` in `labelTagMerge.ts`, JFSHD-110, §36): a filter that is on (`ALLOW`
+    or `DENY`) while no field mapping, in any direction, pairs Jira `labels` or `fields.labels` with Freshworks `tags`;
+    the filter then has no effect. The module keeps its own copy of the predicate, so a change to `isLabelTagMapping`
+    updates it in the same change.
 - **Why:** a warning that disagrees with the engine is worse than none. A missing one lets a rule fail every Freshworks
   → Jira create or update with HTTP 400; a wrong one teaches operators to ignore the list or to "fix" a correct
   many-to-one status matrix.
@@ -2309,3 +2326,126 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
   (read guards, the id lock across same-site connections), `src/tests/missingRemoteProbe.test.ts` (saves of copies
   read before the mark or the clear), `src/tests/serverLifecycle.test.ts` (QUEUE_CONCURRENCY wiring, shutdown order),
   `src/tests/queuePriority.test.ts`, `src/tests/lockRelease.test.ts`.
+
+## 36. Text templates and the labels ⟷ tags merge
+
+Rule-defined text (`titleTemplates`, `commentHeaderTemplates`) and the labels ⟷ tags merge (JFSHD-110) write content
+that the opposite poll reads back, so each needs its own echo and loss guard. Configuration: docs/configuration.md §3.13.
+
+- **Rule (one renderer):** every `{{name}}` in rule text goes through `renderTemplate`
+  (`src/services/sync/textTemplate.ts`): one regex pass over `/\{\{(\w+)\}\}/g`, an unknown or valueless placeholder
+  left verbatim, a substituted value never expanded again. `freshResolveFields` (`{{jiraKey}}`) and
+  `jiraTransitionFields` (`{{freshId}}`) use it too. Never add another template engine or substitute in several passes;
+  later template features extend this module.
+  - **Why:** a second pass would expand a placeholder that a title, author name or field value happens to contain
+    (`{{jiraKey}}` typed in a summary), and a value could inject text into another placeholder.
+- **Rule (titles are create-only):** `titleTemplates` is rendered only by the shared create builders
+  (`buildJiraToFreshCreateInput`, `buildFreshToJiraCreateInput` in `ruleMapping.ts`), pure and synchronous, after their
+  "title is required" check. Only the counterpart's id is offered (`{{jiraKey}}` in the Freshworks subject,
+  `{{freshId}}` in the Jira summary): the created record has no id before the create call. Updates copy the plain title,
+  so the prefix disappears from the created record at the next title change on its source side or at a forced sync from
+  it. Title templates have no mapping signature.
+  - **Why:** every `createWithRecovery` attempt and the rule preview must render the same title, and no await may come
+    between `skipSameSiteRecord` and `beginCreationIntent` (§18). Re-rendering on updates would have to tell the
+    template's own output from a user's edit on every pass.
+- **Rule (anchored strip with this pair's own id):** when an update of a linked pair copies the title of the templated
+  side (Freshworks subject → Jira summary for `freshSubject`, Jira summary → Freshworks subject for `jiraSummary`),
+  `stripFreshSubject` / `stripJiraSummary` remove the affix rendered with **this link's** id (`link.jiraIssueKey`,
+  `link.freshTicketId`): only when the value starts with the rendered prefix (after `trimStart()`) and ends with the
+  rendered suffix (after `trimEnd()`), once, the rest trimmed; any other value is copied unchanged. The template must
+  hold the title placeholder exactly once (validated; `stripRenderedTemplate` returns the value unchanged otherwise).
+  Change detection, snapshots and checksums keep the raw stored titles. The handlers and the preview share
+  `jiraToFreshUpdateSubject` / `freshToJiraUpdateSummary`.
+  - **Why:** the creation snapshot holds the stored, rendered title (§1), so the next poll sees no change. But a user's
+    edit of `[P-1] Printer` on the templated side would carry the prefix to the other side, and every later round would
+    add it again. Removing only this record's own affix keeps a title that merely looks like another record's
+    (`[P-2] …`) intact instead of guessing (§3), and removing it once keeps a deliberate `[P-1] [P-1] x` from losing both.
+- **Rule (headers are escaped plain text, outside the image passes and the hashes):** `renderCommentHeader`
+  (`commentSync.ts`) renders the header once per comment. Jira → Freshworks escapes the whole rendered string
+  (`<strong>${escapeHtml(header)}</strong><br/>`); Freshworks → Jira writes one `strong` text node in a paragraph of its
+  own. The header is added outside the `<em>[Image: token]</em>` replacement of `renderFreshNoteBodyWithMedia` and
+  outside `embedInlineMedia`, and it never enters `jiraCommentHash` / `freshNoteHash`. Absent templates render the old
+  headers byte for byte; `false`, or a header that renders empty, writes none.
+  - **Why:** escaping only the values would let template text add markup; a header inside the media pass could be
+    matched by a token replacement; a header in the hash would make a template change look like an edit of every source
+    comment and rewrite every copy. A template change edits no existing copy: a copy gets the current header only when
+    its source is edited.
+- **Rule (no `[###` in rule text):** title and header templates containing `[###` are rejected (`src/routes/api.ts`).
+  - **Why:** `[###jira-sync-hub:…]` starts the pairing, creation and comment markers that pairing detection, marker
+    stripping and creation recovery look for (§2, §5); rule text must never imitate one.
+- **Rule (merge, not overwrite):** every labels ⟷ tags mapping (`isLabelTagMapping` in `labelTagMerge.ts`: Jira
+  `labels` or `fields.labels` with Freshworks `tags`, any direction) merges on updates, with or without a filter
+  (`mergeLabelTags`). Managed items are `applyValueMapping(filterLabelTags(source))`, the same functions for the source
+  and the base. With a base (the source side's previous snapshot value of the mapping's source field) the target keeps
+  its items and order, drops the managed items removed since the base and appends those added. Without one (no previous
+  snapshot, `forceFieldSync`, a changed signature of the mapping or of `@labelTagFilter`, and Freshworks → Jira while
+  `labels` is pending) the result is the union and nothing is removed. The field is written only when the result
+  differs from the target as a set (`sameLabelTagSet`). A create writes the mapped list.
+  - **Why:** a plain copy removed every label or tag that existed only on the target (routing tags of a Freshworks
+    automation, labels of another Jira team). Without a trustworthy base the hub cannot tell a removal on the source
+    from an item that was never synced, so it only adds; that is why a forced sync never removes.
+- **Rule (filter the source items, before the value mapping):** `labelTagFilter` filters the source list of each
+  direction (Jira labels in Jira → Freshworks, Freshworks tags in Freshworks → Jira) in `mapCustomFieldsJiraToFresh` /
+  `mapCustomFieldsFreshToJira`, before `valueMapping`; the merge applies the same filter to source and base. An item the
+  filter excludes is never added to the target and never removed from it.
+  - **Why:** patterns are written in the source's vocabulary, and excluded routing items on the target (the Bug
+    escalation template's `jira-escalation` tag) must survive.
+- **Rule (read the target before the write):** the merge's target is the target record as read in this run, under its
+  locks, before the labels or tags are written (`targetFreshTicket ??= getTicket`, `targetJiraIssue ??= getIssue`),
+  never a snapshot. No `RecordBusyError` can follow, since nothing was written yet (§35).
+  - **Why:** a snapshot would drop target-only items added since the last sync.
+- **Rule (the target baseline moves by this run's difference, not by the written list):** when the opposite direction
+  also syncs labels ⟷ tags (`labelTagsSyncedBack` in `labelTagMerge.ts`: the rule runs it and a labels ⟷ tags mapping
+  serves it on update), the target-side baseline becomes `mergeLabelTags` of this run's inputs applied to the
+  **previous** target baseline, also when nothing was written because the target already held the result (not when
+  the conflict policy skipped the field or Jira's edit screen dropped `labels`). A one-way rule or mapping records
+  what was written, as before.
+  - **Why:** the read target can hold the target side's own unsynced edits (an agent added or removed a tag since the
+    last opposite poll). Recording the written list would take them into the baseline, so the opposite poll would
+    never see them and the pair would stay diverged; recording nothing on a no-op merge loses the next edit there the
+    same way. With the previous baseline moved by the delta, the opposite poll sees exactly the target's own edits,
+    and our items, already on the other side, are not copied back (§1).
+  - **Check:** `src/tests/labelTagSync.test.ts` ("edits on both sides between polls …": 192 cases of edits on both sides,
+    every policy and poll order, then quiet rounds; "a difference the target already holds still moves its baseline").
+- **Rule (a signature that does not rewrite on upgrade):** `mappingSignatures` adds `@labelTagFilter` only for a rule
+  with a filter; `jiraConfigChanged` / `freshConfigChanged` also check that key by name, so removing a filter counts as a
+  change.
+  - **Why:** a key on every rule (the checksum of an empty filter) would make every existing pair look changed after the
+    upgrade; without the name check, an unchanged pair would never notice a removed filter.
+- **Known remainders:**
+  - The delta baseline assumes the provider stores labels and tags as written. A provider that rewrites an item (for
+    example its case) makes the next opposite poll see it as one item removed and one added. A value mapping that maps
+    two source items to one target item (or the reverse) loses information by itself and can keep a pair diverged.
+  - The strip uses the rule's current template, not the one a pair was created with: after a template is changed or
+    removed, the old affix of earlier records is no longer removed, and an edit of such a title carries it to the other
+    side (the link stores no creation-time template, by design: create-only, nothing re-rendered).
+  - A Jira summary cut to 255 characters at creation is a shortened copy, and nothing records that. A Jira → Freshworks
+    write of the summary without a source change (a forced sync, no Jira snapshot, a changed summary mapping) strips the
+    affix and writes the shortened text over the full Freshworks subject.
+  - A Jira issue moved to another key after a templated create keeps `[OLD-1]` in the Freshworks subject. It no longer
+    matches `link.jiraIssueKey`, so the next subject copy carries it into the Jira summary.
+  - With a `valueMapping` on the summary or subject mapping, the strip runs after the value mapping; it matters only if
+    the value mapping changes the prefixed title.
+  - A Jira → Freshworks comment whose inline media is not finished (`inline_media_complete` 0) and whose expected note
+    body changed because its header changed (a template change, a `{{jiraKey}}` after a move, or, as before, an author's
+    new display name) fails the recovery guard (`equivalentFreshNoteBodies`), which takes the difference for a target
+    edit: the comment is skipped on every pass of the link (the reads repeat, nothing is written) and its `[Image: …]`
+    placeholder stays. Ignoring the header in that comparison would weaken the guard and rewrite the old copy with the
+    new header.
+  - The merge and the set comparison are case-sensitive; only filter matching ignores case. A provider that changed an
+    item's case would make the other side see a change.
+  - Removing a filter sends every pair of the rule through the full comparison once; a rule without a labels ⟷ tags
+    mapping only logs a `SKIPPED` "no field changes" entry.
+  - Freshworks → Jira reuses `targetJiraIssue` when it was read before a status transition of the same run; it is stale
+    only if the rule's transition fields set labels (§30).
+  - The preview's `tags` / `labels` row shows a forced sync like the rest of an UPDATE preview (§10): it merges
+    without a base and only adds, while a poll that writes the field also removes what the source removed.
+  - The preview's `comment header` row uses the last item of the provider's comment list (oldest first), not a sort on
+    `created`; on `CREATE` the new record's id stays a literal placeholder.
+- **Check:** `src/tests/textTemplate.test.ts` (single pass, anchored strip, the 255-character cap),
+  `src/tests/titleTemplates.test.ts` (creates in both directions; A→B, B→A, A→B rounds under every conflict policy; a
+  prefixed edit converging; create-only; another record's prefix; the cap), `src/tests/labelTagMerge.test.ts` (filter,
+  union, difference, value mapping, signatures), `src/tests/labelTagSync.test.ts` (target-only items kept both ways,
+  DENY and ALLOW, order, no echo under every conflict policy, filter edits writing once), `src/tests/commentFormatting.test.ts`
+  (custom headers, `false`, escaping, no rewrite after a template change), `src/tests/rulePreview.test.ts` (rendered and
+  stripped titles, merged tags, the header row), `src/tests/api.test.ts` (validation, `null` removal).

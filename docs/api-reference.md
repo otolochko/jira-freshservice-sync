@@ -1746,6 +1746,9 @@ Creates a new integration rule or updates an existing rule (upsert). This is not
 | `jiraTransitionFields` | `{ jiraStatus, field, value }[]` | No | `[]` | At most 20 Jira fields sent with the transition into `jiraStatus` (Freshworks → Jira updates and creations, also as an intermediate status of a path; not sub-tasks). Only fields on the transition screen are sent, never over a value the issue already has; `value` is shaped by the screen schema, a JSON object or array is sent as is, `{{freshId}}` is replaced with the ticket ID. `jiraStatus` and `field` not blank, at most 255 characters, `field` matching `^[A-Za-z0-9_.-]+$`; `value` not blank, at most 2000 characters; each field once per status (case-insensitive). `status`, `summary`, `description`, `issuetype`, `project` and `comment` are rejected. Omitted edits preserve the existing value. See [Configuration §3.5.2](configuration.md#352-jira-transition-fields-jiratransitionfields) |
 | `jiraTransitionPaths` | `{ jiraStatus, via }[]` | No | `[]` | At most 20 paths, one per target status (case-insensitive): `via` holds one or two intermediate status names, distinct and different from the target (each at most 255 characters), walked in order when the workflow has no direct transition into `jiraStatus` (at most three transitions). Omitted edits preserve the existing value. See [Configuration §3.5.3](configuration.md#353-multi-step-jira-transitions-jiratransitionpaths) |
 | `freshClosedStatuses` | integer[] | No | `[]` | Custom Freshworks status codes (6 or more; digit strings accepted) that the linked-record sweep counts as closed besides 4 and 5; at most 50, stored deduplicated and sorted. Resolve fields still apply only to 4 and 5. Omitted edits preserve the existing value. See [Configuration §3.5.4](configuration.md#354-custom-closed-statuses-freshclosedstatuses) |
+| `titleTemplates` | object \| null | No | Unset | `{ freshSubject?, jiraSummary? }`, titles of records the rule **creates** (later updates copy the plain title). `freshSubject` (Jira → Freshworks creation): `{{summary}}` exactly once, optional `{{jiraKey}}`; `jiraSummary` (Freshworks → Jira creation): `{{subject}}` exactly once, optional `{{freshId}}`, the result cut to 255 characters by shortening the subject. Each at most 255 characters on a single line, only those placeholders, no `[###`; a blank one is unset. Unknown keys are rejected. Omitted edits preserve the stored value; `null` removes it. See [Configuration §3.13](configuration.md#313-title-templates-comment-headers-and-labels--tags) |
+| `commentHeaderTemplates` | object \| null | No | Unset (default headers) | `{ freshNote?, jiraComment? }`, the bold header of Freshworks notes copied from Jira comments (default `[Jira \| {{author}}]:`) and of Jira comments copied from Freshworks notes (default `[Freshworks \| {{author}}]:`); `false` writes no header. Placeholders `{{author}}`, `{{timestamp}}` (`YYYY-MM-DD HH:mm UTC`), `{{jiraKey}}`, `{{freshId}}`; not blank, at most 200 characters, one line, no `[###`. Unknown keys are rejected. Applies to new copies and to a copy whose source is edited. Omitted edits preserve the stored value; `null` removes it |
+| `labelTagFilter` | object \| null | No | Unset | `{ mode: "ALLOW" \| "DENY", patterns }`: which Jira labels (Jira → Freshworks) and Freshworks tags (Freshworks → Jira) a field mapping between `labels` (or `fields.labels`) and `tags` syncs, applied before its value mapping. `patterns`: 1–50 strings, trimmed, not blank, at most 100 characters; a pattern matches a whole item ignoring case, `*` matching any characters. Unknown keys are rejected. A change rewrites the labels or tags of each existing pair once at its next sync (adding only). Omitted edits preserve the stored value; `null` removes it |
 | `workingOnWeekends` | boolean | No | `true` | Permit automatic processing on weekends (UTC) |
 | `workingHoursFrom`, `workingHoursTo` | string | No | Unset | UTC `HH:mm` operating window; both values are needed |
 | `resyncChecks` | boolean | No | `false` | Sweep active linked pairs every polling cycle, whatever `linkedSweep.activeIntervalMinutes` says |
@@ -1753,6 +1756,10 @@ Creates a new integration rule or updates an existing rule (upsert). This is not
 | `pollingIntervalSeconds` | integer | No | `120` | Discovery interval, 30–86400 seconds; omitted edits preserve the existing value |
 
 Technical signatures apply only to future messages. Disabling them requires correctly configured bot accounts on relevant target systems. Uncertain writes are not automatically republished and may require manual review. Pairing comments, creation and task markers, and recovery filenames are unaffected.
+
+A field mapping between Jira labels and Freshworks tags always merges on updates, with or without `labelTagFilter`: only the items added to or removed from the source since the last sync change the target, so labels or tags that exist only on the target are kept ([Configuration §3.13](configuration.md#313-title-templates-comment-headers-and-labels--tags)).
+
+Invalid templates and filters return `400 Invalid request body`; the `details` carry a message that names the setting, for example `titleTemplates.freshSubject must contain {{summary}} exactly once`, `titleTemplates.jiraSummary may only use {{subject}}, {{freshId}}; unknown {{jiraKey}}`, `commentHeaderTemplates.freshNote must be a single line`, `commentHeaderTemplates.jiraComment must not contain "[###"` or `labelTagFilter needs at least one pattern`.
 
 #### Request Example
 
@@ -1782,6 +1789,9 @@ Technical signatures apply only to future messages. Disabling them requires corr
     { "jiraStatus": "Done", "via": ["In Progress"] }
   ],
   "freshClosedStatuses": [6],
+  "titleTemplates": { "freshSubject": "[{{jiraKey}}] {{summary}}" },
+  "commentHeaderTemplates": { "freshNote": "[Jira {{jiraKey}} | {{author}}, {{timestamp}}]:", "jiraComment": false },
+  "labelTagFilter": { "mode": "DENY", "patterns": ["jira-escalation", "freshworks-*"] },
   "statusMappings": [
     { "jiraStatus": "To Do", "freshStatus": 2, "isCreationDefault": true },
     { "jiraStatus": "In Progress", "freshStatus": 3 },
@@ -1948,7 +1958,7 @@ Rule dry-run: computes what the rule would do to one Jira issue or Freshworks ti
 | `action` | `CREATE` (no link yet), `UPDATE` (linked) or `SKIP` (see `reasons`: trigger filter or JQL not matched, out of rule scope, linked under another rule, unlinked with re-creation suppressed ([ignored records](#get-apiintegrationsidignored-records)), conflict policy blocks the write). |
 | `reasons` | Why the action was chosen, plus notes such as a disabled rule. |
 | `target` | The linked record, when one exists. |
-| `fields` | Proposed value per field. `current` is omitted for `CREATE`; `changes` marks fields that differ from the target. |
+| `fields` | Proposed value per field. `current` is omitted for `CREATE`; `changes` marks fields that differ from the target. The subject or summary is rendered with the rule's `titleTemplates` on `CREATE` and shown without this pair's creation affix on `UPDATE`. The `tags` / `labels` row of a labels ⟷ tags mapping shows the merged list of a full sync: the target plus the managed source items, nothing removed (`changes: false` when it holds the same items as the target, in any order). When the rule syncs comments in the record's direction, a `comment header` row (`{ "field": "comment header", "proposed": "[Jira | Ada Lovelace]:", "changes": true }`, no `current`) shows the header the copy of the record's newest copyable comment would get, `(no header)` when the rule writes none; it is absent when no comment would be copied. |
 | `errors` | Validation failures the real create or update would hit (for example an empty subject). |
 | `notPreviewed` | Parts of the sync that are not simulated. |
 
@@ -2028,7 +2038,7 @@ curl -H "Authorization: Bearer $MANAGEMENT_API_TOKEN" -X DELETE http://localhost
 
 ### GET /api/integrations/templates
 
-Starter rule templates for the setup wizard: `itsm-incident`, `service-request` (one-way `FRESH_TO_JIRA`, because Freshservice cannot create Service Requests) and `bug-escalation` (tag/label trigger filters on new items). A template carries no connections, project key or name.
+Starter rule templates for the setup wizard: `itsm-incident`, `service-request` (one-way `FRESH_TO_JIRA`, because Freshservice cannot create Service Requests) and `bug-escalation` (tag/label trigger filters on new items, and a two-way labels ⟷ tags mapping whose `DENY` `labelTagFilter` keeps those two routing items on their own side). A template carries no connections, project key or name.
 
 - **Response `(200 OK)`**:
   ```json

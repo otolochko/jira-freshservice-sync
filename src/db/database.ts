@@ -527,6 +527,9 @@ export class AppDatabase {
         jira_transition_fields TEXT DEFAULT '[]',
         jira_transition_paths TEXT DEFAULT '[]',
         fresh_closed_statuses TEXT DEFAULT '[]',
+        title_templates TEXT,
+        comment_header_templates TEXT,
+        label_tag_filter TEXT,
         trigger_filters TEXT DEFAULT '{"jiraFilters":[],"freshFilters":[]}',
         jira_custom_field_for_ticket_id TEXT,
         fresh_custom_field_for_issue_key TEXT,
@@ -690,6 +693,9 @@ export class AppDatabase {
     ensureColumn('integrations', 'jira_transition_fields', "TEXT DEFAULT '[]'");
     ensureColumn('integrations', 'jira_transition_paths', "TEXT DEFAULT '[]'");
     ensureColumn('integrations', 'fresh_closed_statuses', "TEXT DEFAULT '[]'");
+    ensureColumn('integrations', 'title_templates', 'TEXT');
+    ensureColumn('integrations', 'comment_header_templates', 'TEXT');
+    ensureColumn('integrations', 'label_tag_filter', 'TEXT');
     ensureColumn('integrations', 'trigger_filters', "TEXT DEFAULT '{\"jiraFilters\":[],\"freshFilters\":[]}'");
     ensureColumn('integrations', 'jira_custom_field_for_ticket_id', 'TEXT');
     ensureColumn('integrations', 'fresh_custom_field_for_issue_key', 'TEXT');
@@ -1199,6 +1205,9 @@ export class AppDatabase {
       jiraTransitionFields: r.jira_transition_fields ? JSON.parse(r.jira_transition_fields) : [],
       jiraTransitionPaths: r.jira_transition_paths ? JSON.parse(r.jira_transition_paths) : [],
       freshClosedStatuses: r.fresh_closed_statuses ? JSON.parse(r.fresh_closed_statuses) : [],
+      titleTemplates: r.title_templates ? JSON.parse(r.title_templates) : undefined,
+      commentHeaderTemplates: r.comment_header_templates ? JSON.parse(r.comment_header_templates) : undefined,
+      labelTagFilter: r.label_tag_filter ? JSON.parse(r.label_tag_filter) : undefined,
       jiraCustomFieldForTicketId: r.jira_custom_field_for_ticket_id || undefined,
       freshCustomFieldForIssueKey: r.fresh_custom_field_for_issue_key || undefined,
       statusMappings: r.status_mappings ? JSON.parse(r.status_mappings) : [],
@@ -1297,8 +1306,9 @@ export class AppDatabase {
         field_mappings, filter_jira_jql,
         working_on_weekends, working_hours_from, working_hours_to, resync_checks, polling_interval_seconds, linked_sweep,
         fresh_resolve_fields, fresh_bypass_mandatory_on_resolve, jira_transition_fields, jira_transition_paths, fresh_closed_statuses,
+        title_templates, comment_header_templates, label_tag_filter,
         jira_connection_id, fresh_connection_id, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
       ON CONFLICT(id) DO UPDATE SET
         name = excluded.name,
         enabled = excluded.enabled,
@@ -1338,6 +1348,9 @@ export class AppDatabase {
         jira_transition_fields = excluded.jira_transition_fields,
         jira_transition_paths = excluded.jira_transition_paths,
         fresh_closed_statuses = excluded.fresh_closed_statuses,
+        title_templates = excluded.title_templates,
+        comment_header_templates = excluded.comment_header_templates,
+        label_tag_filter = excluded.label_tag_filter,
         jira_connection_id = excluded.jira_connection_id,
         fresh_connection_id = excluded.fresh_connection_id,
         updated_at = CURRENT_TIMESTAMP
@@ -1381,6 +1394,9 @@ export class AppDatabase {
       JSON.stringify(rule.jiraTransitionFields || []),
       JSON.stringify(rule.jiraTransitionPaths || []),
       JSON.stringify(rule.freshClosedStatuses || []),
+      rule.titleTemplates ? JSON.stringify(rule.titleTemplates) : null,
+      rule.commentHeaderTemplates ? JSON.stringify(rule.commentHeaderTemplates) : null,
+      rule.labelTagFilter ? JSON.stringify(rule.labelTagFilter) : null,
       rule.jiraConnectionId || null,
       rule.freshConnectionId || null
     );

@@ -45,12 +45,14 @@ Self-hosted, enterprise-grade bidirectional synchronization engine between **Atl
 │       │   ├── sideEffectRecovery.ts      # Durable reservations for comment/attachment/task writes
 │       │   ├── fieldMapping.ts            # Standard vs custom Freshworks field classification
 │       │   ├── fieldMappers.ts            # Field value extraction, value mappings, custom-field mappers
+│       │   ├── textTemplate.ts            # {{placeholder}} rendering (one pass), create-only title templates and their anchored strip
+│       │   ├── labelTagMerge.ts           # Jira labels ⟷ Freshworks tags: filter, merge that keeps target-only items, set comparison
 │       │   ├── triggerFilters.ts          # Trigger filter resolution and evaluation
 │       │   ├── statusPriorityMapping.ts   # Status and priority resolution in both directions
 │       │   ├── userMapping.ts             # Jira user ⟷ Freshworks agent resolution
 │       │   ├── linkSnapshots.ts           # Checksums, mapping signatures, field snapshots, pending work and state of links
 │       │   ├── linkRow.ts                 # Whitelisted link row of GET /api/links and the Inbox, side states of GET /api/links/:id/details; record URLs from readable connections
-│       │   ├── commentSync.ts             # Comment and note delivery in both directions
+│       │   ├── commentSync.ts             # Comment and note delivery in both directions, comment header templates
 │       │   ├── attachmentSync.ts          # Attachment transfer and the inline-image registry
 │       │   ├── subtaskSync.ts             # Jira sub-task ⟷ Freshworks child-task mirroring
 │       │   ├── sideEffectHelpers.ts       # Shared helpers for comment/attachment/subtask delivery

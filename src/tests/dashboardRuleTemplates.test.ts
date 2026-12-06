@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import vm from 'node:vm';
 import { dashboardHtml as html, loadSyncApp } from './helpers/dashboardHarness.js';
+import { RULE_TEMPLATES } from '../services/setup/ruleTemplates.js';
 
 function dashboard() {
   const context = vm.createContext({
@@ -105,7 +106,7 @@ test('applyRuleTemplate counts what a confirmed template overwrites, then applie
   assert.deepEqual(plain(asked[0].details), [
     'Template: IT service desk',
     'Replaced: 1 status mapping, 0 priority mappings, 2 field mappings and 2 trigger filter conditions',
-    'Replaced: the direction, the conflict policy and the comment, attachment and image sync settings',
+    'Replaced: the direction, the conflict policy, the comment, attachment and image sync settings and the labels ⟷ tags filter',
     'Kept: the rule name, the Jira project, the Jira issue type, the Freshworks ticket type and the connections; nothing is saved until you save the rule',
   ]);
   assert.equal(app.wizardForm.direction, 'JIRA_TO_FRESH');
@@ -124,7 +125,7 @@ test('the template question names the issue and ticket types it replaces and lis
   app.jiraIssueTypes = [{ id: '1', name: 'Story' }, { id: '2', name: 'bug' }];
   await app.applyRuleTemplate(template);
   assert.deepEqual(plain(asked[0].details.slice(2)), [
-    'Replaced: the direction, the conflict policy and the comment, attachment and image sync settings',
+    'Replaced: the direction, the conflict policy, the comment, attachment and image sync settings and the labels ⟷ tags filter',
     'Replaced: the Jira issue type (Story → bug) and the Freshworks ticket type (Problem → Incident)',
     'Kept: the rule name, the Jira project and the connections; nothing is saved until you save the rule',
   ]);
@@ -136,10 +137,31 @@ test('the template question names the issue and ticket types it replaces and lis
   app.jiraIssueTypes = [{ id: '1', name: 'Story' }];
   await app.applyRuleTemplate(template);
   assert.deepEqual(plain(asked[1].details.slice(2)), [
-    'Replaced: the direction, the conflict policy and the comment, attachment and image sync settings',
+    'Replaced: the direction, the conflict policy, the comment, attachment and image sync settings and the labels ⟷ tags filter',
     'Kept: the rule name, the Jira project, the Jira issue type, the Freshworks ticket type and the connections; nothing is saved until you save the rule',
   ]);
   assert.deepEqual([app.wizardForm.jiraIssueType, app.wizardForm.freshTicketType], ['Story', 'Incident']);
+});
+
+test('the bug escalation template maps labels <-> tags and keeps its routing tag and label on their own side; a template without a filter turns it off', async () => {
+  const bug = RULE_TEMPLATES.find(t => t.id === 'bug-escalation')!;
+  assert.deepEqual(bug.rule.labelTagFilter, { mode: 'DENY', patterns: ['jira-escalation', 'freshworks-escalation'] });
+  // It also maps labels <-> tags, so the filter has an effect and the editor shows no warning for it.
+  assert.ok(bug.rule.fieldMappings?.some(m => m.jiraField === 'labels' && m.freshField === 'tags' && m.direction === 'BIDIRECTIONAL'));
+  assert.ok(RULE_TEMPLATES.filter(t => t.id !== 'bug-escalation').every(t => t.rule.labelTagFilter === undefined));
+
+  const { app } = dashboard();
+  app.openWizardNew();
+  void app.applyRuleTemplate(plain(bug));
+  assert.deepEqual(plain(app.wizardForm.labelTagFilter), { mode: 'DENY', patterns: ['jira-escalation', 'freshworks-escalation'] });
+  assert.deepEqual(plain(app.wizardPayload().labelTagFilter), { mode: 'DENY', patterns: ['jira-escalation', 'freshworks-escalation'] });
+  // The filter is part of what a template overwrites, so editing it makes the next template ask first.
+  app.wizardForm.labelTagFilter.patterns.push('vip');
+  let asked = 0;
+  app.askConfirm = async () => { asked++; return true; };
+  await app.applyRuleTemplate(plain(RULE_TEMPLATES[0]));
+  assert.equal(asked, 1);
+  assert.deepEqual(plain(app.wizardForm.labelTagFilter), { mode: '', patterns: [] });
 });
 
 test('mergeAutoMap skips rows that are already mapped and keeps a single default', () => {

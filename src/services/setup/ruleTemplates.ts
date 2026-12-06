@@ -76,7 +76,10 @@ export const RULE_TEMPLATES: RuleTemplate[] = [
       triggerFilters: {
         jiraFilters: { all: [], newItems: [{ field: 'labels', operator: 'CONTAINS', value: 'freshworks-escalation' }], synced: [] },
         freshFilters: { all: [], newItems: [{ field: 'tags', operator: 'CONTAINS', value: 'jira-escalation' }], synced: [] }
-      }
+      },
+      // Labels and tags sync both ways; the routing tag and label stay on their own side.
+      fieldMappings: [...fieldMappings(), { jiraField: 'labels', freshField: 'tags', direction: 'BIDIRECTIONAL' as const }],
+      labelTagFilter: { mode: 'DENY', patterns: ['jira-escalation', 'freshworks-escalation'] }
     }
   }
 ];

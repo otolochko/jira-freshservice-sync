@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import type { AppDatabase } from '../../db/database.js';
 import type { JiraClient } from '../jira/jiraClient.js';
 import { textToAdf } from '../jira/adfHelper.js';
+import { renderTemplate } from './textTemplate.js';
 import type { FreshSyncEvent, IntegrationRule, JiraTransitionField, JiraTransitionPath } from '../../types/index.js';
 
 /** Jira workflow transitions with a deterministic "no such transition" failure. */
@@ -102,7 +103,7 @@ export function shapeTransitionFields(transition: any, rows: JiraTransitionField
     const screen = transition?.fields?.[row.field];
     if (!screen) { skippedFields.push(row.field); continue; }
     if (!isEmptyValue(issueFields?.[row.field])) continue;
-    const text = freshId === undefined ? row.value : row.value.replaceAll('{{freshId}}', String(freshId));
+    const text = renderTemplate(row.value, { freshId });
     const value = shapeTransitionValue(screen, text);
     if (value === undefined) unmatchedFields.push(row.field);
     else fields[row.field] = value;
