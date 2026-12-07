@@ -333,7 +333,8 @@ const bodySchemas: Record<string, z.ZodTypeAny> = {
     pairingArtifacts: z.boolean().default(true),
     allowSubtaskMirroring: z.boolean().default(false)
   }).strict(),
-  '/integrations/:id/links/:linkId/unlink': z.object({ jiraKey: text, freshTicketId: positiveId, suppressRediscovery: z.boolean() }).strict()
+  '/integrations/:id/links/:linkId/unlink': z.object({ jiraKey: text, freshTicketId: positiveId, suppressRediscovery: z.boolean() }).strict(),
+  '/integrations/:id/links/:linkId/resync': z.object({ direction: z.enum(['JIRA_TO_FRESH', 'FRESH_TO_JIRA']).optional() }).strict().optional()
 };
 
 /** Title templates without blank entries; undefined (unset) when none is left. */
@@ -1962,6 +1963,53 @@ export async function apiRoutes(
     } catch (error) {
       return sendManualLinkError(reply, error);
     }
+  });
+
+  /**
+   * Forced resync of one pair (JFSHD-104): a MANUAL-tier RESYNC_LINK job that `SyncEngine.resyncLink` runs with
+   * `forceFieldSync`, in the given direction or, without one, as the rule's resync chooses. A waiting resync job of the
+   * pair is returned instead. The link state gates of the push buttons apply (Project Pitfalls §13): a pair in review,
+   * with a creation still being recovered or with a record reported missing is refused, and so is a direction whose
+   * handler would throw on the pair's pending Jira work or copy its unfinished Jira status. Accepted while paused for maintenance; the job waits (§23).
+   */
+  fastify.post('/integrations/:id/links/:linkId/resync', async (req: FastifyRequest<{ Params: { id: string; linkId: string } }>, reply: FastifyReply) => {
+    const direction = (req.body as { direction?: 'JIRA_TO_FRESH' | 'FRESH_TO_JIRA' } | undefined)?.direction;
+    const rule = db.getIntegration(req.params.id);
+    if (!rule) return reply.code(404).send({ error: 'Integration not found' });
+    const link = db.getSyncLinkById(rule.id, req.params.linkId);
+    if (!link || link.integrationId !== rule.id) return reply.code(404).send({ error: 'Sync link not found' });
+    if (!rule.enabled) return reply.code(400).send({ error: 'Integration is disabled' });
+    if (!rule.jiraConnectionId || !rule.freshConnectionId) return reply.code(400).send({ error: 'Integration has no Jira and Freshworks connections assigned' });
+    if (direction && rule.direction !== 'BIDIRECTIONAL' && rule.direction !== direction) {
+      return reply.code(400).send({ error: 'Integration does not permit the requested sync direction' });
+    }
+    try {
+      if (!syncEngine.getClients(rule.id)) return reply.code(400).send({ error: 'Jira and Freshworks connections are required for resync' });
+    } catch (error) {
+      if (error instanceof ConnectionUnreadableError) return reply.code(409).send({ error: error.message });
+      throw error;
+    }
+    const metadata = link.metadata;
+    if (metadata?.creationRecoveryNeedsReview) {
+      return reply.code(409).send({ error: 'The pair is waiting for a creation recovery review; resume it from Freshworks (POST /api/sync/manual with resumeCreationRecovery) instead' });
+    }
+    if (metadata?.pendingCreationRecovery) return reply.code(409).send({ error: 'The creation of this pair is still being recovered; resync it once the recovery has finished' });
+    if (metadata?.missingRemote) return reply.code(409).send({ error: 'A record of this pair was reported missing; push the pair to check both records again, or retire or unlink it' });
+    // The Jira -> Freshworks handler throws while a Jira description image repair is pending; Freshworks -> Jira finishes it.
+    if (metadata?.pendingJiraDescription && direction !== 'FRESH_TO_JIRA') {
+      return reply.code(409).send({ error: 'A Jira description image repair of this pair is pending; resync it with direction FRESH_TO_JIRA, which finishes the repair' });
+    }
+    // A forced run from Jira would copy the intermediate status of an unfinished transition path to Freshworks (§30). On a
+    // JIRA_TO_FRESH rule a run without a direction is one too (resyncLink diverts only rules that sync Freshworks -> Jira);
+    // there the next ordinary Jira -> Freshworks run drops the flag.
+    if ((metadata?.pendingPostCreate || metadata?.pendingJiraTransition) && (direction ?? rule.direction) === 'JIRA_TO_FRESH') {
+      return reply.code(409).send({ error: rule.direction === 'JIRA_TO_FRESH'
+        ? 'A Jira status of this pair is still pending; the next scheduled Jira -> Freshworks sync of the pair clears it, then resync it'
+        : 'A Jira status of this pair is still being written; resync it without a direction or with FRESH_TO_JIRA' });
+    }
+    const queued = db.enqueueLinkResync(rule.id, link, direction);
+    if (!queued) return reply.code(409).send({ error: 'A resync of this pair in the other direction is already queued' });
+    return reply.code(202).send({ success: true, ...queued });
   });
 
   fastify.get('/integrations/:id/ignored-records', async (req: FastifyRequest<{ Params: { id: string } }>, reply: FastifyReply) => {

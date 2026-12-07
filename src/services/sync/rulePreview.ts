@@ -327,10 +327,10 @@ async function previewFreshToJira(db: AppDatabase, clients: IntegrationClients, 
   if (description !== undefined) {
     const currentHtml = stripCreationMarkersHtml(adfToHtml(tf.description));
     const expected = adfToHtml(descriptionToAdf(description));
-    // The same skip as freshToJira.ts: with images off Jira already holding each image as its copy is no change (JFSHD-105).
+    // The same skip as freshToJira.ts: Jira already holding each image as its copy is no change (JFSHD-105, JFSHD-104).
     result.fields.push({ field: 'description', current: currentHtml, proposed: description,
       changes: normalizeDescription(currentHtml) !== normalizeDescription(expected) &&
-        !(integration.syncInlineImages === false && typeof description === 'string' && jiraHoldsTransferredImages(db, link, target, ticket, description)) });
+        !(typeof description === 'string' && jiraHoldsTransferredImages(db, link, target, ticket, description)) });
   }
   if (targetJiraStatus) {
     const current = tf.status?.name;

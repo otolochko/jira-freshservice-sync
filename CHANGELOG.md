@@ -8,6 +8,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Added
 
+- **Forced resync of one pair**: `POST /api/integrations/:id/links/:linkId/resync` queues a forced resync of a single linked pair (every mapped field is written again) instead of resyncing every link of the rule, and returns the job id (`202 { jobId, queued }`; a resync of the pair that is already waiting is returned instead). An optional `direction` (`JIRA_TO_FRESH` or `FRESH_TO_JIRA`) chooses the side; without it the rule's resync choice applies. The job runs with manual priority. Pairs in creation recovery review, with a creation still being recovered or a record reported missing are refused, as is a direction that would fail on the pair's pending Jira work.
+- **Live check for forced resyncs of description images**: `--media` now resyncs each description fixture twice from the target back to the source (the path of the JFSHD-103 image rewrite) and fails when either description changes by a single byte or a note, comment or file is added.
 - **Audit Logs search across the whole retention window**: `GET /api/logs/runs` now searches on the server (`q` matches a Jira key or Freshworks ticket id exactly, other text in keys, ids, messages and errors) and filters by `integrationId`, `triggerSource`, `direction` and a UTC date range (`from`, `to`), with cursor paging (`cursor`, `nextCursor`). Free-text searches scan a bounded slice of the log per request; "Load older" continues the search.
 - **Audit Logs export**: `GET /api/logs/export?format=csv|json` with the same filters (at most 10,000 runs, streamed; CSV cells are escaped against spreadsheet formula injection). Export buttons on the Audit logs tab.
 - **Clickable records**: Jira keys and Freshworks ticket ids in Audit logs, recent activity and failed queue jobs open the remote record (`jiraUrl`, `freshUrl` on log runs and queue jobs), with quick actions to show the pair in Synced issues or preview the rule for it.
@@ -64,6 +66,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Fixed
 
+- **Jira images lost on a forced resync from Freshworks**: for a pair created from Jira with an image in its description, a forced resync from Freshworks (and any Freshworks edit of the description) replaced the image in the Jira issue with `[Image omitted]` text. The image the hub copied to Freshworks is now recognised as that Jira image, so an unchanged description is not written and an edited one keeps the Jira image. Pairs damaged before this fix keep the text until the image is put back in Jira.
 - **Dates without a time zone**: the failed-jobs card and the Bulk migration list, details and diagnostics showed raw UTC text next to local times; they now follow the Local/UTC switch.
 - **Log times off by the browser's UTC offset**: the Audit logs, the Dashboard's recent activity and the Inbox's uncertain creations read the stored UTC times as local time; they now show the real time.
 - **Rule operating hours**: a rule with only one end of its operating hours set no longer shows `08:00-undefined UTC`; the hours are shown only when both ends are set, as the server applies them only then.

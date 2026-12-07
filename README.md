@@ -324,7 +324,7 @@ src/
 │   ├── maintenance.ts                 # Global maintenance pause setting
 │   └── settingsCrypto.ts              # AES-256-GCM encryption at rest for credentials
 ├── routes/
-│   └── api.ts                         # Management REST API (84 routes under /api)
+│   └── api.ts                         # Management REST API (85 routes under /api)
 ├── services/
 │   ├── sync/
 │   │   ├── syncEngine.ts              # SyncEngine facade: clients, locks, dispatch

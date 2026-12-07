@@ -123,7 +123,7 @@ async function sourceFormat(operation) {
 
 /** Uses the same retained artifacts, queue entry point and provider clients as the standard live run. */
 export function mediaScenarioRunner({ jira, fresh, freshPlatform, jiraAuthor, freshAuthor, ids, rule, requesterId,
-  prefix, png, pair, mediaGates, manual, findLink, record, adfToText, textToAdf, checkAbort, save }) {
+  prefix, png, pair, mediaGates, manual, resyncPair, findLink, record, adfToText, textToAdf, checkAbort, save }) {
   async function snapshot(side, entity, marker, bytes, description) {
     checkAbort();
     let comments, candidates, body, inline, placeholder;
@@ -232,6 +232,37 @@ export function mediaScenarioRunner({ jira, fresh, freshPlatform, jiraAuthor, fr
     return { jiraKey: link.jiraIssueKey, freshId: ticketId };
   }
 
+  /**
+   * Two forced resyncs of the pair from the side the image was transferred to, back to its source (JFSHD-104), after the
+   * replay: the path on which a forced Resync from Jira rewrote the source `<img>` of a Freshworks-origin pair (JFSHD-103).
+   * Both descriptions must stay byte-identical (Freshworks HTML, Jira ADF) and neither side may get a comment, note or
+   * file: comparing only the fixture's files and inline flags would miss a rewritten tag that drops `data-id` but still
+   * renders. False when a resync did not run forced in that direction, so the scenario reports `skipped`.
+   */
+  async function forcedResyncs(spec, linkId, ids, detail) {
+    detail.phase = 'forced_resync';
+    const expected = spec.side === 'jira' ? 'FRESH_TO_JIRA' : 'JIRA_TO_FRESH';
+    const before = await readPair(jira, fresh, ids);
+    detail.resyncs = [];
+    let underTest = true;
+    for (let round = 0; round < 2; round++) {
+      const { jobId, status, run } = await resyncPair(linkId, expected);
+      const entry = { jobId, status, direction: run?.direction ?? null, triggerSource: run?.triggerSource ?? null, updatedFields: runUpdatedFields(run) };
+      detail.resyncs.push(entry);
+      save(detail);
+      if (status !== 'COMPLETED') throw new MediaFixtureError('RESYNC_JOB_FAILED');
+      if (entry.direction !== expected || entry.triggerSource !== 'MANUAL') underTest = false;
+    }
+    const changes = pairChanges(before, await readPair(jira, fresh, ids));
+    detail.resyncChanges = ['freshDescriptionExact', ...pairWrites(changes)]
+      .filter((name, index, names) => names.indexOf(name) === index && (Array.isArray(changes[name]) ? changes[name].length > 0 : changes[name]));
+    // A description write that left the same bytes still means the comparison saw a change (as before JFSHD-103).
+    if (detail.resyncs.some(row => row.updatedFields.includes('description'))) detail.resyncChanges.push('descriptionWritten');
+    save(detail);
+    if (detail.resyncChanges.length) throw new MediaFixtureError('RESYNC_NOT_QUIET');
+    return underTest;
+  }
+
   return async spec => {
     const description = spec.kind === 'description';
     const target = spec.side === 'jira' ? 'fresh' : 'jira';
@@ -291,6 +322,10 @@ export function mediaScenarioRunner({ jira, fresh, freshPlatform, jiraAuthor, fr
       if (spec.kind === 'attachment' && !detail.bytesMatch) throw new MediaFixtureError('MEDIA_ATTACHMENT_NOT_DELIVERED');
       if (['inline', 'private'].includes(spec.kind) && detail.outcome !== 'inline') throw new MediaFixtureError('MEDIA_INLINE_NOT_DELIVERED');
       if (description && detail.outcome === 'missing') throw new MediaFixtureError('MEDIA_DESCRIPTION_IMAGE_MISSING');
+      // After the delivery checks, so a pair whose image never arrived reports that, not what a forced write did to it.
+      if (description && !await forcedResyncs(spec, linkId, { jiraKey, freshId }, detail)) {
+        return { ...detail, phase: 'verified', status: 'skipped', code: 'RESYNC_DIRECTION_NOT_UNDER_TEST' };
+      }
       return { ...detail, phase: 'verified' };
     } catch (error) {
       // A sync job can create a partner and fail during a later media step. Record that partner too.

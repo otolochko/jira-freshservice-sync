@@ -152,6 +152,9 @@ export class InlineImageService {
    * With `omitRejected`, an image without verified provider metadata whose URL the download policy rejects
    * (never fetched) becomes `[Image omitted]` instead of failing; verified images and transient errors still throw.
    * `omitted` lists those images in document order by `omittedImageKey`, so `restoreOmittedImages` can find them again.
+   * `tied` names the Jira copy the registry ties such an image to (`registryTiedCopy`); it then becomes that copy's
+   * placeholder instead (counted in `tiedCount`, never downloaded and not listed in `media`), so a Jira image the
+   * Jira -> Freshworks transfer embedded in Freshworks is not written back as `[Image omitted]`.
    */
   async processFreshHtmlImagesForJira(
     html: string,
@@ -160,16 +163,16 @@ export class InlineImageService {
     freshClient: FreshClient,
     registry?: InlineImageRegistry,
     attachments?: readonly FreshInlineAttachmentMetadata[],
-    options?: { omitRejected?: boolean }
-  ): Promise<{ transformedHtml: string; transformedText: string; downloadedCount: number; media: InlineImageMedia[]; omitted: string[] }> {
+    options?: { omitRejected?: boolean; tied?: (attribs: Record<string, string>) => string | undefined }
+  ): Promise<{ transformedHtml: string; transformedText: string; downloadedCount: number; media: InlineImageMedia[]; omitted: string[]; tiedCount: number }> {
     if (!html || typeof html !== 'string') {
-      return { transformedHtml: '', transformedText: '', downloadedCount: 0, media: [], omitted: [] };
+      return { transformedHtml: '', transformedText: '', downloadedCount: 0, media: [], omitted: [], tiedCount: 0 };
     }
 
     const document = parseDocument(html, { decodeEntities: true, withStartIndices: true, withEndIndices: true });
     const images = DomUtils.getElementsByTagName('img', document.children, true);
     if (images.length === 0) {
-      return { transformedHtml: html, transformedText: adfToText(htmlToAdf(html)).trim(), downloadedCount: 0, media: [], omitted: [] };
+      return { transformedHtml: html, transformedText: adfToText(htmlToAdf(html)).trim(), downloadedCount: 0, media: [], omitted: [], tiedCount: 0 };
     }
 
     let transformedHtml = '';
@@ -177,6 +180,7 @@ export class InlineImageService {
     let downloadedCount = 0;
     const media: InlineImageMedia[] = [];
     const omitted: string[] = [];
+    let tiedCount = 0;
     let index = 0;
 
     for (const image of images) {
@@ -197,9 +201,11 @@ export class InlineImageService {
       if (!src) continue;
       if (image.startIndex == null || image.endIndex == null) throw new Error('Inline image location unavailable');
       const omitImage = () => {
-        transformedHtml += `${html.slice(lastEnd, image.startIndex!)}<em>[Image omitted]</em>`;
+        const copy = options?.tied?.(image.attribs);
+        if (copy) tiedCount++;
+        else omitted.push(omittedImageKey(image.attribs));
+        transformedHtml += `${html.slice(lastEnd, image.startIndex!)}${copy ? transferredImagePlaceholder(copy) : '<em>[Image omitted]</em>'}`;
         lastEnd = image.endIndex! + 1;
-        omitted.push(omittedImageKey(image.attribs));
       };
       if (!metadata && isFreshApiAttachmentUrl(src)) {
         if (options?.omitRejected) { omitImage(); continue; }
@@ -254,7 +260,8 @@ export class InlineImageService {
       transformedText: adfToText(htmlToAdf(transformedHtml)).trim(),
       downloadedCount,
       media,
-      omitted
+      omitted,
+      tiedCount
     };
   }
 }

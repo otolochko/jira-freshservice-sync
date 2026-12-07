@@ -172,6 +172,26 @@ function transferredImageLabels(
 }
 
 /**
+ * The Jira copy a Freshworks description `<img>` stands for, tied through the registry only: the tag's verified
+ * Freshworks id (`data-id`, the attachment of `ticket` whose provider URL it carries, or the id in its attachment URL)
+ * is recorded for a Jira attachment, that attachment is the one attachment of the issue with its filename, and it is
+ * the copy of that registry row. A key recorded at a transfer never ties here. Used where the Freshworks -> Jira update
+ * would otherwise write such an image as `[Image omitted]` over a Jira image (the copy the Jira -> Freshworks transfer
+ * embedded in Freshworks, as `<img src=".../helpdesk/attachments/<id>">` without `data-id`); undefined when untied.
+ */
+export function registryTiedCopy(
+  db: AppDatabase, link: SyncLink, issue: JiraIssue, ticket: Pick<FreshTicket, 'attachments'>
+): (attribs: Record<string, string>) => string | undefined {
+  const { label, freshId, copy } = transferredImageLabels(db, link, issue, ticket);
+  return attribs => {
+    if (!freshId(attribs)) return undefined;
+    const filename = label(attribs);
+    const files = (issue.fields?.attachment || []).filter(att => att.filename === filename);
+    return filename && files.length === 1 && String(files[0].id) === copy(attribs) ? filename : undefined;
+  };
+}
+
+/**
  * Compares a Jira description, rendered as HTML, with the Freshworks description `fresh`: equal when it matches `fresh`
  * in place, or as the Freshworks -> Jira write leaves `fresh` in Jira, which gives a transferred image a block of its
  * own, so an image next to text in one block is split there (JFSHD-105). Images become placeholders through
