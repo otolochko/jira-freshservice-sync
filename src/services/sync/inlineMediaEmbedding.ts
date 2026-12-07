@@ -293,6 +293,28 @@ export function imagesAsPlaceholders(html: string, altLookup?: ImageAltLookup): 
 export const transferredImagePlaceholder = (filename: string) => `<p><em>[Image: ${escapeHtml(filename)}]</em></p>`;
 
 /**
+ * The Freshworks description `html` with each `<img>` that `tied` names a Jira copy for (`registryTiedCopy`) replaced by
+ * that copy's block placeholder, as processFreshHtmlImagesForJira writes a tied image; other images stay as they are.
+ * Nothing is downloaded. The Freshworks -> Jira update uses it with `syncInlineImages` off (JFSHD-146), so a genuine
+ * Freshworks edit keeps a Jira image that Jira already shows (buildJiraDescriptionAdf embeds it only then, §4) instead
+ * of writing `[Image: <alt>]` text over it.
+ */
+export function tiedImagesAsPlaceholders(html: string, tied: (attribs: Record<string, string>) => string | undefined): string {
+  if (!/<img\b/i.test(html)) return html;
+  const document = parseDocument(html, { decodeEntities: true, withStartIndices: true, withEndIndices: true });
+  let result = '';
+  let lastEnd = 0;
+  for (const image of DomUtils.getElementsByTagName('img', document.children, true)) {
+    if (image.startIndex == null || image.endIndex == null) continue;
+    const copy = tied(image.attribs);
+    if (!copy) continue;
+    result += html.slice(lastEnd, image.startIndex) + transferredImagePlaceholder(copy);
+    lastEnd = image.endIndex + 1;
+  }
+  return lastEnd === 0 ? html : result + html.slice(lastEnd);
+}
+
+/**
  * The Freshworks description `html` as the Freshworks -> Jira write leaves it in Jira, rendered back by adfToHtml
  * (JFSHD-105). Each image `altLookup.transferred` ties to its Jira copy becomes the block placeholder the write puts in
  * its place (so an image inside a block of text splits that block, as in Jira), the other images become placeholders as

@@ -269,7 +269,8 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
       Jira-origin pair, or an `[Image omitted]` placeholder (an email signature logo, alone or next to a transferred
       image) with that text, dropped the recorded image lists, and the next Jira edit wrote the text over the
       Freshworks images for good. A genuine Freshworks change (text, an image added, removed, replaced or moved) still
-      differs and is written (Not covered (4)).
+      differs and is written; an image the registry ties to its copy keeps the copy's media node in that write
+      (JFSHD-146, the JFSHD-104 entry below), the other images become text (Not covered (4)).
   - **Why:** the write gives each transferred image a paragraph of its own, so `<p>Text <img> text</p>` is stored in
     Jira as separate blocks (on Freshservice plus an empty paragraph, from htmlparser2 closing the `<p>` at the
     placeholder's `<p>`), while the in-place comparison keeps one block. The first forced Resync from Jira then wrote
@@ -311,8 +312,11 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
     `freshDescriptionToWrite`, not pinned by a test); (3) where restoration stops (previous entry, remainders (2) and
     (3)) the placeholder is written as before; with images off a media node whose alt Jira dropped still becomes
     `[Image: <media UUID>]` text for good; (4) with images off a genuine Freshworks description edit still writes
-    each image to Jira as `[Image: <alt>]` text over its copy (images off transfers nothing) and drops the recorded
-    image list, and a later Jira edit then writes that text over the Freshworks image (the JFSHD-100 remainder);
+    each image the registry does not tie (`registryTiedCopy`: an image tied only through a key recorded at the
+    transfer, an `[Image omitted]` logo, a new image) to Jira as `[Image: <alt>]` text (images off transfers nothing)
+    and drops the recorded image list, and a later Jira edit then writes that text over the Freshworks image (the
+    JFSHD-100 remainder); an image the registry ties keeps its copy's media node since JFSHD-146 (the JFSHD-104 entry
+    below);
     (5) with images on a forced sync from Freshworks writes the Jira description again, as before this fix, when an
     image is not tied (the next entry skips it when every image is): an image Jira holds as text in a list item gets
     blank paragraphs around its placeholder. The native image of a Jira-origin pair did not come back as a new Jira
@@ -403,9 +407,14 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
     description edit replaced the **source** issue's image with that text (seen live on Freshdesk on 2026-12-06,
     FS-630 / #652, by the JFSHD-104 live check). The registry row that ties it existed, but only the comparison helpers
     read it.
-  - **Known remainder:** with images off a genuine Freshworks description edit still writes `[Image: <alt>]` text over
-    the copy, which for a Jira-origin pair is the source image (the JFSHD-105 "Not covered (4)" above; pinned by a
-    test). Pairs damaged before the fix keep `[Image omitted]` in Jira until the image is put back there by hand; later
+  - **Rule (JFSHD-146):** with `syncInlineImages` off the same tie applies to a genuine Freshworks description edit:
+    `tiedImagesAsPlaceholders` (`src/services/sync/inlineMediaEmbedding.ts`) replaces each `<img>` that
+    `registryTiedCopy` ties with the copy's block placeholder, without a download, and `buildJiraDescriptionAdf` runs
+    with no uploads, so it embeds the copy only when the current Jira description shows it (§4). Other images still
+    become `[Image: <alt>]` text (the JFSHD-105 "Not covered (4)" above). Images off means "transfer nothing", not
+    "turn images Jira already shows into text": before this, such an edit wrote `[Image: <alt>]` text over the copy,
+    which for a Jira-origin pair is the source image (maintainer decision, 2026-12-07).
+  - **Known remainder:** pairs damaged before the fix keep `[Image omitted]` in Jira until the image is put back there by hand; later
     resyncs stay quiet and the visibility guard does not re-embed it. A copy the current Jira description no longer
     shows is written as italic `[Image: <filename>]` text; registry rows without a Freshworks id do not tie, and
     neither does a copy when another Jira attachment has its filename (such an image still becomes `[Image omitted]`
@@ -418,7 +427,10 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
     `RESYNC_NOT_QUIET`: the Freshworks `<img>` of the Freshworks-origin pair was rewritten (FS-637 / #659).
   - **Check:** `src/tests/jiraOriginImageResync.test.ts` (`registryTiedCopy` ties and refusals; both platforms, with the real download policy: forced
     resyncs through the per-pair route and rule resyncs under `FRESH_WINS` write nothing, the preview agrees, a
-    Freshworks edit next to the image keeps the source media node, images off pinned), the JFSHD-104 live check
+    Freshworks edit next to the image keeps the source media node with images on and off, with images off a copy Jira
+    no longer shows is not embedded again and an untied image added in Freshworks becomes text),
+    `src/tests/resyncTransferredImage.test.ts` (images off: a Freshworks text edit keeps a Freshworks-origin copy as its
+    media node and writes an `[Image omitted]` logo as text), the JFSHD-104 live check
     (`jira_description_inline_on_create`, [Live Testing](live-testing.md#attachments-and-inline-images)).
 - Freshworks renames uploads (e.g. spaces → `_`); compare filenames with the normalised form used
   in `commentSync.ts` (`comparableFilename`).
@@ -931,7 +943,8 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
   status of an unfinished transition path to Freshworks, §30), and then labels the push from Freshworks "Retry from
   Freshworks".
 - **Rule:** a new pending flag or a new handler guard must be reflected in `linkPushOptions` in the same change, and
-  in the gates of the forced resync of one pair (`POST /api/integrations/:id/links/:linkId/resync`, JFSHD-104).
+  in the gates of the forced resync of one pair (`POST /api/integrations/:id/links/:linkId/resync`, JFSHD-104) and
+  its dashboard button (`linkResyncOffered`, below).
 - **Rule:** that route queues a `RESYNC_LINK` job that `resyncLink` runs with `forceFieldSync`, so it writes every
   mapped field. It refuses (409) what would throw or bypass a protection: a pair in `NEEDS_REVIEW` (only a resume
   leaves review), a pending `CREATION_RECOVERY` (the opposite side throws, the owning side would complete the creation
@@ -945,6 +958,17 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
   drops the flag.
 - **Why:** like a push, a resync that throws costs five attempts, a `FAILED` entry per attempt and alerts. The rule-wide
   resync has no such gates: it queues every link and lets the handlers refuse.
+- **Rule:** the dashboard's **Resync this pair** (the expanded Synced issues row and the Inbox, JFSHD-146) calls that
+  route without a direction, so the rule decides the side. `linkResyncOffered` (`src/web/parts/links.ts`) hides it
+  in every state the route refuses without a direction: a rule that is missing, disabled or without both
+  connections, `NEEDS_REVIEW`, `MISSING_REMOTE`, a pending `CREATION_RECOVERY` or `JIRA_DESCRIPTION`, and a pending
+  `POST_CREATE` / `JIRA_TRANSITION` on a `JIRA_TO_FRESH` rule. What it cannot see (a connection that cannot be read, a
+  waiting resync of the pair in the other direction) still answers 409 and is shown as the failed outcome. Its
+  confirmation names the side the rule writes from, and with a pending Jira status says that `resyncLink` runs an
+  unforced Freshworks → Jira check instead. The job is tracked like a push (`trackLinkJob`, `linkPushOutcome`) and
+  shares the pair's busy state with the pushes, unlink and retire.
+- **Why:** a button that the route refuses teaches the operator nothing. Where the button is hidden, the push buttons
+  and their notes describe the state (a resume, a retry from Freshworks, a recheck of a missing record).
 - **Rule:** `GET /api/links` is a whitelist and read-only; its rows come from `linkRow` (`src/services/sync/linkRow.ts`),
   which the Inbox uses too (§22). Never return link metadata, snapshots, checksums, the
   marker of `pendingMarkerCleanup` or the `expectedHash` of `pendingJiraDescription`, and never call
@@ -1531,6 +1555,7 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
   Connection reads for record URLs go through `connectionReader`, which gives null for credentials it cannot read, so a
   database with encrypted rows and no key never makes the Inbox or `GET /api/links` answer 500.
 - **Rule:** every Inbox action is an existing gated path: pushes and resumes through `linkPushOptions`/`pushLink` (§13),
+  **Resync this pair** through `linkResyncOffered`/`resyncPair` and the gated per-pair resync route (§13),
   Unlink through `unlinkLink` with suppression on by default (§17), **Retire pair** through the verifying
   `DELETE /api/integrations/:id/links/:linkId` and only for `MISSING_REMOTE` pairs (§14), Resolve through
   `POST /api/integrations/:id/creation-intents/resolve`, which checks the marker, **Reject and allow retry** through

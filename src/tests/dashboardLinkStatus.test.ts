@@ -124,7 +124,7 @@ for (const [name, r, over, expected] of optionCases) {
   });
 }
 
-function pushSetup(opts: { jobs?: unknown[]; manual?: { ok: boolean; status?: number; body: unknown }; runs?: unknown; rule?: Record<string, unknown>; reload?: unknown[]; pair?: unknown } = {}) {
+function pushSetup(opts: { jobs?: unknown[]; manual?: { ok: boolean; status?: number; body: unknown }; resync?: { ok: boolean; status?: number; body: unknown }; runs?: unknown; rule?: Record<string, unknown>; reload?: unknown[]; pair?: unknown } = {}) {
   const d = dashboard();
   const requests: Array<{ url: string; init?: any }> = [];
   let jobIdx = 0;
@@ -139,6 +139,10 @@ function pushSetup(opts: { jobs?: unknown[]; manual?: { ok: boolean; status?: nu
     requests.push({ url, init });
     if (url === '/api/sync/manual') {
       const m = opts.manual || { ok: true, body: { success: true, jobId: 'job-1' } };
+      return jsonRes(m.body, m.ok, m.status);
+    }
+    if (url === '/api/integrations/i1/links/l1/resync') {
+      const m = opts.resync || { ok: true, status: 202, body: { success: true, jobId: 'job-1', queued: true } };
       return jsonRes(m.body, m.ok, m.status);
     }
     if (url.startsWith('/api/queue/jobs/')) {
@@ -589,6 +593,151 @@ test('leaveLinksPage during tracking stops requests and writes nothing', async (
   assert.equal(d.requests.length, before);
   assert.equal(JSON.stringify(d.app.linkPushes), stateBefore);
   assert.equal(d.notices.length, 0);
+});
+
+// The forced resync of one pair (JFSHD-146): offered only where POST /links/:linkId/resync without a direction accepts it.
+const resyncCases: Array<[string, Record<string, unknown> | null, Record<string, unknown>, boolean]> = [
+  ['active pair', rule(), {}, true],
+  ['missing rule', null, {}, false],
+  ['disabled rule', rule({ enabled: false }), {}, false],
+  ['no Jira connection', rule({ jiraConnectionId: '' }), {}, false],
+  ['no Fresh connection', rule({ freshConnectionId: null }), {}, false],
+  ['JIRA_TO_FRESH rule', rule({ direction: 'JIRA_TO_FRESH' }), {}, true],
+  ['FRESH_TO_JIRA rule', rule({ direction: 'FRESH_TO_JIRA' }), {}, true],
+  ['JIRA_WINS', rule({ conflictResolution: 'JIRA_WINS' }), {}, true],
+  ['NEEDS_REVIEW', rule(), REVIEW, false],
+  ['CREATION_RECOVERY', rule(), { state: 'RECOVERY_PENDING', pending: [RECOVERY] }, false],
+  ['MISSING_REMOTE', rule(), { state: 'MISSING_REMOTE', missingRemote: { since: '2026-11-27T10:00:00Z', error: 'gone' } }, false],
+  ['missing record under review', rule(), { ...REVIEW, missingRemote: { since: '2026-11-27T10:00:00Z', error: 'gone' } }, false],
+  ['JIRA_DESCRIPTION', rule(), { state: 'RECOVERY_PENDING', pending: [{ kind: 'JIRA_DESCRIPTION' }] }, false],
+  ['POST_CREATE on a bidirectional rule', rule(), { state: 'RECOVERY_PENDING', pending: [{ kind: 'POST_CREATE' }] }, true],
+  ['JIRA_TRANSITION on a FRESH_TO_JIRA rule', rule({ direction: 'FRESH_TO_JIRA' }), { pending: [{ kind: 'JIRA_TRANSITION' }] }, true],
+  ['POST_CREATE on a JIRA_TO_FRESH rule', rule({ direction: 'JIRA_TO_FRESH' }), { pending: [{ kind: 'POST_CREATE' }] }, false],
+  ['JIRA_TRANSITION on a JIRA_TO_FRESH rule', rule({ direction: 'JIRA_TO_FRESH' }), { pending: [{ kind: 'JIRA_TRANSITION' }] }, false],
+  ['JIRA_FIELDS and a side effect', rule(), { state: 'RECOVERY_PENDING', pending: [{ kind: 'JIRA_FIELDS', fields: ['x'] }, { kind: 'SIDE_EFFECT', effect: 'COMMENT_JIRA_TO_FRESH' }] }, true],
+  ['moved issue', rule(), { jiraIssueKey: 'OTHER-7' }, true],
+];
+
+for (const [name, r, over, expected] of resyncCases) {
+  test(`linkResyncOffered: ${name}`, () => {
+    const { app } = dashboard();
+    app.integrations = r ? [r] : [];
+    assert.equal(app.linkResyncOffered(link(over)), expected);
+  });
+}
+
+test('resyncPair: confirm texts name the side the rule writes from, and no direction is sent', async () => {
+  const cases: Array<[Record<string, unknown>, Record<string, unknown>, string]> = [
+    [{}, {}, 'Last change wins in this rule, so the record updated last is written to the other one (Jira on a tie). Every mapped field is written again, also fields that did not change since the last sync. Operating hours do not apply.'],
+    [{ conflictResolution: 'JIRA_WINS' }, {}, 'The rule copies Jira to Freshworks, so SD-1 is written to the ticket. Every mapped field is written again, also fields that did not change since the last sync. Operating hours do not apply.'],
+    [{ direction: 'JIRA_TO_FRESH', conflictResolution: 'FRESH_WINS' }, {}, 'The rule copies Jira to Freshworks, so SD-1 is written to the ticket. Every mapped field is written again, also fields that did not change since the last sync. Operating hours do not apply.'],
+    [{ conflictResolution: 'FRESH_WINS' }, {}, 'The rule copies Freshworks to Jira, so the ticket is written to SD-1. Every mapped field is written again, also fields that did not change since the last sync. Operating hours do not apply.'],
+    [{ direction: 'FRESH_TO_JIRA', conflictResolution: 'JIRA_WINS' }, {}, 'The rule copies Freshworks to Jira, so the ticket is written to SD-1. Every mapped field is written again, also fields that did not change since the last sync. Operating hours do not apply.'],
+    [{}, { pending: [{ kind: 'JIRA_TRANSITION' }] }, 'A Jira status of this pair is still being written, so the ticket is checked against SD-1 as in a scheduled check: only the pending status and the ticket fields changed since the last sync are written, under the rule\'s conflict policy.'],
+  ];
+  for (const [r, over, text] of cases) {
+    const d = pushSetup({ rule: r });
+    await d.app.resyncPair(link(over));
+    assert.equal(d.confirms[0], 'Resync SD-1 and Freshworks ticket #105?\n\n' + text);
+    const sent = d.requests.filter(q => q.url === '/api/integrations/i1/links/l1/resync');
+    assert.equal(sent.length, 1);
+    assert.equal(sent[0].init.method, 'POST');
+    assert.equal(sent[0].init.body, undefined);
+  }
+});
+
+test('resyncPair: the confirmation lists the pending work of the pair', async () => {
+  const d = pushSetup();
+  const asked: any[] = [];
+  d.app.askConfirm = async (request: unknown) => { asked.push(request); return false; };
+  await d.app.resyncPair(link({ pending: [{ kind: 'JIRA_FIELDS', fields: ['customfield_1'] }] }));
+  assert.deepEqual(plain(asked.map(r => [r.title, r.confirmLabel, r.tone, r.details])), [
+    ['Resync this pair', 'Resync', 'default', ['Pending: Jira rejected these fields: customfield_1']],
+  ]);
+  assert.equal(d.requests.length, 0);
+});
+
+test('resyncPair: a pair the route refuses asks nothing and sends nothing', async () => {
+  const d = pushSetup();
+  await d.app.resyncPair(link(REVIEW));
+  await d.app.resyncPair(link({ state: 'MISSING_REMOTE', missingRemote: { since: '2026-11-27T10:00:00Z', error: 'gone' } }));
+  assert.equal(d.confirms.length, 0);
+  assert.equal(d.requests.length, 0);
+});
+
+test('resyncPair: a busy pair asks nothing and sends nothing', async () => {
+  const d = pushSetup();
+  d.app.linkPushes = { l1: { busy: true, tone: '', text: '' } };
+  await d.app.resyncPair(link());
+  assert.equal(d.confirms.length, 0);
+  assert.equal(d.requests.length, 0);
+});
+
+test('resyncPair: leaving the page while the confirmation is open sends nothing', async () => {
+  const d = pushSetup();
+  let answer: (yes: boolean) => void = () => {};
+  d.app.askConfirm = () => new Promise<boolean>(resolve => { answer = resolve; });
+  const run = d.app.resyncPair(link());
+  d.app.leaveLinksPage();
+  answer(true);
+  await run;
+  assert.equal(d.requests.length, 0);
+  assert.equal(d.app.linkPushes.l1, undefined);
+});
+
+test('resyncPair: the queued job is tracked and its run decides the outcome', async () => {
+  const d = pushSetup({ jobs: [{ status: 'PROCESSING' }, { status: 'COMPLETED' }], runs: [{ status: 'SUCCESS', message: 'Updated ticket', error: null }] });
+  await d.app.resyncPair(link());
+  assert.ok(d.requests.some(r => r.url === '/api/queue/jobs/job-1'));
+  assert.ok(d.requests.some(r => r.url === '/api/logs/runs?runId=job-1'));
+  assert.deepEqual(plain(d.app.linkPushes.l1), { busy: false, tone: 'success', text: 'Success: Updated ticket' });
+  assert.equal(d.app.linkLastPush.label, 'SD-1 / #105');
+  assert.equal(d.notices[0].type, 'success');
+  assert.ok(d.requests.some(r => r.url === 'fetchLinks'));
+});
+
+test('resyncPair: a waiting job of the pair that the route returns is tracked the same way', async () => {
+  const d = pushSetup({ resync: { ok: true, status: 202, body: { success: true, jobId: 'job-7', queued: false } } });
+  await d.app.resyncPair(link());
+  assert.ok(d.requests.some(r => r.url === '/api/queue/jobs/job-7'));
+  assert.equal(d.app.linkPushes.l1.text, 'Completed: no changes were logged');
+});
+
+test('resyncPair: a refusal of the route becomes a failed outcome with its error and clears busy', async () => {
+  const d = pushSetup({ resync: { ok: false, status: 409, body: { error: 'A resync of this pair in the other direction is already queued' } } });
+  await d.app.resyncPair(link());
+  assert.deepEqual(plain(d.app.linkPushes.l1), { busy: false, tone: 'failed', text: 'A resync of this pair in the other direction is already queued' });
+  assert.equal(d.notices[0].type, 'error');
+  assert.ok(!d.requests.some(r => r.url.startsWith('/api/queue/jobs/')));
+  const bare = pushSetup({ resync: { ok: false, status: 500, body: {} } });
+  await bare.app.resyncPair(link());
+  assert.equal(bare.app.linkPushes.l1.text, 'Resync failed (HTTP 500)');
+});
+
+test('resyncPair: a FAILED job shows the queue error', async () => {
+  const d = pushSetup({ jobs: [{ status: 'FAILED', lastError: 'Jira rejected the update' }] });
+  await d.app.resyncPair(link());
+  assert.equal(d.app.linkPushes.l1.text, 'Failed: Jira rejected the update');
+});
+
+test('resyncPair and pushLink share the busy state of a pair', async () => {
+  const d = pushSetup();
+  let release: () => void = () => {};
+  d.app.linkPushDelay = () => new Promise<void>(resolve => { release = resolve; });
+  const first = d.app.resyncPair(link());
+  await new Promise(resolve => setImmediate(resolve));
+  const before = d.requests.length;
+  await d.app.pushLink(link(), 'jira');
+  await d.app.resyncPair(link());
+  assert.equal(d.requests.length, before);
+  release();
+  await first;
+});
+
+test('Resync this pair sits next to the push buttons on the Inbox and in the Synced issues row', () => {
+  const buttons = html.match(/<button[^>]*@click="resyncPair\(link\)"[^>]*>Resync this pair<\/button>/g) || [];
+  assert.equal(buttons.length, 2);
+  for (const button of buttons) assert.match(button, /x-show="linkResyncOffered\(link\)"/);
 });
 
 test('fetchLinks: URL without attention is unchanged and attention appends the flag', async () => {

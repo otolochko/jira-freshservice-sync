@@ -75,6 +75,7 @@ const scenarios: Record<string, (app: any) => Promise<unknown> | unknown> = {
   logout: app => app.logout(),
   'pushLink jira': app => { app.integrations = [rule]; return app.pushLink({ ...link }, 'jira'); },
   'pushLink fresh': app => { app.integrations = [rule]; return app.pushLink({ ...link }, 'fresh'); },
+  resyncPair: app => { app.integrations = [rule]; return app.resyncPair({ ...link }); },
   submitLinkForm: app => {
     app.integrations = [rule];
     Object.assign(app.linkForm, { integrationId: 'i1', jiraKey: ' sd-1 ', freshTicketId: '#105', initialDirection: 'NONE', pairingArtifacts: true });
@@ -182,6 +183,7 @@ const EXPECTED: Record<string, { confirms: number; requests: Array<[string, stri
   logout: { confirms: 0, requests: [['POST', '/api/logout']] },
   'pushLink jira': { confirms: 1, requests: [['POST', '/api/sync/manual', { jiraKey: 'SD-1', integrationId: 'i1' }]] },
   'pushLink fresh': { confirms: 1, requests: [['POST', '/api/sync/manual', { freshTicketId: 105, integrationId: 'i1' }]] },
+  resyncPair: { confirms: 1, requests: [['POST', '/api/integrations/i1/links/l%201/resync']] },
   submitLinkForm: { confirms: 0, requests: [['POST', '/api/integrations/i1/links', { jiraKey: 'SD-1', freshTicketId: 105, initialDirection: 'NONE', pairingArtifacts: true }]] },
   unlinkLink: { confirms: 1, requests: [['POST', '/api/integrations/i1/links/l%201/unlink', { jiraKey: 'SD-1', freshTicketId: 105, suppressRediscovery: true }]] },
   'unlinkLink without suppression': { confirms: 1, requests: [['POST', '/api/integrations/i1/links/l%201/unlink', { jiraKey: 'SD-1', freshTicketId: 105, suppressRediscovery: false }]] },
@@ -271,6 +273,7 @@ test('every request that changes something on the server keeps its method, path 
 test('declining a confirmation sends no change and leaves local state alone', async () => {
   const declined: Record<string, (app: any) => Promise<unknown> | unknown> = {
     'pushLink jira': scenarios['pushLink jira'],
+    resyncPair: scenarios.resyncPair,
     unlinkLink: scenarios.unlinkLink,
     retireLink: scenarios.retireLink,
     'rejectInboxIntent jira': scenarios['rejectInboxIntent jira'],
@@ -375,6 +378,7 @@ test('a second click while a request runs sends nothing more', async () => {
   const guarded: Record<string, (app: any) => Promise<unknown> | unknown> = {
     logout: scenarios.logout,
     'pushLink jira': scenarios['pushLink jira'],
+    resyncPair: scenarios.resyncPair,
     submitLinkForm: scenarios.submitLinkForm,
     unlinkLink: scenarios.unlinkLink,
     retireLink: scenarios.retireLink,
