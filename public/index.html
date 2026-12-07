@@ -1011,7 +1011,10 @@
                         <span x-text="linkPushOptions(link)[side]?.label"></span>
                       </button>
                     </template>
-                    <button type="button" x-show="linkResyncOffered(link)" @click="resyncPair(link)" :aria-disabled="linkPushes[link.id]?.busy ? 'true' : 'false'" :class="linkPushes[link.id]?.busy ? 'opacity-50 cursor-not-allowed' : 'cursor-pointer'" class="px-3 py-1.5 rounded-md border border-slate-700/80 text-slate-300 hover:bg-slate-800/40 transition-colors">Resync this pair</button>
+                    <button type="button" x-show="linkResyncOffered(link)" @click="resyncPair(link)" :aria-disabled="linkPushes[link.id]?.busy ? 'true' : 'false'" :class="linkPushes[link.id]?.busy ? 'opacity-50 cursor-not-allowed' : 'cursor-pointer'" class="px-3 py-1.5 rounded-md border border-slate-700/80 text-slate-300 hover:bg-slate-800/40 transition-colors">
+                      <i x-show="linkPushes[link.id]?.busy" class="icon-loader-circle animate-spin mr-1" aria-hidden="true"></i>
+                      <span>Resync this pair</span>
+                    </button>
                     <button type="button" @click="unlinkLink(link)" :aria-disabled="linkPushes[link.id]?.busy ? 'true' : 'false'" :class="linkPushes[link.id]?.busy ? 'opacity-50 cursor-not-allowed' : 'cursor-pointer'" class="px-3 py-1.5 rounded-md border border-rose-500/30 text-rose-300 hover:bg-rose-500/10 transition-colors">Unlink</button>
                     <label class="flex items-center gap-1.5 text-slate-400 cursor-pointer">
                       <input type="checkbox" :checked="unlinkSuppress[link.id] !== false" @change="setUnlinkSuppress(link.id, $event.target.checked)" class="rounded bg-slate-900 border-slate-700 text-blue-600 focus:ring-0">
@@ -1252,7 +1255,10 @@
                               <span x-text="linkPushOptions(link)[side]?.label"></span>
                             </button>
                           </template>
-                          <button type="button" x-show="linkResyncOffered(link)" @click="resyncPair(link)" :aria-disabled="linkPushes[link.id]?.busy ? 'true' : 'false'" :class="linkPushes[link.id]?.busy ? 'opacity-50 cursor-not-allowed' : 'cursor-pointer'" class="px-3 py-1.5 rounded-md border border-slate-700/80 text-slate-300 hover:bg-slate-800/40 transition-colors">Resync this pair</button>
+                          <button type="button" x-show="linkResyncOffered(link)" @click="resyncPair(link)" :aria-disabled="linkPushes[link.id]?.busy ? 'true' : 'false'" :class="linkPushes[link.id]?.busy ? 'opacity-50 cursor-not-allowed' : 'cursor-pointer'" class="px-3 py-1.5 rounded-md border border-slate-700/80 text-slate-300 hover:bg-slate-800/40 transition-colors">
+                            <i x-show="linkPushes[link.id]?.busy" class="icon-loader-circle animate-spin mr-1" aria-hidden="true"></i>
+                            <span>Resync this pair</span>
+                          </button>
                           <button type="button" @click="unlinkLink(link)" :aria-disabled="linkPushes[link.id]?.busy ? 'true' : 'false'" :class="linkPushes[link.id]?.busy ? 'opacity-50 cursor-not-allowed' : 'cursor-pointer'" class="px-3 py-1.5 rounded-md border border-rose-500/30 text-rose-300 hover:bg-rose-500/10 transition-colors">Unlink</button>
                           <label class="flex items-center gap-1.5 text-slate-400 cursor-pointer">
                             <input type="checkbox" :checked="unlinkSuppress[link.id] !== false" @change="setUnlinkSuppress(link.id, $event.target.checked)" class="rounded bg-slate-900 border-slate-700 text-blue-600 focus:ring-0">

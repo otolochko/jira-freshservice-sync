@@ -734,10 +734,14 @@ test('resyncPair and pushLink share the busy state of a pair', async () => {
   await first;
 });
 
-test('Resync this pair sits next to the push buttons on the Inbox and in the Synced issues row', () => {
-  const buttons = html.match(/<button[^>]*@click="resyncPair\(link\)"[^>]*>Resync this pair<\/button>/g) || [];
+test('Resync this pair sits next to the push buttons on the Inbox and in the Synced issues row, with their busy spinner', () => {
+  const buttons = html.match(/<button[^>]*@click="resyncPair\(link\)"[^>]*>[\s\S]*?<\/button>/g) || [];
   assert.equal(buttons.length, 2);
-  for (const button of buttons) assert.match(button, /x-show="linkResyncOffered\(link\)"/);
+  for (const button of buttons) {
+    assert.match(button, /x-show="linkResyncOffered\(link\)"/);
+    assert.match(button, /<i x-show="linkPushes\[link\.id\]\?\.busy" class="icon-loader-circle animate-spin mr-1" aria-hidden="true"><\/i>/);
+    assert.match(button, /<span>Resync this pair<\/span>/);
+  }
 });
 
 test('fetchLinks: URL without attention is unchanged and attention appends the flag', async () => {
