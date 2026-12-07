@@ -189,7 +189,7 @@ export function customFieldScenarios(rule, editmeta, { prefix = 'live-test', now
       // Freshdesk tags are at most 32 characters: the run's random suffix identifies them.
       const shortTag = `lt-${tag.slice(-8)}`;
       const marker = fresh.key === 'tags' ? shortTag : tag;
-      ownLabel = label => String(label).toLowerCase().startsWith(marker);
+      ownLabel = label => String(label).toLowerCase().startsWith(`${marker}-`);
       const labels = fresh.key === 'tags' ? [[`${shortTag}-a`, `${shortTag}-b`], [`${shortTag}-c`]] : [`${tag}-a`, `${tag}-b`];
       values = labels.map(value => [value, sortedList(value)]);
     }
