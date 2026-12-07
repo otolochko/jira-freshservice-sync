@@ -1185,7 +1185,8 @@ for (const platform of ['freshservice', 'freshdesk'] as const) {
     });
   }
 
-  // A genuine Freshworks change is still written to Jira with images off (as `[Image: <alt>]` text, §3 Not covered (4)).
+  // A genuine Freshworks change is still written to Jira with images off: a copy the registry ties stays its media node
+  // (JFSHD-146), other images become `[Image: <alt>]` text (§3 Not covered (4)).
   for (const shape of ['a transferred image and an [Image omitted] logo', 'a transferred image next to text and an [Image omitted] logo'] as const) {
     for (const change of ['a text edit', 'the logo removed', 'the logo replaced', 'the images reordered', 'an image added', 'the logo added twice'] as const) {
       test(`guard: with syncInlineImages switched off, a Freshworks change next to an [Image omitted] logo is still written to Jira (${shape}, ${change}, ${platform})`, async t => {
@@ -1208,6 +1209,12 @@ for (const platform of ['freshservice', 'freshdesk'] as const) {
         const preview = (await w.preview({ freshTicketId: 7 })).fields.find((field: any) => field.field === 'description');
         assert.equal(preview?.changes, true, 'the preview shows the change');
         assert.equal((await measure(w, () => w.resyncFromFresh())).jiraDescriptionWrites, 1, 'the Freshworks change is written to Jira');
+        if (change === 'a text edit') {
+          // JFSHD-146: the copy the registry ties stays its media node; the logo is still written as `[Image: <alt>]` text.
+          const doc = JSON.stringify(w.issue().fields.description);
+          assert.ok(doc.includes('"mediaSingle"') && !doc.includes('"text":"[Image: error screen.png]"'), `the transferred image stays a media node: ${doc}`);
+          assert.ok(doc.includes('"text":"[Image: Acme Corp]"'), `the logo is written as text: ${doc}`);
+        }
       });
     }
   }

@@ -15,7 +15,7 @@ import { buildFreshBaseline, calculateChecksum, fieldsChangedSince, jiraFieldMat
 import { applyInitialJiraStatus, jiraTransitionHops, jiraTransitionOptions, transitionJiraIssue } from './jiraTransitions.js';
 import { inlineImageRegistry } from './attachmentSync.js';
 import { jiraHoldsTransferredImages, registryTiedCopy } from './descriptionImageSync.js';
-import { buildJiraDescriptionAdf, hasMediaSingle } from './inlineMediaEmbedding.js';
+import { buildJiraDescriptionAdf, hasMediaSingle, tiedImagesAsPlaceholders } from './inlineMediaEmbedding.js';
 import { transferredDescriptionImages, type InlineImageMedia } from './inlineImageService.js';
 import { warnSwallowed, type SyncHandlerContext } from './handlerContext.js';
 import { classifySyncError } from '../queue/errorClassifier.js';
@@ -940,6 +940,15 @@ export async function handleFreshEvent(ctx: SyncHandlerContext, event: FreshSync
           }
           if (descToUpdate !== undefined && (uploaded.length || descToUpdate.includes('[Image: '))) {
             const built = await buildJiraDescriptionAdf(descToUpdate, uploaded, link.jiraIssueKey, jiraClient);
+            if (hasMediaSingle(built)) descriptionAdf = built;
+          }
+        } else if (typeof descToUpdate === 'string' && descReadTarget && /<img\b/i.test(descToUpdate)) {
+          // Images off transfers nothing, but an image the registry ties to a Jira copy (for a Jira-origin pair the
+          // source image) stays that copy's media node while Jira shows it, instead of `[Image: <alt>]` text (JFSHD-146).
+          const tied = tiedImagesAsPlaceholders(descToUpdate, registryTiedCopy(ctx.db, link, descReadTarget, ticket));
+          if (tied !== descToUpdate) {
+            descToUpdate = tied;
+            const built = await buildJiraDescriptionAdf(descToUpdate, [], link.jiraIssueKey, jiraClient);
             if (hasMediaSingle(built)) descriptionAdf = built;
           }
         }

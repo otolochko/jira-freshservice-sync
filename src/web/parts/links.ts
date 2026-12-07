@@ -526,6 +526,69 @@ export function linksPart(api: ApiClient) {
       }
     },
 
+    /**
+     * Whether the forced resync of one pair (`POST /api/integrations/:id/links/:linkId/resync`, sent without a
+     * direction) is offered: never in the states the route refuses (Project Pitfalls §13). Pure: the rule is looked
+     * up in the already loaded integrations.
+     */
+    linkResyncOffered(link: LinkRow): boolean {
+      const rule = (this.integrations || ([] as IntegrationRule[])).find((i: IntegrationRule) => i.id === link.integrationId);
+      if (!rule || !rule.enabled || !rule.jiraConnectionId || !rule.freshConnectionId) return false;
+      if (link.state === 'NEEDS_REVIEW' || link.state === 'MISSING_REMOTE' || link.missingRemote) return false;
+      const pending = (link.pending || []).map(p => p.kind);
+      if (pending.includes('NEEDS_REVIEW') || pending.includes('CREATION_RECOVERY') || pending.includes('JIRA_DESCRIPTION')) return false;
+      // Without a direction a pending Jira status diverts to an unforced Freshworks -> Jira run, except on a
+      // JIRA_TO_FRESH rule, where the route refuses until the next ordinary Jira -> Freshworks run.
+      return !(rule.direction === 'JIRA_TO_FRESH' && (pending.includes('POST_CREATE') || pending.includes('JIRA_TRANSITION')));
+    },
+
+    /**
+     * Queues a forced resync of one pair (the rule decides the direction) and tracks its job like a push.
+     * Leaving the Synced issues page or the Inbox bumps linkPushSeq, which silences a running loop.
+     */
+    async resyncPair(link: LinkRow): Promise<void> {
+      if (!this.linkResyncOffered(link) || this.linkPushes[link.id]?.busy) return;
+      const rule = (this.integrations || ([] as IntegrationRule[])).find((i: IntegrationRule) => i.id === link.integrationId)!;
+      const ticket = 'Freshworks ticket #' + link.freshTicketId;
+      const pendingStatus = (link.pending || []).some(p => p.kind === 'POST_CREATE' || p.kind === 'JIRA_TRANSITION');
+      const side = rule.direction === 'JIRA_TO_FRESH' || (rule.direction === 'BIDIRECTIONAL' && rule.conflictResolution === 'JIRA_WINS')
+        ? 'The rule copies Jira to Freshworks, so ' + link.jiraIssueKey + ' is written to the ticket.'
+        : rule.direction === 'FRESH_TO_JIRA' || rule.conflictResolution === 'FRESH_WINS'
+          ? 'The rule copies Freshworks to Jira, so the ticket is written to ' + link.jiraIssueKey + '.'
+          : 'Last change wins in this rule, so the record updated last is written to the other one (Jira on a tie).';
+      const question = pendingStatus
+        ? 'Resync ' + link.jiraIssueKey + ' and ' + ticket + '?\n\nA Jira status of this pair is still being written, so the ticket is checked against '
+          + link.jiraIssueKey + ' as in a scheduled check: only the pending status and the ticket fields changed since the last sync are written, under the rule\'s conflict policy.'
+        : 'Resync ' + link.jiraIssueKey + ' and ' + ticket + '?\n\n' + side
+          + ' Every mapped field is written again, also fields that did not change since the last sync. Operating hours do not apply.';
+      // Leaving the page while the dialog is open bumps linkPushSeq: then nothing is sent.
+      const seq = this.linkPushSeq;
+      if (!await this.askConfirm({
+        title: 'Resync this pair',
+        message: question,
+        details: (link.pending || []).map(item => this.linkPendingText(item)).filter(Boolean).map(text => 'Pending: ' + text),
+        confirmLabel: 'Resync',
+        tone: 'default'
+      }) || seq !== this.linkPushSeq) return;
+
+      const id = link.id;
+      this.linkPushes = { ...this.linkPushes, [id]: { busy: true, tone: '', text: '' } };
+      const finish = (outcome: LinkPushOutcome) => this.linkPushFinished(id, link.jiraIssueKey + ' / #' + link.freshTicketId, outcome);
+      try {
+        const res = await api.request('/api/integrations/' + encodeURIComponent(link.integrationId) + '/links/' + encodeURIComponent(id) + '/resync', { method: 'POST' });
+        if (seq !== this.linkPushSeq) return;
+        const data = await res.json().catch(() => ({}));
+        if (seq !== this.linkPushSeq) return;
+        if (!res.ok) throw new Error(data.error || 'Resync failed (HTTP ' + res.status + ')');
+        const tracked = await this.trackLinkJob(data.jobId, seq);
+        if (!tracked) return;
+        finish(this.linkPushOutcome(tracked.job, tracked.run, link));
+      } catch (e) {
+        if (seq !== this.linkPushSeq) return;
+        finish({ tone: 'failed', text: (e as Error).message });
+      }
+    },
+
     onLinksSearch(): void {
       clearTimeout(this.linksTimer ?? undefined);
       this.linksTimer = setTimeout(() => {

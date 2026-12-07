@@ -385,22 +385,66 @@ for (const platform of ['freshdesk', 'freshservice'] as const) {
     assert.doesNotMatch(text, /\[Image omitted\]/);
   });
 
-  // (d) known remainder (Project Pitfalls §3, JFSHD-104): with images off a genuine Freshworks edit writes the image as
-  // `[Image: <alt>]` text over the copy, as JFSHD-105 "Not covered (4)" does for Freshworks-origin pairs; for a Jira-origin
-  // pair that text replaces the source image. Pinned so a change of that behaviour is a deliberate one.
-  test(`Jira-origin pair: with images off a Freshworks text edit next to the image writes it as text (${platform}, known remainder)`, async t => {
+  // (d) JFSHD-146: with images off a genuine Freshworks edit transfers nothing, but the image the registry ties to the
+  // source attachment stays its media node (it was written as `[Image: X.png]` text before, the JFSHD-104 remainder).
+  test(`Jira-origin pair: with images off a Freshworks text edit next to the image is written once and keeps the source media node (${platform})`, async t => {
     const w = await world(t, { platform });
     const stored = await createdPair(w, platform);
     await assertNoEcho(w, 'after the creation');
     w.setRule({ syncInlineImages: false });
     const edited = stored.replace('marker', 'marker edited in Freshworks');
     Object.assign(w.ticket(), { description: edited, updated_at: '2026-12-06T12:00:00.000Z' });
+    assert.equal((await previewDescription(w)).changes, true, 'the preview shows the Freshworks edit');
     const result = await measure(w, w.pollFresh);
     assert.equal(result.jiraDescriptionWrites, 1, 'the edit is written once');
-    assert.equal(result.jiraUploads + result.freshUploads + result.requests, 0, 'nothing uploaded or downloaded');
-    const text = adfToText(w.issue().fields.description);
+    assert.ok(result.updatedFields.includes('description'), `description is in updatedFields: ${JSON.stringify(result.updatedFields)}`);
+    assert.deepEqual({ jiraUploads: result.jiraUploads, freshUploads: result.freshUploads, requests: result.requests, jiraAttachments: result.jiraAttachments },
+      { jiraUploads: 0, freshUploads: 0, requests: 0, jiraAttachments: 0 }, `nothing uploaded or downloaded: ${JSON.stringify(result.written)}`);
+    assert.match(adfToText(w.issue().fields.description), /marker edited in Freshworks/);
+    assertSourceMedia(w, 'after the edit');
+    assert.equal(String(w.ticket().description), edited, 'Freshworks keeps its tag');
+    await assertNoEcho(w, 'after the edit');
+    assert.equal((await previewDescription(w)).changes, false, 'the preview is quiet after the edit');
+    for (const round of [1, 2]) {
+      const jira = JSON.stringify(w.issue().fields.description);
+      assertQuiet(await measure(w, () => w.resyncLinkFromFresh()), `forced resync ${round} after the edit`);
+      assert.equal(JSON.stringify(w.issue().fields.description), jira, `forced resync ${round}: the Jira description is unchanged`);
+    }
+  });
+
+  // (d, §4) images off never brings back a copy the Jira description no longer shows: it becomes the copy's placeholder text.
+  test(`Jira-origin pair: with images off a Freshworks edit after the image was removed in Jira does not embed the copy again (${platform})`, async t => {
+    const w = await world(t, { platform });
+    const stored = await createdPair(w, platform);
+    await assertNoEcho(w, 'after the creation');
+    w.setRule({ syncInlineImages: false });
+    w.issue().fields.description = descriptionToAdf('<p>marker</p>');
+    const edited = stored.replace('marker', 'marker edited in Freshworks');
+    Object.assign(w.ticket(), { description: edited, updated_at: '2026-12-07T12:00:00.000Z' });
+    const result = await measure(w, w.pollFresh);
+    assert.equal(result.jiraDescriptionWrites, 1, 'the edit is written once');
+    assert.equal(result.jiraUploads + result.freshUploads + result.requests + result.jiraAttachments, 0, 'nothing uploaded or downloaded');
+    const doc = w.issue().fields.description;
+    assert.ok(!JSON.stringify(doc).includes(mediaUuid(JIRA_ATTACHMENT)), `the copy is not embedded again: ${adfToHtml(doc)}`);
+    const text = adfToText(doc);
     assert.match(text, /marker edited in Freshworks/);
-    assert.match(text, /\[Image: X\.png\]/, 'the image is written as text');
+    assert.match(text, /\[Image: X\.png\]/, 'the image is written as its placeholder text');
+  });
+
+  // (d) an image the registry does not tie (a new image added in Freshworks) is still written as text with images off.
+  test(`Jira-origin pair: with images off a Freshworks edit that adds an untied image keeps the source media node and writes the new one as text (${platform})`, async t => {
+    const w = await world(t, { platform });
+    const stored = await createdPair(w, platform);
+    await assertNoEcho(w, 'after the creation');
+    w.setRule({ syncInlineImages: false });
+    const edited = `${stored}<p>new <img src="https://images.example.invalid/new.png" alt="new-image"></p>`;
+    Object.assign(w.ticket(), { description: edited, updated_at: '2026-12-06T12:00:00.000Z' });
+    const result = await measure(w, w.pollFresh);
+    assert.equal(result.jiraDescriptionWrites, 1, 'the edit is written once');
+    assert.equal(result.jiraUploads + result.freshUploads + result.requests + result.jiraAttachments, 0, 'nothing uploaded or downloaded');
+    const doc = w.issue().fields.description;
+    assert.ok(JSON.stringify(doc).includes(`"id":"${mediaUuid(JIRA_ATTACHMENT)}"`), `the source media node is kept: ${adfToHtml(doc)}`);
+    assert.match(adfToText(doc), /\[Image: new-image\]/, 'the untied image is written as text');
   });
 }
 
