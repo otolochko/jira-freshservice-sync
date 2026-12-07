@@ -6,6 +6,16 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [2.0.0] - 2026-12-07
+
+### Highlights
+
+- **Concurrent Queue & Fair Scheduling** (`JFSHD-124`): Run up to `QUEUE_CONCURRENCY` (default `3`) jobs in parallel with four priority tiers (manual, polling, bulk resync, linked-record sweep), per-rule fair claiming, and non-failing lock-contention waits.
+- **Complete Rule Configuration & Pre-Save Checks** (`JFSHD-117`, `JFSHD-120`, `JFSHD-145`): All rule settings (user mappings, advanced options, subtask direction, option pickers) are now editable in the Setup Wizard, with draft rule preview, interactive JQL testing, non-blocking rule warnings, and paginated provider metadata.
+- **Custom Statuses, Multi-Step Jira Transitions & Typed Field Writes** (`JFSHD-106`, `JFSHD-107`, `JFSHD-144`): Support Freshworks custom statuses, per-row mapping directions, transition screen fields, multi-step Jira transition paths, schema-aware Freshworks → Jira field shaping, and one-way mirror catch-up.
+- **Templates, Filtered Labels ⟷ Tags & Timezone-Aware Schedules** (`JFSHD-110`, `JFSHD-112`): Creation-only title templates, customizable comment header templates, allowlist/denylist labels ⟷ tags merging that preserves target-only items, and IANA timezone operating schedules with custom working days and holiday exclusions.
+- **Operations, Diagnostics & Alerts** (`JFSHD-104`, `JFSHD-113`, `JFSHD-116`, `JFSHD-119`, `JFSHD-122`, `JFSHD-146`): Server-side Audit Logs search & CSV/JSON export, Link Inspector, single-pair forced **Resync**, Command Palette (`Ctrl+K` / `⌘K`), actionable error hints, Inbox creation rejection & retry, Local/UTC timestamps, and Microsoft Teams Workflows + Opsgenie/JSM alert channels.
+
 ### Added
 
 - **Forced resync of one pair**: `POST /api/integrations/:id/links/:linkId/resync` queues a forced resync of a single linked pair (every mapped field is written again) instead of resyncing every link of the rule, and returns the job id (`202 { jobId, queued }`; a resync of the pair that is already waiting is returned instead). An optional `direction` (`JIRA_TO_FRESH` or `FRESH_TO_JIRA`) chooses the side; without it the rule's resync choice applies. The job runs with manual priority. Pairs in creation recovery review, with a creation still being recovered or a record reported missing are refused, as is a direction that would fail on the pair's pending Jira work.
@@ -115,5 +125,6 @@ Initial public release of **Jira ⟷ Freshworks Sync Hub** — a self-hosted, bi
 - **Operations & Observability**: Web dashboard with 6-stage rule setup wizard, rule dry-run preview, bulk historical migration, Inbox for failing/blocked work, Maintenance Pause, Poll Now, scheduled online SQLite backups (plus optional off-site `rclone` sidecar), multi-channel failure alerts (Slack, Teams, Discord, Webhooks), `/api/health/details`, and Prometheus `/api/metrics`.
 - **Security Hardening**: HttpOnly `SameSite=Strict` session cookies, same-origin CSRF protection, IP login lockout, SSRF-safe attachment downloads, and redacted sync logs.
 
-[Unreleased]: https://github.com/otolochko/jira-freshservice-sync/compare/v1.0.0...HEAD
+[Unreleased]: https://github.com/otolochko/jira-freshservice-sync/compare/v2.0.0...HEAD
+[2.0.0]: https://github.com/otolochko/jira-freshservice-sync/compare/v1.0.0...v2.0.0
 [1.0.0]: https://github.com/otolochko/jira-freshservice-sync/releases/tag/v1.0.0
