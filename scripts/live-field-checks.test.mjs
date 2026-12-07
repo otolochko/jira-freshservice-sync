@@ -168,7 +168,10 @@ test('custom field normalizers compare the Freshworks value and the Jira value a
   assert.equal(byField('customfield_6').readJira({ customfield_6: '2026-12-04T00:00:00.000+0000' }), '2026-12-04T00:00:00.000Z');
   assert.deepEqual(read('customfield_7', { custom_fields: { cf_agent: '501' } }, { customfield_7: { accountId: '557058:aaaa', avatarUrls: {} } }), [501, '557058:aaaa']);
   assert.deepEqual(read('customfield_7', { custom_fields: { cf_agent: null } }, { customfield_7: null }), [null, '']);
-  assert.deepEqual(read('labels', { tags: ['b', 'a'] }, { labels: ['b', 'a'] }), ['a,b', 'a,b']);
+  // Only the labels of the run are compared: the new-item label the tags -> labels merge keeps (JFSHD-110) is ignored.
+  const own = `lt-${prefix.slice(-8)}`;
+  assert.deepEqual(read('labels', { tags: [`${own}-b`, `${own}-a`] }, { labels: [`${own}-b`, 'freshservice-integration', `${own}-a`] }), [`${own}-a,${own}-b`, `${own}-a,${own}-b`]);
+  assert.deepEqual(read('labels', { tags: [] }, { labels: ['freshservice-integration'] }), ['', '']);
 });
 
 test('custom field scenarios clear a single mapped user in between and name what cannot be checked', () => {

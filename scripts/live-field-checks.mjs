@@ -163,6 +163,8 @@ export function customFieldScenarios(rule, editmeta, { prefix = 'live-test', now
       return { ...entry, reason: 'A trigger filter for synced items names this field' };
     }
     let values;
+    // Labels the run did not write (such as the rule's new-item label, which the tags -> labels merge keeps, JFSHD-110) are not compared.
+    let ownLabel = () => true;
     if (type === 'option' || type === 'multiselect') {
       const options = (meta.allowedValues || []).filter(option => option?.value != null && option.disabled !== true).slice(0, 2);
       // A Freshworks multi select (or tags) holds a list.
@@ -186,6 +188,8 @@ export function customFieldScenarios(rule, editmeta, { prefix = 'live-test', now
     } else {
       // Freshdesk tags are at most 32 characters: the run's random suffix identifies them.
       const shortTag = `lt-${tag.slice(-8)}`;
+      const marker = fresh.key === 'tags' ? shortTag : tag;
+      ownLabel = label => String(label).toLowerCase().startsWith(`${marker}-`);
       const labels = fresh.key === 'tags' ? [[`${shortTag}-a`, `${shortTag}-b`], [`${shortTag}-c`]] : [`${tag}-a`, `${tag}-b`];
       values = labels.map(value => [value, sortedList(value)]);
     }
@@ -196,7 +200,7 @@ export function customFieldScenarios(rule, editmeta, { prefix = 'live-test', now
       mappings: values.map(([source, target]) => ({ source, target })),
       freshUpdate: value => fresh.kind === 'standard' ? { [fresh.key]: value } : { customFields: { [fresh.key]: value } },
       readFresh: ticket => normalizeFresh(read(ticket)),
-      readJira: fields => normalizeJira(fields?.[jiraField]),
+      readJira: fields => normalizeJira(type === 'labels' ? (fields?.[jiraField] || []).filter(ownLabel) : fields?.[jiraField]),
       // Freshworks -> Jira runs list Jira field ids; Jira -> Freshworks runs list standard fields or `customFields` as a whole.
       echoFields: { jira: [jiraField], fresh: mapping.direction === 'FRESH_TO_JIRA' || rule.direction === 'FRESH_TO_JIRA' ? [] : [fresh.kind === 'standard' ? fresh.key : 'customFields'] } };
   });
