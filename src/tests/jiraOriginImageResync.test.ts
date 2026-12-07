@@ -364,6 +364,27 @@ for (const platform of ['freshdesk', 'freshservice'] as const) {
     assert.equal((await previewDescription(w)).changes, false, 'the preview is quiet after the edit');
   });
 
+  // (c, §4) the tie never brings back a copy the Jira description no longer shows: the visibility guard of
+  // buildJiraDescriptionAdf embeds a placeholder only for an attachment the current Jira description shows.
+  test(`Jira-origin pair: a Freshworks edit after the image was removed in Jira does not embed the copy again (${platform}, syncInlineImages on)`, async t => {
+    const w = await world(t, { platform });
+    const stored = await createdPair(w, platform);
+    await assertNoEcho(w, 'after the creation');
+    // Jira drops the image (the attachment stays on the issue) before a Freshworks edit reaches it.
+    w.issue().fields.description = descriptionToAdf('<p>marker</p>');
+    const edited = stored.replace('marker', 'marker edited in Freshworks');
+    Object.assign(w.ticket(), { description: edited, updated_at: '2026-12-07T12:00:00.000Z' });
+    const result = await measure(w, w.pollFresh);
+    assert.equal(result.jiraDescriptionWrites, 1, 'the edit is written once');
+    assert.equal(result.jiraUploads + result.freshUploads + result.requests + result.jiraAttachments, 0, 'nothing uploaded or downloaded');
+    const doc = w.issue().fields.description;
+    assert.ok(!JSON.stringify(doc).includes(mediaUuid(JIRA_ATTACHMENT)), `the copy is not embedded again: ${adfToHtml(doc)}`);
+    const text = adfToText(doc);
+    assert.match(text, /marker edited in Freshworks/);
+    assert.match(text, /\[Image: X\.png\]/, 'the image is written as its placeholder text');
+    assert.doesNotMatch(text, /\[Image omitted\]/);
+  });
+
   // (d) known remainder (Project Pitfalls §3, JFSHD-104): with images off a genuine Freshworks edit writes the image as
   // `[Image: <alt>]` text over the copy, as JFSHD-105 "Not covered (4)" does for Freshworks-origin pairs; for a Jira-origin
   // pair that text replaces the source image. Pinned so a change of that behaviour is a deliberate one.

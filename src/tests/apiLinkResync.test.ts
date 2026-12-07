@@ -165,6 +165,17 @@ test('the link state gates of the push buttons refuse the resync without queuing
     assert.deepEqual(f.jobs(), []);
   }
 
+  // On a JIRA_TO_FRESH rule a resync without a direction runs forced from Jira too, so it is refused as well.
+  for (const metadata of [{ pendingJiraTransition: 'Done' }, { pendingPostCreate: true }] as SyncLinkMetadata[]) {
+    const oneWay = await fixture(t, { direction: 'JIRA_TO_FRESH' }, metadata);
+    for (const body of [undefined, { direction: 'JIRA_TO_FRESH' }]) {
+      const response = await oneWay.resync(body);
+      assert.equal(response.statusCode, 409, JSON.stringify([metadata, body]));
+      assert.match(response.json().error, /next scheduled Jira -> Freshworks sync/);
+    }
+    assert.deepEqual(oneWay.jobs(), []);
+  }
+
   const missing = await fixture(t);
   missing.db.setSyncLinkMissingRemote(LINK.id, { since: timestamp, error: 'HTTP 404' });
   const response = await missing.resync();

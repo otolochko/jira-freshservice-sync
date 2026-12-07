@@ -939,7 +939,10 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
   `JIRA_DESCRIPTION` unless the direction is `FRESH_TO_JIRA` (Jira → Freshworks throws "awaiting Jira description image
   recovery"; Freshworks → Jira finishes the repair), and `JIRA_TO_FRESH` while `POST_CREATE` or `JIRA_TRANSITION` is
   pending (§30). It reads only the link flags, never `needsCreationRecoveryReview`. Without a direction, the
-  `POST_CREATE` / `JIRA_TRANSITION` diversion of `resyncLink` applies (Freshworks → Jira, unforced, conflict policy).
+  `POST_CREATE` / `JIRA_TRANSITION` diversion of `resyncLink` applies (Freshworks → Jira, unforced, conflict policy),
+  except on a `JIRA_TO_FRESH` rule: there `resyncLink` does not divert and a forced Jira → Freshworks run does not hold
+  the status (`jiraStatusHeld`), so the route refuses that request too until the next ordinary Jira → Freshworks run
+  drops the flag.
 - **Why:** like a push, a resync that throws costs five attempts, a `FAILED` entry per attempt and alerts. The rule-wide
   resync has no such gates: it queues every link and lets the handlers refuse.
 - **Rule:** `GET /api/links` is a whitelist and read-only; its rows come from `linkRow` (`src/services/sync/linkRow.ts`),

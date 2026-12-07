@@ -1970,7 +1970,7 @@ export async function apiRoutes(
    * `forceFieldSync`, in the given direction or, without one, as the rule's resync chooses. A waiting resync job of the
    * pair is returned instead. The link state gates of the push buttons apply (Project Pitfalls §13): a pair in review,
    * with a creation still being recovered or with a record reported missing is refused, and so is a direction whose
-   * handler would throw on the pair's pending Jira work. Accepted while paused for maintenance; the job waits (§23).
+   * handler would throw on the pair's pending Jira work or copy its unfinished Jira status. Accepted while paused for maintenance; the job waits (§23).
    */
   fastify.post('/integrations/:id/links/:linkId/resync', async (req: FastifyRequest<{ Params: { id: string; linkId: string } }>, reply: FastifyReply) => {
     const direction = (req.body as { direction?: 'JIRA_TO_FRESH' | 'FRESH_TO_JIRA' } | undefined)?.direction;
@@ -1999,9 +1999,13 @@ export async function apiRoutes(
     if (metadata?.pendingJiraDescription && direction !== 'FRESH_TO_JIRA') {
       return reply.code(409).send({ error: 'A Jira description image repair of this pair is pending; resync it with direction FRESH_TO_JIRA, which finishes the repair' });
     }
-    // A forced run from Jira would copy the intermediate status of an unfinished transition path to Freshworks (§30).
-    if ((metadata?.pendingPostCreate || metadata?.pendingJiraTransition) && direction === 'JIRA_TO_FRESH') {
-      return reply.code(409).send({ error: 'A Jira status of this pair is still being written; resync it without a direction or with FRESH_TO_JIRA' });
+    // A forced run from Jira would copy the intermediate status of an unfinished transition path to Freshworks (§30). On a
+    // JIRA_TO_FRESH rule a run without a direction is one too (resyncLink diverts only rules that sync Freshworks -> Jira);
+    // there the next ordinary Jira -> Freshworks run drops the flag.
+    if ((metadata?.pendingPostCreate || metadata?.pendingJiraTransition) && (direction ?? rule.direction) === 'JIRA_TO_FRESH') {
+      return reply.code(409).send({ error: rule.direction === 'JIRA_TO_FRESH'
+        ? 'A Jira status of this pair is still pending; the next scheduled Jira -> Freshworks sync of the pair clears it, then resync it'
+        : 'A Jira status of this pair is still being written; resync it without a direction or with FRESH_TO_JIRA' });
     }
     const queued = db.enqueueLinkResync(rule.id, link, direction);
     if (!queued) return reply.code(409).send({ error: 'A resync of this pair in the other direction is already queued' });
