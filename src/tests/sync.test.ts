@@ -502,6 +502,8 @@ test('conflict suppression diagnostic uses integration.conflictResolution and fa
       }));
     }
     assert.equal(alerts[0].triggerSource, 'MANUAL');
+    // The event names no rule: the alert is routed by the rule of the pair's link (JFSHD-130).
+    assert.equal(alerts[0].integrationId, 'i');
   }
 });
 

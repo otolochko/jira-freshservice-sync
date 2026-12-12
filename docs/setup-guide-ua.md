@@ -162,7 +162,8 @@ docker compose exec jira-freshservice-sync sh
 | `MANAGEMENT_API_TOKEN` | Required unless using the local bypass | Management secret for `/login` dashboard sessions and `Authorization: Bearer` API requests |
 | `SESSION_TTL_HOURS` | `24` | Dashboard `HttpOnly` session cookie lifetime in hours (`1`–`168`) |
 | `QUEUE_CONCURRENCY` | `3` | How many queue jobs run at once (`1`–`10`). The jobs share each Jira or Freshworks site's rate limit, and each attachment transfer can hold up to 25 MB in memory, so lower it for low rate-limit plans (Jira Cloud Free, trial Freshworks plans) or small containers; `1` runs one job at a time |
-| `SETTINGS_ENCRYPTION_KEY` | Optional, recommended | A long random string such as one generated with `openssl rand -base64 48`. It encrypts stored Jira and Freshworks connection credentials in `connections.config` and notification configuration. Existing credentials are encrypted on the next startup. With a wrong or changed key, the service cannot start. If the key is lost, start without it, replace the connections that cannot be read on **Connections** and discard the alert destinations on **Notifications**, then start with a new key (see [Deployment](deployment.md#lost-encryption-key)). Keep a copy separate from database backups. |
+| `SETTINGS_ENCRYPTION_KEY` | Optional, recommended | A long random string such as one generated with `openssl rand -base64 48`. It encrypts stored Jira and Freshworks connection credentials in `connections.config` and notification configuration. Existing credentials are encrypted on the next startup. With a wrong key, the service cannot start; to change the key, use `SETTINGS_ENCRYPTION_KEY_PREVIOUS` below. If the key is lost, start without it, replace the connections that cannot be read on **Connections** and discard the alert destinations on **Notifications**, then start with a new key (see [Deployment](deployment.md#lost-encryption-key)). Keep a copy separate from database backups. |
+| `SETTINGS_ENCRYPTION_KEY_PREVIOUS` | — | Key rotation only. Put the new key in `SETTINGS_ENCRYPTION_KEY` and the old one here, then restart (with Docker Compose, `docker compose up -d --force-recreate`). At that start the stored credentials are re-encrypted with the new key and the log reports `Encryption key rotation complete`; remove the variable afterwards. Without `SETTINGS_ENCRYPTION_KEY`, the service cannot start. See [Deployment](deployment.md#rotating-the-encryption-key). |
 | `ALLOW_INSECURE_LOCAL` | `false` | Allows operation without a token or login only on `127.0.0.1`, `::1`, or `localhost` (development only) |
 | `ALLOW_CUSTOM_PROVIDER_HOSTS` | `false` | Set to `true` to allow Jira Data Center or other self-hosted/internal provider and webhook hosts |
 | `TRUST_PROXY` | — | Reverse proxy IP/CIDR list (comma-separated) or `true` when reachable only through a proxy, so failed-auth throttling sees real client IPs from `X-Forwarded-For` and HTTPS `Secure` cookies / `Origin` checks honor `X-Forwarded-Proto` |
@@ -182,7 +183,7 @@ Open the dashboard in a browser. Unless the local bypass is enabled, you will be
 Jira and Freshworks credentials are stored as named **connections** on the **Connections** tab. You can create several connections of each type, for example two Jira sites and both Freshservice and Freshdesk. Each integration selects one Jira connection and one Freshworks connection. Create the connections before the integration.
 
 > [!NOTE]
-> Earlier versions had a single Jira and Freshworks configuration pair in **Settings**. Those legacy settings are not read or migrated after an upgrade. The `jira_config` and `fresh_config` database rows remain untouched, and startup does not check them against `SETTINGS_ENCRYPTION_KEY`. Create connections again and assign them to existing integrations. Until then, polling skips those integrations and **Settings → Scheduled Sync** shows `No Jira/Freshworks connection assigned`.
+> Earlier versions had a single Jira and Freshworks configuration pair in **Settings**. Those legacy settings are not read or migrated after an upgrade. The `jira_config` and `fresh_config` database rows are kept, and startup never fails because of them, whatever key they were encrypted with. Create connections again and assign them to existing integrations. Until then, polling skips those integrations and **Settings → Scheduled Sync** shows `No Jira/Freshworks connection assigned`.
 
 ### 5.1 Step 1 — Jira connection
 
@@ -257,7 +258,13 @@ When using the API, pass `jiraConnectionId` and `freshConnectionId` from `GET /a
 
 Go to **Notifications** and click **Add destination**. Enter a name, channel, webhook URL (or, for Opsgenie, API key and region), enabled state and error filter. After saving, the notification appears in the list. Each entry can be edited, deleted or tested. When editing, leaving the URL or API key blank keeps the saved value only if the channel stays the same. If you change channels, enter the new channel's webhook URL or Opsgenie API key.
 
-An existing configuration with a saved webhook is automatically migrated to one entry. You can create several entries, including multiple entries for one provider. All matching enabled entries receive notifications independently. Jira and Freshworks connections are configured on **Connections**, while polling status remains in **Settings**.
+An existing configuration with a saved webhook is automatically migrated to one entry. You can create several entries, including multiple entries for one provider. All enabled entries that match a failure (error filter and routing, below) receive notifications independently. Jira and Freshworks connections are configured on **Connections**, while polling status remains in **Settings**.
+
+Routing decides which failures an entry receives. In the editor, under **Sync rules**, tick the rules whose failures the entry should receive. With no rule ticked it receives the failures of every sync rule; the line under the checkboxes says which case applies (`No rule ticked: failures of every sync rule are sent` or `Only failures of the 2 ticked rules are sent`). **System alerts (server crash, failed database backup)** is ticked by default and covers the alerts that belong to no sync rule; untick it for an entry that should receive rule failures only. The editor has no setting for an entry that receives only system alerts, because no ticked rule means every rule. In the list, each entry shows its routing, for example `Every sync rule · system alerts` or `2 sync rules · no system alerts`.
+
+Deleting a sync rule does not change the entries that had it ticked. The rule stays in the editor as a ticked **Deleted rule** box until you untick it, and an entry whose ticked rules were all deleted shows `No existing sync rule (its rules were deleted)` and receives no rule failures. Rules created by importing an export have new IDs, so tick them again.
+
+For **Generic HTTP webhook (JSON POST)** the editor also has **Signing secret (optional)**: 16 to 256 printable ASCII characters without spaces. With a secret, every request to the webhook, test alerts included, carries the headers `X-SyncHub-Timestamp` (Unix time in seconds) and `X-SyncHub-Signature` (`sha256=` and the lowercase hex HMAC-SHA256, keyed with the secret, of the timestamp, a dot and the raw request body). The receiver computes the same value over the raw body bytes, compares it in constant time, and rejects timestamps older than about five minutes. The secret is never shown again: the list marks the entry `signed`, and when editing, an empty field keeps the saved secret. A saved secret can be replaced but not removed; to stop signing, add the entry again without one. Changing the channel drops the secret.
 
 If the saved entries cannot be read (for example, they were saved encrypted and the service now runs without `SETTINGS_ENCRYPTION_KEY`), no failure alert is sent. **Notifications** then shows `Alert destinations cannot be read, so no failure alert is sent: …` with **Discard saved destinations**, and adding an entry is disabled until they are discarded; the health status and the Inbox report it as well. Start the service with the key they were saved with, or discard them and add them again.
 
@@ -348,6 +355,27 @@ curl -X POST http://localhost:3000/api/notifications \
   }'
 ```
 
+**Generic HTTP webhook**
+
+The routing and the signing secret are also set through the API: `integrationIds` holds rule `id` values from `GET /api/integrations` (omitted or empty means every rule), `includeSystemAlerts` defaults to `true`, and `signingSecret` is accepted for `GENERIC_WEBHOOK` only. Responses never contain the secret, only `signingSecretConfigured`.
+
+```bash
+curl -X POST http://localhost:3000/api/notifications \
+  -H "Authorization: Bearer $MANAGEMENT_API_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "name": "Service desk webhook",
+    "enabled": true,
+    "channel": "GENERIC_WEBHOOK",
+    "webhookUrl": "https://alerts.example.com/sync-hub",
+    "signingSecret": "replace-with-a-long-random-secret",
+    "integrationIds": ["RULE_ID"],
+    "includeSystemAlerts": false,
+    "notifyOnFailure": true,
+    "notifyOnPermanentFailOnly": true
+  }'
+```
+
 To test an entry, use its test button or its `id` from the creation response or `GET /api/notifications`.
 
 ```bash
@@ -356,7 +384,7 @@ curl -X POST "http://localhost:3000/api/notifications/$NOTIFICATION_ID/test" \
 ```
 
 > [!NOTE]
-> Duplicate suppression for two minutes and a limit of 10 notifications per 10 minutes apply separately to each entry. The older `/api/settings/notifications` and `/api/notifications/test` endpoints remain compatible with the first configuration. Use `/api/notifications` to manage all entries.
+> Duplicate suppression for two minutes and a limit of 10 notifications per 10 minutes apply separately to each entry; a failure that an entry's routing excludes does not count toward them. The older `/api/settings/notifications` and `/api/notifications/test` endpoints remain compatible with the first configuration. Use `/api/notifications` to manage all entries.
 
 ---
 
@@ -536,7 +564,7 @@ curl -X POST http://localhost:3000/api/migration/dry-run \
 |---|---|
 | **Management token** | `MANAGEMENT_API_TOKEN` protects the management API. The health check remains public. |
 | **Timing-safe comparison** | `crypto.timingSafeEqual()` protects against timing attacks. |
-| **Credentials** | Connection `apiToken` and `apiKey` values are not returned by the API. `connections.config` and the alert destinations are encrypted in the database when `SETTINGS_ENCRYPTION_KEY` is set; values saved without the key are encrypted at the next start with it. |
+| **Credentials** | Connection `apiToken` and `apiKey` values are not returned by the API. `connections.config` and the alert destinations are encrypted in the database when `SETTINGS_ENCRYPTION_KEY` is set; values saved without the key are encrypted at the next start with it. A generic webhook's signing secret is stored with its destination and is never returned. To change the key, start once with the new key in `SETTINGS_ENCRYPTION_KEY` and the old one in `SETTINGS_ENCRYPTION_KEY_PREVIOUS`: that start re-encrypts the stored credentials with the new key (see [Deployment](deployment.md#rotating-the-encryption-key)). |
 | **Dashboard sessions** | `POST /api/login` issues an `HttpOnly`, `SameSite=Strict` session cookie (`sync_hub_session`, `Secure` over HTTPS) backed by SHA-256 hashes in SQLite for `SESSION_TTL_HOURS` (default 24h); `POST /api/logout` revokes it. |
 | **HTTPS** | Use a reverse proxy for TLS in production. |
 | **Non-root container** | Docker runs as `node` with UID 1000. |
@@ -553,7 +581,7 @@ The service backs up its database automatically (default: every 24 hours, keepin
 
 - **Off-site copies:** start the rclone sidecar (`docker compose --profile offsite up -d`) to copy backups to Google Drive or OneDrive. See [Deployment](deployment.md#off-site-copies-with-rclone).
 - **Restore:** a manual procedure; read the duplicate warning first. See [Deployment](deployment.md#restore-procedure).
-- **Encryption key:** keep `SETTINGS_ENCRYPTION_KEY` backed up separately; a backup is unreadable for credentials without it. If the key is lost, see [Deployment](deployment.md#lost-encryption-key).
+- **Encryption key:** keep `SETTINGS_ENCRYPTION_KEY` backed up separately; a backup is unreadable for credentials without it. If the key is lost, see [Deployment](deployment.md#lost-encryption-key). After a key rotation, the backups made before it still hold the credentials under the old key: restoring one needs the old key in `SETTINGS_ENCRYPTION_KEY_PREVIOUS`. If the old key was compromised, delete those backups, off-site copies included, and replace the Jira, Freshworks and alert credentials themselves. See [Deployment](deployment.md#rotating-the-encryption-key).
 
 Manual hot backup from the host:
 
@@ -602,7 +630,9 @@ npx tsx --test src/tests/resilienceVerification.test.ts          # Error handlin
 | `ALLOW_INSECURE_LOCAL rejected` | Use `HOST=127.0.0.1` or `HOST=localhost`. |
 | `better-sqlite3` does not compile | Install `python3`, `make` and `g++`. |
 | Port is in use | Change `PORT` in `.env`. |
-| `Stored credentials could not be decrypted; check SETTINGS_ENCRYPTION_KEY` | The key is not the one the connections or alert destinations were saved with. Start with the original key. If it is lost, follow [Deployment](deployment.md#lost-encryption-key). |
+| `Stored credentials could not be decrypted; check SETTINGS_ENCRYPTION_KEY` | The key is not the one the connections or alert destinations were saved with. Start with the original key. To change the key, keep the new one and put the original in `SETTINGS_ENCRYPTION_KEY_PREVIOUS` (see [Deployment](deployment.md#rotating-the-encryption-key)); with Docker Compose, recreate the container (`docker compose up -d --force-recreate`), because a plain `docker compose restart` keeps the old environment. If the original key is lost, follow [Deployment](deployment.md#lost-encryption-key). |
+| `Stored credentials could not be decrypted; check SETTINGS_ENCRYPTION_KEY and SETTINGS_ENCRYPTION_KEY_PREVIOUS` | Neither key is the one a connection or the alert destinations were saved with. Nothing was changed. Correct `SETTINGS_ENCRYPTION_KEY_PREVIOUS` to the key they were saved with and start again. If that key is lost, follow [Deployment](deployment.md#lost-encryption-key). |
+| `SETTINGS_ENCRYPTION_KEY_PREVIOUS is set without SETTINGS_ENCRYPTION_KEY; set the new key in SETTINGS_ENCRYPTION_KEY, or remove both` | A previous key needs a current one. Set the new key in `SETTINGS_ENCRYPTION_KEY`, or leave both variables empty to start without a key. |
 
 ### Synchronization does not work
 

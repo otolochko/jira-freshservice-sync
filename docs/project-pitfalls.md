@@ -1782,7 +1782,9 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
   throws `NotificationsUnreadableError` (`Alert destinations cannot be read, so no failure alert is sent: ` followed by the
   key or the not-valid next step, both naming Discard on the Notifications tab) and writes nothing when the value is `enc:v1:`
   while no key is set, cannot be decrypted or parsed, or has another shape (an element that is not an object with a
-  string `id`, a `webhookUrl` or an `apiKey` that is not a string). `AlertService.sendFailureAlert` never rejects: when the destinations
+  string `id`; a `webhookUrl`, an `apiKey` or a `signingSecret` that is not a string; `integrationIds` that are not an
+  array of strings, because routing reads the list as it is stored: a string would match by substring, and a number or
+  an object would count as an empty list, which means every rule, §38). `AlertService.sendFailureAlert` never rejects: when the destinations
   cannot be loaded it logs the reason once (`console.error`, again only after they loaded in between) and returns false.
   `AppDatabase.notificationsReadError()` reads without writing (the legacy upgrade in `getNotifications` writes) for health
   (one problem, area `alerts`) and the Inbox (system item `ALERTS_UNREADABLE`, severity error), also while paused.
@@ -1790,6 +1792,14 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
   the message (a `preHandler`, before anything is read or written; the destinations cannot become unreadable while the
   service runs), and `POST /api/notifications/discard` replaces them with none (409 while they can be read). The Notifications tab
   shows the message with `Discard saved destinations` and disables Add destination.
+- **Rule:** the start with a key is the one reader that stops on a value it cannot decrypt, and it stops whole.
+  `AppDatabase.encryptStoredSecrets` checks every `connections.config` value and `notification_config` against the key
+  and throws the fixed `Stored credentials could not be decrypted; check SETTINGS_ENCRYPTION_KEY`. A key rotation (§39)
+  keeps this: when such a value decrypts with neither the current nor the previous key, the start is refused with the
+  same text followed by ` and SETTINGS_ENCRYPTION_KEY_PREVIOUS`, and the one transaction rolls back, so no stored value
+  is changed. The legacy rows `jira_config` and `fresh_config`, which nothing reads, never stop a start, with or without
+  a previous key: one that no given key decrypts is left as it is. A start without a key decrypts nothing, and the rules
+  above apply.
 - **Why:** JFSHD-139: one connection whose configuration could not be read (the realistic trigger is removing
   `SETTINGS_ENCRYPTION_KEY`) threw out of the polling loop, so no later rule was polled; it made the jobs of its rule use
   their attempts and fail with an alert, and, through the same-site check, failed the creations, manual links, intent
@@ -1827,9 +1837,11 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
   submitted secret only, the scoped-token cloud ID, and the concurrent repair, deletion and new records during
   verification; a rule saved disabled, the enabled 409, the type error first), `src/tests/unreadableNotifications.test.ts`
   (the list, the 409 of every other notification route and the discard; `KEY_MISSING`, `DAMAGED` and other shapes left
-  unwritten and unquoted; the legacy upgrade; `sendFailureAlert` resolving false and logging once; the health problem
+  unwritten and unquoted, also a `signingSecret` that is not a string and `integrationIds` that are not an array of
+  strings; the legacy upgrade; `sendFailureAlert` resolving false and logging once; the health problem
   and Inbox item, also while paused; a sync handler keeping its own error), `src/tests/settingsEncryption.test.ts` (a new
-  key after a lost one, the unread legacy rows not checked), `src/tests/dashboardConnections.test.ts` (the card, the
+  key after a lost one, the unread legacy rows never stopping a start, also during a key rotation; a rotation refused
+  and every row left as it was when a value that is read decrypts with neither key), `src/tests/dashboardConnections.test.ts` (the card, the
   replacement dialog, its request and confirmation, the pickers), `src/tests/dashboardAlerts.test.ts` (the reason, Add
   destination disabled, the discard), `src/tests/dashboardWriteSafety.test.ts` (the replacement and discard requests and their
   confirmations), `src/tests/dashboardInbox.test.ts` (`ALERTS_UNREADABLE` opens Notifications, the Notifications tab reloads on entry,
@@ -2335,22 +2347,45 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
 
 ## 34. Alert destination secrets never leave the server and never cross channel types
 
-- **Rule:** every secret field of an alert destination (`webhookUrl`, and `apiKey` of an `OPSGENIE` destination) is
+- **Rule:** every secret field of an alert destination (`webhookUrl`, `apiKey` of an `OPSGENIE` destination, and
+  `signingSecret` of a `GENERIC_WEBHOOK` destination, JFSHD-130) is
   stripped by `safeNotification` and replaced by `<field>Configured` and `<field>Masked` (`webhookUrl: ''`, `apiKey: ''`);
   no notification response (list, create, update, test errors, legacy settings routes) contains a raw secret, and error
-  texts never quote one. A blank secret on `PUT /api/notifications/:id` keeps the stored one only when the stored record
+  texts never quote one. The signing secret is the exception to the pair: a response has `signingSecretConfigured` only,
+  with no `signingSecret` key and no masked form, because it is an HMAC key: its last characters are key material, and
+  they identify nothing an operator needs beyond the fact that a secret is saved. A blank secret on `PUT /api/notifications/:id` keeps the stored one only when the stored record
   has the same channel (a blank `apiKey` needs a stored `OPSGENIE` record, a blank `webhookUrl` a stored record of the
   same webhook channel, so a `TEAMS` connector URL never becomes a `TEAMS_WORKFLOW` destination; otherwise 400
   `Opsgenie API key is required` / `Webhook URL is required`). Switching the channel type drops the other type's
   secret (`apiKey` and `opsgenieRegion` removed for webhook channels, `webhookUrl` `''` for `OPSGENIE`). The legacy
   `POST /api/settings/notifications` still keeps a blank URL across webhook channels (it has no Opsgenie channel).
+- **Rule (signing secret):** only a `GENERIC_WEBHOOK` destination ever stores a `signingSecret`: create and update leave
+  it out for every other channel, so a channel switch drops it and switching back does not bring it back. On
+  `PUT /api/notifications/:id` a blank one keeps the stored secret only when the stored record and the update are both
+  `GENERIC_WEBHOOK`, and a new value replaces it. The legacy `POST /api/settings/notifications` rewrites the first
+  destination from its five fields, so it drops a stored `signingSecret` (as it drops `apiKey` and `opsgenieRegion`),
+  also when the channel stays `GENERIC_WEBHOOK`: the destination is unsigned afterwards. The value is never trimmed
+  (both sides must hold the same bytes), and a refused string answers 400 with the fixed `Signing secret must be 16 to 256
+  printable ASCII characters without spaces`, which never quotes it. It is stored inside `notification_config`, so it
+  is encrypted at rest with the other two secrets.
 - **Why:** a secret returned to the browser can leak through screenshots, logs and shared sessions, and a secret kept
   across channel types would send alerts, or an Opsgenie key, to the wrong destination with stale credentials. The
   Opsgenie alias is a hash of the entity and error key, so it exposes neither the key nor the record text beyond the
-  alert itself.
-- **Check:** `src/tests/teamsWorkflowOpsgenie.test.ts` and `src/tests/apiSurface.test.ts` assert that no raw key or webhook
-  URL appears in any notification response, that a blank key is kept only for an `OPSGENIE` record, and that a type
-  switch drops the other secret.
+  alert itself. Whoever reads a signing secret can sign requests that the receiver accepts as coming from the hub, and
+  one kept across a channel switch would come back into use unseen when the destination is later made a generic webhook
+  again, for whatever URL it has by then.
+- **Check:** `src/tests/teamsWorkflowOpsgenie.test.ts` and `src/tests/apiSurface.test.ts` assert that no raw key, webhook
+  URL or signing secret appears in any notification response, that a blank key is kept only for an `OPSGENIE` record, and that a type
+  switch drops the other secret. `src/tests/notificationRouting.test.ts` (JFSHD-130): no response of create, list, read
+  or update, nor of the legacy route, carries the signing secret or any key other than `signingSecretConfigured`; a blank
+  one keeps it, a new one replaces it and a channel change drops it for good; only a generic webhook stores one on
+  create; the fixed 400 on create and update; the legacy route dropping it; with an encryption key the database file
+  holds neither the secret nor the webhook URL. `src/tests/dashboardAlerts.test.ts`: the secret is sent only for a
+  generic webhook, an edit never shows it, and a refusal never repeats the typed value.
+- **Known remainders:** a blank value never removes a saved signing secret (it is dropped only by a channel change or
+  the legacy settings route, see the rule above): to stop signing, delete the destination
+  and add it again without one (a receiver that does not verify ignores the two headers). The format of `signingSecret`
+  is checked for every channel, although only `GENERIC_WEBHOOK` stores it.
 
 ## 35. Queue jobs run concurrently: claims, locks and reads
 
@@ -2635,3 +2670,130 @@ monitoring and Poll Now. Configuration: docs/configuration.md §3.12; evaluation
   windows, DST spring-forward and fall-back dates, `nextAvailable` strictly later and allowed, persistence),
   `src/tests/pollNow.test.ts` (the 409 reason). When changing the module, run the
   suite and check that every `nextAvailable` it returns is allowed by `isWithinSchedule`.
+
+## 38. Alert routing fails closed: nothing widens a destination
+
+An alert destination (JFSHD-130) can be limited to the failures of some sync rules (`integrationIds`) and can leave out
+system alerts (`includeSystemAlerts: false`). Configuration: docs/configuration.md §2.3; routes: docs/api-reference.md
+(Saved Failure Alert Notifications).
+
+- **Rule (one predicate):** `isRouted` in `src/services/notifications/alertService.ts` is the only routing decision. An
+  alert with `integrationId` is a rule failure: a destination receives it when its `integrationIds` is omitted or empty
+  (every sync rule) or contains the id. An alert without one is a system alert (`Sync server crashed`, `Database backup
+  failed`, and the alert of a queue job whose payload names no rule): a destination receives it unless
+  `includeSystemAlerts` is `false`. `sendFailureAlert` checks it after the `enabled`, configured, `notifyOnFailure` and
+  `notifyOnPermanentFailOnly` filters and before the deduplication and the budget of 10 alerts per 10 minutes, so an
+  alert routed elsewhere takes no deduplication slot, uses no budget and is not counted as suppressed for that
+  destination. The test alert ignores routing.
+- **Rule (a rule failure passes `integrationId`):** every `sendFailureAlert` call that reports the failure of a rule
+  passes the rule's id: both handlers (`failedIntegrationId` in `jiraToFresh.ts` and `freshToJira.ts`), the three queue
+  worker alerts (`job.payload.integrationId`, when it is a string) and `Polling discovery repeatedly failed` in
+  `src/server.ts`. A new call that leaves it out sends a system alert: it reaches every destination that has system
+  alerts on, whatever its rule list, and no destination that has them off. The deduplication key and the Opsgenie alias
+  are unchanged: both are built from `entityKey` and the error text, and `integrationId` is in neither.
+- **Rule (no write widens a destination):** an empty list means every rule, so nothing empties or drops a list on its
+  own. `PUT /api/notifications/:id` replaces the record, but `integrationIds` and `includeSystemAlerts` omitted from the
+  body keep their stored values (`notificationSchema` gives them no default); only an explicit `[]` returns a
+  destination to every rule. The legacy `POST /api/settings/notifications`, whose body has neither field, keeps both for
+  the first destination (`AppDatabase.setNotificationConfig`). Deleting a sync rule does not remove its id from the
+  destinations: the id that stays matches nothing, while removing the last id of a list would turn one team's channel
+  into a channel for every rule. Ids are not checked against the existing rules on save. Every notification record in
+  a response carries `integrationIds` (`[]` when unset) and `includeSystemAlerts` (`true` when unset), and the dashboard
+  sends both on every save. Stored `integrationIds` that are not an array of strings make the destinations unreadable
+  instead of being read loosely (§25). A change of the routing as it applies, like a change of
+  `signingSecret`, resets the destination's deduplication and budget (the fingerprint in `refreshDestinations`); storing
+  a default (`[]`, `true`) or the same ids in another order is not a change.
+- **Why:** a destination limited to one team's rules must not show that team the record keys and error text of other
+  rules. Every default that reads a missing value as "all" breaks that without an error: a dashboard loaded before the
+  upgrade or a script that saves the destination without the new fields, the legacy route, or a cleanup of a deleted
+  rule's id. A destination that went silent is visible on the Notifications tab; a widened one is noticed only when
+  someone reads a failure that was not meant for them. Routing runs before the budget so that the failures of one rule
+  cannot use up the budget of destinations that never receive them.
+- **Check:** `src/tests/alertService.test.ts` (a rule failure only to destinations routed to that rule or to every rule;
+  a system alert unless the destination excludes them; an alert routed elsewhere using no deduplication slot or budget
+  and not reported as suppressed; a changed rule list, system-alert switch or signing secret resetting the
+  deduplication), `src/tests/notificationRouting.test.ts` (ids trimmed and deduplicated, a destination without routing
+  answering the defaults and storing neither field, `PUT` keeping omitted routing and replacing only the field it
+  sends, an id without a rule accepted, the legacy route keeping the routing, delivery only to the routed destinations
+  and a deleted rule's id left in place), `src/tests/unreadableNotifications.test.ts` (the stored shapes),
+  `src/tests/dashboardAlerts.test.ts` (the routing sent on every save, an unticked list as `[]`, the rule options with
+  unreadable and deleted rules, the line under the checkboxes, the summary of a saved destination, the markup) and
+  `src/tests/dashboardInbox.test.ts` (entering the Notifications tab reloads the rule list). When adding a
+  `sendFailureAlert` call, decide whether it is a rule failure and pass `integrationId` if so.
+- **Known remainders:**
+  - A destination that receives only system alerts has no setting of its own: an empty list means every rule. A list
+    whose ids all match no rule has that effect (see the next remainder).
+  - A destination whose listed rules were all deleted receives no rule failures. Only its line on the Notifications tab
+    says so (`No existing sync rule (its rules were deleted)`, and the editor lists each such id as `Deleted rule` so it
+    can be unticked); health, the Inbox and metrics do not report it.
+  - An imported rule gets a new id (the export leaves the id out), so routing to a rule does not survive an export and
+    import; tick the new rule again.
+  - The delete confirmation's warning `This is the only enabled alert destination` counts enabled destinations only: it
+    does not appear for the only destination that receives a given rule's failures or the system alerts while another
+    enabled destination exists.
+  - Unticking a rule and ticking it again can leave the same ids in another order, which the editor counts as a change:
+    `Send test` of that destination stays disabled until the form is saved or cancelled. Nothing else depends on it.
+
+## 39. Encryption key rotation is all-or-nothing and happens only at startup
+
+`SETTINGS_ENCRYPTION_KEY_PREVIOUS` (JFSHD-130) makes one start re-encrypt the stored credentials from an old key to the
+key in `SETTINGS_ENCRYPTION_KEY`. Operator procedure and backups: docs/deployment.md (Rotating the encryption key);
+storage: docs/database.md (Encryption at Rest).
+
+- **Rule (one startup step, key by key):** the rotation is part of `AppDatabase.encryptStoredSecrets`, the step that
+  already encrypts plaintext at a start with a key. The previous key is the `AppDatabase` option
+  `previousEncryptionKey`; only `src/server.ts` reads the environment variable. Both keys are trimmed, and a blank one
+  counts as unset. The step visits the settings rows `jira_config`, `fresh_config` and `notification_config` and then
+  the `config` of every connection, and treats each value in this order: plaintext is encrypted with the current key; a
+  value the current key decrypts is left as it is; a value the previous key decrypts is re-encrypted with the current
+  key and counted; a value neither key decrypts throws. The previous key is derived only when a value reaches the
+  third case, so a variable left set costs later starts nothing, and a previous key equal to the current one rewrites
+  nothing.
+- **Rule (all or nothing):** the step is one transaction. With a previous key, a connection or `notification_config`
+  that neither key decrypts makes the constructor throw the fixed `Stored credentials could not be decrypted; check
+  SETTINGS_ENCRYPTION_KEY and SETTINGS_ENCRYPTION_KEY_PREVIOUS`: the transaction rolls back, no stored value is changed
+  (not even the plaintext values of that start) and the service does not start. Without a previous key the text is, as
+  before, `Stored credentials could not be decrypted; check SETTINGS_ENCRYPTION_KEY`. The legacy rows `jira_config` and
+  `fresh_config`, which nothing reads, never stop a start (JFSHD-142, §25): one that the previous key decrypts is
+  re-encrypted and counted, one that neither key decrypts is left untouched. `secure_delete` is on for the step and the
+  WAL is checkpointed with `TRUNCATE` after it, so the values under the old key stay in neither the database file nor
+  the WAL.
+- **Rule (a previous key needs a current one):** `SETTINGS_ENCRYPTION_KEY_PREVIOUS` without `SETTINGS_ENCRYPTION_KEY`
+  throws `SETTINGS_ENCRYPTION_KEY_PREVIOUS is set without SETTINGS_ENCRYPTION_KEY; set the new key in
+  SETTINGS_ENCRYPTION_KEY, or remove both` before the data directory or the database file is created or opened. With no
+  current key the old rows could only stay unreadable, and new ones would be stored in plaintext.
+- **Rule (reported, never quoted):** `AppDatabase.rotatedSecrets` is `null` when no previous key was given, otherwise
+  the number of values re-encrypted from it at this start. `src/server.ts` logs at `info`: above zero, `Encryption key
+  rotation complete: the stored credentials that were encrypted with SETTINGS_ENCRYPTION_KEY_PREVIOUS are now encrypted
+  with SETTINGS_ENCRYPTION_KEY; remove SETTINGS_ENCRYPTION_KEY_PREVIOUS` with the field `reencrypted`; at zero,
+  `SETTINGS_ENCRYPTION_KEY_PREVIOUS is set, but no stored credential is encrypted with it; remove it`. The three error
+  texts and both log lines are fixed: the caught decrypt error is discarded, and no message, log line or error carries
+  a key or stored text (§25).
+- **Rule (no command, no rotation under a running server):** do not add a CLI command or a route that rotates. A second
+  process on the database breaks "one server process per database" (the `AppDatabase` constructor returns `PROCESSING`
+  jobs to `PENDING` and fails running migrations), and a running server keeps the key it derived at its start: after a
+  rotation behind its back it could decrypt none of the rotated values and would write new ones with the old key.
+- **Why:** JFSHD-130: a start with a changed `SETTINGS_ENCRYPTION_KEY` was refused, so the only way to a new key was the
+  lost-key procedure, which enters every credential again. The `enc:v1:<iv>:<tag>:<ciphertext>` format carries no key
+  id, so the only way to tell which key wrote a value is to try them in order, and a value neither key decrypts cannot
+  be told apart from a damaged one. A rotation that stopped half way would leave a database that needs both keys with
+  nothing recording which value has which, hence one transaction. The start takes no backup of its own before a
+  rotation: it would be one more copy of every credential under the key that is being retired, left on disk after the
+  rotation; the operator creates one and decides how long it lives.
+- **Check:** `src/tests/settingsEncryption.test.ts` (every secret re-encrypted once, later starts changing nothing and
+  the old key alone refused afterwards; a mixed state of plaintext, new-key and old-key values with only the last
+  counted; a value that is read and that neither key decrypts refusing the start with every row as it was; a legacy row
+  under a lost key left alone and one under the previous key re-encrypted; a previous key without a current one refused
+  before the database is created; a blank previous key, a padded one and one equal to the current key; no value of the
+  old key left in the database file or its WAL) and `src/tests/serverLifecycle.test.ts` (both log lines with the
+  `reencrypted` count, the refusal without a current key before the database is created, and no key in the output).
+- **Known remainders:**
+  - Backups made before the rotation still hold the credentials under the old key, and they stay marked downloadable:
+    `BackupService.secretsEncrypted` sees only the `enc:v1:` prefix, not the key. To restore one, start with the new key
+    in `SETTINGS_ENCRYPTION_KEY` and the old one in `SETTINGS_ENCRYPTION_KEY_PREVIOUS`. After a key compromise the
+    rotation protects nothing the old key already encrypted: delete those backups and replace the provider credentials
+    themselves.
+  - A refused rotation still leaves the schema changes of that start applied: `initSchema` commits before the step
+    runs. Only the stored credentials are untouched.
+  - `scripts/test-live.mjs` decrypts the connections with `SETTINGS_ENCRYPTION_KEY` only, so a run between the edit of
+    its environment file and the restart that rotates fails with the decrypt text.

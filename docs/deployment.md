@@ -23,6 +23,7 @@ This guide details the deployment, configuration, and operation of the **Jira ‚ü
     - [Built-in backups](#built-in-backups)
     - [Off-site copies with rclone](#off-site-copies-with-rclone)
     - [Restore procedure](#restore-procedure)
+    - [Rotating the encryption key](#rotating-the-encryption-key)
     - [Lost encryption key](#lost-encryption-key)
   - [Database Size and VACUUM](#database-size-and-vacuum)
 
@@ -63,6 +64,7 @@ DB_PATH=./data/sync.db   # /app/data/sync.db in Docker
 LOG_LEVEL=info
 MANAGEMENT_API_TOKEN=<independent-random-secret>
 SETTINGS_ENCRYPTION_KEY=<optional-encryption-secret>
+# SETTINGS_ENCRYPTION_KEY_PREVIOUS=<old-encryption-secret>   # key rotation only: see "Rotating the encryption key"
 ALLOW_INSECURE_LOCAL=false
 
 # Optional overrides (defaults shown)
@@ -267,6 +269,7 @@ services:
       - SESSION_TTL_HOURS=${SESSION_TTL_HOURS:-24}
       - QUEUE_CONCURRENCY=${QUEUE_CONCURRENCY:-3}
       - SETTINGS_ENCRYPTION_KEY=${SETTINGS_ENCRYPTION_KEY:-}
+      - SETTINGS_ENCRYPTION_KEY_PREVIOUS=${SETTINGS_ENCRYPTION_KEY_PREVIOUS:-}
       - TRUST_PROXY=${TRUST_PROXY:-}
       - ALLOW_CUSTOM_PROVIDER_HOSTS=${ALLOW_CUSTOM_PROVIDER_HOSTS:-false}
       - RETENTION_COMPLETED_JOBS_HOURS=${RETENTION_COMPLETED_JOBS_HOURS:-24}
@@ -445,9 +448,9 @@ The service creates consistent online backups of the SQLite database (SQLite's b
 - **File names:** `sync-YYYYMMDDTHHMMSSZ.db` (UTC). A backup is written to a hidden `.sync-....db.tmp` file and renamed when complete, with mode `0600`; leftover temp files are removed at startup.
 - **Schedule:** enabled by default, every 24 hours, keeping the newest 7. A timer checks every 10 minutes (first check about 2 minutes after startup) and backs up when the newest backup is older than the interval.
 - **Rotation:** only the newest N files matching the naming pattern are kept; other files in the directory are never touched.
-- **Settings:** Settings tab, "Database backup" card (enable, interval 1-168 hours, keep 1-90, "Back up now", list of backups). Failures are logged and raise a "Database backup failed" alert through the configured alert channels.
+- **Settings:** Settings tab, "Database backup" card (enable, interval 1-168 hours, keep 1-90, "Back up now", list of backups). Failures are logged and raise a "Database backup failed" alert. It is a system alert: the alert destinations with **System alerts** ticked (the default) receive it.
 - **Download:** the dashboard offers downloads only when `SETTINGS_ENCRYPTION_KEY` is set. Without it the file would contain the Jira and Freshworks credentials in plaintext. Each file is checked on its own: a backup written before the key was set (any stored credential not `enc:v1:`) stays non-downloadable (403) even after the key is configured; it rotates out normally. Even with the key, the file still contains ticket data (field snapshots, sync logs) in plaintext, so treat it as confidential.
-- **Keep the encryption key separately:** with encryption on, a backup is useless without the same `SETTINGS_ENCRYPTION_KEY`. Store the key in a password manager, not only in the server's `.env`. If it is lost anyway, see [Lost encryption key](#lost-encryption-key).
+- **Keep the encryption key separately:** with encryption on, a backup is useless without the same `SETTINGS_ENCRYPTION_KEY`. Store the key in a password manager, not only in the server's `.env`. If it is lost anyway, see [Lost encryption key](#lost-encryption-key). A backup made before a key rotation needs the key of that time: see [Rotating the encryption key](#rotating-the-encryption-key).
 - **Same disk:** these backups protect against corruption and mistakes, not against losing the disk. Use the off-site copy below.
 
 Manual hot backup (fallback, for example before an upgrade):
@@ -510,7 +513,7 @@ Restoring is manual and replaces the whole database.
    sudo chown 1000:1000 data/sync.db
    chmod 600 data/sync.db
    ```
-4. Keep the same `SETTINGS_ENCRYPTION_KEY` as when the backup was made; with a different key the service refuses to start. If that key is lost, follow [Lost encryption key](#lost-encryption-key) after the restore.
+4. Keep the same `SETTINGS_ENCRYPTION_KEY` as when the backup was made; with a different key alone the service refuses to start. A backup made before a [key rotation](#rotating-the-encryption-key) holds the credentials under the old key: keep the new key in `SETTINGS_ENCRYPTION_KEY` and set the old one in `SETTINGS_ENCRYPTION_KEY_PREVIOUS`, and the first start re-encrypts the restored credentials with the new key. If the key of the backup is lost, follow [Lost encryption key](#lost-encryption-key) after the restore.
 5. Recommended: disable all integrations before the first start so nothing syncs until you have checked the state:
    ```bash
    sqlite3 data/sync.db "UPDATE integrations SET enabled = 0"
@@ -518,16 +521,50 @@ Restoring is manual and replaces the whole database.
 6. Start the service: `docker compose up -d`.
 7. Review links, the queue and the logs, then re-enable the integrations one at a time and watch the first polling cycles for duplicates.
 
+#### Rotating the encryption key
+
+To change `SETTINGS_ENCRYPTION_KEY` while the old key is still known, start the service once with both keys. There is no separate command: at that start, one transaction re-encrypts with the new key every stored credential that only the old key decrypts (each connection, the alert destinations, and the legacy `jira_config` / `fresh_config` rows). Values that the new key already decrypts are left as they are, and plaintext values are encrypted as at any start with a key. The downtime is that one restart. If the old key is lost, follow [Lost encryption key](#lost-encryption-key) instead.
+
+1. Create a backup: Settings tab, "Database backup" card, "Back up now". The service does not create one on its own before a rotation.
+2. In `.env`, put the new key in `SETTINGS_ENCRYPTION_KEY` and the old key in `SETTINGS_ENCRYPTION_KEY_PREVIOUS`. Store the new key in the password manager, and keep the old one there as long as backups made with it exist (see below).
+3. Recreate the container: `docker compose up -d --force-recreate jira-freshservice-sync`. A plain `docker compose restart` keeps the old environment, so the new values would not reach the process. The repository's `docker-compose.yml` passes both variables ([Docker Compose Orchestration](#docker-compose-orchestration)); a compose file copied from an earlier version needs the `SETTINGS_ENCRYPTION_KEY_PREVIOUS` line added. Without Docker, restart the process with both variables set.
+4. Check the log (`docker compose logs jira-freshservice-sync`) for `Encryption key rotation complete`.
+5. Remove `SETTINGS_ENCRYPTION_KEY_PREVIOUS` from `.env`. No further restart is needed for the rotation: a later start with the variable still set changes nothing.
+
+The start reports the result at log level `info` (the default `LOG_LEVEL`). Keys and stored values are never logged.
+
+| Log line | Meaning |
+|---|---|
+| `Encryption key rotation complete: the stored credentials that were encrypted with SETTINGS_ENCRYPTION_KEY_PREVIOUS are now encrypted with SETTINGS_ENCRYPTION_KEY; remove SETTINGS_ENCRYPTION_KEY_PREVIOUS` | The rotation is done. The `reencrypted` field is the number of stored values that were re-encrypted at this start. |
+| `SETTINGS_ENCRYPTION_KEY_PREVIOUS is set, but no stored credential is encrypted with it; remove it` | Nothing needed the previous key at this start: the rotation was done at an earlier start, or no stored value was encrypted with that key. Remove the variable. |
+| Neither line, and the service is running | `SETTINGS_ENCRYPTION_KEY_PREVIOUS` did not reach the process (a plain `docker compose restart`, or a compose file without the variable), or `LOG_LEVEL` is above `info`. |
+
+A start that cannot read a stored credential is refused. The message is printed to the log, the service does not start (with Compose the container keeps restarting and repeats the message), and no stored credential is changed: the transaction is rolled back.
+
+| Message | What to do |
+|---|---|
+| `Stored credentials could not be decrypted; check SETTINGS_ENCRYPTION_KEY and SETTINGS_ENCRYPTION_KEY_PREVIOUS` | A connection or the alert destinations are encrypted with a key that is neither of the two. Correct `SETTINGS_ENCRYPTION_KEY_PREVIOUS` to the key they were saved with and start again. If that key is lost, follow [Lost encryption key](#lost-encryption-key). |
+| `Stored credentials could not be decrypted; check SETTINGS_ENCRYPTION_KEY` | `SETTINGS_ENCRYPTION_KEY` is not the key a connection or the alert destinations were saved with, and no previous key reached the process. Set the old key in `SETTINGS_ENCRYPTION_KEY_PREVIOUS` (step 3 lists why it may not arrive), or put the old key back in `SETTINGS_ENCRYPTION_KEY`. |
+| `SETTINGS_ENCRYPTION_KEY_PREVIOUS is set without SETTINGS_ENCRYPTION_KEY; set the new key in SETTINGS_ENCRYPTION_KEY, or remove both` | The start is refused before the database is opened. Set the new key in `SETTINGS_ENCRYPTION_KEY`. To start without a key, leave both variables empty. |
+
+The legacy `jira_config` / `fresh_config` rows never stop a start: when neither key decrypts one, it is left untouched.
+
+Backups after a rotation:
+
+- **Older backups keep the old key.** Every backup made before the rotation (the files in `./data/backups`, downloaded files, off-site copies) still holds the credentials encrypted with the old key. To restore one, keep the new key in `SETTINGS_ENCRYPTION_KEY` and set the old key in `SETTINGS_ENCRYPTION_KEY_PREVIOUS` ([Restore procedure](#restore-procedure), step 4).
+- **A new backup:** use "Back up now" after the rotation so that a backup under the new key exists.
+- **After a key compromise:** the rotation does not protect what the old key already encrypted. Delete the backups made before the rotation, including the off-site copies (the rclone sidecar never deletes a remote copy because the local file is gone), and replace the provider credentials themselves: the Jira and Freshworks API tokens and keys of the connections and the webhook URLs and keys of the alert destinations.
+
 #### Lost encryption key
 
-Nothing encrypted with a lost `SETTINGS_ENCRYPTION_KEY` can be decrypted again, neither in the database nor in backups made with it; the credentials have to be entered again. Starting with a new key fails with `Stored credentials could not be decrypted; check SETTINGS_ENCRYPTION_KEY` as long as a connection or the alert destinations are still encrypted with the old one. To move to a new key:
+Nothing encrypted with a lost `SETTINGS_ENCRYPTION_KEY` can be decrypted again, neither in the database nor in backups made with it; the credentials have to be entered again. Starting with a new key fails with `Stored credentials could not be decrypted; check SETTINGS_ENCRYPTION_KEY` as long as a connection or the alert destinations are still encrypted with the old one. (If the old key is still known, use [Rotating the encryption key](#rotating-the-encryption-key) instead.) To move to a new key:
 
-1. Leave `SETTINGS_ENCRYPTION_KEY` empty in `.env` and recreate the container (`docker compose up -d --force-recreate jira-freshservice-sync`). The service starts: rules whose connection cannot be read are skipped, and no failure alert is sent while the alert destinations cannot be read.
+1. Leave `SETTINGS_ENCRYPTION_KEY` empty in `.env` (and `SETTINGS_ENCRYPTION_KEY_PREVIOUS`, if it is set: a previous key without a current one is refused) and recreate the container (`docker compose up -d --force-recreate jira-freshservice-sync`). The service starts: rules whose connection cannot be read are skipped, and no failure alert is sent while the alert destinations cannot be read.
 2. On the **Connections** tab, use **Replace configuration** on every connection marked **Configuration cannot be read**, entering all its fields and the secret again (confirm only if it is the site its synced records came from), or delete the ones no rule uses. See [Configuration](configuration.md#21-connections).
 3. On the **Notifications** tab, click **Discard saved destinations**.
 4. Put a new key in `.env` (and in the password manager) and recreate the container again. What was saved in steps 2 and 3 is stored in plaintext until this start encrypts it. Then add the alert destinations again.
 
-If the start in step 4 fails, a connection or the alert destinations still hold a value encrypted with the old key: go back to step 1. The legacy `jira_config` / `fresh_config` rows of earlier versions are not checked at startup and do not block it. Backups written with the old key still need it; after restoring one, repeat this procedure.
+If the start in step 4 fails, a connection or the alert destinations still hold a value encrypted with the old key: go back to step 1. The legacy `jira_config` / `fresh_config` rows of earlier versions are not checked at startup and do not block it. Backups written with the old key still need it: if it is found again, restore the backup with the old key in `SETTINGS_ENCRYPTION_KEY_PREVIOUS` next to the new one ([Restore procedure](#restore-procedure), step 4); otherwise, after restoring one, repeat this procedure.
 
 ### Database Size and VACUUM
 

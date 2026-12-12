@@ -11,7 +11,15 @@ import { addFreshConnection, addJiraConnection } from './helpers/connections.js'
 
 const DECRYPT_ERROR = /could not be decrypted; check SETTINGS_ENCRYPTION_KEY/;
 const REQUIRED_ERROR = /SETTINGS_ENCRYPTION_KEY is required to read stored credentials/;
+// Anchored: the single-key text is a prefix of the rotation text, and each start must give its own.
+const SINGLE_KEY_DECRYPT_ERROR = /could not be decrypted; check SETTINGS_ENCRYPTION_KEY$/;
+const ROTATION_DECRYPT_ERROR = /could not be decrypted; check SETTINGS_ENCRYPTION_KEY and SETTINGS_ENCRYPTION_KEY_PREVIOUS$/;
+const PREVIOUS_KEY_ALONE_ERROR = /SETTINGS_ENCRYPTION_KEY_PREVIOUS is set without SETTINGS_ENCRYPTION_KEY; set the new key in SETTINGS_ENCRYPTION_KEY, or remove both$/;
 const KEY = 'test-key-for-settings-encryption';
+const OLD_KEY = 'old-key-before-the-rotation';
+const NEW_KEY = 'new-key-after-the-rotation';
+const LOST_KEY = 'a-third-key-nobody-has';
+const ROTATION = { encryptionKey: NEW_KEY, previousEncryptionKey: OLD_KEY };
 const JIRA = { baseUrl: 'https://fake.atlassian.net', email: 'fake@example.com', apiToken: 'FAKE-JIRA-TOKEN-1234567890', serviceAccountId: 'acc-1' };
 const FRESH = { platform: 'freshservice', domain: 'fake', apiKey: 'FAKE-FRESH-KEY-0987654321', serviceAgentId: 5 };
 const NOTIFY = { enabled: true, channel: 'slack', webhookUrl: 'https://hooks.example.com/FAKE-WEBHOOK-SECRET', notifyOnFailure: true, notifyOnPermanentFailOnly: false };
@@ -29,6 +37,34 @@ function rawValue(file: string, key: string): string | undefined {
 function rawConnection(file: string, id: string): string | undefined {
   const raw = new Database(file, { readonly: true });
   try { return (raw.prepare('SELECT config FROM connections WHERE id = ?').get(id) as { config: string } | undefined)?.config; } finally { raw.close(); }
+}
+
+/** Every stored secret exactly as it is in the file: the three settings rows, then the two connections. */
+function rawSecrets(file: string): Record<string, string | undefined> {
+  return {
+    jira_config: rawValue(file, 'jira_config'), fresh_config: rawValue(file, 'fresh_config'), notification_config: rawValue(file, 'notification_config'),
+    'conn-jira': rawConnection(file, 'conn-jira'), 'conn-fresh': rawConnection(file, 'conn-fresh')
+  };
+}
+
+/** Replaces one stored secret (a settings key or a `conn-` connection id) while the service is down. */
+function writeRaw(file: string, name: string, value: string): void {
+  const raw = new Database(file);
+  try {
+    const statement = name.startsWith('conn-') ? 'UPDATE connections SET config = ? WHERE id = ?' : 'UPDATE settings SET value = ? WHERE key = ?';
+    assert.equal(raw.prepare(statement).run(value, name).changes, 1);
+  } finally { raw.close(); }
+}
+
+/** Starts and stops on `file`; returns what the start reports about the key rotation. */
+function rotatedAtStart(file: string, options: { encryptionKey?: string; previousEncryptionKey?: string }): number | null {
+  const db = new AppDatabase(file, options);
+  try { return db.rotatedSecrets; } finally { db.close(); }
+}
+
+/** The database file and its write-ahead log, as someone with a copy of the data directory would have them. */
+function storedBytes(file: string): Buffer {
+  return Buffer.concat([file, `${file}-wal`].filter(name => fs.existsSync(name)).map(name => fs.readFileSync(name)));
 }
 
 /** Connections hold the credentials; the legacy settings rows are no longer read but must stay protected. */
@@ -188,5 +224,154 @@ test('without a key everything stays plaintext', () => {
       assert.ok(rawConnection(file, 'conn-jira')!.includes(JIRA.apiToken));
       assertAllReadable(db);
     } finally { db.close(); }
+  });
+});
+
+test('key rotation re-encrypts every stored secret with the new key once; later starts change nothing and the old key alone is refused', () => {
+  withTempDb(file => {
+    const old = new AppDatabase(file, { encryptionKey: OLD_KEY });
+    saveAll(old);
+    old.close();
+    const before = rawSecrets(file);
+    const oldKey = deriveSettingsKey(OLD_KEY);
+    const newKey = deriveSettingsKey(NEW_KEY);
+
+    const rotated = new AppDatabase(file, ROTATION);
+    try {
+      assert.equal(rotated.rotatedSecrets, 5);
+      assertAllReadable(rotated);
+    } finally { rotated.close(); }
+    const after = rawSecrets(file);
+    for (const [name, value] of Object.entries(after)) {
+      assert.notEqual(value, before[name], `${name} was not rewritten`);
+      assert.equal(decryptSetting(value!, newKey), decryptSetting(before[name]!, oldKey), `${name} changed its content`);
+      assert.throws(() => decryptSetting(value!, oldKey), DECRYPT_ERROR, `${name} still opens with the old key`);
+    }
+
+    // The previous key left in the environment: nothing is encrypted with it any more.
+    assert.equal(rotatedAtStart(file, ROTATION), 0);
+    assert.deepEqual(rawSecrets(file), after);
+    assert.equal(rotatedAtStart(file, { encryptionKey: NEW_KEY }), null);
+    assert.deepEqual(rawSecrets(file), after);
+    assert.throws(() => new AppDatabase(file, { encryptionKey: OLD_KEY }), SINGLE_KEY_DECRYPT_ERROR);
+  });
+});
+
+test('key rotation in a mixed state encrypts plaintext, leaves values of the new key and counts only what needed the previous key', () => {
+  withTempDb(file => {
+    const oldKey = deriveSettingsKey(OLD_KEY);
+    const newKey = deriveSettingsKey(NEW_KEY);
+    const old = new AppDatabase(file, { encryptionKey: OLD_KEY });
+    addFreshConnection(old, { id: 'conn-fresh', config: FRESH as any });
+    old.setNotificationConfig(NOTIFY as any);
+    old.close();
+    // Written while the service ran without a key: plaintext.
+    const noKey = new AppDatabase(file);
+    addJiraConnection(noKey, { id: 'conn-jira', config: JIRA });
+    noKey.close();
+    assert.ok(rawConnection(file, 'conn-jira')!.includes(JIRA.apiToken));
+    // Already under the new key, as after a rotation that a later restore or import only partly undid.
+    const notifications = encryptSetting(decryptSetting(rawValue(file, 'notification_config')!, oldKey), newKey);
+    writeRaw(file, 'notification_config', notifications);
+
+    const db = new AppDatabase(file, ROTATION);
+    try {
+      assert.equal(db.rotatedSecrets, 1);
+      assertAllReadable(db);
+    } finally { db.close(); }
+    assert.equal(rawValue(file, 'notification_config'), notifications);
+    assert.deepEqual(JSON.parse(decryptSetting(rawConnection(file, 'conn-jira')!, newKey)), JIRA);
+    assert.deepEqual(JSON.parse(decryptSetting(rawConnection(file, 'conn-fresh')!, newKey)), FRESH);
+    assert.equal(rotatedAtStart(file, { encryptionKey: NEW_KEY }), null);
+  });
+});
+
+test('key rotation is all or nothing: a value that is read and that neither key decrypts refuses the start and leaves every row as it was', () => {
+  // Settings rows are processed in the order jira_config, fresh_config, notification_config, connections after them
+  // (conn-jira was inserted first). Each victim therefore comes after rows the attempt had already rewritten: the two
+  // legacy rows under the old key before notification_config; all three settings rows and the plaintext conn-jira
+  // before conn-fresh.
+  for (const victim of ['notification_config', 'conn-fresh']) {
+    withTempDb(file => {
+      const old = new AppDatabase(file, { encryptionKey: OLD_KEY });
+      saveAll(old);
+      old.close();
+      const noKey = new AppDatabase(file);
+      noKey.saveConnection({ ...noKey.listConnections().find(c => c.id === 'conn-jira')!, config: JIRA } as any);
+      noKey.close();
+      writeRaw(file, victim, encryptSetting(JSON.stringify(FRESH), deriveSettingsKey(LOST_KEY)));
+      const before = rawSecrets(file);
+      assert.ok(before['conn-jira']!.includes(JIRA.apiToken));
+
+      assert.throws(() => new AppDatabase(file, ROTATION), ROTATION_DECRYPT_ERROR, victim);
+      assert.deepEqual(rawSecrets(file), before, `${victim}: a refused rotation changed stored values`);
+    });
+  }
+});
+
+test('key rotation is not stopped by a legacy row under a lost key, which keeps its value; a legacy row under the previous key is re-encrypted (JFSHD-142)', () => {
+  withTempDb(file => {
+    const old = new AppDatabase(file, { encryptionKey: OLD_KEY });
+    saveAll(old);
+    old.close();
+    const lostLegacy = encryptSetting(JSON.stringify(JIRA), deriveSettingsKey(LOST_KEY));
+    writeRaw(file, 'jira_config', lostLegacy);
+    const legacyFresh = rawValue(file, 'fresh_config')!;
+
+    const db = new AppDatabase(file, ROTATION);
+    try {
+      assert.equal(db.rotatedSecrets, 4);
+      assertAllReadable(db);
+    } finally { db.close(); }
+    assert.equal(rawValue(file, 'jira_config'), lostLegacy);
+    assert.notEqual(rawValue(file, 'fresh_config'), legacyFresh);
+    assert.deepEqual(JSON.parse(decryptSetting(rawValue(file, 'fresh_config')!, deriveSettingsKey(NEW_KEY))), FRESH);
+  });
+});
+
+test('a previous key without a current key refuses the start before the database is created', () => {
+  for (const encryptionKey of [undefined, '   ']) {
+    withTempDb(file => {
+      assert.throws(() => new AppDatabase(file, { encryptionKey, previousEncryptionKey: OLD_KEY }), PREVIOUS_KEY_ALONE_ERROR);
+      assert.deepEqual(fs.readdirSync(path.dirname(file)), []);
+    });
+  }
+});
+
+test('a blank previous key is no rotation, a padded one is trimmed, and the current key repeated as the previous one rewrites nothing', () => {
+  withTempDb(file => {
+    const old = new AppDatabase(file, { encryptionKey: OLD_KEY });
+    saveAll(old);
+    old.close();
+    const before = rawSecrets(file);
+
+    assert.equal(rotatedAtStart(file, { encryptionKey: OLD_KEY, previousEncryptionKey: '   ' }), null);
+    // Without a previous key the message must not send the operator to a variable that is not set.
+    assert.throws(() => new AppDatabase(file, { encryptionKey: NEW_KEY, previousEncryptionKey: '   ' }), SINGLE_KEY_DECRYPT_ERROR);
+    assert.equal(rotatedAtStart(file, { encryptionKey: OLD_KEY, previousEncryptionKey: OLD_KEY }), 0);
+    assert.deepEqual(rawSecrets(file), before);
+
+    assert.equal(rotatedAtStart(file, { encryptionKey: ` ${NEW_KEY}\n`, previousEncryptionKey: ` ${OLD_KEY}\n` }), 5);
+    const db = new AppDatabase(file, { encryptionKey: NEW_KEY });
+    try { assertAllReadable(db); } finally { db.close(); }
+  });
+});
+
+test('key rotation leaves no value of the old key in the database file or its write-ahead log', () => {
+  withTempDb(file => {
+    const old = new AppDatabase(file, { encryptionKey: OLD_KEY });
+    saveAll(old);
+    old.close();
+    // enc:v1:<iv>:<tag>:<ciphertext>
+    const ciphertexts = Object.entries(rawSecrets(file)).map(([name, value]) => [name, value!.split(':')[4]]);
+    for (const [name, ciphertext] of ciphertexts) assert.ok(fs.readFileSync(file).includes(ciphertext), `${name}: the check would not find an old value`);
+
+    const db = new AppDatabase(file, ROTATION);
+    try {
+      assert.equal(db.rotatedSecrets, 5);
+      // While the service runs, which is when a copy of the data directory is taken.
+      for (const [name, ciphertext] of ciphertexts) assert.ok(!storedBytes(file).includes(ciphertext), `${name}: old-key value left while the service runs`);
+    } finally { db.close(); }
+    for (const [name, ciphertext] of ciphertexts) assert.ok(!storedBytes(file).includes(ciphertext), `${name}: old-key value left in the database file`);
   });
 });

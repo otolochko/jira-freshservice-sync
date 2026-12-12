@@ -14,6 +14,11 @@ export interface NotificationForm {
   opsgenieRegion: 'US' | 'EU' | 'JSM';
   notifyOnFailure: boolean;
   notifyOnPermanentFailOnly: boolean;
+  /** Ticked sync rules; none = failures of every rule. */
+  integrationIds: string[];
+  includeSystemAlerts: boolean;
+  /** GENERIC_WEBHOOK: a new signing secret; blank keeps the saved one. */
+  signingSecret: string;
 }
 
 /** The Alerts tab: failure-alert destinations (Slack, Teams, Discord, Opsgenie, webhooks), their editor and test sends. */
@@ -27,7 +32,10 @@ export function alertsPart(api: ApiClient) {
       apiKey: '',
       opsgenieRegion: 'US',
       notifyOnFailure: true, 
-      notifyOnPermanentFailOnly: true 
+      notifyOnPermanentFailOnly: true,
+      integrationIds: [],
+      includeSystemAlerts: true,
+      signingSecret: ''
     } as NotificationForm,
 
     notificationRecords: [] as NotificationRecord[],
@@ -98,6 +106,38 @@ export function alertsPart(api: ApiClient) {
       } as Record<string, string>)[this.notificationForm.channel] || '';
     },
 
+    /** Whether a rule with this id exists (readable or not). Unknown until the rule list has loaded. */
+    notificationRuleExists(id: string): boolean {
+      return this.integrations.some(rule => rule.id === id) || this.invalidIntegrations.some(rule => rule.id === id);
+    },
+
+    /**
+     * The rule checkboxes of the editor: every sync rule, then the ticked ids no rule has any more, so they can be
+     * unticked (the server keeps them: a deleted rule's id matches nothing, while an empty list means every rule).
+     */
+    get notificationRuleOptions(): Array<{ id: string; label: string }> {
+      return [
+        ...this.integrations.map(rule => ({ id: rule.id, label: rule.name })),
+        ...this.invalidIntegrations.map(rule => ({ id: rule.id, label: rule.name + ' (configuration cannot be read)' })),
+        ...(this.integrationsLoaded ? this.notificationForm.integrationIds.filter(id => !this.notificationRuleExists(id)).map(id => ({ id, label: 'Deleted rule' })) : [])
+      ];
+    },
+
+    /** What the ticked rules mean, shown under the checkboxes: no tick is every rule, not none. */
+    get notificationRoutingHint(): string {
+      const count = this.notificationForm.integrationIds.length;
+      return count === 0 ? 'No rule ticked: failures of every sync rule are sent' : 'Only failures of the ' + count + ' ticked ' + (count === 1 ? 'rule' : 'rules') + ' are sent';
+    },
+
+    /** The routing line of a saved destination. Ids of deleted rules are not counted once the rule list has loaded. */
+    notificationRoutingSummary(record: NotificationRecord): string {
+      const ids = this.integrationsLoaded ? record.integrationIds.filter(id => this.notificationRuleExists(id)) : record.integrationIds;
+      const rules = record.integrationIds.length === 0 ? 'Every sync rule'
+        : ids.length === 0 ? 'No existing sync rule (its rules were deleted)'
+          : ids.length + (ids.length === 1 ? ' sync rule' : ' sync rules');
+      return rules + ' · ' + (record.includeSystemAlerts ? 'system alerts' : 'no system alerts');
+    },
+
     async fetchNotificationSettings(): Promise<boolean> {
       this.notificationLoading = true;
       this.notificationLoadError = '';
@@ -122,7 +162,7 @@ export function alertsPart(api: ApiClient) {
     addNotification(): void {
       if (this.notificationBusy || this.notificationsUnreadable) return;
       this.notificationEditingId = null;
-      this.notificationForm = { name: '', enabled: false, channel: 'SLACK', webhookUrl: '', webhookUrlMasked: '', apiKey: '', apiKeyMasked: '', opsgenieRegion: 'US', notifyOnFailure: true, notifyOnPermanentFailOnly: true };
+      this.notificationForm = { name: '', enabled: false, channel: 'SLACK', webhookUrl: '', webhookUrlMasked: '', apiKey: '', apiKeyMasked: '', opsgenieRegion: 'US', notifyOnFailure: true, notifyOnPermanentFailOnly: true, integrationIds: [], includeSystemAlerts: true, signingSecret: '' };
       this.savedNotificationSettings = JSON.stringify(this.notificationForm);
       this.notificationEditorOpen = true;
       void this.$nextTick(() => this.$refs.notificationName?.focus());
@@ -131,7 +171,7 @@ export function alertsPart(api: ApiClient) {
     editNotification(record: NotificationRecord): void {
       if (this.notificationBusy) return;
       this.notificationEditingId = record.id;
-      this.notificationForm = { name: record.name, enabled: record.enabled, channel: record.channel, webhookUrl: '', webhookUrlMasked: record.webhookUrlMasked || '', apiKey: '', apiKeyMasked: record.apiKeyMasked || '', opsgenieRegion: record.opsgenieRegion || 'US', notifyOnFailure: record.notifyOnFailure, notifyOnPermanentFailOnly: record.notifyOnPermanentFailOnly };
+      this.notificationForm = { name: record.name, enabled: record.enabled, channel: record.channel, webhookUrl: '', webhookUrlMasked: record.webhookUrlMasked || '', apiKey: '', apiKeyMasked: record.apiKeyMasked || '', opsgenieRegion: record.opsgenieRegion || 'US', notifyOnFailure: record.notifyOnFailure, notifyOnPermanentFailOnly: record.notifyOnPermanentFailOnly, integrationIds: [...record.integrationIds], includeSystemAlerts: record.includeSystemAlerts, signingSecret: '' };
       this.savedNotificationSettings = JSON.stringify(this.notificationForm);
       this.notificationEditorOpen = true;
       void this.$nextTick(() => this.$refs.notificationName?.focus());
@@ -141,7 +181,7 @@ export function alertsPart(api: ApiClient) {
       if (this.notificationBusy) return;
       this.notificationEditorOpen = false;
       this.notificationEditingId = null;
-      this.notificationForm = { name: '', enabled: false, channel: 'SLACK', webhookUrl: '', webhookUrlMasked: '', apiKey: '', apiKeyMasked: '', opsgenieRegion: 'US', notifyOnFailure: true, notifyOnPermanentFailOnly: true };
+      this.notificationForm = { name: '', enabled: false, channel: 'SLACK', webhookUrl: '', webhookUrlMasked: '', apiKey: '', apiKeyMasked: '', opsgenieRegion: 'US', notifyOnFailure: true, notifyOnPermanentFailOnly: true, integrationIds: [], includeSystemAlerts: true, signingSecret: '' };
       this.savedNotificationSettings = JSON.stringify(this.notificationForm);
     },
 
@@ -152,18 +192,20 @@ export function alertsPart(api: ApiClient) {
         const form = this.notificationForm;
         const res = await api.request(this.notificationEditingId ? '/api/notifications/' + encodeURIComponent(this.notificationEditingId) : '/api/notifications', {
           method: this.notificationEditingId ? 'PUT' : 'POST', headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ name: form.name, enabled: form.enabled, channel: form.channel, ...(form.channel === 'OPSGENIE' ? { webhookUrl: '', apiKey: form.apiKey, opsgenieRegion: form.opsgenieRegion } : { webhookUrl: form.webhookUrl }), notifyOnFailure: form.notifyOnFailure, notifyOnPermanentFailOnly: form.notifyOnPermanentFailOnly })
+          body: JSON.stringify({ name: form.name, enabled: form.enabled, channel: form.channel, ...(form.channel === 'OPSGENIE' ? { webhookUrl: '', apiKey: form.apiKey, opsgenieRegion: form.opsgenieRegion } : { webhookUrl: form.webhookUrl, ...(form.channel === 'GENERIC_WEBHOOK' && { signingSecret: form.signingSecret }) }), notifyOnFailure: form.notifyOnFailure, notifyOnPermanentFailOnly: form.notifyOnPermanentFailOnly, integrationIds: form.integrationIds, includeSystemAlerts: form.includeSystemAlerts })
         });
         const data = await res.json();
         if (!res.ok) {
           const fieldErrors = data.details?.fieldErrors;
-          const guidance = { name: 'Enter a notification name of 1 to 120 characters', enabled: 'Alert enabled setting must be true or false', channel: 'Select a valid notification provider', webhookUrl: 'Enter a valid public HTTPS webhook URL', apiKey: 'Enter the API key of an Opsgenie API integration (letters, digits and dashes)', opsgenieRegion: 'Select an Opsgenie region', notifyOnFailure: 'Failure alert setting must be true or false', notifyOnPermanentFailOnly: 'Select a valid alert severity filter' };
+          const guidance = { name: 'Enter a notification name of 1 to 120 characters', enabled: 'Alert enabled setting must be true or false', channel: 'Select a valid notification provider', webhookUrl: 'Enter a valid public HTTPS webhook URL', apiKey: 'Enter the API key of an Opsgenie API integration (letters, digits and dashes)', opsgenieRegion: 'Select an Opsgenie region', notifyOnFailure: 'Failure alert setting must be true or false', notifyOnPermanentFailOnly: 'Select a valid alert severity filter', integrationIds: 'Select valid sync rules', includeSystemAlerts: 'System alerts setting must be true or false', signingSecret: 'Enter a signing secret of 16 to 256 printable ASCII characters without spaces' };
           const issues = fieldErrors && typeof fieldErrors === 'object' ? Object.entries(guidance).filter(([field]) => Array.isArray(fieldErrors[field]) && fieldErrors[field].length).map(([, message]) => message) : [];
           // A 409 carries a fixed reason (saved destinations that cannot be read).
           throw new Error(issues.length ? issues.join('. ') : ['Webhook URL is required', 'Opsgenie API key is required', 'Webhook URL is required when notifications are enabled'].includes(data.error) || (res.status === 409 && data.error) ? data.error : 'Failed to save notification');
         }
         this.notificationEditorOpen = false;
         this.notificationEditingId = null;
+        // The routing lines call an id without a rule deleted: read the rules as they are now, not as at tab entry.
+        void this.fetchIntegrations();
         if (!await this.fetchNotificationSettings()) throw new Error('Notification saved, but could not reload the list. Retry loading.');
         this.notify('Notification saved.');
       } catch (e) { this.notify((e as Error).message, 'error'); }
@@ -189,6 +231,7 @@ export function alertsPart(api: ApiClient) {
         const data = await res.json();
         if (!res.ok || !data.success) throw new Error(data.error || 'Failed to delete notification');
         if (this.notificationEditingId === record.id) { this.notificationEditorOpen = false; this.notificationEditingId = null; }
+        void this.fetchIntegrations();
         if (!await this.fetchNotificationSettings()) throw new Error('Notification deleted, but could not reload the list. Retry loading.');
         this.notify('Notification deleted.');
       } catch (e) { this.notify((e as Error).message, 'error'); }

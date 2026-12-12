@@ -68,10 +68,10 @@ All files are in [`docs/`](docs/). They are large (`api-reference.md` and `proje
 | Queue: concurrency, priorities, retries, rate limits | `architecture.md` (Queue and error handling) | 20, 35 |
 | Operating schedule | `configuration.md` §3.12, `sync-engine.md` §16 | 37 |
 | Maintenance pause | `configuration.md` §2.6, `polling.md` | 23 |
-| Connections, same-site identity, encryption, unreadable rows | `configuration.md` §2, `database.md` §6 | 16, 18, 25 |
+| Connections, same-site identity, encryption, unreadable rows | `configuration.md` §2, `database.md` §6, `deployment.md` (Rotating the encryption key) | 16, 18, 25, 39 |
 | REST API, auth, sessions, audit logs | `api-reference.md` (Authentication; one section per route), `deployment.md` §2 | 27 |
 | Health, metrics, Inbox, error hints | `api-reference.md` (System & Monitoring), `deployment.md` (Monitoring) | 22, 29 |
-| Alerts | `external-integrations.md` §4, `configuration.md` §2.3 | 25, 34 |
+| Alerts | `external-integrations.md` §4, `configuration.md` §2.3 | 25, 34, 38 |
 | Schema, retention, backups, restore | `database.md`, `deployment.md` §7 | 15 |
 | Historical migration, configuration import and export | `migration.md` | |
 | Jira and Freshworks API calls, ADF | `external-integrations.md` | 16, 21, 33 |
@@ -113,7 +113,7 @@ SQLite polling_state                                        Links, snapshots, de
 Invariants that are easy to break. Each is one line; the details are in the docs and Pitfalls sections named above.
 
 - **Auth:** every route needs the management token (session cookie or `Authorization: Bearer`); only the exact path `/api/health` is public. Cookie-authenticated mutations, login and logout require a same-origin `Origin`. `ALLOW_INSECURE_LOCAL=true` is for isolated loopback development only.
-- **Credentials:** Jira and Freshworks credentials live in the SQLite `connections` table and alert destinations in the `notification_config` setting, both encrypted when `SETTINGS_ENCRYPTION_KEY` is set. `JIRA_*`, `FRESH_*` and `ALERT_*` environment variables are not read. Alert destination secrets are never returned (§34).
+- **Credentials:** Jira and Freshworks credentials live in the SQLite `connections` table and alert destinations in the `notification_config` setting, both encrypted when `SETTINGS_ENCRYPTION_KEY` is set; `SETTINGS_ENCRYPTION_KEY_PREVIOUS` re-encrypts them with the new key at startup, all-or-nothing (§39). `JIRA_*`, `FRESH_*` and `ALERT_*` environment variables are not read. Alert destination secrets (webhook URLs, API keys, signing secrets) are never returned (§34).
 - **Unreadable rows:** a connection, rule or alert configuration that cannot be read or parsed never stops the other rules. It stays listed and repairable, and messages carry a fixed reason, never the stored text (§25).
 - **Identity:** each rule uses one Jira and one Freshworks connection, and link identity is connection-scoped. 1:1 linking across connections to the same site is enforced in code (`findSameSiteHolder`), not by the unique constraints (§18).
 - **Delivery model:** there are no inbound webhook routes. Automatic sync is outbound polling → SQLite queue → worker, and a checkpoint advance means durable enqueue, not completed delivery (§8).
@@ -127,7 +127,7 @@ Invariants that are easy to break. Each is one line; the details are in the docs
 - **Manual link and unlink:** a manual link copies nothing by default; unlink makes no remote call and, with `suppressRediscovery`, adds both records to `ignored_records` (§17).
 - **Retention** purges COMPLETED and FAILED jobs, logs and resolved, linked creation intents; PENDING and PROCESSING jobs and unresolved or rejected intents are never purged.
 - **Backups:** there is no restore in the UI (manual procedure in `deployment.md`), and a backup download is allowed only when `SETTINGS_ENCRYPTION_KEY` is set (§15).
-- **Alerts** never block or fail the caller: `AlertService.sendFailureAlert` never rejects.
+- **Alerts** never block or fail the caller: `AlertService.sendFailureAlert` never rejects. A rule failure passes `integrationId` (without it the alert is a system alert), and nothing widens a destination's routing (§38).
 - **Jira:** the client uses REST API v3; its legacy search fallback is not a general Data Center REST v2 adapter. Scoped API tokens (service accounts) go through the API gateway (connection flag `apiGateway`); no OAuth (§16).
 - **Polling scope:** the first activation checks roughly the last five minutes; older unlinked records require Bulk Migration. Historical migrations do not resume a pagination checkpoint after a restart.
 

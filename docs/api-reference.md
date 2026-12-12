@@ -888,11 +888,34 @@ Create/update body:
 - `apiKey` is a string that is empty or matches `^[A-Za-z0-9-]{1,128}$` (the key of an Opsgenie or Jira Service Management Operations "API" integration). `opsgenieRegion` is `US` (default, `https://api.opsgenie.com/v2/alerts`), `EU` (`https://api.eu.opsgenie.com/v2/alerts`) or `JSM` (`https://api.atlassian.com/jsm/ops/integration/v2/alerts`). `webhookUrl` is stored as `""` for `OPSGENIE`.
 - `POST` with channel `OPSGENIE` and no `apiKey` answers `400 { "error": "Opsgenie API key is required" }`.
 - `PUT` with channel `OPSGENIE`: a blank `apiKey` keeps the stored key, but only when the stored record is already `OPSGENIE`; otherwise `400` with the same error. `PUT` with a webhook channel: a blank `webhookUrl` keeps the stored URL only when the channel is unchanged; switching channels (for example from `TEAMS` to `TEAMS_WORKFLOW`, or from `OPSGENIE`) without a new URL answers `400 { "error": "Webhook URL is required" }`.
-- Switching the channel type drops the other type's secret: `apiKey` and `opsgenieRegion` are removed for webhook channels, `webhookUrl` becomes `""` for `OPSGENIE`.
+- Switching the channel type drops the other type's secret: `apiKey` and `opsgenieRegion` are removed for webhook channels, `webhookUrl` becomes `""` for `OPSGENIE`, and `signingSecret` is removed for every channel other than `GENERIC_WEBHOOK`.
 - `POST /api/notifications/:id/test` for `OPSGENIE` uses the saved API key and region (default `US`) and opens a real alert (priority P5, alias `jira-freshworks-sync:test`) that you close in Opsgenie. A failure answers `{ "success": false, "error": "Opsgenie delivery failed; check the API key and region and try again" }`, and a record without a key `Opsgenie API key is not configured`; error texts never contain the key.
 - The legacy `GET`/`POST /api/settings/notifications` endpoints are unchanged and do not know `TEAMS_WORKFLOW` or `OPSGENIE`.
 
-A safe record returned by list/create/update has this shape. Neither the webhook URL nor the Opsgenie key is returned: `apiKey` is always `""`, `apiKeyConfigured` tells whether one is stored, `apiKeyMasked` is `…` followed by its last four characters (only `…` for a key shorter than 16 characters; `""` when none), and `opsgenieRegion` is returned as stored.
+Every channel accepts two optional routing fields, and `GENERIC_WEBHOOK` an optional signing secret:
+
+```json
+{
+  "name": "Service desk webhook",
+  "enabled": true,
+  "channel": "GENERIC_WEBHOOK",
+  "webhookUrl": "https://alerts.example.com/hooks/sync",
+  "signingSecret": "0123456789abcdef0123456789abcdef",
+  "integrationIds": ["0b0f2a52-6c1e-4b0a-9d54-3a2f6c1d7e90"],
+  "includeSystemAlerts": false,
+  "notifyOnFailure": true,
+  "notifyOnPermanentFailOnly": true
+}
+```
+
+- `integrationIds` is an array of at most 500 sync rule IDs (strings, trimmed, 1–200 characters each); duplicates are removed. The destination receives only the failures of these rules. Omitted or `[]` on create means the failures of every sync rule. The IDs are not checked against the existing rules.
+- Deleting a sync rule does not remove its ID from a destination: emptying the list would widen the destination to every rule. An ID without a rule matches nothing, so a destination whose listed rules were all deleted receives no rule failures. A destination that receives only system alerts has no setting of its own, because an empty list means every rule; a list whose IDs all match no rule has that effect.
+- `includeSystemAlerts` is a JSON boolean and counts as `true` when omitted on create. Unless it is `false`, the destination also receives system alerts, which carry no sync rule ID: `Sync server crashed`, `Database backup failed`, and a failure of a job that names no rule.
+- `PUT` replaces the record, except that `integrationIds` or `includeSystemAlerts` omitted from the body keep their stored values, so a client that does not send them cannot widen a destination. Send `"integrationIds": []` to return to every sync rule.
+- `signingSecret` is the key of the request signature of a `GENERIC_WEBHOOK` destination (see [External Integrations §4](external-integrations.md#3-generic-webhook-generic_webhook)): a string that is empty or matches `^[\x21-\x7e]{16,256}$` (16 to 256 printable ASCII characters without spaces). It is not trimmed. Any other string answers `400 Invalid request body` with the fixed message `Signing secret must be 16 to 256 printable ASCII characters without spaces` in `details.fieldErrors.signingSecret`; a value that is not a string gets the validator's type message there instead (`Invalid input: expected string, received number`). Neither message quotes the value. The format is checked for every channel, but any other channel never stores the value.
+- `PUT` with channel `GENERIC_WEBHOOK`: a new `signingSecret` replaces the stored one; a blank or omitted one keeps the stored secret, but only when the stored record is already `GENERIC_WEBHOOK`. A blank value therefore does not remove a stored secret: to stop signing, delete the destination and create it again without one.
+
+A safe record returned by list/create/update has this shape. Neither the webhook URL nor the Opsgenie key is returned: `apiKey` is always `""`, `apiKeyConfigured` tells whether one is stored, `apiKeyMasked` is `…` followed by its last four characters (only `…` for a key shorter than 16 characters; `""` when none), and `opsgenieRegion` is returned as stored. The signing secret is not returned either and has no masked form: `signingSecretConfigured` tells whether one is stored. `integrationIds` and `includeSystemAlerts` are always present, as `[]` and `true` for a record that stores none.
 
 ```json
 {
@@ -906,6 +929,9 @@ A safe record returned by list/create/update has this shape. Neither the webhook
   "apiKey": "",
   "apiKeyConfigured": false,
   "apiKeyMasked": "",
+  "signingSecretConfigured": false,
+  "integrationIds": [],
+  "includeSystemAlerts": true,
   "notifyOnFailure": true,
   "notifyOnPermanentFailOnly": false,
   "createdAt": "2026-11-12T16:00:00.000Z",
@@ -913,7 +939,7 @@ A safe record returned by list/create/update has this shape. Neither the webhook
 }
 ```
 
-**Saved destinations that cannot be read.** When the setting `notification_config` is encrypted while `SETTINGS_ENCRYPTION_KEY` is not set, does not decrypt or parse, or has another shape (an element that is not an object with a string `id`, or a `webhookUrl` or `apiKey` that is not a string), nothing is written to it until it is discarded, no failure alert is sent, and `GET /api/notifications` answers `200`:
+**Saved destinations that cannot be read.** When the setting `notification_config` is encrypted while `SETTINGS_ENCRYPTION_KEY` is not set, does not decrypt or parse, or has another shape (an element that is not an object with a string `id`, a `webhookUrl`, `apiKey` or `signingSecret` that is not a string, or `integrationIds` that is not an array of strings), nothing is written to it until it is discarded, no failure alert is sent, and `GET /api/notifications` answers `200`:
 
 ```json
 {
@@ -925,7 +951,7 @@ A safe record returned by list/create/update has this shape. Neither the webhook
 
 For a value that does not decrypt, parse or have the right shape, `error` ends `…: their stored configuration is not valid; discard them on the Notifications tab, or restore the database from a backup`. The text is fixed and never quotes the stored value. Every other notification route (`GET`/`PUT`/`DELETE /api/notifications/:id`, `POST /api/notifications`, `POST /api/notifications/:id/test`, and the legacy `GET`/`POST /api/settings/notifications` and `POST /api/notifications/test`) then answers `409 { "error": "<the same text>" }` before anything is read or written; a body that fails validation (`400 Invalid request body`) still gets its `400` first, while the handlers' own `Webhook URL is required` checks come after the `409`. Start the service with the key they were saved with, or replace them with none through [`POST /api/notifications/discard`](#post-apinotificationsdiscard). A missing setting or JSON `null` means no destinations, and the legacy single-object form is still upgraded. The same text is the `alerts` problem of [`GET /api/health/details`](#get-apihealthdetails) and the `ALERTS_UNREADABLE` item of [`GET /api/inbox`](#get-apiinbox); the alert service logs it once (again only after the destinations loaded in between) and sends nothing, without failing the caller.
 
-Use the returned `id` to edit, delete, or test a specific record. Tests can run while automatic delivery is disabled. Webhook channels use the saved URL, and Opsgenie uses the saved credentials as described above. Deleting a record removes its saved secret; deleting the last record leaves an empty list after restart. The following legacy endpoints remain first-record compatibility aliases and do not manage the entire list.
+Use the returned `id` to edit, delete, or test a specific record. Tests can run while automatic delivery is disabled. Webhook channels use the saved URL, and Opsgenie uses the saved credentials as described above. The test alert of a `GENERIC_WEBHOOK` destination with a saved signing secret is signed like a failure alert. A test ignores the routing fields. Deleting a record removes its saved secret; deleting the last record leaves an empty list after restart. The following legacy endpoints remain first-record compatibility aliases and do not manage the entire list.
 
 ---
 
@@ -933,7 +959,7 @@ Use the returned `id` to edit, delete, or test a specific record. Tests can run 
 
 Legacy compatibility endpoint: retrieves the first saved destination’s failure alerting configuration, or disabled defaults if none exists. Use `GET /api/notifications` to list every saved destination.
 
-The stored webhook URL is a secret and is never returned: `webhookUrl` is always empty, `webhookConfigured` tells whether one is stored and `webhookUrlMasked` shows its origin and last four characters.
+The stored webhook URL is a secret and is never returned: `webhookUrl` is always empty, `webhookConfigured` tells whether one is stored and `webhookUrlMasked` shows its origin and last four characters. When a destination exists, the answer also carries its `integrationIds` (`[]` when unset), `includeSystemAlerts` (`true` when unset) and `signingSecretConfigured`, as in a [safe record](#saved-failure-alert-notifications); the signing secret itself is never returned. The disabled defaults carry none of the three.
 
 - **Method**: `GET`
 - **Path**: `/api/settings/notifications`
@@ -949,6 +975,9 @@ The stored webhook URL is a secret and is never returned: `webhookUrl` is always
   "webhookUrl": "",
   "webhookConfigured": true,
   "webhookUrlMasked": "https://hooks.slack.com/…XXXX",
+  "signingSecretConfigured": false,
+  "integrationIds": [],
+  "includeSystemAlerts": true,
   "notifyOnFailure": true,
   "notifyOnPermanentFailOnly": true
 }
@@ -969,6 +998,8 @@ curl -H "Authorization: Bearer $MANAGEMENT_API_TOKEN" -X GET http://localhost:30
 ### POST /api/settings/notifications
 
 Legacy compatibility endpoint: updates the first saved destination (or creates one if none exists) and preserves the remaining destinations. Use `POST /api/notifications` to add a separate record, and `PUT /api/notifications/:id` to edit one by ID.
+
+The body has no routing fields: the first destination keeps its stored `integrationIds` and `includeSystemAlerts`, and a destination created by this endpoint receives the failures of every sync rule and system alerts. A stored `signingSecret` is not kept: after this request the first destination is unsigned.
 
 - **Method**: `POST`
 - **Path**: `/api/settings/notifications`
@@ -1028,7 +1059,7 @@ curl -H "Authorization: Bearer $MANAGEMENT_API_TOKEN" -X POST http://localhost:3
 
 ### POST /api/notifications/test
 
-Legacy compatibility endpoint: triggers an immediate test alert to the first saved destination. Use `POST /api/notifications/:id/test` to choose a saved destination explicitly.
+Legacy compatibility endpoint: triggers an immediate test alert to the first saved destination. Use `POST /api/notifications/:id/test` to choose a saved destination explicitly. As with that route, the test alert of a `GENERIC_WEBHOOK` destination with a saved signing secret is signed (`X-SyncHub-Timestamp`, `X-SyncHub-Signature`).
 
 - **Method**: `POST`
 - **Path**: `/api/notifications/test`
@@ -2922,11 +2953,11 @@ Removes one ignored record by its `id`, so the rule may create a counterpart for
 | `POST` | `/api/connections/:id/test` | Re-test stored credentials (409 when they cannot be read) | None | `{ success: true, user? \| agent? }` |
 | `GET` | `/api/notifications` | List all saved failure alert destinations (masked URLs) | None | `{ notifications: [...] }`, or `{ notifications: [], unreadable: true, error }` while they cannot be read |
 | `GET` | `/api/notifications/:id` | Fetch one saved destination (masked URL) | None | Safe record |
-| `POST` | `/api/notifications` | Create a saved destination | `{ name, enabled, channel, flags }` plus `webhookUrl` or Opsgenie `apiKey` and optional `opsgenieRegion` | Safe record (201) |
-| `PUT` | `/api/notifications/:id` | Edit one saved destination (changing channels requires the new channel's credential) | `{ name, enabled, channel, webhookUrl?, apiKey?, opsgenieRegion?, flags }` | Safe record |
+| `POST` | `/api/notifications` | Create a saved destination | `{ name, enabled, channel, flags }` plus `webhookUrl` or Opsgenie `apiKey` and optional `opsgenieRegion`, `integrationIds`, `includeSystemAlerts`, and `signingSecret` (generic webhook) | Safe record (201) |
+| `PUT` | `/api/notifications/:id` | Edit one saved destination (changing channels requires the new channel's credential) | `{ name, enabled, channel, webhookUrl?, apiKey?, opsgenieRegion?, integrationIds?, includeSystemAlerts?, signingSecret?, flags }` | Safe record |
 | `DELETE` | `/api/notifications/:id` | Delete one saved destination | None | `{ success: true }` |
 | `POST` | `/api/notifications/:id/test` | Test only the selected saved destination | None | `{ success, error? }` |
-| `GET` | `/api/settings/notifications` | Fetch alert config | None | `{ enabled, channel, webhookUrl: "", webhookConfigured, webhookUrlMasked, flags }` |
+| `GET` | `/api/settings/notifications` | Fetch alert config | None | `{ enabled, channel, webhookUrl: "", webhookConfigured, webhookUrlMasked, signingSecretConfigured, integrationIds, includeSystemAlerts, flags }` |
 | `POST` | `/api/settings/notifications` | Save alert settings | `{ enabled, channel, webhookUrl, flags }` | `{ success: true }` |
 | `POST` | `/api/notifications/test` | Trigger test alert | None | `{ success: true }` |
 | `POST` | `/api/notifications/discard` | Replace saved alert destinations that cannot be read with none (409 while they can be read) | None | `{ success: true }` |

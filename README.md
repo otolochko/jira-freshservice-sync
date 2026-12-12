@@ -232,6 +232,7 @@ All synchronization state, configuration, and history are stored in a **SQLite d
 | `SESSION_TTL_HOURS` | No | `24` | Dashboard `HttpOnly` session cookie lifetime in hours (`1`–`168`) |
 | `QUEUE_CONCURRENCY` | No | `3` | Queue jobs run at once (`1`–`10`). The jobs share each provider site's rate limit and each attachment transfer buffers up to 25 MB, so lower it for low rate-limit plans or small containers |
 | `SETTINGS_ENCRYPTION_KEY` | No (recommended) | - | Encrypts `connections.config` and `notification_config` at rest using AES-256-GCM |
+| `SETTINGS_ENCRYPTION_KEY_PREVIOUS` | No | - | Key rotation only: the old key, while `SETTINGS_ENCRYPTION_KEY` holds the new one; stored credentials are re-encrypted at the next start, then remove it |
 | `PORT` | No | `3000` | HTTP server port |
 | `HOST` | No | `0.0.0.0` | HTTP server bind address |
 | `BIND_ADDRESS` | No | `127.0.0.1` | Docker Compose only: host interface the container port is published on |
@@ -679,6 +680,8 @@ On the dashboard’s **Notifications** page, add named failure notification dest
 - Deduplication: 2-minute window per entity and destination
 - Rate limiting: Maximum 10 alerts per destination per 10 minutes (with suppressed count note)
 - Configuration: `notifyOnFailure` and `notifyOnPermanentFailOnly` options
+- Routing: each destination receives the failures of every sync rule or only of the selected ones, with or without system alerts (server crash, failed database backup)
+- Signing: generic webhook requests can be signed with HMAC-SHA256 (`X-SyncHub-Signature`)
 - Non-blocking: Alerts are sent asynchronously without blocking sync operations
 
 **Example Slack Alert:**

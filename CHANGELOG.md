@@ -6,6 +6,22 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Added
+
+- **Alert routing per sync rule** (JFSHD-130): an alert destination can be limited to the failures of selected sync rules (`integrationIds`; none selected means every rule) and can leave out system alerts, which belong to no rule: a server crash and a failed database backup (`includeSystemAlerts`, on by default). The editor on the Notifications tab has a **Sync rules** group with one checkbox per rule and a **System alerts** checkbox, and each saved destination shows its routing, for example `2 sync rules · no system alerts`. An alert routed to other destinations does not count against a destination's limit of 10 alerts per 10 minutes. Deleting a rule leaves its id in the destination, where it matches nothing (the editor lists it as **Deleted rule** so it can be unticked), and an imported rule gets a new id, so routing to it has to be set again. A destination that receives only system alerts has no setting of its own: no rule selected means every rule.
+- **Signed generic webhook alerts** (JFSHD-130): a `GENERIC_WEBHOOK` destination can have a signing secret (`signingSecret`, 16 to 256 printable ASCII characters without spaces). Its failure alerts and test alerts then carry the headers `X-SyncHub-Timestamp` (Unix time in seconds) and `X-SyncHub-Signature: sha256=<hex>`, the HMAC-SHA256 of `<timestamp>.<raw request body>` keyed with the secret, so the receiver can verify the sender and refuse old requests. The secret is encrypted at rest with the rest of the alert destinations and is never returned (the API answers `signingSecretConfigured` only). Leaving the field empty while editing keeps the saved secret and a new value replaces it; to stop signing, add the destination again without one. Without a secret the request is unchanged.
+- **Encryption key rotation** (JFSHD-130): new environment variable `SETTINGS_ENCRYPTION_KEY_PREVIOUS`. Start the service once with the new key in `SETTINGS_ENCRYPTION_KEY` and the old key in `SETTINGS_ENCRYPTION_KEY_PREVIOUS`: the stored connection credentials and alert destinations are re-encrypted with the new key in one transaction and the log reports `Encryption key rotation complete`; then remove the variable. When a stored credential decrypts with neither key, the service refuses to start and changes nothing. The service takes no backup of its own first: create one before the rotation. Backups made before the rotation still need the old key (procedure in `docs/deployment.md`, Rotating the encryption key).
+
+### Changed
+
+- Notification API responses (`GET`, `POST` and `PUT` under `/api/notifications`, and `GET /api/settings/notifications` when a destination exists) now carry `integrationIds` (`[]` when unset), `includeSystemAlerts` (`true` when unset) and `signingSecretConfigured` (JFSHD-130). `PUT /api/notifications/:id` still replaces the record, except that `integrationIds` and `includeSystemAlerts` left out of the body keep their stored values, so a client that does not send them cannot widen a destination; send `"integrationIds": []` to return it to every rule.
+
+### Upgrade Notes
+
+- No migration is needed: existing alert destinations keep receiving the failures of every sync rule and system alerts, unsigned, and the schema version does not change (JFSHD-130).
+- **Docker Compose users who rotate the encryption key** need the updated `docker-compose.yml`, which passes the new variable: add the line `- SETTINGS_ENCRYPTION_KEY_PREVIOUS=${SETTINGS_ENCRYPTION_KEY_PREVIOUS:-}` after the `SETTINGS_ENCRYPTION_KEY` line of a compose file copied from an earlier version. Recreate the container with `docker compose up -d --force-recreate`; a plain `docker compose restart` keeps the old environment, so the keys would not reach the process.
+- **Rolling back** to an earlier version: an earlier version does not know `integrationIds`, `includeSystemAlerts` and `signingSecret`. It ignores the routing (each destination again receives the failures of every rule and system alerts), sends unsigned requests, removes the three fields from a destination saved with it, and returns a stored `signingSecret` in its notification API responses. Before rolling back, delete each signed destination and add it again without a secret.
+
 ## [2.0.0] - 2026-12-07
 
 ### Highlights

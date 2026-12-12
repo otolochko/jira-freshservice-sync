@@ -1,5 +1,5 @@
 import axios, { type AxiosRequestConfig } from 'axios';
-import { createHash } from 'node:crypto';
+import { createHash, createHmac } from 'node:crypto';
 import { Agent as HttpAgent } from 'node:http';
 import { Agent as HttpsAgent } from 'node:https';
 import { isIP } from 'node:net';
@@ -13,6 +13,11 @@ export interface AlertDetails {
   title: string;
   message: string;
   entityKey?: string;
+  /**
+   * The sync rule the failure belongs to: only destinations routed to it (or to every rule) receive the alert. Without
+   * it the alert is a system alert (server crash, failed backup), which destinations with `includeSystemAlerts` receive.
+   */
+  integrationId?: string;
   error: string;
   triggerSource?: string;
   /** The job will not be retried (or needs operator action); see notifyOnPermanentFailOnly. */
@@ -51,6 +56,12 @@ function clip(value: string, limit: number): string {
 /** A destination can deliver when it holds its credential: the API key for Opsgenie, the webhook URL otherwise. */
 function isConfigured(config: { channel: string; webhookUrl: string; apiKey?: string }): boolean {
   return config.channel === 'OPSGENIE' ? Boolean(config.apiKey) : Boolean(config.webhookUrl);
+}
+
+/** Whether the destination's routing covers the alert: a rule failure by the rule list, any other alert by `includeSystemAlerts`. */
+function isRouted(config: AlertNotification, integrationId: string | undefined): boolean {
+  if (!integrationId) return config.includeSystemAlerts !== false;
+  return !config.integrationIds?.length || config.integrationIds.includes(integrationId);
 }
 
 function teamsWorkflowCard(body: unknown[]) {
@@ -144,8 +155,10 @@ export class AlertService {
     const ids = new Set(notifications.map(notification => notification.id));
     for (const id of this.destinations.keys()) if (!ids.has(id)) this.destinations.delete(id);
     for (const notification of notifications) {
-      const { enabled, channel, webhookUrl, apiKey, opsgenieRegion, notifyOnFailure, notifyOnPermanentFailOnly } = notification;
-      const fingerprint = createHash('sha256').update(JSON.stringify({ enabled, channel, webhookUrl, apiKey, opsgenieRegion, notifyOnFailure, notifyOnPermanentFailOnly })).digest('hex');
+      const { enabled, channel, webhookUrl, apiKey, opsgenieRegion, notifyOnFailure, notifyOnPermanentFailOnly, integrationIds, includeSystemAlerts, signingSecret } = notification;
+      const fingerprint = createHash('sha256').update(JSON.stringify({ enabled, channel, webhookUrl, apiKey, opsgenieRegion, notifyOnFailure, notifyOnPermanentFailOnly,
+        // The routing as it applies: storing a default or another order of the same rules is not a change.
+        integrationIds: integrationIds?.length ? [...integrationIds].sort() : undefined, includeSystemAlerts: includeSystemAlerts !== false, signingSecret })).digest('hex');
       if (this.destinations.get(notification.id)?.fingerprint !== fingerprint) {
         this.destinations.set(notification.id, { fingerprint, lastAlertTimes: new Map(), windowStart: Date.now(), windowCount: 0, suppressed: 0 });
       }
@@ -183,6 +196,8 @@ export class AlertService {
     for (const config of notifications) {
       if (!config.enabled || !isConfigured(config) || config.notifyOnFailure === false) continue;
       if (config.notifyOnPermanentFailOnly !== false && !details.permanent) continue;
+      // Before the deduplication and the budget: an alert routed elsewhere is neither counted nor reported as suppressed here.
+      if (!isRouted(config, details.integrationId)) continue;
       const state = this.destinations.get(config.id)!;
       const lastSent = state.lastAlertTimes.get(dedupeKey);
       if (lastSent !== undefined && now - lastSent < DEDUPE_MS) continue;
@@ -207,7 +222,21 @@ export class AlertService {
     return queued;
   }
 
-  private async deliver(config: { channel: string; webhookUrl: string; apiKey?: string; opsgenieRegion?: OpsgenieRegion }, details: AlertDetails, now: number, dedupeKey: string): Promise<boolean> {
+  /**
+   * Posts to a GENERIC_WEBHOOK destination. With a signing secret the body is serialised here, so the signed bytes are
+   * the bytes sent, and the receiver recomputes HMAC-SHA256 over `<X-SyncHub-Timestamp>.<raw body>` with the secret.
+   */
+  private postGenericWebhook(config: { webhookUrl: string; signingSecret?: string }, payload: object): Promise<void> {
+    if (!config.signingSecret) return this.postWebhook(config.webhookUrl, payload);
+    const body = JSON.stringify(payload);
+    const timestamp = String(Math.floor(Date.now() / 1000));
+    const signature = createHmac('sha256', config.signingSecret).update(`${timestamp}.${body}`).digest('hex');
+    return this.postWebhook(config.webhookUrl, body, {
+      'Content-Type': 'application/json', 'X-SyncHub-Timestamp': timestamp, 'X-SyncHub-Signature': `sha256=${signature}`
+    });
+  }
+
+  private async deliver(config: { channel: string; webhookUrl: string; apiKey?: string; opsgenieRegion?: OpsgenieRegion; signingSecret?: string }, details: AlertDetails, now: number, dedupeKey: string): Promise<boolean> {
     try {
       if (config.channel === 'SLACK') {
         await this.postWebhook(config.webhookUrl, {
@@ -287,7 +316,7 @@ export class AlertService {
         });
       } else {
         // Generic Webhook
-        await this.postWebhook(config.webhookUrl, {
+        await this.postGenericWebhook(config, {
           event: 'sync_failure',
           title: details.title,
           message: details.message,
@@ -365,7 +394,7 @@ export class AlertService {
           }]
         });
       } else {
-        await this.postWebhook(config.webhookUrl, {
+        await this.postGenericWebhook(config, {
           event: 'test_notification',
           message: 'Test notification sent successfully from Jira ⟷ Freshworks Sync Hub!',
           timestamp: new Date().toISOString()

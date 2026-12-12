@@ -69,7 +69,7 @@ test('the webhook URL is masked on read and kept when the form is saved without 
     const read = await f.get('/api/settings/notifications');
     assert.doesNotMatch(read.body, /secretsecret/);
     assert.deepEqual({ ...(read.json() as any), notifyOnFailure: undefined, notifyOnPermanentFailOnly: undefined },
-      { enabled: true, channel: 'SLACK', webhookUrl: '', webhookConfigured: true, webhookUrlMasked: 'https://hooks.slack.com/…1234', apiKey: '', apiKeyConfigured: false, apiKeyMasked: '', notifyOnFailure: undefined, notifyOnPermanentFailOnly: undefined });
+      { enabled: true, channel: 'SLACK', webhookUrl: '', webhookConfigured: true, webhookUrlMasked: 'https://hooks.slack.com/…1234', apiKey: '', apiKeyConfigured: false, apiKeyMasked: '', signingSecretConfigured: false, integrationIds: [], includeSystemAlerts: true, notifyOnFailure: undefined, notifyOnPermanentFailOnly: undefined });
 
     // The dashboard posts the form back with an empty URL.
     assert.equal((await f.post('/api/settings/notifications', { enabled: true, channel: 'TEAMS', webhookUrl: '' })).statusCode, 200);

@@ -72,7 +72,12 @@ async function bootstrap() {
   if (!process.env.SETTINGS_ENCRYPTION_KEY?.trim()) {
     fastify.log.warn('SETTINGS_ENCRYPTION_KEY is not set; provider credentials are stored unencrypted');
   }
-  const db = new AppDatabase(DB_PATH, { encryptionKey: process.env.SETTINGS_ENCRYPTION_KEY });
+  const db = new AppDatabase(DB_PATH, { encryptionKey: process.env.SETTINGS_ENCRYPTION_KEY, previousEncryptionKey: process.env.SETTINGS_ENCRYPTION_KEY_PREVIOUS });
+  if (db.rotatedSecrets) {
+    fastify.log.info({ reencrypted: db.rotatedSecrets }, 'Encryption key rotation complete: the stored credentials that were encrypted with SETTINGS_ENCRYPTION_KEY_PREVIOUS are now encrypted with SETTINGS_ENCRYPTION_KEY; remove SETTINGS_ENCRYPTION_KEY_PREVIOUS');
+  } else if (db.rotatedSecrets === 0) {
+    fastify.log.info('SETTINGS_ENCRYPTION_KEY_PREVIOUS is set, but no stored credential is encrypted with it; remove it');
+  }
   const managementToken = process.env.MANAGEMENT_API_TOKEN?.trim();
   if (managementToken) {
     db.purgeExpiredSessions(Date.now(), managementTokenDigest(managementToken));
@@ -94,7 +99,7 @@ async function bootstrap() {
     onRepeatedFailure: async (integrationId, direction, error) => {
       await alertService.sendFailureAlert({ title: 'Polling discovery repeatedly failed',
         message: `${direction} discovery failed three consecutive times; checkpoint retained.`,
-        entityKey: integrationId, triggerSource: 'POLLING', error, permanent: true });
+        entityKey: integrationId, integrationId, triggerSource: 'POLLING', error, permanent: true });
     },
     isPaused
   }, rateLimitPause);

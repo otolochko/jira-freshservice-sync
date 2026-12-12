@@ -12,11 +12,11 @@ function queueRow(db: AppDatabase, id: string): any {
 }
 
 /** Pushes a job whose previous attempts count is `attempts - 1` and runs one worker cycle that fails with `error`. */
-async function runFailingAttempt(error: any, attempts: number, maxAttempts = 5, lastError?: string) {
+async function runFailingAttempt(error: any, attempts: number, maxAttempts = 5, lastError?: string, integrationId?: string) {
   const db = new AppDatabase(':memory:');
   const alertsSent: any[] = [];
   const alerts = { sendFailureAlert: async (a: any) => { alertsSent.push(a); return true; } };
-  db.pushQueueJob({ id: 'job', type: 'POLL_SYNC', payload: { direction: 'JIRA_TO_FRESH', jiraKey: 'TEST-1' }, maxAttempts });
+  db.pushQueueJob({ id: 'job', type: 'POLL_SYNC', payload: { direction: 'JIRA_TO_FRESH', jiraKey: 'TEST-1', ...(integrationId && { integrationId }) }, maxAttempts });
   (db as any).db.prepare('UPDATE queue_jobs SET attempts = ?, last_error = ? WHERE id = ?').run(attempts - 1, lastError ?? null, 'job');
   const engine = { handleJiraEvent: async () => { throw error; } };
   const worker = new QueueWorker(db, engine as any, alerts as any);
@@ -26,6 +26,18 @@ async function runFailingAttempt(error: any, attempts: number, maxAttempts = 5, 
   db.close();
   return { row, alertsSent, delaySec: (Date.parse(row.scheduled_at) - before) / 1000 };
 }
+
+test('every worker alert carries the rule id of its job, so it is routed like the rule\'s other failures (JFSHD-130)', async () => {
+  // Fatal, the first authentication rejection, and exhausted attempts: the three alerts the worker sends.
+  for (const [error, attempts, title] of [[{ response: { status: 400 } }, 1, /Fatal Sync Job Error/], [{ response: { status: 401 } }, 1, /Authentication Error/], [new Error('weird'), 5, /Critical Sync Job Failure/]] as const) {
+    const routed = await runFailingAttempt(error, attempts, 5, undefined, 'rule-x');
+    assert.match(routed.alertsSent[0].title, title);
+    assert.equal(routed.alertsSent[0].integrationId, 'rule-x');
+    // A job without a rule id has no rule to route by: its alert is a system alert.
+    const unrouted = await runFailingAttempt(error, attempts);
+    assert.equal(unrouted.alertsSent[0].integrationId, undefined);
+  }
+});
 
 test('claimNextJob fails a corrupt payload and returns the next valid job', () => {
   const db = new AppDatabase(':memory:');

@@ -367,11 +367,13 @@ flowchart LR
 
 ## 4. Alert Channels & Notification Subsystem
 
-The notification service ([`AlertService`](../src/services/notifications/alertService.ts)) dispatches automated alerts to all matching enabled saved destinations upon synchronization errors or queue failures. Each destination has independent filtering, deduplication, and rate limits; one failed delivery cannot block another destination. Manage individual records on **Notifications** or through `/api/notifications`. Sending an alert never fails its caller: when the saved destinations cannot be read (encrypted while `SETTINGS_ENCRYPTION_KEY` is not set, or not valid), `sendFailureAlert` logs the reason once, sends nothing and returns `false`, and health and the Inbox report it (see [Configuration](configuration.md#23-alert--notification-configuration-notification_config)).
+The notification service ([`AlertService`](../src/services/notifications/alertService.ts)) dispatches automated alerts to all matching enabled saved destinations upon synchronization errors or queue failures. Each destination has independent filtering, routing, deduplication, and rate limits; one failed delivery cannot block another destination. Routing limits a destination to the failures of selected sync rules and decides whether it receives system alerts (see **Routing** under [2-Minute Deduplication Rate Limiting](#2-minute-deduplication-rate-limiting)). Manage individual records on **Notifications** or through `/api/notifications`. Sending an alert never fails its caller: when the saved destinations cannot be read (encrypted while `SETTINGS_ENCRYPTION_KEY` is not set, or not valid), `sendFailureAlert` logs the reason once, sends nothing and returns `false`, and health and the Inbox report it (see [Configuration](configuration.md#23-alert--notification-configuration-notification_config)).
 
 ```mermaid
 flowchart TD
-    Err[Sync Error Occurred] --> Limit{Within 2-minute dedupe window?}
+    Err[Sync Error Occurred] --> Route{Destination routed to this alert?}
+    Route -- No --> Skip[Not sent to this destination]
+    Route -- Yes --> Limit{Within 2-minute dedupe window?}
     Limit -- Yes --> Suppress[Suppress repeated alert]
     Limit -- No --> CheckChan{Notification Channel?}
 
@@ -442,6 +444,34 @@ Standard JSON format designed for ingestion by **PagerDuty**, **Opsgenie**, **Da
   "triggerSource": "POLLING",
   "error": "Ticket fields validation failed: Department not found",
   "timestamp": "2026-11-05T14:30:00.000Z"
+}
+```
+
+**Request signature.** A destination with a signing secret (`signingSecret`: 16 to 256 printable ASCII characters without spaces) signs every request, the failure alert and the test alert alike. Without a secret the request is unchanged and has no extra headers. A signed request carries these headers:
+
+| Header | Value |
+|---|---|
+| `Content-Type` | `application/json` |
+| `X-SyncHub-Timestamp` | Unix time of the request in seconds, as a decimal number |
+| `X-SyncHub-Signature` | `sha256=` followed by the lowercase hex HMAC-SHA256, keyed with the secret, of `<X-SyncHub-Timestamp>.<raw request body>` |
+
+The body is serialised once and signed exactly as it is sent, so the receiver computes the HMAC over the raw body bytes it received, not over JSON it parsed and serialised again. To verify a request: read the raw body, recompute the HMAC-SHA256 over the timestamp header, a dot and the raw body, compare the result in constant time with the hex after `sha256=`, and reject a timestamp older than about 5 minutes, so that a captured request cannot be replayed later. A receiver that does not verify can ignore the two headers. The secret is stored with the destination (encrypted at rest when `SETTINGS_ENCRYPTION_KEY` is set) and is never returned by the API.
+
+Verification in Node.js:
+
+```javascript
+import { createHmac, timingSafeEqual } from 'node:crypto';
+
+// rawBody: the request body as a Buffer, exactly as received (before any JSON parsing).
+function isValidSyncHubRequest(secret, headers, rawBody) {
+  const timestamp = String(headers['x-synchub-timestamp'] ?? '');
+  const signature = Buffer.from(String(headers['x-synchub-signature'] ?? ''));
+  // Replay protection: accept only a timestamp within 5 minutes of this server's clock.
+  if (!/^\d+$/.test(timestamp) || Math.abs(Date.now() / 1000 - Number(timestamp)) > 300) return false;
+  const hmac = createHmac('sha256', secret).update(`${timestamp}.`).update(rawBody).digest('hex');
+  const expected = Buffer.from(`sha256=${hmac}`);
+  // timingSafeEqual throws on buffers of different lengths, so compare the lengths first.
+  return signature.length === expected.length && timingSafeEqual(signature, expected);
 }
 ```
 
@@ -540,6 +570,7 @@ if (lastSent && now - lastSent < DEDUPE_MS) { // 120_000
 ```
 
 - **Filters**: Nothing is sent unless `enabled` and `webhookUrl` are set. `notifyOnFailure: false` suppresses all failure alerts. Unless `notifyOnPermanentFailOnly` is explicitly `false`, only alerts flagged `permanent` are sent (fatal and exhausted queue jobs, the first authentication rejection of a job, and a server crash).
+- **Routing**: Checked after these filters and before the deduplication and the per-destination cap. An alert that carries the ID of a sync rule is a rule failure: the sync handler failures, the queue worker alerts of a job that names its rule, and "Polling discovery repeatedly failed". A destination receives it when its `integrationIds` is omitted or empty (every sync rule) or contains that ID. An alert without a rule ID is a system alert: "Sync server crashed", "Database backup failed", and a failure of a job that names no rule. A destination receives it unless its `includeSystemAlerts` is `false`. An alert routed elsewhere starts no deduplication window for the destination, does not count against its cap and is not counted as suppressed. The ID of a deleted rule stays in `integrationIds` and matches nothing.
 - **Key Construction**: Combines `entityKey` (e.g. `DEMO-102` or `#132442`) and the first 50 characters of the error message string.
 - **Window**: 120,000 milliseconds (2 minutes). Repeated occurrences within this timeframe are discarded.
 - **Redaction**: The error text is passed through the classifier's provider-text sanitizer before any channel payload is built: control characters are stripped, `Bearer`/`Basic` credentials and `token=`/`api_key=`/`password=`/`authorization=` values are replaced with `[REDACTED]`, and the text is capped at 1000 characters.
