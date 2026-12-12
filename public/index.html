@@ -2180,6 +2180,7 @@
               <div class="flex flex-wrap items-center gap-2"><h3 class="font-semibold text-fg min-w-0 break-all" x-text="record.name"></h3><span class="text-xs rounded px-2 py-1 bg-slate-700 text-slate-200" x-text="record.enabled ? 'Enabled' : 'Disabled'"></span><span x-show="record.channel === 'TEAMS'" class="text-xs rounded px-2 py-1 bg-amber-500/10 text-amber-400">Deprecated</span></div>
               <p class="text-xs text-slate-400"><i :class="notificationChannelIcon(record.channel)" aria-hidden="true"></i> <span x-text="notificationChannelLabel(record.channel)"></span> · <span x-text="!record.notifyOnFailure ? 'Failure alerts off' : record.notifyOnPermanentFailOnly ? 'Dead-letter only' : 'All failures'"></span></p>
               <p class="text-xs text-slate-400 break-all" x-text="record.channel === 'OPSGENIE' ? (record.apiKeyConfigured ? notificationRegionLabel(record.opsgenieRegion) + ' · key ' + (record.apiKeyMasked || '') : 'No API key configured') : (record.webhookUrlMasked || 'No webhook configured')"></p>
+              <p class="text-xs text-slate-400"><span x-text="notificationRoutingSummary(record)"></span><span x-show="record.signingSecretConfigured"> · signed</span></p>
               <div class="flex flex-wrap gap-3 text-xs"><button @click="editNotification(record)" :disabled="notificationBusy" class="min-h-[44px] cursor-pointer text-blue-400 disabled:opacity-40">Edit</button><button @click="deleteNotification(record)" :disabled="notificationBusy" class="min-h-[44px] cursor-pointer text-red-400 disabled:opacity-40">Delete</button><button @click="testNotification(record)" :disabled="notificationBusy || !(record.webhookConfigured || record.apiKeyConfigured) || (notificationEditingId === record.id && notificationSettingsDirty)" class="min-h-[44px] cursor-pointer text-blue-400 disabled:opacity-40">Send test</button></div>
             </article>
           </template>
@@ -2240,6 +2241,16 @@
           </p>
         </div>
 
+        <!-- Generic webhook: optional HMAC signature -->
+        <div x-show="notificationForm.channel === 'GENERIC_WEBHOOK'" x-cloak>
+          <label for="notification-signing-secret" class="block text-xs font-medium text-slate-300 mb-1.5">Signing secret (optional)</label>
+          <input type="password" id="notification-signing-secret" name="notificationSigningSecret" x-model="notificationForm.signingSecret" :disabled="notificationBusy"
+            aria-describedby="notification-signing-secret-hint" autocomplete="off" spellcheck="false"
+            :placeholder="notificationRecords.find(r => r.id === notificationEditingId)?.signingSecretConfigured ? 'Saved — leave empty to keep' : '16 to 256 characters, no spaces'"
+            class="w-full bg-slate-900 border border-slate-700/80 rounded-md px-4 py-2 text-sm text-fg font-mono placeholder-slate-500 focus:border-blue-500 transition-colors">
+          <p id="notification-signing-secret-hint" class="text-xs text-slate-400 mt-2">Signs every request with HMAC-SHA256, so the receiver can verify it with the X-SyncHub-Timestamp and X-SyncHub-Signature headers. A saved secret can be replaced; to stop signing, add the destination again without one.</p>
+        </div>
+
         <!-- Opsgenie / JSM Operations -->
         <div x-show="notificationForm.channel === 'OPSGENIE'" x-cloak class="space-y-4">
           <div>
@@ -2261,6 +2272,25 @@
             <p class="text-[11px] text-slate-500 mt-1">Opsgenie ends support on 5 April 2027; after moving to Jira Service Management, choose Jira Service Management Operations.</p>
           </div>
         </div>
+
+        <!-- Routing: which failures this destination receives -->
+        <fieldset class="pt-4 space-y-3 border-t border-slate-800" aria-describedby="notification-routing-hint">
+          <legend class="text-xs font-medium text-slate-300">Sync rules</legend>
+          <div class="flex flex-wrap gap-2">
+            <template x-for="option in notificationRuleOptions" :key="option.id">
+              <label class="flex items-center gap-2 cursor-pointer text-xs text-slate-300 bg-slate-950 px-2.5 py-1.5 rounded-md border border-slate-800">
+                <input type="checkbox" :value="option.id" x-model="notificationForm.integrationIds" :disabled="notificationBusy"
+                  class="rounded bg-slate-900 border-slate-700 text-blue-600 focus:ring-0">
+                <span class="break-all" x-text="option.label"></span>
+              </label>
+            </template>
+          </div>
+          <p id="notification-routing-hint" class="text-xs text-slate-400" role="status" x-text="notificationRoutingHint"></p>
+        </fieldset>
+        <label class="flex items-center gap-2 cursor-pointer text-xs font-medium text-slate-300">
+          <input type="checkbox" x-model="notificationForm.includeSystemAlerts" :disabled="notificationBusy" class="rounded bg-slate-900 border-slate-700 text-blue-600 focus:ring-0">
+          <span>System alerts (server crash, failed database backup)</span>
+        </label>
 
         <div class="pt-3 border-t border-slate-800 flex gap-3"><button type="submit" :disabled="notificationBusy" class="min-h-[44px] cursor-pointer px-5 py-2 bg-fg hover:bg-fg/90 disabled:opacity-40 text-canvas text-xs font-medium rounded-md" x-text="notificationSaving ? 'Saving…' : 'Save Notification'"></button><button type="button" @click="cancelNotification()" :disabled="notificationBusy" class="min-h-[44px] cursor-pointer px-4 py-2 text-slate-300 text-xs">Cancel</button></div>
       </form>

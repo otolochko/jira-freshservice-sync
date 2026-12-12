@@ -262,7 +262,7 @@ Key-value storage for alert settings and other application-level configuration. 
 
 #### Stored Keys & Value Formats
 
-1. **`notification_config`**: Serialized `AlertNotification[]`. Each entry includes `id`, `name`, `createdAt`, `updatedAt` and the [`NotificationConfig`](../src/types/index.ts) fields (`enabled`, `channel`, `webhookUrl`, `notifyOnFailure`, `notifyOnPermanentFailOnly`, and for `OPSGENIE` `apiKey` and `opsgenieRegion`; the API key is encrypted with the rest of the setting). A legacy singleton with a saved webhook is converted into one record on first access, preserving its settings and secret. The conversion persists stable IDs, and an empty array remains empty after restart; a missing row or JSON `null` means no destinations. No new table is needed. Legacy `getNotificationConfig` / `setNotificationConfig` access only the first record and preserve the rest. A value that is encrypted while no key is set, does not decrypt or parse, or has another shape (an element that is not an object with a string `id`, a `webhookUrl` or `apiKey` that is not a string) makes `getNotifications` throw `NotificationsUnreadableError` and write nothing (`Alert destinations cannot be read, so no failure alert is sent: …`, never quoting the stored text); `notificationsReadError()` reports it without writing (health, the Inbox), and `discardUnreadableNotifications()` replaces such a value with `[]` (false, and nothing written, while it can be read). See [Configuration](configuration.md#23-alert--notification-configuration-notification_config).
+1. **`notification_config`**: Serialized `AlertNotification[]`. Each entry includes `id`, `name`, `createdAt`, `updatedAt` and the [`NotificationConfig`](../src/types/index.ts) fields (`enabled`, `channel`, `webhookUrl`, `notifyOnFailure`, `notifyOnPermanentFailOnly`, for `OPSGENIE` `apiKey` and `opsgenieRegion`, the optional routing fields `integrationIds` and `includeSystemAlerts`, and for `GENERIC_WEBHOOK` the optional `signingSecret`; the API key and the signing secret are encrypted with the rest of the setting). `integrationIds` lists the sync rules whose failures the destination receives: omitted or empty means every rule, and the id of a deleted rule stays in the list and matches nothing. `includeSystemAlerts` says whether alerts that belong to no sync rule (server crash, failed database backup) are delivered; omitted means `true`. A legacy singleton with a saved webhook is converted into one record on first access, preserving its settings and secret. The conversion persists stable IDs, and an empty array remains empty after restart; a missing row or JSON `null` means no destinations. No new table is needed. Legacy `getNotificationConfig` / `setNotificationConfig` access only the first record and preserve the rest; `setNotificationConfig` keeps that record's `integrationIds` and `includeSystemAlerts` where the caller passes none (routing it passes wins) and drops its `signingSecret`, as it drops `apiKey` and `opsgenieRegion`. A value that is encrypted while no key is set, does not decrypt or parse, or has another shape (an element that is not an object with a string `id`, a `webhookUrl`, `apiKey` or `signingSecret` that is not a string, `integrationIds` that are not an array of strings) makes `getNotifications` throw `NotificationsUnreadableError` and write nothing (`Alert destinations cannot be read, so no failure alert is sent: …`, never quoting the stored text); `notificationsReadError()` reports it without writing (health, the Inbox), and `discardUnreadableNotifications()` replaces such a value with `[]` (false, and nothing written, while it can be read). See [Configuration](configuration.md#23-alert--notification-configuration-notification_config).
 
 2. **`retention_config`**: `{ "logsDays": n }`, never encrypted.
 
@@ -270,14 +270,17 @@ Key-value storage for alert settings and other application-level configuration. 
 
 4. **`maintenance_paused`**: `{ "paused": boolean, "since": ISO string | null, "resumedAt": ISO string | null }`, never encrypted, written by `POST /api/settings/maintenance` ([`src/db/maintenance.ts`](../src/db/maintenance.ts)). While `paused`, polling, the queue worker and historical migrations hold; the queue worker, polling and migration read it on every check, so it survives restarts. A missing or invalid row reads as not paused. See [Configuration](configuration.md#26-maintenance-pause-maintenance_paused).
 
-**Legacy rows.** Databases created before connections existed may still hold `jira_config` and `fresh_config` rows (a single Jira site and Freshworks account). They are ignored: nothing reads them, they are not migrated into `connections` and they are not deleted. If a key is configured, a plaintext row is still encrypted at startup, but an encrypted one is not checked against the key, so a row encrypted with a lost key does not block a start with a new key (it keeps its old value).
+**Legacy rows.** Databases created before connections existed may still hold `jira_config` and `fresh_config` rows (a single Jira site and Freshworks account). They are ignored: nothing reads them, they are not migrated into `connections` and they are not deleted. If a key is configured, a plaintext row is still encrypted at startup, but an encrypted one never stops a start: a row the key does not decrypt is left as it is, so a row encrypted with a lost key does not block a start with a new key (it keeps its old value). During a key rotation (below) such a row is re-encrypted with the current key when the previous key decrypts it, and is left untouched otherwise.
 
 #### Encryption at Rest
 
 When `SETTINGS_ENCRYPTION_KEY` is configured, `setSetting` stores `notification_config` (and any surviving legacy `jira_config` / `fresh_config` row) as `enc:v1:<iv>:<tag>:<ciphertext>` (base64 parts; AES-256-GCM with a random 12-byte IV, key derived from the secret with scrypt). Other settings are never encrypted, and `getSetting` still reads plaintext rows with or without a key (implemented in [`src/db/settingsCrypto.ts`](../src/db/settingsCrypto.ts)).
 
-- **Startup migration:** on start with a key, one transaction validates already-encrypted rows (decrypting each once; not the unread legacy rows above) and encrypts plaintext rows, both in `settings` and in `connections.config`. `secure_delete` is enabled for it and the WAL is checkpointed afterwards so the old plaintext is not left in the database file.
-- **Wrong or changed key:** the constructor throws `Stored credentials could not be decrypted; check SETTINGS_ENCRYPTION_KEY` and the service does not start. Restore the old key. If it is lost, start without a key, replace (or delete) every connection that cannot be read and discard the alert destinations, then start with the new key ([Configuration](configuration.md#2-connections-and-application-settings), **Lost key**).
+- **Startup migration:** on start with a key, one transaction validates already-encrypted rows (decrypting each once; the unread legacy rows above never fail it) and encrypts plaintext rows, both in `settings` and in `connections.config`. With a previous key (key rotation, below) the same transaction re-encrypts with the current key every value that only the previous key decrypts. `secure_delete` is enabled for it and the WAL is checkpointed afterwards so the old plaintext, or the value encrypted with the previous key, is not left in the database file.
+- **Wrong key:** without a previous key, the constructor throws `Stored credentials could not be decrypted; check SETTINGS_ENCRYPTION_KEY` and the service does not start. Restore the old key, or pass it as the previous key to change the key (next item). If it is lost, start without a key, replace (or delete) every connection that cannot be read and discard the alert destinations, then start with the new key ([Configuration](configuration.md#2-connections-and-application-settings), **Lost key**).
+- **Key rotation:** the `AppDatabase` option `previousEncryptionKey` (environment variable `SETTINGS_ENCRYPTION_KEY_PREVIOUS`, read only in [`src/server.ts`](../src/server.ts); both keys are trimmed, and a blank one counts as unset) makes the startup migration treat each value in this order: plaintext is encrypted with the current key; a value the current key decrypts is left; a value the previous key decrypts is re-encrypted with the current key. `rotatedSecrets` is the number of values re-encrypted from the previous key at this start (`null` when no previous key was given). `server.ts` logs `Encryption key rotation complete: …` with it as the `reencrypted` field when it is above zero, and `SETTINGS_ENCRYPTION_KEY_PREVIOUS is set, but no stored credential is encrypted with it; remove it` when it is zero; neither key nor any stored text is logged. A previous key left set changes nothing at later starts (it is derived only when a value needs it), and a previous key equal to the current one re-encrypts nothing. Operator procedure and backups: [Deployment](deployment.md#rotating-the-encryption-key).
+- **Neither key decrypts:** with a previous key, a connection or `notification_config` that neither key decrypts makes the constructor throw `Stored credentials could not be decrypted; check SETTINGS_ENCRYPTION_KEY and SETTINGS_ENCRYPTION_KEY_PREVIOUS`. The transaction rolls back, so no value is changed, and the service does not start. The unread legacy rows are the exception (see **Legacy rows** above).
+- **Previous key without a current key:** the constructor throws `SETTINGS_ENCRYPTION_KEY_PREVIOUS is set without SETTINGS_ENCRYPTION_KEY; set the new key in SETTINGS_ENCRYPTION_KEY, or remove both` before the database file is opened.
 - **No key on an encrypted database:** the database opens, but reading the credentials throws: an encrypted setting `SETTINGS_ENCRYPTION_KEY is required to read stored credentials` (`notification_config` a `NotificationsUnreadableError`, see above), an encrypted `connections.config` a `ConnectionUnreadableError` (`<Jira|Freshworks> connection "<name>" (<id>) cannot be read: SETTINGS_ENCRYPTION_KEY is required to read stored credentials; start the service with the key they were saved with, or replace its configuration on the Connections tab`). A connection config that cannot be decrypted or parsed gives `… cannot be read: its stored configuration is not valid; replace its configuration on the Connections tab, or restore the database from a backup`; the message never quotes the stored text ([Project Pitfalls §25](project-pitfalls.md)). Writes without a key store plaintext, also a replaced connection configuration; the next start with a key encrypts it.
 - **No key at all:** values stay plaintext, as before. Back up the key separately from database backups.
 
@@ -655,16 +658,30 @@ export type SyncLogStatus = 'SUCCESS' | 'FAILED' | 'SKIPPED' | 'PENDING';
 Defined in [`src/types/index.ts`](../src/types/index.ts):
 
 ```typescript
+export type OpsgenieRegion = 'US' | 'EU' | 'JSM';
+
 export interface NotificationConfig {
   enabled: boolean;
   channel: NotificationChannel;
-  webhookUrl: string; // '' for OPSGENIE
-  apiKey?: string; // OPSGENIE only
-  opsgenieRegion?: 'US' | 'EU' | 'JSM'; // OPSGENIE only, default US
+  webhookUrl: string;
   notifyOnFailure: boolean;
   notifyOnPermanentFailOnly: boolean; // only notify when queue attempts exhausted
+  /** OPSGENIE only: API key of an Opsgenie / JSM Operations API integration (GenieKey). A secret: never returned by the API. */
+  apiKey?: string;
+  /** OPSGENIE only: which Alerts API receives the alert (default US). */
+  opsgenieRegion?: OpsgenieRegion;
+  /**
+   * The sync rules whose failures this destination receives; omitted or empty = every rule. The id of a deleted rule
+   * stays in the list and matches nothing (emptying the list would widen the destination to every rule).
+   */
+  integrationIds?: string[];
+  /** Whether alerts that belong to no sync rule (server crash, failed database backup) are delivered; omitted = true. */
+  includeSystemAlerts?: boolean;
+  /** GENERIC_WEBHOOK only: key of the HMAC-SHA256 request signature. A secret: never returned by the API. */
+  signingSecret?: string;
 }
 
+/** A saved failure-alert destination. Webhook URLs must be redacted in API responses. */
 export interface AlertNotification extends NotificationConfig {
   id: string;
   name: string;

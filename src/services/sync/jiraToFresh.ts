@@ -751,6 +751,7 @@ export async function handleJiraEvent(ctx: SyncHandlerContext, event: JiraSyncEv
       title: `Jira ${jiraKey} Sync Failure`,
       message: `Failed to synchronize Jira issue ${jiraKey} to Freshworks.`,
       entityKey: jiraKey,
+      integrationId: failedIntegrationId,
       triggerSource: event.triggerSource || 'POLLING',
       error: reason
     });

@@ -130,6 +130,18 @@ test('entering the Notifications tab reloads the alert destinations, unless an a
   assert.equal(d.calls.fetchNotificationSettings, 1);
 });
 
+test('entering the Notifications tab also reloads the rule list its routing checkboxes and summaries read (JFSHD-130)', async () => {
+  const d = await initWithTab('dashboard');
+  for (const key of Object.keys(d.calls)) delete d.calls[key];
+  d.watchers.tab('alerts', 'inbox');
+  assert.equal(d.calls.fetchIntegrations, 1);
+  assert.equal(d.calls.fetchNotificationSettings, 1);
+  // Leaving it loads neither again.
+  d.watchers.tab('settings', 'alerts');
+  assert.equal(d.calls.fetchIntegrations, 1);
+  assert.equal(d.calls.fetchNotificationSettings, 1);
+});
+
 test('openInboxPage starts fresh and loads the rules and the Inbox; leaving stops loads and push tracking', () => {
   const { app } = dashboard();
   const calls = countLoaders(app);

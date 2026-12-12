@@ -250,18 +250,27 @@ const notificationSchema = z.object({
   // Sent in an Authorization header: only characters of an Opsgenie key, so it cannot inject headers.
   apiKey: z.string().trim().regex(/^(?:[A-Za-z0-9-]{1,128})?$/, 'API key may contain only letters, digits and hyphens (max 128)').default(''),
   opsgenieRegion: z.enum(['US', 'EU', 'JSM']).optional(),
-  notifyOnFailure: z.boolean().default(true), notifyOnPermanentFailOnly: z.boolean().default(true)
+  notifyOnFailure: z.boolean().default(true), notifyOnPermanentFailOnly: z.boolean().default(true),
+  // Routing has no default here: an update that omits a field keeps the stored one instead of widening the destination.
+  integrationIds: z.array(text.max(200)).max(500).transform(ids => [...new Set(ids)]).optional(),
+  includeSystemAlerts: z.boolean().optional(),
+  // An HMAC key both sides must hold byte for byte, so it is never trimmed; the fixed message never quotes it.
+  signingSecret: z.string().regex(/^(?:[\x21-\x7e]{16,256})?$/, 'Signing secret must be 16 to 256 printable ASCII characters without spaces').default('')
 });
 
 /** Never expose webhook credentials from saved notification records. */
 function safeNotification<T extends NotificationConfig>(config: T) {
-  const { webhookUrl: stored, apiKey: storedKey, ...rest } = config;
+  const { webhookUrl: stored, apiKey: storedKey, signingSecret, ...rest } = config;
   let webhookUrlMasked = '';
   try { if (stored) webhookUrlMasked = `${new URL(stored).origin}/…${stored.slice(-4)}`; } catch { webhookUrlMasked = '…'; }
   return {
     ...rest, webhookUrl: '', webhookConfigured: Boolean(stored), webhookUrlMasked,
     // A short key would be mostly visible in its last four characters.
-    apiKey: '', apiKeyConfigured: Boolean(storedKey), apiKeyMasked: storedKey ? (storedKey.length >= 16 ? `…${storedKey.slice(-4)}` : '…') : ''
+    apiKey: '', apiKeyConfigured: Boolean(storedKey), apiKeyMasked: storedKey ? (storedKey.length >= 16 ? `…${storedKey.slice(-4)}` : '…') : '',
+    // No masked form: no part of an HMAC key is shown.
+    signingSecretConfigured: Boolean(signingSecret),
+    // The routing as it applies, so a record saved before these fields existed reads like any other.
+    integrationIds: rest.integrationIds ?? [], includeSystemAlerts: rest.includeSystemAlerts !== false
   };
 }
 
@@ -1060,7 +1069,7 @@ export async function apiRoutes(
   });
 
   fastify.post('/notifications', readableNotifications, async (req, reply) => {
-    const { apiKey, opsgenieRegion, ...body } = req.body as NotificationConfig & { name: string };
+    const { apiKey, opsgenieRegion, signingSecret, ...body } = req.body as NotificationConfig & { name: string };
     if (body.channel === 'OPSGENIE') {
       if (!apiKey) return reply.code(400).send({ error: 'Opsgenie API key is required' });
       const notification = db.createNotification({ ...body, webhookUrl: '', apiKey, opsgenieRegion: opsgenieRegion ?? 'US' });
@@ -1068,7 +1077,8 @@ export async function apiRoutes(
       return reply.code(201).send(safeNotification(notification));
     }
     if (!body.webhookUrl) return reply.code(400).send({ error: 'Webhook URL is required' });
-    const notification = db.createNotification(body);
+    // Only a generic webhook is signed: no other channel ever stores the secret.
+    const notification = db.createNotification({ ...body, ...(body.channel === 'GENERIC_WEBHOOK' && signingSecret && { signingSecret }) });
     alertService.refreshDestinations();
     return reply.code(201).send(safeNotification(notification));
   });
@@ -1076,7 +1086,11 @@ export async function apiRoutes(
   fastify.put<{ Params: { id: string } }>('/notifications/:id', readableNotifications, async (req, reply) => {
     const existing = db.getNotification(req.params.id);
     if (!existing) return reply.code(404).send({ error: 'Notification not found' });
-    const { apiKey, opsgenieRegion, ...body } = req.body as NotificationConfig & { name: string };
+    const { apiKey, opsgenieRegion, signingSecret, ...body } = req.body as NotificationConfig & { name: string };
+    // PUT replaces the record, but routing left out of the body stays as stored: a client that does not know the
+    // fields (a dashboard loaded before the upgrade, a script) must not widen a destination to every rule.
+    body.integrationIds ??= existing.integrationIds;
+    body.includeSystemAlerts ??= existing.includeSystemAlerts;
     let update: NotificationConfig & { name: string };
     if (body.channel === 'OPSGENIE') {
       // A blank key keeps the stored one, but only from an Opsgenie destination: a type change never carries a secret over.
@@ -1088,7 +1102,9 @@ export async function apiRoutes(
       // Teams Workflows destination would look migrated while alerts still go to the retiring connector.
       const url = body.webhookUrl || (existing.channel === body.channel ? existing.webhookUrl : '');
       if (!url) return reply.code(400).send({ error: 'Webhook URL is required' });
-      update = { ...body, webhookUrl: url };
+      // A blank signing secret keeps the stored one, which only a generic webhook has; any other channel drops it.
+      const secret = body.channel === 'GENERIC_WEBHOOK' ? signingSecret || (existing.channel === 'GENERIC_WEBHOOK' ? existing.signingSecret : '') : '';
+      update = { ...body, webhookUrl: url, ...(secret && { signingSecret: secret }) };
     }
     const notification = db.updateNotification(existing.id, update) as AlertNotification;
     alertService.refreshDestinations();

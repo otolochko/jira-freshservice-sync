@@ -67,7 +67,7 @@ test('the Alerts page is restored from saved navigation', async () => {
   assert.equal(app.tab, 'alerts');
 });
 
-const record = { id: 'one', name: 'Operations', enabled: true, channel: 'DISCORD', webhookUrl: '', webhookConfigured: true, webhookUrlMasked: 'https://discord.com/***', notifyOnFailure: true, notifyOnPermanentFailOnly: false };
+const record = { id: 'one', name: 'Operations', enabled: true, channel: 'DISCORD', webhookUrl: '', webhookConfigured: true, webhookUrlMasked: 'https://discord.com/***', notifyOnFailure: true, notifyOnPermanentFailOnly: false, integrationIds: [] as string[], includeSystemAlerts: true, signingSecretConfigured: false };
 
 test('loads all saved destinations and reports load errors', async () => {
   const { app, context } = dashboard();
@@ -127,7 +127,8 @@ test('deletion confirms the name and refreshes the collection', async () => {
   context.apiRequest = async (url: string, options?: { method?: string }) => { calls.push(url); return options ? response({ success: true }) : response({ notifications: [] }); };
   await app.deleteNotification(record);
   assert.match(question, /Operations/);
-  assert.deepEqual(calls, ['/api/notifications/one', '/api/notifications']);
+  // The rule list is read again too: the routing lines of the remaining destinations name deleted rules by it.
+  assert.deepEqual(calls, ['/api/notifications/one', '/api/integrations', '/api/notifications']);
   assert.equal(app.notificationRecords.length, 0);
 });
 
@@ -337,7 +338,7 @@ test('a save refused with 409 shows the server reason; other failures keep the g
 
 // --- Opsgenie and Teams Workflows (JFSHD-113) ---------------------------------
 
-const opsgenie = { id: 'og', name: 'On-call', enabled: true, channel: 'OPSGENIE', webhookUrl: '', webhookConfigured: false, webhookUrlMasked: '', apiKeyConfigured: true, apiKeyMasked: '…a1b2', opsgenieRegion: 'EU', notifyOnFailure: true, notifyOnPermanentFailOnly: true };
+const opsgenie = { id: 'og', name: 'On-call', enabled: true, channel: 'OPSGENIE', webhookUrl: '', webhookConfigured: false, webhookUrlMasked: '', apiKeyConfigured: true, apiKeyMasked: '…a1b2', opsgenieRegion: 'EU', notifyOnFailure: true, notifyOnPermanentFailOnly: true, integrationIds: [] as string[], includeSystemAlerts: true, signingSecretConfigured: false };
 
 test('an Opsgenie destination is saved with its key and region and no webhook URL', async () => {
   const { app, context } = dashboard();
@@ -419,4 +420,292 @@ test('markup: the provider list has Teams Workflows and Opsgenie, and the fields
   assert.match(html, /id="notification-opsgenie-region"[^>]*x-model="notificationForm\.opsgenieRegion"/);
   assert.match(html, /!\(record\.webhookConfigured \|\| record\.apiKeyConfigured\)/);
   assert.match(html, /type="password" id="notification-api-key"/);
+});
+
+// --- Routing by sync rule and signed generic webhooks (JFSHD-130) -------------
+
+const rules = [{ id: 'r1', name: 'Payments' }, { id: 'r2', name: 'Support desk' }];
+const unreadableRule = { id: 'bad', name: 'Broken rule', error: 'Rule configuration cannot be read' };
+/** A signed generic webhook that receives the failures of two rules and no system alerts. */
+const routed = { id: 'hook', name: 'Payments team', enabled: true, channel: 'GENERIC_WEBHOOK', webhookUrl: '', webhookConfigured: true, webhookUrlMasked: 'https://hooks.example/***', notifyOnFailure: true, notifyOnPermanentFailOnly: true, integrationIds: ['r1', 'r2'], includeSystemAlerts: false, signingSecretConfigured: true };
+const SECRET = 'whsec_0123456789abcdef';
+
+/** Saves the editor's form and returns the JSON body of the one save request. */
+async function saveBody(app: any, context: vm.Context): Promise<Record<string, unknown>> {
+  const bodies: Array<Record<string, unknown>> = [];
+  context.apiRequest = async (_url: string, options?: { body?: string }) => {
+    if (options?.body) bodies.push(JSON.parse(options.body));
+    return options ? response({}) : response({ notifications: [] });
+  };
+  await app.saveNotificationSettings();
+  assert.equal(bodies.length, 1);
+  return bodies[0];
+}
+
+/** A dashboard whose rule list has loaded: two readable rules and one whose configuration cannot be read. */
+function routingDashboard() {
+  const d = dashboard();
+  d.app.integrations = rules.map(rule => ({ ...rule }));
+  d.app.invalidIntegrations = [{ ...unreadableRule }];
+  d.app.integrationsLoaded = true;
+  return d;
+}
+
+test('a new generic webhook is saved with its ticked rules, the system-alert choice and the signing secret (JFSHD-130)', async () => {
+  const { app, context } = dashboard();
+  app.addNotification();
+  Object.assign(app.notificationForm, { name: 'Payments team', channel: 'GENERIC_WEBHOOK', webhookUrl: 'https://hooks.example/alerts', integrationIds: ['r1', 'r2'], includeSystemAlerts: false, signingSecret: SECRET });
+  const body = await saveBody(app, context);
+  assert.deepEqual(body.integrationIds, ['r1', 'r2']);
+  assert.equal(body.includeSystemAlerts, false);
+  assert.equal(body.signingSecret, SECRET);
+  assert.equal(body.webhookUrl, 'https://hooks.example/alerts');
+});
+
+test('every other provider sends its routing but never a signing secret typed before the provider was switched (JFSHD-130)', async () => {
+  for (const channel of ['SLACK', 'DISCORD', 'TEAMS', 'TEAMS_WORKFLOW', 'OPSGENIE']) {
+    const { app, context } = dashboard();
+    app.addNotification();
+    Object.assign(app.notificationForm, { name: 'Team', channel: 'GENERIC_WEBHOOK', webhookUrl: 'https://hooks.example/alerts', apiKey: 'abc-123', integrationIds: ['r2'], includeSystemAlerts: false, signingSecret: SECRET });
+    app.notificationForm.channel = channel;
+    const body = await saveBody(app, context);
+    assert.equal('signingSecret' in body, false, channel);
+    assert.equal(JSON.stringify(body).includes(SECRET), false, channel + ': the typed secret is in no field');
+    assert.deepEqual(body.integrationIds, ['r2'], channel);
+    assert.equal(body.includeSystemAlerts, false, channel);
+  }
+});
+
+test('the routing is always sent: an untouched destination as every rule with system alerts, an edit that unticks every rule as an empty list (JFSHD-130)', async () => {
+  const fresh = dashboard();
+  fresh.app.addNotification();
+  Object.assign(fresh.app.notificationForm, { name: 'Operations', webhookUrl: 'https://hooks.slack.com/services/a' });
+  const created = await saveBody(fresh.app, fresh.context);
+  assert.deepEqual(created.integrationIds, []);
+  assert.equal(created.includeSystemAlerts, true);
+
+  // PUT keeps the stored routing when the fields are omitted, so widening a destination needs them in the body.
+  const { app, context } = dashboard();
+  app.editNotification(routed);
+  app.notificationForm.integrationIds = [];
+  app.notificationForm.includeSystemAlerts = true;
+  const edited = await saveBody(app, context);
+  assert.deepEqual(edited.integrationIds, []);
+  assert.equal(edited.includeSystemAlerts, true);
+  // A blank secret is what keeps the saved one.
+  assert.equal(edited.signingSecret, '');
+});
+
+test('editing copies the routing of the record, never shows its secret, and cancel or Add destination start clean (JFSHD-130)', () => {
+  const { app } = dashboard();
+  const saved = { ...routed, integrationIds: [...routed.integrationIds] };
+  app.editNotification(saved);
+  assert.deepEqual(plain(app.notificationForm.integrationIds), ['r1', 'r2']);
+  assert.equal(app.notificationForm.includeSystemAlerts, false);
+  assert.equal(app.notificationForm.signingSecret, '');
+  assert.equal(app.notificationSettingsDirty, false);
+
+  // The checkboxes write into the form's own list: the saved destination keeps its rules until the save.
+  app.notificationForm.integrationIds.push('r3');
+  assert.deepEqual(saved.integrationIds, ['r1', 'r2']);
+  assert.equal(app.notificationSettingsDirty, true);
+
+  app.notificationForm.signingSecret = SECRET;
+  app.cancelNotification();
+  assert.deepEqual(plain(app.notificationForm.integrationIds), []);
+  assert.equal(app.notificationForm.includeSystemAlerts, true);
+  assert.equal(app.notificationForm.signingSecret, '');
+  assert.equal(app.notificationSettingsDirty, false);
+
+  app.editNotification(saved);
+  app.notificationForm.signingSecret = SECRET;
+  app.addNotification();
+  assert.equal(app.notificationEditingId, null);
+  assert.deepEqual(plain(app.notificationForm.integrationIds), []);
+  assert.equal(app.notificationForm.includeSystemAlerts, true);
+  assert.equal(app.notificationForm.signingSecret, '');
+  assert.equal(app.notificationSettingsDirty, false);
+});
+
+test('the rule checkboxes list every rule, mark unreadable ones, and offer ticked ids of deleted rules for unticking (JFSHD-130)', () => {
+  const { app } = routingDashboard();
+  app.addNotification();
+  const listed = [
+    { id: 'r1', label: 'Payments' },
+    { id: 'r2', label: 'Support desk' },
+    { id: 'bad', label: 'Broken rule (configuration cannot be read)' },
+  ];
+  assert.deepEqual(plain(app.notificationRuleOptions), listed, 'nothing ticked');
+
+  app.notificationForm.integrationIds = ['r2', 'gone'];
+  assert.deepEqual(plain(app.notificationRuleOptions), [...listed, { id: 'gone', label: 'Deleted rule' }]);
+
+  // Until the rule list has loaded an id without a rule is not known to be deleted.
+  app.integrationsLoaded = false;
+  assert.deepEqual(plain(app.notificationRuleOptions), listed);
+  app.integrations = [];
+  app.invalidIntegrations = [];
+  assert.deepEqual(plain(app.notificationRuleOptions), []);
+
+  // A rule that exists but cannot be read is listed once, under its name.
+  const unreadable = routingDashboard();
+  unreadable.app.notificationForm.integrationIds = ['bad'];
+  assert.deepEqual(plain(unreadable.app.notificationRuleOptions), listed);
+  assert.equal(unreadable.app.notificationRuleExists('bad'), true);
+  assert.equal(unreadable.app.notificationRuleExists('r1'), true);
+  assert.equal(unreadable.app.notificationRuleExists('gone'), false);
+});
+
+test('the line under the rule checkboxes says that no tick means every rule (JFSHD-130)', () => {
+  const { app } = routingDashboard();
+  assert.equal(app.notificationRoutingHint, 'No rule ticked: failures of every sync rule are sent');
+  app.notificationForm.integrationIds = ['r1'];
+  assert.equal(app.notificationRoutingHint, 'Only failures of the 1 ticked rule are sent');
+  app.notificationForm.integrationIds = ['r1', 'r2', 'bad'];
+  assert.equal(app.notificationRoutingHint, 'Only failures of the 3 ticked rules are sent');
+});
+
+test('a saved destination shows which rules and whether system alerts reach it, without counting deleted rules (JFSHD-130)', () => {
+  const { app } = routingDashboard();
+  const summary = (integrationIds: string[], includeSystemAlerts = true) => app.notificationRoutingSummary({ ...record, integrationIds, includeSystemAlerts });
+  assert.equal(summary([]), 'Every sync rule · system alerts');
+  assert.equal(summary([], false), 'Every sync rule · no system alerts');
+  assert.equal(summary(['r1']), '1 sync rule · system alerts');
+  assert.equal(summary(['r1', 'r2'], false), '2 sync rules · no system alerts');
+  assert.equal(summary(['r1', 'bad']), '2 sync rules · system alerts', 'an unreadable rule still exists');
+  assert.equal(summary(['r1', 'gone']), '1 sync rule · system alerts');
+  assert.equal(summary(['gone', 'gone-too']), 'No existing sync rule (its rules were deleted) · system alerts');
+  assert.equal(summary(['gone'], false), 'No existing sync rule (its rules were deleted) · no system alerts');
+
+  // Before the rule list has loaded no id is known to be deleted, so none is dropped from the count.
+  app.integrationsLoaded = false;
+  assert.equal(summary(['r1', 'gone']), '2 sync rules · system alerts');
+  assert.equal(summary(['gone']), '1 sync rule · system alerts');
+  assert.equal(summary([]), 'Every sync rule · system alerts');
+});
+
+test('a refused signing secret or routing names the field and never repeats the typed secret (JFSHD-130)', async () => {
+  const { app, context, messages } = dashboard();
+  const typed = 'too short';
+  app.addNotification();
+  Object.assign(app.notificationForm, { name: 'Hook', channel: 'GENERIC_WEBHOOK', webhookUrl: 'https://hooks.example/alerts', signingSecret: typed });
+  context.apiRequest = async () => response({ error: 'Validation failed', details: { fieldErrors: { signingSecret: [typed] } } }, false);
+  await app.saveNotificationSettings();
+  assert.equal(messages[0], 'Enter a signing secret of 16 to 256 printable ASCII characters without spaces');
+  assert.doesNotMatch(messages[0], /too short/);
+  assert.equal(app.notificationEditorOpen, true);
+  assert.equal(app.notificationSaving, false);
+
+  context.apiRequest = async () => response({ error: 'Validation failed', details: { fieldErrors: { integrationIds: [typed], includeSystemAlerts: [typed], signingSecret: [typed] } } }, false);
+  await app.saveNotificationSettings();
+  assert.equal(messages[1], 'Select valid sync rules. System alerts setting must be true or false. Enter a signing secret of 16 to 256 printable ASCII characters without spaces');
+  assert.equal(messages.length, 2);
+});
+
+interface AlertsElement { name: string; attrs: Record<string, string>; parent: AlertsElement | null; shows: string[]; loops: string[]; text: string }
+
+/** Every element of the Notifications tab with its own text and the x-show and x-for expressions that enclose it. */
+function alertsElements(): AlertsElement[] {
+  const start = html.indexOf('TAB 4: ALERT NOTIFICATIONS');
+  const end = html.indexOf('TAB 5: SETTINGS');
+  assert.ok(start > 0 && end > start);
+  const elements: AlertsElement[] = [];
+  const stack: AlertsElement[] = [];
+  const parser = new Parser({
+    onopentag(name, attrs) {
+      const parent = stack.at(-1) ?? null;
+      const element = {
+        name, attrs, parent, text: '',
+        shows: [...(parent?.shows ?? []), ...(attrs['x-show'] === undefined ? [] : [attrs['x-show']])],
+        loops: [...(parent?.loops ?? []), ...(attrs['x-for'] === undefined ? [] : [attrs['x-for']])],
+      };
+      elements.push(element);
+      stack.push(element);
+    },
+    ontext(text) { const top = stack.at(-1); if (top) top.text += text; },
+    onclosetag() { stack.pop(); },
+  });
+  parser.write(html.slice(start, end));
+  parser.end();
+  return elements;
+}
+
+test('markup: the signing secret is a password field of the generic webhook only, and a saved one shows only that it is saved (JFSHD-130)', () => {
+  const input = alertsElements().find(element => element.attrs.id === 'notification-signing-secret');
+  assert.ok(input);
+  assert.equal(input.name, 'input');
+  assert.equal(input.attrs.type, 'password');
+  assert.equal(input.attrs.autocomplete, 'off');
+  assert.equal(input.attrs['x-model'], 'notificationForm.signingSecret');
+  assert.equal(input.attrs[':disabled'], 'notificationBusy');
+
+  const { app, context } = dashboard();
+  context.app = app;
+  const run = (expression: string) => vm.runInContext(`with (app) { (${expression}) }`, context);
+  const shown = () => input.shows.every(expression => Boolean(run(expression)));
+  app.tab = 'alerts';
+  app.addNotification();
+  assert.ok(input.shows.includes('notificationEditorOpen'));
+  for (const channel of ['SLACK', 'DISCORD', 'TEAMS', 'TEAMS_WORKFLOW', 'OPSGENIE']) {
+    app.notificationForm.channel = channel;
+    assert.equal(shown(), false, channel);
+  }
+  app.notificationForm.channel = 'GENERIC_WEBHOOK';
+  assert.equal(shown(), true);
+
+  // The field never holds or hints the saved secret: only whether one is saved.
+  assert.equal(run(input.attrs[':placeholder']), '16 to 256 characters, no spaces');
+  app.notificationRecords = [routed, { ...routed, id: 'plain', signingSecretConfigured: false }];
+  app.editNotification(routed);
+  assert.equal(run(input.attrs[':placeholder']), 'Saved — leave empty to keep');
+  app.editNotification(app.notificationRecords[1]);
+  assert.equal(run(input.attrs[':placeholder']), '16 to 256 characters, no spaces');
+});
+
+test('markup: the editor has one checkbox per rule option, the routing line and the system-alerts checkbox, for every provider (JFSHD-130)', () => {
+  const elements = alertsElements();
+  const editor = ["tab === 'alerts'", 'notificationEditorOpen'];
+
+  const rule = elements.find(element => element.attrs['x-model'] === 'notificationForm.integrationIds');
+  assert.ok(rule);
+  assert.equal(rule.name, 'input');
+  assert.equal(rule.attrs.type, 'checkbox');
+  assert.equal(rule.attrs[':value'], 'option.id');
+  assert.equal(rule.attrs[':disabled'], 'notificationBusy');
+  assert.deepEqual(rule.loops, ['option in notificationRuleOptions']);
+  // Not inside a block that follows the provider: Opsgenie and chat destinations are routed too.
+  assert.deepEqual(rule.shows, editor);
+  const label = elements.find(element => element.attrs['x-text'] === 'option.label');
+  assert.ok(label);
+  assert.equal(label.parent, rule.parent, 'the rule name labels its checkbox');
+  assert.equal(elements.find(element => element.attrs['x-for'] === 'option in notificationRuleOptions')?.attrs[':key'], 'option.id');
+
+  const hint = elements.find(element => element.attrs['x-text'] === 'notificationRoutingHint');
+  assert.ok(hint);
+  assert.deepEqual(hint.shows, editor);
+  assert.deepEqual(hint.loops, []);
+
+  const system = elements.find(element => element.attrs['x-model'] === 'notificationForm.includeSystemAlerts');
+  assert.ok(system);
+  assert.equal(system.name, 'input');
+  assert.equal(system.attrs.type, 'checkbox');
+  assert.equal(system.attrs[':disabled'], 'notificationBusy');
+  assert.deepEqual(system.shows, editor);
+  assert.ok(elements.some(element => element.parent === system.parent && element.text.trim() === 'System alerts (server crash, failed database backup)'));
+
+  // Rule names are operator text: rendered as text only.
+  assert.equal(elements.some(element => element.attrs['x-html'] !== undefined), false);
+});
+
+test('markup: each saved destination shows its routing line and a signed marker only when a secret is saved (JFSHD-130)', () => {
+  const elements = alertsElements();
+  const summary = elements.find(element => element.attrs['x-text'] === 'notificationRoutingSummary(record)');
+  assert.ok(summary);
+  assert.deepEqual(summary.loops, ['record in notificationRecords']);
+  assert.deepEqual(summary.shows, ["tab === 'alerts'"]);
+  const signed = elements.find(element => element.attrs['x-show'] === 'record.signingSecretConfigured');
+  assert.ok(signed);
+  assert.equal(signed.text.trim(), '· signed');
+  assert.equal(signed.parent, summary.parent, 'the marker ends the routing line');
+  assert.deepEqual(signed.loops, ['record in notificationRecords']);
 });

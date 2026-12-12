@@ -378,6 +378,8 @@ export class QueueWorker {
         ? Math.max(job.maxAttempts, OUTAGE_MAX_ATTEMPTS)
         : job.maxAttempts;
 
+      // The rule the worker ran the job for: its alerts are routed like the handler's own alert for the same failure.
+      const integrationId: string | undefined = typeof job.payload?.integrationId === 'string' ? job.payload.integrationId : undefined;
       const entityKey = job.payload?.jiraKey || job.payload?.issue?.key || (job.payload?.freshTicketId || job.payload?.ticket?.id ? `#${job.payload.freshTicketId || job.payload.ticket.id}` : undefined);
 
       if (classification.isFatal && classification.category !== 'AUTH') {
@@ -411,6 +413,7 @@ export class QueueWorker {
           permanent: true,
           message: `Job type ${job.type} encountered a non-retryable error and was stopped.`,
           entityKey,
+          integrationId,
           triggerSource: job.type,
           error: errorMsg
         });
@@ -429,6 +432,7 @@ export class QueueWorker {
             permanent: true,
             message: `Job type ${job.type} was rejected by the provider and will be retried up to ${maxAttempts} times.`,
             entityKey,
+            integrationId,
             triggerSource: job.type,
             error: errorMsg
           });
@@ -444,6 +448,7 @@ export class QueueWorker {
           permanent: true,
           message: `Job type ${job.type} has exhausted all ${maxAttempts} retry attempts.`,
           entityKey,
+          integrationId,
           triggerSource: job.type,
           error: errorMsg
         });

@@ -185,6 +185,12 @@ test('stored values of another shape are DAMAGED and left as they are', async ()
     '[{"webhookUrl":"https://hooks.example.com/SECRET-HOOK"}]',
     '[{"id":5,"webhookUrl":"https://hooks.example.com/SECRET-HOOK"}]',
     '[{"id":"a","webhookUrl":5}]',
+    '[{"id":"a","webhookUrl":"https://hooks.example.com/SECRET-HOOK","signingSecret":5}]',
+    '[{"id":"a","webhookUrl":"https://hooks.example.com/SECRET-HOOK","signingSecret":null}]',
+    '[{"id":"a","webhookUrl":"https://hooks.example.com/SECRET-HOOK","integrationIds":"rule-a"}]',
+    '[{"id":"a","webhookUrl":"https://hooks.example.com/SECRET-HOOK","integrationIds":["rule-a",5]}]',
+    '[{"id":"a","webhookUrl":"https://hooks.example.com/SECRET-HOOK","integrationIds":{"0":"rule-a"}}]',
+    '{"webhookUrl":"https://hooks.example.com/SECRET-HOOK","integrationIds":"rule-a"}',
     '"SECRET-TOKEN-123"',
     '5',
     'SECRET-TOKEN-123'
@@ -197,6 +203,12 @@ test('stored values of another shape are DAMAGED and left as they are', async ()
       assert.throws(() => db.getNotifications(), NotificationsUnreadableError, value);
       assert.equal(stored(db), value, value);
     }
+    // The same fields in their own shape are read as they are stored.
+    const routed = [{ id: 'a', webhookUrl: 'https://hooks.example.com/hook', signingSecret: 'signing-secret-0123456789', integrationIds: ['rule-a', 'rule-b'], includeSystemAlerts: false },
+      { id: 'b', webhookUrl: 'https://hooks.example.com/hook', integrationIds: [] }];
+    db.setSetting('notification_config', routed);
+    assert.equal(db.notificationsReadError(), null);
+    assert.deepEqual(db.getNotifications(), routed);
   } finally { db.close(); }
 
   // Regression: a string element was listed through safeNotification, which spread it into one property per character.

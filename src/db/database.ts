@@ -48,6 +48,9 @@ export const SECRET_SETTING_KEYS = ['jira_config', 'fresh_config', 'notification
  * saved with a lost key must not stop a start with a new key once every row that is read was replaced or discarded.
  */
 const UNREAD_SECRET_SETTING_KEYS = ['jira_config', 'fresh_config'];
+/** Key rotation: a stored value that is read decrypts with neither key. Fixed text; the start is refused. */
+const ROTATION_DECRYPT_ERROR = 'Stored credentials could not be decrypted; check SETTINGS_ENCRYPTION_KEY and SETTINGS_ENCRYPTION_KEY_PREVIOUS';
+const PREVIOUS_KEY_ALONE_ERROR = 'SETTINGS_ENCRYPTION_KEY_PREVIOUS is set without SETTINGS_ENCRYPTION_KEY; set the new key in SETTINGS_ENCRYPTION_KEY, or remove both';
 
 type CreationDirection = 'JIRA_TO_FRESH' | 'FRESH_TO_JIRA';
 
@@ -370,8 +373,17 @@ function logEntryFilter(filters: LogRunFilters): { clauses: string[]; params: Ar
 export class AppDatabase {
   private db: Database.Database;
   private settingsKey: Buffer | null = null;
+  /**
+   * Key rotation at this start: how many stored secrets were re-encrypted from `previousEncryptionKey` to
+   * `encryptionKey` (0 when none needed it), or null when no previous key was given.
+   */
+  readonly rotatedSecrets: number | null = null;
 
-  constructor(dbPath: string = './data/sync.db', options: { encryptionKey?: string } = {}) {
+  constructor(dbPath: string = './data/sync.db', options: { encryptionKey?: string; previousEncryptionKey?: string } = {}) {
+    const encryptionKey = options.encryptionKey?.trim();
+    const previousKey = options.previousEncryptionKey?.trim();
+    // Without a current key the rows of the previous one could only stay unreadable, and new ones be stored in plaintext.
+    if (previousKey && !encryptionKey) throw new Error(PREVIOUS_KEY_ALONE_ERROR);
     const dir = path.dirname(dbPath);
     if (!fs.existsSync(dir)) {
       fs.mkdirSync(dir, { recursive: true });
@@ -382,10 +394,10 @@ export class AppDatabase {
     this.db.pragma('foreign_keys = ON');
     this.db.pragma('busy_timeout = 5000');
     this.initSchema();
-    const encryptionKey = options.encryptionKey?.trim();
     if (encryptionKey) {
       this.settingsKey = deriveSettingsKey(encryptionKey);
-      this.encryptStoredSecrets();
+      const rotated = this.encryptStoredSecrets(previousKey);
+      if (previousKey) this.rotatedSecrets = rotated;
     }
     this.db.transaction(() => {
       if (!this.db.prepare("SELECT 1 FROM settings WHERE key = 'creation_intents_migrated'").get()) {
@@ -787,30 +799,53 @@ export class AppDatabase {
   // --- Settings ---
   /**
    * Validates the key against already-encrypted credentials that are read (a wrong key throws) and encrypts
-   * plaintext ones. secure_delete zeroes the overwritten plaintext; the WAL is truncated afterwards.
+   * plaintext ones. With `previousSecret` (key rotation) a value that only the previous key decrypts is re-encrypted
+   * with the current key; one that neither key decrypts throws, unless nothing reads its row. One transaction: a throw
+   * leaves every row as it was. secure_delete zeroes the overwritten values; the WAL is truncated afterwards.
+   * Returns how many values were re-encrypted from the previous key.
    */
-  private encryptStoredSecrets(): void {
+  private encryptStoredSecrets(previousSecret?: string): number {
     const key = this.settingsKey!;
+    let previousKey: Buffer | undefined;
+    let rotated = 0;
+    /** What to store instead of `stored`, or null to leave it. `unread`: a row nothing reads, which never stops a start. */
+    const replacement = (stored: string, unread: boolean): string | null => {
+      if (!isEncryptedSetting(stored)) return encryptSetting(stored, key);
+      try {
+        decryptSetting(stored, key);
+        return null;
+      } catch (error) {
+        if (!previousSecret) {
+          if (unread) return null;
+          throw error;
+        }
+      }
+      let plaintext: string;
+      try {
+        // Derived only when a value needs it: a previous key left in the environment costs later starts nothing.
+        plaintext = decryptSetting(stored, previousKey ??= deriveSettingsKey(previousSecret));
+      } catch {
+        if (unread) return null;
+        throw new Error(ROTATION_DECRYPT_ERROR);
+      }
+      rotated++;
+      return encryptSetting(plaintext, key);
+    };
     this.db.pragma('secure_delete = ON');
     this.db.transaction(() => {
       for (const name of SECRET_SETTING_KEYS) {
         const row = this.db.prepare('SELECT value FROM settings WHERE key = ?').get(name) as { value: string } | undefined;
         if (!row) continue;
-        if (isEncryptedSetting(row.value)) {
-          if (!UNREAD_SECRET_SETTING_KEYS.includes(name)) decryptSetting(row.value, key);
-        } else {
-          this.db.prepare('UPDATE settings SET value = ? WHERE key = ?').run(encryptSetting(row.value, key), name);
-        }
+        const value = replacement(row.value, UNREAD_SECRET_SETTING_KEYS.includes(name));
+        if (value !== null) this.db.prepare('UPDATE settings SET value = ? WHERE key = ?').run(value, name);
       }
       for (const row of this.db.prepare('SELECT id, config FROM connections').all() as Array<{ id: string; config: string }>) {
-        if (isEncryptedSetting(row.config)) {
-          decryptSetting(row.config, key);
-        } else {
-          this.db.prepare('UPDATE connections SET config = ? WHERE id = ?').run(encryptSetting(row.config, key), row.id);
-        }
+        const config = replacement(row.config, false);
+        if (config !== null) this.db.prepare('UPDATE connections SET config = ? WHERE id = ?').run(config, row.id);
       }
     })();
     if (this.db.name !== ':memory:') this.db.pragma('wal_checkpoint(TRUNCATE)');
+    return rotated;
   }
 
   getSetting<T>(key: string): T | null {
@@ -1026,7 +1061,8 @@ export class AppDatabase {
   /**
    * The stored `notification_config`: the collection, the legacy singleton object, or null when none is stored. Throws
    * NotificationsUnreadableError when it is encrypted without a key, cannot be decrypted or parsed, or has another shape
-   * (an element that is not an object with a string id, a webhookUrl or apiKey that is not a string); the caught error is discarded.
+   * (an element that is not an object with a string id, a webhookUrl, apiKey or signingSecret that is not a string,
+   * integrationIds that are not an array of strings); the caught error is discarded.
    */
   private readStoredNotifications(): AlertNotification[] | NotificationConfig | null {
     const row = this.db.prepare("SELECT value FROM settings WHERE key = 'notification_config'").get() as { value: string } | undefined;
@@ -1040,8 +1076,10 @@ export class AppDatabase {
     try { stored = JSON.parse(text); } catch { throw new NotificationsUnreadableError('DAMAGED'); }
     const record = (value: unknown): value is Record<string, unknown> => {
       if (typeof value !== 'object' || value === null || Array.isArray(value)) return false;
-      const { webhookUrl, apiKey } = value as { webhookUrl?: unknown; apiKey?: unknown };
-      return (webhookUrl === undefined || typeof webhookUrl === 'string') && (apiKey === undefined || typeof apiKey === 'string');
+      const { webhookUrl, apiKey, signingSecret, integrationIds } = value as Record<string, unknown>;
+      return [webhookUrl, apiKey, signingSecret].every(secret => secret === undefined || typeof secret === 'string')
+        // Routing reads the list as it is stored: a string would match its substrings, and a value without a length would read as every rule.
+        && (integrationIds === undefined || (Array.isArray(integrationIds) && integrationIds.every(id => typeof id === 'string')));
     };
     if (stored === null) return null;
     if (Array.isArray(stored) ? stored.every(item => record(item) && typeof item.id === 'string') : record(stored)) {
@@ -1139,7 +1177,11 @@ export class AppDatabase {
   setNotificationConfig(config: NotificationConfig): void {
     this.db.transaction(() => {
       const existing = this.getNotifications()[0];
-      if (existing) this.updateNotification(existing.id, { ...config, name: existing.name });
+      // The legacy body has no routing fields: the stored ones fill what the caller leaves out, or the destination would
+      // widen to every rule. Routing the caller does pass wins.
+      const integrationIds = config.integrationIds ?? existing?.integrationIds;
+      const includeSystemAlerts = config.includeSystemAlerts ?? existing?.includeSystemAlerts;
+      if (existing) this.updateNotification(existing.id, { ...config, name: existing.name, ...(integrationIds && { integrationIds }), ...(includeSystemAlerts !== undefined && { includeSystemAlerts }) });
       else if (config.webhookUrl.trim()) this.createNotification({ ...config, name: 'Failure alert notification' });
     })();
   }

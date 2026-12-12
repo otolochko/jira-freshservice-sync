@@ -17,6 +17,15 @@ export interface NotificationConfig {
   apiKey?: string;
   /** OPSGENIE only: which Alerts API receives the alert (default US). */
   opsgenieRegion?: OpsgenieRegion;
+  /**
+   * The sync rules whose failures this destination receives; omitted or empty = every rule. The id of a deleted rule
+   * stays in the list and matches nothing (emptying the list would widen the destination to every rule).
+   */
+  integrationIds?: string[];
+  /** Whether alerts that belong to no sync rule (server crash, failed database backup) are delivered; omitted = true. */
+  includeSystemAlerts?: boolean;
+  /** GENERIC_WEBHOOK only: key of the HMAC-SHA256 request signature. A secret: never returned by the API. */
+  signingSecret?: string;
 }
 
 /** A saved failure-alert destination. Webhook URLs must be redacted in API responses. */

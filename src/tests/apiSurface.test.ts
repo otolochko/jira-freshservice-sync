@@ -39,13 +39,14 @@ async function fixture(options: { encryptionKey?: string; syncEngine?: Partial<S
 const SECRETS = {
   jiraToken: 'FAKE-JIRA-TOKEN-1234567890',
   freshKey: 'FAKE-FRESH-KEY-0987654321',
-  webhook: 'https://hooks.example.com/services/FAKE-WEBHOOK-SECRET-ABCDEF'
+  webhook: 'https://hooks.example.com/services/FAKE-WEBHOOK-SECRET-ABCDEF',
+  signingSecret: 'FAKE-SIGNING-SECRET-1234567890'
 };
 
 function storeSettings(db: AppDatabase): void {
   addJiraConnection(db, { config: { baseUrl: 'https://fake.atlassian.net', email: 'fake@example.com', apiToken: SECRETS.jiraToken, serviceAccountId: 'acc-1' } });
   addFreshConnection(db, { config: { platform: 'freshservice', domain: 'fake.freshservice.com', apiKey: SECRETS.freshKey, serviceAgentId: 5 } });
-  db.setNotificationConfig({ enabled: true, channel: 'SLACK', webhookUrl: SECRETS.webhook, notifyOnFailure: true, notifyOnPermanentFailOnly: true });
+  db.setNotificationConfig({ enabled: true, channel: 'SLACK', webhookUrl: SECRETS.webhook, notifyOnFailure: true, notifyOnPermanentFailOnly: true, signingSecret: SECRETS.signingSecret });
 }
 
 for (const encrypted of [false, true]) {
@@ -54,17 +55,18 @@ for (const encrypted of [false, true]) {
     try {
       storeSettings(f.db);
       const bodies: string[] = [];
-      for (const url of ['/api/connections?type=jira', '/api/connections?type=fresh', '/api/settings/notifications']) {
+      for (const url of ['/api/connections?type=jira', '/api/connections?type=fresh', '/api/settings/notifications', '/api/notifications']) {
         const response = await f.app.inject({ url, headers: admin });
         assert.equal(response.statusCode, 200);
         bodies.push(response.body);
       }
       const all = bodies.join('\n');
-      for (const secret of [SECRETS.jiraToken, SECRETS.freshKey, SECRETS.webhook, 'FAKE-WEBHOOK-SECRET']) {
+      for (const secret of [SECRETS.jiraToken, SECRETS.freshKey, SECRETS.webhook, 'FAKE-WEBHOOK-SECRET', SECRETS.signingSecret]) {
         assert.ok(!all.includes(secret), `leaked ${secret}`);
       }
       // Notification records carry an always-empty `apiKey` (Opsgenie); only a filled one would be a leak.
-      assert.ok(!/apiToken|"apiKey":"[^"]/.test(all));
+      // The signing secret has no key at all, only `signingSecretConfigured`.
+      assert.ok(!/apiToken|"apiKey":"[^"]|"signingSecret"/.test(all));
       // Non-secret fields stay visible so the dashboard can show what is configured.
       assert.deepEqual(JSON.parse(bodies[0]).connections[0].config, { baseUrl: 'https://fake.atlassian.net', email: 'fake@example.com', serviceAccountId: 'acc-1' });
       assert.equal(JSON.parse(bodies[1]).connections[0].config.domain, 'fake.freshservice.com');
@@ -72,6 +74,10 @@ for (const encrypted of [false, true]) {
       assert.equal(notifications.webhookUrl, '');
       assert.equal(notifications.webhookConfigured, true);
       assert.equal(notifications.channel, 'SLACK');
+      // The secret is stored, so the sweep above did not pass on a record without one.
+      assert.equal(notifications.signingSecretConfigured, true);
+      assert.equal(JSON.parse(bodies[3]).notifications[0].signingSecretConfigured, true);
+      assert.equal(f.db.getNotifications()[0].signingSecret, SECRETS.signingSecret);
     } finally { await f.close(); }
   });
 }

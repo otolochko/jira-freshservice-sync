@@ -294,6 +294,64 @@ test('startup warns when SETTINGS_ENCRYPTION_KEY is not set and stays quiet when
   } finally { await withKey.dispose(); }
 });
 
+const ROTATION_COMPLETE = /Encryption key rotation complete: the stored credentials that were encrypted with SETTINGS_ENCRYPTION_KEY_PREVIOUS are now encrypted with SETTINGS_ENCRYPTION_KEY; remove SETTINGS_ENCRYPTION_KEY_PREVIOUS/;
+const PREVIOUS_KEY_UNUSED = /SETTINGS_ENCRYPTION_KEY_PREVIOUS is set, but no stored credential is encrypted with it; remove it/;
+
+test('a start with SETTINGS_ENCRYPTION_KEY_PREVIOUS re-encrypts the stored credentials and logs it; the next start only asks to remove the variable', TIMEOUT, async () => {
+  const oldKey = randomToken();
+  const newKey = randomToken();
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'sync-rotation-'));
+  const dbPath = path.join(dir, 'sync.db');
+  const saved = new AppDatabase(dbPath, { encryptionKey: oldKey });
+  // Reserved, never resolving hosts (RFC 2606); without a rule nothing contacts them.
+  const jiraConnectionId = addJiraConnection(saved, { config: { baseUrl: 'https://jira.invalid' } });
+  addFreshConnection(saved, { config: { domain: 'fresh.invalid' } });
+  saved.close();
+  const env = { MANAGEMENT_API_TOKEN: randomToken(), DB_PATH: dbPath, SETTINGS_ENCRYPTION_KEY: newKey, SETTINGS_ENCRYPTION_KEY_PREVIOUS: oldKey };
+  const first = await ServerProcess.start(env);
+  let second: ServerProcess | undefined;
+  try {
+    await first.waitUntilListening();
+    const line = first.output.split('\n').find(l => ROTATION_COMPLETE.test(l));
+    assert.ok(line, `no rotation line; output:\n${first.output}`);
+    assert.equal((JSON.parse(line) as { reencrypted: number }).reencrypted, 2);
+    assert.doesNotMatch(first.output, PREVIOUS_KEY_UNUSED);
+    first.child.kill('SIGTERM');
+    assert.equal((await exitWithin(first, 10_000)).code, 0);
+
+    // The new key alone reads what was saved with the old one.
+    const rotated = new AppDatabase(dbPath, { encryptionKey: newKey });
+    try { assert.equal(rotated.getJiraConnectionConfig(jiraConnectionId)?.baseUrl, 'https://jira.invalid'); } finally { rotated.close(); }
+
+    second = await ServerProcess.start(env);
+    await second.waitUntilListening();
+    assert.match(second.output, PREVIOUS_KEY_UNUSED);
+    assert.doesNotMatch(second.output, ROTATION_COMPLETE);
+    for (const output of [first.output, second.output]) {
+      for (const key of [oldKey, newKey]) assert.ok(!output.includes(key), 'encryption keys must not be logged');
+    }
+  } finally {
+    await second?.dispose();
+    await first.dispose();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('server refuses to start with SETTINGS_ENCRYPTION_KEY_PREVIOUS but no SETTINGS_ENCRYPTION_KEY, before it creates the database', TIMEOUT, async () => {
+  const previousKey = randomToken();
+  const server = await ServerProcess.start({ MANAGEMENT_API_TOKEN: randomToken(), SETTINGS_ENCRYPTION_KEY_PREVIOUS: previousKey });
+  try {
+    const { code } = await exitWithin(server, 15_000);
+    assert.notEqual(code, 0);
+    assert.match(server.output, /SETTINGS_ENCRYPTION_KEY_PREVIOUS is set without SETTINGS_ENCRYPTION_KEY/);
+    // Only the refusal: the plaintext-storage warning belongs to a start that opens the database.
+    assert.doesNotMatch(server.output, /SETTINGS_ENCRYPTION_KEY is not set/);
+    assert.doesNotMatch(server.output, /Sync server listening/);
+    assert.ok(!fs.existsSync(path.join(server.dir, 'sync.db')), 'no database created');
+    assert.ok(!server.output.includes(previousKey), 'encryption key must not be logged');
+  } finally { await server.dispose(); }
+});
+
 test('server starts cleanly when TRUST_PROXY is false or a numeric hop count', TIMEOUT, async () => {
   for (const trustProxy of ['false', '1']) {
     const server = await ServerProcess.start({ MANAGEMENT_API_TOKEN: randomToken(), TRUST_PROXY: trustProxy });

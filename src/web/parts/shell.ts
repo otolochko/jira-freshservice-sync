@@ -111,7 +111,7 @@ export function shellPart(api: ApiClient) {
         // Whether the saved alert destinations can be read changes only with a restart; an open dashboard outlives one.
         if (tab === 'alerts' && !this.notificationBusy) void this.fetchNotificationSettings();
         // The linked counts of the rule rows (and the delete question) come from the rule list's summary.
-        if (tab === 'integrations' || tab === 'dashboard') void this.fetchIntegrations();
+        if (tab === 'integrations' || tab === 'dashboard' || tab === 'alerts') void this.fetchIntegrations();
         if (tab === 'links') this.openLinksPage();
         else if (previous === 'links') this.leaveLinksPage();
         if (tab === 'queue') this.openQueuePage();

@@ -86,6 +86,11 @@ export interface NotificationRecord {
   opsgenieRegion?: 'US' | 'EU' | 'JSM';
   notifyOnFailure: boolean;
   notifyOnPermanentFailOnly: boolean;
+  /** The sync rules whose failures it receives; empty = every rule. May hold ids of deleted rules, which match nothing. */
+  integrationIds: string[];
+  includeSystemAlerts: boolean;
+  /** GENERIC_WEBHOOK: whether requests are signed. The secret itself is never returned. */
+  signingSecretConfigured?: boolean;
 }
 
 /** Response of GET and POST /api/settings/backup. */
