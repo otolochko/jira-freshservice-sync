@@ -170,7 +170,8 @@
       font-weight: 600;
       box-shadow: inset 0 -2px currentColor;
     }
-    #app-sidebar nav button[aria-current="page"] { box-shadow: inset 2px 0 currentColor; }
+    #app-sidebar nav button[aria-current="page"],
+    #mobile-more button[aria-current="page"] { box-shadow: inset 2px 0 currentColor; }
     @media (max-width: 767px) {
       html { scroll-padding-bottom: calc(4rem + env(safe-area-inset-bottom)); }
       #main-content { padding-bottom: calc(5rem + env(safe-area-inset-bottom)); }
@@ -416,21 +417,23 @@
     <template x-for="item in navItems.slice(0, 4)" :key="item.id">
       <button type="button" @click="tab = item.id" :aria-current="tab === item.id ? 'page' : null"
         :aria-label="item.id === 'inbox' && inboxCount ? item.title + ', ' + inboxCount + (inboxCount === 1 ? ' item' : ' items') : item.title"
-        class="relative h-12 flex flex-col items-center justify-center gap-1 text-[11px] rounded-lg text-slate-400">
+        :class="tab === item.id ? 'text-fg' : 'text-slate-400'"
+        class="relative h-12 flex flex-col items-center justify-center gap-1 text-[11px] rounded-lg">
         <i :class="item.icon" aria-hidden="true" class="text-base"></i>
         <span x-text="({integrations: 'Rules', links: 'Issues'})[item.id] || item.label"></span>
         <span x-show="item.id === 'inbox' && inboxCount > 0" class="absolute top-0 right-1 px-1 rounded-full bg-slate-700 text-slate-200" x-text="inboxCount" aria-hidden="true"></span>
       </button>
     </template>
     <button type="button" popovertarget="mobile-more" aria-controls="mobile-more"
-      :class="navItems.slice(4).some(item => item.id === tab) && 'bg-slate-800 font-semibold text-fg'"
-      class="h-12 flex flex-col items-center justify-center gap-1 text-[11px] rounded-lg text-slate-400">
+      :class="navItems.slice(4).some(item => item.id === tab) ? 'bg-slate-800 font-semibold text-fg' : 'text-slate-400'"
+      class="h-12 flex flex-col items-center justify-center gap-1 text-[11px] rounded-lg">
       <i class="icon-menu text-base" aria-hidden="true"></i>More
     </button>
     <div id="mobile-more" popover="auto" class="fixed inset-auto right-2 bottom-[calc(4rem+env(safe-area-inset-bottom))] m-0 max-h-[75dvh] overflow-auto w-60 glass-card shadow-xl rounded-xl p-2 text-sm text-slate-300 md:hidden">
       <template x-for="item in navItems.slice(4)" :key="item.id">
         <button type="button" @click="tab = item.id" popovertarget="mobile-more" popovertargetaction="hide"
-          :aria-current="tab === item.id ? 'page' : null" class="flex items-center gap-3 w-full h-11 px-3 rounded-lg">
+          :aria-current="tab === item.id ? 'page' : null" :class="tab === item.id ? 'bg-slate-800 text-fg' : ''"
+          class="flex items-center gap-3 w-full h-11 px-3 rounded-lg">
           <i :class="item.icon" aria-hidden="true"></i><span x-text="item.label"></span>
         </button>
       </template>
@@ -468,7 +471,9 @@
       </div>
     </header>
 
-    <dialog x-ref="manualSyncDialog" aria-labelledby="manual-sync-title" class="w-full max-w-md p-4">
+    <dialog x-ref="manualSyncDialog" aria-labelledby="manual-sync-title" class="w-full max-w-md p-4"
+      @cancel="isManualSyncing && $event.preventDefault()"
+      @click="(e) => { if (e.target === $el && !isManualSyncing) $el.close(); }">
       <form @submit.prevent="triggerManualSync()" class="bg-slate-900 border border-slate-700 rounded-lg shadow-2xl p-5 space-y-4 text-sm">
         <div>
           <h2 id="manual-sync-title" class="font-semibold text-base text-fg">Manual sync</h2>
@@ -632,7 +637,7 @@
           <h2 id="activity-heading" class="text-base font-semibold text-fg">Activity</h2>
           <div role="group" aria-label="Activity metric" class="inline-flex rounded-md border border-slate-700/80 overflow-hidden">
             <template x-for="metric in chartCards.slice(0, 2)" :key="metric.id">
-              <button type="button" @click="activityMetric = metric.id" :aria-pressed="activityMetric === metric.id"
+              <button type="button" @click="activityMetric = metric.id" :aria-pressed="activityMetric === metric.id ? 'true' : 'false'"
                 :class="activityMetric === metric.id ? 'bg-slate-800 text-fg' : 'text-slate-400 hover:text-fg'"
                 class="px-3 py-1.5 text-xs font-medium cursor-pointer" x-text="metric.title"></button>
             </template>

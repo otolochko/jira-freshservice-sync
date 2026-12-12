@@ -263,7 +263,8 @@ export function palettePart(api: ApiClient) {
       if (eligible.length === 1) this.manualSyncIntegrationId = eligible[0].id;
       else if (!eligible.some(rule => rule.id === this.manualSyncIntegrationId)) this.manualSyncIntegrationId = '';
       void this.$nextTick(() => {
-        this.$refs?.manualSyncDialog?.showModal();
+        const dialog = this.$refs?.manualSyncDialog;
+        if (dialog && !dialog.open) dialog.showModal();
         if (this.manualSyncKey) this.$refs?.manualSyncButton?.focus();
       });
     },

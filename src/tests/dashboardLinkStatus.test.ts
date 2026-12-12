@@ -948,6 +948,37 @@ test('Queue processing card, both navigations and the health link open the queue
   }
 });
 
+test('the mobile bar and its More menu show the active page in the foreground colour, with the inset line of their layout', () => {
+  const mobile = html.slice(html.indexOf('<nav aria-label="Mobile navigation"'), html.indexOf('</nav>', html.indexOf('<nav aria-label="Mobile navigation"')));
+  const found: Array<Record<string, string>> = [];
+  const parser = new Parser({ onopentag(name, attrs) { if (name === 'button') found.push(attrs); } });
+  parser.write(mobile);
+  parser.end();
+  assert.equal(found.length, 3, 'the pinned pages, More and the pages of its menu');
+  const [pinned, more, menuItem] = found;
+  // .text-slate-400 follows .text-fg in the built CSS, so a static text colour would win over a bound text-fg.
+  for (const button of found) assert.doesNotMatch(button.class, /(^|\s)text-(fg|slate-\d+)(\s|$)/, button.class);
+
+  const { app, context } = dashboard();
+  const classOf = (button: Record<string, string>, tab: string, id: string) => {
+    app.tab = tab;
+    context.app = app;
+    context.scope = { item: { id } };
+    return vm.runInContext(`with (app) { with (scope) { (${button[':class']}) } }`, context);
+  };
+  for (const button of [pinned, menuItem]) assert.equal(button[':aria-current'], "tab === item.id ? 'page' : null");
+  assert.equal(classOf(pinned, 'inbox', 'inbox'), 'text-fg');
+  assert.equal(classOf(pinned, 'inbox', 'links'), 'text-slate-400');
+  assert.equal(classOf(more, 'queue', ''), 'bg-slate-800 font-semibold text-fg');
+  assert.equal(classOf(more, 'inbox', ''), 'text-slate-400');
+  assert.equal(classOf(menuItem, 'queue', 'queue'), 'bg-slate-800 text-fg');
+  assert.equal(classOf(menuItem, 'queue', 'logs'), '');
+
+  // The line runs along the bottom of the bar and on the left of the vertical lists (the sidebar and the More menu).
+  assert.match(html, /\n {4}nav button\[aria-current="page"\] \{\s*font-weight: 600;\s*box-shadow: inset 0 -2px currentColor;\s*\}/);
+  assert.match(html, /#app-sidebar nav button\[aria-current="page"\],\s*#mobile-more button\[aria-current="page"\] \{ box-shadow: inset 2px 0 currentColor; \}/);
+});
+
 test('a health problem of the alert destinations opens the Alerts tab (JFSHD-142)', () => {
   const { app } = dashboard({ document: { hidden: false, documentElement: { classList: { contains: () => false } }, getElementById: () => null } });
   assert.equal(app.healthAreaTab('alerts'), 'alerts');

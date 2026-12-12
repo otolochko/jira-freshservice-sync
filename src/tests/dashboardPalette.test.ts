@@ -434,6 +434,24 @@ test('Manual sync fills in the form and focuses Sync now; it sends nothing and p
   }
 });
 
+test('a prefill while the Manual sync dialog is open fills in the form again and never calls showModal twice', () => {
+  const { app, focused } = dashboard();
+  const dialog = app.$refs.manualSyncDialog;
+  // The browser's showModal() throws InvalidStateError on a dialog that is open without being modal (older ones on any open dialog).
+  dialog.showModal = function () {
+    if (this.open) throw new Error('InvalidStateError');
+    this.open = true;
+    this.calls.push('showModal');
+  };
+  app.prefillManualSync('SD-1');
+  app.prefillManualSync('#42');
+  assert.deepEqual(dialog.calls, ['showModal']);
+  assert.equal(dialog.open, true);
+  assert.equal(app.manualSyncKey, '42');
+  assert.equal(app.manualSyncSource, 'fresh');
+  assert.deepEqual(focused, ['manualSyncButton', 'manualSyncButton']);
+});
+
 test('the whole palette flow sends only GET requests', async () => {
   const { app, context, runTimers, requests } = dashboard();
   context.apiRequest = async (url: string, init: { method?: string } = {}) => {
@@ -579,4 +597,38 @@ test('Search opens the palette from the sidebar (and its rail) and the mobile he
 
   const { app } = dashboard();
   assert.match(app.paletteShortcut, /^(⌘K|Ctrl\+K)$/);
+});
+
+test('every dialog closes on a backdrop click; Manual sync keeps the backdrop and Esc from closing it during its request', () => {
+  const dialogs = tags().filter(t => t.name === 'dialog');
+  assert.equal(dialogs.length, 9);
+  for (const dialog of dialogs) assert.match(dialog.attrs['@click'] ?? '', /^\(e\) => \{ if \(e\.target === \$el\b/, dialog.attrs['x-ref']);
+
+  const tag = dialogs.find(t => t.attrs['x-ref'] === 'manualSyncDialog')!;
+  const { app, context } = dashboard();
+  const dialog = app.$refs.manualSyncDialog;
+  const run = (expression: string, scope: Record<string, unknown>) => {
+    context.app = app;
+    context.scope = scope;
+    return vm.runInContext(`with (app) { with (scope) { (${expression}) } }`, context);
+  };
+  const backdrop = run(tag.attrs['@click'], { $el: dialog });
+  /** The dialog's cancel event (Esc); true when the handler prevented the close. */
+  const esc = () => {
+    const event = { prevented: false, preventDefault() { this.prevented = true; } };
+    run(tag.attrs['@cancel'], { $event: event });
+    return event.prevented;
+  };
+
+  dialog.showModal();
+  backdrop({ target: {} });
+  assert.equal(dialog.open, true, 'a click inside the form keeps the dialog open');
+  app.isManualSyncing = true;
+  backdrop({ target: dialog });
+  assert.equal(dialog.open, true, 'the backdrop keeps it open while the request is sent');
+  assert.equal(esc(), true, 'and so does Esc');
+  app.isManualSyncing = false;
+  assert.equal(esc(), false, 'Esc closes it otherwise');
+  backdrop({ target: dialog });
+  assert.equal(dialog.open, false);
 });

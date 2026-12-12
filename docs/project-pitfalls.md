@@ -1262,6 +1262,15 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
   `/api/health`, stays green; a purged class silently loses its style.
 - **Check:** `npm run build`; the CI docker job fetches `/assets/theme.js` from the container; the dashboard tests
   fail with `run "npm run build:web"` when `public/assets` is missing or stale.
+- **Rule:** an element whose text colour changes with state takes both colours from one bound expression
+  (`:class="tab === item.id ? 'text-fg' : 'text-slate-400'"`), never a static `text-slate-400` in `class` with a bound
+  `text-fg` added to it.
+- **Why:** two utilities of the same property have the same specificity, so the later rule of `public/tailwind.css`
+  wins, whatever the order in the attribute. `.text-slate-400` follows `.text-fg` there, so the active pages of the
+  mobile bar and its More button kept the muted grey, and so did their inset line, which is drawn in `currentColor`
+  (review of the navigation change, PR #26).
+- **Check:** `src/tests/dashboardLinkStatus.test.ts` (the buttons of the mobile navigation have no static text colour
+  and their bound classes give exactly one); in the browser at 390 px, the computed `color` of the active button.
 - **Rule:** `public/index.html` has no inline script. The dashboard code is bundled from `src/web/dashboard.ts` into
   `/assets/dashboard.js`, a classic `<script src>` (no `defer`, `async` or `type="module"`) at the end of
   `<body>`; only that entry has a side effect: it assigns `syncApp`, `lineChart` and `createApiClient` to
