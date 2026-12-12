@@ -407,6 +407,7 @@ docs/                                  # Comprehensive documentation
 ├── migration.md
 ├── polling.md
 ├── project-pitfalls.md
+├── release.md
 ├── tools-and-scripts.md
 ├── live-testing.md
 ├── local-testing-ngrok.md

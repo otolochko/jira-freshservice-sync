@@ -1,9 +1,10 @@
 # Project Pitfalls & Invariants
 
 Non-obvious behaviour of this project that has caused (or nearly caused) bugs. It is a living
-document: **read it before planning any non-trivial feature, and add to it whenever a new pitfall
-is found** — by an agent on its own or together with a maintainer. Each entry states the rule, why
-it holds, and how to check a design against it.
+document: **before planning any non-trivial feature, read the planning checklist below and the
+sections of the area you change (`AGENTS.md`, "Where to Read", lists them per area), and add to it
+whenever a new pitfall is found** — by an agent on its own or together with a maintainer. Each
+entry states the rule, why it holds, and how to check a design against it.
 
 ## Planning checklist
 
