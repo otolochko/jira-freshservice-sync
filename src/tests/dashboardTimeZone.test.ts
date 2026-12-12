@@ -253,20 +253,10 @@ test('the rule row shows the schedule summary, with the local hint in Local mode
 
 test('the Local/UTC toggle is reachable in the expanded sidebar, the collapsed rail and the mobile header', () => {
   const all = elements();
-  const group = all.find(el => el.attrs.role === 'group' && el.attrs['aria-label'] === 'Time zone of dates');
-  assert.ok(group, 'a segmented control');
-  assert.ok(group.ancestors.includes('aside#app-sidebar'));
-  assert.equal(group.attrs['x-show'], '!sidebarCollapsed');
-  for (const zone of ['local', 'utc']) {
-    const button = all.find(el => el.attrs['@click'] === `setTimeZone('${zone}')`);
-    assert.ok(button && button.ancestors.includes('aside#app-sidebar'), zone);
-    assert.equal(button.attrs[':aria-pressed'], `timeZone === '${zone}' ? 'true' : 'false'`);
-  }
-
   const toggles = all.filter(el => el.attrs['@click'] === "setTimeZone(timeZone === 'utc' ? 'local' : 'utc')");
   assert.equal(toggles.length, 2);
   const rail = toggles.find(el => el.ancestors.includes('aside#app-sidebar'));
-  assert.equal(rail?.attrs['x-show'], 'sidebarCollapsed');
+  assert.ok(rail && !rail.attrs['x-show']);
   const mobile = toggles.find(el => el.ancestors.some(a => a.startsWith('header')));
   assert.ok(mobile && mobile.attrs['x-show'] === undefined, 'always shown in the mobile header');
   for (const toggle of toggles) {

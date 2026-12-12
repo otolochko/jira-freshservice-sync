@@ -110,7 +110,7 @@ export function buildHealthReport(
   // Enabled or not and also while paused: polling and sync skip such a row until it is restored or deleted.
   for (const row of invalid) {
     report.problems.push({ area: 'rules', message: `Rule "${row.name}" (${row.id}) has invalid configuration; polling and sync skip it. ` +
-      'Restore the database from a backup to keep its synced pairs, or delete the rule on the Integrations tab (its pairs are forgotten)' });
+      'Restore the database from a backup to keep its synced pairs, or delete the rule on the Sync rules tab (its pairs are forgotten)' });
   }
   for (const state of db.getPollingStates()) {
     const rule = integrations.get(state.integrationId);

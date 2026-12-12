@@ -174,6 +174,7 @@ test('manual sync sends the integration id only when a rule is selected', async 
   for (const integrationId of ['', 'chosen-rule']) {
     app.manualSyncIntegrationId = integrationId;
     for (const key of ['AAA-1', '42']) {
+      app.manualSyncSource = key === '42' ? 'fresh' : 'jira';
       app.manualSyncKey = key;
       await app.triggerManualSync();
     }
@@ -185,6 +186,46 @@ test('manual sync sends the integration id only when a rule is selected', async 
     { url: '/api/sync/manual', method: 'POST', payload: { jiraKey: 'AAA-1', integrationId: 'chosen-rule' } },
     { url: '/api/sync/manual', method: 'POST', payload: { freshTicketId: 42, integrationId: 'chosen-rule' } },
   ]);
+});
+
+test('background updates never switch a selected rule to Auto in an open dialog', async () => {
+  const { app, context } = dashboard();
+  context.apiRequest = async () => response({ integrations: [] });
+  app.manualSyncIntegrationId = 'removed';
+  app.$refs = { manualSyncDialog: { open: true } };
+  await app.fetchIntegrations();
+  assert.equal(app.manualSyncIntegrationId, 'removed');
+  assert.match(app.manualSyncError, /no longer available/);
+  app.$refs.manualSyncDialog.open = false;
+  await app.fetchIntegrations();
+  assert.equal(app.manualSyncIntegrationId, '');
+});
+
+test('Manual sync validates the source, blocks repeat submits and keeps the dialog open on error', async () => {
+  const { app, context } = dashboard();
+  context.setTimeout = () => {};
+  let calls = 0;
+  context.apiRequest = async () => ++calls === 1 ? response({ error: 'Select a rule' }, false) : response({});
+  const dialog = { open: true, close() { this.open = false; } };
+  app.$refs = { manualSyncDialog: dialog };
+  for (const [source, key] of [['fresh', 'SD-1'], ['fresh', '9007199254740993'], ['jira', '42']]) {
+    app.manualSyncSource = source;
+    app.manualSyncKey = key;
+    await app.triggerManualSync();
+    assert.ok(app.manualSyncError);
+  }
+  assert.equal(calls, 0);
+  app.manualSyncKey = 'SD-1';
+  await Promise.all([app.triggerManualSync(), app.triggerManualSync()]);
+  assert.equal(calls, 1);
+  assert.equal(dialog.open, true);
+  assert.equal(app.manualSyncError, 'Select a rule');
+  assert.equal(app.manualSyncKey, 'SD-1');
+  await app.triggerManualSync();
+  assert.equal(calls, 2);
+  assert.equal(dialog.open, false);
+  assert.equal(app.manualSyncError, '');
+  assert.equal(app.manualSyncKey, '');
 });
 
 // --- Connections whose stored configuration cannot be read (JFSHD-142) ----------

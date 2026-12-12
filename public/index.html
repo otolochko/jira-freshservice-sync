@@ -166,6 +166,16 @@
         transition-duration: 0.01ms !important;
       }
     }
+    nav button[aria-current="page"] {
+      font-weight: 600;
+      box-shadow: inset 0 -2px currentColor;
+    }
+    #app-sidebar nav button[aria-current="page"],
+    #mobile-more button[aria-current="page"] { box-shadow: inset 2px 0 currentColor; }
+    @media (max-width: 767px) {
+      html { scroll-padding-bottom: calc(4rem + env(safe-area-inset-bottom)); }
+      #main-content { padding-bottom: calc(5rem + env(safe-area-inset-bottom)); }
+    }
   </style>
 
   <!-- Alpine.js -->
@@ -223,6 +233,18 @@
         <span class="mt-1 w-2 h-2 rounded-full shrink-0 bg-amber-400" aria-hidden="true"></span>
         <span x-text="'Sync is paused for maintenance' + (maintenanceSince ? ' since ' + maintenanceSince : '') + '. Resume it from the banner or the Settings tab.'"></span>
       </p>
+        <dl x-show="health" class="space-y-2 text-xs">
+          <div class="flex justify-between gap-2" :title="healthMetrics.dbTitle"><dt class="text-slate-500">Database</dt>
+            <dd class="tabular-nums" :class="healthMetrics.dbWarn ? 'text-rose-400' : 'text-slate-400'" x-text="healthMetrics.db"></dd></div>
+          <div class="flex justify-between gap-2"><dt class="text-slate-500">Queue</dt>
+            <dd class="tabular-nums text-slate-400"><span x-text="health ? health.queue.pending + ' pending' : ''"></span><span x-show="health && health.queue.failed > 0" class="text-rose-400" x-text="' · ' + (health ? health.queue.failed : 0) + ' failed'"></span></dd></div>
+          <div class="flex justify-between gap-2"><dt class="text-slate-500">Last poll</dt>
+            <dd class="tabular-nums" :class="healthMetrics.pollWarn ? 'text-amber-400' : 'text-slate-400'" x-text="healthMetrics.lastPoll"></dd></div>
+          <div class="flex justify-between gap-2" :title="healthMetrics.pauseTitle"><dt class="text-slate-500">Rate limit</dt>
+            <dd class="tabular-nums" :class="healthMetrics.paused ? 'text-amber-400' : 'text-slate-400'" x-text="healthMetrics.pause"></dd></div>
+          <div class="flex justify-between gap-2"><dt class="text-slate-500">Backup</dt>
+            <dd class="tabular-nums" :class="healthMetrics.backupWarn ? 'text-rose-400' : 'text-slate-400'" x-text="healthMetrics.backup"></dd></div>
+        </dl>
       <p x-show="!health || !health.problems.length" class="text-xs text-slate-400" x-text="health ? 'No problems detected' : 'Health data is not available yet'"></p>
       <ul x-show="health && health.problems.length" class="space-y-2.5">
         <template x-for="(problem, idx) in (health ? health.problems : [])" :key="idx">
@@ -244,13 +266,20 @@
   <!-- Left Sidebar Navigation (md and up) -->
   <aside id="app-sidebar" x-cloak class="hidden md:flex glass-sidebar sticky top-0 h-screen shrink-0 flex-col overflow-hidden z-40 transition-[width] duration-200" :class="sidebarCollapsed ? 'w-16' : 'w-60'">
 
-    <!-- Brand & Hub Identity -->
-    <div class="flex items-center gap-3 px-3 py-4 min-w-0" :class="sidebarCollapsed ? 'justify-center' : ''">
-      <img src="/sync-hub-icon-light.svg" alt="" width="40" height="40" class="w-10 h-10 rounded-md shrink-0 dark:hidden">
-      <img src="/sync-hub-icon-dark.svg" alt="" width="40" height="40" class="w-10 h-10 rounded-md shrink-0 hidden dark:block">
-      <span x-show="!sidebarCollapsed" class="font-semibold text-sm tracking-tight text-fg leading-tight min-w-0">
-        Jira <i class="icon-arrow-left-right mx-1 text-xs text-slate-500" aria-hidden="true"></i> Freshworks Sync
-      </span>
+    <div class="flex items-center justify-between gap-2 px-3 h-16 shrink-0" :class="sidebarCollapsed && 'justify-center'">
+      <div x-show="!sidebarCollapsed" class="flex items-center gap-2">
+        <img src="/sync-hub-icon-light.svg" alt="" width="32" height="32" class="dark:hidden">
+        <img src="/sync-hub-icon-dark.svg" alt="" width="32" height="32" class="hidden dark:block">
+        <div class="leading-tight"><strong class="text-sm text-fg">Sync Hub</strong>
+          <div class="text-[11px] text-slate-400">Jira ↔ Freshworks</div>
+        </div>
+      </div>
+        <button type="button"
+          @click="sidebarCollapsed = !sidebarCollapsed" aria-controls="app-sidebar" :aria-expanded="sidebarCollapsed ? 'false' : 'true'"
+          :aria-label="sidebarCollapsed ? 'Expand sidebar' : 'Collapse sidebar'" :title="sidebarCollapsed ? 'Expand sidebar' : 'Collapse sidebar'"
+          class="w-9 h-9 shrink-0 rounded-lg flex items-center justify-center text-slate-400 hover:text-fg hover:bg-slate-800 transition-colors cursor-pointer">
+          <i :class="sidebarCollapsed ? 'icon-chevrons-right' : 'icon-chevrons-left'" aria-hidden="true"></i>
+        </button>
     </div>
 
     <!-- Command palette (Ctrl+K / ⌘K): a search field when expanded, an icon in the rail -->
@@ -268,24 +297,27 @@
     <!-- Navigation Tabs -->
     <nav class="flex-1 min-h-0 overflow-y-auto custom-scrollbar px-3 py-2 space-y-1" aria-label="Main navigation">
       <template x-for="item in navItems" :key="item.id">
-        <button
-          @click="tab = item.id" :title="item.title" :aria-label="item.id === 'inbox' && inboxCount ? item.title + ', ' + inboxCount + (inboxCount === 1 ? ' item' : ' items') : item.title" :aria-current="tab === item.id ? 'page' : null"
-          :class="[tab === item.id ? 'bg-slate-800 text-fg' : 'text-slate-400 hover:text-slate-200 hover:bg-slate-800/60', sidebarCollapsed ? 'justify-center' : 'px-3.5']"
-          class="relative w-full h-10 rounded-lg text-sm font-medium transition-colors duration-200 flex items-center gap-3 cursor-pointer whitespace-nowrap">
-          <i class="w-4 text-center text-xs shrink-0" :class="[item.icon, tab === item.id ? 'text-fg' : '']" aria-hidden="true"></i>
-          <span x-show="!sidebarCollapsed" x-text="item.label"></span>
-          <span x-show="item.id === 'integrations' && integrations.length > 0"
-            :class="sidebarCollapsed ? 'absolute -top-1 -right-1' : 'ml-auto'"
-            class="text-[11px] font-mono px-1.5 py-0.5 rounded-full bg-slate-700 text-slate-300" x-text="integrations.length"></span>
-          <span x-show="item.id === 'inbox' && inboxCount > 0"
-            :class="sidebarCollapsed ? 'absolute -top-1 -right-1' : 'ml-auto'"
-            class="text-[11px] font-mono px-1.5 py-0.5 rounded-full bg-slate-700 text-slate-300" x-text="inboxCount" aria-hidden="true"></span>
-        </button>
+        <div>
+          <div x-show="item.section" class="pt-3 pb-1">
+            <h2 x-show="!sidebarCollapsed" x-text="item.section" class="px-3 text-[10px] uppercase tracking-widest font-semibold text-slate-400"></h2>
+            <hr x-show="sidebarCollapsed" class="mx-1 border-slate-700/60">
+          </div>
+          <button
+            @click="tab = item.id" :title="item.title" :aria-label="item.id === 'inbox' && inboxCount ? item.title + ', ' + inboxCount + (inboxCount === 1 ? ' item' : ' items') : item.title" :aria-current="tab === item.id ? 'page' : null"
+            :class="[tab === item.id ? 'bg-slate-800 text-fg' : 'text-slate-400 hover:text-slate-200 hover:bg-slate-800/60', sidebarCollapsed ? 'justify-center' : 'px-3.5']"
+            class="relative w-full h-9 rounded-lg text-sm font-medium transition-colors duration-200 flex items-center gap-3 cursor-pointer whitespace-nowrap">
+            <i class="w-4 text-center text-xs shrink-0" :class="[item.icon, tab === item.id ? 'text-fg' : '']" aria-hidden="true"></i>
+            <span x-show="!sidebarCollapsed" x-text="item.label"></span>
+            <span x-show="item.id === 'inbox' && inboxCount > 0"
+              :class="sidebarCollapsed ? 'absolute -top-1 -right-1' : 'ml-auto'"
+              class="text-[11px] font-mono px-1.5 py-0.5 rounded-full bg-slate-700 text-slate-300" x-text="inboxCount" aria-hidden="true"></span>
+          </button>
+        </div>
       </template>
     </nav>
 
-    <!-- Engine status, theme & collapse -->
-    <div class="border-t border-slate-800/60 p-3 space-y-3">
+    <!-- Health and preferences -->
+    <div class="border-t border-slate-800/60 p-3 space-y-2 shrink-0">
       <div class="space-y-1.5">
         <button type="button" popovertarget="health-popover" aria-controls="health-popover" :title="healthLabel"
           class="relative flex items-center gap-2.5 h-6 w-full text-xs font-medium whitespace-nowrap rounded-md cursor-pointer transition-colors hover:text-fg focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-400"
@@ -295,84 +327,37 @@
             <span class="relative w-2 h-2 rounded-full" :class="healthDotClass"></span>
           </span>
           <span :class="sidebarCollapsed ? 'sr-only' : ''" x-text="healthLabel"></span>
+          <i x-show="!sidebarCollapsed" class="ml-auto icon-chevron-right" aria-hidden="true"></i>
           <span x-show="sidebarCollapsed && healthState === 'degraded'" x-text="health ? health.problems.length : ''"
             class="absolute -top-1.5 -right-0.5 min-w-4 px-1 text-[11px] leading-4 font-mono text-center rounded-full bg-slate-700 text-slate-200" aria-hidden="true"></span>
-        </button>
-
-        <dl x-show="!sidebarCollapsed && health" class="px-1.5 space-y-0.5 text-xs">
-          <div class="flex justify-between gap-2" :title="healthMetrics.dbTitle"><dt class="text-slate-500">Database</dt>
-            <dd class="tabular-nums" :class="healthMetrics.dbWarn ? 'text-rose-400' : 'text-slate-400'" x-text="healthMetrics.db"></dd></div>
-          <div class="flex justify-between gap-2"><dt class="text-slate-500">Queue</dt>
-            <dd class="tabular-nums text-slate-400"><span x-text="health ? health.queue.pending + ' pending' : ''"></span><span x-show="health && health.queue.failed > 0" class="text-rose-400" x-text="' · ' + (health ? health.queue.failed : 0) + ' failed'"></span></dd></div>
-          <div class="flex justify-between gap-2"><dt class="text-slate-500">Last poll</dt>
-            <dd class="tabular-nums" :class="healthMetrics.pollWarn ? 'text-amber-400' : 'text-slate-400'" x-text="healthMetrics.lastPoll"></dd></div>
-          <div class="flex justify-between gap-2" :title="healthMetrics.pauseTitle"><dt class="text-slate-500">Rate limit</dt>
-            <dd class="tabular-nums" :class="healthMetrics.paused ? 'text-amber-400' : 'text-slate-400'" x-text="healthMetrics.pause"></dd></div>
-          <div class="flex justify-between gap-2"><dt class="text-slate-500">Backup</dt>
-            <dd class="tabular-nums" :class="healthMetrics.backupWarn ? 'text-rose-400' : 'text-slate-400'" x-text="healthMetrics.backup"></dd></div>
-        </dl>
-      </div>
-
-      <!-- Dates: Local/UTC segmented control when expanded (the rail has a single toggle next to the theme one) -->
-      <div x-show="!sidebarCollapsed" role="group" aria-label="Time zone of dates" class="grid grid-cols-2 p-0.5 rounded-lg bg-slate-800/60 border border-slate-700/60">
-        <button type="button" @click="setTimeZone('local')" :aria-pressed="timeZone === 'local' ? 'true' : 'false'" :title="'Show dates in ' + timeZoneName('local')"
-          :class="timeZone === 'local' ? 'bg-card dark:bg-slate-700 text-fg shadow-sm' : 'text-slate-400 hover:text-fg'"
-          class="h-7 rounded-md flex items-center justify-center gap-1.5 text-xs font-medium transition-colors cursor-pointer">
-          <i class="icon-clock text-[11px]" aria-hidden="true"></i><span>Local</span>
-        </button>
-        <button type="button" @click="setTimeZone('utc')" :aria-pressed="timeZone === 'utc' ? 'true' : 'false'" title="Show dates in UTC"
-          :class="timeZone === 'utc' ? 'bg-card dark:bg-slate-700 text-fg shadow-sm' : 'text-slate-400 hover:text-fg'"
-          class="h-7 rounded-md flex items-center justify-center gap-1.5 text-xs font-medium transition-colors cursor-pointer">
-          <i class="icon-globe text-[11px]" aria-hidden="true"></i><span>UTC</span>
         </button>
       </div>
 
       <div class="flex items-center gap-2" :class="sidebarCollapsed ? 'flex-col' : ''">
-        <button x-show="sidebarCollapsed" type="button" @click="setTimeZone(timeZone === 'utc' ? 'local' : 'utc')"
+        <button type="button" @click="setTimeZone(timeZone === 'utc' ? 'local' : 'utc')"
           :title="timeZoneToggleLabel" :aria-label="timeZoneToggleLabel" x-text="timeZone === 'utc' ? 'UTC' : 'Local'"
           class="w-9 h-9 rounded-lg flex items-center justify-center text-[11px] font-medium text-slate-400 hover:text-fg hover:bg-slate-800 transition-colors cursor-pointer"></button>
-        <!-- Theme: segmented control when expanded, single toggle in the rail -->
-        <div x-show="!sidebarCollapsed" role="group" aria-label="Theme" class="flex-1 grid grid-cols-2 p-0.5 rounded-lg bg-slate-800/60 border border-slate-700/60">
-          <button type="button" @click="theme !== 'light' && toggleTheme()" :aria-pressed="theme === 'light' ? 'true' : 'false'" title="Light theme"
-            :class="theme === 'light' ? 'bg-card dark:bg-slate-700 text-fg shadow-sm' : 'text-slate-400 hover:text-fg'"
-            class="h-7 rounded-md flex items-center justify-center gap-1.5 text-xs font-medium transition-colors cursor-pointer">
-            <i class="icon-sun text-[11px]" aria-hidden="true"></i><span>Light</span>
-          </button>
-          <button type="button" @click="theme !== 'dark' && toggleTheme()" :aria-pressed="theme === 'dark' ? 'true' : 'false'" title="Dark theme"
-            :class="theme === 'dark' ? 'bg-card dark:bg-slate-700 text-fg shadow-sm' : 'text-slate-400 hover:text-fg'"
-            class="h-7 rounded-md flex items-center justify-center gap-1.5 text-xs font-medium transition-colors cursor-pointer">
-            <i class="icon-moon text-[11px]" aria-hidden="true"></i><span>Dark</span>
-          </button>
-        </div>
-        <button x-show="sidebarCollapsed" type="button" @click="toggleTheme()"
+        <button type="button" @click="toggleTheme()"
           :title="theme === 'dark' ? 'Switch to light theme' : 'Switch to dark theme'"
           :aria-label="theme === 'dark' ? 'Switch to light theme' : 'Switch to dark theme'"
           class="w-9 h-9 rounded-lg flex items-center justify-center text-slate-400 hover:text-fg hover:bg-slate-800 transition-colors cursor-pointer">
           <i :class="theme === 'dark' ? 'icon-sun' : 'icon-moon'" aria-hidden="true"></i>
         </button>
-
-        <button type="button"
-          @click="sidebarCollapsed = !sidebarCollapsed" aria-controls="app-sidebar" :aria-expanded="sidebarCollapsed ? 'false' : 'true'"
-          :aria-label="sidebarCollapsed ? 'Expand sidebar' : 'Collapse sidebar'" :title="sidebarCollapsed ? 'Expand sidebar' : 'Collapse sidebar'"
-          class="w-9 h-9 shrink-0 rounded-lg flex items-center justify-center text-slate-400 hover:text-fg hover:bg-slate-800 transition-colors cursor-pointer">
-          <i :class="sidebarCollapsed ? 'icon-chevrons-right' : 'icon-chevrons-left'" aria-hidden="true"></i>
+        <button x-show="canLogout" x-cloak type="button" @click="logout()" :disabled="loggingOut"
+          :title="sidebarCollapsed ? 'Log out' : ''"
+          :aria-label="sidebarCollapsed ? 'Log out' : null"
+          :class="sidebarCollapsed ? 'w-9 h-9 justify-center mx-auto' : 'ml-auto px-2 h-9 justify-start gap-2.5'"
+          class="rounded-lg flex items-center text-xs font-medium text-slate-400 hover:text-rose-400 hover:bg-rose-500/10 disabled:opacity-50 transition-colors cursor-pointer">
+          <i class="icon-log-out text-xs shrink-0" aria-hidden="true"></i>
+          <span x-show="!sidebarCollapsed">Log out</span>
         </button>
       </div>
-
-      <button x-show="canLogout" x-cloak type="button" @click="logout()" :disabled="loggingOut"
-        :title="sidebarCollapsed ? 'Log out' : ''"
-        :aria-label="sidebarCollapsed ? 'Log out' : null"
-        :class="sidebarCollapsed ? 'w-9 h-9 justify-center mx-auto' : 'w-full px-3 h-9 justify-start gap-2.5'"
-        class="rounded-lg flex items-center text-xs font-medium text-slate-400 hover:text-rose-400 hover:bg-rose-500/10 disabled:opacity-50 transition-colors cursor-pointer">
-        <i class="icon-log-out text-xs shrink-0" aria-hidden="true"></i>
-        <span x-show="!sidebarCollapsed">Log out</span>
-      </button>
     </div>
   </aside>
 
   <!-- Top Sticky Header (below md) -->
   <header class="md:hidden glass-header sticky top-0 z-40">
-    <div class="px-4 sm:px-6 min-h-16 flex items-center justify-between gap-x-4">
+    <div class="px-2 min-[360px]:px-4 sm:px-6 min-h-16 flex items-center justify-between gap-x-1 sm:gap-x-4">
 
       <!-- Brand & Hub Identity -->
       <div class="flex items-center gap-2 sm:gap-3.5 min-w-0 flex-1 py-3">
@@ -381,7 +366,7 @@
         <div>
           <div class="flex items-center gap-2">
             <span class="font-semibold text-sm sm:text-base tracking-tight text-fg">
-              Jira <i class="icon-arrow-left-right mx-1 text-xs text-slate-500"></i> Freshworks Sync
+              Sync Hub
             </span>
           </div>
           <p class="hidden sm:block text-xs text-slate-400 whitespace-nowrap">Self-hosted sync</p>
@@ -389,7 +374,7 @@
       </div>
 
       <!-- Engine Live Indicator & Header Actions -->
-      <div class="flex items-center gap-2 sm:gap-3 shrink-0 py-3">
+      <div class="flex items-center gap-0 sm:gap-3 shrink-0 py-3">
         <button type="button" @click="openPalette()" aria-haspopup="dialog" aria-keyshortcuts="Control+K Meta+K" aria-label="Search"
           :title="'Search (' + paletteShortcut + ')'"
           class="w-9 h-9 rounded-lg flex items-center justify-center text-slate-400 hover:text-fg hover:bg-slate-800 transition-colors cursor-pointer">
@@ -397,7 +382,7 @@
         </button>
 
         <button type="button" popovertarget="health-popover" aria-controls="health-popover" :title="healthLabel"
-          class="flex items-center gap-2 text-xs font-medium whitespace-nowrap rounded-md cursor-pointer transition-colors hover:text-fg focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-400" :class="engineOnline ? 'text-slate-400' : 'text-rose-400'">
+          class="flex items-center justify-center min-w-9 h-9 gap-2 text-xs font-medium whitespace-nowrap rounded-md cursor-pointer transition-colors hover:text-fg focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-400" :class="engineOnline ? 'text-slate-400' : 'text-rose-400'">
           <span class="relative flex w-2 h-2" aria-hidden="true">
             <span x-show="healthState === 'ok' && !maintenancePaused" class="absolute inset-0 rounded-full bg-emerald-400 opacity-60 motion-safe:animate-ping"></span>
             <span class="relative w-2 h-2 rounded-full" :class="healthDotClass"></span>
@@ -426,51 +411,34 @@
 
     </div>
 
-    <!-- Mobile Navigation Subbar -->
-    <nav aria-label="Mobile navigation" class="md:hidden grid grid-cols-10 items-center border-t border-slate-800/60 bg-slate-900/90 px-1 py-2">
-      <button @click="tab = 'dashboard'" :aria-current="tab === 'dashboard' ? 'page' : null" :class="tab === 'dashboard' ? 'bg-slate-800 text-fg' : 'text-slate-400'" class="px-0 py-2 min-w-0 min-h-[44px] rounded-lg transition-colors text-[11px] tracking-tight flex flex-col items-center justify-center gap-1 cursor-pointer">
-        <i class="icon-chart-pie text-sm"></i>
-        <span class="max-w-full truncate">Dash</span>
-      </button>
-      <button @click="tab = 'inbox'" :aria-current="tab === 'inbox' ? 'page' : null" :aria-label="inboxCount ? 'Inbox, ' + inboxCount + (inboxCount === 1 ? ' item' : ' items') : 'Inbox'" :class="tab === 'inbox' ? 'bg-slate-800 text-fg' : 'text-slate-400'" class="relative px-0 py-2 min-w-0 min-h-[44px] rounded-lg transition-colors text-[11px] tracking-tight flex flex-col items-center justify-center gap-1 cursor-pointer">
-        <i class="icon-inbox text-sm"></i>
-        <span class="max-w-full truncate">Inbox</span>
-        <span x-show="inboxCount > 0" class="absolute top-0.5 right-0.5 text-[11px] font-mono px-1 rounded-full bg-slate-700 text-slate-300" x-text="inboxCount" aria-hidden="true"></span>
-      </button>
-      <button @click="tab = 'links'" :aria-current="tab === 'links' ? 'page' : null" :class="tab === 'links' ? 'bg-slate-800 text-fg' : 'text-slate-400'" class="px-0 py-2 min-w-0 min-h-[44px] rounded-lg transition-colors text-[11px] tracking-tight flex flex-col items-center justify-center gap-1 cursor-pointer">
-        <i class="icon-link text-sm"></i>
-        <span class="max-w-full truncate">Synced</span>
-      </button>
-      <button @click="tab = 'queue'" :aria-current="tab === 'queue' ? 'page' : null" :class="tab === 'queue' ? 'bg-slate-800 text-fg' : 'text-slate-400'" class="px-0 py-2 min-w-0 min-h-[44px] rounded-lg transition-colors text-[11px] tracking-tight flex flex-col items-center justify-center gap-1 cursor-pointer">
-        <i class="icon-layers text-sm"></i>
-        <span class="max-w-full truncate">Queue</span>
-      </button>
-      <button @click="tab = 'integrations'" :aria-current="tab === 'integrations' ? 'page' : null" :class="tab === 'integrations' ? 'bg-slate-800 text-fg' : 'text-slate-400'" class="px-0 py-2 min-w-0 min-h-[44px] rounded-lg transition-colors text-[11px] tracking-tight flex flex-col items-center justify-center gap-1 cursor-pointer">
-        <i class="icon-sliders-horizontal text-sm"></i>
-        <span class="max-w-full truncate">Rules</span>
-      </button>
-      <button @click="tab = 'connections'" :aria-current="tab === 'connections' ? 'page' : null" :class="tab === 'connections' ? 'bg-slate-800 text-fg' : 'text-slate-400'" class="px-0 py-2 min-w-0 min-h-[44px] rounded-lg transition-colors text-[11px] tracking-tight flex flex-col items-center justify-center gap-1 cursor-pointer">
-        <i class="icon-plug text-sm"></i>
-        <span class="max-w-full truncate">Connect</span>
-      </button>
-      <button @click="tab = 'migration'" :aria-current="tab === 'migration' ? 'page' : null" :class="tab === 'migration' ? 'bg-slate-800 text-fg' : 'text-slate-400'" class="px-0 py-2 min-w-0 min-h-[44px] rounded-lg transition-colors text-[11px] tracking-tight flex flex-col items-center justify-center gap-1 cursor-pointer">
-        <i class="icon-history text-sm"></i>
-        <span class="max-w-full truncate">Migrate</span>
-      </button>
-      <button @click="tab = 'alerts'" :aria-current="tab === 'alerts' ? 'page' : null" :class="tab === 'alerts' ? 'bg-slate-800 text-fg' : 'text-slate-400'" class="px-0 py-2 min-w-0 min-h-[44px] rounded-lg transition-colors text-[11px] tracking-tight flex flex-col items-center justify-center gap-1 cursor-pointer">
-        <i class="icon-bell text-sm"></i>
-        <span class="max-w-full truncate">Alerts</span>
-      </button>
-      <button @click="tab = 'settings'" :aria-current="tab === 'settings' ? 'page' : null" :class="tab === 'settings' ? 'bg-slate-800 text-fg' : 'text-slate-400'" class="px-0 py-2 min-w-0 min-h-[44px] rounded-lg transition-colors text-[11px] tracking-tight flex flex-col items-center justify-center gap-1 cursor-pointer">
-        <i class="icon-settings text-sm"></i>
-        <span class="max-w-full truncate">Settings</span>
-      </button>
-      <button @click="tab = 'logs'" :aria-current="tab === 'logs' ? 'page' : null" :class="tab === 'logs' ? 'bg-slate-800 text-fg' : 'text-slate-400'" class="px-0 py-2 min-w-0 min-h-[44px] rounded-lg transition-colors text-[11px] tracking-tight flex flex-col items-center justify-center gap-1 cursor-pointer">
-        <i class="icon-list-checks text-sm"></i>
-        <span class="max-w-full truncate">Logs</span>
-      </button>
-    </nav>
   </header>
+
+  <nav aria-label="Mobile navigation" x-cloak class="md:hidden fixed bottom-0 inset-x-0 z-40 grid grid-cols-5 border-t border-slate-700/60 bg-canvas pt-1 pb-[calc(.25rem+env(safe-area-inset-bottom))]">
+    <template x-for="item in navItems.slice(0, 4)" :key="item.id">
+      <button type="button" @click="tab = item.id" :aria-current="tab === item.id ? 'page' : null"
+        :aria-label="item.id === 'inbox' && inboxCount ? item.title + ', ' + inboxCount + (inboxCount === 1 ? ' item' : ' items') : item.title"
+        :class="tab === item.id ? 'text-fg' : 'text-slate-400'"
+        class="relative h-12 flex flex-col items-center justify-center gap-1 text-[11px] rounded-lg">
+        <i :class="item.icon" aria-hidden="true" class="text-base"></i>
+        <span x-text="({integrations: 'Rules', links: 'Issues'})[item.id] || item.label"></span>
+        <span x-show="item.id === 'inbox' && inboxCount > 0" class="absolute top-0 right-1 px-1 rounded-full bg-slate-700 text-slate-200" x-text="inboxCount" aria-hidden="true"></span>
+      </button>
+    </template>
+    <button type="button" popovertarget="mobile-more" aria-controls="mobile-more"
+      :class="navItems.slice(4).some(item => item.id === tab) ? 'bg-slate-800 font-semibold text-fg' : 'text-slate-400'"
+      class="h-12 flex flex-col items-center justify-center gap-1 text-[11px] rounded-lg">
+      <i class="icon-menu text-base" aria-hidden="true"></i>More
+    </button>
+    <div id="mobile-more" popover="auto" class="fixed inset-auto right-2 bottom-[calc(4rem+env(safe-area-inset-bottom))] m-0 max-h-[75dvh] overflow-auto w-60 glass-card shadow-xl rounded-xl p-2 text-sm text-slate-300 md:hidden">
+      <template x-for="item in navItems.slice(4)" :key="item.id">
+        <button type="button" @click="tab = item.id" popovertarget="mobile-more" popovertargetaction="hide"
+          :aria-current="tab === item.id ? 'page' : null" :class="tab === item.id ? 'bg-slate-800 text-fg' : ''"
+          class="flex items-center gap-3 w-full h-11 px-3 rounded-lg">
+          <i :class="item.icon" aria-hidden="true"></i><span x-text="item.label"></span>
+        </button>
+      </template>
+    </div>
+  </nav>
 
   <!-- Main Content Layout -->
   <main id="main-content" class="flex-1 min-w-0 max-w-7xl w-full mx-auto px-4 sm:px-6 lg:px-8 py-8">
@@ -481,59 +449,199 @@
       <button type="button" @click="setMaintenancePaused(false)" :disabled="maintenanceBusy" class="shrink-0 px-4 py-2 rounded-lg bg-amber-500 hover:bg-amber-400 text-black text-xs font-medium cursor-pointer disabled:opacity-50" x-text="maintenanceBusy ? 'Resuming…' : 'Resume sync'"></button>
     </div>
 
+    <!-- Shared page heading and live-view controls -->
+    <header x-cloak class="mb-5 flex flex-wrap items-center justify-between gap-3">
+      <h1 :id="tab + '-heading'" class="text-xl font-semibold text-fg tracking-tight" x-text="navItems.find(item => item.id === tab)?.title"></h1>
+      <div class="flex flex-wrap items-center gap-2 sm:gap-3">
+        <div x-show="['dashboard', 'inbox', 'queue', 'migration', 'logs', 'settings'].includes(tab)" class="flex items-center gap-2 sm:gap-3">
+          <label class="inline-flex items-center gap-1.5 text-xs text-slate-400 cursor-pointer whitespace-nowrap min-h-9" title="Automatically update live data on this page. The Inbox badge, health and the maintenance banner refresh either way.">
+            <input type="checkbox" :checked="autoRefresh" @change="setAutoRefresh($event.target.checked)" class="rounded bg-slate-900 border-slate-700 text-blue-600">
+            <span>Auto-refresh</span>
+          </label>
+          <button type="button" @click="refreshCurrentPage()" :disabled="(tab === 'inbox' && !!inboxLoading) || (tab === 'queue' && queueLoading)"
+            aria-label="Refresh" title="Refresh" class="inline-flex items-center justify-center gap-2 min-w-9 min-h-9 sm:px-3 rounded-md border border-slate-700/80 text-xs text-slate-300 hover:bg-slate-800/40 cursor-pointer disabled:opacity-50">
+            <i class="icon-rotate-cw" aria-hidden="true"></i><span class="hidden sm:inline">Refresh</span>
+          </button>
+        </div>
+        <button type="button" @click="prefillManualSync('')" aria-haspopup="dialog" :disabled="isManualSyncing"
+          class="inline-flex items-center gap-2 min-h-9 px-3 rounded-md text-xs font-medium cursor-pointer disabled:opacity-50"
+          :class="tab === 'dashboard' ? 'bg-fg text-canvas hover:bg-fg/90' : 'bg-card border border-slate-700/80 text-fg hover:bg-slate-800/40'">
+          <i class="icon-refresh-cw" aria-hidden="true"></i>Manual sync
+        </button>
+      </div>
+    </header>
+
+    <dialog x-ref="manualSyncDialog" aria-labelledby="manual-sync-title" class="w-full max-w-md p-4"
+      @cancel="isManualSyncing && $event.preventDefault()"
+      @click="(e) => { if (e.target === $el && !isManualSyncing) $el.close(); }">
+      <form @submit.prevent="triggerManualSync()" class="bg-slate-900 border border-slate-700 rounded-lg shadow-2xl p-5 space-y-4 text-sm">
+        <div>
+          <h2 id="manual-sync-title" class="font-semibold text-base text-fg">Manual sync</h2>
+          <p class="mt-1 text-xs text-slate-400">Sync one record from the selected source. This bypasses the rule’s schedule and conflict policy.</p>
+          <p x-show="maintenancePaused" class="mt-2 text-xs text-amber-400">The job will wait in the queue until maintenance ends.</p>
+        </div>
+        <fieldset :disabled="isManualSyncing" class="min-w-0 space-y-4">
+          <label class="block text-xs font-medium text-slate-300">Sync rule
+            <select x-model="manualSyncIntegrationId" @change="manualSyncError = ''" :disabled="manualSyncIntegrations.length === 0"
+              class="mt-1.5 w-full bg-slate-900 border border-slate-700/80 rounded-md px-3 py-2 text-sm text-fg focus:border-blue-500 disabled:opacity-60">
+              <option value="" x-text="manualSyncIntegrations.length === 0 ? 'No enabled rule with connections' : 'Auto (match by project / existing link)'"></option>
+              <template x-if="manualSyncIntegrationId && !manualSyncIntegrations.some(rule => rule.id === manualSyncIntegrationId)">
+                <option :value="manualSyncIntegrationId" selected disabled>Unavailable rule</option>
+              </template>
+              <template x-for="item in manualSyncIntegrations" :key="item.id">
+                <option :value="item.id" :selected="item.id === manualSyncIntegrationId" x-text="item.name + ' (' + item.jiraProjectKey + ')'"></option>
+              </template>
+            </select>
+          </label>
+          <fieldset @change="manualSyncKey = ''; manualSyncError = ''" class="flex gap-5">
+            <legend class="mb-2 text-xs font-medium text-slate-300">Source</legend>
+            <label class="inline-flex items-center gap-2 cursor-pointer"><input type="radio" name="manual-source" value="jira" x-model="manualSyncSource">Jira</label>
+            <label class="inline-flex items-center gap-2 cursor-pointer"><input type="radio" name="manual-source" value="fresh" x-model="manualSyncSource">Freshworks</label>
+          </fieldset>
+          <label class="block text-xs font-medium text-slate-300">
+            <span x-text="manualSyncSource === 'jira' ? 'Issue key' : 'Ticket ID'"></span>
+            <input type="text" x-model="manualSyncKey" autofocus required autocomplete="off" spellcheck="false"
+              :inputmode="manualSyncSource === 'jira' ? 'text' : 'numeric'" :placeholder="manualSyncSource === 'jira' ? 'SD-42' : '105'"
+              class="mt-1.5 w-full bg-slate-900 border border-slate-700/80 rounded-md px-3 py-2 text-sm text-fg placeholder-slate-500 font-mono focus:border-blue-500">
+          </label>
+        </fieldset>
+        <p x-show="manualSyncError" role="alert" class="text-xs text-rose-400 break-words" x-text="manualSyncError"></p>
+        <div class="flex justify-end gap-2">
+          <button type="button" @click="$refs.manualSyncDialog.close()" :disabled="isManualSyncing" class="px-4 py-2.5 text-xs font-medium rounded-md border border-slate-700 hover:bg-slate-800 cursor-pointer disabled:opacity-50">Cancel</button>
+          <button type="submit" x-ref="manualSyncButton" :disabled="!manualSyncKey.trim() || isManualSyncing || manualSyncIntegrations.length === 0"
+            class="px-4 py-2.5 bg-fg hover:bg-fg/90 disabled:opacity-40 disabled:cursor-not-allowed text-canvas text-xs font-medium rounded-md flex items-center gap-2 cursor-pointer">
+            <i class="icon-refresh-cw" aria-hidden="true" :class="{ 'animate-spin': isManualSyncing }"></i>
+            <span x-text="isManualSyncing ? 'Queuing…' : 'Run sync'"></span>
+          </button>
+        </div>
+      </form>
+    </dialog>
+
     <!-- ========================================== -->
     <!-- TAB 1: DASHBOARD VIEW                      -->
     <!-- ========================================== -->
-    <div x-show="(tab === 'dashboard' || tab === 'integrations') &amp;&amp; connectionsLoaded &amp;&amp; !connectionsError &amp;&amp; !hasRequiredConnections" x-cloak role="status" class="mb-6 flex flex-col sm:flex-row sm:items-center justify-between gap-3 rounded-md border border-amber-500/30 bg-amber-500/10 px-4 py-3 text-sm text-amber-200">
+    <div x-show="tab === 'integrations' &amp;&amp; connectionsLoaded &amp;&amp; !connectionsError &amp;&amp; !hasRequiredConnections" x-cloak role="status" class="mb-6 flex flex-col sm:flex-row sm:items-center justify-between gap-3 rounded-md border border-amber-500/30 bg-amber-500/10 px-4 py-3 text-sm text-amber-200">
       <span><i class="icon-plug mr-2" aria-hidden="true"></i>Add at least one Jira connection and one Freshworks connection. Synchronization starts once an integration rule uses both.</span>
       <button @click="tab = 'connections'" class="shrink-0 px-4 py-2 rounded-lg bg-amber-500 hover:bg-amber-400 text-black text-xs font-medium cursor-pointer">Open connections</button>
     </div>
 
     <div x-show="tab === 'dashboard'" x-cloak class="space-y-5">
-      
-      <!-- Bento KPI Metrics Grid -->
-      <div class="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-3 gap-4">
-        
+      <div class="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-400">
+        <button type="button" popovertarget="health-popover" class="inline-flex items-center gap-2 hover:text-fg cursor-pointer">
+          <span class="w-2 h-2 rounded-full" :class="healthDotClass"></span>
+          <span x-text="healthLabel"></span>
+          <i class="icon-chevron-right" aria-hidden="true"></i>
+        </button>
+        <span x-text="'Last poll ' + healthMetrics.lastPoll"></span>
+      </div>
+
+      <section x-show="integrationsLoaded && !integrations.length && !invalidIntegrations.length && connectionsLoaded && !connectionsError"
+        aria-labelledby="setup-heading" class="glass-card rounded-lg p-4 flex flex-wrap items-center justify-between gap-4">
+        <div>
+          <h2 id="setup-heading" class="font-semibold text-sm text-fg">Set up synchronization</h2>
+          <ol class="flex flex-wrap mt-2 gap-x-5 gap-y-2 text-xs text-slate-400">
+            <li :class="hasRequiredConnections ? 'text-emerald-400' : 'text-fg'" x-text="hasRequiredConnections ? '✓ Jira and Freshworks connected' : '1. Connect Jira and Freshworks'"></li>
+            <li :class="hasRequiredConnections && 'text-fg'">2. Create a sync rule</li>
+            <li>3. Preview a record</li>
+            <li>4. Enable the rule</li>
+          </ol>
+        </div>
+        <button type="button" @click="hasRequiredConnections ? openWizardNew() : (tab = 'connections')"
+          class="bg-fg text-canvas rounded-md px-3 py-2 text-xs font-medium cursor-pointer hover:opacity-90"
+          x-text="hasRequiredConnections ? 'New rule' : 'Open connections'"></button>
+      </section>
+
+      <div class="grid grid-cols-2 xl:grid-cols-4 gap-3">
         <!-- Metric 1: Synced Issue Links -->
-        <button type="button" @click="tab = 'links'" aria-label="Open synced issues" class="glass-card rounded-lg px-4 py-3 text-left flex flex-col justify-start w-full cursor-pointer transition-colors hover:bg-slate-800/40 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-400">
-          <span class="block text-xs font-medium text-slate-400">Total synced issues</span>
-          <span class="mt-1 flex items-baseline gap-2">
-            <span class="text-2xl font-semibold text-fg tabular-nums" x-text="stats.syncLinksCount">0</span>
-            <span class="text-xs text-slate-400">tickets linked</span>
-          </span>
+        <button type="button" @click="tab = 'links'" class="glass-card rounded-lg p-4 text-left cursor-pointer hover:bg-slate-800/40">
+          <span class="block text-xs font-medium text-slate-400">Synced issues</span>
+          <span class="block mt-1 text-2xl font-semibold text-fg tabular-nums" x-text="stats.syncLinksCount?.toLocaleString() ?? '—'"></span>
+          <span class="block mt-1 text-xs text-slate-400">Linked pairs</span>
+        </button>
+
+        <button type="button" @click="tab = 'integrations'" class="glass-card rounded-lg p-4 text-left cursor-pointer hover:bg-slate-800/40">
+          <span class="block text-xs font-medium text-slate-400">Active rules</span>
+          <span class="block mt-1 text-2xl font-semibold text-fg tabular-nums" x-text="integrationsLoaded ? enabledRules + ' / ' + (integrations.length + invalidIntegrations.length) : '—'"></span>
+          <span class="block mt-1 text-xs text-slate-400" x-text="integrationsLoaded ? (integrations.length - enabledRules) + ' disabled' + (invalidIntegrations.length ? ' · ' + invalidIntegrations.length + ' invalid' : '') : 'Enabled / total'"></span>
         </button>
 
         <!-- Metric 2: Queue Pending / Running -->
-        <button type="button" @click="tab = 'queue'" aria-label="Open queue" class="glass-card rounded-lg px-4 py-3 text-left flex flex-col justify-start w-full cursor-pointer transition-colors hover:bg-slate-800/40 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-400">
-          <span class="block text-xs font-medium text-slate-400">Queue processing</span>
-          <span class="mt-1 flex items-baseline gap-2">
-            <span class="text-2xl font-semibold text-fg tabular-nums" x-text="stats.queuePendingCount">0</span>
-            <span class="text-xs text-slate-400">pending jobs</span>
-          </span>
-          <span class="mt-1 text-xs text-slate-500 flex items-center gap-1.5">
-            <span class="w-2 h-2 rounded-full" :class="stats.queueFailedCount > 0 ? 'bg-rose-400' : 'bg-emerald-400'" aria-hidden="true"></span>
-            <span class="tabular-nums" x-text="stats.queueFailedCount > 0 ? `${stats.queueFailedCount} failed` : 'No failed jobs'"></span>
-          </span>
+        <button type="button" @click="tab = 'queue'" class="glass-card rounded-lg p-4 text-left cursor-pointer hover:bg-slate-800/40">
+          <span class="block text-xs font-medium text-slate-400">Queue</span>
+          <span class="block mt-1 text-2xl font-semibold text-fg tabular-nums" x-text="health?.database.ok ? health.queue.pending + health.queue.processing : stats.queuePendingCount"></span>
+          <span class="block mt-1 text-xs text-slate-400" x-text="health?.database.ok ? health.queue.pending + ' pending · ' + health.queue.processing + ' running' : 'Pending and running'"></span>
         </button>
 
         <!-- Metric 3: Run success for the selected activity period -->
-        <div class="glass-card rounded-lg px-4 py-3">
-          <span class="block text-xs font-medium text-slate-400" x-text="'Run success · last ' + chartRange + ' days'">Run success</span>
-          <div class="mt-1 flex items-baseline gap-2">
-            <span class="text-2xl font-semibold text-fg tabular-nums" :title="runSuccess.hint" x-text="runSuccess.figure">—</span>
-          </div>
-          <div class="mt-1 text-xs text-slate-500 flex flex-wrap items-center gap-x-2">
-            <span class="tabular-nums" x-text="runSuccess.line"></span>
-            <button type="button" x-show="runSuccess.failed > 0" x-cloak @click="clearLogFilters(); logFilter = 'FAILED'; tab = 'logs'" class="text-blue-400 hover:text-blue-300 font-medium cursor-pointer">View failures</button>
-          </div>
-        </div>
-
+        <button type="button" @click="openActivityLogs(runSuccess.failed > 0)"
+          :title="runSuccess.hint" class="glass-card rounded-lg p-4 text-left cursor-pointer hover:bg-slate-800/40">
+          <span class="block text-xs font-medium text-slate-400" x-text="'Run success · ' + chartRange + ' days'"></span>
+          <span class="block mt-1 text-2xl font-semibold text-fg tabular-nums" x-text="runSuccess.figure"></span>
+          <span class="block mt-1 text-xs text-slate-400" :class="runSuccess.failed && 'text-rose-400'" x-text="runSuccess.line"></span>
+        </button>
       </div>
+
+      <section x-show="inboxCount > 0" aria-labelledby="attention-heading" class="rounded-lg border border-amber-500/30 bg-amber-500/5 p-4">
+        <div class="flex items-center justify-between gap-2">
+          <h2 id="attention-heading" class="text-sm font-semibold text-fg">
+            <i class="icon-triangle-alert text-amber-400 mr-1" aria-hidden="true"></i>
+            Needs attention (<span x-text="inboxCount"></span>)
+          </h2>
+          <button type="button" @click="tab = 'inbox'" class="text-xs text-blue-400 hover:text-blue-300 whitespace-nowrap cursor-pointer">Open inbox →</button>
+        </div>
+        <ul class="flex flex-wrap gap-x-5 gap-y-1 mt-2 text-xs text-slate-300">
+          <template x-for="label in attentionGroups" :key="label"><li x-text="label"></li></template>
+        </ul>
+      </section>
+
+      <section x-show="integrations.length || invalidIntegrations.length" class="glass-card rounded-lg overflow-hidden">
+        <div class="px-4 py-3 flex items-center justify-between gap-2">
+          <h2 id="overview-rules-heading" class="text-sm font-semibold text-fg">Sync rules</h2>
+          <button type="button" @click="tab = 'integrations'" class="text-xs text-blue-400 hover:text-blue-300 cursor-pointer">View all →</button>
+        </div>
+        <div class="overflow-x-auto" tabindex="0" role="region" aria-labelledby="overview-rules-heading">
+          <table class="w-full text-left text-xs">
+            <thead class="bg-slate-900/60 text-slate-400 border-y border-slate-800">
+              <tr>
+                <th scope="col" class="px-4 py-2 font-medium">Rule</th>
+                <th scope="col" class="px-4 py-2 font-medium hidden lg:table-cell">Direction</th>
+                <th scope="col" class="px-4 py-2 font-medium">Status</th>
+                <th scope="col" class="px-4 py-2 font-medium text-right whitespace-nowrap">Last poll</th>
+              </tr>
+            </thead>
+            <tbody class="divide-y divide-slate-800/60">
+              <template x-for="row in (tab === 'dashboard' ? overviewRules : [])" :key="row.id">
+                <tr class="hover:bg-slate-800/30">
+                  <th scope="row" class="px-4 py-2.5 font-medium text-fg">
+                    <button type="button" @click="openInboxRule(row.id)" class="text-left break-words max-w-36 lg:max-w-sm hover:underline cursor-pointer" x-text="row.name"></button>
+                    <span class="block lg:hidden text-slate-400 font-normal" x-text="row.direction"></span>
+                  </th>
+                  <td class="px-4 py-2.5 text-slate-400 hidden lg:table-cell" x-text="row.direction"></td>
+                  <td class="px-4 py-2.5">
+                    <span class="inline-flex items-center gap-2 text-slate-300">
+                      <span class="h-1.5 w-1.5 shrink-0 rounded-full" :class="['bg-rose-400','bg-amber-400','bg-slate-500','bg-emerald-400','bg-slate-500'][row.priority]"></span>
+                      <span x-text="row.status"></span>
+                    </span>
+                  </td>
+                  <td class="px-4 py-2.5 text-right whitespace-nowrap text-slate-400 tabular-nums" :title="row.lastTitle" x-text="row.last"></td>
+                </tr>
+              </template>
+            </tbody>
+          </table>
+        </div>
+      </section>
 
       <!-- Activity charts -->
       <section aria-labelledby="activity-heading" class="space-y-3">
         <div class="flex flex-wrap items-center gap-x-4 gap-y-2">
           <h2 id="activity-heading" class="text-base font-semibold text-fg">Activity</h2>
+          <div role="group" aria-label="Activity metric" class="inline-flex rounded-md border border-slate-700/80 overflow-hidden">
+            <template x-for="metric in chartCards.slice(0, 2)" :key="metric.id">
+              <button type="button" @click="activityMetric = metric.id" :aria-pressed="activityMetric === metric.id ? 'true' : 'false'"
+                :class="activityMetric === metric.id ? 'bg-slate-800 text-fg' : 'text-slate-400 hover:text-fg'"
+                class="px-3 py-1.5 text-xs font-medium cursor-pointer" x-text="metric.title"></button>
+            </template>
+          </div>
           <div role="group" aria-label="Activity period" class="inline-flex rounded-md border border-slate-700/80 overflow-hidden">
             <template x-for="range in chartRanges" :key="range">
               <button type="button" @click="setChartRange(range)" :aria-pressed="chartRange === range ? 'true' : 'false'"
@@ -550,8 +658,8 @@
         </div>
 
         <div class="grid grid-cols-1 lg:grid-cols-3 gap-4 transition-opacity" :class="chartsLoading && chartDays.length ? 'opacity-60' : ''" :aria-busy="chartsLoading ? 'true' : 'false'">
-          <template x-for="chart in chartCards" :key="chart.id">
-            <section x-data="lineChart(chart)" x-effect="days = chartDays" :aria-labelledby="chart.id + '-title'" class="p-4 glass-card rounded-lg flex flex-col min-w-0">
+          <template x-for="chart in chartCards.filter(c => c.id === activityMetric || c.id === 'chart-direction')" :key="chart.id">
+            <section x-data="lineChart(chart)" :class="chart.id !== 'chart-direction' && 'lg:col-span-2'" x-effect="days = chartDays" :aria-labelledby="chart.id + '-title'" class="p-4 glass-card rounded-lg flex flex-col min-w-0">
               <h3 :id="chart.id + '-title'" class="text-sm font-semibold text-fg" x-text="chart.title"></h3>
               <p class="text-xs text-slate-400 mt-0.5" x-text="chart.description"></p>
 
@@ -561,6 +669,7 @@
                   <li class="flex items-center gap-1.5">
                     <span class="inline-block" :class="chart.type ? 'h-2 w-2 rounded-sm' : 'h-0.5 w-4 rounded-full'" :style="'background:var(--viz-' + s.color + ')'" aria-hidden="true"></span>
                     <span x-text="s.label"></span>
+                    <span class="font-medium tabular-nums text-fg" x-text="directionShare[s.key] || ''"></span>
                   </li>
                 </template>
               </ul>
@@ -601,7 +710,7 @@
                   <i class="icon-chevron-right text-[11px] transition-transform" :class="showTable ? 'rotate-90' : ''" aria-hidden="true"></i>
                   <span>Show data</span>
                 </button>
-                <button type="button" @click="tab = 'logs'" class="text-blue-400 hover:text-blue-300 font-medium cursor-pointer">View logs</button>
+                <button type="button" @click="openActivityLogs()" class="text-blue-400 hover:text-blue-300 font-medium cursor-pointer">View logs</button>
               </div>
               <div :id="chart.id + '-data'" x-show="showTable" x-cloak class="mt-2 max-h-48 overflow-auto custom-scrollbar" tabindex="0" role="region" :aria-label="chart.title + ' data'">
                 <table class="w-full text-left text-xs border-collapse">
@@ -631,71 +740,11 @@
         </div>
       </section>
 
-      <!-- Failed queue jobs -->
-      <div x-show="failedJobs.length" class="glass-card rounded-lg overflow-hidden border border-slate-800">
-        <div class="p-5 border-b border-slate-800/80 flex items-center justify-between">
-          <h2 class="text-base font-semibold text-fg">Failed queue jobs</h2>
-          <div class="flex items-center gap-4">
-            <button type="button" @click="retryFailedJobs()" :disabled="failedJobsBusy" class="text-xs text-slate-400 hover:text-fg cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed">
-              <i class="icon-rotate-cw"></i> Retry all failed
-            </button>
-            <button type="button" @click="dismissFailedJobs()" :disabled="failedJobsBusy" class="text-xs text-slate-400 hover:text-fg cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed">
-              <i class="icon-trash-2"></i> Dismiss all
-            </button>
-          </div>
-        </div>
-        <div class="overflow-x-auto max-h-60 custom-scrollbar" tabindex="0" role="region" aria-label="Failed queue jobs">
-          <table class="w-full text-left text-xs border-collapse">
-            <thead>
-              <tr class="bg-slate-900/60 text-slate-400 border-b border-slate-800">
-                <th scope="col" class="py-2.5 px-4 font-medium">Entity</th>
-                <th scope="col" class="py-2.5 px-4 font-medium">Type</th>
-                <th scope="col" class="py-2.5 px-4 font-medium">Attempts</th>
-                <th scope="col" class="py-2.5 px-4 font-medium">Error</th>
-                <th scope="col" class="py-2.5 px-4 font-medium">Updated</th>
-                <th scope="col" class="py-2.5 px-4 font-medium text-right"><span class="sr-only">Actions</span></th>
-              </tr>
-            </thead>
-            <tbody class="divide-y divide-slate-800/60 font-mono text-[11px]">
-              <template x-for="job in failedJobs" :key="job.id">
-                <tr class="hover:bg-slate-800/40">
-                  <td class="py-2 px-4 text-slate-200 font-medium"><span x-text="job.entity || job.id"></span>
-                    <a x-show="job.jiraUrl" :href="job.jiraUrl" target="_blank" rel="noopener noreferrer" class="ml-2 font-sans text-slate-400 hover:text-fg underline decoration-slate-600 underline-offset-2">Jira</a>
-                    <a x-show="job.freshUrl" :href="job.freshUrl" target="_blank" rel="noopener noreferrer" class="ml-2 font-sans text-slate-400 hover:text-fg underline decoration-slate-600 underline-offset-2">Freshworks</a>
-                  </td>
-                  <td class="py-2 px-4 text-slate-400" x-text="job.type"></td>
-                  <td class="py-2 px-4 text-slate-400" x-text="job.attempts + '/' + job.maxAttempts"></td>
-                  <td class="py-2 px-4 text-slate-200 font-sans" x-text="(job.lastError || '').slice(0, 120)"></td>
-                  <td class="py-2 px-4 text-slate-400" x-text="queueDate(job.updatedAt)"></td>
-                  <td class="py-2 px-4 text-right font-sans">
-                    <button type="button" @click="retryFailedJobs(job.id)" :disabled="failedJobsBusy" :aria-label="'Retry ' + (job.entity || job.id)" class="text-xs text-slate-400 hover:text-fg cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed">Retry</button>
-                    <button type="button" @click="dismissFailedJobs(job.id)" :disabled="failedJobsBusy" :aria-label="'Dismiss ' + (job.entity || job.id)" class="ml-3 text-xs text-slate-400 hover:text-fg cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed">Dismiss</button>
-                  </td>
-                </tr>
-              </template>
-            </tbody>
-          </table>
-        </div>
-      </div>
-
       <!-- Live Recent Activity Table -->
-      <div class="glass-card rounded-lg overflow-hidden border border-slate-800">
-        <div class="px-5 py-3 border-b border-slate-800/80 flex items-center justify-between">
-          <div class="flex items-center gap-3">
-            <div class="w-2.5 h-2.5 rounded-full bg-blue-400"></div>
-            <h2 class="font-semibold text-sm text-fg">Recent synchronization activity</h2>
-          </div>
-          <div class="flex items-center gap-4">
-            <button @click="tab = 'logs'" class="text-xs text-blue-400 hover:text-blue-300 font-medium transition-colors cursor-pointer whitespace-nowrap">View all logs</button>
-            <label class="flex items-center gap-1.5 text-xs text-slate-400 cursor-pointer whitespace-nowrap" title="Reload the charts and the recent activity every 4 seconds while this tab is shown. The Inbox badge, health and the maintenance banner refresh either way.">
-              <input type="checkbox" :checked="autoRefresh" @change="setAutoRefresh($event.target.checked)" class="rounded bg-slate-900 border-slate-700 text-blue-600 focus:ring-0">
-              <span>Auto-refresh</span>
-            </label>
-            <button @click="fetchRecentRuns()" class="text-xs text-slate-400 hover:text-fg transition-colors flex items-center gap-1.5 cursor-pointer">
-              <i class="icon-rotate-cw text-xs"></i>
-              <span>Refresh</span>
-            </button>
-          </div>
+      <div class="glass-card rounded-lg overflow-hidden">
+        <div class="px-4 py-3 border-b border-slate-800/80 flex items-center justify-between">
+          <h2 class="font-semibold text-sm text-fg">Recent activity</h2>
+          <button type="button" @click="clearLogFilters(); tab = 'logs'" class="text-xs text-blue-400 hover:text-blue-300 cursor-pointer">View all logs →</button>
         </div>
 
         <div class="overflow-x-auto" tabindex="0" role="region" aria-label="Recent synchronization activity">
@@ -703,8 +752,8 @@
             <thead>
               <tr class="bg-slate-900/60 text-slate-400 border-b border-slate-800">
                 <th scope="col" class="py-2 pl-4 pr-0 w-6"><span class="sr-only">Expand</span></th>
-                <th scope="col" class="py-2 px-4 font-medium">Timestamp</th>
-                <th scope="col" class="py-2 px-4 font-medium">Direction / action</th>
+                <th scope="col" class="py-2 px-4 font-medium">Time</th>
+                <th scope="col" class="py-2 px-4 font-medium">Action</th>
                 <th scope="col" class="py-2 px-4 font-medium">Jira issue</th>
                 <th scope="col" class="py-2 px-4 font-medium">Freshworks ticket</th>
                 <th scope="col" class="py-2 px-4 font-medium">Status</th>
@@ -721,18 +770,8 @@
                   </td>
                   <td class="py-2 px-4 text-slate-400 font-mono whitespace-nowrap" x-text="formatDate(run.endedAt)"></td>
                   <td class="py-2 px-4 font-medium text-slate-200">
-                    <span class="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px]" :class="{
-                      'bg-blue-500/10 text-blue-400 border border-blue-500/20': run.triggerSource === 'POLLING',
-                      'bg-purple-500/10 text-purple-400 border border-purple-500/20': run.triggerSource === 'MANUAL',
-                      'bg-emerald-500/10 text-emerald-400 border border-emerald-500/20': run.triggerSource === 'MIGRATION'
-                    }">
-                      <i :class="{
-                        'icon-clock text-[11px]': run.triggerSource === 'POLLING',
-                        'icon-hand text-[11px]': run.triggerSource === 'MANUAL',
-                        'icon-archive text-[11px]': run.triggerSource === 'MIGRATION'
-                      }"></i>
-                      <span x-text="run.action"></span>
-                    </span>
+                    <span x-text="run.action"></span>
+                    <span class="block text-slate-400 text-[11px]" x-text="directionLabel(run.direction)"></span>
                   </td>
                   <td class="py-2 px-4">
                     <a x-show="run.jiraKey && run.jiraUrl" @click.stop :href="run.jiraUrl" target="_blank" rel="noopener noreferrer" class="font-mono text-slate-200 hover:text-fg underline decoration-slate-600 underline-offset-2" x-text="run.jiraKey"></a><span x-show="run.jiraKey && !run.jiraUrl" class="font-mono text-slate-200" x-text="run.jiraKey"></span>
@@ -791,20 +830,10 @@
 
       <div class="flex flex-col sm:flex-row justify-between gap-3">
         <div class="min-w-0">
-          <h1 id="inbox-heading" class="text-xl font-semibold text-fg tracking-tight">Inbox</h1>
           <p class="text-xs text-slate-400">Failed and blocked work across all integrations that needs a decision</p>
           <p role="status" class="text-xs text-slate-300 break-words" :class="linkLastPush ? 'mt-3' : ''">
             <span x-show="linkLastPush" x-cloak class="status-label" :class="linkToneClass(linkLastPush?.tone)" x-text="linkLastPush ? linkLastPush.label + ': ' + linkLastPush.text : ''"></span>
           </p>
-        </div>
-        <div class="self-start flex items-center gap-3">
-          <label class="flex items-center gap-1.5 text-xs text-slate-400 cursor-pointer whitespace-nowrap" title="Reload this page with the health check, about every 16 seconds, while it is shown. The Inbox badge, health and the maintenance banner refresh either way.">
-            <input type="checkbox" :checked="autoRefresh" @change="setAutoRefresh($event.target.checked)" class="rounded bg-slate-900 border-slate-700 text-blue-600 focus:ring-0">
-            <span>Auto-refresh</span>
-          </label>
-          <button type="button" @click="fetchInbox()" :disabled="!!inboxLoading" class="px-3 py-1.5 rounded-md border border-slate-700/80 text-xs text-slate-300 hover:bg-slate-800/40 transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed">
-            <i class="icon-rotate-cw mr-1" aria-hidden="true"></i>Refresh
-          </button>
         </div>
       </div>
 
@@ -839,7 +868,7 @@
                     <button type="button" @click="openInboxTab('settings')" class="px-3 py-1.5 rounded-md border border-slate-700/80 text-slate-300 hover:bg-slate-800/40 transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed">Backup settings</button>
                   </div>
                   <button x-show="item.kind === 'QUEUE_STALE'" type="button" @click="openInboxTab('queue', 'PENDING')" class="px-3 py-1.5 rounded-md border border-slate-700/80 text-slate-300 hover:bg-slate-800/40 transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed">Open queue</button>
-                  <button x-show="item.kind === 'ALERTS_UNREADABLE'" type="button" @click="openInboxTab('alerts')" class="px-3 py-1.5 rounded-md border border-slate-700/80 text-slate-300 hover:bg-slate-800/40 transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed">Open alerts</button>
+                  <button x-show="item.kind === 'ALERTS_UNREADABLE'" type="button" @click="openInboxTab('alerts')" class="px-3 py-1.5 rounded-md border border-slate-700/80 text-slate-300 hover:bg-slate-800/40 transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed">Open notifications</button>
                 </li>
               </template>
             </ul>
@@ -859,7 +888,7 @@
                     <p class="status-label" :class="rule.invalid || rule.enabled ? 'status-failed' : 'status-skipped'" x-text="rule.integrationName"></p>
                     <p class="text-slate-400"><span x-text="rule.invalid ? 'Configuration cannot be read · polling and sync skip it' : (rule.missing.length > 1 ? 'No connections' : (rule.missing[0] === 'jira' ? 'No Jira connection' : 'No Freshworks connection'))"></span><span x-show="rule.enabled && !rule.invalid"> · Enabled: nothing is polled</span><span x-show="rule.waitingJobs && !rule.invalid" x-text="' · ' + rule.waitingJobs + (rule.waitingJobs === 1 ? ' queued job waits' : ' queued jobs wait') + ' for a connection'"></span></p>
                   </div>
-                  <button type="button" @click="openInboxRule(rule.integrationId)" class="px-3 py-1.5 rounded-md border border-slate-700/80 text-slate-300 hover:bg-slate-800/40 transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed" x-text="rule.invalid ? 'Open integrations' : 'Edit rule'"></button>
+                  <button type="button" @click="openInboxRule(rule.integrationId)" class="px-3 py-1.5 rounded-md border border-slate-700/80 text-slate-300 hover:bg-slate-800/40 transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed" x-text="rule.invalid ? 'Open sync rules' : 'Edit rule'"></button>
                 </li>
               </template>
             </ul>
@@ -1111,12 +1140,11 @@
     <!-- ========================================== -->
     <div x-show="tab === 'links'" x-cloak id="links-page" class="space-y-4" aria-labelledby="links-heading">
 
-      <div class="flex flex-col sm:flex-row sm:items-end justify-between gap-3">
+      <div class="flex flex-wrap items-center justify-between gap-3">
         <div>
-          <h1 id="links-heading" class="text-xl font-semibold text-fg tracking-tight">Synced issues</h1>
           <p class="text-xs text-slate-400 tabular-nums" x-show="!linksError" x-text="linksTotal.toLocaleString() + (linksTotal === 1 ? ' pair' : ' pairs')"></p>
         </div>
-        <button type="button" @click="linkFormOpen ? closeLinkForm() : openLinkForm()" :aria-expanded="linkFormOpen ? 'true' : 'false'" aria-controls="link-form" class="self-start sm:self-auto px-3 py-1.5 rounded-md border border-slate-700/80 text-xs text-slate-300 hover:bg-slate-800/40 transition-colors cursor-pointer">
+        <button type="button" @click="linkFormOpen ? closeLinkForm() : openLinkForm()" :aria-expanded="linkFormOpen ? 'true' : 'false'" aria-controls="link-form" class="self-start sm:self-auto px-3 py-2 rounded-md bg-fg text-canvas text-xs font-medium hover:bg-fg/90 cursor-pointer">
           <i class="icon-link mr-1" aria-hidden="true"></i>Link existing pair
         </button>
       </div>
@@ -1314,12 +1342,12 @@
                                   </template>
                                 </div>
                               </template>
-                              <p x-show="linkDetails?.moreRuns" class="text-slate-500">Older syncs are in the Audit logs</p>
+                              <p x-show="linkDetails?.moreRuns" class="text-slate-500">Older syncs are in the Activity logs</p>
                             </div>
                           </div>
                         </template>
                         <div class="flex flex-wrap items-center gap-2">
-                          <button type="button" @click="openLinkLogs(link)" title="Open the Audit logs filtered to this pair" class="px-3 py-1.5 rounded-md border border-slate-700/80 text-slate-300 hover:bg-slate-800/40 transition-colors cursor-pointer">Open in Audit logs</button>
+                          <button type="button" @click="openLinkLogs(link)" title="Open the Activity logs filtered to this pair" class="px-3 py-1.5 rounded-md border border-slate-700/80 text-slate-300 hover:bg-slate-800/40 transition-colors cursor-pointer">Open in Activity logs</button>
                           <button type="button" x-show="linkPreviewRecord(link)" @click="previewLink(link)" title="Dry-run the rule for this pair (read-only)" class="px-3 py-1.5 rounded-md border border-slate-700/80 text-slate-300 hover:bg-slate-800/40 transition-colors cursor-pointer">Preview</button>
                         </div>
                       </div>
@@ -1352,19 +1380,6 @@
     <!-- TAB: QUEUE                                 -->
     <!-- ========================================== -->
     <div x-show="tab === 'queue'" x-cloak id="queue-page" class="space-y-4" aria-labelledby="queue-heading">
-
-      <div class="flex flex-col sm:flex-row sm:items-end justify-between gap-3">
-        <h1 id="queue-heading" class="text-xl font-semibold text-fg tracking-tight">Queue</h1>
-        <div class="self-start sm:self-auto flex items-center gap-3">
-          <label class="flex items-center gap-1.5 text-xs text-slate-400 cursor-pointer whitespace-nowrap" title="Reload this page every 10 seconds while it is shown. The Inbox badge, health and the maintenance banner refresh either way.">
-            <input type="checkbox" :checked="autoRefresh" @change="setAutoRefresh($event.target.checked)" class="rounded bg-slate-900 border-slate-700 text-blue-600 focus:ring-0">
-            <span>Auto-refresh</span>
-          </label>
-          <button type="button" @click="fetchQueue(); fetchQueueHours()" :disabled="queueLoading" class="px-3 py-1.5 rounded-md border border-slate-700/80 text-xs text-slate-300 hover:bg-slate-800/40 transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed">
-            <i class="icon-rotate-cw mr-1" aria-hidden="true"></i>Refresh
-          </button>
-        </div>
-      </div>
 
       <!-- Throughput: jobs finished per hour over the last 24 hours -->
       <section x-data="lineChart(queueChart)" x-effect="days = queueHours; setZone(timeZone)" aria-labelledby="chart-queue-title" class="p-4 glass-card rounded-lg flex flex-col min-w-0">
@@ -1457,6 +1472,10 @@
               </button>
             </template>
           </div>
+          <div x-show="queueStatus === 'FAILED' && queueTotal > 0" class="flex gap-4 text-xs">
+            <button type="button" @click="queueJobAction('retry')" :disabled="failedJobsBusy" class="text-blue-400 hover:underline disabled:opacity-50">Retry all failed</button>
+            <button type="button" @click="queueJobAction('dismiss')" :disabled="failedJobsBusy" class="text-rose-400 hover:underline disabled:opacity-50">Dismiss all failed</button>
+          </div>
           <span x-show="queueStatus === 'COMPLETED'" x-cloak class="text-xs text-slate-500">Completed jobs are kept for 24 hours by default</span>
         </div>
         <div class="p-5 flex flex-col gap-3">
@@ -1525,13 +1544,12 @@
     <!-- ========================================== -->
     <div x-show="tab === 'integrations'" x-cloak class="space-y-6">
       
-      <!-- Top banner & New integration CTA -->
+      <!-- Rule actions -->
       <div class="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4 pb-2">
         <div>
-          <h2 class="text-xl font-semibold text-fg tracking-tight">Active integration rules</h2>
           <p class="text-xs text-slate-400">Map Jira projects to Freshworks workspaces with field, status, and subtask rules.</p>
         </div>
-        <div class="flex items-center gap-2">
+        <div class="flex flex-wrap items-center gap-2">
           <button 
             @click="openImportModal()"
             class="bg-card hover:bg-slate-800 border border-slate-700/80 hover:border-slate-600 text-fg px-3.5 py-2 rounded-md text-xs font-medium transition-colors duration-200 flex items-center gap-2 cursor-pointer">
@@ -1555,48 +1573,6 @@
           </button>
         </div>
       </div>
-
-      <!-- Manual sync -->
-      <form @submit.prevent="triggerManualSync()" class="glass-card rounded-lg px-4 py-3 flex flex-col md:flex-row md:items-center justify-between gap-3">
-        <div class="flex items-center gap-3 min-w-0">
-          <div class="w-8 h-8 rounded-lg bg-slate-800 text-slate-400 flex items-center justify-center shrink-0">
-            <i class="icon-refresh-cw text-sm" aria-hidden="true"></i>
-          </div>
-          <div class="min-w-0">
-            <h3 class="text-sm font-semibold text-fg">Manual sync</h3>
-            <p class="text-xs text-slate-400">Force an immediate sync for a single Jira key (e.g. <span class="font-mono text-slate-300">SD-101</span>) or Freshworks ID (e.g. <span class="font-mono text-slate-300">42</span>)</p>
-          </div>
-        </div>
-
-        <div class="flex flex-col sm:flex-row sm:items-center gap-2 w-full md:w-auto shrink-0">
-          <select
-            x-model="manualSyncIntegrationId"
-            aria-label="Integration rule for manual sync"
-            :disabled="manualSyncIntegrations.length === 0"
-            class="w-full sm:w-56 bg-slate-900 border border-slate-700/80 rounded-md px-3 py-2 text-sm text-fg focus:border-blue-500 transition-colors disabled:opacity-50">
-            <option value="" x-text="manualSyncIntegrations.length === 0 ? 'No enabled rule with connections' : 'Auto (match by project / existing link)'"></option>
-            <template x-for="item in manualSyncIntegrations" :key="item.id">
-              <option :value="item.id" :selected="item.id === manualSyncIntegrationId" x-text="`${item.name || 'Unnamed integration'} (${item.jiraProjectKey})`"></option>
-            </template>
-          </select>
-          <div class="relative w-full md:w-48 lg:w-64">
-            <input 
-              type="text" 
-              x-model="manualSyncKey" 
-              placeholder="e.g. SD-42 or 105"
-              aria-label="Ticket key or ID for manual sync"
-              class="w-full bg-slate-900 border border-slate-700/80 rounded-md px-4 py-2 text-sm text-fg placeholder-slate-500 font-mono focus:border-blue-500 transition-colors">
-          </div>
-          <button 
-            type="submit" 
-            x-ref="manualSyncButton"
-            :disabled="!manualSyncKey.trim() || isManualSyncing"
-            class="px-4 py-2.5 bg-fg hover:bg-fg/90 disabled:opacity-40 disabled:cursor-not-allowed text-canvas text-xs font-medium rounded-md transition-colors duration-200 shrink-0 flex items-center gap-2 cursor-pointer">
-            <i class="icon-refresh-cw" :class="{ 'animate-spin': isManualSyncing }"></i>
-            <span>Sync now</span>
-          </button>
-        </div>
-      </form>
 
       <!-- Rule rows whose stored configuration cannot be read: polling and sync skip them; listed only to be deleted -->
       <ul x-show="invalidIntegrations.length > 0" class="space-y-3" aria-label="Rules with invalid configuration">
@@ -1790,7 +1766,6 @@
     <div x-show="tab === 'connections'" x-cloak class="space-y-6" aria-labelledby="connections-heading">
 
       <div>
-        <h1 id="connections-heading" class="text-xl font-semibold text-fg tracking-tight">Connections</h1>
         <p class="text-xs text-slate-400">Named Jira sites and Freshworks accounts. Each integration rule uses one Jira connection and one Freshworks connection.</p>
       </div>
 
@@ -1820,7 +1795,7 @@
 
       <template x-for="section in connectionSections" :key="section.type">
         <section x-show="connections.length > 0" x-cloak :aria-labelledby="'connections-' + section.type + '-heading'" class="space-y-3">
-          <div class="flex items-center justify-between gap-3">
+          <div class="flex flex-wrap items-center justify-between gap-3">
             <div class="flex items-center gap-3 min-w-0">
               <div class="w-10 h-10 rounded-md border flex items-center justify-center text-lg shrink-0" :class="section.type === 'jira' ? 'bg-slate-800 border-slate-700 text-blue-400' : 'bg-slate-800 border-slate-700 text-orange-400'">
                 <i :class="section.icon" aria-hidden="true"></i>
@@ -1902,13 +1877,12 @@
     <div x-show="tab === 'migration'" x-cloak class="space-y-6" aria-labelledby="migration-heading">
       
       <div>
-        <h1 id="migration-heading" class="text-xl font-semibold text-fg tracking-tight">Bulk migration</h1>
         <p class="text-xs text-slate-400">Sync records that existed before the integration was deployed; preview matches with a dry run first</p>
       </div>
 
       <!-- Migration Launcher Card -->
       <div class="glass-card rounded-lg p-6 border border-slate-800 space-y-5">
-        <h3 class="text-sm font-semibold  text-slate-400">Configure migration task</h3>
+        <h3 class="text-sm font-semibold  text-slate-400">New migration</h3>
         
         <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
           <!-- Integration selector -->
@@ -2016,7 +1990,7 @@
 
       <!-- Migration Tasks History Table -->
       <div class="glass-card rounded-lg overflow-hidden border border-slate-800">
-        <div class="p-5 border-b border-slate-800/80 flex items-center justify-between">
+        <div class="p-5 border-b border-slate-800/80 flex flex-wrap gap-2 items-center justify-between">
           <div class="flex items-center gap-3">
             <h3 class="font-semibold text-sm text-fg flex items-center gap-2">
               <i class="icon-list-ordered text-slate-400"></i>
@@ -2030,13 +2004,6 @@
               @click="clearMigrationHistory()" 
               class="text-xs text-rose-400 hover:text-rose-300 cursor-pointer flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-rose-500/10 border border-rose-500/20 hover:bg-rose-500/20 transition-colors">
               <i class="icon-trash-2 text-xs"></i> Clear Finished
-            </button>
-            <label class="flex items-center gap-1.5 text-xs text-slate-400 cursor-pointer whitespace-nowrap" title="Reload the list every 4 seconds while a migration is queued or running. The Inbox badge, health and the maintenance banner refresh either way.">
-              <input type="checkbox" :checked="autoRefresh" @change="setAutoRefresh($event.target.checked)" class="rounded bg-slate-900 border-slate-700 text-blue-600 focus:ring-0">
-              <span>Auto-refresh</span>
-            </label>
-            <button @click="fetchMigrationTasks()" class="text-xs text-slate-400 hover:text-fg cursor-pointer flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-slate-800 border border-slate-700 transition-colors">
-              <i class="icon-rotate-cw text-xs"></i> Refresh
             </button>
           </div>
         </div>
@@ -2191,14 +2158,13 @@
     <!-- ========================================== -->
     <div x-show="tab === 'alerts'" x-cloak class="max-w-4xl space-y-6" aria-labelledby="alerts-heading">
       <div>
-        <h1 id="alerts-heading" class="text-xl font-semibold text-fg tracking-tight">Alerts</h1>
         <p class="text-xs text-slate-400">Webhook destinations that are notified when synchronization fails</p>
       </div>
 
       <div class="glass-card rounded-lg p-6 border border-slate-800 space-y-5">
         <div class="flex flex-wrap items-center justify-between gap-4">
           <div><h2 class="text-base font-semibold text-fg">Failure alerts</h2><p class="text-xs text-slate-400">Notify your team when synchronization failures or retries occur</p></div>
-          <button @click="addNotification()" :disabled="notificationBusy || !!notificationsUnreadable" class="min-h-[44px] cursor-pointer px-4 py-2 bg-fg hover:bg-fg/90 disabled:opacity-40 text-canvas text-xs font-medium rounded-md">Add alert</button>
+          <button @click="addNotification()" :disabled="notificationBusy || !!notificationsUnreadable" class="min-h-[44px] cursor-pointer px-4 py-2 bg-fg hover:bg-fg/90 disabled:opacity-40 text-canvas text-xs font-medium rounded-md">Add destination</button>
         </div>
         <p x-show="notificationLoading" role="status" class="text-sm text-slate-400">Loading notifications…</p>
         <div x-show="notificationLoadError" role="alert" class="text-sm text-red-400"><span x-text="notificationLoadError"></span> <button @click="fetchNotificationSettings()" class="min-h-[44px] cursor-pointer underline">Retry</button></div>
@@ -2306,7 +2272,6 @@
     <!-- ========================================== -->
     <div x-show="tab === 'settings'" x-cloak class="max-w-4xl space-y-6" aria-labelledby="settings-heading">
       <div>
-        <h1 id="settings-heading" class="text-xl font-semibold text-fg tracking-tight">Settings</h1>
         <p class="text-xs text-slate-400">Maintenance pause, scheduled sync status, data retention and database backups</p>
       </div>
 
@@ -2504,7 +2469,7 @@
         <div class="flex items-center gap-3 w-full sm:w-auto">
           <!-- Search input -->
           <search class="relative w-full sm:w-64">
-            <label for="audit-log-search" class="sr-only">Search audit logs</label>
+            <label for="audit-log-search" class="sr-only">Search activity logs</label>
             <i class="icon-search absolute left-3 top-2.5 text-xs text-slate-500" aria-hidden="true"></i>
             <input 
               id="audit-log-search"
@@ -2515,17 +2480,6 @@
               class="w-full bg-slate-900 border border-slate-700/80 rounded-md pl-9 pr-4 py-1.5 text-sm text-fg placeholder-slate-500 focus:border-blue-500 transition-colors">
           </search>
 
-          <label class="flex items-center gap-1.5 text-xs text-slate-400 cursor-pointer whitespace-nowrap" title="Reload the logs every 4 seconds while this tab is shown. The Inbox badge, health and the maintenance banner refresh either way.">
-            <input type="checkbox" :checked="autoRefresh" @change="setAutoRefresh($event.target.checked)" class="rounded bg-slate-900 border-slate-700 text-blue-600 focus:ring-0">
-            <span>Auto-refresh</span>
-          </label>
-          <!-- Refresh button -->
-          <button 
-            @click="fetchLogs()" 
-            class="px-3.5 py-2 bg-card hover:bg-slate-800 text-fg text-xs font-medium rounded-md border border-slate-700 transition-colors cursor-pointer shrink-0 flex items-center gap-1.5">
-            <i class="icon-rotate-cw text-xs"></i>
-            <span class="hidden sm:inline">Refresh</span>
-          </button>
         </div>
       </div>
 
@@ -2579,7 +2533,7 @@
 
       <!-- Logs by ticket: pair -> runs (repeats collapsed) -> log entries -->
       <div x-show="logView === 'tickets'" class="glass-card rounded-lg overflow-hidden border border-slate-800">
-        <div class="overflow-x-auto" tabindex="0" role="region" aria-label="Audit logs grouped by ticket">
+        <div class="overflow-x-auto" tabindex="0" role="region" aria-label="Activity logs grouped by ticket">
           <table class="w-full text-left text-xs border-collapse">
             <thead>
               <tr class="bg-slate-900/60 text-slate-400 border-b border-slate-800">
@@ -2678,7 +2632,7 @@
 
       <!-- Logs Table -->
       <div x-show="logView === 'timeline'" class="glass-card rounded-lg overflow-hidden border border-slate-800">
-        <div class="overflow-x-auto" tabindex="0" role="region" aria-label="Detailed audit logs">
+        <div class="overflow-x-auto" tabindex="0" role="region" aria-label="Detailed activity logs">
           <table class="w-full text-left text-xs border-collapse">
             <thead>
               <tr class="bg-slate-900/60 text-slate-400 border-b border-slate-800">
@@ -5609,7 +5563,7 @@
           <template x-if="selectedMigrationTask?.status === 'FAILED' && (!selectedMigrationTask?.errors || selectedMigrationTask.errors.length === 0)">
             <div class="bg-rose-500/10 border border-rose-500/20 rounded-md p-4 flex items-center gap-3 text-xs text-rose-300">
               <i class="icon-triangle-alert text-rose-400 text-base"></i>
-              <span>Migration task failed. Please inspect the server logs or Audit logs for detailed backtraces.</span>
+              <span>Migration task failed. Please inspect the server logs or Activity logs for detailed backtraces.</span>
             </div>
           </template>
         </div>
@@ -5648,7 +5602,7 @@
   <!-- MODAL: COMMAND PALETTE (Ctrl+K / ⌘K)                      -->
   <!-- ======================================================= -->
   <!-- Top-level, before the confirmation. It opens only while no other dialog is open, closes before it acts and only
-       navigates: Manual sync fills in the form on the Integrations tab, it never sends. -->
+       navigates: Manual sync opens a prefilled dialog without submitting. -->
   <dialog
     id="palette-dialog"
     x-ref="paletteDialog"

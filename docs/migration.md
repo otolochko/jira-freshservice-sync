@@ -66,7 +66,7 @@ A migration runs for one integration and uses that integration's Jira and Freshw
      - `status`: Current state (`QUEUED`, `RUNNING`, `COMPLETED`, `FAILED`, `CANCELLED`).
      - `errors`: Rolling log of the last 50 failure errors (`[key]: [message]`).
    - If the item count cannot be obtained at start, the migration still runs: `totalItems` stays 0, the first entry of `errors` is `Item count unavailable: <message>`, and the start log says the count is unavailable.
-   - Synchronizes execution events into the `sync_logs` table (Audit Logs tab) upon task startup, completion, or unexpected batch failure for end-to-end auditability.
+   - Synchronizes execution events into the `sync_logs` table (Activity logs tab) upon task startup, completion, or unexpected batch failure for end-to-end auditability.
 
 4. **Fault Tolerance & Per-Item Error Handling**:
    - An individual item failure does not terminate the batch migration.

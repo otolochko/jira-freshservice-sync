@@ -13,8 +13,9 @@ export interface RunSuccess {
 /** The Activity charts: range selection, GET /api/stats/daily and the run-success KPI. */
 export function chartsPart(api: ApiClient) {
   return {
-    chartRanges: [7, 14, 30],
-    chartRange: (() => { try { const saved = Number(localStorage.getItem('syncHub.chartRange')); return [7, 14, 30].includes(saved) ? saved : 14; } catch (_e) { return 14; } })(),
+    activityMetric: 'chart-items',
+    chartRanges: [7, 14, 30, 90],
+    chartRange: (() => { try { const saved = Number(localStorage.getItem('syncHub.chartRange')); return [7, 14, 30, 90].includes(saved) ? saved : 14; } catch (_e) { return 14; } })(),
     chartDays: [] as ChartDay[],
     chartsLoading: true,
     chartsError: false,
@@ -24,11 +25,21 @@ export function chartsPart(api: ApiClient) {
       { id: 'chart-direction', type: 'stacked', title: 'Direction', description: 'Runs per day by direction', series: [{ key: 'jiraToFresh', label: 'To Freshworks', color: 'blue' }, { key: 'freshToJira', label: 'To Jira', color: 'orange' }] }
     ] as ChartConfig[],
 
+    /** Share of runs with a known direction over the selected period. */
+    get directionShare(): Record<string, string> {
+      const toFresh = this.chartDays.reduce((sum, d) => sum + (Number(d.jiraToFresh) || 0), 0);
+      const toJira = this.chartDays.reduce((sum, d) => sum + (Number(d.freshToJira) || 0), 0);
+      if (!toFresh && !toJira) return {};
+      const tenths = Math.round(1000 * toFresh / (toFresh + toJira));
+      return { jiraToFresh: tenths / 10 + '%', freshToJira: (1000 - tenths) / 10 + '%' };
+    },
+
     // Run success over the Activity period (chartDays); a run is one processed record.
     get runSuccess(): RunSuccess {
       const hint = 'A run is one processed record; a run fails if any of its steps failed';
       const days = this.chartRange;
       if (!this.chartDays.length && this.chartsLoading) return { figure: '—', line: 'Loading...', failed: 0, hint };
+      if (!this.chartDays.length && this.chartsError) return { figure: '—', line: 'Activity unavailable', failed: 0, hint };
       const runs = this.chartDays.reduce((sum, d) => sum + (Number(d.runs) || 0), 0);
       const failed = Math.min(runs, this.chartDays.reduce((sum, d) => sum + (Number(d.failedRuns) || 0), 0));
       if (runs === 0) return { figure: '—', line: `No runs in the last ${days} days`, failed: 0, hint };
@@ -44,6 +55,7 @@ export function chartsPart(api: ApiClient) {
     setChartRange(days: number): void {
       if (this.chartRange === days) return;
       this.chartRange = days;
+      this.chartDays = [];
       try { localStorage.setItem('syncHub.chartRange', String(days)); } catch (_e) { /* storage unavailable */ }
       void this.fetchDailyStats();
     },

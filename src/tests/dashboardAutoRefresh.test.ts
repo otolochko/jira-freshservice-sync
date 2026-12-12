@@ -59,7 +59,7 @@ const flush = async () => { for (let i = 0; i < 20; i++) await new Promise(resol
 
 /** The requests that reload a page, by the tab that shows it. */
 const PAGE_REQUESTS: Record<string, (url: string) => boolean> = {
-  dashboard: url => url.startsWith('/api/stats/daily') || url === '/api/logs/runs?limit=5',
+  dashboard: url => url === '/api/integrations' || url.startsWith('/api/stats/daily') || url === '/api/logs/runs?limit=5',
   logs: url => url.startsWith('/api/logs/runs?limit=200'),
   settings: url => url === '/api/polling/status',
   migration: url => url === '/api/migration/tasks',
@@ -112,7 +112,7 @@ test('with auto-refresh off the poll still sends the stats every tick and health
 
 test('with auto-refresh on each page reloads on the poll as before, the Inbox only with health, the Queue page on its own tick', async () => {
   const expected: Record<string, string[]> = {
-    dashboard: ['/api/stats/daily?days=14', '/api/logs/runs?limit=5'],
+    dashboard: ['/api/integrations', '/api/stats/daily?days=14', '/api/logs/runs?limit=5'],
     logs: ['/api/logs/runs?limit=200'],
     settings: ['/api/polling/status'],
     inbox: ['/api/inbox'],
@@ -124,6 +124,7 @@ test('with auto-refresh on each page reloads on the poll as before, the Inbox on
     d.reset();
     for (let tick = 0; tick < 3; tick++) d.poll();
     await flush();
+    assert.ok(!d.urls().includes('/api/integrations'), tab + ': Overview rules wait for the health tick');
     assert.ok(!d.urls().includes('/api/inbox'), tab + ': the Inbox waits for the health tick');
     d.poll();
     await flush();
@@ -163,7 +164,7 @@ test('turning auto-refresh back on resumes the page reloads at the next tick', a
 
 test('showing the browser tab again refreshes the stats, health and the page shown at once, without another timer', async () => {
   const expected: Record<string, string[]> = {
-    dashboard: ['/api/logs/runs?limit=5', '/api/stats/daily?days=14'],
+    dashboard: ['/api/integrations', '/api/logs/runs?limit=5', '/api/stats/daily?days=14'],
     logs: ['/api/logs/runs?limit=200'],
     settings: ['/api/polling/status'],
     inbox: ['/api/inbox'],
@@ -368,33 +369,31 @@ test('entering the Bulk migration tab loads the list once; start, cancel, delete
 
 // --- Markup -----------------------------------------------------------------------
 
-test('the Auto-refresh switch sits next to the Refresh buttons of the Dashboard, Inbox, Queue, Bulk migration and Audit logs pages', () => {
-  // The tab blocks of <main>, by tab id.
-  const blocks = new Map<string, string>();
-  const starts = [...dashboardHtml.matchAll(/\n {4}<div x-show="tab === '([a-z]+)'"/g)];
-  starts.forEach((m, i) => blocks.set(m[1], dashboardHtml.slice(m.index, starts[i + 1]?.index ?? dashboardHtml.indexOf('</main>'))));
-  const switchPattern = /<label class="[^"]*" title="([^"]+)">\s*<input type="checkbox" :checked="autoRefresh" @change="setAutoRefresh\(\$event\.target\.checked\)" class="[^"]*">\s*<span>Auto-refresh<\/span>\s*<\/label>/g;
-  const refresh: Record<string, string> = {
-    dashboard: '@click="fetchRecentRuns()"',
-    inbox: '@click="fetchInbox()"',
-    queue: '@click="fetchQueue(); fetchQueueHours()"',
-    migration: '@click="fetchMigrationTasks()"',
-    logs: '@click="fetchLogs()"',
+test('one shared switch controls live pages and explicit refresh loads the current page even while off', () => {
+  const { app } = dashboard({ stored: '0' });
+  const targets: Record<string, string[]> = {
+    dashboard: ['fetchStats', 'fetchHealth', 'fetchIntegrations', 'fetchConnections', 'fetchDailyStats', 'fetchRecentRuns'],
+    inbox: ['fetchInbox'],
+    queue: ['fetchQueue', 'fetchQueueHours'],
+    migration: ['fetchMigrationTasks'],
+    logs: ['fetchLogs'],
+    settings: ['fetchPollingStatus'],
   };
-  assert.equal(blocks.size, 10);
-  for (const [tab, block] of blocks) {
-    const found = [...block.matchAll(switchPattern)];
-    assert.equal(found.length, refresh[tab] ? 1 : 0, tab);
-    if (!refresh[tab]) continue;
-    assert.match(found[0][1], /The Inbox badge, health and the maintenance banner refresh either way\.$/, tab);
-    // The switch comes right before the page's own Refresh button, which stays.
-    const after = block.slice(found[0].index! + found[0][0].length);
-    assert.match(after, /^\s*(<!-- Refresh button -->\s*)?<button[^>]*>/, tab);
-    assert.ok(after.slice(0, 200).includes(refresh[tab]), tab + ': next to Refresh');
+  const shared = dashboardHtml.slice(dashboardHtml.indexOf('<!-- Shared page heading'), dashboardHtml.indexOf('<!-- TAB 1:'));
+  assert.equal([...dashboardHtml.matchAll(/setAutoRefresh\(/g)].length, 1);
+  assert.match(shared, /:checked="autoRefresh" @change="setAutoRefresh\(\$event.target.checked\)"/);
+  assert.match(shared, /@click="refreshCurrentPage\(\)"/);
+  assert.match(shared, /The Inbox badge, health and the maintenance banner refresh either way\./);
+  const tabs = shared.match(/x-show="\[([^\]]+)\]\.includes\(tab\)"/);
+  assert.ok(tabs);
+  const shown = tabs[1].split(',').map(t => t.trim().slice(1, -1));
+  assert.deepEqual(shown, Object.keys(targets));
+  const calls: string[] = [];
+  for (const name of Object.values(targets).flat()) app[name] = () => calls.push(name);
+  for (const { id } of app.navItems) {
+    app.tab = id;
+    app.refreshCurrentPage();
+    assert.deepEqual(calls.splice(0), targets[id] ?? [], id);
   }
-  assert.match(blocks.get('migration')!, /title="Reload the list every 4 seconds while a migration is queued or running\./);
-  assert.match(blocks.get('queue')!, /title="Reload this page every 10 seconds while it is shown\./);
-  assert.match(blocks.get('inbox')!, /title="Reload this page with the health check, about every 16 seconds, while it is shown\./);
-  assert.equal([...dashboardHtml.matchAll(/setAutoRefresh\(/g)].length, 5);
-  assert.doesNotMatch(dashboardHtml, /x-model="autoRefresh"/);
+  assert.equal(app.autoRefresh, false);
 });

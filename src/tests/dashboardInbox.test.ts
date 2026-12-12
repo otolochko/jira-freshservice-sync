@@ -117,7 +117,7 @@ test('the tab watcher enters and leaves the Inbox', async () => {
   assert.deepEqual(d.pages, ['leaveQueuePage', 'openInboxPage']);
 });
 
-test('entering the Alerts tab reloads the alert destinations, unless an alert action is running (JFSHD-142)', async () => {
+test('entering the Notifications tab reloads the alert destinations, unless an alert action is running (JFSHD-142)', async () => {
   const d = await initWithTab('dashboard');
   for (const key of Object.keys(d.calls)) delete d.calls[key];
   d.watchers.tab('alerts', 'inbox');
@@ -642,7 +642,7 @@ test('the Inbox page sits between the Dashboard view and Synced issues, with its
   assert.ok(start > html.indexOf("<div x-show=\"tab === 'dashboard'\""));
   assert.ok(start < html.indexOf('id="links-page"'));
   assert.match(block, /<div x-show="tab === 'inbox'" x-cloak id="inbox-page" class="space-y-4" aria-labelledby="inbox-heading">/);
-  assert.match(block, /<h1 id="inbox-heading" class="text-xl font-semibold text-fg tracking-tight">Inbox<\/h1>/);
+  assert.ok(html.includes('navItems.find(item => item.id === tab)?.title'));
   assert.match(block, /<template x-if="inbox">/);
   assert.match(block, /Nothing needs attention/);
 });
@@ -652,9 +652,8 @@ test('the sidebar and the mobile bar show the Inbox badge only above 0', () => {
   assert.match(nav, /<span x-show="item\.id === 'inbox' && inboxCount > 0"[^>]*x-text="inboxCount" aria-hidden="true">/);
   assert.match(nav, /:aria-label="item\.id === 'inbox' && inboxCount \? item\.title \+ ', ' \+ inboxCount/);
   const mobile = html.slice(html.indexOf('<nav aria-label="Mobile navigation"'), html.indexOf('</nav>', html.indexOf('<nav aria-label="Mobile navigation"')));
-  const buttons = mobile.match(/<button @click="tab = '(\w+)'"/g) || [];
-  assert.deepEqual(buttons.slice(0, 3).map(b => b.match(/'(\w+)'/)![1]), ['dashboard', 'inbox', 'links']);
-  assert.match(mobile, /<span x-show="inboxCount > 0"[^>]*x-text="inboxCount" aria-hidden="true">/);
+  assert.ok(mobile.includes('item in navItems.slice(0, 4)'));
+  assert.match(mobile, /<span x-show="item\.id === 'inbox' && inboxCount > 0"[^>]*x-text="inboxCount" aria-hidden="true">/);
 });
 
 test('the Inbox markup renders text only, offers Retire for missing records only and calls existing methods', () => {
@@ -703,7 +702,7 @@ test('each uncertain creation offers Reject next to Resolve, disabled while the 
   assert.match(form, /<p x-show="inboxResolve\[intent\.marker\]\?\.error" role="alert"[^>]*x-text="inboxResolve\[intent\.marker\]\?\.error"><\/p>/);
 });
 
-test('the rules group names a rule whose configuration cannot be read and sends it to the Integrations tab (JFSHD-140)', () => {
+test('the rules group names a rule whose configuration cannot be read and sends it to the Sync rules tab (JFSHD-140)', () => {
   const section = block.slice(block.indexOf('aria-labelledby="inbox-rules-heading"'), block.indexOf('</section>', block.indexOf('aria-labelledby="inbox-rules-heading"')));
   assert.match(section, /<h2 id="inbox-rules-heading" class="text-base font-semibold text-fg">Rules that cannot sync<\/h2>/);
   const rowStart = section.indexOf('<template x-for="rule in inbox.items.rules" :key="rule.integrationId">');
@@ -743,7 +742,7 @@ test('the rules group names a rule whose configuration cannot be read and sends 
 
   for (const enabled of [true, false]) {
     assert.deepEqual(render({ integrationId: 'bad', integrationName: 'Bad', enabled, missing: [], waitingJobs: 2, invalid: true }), {
-      texts: ['Bad', 'Configuration cannot be read · polling and sync skip it', 'Open integrations'],
+      texts: ['Bad', 'Configuration cannot be read · polling and sync skip it', 'Open sync rules'],
       status: ['status-failed'],
       clicks: ['openInboxRule(rule.integrationId)'],
     }, 'enabled: ' + enabled);
@@ -755,13 +754,13 @@ test('the rules group names a rule whose configuration cannot be read and sends 
   });
   assert.deepEqual(render({ integrationId: 'i2', integrationName: 'Draft', enabled: false, missing: ['jira', 'fresh'], waitingJobs: 2 }).status, ['status-skipped']);
 
-  // An invalid row is not among the loaded rules, so the button opens the Integrations tab, where it can be deleted.
+  // An invalid row is not among the loaded rules, so the button opens the Sync rules tab, where it can be deleted.
   d.app.integrations = [rule];
   d.app.openInboxRule('bad');
   assert.equal(d.app.tab, 'integrations');
 });
 
-test('an unreadable alert destinations item in the Service group opens the Alerts tab (JFSHD-142)', () => {
+test('an unreadable alert destinations item in the Service group opens the Notifications tab (JFSHD-142)', () => {
   const section = block.slice(block.indexOf('aria-labelledby="inbox-system-heading"'), block.indexOf('</section>', block.indexOf('aria-labelledby="inbox-system-heading"')));
   const rowStart = section.indexOf('<template x-for="item in inbox.items.system" :key="item.kind">');
   assert.ok(rowStart > 0);
@@ -801,10 +800,10 @@ test('an unreadable alert destinations item in the Service group opens the Alert
     return { texts, status, buttons };
   };
 
-  const message = 'Alert destinations cannot be read, so no failure alert is sent: SETTINGS_ENCRYPTION_KEY is required to read stored credentials; start the service with the key they were saved with, or discard them on the Alerts tab';
+  const message = 'Alert destinations cannot be read, so no failure alert is sent: SETTINGS_ENCRYPTION_KEY is required to read stored credentials; start the service with the key they were saved with, or discard them on the Notifications tab';
   const alerts = { kind: 'ALERTS_UNREADABLE', severity: 'error', message };
-  assert.deepEqual(render(alerts), { texts: [message], status: ['status-failed'], buttons: [{ text: 'Open alerts', click: "openInboxTab('alerts')" }] });
-  // The other Service items keep their own actions and never offer the Alerts tab.
+  assert.deepEqual(render(alerts), { texts: [message], status: ['status-failed'], buttons: [{ text: 'Open notifications', click: "openInboxTab('alerts')" }] });
+  // The other Service items keep their own actions and never offer the Notifications tab.
   assert.deepEqual(render({ kind: 'QUEUE_STALE', severity: 'warning', message: 'Waiting' }).buttons.map(b => b.text), ['Open queue']);
   assert.deepEqual(render({ kind: 'BACKUP_FAILED', severity: 'error', message: 'Failed' }).buttons.map(b => b.text), ['Back up now', 'Backup settings']);
   assert.deepEqual(render({ kind: 'ENCRYPTION_KEY_MISSING', severity: 'warning', message: 'No key' }).buttons, []);

@@ -226,8 +226,8 @@ export interface UnreadableConnection {
 export class NotificationsUnreadableError extends Error {
   constructor(readonly reason: 'KEY_MISSING' | 'DAMAGED') {
     super(`Alert destinations cannot be read, so no failure alert is sent: ${reason === 'KEY_MISSING'
-      ? 'SETTINGS_ENCRYPTION_KEY is required to read stored credentials; start the service with the key they were saved with, or discard them on the Alerts tab'
-      : 'their stored configuration is not valid; discard them on the Alerts tab, or restore the database from a backup'}`);
+      ? 'SETTINGS_ENCRYPTION_KEY is required to read stored credentials; start the service with the key they were saved with, or discard them on the Notifications tab'
+      : 'their stored configuration is not valid; discard them on the Notifications tab, or restore the database from a backup'}`);
     this.name = 'NotificationsUnreadableError';
   }
 }

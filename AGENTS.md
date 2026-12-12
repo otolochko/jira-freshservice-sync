@@ -105,6 +105,7 @@ Self-hosted, enterprise-grade bidirectional synchronization engine between **Atl
 │   └── parts/                             # Typed parts of the dashboard object, one per area, composed by app.ts
 │       ├── shell.ts                       # Navigation, theme, session, logout, the 4-second poll with the Auto-refresh switch, and init() (the only one)
 │       ├── confirm.ts                     # The one confirmation dialog: askConfirm()/answerConfirm(), never confirm()
+│       ├── overview.ts                    # Overview cards, Inbox totals and rule polling status
 │       ├── inbox.ts                       # Inbox tab: badge count, page loads, rule/connection jumps, resolve and reject of uncertain creations
 │       ├── links.ts, manualLink.ts        # Synced issues tab: link list, pair details (GET /api/links/:id/details), pushes, Resync this pair, link, unlink and retire of a pair
 │       ├── palette.ts                     # Command palette (Ctrl/⌘+K): tabs, rules, connections and pairs; navigates, prefills Manual sync, sends no write
@@ -152,7 +153,7 @@ All detailed documentation lives in the [`docs/`](docs/) directory:
 | [**External Integrations**](docs/external-integrations.md) | All external API interactions — Jira REST API v3 endpoints, Freshworks REST API v2 endpoints, ADF document format converter, and alert channel implementations (Slack Block Kit, Teams Workflows Adaptive Cards (legacy MessageCard), Discord rich embeds, Opsgenie / JSM Operations, Generic Webhooks with 2-min dedup and a per-destination cap). |
 | [**Deployment**](docs/deployment.md) | Setup guide — prerequisites, local dev (`npm run dev`), production build, Docker multi-stage build, docker-compose with SQLite volume persistence, scheduled polling setup, and WAL mode data safety. |
 | [**Migration**](docs/migration.md) | Historical bulk sync engine — dry-run preview, page-by-page batch processing, progress tracking, error handling, task cancellation. Plus external configuration importer with trigger filters, status/priority/user mappings, and lifecycle flags. |
-| [**Tools & Scripts**](docs/tools-and-scripts.md) | NPM scripts (`build`, `start`, `dev`, `test`), verification test suites, Docker commands, and dashboard UI overview (Connections tab, Bento KPI cards, 6-stage wizard, dark console design system). |
+| [**Tools & Scripts**](docs/tools-and-scripts.md) | NPM scripts (`build`, `start`, `dev`, `test`), verification test suites, Docker commands, and dashboard UI overview (grouped navigation, Overview, 6-stage wizard, dark console design system). |
 | [**Scheduled Synchronization**](docs/polling.md) | Polling intervals, durable checkpoints, catch-up, linked-record sweeps, and API limits. |
 | [**Live Testing**](docs/live-testing.md) | Running `npm run test:live` against Jira and Freshworks test instances. |
 | [**Setup Guide**](docs/setup-guide-ua.md) | Step-by-step setup from installation to working synchronization. |
@@ -265,6 +266,7 @@ npx tsx --test src/tests/resilienceVerification.test.ts       # Validate error h
 - **Error Handling:** Try/catch with structured error logging to `sync_logs` table
 - **ID Generation:** `crypto.randomUUID()` for all entity IDs
 - **Comments:** JSDoc-style comments on public functions and complex logic
+- **Navigation:** keep the existing tab IDs in saved state and deep links. The visible labels for `dashboard`, `integrations`, `logs` and `alerts` are Overview, Sync rules, Activity logs and Notifications. Keep the desktop sidebar, mobile navigation and command palette consistent. Opening Manual sync and choosing a palette result must never submit a job.
 - **Dashboard:** typed browser code in `src/web` (strict, no explicit `any`), bundled by esbuild; the markup stays in `public/index.html`. The dashboard object is composed from part factories by `compose()`, requests go through the per-dashboard `ApiClient`, confirmations go through `askConfirm` (one `<dialog>`, never `confirm()`), and API response types come from `src/types/index.ts` or `src/web/dto.ts`. See [Project Pitfalls §19](docs/project-pitfalls.md).
 
 ### Release Process (Weekly Cadence)

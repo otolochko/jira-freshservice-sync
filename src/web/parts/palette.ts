@@ -53,8 +53,8 @@ function matches(terms: string[], ...texts: Array<string | null | undefined>): b
  * The command palette (Ctrl+K or ⌘K, and the Search buttons of the sidebar, rail and mobile header): one top-level
  * `<dialog x-ref="paletteDialog">` that searches the tabs, rules and connections already loaded and, after a pause,
  * the synced pairs (GET /api/links?q=&limit=8). It opens only while no other dialog is open, closes before it acts and
- * only navigates through the existing helpers; Manual sync fills in the form on the Integrations tab and focuses
- * "Sync now", it never sends the sync itself.
+ * only navigates through the existing helpers; Manual sync opens a dialog and focuses
+ * "Run sync", it never sends the sync itself.
  */
 export function palettePart(api: ApiClient) {
   return {
@@ -77,7 +77,7 @@ export function palettePart(api: ApiClient) {
       const items: PaletteItem[] = [];
       const add = (item: Omit<PaletteItem, 'index'>) => { items.push({ ...item, index: items.length }); };
       for (const page of this.navItems) {
-        if (matches(terms, page.label, page.id)) add({ key: 'page:' + page.id, section: 'Pages', kind: 'page', label: page.label, detail: '', icon: page.icon, target: page.id });
+        if (matches(terms, page.label, page.id, page.id === 'logs' ? 'audit' : '')) add({ key: 'page:' + page.id, section: 'Pages', kind: 'page', label: page.label, detail: '', icon: page.icon, target: page.id });
       }
       for (const rule of this.integrations) {
         if (matches(terms, rule.name, rule.jiraProjectKey)) {
@@ -99,6 +99,8 @@ export function palettePart(api: ApiClient) {
       const record = manualSyncRecord(this.paletteQuery);
       if (record) {
         add({ key: 'manual:' + record, section: 'Actions', kind: 'manualSync', label: 'Manual sync ' + (/^\d+$/.test(record) ? '#' + record : record), detail: 'Fills in the form, nothing is sent', icon: 'icon-refresh-cw', target: record });
+      } else if (terms.length && matches(terms, 'Manual sync')) {
+        add({ key: 'manual', section: 'Actions', kind: 'manualSync', label: 'Manual sync', detail: 'Open the form', icon: 'icon-refresh-cw', target: '' });
       }
       return items;
     },
@@ -123,7 +125,7 @@ export function palettePart(api: ApiClient) {
       const dialog = this.$refs?.paletteDialog;
       if (!dialog || dialog.open || api.redirecting || this.loggingOut) return false;
       if (this.wizardOpen || this.connectionModalOpen || this.fieldSettingsModalOpen || this.importModalOpen
-        || this.previewModalOpen || this.migrationDetailsModalOpen || this.$refs?.confirmDialog?.open) return false;
+        || this.previewModalOpen || this.migrationDetailsModalOpen || this.$refs?.confirmDialog?.open || this.$refs?.manualSyncDialog?.open) return false;
       try { document.getElementById('health-popover')?.hidePopover(); } catch (_e) { /* the popover is not shown */ }
       this.paletteActive = 0;
       dialog.showModal();
@@ -247,18 +249,24 @@ export function palettePart(api: ApiClient) {
     },
 
     /**
-     * Fills in the Manual sync form of the Integrations tab ('#42' becomes 42, a Jira key is put in capitals) and
-     * focuses its "Sync now" button. The rule is chosen only when one rule is eligible, or the eligible one already
+     * Opens the Manual sync dialog ('#42' becomes 42, a Jira key is put in capitals) and
+     * focuses its "Run sync" button. The rule is chosen only when one rule is eligible, or the eligible one already
      * chosen is kept; otherwise Auto lets the server match it. Sends nothing: the sync has no confirmation and bypasses
      * the operating hours and the conflict policy, so the operator sends it.
      */
     prefillManualSync(query: string): void {
+      if (this.isManualSyncing) return;
+      this.manualSyncError = '';
       this.manualSyncKey = manualSyncRecord(query) || query.trim();
+      this.manualSyncSource = /^\d+$/.test(this.manualSyncKey) ? 'fresh' : 'jira';
       const eligible = this.manualSyncIntegrations;
       if (eligible.length === 1) this.manualSyncIntegrationId = eligible[0].id;
       else if (!eligible.some(rule => rule.id === this.manualSyncIntegrationId)) this.manualSyncIntegrationId = '';
-      this.tab = 'integrations';
-      void this.$nextTick(() => { this.$refs?.manualSyncButton?.focus(); });
+      void this.$nextTick(() => {
+        const dialog = this.$refs?.manualSyncDialog;
+        if (dialog && !dialog.open) dialog.showModal();
+        if (this.manualSyncKey) this.$refs?.manualSyncButton?.focus();
+      });
     },
   } satisfies ThisType<App>;
 }

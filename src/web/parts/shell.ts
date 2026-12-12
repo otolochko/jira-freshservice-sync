@@ -12,17 +12,18 @@ import { parseHash, serializeHash, TABS } from '../urlState.js';
 export function shellPart(api: ApiClient) {
   return {
     tab: 'dashboard' as string,
+    // The first four destinations are pinned to the mobile bar. The rest appear under More.
     navItems: [
-      { id: 'dashboard', label: 'Dashboard', title: 'Dashboard', icon: 'icon-chart-pie' },
+      { id: 'dashboard', label: 'Overview', title: 'Overview', icon: 'icon-chart-pie' },
       { id: 'inbox', label: 'Inbox', title: 'Inbox', icon: 'icon-inbox' },
+      { id: 'integrations', label: 'Sync rules', title: 'Sync rules', section: 'Synchronization', icon: 'icon-sliders-horizontal' },
       { id: 'links', label: 'Synced issues', title: 'Synced issues', icon: 'icon-link' },
       { id: 'queue', label: 'Queue', title: 'Queue', icon: 'icon-layers' },
-      { id: 'integrations', label: 'Integrations', title: 'Integrations', icon: 'icon-sliders-horizontal' },
-      { id: 'connections', label: 'Connections', title: 'Connections', icon: 'icon-plug' },
       { id: 'migration', label: 'Bulk migration', title: 'Bulk migration', icon: 'icon-history' },
-      { id: 'alerts', label: 'Alerts', title: 'Alerts', icon: 'icon-bell' },
-      { id: 'settings', label: 'Settings', title: 'Settings', icon: 'icon-settings' },
-      { id: 'logs', label: 'Audit logs', title: 'Audit logs', icon: 'icon-list-checks' }
+      { id: 'logs', label: 'Activity logs', title: 'Activity logs', section: 'Monitoring', icon: 'icon-list-checks' },
+      { id: 'alerts', label: 'Notifications', title: 'Notifications', icon: 'icon-bell' },
+      { id: 'connections', label: 'Connections', title: 'Connections', section: 'Configuration', icon: 'icon-plug' },
+      { id: 'settings', label: 'Settings', title: 'Settings', icon: 'icon-settings' }
     ],
     sidebarCollapsed: (() => { try { return localStorage.getItem('syncHub.sidebarCollapsed') === '1'; } catch (_e) { return false; } })(),
     theme: document.documentElement.classList.contains('light') ? 'light' : 'dark',
@@ -104,12 +105,13 @@ export function shellPart(api: ApiClient) {
       this.$watch('tab', (tab, previous) => {
         try { localStorage.setItem('syncHub.activeTab', tab); } catch (_e) { /* storage unavailable */ }
         this.syncUrl('push');
+        window.scrollTo?.(0, 0);
         if (tab === 'logs') void this.fetchLogs();
         if (tab === 'connections') void this.fetchConnections();
         // Whether the saved alert destinations can be read changes only with a restart; an open dashboard outlives one.
         if (tab === 'alerts' && !this.notificationBusy) void this.fetchNotificationSettings();
         // The linked counts of the rule rows (and the delete question) come from the rule list's summary.
-        if (tab === 'integrations') void this.fetchIntegrations();
+        if (tab === 'integrations' || tab === 'dashboard') void this.fetchIntegrations();
         if (tab === 'links') this.openLinksPage();
         else if (previous === 'links') this.leaveLinksPage();
         if (tab === 'queue') this.openQueuePage();
@@ -213,6 +215,7 @@ export function shellPart(api: ApiClient) {
     refreshPage(returning: boolean): void {
       if (!this.autoRefresh) return;
       if (this.tab === 'dashboard') {
+        if (returning || this.healthTick % 4 === 0) void this.fetchIntegrations();
         void this.fetchDailyStats({ background: true });
         void this.fetchRecentRuns();
       }
@@ -222,6 +225,28 @@ export function shellPart(api: ApiClient) {
       if (!returning) return;
       if (this.tab === 'inbox') void this.fetchInbox();
       if (this.tab === 'queue') this.queueTick();
+    },
+
+    /** Explicit refresh is independent of polling and never reloads an editable settings form. */
+    refreshCurrentPage(): void {
+      switch (this.tab) {
+        case 'dashboard':
+          void this.fetchStats();
+          void this.fetchHealth();
+          void this.fetchIntegrations();
+          void this.fetchConnections();
+          void this.fetchDailyStats();
+          void this.fetchRecentRuns();
+          break;
+        case 'queue':
+          void this.fetchQueue();
+          void this.fetchQueueHours();
+          break;
+        case 'inbox': void this.fetchInbox(); break;
+        case 'migration': void this.fetchMigrationTasks(); break;
+        case 'logs': void this.fetchLogs(); break;
+        case 'settings': void this.fetchPollingStatus(); break;
+      }
     },
 
     /** Turns the page refreshes on or off and keeps the choice in this browser. */

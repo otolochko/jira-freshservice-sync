@@ -28,15 +28,10 @@ function response(data: unknown, ok = true, status = ok ? 200 : 400) {
 test('Alerts and Settings have distinct page containers and sidebar/mobile navigation', () => {
   const stack: string[] = [];
   const pages: Record<string, string> = {};
-  const navigation = { alerts: 0, settings: 0 };
   const parser = new Parser({
-    onopentag(name, attrs) {
+    onopentag(_name, attrs) {
       const page = attrs['x-show']?.match(/^tab === '(alerts|settings)'$/)?.[1];
       stack.push(page || stack.at(-1) || '');
-      if (name === 'button') {
-        if (attrs['@click'] === "tab = 'alerts'") navigation.alerts++;
-        if (attrs['@click'] === "tab = 'settings'") navigation.settings++;
-      }
     },
     ontext(text) {
       const page = stack.at(-1);
@@ -46,12 +41,11 @@ test('Alerts and Settings have distinct page containers and sidebar/mobile navig
   });
   parser.write(html);
   parser.end();
-  // The mobile bar has literal buttons; the desktop sidebar renders its items from `navItems`.
-  assert.equal(navigation.alerts, 1);
-  assert.equal(navigation.settings, 1);
   const { app } = dashboard();
+  assert.ok(html.includes('item in navItems.slice(4)'));
+  assert.deepEqual(Array.from(app.navItems.slice(4), (item: {id: string}) => item.id), ['queue', 'migration', 'logs', 'alerts', 'connections', 'settings']);
   const navLabels = Object.fromEntries(app.navItems.map((item: { id: string; label: string }) => [item.id, item.label]));
-  assert.equal(navLabels.alerts, 'Alerts');
+  assert.equal(navLabels.alerts, 'Notifications');
   assert.equal(navLabels.settings, 'Settings');
   assert.match(pages.alerts, /Failure alerts/);
   assert.match(pages.alerts, /Discord \(Incoming Webhook\)/);
@@ -160,7 +154,7 @@ test('create reports the required webhook error', async () => {
 
 // --- Saved destinations that cannot be read (JFSHD-142) ------------------------
 
-const UNREADABLE = 'Alert destinations cannot be read, so no failure alert is sent: their stored configuration is not valid; discard them on the Alerts tab, or restore the database from a backup';
+const UNREADABLE = 'Alert destinations cannot be read, so no failure alert is sent: their stored configuration is not valid; discard them on the Notifications tab, or restore the database from a backup';
 
 test('an unreadable answer shows its fixed reason, and a readable one clears it (JFSHD-142)', async () => {
   const { app, context } = dashboard();
@@ -181,7 +175,7 @@ test('an unreadable answer shows its fixed reason, and a readable one clears it 
   assert.equal(app.notificationRecords.length, 1);
 });
 
-test('Add alert does nothing while the saved destinations cannot be read (JFSHD-142)', () => {
+test('Add destination does nothing while the saved destinations cannot be read (JFSHD-142)', () => {
   const { app } = dashboard();
   app.notificationsUnreadable = UNREADABLE;
   app.addNotification();
@@ -267,7 +261,7 @@ test('a refused discard shows the server error and keeps the reason (JFSHD-142)'
   assert.deepEqual(reload.toasts, [['Alert destinations discarded, but could not reload the list. Retry loading.', 'error']]);
 });
 
-test('markup: unreadable destinations show the reason with a discard, disable Add alert and hide the empty state (JFSHD-142)', () => {
+test('markup: unreadable destinations show the reason with a discard, disable Add destination and hide the empty state (JFSHD-142)', () => {
   const start = html.indexOf('<h2 class="text-base font-semibold text-fg">Failure alerts</h2>');
   assert.ok(start > 0);
   const header = html.slice(html.lastIndexOf('<div class="flex flex-wrap items-center justify-between gap-4">', start), html.indexOf('<div class="space-y-3">', start));
@@ -309,7 +303,7 @@ test('markup: unreadable destinations show the reason with a discard, disable Ad
   app.notificationsUnreadable = UNREADABLE;
   const unreadable = render();
   assert.deepEqual(unreadable.buttons, [
-    { text: 'Add alert', click: 'addNotification()', disabled: true },
+    { text: 'Add destination', click: 'addNotification()', disabled: true },
     { text: 'Discard saved destinations', click: 'discardNotifications()', disabled: false },
   ]);
   assert.ok(unreadable.texts.includes(UNREADABLE));
@@ -321,7 +315,7 @@ test('markup: unreadable destinations show the reason with a discard, disable Ad
 
   app.notificationsUnreadable = '';
   const readable = render();
-  assert.deepEqual(readable.buttons, [{ text: 'Add alert', click: 'addNotification()', disabled: false }]);
+  assert.deepEqual(readable.buttons, [{ text: 'Add destination', click: 'addNotification()', disabled: false }]);
   assert.equal(readable.texts.includes(UNREADABLE), false);
   assert.ok(readable.texts.includes('No alerts configured yet'));
 });

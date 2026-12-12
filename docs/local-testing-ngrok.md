@@ -7,7 +7,7 @@ Automatic synchronization now uses outbound polling, so this guide no longer inv
 3. Run `npm run build:css` and `npm run build:web`, then `npm run dev`.
 4. Open `http://localhost:3000`, enter the management token, and create and test a Jira connection and a Freshworks connection on the **Connections** tab.
 5. Create an integration that uses those two connections, with the intended direction and scoped filters. The default interval is 120 seconds; for a test account it can be set to 30 seconds.
-6. Create or update a matching source ticket, wait for a discovery cycle plus queue processing, and check Audit Logs and the destination.
+6. Create or update a matching source ticket, wait for a discovery cycle plus queue processing, and check Activity logs and the destination.
 7. Inspect **Settings → Scheduled Sync** for discovery errors and completed times. Changes older than the initial five-minute overlap require Bulk Migration.
 
 Both provider APIs must be reachable from the service. If polling fails, the cursor is retained and the next attempt catches up. Old webhook URLs return 404. Outbound alert webhooks are configured independently.
