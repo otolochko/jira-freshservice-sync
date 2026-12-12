@@ -92,7 +92,7 @@ export function healthPart(api: ApiClient) {
         backup, backupWarn: !!(b.enabled && b.supported && (b.overdue || b.lastError)) };
     },
     healthAreaTab(area: string): string { return ({ queue: 'queue', polling: 'settings', backups: 'settings', rules: 'integrations', alerts: 'alerts' } as Record<string, string>)[area] || ''; },
-    healthAreaLabel(area: string): string { return ({ queue: 'Queue', polling: 'Settings', backups: 'Settings', rules: 'Integrations', alerts: 'Alerts' } as Record<string, string>)[area] || ''; },
+    healthAreaLabel(area: string): string { return ({ queue: 'Queue', polling: 'Settings', backups: 'Settings', rules: 'Sync rules', alerts: 'Notifications' } as Record<string, string>)[area] || ''; },
     openHealthArea(area: string): void {
       const target = this.healthAreaTab(area);
       // A queue problem is about failed jobs when there are any, otherwise about pending jobs waiting too long.

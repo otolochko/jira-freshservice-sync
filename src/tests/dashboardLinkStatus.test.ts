@@ -880,7 +880,7 @@ test('tab watcher reloads the rules and their summary when the Integrations tab 
   // Entering the Dashboard or Settings loads it once, so it is current even with Auto-refresh off.
   d.calls.length = 0;
   watch('dashboard', 'connections');
-  assert.deepEqual(d.calls, ['fetchDailyStats', 'fetchRecentRuns']);
+  assert.deepEqual(d.calls, ['fetchIntegrations', 'fetchDailyStats', 'fetchRecentRuns']);
   d.calls.length = 0;
   watch('settings', 'dashboard');
   assert.deepEqual(d.calls, ['fetchPollingStatus']);
@@ -893,9 +893,9 @@ test('Total synced issues card and both navigations open the links tab', () => {
   const { app } = dashboard();
   assert.deepEqual(plain(app.navItems.find((item: { id: string }) => item.id === 'links')), { id: 'links', label: 'Synced issues', title: 'Synced issues', icon: 'icon-link' });
   const mobile = html.slice(html.indexOf('<nav aria-label="Mobile navigation"'), html.indexOf('</nav>', html.indexOf('<nav aria-label="Mobile navigation"')));
-  assert.match(mobile, /grid-cols-10/);
-  assert.equal((mobile.match(/<button /g) || []).length, 10);
-  assert.match(mobile, /<button @click="tab = 'links'"/);
+  assert.match(mobile, /grid-cols-5/);
+  assert.deepEqual(plain(app.navItems.slice(0, 4).map((item: {id: string}) => item.id)), ['dashboard', 'inbox', 'integrations', 'links']);
+  assert.ok(mobile.includes('item in navItems.slice(0, 4)'));
   assert.match(html, /<div x-show="tab === 'links'" x-cloak id="links-page"/);
   assert.equal(dashboardSource.includes('links-dialog'), false);
 });
@@ -931,17 +931,18 @@ test('Queue processing card, both navigations and the health link open the queue
   const { app } = dashboard();
   assert.deepEqual(plain(app.navItems.find((item: { id: string }) => item.id === 'queue')), { id: 'queue', label: 'Queue', title: 'Queue', icon: 'icon-layers' });
   assert.deepEqual(plain(app.navItems.slice(0, 2)), [
-    { id: 'dashboard', label: 'Dashboard', title: 'Dashboard', icon: 'icon-chart-pie' },
+    { id: 'dashboard', label: 'Overview', title: 'Overview', icon: 'icon-chart-pie' },
     { id: 'inbox', label: 'Inbox', title: 'Inbox', icon: 'icon-inbox' },
   ]);
   const mobile = html.slice(html.indexOf('<nav aria-label="Mobile navigation"'), html.indexOf('</nav>', html.indexOf('<nav aria-label="Mobile navigation"')));
-  assert.match(mobile, /<button @click="tab = 'queue'"/);
+  assert.ok(mobile.includes('item in navItems.slice(4)'));
+  assert.ok(mobile.includes('popovertarget="mobile-more"'));
   assert.match(html, /<div x-show="tab === 'queue'" x-cloak id="queue-page"/);
   assert.equal(app.healthAreaTab('queue'), 'queue');
   assert.equal(app.healthAreaLabel('queue'), 'Queue');
   // A rule row whose configuration cannot be parsed is deleted on the Integrations tab (JFSHD-140).
   assert.equal(app.healthAreaTab('rules'), 'integrations');
-  assert.equal(app.healthAreaLabel('rules'), 'Integrations');
+  assert.equal(app.healthAreaLabel('rules'), 'Sync rules');
   for (const gone of ['queue-dialog', 'queueDialog', 'queueModalOpen', 'openQueuePopup', 'closeQueuePopup']) {
     assert.equal(dashboardSource.includes(gone), false, gone);
   }
@@ -950,7 +951,7 @@ test('Queue processing card, both navigations and the health link open the queue
 test('a health problem of the alert destinations opens the Alerts tab (JFSHD-142)', () => {
   const { app } = dashboard({ document: { hidden: false, documentElement: { classList: { contains: () => false } }, getElementById: () => null } });
   assert.equal(app.healthAreaTab('alerts'), 'alerts');
-  assert.equal(app.healthAreaLabel('alerts'), 'Alerts');
+  assert.equal(app.healthAreaLabel('alerts'), 'Notifications');
   app.openHealthArea('alerts');
   assert.equal(app.tab, 'alerts');
 });

@@ -664,7 +664,7 @@ POST /api/integrations/:id/poll
 
 ## 🚨 Alerts & Notifications
 
-On the dashboard’s **Alerts** page, add named failure notification destinations and view, edit, delete, or test each saved record. Matching failures are delivered independently to all enabled destinations. Provider credentials are on **Connections**; polling status is on **Settings**.
+On the dashboard’s **Notifications** page, add named failure notification destinations and view, edit, delete, or test each saved record. Matching failures are delivered independently to all enabled destinations. Provider credentials are on **Connections**; polling status is on **Settings**.
 
 **Supported Channels:**
 - **Slack**: Webhook URLs with Block Kit formatting

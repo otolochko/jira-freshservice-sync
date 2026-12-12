@@ -367,7 +367,7 @@ flowchart LR
 
 ## 4. Alert Channels & Notification Subsystem
 
-The notification service ([`AlertService`](../src/services/notifications/alertService.ts)) dispatches automated alerts to all matching enabled saved destinations upon synchronization errors or queue failures. Each destination has independent filtering, deduplication, and rate limits; one failed delivery cannot block another destination. Manage individual records on **Alerts** or through `/api/notifications`. Sending an alert never fails its caller: when the saved destinations cannot be read (encrypted while `SETTINGS_ENCRYPTION_KEY` is not set, or not valid), `sendFailureAlert` logs the reason once, sends nothing and returns `false`, and health and the Inbox report it (see [Configuration](configuration.md#23-alert--notification-configuration-notification_config)).
+The notification service ([`AlertService`](../src/services/notifications/alertService.ts)) dispatches automated alerts to all matching enabled saved destinations upon synchronization errors or queue failures. Each destination has independent filtering, deduplication, and rate limits; one failed delivery cannot block another destination. Manage individual records on **Notifications** or through `/api/notifications`. Sending an alert never fails its caller: when the saved destinations cannot be read (encrypted while `SETTINGS_ENCRYPTION_KEY` is not set, or not valid), `sendFailureAlert` logs the reason once, sends nothing and returns `false`, and health and the Inbox report it (see [Configuration](configuration.md#23-alert--notification-configuration-notification_config)).
 
 ```mermaid
 flowchart TD
@@ -446,7 +446,7 @@ Standard JSON format designed for ingestion by **PagerDuty**, **Opsgenie**, **Da
 ```
 
 #### 4. Discord (`DISCORD`)
-Configure a Discord incoming webhook URL on the dashboard's **Alerts** page. Failure alerts use a red embed; test alerts use a green verification embed. Both disable mentions and request delivery confirmation with `wait=true`, preserving other URL parameters such as `thread_id`.
+Configure a Discord incoming webhook URL on the dashboard's **Notifications** page. Failure alerts use a red embed; test alerts use a green verification embed. Both disable mentions and request delivery confirmation with `wait=true`, preserving other URL parameters such as `thread_id`.
 
 ```json
 {

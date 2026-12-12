@@ -159,7 +159,7 @@ const scenarios: Record<string, (app: any) => Promise<unknown> | unknown> = {
   deleteMigrationTask: app => app.deleteMigrationTask('t1'),
   clearMigrationHistory: app => app.clearMigrationHistory(),
   cancelMigration: app => app.cancelMigration('t1'),
-  'triggerManualSync ticket': app => { app.manualSyncKey = ' 105 '; app.manualSyncIntegrationId = 'i1'; return app.triggerManualSync(); },
+  'triggerManualSync ticket': app => { app.manualSyncSource = 'fresh'; app.manualSyncKey = ' 105 '; app.manualSyncIntegrationId = 'i1'; return app.triggerManualSync(); },
   'triggerManualSync issue': app => { app.manualSyncKey = 'SD-1'; app.manualSyncIntegrationId = ''; return app.triggerManualSync(); },
   'importExternalConfig hub': app => {
     app.importRawJson = JSON.stringify({ format: 'jira-fresh-sync-hub/integrations', integrations: [{ name: 'R' }] });

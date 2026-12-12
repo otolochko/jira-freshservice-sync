@@ -9,7 +9,7 @@ import { dashboardHtml as html, loadSyncApp, loadWebModule, plain } from './help
 
 // Actionable error hints (JFSHD-122): the matcher of src/web/errorHints.ts reads the stored classifier text, the
 // dashboard part opens the rule editor at a stage or the connection dialog, and the hint sits under the stored error on
-// the Audit logs, the Link Inspector, the Inbox and the Queue page.
+// the Activity logs, the Link Inspector, the Inbox and the Queue page.
 
 const { errorHint, RESOLVE_FIELDS_ID, TRANSITION_PATHS_ID, JIRA_API_GATEWAY_ID } = loadWebModule('src/web/errorHints.ts');
 
@@ -400,10 +400,10 @@ test('every surface shows the hint under its stored error, with the rule it belo
     ['Inbox uncertain creations', 'id="inbox-intents-heading"', 'id="inbox-links-heading"', 'job.lastError, job.integrationId'],
     ['Inbox pairs', 'id="inbox-links-heading"', 'id="inbox-jobs-heading"', 'job.lastError, job.integrationId'],
     ['Inbox failed jobs', 'id="inbox-jobs-heading"', '<!-- TAB: SYNCED ISSUES', 'job.lastError, job.integrationId'],
-    ['Link Inspector', '<h3 class="font-semibold text-fg">Recent syncs</h3>', 'Older syncs are in the Audit logs', 'run.error || run.message, link.integrationId'],
+    ['Link Inspector', '<h3 class="font-semibold text-fg">Recent syncs</h3>', 'Older syncs are in the Activity logs', 'run.error || run.message, link.integrationId'],
     ['Queue', 'aria-label="Queue jobs"', '<!-- TAB 2: INTEGRATIONS MANAGER', 'job.lastError, job.integrationId'],
-    ['Audit logs by ticket', 'aria-label="Audit logs grouped by ticket"', 'aria-label="Detailed audit logs"', 'pair.error || pair.message, pair.integrationId'],
-    ['Audit logs timeline', 'aria-label="Detailed audit logs"', '<!-- STEP 5: Priority Matrix -->', 'run.error || run.message, run.integrationId'],
+    ['Activity logs by ticket', 'aria-label="Activity logs grouped by ticket"', 'aria-label="Detailed activity logs"', 'pair.error || pair.message, pair.integrationId'],
+    ['Activity logs timeline', 'aria-label="Detailed activity logs"', '<!-- STEP 5: Priority Matrix -->', 'run.error || run.message, run.integrationId'],
   ];
   assert.equal(templates.length, surfaces.length);
   for (const [name, from, to, args] of surfaces) {
@@ -414,7 +414,7 @@ test('every surface shows the hint under its stored error, with the rule it belo
     assert.equal(found[0].args, args, name);
     const integration = args.split(', ')[1];
     // Rows that toggle on click keep the row closed when the hint's button is used.
-    const click = name.startsWith('Audit logs') ? '@click.stop' : '@click';
+    const click = name.startsWith('Activity logs') ? '@click.stop' : '@click';
     assert.ok(found[0].row.includes(`<button type="button" x-show="hint.action" ${click}="openErrorHint(hint, ${integration})"`), name);
     assert.ok(found[0].row.includes('<span x-text="hint.text"></span>') && found[0].row.includes('x-text="hint.action?.label"'), name);
     assert.ok(!/x-html|lastError|\.error\b|\.message\b/.test(found[0].row), `${name}: the row shows only the hint`);

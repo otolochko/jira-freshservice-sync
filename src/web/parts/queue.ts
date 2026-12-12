@@ -4,7 +4,7 @@ import type { QueueHourlyStats, QueueJob } from '../dto.js';
 import type { ChartConfig, ChartDay } from '../lineChart.js';
 import { plural } from './confirm.js';
 
-/** The Queue page and the failed-jobs card: throughput chart, job lists by status, job actions, retry and dismiss. */
+/** The Queue page: throughput chart, job lists by status, job actions, retry and dismiss. */
 export function queuePart(api: ApiClient) {
   return {
     queuePageSize: 50,
@@ -25,7 +25,6 @@ export function queuePart(api: ApiClient) {
     queueInFlight: false,
     queueTimer: null as number | null,
     
-    failedJobs: [] as QueueJob[],
     failedJobsBusy: false,
 
     queueChart: {
@@ -165,13 +164,6 @@ export function queuePart(api: ApiClient) {
       }
     },
 
-    async fetchFailedJobs(): Promise<void> {
-      if (!this.stats.queueFailedCount) { this.failedJobs = []; return; }
-      try {
-        const res = await api.request('/api/queue?status=failed&limit=50');
-        if (res.ok) this.failedJobs = (await res.json()).jobs || [];
-      } catch (e) { console.error('Failed to load failed jobs', e); }
-    },
 
     async retryFailedJobs(id?: string): Promise<void> {
       if (this.failedJobsBusy) return;

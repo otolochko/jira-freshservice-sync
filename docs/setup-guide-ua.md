@@ -162,7 +162,7 @@ docker compose exec jira-freshservice-sync sh
 | `MANAGEMENT_API_TOKEN` | Required unless using the local bypass | Management secret for `/login` dashboard sessions and `Authorization: Bearer` API requests |
 | `SESSION_TTL_HOURS` | `24` | Dashboard `HttpOnly` session cookie lifetime in hours (`1`–`168`) |
 | `QUEUE_CONCURRENCY` | `3` | How many queue jobs run at once (`1`–`10`). The jobs share each Jira or Freshworks site's rate limit, and each attachment transfer can hold up to 25 MB in memory, so lower it for low rate-limit plans (Jira Cloud Free, trial Freshworks plans) or small containers; `1` runs one job at a time |
-| `SETTINGS_ENCRYPTION_KEY` | Optional, recommended | A long random string such as one generated with `openssl rand -base64 48`. It encrypts stored Jira and Freshworks connection credentials in `connections.config` and notification configuration. Existing credentials are encrypted on the next startup. With a wrong or changed key, the service cannot start. If the key is lost, start without it, replace the connections that cannot be read on **Connections** and discard the alert destinations on **Alerts**, then start with a new key (see [Deployment](deployment.md#lost-encryption-key)). Keep a copy separate from database backups. |
+| `SETTINGS_ENCRYPTION_KEY` | Optional, recommended | A long random string such as one generated with `openssl rand -base64 48`. It encrypts stored Jira and Freshworks connection credentials in `connections.config` and notification configuration. Existing credentials are encrypted on the next startup. With a wrong or changed key, the service cannot start. If the key is lost, start without it, replace the connections that cannot be read on **Connections** and discard the alert destinations on **Notifications**, then start with a new key (see [Deployment](deployment.md#lost-encryption-key)). Keep a copy separate from database backups. |
 | `ALLOW_INSECURE_LOCAL` | `false` | Allows operation without a token or login only on `127.0.0.1`, `::1`, or `localhost` (development only) |
 | `ALLOW_CUSTOM_PROVIDER_HOSTS` | `false` | Set to `true` to allow Jira Data Center or other self-hosted/internal provider and webhook hosts |
 | `TRUST_PROXY` | — | Reverse proxy IP/CIDR list (comma-separated) or `true` when reachable only through a proxy, so failed-auth throttling sees real client IPs from `X-Forwarded-For` and HTTPS `Secure` cookies / `Origin` checks honor `X-Forwarded-Proto` |
@@ -249,17 +249,17 @@ curl -X POST http://localhost:3000/api/connections \
 
 ### 5.3 Step 3 — Create an integration rule
 
-After creating both connections, click **+ New Integration** on the dashboard. The six-step wizard is described in [section 7](#7-integration-wizard). Select **Jira connection** and **Freshworks connection** in the first step. Project, type, status and field lists load from the selected connections. An enabled integration cannot be saved without both connections.
+After creating both connections, click **Sync rules → New rule**. The six-step wizard is described in [section 7](#7-integration-wizard). Select **Jira connection** and **Freshworks connection** in the first step. Project, type, status and field lists load from the selected connections. An enabled integration cannot be saved without both connections.
 
 When using the API, pass `jiraConnectionId` and `freshConnectionId` from `GET /api/connections` to `POST /api/integrations`. Once records are linked, the integration's connections cannot be changed and the API returns `409`. Record identity is scoped to a connection, so `ABC-1` on different Jira sites identifies different issues and ticket `#5` in Freshservice and Freshdesk identifies different tickets.
 
 ### 5.4 Step 4 — Configure notifications
 
-Go to **Alerts** and click **Add alert**. Enter a name, channel, webhook URL (or, for Opsgenie, API key and region), enabled state and error filter. After saving, the notification appears in the list. Each entry can be edited, deleted or tested. When editing, leaving the URL or API key blank keeps the saved value only if the channel stays the same. If you change channels, enter the new channel's webhook URL or Opsgenie API key.
+Go to **Notifications** and click **Add destination**. Enter a name, channel, webhook URL (or, for Opsgenie, API key and region), enabled state and error filter. After saving, the notification appears in the list. Each entry can be edited, deleted or tested. When editing, leaving the URL or API key blank keeps the saved value only if the channel stays the same. If you change channels, enter the new channel's webhook URL or Opsgenie API key.
 
 An existing configuration with a saved webhook is automatically migrated to one entry. You can create several entries, including multiple entries for one provider. All matching enabled entries receive notifications independently. Jira and Freshworks connections are configured on **Connections**, while polling status remains in **Settings**.
 
-If the saved entries cannot be read (for example, they were saved encrypted and the service now runs without `SETTINGS_ENCRYPTION_KEY`), no failure alert is sent. **Alerts** then shows `Alert destinations cannot be read, so no failure alert is sent: …` with **Discard saved destinations**, and adding an entry is disabled until they are discarded; the health status and the Inbox report it as well. Start the service with the key they were saved with, or discard them and add them again.
+If the saved entries cannot be read (for example, they were saved encrypted and the service now runs without `SETTINGS_ENCRYPTION_KEY`), no failure alert is sent. **Notifications** then shows `Alert destinations cannot be read, so no failure alert is sent: …` with **Discard saved destinations**, and adding an entry is disabled until they are discarded; the health status and the Inbox report it as well. Start the service with the key they were saved with, or discard them and add them again.
 
 **Slack**
 
@@ -279,7 +279,7 @@ curl -X POST http://localhost:3000/api/notifications \
 
 **Microsoft Teams (Workflows)**
 
-In Teams, add the "Send webhook alerts to a channel" workflow to the channel, copy its URL and select **Microsoft Teams (Workflows)** on **Alerts**. Or use the API:
+In Teams, add the "Send webhook alerts to a channel" workflow to the channel, copy its URL and select **Microsoft Teams (Workflows)** on **Notifications**. Or use the API:
 
 ```bash
 curl -X POST http://localhost:3000/api/notifications \
@@ -313,7 +313,7 @@ curl -X POST http://localhost:3000/api/notifications \
 
 **Discord**
 
-Copy the incoming webhook URL for the Discord channel, select **Discord** on **Alerts** and save. You can also use the API.
+Copy the incoming webhook URL for the Discord channel, select **Discord** on **Notifications** and save. You can also use the API.
 
 ```bash
 curl -X POST http://localhost:3000/api/notifications \
@@ -331,7 +331,7 @@ curl -X POST http://localhost:3000/api/notifications \
 
 **Opsgenie / Jira Service Management Operations**
 
-Create an "API" integration in Opsgenie (or in Jira Service Management Operations), copy its API key, select **Opsgenie** on **Alerts**, choose the region (`US`, `EU`, or `JSM` for Jira Service Management Operations) and save. Repeats of one failure on one record update a single open Opsgenie alert. The test button opens a real alert that you close in Opsgenie.
+Create an "API" integration in Opsgenie (or in Jira Service Management Operations), copy its API key, select **Opsgenie** on **Notifications**, choose the region (`US`, `EU`, or `JSM` for Jira Service Management Operations) and save. Repeats of one failure on one record update a single open Opsgenie alert. The test button opens a real alert that you close in Opsgenie.
 
 ```bash
 curl -X POST http://localhost:3000/api/notifications \
@@ -374,7 +374,7 @@ Jira and Freshworks webhooks and a public callback URL are no longer needed. The
 
 ## 7. Integration wizard
 
-Click **+ New Integration** on the dashboard to open the six-step wizard.
+Click **Sync rules → New rule** to open the six-step wizard.
 
 ### Step 1 — General settings and direction
 
@@ -487,6 +487,10 @@ curl -X POST -H "Authorization: Bearer $MANAGEMENT_API_TOKEN" \
 
 ### Test manual synchronization
 
+Open **Manual sync** from the page header. Choose the sandbox rule, select the source and enter the Jira key or Freshworks ticket ID for the source record. Choosing **Run sync** queues a real sync. To inspect proposed changes first, open **Sync rules** and use **Preview** on the rule.
+
+You can also queue a sync through the API.
+
 ```bash
 curl -X POST http://localhost:3000/api/sync/manual \
   -H "Authorization: Bearer $MANAGEMENT_API_TOKEN" \
@@ -496,7 +500,7 @@ curl -X POST http://localhost:3000/api/sync/manual \
 
 If more than one enabled integration could match, add `"integrationId": "<rule-id>"`. Record identity is scoped to a connection, so the integration must be specified.
 
-The dashboard offers the same action per linked pair: open the **Synced issues** tab (or click the **Total synced issues** card), expand a pair and use its push button. The page also shows each pair's state and any unfinished steps, and its **Needs attention** filter lists the pairs that need an operator. This filter is not the **Inbox** tab: the Inbox collects what needs an operator decision across all integrations (failed queue jobs, polling errors, uncertain creations, pairs in review or with a missing record), but not unfinished steps recorded only in a pair's metadata, which only the **Needs attention** filter shows.
+The dashboard offers the same action per linked pair: open the **Synced issues** tab (or click the **Synced issues** card), expand a pair and use its push button. The page also shows each pair's state and any unfinished steps, and its **Needs attention** filter lists the pairs that need an operator. This filter is not the **Inbox** tab: the Inbox collects what needs an operator decision across all integrations (failed queue jobs, polling errors, uncertain creations, pairs in review or with a missing record), but not unfinished steps recorded only in a pair's metadata, which only the **Needs attention** filter shows.
 
 ### Statistics
 
@@ -608,8 +612,8 @@ npx tsx --test src/tests/resilienceVerification.test.ts          # Error handlin
 | `No Jira/Freshworks connection assigned` in Scheduled Sync | Create connections on **Connections** and select them in the rule. This can occur with integrations created before connections were introduced. |
 | `… connection "…" (…) cannot be read: SETTINGS_ENCRYPTION_KEY is required …` in Scheduled Sync or the Inbox | The connection was saved encrypted and the service now runs without the key. Start the service again with the `SETTINGS_ENCRYPTION_KEY` the credentials were saved with. This normally stops every rule: every start with the key encrypts all stored connections, so only connections saved after the key was removed still work. If the key is lost, use **Replace configuration** on **Connections** and enter the connection again (see [Deployment](deployment.md#lost-encryption-key)). |
 | `… connection "…" (…) cannot be read: its stored configuration is not valid …` | The stored connection is damaged. Use **Replace configuration** on **Connections** and enter the connection again, or restore the database from a backup (see [Deployment](deployment.md#restore-procedure)). Other rules keep running meanwhile. |
-| `Alert destinations cannot be read, so no failure alert is sent: …` in the health status, the Inbox or **Alerts** | No failure alert is sent. If the message names `SETTINGS_ENCRYPTION_KEY`, start the service with the key the destinations were saved with. Otherwise, or if the key is lost, click **Discard saved destinations** on **Alerts** and add the destinations again. |
-| `Rule "…" (…) has invalid configuration` in the health status or the Inbox | The rule's stored configuration cannot be parsed, so polling and sync skip it. Restore the database from a backup to keep its synced pairs, or delete the rule on the **Integrations** tab (its pairs are forgotten). |
+| `Alert destinations cannot be read, so no failure alert is sent: …` in the health status, the Inbox or **Notifications** | No failure alert is sent. If the message names `SETTINGS_ENCRYPTION_KEY`, start the service with the key the destinations were saved with. Otherwise, or if the key is lost, click **Discard saved destinations** on **Notifications** and add the destinations again. |
+| `Rule "…" (…) has invalid configuration` in the health status or the Inbox | The rule's stored configuration cannot be parsed, so polling and sync skip it. Restore the database from a backup to keep its synced pairs, or delete the rule on the **Sync rules** tab (its pairs are forgotten). |
 | `409` when changing an integration's connections or deleting a connection | Integration connections cannot be changed while links, running work or open creation intents exist. A connection in use cannot be deleted. Resolve the blocking state before changing it. |
 | Synchronization loop | Check Jira `serviceAccountId` and Freshworks `serviceAgentId` for the service accounts used for loop prevention. |
 | Ticket does not synchronize | Check trigger filters, synchronization direction and whether the rule is enabled. |
@@ -646,7 +650,7 @@ curl -X POST http://localhost:3000/api/queue/<jobId>/retry \
   -H "Authorization: Bearer $MANAGEMENT_API_TOKEN"
 ```
 
-A retry resets the attempt count and schedules the job immediately. If a job for that record is already `PENDING`, the failed job is unchanged and counted as `skipped`. The response is `{ "requeued": N, "skipped": M }`. The same action is available in the dashboard under **Failed queue jobs**.
+A retry resets the attempt count and schedules the job immediately. If a job for that record is already `PENDING`, the failed job is unchanged and counted as `skipped`. The response is `{ "requeued": N, "skipped": M }`. The same action is available in the dashboard under **Queue** under **Failed**.
 
 ---
 
@@ -668,7 +672,7 @@ docker compose up -d --build
 open http://localhost:3000
 
 # 5. Under Connections, add Jira and Freshworks connections
-# 6. Create a rule with + New Integration and select those connections
+# 6. Create a rule under Sync rules → New rule and select those connections
 # 7. Enable the rule and configure the polling interval as described in section 6
 # 8. Verify by creating a Jira issue and checking for it in Freshworks
 ```

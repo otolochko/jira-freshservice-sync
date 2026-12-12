@@ -9,6 +9,7 @@ export interface DashboardRefs {
   paletteDialog: HTMLDialogElement;
   confirmDialog: HTMLDialogElement;
   notificationName: HTMLInputElement;
+  manualSyncDialog: HTMLDialogElement;
   manualSyncButton: HTMLButtonElement;
 }
 

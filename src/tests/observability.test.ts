@@ -363,7 +363,7 @@ test('a corrupt integration row is one health problem and metrics still render (
   assert.equal(report.status, 'degraded');
   assert.deepEqual(report.problems.filter(problem => problem.area === 'rules'), [{ area: 'rules', message:
     'Rule "Bad" (bad) has invalid configuration; polling and sync skip it. Restore the database from a backup to keep its synced pairs, ' +
-    'or delete the rule on the Integrations tab (its pairs are forgotten)' }]);
+    'or delete the rule on the Sync rules tab (its pairs are forgotten)' }]);
   const text = renderMetrics(db, backups, {}, NOW);
   assert.match(text, /^sync_hub_up 1$/m);
   assert.deepEqual(text.match(/^sync_hub_integration_info\{.*$/gm), ['sync_hub_integration_info{integration_id="rule",name="Rule"} 1']);

@@ -1,0 +1,69 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import vm from 'node:vm';
+import { loadSyncApp, plain } from './helpers/dashboardHarness.js';
+
+function overview() {
+  const app = loadSyncApp(vm.createContext({
+    document: { documentElement: { classList: { contains: () => false } } },
+    window: { location: { origin: 'http://localhost' } }, clearTimeout, Headers, URL
+  }));
+  app.health = {
+    checkedAt: '2026-12-10T12:00:00Z', status: 'ok', polling: [], rateLimits: [],
+    inbox: { total: 3, counts: { links: 1, jobs: 2 } }
+  };
+  return app;
+}
+
+const rule = { id: 'a', name: 'Support', enabled: true, direction: 'BIDIRECTIONAL', jiraConnectionId: 'j', freshConnectionId: 'f' };
+
+test('Overview uses Inbox counts and puts failed rules before healthy ones, limited to six', () => {
+  const app = overview();
+  assert.deepEqual(plain(app.attentionGroups), ['1 affected pair', '2 failed jobs']);
+  app.integrations = [...Array.from({ length: 10 }, (_, n) => ({ ...rule, id: String(n), enabled: false })), rule];
+  app.invalidIntegrations = [{ id: 'invalid', name: 'Broken' }];
+  app.integrationSummary.a = { failedJobs: 1 };
+  assert.equal(app.enabledRules, 1);
+  assert.equal(app.overviewRules.length, 6);
+  assert.deepEqual(plain(app.overviewRules.slice(0, 3).map((r: any) => r.status)), ['Invalid configuration', 'Failed jobs', 'Disabled']);
+});
+
+test('Overview checks both polling directions and distinguishes intentional pauses from failures', () => {
+  const app = overview();
+  app.integrations = [{ ...rule }];
+  const status = () => app.overviewRules[0].status;
+  const poll = { integrationId: 'a', direction: 'JIRA_TO_FRESH', lastCompletedAt: app.health.checkedAt };
+  app.health.polling = [poll];
+  assert.equal(status(), 'Awaiting poll');
+  app.health.polling.push({ ...poll, direction: 'FRESH_TO_JIRA' });
+  assert.equal(status(), 'Healthy');
+  app.health.rateLimits = [{ connectionId: 'j', pausedUntil: '2026-12-10T12:02:00Z' }];
+  assert.equal(status(), 'Rate limited');
+  app.health.polling[1].lastError = 'Error';
+  assert.equal(status(), 'Poll failed');
+  app.integrations[0].holidayDates = ['2026-12-10'];
+  assert.equal(status(), 'Outside schedule');
+  app.health.maintenance = { paused: true };
+  assert.equal(status(), 'Maintenance');
+});
+
+test('Direction shows the percentage split for the whole period and omits it when no direction was recorded', () => {
+  const app = overview();
+  assert.deepEqual(plain(app.directionShare), {});
+  app.chartDays = [{ jiraToFresh: 1, freshToJira: 1 }, { freshToJira: 1 }];
+  assert.deepEqual(plain(app.directionShare), { jiraToFresh: '33.3%', freshToJira: '66.7%' });
+});
+
+test('Overview opens the same UTC period in Activity logs without stale filters', () => {
+  const app = overview();
+  app.chartDays = [{ date: '2026-12-10' }, { date: '2026-12-11' }];
+  app.logIntegrationId = 'previous';
+  app.openActivityLogs(true);
+  assert.equal(app.tab, 'logs');
+  assert.equal(app.logIntegrationId, '');
+  assert.equal(app.logFilter, 'FAILED');
+  assert.equal(app.logFrom, '2026-12-10');
+  assert.equal(app.logTo, '2026-12-11');
+  app.openActivityLogs();
+  assert.equal(app.logFilter, 'ALL');
+});

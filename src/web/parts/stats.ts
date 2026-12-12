@@ -24,7 +24,6 @@ export function statsPart(api: ApiClient) {
           this.stats = data;
         }
         this.engineOnline = res.ok || res.status === 401;
-        if (res.ok) await this.fetchFailedJobs();
       } catch (e) {
         this.engineOnline = false;
         console.error('Failed to load stats', e);

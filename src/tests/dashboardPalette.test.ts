@@ -51,7 +51,7 @@ function dashboard() {
   app.notify = () => {};
   const palette = fakeDialog();
   const confirm = fakeDialog();
-  app.$refs = { paletteDialog: palette, confirmDialog: confirm, manualSyncButton: { focus: () => focused.push('manualSyncButton') } };
+  app.$refs = { manualSyncDialog: fakeDialog(), paletteDialog: palette, confirmDialog: confirm, manualSyncButton: { focus: () => focused.push('manualSyncButton') } };
   app.$nextTick = (fn?: () => void) => { fn?.(); return Promise.resolve(); };
   /** Runs the timers still pending (the search pause). */
   const runTimers = () => {
@@ -201,8 +201,12 @@ test('entries come in groups (pages, rules, connections, pairs, actions) and eve
   ]);
   assert.deepEqual(all.slice(10).map((item: any) => item.detail), ['SD', 'OPS · Disabled', 'Configuration cannot be read', 'Jira', 'Freshworks']);
 
-  app.paletteQuery = '  Audit LOGS ';
-  assert.deepEqual(entries(app), [['Pages', 'Audit logs', 'page', 'logs']]);
+  for (const query of ['  Audit LOGS ', 'Activity logs']) {
+    app.paletteQuery = query;
+    assert.deepEqual(entries(app), [['Pages', 'Activity logs', 'page', 'logs']]);
+  }
+  app.paletteQuery = 'manual sync';
+  assert.deepEqual(entries(app), [['Actions', 'Manual sync', 'manualSync', '']]);
   app.paletteQuery = 'ops';
   assert.deepEqual(entries(app), [['Rules', 'Operations', 'rule', 'i2']], 'by project key');
   app.paletteQuery = 'broken';
@@ -328,7 +332,7 @@ test('a failed search shows a short text, a 401 nothing; no rejection escapes', 
 test('arrows (wrapping), Home and End move the highlight; Enter runs the highlighted entry', () => {
   const { app, palette, scrolled } = dashboard();
   app.openPalette();
-  app.paletteQuery = 'a'; // the tabs with an "a": Dashboard, Integrations, Bulk migration, Alerts, Audit logs
+  app.paletteQuery = 'a'; // several matching tabs by id or name
   const count = app.paletteItems.length;
   assert.ok(count > 3);
   const press = (name: string, modifiers: Record<string, boolean> = {}) => { const event = key(name, modifiers); app.onPaletteKeydown(event); return event.prevented; };
@@ -419,7 +423,10 @@ test('Manual sync fills in the form and focuses Sync now; it sends nothing and p
     app.prefillManualSync(query);
     assert.equal(app.manualSyncKey, key, query);
     assert.equal(app.manualSyncIntegrationId, chosen, `${query} ${before}`);
-    assert.equal(app.tab, 'integrations');
+    assert.equal(app.tab, 'logs');
+    assert.equal(app.$refs.manualSyncDialog.open, true);
+    assert.equal(app.openPalette(), false, 'palette stays closed over Manual sync');
+    assert.equal(app.manualSyncSource, key === '42' ? 'fresh' : 'jira');
     assert.deepEqual(focused, ['manualSyncButton']);
     await settle();
     assert.equal(sent, 0);
@@ -453,6 +460,7 @@ test('the whole palette flow sends only GET requests', async () => {
   await settle();
   enterOn('manualSync');
   assert.equal(app.manualSyncKey, '105');
+  app.$refs.manualSyncDialog.close();
   hotkey();
   type('jira');
   enterOn('connection');

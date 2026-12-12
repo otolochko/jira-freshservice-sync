@@ -1,3 +1,4 @@
+import { overviewPart } from './parts/overview.js';
 import type { AlpineMagics } from './alpine.js';
 import { createApiClient, type ApiClient } from './apiClient.js';
 import { compose } from './compose.js';
@@ -39,6 +40,7 @@ type ConfirmPart = ReturnType<typeof confirmPart>;
 type FormatPart = ReturnType<typeof formatPart>;
 type HealthPart = ReturnType<typeof healthPart>;
 type StatsPart = ReturnType<typeof statsPart>;
+type OverviewPart = ReturnType<typeof overviewPart>;
 type ChartsPart = ReturnType<typeof chartsPart>;
 type LogsPart = ReturnType<typeof logsPart>;
 type QueuePart = ReturnType<typeof queuePart>;
@@ -66,9 +68,9 @@ type WizardUsersPart = ReturnType<typeof wizardUsersPart>;
 type WizardSchedulePart = ReturnType<typeof wizardSchedulePart>;
 
 /** The dashboard object the markup binds to (`x-data="syncApp()"`): every part plus the Alpine magics. */
-export interface App extends ShellPart, ToastsPart, ConfirmPart, FormatPart, HealthPart, StatsPart, ChartsPart, LogsPart, QueuePart, InboxPart, ErrorHintsPart, LinksPart, PalettePart, ManualLinkPart, ConnectionsPart, AlertsPart, SettingsPart, IntegrationsPart, RulePreviewPart, ImportExportPart, MigrationPart, WizardStatePart, WizardOptionsPart, WizardFiltersPart, WizardMappingsPart, WizardEditorPart, WizardMetadataPart, WizardSavePart, WizardChecksPart, WizardUsersPart, WizardSchedulePart, AlpineMagics<App> {}
+export interface App extends ShellPart, ToastsPart, ConfirmPart, FormatPart, HealthPart, StatsPart, ChartsPart, OverviewPart, LogsPart, QueuePart, InboxPart, ErrorHintsPart, LinksPart, PalettePart, ManualLinkPart, ConnectionsPart, AlertsPart, SettingsPart, IntegrationsPart, RulePreviewPart, ImportExportPart, MigrationPart, WizardStatePart, WizardOptionsPart, WizardFiltersPart, WizardMappingsPart, WizardEditorPart, WizardMetadataPart, WizardSavePart, WizardChecksPart, WizardUsersPart, WizardSchedulePart, AlpineMagics<App> {}
 
 /** Creates the dashboard object. Alpine calls it without arguments; the tests pass their own client. */
 export function syncApp(api: ApiClient = createApiClient()): App {
-  return compose<App>(shellPart(api), toastsPart(), confirmPart(), formatPart(), healthPart(api), statsPart(api), chartsPart(api), logsPart(api), queuePart(api), inboxPart(api), errorHintsPart(), linksPart(api), palettePart(api), manualLinkPart(api), connectionsPart(api), alertsPart(api), settingsPart(api), integrationsPart(api), rulePreviewPart(api), importExportPart(api), migrationPart(api), wizardStatePart(), wizardOptionsPart(), wizardFiltersPart(), wizardMappingsPart(), wizardEditorPart(api), wizardMetadataPart(api), wizardSavePart(api), wizardChecksPart(api), wizardUsersPart(), wizardSchedulePart());
+  return compose<App>(shellPart(api), toastsPart(), confirmPart(), formatPart(), healthPart(api), statsPart(api), chartsPart(api), overviewPart(), logsPart(api), queuePart(api), inboxPart(api), errorHintsPart(), linksPart(api), palettePart(api), manualLinkPart(api), connectionsPart(api), alertsPart(api), settingsPart(api), integrationsPart(api), rulePreviewPart(api), importExportPart(api), migrationPart(api), wizardStatePart(), wizardOptionsPart(), wizardFiltersPart(), wizardMappingsPart(), wizardEditorPart(api), wizardMetadataPart(api), wizardSavePart(api), wizardChecksPart(api), wizardUsersPart(), wizardSchedulePart());
 }

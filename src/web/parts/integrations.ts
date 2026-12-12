@@ -29,6 +29,7 @@ function untilLabel(ms: number): string {
 /** The Integrations tab: the rule list, enable/disable, delete, resync, Poll Now, row telemetry, and the manual sync of one record. */
 export function integrationsPart(api: ApiClient) {
   return {
+    integrationsLoaded: false,
     integrations: [] as IntegrationRule[],
     /** Linked pairs and deletable queue jobs per rule id (GET /api/integrations `summary`). */
     integrationSummary: {} as Record<string, IntegrationSummary>,
@@ -36,6 +37,8 @@ export function integrationsPart(api: ApiClient) {
     invalidIntegrations: [] as InvalidIntegration[],
     pollNowBusy: {} as Record<string, boolean>,
     manualSyncKey: '',
+    manualSyncSource: 'jira' as 'jira' | 'fresh',
+    manualSyncError: '',
     manualSyncIntegrationId: '',
     isManualSyncing: false,
     get manualSyncIntegrations(): IntegrationRule[] {
@@ -49,13 +52,19 @@ export function integrationsPart(api: ApiClient) {
         if (!res.ok) return false;
         const data = await res.json();
         this.integrations = data.integrations || [];
+        this.integrationsLoaded = true;
         this.integrationSummary = data.summary || {};
         this.invalidIntegrations = data.invalid || [];
         if (!this.integrations.some(i => i.id === this.migrationForm.integrationId)) {
           this.migrationForm.integrationId = this.integrations[0]?.id || '';
         }
         if (this.manualSyncIntegrationId && !this.manualSyncIntegrations.some(i => i.id === this.manualSyncIntegrationId)) {
-          this.manualSyncIntegrationId = '';
+          // A background rule reload must never silently switch a draft to Auto on another site.
+          if (this.$refs?.manualSyncDialog?.open) {
+            this.manualSyncError = 'This rule is no longer available. Choose a different rule or Auto.';
+          } else {
+            this.manualSyncIntegrationId = '';
+          }
         }
         return true;
       } catch (e) {
@@ -235,9 +244,22 @@ export function integrationsPart(api: ApiClient) {
     },
 
     async triggerManualSync(): Promise<void> {
-      if (!this.manualSyncKey.trim()) return;
-      const key = this.manualSyncKey.trim();
-      const isFreshId = /^\d+$/.test(key);
+      if (this.isManualSyncing || !this.manualSyncKey.trim()) return;
+      if (this.manualSyncIntegrationId && this.$refs?.manualSyncDialog?.open && !this.manualSyncIntegrations.some(i => i.id === this.manualSyncIntegrationId)) {
+        this.manualSyncError = 'This rule is no longer available. Choose a different rule or Auto.';
+        return;
+      }
+      this.manualSyncError = '';
+      const isFreshId = this.manualSyncSource === 'fresh';
+      const key = this.manualSyncKey.trim().toUpperCase();
+      if (isFreshId && (!/^[1-9]\d*$/.test(key) || !Number.isSafeInteger(Number(key)))) {
+        this.manualSyncError = 'Enter a positive Freshworks ticket ID, such as 105.';
+        return;
+      }
+      if (!isFreshId && !/^[A-Z][A-Z0-9_]*-\d+$/.test(key)) {
+        this.manualSyncError = 'Enter a Jira issue key, such as SD-42.';
+        return;
+      }
       const integrationPart = this.manualSyncIntegrationId ? { integrationId: this.manualSyncIntegrationId } : {};
 
       this.isManualSyncing = true;
@@ -250,6 +272,7 @@ export function integrationsPart(api: ApiClient) {
             : { jiraKey: key, ...integrationPart })
         });
         if (!res.ok) throw new Error((await res.json().catch(() => ({}))).error || 'Failed to enqueue manual sync');
+        this.$refs?.manualSyncDialog?.close();
         this.notify('Manual sync job queued successfully!');
         this.manualSyncKey = '';
         setTimeout(() => {
@@ -257,7 +280,8 @@ export function integrationsPart(api: ApiClient) {
           void this.fetchStats();
         }, 1500);
       } catch (e) {
-        this.notify((e as Error).message, 'error');
+        this.manualSyncError = (e as Error).message;
+        if (!this.$refs?.manualSyncDialog?.open) this.notify(this.manualSyncError, 'error');
       } finally {
         this.isManualSyncing = false;
       }

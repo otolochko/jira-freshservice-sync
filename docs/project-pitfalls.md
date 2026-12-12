@@ -1299,12 +1299,12 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
 - **Rule:** the dashboard has one 4-second timer (`setInterval(() => this.pollTick(), 4000)` in `init()`) plus the Queue
   page's 10-second one (`queueTick`) while that page is shown; there is no push channel (no SSE). The Auto-refresh
   switch (`autoRefresh`, `localStorage` `syncHub.autoRefresh`, only `'0'` turns it off, changed only through
-  `setAutoRefresh`, no `$watch`) gates every page refresh, read inside the tick: `refreshPage` (Dashboard charts and
-  recent activity, Audit logs, Settings polling status, Bulk migration), the Inbox reload on the health tick and
+  `setAutoRefresh`, no `$watch`) gates every page refresh, read inside the tick: `refreshPage` (Overview charts and
+  recent activity, Activity logs, Settings polling status, Bulk migration), the Inbox reload on the health tick and
   `queueTick`. It never gates `fetchStats` (the engine state) or `fetchHealth` (the Inbox badge, the health widget, the
   maintenance banner, the rule rows' poll times). Bulk migration reloads on a tick only while `migrationInProgress`
   (a task `QUEUED` or `RUNNING` in the list, or in the open details dialog); entering its tab, a return to the browser
-  tab and its own actions load it. Entering the Dashboard or Settings tab loads it once whatever the switch says, so a
+  tab and its own actions load it. Entering the Overview or Settings tab loads it once whatever the switch says, so a
   page shown while the switch is off never keeps the data of the dashboard's first load. `init()` registers one `visibilitychange` listener, only when
   `document.addEventListener` is a function (the test stubs have none): when the tab is shown again (not
   `loggingOut`, not `redirecting`) it calls `fetchStats` and `fetchHealth` and `refreshPage(true)`, which with the
@@ -1409,7 +1409,7 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
 - **Rule:** a date shown to the user goes through `formatDate` (ISO text, and SQLite `YYYY-MM-DD HH:MM:SS`, which is UTC
   without a zone and is read as UTC, never as browser time) or `queueDate` (the same for any value), never raw or cut text (`.replace('T', ' ')`), so it follows the Local/UTC switch
   (`timeZone`, `localStorage` `syncHub.timeZone`, changed only through `setTimeZone`, no `$watch`). Values that are UTC
-  by definition stay UTC and say so: the Audit logs From/To days (§27), the daily chart buckets (`Days are in UTC`), the
+  by definition stay UTC and say so: the Activity logs From/To days (§27), the daily chart buckets (`Days are in UTC`), the
   rule schedule (wall clock in the rule's own zone, §37: the rule list's `scheduleSummary` gives
   `HH:MM-HH:MM <zone>`, hours only when both ends are set because the server ignores one alone, then the days unless
   all seven and the holiday count; `scheduleHint` only adds the local window for today, and nothing when the browser's
@@ -1417,7 +1417,7 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
   dashboard's format) and the CSV/JSON exports. The hourly Throughput chart is its own
   `x-data`: its `x-effect` passes `timeZone` to the chart's `setZone`, which redraws the SVG labels.
 - **Why:** before JFSHD-122 the failed-jobs card and the Bulk migration list, details and diagnostics printed UTC text
-  without a zone next to local times, and the Audit logs, recent activity and the Inbox's uncertain creations read
+  without a zone next to local times, and the Activity logs, recent activity and the Inbox's uncertain creations read
   SQLite text as browser time (off by the browser's UTC offset). A date filter or daily bucket that followed the switch would change what a query
   or a chart means while the server keeps counting UTC days.
 - **Check:** `src/tests/dashboardTimeZone.test.ts` (runs with `TZ=Asia/Kolkata`, so the two modes differ on a UTC CI
@@ -1440,7 +1440,7 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
   combination (`Ctrl+Shift+K` is Firefox's Web Console). It is a top-level dialog before
   the confirmation, never nested, and closes before it acts. Every entry calls an existing helper (`tab`,
   `openInboxRule`, `openInboxConnection`, `openLinksForPair`); Manual sync is `prefillManualSync`, which fills in the
-  form and focuses **Sync now**, and never calls `triggerManualSync` or sends a write. Its pair search uses its own
+  dialog and focuses **Run sync** for a supplied record, and never calls `triggerManualSync` or sends a write. Its pair search uses its own
   members (`paletteLinks`, `paletteSeq`, `paletteTimer`, never `linksRows` or `linksSeq`), waits 300 ms, sends nothing
   under two characters, and typing or closing bumps `paletteSeq`, so a late answer is dropped.
 - **Why:** `triggerManualSync` has no confirmation and its `MANUAL_SYNC` job bypasses the operating hours and the
@@ -1452,6 +1452,9 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
   sequenced search, each action's helper after the close, the prefill sending nothing, only GETs in the whole flow, no
   interval or watcher, the dialog order), `src/tests/dashboardConfirm.test.ts` (the confirmation is still the last
   dialog), `src/tests/dashboardWriteSafety.test.ts` (no new write, the exact watcher list).
+- **Rule:** keep the selected rule ID in an open Manual sync dialog if a background refresh removes it from the
+  eligible rules. Show that it is unavailable and require a new selection. Silently switching to Auto could send
+  the record to a different site. Check the background update case in `src/tests/dashboardConnections.test.ts`.
 - **Rule:** a `<select x-model>` whose options come from `<template x-for>` binds `:selected` on that option to the
   same model (`<option :value="st.name" :selected="st.name === row.jiraStatus">`). Static options need nothing.
 - **Why:** Alpine sets the select's value when the model changes, not when the loop renders or reorders its options.
@@ -1703,7 +1706,7 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
   five seconds after a Poll now), never from a new interval (§19). Per-rule counts are the sibling `summary` of
   `GET /api/integrations`, never fields on the rule objects: `toggleIntegration` posts a row back as it is and the wizard
   copies it. `summary.pendingJobs`/`failedJobs` count exactly what `deleteIntegration` deletes; keep the two queries
-  in step. The summary is reloaded when the Integrations tab is entered, and the delete question reloads it before it
+  in step. The summary is reloaded when the Sync rules tab is entered, and the delete question reloads it before it
   asks: counts shown as facts right before a destructive action must not be hours old, and a failed reload gives the
   uncounted wording, never the older numbers.
 - **Known remainders:** the dashboard's Next poll does not evaluate the operating hours (it shows "due" outside them; the
@@ -1767,7 +1770,7 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
   shows it as a disabled option that is never preselected.
 - **Rule:** the saved alert destinations (setting `notification_config`) are read the same way. `AppDatabase.getNotifications`
   throws `NotificationsUnreadableError` (`Alert destinations cannot be read, so no failure alert is sent: ` followed by the
-  key or the not-valid next step, both naming Discard on the Alerts tab) and writes nothing when the value is `enc:v1:`
+  key or the not-valid next step, both naming Discard on the Notifications tab) and writes nothing when the value is `enc:v1:`
   while no key is set, cannot be decrypted or parsed, or has another shape (an element that is not an object with a
   string `id`, a `webhookUrl` or an `apiKey` that is not a string). `AlertService.sendFailureAlert` never rejects: when the destinations
   cannot be loaded it logs the reason once (`console.error`, again only after they loaded in between) and returns false.
@@ -1775,8 +1778,8 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
   (one problem, area `alerts`) and the Inbox (system item `ALERTS_UNREADABLE`, severity error), also while paused.
   `GET /api/notifications` answers `{ notifications: [], unreadable: true, error }`, every other notification route 409 with
   the message (a `preHandler`, before anything is read or written; the destinations cannot become unreadable while the
-  service runs), and `POST /api/notifications/discard` replaces them with none (409 while they can be read). The Alerts tab
-  shows the message with `Discard saved destinations` and disables Add alert.
+  service runs), and `POST /api/notifications/discard` replaces them with none (409 while they can be read). The Notifications tab
+  shows the message with `Discard saved destinations` and disables Add destination.
 - **Why:** JFSHD-139: one connection whose configuration could not be read (the realistic trigger is removing
   `SETTINGS_ENCRYPTION_KEY`) threw out of the polling loop, so no later rule was polled; it made the jobs of its rule use
   their attempts and fail with an alert, and, through the same-site check, failed the creations, manual links, intent
@@ -1808,7 +1811,7 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
   item, also disabled and while paused, its job note, and its pairs and intents named), `src/tests/apiSurface.test.ts`
   (rule list, export, manual sync, links and delete with a corrupt row), `src/tests/dashboardPollNow.test.ts` (the
   invalid rows and their Delete), `src/tests/dashboardLinkStatus.test.ts`
-  (health area `rules` opens Integrations), `src/tests/dashboardInbox.test.ts` (the invalid branch of the rules group).
+  (health area `rules` opens Sync rules), `src/tests/dashboardInbox.test.ts` (the invalid branch of the rules group).
   JFSHD-142: `src/tests/connections.test.ts` (the list with unreadable rows in place and no `config`, the test 409; the
   replacement: the secret and type 400s and the confirmation 409 before any provider call, verification with the
   submitted secret only, the scoped-token cloud ID, and the concurrent repair, deletion and new records during
@@ -1818,10 +1821,10 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
   and Inbox item, also while paused; a sync handler keeping its own error), `src/tests/settingsEncryption.test.ts` (a new
   key after a lost one, the unread legacy rows not checked), `src/tests/dashboardConnections.test.ts` (the card, the
   replacement dialog, its request and confirmation, the pickers), `src/tests/dashboardAlerts.test.ts` (the reason, Add
-  alert disabled, the discard), `src/tests/dashboardWriteSafety.test.ts` (the replacement and discard requests and their
-  confirmations), `src/tests/dashboardInbox.test.ts` (`ALERTS_UNREADABLE` opens Alerts, the Alerts tab reloads on entry,
+  destination disabled, the discard), `src/tests/dashboardWriteSafety.test.ts` (the replacement and discard requests and their
+  confirmations), `src/tests/dashboardInbox.test.ts` (`ALERTS_UNREADABLE` opens Notifications, the Notifications tab reloads on entry,
   Edit connection opens the replacement dialog) and `src/tests/dashboardLinkStatus.test.ts` (health area `alerts` opens
-  Alerts). JFSHD-120: `src/tests/apiRulePreview.test.ts` (409 without the stored text and no provider call from both
+  Notifications). JFSHD-120: `src/tests/apiRulePreview.test.ts` (409 without the stored text and no provider call from both
   previews, the JQL test, the create screen and `/api/fresh/metadata`; 400 for an unreadable connection of the other type).
   A test that stores a broken value uses one V8 quotes (`SECRET-TOKEN-123`, `{"x":SECRET-FIELD`) and asserts that no
   output matches it.
@@ -1906,7 +1909,7 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
 - **Rule:** a pair, and the quick actions of a sub-task run, are named by the parent's record: a `SYNC_SUBTASK` run
   carries the sub-task's Jira key with the parent's ticket, so its key and URL never stand for the pair
   (`groupedRuns`, `logRecordKey`).
-- **Rule:** the history of a pair (the `runs` of `GET /api/links/:id/details` and its "Open in Audit logs") is the
+- **Rule:** the history of a pair (the `runs` of `GET /api/links/:id/details` and its "Open in Activity logs") is the
   indexed search of its Freshworks ticket under its rule (`q: '#<ticket>'` with `integrationId`): the ticket id stays
   when the Jira issue moves (`rekeyMovedJiraIssue`), and sub-task runs carry the parent's ticket. Never search the
   pair by `jira_key OR fresh_id`: SQLite answers it with a multi-index OR and a temporary B-tree that reads and sorts
@@ -2017,7 +2020,7 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
   `$nextTick` (`wizard-jira-transition-fields` is focusable the same way, `tabindex="-1"`, but no hint uses it yet).
   It sends no write and never a partial `POST /api/integrations` or `PUT /api/connections/:id`; the fix is the operator's whole-rule or
   whole-connection save (§22). A rule that is not loaded (deleted, or a row whose configuration cannot be parsed, §25)
-  or a connection that is not loaded opens the Integrations or Connections tab instead; nothing happens while a
+  or a connection that is not loaded opens the Sync rules or Connections tab instead; nothing happens while a
   dialog is open.
 - **Rule:** **Bypass mandatory fields** is mentioned only when the rule's Freshworks connection is Freshservice
   (`config.platform`) and the rule has it off: `FreshClient.updateTicket` sends `bypass_mandatory` only on Freshservice,
@@ -2041,7 +2044,7 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
   Jira connection; it does not say whether the rejected Freshworks update resolved or closed the ticket, so the resolve
   hint starts with "If this happened when the ticket was resolved or closed" and may show for a mandatory field on
   another update. The Freshworks `missing_field` and gateway 401 bodies are inferred, not taken from a live account
-  (verify with `npm run test:live:sandbox`). The dashboard's recent activity, the failed-jobs card and health problems
+  (verify with `npm run test:live:sandbox`). The dashboard's recent activity and health problems
   show no hints. A sub-task transition that is not available fails with the same `No Jira transition to status …`
   text, so the transition hint shows for it too; its wording therefore says that paths do not apply to sub-tasks.
 - **Check:** `src/tests/dashboardErrorHints.test.ts` (each code and non-matches, no provider text, the bypass only for

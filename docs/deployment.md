@@ -524,7 +524,7 @@ Nothing encrypted with a lost `SETTINGS_ENCRYPTION_KEY` can be decrypted again, 
 
 1. Leave `SETTINGS_ENCRYPTION_KEY` empty in `.env` and recreate the container (`docker compose up -d --force-recreate jira-freshservice-sync`). The service starts: rules whose connection cannot be read are skipped, and no failure alert is sent while the alert destinations cannot be read.
 2. On the **Connections** tab, use **Replace configuration** on every connection marked **Configuration cannot be read**, entering all its fields and the secret again (confirm only if it is the site its synced records came from), or delete the ones no rule uses. See [Configuration](configuration.md#21-connections).
-3. On the **Alerts** tab, click **Discard saved destinations**.
+3. On the **Notifications** tab, click **Discard saved destinations**.
 4. Put a new key in `.env` (and in the password manager) and recreate the container again. What was saved in steps 2 and 3 is stored in plaintext until this start encrypts it. Then add the alert destinations again.
 
 If the start in step 4 fails, a connection or the alert destinations still hold a value encrypted with the old key: go back to step 1. The legacy `jira_config` / `fresh_config` rows of earlier versions are not checked at startup and do not block it. Backups written with the old key still need it; after restoring one, repeat this procedure.
