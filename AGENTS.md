@@ -10,7 +10,8 @@ Self-hosted, enterprise-grade bidirectional synchronization engine between **Atl
 
 ## Planning Rule: Project Pitfalls (mandatory)
 
-- Before planning any non-trivial feature or fix that writes to Jira or Freshworks, read the **Planning checklist** at the top of [`docs/project-pitfalls.md`](docs/project-pitfalls.md) and the sections that [Where to Read](#where-to-read) lists for the area you change. Answer the checklist explicitly in the plan (echo loops, duplicates, lossy representations, visibility, recovery, concurrency). If an answer is uncertain, the plan must say how it will be verified.
+- Before planning any non-trivial feature or fix, read the sections of [`docs/project-pitfalls.md`](docs/project-pitfalls.md) that [Where to Read](#where-to-read) lists for the area you change.
+- If the change writes to Jira or Freshworks, also read the **Planning checklist** at the top of that file and answer it explicitly in the plan (echo loops, duplicates, lossy representations, visibility, recovery, concurrency). If an answer is uncertain, the plan must say how it will be verified.
 - Keep that file current without being asked: when a new pitfall or invariant is discovered — by the agent alone or together with the maintainer — add or update an entry (rule, why, how to check) in the same change.
 
 ---
