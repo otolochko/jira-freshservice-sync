@@ -344,6 +344,8 @@ test('server refuses to start with SETTINGS_ENCRYPTION_KEY_PREVIOUS but no SETTI
     const { code } = await exitWithin(server, 15_000);
     assert.notEqual(code, 0);
     assert.match(server.output, /SETTINGS_ENCRYPTION_KEY_PREVIOUS is set without SETTINGS_ENCRYPTION_KEY/);
+    // Only the refusal: the plaintext-storage warning belongs to a start that opens the database.
+    assert.doesNotMatch(server.output, /SETTINGS_ENCRYPTION_KEY is not set/);
     assert.doesNotMatch(server.output, /Sync server listening/);
     assert.ok(!fs.existsSync(path.join(server.dir, 'sync.db')), 'no database created');
     assert.ok(!server.output.includes(previousKey), 'encryption key must not be logged');

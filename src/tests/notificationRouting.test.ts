@@ -307,6 +307,15 @@ test('the legacy settings route keeps the routing of the first destination, drop
     assert.equal(after.signingSecretConfigured, false);
     assert.deepEqual(after.integrationIds, ['rule-a']);
     assert.equal(after.includeSystemAlerts, false);
+
+    // A caller that does pass routing replaces the stored one; the stored values only fill what it leaves out.
+    const legacy = { enabled: true, channel: 'GENERIC_WEBHOOK' as const, webhookUrl: HOOK, notifyOnFailure: true, notifyOnPermanentFailOnly: true };
+    f.db.setNotificationConfig({ ...legacy, integrationIds: ['rule-b'], includeSystemAlerts: true });
+    assert.deepEqual(f.db.getNotification(id)!.integrationIds, ['rule-b']);
+    assert.equal(f.db.getNotification(id)!.includeSystemAlerts, true);
+    f.db.setNotificationConfig({ ...legacy, includeSystemAlerts: false });
+    assert.deepEqual(f.db.getNotification(id)!.integrationIds, ['rule-b']);
+    assert.equal(f.db.getNotification(id)!.includeSystemAlerts, false);
   } finally { await f.close(); }
 });
 

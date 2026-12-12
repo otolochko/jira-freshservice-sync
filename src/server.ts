@@ -69,10 +69,11 @@ async function bootstrap() {
   }
 
   // Database & Services
+  const db = new AppDatabase(DB_PATH, { encryptionKey: process.env.SETTINGS_ENCRYPTION_KEY, previousEncryptionKey: process.env.SETTINGS_ENCRYPTION_KEY_PREVIOUS });
+  // After the open: a start refused for a previous key without a current one must not also report plaintext storage.
   if (!process.env.SETTINGS_ENCRYPTION_KEY?.trim()) {
     fastify.log.warn('SETTINGS_ENCRYPTION_KEY is not set; provider credentials are stored unencrypted');
   }
-  const db = new AppDatabase(DB_PATH, { encryptionKey: process.env.SETTINGS_ENCRYPTION_KEY, previousEncryptionKey: process.env.SETTINGS_ENCRYPTION_KEY_PREVIOUS });
   if (db.rotatedSecrets) {
     fastify.log.info({ reencrypted: db.rotatedSecrets }, 'Encryption key rotation complete: the stored credentials that were encrypted with SETTINGS_ENCRYPTION_KEY_PREVIOUS are now encrypted with SETTINGS_ENCRYPTION_KEY; remove SETTINGS_ENCRYPTION_KEY_PREVIOUS');
   } else if (db.rotatedSecrets === 0) {

@@ -1177,8 +1177,10 @@ export class AppDatabase {
   setNotificationConfig(config: NotificationConfig): void {
     this.db.transaction(() => {
       const existing = this.getNotifications()[0];
-      // The legacy body has no routing fields: the stored ones stay, or the destination would widen to every rule.
-      const { integrationIds, includeSystemAlerts } = existing ?? {};
+      // The legacy body has no routing fields: the stored ones fill what the caller leaves out, or the destination would
+      // widen to every rule. Routing the caller does pass wins.
+      const integrationIds = config.integrationIds ?? existing?.integrationIds;
+      const includeSystemAlerts = config.includeSystemAlerts ?? existing?.includeSystemAlerts;
       if (existing) this.updateNotification(existing.id, { ...config, name: existing.name, ...(integrationIds && { integrationIds }), ...(includeSystemAlerts !== undefined && { includeSystemAlerts }) });
       else if (config.webhookUrl.trim()) this.createNotification({ ...config, name: 'Failure alert notification' });
     })();
