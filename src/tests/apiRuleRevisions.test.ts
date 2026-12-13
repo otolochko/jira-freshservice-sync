@@ -200,6 +200,43 @@ test('a rollback whose revision differs from the current rule only before normal
   } finally { await f.close(); }
 });
 
+test('a rollback of a legacy snapshot omitting triggerFilters (or with blank optional text) onto a matching rule answers 409 and saves nothing', async () => {
+  const f = await fixture();
+  try {
+    await f.save({ id: 'r1', jiraProjectKey: 'TEST', jiraIssueType: 'Task', enabled: false, name: 'Rule' });
+    await f.save({ id: 'r1', jiraProjectKey: 'TEST', jiraIssueType: 'Task', enabled: false, name: 'Renamed' });
+    assert.deepEqual(f.db.getIntegration('r1')!.triggerFilters, { jiraFilters: [], freshFilters: [] });
+    // Sentinel timestamp so an accidental upsert within the same second would still change updatedAt.
+    f.raw.prepare("UPDATE integrations SET updated_at = '2020-01-01 00:00:00' WHERE id = 'r1'").run();
+    const updatedAt = f.db.getIntegration('r1')!.updatedAt;
+
+    // A legacy snapshot omitting triggerFilters matches a current rule that has the default empty triggerFilters.
+    const v1 = f.db.getIntegrationRevision('r1', 1)!.snapshot as unknown as Record<string, unknown>;
+    const legacyNoFilters: Record<string, unknown> = { ...v1, name: 'Renamed' };
+    delete legacyNoFilters.triggerFilters;
+    f.raw.prepare('UPDATE integration_revisions SET snapshot_json = ? WHERE integration_id = ? AND version = 1').run(JSON.stringify(legacyNoFilters), 'r1');
+
+    const response = await f.rollback('r1', 1);
+    assert.equal(response.statusCode, 409, response.body);
+    assert.equal(response.json().error, 'Revision 1 matches the current configuration');
+    assert.equal(f.db.currentRuleVersion('r1'), 2);
+    assert.equal(f.db.getIntegration('r1')!.updatedAt, updatedAt);
+
+    // Blank optional text fields that upsertIntegration stores as NULL also match an unset current rule.
+    const legacyBlankText: Record<string, unknown> = {
+      ...legacyNoFilters, freshTicketType: '', jiraCustomFieldForTicketId: '', freshCustomFieldForIssueKey: '',
+      filterJiraJql: '', workingHoursFrom: '', workingHoursTo: ''
+    };
+    f.raw.prepare('UPDATE integration_revisions SET snapshot_json = ? WHERE integration_id = ? AND version = 1').run(JSON.stringify(legacyBlankText), 'r1');
+
+    const blankResponse = await f.rollback('r1', 1);
+    assert.equal(blankResponse.statusCode, 409, blankResponse.body);
+    assert.equal(blankResponse.json().error, 'Revision 1 matches the current configuration');
+    assert.equal(f.db.currentRuleVersion('r1'), 2);
+    assert.equal(f.db.getIntegration('r1')!.updatedAt, updatedAt);
+  } finally { await f.close(); }
+});
+
 test('a rollback answers 404, 409 and 400 on the paths it cannot take', async () => {
   const f = await fixture();
   try {

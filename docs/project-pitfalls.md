@@ -2858,7 +2858,10 @@ docs/configuration.md §4.5 and §19 above.
 - **Rule (instance state stays):** the rule keeps its id, `createdAt`, current `jiraConnectionId`,
   `freshConnectionId` and `enabled`; everything else comes from the snapshot. A snapshot equal to the stored rule
   (those aside) after normalisation (the built rule is compared, not the raw snapshot) is refused with 409 rather than
-  saved.
+  saved. `buildIntegrationRule` must therefore match `upsertIntegration` / `mapIntegrationRow` storage defaults and
+  normalisations (such as `{ jiraFilters: [], freshFilters: [] }` when `triggerFilters` is omitted, and `undefined` for
+  blank optional text columns), otherwise a legacy snapshot sees a phantom diff before save and answers 200 without
+  recording a revision.
 - **Rule (nothing remote is undone):** a rollback writes only the local rule. Pairs replay the restored mappings
   through their mapping signatures at their next sync, like after an edit; everything already written to Jira or
   Freshworks stays. Every text that offers a restore says so (the confirmation's impact lines, the docs).
