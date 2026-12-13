@@ -2849,15 +2849,16 @@ Rule history with rollback and the admin audit log (JFSHD-127). Routes: docs/api
 `GET /api/audit/admin`); tables: docs/database.md §3.15, §3.16; behaviour: docs/sync-engine.md §18; dashboard:
 docs/configuration.md §4.5 and §19 above.
 
-- **Rule (one write path):** a rollback builds a complete body from the revision's snapshot (the settings the snapshot
-  does not have are sent as explicit `null` or `''`, because an omitted key keeps the stored value), validates it with
-  `integrationSchema` and saves it through `saveRule` in `src/routes/api.ts`, the same function as
+- **Rule (one write path):** a rollback validates the revision's snapshot with `integrationSchema`, builds the rule
+  from it with `buildIntegrationRule(body, null)` (never with the stored rule: its fallbacks would keep stored values of
+  settings the snapshot does not have, such as `triggerFilters` of a legacy `BASELINE`) and saves it through `saveRule` in `src/routes/api.ts`, the same function as
   `POST /api/integrations`: connection types, an enabled rule's connections, the link, busy and creation-intent guards,
   `initializeMappingSignatures` of the rule as stored *before* the save, then `saveIntegration`, with no `await` between
   the guards and the write. Never write the rule row, or the revision, any other way.
 - **Rule (instance state stays):** the rule keeps its id, `createdAt`, current `jiraConnectionId`,
   `freshConnectionId` and `enabled`; everything else comes from the snapshot. A snapshot equal to the stored rule
-  (those aside) is refused with 409 rather than recorded.
+  (those aside) after normalisation (the built rule is compared, not the raw snapshot) is refused with 409 rather than
+  saved.
 - **Rule (nothing remote is undone):** a rollback writes only the local rule. Pairs replay the restored mappings
   through their mapping signatures at their next sync, like after an edit; everything already written to Jira or
   Freshworks stays. Every text that offers a restore says so (the confirmation's impact lines, the docs).
@@ -2877,8 +2878,9 @@ docs/configuration.md §4.5 and §19 above.
   refused ones included. Every non-GET route is either in `AUDITED_ROUTES` (action and resource type) or in
   `READ_ONLY_POSTS`; a new route must be added to one of them (a test enumerates the registered routes). Summaries are
   built by the handler with `auditDetails` from allowlisted fields only: never `req.body`, never an email, token, API
-  key, webhook URL or signing secret (a secret only as `set`, `replaced` or `kept`). The hook never throws and never
-  changes the response.
+  key, webhook URL or signing secret (a secret only as `set`, `replaced`, `kept` or `cleared`; a destination's from what
+  the write stored, never from the request, whose blank or ignored fields would read as kept or set). The hook never
+  throws and never changes the response.
 - **Rule (the actor is never the cookie):** a session's actor is `session:` and the first 8 hex characters of its
   `token_hash` (`adminActor`), never any part of the raw cookie; bearer requests are `management-token`. Rule revisions
   record the same string. A failed login and requests refused by the authentication hook are not recorded, and a
@@ -2919,9 +2921,9 @@ docs/configuration.md §4.5 and §19 above.
     update shows `integrationIds` and `includeSystemAlerts` as the update applies them (the body's, else the stored
     ones).
   - A run carries the version read when its handler resolved the rule: entries written earlier in the run, the
-    historical migration's own start and finish entries, and log rows written before the upgrade have none, and a
-    run's `ruleVersion` is that of its first entry that has one (a retry after a rule change shows the newer version on
-    its own entries).
+    historical migration's own start and finish entries, and log rows written before the upgrade have none. A run's
+    `ruleVersion` is that of its newest entry that has one, so of the latest attempt that resolved the rule (a retry
+    after a rule change shows the newer version); each entry keeps its own attempt's.
   - Rule changes made while running an earlier version (after a rollback of the software, see CHANGELOG) record no
     revision; the next save compares with the last revision recorded before. Restoring a database backup (§15) also
     brings back the history and audit log as they were then.

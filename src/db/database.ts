@@ -406,7 +406,9 @@ function summarizeLogRun(runId: string, status: SyncLogStatus, attempts: number,
     action: record.action,
     direction: entries.find(entry => entry.direction)?.direction,
     integrationId: record.integrationId ?? entries.find(entry => entry.integrationId)?.integrationId,
-    ruleVersion: entries.find(entry => entry.ruleVersion !== undefined)?.ruleVersion,
+    // The newest version a run's attempt used, like status and message come from the latest attempt: a retry can run
+    // after the rule changed, and an attempt that ended before resolving the rule has none.
+    ruleVersion: [...entries].reverse().find(entry => entry.ruleVersion !== undefined)?.ruleVersion,
     jiraKey: record.jiraKey ?? entries.find(entry => entry.jiraKey)?.jiraKey,
     freshId: record.freshId ?? entries.find(entry => entry.freshId)?.freshId,
     message: headline.message,

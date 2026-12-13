@@ -1010,9 +1010,10 @@ export async function apiRoutes(
 
   fastify.post('/settings/notifications', readableNotifications, async (req: FastifyRequest, reply: FastifyReply) => {
     const body = req.body as NotificationConfig;
-    auditDetails(req, { summary: { channel: body.channel, enabled: Boolean(body.enabled), webhookUrl: (body.webhookUrl || '').trim() ? 'replaced' : 'kept' } });
+    const before = db.getNotificationConfig();
+    auditDetails(req, { summary: { channel: body.channel, enabled: Boolean(body.enabled) } });
     // An empty URL keeps the stored one: the dashboard never receives it back.
-    const webhookUrl = (body.webhookUrl || '').trim() || db.getNotificationConfig()?.webhookUrl || '';
+    const webhookUrl = (body.webhookUrl || '').trim() || before?.webhookUrl || '';
     if (body.enabled && !webhookUrl) {
       return reply.code(400).send({ error: 'Webhook URL is required when notifications are enabled' });
     }
@@ -1026,6 +1027,7 @@ export async function apiRoutes(
     });
 
     alertService.refreshDestinations();
+    auditDetails(req, { summary: notificationSecretsAudit(before, db.getNotificationConfig()) });
     return { success: true };
   });
 
@@ -1093,12 +1095,23 @@ export async function apiRoutes(
       .type('application/vnd.sqlite3').send(fs.createReadStream(file));
   });
 
-  /** Audit summary of a destination write: name, channel, enabled and routing; each secret only as set, replaced or kept. */
-  const notificationAudit = (body: Pick<NotificationConfig, 'channel' | 'enabled' | 'integrationIds' | 'includeSystemAlerts'> & { name?: string },
-    secrets: Record<'webhookUrl' | 'apiKey' | 'signingSecret', 'set' | 'replaced' | 'kept' | undefined>) => ({
-    name: body.name, channel: body.channel, enabled: body.enabled, integrationIds: body.integrationIds, includeSystemAlerts: body.includeSystemAlerts,
-    ...Object.fromEntries(Object.entries(secrets).filter(([, state]) => state !== undefined))
+  /** Audit summary of a destination write: name, channel, enabled and routing. Never a secret. */
+  const notificationAudit = (body: Pick<NotificationConfig, 'channel' | 'enabled' | 'integrationIds' | 'includeSystemAlerts'> & { name?: string }) => ({
+    name: body.name, channel: body.channel, enabled: body.enabled, integrationIds: body.integrationIds, includeSystemAlerts: body.includeSystemAlerts
   });
+
+  /**
+   * Each secret of a destination as the write stored it, compared with the stored destination before: `set`, `replaced`,
+   * `kept` or `cleared` (absent when it had none and has none). Taken from the stored values, not the request, so a
+   * secret the channel ignores or drops is never reported as set or kept. Never the value.
+   */
+  const notificationSecretsAudit = (before: NotificationConfig | null, after: NotificationConfig | null) => Object.fromEntries(
+    (['webhookUrl', 'apiKey', 'signingSecret'] as const).flatMap(key => {
+      const previous = before?.[key] || '';
+      const next = after?.[key] || '';
+      const state = next ? (!previous ? 'set' : next === previous ? 'kept' : 'replaced') : previous ? 'cleared' : null;
+      return state ? [[key, state]] : [];
+    }));
 
   fastify.get('/notifications', async () => {
     const unreadable = db.notificationsReadError();
@@ -1121,20 +1134,19 @@ export async function apiRoutes(
 
   fastify.post('/notifications', readableNotifications, async (req, reply) => {
     const { apiKey, opsgenieRegion, signingSecret, ...body } = req.body as NotificationConfig & { name: string };
-    auditDetails(req, { summary: notificationAudit(body, { webhookUrl: body.webhookUrl ? 'set' : undefined, apiKey: apiKey ? 'set' : undefined,
-      signingSecret: signingSecret ? 'set' : undefined }) });
+    auditDetails(req, { summary: notificationAudit(body) });
     if (body.channel === 'OPSGENIE') {
       if (!apiKey) return reply.code(400).send({ error: 'Opsgenie API key is required' });
       const notification = db.createNotification({ ...body, webhookUrl: '', apiKey, opsgenieRegion: opsgenieRegion ?? 'US' });
       alertService.refreshDestinations();
-      auditDetails(req, { resourceId: notification.id });
+      auditDetails(req, { resourceId: notification.id, summary: notificationSecretsAudit(null, notification) });
       return reply.code(201).send(safeNotification(notification));
     }
     if (!body.webhookUrl) return reply.code(400).send({ error: 'Webhook URL is required' });
     // Only a generic webhook is signed: no other channel ever stores the secret.
     const notification = db.createNotification({ ...body, ...(body.channel === 'GENERIC_WEBHOOK' && signingSecret && { signingSecret }) });
     alertService.refreshDestinations();
-    auditDetails(req, { resourceId: notification.id });
+    auditDetails(req, { resourceId: notification.id, summary: notificationSecretsAudit(null, notification) });
     return reply.code(201).send(safeNotification(notification));
   });
 
@@ -1146,9 +1158,7 @@ export async function apiRoutes(
     // fields (a dashboard loaded before the upgrade, a script) must not widen a destination to every rule.
     body.integrationIds ??= existing.integrationIds;
     body.includeSystemAlerts ??= existing.includeSystemAlerts;
-    // Only whether each secret was replaced or kept; whether a kept one still applies follows the channel rules below.
-    auditDetails(req, { summary: notificationAudit(body, { webhookUrl: body.webhookUrl ? 'replaced' : existing.webhookUrl ? 'kept' : undefined,
-      apiKey: apiKey ? 'replaced' : existing.apiKey ? 'kept' : undefined, signingSecret: signingSecret ? 'replaced' : existing.signingSecret ? 'kept' : undefined }) });
+    auditDetails(req, { summary: notificationAudit(body) });
     let update: NotificationConfig & { name: string };
     if (body.channel === 'OPSGENIE') {
       // A blank key keeps the stored one, but only from an Opsgenie destination: a type change never carries a secret over.
@@ -1166,6 +1176,7 @@ export async function apiRoutes(
     }
     const notification = db.updateNotification(existing.id, update) as AlertNotification;
     alertService.refreshDestinations();
+    auditDetails(req, { summary: notificationSecretsAudit(existing, notification) });
     return safeNotification(notification);
   });
 
@@ -1735,23 +1746,18 @@ export async function apiRoutes(
     if (!revision.snapshot) return reply.code(409).send({ error: `Revision ${version} has no stored configuration and cannot be restored` });
     const { id: _id, createdAt: _created, updatedAt: _updated, ...snapshot } = revision.snapshot as RuleSnapshot & { createdAt?: string; updatedAt?: string };
     const instance = { jiraConnectionId: current.jiraConnectionId ?? null, freshConnectionId: current.freshConnectionId ?? null, enabled: current.enabled };
-    // A complete body: a setting the revision does not have is cleared explicitly, since an absent key keeps the stored value.
-    const body = {
-      titleTemplates: null, commentHeaderTemplates: null, labelTagFilter: null, scheduleTimezone: null, workingDays: null, holidayDates: null,
-      workingHoursFrom: '', workingHoursTo: '',
-      ...Object.fromEntries(Object.entries(snapshot).filter(([, value]) => value !== null && value !== undefined)),
-      ...instance, id: integrationId
-    };
+    const body = { ...Object.fromEntries(Object.entries(snapshot).filter(([, value]) => value !== null && value !== undefined)), ...instance, id: integrationId };
     const parsed = integrationSchema.safeParse(body);
     if (!parsed.success) {
       const details = validationDetails(parsed.error);
       return reply.code(400).send({ error: `Revision ${version} cannot be restored: ${parsed.error.issues[0]?.message ?? 'invalid configuration'}`, details });
     }
-    const { createdAt: _c, updatedAt: _u, ...currentSnapshot } = current;
-    if (diffRuleSnapshots({ ...revision.snapshot, ...instance }, currentSnapshot).length === 0) {
+    // Built as a new rule, so nothing falls back to the stored one: a setting the revision does not have is cleared or
+    // takes its default. Compared after normalisation, as the save that records the revision compares it.
+    const rule = { ...buildIntegrationRule(parsed.data as Parameters<typeof buildIntegrationRule>[0], null), createdAt: current.createdAt };
+    if (diffRuleSnapshots(rule, current).length === 0) {
       return reply.code(409).send({ error: `Revision ${version} matches the current configuration` });
     }
-    const rule = buildIntegrationRule(parsed.data as Parameters<typeof buildIntegrationRule>[0], current);
     const changeNote = (req.body as { changeNote?: string } | undefined)?.changeNote;
     const result = saveRule(rule, current, { actor: actorOf(req), kind: 'ROLLBACK', note: changeNote ?? null, restoredVersion: version });
     if (!result.ok) return reply.code(result.status).send({ error: result.error });

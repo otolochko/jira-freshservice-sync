@@ -208,6 +208,32 @@ test('a run is stamped with the rule revision it used', async () => {
   } finally { db.close(); }
 });
 
+test('a run retried after a rule change reports the revision of its latest attempt, as its status and message do', async () => {
+  const db = new AppDatabase(':memory:');
+  try {
+    db.saveIntegration(rule());
+    await withLogRun({ runId: 'run-1' }, async () => {
+      stampRunRuleVersion(db, 'rule-1');
+      db.addLog({ id: 'a1', integrationId: 'rule-1', triggerSource: 'POLLING', action: 'UPDATE_TICKET', status: 'FAILED', message: 'first try', error: 'boom' });
+    });
+    db.saveIntegration(rule({ name: 'Fixed' }));
+    await withLogRun({ runId: 'run-1' }, async () => {
+      stampRunRuleVersion(db, 'rule-1');
+      db.addLog({ id: 'a2', integrationId: 'rule-1', triggerSource: 'POLLING', action: 'UPDATE_TICKET', status: 'SUCCESS', message: 'second try' });
+    });
+    const run = db.getLogRun('run-1')!;
+    assert.deepEqual([run.attempts, run.status, run.message, run.ruleVersion], [2, 'SUCCESS', 'second try', 2]);
+    assert.deepEqual(run.entries.map(entry => entry.ruleVersion), [1, 2]);
+    // An attempt that ends before it resolves the rule has no version: the newest one an earlier attempt used is shown.
+    db.saveIntegration(rule({ name: 'Three' }));
+    await withLogRun({ runId: 'run-1' }, async () => {
+      db.addLog({ id: 'a3', integrationId: 'rule-1', triggerSource: 'POLLING', action: 'UPDATE_TICKET', status: 'FAILED', message: 'third try', error: 'no connection' });
+    });
+    const retried = db.getLogRun('run-1')!;
+    assert.deepEqual([retried.attempts, retried.message, retried.ruleVersion], [3, 'third try', 2]);
+  } finally { db.close(); }
+});
+
 test('the sync handlers stamp their runs with the revision of the rule they resolved', async () => {
   const s = createSyncScenario('freshservice', 'Incident');
   try {

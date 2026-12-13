@@ -98,7 +98,7 @@ export function adminAuditPart(api: ApiClient) {
           // Shown in the list rather than as a notice: the 4-second refresh would repeat a notice.
           let reason = 'HTTP ' + res.status;
           try { reason = (await res.json()).error || reason; } catch (_e) { /* not JSON */ }
-          this.adminAuditError = 'Admin changes could not be loaded: ' + reason + '.';
+          if (seq === this.adminAuditSeq) this.adminAuditError = 'Admin changes could not be loaded: ' + reason + '.';
           return;
         }
         const data: AdminAuditPage = await res.json();

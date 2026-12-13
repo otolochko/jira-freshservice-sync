@@ -278,6 +278,27 @@ test('an answer for older filters is dropped', async () => {
   assert.equal(d.app.adminAuditLoading, false);
 });
 
+test('an error answer for older filters is dropped, even when it arrives while its body is read', async () => {
+  let release!: () => void;
+  const held = new Promise<void>(resolve => { release = resolve; });
+  const d = dashboard({ hash: '#logs?view=admin' });
+  await d.app.init();
+  // The error's body is still being read when the filters change.
+  d.context.apiRequest = async (url: string) => url.includes('actor=old')
+    ? { ok: false, status: 500, json: async () => { await held; return { error: 'stale failure' }; } }
+    : { ok: true, status: 200, json: async () => ({ entries: [], nextCursor: null }) };
+  d.app.adminAuditForm.actor = 'old';
+  d.app.applyAdminAuditFilters();
+  await flush();
+  d.app.adminAuditForm.actor = 'new';
+  d.app.applyAdminAuditFilters();
+  await flush();
+  release();
+  await flush();
+  assert.equal(d.app.adminAuditQuery, 'actor=new');
+  assert.equal(d.app.adminAuditError, '');
+});
+
 test('back and forward switch between the views and load the list the URL shows', async () => {
   const d = dashboard({ hash: '#logs' });
   await d.app.init();

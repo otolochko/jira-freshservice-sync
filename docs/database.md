@@ -659,7 +659,7 @@ The admin audit log (JFSHD-127): one row per authenticated mutation request to t
 | `action` | `TEXT` | `NOT NULL` | *None* | Stable dotted action of the route (`integration.save`, `connection.update`, ...; `AUDITED_ROUTES`). |
 | `resource_type` | `TEXT` | `NULL` | `NULL` | `integration`, `connection`, `notification`, `settings`, ... |
 | `resource_id` | `TEXT` | `NULL` | `NULL` | The `:id` path parameter, or the id a create generated. |
-| `diff_summary` | `TEXT` | `NULL` | `NULL` | JSON of an allowlisted summary built by the handler (`auditDetails`), never the request body and never a secret (secrets only as `set`, `replaced` or `kept`). |
+| `diff_summary` | `TEXT` | `NULL` | `NULL` | JSON of an allowlisted summary built by the handler (`auditDetails`), never the request body and never a secret (secrets only as `set`, `replaced`, `kept` or `cleared`). |
 | `outcome` | `INTEGER` | `NOT NULL` | *None* | HTTP status code of the response. |
 | `ip_address` | `TEXT` | `NULL` | `NULL` | `req.ip` (follows `TRUST_PROXY`); informative, not proof. |
 | `created_at` | `DATETIME` | `NULL` | `CURRENT_TIMESTAMP` | Same text format as `sync_logs.created_at`; the `from`/`to` filters compare it directly. |

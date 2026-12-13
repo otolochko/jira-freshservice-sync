@@ -613,7 +613,7 @@ export interface SyncLogRun {
   action: SyncLog['action'];
   direction?: SyncLog['direction'];
   integrationId?: string;
-  /** The rule revision the run used (its first entry that has one). */
+  /** The rule revision the run used: that of its newest entry that has one (the latest attempt that resolved the rule). */
   ruleVersion?: number;
   jiraKey?: string;
   freshId?: number;

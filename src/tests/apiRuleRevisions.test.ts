@@ -122,7 +122,9 @@ test('a rollback restores the complete configuration, keeps connections and on/o
     const second = addConnections(f.db);
     await f.save({ ...base, ...second, enabled: true, name: 'Changed', direction: 'BIDIRECTIONAL', titleTemplates: { freshSubject: '[{{jiraKey}}] {{summary}}' },
       commentHeaderTemplates: { freshNote: false }, labelTagFilter: { mode: 'ALLOW', patterns: ['x'] }, workingHoursFrom: '08:00', workingHoursTo: '18:00',
-      scheduleTimezone: 'Europe/Kyiv', workingDays: [1, 2, 3], holidayDates: ['2026-12-25'] });
+      scheduleTimezone: 'Europe/Kyiv', workingDays: [1, 2, 3], holidayDates: ['2026-12-25'],
+      triggerFilters: { jiraFilters: { all: [{ field: 'summary', operator: 'CONTAINS', value: 'urgent' }] } },
+      linkedSweep: { activeIntervalMinutes: 5 } });
     const before = f.db.getIntegration('r1')!;
     assert.equal(before.workingHoursFrom, '08:00');
 
@@ -135,6 +137,8 @@ test('a rollback restores the complete configuration, keeps connections and on/o
     for (const key of ['titleTemplates', 'commentHeaderTemplates', 'labelTagFilter', 'workingHoursFrom', 'workingHoursTo', 'scheduleTimezone', 'workingDays', 'holidayDates'] as const) {
       assert.equal(restored[key], undefined, key);
     }
+    const v1 = f.db.getIntegrationRevision('r1', 1)!.snapshot!;
+    assert.deepEqual([restored.triggerFilters, restored.linkedSweep], [v1.triggerFilters, v1.linkedSweep]);
     // Instance state stays as it is now.
     assert.deepEqual([restored.jiraConnectionId, restored.freshConnectionId, restored.enabled], [second.jiraConnectionId, second.freshConnectionId, true]);
     assert.equal(restored.createdAt, before.createdAt);
@@ -153,6 +157,46 @@ test('a rollback restores the complete configuration, keeps connections and on/o
     assert.equal(again.statusCode, 409);
     assert.equal(again.json().error, 'Revision 1 matches the current configuration');
     assert.equal(f.db.currentRuleVersion('r1'), 3);
+  } finally { await f.close(); }
+});
+
+test('a rollback to a revision recorded without a setting gives it the default, never the value stored now', async () => {
+  const f = await fixture();
+  try {
+    await f.save({ id: 'r1', jiraProjectKey: 'TEST', jiraIssueType: 'Task', enabled: false, name: 'Rule' });
+    // A BASELINE of a rule from before trigger filters and linked sweeps: its row had neither, so the snapshot has neither.
+    const v1 = f.db.getIntegrationRevision('r1', 1)!.snapshot as unknown as Record<string, unknown>;
+    const { triggerFilters: _filters, linkedSweep: _sweep, ...legacy } = v1;
+    f.raw.prepare('UPDATE integration_revisions SET snapshot_json = ? WHERE integration_id = ? AND version = 1').run(JSON.stringify(legacy), 'r1');
+    await f.save({ id: 'r1', jiraProjectKey: 'TEST', jiraIssueType: 'Task', enabled: false, name: 'Filtered',
+      triggerFilters: { jiraFilters: [{ field: 'summary', operator: 'CONTAINS', value: 'urgent' }] }, linkedSweep: { activeIntervalMinutes: 5 } });
+
+    const response = await f.rollback('r1', 1);
+    assert.equal(response.statusCode, 200, response.body);
+    const restored = f.db.getIntegration('r1')!;
+    assert.equal(restored.name, 'Rule');
+    assert.deepEqual(restored.triggerFilters, { jiraFilters: [], freshFilters: [] });
+    assert.deepEqual(restored.linkedSweep, v1.linkedSweep);
+  } finally { await f.close(); }
+});
+
+test('a rollback whose revision differs from the current rule only before normalisation answers 409 and saves nothing', async () => {
+  const f = await fixture();
+  try {
+    await f.save({ id: 'r1', jiraProjectKey: 'TEST', jiraIssueType: 'Task', enabled: false, name: 'Rule' });
+    await f.save({ id: 'r1', jiraProjectKey: 'TEST', jiraIssueType: 'Task', enabled: false, name: 'Renamed' });
+    // A v1 written before linked sweeps existed: without the setting, a save gives it the defaults the rule has now.
+    const v1 = f.db.getIntegrationRevision('r1', 1)!.snapshot as unknown as Record<string, unknown>;
+    const legacy: Record<string, unknown> = { ...v1, name: 'Renamed' };
+    delete legacy.linkedSweep;
+    f.raw.prepare('UPDATE integration_revisions SET snapshot_json = ? WHERE integration_id = ? AND version = 1').run(JSON.stringify(legacy), 'r1');
+    const updatedAt = f.db.getIntegration('r1')!.updatedAt;
+
+    const response = await f.rollback('r1', 1);
+    assert.equal(response.statusCode, 409, response.body);
+    assert.equal(response.json().error, 'Revision 1 matches the current configuration');
+    assert.equal(f.db.currentRuleVersion('r1'), 2);
+    assert.equal(f.db.getIntegration('r1')!.updatedAt, updatedAt);
   } finally { await f.close(); }
 });
 

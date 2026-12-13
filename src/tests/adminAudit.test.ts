@@ -258,3 +258,55 @@ for (const encrypted of [false, true]) {
     } finally { await f.close(); }
   });
 }
+
+test('a destination write records each secret as the write stored it: a secret its channel drops is cleared, never kept or set', async () => {
+  const f = await fixture();
+  try {
+    const call = async (method: 'POST' | 'PUT', url: string, payload: unknown, expected = 200) => {
+      const response = await f.app.inject({ method, url, headers: admin, payload: payload as object });
+      assert.equal(response.statusCode, expected, `${method} ${url}: ${response.body}`);
+      return response.json();
+    };
+    const summaryOf = async (action: string, id?: string) =>
+      (await f.all()).find(entry => entry.action === action && (id === undefined || entry.resourceId === id))?.summary;
+    const generic = { name: 'Hook', enabled: true, channel: 'GENERIC_WEBHOOK', webhookUrl: SECRETS.webhook, signingSecret: SECRETS.signingSecret };
+
+    // Secrets a new destination's channel does not use are ignored, so they are not "set".
+    const slack = await call('POST', '/api/notifications', { name: 'Slack', enabled: true, channel: 'SLACK', webhookUrl: SECRETS.webhook, signingSecret: SECRETS.signingSecret, apiKey: SECRETS.opsgenieKey }, 201);
+    assert.deepEqual(await summaryOf('notification.create', slack.id), { name: 'Slack', channel: 'SLACK', enabled: true, webhookUrl: 'set' });
+    const ops = await call('POST', '/api/notifications', { name: 'Ops', enabled: true, channel: 'OPSGENIE', apiKey: SECRETS.opsgenieKey, webhookUrl: SECRETS.webhook }, 201);
+    assert.deepEqual(await summaryOf('notification.create', ops.id), { name: 'Ops', channel: 'OPSGENIE', enabled: true, apiKey: 'set' });
+
+    // A channel change with blank fields: the URL is kept only for the same channel, the signing secret only for a generic webhook.
+    const hook = await call('POST', '/api/notifications', generic, 201);
+    await call('PUT', `/api/notifications/${hook.id}`, { ...generic, channel: 'SLACK', webhookUrl: '', signingSecret: '' }, 400);
+    assert.deepEqual(await summaryOf('notification.update', hook.id), { name: 'Hook', channel: 'SLACK', enabled: true });
+    await call('PUT', `/api/notifications/${hook.id}`, { ...generic, channel: 'SLACK', webhookUrl: SECRETS.webhook2, signingSecret: '' });
+    assert.deepEqual(await summaryOf('notification.update', hook.id), { name: 'Hook', channel: 'SLACK', enabled: true, webhookUrl: 'replaced', signingSecret: 'cleared' });
+    await call('PUT', `/api/notifications/${hook.id}`, { name: 'Hook', enabled: true, channel: 'OPSGENIE', apiKey: SECRETS.opsgenieKey, webhookUrl: '' });
+    assert.deepEqual(await summaryOf('notification.update', hook.id), { name: 'Hook', channel: 'OPSGENIE', enabled: true, webhookUrl: 'cleared', apiKey: 'set' });
+    await call('PUT', `/api/notifications/${hook.id}`, { name: 'Hook', enabled: true, channel: 'OPSGENIE', apiKey: '' });
+    assert.deepEqual(await summaryOf('notification.update', hook.id), { name: 'Hook', channel: 'OPSGENIE', enabled: true, apiKey: 'kept' });
+  } finally { await f.close(); }
+});
+
+test('the legacy notification setting records the first destination\'s secrets as it stored them', async () => {
+  const f = await fixture();
+  try {
+    const legacy = async (payload: Record<string, unknown>, expected = 200) => {
+      const response = await f.app.inject({ method: 'POST', url: '/api/settings/notifications', headers: admin, payload });
+      assert.equal(response.statusCode, expected, response.body);
+      return (await f.all()).find(entry => entry.action === 'settings.notifications.update')?.summary;
+    };
+    // Nothing stored and nothing sent: nothing is created, so no secret is reported.
+    assert.deepEqual(await legacy({ enabled: false, channel: 'SLACK', webhookUrl: '' }), { channel: 'SLACK', enabled: false });
+    assert.deepEqual(await legacy({ enabled: true, channel: 'SLACK', webhookUrl: '' }, 400), { channel: 'SLACK', enabled: true });
+    const hook = await f.app.inject({ method: 'POST', url: '/api/notifications', headers: admin,
+      payload: { name: 'Hook', enabled: true, channel: 'GENERIC_WEBHOOK', webhookUrl: SECRETS.webhook, signingSecret: SECRETS.signingSecret } });
+    assert.equal(hook.statusCode, 201, hook.body);
+    // A blank URL keeps the stored one; the legacy body never keeps a signing secret.
+    assert.deepEqual(await legacy({ enabled: true, channel: 'GENERIC_WEBHOOK', webhookUrl: '' }),
+      { channel: 'GENERIC_WEBHOOK', enabled: true, webhookUrl: 'kept', signingSecret: 'cleared' });
+    assert.deepEqual(await legacy({ enabled: true, channel: 'SLACK', webhookUrl: SECRETS.webhook2 }), { channel: 'SLACK', enabled: true, webhookUrl: 'replaced' });
+  } finally { await f.close(); }
+});
