@@ -407,7 +407,7 @@ test('a pair whose cross-reference fields name each other is linked', async t =>
   }
 });
 
-test('one-sided evidence and two proven counterparts need manual review and link nothing', async t => {
+test('one-sided evidence and two named counterparts need manual review and link nothing', async t => {
   const f = await createFixture(t);
   try {
     f.world.issue('TEST-1');
@@ -429,7 +429,7 @@ test('one-sided evidence and two proven counterparts need manual review and link
     const outcomes = f.outcomes();
     assert.deepEqual(outcomes.filter(o => o.outcome === 'CONFLICT').map(o => [o.status, o.message, o.jiraKey, o.freshId]), [
       ['SKIPPED', 'Reconcile: needs manual review: Jira TEST-1 has one-sided evidence (names Freshworks #42)', 'TEST-1', null],
-      ['SKIPPED', 'Reconcile: needs manual review: Jira TEST-2 has several proven counterparts (Freshworks #43, Freshworks #44)', 'TEST-2', null],
+      ['SKIPPED', 'Reconcile: needs manual review: Jira TEST-2 names several counterparts (Freshworks #43, Freshworks #44)', 'TEST-2', null],
       ['SKIPPED', 'Reconcile: needs manual review: Jira TEST-3 has one-sided evidence (names Freshworks #45)', 'TEST-3', null]
     ]);
     // The partners of the conflicting issue are not linked on their own; #42 has no evidence of its own; #45, which
@@ -467,22 +467,72 @@ for (const direction of ['BIDIRECTIONAL', 'JIRA_TO_FRESH'] as const) {
   });
 }
 
-test('a partner decided with a candidate that links another record is still examined by the Freshworks pass', async t => {
+test('a candidate proven with one counterpart that also names another is a conflict; counterparts naming it back are covered', async t => {
   const f = await createFixture(t, [baseRule('rule-1', { freshCustomFieldForIssueKey: 'cf_jira_key' })]);
   try {
     f.world.issue('TEST-1');
     f.world.ticket(41);
     f.world.ticket(42, { ticket: { custom_fields: { cf_jira_key: 'TEST-1' } } });
+    f.world.ticket(43);
     f.world.pair('TEST-1', 41);
     // A token of an older pairing whose note on #42 is gone.
     f.world.issues.get('TEST-1')!.comments.push(pairingComment('rule-1', crypto.randomUUID(), 42));
+    // #43 names TEST-1 back but has a bot note of its own that is not recognised: it is reported on its own.
+    f.world.pair('TEST-1', 43);
+    f.world.tickets.get(43)!.conversations.push({ ...pairingNote('rule-1', crypto.randomUUID(), 'TEST-1'), body: 'edited [###jira-sync-hub:x', body_text: 'edited [###jira-sync-hub:x' });
     const task = await f.run();
     assertNoWrites(f);
-    assert.deepEqual(f.links().map(link => [link.jira_issue_key, link.fresh_ticket_id]), [['TEST-1', 41]]);
+    // TEST-1 is proven with #41 alone, yet it names three tickets that exist: nothing is linked.
+    assert.deepEqual(f.links(), []);
     assert.deepEqual(f.outcomes().map(o => [o.outcome, o.message]), [
-      ['CONFLICT', 'Reconcile: needs manual review: Freshworks #42 has one-sided evidence (names Jira TEST-1)']
+      ['CONFLICT', 'Reconcile: needs manual review: Jira TEST-1 names several counterparts (Freshworks #41, Freshworks #42, Freshworks #43)'],
+      ['CONFLICT', 'Reconcile: needs manual review: Freshworks #43 has a pairing comment that is not recognised']
     ]);
-    assert.deepEqual([task.totalItems, task.successItems, task.failedItems], [2, 1, 1]);
+    assert.deepEqual([task.totalItems, task.successItems, task.failedItems], [2, 0, 2]);
+  } finally {
+    await f.close();
+  }
+});
+
+for (const moved of [false, true]) {
+  test(`a ticket that names two live Jira issues is a conflict whichever pass reaches it (${moved ? 'Freshworks pass: its issue moved out of the rule' : 'Jira pass'})`, async t => {
+    const f = await createFixture(t, [baseRule('rule-1', { freshCustomFieldForIssueKey: 'cf_jira_key' })]);
+    try {
+      // #42 and TEST-1 share a pairing token; #42's field names TEST-2, which exists and claims nothing.
+      f.world.issue(moved ? 'Q-1' : 'TEST-1', { id: '101', fields: moved ? { project: { key: 'Q' } } : {} });
+      if (moved) f.world.aliases.set('TEST-1', 'Q-1');
+      f.world.issue('TEST-2');
+      f.world.ticket(42, { ticket: { custom_fields: { cf_jira_key: 'TEST-2' } } });
+      f.world.pair('TEST-1', 42);
+      await f.run();
+      assertNoWrites(f);
+      assert.deepEqual(f.links(), []);
+      const conflict = moved
+        ? 'Reconcile: needs manual review: Freshworks #42 names several counterparts (Jira Q-1, Jira TEST-2)'
+        : 'Reconcile: needs manual review: Jira TEST-1 names Freshworks #42, which also names another Jira issue';
+      assert.deepEqual(f.outcomes().filter(o => o.outcome === 'CONFLICT').map(o => o.message), [conflict]);
+    } finally {
+      await f.close();
+    }
+  });
+}
+
+test('a ticket whose only Jira issue also names another live ticket is a conflict that says so', async t => {
+  const f = await createFixture(t);
+  try {
+    // Q-1 is out of the rule's project, so only the Freshworks pass reaches the pair.
+    f.world.issue('Q-1', { fields: { project: { key: 'Q' } } });
+    f.world.ticket(42);
+    f.world.ticket(43);
+    f.world.pair('Q-1', 42);
+    f.world.issues.get('Q-1')!.comments.push(pairingComment('rule-1', crypto.randomUUID(), 43));
+    await f.run();
+    assertNoWrites(f);
+    assert.deepEqual(f.links(), []);
+    assert.deepEqual(f.outcomes().map(o => [o.outcome, o.message]), [
+      ['CONFLICT', 'Reconcile: needs manual review: Freshworks #42 names Jira Q-1, which also names another Freshworks ticket'],
+      ['NO_EVIDENCE', 'Reconcile: Freshworks #43 has no pairing evidence: enabling the rule creates a Jira issue for it unless its filters exclude it']
+    ]);
   } finally {
     await f.close();
   }
@@ -551,6 +601,68 @@ test('negative evidence: an audited unlink drops its token, an UNLINK log entry 
   }
 });
 
+test('negative evidence recorded under the old key of a moved issue blocks a field-only proof', async t => {
+  const f = await createFixture(t, [baseRule('rule-1', { jiraCustomFieldForTicketId: 'customfield_300', freshCustomFieldForIssueKey: 'cf_jira_key' })]);
+  try {
+    // OLD-1 was unlinked from #42 (an UNLINK log entry under that key) and then moved to TEST-1.
+    f.world.issue('TEST-1', { fields: { customfield_300: 42 } });
+    f.world.aliases.set('OLD-1', 'TEST-1');
+    f.world.ticket(42, { ticket: { custom_fields: { cf_jira_key: 'TEST-1' } } });
+    f.db.addLog({ id: crypto.randomUUID(), integrationId: 'rule-1', jiraKey: 'OLD-1', freshId: 42, triggerSource: 'MANUAL', action: 'UNLINK', status: 'SUCCESS', message: 'Unlinked' });
+    // The same through an audited removed token: #43 keeps the pairing note of the removed link, naming OLD-2.
+    f.world.issue('TEST-2', { fields: { customfield_300: 43 } });
+    f.world.aliases.set('OLD-2', 'TEST-2');
+    const removed = crypto.randomUUID();
+    f.world.ticket(43, { ticket: { custom_fields: { cf_jira_key: 'TEST-2' } }, conversations: [pairingNote('rule-1', removed, 'OLD-2')] });
+    f.db.addAdminAudit({ actor: 'management-token', authMode: 'bearer', action: 'link.unlink', resourceType: 'integration', resourceId: 'rule-1',
+      summary: { linkId: removed }, outcome: 200 });
+    await f.run();
+    assertNoWrites(f);
+    assert.deepEqual(f.links(), []);
+    assert.deepEqual(f.outcomes().map(o => [o.outcome, o.message]), [
+      ['CONFLICT', 'Reconcile: needs manual review: Jira TEST-1 and Freshworks #42 were unlinked before the snapshot; link manually if still wanted'],
+      ['CONFLICT', 'Reconcile: needs manual review: Jira TEST-2 and Freshworks #43 were unlinked before the snapshot; link manually if still wanted']
+    ]);
+  } finally {
+    await f.close();
+  }
+});
+
+test('a record linked through a same-site connection that cannot be read needs review, unread; a readable holder is skipped', async t => {
+  const f = await createFixture(t);
+  try {
+    const siblings = (name: string) => ({ jiraConnectionId: addJiraConnection(f.db, { name: `${name} Jira` }),
+      freshConnectionId: addFreshConnection(f.db, { name: `${name} Freshworks` }) });
+    // A readable pair of connections to the same sites links TEST-2 and #43: skipped without a word.
+    f.db.saveIntegration(baseRule('sibling', { jiraProjectKey: 'OTHER', ...siblings('Sibling') }));
+    f.db.saveSyncLink({ id: 'sibling-link', integrationId: 'sibling', jiraIssueId: '102', jiraIssueKey: 'TEST-2', freshTicketId: 43, lastSyncedAt: '' });
+    // A pair whose configuration cannot be read (it may be another site) links TEST-1 and #42: both are reported.
+    const broken = siblings('Broken');
+    f.db.saveIntegration(baseRule('broken', { jiraProjectKey: 'OTHER', ...broken }));
+    f.db.saveSyncLink({ id: 'broken-link', integrationId: 'broken', jiraIssueId: '101', jiraIssueKey: 'TEST-1', freshTicketId: 42, lastSyncedAt: '' });
+    f.rows.prepare("UPDATE connections SET config = 'SECRET-TOKEN-123' WHERE id IN (?, ?)").run(broken.jiraConnectionId, broken.freshConnectionId);
+    for (const [key, id] of [['TEST-1', 42], ['TEST-2', 43]] as const) {
+      f.world.issue(key);
+      f.world.ticket(id);
+      f.world.pair(key, id);
+    }
+    const commentReads: string[] = [];
+    f.world.hooks.getComments = key => { commentReads.push(key); };
+    const task = await f.run();
+    assertNoWrites(f);
+    assert.deepEqual(f.links().filter(link => link.integration_id === 'rule-1'), []);
+    assert.deepEqual([commentReads, [...f.world.counts.getTicket.keys()]], [[], []], 'no record is read');
+    const outcomes = f.outcomes();
+    assert.deepEqual(outcomes.map(o => [o.outcome, o.jiraKey, o.freshId]), [['CONFLICT', 'TEST-1', null], ['CONFLICT', null, 42]]);
+    assert.match(outcomes[0].message, /^Reconcile: needs manual review: Jira issue TEST-1 is already linked to Freshworks ticket #42 by integration 'Rule broken' \(broken\) through connection 'Broken Jira' \([^)]+\), whose configuration cannot be read, so it counts as the same Jira site; make connection 'Broken Jira' readable again first/);
+    assert.match(outcomes[1].message, /^Reconcile: needs manual review: Freshworks ticket #42 is already linked to Jira issue TEST-1 by integration 'Rule broken' \(broken\) through connection 'Broken Freshworks' \([^)]+\), whose configuration cannot be read, so it counts as the same Freshworks account; make connection 'Broken Freshworks' readable again first/);
+    assert.doesNotMatch(JSON.stringify(outcomes), /SECRET/);
+    assert.deepEqual([task.totalItems, task.successItems, task.failedItems], [2, 0, 2]);
+  } finally {
+    await f.close();
+  }
+});
+
 test("another rule's pairing token makes the record a conflict, naming the rule or how to recreate it", async t => {
   const f = await createFixture(t, [baseRule('rule-1'), baseRule('rule-2', { jiraProjectKey: 'OTHER' })]);
   try {
@@ -595,37 +707,48 @@ test('a field-only pair another rule could own is left for a manual link; with a
   }
 });
 
-test('suppressed records are never lifted: both ignored is IGNORED, one ignored needs attention', async t => {
-  const f = await createFixture(t);
-  try {
-    for (const [key, id] of [['TEST-1', 42], ['TEST-2', 43], ['TEST-3', 44]] as const) {
-      f.world.issue(key);
-      f.world.ticket(id);
-      f.world.pair(key, id);
+for (const direction of ['BIDIRECTIONAL', 'JIRA_TO_FRESH', 'FRESH_TO_JIRA'] as const) {
+  test(`${direction}: suppressed records are never lifted: both ignored is IGNORED, one ignored needs attention when the other can get a counterpart`, async t => {
+    const f = await createFixture(t, [baseRule('rule-1', { direction })]);
+    try {
+      for (const [key, id] of [['TEST-1', 42], ['TEST-2', 43], ['TEST-3', 44]] as const) {
+        f.world.issue(key);
+        f.world.ticket(id);
+        f.world.pair(key, id);
+      }
+      const ignore = (provider: 'JIRA' | 'FRESH', recordId: string, issueId: string | null, counterpart: string) =>
+        f.rows.prepare(`INSERT INTO ignored_records (id, integration_id, provider, connection_id, record_id, jira_issue_id, counterpart, reason)
+          VALUES (?, 'rule-1', ?, ?, ?, ?, ?, 'unlinked by an operator')`).run(crypto.randomUUID(), provider,
+          provider === 'JIRA' ? f.ids.jiraConnectionId : f.ids.freshConnectionId, recordId, issueId, counterpart);
+      ignore('JIRA', 'TEST-1', '101', '42');
+      ignore('FRESH', '42', null, 'TEST-1');
+      ignore('JIRA', 'OLD-9', '102', '43'); // TEST-2, matched by issue id (it moved since)
+      ignore('FRESH', '44', null, 'TEST-3');
+      const task = await f.run();
+      assertNoWrites(f);
+      assert.deepEqual(f.links(), []);
+      assert.equal((f.rows.prepare('SELECT COUNT(*) AS n FROM ignored_records').get() as any).n, 4, 'every suppression stays');
+      // The other record gets a counterpart only when the rule discovers its side as new: a Jira -> Freshworks rule never
+      // creates from a Freshworks ticket, a Freshworks -> Jira rule never from a Jira issue.
+      const jiraSuppressed = direction === 'JIRA_TO_FRESH'
+        ? ['IGNORED', 'SKIPPED', 'Reconcile: Jira TEST-2 is suppressed and the rule does not create counterparts for Freshworks #43; left unlinked']
+        : ['ATTENTION', 'SKIPPED', 'Reconcile: needs manual review: Jira TEST-2 is suppressed; Freshworks #43 may get a counterpart when the rule is enabled; link manually if wanted'];
+      const freshSuppressed = direction === 'FRESH_TO_JIRA'
+        ? ['IGNORED', 'SKIPPED', 'Reconcile: Freshworks #44 is suppressed and the rule does not create counterparts for Jira TEST-3; left unlinked']
+        : ['ATTENTION', 'SKIPPED', 'Reconcile: needs manual review: Freshworks #44 is suppressed; Jira TEST-3 may get a counterpart when the rule is enabled; link manually if wanted'];
+      assert.deepEqual(f.outcomes().map(o => [o.outcome, o.status, o.message]), [
+        ['IGNORED', 'SKIPPED', 'Reconcile: Jira TEST-1 and Freshworks #42 are proven a pair, but both were unlinked with re-creation suppressed; left unlinked'],
+        jiraSuppressed,
+        freshSuppressed
+      ]);
+      const review = [jiraSuppressed, freshSuppressed].map(([outcome]) => outcome === 'ATTENTION');
+      assert.deepEqual([task.successItems, task.failedItems], [0, review.filter(Boolean).length]);
+      assert.deepEqual(task.diagnostics!.map(diag => diag.status), ['SKIPPED', ...review.map(needed => needed ? 'FAILED' : 'SKIPPED')]);
+    } finally {
+      await f.close();
     }
-    const ignore = (provider: 'JIRA' | 'FRESH', recordId: string, issueId: string | null, counterpart: string) =>
-      f.rows.prepare(`INSERT INTO ignored_records (id, integration_id, provider, connection_id, record_id, jira_issue_id, counterpart, reason)
-        VALUES (?, 'rule-1', ?, ?, ?, ?, ?, 'unlinked by an operator')`).run(crypto.randomUUID(), provider,
-        provider === 'JIRA' ? f.ids.jiraConnectionId : f.ids.freshConnectionId, recordId, issueId, counterpart);
-    ignore('JIRA', 'TEST-1', '101', '42');
-    ignore('FRESH', '42', null, 'TEST-1');
-    ignore('JIRA', 'OLD-9', '102', '43'); // TEST-2, matched by issue id (it moved since)
-    ignore('FRESH', '44', null, 'TEST-3');
-    const task = await f.run();
-    assertNoWrites(f);
-    assert.deepEqual(f.links(), []);
-    assert.equal((f.rows.prepare('SELECT COUNT(*) AS n FROM ignored_records').get() as any).n, 4, 'every suppression stays');
-    assert.deepEqual(f.outcomes().map(o => [o.outcome, o.status, o.message]), [
-      ['IGNORED', 'SKIPPED', 'Reconcile: Jira TEST-1 and Freshworks #42 are proven a pair, but both were unlinked with re-creation suppressed; left unlinked'],
-      ['ATTENTION', 'SKIPPED', 'Reconcile: needs manual review: Jira TEST-2 is suppressed; Freshworks #43 may get a counterpart when the rule is enabled; link manually if wanted'],
-      ['ATTENTION', 'SKIPPED', 'Reconcile: needs manual review: Freshworks #44 is suppressed; Jira TEST-3 may get a counterpart when the rule is enabled; link manually if wanted']
-    ]);
-    assert.deepEqual([task.successItems, task.failedItems], [0, 2]);
-    assert.deepEqual(task.diagnostics!.map(diag => diag.status), ['SKIPPED', 'FAILED', 'FAILED']);
-  } finally {
-    await f.close();
-  }
-});
+  });
+}
 
 test("an open creation intent of the rule is resolved with the proven counterpart and removed by the link", async t => {
   const f = await createFixture(t, [baseRule('rule-1'), baseRule('rule-2', { jiraProjectKey: 'OTHER' })]);
@@ -975,6 +1098,42 @@ test('an unrecognised pairing comment needs review; an unknown bot account is re
     ]);
   } finally {
     await g.close();
+  }
+});
+
+test('an unexpected error ends the task FAILED and keeps the errors recorded before it', async t => {
+  const f = await createFixture(t, [baseRule('rule-1', { direction: 'JIRA_TO_FRESH' })], { jira: { serviceAccountId: undefined } });
+  try {
+    f.world.issue('TEST-1'); // its outcome saves the unknown bot account error on the task
+    f.world.issue('TEST-2');
+    const original = f.db.getSyncLinkByJiraKey.bind(f.db);
+    t.mock.method(f.db, 'getSyncLinkByJiraKey', (connectionId: string, key: string) => {
+      if (key === 'TEST-2') throw new Error('database disk image is malformed');
+      return original(connectionId, key);
+    });
+    const task = await f.run();
+    assertNoWrites(f);
+    const failed = f.reconcileLogs().at(-1);
+    assert.match(failed.message, /^Link reconcile failed: /);
+    assert.equal(task.status, 'FAILED');
+    assert.deepEqual(task.errors, ['Jira bot account id unknown: pairing comments cannot be checked; verify the connection', failed.error]);
+  } finally {
+    await f.close();
+  }
+});
+
+test('an unexpected error before the first outcome keeps the errors recorded at the start', async t => {
+  const f = await createFixture(t, [baseRule('rule-1', { direction: 'JIRA_TO_FRESH' })], { jira: { serviceAccountId: undefined } });
+  try {
+    f.world.issue('TEST-1');
+    t.mock.method(f.db, 'getSyncLinkByJiraKey', () => { throw new Error('database disk image is malformed'); });
+    const task = await f.run();
+    assertNoWrites(f);
+    const failed = f.reconcileLogs().at(-1);
+    assert.equal(task.status, 'FAILED');
+    assert.deepEqual(task.errors, ['Jira bot account id unknown: pairing comments cannot be checked; verify the connection', failed.error]);
+  } finally {
+    await f.close();
   }
 });
 

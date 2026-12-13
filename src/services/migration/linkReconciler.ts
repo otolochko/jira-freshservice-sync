@@ -1,8 +1,9 @@
 import crypto from 'node:crypto';
-import type { AppDatabase } from '../../db/database.js';
+import type { AppDatabase, SameSiteHolder } from '../../db/database.js';
 import type { IntegrationClients } from '../sync/handlerContext.js';
 import { ManualLinkError, type ManualLinkService } from '../sync/manualLinkService.js';
 import { findExistingLinkByJiraId } from '../sync/jiraToFresh.js';
+import { describeSameSiteHolder } from '../sync/handlerSteps.js';
 import { matchesFreshNewItem } from '../sync/freshRouting.js';
 import { classifySyncError } from '../queue/errorClassifier.js';
 import { freshIssueKeyClaim, freshPairingTokens, jiraPairingTokens, jiraTicketIdClaim, type PairingTokens } from '../sync/pairingEvidence.js';
@@ -50,7 +51,7 @@ interface JiraRecord { id: string; key: string; fields: Record<string, any>; evi
 interface FreshRecord { id: number; ticket: FreshTicket; evidence: Evidence<string> }
 /**
  * A pair's proof. `decided` (not proven): the partner claims the candidate, so its own decision would check this same
- * pair again; it is not examined a second time (in the Jira pass, unless the candidate is linked to another record).
+ * pair again; it is not examined a second time.
  */
 type Proof = { proven: true; evidence: 'pairingToken' | 'crossReferenceFields' } | { proven: false; reason?: string; decided?: boolean };
 interface ProvenPair { jira: JiraRecord; fresh: FreshRecord; evidence: 'pairingToken' | 'crossReferenceFields' }
@@ -62,6 +63,8 @@ class ReconcileStoppedError extends Error {}
 
 const isNotFound = (error: unknown) => (error as { response?: { status?: number } } | null)?.response?.status === 404;
 const pairLabel = (jiraKey: string, freshId: number) => `Jira ${jiraKey} and Freshworks #${freshId}`;
+/** A same-site holder's link: true (skipped), or the holder when its connection cannot be read; false without a link. */
+const sameSiteLink = (held: SameSiteHolder | null): boolean | SameSiteHolder => held?.linkId ? held.siteUnknown ? held : true : false;
 
 /**
  * Link reconcile after a restore (JFSHD-134): rebuilds the links of one disabled rule from evidence left on both remote
@@ -134,6 +137,8 @@ export class LinkReconciler {
     this.log('SUCCESS', `Link reconcile started for rule "${this.rule.name}" from ${this.windowStart}`);
     if (!this.jiraBotId) this.errors.push('Jira bot account id unknown: pairing comments cannot be checked; verify the connection');
     if (!this.freshBotId) this.errors.push('Freshworks bot agent id unknown: pairing notes cannot be checked; verify the connection');
+    // Stored now, so an unexpected failure before the first outcome keeps them (the engine appends its reason).
+    if (this.errors.length) this.save();
     let incomplete: string | undefined;
     try {
       await this.jiraPass();
@@ -242,8 +247,14 @@ export class LinkReconciler {
 
   private async examineJira(issue: JiraIssue): Promise<void> {
     const id = String(issue.id);
-    if (this.handled.has(`J:${id}`) || issue.fields?.issuetype?.subtask === true || this.jiraLinked(issue.key, id)) return;
+    if (this.handled.has(`J:${id}`) || issue.fields?.issuetype?.subtask === true) return;
+    const linked = this.jiraLinked(issue.key, id);
+    if (linked === true) return;
     this.total++;
+    if (linked) {
+      this.handled.add(`J:${id}`);
+      return this.outcome('CONFLICT', { jiraKey: issue.key }, describeSameSiteHolder('JIRA', issue.key, linked));
+    }
     try {
       const comments = await this.read(this.clients.jiraConnectionId, () => this.clients.jiraClient.getComments(issue.key));
       await this.decideJira({ id, key: issue.key, fields: issue.fields ?? {}, evidence: this.jiraEvidence(issue.fields, comments) });
@@ -255,9 +266,14 @@ export class LinkReconciler {
 
   private async examineFresh(listed: FreshTicket): Promise<void> {
     const id = Number(listed.id);
-    if (this.handled.has(`F:${id}`) || this.freshLinked(id) || !matchesFreshNewItem(this.rule, listed) ||
-        this.db.isRecordIgnored(this.rule.id, 'FRESH', String(id))) return;
+    if (this.handled.has(`F:${id}`)) return;
+    const linked = this.freshLinked(id);
+    if (linked === true || !matchesFreshNewItem(this.rule, listed) || this.db.isRecordIgnored(this.rule.id, 'FRESH', String(id))) return;
     this.total++;
+    if (linked) {
+      this.handled.add(`F:${id}`);
+      return this.outcome('CONFLICT', { freshId: id }, describeSameSiteHolder('FRESH', String(id), linked));
+    }
     try {
       const record = await this.loadFresh(id);
       if (!record) { this.processed++; this.save(); return; } // deleted since it was listed
@@ -274,23 +290,24 @@ export class LinkReconciler {
     if (conflict) return this.outcome('CONFLICT', { jiraKey: x.key }, `Jira ${x.key} ${conflict}`);
     const claimed = [...new Set([...x.evidence.tokens.map(token => token.partner), ...(x.evidence.field !== null ? [x.evidence.field] : [])])];
     if (!claimed.length) return this.reportNoEvidence({ jiraKey: x.key }, this.jiraSilent(x), 'has no pairing evidence');
-    const proven: ProvenPair[] = [];
-    const reasons: string[] = [];
-    const decided: number[] = [];
-    let existing = 0;
+    const partners: FreshRecord[] = [];
     for (const freshId of claimed) {
       const partner = await this.loadFresh(freshId);
-      if (!partner) continue;
-      existing++;
-      const proof = await this.prove(x, partner, 'JIRA');
-      if (proof.proven) proven.push({ jira: x, fresh: partner, evidence: proof.evidence });
-      else {
-        if (proof.reason) reasons.push(proof.reason);
-        if (proof.decided) decided.push(partner.id);
-      }
+      if (partner) partners.push(partner);
     }
-    if (!existing) return this.reportNoEvidence({ jiraKey: x.key }, this.jiraSilent(x), 'names only Freshworks tickets that no longer exist');
-    return this.conclude(`Jira ${x.key}`, { jiraKey: x.key }, claimed.map(id => `Freshworks #${id}`), proven, reasons, decided);
+    if (!partners.length) return this.reportNoEvidence({ jiraKey: x.key }, this.jiraSilent(x), 'names only Freshworks tickets that no longer exist');
+    if (partners.length > 1) {
+      // The counterparts that name the candidate back are covered by this entry (one with a conflict of its own is reported on its own).
+      for (const partner of partners) if (!this.ownConflict(partner.evidence) && await this.freshClaimsJira(partner, x)) this.handled.add(`F:${partner.id}`);
+      return this.outcome('CONFLICT', { jiraKey: x.key }, `Jira ${x.key} names several counterparts (${partners.map(partner => `Freshworks #${partner.id}`).join(', ')})`);
+    }
+    const [partner] = partners;
+    const proof = await this.prove(x, partner, 'JIRA');
+    if (proof.proven) return this.linkPair({ jira: x, fresh: partner, evidence: proof.evidence });
+    // A decided partner is covered by this entry: it is not examined again.
+    if (proof.decided) this.handled.add(`F:${partner.id}`);
+    return this.outcome('CONFLICT', { jiraKey: x.key },
+      `Jira ${x.key} ${proof.reason ?? `has one-sided evidence (names ${claimed.map(id => `Freshworks #${id}`).join(', ')})`}`);
   }
 
   private async decideFresh(x: FreshRecord): Promise<void> {
@@ -299,43 +316,23 @@ export class LinkReconciler {
     if (conflict) return this.outcome('CONFLICT', { freshId: x.id }, `Freshworks #${x.id} ${conflict}`);
     const claimed = [...new Set([...x.evidence.tokens.map(token => token.partner), ...(x.evidence.field !== null ? [x.evidence.field] : [])])];
     if (!claimed.length) return this.reportNoEvidence({ freshId: x.id }, false, 'has no pairing evidence');
-    const proven: ProvenPair[] = [];
-    const reasons: string[] = [];
-    const partners = new Set<string>();
+    // By issue id: an old and a new key of one moved issue are one counterpart.
+    const partners = new Map<string, JiraRecord>();
     for (const key of claimed) {
       const partner = await this.loadJira(key);
-      if (!partner || partners.has(partner.id)) continue;
-      partners.add(partner.id);
-      const proof = await this.prove(partner, x, 'FRESH');
-      if (proof.proven) proven.push({ jira: partner, fresh: x, evidence: proof.evidence });
-      else {
-        if (proof.reason) reasons.push(proof.reason);
-        if (proof.decided) this.handled.add(`J:${partner.id}`);
-      }
+      if (partner && !partners.has(partner.id)) partners.set(partner.id, partner);
     }
     if (!partners.size) return this.reportNoEvidence({ freshId: x.id }, false, 'names only Jira issues that no longer exist');
-    return this.conclude(`Freshworks #${x.id}`, { freshId: x.id }, claimed.map(key => `Jira ${key}`), proven, reasons);
-  }
-
-  /**
-   * The decision once the claimed partners that still exist were checked. `decided` (Jira pass): Freshworks partners
-   * whose proof was `decided`; the candidate's report covers them only when it is not linked, so only then are they
-   * not examined again.
-   */
-  private async conclude(label: string, ids: { jiraKey?: string; freshId?: number }, claimed: string[], proven: ProvenPair[], reasons: string[],
-    decided: number[] = []): Promise<void> {
-    if (!proven.length) {
-      for (const id of decided) this.handled.add(`F:${id}`);
-      return this.outcome('CONFLICT', ids, `${label} ${reasons[0] ?? `has one-sided evidence (names ${claimed.join(', ')})`}`);
+    if (partners.size > 1) {
+      for (const partner of partners.values()) if (!this.ownConflict(partner.evidence) && this.jiraClaimsFresh(partner, x.id)) this.handled.add(`J:${partner.id}`);
+      return this.outcome('CONFLICT', { freshId: x.id }, `Freshworks #${x.id} names several counterparts (${[...partners.values()].map(partner => `Jira ${partner.key}`).join(', ')})`);
     }
-    if (proven.length > 1) {
-      // No partner of a conflicting record is decided on its own later: that could link one of them.
-      for (const pair of proven) this.handled.add(`J:${pair.jira.id}`).add(`F:${pair.fresh.id}`);
-      for (const id of decided) this.handled.add(`F:${id}`);
-      return this.outcome('CONFLICT', ids, `${label} has several proven counterparts (${proven
-        .map(pair => ids.jiraKey ? `Freshworks #${pair.fresh.id}` : `Jira ${pair.jira.key}`).join(', ')})`);
-    }
-    return this.linkPair(proven[0]);
+    const [partner] = partners.values();
+    const proof = await this.prove(partner, x, 'FRESH');
+    if (proof.proven) return this.linkPair({ jira: partner, fresh: x, evidence: proof.evidence });
+    if (proof.decided) this.handled.add(`J:${partner.id}`);
+    return this.outcome('CONFLICT', { freshId: x.id },
+      `Freshworks #${x.id} ${proof.reason ?? `has one-sided evidence (names ${claimed.map(key => `Jira ${key}`).join(', ')})`}`);
   }
 
   // --- Proof ---
@@ -352,7 +349,8 @@ export class LinkReconciler {
   }
 
   /**
-   * Whether `jira` and `fresh` prove each other. The partner (the side that is not the candidate) must claim only the
+   * Whether `jira` and `fresh` prove each other. The candidate names only this partner (a record that names more than one
+   * that exists is a conflict before any proof), and the partner (the side that is not the candidate) must claim only the
    * candidate; claims of records that no longer exist are dropped. A pairing token proves the pair; two cross-reference
    * fields do unless the pair was unlinked before the snapshot or another rule could own it.
    */
@@ -373,8 +371,10 @@ export class LinkReconciler {
       partnerClaims = values.includes('yes');
     } else {
       const jiraIds = [...jira.evidence.tokens.map(token => token.partner), ...(jira.evidence.field !== null ? [jira.evidence.field] : [])];
-      for (const id of new Set(jiraIds)) if (id !== fresh.id && !await this.freshGone(id)) return { proven: false };
       partnerClaims = jiraIds.includes(fresh.id);
+      for (const id of new Set(jiraIds)) {
+        if (id !== fresh.id && !await this.freshGone(id)) return { proven: false, decided: partnerClaims, reason: `names ${partner}, which also names another Freshworks ticket` };
+      }
     }
 
     const tokenProof = jira.evidence.tokens.some(token => token.partner === fresh.id &&
@@ -382,11 +382,11 @@ export class LinkReconciler {
     if (tokenProof) return { proven: true, evidence: 'pairingToken' };
     const fieldProof = jira.evidence.field === fresh.id && fresh.evidence.field !== null && namesJira.get(fresh.evidence.field) === 'yes';
     if (!fieldProof) return { proven: false, decided: partnerClaims };
-    const jiraKeys = new Set([jira.key.toUpperCase(), ...freshKeys.filter(key => namesJira.get(key) === 'yes')]);
-    if ([...jiraKeys].some(key => this.unlinked.has(`${key}|${fresh.id}`)) || jira.evidence.removed.includes(fresh.id) ||
-        fresh.evidence.removed.some(key => jiraKeys.has(key))) {
-      return { proven: false, decided: true, reason: `and ${partner} were unlinked before the snapshot; link manually if still wanted` };
-    }
+    // An unlink recorded under any key that names this issue, also an old key of a moved one.
+    let unlinked = jira.evidence.removed.includes(fresh.id);
+    const unlinkedKeys = [...fresh.evidence.removed, ...[...this.unlinked].filter(pair => pair.endsWith(`|${fresh.id}`)).map(pair => pair.slice(0, pair.lastIndexOf('|')))];
+    for (const key of new Set(unlinkedKeys)) if (!unlinked) unlinked = await this.namesJira(key, jira) === 'yes';
+    if (unlinked) return { proven: false, decided: true, reason: `and ${partner} were unlinked before the snapshot; link manually if still wanted` };
     if (this.coveredByAnotherRule(jira)) {
       return { proven: false, decided: true,
         reason: `and ${partner} name each other only in their fields, and another rule covers these records; link the pair manually under the right rule` };
@@ -399,6 +399,19 @@ export class LinkReconciler {
     if (key.toUpperCase() === jira.key.toUpperCase()) return 'yes';
     const resolved = await this.resolveJiraKey(key);
     return !resolved ? 'gone' : resolved.id === jira.id ? 'yes' : 'no';
+  }
+
+  /** Whether a ticket's pairing tokens or field name this Jira issue (a moved issue also by an old key). */
+  private async freshClaimsJira(fresh: FreshRecord, jira: JiraRecord): Promise<boolean> {
+    for (const key of new Set([...fresh.evidence.tokens.map(token => token.partner), ...(fresh.evidence.field !== null ? [fresh.evidence.field] : [])])) {
+      if (await this.namesJira(key, jira) === 'yes') return true;
+    }
+    return false;
+  }
+
+  /** Whether an issue's pairing tokens or field name this Freshworks ticket. */
+  private jiraClaimsFresh(jira: JiraRecord, freshId: number): boolean {
+    return jira.evidence.tokens.some(token => token.partner === freshId) || jira.evidence.field === freshId;
   }
 
   /** Another rule (any state) on the same sites, project and a compatible issue type could own the pair. */
@@ -422,9 +435,12 @@ export class LinkReconciler {
       return this.outcome('IGNORED', ids, `${pairLabel(jira.key, fresh.id)} are proven a pair, but both were unlinked with re-creation suppressed; left unlinked`);
     }
     if (jiraIgnored || freshIgnored) {
-      return this.outcome('ATTENTION', ids, jiraIgnored
-        ? `Jira ${jira.key} is suppressed; Freshworks #${fresh.id} may get a counterpart when the rule is enabled; link manually if wanted`
-        : `Freshworks #${fresh.id} is suppressed; Jira ${jira.key} may get a counterpart when the rule is enabled; link manually if wanted`);
+      const [suppressed, other] = jiraIgnored ? [`Jira ${jira.key}`, `Freshworks #${fresh.id}`] : [`Freshworks #${fresh.id}`, `Jira ${jira.key}`];
+      // The other record gets a counterpart only when the rule's direction discovers its side as new.
+      if (this.rule.direction === (jiraIgnored ? 'JIRA_TO_FRESH' : 'FRESH_TO_JIRA')) {
+        return this.outcome('IGNORED', ids, `${suppressed} is suppressed and the rule does not create counterparts for ${other}; left unlinked`);
+      }
+      return this.outcome('ATTENTION', ids, `${suppressed} is suppressed; ${other} may get a counterpart when the rule is enabled; link manually if wanted`);
     }
 
     // An open creation of this rule from either record ended in the other one (the pair proves it): store that result,
@@ -549,17 +565,21 @@ export class LinkReconciler {
 
   // --- Local state ---
 
-  /** Linked in the rule's Jira connection (by key or issue id, any rule) or through a same-site connection. */
-  private jiraLinked(key: string, issueId: string): boolean {
+  /**
+   * Linked in the rule's Jira connection (by key or issue id, any rule) or through a same-site connection: true. The
+   * holder instead when that link's connection cannot be read (it may be another site): the record is reported, not skipped.
+   */
+  private jiraLinked(key: string, issueId: string): boolean | SameSiteHolder {
     const connectionId = this.clients.jiraConnectionId;
-    return Boolean(this.db.getSyncLinkByJiraKey(connectionId, key) || findExistingLinkByJiraId(this.db, connectionId, issueId) ||
-      (this.jiraHasSiblings && this.db.findSameSiteHolder('JIRA', connectionId, key, issueId)?.linkId));
+    if (this.db.getSyncLinkByJiraKey(connectionId, key) || findExistingLinkByJiraId(this.db, connectionId, issueId)) return true;
+    return this.jiraHasSiblings && sameSiteLink(this.db.findSameSiteHolder('JIRA', connectionId, key, issueId));
   }
 
-  private freshLinked(id: number): boolean {
+  /** As jiraLinked, for a Freshworks ticket. */
+  private freshLinked(id: number): boolean | SameSiteHolder {
     const connectionId = this.clients.freshConnectionId;
-    return Boolean(this.db.getSyncLinkByFreshId(connectionId, id) ||
-      (this.freshHasSiblings && this.db.findSameSiteHolder('FRESH', connectionId, String(id))?.linkId));
+    if (this.db.getSyncLinkByFreshId(connectionId, id)) return true;
+    return this.freshHasSiblings && sameSiteLink(this.db.findSameSiteHolder('FRESH', connectionId, String(id)));
   }
 
   /**

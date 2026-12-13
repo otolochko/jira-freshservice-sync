@@ -1080,7 +1080,9 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
 - **Rule:** reconcile links only pairs proven on both records: the same pairing token of the rule in a comment by the
   Jira connection's bot account and in a private note by the Freshworks connection's bot agent, or two cross-reference
   fields that name each other. A field-only proof is refused when the restored database says the pair was unlinked
-  (admin audit, `UNLINK` log) or another rule could own the pair. It runs only on a disabled rule: `saveRule` refuses
+  (admin audit, `UNLINK` log; under any key that names the issue now, also an older key of a moved issue) or another
+  rule could own the pair. A record that names more than one counterpart that exists is a conflict on either side, so a
+  pair's outcome never depends on which pass reaches it first. It runs only on a disabled rule: `saveRule` refuses
   to enable a rule while its `RECONCILE` task is `RUNNING`, and the start's checks and the task row run with no `await`
   between them. It never writes to Jira or Freshworks and never lifts an ignored record. What it cannot prove is
   reported per record (`Reconcile: …`), never guessed: a token on one side only, an ID field someone typed or a pair

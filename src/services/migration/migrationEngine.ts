@@ -359,7 +359,9 @@ export class MigrationEngine {
           return;
         }
         const reason = classifySyncError(err).sanitizedMessage;
-        this.db.updateMigrationProgress(task.id, { status: 'FAILED', errors: [reason] });
+        // Appended: the errors the reconciler already saved (an unknown bot id, failed reads) stay.
+        const errors = [...(this.db.getMigrationTask(task.id)?.errors ?? []), reason].slice(-50);
+        this.db.updateMigrationProgress(task.id, { status: 'FAILED', errors });
         this.db.addLog({ id: crypto.randomUUID(), integrationId, triggerSource: 'MANUAL', action: 'RECONCILE', status: 'FAILED',
           message: `Link reconcile failed: ${reason}`, error: reason, payload: { reconcileTaskId: task.id } });
       }
