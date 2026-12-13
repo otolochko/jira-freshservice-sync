@@ -253,6 +253,22 @@ test('deleting a rule names it and lists what is deleted and what stays', async 
     'Deleted: its queued and failed sync jobs, creation intents, side-effect reservations and ignored records',
     'Deleted: its migration history and polling checkpoints',
     'Kept: the Jira issues and Freshworks tickets themselves, and the audit logs',
+    'Kept: the rule\'s change history, with the deletion as its last revision',
+  ]);
+});
+
+test('restoring a rule revision says what it keeps and that it does not undo writes in Jira or Freshworks (JFSHD-127)', async () => {
+  const revision = { version: 2, kind: 'UPDATE', actor: 'system', summary: 'Changed: Field mappings', note: null, restoredVersion: null, createdAt: '2026-12-01 10:00:00', changes: [], restorable: true };
+  const { request, requests } = await ask(app => { app.ruleHistoryRule = { ...rule, enabled: false }; app.ruleHistoryCurrentVersion = 4; }, app => app.restoreRevision(revision));
+  assert.deepEqual(requests, []);
+  assert.deepEqual([request.title, request.message, request.confirmLabel], ['Restore revision', 'Restore version 2 of Service desk?', 'Restore v2']);
+  assert.equal(request.tone, undefined, 'the default tone: a restore is an ordinary save, nothing is deleted');
+  assert.deepEqual(request.details, [
+    'Restores the mappings, filters and options of v2',
+    'Keeps the current connections and on/off state (disabled)',
+    'Writes nothing to Jira or Freshworks and does not undo changes already made there',
+    'Synced pairs whose field, status, priority or user mappings differ are sent again when each is next synced; template and transition changes affect only later writes',
+    'Saved as a new version (v5); the history is kept',
   ]);
 });
 

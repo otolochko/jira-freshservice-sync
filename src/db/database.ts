@@ -24,10 +24,15 @@ import {
   LinkedSweepConfig,
   ResyncLinkJobPayload,
   IntegrationSummary,
-  InvalidIntegration
+  InvalidIntegration,
+  RevisionKind,
+  RuleChange,
+  AdminAuditEntry,
+  AdminAuthMode
 } from '../types/index.js';
 import { decryptSetting, deriveSettingsKey, encryptSetting, isEncryptedSetting } from './settingsCrypto.js';
 import { currentLogRun } from './logRun.js';
+import { diffRuleSnapshots, revisionSummary, type RuleSnapshot } from '../services/config/ruleRevisions.js';
 
 /** Linked-record sweep of an integration that has no stored setting: active pairs every 15 minutes, closed pairs daily. */
 export const DEFAULT_LINKED_SWEEP: LinkedSweepConfig = {
@@ -35,7 +40,7 @@ export const DEFAULT_LINKED_SWEEP: LinkedSweepConfig = {
 };
 
 /** Bump whenever the schema changes. */
-const SCHEMA_VERSION = 2;
+const SCHEMA_VERSION = 3;
 
 /**
  * Settings rows that hold credentials and are encrypted when a key is configured. `jira_config` and
@@ -274,6 +279,93 @@ export interface SameSiteHolder {
   siteUnknown?: true;
 }
 
+/** Who saved a rule and why; recorded on the revision the save creates. */
+export interface RevisionContext {
+  /** `session:<8 hex>`, `management-token`, `insecure-local`; `system` when absent. */
+  actor: string;
+  /** Default: CREATE when the row did not exist before the save, else UPDATE. */
+  kind?: 'CREATE' | 'UPDATE' | 'IMPORT' | 'ROLLBACK';
+  note?: string | null;
+  /** ROLLBACK: the version that was restored. */
+  restoredVersion?: number;
+}
+
+/** The revision a save recorded: its version and the settings it changed against the previous readable revision. */
+export interface RecordedRevision {
+  version: number;
+  kind: RevisionKind;
+  changes: RuleChange[];
+}
+
+/** A stored row of `integration_revisions`. `snapshot` is null when the rule could not be read, or the stored text cannot be parsed. */
+export interface IntegrationRevisionRecord {
+  integrationId: string;
+  version: number;
+  kind: RevisionKind;
+  snapshot: RuleSnapshot | null;
+  actor: string;
+  summary: string;
+  note: string | null;
+  restoredVersion: number | null;
+  createdAt: string;
+}
+
+/** A new row of `admin_audit_logs`. `summary` must be allowlisted and secret-free; it is stored as JSON. */
+export interface NewAdminAuditEntry {
+  actor: string;
+  authMode: AdminAuthMode;
+  action: string;
+  resourceType?: string | null;
+  resourceId?: string | null;
+  summary?: Record<string, unknown> | null;
+  outcome: number;
+  ipAddress?: string | null;
+}
+
+/** Filters of the admin audit search (all exact matches). `from`/`to` are 'YYYY-MM-DD HH:MM:SS' UTC strings, `to` exclusive. */
+export interface AdminAuditFilters {
+  action?: string;
+  resourceType?: string;
+  resourceId?: string;
+  actor?: string;
+  from?: string;
+  to?: string;
+}
+
+/** The stored snapshot text as a snapshot; null when it is absent or cannot be parsed (the parse error is discarded). */
+function parseSnapshot(text: string | null): RuleSnapshot | null {
+  if (!text) return null;
+  try {
+    const value = JSON.parse(text);
+    return value && typeof value === 'object' && !Array.isArray(value) ? value as RuleSnapshot : null;
+  } catch { return null; }
+}
+
+function revisionFromRow(r: any): IntegrationRevisionRecord {
+  return {
+    integrationId: r.integration_id,
+    version: r.version,
+    kind: r.kind,
+    snapshot: parseSnapshot(r.snapshot_json),
+    actor: r.actor,
+    summary: r.summary,
+    note: r.note ?? null,
+    restoredVersion: r.restored_version ?? null,
+    createdAt: r.created_at
+  };
+}
+
+function adminAuditFromRow(r: any): AdminAuditEntry {
+  let summary: Record<string, unknown> | null = null;
+  if (r.diff_summary) {
+    try { summary = JSON.parse(r.diff_summary); } catch { summary = null; }
+  }
+  return {
+    id: r.id, actor: r.actor, authMode: r.auth_mode, action: r.action, resourceType: r.resource_type ?? null,
+    resourceId: r.resource_id ?? null, summary, outcome: r.outcome, ipAddress: r.ip_address ?? null, createdAt: r.created_at
+  };
+}
+
 function logFromRow(r: any): SyncLog {
   return {
     id: r.id,
@@ -289,7 +381,8 @@ function logFromRow(r: any): SyncLog {
     createdAt: r.created_at,
     runId: r.run_id,
     attempt: r.attempt,
-    direction: r.direction || undefined
+    direction: r.direction || undefined,
+    ruleVersion: r.rule_version ?? undefined
   };
 }
 
@@ -313,6 +406,7 @@ function summarizeLogRun(runId: string, status: SyncLogStatus, attempts: number,
     action: record.action,
     direction: entries.find(entry => entry.direction)?.direction,
     integrationId: record.integrationId ?? entries.find(entry => entry.integrationId)?.integrationId,
+    ruleVersion: entries.find(entry => entry.ruleVersion !== undefined)?.ruleVersion,
     jiraKey: record.jiraKey ?? entries.find(entry => entry.jiraKey)?.jiraKey,
     freshId: record.freshId ?? entries.find(entry => entry.freshId)?.freshId,
     message: headline.message,
@@ -446,8 +540,24 @@ export class AppDatabase {
     // One transaction: a failing step leaves the database untouched.
     this.db.transaction(() => {
       this.applySchema();
+      // Data steps that need the current schema run after it, in the same transaction.
+      if (found < 3) this.seedBaselineRevisions();
       this.db.pragma(`user_version = ${SCHEMA_VERSION}`);
     })();
+  }
+
+  /**
+   * Schema v3: every rule without a revision gets a BASELINE revision 1 (actor `system`), so its first change has
+   * something to compare with. A row that cannot be read gets no snapshot (never its stored text). Idempotent.
+   */
+  private seedBaselineRevisions(): void {
+    const rows = this.db.prepare(`SELECT * FROM integrations WHERE id NOT IN (SELECT integration_id FROM integration_revisions)
+      ORDER BY created_at, rowid`).all() as any[];
+    for (const row of rows) {
+      let snapshot: RuleSnapshot | null;
+      try { snapshot = this.snapshotOf(this.mapIntegrationRow(row)); } catch { snapshot = null; }
+      this.insertRevision(row.id, 1, 'BASELINE', snapshot, { actor: 'system' }, revisionSummary('BASELINE', null));
+    }
   }
 
   /**
@@ -735,6 +845,7 @@ export class AppDatabase {
     ensureColumn('sync_logs', 'run_id', 'TEXT');
     ensureColumn('sync_logs', 'attempt', 'INTEGER NOT NULL DEFAULT 1');
     ensureColumn('sync_logs', 'direction', 'TEXT');
+    ensureColumn('sync_logs', 'rule_version', 'INTEGER');
     this.db.exec(`
       CREATE INDEX IF NOT EXISTS idx_logs_run ON sync_logs(run_id, attempt, status);
       -- Single column on purpose: the rowid is implicit, so "key = ? AND rowid < ? ORDER BY rowid DESC" is served in index order.
@@ -791,6 +902,37 @@ export class AppDatabase {
         created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
         UNIQUE (integration_id, provider, record_id)
       );
+      -- Rule history (schema v3). No foreign key to integrations: the history outlives a deleted rule.
+      CREATE TABLE IF NOT EXISTS integration_revisions (
+        id TEXT PRIMARY KEY,
+        integration_id TEXT NOT NULL,
+        version INTEGER NOT NULL,
+        kind TEXT NOT NULL,
+        snapshot_json TEXT,
+        actor TEXT NOT NULL,
+        summary TEXT NOT NULL,
+        note TEXT,
+        restored_version INTEGER,
+        created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+        UNIQUE (integration_id, version)
+      );
+      -- Administrative changes through the management API (schema v3). Never a secret or a request body.
+      CREATE TABLE IF NOT EXISTS admin_audit_logs (
+        id TEXT PRIMARY KEY,
+        actor TEXT NOT NULL,
+        auth_mode TEXT NOT NULL,
+        action TEXT NOT NULL,
+        resource_type TEXT,
+        resource_id TEXT,
+        diff_summary TEXT,
+        outcome INTEGER NOT NULL,
+        ip_address TEXT,
+        created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+      );
+      CREATE INDEX IF NOT EXISTS idx_admin_audit_action ON admin_audit_logs(action);
+      CREATE INDEX IF NOT EXISTS idx_admin_audit_resource ON admin_audit_logs(resource_type, resource_id);
+      CREATE INDEX IF NOT EXISTS idx_admin_audit_actor ON admin_audit_logs(actor);
+      CREATE INDEX IF NOT EXISTS idx_admin_audit_created ON admin_audit_logs(created_at);
     `);
     // polling_state is created just above, so its later columns are added here.
     ensureColumn('polling_state', 'last_closed_reconciled_at', 'TEXT');
@@ -1281,13 +1423,52 @@ export class AppDatabase {
    * Creates or updates an integration. Assigning connections to an integration that still has links from before
    * connections existed stamps those links, their sub-tasks and creation intents with the connection ids.
    * Throws LegacyLinkConflictError (nothing saved) when a stamped link would collide with an existing one.
+   * In the same transaction it records a revision of the stored rule (`revision.actor`, `system` by default), unless the
+   * stored configuration equals the latest revision's; returns the recorded revision, or null when none was recorded.
    */
-  saveIntegration(rule: IntegrationRule): void {
-    this.db.transaction(() => {
+  saveIntegration(rule: IntegrationRule, revision?: RevisionContext): RecordedRevision | null {
+    return this.db.transaction(() => {
+      const existed = this.integrationExists(rule.id);
       this.dropIgnoredRecordsOfMovedConnections(rule);
       this.upsertIntegration(rule);
       this.backfillLegacyConnectionIds(rule);
+      return this.recordRevision(rule.id, revision?.kind ?? (existed ? 'UPDATE' : 'CREATE'), revision ?? { actor: 'system' });
     })();
+  }
+
+  /** The rule as a revision stores it. */
+  private snapshotOf(rule: IntegrationRule): RuleSnapshot {
+    const { createdAt: _created, updatedAt: _updated, ...snapshot } = rule;
+    return snapshot;
+  }
+
+  /** The stored rule as a snapshot, read after the write; null when the row cannot be read. */
+  private storedSnapshot(integrationId: string): RuleSnapshot | null {
+    try {
+      const rule = this.getIntegration(integrationId);
+      return rule ? this.snapshotOf(rule) : null;
+    } catch { return null; }
+  }
+
+  private insertRevision(integrationId: string, version: number, kind: RevisionKind, snapshot: RuleSnapshot | null,
+    context: { actor: string; note?: string | null; restoredVersion?: number }, summary: string): void {
+    this.db.prepare(`INSERT INTO integration_revisions (id, integration_id, version, kind, snapshot_json, actor, summary, note, restored_version)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(crypto.randomUUID(), integrationId, version, kind, snapshot ? JSON.stringify(snapshot) : null,
+      context.actor, summary, context.note?.trim() || null, kind === 'ROLLBACK' ? context.restoredVersion ?? null : null);
+  }
+
+  /** Records a revision of the stored rule; call inside the transaction of the write. Null when nothing changed. */
+  private recordRevision(integrationId: string, kind: RevisionKind, context: RevisionContext): RecordedRevision | null {
+    const snapshot = this.storedSnapshot(integrationId);
+    const latest = this.db.prepare('SELECT * FROM integration_revisions WHERE integration_id = ? ORDER BY version DESC LIMIT 1')
+      .get(integrationId) as any;
+    const previous = latest ? revisionFromRow(latest) : null;
+    const changes = previous?.snapshot && snapshot ? diffRuleSnapshots(previous.snapshot, snapshot) : null;
+    // A save that changes nothing (the dashboard re-saving a rule as it is) adds no history; a re-created rule always does.
+    if (changes && changes.length === 0 && previous!.kind !== 'DELETE') return null;
+    const version = (previous?.version ?? 0) + 1;
+    this.insertRevision(integrationId, version, kind, snapshot, context, revisionSummary(kind, changes, context.restoredVersion));
+    return { version, kind, changes: changes ?? [] };
   }
 
   /**
@@ -1461,11 +1642,17 @@ export class AppDatabase {
    * Delete an integration. `queue_jobs`, `creation_intents` and `side_effect_intents` have no foreign key
    * to `integrations` (the queue only carries the id in its JSON payload), so they are cleaned explicitly;
    * so are `ignored_records` (they cascade too, but not with foreign keys off); the remaining children cascade. Refuses while a job or migration for it is running. `sync_logs` are kept.
+   * A deletion records a DELETE revision (`revision.actor`, `system` by default); the rule's revisions are kept.
    */
-  deleteIntegration(id: string): { status: 'removed'; jobsRemoved: number } | { status: 'busy' } {
+  deleteIntegration(id: string, revision?: { actor: string; note?: string | null }): { status: 'removed'; jobsRemoved: number } | { status: 'busy' } {
     return this.db.transaction(() => {
       const owned = `json_extract(CASE WHEN json_valid(payload) THEN payload ELSE '{}' END, '$.integrationId') = ?`;
       if (this.integrationIsBusy(id)) return { status: 'busy' as const };
+      // The history is kept: a DELETE revision with the stored rule (none when its row cannot be read).
+      if (this.integrationExists(id)) {
+        const version = (this.currentRuleVersion(id) ?? 0) + 1;
+        this.insertRevision(id, version, 'DELETE', this.storedSnapshot(id), revision ?? { actor: 'system' }, revisionSummary('DELETE', null));
+      }
       const jobs = this.db.prepare(`DELETE FROM queue_jobs WHERE status IN ('PENDING', 'FAILED') AND ${owned}`).run(id);
       this.db.prepare('DELETE FROM creation_intents WHERE integration_id = ?').run(id);
       this.db.prepare('DELETE FROM side_effect_intents WHERE integration_id = ?').run(id);
@@ -1473,6 +1660,68 @@ export class AppDatabase {
       this.db.prepare('DELETE FROM integrations WHERE id = ?').run(id);
       return { status: 'removed' as const, jobsRemoved: jobs.changes };
     })();
+  }
+
+  // --- Rule revisions ---
+  /** Revisions of a rule, newest first, at most `limit`, older than version `before` when given. Kept after the rule is deleted. */
+  listIntegrationRevisions(integrationId: string, options: { limit: number; before?: number }): IntegrationRevisionRecord[] {
+    return (this.db.prepare(`SELECT * FROM integration_revisions WHERE integration_id = ? AND version < ? ORDER BY version DESC LIMIT ?`)
+      .all(integrationId, options.before ?? Number.MAX_SAFE_INTEGER, options.limit) as any[]).map(revisionFromRow);
+  }
+
+  /** One revision of a rule, or null. */
+  getIntegrationRevision(integrationId: string, version: number): IntegrationRevisionRecord | null {
+    const row = this.db.prepare('SELECT * FROM integration_revisions WHERE integration_id = ? AND version = ?').get(integrationId, version);
+    return row ? revisionFromRow(row) : null;
+  }
+
+  /** The newest snapshot of a rule older than `version` that can be read; null when there is none. */
+  previousRevisionSnapshot(integrationId: string, version: number): RuleSnapshot | null {
+    const rows = this.db.prepare(`SELECT snapshot_json FROM integration_revisions
+      WHERE integration_id = ? AND version < ? AND snapshot_json IS NOT NULL ORDER BY version DESC`).iterate(integrationId, version) as Iterable<{ snapshot_json: string }>;
+    for (const row of rows) {
+      const snapshot = parseSnapshot(row.snapshot_json);
+      if (snapshot) return snapshot;
+    }
+    return null;
+  }
+
+  /** The latest revision number of a rule, or null when it has none. */
+  currentRuleVersion(integrationId: string): number | null {
+    return (this.db.prepare('SELECT MAX(version) AS version FROM integration_revisions WHERE integration_id = ?').get(integrationId) as { version: number | null }).version;
+  }
+
+  /** The latest revision number of every rule that has one. */
+  currentRuleVersions(): Map<string, number> {
+    const rows = this.db.prepare('SELECT integration_id, MAX(version) AS version FROM integration_revisions GROUP BY integration_id').all() as Array<{ integration_id: string; version: number }>;
+    return new Map(rows.map(row => [row.integration_id, row.version]));
+  }
+
+  // --- Admin audit ---
+  /** Writes one administrative audit entry. The caller passes an allowlisted, secret-free summary only. */
+  addAdminAudit(entry: NewAdminAuditEntry): void {
+    this.db.prepare(`INSERT INTO admin_audit_logs (id, actor, auth_mode, action, resource_type, resource_id, diff_summary, outcome, ip_address)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(crypto.randomUUID(), entry.actor, entry.authMode, entry.action, entry.resourceType ?? null,
+      entry.resourceId ?? null, entry.summary ? JSON.stringify(entry.summary) : null, entry.outcome, entry.ipAddress ?? null);
+  }
+
+  /**
+   * Admin audit entries newest first, keyset-paged by rowid: `cursor` is the `nextCursor` of the previous page (entries
+   * below it). `nextCursor` is null when there are no more.
+   */
+  searchAdminAudit(options: { limit: number; cursor?: number } & AdminAuditFilters): { entries: AdminAuditEntry[]; nextCursor: number | null } {
+    const clauses = ['rowid < ?'];
+    const params: Array<string | number> = [options.cursor ?? Number.MAX_SAFE_INTEGER];
+    const equal: Array<[keyof AdminAuditFilters, string]> = [['action', 'action'], ['resourceType', 'resource_type'], ['resourceId', 'resource_id'], ['actor', 'actor']];
+    for (const [key, column] of equal) {
+      if (options[key] !== undefined) { clauses.push(`${column} = ?`); params.push(options[key]!); }
+    }
+    if (options.from !== undefined) { clauses.push('created_at >= ?'); params.push(options.from); }
+    if (options.to !== undefined) { clauses.push('created_at < ?'); params.push(options.to); }
+    const rows = this.db.prepare(`SELECT rowid AS seq, * FROM admin_audit_logs WHERE ${clauses.join(' AND ')} ORDER BY rowid DESC LIMIT ?`)
+      .all(...params, options.limit + 1) as any[];
+    const page = rows.slice(0, options.limit);
+    return { entries: page.map(adminAuditFromRow), nextCursor: rows.length > options.limit ? page[page.length - 1].seq : null };
   }
 
   // --- Sync Links ---
@@ -2359,7 +2608,7 @@ export class AppDatabase {
 
   // --- Logs ---
   /** Writes a log entry; inside a log run it joins that run, otherwise it forms a run of its own. */
-  addLog(log: Omit<SyncLog, 'createdAt' | 'runId' | 'attempt' | 'direction'>): void {
+  addLog(log: Omit<SyncLog, 'createdAt' | 'runId' | 'attempt' | 'direction' | 'ruleVersion'>): void {
     const run = currentLogRun();
     if (run && run.attempt === undefined) {
       // Each execution of a run (a queue retry, for example) is one more attempt.
@@ -2368,8 +2617,8 @@ export class AppDatabase {
     this.db.prepare(`
       INSERT INTO sync_logs (
         id, integration_id, jira_key, fresh_id, trigger_source,
-        action, status, message, payload, error, created_at, run_id, attempt, direction
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP, ?, ?, ?)
+        action, status, message, payload, error, created_at, run_id, attempt, direction, rule_version
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP, ?, ?, ?, ?)
     `).run(
       log.id,
       log.integrationId || null,
@@ -2383,7 +2632,8 @@ export class AppDatabase {
       log.error || null,
       run?.runId ?? log.id,
       run?.attempt ?? 1,
-      run?.direction ?? null
+      run?.direction ?? null,
+      run?.ruleVersion ?? null
     );
   }
 
@@ -2702,8 +2952,8 @@ export class AppDatabase {
    * Per integration: its sync links, and its PENDING and FAILED queue jobs by the integration named in their payload (exactly
    * the jobs deleteIntegration deletes). One grouped query per table; integrations with nothing are absent.
    */
-  countWorkByIntegration(): Map<string, IntegrationSummary> {
-    const counts = new Map<string, IntegrationSummary>();
+  countWorkByIntegration(): Map<string, Omit<IntegrationSummary, 'currentVersion'>> {
+    const counts = new Map<string, Omit<IntegrationSummary, 'currentVersion'>>();
     const entry = (id: string) => {
       let summary = counts.get(id);
       if (!summary) counts.set(id, summary = { links: 0, pendingJobs: 0, failedJobs: 0 });

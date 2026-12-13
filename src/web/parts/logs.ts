@@ -3,7 +3,16 @@ import type { App } from '../app.js';
 import type { SyncLog, SyncLogRun, SyncLogStatus } from '../dto.js';
 import { encodeQuery, logFilterQuery, NO_LOG_FILTERS, type LogFilters } from '../urlState.js';
 
-export type LogView = 'timeline' | 'tickets';
+/** The views of the Activity logs tab: sync runs by ticket or as a timeline, or the Admin changes (GET /api/audit/admin). */
+export type LogView = 'timeline' | 'tickets' | 'admin';
+
+/**
+ * The sync view kept in this browser (`syncHub.logView`, only 'timeline' counts). The Admin changes view is never stored:
+ * its URL (`#logs?view=admin`) opens it.
+ */
+export function savedLogView(): 'timeline' | 'tickets' {
+  try { return localStorage.getItem('syncHub.logView') === 'timeline' ? 'timeline' : 'tickets'; } catch (_e) { return 'tickets'; }
+}
 
 /** One item of a ticket pair: a run, or consecutive runs of one direction with the same outcome. */
 export interface LogItem {
@@ -58,7 +67,7 @@ export function logsPart(api: ApiClient) {
     logsSearchTimer: null as number | null,
     expandedRuns: {} as Record<string, boolean>,
     expandedPairs: {} as Record<string, boolean>,
-    logView: (() => { try { return localStorage.getItem('syncHub.logView') === 'timeline' ? 'timeline' : 'tickets'; } catch (_e) { return 'tickets'; } })() as LogView,
+    logView: savedLogView() as LogView,
     logFilter: 'ALL',
     /** What is typed in the search box; `logSearchApplied` follows it after a pause and is what the server is asked. */
     logSearch: '',
@@ -154,9 +163,20 @@ export function logsPart(api: ApiClient) {
       return [...pairs.values()];
     },
 
+    /**
+     * Switches the view of the Activity logs tab. A sync view is kept in this browser; the Admin changes view only in
+     * the URL, which is rewritten. Switching between sync runs and Admin changes loads the list now shown: neither list
+     * refreshes while the other is shown.
+     */
     setLogView(view: LogView): void {
+      const previous = this.logView;
       this.logView = view;
-      try { localStorage.setItem('syncHub.logView', view); } catch (_e) { /* storage unavailable */ }
+      if (view !== 'admin') {
+        try { localStorage.setItem('syncHub.logView', view); } catch (_e) { /* storage unavailable */ }
+      }
+      if ((previous === 'admin') === (view === 'admin')) return;
+      this.syncUrl('replace');
+      if (this.tab === 'logs') void (view === 'admin' ? this.fetchAdminAudit() : this.fetchLogs());
     },
 
     togglePair(pairId: string): void {
@@ -167,9 +187,11 @@ export function logsPart(api: ApiClient) {
       this.expandedRuns[runId] = !this.expandedRuns[runId];
     },
 
+    /** Entries, attempts and, when it was recorded, the rule revision the run used (`rule v3`). */
     runMeta(run: SyncLogRun): string {
       const entries = run.entries.length === 1 ? '1 entry' : run.entries.length + ' entries';
-      return run.attempts > 1 ? entries + ' · ' + run.attempts + ' attempts' : entries;
+      const meta = run.attempts > 1 ? entries + ' · ' + run.attempts + ' attempts' : entries;
+      return run.ruleVersion ? meta + ' · rule v' + run.ruleVersion : meta;
     },
 
     // An item of a ticket pair: one run, or several consecutive runs with the same outcome.
@@ -315,8 +337,9 @@ export function logsPart(api: ApiClient) {
       }, LOG_SEARCH_DELAY_MS) as unknown as number;
     },
 
-    /** Sets every filter at once, the search without its pause. */
+    /** Sets every filter at once, the search without its pause, and shows the sync runs (leaves the Admin changes view). */
     setLogFilters(filters: LogFilters): void {
+      if (this.logView === 'admin') this.logView = savedLogView();
       clearTimeout(this.logsSearchTimer ?? undefined);
       this.logsSearchTimer = null;
       this.logFilter = filters.status;

@@ -1,10 +1,10 @@
 // Shapes of the API responses the dashboard reads. Types the server shares live in src/types/index.ts (no
 // imports, safe for browser code); import them with `import type` only.
 export type {
-  DailyStatsDay, DashboardStats, FreshResolveField, HealthReport, InboxDetails, InboxGroup, InboxIntent, InboxJob, InboxLink, InboxPollingItem,
-  InboxRuleItem, InboxSummary, InboxSystemItem, IntegrationRule, IntegrationSummary, InvalidIntegration, JiraCreateMetaFieldInfo, JiraCreateMetaResult, JiraTransitionField, JiraTransitionPath, LinkDetails, LinkedSweepConfig, LinkPendingItem, LinkRow, LinkRunSummary,
+  AdminAuditEntry, AdminAuditPage, AdminAuthMode, DailyStatsDay, DashboardStats, FreshResolveField, HealthReport, InboxDetails, InboxGroup, InboxIntent, InboxJob, InboxLink, InboxPollingItem,
+  InboxRuleItem, InboxSummary, InboxSystemItem, IntegrationRevision, IntegrationRevisionsPage, IntegrationRule, IntegrationSummary, InvalidIntegration, JiraCreateMetaFieldInfo, JiraCreateMetaResult, JiraTransitionField, JiraTransitionPath, LinkDetails, LinkedSweepConfig, LinkPendingItem, LinkRow, LinkRunSummary,
   JqlTestResult, LinkSideState, LinkState, MigrationItemDiagnostic,
-  MigrationTask, PendingWork, PollingState, QueueHourlyStats, QueueJob, RulePreviewResult, SyncLog, SyncLogRun, SyncLogStatus, TriggerFiltersConfig,
+  MigrationTask, PendingWork, PollingState, QueueHourlyStats, QueueJob, RevisionKind, RuleChange, RulePreviewResult, SyncLog, SyncLogRun, SyncLogStatus, TriggerFiltersConfig,
   TriggerFiltersListOrScope,
 } from '../types/index.js';
 

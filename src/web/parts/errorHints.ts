@@ -24,7 +24,7 @@ export function errorHintsPart() {
       const action = hint?.action;
       if (!action) return;
       if (this.wizardOpen || this.connectionModalOpen || this.fieldSettingsModalOpen || this.importModalOpen
-        || this.previewModalOpen || this.migrationDetailsModalOpen || this.$refs?.confirmDialog?.open) return;
+        || this.previewModalOpen || this.migrationDetailsModalOpen || this.$refs?.ruleHistoryDialog?.open || this.$refs?.confirmDialog?.open) return;
       const rule = integrationId ? this.integrations.find(r => r.id === integrationId) : undefined;
       if (action.kind === 'rule') {
         if (!rule) { this.tab = 'integrations'; return; }

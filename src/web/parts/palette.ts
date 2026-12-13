@@ -118,14 +118,15 @@ export function palettePart(api: ApiClient) {
 
     /**
      * Opens the palette with showModal(); true when it opened. Refused while it is open, while any other dialog is open
-     * (the wizard, connection, field settings, import, preview, migration details or the confirmation), and while the
+     * (the wizard, connection, field settings, import, preview, migration details, rule history or the confirmation), and while the
      * page is going to the login page or logging out. Hides the health popover first.
      */
     openPalette(): boolean {
       const dialog = this.$refs?.paletteDialog;
       if (!dialog || dialog.open || api.redirecting || this.loggingOut) return false;
       if (this.wizardOpen || this.connectionModalOpen || this.fieldSettingsModalOpen || this.importModalOpen
-        || this.previewModalOpen || this.migrationDetailsModalOpen || this.$refs?.confirmDialog?.open || this.$refs?.manualSyncDialog?.open) return false;
+        || this.previewModalOpen || this.migrationDetailsModalOpen || this.$refs?.ruleHistoryDialog?.open || this.$refs?.confirmDialog?.open
+        || this.$refs?.manualSyncDialog?.open) return false;
       try { document.getElementById('health-popover')?.hidePopover(); } catch (_e) { /* the popover is not shown */ }
       this.paletteActive = 0;
       dialog.showModal();

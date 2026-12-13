@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import { adfToHtml, descriptionToAdf, normalizeDescription, stripCreationMarkersHtml } from '../jira/adfHelper.js';
 import type { EntityFieldSnapshot, FieldMapping, IntegrationRule, FreshSyncEvent, FreshTicket, JiraIssue, SyncLink, TransferredDescriptionImage } from '../../types/index.js';
 import { ScheduleDeferredError } from './scheduleHelper.js';
+import { stampRunRuleVersion } from '../../db/logRun.js';
 import { acquireRecordLocks, assertWithinSchedule, cleanupCreationMarker, RecordBusyError, reportDiagnostic, skipSameSiteRecord, writeLinkArtifacts } from './handlerSteps.js';
 import { matchesFreshNewItem } from './freshRouting.js';
 import { isLabelTagMapping, labelTagsSyncedBack, mergeLabelTags, sameLabelTagSet } from './labelTagMerge.js';
@@ -124,6 +125,8 @@ export async function handleFreshEvent(ctx: SyncHandlerContext, event: FreshSync
       const integrations = ctx.db.getAllIntegrations().filter(i => i.enabled && (!event.integrationId || i.id === event.integrationId));
       integration = integrations.find(i => matchesFreshNewItem(i, ticket)) || null;
     }
+    // The revision the run uses, read with no await after the rule (a save cannot come between the two reads).
+    if (integration) stampRunRuleVersion(ctx.db, integration.id);
 
     if (!integration || !integration.enabled || integration.direction === 'JIRA_TO_FRESH') {
       let reason = `No matching active integration rule found for Freshworks ticket #${ticketId}`;

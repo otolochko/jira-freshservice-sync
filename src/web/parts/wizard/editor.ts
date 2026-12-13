@@ -99,6 +99,7 @@ export function wizardEditorPart(api: ApiClient) {
       this.resetWizardMetadata();
       this.freshClosedStatusInput = '';
       this.holidayDateInput = '';
+      this.wizardChangeNote = '';
       this.scheduleClock = Date.now();
       this.appliedTemplateId = '';
       this.wizardDuplicate = false;
@@ -339,6 +340,7 @@ export function wizardEditorPart(api: ApiClient) {
       this.resetWizardMetadata();
       this.freshClosedStatusInput = '';
       this.holidayDateInput = '';
+      this.wizardChangeNote = '';
       this.scheduleClock = Date.now();
       this.appliedTemplateId = '';
       this.wizardDuplicate = false;

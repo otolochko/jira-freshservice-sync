@@ -434,6 +434,8 @@ export interface LinkRunSummary {
   triggerSource: SyncLog['triggerSource'];
   action: SyncLog['action'];
   direction?: SyncLog['direction'];
+  /** The rule revision the run used, when it was recorded. */
+  ruleVersion?: number;
   jiraKey?: string;
   freshId?: number;
   message: string;
@@ -594,6 +596,8 @@ export interface SyncLog {
   /** Execution number within the run, starting at 1; a queue retry is the next attempt. */
   attempt: number;
   direction?: 'JIRA_TO_FRESH' | 'FRESH_TO_JIRA';
+  /** The rule revision (`integration_revisions.version`) the run used; absent for entries written before the rule was resolved. */
+  ruleVersion?: number;
 }
 
 /** The processing of one record (a queue job, a manual sync, a migration item) with its log entries. */
@@ -609,6 +613,8 @@ export interface SyncLogRun {
   action: SyncLog['action'];
   direction?: SyncLog['direction'];
   integrationId?: string;
+  /** The rule revision the run used (its first entry that has one). */
+  ruleVersion?: number;
   jiraKey?: string;
   freshId?: number;
   /** Message and error of the entry that best describes the outcome. */
@@ -698,6 +704,8 @@ export interface IntegrationSummary {
   links: number;
   pendingJobs: number;
   failedJobs: number;
+  /** The rule's latest revision (`integration_revisions.version`), null when it has none. Never on the rule itself. */
+  currentVersion: number | null;
 }
 
 /** An integration row whose stored configuration cannot be parsed. */
@@ -950,4 +958,77 @@ export interface DashboardStats {
   successLogsCount: number;
   errorLogsCount: number;
   activeIntegrationsCount: number;
+}
+
+/**
+ * How a rule revision came about. BASELINE: recorded at the upgrade to schema v3 for a rule that existed before.
+ * ROLLBACK: a restore of an earlier revision (an ordinary save). DELETE: the rule was deleted; its history is kept.
+ */
+export type RevisionKind = 'BASELINE' | 'CREATE' | 'UPDATE' | 'IMPORT' | 'ROLLBACK' | 'DELETE';
+
+/**
+ * One changed top-level rule setting between two revisions. `before`/`after` are the stored values (null when unset);
+ * `added`/`removed` are set for list settings only, with items compared by their canonical JSON.
+ */
+export interface RuleChange {
+  field: string;
+  label: string;
+  before: unknown;
+  after: unknown;
+  added?: unknown[];
+  removed?: unknown[];
+}
+
+/** One revision as GET /api/integrations/:id/revisions lists it. */
+export interface IntegrationRevision {
+  version: number;
+  kind: RevisionKind;
+  /** `session:<8 hex of the session hash>`, `management-token`, `insecure-local` or `system`. */
+  actor: string;
+  summary: string;
+  note: string | null;
+  /** ROLLBACK: the version that was restored. */
+  restoredVersion: number | null;
+  createdAt: string;
+  /** Against the previous revision that has a stored configuration; empty for the first one. */
+  changes: RuleChange[];
+  /** The rule exists, this revision has a configuration, is not a deletion and is not the current version. */
+  restorable: boolean;
+}
+
+/** Response of GET /api/integrations/:id/revisions, newest first. `nextBefore` pages to older revisions; null at the end. */
+export interface IntegrationRevisionsPage {
+  integrationId: string;
+  /** Null when the rule no longer exists (its history is kept). */
+  currentVersion: number | null;
+  revisions: IntegrationRevision[];
+  nextBefore: number | null;
+}
+
+/** How an administrative request was authenticated. */
+export type AdminAuthMode = 'session' | 'bearer' | 'insecure_local';
+
+/** One row of the administrative audit log (GET /api/audit/admin). Never holds a secret or a request body. */
+export interface AdminAuditEntry {
+  id: string;
+  /** `session:<8 hex of the session hash>`, `management-token` or `insecure-local`. */
+  actor: string;
+  authMode: AdminAuthMode;
+  /** Stable dotted name, e.g. `integration.save`. */
+  action: string;
+  resourceType: string | null;
+  resourceId: string | null;
+  /** Allowlisted, secret-free details of the change; null when none. */
+  summary: Record<string, unknown> | null;
+  /** HTTP status code of the response. */
+  outcome: number;
+  /** The client address as the server saw it (honours TRUST_PROXY); informative, not proof. */
+  ipAddress: string | null;
+  createdAt: string;
+}
+
+/** Response of GET /api/audit/admin, newest first. Pass `nextCursor` as `cursor` for older entries; null at the end. */
+export interface AdminAuditPage {
+  entries: AdminAuditEntry[];
+  nextCursor: number | null;
 }

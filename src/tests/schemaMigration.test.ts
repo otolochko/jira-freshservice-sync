@@ -27,7 +27,7 @@ test('fresh database has schema version, new indexes, no duplicate indexes and b
   const db = new AppDatabase(':memory:');
   const raw: Database.Database = (db as any).db;
   try {
-    assert.equal(raw.pragma('user_version', { simple: true }), 2);
+    assert.equal(raw.pragma('user_version', { simple: true }), 3);
     assert.equal(raw.pragma('busy_timeout', { simple: true }), 5000);
     const names = indexNames(raw);
     for (const name of NEW_INDEXES) assert.ok(names.includes(name), `missing ${name}`);
@@ -52,7 +52,7 @@ test('upgrade restores a missing column, drops old indexes, sets version and kee
       const cols = (h.prepare('PRAGMA table_info(synced_tasks)').all() as Array<{ name: string }>).map(c => c.name);
       assert.ok(cols.includes('metadata'));
       assert.ok(!indexNames(h).includes('idx_sync_links_jira_key'));
-      assert.equal(h.pragma('user_version', { simple: true }), 2);
+      assert.equal(h.pragma('user_version', { simple: true }), 3);
       assert.equal(upgraded.getSetting('keep_me'), 'yes');
     } finally { upgraded.close(); }
   });
@@ -63,7 +63,33 @@ test('reopening a current database is idempotent', () => {
     new AppDatabase(file).close();
     const again = new AppDatabase(file);
     again.close();
-    assert.equal(userVersion(file), 2);
+    assert.equal(userVersion(file), 3);
+  });
+});
+
+test('a v2 database is upgraded to v3: history tables, indexes, sync_logs.rule_version and one baseline per rule', () => {
+  withTempDb(file => {
+    const first = new AppDatabase(file);
+    first.saveIntegration({ id: 'i', name: 'I', enabled: false, jiraProjectKey: 'P', jiraIssueType: 'Task', direction: 'BIDIRECTIONAL', conflictResolution: 'LAST_WINS', fieldMappings: [] } as any);
+    first.close();
+    const raw = new Database(file);
+    raw.exec('DROP TABLE integration_revisions; DROP TABLE admin_audit_logs; ALTER TABLE sync_logs DROP COLUMN rule_version');
+    raw.pragma('user_version = 2');
+    raw.close();
+
+    for (let start = 0; start < 2; start++) {
+      const upgraded = new AppDatabase(file);
+      try {
+        const h: Database.Database = (upgraded as any).db;
+        assert.equal(h.pragma('user_version', { simple: true }), 3);
+        const names = indexNames(h);
+        for (const name of ['idx_admin_audit_action', 'idx_admin_audit_resource', 'idx_admin_audit_actor', 'idx_admin_audit_created']) assert.ok(names.includes(name), name);
+        assert.ok((h.prepare('PRAGMA table_info(sync_logs)').all() as Array<{ name: string }>).some(c => c.name === 'rule_version'));
+        // History must outlive the rule: no foreign key to integrations.
+        assert.deepEqual(h.prepare('PRAGMA foreign_key_list(integration_revisions)').all(), []);
+        assert.deepEqual((h.prepare('SELECT version, kind, actor FROM integration_revisions').all() as any[]).map(r => [r.version, r.kind, r.actor]), [[1, 'BASELINE', 'system']]);
+      } finally { upgraded.close(); }
+    }
   });
 });
 
@@ -164,7 +190,7 @@ test('ignored_records is created on an existing database without a schema versio
     const migrated = new AppDatabase(file);
     try {
       const h: Database.Database = (migrated as any).db;
-      assert.equal(h.pragma('user_version', { simple: true }), 2);
+      assert.equal(h.pragma('user_version', { simple: true }), 3);
       const columns = (h.prepare('PRAGMA table_info(ignored_records)').all() as Array<{ name: string }>).map(c => c.name);
       assert.deepEqual(columns, ['id', 'integration_id', 'provider', 'connection_id', 'record_id', 'jira_issue_id', 'counterpart', 'reason', 'created_at']);
       assert.deepEqual(migrated.listIgnoredRecords('i'), []);
@@ -312,7 +338,7 @@ test('a v1 database is rebuilt to connection-scoped identity without losing chil
     const db = new AppDatabase(file);
     try {
       const raw: Database.Database = (db as any).db;
-      assert.equal(raw.pragma('user_version', { simple: true }), 2);
+      assert.equal(raw.pragma('user_version', { simple: true }), 3);
       assert.equal(raw.pragma('foreign_keys', { simple: true }), 1, 'foreign keys are back on');
       assert.deepEqual(raw.pragma('foreign_key_check'), []);
 
@@ -353,7 +379,7 @@ test('a v1 database is rebuilt to connection-scoped identity without losing chil
 
     // Reopening does not rebuild again.
     const again = new AppDatabase(file);
-    try { assert.equal((again as any).db.pragma('user_version', { simple: true }), 2); } finally { again.close(); }
+    try { assert.equal((again as any).db.pragma('user_version', { simple: true }), 3); } finally { again.close(); }
   });
 });
 
@@ -402,7 +428,7 @@ test('v2 migration preserves and warns about an orphan in synced_comments', t =>
     const db = new AppDatabase(file);
     try {
       const upgraded: Database.Database = (db as any).db;
-      assert.equal(upgraded.pragma('user_version', { simple: true }), 2);
+      assert.equal(upgraded.pragma('user_version', { simple: true }), 3);
       assert.equal(upgraded.pragma('foreign_keys', { simple: true }), 1);
       assert.deepEqual(upgraded.prepare(comment).get(), before);
       assert.deepEqual(upgraded.pragma('foreign_key_check'), violations);
@@ -433,7 +459,7 @@ test('v2 migration preserves an orphan in rebuilt sync_links when its rowid chan
     const db = new AppDatabase(file);
     try {
       const upgraded: Database.Database = (db as any).db;
-      assert.equal(upgraded.pragma('user_version', { simple: true }), 2);
+      assert.equal(upgraded.pragma('user_version', { simple: true }), 3);
       assert.equal(rowCount(upgraded, 'sync_links'), 2);
       const link = db.getSyncLinkByJiraKey('', 'P-4');
       assert.equal(link?.id, 'orphan');

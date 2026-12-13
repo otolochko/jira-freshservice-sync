@@ -9,6 +9,7 @@ import { deliverSideEffect, sideEffectKey, throwSideEffectFailures } from './sid
 import { completeEffect, effectIdentity, hasPendingSideEffectMarker, itemFailure } from './sideEffectHelpers.js';
 import { ensureJiraStatus } from './jiraTransitions.js';
 import { classifySyncError } from '../queue/errorClassifier.js';
+import { stampRunRuleVersion } from '../../db/logRun.js';
 
 /** Jira sub-task and Freshworks child-task mirroring in both directions. */
 
@@ -30,6 +31,7 @@ export async function handleJiraSubtask(
   const integration = db.getIntegration(parentLink.integrationId);
   if (!integration || !integration.enabled || integration.direction === 'FRESH_TO_JIRA' ||
       !integration.subtaskSync?.enabled || integration.subtaskSync.direction === 'FRESH_TO_JIRA') return false;
+  stampRunRuleVersion(db, integration.id);
 
   if (triggerSource !== 'MANUAL' && triggerSource !== 'MIGRATION') {
     const schedule = isWithinSchedule(integration);

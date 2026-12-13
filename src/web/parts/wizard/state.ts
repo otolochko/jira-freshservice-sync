@@ -19,5 +19,8 @@ export function wizardStatePart() {
       jiraTransitionFields: [], jiraTransitionPaths: [], freshClosedStatuses: [], workingDays: [], holidayDates: [] } as unknown as WizardForm,
     // The code typed in the "add a closed status" input of the Status matrix; not part of the rule.
     freshClosedStatusInput: '' as number | string,
+    // The optional change note of the next save, stored on the rule's revision only: never part of wizardForm, the
+    // unsaved-changes comparison or a draft preview. Cleared when the editor opens and after a save.
+    wizardChangeNote: '',
   } satisfies ThisType<App>;
 }

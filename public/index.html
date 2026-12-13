@@ -1333,7 +1333,7 @@
                                   <p class="flex flex-wrap items-center gap-x-2">
                                     <span class="status-label" :class="logStatusClass(run.status)" x-text="statusLabel(run.status)"></span>
                                     <span class="text-slate-400 tabular-nums" x-text="queueDate(run.endedAt)"></span>
-                                    <span class="text-slate-500" x-text="[run.action, run.triggerSource, run.direction ? directionLabel(run.direction) : ''].filter(Boolean).join(' · ')"></span>
+                                    <span class="text-slate-500" x-text="[run.action, run.triggerSource, run.direction ? directionLabel(run.direction) : '', run.ruleVersion ? 'rule v' + run.ruleVersion : ''].filter(Boolean).join(' · ')"></span>
                                   </p>
                                   <p class="text-slate-300 break-words" x-text="run.message"></p>
                                   <p x-show="run.error" class="text-rose-400 font-mono break-words" x-text="run.error"></p>
@@ -1720,6 +1720,14 @@
                   class="px-3 py-1.5 bg-card hover:bg-slate-800 text-fg text-xs font-medium rounded-lg transition-colors cursor-pointer flex items-center gap-1.5 border border-slate-700">
                   <i class="icon-square-pen text-xs"></i>
                   <span>Edit</span>
+                </button>
+                <button type="button"
+                  @click="openRuleHistory(item)"
+                  class="px-3 py-1.5 bg-card hover:bg-slate-800 text-fg text-xs font-medium rounded-lg transition-colors cursor-pointer flex items-center gap-1.5 border border-slate-700"
+                  :title="'Earlier versions of this rule' + (integrationSummary[item.id]?.currentVersion ? ' (now v' + integrationSummary[item.id].currentVersion + ')' : '') + '; restore one'"
+                  :aria-label="'History of ' + (item.name || item.jiraProjectKey)">
+                  <i class="icon-history text-xs" aria-hidden="true"></i>
+                  <span>History</span>
                 </button>
                 <button type="button"
                   @click="openWizardDuplicate(item)"
@@ -2454,9 +2462,19 @@
               class="px-3 py-1.5 rounded-lg transition-colors cursor-pointer">
               Timeline
             </button>
+            <button
+              type="button"
+              role="radio"
+              :aria-checked="logView === 'admin' ? 'true' : 'false'"
+              @click="setLogView('admin')"
+              :class="logView === 'admin' ? 'bg-slate-800 text-fg' : 'text-slate-400 hover:text-fg'"
+              title="Changes made through the dashboard or the management API: rules, connections, settings and actions"
+              class="px-3 py-1.5 rounded-lg transition-colors cursor-pointer">
+              Admin changes
+            </button>
           </div>
           <!-- Status selector -->
-          <div role="radiogroup" aria-label="Log status filter" class="flex items-center bg-slate-900 p-1 rounded-md border border-slate-800 text-xs font-medium">
+          <div x-show="logView !== 'admin'" role="radiogroup" aria-label="Log status filter" class="flex items-center bg-slate-900 p-1 rounded-md border border-slate-800 text-xs font-medium">
             <button 
               type="button"
               role="radio"
@@ -2496,7 +2514,7 @@
           </div>
         </div>
 
-        <div class="flex items-center gap-3 w-full sm:w-auto">
+        <div x-show="logView !== 'admin'" class="flex items-center gap-3 w-full sm:w-auto">
           <!-- Search input -->
           <search class="relative w-full sm:w-64">
             <label for="audit-log-search" class="sr-only">Search activity logs</label>
@@ -2514,7 +2532,7 @@
       </div>
 
       <!-- Server-side filters and export -->
-      <div class="glass-card rounded-lg p-4 flex flex-wrap items-end gap-3">
+      <div x-show="logView !== 'admin'" class="glass-card rounded-lg p-4 flex flex-wrap items-end gap-3">
         <div>
           <label for="audit-log-integration" class="block text-[11px] font-medium text-slate-400 mb-1">Integration</label>
           <select id="audit-log-integration" x-model="logIntegrationId" class="bg-slate-900 border border-slate-700/80 rounded-md px-3 py-1.5 text-sm text-fg focus:border-blue-500 transition-colors max-w-[14rem]">
@@ -2739,7 +2757,7 @@
         </div>
       </div>
 
-      <div class="flex items-center justify-between gap-3 text-xs text-slate-400">
+      <div x-show="logView !== 'admin'" class="flex items-center justify-between gap-3 text-xs text-slate-400">
         <span :class="logsError ? 'text-rose-400' : ''" x-text="logsSummary"></span>
         <button
           x-show="logsCursor !== null && !logsError"
@@ -2748,6 +2766,98 @@
           :disabled="!!logsLoadingOlder"
           class="px-3.5 py-2 bg-card hover:bg-slate-800 text-fg text-xs font-medium rounded-md border border-slate-700 transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
           x-text="logsOlderLabel">
+        </button>
+      </div>
+
+      <!-- Admin changes: who changed what through the management API (GET /api/audit/admin); never secrets or request bodies -->
+      <form x-show="logView === 'admin'" @submit.prevent="applyAdminAuditFilters()" class="glass-card rounded-lg p-4 flex flex-wrap items-end gap-3" aria-label="Admin changes filters">
+        <div>
+          <label for="admin-audit-action" class="block text-[11px] font-medium text-slate-400 mb-1">Action</label>
+          <input id="admin-audit-action" type="text" x-model="adminAuditForm.action" list="admin-audit-actions" maxlength="200" autocomplete="off" placeholder="e.g. integration.save" class="bg-slate-900 border border-slate-700/80 rounded-md px-3 py-1.5 text-sm text-fg placeholder-slate-500 focus:border-blue-500 transition-colors w-48">
+          <datalist id="admin-audit-actions">
+            <template x-for="value in adminAuditValues('action')" :key="value"><option :value="value"></option></template>
+          </datalist>
+        </div>
+        <div>
+          <label for="admin-audit-actor" class="block text-[11px] font-medium text-slate-400 mb-1">Actor</label>
+          <input id="admin-audit-actor" type="text" x-model="adminAuditForm.actor" list="admin-audit-actors" maxlength="200" autocomplete="off" placeholder="e.g. management-token" class="bg-slate-900 border border-slate-700/80 rounded-md px-3 py-1.5 text-sm text-fg placeholder-slate-500 focus:border-blue-500 transition-colors w-48">
+          <datalist id="admin-audit-actors">
+            <template x-for="value in adminAuditValues('actor')" :key="value"><option :value="value"></option></template>
+          </datalist>
+        </div>
+        <div>
+          <label for="admin-audit-resource-type" class="block text-[11px] font-medium text-slate-400 mb-1">Resource type</label>
+          <input id="admin-audit-resource-type" type="text" x-model="adminAuditForm.resourceType" list="admin-audit-resource-types" maxlength="200" autocomplete="off" placeholder="e.g. integration" class="bg-slate-900 border border-slate-700/80 rounded-md px-3 py-1.5 text-sm text-fg placeholder-slate-500 focus:border-blue-500 transition-colors w-36">
+          <datalist id="admin-audit-resource-types">
+            <template x-for="value in adminAuditValues('resourceType')" :key="value"><option :value="value"></option></template>
+          </datalist>
+        </div>
+        <div>
+          <label for="admin-audit-resource-id" class="block text-[11px] font-medium text-slate-400 mb-1">Resource ID</label>
+          <input id="admin-audit-resource-id" type="text" x-model="adminAuditForm.resourceId" maxlength="200" autocomplete="off" class="bg-slate-900 border border-slate-700/80 rounded-md px-3 py-1.5 text-sm text-fg font-mono focus:border-blue-500 transition-colors w-48">
+        </div>
+        <div>
+          <label for="admin-audit-from" class="block text-[11px] font-medium text-slate-400 mb-1">From (UTC)</label>
+          <input id="admin-audit-from" type="date" x-model="adminAuditForm.from" :max="adminAuditForm.to || null" title="First day, UTC" class="bg-slate-900 border border-slate-700/80 rounded-md px-3 py-1.5 text-sm text-fg focus:border-blue-500 transition-colors">
+        </div>
+        <div>
+          <label for="admin-audit-to" class="block text-[11px] font-medium text-slate-400 mb-1">To (UTC)</label>
+          <input id="admin-audit-to" type="date" x-model="adminAuditForm.to" :min="adminAuditForm.from || null" title="Last day, UTC, included" class="bg-slate-900 border border-slate-700/80 rounded-md px-3 py-1.5 text-sm text-fg focus:border-blue-500 transition-colors">
+        </div>
+        <button type="submit" class="px-3.5 py-2 bg-card hover:bg-slate-800 text-fg text-xs font-medium rounded-md border border-slate-700 transition-colors cursor-pointer">Apply</button>
+        <button type="button" x-show="adminAuditFiltersActive" x-cloak @click="clearAdminAuditFilters()" class="px-3 py-2 text-xs text-slate-400 hover:text-fg underline decoration-slate-600 underline-offset-2 cursor-pointer">Clear filters</button>
+        <p class="basis-full text-[11px] text-slate-500">Filters match exact values. Every change made through the dashboard or the API is listed, also refused ones (by their HTTP status); entries are never purged.</p>
+      </form>
+
+      <div x-show="logView === 'admin'" class="glass-card rounded-lg overflow-hidden border border-slate-800">
+        <div class="overflow-x-auto" tabindex="0" role="region" aria-label="Admin changes">
+          <table class="w-full text-left text-xs border-collapse">
+            <thead>
+              <tr class="bg-slate-900/60 text-slate-400 border-b border-slate-800">
+                <th scope="col" class="py-3 px-4 font-medium">Time</th>
+                <th scope="col" class="py-3 px-4 font-medium">Actor</th>
+                <th scope="col" class="py-3 px-4 font-medium">Action</th>
+                <th scope="col" class="py-3 px-4 font-medium">Resource</th>
+                <th scope="col" class="py-3 px-4 font-medium">Outcome</th>
+                <th scope="col" class="py-3 px-4 font-medium">IP</th>
+                <th scope="col" class="py-3 px-4 font-medium">Summary</th>
+              </tr>
+            </thead>
+            <tbody class="divide-y divide-slate-800/60 font-mono text-[11px]">
+              <template x-for="entry in adminAuditEntries" :key="entry.id">
+                <tr class="hover:bg-slate-800/30 transition-colors">
+                  <td class="py-2.5 px-4 text-slate-400 whitespace-nowrap" x-text="formatDate(entry.createdAt)"></td>
+                  <td class="py-2.5 px-4 text-slate-200 whitespace-nowrap" :title="'Authentication: ' + entry.authMode" x-text="entry.actor"></td>
+                  <td class="py-2.5 px-4 font-sans font-medium text-fg whitespace-nowrap" x-text="entry.action"></td>
+                  <td class="py-2.5 px-4 text-slate-300 break-all" x-text="adminAuditResource(entry)"></td>
+                  <td class="py-2.5 px-4 font-sans whitespace-nowrap">
+                    <span class="status-label text-xs" :class="logStatusClass(entry.outcome < 400 ? 'SUCCESS' : 'FAILED')" x-text="entry.outcome"></span>
+                  </td>
+                  <td class="py-2.5 px-4 text-slate-400 whitespace-nowrap" x-text="entry.ipAddress || '-'"></td>
+                  <td class="py-2.5 px-4 font-sans text-slate-300 max-w-md break-words" x-text="adminAuditSummaryText(entry) || '-'"></td>
+                </tr>
+              </template>
+            </tbody>
+            <tbody x-show="adminAuditEntries.length === 0 && (!adminAuditLoading || !!adminAuditError)">
+              <tr>
+                <td colspan="7" class="py-8 text-center text-slate-500 font-sans">
+                  <span :class="adminAuditError ? 'text-rose-400' : ''" x-text="adminAuditEmptyText"></span>
+                </td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      <div x-show="logView === 'admin'" class="flex items-center justify-between gap-3 text-xs text-slate-400">
+        <span :class="adminAuditError ? 'text-rose-400' : ''" x-text="adminAuditSummary"></span>
+        <button
+          x-show="adminAuditCursor !== null && !adminAuditError"
+          type="button"
+          @click="loadOlderAdminAudit()"
+          :disabled="!!adminAuditLoadingOlder"
+          class="px-3.5 py-2 bg-card hover:bg-slate-800 text-fg text-xs font-medium rounded-md border border-slate-700 transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed">
+          Load older
         </button>
       </div>
 
@@ -4594,12 +4704,20 @@
       </div>
 
       <!-- Wizard Modal Footer -->
-      <div class="p-6 border-t border-slate-800 bg-slate-900/90 flex items-center justify-between">
+      <div class="p-6 border-t border-slate-800 bg-slate-900/90 flex flex-wrap items-center justify-between gap-3">
         <button 
           @click="requestCloseWizard()" 
           class="px-4 py-2 bg-card hover:bg-slate-800 text-fg text-xs font-medium rounded-md transition-colors cursor-pointer border border-slate-700">
           Cancel
         </button>
+
+        <!-- Stored with the rule's new revision only (not part of the rule or the unsaved-changes check) -->
+        <div class="flex-1 min-w-[12rem] max-w-sm">
+          <label for="wizard-change-note" class="sr-only">Change note</label>
+          <input id="wizard-change-note" type="text" x-model="wizardChangeNote" maxlength="500" autocomplete="off"
+            placeholder="Change note (optional)" title="Saved in the rule's history with this version"
+            class="w-full bg-slate-950 border border-slate-800 rounded-md px-3 py-2 text-xs text-fg placeholder-slate-500 focus:border-blue-500 transition-colors">
+        </div>
 
         <div class="flex items-center gap-2">
           <span x-show="wizardWarnings.length" x-cloak class="text-[11px] text-amber-300" title="Shown at the top of the stages they concern; they do not block saving"
@@ -5625,6 +5743,105 @@
         </div>
       </div>
 
+    </div>
+  </dialog>
+
+  <!-- ======================================================= -->
+  <!-- MODAL: RULE HISTORY (REVISIONS, CHANGES, RESTORE)         -->
+  <!-- ======================================================= -->
+  <!-- Top-level, before the palette and the confirmation: opened with showModal() by openRuleHistory (no watcher); a
+       restore asks through the confirmation, which opens above it. -->
+  <dialog
+    id="rule-history-dialog"
+    x-ref="ruleHistoryDialog"
+    @close="onRuleHistoryClosed()"
+    @click="(e) => { if (e.target === $el) closeRuleHistory(); }"
+    aria-labelledby="rule-history-title"
+    class="m-auto p-4 bg-transparent border-0 outline-none max-w-3xl w-full">
+    <div class="bg-slate-900 border border-slate-700/80 rounded-lg max-w-3xl w-full shadow-2xl overflow-hidden flex flex-col max-h-[90vh]">
+      <div class="p-5 border-b border-slate-800 flex items-center justify-between bg-slate-950/60">
+        <div class="min-w-0">
+          <h3 id="rule-history-title" class="font-semibold text-sm text-fg truncate" x-text="'History: ' + (ruleHistoryRule?.name || '')">History</h3>
+          <p class="text-xs text-slate-400 mt-0.5">Every saved version of this rule, newest first. Restoring one saves it as a new version; it writes nothing to Jira or Freshworks.</p>
+        </div>
+        <button type="button" @click="closeRuleHistory()" class="text-slate-400 hover:text-fg transition-colors cursor-pointer p-1" aria-label="Close history">
+          <i class="icon-x text-lg" aria-hidden="true"></i>
+        </button>
+      </div>
+
+      <div class="p-5 overflow-y-auto flex-1 space-y-3 custom-scrollbar" aria-live="polite">
+        <p x-show="ruleHistoryLoading && !ruleHistoryRevisions.length" role="status" class="text-xs text-slate-500">Loading the history…</p>
+        <p x-show="ruleHistoryError" role="alert" class="text-xs text-rose-400" x-text="ruleHistoryError"></p>
+        <p x-show="!ruleHistoryLoading && !ruleHistoryError && !ruleHistoryRevisions.length" class="text-xs text-slate-500">No versions recorded for this rule yet</p>
+        <ol class="space-y-2">
+          <template x-for="revision in ruleHistoryRevisions" :key="revision.version">
+            <li class="rounded-md border border-slate-800 bg-slate-950/40 p-3 space-y-1.5">
+              <div class="flex flex-wrap items-center gap-2">
+                <span class="font-mono text-xs font-semibold text-fg" x-text="'v' + revision.version"></span>
+                <span class="px-1.5 py-0.5 rounded text-[11px] bg-slate-800 text-slate-300 border border-slate-700" x-text="revisionKindLabel(revision.kind)"></span>
+                <span x-show="revision.version === ruleHistoryCurrentVersion" class="px-1.5 py-0.5 rounded text-[11px] bg-slate-800 text-fg border border-slate-700">Current</span>
+                <span class="text-xs text-slate-200 min-w-0 break-words" x-text="revision.summary"></span>
+                <button type="button" x-show="revision.restorable" @click="restoreRevision(revision)" :disabled="!!ruleHistoryRestoring"
+                  class="ml-auto px-3 py-1.5 bg-card hover:bg-slate-800 text-fg text-xs font-medium rounded-lg transition-colors cursor-pointer flex items-center gap-1.5 border border-slate-700 disabled:opacity-50 disabled:cursor-not-allowed"
+                  :aria-label="'Restore version ' + revision.version">
+                  <i class="icon-rotate-ccw text-xs" aria-hidden="true"></i>
+                  <span>Restore</span>
+                </button>
+              </div>
+              <p class="text-[11px] text-slate-500 font-mono break-words" x-text="revisionMeta(revision)"></p>
+              <p x-show="revision.note" class="text-xs text-slate-300 break-words"><span class="text-slate-500">Note: </span><span x-text="revision.note"></span></p>
+              <button type="button" x-show="revision.changes.length" @click="toggleRevision(revision.version)" :aria-expanded="ruleHistoryExpanded[revision.version] ? 'true' : 'false'"
+                class="flex items-center gap-1.5 text-[11px] text-slate-400 hover:text-fg cursor-pointer">
+                <i class="icon-chevron-right text-[11px] transition-transform" :class="ruleHistoryExpanded[revision.version] ? 'rotate-90' : ''" aria-hidden="true"></i>
+                <span x-text="(ruleHistoryExpanded[revision.version] ? 'Hide' : 'Show') + ' changes (' + revision.changes.length + ')'"></span>
+              </button>
+              <div x-show="ruleHistoryExpanded[revision.version]" class="overflow-x-auto rounded-md border border-slate-800 bg-slate-900/60 custom-scrollbar" tabindex="0" role="region" :aria-label="'Changes in version ' + revision.version">
+                <table class="w-full text-left text-xs border-collapse">
+                  <caption class="sr-only">Settings changed against the previous version</caption>
+                  <thead>
+                    <tr class="bg-slate-900 text-slate-400 border-b border-slate-800">
+                      <th scope="col" class="py-2.5 px-4 font-medium">Field</th>
+                      <th scope="col" class="py-2.5 px-4 font-medium">Before</th>
+                      <th scope="col" class="py-2.5 px-4 font-medium">After</th>
+                    </tr>
+                  </thead>
+                  <tbody class="divide-y divide-slate-800/60 font-mono text-[11px]">
+                    <template x-for="change in revision.changes" :key="change.field">
+                      <tr>
+                        <th scope="row" class="py-2 px-4 text-slate-200 font-medium font-sans align-top">
+                          <span x-text="change.label"></span>
+                          <span class="block text-slate-500 font-mono font-normal" x-text="change.field"></span>
+                          <span x-show="change.added?.length || change.removed?.length" class="block text-slate-400 font-normal"
+                            x-text="[change.added?.length ? '+' + change.added.length + ' added' : '', change.removed?.length ? change.removed.length + ' removed' : ''].filter(Boolean).join(', ')"></span>
+                        </th>
+                        <td class="py-2 px-4 text-slate-400 align-top break-all" :title="previewFull(change.before)" x-text="previewValue(change.before)"></td>
+                        <td class="py-2 px-4 text-slate-200 align-top break-all" :title="previewFull(change.after)" x-text="previewValue(change.after)"></td>
+                      </tr>
+                    </template>
+                  </tbody>
+                </table>
+              </div>
+            </li>
+          </template>
+        </ol>
+        <button type="button" x-show="ruleHistoryBefore !== null && !ruleHistoryError" @click="loadOlderRuleHistory()" :disabled="!!ruleHistoryLoadingOlder"
+          class="px-3.5 py-2 bg-card hover:bg-slate-800 text-fg text-xs font-medium rounded-md border border-slate-700 transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed">
+          Load older
+        </button>
+      </div>
+
+      <div class="p-4 border-t border-slate-800 bg-slate-950/80 flex flex-wrap items-center justify-between gap-3">
+        <div class="flex-1 min-w-[12rem]">
+          <label for="rule-history-note" class="sr-only">Change note for a restore</label>
+          <input id="rule-history-note" type="text" x-model="ruleHistoryNote" maxlength="500" autocomplete="off"
+            placeholder="Change note for a restore (optional)"
+            class="w-full bg-slate-950 border border-slate-800 rounded-md px-3 py-2 text-xs text-fg placeholder-slate-500 focus:border-blue-500 transition-colors">
+        </div>
+        <button type="button" @click="closeRuleHistory()"
+          class="px-4 py-2 bg-card hover:bg-slate-800 text-fg text-xs font-medium rounded-md transition-colors cursor-pointer border border-slate-700">
+          Close
+        </button>
+      </div>
     </div>
   </dialog>
 

@@ -116,7 +116,8 @@ export function integrationsPart(api: ApiClient) {
           'Deleted: its queued and failed sync jobs, creation intents, side-effect reservations and ignored records'
         ]),
         'Deleted: its migration history and polling checkpoints',
-        'Kept: the Jira issues and Freshworks tickets themselves, and the audit logs'
+        'Kept: the Jira issues and Freshworks tickets themselves, and the audit logs',
+        'Kept: the rule\'s change history, with the deletion as its last revision'
       ];
       if (!await this.askConfirm({
         title: 'Delete integration rule',
