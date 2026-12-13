@@ -160,6 +160,45 @@ test('a rollback restores the complete configuration, keeps connections and on/o
   } finally { await f.close(); }
 });
 
+test('a rollback keeps the rule\'s current slug, like its connections (JFSHD-165)', async () => {
+  const f = await fixture();
+  try {
+    const base = { jiraProjectKey: 'TEST', jiraIssueType: 'Task', enabled: false };
+    // Created without a slug, given one later: the rollback to v1 keeps it.
+    assert.equal((await f.save({ ...base, id: 'r1' })).statusCode, 200);
+    assert.equal((await f.save({ ...base, id: 'r1', slug: 'desk', name: 'Renamed' })).statusCode, 200);
+    const response = await f.rollback('r1', 1);
+    assert.equal(response.statusCode, 200, response.body);
+    assert.equal(response.json().integration.slug, 'desk');
+    const restored = f.db.getIntegration('r1')!;
+    assert.deepEqual([restored.name, restored.slug], ['TEST ⟷ Freshworks', 'desk']);
+    const history = await f.history('r1', '?limit=1');
+    assert.deepEqual(history.body.revisions[0].changes.map(change => change.field), ['name'], 'the rollback does not touch the slug');
+    assert.equal(history.body.revisions[0].summary, 'Rolled back to v1');
+
+    // Changed since the revision: the current slug stays, never the revision's.
+    await f.save({ ...base, id: 'r2', slug: 'old', name: 'Old' });
+    await f.save({ ...base, id: 'r2', slug: 'new', name: 'New' });
+    assert.equal((await f.rollback('r2', 1)).statusCode, 200);
+    assert.deepEqual([f.db.getIntegration('r2')!.name, f.db.getIntegration('r2')!.slug], ['Old', 'new']);
+    assert.equal(f.db.findIntegrationBySlug('old'), null);
+
+    // Removed since the revision: it stays removed.
+    await f.save({ ...base, id: 'r3', slug: 'gone', name: 'Kept' });
+    await f.save({ ...base, id: 'r3', slug: null, name: 'Cleared' });
+    assert.equal((await f.rollback('r3', 1)).statusCode, 200);
+    assert.deepEqual([f.db.getIntegration('r3')!.name, f.db.getIntegration('r3')!.slug], ['Kept', undefined]);
+
+    // A revision that differs from the current rule only in the slug matches the current configuration.
+    await f.save({ ...base, id: 'r4' });
+    await f.save({ ...base, id: 'r4', slug: 'only' });
+    const same = await f.rollback('r4', 1);
+    assert.equal(same.statusCode, 409);
+    assert.equal(same.json().error, 'Revision 1 matches the current configuration');
+    assert.deepEqual([f.db.getIntegration('r4')!.slug, f.db.currentRuleVersion('r4')], ['only', 2]);
+  } finally { await f.close(); }
+});
+
 test('a rollback to a revision recorded without a setting gives it the default, never the value stored now', async () => {
   const f = await fixture();
   try {

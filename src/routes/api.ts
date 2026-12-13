@@ -34,7 +34,7 @@ import { SyncEngine } from '../services/sync/syncEngine.js';
 import { CreationIntentService, CreationIntentResolutionError } from '../services/sync/creationIntentService.js';
 import { ManualLinkError, ManualLinkService } from '../services/sync/manualLinkService.js';
 import { importExternalConfig, externalConfigWarnings } from '../services/migration/externalConfigImporter.js';
-import { exportIntegrations, parseIntegrationExport } from '../services/migration/integrationTransfer.js';
+import { duplicateSlug, exportIntegrations, parseIntegrationExport, type ExportedIntegration } from '../services/migration/integrationTransfer.js';
 import { RULE_TEMPLATES } from '../services/setup/ruleTemplates.js';
 import { allowedValueLabels, freshFieldOptions, freshStatusChoices, suggestFieldMappings, suggestPriorityMappings, suggestStatusMappings } from '../services/setup/autoMapping.js';
 import { classifySyncError } from '../services/queue/errorClassifier.js';
@@ -56,7 +56,7 @@ import { isWithinSchedule, isValidTimeZone, isValidDateKey, canonicalTimeZoneCas
 import { IntegrationRule, Connection, JiraConfig, FreshConfig, NotificationConfig, AlertNotification, type LinkDetails,
   type TitleTemplates, type CommentHeaderTemplates, type LabelTagFilter, type JiraCreateMetaResult,
   type JqlTestResult, type RulePreviewResult, type AdminAuthMode, type IntegrationRevision, type IntegrationRevisionsPage,
-  type AdminAuditPage } from '../types/index.js';
+  type AdminAuditPage, type IntegrationApplyItem, type IntegrationApplyResponse } from '../types/index.js';
 
 /** Failed-authentication limiter: at most this many failures per client IP per window. */
 const AUTH_FAILURE_LIMIT = 20;
@@ -64,6 +64,14 @@ const AUTH_FAILURE_WINDOW_MS = 5 * 60_000;
 const AUTH_FAILURE_MAX_ENTRIES = 1000;
 /** Refusal of a save that would enable a rule while a link reconcile of it is RUNNING (JFSHD-134). */
 const RECONCILE_RUNNING_ERROR = 'A link reconcile is running for this rule; wait for it to finish or cancel it before enabling the rule';
+const slugTakenError = (slug: string, holderName: string) => `The slug "${slug}" is already used by the integration rule "${holderName}"`;
+const duplicateSlugError = (duplicate: { slug: string; first: number; second: number }) =>
+  `Integrations #${duplicate.first} and #${duplicate.second} have the same slug "${duplicate.slug}"`;
+
+/** A rule of a declarative apply that its save refused inside the transaction (which this rolls back). */
+class ApplyRefusedError extends Error {
+  constructor(readonly slug: string, message: string) { super(message); }
+}
 
 const directionSchema = z.enum(['BIDIRECTIONAL', 'JIRA_TO_FRESH', 'FRESH_TO_JIRA']);
 const text = z.string().trim().min(1);
@@ -169,10 +177,16 @@ const holidayDatesSchema = z.array(z.string().trim().refine(isValidDateKey, 'hol
   .max(MAX_HOLIDAY_DATES, `holidayDates takes at most ${MAX_HOLIDAY_DATES} dates`).transform(dates => [...new Set(dates)].sort()).nullable().optional();
 // null (or an empty string) explicitly unassigns a connection; absent keeps the stored one.
 const connectionRef = z.preprocess(value => value === '' ? null : value, z.string().trim().min(1).nullable().optional());
+/** A rule's config slug (JFSHD-165): what a declarative apply matches a rule of its file by. */
+const SLUG_PATTERN = /^[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?$/;
+const SLUG_MESSAGE = 'slug takes 1 to 64 lowercase letters, digits and hyphens, and starts and ends with a letter or digit';
+const slugText = z.string().trim().regex(SLUG_PATTERN, SLUG_MESSAGE);
+// null (or a blank string) removes the slug; absent keeps the stored one.
+const slugSchema = z.preprocess(value => typeof value === 'string' && value.trim() === '' ? null : value, slugText.nullable().optional());
 // Sweeps run on polling cycles, so an interval below the polling interval means every cycle. Up to seven days.
 const sweepIntervalMinutes = z.number().int().min(1).max(10080);
 const integrationSchema = z.object({
-  id: text.optional(), name: optionalText, enabled: z.boolean().optional(),
+  id: text.optional(), name: optionalText, slug: slugSchema, enabled: z.boolean().optional(),
   jiraConnectionId: connectionRef, freshConnectionId: connectionRef,
   workingOnWeekends: z.boolean().optional(),
   workingHoursFrom: optionalText,
@@ -297,6 +311,14 @@ function validationDetails(error: z.ZodError) {
 }
 
 const connectionName = text.max(120);
+/**
+ * One rule of a declarative apply (POST /api/integrations/apply): the import schema with a required slug, and the
+ * rule's connections named (as the export names them) instead of referenced by id.
+ */
+const applyItemSchema = integrationSchema.extend({
+  slug: z.string({ error: 'slug is required: apply finds the rule to create or update by its slug' }).trim().regex(SLUG_PATTERN, SLUG_MESSAGE),
+  jiraConnectionName: connectionName.optional(), freshConnectionName: connectionName.optional()
+});
 const serviceAgentId = z.preprocess(value => value === '' ? undefined : value, positiveId.optional());
 /** `apiGateway` (scoped token / service account) is a request flag; the stored `cloudId` is never taken from the body. */
 const jiraConfigFields = { baseUrl: jiraUrl, email: z.string().trim().email(), serviceAccountId: optionalText, apiGateway: z.boolean().optional() };
@@ -375,7 +397,7 @@ function normalizeCommentHeaderTemplates(value: CommentHeaderTemplates | null): 
 
 /** Rule settings that a request may remove with null (absent keeps the stored value). */
 type NullableRuleSettings = { titleTemplates?: TitleTemplates | null; commentHeaderTemplates?: CommentHeaderTemplates | null; labelTagFilter?: LabelTagFilter | null;
-  scheduleTimezone?: string | null; workingDays?: number[] | null; holidayDates?: string[] | null };
+  scheduleTimezone?: string | null; workingDays?: number[] | null; holidayDates?: string[] | null; slug?: string | null };
 
 /** Applies POST /integrations defaults for absent optional fields, preserving values from an existing rule. */
 function buildIntegrationRule(body: Omit<Partial<IntegrationRule>, keyof NullableRuleSettings> & NullableRuleSettings & Pick<IntegrationRule, 'jiraProjectKey' | 'jiraIssueType'>,
@@ -383,6 +405,7 @@ function buildIntegrationRule(body: Omit<Partial<IntegrationRule>, keyof Nullabl
   const rule: IntegrationRule = {
     id: body.id || crypto.randomUUID(),
     name: body.name || `${body.jiraProjectKey} ⟷ Freshworks`,
+    slug: body.slug !== undefined ? body.slug ?? undefined : existing?.slug,
     enabled: body.enabled !== undefined ? body.enabled : true,
     jiraProjectKey: body.jiraProjectKey,
     jiraIssueType: body.jiraIssueType,
@@ -1426,9 +1449,12 @@ export async function apiRoutes(
   const exportHeaders = (reply: FastifyReply, filename: string) =>
     reply.header('Content-Disposition', `attachment; filename="${filename}"`);
 
+  /** Connection id → name, for the export to name a rule's connections (plain columns: nothing is decrypted). */
+  const connectionNames = () => new Map(db.getConnectionSummaries().map(connection => [connection.id, connection.name]));
+
   fastify.get('/integrations/export', async (_req: FastifyRequest, reply: FastifyReply) => {
     exportHeaders(reply, `sync-hub-integrations-${new Date().toISOString().slice(0, 10)}.json`);
-    return exportIntegrations(db.getAllIntegrations());
+    return exportIntegrations(db.getAllIntegrations(), connectionNames());
   });
 
   fastify.get('/integrations/:id/export', async (req: FastifyRequest<{ Params: { id: string } }>, reply: FastifyReply) => {
@@ -1436,13 +1462,22 @@ export async function apiRoutes(
     if (!rule) return reply.code(404).send({ error: 'Integration not found' });
     const slug = rule.name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 60).replace(/-+$/g, '') || 'rule';
     exportHeaders(reply, `sync-hub-integration-${slug}-${new Date().toISOString().slice(0, 10)}.json`);
-    return exportIntegrations([rule]);
+    return exportIntegrations([rule], connectionNames());
   });
 
   fastify.post('/integrations/import', async (req: FastifyRequest, reply: FastifyReply) => {
     let items;
     try { items = parseIntegrationExport(req.body, integrationSchema); }
     catch (err: any) { return reply.code(400).send({ error: err.message }); }
+    const duplicate = duplicateSlug(items);
+    if (duplicate) return reply.code(400).send({ error: duplicateSlugError(duplicate) });
+    // Import always creates rules, so a slug a stored rule has is refused: apply updates that rule instead.
+    for (const item of items) {
+      const holder = item.slug ? db.findIntegrationBySlug(item.slug) : null;
+      if (holder) {
+        return reply.code(409).send({ error: `${slugTakenError(item.slug!, holder.name)}; import creates new rules, so apply the file (POST /api/integrations/apply) to update it` });
+      }
+    }
     // Everything is validated before the first save, so a bad item never leaves a partial import.
     const stamp = new Date().toISOString();
     // Connections are instance-specific: imported rules start unassigned.
@@ -1464,22 +1499,25 @@ export async function apiRoutes(
     return rule;
   });
 
-  type SaveRuleResult = { ok: true; rule: IntegrationRule; version: number | null; recorded: RecordedRevision | null } | { ok: false; status: number; error: string };
+  type SaveRefusal = { status: number; error: string };
+  type SaveRuleResult = { ok: true; rule: IntegrationRule; version: number | null; recorded: RecordedRevision | null } | ({ ok: false } & SaveRefusal);
   /**
-   * The one write path of a rule (POST /integrations and a rollback): the connection and creation guards, the mapping
-   * baselines of the stored rule (before it changes), then the save, which records the revision. Synchronous: no other
-   * request can run between the guards and the write. `version` is the recorded revision, or the current one when the
-   * save changed nothing.
+   * The guards of `saveRule`, which reads only: why the rule cannot be saved over `existing` (null for a new rule), or
+   * null when it can. A declarative apply's dry run asks it without saving.
    */
-  const saveRule = (rule: IntegrationRule, existing: IntegrationRule | null, revision: RevisionContext): SaveRuleResult => {
+  const ruleSaveRefusal = (rule: IntegrationRule, existing: IntegrationRule | null): SaveRefusal | null => {
     // Types come from the rows: a connection whose configuration cannot be read is still a connection of its type.
     const typeError = connectionTypeError(db, rule);
-    if (typeError) return { ok: false, status: 400, error: typeError };
+    if (typeError) return { status: 400, error: typeError };
+    if (rule.slug) {
+      const holder = db.findIntegrationBySlug(rule.slug);
+      if (holder && holder.id !== rule.id) return { status: 409, error: slugTakenError(rule.slug, holder.name) };
+    }
     if (rule.enabled && (!rule.jiraConnectionId || !rule.freshConnectionId)) {
-      return { ok: false, status: 400, error: 'An enabled integration requires both a Jira connection and a Freshworks connection' };
+      return { status: 400, error: 'An enabled integration requires both a Jira connection and a Freshworks connection' };
     }
     // Polling would rediscover, and duplicate, the pairs the reconcile has not linked yet.
-    if (rule.enabled && db.hasRunningReconcile(rule.id)) return { ok: false, status: 409, error: RECONCILE_RUNNING_ERROR };
+    if (rule.enabled && db.hasRunningReconcile(rule.id)) return { status: 409, error: RECONCILE_RUNNING_ERROR };
     // Link identity is scoped by connection, so a rule with links cannot move to other connections.
     // Assigning connections to a rule that has none (links from before connections existed) is allowed.
     if (existing) {
@@ -1490,13 +1528,13 @@ export async function apiRoutes(
         Boolean(existing.freshConnectionId && changes(existing.freshConnectionId, rule.freshConnectionId));
       if (connectionsChanged) {
         if (connectionsMoved && db.integrationHasLinks(existing.id)) {
-          return { ok: false, status: 409, error: 'The connections of an integration with links cannot be changed; delete its links or the integration first' };
+          return { status: 409, error: 'The connections of an integration with links cannot be changed; delete its links or the integration first' };
         }
         if (db.integrationIsBusy(existing.id)) {
-          return { ok: false, status: 409, error: 'The connections of an integration cannot be changed while a sync job or historical migration for it is running; try again when it finishes' };
+          return { status: 409, error: 'The connections of an integration cannot be changed while a sync job or historical migration for it is running; try again when it finishes' };
         }
         if (connectionsMoved && db.integrationHasOpenCreationIntents(existing.id)) {
-          return { ok: false, status: 409, error: 'The connections of an integration with unresolved creation intents cannot be changed; resolve or reject them first' };
+          return { status: 409, error: 'The connections of an integration with unresolved creation intents cannot be changed; resolve or reject them first' };
         }
       }
     }
@@ -1508,14 +1546,26 @@ export async function apiRoutes(
         db.getConnection(rule.jiraConnectionId!);
         freshConfig = db.getFreshConnectionConfig(rule.freshConnectionId!);
       } catch (error) {
-        if (error instanceof ConnectionUnreadableError) return { ok: false, status: 409, error: `The rule cannot be saved enabled: ${error.message}` };
+        if (error instanceof ConnectionUnreadableError) return { status: 409, error: `The rule cannot be saved enabled: ${error.message}` };
         throw error;
       }
     }
     if (freshConfig && rule.direction !== 'FRESH_TO_JIRA') {
       try { assertFreshTicketTypeCanCreate(freshConfig.platform, rule.freshTicketType); }
-      catch (error: any) { return { ok: false, status: 400, error: error.message }; }
+      catch (error: any) { return { status: 400, error: error.message }; }
     }
+    return null;
+  };
+
+  /**
+   * The one write path of a rule (POST /integrations, a rollback and a declarative apply): the guards
+   * (`ruleSaveRefusal`), the mapping baselines of the stored rule (before it changes), then the save, which records the
+   * revision. Synchronous: no other request can run between the guards and the write. `version` is the recorded
+   * revision, or the current one when the save changed nothing.
+   */
+  const saveRule = (rule: IntegrationRule, existing: IntegrationRule | null, revision: RevisionContext): SaveRuleResult => {
+    const refusal = ruleSaveRefusal(rule, existing);
+    if (refusal) return { ok: false, ...refusal };
     // Legacy links get the signatures of the rule as stored now, so the change is replayed on them (never the new rule's).
     if (existing) syncEngine.initializeMappingSignatures?.(existing.id);
     try {
@@ -1551,6 +1601,119 @@ export async function apiRoutes(
     if (!result.ok) return reply.code(result.status).send({ error: result.error });
     auditDetails(req, { summary: ruleSaveAudit(result) });
     return { success: true, integration: result.rule };
+  });
+
+  /** A rule of an apply file as apply builds it, with the stored rule it replaces (null when apply creates it). */
+  type ApplyEntry = { item: IntegrationApplyItem; rule: IntegrationRule; existing: IntegrationRule | null };
+
+  /**
+   * The plan of a declarative apply (JFSHD-165), shared by its dry run; reads only. Each rule of the file is built from
+   * the file alone, as a rollback builds one (`buildIntegrationRule(item, null)`: a setting the file does not have takes
+   * its default, never the stored value), and matched with the stored rule of its slug, whose id, `createdAt` and on/off
+   * state it keeps, and its connections unless the file names others (by connection name). A new rule starts disabled.
+   * A rule that would change gets the save guards of `saveRule`; a refusal is the item's `error`.
+   */
+  const planApply = (body: unknown): { ok: true; entries: ApplyEntry[] } | { ok: false; error: string } => {
+    let items: Array<ExportedIntegration & { slug: string }>;
+    try { items = parseIntegrationExport(body, applyItemSchema) as Array<ExportedIntegration & { slug: string }>; }
+    catch (err: any) { return { ok: false, error: err.message }; }
+    const duplicate = duplicateSlug(items);
+    if (duplicate) return { ok: false, error: duplicateSlugError(duplicate) };
+    const connections = db.getConnectionSummaries();
+    const connectionNamed = (type: Connection['type'], name: string): { id: string } | { error: string } => {
+      const label = type === 'jira' ? 'Jira' : 'Freshworks';
+      const matches = connections.filter(connection => connection.type === type && connection.name === name);
+      if (matches.length === 1) return { id: matches[0].id };
+      return { error: matches.length ? `${matches.length} ${label} connections are named "${name}"; give them distinct names` : `No ${label} connection is named "${name}"` };
+    };
+    const entries = items.map(({ jiraConnectionName, freshConnectionName, ...settings }): ApplyEntry => {
+      const slug = settings.slug;
+      const holder = db.findIntegrationBySlug(slug);
+      let existing: IntegrationRule | null = null;
+      let error: string | undefined;
+      if (holder) {
+        try { existing = db.getIntegration(holder.id); }
+        // Fixed text: the parse error would quote the stored row (Project Pitfalls §25).
+        catch { error = 'The stored configuration of the integration rule with this slug cannot be read, so it cannot be updated; delete that rule first'; }
+      }
+      const connectionIds = { jira: existing?.jiraConnectionId ?? null, fresh: existing?.freshConnectionId ?? null };
+      for (const [type, name] of [['jira', jiraConnectionName], ['fresh', freshConnectionName]] as const) {
+        if (!name) continue;
+        const match = connectionNamed(type, name);
+        if ('error' in match) error ??= match.error;
+        else connectionIds[type] = match.id;
+      }
+      const built = buildIntegrationRule({ ...settings, id: holder?.id, enabled: existing?.enabled ?? false,
+        jiraConnectionId: connectionIds.jira, freshConnectionId: connectionIds.fresh }, null);
+      const rule = existing ? { ...built, createdAt: existing.createdAt } : built;
+      // Compared after normalisation, as the save that records the revision compares it.
+      const changes = existing ? diffRuleSnapshots(existing, rule) : [];
+      const action = !holder ? 'create' : existing && changes.length === 0 ? 'unchanged' : 'update';
+      if (!error && action !== 'unchanged') error = ruleSaveRefusal(rule, existing)?.error;
+      return { item: { slug, name: rule.name, action, integrationId: holder?.id ?? null, changes, ...(error ? { error } : {}) }, rule, existing };
+    });
+    return { ok: true, entries };
+  };
+
+  const applySummary = (items: IntegrationApplyItem[]): IntegrationApplyResponse['summary'] => ({
+    create: items.filter(item => item.action === 'create').length,
+    update: items.filter(item => item.action === 'update').length,
+    unchanged: items.filter(item => item.action === 'unchanged').length
+  });
+
+  /** 409 of an apply or dry run with a rule that cannot be applied: every rule's result, the refused ones with `error`. */
+  const sendApplyRefusal = (reply: FastifyReply, dryRun: boolean, results: IntegrationApplyItem[]) => {
+    const refused = results.filter(item => item.error).length;
+    const body: IntegrationApplyResponse = { dryRun, applied: false, summary: applySummary(results), results,
+      error: `${refused} of ${results.length} integration rules cannot be applied; nothing was saved` };
+    return reply.code(409).send(body);
+  };
+
+  /**
+   * Declarative apply (config as code, JFSHD-165): creates or updates the rules of an export file by slug, all or
+   * nothing, each through `saveRule` with an APPLY revision, in one transaction. Never deletes a rule, never changes
+   * on/off state, never writes to Jira or Freshworks.
+   */
+  fastify.post('/integrations/apply', async (req: FastifyRequest, reply: FastifyReply) => {
+    const plan = planApply(req.body);
+    if (!plan.ok) return reply.code(400).send({ error: plan.error });
+    const results = plan.entries.map(entry => entry.item);
+    auditDetails(req, { summary: { count: results.length, ...applySummary(results) } });
+    if (results.some(item => item.error)) {
+      auditDetails(req, { summary: { refused: results.filter(item => item.error).map(item => item.slug) } });
+      return sendApplyRefusal(reply, false, results);
+    }
+    const actor = actorOf(req);
+    const saved = new Map<IntegrationApplyItem, number | null>();
+    try {
+      db.runInTransaction(() => {
+        for (const { item, rule, existing } of plan.entries) {
+          if (item.action === 'unchanged') continue;
+          const result = saveRule(rule, existing, { actor, kind: 'APPLY' });
+          if (!result.ok) throw new ApplyRefusedError(item.slug, result.error);
+          saved.set(item, result.version);
+        }
+      });
+    } catch (error) {
+      if (!(error instanceof ApplyRefusedError)) throw error;
+      const refusedResults = results.map(item => item.slug === error.slug ? { ...item, error: error.message } : item);
+      auditDetails(req, { summary: { refused: [error.slug] } });
+      return sendApplyRefusal(reply, false, refusedResults);
+    }
+    const appliedResults = plan.entries.map(({ item, rule }) => saved.has(item) ? { ...item, integrationId: rule.id, version: saved.get(item) ?? null } : item);
+    auditDetails(req, { summary: { integrationIds: plan.entries.filter(({ item }) => saved.has(item)).map(({ rule }) => rule.id) } });
+    const response: IntegrationApplyResponse = { dryRun: false, applied: true, summary: applySummary(appliedResults), results: appliedResults };
+    return response;
+  });
+
+  // The dry run of an apply: the same plan, guards and 409, nothing saved (a read-only POST, never audited).
+  fastify.post('/integrations/apply/dry-run', async (req: FastifyRequest, reply: FastifyReply) => {
+    const plan = planApply(req.body);
+    if (!plan.ok) return reply.code(400).send({ error: plan.error });
+    const results = plan.entries.map(entry => entry.item);
+    if (results.some(item => item.error)) return sendApplyRefusal(reply, true, results);
+    const response: IntegrationApplyResponse = { dryRun: true, applied: false, summary: applySummary(results), results };
+    return response;
   });
 
   fastify.post('/integrations/:id/resync', async (req: FastifyRequest<{ Params: { id: string } }>, reply: FastifyReply) => {
@@ -1750,7 +1913,9 @@ export async function apiRoutes(
     if (revision.kind === 'DELETE') return reply.code(409).send({ error: `Revision ${version} records a deletion and cannot be restored` });
     if (!revision.snapshot) return reply.code(409).send({ error: `Revision ${version} has no stored configuration and cannot be restored` });
     const { id: _id, createdAt: _created, updatedAt: _updated, ...snapshot } = revision.snapshot as RuleSnapshot & { createdAt?: string; updatedAt?: string };
-    const instance = { jiraConnectionId: current.jiraConnectionId ?? null, freshConnectionId: current.freshConnectionId ?? null, enabled: current.enabled };
+    // The slug is the rule's identity for a declarative apply, so it stays like the connections.
+    const instance = { jiraConnectionId: current.jiraConnectionId ?? null, freshConnectionId: current.freshConnectionId ?? null, enabled: current.enabled,
+      slug: current.slug ?? null };
     const body = { ...Object.fromEntries(Object.entries(snapshot).filter(([, value]) => value !== null && value !== undefined)), ...instance, id: integrationId };
     const parsed = integrationSchema.safeParse(body);
     if (!parsed.success) {
@@ -1776,11 +1941,12 @@ export async function apiRoutes(
       const rules = importExternalConfig(configJson);
       const warnings = externalConfigWarnings(configJson);
       db.runInTransaction(() => {
-        // Connections are not part of an external configuration: keep those of a rule that is replaced.
+        // Connections and the slug are not part of an external configuration: keep those of a rule that is replaced.
         for (const rule of rules) {
           const existing = db.getIntegration(rule.id);
           rule.jiraConnectionId = existing?.jiraConnectionId ?? null;
           rule.freshConnectionId = existing?.freshConnectionId ?? null;
+          rule.slug = existing?.slug;
           const freshConfig = rule.freshConnectionId ? db.getFreshConnectionConfig(rule.freshConnectionId) : null;
           if (freshConfig && rule.enabled && rule.direction !== 'FRESH_TO_JIRA') {
             assertFreshTicketTypeCanCreate(freshConfig.platform, rule.freshTicketType);

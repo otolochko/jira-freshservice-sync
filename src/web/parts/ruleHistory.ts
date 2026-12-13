@@ -5,7 +5,7 @@ import type { IntegrationRevision, IntegrationRevisionsPage, IntegrationRule, Re
 const RULE_HISTORY_PAGE_SIZE = 20;
 
 const KIND_LABELS: Record<RevisionKind, string> = {
-  BASELINE: 'Baseline', CREATE: 'Create', UPDATE: 'Update', IMPORT: 'Import', ROLLBACK: 'Restore', DELETE: 'Delete'
+  BASELINE: 'Baseline', CREATE: 'Create', UPDATE: 'Update', IMPORT: 'Import', APPLY: 'Apply', ROLLBACK: 'Restore', DELETE: 'Delete'
 };
 
 /**

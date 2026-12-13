@@ -197,6 +197,7 @@ COPY src/types ./src/types
 COPY src/db ./src/db
 COPY src/routes ./src/routes
 COPY src/services ./src/services
+COPY src/cli ./src/cli
 RUN npx tsc -p tsconfig.build.json
 
 # Production runtime image
@@ -335,6 +336,9 @@ docker compose down
 
 # Execute a shell inside the container for diagnostics
 docker compose exec jira-freshservice-sync sh
+
+# Export the integration rules to a file (sync-hub CLI: docs/tools-and-scripts.md, section 5)
+docker compose exec -T jira-freshservice-sync node dist/cli/syncHub.js config export > rules.json
 ```
 
 ---

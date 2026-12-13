@@ -288,6 +288,42 @@ test('POST /api/integrations/import/external imports rules, preserves connection
   }
 });
 
+test('POST /api/integrations/import/external keeps the slug of a rule it replaces (JFSHD-165)', async t => {
+  const f = await createFixture();
+  try {
+    const jiraConnectionId = addJiraConnection(f.db);
+    const freshConnectionId = addFreshConnection(f.db);
+    const replaceId = 'replace-target-id';
+    f.db.saveIntegration(baseRule(replaceId, { slug: 'service-desk', jiraConnectionId, freshConnectionId }));
+    const minimalExternal = {
+      triggers: { left: { configuration: { project: { key: 'DEMO' } } } },
+      types: [{ left: { name: 'Task' }, right: { name: 'Incident' }, direction: 'Both' }]
+    };
+    const origUuid = crypto.randomUUID.bind(crypto);
+    let uuidCalls = 0;
+    // The importer's first id is the rule id: it matches the stored rule, so the import replaces it.
+    t.mock.method(crypto, 'randomUUID', () => (++uuidCalls === 1 ? replaceId : origUuid()));
+
+    const replaced = await f.call('POST', '/api/integrations/import/external', minimalExternal);
+    assert.equal(replaced.statusCode, 200, replaced.body);
+    assert.deepEqual([replaced.json().integrations[0].id, replaced.json().integrations[0].slug], [replaceId, 'service-desk']);
+    const saved = f.db.getIntegration(replaceId)!;
+    assert.deepEqual([saved.slug, saved.jiraProjectKey, saved.enabled, saved.jiraConnectionId, saved.freshConnectionId],
+      ['service-desk', 'DEMO', false, jiraConnectionId, freshConnectionId]);
+    assert.deepEqual(f.db.findIntegrationBySlug('service-desk'), { id: replaceId, name: saved.name });
+
+    // A rule the import creates has no slug.
+    const created = await f.call('POST', '/api/integrations/import/external', minimalExternal);
+    assert.equal(created.statusCode, 200, created.body);
+    const newId = created.json().integrations[0].id;
+    assert.notEqual(newId, replaceId);
+    assert.equal(f.db.getIntegration(newId)!.slug, undefined);
+    assert.equal(f.db.getIntegration(replaceId)!.slug, 'service-desk');
+  } finally {
+    await f.close();
+  }
+});
+
 test('POST /api/migration/dry-run and /start return proper 200, 400, 404, 409, and sanitized 500 responses', async t => {
   const f = await createFixture();
   try {

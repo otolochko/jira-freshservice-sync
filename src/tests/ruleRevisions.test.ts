@@ -90,6 +90,26 @@ test('import and rollback kinds, reads, and paging of the history', () => {
   } finally { db.close(); }
 });
 
+test('APPLY revisions summarise as Applied, naming the settings an update changed (JFSHD-165)', () => {
+  assert.equal(RULE_FIELD_LABELS.slug, 'Config slug');
+  assert.equal(revisionSummary('APPLY', null), 'Applied');
+  assert.equal(revisionSummary('APPLY', []), 'Applied');
+  assert.equal(revisionSummary('APPLY', diffRuleSnapshots(rule(), rule({ name: 'Renamed', slug: 'desk' }))), 'Applied: Rule name, Config slug');
+  const db = new AppDatabase(':memory:');
+  try {
+    const context = { actor: 'management-token', kind: 'APPLY' as const };
+    assert.deepEqual(db.saveIntegration(rule({ slug: 'desk' }), context), { version: 1, kind: 'APPLY', changes: [] });
+    assert.equal(db.saveIntegration(rule({ slug: 'desk' }), context), null, 'an apply that changes nothing records nothing');
+    const updated = db.saveIntegration(rule({ slug: 'desk', syncComments: false }), context);
+    assert.deepEqual(updated?.changes.map(change => change.label), ['Sync comments']);
+    const rows = revisionRows(db);
+    assert.deepEqual(rows.map(row => [row.version, row.kind, row.actor, row.summary]), [
+      [1, 'APPLY', 'management-token', 'Applied'], [2, 'APPLY', 'management-token', 'Applied: Sync comments']
+    ]);
+    assert.equal(JSON.parse(rows[0].snapshot_json).slug, 'desk', 'the snapshot holds the slug');
+  } finally { db.close(); }
+});
+
 test('a delete records a DELETE revision and the history survives the deleted rule', () => {
   const db = new AppDatabase(':memory:');
   try {

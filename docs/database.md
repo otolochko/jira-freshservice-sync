@@ -56,6 +56,7 @@ erDiagram
     integrations {
         TEXT id PK "Rule UUID"
         TEXT name "Human-readable rule name"
+        TEXT slug "Config slug for declarative apply (NULL = none; unique when set)"
         INTEGER enabled "Flag: 1 active, 0 disabled"
         TEXT jira_connection_id "Jira connection (NULL = unassigned)"
         TEXT fresh_connection_id "Freshworks connection (NULL = unassigned)"
@@ -252,7 +253,7 @@ erDiagram
         TEXT id PK "Row UUID"
         TEXT integration_id UK "Rule ID (no foreign key); UNIQUE with version"
         INTEGER version UK "1, 2, ... per rule"
-        TEXT kind "BASELINE | CREATE | UPDATE | IMPORT | ROLLBACK | DELETE"
+        TEXT kind "BASELINE | CREATE | UPDATE | IMPORT | APPLY | ROLLBACK | DELETE"
         TEXT snapshot_json "JSON rule without timestamps (NULL = could not be read)"
         TEXT actor "session:<8 hex> | management-token | insecure-local | system"
         TEXT summary "One-line description of the change"
@@ -342,6 +343,7 @@ Databases created before the removal of the cosmetic rule group label keep an un
 | :--- | :--- | :--- | :--- | :--- |
 | `id` | `TEXT` | `PRIMARY KEY` | *None* | Unique rule identifier (UUID). |
 | `name` | `TEXT` | `NOT NULL` | *None* | Descriptive label for the integration rule. |
+| `slug` | `TEXT` | `NULL` (added via `ensureColumn`), unique when set (`idx_integrations_slug`) | `NULL` | Config slug: the rule's stable identifier for [declarative apply](api-reference.md#post-apiintegrationsapply), 1–64 lowercase letters, digits and hyphens (checked by the API). `NULL` means none. Read without parsing the row by `findIntegrationBySlug`. |
 | `enabled` | `INTEGER` | `NOT NULL` | `1` | Boolean flag (`1` = enabled, `0` = disabled). |
 | `jira_connection_id` | `TEXT` | `NULL` (added via `ensureColumn`) | `NULL` | Jira [connection](#31a-connections) the rule syncs with. `NULL` means unassigned: polling and sync skip the rule. |
 | `fresh_connection_id` | `TEXT` | `NULL` (added via `ensureColumn`) | `NULL` | Freshworks [connection](#31a-connections) the rule syncs with. `NULL` means unassigned. |
@@ -630,17 +632,17 @@ A manual link of either record deletes its rows; `deleteIntegration` deletes all
 
 ### 3.15 `integration_revisions`
 
-The configuration history of each rule (JFSHD-127): one row per change, written in the transaction of the change by `AppDatabase.saveIntegration(rule, revision?)` (create, update, import, rollback) and `deleteIntegration(id, revision?)`. It has no foreign key to `integrations`, so the history outlives a deleted rule; nothing deletes its rows, and retention never purges them. Created in schema version 3. Read by `listIntegrationRevisions`, `getIntegrationRevision`, `previousRevisionSnapshot`, `currentRuleVersion` and `currentRuleVersions` (the `currentVersion` of `GET /api/integrations`). API: [`GET /api/integrations/:id/revisions`](api-reference.md#get-apiintegrationsidrevisions), [`POST …/revisions/:version/rollback`](api-reference.md#post-apiintegrationsidrevisionsversionrollback).
+The configuration history of each rule (JFSHD-127): one row per change, written in the transaction of the change by `AppDatabase.saveIntegration(rule, revision?)` (create, update, import, declarative apply, rollback) and `deleteIntegration(id, revision?)`. It has no foreign key to `integrations`, so the history outlives a deleted rule; nothing deletes its rows, and retention never purges them. Created in schema version 3. Read by `listIntegrationRevisions`, `getIntegrationRevision`, `previousRevisionSnapshot`, `currentRuleVersion` and `currentRuleVersions` (the `currentVersion` of `GET /api/integrations`). API: [`GET /api/integrations/:id/revisions`](api-reference.md#get-apiintegrationsidrevisions), [`POST …/revisions/:version/rollback`](api-reference.md#post-apiintegrationsidrevisionsversionrollback).
 
 | Column | Type | Constraints | Default | Description |
 | :--- | :--- | :--- | :--- | :--- |
 | `id` | `TEXT` | `PRIMARY KEY` | *None* | Row UUID. |
 | `integration_id` | `TEXT` | `NOT NULL`, `UNIQUE (integration_id, version)` | *None* | Rule the revision belongs to (no foreign key). |
 | `version` | `INTEGER` | `NOT NULL` | *None* | `MAX(version) + 1` of the rule, in the same transaction: 1, 2, 3, ... |
-| `kind` | `TEXT` | `NOT NULL` | *None* | `BASELINE` (recorded at the upgrade to schema v3), `CREATE`, `UPDATE`, `IMPORT`, `ROLLBACK` or `DELETE`. Without a kind, `saveIntegration` records `CREATE` when the id did not exist before the write, else `UPDATE`. |
-| `snapshot_json` | `TEXT` | `NULL` | `NULL` | The rule as `getIntegration` reads it back after the write (for `DELETE`, before it), without `createdAt` and `updatedAt`: connection ids and `enabled` included, no credentials. `NULL` when the row could not be parsed; the stored text is never copied. |
+| `kind` | `TEXT` | `NOT NULL` | *None* | `BASELINE` (recorded at the upgrade to schema v3), `CREATE`, `UPDATE`, `IMPORT`, `APPLY` (`POST /api/integrations/apply`), `ROLLBACK` or `DELETE`. Without a kind, `saveIntegration` records `CREATE` when the id did not exist before the write, else `UPDATE`. |
+| `snapshot_json` | `TEXT` | `NULL` | `NULL` | The rule as `getIntegration` reads it back after the write (for `DELETE`, before it), without `createdAt` and `updatedAt`: connection ids, `slug` and `enabled` included, no credentials. `NULL` when the row could not be parsed; the stored text is never copied. |
 | `actor` | `TEXT` | `NOT NULL` | *None* | `session:<first 8 hex of the session's token hash>`, `management-token`, `insecure-local`, or `system` (baseline, and writes without a caller). |
-| `summary` | `TEXT` | `NOT NULL` | *None* | `Recorded at upgrade`, `Created`, `Imported`, `Changed: <labels>`, `Enabled` / `Disabled`, `Updated` (previous configuration unknown), `Rolled back to v<N>` or `Deleted` (`revisionSummary` in [`ruleRevisions.ts`](../src/services/config/ruleRevisions.ts)). |
+| `summary` | `TEXT` | `NOT NULL` | *None* | `Recorded at upgrade`, `Created`, `Imported`, `Applied` / `Applied: <labels>`, `Changed: <labels>`, `Enabled` / `Disabled`, `Updated` (previous configuration unknown), `Rolled back to v<N>` or `Deleted` (`revisionSummary` in [`ruleRevisions.ts`](../src/services/config/ruleRevisions.ts)). |
 | `note` | `TEXT` | `NULL` | `NULL` | The trimmed `changeNote` of the save or rollback. |
 | `restored_version` | `INTEGER` | `NULL` | `NULL` | `ROLLBACK` only: the version restored. |
 | `created_at` | `DATETIME` | `NULL` | `CURRENT_TIMESTAMP` | When the revision was recorded. |
@@ -698,6 +700,7 @@ The following database indexes are explicitly defined in [`AppDatabase.initSchem
 | `idx_queue_status_sched` | `queue_jobs` | `(status, scheduled_at)` | Crucial composite index used by [`claimNextJob()`](../src/db/database.ts) to retrieve pending jobs eligible for execution (`status = 'PENDING' AND scheduled_at <= ?`). |
 | `idx_migrations_created` | `migration_tasks` | `(created_at DESC)` | Optimizes listing and status monitoring for bulk migration tasks. |
 | `idx_sessions_expires_at` | `sessions` | `(expires_at)` | Speeds up periodic cleanup of expired dashboard sessions. |
+| `idx_integrations_slug` | `integrations` | `(slug) WHERE slug IS NOT NULL` | Partial `UNIQUE` index: at most one rule per config slug (rules without one are not indexed); serves `findIntegrationBySlug`. |
 | `idx_admin_audit_action` | `admin_audit_logs` | `(action)` | Admin audit filter by action; the implicit rowid serves the newest-first order. |
 | `idx_admin_audit_resource` | `admin_audit_logs` | `(resource_type, resource_id)` | Admin audit filter by resource. |
 | `idx_admin_audit_actor` | `admin_audit_logs` | `(actor)` | Admin audit filter by actor. |
@@ -911,6 +914,7 @@ export interface TriggerFiltersConfig {
 export interface IntegrationRule {
   id: string;
   name: string;
+  slug?: string; // Config slug: what POST /api/integrations/apply matches the rule by; unique when set
   enabled: boolean;
   jiraProjectKey: string;
   jiraIssueType: string;
@@ -1184,6 +1188,7 @@ ensureColumn('integrations', 'polling_interval_seconds', 'INTEGER NOT NULL DEFAU
 ensureColumn('integrations', 'linked_sweep', 'TEXT');
 ensureColumn('integrations', 'jira_connection_id', 'TEXT');
 ensureColumn('integrations', 'fresh_connection_id', 'TEXT');
+ensureColumn('integrations', 'slug', 'TEXT');
 ensureColumn('queue_jobs', 'dedup_key', 'TEXT');
 ensureColumn('queue_jobs', 'priority', 'INTEGER NOT NULL DEFAULT 0');
 ensureColumn('queue_jobs', 'integration_id', 'TEXT');

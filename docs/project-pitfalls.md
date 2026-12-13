@@ -1437,15 +1437,16 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
   changed stages; Keep editing, Discard changes and `after`; a save closes without asking; the re-open after a browser
   close; the markup and its expressions), `dashboardWriteSafety.test.ts` (a declined discard sends nothing). In the
   browser: Esc twice quickly on an edited rule leaves the editor and the question on screen.
-- **Rule:** Duplicate (`openWizardDuplicate`) opens a copy through `openWizardEdit`, then deletes `id`, `createdAt` and
-  `updatedAt` (never `''`), names it `<name> (copy)` and sets `enabled: false`; `wizardDuplicate` changes the title
-  and hides the template picker. The rule's ignored records are not copied.
-- **Why:** the save upserts by `id`, so a copy that kept it would overwrite the original rule. An enabled copy on the
+- **Rule:** Duplicate (`openWizardDuplicate`) opens a copy through `openWizardEdit`, then deletes `id`, `createdAt`,
+  `updatedAt` and `slug` (never `''`), names it `<name> (copy)` and sets `enabled: false`; `wizardDuplicate` changes
+  the title and hides the template picker. The rule's ignored records are not copied.
+- **Why:** the save upserts by `id`, so a copy that kept it would overwrite the original rule; the slug is unique
+  (§41), so a copy that kept it would be refused with 409 on every save. An enabled copy on the
   same connections and project matches the same records: it skips every record the original links (linked under
   another integration, no log entry for `POLLING`) and new records go to whichever rule handles them first, so the
   copy starts disabled until its project, issue type or filters differ.
 - **Check:** `src/tests/dashboardWizardGuard.test.ts` and `dashboardWriteSafety.test.ts` (the copy's save body has no
-  `id`), `src/tests/connections.test.ts` (an enabled copy creates and writes nothing for the original's records).
+  `id` and `slug: null`), `src/tests/connections.test.ts` (an enabled copy creates and writes nothing for the original's records).
 - **Rule:** the Status matrix lists (`jiraTransitionFields`, `jiraTransitionPaths`, `freshClosedStatuses`) stop
   adding at the API limits (20, 20, 50; value 2000 and names 255 characters; at most two intermediate statuses), the
   same parity as §11. `wizardPayload` drops only rows that are blank in every input and sends a partly filled row, so
@@ -1984,7 +1985,7 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
   paths); `web` copies `scripts/build-web.mjs`, `src/types`, `src/services/sync/scheduleHelper.ts` (the operating
   schedule check the rule editor's preview imports, §37) and `src/web`; `server` copies the tsconfigs and the src
   entries `tsconfig.build.json` compiles, one by one: `src/server.ts`, `src/types`, `src/db`, `src/routes`,
-  `src/services` (so a `src/web` or test edit never reruns `tsc`). The runtime image copies `node_modules` first and
+  `src/services`, `src/cli` (so a `src/web` or test edit never reruns `tsc`). The runtime image copies `node_modules` first and
   `dist` last. When a build step gains an input (a new Tailwind `content` path, a file `build-web.mjs` reads, a folder
   outside `src/web` and `src/types` that browser code imports (or, like `scheduleHelper.ts`, a single server
   file it imports, which must then import nothing outside the `web` stage), a new top-level entry under `src` for the server), add
@@ -1993,10 +1994,11 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
 - **Why:** with one build step after `COPY src` and `COPY public`, any edit (a test, a local `npm run dev:css` output,
   a tsconfig, which was copied before `npm ci`) reran the whole build, and `npm ci` too for a tsconfig. A missing input
   fails differently per stage: the web type check and the server build fail loudly (`Cannot find module`), except for
-  a server entry file nothing imports, which would be missing from `dist` (none exists: `dist/server.js` is the only
-  entry); Tailwind does not fail: a `content` path absent from the `css` stage silently drops its classes from the
+  an entry file nothing imports, which would be missing from `dist` (`dist/cli/syncHub.js`, the `sync-hub` CLI of
+  §41, is one: the server never imports `src/cli`); Tailwind does not fail: a `content` path absent from the `css` stage silently drops its classes from the
   image's `public/tailwind.css`.
-- **Check:** the CI docker job builds the image and probes `/api/health` and `/assets/*.js`. After changing the Tailwind
+- **Check:** the CI docker job (and the release smoke test) builds the image, probes `/api/health` and `/assets/*.js`
+  and runs `node dist/cli/syncHub.js config export` in the container. After changing the Tailwind
   `content` paths, compare the image's CSS with a local build:
   `docker run --rm --entrypoint cat <image> /app/public/tailwind.css | cmp - public/tailwind.css` after
   `npm run build:css`.
@@ -2916,13 +2918,14 @@ docs/configuration.md §4.5 and §19 above.
 - **Rule (one write path):** a rollback validates the revision's snapshot with `integrationSchema`, builds the rule
   from it with `buildIntegrationRule(body, null)` (never with the stored rule: its fallbacks would keep stored values of
   settings the snapshot does not have, such as `triggerFilters` of a legacy `BASELINE`) and saves it through `saveRule` in `src/routes/api.ts`, the same function as
-  `POST /api/integrations`: connection types, an enabled rule's connections, the link, busy and creation-intent guards,
+  `POST /api/integrations` and a declarative apply (§41): the guards of `ruleSaveRefusal` (connection types, a slug
+  another rule has, an enabled rule's connections, the link, busy and creation-intent guards),
   `initializeMappingSignatures` of the rule as stored *before* the save, then `saveIntegration`, with no `await` between
   the guards and the write. Never write the rule row, or the revision, any other way.
 - **Rule (instance state stays):** the rule keeps its id, `createdAt`, current `jiraConnectionId`,
-  `freshConnectionId` and `enabled`; everything else comes from the snapshot. A snapshot equal to the stored rule
-  (those aside) after normalisation (the built rule is compared, not the raw snapshot) is refused with 409 rather than
-  saved. `buildIntegrationRule` must therefore match `upsertIntegration` / `mapIntegrationRow` storage defaults and
+  `freshConnectionId`, `slug` (its identity for a declarative apply, §41) and `enabled`; everything else comes from the
+  snapshot. A snapshot equal to the stored rule (those aside) after normalisation (the built rule is compared, not the
+  raw snapshot) is refused with 409 rather than saved. `buildIntegrationRule` must therefore match `upsertIntegration` / `mapIntegrationRow` storage defaults and
   normalisations (such as `{ jiraFilters: [], freshFilters: [] }` when `triggerFilters` is omitted, and `undefined` for
   blank optional text columns), otherwise a legacy snapshot sees a phantom diff before save and answers 200 without
   recording a revision.
@@ -2994,3 +2997,86 @@ docs/configuration.md §4.5 and §19 above.
   - Rule changes made while running an earlier version (after a rollback of the software, see CHANGELOG) record no
     revision; the next save compares with the last revision recorded before. Restoring a database backup (§15) also
     brings back the history and audit log as they were then.
+
+## 41. Declarative apply matches by slug, builds from the file alone and saves all or nothing
+
+Config as code (JFSHD-165): `POST /api/integrations/apply`, its dry run and the `sync-hub` CLI on top of them. Routes:
+docs/api-reference.md (`POST /api/integrations/apply`, `POST /api/integrations/apply/dry-run`, export and import);
+workflow: docs/migration.md (Declarative apply); CLI: docs/tools-and-scripts.md §5; storage: docs/database.md §3.2.
+
+- **Rule (one write path):** `planApply` in `src/routes/api.ts` only reads: it parses the file, matches and builds
+  each rule and asks `ruleSaveRefusal` (the guards of `saveRule`, which only read) about every create and update. The
+  apply then saves each of them with `saveRule` inside one `db.runInTransaction`, with the revision `{ actor:
+  actorOf(req), kind: 'APPLY' }`, so the guards run again inside the transaction. A save refused there (a
+  `LegacyLinkConflictError`) throws `ApplyRefusedError`, which rolls back every rule of the file and answers the same
+  409 as a planned refusal. Never write a rule of an apply any other way, and never save part of a file.
+- **Rule (built from the file alone):** each rule is built with `buildIntegrationRule(item, null)`, never with the
+  stored rule, so a setting the file leaves out takes the `POST /api/integrations` default instead of keeping the
+  stored value, as in a rollback (§40). A rule is `unchanged` when `diffRuleSnapshots(stored, built)` is empty, so
+  `buildIntegrationRule` must keep matching the storage defaults and normalisation of `upsertIntegration` /
+  `mapIntegrationRow`: otherwise an applied export shows a phantom update on every diff (the CLI exits 2 on every run)
+  while the save records no revision for it.
+- **Rule (instance state stays):** an updated rule keeps its id, `createdAt` and `enabled`, and its connections unless
+  the file names others. A new rule gets a new id, is created disabled and has only the connections the file names.
+  The file's `enabled`, ids, timestamps and connection ids are ignored, so a diff never reports `Enabled` and
+  switching a rule on or off never makes the file stale.
+- **Rule (a connection name resolves to exactly one connection):** `jiraConnectionName` / `freshConnectionName` are
+  matched exactly against `getConnectionSummaries()` (plain columns, nothing decrypted), within the connection type.
+  No match or several matches is the rule's error (`No Jira connection is named "X"`, `2 Jira connections are named
+  "X"; give them distinct names`). Never fall back to the first match, ignore letter case or take a connection of the
+  other type. The export writes the names from the same summaries, and native import ignores them.
+- **Rule (the slug is identity):** `integrations.slug` has the partial unique index `idx_integrations_slug`, and
+  `ruleSaveRefusal` refuses a slug another rule has (409), so every save path answers before the index would throw.
+  What is not a configuration change keeps it: a rollback keeps the current slug (like its connections), an external
+  import keeps the slug of the rule it replaces, and the dashboard's Duplicate drops it. Native import keeps the
+  file's slugs but refuses one repeated in the file (400) and one a stored rule has (409): it always creates rules, so
+  it must never take over an existing identity. A slug is never lowercased (uppercase is a 400), so a file and an
+  instance cannot disagree on case.
+- **Rule (the dry run is a separate read-only route):** `POST /api/integrations/apply/dry-run` runs the same
+  `planApply`, answers the same 409 and never writes. It is in `READ_ONLY_POSTS`, so it records no admin audit row. Do
+  not turn it into a `?dryRun=true` flag of the audited route: a CI diff on every pull request would fill
+  `admin_audit_logs`, which is never purged.
+- **Rule (nothing beyond the file's rules, nothing remote):** apply never deletes a rule missing from the file, never
+  changes on/off state and never calls Jira or Freshworks. The CLI (`src/cli/configCli.ts`) is only a client of the
+  export and apply routes: no database access, so no second process on the database.
+- **Rule (the CLI never hands the token on):** the token comes only from `MANAGEMENT_API_TOKEN`, never from an
+  argument; the URL must be http(s) without credentials; axios follows no redirect (`maxRedirects: 0`), so a redirect
+  cannot carry the bearer token to another host; a transport failure prints only its error code.
+- **Why:** import always creates rules, so an export could not update another instance, and ids differ between
+  instances while names are edited, so neither can match rules. A file whose omitted settings fell back to stored
+  values could never remove a setting, and the result would depend on the target's history (as for a rollback, §40).
+  Saving rule by rule would leave half a configuration after a refused rule. Connection ids are instance-specific, so
+  the file names connections, and a name matching two connections would assign one of them by chance. On/off state
+  stays with the instance because enabling is an operational decision taken after review there: a new rule from Git
+  could otherwise start polling and creating records at once, and a rule removed from the file must not take its links
+  with it. The dry run is a separate route because the admin audit log is never purged (§40).
+- **Check:** `src/tests/integrationTransfer.test.ts` (export with the slug and connection names, never ids; import
+  keeping a free slug and refusing a taken or repeated one; the slug of `POST /api/integrations`; apply creating
+  disabled rules with connections by name and `APPLY` revisions after a dry run that saved nothing; a repeated apply
+  changing nothing; an update keeping id, creation time, on/off state, connections and links; a setting the file omits
+  taking its default; an export applied to its own instance unchanged; unknown or ambiguous connection names; the
+  connection guards; an unreadable connection and an unreadable stored rule with fixed texts; malformed files; a save
+  refused inside the transaction rolling back every rule), `src/tests/configCli.test.ts` (a deterministic export;
+  export, diff, apply and diff again; a refused apply; HTTP errors and a wrong token never printed; `--url`; no
+  redirect followed; file and argument mistakes; a URL with credentials), `src/tests/adminAudit.test.ts` (the apply
+  audited with its counts, saved ids or refused slugs; the dry run never), `src/tests/apiRuleRevisions.test.ts` (a
+  rollback keeping the current slug), `src/tests/ruleRevisions.test.ts` (the `APPLY` summaries) and
+  `src/tests/schemaMigration.test.ts` (the column and the partial unique index on an existing database).
+- **Known remainders:**
+  - The dry run cannot foresee a `LegacyLinkConflictError`, which only the save raises; the apply then answers 409 and
+    saves nothing.
+  - The plan can go stale between a dry run and the apply. The apply plans again and runs every guard inside its
+    transaction, so it never saves on a stale plan, but its result can differ from the reviewed diff.
+  - Rules removed from the file stay on the instance (there is no prune), and on/off state is not managed by the file.
+  - Site-specific ids in mappings (custom field ids, Jira account ids, Freshworks agent, group and department ids,
+    status names) are copied as they are; nothing checks them against the target's metadata.
+  - A rule row whose configuration cannot be parsed (§25) is left out of the export, as before, and blocks an apply of
+    its slug with a fixed error until it is deleted.
+  - The body is limited by Fastify's default of 1 MiB, like import; a larger file answers 413.
+  - Connection names are not unique by constraint; two connections of a type with the same name block every rule of a
+    file that names them, until one is renamed.
+  - A top-level key the schema does not know is ignored, as in `POST /api/integrations`, so a misspelt setting takes
+    its default; the diff shows it only when the stored value differs.
+  - There is no read-only token: the dry run needs the full management token, so a CI job that can plan can also
+    apply. The GitHub Actions example in docs/migration.md keeps the token in an environment with required reviewers
+    for both jobs and says why.

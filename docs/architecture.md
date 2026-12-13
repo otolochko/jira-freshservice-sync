@@ -41,7 +41,7 @@ Jira sites and Freshworks accounts are named **connections** stored in the `conn
 | [`commentSync.ts`](../src/services/sync/commentSync.ts), [`attachmentSync.ts`](../src/services/sync/attachmentSync.ts), [`subtaskSync.ts`](../src/services/sync/subtaskSync.ts) | Comments, files and tasks delivered after the record itself |
 | [`database.ts`](../src/db/database.ts) | Synchronous SQLite WAL storage and schema evolution |
 | [`backup.ts`](../src/db/backup.ts) | Scheduled online SQLite backups (`db.backup()`), rotation, and encryption-gated downloads |
-| [`api.ts`](../src/routes/api.ts) | Connections, settings, backups, observability, integration rules (with their history and rollback), metadata, polling status, migration, logs, the admin audit log, manual operations |
+| [`api.ts`](../src/routes/api.ts) | Connections, settings, backups, observability, integration rules (with their history, rollback and declarative apply by slug), metadata, polling status, migration, logs, the admin audit log, manual operations |
 | [`ruleRevisions.ts`](../src/services/config/ruleRevisions.ts) | Pure diff of two rule snapshots (`diffRuleSnapshots`, labels per setting in `RULE_FIELD_LABELS`) and the one-line summary of a revision; used by `database.ts` when it records a revision and by the history route |
 | [`adminAudit.ts`](../src/services/http/adminAudit.ts) | The admin audit log: actor strings, the action of every mutation route (`AUDITED_ROUTES`) and the read-only POSTs, allowlisted per-request details (`auditDetails`) and the one `onResponse` hook that writes `admin_audit_logs` |
 | [`healthReport.ts`](../src/services/health/healthReport.ts), [`metrics.ts`](../src/services/health/metrics.ts) | Detailed operational health evaluation (`GET /api/health/details`) and Prometheus text metrics (`GET /api/metrics`) |
@@ -51,6 +51,7 @@ Jira sites and Freshworks accounts are named **connections** stored in the `conn
 | [`freshClient.ts`](../src/services/freshservice/freshClient.ts) | Platform-specific Freshworks endpoints, incremental discovery, tickets, notes, attachments and tasks |
 | [`migrationEngine.ts`](../src/services/migration/migrationEngine.ts) | Explicit historical backfill with progress, cancellation and diagnostics |
 | [`externalConfigImporter.ts`](../src/services/migration/externalConfigImporter.ts) | External JSON configuration → native integration rules |
+| [`configCli.ts`](../src/cli/configCli.ts) | The `sync-hub config export\|diff\|apply` CLI (entry `syncHub.ts`): a client of the export and apply routes for CI, with no database access of its own |
 | [`alertService.ts`](../src/services/notifications/alertService.ts) | Slack, Teams, Discord, Opsgenie and generic outbound failure notifications with two-minute deduplication |
 
 ## Polling and persistence

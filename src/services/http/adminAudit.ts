@@ -46,6 +46,7 @@ export const AUDITED_ROUTES: Readonly<Record<string, AuditedRoute>> = {
   'DELETE /notifications/:id': { action: 'notification.delete', resourceType: 'notification' },
   'POST /integrations/import': { action: 'integration.import', resourceType: 'integration' },
   'POST /integrations/import/external': { action: 'integration.import_external', resourceType: 'integration' },
+  'POST /integrations/apply': { action: 'integration.apply', resourceType: 'integration' },
   'POST /integrations': { action: 'integration.save', resourceType: 'integration' },
   'DELETE /integrations/:id': { action: 'integration.delete', resourceType: 'integration' },
   'POST /integrations/:id/revisions/:version/rollback': { action: 'integration.rollback', resourceType: 'integration' },
@@ -80,6 +81,7 @@ export const READ_ONLY_POSTS: ReadonlySet<string> = new Set([
   'POST /integrations/auto-map',
   'POST /integrations/:id/preview',
   'POST /integrations/preview-draft',
+  'POST /integrations/apply/dry-run',
   'POST /migration/dry-run'
 ]);
 

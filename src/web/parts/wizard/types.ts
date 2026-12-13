@@ -121,6 +121,8 @@ export interface FilterRow {
 export interface WizardForm {
   id?: string;
   name?: string;
+  /** The config slug as typed (JFSHD-165); the save sends it trimmed, and a blank one as null (removes it). */
+  slug?: string | null;
   enabled?: boolean;
   jiraProjectKey?: string;
   jiraIssueType?: string;
