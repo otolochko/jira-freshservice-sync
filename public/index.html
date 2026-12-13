@@ -1996,6 +1996,54 @@
         </div>
       </div>
 
+      <!-- Reconcile links after a restore (JFSHD-134): a background task of a disabled rule; it writes nothing to Jira or Freshworks -->
+      <div class="glass-card rounded-lg p-6 border border-slate-800 space-y-5">
+        <div class="space-y-1">
+          <h3 class="text-sm font-semibold text-slate-400">Reconcile links after a restore</h3>
+          <p class="text-xs text-slate-400">After restoring an older database backup, rebuilds the lost links of a disabled rule from the pairing comments or cross-reference fields on both records, so enabling the rule does not duplicate those pairs. It writes nothing to Jira or Freshworks; each record it cannot prove is listed in Activity logs.</p>
+        </div>
+
+        <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
+          <div>
+            <label for="reconcile-rule" class="block text-xs font-medium text-slate-300 mb-1.5">Integration rule</label>
+            <select
+              id="reconcile-rule"
+              x-model="reconcileForm.integrationId"
+              class="w-full bg-slate-900 border border-slate-700/80 rounded-md px-3.5 py-2 text-sm text-fg focus:border-blue-500 transition-colors">
+              <option value="" disabled>Select a rule</option>
+              <template x-for="item in integrations" :key="item.id">
+                <option :value="item.id" :selected="item.id === reconcileForm.integrationId" x-text="item.name + (item.enabled ? ' (enabled)' : '')"></option>
+              </template>
+            </select>
+          </div>
+
+          <div>
+            <label for="reconcile-since" class="block text-xs font-medium text-slate-300 mb-1.5">
+              <span>Since</span> <span class="font-normal text-slate-500" x-text="timeZone === 'utc' ? '(UTC, optional)' : '(local time, optional)'"></span>
+            </label>
+            <input
+              id="reconcile-since"
+              type="datetime-local"
+              x-model="reconcileForm.since"
+              class="w-full bg-slate-900 border border-slate-700/80 rounded-md px-3.5 py-2 text-sm text-fg focus:border-blue-500 transition-colors">
+            <p class="text-[11px] text-slate-500 mt-1">The time of the backup (backup file names are in UTC); required when the rule was never polled in this database</p>
+          </div>
+        </div>
+
+        <div class="pt-3 border-t border-slate-800 flex flex-wrap items-center justify-end gap-3">
+          <span x-show="reconcileBlocked" class="text-[11px] text-slate-400" x-text="reconcileBlocked"></span>
+          <button
+            type="button"
+            @click="startReconcile()"
+            :disabled="!!reconcileBlocked || isReconciling"
+            :title="reconcileBlocked"
+            class="px-4 py-2.5 bg-card hover:bg-slate-800 disabled:opacity-40 disabled:cursor-not-allowed text-fg text-xs font-medium rounded-md border border-slate-700 transition-colors flex items-center gap-2 cursor-pointer">
+            <i :class="isReconciling ? 'icon-loader-circle animate-spin' : 'icon-link'" aria-hidden="true"></i>
+            <span>Reconcile links</span>
+          </button>
+        </div>
+      </div>
+
       <!-- Migration Tasks History Table -->
       <div class="glass-card rounded-lg overflow-hidden border border-slate-800">
         <div class="p-5 border-b border-slate-800/80 flex flex-wrap gap-2 items-center justify-between">
@@ -2036,14 +2084,16 @@
                     <div class="flex flex-col gap-0.5">
                       <div class="flex items-center gap-1.5">
                         <span class="font-semibold text-fg text-xs" x-text="getIntegrationName(task.integrationId)"></span>
+                        <span x-show="task.kind === 'RECONCILE'" class="px-1.5 py-0.5 rounded bg-slate-800 border border-slate-700 text-slate-300 text-[11px] font-medium">Reconcile links</span>
                       </div>
                       <span class="font-mono text-[11px] text-slate-400" x-text="task.id.substring(0, 13)"></span>
                     </div>
                   </td>
                   <td class="py-3 px-4">
                     <div class="flex flex-col gap-1">
-                      <span class="font-semibold text-[11px]" :class="task.direction === 'JIRA_TO_FRESH' ? 'text-blue-400' : 'text-orange-400'" x-text="task.direction === 'JIRA_TO_FRESH' ? 'Jira ⟶ Freshworks' : 'Freshworks ⟶ Jira'"></span>
-                      <span class="font-mono text-[11px] text-slate-400 truncate max-w-[200px]" :title="task.query || 'Default filter scope'" x-text="task.query || 'Default filter scope'"></span>
+                      <!-- A reconcile task records its rule's direction (neutral, it copies nothing) and the start of its window -->
+                      <span class="font-semibold text-[11px]" :class="task.kind === 'RECONCILE' ? 'text-slate-300' : task.direction === 'JIRA_TO_FRESH' ? 'text-blue-400' : 'text-orange-400'" x-text="task.kind === 'RECONCILE' ? directionLabel(task.direction) : task.direction === 'JIRA_TO_FRESH' ? 'Jira ⟶ Freshworks' : 'Freshworks ⟶ Jira'"></span>
+                      <span class="font-mono text-[11px] text-slate-400 truncate max-w-[200px]" :title="task.kind === 'RECONCILE' ? 'From ' + formatDate(task.query) : (task.query || 'Default filter scope')" x-text="task.kind === 'RECONCILE' ? 'From ' + formatDate(task.query) : (task.query || 'Default filter scope')"></span>
                     </div>
                   </td>
                   <td class="py-3 px-4">
@@ -2063,13 +2113,13 @@
                         <button 
                           @click="openMigrationDetails(task, 'SYNCED')" 
                           class="px-1.5 py-0.5 rounded bg-emerald-500/10 hover:bg-emerald-500/20 text-emerald-400 font-medium border border-emerald-500/30 flex items-center gap-1 cursor-pointer transition-colors"
-                          title="Click to view synced items">
+                          :title="task.kind === 'RECONCILE' ? 'Click to view linked pairs' : 'Click to view synced items'">
                           <i class="icon-check text-[11px]"></i>
-                          <span x-text="task.successItems + ' ok'"></span>
+                          <span x-text="task.successItems + (task.kind === 'RECONCILE' ? ' linked' : ' ok')"></span>
                         </button>
                       </template>
                       <template x-if="!task.successItems">
-                        <span class="text-slate-500">0 ok</span>
+                        <span class="text-slate-500" x-text="task.kind === 'RECONCILE' ? '0 linked' : '0 ok'"></span>
                       </template>
 
                       <span class="text-slate-500">•</span>
@@ -2093,13 +2143,14 @@
                         <button 
                           @click="openMigrationDetails(task, 'FAILED')" 
                           class="px-1.5 py-0.5 rounded bg-card hover:bg-rose-500/10 text-rose-400 font-medium border border-rose-500/30 flex items-center gap-1 cursor-pointer transition-colors"
-                          title="Click to view errors and diagnostics">
+                          :title="task.kind === 'RECONCILE' && task.failedItems ? 'Click to view the records that need review' : 'Click to view errors and diagnostics'">
                           <i class="icon-triangle-alert text-[11px]"></i>
-                          <span x-text="(task.failedItems || task.errors.length) + ' err'"></span>
+                          <!-- A reconcile counts only records as needing review; its task errors (an incomplete listing) read as errors -->
+                          <span x-text="(task.failedItems || task.errors.length) + (task.kind === 'RECONCILE' && task.failedItems ? ' need review' : ' err')"></span>
                         </button>
                       </template>
                       <template x-if="!task.failedItems && (!task.errors || task.errors.length === 0)">
-                        <span class="text-slate-500">0 err</span>
+                        <span class="text-slate-500" x-text="task.kind === 'RECONCILE' ? '0 need review' : '0 err'"></span>
                       </template>
                     </div>
                   </td>
@@ -5427,13 +5478,13 @@
             }" x-text="selectedMigrationTask?.status"></span>
             
             <span class="px-2 py-0.5 rounded text-[11px] font-semibold"
-              :class="selectedMigrationTask?.direction === 'JIRA_TO_FRESH' ? 'bg-blue-500/10 text-blue-400 border border-blue-500/20' : 'bg-orange-500/10 text-orange-400 border border-orange-500/20'"
-              x-text="selectedMigrationTask?.direction === 'JIRA_TO_FRESH' ? 'Jira ⟶ Freshworks' : 'Freshworks ⟶ Jira'">
+              :class="selectedMigrationTask?.kind === 'RECONCILE' ? 'bg-slate-800 text-slate-300 border border-slate-700' : selectedMigrationTask?.direction === 'JIRA_TO_FRESH' ? 'bg-blue-500/10 text-blue-400 border border-blue-500/20' : 'bg-orange-500/10 text-orange-400 border border-orange-500/20'"
+              x-text="selectedMigrationTask?.kind === 'RECONCILE' ? directionLabel(selectedMigrationTask.direction) : selectedMigrationTask?.direction === 'JIRA_TO_FRESH' ? 'Jira ⟶ Freshworks' : 'Freshworks ⟶ Jira'">
             </span>
           </div>
 
           <h2 id="migration-modal-title" class="text-base font-semibold text-fg flex items-center gap-2">
-            <span>Migration task:</span>
+            <span x-text="selectedMigrationTask?.kind === 'RECONCILE' ? 'Reconcile links:' : 'Migration task:'"></span>
             <span class="font-mono text-slate-300 text-xs" x-text="selectedMigrationTask?.id"></span>
             <button 
               @click="copyToClipboard(selectedMigrationTask?.id, 'Job ID copied!')"
@@ -5486,16 +5537,16 @@
         <div class="bg-slate-800/30 border border-slate-700/60 rounded-md p-3.5 space-y-1.5">
           <div class="flex items-center justify-between">
             <span class="text-[11px] font-semibold text-slate-400 ">
-              <span x-text="selectedMigrationTask?.direction === 'JIRA_TO_FRESH' ? 'Executed JQL Query' : 'Executed Filter Query'"></span>
+              <span x-text="selectedMigrationTask?.kind === 'RECONCILE' ? 'Records updated' : selectedMigrationTask?.direction === 'JIRA_TO_FRESH' ? 'Executed JQL Query' : 'Executed Filter Query'"></span>
             </span>
             <button 
-              x-show="selectedMigrationTask?.query"
+              x-show="selectedMigrationTask?.query && selectedMigrationTask?.kind !== 'RECONCILE'"
               @click="copyToClipboard(selectedMigrationTask?.query, 'Query copied!')"
               class="text-[11px] text-blue-400 hover:text-blue-300 cursor-pointer flex items-center gap-1">
               <i class="icon-copy"></i> Copy Query
             </button>
           </div>
-          <div class="bg-slate-950 p-2.5 rounded-lg border border-slate-800 font-mono text-xs text-blue-300 break-all select-all" x-text="selectedMigrationTask?.query || '(Default rule scope - no custom query constraint)'"></div>
+          <div class="bg-slate-950 p-2.5 rounded-lg border border-slate-800 font-mono text-xs text-blue-300 break-all select-all" x-text="selectedMigrationTask?.kind === 'RECONCILE' ? 'From ' + formatDate(selectedMigrationTask.query) : (selectedMigrationTask?.query || '(Default rule scope - no custom query constraint)')"></div>
         </div>
 
         <!-- KPI Metrics Counters -->
@@ -5508,8 +5559,8 @@
             <span class="text-[11px] font-semibold text-slate-400 block mb-1">Processed</span>
             <span class="text-base font-semibold font-mono text-fg" x-text="selectedMigrationTask?.processedItems ?? 0"></span>
           </div>
-          <div @click="migrationDiagnosticTab = 'SYNCED'" class="bg-emerald-500/10 hover:bg-emerald-500/20 border border-emerald-500/20 hover:border-emerald-500/40 rounded-md p-3 text-center cursor-pointer transition-colors" title="Click to view synced items">
-            <span class="text-[11px] font-semibold text-emerald-400 block mb-1">Synced OK</span>
+          <div @click="migrationDiagnosticTab = 'SYNCED'" class="bg-emerald-500/10 hover:bg-emerald-500/20 border border-emerald-500/20 hover:border-emerald-500/40 rounded-md p-3 text-center cursor-pointer transition-colors" :title="selectedMigrationTask?.kind === 'RECONCILE' ? 'Click to view linked pairs' : 'Click to view synced items'">
+            <span class="text-[11px] font-semibold text-emerald-400 block mb-1" x-text="selectedMigrationTask?.kind === 'RECONCILE' ? 'Linked' : 'Synced OK'"></span>
             <span class="text-base font-semibold font-mono text-emerald-400" x-text="selectedMigrationTask?.successItems ?? 0"></span>
           </div>
           <div @click="migrationDiagnosticTab = 'SKIPPED'" class="bg-amber-500/10 hover:bg-amber-500/20 border border-amber-500/20 hover:border-amber-500/40 rounded-md p-3 text-center cursor-pointer transition-colors" title="Click to view skipped items & exact reasons">
@@ -5517,7 +5568,7 @@
             <span class="text-base font-semibold font-mono text-amber-400" x-text="Math.max(0, (selectedMigrationTask?.processedItems || 0) - (selectedMigrationTask?.successItems || 0) - (selectedMigrationTask?.failedItems || 0))"></span>
           </div>
           <div @click="migrationDiagnosticTab = 'FAILED'" class="border rounded-md p-3 text-center cursor-pointer transition-colors" :class="(selectedMigrationTask?.failedItems > 0 || (selectedMigrationTask?.errors && selectedMigrationTask.errors.length > 0)) ? 'bg-rose-500/10 hover:bg-rose-500/20 border-rose-500/30 hover:border-rose-500/50' : 'bg-slate-800/50 hover:bg-slate-800 border-slate-700/60 hover:border-slate-500'" title="Click to view failed items">
-            <span class="text-[11px] font-semibold block mb-1" :class="(selectedMigrationTask?.failedItems > 0 || (selectedMigrationTask?.errors && selectedMigrationTask.errors.length > 0)) ? 'text-rose-400' : 'text-slate-400'">Failed</span>
+            <span class="text-[11px] font-semibold block mb-1" :class="(selectedMigrationTask?.failedItems > 0 || (selectedMigrationTask?.errors && selectedMigrationTask.errors.length > 0)) ? 'text-rose-400' : 'text-slate-400'" x-text="selectedMigrationTask?.kind !== 'RECONCILE' ? 'Failed' : selectedMigrationTask.failedItems || !selectedMigrationTask.errors?.length ? 'Need review' : 'Errors'"></span>
             <span class="text-base font-semibold font-mono" :class="(selectedMigrationTask?.failedItems > 0 || (selectedMigrationTask?.errors && selectedMigrationTask.errors.length > 0)) ? 'text-rose-400' : 'text-slate-400'" x-text="selectedMigrationTask?.failedItems || (selectedMigrationTask?.errors?.length || 0)"></span>
           </div>
         </div>
@@ -5561,7 +5612,7 @@
                     :class="migrationDiagnosticTab === 'SYNCED' ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/30' : 'text-slate-400 hover:text-slate-200'"
                     class="px-2.5 py-1 rounded-lg font-medium transition-colors cursor-pointer flex items-center gap-1.5">
                     <i class="icon-check text-[11px] text-emerald-400"></i>
-                    <span>Synced</span>
+                    <span x-text="selectedMigrationTask.kind === 'RECONCILE' ? 'Linked' : 'Synced'"></span>
                     <span class="text-[11px] font-mono px-1.5 py-0.2 rounded bg-slate-900 border border-slate-700 text-emerald-400" x-text="selectedMigrationTask.diagnostics.filter(d => d.status === 'SYNCED').length"></span>
                   </button>
                   <button 
@@ -5577,7 +5628,7 @@
                     :class="migrationDiagnosticTab === 'FAILED' ? 'bg-rose-500/20 text-rose-300 border border-rose-500/30' : 'text-slate-400 hover:text-slate-200'"
                     class="px-2.5 py-1 rounded-lg font-medium transition-colors cursor-pointer flex items-center gap-1.5">
                     <i class="icon-triangle-alert text-[11px] text-rose-400"></i>
-                    <span>Failed</span>
+                    <span x-text="selectedMigrationTask.kind === 'RECONCILE' ? 'Need review' : 'Failed'"></span>
                     <span class="text-[11px] font-mono px-1.5 py-0.2 rounded bg-slate-900 border border-slate-700 text-rose-400" x-text="selectedMigrationTask.diagnostics.filter(d => d.status === 'FAILED').length"></span>
                   </button>
                 </div>
@@ -5615,7 +5666,7 @@
                             'icon-skip-forward mr-1': item.status === 'SKIPPED',
                             'icon-triangle-alert mr-1': item.status === 'FAILED'
                           }"></i>
-                          <span x-text="item.status"></span>
+                          <span x-text="selectedMigrationTask.kind === 'RECONCILE' ? ({ SYNCED: 'Linked', SKIPPED: 'Skipped', FAILED: 'Needs review' })[item.status] || item.status : item.status"></span>
                         </span>
                       </div>
                       <span class="font-mono text-[11px] text-slate-500" x-text="formatDate(item.timestamp)"></span>
@@ -5695,7 +5746,7 @@
           <template x-if="selectedMigrationTask?.status === 'COMPLETED' && (!selectedMigrationTask?.errors || selectedMigrationTask.errors.length === 0)">
             <div class="bg-emerald-500/10 border border-emerald-500/20 rounded-md p-4 flex items-center gap-3 text-xs text-emerald-300">
               <i class="icon-circle-check text-emerald-400 text-base"></i>
-              <span>Migration completed successfully! No errors or unhandled exceptions occurred.</span>
+              <span x-text="selectedMigrationTask.kind === 'RECONCILE' ? 'Link reconcile finished. The result of each record is in Activity logs.' : 'Migration completed successfully! No errors or unhandled exceptions occurred.'"></span>
             </div>
           </template>
 
@@ -5703,7 +5754,7 @@
           <template x-if="selectedMigrationTask?.status === 'CANCELLED' && (!selectedMigrationTask?.errors || selectedMigrationTask.errors.length === 0)">
             <div class="bg-slate-800/40 border border-slate-700/60 rounded-md p-4 flex items-center gap-3 text-xs text-slate-400">
               <i class="icon-ban text-slate-400 text-base"></i>
-              <span>Migration was cancelled by user. No unexpected errors recorded.</span>
+              <span x-text="selectedMigrationTask.kind === 'RECONCILE' ? 'Link reconcile was cancelled. The links it made are kept.' : 'Migration was cancelled by user. No unexpected errors recorded.'"></span>
             </div>
           </template>
 
@@ -5711,7 +5762,7 @@
           <template x-if="selectedMigrationTask?.status === 'FAILED' && (!selectedMigrationTask?.errors || selectedMigrationTask.errors.length === 0)">
             <div class="bg-rose-500/10 border border-rose-500/20 rounded-md p-4 flex items-center gap-3 text-xs text-rose-300">
               <i class="icon-triangle-alert text-rose-400 text-base"></i>
-              <span>Migration task failed. Please inspect the server logs or Activity logs for detailed backtraces.</span>
+              <span x-text="selectedMigrationTask.kind === 'RECONCILE' ? 'Link reconcile failed. The links it made are kept; see Activity logs.' : 'Migration task failed. Please inspect the server logs or Activity logs for detailed backtraces.'"></span>
             </div>
           </template>
         </div>
@@ -5731,6 +5782,7 @@
 
         <div class="flex items-center gap-3">
           <button 
+            x-show="selectedMigrationTask?.kind !== 'RECONCILE'"
             @click="loadMigrationTaskIntoForm(selectedMigrationTask)" 
             class="px-4 py-2 bg-card hover:bg-slate-800 text-fg text-xs font-medium rounded-md border border-slate-700 transition-colors cursor-pointer flex items-center gap-1.5">
             <i class="icon-external-link text-xs"></i> Load into Form / Rerun

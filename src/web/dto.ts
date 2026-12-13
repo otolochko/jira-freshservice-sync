@@ -7,6 +7,7 @@ export type {
   MigrationTask, PendingWork, PollingState, QueueHourlyStats, QueueJob, RevisionKind, RuleChange, RulePreviewResult, SyncLog, SyncLogRun, SyncLogStatus, TriggerFiltersConfig,
   TriggerFiltersListOrScope,
 } from '../types/index.js';
+import type { MigrationTask } from '../types/index.js';
 
 /** One toast of the notification stack. */
 export interface Toast {
@@ -31,6 +32,13 @@ export interface LinkResponse {
   warnings?: string[];
   subtasks?: number;
   tasks?: number;
+  error?: string;
+}
+
+/** Response of POST /api/integrations/:id/reconcile-links: 202 with the RUNNING reconcile task, or a refusal (JFSHD-134). */
+export interface ReconcileResponse {
+  success?: boolean;
+  task?: MigrationTask;
   error?: string;
 }
 

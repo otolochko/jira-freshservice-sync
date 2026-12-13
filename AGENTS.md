@@ -73,7 +73,7 @@ All files are in [`docs/`](docs/). They are large (`api-reference.md` and `proje
 | Health, metrics, Inbox, error hints | `api-reference.md` (System & Monitoring), `deployment.md` (Monitoring) | 22, 29 |
 | Alerts | `external-integrations.md` §4, `configuration.md` §2.3 | 25, 34, 38 |
 | Rule history, rollback, admin audit log | `sync-engine.md` §18, `database.md` §3.15–3.16, `api-reference.md` (revisions, rollback, `GET /api/audit/admin`), `configuration.md` §4.5 | 19, 27, 40 |
-| Schema, retention, backups, restore | `database.md`, `deployment.md` §7 | 15 |
+| Schema, retention, backups, restore | `database.md`, `deployment.md` §7, `sync-engine.md` §17 | 15 |
 | Historical migration, configuration import and export | `migration.md` | |
 | Jira and Freshworks API calls, ADF | `external-integrations.md` | 16, 21, 33 |
 | Dashboard code and markup | `ui-design.md`, `tools-and-scripts.md` §4, `configuration.md` §4 | 19, 32, 33 |
@@ -129,6 +129,7 @@ Invariants that are easy to break. Each is one line; the details are in the docs
 - **Retention** purges COMPLETED and FAILED jobs, logs and resolved, linked creation intents; PENDING and PROCESSING jobs, unresolved or rejected intents, rule revisions and admin audit rows are never purged.
 - **Rule history and admin audit:** a rule write records its revision inside `saveIntegration`/`deleteIntegration`; a rollback is an ordinary save through `saveRule` that keeps the rule's connections and on/off state and undoes nothing in Jira or Freshworks; every non-GET route is in `AUDITED_ROUTES` or `READ_ONLY_POSTS`, and neither table ever holds a secret, a request body or any part of the session cookie (§40).
 - **Backups:** there is no restore in the UI (manual procedure in `deployment.md`), and a backup download is allowed only when `SETTINGS_ENCRYPTION_KEY` is set (§15).
+- **Reconcile links** (after a restore) links only pairs proven on both records, runs only on a disabled rule (also while sync is paused for maintenance), never writes to Jira or Freshworks and never lifts an ignored record (§15, §23).
 - **Alerts** never block or fail the caller: `AlertService.sendFailureAlert` never rejects. A rule failure passes `integrationId` (without it the alert is a system alert), and nothing widens a destination's routing (§38).
 - **Jira:** the client uses REST API v3; its legacy search fallback is not a general Data Center REST v2 adapter. Scoped API tokens (service accounts) go through the API gateway (connection flag `apiGateway`); no OAuth (§16).
 - **Polling scope:** the first activation checks roughly the last five minutes; older unlinked records require Bulk Migration. Historical migrations do not resume a pagination checkpoint after a restart.

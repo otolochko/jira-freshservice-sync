@@ -97,6 +97,7 @@ The **Jira ⟷ Freshworks Sync Hub** exposes a RESTful management API and pollin
   - [POST /api/integrations/:id/links/:linkId/resync](#post-apiintegrationsidlinkslinkidresync)
   - [GET /api/integrations/:id/ignored-records](#get-apiintegrationsidignored-records)
   - [DELETE /api/integrations/:id/ignored-records/:recordId](#delete-apiintegrationsidignored-recordsrecordid)
+  - [POST /api/integrations/:id/reconcile-links](#post-apiintegrationsidreconcile-links)
 - [Resolving uncertain remote creations](#resolving-uncertain-remote-creations)
 
 ---
@@ -1884,6 +1885,8 @@ Invalid templates and filters return `400 Invalid request body`; the `details` c
   ```
   A `409` is also returned when assigning connections to a rule with links from before connections existed would collide with links already stored for the chosen connection. Assigning connections to a rule that has none is allowed and stamps its existing links with them.
 
+  A save with `enabled: true` (also with `enabled` omitted) while a [link reconcile](#post-apiintegrationsidreconcile-links) of the rule is `RUNNING` answers `409` and nothing is saved: `{ "error": "A link reconcile is running for this rule; wait for it to finish or cancel it before enabling the rule" }`. A save that keeps the rule disabled is accepted (a connection change is still refused while any task of the rule runs, see above).
+
   A rule saved enabled (also with `enabled` omitted, which defaults to `true`) while one of its connections [cannot be read](#get-apiconnections) answers `409` and nothing is saved; the Jira connection is read first. The same body with `enabled: false` is saved, connections included, so a rule whose connection became unreadable can be disabled:
   ```json
   {
@@ -2479,7 +2482,7 @@ Starts an asynchronous bulk historical migration task. The task runs in the back
   }
   ```
 - **400 Bad Request**: Missing mandatory parameters.
-- **409 Conflict**: A migration of the rule is already running, or sync is paused for maintenance (`Sync is paused for maintenance; resume it before starting a migration`). A task that is already running when the pause starts stays `RUNNING` and waits before its next page or item until the resume (an item whose sync had begun finishes first); it can still be cancelled.
+- **409 Conflict**: A migration or a [link reconcile](#post-apiintegrationsidreconcile-links) of the rule is already running, or sync is paused for maintenance (`Sync is paused for maintenance; resume it before starting a migration`). A task that is already running when the pause starts stays `RUNNING` and waits before its next page or item until the resume (an item whose sync had begun finishes first); it can still be cancelled.
 - **500 Internal Server Error**: Upstream failure or integration not found.
 
 #### Example cURL
@@ -2497,7 +2500,7 @@ curl -H "Authorization: Bearer $MANAGEMENT_API_TOKEN" -X POST http://localhost:3
 
 ### GET /api/migration/tasks
 
-Returns recent migration tasks (up to 50, ordered newest first) with live progress counters.
+Returns recent migration tasks (up to 50, ordered newest first) with live progress counters. The list also holds the tasks of [link reconcile](#post-apiintegrationsidreconcile-links), told apart by `kind`.
 
 - **Method**: `GET`
 - **Path**: `/api/migration/tasks`
@@ -2512,6 +2515,7 @@ Returns recent migration tasks (up to 50, ordered newest first) with live progre
     {
       "id": "c1a2b3c4-d5e6-7f8a-9b0c-1d2e3f4a5b6c",
       "integrationId": "7f8b9c1d-2e3a-4b5c-6d7e-8f9a0b1c2d3e",
+      "kind": "MIGRATION",
       "direction": "JIRA_TO_FRESH",
       "query": "project = \"ITSM\" AND status != \"Closed\"",
       "totalItems": 85,
@@ -2549,6 +2553,8 @@ Returns recent migration tasks (up to 50, ordered newest first) with live progre
 }
 ```
 
+`kind` is `MIGRATION` for a historical migration (also every task stored before the field existed) or `RECONCILE` for a link reconcile. On a `RECONCILE` task, `direction` is the rule's direction (`BIDIRECTIONAL` included, used only there), `query` is the window start (ISO 8601), `successItems` counts the linked pairs and `failedItems` the records that need review; the outcome of each record is in `diagnostics` and in the Activity logs.
+
 #### Task Status Values
 
 | Status | Description |
@@ -2569,7 +2575,7 @@ curl -H "Authorization: Bearer $MANAGEMENT_API_TOKEN" -X GET http://localhost:30
 
 ### POST /api/migration/cancel/:id
 
-Signals cancellation to an active bulk migration task. The worker halts upon finishing the current item.
+Signals cancellation to an active bulk migration task, or to a [link reconcile](#post-apiintegrationsidreconcile-links) task. The worker halts upon finishing the current item.
 
 - **Method**: `POST`
 - **Path**: `/api/migration/cancel/:id`
@@ -2790,7 +2796,7 @@ A run matches when its status equals `status` and at least one of its entries ma
 - `freshUrl` is computed independently from the run's Freshworks ticket ID and the rule's Freshworks connection. It is `null` if the ticket ID is missing or zero, or if the Freshworks connection is unassigned, missing, unreadable, or of the wrong type.
 - `status` is the status of the latest attempt: `FAILED` if any of its entries failed, otherwise `SUCCESS` if any succeeded, otherwise `SKIPPED`. A run that failed and then succeeded on a retry is `SUCCESS`.
 - `message` and `error` come from the entry that best describes the outcome: the last failed entry of a failed run, otherwise the entry about the record itself.
-- `jiraKey`, `freshId` and `action` describe the record; sub-task entries keep their own key inside `entries`.
+- `jiraKey`, `freshId` and `action` describe the record; sub-task entries keep their own key inside `entries`. A [link reconcile](#post-apiintegrationsidreconcile-links) run spans many records: it has no `jiraKey` or `freshId`, and each entry keeps its own.
 - `ruleVersion` is the rule [revision](#get-apiintegrationsidrevisions) of the run's newest entry that has one, so the version the latest attempt that resolved the rule used (`status` and `message` likewise come from the latest attempt; an attempt that ended before resolving the rule has none). It is the latest version of the rule when the handler read it (both are read with no `await` between them, so no save falls in between). Each execution reads the rule again, so a retry after a rule change reports the newer version; each entry keeps the version of its own attempt. Absent when no entry has one.
 - `entries` are full log entries (the fields of [GET /api/logs](#get-apilogs)) in the order they were written.
 
@@ -2821,9 +2827,9 @@ The admin audit log: who changed what through the management API or the dashboar
 
 **Actor.** `session:<first 8 hex characters of the session's token hash>` for a dashboard session (the hash SQLite stores, never any part of the cookie; one value per login), `management-token` for a bearer request (every bearer client shares the one token), or `insecure-local` (`ALLOW_INSECURE_LOCAL=true`). Rule [revisions](#get-apiintegrationsidrevisions) record the same string. `ipAddress` is the client address as the server saw it (`req.ip`, which follows `TRUST_PROXY`): informative, not proof.
 
-**Action and resource.** Each mutation route has a stable dotted action (the table `AUDITED_ROUTES` in [`src/services/http/adminAudit.ts`](../src/services/http/adminAudit.ts)): `session.login`, `session.logout`, `connection.create` / `.update` / `.delete`, `settings.notifications.update`, `settings.retention.update`, `settings.maintenance.update`, `settings.backup.update`, `backup.create`, `notification.create` / `.update` / `.delete` / `.discard`, `integration.save`, `integration.delete`, `integration.rollback`, `integration.import`, `integration.import_external`, `integration.resync`, `integration.poll`, `creation_intent.resolve` / `.reject`, `link.create`, `link.unlink`, `link.resync`, `link.retire`, `ignored_record.delete`, `migration.start` / `.cancel` / `.delete` / `.clear`, `sync.manual`, `queue.retry`, `queue.retry_all`, `queue.dismiss`, `queue.dismiss_failed`. `resourceType` is `session`, `connection`, `settings`, `backup`, `notification`, `integration` (also for the link, creation-intent and ignored-record routes and a manual sync, with the rule's id), `migration` or `queue_job`. `resourceId` is the `:id` of the path; a create sets the id it generated (connection, notification, migration task, backup name, the rule of a save), an import sets none.
+**Action and resource.** Each mutation route has a stable dotted action (the table `AUDITED_ROUTES` in [`src/services/http/adminAudit.ts`](../src/services/http/adminAudit.ts)): `session.login`, `session.logout`, `connection.create` / `.update` / `.delete`, `settings.notifications.update`, `settings.retention.update`, `settings.maintenance.update`, `settings.backup.update`, `backup.create`, `notification.create` / `.update` / `.delete` / `.discard`, `integration.save`, `integration.delete`, `integration.rollback`, `integration.import`, `integration.import_external`, `integration.resync`, `integration.poll`, `creation_intent.resolve` / `.reject`, `link.create`, `link.unlink`, `link.resync`, `link.retire`, `link.reconcile`, `ignored_record.delete`, `migration.start` / `.cancel` / `.delete` / `.clear`, `sync.manual`, `queue.retry`, `queue.retry_all`, `queue.dismiss`, `queue.dismiss_failed`. `resourceType` is `session`, `connection`, `settings`, `backup`, `notification`, `integration` (also for the link, creation-intent and ignored-record routes and a manual sync, with the rule's id), `migration` or `queue_job`. `resourceId` is the `:id` of the path; a create sets the id it generated (connection, notification, migration task, backup name, the rule of a save), an import sets none.
 
-**Summary.** `summary` holds allowlisted details, never the request body and never a secret: the other path parameters (`linkId`, `recordId`, `version`), and per route for example a connection's `name`, `type`, `site` (Jira `baseUrl` or Freshworks `domain`) and `apiToken` / `apiKey` as `set`, `replaced` or `kept`; a notification's `name`, `channel`, `enabled`, `integrationIds`, `includeSystemAlerts` and `webhookUrl`, `apiKey`, `signingSecret` as `set`, `replaced`, `kept` or `cleared`, taken from what the write stored compared with the destination before (so a secret the channel ignores or drops is never `set` or `kept`, and a refused write reports none), also for the first destination written by `POST /api/settings/notifications`; a rule save's `name`, `revision` (the version it recorded), `kind` and `changed` (labels of the changed settings), or `unchanged: true` with the current version; a rollback's `restoredVersion`; an import's `count` and `integrationIds`; the setting values of retention, maintenance and backup settings; a manual sync's `jobId`, `jiraKey` and `freshTicketId`. A summary can carry details set before the handler refused the request. `null` when there are none.
+**Summary.** `summary` holds allowlisted details, never the request body and never a secret: the other path parameters (`linkId`, `recordId`, `version`), and per route for example a connection's `name`, `type`, `site` (Jira `baseUrl` or Freshworks `domain`) and `apiToken` / `apiKey` as `set`, `replaced` or `kept`; a notification's `name`, `channel`, `enabled`, `integrationIds`, `includeSystemAlerts` and `webhookUrl`, `apiKey`, `signingSecret` as `set`, `replaced`, `kept` or `cleared`, taken from what the write stored compared with the destination before (so a secret the channel ignores or drops is never `set` or `kept`, and a refused write reports none), also for the first destination written by `POST /api/settings/notifications`; a rule save's `name`, `revision` (the version it recorded), `kind` and `changed` (labels of the changed settings), or `unchanged: true` with the current version; a rollback's `restoredVersion`; an import's `count` and `integrationIds`; the setting values of retention, maintenance and backup settings; a manual sync's `jobId`, `jiraKey` and `freshTicketId`; a link reconcile's `taskId` and `since` (the window start). A summary can carry details set before the handler refused the request. `null` when there are none.
 
 - **Method**: `GET`
 - **Path**: `/api/audit/admin`
@@ -3154,6 +3160,90 @@ Returns `{ "records": [...] }`, newest first: the records an unlink with `suppre
 
 Removes one ignored record by its `id`, so the rule may create a counterpart for it again. Only that side is affected; the row of its former counterpart stays until it is removed too. Returns `{ "success": true }`; 404 `{ "error": "Ignored record not found" }` or `{ "error": "Integration not found" }`.
 
+### POST /api/integrations/:id/reconcile-links
+
+Link reconcile after a database restore (JFSHD-134). A restored older snapshot lacks the links made after it, and enabling the rule would then create a second record for each of those pairs ([Project Pitfalls §15](project-pitfalls.md#15-restoring-an-older-database-snapshot)). This route starts a background task that rebuilds the links of one **disabled** rule from the evidence the sync left on both remote records, and writes nothing to Jira or Freshworks. A pair is linked only when both records prove it: the same pairing token of this rule in a bot comment and a private bot note, or two cross-reference fields that name each other. Everything else is reported per record in the Activity logs. The evidence, the proof and the invariants are described in [Sync Engine §17](sync-engine.md#reconcile-links-after-a-restore); the operator procedure is the [restore procedure](deployment.md#restore-procedure). The dashboard offers it as **Reconcile links after a restore** on the Bulk migration tab.
+
+- **Method**: `POST`
+- **Path**: `/api/integrations/:id/reconcile-links`
+- **Headers**: `Content-Type: application/json`
+
+#### Request Body
+
+Optional: no body and `{}` are valid. Unknown keys are rejected with `400`.
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `since` | string | No | Start of the window: an ISO 8601 date and time with `Z` or an offset (`2026-12-01T11:00:00Z`, `2026-12-01T13:00:00+02:00`), not in the future. Use the time of the backup. Without it the window starts at the earliest polling checkpoint of the rule in this database minus the polling overlap (five minutes); the checkpoints are read, never created. |
+
+Every pairing artifact is written to both records after the pair was made, so both records of a pair whose link the snapshot lacks were updated after the snapshot, and every restored checkpoint is at or before the snapshot time: the default window covers them.
+
+#### Processing
+
+1. After the body is validated, the checks run in this order: the engine is not shutting down (`503`), the rule can be read (`409`) and exists (`404`), it is disabled (`409`), it has both connections (`400`) and they can be read (`409`), no migration or reconcile of the rule is running (`409`), and the window start is valid (`400`). They run synchronously, with no `await` between the first check and the creation of the `RUNNING` task row, so the rule cannot be enabled in between; from then on [`POST /api/integrations`](#post-apiintegrations) refuses to enable it while the task is `RUNNING`. A refusal creates no task and calls no provider.
+2. The task (`kind: "RECONCILE"`, `direction` the rule's direction, `query` the window start) runs in the background and is followed through [`GET /api/migration/tasks`](#get-apimigrationtasks). It starts and runs while sync is paused for maintenance, and ignores the operating schedule. It still waits for a site's rate-limit pause: an HTTP 429 pauses only the site it came from, also one met inside the link ([Project Pitfalls §20](project-pitfalls.md)). Reads are retried like a migration's (gateway outage and network errors twice); a link refused because one of the records is being synchronized is retried twice, 5 s apart.
+3. **Jira pass** (every rule direction): the issues of the rule's project and issue type updated in the window, by key, 50 per page. Each request is a new search, `project = "<P>" AND issuetype = "<T>" AND updated >= "-<N>m" AND key > "<last key>" ORDER BY key ASC` (no `key` clause on the first page), with N recomputed from the fixed window start right before it; no page token is ever sent. The pass ends when Jira reports the last page: a page shorter than 50 that Jira does not report as the last is followed by the next request. Issues that are linked (in the rule's Jira connection by key or by issue id, under any rule, or through a connection to the same site), sub-tasks and records already decided in this task are skipped. A record linked through a same-site connection whose configuration cannot be read is not skipped: it is a `CONFLICT` with the manual link's same-site text, and it is not read (both passes).
+4. **Freshworks pass** (only for rules that sync Freshworks → Jira; not when the Jira pass ended incomplete): the tickets updated in the window, listed as polling lists them (30 per page, until a short page), that are not linked (in the rule's connection or one to the same site), not decided yet (a ticket that names a Jira candidate but could not be proven with it, or that names back a candidate that names several tickets, is decided with that candidate), in the rule's new-item scope (what discovery would queue) and not on the rule's [ignored records](#get-apiintegrationsidignored-records). Freshservice lists only the primary workspace, as polling does.
+5. Each candidate's claims are read (pairing tokens of its bot comments or notes and its cross-reference field) and each claimed counterpart is read. A candidate that names more than one counterpart that exists (Jira issues counted by issue id) is a conflict on either side; otherwise its counterpart is proven, and the outcome is recorded (below). A proven pair is linked through the [manual link](#post-apiintegrationsidlinks) with `initialDirection: "NONE"`, `pairingArtifacts: false` and `allowSubtaskMirroring: true`, without its project and issue-type checks: a proven pair whose issue moved out of the rule's project or issue type is linked, a Jira sub-task is still refused. Everything on both records is recorded as seen and nothing is copied. An open creation intent of this rule for either record is first resolved with the proven counterpart; the link then removes it, and a failed link leaves it open again.
+
+#### Responses
+
+- **202 Accepted**:
+  ```json
+  {
+    "success": true,
+    "task": {
+      "id": "5d1f0b9e-3c2a-4e7b-9f10-6a8b2c4d1e33",
+      "integrationId": "7f8b9c1d-2e3a-4b5c-6d7e-8f9a0b1c2d3e",
+      "kind": "RECONCILE",
+      "direction": "BIDIRECTIONAL",
+      "query": "2026-12-01T11:00:00.000Z",
+      "totalItems": 0,
+      "processedItems": 0,
+      "successItems": 0,
+      "failedItems": 0,
+      "status": "RUNNING",
+      "errors": [],
+      "diagnostics": [],
+      "createdAt": "2026-12-13T10:00:00.000Z",
+      "updatedAt": "2026-12-13T10:00:00.000Z"
+    }
+  }
+  ```
+- **400**: `Invalid request body` (unknown keys, a `since` that is not a string or has no offset); `Jira and Freshworks connections are required`; `since must not be in the future`; `since is required: this rule has no polling checkpoint in this database; use the time of the backup`.
+- **404**: `Integration not found`.
+- **409**: `The rule's stored configuration cannot be read` (a fixed text, never the parse error, [Project Pitfalls §25](project-pitfalls.md)); `Disable the rule before reconciling its links`; a connection of the rule cannot be read (its fixed `… cannot be read: …` text, as Poll Now answers); `A historical migration or link reconcile is already running for this rule`.
+- **503**: `Migration engine is shutting down`.
+
+Other errors reach the generic error handler (`Internal server error`). The request is recorded in the [admin audit log](#get-apiauditadmin) as `link.reconcile` with `taskId` and `since` (the window start).
+
+#### Outcomes
+
+Each candidate gets one outcome. `totalItems` counts the candidates examined, `processedItems` those decided, `successItems` the `LINKED` ones and `failedItems` the `CONFLICT`, `ATTENTION` and `ERROR` ones. Each outcome is added to the task's `diagnostics` (the last 100; `itemKey` `ABC-1 ↔ #12`, `ABC-1` or `#12`). Every outcome except `LINKED` also writes one Activity log entry (`triggerSource: MANUAL`, `action: RECONCILE`, `jiraKey` and/or `freshId`, payload `{ reconcileTaskId, outcome }`) with a fixed reason that holds ids and rule names only; provider text appears only as the classifier's sanitized reason.
+
+| Outcome | When | Diagnostic | Activity log |
+|---|---|---|---|
+| `LINKED` | The record names exactly one counterpart that exists, the pair is proven, and neither record is ignored. | `SYNCED`, `Linked by pairing token` or `Linked by cross-reference fields`, plus `N sub-tasks / M tasks will be mirrored when the rule is enabled; check for edited mirrors` when sub-task sync will mirror children | The manual link's `LINK` entry, its details extended with `reconcileTaskId`, `evidence` (`pairingToken` or `crossReferenceFields`) and `resolvedIntent` (the intents resolved first) |
+| `NO_EVIDENCE` | The record claims no counterpart, or only records that no longer exist. | `SKIPPED` | `SKIPPED`, `Reconcile: Freshworks #12 has no pairing evidence: enabling the rule creates a Jira issue for it unless its filters exclude it` (or the Jira text). A Jira issue is reported only when the rule syncs Jira → Freshworks and the issue is not ignored; otherwise it is counted in `processedItems` only. |
+| `IGNORED` | A proven pair whose two records are both ignored for the rule; or with one ignored record when the rule's direction never discovers the other one as new (a Jira → Freshworks rule with the Jira issue ignored, a Freshworks → Jira rule with the ticket ignored). | `SKIPPED` | `SKIPPED`; the pair stays unlinked and the suppression stays. With one ignored record: `Reconcile: Jira ABC-1 is suppressed and the rule does not create counterparts for Freshworks #12; left unlinked` (or the mirror text). |
+| `ATTENTION` | A proven pair with one ignored record whose other record the rule's direction discovers as new. | `FAILED` | `SKIPPED`, `Reconcile: needs manual review: Jira ABC-1 is suppressed; Freshworks #12 may get a counterpart when the rule is enabled; link manually if wanted` (or the mirror text); the pair stays unlinked. |
+| `CONFLICT` | An unrecognised pairing comment or note; another rule's pairing token (naming the rule, or, for a rule that is not in this database, how to recreate it with its id); a record that names more than one counterpart that exists (`… names several counterparts (…)`; none of them is linked); claims without a proven counterpart (one-sided evidence, a counterpart that names other records, a field-only pair unlinked before the snapshot, also under an older key of a moved issue, or that another rule covers); a record linked through a same-site connection whose configuration cannot be read (the manual link's text, the record unread); a refusal of the link itself (its message). | `FAILED`, `Needs manual review: …` | `SKIPPED`, `Reconcile: needs manual review: …` |
+| `ERROR` | A read of the record or the link failed after the retries. | `FAILED` | `FAILED` with the sanitized reason, also listed in the task's `errors` |
+
+The task writes a start entry (`Link reconcile started for rule "<name>" from <window start>`) and an end entry, all in one log run whose id is the task id (`GET /api/logs/runs?runId=<task id>`, together with the `LINK` entries):
+
+- `COMPLETED`: `Link reconcile finished: N linked, M need review, K without evidence`.
+- `FAILED` when a listing could not be read to its end (the page cap: 10 000 Jira pages, 300 Freshdesk pages, 10 000 Freshservice pages; a key returned twice; a listing error after the retries): `Jira listing incomplete (<cause>); the links made so far are kept; run reconcile again`, or `Freshworks listing incomplete at <time>; the links made so far are kept; run reconcile again with since=<time>`, where `<time>` is the `updated_at` of the last ticket read on Freshdesk (listed by `updated_at`) and the window start on Freshservice (whose listing is not ordered by update time, so an unread page can hold an earlier update). The reason is in `errors` and in a `FAILED` entry `Link reconcile stopped: …`. An unexpected error ends the task `FAILED` with the sanitized reason (`Link reconcile failed: …`), added after the errors the task recorded before it.
+- `CANCELLED` through [`POST /api/migration/cancel/:id`](#post-apimigrationcancelid) or a shutdown: the status changes at once; no further provider call starts, and a read or link already running finishes. The end entry is `Link reconcile cancelled: …`. A restart marks a running reconcile `FAILED` with `Link reconcile interrupted by server restart; run it again before enabling the rule` (no end entry is written).
+
+The task's `errors` also name a connection whose bot id is unknown (`Jira bot account id unknown: pairing comments cannot be checked; verify the connection`, and the Freshworks counterpart): that side then yields no pairing tokens, and only fields can prove a pair. A rerun is idempotent: linked records are no candidates. The pairs a reconcile cannot prove, and what it cannot repair on the pairs it links, are listed under Known remainders in [Project Pitfalls §15](project-pitfalls.md#15-restoring-an-older-database-snapshot).
+
+```bash
+curl -H "Authorization: Bearer $MANAGEMENT_API_TOKEN" -X POST http://localhost:3000/api/integrations/INTEGRATION_ID/reconcile-links \
+  -H "Content-Type: application/json" \
+  -d '{ "since": "2026-12-01T11:00:00Z" }'
+```
+
 ---
 
 ## Endpoint Quick Reference
@@ -3204,7 +3294,7 @@ Removes one ignored record by its `id`, so the rule may create a counterpart for
 | `GET` | `/api/integrations/:id/export` | Export a single integration rule as JSON | None | `{ format, version, exportedAt, integrations }` |
 | `POST` | `/api/integrations/import` | Import native integration export JSON | Export envelope JSON | `{ success: true, count, integrations }` |
 | `GET` | `/api/integrations/:id` | Get integration rule details | None | `IntegrationRule` object |
-| `POST` | `/api/integrations` | Create/update integration rule; records a revision when the rule changes | `Partial<IntegrationRule>` and optional `changeNote` | `{ success: true, integration }` |
+| `POST` | `/api/integrations` | Create/update integration rule; records a revision when the rule changes (`409` when it would enable a rule whose link reconcile is running) | `Partial<IntegrationRule>` and optional `changeNote` | `{ success: true, integration }` |
 | `POST` | `/api/integrations/:id/resync` | Queue a `RESYNC_LINK` job (`RESYNC` tier) per linked record (`202`) | None | `{ success: true, total, queued, alreadyQueued }` |
 | `POST` | `/api/integrations/:id/poll` | Poll Now: poll the rule on the scheduler's next look (`202`; `409` paused, disabled, no connections or one that cannot be read, outside hours or rate limited; `503` polling not running) | None | `{ success: true, coalesced, running, directions }` |
 | `POST` | `/api/integrations/:id/preview` | Read-only rule dry-run on one Jira issue or Freshworks ticket (409 when a connection cannot be read) | `{ jiraKey }` or `{ freshTicketId }` | `{ integrationId, direction, source, action, reasons, target?, fields, errors, notPreviewed }` |
@@ -3215,8 +3305,8 @@ Removes one ignored record by its `id`, so the rule may create a counterpart for
 | `POST` | `/api/integrations/import/external` | Import external config JSON | Configuration JSON object | `{ success: true, count, integrations, warnings }` |
 | `POST` | `/api/migration/dry-run` | Preview migration query results | `{ integrationId, direction, query? }` | `{ total, preview: [...] }` |
 | `POST` | `/api/migration/start` | Start background bulk migration (409 while sync is paused for maintenance) | `{ integrationId, direction, query? }` | `{ success: true, task }` |
-| `GET` | `/api/migration/tasks` | Get migration tasks and progress | None | `{ tasks: [...] }` |
-| `POST` | `/api/migration/cancel/:id` | Cancel active migration (404 if not running) | None | `{ success: true }` |
+| `GET` | `/api/migration/tasks` | Get migration and link reconcile tasks (`kind`) and progress | None | `{ tasks: [...] }` |
+| `POST` | `/api/migration/cancel/:id` | Cancel active migration or link reconcile (404 if not running) | None | `{ success: true }` |
 | `DELETE` | `/api/migration/tasks/:id` | Delete migration task record | None | `{ success: true }` |
 | `POST` | `/api/migration/tasks/:id/delete` | Delete migration task record (DELETE alias) | None | `{ success: true }` |
 | `POST` | `/api/migration/clear` | Clear finished migration tasks | None | `{ success: true, cleared }` |
@@ -3240,6 +3330,7 @@ Removes one ignored record by its `id`, so the rule may create a counterpart for
 | `POST` | `/api/integrations/:id/links/:linkId/resync` | Queue a forced resync of one pair (`RESYNC_LINK`, `MANUAL` tier, `202`); a waiting job of the pair is returned | `{ direction? }` | `{ success: true, jobId, queued }` |
 | `GET` | `/api/integrations/:id/ignored-records` | List records excluded from re-creation by an unlink | None | `{ records: [...] }` |
 | `DELETE` | `/api/integrations/:id/ignored-records/:recordId` | Allow re-creation of one ignored record again | None | `{ success: true }` |
+| `POST` | `/api/integrations/:id/reconcile-links` | Link reconcile after a restore: a background `RECONCILE` task that links the pairs of a disabled rule proven on both records; no remote writes (`202`; `409` for an enabled rule or while a task of the rule runs; allowed while paused for maintenance) | `{ since? }` | `{ success: true, task }` |
 | `GET` | `/api/integrations/:id/creation-intents` | List unresolved creation intents | None | `{ intents: [...] }` |
 | `POST` | `/api/integrations/:id/creation-intents/resolve` | Verify and attach a target for an uncertain create | `{ direction, sourceId, freshTicketId \| jiraKey }` | `{ success: true, queued }` |
 | `POST` | `/api/integrations/:id/creation-intents/reject` | Reject an uncertain create after a marker search. Queue a retry if the rule is enabled and permits the direction | `{ direction, sourceId, marker, createdAt, noRecordContainsMarker: true, markerSearchedManually? }` | `{ success: true, queued, markerSearch, failedJobsRemoved }` |

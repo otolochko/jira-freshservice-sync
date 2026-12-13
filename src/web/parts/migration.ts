@@ -1,12 +1,25 @@
 import type { ApiClient } from '../apiClient.js';
 import type { App } from '../app.js';
-import type { MigrationItemDiagnostic, MigrationTask } from '../dto.js';
+import type { MigrationItemDiagnostic, MigrationTask, ReconcileResponse } from '../dto.js';
 import { plural } from './confirm.js';
+import type { TimeZoneMode } from './format.js';
 
 /** GET /api/migration/tasks lists only the newest 50 tasks (`getAllMigrationTasks`); a clear removes every finished one. */
 const MIGRATION_TASK_LIST_LIMIT = 50;
 
-/** The Bulk migration tab: dry runs, migration jobs, their details and history. */
+/**
+ * The ISO instant of a `datetime-local` value (`YYYY-MM-DDTHH:MM[:SS]`), read in the zone the dashboard shows dates in
+ * (the Local/UTC switch), so a backup time read off the dashboard means the same instant; null when it is not one.
+ */
+function sinceInstant(value: string, zone: TimeZoneMode): string | null {
+  const match = /^(\d{4})-(\d\d)-(\d\d)T(\d\d):(\d\d)(?::(\d\d)(?:\.\d+)?)?$/.exec(value.trim());
+  if (!match) return null;
+  const [year, month, day, hour, minute, second] = match.slice(1, 7).map(part => Number(part || 0));
+  const time = zone === 'utc' ? Date.UTC(year, month - 1, day, hour, minute, second) : new Date(year, month - 1, day, hour, minute, second).getTime();
+  return Number.isFinite(time) ? new Date(time).toISOString() : null;
+}
+
+/** The Bulk migration tab: dry runs, migration jobs, link reconciles after a restore, their details and history. */
 export function migrationPart(api: ApiClient) {
   return {
     migrationTasks: [] as MigrationTask[],
@@ -18,12 +31,26 @@ export function migrationPart(api: ApiClient) {
     dryRunResult: null as ({ total: number } & Record<string, unknown>) | null,
     isDryRunning: false,
     isMigrating: false,
+    isReconciling: false,
 
     migrationForm: {
       integrationId: '',
       direction: 'JIRA_TO_FRESH',
       query: ''
     } as { integrationId: string; direction: string; query: string },
+
+    /** The "Reconcile links after a restore" card: no rule is chosen until the operator picks one; `since` is optional. */
+    reconcileForm: {
+      integrationId: '',
+      since: ''
+    } as { integrationId: string; since: string },
+
+    /** Why the chosen rule cannot be reconciled, '' when it can: a reconcile runs only on a disabled rule (JFSHD-134). */
+    get reconcileBlocked(): string {
+      const rule = this.integrations.find(i => i.id === this.reconcileForm.integrationId);
+      if (!rule) return 'Select a rule';
+      return rule.enabled ? 'Disable the rule first' : '';
+    },
 
     /**
      * Whether a migration is queued or running, in the list or in the open details dialog; only then does the
@@ -80,6 +107,56 @@ export function migrationPart(api: ApiClient) {
       }
     },
 
+    /**
+     * Reconcile links after a restore (JFSHD-134): asks first, then starts a background task that links the pairs of the
+     * chosen disabled rule proven on both records, writing nothing to Jira or Freshworks. `since` is read in the zone the
+     * dashboard shows dates in; left empty, the server starts at the rule's oldest polling checkpoint. A refusal shows
+     * the server's text; a start reloads the task list, which the poll then follows while the task runs.
+     */
+    async startReconcile(): Promise<void> {
+      if (this.isReconciling) return;
+      const rule = this.integrations.find(i => i.id === this.reconcileForm.integrationId);
+      if (!rule || rule.enabled) {
+        this.notify(this.reconcileBlocked, 'error');
+        return;
+      }
+      const sinceText = this.reconcileForm.since.trim();
+      const since = sinceText ? sinceInstant(sinceText, this.timeZone) : null;
+      if (sinceText && !since) {
+        this.notify('Since must be a date and time', 'error');
+        return;
+      }
+      if (!await this.askConfirm({
+        title: 'Reconcile links',
+        message: 'Reconcile the links of ' + rule.name + '?',
+        details: [
+          'Links only the pairs proven on both records, by the pairing comments or by the cross-reference fields',
+          'Writes nothing to Jira or Freshworks: what both records hold now is recorded as synced, nothing is copied',
+          // The exact instant sent, to compare with a backup file name or a failed task's since= (both UTC).
+          since ? 'Checks the records updated since ' + this.formatDate(since) + ' (' + since + ')'
+            : 'Checks the records updated since 5 minutes before the rule\'s oldest polling checkpoint',
+          'Results per record go to Activity logs; the rule cannot be enabled until the task ends'
+        ],
+        confirmLabel: 'Reconcile links'
+      })) return;
+      this.isReconciling = true;
+      try {
+        const res = await api.request('/api/integrations/' + encodeURIComponent(rule.id) + '/reconcile-links', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(since ? { since } : {})
+        });
+        const data: ReconcileResponse = await res.json().catch(() => ({}));
+        if (!res.ok) throw new Error(data.error || 'Failed to start the link reconcile');
+        this.notify('Link reconcile started for ' + rule.name + '; results go to Activity logs');
+        await this.fetchMigrationTasks();
+      } catch (e) {
+        this.notify((e as Error).message, 'error');
+      } finally {
+        this.isReconciling = false;
+      }
+    },
+
     async fetchMigrationTasks(): Promise<void> {
       try {
         const res = await api.request('/api/migration/tasks');
@@ -121,15 +198,19 @@ export function migrationPart(api: ApiClient) {
     async deleteMigrationTask(id: string): Promise<void> {
       if (!id) return;
       const task = this.migrationTasks.find(t => t.id === id) || (this.selectedMigrationTask?.id === id ? this.selectedMigrationTask : null);
+      // A link reconcile creates no records: it only links pairs, and those links stay.
+      const reconcile = task?.kind === 'RECONCILE';
       if (!await this.askConfirm({
-        title: 'Delete migration task',
-        message: 'Are you sure you want to delete this migration task from history?',
+        title: reconcile ? 'Delete reconcile task' : 'Delete migration task',
+        message: reconcile ? 'Are you sure you want to delete this link reconcile task from history?' : 'Are you sure you want to delete this migration task from history?',
         details: [
           ...(task ? [
             this.getIntegrationName(task.integrationId) + ' · ' + this.directionLabel(task.direction) + ' · ' + this.statusLabel(task.status),
-            plural(task.totalItems, 'item') + ': ' + task.successItems + ' succeeded, ' + task.failedItems + ' failed'
+            reconcile ? plural(task.totalItems, 'record') + ' examined: ' + task.successItems + ' linked, ' + task.failedItems + ' need review'
+              : plural(task.totalItems, 'item') + ': ' + task.successItems + ' succeeded, ' + task.failedItems + ' failed'
           ] : []),
-          'Only the history entry is removed; the synced pairs and the records the migration created stay'
+          reconcile ? 'Only the history entry is removed; the links it made and its Activity log entries stay'
+            : 'Only the history entry is removed; the synced pairs and the records the migration created stay'
         ],
         confirmLabel: 'Delete task',
         tone: 'danger'
@@ -137,7 +218,7 @@ export function migrationPart(api: ApiClient) {
       try {
         const res = await api.request('/api/migration/tasks/' + id, { method: 'DELETE' });
         if (!res.ok) throw new Error('Failed to delete migration task');
-        this.notify('Migration task removed from history');
+        this.notify(reconcile ? 'Reconcile task removed from history' : 'Migration task removed from history');
         if (this.selectedMigrationTask?.id === id) {
           this.migrationDetailsModalOpen = false;
         }
@@ -173,7 +254,8 @@ export function migrationPart(api: ApiClient) {
     },
 
     loadMigrationTaskIntoForm(task: MigrationTask | null): void {
-      if (!task) return;
+      // A reconcile task has no migration settings: its direction is the rule's and its query a window start.
+      if (!task || task.kind === 'RECONCILE') return;
       this.migrationForm.integrationId = task.integrationId;
       this.migrationForm.direction = task.direction;
       this.migrationForm.query = task.query || '';

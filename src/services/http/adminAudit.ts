@@ -57,6 +57,7 @@ export const AUDITED_ROUTES: Readonly<Record<string, AuditedRoute>> = {
   'DELETE /integrations/:id/links/:linkId': { action: 'link.retire', resourceType: 'integration' },
   'POST /integrations/:id/links/:linkId/unlink': { action: 'link.unlink', resourceType: 'integration' },
   'POST /integrations/:id/links/:linkId/resync': { action: 'link.resync', resourceType: 'integration' },
+  'POST /integrations/:id/reconcile-links': { action: 'link.reconcile', resourceType: 'integration' },
   'DELETE /integrations/:id/ignored-records/:recordId': { action: 'ignored_record.delete', resourceType: 'integration' },
   'POST /migration/start': { action: 'migration.start', resourceType: 'migration' },
   'POST /migration/cancel/:id': { action: 'migration.cancel', resourceType: 'migration' },

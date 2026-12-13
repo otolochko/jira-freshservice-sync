@@ -12,9 +12,23 @@ import { describeSameSiteHolder, writeLinkArtifacts } from './handlerSteps.js';
 
 type Direction = 'JIRA_TO_FRESH' | 'FRESH_TO_JIRA';
 
-/** A refused manual link or unlink; `details` is sent with the error message (for example the subtask counts). */
+/**
+ * A refused manual link or unlink; `details` is sent with the error message (for example the subtask counts). A 502
+ * carries the provider error as `cause`, so a caller that retries (link reconcile) can classify it; `details.busy` marks
+ * a refusal because a record is being synchronized right now (worth retrying shortly).
+ */
 export class ManualLinkError extends Error {
-  constructor(public readonly statusCode: 400 | 404 | 409 | 502, message: string, public readonly details?: Record<string, unknown>) { super(message); }
+  constructor(public readonly statusCode: 400 | 404 | 409 | 502, message: string, public readonly details?: Record<string, unknown>, cause?: unknown) {
+    super(message, cause === undefined ? undefined : { cause });
+  }
+}
+
+/** Options of a link made by link reconcile (JFSHD-134); the manual-link route passes none. */
+export interface LinkOptions {
+  /** Skip only the project and issue-type checks (a proven pair whose issue moved); the sub-task check stays. */
+  skipScopeCheck?: boolean;
+  /** Merged into the details of the LINK log entry. */
+  logDetails?: Record<string, unknown>;
 }
 
 export interface ManualLinkRequest {
@@ -86,8 +100,11 @@ function publicLink(link: SyncLink) {
 export class ManualLinkService {
   constructor(private db: AppDatabase, private engine: Pick<SyncEngine, 'getClients' | 'withRecordLocks' | 'withLinkLock'>) {}
 
-  /** Validate both records, record their current state as the link's baselines and store the pair. */
-  async link(integrationId: string, request: ManualLinkRequest, actor?: string) {
+  /**
+   * Validate both records, record their current state as the link's baselines and store the pair. Returns the link, the
+   * seeded counts and the `subtasks` and `tasks` that sub-task sync will mirror.
+   */
+  async link(integrationId: string, request: ManualLinkRequest, actor?: string, options: LinkOptions = {}) {
     const rule = this.db.getIntegration(integrationId);
     if (!rule) throw new ManualLinkError(404, 'Integration not found');
     const clients = this.engine.getClients(integrationId);
@@ -103,21 +120,21 @@ export class ManualLinkService {
     let ticket: FreshTicket;
     try { issue = await jiraClient.getIssue(request.jiraKey); } catch (error) {
       if (isNotFound(error)) throw new ManualLinkError(404, `Jira issue ${request.jiraKey} not found`);
-      throw new ManualLinkError(502, `Reading Jira issue ${request.jiraKey} failed: ${classifySyncError(error).sanitizedMessage}`);
+      throw new ManualLinkError(502, `Reading Jira issue ${request.jiraKey} failed: ${classifySyncError(error).sanitizedMessage}`, undefined, error);
     }
     try { ticket = await freshClient.getTicket(request.freshTicketId); } catch (error) {
       if (isNotFound(error)) throw new ManualLinkError(404, `Freshworks ticket #${request.freshTicketId} not found`);
-      throw new ManualLinkError(502, `Reading Freshworks ticket #${request.freshTicketId} failed: ${classifySyncError(error).sanitizedMessage}`);
+      throw new ManualLinkError(502, `Reading Freshworks ticket #${request.freshTicketId} failed: ${classifySyncError(error).sanitizedMessage}`, undefined, error);
     }
     if (typeof issue?.key !== 'string' || issue.id == null || !issue.fields) throw new ManualLinkError(404, `Jira issue ${request.jiraKey} not found`);
     if (Number(ticket?.id) !== request.freshTicketId || ticket.deleted === true) {
       throw new ManualLinkError(404, `Freshworks ticket #${request.freshTicketId} not found`);
     }
     if (issue.fields.issuetype?.subtask === true) throw new ManualLinkError(400, 'A Jira sub-task cannot be linked as a record of its own');
-    if (issue.fields.project?.key?.toUpperCase() !== rule.jiraProjectKey.toUpperCase()) {
+    if (!options.skipScopeCheck && issue.fields.project?.key?.toUpperCase() !== rule.jiraProjectKey.toUpperCase()) {
       throw new ManualLinkError(400, `Jira issue ${issue.key} belongs to project '${issue.fields.project?.key ?? 'unknown'}', not '${rule.jiraProjectKey}'`);
     }
-    if (rule.jiraIssueType && rule.jiraIssueType.toLowerCase() !== issue.fields.issuetype?.name?.toLowerCase()) {
+    if (!options.skipScopeCheck && rule.jiraIssueType && rule.jiraIssueType.toLowerCase() !== issue.fields.issuetype?.name?.toLowerCase()) {
       throw new ManualLinkError(400, `Jira issue ${issue.key} is of type '${issue.fields.issuetype?.name ?? 'unknown'}', not '${rule.jiraIssueType}'`);
     }
     const jiraKey = issue.key;
@@ -196,7 +213,7 @@ export class ManualLinkService {
         tasks = freshTasks.filter((task: any) => !pairs.some(pair => pair.freshTaskId === Number(task.id))).length;
       }
     } catch (error) {
-      throw new ManualLinkError(502, `Listing the comments, notes, attachments or tasks of the pair failed: ${classifySyncError(error).sanitizedMessage}`);
+      throw new ManualLinkError(502, `Listing the comments, notes, attachments or tasks of the pair failed: ${classifySyncError(error).sanitizedMessage}`, undefined, error);
     }
     if ((subtasks || tasks) && !request.allowSubtaskMirroring) {
       throw new ManualLinkError(409, 'Sub-task sync would mirror the existing sub-tasks and tasks of this pair; confirm to continue', { subtasks, tasks });
@@ -219,7 +236,7 @@ export class ManualLinkService {
     const locked = await this.engine.withRecordLocks(
       [`jira:${jiraConnectionId}:${jiraKey}`, `fresh:${freshConnectionId}:${freshTicketId}`, `link:${link.id}`], async () => {
         const stored = this.db.insertManualSyncLink(link, seed, {
-          actor, details: { initialDirection: request.initialDirection, pairingArtifacts: request.pairingArtifacts, subtasks, tasks }
+          actor, details: { initialDirection: request.initialDirection, pairingArtifacts: request.pairingArtifacts, subtasks, tasks, ...options.logDetails }
         });
         if (stored.status !== 'created') return stored;
         const warnings = request.pairingArtifacts
@@ -232,15 +249,15 @@ export class ManualLinkService {
         const job = direction ? this.db.enqueueLinkSync(integrationId, stored.link, direction) : undefined;
         return { ...stored, warnings, jobId: job?.jobId };
       });
-    if (!locked.acquired) throw new ManualLinkError(409, 'One of the records is being synchronized; retry shortly');
+    if (!locked.acquired) throw new ManualLinkError(409, 'One of the records is being synchronized; retry shortly', { busy: true });
     const result = locked.value!;
     switch (result.status) {
       case 'created':
         return { link: publicLink(this.db.getSyncLinkById(integrationId, link.id) ?? result.link), seeded: result.seeded,
-          artifacts: request.pairingArtifacts, jobId: result.jobId, warnings: result.warnings };
+          artifacts: request.pairingArtifacts, jobId: result.jobId, warnings: result.warnings, subtasks, tasks };
       case 'jiraLinked': throw new ManualLinkError(409, `Jira issue ${jiraKey} is already linked`, { existingLinkId: result.existingLinkId });
       case 'freshLinked': throw new ManualLinkError(409, `Freshworks ticket #${freshTicketId} is already linked`, { existingLinkId: result.existingLinkId });
-      case 'processing': throw new ManualLinkError(409, 'A sync job of one of the records is being processed; retry shortly');
+      case 'processing': throw new ManualLinkError(409, 'A sync job of one of the records is being processed; retry shortly', { busy: true });
       case 'intentPending': throw new ManualLinkError(409, result.siteUnknown
         ? `A creation from ${result.direction} ${result.sourceId} has a counterpart that was never linked, and a connection it used cannot be read; ` +
           'make that connection readable again first (start the service with the SETTINGS_ENCRYPTION_KEY it was saved with, replace its configuration on the Connections tab, or restore the database from a backup)'
