@@ -99,6 +99,23 @@ test('the run label comes from the record entry, not from a sub-task entry', asy
   assert.ok(run.startedAt && run.endedAt);
 });
 
+test('a link reconcile run is labelled with no record; its entries and other RECONCILE runs keep theirs', async t => {
+  const db = memoryDb(t);
+  const reconcile = { triggerSource: 'MANUAL', action: 'RECONCILE', status: 'SKIPPED', integrationId: 'rule', payload: { reconcileTaskId: 'task-1' } };
+  await withLogRun({ runId: 'task-1' }, async () => {
+    db.addLog(entry({ ...reconcile, status: 'SUCCESS', message: 'Link reconcile started' }));
+    db.addLog(entry({ ...reconcile, jiraKey: 'SD-3', message: 'Reconcile: Jira SD-3 has no pairing evidence' }));
+    db.addLog(entry({ ...reconcile, action: 'LINK', status: 'SUCCESS', jiraKey: 'SD-5', freshId: 20, message: 'Linked' }));
+  });
+  // A rejected creation is a RECONCILE entry of one record, a run of its own.
+  db.addLog(entry({ id: 'reject', triggerSource: 'MANUAL', action: 'RECONCILE', jiraKey: 'SD-9', message: 'Rejected uncertain creation of Jira SD-9' }));
+  const run = db.getLogRun('task-1')!;
+  assert.deepEqual([run.jiraKey, run.freshId, run.integrationId, run.action], [undefined, undefined, 'rule', 'RECONCILE']);
+  assert.deepEqual(run.entries.map(log => [log.jiraKey, log.freshId]), [[null, null], ['SD-3', null], ['SD-5', 20]]);
+  assert.deepEqual(db.getLogRuns().map(listed => [listed.runId, listed.jiraKey ?? null, listed.freshId ?? null]),
+    [['reject', 'SD-9', null], ['task-1', null, null]]);
+});
+
 test('log rows written before runs existed become single-entry runs', () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'log-runs-'));
   try {

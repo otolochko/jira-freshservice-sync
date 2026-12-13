@@ -686,7 +686,11 @@ export interface MigrationItemDiagnostic {
 export interface MigrationTask {
   id: string;
   integrationId: string;
-  direction: 'JIRA_TO_FRESH' | 'FRESH_TO_JIRA';
+  /** A historical migration (default) or a link reconcile after a restore (JFSHD-134). */
+  kind?: 'MIGRATION' | 'RECONCILE';
+  /** A migration's direction; a reconcile task records its rule's direction (`BIDIRECTIONAL` only there). */
+  direction: 'JIRA_TO_FRESH' | 'FRESH_TO_JIRA' | 'BIDIRECTIONAL';
+  /** A migration's JQL or Freshworks filter; a reconcile task's window start (ISO). */
   query?: string;
   totalItems: number;
   processedItems: number;

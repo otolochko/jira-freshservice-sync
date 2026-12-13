@@ -170,6 +170,14 @@ const scenarios: Record<string, (app: any) => Promise<unknown> | unknown> = {
   deleteMigrationTask: app => app.deleteMigrationTask('t1'),
   clearMigrationHistory: app => app.clearMigrationHistory(),
   cancelMigration: app => app.cancelMigration('t1'),
+  // Reconcile links after a restore (JFSHD-134): a disabled rule, a confirmation, then an empty body or the window start.
+  startReconcile: app => { app.integrations = [{ ...rule, enabled: false }]; app.reconcileForm.integrationId = 'i1'; return app.startReconcile(); },
+  'startReconcile since': app => {
+    app.integrations = [{ ...rule, id: 'i 1', enabled: false }];
+    app.setTimeZone('utc');
+    Object.assign(app.reconcileForm, { integrationId: 'i 1', since: '2026-12-01T09:30' });
+    return app.startReconcile();
+  },
   'triggerManualSync ticket': app => { app.manualSyncSource = 'fresh'; app.manualSyncKey = ' 105 '; app.manualSyncIntegrationId = 'i1'; return app.triggerManualSync(); },
   'triggerManualSync issue': app => { app.manualSyncKey = 'SD-1'; app.manualSyncIntegrationId = ''; return app.triggerManualSync(); },
   'importExternalConfig hub': app => {
@@ -260,6 +268,8 @@ const EXPECTED: Record<string, { confirms: number; requests: Array<[string, stri
   deleteMigrationTask: { confirms: 1, requests: [['DELETE', '/api/migration/tasks/t1']] },
   clearMigrationHistory: { confirms: 1, requests: [['POST', '/api/migration/clear']] },
   cancelMigration: { confirms: 0, requests: [['POST', '/api/migration/cancel/t1']] },
+  startReconcile: { confirms: 1, requests: [['POST', '/api/integrations/i1/reconcile-links', {}]] },
+  'startReconcile since': { confirms: 1, requests: [['POST', '/api/integrations/i%201/reconcile-links', { since: '2026-12-01T09:30:00.000Z' }]] },
   'triggerManualSync ticket': { confirms: 0, requests: [['POST', '/api/sync/manual', { freshTicketId: 105, integrationId: 'i1' }]] },
   'triggerManualSync issue': { confirms: 0, requests: [['POST', '/api/sync/manual', { jiraKey: 'SD-1' }]] },
   'importExternalConfig hub': { confirms: 0, requests: [['POST', '/api/integrations/import', { format: 'jira-fresh-sync-hub/integrations', integrations: [{ name: 'R' }] }]] },
@@ -302,6 +312,7 @@ test('declining a confirmation sends no change and leaves local state alone', as
     pollIntegrationNow: scenarios.pollIntegrationNow,
     deleteMigrationTask: scenarios.deleteMigrationTask,
     clearMigrationHistory: scenarios.clearMigrationHistory,
+    startReconcile: scenarios.startReconcile,
   };
   for (const [name, run] of Object.entries(declined)) {
     const d = dashboard({ answer: false });
@@ -407,6 +418,7 @@ test('a second click while a request runs sends nothing more', async () => {
     'setMaintenancePaused pause': scenarios['setMaintenancePaused pause'],
     pollIntegrationNow: scenarios.pollIntegrationNow,
     restoreRevision: scenarios.restoreRevision,
+    startReconcile: scenarios.startReconcile,
   };
   for (const [name, run] of Object.entries(guarded)) {
     const d = dashboard({ pending: true });

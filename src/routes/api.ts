@@ -62,6 +62,8 @@ import { IntegrationRule, Connection, JiraConfig, FreshConfig, NotificationConfi
 const AUTH_FAILURE_LIMIT = 20;
 const AUTH_FAILURE_WINDOW_MS = 5 * 60_000;
 const AUTH_FAILURE_MAX_ENTRIES = 1000;
+/** Refusal of a save that would enable a rule while a link reconcile of it is RUNNING (JFSHD-134). */
+const RECONCILE_RUNNING_ERROR = 'A link reconcile is running for this rule; wait for it to finish or cancel it before enabling the rule';
 
 const directionSchema = z.enum(['BIDIRECTIONAL', 'JIRA_TO_FRESH', 'FRESH_TO_JIRA']);
 const text = z.string().trim().min(1);
@@ -351,7 +353,8 @@ const bodySchemas: Record<string, z.ZodTypeAny> = {
     allowSubtaskMirroring: z.boolean().default(false)
   }).strict(),
   '/integrations/:id/links/:linkId/unlink': z.object({ jiraKey: text, freshTicketId: positiveId, suppressRediscovery: z.boolean() }).strict(),
-  '/integrations/:id/links/:linkId/resync': z.object({ direction: z.enum(['JIRA_TO_FRESH', 'FRESH_TO_JIRA']).optional() }).strict().optional()
+  '/integrations/:id/links/:linkId/resync': z.object({ direction: z.enum(['JIRA_TO_FRESH', 'FRESH_TO_JIRA']).optional() }).strict().optional(),
+  '/integrations/:id/reconcile-links': z.object({ since: z.iso.datetime({ offset: true }).optional() }).strict().optional()
 };
 
 /** Title templates without blank entries; undefined (unset) when none is left. */
@@ -1475,6 +1478,8 @@ export async function apiRoutes(
     if (rule.enabled && (!rule.jiraConnectionId || !rule.freshConnectionId)) {
       return { ok: false, status: 400, error: 'An enabled integration requires both a Jira connection and a Freshworks connection' };
     }
+    // Polling would rediscover, and duplicate, the pairs the reconcile has not linked yet.
+    if (rule.enabled && db.hasRunningReconcile(rule.id)) return { ok: false, status: 409, error: RECONCILE_RUNNING_ERROR };
     // Link identity is scoped by connection, so a rule with links cannot move to other connections.
     // Assigning connections to a rule that has none (links from before connections existed) is allowed.
     if (existing) {
@@ -1843,6 +1848,22 @@ export async function apiRoutes(
     }
   });
 
+  /**
+   * Link reconcile after a restore (JFSHD-134): a background RECONCILE task that links the pairs of a disabled rule proven
+   * on both records, writing nothing to Jira or Freshworks. Status and cancel go through the migration task routes.
+   */
+  fastify.post('/integrations/:id/reconcile-links', async (req: FastifyRequest<{ Params: { id: string } }>, reply: FastifyReply) => {
+    const since = (req.body as { since?: string } | undefined)?.since;
+    try {
+      const task = migrationEngine.startReconcile(req.params.id, { since, actor: requestAuthMode.get(req) });
+      auditDetails(req, { summary: { taskId: task.id, since: task.query } });
+      return reply.code(202).send({ success: true, task });
+    } catch (err) {
+      if (err instanceof MigrationError) return reply.code(err.statusCode).send({ error: err.message });
+      throw err;
+    }
+  });
+
   fastify.get('/migration/tasks', async () => {
     return { tasks: db.getAllMigrationTasks() };
   });
@@ -2163,7 +2184,8 @@ export async function apiRoutes(
       return reply.code(409).send({ error: 'Sync is paused for maintenance; resume it, or link without pairing artifacts (they are written to Jira and Freshworks at once)' });
     }
     try {
-      const result = await manualLinks.link(req.params.id, request, requestAuthMode.get(req));
+      // The sub-task and task counts are for link reconcile; this route answers as before.
+      const { subtasks: _subtasks, tasks: _tasks, ...result } = await manualLinks.link(req.params.id, request, requestAuthMode.get(req));
       auditDetails(req, { summary: { linkId: result.link?.id, jiraKey: request.jiraKey, freshTicketId: request.freshTicketId } });
       return reply.code(201).send(result);
     } catch (error) {

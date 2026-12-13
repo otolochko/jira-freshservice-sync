@@ -398,6 +398,9 @@ function summarizeLogRun(runId: string, status: SyncLogStatus, attempts: number,
     : latest.find(entry => RECORD_ACTIONS.includes(entry.action))) ?? last;
   // Sub-task entries carry the sub-task's key, so the record's own entry is preferred for the label.
   const record = entries.find(entry => RECORD_ACTIONS.includes(entry.action)) ?? entries[0];
+  // A link reconcile run spans many records: it is labelled with none of them; each entry keeps its own ids. Other
+  // RECONCILE entries (a rejected creation, a missing record) are runs of their own and keep their record.
+  const multiRecord = entries[0].action === 'RECONCILE' && entries[0].payload?.reconcileTaskId !== undefined;
   return {
     runId, status, attempts,
     startedAt: entries[0].createdAt,
@@ -409,8 +412,8 @@ function summarizeLogRun(runId: string, status: SyncLogStatus, attempts: number,
     // The newest version a run's attempt used, like status and message come from the latest attempt: a retry can run
     // after the rule changed, and an attempt that ended before resolving the rule has none.
     ruleVersion: [...entries].reverse().find(entry => entry.ruleVersion !== undefined)?.ruleVersion,
-    jiraKey: record.jiraKey ?? entries.find(entry => entry.jiraKey)?.jiraKey,
-    freshId: record.freshId ?? entries.find(entry => entry.freshId)?.freshId,
+    jiraKey: multiRecord ? undefined : record.jiraKey ?? entries.find(entry => entry.jiraKey)?.jiraKey,
+    freshId: multiRecord ? undefined : record.freshId ?? entries.find(entry => entry.freshId)?.freshId,
     message: headline.message,
     error: headline.error || undefined,
     entries
@@ -510,8 +513,11 @@ export class AppDatabase {
         WHERE status = 'PROCESSING' AND attempts >= COALESCE(retry_budget, max_attempts)`).run();
       this.db.prepare("UPDATE queue_jobs SET status = 'PENDING', updated_at = CURRENT_TIMESTAMP WHERE status = 'PROCESSING'").run();
     })();
-    this.db.prepare("UPDATE migration_tasks SET status = 'FAILED', errors = ?, updated_at = CURRENT_TIMESTAMP WHERE status = 'RUNNING'")
-      .run(JSON.stringify(['Migration interrupted by server restart; start a new migration to resume.']));
+    // A link reconcile is run again on the still disabled rule; a historical migration needs the rule enabled.
+    this.db.prepare(`UPDATE migration_tasks SET status = 'FAILED', errors = CASE kind WHEN 'RECONCILE' THEN ? ELSE ? END,
+      updated_at = CURRENT_TIMESTAMP WHERE status = 'RUNNING'`)
+      .run(JSON.stringify(['Link reconcile interrupted by server restart; run it again before enabling the rule']),
+        JSON.stringify(['Migration interrupted by server restart; start a new migration to resume.']));
   }
 
   /** Preserve identifiable pre-upgrade in-flight attempts before queue recovery can retry them. */
@@ -836,6 +842,7 @@ export class AppDatabase {
     ensureColumn('integrations', 'holiday_dates', 'TEXT');
     ensureColumn('integrations', 'resync_checks', 'INTEGER NOT NULL DEFAULT 0');
     ensureColumn('migration_tasks', 'diagnostics', "TEXT DEFAULT '[]'");
+    ensureColumn('migration_tasks', 'kind', "TEXT DEFAULT 'MIGRATION'");
     ensureColumn('integrations', 'polling_interval_seconds', 'INTEGER NOT NULL DEFAULT 120');
     ensureColumn('integrations', 'linked_sweep', 'TEXT');
     ensureColumn('integrations', 'jira_connection_id', 'TEXT');
@@ -1790,6 +1797,15 @@ export class AppDatabase {
     const updated = this.db.prepare('UPDATE creation_intents SET remote_result = ?, rejected = 0 WHERE direction = ? AND source_connection_id = ? AND source_id = ? AND remote_result IS NULL')
       .run(JSON.stringify(result), direction, sourceConnectionId, sourceId);
     if (updated.changes !== 1) throw new Error(`Creation intent missing or already resolved: ${direction} ${sourceId}`);
+  }
+
+  /**
+   * Reopens an intent that `setCreationIntentResult` resolved with `result` (link reconcile, when the link then failed):
+   * only while it still holds exactly that result and is not rejected; otherwise nothing changes.
+   */
+  clearCreationIntentResult(direction: CreationDirection, sourceId: string, sourceConnectionId: string, result: unknown): void {
+    this.db.prepare(`UPDATE creation_intents SET remote_result = NULL WHERE direction = ? AND source_connection_id = ? AND source_id = ?
+      AND remote_result = ? AND rejected = 0`).run(direction, sourceConnectionId, sourceId, JSON.stringify(result));
   }
 
   /**
@@ -3193,12 +3209,13 @@ export class AppDatabase {
   createMigrationTask(task: MigrationTask): void {
     this.db.prepare(`
       INSERT INTO migration_tasks (
-        id, integration_id, direction, query, total_items, processed_items,
+        id, integration_id, kind, direction, query, total_items, processed_items,
         success_items, failed_items, status, errors, diagnostics, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
     `).run(
       task.id,
       task.integrationId,
+      task.kind ?? 'MIGRATION',
       task.direction,
       task.query || null,
       task.totalItems || 0,
@@ -3265,6 +3282,7 @@ export class AppDatabase {
     return {
       id: r.id,
       integrationId: r.integration_id,
+      kind: r.kind ?? 'MIGRATION',
       direction: r.direction,
       query: r.query,
       totalItems: r.total_items,
@@ -3284,6 +3302,7 @@ export class AppDatabase {
     return rows.map(r => ({
       id: r.id,
       integrationId: r.integration_id,
+      kind: r.kind ?? 'MIGRATION',
       direction: r.direction,
       query: r.query,
       totalItems: r.total_items,
@@ -3300,6 +3319,35 @@ export class AppDatabase {
 
   hasRunningMigration(integrationId: string): boolean {
     return Boolean(this.db.prepare("SELECT 1 FROM migration_tasks WHERE integration_id = ? AND status = 'RUNNING' LIMIT 1").get(integrationId));
+  }
+
+  /** Whether a link reconcile (a RECONCILE migration task) of the integration is RUNNING; the rule must not be enabled then. */
+  hasRunningReconcile(integrationId: string): boolean {
+    return Boolean(this.db.prepare("SELECT 1 FROM migration_tasks WHERE integration_id = ? AND kind = 'RECONCILE' AND status = 'RUNNING' LIMIT 1").get(integrationId));
+  }
+
+  /**
+   * Ids of the links an operator removed (unlink or retire, answered 2xx), from the admin audit log, for every rule. The
+   * audit hook records the `:linkId` path parameter in the entry's summary. Reconcile drops pairing tokens of these links.
+   */
+  auditedRemovedLinkIds(): Set<string> {
+    const rows = this.db.prepare(`SELECT diff_summary FROM admin_audit_logs
+      WHERE action IN ('link.unlink', 'link.retire') AND outcome BETWEEN 200 AND 299 AND diff_summary IS NOT NULL`).all() as Array<{ diff_summary: string }>;
+    const ids = new Set<string>();
+    for (const row of rows) {
+      try {
+        const linkId = JSON.parse(row.diff_summary)?.linkId;
+        if (typeof linkId === 'string' && linkId) ids.add(linkId);
+      } catch { /* an unreadable summary names no link */ }
+    }
+    return ids;
+  }
+
+  /** The pairs (`JIRAKEY|freshId`, key upper-cased) the integration's successful UNLINK log entries name (unlink and retire). */
+  unlinkedPairs(integrationId: string): Set<string> {
+    const rows = this.db.prepare(`SELECT jira_key, fresh_id FROM sync_logs WHERE integration_id = ? AND action = 'UNLINK' AND status = 'SUCCESS'
+      AND jira_key IS NOT NULL AND fresh_id IS NOT NULL`).all(integrationId) as Array<{ jira_key: string; fresh_id: number }>;
+    return new Set(rows.map(row => `${String(row.jira_key).toUpperCase()}|${Number(row.fresh_id)}`));
   }
 
   deleteMigrationTask(id: string): 'NOT_FOUND' | 'RUNNING' | 'DELETED' {

@@ -1,0 +1,181 @@
+import test, { type TestContext } from 'node:test';
+import assert from 'node:assert/strict';
+import { QueueWorker } from '../services/queue/queueWorker.js';
+import { QUEUE_PRIORITY } from '../db/database.js';
+import { MigrationEngine } from '../services/migration/migrationEngine.js';
+import { ManualLinkService } from '../services/sync/manualLinkService.js';
+import { descriptionToAdf, textToAdf } from '../services/jira/adfHelper.js';
+import type { FreshTicket, IntegrationRule, MigrationTask } from '../types/index.js';
+import { createSyncScenario } from './helpers/jiraFreshworks.js';
+
+/**
+ * JFSHD-134 "done when": a pair whose link was lost in a restore is reconciled from the evidence its first link left on
+ * both records; enabling the rule afterwards runs both handlers, polling and the sweep without creating or copying
+ * anything. The control shows the same harness creates a duplicate when the link is not reconciled.
+ */
+
+const raw = (db: unknown) => (db as { db: { prepare(sql: string): { get(...a: unknown[]): any; all(...a: unknown[]): any[]; run(...a: unknown[]): any } } }).db;
+const JIRA_BOT = 'jira-bot';
+const FRESH_BOT = 77;
+const HUMAN = { accountId: 'human', displayName: 'Human' };
+
+/** createSyncScenario with comments, notes and listings on both sides; every provider write and create is recorded. */
+function restoreScenario(t: TestContext) {
+  const s = createSyncScenario('freshservice', 'Incident');
+  t.after(() => s.db.close());
+  const rule: IntegrationRule = {
+    ...s.rule, syncComments: true, syncInternalNotes: true, syncAttachments: true, syncInlineImages: false, pairingCommentEnabled: true,
+    issueLinking: { syncRemoteLinks: true }, jiraCustomFieldForTicketId: 'customfield_300', freshCustomFieldForIssueKey: 'cf_jira_key'
+  };
+  s.db.saveIntegration({ ...rule, ...s.ids });
+  const { jiraClient: jira, freshClient: fresh } = s.engine.getClients(rule.id)!;
+  let clock = Date.now() - 30 * 60_000;
+  const tick = () => new Date(clock += 1000).toISOString();
+  const writes: string[] = [];
+
+  const issue = s.issue;
+  Object.assign(issue.fields, { attachment: [{ id: '2001', filename: 'spec.pdf', size: 100, content: 'https://jira.example.invalid/att/2001' }], updated: tick() });
+  const jiraComments: any[] = [{ id: '1001', body: textToAdf('Public Jira comment'), author: HUMAN, properties: [{ key: 'sd.public.comment', value: { internal: false } }] }];
+  let ids = 9000;
+  const helperUpdate = jira.updateIssue.bind(jira);
+  jira.updateIssue = async (key, fields, description) => { writes.push('jira.updateIssue ' + JSON.stringify(fields)); await helperUpdate(key, fields, description); issue.fields.updated = tick(); };
+  jira.getComments = async () => structuredClone(jiraComments);
+  jira.addComment = async (_key, body, isInternal = false) => {
+    writes.push('jira.addComment');
+    const comment = { id: String(++ids), body: typeof body === 'string' ? textToAdf(body) : body, author: { accountId: JIRA_BOT },
+      properties: [{ key: 'sd.public.comment', value: { internal: isInternal } }] };
+    jiraComments.push(comment);
+    return structuredClone(comment);
+  };
+  jira.updateComment = async (_key, id) => { writes.push('jira.updateComment ' + id); return { id }; };
+  jira.addAttachment = async (_key, filename) => { writes.push('jira.addAttachment ' + filename); return [{ id: String(++ids), filename }]; };
+  jira.createRemoteLink = async () => { writes.push('jira.createRemoteLink'); return {}; };
+  jira.downloadAttachment = async url => { writes.push('jira.download ' + url); return Buffer.from(url); };
+  jira.getAttachmentMediaId = async () => undefined;
+  const searches: string[] = [];
+  jira.searchIssues = async (jql, _startAt, _max, fields = []) => {
+    searches.push(jql);
+    return { total: 1, isLast: true, issues: [{ id: issue.id, key: issue.key, fields: Object.fromEntries(fields.map(field => [field, structuredClone(issue.fields[field])])) }] };
+  };
+
+  s.ticket = {
+    id: 42, type: 'Incident', group_id: 23, subject: 'Fresh subject', description: '<div>Fresh body</div>', description_text: 'Fresh body',
+    status: 2, priority: 2, responder_id: null, category: 'Hardware', workspace_id: 4, custom_fields: {},
+    attachments: [{ id: 3001, name: 'log.txt', size: 50, attachment_url: 'https://fresh.example.invalid/att/3001' }], updated_at: tick()
+  } as unknown as FreshTicket;
+  const conversations: any[] = [{ id: 5001, body: '<div>Public reply</div>', body_text: 'Public reply', private: false, incoming: true, user_id: 9, attachments: [] }];
+  const readback = () => ({ data: { ticket: structuredClone(s.ticket) } });
+  const listings: string[] = [];
+  Object.assign(fresh, { client: {
+    get: async (url: string, options?: { params?: Record<string, unknown> }) => {
+      if (url === '/api/v2/tickets') {
+        listings.push(String(options?.params?.updated_since));
+        return { data: Number(options?.params?.page) === 1 ? [structuredClone(s.ticket)] : [] };
+      }
+      if (url === '/api/v2/tickets/' + s.ticket.id) return readback();
+      if (url === '/api/v2/tickets/' + s.ticket.id + '/conversations') return { data: { conversations: structuredClone(conversations) } };
+      throw Object.assign(new Error('unexpected GET ' + url), { response: { status: 404 } });
+    },
+    put: async (url: string, body: any) => {
+      writes.push('fresh.updateTicket ' + JSON.stringify(body));
+      const { custom_fields: customFields, ...rest } = body;
+      Object.assign(s.ticket, rest);
+      if (customFields) s.ticket.custom_fields = { ...s.ticket.custom_fields, ...customFields };
+      s.ticket.updated_at = tick();
+      return readback();
+    },
+    post: async (url: string) => { writes.push('fresh.post ' + url); throw new Error('unexpected POST ' + url); }
+  } });
+  fresh.addNote = async (_id, body, isPrivate = true) => {
+    writes.push('fresh.addNote');
+    const conv = { id: ++ids, body, body_text: body.replace(/<br\/>/g, '\n').replace(/<[^>]+>/g, ''), private: isPrivate, incoming: false, user_id: FRESH_BOT, attachments: [] };
+    conversations.push(conv);
+    return structuredClone(conv);
+  };
+  fresh.addAttachmentAsNote = async (_id, filename) => { writes.push('fresh.addAttachmentAsNote ' + filename); return { id: ++ids }; };
+  fresh.updateNote = async id => { writes.push('fresh.updateNote ' + id); return conversations.find(c => c.id === id); };
+  fresh.downloadAttachment = async url => { writes.push('fresh.download ' + url); return Buffer.from(url); };
+  fresh.getUserDisplayName = async () => 'Agent';
+  fresh.getTasks = async () => [];
+
+  const worker = new QueueWorker(s.db, s.engine, { sendFailureAlert: async () => true } as any);
+  const setEnabled = (enabled: boolean) => s.db.saveIntegration({ ...rule, ...s.ids, enabled });
+  /** Discovery of both records by polling, twice per direction, and the linked-record sweep through the real queue worker. */
+  const enableAndPoll = async () => {
+    setEnabled(true);
+    for (let round = 0; round < 2; round++) {
+      await s.engine.handleJiraEvent({ triggerSource: 'POLLING', integrationId: rule.id, issue: { key: issue.key } });
+      await s.engine.handleFreshEvent({ triggerSource: 'POLLING', integrationId: rule.id, ticket: { id: s.ticket.id } });
+    }
+    s.db.enqueuePollingEntities(rule.id, 'JIRA_TO_FRESH', [issue.key], { priority: QUEUE_PRIORITY.SWEEP });
+    s.db.enqueuePollingEntities(rule.id, 'FRESH_TO_JIRA', [s.ticket.id], { priority: QUEUE_PRIORITY.SWEEP });
+    while (await (worker as any).processNext()) { /* drain */ }
+  };
+  return { s, rule, issue, jiraComments, conversations, writes, searches, listings, setEnabled, enableAndPoll };
+}
+
+/** The first link, with its pairing comment, pairing note and cross-reference fields; then the restore loses it. */
+async function linkThenLoseIt(x: ReturnType<typeof restoreScenario>) {
+  await new ManualLinkService(x.s.db, x.s.engine).link(x.rule.id,
+    { jiraKey: 'P-1', freshTicketId: 42, initialDirection: 'NONE', pairingArtifacts: true, allowSubtaskMirroring: false });
+  assert.equal(x.issue.fields.customfield_300, '42');
+  assert.equal(x.s.ticket.custom_fields?.cf_jira_key, 'P-1');
+  assert.equal(x.jiraComments.length, 2, 'the pairing comment');
+  assert.equal(x.conversations.length, 2, 'the pairing note');
+  // The restored database predates the link (its comment and attachment rows go with it).
+  raw(x.s.db).prepare('DELETE FROM sync_links').run();
+  raw(x.s.db).prepare('DELETE FROM sync_logs').run();
+  x.setEnabled(false);
+  x.writes.length = 0;
+}
+
+test('done when: a pair lost in a restore is reconciled, and enabling the rule then creates and copies nothing', async (t) => {
+  const x = restoreScenario(t);
+  await linkThenLoseIt(x);
+
+  const migration = new MigrationEngine(x.s.db, x.s.engine);
+  const started = migration.startReconcile(x.rule.id, { since: new Date(Date.now() - 60 * 60_000).toISOString(), actor: 'bearer' });
+  await Promise.all((migration as any).activeTasks.values());
+  const task = x.s.db.getMigrationTask(started.id) as MigrationTask;
+  assert.deepEqual([task.status, task.successItems, task.failedItems], ['COMPLETED', 1, 0], JSON.stringify(task));
+  assert.deepEqual(x.writes, [], 'the reconcile wrote nothing remote');
+  assert.equal(x.searches.length, 1);
+  assert.equal(x.listings.length, 1);
+  const links = x.s.db.getSyncLinksByIntegration(x.rule.id);
+  assert.deepEqual(links.map(link => [link.jiraIssueKey, link.freshTicketId]), [['P-1', 42]]);
+
+  await x.enableAndPoll();
+  assert.deepEqual(x.s.jiraCreates, [], 'no Jira issue was created');
+  assert.deepEqual(x.writes, [], 'no ticket was created and nothing was copied');
+  const failures = raw(x.s.db).prepare("SELECT status, message FROM sync_logs WHERE status NOT IN ('SUCCESS', 'SKIPPED')").all();
+  assert.deepEqual(failures, []);
+  assert.deepEqual(raw(x.s.db).prepare("SELECT type, last_error FROM queue_jobs WHERE status = 'FAILED'").all(), []);
+  assert.equal(x.jiraComments.length, 2);
+  assert.equal(x.conversations.length, 2);
+  await migration.stop();
+});
+
+test('control: without the reconcile, enabling the rule after the restore creates a counterpart', async (t) => {
+  const x = restoreScenario(t);
+  await linkThenLoseIt(x);
+  x.setEnabled(true);
+  await x.s.engine.handleJiraEvent({ triggerSource: 'POLLING', integrationId: x.rule.id, issue: { key: x.issue.key } }).catch(() => undefined);
+  assert.ok(x.writes.includes('fresh.post /api/v2/tickets'), x.writes.join('\n'));
+  x.writes.length = 0;
+  await x.s.engine.handleFreshEvent({ triggerSource: 'POLLING', integrationId: x.rule.id, ticket: { id: x.s.ticket.id } }).catch(() => undefined);
+  assert.equal(x.s.jiraCreates.length, 1, 'the ticket got a second Jira issue');
+});
+
+test('a Jira -> Freshworks rule is reconciled from the Jira listing alone and writes nothing', async (t) => {
+  const x = restoreScenario(t);
+  await linkThenLoseIt(x);
+  x.s.db.saveIntegration({ ...x.rule, ...x.s.ids, enabled: false, direction: 'JIRA_TO_FRESH' });
+  const migration = new MigrationEngine(x.s.db, x.s.engine);
+  const started = migration.startReconcile(x.rule.id, { since: new Date(Date.now() - 60 * 60_000).toISOString() });
+  await Promise.all((migration as any).activeTasks.values());
+  assert.equal(x.s.db.getMigrationTask(started.id)!.successItems, 1);
+  assert.equal(x.listings.length, 0, 'no Freshworks listing for a Jira -> Freshworks rule');
+  assert.deepEqual(x.issue.fields.description, descriptionToAdf('<p>Jira body</p>'));
+  assert.deepEqual(x.writes, []);
+  await migration.stop();
+});

@@ -10,7 +10,8 @@ import { MAX_RATE_LIMIT_PAUSE_SEC, RateLimitPause, applyRateLimit, rateLimitedCo
 import type { IntegrationRule, PollingState } from '../../types/index.js';
 import { serializeErrorSafely } from '../http/logSafety.js';
 
-const OVERLAP_MS = 5 * 60_000;
+/** Polling re-reads this much before its checkpoint; link reconcile keeps the same overlap. */
+export const OVERLAP_MS = 5 * 60_000;
 const PAGE_SIZE = 50;
 const DEFAULT_DIRECTION_BUDGET_MS = 120_000;
 /**

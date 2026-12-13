@@ -1,10 +1,14 @@
 import crypto from 'node:crypto';
-import { AppDatabase } from '../../db/database.js';
+import { AppDatabase, ConnectionUnreadableError } from '../../db/database.js';
+import { withLogRun } from '../../db/logRun.js';
 import { SyncEngine } from '../sync/syncEngine.js';
+import { ManualLinkError, ManualLinkService } from '../sync/manualLinkService.js';
 import { extractFilterConditions } from '../sync/triggerFilters.js';
+import { OVERLAP_MS } from '../polling/pollingService.js';
 import { classifySyncError, sanitizeProviderDetail } from '../queue/errorClassifier.js';
 import { RateLimitPause, applyRateLimit, rateLimitedConnections } from '../queue/rateLimitPause.js';
-import { FreshTicket, MigrationTask, MigrationItemDiagnostic } from '../../types/index.js';
+import { LinkReconciler } from './linkReconciler.js';
+import { FreshTicket, IntegrationRule, MigrationTask, MigrationItemDiagnostic } from '../../types/index.js';
 
 /** Same page cap as the Freshworks creation-marker scan. */
 const MAX_DRY_RUN_PAGES = 100;
@@ -59,6 +63,9 @@ export interface MigrationEngineOptions {
 /** Refusal of a start while sync is paused for maintenance. */
 export const MAINTENANCE_START_ERROR = 'Sync is paused for maintenance; resume it before starting a migration';
 
+/** Refusal of a link reconcile whose rule's stored configuration cannot be parsed (never the parse text, Project Pitfalls §25). */
+export const RECONCILE_RULE_UNREADABLE = "The rule's stored configuration cannot be read";
+
 export class MigrationEngine {
   private db: AppDatabase;
   private syncEngine: SyncEngine;
@@ -68,6 +75,10 @@ export class MigrationEngine {
   private stopping = false;
   /** Overridable so tests do not really wait between transient retries. */
   protected sleep = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms));
+  /** Overridable clock (epoch ms) of the link reconcile window. */
+  protected now = () => Date.now();
+  /** Stateless; link reconcile links the pairs it proves through it. */
+  private readonly manualLinks: ManualLinkService;
 
   private rateLimitPause: RateLimitPause;
   private readonly isPaused: () => boolean;
@@ -81,6 +92,7 @@ export class MigrationEngine {
     this.syncEngine = syncEngine;
     this.rateLimitPause = rateLimitPause;
     this.isPaused = options.isPaused ?? (() => false);
+    this.manualLinks = new ManualLinkService(db, syncEngine);
   }
 
   private validateMigrationRequest(params: {
@@ -263,6 +275,104 @@ export class MigrationEngine {
   }
 
   /**
+   * Starts a link reconcile of one rule after a restore (JFSHD-134) as a RECONCILE task and returns its RUNNING row. Every
+   * check runs synchronously, with no await before the row is created, so the rule cannot be enabled in between
+   * (`saveRule` refuses that while the row is RUNNING). Allowed during the maintenance pause and outside the operating
+   * schedule; it writes nothing to Jira or Freshworks.
+   * @param options.since Window start (ISO 8601); without it the earliest polling checkpoint of the rule minus the polling overlap.
+   * @param options.actor Recorded on the LINK log entries.
+   * @throws MigrationError 503 shutting down; 409 rule unreadable, enabled, a connection unreadable, or a task of the rule running;
+   * 404 rule missing; 400 connections missing, `since` invalid or in the future, or no `since` and no checkpoint.
+   */
+  startReconcile(integrationId: string, options: { since?: string; actor?: string } = {}): MigrationTask {
+    if (this.stopping) throw new MigrationError(503, 'Migration engine is shutting down');
+    let rule: IntegrationRule | null;
+    try {
+      rule = this.db.getIntegration(integrationId);
+    } catch {
+      throw new MigrationError(409, RECONCILE_RULE_UNREADABLE);
+    }
+    if (!rule) throw new MigrationError(404, 'Integration not found');
+    if (rule.enabled) throw new MigrationError(409, 'Disable the rule before reconciling its links');
+    if (!rule.jiraConnectionId || !rule.freshConnectionId) throw new MigrationError(400, 'Jira and Freshworks connections are required');
+    let clients: ReturnType<SyncEngine['getClients']>;
+    try {
+      clients = this.syncEngine.getClients(integrationId);
+    } catch (error) {
+      if (error instanceof ConnectionUnreadableError) throw new MigrationError(409, error.message);
+      throw error;
+    }
+    if (!clients) throw new MigrationError(400, 'Jira and Freshworks connections are required');
+    if (this.activeIntegrations.has(integrationId) || this.db.hasRunningMigration(integrationId)) {
+      throw new MigrationError(409, 'A historical migration or link reconcile is already running for this rule');
+    }
+
+    const now = this.now();
+    let windowStart: number;
+    if (options.since !== undefined) {
+      windowStart = Date.parse(options.since);
+      if (!Number.isFinite(windowStart)) throw new MigrationError(400, 'since must be an ISO 8601 date and time');
+      if (windowStart > now) throw new MigrationError(400, 'since must not be in the future');
+    } else {
+      // Every pairing artifact is written to both records after the pair was made, so both records of a pair lost in the
+      // restore were updated after the snapshot, and every restored checkpoint is at or before the snapshot time. The
+      // polling overlap is kept. Read without creating a checkpoint row.
+      const cursors = this.db.getPollingStates().filter(state => state.integrationId === integrationId)
+        .map(state => Date.parse(state.cursor)).filter(Number.isFinite);
+      if (!cursors.length) {
+        throw new MigrationError(400, 'since is required: this rule has no polling checkpoint in this database; use the time of the backup');
+      }
+      windowStart = Math.min(...cursors) - OVERLAP_MS;
+    }
+
+    const task: MigrationTask = {
+      id: crypto.randomUUID(),
+      integrationId,
+      kind: 'RECONCILE',
+      direction: rule.direction ?? 'BIDIRECTIONAL',
+      query: new Date(windowStart).toISOString(),
+      totalItems: 0,
+      processedItems: 0,
+      successItems: 0,
+      failedItems: 0,
+      status: 'RUNNING',
+      errors: [],
+      diagnostics: [],
+      createdAt: new Date(now).toISOString(),
+      updatedAt: new Date(now).toISOString()
+    };
+    this.db.createMigrationTask(task);
+    this.runningTasks.add(task.id);
+    this.activeIntegrations.add(integrationId);
+
+    // One reconcile is one log run: its entries (and the LINK entries of the pairs it links) form one row in the Overview.
+    const active = withLogRun({ runId: task.id }, async () => {
+      try {
+        await new LinkReconciler({
+          db: this.db, rule, clients, task, manualLinks: this.manualLinks, actor: options.actor, now: () => this.now(),
+          isRunning: () => this.runningTasks.has(task.id),
+          retry: (connectionIds, run) => this.withTransientRetry(task.id, connectionIds, run, { ignoreMaintenancePause: true })
+        }).run();
+      } catch (err) {
+        if (err instanceof MigrationCancelledError || !this.runningTasks.has(task.id)) {
+          this.db.updateMigrationProgress(task.id, { status: 'CANCELLED' });
+          return;
+        }
+        const reason = classifySyncError(err).sanitizedMessage;
+        this.db.updateMigrationProgress(task.id, { status: 'FAILED', errors: [reason] });
+        this.db.addLog({ id: crypto.randomUUID(), integrationId, triggerSource: 'MANUAL', action: 'RECONCILE', status: 'FAILED',
+          message: `Link reconcile failed: ${reason}`, error: reason, payload: { reconcileTaskId: task.id } });
+      }
+    }).finally(() => {
+      this.runningTasks.delete(task.id);
+      this.activeTasks.delete(task.id);
+      this.activeIntegrations.delete(integrationId);
+    });
+    this.activeTasks.set(task.id, active);
+    return task;
+  }
+
+  /**
    * Sleeps in short slices so cancellation is noticed promptly.
    * Returns false if the task was cancelled while sleeping.
    */
@@ -275,11 +385,13 @@ export class MigrationEngine {
   }
 
   /**
-   * Waits out the rate-limit pause of the given connections, and the maintenance pause, in short slices so cancellation
-   * is noticed promptly. The task stays RUNNING while it waits. Returns false if the task was cancelled while waiting.
+   * Waits out the rate-limit pause of the given connections, and the maintenance pause unless `ignoreMaintenancePause`,
+   * in short slices so cancellation is noticed promptly. The task stays RUNNING while it waits. Returns false if the task
+   * was cancelled while waiting.
    */
-  private async waitForRateLimit(taskId: string, connectionIds: string[]): Promise<boolean> {
-    const remainingMs = () => this.isPaused() ? PAUSE_SLICE_MS : Math.max(0, ...connectionIds.map(id => this.rateLimitPause.remainingMs(id)));
+  private async waitForRateLimit(taskId: string, connectionIds: string[], ignoreMaintenancePause = false): Promise<boolean> {
+    const remainingMs = () => !ignoreMaintenancePause && this.isPaused()
+      ? PAUSE_SLICE_MS : Math.max(0, ...connectionIds.map(id => this.rateLimitPause.remainingMs(id)));
     for (let remaining = remainingMs(); remaining > 0; remaining = remainingMs()) {
       if (!this.runningTasks.has(taskId)) return false;
       await this.sleep(Math.min(remaining, PAUSE_SLICE_MS));
@@ -289,14 +401,16 @@ export class MigrationEngine {
 
   /**
    * Runs a remote call, retrying up to twice on transient failures unless the task is cancelled. Before each call it waits
-   * while the site is rate limited or sync is paused for maintenance.
+   * while the site is rate limited or, unless `ignoreMaintenancePause` (link reconcile), sync is paused for maintenance.
    * A rate limit (429) pauses the site of the connection it came from (all of `connectionIds` when the error is
-   * untagged), parks that site's queue jobs, and retries without using an attempt.
+   * untagged), parks that site's queue jobs, and retries without using an attempt. Lock contention (a record being
+   * synchronized, also a manual link refused as `busy`) is retried after 5 seconds.
    * @param connectionIds The connections `run` calls.
    */
-  private async withTransientRetry<T>(taskId: string, connectionIds: string[], run: () => Promise<T>): Promise<T> {
+  private async withTransientRetry<T>(taskId: string, connectionIds: string[], run: () => Promise<T>,
+    options: { ignoreMaintenancePause?: boolean } = {}): Promise<T> {
     for (let attempt = 0; ;) {
-      if (!await this.waitForRateLimit(taskId, connectionIds)) throw new MigrationCancelledError();
+      if (!await this.waitForRateLimit(taskId, connectionIds, options.ignoreMaintenancePause)) throw new MigrationCancelledError();
       try {
         return await run();
       } catch (err: any) {
@@ -308,7 +422,8 @@ export class MigrationEngine {
           applyRateLimit(this.rateLimitPause, this.db, rateLimitedConnections(err, connectionIds), classification.retryDelaySec ?? 60);
           continue;
         }
-        const lockContention = typeof err?.message === 'string' && err.message.startsWith('Sync already in progress');
+        const lockContention = (typeof err?.message === 'string' && err.message.startsWith('Sync already in progress')) ||
+          (err instanceof ManualLinkError && err.details?.busy === true);
         const transient = lockContention || ['UPSTREAM_OUTAGE', 'NETWORK_ERROR'].includes(classification.category);
         if (!transient || attempt >= 2) throw err;
         const delaySec = lockContention ? 5 : Math.min(60, classification.retryDelaySec ?? 5);

@@ -183,7 +183,7 @@ Initializes and launches a background migration job.
   ```
 
 ### 2.3. List Migration Tasks
-Retrieves up to the 50 most recent migration tasks and their current progress status.
+Retrieves up to the 50 most recent migration tasks and their current progress status. Each task has `kind`: `MIGRATION`, or `RECONCILE` for a [link reconcile after a restore](api-reference.md#post-apiintegrationsidreconcile-links), which shares this list, the cancel and the delete routes.
 
 * **Method**: `GET`
 * **Path**: `/api/migration/tasks`

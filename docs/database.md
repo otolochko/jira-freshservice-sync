@@ -215,8 +215,9 @@ erDiagram
     migration_tasks {
         TEXT id PK "Migration task UUID"
         TEXT integration_id FK "References integrations(id)"
-        TEXT direction "JIRA_TO_FRESH | FRESH_TO_JIRA"
-        TEXT query "JQL or Freshworks query expression"
+        TEXT kind "MIGRATION | RECONCILE"
+        TEXT direction "JIRA_TO_FRESH | FRESH_TO_JIRA | BIDIRECTIONAL"
+        TEXT query "JQL, Freshworks query or reconcile window start"
         INTEGER total_items "Total count of items targeted for migration"
         INTEGER processed_items "Number of items processed"
         INTEGER success_items "Number of successful item migrations"
@@ -474,13 +475,13 @@ Comprehensive append-only audit log capturing all polling activity, polling cycl
 | `jira_key` | `TEXT` | `NULL` | `NULL` | Jira issue key involved in the operation. |
 | `fresh_id` | `INTEGER`| `NULL` | `NULL` | Freshworks ticket ID involved in the operation. |
 | `trigger_source` | `TEXT` | `NOT NULL` | *None* | Origin of trigger: `'POLLING'`, `'MANUAL'`, `'MIGRATION'`, `'RESYNC_CHECKS'`. |
-| `action` | `TEXT` | `NOT NULL` | *None* | Action type: `'CREATE_ISSUE'`, `'CREATE_TICKET'`, `'UPDATE_ISSUE'`, `'UPDATE_TICKET'`, `'SYNC_COMMENTS'`, `'SYNC_ATTACHMENTS'`, `'SYNC_SUBTASK'`, `'RECONCILE'`, `'LINK'` (manual link of an existing pair), `'UNLINK'` (unlink or retirement of a pair). `LINK`/`UNLINK` entries use `trigger_source` `'MANUAL'`; their payload holds the options or removal counts and `actor` (`session`, `bearer` or `insecure_local`; absent for a retirement). An operator reject of an uncertain creation writes a `RECONCILE` entry with `trigger_source` `'MANUAL'` and a payload of `direction`, `sourceId`, `marker`, `markerSearch`, `failedJobsRemoved`, `queued` and `actor`. |
+| `action` | `TEXT` | `NOT NULL` | *None* | Action type: `'CREATE_ISSUE'`, `'CREATE_TICKET'`, `'UPDATE_ISSUE'`, `'UPDATE_TICKET'`, `'SYNC_COMMENTS'`, `'SYNC_ATTACHMENTS'`, `'SYNC_SUBTASK'`, `'RECONCILE'`, `'LINK'` (manual link of an existing pair), `'UNLINK'` (unlink or retirement of a pair). `LINK`/`UNLINK` entries use `trigger_source` `'MANUAL'`; their payload holds the options or removal counts and `actor` (`session`, `bearer` or `insecure_local`; absent for a retirement). An operator reject of an uncertain creation writes a `RECONCILE` entry with `trigger_source` `'MANUAL'` and a payload of `direction`, `sourceId`, `marker`, `markerSearch`, `failedJobsRemoved`, `queued` and `actor`. A link reconcile writes `RECONCILE` entries with `trigger_source` `'MANUAL'` and payload `reconcileTaskId`: its start and end, and one per record it did not link (`outcome` in the payload; `SKIPPED`, or `FAILED` for an error), all in the run whose id is the task id; the pairs it links get the manual link's `LINK` entry, whose payload adds `reconcileTaskId`, `evidence` and `resolvedIntent`. That run spans many records, so its summary (`GET /api/logs/runs`) names none: a run whose first entry is a `RECONCILE` entry with `reconcileTaskId` has no `jiraKey` or `freshId`, and each entry keeps its own. |
 | `status` | `TEXT` | `NOT NULL` | *None* | Execution status: `'SUCCESS'`, `'FAILED'`, `'SKIPPED'`, `'PENDING'`. |
 | `message` | `TEXT` | `NOT NULL` | *None* | Human-readable log narrative or outcome description. |
 | `payload` | `TEXT` | `NULL` | `NULL` | JSON dump of the payload or contextual data. |
 | `error` | `TEXT` | `NULL` | `NULL` | Failure reason if the execution failed: HTTP status with the provider's validation detail, credentials redacted, at most 1000 characters ([`classifySyncError`](../src/services/queue/errorClassifier.ts)). |
 | `created_at` | `DATETIME` | `NULL` | `CURRENT_TIMESTAMP` | Entry creation timestamp. |
-| `run_id` | `TEXT` | `NULL` | `NULL` | The run the entry belongs to. A run is the processing of one record: a queue job (its id), a manual sync or a migration item. An entry written outside a run uses its own `id`; rows that predate runs are backfilled the same way at startup. |
+| `run_id` | `TEXT` | `NULL` | `NULL` | The run the entry belongs to. A run is the processing of one record: a queue job (its id), a manual sync or a migration item; a link reconcile is one run over many records (its task id). An entry written outside a run uses its own `id`; rows that predate runs are backfilled the same way at startup. |
 | `attempt` | `INTEGER` | `NOT NULL` | `1` | Execution number within the run, starting at 1. A queue retry or a migration retry of the same record is the next attempt. |
 | `direction` | `TEXT` | `NULL` | `NULL` | `'JIRA_TO_FRESH'` or `'FRESH_TO_JIRA'` for entries written while an event handler runs. |
 | `rule_version` | `INTEGER` | `NULL` (added via `ensureColumn`, schema v3) | `NULL` | The [`integration_revisions`](#315-integration_revisions) version of the rule the run used, for entries written after the handler resolved the rule. |
@@ -522,18 +523,19 @@ UPDATE queue_jobs SET priority = CASE WHEN priority <= 20 THEN 0 ELSE 1 END WHER
 
 ### 3.9 `migration_tasks`
 
-Tracks asynchronous bulk migration tasks importing historical tickets between Jira and Freshworks.
+Tracks asynchronous bulk migration tasks importing historical tickets between Jira and Freshworks, and the link reconcile tasks that rebuild a rule's links after a database restore ([Sync Engine §17](sync-engine.md#reconcile-links-after-a-restore)).
 
 | Column | Type | Constraints | Default | Description |
 | :--- | :--- | :--- | :--- | :--- |
 | `id` | `TEXT` | `PRIMARY KEY` | *None* | Migration task UUID. |
 | `integration_id` | `TEXT` | `NOT NULL`, `FOREIGN KEY REFERENCES integrations(id) ON DELETE CASCADE` | *None* | Target integration rule used for mapping. |
-| `direction` | `TEXT` | `NOT NULL` | *None* | Migration direction: `'JIRA_TO_FRESH'` or `'FRESH_TO_JIRA'`. |
-| `query` | `TEXT` | `NULL` | `NULL` | Filter query expression (JQL or Freshworks query). |
+| `kind` | `TEXT` | `NULL` (added via `ensureColumn`) | `'MIGRATION'` | `'MIGRATION'` (a historical migration; also every row from before the column) or `'RECONCILE'` (a link reconcile, `MigrationEngine.startReconcile`). Read as `'MIGRATION'` when missing. |
+| `direction` | `TEXT` | `NOT NULL` | *None* | Migration direction: `'JIRA_TO_FRESH'` or `'FRESH_TO_JIRA'`. A `RECONCILE` task records its rule's direction, `'BIDIRECTIONAL'` included. |
+| `query` | `TEXT` | `NULL` | `NULL` | Filter query expression (JQL or Freshworks query); for a `RECONCILE` task the window start (ISO 8601). |
 | `total_items` | `INTEGER` | `NULL` | `0` | Total number of candidate items discovered. |
 | `processed_items`| `INTEGER` | `NULL` | `0` | Total number of items processed. |
-| `success_items` | `INTEGER` | `NULL` | `0` | Total number of successfully migrated items. |
-| `failed_items` | `INTEGER` | `NULL` | `0` | Total number of failed item migrations. |
+| `success_items` | `INTEGER` | `NULL` | `0` | Total number of successfully migrated items (for `RECONCILE`, the linked pairs). |
+| `failed_items` | `INTEGER` | `NULL` | `0` | Total number of failed item migrations (for `RECONCILE`, the records that need review or failed). |
 | `status` | `TEXT` | `NOT NULL` | `'QUEUED'` | Migration status: `'QUEUED'`, `'RUNNING'`, `'COMPLETED'`, `'FAILED'`, `'CANCELLED'`. |
 | `errors` | `TEXT` | `NULL` | `NULL` | JSON error array; creation/reading methods normalize missing values to `[]`. |
 | `diagnostics` | `TEXT` | `NULL` | `'[]'` | JSON array of `MigrationItemDiagnostic` ({ itemKey, status, reason, timestamp }), populated by `MigrationEngine` with exact sync/skip/failure reasons. |
@@ -1097,7 +1099,11 @@ export interface MigrationItemDiagnostic {
 export interface MigrationTask {
   id: string;
   integrationId: string;
-  direction: 'JIRA_TO_FRESH' | 'FRESH_TO_JIRA';
+  /** A historical migration (default) or a link reconcile after a restore (JFSHD-134). */
+  kind?: 'MIGRATION' | 'RECONCILE';
+  /** A migration's direction; a reconcile task records its rule's direction (`BIDIRECTIONAL` only there). */
+  direction: 'JIRA_TO_FRESH' | 'FRESH_TO_JIRA' | 'BIDIRECTIONAL';
+  /** A migration's JQL or Freshworks filter; a reconcile task's window start (ISO). */
   query?: string;
   totalItems: number;
   processedItems: number;
@@ -1173,6 +1179,7 @@ ensureColumn('integrations', 'working_days', 'TEXT');
 ensureColumn('integrations', 'holiday_dates', 'TEXT');
 ensureColumn('integrations', 'resync_checks', 'INTEGER NOT NULL DEFAULT 0');
 ensureColumn('migration_tasks', 'diagnostics', "TEXT DEFAULT '[]'");
+ensureColumn('migration_tasks', 'kind', "TEXT DEFAULT 'MIGRATION'");
 ensureColumn('integrations', 'polling_interval_seconds', 'INTEGER NOT NULL DEFAULT 120');
 ensureColumn('integrations', 'linked_sweep', 'TEXT');
 ensureColumn('integrations', 'jira_connection_id', 'TEXT');
@@ -1225,7 +1232,7 @@ Data reading methods (such as [`mapIntegrationRow()`](../src/db/database.ts)) pr
 
 ### 4. Startup Data Normalization & Recovery
 
-After schema initialization, the constructor normalizes legacy conflict values (`JIRA_MASTER` → `JIRA_WINS`, `FRESH_MASTER` → `FRESH_WINS`), returns all interrupted `PROCESSING` queue jobs to `PENDING`, and marks interrupted `RUNNING` migrations `FAILED` with a restart explanation. The schema step before it maps queue priorities written by older builds to the current tiers and backfills `queue_jobs.integration_id` (see [`queue_jobs`](#38-queue_jobs)). Migration progress is retained, but pagination is not automatically resumed.
+After schema initialization, the constructor normalizes legacy conflict values (`JIRA_MASTER` → `JIRA_WINS`, `FRESH_MASTER` → `FRESH_WINS`), returns all interrupted `PROCESSING` queue jobs to `PENDING`, and marks interrupted `RUNNING` migrations `FAILED` with `Migration interrupted by server restart; start a new migration to resume.`, and interrupted link reconcile tasks `FAILED` with `Link reconcile interrupted by server restart; run it again before enabling the rule` (a historical migration needs the rule enabled, a reconcile runs on the still disabled rule). The schema step before it maps queue priorities written by older builds to the current tiers and backfills `queue_jobs.integration_id` (see [`queue_jobs`](#38-queue_jobs)). Migration progress is retained, but pagination is not automatically resumed.
 
 `creation_intents` records a unique marker and source identity before each remote create. A stored `remote_result` allows a restart to reuse the returned target; a missing result means the POST may have succeeded. Definitive HTTP 400, 401, 403, 404, 405, 413, 422 and 429 responses (and local pre-flight errors with such a `status`) mark the intent `rejected` and permit a later retry; timeouts, connection errors and server errors remain uncertain. Recovery accepts a uniquely matched marker, but an empty, incomplete, failed, or ambiguous lookup never authorizes another create. Operators can inspect uncertain intents through the management API and either resolve one with its target or reject it ([`POST /api/integrations/:id/creation-intents/reject`](api-reference.md#post-apiintegrationsidcreation-intentsreject)): `rejectCreationIntent()` sets `rejected = 1` in one transaction only while the intent still has the expected marker and `created_at` (sent as `createdAt`), no `remote_result` and `rejected = 0` and no job of its source record is `PROCESSING`, deletes the `FAILED` jobs of that source record in the integration (`PENDING` ones stay), queues the source when the rule syncs that direction and writes a `RECONCILE` log entry. A retry reopens a rejected intent (`rejected = 0`) with the same marker and resets its `created_at` to `CURRENT_TIMESTAMP`, so the Inbox in-flight window and the Freshworks marker scan start from the new attempt. Markers are added to the target description only until the link is saved: the link records `pendingMarkerCleanup`, and the sync removes the marker from the target (a Freshworks description PUT or a Jira ADF PUT that keeps all formatting) at the end of the create and, if that failed, on the next run of either handler. Description normalization ignores markers, so this write does not change checksums, snapshots, conflict decisions or what is synced back, and outbound descriptions never carry a marker. Links created before this behavior keep their marker (no backfill).
 

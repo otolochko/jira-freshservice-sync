@@ -1070,16 +1070,70 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
 
 ## 15. Restoring an older database snapshot
 
-- **Rule:** a database restore (see [Deployment](deployment.md#restore-procedure)) must prefer the newest backup,
-  start with all integrations disabled, and be reviewed before integrations are re-enabled one by one.
-- **Why:** the snapshot lacks every `sync_links` row and creation intent created after it, and its
-  `polling_state` checkpoints are older. Polling then re-discovers records that were already synchronized
-  (their links are gone) and creates a second Jira issue or Freshworks ticket for each. The remote records made
-  after the snapshot still exist, so nothing in the database can tell the new records are duplicates.
-- **Check:** after a restore, compare the newest links and remote records before re-enabling; with rules that
-  create records, expect duplicates for everything created between the snapshot time and the restore.
-  Backups are only consistent per snapshot: never mix files (`sync.db` from one backup with `-wal` from another).
-  The same-site check (§18) only sees links and intents that are in the database, so it does not help here.
+- **Rule:** a database restore (see [Deployment](deployment.md#restore-procedure)) must prefer the newest backup and
+  start with every integration disabled: polling starts as soon as the server listens. Before **any** rule is enabled
+  again, link reconcile (`POST /api/integrations/:id/reconcile-links`,
+  [Sync Engine §17](sync-engine.md#reconcile-links-after-a-restore)) must run for **every** rule, after the rules the
+  snapshot lacks are recreated with their original id (`POST /api/integrations` with `id` and `enabled: false`; the id
+  is in their pairing tokens), and its Activity log entries must be reviewed. Rules overlap: a rule enabled early polls
+  records whose pairs belong to a rule that is not reconciled yet.
+- **Rule:** reconcile links only pairs proven on both records: the same pairing token of the rule in a comment by the
+  Jira connection's bot account and in a private note by the Freshworks connection's bot agent, or two cross-reference
+  fields that name each other. A field-only proof is refused when the restored database says the pair was unlinked
+  (admin audit, `UNLINK` log) or another rule could own the pair. It runs only on a disabled rule: `saveRule` refuses
+  to enable a rule while its `RECONCILE` task is `RUNNING`, and the start's checks and the task row run with no `await`
+  between them. It never writes to Jira or Freshworks and never lifts an ignored record. What it cannot prove is
+  reported per record (`Reconcile: …`), never guessed: a token on one side only, an ID field someone typed or a pair
+  unlinked later must not become a link.
+- **Rule:** after a restore, never reject an uncertain creation without finding its record first (§28).
+- **Why:** the snapshot lacks every `sync_links` row and creation intent created after it, and its `polling_state`
+  checkpoints are older. Polling then re-discovers records that were already synchronized (their links are gone) and
+  creates a second Jira issue or Freshworks ticket for each; nothing in the database tells them apart, and the
+  same-site check (§18) only sees links and intents that are in it. The remote records still carry what the sync wrote
+  to both of them after it made the pair, so both were updated after the snapshot, and a window from the earliest
+  restored checkpoint (minus the polling overlap) or from the backup time covers them. The reconcile is not held by the
+  maintenance pause (§23): it writes nothing remote, and with the pause on the worker claims none of the restored jobs
+  meanwhile.
+- **Check:** the reconcile task's counts (`successItems` linked, `failedItems` need review) and the rule's
+  `Reconcile: …` Activity log entries: `needs manual review` entries are pairs to link by hand or records to check,
+  `has no pairing evidence` entries are the records that enabling the rule creates a counterpart for. Backups are only
+  consistent per snapshot: never mix files (`sync.db` from one backup with `-wal` from another). Tests:
+  `src/tests/pairingEvidence.test.ts` (the template round trip through ADF, the note HTML and `body_text`, author and
+  privacy filters, copies and attachment notes never tokens), `src/tests/apiReconcileLinks.test.ts` (the route
+  contract, the `saveRule` guard, every outcome, no remote write), `src/tests/reconcileLinksEngine.test.ts` (a
+  reconciled pair creates nothing once the rule is enabled; without the reconcile it does).
+- **Known remainders:**
+  - Pairs without two-sided evidence are not linked, and enabling the rule creates a counterpart for them (reported
+    when examined): the pairing comment turned off (`pairingCommentEnabled: false`) without cross-reference fields; a
+    recovered creation (it writes the ID fields but no pairing comment, §5) without fields; a pairing post that failed
+    (best effort); a bot account switched since the pair was made (§16: the old bot's comments no longer count); a
+    pairing comment or note that was edited (unrecognised: needs review) or deleted.
+  - Removed links are known only from the restored database. The admin audit (JFSHD-127, never purged) drops the
+    tokens of an unlink or retire; an `UNLINK` log entry (purged by log retention) blocks only a field-only proof. A
+    pair unlinked before the admin audit existed is therefore linked again by its tokens, and a field-only one once its
+    `UNLINK` entry is purged too. Every pair unlinked after the snapshot is linked again: its audit row and ignored
+    records are not in the snapshot.
+  - Links that survived in the snapshot are no candidates, but their `synced_comments`, `synced_attachments` and
+    `synced_tasks` rows written after the snapshot are gone: once the rule is enabled, each child mirrored after the
+    snapshot can be duplicated once, each attachment copied after it is copied again once, and comments copied after it
+    are posted again when technical signatures are off.
+  - Only records updated in the window are examined: a `since` later than the snapshot misses the pairs made in
+    between, and their records are not reported either.
+  - A linked pair starts from the records as they are: comments made after the snapshot and never copied are recorded
+    as seen and never copied, and field edits made in that gap become the baseline (copied only after the next edit).
+  - Children of a linked pair without a mirror are mirrored when the rule is enabled (the outcome counts them); a child
+    whose mirror marker was edited counts as unmirrored and is duplicated.
+  - The Freshservice listing covers only the primary workspace, as polling does; a ticket elsewhere is reached only
+    from its Jira issue.
+  - The pairing template is verified against what the code writes, not on a live account. If a provider returns the
+    text differently, the records are unrecognised (needs review), never linked.
+  - With technical signatures off, a bot-copied comment or attachment note carries no copy marker, so a token-like
+    text in it that does not match the template makes its record need review (fail closed).
+  - A creation intent is resolved with the proven counterpart just before the link, and reopened when the link fails;
+    a restart during that link leaves it resolved, so a later creation recovers that pair instead of creating a record.
+  - A rule whose stored configuration cannot be read is not considered as a possible owner of a field-only pair.
+  - A cancel marks the task `CANCELLED` at once, and enabling the rule is accepted from then on, while a link already
+    running still finishes: wait for the `Link reconcile cancelled` entry before enabling the rule.
 
 ## 16. Jira scoped tokens and service accounts go through the API gateway
 
@@ -1682,7 +1736,9 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
   counted the items); a dry run only reads and stays allowed. A running task waits in `waitForRateLimit` before each
   page fetch and each item sync, in 1 s slices so cancellation and shutdown are noticed; it stays `RUNNING`, so
   connection changes of its rule still return 409. An item whose sync already began finishes it with all its writes,
-  like a running queue job; `queue.processing` does not count it.
+  like a running queue job; `queue.processing` does not count it. Link reconcile (§15) is the exception: it reads
+  Jira and Freshworks and writes only local links, so it starts and runs while paused (`ignoreMaintenancePause`; it
+  still waits for a site's rate-limit pause).
 - **Rule:** manual pushes, resyncs, retries, `POST /api/sync/manual`, creation-intent resolutions and rejections and
   the initial sync of a manual link are accepted while paused; their jobs wait in the queue and run after the resume against the state
   then (normal queue semantics, §13). Rules keep `enabled`.
@@ -2047,8 +2103,14 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
 - **Why:** before JFSHD-116 an uncertain creation whose request created nothing could only be cleared by editing the
   database; the dashboard offers the decision now, and a one-click reject that trusted an empty search would turn
   every indexing delay into a duplicate record.
-- **Known remainders:** a record that lost its marker, or that no search reaches yet, is duplicated by a reject; a
-  ticket deleted or moved to spam during the Freshworks scan, on a page already read, shifts the next ticket onto that
+- **Known remainders:** a record that lost its marker, or that no search reaches yet, is duplicated by a reject. After
+  a database restore (§15) this is likely: an intent the snapshot holds as open may belong to a creation that
+  succeeded after the snapshot and whose marker the sync removed from the created record once the link was saved, so
+  the search finds nothing. Link reconcile resolves the open intents of the pairs it proves. For the others, resolve
+  needs the marker in the record: put the marker shown in the Inbox back into the description of the record it
+  created, then resolve with that record (or link the pair once resolved); left open, the intent never creates a
+  second record, but the source does not sync; never reject it.
+  A ticket deleted or moved to spam during the Freshworks scan, on a page already read, shifts the next ticket onto that
   page, where it is not read, and the listing cannot show it (rare: it needs a deletion within the scan's seconds);
   `created_at` has one-second resolution, so an attempt rejected and reopened within the second of the listed one is
   not told apart from it; legacy
