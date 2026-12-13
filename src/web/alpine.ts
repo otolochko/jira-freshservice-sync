@@ -6,6 +6,7 @@ export interface DashboardRefs {
   connectionDialog: HTMLDialogElement;
   migrationDetailsDialog: HTMLDialogElement;
   previewDialog: HTMLDialogElement;
+  ruleHistoryDialog: HTMLDialogElement;
   paletteDialog: HTMLDialogElement;
   confirmDialog: HTMLDialogElement;
   notificationName: HTMLInputElement;

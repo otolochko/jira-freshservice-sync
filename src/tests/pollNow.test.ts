@@ -400,10 +400,11 @@ test('GET /api/integrations returns a summary per rule: its links and exactly th
     const body = res.json();
     assert.deepEqual(body.integrations.map((item: IntegrationRule) => item.id).sort(), ['r1', 'r2', 'r3']);
     assert.ok(body.integrations.every((item: Record<string, unknown>) => !('links' in item) && !('summary' in item)), 'the rule rows stay as stored');
+    // currentVersion (JFSHD-127): each rule's latest revision, here its creation.
     assert.deepEqual(body.summary, {
-      r1: { links: 2, pendingJobs: 2, failedJobs: 1 },
-      r2: { links: 1, pendingJobs: 1, failedJobs: 0 },
-      r3: { links: 0, pendingJobs: 0, failedJobs: 0 }
+      r1: { links: 2, pendingJobs: 2, failedJobs: 1, currentVersion: 1 },
+      r2: { links: 1, pendingJobs: 1, failedJobs: 0, currentVersion: 1 },
+      r3: { links: 0, pendingJobs: 0, failedJobs: 0, currentVersion: 1 }
     });
 
     const removed = await f.app.inject({ method: 'DELETE', url: '/api/integrations/r1', headers: admin });

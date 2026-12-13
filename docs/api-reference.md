@@ -66,6 +66,8 @@ The **Jira ⟷ Freshworks Sync Hub** exposes a RESTful management API and pollin
   - [POST /api/integrations/:id/creation-intents/resolve](#resolving-uncertain-remote-creations)
   - [POST /api/integrations/:id/creation-intents/reject](#post-apiintegrationsidcreation-intentsreject)
   - [DELETE /api/integrations/:id](#delete-apiintegrationsid)
+  - [GET /api/integrations/:id/revisions](#get-apiintegrationsidrevisions)
+  - [POST /api/integrations/:id/revisions/:version/rollback](#post-apiintegrationsidrevisionsversionrollback)
   - [POST /api/integrations/import/external](#post-apiintegrationsimportexternal)
 - [Historical Migration & Backfill Engine](#historical-migration--backfill-engine)
   - [POST /api/migration/dry-run](#post-apimigrationdry-run)
@@ -78,6 +80,7 @@ The **Jira ⟷ Freshworks Sync Hub** exposes a RESTful management API and pollin
   - [GET /api/logs](#get-apilogs)
   - [GET /api/logs/runs](#get-apilogsruns)
   - [GET /api/logs/export](#get-apilogsexport)
+  - [GET /api/audit/admin](#get-apiauditadmin)
   - [POST /api/sync/manual](#post-apisyncmanual)
   - [GET /api/queue](#get-apiqueue)
   - [POST /api/queue/retry-all](#post-apiqueueretry-all)
@@ -366,7 +369,7 @@ scrape_configs:
 
 ### POST /api/login
 
-Validates the management token, creates a server-side session in SQLite, and sets the `sync_hub_session` `HttpOnly` cookie. Requires a matching same-origin `Origin` header (`403` otherwise) and shares the 20-failure/5-minute IP rate limiter.
+Validates the management token, creates a server-side session in SQLite, and sets the `sync_hub_session` `HttpOnly` cookie. Requires a matching same-origin `Origin` header (`403` otherwise) and shares the 20-failure/5-minute IP rate limiter. A successful login is written to the [admin audit log](#get-apiauditadmin) (`session.login`, actor `session:` and the first 8 hex characters of the new session's hash); a failed one is not. With `ALLOW_INSECURE_LOCAL=true` no session is created and nothing is recorded.
 
 - **Method**: `POST`
 - **Path**: `/api/login`
@@ -386,7 +389,7 @@ Validates the management token, creates a server-side session in SQLite, and set
 
 ### POST /api/logout
 
-Idempotently revokes the current session in SQLite (if present) and clears the `sync_hub_session` cookie. Requires a matching same-origin `Origin` header (`403` otherwise).
+Idempotently revokes the current session in SQLite (if present) and clears the `sync_hub_session` cookie. Requires a matching same-origin `Origin` header (`403` otherwise). Only a logout that revoked a stored session is written to the [admin audit log](#get-apiauditadmin) (`session.logout`, actor from the revoked session's hash), so a request with an invented cookie writes nothing.
 
 - **Method**: `POST`
 - **Path**: `/api/logout`
@@ -1571,7 +1574,7 @@ curl -H "Authorization: Bearer $MANAGEMENT_API_TOKEN" -X GET "http://localhost:3
 
 Lists all synchronization rules stored in the database. A rule that has no connections yet (for example one created before connections existed) has `jiraConnectionId` / `freshConnectionId` of `null` and is skipped by polling until they are assigned.
 
-`summary` holds per-rule counts beside the rules (the rule objects themselves stay as stored): `links` is the number of sync links of the rule, `pendingJobs` and `failedJobs` count its `PENDING` and `FAILED` queue jobs by the integration named in the job payload, which are exactly the jobs `DELETE /api/integrations/:id` removes. Every listed rule and every invalid row has an entry, with zeros when it has nothing. Each count is one grouped query per table.
+`summary` holds per-rule counts beside the rules (the rule objects themselves stay as stored): `links` is the number of sync links of the rule, `pendingJobs` and `failedJobs` count its `PENDING` and `FAILED` queue jobs by the integration named in the job payload, which are exactly the jobs `DELETE /api/integrations/:id` removes. `currentVersion` is the rule's latest [revision](#get-apiintegrationsidrevisions) (`null` when it has none). Every listed rule and every invalid row has an entry, with zeros when it has nothing. Each count is one grouped query per table. The version is never put on the rule object: a client that posts a listed rule back as it is (the dashboard's enable switch) must not send it.
 
 `invalid` lists the integration rows whose stored configuration cannot be parsed, as `{ id, name, enabled }` (plain columns; the parse error is never returned). They are not in `integrations`; polling and sync skip them, and the dashboard shows them on the Sync rules tab only to be deleted (`DELETE /api/integrations/:id` works for them). Restoring the database from a backup keeps their synced pairs; deleting the rule forgets them. Normally `[]`.
 
@@ -1610,7 +1613,7 @@ Lists all synchronization rules stored in the database. A rule that has no conne
     }
   ],
   "summary": {
-    "7f8b9c1d-2e3a-4b5c-6d7e-8f9a0b1c2d3e": { "links": 128, "pendingJobs": 3, "failedJobs": 1 }
+    "7f8b9c1d-2e3a-4b5c-6d7e-8f9a0b1c2d3e": { "links": 128, "pendingJobs": 3, "failedJobs": 1, "currentVersion": 4 }
   },
   "invalid": []
 }
@@ -1789,6 +1792,9 @@ Creates a new integration rule or updates an existing rule (upsert). This is not
 | `resyncChecks` | boolean | No | `false` | Sweep active linked pairs every polling cycle, whatever `linkedSweep.activeIntervalMinutes` says |
 | `linkedSweep` | object | No | `{ activeEnabled: true, activeIntervalMinutes: 15, closedEnabled: true, closedIntervalMinutes: 1440 }` | Linked-record sweep per group. Booleans switch a group on or off; intervals are integers 1–10080 minutes. Unknown keys are rejected (400). Omitted keys, and an omitted object, preserve the stored values. See [Scheduled Synchronization](polling.md#linked-record-checks) |
 | `pollingIntervalSeconds` | integer | No | `120` | Discovery interval, 30–86400 seconds; omitted edits preserve the existing value |
+| `changeNote` | string | No | None | Why the rule was changed: trimmed, at most 500 characters; blank or `null` means none. Stored on the revision this save records, never on the rule, so the response, `GET /api/integrations` and exports never carry it. Only this route accepts it: a rule inside an import file or a draft preview has no such key |
+
+Every save that changes the stored rule records a new [revision](#get-apiintegrationsidrevisions) in the same transaction: `CREATE` when the id did not exist, otherwise `UPDATE` (the enable switch of the dashboard, which posts the whole rule, records `Enabled` or `Disabled`). A save whose stored configuration equals the latest revision's records none. The revision's actor is the caller (see [GET /api/audit/admin](#get-apiauditadmin)), and the request is written to the admin audit log as `integration.save` with the version it recorded and the labels of the settings it changed.
 
 Technical signatures apply only to future messages. Disabling them requires correctly configured bot accounts on relevant target systems. Uncertain writes are not automatically republished and may require manual review. Pairing comments, creation and task markers, and recovery filenames are unaffected.
 
@@ -2040,7 +2046,9 @@ curl -H "Authorization: Bearer $MANAGEMENT_API_TOKEN" -X POST http://localhost:3
 
 ### DELETE /api/integrations/:id
 
-Deletes an integration rule from SQLite by ID. Sync links, synced tasks/comments/attachments, migration tasks and polling state cascade. Its `PENDING` and `FAILED` queue jobs, creation intents and side-effect intents are removed explicitly (no foreign key); `COMPLETED` jobs are left to retention and `sync_logs` are kept. It never parses the rule, so it also deletes a row whose stored configuration cannot be parsed (listed in `invalid` of `GET /api/integrations`); its synced pairs are then forgotten.
+Deletes an integration rule from SQLite by ID. Sync links, synced tasks/comments/attachments, migration tasks and polling state cascade. Its `PENDING` and `FAILED` queue jobs, creation intents and side-effect intents are removed explicitly (no foreign key); `COMPLETED` jobs are left to retention and `sync_logs` are kept. It parses the rule only to snapshot it for its `DELETE` revision and tolerates a parse failure (no snapshot), so it also deletes a row whose stored configuration cannot be parsed (listed in `invalid` of `GET /api/integrations`); its synced pairs are then forgotten.
+
+The rule's history is kept: the deletion records a `DELETE` [revision](#get-apiintegrationsidrevisions) with the stored rule as its snapshot (none for a row that cannot be parsed), in the same transaction, and `GET /api/integrations/:id/revisions` keeps answering for the deleted id. A refused delete (`409`) records nothing. A deleted rule cannot be restored.
 
 - **Method**: `DELETE`
 - **Path**: `/api/integrations/:id`
@@ -2067,6 +2075,143 @@ Deletes an integration rule from SQLite by ID. Sync links, synced tasks/comments
 
 ```bash
 curl -H "Authorization: Bearer $MANAGEMENT_API_TOKEN" -X DELETE http://localhost:3000/api/integrations/7f8b9c1d-2e3a-4b5c-6d7e-8f9a0b1c2d3e
+```
+
+---
+
+### GET /api/integrations/:id/revisions
+
+The history of one rule, newest first. Every write of a rule records a revision in the same transaction as the write: a save through [POST /api/integrations](#post-apiintegrations), an import, a [rollback](#post-apiintegrationsidrevisionsversionrollback) and a deletion. A write whose stored configuration equals the latest revision's records none (`id` and timestamps are ignored, a missing value equals `null`). A revision holds a snapshot of the rule as stored after the write (read back inside the transaction), without `createdAt` and `updatedAt`; snapshots keep the connection ids and `enabled`, and hold no credentials. The history has no foreign key to `integrations`, so it outlives a deleted rule, and retention never purges it ([Database](database.md#315-integration_revisions)).
+
+- **Method**: `GET`
+- **Path**: `/api/integrations/:id/revisions`
+- **Query Parameters**:
+
+| Parameter | Type | Required | Default | Description |
+|---|---|---|---|---|
+| `limit` | integer | No | `20` | Maximum number of revisions to return (`1`–`100`) |
+| `before` | integer | No | none | Only revisions with a version below this one (`>= 1`); pass the previous page's `nextBefore` |
+
+Unknown parameters and values outside the schema return `400 { "error": "Invalid revisions query" }`. A blank value counts as absent. `404 { "error": "Integration not found" }` only when the id has neither a rule nor any revision: the history of a deleted rule is still listed.
+
+#### Response (200 OK)
+
+```json
+{
+  "integrationId": "7f8b9c1d-2e3a-4b5c-6d7e-8f9a0b1c2d3e",
+  "currentVersion": 4,
+  "revisions": [
+    {
+      "version": 4,
+      "kind": "ROLLBACK",
+      "actor": "session:3fa91c0e",
+      "summary": "Rolled back to v2",
+      "note": "Back to the mappings before the priority change",
+      "restoredVersion": 2,
+      "createdAt": "2026-12-12 09:14:03",
+      "changes": [
+        {
+          "field": "priorityMappings",
+          "label": "Priority mappings",
+          "before": [{ "jiraPriority": "Highest", "freshPriority": 4 }, { "jiraPriority": "Blocker", "freshPriority": 4 }],
+          "after": [{ "jiraPriority": "Highest", "freshPriority": 4 }],
+          "added": [],
+          "removed": [{ "jiraPriority": "Blocker", "freshPriority": 4 }]
+        }
+      ],
+      "restorable": false
+    },
+    {
+      "version": 3,
+      "kind": "UPDATE",
+      "actor": "management-token",
+      "summary": "Changed: Priority mappings",
+      "note": null,
+      "restoredVersion": null,
+      "createdAt": "2026-12-11 16:40:51",
+      "changes": [ { "field": "priorityMappings", "label": "Priority mappings", "before": ["…"], "after": ["…"], "added": ["…"], "removed": [] } ],
+      "restorable": true
+    }
+  ],
+  "nextBefore": 3
+}
+```
+
+- `currentVersion` is the latest version of an existing rule, `null` when the rule was deleted.
+- `kind` and its `summary`:
+  - `BASELINE`: `Recorded at upgrade`, version 1 of a rule that existed before the upgrade to schema version 3 (actor `system`).
+  - `CREATE`: `Created`.
+  - `UPDATE`: `Changed: <label>, <label>` (the changed settings in the rule editor's order), `Enabled` or `Disabled` when that is the only change, `Updated` when the previous configuration is unknown.
+  - `IMPORT`: `Imported` ([native](#post-apiintegrationsimport) or [external](#post-apiintegrationsimportexternal) import).
+  - `ROLLBACK`: `Rolled back to v<N>`, with `restoredVersion` N.
+  - `DELETE`: `Deleted`.
+- `actor` is `session:<first 8 hex characters of the session's token hash>` (never part of the cookie), `management-token` for a bearer request, `insecure-local`, or `system` for a revision the server recorded itself. It is the same string as the request's [admin audit](#get-apiauditadmin) entry.
+- `note` is the `changeNote` of the save or rollback, or `null`.
+- `createdAt` is SQLite UTC text (`YYYY-MM-DD HH:MM:SS`).
+- `changes` compares the revision with the previous revision that has a snapshot (also across pages), one entry per changed top-level setting with its `label`, the stored values `before` and `after` (`null` when unset) and, for list settings, the items `added` and `removed` (compared by their JSON with sorted keys). It is `[]` for the first revision and for a revision without a snapshot.
+- `restorable` is `true` when the rule exists, the revision has a snapshot, is not a `DELETE` and is not the current version.
+- `nextBefore` is the version to pass as `before` for older revisions, `null` when there are none.
+
+A revision has no snapshot when the rule's stored configuration could not be parsed at the time (the baseline or the deletion of such a row); the stored text is never copied ([Project Pitfalls §25](project-pitfalls.md#25-one-unreadable-row-never-stops-the-other-rules)).
+
+#### Example cURL
+
+```bash
+curl -H "Authorization: Bearer $MANAGEMENT_API_TOKEN" "http://localhost:3000/api/integrations/7f8b9c1d-2e3a-4b5c-6d7e-8f9a0b1c2d3e/revisions?limit=20"
+```
+
+---
+
+### POST /api/integrations/:id/revisions/:version/rollback
+
+Restores the configuration of an earlier revision as an ordinary save of the rule. The rule is built from the revision's snapshot alone, as a new rule would be (`buildIntegrationRule` without the stored rule), so nothing falls back to the stored value: a setting the snapshot does not have (for example in a `BASELINE` of a rule saved before the setting existed) is cleared or takes its default. The rule keeps its id, `createdAt`, current `jiraConnectionId` and `freshConnectionId`, and current `enabled`; everything else, the name included, comes from the revision. The body is validated with the schema of [POST /api/integrations](#post-apiintegrations) and goes through the same guards, mapping baselines and revision as a save: it records a new `ROLLBACK` revision and never rewrites the history.
+
+A rollback changes only the stored rule. It writes nothing to Jira or Freshworks and does not undo writes the sync already made there. On linked pairs, the mapped targets whose field, status, priority or user mappings (or labels ⟷ tags filter) differ from the pair's stored mapping signatures are written again when the pair is next synced (a change of one of its records or the linked-record sweep); the other settings (templates, Jira transition settings, comment and attachment options, filters, the schedule) apply only to later processing ([Sync Engine §18](sync-engine.md#18-rule-history-and-rollback)).
+
+- **Method**: `POST`
+- **Path**: `/api/integrations/:id/revisions/:version/rollback`
+- **Path Parameters**:
+  - `id` (string, required): Integration rule UUID
+  - `version` (integer, required): the version to restore, `1`–`999999999`
+- **Headers**: `Content-Type: application/json` when a body is sent
+
+#### Request Body
+
+Optional. `{ "changeNote": "Back to the mappings before the priority change" }`: the note of the new revision, trimmed, at most 500 characters, blank or `null` for none. Any other key returns `400 Invalid request body`.
+
+#### Responses
+
+- **200 OK**:
+  ```json
+  {
+    "success": true,
+    "integration": { "id": "7f8b9c1d-2e3a-4b5c-6d7e-8f9a0b1c2d3e", "name": "ITSM Incidents ⟷ Freshservice", "enabled": true, "...": "..." },
+    "version": 5
+  }
+  ```
+  `integration` is the rule as saved; `version` is the new revision.
+
+| Status | When | Body |
+|---|---|---|
+| `400` | `version` is not a positive integer | `{ "error": "Invalid revision version" }` |
+| `404` | No rule has this id (also a deleted rule: its history can be read, not restored) | `{ "error": "Integration not found" }` |
+| `404` | The rule has no revision with this version | `{ "error": "Revision not found" }` |
+| `409` | The rule's stored configuration cannot be parsed | `{ "error": "The stored configuration of this rule cannot be read, so no revision can be restored over it; delete the rule instead" }` (fixed text, never the stored row) |
+| `409` | The revision records a deletion | `{ "error": "Revision 3 records a deletion and cannot be restored" }` |
+| `409` | The revision has no snapshot | `{ "error": "Revision 3 has no stored configuration and cannot be restored" }` |
+| `400` | The snapshot no longer passes validation (for example a setting whose rules became stricter) | `{ "error": "Revision 3 cannot be restored: <first validation message>", "details": { … } }` |
+| `409` | The rule built from the snapshot, with the current connections and on/off state, equals the stored rule; nothing is saved | `{ "error": "Revision 3 matches the current configuration" }` |
+| `400`, `409` | A guard of [POST /api/integrations](#post-apiintegrations) refuses the save. The connections do not change, so in practice: an enabled rule whose connection cannot be read (`409 The rule cannot be saved enabled: …`), or a Service Request ticket type on a Freshservice connection (`400`) | As for `POST /api/integrations` |
+
+The checks run in this order.
+
+#### Example cURL
+
+```bash
+curl -H "Authorization: Bearer $MANAGEMENT_API_TOKEN" -X POST \
+  http://localhost:3000/api/integrations/7f8b9c1d-2e3a-4b5c-6d7e-8f9a0b1c2d3e/revisions/2/rollback \
+  -H "Content-Type: application/json" \
+  -d '{ "changeNote": "Back to the mappings before the priority change" }'
 ```
 
 ---
@@ -2124,7 +2269,7 @@ Same envelope with a single rule. Filename: `sync-hub-integration-<slug-of-name>
 
 ### POST /api/integrations/import
 
-Imports a file produced by the export endpoints. The body is the envelope itself. `version` must be `1` and `integrations` a non-empty array of at most 200 rules; each rule is validated with the same schema as `POST /api/integrations`. Every rule is saved as a NEW integration: new id, `enabled: false` (enable after review), no connections (assign a Jira and a Freshworks connection before enabling), fresh `createdAt`/`updatedAt`; `id`, timestamps, `enabled` and connection IDs inside the file are ignored. Absent optional fields get the same defaults as `POST /api/integrations`. All rules are validated before any is saved, so a bad file imports nothing.
+Imports a file produced by the export endpoints. The body is the envelope itself. `version` must be `1` and `integrations` a non-empty array of at most 200 rules; each rule is validated with the same schema as `POST /api/integrations`. Every rule is saved as a NEW integration: new id, `enabled: false` (enable after review), no connections (assign a Jira and a Freshworks connection before enabling), fresh `createdAt`/`updatedAt`; `id`, timestamps, `enabled` and connection IDs inside the file are ignored. Absent optional fields get the same defaults as `POST /api/integrations`. All rules are validated before any is saved, so a bad file imports nothing. Each saved rule gets an `IMPORT` [revision](#get-apiintegrationsidrevisions) in the same transaction.
 
 - **Response `(200 OK)`**: `{ "success": true, "count": 1, "integrations": [ ...saved rules... ] }`
 - **Response `(400)`**: `{ "error": "Integration #3 (index 2) is invalid at jiraProjectKey: ..." }` (also for a wrong `format`, unsupported `version`, or a missing/empty/oversized `integrations` array)
@@ -2133,7 +2278,7 @@ Imports a file produced by the export endpoints. The body is the envelope itself
 
 Imports exported configuration JSON from external sync engines. Automatically translates status transition configurations, priority tables, user sync configs, field mappings, and trigger filters into native Integration Rules and stores them in SQLite.
 
-Imported rules are always saved disabled (`enabled: false`); enable each one after review to start synchronization. An external configuration carries no connections: a new rule starts with none (assign them before enabling), and a rule that replaces an existing one keeps that rule's connections. The external format carries no resolve fields, Jira transition fields or paths and no custom closed statuses: `freshResolveFields`, `jiraTransitionFields`, `jiraTransitionPaths` and `freshClosedStatuses` are saved empty, also when the import replaces an existing rule, so re-enter them after a re-import.
+Imported rules are always saved disabled (`enabled: false`); enable each one after review to start synchronization. Each saved rule gets an `IMPORT` [revision](#get-apiintegrationsidrevisions) in the import's transaction (none when a replaced rule does not change). An external configuration carries no connections: a new rule starts with none (assign them before enabling), and a rule that replaces an existing one keeps that rule's connections. The external format carries no resolve fields, Jira transition fields or paths and no custom closed statuses: `freshResolveFields`, `jiraTransitionFields`, `jiraTransitionPaths` and `freshClosedStatuses` are saved empty, also when the import replaces an existing rule, so re-enter them after a re-import.
 
 - **Method**: `POST`
 - **Path**: `/api/integrations/import/external`
@@ -2543,7 +2688,8 @@ For linked-record field synchronization, `UPDATE_TICKET` / `UPDATE_ISSUE` logs u
       "createdAt": "2026-11-05T14:50:12",
       "runId": "0d6a6f0e-5d0a-4a57-9a43-0c2a6e1c7b11",
       "attempt": 1,
-      "direction": "JIRA_TO_FRESH"
+      "direction": "JIRA_TO_FRESH",
+      "ruleVersion": 4
     },
     {
       "id": "f9b0c1d2-4c5b-6d7e-8f9a-0b1c2d3e4f5a",
@@ -2567,7 +2713,7 @@ For linked-record field synchronization, `UPDATE_TICKET` / `UPDATE_ISSUE` logs u
 }
 ```
 
-Every entry carries `runId` and `attempt`; see [GET /api/logs/runs](#get-apilogsruns) for the grouped view.
+Every entry carries `runId` and `attempt`; see [GET /api/logs/runs](#get-apilogsruns) for the grouped view. `ruleVersion` is the [revision](#get-apiintegrationsidrevisions) of the rule the handler used, present on the entries written after it resolved the rule (absent on earlier entries, on entries outside a handler run and on rows written before the upgrade).
 
 #### Example cURL
 
@@ -2622,6 +2768,7 @@ A run matches when its status equals `status` and at least one of its entries ma
       "action": "UPDATE_TICKET",
       "direction": "JIRA_TO_FRESH",
       "integrationId": "7f8b9c1d-2e3a-4b5c-6d7e-8f9a0b1c2d3e",
+      "ruleVersion": 4,
       "jiraKey": "ITSM-104",
       "freshId": 2048,
       "message": "Updated Freshworks ticket #2048 from Jira ITSM-104 (fields: status)",
@@ -2644,6 +2791,7 @@ A run matches when its status equals `status` and at least one of its entries ma
 - `status` is the status of the latest attempt: `FAILED` if any of its entries failed, otherwise `SUCCESS` if any succeeded, otherwise `SKIPPED`. A run that failed and then succeeded on a retry is `SUCCESS`.
 - `message` and `error` come from the entry that best describes the outcome: the last failed entry of a failed run, otherwise the entry about the record itself.
 - `jiraKey`, `freshId` and `action` describe the record; sub-task entries keep their own key inside `entries`.
+- `ruleVersion` is the rule [revision](#get-apiintegrationsidrevisions) of the run's newest entry that has one, so the version the latest attempt that resolved the rule used (`status` and `message` likewise come from the latest attempt; an attempt that ended before resolving the rule has none). It is the latest version of the rule when the handler read it (both are read with no `await` between them, so no save falls in between). Each execution reads the rule again, so a retry after a rule change reports the newer version; each entry keeps the version of its own attempt. Absent when no entry has one.
 - `entries` are full log entries (the fields of [GET /api/logs](#get-apilogs)) in the order they were written.
 
 ---
@@ -2662,6 +2810,80 @@ At most 10,000 runs are exported (`LOG_EXPORT_MAX_RUNS`), newest first, with the
 **JSON.** One object written incrementally: `{ "exportedAt": "<ISO>", "filters": { ... }, "runs": [ ... ], "truncated": false }`. `filters` are the normalised filters (`from`/`to` as `YYYY-MM-DD HH:MM:SS` UTC, `to` exclusive); `runs` are the runs of the list, with `integrationName`, `jiraUrl` and `freshUrl`; `truncated` is written last and is `true` when the cap stopped the export with more runs left.
 
 **CSV.** UTF-8 with a byte order mark, CRLF line endings, a header row and one row per log entry (runs newest first, entries in the order they were written); the payload is not included. Columns: `runId,runStatus,attempt,createdAt,integrationId,integrationName,direction,triggerSource,action,status,jiraKey,freshId,jiraUrl,freshUrl,message,error`. A cell is quoted when it contains a comma, a quote or a line break (quotes doubled), and a cell starting with `=`, `+`, `-`, `@`, a tab or a carriage return is prefixed with `'` so a spreadsheet does not run it as a formula.
+
+---
+
+### GET /api/audit/admin
+
+The admin audit log: who changed what through the management API or the dashboard, newest first. It is separate from the sync log above (`sync_logs`, the Activity logs): one row per administrative request, in `admin_audit_logs` ([Database](database.md#316-admin_audit_logs)), never purged by retention.
+
+**What is recorded.** Every authenticated mutation request (`POST`, `PUT`, `DELETE`) when it is answered, refused ones included: `outcome` is the HTTP status, so a `400` or `409` is listed next to the successes. A successful [login](#post-apilogin) and a [logout](#post-apilogout) that revoked a session are recorded too. Not recorded: `GET` requests, a failed login, requests the authentication hook refused (`401`, a cookie request without a same-origin `Origin` answered `403`, the `429` lockout), requests that match no route, and the read-only `POST` routes: `/api/connections/:id/test`, `/api/notifications/test`, `/api/notifications/:id/test`, `/api/jira/jql/test`, `/api/integrations/auto-map`, `/api/integrations/:id/preview`, `/api/integrations/preview-draft` and `/api/migration/dry-run`. One `onResponse` hook writes the row; a failure to write it is logged and never changes the response.
+
+**Actor.** `session:<first 8 hex characters of the session's token hash>` for a dashboard session (the hash SQLite stores, never any part of the cookie; one value per login), `management-token` for a bearer request (every bearer client shares the one token), or `insecure-local` (`ALLOW_INSECURE_LOCAL=true`). Rule [revisions](#get-apiintegrationsidrevisions) record the same string. `ipAddress` is the client address as the server saw it (`req.ip`, which follows `TRUST_PROXY`): informative, not proof.
+
+**Action and resource.** Each mutation route has a stable dotted action (the table `AUDITED_ROUTES` in [`src/services/http/adminAudit.ts`](../src/services/http/adminAudit.ts)): `session.login`, `session.logout`, `connection.create` / `.update` / `.delete`, `settings.notifications.update`, `settings.retention.update`, `settings.maintenance.update`, `settings.backup.update`, `backup.create`, `notification.create` / `.update` / `.delete` / `.discard`, `integration.save`, `integration.delete`, `integration.rollback`, `integration.import`, `integration.import_external`, `integration.resync`, `integration.poll`, `creation_intent.resolve` / `.reject`, `link.create`, `link.unlink`, `link.resync`, `link.retire`, `ignored_record.delete`, `migration.start` / `.cancel` / `.delete` / `.clear`, `sync.manual`, `queue.retry`, `queue.retry_all`, `queue.dismiss`, `queue.dismiss_failed`. `resourceType` is `session`, `connection`, `settings`, `backup`, `notification`, `integration` (also for the link, creation-intent and ignored-record routes and a manual sync, with the rule's id), `migration` or `queue_job`. `resourceId` is the `:id` of the path; a create sets the id it generated (connection, notification, migration task, backup name, the rule of a save), an import sets none.
+
+**Summary.** `summary` holds allowlisted details, never the request body and never a secret: the other path parameters (`linkId`, `recordId`, `version`), and per route for example a connection's `name`, `type`, `site` (Jira `baseUrl` or Freshworks `domain`) and `apiToken` / `apiKey` as `set`, `replaced` or `kept`; a notification's `name`, `channel`, `enabled`, `integrationIds`, `includeSystemAlerts` and `webhookUrl`, `apiKey`, `signingSecret` as `set`, `replaced`, `kept` or `cleared`, taken from what the write stored compared with the destination before (so a secret the channel ignores or drops is never `set` or `kept`, and a refused write reports none), also for the first destination written by `POST /api/settings/notifications`; a rule save's `name`, `revision` (the version it recorded), `kind` and `changed` (labels of the changed settings), or `unchanged: true` with the current version; a rollback's `restoredVersion`; an import's `count` and `integrationIds`; the setting values of retention, maintenance and backup settings; a manual sync's `jobId`, `jiraKey` and `freshTicketId`. A summary can carry details set before the handler refused the request. `null` when there are none.
+
+- **Method**: `GET`
+- **Path**: `/api/audit/admin`
+- **Query Parameters**:
+
+| Parameter | Type | Required | Default | Description |
+|---|---|---|---|---|
+| `limit` | integer | No | `50` | Maximum number of entries to return (`1`–`200`) |
+| `cursor` | integer | No | none | Continue below the previous page's `nextCursor` (`>= 1`) |
+| `action` | string | No | none | Exact action, e.g. `integration.save` (at most 200 characters, as are the next three) |
+| `resourceType` | string | No | none | Exact resource type |
+| `resourceId` | string | No | none | Exact resource id |
+| `actor` | string | No | none | Exact actor, e.g. `session:3fa91c0e` |
+| `from`, `to` | string | No | none | As in [GET /api/logs/runs](#get-apilogsruns): `YYYY-MM-DD` or an ISO 8601 datetime, UTC when it has no offset; `from` inclusive, `to` exclusive except that a date-only `to` includes that whole day |
+
+Unknown parameters, values outside the schema, an invalid date and `from >= to` return `400 { "error": "Invalid audit query" }`. A blank value counts as absent. Filters match exact values only (no search). Paging is by row: `nextCursor` is `null` when nothing older matches. A filter on `action`, `actor` or the resource is served by an index; a query with only a date range, or one that matches nothing, can read the whole table, which stays small at the volume of administrative changes ([Project Pitfalls §40](project-pitfalls.md#40-a-rollback-is-an-ordinary-local-save-history-and-audit-never-store-secrets)).
+
+#### Response (200 OK)
+
+```json
+{
+  "entries": [
+    {
+      "id": "c2b1e7d4-9a0f-4c5e-8b3a-1d2e3f4a5b6c",
+      "actor": "session:3fa91c0e",
+      "authMode": "session",
+      "action": "integration.rollback",
+      "resourceType": "integration",
+      "resourceId": "7f8b9c1d-2e3a-4b5c-6d7e-8f9a0b1c2d3e",
+      "summary": { "version": "2", "name": "ITSM Incidents ⟷ Freshservice", "revision": 4, "kind": "ROLLBACK", "changed": ["Priority mappings"], "restoredVersion": 2 },
+      "outcome": 200,
+      "ipAddress": "203.0.113.24",
+      "createdAt": "2026-12-12 09:14:03"
+    },
+    {
+      "id": "0a9b8c7d-6e5f-4a3b-2c1d-0e9f8a7b6c5d",
+      "actor": "management-token",
+      "authMode": "bearer",
+      "action": "connection.update",
+      "resourceType": "connection",
+      "resourceId": "3c2f0a38-6b1d-4a8e-9a57-0f0b2d6c9e11",
+      "summary": { "name": "Jira Cloud", "type": "jira", "site": "https://example.atlassian.net", "apiToken": "kept" },
+      "outcome": 200,
+      "ipAddress": "10.0.0.5",
+      "createdAt": "2026-12-12 08:02:44"
+    }
+  ],
+  "nextCursor": 187
+}
+```
+
+- `authMode` is `session`, `bearer` or `insecure_local`.
+- `summary` is the stored JSON object, or `null`. In a rollback's summary, `version` is the path parameter (the restored version, as text) and `revision` the version the rollback created.
+- `createdAt` is SQLite UTC text (`YYYY-MM-DD HH:MM:SS`).
+
+#### Example cURL
+
+```bash
+curl -H "Authorization: Bearer $MANAGEMENT_API_TOKEN" "http://localhost:3000/api/audit/admin?action=integration.save&limit=50"
+```
 
 ---
 
@@ -2780,7 +3002,7 @@ Returns `{ "link", "jira", "fresh", "runs", "moreRuns" }`:
 
 - `link`: the row of [`GET /api/links`](#get-apilinks) for this pair, the same whitelist (`state` and `pending` count only this pair's reserved deliveries).
 - `jira`, `fresh`: what the hub recorded about each record at its last sync (the link's field snapshot), not live provider data: `{ "status", "statusCategory", "priority", "assignee", "updatedAt" }`, or null when no snapshot is stored (a pair in review, a recovered creation). Jira: the status name, `statusCategory` (`new`, `indeterminate` or `done`, set only when the issue was read), the priority name (an id when it was written by id, `""` when cleared) and the assignee's account ID. Freshworks: the status and priority numbers (2-5 and 1-4, or a custom value) and the responder ID; `statusCategory` is null. `assignee` is null when unassigned or not recorded; `updatedAt` is the record's own updated time when it was last read. A value of another type in the snapshot (an object or array) is null. The summary, description and custom fields are never returned.
-- `runs`: the five newest log runs of the pair's Freshworks ticket under its rule, newest first: the indexed search of [`GET /api/logs/runs`](#get-apilogsruns)`?q=%23<ticket>&integrationId=<rule>` ([Project Pitfalls §27](project-pitfalls.md)). Each run is `{ "runId", "status", "attempts", "startedAt", "endedAt", "triggerSource", "action", "direction", "jiraKey", "freshId", "message", "error" }` (`direction`, `jiraKey`, `freshId` and `error` only when set; times are SQLite UTC text, `YYYY-MM-DD HH:MM:SS`), without its entries or payloads. Creation markers (`syncintent…`) and pairing, delivery and comment markers (`[###…:…]`) in `message` and `error` read `[marker]`, and `error` is redacted like the queue errors. The ticket id stays when the Jira issue moves, and sub-task runs carry their parent's ticket, so both are listed; so are the runs of an earlier pair of the same ticket under the same rule and skips logged before the link existed. The Jira trigger-filter and JQL skips of a linked pair carry its ticket and are listed; a skip logged with the Jira key alone (already linked under another integration, manual and migration skips, and filter skips logged before JFSHD-122) is not.
+- `runs`: the five newest log runs of the pair's Freshworks ticket under its rule, newest first: the indexed search of [`GET /api/logs/runs`](#get-apilogsruns)`?q=%23<ticket>&integrationId=<rule>` ([Project Pitfalls §27](project-pitfalls.md)). Each run is `{ "runId", "status", "attempts", "startedAt", "endedAt", "triggerSource", "action", "direction", "ruleVersion", "jiraKey", "freshId", "message", "error" }` (`direction`, `ruleVersion`, `jiraKey`, `freshId` and `error` only when set; times are SQLite UTC text, `YYYY-MM-DD HH:MM:SS`), without its entries or payloads. Creation markers (`syncintent…`) and pairing, delivery and comment markers (`[###…:…]`) in `message` and `error` read `[marker]`, and `error` is redacted like the queue errors. The ticket id stays when the Jira issue moves, and sub-task runs carry their parent's ticket, so both are listed; so are the runs of an earlier pair of the same ticket under the same rule and skips logged before the link existed. The Jira trigger-filter and JQL skips of a linked pair carry its ticket and are listed; a skip logged with the Jira key alone (already linked under another integration, manual and migration skips, and filter skips logged before JFSHD-122) is not.
 - `moreRuns`: true when older runs exist (the dashboard opens the Activity logs with the same filter).
 
 A rule whose stored configuration cannot be parsed gives `integrationName: null` and null URLs, and credentials that cannot be read give null URLs; the route still answers 200 ([Project Pitfalls §25](project-pitfalls.md)).
@@ -2794,7 +3016,7 @@ A rule whose stored configuration cannot be parsed gives `integrationName: null`
   "fresh": { "status": 3, "statusCategory": null, "priority": 3, "assignee": null, "updatedAt": "2026-11-30T10:02:10Z" },
   "runs": [
     { "runId": "c9e1…", "status": "SUCCESS", "attempts": 1, "startedAt": "2026-11-30 10:02:10", "endedAt": "2026-11-30 10:02:11",
-      "triggerSource": "POLLING", "action": "UPDATE_TICKET", "direction": "JIRA_TO_FRESH", "jiraKey": "SD-101", "freshId": 105,
+      "triggerSource": "POLLING", "action": "UPDATE_TICKET", "direction": "JIRA_TO_FRESH", "ruleVersion": 3, "jiraKey": "SD-101", "freshId": 105,
       "message": "Updated Freshworks ticket #105 from Jira SD-101 (fields: status)" }
   ],
   "moreRuns": true
@@ -2977,17 +3199,19 @@ Removes one ignored record by its `id`, so the rule may create a counterpart for
 | `GET` | `/api/jira/statuses` | List Jira statuses | Query: `connectionId` | `{ statuses: [...] }` |
 | `GET` | `/api/jira/priorities` | List Jira priorities | Query: `connectionId` | `{ priorities: [...] }` |
 | `GET` | `/api/fresh/metadata` | Get Freshworks ticket fields, agents, departments, groups, statuses | Query: `connectionId` | `{ fields, agents, departments, groups, statuses }` |
-| `GET` | `/api/integrations` | List all integration rules, with per-rule link and job counts and the rows that cannot be parsed | None | `{ integrations: [...], summary: { [id]: { links, pendingJobs, failedJobs } }, invalid: [{ id, name, enabled }] }` |
+| `GET` | `/api/integrations` | List all integration rules, with per-rule link and job counts, the current revision and the rows that cannot be parsed | None | `{ integrations: [...], summary: { [id]: { links, pendingJobs, failedJobs, currentVersion } }, invalid: [{ id, name, enabled }] }` |
 | `GET` | `/api/integrations/export` | Export all integration rules as JSON | None | `{ format, version, exportedAt, integrations }` |
 | `GET` | `/api/integrations/:id/export` | Export a single integration rule as JSON | None | `{ format, version, exportedAt, integrations }` |
 | `POST` | `/api/integrations/import` | Import native integration export JSON | Export envelope JSON | `{ success: true, count, integrations }` |
 | `GET` | `/api/integrations/:id` | Get integration rule details | None | `IntegrationRule` object |
-| `POST` | `/api/integrations` | Create/update integration rule | `Partial<IntegrationRule>` | `{ success: true, integration }` |
+| `POST` | `/api/integrations` | Create/update integration rule; records a revision when the rule changes | `Partial<IntegrationRule>` and optional `changeNote` | `{ success: true, integration }` |
 | `POST` | `/api/integrations/:id/resync` | Queue a `RESYNC_LINK` job (`RESYNC` tier) per linked record (`202`) | None | `{ success: true, total, queued, alreadyQueued }` |
 | `POST` | `/api/integrations/:id/poll` | Poll Now: poll the rule on the scheduler's next look (`202`; `409` paused, disabled, no connections or one that cannot be read, outside hours or rate limited; `503` polling not running) | None | `{ success: true, coalesced, running, directions }` |
 | `POST` | `/api/integrations/:id/preview` | Read-only rule dry-run on one Jira issue or Freshworks ticket (409 when a connection cannot be read) | `{ jiraKey }` or `{ freshTicketId }` | `{ integrationId, direction, source, action, reasons, target?, fields, errors, notPreviewed }` |
 | `POST` | `/api/integrations/preview-draft` | The same dry-run on an unsaved rule (normalised like a save, never saved) | `{ rule, jiraKey }` or `{ rule, freshTicketId }` | Same as `/:id/preview`; `integrationId` null for a rule not saved yet |
-| `DELETE` | `/api/integrations/:id` | Delete integration rule (404 if unknown) | None | `{ success: true }` |
+| `DELETE` | `/api/integrations/:id` | Delete integration rule (404 if unknown); its revision history is kept, with a `DELETE` revision | None | `{ success: true, jobsRemoved }` |
+| `GET` | `/api/integrations/:id/revisions` | Revision history of a rule, newest first, with the changes against the previous revision (also for a deleted rule) | Query: `limit` (1-100, default 20), `before` | `{ integrationId, currentVersion, revisions: [...], nextBefore }` |
+| `POST` | `/api/integrations/:id/revisions/:version/rollback` | Restore a revision's configuration as a new `ROLLBACK` revision, keeping the current connections and on/off state; writes nothing to Jira or Freshworks | `{ changeNote? }` | `{ success: true, integration, version }` |
 | `POST` | `/api/integrations/import/external` | Import external config JSON | Configuration JSON object | `{ success: true, count, integrations, warnings }` |
 | `POST` | `/api/migration/dry-run` | Preview migration query results | `{ integrationId, direction, query? }` | `{ total, preview: [...] }` |
 | `POST` | `/api/migration/start` | Start background bulk migration (409 while sync is paused for maintenance) | `{ integrationId, direction, query? }` | `{ success: true, task }` |
@@ -3000,6 +3224,7 @@ Removes one ignored record by its `id`, so the rule may create a counterpart for
 | `POST` | `/api/sync/manual` | Manual sync trigger | `{ jiraKey?, freshTicketId?, integrationId?, resumeCreationRecovery? }` | `{ success: true, jobId }` |
 | `GET` | `/api/logs/runs` | Audit log grouped by run (one processed record), searchable | Query: `limit`, `offset`, `cursor`, `status`, `q`, `integrationId`, `triggerSource`, `direction`, `from`, `to`, `runId` | `{ runs: [...], nextCursor }` |
 | `GET` | `/api/logs/export` | Download the filtered audit log (streamed) | Query: `format` (`csv`/`json`) and the filters | CSV or JSON file |
+| `GET` | `/api/audit/admin` | Admin audit log: authenticated mutation requests, logins and logouts, newest first (never secrets or bodies) | Query: `limit` (1-200, default 50), `cursor`, `action`, `resourceType`, `resourceId`, `actor`, `from`, `to` | `{ entries: [...], nextCursor }` |
 | `GET` | `/api/queue` | List queue jobs by status (default `failed`) | Query: `status`, `limit`, `offset` | `{ jobs: [...], total }` |
 | `POST` | `/api/queue/retry-all` | Requeue every `FAILED` job | None | `{ requeued, skipped }` |
 | `POST` | `/api/queue/:id/retry` | Requeue one `FAILED` job | None | `{ requeued, skipped }` |

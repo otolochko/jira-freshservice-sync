@@ -242,6 +242,7 @@ test('deleting a rule whose configuration cannot be parsed names it and counts i
     'Deleted: its creation intents, side-effect reservations and ignored records',
     'Deleted: its migration history and polling checkpoints',
     'Kept: the Jira issues and Freshworks tickets themselves, and the audit logs',
+    'Kept: the rule\'s change history, with the deletion as its last revision',
   ]);
   assert.equal(asked[0].tone, 'danger');
   assert.deepEqual(d.requests, [
@@ -311,6 +312,7 @@ test('deleting a rule reloads the rules first and counts its pairs and jobs from
       'Deleted: its creation intents, side-effect reservations and ignored records',
       'Deleted: its migration history and polling checkpoints',
       'Kept: the Jira issues and Freshworks tickets themselves, and the audit logs',
+      'Kept: the rule\'s change history, with the deletion as its last revision',
     ]);
   }
 });
@@ -330,6 +332,7 @@ test('when the reload before deleting a rule fails, the question has no counts r
       'Deleted: its queued and failed sync jobs, creation intents, side-effect reservations and ignored records',
       'Deleted: its migration history and polling checkpoints',
       'Kept: the Jira issues and Freshworks tickets themselves, and the audit logs',
+      'Kept: the rule\'s change history, with the deletion as its last revision',
     ]);
     assert.deepEqual(d.requests.filter(r => r.method !== 'GET'), []);
   }

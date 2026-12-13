@@ -461,3 +461,13 @@ test('subtask listing handles empty lists and invalid Jira subtask recovery list
     assert.ok(f.db.getSyncedTaskByFreshId(1, f.task.id, 'link'));
   } finally { f.db.close(); }
 });
+
+test('a Jira sub-task run is stamped with the revision of the parent rule it used', async () => {
+  const f = fixture();
+  try {
+    f.db.saveIntegration({ ...f.db.getIntegration('i')!, name: 'tasks renamed' });
+    await f.poll('Original Jira title', 'Done');
+    const versions = ((f.db as any).db.prepare("SELECT DISTINCT rule_version AS v FROM sync_logs WHERE action = 'SYNC_SUBTASK'").all() as any[]).map(row => row.v);
+    assert.deepEqual(versions, [2]);
+  } finally { f.db.close(); }
+});

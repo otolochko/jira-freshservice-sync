@@ -80,20 +80,20 @@ test('hash format: #tab, and #logs with only the filters that are set', () => {
   assert.equal(urlState.serializeHash('logs', none), '#logs');
   const all = { status: 'FAILED', search: 'FS-1 boom', integrationId: 'r-1', triggerSource: 'MANUAL', direction: 'FRESH_TO_JIRA', from: '2026-11-01', to: '2026-11-30' };
   assert.equal(urlState.serializeHash('logs', all), '#logs?q=FS-1+boom&status=FAILED&integration=r-1&source=MANUAL&direction=FRESH_TO_JIRA&from=2026-11-01&to=2026-11-30');
-  assert.deepEqual(plain(urlState.parseHash(urlState.serializeHash('logs', all))), { tab: 'logs', filters: all });
+  assert.deepEqual(plain(urlState.parseHash(urlState.serializeHash('logs', all))), { tab: 'logs', filters: all, admin: null });
   const odd = { ...none, search: 'a&b=c #1 ü' };
   assert.deepEqual(plain(urlState.parseHash(urlState.serializeHash('logs', odd)).filters), odd);
 });
 
 test('invalid hashes and values are ignored', () => {
-  assert.deepEqual(plain(urlState.parseHash('')), { tab: null, filters: none });
+  assert.deepEqual(plain(urlState.parseHash('')), { tab: null, filters: none, admin: null });
   assert.equal(urlState.parseHash('#nope?status=FAILED').tab, null);
   assert.equal(urlState.parseHash('#__proto__').tab, null);
   const parsed = urlState.parseHash('#logs?status=BOGUS&source=x&direction=SIDEWAYS&from=2026-02-30&to=11/30/2026&integration=a b<script>&q=ok');
-  assert.deepEqual(plain(parsed), { tab: 'logs', filters: { ...none, search: 'ok' } });
+  assert.deepEqual(plain(parsed), { tab: 'logs', filters: { ...none, search: 'ok' }, admin: null });
   assert.equal(urlState.parseHash('#logs?q=' + 'x'.repeat(500)).filters.search.length, 200);
   assert.equal(urlState.parseHash('#logs?from=2026-02-28').filters.from, '2026-02-28');
-  assert.deepEqual(plain(urlState.parseHash('#dashboard?status=FAILED')), { tab: 'dashboard', filters: none });
+  assert.deepEqual(plain(urlState.parseHash('#dashboard?status=FAILED')), { tab: 'dashboard', filters: none, admin: null });
   assert.equal(urlState.parseHash('#logs?q=%E0%A4%A').filters.search, '%E0%A4%A', 'a broken escape is kept as text, not thrown');
 });
 

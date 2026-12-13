@@ -140,9 +140,10 @@ test('other keys, key repeat, IME composition, Shift and Alt are ignored and kee
 });
 
 test('the palette is refused while another dialog is open, after a login redirect and while logging out', () => {
-  for (const blocker of ['wizardOpen', 'connectionModalOpen', 'fieldSettingsModalOpen', 'importModalOpen', 'previewModalOpen', 'migrationDetailsModalOpen', 'confirm', 'loggingOut']) {
+  for (const blocker of ['wizardOpen', 'connectionModalOpen', 'fieldSettingsModalOpen', 'importModalOpen', 'previewModalOpen', 'migrationDetailsModalOpen', 'ruleHistory', 'confirm', 'loggingOut']) {
     const { app, palette, confirm, popover } = dashboard();
     if (blocker === 'confirm') confirm.open = true;
+    else if (blocker === 'ruleHistory') app.$refs.ruleHistoryDialog = { open: true };
     else app[blocker] = true;
     const event = key('k', { ctrlKey: true });
     app.onPaletteHotkey(event);
@@ -601,7 +602,7 @@ test('Search opens the palette from the sidebar (and its rail) and the mobile he
 
 test('every dialog closes on a backdrop click; Manual sync keeps the backdrop and Esc from closing it during its request', () => {
   const dialogs = tags().filter(t => t.name === 'dialog');
-  assert.equal(dialogs.length, 9);
+  assert.equal(dialogs.length, 10);
   for (const dialog of dialogs) assert.match(dialog.attrs['@click'] ?? '', /^\(e\) => \{ if \(e\.target === \$el\b/, dialog.attrs['x-ref']);
 
   const tag = dialogs.find(t => t.attrs['x-ref'] === 'manualSyncDialog')!;

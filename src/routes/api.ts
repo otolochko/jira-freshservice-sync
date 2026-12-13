@@ -18,7 +18,9 @@ import {
   verifySameOrigin
 } from '../services/http/sessionAuth.js';
 import { AppDatabase, ConnectionUnreadableError, type LogRunFilters, DEFAULT_LINKED_SWEEP, LegacyLinkConflictError, connectionSiteKey, connectionTargetKey } from '../db/database.js';
-import type { UnreadableConnection } from '../db/database.js';
+import type { UnreadableConnection, RevisionContext, RecordedRevision } from '../db/database.js';
+import { adminActor, auditDetails, registerAdminAudit, type AuditIdentity } from '../services/http/adminAudit.js';
+import { diffRuleSnapshots, type RuleSnapshot } from '../services/config/ruleRevisions.js';
 import { logRetention } from '../db/retention.js';
 import { maintenanceState, setMaintenancePaused } from '../db/maintenance.js';
 import { BackupService, BackupInProgressError } from '../db/backup.js';
@@ -53,7 +55,8 @@ import type { IntegrationClients } from '../services/sync/handlerContext.js';
 import { isWithinSchedule, isValidTimeZone, isValidDateKey, canonicalTimeZoneCase, MAX_HOLIDAY_DATES } from '../services/sync/scheduleHelper.js';
 import { IntegrationRule, Connection, JiraConfig, FreshConfig, NotificationConfig, AlertNotification, type LinkDetails,
   type TitleTemplates, type CommentHeaderTemplates, type LabelTagFilter, type JiraCreateMetaResult,
-  type JqlTestResult, type RulePreviewResult } from '../types/index.js';
+  type JqlTestResult, type RulePreviewResult, type AdminAuthMode, type IntegrationRevision, type IntegrationRevisionsPage,
+  type AdminAuditPage } from '../types/index.js';
 
 /** Failed-authentication limiter: at most this many failures per client IP per window. */
 const AUTH_FAILURE_LIMIT = 20;
@@ -198,6 +201,9 @@ const integrationSchema = z.object({
   triggerFilters: z.object({ jiraFilters: filterScopeSchema.optional(), freshFilters: filterScopeSchema.optional() }).optional(),
   filterJiraJql: optionalText, createdAt: optionalText, updatedAt: optionalText
 });
+/** Optional note of a rule save or rollback, stored on the revision only (never on the rule); blank means none. */
+const changeNoteSchema = z.preprocess(value => value === null || (typeof value === 'string' && value.trim() === '') ? undefined : value,
+  z.string().trim().max(500, 'changeNote must be at most 500 characters').optional());
 const httpUrl = z.string().trim().url().refine(value => /^https?:\/\//i.test(value), 'HTTP(S) URL required');
 
 /**
@@ -314,7 +320,9 @@ const bodySchemas: Record<string, z.ZodTypeAny> = {
   '/settings/notifications': z.object({ enabled: z.boolean(), channel: z.enum(['SLACK', 'TEAMS', 'DISCORD', 'GENERIC_WEBHOOK']).default('SLACK'), webhookUrl: z.union([webhookUrl, z.literal('')]).default(''), notifyOnFailure: z.boolean().optional(), notifyOnPermanentFailOnly: z.boolean().optional() }),
   '/notifications': notificationSchema,
   '/notifications/:id': notificationSchema,
-  '/integrations': integrationSchema,
+  // changeNote is accepted here only: an export file or a preview draft never carries one.
+  '/integrations': integrationSchema.extend({ changeNote: changeNoteSchema }),
+  '/integrations/:id/revisions/:version/rollback': z.object({ changeNote: changeNoteSchema }).strict().optional(),
   '/integrations/auto-map': z.object({ jiraConnectionId: text, freshConnectionId: text, jiraProjectKey: text, jiraIssueType: text, direction: directionSchema }),
   '/migration/dry-run': z.object({ integrationId: text, direction: z.enum(['JIRA_TO_FRESH', 'FRESH_TO_JIRA']), query: optionalText }),
   '/migration/start': z.object({ integrationId: text, direction: z.enum(['JIRA_TO_FRESH', 'FRESH_TO_JIRA']), query: optionalText }),
@@ -375,7 +383,7 @@ function buildIntegrationRule(body: Omit<Partial<IntegrationRule>, keyof Nullabl
     enabled: body.enabled !== undefined ? body.enabled : true,
     jiraProjectKey: body.jiraProjectKey,
     jiraIssueType: body.jiraIssueType,
-    freshTicketType: body.freshTicketType,
+    freshTicketType: body.freshTicketType || undefined,
     freshDepartmentId: body.freshDepartmentId,
     freshGroupId: body.freshGroupId,
     jiraConnectionId: body.jiraConnectionId !== undefined ? body.jiraConnectionId : existing?.jiraConnectionId ?? null,
@@ -398,9 +406,9 @@ function buildIntegrationRule(body: Omit<Partial<IntegrationRule>, keyof Nullabl
     titleTemplates: body.titleTemplates !== undefined ? normalizeTitleTemplates(body.titleTemplates) : existing?.titleTemplates,
     commentHeaderTemplates: body.commentHeaderTemplates !== undefined ? normalizeCommentHeaderTemplates(body.commentHeaderTemplates) : existing?.commentHeaderTemplates,
     labelTagFilter: body.labelTagFilter !== undefined ? body.labelTagFilter ?? undefined : existing?.labelTagFilter,
-    triggerFilters: body.triggerFilters ?? existing?.triggerFilters,
-    jiraCustomFieldForTicketId: body.jiraCustomFieldForTicketId,
-    freshCustomFieldForIssueKey: body.freshCustomFieldForIssueKey,
+    triggerFilters: body.triggerFilters ?? existing?.triggerFilters ?? { jiraFilters: [], freshFilters: [] },
+    jiraCustomFieldForTicketId: body.jiraCustomFieldForTicketId || undefined,
+    freshCustomFieldForIssueKey: body.freshCustomFieldForIssueKey || undefined,
     statusMappings: body.statusMappings || [
       { jiraStatus: 'To Do', freshStatus: 2, isCreationDefault: true },
       { jiraStatus: 'In Progress', freshStatus: 3 },
@@ -419,10 +427,10 @@ function buildIntegrationRule(body: Omit<Partial<IntegrationRule>, keyof Nullabl
       { jiraField: 'summary', freshField: 'subject', direction: 'BIDIRECTIONAL' },
       { jiraField: 'description', freshField: 'description', direction: 'BIDIRECTIONAL' }
     ],
-    filterJiraJql: body.filterJiraJql,
+    filterJiraJql: body.filterJiraJql || undefined,
     workingOnWeekends: body.workingOnWeekends !== undefined ? body.workingOnWeekends : (existing?.workingOnWeekends !== undefined ? existing.workingOnWeekends : true),
-    workingHoursFrom: body.workingHoursFrom !== undefined ? body.workingHoursFrom : existing?.workingHoursFrom,
-    workingHoursTo: body.workingHoursTo !== undefined ? body.workingHoursTo : existing?.workingHoursTo,
+    workingHoursFrom: body.workingHoursFrom !== undefined ? (body.workingHoursFrom || undefined) : existing?.workingHoursFrom,
+    workingHoursTo: body.workingHoursTo !== undefined ? (body.workingHoursTo || undefined) : existing?.workingHoursTo,
     scheduleTimezone: body.scheduleTimezone !== undefined ? body.scheduleTimezone ?? undefined : existing?.scheduleTimezone,
     workingDays: body.workingDays !== undefined ? body.workingDays ?? undefined : existing?.workingDays,
     holidayDates: body.holidayDates !== undefined ? (body.holidayDates?.length ? body.holidayDates : undefined) : existing?.holidayDates,
@@ -545,8 +553,20 @@ export async function apiRoutes(
   const manualLinks = new ManualLinkService(db, syncEngine);
   const managementToken = process.env.MANAGEMENT_API_TOKEN?.trim();
   const now = opts.now ?? Date.now;
-  type AuthMode = 'session' | 'bearer' | 'insecure_local';
+  type AuthMode = AdminAuthMode;
   const requestAuthMode = new WeakMap<FastifyRequest, AuthMode>();
+  /** The token hash of a session-authenticated request (the cookie's hash, never the cookie): the actor is its prefix. */
+  const requestSessionHash = new WeakMap<FastifyRequest, string>();
+  /** Login and logout bypass the auth hook: their handlers set the identity of a successful login and of a revoked session. */
+  const sessionChangeIdentity = new WeakMap<FastifyRequest, AuditIdentity>();
+  const identityOf = (req: FastifyRequest): AuditIdentity | undefined => {
+    const changed = sessionChangeIdentity.get(req);
+    if (changed) return changed;
+    const mode = requestAuthMode.get(req);
+    return mode ? { authMode: mode, actor: adminActor(mode, requestSessionHash.get(req)) } : undefined;
+  };
+  /** The actor rule revisions record for this request (the same string as its admin audit entry). */
+  const actorOf = (req: FastifyRequest): string => identityOf(req)?.actor ?? 'system';
   type LimiterEntry = { count: number; resetAt: number };
   const authFailures = new Map<string, LimiterEntry>();
   const authOverflow: LimiterEntry = { count: 0, resetAt: 0 };
@@ -619,6 +639,7 @@ export async function apiRoutes(
     if (session.valid) {
       if (!['GET', 'HEAD', 'OPTIONS'].includes(req.method) && !enforceSameOrigin(req, reply)) return;
       requestAuthMode.set(req, 'session');
+      if (session.tokenHash) requestSessionHash.set(req, session.tokenHash);
       return;
     }
     // Missing or expired/revoked cookies never increment the IP failure counter; clear stale cookies so clients stop sending them.
@@ -639,6 +660,8 @@ export async function apiRoutes(
     if (!result.success) return reply.code(400).send({ error: 'Invalid request body', details: validationDetails(result.error) });
     req.body = result.data;
   });
+  // Every authenticated mutation request, refused ones included, is written to admin_audit_logs when it is answered.
+  registerAdminAudit(fastify, db, identityOf);
 
   // --- Health Check ---
   fastify.get('/health', async (_req, reply) => {
@@ -707,7 +730,10 @@ export async function apiRoutes(
     const rawSession = generateSessionToken();
     const ttlMs = sessionTtlMs();
     const expiresAt = current + ttlMs;
-    db.createSession(hashSessionToken(rawSession), managementTokenDigest(managementToken), current, expiresAt);
+    const sessionHash = hashSessionToken(rawSession);
+    db.createSession(sessionHash, managementTokenDigest(managementToken), current, expiresAt);
+    // Only a successful login is audited: failed ones would let anyone write rows.
+    sessionChangeIdentity.set(req, { authMode: 'session', actor: adminActor('session', sessionHash) });
     reply.header('set-cookie', formatSessionCookie(rawSession, ttlMs / 1000, isHttpsRequest(req)));
     return { authenticated: true, expiresAt: new Date(expiresAt).toISOString() };
   });
@@ -716,7 +742,9 @@ export async function apiRoutes(
     if (!enforceSameOrigin(req, reply)) return;
     const rawCookie = readSessionCookie(req);
     if (rawCookie) {
-      db.deleteSession(hashSessionToken(rawCookie));
+      const sessionHash = hashSessionToken(rawCookie);
+      // Audited only when a session was revoked, so a request with any cookie value cannot write rows.
+      if (db.deleteSession(sessionHash)) sessionChangeIdentity.set(req, { authMode: 'session', actor: adminActor('session', sessionHash) });
     }
     reply.header('set-cookie', formatClearSessionCookie(isHttpsRequest(req)));
     return { ok: true };
@@ -806,8 +834,13 @@ export async function apiRoutes(
     return { connections: db.listConnections(query.data.type).map(entry => 'unreadable' in entry ? unreadableConnection(entry) : safeConnection(entry)) };
   });
 
+  /** Audit summary of a connection write: name, type and site, and whether the secret was set, replaced or kept. Never the email or the secret. */
+  const connectionAudit = (type: Connection['type'], name: string | undefined, config: { baseUrl?: string; domain?: string }, secret: 'set' | 'replaced' | 'kept') =>
+    ({ name, type, site: type === 'jira' ? config.baseUrl : config.domain, [type === 'jira' ? 'apiToken' : 'apiKey']: secret });
+
   fastify.post('/connections', async (req: FastifyRequest, reply: FastifyReply) => {
     const body = req.body as { type: Connection['type']; name: string; config: JiraConfig | FreshConfig };
+    auditDetails(req, { summary: connectionAudit(body.type, body.name, body.config as { baseUrl?: string; domain?: string }, 'set') });
     const routed = body.type === 'jira' ? await withJiraRoute(body.config as JiraConfig) : { ok: true as const, config: body.config };
     if (!routed.ok) return reply.code(400).send({ error: routed.error });
     const verified = await verifyConnection(body.type, routed.config, req.log);
@@ -815,6 +848,7 @@ export async function apiRoutes(
     const now = new Date().toISOString();
     const connection = { id: crypto.randomUUID(), type: body.type, name: body.name, config: verified.config, createdAt: now, updatedAt: now } as Connection;
     db.saveConnection(connection);
+    auditDetails(req, { resourceId: connection.id });
     return reply.code(201).send({ success: true, connection: safeConnection(db.getConnection(connection.id)!), user: verified.user, agent: verified.agent });
   });
 
@@ -834,6 +868,7 @@ export async function apiRoutes(
     if (!parsed.success) return reply.code(400).send({ error: 'Invalid request body', details: validationDetails(parsed.error) });
     const { name, config, confirmSiteChange } = parsed.data as { name?: string; config: any; confirmSiteChange?: boolean };
     const secretField = type === 'jira' ? 'apiToken' : 'apiKey';
+    auditDetails(req, { summary: { ...connectionAudit(type, name, config, config[secretField] ? 'replaced' : 'kept'), unreadableReplaced: true } });
     if (!config[secretField]) {
       const message = `Enter the API ${type === 'jira' ? 'token' : 'key'}: the stored configuration of this connection cannot be read`;
       return reply.code(400).send({ error: 'Invalid request body', details: { formErrors: [], fieldErrors: { config: [message] }, fields: { [`config.${secretField}`]: [message] } } });
@@ -873,6 +908,8 @@ export async function apiRoutes(
     // stored secret would be sent to the new host by the connection test.
     const secretField = existing.type === 'jira' ? 'apiToken' : 'apiKey';
     const reusedSecret = !config[secretField];
+    auditDetails(req, { summary: { ...connectionAudit(existing.type, name ?? existing.name, config, reusedSecret ? 'kept' : 'replaced'),
+      ...(confirmSiteChange === true && { siteChangeConfirmed: true }) } });
     if (reusedSecret && connectionTargetKey(existing.type, config) !== connectionTargetKey(existing.type, existing.config)) {
       const message = existing.type === 'jira'
         ? 'Re-enter the API token when changing the site URL or email'
@@ -973,8 +1010,10 @@ export async function apiRoutes(
 
   fastify.post('/settings/notifications', readableNotifications, async (req: FastifyRequest, reply: FastifyReply) => {
     const body = req.body as NotificationConfig;
+    const before = db.getNotificationConfig();
+    auditDetails(req, { summary: { channel: body.channel, enabled: Boolean(body.enabled) } });
     // An empty URL keeps the stored one: the dashboard never receives it back.
-    const webhookUrl = (body.webhookUrl || '').trim() || db.getNotificationConfig()?.webhookUrl || '';
+    const webhookUrl = (body.webhookUrl || '').trim() || before?.webhookUrl || '';
     if (body.enabled && !webhookUrl) {
       return reply.code(400).send({ error: 'Webhook URL is required when notifications are enabled' });
     }
@@ -988,6 +1027,7 @@ export async function apiRoutes(
     });
 
     alertService.refreshDestinations();
+    auditDetails(req, { summary: notificationSecretsAudit(before, db.getNotificationConfig()) });
     return { success: true };
   });
 
@@ -996,6 +1036,7 @@ export async function apiRoutes(
 
   fastify.post('/settings/retention', async (req: FastifyRequest) => {
     const { logsDays } = req.body as { logsDays: number };
+    auditDetails(req, { summary: { logsDays } });
     db.setSetting('retention_config', { logsDays });
     return { success: true, logsDays, source: 'settings' };
   });
@@ -1005,6 +1046,7 @@ export async function apiRoutes(
 
   fastify.post('/settings/maintenance', async (req: FastifyRequest) => {
     const { paused } = req.body as { paused: boolean };
+    auditDetails(req, { summary: { paused } });
     const state = setMaintenancePaused(db, paused, new Date(now()));
     req.log.info({ maintenance: state }, paused ? 'Sync paused for maintenance' : 'Sync resumed after maintenance');
     return { success: true, ...state };
@@ -1024,14 +1066,18 @@ export async function apiRoutes(
   fastify.get('/settings/backup', async () => backupStatus());
 
   fastify.post('/settings/backup', async (req: FastifyRequest) => {
+    const { enabled, intervalHours, keep } = req.body as { enabled: boolean; intervalHours: number; keep: number };
+    auditDetails(req, { summary: { enabled, intervalHours, keep } });
     backupService.saveConfig(req.body as { enabled: boolean; intervalHours: number; keep: number });
     return backupStatus();
   });
 
-  fastify.post('/backups', async (_req: FastifyRequest, reply: FastifyReply) => {
+  fastify.post('/backups', async (req: FastifyRequest, reply: FastifyReply) => {
     if (!backupService.supported) return reply.code(400).send({ error: 'Backups are not supported for an in-memory database' });
     try {
-      return reply.code(201).send({ backup: await backupService.create() });
+      const backup = await backupService.create();
+      auditDetails(req, { resourceId: backup.name });
+      return reply.code(201).send({ backup });
     } catch (err: any) {
       if (err instanceof BackupInProgressError) return reply.code(409).send({ error: err.message });
       return reply.code(500).send({ error: classifySyncError(err).sanitizedMessage });
@@ -1048,6 +1094,24 @@ export async function apiRoutes(
     return reply.header('Content-Disposition', `attachment; filename="${req.params.name}"`)
       .type('application/vnd.sqlite3').send(fs.createReadStream(file));
   });
+
+  /** Audit summary of a destination write: name, channel, enabled and routing. Never a secret. */
+  const notificationAudit = (body: Pick<NotificationConfig, 'channel' | 'enabled' | 'integrationIds' | 'includeSystemAlerts'> & { name?: string }) => ({
+    name: body.name, channel: body.channel, enabled: body.enabled, integrationIds: body.integrationIds, includeSystemAlerts: body.includeSystemAlerts
+  });
+
+  /**
+   * Each secret of a destination as the write stored it, compared with the stored destination before: `set`, `replaced`,
+   * `kept` or `cleared` (absent when it had none and has none). Taken from the stored values, not the request, so a
+   * secret the channel ignores or drops is never reported as set or kept. Never the value.
+   */
+  const notificationSecretsAudit = (before: NotificationConfig | null, after: NotificationConfig | null) => Object.fromEntries(
+    (['webhookUrl', 'apiKey', 'signingSecret'] as const).flatMap(key => {
+      const previous = before?.[key] || '';
+      const next = after?.[key] || '';
+      const state = next ? (!previous ? 'set' : next === previous ? 'kept' : 'replaced') : previous ? 'cleared' : null;
+      return state ? [[key, state]] : [];
+    }));
 
   fastify.get('/notifications', async () => {
     const unreadable = db.notificationsReadError();
@@ -1070,16 +1134,19 @@ export async function apiRoutes(
 
   fastify.post('/notifications', readableNotifications, async (req, reply) => {
     const { apiKey, opsgenieRegion, signingSecret, ...body } = req.body as NotificationConfig & { name: string };
+    auditDetails(req, { summary: notificationAudit(body) });
     if (body.channel === 'OPSGENIE') {
       if (!apiKey) return reply.code(400).send({ error: 'Opsgenie API key is required' });
       const notification = db.createNotification({ ...body, webhookUrl: '', apiKey, opsgenieRegion: opsgenieRegion ?? 'US' });
       alertService.refreshDestinations();
+      auditDetails(req, { resourceId: notification.id, summary: notificationSecretsAudit(null, notification) });
       return reply.code(201).send(safeNotification(notification));
     }
     if (!body.webhookUrl) return reply.code(400).send({ error: 'Webhook URL is required' });
     // Only a generic webhook is signed: no other channel ever stores the secret.
     const notification = db.createNotification({ ...body, ...(body.channel === 'GENERIC_WEBHOOK' && signingSecret && { signingSecret }) });
     alertService.refreshDestinations();
+    auditDetails(req, { resourceId: notification.id, summary: notificationSecretsAudit(null, notification) });
     return reply.code(201).send(safeNotification(notification));
   });
 
@@ -1091,6 +1158,7 @@ export async function apiRoutes(
     // fields (a dashboard loaded before the upgrade, a script) must not widen a destination to every rule.
     body.integrationIds ??= existing.integrationIds;
     body.includeSystemAlerts ??= existing.includeSystemAlerts;
+    auditDetails(req, { summary: notificationAudit(body) });
     let update: NotificationConfig & { name: string };
     if (body.channel === 'OPSGENIE') {
       // A blank key keeps the stored one, but only from an Opsgenie destination: a type change never carries a secret over.
@@ -1108,6 +1176,7 @@ export async function apiRoutes(
     }
     const notification = db.updateNotification(existing.id, update) as AlertNotification;
     alertService.refreshDestinations();
+    auditDetails(req, { summary: notificationSecretsAudit(existing, notification) });
     return safeNotification(notification);
   });
 
@@ -1314,7 +1383,9 @@ export async function apiRoutes(
     const { rules: integrations, invalid } = db.listIntegrations();
     // Per-rule counts beside the rules, never on them: the dashboard posts a rule row back as it is.
     const counts = db.countWorkByIntegration();
-    const summary = Object.fromEntries([...integrations, ...invalid].map(rule => [rule.id, counts.get(rule.id) ?? { links: 0, pendingJobs: 0, failedJobs: 0 }]));
+    const versions = db.currentRuleVersions();
+    const summary = Object.fromEntries([...integrations, ...invalid].map(rule => [rule.id,
+      { ...counts.get(rule.id) ?? { links: 0, pendingJobs: 0, failedJobs: 0 }, currentVersion: versions.get(rule.id) ?? null }]));
     return { integrations, summary, invalid };
   });
 
@@ -1376,9 +1447,11 @@ export async function apiRoutes(
       ...buildIntegrationRule({ ...item, enabled: false }, null),
       id: crypto.randomUUID(), enabled: false, jiraConnectionId: null, freshConnectionId: null, createdAt: stamp, updatedAt: stamp
     }));
+    const actor = actorOf(req);
     db.runInTransaction(() => {
-      for (const rule of rules) db.saveIntegration(rule);
+      for (const rule of rules) db.saveIntegration(rule, { actor, kind: 'IMPORT' });
     });
+    auditDetails(req, { summary: { count: rules.length, integrationIds: rules.map(rule => rule.id) } });
     return { success: true, count: rules.length, integrations: rules };
   });
 
@@ -1388,20 +1461,19 @@ export async function apiRoutes(
     return rule;
   });
 
-  fastify.post('/integrations', async (req: FastifyRequest, reply: FastifyReply) => {
-    const body = req.body as Partial<IntegrationRule>;
-    if (!body.jiraProjectKey || !body.jiraIssueType) {
-      return reply.code(400).send({ error: 'jiraProjectKey and jiraIssueType are required' });
-    }
-
-    const existing = body.id ? db.getIntegration(body.id) : null;
-    const rule = buildIntegrationRule(body as Parameters<typeof buildIntegrationRule>[0], existing);
-
+  type SaveRuleResult = { ok: true; rule: IntegrationRule; version: number | null; recorded: RecordedRevision | null } | { ok: false; status: number; error: string };
+  /**
+   * The one write path of a rule (POST /integrations and a rollback): the connection and creation guards, the mapping
+   * baselines of the stored rule (before it changes), then the save, which records the revision. Synchronous: no other
+   * request can run between the guards and the write. `version` is the recorded revision, or the current one when the
+   * save changed nothing.
+   */
+  const saveRule = (rule: IntegrationRule, existing: IntegrationRule | null, revision: RevisionContext): SaveRuleResult => {
     // Types come from the rows: a connection whose configuration cannot be read is still a connection of its type.
     const typeError = connectionTypeError(db, rule);
-    if (typeError) return reply.code(400).send({ error: typeError });
+    if (typeError) return { ok: false, status: 400, error: typeError };
     if (rule.enabled && (!rule.jiraConnectionId || !rule.freshConnectionId)) {
-      return reply.code(400).send({ error: 'An enabled integration requires both a Jira connection and a Freshworks connection' });
+      return { ok: false, status: 400, error: 'An enabled integration requires both a Jira connection and a Freshworks connection' };
     }
     // Link identity is scoped by connection, so a rule with links cannot move to other connections.
     // Assigning connections to a rule that has none (links from before connections existed) is allowed.
@@ -1413,13 +1485,13 @@ export async function apiRoutes(
         Boolean(existing.freshConnectionId && changes(existing.freshConnectionId, rule.freshConnectionId));
       if (connectionsChanged) {
         if (connectionsMoved && db.integrationHasLinks(existing.id)) {
-          return reply.code(409).send({ error: 'The connections of an integration with links cannot be changed; delete its links or the integration first' });
+          return { ok: false, status: 409, error: 'The connections of an integration with links cannot be changed; delete its links or the integration first' };
         }
         if (db.integrationIsBusy(existing.id)) {
-          return reply.code(409).send({ error: 'The connections of an integration cannot be changed while a sync job or historical migration for it is running; try again when it finishes' });
+          return { ok: false, status: 409, error: 'The connections of an integration cannot be changed while a sync job or historical migration for it is running; try again when it finishes' };
         }
         if (connectionsMoved && db.integrationHasOpenCreationIntents(existing.id)) {
-          return reply.code(409).send({ error: 'The connections of an integration with unresolved creation intents cannot be changed; resolve or reject them first' });
+          return { ok: false, status: 409, error: 'The connections of an integration with unresolved creation intents cannot be changed; resolve or reject them first' };
         }
       }
     }
@@ -1431,21 +1503,49 @@ export async function apiRoutes(
         db.getConnection(rule.jiraConnectionId!);
         freshConfig = db.getFreshConnectionConfig(rule.freshConnectionId!);
       } catch (error) {
-        if (error instanceof ConnectionUnreadableError) return reply.code(409).send({ error: `The rule cannot be saved enabled: ${error.message}` });
+        if (error instanceof ConnectionUnreadableError) return { ok: false, status: 409, error: `The rule cannot be saved enabled: ${error.message}` };
         throw error;
       }
     }
     if (freshConfig && rule.direction !== 'FRESH_TO_JIRA') {
       try { assertFreshTicketTypeCanCreate(freshConfig.platform, rule.freshTicketType); }
-      catch (error: any) { return reply.code(400).send({ error: error.message }); }
+      catch (error: any) { return { ok: false, status: 400, error: error.message }; }
     }
+    // Legacy links get the signatures of the rule as stored now, so the change is replayed on them (never the new rule's).
     if (existing) syncEngine.initializeMappingSignatures?.(existing.id);
-    try { db.saveIntegration(rule); }
-    catch (error) {
-      if (error instanceof LegacyLinkConflictError) return reply.code(409).send({ error: error.message });
+    try {
+      const recorded = db.saveIntegration(rule, revision);
+      return { ok: true, rule, version: recorded?.version ?? db.currentRuleVersion(rule.id), recorded };
+    } catch (error) {
+      if (error instanceof LegacyLinkConflictError) return { ok: false, status: 409, error: error.message };
       throw error;
     }
-    return { success: true, integration: rule };
+  };
+
+  /**
+   * Audit summary of a rule save: its name, the revision it recorded (`revision`; the current one with `unchanged` when
+   * it recorded none) and the settings it changed (labels only).
+   */
+  const ruleSaveAudit = (result: Extract<SaveRuleResult, { ok: true }>) => ({
+    name: result.rule.name, revision: result.version, ...(result.recorded
+      ? { kind: result.recorded.kind, changed: result.recorded.changes.map(change => change.label) }
+      : { unchanged: true })
+  });
+
+  fastify.post('/integrations', async (req: FastifyRequest, reply: FastifyReply) => {
+    // The note belongs to the revision, never to the rule.
+    const { changeNote, ...body } = req.body as Partial<IntegrationRule> & { changeNote?: string };
+    if (!body.jiraProjectKey || !body.jiraIssueType) {
+      return reply.code(400).send({ error: 'jiraProjectKey and jiraIssueType are required' });
+    }
+
+    const existing = body.id ? db.getIntegration(body.id) : null;
+    const rule = buildIntegrationRule(body as Parameters<typeof buildIntegrationRule>[0], existing);
+    auditDetails(req, { resourceId: rule.id });
+    const result = saveRule(rule, existing, { actor: actorOf(req), note: changeNote ?? null });
+    if (!result.ok) return reply.code(result.status).send({ error: result.error });
+    auditDetails(req, { summary: ruleSaveAudit(result) });
+    return { success: true, integration: result.rule };
   });
 
   fastify.post('/integrations/:id/resync', async (req: FastifyRequest<{ Params: { id: string } }>, reply: FastifyReply) => {
@@ -1585,9 +1685,84 @@ export async function apiRoutes(
 
   fastify.delete('/integrations/:id', async (req: FastifyRequest<{ Params: { id: string } }>, reply: FastifyReply) => {
     if (!db.integrationExists(req.params.id)) return reply.code(404).send({ error: 'Integration not found' });
-    const result = db.deleteIntegration(req.params.id);
+    // The rule's revisions are kept, with a DELETE revision on top.
+    const result = db.deleteIntegration(req.params.id, { actor: actorOf(req) });
+    if (result.status === 'removed') auditDetails(req, { summary: { revision: db.currentRuleVersion(req.params.id) } });
     if (result.status === 'busy') return reply.code(409).send({ error: 'Integration has a sync job or migration in progress; cancel the migration or retry shortly' });
     return { success: true, jobsRemoved: result.jobsRemoved };
+  });
+
+  // --- Rule history: revisions, diff and rollback ---
+  // History of a rule, newest first: also of a deleted rule (its revisions are kept). 404 only when the id has neither.
+  fastify.get('/integrations/:id/revisions', async (req: FastifyRequest<{ Params: { id: string } }>, reply: FastifyReply) => {
+    const query = z.object({
+      limit: blankAsAbsent(z.coerce.number().int().min(1).max(100).default(20)),
+      before: blankAsAbsent(z.coerce.number().int().min(1).optional())
+    }).strict().safeParse(req.query);
+    if (!query.success) return reply.code(400).send({ error: 'Invalid revisions query' });
+    const integrationId = req.params.id;
+    const exists = db.integrationExists(integrationId);
+    const latest = db.currentRuleVersion(integrationId);
+    if (!exists && latest === null) return reply.code(404).send({ error: 'Integration not found' });
+    const { limit, before } = query.data;
+    const rows = db.listIntegrationRevisions(integrationId, { limit: limit + 1, before });
+    const page = rows.slice(0, limit);
+    const currentVersion = exists ? latest : null;
+    // Each revision is compared with the previous one that has a configuration; the oldest of the page looks further back.
+    let previous: RuleSnapshot | null = page.length ? db.previousRevisionSnapshot(integrationId, page[page.length - 1].version) : null;
+    const revisions: IntegrationRevision[] = [];
+    for (const row of [...page].reverse()) {
+      revisions.unshift({
+        version: row.version, kind: row.kind, actor: row.actor, summary: row.summary, note: row.note, restoredVersion: row.restoredVersion,
+        createdAt: row.createdAt,
+        changes: row.snapshot && previous ? diffRuleSnapshots(previous, row.snapshot) : [],
+        restorable: exists && row.snapshot !== null && row.kind !== 'DELETE' && row.version !== currentVersion
+      });
+      if (row.snapshot) previous = row.snapshot;
+    }
+    const result: IntegrationRevisionsPage = { integrationId, currentVersion, revisions, nextBefore: rows.length > limit ? page[page.length - 1].version : null };
+    return result;
+  });
+
+  /**
+   * Restores the configuration of an earlier revision as an ordinary save (the same guards, mapping baselines and
+   * revision), keeping the rule's current connections and on/off state. Writes nothing to Jira or Freshworks.
+   */
+  fastify.post('/integrations/:id/revisions/:version/rollback', async (req: FastifyRequest<{ Params: { id: string; version: string } }>, reply: FastifyReply) => {
+    const integrationId = req.params.id;
+    if (!/^[1-9]\d{0,8}$/.test(req.params.version)) return reply.code(400).send({ error: 'Invalid revision version' });
+    const version = Number(req.params.version);
+    if (!db.integrationExists(integrationId)) return reply.code(404).send({ error: 'Integration not found' });
+    const revision = db.getIntegrationRevision(integrationId, version);
+    if (!revision) return reply.code(404).send({ error: 'Revision not found' });
+    let current: IntegrationRule;
+    try {
+      current = db.getIntegration(integrationId)!;
+    } catch {
+      // Fixed text: the parse error would quote the stored row (Project Pitfalls §25).
+      return reply.code(409).send({ error: 'The stored configuration of this rule cannot be read, so no revision can be restored over it; delete the rule instead' });
+    }
+    if (revision.kind === 'DELETE') return reply.code(409).send({ error: `Revision ${version} records a deletion and cannot be restored` });
+    if (!revision.snapshot) return reply.code(409).send({ error: `Revision ${version} has no stored configuration and cannot be restored` });
+    const { id: _id, createdAt: _created, updatedAt: _updated, ...snapshot } = revision.snapshot as RuleSnapshot & { createdAt?: string; updatedAt?: string };
+    const instance = { jiraConnectionId: current.jiraConnectionId ?? null, freshConnectionId: current.freshConnectionId ?? null, enabled: current.enabled };
+    const body = { ...Object.fromEntries(Object.entries(snapshot).filter(([, value]) => value !== null && value !== undefined)), ...instance, id: integrationId };
+    const parsed = integrationSchema.safeParse(body);
+    if (!parsed.success) {
+      const details = validationDetails(parsed.error);
+      return reply.code(400).send({ error: `Revision ${version} cannot be restored: ${parsed.error.issues[0]?.message ?? 'invalid configuration'}`, details });
+    }
+    // Built as a new rule, so nothing falls back to the stored one: a setting the revision does not have is cleared or
+    // takes its default. Compared after normalisation, as the save that records the revision compares it.
+    const rule = { ...buildIntegrationRule(parsed.data as Parameters<typeof buildIntegrationRule>[0], null), createdAt: current.createdAt };
+    if (diffRuleSnapshots(rule, current).length === 0) {
+      return reply.code(409).send({ error: `Revision ${version} matches the current configuration` });
+    }
+    const changeNote = (req.body as { changeNote?: string } | undefined)?.changeNote;
+    const result = saveRule(rule, current, { actor: actorOf(req), kind: 'ROLLBACK', note: changeNote ?? null, restoredVersion: version });
+    if (!result.ok) return reply.code(result.status).send({ error: result.error });
+    auditDetails(req, { summary: { ...ruleSaveAudit(result), restoredVersion: version } });
+    return { success: true, integration: result.rule, version: result.version };
   });
 
   const handleExternalImport = async (req: FastifyRequest, reply: FastifyReply) => {
@@ -1606,11 +1781,13 @@ export async function apiRoutes(
             assertFreshTicketTypeCanCreate(freshConfig.platform, rule.freshTicketType);
           }
         }
+        const actor = actorOf(req);
         for (const rule of rules) {
           if (db.getIntegration(rule.id)) syncEngine.initializeMappingSignatures?.(rule.id);
-          db.saveIntegration(rule);
+          db.saveIntegration(rule, { actor, kind: 'IMPORT' });
         }
       });
+      auditDetails(req, { summary: { count: rules.length, integrationIds: rules.map(rule => rule.id) } });
       return { success: true, count: rules.length, integrations: rules, warnings };
     } catch (err: any) {
       return reply.code(400).send({ error: err.message });
@@ -1653,8 +1830,10 @@ export async function apiRoutes(
       return reply.code(400).send({ error: 'integrationId and direction are required' });
     }
 
+    auditDetails(req, { summary: { integrationId: body.integrationId, direction: body.direction } });
     try {
       const task = await migrationEngine.startMigration(body);
+      auditDetails(req, { resourceId: task.id });
       return { success: true, task };
     } catch (err: any) {
       if (err instanceof MigrationError) {
@@ -1720,6 +1899,25 @@ export async function apiRoutes(
     return { runs: result.runs.map(resolver.enrich), nextCursor: result.nextCursor };
   });
 
+  // Administrative changes through this API, newest first (keyset paging by `cursor`); never purged.
+  fastify.get('/audit/admin', async (req: FastifyRequest, reply: FastifyReply) => {
+    const filter = blankAsAbsent(z.string().max(200).optional());
+    const query = z.object({
+      limit: blankAsAbsent(z.coerce.number().int().min(1).max(200).default(50)),
+      cursor: blankAsAbsent(z.coerce.number().int().min(1).optional()),
+      action: filter, resourceType: filter, resourceId: filter, actor: filter,
+      from: blankAsAbsent(z.string().max(40).optional()),
+      to: blankAsAbsent(z.string().max(40).optional())
+    }).strict().safeParse(req.query);
+    if (!query.success) return reply.code(400).send({ error: 'Invalid audit query' });
+    const { from: rawFrom, to: rawTo, ...rest } = query.data;
+    const from = rawFrom === undefined ? undefined : parseLogBound(rawFrom, false);
+    const to = rawTo === undefined ? undefined : parseLogBound(rawTo, true);
+    if (from === null || to === null || (from !== undefined && to !== undefined && from >= to)) return reply.code(400).send({ error: 'Invalid audit query' });
+    const result: AdminAuditPage = db.searchAdminAudit({ ...rest, from, to });
+    return result;
+  });
+
   // Streams the filtered audit log as CSV (one row per entry) or JSON (runs), at most LOG_EXPORT_MAX_RUNS runs.
   fastify.get('/logs/export', async (req: FastifyRequest, reply: FastifyReply) => {
     const query = z.object({ format: z.enum(['csv', 'json']), ...logFilterShape }).strict().safeParse(req.query);
@@ -1771,6 +1969,7 @@ export async function apiRoutes(
     }
 
     const jobId = crypto.randomUUID();
+    auditDetails(req, { resourceId: body.integrationId, summary: { jobId, jiraKey: body.jiraKey, freshTicketId: body.freshTicketId } });
     db.pushQueueJob({
       id: jobId,
       type: 'MANUAL_SYNC',
@@ -1896,7 +2095,7 @@ export async function apiRoutes(
       fresh: linkSideState(link.metadata?.freshSnapshot),
       runs: runs.map(run => ({
         runId: run.runId, status: run.status, attempts: run.attempts, startedAt: run.startedAt, endedAt: run.endedAt,
-        triggerSource: run.triggerSource, action: run.action, direction: run.direction, jiraKey: run.jiraKey, freshId: run.freshId,
+        triggerSource: run.triggerSource, action: run.action, direction: run.direction, ruleVersion: run.ruleVersion, jiraKey: run.jiraKey, freshId: run.freshId,
         message: redactMarkers(run.message ?? ''),
         error: run.error ? redactMarkers(redactError(run.error) ?? '') : undefined
       })),
@@ -1965,6 +2164,7 @@ export async function apiRoutes(
     }
     try {
       const result = await manualLinks.link(req.params.id, request, requestAuthMode.get(req));
+      auditDetails(req, { summary: { linkId: result.link?.id, jiraKey: request.jiraKey, freshTicketId: request.freshTicketId } });
       return reply.code(201).send(result);
     } catch (error) {
       return sendManualLinkError(reply, error);

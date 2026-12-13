@@ -1445,7 +1445,8 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
   preview for a fixed clock, the rule list summary, the markup).
 - **Rule:** the command palette (`src/web/parts/palette.ts`, `<dialog id="palette-dialog" x-ref="paletteDialog">`)
   opens with `showModal()` from `openPalette()` (no `$watch`), only while no other dialog is open (the wizard,
-  connection, field settings, import, preview and migration details flags, `$refs.confirmDialog.open`) and not after a
+  connection, field settings, import, preview and migration details flags, `$refs.ruleHistoryDialog.open`,
+  `$refs.confirmDialog.open`) and not after a
   login redirect or while logging out; the shortcut then keeps the browser's default, and so does any Shift or Alt
   combination (`Ctrl+Shift+K` is Firefox's Web Console). It is a top-level dialog before
   the confirmation, never nested, and closes before it acts. Every entry calls an existing helper (`tab`,
@@ -1462,6 +1463,43 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
   sequenced search, each action's helper after the close, the prefill sending nothing, only GETs in the whole flow, no
   interval or watcher, the dialog order), `src/tests/dashboardConfirm.test.ts` (the confirmation is still the last
   dialog), `src/tests/dashboardWriteSafety.test.ts` (no new write, the exact watcher list).
+- **Rule:** the rule history dialog (`src/web/parts/ruleHistory.ts`, `<dialog id="rule-history-dialog"
+  x-ref="ruleHistoryDialog">`, JFSHD-127) is a top-level dialog before the palette and the confirmation, opened with
+  `showModal()` by `openRuleHistory` (no `$watch`, no flag), and every list of open dialogs names it
+  (`$refs.ruleHistoryDialog.open` in `openPalette` and `openErrorHint`). Every open, close and reload bumps
+  `ruleHistorySeq`, so a late page for another rule or a closed dialog is dropped. **Restore** asks first
+  (`askConfirm`, impact lines: keeps the connections and on/off state, writes nothing to Jira or Freshworks and undoes
+  nothing there, re-sends differing pairs only when each is next synced, saved as a new version), re-checks
+  `ruleHistorySeq` and `ruleHistoryRestoring` after the yes, and sends `{ changeNote }` only when a note is typed. The
+  palette never offers a restore.
+- **Why:** a restore is a save of the whole rule; one sent for a rule the dialog no longer shows would overwrite another
+  configuration. Opening the palette above the dialog would let a jump leave it open behind another page.
+- **Check:** `src/tests/dashboardRuleHistory.test.ts` (load, paging, late answers, the restore body and reloads, a
+  declined or abandoned question, the markup), `src/tests/dashboardConfirm.test.ts` (the impact lines),
+  `src/tests/dashboardWriteSafety.test.ts` (the exact rollback body, declined, a second click),
+  `src/tests/dashboardPalette.test.ts` and `src/tests/dashboardErrorHints.test.ts` (refused while it is open).
+- **Rule:** the change note of a save is `wizardChangeNote`, never a key of `wizardForm`: `saveWizardIntegration` adds
+  it to the body (`changeNote`, trimmed, only when not blank), so `wizardPayload()`, the unsaved-changes comparison and
+  the draft preview never see it. It is cleared by `openWizardNew`/`openWizardEdit` (and so `openWizardDuplicate`) and
+  after a successful save, and kept after a refused one. The rule list's enable switch posts the rule row as it is, so
+  no revision field (`currentVersion` lives in the summary of `GET /api/integrations`) is ever put on a rule object.
+- **Why:** the save body is the whole form (see above); a note or version stored on the rule would be sent back by the
+  next save and by every enable click, and would make an untouched form look changed.
+- **Check:** `src/tests/dashboardRuleHistory.test.ts` (the note in the body, not in the form or payload, not dirty, the
+  resets), `src/tests/dashboardWriteSafety.test.ts` (`saveWizardIntegration change note`, the unchanged bodies without a
+  note), `src/tests/dashboardWizardAdvanced.test.ts` (the editor binds only `IntegrationRule` keys under `wizardForm`).
+- **Rule:** the Admin changes view is `logView === 'admin'` of the Activity logs tab (`src/web/parts/adminAudit.ts`). While
+  it is shown, `fetchLogs` is not called by the tab watcher, the `logQuery` watcher, `refreshPage` or
+  `refreshCurrentPage` (they load `fetchAdminAudit` instead), and the sync filters, search and export are hidden. The
+  view is kept only in the URL (`#logs?view=admin&...`, parsed and written by `src/web/urlState.ts`), never in
+  `syncHub.logView`; `setLogView` rewrites the URL and loads the list now shown, `setLogFilters` (Open in Activity logs,
+  the Overview cards, a sync hash) returns to the stored sync view, and Back/Forward load the view the hash names. Its
+  filters apply from a form (**Apply**), match exact values, and "Load older" needs a cursor (§27).
+- **Why:** a text search of the sync log scans up to 100,000 rows per request (§27); refreshing it every 4 s behind a
+  view that hides it would cost the event loop for nothing.
+- **Check:** `src/tests/dashboardAdminAudit.test.ts` (no `/api/logs/runs` request while the view is shown, the URL
+  round trip and Back/Forward, cursor paging, error states, late answers, the markup),
+  `src/tests/dashboardAuditLogs.test.ts` (the sync hash format is unchanged).
 - **Rule:** keep the selected rule ID in an open Manual sync dialog if a background refresh removes it from the
   eligible rules. Show that it is unavailable and require a new selection. Silently switching to Auto could send
   the record to a different site. Check the background update case in `src/tests/dashboardConnections.test.ts`.
@@ -1869,7 +1907,9 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
   answers 502 with its fixed text. `POST /api/integrations/:id/resync` and an external import over its id answer 400, and
   a migration dry run or start 500, with the parse error in the body, which can quote part of the stored rule (rules
   hold no credentials). Most test fixtures register the routes without `safeErrorHandler`, so there these 500 bodies
-  carry the message (Fastify's default). Only `DELETE /api/integrations/:id` works, because it never parses the row.
+  carry the message (Fastify's default). Only `DELETE /api/integrations/:id` works: it parses the row only for the snapshot of
+  its `DELETE` revision and tolerates a failure there (that revision, like the upgrade's baseline of such a row, has no snapshot, never the stored text), and
+  `GET /api/integrations/:id/revisions` lists its history; a rollback over it answers 409 with a fixed text (§40).
   Jobs of an invalid rule retry and then fail with an alert. Deleting an invalid rule forgets its pairs (§18);
   restoring the database from a backup keeps them. `GET /api/integrations/export` leaves invalid rows out without a note
   in the file. Failing closed can over-block: a record whose key or ticket id matches a link or intent on an unreadable
@@ -1945,6 +1985,10 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
   and skips logged before the link existed (`sync_links` has no creation time to cut them off). The Jira trigger-filter
   and JQL skips of a linked pair carry its ticket (since JFSHD-122; older entries do not); a skip logged with the Jira
   key alone ("already linked under another integration", manual and migration skips) is not listed.
+  `GET /api/audit/admin` (the admin audit log, §40) has no scan budget: it pages `admin_audit_logs` by rowid with exact
+  filters, so a query with only a date range, or one that matches nothing, reads the whole table. That is acceptable
+  only because the table grows with administrative requests, not with sync activity; a filter that can scan it must
+  not be added to the sync log.
 - **Why:** with 30 days of linked-record sweeps the log reaches millions of rows; a `LIKE '%…%'` over all of them, or a
   `GROUP BY run_id` of the table, would block every request (and the 4-second dashboard poll) for seconds.
 - **Check:** `src/tests/logSearch.test.ts` (index and window modes, budget exhaustion and continuation, cursor paging
@@ -2797,3 +2841,92 @@ storage: docs/database.md (Encryption at Rest).
     runs. Only the stored credentials are untouched.
   - `scripts/test-live.mjs` decrypts the connections with `SETTINGS_ENCRYPTION_KEY` only, so a run between the edit of
     its environment file and the restart that rotates fails with the decrypt text.
+
+## 40. A rollback is an ordinary local save; history and audit never store secrets
+
+Rule history with rollback and the admin audit log (JFSHD-127). Routes: docs/api-reference.md
+(`GET /api/integrations/:id/revisions`, `POST /api/integrations/:id/revisions/:version/rollback`,
+`GET /api/audit/admin`); tables: docs/database.md §3.15, §3.16; behaviour: docs/sync-engine.md §18; dashboard:
+docs/configuration.md §4.5 and §19 above.
+
+- **Rule (one write path):** a rollback validates the revision's snapshot with `integrationSchema`, builds the rule
+  from it with `buildIntegrationRule(body, null)` (never with the stored rule: its fallbacks would keep stored values of
+  settings the snapshot does not have, such as `triggerFilters` of a legacy `BASELINE`) and saves it through `saveRule` in `src/routes/api.ts`, the same function as
+  `POST /api/integrations`: connection types, an enabled rule's connections, the link, busy and creation-intent guards,
+  `initializeMappingSignatures` of the rule as stored *before* the save, then `saveIntegration`, with no `await` between
+  the guards and the write. Never write the rule row, or the revision, any other way.
+- **Rule (instance state stays):** the rule keeps its id, `createdAt`, current `jiraConnectionId`,
+  `freshConnectionId` and `enabled`; everything else comes from the snapshot. A snapshot equal to the stored rule
+  (those aside) after normalisation (the built rule is compared, not the raw snapshot) is refused with 409 rather than
+  saved. `buildIntegrationRule` must therefore match `upsertIntegration` / `mapIntegrationRow` storage defaults and
+  normalisations (such as `{ jiraFilters: [], freshFilters: [] }` when `triggerFilters` is omitted, and `undefined` for
+  blank optional text columns), otherwise a legacy snapshot sees a phantom diff before save and answers 200 without
+  recording a revision.
+- **Rule (nothing remote is undone):** a rollback writes only the local rule. Pairs replay the restored mappings
+  through their mapping signatures at their next sync, like after an edit; everything already written to Jira or
+  Freshworks stays. Every text that offers a restore says so (the confirmation's impact lines, the docs).
+- **Rule (the revision is part of the write):** `saveIntegration(rule, revision?)` and `deleteIntegration(id,
+  revision?)` record the revision inside their own transaction, with the rule read back after the write (before it
+  for a delete) as the snapshot, without timestamps. A write that changes nothing records none; a failed write (a
+  `LegacyLinkConflictError`, an import that fails half way) leaves none. A new path that writes a rule calls
+  `saveIntegration` with the caller's `RevisionContext` (`actorOf(req)` in the API); the default actor is `system`.
+- **Rule (history outlives the rule):** `integration_revisions` has no foreign key to `integrations`, deleting a rule
+  adds a `DELETE` revision, and `purgeExpired` touches neither it nor `admin_audit_logs`. A rollback needs an existing
+  rule (404 otherwise); the history of a deleted rule stays readable.
+- **Rule (no revision field on a rule):** `changeNote` is removed from the body before `buildIntegrationRule` and
+  stored on the revision only; `currentVersion` is only in the `summary` of `GET /api/integrations`. A rule object
+  carries neither, because clients post rule rows back as they are (§19).
+- **Rule (every mutation is audited, nothing secret is):** one `onResponse` hook (`registerAdminAudit` in
+  `src/services/http/adminAudit.ts`) writes a row for each authenticated mutation request, its status as `outcome`,
+  refused ones included. Every non-GET route is either in `AUDITED_ROUTES` (action and resource type) or in
+  `READ_ONLY_POSTS`; a new route must be added to one of them (a test enumerates the registered routes). Summaries are
+  built by the handler with `auditDetails` from allowlisted fields only: never `req.body`, never an email, token, API
+  key, webhook URL or signing secret (a secret only as `set`, `replaced`, `kept` or `cleared`; a destination's from what
+  the write stored, never from the request, whose blank or ignored fields would read as kept or set). The hook never
+  throws and never changes the response.
+- **Rule (the actor is never the cookie):** a session's actor is `session:` and the first 8 hex characters of its
+  `token_hash` (`adminActor`), never any part of the raw cookie; bearer requests are `management-token`. Rule revisions
+  record the same string. A failed login and requests refused by the authentication hook are not recorded, and a
+  logout only when it revoked a stored session, so no unauthenticated client can write rows.
+- **Why:** a rollback that wrote the row directly would skip the connection guards (link identity is scoped by
+  connection, §18), the mapping baselines of legacy links and its own revision; a partial body would silently keep the
+  newer templates, filters or schedule; restoring old connections could point a rule with links at another site, and
+  restoring `enabled` could switch on a rule an operator turned off. Provider writes cannot be reversed, and an
+  operator reading "rollback" expects them to be. The snapshot must be what the handlers read (defaults, preserved
+  settings, normalised values), since runs name the version they used. Both tables are never purged and readable with
+  the management token: a secret or a cookie fragment there would outlive its rotation, its deletion and every log
+  retention.
+- **Check:** `src/tests/ruleRevisions.test.ts` (create, update, no-op save and toggle; import and rollback kinds;
+  history kept after a delete; a delete of an unreadable row without snapshot; one baseline at the upgrade; the diff;
+  runs stamped with the version by both handlers; retention purging neither table), `src/tests/apiRuleRevisions.test.ts`
+  (the change note on the revision only, `currentVersion` beside the rule, diffs and paging, a rollback restoring the
+  complete configuration and keeping connections and on/off state, every 404/409/400, the save guards and the mapping
+  baselines of the stored rule), `src/tests/adminAudit.test.ts` (every non-GET route mapped or read-only; outcomes of
+  refused requests; read-only and auth-refused requests not recorded; the session hash prefix, login, logout and a
+  failed login; insecure-local mode and the address behind a trusted proxy; filters and paging; no secret in
+  `GET /api/audit/admin`, the revisions or either raw table, with plaintext and encrypted storage) and
+  `src/tests/schemaMigration.test.ts` (v2 → v3: tables, indexes, `rule_version`, no foreign key, one baseline per rule
+  on a rerun).
+- **Known remainders:**
+  - A deleted rule cannot be restored: the history is readable through the API only (the dashboard's History button
+    is on rows of existing rules). Saving a rule again with the same id through `POST /api/integrations` continues its
+    numbering with a `CREATE` revision.
+  - A rule whose stored row cannot be parsed (§25) cannot be rolled back (409); delete it, or restore the database from
+    a backup, as before.
+  - `sync_logs` payloads written before this change keep their own `actor` values (`session`, `bearer`,
+    `insecure_local` for manual link, unlink and a creation-intent reject); they are not the admin audit actor strings.
+  - Actors identify a login or the shared token, not a person: every bearer client is `management-token`, and the IP
+    address is informative only (it follows `TRUST_PROXY`).
+  - A rollback restores the rule's settings only. It does not check them against provider metadata (a field or status
+    that no longer exists is restored as it was), and it does not bring back links, ignored records or connections.
+  - Neither table has a retention setting; both grow for the life of the database. A summary can carry details set
+    before the handler refused the request (the name and site of a connection whose test failed), and a destination
+    update shows `integrationIds` and `includeSystemAlerts` as the update applies them (the body's, else the stored
+    ones).
+  - A run carries the version read when its handler resolved the rule: entries written earlier in the run, the
+    historical migration's own start and finish entries, and log rows written before the upgrade have none. A run's
+    `ruleVersion` is that of its newest entry that has one, so of the latest attempt that resolved the rule (a retry
+    after a rule change shows the newer version); each entry keeps its own attempt's.
+  - Rule changes made while running an earlier version (after a rollback of the software, see CHANGELOG) record no
+    revision; the next save compares with the last revision recorded before. Restoring a database backup (§15) also
+    brings back the history and audit log as they were then.

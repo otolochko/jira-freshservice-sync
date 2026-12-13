@@ -4,6 +4,7 @@ import type { FreshClient } from '../freshservice/freshClient.js';
 import { adfToHtml, normalizeDescription, stripCreationMarkersHtml } from '../jira/adfHelper.js';
 import type { FieldMapping, FreshTicket, IntegrationRule, JiraSyncEvent, SyncLink } from '../../types/index.js';
 import { ScheduleDeferredError } from './scheduleHelper.js';
+import { stampRunRuleVersion } from '../../db/logRun.js';
 import { acquireRecordLocks, assertWithinSchedule, cleanupCreationMarker, RecordBusyError, reportDiagnostic, skipSameSiteRecord, writeLinkArtifacts } from './handlerSteps.js';
 import { buildJiraToFreshCreateInput, jiraToFreshUpdateSubject, preflightFreshCreatePayload, resolveJiraToFreshValues } from './ruleMapping.js';
 import { createWithRecovery, findFreshCreationMarker, needsCreationRecoveryReview, guardPendingCreationTarget, CREATION_RECOVERY_REVIEW_MESSAGE } from './creationRecovery.js';
@@ -176,6 +177,8 @@ export async function handleJiraEvent(ctx: SyncHandlerContext, event: JiraSyncEv
         i.direction !== 'FRESH_TO_JIRA'
       ) || null;
     }
+    // The revision the run uses, read with no await after the rule (a save cannot come between the two reads).
+    if (integration) stampRunRuleVersion(ctx.db, integration.id);
 
     if (!integration || !integration.enabled || integration.direction === 'FRESH_TO_JIRA') {
       let reason = `No matching active integration rule found for project '${projectKey || 'unknown'}' and type '${issueTypeName || 'unknown'}'`;

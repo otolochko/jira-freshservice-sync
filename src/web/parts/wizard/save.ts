@@ -251,17 +251,20 @@ export function wizardSavePart(api: ApiClient) {
 
       // The editor is closed below only if it still shows this form when the answer arrives.
       const form = this.wizardForm;
+      // The change note goes beside the rule, never into it: the server stores it on the revision only.
+      const changeNote = this.wizardChangeNote.trim();
       this.isSavingWizard = true;
       try {
         const res = await api.request('/api/integrations', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(this.wizardPayload())
+          body: JSON.stringify(changeNote ? { ...this.wizardPayload(), changeNote } : this.wizardPayload())
         });
         if (!res.ok) throw new Error(this.wizardRequestError(await res.json().catch(() => ({})), 'Failed to save integration rule'));
         // Saved: close directly, without the unsaved-changes question.
         if (this.wizardForm === form) {
           this.wizardBaseline = '';
+          this.wizardChangeNote = '';
           this.wizardOpen = false;
         }
         this.notify('Integration rule saved successfully!');

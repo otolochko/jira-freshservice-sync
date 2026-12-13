@@ -41,7 +41,9 @@ Jira sites and Freshworks accounts are named **connections** stored in the `conn
 | [`commentSync.ts`](../src/services/sync/commentSync.ts), [`attachmentSync.ts`](../src/services/sync/attachmentSync.ts), [`subtaskSync.ts`](../src/services/sync/subtaskSync.ts) | Comments, files and tasks delivered after the record itself |
 | [`database.ts`](../src/db/database.ts) | Synchronous SQLite WAL storage and schema evolution |
 | [`backup.ts`](../src/db/backup.ts) | Scheduled online SQLite backups (`db.backup()`), rotation, and encryption-gated downloads |
-| [`api.ts`](../src/routes/api.ts) | Connections, settings, backups, observability, integration rules, metadata, polling status, migration, logs, manual operations |
+| [`api.ts`](../src/routes/api.ts) | Connections, settings, backups, observability, integration rules (with their history and rollback), metadata, polling status, migration, logs, the admin audit log, manual operations |
+| [`ruleRevisions.ts`](../src/services/config/ruleRevisions.ts) | Pure diff of two rule snapshots (`diffRuleSnapshots`, labels per setting in `RULE_FIELD_LABELS`) and the one-line summary of a revision; used by `database.ts` when it records a revision and by the history route |
+| [`adminAudit.ts`](../src/services/http/adminAudit.ts) | The admin audit log: actor strings, the action of every mutation route (`AUDITED_ROUTES`) and the read-only POSTs, allowlisted per-request details (`auditDetails`) and the one `onResponse` hook that writes `admin_audit_logs` |
 | [`healthReport.ts`](../src/services/health/healthReport.ts), [`metrics.ts`](../src/services/health/metrics.ts) | Detailed operational health evaluation (`GET /api/health/details`) and Prometheus text metrics (`GET /api/metrics`) |
 | [`inbox.ts`](../src/services/health/inbox.ts) | Read-only Inbox: failed and blocked work grouped by kind, each failed job counted once (`GET /api/inbox`; the counts also ride in `GET /api/health/details`) |
 | [`linkRow.ts`](../src/services/sync/linkRow.ts) | The whitelisted link row shared by `GET /api/links`, `GET /api/links/:id/details` and the Inbox, the details route's side states (`linkSideState`), and record URLs from connections that may be unreadable |
@@ -59,7 +61,7 @@ On first activation a checkpoint is seeded at the current time, with a five-minu
 
 Existing linked records are queued on the first successful scan and afterwards in two groups with their own interval (`linkedSweep`): active pairs every fifteen minutes by default, closed pairs (Freshworks Resolved/Closed or a custom status listed in `freshClosedStatuses`, and Jira Done) every 24 hours; `resyncChecks` sweeps the active group every cycle. Automatic sweeps keep normal conflict/schedule policies. They do not use the manual resync override. See [Scheduled Synchronization](polling.md) for implementation details, limits and status fields.
 
-SQLite stores thirteen tables: `settings`, `connections`, `integrations`, `sync_links`, `creation_intents`, `side_effect_intents`, `synced_tasks`, `synced_comments`, `synced_attachments`, `sync_logs`, `queue_jobs`, `migration_tasks`, and `polling_state`. Foreign keys cascade linked metadata and checkpoints when an integration is deleted. The database uses WAL and synchronous `better-sqlite3` calls.
+SQLite stores these tables: `settings`, `connections`, `integrations`, `integration_revisions`, `sync_links`, `creation_intents`, `side_effect_intents`, `synced_tasks`, `synced_comments`, `synced_attachments`, `sync_logs`, `queue_jobs`, `migration_tasks`, `polling_state`, `ignored_records`, `sessions` and `admin_audit_logs`. Foreign keys cascade linked metadata and checkpoints when an integration is deleted; its revisions have no foreign key and are kept ([Database](database.md#315-integration_revisions)). The database uses WAL and synchronous `better-sqlite3` calls.
 
 ## Queue and error handling
 

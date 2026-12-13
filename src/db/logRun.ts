@@ -11,6 +11,8 @@ export interface LogRun {
   direction?: 'JIRA_TO_FRESH' | 'FRESH_TO_JIRA';
   /** Execution number within the run; set by `AppDatabase.addLog` on the first entry of an execution. */
   attempt?: number;
+  /** The rule revision the run uses; set by `stampRunRuleVersion` when the handler resolves the rule. */
+  ruleVersion?: number;
 }
 
 const storage = new AsyncLocalStorage<LogRun>();
@@ -27,4 +29,14 @@ export function withLogRun<T>(run: { runId?: string; direction?: LogRun['directi
 /** The run the current code executes in, if any. */
 export function currentLogRun(): LogRun | undefined {
   return storage.getStore();
+}
+
+/**
+ * Records on the active run the rule revision it uses: the rule's latest revision, read right after the handler read
+ * the rule (call it with no `await` in between, so no save can come between the two reads). No-op outside a run.
+ */
+export function stampRunRuleVersion(db: { currentRuleVersion?(integrationId: string): number | null }, integrationId: string): void {
+  const run = storage.getStore();
+  // `?.`: the handler suites' stand-in databases do not have it.
+  if (run) run.ruleVersion = db.currentRuleVersion?.(integrationId) ?? undefined;
 }

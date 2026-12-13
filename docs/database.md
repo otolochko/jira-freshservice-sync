@@ -12,7 +12,7 @@ The synchronization engine employs an embedded **SQLite 3** relational database 
 
 * **File Storage**: Defaults to `./data/sync.db`. The parent directory is created recursively on startup if missing ([`src/db/database.ts`](../src/db/database.ts)).
 * **Write-Ahead Logging (WAL)**: Enabled on connection via `PRAGMA journal_mode = WAL;` ([`src/db/database.ts`](../src/db/database.ts)). WAL provides concurrent reads during active writes, significantly reduces disk I/O bottlenecks, and guarantees ACID compliance.
-* **Foreign Key Constraints**: Enabled on connection via `PRAGMA foreign_keys = ON;` ([`src/db/database.ts`](../src/db/database.ts)). Enforces referential integrity with cascading deletions (`ON DELETE CASCADE`) across child entities. `queue_jobs` (payload `integrationId`), `creation_intents` and `side_effect_intents` have no foreign key to `integrations`, so `deleteIntegration` removes their `PENDING`/`FAILED` jobs and intents explicitly in one transaction (it also deletes the rule's `ignored_records` explicitly, although they cascade, so the cleanup does not depend on the foreign-key pragma) (and refuses while a job is `PROCESSING` or a migration `RUNNING`). `countWorkByIntegration` (the `summary` of `GET /api/integrations`) counts the same `PENDING`/`FAILED` jobs per payload `integrationId`, next to the links per rule, with one grouped query per table.
+* **Foreign Key Constraints**: Enabled on connection via `PRAGMA foreign_keys = ON;` ([`src/db/database.ts`](../src/db/database.ts)). Enforces referential integrity with cascading deletions (`ON DELETE CASCADE`) across child entities. `queue_jobs` (payload `integrationId`), `creation_intents` and `side_effect_intents` have no foreign key to `integrations`, so `deleteIntegration` removes their `PENDING`/`FAILED` jobs and intents explicitly in one transaction (it also deletes the rule's `ignored_records` explicitly, although they cascade, so the cleanup does not depend on the foreign-key pragma) (and refuses while a job is `PROCESSING` or a migration `RUNNING`). `integration_revisions` has no foreign key either, on purpose: the rule's history is kept, with a `DELETE` revision on top. `countWorkByIntegration` (the `summary` of `GET /api/integrations`) counts the same `PENDING`/`FAILED` jobs per payload `integrationId`, next to the links per rule, with one grouped query per table.
 * **Concurrency & Job Locking**: Uses atomic SQLite transactions (`db.transaction(...)`) for queue job reservation and status updates. The worker claims jobs by priority tier and shares claims fairly among integrations within the highest eligible tier (see Claiming under [`queue_jobs`](#38-queue_jobs)).
 * **JSON Serialization**: Complex relational properties (mappings, trigger filters, user mappings, payloads) are stored as UTF-8 `TEXT` JSON columns and mapped into strongly typed TypeScript structures on hydration.
 
@@ -36,6 +36,7 @@ erDiagram
     integrations ||--o{ side_effect_intents : "reserves side effects (logical, no FK)"
     sync_links ||--o{ side_effect_intents : "link-scoped effects (logical, no FK)"
     integrations ||--o{ ignored_records : "records excluded from re-creation"
+    integrations ||--o{ integration_revisions : "configuration history (logical, no FK; kept after delete)"
 
     settings {
         TEXT key PK "Configuration key identifier"
@@ -167,6 +168,7 @@ erDiagram
         TEXT run_id "Run (processed record) the entry belongs to"
         INTEGER attempt "Execution number within the run"
         TEXT direction "JIRA_TO_FRESH | FRESH_TO_JIRA (optional)"
+        INTEGER rule_version "Rule revision the run used (optional)"
     }
 
     queue_jobs {
@@ -243,6 +245,32 @@ erDiagram
         TEXT token_digest "SHA-256 digest binding the session to MANAGEMENT_API_TOKEN"
         INTEGER created_at "Session creation epoch ms"
         INTEGER expires_at "Absolute session expiry epoch ms"
+    }
+
+    integration_revisions {
+        TEXT id PK "Row UUID"
+        TEXT integration_id UK "Rule ID (no foreign key); UNIQUE with version"
+        INTEGER version UK "1, 2, ... per rule"
+        TEXT kind "BASELINE | CREATE | UPDATE | IMPORT | ROLLBACK | DELETE"
+        TEXT snapshot_json "JSON rule without timestamps (NULL = could not be read)"
+        TEXT actor "session:<8 hex> | management-token | insecure-local | system"
+        TEXT summary "One-line description of the change"
+        TEXT note "Optional change note"
+        INTEGER restored_version "ROLLBACK: the version restored"
+        DATETIME created_at "Creation timestamp"
+    }
+
+    admin_audit_logs {
+        TEXT id PK "Row UUID"
+        TEXT actor "session:<8 hex> | management-token | insecure-local"
+        TEXT auth_mode "session | bearer | insecure_local"
+        TEXT action "Stable dotted action, e.g. integration.save"
+        TEXT resource_type "Resource kind (optional)"
+        TEXT resource_id "Resource ID (optional)"
+        TEXT diff_summary "JSON allowlisted, secret-free summary (optional)"
+        INTEGER outcome "HTTP status of the response"
+        TEXT ip_address "Client address (honours TRUST_PROXY)"
+        DATETIME created_at "Creation timestamp"
     }
 ```
 
@@ -455,8 +483,9 @@ Comprehensive append-only audit log capturing all polling activity, polling cycl
 | `run_id` | `TEXT` | `NULL` | `NULL` | The run the entry belongs to. A run is the processing of one record: a queue job (its id), a manual sync or a migration item. An entry written outside a run uses its own `id`; rows that predate runs are backfilled the same way at startup. |
 | `attempt` | `INTEGER` | `NOT NULL` | `1` | Execution number within the run, starting at 1. A queue retry or a migration retry of the same record is the next attempt. |
 | `direction` | `TEXT` | `NULL` | `NULL` | `'JIRA_TO_FRESH'` or `'FRESH_TO_JIRA'` for entries written while an event handler runs. |
+| `rule_version` | `INTEGER` | `NULL` (added via `ensureColumn`, schema v3) | `NULL` | The [`integration_revisions`](#315-integration_revisions) version of the rule the run used, for entries written after the handler resolved the rule. |
 
-The run comes from the execution context ([`src/db/logRun.ts`](../src/db/logRun.ts)): `SyncEngine.handleJiraEvent` / `handleFreshEvent` open it and `AppDatabase.addLog` reads it, so call sites do not pass it. `AppDatabase.getLogRuns()` lists runs by latest activity; a run's status is that of its latest attempt (`FAILED` if any entry failed, else `SUCCESS` if any succeeded, else `SKIPPED`).
+The run comes from the execution context ([`src/db/logRun.ts`](../src/db/logRun.ts)): `SyncEngine.handleJiraEvent` / `handleFreshEvent` open it and `AppDatabase.addLog` reads it, so call sites do not pass it. Right after a handler resolves the rule, with no `await` in between, `stampRunRuleVersion` stores the rule's latest revision on the run (`currentRuleVersion`), so no save can fall between the two reads; `addLog` writes it as `rule_version`. `AppDatabase.getLogRuns()` lists runs by latest activity; a run's status is that of its latest attempt (`FAILED` if any entry failed, else `SUCCESS` if any succeeded, else `SKIPPED`).
 
 ---
 
@@ -597,6 +626,46 @@ A manual link of either record deletes its rows; `deleteIntegration` deletes all
 
 ---
 
+### 3.15 `integration_revisions`
+
+The configuration history of each rule (JFSHD-127): one row per change, written in the transaction of the change by `AppDatabase.saveIntegration(rule, revision?)` (create, update, import, rollback) and `deleteIntegration(id, revision?)`. It has no foreign key to `integrations`, so the history outlives a deleted rule; nothing deletes its rows, and retention never purges them. Created in schema version 3. Read by `listIntegrationRevisions`, `getIntegrationRevision`, `previousRevisionSnapshot`, `currentRuleVersion` and `currentRuleVersions` (the `currentVersion` of `GET /api/integrations`). API: [`GET /api/integrations/:id/revisions`](api-reference.md#get-apiintegrationsidrevisions), [`POST …/revisions/:version/rollback`](api-reference.md#post-apiintegrationsidrevisionsversionrollback).
+
+| Column | Type | Constraints | Default | Description |
+| :--- | :--- | :--- | :--- | :--- |
+| `id` | `TEXT` | `PRIMARY KEY` | *None* | Row UUID. |
+| `integration_id` | `TEXT` | `NOT NULL`, `UNIQUE (integration_id, version)` | *None* | Rule the revision belongs to (no foreign key). |
+| `version` | `INTEGER` | `NOT NULL` | *None* | `MAX(version) + 1` of the rule, in the same transaction: 1, 2, 3, ... |
+| `kind` | `TEXT` | `NOT NULL` | *None* | `BASELINE` (recorded at the upgrade to schema v3), `CREATE`, `UPDATE`, `IMPORT`, `ROLLBACK` or `DELETE`. Without a kind, `saveIntegration` records `CREATE` when the id did not exist before the write, else `UPDATE`. |
+| `snapshot_json` | `TEXT` | `NULL` | `NULL` | The rule as `getIntegration` reads it back after the write (for `DELETE`, before it), without `createdAt` and `updatedAt`: connection ids and `enabled` included, no credentials. `NULL` when the row could not be parsed; the stored text is never copied. |
+| `actor` | `TEXT` | `NOT NULL` | *None* | `session:<first 8 hex of the session's token hash>`, `management-token`, `insecure-local`, or `system` (baseline, and writes without a caller). |
+| `summary` | `TEXT` | `NOT NULL` | *None* | `Recorded at upgrade`, `Created`, `Imported`, `Changed: <labels>`, `Enabled` / `Disabled`, `Updated` (previous configuration unknown), `Rolled back to v<N>` or `Deleted` (`revisionSummary` in [`ruleRevisions.ts`](../src/services/config/ruleRevisions.ts)). |
+| `note` | `TEXT` | `NULL` | `NULL` | The trimmed `changeNote` of the save or rollback. |
+| `restored_version` | `INTEGER` | `NULL` | `NULL` | `ROLLBACK` only: the version restored. |
+| `created_at` | `DATETIME` | `NULL` | `CURRENT_TIMESTAMP` | When the revision was recorded. |
+
+A save records no row when the stored snapshot equals the latest revision's (`diffRuleSnapshots` finds no change), unless the latest revision is a `DELETE`: a rule re-created with the same id always gets one. A `DELETE` is recorded only when the rule exists and is not busy.
+
+---
+
+### 3.16 `admin_audit_logs`
+
+The admin audit log (JFSHD-127): one row per authenticated mutation request to the management API (refused ones included), per successful login and per logout that revoked a session, written by the `onResponse` hook of [`src/services/http/adminAudit.ts`](../src/services/http/adminAudit.ts) through `AppDatabase.addAdminAudit`. Read by `searchAdminAudit` ([`GET /api/audit/admin`](api-reference.md#get-apiauditadmin)), newest first, keyset-paged by `rowid` (`rowid < cursor ORDER BY rowid DESC LIMIT limit + 1`). Never purged. Created in schema version 3.
+
+| Column | Type | Constraints | Default | Description |
+| :--- | :--- | :--- | :--- | :--- |
+| `id` | `TEXT` | `PRIMARY KEY` | *None* | Row UUID. |
+| `actor` | `TEXT` | `NOT NULL` | *None* | `session:<first 8 hex of the session's token hash>` (never part of the cookie), `management-token` or `insecure-local`. |
+| `auth_mode` | `TEXT` | `NOT NULL` | *None* | `session`, `bearer` or `insecure_local`. |
+| `action` | `TEXT` | `NOT NULL` | *None* | Stable dotted action of the route (`integration.save`, `connection.update`, ...; `AUDITED_ROUTES`). |
+| `resource_type` | `TEXT` | `NULL` | `NULL` | `integration`, `connection`, `notification`, `settings`, ... |
+| `resource_id` | `TEXT` | `NULL` | `NULL` | The `:id` path parameter, or the id a create generated. |
+| `diff_summary` | `TEXT` | `NULL` | `NULL` | JSON of an allowlisted summary built by the handler (`auditDetails`), never the request body and never a secret (secrets only as `set`, `replaced`, `kept` or `cleared`). |
+| `outcome` | `INTEGER` | `NOT NULL` | *None* | HTTP status code of the response. |
+| `ip_address` | `TEXT` | `NULL` | `NULL` | `req.ip` (follows `TRUST_PROXY`); informative, not proof. |
+| `created_at` | `DATETIME` | `NULL` | `CURRENT_TIMESTAMP` | Same text format as `sync_logs.created_at`; the `from`/`to` filters compare it directly. |
+
+---
+
 ## 4. Indexes
 
 The following database indexes are explicitly defined in [`AppDatabase.initSchema()`](../src/db/database.ts) to guarantee optimal query performance. `sync_links` `(jira_connection_id, jira_issue_key)` and `(fresh_connection_id, fresh_ticket_id)` are served by the automatic indexes of their `UNIQUE` constraints; the former explicit `idx_sync_links_jira_key` / `idx_sync_links_fresh_id` duplicates are dropped on startup.
@@ -627,6 +696,12 @@ The following database indexes are explicitly defined in [`AppDatabase.initSchem
 | `idx_queue_status_sched` | `queue_jobs` | `(status, scheduled_at)` | Crucial composite index used by [`claimNextJob()`](../src/db/database.ts) to retrieve pending jobs eligible for execution (`status = 'PENDING' AND scheduled_at <= ?`). |
 | `idx_migrations_created` | `migration_tasks` | `(created_at DESC)` | Optimizes listing and status monitoring for bulk migration tasks. |
 | `idx_sessions_expires_at` | `sessions` | `(expires_at)` | Speeds up periodic cleanup of expired dashboard sessions. |
+| `idx_admin_audit_action` | `admin_audit_logs` | `(action)` | Admin audit filter by action; the implicit rowid serves the newest-first order. |
+| `idx_admin_audit_resource` | `admin_audit_logs` | `(resource_type, resource_id)` | Admin audit filter by resource. |
+| `idx_admin_audit_actor` | `admin_audit_logs` | `(actor)` | Admin audit filter by actor. |
+| `idx_admin_audit_created` | `admin_audit_logs` | `(created_at)` | Admin audit date range. |
+
+The history of a rule (`integration_revisions`) is read through the automatic index of its `UNIQUE (integration_id, version)` constraint.
 
 ---
 
@@ -976,6 +1051,7 @@ export interface SyncLog {
   runId: string;
   attempt: number;
   direction?: 'JIRA_TO_FRESH' | 'FRESH_TO_JIRA';
+  ruleVersion?: number; // integration_revisions.version the run used
 }
 
 export interface QueueJob {
@@ -1039,7 +1115,7 @@ export interface MigrationTask {
 
 ## Retention
 
-`AppDatabase.purgeExpired()` runs about one minute after startup and then hourly from `src/server.ts`. It deletes COMPLETED `queue_jobs` older than `RETENTION_COMPLETED_JOBS_HOURS` (24), FAILED jobs older than `RETENTION_FAILED_JOBS_DAYS` (30) and `sync_logs` older than the log retention (the dashboard setting `retention_config` when saved, otherwise `RETENTION_LOGS_DAYS`, default 30), in batches of 5000 rows, then truncates the WAL. Alongside it, `AppDatabase.purgeExpiredSessions()` removes expired `sessions` rows and any rows bound to a previous `MANAGEMENT_API_TOKEN` (also run once at startup). PENDING and PROCESSING jobs are never purged. Age is compared directly on `updated_at` / `created_at` (every writer uses `CURRENT_TIMESTAMP`, the same text format as the cutoff) so the `idx_logs_created_at` and `idx_queue_status_updated` indexes are used. Resolved `creation_intents` (stored `remote_result`) whose source has a `sync_links` row are purged once older than the failed-job window; unresolved and rejected intents are never purged. Dashboard failed-job and log counters only reflect rows still retained.
+`AppDatabase.purgeExpired()` runs about one minute after startup and then hourly from `src/server.ts`. It deletes COMPLETED `queue_jobs` older than `RETENTION_COMPLETED_JOBS_HOURS` (24), FAILED jobs older than `RETENTION_FAILED_JOBS_DAYS` (30) and `sync_logs` older than the log retention (the dashboard setting `retention_config` when saved, otherwise `RETENTION_LOGS_DAYS`, default 30), in batches of 5000 rows, then truncates the WAL. Alongside it, `AppDatabase.purgeExpiredSessions()` removes expired `sessions` rows and any rows bound to a previous `MANAGEMENT_API_TOKEN` (also run once at startup). PENDING and PROCESSING jobs are never purged. Age is compared directly on `updated_at` / `created_at` (every writer uses `CURRENT_TIMESTAMP`, the same text format as the cutoff) so the `idx_logs_created_at` and `idx_queue_status_updated` indexes are used. Resolved `creation_intents` (stored `remote_result`) whose source has a `sync_links` row are purged once older than the failed-job window; unresolved and rejected intents are never purged. `integration_revisions` and `admin_audit_logs` are never purged: retention does not touch them, and deleting a rule keeps its revisions. Dashboard failed-job and log counters only reflect rows still retained.
 
 ## 6. Schema Migrations & Evolution
 
@@ -1108,15 +1184,16 @@ ensureColumn('creation_intents', 'rejected', 'INTEGER NOT NULL DEFAULT 0');
 ensureColumn('sync_logs', 'run_id', 'TEXT');
 ensureColumn('sync_logs', 'attempt', 'INTEGER NOT NULL DEFAULT 1');
 ensureColumn('sync_logs', 'direction', 'TEXT');
+ensureColumn('sync_logs', 'rule_version', 'INTEGER');
 ```
 
 If the column already exists, SQLite throws an error (`duplicate column name`), which is caught and ignored; any other error is rethrown. If the column is missing, it is appended with its default value.
 
 ### 2a. Schema Version, Transaction and Busy Timeout
-`PRAGMA user_version` stores the schema version (`SCHEMA_VERSION` in `src/db/database.ts`, bumped whenever the schema changes). On startup, a database whose version is newer than the build supports is refused with an error before anything is changed. Otherwise the version-gated steps run once (see 2b) and then all schema steps (table/index DDL, `ensureColumn` calls, index drops) run on every start inside a single transaction that sets `user_version` last, so a failing step leaves the database untouched. The connection also sets `busy_timeout = 5000` (ms) so brief lock contention waits instead of failing immediately.
+`PRAGMA user_version` stores the schema version (`SCHEMA_VERSION` in `src/db/database.ts`, bumped whenever the schema changes). On startup, a database whose version is newer than the build supports is refused with an error before anything is changed. Otherwise the version-gated steps run once (see 2b and 2c) and then all schema steps (table/index DDL, `ensureColumn` calls, index drops) run on every start inside a single transaction that sets `user_version` last, so a failing step leaves the database untouched. The connection also sets `busy_timeout = 5000` (ms) so brief lock contention waits instead of failing immediately.
 
 ### 2b. Schema Version 2: connection-scoped identity
-`SCHEMA_VERSION` is `2`. Version 2 is the first version-gated step: `migrateToConnectionScopedIdentity()` runs only when `user_version < 2`, before the idempotent schema above. SQLite cannot alter a `UNIQUE` constraint or a primary key, so `sync_links`, `synced_tasks` and `creation_intents` are rebuilt following SQLite's documented procedure:
+Version 2 is the first version-gated step: `migrateToConnectionScopedIdentity()` runs only when `user_version < 2`, before the idempotent schema above. SQLite cannot alter a `UNIQUE` constraint or a primary key, so `sync_links`, `synced_tasks` and `creation_intents` are rebuilt following SQLite's documented procedure:
 
 1. `PRAGMA foreign_keys = OFF` is set **outside** the transaction (the pragma is a no-op inside one). With foreign keys on, dropping `sync_links` would cascade-delete `synced_comments`, `synced_tasks` and `synced_attachments`.
 2. In one transaction, for each table that exists and does not yet have its marker column: create `<table>_v2` with the new definition, copy the shared columns, `DROP TABLE` the old table and `ALTER TABLE ... RENAME` the new one. Its indexes are recreated by the normal schema step that follows.
@@ -1134,6 +1211,11 @@ What changes:
 `side_effect_intents` is unchanged: its `intent_key` already includes the sync link ID, which is unique. The new keys are per connection, so they do not stop the same record from being linked through two connections to the same site; the same-site check in code (`findSameSiteHolder`) treats such connections as one record identity (see [`connections`](#31a-connections)). The `connections` table and `integrations.jira_connection_id` / `fresh_connection_id` are added by the idempotent steps (`CREATE TABLE IF NOT EXISTS`, `ensureColumn`).
 
 **Legacy rows.** Existing rows keep the empty-string connection ID `''` (NULL is not used because NULLs never conflict under `UNIQUE`). When `saveIntegration` assigns a Jira and/or Freshworks connection to an integration, it stamps that integration's `''` links, their sub-tasks and its creation intents with the chosen connection IDs in one transaction. If the stamped identities would collide with rows already stored for that connection, `LegacyLinkConflictError` is raised and the API answers `409`. After links exist the API refuses to change an integration's connections (`409`). Existing integrations start with `NULL` connections and are skipped by polling and sync until connections are assigned.
+
+### 2c. Schema Version 3: rule history and admin audit
+`SCHEMA_VERSION` is `3`. The idempotent schema step creates [`integration_revisions`](#315-integration_revisions) and [`admin_audit_logs`](#316-admin_audit_logs) with their indexes and adds `sync_logs.rule_version`. Then, only when `user_version < 3` and inside the same transaction, `seedBaselineRevisions()` gives every rule that has no revision a `BASELINE` revision 1 (actor `system`, summary `Recorded at upgrade`) with its current configuration as the snapshot, so its first change has something to compare with; a row that cannot be parsed gets no snapshot. It skips rules that already have a revision, so a rerun adds nothing.
+
+**Rolling back to v2.0.0.** A v2 build refuses a version 3 database (`Database schema version 3 is newer than this build supports (2)`). Stop the service, then either restore the backup taken before the upgrade, or run `PRAGMA user_version = 2;` on the database (for example `sqlite3 ./data/sync.db "PRAGMA user_version = 2;"`). The new tables and the column stay and are inert: v2 neither reads nor writes them. Rule changes made under v2 record no revision, and its admin requests no audit row. Upgrading again runs the baseline step once more, for rules created meanwhile only; a rule that already has revisions keeps them, so its next save compares with the last revision recorded before the rollback.
 
 ### 3. ORM Mapping & Resilience
 Data reading methods (such as [`mapIntegrationRow()`](../src/db/database.ts)) provide safe defaults when parsing JSON columns:

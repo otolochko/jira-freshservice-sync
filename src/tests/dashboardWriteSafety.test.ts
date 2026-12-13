@@ -66,6 +66,7 @@ const flush = async () => { for (let i = 0; i < 20; i++) await new Promise(resol
 const rule = { id: 'i1', name: 'Rule', jiraProjectKey: 'SD', enabled: true, jiraConnectionId: 'j', freshConnectionId: 'f', direction: 'BIDIRECTIONAL', conflictResolution: 'LAST_WINS' };
 const link = { id: 'l 1', integrationId: 'i1', jiraIssueKey: 'SD-1', freshTicketId: 105, state: 'ACTIVE', pending: [], missingRemote: null };
 const intent = { integrationId: 'i1', integrationName: 'Rule', ruleEnabled: true, ruleDirection: 'BIDIRECTIONAL', sourceUrl: null, createdAt: '2026-11-30T10:00:00Z', failedJobs: 0, jobs: [] };
+const revision = { version: 2, kind: 'UPDATE', actor: 'session:abcd1234', summary: 'Changed: Field mappings', note: null, restoredVersion: null, createdAt: '2026-12-01 10:00:00', changes: [], restorable: true };
 const wizardRule = () => ({
   name: 'Rule', jiraProjectKey: 'SD', jiraIssueType: 'Task', enabled: false, jiraConnectionId: '', freshConnectionId: '',
   statusMappings: [], priorityMappings: [], fieldMappings: [], triggerFilters: {}, freshResolveFields: [],
@@ -141,8 +142,18 @@ const scenarios: Record<string, (app: any) => Promise<unknown> | unknown> = {
     app.openWizardDuplicate({ ...rule, jiraIssueType: 'Task', createdAt: '2026-01-01T00:00:00.000Z', updatedAt: '2026-01-02T00:00:00.000Z' });
     return app.saveWizardIntegration();
   },
+  // The change note goes beside the rule (trimmed), never into the form (JFSHD-127).
+  'saveWizardIntegration change note': app => { app.wizardForm = wizardRule(); app.wizardChangeNote = '  Map the new priority  '; return app.saveWizardIntegration(); },
   toggleIntegration: app => app.toggleIntegration({ ...rule, enabled: false }),
   deleteIntegration: app => app.deleteIntegration('i1'),
+  // Restoring a revision of the rule history (JFSHD-127): a confirmation, then the rollback with the optional change note.
+  restoreRevision: app => {
+    app.ruleHistoryRule = rule;
+    app.ruleHistoryCurrentVersion = 3;
+    app.ruleHistoryNote = ' Back to the known good mappings ';
+    return app.restoreRevision({ ...revision });
+  },
+  'restoreRevision without note': app => { app.ruleHistoryRule = rule; return app.restoreRevision({ ...revision }); },
   runPreview: app => { app.previewIntegration = rule; app.previewSource = 'jira'; app.previewInput = ' SD-1 '; return app.runPreview(); },
   // The rule editor's read-only checks: the draft preview (the save body, nothing saved) and the JQL filter test.
   'runPreview draft': app => {
@@ -234,8 +245,11 @@ const EXPECTED: Record<string, { confirms: number; requests: Array<[string, stri
     scheduleTimezone: null, workingDays: null, holidayDates: [],
     triggerFilters: { jiraFilters: { all: [], newItems: [], synced: [] }, freshFilters: { all: [], newItems: [], synced: [] } },
   }]] },
+  'saveWizardIntegration change note': { confirms: 0, requests: [['POST', '/api/integrations', { name: 'Rule', jiraProjectKey: 'SD', jiraIssueType: 'Task', enabled: false, jiraConnectionId: null, freshConnectionId: null, statusMappings: [], priorityMappings: [], fieldMappings: [], triggerFilters: { jiraFilters: { all: [], newItems: [], synced: [] }, freshFilters: { all: [], newItems: [], synced: [] } }, freshResolveFields: [], jiraTransitionFields: [], jiraTransitionPaths: [], freshClosedStatuses: [], changeNote: 'Map the new priority' }]] },
   toggleIntegration: { confirms: 0, requests: [['POST', '/api/integrations', { id: 'i1', name: 'Rule', jiraProjectKey: 'SD', enabled: true, jiraConnectionId: 'j', freshConnectionId: 'f', direction: 'BIDIRECTIONAL', conflictResolution: 'LAST_WINS' }]] },
   deleteIntegration: { confirms: 1, requests: [['DELETE', '/api/integrations/i1']] },
+  restoreRevision: { confirms: 1, requests: [['POST', '/api/integrations/i1/revisions/2/rollback', { changeNote: 'Back to the known good mappings' }]] },
+  'restoreRevision without note': { confirms: 1, requests: [['POST', '/api/integrations/i1/revisions/2/rollback', {}]] },
   runPreview: { confirms: 0, requests: [['POST', '/api/integrations/i1/preview', { jiraKey: 'SD-1' }]] },
   'runPreview draft': { confirms: 0, requests: [['POST', '/api/integrations/preview-draft', { rule: { name: 'Rule', jiraProjectKey: 'SD', jiraIssueType: 'Task', enabled: false, jiraConnectionId: 'j', freshConnectionId: 'f', statusMappings: [], priorityMappings: [], fieldMappings: [], triggerFilters: { jiraFilters: { all: [], newItems: [], synced: [] }, freshFilters: { all: [], newItems: [], synced: [] } }, freshResolveFields: [], jiraTransitionFields: [], jiraTransitionPaths: [], freshClosedStatuses: [] }, jiraKey: 'SD-1' }]] },
   testWizardJql: { confirms: 0, requests: [['POST', '/api/jira/jql/test', { connectionId: 'j', jql: 'labels = support', projectKey: 'SD', issueType: 'Task' }]] },
@@ -283,6 +297,7 @@ test('declining a confirmation sends no change and leaves local state alone', as
     deleteNotification: scenarios.deleteNotification,
     discardNotifications: scenarios.discardNotifications,
     deleteIntegration: scenarios.deleteIntegration,
+    restoreRevision: scenarios.restoreRevision,
     resyncIntegration: scenarios.resyncIntegration,
     pollIntegrationNow: scenarios.pollIntegrationNow,
     deleteMigrationTask: scenarios.deleteMigrationTask,
@@ -391,6 +406,7 @@ test('a second click while a request runs sends nothing more', async () => {
     autoMapWizard: scenarios.autoMapWizard,
     'setMaintenancePaused pause': scenarios['setMaintenancePaused pause'],
     pollIntegrationNow: scenarios.pollIntegrationNow,
+    restoreRevision: scenarios.restoreRevision,
   };
   for (const [name, run] of Object.entries(guarded)) {
     const d = dashboard({ pending: true });

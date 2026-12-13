@@ -1,6 +1,7 @@
 // Pure helpers for the dashboard's URL state: the active tab and the Audit logs filters live in `location.hash`
 // as `#<tab>` or `#logs?q=...&status=FAILED&integration=...&source=...&direction=...&from=YYYY-MM-DD&to=YYYY-MM-DD`
-// (only the filters that are set). Nothing here touches `location`, `history` or the DOM.
+// (only the filters that are set). The Admin changes view of the same tab is `#logs?view=admin&action=...&actor=...
+// &type=...&resource=...&from=...&to=...` with its own filters. Nothing here touches `location`, `history` or the DOM.
 
 /** Every dashboard tab, in sidebar order. */
 export const TABS = ['dashboard', 'inbox', 'links', 'queue', 'integrations', 'connections', 'migration', 'alerts', 'settings', 'logs'] as const;
@@ -28,6 +29,30 @@ const PARAMS = [
   ['q', 'search'], ['status', 'status'], ['integration', 'integrationId'], ['source', 'triggerSource'],
   ['direction', 'direction'], ['from', 'from'], ['to', 'to'],
 ] as const;
+
+/** The Admin changes filters (exact values, '' means any); `from`/`to` are UTC days. */
+export interface AdminAuditFilters {
+  action: string;
+  actor: string;
+  resourceType: string;
+  resourceId: string;
+  from: string;
+  to: string;
+}
+
+export const NO_ADMIN_FILTERS: Readonly<AdminAuditFilters> = { action: '', actor: '', resourceType: '', resourceId: '', from: '', to: '' };
+
+/** The hash parameter and the GET /api/audit/admin parameter of each Admin changes filter. */
+const ADMIN_PARAMS = [
+  ['action', 'action', 'action'], ['actor', 'actor', 'actor'], ['type', 'resourceType', 'resourceType'],
+  ['resource', 'resourceId', 'resourceId'], ['from', 'from', 'from'], ['to', 'to', 'to'],
+] as const;
+
+/** One Admin changes filter value from the URL: a valid day, or text trimmed and cut to what the server accepts. */
+function validAdmin(name: keyof AdminAuditFilters, value: string): string {
+  if (name === 'from' || name === 'to') return isLogDate(value) ? value : '';
+  return value.trim().slice(0, MAX_SEARCH);
+}
 
 /** Encodes name/value pairs like URLSearchParams does (space as +); the dashboard's tests run without that global. */
 export function encodeQuery(pairs: Array<[string, string]>): string {
@@ -67,33 +92,66 @@ function valid(name: keyof LogFilters, value: string): string {
   }
 }
 
-/** Reads a hash. `tab` is null for an empty hash or an unknown tab; the filters are read for `logs` only, invalid values dropped. */
-export function parseHash(hash: string): { tab: string | null; filters: LogFilters } {
+/**
+ * Reads a hash. `tab` is null for an empty hash or an unknown tab; the filters are read for `logs` only, invalid values
+ * dropped. `admin` holds the Admin changes filters when the hash names that view (`view=admin`), and is null otherwise;
+ * the sync filters are then left at their defaults.
+ */
+export function parseHash(hash: string): { tab: string | null; filters: LogFilters; admin: AdminAuditFilters | null } {
   const raw = String(hash || '').replace(/^#/, '');
   const split = raw.indexOf('?');
   const name = split < 0 ? raw : raw.slice(0, split);
   const filters = { ...NO_LOG_FILTERS };
-  if (!(TABS as readonly string[]).includes(name)) return { tab: null, filters };
+  if (!(TABS as readonly string[]).includes(name)) return { tab: null, filters, admin: null };
   if (name === 'logs' && split >= 0) {
     const params = decodeQuery(raw.slice(split + 1));
+    if (params.get('view') === 'admin') {
+      const admin = { ...NO_ADMIN_FILTERS };
+      for (const [param, key] of ADMIN_PARAMS) {
+        const value = params.get(param);
+        if (value !== undefined) admin[key] = validAdmin(key, value);
+      }
+      return { tab: name, filters, admin };
+    }
     for (const [param, key] of PARAMS) {
       const value = params.get(param);
       if (value !== undefined) filters[key] = valid(key, value);
     }
   }
-  return { tab: name, filters };
+  return { tab: name, filters, admin: null };
 }
 
-/** The hash of a tab; the Audit logs tab carries its filters that are set. */
-export function serializeHash(tab: string, filters: LogFilters): string {
+/**
+ * The hash of a tab; the Audit logs tab carries its filters that are set, or, with `admin`, `view=admin` and the Admin
+ * changes filters that are set instead.
+ */
+export function serializeHash(tab: string, filters: LogFilters, admin: AdminAuditFilters | null = null): string {
   if (tab !== 'logs') return '#' + tab;
   const pairs: Array<[string, string]> = [];
-  for (const [param, key] of PARAMS) {
-    const value = key === 'search' ? filters.search.trim() : filters[key];
-    if (value && value !== NO_LOG_FILTERS[key]) pairs.push([param, value]);
+  if (admin) {
+    pairs.push(['view', 'admin']);
+    for (const [param, key] of ADMIN_PARAMS) {
+      const value = admin[key].trim();
+      if (value) pairs.push([param, value]);
+    }
+  } else {
+    for (const [param, key] of PARAMS) {
+      const value = key === 'search' ? filters.search.trim() : filters[key];
+      if (value && value !== NO_LOG_FILTERS[key]) pairs.push([param, value]);
+    }
   }
   const text = encodeQuery(pairs);
   return '#logs' + (text ? '?' + text : '');
+}
+
+/** Query string of GET /api/audit/admin for the Admin changes filters (no limit or cursor); empty values are left out. */
+export function adminAuditFilterQuery(filters: AdminAuditFilters): string {
+  const pairs: Array<[string, string]> = [];
+  for (const [, key, param] of ADMIN_PARAMS) {
+    const value = filters[key].trim();
+    if (value) pairs.push([param, value]);
+  }
+  return encodeQuery(pairs);
 }
 
 /** Query string of GET /api/logs/runs and /api/logs/export for the filters (no limit, cursor or format). */

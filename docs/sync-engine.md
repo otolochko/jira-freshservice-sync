@@ -33,6 +33,7 @@ This document provides a comprehensive technical reference for the core bidirect
 15. [Production Hardening & Error Resilience](#15-production-hardening--error-resilience-phase-3)
 16. [Operating Schedule & Reconciliation](#16-operating-schedule--reconciliation)
 17. [Manual Link, Unlink & Ignored Records](#17-manual-link-unlink--ignored-records)
+18. [Rule History and Rollback](#18-rule-history-and-rollback)
 
 ---
 
@@ -922,3 +923,23 @@ An unlink with `suppressRediscovery: true` adds both records to `ignored_records
 The [same-site check](#connection-scoped-identity) runs next to it in both handlers and the preview; unlike this skip, it is logged for `POLLING` too, and the Freshworks poller does not filter for it.
 
 Linked records are never affected. A manual link of either record removes its rows, `DELETE /api/integrations/:id/ignored-records/:recordId` removes one, and deleting the integration removes all. The scope is the rule: when the rule's Jira or Freshworks connection changes, saving it deletes that provider's rows, so a record with the same key or id on the new connection is not skipped.
+
+---
+
+## 18. Rule History and Rollback
+
+Every change of a rule is kept as a numbered revision (JFSHD-127; table [`integration_revisions`](database.md#315-integration_revisions); API: [`GET /api/integrations/:id/revisions`](api-reference.md#get-apiintegrationsidrevisions), [`POST /api/integrations/:id/revisions/:version/rollback`](api-reference.md#post-apiintegrationsidrevisionsversionrollback); dashboard: **History** on a rule row, [Configuration §4.5](configuration.md#45-change-notes-and-rule-history)). See [Project Pitfalls §40](project-pitfalls.md#40-a-rollback-is-an-ordinary-local-save-history-and-audit-never-store-secrets).
+
+### Revisions
+
+- **In the transaction of the write.** `AppDatabase.saveIntegration(rule, revision?)` and `deleteIntegration(id, revision?)` record the revision themselves, so every write path (a save, the enable switch, both imports, a rollback, a delete) gets one and a failed write leaves none. The snapshot is the rule read back after the write, not the request body, so it holds what the handlers will read: defaults, preserved settings and normalised values included.
+- **No change, no revision.** A write whose snapshot equals the latest revision's (`diffRuleSnapshots` in [`ruleRevisions.ts`](../src/services/config/ruleRevisions.ts): top-level settings compared as JSON with sorted keys, `id` and timestamps ignored, a missing value equal to `null`) records nothing, so re-saving an unchanged rule does not fill the history.
+- **Kept after a delete.** The table has no foreign key to `integrations`; the deletion adds a `DELETE` revision and the history stays readable. A rule re-created with the same id continues the numbering.
+- **Runs name the revision they used.** Each handler stores the rule's latest version on its log run right after it resolves the rule, with no `await` in between (`stampRunRuleVersion`), and the log entries carry it as `ruleVersion` (`rule v<N>` in the Activity logs). A historical migration item runs through the same handlers.
+
+### Rollback
+
+- **An ordinary save of a rule built from the snapshot alone.** The route validates the revision's snapshot with the save's schema, with the rule's current connections, `enabled` and id, and builds the rule from it as a new rule would be built (`buildIntegrationRule` without the stored rule, keeping the current `createdAt`), so no setting falls back to the stored value: one the snapshot does not have (a `BASELINE` of a rule saved before the setting existed) is cleared or takes its default. It passes the rule to the same `saveRule` path as `POST /api/integrations`: the connection and creation guards, then the save, which records a `ROLLBACK` revision. The guards and the write run with no `await` in between.
+- **Connections and on/off state stay.** Link identity is scoped by connection ([§1](#connection-scoped-identity)), so a restored snapshot never moves a rule with links to other connections, never drops ignored records, and never switches a rule on or off. A rule built from the snapshot that equals the current rule (connections and `enabled` aside, compared after that normalisation) is refused, and nothing is saved.
+- **Mapping signatures replay the change.** Before the save, `initializeMappingSignatures` gives links that have no mapping signatures yet the signatures of the rule as stored now (never the restored ones). At its next sync in each direction, a pair whose stored signatures differ from the rule's (field mappings per target, `@status`, `@priority`, `@assignee`, `@labelTagFilter`; `jiraConfigChanged` / `freshConfigChanged`) writes the affected targets even when its source did not change, exactly as after an edit ([Mapping application and partial delivery](#mapping-application-and-partial-delivery)). The writes record their baselines as usual ([Layer 2](#layer-2-sha-256-state-hashing)), so they are not echoed.
+- **Nothing remote is undone.** A rollback writes only the local rule. Records created or updated under the newer configuration, comments and attachments already copied, transitions already made and pairing artifacts stay as they are. Settings without a signature (title and comment header templates, Jira transition fields and paths, comment, attachment and sub-task options, trigger filters, the schedule) apply only to later processing.
