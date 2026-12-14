@@ -292,7 +292,7 @@ export function migrationPart(api: ApiClient) {
         message: 'Clear all finished, failed and cancelled migration tasks?',
         details: [
           'Removed: ' + atLeast + plural(finished, 'migration task') + ' (completed, failed or cancelled)',
-          'Kept: queued and running tasks, the synced pairs and the records the migrations created'
+          'Kept: queued, running and cancelling tasks, the synced pairs and the records the migrations created'
         ],
         confirmLabel: 'Clear history',
         tone: 'danger'
