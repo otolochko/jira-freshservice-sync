@@ -437,10 +437,16 @@
 
       <section x-show="integrations.length || invalidIntegrations.length" class="glass-card rounded-lg overflow-hidden">
         <div class="px-4 py-3 flex items-center justify-between gap-2">
-          <h2 id="overview-rules-heading" class="text-sm font-semibold text-fg">Sync rules</h2>
+          <h2 id="overview-rules-heading" class="text-sm font-semibold text-fg">
+            <button type="button" @click="toggleOverviewRules()" :aria-expanded="overviewRulesOpen ? 'true' : 'false'" aria-controls="overview-rules-table" class="flex items-center gap-2 cursor-pointer">
+              <i class="icon-chevron-right text-[11px] text-slate-400 transition-transform" :class="overviewRulesOpen ? 'rotate-90' : ''" aria-hidden="true"></i>
+              <span>Sync rules</span>
+              <span class="font-normal text-slate-400 tabular-nums" x-text="integrations.length + invalidIntegrations.length"></span>
+            </button>
+          </h2>
           <button type="button" @click="tab = 'integrations'" class="text-xs text-blue-400 hover:text-blue-300 cursor-pointer">View all →</button>
         </div>
-        <div class="overflow-x-auto" tabindex="0" role="region" aria-labelledby="overview-rules-heading">
+        <div id="overview-rules-table" x-show="overviewRulesOpen" x-cloak class="overflow-x-auto" tabindex="0" role="region" aria-labelledby="overview-rules-heading">
           <table class="w-full text-left text-xs">
             <thead class="bg-slate-900/60 text-slate-400 border-y border-slate-800">
               <tr>
@@ -451,7 +457,7 @@
               </tr>
             </thead>
             <tbody class="divide-y divide-slate-800/60">
-              <template x-for="row in (tab === 'dashboard' ? overviewRules : [])" :key="row.id">
+              <template x-for="row in (tab === 'dashboard' &amp;&amp; overviewRulesOpen ? overviewRules : [])" :key="row.id">
                 <tr class="hover:bg-slate-800/30">
                   <th scope="row" class="px-4 py-2.5 font-medium text-fg">
                     <button type="button" @click="openInboxRule(row.id)" class="text-left break-words max-w-36 lg:max-w-sm hover:underline cursor-pointer" x-text="row.name"></button>

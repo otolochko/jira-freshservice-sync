@@ -29,7 +29,7 @@ const VALUES = [
   'manualSyncError', 'manualSyncIntegrationId', 'manualSyncKey', 'manualSyncSource', 'migrationDetailsModalOpen', 'migrationDiagnosticSearch',
   'migrationDiagnosticTab', 'migrationErrorSearch', 'migrationForm', 'migrationTasks', 'navItems', 'notificationDeleting',
   'notificationEditingId', 'notificationEditorOpen', 'notificationForm', 'notificationLoadError', 'notificationLoading',
-  'notificationRecords', 'notificationSaving', 'notificationTesting', 'notifications', 'notificationsUnreadable',
+  'notificationRecords', 'notificationSaving', 'notificationTesting', 'notifications', 'notificationsUnreadable', 'overviewRulesOpen',
   'paletteActive', 'paletteLinks', 'paletteLinksError', 'paletteLinksLoading', 'paletteQuery', 'paletteSeq', 'paletteShortcut',
   'paletteTimer', 'pollNowBusy', 'pollingIntervalPresets', 'pollingStates', 'previewDraft', 'previewInput', 'previewIntegration', 'previewLoading',
   'previewModalOpen', 'previewResult', 'previewSeq', 'previewSource', 'queueChart', 'queueCounts', 'queueError', 'queueHours',
@@ -82,7 +82,7 @@ const METHODS = [
   'selectJiraProject', 'setAdminAuditFilters', 'setAutoRefresh', 'setChartRange', 'setCommentHeaderMode', 'setCreationDefault', 'setInboxResolveTarget', 'setLinksAttention', 'setLogFilters',
   'setLogView', 'setMaintenancePaused', 'setQueueStatus', 'setTimeZone', 'setUnlinkSuppress', 'showLogRecordInLinks', 'stageWarnings', 'startMigration', 'startReconcile',
   'statusLabel', 'submitLinkForm', 'sweepIntervalOptions', 'syncUrl', 'templateSectionsSnapshot', 'testConnectionById',
-  'testNotification', 'testWizardJql', 'timeZoneName', 'toggleIntegration', 'toggleLink', 'togglePair', 'toggleRevision', 'toggleRun', 'toggleTheme', 'toggleWorkingDay', 'trackLinkJob',
+  'testNotification', 'testWizardJql', 'timeZoneName', 'toggleIntegration', 'toggleLink', 'toggleOverviewRules', 'togglePair', 'toggleRevision', 'toggleRun', 'toggleTheme', 'toggleWorkingDay', 'trackLinkJob',
   'triggerFiltersPayload', 'triggerManualSync', 'unlinkLink', 'unmappedValueOptions', 'userSyncPayload', 'validateTriggerFilters', 'valueMappingOptions', 'viewAllLogs', 'withCurrentIdOption',
   'wizardPayload', 'wizardRequestError', 'wizardSnapshot',
 ];

@@ -106,3 +106,19 @@ test('Overview figures, the heading, the More button and the Activity charts kee
   app.activityMetric = 'chart-runs';
   assert.deepEqual(plain(app.visibleChartCards.map((c: { id: string }) => c.id)), ['chart-runs', 'chart-direction']);
 });
+
+test('Overview Sync rules start collapsed and remember the choice', () => {
+  const stored: Record<string, string> = {};
+  const storage = { getItem: (key: string) => stored[key] ?? null, setItem: (key: string, value: string) => { stored[key] = value; } };
+  const load = () => loadSyncApp(vm.createContext({
+    document: { documentElement: { classList: { contains: () => false } } },
+    window: { location: { origin: 'http://localhost' } }, localStorage: storage, clearTimeout, Headers, URL
+  }));
+  const app = load();
+  assert.equal(app.overviewRulesOpen, false);
+  app.toggleOverviewRules();
+  assert.equal(app.overviewRulesOpen, true);
+  assert.equal(load().overviewRulesOpen, true);
+  app.toggleOverviewRules();
+  assert.equal(load().overviewRulesOpen, false);
+});

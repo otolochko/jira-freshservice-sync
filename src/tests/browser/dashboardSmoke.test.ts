@@ -21,7 +21,7 @@ const RUN_TIMEOUT = { timeout: 300_000 };
 
 /** The tabs in sidebar order, with a text each shows from the seeded database. */
 const TABS: Array<[title: string, seeded: string]> = [
-  ['Overview', 'Hardware requests'],
+  ['Overview', 'Needs attention'],
   ['Inbox', 'SD-2 / #102'],
   ['Sync rules', 'Hardware requests'],
   ['Synced issues', 'SD-3'],
@@ -321,8 +321,13 @@ test('dashboard smoke without a token (ALLOW_INSECURE_LOCAL) over the seeded dat
     await expectClosed(wizard, 'new rule editor');
   });
 
-  await smoke.step(t, 'Overview: chart range and a tooltip on hover', async () => {
+  await smoke.step(t, 'Overview: collapsed Sync rules expand, chart range and a tooltip on hover', async () => {
     await d.gotoTab('Overview');
+    const rulesToggle = main.getByRole('button', { name: /^Sync rules/ });
+    assert.equal(await rulesToggle.getAttribute('aria-expanded'), 'false');
+    assert.equal(await main.getByText('Hardware requests').filter({ visible: true }).count(), 0);
+    await rulesToggle.click();
+    await main.getByText('Hardware requests').filter({ visible: true }).first().waitFor();
     await main.getByRole('group', { name: 'Activity period' }).getByRole('button', { name: exactName('30 days') }).click();
     await smoke.settle();
     const plot = main.getByRole('group', { name: /Use the left and right arrow keys/ }).filter({ visible: true }).first();
@@ -334,7 +339,7 @@ test('dashboard smoke without a token (ALLOW_INSECURE_LOCAL) over the seeded dat
     await until(async () => (await card.innerText()) !== before, 'the chart tooltip');
   });
 
-  await smoke.step(t, 'tab, collapsed rail, theme, chart range, log view and Auto-refresh survive a reload', async () => {
+  await smoke.step(t, 'tab, collapsed rail, theme, chart range, expanded Overview rules, log view and Auto-refresh survive a reload', async () => {
     // Collapsed rail and light theme are still set from the steps before.
     await d.gotoTab('Activity logs');
     await main.getByRole('radiogroup', { name: 'Log view' }).getByRole('radio', { name: exactName('Timeline') }).click();
@@ -351,6 +356,7 @@ test('dashboard smoke without a token (ALLOW_INSECURE_LOCAL) over the seeded dat
     await d.gotoTab('Overview');
     await main.getByRole('group', { name: 'Activity period' }).getByRole('button', { name: exactName('30 days') })
       .and(page.locator('[aria-pressed="true"]')).waitFor();
+    await main.getByText('Hardware requests').filter({ visible: true }).first().waitFor();
     await smoke.settle();
     assert.equal(smoke.requestsOfLoad(load).filter(r => r.path === '/api/session').length, 1, 'one session request after the reload');
   });

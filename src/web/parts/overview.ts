@@ -41,6 +41,14 @@ function ruleStatus(app: App, rule: IntegrationRule): [string, number] {
 
 export function overviewPart() {
   return {
+    /** Whether the Overview Sync rules table is expanded (`localStorage` `syncHub.overviewRulesOpen`); collapsed unless the stored value is `1`. */
+    overviewRulesOpen: (() => { try { return localStorage.getItem('syncHub.overviewRulesOpen') === '1'; } catch (_e) { return false; } })(),
+
+    toggleOverviewRules(): void {
+      this.overviewRulesOpen = !this.overviewRulesOpen;
+      try { localStorage.setItem('syncHub.overviewRulesOpen', this.overviewRulesOpen ? '1' : '0'); } catch (_e) { /* storage unavailable */ }
+    },
+
     /** Match the chart's inclusive UTC days, even if the viewer displays timestamps in local time. */
     openActivityLogs(failedOnly = false): void {
       this.clearLogFilters();
