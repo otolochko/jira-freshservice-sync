@@ -750,6 +750,27 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
   - **Why:** a retained checkpoint alone makes the window grow forever; a "now" checkpoint loses data.
   - **Check:** `src/services/polling/pollingService.ts` Freshworks loop; the partial cursor is set
     only when `lastUpdatedAt - OVERLAP_MS > since`, and the sweep is skipped for that cycle.
+- **A page and a checkpoint belong to the connection they were read from (JFSHD-147):** `isActive` in
+  `pollingService.ts`, checked after every provider await, also requires that the rule still reads the direction's
+  source side from the connection the cycle polls; the enqueue and `completePollingCycle` follow it with no `await`
+  between. It is also checked before a direction's `getOrCreatePollingState`, and the scan re-reads each rule before it
+  uses it (the list is read once per pass): a stale copy would create again the row a save just deleted, seeded at the
+  pass start, and a later first assignment keeps that row (a deleted rule's row even fails on its foreign key). A late failure of the old connection records nothing (no `lastError`, log entry, streak or alert). A save
+  that moves the rule away from a stored connection (`dropWorkOfMovedConnections` in `saveIntegration`) deletes the
+  rule's `PENDING`/`FAILED` `POLL_SYNC` and `MANUAL_SYNC` jobs of that side and that side's `polling_state` row, so the
+  next scan seeds it at now; a first assignment changes neither. A switch between two connections of the same site
+  is a move too: rotate credentials by editing the connection in place.
+  - **Why:** jobs carry only the rule and the record key or id, and the worker resolves the rule's current
+    connection, so an `ABC-1` read from the old site would sync the unrelated `ABC-1` of the new one, and the old
+    site's checkpoint would skip or replay the wrong window. In a `BIDIRECTIONAL` rule the second direction runs on
+    the clients read before the first direction's awaits.
+  - **Known remainder:** moving a *connection* itself to another site with `PUT /api/connections/:id` (allowed
+    without confirmation when it has no links or intents) changes no rule, so a poll in flight, queued discovery jobs
+    and the checkpoint of the old site still apply to records with the same keys on the new site. Disable the rules
+    that use the connection and let their queued jobs drain (a disabled rule's jobs complete without syncing; delete
+    their failed jobs) before moving it.
+  - **Check:** `src/tests/pollingConnectionChange.test.ts` (both directions, the second direction of a bidirectional
+    pass and its checkpoint, a rule disabled, cleared or deleted during another rule's request, a move between pages, a late failure, the save's deletions, a first assignment, the route).
 
 ## 9. Freshworks → Jira field values are shaped by the Jira field schema
 
@@ -1840,7 +1861,7 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
 - **Rule:** a request makes its direction due whatever `nextRunAt` says, and nothing more. The operating hours, the site's
   rate limit (§20) and the maintenance pause (§23) are checked first; the request is consumed only when the direction is
   taken, after those checks and before the first provider call, and put back when that cycle is abandoned without
-  `completePollingCycle` or `failPollingCycle` (a pause that starts, a rule disabled or redirected during it; the next
+  `completePollingCycle` or `failPollingCycle` (a pause that starts, a rule disabled, redirected or moved to another connection during it (§8); the next
   scan drops the key again if the rule no longer polls the direction, and `stop()` is not undone). Otherwise the
   operator's request is lost while `next_run_at` is unchanged. The route refuses up front what the scan would otherwise
   hold silently: 409 while paused, for a disabled rule, without clients, when a connection of the rule cannot be read
