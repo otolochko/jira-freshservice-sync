@@ -99,8 +99,10 @@ test('integration lifecycle: create, read, list, update keeps id and createdAt, 
   const f = await fixture();
   try {
     const connections = addConnections(f.db);
+    const beforeCreate = Date.now();
     const created = await f.app.inject({ method: 'POST', url: '/api/integrations', headers: admin,
       payload: { id: 'cycle', name: 'First', jiraProjectKey: 'CYC', jiraIssueType: 'Task', ...connections } });
+    const afterCreate = Date.now();
     assert.equal(created.statusCode, 200);
     const rule = created.json().integration;
     assert.equal(rule.id, 'cycle');
@@ -111,9 +113,14 @@ test('integration lifecycle: create, read, list, update keeps id and createdAt, 
     assert.equal(fetched.statusCode, 200);
     assert.equal(fetched.json().id, 'cycle');
     assert.equal(fetched.json().name, 'First');
-    // The create response carries an ISO timestamp; storage returns SQLite's format. Both name the same instant.
+    // The create response carries the ISO timestamp taken in JavaScript; storage returns SQLite's CURRENT_TIMESTAMP,
+    // taken a moment later and cut to whole seconds, so the two can name different seconds. Both are taken during the
+    // request; the stored one can read up to a second earlier than its start.
     const createdAt = fetched.json().createdAt;
-    assert.equal(Date.parse(createdAt.replace(' ', 'T') + 'Z'), Math.floor(Date.parse(rule.createdAt) / 1000) * 1000);
+    const stored = Date.parse(createdAt.replace(' ', 'T') + 'Z');
+    assert.ok(Math.floor(beforeCreate / 1000) * 1000 <= stored && stored <= afterCreate, `${createdAt} outside the request`);
+    const responded = Date.parse(rule.createdAt);
+    assert.ok(beforeCreate <= responded && responded <= afterCreate, `${rule.createdAt} outside the request`);
 
     const list = (await f.app.inject({ url: '/api/integrations', headers: admin })).json().integrations;
     assert.deepEqual(list.map((item: any) => item.id), ['cycle']);
