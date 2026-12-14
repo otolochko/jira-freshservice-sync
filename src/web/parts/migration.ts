@@ -76,12 +76,9 @@ export function migrationPart(api: ApiClient) {
       return this.selectedMigrationTask?.diagnostics || [];
     },
 
-    /** Whether the history lists a task that is neither running nor pending (the Clear Finished button). */
+    /** Whether the history lists a task that `POST /api/migration/clear` removes: completed, failed or cancelled (the Clear Finished button). */
     get hasFinishedMigrationTasks(): boolean {
-      return this.migrationTasks.some(t => {
-        const status: string = t.status;
-        return status !== 'RUNNING' && status !== 'PENDING';
-      });
+      return this.migrationTasks.some(t => t.status === 'COMPLETED' || t.status === 'FAILED' || t.status === 'CANCELLED');
     },
 
     /** The items of a task neither succeeded nor failed, never below 0; a missing count reads as 0. */

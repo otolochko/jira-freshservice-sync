@@ -343,7 +343,7 @@ test('the task list and the details dialog read progress, skipped counts, diagno
   assert.equal(app.migrationSkippedItems({ processedItems: 1, successItems: 4, failedItems: 2 }), 0);
   assert.equal(app.migrationSkippedItems({}), 0);
 
-  // Clear Finished shows once a task is neither running nor pending.
+  // Clear Finished shows once a task is completed, failed or cancelled (what POST /api/migration/clear removes).
   app.migrationTasks = [];
   assert.equal(app.hasFinishedMigrationTasks, false);
   app.migrationTasks = [{ ...migrationTask, status: 'RUNNING' }];
@@ -364,6 +364,42 @@ test('the task list and the details dialog read progress, skipped counts, diagno
   assert.deepEqual(visibleText(context, errors), ['Freshworks listing failed: HTTP 500']);
   app.migrationErrorSearch = 'timed out ';
   assert.deepEqual(visibleText(context, errors), [], 'the filter text is not trimmed');
+});
+
+test('the task actions follow the server: Cancel only for a running task, Delete for every other, Clear Finished for what the clear removes', () => {
+  // The server cancels only a task this process runs (404 otherwise), deletes every task but a RUNNING one (409) and
+  // clears COMPLETED, FAILED and CANCELLED. No code writes QUEUED (tasks start RUNNING); a stored QUEUED row can only be
+  // deleted (JFSHD-166).
+  const { app, context } = dashboard();
+  app.integrations = [rule];
+  const cancel = find(a => a['@click'] === 'cancelMigration(task.id)');
+  const remove = find(a => a['@click'] === 'deleteMigrationTask(task.id)');
+  const removeInDetails = find(a => a['@click'] === 'deleteMigrationTask(migrationTask.id)');
+  const clear = find(a => a['@click'] === 'clearMigrationHistory()');
+  const shown = (button: Node, scope: Record<string, unknown> = {}) => Boolean(evaluate(context, button.attribs!['x-show'], scope));
+
+  const expected: Record<string, { cancel: boolean; finished: boolean }> = {
+    RUNNING: { cancel: true, finished: false },
+    QUEUED: { cancel: false, finished: false },
+    COMPLETED: { cancel: false, finished: true },
+    FAILED: { cancel: false, finished: true },
+    CANCELLED: { cancel: false, finished: true },
+  };
+  for (const [status, { cancel: cancellable, finished }] of Object.entries(expected)) {
+    for (const kind of ['MIGRATION', 'RECONCILE']) {
+      const task = { ...(kind === 'RECONCILE' ? reconcileTask : migrationTask), status };
+      const label = `${kind} ${status}`;
+      assert.equal(shown(cancel, { task }), cancellable, `${label}: Cancel in the list`);
+      assert.equal(shown(remove, { task }), !cancellable, `${label}: Delete in the list`);
+      app.openMigrationDetails(task);
+      assert.equal(shown(removeInDetails), !cancellable, `${label}: Delete Task in the details dialog`);
+      app.migrationTasks = [task];
+      assert.equal(app.hasFinishedMigrationTasks, finished, `${label}: hasFinishedMigrationTasks`);
+      assert.equal(shown(clear), finished, `${label}: Clear Finished`);
+    }
+  }
+  app.migrationTasks = [{ ...migrationTask, status: 'QUEUED' }, { ...migrationTask, status: 'RUNNING' }];
+  assert.equal(shown(clear), false, 'queued and running tasks are kept by the clear');
 });
 
 test('a reconcile task never loads into the migration form, and deleting it says the links it made stay', async () => {

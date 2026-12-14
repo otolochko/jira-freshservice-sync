@@ -225,7 +225,7 @@ Stops an in-progress background migration task.
   ```
 
 ### 2.5. Delete Migration Task
-Deletes a migration task history record from SQLite. The deletion endpoint does not cancel execution or enforce a finished status: cancel and wait for in-flight work before deleting an active task.
+Deletes a migration task history record from SQLite. Any task that is not `RUNNING` can be deleted; a `RUNNING` one is refused with 409 (`Cannot delete a running migration task; cancel it first`), so cancel it and wait for it to finish first.
 
 * **Method**: `DELETE` or `POST`
 * **Path**: `/api/migration/tasks/:id` (or `/api/migration/tasks/:id/delete`)
