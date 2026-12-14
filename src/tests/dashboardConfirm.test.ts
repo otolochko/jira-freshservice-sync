@@ -265,7 +265,7 @@ test('restoring a rule revision says what it keeps and that it does not undo wri
   assert.equal(request.tone, undefined, 'the default tone: a restore is an ordinary save, nothing is deleted');
   assert.deepEqual(request.details, [
     'Restores the mappings, filters and options of v2',
-    'Keeps the current connections and on/off state (disabled)',
+    'Keeps the current connections, config slug and on/off state (disabled)',
     'Writes nothing to Jira or Freshworks and does not undo changes already made there',
     'Synced pairs whose field, status, priority or user mappings differ are sent again when each is next synced; template and transition changes affect only later writes',
     'Saved as a new version (v5); the history is kept',

@@ -92,7 +92,7 @@ const GETTERS = [
   'maintenanceSince', 'manualSyncIntegrations', 'migrationInProgress', 'notificationBusy', 'notificationRoutingHint', 'notificationRuleOptions', 'notificationSettingsDirty', 'notificationWebhookHint',
   'notificationWebhookPlaceholder', 'overviewRules', 'paletteGroups', 'paletteItems', 'pollingIntervalOptions', 'queueRangeLabel', 'reconcileBlocked', 'runSuccess', 'schedulePreview', 'scheduleTimeZoneError', 'timeZoneToggleLabel',
   'wizardCreateMeta', 'wizardFreshClosedStatusOptions', 'wizardFreshDepartmentOptions', 'wizardFreshGroupOptions', 'wizardFreshName', 'wizardFreshPlatform',
-  'wizardFreshTicketTypeOptions', 'wizardFreshTicketTypeUnavailable', 'wizardJqlTest', 'wizardWarnings',
+  'wizardFreshTicketTypeOptions', 'wizardFreshTicketTypeUnavailable', 'wizardJqlTest', 'wizardSlugError', 'wizardWarnings',
 ];
 const ACCESSORS = ['activeSweepChoice'];
 

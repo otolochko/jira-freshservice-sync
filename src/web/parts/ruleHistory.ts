@@ -5,14 +5,14 @@ import type { IntegrationRevision, IntegrationRevisionsPage, IntegrationRule, Re
 const RULE_HISTORY_PAGE_SIZE = 20;
 
 const KIND_LABELS: Record<RevisionKind, string> = {
-  BASELINE: 'Baseline', CREATE: 'Create', UPDATE: 'Update', IMPORT: 'Import', ROLLBACK: 'Restore', DELETE: 'Delete'
+  BASELINE: 'Baseline', CREATE: 'Create', UPDATE: 'Update', IMPORT: 'Import', APPLY: 'Apply', ROLLBACK: 'Restore', DELETE: 'Delete'
 };
 
 /**
  * The History dialog of a sync rule (`<dialog x-ref="ruleHistoryDialog">`, opened with showModal(), no watcher): its
  * revisions newest first (GET /api/integrations/:id/revisions) with the changes of each, older pages, and Restore of an
  * earlier revision (POST .../revisions/:version/rollback) after a confirmation. A restore is an ordinary save of the
- * rule: it keeps the current connections and on/off state and writes nothing to Jira or Freshworks.
+ * rule: it keeps the current connections, config slug and on/off state and writes nothing to Jira or Freshworks.
  */
 export function ruleHistoryPart(api: ApiClient) {
   return {
@@ -146,7 +146,7 @@ export function ruleHistoryPart(api: ApiClient) {
         message: 'Restore version ' + revision.version + ' of ' + rule.name + '?',
         details: [
           'Restores the mappings, filters and options of v' + revision.version,
-          'Keeps the current connections and on/off state (' + (rule.enabled ? 'enabled' : 'disabled') + ')',
+          'Keeps the current connections, config slug and on/off state (' + (rule.enabled ? 'enabled' : 'disabled') + ')',
           'Writes nothing to Jira or Freshworks and does not undo changes already made there',
           'Synced pairs whose field, status, priority or user mappings differ are sent again when each is next synced; template and transition changes affect only later writes',
           'Saved as a new version' + (current !== null ? ' (v' + (current + 1) + ')' : '') + '; the history is kept'

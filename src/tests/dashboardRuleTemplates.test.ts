@@ -51,7 +51,7 @@ test('template picker is shown for new rules only (not for a copy of a rule) and
 
 test('applyRuleTemplate overwrites rule sections but keeps identity fields', () => {
   const { app } = dashboard();
-  app.wizardForm = { name: 'Mine', jiraProjectKey: 'ABC', jiraIssueType: 'Task', direction: 'BIDIRECTIONAL',
+  app.wizardForm = { name: 'Mine', slug: 'mine', jiraProjectKey: 'ABC', jiraIssueType: 'Task', direction: 'BIDIRECTIONAL',
     statusMappings: [], priorityMappings: [], fieldMappings: [], triggerFilters: {} };
   app.wizardTemplateSnapshot = app.templateSectionsSnapshot();
   app.jiraIssueTypes = [{ id: '1', name: 'incident' }];
@@ -62,6 +62,7 @@ test('applyRuleTemplate overwrites rule sections but keeps identity fields', () 
       triggerFilters: { jiraFilters: [{ field: 'labels', operator: 'CONTAINS', value: 'x' }] } },
   });
   assert.equal(app.wizardForm.name, 'Mine');
+  assert.equal(app.wizardForm.slug, 'mine');
   assert.equal(app.wizardForm.jiraProjectKey, 'ABC');
   assert.equal(app.wizardForm.direction, 'JIRA_TO_FRESH');
   assert.equal(app.wizardForm.freshTicketType, 'Incident');

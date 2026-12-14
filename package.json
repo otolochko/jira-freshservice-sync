@@ -4,6 +4,9 @@
   "type": "module",
   "description": "Self-hosted scheduled two-way sync between Jira and Freshservice / Freshdesk",
   "main": "dist/server.js",
+  "bin": {
+    "sync-hub": "dist/cli/syncHub.js"
+  },
   "scripts": {
     "build": "npm run build:css && npm run build:web && tsc -p tsconfig.json",
     "build:web": "tsc --noEmit -p src/web/tsconfig.json && node scripts/build-web.mjs",

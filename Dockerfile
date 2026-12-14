@@ -43,6 +43,7 @@ COPY src/types ./src/types
 COPY src/db ./src/db
 COPY src/routes ./src/routes
 COPY src/services ./src/services
+COPY src/cli ./src/cli
 RUN npx tsc -p tsconfig.build.json
 
 # Production runtime image

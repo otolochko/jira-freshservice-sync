@@ -326,6 +326,74 @@ test('wizardPayload is the save body: editor-only row fields stripped, filters t
   assert.equal(d.app.wizardForm.statusMappings[0]._auto, true, 'the form keeps its editor fields');
 });
 
+// --- Config slug (JFSHD-165) ---------------------------------------------------
+
+test('the config slug: a rule without one opens and closes clean, the save trims it and sends null when blank, a change is General', async () => {
+  // A rule without a slug: absent, '', spaces and null are all the same no-slug, sent as null (which keeps it removed).
+  const d = dashboard({ answer: false });
+  d.app.openWizardEdit(savedRule());
+  await flush();
+  assert.equal('slug' in d.app.wizardForm, false);
+  assert.equal(d.app.wizardPayload().slug, null);
+  for (const value of ['', '   ', null]) {
+    d.app.wizardForm.slug = value;
+    assert.equal(d.app.isWizardDirty(), false, JSON.stringify(value));
+    assert.equal(d.app.wizardPayload().slug, null, JSON.stringify(value));
+  }
+  await d.app.requestCloseWizard();
+  assert.equal(d.asked.length, 0);
+  assert.equal(d.app.wizardOpen, false);
+  d.app.openWizardNew();
+  assert.equal(d.app.wizardPayload().slug, null);
+  assert.equal(d.app.isWizardDirty(), false);
+
+  // A rule with a slug: spaces around it are no change; clearing it is a change of the General stage and sends null.
+  d.app.openWizardEdit({ ...savedRule(), slug: 'service-desk' });
+  assert.equal(d.app.wizardPayload().slug, 'service-desk');
+  d.app.wizardForm.slug = '  service-desk ';
+  assert.equal(d.app.isWizardDirty(), false);
+  assert.equal(d.app.wizardPayload().slug, 'service-desk');
+  d.app.wizardForm.slug = ' ';
+  assert.equal(d.app.isWizardDirty(), true);
+  assert.equal(d.app.wizardPayload().slug, null);
+  await d.app.requestCloseWizard();
+  assert.deepEqual(d.asked[0].details, ['Changed: General & direction']);
+
+  // The save sends the trimmed slug, and a blank one as null.
+  for (const [typed, sent] of [[' it-desk  ', 'it-desk'], ['   ', null]]) {
+    const s = dashboard();
+    s.app.openWizardEdit({ ...savedRule(), slug: 'service-desk' });
+    s.app.wizardForm.slug = typed;
+    await s.app.saveWizardIntegration();
+    const [post] = s.requests.filter(r => r.method === 'POST');
+    assert.equal(post.url, '/api/integrations');
+    assert.equal(post.body.slug, sent, JSON.stringify(typed));
+    assert.equal(s.app.wizardForm.slug, typed, 'the form keeps what was typed');
+  }
+});
+
+test('the config slug hint follows the server\'s format without blocking the input; a refused slug opens the General stage', () => {
+  const { app } = dashboard();
+  app.openWizardEdit(savedRule());
+  for (const value of [undefined, null, '', '  ', 'a', '0', 'it-service-desk', ' it-desk ', 'a'.repeat(64), 'a--b']) {
+    app.wizardForm.slug = value;
+    assert.equal(app.wizardSlugError, '', JSON.stringify(value));
+  }
+  for (const value of ['IT-desk', '-desk', 'desk-', 'it desk', 'it_desk', 'a'.repeat(65)]) {
+    app.wizardForm.slug = value;
+    assert.match(app.wizardSlugError, /^Not a valid slug: use 1 to 64 lower-case letters, digits and hyphens/, value);
+    assert.equal(app.wizardForm.slug, value, 'never changed by the check');
+  }
+  for (const err of [
+    { error: 'The slug "it-desk" is already used by the integration rule "Other"' },
+    { error: 'Invalid request body', details: { fields: { slug: ['slug takes 1 to 64 lowercase letters, digits and hyphens'] } } },
+  ]) {
+    app.wizardTab = 'fields';
+    app.wizardRequestError(err, 'x');
+    assert.equal(app.wizardTab, 'general', err.error);
+  }
+});
+
 test('the browser closing a dirty editor by itself (a repeated Esc in Chrome) shows it again and asks', async () => {
   const d = dashboard({ answer: false });
   const dialog = fakeDialog();
@@ -364,12 +432,13 @@ test('the browser closing a dirty editor by itself (a repeated Esc in Chrome) sh
 
 // --- Duplicate -------------------------------------------------------------------
 
-test('Duplicate opens a disabled copy without id or timestamps, named "(copy)", with the rest of the rule', async () => {
+test('Duplicate opens a disabled copy without id, timestamps or slug, named "(copy)", with the rest of the rule', async () => {
   const d = dashboard();
-  const item = savedRule();
+  const item = { ...savedRule(), slug: 'service-desk' };
   d.app.openWizardDuplicate(item);
   const form = d.app.wizardForm;
-  for (const key of ['id', 'createdAt', 'updatedAt']) assert.equal(key in form, false, key + ' removed, not emptied');
+  // The slug is unique (JFSHD-165): a copy that kept it would be refused with 409.
+  for (const key of ['id', 'createdAt', 'updatedAt', 'slug']) assert.equal(key in form, false, key + ' removed, not emptied');
   assert.equal(form.name, 'Service desk (copy)');
   assert.equal(form.enabled, false);
   assert.equal(d.app.wizardDuplicate, true);
@@ -381,6 +450,7 @@ test('Duplicate opens a disabled copy without id or timestamps, named "(copy)", 
   assert.equal(item.statusMappings[0].jiraStatus, 'Done', 'a deep copy: the original rule is untouched');
   assert.equal(item.id, 'r1');
   assert.equal(item.name, 'Service desk');
+  assert.equal(item.slug, 'service-desk');
   form.statusMappings[0].jiraStatus = 'Done';
   assert.equal(d.app.isWizardDirty(), false, 'the copy itself is the baseline');
 
@@ -389,7 +459,7 @@ test('Duplicate opens a disabled copy without id or timestamps, named "(copy)", 
   const [post] = d.requests.filter(r => r.method === 'POST');
   assert.equal(post.url, '/api/integrations');
   for (const key of ['id', 'createdAt', 'updatedAt']) assert.equal(key in post.body, false, key + ' not sent');
-  assert.deepEqual([post.body.name, post.body.enabled], ['Service desk (copy)', false]);
+  assert.deepEqual([post.body.name, post.body.enabled, post.body.slug], ['Service desk (copy)', false, null]);
   assert.equal(d.app.wizardOpen, false);
 
   // Opening another rule or a new one is no copy.
@@ -450,6 +520,31 @@ test('markup: the title and template picker of a copy, and the Duplicate button 
   const rowStart = html.indexOf('@click="openWizardDuplicate(item)"');
   assert.match(html.slice(rowStart, html.indexOf('</button>', rowStart)), /<i class="icon-copy text-xs" aria-hidden="true"><\/i>\s*<span>Duplicate<\/span>/);
   assert.match(readFileSync('public/vendor/lucide/lucide.css', 'utf8'), /\.icon-copy:/);
+});
+
+test('markup: the optional config slug input sits right after the rule name in the General stage, labelled and described', () => {
+  const all = tags();
+  const name = all.findIndex(t => t.name === 'input' && t.attrs['x-model'] === 'wizardForm.name');
+  const slug = all.findIndex(t => t.name === 'input' && t.attrs['x-model'] === 'wizardForm.slug');
+  assert.ok(name > 0 && slug > name);
+  assert.equal(all.filter(t => t.attrs['x-model'] === 'wizardForm.slug').length, 1);
+  assert.deepEqual(all.slice(name + 1, slug).map(t => [t.name, t.attrs.for ?? null]), [['div', null], ['label', 'wizard-slug'], ['span', null]],
+    'no other control between the name and the slug');
+  const input = all[slug];
+  assert.equal(input.inDialog, 'wizard-dialog');
+  assert.deepEqual([input.attrs.id, input.attrs.type, input.attrs.maxlength, input.attrs.placeholder, input.attrs['aria-describedby']],
+    ['wizard-slug', 'text', '64', 'e.g. it-service-desk', 'wizard-slug-help']);
+  assert.match(input.attrs.class, /\bfont-mono\b/);
+  assert.equal(input.attrs[':aria-invalid'], "wizardSlugError ? 'true' : 'false'");
+  assert.equal('required' in input.attrs, false, 'optional');
+  const help = all[slug + 1];
+  assert.deepEqual([help.name, help.attrs.id], ['p', 'wizard-slug-help']);
+  assert.match(help.attrs['x-text'], /^wizardSlugError \|\| '.*sync-hub config apply and POST \/api\/integrations\/apply find the rule by it/);
+  assert.match(html, /<label for="wizard-slug"[^>]*>Config slug <span[^>]*>\(optional\)<\/span><\/label>/);
+  // In the General stage: after its container opens and before the next stage's.
+  const at = html.indexOf('x-model="wizardForm.slug"');
+  assert.ok(html.indexOf(`x-show="wizardTab === 'general'"`) < html.indexOf('x-model="wizardForm.name"'));
+  assert.ok(html.indexOf('x-model="wizardForm.name"') < at && at < html.indexOf(`x-show="wizardTab === 'features'"`));
 });
 
 test('the wizard close expressions: Esc asks only when it can be cancelled, a click inside the panel does nothing, "Open connections" switches tab only after a yes', async () => {

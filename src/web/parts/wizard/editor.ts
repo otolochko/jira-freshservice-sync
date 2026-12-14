@@ -357,13 +357,15 @@ export function wizardEditorPart(api: ApiClient) {
     /**
      * Opens the editor on a copy of a rule, normalised like an edit: a new rule (no id or timestamps, so the save creates
      * one) named "<name> (copy)" and disabled, with the same connections, project, mappings and filters. Ignored records
-     * belong to the original rule and are not copied.
+     * belong to the original rule and are not copied, and neither is the config slug: it is unique, so the copy's save
+     * would be refused.
      */
     openWizardDuplicate(item: IntegrationRule): void {
       this.openWizardEdit(item);
       delete this.wizardForm.id;
       delete this.wizardForm.createdAt;
       delete this.wizardForm.updatedAt;
+      delete this.wizardForm.slug;
       this.wizardForm.name = `${item.name} (copy)`;
       this.wizardForm.enabled = false;
       this.wizardDuplicate = true;

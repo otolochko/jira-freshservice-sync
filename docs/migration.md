@@ -359,7 +359,72 @@ Imports external configuration directly into integration rules (saved disabled).
 
 ### Sync Hub export/import
 
-Rules can also be moved between Sync Hub instances in the product's own format (`GET /api/integrations/export`, `GET /api/integrations/:id/export`, `POST /api/integrations/import`; see the [API Reference](api-reference.md)). The file is `{ "format": "jira-fresh-sync-hub/integrations", "version": 1, "exportedAt", "integrations": [...] }`. Ids, timestamps and connection IDs are not exported (connections are instance-specific). Imported rules always get new ids, no connections, and are saved disabled (`enabled: false`), the same policy as the external importer; assign a Jira and a Freshworks connection and enable each one after review. The whole file is validated first, so an invalid item imports nothing.
+Rules can also be moved between Sync Hub instances in the product's own format (`GET /api/integrations/export`, `GET /api/integrations/:id/export`, `POST /api/integrations/import`; see the [API Reference](api-reference.md)). The file is `{ "format": "jira-fresh-sync-hub/integrations", "version": 1, "exportedAt", "integrations": [...] }`. Ids, timestamps and connection IDs are not exported (connections are instance-specific); each rule's slug and the names of its connections are, for [declarative apply](#declarative-apply-config-as-code). Imported rules always get new ids, no connections, and are saved disabled (`enabled: false`), the same policy as the external importer; assign a Jira and a Freshworks connection and enable each one after review. Import keeps the slugs and refuses a slug that a stored rule already has. The whole file is validated first, so an invalid item imports nothing.
+
+### Declarative apply (config as code)
+
+Rules can be kept in Git and applied to an instance (JFSHD-165). `POST /api/integrations/apply` creates or updates the rules of an export file, matched by their config slug, all or nothing; `POST /api/integrations/apply/dry-run` returns the same plan without saving ([API Reference](api-reference.md#post-apiintegrationsapply)). The [`sync-hub` CLI](tools-and-scripts.md#5-sync-hub-cli) wraps both for scripts and CI. Rules and limits: [Project Pitfalls §41](project-pitfalls.md#41-declarative-apply-matches-by-slug-builds-from-the-file-alone-and-saves-all-or-nothing).
+
+* **Slugs**: apply matches each rule of the file with the stored rule of the same `slug`, never by id or name. Set a slug on every rule before exporting it (apply refuses a file in which a rule has none): **Config slug** in the rule editor ([Configuration §4](configuration.md#4-setup-wizard-dashboard-ui)) or `slug` in `POST /api/integrations`. A slug that no stored rule has creates a rule, so before the first apply give the rules that already exist on the target the same slugs; otherwise apply creates a disabled copy next to each.
+* **Connections by name**: the export names each rule's connections (`jiraConnectionName`, `freshConnectionName`), and apply assigns the connection of that name and type. Give the connections of both instances the same names, each name used by one connection of its type. A rule without a name keeps its connections; a new rule then has none.
+* **Whole rules**: each rule is built from the file alone, so a setting the file leaves out takes its default, not the stored value. Edit an exported file rather than writing partial rules.
+* **What apply never does**: delete a rule missing from the file, enable or disable a rule (the file's `enabled` is ignored and a new rule is created disabled; enable it on the instance after review), or write to Jira or Freshworks.
+* **Site-specific values**: mappings are copied as they are. Custom field ids (`customfield_10050`, `cf_jira_key`), Jira account ids, Freshworks agent, group and department ids, ticket types and Jira status and priority names must be the same on both instances. When staging and production use different sites, check that these match, or keep one file per instance; the [rule preview](sync-engine.md#rule-preview-dry-run) on the target shows what a rule would write before it is enabled.
+
+Workflow, staging → Git → production:
+
+1. Change and test the rules on the staging instance.
+2. Export them: `sync-hub config export rules.json` (with `SYNC_HUB_URL` and `MANAGEMENT_API_TOKEN` of staging). The file has no `exportedAt`, so a commit shows only real changes. Commit it in a pull request.
+3. On the pull request, CI runs `sync-hub config diff rules.json` against production. Exit code `0` means no changes, `2` changes (the plan is printed), `1` an error or a rule that cannot be applied.
+4. After the merge, CI runs `sync-hub config apply rules.json` against production. Each created or updated rule records an `APPLY` revision, which the rule's **History** shows and can restore ([Sync Engine §18](sync-engine.md#18-rule-history-and-rollback)).
+
+A GitHub Actions example with the published image (use the version the instance runs; inside the container the CLI is `/app/dist/cli/syncHub.js`). `SYNC_HUB_URL` is a repository variable with the production URL, which the runner must reach over HTTPS ([Deployment](deployment.md#network-exposure-ssh-tunneling-and-tls)). There is no read-only token: the dry run takes the full management token, so a job that can run `diff` can also apply, or call any other management route. A `pull_request` workflow runs the workflow file of the pull request's branch, so anyone who can push a branch to the repository can change what the diff job does with the token (pull requests from forks get no secrets). Keep `MANAGEMENT_API_TOKEN` as a secret of a GitHub environment (here `production`) that both jobs use, with required reviewers: every plan and every apply then waits for an approval. Leave the diff job without the environment only when everyone with write access may change the production rules anyway.
+
+```yaml
+name: sync-hub-config
+on:
+  pull_request:
+    paths: [rules.json]
+  push:
+    branches: [main]
+    paths: [rules.json]
+
+env:
+  IMAGE: ghcr.io/otolochko/jira-freshservice-sync:X.Y.Z   # the version the instance runs
+  SYNC_HUB_URL: ${{ vars.SYNC_HUB_URL }}
+
+jobs:
+  diff:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    environment: production   # holds the token; required reviewers approve each run
+    env:
+      MANAGEMENT_API_TOKEN: ${{ secrets.MANAGEMENT_API_TOKEN }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Plan
+        run: |
+          status=0
+          docker run --rm -e SYNC_HUB_URL -e MANAGEMENT_API_TOKEN -v "$PWD:/work" -w /work "$IMAGE" \
+            node /app/dist/cli/syncHub.js config diff rules.json || status=$?
+          # 2 means the file changes the rules: the plan is above, the job passes.
+          if [ "$status" -eq 2 ]; then echo "::notice::rules.json changes the production rules"; exit 0; fi
+          exit "$status"
+  apply:
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    environment: production
+    env:
+      MANAGEMENT_API_TOKEN: ${{ secrets.MANAGEMENT_API_TOKEN }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Apply
+        run: |
+          docker run --rm -e SYNC_HUB_URL -e MANAGEMENT_API_TOKEN -v "$PWD:/work" -w /work "$IMAGE" \
+            node /app/dist/cli/syncHub.js config apply rules.json
+```
+
+Without Docker, build the CLI in a checkout of this repository at the instance's version (`npm ci && npm run build`) and run `node dist/cli/syncHub.js config diff path/to/rules.json` there.
 
 ---
 

@@ -13,6 +13,7 @@ type RuleSetting = Exclude<keyof IntegrationRule, 'id' | 'createdAt' | 'updatedA
 export const RULE_FIELD_LABELS: Record<RuleSetting, string> = {
   enabled: 'Enabled',
   name: 'Rule name',
+  slug: 'Config slug',
   jiraConnectionId: 'Jira connection',
   freshConnectionId: 'Freshworks connection',
   jiraProjectKey: 'Jira project',
@@ -127,6 +128,7 @@ export function revisionSummary(kind: RevisionKind, changes: RuleChange[] | null
     case 'BASELINE': return 'Recorded at upgrade';
     case 'CREATE': return 'Created';
     case 'IMPORT': return 'Imported';
+    case 'APPLY': return changes?.length ? `Applied: ${changes.map(change => change.label).join(', ')}` : 'Applied';
     case 'DELETE': return 'Deleted';
     case 'ROLLBACK': return `Rolled back to v${restoredVersion}`;
     case 'UPDATE':

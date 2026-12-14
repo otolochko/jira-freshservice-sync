@@ -205,6 +205,56 @@ test('ignored_records is created on an existing database without a schema versio
   });
 });
 
+test('integrations.slug and its partial unique index are added to an existing database without a schema version change (JFSHD-165)', () => {
+  const fresh = new AppDatabase(':memory:');
+  try { assert.ok(indexNames((fresh as any).db).includes('idx_integrations_slug'), 'a new database has the index'); } finally { fresh.close(); }
+
+  withTempDb(file => {
+    const initial = new AppDatabase(file);
+    for (const id of ['a', 'b', 'c']) {
+      initial.saveIntegration({ id, name: id.toUpperCase(), enabled: false, jiraProjectKey: 'P', jiraIssueType: 'Task', direction: 'BIDIRECTIONAL', conflictResolution: 'LAST_WINS', fieldMappings: [] } as any);
+    }
+    initial.close();
+    // A database from before slugs: no column, no index.
+    const raw = new Database(file);
+    raw.exec('DROP INDEX idx_integrations_slug');
+    raw.exec('ALTER TABLE integrations DROP COLUMN slug');
+    raw.close();
+
+    const migrated = new AppDatabase(file);
+    try {
+      const h: Database.Database = (migrated as any).db;
+      assert.equal(h.pragma('user_version', { simple: true }), 3);
+      assert.ok((h.prepare('PRAGMA table_info(integrations)').all() as Array<{ name: string }>).some(c => c.name === 'slug'));
+      const index = (h.prepare('PRAGMA index_list(integrations)').all() as Array<{ name: string; unique: number; partial: number }>)
+        .find(entry => entry.name === 'idx_integrations_slug');
+      assert.deepEqual([index?.unique, index?.partial], [1, 1], 'unique and partial');
+      assert.deepEqual((h.prepare('PRAGMA index_info(idx_integrations_slug)').all() as Array<{ name: string }>).map(c => c.name), ['slug']);
+      // Rows without a slug (every old row) never collide.
+      assert.deepEqual(h.prepare('SELECT COUNT(*) AS n FROM integrations WHERE slug IS NULL').get(), { n: 3 });
+      assert.equal(migrated.getIntegration('a')!.slug, undefined);
+      assert.equal(migrated.findIntegrationBySlug('desk'), null);
+
+      migrated.saveIntegration({ ...migrated.getIntegration('a')!, slug: 'desk' });
+      migrated.saveIntegration({ ...migrated.getIntegration('b')!, slug: 'ops' });
+      assert.deepEqual(migrated.findIntegrationBySlug('desk'), { id: 'a', name: 'A' });
+      // Two rows with the same slug violate the index, through the query layer and in raw SQL.
+      assert.throws(() => migrated.saveIntegration({ ...migrated.getIntegration('c')!, slug: 'desk' }), /UNIQUE constraint failed/);
+      assert.throws(() => h.prepare("UPDATE integrations SET slug = 'desk' WHERE id = 'b'").run(), /UNIQUE constraint failed/);
+      assert.deepEqual([migrated.getIntegration('b')!.slug, migrated.getIntegration('c')!.slug], ['ops', undefined]);
+      h.prepare("UPDATE integrations SET slug = NULL WHERE id = 'b'").run();
+      assert.deepEqual(h.prepare('SELECT COUNT(*) AS n FROM integrations WHERE slug IS NULL').get(), { n: 2 });
+    } finally { migrated.close(); }
+
+    const reopened = new AppDatabase(file);
+    try {
+      assert.equal(reopened.getIntegration('a')!.slug, 'desk', 'reopening keeps the slug');
+      assert.ok(indexNames((reopened as any).db).includes('idx_integrations_slug'));
+    } finally { reopened.close(); }
+    assert.equal(userVersion(file), 3);
+  });
+});
+
 test('technical signature setting migrates legacy rules and persists disabled values', () => {
   withTempDb(file => {
     const initial = new AppDatabase(file);

@@ -69,8 +69,8 @@ test('every non-GET route is either audited or listed as read-only, and both lis
     assert.deepEqual(unlisted, [], 'add the route to AUDITED_ROUTES or READ_ONLY_POSTS in src/services/http/adminAudit.ts');
     const stale = [...Object.keys(AUDITED_ROUTES), ...READ_ONLY_POSTS].filter(route => !mutations.includes(route));
     assert.deepEqual(stale, []);
-    assert.deepEqual([...READ_ONLY_POSTS].sort(), ['POST /connections/:id/test', 'POST /integrations/:id/preview', 'POST /integrations/auto-map',
-      'POST /integrations/preview-draft', 'POST /jira/jql/test', 'POST /migration/dry-run', 'POST /notifications/:id/test', 'POST /notifications/test']);
+    assert.deepEqual([...READ_ONLY_POSTS].sort(), ['POST /connections/:id/test', 'POST /integrations/:id/preview', 'POST /integrations/apply/dry-run',
+      'POST /integrations/auto-map', 'POST /integrations/preview-draft', 'POST /jira/jql/test', 'POST /migration/dry-run', 'POST /notifications/:id/test', 'POST /notifications/test']);
   } finally { await f.close(); }
 });
 
@@ -190,6 +190,42 @@ test('rule writes are audited with their revision, and the list pages and filter
     for (const query of ['?limit=0', '?limit=201', '?cursor=0', '?other=x', '?from=2026-02-30', `?from=${today}&to=2000-01-01`]) {
       assert.equal((await f.audit(query)).status, 400, query);
     }
+  } finally { await f.close(); }
+});
+
+test('a declarative apply is audited with its counts and the ids it saved, a refused one with the refused slugs, and its dry run never (JFSHD-165)', async () => {
+  const f = await fixture();
+  try {
+    const apply = (integrations: unknown[], dryRun = false) => f.app.inject({ method: 'POST', url: `/api/integrations/apply${dryRun ? '/dry-run' : ''}`, headers: admin,
+      payload: { format: 'jira-fresh-sync-hub/integrations', version: 1, integrations } });
+    const rules = [{ slug: 'desk', name: 'Desk', jiraProjectKey: 'D', jiraIssueType: 'Task' }, { slug: 'ops', name: 'Ops', jiraProjectKey: 'O', jiraIssueType: 'Task' }];
+    const refused = { ...rules[0], slug: 'bad', name: 'Bad', jiraConnectionName: 'Missing connection' };
+    // The dry run is a read-only POST: never recorded, whatever it answers.
+    assert.equal((await apply(rules, true)).statusCode, 200);
+    assert.equal((await apply([...rules, refused], true)).statusCode, 409);
+    assert.equal((await apply([{ name: 'No slug', jiraProjectKey: 'D', jiraIssueType: 'Task' }], true)).statusCode, 400);
+    assert.deepEqual(await f.all(), []);
+
+    const created = await apply(rules);
+    assert.equal(created.statusCode, 200, created.body);
+    const ids = created.json().results.map((result: { integrationId: string }) => result.integrationId);
+    assert.equal((await apply(rules)).statusCode, 200);
+    assert.equal((await apply([{ ...rules[0], name: 'Desk renamed' }, rules[1], refused])).statusCode, 409);
+    assert.equal((await apply([{ name: 'No slug', jiraProjectKey: 'D', jiraIssueType: 'Task' }])).statusCode, 400);
+
+    const entries = await f.all();
+    assert.deepEqual(entries.map(entry => [entry.action, entry.resourceType, entry.resourceId, entry.outcome, entry.summary]), [
+      ['integration.apply', 'integration', null, 400, null],
+      ['integration.apply', 'integration', null, 409, { count: 3, create: 1, update: 1, unchanged: 1, refused: ['bad'] }],
+      ['integration.apply', 'integration', null, 200, { count: 2, create: 0, update: 0, unchanged: 2, integrationIds: [] }],
+      ['integration.apply', 'integration', null, 200, { count: 2, create: 2, update: 0, unchanged: 0, integrationIds: ids }]
+    ]);
+    assert.ok(entries.every(entry => entry.actor === 'management-token' && entry.authMode === 'bearer'));
+    // Counts, ids and slugs only: nothing of a rule's settings or of the body.
+    assert.doesNotMatch(JSON.stringify(entries), /Desk renamed|Missing connection|No slug/);
+    // The rules apply created record the APPLY revision with the same actor.
+    assert.deepEqual(ids.map((id: string) => [f.db.getIntegrationRevision(id, 1)?.kind, f.db.getIntegrationRevision(id, 1)?.actor]),
+      [['APPLY', 'management-token'], ['APPLY', 'management-token']]);
   } finally { await f.close(); }
 });
 

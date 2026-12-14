@@ -85,6 +85,7 @@ test('History opens the dialog modal and loads the newest revisions of the rule'
   assert.equal(d.app.ruleHistoryLoading, false);
   assert.equal(d.app.ruleHistoryError, '');
   assert.equal(d.app.revisionKindLabel('ROLLBACK'), 'Restore');
+  assert.equal(d.app.revisionKindLabel('APPLY'), 'Apply');
   assert.equal(d.app.revisionMeta(revision(6, { restoredVersion: 2 })), 'session:abcd1234 · ' + d.app.formatDate('2026-12-01 10:00:00') + ' · restored v2');
   d.app.toggleRevision(4);
   assert.equal(d.app.ruleHistoryExpanded[4], true);
@@ -154,7 +155,7 @@ test('Restore asks first, sends the change note, then reloads the rules and the 
   assert.equal(d.asked.length, 1);
   assert.equal(d.asked[0].message, 'Restore version 4 of Service desk?');
   assert.ok(d.asked[0].details.includes('Writes nothing to Jira or Freshworks and does not undo changes already made there'));
-  assert.ok(d.asked[0].details.includes('Keeps the current connections and on/off state (enabled)'));
+  assert.ok(d.asked[0].details.includes('Keeps the current connections, config slug and on/off state (enabled)'));
   assert.ok(d.asked[0].details.includes('Saved as a new version (v6); the history is kept'));
   assert.deepEqual(plain(d.requests.filter(r => r.method === 'POST')), [
     { method: 'POST', url: '/api/integrations/i%201/revisions/4/rollback', body: { changeNote: 'Undo the priority change' } },

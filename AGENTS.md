@@ -24,6 +24,7 @@ src/
 ├── types/index.ts     # All shared TypeScript types and enums
 ├── db/                # database.ts (schema v2, migrations, query layer); backups, retention, maintenance pause, credential encryption
 ├── routes/            # api.ts (management REST API under /api), dashboard.ts (session-gated HTML, /login, static assets)
+├── cli/               # syncHub.ts entry and configCli.ts: sync-hub config export|diff|apply, a client of the management API
 ├── services/
 │   ├── sync/          # syncEngine.ts (facade: clients, locks, dispatch); jiraToFresh.ts and freshToJira.ts (the two event handlers);
 │   │                  # handlerSteps.ts (steps shared by both); ruleMapping.ts (mapping core shared with rulePreview.ts); one file per concern besides
@@ -74,7 +75,7 @@ All files are in [`docs/`](docs/). They are large (`api-reference.md` and `proje
 | Alerts | `external-integrations.md` §4, `configuration.md` §2.3 | 25, 34, 38 |
 | Rule history, rollback, admin audit log | `sync-engine.md` §18, `database.md` §3.15–3.16, `api-reference.md` (revisions, rollback, `GET /api/audit/admin`), `configuration.md` §4.5 | 19, 27, 40 |
 | Schema, retention, backups, restore | `database.md`, `deployment.md` §7, `sync-engine.md` §17 | 15 |
-| Historical migration, configuration import and export | `migration.md` | |
+| Historical migration, configuration import and export | `migration.md` | 41 |
 | Jira and Freshworks API calls, ADF | `external-integrations.md` | 16, 21, 33 |
 | Dashboard code and markup | `ui-design.md`, `tools-and-scripts.md` §4, `configuration.md` §4 | 19, 32, 33 |
 | Docker, environment variables, operations | `deployment.md`, `configuration.md` §1 | 26 |
@@ -127,7 +128,8 @@ Invariants that are easy to break. Each is one line; the details are in the docs
 - **Mapping:** `ruleMapping.ts` is the one mapping core for both handlers and rule preview; preview never re-implements it (§10).
 - **Manual link and unlink:** a manual link copies nothing by default; unlink makes no remote call and, with `suppressRediscovery`, adds both records to `ignored_records` (§17).
 - **Retention** purges COMPLETED and FAILED jobs, logs and resolved, linked creation intents; PENDING and PROCESSING jobs, unresolved or rejected intents, rule revisions and admin audit rows are never purged.
-- **Rule history and admin audit:** a rule write records its revision inside `saveIntegration`/`deleteIntegration`; a rollback is an ordinary save through `saveRule` that keeps the rule's connections and on/off state and undoes nothing in Jira or Freshworks; every non-GET route is in `AUDITED_ROUTES` or `READ_ONLY_POSTS`, and neither table ever holds a secret, a request body or any part of the session cookie (§40).
+- **Rule history and admin audit:** a rule write records its revision inside `saveIntegration`/`deleteIntegration`; a rollback is an ordinary save through `saveRule` that keeps the rule's connections, slug and on/off state and undoes nothing in Jira or Freshworks; every non-GET route is in `AUDITED_ROUTES` or `READ_ONLY_POSTS`, and neither table ever holds a secret, a request body or any part of the session cookie (§40).
+- **Declarative apply:** `POST /api/integrations/apply` matches rules by `slug` (unique), builds each from the file alone, keeps id, `createdAt`, on/off state and the connections the file does not name, and saves every create and update through `saveRule` in one transaction (`APPLY` revisions) or nothing; it never deletes a rule or writes to Jira or Freshworks, and its dry run is a separate read-only route, never audited (§41).
 - **Backups:** there is no restore in the UI (manual procedure in `deployment.md`), and a backup download is allowed only when `SETTINGS_ENCRYPTION_KEY` is set (§15).
 - **Reconcile links** (after a restore) links only pairs proven on both records, runs only on a disabled rule (also while sync is paused for maintenance), never writes to Jira or Freshworks and never lifts an ignored record (§15, §23).
 - **Alerts** never block or fail the caller: `AlertService.sendFailureAlert` never rejects. A rule failure passes `integrationId` (without it the alert is a system alert), and nothing widens a destination's routing (§38).

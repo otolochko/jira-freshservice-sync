@@ -68,3 +68,6 @@ jobs:
           # The dashboard code is built into the image and served only with a session.
           docker exec sync-hub test -s /app/public/assets/dashboard.js
           docker exec sync-hub wget -S -O /dev/null http://127.0.0.1:3000/assets/dashboard.js 2>&1 | grep -q ' 401 '
+      - name: Check that the image runs the sync-hub CLI
+        # dist/cli/syncHub.js is an entry nothing in the server imports, so only running it proves the image has it.
+        run: docker exec sync-hub node dist/cli/syncHub.js config export | grep -q '"jira-fresh-sync-hub/integrations"'

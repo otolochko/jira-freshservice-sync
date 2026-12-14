@@ -5,7 +5,7 @@ import type { WizardForm } from './types.js';
 
 /** The wizard stages in order, with the top-level rule keys each one edits; the unsaved-changes question names them. */
 const WIZARD_SECTIONS: Array<[label: string, keys: string[]]> = [
-  ['General & direction', ['name', 'jiraConnectionId', 'freshConnectionId', 'jiraProjectKey', 'jiraIssueType', 'freshTicketType',
+  ['General & direction', ['name', 'slug', 'jiraConnectionId', 'freshConnectionId', 'jiraProjectKey', 'jiraIssueType', 'freshTicketType',
     'freshDepartmentId', 'freshGroupId', 'direction', 'conflictResolution', 'pollingIntervalSeconds', 'resyncChecks', 'linkedSweep',
     'workingOnWeekends', 'workingHoursFrom', 'workingHoursTo', 'scheduleTimezone', 'workingDays', 'holidayDates']],
   ['Features & subtasks', ['syncComments', 'syncInternalNotes', 'syncAttachments', 'syncInlineImages', 'syncOnlyPublicAttachments',
@@ -17,6 +17,9 @@ const WIZARD_SECTIONS: Array<[label: string, keys: string[]]> = [
   ['Priority matrix', ['priorityMappings']],
   ['Field mappings', ['fieldMappings']]
 ];
+
+/** The server's format of a config slug (SLUG_PATTERN in src/routes/api.ts); the server still checks it on save. */
+const SLUG_PATTERN = /^[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?$/;
 
 /** Values that compare equal to a missing key: an unset select, a cleared input, an empty list. */
 const isEmptyValue = (v: unknown): boolean => v === undefined || v === null || v === '' || (Array.isArray(v) && v.length === 0);
@@ -104,12 +107,13 @@ export function wizardSavePart(api: ApiClient) {
   return {
     /**
      * The body of POST /api/integrations for the form: editor-only row fields removed, an empty status or priority
-     * direction left out, trigger filters trimmed, unset connections null, empty resolve-field, transition-field and
-     * transition-path rows dropped (a partly filled row is sent, so the server names what is missing), blank
-     * intermediate statuses removed, the closed status codes as sorted, distinct numbers, `userSync` cleaned up by
-     * `userSyncPayload`, the title templates, comment headers and labels <-> tags filter normalised (null when unset,
-     * since an absent key keeps the stored value), and the operating schedule as `schedulePayload` sends it (working days
-     * with `workingOnWeekends` derived from them). The unsaved-changes guard compares the same body.
+     * direction left out, trigger filters trimmed, unset connections null, the config slug trimmed (null when blank,
+     * which removes it), empty resolve-field, transition-field and transition-path rows dropped (a partly filled row is
+     * sent, so the server names what is missing), blank intermediate statuses removed, the closed status codes as
+     * sorted, distinct numbers, `userSync` cleaned up by `userSyncPayload`, the title templates, comment headers and
+     * labels <-> tags filter normalised (null when unset, since an absent key keeps the stored value), and the operating
+     * schedule as `schedulePayload` sends it (working days with `workingOnWeekends` derived from them). The
+     * unsaved-changes guard compares the same body.
      */
     wizardPayload(): Record<string, unknown> {
       const stripAuto = (rows: Array<Record<string, unknown>> | undefined) => (rows || []).map(({ _auto, reason: _reason, ...row }) => row);
@@ -123,6 +127,7 @@ export function wizardSavePart(api: ApiClient) {
         triggerFilters: this.triggerFiltersPayload(),
         jiraConnectionId: this.wizardForm.jiraConnectionId || null,
         freshConnectionId: this.wizardForm.freshConnectionId || null,
+        slug: String(this.wizardForm.slug ?? '').trim() || null,
         freshResolveFields: (this.wizardForm.freshResolveFields || []).filter(row => row.field.trim() || row.value.trim()),
         jiraTransitionFields: (this.wizardForm.jiraTransitionFields || []).filter(row => filled(row.jiraStatus) || filled(row.field) || filled(row.value)),
         jiraTransitionPaths: (this.wizardForm.jiraTransitionPaths || [])
@@ -135,6 +140,12 @@ export function wizardSavePart(api: ApiClient) {
         ...(this.wizardForm.labelTagFilter ? { labelTagFilter: labelTagFilterPayload(this.wizardForm.labelTagFilter) } : {}),
         ...schedulePayload(this.wizardForm)
       };
+    },
+
+    /** Why the typed config slug would be refused; '' when it is blank (no slug) or valid. Shown under the input only. */
+    get wizardSlugError(): string {
+      const slug = String(this.wizardForm.slug ?? '').trim();
+      return !slug || SLUG_PATTERN.test(slug) ? '' : 'Not a valid slug: use 1 to 64 lower-case letters, digits and hyphens, starting and ending with a letter or digit';
     },
 
     /** The form as the unsaved-changes guard compares it: the save payload, normalised for comparison only. */
@@ -212,7 +223,7 @@ export function wizardSavePart(api: ApiClient) {
       }
       const baseMessage = err.error || fallback;
       const fullMessage = details.length ? `${baseMessage} (${details.join('; ')})` : baseMessage;
-      if (/connection|jiraProjectKey|jiraIssueType|scheduleTimezone|workingDays|holidayDates|workingHours/i.test(fullMessage)) this.wizardTab = 'general';
+      if (/connection|slug|jiraProjectKey|jiraIssueType|scheduleTimezone|workingDays|holidayDates|workingHours/i.test(fullMessage)) this.wizardTab = 'general';
       else if (/statusMappings|freshResolveFields|jiraTransitionFields|jiraTransitionPaths|freshClosedStatuses/.test(fullMessage)) this.wizardTab = 'statuses';
       else if (/priorityMappings/.test(fullMessage)) this.wizardTab = 'priorities';
       else if (/userSync|issueLinking|subtaskSync|jiraCustomFieldForTicketId|freshCustomFieldForIssueKey|titleTemplates|commentHeaderTemplates|labelTagFilter/.test(fullMessage)) this.wizardTab = 'features';

@@ -3017,6 +3017,23 @@
               placeholder="e.g. IT Service Desk ⟷ Freshservice ITSM"
               class="w-full bg-slate-950 border border-slate-700/80 rounded-md px-3.5 py-2 text-sm text-fg focus:border-blue-500 transition-colors">
           </div>
+          <div>
+            <label for="wizard-slug" class="block text-xs font-medium text-slate-300 mb-1.5">Config slug <span class="text-slate-500 font-normal">(optional)</span></label>
+            <input
+              id="wizard-slug"
+              type="text"
+              x-model="wizardForm.slug"
+              maxlength="64"
+              placeholder="e.g. it-service-desk"
+              autocomplete="off"
+              spellcheck="false"
+              aria-describedby="wizard-slug-help"
+              :aria-invalid="wizardSlugError ? 'true' : 'false'"
+              :class="wizardSlugError ? 'border-rose-500/60' : 'border-slate-700/80'"
+              class="w-full bg-slate-950 border rounded-md px-3.5 py-2 text-sm text-fg font-mono focus:border-blue-500 transition-colors">
+            <p id="wizard-slug-help" class="text-[11px] mt-1" :class="wizardSlugError ? 'text-rose-400' : 'text-slate-500'"
+              x-text="wizardSlugError || 'Lowercase letters, digits and hyphens, unique across rules. sync-hub config apply and POST /api/integrations/apply find the rule by it.'"></p>
+          </div>
 
           <!-- Connections -->
           <div x-show="wizardForm.id &amp;&amp; (!wizardForm.jiraConnectionId || !wizardForm.freshConnectionId)" x-cloak role="alert" class="rounded-md border border-amber-500/30 bg-amber-500/10 px-4 py-3 text-xs text-amber-200">

@@ -284,7 +284,7 @@ export interface RevisionContext {
   /** `session:<8 hex>`, `management-token`, `insecure-local`; `system` when absent. */
   actor: string;
   /** Default: CREATE when the row did not exist before the save, else UPDATE. */
-  kind?: 'CREATE' | 'UPDATE' | 'IMPORT' | 'ROLLBACK';
+  kind?: 'CREATE' | 'UPDATE' | 'IMPORT' | 'APPLY' | 'ROLLBACK';
   note?: string | null;
   /** ROLLBACK: the version that was restored. */
   restoredVersion?: number;
@@ -847,6 +847,7 @@ export class AppDatabase {
     ensureColumn('integrations', 'linked_sweep', 'TEXT');
     ensureColumn('integrations', 'jira_connection_id', 'TEXT');
     ensureColumn('integrations', 'fresh_connection_id', 'TEXT');
+    ensureColumn('integrations', 'slug', 'TEXT');
     ensureColumn('queue_jobs', 'dedup_key', 'TEXT');
     ensureColumn('queue_jobs', 'priority', 'INTEGER NOT NULL DEFAULT 0');
     ensureColumn('queue_jobs', 'integration_id', 'TEXT');
@@ -856,6 +857,8 @@ export class AppDatabase {
     ensureColumn('sync_logs', 'direction', 'TEXT');
     ensureColumn('sync_logs', 'rule_version', 'INTEGER');
     this.db.exec(`
+      -- Declarative apply finds a rule by its slug; rules without one are not indexed.
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_integrations_slug ON integrations(slug) WHERE slug IS NOT NULL;
       CREATE INDEX IF NOT EXISTS idx_logs_run ON sync_logs(run_id, attempt, status);
       -- Single column on purpose: the rowid is implicit, so "key = ? AND rowid < ? ORDER BY rowid DESC" is served in index order.
       CREATE INDEX IF NOT EXISTS idx_logs_jira_key ON sync_logs(jira_key);
@@ -1363,6 +1366,11 @@ export class AppDatabase {
     return rules;
   }
 
+  /** Id and name of the rule with this slug, without parsing its configuration (plain columns); null when none has it. */
+  findIntegrationBySlug(slug: string): { id: string; name: string } | null {
+    return (this.db.prepare('SELECT id, name FROM integrations WHERE slug = ?').get(slug) as { id: string; name: string } | undefined) ?? null;
+  }
+
   /** Whether an integration row exists, without parsing its configuration (a corrupt row can still be deleted). */
   integrationExists(id: string): boolean {
     return Boolean(this.db.prepare('SELECT 1 FROM integrations WHERE id = ?').get(id));
@@ -1378,6 +1386,7 @@ export class AppDatabase {
     return {
       id: r.id,
       name: r.name,
+      slug: r.slug || undefined,
       enabled: Boolean(r.enabled),
       jiraProjectKey: r.jira_project_key,
       jiraIssueType: r.jira_issue_type,
@@ -1546,8 +1555,8 @@ export class AppDatabase {
         resync_checks, polling_interval_seconds, linked_sweep,
         fresh_resolve_fields, fresh_bypass_mandatory_on_resolve, jira_transition_fields, jira_transition_paths, fresh_closed_statuses,
         title_templates, comment_header_templates, label_tag_filter,
-        jira_connection_id, fresh_connection_id, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+        jira_connection_id, fresh_connection_id, slug, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
       ON CONFLICT(id) DO UPDATE SET
         name = excluded.name,
         enabled = excluded.enabled,
@@ -1595,6 +1604,7 @@ export class AppDatabase {
         label_tag_filter = excluded.label_tag_filter,
         jira_connection_id = excluded.jira_connection_id,
         fresh_connection_id = excluded.fresh_connection_id,
+        slug = excluded.slug,
         updated_at = CURRENT_TIMESTAMP
     `).run(
       rule.id,
@@ -1643,7 +1653,8 @@ export class AppDatabase {
       rule.commentHeaderTemplates ? JSON.stringify(rule.commentHeaderTemplates) : null,
       rule.labelTagFilter ? JSON.stringify(rule.labelTagFilter) : null,
       rule.jiraConnectionId || null,
-      rule.freshConnectionId || null
+      rule.freshConnectionId || null,
+      rule.slug || null
     );
   }
 

@@ -193,6 +193,11 @@ export interface TriggerFiltersConfig {
 export interface IntegrationRule {
   id: string;
   name: string;
+  /**
+   * Stable identifier of the rule for declarative configuration (`POST /api/integrations/apply` updates the rule with
+   * this slug): 1 to 64 lowercase letters, digits and hyphens, unique across rules. Absent means none.
+   */
+  slug?: string;
   enabled: boolean;
   jiraProjectKey: string;
   jiraIssueType: string;
@@ -966,9 +971,10 @@ export interface DashboardStats {
 
 /**
  * How a rule revision came about. BASELINE: recorded at the upgrade to schema v3 for a rule that existed before.
- * ROLLBACK: a restore of an earlier revision (an ordinary save). DELETE: the rule was deleted; its history is kept.
+ * ROLLBACK: a restore of an earlier revision (an ordinary save). APPLY: created or updated by a declarative configuration
+ * apply (`POST /api/integrations/apply`). DELETE: the rule was deleted; its history is kept.
  */
-export type RevisionKind = 'BASELINE' | 'CREATE' | 'UPDATE' | 'IMPORT' | 'ROLLBACK' | 'DELETE';
+export type RevisionKind = 'BASELINE' | 'CREATE' | 'UPDATE' | 'IMPORT' | 'APPLY' | 'ROLLBACK' | 'DELETE';
 
 /**
  * One changed top-level rule setting between two revisions. `before`/`after` are the stored values (null when unset);
@@ -1007,6 +1013,36 @@ export interface IntegrationRevisionsPage {
   currentVersion: number | null;
   revisions: IntegrationRevision[];
   nextBefore: number | null;
+}
+
+/** What `POST /api/integrations/apply` does (or, in a dry run, would do) with one rule of the file. */
+export type IntegrationApplyAction = 'create' | 'update' | 'unchanged';
+
+/** One rule of a declarative apply or its dry run, in file order. */
+export interface IntegrationApplyItem {
+  slug: string;
+  /** The rule name as the file sets it (with the POST /api/integrations default when absent). */
+  name: string;
+  action: IntegrationApplyAction;
+  /** The rule the slug names; null for a rule a dry run would create. */
+  integrationId: string | null;
+  /** The settings an update changes, as the rule history lists them; empty for a create and an unchanged rule. */
+  changes: RuleChange[];
+  /** The revision an applied create or update recorded; absent in a dry run and for an unchanged rule. */
+  version?: number | null;
+  /** Why this rule cannot be applied; when any rule has one, nothing is saved. */
+  error?: string;
+}
+
+/** Response of POST /api/integrations/apply and POST /api/integrations/apply/dry-run (also the body of their 409). */
+export interface IntegrationApplyResponse {
+  dryRun: boolean;
+  /** True when the rules were saved (never in a dry run or a refusal). */
+  applied: boolean;
+  summary: Record<IntegrationApplyAction, number>;
+  results: IntegrationApplyItem[];
+  /** Set on a 409: the number of rules that cannot be applied. */
+  error?: string;
 }
 
 /** How an administrative request was authenticated. */
