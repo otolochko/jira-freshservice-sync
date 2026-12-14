@@ -1064,7 +1064,8 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
   - Retention can purge the resolved creation intent of a pair whose recovery is still pending (resolved, linked
     intents are purged with the failed-job retention, default 30 days); the pair then turns into review as if it
     never had a snapshot. Traced from code, not reproduced.
-- **Check:** `src/tests/apiLinkResync.test.ts` (the gates of the forced resync of one pair, its tier and waiting job),
+- **Check:** `src/tests/apiLinkResync.test.ts` (the gates of the forced resync of one pair, its tier and waiting job,
+  two waiting jobs of a pair, §35),
   `src/tests/dashboardLinkStatus.test.ts` (button rules, request bodies, outcomes, the read of the pair),
   `src/tests/dashboardInbox.test.ts` (pushes on the Inbox), `src/tests/apiMigrationLinks.test.ts` (whitelist, states,
   attention filter, read-only, `state` of the pair lookup),
@@ -2632,6 +2633,19 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
   discovery and manual pushes. Strict tiers keep operator work and discovered changes ahead of background work, the
   N − 1 cap keeps a slot for them while background work fills the others, and the per-integration choice keeps one
   rule's backlog from starving the other rules of the same tier.
+- **Rule:** a dedup key can have two `PENDING` rows (JFSHD-149). An enqueue looks only for a `PENDING` row, so a record
+  whose job is `PROCESSING` gets a follow-up; when that run goes back to waiting (a transient failure with backoff, a
+  postponement by the schedule, a rate-limit pause or `RecordBusyError`, a restart), both wait. Code that only asks
+  whether a job waits may read any of them (`SELECT 1`; the tier raise of `enqueuePollingEntities` updates every row).
+  Code that answers with one waiting job, or refuses because of it, must choose among all of them:
+  `enqueueLinkResync` takes the job that carries the requested direction, then one without a direction (which takes
+  it), the older among equals, and returns null (409) only when every waiting job carries the other direction.
+  - **Why:** it read one row, the older one, so a request for the direction of the follow-up was refused with
+    `A resync of this pair in the other direction is already queued` while a job of that very direction waited, and a
+    follow-up without a direction could not take the requested one.
+  - **Check:** `src/tests/apiLinkResync.test.ts` (a run that fails in the worker while the other direction is queued
+    behind it; all 27 combinations of the two jobs' directions and the request, after a retry and after a
+    postponement; a bulk resync follow-up raised to `MANUAL`).
 - **Rule:** lock contention is not a failure. `RecordBusyError` (`src/services/sync/handlerSteps.ts`, message
   `Sync already in progress for <key>`, the prefix historical migration retries on) is thrown only before a handler
   wrote anything: by the pre-read check of both handlers, by `acquireRecordLocks` after the read, and by

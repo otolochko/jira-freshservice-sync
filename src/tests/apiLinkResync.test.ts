@@ -112,6 +112,95 @@ test('a resync while a job of the pair runs queues one follow-up behind it', asy
   assert.deepEqual(f.jobs().map(job => [job.status, job.payload.direction]), [['PROCESSING', 'JIRA_TO_FRESH'], ['PENDING', 'FRESH_TO_JIRA']]);
 });
 
+test('a failed run and the follow-up queued while it ran both wait; the request is answered with the job of its direction (JFSHD-149)', async (t) => {
+  const f = await fixture(t);
+  const worker = new QueueWorker(f.db, f.engine, new AlertService(f.db));
+  const first = (await f.resync({ direction: 'JIRA_TO_FRESH' })).json().jobId;
+  // The run fails with a transient error; while it runs, the other direction is requested and queued behind it.
+  let followUp = '';
+  t.mock.method(f.engine, 'resyncLink', async () => {
+    followUp = (await f.resync({ direction: 'FRESH_TO_JIRA' })).json().jobId;
+    throw { response: { status: 503 } };
+  });
+  await (worker as any).processNext();
+  assert.deepEqual(f.jobs().map(job => [job.id, job.status, job.payload.direction]),
+    [[first, 'PENDING', 'JIRA_TO_FRESH'], [followUp, 'PENDING', 'FRESH_TO_JIRA']]);
+
+  const again = await f.resync({ direction: 'FRESH_TO_JIRA' });
+  assert.deepEqual([again.statusCode, again.json()], [202, { success: true, jobId: followUp, queued: false }]);
+  const retried = await f.resync({ direction: 'JIRA_TO_FRESH' });
+  assert.deepEqual([retried.statusCode, retried.json()], [202, { success: true, jobId: first, queued: false }]);
+  assert.deepEqual(f.jobs().map(job => [job.id, job.status, job.payload.direction]),
+    [[first, 'PENDING', 'JIRA_TO_FRESH'], [followUp, 'PENDING', 'FRESH_TO_JIRA']]);
+});
+
+test('with two waiting jobs of a pair the one of the requested direction answers, then one without a direction; only the other direction alone refuses (JFSHD-149)', async (t) => {
+  type Direction = 'JIRA_TO_FRESH' | 'FRESH_TO_JIRA';
+  const J = 'JIRA_TO_FRESH', F = 'FRESH_TO_JIRA', none = undefined;
+  // [the job that ran and waits again, the job queued behind it while it ran, the request, the job that answers (null: 409)]
+  const cases: Array<[Direction | undefined, Direction | undefined, Direction | undefined, 'retry' | 'followUp' | null]> = [
+    // A job that carries the requested direction answers, whichever of the two it is.
+    [J, F, J, 'retry'], [J, F, F, 'followUp'], [F, J, J, 'followUp'], [F, J, F, 'retry'],
+    [J, J, J, 'retry'], [F, F, F, 'retry'],
+    [J, none, J, 'retry'], [F, none, F, 'retry'], [none, J, J, 'followUp'], [none, F, F, 'followUp'],
+    // No job carries it: one without a direction takes it.
+    [J, none, F, 'followUp'], [F, none, J, 'followUp'], [none, J, F, 'retry'], [none, F, J, 'retry'],
+    [none, none, J, 'retry'], [none, none, F, 'retry'],
+    // Both carry the other direction.
+    [J, J, F, null], [F, F, J, null],
+    // A request without a direction: a job without one, otherwise the older job, which keeps its direction.
+    [J, none, none, 'followUp'], [F, none, none, 'followUp'], [none, J, none, 'retry'], [none, F, none, 'retry'],
+    [none, none, none, 'retry'], [J, F, none, 'retry'], [F, J, none, 'retry'], [J, J, none, 'retry'], [F, F, none, 'retry']
+  ];
+  assert.equal(new Set(cases.map(([retry, followUp, request]) => JSON.stringify([retry ?? null, followUp ?? null, request ?? null]))).size, 27);
+  // How the first job went back to waiting: a transient failure with backoff, or a postponement (schedule, rate limit, busy record).
+  const requeues: Array<(f: Awaited<ReturnType<typeof fixture>>, id: string) => void> = [
+    (f, id) => f.db.failJob(id, 'HTTP 503', 30),
+    (f, id) => f.db.postponeJob(id, new Date(Date.now() + 30_000), 'Waiting for another sync of the same record')
+  ];
+  for (const requeue of requeues) {
+    for (const [retry, followUp, request, answer] of cases) {
+      const label = JSON.stringify({ retry, followUp, request });
+      const f = await fixture(t);
+      const first = f.db.enqueueLinkResync(RULE.id, LINK, retry)!.jobId;
+      assert.equal(f.db.claimNextJob()?.id, first, label);
+      const second = f.db.enqueueLinkResync(RULE.id, LINK, followUp)!;
+      assert.equal(second.queued, true, label);
+      requeue(f, first);
+      assert.deepEqual(f.jobs().map(job => [job.id, job.status, job.payload.direction]),
+        [[first, 'PENDING', retry], [second.jobId, 'PENDING', followUp]], label);
+
+      const response = await f.resync(request ? { direction: request } : undefined);
+      if (answer === null) {
+        assert.deepEqual([response.statusCode, response.json()], [409, { error: 'A resync of this pair in the other direction is already queued' }], label);
+      } else {
+        assert.deepEqual([response.statusCode, response.json()],
+          [202, { success: true, jobId: answer === 'retry' ? first : second.jobId, queued: false }], label);
+      }
+      // Only the answering job changes, and only to take a direction it did not have.
+      assert.deepEqual(f.jobs().map(job => [job.id, job.status, job.payload.direction]), [
+        [first, 'PENDING', answer === 'retry' ? retry ?? request : retry],
+        [second.jobId, 'PENDING', answer === 'followUp' ? followUp ?? request : followUp]
+      ], label);
+    }
+  }
+});
+
+test('a waiting bulk resync job queued behind a running one takes the requested direction and the MANUAL tier (JFSHD-149)', async (t) => {
+  const f = await fixture(t);
+  const first = (await f.resync({ direction: 'JIRA_TO_FRESH' })).json().jobId;
+  assert.equal(f.db.claimNextJob()?.id, first);
+  assert.deepEqual(f.db.enqueueResyncLinks(RULE.id, [LINK]), { queued: 1, alreadyQueued: 0 });
+  f.db.failJob(first, 'HTTP 503', 30);
+  const bulk = f.jobs()[1];
+  assert.deepEqual([bulk.priority, bulk.payload.direction], [QUEUE_PRIORITY.RESYNC, undefined]);
+
+  const response = await f.resync({ direction: 'FRESH_TO_JIRA' });
+  assert.deepEqual([response.statusCode, response.json()], [202, { success: true, jobId: bulk.id, queued: false }]);
+  assert.deepEqual(f.jobs().map(job => [job.id, job.priority, job.payload.direction]),
+    [[first, QUEUE_PRIORITY.MANUAL, 'JIRA_TO_FRESH'], [bulk.id, QUEUE_PRIORITY.MANUAL, 'FRESH_TO_JIRA']]);
+});
+
 test('an invalid body, a disabled rule, missing connections or a direction the rule does not sync answer 400', async (t) => {
   const f = await fixture(t);
   for (const body of [{ direction: 'BOTH' }, { direction: 'JIRA_TO_FRESH', force: true }]) {
