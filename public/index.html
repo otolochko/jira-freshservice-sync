@@ -2002,6 +2002,7 @@
                       :class="{
                         'bg-emerald-500/10 text-emerald-400 border border-emerald-500/20': task.status === 'COMPLETED',
                         'bg-blue-500/10 text-blue-400 border border-blue-500/20': task.status === 'RUNNING',
+                        'bg-amber-500/10 text-amber-400 border border-amber-500/20': task.status === 'CANCELLING',
                         'bg-rose-500/10 text-rose-400 border border-rose-500/20': task.status === 'FAILED',
                         'bg-slate-700 text-slate-300': task.status === 'CANCELLED'
                       }">
@@ -2031,7 +2032,7 @@
 
                       <!-- Delete button -->
                       <button 
-                        x-show="task.status !== 'RUNNING'"
+                        x-show="!isMigrationTaskActive(task)"
                         @click="deleteMigrationTask(task.id)"
                         class="px-2 py-1 bg-slate-800/80 hover:bg-rose-500/10 text-slate-400 hover:text-rose-400 rounded-lg text-[11px] border border-slate-700/60 hover:border-rose-500/30 cursor-pointer transition-colors"
                         title="Delete task record">
@@ -5331,6 +5332,7 @@
             <span class="px-2.5 py-0.5 rounded-full text-[11px] font-semibold" :class="{
               'bg-emerald-500/10 text-emerald-400 border border-emerald-500/20': migrationTask.status === 'COMPLETED',
               'bg-blue-500/10 text-blue-400 border border-blue-500/20': migrationTask.status === 'RUNNING',
+              'bg-amber-500/10 text-amber-400 border border-amber-500/20': migrationTask.status === 'CANCELLING',
               'bg-rose-500/10 text-rose-400 border border-rose-500/20': migrationTask.status === 'FAILED',
               'bg-slate-700 text-slate-300': migrationTask.status === 'CANCELLED'
             }" x-text="migrationTask.status"></span>
@@ -5608,6 +5610,14 @@
             </div>
           </template>
 
+          <!-- While a cancel waits for the current item (JFSHD-152) -->
+          <template x-if="migrationTask.status === 'CANCELLING'">
+            <div class="bg-amber-500/10 border border-amber-500/20 rounded-md p-4 flex items-center gap-3 text-xs text-amber-300">
+              <i class="icon-loader-circle animate-spin text-amber-400 text-base"></i>
+              <span x-text="migrationTask.kind === 'RECONCILE' ? 'Cancelling. The record being checked finishes first; the rule cannot be enabled until the task shows CANCELLED.' : 'Cancelling. The item being synchronized finishes first; the rule cannot be deleted or moved to other connections until the task shows CANCELLED.'"></span>
+            </div>
+          </template>
+
           <!-- When NO errors exist but status is CANCELLED -->
           <template x-if="migrationTask.status === 'CANCELLED' && migrationTaskErrors.length === 0">
             <div class="bg-slate-800/40 border border-slate-700/60 rounded-md p-4 flex items-center gap-3 text-xs text-slate-400">
@@ -5632,7 +5642,7 @@
         <div class="flex items-center gap-2">
           <button 
             @click="deleteMigrationTask(migrationTask.id)"
-            x-show="migrationTask.status !== 'RUNNING'"
+            x-show="!isMigrationTaskActive(migrationTask)"
             class="px-3.5 py-2 bg-card hover:bg-rose-500/10 text-rose-400 text-xs font-medium rounded-md border border-slate-700 transition-colors cursor-pointer flex items-center gap-1.5">
             <i class="icon-trash-2"></i> Delete Task
           </button>

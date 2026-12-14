@@ -766,12 +766,16 @@ export class MigrationEngine {
     await Promise.all(this.activeTasks.values());
   }
 
+  /**
+   * Cancels a task this process runs: no further provider call is made, and the row turns CANCELLING (only over RUNNING,
+   * never over a final status). The provider operation in flight still completes, so the rule stays busy until the run
+   * itself writes the final status (CANCELLED) when it ends. Returns false when the task is not running here (also when
+   * it is already CANCELLING).
+   */
   cancelMigration(taskId: string): boolean {
     if (!this.runningTasks.has(taskId)) return false;
     this.runningTasks.delete(taskId);
-    this.db.updateMigrationProgress(taskId, {
-      status: 'CANCELLED'
-    });
+    this.db.markMigrationCancelling(taskId);
     return true;
   }
 }

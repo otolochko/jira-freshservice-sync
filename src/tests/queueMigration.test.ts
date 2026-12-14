@@ -7,6 +7,7 @@ import { AppDatabase } from '../db/database.js';
 import { QueueWorker } from '../services/queue/queueWorker.js';
 import { MigrationEngine } from '../services/migration/migrationEngine.js';
 import { FreshClient } from '../services/freshservice/freshClient.js';
+import type { MigrationTask } from '../types/index.js';
 
 function deferred() {
   let resolve!: () => void;
@@ -73,6 +74,48 @@ test('restart makes interrupted processing jobs claimable again', () => {
   } finally { db.close(); rmSync(directory, { recursive: true, force: true }); }
 });
 
+test('restart ends a CANCELLING migration task as CANCELLED and a RUNNING one as FAILED, freeing the rule (JFSHD-152)', () => {
+  const directory = mkdtempSync(path.join(tmpdir(), 'sync-recovery-'));
+  const filename = path.join(directory, 'sync.db');
+  let db = new AppDatabase(filename);
+  try {
+    db.saveIntegration({ id: 'rule', name: 'Rule', enabled: false, jiraProjectKey: 'TEST', jiraIssueType: 'Task', direction: 'BIDIRECTIONAL',
+      conflictResolution: 'LAST_WINS', fieldMappings: [], createdAt: '', updatedAt: '' } as any);
+    const task = (id: string, status: MigrationTask['status'], kind: MigrationTask['kind'] = 'MIGRATION') => db.createMigrationTask({ id, integrationId: 'rule', kind,
+      direction: 'JIRA_TO_FRESH', totalItems: 0, processedItems: 0, successItems: 0, failedItems: 0, status, errors: [], createdAt: '', updatedAt: '' });
+    task('running', 'RUNNING');
+    task('cancelling', 'CANCELLING');
+    task('cancelling-reconcile', 'CANCELLING', 'RECONCILE');
+    task('done', 'COMPLETED');
+    assert.equal(db.integrationIsBusy('rule'), true);
+    assert.equal(db.hasRunningReconcile('rule'), true);
+    db.close();
+    db = new AppDatabase(filename);
+    const statuses = Object.fromEntries(['running', 'cancelling', 'cancelling-reconcile', 'done'].map(id => [id, db.getMigrationTask(id)!.status]));
+    assert.deepEqual(statuses, { running: 'FAILED', cancelling: 'CANCELLED', 'cancelling-reconcile': 'CANCELLED', done: 'COMPLETED' });
+    assert.deepEqual(db.getMigrationTask('running')!.errors, ['Migration interrupted by server restart; start a new migration to resume.']);
+    assert.deepEqual(db.getMigrationTask('cancelling')!.errors, []);
+    assert.equal(db.integrationIsBusy('rule'), false);
+    assert.equal(db.hasRunningMigration('rule'), false);
+    assert.equal(db.hasRunningReconcile('rule'), false);
+  } finally { db.close(); rmSync(directory, { recursive: true, force: true }); }
+});
+
+test('only a RUNNING migration task turns CANCELLING; a final status is never overwritten (JFSHD-152)', () => {
+  const db = new AppDatabase(':memory:');
+  try {
+    db.saveIntegration({ id: 'rule', name: 'Rule', enabled: false, jiraProjectKey: 'TEST', jiraIssueType: 'Task', direction: 'BIDIRECTIONAL',
+      conflictResolution: 'LAST_WINS', fieldMappings: [], createdAt: '', updatedAt: '' } as any);
+    const statuses: MigrationTask['status'][] = ['RUNNING', 'CANCELLING', 'COMPLETED', 'FAILED', 'CANCELLED', 'QUEUED'];
+    for (const status of statuses) db.createMigrationTask({ id: status, integrationId: 'rule', direction: 'JIRA_TO_FRESH', totalItems: 0,
+      processedItems: 0, successItems: 0, failedItems: 0, status, createdAt: '', updatedAt: '' });
+    assert.deepEqual(statuses.map(id => db.markMigrationCancelling(id)), [true, false, false, false, false, false]);
+    assert.deepEqual(statuses.map(id => db.getMigrationTask(id)!.status), ['CANCELLING', 'CANCELLING', 'COMPLETED', 'FAILED', 'CANCELLED', 'QUEUED']);
+    assert.deepEqual(statuses.map(id => db.deleteMigrationTask(id)), ['RUNNING', 'RUNNING', 'DELETED', 'DELETED', 'DELETED', 'DELETED']);
+    assert.equal(db.markMigrationCancelling('missing'), false);
+  } finally { db.close(); }
+});
+
 test('failed sync logs are included in dashboard counts', () => {
   const db = new AppDatabase(':memory:');
   try {
@@ -87,7 +130,8 @@ function migrationFixture(handleJiraEvent: (event: any) => Promise<void | boolea
   const db = {
     getIntegration: () => ({ id: 'selected', jiraProjectKey: 'TEST', jiraIssueType: 'Task' }),
     createMigrationTask: (value: any) => { task = { ...value }; },
-    updateMigrationProgress: (_id: string, update: any) => { Object.assign(task, update); updates.push(update); }
+    updateMigrationProgress: (_id: string, update: any) => { Object.assign(task, update); updates.push(update); },
+    markMigrationCancelling: () => { if (task.status !== 'RUNNING') return false; task.status = 'CANCELLING'; return true; }
   };
   const engine = {
     getClients: () => ({ jiraClient: { searchIssues: async () => ({ total: 2, issues: [{ key: 'TEST-1' }, { key: 'TEST-2' }] }) } }),
@@ -105,6 +149,7 @@ test('migration preserves selected integration and cancellation while draining',
   const task = await fixture.migration.startMigration({ integrationId: 'selected', direction: 'JIRA_TO_FRESH' });
   await entered.promise;
   fixture.migration.cancelMigration(task.id);
+  assert.equal(fixture.getTask().status, 'CANCELLING', 'the item in flight keeps the task from its final status');
   let stopped = false;
   const stopping = fixture.migration.stop().then(() => { stopped = true; });
   await Promise.resolve();
@@ -131,7 +176,8 @@ test('upstream listing failure marks migration failed rather than completed', as
   const db = {
     getIntegration: () => ({ id: 'selected', freshDepartmentId: 1 }),
     createMigrationTask: (value: any) => { task = { ...value }; },
-    updateMigrationProgress: (_id: string, update: any) => { Object.assign(task, update); }
+    updateMigrationProgress: (_id: string, update: any) => { Object.assign(task, update); },
+    markMigrationCancelling: () => { if (task.status !== 'RUNNING') return false; task.status = 'CANCELLING'; return true; }
   };
   const engine = { getClients: () => ({ freshClient: { filterTickets: async () => { throw new Error('upstream unavailable'); } } }) };
   const migration = new MigrationEngine(db as any, engine as any);

@@ -62,8 +62,8 @@ import { IntegrationRule, Connection, JiraConfig, FreshConfig, NotificationConfi
 const AUTH_FAILURE_LIMIT = 20;
 const AUTH_FAILURE_WINDOW_MS = 5 * 60_000;
 const AUTH_FAILURE_MAX_ENTRIES = 1000;
-/** Refusal of a save that would enable a rule while a link reconcile of it is RUNNING (JFSHD-134). */
-const RECONCILE_RUNNING_ERROR = 'A link reconcile is running for this rule; wait for it to finish or cancel it before enabling the rule';
+/** Refusal of a save that would enable a rule while a link reconcile of it is RUNNING or CANCELLING (JFSHD-134, JFSHD-152). */
+const RECONCILE_RUNNING_ERROR = 'A link reconcile is running or being cancelled for this rule; wait for it to stop (cancel it if it is running) before enabling the rule';
 const slugTakenError = (slug: string, holderName: string) => `The slug "${slug}" is already used by the integration rule "${holderName}"`;
 const duplicateSlugError = (duplicate: { slug: string; first: number; second: number }) =>
   `Integrations #${duplicate.first} and #${duplicate.second} have the same slug "${duplicate.slug}"`;
@@ -1856,7 +1856,7 @@ export async function apiRoutes(
     // The rule's revisions are kept, with a DELETE revision on top.
     const result = db.deleteIntegration(req.params.id, { actor: actorOf(req) });
     if (result.status === 'removed') auditDetails(req, { summary: { revision: db.currentRuleVersion(req.params.id) } });
-    if (result.status === 'busy') return reply.code(409).send({ error: 'Integration has a sync job or migration in progress; cancel the migration or retry shortly' });
+    if (result.status === 'busy') return reply.code(409).send({ error: 'Integration has a sync job or migration in progress; cancel the migration and wait for it to stop, or retry shortly' });
     return { success: true, jobsRemoved: result.jobsRemoved };
   });
 
@@ -2042,7 +2042,7 @@ export async function apiRoutes(
   const removeMigrationTask = async (req: FastifyRequest<{ Params: { id: string } }>, reply: FastifyReply) => {
     const result = db.deleteMigrationTask(req.params.id);
     if (result === 'NOT_FOUND') return reply.code(404).send({ error: 'Migration task not found' });
-    if (result === 'RUNNING') return reply.code(409).send({ error: 'Cannot delete a running migration task; cancel it first' });
+    if (result === 'RUNNING') return reply.code(409).send({ error: 'Cannot delete a running or cancelling migration task; cancel it first or wait for it to stop' });
     return { success: true };
   };
 

@@ -298,7 +298,7 @@ test('migration history: one task shows its rule, direction, status and items; c
   assert.deepEqual([all.request.title, all.request.confirmLabel], ['Clear migration history', 'Clear history']);
   assert.deepEqual(all.request.details, [
     'Removed: 3 migration tasks (completed, failed or cancelled)',
-    'Kept: queued and running tasks, the synced pairs and the records the migrations created',
+    'Kept: queued, running and cancelling tasks, the synced pairs and the records the migrations created',
   ]);
 
   // The list holds only the newest 50 tasks, while the clear removes every finished one: a full list gives a lower bound.

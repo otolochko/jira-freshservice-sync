@@ -53,12 +53,20 @@ export function migrationPart(api: ApiClient) {
     },
 
     /**
-     * Whether a migration is queued or running, in the list or in the open details dialog; only then does the
+     * Whether a migration is queued, running or cancelling, in the list or in the open details dialog; only then does the
      * 4-second poll reload the list (entering the tab, a return to the browser tab and the actions load it too).
      */
     get migrationInProgress(): boolean {
-      const inProgress = (task: MigrationTask | null) => task?.status === 'QUEUED' || task?.status === 'RUNNING';
+      const inProgress = (task: MigrationTask | null) => task?.status === 'QUEUED' || this.isMigrationTaskActive(task);
       return this.migrationTasks.some(task => inProgress(task)) || (this.migrationDetailsModalOpen && inProgress(this.selectedMigrationTask));
+    },
+
+    /**
+     * Whether a task has not stopped yet: RUNNING, or CANCELLING while its current item finishes (JFSHD-152). The server
+     * refuses to delete either (409), so Delete is hidden for both; Cancel stays RUNNING-only.
+     */
+    isMigrationTaskActive(task: Partial<MigrationTask> | null): boolean {
+      return task?.status === 'RUNNING' || task?.status === 'CANCELLING';
     },
 
     /** The task of the details dialog, or an empty object before one is chosen, so the markup reads its members plainly. */
@@ -284,7 +292,7 @@ export function migrationPart(api: ApiClient) {
         message: 'Clear all finished, failed and cancelled migration tasks?',
         details: [
           'Removed: ' + atLeast + plural(finished, 'migration task') + ' (completed, failed or cancelled)',
-          'Kept: queued and running tasks, the synced pairs and the records the migrations created'
+          'Kept: queued, running and cancelling tasks, the synced pairs and the records the migrations created'
         ],
         confirmLabel: 'Clear history',
         tone: 'danger'

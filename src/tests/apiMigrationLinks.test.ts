@@ -521,6 +521,75 @@ test('migration task listing, deletion (200/409/404), delete alias, and clear en
   }
 });
 
+test('a cancelled migration keeps its rule busy until the item in flight finishes, then ends CANCELLED (JFSHD-152)', async t => {
+  const f = await createFixture();
+  try {
+    const ids = saveConnectedIntegration(f.db, baseRule('rule-1'));
+    const otherJira = addJiraConnection(f.db, { name: 'Other Jira', config: { baseUrl: 'https://other.atlassian.net' } });
+    let providerCalls = 0;
+    t.mock.method(f.syncEngine, 'getClients', () => ({
+      ...ids,
+      jiraClient: { searchIssues: async () => { providerCalls++; return { total: 2, isLast: true, issues: [{ key: 'TEST-1', fields: {} }, { key: 'TEST-2', fields: {} }] }; } },
+      freshClient: {}
+    }) as any);
+    let entered!: () => void;
+    const inFlight = new Promise<void>(resolve => { entered = resolve; });
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    const synced: string[] = [];
+    t.mock.method(f.syncEngine, 'handleJiraEvent', async (event: any) => {
+      providerCalls++;
+      synced.push(event.issue.key);
+      entered();
+      await gate;
+      return true;
+    });
+
+    const started = await f.call('POST', '/api/migration/start', { integrationId: 'rule-1', direction: 'JIRA_TO_FRESH' });
+    assert.equal(started.statusCode, 200, started.body);
+    const taskId = started.json().task.id;
+    await inFlight;
+    assert.equal((await f.call('POST', `/api/migration/cancel/${taskId}`)).statusCode, 200);
+    const callsAtCancel = providerCalls;
+
+    // The item's sync still runs: the task is CANCELLING and the rule stays guarded.
+    assert.equal(f.db.getMigrationTask(taskId)!.status, 'CANCELLING');
+    assert.equal(f.db.integrationIsBusy('rule-1'), true);
+    const again = await f.call('POST', `/api/migration/cancel/${taskId}`);
+    assert.equal(again.statusCode, 404);
+    assert.equal(again.json().error, 'Migration task is not running');
+    assert.deepEqual(f.db.deleteIntegration('rule-1'), { status: 'busy' });
+    assert.equal((await f.call('DELETE', '/api/integrations/rule-1')).statusCode, 409);
+    const move = () => f.call('POST', '/api/integrations', { ...f.db.getIntegration('rule-1'), jiraConnectionId: otherJira });
+    const moving = await move();
+    assert.equal(moving.statusCode, 409);
+    assert.match(moving.json().error, /cannot be changed while a sync job or historical migration for it is running/);
+    assert.equal(f.db.getIntegration('rule-1')!.jiraConnectionId, ids.jiraConnectionId);
+    assert.equal(f.db.deleteMigrationTask(taskId), 'RUNNING');
+    const removeTask = await f.call('DELETE', `/api/migration/tasks/${taskId}`);
+    assert.equal(removeTask.statusCode, 409);
+    assert.equal(removeTask.json().error, 'Cannot delete a running or cancelling migration task; cancel it first or wait for it to stop');
+    assert.deepEqual((await f.call('POST', '/api/migration/clear')).json(), { success: true, cleared: 0 });
+    assert.equal((await f.call('POST', '/api/migration/start', { integrationId: 'rule-1', direction: 'JIRA_TO_FRESH' })).statusCode, 409);
+    assert.equal(f.db.hasRunningMigration('rule-1'), true);
+
+    release();
+    await Promise.all((f.migrationEngine as any).activeTasks.values());
+    const task = f.db.getMigrationTask(taskId)!;
+    assert.equal(task.status, 'CANCELLED');
+    assert.deepEqual([task.processedItems, task.successItems], [1, 1], 'the item in flight completed');
+    assert.deepEqual(synced, ['TEST-1']);
+    assert.equal(providerCalls, callsAtCancel, 'no provider call after the cancel');
+    assert.equal(f.db.integrationIsBusy('rule-1'), false);
+    assert.equal((await move()).statusCode, 200);
+    assert.equal(f.db.getIntegration('rule-1')!.jiraConnectionId, otherJira);
+    assert.equal((await f.call('DELETE', `/api/migration/tasks/${taskId}`)).statusCode, 200);
+    assert.equal((await f.call('DELETE', '/api/integrations/rule-1')).statusCode, 200);
+  } finally {
+    await f.close();
+  }
+});
+
 test('GET /api/links lists, paginates, searches and never exposes secrets', async () => {
   const f = await createFixture();
   try {

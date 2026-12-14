@@ -292,6 +292,15 @@ test('the details dialog of a reconcile task words its counts as linked / need r
   assert.ok(visibleText(context, dialog).includes('Link reconcile was cancelled. The links it made are kept.'));
   app.selectedMigrationTask = { ...reconcileTask, status: 'FAILED' };
   assert.ok(visibleText(context, dialog).includes('Link reconcile failed. The links it made are kept; see Activity logs.'));
+  // A cancel waits for the record being checked (JFSHD-152): the dialog says so and offers no delete.
+  app.selectedMigrationTask = { ...reconcileTask, status: 'CANCELLING' };
+  const cancelling = visibleText(context, dialog);
+  assert.ok(cancelling.includes('CANCELLING'));
+  assert.ok(cancelling.includes('Cancelling. The record being checked finishes first; the rule cannot be enabled until the task shows CANCELLED.'));
+  assert.ok(!cancelling.includes('Delete Task'));
+  app.selectedMigrationTask = { ...reconcileTask, kind: 'MIGRATION', status: 'CANCELLING' };
+  assert.ok(visibleText(context, dialog).includes('Cancelling. The item being synchronized finishes first; the rule cannot be deleted or moved to other connections until the task shows CANCELLED.'));
+  app.selectedMigrationTask = { ...reconcileTask, status: 'FAILED' };
 
   // The review KPI counts records only; task errors alone read as errors.
   const kpi = find((a, el) => el.name === 'div' && a['@click'] === "migrationDiagnosticTab = 'FAILED'");
@@ -366,10 +375,10 @@ test('the task list and the details dialog read progress, skipped counts, diagno
   assert.deepEqual(visibleText(context, errors), [], 'the filter text is not trimmed');
 });
 
-test('the task actions follow the server: Cancel only for a running task, Delete for every other, Clear Finished for what the clear removes', () => {
-  // The server cancels only a task this process runs (404 otherwise), deletes every task but a RUNNING one (409) and
-  // clears COMPLETED, FAILED and CANCELLED. No code writes QUEUED (tasks start RUNNING); a stored QUEUED row can only be
-  // deleted (JFSHD-166).
+test('the task actions follow the server: Cancel only for a running task, Delete for every stopped one, Clear Finished for what the clear removes', () => {
+  // The server cancels only a task this process runs (404 otherwise, also for a CANCELLING one), deletes every task but a
+  // RUNNING or CANCELLING one (409) and clears COMPLETED, FAILED and CANCELLED. No code writes QUEUED (tasks start
+  // RUNNING); a stored QUEUED row can only be deleted (JFSHD-166). A CANCELLING task offers neither (JFSHD-152).
   const { app, context } = dashboard();
   app.integrations = [rule];
   const cancel = find(a => a['@click'] === 'cancelMigration(task.id)');
@@ -378,28 +387,29 @@ test('the task actions follow the server: Cancel only for a running task, Delete
   const clear = find(a => a['@click'] === 'clearMigrationHistory()');
   const shown = (button: Node, scope: Record<string, unknown> = {}) => Boolean(evaluate(context, button.attribs!['x-show'], scope));
 
-  const expected: Record<string, { cancel: boolean; finished: boolean }> = {
-    RUNNING: { cancel: true, finished: false },
-    QUEUED: { cancel: false, finished: false },
-    COMPLETED: { cancel: false, finished: true },
-    FAILED: { cancel: false, finished: true },
-    CANCELLED: { cancel: false, finished: true },
+  const expected: Record<string, { cancel: boolean; deletable: boolean; finished: boolean }> = {
+    RUNNING: { cancel: true, deletable: false, finished: false },
+    CANCELLING: { cancel: false, deletable: false, finished: false },
+    QUEUED: { cancel: false, deletable: true, finished: false },
+    COMPLETED: { cancel: false, deletable: true, finished: true },
+    FAILED: { cancel: false, deletable: true, finished: true },
+    CANCELLED: { cancel: false, deletable: true, finished: true },
   };
-  for (const [status, { cancel: cancellable, finished }] of Object.entries(expected)) {
+  for (const [status, { cancel: cancellable, deletable, finished }] of Object.entries(expected)) {
     for (const kind of ['MIGRATION', 'RECONCILE']) {
       const task = { ...(kind === 'RECONCILE' ? reconcileTask : migrationTask), status };
       const label = `${kind} ${status}`;
       assert.equal(shown(cancel, { task }), cancellable, `${label}: Cancel in the list`);
-      assert.equal(shown(remove, { task }), !cancellable, `${label}: Delete in the list`);
+      assert.equal(shown(remove, { task }), deletable, `${label}: Delete in the list`);
       app.openMigrationDetails(task);
-      assert.equal(shown(removeInDetails), !cancellable, `${label}: Delete Task in the details dialog`);
+      assert.equal(shown(removeInDetails), deletable, `${label}: Delete Task in the details dialog`);
       app.migrationTasks = [task];
       assert.equal(app.hasFinishedMigrationTasks, finished, `${label}: hasFinishedMigrationTasks`);
       assert.equal(shown(clear), finished, `${label}: Clear Finished`);
     }
   }
-  app.migrationTasks = [{ ...migrationTask, status: 'QUEUED' }, { ...migrationTask, status: 'RUNNING' }];
-  assert.equal(shown(clear), false, 'queued and running tasks are kept by the clear');
+  app.migrationTasks = [{ ...migrationTask, status: 'QUEUED' }, { ...migrationTask, status: 'RUNNING' }, { ...migrationTask, status: 'CANCELLING' }];
+  assert.equal(shown(clear), false, 'queued, running and cancelling tasks are kept by the clear');
 });
 
 test('a reconcile task never loads into the migration form, and deleting it says the links it made stay', async () => {

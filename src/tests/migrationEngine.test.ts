@@ -38,6 +38,7 @@ function fixture(opts: {
     getSyncLinkByFreshId: (_connectionId: string, id: number) => (opts.linked?.includes(id) ? { id: 'link' } : null),
     createMigrationTask: (value: any) => { task = { ...value }; },
     updateMigrationProgress: (_id: string, update: any) => { Object.assign(task, update); },
+    markMigrationCancelling: () => { if (task.status !== 'RUNNING') return false; task.status = 'CANCELLING'; return true; },
     hasRunningMigration: (integrationId: string) => typeof opts.hasRunningMigration === 'function'
       ? opts.hasRunningMigration(integrationId)
       : Boolean(opts.hasRunningMigration)

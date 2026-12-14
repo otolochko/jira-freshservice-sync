@@ -1104,8 +1104,8 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
   (admin audit, `UNLINK` log; under any key that names the issue now, also an older key of a moved issue) or another
   rule could own the pair. A record that names more than one counterpart that exists is a conflict on either side, so a
   pair's outcome never depends on which pass reaches it first. It runs only on a disabled rule: `saveRule` refuses
-  to enable a rule while its `RECONCILE` task is `RUNNING`, and the start's checks and the task row run with no `await`
-  between them. It never writes to Jira or Freshworks and never lifts an ignored record. What it cannot prove is
+  to enable a rule while its `RECONCILE` task is `RUNNING` or `CANCELLING`, and the start's checks and the task row run
+  with no `await` between them. It never writes to Jira or Freshworks and never lifts an ignored record. What it cannot prove is
   reported per record (`Reconcile: …`), never guessed: a token on one side only, an ID field someone typed or a pair
   unlinked later must not become a link.
 - **Rule:** after a restore, never reject an uncertain creation without finding its record first (§28).
@@ -1155,8 +1155,26 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
   - A creation intent is resolved with the proven counterpart just before the link, and reopened when the link fails;
     a restart during that link leaves it resolved, so a later creation recovers that pair instead of creating a record.
   - A rule whose stored configuration cannot be read is not considered as a possible owner of a field-only pair.
-  - A cancel marks the task `CANCELLED` at once, and enabling the rule is accepted from then on, while a link already
-    running still finishes: wait for the `Link reconcile cancelled` entry before enabling the rule.
+- **Rule:** a cancelled migration task (historical migration or link reconcile) stays guarded until its provider
+  operation in flight has ended. `cancelMigration` only stops further calls (it drops the task from `runningTasks`) and
+  marks the row `CANCELLING`, only over `RUNNING` (`markMigrationCancelling`, never over a final status); the run writes
+  the final `CANCELLED` itself when that operation ends (`runBackgroundMigration`'s end, the `.catch` of `startMigration`,
+  `LinkReconciler.run`'s final save or the catch of `startReconcile`). Every check that asks whether a task runs
+  (`integrationIsBusy`, `hasRunningMigration`, `hasRunningReconcile`, `deleteMigrationTask`) counts `CANCELLING` like
+  `RUNNING`, so deleting the rule, changing its connections, enabling it after a reconcile, a new migration or
+  reconcile of it and deleting the task stay refused; Clear Finished keeps it; a second cancel answers 404. Startup turns
+  a stored `CANCELLING` row `CANCELLED` (the operation ended with the process), as it turns `RUNNING` into `FAILED`.
+- **Why:** until JFSHD-152 a cancel wrote `CANCELLED` at once, while the item's sync (or the reconcile's read or link)
+  was still writing: the rule could then be enabled with the reconcile's last link still being made, deleted or moved to
+  other connections under a migration item that was creating records and links scoped to the old connections. A new
+  status, not an in-memory flag, keeps the guards in SQLite, which `saveRule` reads synchronously right before it saves
+  (no await in between) and `deleteIntegration` inside its transaction.
+- **Check:** `src/tests/apiMigrationLinks.test.ts` (cancel during a deferred item sync: `CANCELLING`, delete and
+  connection change refused through the routes, task delete 409, second cancel 404, start 409, then `CANCELLED`, no
+  provider call after the cancel and everything accepted), `src/tests/apiReconcileLinks.test.ts` (enabling refused until
+  the read in flight ends; a cancel after the final save leaves `COMPLETED`), `src/tests/queueMigration.test.ts` (restart
+  recovery, `markMigrationCancelling` only over `RUNNING`). A new exit path of a run must write a final status, or the
+  rule stays busy until a restart.
 
 ## 16. Jira scoped tokens and service accounts go through the API gateway
 
@@ -1431,7 +1449,7 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
   recent activity, Activity logs, Settings polling status, Bulk migration), the Inbox reload on the health tick and
   `queueTick`. It never gates `fetchStats` (the engine state) or `fetchHealth` (the Inbox badge, the health widget, the
   maintenance banner, the rule rows' poll times). Bulk migration reloads on a tick only while `migrationInProgress`
-  (a task `QUEUED` or `RUNNING` in the list, or in the open details dialog); entering its tab, a return to the browser
+  (a task `QUEUED`, `RUNNING` or `CANCELLING` in the list, or in the open details dialog); entering its tab, a return to the browser
   tab and its own actions load it. Entering the Overview or Settings tab loads it once whatever the switch says, so a
   page shown while the switch is off never keeps the data of the dashboard's first load. `init()` registers one `visibilitychange` listener, only when
   `document.addEventListener` is a function (the test stubs have none): when the tab is shown again (not
@@ -1631,15 +1649,18 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
 - **Check:** `src/tests/dashboardBindings.test.ts` (every select with `x-for` options has `:selected`); in the browser,
   open a rule with saved statuses on the Status and Priority matrix and compare each shown option with the rule.
 - **Rule:** the Bulk migration task actions follow the server, not the status names of the type. Cancel shows only for
-  a `RUNNING` task; Delete (in the list and the details dialog) shows for every other status; Clear Finished shows
-  while `hasFinishedMigrationTasks`, which counts only `COMPLETED`, `FAILED` and `CANCELLED`. No code writes `QUEUED`:
+  a `RUNNING` task; Delete (in the list and the details dialog) shows for every status but `RUNNING` and `CANCELLING`
+  (`isMigrationTaskActive`); Clear Finished shows while `hasFinishedMigrationTasks`, which counts only `COMPLETED`,
+  `FAILED` and `CANCELLED`. A `CANCELLING` task keeps the list polling (`migrationInProgress`), has an amber badge and a
+  note in the details dialog that the current item finishes first. No code writes `QUEUED`:
   the engine creates every task (migration and reconcile) as `RUNNING`, and `QUEUED` is only the column default.
-- **Why:** `POST /api/migration/cancel/:id` cancels only a task this process runs (404 otherwise), the delete routes
-  refuse only `RUNNING` (409) and `POST /api/migration/clear` removes only those three statuses. Before JFSHD-166 the
+- **Why:** `POST /api/migration/cancel/:id` cancels only a task this process runs (404 otherwise, also for a
+  `CANCELLING` one), the delete routes refuse `RUNNING` and `CANCELLING` (409, §15) and `POST /api/migration/clear`
+  removes only those three statuses. Before JFSHD-166 the
   markup compared with `'PENDING'`, a status migration tasks never have; offering Cancel for a stored `QUEUED` row
   would have left it with an action that always fails and none that works.
 - **Check:** `src/tests/dashboardReconcileLinks.test.ts` (the Cancel, Delete and Clear Finished `x-show` per status and
-  kind).
+  kind, the `CANCELLING` note), `src/tests/dashboardAutoRefresh.test.ts` (polling while a task is `CANCELLING`).
 
 ## 20. Provider rate limits are per site; pacing never throws
 
@@ -1842,8 +1863,9 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
   it is read on every check, so no in-memory copy can disagree with the route.
 - **Known remainders:** a provider request already in flight when the pause starts completes, and a polling failure it
   causes is recorded as usual; a migration item whose sync had begun finishes, and nothing shows it (`processedItems` changes only
-  after the item's whole sync, and a cancel marks the task `CANCELLED` while that item still completes), so a window that
-  allows no write at all needs migrations cancelled well before it; a manual link that passed the check just before the pause
+  after the item's whole sync; after a cancel the task stays `CANCELLING` until that item's sync has ended, so only
+  `CANCELLED` shows that it stopped writing, §15), so a window that allows no write at all needs migrations cancelled
+  well before it; a manual link that passed the check just before the pause
   began still writes its artifacts; unresolved creation intents and side-effect reservations whose retry job waits behind
   the pause count in the Inbox once they are 15 minutes old (§22), because they really are unresolved.
 - **Check:** `src/tests/maintenancePause.test.ts` (setting semantics and invalid rows, routes, the manual link 409 and
