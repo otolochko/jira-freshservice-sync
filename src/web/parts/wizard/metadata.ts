@@ -129,15 +129,6 @@ export function wizardMetadataPart(api: ApiClient) {
       return !!search && !this.filteredJiraIssueTypes(search).some(t => t.name.toLowerCase() === search.toLowerCase());
     },
 
-    getJiraIssueTypeLabel(type: string): string {
-      if (!type) return 'Select Jira Issue Type...';
-      const list = (this.jiraIssueTypes && this.jiraIssueTypes.length > 0) 
-        ? this.jiraIssueTypes 
-        : ((this.globalJiraIssueTypes && this.globalJiraIssueTypes.length > 0) ? this.globalJiraIssueTypes : defaultJiraIssueTypes);
-      const found = list.find(t => t.name.toLowerCase() === type.toLowerCase());
-      return found ? found.name : type;
-    },
-
     async selectJiraProject(proj: JiraProject): Promise<void> {
       if (proj.key.toUpperCase() !== (this.wizardForm.jiraProjectKey || '').trim().toUpperCase()) {
         // The users of the old project are not assignable in the new one; keep none if its details fail to load.
