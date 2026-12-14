@@ -2938,14 +2938,18 @@ export class AppDatabase {
   /**
    * Queue a forced resync of one link (`POST /api/integrations/:id/links/:linkId/resync`): a MANUAL-tier RESYNC_LINK
    * job, carrying `direction` when one is given. A waiting resync job of the link is returned instead (`queued` false),
-   * raised to the MANUAL tier and given the direction when it has none. Null when the waiting job carries the other
-   * direction: answering with it would run the pair the way the caller did not ask for.
+   * raised to the MANUAL tier and given the direction when it has none. Two can wait (a run that went back to waiting,
+   * and the follow-up queued while it ran): the one that carries the requested direction is chosen first, then one
+   * without a direction, the older among equals (JFSHD-149). Null when every waiting job carries the other direction:
+   * answering with one would run the pair the way the caller did not ask for.
    */
   enqueueLinkResync(integrationId: string, link: SyncLink, direction?: CreationDirection): { jobId: string; queued: boolean } | null {
     return this.db.transaction(() => {
       const key = resyncJobKey(integrationId, link.id);
-      const waiting = this.db.prepare("SELECT id, json_extract(payload, '$.direction') AS direction FROM queue_jobs WHERE dedup_key = ? AND status = 'PENDING'")
-        .get(key) as { id: string; direction: string | null } | undefined;
+      const waiting = this.db.prepare(`SELECT id, json_extract(payload, '$.direction') AS direction FROM queue_jobs
+        WHERE dedup_key = ? AND status = 'PENDING'
+        ORDER BY (json_extract(payload, '$.direction') IS ?) DESC, (json_extract(payload, '$.direction') IS NULL) DESC, rowid LIMIT 1`)
+        .get(key, direction ?? null) as { id: string; direction: string | null } | undefined;
       if (waiting) {
         if (direction && waiting.direction && waiting.direction !== direction) return null;
         if (direction && !waiting.direction) this.db.prepare("UPDATE queue_jobs SET payload = json_set(payload, '$.direction', ?) WHERE id = ?").run(direction, waiting.id);

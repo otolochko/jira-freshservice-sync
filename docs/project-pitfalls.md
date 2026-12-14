@@ -750,6 +750,20 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
   - **Why:** a retained checkpoint alone makes the window grow forever; a "now" checkpoint loses data.
   - **Check:** `src/services/polling/pollingService.ts` Freshworks loop; the partial cursor is set
     only when `lastUpdatedAt - OVERLAP_MS > since`, and the sweep is skipped for that cycle.
+- **A short Jira page ends a scan only when Jira does not say that more follow (JFSHD-148):** the Jira loop in
+  `pollingService.ts` stops on `isLast`, and on a page shorter than `PAGE_SIZE` without a token only when the client
+  reports no `isLast` at all. `JiraClient.searchIssues` always sets it: from the response on `/search/jql`, and on the
+  offset fallback from `total` (`startAt + issues.length >= total`). A non-final page without a token continues by key
+  (`key > <last key>`, offset zero); an empty non-final page throws, so the checkpoint is retained.
+  - **Why:** a server may return fewer issues than `maxResults` asks for (a lower server-side page cap). The short
+    first page then ended the scan and the checkpoint advanced past every issue on the unread pages: an unlinked one
+    stayed undiscovered until its next update, a linked one waited for the linked-record sweep.
+  - **Known remainder:** a server whose `total` stays above what its listing returns fails the direction on every
+    cycle (`Jira polling returned an empty non-final page`) instead of skipping silently; a small server page cap
+    also shrinks what one cycle reads inside the direction budget (oversized windows need Bulk Migration).
+  - **Check:** `src/tests/polling.test.ts` (the two JFSHD-148 tests run the real client on the offset fallback with
+    one issue per page: both issues queued and the checkpoint advanced; a total that is never reached keeps the
+    checkpoint and the queued work). `linkReconciler.ts` (`jiraPass`) follows the same rule.
 - **A page and a checkpoint belong to the connection they were read from (JFSHD-147):** `isActive` in
   `pollingService.ts`, checked after every provider await, also requires that the rule still reads the direction's
   source side from the connection the cycle polls; the enqueue and `completePollingCycle` follow it with no `await`
@@ -1050,7 +1064,8 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
   - Retention can purge the resolved creation intent of a pair whose recovery is still pending (resolved, linked
     intents are purged with the failed-job retention, default 30 days); the pair then turns into review as if it
     never had a snapshot. Traced from code, not reproduced.
-- **Check:** `src/tests/apiLinkResync.test.ts` (the gates of the forced resync of one pair, its tier and waiting job),
+- **Check:** `src/tests/apiLinkResync.test.ts` (the gates of the forced resync of one pair, its tier and waiting job,
+  two waiting jobs of a pair, §35),
   `src/tests/dashboardLinkStatus.test.ts` (button rules, request bodies, outcomes, the read of the pair),
   `src/tests/dashboardInbox.test.ts` (pushes on the Inbox), `src/tests/apiMigrationLinks.test.ts` (whitelist, states,
   attention filter, read-only, `state` of the pair lookup),
@@ -2618,6 +2633,25 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
   discovery and manual pushes. Strict tiers keep operator work and discovered changes ahead of background work, the
   N − 1 cap keeps a slot for them while background work fills the others, and the per-integration choice keeps one
   rule's backlog from starving the other rules of the same tier.
+- **Rule:** a dedup key can have two `PENDING` rows (JFSHD-149). An enqueue looks only for a `PENDING` row, so a record
+  whose job is `PROCESSING` gets a follow-up; when that run goes back to waiting (a transient failure with backoff, a
+  postponement by the schedule, a rate-limit pause or `RecordBusyError`, a restart), both wait. Code that only asks
+  whether a job waits may read any of them (`SELECT 1`; the tier raise of `enqueuePollingEntities` updates every row).
+  Code that answers with one waiting job, or refuses because of it, must choose among all of them:
+  `enqueueLinkResync` takes the job that carries the requested direction, then one without a direction (which takes
+  it), the older among equals, and returns null (409) only when every waiting job carries the other direction.
+  - **Why:** it read one row, the older one, so a request for the direction of the follow-up was refused with
+    `A resync of this pair in the other direction is already queued` while a job of that very direction waited, and a
+    follow-up without a direction could not take the requested one.
+  - **Known remainders:** among jobs that match equally (both carry the requested direction, or neither has one) the
+    older answers. That is the run that went back to waiting, so it can be on backoff or parked, and the follow-up,
+    due at once, may run before the job whose id the request returned. `enqueueLinkSync` (a manual link's initial
+    sync) still reads one waiting row, unordered: it gives that job its direction whatever the job carried, so it
+    never refuses, and two rows can wait for a new link only when a resync job of it is claimed, gets a follow-up and
+    is postponed while the manual link writes its pairing artifacts under the link lock.
+  - **Check:** `src/tests/apiLinkResync.test.ts` (a run that fails in the worker while the other direction is queued
+    behind it; all 27 combinations of the two jobs' directions and the request, after a retry and after a
+    postponement; a bulk resync follow-up raised to `MANUAL`).
 - **Rule:** lock contention is not a failure. `RecordBusyError` (`src/services/sync/handlerSteps.ts`, message
   `Sync already in progress for <key>`, the prefix historical migration retries on) is thrown only before a handler
   wrote anything: by the pre-read check of both handlers, by `acquireRecordLocks` after the read, and by

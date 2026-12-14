@@ -214,7 +214,9 @@ export class PollingService {
                 return issue.key;
               });
               this.db.enqueuePollingEntities(rule.id, direction, keys);
-              if (batch.isLast || (!batch.nextPageToken && keys.length < PAGE_SIZE)) break;
+              // A short page ends the scan only when Jira does not say that more follow (JFSHD-148): the offset fallback
+              // derives isLast from the total, and its server may return fewer issues than maxResults asks for.
+              if (batch.isLast ?? (!batch.nextPageToken && keys.length < PAGE_SIZE)) break;
               if (!keys.length) throw new Error('Jira polling returned an empty non-final page');
               if (batch.nextPageToken) {
                 if (tokens.has(batch.nextPageToken)) throw new Error('Jira polling cursor did not advance');
