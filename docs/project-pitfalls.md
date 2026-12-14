@@ -1330,21 +1330,43 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
   and their bound classes give exactly one); in the browser at 390 px, the computed `color` of the active button.
 - **Rule:** `public/index.html` has no inline script. The dashboard code is bundled from `src/web/dashboard.ts` into
   `/assets/dashboard.js`, a classic `<script src>` (no `defer`, `async` or `type="module"`) at the end of
-  `<body>`; only that entry has a side effect: it assigns `syncApp`, `lineChart` and `createApiClient` to
-  `globalThis`, which the `x-data` attributes call. The bundle is strict-mode code (esbuild follows `strict` in
+  `<body>`; only that entry has a side effect: on `alpine:init` it registers `syncApp`, `lineChart` and `searchSelect`
+  with `Alpine.data` (the only names an `x-data` attribute can use, see the CSP rule below), and it assigns `syncApp`,
+  `lineChart` and `createApiClient` to `globalThis` for the tests. The bundle is strict-mode code (esbuild follows `strict` in
   `src/web/tsconfig.json`). `/assets/dashboard.js` is served only with a session (401 otherwise, `no-store`), like
   `index.html`: it holds the API map and tenant field ids. `theme.js` and `login.js` stay public.
 - **Why:** Alpine (`defer` in `<head>`) starts right after it runs; a deferred or module dashboard script would run
   later and leave a blank dashboard, while the CI health check stays green.
 - **Check:** `src/tests/dashboardAssets.test.ts` (script order), `src/tests/sessionAuth.test.ts` (gating, including
   path variants); the dashboard tests run the shipped bundle.
-- **Rule:** the pages have no inline `<script>`, `on*=` handler or `javascript:` URL, and the Content Security Policy
-  (`src/services/http/securityHeaders.ts`) is `script-src 'self' 'unsafe-eval'`. `'unsafe-eval'` stays while the
-  dashboard uses the standard Alpine.js build (its `x-*` expressions are evaluated); dropping it needs the Alpine CSP
-  build and expressions it can parse. `style-src` keeps `'unsafe-inline'` for the `<style>` blocks and `:style`.
-- **Why:** an inline script is blocked without an error the CI notices; the page just stays blank or unstyled.
-- **Check:** `src/tests/apiHardening.test.ts` (exact policy), `src/tests/dashboardAssets.test.ts` (no inline script or
-  handler); in the browser, no CSP violation in the console on `/login` and `/`.
+- **Rule:** the pages have no inline `<script>`, `on*=` handler, `javascript:` URL, `<style>` element or `style`
+  attribute, and the Content Security Policy (`src/services/http/securityHeaders.ts`) is `script-src 'self'` and
+  `style-src 'self'`. Page CSS lives in `public/tailwind.input.css` (built into `/tailwind.css`, shared by both pages). A
+  `:style` binding uses the object form (`:style="{ width: percent + '%' }"`, which Alpine applies through CSSOM); a
+  string `:style` or `setAttribute('style', …)` is blocked. Browser code sets styles through `element.style`.
+- **Why:** an inline script or style is blocked without an error the CI notices; the page just stays blank or unstyled.
+- **Check:** `src/tests/apiHardening.test.ts` (exact policy), `src/tests/dashboardAssets.test.ts` (no inline script,
+  handler, `<style>` or `style` attribute), `src/tests/dashboardCspExpressions.test.ts` (no string `:style`); in the
+  browser, no CSP violation in the console on `/login` and `/`.
+- **Known remainder:** `public/sync-hub-favicon.svg` keeps its inline `<style>` (theme colours, with a dark-scheme
+  override). Browsers render it as an image, where the document's CSP does not apply; only opening the file directly
+  shows it unstyled, with a CSP violation.
+- **Rule:** Alpine is the CSP build (`@alpinejs/csp`, vendored as `public/vendor/alpinejs/alpine.min.js` and pinned at
+  the same exact version as a devDependency). It never evaluates code: it parses each `x-*` expression with its own
+  parser and resolves names only in the Alpine scope (the `x-data` components, `x-for` names, magics). An expression is
+  one expression: no `?.`, `??`, arrow function, template literal, regex, `typeof`, compound assignment or second
+  statement (`a; b`), and no global (`Math`, `Number`, `String`, `JSON`, `Object`, `window`, `document`). Logic goes
+  into a typed method of the part that owns the state (`stageWarnings('fields')`, `linkPushBusy(link.id)`), a backdrop
+  handler is `@click.self="…"`, and a dropdown that keeps local state is `x-data="searchSelect"` (`toggle(ref)`,
+  `choose(selectJiraProject, p)`, `assign(row, 'jiraField', f.id)`), never an inline `x-data` object. `x-data` names
+  only components registered with `Alpine.data`. The CSP build also refuses writes to DOM objects (`$el.value = …`),
+  `x-html`, and binds a handler that is a bare member reference (`$refs.dialog.close`) to the scope: call it.
+- **Why:** the standard build needed `'unsafe-eval'`. The CSP build rejects such an expression only at runtime, with a
+  console error, and the control is dead while every test that runs the code in a VM still passes.
+- **Check:** `src/tests/dashboardCspExpressions.test.ts` (every directive of `index.html` through the installed
+  package's parser, every name against the scope it runs in, the names the evaluator refuses, DOM writes, the
+  registered components, the vendored file equal to the package's `dist/cdn.min.js` and its README checksum); in the
+  browser, no `Alpine Expression Error` in the console.
 - **Rule:** `syncApp()` (`src/web/app.ts`) builds the dashboard object from part factories with `compose()`
   (`src/web/compose.ts`), which copies property descriptors and refuses a member defined twice. Never merge parts
   with a spread, `Object.assign`, a class or a prototype; each part returns a fresh object, and `App` is an
@@ -1389,8 +1411,8 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
   switches), `src/tests/dashboardWriteSafety.test.ts` (intervals `[4000]`, `[10000, 4000]` on the Queue tab, the
   exact watcher list).
 - **Rule:** bind `:disabled` to a real boolean (`!!expr`) when the expression is a property read that can be
-  `undefined`, such as a per-row entry (`inboxResolve[intent.marker]?.busy`).
-- **Why:** with the vendored Alpine 3.13.3 a property read that yields `undefined` (`o.y`, `o[k]?.busy`) leaves the
+  `undefined`, such as a per-row entry (`:disabled="!!row.busy"`).
+- **Why:** with Alpine 3.13.3 (the vendored build until JFSHD-135) a property read that yields `undefined` (`o.y`, `o[k]?.busy`) leaves the
   control disabled (`disabled="disabled"`), while a literal `undefined` or `false` does not. The Inbox Resolve form
   was disabled before its first use until its bindings got `!!`.
 - **Check:** `src/tests/dashboardInbox.test.ts` (every dotted `:disabled` of the Inbox block starts with `!!`); in the

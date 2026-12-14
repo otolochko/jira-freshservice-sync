@@ -37,6 +37,9 @@ function dashboard(options: { stored?: string | null; storage?: 'throws'; savedT
     clearTimeout: () => {},
   });
   const app = loadSyncApp(context);
+  // Loading the bundle registers the Alpine components on alpine:init (src/web/dashboard.ts); the tests count what
+  // init() adds after that.
+  if (options.listeners !== false) assert.deepEqual(listeners.splice(0).map(l => l.name), ['alpine:init'], 'the bundle listens for alpine:init only');
   context.apiRequest = async (url: string, init: { method?: string } = {}) => {
     requests.push({ method: init.method || 'GET', url });
     const data = url === '/api/health/details' ? { status: 'ok', problems: [] }

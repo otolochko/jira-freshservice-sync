@@ -174,7 +174,9 @@ test('Esc, the backdrop and Cancel answer no; only the confirm button answers ye
   const inside = tags().filter(t => t.inDialog === 'confirm-dialog');
   const dialog = tags().find(t => t.attrs.id === 'confirm-dialog')!;
   assert.equal(dialog.attrs['@close'], '$el.open || answerConfirm(false)');
-  assert.equal(dialog.attrs['@click'], '(e) => { if (e.target === $el) answerConfirm(false); }');
+  // The .self modifier: only a click on the dialog itself (its backdrop), never one inside the panel, answers no.
+  assert.equal(dialog.attrs['@click.self'], 'answerConfirm(false)');
+  assert.equal(dialog.attrs['@click'], undefined);
   const buttons = inside.filter(t => t.name === 'button');
   assert.deepEqual(buttons.map(b => [b.attrs['@click'], 'autofocus' in b.attrs, b.attrs['x-text']]), [
     ['answerConfirm(false)', true, 'confirmDialog.cancelLabel'],
@@ -200,7 +202,8 @@ test('the @close and backdrop expressions answer only the question that is open'
   run(dialogTag.attrs['@close'], { $el: dialog });
   assert.equal(await answer, false);
 
-  const backdrop = run(dialogTag.attrs['@click'], { $el: dialog });
+  // Alpine's .self modifier runs the handler only when the click's target is the dialog itself.
+  const backdrop = (event: { target: unknown }) => { if (event.target === dialog) run(dialogTag.attrs['@click.self'], { $el: dialog }); };
   const again = app.askConfirm(question);
   backdrop({ target: {} });
   assert.equal(dialog.open, true, 'a click inside the panel keeps the dialog open');

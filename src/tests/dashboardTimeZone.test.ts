@@ -210,13 +210,17 @@ function elements() {
 test('dates in the markup go through formatDate or queueDate', () => {
   assert.doesNotMatch(html, /substring\(0, 19\)|replace\('T', ' '\)/, 'no raw ISO or SQLite text is cut for display');
   assert.doesNotMatch(html, /x-text="job\.updatedAt"/);
-  for (const binding of ['queueDate(job.updatedAt)', "queueDate(task.createdAt) || '-'", "queueDate(selectedMigrationTask?.createdAt) || '-'",
-    "queueDate(selectedMigrationTask?.updatedAt) || '-'", 'formatDate(item.timestamp)']) {
+  for (const binding of ['queueDate(job.updatedAt)', "queueDate(task.createdAt) || '-'", "queueDate(migrationTask.createdAt) || '-'",
+    "queueDate(migrationTask.updatedAt) || '-'", 'formatDate(item.timestamp)']) {
     assert.ok(html.includes(`x-text="${binding}"`), binding);
   }
   assert.ok(html.includes('Days are in UTC'), 'the daily charts keep their UTC note');
   const chart = elements().find(el => el.attrs['x-data'] === 'lineChart(queueChart)');
-  assert.equal(chart?.attrs['x-effect'], 'days = queueHours; setZone(timeZone)');
+  assert.equal(chart?.attrs['x-effect'], 'days = queueHours');
+  // The CSP build of Alpine runs one statement per directive: the zone is applied by an x-effect inside the chart.
+  const start = html.indexOf('x-data="lineChart(queueChart)"');
+  const zone = html.indexOf('x-effect="setZone(timeZone)"', start);
+  assert.ok(start > 0 && zone > start && !html.slice(start, zone).includes('</section>'), 'the queue chart calls setZone(timeZone) in its own scope');
   assert.ok(html.includes(`x-text="zone === 'utc' ? 'Hours are in UTC' : 'Hours are in local time'"`));
 });
 

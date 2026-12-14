@@ -66,6 +66,12 @@ function chartMembers(config: ChartConfig) {
     return el;
   }
 
+  // Inline styles go through CSSOM: the Content Security Policy blocks style attributes.
+  function paint(el: SVGElement, styles: Record<string, string>) {
+    for (const key of Object.keys(styles)) el.style.setProperty(key, styles[key]);
+    return el;
+  }
+
   return {
     config,
     kind: config.type || 'line',
@@ -128,10 +134,11 @@ function chartMembers(config: ChartConfig) {
       const totals = this.config.series.map(s => `${s.label} total ${integer.format(this.days.reduce((sum, d) => sum + (Number(d[s.key]) || 0), 0))}`);
       return `${this.config.title}. ${this.kind === 'line' ? 'Line' : this.kind === 'stacked' ? 'Stacked bar' : 'Bar'} chart, ${this.days.length} ${hourly ? 'hours' : 'days'} from ${first} to ${last}. ${totals.join(', ')}.`;
     },
-    get tipStyle(): string {
-      if (this.active === null) return '';
+    /** The tooltip's position beside the active point, bound as an object `:style` (empty when no point is active). */
+    get tipStyle(): Partial<Pick<CSSStyleDeclaration, 'left' | 'right'>> {
+      if (this.active === null) return {};
       const x = this.x(this.active);
-      return x > this.width / 2 ? `right:${Math.round(this.width - x + 12)}px` : `left:${Math.round(x + 12)}px`;
+      return x > this.width / 2 ? { right: `${Math.round(this.width - x + 12)}px` } : { left: `${Math.round(x + 12)}px` };
     },
 
     // Bar charts centre each bar in an equal band; lines run from edge to edge of the plot.
@@ -203,12 +210,12 @@ function chartMembers(config: ChartConfig) {
       for (const s of (this.kind === 'line' ? this.config.series : [])) {
         const color = `var(--viz-${s.color})`;
         const points = this.days.map((day, i): [number, number] => [this.x(i), this.y(Number(day[s.key]) || 0)]);
-        node('path', {
+        paint(node('path', {
           d: points.map((p, i) => (i ? 'L' : 'M') + p[0].toFixed(1) + ' ' + p[1].toFixed(1)).join(' '),
-          fill: 'none', 'stroke-width': 2, 'stroke-linejoin': 'round', 'stroke-linecap': 'round', style: `stroke:${color}`
-        }, svg);
+          fill: 'none', 'stroke-width': 2, 'stroke-linejoin': 'round', 'stroke-linecap': 'round'
+        }, svg), { stroke: color });
         for (const [px, py] of (gap >= 14 ? points : [])) {
-          node('circle', { cx: px, cy: py, r: 4, 'stroke-width': 2, style: `fill:${color};stroke:rgb(var(--card))` }, svg);
+          paint(node('circle', { cx: px, cy: py, r: 4, 'stroke-width': 2 }, svg), { fill: color, stroke: 'rgb(var(--card))' });
         }
         // Direct label at the line end; skipped when it would collide with an earlier label.
         const [lx, ly] = points[n - 1];
@@ -216,7 +223,7 @@ function chartMembers(config: ChartConfig) {
           placedLabels.push(ly);
           node('text', { x: lx + 10, y: ly + 4, class: 'viz-end-label' }, svg, format(Number(this.days[n - 1][s.key]) || 0, top));
         }
-        const marker = node('circle', { r: 6, 'stroke-width': 2, visibility: 'hidden', style: `fill:${color};stroke:rgb(var(--card))` }, svg);
+        const marker = paint(node('circle', { r: 6, 'stroke-width': 2, visibility: 'hidden' }, svg), { fill: color, stroke: 'rgb(var(--card))' });
         this.activeMarkers.push({ marker, series: s });
       }
 
@@ -251,7 +258,7 @@ function chartMembers(config: ChartConfig) {
           const h = Math.max(yBottom - yTop, 1);
           const r = (!stacked || k === lastIndex) ? Math.min(radius, h) : 0;
           const d = `M${x0} ${yBottom}V${yBottom - h + r}` + (r ? `Q${x0} ${yBottom - h} ${x0 + r} ${yBottom - h}H${x0 + barWidth - r}Q${x0 + barWidth} ${yBottom - h} ${x0 + barWidth} ${yBottom - h + r}` : `H${x0 + barWidth}`) + `V${yBottom}Z`;
-          node('path', { d, style: `fill:var(--viz-${s.color})` + (stacked ? ';stroke:rgb(var(--card));stroke-width:1' : '') }, svg);
+          paint(node('path', { d }, svg), stacked ? { fill: `var(--viz-${s.color})`, stroke: 'rgb(var(--card))', 'stroke-width': '1' } : { fill: `var(--viz-${s.color})` });
         });
       });
     },

@@ -50,6 +50,12 @@ export function overviewPart() {
       this.tab = 'logs';
     },
 
+    /** View all logs: clears the Activity logs filters, then opens that tab. */
+    viewAllLogs(): void {
+      this.clearLogFilters();
+      this.tab = 'logs';
+    },
+
     get enabledRules(): number {
       return this.integrations.filter(rule => rule.enabled).length;
     },

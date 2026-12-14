@@ -389,7 +389,7 @@ test('a hint does nothing while the wizard or another dialog is open', () => {
 
 // --- Markup --------------------------------------------------------------------------
 
-const HINT_TEMPLATE = /<template x-for="hint in \[errorHintFor\(([^"]*)\)\]\.filter\(Boolean\)" :key="hint\.code">\s*(<p [^]*?<\/p>)\s*<\/template>/g;
+const HINT_TEMPLATE = /<template x-for="hint in errorHintsFor\(([^"]*)\)" :key="hint\.code">\s*(<p [^]*?<\/p>)\s*<\/template>/g;
 
 /** The hint templates of the page with their position, arguments and row markup. */
 const templates = [...html.matchAll(HINT_TEMPLATE)].map(m => ({ index: m.index!, args: m[1], row: m[2] }));
@@ -417,7 +417,7 @@ test('every surface shows the hint under its stored error, with the rule it belo
     // Rows that toggle on click keep the row closed when the hint's button is used.
     const click = name.startsWith('Activity logs') ? '@click.stop' : '@click';
     assert.ok(found[0].row.includes(`<button type="button" x-show="hint.action" ${click}="openErrorHint(hint, ${integration})"`), name);
-    assert.ok(found[0].row.includes('<span x-text="hint.text"></span>') && found[0].row.includes('x-text="hint.action?.label"'), name);
+    assert.ok(found[0].row.includes('<span x-text="hint.text"></span>') && found[0].row.includes(`x-text="hint.action ? hint.action.label : ''"`), name);
     assert.ok(!/x-html|lastError|\.error\b|\.message\b/.test(found[0].row), `${name}: the row shows only the hint`);
   }
 });
@@ -444,8 +444,9 @@ test('the hint templates evaluate against the dashboard and call its methods', (
     'run.error || run.message, run.integrationId': 'JIRA_FIELD_NOT_ON_SCREEN',
     'pair.error || pair.message, pair.integrationId': 'RATE_LIMITED',
   };
+  assert.equal(templates.length, 8, 'every hint template is checked');
   for (const t of templates) {
-    const hints = plain(vm.runInContext(`with (app) { with (scope) { [errorHintFor(${t.args})].filter(Boolean) } }`, context));
+    const hints = plain(vm.runInContext(`with (app) { with (scope) { errorHintsFor(${t.args}) } }`, context));
     assert.equal(hints.length, 1, t.args);
     assert.equal(hints[0].code, expected[t.args], t.args);
     const click = /@click(?:\.stop)?="([^"]*)"/.exec(t.row)![1];
@@ -456,7 +457,7 @@ test('the hint templates evaluate against the dashboard and call its methods', (
   assert.match(plain(vm.runInContext("with (app) { with (scope) { [errorHintFor(item.lastError, item.integrationId, item.direction === 'FRESH_TO_JIRA' ? 'fresh' : 'jira')] } }", context))[0].text,
     /^Freshworks rejected/, 'the polled side of a Freshworks → Jira direction is Freshworks');
   context.scope = { job: { lastError: 'HTTP 404 Entity Not Found (Deleted or moved): gone', integrationId: 'i1' } };
-  assert.deepEqual(plain(vm.runInContext('with (app) { with (scope) { [errorHintFor(job.lastError, job.integrationId)].filter(Boolean) } }', context)), []);
+  assert.deepEqual(plain(vm.runInContext('with (app) { with (scope) { errorHintsFor(job.lastError, job.integrationId) } }', context)), []);
 });
 
 test('the elements the hints focus exist: the resolve and transition-path blocks of the wizard and the Jira scoped-token option', () => {

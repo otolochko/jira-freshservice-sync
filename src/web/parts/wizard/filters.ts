@@ -37,6 +37,11 @@ export function wizardFiltersPart() {
         fieldPlaceholder: 'Field (e.g. thirdparty_vendor)', valuePlaceholder: 'Value' }
     ] as FilterScopeCard[],
 
+    /** The scope cards of one side (`jiraFilters` or `freshFilters`), in the order the editor shows them. */
+    filterScopesOf(side: string): FilterScopeCard[] {
+      return this.filterScopes.filter(s => s.side === side);
+    },
+
     /** Deep-copies filter nodes (conditions and nested groups) so the form never shares references with its source. */
     copyFilterNodes(nodes: unknown): FilterNode[] {
       return (Array.isArray(nodes) ? nodes : []).map((node: FilterNode): FilterNode => this.isFilterGroup(node)

@@ -22,6 +22,12 @@ export function settingsPart(api: ApiClient) {
       } catch (e) { console.error('Failed to load polling status', e); }
     },
 
+    /** The heading of a polling status row: the rule's name (its id when no rule has it) and the direction. */
+    pollingStateTitle(state: PollingState): string {
+      const rule = this.integrations.find(i => i.id === state.integrationId);
+      return ((rule && rule.name) || state.integrationId) + ' · ' + state.direction;
+    },
+
     async fetchRetentionSettings(): Promise<void> {
       try {
         const res = await api.request('/api/settings/retention');

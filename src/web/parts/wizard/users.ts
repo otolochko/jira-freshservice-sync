@@ -67,6 +67,16 @@ export function wizardUsersPart() {
       return trimmed(savedName);
     },
 
+    /** The line under a row's Jira account id: who it is, 'Not in the loaded list' for an unknown id, '' while blank. */
+    jiraUserCaption(row: UserMappingRow): string {
+      return this.jiraUserLabel(row.jiraAccountId, row.jiraDisplayName) || (String(row.jiraAccountId || '').trim() ? 'Not in the loaded list' : '');
+    },
+
+    /** The line under a row's agent id: who it is, 'Not in the loaded list' for an unknown id, '' while blank. */
+    freshAgentCaption(row: UserMappingRow): string {
+      return this.freshAgentLabel(row.freshUserId, row.freshName) || (trimmed(row.freshUserId) ? 'Not in the loaded list' : '');
+    },
+
     /**
      * `userSync` as the save sends it: rows blank on both sides dropped (a half row is sent, so the server names what
      * is missing), ids trimmed, agent ids as numbers, empty names and e-mails left out, and a blank fallback left out.

@@ -16,6 +16,11 @@ export function statsPart(api: ApiClient) {
       activeIntegrationsCount: 0
     } as DashboardStats,
 
+    /** The Synced issues figure: the linked pair count with thousands separators, or '—' while unknown. */
+    get syncLinksFigure(): string {
+      return this.stats.syncLinksCount?.toLocaleString() ?? '—';
+    },
+
     async fetchStats(): Promise<void> {
       try {
         const res = await api.request('/api/stats');

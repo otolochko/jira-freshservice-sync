@@ -19,6 +19,12 @@ export function rulePreviewPart(api: ApiClient) {
     // Bumped by every open and run, so a late answer of an earlier preview is dropped.
     previewSeq: 0,
 
+    /** The previewed rule (the draft or the saved rule) syncs both ways, so either side can be the source. */
+    get previewBidirectional(): boolean {
+      const rule = this.previewDraft || this.previewIntegration;
+      return !!rule && rule.direction === 'BIDIRECTIONAL';
+    },
+
     openPreview(item: IntegrationRule): void {
       this.previewIntegration = item;
       this.previewDraft = null;

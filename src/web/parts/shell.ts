@@ -32,6 +32,16 @@ export function shellPart(api: ApiClient) {
     // Only a stored '0' turns it off, so a missing or unreadable value keeps the pages refreshing.
     autoRefresh: (() => { try { return localStorage.getItem('syncHub.autoRefresh') !== '0'; } catch (_e) { return true; } })(),
 
+    /** Title of the tab shown, for the page heading ('' for an unknown tab). */
+    get currentTabTitle(): string {
+      return this.navItems.find(item => item.id === this.tab)?.title ?? '';
+    },
+
+    /** Whether the tab shown is one of the destinations under More in the mobile bar. */
+    get moreNavActive(): boolean {
+      return this.navItems.slice(4).some(item => item.id === this.tab);
+    },
+
     async fetchSession(): Promise<void> {
       try {
         const res = await api.request('/api/session');

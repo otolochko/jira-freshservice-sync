@@ -18,168 +18,9 @@
   <link rel="stylesheet" href="/vendor/lucide/lucide.css">
   <link rel="stylesheet" href="/vendor/fontawesome/css/fontawesome.min.css">
   <link rel="stylesheet" href="/vendor/fontawesome/css/brands.min.css">
-  
-  <style>
-    [x-cloak] { display: none !important; }
-
-    :root {
-      color-scheme: light dark;
-      scrollbar-color: rgb(var(--scroll-thumb)) rgb(var(--canvas));
-      scrollbar-width: thin;
-      accent-color: rgb(var(--focus));
-    }
-    :root:has(> head > meta[name="color-scheme"][content="dark"]) {
-      color-scheme: dark;
-    }
-    :root:has(> head > meta[name="color-scheme"][content="light"]) {
-      color-scheme: light;
-    }
-
-    .custom-scrollbar,
-    .custom-scroll {
-      scrollbar-color: rgb(var(--scroll-thumb)) rgb(var(--canvas));
-      scrollbar-width: thin;
-    }
-    
-    /* Legacy fallback for WebKit/Blink browsers without standard scrollbar-color */
-    @supports not (scrollbar-color: auto) {
-      :root,
-      .custom-scrollbar,
-      .custom-scroll {
-        scrollbar-width: auto;
-      }
-      ::-webkit-scrollbar { width: 6px; height: 6px; }
-      ::-webkit-scrollbar-track { background: rgb(var(--canvas)); }
-      ::-webkit-scrollbar-thumb { background: rgb(var(--scroll-thumb)); border-radius: 4px; }
-      ::-webkit-scrollbar-thumb:hover { background: rgb(var(--scroll-thumb-hover)); }
-    }
-    
-    /* Native HTML <dialog> styling and backdrop */
-    dialog {
-      border: none;
-      padding: 0;
-      background: transparent;
-      color: inherit;
-      margin: auto;
-      max-width: 100vw;
-      max-height: 100vh;
-    }
-    dialog:not([open]) {
-      display: none;
-    }
-
-    /* Native selects draw the same chevron, inset and height as the custom dropdown triggers. */
-    select:not([multiple]):not([size]) {
-      appearance: none;
-      -webkit-appearance: none;
-      padding-right: 2.25rem;
-      background-repeat: no-repeat;
-      background-position: right 0.9375rem center;
-      background-size: 10px 10px;
-      background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 512 512'%3E%3Cpath fill='%23A1A1A1' d='M233.4 406.6c12.5 12.5 32.8 12.5 45.3 0l192-192c12.5-12.5 12.5-32.8 0-45.3s-32.8-12.5-45.3 0L256 338.7 86.6 169.4c-12.5-12.5-32.8-12.5-45.3 0s-12.5 32.8 0 45.3l192 192z'/%3E%3C/svg%3E");
-    }
-    html.light select:not([multiple]):not([size]) {
-      background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 512 512'%3E%3Cpath fill='%23666666' d='M233.4 406.6c12.5 12.5 32.8 12.5 45.3 0l192-192c12.5-12.5 12.5-32.8 0-45.3s-32.8-12.5-45.3 0L256 338.7 86.6 169.4c-12.5-12.5-32.8-12.5-45.3 0s-12.5 32.8 0 45.3l192 192z'/%3E%3C/svg%3E");
-    }
-    dialog::backdrop {
-      background: rgb(var(--scrim));
-      backdrop-filter: blur(4px);
-      overflow: hidden;
-      overscroll-behavior: contain;
-    }
-    dialog:modal,
-    [role="dialog"][aria-modal="true"] {
-      overscroll-behavior: contain;
-    }
-
-    /* Health popover: top-layer, anchored to the invoking button; centered by the UA where anchor positioning is unsupported */
-    #health-popover {
-      color: inherit;
-      margin: 0;
-      padding: 0;
-      width: min(20rem, calc(100vw - 1.5rem));
-    }
-    @supports (position-area: block-start) {
-      #health-popover {
-        inset: auto;
-        position-area: block-start span-inline-end;
-        position-try-fallbacks: flip-block, flip-inline, flip-block flip-inline;
-        margin: 0.5rem;
-      }
-    }
-
-    /* Bordered surfaces and header */
-    .glass-card {
-      background: rgb(var(--card));
-      border: 1px solid rgb(var(--hairline));
-    }
-    /* Light theme: cards sit slightly above the page (Geist "border + small" elevation) */
-    html.light .glass-card { box-shadow: 0 2px 2px rgb(0 0 0 / 0.04); }
-    
-    .glass-header {
-      background: rgb(var(--card));
-      border-bottom: 1px solid rgb(var(--hairline));
-    }
-
-    .glass-sidebar {
-      background: rgb(var(--card));
-      border-right: 1px solid rgb(var(--hairline));
-    }
-
-    /* Chart tokens: categorical hues and status red validated per theme (see docs/ui-design.md) */
-    html.dark {
-      --viz-blue: #0A72EF;
-      --viz-orange: #E56910;
-      --viz-critical: #E5484D;
-      --viz-neutral: #A1A1A1;
-    }
-    html.light {
-      --viz-blue: #006BFF;
-      --viz-orange: #E56910;
-      --viz-critical: #E5484D;
-      --viz-neutral: #666666;
-    }
-    .viz-grid { stroke: rgb(var(--hairline)); stroke-width: 1; }
-    .viz-axis { stroke: rgb(var(--c-slate-600)); stroke-width: 1; }
-    .viz-crosshair { stroke: rgb(var(--c-slate-500)); stroke-width: 1; }
-    .viz-tick { fill: rgb(var(--c-slate-500)); font-size: 11px; }
-    .viz-band { fill: rgb(var(--c-slate-500)); opacity: 0.18; }
-    .viz-end-label { fill: rgb(var(--c-slate-400)); font-size: 11px; font-weight: 600; }
-
-    /* Run and log status: a coloured dot and a sentence-case label, no filled pill */
-    .status-label { display: inline-flex; align-items: center; gap: 6px; color: rgb(var(--fg)); font-weight: 500; }
-    .status-label::before { content: ''; width: 8px; height: 8px; border-radius: 9999px; flex-shrink: 0; background: var(--status-dot, rgb(var(--c-slate-500))); }
-    .status-success { --status-dot: rgb(var(--c-emerald-500)); }
-    .status-failed { --status-dot: rgb(var(--c-rose-500)); }
-    .status-skipped { --status-dot: rgb(var(--c-slate-500)); }
-
-    /* Accessibility focus ring */
-    *:focus-visible {
-      outline: 2px solid rgb(var(--focus));
-      outline-offset: 2px;
-    }
-
-    @media (prefers-reduced-motion: reduce) {
-      *, *::before, *::after {
-        animation-duration: 0.01ms !important;
-        animation-iteration-count: 1 !important;
-        transition-duration: 0.01ms !important;
-      }
-    }
-    nav button[aria-current="page"] {
-      font-weight: 600;
-      box-shadow: inset 0 -2px currentColor;
-    }
-    #app-sidebar nav button[aria-current="page"],
-    #mobile-more button[aria-current="page"] { box-shadow: inset 2px 0 currentColor; }
-    @media (max-width: 767px) {
-      html { scroll-padding-bottom: calc(4rem + env(safe-area-inset-bottom)); }
-      #main-content { padding-bottom: calc(5rem + env(safe-area-inset-bottom)); }
-    }
-  </style>
+  <!-- Page rules (x-cloak, dialogs, scrollbars, chart tokens) live in public/tailwind.input.css: the CSP allows no inline styles -->
 
   <!-- Alpine.js -->
-  <script defer src="/vendor/alpinejs/focus.min.js"></script>
   <script defer src="/vendor/alpinejs/alpine.min.js"></script>
 </head>
 
@@ -425,7 +266,7 @@
       </button>
     </template>
     <button type="button" popovertarget="mobile-more" aria-controls="mobile-more"
-      :class="navItems.slice(4).some(item => item.id === tab) ? 'bg-slate-800 font-semibold text-fg' : 'text-slate-400'"
+      :class="moreNavActive ? 'bg-slate-800 font-semibold text-fg' : 'text-slate-400'"
       class="h-12 flex flex-col items-center justify-center gap-1 text-[11px] rounded-lg">
       <i class="icon-menu text-base" aria-hidden="true"></i>More
     </button>
@@ -451,7 +292,7 @@
 
     <!-- Shared page heading and live-view controls -->
     <header x-cloak class="mb-5 flex flex-wrap items-center justify-between gap-3">
-      <h1 :id="tab + '-heading'" class="text-xl font-semibold text-fg tracking-tight" x-text="navItems.find(item => item.id === tab)?.title"></h1>
+      <h1 :id="tab + '-heading'" class="text-xl font-semibold text-fg tracking-tight" x-text="currentTabTitle"></h1>
       <div class="flex flex-wrap items-center gap-2 sm:gap-3">
         <div x-show="['dashboard', 'inbox', 'queue', 'migration', 'logs', 'settings'].includes(tab)" class="flex items-center gap-2 sm:gap-3">
           <label class="inline-flex items-center gap-1.5 text-xs text-slate-400 cursor-pointer whitespace-nowrap min-h-9" title="Automatically update live data on this page. The Inbox badge, health and the maintenance banner refresh either way.">
@@ -473,7 +314,7 @@
 
     <dialog x-ref="manualSyncDialog" aria-labelledby="manual-sync-title" class="w-full max-w-md p-4"
       @cancel="isManualSyncing && $event.preventDefault()"
-      @click="(e) => { if (e.target === $el && !isManualSyncing) $el.close(); }">
+      @click.self="isManualSyncing || $el.close()">
       <form @submit.prevent="triggerManualSync()" class="bg-slate-900 border border-slate-700 rounded-lg shadow-2xl p-5 space-y-4 text-sm">
         <div>
           <h2 id="manual-sync-title" class="font-semibold text-base text-fg">Manual sync</h2>
@@ -485,7 +326,7 @@
             <select x-model="manualSyncIntegrationId" @change="manualSyncError = ''" :disabled="manualSyncIntegrations.length === 0"
               class="mt-1.5 w-full bg-slate-900 border border-slate-700/80 rounded-md px-3 py-2 text-sm text-fg focus:border-blue-500 disabled:opacity-60">
               <option value="" x-text="manualSyncIntegrations.length === 0 ? 'No enabled rule with connections' : 'Auto (match by project / existing link)'"></option>
-              <template x-if="manualSyncIntegrationId && !manualSyncIntegrations.some(rule => rule.id === manualSyncIntegrationId)">
+              <template x-if="manualSyncRuleUnavailable">
                 <option :value="manualSyncIntegrationId" selected disabled>Unavailable rule</option>
               </template>
               <template x-for="item in manualSyncIntegrations" :key="item.id">
@@ -493,7 +334,7 @@
               </template>
             </select>
           </label>
-          <fieldset @change="manualSyncKey = ''; manualSyncError = ''" class="flex gap-5">
+          <fieldset @change="clearManualSyncKey()" class="flex gap-5">
             <legend class="mb-2 text-xs font-medium text-slate-300">Source</legend>
             <label class="inline-flex items-center gap-2 cursor-pointer"><input type="radio" name="manual-source" value="jira" x-model="manualSyncSource">Jira</label>
             <label class="inline-flex items-center gap-2 cursor-pointer"><input type="radio" name="manual-source" value="fresh" x-model="manualSyncSource">Freshworks</label>
@@ -555,7 +396,7 @@
         <!-- Metric 1: Synced Issue Links -->
         <button type="button" @click="tab = 'links'" class="glass-card rounded-lg p-4 text-left cursor-pointer hover:bg-slate-800/40">
           <span class="block text-xs font-medium text-slate-400">Synced issues</span>
-          <span class="block mt-1 text-2xl font-semibold text-fg tabular-nums" x-text="stats.syncLinksCount?.toLocaleString() ?? '—'"></span>
+          <span class="block mt-1 text-2xl font-semibold text-fg tabular-nums" x-text="syncLinksFigure"></span>
           <span class="block mt-1 text-xs text-slate-400">Linked pairs</span>
         </button>
 
@@ -568,8 +409,8 @@
         <!-- Metric 2: Queue Pending / Running -->
         <button type="button" @click="tab = 'queue'" class="glass-card rounded-lg p-4 text-left cursor-pointer hover:bg-slate-800/40">
           <span class="block text-xs font-medium text-slate-400">Queue</span>
-          <span class="block mt-1 text-2xl font-semibold text-fg tabular-nums" x-text="health?.database.ok ? health.queue.pending + health.queue.processing : stats.queuePendingCount"></span>
-          <span class="block mt-1 text-xs text-slate-400" x-text="health?.database.ok ? health.queue.pending + ' pending · ' + health.queue.processing + ' running' : 'Pending and running'"></span>
+          <span class="block mt-1 text-2xl font-semibold text-fg tabular-nums" x-text="health && health.database.ok ? health.queue.pending + health.queue.processing : stats.queuePendingCount"></span>
+          <span class="block mt-1 text-xs text-slate-400" x-text="health && health.database.ok ? health.queue.pending + ' pending · ' + health.queue.processing + ' running' : 'Pending and running'"></span>
         </button>
 
         <!-- Metric 3: Run success for the selected activity period -->
@@ -658,7 +499,7 @@
         </div>
 
         <div class="grid grid-cols-1 lg:grid-cols-3 gap-4 transition-opacity" :class="chartsLoading && chartDays.length ? 'opacity-60' : ''" :aria-busy="chartsLoading ? 'true' : 'false'">
-          <template x-for="chart in chartCards.filter(c => c.id === activityMetric || c.id === 'chart-direction')" :key="chart.id">
+          <template x-for="chart in visibleChartCards" :key="chart.id">
             <section x-data="lineChart(chart)" :class="chart.id !== 'chart-direction' && 'lg:col-span-2'" x-effect="days = chartDays" :aria-labelledby="chart.id + '-title'" class="p-4 glass-card rounded-lg flex flex-col min-w-0">
               <h3 :id="chart.id + '-title'" class="text-sm font-semibold text-fg" x-text="chart.title"></h3>
               <p class="text-xs text-slate-400 mt-0.5" x-text="chart.description"></p>
@@ -667,7 +508,7 @@
               <ul :class="chart.series.length > 1 ? '' : 'invisible'" :aria-hidden="chart.series.length > 1 ? null : 'true'" class="mt-2 min-h-4 flex flex-wrap gap-x-3 gap-y-0.5 text-xs text-slate-400" aria-label="Legend">
                 <template x-for="s in chart.series" :key="s.key">
                   <li class="flex items-center gap-1.5">
-                    <span class="inline-block" :class="chart.type ? 'h-2 w-2 rounded-sm' : 'h-0.5 w-4 rounded-full'" :style="'background:var(--viz-' + s.color + ')'" aria-hidden="true"></span>
+                    <span class="inline-block" :class="chart.type ? 'h-2 w-2 rounded-sm' : 'h-0.5 w-4 rounded-full'" :style="{ background: 'var(--viz-' + s.color + ')' }" aria-hidden="true"></span>
                     <span x-text="s.label"></span>
                     <span class="font-medium tabular-nums text-fg" x-text="directionShare[s.key] || ''"></span>
                   </li>
@@ -690,7 +531,7 @@
                   <p class="text-slate-400 mb-1" x-text="longDate(active)"></p>
                   <template x-for="s in chart.series" :key="s.key">
                     <div class="flex items-center gap-2">
-                      <span class="inline-block" :class="chart.type ? 'h-2 w-2 rounded-sm' : 'h-0.5 w-3 rounded-full'" :style="'background:var(--viz-' + s.color + ')'" aria-hidden="true"></span>
+                      <span class="inline-block" :class="chart.type ? 'h-2 w-2 rounded-sm' : 'h-0.5 w-3 rounded-full'" :style="{ background: 'var(--viz-' + s.color + ')' }" aria-hidden="true"></span>
                       <span class="font-semibold text-fg tabular-nums" x-text="valueAt(s, active)"></span>
                       <span class="text-slate-400" x-text="s.label"></span>
                     </div>
@@ -744,7 +585,7 @@
       <div class="glass-card rounded-lg overflow-hidden">
         <div class="px-4 py-3 border-b border-slate-800/80 flex items-center justify-between">
           <h2 class="font-semibold text-sm text-fg">Recent activity</h2>
-          <button type="button" @click="clearLogFilters(); tab = 'logs'" class="text-xs text-blue-400 hover:text-blue-300 cursor-pointer">View all logs →</button>
+          <button type="button" @click="viewAllLogs()" class="text-xs text-blue-400 hover:text-blue-300 cursor-pointer">View all logs →</button>
         </div>
 
         <div class="overflow-x-auto" tabindex="0" role="region" aria-label="Recent synchronization activity">
@@ -832,7 +673,7 @@
         <div class="min-w-0">
           <p class="text-xs text-slate-400">Failed and blocked work across all integrations that needs a decision</p>
           <p role="status" class="text-xs text-slate-300 break-words" :class="linkLastPush ? 'mt-3' : ''">
-            <span x-show="linkLastPush" x-cloak class="status-label" :class="linkToneClass(linkLastPush?.tone)" x-text="linkLastPush ? linkLastPush.label + ': ' + linkLastPush.text : ''"></span>
+            <span x-show="linkLastPush" x-cloak class="status-label" :class="linkToneClass(linkLastPush ? linkLastPush.tone : '')" x-text="linkLastPush ? linkLastPush.label + ': ' + linkLastPush.text : ''"></span>
           </p>
         </div>
       </div>
@@ -911,8 +752,8 @@
                       <summary class="truncate cursor-pointer" x-text="'Failed: ' + item.lastError"></summary>
                       <p class="mt-1 break-words text-slate-400" x-text="item.lastError"></p>
                     </details>
-                    <template x-for="hint in [errorHintFor(item.lastError, item.integrationId, item.direction === 'FRESH_TO_JIRA' ? 'fresh' : 'jira')].filter(Boolean)" :key="hint.code">
-                      <p class="text-slate-400 break-words"><i class="icon-info mr-1" aria-hidden="true"></i><span x-text="hint.text"></span><button type="button" x-show="hint.action" @click="openErrorHint(hint, item.integrationId)" class="ml-2 font-medium text-slate-300 hover:text-fg underline decoration-slate-600 underline-offset-2 cursor-pointer" x-text="hint.action?.label"></button></p>
+                    <template x-for="hint in errorHintsFor(item.lastError, item.integrationId, item.direction === 'FRESH_TO_JIRA' ? 'fresh' : 'jira')" :key="hint.code">
+                      <p class="text-slate-400 break-words"><i class="icon-info mr-1" aria-hidden="true"></i><span x-text="hint.text"></span><button type="button" x-show="hint.action" @click="openErrorHint(hint, item.integrationId)" class="ml-2 font-medium text-slate-300 hover:text-fg underline decoration-slate-600 underline-offset-2 cursor-pointer" x-text="hint.action ? hint.action.label : ''"></button></p>
                     </template>
                     <p x-show="item.stale" class="text-slate-400" x-text="item.lastCompletedAt ? 'No completed check since ' + formatDate(item.lastCompletedAt) : 'No check has completed yet'"></p>
                   </div>
@@ -956,19 +797,19 @@
                     <label :for="'inbox-resolve-' + intent.marker" class="font-medium text-slate-300" x-text="intent.direction === 'JIRA_TO_FRESH' ? 'Freshworks ticket ID that contains the marker' : 'Jira issue key that contains the marker'"></label>
                     <div class="flex flex-wrap items-center gap-2">
                       <input :id="'inbox-resolve-' + intent.marker" type="text" :inputmode="intent.direction === 'JIRA_TO_FRESH' ? 'numeric' : 'text'" :placeholder="intent.direction === 'JIRA_TO_FRESH' ? '105' : 'SD-101'" autocomplete="off"
-                        :value="inboxResolve[intent.marker]?.target || ''" @input="setInboxResolveTarget(intent.marker, $event.target.value)" :disabled="!!inboxResolve[intent.marker]?.busy"
+                        :value="inboxResolveTarget(intent.marker)" @input="setInboxResolveTarget(intent.marker, $event.target.value)" :disabled="!!inboxResolveBusy(intent.marker)"
                         class="w-full sm:w-48 bg-slate-900 border border-slate-700/80 rounded-md px-3 py-1.5 text-sm text-fg focus:border-blue-500 transition-colors font-mono placeholder-slate-500">
-                      <button type="submit" :disabled="!!inboxResolve[intent.marker]?.busy" class="px-3 py-1.5 bg-fg hover:bg-fg/90 disabled:opacity-40 disabled:cursor-not-allowed text-canvas font-medium rounded-md transition-colors flex items-center gap-2 cursor-pointer">
-                        <i x-show="inboxResolve[intent.marker]?.busy && inboxResolve[intent.marker]?.action === 'resolve'" class="icon-loader-circle animate-spin" aria-hidden="true"></i>
+                      <button type="submit" :disabled="!!inboxResolveBusy(intent.marker)" class="px-3 py-1.5 bg-fg hover:bg-fg/90 disabled:opacity-40 disabled:cursor-not-allowed text-canvas font-medium rounded-md transition-colors flex items-center gap-2 cursor-pointer">
+                        <i x-show="inboxResolveSending(intent.marker, 'resolve')" class="icon-loader-circle animate-spin" aria-hidden="true"></i>
                         <span>Resolve</span>
                       </button>
-                      <button type="button" @click="rejectInboxIntent(intent)" :disabled="!!inboxResolve[intent.marker]?.busy" class="px-3 py-1.5 rounded-md border border-rose-500/30 text-rose-300 hover:bg-rose-500/10 transition-colors flex items-center gap-2 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed">
-                        <i x-show="inboxResolve[intent.marker]?.busy && inboxResolve[intent.marker]?.action === 'reject'" class="icon-loader-circle animate-spin" aria-hidden="true"></i>
+                      <button type="button" @click="rejectInboxIntent(intent)" :disabled="!!inboxResolveBusy(intent.marker)" class="px-3 py-1.5 rounded-md border border-rose-500/30 text-rose-300 hover:bg-rose-500/10 transition-colors flex items-center gap-2 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed">
+                        <i x-show="inboxResolveSending(intent.marker, 'reject')" class="icon-loader-circle animate-spin" aria-hidden="true"></i>
                         <span>Reject and allow retry</span>
                       </button>
                     </div>
                     <p class="text-slate-400">Reject only when no record contains the marker: the server searches for it first, then allows a new creation</p>
-                    <p x-show="inboxResolve[intent.marker]?.error" role="alert" class="text-rose-300 break-words" x-text="inboxResolve[intent.marker]?.error"></p>
+                    <p x-show="inboxResolveError(intent.marker)" role="alert" class="text-rose-300 break-words" x-text="inboxResolveError(intent.marker)"></p>
                   </form>
                   <div x-show="intent.jobs.length" class="rounded-md border border-slate-800 px-3">
                     <ul class="divide-y divide-slate-800/60">
@@ -985,8 +826,8 @@
                               <summary class="truncate cursor-pointer" x-text="job.lastError"></summary>
                               <p class="mt-1 break-words text-slate-400" x-text="job.lastError"></p>
                             </details>
-                            <template x-for="hint in [errorHintFor(job.lastError, job.integrationId)].filter(Boolean)" :key="hint.code">
-                              <p class="text-slate-400 break-words"><i class="icon-info mr-1" aria-hidden="true"></i><span x-text="hint.text"></span><button type="button" x-show="hint.action" @click="openErrorHint(hint, job.integrationId)" class="ml-2 font-medium text-slate-300 hover:text-fg underline decoration-slate-600 underline-offset-2 cursor-pointer" x-text="hint.action?.label"></button></p>
+                            <template x-for="hint in errorHintsFor(job.lastError, job.integrationId)" :key="hint.code">
+                              <p class="text-slate-400 break-words"><i class="icon-info mr-1" aria-hidden="true"></i><span x-text="hint.text"></span><button type="button" x-show="hint.action" @click="openErrorHint(hint, job.integrationId)" class="ml-2 font-medium text-slate-300 hover:text-fg underline decoration-slate-600 underline-offset-2 cursor-pointer" x-text="hint.action ? hint.action.label : ''"></button></p>
                             </template>
                             <p x-show="job.note" class="text-slate-500" x-text="job.note"></p>
                           </div>
@@ -1035,27 +876,27 @@
                   </template>
                   <div class="flex flex-wrap items-center gap-2 pt-1">
                     <template x-for="side in ['jira', 'fresh']" :key="side">
-                      <button type="button" x-show="linkPushOptions(link)[side]" @click="pushLink(link, side)" :aria-disabled="linkPushes[link.id]?.busy ? 'true' : 'false'" :class="linkPushes[link.id]?.busy ? 'opacity-50 cursor-not-allowed' : 'cursor-pointer'" class="px-3 py-1.5 rounded-md border border-slate-700/80 text-slate-300 hover:bg-slate-800/40 transition-colors">
-                        <i x-show="linkPushes[link.id]?.busy" class="icon-loader-circle animate-spin mr-1" aria-hidden="true"></i>
-                        <span x-text="linkPushOptions(link)[side]?.label"></span>
+                      <button type="button" x-show="linkPushOptions(link)[side]" @click="pushLink(link, side)" :aria-disabled="linkPushBusy(link.id) ? 'true' : 'false'" :class="linkPushBusy(link.id) ? 'opacity-50 cursor-not-allowed' : 'cursor-pointer'" class="px-3 py-1.5 rounded-md border border-slate-700/80 text-slate-300 hover:bg-slate-800/40 transition-colors">
+                        <i x-show="linkPushBusy(link.id)" class="icon-loader-circle animate-spin mr-1" aria-hidden="true"></i>
+                        <span x-text="linkPushLabel(link, side)"></span>
                       </button>
                     </template>
-                    <button type="button" x-show="linkResyncOffered(link)" @click="resyncPair(link)" :aria-disabled="linkPushes[link.id]?.busy ? 'true' : 'false'" :class="linkPushes[link.id]?.busy ? 'opacity-50 cursor-not-allowed' : 'cursor-pointer'" class="px-3 py-1.5 rounded-md border border-slate-700/80 text-slate-300 hover:bg-slate-800/40 transition-colors">
-                      <i x-show="linkPushes[link.id]?.busy" class="icon-loader-circle animate-spin mr-1" aria-hidden="true"></i>
+                    <button type="button" x-show="linkResyncOffered(link)" @click="resyncPair(link)" :aria-disabled="linkPushBusy(link.id) ? 'true' : 'false'" :class="linkPushBusy(link.id) ? 'opacity-50 cursor-not-allowed' : 'cursor-pointer'" class="px-3 py-1.5 rounded-md border border-slate-700/80 text-slate-300 hover:bg-slate-800/40 transition-colors">
+                      <i x-show="linkPushBusy(link.id)" class="icon-loader-circle animate-spin mr-1" aria-hidden="true"></i>
                       <span>Resync this pair</span>
                     </button>
-                    <button type="button" @click="unlinkLink(link)" :aria-disabled="linkPushes[link.id]?.busy ? 'true' : 'false'" :class="linkPushes[link.id]?.busy ? 'opacity-50 cursor-not-allowed' : 'cursor-pointer'" class="px-3 py-1.5 rounded-md border border-rose-500/30 text-rose-300 hover:bg-rose-500/10 transition-colors">Unlink</button>
+                    <button type="button" @click="unlinkLink(link)" :aria-disabled="linkPushBusy(link.id) ? 'true' : 'false'" :class="linkPushBusy(link.id) ? 'opacity-50 cursor-not-allowed' : 'cursor-pointer'" class="px-3 py-1.5 rounded-md border border-rose-500/30 text-rose-300 hover:bg-rose-500/10 transition-colors">Unlink</button>
                     <label class="flex items-center gap-1.5 text-slate-400 cursor-pointer">
                       <input type="checkbox" :checked="unlinkSuppress[link.id] !== false" @change="setUnlinkSuppress(link.id, $event.target.checked)" class="rounded bg-slate-900 border-slate-700 text-blue-600 focus:ring-0">
                       <span>Prevent automatic re-creation</span>
                     </label>
-                    <button type="button" x-show="link.state === 'MISSING_REMOTE'" @click="retireLink(link)" :aria-disabled="linkPushes[link.id]?.busy ? 'true' : 'false'" :class="linkPushes[link.id]?.busy ? 'opacity-50 cursor-not-allowed' : 'cursor-pointer'" class="px-3 py-1.5 rounded-md border border-rose-500/30 text-rose-300 hover:bg-rose-500/10 transition-colors">Retire pair</button>
+                    <button type="button" x-show="link.state === 'MISSING_REMOTE'" @click="retireLink(link)" :aria-disabled="linkPushBusy(link.id) ? 'true' : 'false'" :class="linkPushBusy(link.id) ? 'opacity-50 cursor-not-allowed' : 'cursor-pointer'" class="px-3 py-1.5 rounded-md border border-rose-500/30 text-rose-300 hover:bg-rose-500/10 transition-colors">Retire pair</button>
                   </div>
                   <template x-for="note in linkPushOptions(link).notes" :key="note">
                     <p class="text-slate-500" x-text="note"></p>
                   </template>
-                  <p x-show="linkPushes[link.id]?.text" class="text-slate-300">
-                    <span class="status-label" :class="linkToneClass(linkPushes[link.id]?.tone)" x-text="linkPushes[link.id]?.text"></span>
+                  <p x-show="linkPushText(link.id)" class="text-slate-300">
+                    <span class="status-label" :class="linkPushToneClass(link.id)" x-text="linkPushText(link.id)"></span>
                   </p>
                   <div x-show="link.jobs.length" class="rounded-md border border-slate-800 px-3">
                     <ul class="divide-y divide-slate-800/60">
@@ -1072,8 +913,8 @@
                               <summary class="truncate cursor-pointer" x-text="job.lastError"></summary>
                               <p class="mt-1 break-words text-slate-400" x-text="job.lastError"></p>
                             </details>
-                            <template x-for="hint in [errorHintFor(job.lastError, job.integrationId)].filter(Boolean)" :key="hint.code">
-                              <p class="text-slate-400 break-words"><i class="icon-info mr-1" aria-hidden="true"></i><span x-text="hint.text"></span><button type="button" x-show="hint.action" @click="openErrorHint(hint, job.integrationId)" class="ml-2 font-medium text-slate-300 hover:text-fg underline decoration-slate-600 underline-offset-2 cursor-pointer" x-text="hint.action?.label"></button></p>
+                            <template x-for="hint in errorHintsFor(job.lastError, job.integrationId)" :key="hint.code">
+                              <p class="text-slate-400 break-words"><i class="icon-info mr-1" aria-hidden="true"></i><span x-text="hint.text"></span><button type="button" x-show="hint.action" @click="openErrorHint(hint, job.integrationId)" class="ml-2 font-medium text-slate-300 hover:text-fg underline decoration-slate-600 underline-offset-2 cursor-pointer" x-text="hint.action ? hint.action.label : ''"></button></p>
                             </template>
                             <p x-show="job.note" class="text-slate-500" x-text="job.note"></p>
                           </div>
@@ -1114,8 +955,8 @@
                       <summary class="truncate cursor-pointer" x-text="job.lastError"></summary>
                       <p class="mt-1 break-words text-slate-400" x-text="job.lastError"></p>
                     </details>
-                    <template x-for="hint in [errorHintFor(job.lastError, job.integrationId)].filter(Boolean)" :key="hint.code">
-                      <p class="text-slate-400 break-words"><i class="icon-info mr-1" aria-hidden="true"></i><span x-text="hint.text"></span><button type="button" x-show="hint.action" @click="openErrorHint(hint, job.integrationId)" class="ml-2 font-medium text-slate-300 hover:text-fg underline decoration-slate-600 underline-offset-2 cursor-pointer" x-text="hint.action?.label"></button></p>
+                    <template x-for="hint in errorHintsFor(job.lastError, job.integrationId)" :key="hint.code">
+                      <p class="text-slate-400 break-words"><i class="icon-info mr-1" aria-hidden="true"></i><span x-text="hint.text"></span><button type="button" x-show="hint.action" @click="openErrorHint(hint, job.integrationId)" class="ml-2 font-medium text-slate-300 hover:text-fg underline decoration-slate-600 underline-offset-2 cursor-pointer" x-text="hint.action ? hint.action.label : ''"></button></p>
                     </template>
                     <p x-show="job.note" class="text-slate-500" x-text="job.note"></p>
                   </div>
@@ -1221,7 +1062,7 @@
             </span>
           </div>
           <p role="status" class="text-xs text-slate-300 break-words" :class="linkLastPush ? 'mt-3' : ''">
-            <span x-show="linkLastPush" x-cloak class="status-label" :class="linkToneClass(linkLastPush?.tone)" x-text="linkLastPush ? linkLastPush.label + ': ' + linkLastPush.text : ''"></span>
+            <span x-show="linkLastPush" x-cloak class="status-label" :class="linkToneClass(linkLastPush ? linkLastPush.tone : '')" x-text="linkLastPush ? linkLastPush.label + ': ' + linkLastPush.text : ''"></span>
           </p>
         </div>
         <div class="p-5 flex-1 min-h-0 flex flex-col gap-3">
@@ -1278,16 +1119,16 @@
                         </template>
                         <div class="flex flex-wrap items-center gap-2 pt-1">
                           <template x-for="side in ['jira', 'fresh']" :key="side">
-                            <button type="button" x-show="linkPushOptions(link)[side]" @click="pushLink(link, side)" :aria-disabled="linkPushes[link.id]?.busy ? 'true' : 'false'" :class="linkPushes[link.id]?.busy ? 'opacity-50 cursor-not-allowed' : 'cursor-pointer'" class="px-3 py-1.5 rounded-md border border-slate-700/80 text-slate-300 hover:bg-slate-800/40 transition-colors">
-                              <i x-show="linkPushes[link.id]?.busy" class="icon-loader-circle animate-spin mr-1" aria-hidden="true"></i>
-                              <span x-text="linkPushOptions(link)[side]?.label"></span>
+                            <button type="button" x-show="linkPushOptions(link)[side]" @click="pushLink(link, side)" :aria-disabled="linkPushBusy(link.id) ? 'true' : 'false'" :class="linkPushBusy(link.id) ? 'opacity-50 cursor-not-allowed' : 'cursor-pointer'" class="px-3 py-1.5 rounded-md border border-slate-700/80 text-slate-300 hover:bg-slate-800/40 transition-colors">
+                              <i x-show="linkPushBusy(link.id)" class="icon-loader-circle animate-spin mr-1" aria-hidden="true"></i>
+                              <span x-text="linkPushLabel(link, side)"></span>
                             </button>
                           </template>
-                          <button type="button" x-show="linkResyncOffered(link)" @click="resyncPair(link)" :aria-disabled="linkPushes[link.id]?.busy ? 'true' : 'false'" :class="linkPushes[link.id]?.busy ? 'opacity-50 cursor-not-allowed' : 'cursor-pointer'" class="px-3 py-1.5 rounded-md border border-slate-700/80 text-slate-300 hover:bg-slate-800/40 transition-colors">
-                            <i x-show="linkPushes[link.id]?.busy" class="icon-loader-circle animate-spin mr-1" aria-hidden="true"></i>
+                          <button type="button" x-show="linkResyncOffered(link)" @click="resyncPair(link)" :aria-disabled="linkPushBusy(link.id) ? 'true' : 'false'" :class="linkPushBusy(link.id) ? 'opacity-50 cursor-not-allowed' : 'cursor-pointer'" class="px-3 py-1.5 rounded-md border border-slate-700/80 text-slate-300 hover:bg-slate-800/40 transition-colors">
+                            <i x-show="linkPushBusy(link.id)" class="icon-loader-circle animate-spin mr-1" aria-hidden="true"></i>
                             <span>Resync this pair</span>
                           </button>
-                          <button type="button" @click="unlinkLink(link)" :aria-disabled="linkPushes[link.id]?.busy ? 'true' : 'false'" :class="linkPushes[link.id]?.busy ? 'opacity-50 cursor-not-allowed' : 'cursor-pointer'" class="px-3 py-1.5 rounded-md border border-rose-500/30 text-rose-300 hover:bg-rose-500/10 transition-colors">Unlink</button>
+                          <button type="button" @click="unlinkLink(link)" :aria-disabled="linkPushBusy(link.id) ? 'true' : 'false'" :class="linkPushBusy(link.id) ? 'opacity-50 cursor-not-allowed' : 'cursor-pointer'" class="px-3 py-1.5 rounded-md border border-rose-500/30 text-rose-300 hover:bg-rose-500/10 transition-colors">Unlink</button>
                           <label class="flex items-center gap-1.5 text-slate-400 cursor-pointer">
                             <input type="checkbox" :checked="unlinkSuppress[link.id] !== false" @change="setUnlinkSuppress(link.id, $event.target.checked)" class="rounded bg-slate-900 border-slate-700 text-blue-600 focus:ring-0">
                             <span>Prevent automatic re-creation</span>
@@ -1296,24 +1137,24 @@
                         <template x-for="note in linkPushOptions(link).notes" :key="note">
                           <p class="text-slate-500" x-text="note"></p>
                         </template>
-                        <p x-show="linkPushes[link.id]?.text" class="text-slate-300">
-                          <span class="status-label" :class="linkToneClass(linkPushes[link.id]?.tone)" x-text="linkPushes[link.id]?.text"></span>
+                        <p x-show="linkPushText(link.id)" class="text-slate-300">
+                          <span class="status-label" :class="linkPushToneClass(link.id)" x-text="linkPushText(link.id)"></span>
                         </p>
                       </div>
                       <div class="flex flex-col gap-3 pl-6 mt-3 pt-3 border-t border-slate-800/60" :aria-busy="linkDetailsLoading ? 'true' : 'false'">
-                        <p x-show="linkDetailsLoading &amp;&amp; linkDetails?.link?.id !== link.id" class="text-slate-500">Loading details...</p>
+                        <p x-show="linkDetailsLoading &amp;&amp; !linkDetailsShown(link.id)" class="text-slate-500">Loading details...</p>
                         <p x-show="linkDetailsError" role="alert" class="text-rose-300">
                           <span x-text="linkDetailsError"></span>
                           <button type="button" @click="fetchLinkDetails(link.id)" class="ml-2 font-medium underline hover:text-rose-200 cursor-pointer">Retry</button>
                         </p>
-                        <template x-if="linkDetails?.link?.id === link.id">
+                        <template x-if="linkDetailsShown(link.id)">
                           <div class="flex flex-col gap-3">
                             <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
                               <template x-for="side in ['jira', 'fresh']" :key="side">
                                 <section class="rounded-md border border-slate-800 p-3">
                                   <h3 class="font-semibold text-fg mb-2" x-text="side === 'jira' ? 'Last synced state in Jira' : 'Last synced state in Freshworks'"></h3>
-                                  <p x-show="!linkDetails?.[side]" class="text-slate-500">Nothing recorded for this record yet</p>
-                                  <dl x-show="linkDetails?.[side]" class="grid grid-cols-[auto_1fr] gap-x-3 gap-y-1">
+                                  <p x-show="!linkDetailsSide(side)" class="text-slate-500">Nothing recorded for this record yet</p>
+                                  <dl x-show="linkDetailsSide(side)" class="grid grid-cols-[auto_1fr] gap-x-3 gap-y-1">
                                     <template x-for="row in [['status', 'Status'], ['priority', 'Priority'], ['assignee', 'Assignee'], ['updatedAt', 'Updated']]" :key="row[0]">
                                       <div class="contents">
                                         <dt class="text-slate-500" x-text="row[1]"></dt>
@@ -1327,22 +1168,22 @@
                             <p class="text-slate-500">Recorded by the hub when each record was last synced, not read live from Jira or Freshworks</p>
                             <div class="flex flex-col gap-1.5">
                               <h3 class="font-semibold text-fg">Recent syncs</h3>
-                              <p x-show="!linkDetails?.runs?.length" class="text-slate-500">No syncs logged for this pair</p>
-                              <template x-for="run in (linkDetails?.runs || [])" :key="run.runId">
+                              <p x-show="!linkDetailsRuns().length" class="text-slate-500">No syncs logged for this pair</p>
+                              <template x-for="run in linkDetailsRuns()" :key="run.runId">
                                 <div class="flex flex-col gap-0.5">
                                   <p class="flex flex-wrap items-center gap-x-2">
                                     <span class="status-label" :class="logStatusClass(run.status)" x-text="statusLabel(run.status)"></span>
                                     <span class="text-slate-400 tabular-nums" x-text="queueDate(run.endedAt)"></span>
-                                    <span class="text-slate-500" x-text="[run.action, run.triggerSource, run.direction ? directionLabel(run.direction) : '', run.ruleVersion ? 'rule v' + run.ruleVersion : ''].filter(Boolean).join(' · ')"></span>
+                                    <span class="text-slate-500" x-text="linkRunMeta(run)"></span>
                                   </p>
                                   <p class="text-slate-300 break-words" x-text="run.message"></p>
                                   <p x-show="run.error" class="text-rose-400 font-mono break-words" x-text="run.error"></p>
-                                  <template x-for="hint in [errorHintFor(run.error || run.message, link.integrationId)].filter(Boolean)" :key="hint.code">
-                                    <p class="text-slate-400 break-words"><i class="icon-info mr-1" aria-hidden="true"></i><span x-text="hint.text"></span><button type="button" x-show="hint.action" @click="openErrorHint(hint, link.integrationId)" class="ml-2 font-medium text-slate-300 hover:text-fg underline decoration-slate-600 underline-offset-2 cursor-pointer" x-text="hint.action?.label"></button></p>
+                                  <template x-for="hint in errorHintsFor(run.error || run.message, link.integrationId)" :key="hint.code">
+                                    <p class="text-slate-400 break-words"><i class="icon-info mr-1" aria-hidden="true"></i><span x-text="hint.text"></span><button type="button" x-show="hint.action" @click="openErrorHint(hint, link.integrationId)" class="ml-2 font-medium text-slate-300 hover:text-fg underline decoration-slate-600 underline-offset-2 cursor-pointer" x-text="hint.action ? hint.action.label : ''"></button></p>
                                   </template>
                                 </div>
                               </template>
-                              <p x-show="linkDetails?.moreRuns" class="text-slate-500">Older syncs are in the Activity logs</p>
+                              <p x-show="linkDetailsMoreRuns()" class="text-slate-500">Older syncs are in the Activity logs</p>
                             </div>
                           </div>
                         </template>
@@ -1382,10 +1223,10 @@
     <div x-show="tab === 'queue'" x-cloak id="queue-page" class="space-y-4" aria-labelledby="queue-heading">
 
       <!-- Throughput: jobs finished per hour over the last 24 hours -->
-      <section x-data="lineChart(queueChart)" x-effect="days = queueHours; setZone(timeZone)" aria-labelledby="chart-queue-title" class="p-4 glass-card rounded-lg flex flex-col min-w-0">
+      <section x-data="lineChart(queueChart)" x-effect="days = queueHours" aria-labelledby="chart-queue-title" class="p-4 glass-card rounded-lg flex flex-col min-w-0">
         <div class="flex flex-wrap items-baseline justify-between gap-x-4">
           <h2 id="chart-queue-title" class="text-sm font-semibold text-fg" x-text="config.title"></h2>
-          <span class="text-xs text-slate-500" x-text="zone === 'utc' ? 'Hours are in UTC' : 'Hours are in local time'"></span>
+          <span class="text-xs text-slate-500" x-effect="setZone(timeZone)" x-text="zone === 'utc' ? 'Hours are in UTC' : 'Hours are in local time'"></span>
         </div>
         <p class="text-xs text-slate-400 mt-0.5" x-text="config.description"></p>
 
@@ -1393,7 +1234,7 @@
         <ul class="mt-2 min-h-4 flex flex-wrap gap-x-3 gap-y-0.5 text-xs text-slate-400" aria-label="Legend">
           <template x-for="s in config.series" :key="s.key">
             <li class="flex items-center gap-1.5">
-              <span class="inline-block h-0.5 w-4 rounded-full" :style="'background:var(--viz-' + s.color + ')'" aria-hidden="true"></span>
+              <span class="inline-block h-0.5 w-4 rounded-full" :style="{ background: 'var(--viz-' + s.color + ')' }" aria-hidden="true"></span>
               <span x-text="s.label"></span>
             </li>
           </template>
@@ -1415,7 +1256,7 @@
             <p class="text-slate-400 mb-1" x-text="longDate(active)"></p>
             <template x-for="s in config.series" :key="s.key">
               <div class="flex items-center gap-2">
-                <span class="inline-block h-0.5 w-3 rounded-full" :style="'background:var(--viz-' + s.color + ')'" aria-hidden="true"></span>
+                <span class="inline-block h-0.5 w-3 rounded-full" :style="{ background: 'var(--viz-' + s.color + ')' }" aria-hidden="true"></span>
                 <span class="font-semibold text-fg tabular-nums" x-text="valueAt(s, active)"></span>
                 <span class="text-slate-400" x-text="s.label"></span>
               </div>
@@ -1508,8 +1349,8 @@
                     <td class="py-2 px-4 text-slate-300">
                       <div class="max-w-md">
                         <div class="truncate" :title="job.lastError || ''" x-text="job.lastError || '—'"></div>
-                        <template x-for="hint in [errorHintFor(job.lastError, job.integrationId)].filter(Boolean)" :key="hint.code">
-                          <p class="text-slate-400 text-[11px] mt-0.5 break-words"><i class="icon-info mr-1" aria-hidden="true"></i><span x-text="hint.text"></span><button type="button" x-show="hint.action" @click="openErrorHint(hint, job.integrationId)" class="ml-2 font-medium text-slate-300 hover:text-fg underline decoration-slate-600 underline-offset-2 cursor-pointer" x-text="hint.action?.label"></button></p>
+                        <template x-for="hint in errorHintsFor(job.lastError, job.integrationId)" :key="hint.code">
+                          <p class="text-slate-400 text-[11px] mt-0.5 break-words"><i class="icon-info mr-1" aria-hidden="true"></i><span x-text="hint.text"></span><button type="button" x-show="hint.action" @click="openErrorHint(hint, job.integrationId)" class="ml-2 font-medium text-slate-300 hover:text-fg underline decoration-slate-600 underline-offset-2 cursor-pointer" x-text="hint.action ? hint.action.label : ''"></button></p>
                         </template>
                       </div>
                     </td>
@@ -1652,7 +1493,7 @@
                 <!-- Linked pairs and polling (last/next poll from the health report) -->
                 <p class="text-xs text-slate-400 flex items-center gap-x-3 gap-y-0.5 flex-wrap">
                   <button type="button" @click="openLinksForRule(item.id)" class="text-slate-200 font-medium underline decoration-slate-600 underline-offset-2 hover:text-fg cursor-pointer"
-                    :title="'Show the synced pairs of ' + (item.name || item.jiraProjectKey)" x-text="(integrationSummary[item.id]?.links || 0) + ' linked'"></button>
+                    :title="'Show the synced pairs of ' + (item.name || item.jiraProjectKey)" x-text="(ruleSummaryOf(item.id).links || 0) + ' linked'"></button>
                   <span :title="rulePolling(item).lastTitle">Last poll: <b class="text-slate-200 font-medium" x-text="rulePolling(item).last"></b></span>
                   <span>Next poll: <b class="text-slate-200 font-medium" x-text="rulePolling(item).next"></b></span>
                   <span x-show="rulePolling(item).failed" class="text-amber-400 flex items-center gap-1" :title="rulePolling(item).error">
@@ -1724,7 +1565,7 @@
                 <button type="button"
                   @click="openRuleHistory(item)"
                   class="px-3 py-1.5 bg-card hover:bg-slate-800 text-fg text-xs font-medium rounded-lg transition-colors cursor-pointer flex items-center gap-1.5 border border-slate-700"
-                  :title="'Earlier versions of this rule' + (integrationSummary[item.id]?.currentVersion ? ' (now v' + integrationSummary[item.id].currentVersion + ')' : '') + '; restore one'"
+                  :title="'Earlier versions of this rule' + (ruleSummaryOf(item.id).currentVersion ? ' (now v' + ruleSummaryOf(item.id).currentVersion + ')' : '') + '; restore one'"
                   :aria-label="'History of ' + (item.name || item.jiraProjectKey)">
                   <i class="icon-history text-xs" aria-hidden="true"></i>
                   <span>History</span>
@@ -1830,20 +1671,20 @@
                       <h3 class="font-semibold text-sm text-fg break-words" x-text="c.name"></h3>
                       <span x-show="c.unreadable" class="status-label status-failed">Configuration cannot be read</span>
                       <span x-show="c.type === 'fresh' &amp;&amp; !c.unreadable" class="px-2 py-0.5 rounded-full text-[11px] font-medium border bg-slate-800 text-slate-300 border-slate-700"
-                        x-text="c.config?.platform === 'freshdesk' ? 'Freshdesk' : 'Freshservice'"></span>
-                      <span x-show="c.type === 'jira' &amp;&amp; c.config?.cloudId" class="px-2 py-0.5 rounded-full text-[11px] font-medium border bg-slate-800 text-slate-300 border-slate-700"
-                        :title="'Requests go through api.atlassian.com, cloud ID ' + c.config?.cloudId">Scoped token</span>
+                        x-text="connectionConfig(c).platform === 'freshdesk' ? 'Freshdesk' : 'Freshservice'"></span>
+                      <span x-show="c.type === 'jira' &amp;&amp; connectionConfig(c).cloudId" class="px-2 py-0.5 rounded-full text-[11px] font-medium border bg-slate-800 text-slate-300 border-slate-700"
+                        :title="'Requests go through api.atlassian.com, cloud ID ' + connectionConfig(c).cloudId">Scoped token</span>
                     </div>
                     <!-- No configuration is returned for a connection that cannot be read: only the fixed reason and its next steps -->
                     <p x-show="c.unreadable" class="text-xs text-slate-400 break-words" x-text="c.error"></p>
-                    <p x-show="!c.unreadable" class="text-xs text-slate-300 font-mono break-all" x-text="c.type === 'jira' ? c.config?.baseUrl : c.config?.domain"></p>
+                    <p x-show="!c.unreadable" class="text-xs text-slate-300 font-mono break-all" x-text="c.type === 'jira' ? connectionConfig(c).baseUrl : connectionConfig(c).domain"></p>
                     <p x-show="!c.unreadable" class="text-xs text-slate-400 flex items-center gap-x-3 gap-y-0.5 flex-wrap">
-                      <span x-show="c.type === 'jira'">Account: <b class="text-slate-200 font-medium" x-text="c.config?.email"></b></span>
-                      <span>Bot ID: <b class="text-slate-200 font-mono font-medium" x-text="(c.type === 'jira' ? c.config?.serviceAccountId : c.config?.serviceAgentId) || 'Not set'"></b></span>
+                      <span x-show="c.type === 'jira'">Account: <b class="text-slate-200 font-medium" x-text="connectionConfig(c).email"></b></span>
+                      <span>Bot ID: <b class="text-slate-200 font-mono font-medium" x-text="(c.type === 'jira' ? connectionConfig(c).serviceAccountId : connectionConfig(c).serviceAgentId) || 'Not set'"></b></span>
                     </p>
                     <p class="text-xs text-slate-400">
                       <span x-show="!c.usedBy || c.usedBy.length === 0">Not used by any integration</span>
-                      <span x-show="c.usedBy &amp;&amp; c.usedBy.length > 0">Used by <b class="text-slate-200" x-text="c.usedBy.length"></b> <span x-text="c.usedBy.length === 1 ? 'integration' : 'integrations'"></span>: <span class="text-slate-300" x-text="c.usedBy.map(u => u.name).join(', ')"></span></span>
+                      <span x-show="c.usedBy &amp;&amp; c.usedBy.length > 0">Used by <b class="text-slate-200" x-text="c.usedBy.length"></b> <span x-text="c.usedBy.length === 1 ? 'integration' : 'integrations'"></span>: <span class="text-slate-300" x-text="connectionUsedByNames(c)"></span></span>
                     </p>
                   </div>
                   <div class="flex items-center gap-2 shrink-0 flex-wrap">
@@ -1867,10 +1708,10 @@
                     </button>
                   </div>
                 </div>
-                <p x-show="connectionNotices[c.id]" x-cloak :role="connectionNotices[c.id]?.kind === 'error' ? 'alert' : 'status'"
+                <p x-show="connectionNotices[c.id]" x-cloak :role="connectionNotice(c.id).kind === 'error' ? 'alert' : 'status'"
                   class="mt-3 rounded-md border px-3 py-2 text-xs break-words"
-                  :class="connectionNotices[c.id]?.kind === 'error' ? 'border-rose-500/30 bg-rose-500/10 text-rose-300' : 'border-emerald-500/30 bg-emerald-500/10 text-emerald-300'"
-                  x-text="connectionNotices[c.id]?.text"></p>
+                  :class="connectionNotice(c.id).kind === 'error' ? 'border-rose-500/30 bg-rose-500/10 text-rose-300' : 'border-emerald-500/30 bg-emerald-500/10 text-emerald-300'"
+                  x-text="connectionNotice(c.id).text"></p>
               </li>
             </template>
           </ul>
@@ -1901,7 +1742,7 @@
               class="w-full bg-slate-900 border border-slate-700/80 rounded-md px-3.5 py-2 text-sm text-fg focus:border-blue-500 transition-colors">
               <option value="" disabled>Select a rule</option>
               <template x-for="item in integrations" :key="item.id">
-                <option :value="item.id" :selected="item.id === migrationForm.integrationId" x-text="`${item.name} (Jira: ${item.jiraProjectKey})`"></option>
+                <option :value="item.id" :selected="item.id === migrationForm.integrationId" x-text="item.name + ' (Jira: ' + item.jiraProjectKey + ')'"></option>
               </template>
             </select>
           </div>
@@ -1962,7 +1803,7 @@
             </div>
             <div>
               <h4 class="font-semibold text-sm text-fg">Dry run result</h4>
-              <p class="text-xs text-slate-400">Total matched entities: <span class="text-fg font-semibold font-mono" x-text="(dryRunResult?.total || 0) + (dryRunResult?.totalCapped ? '+' : '')"></span></p>
+              <p class="text-xs text-slate-400">Total matched entities: <span class="text-fg font-semibold font-mono" x-text="((dryRunResult && dryRunResult.total) || 0) + (dryRunResult && dryRunResult.totalCapped ? '+' : '')"></span></p>
             </div>
           </div>
           <button @click="dryRunResult = null" class="text-xs text-slate-400 hover:text-fg cursor-pointer">
@@ -1981,7 +1822,7 @@
               </tr>
             </thead>
             <tbody class="divide-y divide-slate-800/60 font-mono text-[11px]">
-              <template x-for="item in (dryRunResult?.preview || [])" :key="item.key || item.id">
+              <template x-for="item in ((dryRunResult && dryRunResult.preview) || [])" :key="item.key || item.id">
                 <tr class="hover:bg-slate-800/40">
                   <td class="py-2 px-4 text-slate-200 font-medium" x-text="item.key || item.id"></td>
                   <td class="py-2 px-4 text-slate-200 font-sans" x-text="item.summary || item.subject"></td>
@@ -2056,7 +1897,7 @@
           </div>
           <div class="flex items-center gap-2">
             <button 
-              x-show="migrationTasks.some(t => t.status !== 'RUNNING' && t.status !== 'PENDING')"
+              x-show="hasFinishedMigrationTasks"
               @click="clearMigrationHistory()" 
               class="text-xs text-rose-400 hover:text-rose-300 cursor-pointer flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-rose-500/10 border border-rose-500/20 hover:bg-rose-500/20 transition-colors">
               <i class="icon-trash-2 text-xs"></i> Clear Finished
@@ -2102,9 +1943,9 @@
                         <div 
                           class="h-2 rounded-full transition-[width] duration-300"
                           :class="task.status === 'FAILED' ? 'bg-rose-500' : 'bg-blue-500'" 
-                          :style="`width: ${task.totalItems > 0 ? Math.min(100, (task.processedItems / task.totalItems * 100)) : (task.processedItems > 0 ? 100 : 0)}%`"></div>
+                          :style="{ width: migrationProgress(task) + '%' }"></div>
                       </div>
-                      <span class="text-slate-400 font-mono text-[11px]" x-text="`${task.processedItems} / ${task.totalItems}`"></span>
+                      <span class="text-slate-400 font-mono text-[11px]" x-text="task.processedItems + ' / ' + task.totalItems"></span>
                     </div>
                   </td>
                   <td class="py-3 px-4 font-mono text-[11px]">
@@ -2124,16 +1965,16 @@
 
                       <span class="text-slate-500">•</span>
 
-                      <template x-if="Math.max(0, task.processedItems - task.successItems - task.failedItems) > 0">
+                      <template x-if="migrationSkippedItems(task) > 0">
                         <button 
                           @click="openMigrationDetails(task, 'SKIPPED')" 
                           class="px-1.5 py-0.5 rounded bg-amber-500/10 hover:bg-amber-500/20 text-amber-400 font-medium border border-amber-500/30 flex items-center gap-1 cursor-pointer transition-colors"
                           title="Click to view skipped items and exact reasons">
                           <i class="icon-skip-forward text-[11px]"></i>
-                          <span x-text="Math.max(0, task.processedItems - task.successItems - task.failedItems) + ' skip'"></span>
+                          <span x-text="migrationSkippedItems(task) + ' skip'"></span>
                         </button>
                       </template>
-                      <template x-if="Math.max(0, task.processedItems - task.successItems - task.failedItems) === 0">
+                      <template x-if="migrationSkippedItems(task) === 0">
                         <span class="text-slate-500">0 skip</span>
                       </template>
 
@@ -2290,7 +2131,7 @@
               type="url" 
               id="notification-webhook" name="notificationWebhook" x-model="notificationForm.webhookUrl" :disabled="notificationBusy"
               aria-describedby="notification-webhook-hint" autocomplete="off" spellcheck="false"
-              :placeholder="notificationForm.webhookUrlMasked && notificationRecords.find(r => r.id === notificationEditingId)?.channel === notificationForm.channel ? notificationForm.webhookUrlMasked + ' (saved — leave empty to keep)' : notificationWebhookPlaceholder"
+              :placeholder="notificationForm.webhookUrlMasked && notificationEditingRecord && notificationEditingRecord.channel === notificationForm.channel ?notificationForm.webhookUrlMasked + ' (saved — leave empty to keep)' : notificationWebhookPlaceholder"
               class="w-full bg-slate-900 border border-slate-700/80 rounded-md px-4 py-2 text-sm text-fg font-mono placeholder-slate-500 focus:border-blue-500 transition-colors">
           </div>
           <p id="notification-webhook-hint" class="text-xs mt-2" :class="notificationForm.channel === 'TEAMS' ? 'text-amber-400' : 'text-slate-400'" x-text="notificationWebhookHint"></p>
@@ -2305,7 +2146,7 @@
           <label for="notification-signing-secret" class="block text-xs font-medium text-slate-300 mb-1.5">Signing secret (optional)</label>
           <input type="password" id="notification-signing-secret" name="notificationSigningSecret" x-model="notificationForm.signingSecret" :disabled="notificationBusy"
             aria-describedby="notification-signing-secret-hint" autocomplete="off" spellcheck="false"
-            :placeholder="notificationRecords.find(r => r.id === notificationEditingId)?.signingSecretConfigured ? 'Saved — leave empty to keep' : '16 to 256 characters, no spaces'"
+            :placeholder="notificationEditingRecord && notificationEditingRecord.signingSecretConfigured ?'Saved — leave empty to keep' : '16 to 256 characters, no spaces'"
             class="w-full bg-slate-900 border border-slate-700/80 rounded-md px-4 py-2 text-sm text-fg font-mono placeholder-slate-500 focus:border-blue-500 transition-colors">
           <p id="notification-signing-secret-hint" class="text-xs text-slate-400 mt-2">Signs every request with HMAC-SHA256, so the receiver can verify it with the X-SyncHub-Timestamp and X-SyncHub-Signature headers. A saved secret can be replaced; to stop signing, add the destination again without one.</p>
         </div>
@@ -2388,7 +2229,7 @@
         <p x-show="pollingStates.length === 0" class="text-xs text-slate-400">Polling starts once an enabled integration has a Jira connection and a Freshworks connection assigned.</p>
         <template x-for="state in pollingStates" :key="state.integrationId + state.direction">
           <div class="rounded-md bg-slate-900/50 border border-slate-800 p-3 text-xs space-y-1">
-            <p class="font-semibold text-slate-200" x-text="(integrations.find(i => i.id === state.integrationId)?.name || state.integrationId) + ' · ' + state.direction"></p>
+            <p class="font-semibold text-slate-200" x-text="pollingStateTitle(state)"></p>
             <p class="text-slate-400" x-text="'Last discovery: ' + (state.lastCompletedAt ? formatDate(state.lastCompletedAt) : 'Waiting for first successful check')"></p>
             <p class="text-rose-400 break-words" x-show="state.lastError" x-text="state.lastError"></p>
           </div>
@@ -2673,8 +2514,8 @@
                   <td class="py-2.5 px-4 text-slate-300 max-w-md">
                     <div x-text="pair.message"></div>
                     <div x-show="pair.error" class="text-rose-400 text-[11px] font-mono mt-0.5" x-text="pair.error"></div>
-                    <template x-for="hint in [errorHintFor(pair.error || pair.message, pair.integrationId)].filter(Boolean)" :key="hint.code">
-                      <p class="text-slate-400 text-[11px] mt-0.5 break-words"><i class="icon-info mr-1" aria-hidden="true"></i><span x-text="hint.text"></span><button type="button" x-show="hint.action" @click.stop="openErrorHint(hint, pair.integrationId)" class="ml-2 font-medium text-slate-300 hover:text-fg underline decoration-slate-600 underline-offset-2 cursor-pointer" x-text="hint.action?.label"></button></p>
+                    <template x-for="hint in errorHintsFor(pair.error || pair.message, pair.integrationId)" :key="hint.code">
+                      <p class="text-slate-400 text-[11px] mt-0.5 break-words"><i class="icon-info mr-1" aria-hidden="true"></i><span x-text="hint.text"></span><button type="button" x-show="hint.action" @click.stop="openErrorHint(hint, pair.integrationId)" class="ml-2 font-medium text-slate-300 hover:text-fg underline decoration-slate-600 underline-offset-2 cursor-pointer" x-text="hint.action ? hint.action.label : ''"></button></p>
                     </template>
                   </td>
                 </tr>
@@ -2771,8 +2612,8 @@
                   <td class="py-2.5 px-4 font-sans text-slate-300 max-w-md">
                     <div x-text="run.message"></div>
                     <div x-show="run.error" class="text-rose-400 text-[11px] font-mono mt-0.5" x-text="run.error"></div>
-                    <template x-for="hint in [errorHintFor(run.error || run.message, run.integrationId)].filter(Boolean)" :key="hint.code">
-                      <p class="text-slate-400 text-[11px] mt-0.5 break-words"><i class="icon-info mr-1" aria-hidden="true"></i><span x-text="hint.text"></span><button type="button" x-show="hint.action" @click.stop="openErrorHint(hint, run.integrationId)" class="ml-2 font-medium text-slate-300 hover:text-fg underline decoration-slate-600 underline-offset-2 cursor-pointer" x-text="hint.action?.label"></button></p>
+                    <template x-for="hint in errorHintsFor(run.error || run.message, run.integrationId)" :key="hint.code">
+                      <p class="text-slate-400 text-[11px] mt-0.5 break-words"><i class="icon-info mr-1" aria-hidden="true"></i><span x-text="hint.text"></span><button type="button" x-show="hint.action" @click.stop="openErrorHint(hint, run.integrationId)" class="ml-2 font-medium text-slate-300 hover:text-fg underline decoration-slate-600 underline-offset-2 cursor-pointer" x-text="hint.action ? hint.action.label : ''"></button></p>
                     </template>
                     <div class="text-slate-500 text-[11px] mt-0.5" x-text="runMeta(run)"></div>
                   </td>
@@ -2924,7 +2765,7 @@
     x-ref="wizardDialog"
     @close="onWizardDialogClosed()"
     @cancel.prevent="$event.cancelable && requestCloseWizard()"
-    @click="(e) => { if (e.target === $el) requestCloseWizard(); }"
+    @click.self="requestCloseWizard()"
     aria-labelledby="wizard-title"
     class="m-auto p-4 bg-transparent border-0 outline-none max-w-7xl w-full">
     
@@ -2979,7 +2820,7 @@
           <span>5. Priority matrix</span>
         </button>
         <button 
-          @click="wizardTab = 'fields'; loadSchemaMetadata(wizardForm.jiraProjectKey)" :aria-current="wizardTab === 'fields' ? 'step' : null"
+          @click="openWizardFieldsStage()" :aria-current="wizardTab === 'fields' ? 'step' : null"
           :class="wizardTab === 'fields' ? 'bg-fg text-canvas font-semibold' : 'bg-slate-800 text-slate-400 hover:text-fg'" 
           class="px-3.5 py-1.5 rounded-lg transition-colors cursor-pointer flex items-center gap-1.5 whitespace-nowrap">
           <span>6. Field mappings</span>
@@ -3041,7 +2882,7 @@
           </div>
           <div x-show="connectionsLoaded &amp;&amp; (jiraConnections.length === 0 || freshConnections.length === 0)" x-cloak role="status" class="flex flex-col sm:flex-row sm:items-center justify-between gap-3 rounded-md border border-amber-500/30 bg-amber-500/10 px-4 py-3 text-xs text-amber-200">
             <span><i class="icon-plug mr-2" aria-hidden="true"></i>No <span x-text="jiraConnections.length === 0 &amp;&amp; freshConnections.length === 0 ? 'Jira or Freshworks' : (jiraConnections.length === 0 ? 'Jira' : 'Freshworks')"></span> connection exists yet. Add one on the Connections tab first.</span>
-            <button type="button" @click="requestCloseWizard(() => { tab = 'connections'; })" class="shrink-0 px-3 py-1.5 rounded-lg bg-amber-500 hover:bg-amber-400 text-black text-xs font-medium cursor-pointer">Open connections</button>
+            <button type="button" @click="closeWizardToConnections()" class="shrink-0 px-3 py-1.5 rounded-lg bg-amber-500 hover:bg-amber-400 text-black text-xs font-medium cursor-pointer">Open connections</button>
           </div>
           <!-- Jira / Freshworks panels -->
           <div class="grid grid-cols-1 lg:grid-cols-2 gap-4">
@@ -3066,7 +2907,7 @@
               </select>
             </div>
             <!-- Jira Project Key Dropdown -->
-            <div x-data="{ open: false, search: '' }" class="relative">
+            <div x-data="searchSelect" class="relative">
               <label class="block text-xs font-medium text-slate-300 mb-1.5 flex items-center justify-between">
                 <span>Jira project key</span>
                 <span x-show="isLoadingProjects" class="text-[11px] text-blue-400 flex items-center gap-1 font-normal">
@@ -3077,12 +2918,12 @@
 
               <!-- Trigger Button -->
               <div 
-                @click="open = !open; if(open) { search = ''; $nextTick(() => $refs.projSearchInput?.focus()); }"
+                @click="toggle('projSearchInput')"
                 class="w-full bg-slate-950 border border-slate-700/80 hover:border-slate-600 rounded-md px-3.5 py-2 text-sm text-fg flex items-center justify-between gap-2 cursor-pointer transition-colors shadow-sm"
                 :class="open ? 'border-blue-500 ring-1 ring-blue-500' : ''">
                 <div class="flex items-center gap-2 truncate">
                   <span class="font-mono font-semibold text-blue-400 shrink-0" x-show="wizardForm.jiraProjectKey" x-text="'[' + wizardForm.jiraProjectKey + ']'"></span>
-                  <span class="truncate" x-text="wizardForm.jiraProjectKey ? getJiraProjectLabel(wizardForm.jiraProjectKey).replace(/^\[.*?\]\s*/, '') : 'Select Jira Project...'"></span>
+                  <span class="truncate" x-text="wizardForm.jiraProjectKey ? jiraProjectName(wizardForm.jiraProjectKey) : 'Select Jira Project...'"></span>
                 </div>
                 <i class="icon-chevron-down text-[11px] text-slate-400 shrink-0 transition-transform duration-200" :class="open ? 'rotate-180' : ''"></i>
               </div>
@@ -3106,7 +2947,7 @@
                   <template x-for="p in filteredJiraProjects(search)" :key="p.key">
                     <button 
                       type="button"
-                      @click="selectJiraProject(p); open = false"
+                      @click="choose(selectJiraProject, p)"
                       class="w-full text-left px-2.5 py-2 rounded-lg hover:bg-blue-600/20 hover:text-blue-300 transition-colors flex items-center justify-between gap-2 group cursor-pointer"
                       :class="wizardForm.jiraProjectKey === p.key ? 'bg-blue-600/30 text-blue-400 font-semibold' : 'text-slate-300'">
                       <span class="truncate" x-text="p.name"></span>
@@ -3115,10 +2956,10 @@
                   </template>
 
                   <!-- Custom Key Option -->
-                  <div x-show="search && !filteredJiraProjects(search).some(p => p.key.toLowerCase() === search.toLowerCase() || p.name.toLowerCase() === search.toLowerCase())" class="pt-1 border-t border-slate-800">
-                    <button 
+                  <div x-show="offersCustomJiraProject(search)" class="pt-1 border-t border-slate-800">
+                    <button
                       type="button"
-                      @click="selectJiraProject({ key: search.trim().toUpperCase(), name: search.trim().toUpperCase() }); open = false"
+                      @click="choose(selectJiraProject, { key: search.trim().toUpperCase(), name: search.trim().toUpperCase() })"
                       class="w-full text-left px-2.5 py-1.5 rounded-lg text-amber-400 hover:bg-amber-500/10 transition-colors text-xs flex items-center gap-1.5 cursor-pointer">
                       <i class="icon-plus text-[11px]"></i>
                       <span>Use custom key: <b class="font-mono text-[11px]" x-text="search.trim().toUpperCase()"></b></span>
@@ -3128,7 +2969,7 @@
               </div>
             </div>
             <!-- Jira Issue Type Dropdown -->
-            <div x-data="{ open: false, search: '' }" class="relative">
+            <div x-data="searchSelect" class="relative">
               <label class="block text-xs font-medium text-slate-300 mb-1.5 flex items-center justify-between">
                 <span>Jira issue type</span>
                 <span x-show="isLoadingIssueTypes" class="text-[11px] text-blue-400 flex items-center gap-1 font-normal">
@@ -3138,7 +2979,7 @@
 
               <!-- Trigger Button -->
               <div 
-                @click="open = !open; if(open) { search = ''; $nextTick(() => $refs.typeSearchInput?.focus()); }"
+                @click="toggle('typeSearchInput')"
                 class="w-full bg-slate-950 border border-slate-700/80 hover:border-slate-600 rounded-md px-3.5 py-2 text-sm text-fg flex items-center justify-between gap-2 cursor-pointer transition-colors shadow-sm"
                 :class="open ? 'border-blue-500 ring-1 ring-blue-500' : ''">
                 <span class="truncate font-medium text-slate-200" x-text="wizardForm.jiraIssueType || 'Select Issue Type...'"></span>
@@ -3164,7 +3005,7 @@
                   <template x-for="t in filteredJiraIssueTypes(search)" :key="t.name">
                     <button 
                       type="button"
-                      @click="selectJiraIssueType(t); open = false"
+                      @click="choose(selectJiraIssueType, t)"
                       class="w-full text-left px-2.5 py-2 rounded-lg hover:bg-blue-600/20 hover:text-blue-300 transition-colors flex items-center justify-between gap-2 group cursor-pointer"
                       :class="wizardForm.jiraIssueType === t.name ? 'bg-blue-600/30 text-blue-400 font-semibold' : 'text-slate-300'">
                       <span class="truncate" x-text="t.name"></span>
@@ -3173,10 +3014,10 @@
                   </template>
 
                   <!-- Custom Type Option -->
-                  <div x-show="search && !filteredJiraIssueTypes(search).some(t => t.name.toLowerCase() === search.toLowerCase())" class="pt-1 border-t border-slate-800">
-                    <button 
+                  <div x-show="offersCustomJiraIssueType(search)" class="pt-1 border-t border-slate-800">
+                    <button
                       type="button"
-                      @click="selectJiraIssueType({ name: search.trim() }); open = false"
+                      @click="choose(selectJiraIssueType, { name: search.trim() })"
                       class="w-full text-left px-2.5 py-1.5 rounded-lg text-amber-400 hover:bg-amber-500/10 transition-colors text-xs flex items-center gap-1.5 cursor-pointer">
                       <i class="icon-plus text-[11px]"></i>
                       <span>Use custom type: <b class="font-mono text-[11px]" x-text="search.trim()"></b></span>
@@ -3229,7 +3070,7 @@
                 class="w-full bg-slate-950 border border-slate-700/80 rounded-md px-3.5 py-2 text-sm text-fg focus:border-blue-500 transition-colors">
                 <option value="">None</option>
                 <template x-for="d in wizardFreshDepartmentOptions" :key="d.id">
-                  <option :value="d.id" :selected="d.id === Number(wizardForm.freshDepartmentId)" x-text="d.name"></option>
+                  <option :value="d.id" :selected="optionMatchesNumber(d.id, wizardForm.freshDepartmentId)" x-text="d.name"></option>
                 </template>
               </select>
               <p x-show="freshListsTruncated.includes('departments')" x-cloak class="text-[11px] text-amber-400 mt-1">Only the first 5,000 departments are listed.</p>
@@ -3240,7 +3081,7 @@
                 class="w-full bg-slate-950 border border-slate-700/80 rounded-md px-3.5 py-2 text-sm text-fg focus:border-blue-500 transition-colors">
                 <option value="">None</option>
                 <template x-for="g in wizardFreshGroupOptions" :key="g.id">
-                  <option :value="g.id" :selected="g.id === Number(wizardForm.freshGroupId)" x-text="g.name"></option>
+                  <option :value="g.id" :selected="optionMatchesNumber(g.id, wizardForm.freshGroupId)" x-text="g.name"></option>
                 </template>
               </select>
               <p x-show="freshListsTruncated.includes('groups')" x-cloak class="text-[11px] text-amber-400 mt-1">Only the first 5,000 groups are listed.</p>
@@ -3291,7 +3132,7 @@
               <select x-model.number="wizardForm.pollingIntervalSeconds"
                 class="w-full bg-slate-950 border border-slate-700/80 rounded-md px-3.5 py-2 text-sm text-fg focus:border-blue-500 transition-colors">
                 <template x-for="o in pollingIntervalOptions" :key="o.value">
-                  <option :value="o.value" :selected="o.value === Number(wizardForm.pollingIntervalSeconds)" x-text="o.label"></option>
+                  <option :value="o.value" :selected="optionMatchesNumber(o.value, wizardForm.pollingIntervalSeconds)" x-text="o.label"></option>
                 </template>
               </select>
               <p class="text-[11px] text-slate-400 mt-1">Checks respect the operating schedule below</p>
@@ -3325,7 +3166,7 @@
                     <select x-model.number="wizardForm.linkedSweep.closedIntervalMinutes" :disabled="!wizardForm.linkedSweep.closedEnabled" aria-label="Re-check closed tickets every"
                       class="w-full bg-slate-950 border border-slate-700/80 rounded-md px-3.5 py-2 text-sm text-fg focus:border-blue-500 transition-colors disabled:opacity-50">
                       <template x-for="o in closedSweepOptions" :key="o.value">
-                        <option :value="o.value" :selected="o.value === Number(wizardForm.linkedSweep.closedIntervalMinutes)" x-text="o.label"></option>
+                        <option :value="o.value" :selected="optionMatchesNumber(o.value, wizardForm.linkedSweep.closedIntervalMinutes)" x-text="o.label"></option>
                       </template>
                     </select>
                     <p class="text-[11px] text-slate-400 mt-1" x-text="wizardFreshName + ' ticket Resolved, Closed or in a custom closed status (Status matrix) and Jira issue in a Done status'"></p>
@@ -3428,12 +3269,12 @@
                 </div>
                 <!-- Live preview from the server's own schedule check (scheduleHelper.ts), refreshed on the 4-second poll tick -->
                 <div x-show="schedulePreview" class="rounded-md border border-slate-800 bg-slate-950 px-3 py-2 text-[11px] text-slate-400 space-y-1">
-                  <p>Now: <span class="font-mono text-slate-300" x-text="schedulePreview?.now"></span></p>
+                  <p>Now: <span class="font-mono text-slate-300" x-text="schedulePreviewShown.now"></span></p>
                   <p class="flex items-center gap-x-2 gap-y-0.5 flex-wrap">
-                    <span class="status-label text-xs" :class="schedulePreview?.active ? 'status-success' : 'status-skipped'" x-text="schedulePreview?.status"></span>
-                    <span x-show="schedulePreview?.reason" x-text="schedulePreview?.reason"></span>
+                    <span class="status-label text-xs" :class="schedulePreviewShown.active ? 'status-success' : 'status-skipped'" x-text="schedulePreviewShown.status"></span>
+                    <span x-show="schedulePreviewShown.reason" x-text="schedulePreviewShown.reason"></span>
                   </p>
-                  <p x-show="schedulePreview?.nextShown" x-text="'Resumes ' + schedulePreview?.nextShown + ' (dashboard time)'"></p>
+                  <p x-show="schedulePreviewShown.nextShown" x-text="'Resumes ' + schedulePreviewShown.nextShown + ' (dashboard time)'"></p>
                 </div>
               </div>
             </div>
@@ -3441,9 +3282,9 @@
         </div>
         <!-- STEP 2: Features, Subtasks & Linking -->
         <div x-show="wizardTab === 'features'" class="space-y-5">
-          <div x-show="wizardWarnings.some(w => w.stage === 'features')" x-cloak role="status" class="rounded-md border border-amber-500/30 bg-amber-500/10 px-4 py-3 text-xs text-amber-200">
+          <div x-show="stageWarnings('features').length" x-cloak role="status" class="rounded-md border border-amber-500/30 bg-amber-500/10 px-4 py-3 text-xs text-amber-200">
             <ul class="space-y-1">
-              <template x-for="(w, i) in wizardWarnings.filter(w => w.stage === 'features')" :key="'features-warning-' + i">
+              <template x-for="(w, i) in stageWarnings('features')" :key="'features-warning-' + i">
                 <li class="flex gap-2"><i class="icon-triangle-alert mt-0.5 shrink-0" aria-hidden="true"></i><span x-text="w.message"></span></li>
               </template>
             </ul>
@@ -3543,12 +3384,12 @@
             </template>
           </datalist>
           <datalist id="wizard-jira-custom-fields">
-            <template x-for="f in jiraFields.filter(f => f.id.startsWith('customfield_'))" :key="f.id">
+            <template x-for="f in jiraCustomFieldOptions" :key="f.id">
               <option :value="f.id" :label="f.name"></option>
             </template>
           </datalist>
           <datalist id="wizard-fresh-custom-fields">
-            <template x-for="f in freshFields.filter(f => f.id.startsWith('cf_'))" :key="f.id">
+            <template x-for="f in freshCustomFieldOptions" :key="f.id">
               <option :value="f.id" :label="f.name"></option>
             </template>
           </datalist>
@@ -3583,7 +3424,7 @@
                         :aria-label="'Jira account id, pair ' + (uIdx + 1)" placeholder="Jira user or account id"
                         class="w-full bg-slate-900 border border-slate-700 rounded-md px-2.5 py-1.5 text-xs text-fg font-mono focus:border-blue-500">
                       <span class="block text-[11px] mt-1 truncate" :class="jiraUserLabel(um.jiraAccountId, um.jiraDisplayName) ? 'text-slate-400' : 'text-slate-600'"
-                        x-text="jiraUserLabel(um.jiraAccountId, um.jiraDisplayName) || (String(um.jiraAccountId || '').trim() ? 'Not in the loaded list' : '')"></span>
+                        x-text="jiraUserCaption(um)"></span>
                     </div>
                     <i class="icon-arrow-left-right text-slate-500 text-xs mt-2 hidden sm:block" aria-hidden="true"></i>
                     <div>
@@ -3591,7 +3432,7 @@
                         :aria-label="wizardFreshName + ' agent id, pair ' + (uIdx + 1)" placeholder="Agent or agent id"
                         class="w-full bg-slate-900 border border-slate-700 rounded-md px-2.5 py-1.5 text-xs text-fg font-mono focus:border-blue-500">
                       <span class="block text-[11px] mt-1 truncate" :class="freshAgentLabel(um.freshUserId, um.freshName) ? 'text-slate-400' : 'text-slate-600'"
-                        x-text="freshAgentLabel(um.freshUserId, um.freshName) || (String(um.freshUserId ?? '').trim() ? 'Not in the loaded list' : '')"></span>
+                        x-text="freshAgentCaption(um)"></span>
                     </div>
                     <button type="button" @click="removeUserMappingRow(uIdx)" class="p-1.5 text-slate-500 hover:text-rose-400 transition-colors cursor-pointer justify-self-end"
                       :aria-label="'Remove user pair ' + (uIdx + 1)" title="Remove user pair">
@@ -3696,7 +3537,7 @@
                     x-text="'Decides which labels and tags a field mapping between Jira labels and ' + wizardFreshName + ' tags copies. Labels and tags that exist only on the receiving side are always kept. * matches any characters; case is ignored.'"></span>
                 </div>
                 <select id="wizard-label-tag-filter-mode" x-model="wizardForm.labelTagFilter.mode" aria-describedby="wizard-label-tag-filter-help"
-                  @change="if ($event.target.value &amp;&amp; !wizardForm.labelTagFilter.patterns.length) wizardForm.labelTagFilter.patterns.push('')"
+                  @change="onLabelTagFilterModeChange($event.target.value)"
                   class="w-full sm:w-72 bg-slate-950 border border-slate-700/80 rounded-md px-3 py-1.5 text-xs text-fg focus:border-blue-500">
                   <option value="">Off: copy every label and tag</option>
                   <option value="ALLOW">Only sync matching</option>
@@ -3818,7 +3659,7 @@
                 placeholder='e.g. labels = "support" AND priority in (High, Highest)'
                 class="flex-1 bg-slate-950 border border-slate-700/80 rounded-md px-3.5 py-2 text-sm text-fg font-mono focus:border-blue-500 transition-colors">
               <button type="button" @click="testWizardJql()"
-                :disabled="jqlTestLoading || !wizardForm.jiraConnectionId || !String(wizardForm.filterJiraJql || '').trim()"
+                :disabled="wizardJqlTestBlocked"
                 title="Count the Jira issues of the rule's project and issue type that match this JQL (read-only)"
                 class="shrink-0 px-3 py-1.5 bg-card hover:bg-slate-800 text-fg border border-slate-700 rounded-md text-xs font-medium transition-colors cursor-pointer flex items-center justify-center gap-1.5 disabled:opacity-50 disabled:cursor-not-allowed">
                 <i :class="jqlTestLoading ? 'icon-loader-circle animate-spin' : 'icon-play'" aria-hidden="true"></i>
@@ -3828,12 +3669,12 @@
             <div role="status" aria-live="polite">
               <template x-if="wizardJqlTest">
                 <div class="space-y-1 text-[11px]">
-                  <p x-show="wizardJqlTest.result?.valid" class="text-emerald-400"
-                    x-text="(wizardJqlTest.result?.count === 1 ? '1 matching issue' : wizardJqlTest.result?.count + ' matching issues') + ' (approximate)'"></p>
-                  <p x-show="wizardJqlTest.result?.valid &amp;&amp; wizardJqlTest.result?.sampleKeys.length" class="text-slate-300 font-mono"
-                    x-text="'Sample: ' + (wizardJqlTest.result?.sampleKeys || []).join(', ')"></p>
-                  <p x-show="!wizardJqlTest.result?.valid" class="text-rose-400" x-text="wizardJqlTest.error || wizardJqlTest.result?.error || 'Jira did not accept the JQL'"></p>
-                  <p x-show="wizardJqlTest.result" class="text-slate-500 font-mono break-all" x-text="'JQL sent: ' + (wizardJqlTest.result?.jql || '')"></p>
+                  <p x-show="wizardJqlTest.result &amp;&amp; wizardJqlTest.result.valid" class="text-emerald-400"
+                    x-text="wizardJqlMatchText"></p>
+                  <p x-show="wizardJqlTest.result &amp;&amp; wizardJqlTest.result.valid &amp;&amp; wizardJqlTest.result.sampleKeys.length" class="text-slate-300 font-mono"
+                    x-text="'Sample: ' + (wizardJqlTest.result &amp;&amp; wizardJqlTest.result.sampleKeys || []).join(', ')"></p>
+                  <p x-show="!(wizardJqlTest.result &amp;&amp; wizardJqlTest.result.valid)" class="text-rose-400" x-text="wizardJqlTest.error || wizardJqlTest.result &amp;&amp; wizardJqlTest.result.error || 'Jira did not accept the JQL'"></p>
+                  <p x-show="wizardJqlTest.result" class="text-slate-500 font-mono break-all" x-text="'JQL sent: ' + (wizardJqlTest.result &amp;&amp; wizardJqlTest.result.jql || '')"></p>
                 </div>
               </template>
             </div>
@@ -3851,7 +3692,7 @@
                   <span class="text-[11px] font-mono px-2 py-0.5 rounded bg-slate-800 text-slate-300 border border-slate-700" x-text="sd.fieldSide === 'jira' ? '[' + (wizardForm.jiraProjectKey || 'PROJ') + '] ' + (wizardForm.jiraIssueType || 'Issue') : (wizardForm.freshTicketType || 'Ticket')"></span>
                 </div>
 
-                <template x-for="sc in filterScopes.filter(s => s.side === sd.side)" :key="sc.side + '-' + sc.scope">
+                <template x-for="sc in filterScopesOf(sd.side)" :key="sc.side + '-' + sc.scope">
                   <div class="space-y-2.5 pt-3 border-t border-slate-800/80 first:pt-0 first:border-t-0">
                     <div class="flex items-center justify-between">
                       <div>
@@ -3880,26 +3721,26 @@
                           <!-- Condition -->
                           <template x-if="row.type === 'condition'">
                             <div class="flex items-center gap-2 bg-slate-950 p-2 rounded-lg border border-slate-800/80 text-xs">
-                              <div class="w-1/3 min-w-0 relative" x-data="{ open: false, search: '' }">
-                                <div @click="open = !open; if (open) search = ''" class="bg-slate-900 border border-slate-700 hover:border-slate-600 rounded-lg px-2 py-1.5 text-xs cursor-pointer flex items-center justify-between gap-1.5">
+                              <div class="w-1/3 min-w-0 relative" x-data="searchSelect">
+                                <div @click="toggle('filterFieldSearch')" class="bg-slate-900 border border-slate-700 hover:border-slate-600 rounded-lg px-2 py-1.5 text-xs cursor-pointer flex items-center justify-between gap-1.5">
                                   <span class="truncate" :class="row.node.field ? 'text-fg' : 'text-slate-500'" x-text="row.node.field ? filterFieldLabel(sd.fieldSide, row.node.field) : sc.fieldPlaceholder"></span>
                                   <i class="icon-chevron-down text-[11px] text-slate-500 shrink-0"></i>
                                 </div>
                                 <div x-show="open" x-cloak @click.outside="open = false" class="absolute left-0 top-full mt-1.5 w-64 bg-slate-950 border border-slate-700 rounded-md shadow-2xl p-2 z-50 text-xs">
                                   <div class="relative mb-2">
                                     <i class="icon-search absolute left-2.5 top-2.5 text-slate-500 text-xs"></i>
-                                    <input type="text" x-model="search" placeholder="Type field name" x-effect="if (open) $nextTick(() => $el.focus())" class="w-full bg-slate-900 border border-slate-700 rounded-lg pl-8 pr-3 py-1.5 text-xs text-fg focus:border-blue-500 outline-none">
+                                    <input type="text" x-ref="filterFieldSearch" x-model="search" placeholder="Type field name" class="w-full bg-slate-900 border border-slate-700 rounded-lg pl-8 pr-3 py-1.5 text-xs text-fg focus:border-blue-500 outline-none">
                                   </div>
                                   <div class="max-h-52 overflow-y-auto space-y-0.5 custom-scroll">
                                     <template x-for="f in filterFieldOptions(sd.fieldSide, search)" :key="f.id">
-                                      <button type="button" @click="row.node.field = f.id; open = false" class="w-full text-left px-2.5 py-2 rounded-lg transition-colors flex items-center justify-between gap-2 group cursor-pointer"
+                                      <button type="button" @click="assign(row.node, 'field', f.id)" class="w-full text-left px-2.5 py-2 rounded-lg transition-colors flex items-center justify-between gap-2 group cursor-pointer"
                                         :class="(sd.fieldSide === 'jira' ? 'hover:bg-blue-600/20 hover:text-blue-300 ' : 'hover:bg-emerald-600/20 hover:text-emerald-300 ') + (row.node.field === f.id ? (sd.fieldSide === 'jira' ? 'bg-blue-600/30 text-blue-400 font-semibold' : 'bg-emerald-600/30 text-emerald-400 font-semibold') : 'text-slate-300')">
                                         <span class="truncate" x-text="f.name"></span>
                                         <span class="text-[11px] font-mono text-slate-500 shrink-0" x-text="f.id"></span>
                                       </button>
                                     </template>
-                                    <div x-show="search.trim() && !filterFieldOptions(sd.fieldSide, search).some(f => f.id.toLowerCase() === search.trim().toLowerCase())" class="pt-1 border-t border-slate-800">
-                                      <button type="button" @click="row.node.field = search.trim(); open = false" class="w-full text-left px-2.5 py-1.5 rounded-lg text-amber-400 hover:bg-amber-500/10 transition-colors text-xs flex items-center gap-1.5 cursor-pointer">
+                                    <div x-show="offersCustomFilterField(sd.fieldSide, search)" class="pt-1 border-t border-slate-800">
+                                      <button type="button" @click="assign(row.node, 'field', search.trim())" class="w-full text-left px-2.5 py-1.5 rounded-lg text-amber-400 hover:bg-amber-500/10 transition-colors text-xs flex items-center gap-1.5 cursor-pointer">
                                         <i class="icon-plus text-[11px]"></i>
                                         <span>Use custom key: <b class="font-mono text-[11px]" x-text="search.trim()"></b></span>
                                       </button>
@@ -3965,9 +3806,9 @@
 
         <!-- STEP 4: Status Matrix -->
         <div x-show="wizardTab === 'statuses'" class="space-y-4">
-          <div x-show="wizardWarnings.some(w => w.stage === 'statuses')" x-cloak role="status" class="rounded-md border border-amber-500/30 bg-amber-500/10 px-4 py-3 text-xs text-amber-200">
+          <div x-show="stageWarnings('statuses').length" x-cloak role="status" class="rounded-md border border-amber-500/30 bg-amber-500/10 px-4 py-3 text-xs text-amber-200">
             <ul class="space-y-1">
-              <template x-for="(w, i) in wizardWarnings.filter(w => w.stage === 'statuses')" :key="'statuses-warning-' + i">
+              <template x-for="(w, i) in stageWarnings('statuses')" :key="'statuses-warning-' + i">
                 <li class="flex gap-2"><i class="icon-triangle-alert mt-0.5 shrink-0" aria-hidden="true"></i><span x-text="w.message"></span></li>
               </template>
             </ul>
@@ -4081,7 +3922,7 @@
                       :aria-label="wizardFreshName + ' status'"
                       class="w-full bg-slate-900 border border-slate-700 rounded-lg px-2.5 py-1.5 text-xs text-fg">
                       <template x-for="st in getAvailableFreshStatuses(row.freshStatus)" :key="st.id">
-                        <option :value="String(st.id)" :selected="String(st.id) === String(row.freshStatus)" x-text="st.id + ' - ' + st.name"></option>
+                        <option :value="st.id + ''" :selected="optionMatchesText(st.id, row.freshStatus)" x-text="st.id + ' - ' + st.name"></option>
                       </template>
                     </select>
                   </div>
@@ -4363,9 +4204,9 @@
 
         <!-- STEP 5: Priority Matrix -->
         <div x-show="wizardTab === 'priorities'" class="space-y-4">
-          <div x-show="wizardWarnings.some(w => w.stage === 'priorities')" x-cloak role="status" class="rounded-md border border-amber-500/30 bg-amber-500/10 px-4 py-3 text-xs text-amber-200">
+          <div x-show="stageWarnings('priorities').length" x-cloak role="status" class="rounded-md border border-amber-500/30 bg-amber-500/10 px-4 py-3 text-xs text-amber-200">
             <ul class="space-y-1">
-              <template x-for="(w, i) in wizardWarnings.filter(w => w.stage === 'priorities')" :key="'priorities-warning-' + i">
+              <template x-for="(w, i) in stageWarnings('priorities')" :key="'priorities-warning-' + i">
                 <li class="flex gap-2"><i class="icon-triangle-alert mt-0.5 shrink-0" aria-hidden="true"></i><span x-text="w.message"></span></li>
               </template>
             </ul>
@@ -4489,9 +4330,9 @@
 
         <!-- STEP 6: Field Mappings (Fields Manager) -->
         <div x-show="wizardTab === 'fields'" class="space-y-4">
-          <div x-show="wizardWarnings.some(w => w.stage === 'fields')" x-cloak role="status" class="rounded-md border border-amber-500/30 bg-amber-500/10 px-4 py-3 text-xs text-amber-200">
+          <div x-show="stageWarnings('fields').length" x-cloak role="status" class="rounded-md border border-amber-500/30 bg-amber-500/10 px-4 py-3 text-xs text-amber-200">
             <ul class="space-y-1">
-              <template x-for="(w, i) in wizardWarnings.filter(w => w.stage === 'fields')" :key="'fields-warning-' + i">
+              <template x-for="(w, i) in stageWarnings('fields')" :key="'fields-warning-' + i">
                 <li class="flex gap-2"><i class="icon-triangle-alert mt-0.5 shrink-0" aria-hidden="true"></i><span x-text="w.message"></span></li>
               </template>
             </ul>
@@ -4567,11 +4408,11 @@
               <div class="glass-card rounded-md p-3.5 border border-slate-800/90 hover:border-slate-700/80 transition-colors flex flex-col md:flex-row items-stretch md:items-center gap-3">
                 
                 <!-- 1. JIRA FIELD (Left) -->
-                <div class="flex-1 min-w-0" x-data="{ open: false, search: '' }">
+                <div class="flex-1 min-w-0" x-data="searchSelect">
                   <div class="relative">
                     <!-- Field Card Trigger -->
-                    <div 
-                      @click="open = !open; if (open) search = ''"
+                    <div
+                      @click="toggle()"
                       class="bg-slate-900/90 hover:bg-slate-800 p-2.5 rounded-md border border-slate-800 hover:border-slate-700 transition-colors cursor-pointer flex items-center justify-between gap-2">
                       <div class="min-w-0 flex-1">
                         <div class="flex items-center gap-1.5 flex-wrap">
@@ -4613,7 +4454,7 @@
                         <template x-for="f in filteredJiraFields(search)" :key="f.id">
                           <button 
                             type="button"
-                            @click="row.jiraField = f.id; open = false"
+                            @click="assign(row, 'jiraField', f.id)"
                             class="w-full text-left px-2.5 py-2 rounded-lg hover:bg-blue-600/20 hover:text-blue-300 transition-colors flex items-center justify-between gap-2 group cursor-pointer"
                             :class="row.jiraField === f.id ? 'bg-blue-600/30 text-blue-400 font-semibold' : 'text-slate-300'">
                             <span class="truncate" x-text="f.name"></span>
@@ -4621,10 +4462,10 @@
                           </button>
                         </template>
                         <!-- Custom Field Option -->
-                        <div x-show="search && !filteredJiraFields(search).some(f => f.id.toLowerCase() === search.toLowerCase() || f.name.toLowerCase() === search.toLowerCase())" class="pt-1 border-t border-slate-800">
-                          <button 
+                        <div x-show="offersCustomField(filteredJiraFields(search), search)" class="pt-1 border-t border-slate-800">
+                          <button
                             type="button"
-                            @click="row.jiraField = search.trim(); open = false"
+                            @click="assign(row, 'jiraField', search.trim())"
                             class="w-full text-left px-2.5 py-1.5 rounded-lg text-amber-400 hover:bg-amber-500/10 transition-colors text-xs flex items-center gap-1.5 cursor-pointer">
                             <i class="icon-plus text-[11px]"></i>
                             <span>Use custom key: <b class="font-mono text-[11px]" x-text="search.trim()"></b></span>
@@ -4679,11 +4520,11 @@
                 </div>
 
                 <!-- 3. FRESHWORKS FIELD (Right) -->
-                <div class="flex-1 min-w-0" x-data="{ open: false, search: '' }">
+                <div class="flex-1 min-w-0" x-data="searchSelect">
                   <div class="relative">
                     <!-- Field Card Trigger -->
-                    <div 
-                      @click="open = !open; if (open) search = ''"
+                    <div
+                      @click="toggle()"
                       class="bg-slate-900/90 hover:bg-slate-800 p-2.5 rounded-md border border-slate-800 hover:border-slate-700 transition-colors cursor-pointer flex items-center justify-between gap-2">
                       <div class="min-w-0 flex-1">
                         <div class="flex items-center gap-1.5 flex-wrap">
@@ -4724,7 +4565,7 @@
                         <template x-for="f in filteredFreshFields(search)" :key="f.id">
                           <button 
                             type="button"
-                            @click="row.freshField = f.id; open = false"
+                            @click="assign(row, 'freshField', f.id)"
                             class="w-full text-left px-2.5 py-2 rounded-lg hover:bg-blue-600/20 hover:text-blue-300 transition-colors flex items-center justify-between gap-2 group cursor-pointer"
                             :class="row.freshField === f.id ? 'bg-blue-600/30 text-blue-400 font-semibold' : 'text-slate-300'">
                             <span class="truncate" x-text="f.name"></span>
@@ -4732,10 +4573,10 @@
                           </button>
                         </template>
                         <!-- Custom Field Option -->
-                        <div x-show="search && !filteredFreshFields(search).some(f => f.id.toLowerCase() === search.toLowerCase() || f.name.toLowerCase() === search.toLowerCase())" class="pt-1 border-t border-slate-800">
-                          <button 
+                        <div x-show="offersCustomField(filteredFreshFields(search), search)" class="pt-1 border-t border-slate-800">
+                          <button
                             type="button"
-                            @click="row.freshField = search.trim(); open = false"
+                            @click="assign(row, 'freshField', search.trim())"
                             class="w-full text-left px-2.5 py-1.5 rounded-lg text-amber-400 hover:bg-amber-500/10 transition-colors text-xs flex items-center gap-1.5 cursor-pointer">
                             <i class="icon-plus text-[11px]"></i>
                             <span>Use custom key: <b class="font-mono text-[11px]" x-text="search.trim()"></b></span>
@@ -4815,7 +4656,7 @@
     id="connection-dialog"
     x-ref="connectionDialog"
     @close="connectionModalOpen = false"
-    @click="(e) => { if (e.target === $el) connectionModalOpen = false; }"
+    @click.self="connectionModalOpen = false"
     aria-labelledby="connection-modal-title"
     class="m-auto p-4 bg-transparent border-0 outline-none max-w-2xl w-full">
 
@@ -5043,7 +4884,7 @@
     id="field-settings-dialog"
     x-ref="fieldSettingsDialog"
     @close="fieldSettingsModalOpen = false"
-    @click="(e) => { if (e.target === $el) fieldSettingsModalOpen = false; }"
+    @click.self="fieldSettingsModalOpen = false"
     aria-labelledby="field-settings-title"
     class="m-auto p-4 bg-transparent border-0 outline-none max-w-xl w-full">
     
@@ -5076,7 +4917,7 @@
         <!-- 1. Lifecycle Checkboxes -->
         <div>
           <label class="block text-xs font-medium text-slate-300  mb-2">Lifecycle execution</label>
-          <div class="grid grid-cols-2 gap-3" x-data>
+          <div class="grid grid-cols-2 gap-3">
             <label class="flex items-center gap-2.5 p-3 rounded-md bg-slate-950 border border-slate-800 cursor-pointer hover:border-slate-700">
               <input type="checkbox" x-model="selectedFieldMapping.syncOnCreate" class="rounded bg-slate-900 border-slate-700 text-blue-600 focus:ring-0">
               <div>
@@ -5225,7 +5066,7 @@
     id="import-dialog"
     x-ref="importDialog"
     @close="importModalOpen = false"
-    @click="(e) => { if (e.target === $el) importModalOpen = false; }"
+    @click.self="importModalOpen = false"
     aria-labelledby="import-modal-title"
     class="m-auto p-4 bg-transparent border-0 outline-none max-w-2xl w-full">
     
@@ -5368,7 +5209,7 @@
     id="preview-dialog"
     x-ref="previewDialog"
     @close="previewModalOpen = false"
-    @click="(e) => { if (e.target === $el) previewModalOpen = false; }"
+    @click.self="previewModalOpen = false"
     aria-labelledby="preview-modal-title"
     class="m-auto p-4 bg-transparent border-0 outline-none max-w-3xl w-full">
     <div class="bg-slate-900 border border-slate-700/80 rounded-lg max-w-3xl w-full shadow-2xl overflow-hidden flex flex-col max-h-[90vh]">
@@ -5384,7 +5225,7 @@
 
       <div class="p-5 overflow-y-auto flex-1 space-y-4 custom-scrollbar">
         <form @submit.prevent="runPreview()" class="flex flex-wrap items-end gap-3">
-          <div x-show="(previewDraft || previewIntegration)?.direction === 'BIDIRECTIONAL'">
+          <div x-show="previewBidirectional">
             <label for="preview-source" class="block text-xs font-medium text-slate-300 mb-1.5">Source</label>
             <select id="preview-source" x-model="previewSource" class="px-3 py-1.5 bg-slate-950 border border-slate-800 rounded-md text-sm text-fg">
               <option value="jira">Jira issue</option>
@@ -5417,7 +5258,7 @@
                 <span class="text-xs font-mono text-blue-400" x-text="previewResult.source.id"></span>
                 <span class="text-xs text-slate-200 truncate" x-text="previewResult.source.title"></span>
                 <span x-show="previewResult.target" class="text-xs text-slate-400">
-                  Target: <span class="font-mono text-slate-200" x-text="previewResult.target?.id"></span>
+                  Target: <span class="font-mono text-slate-200" x-text="previewResult.target ? previewResult.target.id : ''"></span>
                 </span>
               </div>
 
@@ -5476,7 +5317,7 @@
     id="migration-details-dialog"
     x-ref="migrationDetailsDialog"
     @close="migrationDetailsModalOpen = false"
-    @click="(e) => { if (e.target === $el) migrationDetailsModalOpen = false; }"
+    @click.self="migrationDetailsModalOpen = false"
     aria-labelledby="migration-modal-title"
     class="m-auto p-4 bg-transparent border-0 outline-none max-w-3xl w-full">
     
@@ -5488,23 +5329,23 @@
         <div>
           <div class="flex items-center gap-2 mb-1">
             <span class="px-2.5 py-0.5 rounded-full text-[11px] font-semibold" :class="{
-              'bg-emerald-500/10 text-emerald-400 border border-emerald-500/20': selectedMigrationTask?.status === 'COMPLETED',
-              'bg-blue-500/10 text-blue-400 border border-blue-500/20': selectedMigrationTask?.status === 'RUNNING',
-              'bg-rose-500/10 text-rose-400 border border-rose-500/20': selectedMigrationTask?.status === 'FAILED',
-              'bg-slate-700 text-slate-300': selectedMigrationTask?.status === 'CANCELLED'
-            }" x-text="selectedMigrationTask?.status"></span>
+              'bg-emerald-500/10 text-emerald-400 border border-emerald-500/20': migrationTask.status === 'COMPLETED',
+              'bg-blue-500/10 text-blue-400 border border-blue-500/20': migrationTask.status === 'RUNNING',
+              'bg-rose-500/10 text-rose-400 border border-rose-500/20': migrationTask.status === 'FAILED',
+              'bg-slate-700 text-slate-300': migrationTask.status === 'CANCELLED'
+            }" x-text="migrationTask.status"></span>
             
             <span class="px-2 py-0.5 rounded text-[11px] font-semibold"
-              :class="selectedMigrationTask?.kind === 'RECONCILE' ? 'bg-slate-800 text-slate-300 border border-slate-700' : selectedMigrationTask?.direction === 'JIRA_TO_FRESH' ? 'bg-blue-500/10 text-blue-400 border border-blue-500/20' : 'bg-orange-500/10 text-orange-400 border border-orange-500/20'"
-              x-text="selectedMigrationTask?.kind === 'RECONCILE' ? directionLabel(selectedMigrationTask.direction) : selectedMigrationTask?.direction === 'JIRA_TO_FRESH' ? 'Jira ⟶ Freshworks' : 'Freshworks ⟶ Jira'">
+              :class="migrationTask.kind === 'RECONCILE' ? 'bg-slate-800 text-slate-300 border border-slate-700' : migrationTask.direction === 'JIRA_TO_FRESH' ? 'bg-blue-500/10 text-blue-400 border border-blue-500/20' : 'bg-orange-500/10 text-orange-400 border border-orange-500/20'"
+              x-text="migrationTask.kind === 'RECONCILE' ? directionLabel(migrationTask.direction) : migrationTask.direction === 'JIRA_TO_FRESH' ? 'Jira ⟶ Freshworks' : 'Freshworks ⟶ Jira'">
             </span>
           </div>
 
           <h2 id="migration-modal-title" class="text-base font-semibold text-fg flex items-center gap-2">
-            <span x-text="selectedMigrationTask?.kind === 'RECONCILE' ? 'Reconcile links:' : 'Migration task:'"></span>
-            <span class="font-mono text-slate-300 text-xs" x-text="selectedMigrationTask?.id"></span>
-            <button 
-              @click="copyToClipboard(selectedMigrationTask?.id, 'Job ID copied!')"
+            <span x-text="migrationTask.kind === 'RECONCILE' ? 'Reconcile links:' : 'Migration task:'"></span>
+            <span class="font-mono text-slate-300 text-xs" x-text="migrationTask.id"></span>
+            <button
+              @click="copyToClipboard(migrationTask.id, 'Job ID copied!')"
               class="text-slate-400 hover:text-fg text-xs p-1" title="Copy job ID">
               <i class="icon-copy"></i>
             </button>
@@ -5526,11 +5367,11 @@
             <span class="text-[11px] font-semibold text-slate-400 ">Integration Rule</span>
             <div class="text-xs font-semibold text-fg flex items-center gap-2">
               <i class="icon-network text-slate-400"></i>
-              <span x-text="getIntegrationName(selectedMigrationTask?.integrationId)"></span>
+              <span x-text="getIntegrationName(migrationTask.integrationId)"></span>
             </div>
             <div class="text-[11px] text-slate-400 pt-1 border-t border-slate-700/40 flex items-center justify-between">
               <span>Rule ID:</span>
-              <span class="font-mono text-[11px]" x-text="selectedMigrationTask?.integrationId"></span>
+              <span class="font-mono text-[11px]" x-text="migrationTask.integrationId"></span>
             </div>
           </div>
 
@@ -5540,11 +5381,11 @@
             <div class="text-[11px] text-slate-300 space-y-1">
               <div class="flex justify-between">
                 <span class="text-slate-400">Started:</span>
-                <span class="font-mono" x-text="queueDate(selectedMigrationTask?.createdAt) || '-'"></span>
+                <span class="font-mono" x-text="queueDate(migrationTask.createdAt) || '-'"></span>
               </div>
               <div class="flex justify-between">
                 <span class="text-slate-400">Updated:</span>
-                <span class="font-mono" x-text="queueDate(selectedMigrationTask?.updatedAt) || '-'"></span>
+                <span class="font-mono" x-text="queueDate(migrationTask.updatedAt) || '-'"></span>
               </div>
             </div>
           </div>
@@ -5554,39 +5395,39 @@
         <div class="bg-slate-800/30 border border-slate-700/60 rounded-md p-3.5 space-y-1.5">
           <div class="flex items-center justify-between">
             <span class="text-[11px] font-semibold text-slate-400 ">
-              <span x-text="selectedMigrationTask?.kind === 'RECONCILE' ? 'Records updated' : selectedMigrationTask?.direction === 'JIRA_TO_FRESH' ? 'Executed JQL Query' : 'Executed Filter Query'"></span>
+              <span x-text="migrationTask.kind === 'RECONCILE' ? 'Records updated' : migrationTask.direction === 'JIRA_TO_FRESH' ? 'Executed JQL Query' : 'Executed Filter Query'"></span>
             </span>
-            <button 
-              x-show="selectedMigrationTask?.query && selectedMigrationTask?.kind !== 'RECONCILE'"
-              @click="copyToClipboard(selectedMigrationTask?.query, 'Query copied!')"
+            <button
+              x-show="migrationTask.query && migrationTask.kind !== 'RECONCILE'"
+              @click="copyToClipboard(migrationTask.query, 'Query copied!')"
               class="text-[11px] text-blue-400 hover:text-blue-300 cursor-pointer flex items-center gap-1">
               <i class="icon-copy"></i> Copy Query
             </button>
           </div>
-          <div class="bg-slate-950 p-2.5 rounded-lg border border-slate-800 font-mono text-xs text-blue-300 break-all select-all" x-text="selectedMigrationTask?.kind === 'RECONCILE' ? 'From ' + formatDate(selectedMigrationTask.query) : (selectedMigrationTask?.query || '(Default rule scope - no custom query constraint)')"></div>
+          <div class="bg-slate-950 p-2.5 rounded-lg border border-slate-800 font-mono text-xs text-blue-300 break-all select-all" x-text="migrationTask.kind === 'RECONCILE' ? 'From ' + formatDate(migrationTask.query) : (migrationTask.query || '(Default rule scope - no custom query constraint)')"></div>
         </div>
 
         <!-- KPI Metrics Counters -->
         <div class="grid grid-cols-2 sm:grid-cols-5 gap-3">
           <div @click="migrationDiagnosticTab = 'ALL'" class="bg-slate-800/50 hover:bg-slate-800 border border-slate-700/60 hover:border-slate-500 rounded-md p-3 text-center cursor-pointer transition-colors" title="Click to view all items">
             <span class="text-[11px] font-semibold text-slate-400 block mb-1">Total scope</span>
-            <span class="text-base font-semibold font-mono text-fg" x-text="selectedMigrationTask?.totalItems ?? 0"></span>
+            <span class="text-base font-semibold font-mono text-fg" x-text="migrationTask.totalItems || 0"></span>
           </div>
           <div @click="migrationDiagnosticTab = 'ALL'" class="bg-slate-800/50 hover:bg-slate-800 border border-slate-700/60 hover:border-slate-500 rounded-md p-3 text-center cursor-pointer transition-colors" title="Click to view all processed items">
             <span class="text-[11px] font-semibold text-slate-400 block mb-1">Processed</span>
-            <span class="text-base font-semibold font-mono text-fg" x-text="selectedMigrationTask?.processedItems ?? 0"></span>
+            <span class="text-base font-semibold font-mono text-fg" x-text="migrationTask.processedItems || 0"></span>
           </div>
-          <div @click="migrationDiagnosticTab = 'SYNCED'" class="bg-emerald-500/10 hover:bg-emerald-500/20 border border-emerald-500/20 hover:border-emerald-500/40 rounded-md p-3 text-center cursor-pointer transition-colors" :title="selectedMigrationTask?.kind === 'RECONCILE' ? 'Click to view linked pairs' : 'Click to view synced items'">
-            <span class="text-[11px] font-semibold text-emerald-400 block mb-1" x-text="selectedMigrationTask?.kind === 'RECONCILE' ? 'Linked' : 'Synced OK'"></span>
-            <span class="text-base font-semibold font-mono text-emerald-400" x-text="selectedMigrationTask?.successItems ?? 0"></span>
+          <div @click="migrationDiagnosticTab = 'SYNCED'" class="bg-emerald-500/10 hover:bg-emerald-500/20 border border-emerald-500/20 hover:border-emerald-500/40 rounded-md p-3 text-center cursor-pointer transition-colors" :title="migrationTask.kind === 'RECONCILE' ? 'Click to view linked pairs' : 'Click to view synced items'">
+            <span class="text-[11px] font-semibold text-emerald-400 block mb-1" x-text="migrationTask.kind === 'RECONCILE' ? 'Linked' : 'Synced OK'"></span>
+            <span class="text-base font-semibold font-mono text-emerald-400" x-text="migrationTask.successItems || 0"></span>
           </div>
           <div @click="migrationDiagnosticTab = 'SKIPPED'" class="bg-amber-500/10 hover:bg-amber-500/20 border border-amber-500/20 hover:border-amber-500/40 rounded-md p-3 text-center cursor-pointer transition-colors" title="Click to view skipped items & exact reasons">
             <span class="text-[11px] font-semibold text-amber-400 block mb-1">Skipped</span>
-            <span class="text-base font-semibold font-mono text-amber-400" x-text="Math.max(0, (selectedMigrationTask?.processedItems || 0) - (selectedMigrationTask?.successItems || 0) - (selectedMigrationTask?.failedItems || 0))"></span>
+            <span class="text-base font-semibold font-mono text-amber-400" x-text="migrationSkippedItems(migrationTask)"></span>
           </div>
-          <div @click="migrationDiagnosticTab = 'FAILED'" class="border rounded-md p-3 text-center cursor-pointer transition-colors" :class="(selectedMigrationTask?.failedItems > 0 || (selectedMigrationTask?.errors && selectedMigrationTask.errors.length > 0)) ? 'bg-rose-500/10 hover:bg-rose-500/20 border-rose-500/30 hover:border-rose-500/50' : 'bg-slate-800/50 hover:bg-slate-800 border-slate-700/60 hover:border-slate-500'" title="Click to view failed items">
-            <span class="text-[11px] font-semibold block mb-1" :class="(selectedMigrationTask?.failedItems > 0 || (selectedMigrationTask?.errors && selectedMigrationTask.errors.length > 0)) ? 'text-rose-400' : 'text-slate-400'" x-text="selectedMigrationTask?.kind !== 'RECONCILE' ? 'Failed' : selectedMigrationTask.failedItems || !selectedMigrationTask.errors?.length ? 'Need review' : 'Errors'"></span>
-            <span class="text-base font-semibold font-mono" :class="(selectedMigrationTask?.failedItems > 0 || (selectedMigrationTask?.errors && selectedMigrationTask.errors.length > 0)) ? 'text-rose-400' : 'text-slate-400'" x-text="selectedMigrationTask?.failedItems || (selectedMigrationTask?.errors?.length || 0)"></span>
+          <div @click="migrationDiagnosticTab = 'FAILED'" class="border rounded-md p-3 text-center cursor-pointer transition-colors" :class="(migrationTask.failedItems > 0 || migrationTaskErrors.length > 0) ? 'bg-rose-500/10 hover:bg-rose-500/20 border-rose-500/30 hover:border-rose-500/50' : 'bg-slate-800/50 hover:bg-slate-800 border-slate-700/60 hover:border-slate-500'" title="Click to view failed items">
+            <span class="text-[11px] font-semibold block mb-1" :class="(migrationTask.failedItems > 0 || migrationTaskErrors.length > 0) ? 'text-rose-400' : 'text-slate-400'" x-text="migrationTask.kind !== 'RECONCILE' ? 'Failed' : migrationTask.failedItems || !migrationTaskErrors.length ? 'Need review' : 'Errors'"></span>
+            <span class="text-base font-semibold font-mono" :class="(migrationTask.failedItems > 0 || migrationTaskErrors.length > 0) ? 'text-rose-400' : 'text-slate-400'" x-text="migrationTask.failedItems || migrationTaskErrors.length"></span>
           </div>
         </div>
 
@@ -5597,22 +5438,22 @@
               <span class="text-xs font-semibold  text-slate-300">
                 <span>Item execution diagnostics</span>
               </span>
-              <template x-if="selectedMigrationTask?.diagnostics && selectedMigrationTask.diagnostics.length > 0">
-                <span class="px-2 py-0.5 rounded-full text-[11px] font-semibold bg-slate-800 text-slate-300 border border-slate-700" x-text="`${selectedMigrationTask.diagnostics.length} recorded`"></span>
+              <template x-if="migrationTaskDiagnostics.length > 0">
+                <span class="px-2 py-0.5 rounded-full text-[11px] font-semibold bg-slate-800 text-slate-300 border border-slate-700" x-text="migrationTaskDiagnostics.length + ' recorded'"></span>
               </template>
             </div>
 
             <!-- Actions: Copy diagnostics JSON -->
-            <template x-if="selectedMigrationTask?.diagnostics && selectedMigrationTask.diagnostics.length > 0">
-              <button 
-                @click="copyToClipboard(JSON.stringify(selectedMigrationTask.diagnostics, null, 2), 'Item diagnostics copied!')"
+            <template x-if="migrationTaskDiagnostics.length > 0">
+              <button
+                @click="copyMigrationDiagnostics()"
                 class="text-xs text-slate-300 hover:text-fg cursor-pointer flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-slate-800 border border-slate-700 hover:bg-slate-700 transition-colors self-start sm:self-auto">
                 <i class="icon-copy"></i> Copy Diagnostics
               </button>
             </template>
           </div>
 
-          <template x-if="selectedMigrationTask?.diagnostics && selectedMigrationTask.diagnostics.length > 0">
+          <template x-if="migrationTaskDiagnostics.length > 0">
             <div class="space-y-3">
               <!-- Filter Tabs & Search Bar -->
               <div class="flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-2">
@@ -5630,7 +5471,7 @@
                     class="px-2.5 py-1 rounded-lg font-medium transition-colors cursor-pointer flex items-center gap-1.5">
                     <i class="icon-check text-[11px] text-emerald-400"></i>
                     <span x-text="selectedMigrationTask.kind === 'RECONCILE' ? 'Linked' : 'Synced'"></span>
-                    <span class="text-[11px] font-mono px-1.5 py-0.2 rounded bg-slate-900 border border-slate-700 text-emerald-400" x-text="selectedMigrationTask.diagnostics.filter(d => d.status === 'SYNCED').length"></span>
+                    <span class="text-[11px] font-mono px-1.5 py-0.2 rounded bg-slate-900 border border-slate-700 text-emerald-400" x-text="migrationDiagnosticCount('SYNCED')"></span>
                   </button>
                   <button 
                     @click="migrationDiagnosticTab = 'SKIPPED'"
@@ -5638,7 +5479,7 @@
                     class="px-2.5 py-1 rounded-lg font-medium transition-colors cursor-pointer flex items-center gap-1.5">
                     <i class="icon-skip-forward text-[11px] text-amber-400"></i>
                     <span>Skipped</span>
-                    <span class="text-[11px] font-mono px-1.5 py-0.2 rounded bg-slate-900 border border-slate-700 text-amber-400" x-text="selectedMigrationTask.diagnostics.filter(d => d.status === 'SKIPPED').length"></span>
+                    <span class="text-[11px] font-mono px-1.5 py-0.2 rounded bg-slate-900 border border-slate-700 text-amber-400" x-text="migrationDiagnosticCount('SKIPPED')"></span>
                   </button>
                   <button 
                     @click="migrationDiagnosticTab = 'FAILED'"
@@ -5646,7 +5487,7 @@
                     class="px-2.5 py-1 rounded-lg font-medium transition-colors cursor-pointer flex items-center gap-1.5">
                     <i class="icon-triangle-alert text-[11px] text-rose-400"></i>
                     <span x-text="selectedMigrationTask.kind === 'RECONCILE' ? 'Need review' : 'Failed'"></span>
-                    <span class="text-[11px] font-mono px-1.5 py-0.2 rounded bg-slate-900 border border-slate-700 text-rose-400" x-text="selectedMigrationTask.diagnostics.filter(d => d.status === 'FAILED').length"></span>
+                    <span class="text-[11px] font-mono px-1.5 py-0.2 rounded bg-slate-900 border border-slate-700 text-rose-400" x-text="migrationDiagnosticCount('FAILED')"></span>
                   </button>
                 </div>
 
@@ -5710,7 +5551,7 @@
             </div>
           </template>
 
-          <template x-if="!selectedMigrationTask?.diagnostics || selectedMigrationTask.diagnostics.length === 0">
+          <template x-if="migrationTaskDiagnostics.length === 0">
             <div class="bg-slate-800/30 border border-slate-700/50 rounded-md p-3.5 text-xs text-slate-400 flex items-center gap-2.5">
               <i class="icon-info text-slate-400"></i>
               <span>No per-item diagnostics recorded for this task (legacy task or zero items processed yet).</span>
@@ -5725,13 +5566,13 @@
               <span class="text-xs font-semibold  text-slate-300">
                 <span>Error logs & diagnostics</span>
               </span>
-              <template x-if="selectedMigrationTask?.errors && selectedMigrationTask.errors.length > 0">
+              <template x-if="migrationTaskErrors.length > 0">
                 <span class="px-2 py-0.5 rounded-full text-[11px] font-semibold bg-rose-500/20 text-rose-400 border border-rose-500/30" x-text="selectedMigrationTask.errors.length"></span>
               </template>
             </div>
 
-            <template x-if="selectedMigrationTask?.errors && selectedMigrationTask.errors.length > 0">
-              <button 
+            <template x-if="migrationTaskErrors.length > 0">
+              <button
                 @click="copyToClipboard(selectedMigrationTask.errors.join('\n'), 'All errors copied!')"
                 class="text-xs text-rose-400 hover:text-rose-300 cursor-pointer flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-rose-500/10 border border-rose-500/20">
                 <i class="icon-copy"></i> Copy Errors
@@ -5740,7 +5581,7 @@
           </div>
 
           <!-- When errors exist -->
-          <template x-if="selectedMigrationTask?.errors && selectedMigrationTask.errors.length > 0">
+          <template x-if="migrationTaskErrors.length > 0">
             <div class="space-y-2">
               <input 
                 type="text" 
@@ -5749,7 +5590,7 @@
                 class="w-full bg-slate-950 border border-slate-800 rounded-md px-3 py-1.5 text-xs text-fg font-mono placeholder-slate-600 focus:border-rose-500 transition-colors">
               
               <div class="max-h-60 overflow-y-auto space-y-2 pr-1">
-                <template x-for="(err, idx) in selectedMigrationTask.errors.filter(e => !migrationErrorSearch || e.toLowerCase().includes(migrationErrorSearch.toLowerCase()))" :key="idx">
+                <template x-for="(err, idx) in filteredMigrationErrors()" :key="idx">
                   <div class="bg-rose-500/10 border border-rose-500/25 rounded-md p-3 flex items-start gap-2.5 text-xs font-mono text-rose-300 break-all select-all">
                     <i class="icon-circle-alert text-rose-400 mt-0.5 shrink-0"></i>
                     <span x-text="err"></span>
@@ -5760,7 +5601,7 @@
           </template>
 
           <!-- When NO errors exist and status is COMPLETED -->
-          <template x-if="selectedMigrationTask?.status === 'COMPLETED' && (!selectedMigrationTask?.errors || selectedMigrationTask.errors.length === 0)">
+          <template x-if="migrationTask.status === 'COMPLETED' && migrationTaskErrors.length === 0">
             <div class="bg-emerald-500/10 border border-emerald-500/20 rounded-md p-4 flex items-center gap-3 text-xs text-emerald-300">
               <i class="icon-circle-check text-emerald-400 text-base"></i>
               <span x-text="selectedMigrationTask.kind === 'RECONCILE' ? 'Link reconcile finished. The result of each record is in Activity logs.' : 'Migration completed successfully! No errors or unhandled exceptions occurred.'"></span>
@@ -5768,7 +5609,7 @@
           </template>
 
           <!-- When NO errors exist but status is CANCELLED -->
-          <template x-if="selectedMigrationTask?.status === 'CANCELLED' && (!selectedMigrationTask?.errors || selectedMigrationTask.errors.length === 0)">
+          <template x-if="migrationTask.status === 'CANCELLED' && migrationTaskErrors.length === 0">
             <div class="bg-slate-800/40 border border-slate-700/60 rounded-md p-4 flex items-center gap-3 text-xs text-slate-400">
               <i class="icon-ban text-slate-400 text-base"></i>
               <span x-text="selectedMigrationTask.kind === 'RECONCILE' ? 'Link reconcile was cancelled. The links it made are kept.' : 'Migration was cancelled by user. No unexpected errors recorded.'"></span>
@@ -5776,7 +5617,7 @@
           </template>
 
           <!-- When status is FAILED but error array is empty -->
-          <template x-if="selectedMigrationTask?.status === 'FAILED' && (!selectedMigrationTask?.errors || selectedMigrationTask.errors.length === 0)">
+          <template x-if="migrationTask.status === 'FAILED' && migrationTaskErrors.length === 0">
             <div class="bg-rose-500/10 border border-rose-500/20 rounded-md p-4 flex items-center gap-3 text-xs text-rose-300">
               <i class="icon-triangle-alert text-rose-400 text-base"></i>
               <span x-text="selectedMigrationTask.kind === 'RECONCILE' ? 'Link reconcile failed. The links it made are kept; see Activity logs.' : 'Migration task failed. Please inspect the server logs or Activity logs for detailed backtraces.'"></span>
@@ -5790,8 +5631,8 @@
       <div class="p-6 border-t border-slate-800 bg-slate-900/90 flex items-center justify-between">
         <div class="flex items-center gap-2">
           <button 
-            @click="deleteMigrationTask(selectedMigrationTask?.id)" 
-            x-show="selectedMigrationTask?.status !== 'RUNNING' && selectedMigrationTask?.status !== 'PENDING'"
+            @click="deleteMigrationTask(migrationTask.id)"
+            x-show="migrationTask.status !== 'RUNNING' && migrationTask.status !== 'PENDING'"
             class="px-3.5 py-2 bg-card hover:bg-rose-500/10 text-rose-400 text-xs font-medium rounded-md border border-slate-700 transition-colors cursor-pointer flex items-center gap-1.5">
             <i class="icon-trash-2"></i> Delete Task
           </button>
@@ -5799,7 +5640,7 @@
 
         <div class="flex items-center gap-3">
           <button 
-            x-show="selectedMigrationTask?.kind !== 'RECONCILE'"
+            x-show="migrationTask.kind !== 'RECONCILE'"
             @click="loadMigrationTaskIntoForm(selectedMigrationTask)" 
             class="px-4 py-2 bg-card hover:bg-slate-800 text-fg text-xs font-medium rounded-md border border-slate-700 transition-colors cursor-pointer flex items-center gap-1.5">
             <i class="icon-external-link text-xs"></i> Load into Form / Rerun
@@ -5824,13 +5665,13 @@
     id="rule-history-dialog"
     x-ref="ruleHistoryDialog"
     @close="onRuleHistoryClosed()"
-    @click="(e) => { if (e.target === $el) closeRuleHistory(); }"
+    @click.self="closeRuleHistory()"
     aria-labelledby="rule-history-title"
     class="m-auto p-4 bg-transparent border-0 outline-none max-w-3xl w-full">
     <div class="bg-slate-900 border border-slate-700/80 rounded-lg max-w-3xl w-full shadow-2xl overflow-hidden flex flex-col max-h-[90vh]">
       <div class="p-5 border-b border-slate-800 flex items-center justify-between bg-slate-950/60">
         <div class="min-w-0">
-          <h3 id="rule-history-title" class="font-semibold text-sm text-fg truncate" x-text="'History: ' + (ruleHistoryRule?.name || '')">History</h3>
+          <h3 id="rule-history-title" class="font-semibold text-sm text-fg truncate" x-text="'History: ' + ((ruleHistoryRule && ruleHistoryRule.name) || '')">History</h3>
           <p class="text-xs text-slate-400 mt-0.5">Every saved version of this rule, newest first. Restoring one saves it as a new version; it writes nothing to Jira or Freshworks.</p>
         </div>
         <button type="button" @click="closeRuleHistory()" class="text-slate-400 hover:text-fg transition-colors cursor-pointer p-1" aria-label="Close history">
@@ -5880,8 +5721,8 @@
                         <th scope="row" class="py-2 px-4 text-slate-200 font-medium font-sans align-top">
                           <span x-text="change.label"></span>
                           <span class="block text-slate-500 font-mono font-normal" x-text="change.field"></span>
-                          <span x-show="change.added?.length || change.removed?.length" class="block text-slate-400 font-normal"
-                            x-text="[change.added?.length ? '+' + change.added.length + ' added' : '', change.removed?.length ? change.removed.length + ' removed' : ''].filter(Boolean).join(', ')"></span>
+                          <span x-show="ruleChangeCounts(change)" class="block text-slate-400 font-normal"
+                            x-text="ruleChangeCounts(change)"></span>
                         </th>
                         <td class="py-2 px-4 text-slate-400 align-top break-all" :title="previewFull(change.before)" x-text="previewValue(change.before)"></td>
                         <td class="py-2 px-4 text-slate-200 align-top break-all" :title="previewFull(change.after)" x-text="previewValue(change.after)"></td>
@@ -5925,7 +5766,7 @@
     aria-label="Search"
     @keydown.window="onPaletteHotkey($event)"
     @close="onPaletteClosed()"
-    @click="(e) => { if (e.target === $el) closePalette(); }"
+    @click.self="closePalette()"
     class="mx-auto mt-16 mb-auto p-4 bg-transparent border-0 outline-none max-w-xl w-full">
     <div class="bg-slate-900 border border-slate-700/80 rounded-lg w-full shadow-2xl overflow-hidden flex flex-col max-h-[70vh]">
       <div class="flex items-center gap-3 px-4 border-b border-slate-800">
@@ -5977,7 +5818,7 @@
     aria-labelledby="confirm-dialog-title"
     aria-describedby="confirm-dialog-message"
     @close="$el.open || answerConfirm(false)"
-    @click="(e) => { if (e.target === $el) answerConfirm(false); }"
+    @click.self="answerConfirm(false)"
     class="m-auto p-4 bg-transparent border-0 outline-none max-w-md w-full">
     <div class="bg-slate-900 border border-slate-700/80 rounded-lg max-w-md w-full shadow-2xl overflow-hidden flex flex-col max-h-[90vh]">
       <div class="p-5 border-b border-slate-800 flex items-center gap-3 bg-slate-950/60">

@@ -201,6 +201,29 @@ test('background updates never switch a selected rule to Auto in an open dialog'
   assert.equal(app.manualSyncIntegrationId, '');
 });
 
+test('Manual sync markup: "Unavailable rule" only for a chosen rule that is not eligible; a source change clears the key and the error', () => {
+  const { app, context } = dashboard();
+  const unavailable = html.match(/<template x-if="([^"]*)">\s*<option :value="manualSyncIntegrationId" selected disabled>Unavailable rule<\/option>/)![1];
+  const sourceChange = html.match(/<fieldset @change="([^"]*)"[^>]*>\s*<legend[^>]*>Source<\/legend>/)![1];
+  const run = (expression: string) => {
+    context.app = app;
+    context.scope = {};
+    return vm.runInContext(`with (app) { with (scope) { (${expression}) } }`, context);
+  };
+  app.integrations = [{ id: 'r1', name: 'Rule', enabled: true, jiraConnectionId: 'j', freshConnectionId: 'f' }, { id: 'r2', name: 'Off', enabled: false, jiraConnectionId: 'j', freshConnectionId: 'f' }];
+  for (const [id, shown] of [['', false], ['r1', false], ['r2', true], ['gone', true]] as const) {
+    app.manualSyncIntegrationId = id;
+    assert.equal(Boolean(run(unavailable)), shown, id);
+  }
+  app.manualSyncKey = 'SD-1';
+  app.manualSyncError = 'Enter a Jira issue key, such as SD-42.';
+  app.manualSyncSource = 'fresh';
+  run(sourceChange);
+  assert.equal(app.manualSyncKey, '');
+  assert.equal(app.manualSyncError, '');
+  assert.equal(app.manualSyncSource, 'fresh');
+});
+
 test('Manual sync validates the source, blocks repeat submits and keeps the dialog open on error', async () => {
   const { app, context } = dashboard();
   context.setTimeout = () => {};
@@ -341,6 +364,24 @@ test('a readable connection card keeps its site, account, bot ID, Test and Edit 
       deleteButton('Fresh B'),
     ],
   });
+});
+
+test('the notice of a connection card: an alert for an error, a status otherwise, empty without a notice', () => {
+  let notice: Record<string, string> | undefined;
+  const parser = new Parser({ onopentag(_name, attrs) { if (attrs['x-show'] === 'connectionNotices[c.id]') notice = attrs; } });
+  parser.write(card);
+  parser.end();
+  assert.ok(notice, 'the card has a notice line');
+  const { app, context } = dashboard();
+  context.app = app;
+  context.scope = { c: readableJira };
+  const run = (attr: string) => vm.runInContext(`with (app) { with (scope) { (${notice![attr]}) } }`, context);
+  const read = () => ({ shown: Boolean(run('x-show')), role: run(':role'), error: /\btext-rose-300\b/.test(run(':class')), text: run('x-text') });
+  assert.deepEqual(read(), { shown: false, role: 'status', error: false, text: '' });
+  app.connectionNotices = { 'c-r': { kind: 'error', text: 'Authentication failed' } };
+  assert.deepEqual(read(), { shown: true, role: 'alert', error: true, text: 'Authentication failed' });
+  app.connectionNotices = { 'c-r': { kind: 'ok', text: 'Connection works.' } };
+  assert.deepEqual(read(), { shown: true, role: 'status', error: false, text: 'Connection works.' });
 });
 
 const dialogStart = html.indexOf('id="connection-dialog"');

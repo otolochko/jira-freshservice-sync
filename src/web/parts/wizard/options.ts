@@ -142,5 +142,17 @@ export function wizardOptionsPart() {
       }
       return options;
     },
+    /** `:selected` of a numeric option: its value equals the stored choice read as a number (`Number(stored)`). */
+    optionMatchesNumber(value: unknown, stored: unknown): boolean {
+      return value === Number(stored);
+    },
+    /** `:selected` of an option whose stored choice may be a number or a string: both compared as text. */
+    optionMatchesText(value: unknown, stored: unknown): boolean {
+      return String(value) === String(stored);
+    },
+    /** `@change` of the labels ⟷ tags filter mode: turning the filter on starts with one blank pattern to fill in. */
+    onLabelTagFilterModeChange(mode: string): void {
+      if (mode && !this.wizardForm.labelTagFilter.patterns.length) this.wizardForm.labelTagFilter.patterns.push('');
+    },
   } satisfies ThisType<App>;
 }

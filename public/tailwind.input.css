@@ -29,3 +29,185 @@
 @layer base {
   b, strong { font-weight: 500; }
 }
+
+/* Variant utilities (hover:, focus:, sm: ...) are emitted here, before the page rules below. */
+@tailwind variants;
+
+/*
+ * Page rules, moved here from the <style> blocks of index.html and login.html so the
+ * Content Security Policy needs no style-src 'unsafe-inline'. They stay outside @layer and
+ * after every utility and variant, as the inline blocks did. Rules that existed only on the
+ * dashboard are kept off the login page (`login-page` on its <html>) with :where(), which adds
+ * no specificity.
+ */
+[x-cloak] { display: none !important; }
+
+:root {
+  color-scheme: light dark;
+  accent-color: rgb(var(--focus));
+}
+:root:where(:not(.login-page)) {
+  scrollbar-color: rgb(var(--scroll-thumb)) rgb(var(--canvas));
+  scrollbar-width: thin;
+}
+:root:has(> head > meta[name="color-scheme"][content="dark"]) {
+  color-scheme: dark;
+}
+:root:has(> head > meta[name="color-scheme"][content="light"]) {
+  color-scheme: light;
+}
+
+.custom-scrollbar,
+.custom-scroll {
+  scrollbar-color: rgb(var(--scroll-thumb)) rgb(var(--canvas));
+  scrollbar-width: thin;
+}
+
+/* Legacy fallback for WebKit/Blink browsers without standard scrollbar-color */
+@supports not (scrollbar-color: auto) {
+  :root:where(:not(.login-page)),
+  .custom-scrollbar,
+  .custom-scroll {
+    scrollbar-width: auto;
+  }
+  :where(:root:not(.login-page))::-webkit-scrollbar,
+  :where(:root:not(.login-page)) ::-webkit-scrollbar { width: 6px; height: 6px; }
+  :where(:root:not(.login-page))::-webkit-scrollbar-track,
+  :where(:root:not(.login-page)) ::-webkit-scrollbar-track { background: rgb(var(--canvas)); }
+  :where(:root:not(.login-page))::-webkit-scrollbar-thumb,
+  :where(:root:not(.login-page)) ::-webkit-scrollbar-thumb { background: rgb(var(--scroll-thumb)); border-radius: 4px; }
+  :where(:root:not(.login-page))::-webkit-scrollbar-thumb:hover,
+  :where(:root:not(.login-page)) ::-webkit-scrollbar-thumb:hover { background: rgb(var(--scroll-thumb-hover)); }
+}
+
+/* Native HTML <dialog> styling and backdrop */
+dialog {
+  border: none;
+  padding: 0;
+  background: transparent;
+  color: inherit;
+  margin: auto;
+  max-width: 100vw;
+  max-height: 100vh;
+}
+dialog:not([open]) {
+  display: none;
+}
+
+/* Native selects draw the same chevron, inset and height as the custom dropdown triggers. */
+select:not([multiple]):not([size]) {
+  appearance: none;
+  -webkit-appearance: none;
+  padding-right: 2.25rem;
+  background-repeat: no-repeat;
+  background-position: right 0.9375rem center;
+  background-size: 10px 10px;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 512 512'%3E%3Cpath fill='%23A1A1A1' d='M233.4 406.6c12.5 12.5 32.8 12.5 45.3 0l192-192c12.5-12.5 12.5-32.8 0-45.3s-32.8-12.5-45.3 0L256 338.7 86.6 169.4c-12.5-12.5-32.8-12.5-45.3 0s-12.5 32.8 0 45.3l192 192z'/%3E%3C/svg%3E");
+}
+html.light select:not([multiple]):not([size]) {
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 512 512'%3E%3Cpath fill='%23666666' d='M233.4 406.6c12.5 12.5 32.8 12.5 45.3 0l192-192c12.5-12.5 12.5-32.8 0-45.3s-32.8-12.5-45.3 0L256 338.7 86.6 169.4c-12.5-12.5-32.8-12.5-45.3 0s-12.5 32.8 0 45.3l192 192z'/%3E%3C/svg%3E");
+}
+dialog::backdrop {
+  background: rgb(var(--scrim));
+  backdrop-filter: blur(4px);
+  overflow: hidden;
+  overscroll-behavior: contain;
+}
+dialog:modal,
+[role="dialog"][aria-modal="true"] {
+  overscroll-behavior: contain;
+}
+
+/* Health popover: top-layer, anchored to the invoking button; centered by the UA where anchor positioning is unsupported */
+#health-popover {
+  color: inherit;
+  margin: 0;
+  padding: 0;
+  width: min(20rem, calc(100vw - 1.5rem));
+}
+@supports (position-area: block-start) {
+  #health-popover {
+    inset: auto;
+    position-area: block-start span-inline-end;
+    position-try-fallbacks: flip-block, flip-inline, flip-block flip-inline;
+    margin: 0.5rem;
+  }
+}
+
+/* Bordered surfaces and header */
+.glass-card {
+  background: rgb(var(--card));
+  border: 1px solid rgb(var(--hairline));
+}
+/* Light theme: cards sit slightly above the page (Geist "border + small" elevation) */
+html.light:where(:not(.login-page)) .glass-card { box-shadow: 0 2px 2px rgb(0 0 0 / 0.04); }
+
+.glass-header {
+  background: rgb(var(--card));
+  border-bottom: 1px solid rgb(var(--hairline));
+}
+
+.glass-sidebar {
+  background: rgb(var(--card));
+  border-right: 1px solid rgb(var(--hairline));
+}
+
+/* Chart tokens: categorical hues and status red validated per theme (see docs/ui-design.md) */
+html.dark {
+  --viz-blue: #0A72EF;
+  --viz-orange: #E56910;
+  --viz-critical: #E5484D;
+  --viz-neutral: #A1A1A1;
+}
+html.light {
+  --viz-blue: #006BFF;
+  --viz-orange: #E56910;
+  --viz-critical: #E5484D;
+  --viz-neutral: #666666;
+}
+.viz-grid { stroke: rgb(var(--hairline)); stroke-width: 1; }
+.viz-axis { stroke: rgb(var(--c-slate-600)); stroke-width: 1; }
+.viz-crosshair { stroke: rgb(var(--c-slate-500)); stroke-width: 1; }
+.viz-tick { fill: rgb(var(--c-slate-500)); font-size: 11px; }
+.viz-band { fill: rgb(var(--c-slate-500)); opacity: 0.18; }
+.viz-end-label { fill: rgb(var(--c-slate-400)); font-size: 11px; font-weight: 600; }
+
+/* Run and log status: a coloured dot and a sentence-case label, no filled pill */
+.status-label { display: inline-flex; align-items: center; gap: 6px; color: rgb(var(--fg)); font-weight: 500; }
+.status-label::before { content: ''; width: 8px; height: 8px; border-radius: 9999px; flex-shrink: 0; background: var(--status-dot, rgb(var(--c-slate-500))); }
+.status-success { --status-dot: rgb(var(--c-emerald-500)); }
+.status-failed { --status-dot: rgb(var(--c-rose-500)); }
+.status-skipped { --status-dot: rgb(var(--c-slate-500)); }
+
+/* Accessibility focus ring */
+:where(:root:not(.login-page)) *:focus-visible {
+  outline: 2px solid rgb(var(--focus));
+  outline-offset: 2px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  :where(:root:not(.login-page)),
+  :where(:root:not(.login-page)) *,
+  :where(:root:not(.login-page)) *::before,
+  :where(:root:not(.login-page)) *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+}
+nav button[aria-current="page"] {
+  font-weight: 600;
+  box-shadow: inset 0 -2px currentColor;
+}
+#app-sidebar nav button[aria-current="page"],
+#mobile-more button[aria-current="page"] { box-shadow: inset 2px 0 currentColor; }
+@media (max-width: 767px) {
+  html:where(:not(.login-page)) { scroll-padding-bottom: calc(4rem + env(safe-area-inset-bottom)); }
+  #main-content { padding-bottom: calc(5rem + env(safe-area-inset-bottom)); }
+}
+
+/* Login page form controls */
+.login-control {
+  font: inherit;
+  font-size: max(1rem, 1em);
+}

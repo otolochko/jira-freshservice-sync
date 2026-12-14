@@ -114,6 +114,21 @@ export function wizardMappingsPart() {
       return list.filter(f => (f.name && f.name.toLowerCase().includes(q)) || (f.id && f.id.toLowerCase().includes(q)));
     },
 
+    /** True when the typed search names none of `options` exactly (by id or name): the field picker offers it as a custom key. */
+    offersCustomField(options: FieldOption[], search: string): boolean {
+      return !!search && !options.some(f => f.id.toLowerCase() === search.toLowerCase() || f.name.toLowerCase() === search.toLowerCase());
+    },
+
+    /** The loaded Jira custom fields (`customfield_*`), offered by the custom field inputs of the Features stage. */
+    get jiraCustomFieldOptions(): FieldOption[] {
+      return this.jiraFields.filter(f => f.id.startsWith('customfield_'));
+    },
+
+    /** The loaded Freshworks custom fields (`cf_*`), offered by the custom field inputs of the Features stage. */
+    get freshCustomFieldOptions(): FieldOption[] {
+      return this.freshFields.filter(f => f.id.startsWith('cf_'));
+    },
+
     filterFieldOptions(side: string, search: string): FieldOption[] {
       const q = (search || '').toLowerCase().trim();
       const isJira = side === 'jira';
@@ -130,6 +145,12 @@ export function wizardMappingsPart() {
       }
       if (!q) return list;
       return list.filter(f => (f.name && f.name.toLowerCase().includes(q)) || f.id.toLowerCase().includes(q));
+    },
+
+    /** True when the trimmed search is no filter field id of the side exactly: the condition's field picker offers it as a custom key. */
+    offersCustomFilterField(side: string, search: string): boolean {
+      const key = search.trim();
+      return !!key && !this.filterFieldOptions(side, search).some(f => f.id.toLowerCase() === key.toLowerCase());
     },
 
     filterFieldLabel(side: string, id: string): string {

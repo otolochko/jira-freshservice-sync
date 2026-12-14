@@ -73,7 +73,7 @@ test('security headers are added to responses', async () => {
     assert.equal(res.headers['x-content-type-options'], 'nosniff');
     assert.equal(res.headers['x-frame-options'], 'DENY');
     assert.equal(res.headers['referrer-policy'], 'no-referrer');
-    const csp = "default-src 'self'; script-src 'self' 'unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'";
+    const csp = "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'";
     assert.equal(res.headers['content-security-policy'], csp);
     assert.equal(SECURITY_HEADERS['content-security-policy'], csp);
     assert.equal((await app.inject({ method: 'GET', url: '/own' })).headers['x-frame-options'], 'SAMEORIGIN');

@@ -613,7 +613,7 @@ test('links page markup: link form, default NONE radio, artifacts checkbox and U
   assert.match(page, /<template x-for="option in linkFormDirections\(\)"/);
   assert.match(page, /<input type="checkbox" x-model="linkForm\.pairingArtifacts"/);
   assert.match(page, /@click="submitLinkForm\(true\)"[^>]*x-text="linkSubtaskButton\(\)"/);
-  assert.match(page, /@click="unlinkLink\(link\)" :aria-disabled="linkPushes\[link\.id\]\?\.busy \? 'true' : 'false'"[^>]*>Unlink</);
+  assert.match(page, /@click="unlinkLink\(link\)" :aria-disabled="linkPushBusy\(link\.id\) \? 'true' : 'false'"[^>]*>Unlink</);
   assert.match(page, /:checked="unlinkSuppress\[link\.id\] !== false" @change="setUnlinkSuppress\(link\.id, \$event\.target\.checked\)"/);
   assert.match(page, /Prevent automatic re-creation/);
 });

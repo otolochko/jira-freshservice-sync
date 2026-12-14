@@ -186,16 +186,16 @@ test('login.js shows the expired banner, toggles the token and the theme', () =>
   assert.equal(page.el['toggle-token-icon'].className, 'icon-eye-off');
 });
 
-test('the dashboard has no inline script and loads dashboard.js as a classic script after the deferred Alpine scripts', () => {
+test('the dashboard has no inline script and loads dashboard.js as a classic script after the deferred Alpine script', () => {
   const html = readFileSync('public/index.html', 'utf8');
   const scripts = [...html.matchAll(/<script\b([^>]*)>/g)].map(m => m[1].trim());
   assert.deepEqual(scripts, [
     'src="/assets/theme.js"',
-    'defer src="/vendor/alpinejs/focus.min.js"',
     'defer src="/vendor/alpinejs/alpine.min.js"',
     'src="/assets/dashboard.js"',
   ]);
-  // A classic script at the end of <body> runs during parsing, before deferred scripts: syncApp() exists when Alpine starts.
+  // A classic script at the end of <body> runs during parsing, before deferred scripts: its alpine:init listener is
+  // registered when Alpine starts.
   assert.match(html, /<script src="\/assets\/dashboard\.js"><\/script>\s*<\/body>/);
 });
 
@@ -223,6 +223,23 @@ test('no page needs inline script: no inline handlers or javascript: URLs', () =
     const inline = [...readFileSync(page, 'utf8').matchAll(/<script(?![^>]*\ssrc=)[^>]*>/g)].map(m => m[0]);
     assert.deepEqual(inline, [], `${page}: every <script> has a src`);
   }
+});
+
+test('no page needs inline style: no <style> element and no style attribute (style-src is self only)', () => {
+  for (const page of PAGES) {
+    const found: string[] = [];
+    const parser = new Parser({
+      onopentag(name, attrs) {
+        if (name === 'style') found.push('<style>');
+        if ('style' in attrs) found.push(`<${name} style="${attrs.style}">`);
+      },
+    });
+    parser.write(readFileSync(page, 'utf8'));
+    parser.end();
+    assert.deepEqual(found, [], page);
+  }
+  // The page rules moved to the stylesheet both pages load.
+  assert.match(readFileSync('public/tailwind.input.css', 'utf8'), /\[x-cloak\] \{ display: none !important; \}/);
 });
 
 test('every vendored package directory includes a non-empty license file', () => {

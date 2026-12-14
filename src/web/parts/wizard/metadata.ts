@@ -105,6 +105,16 @@ export function wizardMetadataPart(api: ApiClient) {
       return found ? `[${found.key}] ${found.name}` : `[${key}]`;
     },
 
+    /** The project's label without its leading `[KEY] ` (the picker shows the key apart); '' for a project not listed. */
+    jiraProjectName(key: string): string {
+      return this.getJiraProjectLabel(key).replace(/^\[.*?\]\s*/, '');
+    },
+
+    /** True when the typed search names no listed project exactly (by key or name): the picker offers it as a custom key. */
+    offersCustomJiraProject(search: string): boolean {
+      return !!search && !this.filteredJiraProjects(search).some(p => p.key.toLowerCase() === search.toLowerCase() || p.name.toLowerCase() === search.toLowerCase());
+    },
+
     filteredJiraIssueTypes(search: string): JiraIssueType[] {
       const q = (search || '').toLowerCase().trim();
       const list = (this.jiraIssueTypes && this.jiraIssueTypes.length > 0) 
@@ -112,6 +122,11 @@ export function wizardMetadataPart(api: ApiClient) {
         : ((this.globalJiraIssueTypes && this.globalJiraIssueTypes.length > 0) ? this.globalJiraIssueTypes : defaultJiraIssueTypes);
       if (!q) return list;
       return list.filter(t => (t.name && t.name.toLowerCase().includes(q)) || (t.id && String(t.id).toLowerCase().includes(q)));
+    },
+
+    /** True when the typed search names no listed issue type exactly: the picker offers it as a custom type. */
+    offersCustomJiraIssueType(search: string): boolean {
+      return !!search && !this.filteredJiraIssueTypes(search).some(t => t.name.toLowerCase() === search.toLowerCase());
     },
 
     getJiraIssueTypeLabel(type: string): string {

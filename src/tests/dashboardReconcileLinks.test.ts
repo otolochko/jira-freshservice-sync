@@ -313,6 +313,59 @@ test('the details dialog of a reconcile task words its counts as linked / need r
   assert.ok(!migration.includes('Linked') && !migration.includes('Need review'));
 });
 
+test('the task list and the details dialog read progress, skipped counts, diagnostics and errors through the migration part', () => {
+  const { app, context } = dashboard();
+  app.integrations = [rule];
+  const dialog = find(a => a.id === 'migration-details-dialog');
+
+  // Before any task is chosen the dialog still renders, and its counters read 0.
+  assert.equal(app.selectedMigrationTask, null);
+  assert.deepEqual(plain(app.migrationTask), {});
+  assert.deepEqual(plain(app.migrationTaskErrors), []);
+  assert.deepEqual(plain(app.migrationTaskDiagnostics), []);
+  visibleText(context, dialog);
+  const counter = (title: string) => visibleText(context, find((a, el) => el.name === 'div' && a.title === title));
+  assert.deepEqual(counter('Click to view all items'), ['Total scope', '0']);
+  assert.deepEqual(counter('Click to view all processed items'), ['Processed', '0']);
+  assert.deepEqual(counter('Click to view skipped items & exact reasons'), ['Skipped', '0']);
+  assert.deepEqual(visibleText(context, find((a, el) => el.name === 'div' && a['@click'] === "migrationDiagnosticTab = 'FAILED'")), ['Failed', '0']);
+
+  // The progress bar: processed of total, capped at 100; with no total, full once any item ran.
+  const bar = find(a => a[':style'] === "{ width: migrationProgress(task) + '%' }");
+  const width = (task: object) => plain(evaluate(context, bar.attribs![':style'], { task }));
+  assert.deepEqual(width({ totalItems: 4, processedItems: 1 }), { width: '25%' });
+  assert.deepEqual(width({ totalItems: 2, processedItems: 5 }), { width: '100%' });
+  assert.deepEqual(width({ totalItems: 0, processedItems: 3 }), { width: '100%' });
+  assert.deepEqual(width({ totalItems: 0, processedItems: 0 }), { width: '0%' });
+
+  // Skipped items never go below 0; a missing count reads as 0.
+  assert.equal(app.migrationSkippedItems({ processedItems: 9, successItems: 4, failedItems: 2 }), 3);
+  assert.equal(app.migrationSkippedItems({ processedItems: 1, successItems: 4, failedItems: 2 }), 0);
+  assert.equal(app.migrationSkippedItems({}), 0);
+
+  // Clear Finished shows once a task is neither running nor pending.
+  app.migrationTasks = [];
+  assert.equal(app.hasFinishedMigrationTasks, false);
+  app.migrationTasks = [{ ...migrationTask, status: 'RUNNING' }];
+  assert.equal(app.hasFinishedMigrationTasks, false);
+  app.migrationTasks = [{ ...migrationTask, status: 'RUNNING' }, { ...migrationTask, status: 'COMPLETED' }];
+  assert.equal(app.hasFinishedMigrationTasks, true);
+
+  // Diagnostics per status, their JSON copy, and the error filter (case-insensitive, untrimmed).
+  app.openMigrationDetails({ ...reconcileTask, errors: ['Freshworks listing failed: HTTP 500', 'Jira search timed out'] });
+  assert.deepEqual(['SYNCED', 'SKIPPED', 'FAILED'].map(status => app.migrationDiagnosticCount(status)), [1, 1, 1]);
+  const copies: Array<[unknown, string]> = [];
+  app.copyToClipboard = (text: unknown, message: string) => { copies.push([text, message]); };
+  app.copyMigrationDiagnostics();
+  assert.deepEqual(copies, [[JSON.stringify(reconcileTask.diagnostics, null, 2), 'Item diagnostics copied!']]);
+  const errors = find(a => a['x-for'] === '(err, idx) in filteredMigrationErrors()');
+  assert.deepEqual(visibleText(context, errors), ['Freshworks listing failed: HTTP 500', 'Jira search timed out']);
+  app.migrationErrorSearch = 'http';
+  assert.deepEqual(visibleText(context, errors), ['Freshworks listing failed: HTTP 500']);
+  app.migrationErrorSearch = 'timed out ';
+  assert.deepEqual(visibleText(context, errors), [], 'the filter text is not trimmed');
+});
+
 test('a reconcile task never loads into the migration form, and deleting it says the links it made stay', async () => {
   const d = dashboard();
   d.app.integrations = [rule];

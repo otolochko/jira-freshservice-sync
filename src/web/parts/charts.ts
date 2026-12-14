@@ -25,6 +25,11 @@ export function chartsPart(api: ApiClient) {
       { id: 'chart-direction', type: 'stacked', title: 'Direction', description: 'Runs per day by direction', series: [{ key: 'jiraToFresh', label: 'To Freshworks', color: 'blue' }, { key: 'freshToJira', label: 'To Jira', color: 'orange' }] }
     ] as ChartConfig[],
 
+    /** The Activity charts shown: the selected metric and the direction chart. */
+    get visibleChartCards(): ChartConfig[] {
+      return this.chartCards.filter(c => c.id === this.activityMetric || c.id === 'chart-direction');
+    },
+
     /** Share of runs with a known direction over the selected period. */
     get directionShare(): Record<string, string> {
       const toFresh = this.chartDays.reduce((sum, d) => sum + (Number(d.jiraToFresh) || 0), 0);
