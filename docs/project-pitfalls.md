@@ -3130,3 +3130,30 @@ workflow: docs/migration.md (Declarative apply); CLI: docs/tools-and-scripts.md 
   - There is no read-only token: the dry run needs the full management token, so a CI job that can plan can also
     apply. The GitHub Actions example in docs/migration.md keeps the token in an environment with required reviewers
     for both jobs and says why.
+
+## 42. Overlapping rules have no precedence; the rule list order is display order only
+
+Several enabled rules can match one new record (the same Jira project and issue type, or Freshworks routing fields a
+ticket satisfies for more than one rule). Behaviour: docs/sync-engine.md §2; list order: docs/database.md
+(`integrations.created_at`).
+
+- **Rule (no precedence):** every sync job names its rule (polling, manual sync, migration, resync), and the handlers
+  route an unlinked record only within that rule. The first job that creates the counterpart links the record. The
+  other rules' jobs then find the link and skip it (`already linked under another integration`), or skip it as a
+  duplicate through a sibling connection to the same site (§18). Jobs of two rules that run at once share the record
+  lock, so one is postponed (§35). Never build a precedence on the order of `getAllIntegrations()`. The handlers'
+  `integrations.find(...)` over all rules runs only for an event without `integrationId`, which no production path
+  sends. `POST /api/sync/manual` without `integrationId` answers 400 when several rules match instead of choosing one.
+- **Rule (list order):** `listIntegrations` orders by `created_at DESC, rowid`. `created_at` has whole seconds, and
+  `rowid` keeps rules created in the same second in creation order. Apply and import save in file order, so an export
+  applied to another instance lists in the same order there. A `rowid DESC` tiebreak would reverse same-second rules
+  on every export → apply round trip. `getIntegrationsUsingConnection` (a connection's `usedBy`, the 409 of its
+  delete) uses the same order. Tests that create rules one after another must pin `created_at` when they
+  assert this order (docs/testing-playbook.md, rule 4).
+- **Why:** JFSHD-167 asked whether rule order needed a tiebreak because tests assumed one. The handlers' `find` made
+  the list order look like a precedence between rules; it is not one.
+- **Known remainder:** the Jira poller queues a changed issue for every rule of its project, so a rule that lost the
+  record keeps getting a job for each change, which ends in a polling skip without a log entry. The Freshworks poller
+  does not queue a ticket linked under another rule on the same connection.
+- **Check:** `src/tests/overlappingRules.test.ts` (both directions, a concurrent run, same-second list order) and the
+  export order in `src/tests/configCli.test.ts`.

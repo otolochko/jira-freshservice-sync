@@ -595,7 +595,7 @@ Lists connections, oldest first.
 }
 ```
 
-`usedBy` lists the integrations (`id`, `name`) that reference the connection. `config` carries only the non-secret fields.
+`usedBy` lists the integrations (`id`, `name`) that reference the connection, in the order of the rule list (newest first). `config` carries only the non-secret fields.
 
 A connection whose stored configuration cannot be read (encrypted while `SETTINGS_ENCRYPTION_KEY` is not set, or it does not decrypt or parse) does not fail the list: it is listed in its place, also with `?type=`, without `config` and with `unreadable: true` and the reason as `error`:
 

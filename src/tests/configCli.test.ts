@@ -91,6 +91,11 @@ async function seed(f: Fixture) {
     const res = await f.app.inject({ method: 'POST', url: '/api/integrations', headers: admin, payload });
     assert.equal(res.statusCode, 200, res.body);
   }
+  // Rules are exported newest first by created_at, which has whole seconds: pin it so the order never depends on
+  // whether the two saves fell in the same second.
+  const pin = (f.db as any).db.prepare('UPDATE integrations SET created_at = ? WHERE slug = ?');
+  pin.run('2030-01-02 00:00:00', 'service-desk');
+  pin.run('2030-01-01 00:00:00', 'ops-tasks');
   return { jiraId, freshId };
 }
 

@@ -58,7 +58,7 @@ All files are in [`docs/`](docs/). They are large (`api-reference.md` and `proje
 | Area you change | Docs | Pitfalls § |
 |---|---|---|
 | System design, data flow, module map | `architecture.md` | |
-| Sync handlers, anti-loop, conflict policy, identity | `sync-engine.md` §1–3, §13 | 1, 2, 35 |
+| Sync handlers, anti-loop, conflict policy, identity | `sync-engine.md` §1–3, §13 | 1, 2, 35, 42 |
 | Field, status, priority and user mapping; trigger filters | `sync-engine.md` §4–8, `configuration.md` §3 | 9, 11, 21, 31 |
 | Jira transitions, templates, labels ⟷ tags | `configuration.md` §3.5, §3.13 | 30, 36 |
 | Comments, attachments, inline images, sub-tasks | `sync-engine.md` §9–12 | 1–4, 6 |
@@ -118,6 +118,7 @@ Invariants that are easy to break. Each is one line; the details are in the docs
 - **Credentials:** Jira and Freshworks credentials live in the SQLite `connections` table and alert destinations in the `notification_config` setting, both encrypted when `SETTINGS_ENCRYPTION_KEY` is set; `SETTINGS_ENCRYPTION_KEY_PREVIOUS` re-encrypts them with the new key at startup, all-or-nothing (§39). `JIRA_*`, `FRESH_*` and `ALERT_*` environment variables are not read. Alert destination secrets (webhook URLs, API keys, signing secrets) are never returned (§34).
 - **Unreadable rows:** a connection, rule or alert configuration that cannot be read or parsed never stops the other rules. It stays listed and repairable, and messages carry a fixed reason, never the stored text (§25).
 - **Identity:** each rule uses one Jira and one Freshworks connection, and link identity is connection-scoped. 1:1 linking across connections to the same site is enforced in code (`findSameSiteHolder`), not by the unique constraints (§18).
+- **Overlapping rules:** no rule takes precedence. The first job that creates a record links it to its rule, and the other rules skip it; the rule list order (`created_at DESC, rowid`) is display order only (§42).
 - **Delivery model:** there are no inbound webhook routes. Automatic sync is outbound polling → SQLite queue → worker, and a checkpoint advance means durable enqueue, not completed delivery (§8).
 - **One server process per database.**
 - **Gates:** the maintenance pause, a disabled rule, the operating schedule, a site's rate-limit pause and an unreadable connection hold work. Poll Now, the Inbox and error hints never add a way around them (§22–24, §29).

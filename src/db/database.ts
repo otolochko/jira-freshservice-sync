@@ -1191,9 +1191,9 @@ export class AppDatabase {
     `).get(connectionId, connectionId, connectionId));
   }
 
-  /** Integrations that reference a connection, newest first. */
+  /** Integrations that reference a connection, in the order of the rule list (`listIntegrations`). */
   getIntegrationsUsingConnection(id: string): Array<{ id: string; name: string }> {
-    return this.db.prepare('SELECT id, name FROM integrations WHERE jira_connection_id = ? OR fresh_connection_id = ? ORDER BY created_at DESC, rowid DESC')
+    return this.db.prepare('SELECT id, name FROM integrations WHERE jira_connection_id = ? OR fresh_connection_id = ? ORDER BY created_at DESC, rowid')
       .all(id, id) as Array<{ id: string; name: string }>;
   }
 
@@ -1344,9 +1344,11 @@ export class AppDatabase {
   /**
    * Every integration row, newest first: `rules` are the rows that parse, `invalid` the rows whose stored configuration
    * cannot be parsed (id, name and enabled are plain columns). The parse error is discarded: it quotes the stored text.
+   * `created_at` has whole seconds; rules created in the same second keep their creation order (`rowid`), so an export
+   * applied or imported elsewhere, which saves in file order, lists in the same order there.
    */
   listIntegrations(): { rules: IntegrationRule[]; invalid: InvalidIntegration[] } {
-    const rows = this.db.prepare('SELECT * FROM integrations ORDER BY created_at DESC').all() as any[];
+    const rows = this.db.prepare('SELECT * FROM integrations ORDER BY created_at DESC, rowid').all() as any[];
     const rules: IntegrationRule[] = [];
     const invalid: InvalidIntegration[] = [];
     for (const row of rows) {
