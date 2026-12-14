@@ -1,6 +1,6 @@
 import type { ApiClient } from '../apiClient.js';
 import type { App } from '../app.js';
-import type { IntegrationRule, LinkDetails, LinkPendingItem, LinkRow, LinkState, QueueJob, SyncLogRun } from '../dto.js';
+import type { IntegrationRule, LinkDetails, LinkPendingItem, LinkRow, LinkRunSummary, LinkSideState, LinkState, QueueJob, SyncLogRun } from '../dto.js';
 import { NO_LOG_FILTERS } from '../urlState.js';
 
 /** A manual push a pair offers from one side. */
@@ -286,6 +286,51 @@ export function linksPart(api: ApiClient) {
         'status-failed': tone === 'failed',
         'status-skipped': tone === 'skipped' || tone === 'pending'
       };
+    },
+
+    /** A push, resync, unlink or retire of the pair is running. */
+    linkPushBusy(id: string): boolean {
+      return !!this.linkPushes[id]?.busy;
+    },
+
+    /** Outcome text of the last push of the pair; empty before one finished. */
+    linkPushText(id: string): string {
+      return this.linkPushes[id]?.text || '';
+    },
+
+    /** Status dot class of the last push of the pair (see linkToneClass). */
+    linkPushToneClass(id: string): Record<string, boolean> {
+      return this.linkToneClass(this.linkPushes[id]?.tone || '');
+    },
+
+    /** Button label of the push a pair offers from one side; empty when that side offers none. */
+    linkPushLabel(link: LinkRow, side: 'jira' | 'fresh'): string {
+      return this.linkPushOptions(link)[side]?.label || '';
+    },
+
+    /** The loaded details belong to this pair. */
+    linkDetailsShown(id: string): boolean {
+      return this.linkDetails?.link?.id === id;
+    },
+
+    /** Last synced state of one record of the expanded pair; null when not recorded or not loaded. */
+    linkDetailsSide(side: 'jira' | 'fresh'): LinkSideState | null {
+      return this.linkDetails?.[side] || null;
+    },
+
+    /** Recent runs of the expanded pair, newest first; none while its details are not loaded. */
+    linkDetailsRuns(): LinkRunSummary[] {
+      return this.linkDetails?.runs || [];
+    },
+
+    /** The expanded pair has older runs than the ones listed. */
+    linkDetailsMoreRuns(): boolean {
+      return !!this.linkDetails?.moreRuns;
+    },
+
+    /** One-line summary of a run of a pair: action, trigger, direction and rule version, the ones recorded. */
+    linkRunMeta(run: LinkRunSummary): string {
+      return [run.action, run.triggerSource, run.direction ? this.directionLabel(run.direction) : '', run.ruleVersion ? 'rule v' + run.ruleVersion : ''].filter(Boolean).join(' · ');
     },
 
     /** One-line explanation of a pending item of a link. */

@@ -662,6 +662,24 @@ test('markup: the signing secret is a password field of the generic webhook only
   assert.equal(run(input.attrs[':placeholder']), '16 to 256 characters, no spaces');
 });
 
+test('markup: the webhook URL shows the masked saved URL only while the edited destination keeps its provider', () => {
+  const input = alertsElements().find(element => element.attrs.id === 'notification-webhook');
+  assert.ok(input);
+  const { app, context } = dashboard();
+  context.app = app;
+  const run = (expression: string) => vm.runInContext(`with (app) { (${expression}) }`, context);
+  app.addNotification();
+  assert.equal(run(input.attrs[':placeholder']), 'https://hooks.slack.com/services/...');
+  app.notificationRecords = [routed];
+  app.editNotification(routed);
+  assert.equal(run(input.attrs[':placeholder']), 'https://hooks.example/*** (saved — leave empty to keep)');
+  app.notificationForm.channel = 'DISCORD';
+  assert.equal(run(input.attrs[':placeholder']), 'https://discord.com/api/webhooks/...', 'another provider needs a new URL');
+  app.notificationForm.channel = 'GENERIC_WEBHOOK';
+  app.notificationRecords = [];
+  assert.equal(run(input.attrs[':placeholder']), 'https://example.com/alerts', 'a destination no longer listed shows no saved URL');
+});
+
 test('markup: the editor has one checkbox per rule option, the routing line and the system-alerts checkbox, for every provider (JFSHD-130)', () => {
   const elements = alertsElements();
   const editor = ["tab === 'alerts'", 'notificationEditorOpen'];

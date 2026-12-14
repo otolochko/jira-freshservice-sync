@@ -61,6 +61,40 @@ export function migrationPart(api: ApiClient) {
       return this.migrationTasks.some(task => inProgress(task)) || (this.migrationDetailsModalOpen && inProgress(this.selectedMigrationTask));
     },
 
+    /** The task of the details dialog, or an empty object before one is chosen, so the markup reads its members plainly. */
+    get migrationTask(): Partial<MigrationTask> {
+      return this.selectedMigrationTask || {};
+    },
+
+    /** The errors of the task in the details dialog, empty when it has none or no task is chosen. */
+    get migrationTaskErrors(): string[] {
+      return this.selectedMigrationTask?.errors || [];
+    },
+
+    /** The per-item diagnostics of the task in the details dialog, empty when it has none or no task is chosen. */
+    get migrationTaskDiagnostics(): MigrationItemDiagnostic[] {
+      return this.selectedMigrationTask?.diagnostics || [];
+    },
+
+    /** Whether the history lists a task that is neither running nor pending (the Clear Finished button). */
+    get hasFinishedMigrationTasks(): boolean {
+      return this.migrationTasks.some(t => {
+        const status: string = t.status;
+        return status !== 'RUNNING' && status !== 'PENDING';
+      });
+    },
+
+    /** The items of a task neither succeeded nor failed, never below 0; a missing count reads as 0. */
+    migrationSkippedItems(task: Partial<MigrationTask>): number {
+      return Math.max(0, (task.processedItems || 0) - (task.successItems || 0) - (task.failedItems || 0));
+    },
+
+    /** The progress bar width of a task in percent: processed of total, capped at 100; with no total, 100 once any item ran. */
+    migrationProgress(task: MigrationTask): number {
+      if (task.totalItems > 0) return Math.min(100, task.processedItems / task.totalItems * 100);
+      return task.processedItems > 0 ? 100 : 0;
+    },
+
     async runMigrationDryRun(): Promise<void> {
       if (!this.migrationForm.integrationId) {
         this.notify('Please select an integration rule first', 'error');
@@ -193,6 +227,22 @@ export function migrationPart(api: ApiClient) {
         }
         return true;
       });
+    },
+
+    /** How many diagnostics of the task in the details dialog have the given status. */
+    migrationDiagnosticCount(status: MigrationItemDiagnostic['status']): number {
+      return this.migrationTaskDiagnostics.filter(d => d.status === status).length;
+    },
+
+    /** The errors of the task in the details dialog that contain the error filter text, case-insensitively; all without one. */
+    filteredMigrationErrors(): string[] {
+      const search = this.migrationErrorSearch;
+      return this.migrationTaskErrors.filter(e => !search || e.toLowerCase().includes(search.toLowerCase()));
+    },
+
+    /** Copies the per-item diagnostics of the task in the details dialog as indented JSON. */
+    copyMigrationDiagnostics(): void {
+      this.copyToClipboard(JSON.stringify(this.migrationTaskDiagnostics, null, 2), 'Item diagnostics copied!');
     },
 
     async deleteMigrationTask(id: string): Promise<void> {

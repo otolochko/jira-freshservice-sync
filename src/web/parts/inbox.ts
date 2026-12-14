@@ -89,6 +89,26 @@ export function inboxPart(api: ApiClient) {
       this.tab = tab;
     },
 
+    /** Text of the Resolve input of an uncertain creation; empty before anything was typed. */
+    inboxResolveTarget(marker: string): string {
+      return this.inboxResolve[marker]?.target || '';
+    },
+
+    /** A Resolve or Reject of the uncertain creation is running. */
+    inboxResolveBusy(marker: string): boolean {
+      return !!this.inboxResolve[marker]?.busy;
+    },
+
+    /** The button of this request shows the spinner: the row is busy and sent it. */
+    inboxResolveSending(marker: string, action: 'resolve' | 'reject'): boolean {
+      return this.inboxResolveBusy(marker) && this.inboxResolve[marker]?.action === action;
+    },
+
+    /** Error of the last Resolve or Reject of the uncertain creation; empty when none. */
+    inboxResolveError(marker: string): string {
+      return this.inboxResolve[marker]?.error || '';
+    },
+
     setInboxResolveTarget(marker: string, target: string): void {
       this.inboxResolve = { ...this.inboxResolve, [marker]: { ...this.inboxResolve[marker], target, busy: this.inboxResolve[marker]?.busy ?? false, error: '' } };
     },

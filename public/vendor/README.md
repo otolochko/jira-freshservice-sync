@@ -1,13 +1,12 @@
 # Vendored front-end assets
 
-Served locally so the dashboard needs no CDN: the Content Security Policy allows scripts, styles and fonts from `'self'` only
-(plus `'unsafe-eval'` for the standard Alpine.js build and inline styles).
+Served locally so the dashboard needs no CDN: the Content Security Policy allows scripts, styles and fonts from `'self'` only.
+Alpine.js is the CSP build, which parses the `x-*` expressions itself instead of evaluating them, so the policy needs no `'unsafe-eval'`.
 The files are unmodified copies from the npm registry tarballs.
 
 | File | Package | Version | License | sha256 |
 |---|---|---|---|---|
-| `alpinejs/alpine.min.js` (`dist/cdn.min.js`) | `alpinejs` | 3.13.3 | [MIT](alpinejs/LICENSE) | `c8fa8ff457abdcd212f37a07ef2f292c999011dffabcaa577fb1e1e0076ca658` |
-| `alpinejs/focus.min.js` (`dist/cdn.min.js`) | `@alpinejs/focus` | 3.13.3 | [MIT](alpinejs/LICENSE) | `48113a51fcf33e4980cda3dc06a93a2020daa274271038ae65d959f2e3073fa3` |
+| `alpinejs/alpine.min.js` (`dist/cdn.min.js`) | `@alpinejs/csp` | 3.17.6 | [MIT](alpinejs/LICENSE) | `4f1fac7f289fcd8ef4d00f8d0d99a002afe0bcc98c8807bc585b0992bf7fc892` |
 | `fontawesome/css/fontawesome.min.css` | `@fortawesome/fontawesome-free` | 6.5.1 | [Icons CC BY 4.0, code MIT](fontawesome/LICENSE.txt) | `8eb5b44ce5971a501e5a17954c464b80aba0c4604675b5603a7f456459af88a1` |
 | `fontawesome/css/brands.min.css` | `@fortawesome/fontawesome-free` | 6.5.1 | [Icons CC BY 4.0, code MIT](fontawesome/LICENSE.txt) | `321e5ebea077d3b3be03f5b0218ceab2259cf6e93035aa8644e7970a054fd687` |
 | `fontawesome/webfonts/fa-brands-400.woff2` | `@fortawesome/fontawesome-free` | 6.5.1 | [SIL OFL 1.1](fontawesome/LICENSE.txt) | `3a8924cd5203a28628716aedb5cef0943da4c3b44e3ffcee90ab06387b41c490` |
@@ -18,6 +17,8 @@ The files are unmodified copies from the npm registry tarballs.
 
 Only `woff2` fonts are vendored; the `.eot`/`.woff`/`.ttf`/`.svg` fallbacks named in the CSS are not needed by current browsers. Font Awesome is kept only for brand marks (Jira, Slack, Teams, Discord), which Lucide does not provide; interface icons are Lucide (`icon-*` classes). The Geist `@font-face` rules live in `public/tailwind.input.css`.
 
-Each vendor directory ships the full upstream license text alongside its assets (`alpinejs/LICENSE`, `fontawesome/LICENSE.txt`, `geist/LICENSE.txt`, `lucide/LICENSE`). Because the `alpinejs` and `@alpinejs/focus` npm tarballs omit the repository root `LICENSE.md`, `alpinejs/LICENSE` is taken from the matching `alpinejs/alpine` Git tag together with the MIT notices of the bundled `@vue/reactivity`, `tabbable`, and `focus-trap` dependencies.
+Each vendor directory ships the full upstream license text alongside its assets (`alpinejs/LICENSE`, `fontawesome/LICENSE.txt`, `geist/LICENSE.txt`, `lucide/LICENSE`). Because the `@alpinejs/csp` npm tarball omits the repository root `LICENSE.md`, `alpinejs/LICENSE` is taken from the matching `alpinejs/alpine` Git tag together with the MIT notice of the bundled `@vue/reactivity`.
+
+`@alpinejs/csp` is also a devDependency at the same exact version: `src/tests/dashboardCspExpressions.test.ts` checks that `alpinejs/alpine.min.js` is byte for byte its `dist/cdn.min.js` and runs every expression of `public/index.html` through its parser. Update both together.
 
 Refresh: in an empty temp directory run `npm pack <package>@<version>`, extract the tarball, copy the files above and the package's `LICENSE*` file from it (never run package scripts), and update the versions, licenses, and sha256 values here.

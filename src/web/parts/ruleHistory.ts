@@ -1,6 +1,6 @@
 import type { ApiClient } from '../apiClient.js';
 import type { App } from '../app.js';
-import type { IntegrationRevision, IntegrationRevisionsPage, IntegrationRule, RevisionKind } from '../dto.js';
+import type { IntegrationRevision, IntegrationRevisionsPage, IntegrationRule, RevisionKind, RuleChange } from '../dto.js';
 
 const RULE_HISTORY_PAGE_SIZE = 20;
 
@@ -129,6 +129,12 @@ export function ruleHistoryPart(api: ApiClient) {
     revisionMeta(revision: IntegrationRevision): string {
       return [revision.actor, this.formatDate(revision.createdAt), revision.restoredVersion ? 'restored v' + revision.restoredVersion : '']
         .filter(Boolean).join(' · ');
+    },
+
+    /** The counts of a changed list setting ("+2 added, 1 removed"); '' for any other setting. */
+    ruleChangeCounts(change: RuleChange): string {
+      return [change.added?.length ? '+' + change.added.length + ' added' : '', change.removed?.length ? change.removed.length + ' removed' : '']
+        .filter(Boolean).join(', ');
     },
 
     /**

@@ -44,6 +44,21 @@ export function integrationsPart(api: ApiClient) {
     get manualSyncIntegrations(): IntegrationRule[] {
       return this.integrations.filter(i => i.enabled && i.jiraConnectionId && i.freshConnectionId);
     },
+    /** The manual sync names a rule that is no longer among the eligible ones (shown as "Unavailable rule"). */
+    get manualSyncRuleUnavailable(): boolean {
+      return !!this.manualSyncIntegrationId && !this.manualSyncIntegrations.some(rule => rule.id === this.manualSyncIntegrationId);
+    },
+
+    /** A change of the manual sync's source: the typed key and the error no longer apply. */
+    clearManualSyncKey(): void {
+      this.manualSyncKey = '';
+      this.manualSyncError = '';
+    },
+
+    /** The summary of a rule row, zero counts when GET /api/integrations carried none for it. */
+    ruleSummaryOf(id: string): IntegrationSummary {
+      return this.integrationSummary[id] || { links: 0, pendingJobs: 0, failedJobs: 0, currentVersion: null };
+    },
 
     /** Loads the rules and their summary; false when the request failed (the lists keep what they had). */
     async fetchIntegrations(): Promise<boolean> {

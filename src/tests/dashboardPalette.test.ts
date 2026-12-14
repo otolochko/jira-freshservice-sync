@@ -540,7 +540,8 @@ test('the palette is one top-level <dialog> before the confirmation, which stays
   assert.equal(all.filter(t => t.dialog === 'palette-dialog' && t.name === 'dialog').length, 0);
   assert.equal(palette[0].attrs['@keydown.window'], 'onPaletteHotkey($event)');
   assert.equal(palette[0].attrs['@close'], 'onPaletteClosed()');
-  assert.equal(palette[0].attrs['@click'], '(e) => { if (e.target === $el) closePalette(); }');
+  assert.equal(palette[0].attrs['@click.self'], 'closePalette()', 'a click on the backdrop, never inside the panel, closes it');
+  assert.equal(palette[0].attrs['@click'], undefined);
   assert.equal(all.filter(t => '@keydown.window' in t.attrs).length, 1, 'one window key listener');
 });
 
@@ -603,7 +604,11 @@ test('Search opens the palette from the sidebar (and its rail) and the mobile he
 test('every dialog closes on a backdrop click; Manual sync keeps the backdrop and Esc from closing it during its request', () => {
   const dialogs = tags().filter(t => t.name === 'dialog');
   assert.equal(dialogs.length, 10);
-  for (const dialog of dialogs) assert.match(dialog.attrs['@click'] ?? '', /^\(e\) => \{ if \(e\.target === \$el\b/, dialog.attrs['x-ref']);
+  // The .self modifier: only a click on the dialog itself (its backdrop), never one inside the panel, runs the handler.
+  for (const dialog of dialogs) {
+    assert.match(dialog.attrs['@click.self'] ?? '', /\S/, dialog.attrs['x-ref']);
+    assert.equal(dialog.attrs['@click'], undefined, dialog.attrs['x-ref']);
+  }
 
   const tag = dialogs.find(t => t.attrs['x-ref'] === 'manualSyncDialog')!;
   const { app, context } = dashboard();
@@ -613,7 +618,8 @@ test('every dialog closes on a backdrop click; Manual sync keeps the backdrop an
     context.scope = scope;
     return vm.runInContext(`with (app) { with (scope) { (${expression}) } }`, context);
   };
-  const backdrop = run(tag.attrs['@click'], { $el: dialog });
+  // Alpine's .self modifier runs the handler only when the click's target is the dialog itself.
+  const backdrop = (event: { target: unknown }) => { if (event.target === dialog) run(tag.attrs['@click.self'], { $el: dialog }); };
   /** The dialog's cancel event (Esc); true when the handler prevented the close. */
   const esc = () => {
     const event = { prevented: false, preventDefault() { this.prevented = true; } };

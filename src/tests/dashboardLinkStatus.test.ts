@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 import vm from 'node:vm';
 import { Parser } from 'htmlparser2';
@@ -419,7 +420,7 @@ test('links page markup: status line, aria-disabled buttons and filtered empty s
   const start = html.indexOf('id="links-page"');
   const block = html.slice(start, html.indexOf('<!-- TAB 2: INTEGRATIONS MANAGER', start));
   assert.match(block, /<p role="status"[^>]*>\s*<span x-show="linkLastPush"[^>]*x-text="linkLastPush \? linkLastPush\.label \+ ': ' \+ linkLastPush\.text : ''"/);
-  assert.match(block, /@click="pushLink\(link, side\)" :aria-disabled="linkPushes\[link\.id\]\?\.busy \? 'true' : 'false'"/);
+  assert.match(block, /@click="pushLink\(link, side\)" :aria-disabled="linkPushBusy\(link\.id\) \? 'true' : 'false'"/);
   assert.doesNotMatch(block, /pushLink\(link, side\)"[^>]*:disabled=/);
   assert.ok(block.includes("linksSearched ? (linksAttention ? 'No pairs needing attention match “' : 'No matches for “') + linksSearched + '”'"));
   assert.ok(block.includes("'No pairs need attention'"));
@@ -475,6 +476,24 @@ test('linkToneClass per tone', () => {
   assert.deepEqual(on('skipped'), ['status-skipped']);
   assert.deepEqual(on('pending'), ['status-skipped']);
   assert.deepEqual(on(''), []);
+});
+
+test('the push state of a pair reads through methods that give the bound values before any push', () => {
+  const { app } = dashboard();
+  const active = (c: Record<string, boolean>) => Object.keys(c).filter(k => c[k]);
+  assert.equal(app.linkPushBusy('l1'), false);
+  assert.equal(app.linkPushText('l1'), '');
+  assert.deepEqual(active(app.linkPushToneClass('l1')), []);
+  app.linkPushes = { l1: { busy: true, tone: 'pending', text: '' } };
+  assert.equal(app.linkPushBusy('l1'), true);
+  assert.equal(app.linkPushText('l1'), '');
+  app.linkPushes = { l1: { busy: false, tone: 'failed', text: 'Failed: boom' } };
+  assert.equal(app.linkPushBusy('l1'), false);
+  assert.equal(app.linkPushText('l1'), 'Failed: boom');
+  assert.deepEqual(active(app.linkPushToneClass('l1')), ['status-failed']);
+  app.integrations = [rule({ direction: 'JIRA_TO_FRESH' })];
+  assert.equal(app.linkPushLabel(link(), 'jira'), 'Push Jira to Freshworks');
+  assert.equal(app.linkPushLabel(link(), 'fresh'), '', 'a side without a push has no label');
 });
 
 test('openLinksPage resets the page state and refreshes the integrations', () => {
@@ -739,7 +758,7 @@ test('Resync this pair sits next to the push buttons on the Inbox and in the Syn
   assert.equal(buttons.length, 2);
   for (const button of buttons) {
     assert.match(button, /x-show="linkResyncOffered\(link\)"/);
-    assert.match(button, /<i x-show="linkPushes\[link\.id\]\?\.busy" class="icon-loader-circle animate-spin mr-1" aria-hidden="true"><\/i>/);
+    assert.match(button, /<i x-show="linkPushBusy\(link\.id\)" class="icon-loader-circle animate-spin mr-1" aria-hidden="true"><\/i>/);
     assert.match(button, /<span>Resync this pair<\/span>/);
   }
 });
@@ -975,8 +994,9 @@ test('the mobile bar and its More menu show the active page in the foreground co
   assert.equal(classOf(menuItem, 'queue', 'logs'), '');
 
   // The line runs along the bottom of the bar and on the left of the vertical lists (the sidebar and the More menu).
-  assert.match(html, /\n {4}nav button\[aria-current="page"\] \{\s*font-weight: 600;\s*box-shadow: inset 0 -2px currentColor;\s*\}/);
-  assert.match(html, /#app-sidebar nav button\[aria-current="page"\],\s*#mobile-more button\[aria-current="page"\] \{ box-shadow: inset 2px 0 currentColor; \}/);
+  const css = readFileSync('public/tailwind.input.css', 'utf8');
+  assert.match(css, /\nnav button\[aria-current="page"\] \{\s*font-weight: 600;\s*box-shadow: inset 0 -2px currentColor;\s*\}/);
+  assert.match(css, /#app-sidebar nav button\[aria-current="page"\],\s*#mobile-more button\[aria-current="page"\] \{ box-shadow: inset 2px 0 currentColor; \}/);
 });
 
 test('a health problem of the alert destinations opens the Alerts tab (JFSHD-142)', () => {

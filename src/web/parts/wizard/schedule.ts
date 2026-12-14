@@ -147,6 +147,11 @@ export function wizardSchedulePart() {
       };
     },
 
+    /** `schedulePreview` for the preview's lines, blank while there is none (the card is hidden then). */
+    get schedulePreviewShown(): SchedulePreview {
+      return this.schedulePreview || { now: '', active: false, status: '', reason: '', nextShown: '' };
+    },
+
     isWorkingDay(day: number): boolean {
       return Array.isArray(this.wizardForm.workingDays) && (this.wizardForm.workingDays as number[]).includes(day);
     },

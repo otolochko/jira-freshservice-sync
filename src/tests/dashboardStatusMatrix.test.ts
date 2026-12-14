@@ -183,8 +183,17 @@ test('markup: the Freshworks status of a row is picked from the loaded statuses 
   const options = tags.find(t => t.name === 'template' && t.attrs['x-for'] === 'st in getAvailableFreshStatuses(row.freshStatus)');
   assert.ok(options);
   const option = tags.find(t => t.name === 'option' && t.attrs['x-text'] === "st.id + ' - ' + st.name")!;
-  assert.equal(option.attrs[':value'], 'String(st.id)');
-  assert.equal(option.attrs[':selected'], 'String(st.id) === String(row.freshStatus)');
+  assert.equal(option.attrs[':value'], "st.id + ''");
+  assert.equal(option.attrs[':selected'], 'optionMatchesText(st.id, row.freshStatus)');
+  // The option's value is the code as text, and it is selected for the stored code as a number or as text.
+  const { app, context } = dashboard();
+  context.app = app;
+  const evaluate = (expression: string, st: unknown, row: unknown) => {
+    context.scope = { st, row };
+    return vm.runInContext(`with (app) { with (scope) { (${expression}) } }`, context);
+  };
+  assert.equal(evaluate(option.attrs[':value'], { id: 6 }, {}), '6');
+  assert.deepEqual([2, '2', '3', '', undefined].map(stored => evaluate(option.attrs[':selected'], { id: 2 }, { freshStatus: stored })), [true, true, false, false, false]);
   assert.ok(!tags.some(t => t.name === 'option' && t.attrs.value === '5'), 'no fixed list of codes');
   const toggle = tags.find(t => t.attrs['@click'] === 'row.isFreshCustom = !row.isFreshCustom');
   assert.ok(toggle);

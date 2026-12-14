@@ -244,6 +244,10 @@ test('Test JQL sends the JQL with the connection, project and issue type and sho
     { connectionId: 'j1', jql: 'labels = support ORDER BY created', projectKey: 'SD', issueType: 'Task' }]]);
   assert.deepEqual(plain(d.app.wizardJqlTest), { key: plain(d.app.jqlTest.key), result, error: '' });
   assert.equal(d.app.jqlTestLoading, false);
+  assert.equal(d.app.wizardJqlMatchText, '12 matching issues (approximate)');
+  d.app.jqlTest.result.count = 1;
+  assert.equal(d.app.wizardJqlMatchText, '1 matching issue (approximate)');
+  d.app.jqlTest.result.count = 12;
   assert.equal(d.app.isWizardDirty(), true, 'the JQL itself is a change of the rule');
 
   // A change of the JQL, connection, project or issue type hides it; changing back shows it again.
@@ -275,12 +279,18 @@ test('invalid JQL and a failed test are shown as errors; nothing is sent without
   assert.deepEqual(d.notified, [], 'shown under the input, not as a toast');
 
   const sent = posts(d.requests).length;
+  assert.equal(d.app.wizardJqlTestBlocked, false);
   d.app.wizardForm.filterJiraJql = '   ';
+  assert.equal(d.app.wizardJqlTestBlocked, true, 'the button is disabled without JQL');
   await d.app.testWizardJql();
   d.app.wizardForm.filterJiraJql = 'labels = x';
   d.app.wizardForm.jiraConnectionId = '';
+  assert.equal(d.app.wizardJqlTestBlocked, true, 'the button is disabled without a connection');
   await d.app.testWizardJql();
   assert.equal(posts(d.requests).length, sent);
+  d.app.wizardForm.jiraConnectionId = 'j1';
+  d.app.jqlTestLoading = true;
+  assert.equal(d.app.wizardJqlTestBlocked, true, 'the button is disabled while a test runs');
 });
 
 test('a late Test JQL answer is dropped when a newer test or another rule took its place', async () => {
@@ -399,6 +409,11 @@ test('the initial dashboard has no warnings and no JQL result; warnings never bl
 
   d.app.openWizardEdit({ ...savedRule(), statusMappings: [] });
   assert.ok(d.app.wizardWarnings.some((w: { message: string }) => w.message.startsWith('No status row is the default')));
+  // Each stage lists only its own warnings, in the order of wizardWarnings.
+  for (const stage of ['general', 'features', 'filters', 'statuses', 'priorities', 'fields']) {
+    assert.deepEqual(plain(d.app.stageWarnings(stage)), plain(d.app.wizardWarnings.filter((w: { stage: string }) => w.stage === stage)), stage);
+  }
+  assert.ok(d.app.stageWarnings('statuses').length > 0);
   d.app.wizardForm.name = 'Renamed';
   await d.app.saveWizardIntegration();
   assert.deepEqual(d.asked, []);
@@ -623,13 +638,14 @@ test('markup: Preview draft in the editor footer, the JQL input above the trigge
   const jqlAt = html.indexOf('x-model="wizardForm.filterJiraJql"');
   assert.ok(filtersStage < jqlAt && jqlAt < html.indexOf('x-for="sd in filterSides"'), 'in the Filters stage, above the trigger filter columns');
   const button = all.find(t => t.attrs['@click'] === 'testWizardJql()')!;
-  assert.equal(button.attrs[':disabled'], "jqlTestLoading || !wizardForm.jiraConnectionId || !String(wizardForm.filterJiraJql || '').trim()");
+  assert.equal(button.attrs[':disabled'], 'wizardJqlTestBlocked');
 
   for (const stage of ['features', 'statuses', 'priorities', 'fields']) {
-    const list = all.find(t => t.attrs['x-show'] === `wizardWarnings.some(w => w.stage === '${stage}')`)!;
+    const list = all.find(t => t.attrs['x-show'] === `stageWarnings('${stage}').length`)!;
     assert.equal(list.attrs.role, 'status', stage);
     const stageAt = html.indexOf(`x-show="wizardTab === '${stage}'"`);
-    assert.ok(html.indexOf(`wizardWarnings.some(w => w.stage === '${stage}')`) - stageAt < 200, `${stage}: at the top of the stage`);
+    assert.ok(html.indexOf(`stageWarnings('${stage}').length`) - stageAt < 200, `${stage}: at the top of the stage`);
+    assert.ok(all.some(t => t.name === 'template' && t.attrs['x-for'] === `(w, i) in stageWarnings('${stage}')`), `${stage}: lists its own warnings`);
   }
   assert.ok(all.some(t => t.attrs['x-text'] === "wizardWarnings.length === 1 ? '1 warning' : wizardWarnings.length + ' warnings'" && t.inDialog === 'wizard-dialog'));
 
@@ -640,4 +656,43 @@ test('markup: Preview draft in the editor footer, the JQL input above the trigge
   assert.equal(previewDialog.attrs['@close'], 'previewModalOpen = false');
   assert.equal(all.find(t => t.attrs.id === 'preview-modal-title')!.attrs['x-text'], "previewDraft ? 'Rule preview: unsaved draft' : 'Rule preview'");
   assert.equal(all.find(t => t.attrs.id === 'preview-source')!.name, 'select');
+});
+
+test('markup: the preview offers the source choice only for a two-way rule, saved or draft, and shows the target id or nothing', () => {
+  const d = dashboard();
+  const all: Array<Record<string, string>> = [];
+  const stack: Array<Record<string, string>> = [];
+  let source: Record<string, string> | undefined;
+  const parser = new Parser({
+    onopentag(_name, attrs) {
+      all.push(attrs);
+      if (attrs.id === 'preview-source') source = [...stack].reverse().find(parent => parent['x-show'] !== undefined);
+      stack.push(attrs);
+    },
+    onclosetag() { stack.pop(); },
+  });
+  const start = html.indexOf('id="preview-dialog"');
+  parser.write(html.slice(html.indexOf('>', start) + 1, html.indexOf('</dialog>', start)));
+  parser.end();
+  assert.ok(source, 'the source choice has a condition');
+  const target = all.find(attrs => /\bpreviewResult\.target\b/.test(attrs['x-text'] || ''))!;
+  const run = (expression: string) => {
+    d.context.app = d.app;
+    return vm.runInContext(`with (app) { (${expression}) }`, d.context);
+  };
+  assert.equal(Boolean(run(source!['x-show'])), false, 'nothing to preview');
+  for (const [direction, shown] of [['BIDIRECTIONAL', true], ['JIRA_TO_FRESH', false], ['FRESH_TO_JIRA', false]] as const) {
+    d.app.openPreview({ id: 'r1', name: 'Rule', direction });
+    assert.equal(Boolean(run(source!['x-show'])), shown, direction);
+  }
+  d.app.previewIntegration = null;
+  d.app.previewDraft = { direction: 'BIDIRECTIONAL' };
+  assert.equal(Boolean(run(source!['x-show'])), true, 'the draft');
+  d.app.previewDraft = { direction: 'JIRA_TO_FRESH' };
+  assert.equal(Boolean(run(source!['x-show'])), false);
+
+  d.app.previewResult = { action: 'CREATE', target: null };
+  assert.equal(run(target['x-text']), '');
+  d.app.previewResult = { action: 'UPDATE', target: { id: 'SD-7' } };
+  assert.equal(run(target['x-text']), 'SD-7');
 });

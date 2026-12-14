@@ -354,12 +354,31 @@ test('markup: each rule row has Poll now, its linked count and last/next poll', 
   assert.ok(rows.includes(":title=\"pollNowBlocked(item) || 'Look for changes in Jira and Freshworks now instead of waiting for the polling interval'\""));
   assert.ok(rows.includes(":class=\"pollNowBusy[item.id] ? 'icon-loader-circle animate-spin' : 'icon-radar'\""));
   assert.ok(rows.includes('@click="openLinksForRule(item.id)"'));
-  assert.ok(rows.includes('x-text="(integrationSummary[item.id]?.links || 0) + \' linked\'"'));
+  assert.ok(rows.includes('x-text="(ruleSummaryOf(item.id).links || 0) + \' linked\'"'));
   for (const part of ['rulePolling(item).last', 'rulePolling(item).lastTitle', 'rulePolling(item).next', 'x-show="rulePolling(item).failed"', ':title="rulePolling(item).error"']) {
     assert.ok(rows.includes(part), part);
   }
   const css = readFileSync('public/vendor/lucide/lucide.css', 'utf8');
   for (const icon of ['icon-radar', 'icon-loader-circle', 'icon-x', 'icon-triangle-alert']) assert.match(css, new RegExp(`\\.${icon}:`), icon);
+});
+
+test('markup: the linked count and the History title of a rule row read its summary, zero and no version without one', () => {
+  const { app, context } = dashboard();
+  const rows = ruleRows();
+  const linked = rows.match(/x-text="(\(ruleSummaryOf\(item\.id\)[^"]*)"/)![1];
+  const history = rows.match(/:title="('Earlier versions of this rule'[^"]*)"/)![1];
+  const run = (expression: string) => {
+    context.app = app;
+    context.scope = { item: rule };
+    return vm.runInContext(`with (app) { with (scope) { (${expression}) } }`, context);
+  };
+  assert.equal(run(linked), '0 linked');
+  assert.equal(run(history), 'Earlier versions of this rule; restore one');
+  app.integrationSummary = { i1: { links: 3, pendingJobs: 0, failedJobs: 0, currentVersion: null } };
+  assert.equal(run(linked), '3 linked');
+  assert.equal(run(history), 'Earlier versions of this rule; restore one');
+  app.integrationSummary = { i1: { links: 3, pendingJobs: 0, failedJobs: 0, currentVersion: 4 } };
+  assert.equal(run(history), 'Earlier versions of this rule (now v4); restore one');
 });
 
 test('markup: rows whose configuration cannot be parsed come before the rules with Delete only, and the empty state counts them (JFSHD-140)', () => {
@@ -395,4 +414,21 @@ test('markup: the Synced issues page shows a removable rule chip and names the r
   assert.equal(empty({ linksIntegrationId: 'i1' }), 'No synced issues in rule “Rule”');
   assert.equal(empty({ linksAttention: true }), 'No pairs need attention in rule “Rule”');
   assert.equal(empty({ linksSearched: 'SD-1' }), 'No pairs needing attention match “SD-1” in rule “Rule”');
+});
+
+test('markup: a Scheduled sync row of Settings names its rule, or shows the rule id when no rule has it, with the direction', () => {
+  const { app, context } = dashboard();
+  const start = html.indexOf('<template x-for="state in pollingStates"');
+  assert.ok(start > 0);
+  const heading = html.slice(start, html.indexOf('</template>', start)).match(/<p class="font-semibold[^"]*" x-text="([^"]*)"/)![1];
+  const run = (state: Record<string, unknown>) => {
+    context.app = app;
+    context.scope = { state };
+    return vm.runInContext(`with (app) { with (scope) { (${heading}) } }`, context);
+  };
+  app.integrations = [rule];
+  assert.equal(run(row('JIRA_TO_FRESH')), 'Rule · JIRA_TO_FRESH');
+  assert.equal(run(row('FRESH_TO_JIRA', { integrationId: 'gone' })), 'gone · FRESH_TO_JIRA');
+  app.integrations = [{ ...rule, name: '' }];
+  assert.equal(run(row('JIRA_TO_FRESH')), 'i1 · JIRA_TO_FRESH', 'a rule without a name shows its id');
 });

@@ -52,6 +52,11 @@ export function alertsPart(api: ApiClient) {
 
     get notificationBusy(): boolean { return this.notificationLoading || this.notificationSaving || this.notificationTesting || this.notificationDeleting; },
 
+    /** The saved destination the editor edits; null for a new one (or one no longer listed). */
+    get notificationEditingRecord(): NotificationRecord | null {
+      return this.notificationRecords.find(r => r.id === this.notificationEditingId) || null;
+    },
+
     get notificationSettingsDirty(): boolean {
       return JSON.stringify(this.notificationForm) !== this.savedNotificationSettings;
     },

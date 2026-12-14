@@ -34,9 +34,15 @@ test('both pages load the theme script first in <head>, blocking, before any sty
   }
 });
 
+/** The classes of a page's <html> element as served. */
+function htmlClasses(page: string): string[] {
+  const match = /<html\b[^>]*\sclass="([^"]*)"/.exec(readFileSync(page, 'utf8'));
+  return match ? match[1].split(/\s+/).filter(Boolean) : [];
+}
+
 /** Runs the shipped theme.js against a fake document; returns the root classes and the color-scheme meta. */
-function applyTheme(options: { saved?: string | null; storageThrows?: boolean; prefersLight: boolean }) {
-  const classes = new Set(['dark']);
+function applyTheme(options: { saved?: string | null; storageThrows?: boolean; prefersLight: boolean; initial?: string[] }) {
+  const classes = new Set(options.initial ?? ['dark']);
   const meta = { content: 'light dark' };
   const context = vm.createContext({
     localStorage: { getItem: () => { if (options.storageThrows) throw new Error('blocked'); return options.saved ?? null; } },
@@ -93,7 +99,7 @@ function loginPage(search: string, reply?: { ok: boolean; status: number; retryA
   const fetches: Array<{ url: string; init: any }> = [];
   const redirects: string[] = [];
   const intervals: Array<() => void> = [];
-  const classes = new Set(['dark']);
+  const classes = new Set(htmlClasses('public/login.html'));
   const context = vm.createContext({
     document: {
       getElementById: (id: string) => el[id],
@@ -176,7 +182,7 @@ test('login.js shows the expired banner, toggles the token and the theme', () =>
 
   assert.equal(page.el['theme-icon'].className, 'icon-sun');
   page.el['theme-toggle'].listeners.click({});
-  assert.deepEqual([...page.classes], ['light']);
+  assert.deepEqual([...page.classes].sort(), ['light', 'login-page']);
   assert.equal(page.el['theme-icon'].className, 'icon-moon');
   assert.equal(page.el['theme-toggle'].attrs['aria-label'], 'Switch to dark theme');
 
@@ -186,16 +192,16 @@ test('login.js shows the expired banner, toggles the token and the theme', () =>
   assert.equal(page.el['toggle-token-icon'].className, 'icon-eye-off');
 });
 
-test('the dashboard has no inline script and loads dashboard.js as a classic script after the deferred Alpine scripts', () => {
+test('the dashboard has no inline script and loads dashboard.js as a classic script after the deferred Alpine script', () => {
   const html = readFileSync('public/index.html', 'utf8');
   const scripts = [...html.matchAll(/<script\b([^>]*)>/g)].map(m => m[1].trim());
   assert.deepEqual(scripts, [
     'src="/assets/theme.js"',
-    'defer src="/vendor/alpinejs/focus.min.js"',
     'defer src="/vendor/alpinejs/alpine.min.js"',
     'src="/assets/dashboard.js"',
   ]);
-  // A classic script at the end of <body> runs during parsing, before deferred scripts: syncApp() exists when Alpine starts.
+  // A classic script at the end of <body> runs during parsing, before deferred scripts: its alpine:init listener is
+  // registered when Alpine starts.
   assert.match(html, /<script src="\/assets\/dashboard\.js"><\/script>\s*<\/body>/);
 });
 
@@ -223,6 +229,52 @@ test('no page needs inline script: no inline handlers or javascript: URLs', () =
     const inline = [...readFileSync(page, 'utf8').matchAll(/<script(?![^>]*\ssrc=)[^>]*>/g)].map(m => m[0]);
     assert.deepEqual(inline, [], `${page}: every <script> has a src`);
   }
+});
+
+test('no page needs inline style: no <style> element and no style attribute (style-src is self only)', () => {
+  for (const page of PAGES) {
+    const found: string[] = [];
+    const parser = new Parser({
+      onopentag(name, attrs) {
+        if (name === 'style') found.push('<style>');
+        if ('style' in attrs) found.push(`<${name} style="${attrs.style}">`);
+      },
+    });
+    parser.write(readFileSync(page, 'utf8'));
+    parser.end();
+    assert.deepEqual(found, [], page);
+  }
+  // The page rules moved to the stylesheet both pages load.
+  assert.match(readFileSync('public/tailwind.input.css', 'utf8'), /\[x-cloak\] \{ display: none !important; \}/);
+});
+
+test('the login page is marked login-page, and theme.js and its theme toggle keep the mark', () => {
+  // The page rules of public/tailwind.input.css that belong to the dashboard only skip :root.login-page.
+  assert.deepEqual(htmlClasses('public/login.html'), ['dark', 'login-page']);
+  assert.ok(!htmlClasses('public/index.html').includes('login-page'), 'the dashboard gets the dashboard-only rules');
+  for (const saved of ['light', 'dark', null]) {
+    const { classes } = applyTheme({ saved, prefersLight: true, initial: htmlClasses('public/login.html') });
+    assert.ok(classes.includes('login-page'), `theme.js with ${saved} keeps login-page`);
+  }
+  const page = loginPage('');
+  page.el['theme-toggle'].listeners.click({});
+  page.el['theme-toggle'].listeners.click({});
+  assert.deepEqual([...page.classes].sort(), ['dark', 'login-page'], 'two toggles keep login-page');
+});
+
+test('the page rules of the stylesheet come after every utility, as the inline <style> blocks did', () => {
+  const input = readFileSync('public/tailwind.input.css', 'utf8');
+  const variants = input.indexOf('@tailwind variants;');
+  assert.ok(variants > input.indexOf('@tailwind utilities;'), 'variants are emitted explicitly, after the utilities');
+  assert.ok(input.indexOf('[x-cloak] { display: none !important; }') > variants, 'the page rules follow @tailwind variants');
+  // In the built file, no utility or variant (an escaped `\:` class such as .md\:hidden) follows the page rules.
+  const css = readFileSync('public/tailwind.css', 'utf8');
+  const pageRules = css.indexOf('[x-cloak]{display:none!important}');
+  assert.ok(pageRules > 0, 'public/tailwind.css carries the page rules');
+  const variantRules = [...css.matchAll(/\.[\w-]+\\:/g)].map(m => m.index);
+  assert.ok(variantRules.length > 50, 'the built file has variant utilities');
+  assert.ok(Math.max(...variantRules) < pageRules, 'every variant utility comes before the page rules');
+  assert.ok(css.indexOf('.login-page') > pageRules, 'the dashboard-only scoping is in the built file');
 });
 
 test('every vendored package directory includes a non-empty license file', () => {

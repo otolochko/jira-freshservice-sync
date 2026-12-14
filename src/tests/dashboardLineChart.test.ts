@@ -4,10 +4,10 @@ import vm from 'node:vm';
 import { loadSyncApp, plain } from './helpers/dashboardHarness.js';
 
 /** A lineChart() object from the shipped bundle, with the days already set. */
-function chart(type: 'line' | 'bar' | 'stacked', days: Array<Record<string, unknown>>, unit?: 'hour') {
+function chart(type: 'line' | 'bar' | 'stacked', days: Array<Record<string, unknown>>, unit?: 'hour', createElementNS?: (ns: string, name: string) => unknown) {
   const context = vm.createContext({
     localStorage: { getItem: () => null, setItem: () => {} },
-    document: { documentElement: { classList: { contains: () => false } } },
+    document: { documentElement: { classList: { contains: () => false } }, createElementNS },
     window: { addEventListener: () => {} },
     console,
   });
@@ -89,9 +89,53 @@ test('lineChart: keyboard navigation announces the active day', () => {
 
 test('lineChart: the tooltip sits beside the active point, away from the edge', () => {
   const c = chart('line', DAYS);
-  assert.equal(c.tipStyle, '');
+  // An object, so Alpine sets each property through CSSOM (a style attribute is blocked by the CSP).
+  assert.deepEqual(plain(c.tipStyle), {});
   c.active = 0;
-  assert.equal(c.tipStyle, `left:${Math.round(c.x(0) + 12)}px`);
+  assert.deepEqual(plain(c.tipStyle), { left: `${Math.round(c.x(0) + 12)}px` });
   c.active = 2;
-  assert.equal(c.tipStyle, `right:${Math.round(c.width - c.x(2) + 12)}px`);
+  assert.deepEqual(plain(c.tipStyle), { right: `${Math.round(c.width - c.x(2) + 12)}px` });
+});
+
+/** A fake SVG element: attributes, children and the inline style properties set through CSSOM. */
+function svgElement(name: string) {
+  const attrs: Record<string, string> = {};
+  const style: Record<string, string> = {};
+  return {
+    name, attrs, children: [] as unknown[], textContent: '',
+    style: { setProperty: (key: string, value: string) => { style[key] = value; } },
+    styles: style,
+    setAttribute(key: string, value: string) { attrs[key] = value; },
+    appendChild(child: unknown) { this.children.push(child); },
+    replaceChildren() { this.children = []; },
+    addEventListener() {},
+  };
+}
+
+/** Draws a chart into a fake <svg>; returns the elements it created. */
+function drawn(type: 'line' | 'bar' | 'stacked') {
+  const created: Array<ReturnType<typeof svgElement>> = [];
+  const c = chart(type, DAYS, undefined, (_ns, name) => { const el = svgElement(name); created.push(el); return el; });
+  c.$refs = { svg: svgElement('svg') };
+  c.draw();
+  return created;
+}
+
+test('lineChart: series colours are set through CSSOM, never as a style attribute', () => {
+  for (const type of ['line', 'bar', 'stacked'] as const) {
+    const created = drawn(type);
+    assert.ok(created.length > 0, type);
+    assert.ok(created.every(el => !('style' in el.attrs)), `${type}: no style attribute`);
+  }
+  const line = drawn('line');
+  const paths = line.filter(el => el.name === 'path');
+  assert.deepEqual(paths.map(el => el.styles), [{ stroke: 'var(--viz-blue)' }, { stroke: 'var(--viz-critical)' }]);
+  const circles = line.filter(el => el.name === 'circle');
+  assert.equal(circles.length, 2 * DAYS.length + 2, 'a marker per point and one active marker per series');
+  assert.ok(circles.every(el => el.styles.stroke === 'rgb(var(--card))' && /^var\(--viz-(blue|critical)\)$/.test(el.styles.fill)));
+  assert.deepEqual(drawn('bar').filter(el => el.name === 'path').map(el => el.styles), [
+    { fill: 'var(--viz-blue)' }, { fill: 'var(--viz-critical)' }, { fill: 'var(--viz-blue)' }, { fill: 'var(--viz-critical)' },
+  ]);
+  assert.deepEqual(drawn('stacked').filter(el => el.name === 'path')[0].styles,
+    { fill: 'var(--viz-blue)', stroke: 'rgb(var(--card))', 'stroke-width': '1' });
 });

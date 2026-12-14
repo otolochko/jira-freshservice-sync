@@ -153,6 +153,7 @@ test('a time zone that is not an IANA name shows an error and blocks the save an
     app.wizardForm.scheduleTimezone = zone;
     assert.match(app.scheduleTimeZoneError, /is not a time zone: use an IANA name/, JSON.stringify(zone));
     assert.equal(app.schedulePreview, null, 'no preview for a zone the server would refuse');
+    assert.deepEqual(plain(app.schedulePreviewShown), { now: '', active: false, status: '', reason: '', nextShown: '' }, 'the hidden card binds blank lines');
   }
 
   app.wizardForm.scheduleTimezone = 'Mars/Olympus';
@@ -240,6 +241,7 @@ test('the preview shows the wall clock in the rule zone and the status from isWi
 
   app.scheduleClock = Date.parse('2026-12-07T08:00:00Z');
   assert.deepEqual(plain(app.schedulePreview), { now: 'Monday 2026-12-07 10:00 Europe/Kyiv', active: true, status: 'Active', reason: '', nextShown: '' });
+  assert.deepEqual(plain(app.schedulePreviewShown), plain(app.schedulePreview), 'the card binds the preview while there is one');
 
   // A holiday on Monday moves the next window to Tuesday.
   app.wizardForm.holidayDates = ['2026-12-07'];
@@ -332,6 +334,7 @@ test('the schedule card markup: a labelled zone input with suggestions, pressed 
   for (const id of ['wizard-working-hours-from', 'wizard-working-hours-to']) {
     assert.ok(all.some(el => el.name === 'label' && el.attrs.for === id), id);
   }
-  assert.ok(all.some(el => el.attrs['x-text'] === 'schedulePreview?.status'));
-  assert.ok(all.some(el => el.attrs['x-text'] === 'schedulePreview?.now'));
+  assert.ok(all.some(el => el.attrs['x-show'] === 'schedulePreview'), 'the card is shown only while there is a preview');
+  assert.ok(all.some(el => el.attrs['x-text'] === 'schedulePreviewShown.status'));
+  assert.ok(all.some(el => el.attrs['x-text'] === 'schedulePreviewShown.now'));
 });

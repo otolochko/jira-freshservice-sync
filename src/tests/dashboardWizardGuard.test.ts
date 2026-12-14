@@ -499,11 +499,12 @@ test('markup: every close of the wizard goes through requestCloseWizard; Esc is 
   const wizard = all.find(t => t.attrs.id === 'wizard-dialog')!;
   assert.equal(wizard.attrs['@close'], 'onWizardDialogClosed()');
   assert.equal(wizard.attrs['@cancel.prevent'], '$event.cancelable && requestCloseWizard()');
-  assert.equal(wizard.attrs['@click'], '(e) => { if (e.target === $el) requestCloseWizard(); }');
-  const closes = all.filter(t => t.inDialog === 'wizard-dialog' && /requestCloseWizard/.test(t.attrs['@click'] || ''));
+  assert.equal(wizard.attrs['@click.self'], 'requestCloseWizard()', 'a click on the backdrop, never inside the panel, asks to close');
+  assert.equal(wizard.attrs['@click'], undefined);
+  const closes = all.filter(t => t.inDialog === 'wizard-dialog' && /requestCloseWizard|closeWizardToConnections/.test(t.attrs['@click'] || ''));
   assert.deepEqual(closes.map(t => [t.attrs['aria-label'] ?? null, t.attrs['@click']]), [
     ['Close wizard', 'requestCloseWizard()'],
-    [null, "requestCloseWizard(() => { tab = 'connections'; })"],
+    [null, 'closeWizardToConnections()'],
     [null, 'requestCloseWizard()'],
   ]);
   assert.equal(all.filter(t => t.attrs['@click'] === 'saveWizardIntegration()').length, 1);
@@ -568,7 +569,8 @@ test('the wizard close expressions: Esc asks only when it can be cancelled, a cl
   await flush();
   assert.equal(d.asked.length, 1);
 
-  const backdrop = run(wizard.attrs['@click'], { $el: dialog });
+  // `.self`: Alpine runs the handler only for a click whose target is the dialog itself (the backdrop).
+  const backdrop = (event: { target: unknown }) => { if (event.target === dialog) run(wizard.attrs['@click.self'], { $el: dialog }); };
   backdrop({ target: {} });
   await flush();
   assert.equal(d.asked.length, 1, 'a click inside the panel asks nothing');
@@ -576,7 +578,7 @@ test('the wizard close expressions: Esc asks only when it can be cancelled, a cl
   await flush();
   assert.equal(d.asked.length, 2);
 
-  const openConnections = "requestCloseWizard(() => { tab = 'connections'; })";
+  const openConnections = 'closeWizardToConnections()';
   run(openConnections, {});
   await flush();
   assert.deepEqual([d.app.wizardOpen, d.app.tab], [true, 'dashboard']);

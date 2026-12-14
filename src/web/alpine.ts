@@ -20,3 +20,9 @@ export interface AlpineMagics<T> {
   $nextTick(callback?: () => void): Promise<void>;
   $refs: Partial<DashboardRefs>;
 }
+
+/** The part of the global `Alpine` object (the vendored CSP build) the dashboard entry uses. */
+export interface AlpineGlobal {
+  /** Registers an `x-data` component; the markup names it (`x-data="searchSelect"`) or calls it (`lineChart(chart)`). */
+  data(name: string, provider: (...args: never[]) => object): void;
+}

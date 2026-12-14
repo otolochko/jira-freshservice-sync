@@ -67,3 +67,42 @@ test('Overview opens the same UTC period in Activity logs without stale filters'
   app.openActivityLogs();
   assert.equal(app.logFilter, 'ALL');
 });
+
+test('View all logs clears the Activity logs filters before it opens the tab', () => {
+  const app = overview();
+  app.logIntegrationId = 'previous';
+  app.logFilter = 'FAILED';
+  const order: string[] = [];
+  const clear = app.clearLogFilters;
+  app.clearLogFilters = function (this: unknown) { order.push('clear:' + app.tab); return clear.call(this); };
+  app.viewAllLogs();
+  assert.deepEqual(order, ['clear:dashboard']);
+  assert.equal(app.tab, 'logs');
+  assert.equal(app.logIntegrationId, '');
+  assert.equal(app.logFilter, 'ALL');
+});
+
+test('Overview figures, the heading, the More button and the Activity charts keep their old values', () => {
+  const app = overview();
+  app.stats = { syncLinksCount: 12345 };
+  assert.equal(app.syncLinksFigure, (12345).toLocaleString());
+  app.stats = { syncLinksCount: 0 };
+  assert.equal(app.syncLinksFigure, '0');
+  app.stats = {};
+  assert.equal(app.syncLinksFigure, '—');
+  app.stats = { syncLinksCount: null };
+  assert.equal(app.syncLinksFigure, '—');
+
+  app.tab = 'queue';
+  assert.equal(app.currentTabTitle, 'Queue');
+  assert.equal(app.moreNavActive, true);
+  app.tab = 'links';
+  assert.equal(app.moreNavActive, false);
+  app.tab = 'unknown';
+  assert.equal(app.currentTabTitle, '');
+  assert.equal(app.moreNavActive, false);
+
+  assert.deepEqual(plain(app.visibleChartCards.map((c: { id: string }) => c.id)), ['chart-items', 'chart-direction']);
+  app.activityMetric = 'chart-runs';
+  assert.deepEqual(plain(app.visibleChartCards.map((c: { id: string }) => c.id)), ['chart-runs', 'chart-direction']);
+});

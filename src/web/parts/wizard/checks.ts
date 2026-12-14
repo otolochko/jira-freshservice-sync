@@ -1,7 +1,7 @@
 import type { ApiClient } from '../../apiClient.js';
 import type { App } from '../../app.js';
 import type { JiraCreateMetaFieldInfo, JiraCreateMetaResult, JqlTestResult } from '../../dto.js';
-import { collectWizardWarnings, type WizardWarning } from '../../wizardWarnings.js';
+import { collectWizardWarnings, type WizardStage, type WizardWarning } from '../../wizardWarnings.js';
 import type { WizardForm } from './types.js';
 
 /** The Jira create screen a form needs: connection, project and issue type ('' while one of them is missing). */
@@ -71,9 +71,25 @@ export function wizardChecksPart(api: ApiClient) {
       return collectWizardWarnings(form, this.jiraFields, createMeta);
     },
 
+    /** The warnings of one editor stage, in the order `wizardWarnings` lists them. */
+    stageWarnings(stage: WizardStage): WizardWarning[] {
+      return this.wizardWarnings.filter(w => w.stage === stage);
+    },
+
     /** The Test JQL answer while the connection, project, issue type and JQL are those it was sent for; otherwise null. */
     get wizardJqlTest(): { result: JqlTestResult | null; error: string } | null {
       return this.jqlTest && this.jqlTest.key === jqlTestKey(this.wizardForm) ? this.jqlTest : null;
+    },
+
+    /** The match count line of the Test JQL answer: `1 matching issue (approximate)`, `12 matching issues (approximate)`. */
+    get wizardJqlMatchText(): string {
+      const count = this.wizardJqlTest?.result?.count;
+      return (count === 1 ? '1 matching issue' : String(count) + ' matching issues') + ' (approximate)';
+    },
+
+    /** True while Test JQL cannot run: a test is running, or the form has no Jira connection or no JQL. */
+    get wizardJqlTestBlocked(): boolean {
+      return this.jqlTestLoading || !this.wizardForm.jiraConnectionId || !String(this.wizardForm.filterJiraJql || '').trim();
     },
 
     /**

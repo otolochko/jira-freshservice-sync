@@ -354,6 +354,12 @@ export function wizardEditorPart(api: ApiClient) {
       this.wizardBaseline = this.wizardSnapshot();
     },
 
+    /** The "Field mappings" stage tab: shows the stage and loads the field lists of the form's Jira project. */
+    openWizardFieldsStage(): Promise<void> {
+      this.wizardTab = 'fields';
+      return this.loadSchemaMetadata(this.wizardForm.jiraProjectKey);
+    },
+
     /**
      * Opens the editor on a copy of a rule, normalised like an edit: a new rule (no id or timestamps, so the save creates
      * one) named "<name> (copy)" and disabled, with the same connections, project, mappings and filters. Ignored records

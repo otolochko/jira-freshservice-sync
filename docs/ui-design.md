@@ -6,9 +6,9 @@ The dashboard's visual language follows the style of Vercel's [Geist design syst
 - **Type.** Geist and Geist Mono (vendored in `public/vendor/geist`, declared in `public/tailwind.input.css`), used through `font-sans` and `font-mono`.
 - **Icons.** Lucide outline icons through its icon font: `<i class="icon-NAME">` (`public/vendor/lucide`). Spinners use `icon-loader-circle animate-spin`. Font Awesome Brands remains only for the Jira, Slack, Teams and Discord marks (`fa-brands fa-jira`), which Lucide does not have.
 
-The sidebar groups related pages under Synchronization, Monitoring and Configuration. Overview and Inbox come first. Below `md` a bottom bar keeps Overview, Inbox, Rules and Issues visible and groups the remaining pages under More. Overview charts use the `--viz-blue`, `--viz-orange` and `--viz-critical` tokens defined per theme in `public/index.html`; solid hairline gridlines, 2px lines and 8px markers with a surface ring follow the data-visualization guidance.
+The sidebar groups related pages under Synchronization, Monitoring and Configuration. Overview and Inbox come first. Below `md` a bottom bar keeps Overview, Inbox, Rules and Issues visible and groups the remaining pages under More. Overview charts use the `--viz-blue`, `--viz-orange` and `--viz-critical` tokens defined per theme in `public/tailwind.input.css`; solid hairline gridlines, 2px lines and 8px markers with a surface ring follow the data-visualization guidance.
 
-Native `<select>` elements drop the browser's own arrow (`appearance: none` in the `<style>` block of `public/index.html`) and draw the same 10px chevron, right inset and 38px height as the searchable custom dropdown triggers, with a separate chevron colour for the light theme. Use a plain `<select>` with the standard form-control classes rather than adding a chevron icon by hand.
+Native `<select>` elements drop the browser's own arrow (`appearance: none` in `public/tailwind.input.css`) and draw the same 10px chevron, right inset and 38px height as the searchable custom dropdown triggers, with a separate chevron colour for the light theme. Use a plain `<select>` with the standard form-control classes rather than adding a chevron icon by hand.
 
 ## Design rules
 

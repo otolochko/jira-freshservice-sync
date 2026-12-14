@@ -654,7 +654,13 @@ test('the Inbox page sits between the Dashboard view and Synced issues, with its
   assert.ok(start > html.indexOf("<div x-show=\"tab === 'dashboard'\""));
   assert.ok(start < html.indexOf('id="links-page"'));
   assert.match(block, /<div x-show="tab === 'inbox'" x-cloak id="inbox-page" class="space-y-4" aria-labelledby="inbox-heading">/);
-  assert.ok(html.includes('navItems.find(item => item.id === tab)?.title'));
+  assert.ok(html.includes('x-text="currentTabTitle"'));
+  const app = loadSyncApp(vm.createContext({
+    localStorage: { getItem: () => null, setItem: () => {} },
+    document: { documentElement: { classList: { contains: () => false } } },
+  }));
+  app.tab = 'inbox';
+  assert.equal(app.currentTabTitle, 'Inbox');
   assert.match(block, /<template x-if="inbox">/);
   assert.match(block, /Nothing needs attention/);
 });
@@ -703,15 +709,32 @@ test('the Inbox markup renders text only, offers Retire for missing records only
 test('each uncertain creation offers Reject next to Resolve, disabled while the row is busy, with one alert for both', () => {
   const section = block.slice(block.indexOf('aria-labelledby="inbox-intents-heading"'), block.indexOf('</section>', block.indexOf('aria-labelledby="inbox-intents-heading"')));
   const form = section.slice(section.indexOf('<form @submit.prevent="resolveInboxIntent(intent)"'), section.indexOf('</form>'));
-  assert.match(form, /<button type="button" @click="rejectInboxIntent\(intent\)" :disabled="!!inboxResolve\[intent\.marker\]\?\.busy" class="[^"]*border-rose-500\/30 text-rose-300 hover:bg-rose-500\/10[^"]*">\s*<i x-show="inboxResolve\[intent\.marker\]\?\.busy && inboxResolve\[intent\.marker\]\?\.action === 'reject'" class="icon-loader-circle animate-spin" aria-hidden="true"><\/i>\s*<span>Reject and allow retry<\/span>\s*<\/button>/);
-  assert.match(form, /<button type="submit" :disabled="!!inboxResolve\[intent\.marker\]\?\.busy"[^>]*>\s*<i x-show="inboxResolve\[intent\.marker\]\?\.busy && inboxResolve\[intent\.marker\]\?\.action === 'resolve'" class="icon-loader-circle animate-spin" aria-hidden="true"><\/i>\s*<span>Resolve<\/span>/);
+  assert.match(form, /<button type="button" @click="rejectInboxIntent\(intent\)" :disabled="!!inboxResolveBusy\(intent\.marker\)" class="[^"]*border-rose-500\/30 text-rose-300 hover:bg-rose-500\/10[^"]*">\s*<i x-show="inboxResolveSending\(intent\.marker, 'reject'\)" class="icon-loader-circle animate-spin" aria-hidden="true"><\/i>\s*<span>Reject and allow retry<\/span>\s*<\/button>/);
+  assert.match(form, /<button type="submit" :disabled="!!inboxResolveBusy\(intent\.marker\)"[^>]*>\s*<i x-show="inboxResolveSending\(intent\.marker, 'resolve'\)" class="icon-loader-circle animate-spin" aria-hidden="true"><\/i>\s*<span>Resolve<\/span>/);
+  assert.match(form, /:value="inboxResolveTarget\(intent\.marker\)" @input="setInboxResolveTarget\(intent\.marker, \$event\.target\.value\)" :disabled="!!inboxResolveBusy\(intent\.marker\)"/);
   // One spinner per button: a Reject never spins the Resolve button and the other way round.
   assert.equal((form.match(/icon-loader-circle/g) || []).length, 2);
   assert.match(section, /No second create is sent until you resolve it with the record that contains the marker, or reject it when no record does\./);
   assert.doesNotMatch(section, /until you name the record it created/);
   assert.match(form, /Reject only when no record contains the marker/);
   assert.equal((section.match(/role="alert"/g) || []).length, 1);
-  assert.match(form, /<p x-show="inboxResolve\[intent\.marker\]\?\.error" role="alert"[^>]*x-text="inboxResolve\[intent\.marker\]\?\.error"><\/p>/);
+  assert.match(form, /<p x-show="inboxResolveError\(intent\.marker\)" role="alert"[^>]*x-text="inboxResolveError\(intent\.marker\)"><\/p>/);
+});
+
+test('the Resolve form reads its row through methods that give the bound values of a row never touched', () => {
+  const { app } = dashboard();
+  assert.equal(app.inboxResolveTarget('m'), '');
+  assert.equal(app.inboxResolveBusy('m'), false);
+  assert.equal(app.inboxResolveSending('m', 'resolve'), false);
+  assert.equal(app.inboxResolveError('m'), '');
+  app.inboxResolve = { m: { target: '105', busy: true, error: '', action: 'reject' } };
+  assert.equal(app.inboxResolveTarget('m'), '105');
+  assert.equal(app.inboxResolveBusy('m'), true);
+  assert.equal(app.inboxResolveSending('m', 'reject'), true);
+  assert.equal(app.inboxResolveSending('m', 'resolve'), false);
+  app.inboxResolve = { m: { target: '', busy: false, error: 'boom', action: 'reject' } };
+  assert.equal(app.inboxResolveSending('m', 'reject'), false, 'no spinner once the request ended');
+  assert.equal(app.inboxResolveError('m'), 'boom');
 });
 
 test('the rules group names a rule whose configuration cannot be read and sends it to the Sync rules tab (JFSHD-140)', () => {

@@ -353,9 +353,10 @@ test('the inspector sits in the expanded row of a pair, which keeps one cell spa
   parser.write(cell);
   parser.end();
   assert.equal(cells, 1);
-  for (const part of ['<template x-if="linkDetails?.link?.id === link.id">', "linkSideText(linkDetails, side, row[0])", 'Last synced state in Jira',
-    'Last synced state in Freshworks', 'not read live from Jira or Freshworks', 'Recent syncs', '<template x-for="run in (linkDetails?.runs || [])" :key="run.runId">',
-    'logStatusClass(run.status)', 'statusLabel(run.status)', 'queueDate(run.endedAt)', 'x-text="run.message"', 'x-text="run.error"', 'linkDetails?.moreRuns',
+  for (const part of ['<template x-if="linkDetailsShown(link.id)">', "linkSideText(linkDetails, side, row[0])", 'Last synced state in Jira',
+    'Last synced state in Freshworks', 'not read live from Jira or Freshworks', 'Recent syncs', '<template x-for="run in linkDetailsRuns()" :key="run.runId">',
+    'logStatusClass(run.status)', 'statusLabel(run.status)', 'queueDate(run.endedAt)', 'x-text="linkRunMeta(run)"', 'x-text="run.message"', 'x-text="run.error"', 'x-show="linkDetailsMoreRuns()"',
+    'x-show="!linkDetailsSide(side)"', 'x-show="linkDetailsSide(side)"', 'linkDetailsLoading &amp;&amp; !linkDetailsShown(link.id)',
     '@click="openLinkLogs(link)"', 'x-show="linkPreviewRecord(link)" @click="previewLink(link)"', 'x-text="linkDetailsError"', '@click="fetchLinkDetails(link.id)"',
     'Loading details']) {
     assert.ok(cell.includes(part), part);
@@ -379,8 +380,34 @@ test('the inspector bindings call methods that exist on syncApp()', () => {
   parser.write(expandedCell());
   parser.end();
   const { app } = dashboard();
-  for (const name of ['linkSideText', 'logStatusClass', 'statusLabel', 'queueDate', 'directionLabel', 'openLinkLogs', 'linkPreviewRecord', 'previewLink', 'fetchLinkDetails']) {
+  for (const name of ['linkSideText', 'logStatusClass', 'statusLabel', 'queueDate', 'linkRunMeta', 'openLinkLogs', 'linkPreviewRecord', 'previewLink', 'fetchLinkDetails',
+    'linkDetailsShown', 'linkDetailsSide', 'linkDetailsRuns', 'linkDetailsMoreRuns']) {
     assert.ok(names.has(name), `${name} is not bound in the expanded row`);
   }
   for (const name of [...names].filter(n => n !== 'in')) assert.equal(typeof app[name], 'function', `${name} is not a method of syncApp()`);
+});
+
+test('the inspector reads linkDetails through methods that stay null-safe after a reset', () => {
+  const { app } = dashboard();
+  app.linkDetails = null;
+  assert.equal(app.linkDetailsShown('l1'), false);
+  assert.equal(app.linkDetailsSide('jira'), null);
+  assert.deepEqual(plain(app.linkDetailsRuns()), []);
+  assert.equal(app.linkDetailsMoreRuns(), false);
+  const run = { runId: 'r1', status: 'SUCCESS', message: 'Updated' };
+  app.linkDetails = { link: pair(), jira: side({ status: 'Done' }), fresh: null, runs: [run], moreRuns: true };
+  assert.equal(app.linkDetailsShown('l1'), true);
+  assert.equal(app.linkDetailsShown('l2'), false);
+  assert.equal(plain(app.linkDetailsSide('jira')).status, 'Done');
+  assert.equal(app.linkDetailsSide('fresh'), null);
+  assert.deepEqual(plain(app.linkDetailsRuns()), [run]);
+  assert.equal(app.linkDetailsMoreRuns(), true);
+});
+
+test('linkRunMeta joins the recorded action, trigger, direction label and rule version', () => {
+  const { app } = dashboard();
+  assert.equal(app.linkRunMeta({ action: 'UPDATE', triggerSource: 'POLLING', direction: 'JIRA_TO_FRESH', ruleVersion: 3 }),
+    ['UPDATE', 'POLLING', app.directionLabel('JIRA_TO_FRESH'), 'rule v3'].join(' · '));
+  assert.equal(app.linkRunMeta({ action: 'UPDATE', triggerSource: '', direction: undefined, ruleVersion: undefined }), 'UPDATE');
+  assert.equal(app.linkRunMeta({}), '');
 });

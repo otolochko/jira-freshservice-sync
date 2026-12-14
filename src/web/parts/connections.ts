@@ -51,6 +51,12 @@ export function connectionsPart(api: ApiClient) {
       const host = (c.type === 'jira' ? c.config?.baseUrl : c.config?.domain) || '';
       return host ? c.name + ' (' + host.replace(/^https?:\/\//i, '').replace(/\/+$/, '') + ')' : c.name;
     },
+    /** The public configuration of a connection row; empty for a connection that cannot be read (it has none). */
+    connectionConfig(c: PublicConnection): NonNullable<PublicConnection['config']> { return c.config || {}; },
+    /** The names of the rules that use a connection, comma separated. */
+    connectionUsedByNames(c: PublicConnection): string { return c.usedBy.map(u => u.name).join(', '); },
+    /** The result of the last test or failed delete of a connection row; an empty notice when there is none. */
+    connectionNotice(id: string): { kind: string; text: string } { return this.connectionNotices[id] || { kind: '', text: '' }; },
 
     async fetchConnections(): Promise<void> {
       let authRejected = false;

@@ -15,6 +15,12 @@ export function errorHintsPart() {
       return errorHint(text, { rule, jira: this.connectionById(rule?.jiraConnectionId), fresh: this.connectionById(rule?.freshConnectionId), side });
     },
 
+    /** `errorHintFor` as a list of none or one hint, for `<template x-for="hint in errorHintsFor(...)">`. */
+    errorHintsFor(text: string | null | undefined, integrationId?: string | null, side?: 'jira' | 'fresh'): ErrorHint[] {
+      const hint = this.errorHintFor(text, integrationId, side);
+      return hint ? [hint] : [];
+    },
+
     /**
      * Opens what the hint's action names: the rule editor at its stage (Integrations tab when the rule is not loaded,
      * for example one whose configuration cannot be read) or the rule's connection (Connections tab when it is not

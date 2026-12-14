@@ -184,6 +184,11 @@ export function wizardSavePart(api: ApiClient) {
       after?.();
     },
 
+    /** "Open connections" of the General stage: closes the editor like Cancel, then shows the Connections tab. */
+    closeWizardToConnections(): Promise<void> {
+      return this.requestCloseWizard(() => { this.tab = 'connections'; });
+    },
+
     /**
      * `@close` of the wizard dialog. Each close of ours sets `wizardOpen` false first, so this acts only when the
      * browser closed the dialog itself (Chrome does not let a repeated Esc without user activation be cancelled): a form

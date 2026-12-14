@@ -298,7 +298,8 @@ test('markup: History sits between Edit and Duplicate; the dialog is top-level b
   assert.equal(history.dialogDepth, 0, 'never nested');
   assert.equal(dialogs.indexOf(history), dialogs.length - 3, 'right before the palette and the confirmation');
   assert.equal(history.attrs['@close'], 'onRuleHistoryClosed()');
-  assert.equal(history.attrs['@click'], '(e) => { if (e.target === $el) closeRuleHistory(); }');
+  assert.equal(history.attrs['@click.self'], 'closeRuleHistory()', 'a click on the backdrop, never inside the panel, closes it');
+  assert.equal(history.attrs['@click'], undefined);
   const inside = all.filter(t => t.dialog === 'rule-history-dialog');
   const restore = inside.find(t => t.attrs['@click'] === 'restoreRevision(revision)')!;
   assert.equal(restore.attrs['x-show'], 'revision.restorable');
@@ -311,4 +312,31 @@ test('markup: History sits between Edit and Duplicate; the dialog is top-level b
   assert.equal(note.dialog, 'wizard-dialog');
   assert.equal(note.attrs['x-model'], 'wizardChangeNote');
   assert.equal(note.attrs.maxlength, '500');
+});
+
+test('markup: the title names the open rule, and a changed list setting shows its counts only when it has any', () => {
+  const inside = tags().filter(t => t.dialog === 'rule-history-dialog');
+  const title = inside.find(t => t.attrs.id === 'rule-history-title')!;
+  const counts = inside.find(t => t.attrs['x-text'] === 'ruleChangeCounts(change)')!;
+  assert.equal(counts.attrs['x-show'], 'ruleChangeCounts(change)');
+  const { app, context } = dashboard();
+  const run = (expression: string, scope: Record<string, unknown> = {}) => {
+    context.app = app;
+    context.scope = scope;
+    return vm.runInContext(`with (app) { with (scope) { (${expression}) } }`, context);
+  };
+  assert.equal(run(title.attrs['x-text']), 'History: ');
+  app.ruleHistoryRule = rule;
+  assert.equal(run(title.attrs['x-text']), 'History: Service desk');
+  const change = (over: Record<string, unknown>) => ({ change: { field: 'f', label: 'F', before: null, after: null, ...over } });
+  for (const [over, text] of [
+    [{}, ''],
+    [{ added: [], removed: [] }, ''],
+    [{ added: [1, 2], removed: [] }, '+2 added'],
+    [{ removed: [1] }, '1 removed'],
+    [{ added: [1], removed: [1, 2, 3] }, '+1 added, 3 removed'],
+  ] as const) {
+    assert.equal(run(counts.attrs['x-text'], change(over)), text, JSON.stringify(over));
+    assert.equal(Boolean(run(counts.attrs['x-show'], change(over))), text !== '', JSON.stringify(over));
+  }
 });
