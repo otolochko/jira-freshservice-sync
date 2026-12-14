@@ -110,6 +110,9 @@ Provider references: [Freshservice ticket listing](https://api.freshservice.com/
 
 Jira discovery uses stable key ordering. When opaque continuation tokens are unavailable,
 it queries the next key range with offset zero, avoiding mutable offset-page boundaries.
+A page shorter than requested ends the scan only when Jira reports it as the last one: a
+server that returns fewer issues per page than asked is read on by key, and an empty page
+that is not the last fails the direction with its checkpoint retained.
 Each direction has a two-minute budget checked between requests and before committing its
 checkpoint. Budget exhaustion preserves the lower bound and lets the next direction run;
 an in-flight request must settle before control moves on. Oversized catch-up windows may

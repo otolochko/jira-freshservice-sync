@@ -750,6 +750,20 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
   - **Why:** a retained checkpoint alone makes the window grow forever; a "now" checkpoint loses data.
   - **Check:** `src/services/polling/pollingService.ts` Freshworks loop; the partial cursor is set
     only when `lastUpdatedAt - OVERLAP_MS > since`, and the sweep is skipped for that cycle.
+- **A short Jira page ends a scan only when Jira does not say that more follow (JFSHD-148):** the Jira loop in
+  `pollingService.ts` stops on `isLast`, and on a page shorter than `PAGE_SIZE` without a token only when the client
+  reports no `isLast` at all. `JiraClient.searchIssues` always sets it: from the response on `/search/jql`, and on the
+  offset fallback from `total` (`startAt + issues.length >= total`). A non-final page without a token continues by key
+  (`key > <last key>`, offset zero); an empty non-final page throws, so the checkpoint is retained.
+  - **Why:** a server may return fewer issues than `maxResults` asks for (a lower server-side page cap). The short
+    first page then ended the scan and the checkpoint advanced past every issue on the unread pages: an unlinked one
+    stayed undiscovered until its next update, a linked one waited for the linked-record sweep.
+  - **Known remainder:** a server whose `total` stays above what its listing returns fails the direction on every
+    cycle (`Jira polling returned an empty non-final page`) instead of skipping silently; a small server page cap
+    also shrinks what one cycle reads inside the direction budget (oversized windows need Bulk Migration).
+  - **Check:** `src/tests/polling.test.ts` (the two JFSHD-148 tests run the real client on the offset fallback with
+    one issue per page: both issues queued and the checkpoint advanced; a total that is never reached keeps the
+    checkpoint and the queued work). `linkReconciler.ts` (`jiraPass`) follows the same rule.
 - **A page and a checkpoint belong to the connection they were read from (JFSHD-147):** `isActive` in
   `pollingService.ts`, checked after every provider await, also requires that the rule still reads the direction's
   source side from the connection the cycle polls; the enqueue and `completePollingCycle` follow it with no `await`

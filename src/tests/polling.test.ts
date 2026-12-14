@@ -334,6 +334,62 @@ test('keyset discovery traverses all pages and includes subtasks when enabled', 
   } finally { f.db.close(); }
 });
 
+/**
+ * A JiraClient on the offset search fallback (the server has no `/search/jql`) whose server returns at most `perPage`
+ * issues whatever `maxResults` asks for. `total` is what it reports for the issues matching a request.
+ */
+function offsetJira(keys: string[], perPage: number, total = (matching: string[]) => matching.length) {
+  const jira = new JiraClient({ baseUrl: 'https://example.invalid', email: 'test', apiToken: 'test' });
+  const requests: Array<{ jql: string; startAt: number; maxResults: number }> = [];
+  (jira as any).client = { post: async (url: string, body: any) => {
+    if (url !== '/rest/api/3/search') throw { response: { status: 404 } };
+    requests.push({ jql: body.jql, startAt: body.startAt, maxResults: body.maxResults });
+    const after = body.jql.match(/key > "P-(\d+)"/);
+    const matching = keys.filter(key => !after || Number(key.slice(2)) > Number(after[1]));
+    return { data: { total: total(matching), issues: matching.slice(body.startAt, body.startAt + perPage).map(key => ({ key })) } };
+  } };
+  return { jira, requests };
+}
+
+test('a short offset-fallback page that Jira reports as not the last continues by key (JFSHD-148)', async () => {
+  const f = fixture();
+  f.rule.direction = 'JIRA_TO_FRESH'; f.db.saveIntegration(f.rule);
+  const before = new Date(Date.now() - 60 * 60_000).toISOString();
+  f.db.getOrCreatePollingState(f.rule.id, f.rule.direction, before);
+  // One issue per page and two in total: the first page is short, has no token and is not the last.
+  const { jira, requests } = offsetJira(['P-1', 'P-2'], 1);
+  f.clients.jiraClient = jira as any;
+  try {
+    await f.polling.runOnce();
+    assert.deepEqual(queue(f.db).map(row => row.payload.jiraKey), ['P-1', 'P-2']);
+    assert.deepEqual(requests.map(request => [request.startAt, request.maxResults, /key > "P-1" ORDER BY key ASC$/.test(request.jql)]),
+      [[0, 50, false], [0, 50, true]]);
+    const state = f.db.getPollingStates()[0];
+    assert.ok(Date.parse(state.cursor) > Date.parse(before));
+    assert.ok(state.lastCompletedAt);
+    assert.equal(state.lastError, undefined);
+  } finally { f.db.close(); }
+});
+
+test('a scan Jira never reports as complete retains its checkpoint and the work queued so far (JFSHD-148)', async () => {
+  const f = fixture();
+  f.rule.direction = 'JIRA_TO_FRESH'; f.db.saveIntegration(f.rule);
+  const before = new Date(Date.now() - 60 * 60_000).toISOString();
+  f.db.getOrCreatePollingState(f.rule.id, f.rule.direction, before);
+  // The total counts one issue the listing never returns: the short first page is not the last, and the page after it is empty.
+  const { jira, requests } = offsetJira(['P-1'], 1, matching => matching.length + 1);
+  f.clients.jiraClient = jira as any;
+  try {
+    await f.polling.runOnce();
+    assert.equal(requests.length, 2);
+    assert.deepEqual(queue(f.db).map(row => row.payload.jiraKey), ['P-1']);
+    const state = f.db.getPollingStates()[0];
+    assert.equal(state.cursor, before);
+    assert.equal(state.lastCompletedAt, undefined);
+    assert.match(state.lastError!, /empty non-final page/);
+  } finally { f.db.close(); }
+});
+
 test('repeated Jira cursors and malformed Freshworks records retain progress', async () => {
   const f = fixture();
   f.clients.jiraClient.searchIssues = async () => ({ issues: [{ key: 'P-1' }], nextPageToken: 'repeat', isLast: false } as any);
