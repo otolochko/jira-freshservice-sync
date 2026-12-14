@@ -191,10 +191,16 @@ function boot(t: TestContext, remote: Sites, file = ':memory:', over: Partial<In
   const alerts: Array<{ title: string }> = [];
   const alertService: any = { sendFailureAlert: async (alert: { title: string }) => { alerts.push(alert); return true; } };
   const engine: any = new SyncEngine(db, alertService);
+  /** The connection whose client each create request went through, in order. */
+  const createdThrough = { jira: [] as string[], fresh: [] as string[] };
+  // Like SyncEngine.getClients, a client belongs to one connection: the one the rule has when the run resolves it.
   engine.getClients = (integrationId: string) => {
     const current = db.getIntegration(integrationId);
     if (!current?.jiraConnectionId || !current.freshConnectionId) return null;
-    return { jiraClient: remote.jiraClient, freshClient: remote.freshClient, jiraConnectionId: current.jiraConnectionId, freshConnectionId: current.freshConnectionId };
+    const { jiraConnectionId, freshConnectionId } = current;
+    return { jiraConnectionId, freshConnectionId,
+      jiraClient: { ...remote.jiraClient, createIssue: (payload: unknown) => { createdThrough.jira.push(jiraConnectionId); return remote.jiraClient.createIssue(payload); } },
+      freshClient: { ...remote.freshClient, createTicket: (payload: unknown) => { createdThrough.fresh.push(freshConnectionId); return remote.freshClient.createTicket(payload); } } };
   };
   // The watchdog is shorter than the test limit and does not exit the process, so a deadlocked job leaves no timer behind.
   const worker: any = new QueueWorker(db, engine, alertService, 2000, { concurrency: 2, jobTimeoutMs: 20_000, terminate: () => {} });
@@ -205,7 +211,7 @@ function boot(t: TestContext, remote: Sites, file = ':memory:', over: Partial<In
     id: row.id as string, type: row.type as string, status: row.status as string, attempts: row.attempts as number,
     lastError: row.last_error as string | null, scheduledAt: row.scheduled_at as string, payload: JSON.parse(row.payload) }));
   return {
-    db, raw, engine, worker, polling, migration, alerts, jobs,
+    db, raw, engine, worker, polling, migration, alerts, jobs, createdThrough,
     connections: () => { const current = db.getIntegration(RULE_ID)!; return { jira: current.jiraConnectionId!, fresh: current.freshConnectionId! }; },
     /** One claim in one slot; resolves when that job has settled. Two calls without an await run two jobs at once. */
     slot: (): Promise<boolean> => worker.processNext(),
@@ -456,6 +462,15 @@ for (const side of ['jira', 'fresh'] as const) {
     // Startup makes the interrupted job claimable again; the attempt it had claimed stays counted.
     assert.deepEqual(after.jobs().map(job => [job.status, job.attempts]), [['PENDING', 1]]);
     assert.deepEqual(after.links(), []);
+    // The second boot shares this Node process, so module-level state survives it (creationRecovery.ts keeps creation
+    // snapshots in a Map as well). What the recovery must find in the file is therefore read from the reopened database.
+    const intent = side === 'jira'
+      ? after.db.getCreationIntent(direction, 'P-1', after.connections().jira)!
+      : after.db.getCreationIntent(direction, '7', after.connections().fresh)!;
+    assert.match(intent.marker, /^syncintent[a-f0-9]{32}$/);
+    assert.deepEqual([intent.rejected, intent.remoteResult], [false, undefined], 'the outcome of the create is unknown');
+    // Freshworks -> Jira stores the Jira baseline of the creation before the request; the recovered pair starts from it.
+    if (side === 'fresh') assert.ok(intent.sourceSnapshot, 'the creation baseline is in the file');
     return { remote, after };
   };
   const assertOnePair = (remote: Sites, after: ReturnType<typeof boot>) => {
@@ -502,39 +517,49 @@ for (const side of ['jira', 'fresh'] as const) {
 
 for (const side of ['jira', 'fresh'] as const) {
   const target = side === 'jira' ? 'Freshworks' : 'Jira';
-  test(`the process dies after ${target} accepted an update: the restarted job converges and neither side goes back to the old value`, LIMIT, async t => {
-    const remote = sites();
-    const file = tempFile(t);
-    const before = boot(t, remote, file);
-    remote.addIssue('P-1');
-    before.db.enqueuePollingEntities(RULE_ID, 'JIRA_TO_FRESH', ['P-1']);
-    await before.drain();
-    assert.deepEqual(before.links().map(link => [link.jiraIssueKey, link.freshTicketId]), [['P-1', 701]]);
-    remote.written.summaries.length = 0;
-    remote.written.subjects.length = 0;
+  const sourceWins = side === 'jira' ? 'JIRA_WINS' : 'FRESH_WINS';
+  for (const conflictResolution of ['LAST_WINS', sourceWins] as const) {
+    test(`the process dies after ${target} accepted an update (${conflictResolution}): one more write of the new value at most, and neither side goes back to the old one`, LIMIT, async t => {
+      const remote = sites();
+      const file = tempFile(t);
+      const before = boot(t, remote, file, { conflictResolution });
+      remote.addIssue('P-1');
+      before.db.enqueuePollingEntities(RULE_ID, 'JIRA_TO_FRESH', ['P-1']);
+      await before.drain();
+      assert.deepEqual(before.links().map(link => [link.jiraIssueKey, link.freshTicketId]), [['P-1', 701]]);
+      remote.written.summaries.length = 0;
+      remote.written.subjects.length = 0;
 
-    // A user renames the source record; the job that copies the name dies once the other provider has stored it.
-    const renamed = `renamed in ${side === 'jira' ? 'Jira' : 'Freshworks'}`;
-    if (side === 'jira') remote.editIssue('P-1', { summary: renamed }); else remote.editTicket(701, { subject: renamed });
-    before.db.enqueuePollingEntities(RULE_ID, side === 'jira' ? 'JIRA_TO_FRESH' : 'FRESH_TO_JIRA', [side === 'jira' ? 'P-1' : 701]);
-    (side === 'jira' ? remote.hooks.updateTicket : remote.hooks.updateIssue).push(dieAfterRemoteWrite(before));
-    await assert.rejects(before.slot());
-    assert.deepEqual([remote.issues.get('P-1').fields.summary, remote.tickets.get(701).subject], [renamed, renamed], `${target} stored the update`);
+      // A user renames the source record; the job that copies the name dies once the other provider has stored it.
+      const renamed = `renamed in ${side === 'jira' ? 'Jira' : 'Freshworks'}`;
+      if (side === 'jira') remote.editIssue('P-1', { summary: renamed }); else remote.editTicket(701, { subject: renamed });
+      before.db.enqueuePollingEntities(RULE_ID, side === 'jira' ? 'JIRA_TO_FRESH' : 'FRESH_TO_JIRA', [side === 'jira' ? 'P-1' : 701]);
+      (side === 'jira' ? remote.hooks.updateTicket : remote.hooks.updateIssue).push(dieAfterRemoteWrite(before));
+      await assert.rejects(before.slot());
+      assert.deepEqual([remote.issues.get('P-1').fields.summary, remote.tickets.get(701).subject], [renamed, renamed], `${target} stored the update`);
 
-    const after = boot(t, remote, file);
-    assert.deepEqual(after.jobs().at(-1) && [after.jobs().at(-1)!.status, after.jobs().at(-1)!.attempts], ['PENDING', 1]);
-    await settle(after);
-    // Both sides are discovered as changed (the written side carries a write the link does not know of).
-    await pollRounds(after, remote);
-    assert.deepEqual([remote.issues.get('P-1').fields.summary, remote.tickets.get(701).subject], [renamed, renamed]);
-    assert.deepEqual([...remote.written.summaries, ...remote.written.subjects].filter(value => value !== renamed), [], 'only the new name was ever written');
-    // The write before the death, and at most one more of the same value when the written side is discovered.
-    assert.ok(remote.written.summaries.length + remote.written.subjects.length <= 2, JSON.stringify(remote.written));
-    assert.deepEqual(after.jobs().filter(job => job.status !== 'COMPLETED'), []);
-    assert.deepEqual(await pollRounds(after, remote), NO_WRITES, 'converged');
-    assert.equal(after.links().length, 1);
-    assert.deepEqual(after.alerts, []);
-  });
+      const after = boot(t, remote, file);
+      assert.deepEqual(after.jobs().at(-1) && [after.jobs().at(-1)!.status, after.jobs().at(-1)!.attempts], ['PENDING', 1]);
+      await settle(after);
+      // The handlers do not compare a field with the target's value before writing it, so the policy decides who repeats
+      // the write. LAST_WINS: the written record is the newer one and differs from its baseline, the rerun is suppressed,
+      // and the poll of that record copies the name back to the source once. Source wins: the rerun writes the name to
+      // the target again and records both baselines.
+      const repeated = { target: (side === 'jira' ? remote.written.subjects : remote.written.summaries).length - 1,
+        source: (side === 'jira' ? remote.written.summaries : remote.written.subjects).length };
+      assert.deepEqual(repeated, conflictResolution === 'LAST_WINS' ? { target: 0, source: 0 } : { target: 1, source: 0 }, 'after the rerun');
+      await pollRounds(after, remote);
+      const total = { target: (side === 'jira' ? remote.written.subjects : remote.written.summaries).length - 1,
+        source: (side === 'jira' ? remote.written.summaries : remote.written.subjects).length };
+      assert.deepEqual(total, conflictResolution === 'LAST_WINS' ? { target: 0, source: 1 } : { target: 1, source: 0 }, 'after both sides were discovered');
+      assert.deepEqual([remote.issues.get('P-1').fields.summary, remote.tickets.get(701).subject], [renamed, renamed]);
+      assert.deepEqual([...remote.written.summaries, ...remote.written.subjects].filter(value => value !== renamed), [], 'only the new name was ever written');
+      assert.deepEqual(after.jobs().filter(job => job.status !== 'COMPLETED'), []);
+      assert.deepEqual(await pollRounds(after, remote), NO_WRITES, 'converged');
+      assert.equal(after.links().length, 1);
+      assert.deepEqual(after.alerts, []);
+    });
+  }
 }
 
 test('the process dies while a migration item is being created: the task is FAILED after the restart and a second migration links the stored record', LIMIT, async t => {
@@ -752,6 +777,7 @@ test('after the Jira side moved, a waiting Freshworks job creates its issue thro
   await p.drain();
   assert.deepEqual(p.jobs().map(job => [job.status, job.attempts]), [['COMPLETED', 1]]);
   assert.deepEqual([remote.calls.createIssue, remote.calls.createTicket], [1, 0], 'P-1 of the old Jira site got no ticket');
+  assert.deepEqual(p.createdThrough, { jira: [api.otherJira], fresh: [] }, 'the issue was created with the client of the new connection');
   assert.deepEqual(p.links().map(link => [link.jiraIssueKey, link.freshTicketId, link.jiraConnectionId]), [['P-101', 7, api.otherJira]]);
   assert.ok(p.db.getSyncLinkByJiraKey(api.otherJira, 'P-101'));
   assert.equal(p.db.getSyncLinkByJiraKey(original, 'P-101'), null, 'link identity is scoped to the connection');

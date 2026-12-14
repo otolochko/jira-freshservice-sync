@@ -46,11 +46,16 @@ current remote state with that baseline via `normalizeDescription` / `fieldsChan
   content, and asserts no writes and no new attachments on the second round. Live: after a scenario,
   wait 2–3 poll cycles; `sync_logs` must show only `SKIPPED … No field changes`.
 - **A process that dies between a field write and the link save (JFSHD-153):** the written side then carries a change
-  no baseline knows. The rerun of the job finds the target already equal and writes nothing; the next poll of the
-  written side takes that write for an edit and copies the same value back once, after which both baselines match.
-  That is one redundant write of the current value, never of the old one. Check:
-  `src/tests/concurrentOperations.test.ts` (the process killed after Jira or Freshworks accepted an update, then
-  started again over the same database file).
+  no baseline knows, and neither handler compares a field with the target's current value before it writes it (the
+  payload is built from the source's change against its own baseline). The conflict policy decides who repeats the
+  write. Under `LAST_WINS` the rerun of the job is suppressed (`suppressFieldSync`: the written record is the newer one
+  and differs from its baseline), and the next poll of the written side takes that write for an edit and copies the
+  same value back to the source once. When the source wins (`JIRA_WINS` / `FRESH_WINS` in its favour, a manual sync,
+  or provider clocks that put the source later), the rerun itself writes the value to the target again and records
+  both baselines. Either way it is one redundant write of the current value, never of the old one, and later polls
+  write nothing. A change that makes the rerun skip or repeat differently must keep that bound. Check:
+  `src/tests/concurrentOperations.test.ts` (the process killed after Jira or Freshworks accepted an update, under
+  `LAST_WINS` and with the source winning, then started again over the same database file).
 - **Manual link (JFSHD-108):** a pair linked without a sync gets its baselines from the records as read,
   built by `buildJiraBaseline` / `buildFreshBaseline` (`linkSnapshots.ts`), the builders both handlers use.
   Never build a manual baseline any other way: a snapshot that differs from what a handler would build is an
