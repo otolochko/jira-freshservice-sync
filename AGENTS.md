@@ -150,6 +150,7 @@ npm run build          # Tailwind CSS (public/tailwind.css) + browser code (publ
 npm run build:web      # Type-check src/web and bundle it with esbuild into public/assets
 npm run lint           # ESLint correctness rules (no formatting) over src/ and scripts/
 npm test               # Build, then run all node:test suites in src/tests
+npm run test:browser   # Build, then run the dashboard smoke suite in Google Chrome (src/tests/browser)
 npm run test:coverage  # Build, then run the compiled suite with Node's built-in coverage report
 npm run test:live      # Build, then run scripts/test-live.mjs against the configured live instances
 npx tsx --test src/tests/<suite>.test.ts   # Run one suite without a build

@@ -1291,7 +1291,8 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
 - **Why:** until JFSHD-126 the body had both, so every page load started two 4-second polling loops, registered every
   `$watch` twice and sent each initial request twice (the health widget refreshed about every 8 s instead of 16 s).
 - **Check:** `src/tests/dashboardBindings.test.ts` (no `x-init` on the `syncApp()` root, no `x-init` that calls
-  `init()`); in the browser, one `GET /api/session` per load and one `/api/stats` request every 4 s.
+  `init()`); `src/tests/browser/dashboardSmoke.test.ts` (one `GET /api/session` per load, each initial request once,
+  the next `/api/stats` 4 s later).
 - **Rule:** every dashboard request goes through the API client the `syncApp()` object was created with
   (`syncApp(api = createApiClient())`, `api.request(...)`). The client refuses other origins and paths outside
   `/api/`, sends the session cookie without following redirects, and after the first 401 redirects once to
@@ -1312,7 +1313,9 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
   (the login page needs it before a session exists).
 - **Why:** it must set the `light`/`dark` class before the first paint; a deferred or module script lets light mode
   flash dark.
-- **Check:** `src/tests/dashboardAssets.test.ts`, `src/tests/sessionAuth.test.ts` (served without a session).
+- **Check:** `src/tests/dashboardAssets.test.ts`, `src/tests/sessionAuth.test.ts` (served without a session),
+  `src/tests/browser/dashboardSmoke.test.ts` (the `light` class, not `dark`, on `<html>` when `<body>` is parsed, on
+  `/login` and `/`).
 - **Rule:** browser code lives in `src/web` and is built by `npm run build:web` (`scripts/build-web.mjs`) into the
   generated, git- and docker-ignored `public/assets`. `src/web` is excluded from both `tsconfig.json` and
   `tsconfig.build.json` (the build config replaces `exclude`, it does not extend it), has its own
@@ -1353,11 +1356,17 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
   string `:style` or `setAttribute('style', …)` is blocked. Browser code sets styles through `element.style`.
 - **Why:** an inline script or style is blocked without an error the CI notices; the page just stays blank or unstyled.
 - **Check:** `src/tests/apiHardening.test.ts` (exact policy), `src/tests/dashboardAssets.test.ts` (no inline script,
-  handler, `<style>` or `style` attribute), `src/tests/dashboardCspExpressions.test.ts` (no string `:style`); in the
-  browser, no CSP violation in the console on `/login` and `/`.
+  handler, `<style>` or `style` attribute), `src/tests/dashboardCspExpressions.test.ts` (no string `:style`),
+  `src/tests/browser/dashboardSmoke.test.ts` (no `securitypolicyviolation` and no console error on any page it opens).
 - **Known remainder:** `public/sync-hub-favicon.svg` keeps its inline `<style>` (theme colours, with a dark-scheme
   override). Browsers render it as an image, where the document's CSP does not apply; only opening the file directly
   shows it unstyled, with a CSP violation.
+- **Rule:** an element shown and hidden through its `hidden` attribute (the login page's expired banner and error,
+  `src/web/login.ts`) relies on the `[hidden]` page rule of `public/tailwind.input.css`, which is `!important`.
+- **Why:** Tailwind's preflight rule for `[hidden]` has the specificity of one class, and the utilities come after
+  it, so a display utility on the same element (`flex`) wins. Until JFSHD-138 the login page showed "Your session has
+  expired" on every visit.
+- **Check:** `src/tests/browser/dashboardSmoke.test.ts` (the banner hidden on `/login`, shown with `?expired=1`).
 - **Rule:** Alpine is the CSP build (`@alpinejs/csp`, vendored as `public/vendor/alpinejs/alpine.min.js` and pinned at
   the same exact version as a devDependency). It never evaluates code: it parses each `x-*` expression with its own
   parser and resolves names only in the Alpine scope (the `x-data` components, `x-for` names, magics). An expression is
@@ -1375,7 +1384,8 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
   references a handler returns, a component member that hides an enclosing one, the registered components, a
   dropdown choice through the real evaluator, the vendored file equal to the package's `dist/cdn.min.js` and its
   README checksum), `src/tests/dashboardAssets.test.ts` (the `login-page` mark of the login page, the page rules after
-  every utility in the built stylesheet); in the browser, no `Alpine Expression Error` in the console.
+  every utility in the built stylesheet), `src/tests/browser/dashboardSmoke.test.ts` (no console warning, which is
+  where Alpine reports an `Alpine Expression Error`, and no uncaught error).
 - **Rule:** `syncApp()` (`src/web/app.ts`) builds the dashboard object from part factories with `compose()`
   (`src/web/compose.ts`), which copies property descriptors and refuses a member defined twice. Never merge parts
   with a spread, `Object.assign`, a class or a prototype; each part returns a fresh object, and `App` is an

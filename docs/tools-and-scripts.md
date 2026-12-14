@@ -11,6 +11,7 @@ This document provides a reference for the command-line scripts, verification su
   - [npm run dev](#npm-run-dev)
   - [npm run lint](#npm-run-lint)
   - [npm test](#npm-test)
+  - [npm run test:browser](#npm-run-testbrowser)
   - [npm run test:coverage](#npm-run-testcoverage)
   - [npm run test:live](#npm-run-testlive)
 - [2. Verification Test Suites](#2-verification-test-suites)
@@ -46,6 +47,7 @@ The `package.json` scripts automate the build, development, execution, and testi
     "dev": "tsx watch src/server.ts",
     "lint": "eslint .",
     "test": "npm run build && node --test dist/tests/*.test.js && node --test scripts/*.test.mjs",
+    "test:browser": "npm run build && node --test dist/tests/browser/*.test.js",
     "test:live": "npm run build && node scripts/test-live.mjs",
     "test:live:sandbox": "npm run build && node scripts/test-live.mjs --sandbox",
     "build:css": "tailwindcss -c tailwind.config.cjs -i public/tailwind.input.css -o public/tailwind.css --minify",
@@ -101,6 +103,10 @@ The `package.json` scripts automate the build, development, execution, and testi
   - Builds CSS and TypeScript, runs compiled regressions and the three verification suites in `dist/tests/*.test.js`, then the live-test helper unit tests in `scripts/*.test.mjs` (including connection selection in `live-connections.test.mjs`).
   - Uses native assertion utilities (`node:assert`) with zero heavy test runner overhead (such as Jest or Mocha).
   - The connection regressions (`connections.test.ts`, shared fixtures in `src/tests/helpers/connections.ts`) and the v1 → v2 schema upgrade cases in `schemaMigration.test.ts` are part of this run; see [Testing](testing.md#regression-suites-srctests).
+
+### `npm run test:browser`
+- **Command**: `npm run build && node --test dist/tests/browser/*.test.js`
+- **Description**: Runs the dashboard smoke suite (`src/tests/browser/dashboardSmoke.test.ts`) in Google Chrome through `playwright-core`, which downloads no browser: Chrome must be installed (the CI job `browser` uses the runner's). It starts the built server twice over a seeded temporary database, without and with a management token, and covers the parts of the dashboard browser check that need no real Jira or Freshworks ([Testing Playbook](testing-playbook.md#live-and-manual-testing)). `npm test` does not run it. To run it without a build: `node --import tsx --test src/tests/browser/dashboardSmoke.test.ts` (after `npm run build:css` and `npm run build:web`).
 
 ### `npm run test:coverage`
 - **Command**: `npm run build && node --test --experimental-test-coverage --test-coverage-exclude='dist/tests/**' dist/tests/*.test.js`

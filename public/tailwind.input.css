@@ -41,6 +41,8 @@
  * no specificity.
  */
 [x-cloak] { display: none !important; }
+/* Preflight's [hidden] rule has a utility's specificity, so a display utility (`flex`) on the element would show it. */
+[hidden]:where(:not([hidden="until-found"])) { display: none !important; }
 
 :root {
   color-scheme: light dark;
