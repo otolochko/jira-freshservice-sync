@@ -390,7 +390,7 @@ Databases created before the removal of the cosmetic rule group label keep an un
 | `resync_checks` | `INTEGER` | `NOT NULL` | `0` | Sweep active links every polling cycle, whatever the active interval in `linked_sweep` says. |
 | `polling_interval_seconds` | `INTEGER` | `NOT NULL` | `120` | Seconds between successful discovery passes. |
 | `linked_sweep` | `TEXT` | `NULL` | `NULL` | JSON `LinkedSweepConfig`; `NULL` and missing keys read as active enabled / 15 min, closed enabled / 1440 min. |
-| `created_at` | `DATETIME` | `NULL` | `CURRENT_TIMESTAMP` | Rule creation timestamp. |
+| `created_at` | `DATETIME` | `NULL` | `CURRENT_TIMESTAMP` | Rule creation timestamp, whole seconds. Rules are listed newest first (`ORDER BY created_at DESC, rowid`), and rules created in the same second keep their creation order. The dashboard, the export and each polling pass follow this order; it never decides which of several matching rules syncs a record ([Sync Engine §2](sync-engine.md#2-event-flow)). |
 | `updated_at` | `DATETIME` | `NULL` | `CURRENT_TIMESTAMP` | Rule modification timestamp. |
 
 ---

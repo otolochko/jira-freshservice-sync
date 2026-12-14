@@ -10,23 +10,32 @@ import type { SyncEngine } from '../services/sync/syncEngine.js';
 const TOKEN = 'daily-stats-token';
 let seq = 0;
 
-/** Inserts a log row with an explicit created_at (days ago, UTC, at the given hour). */
-function insert(db: AppDatabase, daysAgo: number, over: Record<string, unknown> = {}): void {
+/** Inserts a log row with an explicit created_at: noon (UTC) of `date` (`YYYY-MM-DD`). */
+function insert(db: AppDatabase, date: string, over: Record<string, unknown> = {}): void {
   const row = { status: 'SUCCESS', run_id: `run-${++seq}`, direction: null, jira_key: null, fresh_id: null, ...over };
   (db as any).db.prepare(`
     INSERT INTO sync_logs (id, trigger_source, action, status, message, created_at, run_id, attempt, direction, jira_key, fresh_id)
-    VALUES (?, 'POLLING', 'UPDATE_TICKET', ?, 'm', datetime('now', ?, 'start of day', '+12 hours'), ?, 1, ?, ?, ?)
-  `).run(`id-${++seq}`, row.status, `-${daysAgo} days`, row.run_id, row.direction, row.jira_key, row.fresh_id);
+    VALUES (?, 'POLLING', 'UPDATE_TICKET', ?, 'm', ?, ?, 1, ?, ?, ?)
+  `).run(`id-${++seq}`, row.status, `${date} 12:00:00`, row.run_id, row.direction, row.jira_key, row.fresh_id);
 }
 
 const today = () => new Date().toISOString().slice(0, 10);
+/** The date `daysAgo` days before `date` (`YYYY-MM-DD`, UTC). */
+const daysBefore = (date: string, daysAgo: number) => new Date(Date.parse(`${date}T00:00:00Z`) - daysAgo * 86_400_000).toISOString().slice(0, 10);
+/**
+ * The window ends with the day SQLite reads as today, which can differ from the day read in JavaScript when the test
+ * crosses UTC midnight. The rows above have explicit dates, and each check finds its day by date, never by index.
+ */
+const day = (days: Array<{ date: string }>, date: string) => days.find(entry => entry.date === date);
 
 test('zero-fills a contiguous window of N days, oldest first, ending today', t => {
   const db = new AppDatabase(':memory:');
   t.after(() => db.close());
+  const before = today();
   const days = db.getDailyStats(5);
+  const after = today();
   assert.equal(days.length, 5);
-  assert.equal(days[4].date, today());
+  assert.ok(days[4].date === before || days[4].date === after, `${days[4].date} is not today`);
   for (let i = 1; i < 5; i++) assert.equal(Date.parse(days[i].date) - Date.parse(days[i - 1].date), 86_400_000);
   assert.deepEqual(days[0], { date: days[0].date, runs: 0, failedRuns: 0, syncedItems: 0, syncs: 0, failedSyncs: 0, jiraToFresh: 0, freshToJira: 0 });
   assert.equal(db.getDailyStats(1).length, 1);
@@ -35,36 +44,43 @@ test('zero-fills a contiguous window of N days, oldest first, ending today', t =
 test('each metric follows its definition', t => {
   const db = new AppDatabase(':memory:');
   t.after(() => db.close());
+  const now = today();
+  const yesterday = daysBefore(now, 1);
   // Today: run A (two entries, one failed, Jira->Fresh), run B (success, Fresh->Jira), run C (skipped, no direction), run D (no entity)
-  insert(db, 0, { run_id: 'A', status: 'FAILED', direction: 'JIRA_TO_FRESH', jira_key: 'P-1' });
-  insert(db, 0, { run_id: 'A', status: 'SUCCESS', direction: 'JIRA_TO_FRESH', jira_key: 'P-1' });
-  insert(db, 0, { run_id: 'B', status: 'SUCCESS', direction: 'FRESH_TO_JIRA', fresh_id: 7 });
-  insert(db, 0, { run_id: 'C', status: 'SKIPPED', jira_key: 'P-2' });
-  insert(db, 0, { run_id: 'D', status: 'SUCCESS' });
-  insert(db, 0, { run_id: 'E', status: 'PENDING', jira_key: 'P-3', direction: 'JIRA_TO_FRESH' });
+  insert(db, now, { run_id: 'A', status: 'FAILED', direction: 'JIRA_TO_FRESH', jira_key: 'P-1' });
+  insert(db, now, { run_id: 'A', status: 'SUCCESS', direction: 'JIRA_TO_FRESH', jira_key: 'P-1' });
+  insert(db, now, { run_id: 'B', status: 'SUCCESS', direction: 'FRESH_TO_JIRA', fresh_id: 7 });
+  insert(db, now, { run_id: 'C', status: 'SKIPPED', jira_key: 'P-2' });
+  insert(db, now, { run_id: 'D', status: 'SUCCESS' });
+  insert(db, now, { run_id: 'E', status: 'PENDING', jira_key: 'P-3', direction: 'JIRA_TO_FRESH' });
   // A different entity succeeding twice in one day counts once; failures do not count as synced
-  insert(db, 1, { run_id: 'F', jira_key: 'P-9', direction: 'JIRA_TO_FRESH' });
-  insert(db, 1, { run_id: 'G', jira_key: 'P-9', direction: 'JIRA_TO_FRESH' });
-  insert(db, 1, { run_id: 'H', status: 'FAILED', jira_key: 'P-10' });
+  insert(db, yesterday, { run_id: 'F', jira_key: 'P-9', direction: 'JIRA_TO_FRESH' });
+  insert(db, yesterday, { run_id: 'G', jira_key: 'P-9', direction: 'JIRA_TO_FRESH' });
+  insert(db, yesterday, { run_id: 'H', status: 'FAILED', jira_key: 'P-10' });
 
-  const [yesterday, now] = db.getDailyStats(2);
-  assert.deepEqual(now, {
-    date: today(), runs: 5, failedRuns: 1, syncedItems: 2, syncs: 4, failedSyncs: 1, jiraToFresh: 2, freshToJira: 1
+  // Three days, so yesterday stays in the window even if UTC midnight passes before the query.
+  const days = db.getDailyStats(3);
+  assert.deepEqual(day(days, now), {
+    date: now, runs: 5, failedRuns: 1, syncedItems: 2, syncs: 4, failedSyncs: 1, jiraToFresh: 2, freshToJira: 1
   });
-  assert.deepEqual({ ...yesterday, date: undefined }, {
-    date: undefined, runs: 3, failedRuns: 1, syncedItems: 1, syncs: 3, failedSyncs: 1, jiraToFresh: 2, freshToJira: 0
+  assert.deepEqual(day(days, yesterday), {
+    date: yesterday, runs: 3, failedRuns: 1, syncedItems: 1, syncs: 3, failedSyncs: 1, jiraToFresh: 2, freshToJira: 0
   });
 });
 
 test('rows outside the window are excluded', t => {
   const db = new AppDatabase(':memory:');
   t.after(() => db.close());
-  insert(db, 3, { jira_key: 'P-1' });
-  insert(db, 2, { jira_key: 'P-2' });
-  const days = db.getDailyStats(3);
-  assert.equal(days.reduce((sum, d) => sum + d.runs, 0), 1);
-  assert.equal(days[0].runs, 1);
-  assert.equal(db.getDailyStats(4)[0].runs, 1);
+  // One run a day from four days ago to today; each window is checked against the dates it reports.
+  const base = today();
+  const dates = [4, 3, 2, 1, 0].map(daysAgo => daysBefore(base, daysAgo));
+  dates.forEach((date, i) => insert(db, date, { jira_key: `P-${i}` }));
+  for (const size of [3, 4]) {
+    const days = db.getDailyStats(size);
+    assert.equal(days[0].runs, 1, `the first day of a ${size}-day window is included`);
+    assert.equal(days.reduce((sum, d) => sum + d.runs, 0), dates.filter(date => date >= days[0].date).length,
+      `the days before a ${size}-day window are excluded`);
+  }
 });
 
 test('GET /api/stats/daily validates days and defaults to 14', async t => {

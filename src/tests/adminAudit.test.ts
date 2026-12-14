@@ -152,6 +152,9 @@ test('rule writes are audited with their revision, and the list pages and filter
   const f = await fixture();
   try {
     const save = (payload: Record<string, unknown>) => f.app.inject({ method: 'POST', url: '/api/integrations', headers: admin, payload });
+    // The day is read here and again before the date filter: SQLite stamps the rows (CURRENT_TIMESTAMP) in between,
+    // and UTC midnight can pass, so the filter spans both days.
+    const firstDay = new Date().toISOString().slice(0, 10);
     await save({ id: 'r1', jiraProjectKey: 'P', jiraIssueType: 'Task', enabled: false });
     await save({ id: 'r1', jiraProjectKey: 'P', jiraIssueType: 'Task', enabled: false, name: 'Renamed' });
     await save({ id: 'r1', jiraProjectKey: 'P', jiraIssueType: 'Task', enabled: false, name: 'Renamed' });
@@ -184,10 +187,10 @@ test('rule writes are audited with their revision, and the list pages and filter
     assert.equal((await f.audit('?actor=management-token&action=integration.delete')).body.entries.length, 1);
     assert.equal((await f.audit('?actor=session:00000000')).body.entries.length, 0);
     assert.equal((await f.audit('?action=&actor=&from=&to=')).body.entries.length, 6, 'blank filters are absent');
-    const today = new Date().toISOString().slice(0, 10);
-    assert.equal((await f.audit(`?from=${today}&to=${today}`)).body.entries.length, 6);
+    const lastDay = new Date().toISOString().slice(0, 10);
+    assert.equal((await f.audit(`?from=${firstDay}&to=${lastDay}`)).body.entries.length, 6);
     assert.equal((await f.audit('?to=2000-01-01')).body.entries.length, 0);
-    for (const query of ['?limit=0', '?limit=201', '?cursor=0', '?other=x', '?from=2026-02-30', `?from=${today}&to=2000-01-01`]) {
+    for (const query of ['?limit=0', '?limit=201', '?cursor=0', '?other=x', '?from=2026-02-30', `?from=${lastDay}&to=2000-01-01`]) {
       assert.equal((await f.audit(query)).status, 400, query);
     }
   } finally { await f.close(); }

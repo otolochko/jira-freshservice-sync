@@ -319,6 +319,8 @@ export interface IntegrationRule {
 }
 ```
 
+Scopes of rules may overlap, but no rule takes precedence: when several enabled rules match a new record, the first rule whose job creates the counterpart keeps it, and the others skip it ([Sync Engine §2](sync-engine.md#2-event-flow)). Give such rules disjoint scopes when a record must reach a particular rule.
+
 ### 3.0 Connections (`jiraConnectionId`, `freshConnectionId`)
 Each rule references one [Jira connection](#21-connections) and one [Freshworks connection](#22-freshworks-connection-type-fresh) by ID (columns `jira_connection_id`, `fresh_connection_id`). `null` or absent means unassigned.
 

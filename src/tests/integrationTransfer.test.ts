@@ -132,7 +132,8 @@ test('export never contains id or timestamps, and an empty database exports an e
 test('single export returns one rule with a slugged filename; unknown id is 404; /export is not shadowed by /:id', async () => {
   const f = await fixture();
   try {
-    const [first] = await seed(f);
+    // By name: the seeded rules list newest first by created_at (whole seconds), so their order is not fixed.
+    const first = (await seed(f)).find(rule => rule.name === richRules[0].name)!;
     const res = await f.app.inject({ url: `/api/integrations/${first.id}/export`, headers: admin });
     assert.equal(res.statusCode, 200);
     assert.match(String(res.headers['content-disposition']), /^attachment; filename="sync-hub-integration-service-desk-incidents-\d{4}-\d{2}-\d{2}\.json"$/);

@@ -157,6 +157,8 @@ function rateLimitFixture(jiraOfB: string) {
   });
   db.saveIntegration(baseRule('A', 'jira-a'));
   db.saveIntegration(baseRule('B', jiraOfB));
+  // getAllIntegrations lists newest first by created_at, which has whole seconds: pin it to make 'A' come first.
+  (db as any).db.prepare("UPDATE integrations SET created_at = '2030-01-01 00:00:00' WHERE id = 'A'").run();
   const past = (sec: number) => new Date(Date.now() - sec * 1000).toISOString();
   db.pushQueueJob({ id: 'qA', type: 'POLL_SYNC', payload: { integrationId: 'A', direction: 'JIRA_TO_FRESH', jiraKey: 'A-1' }, maxAttempts: 3, scheduledAt: past(2) });
   db.pushQueueJob({ id: 'qB', type: 'POLL_SYNC', payload: { integrationId: 'B', direction: 'JIRA_TO_FRESH', jiraKey: 'B-1' }, maxAttempts: 3, scheduledAt: past(1) });
@@ -241,7 +243,7 @@ function unreadableConnectionFixture(config: string) {
   });
   db.saveIntegration(baseRule('older', 'jira-ok'));
   db.saveIntegration(baseRule('newer', 'jira-bad'));
-  // getAllIntegrations orders by created_at (second resolution) without a tiebreak: make 'newer' come first.
+  // getAllIntegrations lists newest first by created_at, which has whole seconds: pin it to make 'newer' come first.
   raw.prepare("UPDATE integrations SET created_at = '2030-01-01 00:00:00' WHERE id = 'newer'").run();
   const polled: string[] = [];
   const clients = engine.getClients('older')!;
