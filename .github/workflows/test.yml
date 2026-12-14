@@ -25,25 +25,6 @@ jobs:
       - run: npm audit --omit=dev --audit-level=high
       - run: npm test
 
-      - name: Publish platform test results to AIO Tests
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && !cancelled()
-        env:
-          AIO_TESTS_API_TOKEN: ${{ secrets.AIO_TESTS_API_TOKEN }}
-          AIO_API_URL: ${{ vars.AIO_API_URL }}
-          AIO_PROJECT_KEY: ${{ vars.AIO_PROJECT_KEY }}
-          AIO_FRESHDESK_CYCLE: ${{ vars.AIO_FRESHDESK_CYCLE }}
-          AIO_FRESHSERVICE_CYCLE: ${{ vars.AIO_FRESHSERVICE_CYCLE }}
-        run: |
-          if [ -z "$AIO_TESTS_API_TOKEN" ]; then
-            echo 'AIO token is not configured, skipping result upload.'
-            exit 0
-          fi
-          test -n "$AIO_API_URL" && test -n "$AIO_PROJECT_KEY" && test -n "$AIO_FRESHDESK_CYCLE" && test -n "$AIO_FRESHSERVICE_CYCLE"
-          status=0
-          node scripts/aio-report.mjs offline freshdesk "$AIO_FRESHDESK_CYCLE" || status=1
-          node scripts/aio-report.mjs offline freshservice "$AIO_FRESHSERVICE_CYCLE" || status=1
-          exit "$status"
-
   docker:
     runs-on: ubuntu-latest
     steps:

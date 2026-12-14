@@ -14,8 +14,6 @@ Run commands from the repository root. Use the Node.js version in [`.nvmrc`](../
 | `npm test` | Builds Tailwind and TypeScript, runs `dist/tests/*.test.js`, then `scripts/*.test.mjs`. The second stage does not run if the first fails. |
 | `npm run test:freshdesk` | Runs the offline Jira–Freshdesk scenarios. |
 | `npm run test:freshservice` | Runs the offline Jira–Freshservice scenarios. |
-| `npm run test:aio -- offline freshdesk <cycle-key>` | Runs the Freshdesk offline suite and imports its results into AIO Tests. Use `freshservice` for the other platform. |
-| `npm run test:aio -- live <path-to-run.json> <cycle-key>` | Imports a completed live runner report into AIO Tests. |
 | `npm run lint` | Checks ESLint rules, including promise handling. |
 | `node --import tsx --test src/tests/commentEdits.test.ts` | Quickly runs one source TypeScript suite. Run `npm test` to check types and compiled code. |
 | `node --enable-source-maps --test --test-name-pattern='missing' dist/tests/commentEdits.test.js` | Runs selected scenarios after `npm run build` and reports positions in the source TypeScript. |
@@ -24,16 +22,6 @@ Run commands from the repository root. Use the Node.js version in [`.nvmrc`](../
 | `node scripts/test-live.mjs --list` | Lists live scenarios without reading credentials or contacting providers. |
 
 Automated tests use fake providers, in-memory SQLite or temporary files. `requestTargets.test.ts` and `serverLifecycle.test.ts` open ephemeral TCP ports on `127.0.0.1`. If the environment returns `listen EPERM`, repeat the full run in an environment with loopback access. To isolate a flaky test, repeat its file and then the full suite. `--test-concurrency=1` can help distinguish a timing or shared-state problem from a stable regression.
-
-## AIO Tests reporting
-
-Set `AIO_TESTS_API_TOKEN`, `AIO_API_URL` and `AIO_PROJECT_KEY` in the environment or the ignored `.env.live-test` file. Use the regional API URL shown under AIO Tests **My Settings → API Token**, including `/aio-tcms/api/v1`. The AIO token is separate from Jira and Freshworks credentials.
-
-The import commands require an existing cycle key. The first import creates missing cases and subsequent imports add runs to the same cases using platform-specific automation keys. Renaming a test changes its automation key and may create a new case. The offline command runs the suite and imports its results even when tests fail. It exits nonzero for a failed test or incomplete import.
-
-The live runner writes `run.json` under `.artifacts/live-tests/<run>/`. Pass that file to the live import command after the run finishes. Live imports preserve each check's passed, failed or skipped status and add an overall result. Provider IDs, error details and local artifact paths stay in the local report. AIO may display skipped results as **Not Run**. Each import creates new runs, so avoid reimporting the same report unless another execution record is intended.
-
-The GitHub Actions workflow can publish the two offline suites on pushes to `main`. Configure the repository secret `AIO_TESTS_API_TOKEN` and repository variables `AIO_API_URL`, `AIO_PROJECT_KEY`, `AIO_FRESHDESK_CYCLE` and `AIO_FRESHSERVICE_CYCLE`. If the token is absent, the upload step skips. Pull requests never receive or use the token. The live runner remains an explicit sandbox operation and is imported separately.
 
 [GitHub Actions](../.github/workflows/test.yml) checks pull requests and pushes to `main` with dependency installation, lint, `npm audit --omit=dev --audit-level=high` and `npm test`. A separate job builds the Docker image and waits for the container health check. Measure coverage locally with the separate command. The standard report covers execution in Node.js test processes. `src/server.ts` runs in a separate child process, and dashboard JavaScript runs in VM tests. The report also excludes `scripts/*.test.mjs`.
 
