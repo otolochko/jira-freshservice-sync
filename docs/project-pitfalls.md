@@ -45,6 +45,12 @@ current remote state with that baseline via `normalizeDescription` / `fieldsChan
 - **Check:** a test that runs A→B, then polls B→A, then A→B with fake providers that rewrite the
   content, and asserts no writes and no new attachments on the second round. Live: after a scenario,
   wait 2–3 poll cycles; `sync_logs` must show only `SKIPPED … No field changes`.
+- **A process that dies between a field write and the link save (JFSHD-153):** the written side then carries a change
+  no baseline knows. The rerun of the job finds the target already equal and writes nothing; the next poll of the
+  written side takes that write for an edit and copies the same value back once, after which both baselines match.
+  That is one redundant write of the current value, never of the old one. Check:
+  `src/tests/concurrentOperations.test.ts` (the process killed after Jira or Freshworks accepted an update, then
+  started again over the same database file).
 - **Manual link (JFSHD-108):** a pair linked without a sync gets its baselines from the records as read,
   built by `buildJiraBaseline` / `buildFreshBaseline` (`linkSnapshots.ts`), the builders both handlers use.
   Never build a manual baseline any other way: a snapshot that differs from what a handler would build is an
@@ -549,6 +555,10 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
   unset until reconciliation. When the saved baseline is missing, pause automated field writes in
   both directions and require explicit direction selection through manual sync. Rebuilding that
   baseline from the current Freshworks ticket can turn a newer source edit into a false conflict.
+  - **Check:** `src/tests/concurrentOperations.test.ts` takes the recovery through a restart (JFSHD-153): the process is
+    killed once the provider stored the record (a discovery job in both directions, a migration item), the database
+    file is opened again, and the rerun links the record by its marker without a second create. An unlinked target
+    discovered before its source job reruns waits (`guardPendingCreationTarget`) and creates nothing.
 - **Recovering the initial Jira status:** use Jira issue history to distinguish workflow defaults from
   later transitions. Status names vary by workflow and language. Preserve a detected Jira status
   change. If history is unavailable, leave the status unchanged on both sides and log the skipped
@@ -763,7 +773,10 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
     also shrinks what one cycle reads inside the direction budget (oversized windows need Bulk Migration).
   - **Check:** `src/tests/polling.test.ts` (the two JFSHD-148 tests run the real client on the offset fallback with
     one issue per page: both issues queued and the checkpoint advanced; a total that is never reached keeps the
-    checkpoint and the queued work). `linkReconciler.ts` (`jiraPass`) follows the same rule.
+    checkpoint and the queued work; JFSHD-153: the Cloud cursor with a short page that carries a token and with an
+    empty page that is not the last, a Freshworks listing and a queue write that fail on a later page).
+    `src/tests/migrationEngine.test.ts` (a migration on the offset fallback with one issue per page).
+    `linkReconciler.ts` (`jiraPass`) follows the same rule.
 - **A page and a checkpoint belong to the connection they were read from (JFSHD-147):** `isActive` in
   `pollingService.ts`, checked after every provider await, also requires that the rule still reads the direction's
   source side from the connection the cycle polls; the enqueue and `completePollingCycle` follow it with no `await`
@@ -785,6 +798,17 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
     their failed jobs) before moving it.
   - **Check:** `src/tests/pollingConnectionChange.test.ts` (both directions, the second direction of a bidirectional
     pass and its checkpoint, a rule disabled, cleared or deleted during another rule's request, a move between pages, a late failure, the save's deletions, a first assignment, the route).
+    `src/tests/concurrentOperations.test.ts` (through the route with a real worker: a move refused while a job of the
+    rule runs deletes nothing; a waiting job of the side that did not move runs through the new connection, and its
+    pair belongs to it).
+- **`isActive` covers only what a queued job cannot check again (JFSHD-153):** the connection, the direction and the
+  enabled flag. A change of the rule's scope during a request (Jira project or issue type, Freshworks routing) is not
+  checked there: the page is filtered and queued with the rule as the cycle read it, and the handler applies the rule
+  as stored when the job runs (both handlers match an unlinked record against the current rule), so the job completes
+  without creating anything. Never let a handler trust that a queued record is in the rule's scope.
+  - **Check:** `src/tests/concurrentOperations.test.ts` (the project and the routing changed during the request; the
+    direction changed or the rule disabled during it: nothing queued, the checkpoint kept, the window read again
+    once the rule polls that direction).
 
 ## 9. Freshworks → Jira field values are shaped by the Jira field schema
 
@@ -2621,7 +2645,8 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
   `MANUAL_SYNC`). Every start maps the `0`/`1` of older builds to the tiers and backfills `integration_id`
   (docs/database.md, `queue_jobs`).
 - **Rule:** the worker claims with `claimNextJob(fairness)`. PENDING rows whose `dedup_key` belongs to a running job are
-  skipped, so a record's follow-up waits for its run instead of contending for its lock. The background tiers
+  skipped, so a record's follow-up waits for its run instead of contending for its lock. A `MANUAL_SYNC` job has no
+  dedup key, so it can be claimed next to a discovery job of the same record; the record locks below serialize them. The background tiers
   (`RESYNC`, `SWEEP`) are skipped while `maxBackground` (N − 1, only with N ≥ 2) of them run. Within the most urgent
   tier that has an eligible due job, each `integration_id` (NULL is a group of its own) offers its oldest job, and the
   winner is the integration with the fewest running jobs, then the one claimed least recently (`lastClaimed`, never
@@ -2712,7 +2737,9 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
   fairness rules), `src/tests/queueFairness.test.ts` (tiers, claim order, upgrade), `src/tests/staleSourceRead.test.ts`
   (read guards, the id lock across same-site connections), `src/tests/missingRemoteProbe.test.ts` (saves of copies
   read before the mark or the clear), `src/tests/serverLifecycle.test.ts` (QUEUE_CONCURRENCY wiring, shutdown order),
-  `src/tests/queuePriority.test.ts`, `src/tests/lockRelease.test.ts`.
+  `src/tests/queuePriority.test.ts`, `src/tests/lockRelease.test.ts`, `src/tests/concurrentOperations.test.ts` (real
+  engine and worker with two slots: a manual and a discovery job of one unlinked record, a migration item and a
+  discovery job in either order, both directions of one pair; one counterpart, no attempt used, no echo).
 
 ## 36. Text templates and the labels ⟷ tags merge
 
