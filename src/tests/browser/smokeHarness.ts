@@ -41,7 +41,10 @@ export class ServerProcess {
     child.stderr!.on('data', onData);
   }
 
-  /** Starts the server over `dbFile` (copied into its own directory) and waits until it listens. */
+  /**
+   * Starts the server over `dbFile` (copied into its own directory) and waits until it listens. A server that exits
+   * or does not listen within 20 s is killed and its directory removed before the error is thrown.
+   */
   static async start(dbFile: string, extraEnv: Record<string, string>): Promise<ServerProcess> {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'sync-smoke-server-'));
     fs.copyFileSync(dbFile, path.join(dir, 'sync.db'));
@@ -51,11 +54,16 @@ export class ServerProcess {
     const child = spawn(process.execPath, [...nodeArgs, entry], { cwd: dir, env, stdio: ['ignore', 'pipe', 'pipe'] });
     const server = new ServerProcess(child, dir, `http://127.0.0.1:${port}`);
     const deadline = Date.now() + 20_000;
-    for (;;) {
-      if (child.exitCode !== null) throw new Error(`server exited before listening:\n${server.output}`);
-      if (Date.now() > deadline) throw new Error(`server did not listen within 20 s:\n${server.output}`);
-      try { if ((await fetch(server.base + '/api/health')).ok) return server; } catch (_e) { /* not listening yet */ }
-      await new Promise(resolve => setTimeout(resolve, 100));
+    try {
+      for (;;) {
+        if (child.exitCode !== null || child.signalCode !== null) throw new Error(`server exited before listening:\n${server.output}`);
+        if (Date.now() > deadline) throw new Error(`server did not listen within 20 s:\n${server.output}`);
+        try { if ((await fetch(server.base + '/api/health')).ok) return server; } catch (_e) { /* not listening yet */ }
+        await new Promise(resolve => setTimeout(resolve, 100));
+      }
+    } catch (error) {
+      await server.dispose();
+      throw error;
     }
   }
 
@@ -95,13 +103,18 @@ export class SmokePage {
 
   static async open(base: string, options: { colorScheme: 'light' | 'dark' }): Promise<SmokePage> {
     const browser = await chromium.launch({ channel: 'chrome', headless: true });
-    const context = await browser.newContext({ viewport: { width: 1280, height: 900 }, locale: 'en-US', timezoneId: 'UTC',
-      colorScheme: options.colorScheme, reducedMotion: 'reduce', serviceWorkers: 'block' });
-    context.setDefaultTimeout(8_000);
-    const page = await context.newPage();
-    const smoke = new SmokePage(browser, context, page, base);
-    await smoke.watch();
-    return smoke;
+    try {
+      const context = await browser.newContext({ viewport: { width: 1280, height: 900 }, locale: 'en-US', timezoneId: 'UTC',
+        colorScheme: options.colorScheme, reducedMotion: 'reduce', serviceWorkers: 'block' });
+      context.setDefaultTimeout(8_000);
+      const page = await context.newPage();
+      const smoke = new SmokePage(browser, context, page, base);
+      await smoke.watch();
+      return smoke;
+    } catch (error) {
+      await browser.close().catch(() => {});
+      throw error;
+    }
   }
 
   private async watch(): Promise<void> {

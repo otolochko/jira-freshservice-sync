@@ -46,7 +46,7 @@ The `package.json` scripts automate the build, development, execution, and testi
     "start": "node dist/server.js",
     "dev": "tsx watch src/server.ts",
     "lint": "eslint .",
-"    "test": "npm run build && node --test dist/tests/*.test.js && node --test scripts/*.test.mjs",
+    "test": "npm run build && node --test dist/tests/*.test.js && node --test scripts/*.test.mjs",
     "test:browser": "npm run build && node --test dist/tests/browser/*.test.js",
     "test:live": "npm run build && node scripts/test-live.mjs",
     "test:live:sandbox": "npm run build && node scripts/test-live.mjs --sandbox",

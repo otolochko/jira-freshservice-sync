@@ -405,10 +405,11 @@ test('dashboard smoke with a token: sign-in, expired session and credentials tha
   });
 
   await smoke.step(t, 'Log out returns to /login without the expired banner', async () => {
-    await smoke.userAction([/^POST \/api\/logout$/], async () => {
+    const sent = await smoke.userAction([/^POST \/api\/logout$/], async () => {
       await d.sidebar.getByRole('button', { name: 'Log out' }).click();
       await page.waitForURL(url => new URL(url).pathname === '/login');
     });
+    assert.deepEqual(sent, ['POST /api/logout'], 'Log out ends the session on the server');
     assert.equal(await page.locator('#expired-banner').isVisible(), false);
   });
 
