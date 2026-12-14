@@ -518,6 +518,8 @@ export class AppDatabase {
       updated_at = CURRENT_TIMESTAMP WHERE status = 'RUNNING'`)
       .run(JSON.stringify(['Link reconcile interrupted by server restart; run it again before enabling the rule']),
         JSON.stringify(['Migration interrupted by server restart; start a new migration to resume.']));
+    // A task being cancelled was asked to stop, and its last operation ended with the process.
+    this.db.prepare("UPDATE migration_tasks SET status = 'CANCELLED', updated_at = CURRENT_TIMESTAMP WHERE status = 'CANCELLING'").run();
   }
 
   /** Preserve identifiable pre-upgrade in-flight attempts before queue recovery can retry them. */
@@ -1536,11 +1538,14 @@ export class AppDatabase {
     return Boolean(this.db.prepare('SELECT 1 FROM creation_intents WHERE integration_id = ? AND rejected = 0 LIMIT 1').get(integrationId));
   }
 
-  /** Whether a queue job of the integration is PROCESSING or one of its historical migrations is RUNNING. */
+  /**
+   * Whether a queue job of the integration is PROCESSING or one of its migration tasks is RUNNING or CANCELLING (a
+   * cancelled task's current provider operation still runs until the task writes its final status).
+   */
   integrationIsBusy(integrationId: string): boolean {
     const owned = `json_extract(CASE WHEN json_valid(payload) THEN payload ELSE '{}' END, '$.integrationId') = ?`;
     return Boolean(this.db.prepare(`SELECT 1 FROM queue_jobs WHERE status = 'PROCESSING' AND ${owned} LIMIT 1`).get(integrationId)
-      || this.db.prepare(`SELECT 1 FROM migration_tasks WHERE integration_id = ? AND status = 'RUNNING' LIMIT 1`).get(integrationId));
+      || this.db.prepare(`SELECT 1 FROM migration_tasks WHERE integration_id = ? AND status IN ('RUNNING', 'CANCELLING') LIMIT 1`).get(integrationId));
   }
 
   private upsertIntegration(rule: IntegrationRule): void {
@@ -3330,13 +3335,25 @@ export class AppDatabase {
     }));
   }
 
+  /** Whether a migration task (either kind) of the integration is RUNNING or CANCELLING, that is, not stopped yet. */
   hasRunningMigration(integrationId: string): boolean {
-    return Boolean(this.db.prepare("SELECT 1 FROM migration_tasks WHERE integration_id = ? AND status = 'RUNNING' LIMIT 1").get(integrationId));
+    return Boolean(this.db.prepare("SELECT 1 FROM migration_tasks WHERE integration_id = ? AND status IN ('RUNNING', 'CANCELLING') LIMIT 1").get(integrationId));
   }
 
-  /** Whether a link reconcile (a RECONCILE migration task) of the integration is RUNNING; the rule must not be enabled then. */
+  /**
+   * Whether a link reconcile (a RECONCILE migration task) of the integration is RUNNING or CANCELLING; the rule must not
+   * be enabled then.
+   */
   hasRunningReconcile(integrationId: string): boolean {
-    return Boolean(this.db.prepare("SELECT 1 FROM migration_tasks WHERE integration_id = ? AND kind = 'RECONCILE' AND status = 'RUNNING' LIMIT 1").get(integrationId));
+    return Boolean(this.db.prepare("SELECT 1 FROM migration_tasks WHERE integration_id = ? AND kind = 'RECONCILE' AND status IN ('RUNNING', 'CANCELLING') LIMIT 1").get(integrationId));
+  }
+
+  /**
+   * Marks a RUNNING migration task CANCELLING, never a task with a final status; the run writes CANCELLED when its current
+   * operation ends. Returns whether the row changed.
+   */
+  markMigrationCancelling(id: string): boolean {
+    return this.db.prepare("UPDATE migration_tasks SET status = 'CANCELLING', updated_at = CURRENT_TIMESTAMP WHERE id = ? AND status = 'RUNNING'").run(id).changes > 0;
   }
 
   /**
@@ -3363,11 +3380,12 @@ export class AppDatabase {
     return new Set(rows.map(row => `${String(row.jira_key).toUpperCase()}|${Number(row.fresh_id)}`));
   }
 
+  /** Deletes a migration task row unless it is RUNNING or CANCELLING (both answer 'RUNNING': the task has not stopped). */
   deleteMigrationTask(id: string): 'NOT_FOUND' | 'RUNNING' | 'DELETED' {
     return this.db.transaction(() => {
       const row = this.db.prepare('SELECT status FROM migration_tasks WHERE id = ?').get(id) as { status: string } | undefined;
       if (!row) return 'NOT_FOUND';
-      if (row.status === 'RUNNING') return 'RUNNING';
+      if (row.status === 'RUNNING' || row.status === 'CANCELLING') return 'RUNNING';
       this.db.prepare('DELETE FROM migration_tasks WHERE id = ?').run(id);
       return 'DELETED';
     })();

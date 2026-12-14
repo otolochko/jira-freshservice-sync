@@ -345,7 +345,7 @@ test('saving a rule enabled while its reconcile runs is refused; disabled saves 
     task('RECONCILE', 'RUNNING');
     const refused = await save(true);
     assert.equal(refused.statusCode, 409);
-    assert.equal(refused.json().error, 'A link reconcile is running for this rule; wait for it to finish or cancel it before enabling the rule');
+    assert.equal(refused.json().error, 'A link reconcile is running or being cancelled for this rule; wait for it to stop (cancel it if it is running) before enabling the rule');
     assert.equal(f.db.getIntegration('rule-1')!.enabled, false);
     assert.equal((await save(false)).statusCode, 200);
     f.rows.prepare("UPDATE migration_tasks SET status = 'CANCELLED'").run();
@@ -1054,6 +1054,67 @@ test('a cancelled reconcile stops between candidates and ends CANCELLED', async 
     assert.deepEqual(f.links(), [], 'TEST-2 was never reached');
     assert.equal(f.reconcileLogs().at(-1).message, 'Link reconcile cancelled: 0 linked, 0 need review, 1 without evidence');
     assertNoWrites(f);
+  } finally {
+    await f.close();
+  }
+});
+
+test('a cancelled reconcile keeps the rule from being enabled until the record in flight is done (JFSHD-152)', async t => {
+  const f = await createFixture(t);
+  try {
+    f.world.issue('TEST-1');
+    f.world.issue('TEST-2');
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    let entered!: () => void;
+    const reading = new Promise<void>(resolve => { entered = resolve; });
+    f.world.hooks.getComments = async key => {
+      if (key === 'TEST-1') { entered(); await gate; }
+    };
+    const enable = () => f.call('POST', '/api/integrations', { ...f.db.getIntegration('rule-1'), enabled: true });
+    const res = await f.reconcile({ since: SINCE });
+    assert.equal(res.statusCode, 202);
+    const taskId = res.json().task.id;
+    await reading;
+    assert.equal((await f.call('POST', `/api/migration/cancel/${taskId}`)).statusCode, 200);
+    assert.equal(f.db.getMigrationTask(taskId)!.status, 'CANCELLING');
+    const refused = await enable();
+    assert.equal(refused.statusCode, 409);
+    assert.equal(refused.json().error, 'A link reconcile is running or being cancelled for this rule; wait for it to stop (cancel it if it is running) before enabling the rule');
+    assert.equal(f.db.getIntegration('rule-1')!.enabled, false);
+    assert.equal((await f.call('POST', `/api/migration/cancel/${taskId}`)).statusCode, 404, 'a second cancel finds nothing running');
+    assert.equal((await f.reconcile({ since: SINCE })).statusCode, 409, 'no second task of the rule while it drains');
+
+    release();
+    await f.settle();
+    assert.equal(f.db.getMigrationTask(taskId)!.status, 'CANCELLED');
+    assert.equal(f.reconcileLogs().at(-1).message, 'Link reconcile cancelled: 0 linked, 0 need review, 1 without evidence');
+    assert.equal((await enable()).statusCode, 200);
+    assert.equal(f.db.getIntegration('rule-1')!.enabled, true);
+    assertNoWrites(f);
+  } finally {
+    await f.close();
+  }
+});
+
+test('a cancel that arrives after the reconcile wrote its final status leaves that status (JFSHD-152)', async t => {
+  const f = await createFixture(t);
+  try {
+    f.world.issue('TEST-1');
+    const addLog = f.db.addLog.bind(f.db);
+    const cancels: boolean[] = [];
+    // The reconcile is still registered as running here: its final save is done, its cleanup not yet.
+    t.mock.method(f.db, 'addLog', (entry: Parameters<AppDatabase['addLog']>[0]) => {
+      addLog(entry);
+      if (entry.message.startsWith('Link reconcile finished')) {
+        for (const id of [...(f.migration as any).runningTasks]) cancels.push(f.migration.cancelMigration(id));
+      }
+    });
+    const task = await f.run();
+    assert.deepEqual(cancels, [true]);
+    assert.equal(task.status, 'COMPLETED');
+    assert.equal(f.db.markMigrationCancelling(task.id), false);
+    assert.equal(f.db.getMigrationTask(task.id)!.status, 'COMPLETED');
   } finally {
     await f.close();
   }

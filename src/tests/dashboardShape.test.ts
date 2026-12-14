@@ -59,7 +59,7 @@ const METHODS = [
   'filteredMigrationDiagnostics', 'filteredMigrationErrors', 'forgetExpandedLink', 'formatBackupSize', 'formatDate', 'formatPollingInterval', 'formatSweepInterval', 'freshAgentCaption', 'freshAgentLabel',
   'getAvailableFreshStatuses', 'getAvailableJiraPriorities', 'getAvailableJiraStatuses', 'getFreshFieldLabel', 'getIntegrationName', 'getJiraFieldLabel',
   'getJiraProjectLabel', 'handleImportFileUpload', 'healthAgo', 'healthAreaLabel', 'healthAreaTab',
-  'importExternalConfig', 'inboxResolveBusy', 'inboxResolveError', 'inboxResolveSending', 'inboxResolveTarget', 'init', 'isFilterGroup', 'isUnknownValueOption', 'isWizardDirty', 'isWorkingDay', 'itemEntries', 'itemMeta', 'jiraProjectName', 'jiraUserCaption', 'jiraUserLabel', 'leaveInboxPage',
+  'importExternalConfig', 'inboxResolveBusy', 'inboxResolveError', 'inboxResolveSending', 'inboxResolveTarget', 'init', 'isFilterGroup', 'isMigrationTaskActive', 'isUnknownValueOption', 'isWizardDirty', 'isWorkingDay', 'itemEntries', 'itemMeta', 'jiraProjectName', 'jiraUserCaption', 'jiraUserLabel', 'leaveInboxPage',
   'leaveLinksPage', 'leaveQueuePage', 'linkDetailsMoreRuns', 'linkDetailsRuns', 'linkDetailsShown', 'linkDetailsSide', 'linkFormDirections', 'linkPendingText', 'linkPreviewRecord', 'linkPushBusy', 'linkPushDelay', 'linkPushFinished',
   'linkPushLabel', 'linkPushOptions', 'linkPushOutcome', 'linkPushText', 'linkPushToneClass', 'linkResyncOffered', 'linkRunMeta', 'linkSideText', 'linkStateClass', 'linkStateLabel', 'linkSubtaskButton', 'linkSubtaskText',
   'linkToneClass', 'linksPage', 'loadJiraCreateMeta', 'loadJiraProjectDetails', 'loadMigrationTaskIntoForm', 'loadOlderAdminAudit', 'loadOlderLogs', 'loadOlderRuleHistory', 'loadRuleTemplates',

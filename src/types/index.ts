@@ -701,7 +701,8 @@ export interface MigrationTask {
   processedItems: number;
   successItems: number;
   failedItems: number;
-  status: 'QUEUED' | 'RUNNING' | 'COMPLETED' | 'FAILED' | 'CANCELLED';
+  /** CANCELLING: cancelled, while its current provider operation still runs; the run then writes CANCELLED. */
+  status: 'QUEUED' | 'RUNNING' | 'CANCELLING' | 'COMPLETED' | 'FAILED' | 'CANCELLED';
   errors?: string[];
   diagnostics?: MigrationItemDiagnostic[];
   createdAt: string;

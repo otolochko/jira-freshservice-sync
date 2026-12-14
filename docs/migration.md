@@ -63,7 +63,7 @@ A migration runs for one integration and uses that integration's Jira and Freshw
      - `processed_items`: Total items processed so far.
      - `success_items`: Count of handlers reporting a successful sync (may include auxiliary work with unchanged fields).
      - `failed_items`: Count of items that raised errors.
-     - `status`: Current state (`QUEUED`, `RUNNING`, `COMPLETED`, `FAILED`, `CANCELLED`).
+     - `status`: Current state (`QUEUED`, `RUNNING`, `CANCELLING`, `COMPLETED`, `FAILED`, `CANCELLED`). `CANCELLING` is a cancelled task whose item sync in flight has not ended yet.
      - `errors`: Rolling log of the last 50 failure errors (`[key]: [message]`).
    - If the item count cannot be obtained at start, the migration still runs: `totalItems` stays 0, the first entry of `errors` is `Item count unavailable: <message>`, and the start log says the count is unavailable.
    - Synchronizes execution events into the `sync_logs` table (Activity logs tab) upon task startup, completion, or unexpected batch failure for end-to-end auditability.
@@ -73,7 +73,7 @@ A migration runs for one integration and uses that integration's Jira and Freshw
    - Item syncs and page fetches are retried up to 2 more times on transient errors (gateway outages, network errors, or `Sync already in progress` lock contention), waiting the classifier delay capped at 60 s (5 s for lock contention); cancelling the task stops further retries. For Freshworks → Jira items, lock contention also covers a ticket that a queue job wrote while the item read it (`RecordBusyError`, same message prefix); Jira → Freshworks items use the issue objects of the search page, which can be minutes old, and are not checked against writes made since ([Project Pitfalls §35](project-pitfalls.md)). The queue worker runs up to `QUEUE_CONCURRENCY` jobs (default 3) next to the migration, so items meet contention more often than with one queue job at a time; an item that still meets it after the two retries fails and is listed in the task errors (sync it again with a manual sync, or let polling pick it up when it changes). HTTP 429 is handled differently: it pauses the site of the connection it came from (both connections of the integration for an untagged item error), shared with the queue worker and polling (`Retry-After`, capped at 15 minutes); migration waits it out and retries without consuming an attempt, and a pause set by the queue or polling likewise holds migration before its next call to that connection (page fetches wait only for the connection they call, item syncs for both). The wait is sliced into 1 s sleeps, so cancelling or shutting down is not delayed by it. Other errors (e.g. 400/404) are not retried, and these retries are separate from the queue retry policy. Errors are caught per issue/ticket, recorded with item identifiers (e.g. `DEMO-123: Request timeout`), and appended to the task error list.
    - Skipped entities count toward `processed_items` but not `success_items` or `failed_items`; skipped count can be derived as `processedItems - successItems - failedItems`.
    - The task status transitions to `COMPLETED` once all pages are processed, even if individual item failures occurred. A listing/page failure marks the overall task `FAILED`.
-   - Shutdown cancels further items and waits for current operations. A crash/restart marks interrupted `RUNNING` tasks `FAILED`; start a new migration to continue. There is no persisted pagination checkpoint resume.
+   - Shutdown cancels further items and waits for current operations. A crash/restart marks interrupted `RUNNING` tasks `FAILED` (start a new migration to continue) and `CANCELLING` tasks `CANCELLED`. There is no persisted pagination checkpoint resume.
 
 5. **Item Execution Diagnostics & Skip Reason Transparency**:
    - Each item inspected during migration records structured item diagnostics (`MigrationItemDiagnostic`: `{ itemKey, status, reason, timestamp }`) stored in `migration_tasks.diagnostics`.
@@ -89,8 +89,8 @@ A migration runs for one integration and uses that integration's Jira and Freshw
      - Full item search, filter tabs (`All`, `Synced`, `Skipped`, `Failed`), and one-click JSON clipboard export are available.
 
 6. **Task Cancellation & History Management**:
-   - Running tasks can be aborted dynamically via the cancellation API or engine method.
-   - Cancel and wait for in-flight work before individually deleting task history. Finished tasks can be individually deleted (`DELETE /api/migration/tasks/:id`) or bulk-cleared (`POST /api/migration/clear`) directly from the UI or REST API.
+   - Running tasks can be aborted dynamically via the cancellation API or engine method. A cancel makes no further provider call, but the item whose sync already began finishes it with all its writes: the task is `CANCELLING` until then and `CANCELLED` after (JFSHD-152). A `CANCELLING` task still counts as running: its rule cannot be deleted or change connections, no other migration or reconcile of the rule starts, and the task cannot be deleted or cleared.
+   - Cancel and wait for the task to turn `CANCELLED` before individually deleting task history. Finished tasks can be individually deleted (`DELETE /api/migration/tasks/:id`) or bulk-cleared (`POST /api/migration/clear`) directly from the UI or REST API.
 
 7. **Direction & Custom Querying**:
    - **`JIRA_TO_FRESH`**:
@@ -213,7 +213,7 @@ Retrieves up to the 50 most recent migration tasks and their current progress st
   ```
 
 ### 2.4. Cancel Migration Task
-Stops an in-progress background migration task.
+Stops an in-progress background migration task: no further provider call starts, and the task is `CANCELLING` until the item sync in flight ends, then `CANCELLED`. A task that is not running in this process (also one already `CANCELLING`) answers 404 (`Migration task is not running`).
 
 * **Method**: `POST`
 * **Path**: `/api/migration/cancel/:id`
@@ -225,7 +225,7 @@ Stops an in-progress background migration task.
   ```
 
 ### 2.5. Delete Migration Task
-Deletes a migration task history record from SQLite. Any task that is not `RUNNING` can be deleted; a `RUNNING` one is refused with 409 (`Cannot delete a running migration task; cancel it first`), so cancel it and wait for it to finish first.
+Deletes a migration task history record from SQLite. Any task that is not `RUNNING` or `CANCELLING` can be deleted; those are refused with 409 (`Cannot delete a running or cancelling migration task; cancel it first or wait for it to stop`), so cancel it and wait for it to turn `CANCELLED` first.
 
 * **Method**: `DELETE` or `POST`
 * **Path**: `/api/migration/tasks/:id` (or `/api/migration/tasks/:id/delete`)

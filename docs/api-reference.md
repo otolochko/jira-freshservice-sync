@@ -1880,7 +1880,7 @@ Invalid templates and filters return `400 Invalid request body`; the `details` c
   }
   ```
   Other `400` errors: `jiraConnectionId does not refer to a Jira connection`, `freshConnectionId does not refer to a Freshworks connection`, `An enabled integration requires both a Jira connection and a Freshworks connection`, and the Freshservice Service Request creation error (checked against the platform of the chosen Freshworks connection). The connection types are taken from the connection rows, so they are checked also for a connection whose configuration cannot be read; the configurations are read only for an enabled rule.
-- **409 Conflict**: the rule already has links and the request changes one of its assigned connections. Link identity is scoped by connection, so delete the links or the integration first. The same status is returned (with the errors `The connections of an integration cannot be changed while a sync job or historical migration for it is running; try again when it finishes` and `The connections of an integration with unresolved creation intents cannot be changed; resolve or reject them first`; see [Resolving uncertain remote creations](#resolving-uncertain-remote-creations)) when a job or historical migration of the integration is running, or when it has a non-rejected creation intent and one of its existing connections changes. A saved change of the Jira or Freshworks connection deletes the rule's [ignored records](#get-apiintegrationsidignored-records) of that provider.
+- **409 Conflict**: the rule already has links and the request changes one of its assigned connections. Link identity is scoped by connection, so delete the links or the integration first. The same status is returned (with the errors `The connections of an integration cannot be changed while a sync job or historical migration for it is running; try again when it finishes` and `The connections of an integration with unresolved creation intents cannot be changed; resolve or reject them first`; see [Resolving uncertain remote creations](#resolving-uncertain-remote-creations)) when a job or migration task of the integration is running (a `RUNNING` or `CANCELLING` task), or when it has a non-rejected creation intent and one of its existing connections changes. A saved change of the Jira or Freshworks connection deletes the rule's [ignored records](#get-apiintegrationsidignored-records) of that provider.
   ```json
   {
     "error": "The connections of an integration with links cannot be changed; delete its links or the integration first"
@@ -1890,7 +1890,7 @@ Invalid templates and filters return `400 Invalid request body`; the `details` c
 
   A `slug` that another rule already has answers `409` and nothing is saved: `{ "error": "The slug \"itsm-incidents\" is already used by the integration rule \"ITSM Incidents ⟷ Freshservice\"" }`.
 
-  A save with `enabled: true` (also with `enabled` omitted) while a [link reconcile](#post-apiintegrationsidreconcile-links) of the rule is `RUNNING` answers `409` and nothing is saved: `{ "error": "A link reconcile is running for this rule; wait for it to finish or cancel it before enabling the rule" }`. A save that keeps the rule disabled is accepted (a connection change is still refused while any task of the rule runs, see above).
+  A save with `enabled: true` (also with `enabled` omitted) while a [link reconcile](#post-apiintegrationsidreconcile-links) of the rule is `RUNNING` or `CANCELLING` answers `409` and nothing is saved: `{ "error": "A link reconcile is running or being cancelled for this rule; wait for it to stop (cancel it if it is running) before enabling the rule" }`. A save that keeps the rule disabled is accepted (a connection change is still refused while any task of the rule runs, see above).
 
   A rule saved enabled (also with `enabled` omitted, which defaults to `true`) while one of its connections [cannot be read](#get-apiconnections) answers `409` and nothing is saved; the Jira connection is read first. The same body with `enabled: false` is saved, connections included, so a rule whose connection became unreadable can be disabled:
   ```json
@@ -2077,7 +2077,7 @@ The rule's history is kept: the deletion records a `DELETE` [revision](#get-apii
 
 **404 Not Found**: `{ "error": "Integration not found" }` when no integration has this ID.
 
-**409 Conflict**: `{ "error": "Integration has a sync job or migration in progress; cancel the migration or retry shortly" }` when a `PROCESSING` queue job or a `RUNNING` migration belongs to it. Nothing is deleted.
+**409 Conflict**: `{ "error": "Integration has a sync job or migration in progress; cancel the migration and wait for it to stop, or retry shortly" }` when a `PROCESSING` queue job or a `RUNNING` or `CANCELLING` migration task belongs to it. Nothing is deleted.
 
 #### Example cURL
 
@@ -2714,9 +2714,10 @@ Returns recent migration tasks (up to 50, ordered newest first) with live progre
 |---|---|
 | `QUEUED` | Not written by the current server (tasks start as `RUNNING`); only the column default. A stored `QUEUED` task cannot be cancelled (404) but can be deleted |
 | `RUNNING` | Batch processing currently active |
+| `CANCELLING` | Cancelled while an item's sync (a reconcile's read or link) was running: no further provider call starts, and the task turns `CANCELLED` when that operation ends. Until then the task counts as running: its rule cannot be deleted, change connections or (a reconcile) be enabled, no other task of the rule starts, and the task cannot be deleted, cancelled again (404) or cleared. A restart turns a stored `CANCELLING` task `CANCELLED` |
 | `COMPLETED` | All items processed |
 | `FAILED` | Unrecoverable error halted execution |
-| `CANCELLED` | Task explicitly aborted by administrator |
+| `CANCELLED` | Task explicitly aborted by administrator; written when the operation running at the cancel has ended |
 
 #### Example cURL
 
@@ -2728,7 +2729,7 @@ curl -H "Authorization: Bearer $MANAGEMENT_API_TOKEN" -X GET http://localhost:30
 
 ### POST /api/migration/cancel/:id
 
-Signals cancellation to an active bulk migration task, or to a [link reconcile](#post-apiintegrationsidreconcile-links) task. The worker halts upon finishing the current item.
+Signals cancellation to an active bulk migration task, or to a [link reconcile](#post-apiintegrationsidreconcile-links) task. No further provider call starts; the provider operation already running (an item's sync, a reconcile's read or link) finishes. The task turns `CANCELLING` at once (only from `RUNNING`, never over a final status) and `CANCELLED` when that operation ends; meanwhile its rule stays guarded as while it runs (see [Task Status Values](#task-status-values)).
 
 - **Method**: `POST`
 - **Path**: `/api/migration/cancel/:id`
@@ -2745,7 +2746,7 @@ Signals cancellation to an active bulk migration task, or to a [link reconcile](
 }
 ```
 
-**404 Not Found**: `{ "error": "Migration task is not running" }` when this server process is not running the task: unknown, already finished, or a stored `QUEUED` row.
+**404 Not Found**: `{ "error": "Migration task is not running" }` when this server process is not running the task: unknown, already finished, already `CANCELLING`, or a stored `QUEUED` row.
 
 #### Example cURL
 
@@ -2757,7 +2758,7 @@ curl -H "Authorization: Bearer $MANAGEMENT_API_TOKEN" -X POST http://localhost:3
 
 ### DELETE /api/migration/tasks/:id
 
-Deletes an individual migration task record from SQLite execution history. Any task that is not `RUNNING` can be deleted (`QUEUED` included); cancel a running task and wait for it to finish first. Also accessible via `POST /api/migration/tasks/:id/delete`.
+Deletes an individual migration task record from SQLite execution history. Any task that is not `RUNNING` or `CANCELLING` can be deleted (`QUEUED` included); cancel a running task and wait for it to turn `CANCELLED` first. Also accessible via `POST /api/migration/tasks/:id/delete`.
 
 - **Method**: `DELETE` or `POST`
 - **Path**: `/api/migration/tasks/:id` (or `/api/migration/tasks/:id/delete`)
@@ -2773,7 +2774,7 @@ Deletes an individual migration task record from SQLite execution history. Any t
 ```
 
 - **404 Not Found**: Migration task not found.
-- **409 Conflict**: `{ "error": "Cannot delete a running migration task; cancel it first" }` when the task is `RUNNING`.
+- **409 Conflict**: `{ "error": "Cannot delete a running or cancelling migration task; cancel it first or wait for it to stop" }` when the task is `RUNNING` or `CANCELLING`.
 
 #### Example cURL
 
@@ -2785,7 +2786,7 @@ curl -H "Authorization: Bearer $MANAGEMENT_API_TOKEN" -X DELETE http://localhost
 
 ### POST /api/migration/clear
 
-Bulk clears all historical migration tasks whose status is `COMPLETED`, `FAILED`, or `CANCELLED`. Tasks currently `RUNNING` or `QUEUED` are preserved.
+Bulk clears all historical migration tasks whose status is `COMPLETED`, `FAILED`, or `CANCELLED`. Tasks currently `RUNNING`, `CANCELLING` or `QUEUED` are preserved.
 
 - **Method**: `POST`
 - **Path**: `/api/migration/clear`
@@ -3334,7 +3335,7 @@ Every pairing artifact is written to both records after the pair was made, so bo
 
 #### Processing
 
-1. After the body is validated, the checks run in this order: the engine is not shutting down (`503`), the rule can be read (`409`) and exists (`404`), it is disabled (`409`), it has both connections (`400`) and they can be read (`409`), no migration or reconcile of the rule is running (`409`), and the window start is valid (`400`). They run synchronously, with no `await` between the first check and the creation of the `RUNNING` task row, so the rule cannot be enabled in between; from then on [`POST /api/integrations`](#post-apiintegrations) refuses to enable it while the task is `RUNNING`. A refusal creates no task and calls no provider.
+1. After the body is validated, the checks run in this order: the engine is not shutting down (`503`), the rule can be read (`409`) and exists (`404`), it is disabled (`409`), it has both connections (`400`) and they can be read (`409`), no migration or reconcile of the rule is running (`409`), and the window start is valid (`400`). They run synchronously, with no `await` between the first check and the creation of the `RUNNING` task row, so the rule cannot be enabled in between; from then on [`POST /api/integrations`](#post-apiintegrations) refuses to enable it while the task is `RUNNING` or `CANCELLING`. A refusal creates no task and calls no provider.
 2. The task (`kind: "RECONCILE"`, `direction` the rule's direction, `query` the window start) runs in the background and is followed through [`GET /api/migration/tasks`](#get-apimigrationtasks). It starts and runs while sync is paused for maintenance, and ignores the operating schedule. It still waits for a site's rate-limit pause: an HTTP 429 pauses only the site it came from, also one met inside the link ([Project Pitfalls §20](project-pitfalls.md)). Reads are retried like a migration's (gateway outage and network errors twice); a link refused because one of the records is being synchronized is retried twice, 5 s apart.
 3. **Jira pass** (every rule direction): the issues of the rule's project and issue type updated in the window, by key, 50 per page. Each request is a new search, `project = "<P>" AND issuetype = "<T>" AND updated >= "-<N>m" AND key > "<last key>" ORDER BY key ASC` (no `key` clause on the first page), with N recomputed from the fixed window start right before it; no page token is ever sent. The pass ends when Jira reports the last page: a page shorter than 50 that Jira does not report as the last is followed by the next request. Issues that are linked (in the rule's Jira connection by key or by issue id, under any rule, or through a connection to the same site), sub-tasks and records already decided in this task are skipped. A record linked through a same-site connection whose configuration cannot be read is not skipped: it is a `CONFLICT` with the manual link's same-site text, and it is not read (both passes).
 4. **Freshworks pass** (only for rules that sync Freshworks → Jira; not when the Jira pass ended incomplete): the tickets updated in the window, listed as polling lists them (30 per page, until a short page), that are not linked (in the rule's connection or one to the same site), not decided yet (a ticket that names a Jira candidate but could not be proven with it, or that names back a candidate that names several tickets, is decided with that candidate), in the rule's new-item scope (what discovery would queue) and not on the rule's [ignored records](#get-apiintegrationsidignored-records). Freshservice lists only the primary workspace, as polling does.
@@ -3388,7 +3389,7 @@ The task writes a start entry (`Link reconcile started for rule "<name>" from <w
 
 - `COMPLETED`: `Link reconcile finished: N linked, M need review, K without evidence`.
 - `FAILED` when a listing could not be read to its end (the page cap: 10 000 Jira pages, 300 Freshdesk pages, 10 000 Freshservice pages; a key returned twice; a listing error after the retries): `Jira listing incomplete (<cause>); the links made so far are kept; run reconcile again`, or `Freshworks listing incomplete at <time>; the links made so far are kept; run reconcile again with since=<time>`, where `<time>` is the `updated_at` of the last ticket read on Freshdesk (listed by `updated_at`) and the window start on Freshservice (whose listing is not ordered by update time, so an unread page can hold an earlier update). The reason is in `errors` and in a `FAILED` entry `Link reconcile stopped: …`. An unexpected error ends the task `FAILED` with the sanitized reason (`Link reconcile failed: …`), added after the errors the task recorded before it.
-- `CANCELLED` through [`POST /api/migration/cancel/:id`](#post-apimigrationcancelid) or a shutdown: the status changes at once; no further provider call starts, and a read or link already running finishes. The end entry is `Link reconcile cancelled: …`. A restart marks a running reconcile `FAILED` with `Link reconcile interrupted by server restart; run it again before enabling the rule` (no end entry is written).
+- `CANCELLED` through [`POST /api/migration/cancel/:id`](#post-apimigrationcancelid) or a shutdown: the task turns `CANCELLING` at once; no further provider call starts, and a read or link already running finishes. Then the task turns `CANCELLED` and writes the end entry `Link reconcile cancelled: …`; until then enabling the rule is still refused. A restart turns a `CANCELLING` reconcile `CANCELLED`. A restart marks a running reconcile `FAILED` with `Link reconcile interrupted by server restart; run it again before enabling the rule` (no end entry is written).
 
 The task's `errors` also name a connection whose bot id is unknown (`Jira bot account id unknown: pairing comments cannot be checked; verify the connection`, and the Freshworks counterpart): that side then yields no pairing tokens, and only fields can prove a pair. A rerun is idempotent: linked records are no candidates. The pairs a reconcile cannot prove, and what it cannot repair on the pairs it links, are listed under Known remainders in [Project Pitfalls §15](project-pitfalls.md#15-restoring-an-older-database-snapshot).
 

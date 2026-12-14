@@ -342,6 +342,7 @@ function migrationFixture(opts: { searchIssues?: (call: number) => void; onSlice
     getSyncLinkByFreshId: () => null,
     createMigrationTask: (value: any) => { task = { ...value }; },
     updateMigrationProgress: (_id: string, update: any) => { Object.assign(task, update); },
+    markMigrationCancelling: () => { if (task.status !== 'RUNNING') return false; task.status = 'CANCELLING'; return true; },
     hasRunningMigration: () => false
   };
   const engine = {
