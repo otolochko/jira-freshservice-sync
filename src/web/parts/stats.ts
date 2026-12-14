@@ -28,6 +28,8 @@ export function statsPart(api: ApiClient) {
           const data = await res.json();
           this.stats = data;
         }
+        // A 401 is the server's own answer (the session expired and the API client is already going to the login
+        // page), so the engine counts as reachable: the status must not flash Engine unreachable before the redirect.
         this.engineOnline = res.ok || res.status === 401;
       } catch (e) {
         this.engineOnline = false;

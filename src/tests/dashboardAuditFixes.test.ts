@@ -187,8 +187,10 @@ test('401 responses redirect once to /login?expired=1 without showing red error 
     fetchCalls.push({ url, credentials: opts?.credentials });
     return jsonRes({ error: 'Unauthorized' }, false, 401);
   };
+  app.$watch = () => {};
+  app.$refs = {};
 
-  await app.refreshAll();
+  await app.init();
 
   assert.ok(fetchCalls.length >= 2);
   assert.ok(fetchCalls.every(c => c.credentials === 'same-origin'));
@@ -197,6 +199,10 @@ test('401 responses redirect once to /login?expired=1 without showing red error 
   assert.equal(app.connectionsLoaded, false);
   assert.equal(app.chartsError, false);
   assert.equal(app.notificationLoadError, '');
+  // The 401 is the server's answer: the status never turns to Engine unreachable while the page leaves.
+  assert.ok(fetchCalls.some(c => c.url.endsWith('/api/stats')));
+  assert.equal(app.engineOnline, true);
+  assert.notEqual(app.healthLabel, 'Engine unreachable');
 });
 
 test('logout posts to /api/logout and replaces location with /login', async () => {

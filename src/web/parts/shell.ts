@@ -99,14 +99,6 @@ export function shellPart(api: ApiClient) {
       } catch (_e) { /* the URL cannot be changed here */ }
     },
 
-    async refreshAll(): Promise<void> {
-      await Promise.all([
-        this.fetchSession(),
-        this.fetchStats(), this.fetchDailyStats(), this.fetchConnections(), this.fetchRetentionSettings(), this.fetchBackupSettings(), this.fetchNotificationSettings(),
-        this.fetchIntegrations(), this.fetchLogs(), this.fetchRecentRuns(), this.fetchMigrationTasks(), this.fetchPollingStatus()
-      ]);
-    },
-
     async init(): Promise<void> {
       try {
         const savedTab = localStorage.getItem('syncHub.activeTab');

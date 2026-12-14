@@ -1300,6 +1300,13 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
 - **Why:** a module-level redirect flag and a global `apiRequest` cannot be replaced per test once the code is bundled,
   and the tests stub the network through `context.apiRequest` (`src/tests/helpers/dashboardHarness.ts`).
 - **Check:** `src/tests/dashboardApiClient.test.ts`; no bare `apiRequest(` in the dashboard code.
+- **Rule:** a 401 from `GET /api/stats` sets `engineOnline` true (`fetchStats`, `src/web/parts/stats.ts`); only a
+  request that fails or another error status shows `Engine unreachable`.
+- **Why:** the 401 is the server's own answer: the session expired and the API client is already sending the browser
+  to the login page. Counting it as offline turns the health status red and the Overview rule rows to `Unknown` until
+  the page leaves (JFSHD-137).
+- **Check:** `src/tests/dashboardAuditFixes.test.ts` (a 401 on every request during `init()`: one redirect, no error
+  banners, `engineOnline` true).
 - **Rule:** the theme script (`src/web/theme.ts`, `/assets/theme.js`) is the first `<script>` in `<head>` of
   `index.html` and `login.html`, a plain blocking `<script src>` without `defer`, `async` or `type`. It is public
   (the login page needs it before a session exists).

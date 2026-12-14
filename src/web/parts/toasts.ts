@@ -16,13 +16,6 @@ export function toastsPart() {
       this.notifications = this.notifications.filter(n => n.id !== id);
     },
 
-    copy(text: string): void {
-      void navigator.clipboard.writeText(text).then(
-        () => this.notify('Copied to clipboard: ' + text),
-        () => this.notify('Copy failed. Select the text and copy it manually.', 'error')
-      );
-    },
-
     copyToClipboard(text: unknown, message = 'Copied to clipboard!'): void {
       if (!text) return;
       navigator.clipboard.writeText(String(text)).then(() => {
