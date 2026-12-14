@@ -1364,9 +1364,11 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
 - **Why:** the standard build needed `'unsafe-eval'`. The CSP build rejects such an expression only at runtime, with a
   console error, and the control is dead while every test that runs the code in a VM still passes.
 - **Check:** `src/tests/dashboardCspExpressions.test.ts` (every directive of `index.html` through the installed
-  package's parser, every name against the scope it runs in, the names the evaluator refuses, DOM writes, the
-  registered components, the vendored file equal to the package's `dist/cdn.min.js` and its README checksum); in the
-  browser, no `Alpine Expression Error` in the console.
+  package's parser, every name against the scope it runs in, the names the evaluator refuses, DOM writes, bare method
+  references a handler returns, a component member that hides an enclosing one, the registered components, a
+  dropdown choice through the real evaluator, the vendored file equal to the package's `dist/cdn.min.js` and its
+  README checksum), `src/tests/dashboardAssets.test.ts` (the `login-page` mark of the login page, the page rules after
+  every utility in the built stylesheet); in the browser, no `Alpine Expression Error` in the console.
 - **Rule:** `syncApp()` (`src/web/app.ts`) builds the dashboard object from part factories with `compose()`
   (`src/web/compose.ts`), which copies property descriptors and refuses a member defined twice. Never merge parts
   with a spread, `Object.assign`, a class or a prototype; each part returns a fresh object, and `App` is an

@@ -27,9 +27,14 @@ interface ExprNode {
 interface CspParser {
   Tokenizer: new (input: string) => { tokenize(): unknown[] };
   Parser: new (tokens: unknown[]) => { parse(): ExprNode };
+  /** The CSP build's evaluator: parses `expression` and returns a function that evaluates it against a scope. */
+  generateRuntimeFunction(expression: string): (options: { scope: object; forceBindingRootScopeToFunctions?: boolean }) => unknown;
 }
 
-/** The parser of the installed @alpinejs/csp, bundled by esbuild and run in its own VM context. */
+/**
+ * The parser and evaluator of the installed @alpinejs/csp, bundled by esbuild and run in its own VM context. The
+ * evaluator's safety checks name a few DOM classes; plain stand-ins are enough here.
+ */
 function loadCspParser(): CspParser {
   const code = buildSync({
     entryPoints: [require.resolve('@alpinejs/csp/src/parser.js')],
@@ -39,7 +44,7 @@ function loadCspParser(): CspParser {
     write: false,
     logLevel: 'silent',
   }).outputFiles[0].text;
-  const context = vm.createContext({});
+  const context = vm.createContext({ HTMLIFrameElement: class {}, HTMLScriptElement: class {}, Node: class {} });
   vm.runInContext(code, context);
   return context.__cspParser;
 }
@@ -186,15 +191,20 @@ function splitFor(value: string): { names: string[]; items: string } {
 }
 
 /**
- * A member read the handler returns as its value: the whole expression or a branch of `?:`. When it is a method the
- * evaluator returns it bound to the scope and Alpine calls it. (A member read in `a && b` is usually a value, such as
- * `$event.cancelable`, so it is not reported.)
+ * A member read the handler can return as its value: the whole expression, a branch of `?:`, or the right operand of
+ * `&&` or `||` (`isManualSyncing || $el.close`). When it is a method the evaluator returns it bound to the scope and
+ * Alpine calls it. The left operand is not reported: it is returned only as a condition's value, which in a handler
+ * is a read such as `$event.cancelable` or `$el.open`, and a method there would also be the wrong condition.
  */
 function returnsMemberReference(node: ExprNode): boolean {
   if (node.type === 'MemberExpression') return true;
   if (node.type === 'ConditionalExpression') return returnsMemberReference(node.consequent) || returnsMemberReference(node.alternate);
+  if (node.type === 'BinaryExpression' && (node.operator === '&&' || node.operator === '||')) return returnsMemberReference(node.right);
   return false;
 }
+
+/** Members Alpine calls on each component's own object, never through the merged scope. */
+const LIFECYCLE = new Set(['init', 'destroy']);
 
 interface CheckResult {
   problems: string[];
@@ -280,7 +290,12 @@ function checkMarkup(markup: string, components: Record<string, (...args: unknow
             continue;
           }
           used.add(named.name);
-          for (const key of Object.keys(components[named.name](...(SAMPLE_ARGUMENTS[named.name] ?? [])))) own.add(key);
+          for (const key of Object.keys(components[named.name](...(SAMPLE_ARGUMENTS[named.name] ?? [])))) {
+            // A nested component's member hides the enclosing one of the same name, also for the `this` of a method
+            // called from inside it (choose(selectJiraProject, p) runs selectJiraProject against the merged scope).
+            if (!LIFECYCLE.has(key) && outer.some(frame => frame.has(key))) report(attribute, `${named.name}.${key} hides a member of an enclosing scope`);
+            own.add(key);
+          }
         } else if (kind === 'for') {
           let loop: ReturnType<typeof splitFor>;
           try {
@@ -359,6 +374,7 @@ test('every Alpine expression of the dashboard parses with the CSP build and res
 test('the CSP expression check reports what the CSP build rejects', () => {
   const components = {
     app: () => ({ items: [], save() {}, open: false, value: '' }),
+    picker: () => ({ value: 1, init() {} }),
   };
   const markup = `<div x-data="app">
     <p x-text="items?.length"></p>
@@ -381,6 +397,8 @@ test('the CSP expression check reports what the CSP build rejects', () => {
     <button @click="$el.closest('div').hidden = true" :style="'width:' + value + '%'"></button>
     <i x-modelable="save()" @click.stop=" " :style="{ width: value + '%' }"></i>
     <button @click="open ? $refs.dialog.close : save()" @keydown.enter="$event.cancelable && save()"></button>
+    <dialog @click.self="open || $el.close" @close="$el.open || save()"></dialog>
+    <div x-data="picker"><b x-text="value"></b></div>
   </div>`;
   const { problems, checked } = checkMarkup(markup, components);
   const lines = problems.map(problem => problem.replace(/^line (\d+) .*?": /, '$1 '));
@@ -408,6 +426,53 @@ test('the CSP expression check reports what the CSP build rejects', () => {
     '20 the CSP parser rejects it: Invalid assignment target',
     '20 the CSP parser rejects it: Empty expression',
     '21 call the method: the CSP build binds a bare method reference to the Alpine scope, not to its object',
+    '22 call the method: the CSP build binds a bare method reference to the Alpine scope, not to its object',
+    '23 picker.value hides a member of an enclosing scope',
   ]);
-  assert.equal(checked, 29, "the empty x-on handler and the non-expression directives are skipped");
+  assert.equal(checked, 33, "the empty x-on handler and the non-expression directives are skipped");
+});
+
+/**
+ * Alpine's merged scope (mergeProxies in alpinejs/src/scope.js): a name is read from the first object that has it,
+ * a write goes to the first object that has the key (an accessor's setter runs with the merged scope as `this`), and
+ * methods run with the merged scope as `this`.
+ */
+function mergedScope(objects: object[]): Record<string, unknown> {
+  const owner = (name: PropertyKey) => objects.find(object => Reflect.has(object, name));
+  return new Proxy({}, {
+    has: (_target, name) => objects.some(object => Reflect.has(object, name)),
+    get: (_target, name, receiver) => { const object = owner(name); return object ? Reflect.get(object, name, receiver) : undefined; },
+    set: (_target, name, value, receiver) => {
+      const target = owner(name) ?? objects[objects.length - 1];
+      const descriptor = Object.getOwnPropertyDescriptor(target, name);
+      if (descriptor?.set && descriptor.get) { descriptor.set.call(receiver, value); return true; }
+      return Reflect.set(target, name, value);
+    },
+  });
+}
+
+test('a dropdown choice runs the dashboard method through the CSP evaluator, with the dashboard state as this', () => {
+  const components = registeredComponents();
+  const app = components.syncApp() as Record<string, any>;
+  const select = components.searchSelect() as Record<string, any>;
+  const loads: string[] = [];
+  app.loadJiraCreateMeta = async () => { loads.push(app.wizardForm.jiraIssueType); };
+  const run = (expression: string, loop: object) => {
+    // As in Alpine: the x-for names, then the searchSelect component, then the dashboard object.
+    const scope = mergedScope([loop, select, app]);
+    // Alpine calls a handler that evaluates to a function; these are calls, so the value is their result.
+    return csp.generateRuntimeFunction(expression)({ scope, forceBindingRootScopeToFunctions: true });
+  };
+
+  select.open = true;
+  run('choose(selectJiraIssueType, t)', { t: { name: 'Bug' } });
+  assert.equal(app.wizardForm.jiraIssueType, 'Bug', 'the dashboard method wrote the dashboard form');
+  assert.deepEqual(loads, ['Bug'], 'and called another dashboard method through this');
+  assert.equal(select.open, false, 'the choice closed the dropdown');
+  assert.equal(Object.hasOwn(select, 'jiraIssueType'), false, 'nothing was written to the dropdown');
+
+  select.open = true;
+  const row = { jiraField: '' };
+  run("assign(row, 'jiraField', f.id)", { row, f: { id: 'summary' } });
+  assert.deepEqual([row.jiraField, select.open], ['summary', false]);
 });
