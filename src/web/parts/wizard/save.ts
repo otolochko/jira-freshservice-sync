@@ -112,15 +112,18 @@ export function wizardSavePart(api: ApiClient) {
      * sent, so the server names what is missing), blank intermediate statuses removed, the closed status codes as
      * sorted, distinct numbers, `userSync` cleaned up by `userSyncPayload`, the title templates, comment headers and
      * labels <-> tags filter normalised (null when unset, since an absent key keeps the stored value), and the operating
-     * schedule as `schedulePayload` sends it (working days with `workingOnWeekends` derived from them). The
-     * unsaved-changes guard compares the same body.
+     * schedule as `schedulePayload` sends it (working days with `workingOnWeekends` derived from them). On a Freshdesk
+     * connection, which has no ticket tasks and no departments, sub-task sync is sent off and the department unset
+     * (the form keeps what was entered). The unsaved-changes guard compares the same body.
      */
     wizardPayload(): Record<string, unknown> {
       const stripAuto = (rows: Array<Record<string, unknown>> | undefined) => (rows || []).map(({ _auto, reason: _reason, ...row }) => row);
       const dropEmptyDirection = (rows: Array<Record<string, unknown>>) => rows.map(({ direction, ...row }) => (direction ? { ...row, direction } : row));
       const filled = (value: unknown) => String(value ?? '').trim() !== '';
+      const freshdesk = this.wizardFreshPlatform === 'freshdesk';
       return {
         ...this.wizardForm,
+        ...(freshdesk ? { subtaskSync: { ...this.wizardForm.subtaskSync, enabled: false }, freshDepartmentId: '' } : {}),
         statusMappings: dropEmptyDirection(stripAuto(this.wizardForm.statusMappings)),
         priorityMappings: dropEmptyDirection(stripAuto(this.wizardForm.priorityMappings)),
         fieldMappings: stripAuto(this.wizardForm.fieldMappings),

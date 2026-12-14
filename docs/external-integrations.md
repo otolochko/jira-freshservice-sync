@@ -194,6 +194,7 @@ The Freshworks client ([`FreshClient`](../src/services/freshservice/freshClient.
 The client supports both products using the shared Freshworks REST API v2 architecture:
 - **Freshservice**: Domain structured as `https://<company>.freshservice.com`
 - **Freshdesk**: Domain structured as `https://<company>.freshdesk.com`
+- **Tasks and departments**: ticket tasks (`/api/v2/tickets/{id}/tasks`) and departments exist in Freshservice only. The client never calls the task endpoints on Freshdesk (it throws a `400` first), and a Freshdesk connection requests no department metadata.
 - **Ticket URL Resolution**:
   ```typescript
   getTicketUrl(ticketId: number): string {
@@ -232,9 +233,9 @@ Freshworks uses HTTP Basic Authentication where the **API Key** serves as the us
 | **Notes** | `POST` | `/api/v2/tickets/{id}/notes` | [`addAttachmentAsNote()`](../src/services/freshservice/freshClient.ts) | Uploads file attachment as a private note via multipart form-data |
 | **Conversations**| `GET`| `/api/v2/tickets/{id}/conversations` | [`getConversations()`](../src/services/freshservice/freshClient.ts) | Fetches conversation stream (replies and notes); fails if more than 100 pages (3000 conversations) are returned |
 | **Conversations**| `PUT`| `/api/v2/conversations/{id}` | [`updateNote()`](../src/services/freshservice/freshClient.ts) | Replaces a note body (JSON `{ body }`). With files it is sent as multipart form-data (`body`, `attachments[]`), which appends them to the note; used on both platforms (verified live on Freshdesk and Freshservice, 2026-11-26) |
-| **Tasks** | `POST` | `/api/v2/tickets/{id}/tasks` | [`createTask()`](../src/services/freshservice/freshClient.ts) | Creates a child task inside a ticket |
-| **Tasks** | `PUT` | `/api/v2/tickets/{id}/tasks/{taskId}` | [`updateTask()`](../src/services/freshservice/freshClient.ts) | Updates task status or title |
-| **Tasks** | `GET` | `/api/v2/tickets/{id}/tasks` | [`getTasks()`](../src/services/freshservice/freshClient.ts) | Retrieves all child tasks linked to a ticket |
+| **Tasks** | `POST` | `/api/v2/tickets/{id}/tasks` | [`createTask()`](../src/services/freshservice/freshClient.ts) | Creates a child task inside a ticket (Freshservice only; refused before the request on Freshdesk) |
+| **Tasks** | `PUT` | `/api/v2/tickets/{id}/tasks/{taskId}` | [`updateTask()`](../src/services/freshservice/freshClient.ts) | Updates task status or title (Freshservice only) |
+| **Tasks** | `GET` | `/api/v2/tickets/{id}/tasks` | [`getTasks()`](../src/services/freshservice/freshClient.ts) | Retrieves all child tasks linked to a ticket (Freshservice only) |
 
 ---
 

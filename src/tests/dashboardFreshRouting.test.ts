@@ -377,3 +377,36 @@ test('the rule editor keeps the truncated catalogues of the connection it loaded
   assert.equal(app.jiraProjectsTruncated, false);
   assert.deepEqual(plain(app.freshListsTruncated), []);
 });
+
+const SUBTASK_SYNC = { enabled: true, jiraSubtaskTypeName: 'Sub-task', direction: 'BIDIRECTIONAL' };
+
+test('on a Freshdesk connection the payload sends sub-task sync off and no department, and leaves the form alone', () => {
+  const { app } = dashboard();
+  withFreshConnection(app, 'freshdesk');
+  app.wizardForm.subtaskSync = { ...SUBTASK_SYNC };
+  app.wizardForm.freshDepartmentId = 11;
+  const payload = plain(app.wizardPayload());
+  assert.deepEqual(payload.subtaskSync, { ...SUBTASK_SYNC, enabled: false });
+  assert.equal(payload.freshDepartmentId, '');
+  assert.deepEqual(plain(app.wizardForm.subtaskSync), SUBTASK_SYNC);
+  assert.equal(app.wizardForm.freshDepartmentId, 11);
+});
+
+test('on a Freshservice connection, or with none chosen, the payload keeps sub-task sync and the department', () => {
+  const { app } = dashboard();
+  for (const platform of ['freshservice', undefined]) {
+    withFreshConnection(app, platform);
+    app.wizardForm.subtaskSync = { ...SUBTASK_SYNC };
+    app.wizardForm.freshDepartmentId = 11;
+    const payload = plain(app.wizardPayload());
+    assert.deepEqual(payload.subtaskSync, SUBTASK_SYNC);
+    assert.equal(payload.freshDepartmentId, 11);
+  }
+});
+
+test('the sub-task card and its details are shown only off Freshdesk', () => {
+  const card = html.match(/<label\b[^>]*>\s*<input type="checkbox" x-model="wizardForm\.subtaskSync\.enabled"/);
+  assert.ok(card, 'sub-task card found');
+  assert.match(card[0], /x-show="wizardFreshPlatform !== 'freshdesk'"/);
+  assert.match(html, /<div x-show="wizardForm\.subtaskSync\.enabled &amp;&amp; wizardFreshPlatform !== 'freshdesk'"/);
+});

@@ -3351,7 +3351,7 @@
             </label>
 
             <!-- Subtask sync -->
-            <label class="glass-card rounded-md p-4 flex items-start gap-3 cursor-pointer border border-slate-800 hover:border-slate-700 transition-colors">
+            <label x-show="wizardFreshPlatform !== 'freshdesk'" class="glass-card rounded-md p-4 flex items-start gap-3 cursor-pointer border border-slate-800 hover:border-slate-700 transition-colors">
               <input type="checkbox" x-model="wizardForm.subtaskSync.enabled" class="mt-0.5 rounded bg-slate-900 border-slate-700 text-blue-600 focus:ring-0">
               <div>
                 <span class="block text-xs font-semibold text-fg">Subtask ⟷ task synchronization</span>
@@ -3361,7 +3361,7 @@
           </div>
 
           <!-- Subtask Type specification if enabled -->
-          <div x-show="wizardForm.subtaskSync.enabled" class="p-4 rounded-md bg-slate-950 border border-emerald-500/30 space-y-2">
+          <div x-show="wizardForm.subtaskSync.enabled &amp;&amp; wizardFreshPlatform !== 'freshdesk'" class="p-4 rounded-md bg-slate-950 border border-emerald-500/30 space-y-2">
             <label class="block text-xs font-medium text-emerald-400">Jira subtask issue type name</label>
             <input 
               type="text" 

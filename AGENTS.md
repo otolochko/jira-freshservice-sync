@@ -61,7 +61,7 @@ All files are in [`docs/`](docs/). They are large (`api-reference.md` and `proje
 | Sync handlers, anti-loop, conflict policy, identity | `sync-engine.md` §1–3, §13 | 1, 2, 35, 42 |
 | Field, status, priority and user mapping; trigger filters | `sync-engine.md` §4–8, `configuration.md` §3 | 9, 11, 21, 31 |
 | Jira transitions, templates, labels ⟷ tags | `configuration.md` §3.5, §3.13 | 30, 36 |
-| Comments, attachments, inline images, sub-tasks | `sync-engine.md` §9–12 | 1–4, 6 |
+| Comments, attachments, inline images, sub-tasks | `sync-engine.md` §9–12 | 1–4, 6, 43 |
 | Record creation, recovery, creation intents | `database.md` §3.11, `api-reference.md` (Resolving uncertain remote creations) | 5, 7, 14, 28 |
 | Rule preview | `sync-engine.md` (Rule preview) | 10 |
 | Manual link, unlink, pushes, resync of one pair | `sync-engine.md` §17 | 13, 17 |
@@ -69,7 +69,7 @@ All files are in [`docs/`](docs/). They are large (`api-reference.md` and `proje
 | Queue: concurrency, priorities, retries, rate limits | `architecture.md` (Queue and error handling) | 20, 35 |
 | Operating schedule | `configuration.md` §3.12, `sync-engine.md` §16 | 37 |
 | Maintenance pause | `configuration.md` §2.6, `polling.md` | 23 |
-| Connections, same-site identity, encryption, unreadable rows | `configuration.md` §2, `database.md` §6, `deployment.md` (Rotating the encryption key) | 16, 18, 25, 39 |
+| Connections, same-site identity, encryption, unreadable rows | `configuration.md` §2, `database.md` §6, `deployment.md` (Rotating the encryption key) | 16, 18, 25, 39, 43 |
 | REST API, auth, sessions, audit logs | `api-reference.md` (Authentication; one section per route), `deployment.md` §2 | 27 |
 | Health, metrics, Inbox, error hints | `api-reference.md` (System & Monitoring), `deployment.md` (Monitoring) | 22, 29 |
 | Alerts | `external-integrations.md` §4, `configuration.md` §2.3 | 25, 34, 38 |
@@ -127,6 +127,7 @@ Invariants that are easy to break. Each is one line; the details are in the docs
 - **Queue:** priority tiers are strict (`MANUAL`, `DISCOVERY`, `RESYNC`, `SWEEP`), and an enqueue of a waiting record raises its tier, never lowers it. Jobs run concurrently in `QUEUE_CONCURRENCY` slots (§35).
 - **Rate limits are per site:** HTTP 429 pauses only the site it came from, and header-based pacing waits but never fails a request (§20).
 - **Mapping:** `ruleMapping.ts` is the one mapping core for both handlers and rule preview; preview never re-implements it (§10).
+- **Platform fit:** Freshdesk has no ticket tasks or departments: an enabled rule on a Freshdesk connection with sub-task sync or a department is refused, the Freshworks client never calls the task endpoints there, and a connection's platform must match its `*.freshdesk.com` / `*.freshservice.com` domain (§43).
 - **Manual link and unlink:** a manual link copies nothing by default; unlink makes no remote call and, with `suppressRediscovery`, adds both records to `ignored_records` (§17).
 - **Retention** purges COMPLETED and FAILED jobs, logs and resolved, linked creation intents; PENDING and PROCESSING jobs, unresolved or rejected intents, rule revisions and admin audit rows are never purged.
 - **Rule history and admin audit:** a rule write records its revision inside `saveIntegration`/`deleteIntegration`; a rollback is an ordinary save through `saveRule` that keeps the rule's connections, slug and on/off state and undoes nothing in Jira or Freshworks; every non-GET route is in `AUDITED_ROUTES` or `READ_ONLY_POSTS`, and neither table ever holds a secret, a request body or any part of the session cookie (§40).

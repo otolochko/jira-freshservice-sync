@@ -154,7 +154,7 @@ Typed by [`FreshConfig`](../src/types/index.ts).
 
 | Field | Type | Required | Description |
 | :--- | :--- | :--- | :--- |
-| `platform` | `'freshservice' \| 'freshdesk'` | Yes | Target Freshworks product API flavor (`freshservice` or `freshdesk`). Defaults to `freshservice`. |
+| `platform` | `'freshservice' \| 'freshdesk'` | Yes | Target Freshworks product API flavor (`freshservice` or `freshdesk`). Defaults to `freshservice`. Must match the domain: a `*.freshdesk.com` domain needs `freshdesk` and a `*.freshservice.com` domain needs `freshservice`; saving a connection otherwise is refused (`400`, on the `platform` field). Custom hosts (`ALLOW_CUSTOM_PROVIDER_HOSTS=true`) are not checked. Stored connections are not re-validated. |
 | `domain` | string | Yes | Domain of the Freshworks instance (e.g., `helpdesk.freshservice.com` or `company.freshdesk.com`). |
 | `apiKey` | string | Yes (on create) | Freshworks API key generated from an admin/agent profile. |
 | `serviceAgentId` | number | Required for Jira → Freshworks creation | Freshworks Agent User ID (numeric, e.g., `19001234567`) of the sync bot. Filled in automatically from the credential test when left blank. |
@@ -275,7 +275,7 @@ export interface IntegrationRule {
   jiraProjectKey: string;
   jiraIssueType: string;
   freshTicketType?: string;
-  freshDepartmentId?: number;
+  freshDepartmentId?: number; // Freshservice only: an enabled rule on a Freshdesk connection with a department is refused (400); the rule editor hides it for Freshdesk and a save from the editor clears it there
   freshGroupId?: number;
   direction: SyncDirection;
   conflictResolution: ConflictResolution;
@@ -651,6 +651,7 @@ This reads as `labels CONTAINS "escalate" AND (status EQUALS "Open" OR priority 
 #### Subtask Sync (`subtaskSync`)
 Modeled by [`SubtaskSyncConfig`](../src/types/index.ts).
 - `enabled`: When `true`, Jira Sub-tasks mirror into Freshservice child Tasks, and Freshservice tasks mirror back into Jira subtasks ([`synced_tasks` table](../src/db/database.ts)).
+- Sub-task sync is Freshservice only: Freshdesk has no ticket tasks. An enabled rule on a Freshdesk connection with it on is refused (`400`); a disabled rule can keep it. The rule editor hides the option for a Freshdesk connection, and a save from the editor turns it off there.
 - `jiraSubtaskTypeName`: The Jira issue type name used when creating new subtasks (e.g., `"Sub-task"`).
 - `direction`: Which children are mirrored: `BIDIRECTIONAL` (default; also when unset), `JIRA_TO_FRESH` (Jira sub-tasks to Freshservice tasks only) or `FRESH_TO_JIRA`. The rule's own `direction` still applies on top. Wizard: Stage 2, **Subtask direction**.
 

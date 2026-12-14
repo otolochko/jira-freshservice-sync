@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
-import { assertFreshTicketTypeCanCreate, FreshClient } from '../services/freshservice/freshClient.js';
+import { assertFreshRuleOptionsSupported, assertFreshTicketTypeCanCreate, FreshClient } from '../services/freshservice/freshClient.js';
 import { RateLimitPause } from '../services/queue/rateLimitPause.js';
 import { classifySyncError } from '../services/queue/errorClassifier.js';
 
@@ -1120,4 +1120,31 @@ test('JFSHD-124: a paced client keeps the hold when an older request is answered
   clock += 10;
   await fresh.getTicket(3); // sent after the hold: a budget again means a new window
   assert.equal(rateLimits.remainingMs('fresh-1'), 0);
+});
+
+test('Freshdesk has no ticket tasks: the task methods fail with a fatal validation error before any request', async () => {
+  const desk = createClient('freshdesk', 'support.freshdesk.com');
+  let requests = 0;
+  const count = async () => { requests++; return { data: {} }; };
+  (desk as any).client = { get: count, post: count, put: count };
+  const message = 'Freshdesk has no ticket tasks; turn off sub-task sync for this rule';
+  const calls = [() => desk.createTask(1, { title: 't' }), () => desk.updateTask(1, 2, { status: 3 }), () => desk.getTasks(1)];
+  for (const call of calls) {
+    await assert.rejects(call, (err: any) => err.status === 400 && err.message === message);
+  }
+  assert.equal(requests, 0);
+  const error = await calls[0]!().catch(e => e);
+  const classified = classifySyncError(error);
+  assert.equal(classified.isFatal, true);
+  assert.equal(classified.category, 'VALIDATION');
+});
+
+test('assertFreshRuleOptionsSupported refuses sub-task sync and a department on Freshdesk only', () => {
+  assert.throws(() => assertFreshRuleOptionsSupported('freshdesk', { subtaskSync: { enabled: true } as any }),
+    (err: any) => err.status === 400 && err.message === 'Freshdesk has no ticket tasks; turn off sub-task sync for this rule');
+  assert.throws(() => assertFreshRuleOptionsSupported('freshdesk', { freshDepartmentId: 5 }),
+    (err: any) => err.status === 400 && err.message === 'Freshdesk has no departments; clear the Freshworks department of this rule');
+  assertFreshRuleOptionsSupported('freshdesk', { subtaskSync: { enabled: false } as any });
+  assertFreshRuleOptionsSupported('freshdesk', {});
+  assertFreshRuleOptionsSupported('freshservice', { subtaskSync: { enabled: true } as any, freshDepartmentId: 5 });
 });

@@ -12,6 +12,8 @@ const METADATA_PAGE_SIZE = 100;
 /** Catalogues stop at 5,000 entries and say so (`truncated`, Project Pitfalls §33). */
 const METADATA_MAX_PAGES = 50;
 
+const FRESHDESK_NO_TASKS = 'Freshdesk has no ticket tasks; turn off sub-task sync for this rule';
+
 /** 403/404 mean no permission or the feature is absent on this platform; anything else is a real failure. */
 function isMissingOrForbidden(err: any): boolean {
   return err?.response?.status === 403 || err?.response?.status === 404;
@@ -24,6 +26,15 @@ export function assertFreshTicketTypeCanCreate(platform: FreshConfig['platform']
   if (platform === 'freshservice' && type.trim().toLowerCase() !== 'incident') {
     throw Object.assign(new Error('Freshservice Service Request creation requires a service catalog item and is not supported; choose Incident or use Fresh-to-Jira only'), { status: 400 });
   }
+}
+
+/** Freshdesk has neither ticket tasks nor departments, so an enabled rule on it cannot use sub-task sync or a department. */
+export function assertFreshRuleOptionsSupported(
+  platform: FreshConfig['platform'], rule: { subtaskSync?: { enabled?: boolean } | null; freshDepartmentId?: number | null }
+): void {
+  if (platform !== 'freshdesk') return;
+  if (rule.subtaskSync?.enabled) throw Object.assign(new Error(FRESHDESK_NO_TASKS), { status: 400 });
+  if (rule.freshDepartmentId) throw Object.assign(new Error('Freshdesk has no departments; clear the Freshworks department of this rule'), { status: 400 });
 }
 
 /** Normalizes a configured Freshworks domain (hostname or URL) to an `https://host` base URL without trailing slash. */
@@ -551,14 +562,24 @@ export class FreshClient {
   }
 
   // --- Ticket Tasks API (Subtasks) ---
+  /**
+   * Freshdesk has no /tickets/{id}/tasks resource. Refusing here, before any request, gives status 400, which the queue
+   * classifies as a fatal validation error (errorClassifier.ts): the job fails once with this message instead of a 404
+   * that would flag the pair as missing remotely.
+   */
+  private assertTasksSupported(): void {
+    if (this.config.platform === 'freshdesk') throw Object.assign(new Error(FRESHDESK_NO_TASKS), { status: 400 });
+  }
+
   async createTask(ticketId: number, params: {
     title: string;
     description?: string;
-    status?: number; // 1 = Open, 2 = In Progress, 3 = Completed
+    status?: number; // 1 = Open, 2 = In Progress, 3 = Completed, 4 = Blocked
     dueDate?: string;
     agentId?: number;
     groupId?: number;
   }): Promise<any> {
+    this.assertTasksSupported();
     const payload: Record<string, any> = {
       title: params.title,
       status: params.status || 1
@@ -576,6 +597,7 @@ export class FreshClient {
     title?: string;
     status?: number;
   }): Promise<any> {
+    this.assertTasksSupported();
     const payload: Record<string, any> = {};
     if (params.title !== undefined) payload.title = params.title;
     if (params.status !== undefined) payload.status = params.status;
@@ -585,6 +607,7 @@ export class FreshClient {
   }
 
   async getTasks(ticketId: number): Promise<any[]> {
+    this.assertTasksSupported();
     const tasks: any[] = [];
     for (let page = 1; ; page++) {
       const res = await this.client.get(`/api/v2/tickets/${ticketId}/tasks`, { params: { page, per_page: 30 } });
