@@ -13,8 +13,9 @@ function overlappingRules() {
   saveConnectedIntegration(s.db, { ...s.rule, id: 'other', name: 'Other' }, s.ids);
   (s.db as any).db.prepare("UPDATE integrations SET created_at = '2030-01-01 00:00:00' WHERE id = 'other'").run();
   assert.deepEqual(s.db.getAllIntegrations().map(rule => rule.id), ['other', 'rule']);
+  // The skips of a whole record ("SKIPPED: …"), not the notes a run writes with that status.
   const skips = (integrationId: string) => (s.db as any).db.prepare(
-    "SELECT trigger_source AS source, message FROM sync_logs WHERE integration_id = ? AND status = 'SKIPPED' ORDER BY rowid"
+    "SELECT trigger_source AS source, message FROM sync_logs WHERE integration_id = ? AND status = 'SKIPPED' AND message LIKE 'SKIPPED: %' ORDER BY rowid"
   ).all(integrationId) as Array<{ source: string; message: string }>;
   // Object.assign, not a spread: the scenario's `ticket` is an accessor of the stubbed provider.
   return Object.assign(s, { skips });
@@ -47,8 +48,11 @@ test('two rules match one new Freshworks ticket: the job that runs first creates
     assert.equal(s.db.getSyncLinkByFreshId(s.ids.freshConnectionId, 99)?.integrationId, 'rule');
 
     await s.engine.handleFreshEvent({ triggerSource: 'POLLING', integrationId: 'other', runId: 'r2', ticket: { id: 99 } });
+    await s.engine.handleFreshEvent({ triggerSource: 'MANUAL', integrationId: 'other', runId: 'r3', ticket: { id: 99 } });
     assert.equal(s.jiraCreates.length, 1);
     assert.equal(s.db.getSyncLinkByFreshId(s.ids.freshConnectionId, 99)?.integrationId, 'rule');
+    assert.deepEqual(s.skips('rule'), [{ source: 'MANUAL', message: 'SKIPPED: Freshworks ticket #99: Ticket #99 is already linked under another integration (rule)' }]);
+    assert.deepEqual(s.skips('other'), []);
   } finally { s.db.close(); }
 });
 
@@ -80,5 +84,7 @@ test('rules are listed newest first; rules created in the same second keep their
     for (const id of ['b', 'c', 'd']) stamp.run('2030-01-02 00:00:00', id);
     assert.deepEqual(s.db.getAllIntegrations().map(rule => rule.id), ['b', 'c', 'd', 'rule']);
     assert.deepEqual(s.db.listIntegrations().rules.map(rule => rule.id), ['b', 'c', 'd', 'rule']);
+    // A connection lists the rules that use it in the same order.
+    assert.deepEqual(s.db.getIntegrationsUsingConnection(s.ids.jiraConnectionId).map(rule => rule.id), ['b', 'c', 'd', 'rule']);
   } finally { s.db.close(); }
 });

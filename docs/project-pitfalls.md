@@ -3147,7 +3147,8 @@ ticket satisfies for more than one rule). Behaviour: docs/sync-engine.md §2; li
 - **Rule (list order):** `listIntegrations` orders by `created_at DESC, rowid`. `created_at` has whole seconds, and
   `rowid` keeps rules created in the same second in creation order. Apply and import save in file order, so an export
   applied to another instance lists in the same order there. A `rowid DESC` tiebreak would reverse same-second rules
-  on every export → apply round trip. Tests that create rules one after another must pin `created_at` when they
+  on every export → apply round trip. `getIntegrationsUsingConnection` (a connection's `usedBy`, the 409 of its
+  delete) uses the same order. Tests that create rules one after another must pin `created_at` when they
   assert this order (docs/testing-playbook.md, rule 4).
 - **Why:** JFSHD-167 asked whether rule order needed a tiebreak because tests assumed one. The handlers' `find` made
   the list order look like a precedence between rules; it is not one.

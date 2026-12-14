@@ -1191,9 +1191,9 @@ export class AppDatabase {
     `).get(connectionId, connectionId, connectionId));
   }
 
-  /** Integrations that reference a connection, newest first. */
+  /** Integrations that reference a connection, in the order of the rule list (`listIntegrations`). */
   getIntegrationsUsingConnection(id: string): Array<{ id: string; name: string }> {
-    return this.db.prepare('SELECT id, name FROM integrations WHERE jira_connection_id = ? OR fresh_connection_id = ? ORDER BY created_at DESC, rowid DESC')
+    return this.db.prepare('SELECT id, name FROM integrations WHERE jira_connection_id = ? OR fresh_connection_id = ? ORDER BY created_at DESC, rowid')
       .all(id, id) as Array<{ id: string; name: string }>;
   }
 
