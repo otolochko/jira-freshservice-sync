@@ -390,6 +390,122 @@ test('a scan Jira never reports as complete retains its checkpoint and the work 
   } finally { f.db.close(); }
 });
 
+/** A JiraClient on the Cloud search (`/search/jql`) that serves `pages` in order, each response as given. */
+function cloudJira(pages: Array<{ keys: string[]; nextPageToken?: string; isLast?: boolean }>) {
+  const jira = new JiraClient({ baseUrl: 'https://example.invalid', email: 'test', apiToken: 'test' });
+  const tokens: Array<string | undefined> = [];
+  (jira as any).client = { post: async (url: string, body: any) => {
+    assert.equal(url, '/rest/api/3/search/jql');
+    const page = pages[tokens.length];
+    tokens.push(body.nextPageToken);
+    if (!page) throw new Error('Jira was asked for a page it did not offer');
+    const { keys, ...rest } = page;
+    return { data: { issues: keys.map(key => ({ key })), ...rest } };
+  } };
+  return { jira, tokens };
+}
+
+test('a short Cloud page with a token is read on, and the scan ends on the page Jira marks as the last (JFSHD-153)', async () => {
+  const f = fixture();
+  f.rule.direction = 'JIRA_TO_FRESH'; f.db.saveIntegration(f.rule);
+  const before = new Date(Date.now() - 60 * 60_000).toISOString();
+  f.db.getOrCreatePollingState(f.rule.id, f.rule.direction, before);
+  const { jira, tokens } = cloudJira([
+    { keys: Array.from({ length: 50 }, (_, i) => `P-${i + 1}`), nextPageToken: 'second', isLast: false },
+    { keys: ['P-51'], nextPageToken: 'third', isLast: false },
+    { keys: ['P-52'], isLast: true }
+  ]);
+  f.clients.jiraClient = jira as any;
+  try {
+    await f.polling.runOnce();
+    assert.deepEqual(queue(f.db).map(row => row.payload.jiraKey), Array.from({ length: 52 }, (_, i) => `P-${i + 1}`));
+    assert.deepEqual(tokens, [undefined, 'second', 'third']);
+    const state = f.db.getPollingStates()[0];
+    assert.ok(Date.parse(state.cursor) > Date.parse(before));
+    assert.equal(state.lastError, undefined);
+  } finally { f.db.close(); }
+});
+
+test('an empty Cloud page that Jira does not mark as the last keeps the checkpoint and the pages queued before it (JFSHD-153)', async () => {
+  const f = fixture();
+  f.rule.direction = 'JIRA_TO_FRESH'; f.db.saveIntegration(f.rule);
+  const before = new Date(Date.now() - 60 * 60_000).toISOString();
+  f.db.getOrCreatePollingState(f.rule.id, f.rule.direction, before);
+  const { jira, tokens } = cloudJira([
+    { keys: ['P-1'], nextPageToken: 'second', isLast: false },
+    { keys: [], nextPageToken: 'third', isLast: false }
+  ]);
+  f.clients.jiraClient = jira as any;
+  try {
+    await f.polling.runOnce();
+    assert.deepEqual(tokens, [undefined, 'second'], 'the scan stops at the empty page');
+    assert.deepEqual(queue(f.db).map(row => row.payload.jiraKey), ['P-1']);
+    const state = f.db.getPollingStates()[0];
+    assert.equal(state.cursor, before);
+    assert.equal(state.lastCompletedAt, undefined);
+    assert.match(state.lastError!, /empty non-final page/);
+  } finally { f.db.close(); }
+});
+
+test('a Freshworks listing that fails on a later page keeps the checkpoint and the first page; the retry adds only what is missing (JFSHD-153)', async () => {
+  const f = fixture();
+  f.rule.direction = 'FRESH_TO_JIRA'; f.db.saveIntegration(f.rule);
+  const before = new Date(Date.now() - 60 * 60_000).toISOString();
+  f.db.getOrCreatePollingState(f.rule.id, f.rule.direction, before);
+  let fail = true;
+  const pages: number[] = [];
+  f.clients.freshClient.getUpdatedTickets = async (_since: any, page: any) => {
+    pages.push(page);
+    if (page === 1) return Array.from({ length: 30 }, (_, i) => ({ id: i + 1 }));
+    if (fail) throw { response: { status: 503 } };
+    return [{ id: 31 }];
+  };
+  try {
+    await f.polling.runOnce();
+    let state = f.db.getPollingStates()[0];
+    assert.equal(state.cursor, before);
+    assert.equal(state.lastCompletedAt, undefined);
+    assert.match(state.lastError!, /503/);
+    assert.equal(queue(f.db).length, 30);
+    fail = false; due(f.db); await f.polling.runOnce();
+    state = f.db.getPollingStates()[0];
+    assert.ok(Date.parse(state.cursor) > Date.parse(before));
+    assert.equal(state.lastError, undefined);
+    assert.deepEqual(queue(f.db).map(row => row.payload.freshTicketId), Array.from({ length: 31 }, (_, i) => i + 1));
+    assert.deepEqual(pages, [1, 2, 1, 2]);
+  } finally { f.db.close(); }
+});
+
+test('a queue write that fails on a later page keeps the checkpoint; the retry queues the lost page without duplicating the first (JFSHD-153)', async () => {
+  const f = fixture();
+  f.rule.direction = 'JIRA_TO_FRESH'; f.db.saveIntegration(f.rule);
+  const before = new Date(Date.now() - 60 * 60_000).toISOString();
+  f.db.getOrCreatePollingState(f.rule.id, f.rule.direction, before);
+  f.clients.jiraClient.searchIssues = async (...args: any[]) => args[4]
+    ? { issues: [{ key: 'P-51' }], isLast: true }
+    : { issues: Array.from({ length: 50 }, (_, i) => ({ key: `P-${i + 1}` })), isLast: false, nextPageToken: 'next' } as any;
+  // SQLite refuses the second page of the first cycle, after the first page was committed.
+  const enqueue = f.db.enqueuePollingEntities.bind(f.db);
+  let writes = 0;
+  f.db.enqueuePollingEntities = (...args: Parameters<typeof enqueue>) => {
+    if (++writes === 2) throw new Error('disk I/O error');
+    return enqueue(...args);
+  };
+  try {
+    await f.polling.runOnce();
+    let state = f.db.getPollingStates()[0];
+    assert.equal(state.cursor, before);
+    assert.equal(state.lastCompletedAt, undefined);
+    assert.match(state.lastError!, /disk I\/O error/);
+    assert.equal(queue(f.db).length, 50);
+    due(f.db); await f.polling.runOnce();
+    state = f.db.getPollingStates()[0];
+    assert.ok(Date.parse(state.cursor) > Date.parse(before));
+    assert.equal(state.lastError, undefined);
+    assert.deepEqual(queue(f.db).map(row => row.payload.jiraKey), Array.from({ length: 51 }, (_, i) => `P-${i + 1}`));
+  } finally { f.db.close(); }
+});
+
 test('repeated Jira cursors and malformed Freshworks records retain progress', async () => {
   const f = fixture();
   f.clients.jiraClient.searchIssues = async () => ({ issues: [{ key: 'P-1' }], nextPageToken: 'repeat', isLast: false } as any);

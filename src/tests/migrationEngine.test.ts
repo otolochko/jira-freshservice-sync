@@ -625,3 +625,36 @@ test('Jira migration fails with real JiraClient when Cloud search returns a non-
   assert.ok(call >= 2);
   assert.match(task.errors.at(-1), /non-final page is missing nextPageToken|incomplete result set/i);
 });
+
+test('Jira migration on the offset fallback reads every page of a server that returns fewer issues than asked, and fails when the total is never reached (JFSHD-153)', async () => {
+  /** The legacy search of a server that returns one issue per page whatever maxResults asks for, and reports `total`. */
+  const offsetJira = (keys: string[], total: number) => {
+    const jira = new JiraClient({ baseUrl: 'https://jira.invalid', email: 'bot@example.com', apiToken: 'tok' });
+    const offsets: number[] = [];
+    (jira as any).client = { post: async (url: string, body: any) => {
+      if (url !== '/rest/api/3/search') throw { response: { status: 404 } };
+      if (body.maxResults === 0) return { data: { total } };
+      offsets.push(body.startAt);
+      return { data: { total, issues: keys.slice(body.startAt, body.startAt + 1).map(key => ({ id: key, key, fields: { summary: key } })) } };
+    } };
+    return { jira, offsets };
+  };
+  const run = async (keys: string[], total: number) => {
+    const { jira, offsets } = offsetJira(keys, total);
+    const synced: string[] = [];
+    const f = fixture({ clients: { jiraClient: jira, freshClient: {} }, handleJiraEvent: async event => { synced.push(event.issue.key); return true; } });
+    return { task: await f.run('JIRA_TO_FRESH'), synced, offsets };
+  };
+
+  const complete = await run(['T-1', 'T-2', 'T-3'], 3);
+  assert.deepEqual([complete.task.status, complete.task.processedItems, complete.task.successItems, complete.task.failedItems], ['COMPLETED', 3, 3, 0]);
+  assert.deepEqual(complete.synced, ['T-1', 'T-2', 'T-3']);
+  // The estimate before the run reads offset 0 once; the run then advances by what each page returned.
+  assert.deepEqual(complete.offsets.slice(-3), [0, 1, 2]);
+
+  // The server counts an issue its listing never returns: the items read are kept, and the task does not report completion.
+  const short = await run(['T-1', 'T-2', 'T-3'], 4);
+  assert.deepEqual(short.synced, ['T-1', 'T-2', 'T-3']);
+  assert.deepEqual([short.task.status, short.task.processedItems, short.task.successItems], ['FAILED', 3, 3]);
+  assert.match(short.task.errors.at(-1), /empty non-final page/i);
+});
