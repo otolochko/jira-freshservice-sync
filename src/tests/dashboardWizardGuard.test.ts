@@ -514,7 +514,7 @@ test('markup: the title and template picker of a copy, and the Duplicate button 
   const all = tags();
   const inWizard = all.filter(t => t.inDialog === 'wizard-dialog');
   assert.ok(inWizard.some(t => t.attrs['x-text'] === "wizardForm.id ? 'Edit Integration Rule' : (wizardDuplicate ? 'Duplicate integration rule' : 'New integration Rule Setup')"));
-  assert.ok(inWizard.some(t => t.attrs['x-show'] === '!wizardForm.id && !wizardDuplicate && ruleTemplates.length > 0'));
+  assert.ok(inWizard.some(t => t.attrs['x-show'] === '!wizardForm.id && !wizardDuplicate && wizardRuleTemplates.length > 0'));
   const actions = all.filter(t => t.name === 'button' && /^openWizard(Edit|Duplicate)\(item\)$|^deleteIntegration\(item\.id\)$/.test(t.attrs['@click'] || ''));
   assert.deepEqual(actions.map(t => t.attrs['@click']), ['openWizardEdit(item)', 'openWizardDuplicate(item)', 'deleteIntegration(item.id)']);
   assert.equal(actions[1].attrs[':aria-label'], "'Duplicate ' + (item.name || item.jiraProjectKey)");

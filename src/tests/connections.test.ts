@@ -1143,6 +1143,23 @@ test('an unreadable connection of the wrong type is refused with the type error,
 // API: metadata routes
 // ---------------------------------------------------------------------------------------------
 
+test('GET /api/fresh/metadata marks custom fields of either product', async t => {
+  const f = await fixture(t);
+  const ids = addConnections(f.db);
+  t.mock.method(FreshClient.prototype, 'getTicketFields', async () => [
+    { name: 'site', label: 'Site', default_field: false },
+    { name: 'tier', label: 'Tier', default: false },
+    { name: 'subject', label: 'Subject', default_field: true },
+    { name: 'status', label: 'Status', default: true }
+  ]);
+  t.mock.method(FreshClient.prototype, 'getAgents', async () => ({ items: [], truncated: false }));
+  t.mock.method(FreshClient.prototype, 'getDepartments', async () => ({ items: [], truncated: false }));
+  t.mock.method(FreshClient.prototype, 'getGroups', async () => ({ items: [], truncated: false }));
+  const res = await f.call('GET', `/api/fresh/metadata?connectionId=${ids.freshConnectionId}`);
+  assert.deepEqual(res.json().fields.map((field: any) => [field.name, field.custom]),
+    [['site', true], ['tier', true], ['subject', false], ['status', false]]);
+});
+
 test('metadata routes require the connectionId of a connection of the right type', async t => {
   const f = await fixture(t);
   const ids = addConnections(f.db);
@@ -1177,9 +1194,9 @@ test('metadata routes require the connectionId of a connection of the right type
   for (const url of jiraUrls) assert.equal((await f.call('GET', `${url}?connectionId=${ids.jiraConnectionId}`)).statusCode, 200, url);
   const freshMetadata = await f.call('GET', `/api/fresh/metadata?connectionId=${ids.freshConnectionId}`);
   assert.equal(freshMetadata.statusCode, 200);
-  // The status choices are offered beside the unchanged raw fields.
+  // The status choices are offered beside the raw fields, which gain only `custom`.
   assert.deepEqual(freshMetadata.json(), {
-    fields: ticketFields, agents: [], departments: [], groups: [],
+    fields: ticketFields.map(field => ({ ...field, custom: false })), agents: [], departments: [], groups: [],
     statuses: [{ id: 2, name: 'Open' }, { id: 3, name: 'Pending' }, { id: 6, name: 'On hold' }],
     fieldOptions: { status: ['Pending', 'Open', 'On hold'] }, truncated: []
   });

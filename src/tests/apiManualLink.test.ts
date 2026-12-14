@@ -98,7 +98,7 @@ function fakeProviders() {
     getIssue: (key: string) => state.issue(key),
     getComments: (key: string) => state.comments(key),
     updateIssue: async (key: string, fields: unknown) => { writes.push(`jira.updateIssue ${key} ${JSON.stringify(fields)}`); },
-    createRemoteLink: async (key: string, url: string) => { writes.push(`jira.createRemoteLink ${key} ${url}`); },
+    createRemoteLink: async (key: string, url: string, _title?: string, _summary?: string, branding?: { applicationType: string }) => { writes.push(`jira.createRemoteLink ${key} ${url}${branding ? ` ${branding.applicationType}` : ''}`); },
     addComment: async (key: string) => { writes.push(`jira.addComment ${key}`); return { id: 'pairing-comment' }; }
   };
   const freshClient = {
@@ -106,6 +106,7 @@ function fakeProviders() {
     getConversations: (id: number) => state.conversations(id),
     getTasks: (id: number) => state.tasks(id),
     getTicketUrl: (id: number) => `https://test.freshservice.com/helpdesk/tickets/${id}`,
+    getRemoteLinkBranding: () => ({ applicationType: 'com.freshworks.freshdesk', iconUrl: 'https://freshdesk.com/favicon.ico' }),
     updateTicket: async (id: number, payload: unknown) => { writes.push(`fresh.updateTicket ${id} ${JSON.stringify(payload)}`); return makeTicket(); },
     addNote: async (id: number, body: string, isPrivate: boolean) => { writes.push(`fresh.addNote ${id}`); return state.addNote(id, body, isPrivate); }
   };
@@ -695,7 +696,7 @@ test('POST /links writes the pairing artifacts, overwrites a stale id field and 
     assert.match(body.warnings[0], /pairing note/i);
     assert.deepEqual(f.writes, [
       'jira.updateIssue TEST-1 {"customfield_10185":"42"}',
-      'jira.createRemoteLink TEST-1 https://test.freshservice.com/helpdesk/tickets/42',
+      'jira.createRemoteLink TEST-1 https://test.freshservice.com/helpdesk/tickets/42 com.freshworks.freshdesk',
       'fresh.updateTicket 42 {"customFields":{"cf_jira_link":"https://test.atlassian.net/browse/TEST-1"}}',
       'jira.addComment TEST-1',
       'fresh.addNote 42'

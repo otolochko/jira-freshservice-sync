@@ -217,7 +217,7 @@ export async function writeLinkArtifacts(db: AppDatabase, jiraClient: JiraClient
 
   if (integration.issueLinking?.syncRemoteLinks) {
     try {
-      await jiraClient.createRemoteLink(jiraKey, freshClient.getTicketUrl(freshTicketId), `Freshworks Ticket #${freshTicketId}`, `Status: ${options.remoteLinkStatus}`);
+      await jiraClient.createRemoteLink(jiraKey, freshClient.getTicketUrl(freshTicketId), `Freshworks Ticket #${freshTicketId}`, `Status: ${options.remoteLinkStatus}`, freshClient.getRemoteLinkBranding());
     } catch (err: any) {
       console.warn(`[SyncEngine] Failed to create remote link on Jira ${jiraKey}:`, err.message);
       warnings.push(`Creating the remote link on Jira ${jiraKey} failed: ${classifySyncError(err).sanitizedMessage}`);

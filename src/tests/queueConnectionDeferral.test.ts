@@ -91,7 +91,7 @@ test('a postponed job runs normally once connections are assigned and it is due'
 });
 
 test('a job of a deleted integration is not postponed: it consumes attempts and fails with an alert', async () => {
-  const f = fixture({ withIntegration: false, handlerError: new Error('Jira or Freshservice connection is missing') });
+  const f = fixture({ withIntegration: false, handlerError: new Error('Jira or Freshworks connection is missing') });
   try {
     f.db.pushQueueJob({ id: 'poll', type: 'POLL_SYNC', payload: { integrationId: 'deleted', direction: 'JIRA_TO_FRESH', jiraKey: 'P-1' }, maxAttempts: 1 });
     assert.equal(await run(f.worker), true);

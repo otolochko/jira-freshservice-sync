@@ -96,6 +96,7 @@ function fixture(t: TestContext, over: any = {}, linked = false) {
   const fresh: any = {
     addNote: async () => ({ id: 1 }),
     getTicketUrl: () => 'https://fresh.invalid/tickets/1',
+    getRemoteLinkBranding: () => ({ applicationType: 'com.freshworks.freshservice', iconUrl: 'https://freshservice.com/favicon.ico' }),
     getTicket: async () => ({ id: 1, subject: 'subject', description: '<p>body</p>', status: 2, priority: 2, responder_id: null }),
     createTicket: async (params: any) => { freshCreates.push(params); return { id: 1, subject: params.subject, status: params.status, priority: params.priority }; },
     updateTicket: async (_: number, payload: any) => { freshUpdates.push(payload); return { id: 1, ...payload }; },

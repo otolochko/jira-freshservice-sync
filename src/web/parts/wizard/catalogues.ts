@@ -22,6 +22,9 @@ export const defaultJiraFields: FieldOption[] = [
   { id: 'customfield_10012', name: 'Approver groups' }
 ];
 
+/** Fallback ids only Freshservice has: left out of the fallback list on a Freshdesk connection. */
+export const FRESHSERVICE_ONLY_FIELD_IDS = ['department_id', 'category', 'sub_category', 'item_category', 'urgency', 'impact'];
+
 export const defaultFreshFields: FieldOption[] = [
   { id: 'subject', name: 'Subject / Title' },
   { id: 'description', name: 'Description' },

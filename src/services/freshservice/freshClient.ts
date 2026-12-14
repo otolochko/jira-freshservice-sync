@@ -106,6 +106,13 @@ export class FreshClient {
     return buildFreshTicketUrl(this.config, ticketId);
   }
 
+  /** Application type and icon of the Jira remote link of a pair, following the connection's product. */
+  getRemoteLinkBranding(): { applicationType: string; iconUrl: string } {
+    return this.config.platform === 'freshdesk'
+      ? { applicationType: 'com.freshworks.freshdesk', iconUrl: 'https://freshdesk.com/favicon.ico' }
+      : { applicationType: 'com.freshworks.freshservice', iconUrl: 'https://freshservice.com/favicon.ico' };
+  }
+
   private formatErrorMessage(err: any): string {
     if (err.response?.status === 404) {
       const platformName = this.config.platform === 'freshdesk' ? 'Freshdesk' : 'Freshservice';
@@ -353,7 +360,8 @@ export class FreshClient {
     return tickets;
   }
 
-  async filterTickets(filterQuery?: string, page = 1): Promise<{ tickets: FreshTicket[]; total?: number }> {
+  /** `pageSize` is the per-page count requested, so a caller can tell a short (last) page from a full one. */
+  async filterTickets(filterQuery?: string, page = 1): Promise<{ tickets: FreshTicket[]; total?: number; pageSize: number }> {
     const q = (filterQuery || '').trim();
     const historicalSince = '1970-01-01T00:00:00Z';
 
@@ -362,12 +370,14 @@ export class FreshClient {
       if (this.config.platform === 'freshdesk' && page > 300) {
         throw new Error('Freshdesk ticket listing page limit reached; narrow the migration scope');
       }
+      // Freshdesk allows 100 per page and 300 pages (30,000 tickets); Freshservice keeps 30.
+      const pageSize = this.config.platform === 'freshdesk' ? 100 : 30;
       const res = await this.client.get('/api/v2/tickets', {
-        params: { page, per_page: 30, updated_since: historicalSince }
+        params: { page, per_page: pageSize, updated_since: historicalSince }
       });
       const tickets = Array.isArray(res.data) ? res.data : res.data?.tickets;
       if (!Array.isArray(tickets)) throw new Error('Invalid Freshworks ticket listing response');
-      return { tickets };
+      return { tickets, pageSize };
     }
 
     // 2. Department-based query: e.g. "department_id:12345"
@@ -382,7 +392,7 @@ export class FreshClient {
       });
       const tickets = Array.isArray(res.data) ? res.data : res.data?.tickets;
       if (!Array.isArray(tickets)) throw new Error('Invalid Freshworks ticket listing response');
-      return { tickets };
+      return { tickets, pageSize: 30 };
     }
 
     // 3. Custom query expression: e.g. "status:2" or "created_at:>'2024-01-01'"
@@ -398,7 +408,7 @@ export class FreshClient {
       throw new Error('Invalid Freshworks filtered ticket response');
     }
     if (isDesk && total > 300) throw new Error('Freshdesk filter exceeds the 300 ticket limit; narrow the migration query');
-    return { tickets, total };
+    return { tickets, total, pageSize: 30 };
   }
 
   async addNote(

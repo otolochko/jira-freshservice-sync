@@ -93,7 +93,7 @@ const GETTERS = [
   'maintenanceSince', 'manualSyncIntegrations', 'manualSyncRuleUnavailable', 'migrationInProgress', 'migrationTask', 'migrationTaskDiagnostics', 'migrationTaskErrors', 'moreNavActive', 'notificationBusy', 'notificationEditingRecord', 'notificationRoutingHint', 'notificationRuleOptions', 'notificationSettingsDirty', 'notificationWebhookHint',
   'notificationWebhookPlaceholder', 'overviewRules', 'paletteGroups', 'paletteItems', 'pollingIntervalOptions', 'previewBidirectional', 'queueRangeLabel', 'reconcileBlocked', 'runSuccess', 'schedulePreview', 'schedulePreviewShown', 'scheduleTimeZoneError', 'syncLinksFigure', 'timeZoneToggleLabel', 'visibleChartCards',
   'wizardCreateMeta', 'wizardFreshClosedStatusOptions', 'wizardFreshDepartmentOptions', 'wizardFreshGroupOptions', 'wizardFreshName', 'wizardFreshPlatform',
-  'wizardFreshTicketTypeOptions', 'wizardFreshTicketTypeUnavailable', 'wizardJqlMatchText', 'wizardJqlTest', 'wizardJqlTestBlocked', 'wizardSlugError', 'wizardWarnings',
+  'wizardFreshTicketTypeOptions', 'wizardFreshTicketTypeUnavailable', 'wizardJqlMatchText', 'wizardJqlTest', 'wizardJqlTestBlocked', 'wizardRuleTemplates', 'wizardSlugError', 'wizardWarnings',
 ];
 const ACCESSORS = ['activeSweepChoice'];
 

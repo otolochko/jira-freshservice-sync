@@ -158,7 +158,7 @@ export class MigrationEngine {
             total = searchRes.total;
             break;
           }
-          if (searchRes.tickets.length < 30) break;
+          if (searchRes.tickets.length < (searchRes.pageSize ?? 30)) break;
         }
         return totalCapped ? { total, preview, totalCapped } : { total, preview };
       }
@@ -697,7 +697,7 @@ export class MigrationEngine {
 
           page++;
           if (res.total !== undefined && fetched >= res.total) break;
-          if (res.tickets.length < 30) {
+          if (res.tickets.length < (res.pageSize ?? 30)) {
             if (res.total !== undefined && fetched < res.total) {
               throw new Error(`Freshworks filter returned an incomplete result set (${fetched} of ${res.total})`);
             }

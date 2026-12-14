@@ -1473,9 +1473,11 @@ Fetches live Freshworks metadata in parallel:
 
 Agents, departments and groups are read page by page (100 per page, following the `Link` header, at most 50 pages each). While the site is paused for a rate limit no list page is sent and the request answers `500`. `truncated` names the lists that stopped at that cap (for example `["groups"]`; `[]` when every list is complete), and the rule editor then notes under the picker that only the first 5,000 are listed. A 403 or 404 gives an empty list.
 
+Each returned field carries `custom` (boolean): `true` for a custom field (Freshdesk `default: false`, Freshservice `default_field: false`, or a name starting with `cf_`).
+
 `statuses` is derived from the `status` ticket field (no extra request): every choice with a positive integer code and a label, custom statuses included, once per code, sorted by code. Freshservice choices (`[{ "id": 2, "value": "Open" }, ...]`), Freshdesk choices (`{ "2": ["Open", "Open"], "6": ["Waiting on Customer", "Awaiting your Reply"], ... }`, the first (agent) label is used) and `{ "<code>": "label" }` maps are read. It is `[]` when the account exposes no `status` field. The rule editor offers these statuses in the Status matrix.
 
-`fieldOptions` is also derived from the fields (no extra request): for each field with choices, by field `name`, the labels the auto-map compares option values by (`choiceLabels`: a string, an object's `value`, `label` or `name`, the label of an `[id, label]` pair, or the keys of a `{ key: … }` map, so an id-keyed map such as the example's `status` gives its codes), trimmed, once each. Fields without choices are left out. The rule editor suggests them in the field settings' **Option value mappings**. The raw `fields` are returned unchanged.
+`fieldOptions` is also derived from the fields (no extra request): for each field with choices, by field `name`, the labels the auto-map compares option values by (`choiceLabels`: a string, an object's `value`, `label` or `name`, the label of an `[id, label]` pair, or the keys of a `{ key: … }` map, so an id-keyed map such as the example's `status` gives its codes), trimmed, once each. Fields without choices are left out. The rule editor suggests them in the field settings' **Option value mappings**. The raw `fields` are returned with only `custom` added.
 
 - **Method**: `GET`
 - **Path**: `/api/fresh/metadata`
@@ -2227,7 +2229,7 @@ curl -H "Authorization: Bearer $MANAGEMENT_API_TOKEN" -X POST \
 
 ### GET /api/integrations/templates
 
-Starter rule templates for the setup wizard: `itsm-incident`, `service-request` (one-way `FRESH_TO_JIRA`, because Freshservice cannot create Service Requests) and `bug-escalation` (tag/label trigger filters on new items, and a two-way labels ⟷ tags mapping whose `DENY` `labelTagFilter` keeps those two routing items on their own side). A template carries no connections, project key or name.
+Starter rule templates for the setup wizard: `itsm-incident`, `service-request` (one-way `FRESH_TO_JIRA`, because Freshservice cannot create Service Requests) and `bug-escalation` (tag/label trigger filters on new items, and a two-way labels ⟷ tags mapping whose `DENY` `labelTagFilter` keeps those two routing items on their own side). A template carries no connections, project key or name. A template may carry `platforms` (`["freshservice"]` on `service-request`); absent, it is offered for both products. The editor offers 'Service request' only for a Freshservice connection (or before a connection is chosen), and on a Freshdesk connection a template sets its ticket type only when the connection's ticket types include it, otherwise the type already in the form is kept.
 
 - **Response `(200 OK)`**:
   ```json

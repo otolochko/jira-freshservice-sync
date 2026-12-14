@@ -222,6 +222,26 @@ test('historical migration listing includes an explicit lower bound with or with
   }
 });
 
+test('unfiltered historical listing asks Freshdesk for 100 per page and Freshservice for 30, and reports the page size', async () => {
+  for (const [platform, size] of [['freshdesk', 100], ['freshservice', 30]] as const) {
+    const client = createClient(platform);
+    const requests: any[] = [];
+    (client as any).client = { get: async (_url: string, options: any) => { requests.push(options.params); return { data: { tickets: [{ id: 1 }] } }; } };
+    assert.deepEqual(await client.filterTickets(''), { tickets: [{ id: 1 }], pageSize: size });
+    assert.equal(requests[0].per_page, size);
+    // The department branch keeps 30 on both products.
+    assert.equal((await client.filterTickets('department_id:7')).pageSize, 30);
+    assert.equal(requests[1].per_page, 30);
+  }
+});
+
+test('the remote link branding follows the platform', () => {
+  assert.deepEqual(createClient('freshservice').getRemoteLinkBranding(),
+    { applicationType: 'com.freshworks.freshservice', iconUrl: 'https://freshservice.com/favicon.ico' });
+  assert.deepEqual(createClient('freshdesk').getRemoteLinkBranding(),
+    { applicationType: 'com.freshworks.freshdesk', iconUrl: 'https://freshdesk.com/favicon.ico' });
+});
+
 test('migration filters use the provider endpoint and response shape, and never fall back on errors', async () => {
   for (const platform of ['freshservice', 'freshdesk'] as const) {
     const client = createClient(platform);
@@ -231,7 +251,7 @@ test('migration filters use the provider endpoint and response shape, and never 
       assert.equal(options.params.query, '"status:2"');
       return { data: platform === 'freshdesk' ? { results: [{ id: 1 }], total: 1 } : { tickets: [{ id: 1 }], total: 1 } };
     } };
-    assert.deepEqual(await client.filterTickets('status:2'), { tickets: [{ id: 1 }], total: 1 });
+    assert.deepEqual(await client.filterTickets('status:2'), { tickets: [{ id: 1 }], total: 1, pageSize: 30 });
     assert.deepEqual(requests, [platform === 'freshdesk' ? '/api/v2/search/tickets' : '/api/v2/tickets/filter']);
     for (const status of [400, 404]) {
       let calls = 0;
@@ -885,7 +905,7 @@ test('getUpdatedTickets and filterTickets validate responses and pass platform p
       return { data: { tickets: [{ id: 9 }], total: 1 } };
     }
   };
-  assert.deepEqual(await fresh.filterTickets('"status:2"'), { tickets: [{ id: 9 }], total: 1 });
+  assert.deepEqual(await fresh.filterTickets('"status:2"'), { tickets: [{ id: 9 }], total: 1, pageSize: 30 });
 });
 
 test('addNote without attachments, updateNote, getConversations pagination, and addAttachmentAsNote', async () => {

@@ -18,6 +18,8 @@ export interface FieldOption {
   schema?: JiraFieldSchema;
   /** Freshworks fields only: the labels of its choices (GET /api/fresh/metadata `fieldOptions`); absent without choices. */
   options?: string[];
+  /** Freshworks fields only: true for a custom ticket field of either product (GET /api/fresh/metadata `fields`). */
+  custom?: boolean;
   [key: string]: unknown;
 }
 
@@ -204,6 +206,8 @@ export interface RuleTemplate {
   rule?: Record<string, unknown>;
   freshTicketType?: string;
   jiraIssueTypeCandidates?: string[];
+  /** The Freshworks products the template suits; absent: both. */
+  platforms?: Array<'freshservice' | 'freshdesk'>;
   [key: string]: unknown;
 }
 

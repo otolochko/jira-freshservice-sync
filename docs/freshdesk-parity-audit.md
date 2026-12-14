@@ -32,7 +32,7 @@ products by the analysts, and 108 after the verifiers' corrections were applied.
 ## Status after the audit
 
 Four entries were closed in the same change that added this document. The rules they introduce are in Project Pitfalls
-§43; the findings below and the capability matrix still describe the state on the audit date.
+§43 (and §32 for the editor warning of F14); the findings below and the capability matrix still describe the state on the audit date.
 
 - **F1** (sub-task sync on Freshdesk): an enabled rule on a Freshdesk connection with sub-task sync is refused on save,
   rollback, apply and external import; the Freshworks client throws a fatal validation error before any task request on
@@ -44,6 +44,21 @@ Four entries were closed in the same change that added this document. The rules 
   `*.freshservice.com` domain only with `freshservice`, on create and update. Stored connections are not re-validated.
 - **F19** (Freshservice task status 4, Blocked): the Jira sub-task keeps its status and the Freshworks baseline is
   recorded, so the tasks step no longer fails.
+
+A second change closed five more entries:
+
+- **F3** (rule templates): the 'Service request' template is offered only for a Freshservice connection, and on a
+  Freshdesk connection a template sets its ticket type only when the connection has that type.
+- **F5** (Freshdesk historical migration), partly: the unfiltered listing reads 100 tickets per page, which raises the
+  ceiling from 9,000 to 30,000 tickets. The 300-result limit of a custom query and the missing cursor are unchanged.
+- **F14** (Freshdesk statuses 6 and 7): the engine's fallback is unchanged, because a default for them would change
+  what existing rules do. The rule editor now lists the connection's statuses outside 2-5 that have no Freshworks to
+  Jira row as a warning on the Statuses stage.
+- **F22** (custom-field suggestions): the field catalogue marks custom fields of either product and the editor
+  suggests by that mark, so Freshservice fields without the `cf_` prefix are offered.
+- **F41** (Freshservice naming), partly: the handler error names Freshworks, the Jira remote link of a Freshdesk pair
+  carries the Freshdesk application type and icon, and the fallback field list leaves out the Freshservice-only fields
+  on a Freshdesk connection. Example texts and placeholders that name Freshservice are unchanged.
 
 ## Method and limits
 
@@ -83,7 +98,8 @@ Limits of the audit:
 
 Severity is the verifier's. Verdict is the least certain verdict among the merged source ids (Confirmed, Partly,
 Unverifiable); a Partly or Unverifiable entry states what remains unproven. The Documented column says whether the
-repository already documents the finding (Yes, Partly, No). Status is `Fixed` for the entries closed by the change this audit was committed with (see "Status after the audit") and `Open` otherwise. Evidence references
+repository already documents the finding (Yes, Partly, No). Status is `Fixed` or `Partly fixed` for the entries closed after the audit (see "Status after the audit") and
+`Open` otherwise. Evidence references
 are `path:line` from the audit data. "Provider fact check" names how the provider-side fact was established:
 `official-reference-fetched` (the official API reference was read), `repo-docs`, `repo-tests-or-fixtures`, `memory`, or
 `none-needed` (the finding is about the repository only).
@@ -94,9 +110,9 @@ are `path:line` from the audit data. "Provider fact check" names how the provide
 |---|---|---|---|---|---|
 | F1 | Sub-task sync is offered and saved for Freshdesk rules but calls ticket-task endpoints Freshdesk does not have | High | Confirmed | No | Fixed |
 | F2 | A Freshservice department id is accepted on a Freshdesk rule and sent or matched there | Medium | Confirmed | Partly | Fixed |
-| F3 | Rule templates carry Freshservice ticket types and are not platform-aware | Medium | Confirmed | No | Open |
+| F3 | Rule templates carry Freshservice ticket types and are not platform-aware | Medium | Confirmed | No | Fixed |
 | F4 | A Freshworks connection's `platform` is never checked against its domain | Medium | Confirmed | No | Fixed |
-| F5 | Freshdesk historical migration stops at 9,000 tickets, or at 300 results with a query | Medium | Confirmed | Yes | Open |
+| F5 | Freshdesk historical migration stops at 9,000 tickets, or at 300 results with a query | Medium | Confirmed | Yes | Partly fixed |
 | F6 | Creation-marker scan reads every candidate ticket separately on Freshdesk | Medium | Confirmed | No | Open |
 | F7 | Total attachment size per ticket is 20 MB on Freshdesk and is not handled | Medium | Confirmed | No | Open |
 | F8 | Freshdesk discovery orders by `updated_at`, so a ticket changed during a scan can be skipped | Medium | Partly | Partly | Open |
@@ -105,7 +121,7 @@ are `path:line` from the audit data. "Provider fact check" names how the provide
 | F11 | Top-level field classification is not platform-aware | Low | Partly | Partly | Open |
 | F12 | No company or product routing for new Freshdesk tickets | Low | Confirmed | Partly | Open |
 | F13 | Freshdesk outbound-email tickets do not accept `subject` or `description` updates | Low | Partly | No | Open |
-| F14 | Freshdesk statuses 6 and 7 have no default mapping to Jira | Low | Confirmed | No | Open |
+| F14 | Freshdesk statuses 6 and 7 have no default mapping to Jira | Low | Confirmed | No | Fixed |
 | F15 | Connection test does not show the authenticated agent on Freshdesk | Low | Confirmed | No | Open |
 | F16 | A Freshdesk connection on a custom domain cannot download attachments from the regional host | Low | Confirmed | Partly | Open |
 
@@ -394,7 +410,7 @@ are `path:line` from the audit data. "Provider fact check" names how the provide
 | F19 | A Freshservice task in status 4 (Blocked) fails the tasks step on every pass | Medium | Confirmed | No | Fixed |
 | F20 | Freshservice files of 25-40 MB exceed the download cap and are not transferred | Medium | Confirmed | Partly | Open |
 | F21 | Rejecting an uncertain creation on Freshservice always needs a second confirmation | Low | Confirmed | Yes | Open |
-| F22 | Custom-field suggestions in the editor are filtered by the `cf_` prefix, which Freshservice fields do not have | Low | Confirmed | No | Open |
+| F22 | Custom-field suggestions in the editor are filtered by the `cf_` prefix, which Freshservice fields do not have | Low | Confirmed | No | Fixed |
 | F23 | Rule preview does not reproduce the Freshservice refusal to change the ticket type | Low | Confirmed | No | Open |
 
 #### F17. Only the primary workspace is discovered, migrated, reconciled and scanned on Freshservice
@@ -788,7 +804,7 @@ are `path:line` from the audit data. "Provider fact check" names how the provide
 
 | # | Finding | Severity | Verdict | Documented | Status |
 |---|---|---|---|---|---|
-| F41 | Freshservice names, branding and field fallbacks are shown to Freshdesk operators | Low | Confirmed | No | Open |
+| F41 | Freshservice names, branding and field fallbacks are shown to Freshdesk operators | Low | Confirmed | No | Partly fixed |
 | F42 | Constants and docs call platform-neutral comment behaviour Freshdesk-specific | Low | Confirmed | No | Open |
 | F43 | The migration filter hint is one example for both products | Low | Confirmed | No | Open |
 

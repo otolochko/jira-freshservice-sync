@@ -696,3 +696,59 @@ test('markup: the preview offers the source choice only for a two-way rule, save
   d.app.previewResult = { action: 'UPDATE', target: { id: 'SD-7' } };
   assert.equal(run(target['x-text']), 'SD-7');
 });
+
+// --- Freshworks statuses without a Freshworks -> Jira row ------------------------------------------
+
+test('statuses without a Freshworks -> Jira row outside 2-5 are warned about, in catalogue order', () => {
+  const catalogue = (...ids: number[]) => ids.map(id => ({ id, name: ({ 6: 'Waiting on Customer', 7: 'Waiting on Third Party' } as Record<number, string>)[id] || 'S' + id }));
+  const run = (rule: Record<string, unknown>, statuses: unknown[]) =>
+    plain(collectWizardWarnings({ statusMappings: [], ...rule }, [], null, statuses)).filter((w: { message: string }) => w.message.startsWith('Freshworks statuses without a row'));
+  const rows = (...r: Array<[number, string | undefined]>) => r.map(([freshStatus, direction]) => ({ jiraStatus: 'J' + freshStatus, freshStatus: String(freshStatus), ...(direction ? { direction } : {}) }));
+  const all = catalogue(2, 3, 4, 5, 6, 7);
+  const found = run({ direction: 'BIDIRECTIONAL', statusMappings: rows([2, undefined], [3, undefined], [4, undefined]) }, all);
+  assert.deepEqual(found, [{ stage: 'statuses', message: 'Freshworks statuses without a row leave the Jira status unchanged: Waiting on Customer (6), Waiting on Third Party (7)' }]);
+  assert.match(run({ direction: 'FRESH_TO_JIRA', statusMappings: rows([6, 'JIRA_TO_FRESH']) }, all)[0].message, /Customer \(6\), Waiting on Third Party \(7\)$/, 'a Jira -> Freshworks row does not cover it');
+  for (const direction of ['BIDIRECTIONAL', 'FRESH_TO_JIRA', undefined]) {
+    assert.match(run({ direction: 'BIDIRECTIONAL', statusMappings: rows([6, direction]) }, all)[0].message, /: Waiting on Third Party \(7\)$/);
+  }
+  assert.deepEqual(run({ direction: 'JIRA_TO_FRESH' }, all), []);
+  assert.deepEqual(run({ direction: 'BIDIRECTIONAL' }, []), []);
+  assert.deepEqual(run({ direction: 'BIDIRECTIONAL' }, catalogue(2, 3, 4, 5)), []);
+  assert.deepEqual(run({ direction: 'BIDIRECTIONAL', fieldMappings: [{ jiraField: 'status', freshField: 'status', direction: 'BIDIRECTIONAL' }] }, all), []);
+  assert.deepEqual(run({ direction: 'BIDIRECTIONAL', fieldMappings: [{ jiraField: 'status', freshField: 'cf_state', direction: 'JIRA_TO_FRESH' }] }, all).length, 1, 'a Jira -> Freshworks mapping does not own it');
+  assert.deepEqual(run({ direction: 'BIDIRECTIONAL', fieldMappings: [{ jiraField: 'status', freshField: 'status', direction: 'JIRA_TO_FRESH' }] }, all), [], 'the status pair owns it in any direction');
+  assert.deepEqual(run({ direction: 'BIDIRECTIONAL', fieldMappings: [{ jiraField: 'status.name', freshField: 'cf_state', direction: 'FRESH_TO_JIRA' }] }, all), [], 'a Freshworks -> Jira mapping into the status owns it');
+  assert.deepEqual(plain(collectWizardWarnings({ direction: 'BIDIRECTIONAL', statusMappings: [] }, [], null)).filter((w: { message: string }) => w.message.startsWith('Freshworks statuses')), [], 'the argument is optional');
+});
+
+// --- Custom field suggestions and the fallback field list per platform ------------------------------
+
+test('the custom field suggestions include fields the server marks custom, and cf_ fields without the flag', async () => {
+  const { app, answers } = dashboard();
+  answers['/api/fresh/metadata'] = { data: { fields: [
+    { name: 'employee_id', label: 'Employee', type: 'text', custom: true },
+    { name: 'priority', label: 'Priority', type: 'number', custom: false },
+    { name: 'cf_old', label: 'Old', type: 'text' },
+  ] } };
+  app.connections = [{ id: 'c', config: { platform: 'freshservice' } }];
+  app.wizardForm = { freshConnectionId: 'c' };
+  await app.loadSchemaMetadata();
+  assert.deepEqual(plain(app.freshCustomFieldOptions).map((f: { id: string }) => f.id), ['employee_id', 'cf_old']);
+});
+
+test('the fallback Fresh field list leaves out the Freshservice-only fields on a Freshdesk connection', () => {
+  const only = ['department_id', 'category', 'sub_category', 'item_category', 'urgency', 'impact'];
+  const ids = (platform: string) => {
+    const { app } = dashboard();
+    app.connections = platform ? [{ id: 'c', config: { platform } }] : [];
+    app.wizardForm = { freshConnectionId: platform ? 'c' : '' };
+    app.freshFields = [];
+    return [app.filterFieldOptions('fresh', ''), app.filteredFreshFields('')].map(list => plain(list).map((f: { id: string }) => f.id));
+  };
+  // Both pickers that fall back to the built-in list: trigger filter conditions and field mappings.
+  for (const picker of [0, 1]) {
+    for (const platform of ['freshservice', '']) assert.ok(only.every(id => ids(platform)[picker].includes(id)), platform || 'no connection');
+    assert.ok(only.every(id => !ids('freshdesk')[picker].includes(id)));
+    assert.ok(ids('freshdesk')[picker].includes('subject'));
+  }
+});

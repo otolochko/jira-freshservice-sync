@@ -17,6 +17,7 @@ interface RawFreshField {
   name?: string;
   label?: string;
   type?: string;
+  custom?: boolean;
   choices?: Array<string | { value?: unknown; label?: unknown; name?: unknown } | null>;
 }
 
@@ -361,6 +362,7 @@ export function wizardMetadataPart(api: ApiClient) {
                       id: f.name || String(f.id),
                       name: f.label || f.name || String(f.id),
                       type: f.type || 'text',
+                      custom: f.custom === true,
                       ...(options.length ? { options } : {})
                     };
                   });

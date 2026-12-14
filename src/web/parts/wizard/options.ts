@@ -1,5 +1,5 @@
 import type { App } from '../../app.js';
-import type { FreshStatus, IdName } from './types.js';
+import type { FreshStatus, IdName, RuleTemplate } from './types.js';
 
 /** A choice of an interval select. */
 export interface IntervalOption {
@@ -14,6 +14,11 @@ const DEFAULT_COMMENT_HEADERS = { freshNote: '[Jira | {{author}}]:', jiraComment
 export function wizardOptionsPart() {
   return {
     get wizardFreshPlatform(): string { return this.connectionById(this.wizardForm.freshConnectionId)?.config?.platform || ''; },
+    /** The rule templates to offer: all while the connection's platform is unknown, else those that suit it. */
+    get wizardRuleTemplates(): RuleTemplate[] {
+      const platform = this.wizardFreshPlatform;
+      return !platform ? this.ruleTemplates : this.ruleTemplates.filter((t: RuleTemplate) => !t.platforms || (t.platforms as string[]).includes(platform));
+    },
     get wizardFreshTicketTypeOptions(): string[] {
       // Hardcoded fallback is Freshservice-only; Freshdesk types differ per instance.
       const fallback = this.wizardFreshPlatform === 'freshservice' ? ['Incident', 'Service Request'] : [];

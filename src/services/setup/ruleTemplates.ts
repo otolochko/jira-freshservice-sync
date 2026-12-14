@@ -8,6 +8,8 @@ export interface RuleTemplate {
   /** The first candidate the Jira project offers wins; otherwise the wizard keeps the current issue type. */
   jiraIssueTypeCandidates: string[];
   freshTicketType: string;
+  /** Products the template is for; absent: offered for both products. */
+  platforms?: Array<'freshservice' | 'freshdesk'>;
   rule: Partial<IntegrationRule>;
 }
 
@@ -58,6 +60,7 @@ export const RULE_TEMPLATES: RuleTemplate[] = [
     description: 'Freshworks service requests create Jira issues. One-way because Freshservice cannot create Service Requests from outside the service catalog.',
     jiraIssueTypeCandidates: ['Service Request', '[System] Service request', 'Task'],
     freshTicketType: 'Service Request',
+    platforms: ['freshservice'],
     rule: {
       ...common(),
       direction: 'FRESH_TO_JIRA',

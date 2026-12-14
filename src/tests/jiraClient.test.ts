@@ -822,9 +822,16 @@ test('getTransitions, transitionIssueToStatus false path, and createRemoteLink',
   assert.equal(link.body.globalId, 'freshworks:https://help.example/tickets/5');
   assert.equal(link.body.object.summary, 'Linked Ticket');
   assert.equal(link.body.object.icon.url16x16, 'https://freshservice.com/favicon.ico');
+  assert.equal(link.body.application.type, 'com.freshworks.freshservice');
+  const deskLink = await jira.createRemoteLink('P-1', 'https://help.example/a/tickets/5', 'Ticket #5', undefined,
+    { applicationType: 'com.freshworks.freshdesk', iconUrl: 'https://freshdesk.com/favicon.ico' });
+  assert.equal(deskLink.body.application.type, 'com.freshworks.freshdesk');
+  assert.equal(deskLink.body.object.icon.url16x16, 'https://freshdesk.com/favicon.ico');
+  assert.equal(deskLink.body.application.name, 'Freshworks Ticket');
+  assert.equal(deskLink.body.globalId, 'freshworks:https://help.example/a/tickets/5');
 
   (jira as any).client.post = async () => { throw new Error('boom'); };
-  assert.equal(await jira.createRemoteLink('P-1', 'https://help.example/tickets/5', 'Ticket #5', 'Summary', 'https://icon'), null);
+  assert.equal(await jira.createRemoteLink('P-1', 'https://help.example/tickets/5', 'Ticket #5', 'Summary', { applicationType: 'x', iconUrl: 'https://icon' }), null);
 });
 
 test('matchesIssueJql handles invalid IDs, missing match entry, and false match', async () => {
