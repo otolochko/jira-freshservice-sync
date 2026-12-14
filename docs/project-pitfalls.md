@@ -3309,7 +3309,10 @@ The 2026-12-14 audit of the differences is docs/freshdesk-parity-audit.md.
   each job that reaches a task call fails once with the 400 message. A custom host
   (`ALLOW_CUSTOM_PROVIDER_HOSTS=true`) is not tied to a platform. Field mappings are not checked against the
   platform: a Freshservice-only field name (`category`, `urgency`, `impact`, `department_id`) typed into a Freshdesk
-  rule, or `company_id` / `product_id` into a Freshservice rule, is sent and rejected by the provider.
+  rule, or `company_id` / `product_id` into a Freshservice rule, is sent and rejected by the provider. An update of a
+  connection (`PUT /api/connections/:id`) does not look at the enabled rules that use it: a connection moved to the
+  other product (platform and domain together; without a confirmation when it has no synchronized records) leaves
+  those rules with their options, as it always did with the Service Request ticket type, until each is saved again.
 - **Check:** `src/tests/connections.test.ts` (rule options per platform and direction; platform against domain on
   create and update; custom hosts), `src/tests/integrationTransfer.test.ts` (apply and its dry run),
   `src/tests/freshClient.test.ts` (no request is made; the error is a fatal `VALIDATION`, not `NOT_FOUND`) and

@@ -1017,6 +1017,34 @@ test('a custom Freshworks host is accepted with either platform when custom host
   }
 });
 
+test('a platform-only change, possible only on a custom host, needs the API key again and a confirmation for a linked connection', async t => {
+  const f = await fixture(t);
+  stubProviders(t);
+  const prior = process.env.ALLOW_CUSTOM_PROVIDER_HOSTS;
+  process.env.ALLOW_CUSTOM_PROVIDER_HOSTS = 'true';
+  t.after(() => { if (prior === undefined) delete process.env.ALLOW_CUSTOM_PROVIDER_HOSTS; else process.env.ALLOW_CUSTOM_PROVIDER_HOSTS = prior; });
+  const { freshConnectionId } = addLinkedConnections(f.db);
+  const url = `/api/connections/${freshConnectionId}`;
+  const domain = 'helpdesk.example.internal';
+  const moved = await f.call('PUT', url, { config: { platform: 'freshservice', domain, apiKey: 'KEY-1' }, confirmSiteChange: true });
+  assert.equal(moved.statusCode, 200, moved.body);
+  const stored = () => { const { platform, domain: host } = f.db.getFreshConnectionConfig(freshConnectionId)!; return { platform, domain: host }; };
+
+  // The platform is part of the credential target: the stored key is not sent to the other product's API.
+  const keyless = await f.call('PUT', url, { config: { platform: 'freshdesk', domain, apiKey: '' }, confirmSiteChange: true });
+  assert.equal(keyless.statusCode, 400, keyless.body);
+  assert.ok(keyless.json().details.fields['config.apiKey']?.length);
+  // The platform is part of the site: the same host as another product is another site for the linked records.
+  const blocked = await f.call('PUT', url, { config: { platform: 'freshdesk', domain, apiKey: 'KEY-2' } });
+  assert.equal(blocked.statusCode, 409, blocked.body);
+  assert.deepEqual(blocked.json(), siteChangeConflict);
+  assert.deepEqual(stored(), { platform: 'freshservice', domain });
+
+  const confirmed = await f.call('PUT', url, { config: { platform: 'freshdesk', domain, apiKey: 'KEY-2' }, confirmSiteChange: true });
+  assert.equal(confirmed.statusCode, 200, confirmed.body);
+  assert.deepEqual(stored(), { platform: 'freshdesk', domain });
+});
+
 test('assigning connections to a legacy integration backfills its links; a colliding link is refused with 409', async t => {
   const f = await fixture(t);
   f.db.saveIntegration(legacyRule('legacy'));
