@@ -1445,6 +1445,9 @@ export class AppDatabase {
    * Creates or updates an integration. Assigning connections to an integration that still has links from before
    * connections existed stamps those links, their sub-tasks and creation intents with the connection ids.
    * Throws LegacyLinkConflictError (nothing saved) when a stamped link would collide with an existing one.
+   * Moving the rule away from a stored Jira or Freshworks connection deletes that provider's ignored records, the
+   * waiting and failed jobs of records on that side and the checkpoint of the direction that discovers them
+   * (`dropWorkOfMovedConnections`); a first assignment keeps jobs and checkpoints.
    * In the same transaction it records a revision of the stored rule (`revision.actor`, `system` by default), unless the
    * stored configuration equals the latest revision's; returns the recorded revision, or null when none was recorded.
    */
@@ -1452,6 +1455,7 @@ export class AppDatabase {
     return this.db.transaction(() => {
       const existed = this.integrationExists(rule.id);
       this.dropIgnoredRecordsOfMovedConnections(rule);
+      this.dropWorkOfMovedConnections(rule);
       this.upsertIntegration(rule);
       this.backfillLegacyConnectionIds(rule);
       return this.recordRevision(rule.id, revision?.kind ?? (existed ? 'UPDATE' : 'CREATE'), revision ?? { actor: 'system' });
@@ -1504,6 +1508,31 @@ export class AppDatabase {
     const drop = this.db.prepare('DELETE FROM ignored_records WHERE integration_id = ? AND provider = ?');
     if ((before.jira_connection_id || null) !== (rule.jiraConnectionId || null)) drop.run(rule.id, 'JIRA');
     if ((before.fresh_connection_id || null) !== (rule.freshConnectionId || null)) drop.run(rule.id, 'FRESH');
+  }
+
+  /**
+   * Jobs and checkpoints name records of the connection they were discovered on, while the worker resolves the rule's
+   * current connections, so after a move a waiting job would sync the record with the same key or id on the new
+   * connection (JFSHD-147). When the rule moves away from a stored connection (also to none; a first assignment is no
+   * move), its PENDING and FAILED POLL_SYNC and MANUAL_SYNC jobs whose source record is on that side are deleted, and
+   * so is the `polling_state` row of the direction that discovers that side: the next scan seeds it like a first
+   * activation. PROCESSING jobs are left (the API refuses a connection change while one runs), and so are RESYNC_LINK
+   * jobs (they name a link, and a rule with links cannot move). The poller drops a page read from the old connection (`isActive`).
+   */
+  private dropWorkOfMovedConnections(rule: IntegrationRule): void {
+    const before = this.db.prepare('SELECT jira_connection_id, fresh_connection_id FROM integrations WHERE id = ?').get(rule.id) as
+      { jira_connection_id: string | null; fresh_connection_id: string | null } | undefined;
+    if (!before) return;
+    const sides = [
+      { stored: before.jira_connection_id, next: rule.jiraConnectionId, record: '$.jiraKey', direction: 'JIRA_TO_FRESH' },
+      { stored: before.fresh_connection_id, next: rule.freshConnectionId, record: '$.freshTicketId', direction: 'FRESH_TO_JIRA' }
+    ];
+    for (const side of sides) {
+      if (!side.stored || side.stored === (side.next || null)) continue;
+      this.db.prepare(`DELETE FROM queue_jobs WHERE status IN ('PENDING', 'FAILED') AND type IN ('POLL_SYNC', 'MANUAL_SYNC')
+        AND json_extract(${JOB_PAYLOAD_SQL}, '$.integrationId') = ? AND json_extract(${JOB_PAYLOAD_SQL}, '${side.record}') IS NOT NULL`).run(rule.id);
+      this.db.prepare('DELETE FROM polling_state WHERE integration_id = ? AND direction = ?').run(rule.id, side.direction);
+    }
   }
 
   private backfillLegacyConnectionIds(rule: IntegrationRule): void {

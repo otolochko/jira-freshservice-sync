@@ -127,10 +127,14 @@ test('renderMetrics exports polling state only for the directions the rule polls
 
   // Not filtered by enabled, connections, schedule (NOW is 12:00 UTC) or a maintenance pause, so the series stay
   // stable; alert rules join sync_hub_integration_active for that.
-  for (const overrides of [{ enabled: false }, { jiraConnectionId: undefined }, { workingHoursFrom: '08:00', workingHoursTo: '10:00' }]) {
+  for (const overrides of [{ enabled: false }, { workingHoursFrom: '08:00', workingHoursTo: '10:00' }]) {
     db.saveIntegration({ ...oneWay, ...overrides });
     assert.deepEqual(polling(), series('JIRA_TO_FRESH', 0).sort(), JSON.stringify(overrides));
   }
+  // A save that moves the rule away from its Jira connection deletes that side's checkpoint (JFSHD-147), so the
+  // connection is unset in the row here: the series do not depend on it.
+  raw(db).prepare('UPDATE integrations SET jira_connection_id = NULL WHERE id = ?').run('rule');
+  assert.deepEqual(polling(), series('JIRA_TO_FRESH', 0).sort(), 'no Jira connection');
   db.saveIntegration(oneWay);
   setMaintenancePaused(db, true, new Date(NOW));
   assert.deepEqual(polling(), series('JIRA_TO_FRESH', 0).sort(), 'paused');
