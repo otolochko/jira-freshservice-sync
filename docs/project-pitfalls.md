@@ -2643,6 +2643,12 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
   - **Why:** it read one row, the older one, so a request for the direction of the follow-up was refused with
     `A resync of this pair in the other direction is already queued` while a job of that very direction waited, and a
     follow-up without a direction could not take the requested one.
+  - **Known remainders:** among jobs that match equally (both carry the requested direction, or neither has one) the
+    older answers. That is the run that went back to waiting, so it can be on backoff or parked, and the follow-up,
+    due at once, may run before the job whose id the request returned. `enqueueLinkSync` (a manual link's initial
+    sync) still reads one waiting row, unordered: it gives that job its direction whatever the job carried, so it
+    never refuses, and two rows can wait for a new link only when a resync job of it is claimed, gets a follow-up and
+    is postponed while the manual link writes its pairing artifacts under the link lock.
   - **Check:** `src/tests/apiLinkResync.test.ts` (a run that fails in the worker while the other direction is queued
     behind it; all 27 combinations of the two jobs' directions and the request, after a retry and after a
     postponement; a bulk resync follow-up raised to `MANUAL`).
