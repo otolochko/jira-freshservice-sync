@@ -1592,6 +1592,16 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
   or Closed) while the saved value stayed unchanged, so a save after touching the row could store the wrong status.
 - **Check:** `src/tests/dashboardBindings.test.ts` (every select with `x-for` options has `:selected`); in the browser,
   open a rule with saved statuses on the Status and Priority matrix and compare each shown option with the rule.
+- **Rule:** the Bulk migration task actions follow the server, not the status names of the type. Cancel shows only for
+  a `RUNNING` task; Delete (in the list and the details dialog) shows for every other status; Clear Finished shows
+  while `hasFinishedMigrationTasks`, which counts only `COMPLETED`, `FAILED` and `CANCELLED`. No code writes `QUEUED`:
+  the engine creates every task (migration and reconcile) as `RUNNING`, and `QUEUED` is only the column default.
+- **Why:** `POST /api/migration/cancel/:id` cancels only a task this process runs (404 otherwise), the delete routes
+  refuse only `RUNNING` (409) and `POST /api/migration/clear` removes only those three statuses. Before JFSHD-166 the
+  markup compared with `'PENDING'`, a status migration tasks never have; offering Cancel for a stored `QUEUED` row
+  would have left it with an action that always fails and none that works.
+- **Check:** `src/tests/dashboardReconcileLinks.test.ts` (the Cancel, Delete and Clear Finished `x-show` per status and
+  kind).
 
 ## 20. Provider rate limits are per site; pacing never throws
 

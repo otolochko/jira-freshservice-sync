@@ -2712,7 +2712,7 @@ Returns recent migration tasks (up to 50, ordered newest first) with live progre
 
 | Status | Description |
 |---|---|
-| `QUEUED` | Task registered, awaiting execution |
+| `QUEUED` | Not written by the current server (tasks start as `RUNNING`); only the column default. A stored `QUEUED` task cannot be cancelled (404) but can be deleted |
 | `RUNNING` | Batch processing currently active |
 | `COMPLETED` | All items processed |
 | `FAILED` | Unrecoverable error halted execution |
@@ -2745,7 +2745,7 @@ Signals cancellation to an active bulk migration task, or to a [link reconcile](
 }
 ```
 
-**404 Not Found**: `{ "error": "Migration task is not running" }` when the task is unknown or already finished.
+**404 Not Found**: `{ "error": "Migration task is not running" }` when this server process is not running the task: unknown, already finished, or a stored `QUEUED` row.
 
 #### Example cURL
 
@@ -2757,7 +2757,7 @@ curl -H "Authorization: Bearer $MANAGEMENT_API_TOKEN" -X POST http://localhost:3
 
 ### DELETE /api/migration/tasks/:id
 
-Deletes an individual migration task record from SQLite execution history. This does not cancel execution or enforce finished status; cancel and wait for in-flight work before deleting an active task. Also accessible via `POST /api/migration/tasks/:id/delete`.
+Deletes an individual migration task record from SQLite execution history. Any task that is not `RUNNING` can be deleted (`QUEUED` included); cancel a running task and wait for it to finish first. Also accessible via `POST /api/migration/tasks/:id/delete`.
 
 - **Method**: `DELETE` or `POST`
 - **Path**: `/api/migration/tasks/:id` (or `/api/migration/tasks/:id/delete`)
@@ -2773,6 +2773,7 @@ Deletes an individual migration task record from SQLite execution history. This 
 ```
 
 - **404 Not Found**: Migration task not found.
+- **409 Conflict**: `{ "error": "Cannot delete a running migration task; cancel it first" }` when the task is `RUNNING`.
 
 #### Example cURL
 

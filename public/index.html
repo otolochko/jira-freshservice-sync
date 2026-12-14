@@ -2023,7 +2023,7 @@
 
                       <!-- Cancel button -->
                       <button 
-                        x-show="task.status === 'RUNNING' || task.status === 'PENDING'"
+                        x-show="task.status === 'RUNNING'"
                         @click="cancelMigration(task.id)"
                         class="px-2.5 py-1 bg-card hover:bg-rose-500/10 text-rose-400 rounded-lg text-[11px] font-medium border border-slate-700 cursor-pointer transition-colors">
                         Cancel
@@ -2031,7 +2031,7 @@
 
                       <!-- Delete button -->
                       <button 
-                        x-show="task.status !== 'RUNNING' && task.status !== 'PENDING'"
+                        x-show="task.status !== 'RUNNING'"
                         @click="deleteMigrationTask(task.id)"
                         class="px-2 py-1 bg-slate-800/80 hover:bg-rose-500/10 text-slate-400 hover:text-rose-400 rounded-lg text-[11px] border border-slate-700/60 hover:border-rose-500/30 cursor-pointer transition-colors"
                         title="Delete task record">
@@ -5632,7 +5632,7 @@
         <div class="flex items-center gap-2">
           <button 
             @click="deleteMigrationTask(migrationTask.id)"
-            x-show="migrationTask.status !== 'RUNNING' && migrationTask.status !== 'PENDING'"
+            x-show="migrationTask.status !== 'RUNNING'"
             class="px-3.5 py-2 bg-card hover:bg-rose-500/10 text-rose-400 text-xs font-medium rounded-md border border-slate-700 transition-colors cursor-pointer flex items-center gap-1.5">
             <i class="icon-trash-2"></i> Delete Task
           </button>
