@@ -1894,7 +1894,7 @@ export async function apiRoutes(
 
   /**
    * Restores the configuration of an earlier revision as an ordinary save (the same guards, mapping baselines and
-   * revision), keeping the rule's current connections and on/off state. Writes nothing to Jira or Freshworks.
+   * revision), keeping the rule's current connections, slug and on/off state. Writes nothing to Jira or Freshworks.
    */
   fastify.post('/integrations/:id/revisions/:version/rollback', async (req: FastifyRequest<{ Params: { id: string; version: string } }>, reply: FastifyReply) => {
     const integrationId = req.params.id;

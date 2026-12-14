@@ -420,7 +420,7 @@ test('a redirect is not followed, so the token never reaches another host', asyn
   }
 });
 
-test('a missing file and a file that is not JSON exit 1 with the message', async () => {
+test('a missing file, a file that is not JSON and JSON that is not an object exit 1 with the message', async () => {
   const f = await fixture();
   try {
     await seed(f);
@@ -440,6 +440,19 @@ test('a missing file and a file that is not JSON exit 1 with the message', async
       assert.equal(res.stdout, '', command);
       assert.ok(res.stderr.startsWith(`${invalid} is not valid JSON: `), res.stderr);
       assert.ok(!res.stderr.includes(USAGE), 'a bad file is not an argument mistake');
+    }
+
+    // Valid JSON that is not an object never leaves the CLI: Axios refuses a number or `true` before sending it (which
+    // read as "Cannot reach Sync Hub") and sends a string, `false` or `null` as a form (HTTP 415, an audited apply).
+    const notObject = f.file('not-object.json');
+    for (const text of ['123', 'true', 'false', 'null', '"rules"', '[]']) {
+      await fs.writeFile(notObject, text);
+      for (const command of ['diff', 'apply']) {
+        const res = await f.run(['config', command, notObject]);
+        assert.equal(res.code, EXIT.ERROR, `${command} ${text}`);
+        assert.equal(res.stdout, '', `${command} ${text}`);
+        assert.equal(res.stderr, `${notObject} is not an integration export: it must contain a JSON object\n`, `${command} ${text}`);
+      }
     }
     assert.equal(f.db.getAllIntegrations().length, 2);
     assert.deepEqual(applyAudits(f), []);
@@ -518,7 +531,44 @@ test('a Sync Hub URL with credentials or a scheme other than http(s) exits 1 bef
   } finally { await f.close(); }
 });
 
-test('a 200 that is not an export (a sign-in or proxy page) exits 1 and writes nothing', async () => {
+test('a Sync Hub URL with a query or fragment (an address copied from the dashboard) exits 1 before any request; a path prefix and an empty ? or # work', async () => {
+  // Axios would append /api/... after the ? or #, and the request would go to / (the fragment is never sent).
+  const paths: string[] = [];
+  const server = http.createServer((req, res) => { paths.push(req.url!); res.writeHead(404); res.end(); });
+  await once(server.listen(0, '127.0.0.1'), 'listening');
+  const base = `http://127.0.0.1:${(server.address() as net.AddressInfo).port}`;
+  try {
+    for (const url of [`${base}/#integrations`, `${base}/#logs?view=admin`, `${base}/?tab=rules`, `${base}?a=1#b`]) {
+      const res = await runWith(['config', 'export'], { SYNC_HUB_URL: url, MANAGEMENT_API_TOKEN: TOKEN });
+      assert.equal(res.code, EXIT.ERROR, url);
+      assert.equal(res.stdout, '', url);
+      assert.equal(res.stderr, 'Invalid Sync Hub URL: remove the ?query and #fragment\n', url);
+    }
+    assert.deepEqual(paths, []);
+
+    // The path stays part of the base URL: a Sync Hub behind a proxy at /sync-hub/ gets /sync-hub/api/...
+    for (const url of [`${base}/sync-hub/`, `${base}/sync-hub`, `${base}/sync-hub/#`]) {
+      const res = await runWith(['config', 'export'], { SYNC_HUB_URL: url, MANAGEMENT_API_TOKEN: TOKEN });
+      assert.equal(res.stderr, 'Export failed: HTTP 404\n', url);
+    }
+    assert.deepEqual(paths, Array(3).fill('/sync-hub/api/integrations/export'));
+  } finally {
+    await new Promise<void>(resolve => server.close(() => resolve()));
+  }
+
+  // An empty ? or # carries nothing, so the address works.
+  const f = await fixture();
+  try {
+    await seed(f);
+    for (const url of [`${f.url}/#`, `${f.url}/?`, `${f.url}?#`]) {
+      const res = await f.run(['config', 'export'], { SYNC_HUB_URL: url });
+      assert.equal(res.code, EXIT.OK, `${url} ${res.stderr}`);
+      assert.equal(JSON.parse(res.stdout).integrations.length, 2, url);
+    }
+  } finally { await f.close(); }
+});
+
+test('a 200 that is not an export or an apply result (a sign-in or proxy page) exits 1 and writes nothing', async () => {
   const page = http.createServer((_req, res) => { res.writeHead(200, { 'content-type': 'text/html' }); res.end('<html>Sign in</html>'); });
   await once(page.listen(0, '127.0.0.1'), 'listening');
   const pageUrl = `http://127.0.0.1:${(page.address() as net.AddressInfo).port}`;
@@ -533,6 +583,15 @@ test('a 200 that is not an export (a sign-in or proxy page) exits 1 and writes n
       assert.equal(res.stderr, 'Export failed: the response is not an integration export; check the Sync Hub URL\n', argv.join(' '));
     }
     assert.equal(await fs.readFile(file, 'utf8'), 'ORIGINAL');
+
+    const plan = path.join(dir, 'plan.json');
+    await fs.writeFile(plan, JSON.stringify({ format: 'jira-fresh-sync-hub/integrations', version: 1, integrations: [] }));
+    for (const [command, label] of [['diff', 'Diff'], ['apply', 'Apply']]) {
+      const res = await runWith(['config', command, plan], { SYNC_HUB_URL: pageUrl, MANAGEMENT_API_TOKEN: TOKEN });
+      assert.equal(res.code, EXIT.ERROR, command);
+      assert.equal(res.stdout, '', command);
+      assert.equal(res.stderr, `${label} failed: the response is not an apply result; check the Sync Hub URL\n`, command);
+    }
   } finally {
     await new Promise<void>(resolve => page.close(() => resolve()));
     await fs.rm(dir, { recursive: true, force: true });

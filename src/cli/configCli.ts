@@ -64,15 +64,18 @@ function parseArgs(argv: string[]): { help: boolean; command?: string; file?: st
 
 /**
  * The API client: bearer token from the environment, no redirects (they would carry the token elsewhere), statuses
- * handled by the caller. A refused URL is never echoed: it may carry credentials, and CI logs keep stderr.
+ * handled by the caller. A refused URL is never echoed: it may carry credentials, and CI logs keep stderr. A query or
+ * fragment is refused (Axios would append /api/... after it, so the request would go to /; an address copied from the
+ * dashboard ends with its tab, #integrations), and the base URL is origin and path, so an empty ? or # is dropped.
  */
 function apiClient(rawUrl: string, token: string | undefined): AxiosInstance {
   let base: URL;
   try { base = new URL(rawUrl); } catch { throw new CliError('Invalid Sync Hub URL: use http(s)://host[:port]'); }
   if (base.username || base.password) throw new CliError('The Sync Hub URL must not contain credentials; set MANAGEMENT_API_TOKEN instead');
   if (base.protocol !== 'http:' && base.protocol !== 'https:') throw new CliError('Invalid Sync Hub URL: use http:// or https://');
+  if (base.search || base.hash) throw new CliError('Invalid Sync Hub URL: remove the ?query and #fragment');
   return axios.create({
-    baseURL: base.href.replace(/\/+$/, ''),
+    baseURL: `${base.origin}${base.pathname}`.replace(/\/+$/, ''),
     headers: token ? { Authorization: `Bearer ${token}` } : {},
     maxRedirects: 0,
     timeout: 120_000,
@@ -80,10 +83,17 @@ function apiClient(rawUrl: string, token: string | undefined): AxiosInstance {
   });
 }
 
-async function readConfigFile(file: string): Promise<unknown> {
+/**
+ * The parsed file, always a JSON object: Axios refuses to send a number or `true` and sends a string, `false` or `null`
+ * as a form, so any other value would fail as a network error or HTTP 415 instead of naming the file.
+ */
+async function readConfigFile(file: string): Promise<object> {
   let text: string;
   try { text = await fs.readFile(file, 'utf8'); } catch (error: any) { throw new CliError(`Cannot read ${file}: ${error.code ?? error.message}`); }
-  try { return JSON.parse(text); } catch (error: any) { throw new CliError(`${file} is not valid JSON: ${error.message}`); }
+  let body: unknown;
+  try { body = JSON.parse(text); } catch (error: any) { throw new CliError(`${file} is not valid JSON: ${error.message}`); }
+  if (typeof body !== 'object' || body === null || Array.isArray(body)) throw new CliError(`${file} is not an integration export: it must contain a JSON object`);
+  return body;
 }
 
 /** A short, readable value of a changed setting: scalars as JSON, lists by what changed (order counts), objects as changed. */
@@ -151,7 +161,9 @@ async function applyCommand(api: AxiosInstance, file: string, dryRun: boolean, i
     io.stderr(`Error: ${res.data.error ?? 'the configuration cannot be applied'}\n`);
     return EXIT.ERROR;
   }
-  if (res.status !== 200 || !isApplyResponse(res.data)) throw new CliError(`${dryRun ? 'Diff' : 'Apply'} failed: ${errorText(res.status, res.data)}`);
+  const failed = `${dryRun ? 'Diff' : 'Apply'} failed`;
+  if (res.status !== 200) throw new CliError(`${failed}: ${errorText(res.status, res.data)}`);
+  if (!isApplyResponse(res.data)) throw new CliError(`${failed}: the response is not an apply result; check the Sync Hub URL`);
   const { summary, results } = res.data;
   io.stdout(formatResults(results));
   if (dryRun) {

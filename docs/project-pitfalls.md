@@ -1525,7 +1525,7 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
   `showModal()` by `openRuleHistory` (no `$watch`, no flag), and every list of open dialogs names it
   (`$refs.ruleHistoryDialog.open` in `openPalette` and `openErrorHint`). Every open, close and reload bumps
   `ruleHistorySeq`, so a late page for another rule or a closed dialog is dropped. **Restore** asks first
-  (`askConfirm`, impact lines: keeps the connections and on/off state, writes nothing to Jira or Freshworks and undoes
+  (`askConfirm`, impact lines: keeps the connections, config slug and on/off state, writes nothing to Jira or Freshworks and undoes
   nothing there, re-sends differing pairs only when each is next synced, saved as a new version), re-checks
   `ruleHistorySeq` and `ruleHistoryRestoring` after the yes, and sends `{ changeNote }` only when a note is typed. The
   palette never offers a restore.
@@ -2967,7 +2967,7 @@ docs/configuration.md §4.5 and §19 above.
   history kept after a delete; a delete of an unreadable row without snapshot; one baseline at the upgrade; the diff;
   runs stamped with the version by both handlers; retention purging neither table), `src/tests/apiRuleRevisions.test.ts`
   (the change note on the revision only, `currentVersion` beside the rule, diffs and paging, a rollback restoring the
-  complete configuration and keeping connections and on/off state, every 404/409/400, the save guards and the mapping
+  complete configuration and keeping connections, slug and on/off state, every 404/409/400, the save guards and the mapping
   baselines of the stored rule), `src/tests/adminAudit.test.ts` (every non-GET route mapped or read-only; outcomes of
   refused requests; read-only and auth-refused requests not recorded; the session hash prefix, login, logout and a
   failed login; insecure-local mode and the address behind a trusted proxy; filters and paging; no secret in
@@ -3042,6 +3042,13 @@ workflow: docs/migration.md (Declarative apply); CLI: docs/tools-and-scripts.md 
 - **Rule (the CLI never hands the token on):** the token comes only from `MANAGEMENT_API_TOKEN`, never from an
   argument; the URL must be http(s) without credentials; axios follows no redirect (`maxRedirects: 0`), so a redirect
   cannot carry the bearer token to another host; a transport failure prints only its error code.
+- **Rule (the CLI sends only to the API it names):** a URL with a query or fragment is refused, and the base URL is
+  origin and path (an empty `?` or `#` is dropped, a path prefix behind a proxy is kept): axios appends `/api/...`
+  after a `?` or `#`, so an address copied from the dashboard (`/#integrations`) would send the request to `/`. A
+  file that is not a JSON object is refused before any request: axios refuses to send a number or `true` (which reads
+  as a network error) and sends a string, `false` or `null` as a form (HTTP 415, an audited apply). A `200` that is not
+  an export or an apply result (a sign-in or proxy page) is an error that names the URL as the likely cause, and
+  export writes nothing.
 - **Why:** import always creates rules, so an export could not update another instance, and ids differ between
   instances while names are edited, so neither can match rules. A file whose omitted settings fell back to stored
   values could never remove a setting, and the result would depend on the target's history (as for a rollback, §40).
@@ -3058,7 +3065,9 @@ workflow: docs/migration.md (Declarative apply); CLI: docs/tools-and-scripts.md 
   connection guards; an unreadable connection and an unreadable stored rule with fixed texts; malformed files; a save
   refused inside the transaction rolling back every rule), `src/tests/configCli.test.ts` (a deterministic export;
   export, diff, apply and diff again; a refused apply; HTTP errors and a wrong token never printed; `--url`; no
-  redirect followed; file and argument mistakes; a URL with credentials), `src/tests/adminAudit.test.ts` (the apply
+  redirect followed; file and argument mistakes, JSON that is not an object; a URL with credentials, a query or a
+  fragment, an empty `?` or `#`, a path prefix; a `200` that is not an export or an apply result),
+  `src/tests/adminAudit.test.ts` (the apply
   audited with its counts, saved ids or refused slugs; the dry run never), `src/tests/apiRuleRevisions.test.ts` (a
   rollback keeping the current slug), `src/tests/ruleRevisions.test.ts` (the `APPLY` summaries) and
   `src/tests/schemaMigration.test.ts` (the column and the partial unique index on an existing database).
