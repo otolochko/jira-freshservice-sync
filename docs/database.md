@@ -559,7 +559,7 @@ Tracks asynchronous bulk migration tasks importing historical tickets between Ji
 | `next_run_at` | TEXT NOT NULL | Next eligible discovery time or error cooldown |
 | `last_error` | TEXT | Last discovery error; cleared on success |
 
-`getOrCreatePollingState()` seeds the lower bound before the first request. `enqueuePollingEntities()` transactionally coalesces waiting identities; processing identities may receive follow-up work. `completePollingCycle()` advances progress only after all pages/sweeps are queued. A failed scan retains its cursor. Checkpoints survive process restart. See [Scheduled Synchronization](polling.md).
+`getOrCreatePollingState()` seeds the lower bound before the first request. `enqueuePollingEntities()` transactionally coalesces waiting identities; processing identities may receive follow-up work. `completePollingCycle()` advances progress only after all pages/sweeps are queued. A failed scan retains its cursor. Checkpoints survive process restart. When `saveIntegration()` moves a rule away from a stored connection (not a first assignment), it deletes the row of the direction that reads that side, and the rule's `PENDING`/`FAILED` `POLL_SYNC` and `MANUAL_SYNC` `queue_jobs` whose payload names a record of that side (`$.jiraKey` or `$.freshTicketId`), in the transaction of the save. See [Scheduled Synchronization](polling.md#changing-a-rules-connections).
 
 ### 3.11 `creation_intents`
 

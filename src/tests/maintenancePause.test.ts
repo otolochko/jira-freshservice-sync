@@ -266,7 +266,8 @@ test('the queue worker claims nothing while paused, lets a running job finish an
 
 function pollingFixture(withClients: boolean | 'unreadable' = true) {
   const db = new AppDatabase(':memory:');
-  db.saveIntegration(rule());
+  // The connections of the clients below: a page read from another connection than the rule's is dropped (JFSHD-147).
+  db.saveIntegration(rule({ jiraConnectionId: 'jira', freshConnectionId: 'fresh' }));
   const calls: unknown[][] = [];
   const clients = {
     jiraConnectionId: 'jira', freshConnectionId: 'fresh',

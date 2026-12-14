@@ -21,6 +21,9 @@ const DEFAULT_DIRECTION_BUDGET_MS = 120_000;
 const CONNECTION_UNREADABLE = 'Jira or Freshworks connection cannot be read';
 
 type Direction = PollingState['direction'];
+/** The connection a direction discovers records on: Jira for JIRA_TO_FRESH, Freshworks for FRESH_TO_JIRA. */
+const sourceConnectionOf = (rule: IntegrationRule, direction: Direction) =>
+  (direction === 'JIRA_TO_FRESH' ? rule.jiraConnectionId : rule.freshConnectionId) || null;
 export interface PollingServiceOptions {
   directionBudgetMs?: number;
   onRepeatedFailure?: (integrationId: string, direction: Direction, message: string) => void | Promise<void>;
@@ -41,7 +44,8 @@ export class PollingService {
 
   private readonly directionBudgetMs: number;
   private readonly isPaused: () => boolean;
-  private readonly failureStreaks = new Map<string, number>();
+  /** Consecutive failed cycles per `rule:direction`, counted for the connection that failed: a move starts a new streak. */
+  private readonly failureStreaks = new Map<string, { connectionId: string; count: number }>();
   private readonly invalidIntegrations = new Set<string>();
   constructor(
     private db: AppDatabase,
@@ -161,6 +165,7 @@ export class PollingService {
           if (Date.now() >= deadline) throw new Error('Polling direction time budget exceeded; checkpoint retained');
         };
         let partialCursor: string | undefined;
+        let taken = false;
         this.current = { integrationId: rule.id, direction };
         try {
         state = this.db.getOrCreatePollingState(rule.id, direction, now.toISOString());
@@ -168,7 +173,10 @@ export class PollingService {
         // Taken: a Poll Now request is used up here, after the schedule, rate-limit and pause checks and before any provider call.
         // A request made while this cycle runs is added again and makes exactly one more cycle follow, whatever next_run_at
         // completePollingCycle writes.
-        const taken = this.requested.delete(streakKey);
+        // A rule saved during an earlier await of this pass (the second direction of a BIDIRECTIONAL rule reuses its
+        // clients) may no longer poll this connection: skip it before a request whose page would be dropped anyway.
+        if (!this.isActive(rule, direction, connectionId)) continue;
+        taken = this.requested.delete(streakKey);
         const since = new Date(Date.parse(state.cursor) - OVERLAP_MS).toISOString();
         // Linked pairs are swept in two groups, each on its own interval; resyncChecks sweeps the active group every cycle.
         const sweep = { ...DEFAULT_LINKED_SWEEP, ...rule.linkedSweep };
@@ -191,7 +199,7 @@ export class PollingService {
               if (page >= 10_000) throw new Error('Jira polling page limit reached; checkpoint retained');
               const jql = `${baseJql}${lastKey ? ` AND key > ${quote(lastKey)}` : ''} ORDER BY key ASC`;
               const batch = await clients.jiraClient.searchIssues(jql, 0, PAGE_SIZE, ['updated'], token, false);
-              if (!this.isActive(rule, direction)) break;
+              if (!this.isActive(rule, direction, connectionId)) break;
               const keys = batch.issues.map((issue) => {
                 if (typeof issue.key !== 'string' || !issue.key) throw new Error('Jira polling record is missing its key');
                 if (seenKeys.has(issue.key)) throw new Error('Jira polling returned a repeated key');
@@ -227,7 +235,7 @@ export class PollingService {
                 throw new Error('Freshworks polling page limit reached; checkpoint retained');
               }
               const tickets = await clients.freshClient.getUpdatedTickets(since, page);
-              if (!this.isActive(rule, direction)) break;
+              if (!this.isActive(rule, direction, connectionId)) break;
               for (const ticket of tickets) {
                 if (!Number.isSafeInteger(Number(ticket.id)) || Number(ticket.id) <= 0) throw new Error('Freshworks polling record is missing its ID');
               }
@@ -243,9 +251,10 @@ export class PollingService {
               if (tickets.length < 30) break;
             }
           }
-          if (!this.isActive(rule, direction)) {
-            // Abandoned without completing (paused, rule disabled or its direction changed): a request this cycle took is
-            // put back, so it runs after the resume; the next scan drops it if the rule no longer polls this direction.
+          if (!this.isActive(rule, direction, connectionId)) {
+            // Abandoned without completing (paused, rule disabled, its direction or this side's connection changed): a
+            // request this cycle took is put back, so it runs after the resume; the next scan drops it if the rule no
+            // longer polls this direction.
             if (taken && !this.stopping) this.requested.add(streakKey);
             continue;
           }
@@ -278,14 +287,20 @@ export class PollingService {
             applyRateLimit(this.rateLimitPause, this.db, rateLimitedConnections(error, [connectionId]), delay);
           }
           try {
-            if (!this.db.getIntegration(rule.id)) continue;
+            // A late failure of a deleted rule, or of a connection the rule no longer polls on this side, belongs to no
+            // current cycle: the save reseeded the checkpoint, so nothing is recorded (no lastError, streak, alert or log).
+            if (!this.pollsConnection(rule.id, direction, connectionId)) {
+              if (taken && !this.stopping) this.requested.add(streakKey);
+              continue;
+            }
             this.db.failPollingCycle(rule.id, direction, classified.sanitizedMessage,
               new Date(Date.now() + delay * 1000).toISOString());
           } catch (stateError) {
             console.error(`Polling could not update failure state for integration ${rule.id}`, serializeErrorSafely(stateError));
           }
-          const streak = (this.failureStreaks.get(streakKey) ?? 0) + 1;
-          this.failureStreaks.set(streakKey, streak);
+          const previous = this.failureStreaks.get(streakKey);
+          const streak = (previous && previous.connectionId === connectionId ? previous.count : 0) + 1;
+          this.failureStreaks.set(streakKey, { connectionId, count: streak });
           if (streak === 3 && this.options.onRepeatedFailure) {
             try { await this.options.onRepeatedFailure(rule.id, direction, classified.sanitizedMessage); }
             catch (alertError) { console.error('Polling repeated failure alert failed', serializeErrorSafely(alertError)); }
@@ -300,9 +315,23 @@ export class PollingService {
     }
   }
 
-  private isActive(rule: IntegrationRule, direction: PollingState['direction']): boolean {
+  /**
+   * Whether a cycle may still queue what it read and write its checkpoint: not stopping or paused, and the rule is
+   * enabled, polls `direction` and still reads that side from `connectionId`. Jobs carry only the rule and the record
+   * key or id, and the worker resolves the rule's current connection, so a page read from a connection the rule left
+   * would sync records with the same keys on the new one (JFSHD-147). The caller queues and completes synchronously
+   * right after it, so a save (also synchronous) cannot come between.
+   */
+  private isActive(rule: IntegrationRule, direction: Direction, connectionId: string): boolean {
     const current = this.db.getIntegration(rule.id);
     return !this.stopping && !this.isPaused() && Boolean(current?.enabled) &&
-      (current?.direction === 'BIDIRECTIONAL' || current?.direction === direction);
+      (current?.direction === 'BIDIRECTIONAL' || current?.direction === direction) &&
+      sourceConnectionOf(current!, direction) === (connectionId || null);
+  }
+
+  /** Whether the rule still exists and reads the source side of `direction` from `connectionId`. */
+  private pollsConnection(integrationId: string, direction: Direction, connectionId: string): boolean {
+    const current = this.db.getIntegration(integrationId);
+    return Boolean(current) && sourceConnectionOf(current!, direction) === (connectionId || null);
   }
 }
