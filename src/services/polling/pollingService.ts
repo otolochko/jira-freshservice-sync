@@ -128,10 +128,16 @@ export class PollingService {
     // A Poll Now request lasts only while its rule exists, is enabled and still polls that direction.
     const polled = new Set(rules.filter(rule => rule.enabled).flatMap(rule => directionsOf(rule).map(direction => `${rule.id}:${direction}`)));
     for (const key of this.requested) if (!polled.has(key)) this.requested.delete(key);
-    for (const rule of rules) {
-      this.invalidIntegrations.delete(rule.id);
+    for (const listed of rules) {
+      this.invalidIntegrations.delete(listed.id);
       if (this.isPaused()) return;
-      if (!rule.enabled || this.stopping) continue;
+      if (!listed.enabled || this.stopping) continue;
+      // The list was read when the pass started; an earlier rule's awaits may have disabled, moved or deleted this one
+      // since, and a stale copy would write polling state for it (JFSHD-147). A row that cannot be read now is reported
+      // by the next pass.
+      let rule: IntegrationRule | null;
+      try { rule = this.db.getIntegration(listed.id); } catch { continue; }
+      if (!rule?.enabled) continue;
       const directions = directionsOf(rule);
       let clients: IntegrationClients | null = null;
       let unreadable: string | null = null;
@@ -168,14 +174,15 @@ export class PollingService {
         let taken = false;
         this.current = { integrationId: rule.id, direction };
         try {
+        // A save during an earlier await of this pass (the second direction of a BIDIRECTIONAL rule reuses its clients)
+        // may have moved the rule off this connection and deleted this direction's checkpoint: skip before the row is
+        // created again (seeded at the pass start, it would outlive a later first assignment) and before any request.
+        if (!this.isActive(rule, direction, connectionId)) continue;
         state = this.db.getOrCreatePollingState(rule.id, direction, now.toISOString());
         if (!isWithinSchedule(rule, now).allowed || (!this.requested.has(streakKey) && Date.parse(state.nextRunAt) > now.getTime())) continue;
         // Taken: a Poll Now request is used up here, after the schedule, rate-limit and pause checks and before any provider call.
         // A request made while this cycle runs is added again and makes exactly one more cycle follow, whatever next_run_at
         // completePollingCycle writes.
-        // A rule saved during an earlier await of this pass (the second direction of a BIDIRECTIONAL rule reuses its
-        // clients) may no longer poll this connection: skip it before a request whose page would be dropped anyway.
-        if (!this.isActive(rule, direction, connectionId)) continue;
         taken = this.requested.delete(streakKey);
         const since = new Date(Date.parse(state.cursor) - OVERLAP_MS).toISOString();
         // Linked pairs are swept in two groups, each on its own interval; resyncChecks sweeps the active group every cycle.

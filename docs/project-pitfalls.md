@@ -753,7 +753,9 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
 - **A page and a checkpoint belong to the connection they were read from (JFSHD-147):** `isActive` in
   `pollingService.ts`, checked after every provider await, also requires that the rule still reads the direction's
   source side from the connection the cycle polls; the enqueue and `completePollingCycle` follow it with no `await`
-  between. A late failure of the old connection records nothing (no `lastError`, log entry, streak or alert). A save
+  between. It is also checked before a direction's `getOrCreatePollingState`, and the scan re-reads each rule before it
+  uses it (the list is read once per pass): a stale copy would create again the row a save just deleted, seeded at the
+  pass start, and a later first assignment keeps that row (a deleted rule's row even fails on its foreign key). A late failure of the old connection records nothing (no `lastError`, log entry, streak or alert). A save
   that moves the rule away from a stored connection (`dropWorkOfMovedConnections` in `saveIntegration`) deletes the
   rule's `PENDING`/`FAILED` `POLL_SYNC` and `MANUAL_SYNC` jobs of that side and that side's `polling_state` row, so the
   next scan seeds it at now; a first assignment changes neither. A switch between two connections of the same site
@@ -768,7 +770,7 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
     that use the connection and let their queued jobs drain (a disabled rule's jobs complete without syncing; delete
     their failed jobs) before moving it.
   - **Check:** `src/tests/pollingConnectionChange.test.ts` (both directions, the second direction of a bidirectional
-    pass, a move between pages, a late failure, the save's deletions, a first assignment, the route).
+    pass and its checkpoint, a rule disabled, cleared or deleted during another rule's request, a move between pages, a late failure, the save's deletions, a first assignment, the route).
 
 ## 9. Freshworks → Jira field values are shaped by the Jira field schema
 

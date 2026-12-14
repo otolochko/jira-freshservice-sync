@@ -155,13 +155,58 @@ test('in a bidirectional rule the second direction of the pass queues nothing fr
 
     assert.deepEqual(f.calls, ['jira-a'], 'the second direction makes no request on the connection the rule left');
     assert.deepEqual(f.jobs().map(job => job.jiraKey ?? job.freshTicketId), ['P-7'], 'the Jira side did not move, so its page is queued');
-    assert.equal(f.state('FRESH_TO_JIRA')?.lastCompletedAt, undefined, 'the stale Freshworks cycle did not complete');
+    assert.equal(f.state('FRESH_TO_JIRA'), undefined, 'the stale Freshworks cycle does not create the checkpoint the save deleted');
     assert.ok(f.state('JIRA_TO_FRESH')?.lastCompletedAt);
 
     await f.polling.runOnce();
     assert.deepEqual(f.calls, ['jira-a', 'fresh-b']);
     assert.deepEqual(f.jobs().map(job => job.jiraKey ?? job.freshTicketId), ['P-7', 2]);
   } finally { f.db.close(); }
+});
+
+test('a bidirectional rule disabled and cleared during the first direction keeps no checkpoint for a later first assignment', async () => {
+  const f = fixture({ direction: 'BIDIRECTIONAL' });
+  try {
+    await f.polling.runOnce();
+    f.age('JIRA_TO_FRESH');
+    f.age('FRESH_TO_JIRA');
+    const held = f.hold<any>('jira-a');
+    const run = f.polling.runOnce();
+    await held.entered;
+    f.move({ enabled: false, freshConnectionId: null as any });
+    held.release({ issues: [{ key: 'P-7' }], isLast: true });
+    await run;
+    assert.equal(f.state('FRESH_TO_JIRA'), undefined, 'the stale second direction does not seed the checkpoint again');
+
+    // Later the rule gets a new Freshworks connection: a first assignment keeps checkpoints, so none may be left over.
+    f.move({ enabled: true, freshConnectionId: 'fresh-b' });
+    await f.polling.runOnce();
+    assert.ok(nearNow(f.state('FRESH_TO_JIRA')?.cursor), 'the new connection is read from about now');
+  } finally { f.db.close(); }
+});
+
+test('a rule disabled and cleared, or deleted, during an earlier rule\'s request writes no polling state and does not stop the pass', async () => {
+  for (const change of ['clear', 'delete'] as const) {
+    const f = fixture();
+    try {
+      f.db.saveIntegration(rule({ id: 'other', name: 'Other', jiraConnectionId: 'jira-c', freshConnectionId: 'fresh-c' }));
+      const otherStates = () => f.db.getPollingStates().filter(state => state.integrationId === 'other');
+      await f.polling.runOnce();
+      assert.equal(otherStates().length, 1);
+      f.age('JIRA_TO_FRESH');
+
+      const held = f.hold<any>('jira-a');
+      const run = f.polling.runOnce();
+      await held.entered;
+      if (change === 'clear') f.db.saveIntegration({ ...f.db.getIntegration('other')!, enabled: false, jiraConnectionId: null as any, freshConnectionId: null as any });
+      else assert.equal(f.db.deleteIntegration('other').status, 'removed');
+      held.release({ issues: [{ key: 'P-7' }], isLast: true });
+      await run;
+
+      assert.deepEqual(otherStates(), [], `${change}: the stale copy of the other rule writes no state`);
+      assert.ok(f.jobs().some(job => job.jiraKey === 'P-7'), `${change}: the earlier rule's page is queued`);
+    } finally { f.db.close(); }
+  }
 });
 
 test('a move during the second page drops the queued first page and does not queue the second', async () => {
