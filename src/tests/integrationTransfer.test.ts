@@ -708,6 +708,21 @@ test('apply refuses moving the connections of a rule with links, a processing jo
   } finally { await f.close(); }
 });
 
+test('apply refuses updating an enabled Freshdesk rule to sub-task sync or a department, which Freshdesk does not have', async () => {
+  const f = await fixture();
+  try {
+    const ids = { jiraConnectionId: addJiraConnection(f.db, { name: 'Jira Prod' }),
+      freshConnectionId: addFreshConnection(f.db, { name: 'Desk Prod', config: { platform: 'freshdesk', domain: 'a.freshdesk.com' } }) };
+    assert.equal((await savePost(f, { ...minimal, name: 'Desk', slug: 'desk', ...ids })).statusCode, 200);
+    await expectApplyRefused(f, envelope([{ ...minimal, name: 'Desk', slug: 'desk', subtaskSync: { enabled: true } }]), {
+      desk: 'Freshdesk has no ticket tasks; turn off sub-task sync for this rule'
+    });
+    await expectApplyRefused(f, envelope([{ ...minimal, name: 'Desk', slug: 'desk', freshDepartmentId: 7 }]), {
+      desk: 'Freshdesk has no departments; clear the Freshworks department of this rule'
+    });
+  } finally { await f.close(); }
+});
+
 test('apply refuses updating an enabled rule the save guards refuse (ticket type, unreadable connection), quoting nothing stored (JFSHD-165)', async () => {
   const f = await fixture();
   try {

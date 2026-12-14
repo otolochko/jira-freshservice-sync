@@ -27,7 +27,7 @@ import { BackupService, BackupInProgressError } from '../db/backup.js';
 import fs from 'node:fs';
 import path from 'node:path';
 import { ASSIGNABLE_USERS_PAGE, JiraClient } from '../services/jira/jiraClient.js';
-import { FreshClient, assertFreshTicketTypeCanCreate } from '../services/freshservice/freshClient.js';
+import { FreshClient, assertFreshRuleOptionsSupported, assertFreshTicketTypeCanCreate } from '../services/freshservice/freshClient.js';
 import { MigrationEngine, MigrationError } from '../services/migration/migrationEngine.js';
 import { AlertService } from '../services/notifications/alertService.js';
 import { SyncEngine } from '../services/sync/syncEngine.js';
@@ -322,11 +322,20 @@ const applyItemSchema = integrationSchema.extend({
 const serviceAgentId = z.preprocess(value => value === '' ? undefined : value, positiveId.optional());
 /** `apiGateway` (scoped token / service account) is a request flag; the stored `cloudId` is never taken from the body. */
 const jiraConfigFields = { baseUrl: jiraUrl, email: z.string().trim().email(), serviceAccountId: optionalText, apiGateway: z.boolean().optional() };
+/** A *.freshdesk.com / *.freshservice.com domain fixes the platform; other hosts (custom hosts allowed) are not checked. */
+const platformMatchesDomain = (config: { platform: string; domain: string }, ctx: z.RefinementCtx) => {
+  const host = config.domain.replace(/^https?:\/\//, '').replace(/:\d+$/, '');
+  const [domainPlatform, name] = hostEndsWith(host, ['.freshdesk.com']) ? ['freshdesk', 'Freshdesk']
+    : hostEndsWith(host, ['.freshservice.com']) ? ['freshservice', 'Freshservice'] : [null, ''];
+  if (domainPlatform && config.platform !== domainPlatform) {
+    ctx.addIssue({ code: 'custom', path: ['platform'], message: `This domain is a ${name} account; choose the ${name} platform` });
+  }
+};
 const freshConfigFields = { platform: z.enum(['freshservice', 'freshdesk']).default('freshservice'), domain: freshDomainSchema, serviceAgentId };
 /** Body of PUT /connections/:id by connection type: the secret may be blank or absent, which keeps the stored one. */
 const connectionUpdateSchemas = {
   jira: z.object({ name: connectionName.optional(), confirmSiteChange: z.boolean().optional(), config: z.object({ ...jiraConfigFields, apiToken: z.string().trim().optional() }) }),
-  fresh: z.object({ name: connectionName.optional(), confirmSiteChange: z.boolean().optional(), config: z.object({ ...freshConfigFields, apiKey: z.string().trim().optional() }) })
+  fresh: z.object({ name: connectionName.optional(), confirmSiteChange: z.boolean().optional(), config: z.object({ ...freshConfigFields, apiKey: z.string().trim().optional() }).superRefine(platformMatchesDomain) })
 };
 
 /** The one record a rule preview runs on (saved rule or draft). */
@@ -336,7 +345,7 @@ const onePreviewTarget = (value: z.infer<typeof previewTargetSchema>) => (value.
 const bodySchemas: Record<string, z.ZodTypeAny> = {
   '/connections': z.discriminatedUnion('type', [
     z.object({ type: z.literal('jira'), name: connectionName, config: z.object({ ...jiraConfigFields, apiToken: text }) }),
-    z.object({ type: z.literal('fresh'), name: connectionName, config: z.object({ ...freshConfigFields, apiKey: text }) })
+    z.object({ type: z.literal('fresh'), name: connectionName, config: z.object({ ...freshConfigFields, apiKey: text }).superRefine(platformMatchesDomain) })
   ]),
   '/settings/retention': z.object({ logsDays: z.number().int().min(1).max(365) }),
   '/settings/maintenance': z.object({ paused: z.boolean() }).strict(),
@@ -1550,9 +1559,11 @@ export async function apiRoutes(
         throw error;
       }
     }
-    if (freshConfig && rule.direction !== 'FRESH_TO_JIRA') {
-      try { assertFreshTicketTypeCanCreate(freshConfig.platform, rule.freshTicketType); }
-      catch (error: any) { return { status: 400, error: error.message }; }
+    if (freshConfig) {
+      try {
+        assertFreshRuleOptionsSupported(freshConfig.platform, rule);
+        if (rule.direction !== 'FRESH_TO_JIRA') assertFreshTicketTypeCanCreate(freshConfig.platform, rule.freshTicketType);
+      } catch (error: any) { return { status: 400, error: error.message }; }
     }
     return null;
   };
@@ -1948,8 +1959,9 @@ export async function apiRoutes(
           rule.freshConnectionId = existing?.freshConnectionId ?? null;
           rule.slug = existing?.slug;
           const freshConfig = rule.freshConnectionId ? db.getFreshConnectionConfig(rule.freshConnectionId) : null;
-          if (freshConfig && rule.enabled && rule.direction !== 'FRESH_TO_JIRA') {
-            assertFreshTicketTypeCanCreate(freshConfig.platform, rule.freshTicketType);
+          if (freshConfig && rule.enabled) {
+            assertFreshRuleOptionsSupported(freshConfig.platform, rule);
+            if (rule.direction !== 'FRESH_TO_JIRA') assertFreshTicketTypeCanCreate(freshConfig.platform, rule.freshTicketType);
           }
         }
         const actor = actorOf(req);

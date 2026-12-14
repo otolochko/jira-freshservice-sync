@@ -194,6 +194,33 @@ test('Fresh edits update Jira summary and task workflow status without echoing b
   } finally { f.db.close(); }
 });
 
+test('a Fresh task moving to Blocked (4) leaves the Jira sub-task alone and records the baseline; unknown statuses still throw', async () => {
+  const f = fixture();
+  try {
+    await f.createFromFresh();
+    const writes: any[] = [];
+    f.jiraClient.updateIssue = async (key: string, fields: any) => writes.push({ key, fields });
+    f.jiraClient.transitionIssueToStatus = async (key: string, status: string) => { writes.push({ key, status }); return true; };
+    f.task.status = 1;
+    await f.createFromFresh();
+    writes.length = 0;
+    f.task.status = 4;
+    await f.createFromFresh();
+    assert.deepEqual(writes, []);
+    const stored = f.db.getSyncedTaskByFreshId(1, 9, 'link')!;
+    assert.equal(stored.status, '4');
+    assert.equal(stored.metadata?.freshSnapshot?.status, '4');
+    assert.equal(stored.metadata?.jiraSnapshot?.status, 'to do', 'the Jira baseline is unchanged');
+    await f.createFromFresh();
+    assert.deepEqual(writes, [], 'the next poll sees no change');
+    f.task.status = 3;
+    await f.createFromFresh();
+    assert.deepEqual(writes, [{ key: 'P-2', status: 'Done' }]);
+    f.task.status = 9;
+    await assert.rejects(f.createFromFresh(), /Unsupported Freshworks task status 9/);
+  } finally { f.db.close(); }
+});
+
 test('Fresh edits of Jira-origin titles strip only the matching key prefix', async () => {
   const f = fixture();
   try {

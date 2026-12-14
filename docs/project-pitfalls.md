@@ -3276,3 +3276,44 @@ ticket satisfies for more than one rule). Behaviour: docs/sync-engine.md §2; li
   does not queue a ticket linked under another rule on the same connection.
 - **Check:** `src/tests/overlappingRules.test.ts` (both directions, a concurrent run, same-second list order) and the
   export order in `src/tests/configCli.test.ts`.
+
+## 43. An option one Freshworks product lacks is refused at the save and in the client
+
+Freshservice and Freshdesk share one client and one pair of handlers, and most of that code has no platform branch.
+The 2026-12-14 audit of the differences is docs/freshdesk-parity-audit.md.
+
+- **Rule (rule options):** Freshdesk has no ticket tasks and no departments. `assertFreshRuleOptionsSupported`
+  (`freshClient.ts`) refuses an enabled rule on a Freshdesk connection that has `subtaskSync.enabled` or
+  `freshDepartmentId`, in any direction. `ruleSaveRefusal` calls it, so a save, a rollback, a declarative apply and its
+  dry run all refuse, and the external import calls it too. A disabled rule can keep either, like the ticket type
+  check, so an import or a file written for Freshservice still lands and is repaired before it is enabled.
+- **Rule (editor):** the rule editor hides the department picker and the sub-task card for a Freshdesk connection, and
+  `wizardPayload` sends sub-task sync off and the department unset there without changing the form. Opening a stored
+  rule and saving it repairs it; switching back to a Freshservice connection before saving sends what was entered.
+- **Rule (client):** `FreshClient.createTask`, `updateTask` and `getTasks` throw status 400 on Freshdesk before any
+  request. This is the only runtime guard: the engine, manual link, link reconcile and polling have no platform check
+  of their own, and none should be added beside it.
+- **Rule (connection):** the create and update schemas of a Freshworks connection (`platformMatchesDomain` in
+  `api.ts`) accept a `*.freshdesk.com` domain only with platform `freshdesk` and a `*.freshservice.com` domain only
+  with `freshservice`. An omitted platform is `freshservice`, so it is refused for a Freshdesk domain. Stored
+  connections are not checked when read (§25).
+- **Why:** a task call on Freshdesk answered 404, which the queue classifies as `NOT_FOUND`: the job failed, the pair
+  was flagged as missing remotely and left the linked sweeps, although both records existed. Manual link answered 502
+  and a link reconcile linked nothing. A department on a Freshdesk rule matched no new ticket
+  (`matchesFreshNewItem` compares it with a `department_id` the ticket never has) and was sent as `department_id` in
+  the create. A connection saved with the other product's platform passed its test, which accepts either product's
+  answer, and then ran the wrong branches of the client.
+- **Known remainders:** a rule stored before these checks keeps its options until it is saved again. With a
+  department it matches no new Freshdesk ticket; the handlers do not ignore the department, because that would widen
+  the rule without anyone asking. With sub-task sync the Jira poller still adds `subTaskIssueTypes()` to its JQL and
+  each job that reaches a task call fails once with the 400 message. A custom host
+  (`ALLOW_CUSTOM_PROVIDER_HOSTS=true`) is not tied to a platform. Field mappings are not checked against the
+  platform: a Freshservice-only field name (`category`, `urgency`, `impact`, `department_id`) typed into a Freshdesk
+  rule, or `company_id` / `product_id` into a Freshservice rule, is sent and rejected by the provider. An update of a
+  connection (`PUT /api/connections/:id`) does not look at the enabled rules that use it: a connection moved to the
+  other product (platform and domain together; without a confirmation when it has no synchronized records) leaves
+  those rules with their options, as it always did with the Service Request ticket type, until each is saved again.
+- **Check:** `src/tests/connections.test.ts` (rule options per platform and direction; platform against domain on
+  create and update; custom hosts), `src/tests/integrationTransfer.test.ts` (apply and its dry run),
+  `src/tests/freshClient.test.ts` (no request is made; the error is a fatal `VALIDATION`, not `NOT_FOUND`) and
+  `src/tests/dashboardFreshRouting.test.ts` (payload and markup).

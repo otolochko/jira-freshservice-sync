@@ -699,6 +699,8 @@ flowchart LR
     Link <-->|Bi-directional Sync| FTask
 ```
 
+Tasks exist only in Freshservice. [`FreshClient`](../src/services/freshservice/freshClient.ts) refuses `createTask`, `updateTask` and `getTasks` on a Freshdesk connection before any request, with a `400` (`Freshdesk has no ticket tasks; turn off sub-task sync for this rule`), which the queue classifies as a fatal validation error, so the job fails once with that message instead of a `404` that would flag the pair as missing remotely. A save of an enabled Freshdesk rule with sub-task sync on is refused for the same reason.
+
 ### Task Status Translation Table:
 
 | Jira Status Name (Case-Insensitive) | Freshservice Task Status ID | Task Status Meaning |
@@ -714,7 +716,7 @@ flowchart LR
 - The relationship is recorded in `synced_tasks` to ensure subsequent updates modify the existing task rather than creating a duplicate.
 - Parent sweeps update already linked child titles and statuses, including edits missed by individual child discovery. Sparse Jira child references are hydrated before comparing values.
 - Per-side task snapshots distinguish source edits from synchronization echoes. Legacy rows first observe both sides without overwriting either. Fresh-origin titles remain unprefixed; Jira-origin Fresh titles retain `[KEY]`, which is removed when sending a matching prefixed title back to Jira.
-- Fresh task status changes use task values **1 → To Do**, **2 → In Progress**, **3 → Done**. Ticket `statusMappings` do not apply because ticket status IDs have different meanings, and neither do `jiraTransitionFields` or `jiraTransitionPaths`: a sub-task moves through the first transition whose destination (else name) matches, as before. Initial Jira creation continues to use the workflow's default status, which is recorded to prevent an echo.
+- Fresh task status changes use task values **1 → To Do**, **2 → In Progress**, **3 → Done**. Status **4 (Blocked)** has no Jira counterpart: the sub-task keeps its status, the Freshworks baseline is recorded as `4` (so the next poll sees no change), and a later change to 1, 2 or 3 is processed normally. Any other status fails with `Unsupported Freshworks task status`. Ticket `statusMappings` do not apply because ticket status IDs have different meanings, and neither do `jiraTransitionFields` or `jiraTransitionPaths`: a sub-task moves through the first transition whose destination (else name) matches, as before. Initial Jira creation continues to use the workflow's default status, which is recorded to prevent an echo.
 - Jira summary and workflow changes are acknowledged independently after successful delivery. Failed updates retain their previous baseline for queue retry; an unavailable Jira workflow transition fails for retry rather than silently marking the task synchronized. Other children are still attempted and failures are aggregated.
 - A manually linked pair has no `synced_tasks` rows for its existing children, except children recognised as existing mirrors (seeded by the link), so the first sync would mirror the others. The manual link therefore refuses with `409` and the counts until the operator confirms with `allowSubtaskMirroring: true` ([§17](#17-manual-link-unlink--ignored-records)).
 

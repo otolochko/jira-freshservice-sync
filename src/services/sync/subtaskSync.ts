@@ -333,15 +333,18 @@ export async function updateJiraTaskFromFresh(
     db.saveSyncedTask(existing);
   }
   if (String(task.status) !== baseline.status) {
-    // Ticket status mappings use different IDs; tasks use Open/In Progress/Completed.
+    // Ticket status mappings use different IDs; tasks use Open/In Progress/Completed. Blocked (4) has no Jira
+    // counterpart: the sub-task keeps its status and only the Freshworks baseline moves, so a later change is seen.
     const status = ({ 1: 'To Do', 2: 'In Progress', 3: 'Done' } as Record<number, string>)[Number(task.status)];
-    if (!status) throw new Error(`Unsupported Freshworks task status ${task.status}`);
-    if (status.toLowerCase() !== existing.metadata.jiraSnapshot?.status) {
-      await ensureJiraStatus(jiraClient, existing.jiraSubtaskKey, status);
+    if (!status && Number(task.status) !== 4) throw new Error(`Unsupported Freshworks task status ${task.status}`);
+    if (status) {
+      if (status.toLowerCase() !== existing.metadata.jiraSnapshot?.status) {
+        await ensureJiraStatus(jiraClient, existing.jiraSubtaskKey, status);
+      }
+      existing.metadata.jiraSnapshot = {
+        title: existing.metadata.jiraSnapshot?.title || task.title || 'Task from Freshworks', status: status.toLowerCase()
+      };
     }
-    existing.metadata.jiraSnapshot = {
-      title: existing.metadata.jiraSnapshot?.title || task.title || 'Task from Freshworks', status: status.toLowerCase()
-    };
     baseline.status = String(task.status);
     existing.status = String(task.status);
     existing.lastSyncedAt = new Date().toISOString();

@@ -225,7 +225,7 @@ test('a stored secret is reused only while the credential target is unchanged', 
     [jiraId, jira({ email: 'someone-else@example.com' }), 'config.apiToken'],
     [jiraId, jira({ baseUrl: 'https://other.atlassian.net', apiToken: '   ' }), 'config.apiToken'],
     [freshId, fresh({ domain: 'other.freshservice.com' }), 'config.apiKey'],
-    [freshId, fresh({ platform: TEST_FRESH_CONFIG.platform === 'freshdesk' ? 'freshservice' : 'freshdesk' }), 'config.apiKey']
+    [freshId, fresh({ platform: 'freshdesk', domain: 'test.freshdesk.com' }), 'config.apiKey']
   ];
   for (const [id, body, field] of rejections) {
     const res = await f.call('PUT', `/api/connections/${id}`, body);
@@ -284,7 +284,7 @@ test('changing either the domain or platform of a linked Freshworks connection r
   const url = `/api/connections/${freshConnectionId}`;
   const config = { ...TEST_FRESH_CONFIG, apiKey: 'NEW-KEY' };
   const domainChange = { ...config, domain: 'other.freshservice.com' };
-  const platformChange = { ...config, platform: 'freshdesk' as const };
+  const platformChange = { ...config, platform: 'freshdesk' as const, domain: 'test.freshdesk.com' };
 
   for (const change of [domainChange, platformChange]) {
     const blocked = await f.call('PUT', url, { config: change, confirmSiteChange: false });
@@ -950,6 +950,99 @@ test('the Freshworks ticket type is checked against the chosen connection platfo
   const rejected = await f.call('POST', '/api/integrations', body(service));
   assert.equal(rejected.statusCode, 400);
   assert.match(rejected.json().error, /catalog/i);
+});
+
+test('an enabled rule on a Freshdesk connection cannot have sub-task sync or a Freshworks department; a disabled rule, Freshservice and a plain rule can', async t => {
+  const f = await fixture(t);
+  const jiraConnectionId = addJiraConnection(f.db);
+  const desk = addFreshConnection(f.db, { config: { platform: 'freshdesk', domain: 'a.freshdesk.com' } });
+  const service = addFreshConnection(f.db, { config: { platform: 'freshservice' } });
+  const body = (freshConnectionId: string, over: Record<string, unknown>) => ruleBody({ jiraConnectionId, freshConnectionId, ...over });
+  const post = (payload: unknown) => f.call('POST', '/api/integrations', payload);
+  const subtasks = { subtaskSync: { enabled: true } };
+  const department = { freshDepartmentId: 7 };
+
+  for (const [options, message] of [[subtasks, 'Freshdesk has no ticket tasks; turn off sub-task sync for this rule'],
+    [department, 'Freshdesk has no departments; clear the Freshworks department of this rule']] as const) {
+    const refused = await post(body(desk, options));
+    assert.equal(refused.statusCode, 400, refused.body);
+    assert.equal(refused.json().error, message);
+    assert.equal((await post(body(desk, { ...options, direction: 'FRESH_TO_JIRA' }))).statusCode, 400, 'in any direction');
+    assert.equal((await post(body(service, options))).statusCode, 200, 'Freshservice has both');
+    assert.equal((await post(body(desk, { ...options, enabled: false }))).statusCode, 200, 'a disabled rule can keep them');
+  }
+  assert.equal((await post(body(desk, {}))).statusCode, 200);
+  assert.equal((await post(body(desk, { subtaskSync: { enabled: false } }))).statusCode, 200);
+});
+
+test('a Freshworks connection must use the platform its domain belongs to (create and update)', async t => {
+  const f = await fixture(t);
+  stubProviders(t);
+  const mismatches: Array<[string, string, string]> = [
+    ['freshservice', 'a.freshdesk.com', 'This domain is a Freshdesk account; choose the Freshdesk platform'],
+    ['freshdesk', 'a.freshservice.com', 'This domain is a Freshservice account; choose the Freshservice platform'],
+    ['freshservice', 'https://A.FreshDesk.com/a/tickets', 'This domain is a Freshdesk account; choose the Freshdesk platform']
+  ];
+  const id = addFreshConnection(f.db);
+  for (const [platform, domain, message] of mismatches) {
+    const config = { platform, domain, apiKey: 'SECRET-FRESH-KEY' };
+    for (const res of [await f.call('POST', '/api/connections', freshBody(config)), await f.call('PUT', `/api/connections/${id}`, { config })]) {
+      assert.equal(res.statusCode, 400, res.body);
+      assert.deepEqual(res.json().details.fields, { 'config.platform': [message] });
+      assert.doesNotMatch(res.body, /SECRET-FRESH-KEY/);
+    }
+  }
+  assert.equal(f.db.listConnections().filter(c => c.type === 'fresh').length, 1, 'nothing was created');
+  assert.deepEqual(f.db.getFreshConnectionConfig(id), TEST_FRESH_CONFIG);
+
+  for (const [platform, domain] of [['freshdesk', 'b.freshdesk.com'], ['freshservice', 'b.freshservice.com']]) {
+    assert.equal((await f.call('POST', '/api/connections', freshBody({ platform, domain }))).statusCode, 201, `${platform} ${domain}`);
+    assert.equal((await f.call('PUT', `/api/connections/${id}`, { config: { platform, domain, apiKey: 'NEW-KEY' } })).statusCode, 200, `${platform} ${domain}`);
+  }
+  // An API client that omits the platform for a Freshdesk domain gets the refusal instead of a silently wrong platform.
+  const omitted = await f.call('POST', '/api/connections', { type: 'fresh', name: 'No platform', config: { domain: 'c.freshdesk.com', apiKey: 'K' } });
+  assert.equal(omitted.statusCode, 400);
+  assert.ok(omitted.json().details.fields['config.platform']?.length);
+});
+
+test('a custom Freshworks host is accepted with either platform when custom hosts are allowed', async t => {
+  const f = await fixture(t);
+  stubProviders(t);
+  const prior = process.env.ALLOW_CUSTOM_PROVIDER_HOSTS;
+  process.env.ALLOW_CUSTOM_PROVIDER_HOSTS = 'true';
+  t.after(() => { if (prior === undefined) delete process.env.ALLOW_CUSTOM_PROVIDER_HOSTS; else process.env.ALLOW_CUSTOM_PROVIDER_HOSTS = prior; });
+  for (const platform of ['freshservice', 'freshdesk']) {
+    const res = await f.call('POST', '/api/connections', freshBody({ platform, domain: 'helpdesk.example.internal' }));
+    assert.equal(res.statusCode, 201, res.body);
+  }
+});
+
+test('a platform-only change, possible only on a custom host, needs the API key again and a confirmation for a linked connection', async t => {
+  const f = await fixture(t);
+  stubProviders(t);
+  const prior = process.env.ALLOW_CUSTOM_PROVIDER_HOSTS;
+  process.env.ALLOW_CUSTOM_PROVIDER_HOSTS = 'true';
+  t.after(() => { if (prior === undefined) delete process.env.ALLOW_CUSTOM_PROVIDER_HOSTS; else process.env.ALLOW_CUSTOM_PROVIDER_HOSTS = prior; });
+  const { freshConnectionId } = addLinkedConnections(f.db);
+  const url = `/api/connections/${freshConnectionId}`;
+  const domain = 'helpdesk.example.internal';
+  const moved = await f.call('PUT', url, { config: { platform: 'freshservice', domain, apiKey: 'KEY-1' }, confirmSiteChange: true });
+  assert.equal(moved.statusCode, 200, moved.body);
+  const stored = () => { const { platform, domain: host } = f.db.getFreshConnectionConfig(freshConnectionId)!; return { platform, domain: host }; };
+
+  // The platform is part of the credential target: the stored key is not sent to the other product's API.
+  const keyless = await f.call('PUT', url, { config: { platform: 'freshdesk', domain, apiKey: '' }, confirmSiteChange: true });
+  assert.equal(keyless.statusCode, 400, keyless.body);
+  assert.ok(keyless.json().details.fields['config.apiKey']?.length);
+  // The platform is part of the site: the same host as another product is another site for the linked records.
+  const blocked = await f.call('PUT', url, { config: { platform: 'freshdesk', domain, apiKey: 'KEY-2' } });
+  assert.equal(blocked.statusCode, 409, blocked.body);
+  assert.deepEqual(blocked.json(), siteChangeConflict);
+  assert.deepEqual(stored(), { platform: 'freshservice', domain });
+
+  const confirmed = await f.call('PUT', url, { config: { platform: 'freshdesk', domain, apiKey: 'KEY-2' }, confirmSiteChange: true });
+  assert.equal(confirmed.statusCode, 200, confirmed.body);
+  assert.deepEqual(stored(), { platform: 'freshdesk', domain });
 });
 
 test('assigning connections to a legacy integration backfills its links; a colliding link is refused with 409', async t => {
