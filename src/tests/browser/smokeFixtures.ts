@@ -1,0 +1,120 @@
+import type { BrowserContext } from 'playwright-core';
+import { AppDatabase } from '../../db/database.js';
+import { setMaintenancePaused } from '../../db/maintenance.js';
+import type { IntegrationRule, JiraCreateMetaResult } from '../../types/index.js';
+import { addFreshConnection, addJiraConnection } from '../helpers/connections.js';
+
+const JIRA_STATUSES = [
+  { id: '1', name: 'To Do', statusCategory: { name: 'To Do' } },
+  { id: '3', name: 'In Progress', statusCategory: { name: 'In Progress' } },
+  { id: '5', name: 'Done', statusCategory: { name: 'Done' } },
+];
+const JIRA_PRIORITIES = [{ id: '2', name: 'High' }, { id: '3', name: 'Medium' }, { id: '4', name: 'Low' }];
+const JIRA_ISSUE_TYPES = [{ id: '10001', name: 'Task' }, { id: '10002', name: 'Bug' }, { id: '10003', name: 'Sub-task', subtask: true }];
+const CREATE_META: JiraCreateMetaResult = { issueTypeId: '10001', fields: [
+  { fieldId: 'summary', name: 'Summary', required: true, hasDefaultValue: false, schema: { type: 'string' } },
+  { fieldId: 'customfield_10010', name: 'Category', required: false, hasDefaultValue: false, schema: { type: 'option' }, options: ['Hardware', 'Software'] },
+] };
+
+/**
+ * Answers in the browser the dashboard requests that the server would forward to Jira or Freshworks (the rule editor's
+ * metadata), so the wizard shows projects, fields and statuses while nothing reaches a provider.
+ */
+export async function stubProviderMetadata(context: BrowserContext): Promise<void> {
+  const json = (body: unknown) => ({ status: 200, contentType: 'application/json', body: JSON.stringify(body) });
+  const answers: Array<[RegExp, unknown]> = [
+    [/^\/api\/jira\/projects$/, { projects: [{ id: '10000', key: 'SD', name: 'Service Desk', projectTypeKey: 'service_desk' }], truncated: false }],
+    [/^\/api\/jira\/issuetypes$/, { issueTypes: JIRA_ISSUE_TYPES }],
+    [/^\/api\/jira\/statuses$/, { statuses: JIRA_STATUSES }],
+    [/^\/api\/jira\/priorities$/, { priorities: JIRA_PRIORITIES }],
+    [/^\/api\/jira\/project\/[^/]+\/details$/, {
+      fields: [
+        { id: 'summary', name: 'Summary', schema: { type: 'string', system: 'summary' } },
+        { id: 'description', name: 'Description', schema: { type: 'string', system: 'description' } },
+        { id: 'customfield_10010', name: 'Category', custom: true, schema: { type: 'option', custom: 'com.atlassian.jira.plugin.system.customfieldtypes:select' } },
+      ],
+      issueTypes: JIRA_ISSUE_TYPES, projectStatuses: JIRA_STATUSES, priorities: JIRA_PRIORITIES,
+      assignableUsers: [{ accountId: 'smoke-user-1', displayName: 'Smoke Agent', emailAddress: 'agent@smoke.invalid' }],
+      assignableUsersTruncated: false,
+    }],
+    [/^\/api\/jira\/createmeta$/, CREATE_META],
+    [/^\/api\/fresh\/metadata$/, {
+      fields: [
+        { id: 1, name: 'subject', label: 'Subject', type: 'default_subject' },
+        { id: 2, name: 'description', label: 'Description', type: 'default_description' },
+        { id: 3, name: 'ticket_type', label: 'Type', type: 'default_ticket_type', choices: ['Incident', 'Service Request'] },
+        { id: 4, name: 'category', label: 'Category', type: 'default_category', choices: ['Hardware', 'Software'] },
+      ],
+      agents: [{ id: 7, first_name: 'Smoke', last_name: 'Agent', email: 'agent@smoke.invalid' }],
+      departments: [{ id: 11, name: 'IT' }], groups: [{ id: 21, name: 'Service Desk' }],
+      statuses: [{ id: 2, name: 'Open' }, { id: 3, name: 'Pending' }, { id: 4, name: 'Resolved' }, { id: 5, name: 'Closed' }],
+      fieldOptions: { category: ['Hardware', 'Software'] }, truncated: [],
+    }],
+  ];
+  await context.route(url => url.pathname.startsWith('/api/jira/') || url.pathname.startsWith('/api/fresh/'), route => {
+    const { pathname } = new URL(route.request().url());
+    const answer = route.request().method() === 'GET' ? answers.find(([pattern]) => pattern.test(pathname)) : undefined;
+    return answer ? route.fulfill(json(answer[1])) : route.fallback();
+  });
+}
+
+/**
+ * The database of the dashboard smoke suite: enough rows that every tab, dialog and wizard stage has something to show.
+ * Credentials point at `.invalid` hosts and sync is paused for maintenance, so the server never polls or contacts a
+ * provider. Written with `encryptionKey`, so a server started without it cannot read the credentials.
+ */
+export function seedSmokeDatabase(dbPath: string, encryptionKey: string): void {
+  const db = new AppDatabase(dbPath, { encryptionKey });
+  try {
+    addJiraConnection(db, { id: 'jira-1', name: 'Smoke Jira', config: { baseUrl: 'https://smoke-jira.invalid' } });
+    addFreshConnection(db, { id: 'fresh-1', name: 'Smoke Freshservice', config: { domain: 'smoke-fresh.invalid' } });
+    db.saveIntegration(rule('rule-1', 'Service desk incidents', true));
+    db.saveIntegration(rule('rule-2', 'Hardware requests', false));
+
+    const now = new Date().toISOString();
+    db.saveSyncLink({ id: 'link-1', integrationId: 'rule-1', jiraIssueId: '10001', jiraIssueKey: 'SD-1', freshTicketId: 101, lastSyncedAt: now });
+    db.saveSyncLink({ id: 'link-2', integrationId: 'rule-1', jiraIssueId: '10002', jiraIssueKey: 'SD-2', freshTicketId: 102, lastSyncedAt: now,
+      metadata: { creationRecoveryNeedsReview: true } });
+    db.saveSyncLink({ id: 'link-3', integrationId: 'rule-1', jiraIssueId: '10003', jiraIssueKey: 'SD-3', freshTicketId: 103, lastSyncedAt: now,
+      metadata: { missingRemote: { since: now, error: 'HTTP 404 Not Found' } } });
+
+    for (const [n, status] of [[1, 'SUCCESS'], [2, 'SUCCESS'], [3, 'FAILED'], [4, 'SKIPPED']] as const) {
+      db.addLog({ id: `log-${n}`, integrationId: 'rule-1', jiraKey: `SD-${n}`, freshId: 100 + n, triggerSource: 'POLLING',
+        action: 'UPDATE_TICKET', status, message: `Smoke log entry ${n}`, error: status === 'FAILED' ? 'HTTP 500 from Freshservice' : undefined });
+    }
+
+    // One waiting job and one that used up its attempts (an Inbox item).
+    db.enqueuePollingEntities('rule-1', 'JIRA_TO_FRESH', ['SD-4', 'SD-5']);
+    (db as unknown as { db: { prepare(sql: string): { run(): unknown } } }).db
+      .prepare(`UPDATE queue_jobs SET status = 'FAILED', attempts = 5, last_error = 'HTTP 500 from Freshservice'
+        WHERE json_extract(payload, '$.jiraKey') = 'SD-4'`).run();
+
+    db.createMigrationTask({ id: 'migration-1', integrationId: 'rule-1', direction: 'JIRA_TO_FRESH', query: 'project = SD',
+      totalItems: 2, processedItems: 2, successItems: 1, failedItems: 1, status: 'COMPLETED', errors: ['SD-9: HTTP 500'],
+      diagnostics: [
+        { itemKey: 'SD-8', status: 'SYNCED', reason: 'Created ticket 108', timestamp: now },
+        { itemKey: 'SD-9', status: 'FAILED', reason: 'HTTP 500', timestamp: now },
+      ], createdAt: now, updatedAt: now });
+
+    db.createNotification({ name: 'Smoke webhook', enabled: true, channel: 'GENERIC_WEBHOOK', webhookUrl: 'https://hooks.smoke.invalid/alert',
+      notifyOnFailure: true, notifyOnPermanentFailOnly: false });
+    setMaintenancePaused(db, true);
+  } finally {
+    db.close();
+  }
+}
+
+function rule(id: string, name: string, enabled: boolean): IntegrationRule {
+  return {
+    id, name, enabled, jiraConnectionId: 'jira-1', freshConnectionId: 'fresh-1',
+    jiraProjectKey: 'SD', jiraIssueType: 'Task', freshTicketType: 'Incident',
+    direction: 'BIDIRECTIONAL', conflictResolution: 'LAST_WINS',
+    statusMappings: [{ jiraStatus: 'To Do', freshStatus: 2 }, { jiraStatus: 'Done', freshStatus: 5 }],
+    priorityMappings: [{ jiraPriority: 'High', freshPriority: 3 }],
+    userSync: { autoMapByEmail: true, userMappings: [] },
+    fieldMappings: [{ jiraField: 'customfield_10010', freshField: 'category', direction: 'BIDIRECTIONAL' }],
+    issueLinking: { syncRemoteLinks: false }, subtaskSync: { enabled: false },
+    syncComments: true, syncInternalNotes: false, syncAttachments: true, syncInlineImages: false,
+    createdAt: '', updatedAt: '',
+  };
+}
