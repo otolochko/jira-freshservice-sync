@@ -321,6 +321,164 @@ test('dashboard smoke without a token (ALLOW_INSECURE_LOCAL) over the seeded dat
     await expectClosed(wizard, 'new rule editor');
   });
 
+  await smoke.step(t, 'Sync rules map: lines, selection, shared nodes, keyboard, zoom, table, filters shared with the list, and no request of its own', async () => {
+    const view = main.getByRole('radiogroup', { name: 'Sync rules view' });
+    const map = main.locator('section[aria-labelledby="topology-heading"]');
+    const details = map.getByRole('region', { name: 'Selection details' });
+    const chip = (name: string) => map.getByRole('button', { name: new RegExp(`^Rule ${name}:`) });
+    const node = (name: RegExp) => map.getByRole('button', { name });
+    const search = main.locator('#rules-search');
+    const rows = main.locator('ul[aria-label="Integration rules"] > li');
+    const noMatch = main.getByRole('heading', { name: 'No rules match the filters' });
+    const pressed = async (): Promise<string[]> => map.locator('[aria-pressed="true"]').evaluateAll(
+      els => els.map(el => el.getAttribute('aria-label') ?? ''));
+    const tabStops = () => map.locator('button[tabindex="0"]').count();
+    const focused = page.locator(':focus');
+    const focusedId = async (): Promise<string> => (await focused.getAttribute('id', { timeout: 500 }).catch(() => null)) ?? '';
+
+    await d.gotoTab('Sync rules', 'Hardware requests');
+    await smoke.settle();
+    const firstRequest = smoke.requests.length;
+    await view.getByRole('radio', { name: exactName('Map') }).click();
+    await map.waitFor();
+    await map.getByRole('heading', { name: '3 rules between 2 Jira projects and 1 Freshworks target' }).waitFor();
+
+    // One line group per rule with two lines each, drawn into an svg that has a viewBox.
+    const svg = map.locator('svg.topology-edges');
+    assert.match((await svg.getAttribute('viewBox')) ?? '', /^0 0 \d+ \d+$/);
+    await until(async () => (await svg.locator('g.topology-edge').count()) === 3, 'one line group per rule');
+    assert.equal(await svg.locator('path.topology-edge-line').count(), 6, 'two lines per chip');
+    assert.equal(await map.locator('[id^="topo-rule"]').count(), 3, 'one chip per rule');
+    // Two connections to one Jira site share a frame.
+    await map.getByRole('button', { name: /^Jira site smoke-jira\.invalid/ }).getByText('2 connections').waitFor();
+    assert.equal(await tabStops(), 1, 'exactly one map button is a tab stop');
+
+    // Rule-1 and rule-2 sit between the same two nodes; each can be selected on its own.
+    await chip('Service desk incidents').click();
+    await details.getByRole('heading', { name: 'Service desk incidents' }).waitFor();
+    assert.deepEqual(await pressed(), [await chip('Service desk incidents').getAttribute('aria-label')]);
+    assert.match(await details.innerText(), /Synced pairs\s*3/);
+    await chip('Hardware requests').click();
+    await details.getByRole('heading', { name: 'Hardware requests' }).waitFor();
+    assert.deepEqual(await pressed(), [await chip('Hardware requests').getAttribute('aria-label')]);
+    assert.match(await details.innerText(), /Synced pairs\s*0/);
+
+    // Their shared project lists both rules; sharing a node is not a conflict.
+    await node(/^Jira project SD in Smoke Jira/).click();
+    await details.getByRole('heading', { name: /^Jira project SD/ }).waitFor();
+    const dependent = details.getByRole('list', { name: 'Rules that depend on the selection' });
+    assert.deepEqual(await dependent.getByRole('button').allInnerTexts(), ['Hardware requests', 'Service desk incidents']);
+    await details.getByText('Rules that share a node are not in conflict because of that alone', { exact: false }).waitFor();
+    assert.equal(await tabStops(), 1);
+    // A selected node dims the rule that does not depend on it, and a rule button of the list selects that rule.
+    await until(async () => (await svg.locator('g.topology-edge.is-dimmed[data-rule-id="rule-3"]').count()) === 1, 'the unrelated rule is dimmed');
+    assert.equal(await svg.locator('g.topology-edge.is-dimmed').count(), 1, 'only the unrelated rule is dimmed');
+    await dependent.getByRole('button', { name: 'Hardware requests' }).click();
+    await details.getByRole('heading', { name: 'Hardware requests' }).waitFor();
+
+    // A click on a drawn hit line selects its rule.
+    const hit = svg.locator('g[data-rule-id="rule-3"] path.topology-edge-hit').first();
+    await hit.evaluate(el => el.scrollIntoView({ block: 'center', inline: 'center' }));
+    const point = await hit.evaluate(el => {
+      const path = el as unknown as { getTotalLength(): number; getPointAtLength(n: number): { x: number; y: number };
+        getScreenCTM(): { a: number; d: number; e: number; f: number }; ownerDocument: { elementFromPoint(x: number, y: number): unknown } };
+      const p = path.getPointAtLength(path.getTotalLength() / 2);
+      const m = path.getScreenCTM();
+      const x = m.a * p.x + m.e;
+      const y = m.d * p.y + m.f;
+      return { x, y, onLine: path.ownerDocument.elementFromPoint(x, y) === el };
+    });
+    assert.ok(point.onLine, 'the middle of the hit line is the line');
+    await page.mouse.click(point.x, point.y);
+    await details.getByRole('heading', { name: 'Platform operations' }).waitFor();
+    assert.deepEqual(await pressed(), [await chip('Platform operations').getAttribute('aria-label')]);
+
+    // Keyboard: Enter on a chip moves the focus to the details, Escape returns it; ArrowLeft and ArrowRight walk the lines.
+    await chip('Service desk incidents').focus();
+    await page.keyboard.press('Enter');
+    await until(async () => (await details.evaluate(el => el === el.ownerDocument.activeElement)), 'the focus in the details region');
+    await details.getByRole('heading', { name: 'Service desk incidents' }).waitFor();
+    await page.keyboard.press('Escape');
+    await until(async () => (await focusedId()) === (await chip('Service desk incidents').getAttribute('id')), 'the focus back on the chip');
+    assert.deepEqual(await pressed(), []);
+    await page.keyboard.press('ArrowLeft');
+    await until(async () => (await focusedId()).startsWith('topo-end'), 'the focus on a Jira endpoint');
+    assert.match((await focused.getAttribute('aria-label')) ?? '', /^Jira project SD/);
+    await page.keyboard.press('ArrowRight');
+    await until(async () => (await focusedId()).startsWith('topo-rule'), 'the focus back on a chip');
+    assert.equal(await tabStops(), 1, 'exactly one tab stop after moving');
+    assert.equal(await map.locator('button[tabindex="0"]').evaluate(el => el === el.ownerDocument.activeElement), true, 'the tab stop is the focused element');
+
+    // Zoom and the text alternative.
+    const zoom = map.getByRole('group', { name: 'Map zoom' });
+    await zoom.getByRole('button', { name: 'Zoom out' }).click();
+    await zoom.getByText('75%', { exact: true }).waitFor();
+    await zoom.getByRole('button', { name: 'Reset zoom' }).click();
+    await zoom.getByText('100%', { exact: true }).waitFor();
+    await map.getByRole('button', { name: 'Show as table' }).click();
+    const table = map.getByRole('region', { name: 'Sync rules as a table' });
+    await table.waitFor();
+    assert.equal(await table.locator('tbody tr').count(), 3, 'one table row per rule');
+    await map.getByRole('button', { name: 'Hide table' }).click();
+    await table.waitFor({ state: 'hidden' });
+
+    // The map made no request of its own (only the dashboard's timer polls); checked before the rule editor opens, which loads its own data.
+    const timer = new Set(['/api/stats', '/api/health/details']);
+    const stray = smoke.requests.slice(firstRequest).map(r => r.path.split('?')[0]).filter(p => !timer.has(p));
+    assert.deepEqual(stray, [], 'requests the map sent');
+
+    // The two buttons of a rule's details: the editor (closed unchanged) and the Synced issues page of that rule.
+    const wizard = d.dialog('wizard-dialog');
+    await chip('Service desk incidents').click();
+    await details.getByRole('button', { name: exactName('Edit rule') }).click();
+    await expectOpen(wizard, 'rule editor from the map');
+    await smoke.settle();
+    await wizard.getByRole('button', { name: 'Close wizard' }).click();
+    await expectClosed(wizard, 'rule editor from the map');
+
+    // Filters are shared by both views.
+    await search.fill('Hardware');
+    await until(async () => (await map.locator('[id^="topo-rule"]').count()) === 1, 'one chip for the search');
+    await chip('Hardware requests').waitFor();
+    await view.getByRole('radio', { name: exactName('List') }).click();
+    await until(async () => (await rows.filter({ visible: true }).count()) === 1, 'one rule in the list');
+    assert.match(await rows.filter({ visible: true }).first().innerText(), /Hardware requests/);
+    assert.equal(await search.inputValue(), 'Hardware', 'the search box keeps its text');
+    await search.fill('no such rule anywhere');
+    await noMatch.waitFor();
+    await view.getByRole('radio', { name: exactName('Map') }).click();
+    await noMatch.waitFor();
+    assert.equal(await map.count(), 0, 'no map when no rule matches');
+    await view.getByRole('radio', { name: exactName('List') }).click();
+    await noMatch.waitFor();
+    await d.button('Clear filters').first().click();
+    await until(async () => (await rows.count()) === 3, 'all rules after Clear filters');
+    assert.equal(await search.inputValue(), '');
+
+    // At 390 px the map is drawn inside its own scroll area and the page does not scroll sideways.
+    await view.getByRole('radio', { name: exactName('Map') }).click();
+    await map.waitFor();
+    await page.setViewportSize({ width: 390, height: 844 });
+    try {
+      await map.getByRole('heading', { name: /^3 rules between/ }).waitFor();
+      const overflow = await page.locator('html').evaluate(html => html.scrollWidth - html.clientWidth);
+      assert.ok(overflow <= 1, `the page scrolls sideways by ${overflow}px at 390 px`);
+      await chip('Service desk incidents').click();
+      await details.getByRole('heading', { name: 'Service desk incidents' }).waitFor();
+    } finally {
+      await page.setViewportSize({ width: 1280, height: 900 });
+    }
+
+    // Show synced pairs opens Synced issues with the rule chip; back on the tab, the map is still the saved view.
+    await details.getByRole('button', { name: exactName('Show synced pairs') }).click();
+    await main.locator('h1').filter({ hasText: exactName('Synced issues') }).waitFor();
+    await main.getByText('Rule:', { exact: false }).filter({ hasText: 'Service desk incidents' }).filter({ visible: true }).first().waitFor();
+    await d.gotoTab('Sync rules');
+    await view.getByRole('radio', { name: exactName('List') }).click();
+    await rows.first().waitFor();
+    assert.equal(await map.count(), 0, 'the list replaces the map');
+  });
+
   await smoke.step(t, 'Overview: collapsed Sync rules expand, chart range and a tooltip on hover', async () => {
     await d.gotoTab('Overview');
     const rulesToggle = main.getByRole('button', { name: /^Sync rules/ });
@@ -339,8 +497,10 @@ test('dashboard smoke without a token (ALLOW_INSECURE_LOCAL) over the seeded dat
     await until(async () => (await card.innerText()) !== before, 'the chart tooltip');
   });
 
-  await smoke.step(t, 'tab, collapsed rail, theme, chart range, expanded Overview rules, log view and Auto-refresh survive a reload', async () => {
+  await smoke.step(t, 'tab, collapsed rail, theme, chart range, expanded Overview rules, Sync rules Map view, log view and Auto-refresh survive a reload', async () => {
     // Collapsed rail and light theme are still set from the steps before.
+    await d.gotoTab('Sync rules');
+    await main.getByRole('radiogroup', { name: 'Sync rules view' }).getByRole('radio', { name: exactName('Map') }).click();
     await d.gotoTab('Activity logs');
     await main.getByRole('radiogroup', { name: 'Log view' }).getByRole('radio', { name: exactName('Timeline') }).click();
     await main.getByRole('checkbox', { name: 'Auto-refresh' }).uncheck();
@@ -359,6 +519,13 @@ test('dashboard smoke without a token (ALLOW_INSECURE_LOCAL) over the seeded dat
     await main.getByText('Hardware requests').filter({ visible: true }).first().waitFor();
     await smoke.settle();
     assert.equal(smoke.requestsOfLoad(load).filter(r => r.path === '/api/session').length, 1, 'one session request after the reload');
+    // The Map view was saved with the page state; back to List so nothing later opens the map.
+    await d.gotoTab('Sync rules');
+    const view = main.getByRole('radiogroup', { name: 'Sync rules view' });
+    await view.getByRole('radio', { name: exactName('Map') }).and(page.locator('[aria-checked="true"]')).waitFor();
+    await main.locator('section[aria-labelledby="topology-heading"]').waitFor();
+    await view.getByRole('radio', { name: exactName('List') }).click();
+    await view.getByRole('radio', { name: exactName('List') }).and(page.locator('[aria-checked="true"]')).waitFor();
   });
 });
 
@@ -396,7 +563,7 @@ test('dashboard smoke with a token: sign-in, expired session and credentials tha
   await smoke.step(t, 'connections and alert destinations that cannot be read are listed with their reason', async () => {
     await d.gotoTab('Connections', 'Smoke Freshservice');
     const unreadable = main.getByText('Configuration cannot be read', { exact: true }).filter({ visible: true });
-    await until(async () => (await unreadable.count()) === 2, 'two connections that cannot be read');
+    await until(async () => (await unreadable.count()) === 3, 'three connections that cannot be read');
     assert.equal(await main.getByRole('button', { name: exactName('Test') }).filter({ visible: true }).count(), 0, 'no Test button');
     await main.getByRole('button', { name: 'Replace the configuration of connection Smoke Jira' }).click();
     await expectOpen(d.dialog('connection-dialog'), 'Replace configuration');

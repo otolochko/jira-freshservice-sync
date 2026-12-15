@@ -342,7 +342,7 @@ test('when the reload before deleting a rule fails, the question has no counts r
 
 /** The markup of the rule rows (the x-for template of the Integrations tab). */
 function ruleRows(): string {
-  const start = html.indexOf('<template x-for="item in integrations" :key="item.id">');
+  const start = html.indexOf('<template x-for="item in filteredIntegrations" :key="item.id">');
   assert.ok(start > 0);
   return html.slice(start, html.indexOf('</template>', start));
 }
@@ -384,7 +384,7 @@ test('markup: the linked count and the History title of a rule row read its summ
 test('markup: rows whose configuration cannot be parsed come before the rules with Delete only, and the empty state counts them (JFSHD-140)', () => {
   const start = html.indexOf('<template x-for="row in invalidIntegrations" :key="row.id">');
   assert.ok(start > 0);
-  assert.ok(start < html.indexOf('<template x-for="item in integrations" :key="item.id">'));
+  assert.ok(start < html.indexOf('<template x-for="item in filteredIntegrations" :key="item.id">'));
   const list = html.slice(html.lastIndexOf('<ul', start), start);
   assert.match(list, /<ul x-show="invalidIntegrations\.length > 0"[^>]*aria-label="Rules with invalid configuration">/);
   const rows = html.slice(start, html.indexOf('</template>', start));

@@ -71,6 +71,8 @@ export function connectionsPart(api: ApiClient) {
         if (!res.ok || !Array.isArray(data.connections)) throw new Error(data.error || 'Failed to load connections');
         this.connections = data.connections;
         this.connectionsError = false;
+        // The Sync rules Connection filter lists only these connections: one that is gone has no option to show.
+        if (this.ruleConnectionFilter && !this.connectionById(this.ruleConnectionFilter)) this.ruleConnectionFilter = '';
       } catch (e) {
         this.connectionsError = true;
         console.error('Failed to load connections', e);

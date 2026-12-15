@@ -255,7 +255,7 @@ Configure through the web dashboard or REST API:
 
 - **Jira Connections**: Named sites (Base URL, email, API token), including Atlassian service accounts / scoped API tokens routed via the Atlassian API gateway (`apiGateway` / `cloudId`); add as many as needed
 - **Freshworks Connections**: Named accounts (Domain, API key, product type Freshservice/Freshdesk)
-- **Sync Rules**: Each rule picks one Jira and one Freshworks connection (records are identified by connection plus key, so equal keys on different connections never collide). Direction (Jira→Fresh, Fresh→Jira, bidirectional), field mappings, trigger filters
+- **Sync Rules**: Each rule picks one Jira and one Freshworks connection (records are identified by connection plus key, so equal keys on different connections never collide). Direction (Jira→Fresh, Fresh→Jira, bidirectional), field mappings, trigger filters. The page lists the rules or draws them as a topology map of Jira projects, Freshworks targets and connections
 - **Status/Priority/User Mappings**: Custom mapping tables for workflow alignment
 - **Subtask Sync**: Enable/disable subtask synchronization
 - **Inline Images**: Extract and transfer inline images between platforms

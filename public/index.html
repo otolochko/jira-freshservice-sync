@@ -1421,6 +1421,68 @@
         </div>
       </div>
 
+      <!-- Filters and the List / Map switch -->
+      <div x-show="integrations.length > 0" class="flex flex-wrap items-end gap-3">
+        <div class="w-full sm:w-64">
+          <label for="rules-search" class="block text-xs font-medium text-slate-300 mb-1.5">Search</label>
+          <input id="rules-search" type="search" x-model="ruleSearch" placeholder="Name, project key or connection" autocomplete="off" class="w-full px-3 py-1.5 bg-slate-950 border border-slate-800 rounded-md text-sm text-fg">
+        </div>
+        <div>
+          <label for="rules-state" class="block text-xs font-medium text-slate-300 mb-1.5">State</label>
+          <select id="rules-state" x-model="ruleStateFilter" class="bg-slate-900 border border-slate-700/80 rounded-md px-3 py-1.5 text-sm text-fg focus:border-blue-500 transition-colors">
+            <option value="all">All states</option>
+            <option value="enabled">Enabled</option>
+            <option value="disabled">Disabled</option>
+            <option value="attention">Needs attention</option>
+          </select>
+        </div>
+        <div>
+          <label for="rules-direction" class="block text-xs font-medium text-slate-300 mb-1.5">Direction</label>
+          <select id="rules-direction" x-model="ruleDirectionFilter" class="bg-slate-900 border border-slate-700/80 rounded-md px-3 py-1.5 text-sm text-fg focus:border-blue-500 transition-colors">
+            <option value="">All directions</option>
+            <option value="BIDIRECTIONAL">Bidirectional</option>
+            <option value="JIRA_TO_FRESH">Jira → Freshworks</option>
+            <option value="FRESH_TO_JIRA">Freshworks → Jira</option>
+          </select>
+        </div>
+        <div class="max-w-full">
+          <label for="rules-connection" class="block text-xs font-medium text-slate-300 mb-1.5">Connection</label>
+          <select id="rules-connection" x-model="ruleConnectionFilter" class="max-w-full bg-slate-900 border border-slate-700/80 rounded-md px-3 py-1.5 text-sm text-fg focus:border-blue-500 transition-colors">
+            <option value="">All connections</option>
+            <template x-for="c in connections" :key="c.id">
+              <option :value="c.id" :selected="c.id === ruleConnectionFilter" x-text="connectionLabel(c)"></option>
+            </template>
+          </select>
+        </div>
+        <button type="button" x-show="ruleFiltersActive" x-cloak @click="clearRuleFilters()"
+          class="px-3 py-1.5 bg-card hover:bg-slate-800 text-fg text-xs font-medium rounded-lg transition-colors cursor-pointer flex items-center gap-1.5 border border-slate-700">
+          <i class="icon-x text-xs" aria-hidden="true"></i>
+          <span>Clear filters</span>
+        </button>
+        <p role="status" class="text-xs text-slate-300 py-2" x-text="'Showing ' + filteredIntegrations.length + ' of ' + integrations.length + ' rules'"></p>
+        <div role="radiogroup" aria-label="Sync rules view" class="flex items-center bg-slate-900 p-1 rounded-md border border-slate-800 text-xs font-medium sm:ml-auto">
+          <button
+            type="button"
+            role="radio"
+            x-ref="rulesViewList"
+            :aria-checked="rulesView === 'list' ? 'true' : 'false'"
+            @click="setRulesView('list')"
+            :class="rulesView === 'list' ? 'bg-slate-800 text-fg' : 'text-slate-400 hover:text-fg'"
+            class="px-3 py-1.5 rounded-lg transition-colors cursor-pointer">
+            List
+          </button>
+          <button
+            type="button"
+            role="radio"
+            :aria-checked="rulesView === 'map' ? 'true' : 'false'"
+            @click="setRulesView('map')"
+            :class="rulesView === 'map' ? 'bg-slate-800 text-fg' : 'text-slate-400 hover:text-fg'"
+            class="px-3 py-1.5 rounded-lg transition-colors cursor-pointer">
+            Map
+          </button>
+        </div>
+      </div>
+
       <!-- Rule rows whose stored configuration cannot be read: polling and sync skip them; listed only to be deleted -->
       <ul x-show="invalidIntegrations.length > 0" class="space-y-3" aria-label="Rules with invalid configuration">
         <template x-for="row in invalidIntegrations" :key="row.id">
@@ -1449,8 +1511,8 @@
       </ul>
 
       <!-- Integration rules list -->
-      <ul x-show="integrations.length > 0" class="space-y-3" aria-label="Integration rules">
-        <template x-for="item in integrations" :key="item.id">
+      <ul x-show="rulesView === 'list' &amp;&amp; integrations.length > 0" class="space-y-3" aria-label="Integration rules">
+        <template x-for="item in filteredIntegrations" :key="item.id">
           <li class="glass-card rounded-lg p-4 border border-slate-800 transition-colors duration-200 hover:border-slate-700">
             <div class="flex flex-col lg:flex-row lg:items-start justify-between gap-3">
               <div class="min-w-0 space-y-1">
@@ -1469,6 +1531,10 @@
                       'icon-arrow-left': item.direction === 'FRESH_TO_JIRA'
                     }" aria-hidden="true"></i>
                     <span x-text="directionLabel(item.direction)"></span>
+                  </span>
+                  <span class="inline-flex items-center gap-2 text-xs text-slate-300">
+                    <span class="h-1.5 w-1.5 shrink-0 rounded-full" :class="['bg-rose-400','bg-amber-400','bg-slate-500','bg-emerald-400','bg-slate-500'][ruleStateOf(item).priority]" aria-hidden="true"></span>
+                    <span x-text="ruleStateOf(item).label"></span>
                   </span>
                 </div>
 
@@ -1595,6 +1661,247 @@
           </li>
         </template>
       </ul>
+
+      <!-- No rule passes the filters (both views) -->
+      <div x-show="integrations.length > 0 && filteredIntegrations.length === 0" x-cloak class="glass-card rounded-lg p-8 text-center border-dashed border-slate-700">
+        <h3 class="text-sm font-semibold text-fg">No rules match the filters</h3>
+        <p class="text-xs text-slate-400 mt-1 mb-4">Change or clear the filters to see the rules again.</p>
+        <button type="button" @click="clearRuleFilters()"
+          class="px-3 py-1.5 bg-card hover:bg-slate-800 text-fg text-xs font-medium rounded-lg transition-colors cursor-pointer inline-flex items-center gap-1.5 border border-slate-700">
+          <i class="icon-x text-xs" aria-hidden="true"></i>
+          <span>Clear filters</span>
+        </button>
+      </div>
+
+      <!-- The map needs the connection list: without it every rule would look like a missing connection -->
+      <div x-show="rulesView === 'map' &amp;&amp; filteredIntegrations.length > 0 &amp;&amp; connectionsError &amp;&amp; connections.length === 0" x-cloak role="alert" class="flex flex-wrap items-center gap-3 rounded-md border border-rose-500/30 bg-rose-500/10 px-4 py-2.5 text-xs text-rose-300">
+        <span><i class="icon-triangle-alert mr-2" aria-hidden="true"></i>The connection list could not be loaded, so the map cannot be drawn. Reload the page to try again.</span>
+        <button type="button" @click="showRulesList()" class="font-medium underline hover:text-rose-200 cursor-pointer">Show the list</button>
+      </div>
+
+      <!-- Topology map: Jira sites, connections and projects (left), one chip per rule (middle), Freshworks sites, connections and targets (right). Built only while shown; makes no request. -->
+      <template x-if="tab === 'integrations' &amp;&amp; rulesView === 'map' &amp;&amp; filteredIntegrations.length > 0 &amp;&amp; connectionsLoaded &amp;&amp; (!connectionsError || connections.length > 0)">
+        <section class="glass-card rounded-lg overflow-hidden" aria-labelledby="topology-heading">
+          <div class="px-4 py-3 flex flex-wrap items-start justify-between gap-3">
+            <div class="min-w-0">
+              <h2 id="topology-heading" class="text-sm font-semibold text-fg" x-text="topologySummary"></h2>
+              <p class="text-xs text-slate-400 mt-0.5">Select a node to highlight the rules that depend on it, or a rule to see its details.</p>
+            </div>
+            <div role="group" aria-label="Map zoom" class="flex items-center gap-2">
+              <button type="button" @click="zoomTopology(-0.25)" :disabled="!topologyCanZoomOut" aria-label="Zoom out" title="Zoom out"
+                class="px-2.5 py-1.5 bg-card hover:bg-slate-800 text-fg text-xs rounded-lg transition-colors cursor-pointer border border-slate-700 disabled:opacity-50 disabled:cursor-not-allowed">
+                <i class="icon-zoom-out" aria-hidden="true"></i>
+              </button>
+              <span class="text-xs text-slate-300 tabular-nums min-w-10 text-center" x-text="topologyZoomLabel"></span>
+              <button type="button" @click="zoomTopology(0.25)" :disabled="!topologyCanZoomIn" aria-label="Zoom in" title="Zoom in"
+                class="px-2.5 py-1.5 bg-card hover:bg-slate-800 text-fg text-xs rounded-lg transition-colors cursor-pointer border border-slate-700 disabled:opacity-50 disabled:cursor-not-allowed">
+                <i class="icon-zoom-in" aria-hidden="true"></i>
+              </button>
+              <button type="button" @click="resetTopologyZoom()" aria-label="Reset zoom" title="Reset zoom"
+                class="px-3 py-1.5 bg-card hover:bg-slate-800 text-fg text-xs font-medium rounded-lg transition-colors cursor-pointer border border-slate-700">
+                Reset
+              </button>
+            </div>
+          </div>
+
+          <!-- Viewport: scrolls over the scaled map -->
+          <div class="overflow-auto max-h-[70vh] custom-scrollbar border-y border-slate-800 bg-slate-900/40" role="group"
+            :aria-label="topologySummary + '. Use the arrow keys to move between connected elements'" @keydown="onTopologyKey($event)" @focusin="onTopologyFocus($event)">
+            <div :style="topologySizerStyle">
+              <div class="relative origin-top-left" :style="topologyCanvasStyle">
+                <svg x-ref="topologyEdges" aria-hidden="true" class="topology-edges absolute inset-0" :width="topologyLayout.width" :height="topologyLayout.height"
+                  :view-box.camel="'0 0 ' + topologyLayout.width + ' ' + topologyLayout.height" x-effect="drawTopology()"></svg>
+
+                <!-- Sites -->
+                <template x-for="site in topologyLayout.sites" :key="site.id">
+                  <div class="absolute rounded-lg border pointer-events-none" :class="topologyFrameClass(site.id)" :style="topologyBoxStyle(site)">
+                    <button type="button" :id="topologyDomId(site.id)" :tabindex="topologyTabIndex(site.id)" @click="selectTopology(site.id, $event)"
+                      :aria-pressed="topologySelectedId === site.id ? 'true' : 'false'" :aria-label="topologyNodeLabel('site', site)"
+                      :class="topologySelectedId === site.id ? 'bg-slate-800 border-fg ring-1 ring-fg' : 'border-transparent hover:bg-slate-800/60'"
+                      class="pointer-events-auto flex h-8 w-full items-center gap-2 px-3 rounded-lg border text-xs text-left cursor-pointer">
+                      <i class="shrink-0" :class="site.side === 'jira' ? 'fa-brands fa-jira text-blue-400' : 'icon-ticket text-orange-400'" aria-hidden="true"></i>
+                      <span class="min-w-0 truncate font-medium" :class="topologyTextClass(site.id, 'strong')" :title="site.label" x-text="site.label"></span>
+                      <span x-show="site.connectionCount > 1" class="ml-auto shrink-0 text-[11px] text-slate-400" x-text="site.connectionCount + ' connections'"></span>
+                    </button>
+                  </div>
+                </template>
+
+                <!-- Connections -->
+                <template x-for="connection in topologyLayout.connections" :key="connection.id">
+                  <div class="absolute rounded-md border pointer-events-none" :class="[topologyFrameClass(connection.id), connection.issue ? 'border-dashed' : '']" :style="topologyBoxStyle(connection)">
+                    <button type="button" :id="topologyDomId(connection.id)" :tabindex="topologyTabIndex(connection.id)" @click="selectTopology(connection.id, $event)"
+                      :aria-pressed="topologySelectedId === connection.id ? 'true' : 'false'" :aria-label="topologyNodeLabel('connection', connection)"
+                      :class="topologySelectedId === connection.id ? 'bg-slate-800 border-fg ring-1 ring-fg' : 'border-transparent hover:bg-slate-800/60'"
+                      class="pointer-events-auto flex h-7 w-full items-center gap-2 px-2 rounded-md border text-xs text-left cursor-pointer">
+                      <span class="min-w-0 truncate font-medium" :class="topologyTextClass(connection.id, 'normal')" :title="connection.label" x-text="connection.label"></span>
+                      <span x-show="connection.issue" class="ml-auto shrink-0 inline-flex items-center gap-1 text-[11px] text-slate-300">
+                        <i class="icon-triangle-alert text-amber-400" aria-hidden="true"></i>
+                        <span x-show="connection.issue !== 'unassigned'" x-text="topologyIssueText(connection.issue)"></span>
+                      </span>
+                    </button>
+                  </div>
+                </template>
+
+                <!-- Jira projects and Freshworks targets -->
+                <template x-for="endpoint in topologyLayout.endpoints" :key="endpoint.id">
+                  <div class="absolute" :style="topologyBoxStyle(endpoint)">
+                    <button type="button" :id="topologyDomId(endpoint.id)" :tabindex="topologyTabIndex(endpoint.id)" @click="selectTopology(endpoint.id, $event)"
+                      :aria-pressed="topologySelectedId === endpoint.id ? 'true' : 'false'" :aria-label="topologyNodeLabel('endpoint', endpoint)"
+                      :class="topologyBoxClass(endpoint.id)"
+                      class="flex h-full w-full flex-col justify-center gap-0.5 px-3 rounded-md border bg-card text-xs text-left cursor-pointer">
+                      <span class="flex min-w-0 items-center justify-between gap-2">
+                        <span class="min-w-0 truncate" :class="[topologyTextClass(endpoint.id, 'normal'), endpoint.side === 'jira' ? 'font-mono' : '']" :title="endpoint.label" x-text="endpoint.label"></span>
+                        <span class="shrink-0 text-[11px] text-slate-400" x-text="topologyRuleCount(endpoint.ruleIds)"></span>
+                      </span>
+                      <span class="min-w-0 truncate text-[11px] text-slate-400" :title="endpoint.connectionLabel + ' (' + endpoint.siteLabel + ')'" x-text="endpoint.connectionLabel"></span>
+                    </button>
+                  </div>
+                </template>
+
+                <!-- One chip per rule -->
+                <template x-for="chip in topologyLayout.rules" :key="chip.id">
+                  <div class="absolute" :style="topologyBoxStyle(chip)">
+                    <button type="button" :id="topologyDomId(chip.id)" :tabindex="topologyTabIndex(chip.id)" @click="selectTopology(chip.id, $event)"
+                      :aria-pressed="topologySelectedId === chip.id ? 'true' : 'false'" :aria-label="topologyChipLabel(chip)"
+                      :class="[topologyBoxClass(chip.id), chip.rule.enabled ? '' : 'border-dashed']"
+                      class="flex h-full w-full flex-col justify-center gap-1 px-3 rounded-md border bg-card text-left cursor-pointer">
+                      <span class="flex min-w-0 items-center gap-2 text-xs font-medium" :class="topologyTextClass(chip.id, 'strong')">
+                        <i :class="{
+                          'icon-arrow-left-right': chip.rule.direction === 'BIDIRECTIONAL',
+                          'icon-arrow-right': chip.rule.direction === 'JIRA_TO_FRESH',
+                          'icon-arrow-left': chip.rule.direction === 'FRESH_TO_JIRA'
+                        }" class="shrink-0 text-slate-400" aria-hidden="true"></i>
+                        <span class="truncate" :title="chip.rule.name" x-text="chip.rule.name || 'Unnamed integration'"></span>
+                      </span>
+                      <span class="flex min-w-0 items-center gap-2 text-[11px] text-slate-400">
+                        <span class="shrink-0" x-text="topologyPairsText(chip.rule)"></span>
+                        <span class="h-1.5 w-1.5 shrink-0 rounded-full" :class="['bg-rose-400','bg-amber-400','bg-slate-500','bg-emerald-400','bg-slate-500'][ruleStateOf(chip.rule).priority]" aria-hidden="true"></span>
+                        <span class="min-w-0 truncate" x-text="ruleStateOf(chip.rule).label"></span>
+                      </span>
+                    </button>
+                  </div>
+                </template>
+              </div>
+            </div>
+          </div>
+
+          <!-- Details of the selection -->
+          <p class="sr-only" role="status" x-text="topologySelectionStatus"></p>
+          <div x-ref="topologyDetails" tabindex="-1" role="region" aria-label="Selection details" @keydown.escape="clearTopologySelection()" class="px-4 py-3 text-xs text-slate-300">
+            <p x-show="!topologySelectedRule &amp;&amp; !topologySelectedNode" class="text-slate-400">Select a rule or a node on the map to see what it connects.</p>
+
+            <template x-if="topologyRuleDetails">
+              <div class="space-y-3">
+                <div class="flex flex-wrap items-center gap-x-3 gap-y-1">
+                  <h3 class="text-sm font-semibold text-fg break-words" x-text="topologyRuleDetails.rule.name || 'Unnamed integration'"></h3>
+                  <span class="inline-flex items-center gap-2 text-slate-300">
+                    <span class="h-1.5 w-1.5 shrink-0 rounded-full" :class="['bg-rose-400','bg-amber-400','bg-slate-500','bg-emerald-400','bg-slate-500'][topologyRuleDetails.state.priority]" aria-hidden="true"></span>
+                    <span x-text="topologyRuleDetails.state.label"></span>
+                  </span>
+                </div>
+                <dl class="grid grid-cols-1 sm:grid-cols-3 gap-x-6 gap-y-2">
+                  <div><dt class="text-slate-400">Direction</dt><dd class="text-fg" x-text="topologyRuleDetails.direction"></dd></div>
+                  <div><dt class="text-slate-400">Synced pairs</dt><dd class="text-fg tabular-nums" x-text="topologyRuleDetails.pairs"></dd></div>
+                  <div><dt class="text-slate-400">Issue type</dt><dd class="text-fg" x-text="topologyRuleDetails.issueType"></dd></div>
+                  <div class="sm:col-span-3 grid grid-cols-1 sm:grid-cols-2 gap-x-6 gap-y-2">
+                    <div>
+                      <dt class="flex items-center gap-1.5 text-slate-400"><i class="fa-brands fa-jira text-blue-400" aria-hidden="true"></i>Jira side</dt>
+                      <dd class="text-fg space-y-0.5">
+                        <p class="break-words" x-text="'Site: ' + topologyRuleDetails.jira.site"></p>
+                        <p class="break-words" x-text="'Connection: ' + topologyRuleDetails.jira.connection"></p>
+                        <p class="break-words" x-text="'Project: ' + topologyRuleDetails.jira.target"></p>
+                        <p x-show="topologyRuleDetails.jira.problem" class="flex items-start gap-1.5 text-slate-300"><i class="icon-triangle-alert mt-0.5 text-amber-400" aria-hidden="true"></i><span class="break-words" x-text="topologyRuleDetails.jira.problem"></span></p>
+                      </dd>
+                    </div>
+                    <div>
+                      <dt class="flex items-center gap-1.5 text-slate-400"><i class="icon-ticket text-orange-400" aria-hidden="true"></i>Freshworks side</dt>
+                      <dd class="text-fg space-y-0.5">
+                        <p class="break-words" x-text="'Site: ' + topologyRuleDetails.fresh.site"></p>
+                        <p class="break-words" x-text="'Connection: ' + topologyRuleDetails.fresh.connection"></p>
+                        <p class="break-words" x-text="'Target: ' + topologyRuleDetails.fresh.target"></p>
+                        <p x-show="topologyRuleDetails.fresh.problem" class="flex items-start gap-1.5 text-slate-300"><i class="icon-triangle-alert mt-0.5 text-amber-400" aria-hidden="true"></i><span class="break-words" x-text="topologyRuleDetails.fresh.problem"></span></p>
+                      </dd>
+                    </div>
+                  </div>
+                </dl>
+                <div class="flex flex-wrap items-center gap-2">
+                  <button type="button" @click="openLinksForRule(topologyRuleDetails.rule.id)"
+                    class="px-3 py-1.5 bg-card hover:bg-slate-800 text-fg text-xs font-medium rounded-lg transition-colors cursor-pointer flex items-center gap-1.5 border border-slate-700">
+                    <i class="icon-link text-xs" aria-hidden="true"></i>
+                    <span>Show synced pairs</span>
+                  </button>
+                  <button type="button" @click="openWizardEdit(topologyRuleDetails.rule)"
+                    class="px-3 py-1.5 bg-card hover:bg-slate-800 text-fg text-xs font-medium rounded-lg transition-colors cursor-pointer flex items-center gap-1.5 border border-slate-700">
+                    <i class="icon-square-pen text-xs" aria-hidden="true"></i>
+                    <span>Edit rule</span>
+                  </button>
+                  <button type="button" @click="clearTopologySelection()"
+                    class="px-3 py-1.5 bg-card hover:bg-slate-800 text-fg text-xs font-medium rounded-lg transition-colors cursor-pointer flex items-center gap-1.5 border border-slate-700">
+                    <span>Close</span>
+                  </button>
+                </div>
+              </div>
+            </template>
+
+            <template x-if="topologySelectedNode">
+              <div class="space-y-3">
+                <h3 class="text-sm font-semibold text-fg break-words" x-text="topologySelectedNodeTitle"></h3>
+                <p x-text="topologyNodeSummary"></p>
+                <ul class="flex flex-wrap items-center gap-2" aria-label="Rules that depend on the selection">
+                  <template x-for="chip in topologyDependentRules" :key="chip.id">
+                    <li>
+                      <button type="button" @click="selectTopology(chip.id, $event)"
+                        class="px-3 py-1.5 bg-card hover:bg-slate-800 text-fg text-xs font-medium rounded-lg transition-colors cursor-pointer border border-slate-700 text-left break-words" x-text="chip.rule.name || 'Unnamed integration'"></button>
+                    </li>
+                  </template>
+                </ul>
+                <p x-show="topologySelectedNode.ruleIds.length > 1" class="text-slate-400">Rules that share a node are not in conflict because of that alone: each rule has its own filters.</p>
+                <div>
+                  <button type="button" @click="clearTopologySelection()"
+                    class="px-3 py-1.5 bg-card hover:bg-slate-800 text-fg text-xs font-medium rounded-lg transition-colors cursor-pointer flex items-center gap-1.5 border border-slate-700">
+                    <span>Close</span>
+                  </button>
+                </div>
+              </div>
+            </template>
+          </div>
+
+          <!-- Text alternative of the map -->
+          <div class="border-t border-slate-800 px-4 py-3">
+            <button type="button" @click="topologyTableOpen = !topologyTableOpen" :aria-expanded="topologyTableOpen ? 'true' : 'false'" aria-controls="topology-table" class="text-xs text-slate-400 hover:text-fg cursor-pointer flex items-center gap-1.5">
+              <i class="icon-chevron-right text-[11px] transition-transform" :class="topologyTableOpen ? 'rotate-90' : ''" aria-hidden="true"></i>
+              <span x-text="topologyTableOpen ? 'Hide table' : 'Show as table'"></span>
+            </button>
+            <div id="topology-table" x-show="topologyTableOpen" x-cloak class="mt-2 overflow-x-auto custom-scrollbar" tabindex="0" role="region" aria-label="Sync rules as a table">
+              <table class="w-full text-left text-xs border-collapse">
+                <caption class="sr-only">Sync rules with their direction, Jira side, Freshworks side, synced pairs and state</caption>
+                <thead>
+                  <tr class="text-slate-400 border-b border-slate-800">
+                    <th scope="col" class="py-1.5 pr-3 font-medium">Rule</th>
+                    <th scope="col" class="py-1.5 px-3 font-medium">Direction</th>
+                    <th scope="col" class="py-1.5 px-3 font-medium">Jira</th>
+                    <th scope="col" class="py-1.5 px-3 font-medium">Freshworks</th>
+                    <th scope="col" class="py-1.5 px-3 font-medium text-right">Pairs</th>
+                    <th scope="col" class="py-1.5 pl-3 font-medium">State</th>
+                  </tr>
+                </thead>
+                <tbody class="divide-y divide-slate-800/60">
+                  <template x-for="row in (topologyTableOpen ? topologyRows : [])" :key="row.id">
+                    <tr>
+                      <th scope="row" class="py-1.5 pr-3 font-medium text-fg" x-text="row.name"></th>
+                      <td class="py-1.5 px-3 text-slate-300 whitespace-nowrap" x-text="row.direction"></td>
+                      <td class="py-1.5 px-3 text-slate-300" x-text="row.jira"></td>
+                      <td class="py-1.5 px-3 text-slate-300" x-text="row.fresh"></td>
+                      <td class="py-1.5 px-3 text-right text-slate-200 tabular-nums" x-text="row.pairs"></td>
+                      <td class="py-1.5 pl-3 text-slate-300 whitespace-nowrap" x-text="row.state"></td>
+                    </tr>
+                  </template>
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </section>
+      </template>
 
       <!-- Empty state when no integrations exist -->
       <div x-show="integrations.length === 0 && invalidIntegrations.length === 0" class="glass-card rounded-lg p-12 text-center border-dashed border-slate-700">

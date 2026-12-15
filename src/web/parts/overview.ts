@@ -23,7 +23,15 @@ interface OverviewRule {
 function ruleStatus(app: App, rule: IntegrationRule): [string, number] {
   if (!rule.enabled) return ['Disabled', 4];
   const ids = [rule.jiraConnectionId, rule.freshConnectionId];
-  if (ids.some(id => !id || app.connectionById(id)?.unreadable)) return ['Check connections', 0];
+  // A connection that is not in the list counts only once the list is held (the gate of the map), so a rule does not
+  // flash 'Check connections' before the first load; the map marks the same connection 'Not found'.
+  const listHeld = app.connectionsLoaded && (!app.connectionsError || app.connections.length > 0);
+  const broken = (id: string | null | undefined, type: 'jira' | 'fresh'): boolean => {
+    if (!id) return true;
+    const connection = app.connectionById(id);
+    return connection ? !!connection.unreadable || connection.type !== type : listHeld;
+  };
+  if (broken(rule.jiraConnectionId, 'jira') || broken(rule.freshConnectionId, 'fresh')) return ['Check connections', 0];
   if (app.integrationSummary[rule.id]?.failedJobs) return ['Failed jobs', 0];
   const health = app.health;
   if (!health || !app.engineOnline || health.status === 'error') return ['Unknown', 2];
@@ -41,6 +49,15 @@ function ruleStatus(app: App, rule: IntegrationRule): [string, number] {
 
 export function overviewPart() {
   return {
+    /**
+     * The state of one rule in words with its priority (0 failing, 1 overdue or limited, 2 waiting or paused, 3 healthy,
+     * 4 disabled): the single source of the state text of the Overview table, the rule list rows and the topology map.
+     */
+    ruleStateOf(rule: IntegrationRule): { label: string; priority: number } {
+      const [label, priority] = ruleStatus(this, rule);
+      return { label, priority };
+    },
+
     /** Whether the Overview Sync rules table is expanded (`localStorage` `syncHub.overviewRulesOpen`); collapsed unless the stored value is `1`. */
     overviewRulesOpen: (() => { try { return localStorage.getItem('syncHub.overviewRulesOpen') === '1'; } catch (_e) { return false; } })(),
 
@@ -80,7 +97,7 @@ export function overviewPart() {
         id, name, direction: '—', status: 'Invalid configuration', priority: 0, last: '—', lastTitle: ''
       }));
       for (const rule of this.integrations) {
-        const [status, priority] = ruleStatus(this, rule);
+        const { label: status, priority } = this.ruleStateOf(rule);
         const { last, lastTitle } = this.rulePolling(rule);
         rows.push({ id: rule.id, name: rule.name, direction: this.directionLabel(rule.direction), status, priority, last, lastTitle });
       }

@@ -12,6 +12,9 @@ export interface DashboardRefs {
   notificationName: HTMLInputElement;
   manualSyncDialog: HTMLDialogElement;
   manualSyncButton: HTMLButtonElement;
+  topologyEdges: SVGSVGElement;
+  rulesViewList: HTMLButtonElement;
+  topologyDetails: HTMLElement;
 }
 
 /** The Alpine magics the dashboard code uses on its x-data object `T`. */

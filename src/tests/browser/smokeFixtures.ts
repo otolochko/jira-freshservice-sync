@@ -70,6 +70,10 @@ export function seedSmokeDatabase(dbPath: string, encryptionKey: string): void {
     addFreshConnection(db, { id: 'fresh-1', name: 'Smoke Freshservice', config: { domain: 'smoke-fresh.invalid' } });
     db.saveIntegration(rule('rule-1', 'Service desk incidents', true));
     db.saveIntegration(rule('rule-2', 'Hardware requests', false));
+    // A second Jira connection to the same site and a rule on it: the topology map shows one site frame with two
+    // connections, and rule-1 and rule-2 stay between the same two nodes.
+    addJiraConnection(db, { id: 'jira-2', name: 'Operations Jira', config: { baseUrl: 'https://smoke-jira.invalid' } });
+    db.saveIntegration({ ...rule('rule-3', 'Platform operations', true), jiraConnectionId: 'jira-2', jiraProjectKey: 'OPS' });
 
     const now = new Date().toISOString();
     db.saveSyncLink({ id: 'link-1', integrationId: 'rule-1', jiraIssueId: '10001', jiraIssueKey: 'SD-1', freshTicketId: 101, lastSyncedAt: now });

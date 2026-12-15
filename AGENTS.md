@@ -127,6 +127,7 @@ Invariants that are easy to break. Each is one line; the details are in the docs
 - **Queue:** priority tiers are strict (`MANUAL`, `DISCOVERY`, `RESYNC`, `SWEEP`), and an enqueue of a waiting record raises its tier, never lowers it. Jobs run concurrently in `QUEUE_CONCURRENCY` slots (§35).
 - **Rate limits are per site:** HTTP 429 pauses only the site it came from, and header-based pacing waits but never fails a request (§20).
 - **Mapping:** `ruleMapping.ts` is the one mapping core for both handlers and rule preview; preview never re-implements it (§10).
+- **Topology map:** the Sync rules Map view draws what the tab already holds (rules, their summary, connections, health); opening or using it makes no request and adds no timer, and a rule's state text everywhere comes from `ruleStateOf` (§19).
 - **Platform fit:** Freshdesk has no ticket tasks or departments: an enabled rule on a Freshdesk connection with sub-task sync or a department is refused, the Freshworks client never calls the task endpoints there, and a connection's platform must match its `*.freshdesk.com` / `*.freshservice.com` domain (§43).
 - **Manual link and unlink:** a manual link copies nothing by default; unlink makes no remote call and, with `suppressRediscovery`, adds both records to `ignored_records` (§17).
 - **Retention** purges COMPLETED and FAILED jobs, logs and resolved, linked creation intents; PENDING and PROCESSING jobs, unresolved or rejected intents, rule revisions and admin audit rows are never purged.

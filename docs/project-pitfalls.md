@@ -1705,6 +1705,73 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
   would have left it with an action that always fails and none that works.
 - **Check:** `src/tests/dashboardReconcileLinks.test.ts` (the Cancel, Delete and Clear Finished `x-show` per status and
   kind, the `CANCELLING` note), `src/tests/dashboardAutoRefresh.test.ts` (polling while a task is `CANCELLING`).
+- **Rule:** the Sync rules map and the List / Map switch make no request and add no timer or `$watch`: they read
+  `integrations`, `integrationSummary`, `connections` and `health` that the tab already holds, and `rulesView` is saved
+  only in `localStorage` (`syncHub.rulesView`).
+- **Why:** the map is a view of loaded data: the tab loads the rules and their summary on entry and after its own
+  actions, and health rides the 16-second refresh. A request of its own would add a second source of truth for the
+  rules, and a timer or watcher is the double-loop failure of the first entry.
+- **Rule:** the map is drawn when the connection list has been loaded at least once
+  (`connectionsLoaded && (!connectionsError || connections.length > 0)`), so a failed later refresh keeps the map on the
+  list it holds; when no list could be loaded at all, a `role="alert"` with **Show the list** (`showRulesList()`)
+  replaces it, and while the first load is in flight nothing is drawn.
+- **Why:** without the connection list every rule would be drawn as *Not found*, a false problem on every chip, and the
+  map makes no request to reload the list.
+- **Check:** `src/tests/dashboardTopology.test.ts` (the block-visibility test: the map and alert cases per connection
+  state, including an error with a list held).
+- **Check:** `src/tests/dashboardTopology.test.ts` (no request and no timer while switching, drawing, selecting, keys
+  and zoom; only the two buttons of the rule details call members that make requests; the source of `src/web/topology.ts`
+  and `src/web/parts/topology.ts` has no `fetch`, timer, `$watch`, `requestAnimationFrame` or `ResizeObserver`).
+- **Rule:** Alpine templates do not render inside `<svg>`, so the lines are drawn by `drawTopologyEdges`
+  (`src/web/topology.ts`) from an `x-effect` (`drawTopology()`), with classes only (no `style` attribute, the policy is
+  `style-src 'self'`); the `<svg>` takes its box from `:view-box.camel`: the HTML parser lowercases attribute names, so a
+  written `:viewBox` reaches Alpine as `:viewbox`, and `.camel` turns `view-box` into the case-sensitive `viewBox`.
+- **Why:** a `<template>` inside `<svg>` is parsed as an SVG element without `.content`, so `x-for` and `x-if` render
+  nothing there, and a lowercase `viewbox` is ignored, so the lines would be clipped or scaled wrongly.
+- **Check:** `src/tests/dashboardTopologyLayout.test.ts` (`drawTopologyEdges` output), `src/tests/dashboardTopology.test.ts`
+  (`drawTopology` and its redraw when the selection or health changes; the markup binds `:view-box.camel`).
+- **Rule:** `connectionSite()` in `src/web/topology.ts` mirrors `connectionSiteKey()` in `src/db/database.ts`, for the
+  grouping of the map only; the two must give the same key for the same configuration.
+- **Why:** `connectionSiteKey()` lives in `src/db/database.ts`, which imports `better-sqlite3` and Node modules and
+  cannot be bundled for the browser (browser code may import only a server file that imports nothing outside the `web`
+  stage, §26), and the map's same-site frames would disagree with the server's same-site identity (§18) if the copies
+  drifted.
+- **Check:** `src/tests/dashboardTopologyLayout.test.ts` (`connectionSite: key equals the server connectionSiteKey`).
+- **Rule:** a rule's state text has one source, `ruleStateOf()` (`src/web/parts/overview.ts`): the Overview table, the
+  Sync rules list rows, the map chips and the **Needs attention** filter (priorities 0 and 1) all call it.
+  Whatever the map marks on a connection is a state too: a side without a connection, a connection that cannot be read
+  and one the map draws as *Not found* (not in the list, or of the other product) are all *Check connections*. A
+  connection missing from the list counts only once the list is held (`connectionsLoaded`, and no failed load that left
+  the list empty: the gate of the map), so no rule shows *Check connections* before the first load.
+- **Why:** a second wording or threshold shows one rule as failing in one place and healthy in another; a chip that
+  says *Healthy* beside a *Not found* connection is the same disagreement, and the **Needs attention** filter misses it.
+- **Check:** `src/tests/dashboardTopology.test.ts` (the chip shows the list's and the Overview's state; health-driven
+  states and the attention filter; a missing or wrong-product connection once the list is held),
+  `src/tests/dashboardOverview.test.ts`.
+- **Rule:** the Sync rules **Connection** filter offers only the listed connections, so `fetchConnections()` clears
+  `ruleConnectionFilter` when a successful load no longer lists its connection; a failed load keeps the list and the
+  filter.
+- **Why:** a `<select>` whose value has no option shows its first option, *All connections*, while the filter still
+  hides every rule.
+- **Check:** `src/tests/dashboardTopology.test.ts` (a refresh of the connections drops a filter on a connection that is gone).
+- **Rule:** the Sync rules list and the map iterate `filteredIntegrations`; code that must see every rule (the command
+  palette, counts, Overview) reads `integrations`. Rows of rules whose configuration cannot be read (`invalid`) are listed
+  above the list and above the map, in both views, always, so a page never shows nothing for a rule that exists.
+- **Why:** filters hide rules; a feature built on the filtered list silently skips them, and an unreadable rule has no
+  chip to draw.
+- **Check:** `src/tests/dashboardTopology.test.ts` (the filters; an unreadable rule row stays listed in both views), `src/tests/dashboardPollNow.test.ts` (the invalid rows' `x-show`).
+- **Known remainders (map):** (1) Freshworks targets show group and department ids, not names: names need a provider
+  metadata call and the map makes none. (2) On narrow screens the map scrolls sideways; the list and the table are the
+  alternative. (3) Overlaps between rules are not shown: a shared node is not a conflict (each rule has its own
+  filters); confirmed overlaps would need the overlap work of JFSHD-168. (4) Escape after selecting by a click on a
+  line works only while the focus is inside the map (the line is not focusable); **Close** always works.
+  (5) A site or connection frame is one contiguous box and chips are ordered by Jira project, so when the rules of two
+  Freshworks connections alternate in chip order (many projects that each sync to both, with distinct targets) the
+  frames stack and the later frame's lines cross the gap steeply and close together; every rule stays selectable by its
+  chip and by the table, and a fix needs frames drawn in segments. (6) Selecting and moving with the arrow keys cost
+  grows with elements times rules (each binding re-reads the filtered rules): about 50 ms per selection at 50 rules
+  and about half a second at 200 in Chrome; the fix is to have the per-element bindings read two small fields written
+  by the drawing effect.
 
 ## 20. Provider rate limits are per site; pacing never throws
 
