@@ -1,6 +1,6 @@
 import type { App } from '../../app.js';
 import { plural } from '../confirm.js';
-import { defaultFreshFields, defaultJiraFields } from './catalogues.js';
+import { defaultFreshFields, defaultJiraFields, FRESHSERVICE_ONLY_FIELD_IDS } from './catalogues.js';
 import type { FieldOption, FieldRow } from './types.js';
 
 /** An option value without the `Label (ID: x)` suffix a value mapping may carry (`extractIdAndLabel` in fieldMappers.ts). */
@@ -109,7 +109,8 @@ export function wizardMappingsPart() {
 
     filteredFreshFields(search: string): FieldOption[] {
       const q = (search || '').toLowerCase().trim();
-      const list: FieldOption[] = this.freshFields && this.freshFields.length > 0 ? this.freshFields : defaultFreshFields;
+      const list: FieldOption[] = this.freshFields && this.freshFields.length > 0 ? this.freshFields
+        : defaultFreshFields.filter(f => this.wizardFreshPlatform !== 'freshdesk' || !FRESHSERVICE_ONLY_FIELD_IDS.includes(f.id));
       if (!q) return list;
       return list.filter(f => (f.name && f.name.toLowerCase().includes(q)) || (f.id && f.id.toLowerCase().includes(q)));
     },
@@ -124,9 +125,9 @@ export function wizardMappingsPart() {
       return this.jiraFields.filter(f => f.id.startsWith('customfield_'));
     },
 
-    /** The loaded Freshworks custom fields (`cf_*`), offered by the custom field inputs of the Features stage. */
+    /** The loaded Freshworks custom fields (marked custom by the server, or named `cf_*`), offered by the custom field inputs of the Features stage. */
     get freshCustomFieldOptions(): FieldOption[] {
-      return this.freshFields.filter(f => f.id.startsWith('cf_'));
+      return this.freshFields.filter(f => f.custom === true || f.id.startsWith('cf_'));
     },
 
     filterFieldOptions(side: string, search: string): FieldOption[] {
@@ -135,7 +136,8 @@ export function wizardMappingsPart() {
       const real: FieldOption[] = isJira ? this.jiraFields : this.freshFields;
       let list: FieldOption[];
       if (real && real.length > 0) list = real;
-      else list = (isJira ? defaultJiraFields : defaultFreshFields).filter(f => !f.id.startsWith(isJira ? 'customfield_' : 'cf_'));
+      else list = (isJira ? defaultJiraFields : defaultFreshFields).filter(f => !f.id.startsWith(isJira ? 'customfield_' : 'cf_')
+        && (isJira || this.wizardFreshPlatform !== 'freshdesk' || !FRESHSERVICE_ONLY_FIELD_IDS.includes(f.id)));
       if (!isJira) {
         // Form-field names that differ from the ticket JSON keys the trigger filters are evaluated against
         const alias: Record<string, string> = { requester: 'requester_id', ticket_type: 'type', group: 'group_id', responder: 'responder_id', agent: 'responder_id', department: 'department_id', company: 'company_id', product: 'product_id' };

@@ -53,7 +53,7 @@ A migration runs for one integration and uses that integration's Jira and Freshw
    - The migration task runs in the background detached from the HTTP request thread.
    - Items are processed page by page:
      - **Jira to Freshworks**: Uses cursor-based `nextPageToken` pagination on Jira Cloud (`/rest/api/3/search/jql`) and falls back automatically to offset pagination (`startAt`, `pageSize = 25`) on Jira Data Center/Server.
-     - **Freshworks to Jira**: Iterates through pages of 30 tickets. Completeness is checked against the number of tickets the API returned (before local department filtering), so tickets dropped by the department scope do not cause an "incomplete result set" failure. Standard and department listings set `updated_since=1970-01-01T00:00:00Z` to include older tickets; department scope is also checked on each returned ticket. Custom expressions use Freshservice `/api/v2/tickets/filter` or Freshdesk `/api/v2/search/tickets`.
+     - **Freshworks to Jira**: Iterates through pages of 30 tickets (100 on Freshdesk for the unfiltered listing). Completeness is checked against the number of tickets the API returned (before local department filtering), so tickets dropped by the department scope do not cause an "incomplete result set" failure. Standard and department listings set `updated_since=1970-01-01T00:00:00Z` to include older tickets; department scope is also checked on each returned ticket. Custom expressions use Freshservice `/api/v2/tickets/filter` or Freshdesk `/api/v2/search/tickets`.
    - Includes a courtesy rate-limiting pause (`500ms`) between batch iterations to avoid hitting remote API rate limits.
    - Operating schedule constraints (`ScheduleDeferredError`) are bypassed for migration, treating it as an intentional admin batch action.
 
@@ -98,7 +98,7 @@ A migration runs for one integration and uses that integration's Jira and Freshw
      - Custom JQL can be supplied to filter by creation date ranges, labels, components, or specific statuses.
    - **`FRESH_TO_JIRA`**:
      - Default query: `department_id:{freshDepartmentId}`
-     - Custom expressions use the selected platform's filter endpoint. Invalid queries and unsupported endpoints fail without falling back to an unfiltered listing. A string such as `updated_since=...` is not parsed as a listing parameter. Freshdesk filtered searches are limited to 300 results; narrow the query if it exceeds this limit. Freshdesk standard listings are limited to 300 pages and fail if another page would be required. Provider workspace, visibility, archive and indexing restrictions still apply.
+     - Custom expressions use the selected platform's filter endpoint. Invalid queries and unsupported endpoints fail without falling back to an unfiltered listing. A string such as `updated_since=...` is not parsed as a listing parameter. Freshdesk filtered searches are limited to 300 results; narrow the query if it exceeds this limit. Freshdesk standard listings read 100 tickets per page and are limited to 300 pages (30,000 tickets), and fail if another page would be required. Provider workspace, visibility, archive and indexing restrictions still apply.
 
 ---
 
@@ -146,7 +146,7 @@ Executes a read-only query against the target platform to calculate the total ma
 
 Each preview item has `alreadySynced`: `true` when a sync link already exists for the record (connection-scoped lookup, read-only). The dashboard shows it as "Already Linked" or "Ready to Sync". An unknown integration returns `404`.
 
-For Freshworks tickets without a definitive total from the API, the dry run counts at most 100 pages; if the cap is hit it returns the count so far with `"totalCapped": true` (shown as `3000+` in the dashboard).
+For Freshworks tickets without a definitive total from the API, the dry run counts at most 100 pages; if the cap is hit it returns the count so far with `"totalCapped": true` (shown with a `+` in the dashboard: `3000+`, or `10000+` for the unfiltered Freshdesk listing, which reads 100 tickets per page).
 
 ### 2.2. Start Migration Task
 Initializes and launches a background migration job.

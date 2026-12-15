@@ -42,12 +42,17 @@ test('GET /api/integrations/templates lists the three templates without connecti
   }
 });
 
+test('only the Service request template names its products: Freshservice', () => {
+  assert.deepEqual(RULE_TEMPLATES.find(x => x.id === 'service-request')?.platforms, ['freshservice']);
+  for (const template of RULE_TEMPLATES.filter(x => x.id !== 'service-request')) assert.equal(template.platforms, undefined, template.id);
+});
+
 test('every template saves through POST /api/integrations on Freshservice and Freshdesk connections', async t => {
   const f = await fixture(t);
   const jiraConnectionId = addJiraConnection(f.db);
   for (const platform of ['freshservice', 'freshdesk'] as const) {
     const freshConnectionId = addFreshConnection(f.db, { config: { platform, domain: `test.${platform}.com` } });
-    for (const template of RULE_TEMPLATES) {
+    for (const template of RULE_TEMPLATES.filter(t => !t.platforms || t.platforms.includes(platform))) {
       const payload = { ...template.rule, name: `${platform} ${template.id}`, jiraProjectKey: 'P', jiraIssueType: template.jiraIssueTypeCandidates[0], freshTicketType: template.freshTicketType, jiraConnectionId, freshConnectionId };
       const res = await f.call('POST', '/api/integrations', payload);
       assert.equal(res.statusCode, 200, `${platform} ${template.id}: ${res.body}`);

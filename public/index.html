@@ -2840,10 +2840,10 @@
         <!-- STEP 1: General & Direction -->
         <div x-show="wizardTab === 'general'" class="space-y-4">
           <!-- Rule templates (new rules only, not a copy of a rule) -->
-          <div x-show="!wizardForm.id &amp;&amp; !wizardDuplicate &amp;&amp; ruleTemplates.length > 0" x-cloak>
+          <div x-show="!wizardForm.id &amp;&amp; !wizardDuplicate &amp;&amp; wizardRuleTemplates.length > 0" x-cloak>
             <label class="block text-xs font-medium text-slate-300 mb-1.5">Start from a template</label>
             <div class="grid grid-cols-1 sm:grid-cols-3 gap-2">
-              <template x-for="t in ruleTemplates" :key="t.id">
+              <template x-for="t in wizardRuleTemplates" :key="t.id">
                 <button
                   type="button"
                   @click="applyRuleTemplate(t)"

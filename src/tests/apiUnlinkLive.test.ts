@@ -97,7 +97,7 @@ async function fixture() {
   })) as any;
   fresh.getUpdatedTickets = async (_since: string, page = 1) => page === 1 ? [...tickets.values()].map(t => structuredClone(t)) : [];
   fresh.filterTickets = async (_query?: string, page = 1) => ({
-    tickets: page === 1 ? [...tickets.values()].map(t => structuredClone(t)) : [], total: tickets.size
+    tickets: page === 1 ? [...tickets.values()].map(t => structuredClone(t)) : [], total: tickets.size, pageSize: 30
   });
   fresh.getConversations = async () => [];
 

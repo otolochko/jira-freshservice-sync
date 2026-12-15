@@ -36,7 +36,7 @@ import { ManualLinkError, ManualLinkService } from '../services/sync/manualLinkS
 import { importExternalConfig, externalConfigWarnings } from '../services/migration/externalConfigImporter.js';
 import { duplicateSlug, exportIntegrations, parseIntegrationExport, type ExportedIntegration } from '../services/migration/integrationTransfer.js';
 import { RULE_TEMPLATES } from '../services/setup/ruleTemplates.js';
-import { allowedValueLabels, freshFieldOptions, freshStatusChoices, suggestFieldMappings, suggestPriorityMappings, suggestStatusMappings } from '../services/setup/autoMapping.js';
+import { allowedValueLabels, freshFieldOptions, isFreshCustom, freshStatusChoices, suggestFieldMappings, suggestPriorityMappings, suggestStatusMappings } from '../services/setup/autoMapping.js';
 import { classifySyncError } from '../services/queue/errorClassifier.js';
 import { linkState } from '../services/sync/linkSnapshots.js';
 import { connectionReader, linkRow, linkSideState } from '../services/sync/linkRow.js';
@@ -1405,7 +1405,7 @@ export async function apiRoutes(
       ]);
       // The catalogues that stopped at the page cap (Project Pitfalls §33).
       const truncated = Object.entries({ agents, departments, groups }).filter(([, list]) => list.truncated).map(([name]) => name);
-      return { fields, agents: agents.items, departments: departments.items, groups: groups.items, statuses: freshStatusChoices(fields),
+      return { fields: fields.map((field: any) => ({ ...field, custom: isFreshCustom(field) })), agents: agents.items, departments: departments.items, groups: groups.items, statuses: freshStatusChoices(fields),
         fieldOptions: freshFieldOptions(fields), truncated };
     } catch (err: any) {
       return metadataFailure(reply, err, connection.id);

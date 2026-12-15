@@ -22,7 +22,7 @@ function dashboard() {
 const plain = (value: unknown) => JSON.parse(JSON.stringify(value));
 
 test('template picker is shown for new rules only (not for a copy of a rule) and the endpoints are used', async () => {
-  assert.match(html, /x-show="!wizardForm\.id &amp;&amp; !wizardDuplicate &amp;&amp; ruleTemplates\.length > 0"/);
+  assert.match(html, /x-show="!wizardForm\.id &amp;&amp; !wizardDuplicate &amp;&amp; wizardRuleTemplates\.length > 0"/);
   assert.match(html, /@click="applyRuleTemplate\(t\)"/);
   assert.equal((html.match(/@click="autoMapWizard\(\)"/g) || []).length, 3, 'Auto-map button on statuses, priorities and fields tabs');
 
@@ -262,4 +262,37 @@ test('save strips _auto and reason from the POSTed mappings without mutating the
     assert.equal(app.wizardForm[key][0]._auto, true, `${key} keeps _auto in the form`);
     assert.equal(app.wizardForm[key][0].reason, 'name match', `${key} keeps reason in the form`);
   }
+});
+
+test('the template list offers the templates of the chosen connection platform', () => {
+  assert.match(html, /x-show="!wizardForm\.id &amp;&amp; !wizardDuplicate &amp;&amp; wizardRuleTemplates\.length > 0"/);
+  assert.match(html, /x-for="t in wizardRuleTemplates"/);
+  const { app } = dashboard();
+  const all = [{ id: 'sr', platforms: ['freshservice'] }, { id: 'inc' }, { id: 'both', platforms: ['freshservice', 'freshdesk'] }];
+  app.ruleTemplates = all;
+  app.wizardForm = { freshConnectionId: '' };
+  app.connections = [{ id: 'fs', config: { platform: 'freshservice' } }, { id: 'fd', config: { platform: 'freshdesk' } }];
+  assert.deepEqual(plain(app.wizardRuleTemplates).map((t: { id: string }) => t.id), ['sr', 'inc', 'both'], 'no connection: all');
+  app.wizardForm = { freshConnectionId: 'fs' };
+  assert.deepEqual(plain(app.wizardRuleTemplates).map((t: { id: string }) => t.id), ['sr', 'inc', 'both']);
+  app.wizardForm = { freshConnectionId: 'fd' };
+  assert.deepEqual(plain(app.wizardRuleTemplates).map((t: { id: string }) => t.id), ['inc', 'both']);
+});
+
+test('a template ticket type is applied on Freshdesk only when the connection has it, with the catalogue spelling', () => {
+  const apply = (platform: string, types: string[]) => {
+    const { app } = dashboard();
+    app.connections = [{ id: 'c', config: { platform } }];
+    app.wizardForm = { freshConnectionId: 'c', freshTicketType: 'Question', direction: 'BIDIRECTIONAL',
+      statusMappings: [], priorityMappings: [], fieldMappings: [], triggerFilters: {} };
+    app.wizardTemplateSnapshot = app.templateSectionsSnapshot();
+    app.freshTicketTypes = types;
+    void app.applyRuleTemplate({ id: 'itsm-incident', name: 'IT', freshTicketType: 'Incident', rule: { direction: 'JIRA_TO_FRESH' } });
+    return app.wizardForm.freshTicketType;
+  };
+  assert.equal(apply('freshdesk', ['Question', 'incident']), 'incident');
+  assert.equal(apply('freshdesk', ['Question']), 'Question');
+  assert.equal(apply('freshdesk', []), 'Question');
+  assert.equal(apply('freshservice', []), 'Incident');
+  assert.equal(apply('freshservice', ['Question']), 'Incident');
 });

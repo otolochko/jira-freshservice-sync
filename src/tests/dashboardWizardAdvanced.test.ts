@@ -186,8 +186,8 @@ test('assignable users and agents load with the project and the connection, norm
   ]);
   assert.deepEqual(plain(app.freshListsTruncated), ['agents']);
   assert.deepEqual(plain(app.freshFields), [
-    { id: 'cf_tier', name: 'Tier', type: 'custom_dropdown', options: ['Gold', 'Silver'] },
-    { id: 'subject', name: 'Subject', type: 'text' },
+    { id: 'cf_tier', name: 'Tier', type: 'custom_dropdown', options: ['Gold', 'Silver'], custom: false },
+    { id: 'subject', name: 'Subject', type: 'text', custom: false },
   ]);
 
   app.wizardForm.jiraConnectionId = 'j2';

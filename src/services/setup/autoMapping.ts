@@ -126,7 +126,7 @@ export function freshStatusChoices(fields: unknown): Array<{ id: number; name: s
 
 const freshLabel = (field: any): string => String(field?.label || field?.name || '');
 /** Freshdesk marks custom fields with `default: false`, Freshservice with `default_field: false`. */
-const isFreshCustom = (field: any): boolean =>
+export const isFreshCustom = (field: any): boolean =>
   field?.default === false || field?.default_field === false || String(field?.name ?? '').startsWith('cf_');
 
 type JiraKind = 'text' | 'textarea' | 'number' | 'select' | 'multiselect' | 'date' | 'datetime' | 'user' | 'other';

@@ -68,7 +68,7 @@ export function wizardChecksPart(api: ApiClient) {
       const createMeta = this.wizardCreateMeta;
       // User mappings as the save sends them: a blank row added in the editor is no mapping yet.
       const form = this.wizardForm.userSync ? { ...this.wizardForm, userSync: this.userSyncPayload() } : this.wizardForm;
-      return collectWizardWarnings(form, this.jiraFields, createMeta);
+      return collectWizardWarnings(form, this.jiraFields, createMeta, this.freshStatuses);
     },
 
     /** The warnings of one editor stage, in the order `wizardWarnings` lists them. */

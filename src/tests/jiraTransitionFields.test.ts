@@ -305,6 +305,7 @@ function handlerFixture(t: TestContext, overrides: Partial<IntegrationRule> = {}
   const fresh: any = {
     getTicket: async () => structuredClone(ticket),
     getTicketUrl: (id: number) => `https://fresh.invalid/${id}`,
+    getRemoteLinkBranding: () => ({ applicationType: 'com.freshworks.freshservice', iconUrl: 'https://freshservice.com/favicon.ico' }),
     updateTicket: async (_: number, payload: any) => {
       fresh.writes.push(structuredClone(payload));
       const { customFields, responderId, ...rest } = payload;

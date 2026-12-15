@@ -101,6 +101,7 @@ test('a failed first image transfer still leaves the remote link and pairing com
     jiraClient.createRemoteLink = async () => { calls.remoteLinks++; };
     jiraClient.addComment = async () => { calls.jiraComments++; return { id: 'c1' }; };
     freshClient.getTicketUrl = () => 'https://fresh.invalid/7';
+    freshClient.getRemoteLinkBranding = () => ({ applicationType: 'com.freshworks.freshservice', iconUrl: 'https://freshservice.com/favicon.ico' });
     freshClient.addNote = async () => { calls.freshNotes++; return { id: 1 }; };
     f.engine.db.recordSyncedComment = () => {};
 

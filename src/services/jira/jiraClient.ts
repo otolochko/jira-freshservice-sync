@@ -390,12 +390,15 @@ export class JiraClient {
     url: string,
     title: string,
     summary?: string,
-    iconUrl: string = 'https://freshservice.com/favicon.ico'
+    branding: { applicationType: string; iconUrl: string } = {
+      applicationType: 'com.freshworks.freshservice',
+      iconUrl: 'https://freshservice.com/favicon.ico'
+    }
   ): Promise<any> {
     const body = {
       globalId: `freshworks:${url}`,
       application: {
-        type: 'com.freshworks.freshservice',
+        type: branding.applicationType,
         name: 'Freshworks Ticket'
       },
       object: {
@@ -403,7 +406,7 @@ export class JiraClient {
         title,
         summary: summary || 'Linked Ticket',
         icon: {
-          url16x16: iconUrl,
+          url16x16: branding.iconUrl,
           title: 'Freshworks'
         }
       }

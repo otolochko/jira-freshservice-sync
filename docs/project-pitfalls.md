@@ -2527,6 +2527,14 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
     mapping that owns the Freshworks `status` (`resolveJiraToFreshValues`: one into it that is not Freshworks → Jira, or
     the pair status ⟷ status in any direction) replaces the status rows on create, so then neither this note nor the
     creation-default exemption of the row check applies.
+  - **Freshworks statuses without a row** (`resolveFreshStatusToJira` in `statusPriorityMapping.ts`, called by
+    `resolveFreshToJiraValues` in `ruleMapping.ts` only when `systemMapping('status')` finds no mapping): one warning
+    that lists the statuses of the Freshworks connection whose code is outside 2–5 and has no row with
+    `Number(freshStatus)` equal to it in a direction other than Jira → Freshworks. Such a ticket status leaves the Jira
+    status unchanged; 2–5 have the engine's fallback and are never listed. It is not shown for a Jira → Freshworks
+    rule, when a field mapping owns the Jira status (one into it that is not Jira → Freshworks, or the pair status ⟷
+    status in any direction), or while the connection's statuses are not loaded. A fallback added to the engine for
+    another code (Freshdesk's built-in 6 and 7, for example) must narrow this check in the same change.
   - **Labels ⟷ tags filter** (`isLabelTagMapping` in `labelTagMerge.ts`, JFSHD-110, §36): a filter that is on (`ALLOW`
     or `DENY`) while no field mapping, in any direction, pairs Jira `labels` or `fields.labels` with Freshworks `tags`;
     the filter then has no effect. The module keeps its own copy of the predicate, so a change to `isLabelTagMapping`
@@ -3290,6 +3298,10 @@ The 2026-12-14 audit of the differences is docs/freshdesk-parity-audit.md.
 - **Rule (editor):** the rule editor hides the department picker and the sub-task card for a Freshdesk connection, and
   `wizardPayload` sends sub-task sync off and the department unset there without changing the form. Opening a stored
   rule and saving it repairs it; switching back to a Freshservice connection before saving sends what was entered.
+- **Rule (templates):** a rule template may name its products (`platforms` in `ruleTemplates.ts`); the editor offers
+  it only for a connection of one of them (`wizardRuleTemplates`), and every template while no connection is chosen.
+  On a Freshdesk connection `applyRuleTemplate` sets the template's ticket type only when the connection's ticket
+  types include it, in the catalogue's spelling, because Freshdesk types are the account's own.
 - **Rule (client):** `FreshClient.createTask`, `updateTask` and `getTasks` throw status 400 on Freshdesk before any
   request. This is the only runtime guard: the engine, manual link, link reconcile and polling have no platform check
   of their own, and none should be added beside it.
@@ -3313,7 +3325,11 @@ The 2026-12-14 audit of the differences is docs/freshdesk-parity-audit.md.
   connection (`PUT /api/connections/:id`) does not look at the enabled rules that use it: a connection moved to the
   other product (platform and domain together; without a confirmation when it has no synchronized records) leaves
   those rules with their options, as it always did with the Service Request ticket type, until each is saved again.
+  A template applied before a connection is chosen keeps its ticket type and direction when a Freshdesk connection
+  is chosen afterwards (a first assignment clears nothing); the editor's "is not a ticket type" note is then the only
+  sign.
 - **Check:** `src/tests/connections.test.ts` (rule options per platform and direction; platform against domain on
   create and update; custom hosts), `src/tests/integrationTransfer.test.ts` (apply and its dry run),
   `src/tests/freshClient.test.ts` (no request is made; the error is a fatal `VALIDATION`, not `NOT_FOUND`) and
-  `src/tests/dashboardFreshRouting.test.ts` (payload and markup).
+  `src/tests/dashboardFreshRouting.test.ts` (payload and markup); `src/tests/ruleTemplates.test.ts` and
+  `src/tests/dashboardRuleTemplates.test.ts` (templates per product).

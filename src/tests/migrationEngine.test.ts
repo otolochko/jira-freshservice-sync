@@ -323,6 +323,24 @@ test('Freshworks dry run stops at 100 pages and flags the total as capped', asyn
   assert.equal(result.preview.length, 10);
 });
 
+test('Freshdesk 100-ticket pages: a full page is followed by page 2, a short one ends the scan; 30 is full on Freshservice', async () => {
+  const batch = (size: number, offset = 0) => Array.from({ length: size }, (_, i) => ({ id: offset + i + 1 }));
+  for (const [pageSize, sizes, expectedPages] of [[100, [100, 30], [1, 2]], [30, [30, 30, 5], [1, 2, 3]]] as const) {
+    for (const mode of ['dry run', 'run']) {
+      const pages: number[] = [];
+      const f = fixture({
+        filterTickets: async (_filter, page) => {
+          pages.push(page);
+          return { tickets: batch(sizes[page - 1] ?? 0, (page - 1) * 100), pageSize };
+        }
+      });
+      if (mode === 'dry run') await (f.migration as any).dryRun({ integrationId: 'selected', direction: 'FRESH_TO_JIRA' });
+      else await f.run('FRESH_TO_JIRA');
+      assert.deepEqual([...new Set(pages)], expectedPages, `${pageSize} ${mode}`);
+    }
+  }
+});
+
 test('dry run flags records that already have a link, in both directions', async () => {
   const jira = fixture({ issues: [{ key: 'T-1', fields: {} }, { key: 'T-2', fields: {} }], linked: ['T-2'] });
   const jiraResult = await (jira.migration as any).dryRun({ integrationId: 'selected', direction: 'JIRA_TO_FRESH' });

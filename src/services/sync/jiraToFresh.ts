@@ -62,9 +62,9 @@ export async function handleJiraEvent(ctx: SyncHandlerContext, event: JiraSyncEv
       triggerSource: event.triggerSource || 'POLLING',
       action: 'UPDATE_TICKET',
       status: 'FAILED',
-      message: 'Jira or Freshservice connection is missing'
+      message: 'Jira or Freshworks connection is missing'
     });
-    throw new Error('Jira or Freshservice connection is missing');
+    throw new Error('Jira or Freshworks connection is missing');
   }
 
   const { jiraClient, freshClient, jiraConnectionId, freshConnectionId } = clients;

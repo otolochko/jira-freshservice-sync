@@ -70,7 +70,7 @@ function logJiraFieldShaping(ctx: SyncHandlerContext, event: FreshSyncEvent, int
 
 export async function handleFreshEvent(ctx: SyncHandlerContext, event: FreshSyncEvent): Promise<boolean> {
   const clients = ctx.getClients(event.integrationId);
-  if (!clients) throw new Error('Jira or Freshservice connection is missing');
+  if (!clients) throw new Error('Jira or Freshworks connection is missing');
 
   const { jiraClient, freshClient, jiraConnectionId, freshConnectionId } = clients;
   const jiraConfig = ctx.db.getJiraConnectionConfig(jiraConnectionId)!;

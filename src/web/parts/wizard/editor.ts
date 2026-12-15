@@ -151,7 +151,11 @@ export function wizardEditorPart(api: ApiClient) {
       const issueType = !candidates.length ? undefined : known.length
         ? candidates.map(c => known.find(n => n.toLowerCase() === String(c).toLowerCase())).find(Boolean)
         : candidates[0];
-      const ticketType = t.freshTicketType || undefined;
+      const wanted = t.freshTicketType || undefined;
+      // On Freshdesk the ticket types are the account's own: apply the template's only when the connection has it.
+      const ticketType = wanted && this.wizardFreshPlatform === 'freshdesk'
+        ? (this.freshTicketTypes as string[]).find(n => n.toLowerCase() === wanted.toLowerCase())
+        : wanted;
       if (this.templateSectionsSnapshot() !== this.wizardTemplateSnapshot) {
         const f = this.wizardForm;
         const sides: FilterSide[] = ['jiraFilters', 'freshFilters'];
