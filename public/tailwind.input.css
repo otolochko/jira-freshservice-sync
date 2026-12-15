@@ -174,6 +174,18 @@ html.light {
 .viz-band { fill: rgb(var(--c-slate-500)); opacity: 0.18; }
 .viz-end-label { fill: rgb(var(--c-slate-400)); font-size: 11px; font-weight: 600; }
 
+/* Topology map lines (src/web/topology.ts drawTopologyEdges): the svg lets clicks through to the boxes; only the wide hit lines take them */
+.topology-edges { pointer-events: none; }
+.topology-edge { --edge: rgb(var(--c-slate-500)); }
+.topology-edge-line { fill: none; stroke: var(--edge); stroke-width: 1.5px; }
+.topology-edge-arrow { fill: var(--edge); stroke: none; }
+.topology-edge-hit { fill: none; stroke: transparent; stroke-width: 14px; pointer-events: stroke; cursor: pointer; }
+.topology-edge.is-disabled .topology-edge-line { stroke-dasharray: 6 4; }
+.topology-edge.is-failing { --edge: var(--viz-critical); }
+.topology-edge.is-selected { --edge: rgb(var(--fg)); }
+.topology-edge.is-selected .topology-edge-line { stroke-width: 2.5px; }
+.topology-edge.is-dimmed { opacity: 0.25; }
+
 /* Run and log status: a coloured dot and a sentence-case label, no filled pill */
 .status-label { display: inline-flex; align-items: center; gap: 6px; color: rgb(var(--fg)); font-weight: 500; }
 .status-label::before { content: ''; width: 8px; height: 8px; border-radius: 9999px; flex-shrink: 0; background: var(--status-dot, rgb(var(--c-slate-500))); }

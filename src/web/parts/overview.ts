@@ -41,6 +41,15 @@ function ruleStatus(app: App, rule: IntegrationRule): [string, number] {
 
 export function overviewPart() {
   return {
+    /**
+     * The state of one rule in words with its priority (0 failing, 1 overdue or limited, 2 waiting or paused, 3 healthy,
+     * 4 disabled): the single source of the state text of the Overview table, the rule list rows and the topology map.
+     */
+    ruleStateOf(rule: IntegrationRule): { label: string; priority: number } {
+      const [label, priority] = ruleStatus(this, rule);
+      return { label, priority };
+    },
+
     /** Whether the Overview Sync rules table is expanded (`localStorage` `syncHub.overviewRulesOpen`); collapsed unless the stored value is `1`. */
     overviewRulesOpen: (() => { try { return localStorage.getItem('syncHub.overviewRulesOpen') === '1'; } catch (_e) { return false; } })(),
 
@@ -80,7 +89,7 @@ export function overviewPart() {
         id, name, direction: '—', status: 'Invalid configuration', priority: 0, last: '—', lastTitle: ''
       }));
       for (const rule of this.integrations) {
-        const [status, priority] = ruleStatus(this, rule);
+        const { label: status, priority } = this.ruleStateOf(rule);
         const { last, lastTitle } = this.rulePolling(rule);
         rows.push({ id: rule.id, name: rule.name, direction: this.directionLabel(rule.direction), status, priority, last, lastTitle });
       }
