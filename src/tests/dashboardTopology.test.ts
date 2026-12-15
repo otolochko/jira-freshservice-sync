@@ -30,6 +30,8 @@ interface Harness {
   known: Set<string>;
   /** The fake `document`: set `activeElement` to say where the focus is. */
   document: { activeElement: unknown; body: object };
+  /** The JSON body a request to a URL answers with; `{}` for a URL that is not here. */
+  responses: Record<string, unknown>;
 }
 
 function dashboard(store: Record<string, string> = {}): Harness {
@@ -37,6 +39,7 @@ function dashboard(store: Record<string, string> = {}): Harness {
   const timers: string[] = [];
   const focused: string[] = [];
   const known = new Set<string>();
+  const responses: Record<string, unknown> = {};
   const document = {
     documentElement: { classList: { contains: () => false } },
     getElementById: (id: string) => (known.has(id) ? { focus: () => focused.push(id) } : null),
@@ -51,12 +54,12 @@ function dashboard(store: Record<string, string> = {}): Harness {
     console, clearTimeout, Headers, URL,
     setTimeout: () => { timers.push('setTimeout'); return 0; },
     setInterval: () => { timers.push('setInterval'); return 0; },
-    apiRequest: (url: string) => { requests.push(url); return Promise.resolve({ ok: true, json: async () => ({}) }); },
+    apiRequest: (url: string) => { requests.push(url); return Promise.resolve({ ok: true, status: 200, json: async () => responses[url] ?? {} }); },
   });
   const app = loadSyncApp(context);
   app.$nextTick = (fn?: () => void) => { fn?.(); return Promise.resolve(); };
   app.$refs = {};
-  return { app, requests, timers, store, focused, known, document };
+  return { app, requests, timers, store, focused, known, document, responses };
 }
 
 const jiraConn = (id: string, baseUrl: string, extra: Record<string, unknown> = {}) => ({ id, name: `Jira ${id}`, type: 'jira', createdAt: '', updatedAt: '', usedBy: [], config: { baseUrl }, ...extra });
@@ -686,6 +689,72 @@ test('the health report sets the states Poll failed, Poll overdue and Awaiting p
   app.drawTopology();
   const failing = svg.children.filter(g => g.attrs.class.includes('is-failing')).map(g => g.attrs['data-rule-id']).sort();
   assert.deepEqual(failing, ['h0', 'r3', 'r4', 'r5'], 'only priority 0 is drawn in the critical colour');
+});
+
+test('a connection that is not in the list, or is of the other product, is Check connections once the list is held', () => {
+  const rules = [
+    rule('r1', { name: 'Alpha' }),
+    rule('gone', { name: 'Gone', jiraProjectKey: 'GONE', jiraConnectionId: 'deleted' }),
+    rule('swap', { name: 'Swap', jiraProjectKey: 'SWAP', freshConnectionId: 'j2' }),
+  ];
+  const { app } = loaded({}, rules);
+  app.health.polling.push(...['gone', 'swap'].flatMap(id => ['JIRA_TO_FRESH', 'FRESH_TO_JIRA'].map(direction => ({ integrationId: id, direction, lastCompletedAt: '2026-12-10T12:00:00Z' }))));
+  const state = (id: string) => plain(app.ruleStateOf(app.integrations.find((r: any) => r.id === id)));
+  const issues = (id: string) => {
+    const { jiraConnectionId, freshConnectionId } = chipOf(app, id).rule;
+    return [`conn:jira:${jiraConnectionId}`, `conn:fresh:${freshConnectionId}`].map(node => app.topologyLayout.connections.find((c: any) => c.id === node).issue);
+  };
+  const failingLines = () => {
+    const svg = new FakeElement('svg');
+    app.$refs = { topologyEdges: svg };
+    app.drawTopology();
+    return svg.children.filter(g => g.attrs.class.includes('is-failing')).map(g => g.attrs['data-rule-id']).sort();
+  };
+
+  // Before the first load a missing connection says nothing yet; a connection of the other product is known already.
+  assert.deepEqual(state('gone'), { label: 'Healthy', priority: 3 });
+  assert.deepEqual(state('swap'), { label: 'Check connections', priority: 0 });
+
+  app.connectionsLoaded = true;
+  assert.deepEqual(issues('gone'), ['missing', ''], 'the map marks the same connection Not found');
+  assert.deepEqual(issues('swap'), ['', 'missing']);
+  assert.deepEqual(state('gone'), { label: 'Check connections', priority: 0 });
+  assert.deepEqual(state('r1'), { label: 'Healthy', priority: 3 });
+  assert.equal(app.topologyRows.find((r: any) => r.id === 'gone').state, 'Check connections');
+  assert.equal(app.overviewRules.find((r: any) => r.id === 'gone').status, 'Check connections');
+  assert.deepEqual(failingLines(), ['gone', 'swap'], 'the lines of both rules are drawn as failing');
+  app.ruleStateFilter = 'attention';
+  assert.deepEqual(ids(app.filteredIntegrations), ['gone', 'swap']);
+  app.clearRuleFilters();
+
+  // A failed refresh that left no list (the map is not drawn then) is not proof that a connection is gone.
+  app.connections = [];
+  app.connectionsError = true;
+  assert.deepEqual(state('r1'), { label: 'Healthy', priority: 3 });
+  assert.deepEqual(state('gone'), { label: 'Healthy', priority: 3 });
+});
+
+test('a refresh of the connections drops a Connection filter on a connection that is gone, and keeps one that is still listed', async () => {
+  const { app, responses } = loaded();
+  app.ruleConnectionFilter = 'f2';
+  responses['/api/connections'] = { connections: plain(CONNECTIONS) };
+  await app.fetchConnections();
+  assert.equal(app.ruleConnectionFilter, 'f2');
+
+  responses['/api/connections'] = { connections: plain(CONNECTIONS.filter(c => c.id !== 'f2')) };
+  await app.fetchConnections();
+  assert.equal(app.ruleConnectionFilter, '', 'the select has no option for it, so it would show All connections over a filter still applied');
+  assert.equal(app.ruleFiltersActive, false);
+  assert.equal(app.filteredIntegrations.length, 7);
+
+  // A refresh that fails keeps the list, and with it the filter.
+  app.ruleConnectionFilter = 'j2';
+  responses['/api/connections'] = { error: 'boom' };
+  const error = console.error;
+  console.error = () => {};
+  try { await app.fetchConnections(); } finally { console.error = error; }
+  assert.equal(app.connectionsError, true);
+  assert.equal(app.ruleConnectionFilter, 'j2');
 });
 
 test('the lines are redrawn from what the part reads: the health report changes a rule\'s failing flag', () => {

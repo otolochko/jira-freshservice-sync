@@ -1739,9 +1739,21 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
 - **Check:** `src/tests/dashboardTopologyLayout.test.ts` (`connectionSite: key equals the server connectionSiteKey`).
 - **Rule:** a rule's state text has one source, `ruleStateOf()` (`src/web/parts/overview.ts`): the Overview table, the
   Sync rules list rows, the map chips and the **Needs attention** filter (priorities 0 and 1) all call it.
-- **Why:** a second wording or threshold shows one rule as failing in one place and healthy in another.
+  Whatever the map marks on a connection is a state too: a side without a connection, a connection that cannot be read
+  and one the map draws as *Not found* (not in the list, or of the other product) are all *Check connections*. A
+  connection missing from the list counts only once the list is held (`connectionsLoaded`, and no failed load that left
+  the list empty: the gate of the map), so no rule shows *Check connections* before the first load.
+- **Why:** a second wording or threshold shows one rule as failing in one place and healthy in another; a chip that
+  says *Healthy* beside a *Not found* connection is the same disagreement, and the **Needs attention** filter misses it.
 - **Check:** `src/tests/dashboardTopology.test.ts` (the chip shows the list's and the Overview's state; health-driven
-  states and the attention filter), `src/tests/dashboardOverview.test.ts`.
+  states and the attention filter; a missing or wrong-product connection once the list is held),
+  `src/tests/dashboardOverview.test.ts`.
+- **Rule:** the Sync rules **Connection** filter offers only the listed connections, so `fetchConnections()` clears
+  `ruleConnectionFilter` when a successful load no longer lists its connection; a failed load keeps the list and the
+  filter.
+- **Why:** a `<select>` whose value has no option shows its first option, *All connections*, while the filter still
+  hides every rule.
+- **Check:** `src/tests/dashboardTopology.test.ts` (a refresh of the connections drops a filter on a connection that is gone).
 - **Rule:** the Sync rules list and the map iterate `filteredIntegrations`; code that must see every rule (the command
   palette, counts, Overview) reads `integrations`. Rows of rules whose configuration cannot be read (`invalid`) are listed
   above the list and above the map, in both views, always, so a page never shows nothing for a rule that exists.

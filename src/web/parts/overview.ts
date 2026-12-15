@@ -23,7 +23,15 @@ interface OverviewRule {
 function ruleStatus(app: App, rule: IntegrationRule): [string, number] {
   if (!rule.enabled) return ['Disabled', 4];
   const ids = [rule.jiraConnectionId, rule.freshConnectionId];
-  if (ids.some(id => !id || app.connectionById(id)?.unreadable)) return ['Check connections', 0];
+  // A connection that is not in the list counts only once the list is held (the gate of the map), so a rule does not
+  // flash 'Check connections' before the first load; the map marks the same connection 'Not found'.
+  const listHeld = app.connectionsLoaded && (!app.connectionsError || app.connections.length > 0);
+  const broken = (id: string | null | undefined, type: 'jira' | 'fresh'): boolean => {
+    if (!id) return true;
+    const connection = app.connectionById(id);
+    return connection ? !!connection.unreadable || connection.type !== type : listHeld;
+  };
+  if (broken(rule.jiraConnectionId, 'jira') || broken(rule.freshConnectionId, 'fresh')) return ['Check connections', 0];
   if (app.integrationSummary[rule.id]?.failedJobs) return ['Failed jobs', 0];
   const health = app.health;
   if (!health || !app.engineOnline || health.status === 'error') return ['Unknown', 2];
