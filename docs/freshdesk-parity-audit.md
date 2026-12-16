@@ -69,14 +69,14 @@ Later changes closed one more entry:
   with their id or code, and the editor warns about option rows, default values and fallback values without one. See
   Project Pitfalls §32.
 
-Live checks on a Freshservice account on 2026-12-16 (JFSHD-193; `main` at `e3b9680`) answered five entries. No defect was
-found in them; the results are in the Project Pitfalls sections named here:
+Live checks on a Freshservice account on 2026-12-16 (JFSHD-193; `main` at `e3b9680`) answered five entries. The
+results are in the Project Pitfalls sections named here:
 
-- **F24** (typed custom fields), partly: `custom_text`, `custom_paragraph` and `custom_dropdown` were written in both
-  directions and cleared from Jira, a `custom_text` field was also cleared from Freshservice, and the Freshworks to Jira
-  writes caused no echo (§9). `custom_date`, `custom_number`, `custom_multi_select` and custom
-  dependent fields remain unverified: the account has none, and the API cannot create them (`POST
-  /api/v2/ticket_form_fields` answers 405).
+- **F24** (typed custom fields): text, paragraph, dropdown, date, number, multi-select and dependent fields were written
+  in both directions and cleared from Jira, and the live runner's Freshworks to Jira checks saw no echo (§9; the runner
+  does not cover dependent fields). The type strings differ, as the entry suspected: a multi-select is
+  `custom_multi_select_dropdown`, which auto-map skips (JFSHD-205), and a dependent field is `nested_field`. A date
+  field can hold a time, so its day can shift in a Jira date field (JFSHD-206).
 - **F25** (native-editor inline images): images pasted into a description and a private note reached Jira with the same
   bytes (§6).
 - **F26** (Jira images in Freshworks): `--media` gave the outcome `inline` for comment and description images (§3).
@@ -562,7 +562,7 @@ are `path:line` from the audit data. "Provider fact check" names how the provide
 
 | # | Finding | Severity | Verdict | Documented | Status |
 |---|---|---|---|---|---|
-| F24 | Typed custom fields are live-verified only on Freshdesk | Medium | Partly | Yes | Partly verified |
+| F24 | Typed custom fields are live-verified only on Freshdesk | Medium | Partly | Yes | Verified |
 | F25 | Native-editor inline images are live-verified only on Freshdesk | Medium | Confirmed | Yes | Verified |
 | F26 | Inline display of Jira images through the attachment page URL is live-verified only on Freshdesk | Medium | Confirmed | Yes | Verified |
 | F27 | Linked pairs whose Freshdesk ticket is archived are untested and may break | Medium | Partly | No | Open |

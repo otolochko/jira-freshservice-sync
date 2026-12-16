@@ -876,6 +876,11 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
   is stored as the text `["Full outage"]` (seen live 2026-12-16). Never map a Jira multi select to a Freshservice
   dropdown Jira → Freshworks: no job fails, the ticket just holds a value outside its choices. Auto-map proposes that
   pair Freshworks → Jira only.
+- **Freshservice typed fields (checked live 2026-12-16, JFSHD-193):** the field catalogue names them `custom_date`,
+  `custom_number`, `custom_multi_select_dropdown` and `nested_field` (a dependent field; its lower levels are listed in
+  `nested_fields` and are separate keys of `custom_fields`). `null` clears each of them; `''` is refused (HTTP 400) for
+  a date and a number. `custom_number` takes whole numbers only. Changing an upper level of a dependent field resets the
+  levels below it, and a lower value that does not belong to the upper one is refused with HTTP 400.
 - **Labels ⟷ tags (JFSHD-110):** a Freshworks tags → Jira labels mapping is filtered by `labelTagFilter` before its
   value mapping and merged with the issue's current labels before `shapeFreshToJiraFields`, so labels that never came
   from Freshworks stay (§36).
@@ -896,9 +901,13 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
   that is not in the user mappings is not looked up in Jira (no user search API). Fields not on the issue's edit screen
   are still dropped by `validateFieldsAgainstEditMeta` (§15.2 of Sync Engine), although Jira Cloud may accept some of
   them. Of the Freshworks field types auto-map uses, `custom_date` and `custom_multi_select` were checked against the
-  Freshdesk admin ticket field API only (a multi select needs a plan that has it). On Freshservice only `custom_text`,
-  `custom_paragraph` and `custom_dropdown` were checked live (2026-12-16, both directions;
-  no echo after the Freshworks → Jira writes); `custom_date`, `custom_number`, `custom_multi_select` and custom dependent fields were not.
+  Freshdesk admin ticket field API only (a multi select needs a plan that has it). Freshservice names a multi
+  select `custom_multi_select_dropdown`, so auto-map skips it and it must be mapped by hand (JFSHD-205).
+  A Freshservice date field can hold a time (`date_only: false`) and returns it in UTC, while a Jira date field gets the
+  UTC day: `2026-12-20T00:30+02:00` became `2026-12-19` in Jira (JFSHD-206).
+  A Jira number with a fraction mapped to a Freshservice `custom_number` fails the whole ticket update with HTTP 400
+  until the Jira value is a whole number. A Jira change of only the upper levels of a dependent field leaves the lowest
+  Jira value in place although Freshservice has reset it, because unchanged fields are not sent.
 - **Check:** `src/tests/jiraFieldShaping.test.ts` (each schema type, skips, empty values, user resolution),
   `src/tests/typedJiraFieldSync.test.ts` (create and update shaping in the handler, skipped fields logged and the
   others written, unreadable metadata, 429, Jira users and ADF into Freshworks), `src/tests/autoMapping.test.ts`
