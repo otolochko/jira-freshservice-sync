@@ -60,6 +60,15 @@ A second change closed five more entries:
   carries the Freshdesk application type and icon, and the fallback field list leaves out the Freshservice-only fields
   on a Freshdesk connection. Example texts and placeholders that name Freshservice are unchanged.
 
+Later changes closed one more entry:
+
+- **F40** (raw catalogue names in the field-mapping picker): the picker offers the ticket keys (`group_id`,
+  `product_id`) and corrects a rule saved with the form field names when it is opened. The values had the same kind of
+  defect, which the audit did not list: the editor saved option names where Freshworks takes a number. Groups and
+  departments, and later `status`, `priority`, `urgency`, `impact`, `source` and `product_id` (JFSHD-198), are offered
+  with their id or code, and the editor warns about option rows, default values and fallback values without one. See
+  Project Pitfalls §32.
+
 ## Method and limits
 
 Six analysts read the code by area (Freshworks client and API layer, Jira to Freshworks, Freshworks to Jira and polling,
@@ -547,7 +556,7 @@ are `path:line` from the audit data. "Provider fact check" names how the provide
 | F37 | A connection without `platform` behaves partly as Freshservice and partly as Freshdesk | Low | Partly | No | Open |
 | F38 | The external configuration importer is tied to one tenant-specific field name | Low | Partly | No | Open |
 | F39 | `/api/v2/agents/me` is not in the Freshservice reference | Low | Confirmed | Yes | Open |
-| F40 | The field-mapping picker stores raw catalogue names that the mapper does not know | Low | Confirmed | No | Open |
+| F40 | The field-mapping picker stores raw catalogue names that the mapper does not know | Low | Confirmed | No | Fixed |
 
 #### F24. Typed custom fields are live-verified only on Freshdesk
 

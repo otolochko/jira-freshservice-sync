@@ -417,6 +417,88 @@ test('group option rows: names get the id of the one group they name, and every 
   assert.deepEqual(plain(app.valueMappingOptions('fresh')), ['Finance (ID: 201)']);
 });
 
+/** GET /api/fresh/metadata `fields` and `fieldOptions` of the fields whose choices have a numeric code (JFSHD-198). */
+const codedMetadata = {
+  fields: [{ name: 'status', label: 'Status' }, { name: 'priority', label: 'Priority' }, { name: 'urgency', label: 'Urgency' }, { name: 'impact', label: 'Impact' }, { name: 'source', label: 'Source' }, { name: 'product', label: 'Product' }],
+  fieldOptions: { status: ['Open (ID: 2)', 'Closed (ID: 5)'], priority: ['Low (ID: 1)', 'Urgent (ID: 4)'], urgency: ['Low (ID: 1)', 'Medium (ID: 2)', 'High (ID: 3)'], impact: ['Low (ID: 1)', 'High (ID: 3)'], source: ['Email (ID: 1)', 'Phone (ID: 3)'], product: ['Example (ID: 10000021184)'] },
+  groups: [{ id: 101, name: 'Support Team A' }], departments: [{ id: 201, name: 'Finance' }], agents: [], statuses: [], truncated: ['departments'],
+};
+
+test('status, priority, urgency, impact, source and product options carry their code, and rows that hold only the name get it', async () => {
+  const { app, context } = dashboard();
+  context.apiRequest = async () => response(codedMetadata);
+  app.wizardForm.freshConnectionId = 'f';
+  await app.loadSchemaMetadata();
+  for (const [freshField, name, coded] of [['status', 'Closed', 'Closed (ID: 5)'], ['priority', 'urgent', 'Urgent (ID: 4)'], ['urgency', 'high', 'High (ID: 3)'], ['impact', 'High', 'High (ID: 3)'], ['source', 'Phone', 'Phone (ID: 3)'], ['product_id', 'Example', 'Example (ID: 10000021184)']]) {
+    const row = { jiraField: 'customfield_1', freshField, direction: 'BIDIRECTIONAL', valueMapping: [{ from: 'P1', to: name }] };
+    app.wizardForm.fieldMappings = [row];
+    app.openFieldSettings(row, 0);
+    assert.equal(app.valueMappingOptions('fresh').includes(coded), true, freshField);
+    assert.equal(app.isUnknownValueOption('fresh', name), true, 'a name without a code is marked');
+    assert.equal(app.isUnknownValueOption('fresh', coded), false);
+    app.addValueMappingRow(name, '');
+    app.saveFieldSettings();
+    assert.deepEqual(plain(app.wizardForm.fieldMappings[0].valueMapping), [{ from: 'P1', to: coded }, { from: name, to: coded }], freshField);
+  }
+});
+
+test('Jira options that are numbers do not collide with Freshworks codes: the row holds the bare code', () => {
+  const { app } = dashboard();
+  app.freshFields = [{ id: 'urgency', name: 'Urgency', options: codedMetadata.fieldOptions.urgency }];
+  const saved = (valueMapping: Array<{ from: string; to: string }>) => {
+    const row = { jiraField: 'customfield_1', freshField: 'urgency', direction: 'BIDIRECTIONAL', valueMapping };
+    app.wizardForm.fieldMappings = [row];
+    app.openFieldSettings(row, 0);
+    app.saveFieldSettings();
+    return plain(app.wizardForm.fieldMappings[0].valueMapping);
+  };
+  // Every assignment of the codes 1-3 to the Jira options 1-3 (severity 1 is the highest), in every row order.
+  const names = ['Low', 'Medium', 'High'];
+  const orders = [[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]];
+  for (const codes of orders) for (const order of orders) for (const labelled of [true, false]) {
+    const rows = saved(order.map(i => ({ from: String(i + 1), to: labelled ? `${names[codes[i]]} (ID: ${codes[i] + 1})` : names[codes[i]] })));
+    for (const i of order) {
+      assert.equal(freshIdOf(applyValueMapping(String(i + 1), rows, 'JIRA_TO_FRESH')), String(codes[i] + 1), JSON.stringify(rows));
+      assert.equal(applyValueMapping(codes[i] + 1, rows, 'FRESH_TO_JIRA'), String(i + 1), JSON.stringify(rows));
+    }
+  }
+  assert.deepEqual(saved([{ from: '', to: 'High' }, { from: 'Old', to: 'Gone' }]), [{ from: '', to: 'High (ID: 3)' }, { from: 'Old', to: 'Gone' }]);
+});
+
+test('an option cell of spaces is saved as empty for a group, and kept for a field without codes', () => {
+  const { app } = dashboard();
+  const saved = (freshField: string) => {
+    const row = { jiraField: 'customfield_1', freshField, direction: 'BIDIRECTIONAL', valueMapping: [{ from: 'None', to: ' ' }] };
+    app.wizardForm.fieldMappings = [row];
+    app.openFieldSettings(row, 0);
+    app.selectedFieldMapping.valueMapping[0].to = ' ';
+    app.saveFieldSettings();
+    return app.wizardForm.fieldMappings[0].valueMapping[0].to;
+  };
+  assert.deepEqual(['group_id', 'product_id', 'urgency', 'cf_notes'].map(saved), ['', '', '', ' ']);
+});
+
+test('an emptied default or fallback of a field with codes is saved as not set', () => {
+  const { app } = dashboard();
+  const saved = (freshField: string) => {
+    const row = { jiraField: 'customfield_1', freshField, direction: 'BIDIRECTIONAL', defaultValueOnCreate: '', emptyFallback: ' ' };
+    app.wizardForm.fieldMappings = [row];
+    app.openFieldSettings(row, 0);
+    app.saveFieldSettings();
+    return Object.keys(app.wizardForm.fieldMappings[0]).filter(key => key === 'defaultValueOnCreate' || key === 'emptyFallback');
+  };
+  assert.deepEqual(saved('urgency'), []);
+  assert.deepEqual(saved('group_id'), []);
+  assert.deepEqual(saved('cf_notes'), ['defaultValueOnCreate', 'emptyFallback']);
+});
+
+test('the note about a truncated list is shown only for the list of the open field', () => {
+  const expression = /x-show="([^"]*freshListsTruncated\.includes\('groups'\)[^"]*selectedFreshIdField[^"]*)"/.exec(html)?.[1];
+  assert.ok(expression);
+  const shown = (selectedFreshIdField: string | null) => Boolean(vm.runInNewContext(expression, { selectedFreshIdField, freshListsTruncated: ['departments'] }));
+  assert.deepEqual(['group_id', 'department_id', 'urgency', 'product_id', null].map(shown), [false, true, false, false, false]);
+});
+
 test('a rejected save naming a user mapping or cross-reference field opens the Features stage', () => {
   const { app } = dashboard();
   app.wizardTab = 'fields';

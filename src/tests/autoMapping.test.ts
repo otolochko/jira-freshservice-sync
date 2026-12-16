@@ -244,8 +244,34 @@ test('freshFieldOptions lists the choice labels of each field by name, each once
     { name: 'cf_empty', choices: [] },
     { choices: ['No name'] },
     null
-  ]), { cf_site: ['Kyiv', 'Lviv'], cf_tier: ['Gold', 'Silver'], priority: ['Low', 'High'] });
+  ]), { cf_site: ['Kyiv', 'Lviv'], cf_tier: ['Gold', 'Silver'], priority: ['Low (ID: 1)', 'High (ID: 3)'] });
   assert.deepEqual(freshFieldOptions(undefined), {});
+});
+
+test('freshFieldOptions gives status, priority, urgency, impact, source and product with the code Freshworks takes, in the shape of each product', () => {
+  // Shapes read from a Freshservice (ticket_form_fields) and a Freshdesk (ticket_fields) sandbox on 2026-12-16 (JFSHD-198).
+  const levels = [{ id: 1, value: 'Low' }, { id: 2, value: 'Medium' }, { id: 3, value: 'High' }];
+  assert.deepEqual(freshFieldOptions([
+    { name: 'urgency', default_field: true, choices: levels },
+    { name: 'impact', default_field: true, choices: levels },
+    { name: 'source', default_field: true, choices: [{ id: 3, value: 'Phone' }, { id: 1, value: 'Email' }] },
+    { name: 'priority', default_field: true, choices: levels },
+    { name: 'status', default_field: true, choices: [{ id: 2, value: 'Open', requester_display_value: 'Being Processed', internal_id: 61000002366 }, { id: 6, value: 'On hold', internal_id: 61000002370 }] },
+    { name: 'product', default_field: false, choices: [{ id: 61000014280, value: 'Laptop' }] }
+  ]), {
+    urgency: ['Low (ID: 1)', 'Medium (ID: 2)', 'High (ID: 3)'], impact: ['Low (ID: 1)', 'Medium (ID: 2)', 'High (ID: 3)'],
+    source: ['Phone (ID: 3)', 'Email (ID: 1)'], priority: ['Low (ID: 1)', 'Medium (ID: 2)', 'High (ID: 3)'],
+    status: ['Open (ID: 2)', 'On hold (ID: 6)'],
+    product: ['Laptop'] // a Freshservice custom field of that name takes its label
+  });
+  assert.deepEqual(freshFieldOptions([
+    { name: 'status', default: true, choices: { 2: ['Open', 'Open'], 6: ['Waiting on Customer', 'Awaiting your Reply'] } },
+    { name: 'priority', default: true, choices: { Low: 1, Urgent: 4 } },
+    { name: 'source', default: true, choices: { Email: 1, Portal: 2, 'Feedback Widget': 9 } },
+    { name: 'product', default: true, choices: { Example: 10000021184, 365: 10000021185 } }
+  ]), { status: ['Open (ID: 2)', 'Waiting on Customer (ID: 6)'], priority: ['Low (ID: 1)', 'Urgent (ID: 4)'], source: ['Email (ID: 1)', 'Portal (ID: 2)', 'Feedback Widget (ID: 9)'], product: ['365 (ID: 10000021185)', 'Example (ID: 10000021184)'] });
+  // Without a usable code the labels stay, and the editor warns about rows without an id.
+  assert.deepEqual(freshFieldOptions([{ name: 'urgency', choices: ['Low', 'High'] }, { name: 'impact', choices: [] }]), { urgency: ['Low', 'High'] });
 });
 
 test('allowedValueLabels reads value, else name, trimmed and once, without disabled options', () => {

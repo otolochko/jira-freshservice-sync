@@ -790,3 +790,71 @@ test('warnings: a group or department written from Jira needs a numeric id in ev
     .map((w: { message: string }) => w.message).filter((message: string) => message.includes('group_id'));
   assert.deepEqual(cleared, ['1 option row of group_id (C) names no group, so that value clears the group of the ticket.']);
 });
+
+test('warnings: status, priority, urgency, impact, source and product values need their numeric code, in both directions', () => {
+  const of = (mapping: object, direction = 'BIDIRECTIONAL') => plain(collectWizardWarnings({ direction, statusMappings: [],
+    fieldMappings: [{ jiraField: 'customfield_1', freshField: 'urgency', direction: 'BIDIRECTIONAL', ...mapping }] },
+  [{ id: 'customfield_1', name: 'Severity', schema: { type: 'option' } }, { id: 'customfield_2', name: 'Level', schema: { type: 'number' } }], null))
+    .filter((w: { stage: string }) => w.stage === 'fields').map((w: { message: string }) => w.message);
+  const named = { valueMapping: [{ from: 'P1', to: 'High' }, { from: 'P2', to: 'Medium (ID: 2)' }] };
+
+  for (const [freshField, noun] of [['status', 'status'], ['Priority', 'priority'], ['urgency', 'urgency'], ['Impact', 'impact'], ['source', 'source'], ['product_id', 'product']]) {
+    assert.equal(of({ ...named, freshField }).length, 1, freshField);
+    assert.match(of({ ...named, freshField })[0], new RegExp(`takes a numeric Freshworks ${noun} id, but 1 option row has none \\(High\\), so those values fail the sync`));
+    assert.match(of({ freshField })[0], /has no option rows, so a Jira value that is a name fails the sync/);
+    assert.match(of({ valueMapping: [{ from: 'P2', to: 'X (ID: 2)' }], freshField, emptyFallback: 'High' })[0], /default or fallback value "High" has none/);
+    assert.deepEqual(of({ valueMapping: [{ from: 'P1', to: 'High (ID: 3)' }, { from: 'P2', to: '2' }], freshField, emptyFallback: 'P1', defaultValueOnCreate: '3' }), []);
+    assert.deepEqual(of({ ...named, freshField: 'custom_fields.' + freshField }), []);
+  }
+  assert.deepEqual(of({ ...named, freshField: 'product' }), [], 'a Freshservice custom field of that name takes its label');
+
+  // An empty cell clears only an `_id` field; normalizeFreshPayload rejects it for a code.
+  const empty = { valueMapping: [{ from: 'P3', to: '' }] };
+  assert.deepEqual(of(empty), ['1 option row of urgency (P3) names no urgency, so that value fails the sync.']);
+  assert.deepEqual(of({ ...empty, freshField: 'product_id' }), ['1 option row of product_id (P3) names no product, so that value clears the product of the ticket.']);
+  // Only '' becomes null: spaces fail the write of an `_id` field too.
+  assert.deepEqual(of({ freshField: 'product_id', valueMapping: [{ from: 'P3', to: '' }, { from: 'P4', to: ' ' }] }), [
+    '1 option row of product_id (P3) names no product, so that value clears the product of the ticket.',
+    '1 option row of product_id (P4) names no product, so that value fails the sync.']);
+
+  // Freshworks -> Jira only: nothing fails, but the code never matches a name, so Jira gets the number.
+  for (const oneWay of [(mapping: object) => of({ ...mapping, direction: 'FRESH_TO_JIRA' }), (mapping: object) => of(mapping, 'FRESH_TO_JIRA')]) {
+    assert.deepEqual(oneWay(named), ['Freshworks returns urgency as a numeric id, but 1 option row has none (High), so those rows never match: Jira gets the number, or nothing when it is a select without such an option. Open the field settings and pick each urgency from the list, as "Name (ID: 12)".']);
+    assert.match(oneWay({})[0], /its mapping to Severity has no option row with a Freshworks value: Jira gets the number, or nothing/);
+    assert.deepEqual(oneWay({ jiraField: 'customfield_2' }), [], 'a Jira number can hold the code');
+    assert.deepEqual(oneWay({ valueMapping: [{ from: 'P1', to: 'High (ID: 3)' }, { from: 'P3', to: '' }], emptyFallback: 'None' }), [], 'a fallback is a Jira value there');
+  }
+  // A row without a Jira value clears the Jira field, which only a Freshworks -> Jira write does.
+  const noJira = { valueMapping: [{ from: 'P1', to: 'High (ID: 3)' }, { from: '', to: 'Medium (ID: 2)' }] };
+  const clears = ['1 option row of urgency (Medium (ID: 2)) has no Jira value, so that value clears Severity in Jira.'];
+  assert.deepEqual(of(noJira), clears);
+  assert.deepEqual(of(noJira, 'FRESH_TO_JIRA'), clears);
+  assert.deepEqual(of(noJira, 'JIRA_TO_FRESH'), []);
+
+  // Jira status and priority do other things with an empty value or a number (jiraMappedStatus, jiraMappedPriority).
+  for (const jiraField of ['status', 'status.name']) assert.deepEqual(of({ ...noJira, jiraField, freshField: 'status' }), [], 'an empty Jira status makes no transition');
+  assert.match(of({ ...noJira, jiraField: 'priority', freshField: 'priority' })[0], /clears priority in Jira/);
+  for (const rows of [{}, named]) {
+    assert.match(of({ ...rows, jiraField: 'status.name', freshField: 'status' }, 'FRESH_TO_JIRA')[0], /: Jira has no status with that number, so the status change fails\./);
+    assert.match(of({ ...rows, jiraField: 'priority', freshField: 'priority' }, 'FRESH_TO_JIRA')[0], /: Jira reads the number as the id of one of its own priorities, which can be a different one\./);
+  }
+  assert.match(of({ valueMapping: [{ from: 'P1', to: '' }] }, 'FRESH_TO_JIRA')[0] ?? '', /no option row with a Freshworks value/, 'rows that name no Freshworks value are like none');
+
+  // A default or fallback passes through the rows: its code matches a Jira option that is a number.
+  const numbers = { valueMapping: [{ from: '1', to: '3' }, { from: '2', to: 'Medium (ID: 2)' }, { from: '3', to: 'Low (ID: 1)' }] };
+  assert.deepEqual(of({ ...numbers, emptyFallback: 'High (ID: 3)' }), ['The default or fallback value "High (ID: 3)" of urgency is read as the Jira value of the option row "3", so "Low (ID: 1)" is sent instead. Use the Jira value of the row for that urgency.']);
+  for (const emptyFallback of ['1', '3', 'Medium (ID: 2)']) assert.deepEqual(of({ ...numbers, emptyFallback }), [], emptyFallback);
+  assert.deepEqual(of({ valueMapping: [{ from: 'P1', to: 'High (ID: 3)' }, { from: '3', to: '1' }], emptyFallback: 'High (ID: 3)' }), [], 'an earlier row with the same value takes it first');
+  // '' is sent as it is: rejected for a code, null for an `_id` field. A fallback the engine never reads is not checked.
+  const good = { valueMapping: [{ from: 'P1', to: 'High (ID: 3)' }] };
+  for (const value of [{ emptyFallback: '' }, { defaultValueOnCreate: '' }]) {
+    assert.match(of({ ...good, ...value })[0] ?? '', /^urgency has an empty default or fallback value, which Freshworks rejects/);
+    assert.deepEqual(of({ ...good, ...value, freshField: 'product_id' }), []);
+    assert.deepEqual(of({ ...good, ...value }, 'FRESH_TO_JIRA'), []);
+  }
+  assert.deepEqual(of({ ...good, syncOnUpdate: false, defaultValueOnCreate: '3', emptyFallback: 'Low' }), []);
+  assert.equal(of({ ...good, syncOnUpdate: false, emptyFallback: 'Low' }).length, 1);
+
+  assert.deepEqual(of({ ...named, direction: 'FRESH_TO_JIRA' }, 'JIRA_TO_FRESH'), [], 'a mapping against the rule direction never runs');
+  assert.deepEqual(of({ ...named, direction: 'JIRA_TO_FRESH' }, 'FRESH_TO_JIRA'), []);
+});

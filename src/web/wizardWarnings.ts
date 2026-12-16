@@ -80,13 +80,13 @@ const freshStandard = (field: string | undefined): string | null => {
   const key = String(field ?? '').trim().toLowerCase();
   return key === 'status' ? 'status' : key === 'responder_id' || key === 'responderid' ? 'responder_id' : null;
 };
-/**
- * The Freshworks field with a catalogue of ids the editor loads (groups, departments) that a mapping names, as
- * classifyFreshField reads it, else null. Freshworks takes only a numeric id there.
- */
-export function freshIdField(field: string | undefined): 'group_id' | 'department_id' | null {
-  const key = String(field ?? '').trim().toLowerCase();
-  return key === 'group_id' || key === 'groupid' ? 'group_id' : key === 'department_id' || key === 'departmentid' ? 'department_id' : null;
+/** The Freshworks fields with a numeric id or code (normalizeFreshPayload) whose names the editor loads, and what one value is called. */
+const FRESH_ID_FIELDS = { group_id: 'group', department_id: 'department', product_id: 'product', status: 'status', priority: 'priority', urgency: 'urgency', impact: 'impact', source: 'source' };
+export type FreshIdField = keyof typeof FRESH_ID_FIELDS;
+/** The field of `FRESH_ID_FIELDS` a mapping names, as classifyFreshField reads it, else null. Freshworks takes and returns only a number there. */
+export function freshIdField(field: string | undefined): FreshIdField | null {
+  const key = String(field ?? '').trim().toLowerCase().replace(/^(group|department)id$/, '$1_id');
+  return Object.hasOwn(FRESH_ID_FIELDS, key) ? key as FreshIdField : null;
 }
 /**
  * The numeric id of a value as normalizeFreshPayload (freshPayload.ts) reads it: `12` or `Name (ID: 12)`; '' without one
@@ -149,7 +149,7 @@ function unusedRows(
  * The warnings for a rule: Jira field types a Freshworks -> Jira mapping writes only in part, required Jira create fields a
  * Freshworks -> Jira create leaves empty (only when the create screen is known), status and priority rows that are never
  * used, the status of new Freshworks tickets, Freshworks statuses that never reach Jira, a labels <-> tags filter without a
- * mapping to apply to, and group or department values without the numeric id Freshworks needs. `jiraFields` is the field catalogue with schema (a field without one
+ * mapping to apply to, and option values without the numeric id Freshworks uses for the field (`freshIdField`). `jiraFields` is the field catalogue with schema (a field without one
  * is skipped); `createMeta` the create screen of the rule's issue type, or null while unknown; `freshStatuses` the statuses of the
  * Freshworks connection, empty while they are not loaded (then no status is reported as uncovered).
  */
@@ -241,36 +241,69 @@ export function collectWizardWarnings(rule: WarningRule, jiraFields: WarningJira
     warnings.push({ stage: 'features', message: 'The labels ⟷ tags filter has no effect: the rule has no field mapping between Jira labels and Freshworks tags. Add one under Field mappings, or turn the filter off.' });
   }
 
-  // f. A group or department is written as a numeric id; a name without one fails the write (normalizeFreshPayload).
-  if (direction !== 'FRESH_TO_JIRA') {
-    for (const mapping of fieldMappings) {
-      const idField = freshIdField(mapping.freshField);
-      if (!idField || mapping.direction === 'FRESH_TO_JIRA' || (mapping.syncOnCreate === false && mapping.syncOnUpdate === false)) continue;
-      const source = jiraFields.find(f => f.id === jiraTarget(mapping.jiraField));
-      const rows = (mapping.valueMapping || []).filter(row => !blank(row.from) || !blank(row.to));
-      const noun = idField === 'group_id' ? 'group' : 'department';
-      // A default or fallback goes through the same rows: it needs an id itself or a row for its name (applyValueMapping).
-      const fallbacks = new Set([mapping.syncOnCreate === false ? '' : mapping.defaultValueOnCreate, mapping.emptyFallback]
-        .filter(value => !blank(value)).map(value => String(value).trim()));
-      for (const value of fallbacks) {
-        if (freshIdOf(value) || rows.some(row => optionKey(row.from) === optionKey(value) || (hasLabelledId(row.to) && optionKey(row.to) === optionKey(value)))) continue;
-        warnings.push({ stage: 'fields', message: `${idField} takes a numeric Freshworks ${noun} id, but its default or fallback value "${value}" has none and no option row maps it, so the sync fails when ${source?.name || mapping.jiraField || 'the Jira field'} is empty. Add a row for it, or use a ${noun} id.` });
-      }
-      if (rows.length === 0) {
-        if (source?.schema?.type === 'number') continue;
-        warnings.push({ stage: 'fields', message: `${idField} takes a numeric Freshworks ${noun} id, but its mapping from ${source?.name || mapping.jiraField || 'the Jira field'} has no option rows, so a Jira value that is a name fails the sync. Open the field settings and add a row per ${noun}.` });
+  // f. A group, department, product, status, priority, urgency, impact or source is a number in Freshworks: a name fails
+  // the write (normalizeFreshPayload) and never matches what Freshworks returns (applyValueMapping).
+  for (const mapping of fieldMappings) {
+    const idField = freshIdField(mapping.freshField);
+    if (!idField || (mapping.syncOnCreate === false && mapping.syncOnUpdate === false)) continue;
+    const toFresh = direction !== 'FRESH_TO_JIRA' && mapping.direction !== 'FRESH_TO_JIRA';
+    if (!toFresh && (direction === 'JIRA_TO_FRESH' || mapping.direction === 'JIRA_TO_FRESH')) continue;
+    const target = jiraTarget(mapping.jiraField);
+    const jiraField = jiraFields.find(f => f.id === target);
+    const jiraName = jiraField?.name || mapping.jiraField || 'the Jira field';
+    const rows = (mapping.valueMapping || []).filter(row => !blank(row.from) || !blank(row.to));
+    const noun = FRESH_ID_FIELDS[idField];
+    // What Freshworks -> Jira does with a number no row maps (jiraMappedStatus, jiraMappedPriority, shapeJiraFieldValue).
+    const unmapped = target === 'status' ? 'Jira has no status with that number, so the status change fails'
+      : target === 'priority' ? 'Jira reads the number as the id of one of its own priorities, which can be a different one'
+      : 'Jira gets the number, or nothing when it is a select without such an option';
+    // A default or fallback goes through the same rows: it needs an id itself or a row for its name (applyValueMapping).
+    // The engine reads the fallback only on an update or without a default on create.
+    const fallbacks = toFresh ? [mapping.syncOnCreate === false ? undefined : mapping.defaultValueOnCreate,
+      mapping.syncOnUpdate === false && mapping.defaultValueOnCreate !== undefined ? undefined : mapping.emptyFallback].filter(value => value !== undefined && value !== null) : [];
+    if (!idField.endsWith('_id') && fallbacks.some(blank)) {
+      warnings.push({ stage: 'fields', message: `${idField} has an empty default or fallback value, which Freshworks rejects, so the sync fails when ${jiraName} is empty. Open the field settings and save them to remove it.` });
+    }
+    for (const value of new Set(fallbacks.filter(value => !blank(value)).map(value => String(value).trim()))) {
+      if (hasLabelledId(value) && freshIdOf(value)) {
+        // Its name and its id also match the Jira value of a row (Jira options `1`-`3`); a bare number can be meant as that Jira value.
+        const taken = rows.find(row => [optionKey(value), freshIdOf(value)].includes(optionKey(row.from)) || String(row.to ?? '').trim().toLowerCase() === value.toLowerCase());
+        if (taken && freshIdOf(sentToFresh(taken)) !== freshIdOf(value)) {
+          warnings.push({ stage: 'fields', message: `The default or fallback value "${value}" of ${idField} is read as the Jira value of the option row "${String(taken.from).trim()}", so "${String(sentToFresh(taken) ?? '').trim()}" is sent instead. Use the Jira value of the row for that ${noun}.` });
+        }
         continue;
       }
-      // An empty cell is sent as null (normalizeFreshPayload): it clears the field instead of failing.
-      const cleared = rows.filter(row => blank(sentToFresh(row))).map(row => String(row.from).trim());
-      if (cleared.length > 0) {
-        warnings.push({ stage: 'fields', message: `${cleared.length === 1 ? '1 option row' : cleared.length + ' option rows'} of ${idField} (${cleared.slice(0, 5).join(', ')}${cleared.length > 5 ? `, and ${cleared.length - 5} more` : ''}) ${cleared.length === 1 ? 'names' : 'name'} no ${noun}, so ${cleared.length === 1 ? 'that value clears' : 'those values clear'} the ${noun} of the ticket.` });
-      }
-      const missing = rows.map(sentToFresh).filter(value => !blank(value) && !freshIdOf(value)).map(value => String(value).trim());
-      if (missing.length === 0) continue;
-      const names = missing.slice(0, 5).join(', ') + (missing.length > 5 ? `, and ${missing.length - 5} more` : '');
-      warnings.push({ stage: 'fields', message: `${idField} takes a numeric Freshworks ${noun} id, but ${missing.length === 1 ? '1 option row has' : missing.length + ' option rows have'} none (${names}), so those values fail the sync. Open the field settings and pick each ${noun} from the list, as "Name (ID: 12)".` });
+      if (freshIdOf(value) || rows.some(row => optionKey(row.from) === optionKey(value) || (hasLabelledId(row.to) && optionKey(row.to) === optionKey(value)))) continue;
+      warnings.push({ stage: 'fields', message: `${idField} takes a numeric Freshworks ${noun} id, but its default or fallback value "${value}" has none and no option row maps it, so the sync fails when ${jiraName} is empty. Add a row for it, or use a Jira value that a row maps.` });
     }
+    if (rows.length === 0 || (!toFresh && rows.every(row => blank(sentToFresh(row))))) {
+      if (jiraField?.schema?.type === 'number') continue;
+      warnings.push({ stage: 'fields', message: toFresh
+        ? `${idField} takes a numeric Freshworks ${noun} id, but its mapping from ${jiraName} has no option rows, so a Jira value that is a name fails the sync. Open the field settings and add a row per ${noun}.`
+        : `Freshworks returns ${idField} as a numeric id, and its mapping to ${jiraName} has no option row with a Freshworks value: ${unmapped}. Open the field settings and add a row per ${noun}.` });
+      continue;
+    }
+    // An empty cell clears an `_id` field (normalizeFreshPayload sends null for '') and fails the write of any other, as spaces do.
+    for (const clears of toFresh ? [true, false] : []) {
+      const empty = rows.filter(row => blank(sentToFresh(row)) && (idField.endsWith('_id') && String(sentToFresh(row) ?? '') === '') === clears).map(row => String(row.from).trim());
+      if (empty.length === 0) continue;
+      const one = empty.length === 1;
+      const effect = clears ? `${one ? 'that value clears' : 'those values clear'} the ${noun} of the ticket` : `${one ? 'that value fails' : 'those values fail'} the sync`;
+      warnings.push({ stage: 'fields', message: `${one ? '1 option row' : empty.length + ' option rows'} of ${idField} (${empty.slice(0, 5).join(', ')}${empty.length > 5 ? `, and ${empty.length - 5} more` : ''}) ${one ? 'names' : 'name'} no ${noun}, so ${effect}.` });
+    }
+    // A row without a Jira value writes an empty value to Jira (applyValueMapping); an empty status makes no transition.
+    const clearing = target !== 'status' && direction !== 'JIRA_TO_FRESH' && mapping.direction !== 'JIRA_TO_FRESH' ? rows.filter(row => blank(row.from) && freshIdOf(row.to)).map(row => String(row.to).trim()) : [];
+    if (clearing.length > 0) {
+      const one = clearing.length === 1;
+      warnings.push({ stage: 'fields', message: `${one ? '1 option row' : clearing.length + ' option rows'} of ${idField} (${clearing.slice(0, 5).join(', ')}${clearing.length > 5 ? `, and ${clearing.length - 5} more` : ''}) ${one ? 'has' : 'have'} no Jira value, so ${one ? 'that value clears' : 'those values clear'} ${jiraName} in Jira.` });
+    }
+    const missing = rows.map(sentToFresh).filter(value => !blank(value) && !freshIdOf(value)).map(value => String(value).trim());
+    if (missing.length === 0) continue;
+    const without = `${missing.length === 1 ? '1 option row has' : missing.length + ' option rows have'} none (${missing.slice(0, 5).join(', ')}${missing.length > 5 ? `, and ${missing.length - 5} more` : ''})`;
+    warnings.push({ stage: 'fields', message: (toFresh
+      ? `${idField} takes a numeric Freshworks ${noun} id, but ${without}, so those values fail the sync.`
+      : `Freshworks returns ${idField} as a numeric id, but ${without}, so those rows never match: ${unmapped}.`)
+      + ` Open the field settings and pick each ${noun} from the list, as "Name (ID: 12)".` });
   }
   return warnings;
 }

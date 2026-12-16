@@ -2610,31 +2610,56 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
     or `DENY`) while no field mapping, in any direction, pairs Jira `labels` or `fields.labels` with Freshworks `tags`;
     the filter then has no effect. The module keeps its own copy of the predicate, so a change to `isLabelTagMapping`
     updates it in the same change.
-  - **Group and department ids** (`normalizeFreshPayload` in `freshPayload.ts`, `applyValueMapping` in
-    `fieldMappers.ts`): a mapping that writes Jira → Freshworks into `group_id` or `department_id` and has no option
-    rows (unless the Jira field is a number), or a row whose value sent to Freshworks has no id. The sent side is `to`,
-    unless only `from` has the `Name (ID: 12)` form: `applyValueMapping` does not read a bare number in `from` as an id
-    (it is a Jira value). `freshIdOf` reads an id as `normalizeFreshPayload` does: `12` or `Name (ID: 12)`, a positive
-    safe integer. A default or fallback value without an id that no row maps is reported too, and a row with an empty
-    sent side is reported as clearing the field (`normalizeFreshPayload` sends `null`), not as failing.
+  - **Numeric ids and codes** (`normalizeFreshPayload` in `freshPayload.ts`, `applyValueMapping` in
+    `fieldMappers.ts`): a mapping of a `freshIdField` (`group_id`, `department_id`, `product_id`, `status`, `priority`,
+    `source`, `urgency`, `impact`; JFSHD-198) that has no option rows (unless the Jira field is a number), or a row whose Freshworks side has
+    no id. The Freshworks side is `to`, unless only `from` has the `Name (ID: 12)` form: `applyValueMapping` does not read
+    a bare number in `from` as an id (it is a Jira value). `freshIdOf` reads an id as `normalizeFreshPayload` does: `12`
+    or `Name (ID: 12)`, a positive safe integer. Jira → Freshworks such a value fails the sync; in a mapping that only
+    reads Freshworks → Jira the row never matches and Jira gets the number: a select without such an option is left
+    out of the write, a status transition fails (`No Jira transition to status 3`), and a priority is set by that number
+    as a Jira priority id. Rows that all lack a Freshworks value count as no rows there. Whenever Freshworks → Jira runs,
+    a row without a Jira value is reported, because it clears the Jira field; not for the Jira status, which it leaves
+    unchanged. Only for Jira → Freshworks: a default or fallback value (one the engine can reach) is reported when it has no
+    id and no row maps it, when it is `''` for a field that is not an `_id`, and when it has the `Name (ID: 3)` form but a
+    row with that name or number as its Jira value takes it; a row with an empty Freshworks side is reported as
+    clearing an `_id` field (`normalizeFreshPayload` sends `null` for `''`) and as failing for the other fields (`''`
+    is rejected). Spaces are rejected for every field; the field settings save them as `''`.
 - **Rule (form field names are not ticket keys):** the Freshworks form field catalogue names some built-in fields
   differently from the ticket (`group` → `group_id`, `department`, `agent`, `requester`, `ticket_type`, `company`,
   `product`). The editor turns them into ticket keys with `freshTicketKey` (`src/web/parts/wizard/catalogues.ts`) for
   the field picker and the trigger filters, and corrects the rows of an opened rule when the fields load (an unsaved
   change the operator is told about). It never renames a field the server marks `custom`, and the server never renames
   a stored or posted mapping: Freshservice custom fields have no `cf_` prefix, so `product` can be a custom field, and
-  only the catalogue tells them apart. A group or department is offered as `Name (ID: 12)`; a row that holds only a
-  name gets the id when exactly one entry has that name, never by guessing between two. The first row that matches a
-  Jira value wins, and `applyValueMapping` also matches it against the name in `Name (ID: 12)`: with
-  `Network → Infrastructure (ID: 12)` above `Infrastructure → Platform (ID: 13)`, the Jira value `Infrastructure` would
-  go to 12. `completeFreshIds` (`mappings.ts`) writes the bare `12` in such an earlier row. A rule built outside the
-  editor must do the same.
+  only the catalogue tells them apart.
   - **Why:** a mapping saved with `group` was sent as `custom_fields.group`, so every Jira → Freshworks create or
     update failed with HTTP 400 (`invalid_field`); Freshworks → Jira the ticket has no such key, so the empty fallback
     was written to Jira whatever the ticket's group was.
-  - **Known remainders:** a rule created through the API or a configuration file with a form field name fails until it
-    is corrected there or opened and saved in the editor. Responder, requester, company and product values get no id
-    help or warning.
+  - **Known remainder:** a rule created through the API or a configuration file with a form field name fails until it is
+    corrected there or opened and saved in the editor.
+- **Rule (option rows hold the number):** a value of a `freshIdField` is offered as `Name (ID: 12)`; a row that holds only
+  a name gets the id when exactly one entry has that name, never by guessing between two. Groups and departments come
+  from their own lists; the codes of `status`, `priority`, `urgency`, `impact`, `source` and `product` come from the form
+  field's choices (`freshFieldOptions` in `autoMapping.ts`). Their shape, read from both sandboxes on 2026-12-16:
+  Freshservice `[{ "id": 3, "value": "High" }]`, Freshdesk `{ "Email": 1 }` (label to code) and, for `status` only,
+  `{ "2": ["Open", "Open"] }` (code to agent and customer label). The first row that matches a Jira value wins, and `applyValueMapping` also matches it against the name in `Name (ID: 12)`: with
+  `Network → Infrastructure (ID: 12)` above `Infrastructure → Platform (ID: 13)`, the Jira value `Infrastructure` would
+  go to 12. The id in the parentheses matches as well, and Freshworks → Jira the id a ticket holds matches a row's Jira
+  value. Codes are small, so this happens whenever the Jira options are numbers: with `1 → High (ID: 3)` above
+  `3 → Low (ID: 1)`, the Jira value `3` would go to High and the code `1` would return as `1`, with no error.
+  `completeFreshIds` (`mappings.ts`) writes the bare number in such an earlier row, which matches only its own value. A
+  rule built outside the editor must do the same.
+  - **Why:** an option saved as `High` failed every Jira → Freshworks write that used it, with the whole create or update
+    of the record, and Freshworks → Jira passed on `3`, not `High`.
+  - **Known remainders:** responder, requester and company values get no id help or warning. The rule preview compares the
+    mapped value as written in the row, so it lists `High (ID: 3)` as a change of a ticket that already holds `3`. A Jira
+    option id in `from` (`P1 (ID: 10257)`) is read as the Freshworks id when `to` has none, and such a row gets no
+    collision handling: use the plain option name for these fields.
+  - **Check:** `src/tests/dashboardWizardAdvanced.test.ts` (options with codes, names completed, every assignment of
+    codes 1-3 to Jira options `1`-`3` in both directions), `src/tests/dashboardWizardDraft.test.ts` (warnings),
+    `src/tests/standardFields.test.ts` (the engine, both directions per field), `src/tests/oneWayMappingClaims.test.ts`
+    (status and priority rows with codes on a linked pair, no echo), `src/tests/autoMapping.test.ts` (choice
+    shapes).
 - **Why:** a warning that disagrees with the engine is worse than none. A missing one lets a rule fail every Freshworks
   → Jira create or update with HTTP 400; a wrong one teaches operators to ignore the list or to "fix" a correct
   many-to-one status matrix.
