@@ -12,6 +12,7 @@
     "build:web": "tsc --noEmit -p src/web/tsconfig.json && node scripts/build-web.mjs",
     "dev:web": "node scripts/build-web.mjs --watch",
     "start": "node dist/server.js",
+    "docker:up": "APP_BUILD=$(git describe --tags --always --dirty) docker compose up -d --build",
     "dev": "tsx watch src/server.ts",
     "lint": "eslint .",
     "test": "npm run build && node --test dist/tests/*.test.js && node --test scripts/*.test.mjs",

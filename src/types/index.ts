@@ -841,6 +841,10 @@ export interface MaintenanceState {
 export interface HealthReport {
   status: 'ok' | 'degraded' | 'error';
   checkedAt: string;
+  /** Version from package.json. */
+  version: string;
+  /** `git describe` of the build (APP_BUILD), null when the build did not set it. */
+  build: string | null;
   uptimeSeconds: number;
   problems: HealthProblem[];
   database: { ok: boolean; sizeBytes: number | null; walBytes: number | null };

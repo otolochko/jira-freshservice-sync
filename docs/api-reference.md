@@ -227,6 +227,8 @@ Detailed, read-only health evaluation. Requires the management token (Bearer or 
 {
   "status": "degraded",
   "checkedAt": "2026-11-05T14:30:00.000Z",
+  "version": "2.0.0",
+  "build": "v2.0.0-14-g4dfea75",
   "uptimeSeconds": 12485.4,
   "problems": [{ "area": "queue", "message": "1 failed queue job needs attention" }],
   "database": { "ok": true, "sizeBytes": 50331648, "walBytes": 4120032 },
@@ -240,6 +242,8 @@ Detailed, read-only health evaluation. Requires the management token (Bearer or 
 ```
 
 Problems are reported only for enabled integrations that have both connections and are inside their operating schedule (polling does not run outside it), and only for the directions the rule still polls: a polling `lastError`, or no completed cycle for `max(3 x pollingIntervalSeconds, 600)` seconds; FAILED queue jobs; the oldest due PENDING job waiting more than 900 s (jobs of a rate-limited site are parked until its pause ends, so they are not due); and, when backups are enabled, a backup error or no backup for `2 x intervalHours` (or none at all after 30 minutes of uptime). `database.sizeBytes` is the SQLite file size from `page_count x page_size`; `database.walBytes` is the size of the `-wal` file (null for an in-memory database or when it does not exist). Any problem yields `degraded`. `rateLimits` lists the connections held back by a provider rate limit (an HTTP 429, or a Freshworks window whose budget the headers reported as used up), same-site siblings included; a pause alone is not a problem. Each integration row whose stored configuration cannot be parsed is one `rules` problem, whether the rule is enabled or not and also while sync is paused: `Rule "<name>" (<id>) has invalid configuration; polling and sync skip it. Restore the database from a backup to keep its synced pairs, or delete the rule on the Sync rules tab (its pairs are forgotten)`. Saved alert destinations that cannot be read (setting `notification_config` encrypted while `SETTINGS_ENCRYPTION_KEY` is not set, or not valid) are one `alerts` problem, also while sync is paused, with the fixed text of [`GET /api/notifications`](#saved-failure-alert-notifications) (`Alert destinations cannot be read, so no failure alert is sent: …`). Each problem is `{ area, message }` with `area` one of `database`, `queue`, `polling`, `backups`, `rules`, `alerts`; the dashboard uses it to link to the tab where the operator can act (`rules` opens Sync rules, `alerts` opens Notifications).
+
+`version` is the version in `package.json`. `build` is the `git describe --tags --always --dirty` text the image was built with (build argument `APP_BUILD`; the tag for a release image), or `null` when the build did not set it. The public `GET /api/health` does not return them.
 
 `maintenance` is the [maintenance pause](#get-apisettingsmaintenance) (`{ paused: false, since: null, resumedAt: null }` in a `503` answer). While paused, polling and the queue wait on purpose: the `polling` rows keep their data with `stale: false` and raise no problem (not even a recorded `lastError`), and the oldest due job raises none however long it waits; `queue.oldestDueAgeSeconds` stays the raw age, and FAILED jobs, backups, the alert destinations and the database are still checked. The pause itself is not a problem, so it alone leaves `status` at `ok`. After a resume, polling staleness counts from `resumedAt` when that is later than `lastCompletedAt`, and the oldest due job counts as waiting at most since `resumedAt`, so the backlog has the usual 900 s to drain.
 

@@ -87,7 +87,7 @@ const METHODS = [
   'wizardPayload', 'wizardRequestError', 'wizardSnapshot', 'zoomTopology',
 ];
 const GETTERS = [
-  'activeSweepOptions', 'adminAuditEmptyText', 'adminAuditFiltersActive', 'adminAuditRangeInvalid', 'adminAuditSummary', 'attentionGroups', 'closedSweepOptions', 'currentTabTitle', 'directionShare', 'enabledRules', 'filteredIntegrations', 'freshConnections', 'freshCustomFieldOptions', 'groupedRuns', 'hasFinishedMigrationTasks', 'hasRequiredConnections', 'healthDotClass',
+  'activeSweepOptions', 'adminAuditEmptyText', 'adminAuditFiltersActive', 'adminAuditRangeInvalid', 'adminAuditSummary', 'appBuild', 'attentionGroups', 'closedSweepOptions', 'currentTabTitle', 'directionShare', 'enabledRules', 'filteredIntegrations', 'freshConnections', 'freshCustomFieldOptions', 'groupedRuns', 'hasFinishedMigrationTasks', 'hasRequiredConnections', 'healthDotClass',
   'healthLabel', 'healthMetrics', 'healthState', 'inboxCount', 'jiraConnections', 'jiraCustomFieldOptions', 'linkFormRules', 'linksRangeLabel',
   'logFilters', 'logFiltersActive', 'logIntegrationMissing', 'logQuery', 'logsEmptyText', 'logsOlderLabel', 'logsRangeInvalid', 'logsSummary', 'maintenancePaused',
   'maintenanceSince', 'manualSyncIntegrations', 'manualSyncRuleUnavailable', 'migrationInProgress', 'migrationTask', 'migrationTaskDiagnostics', 'migrationTaskErrors', 'moreNavActive', 'notificationBusy', 'notificationEditingRecord', 'notificationRoutingHint', 'notificationRuleOptions', 'notificationSettingsDirty', 'notificationWebhookHint',

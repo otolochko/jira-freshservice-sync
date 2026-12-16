@@ -9,6 +9,7 @@ This document provides a reference for the command-line scripts, verification su
   - [npm run build](#npm-run-build)
   - [npm start](#npm-start)
   - [npm run dev](#npm-run-dev)
+  - [npm run docker:up](#npm-run-dockerup)
   - [npm run lint](#npm-run-lint)
   - [npm test](#npm-test)
   - [npm run test:browser](#npm-run-testbrowser)
@@ -44,6 +45,7 @@ The `package.json` scripts automate the build, development, execution, and testi
     "build:web": "tsc --noEmit -p src/web/tsconfig.json && node scripts/build-web.mjs",
     "dev:web": "node scripts/build-web.mjs --watch",
     "start": "node dist/server.js",
+    "docker:up": "APP_BUILD=$(git describe --tags --always --dirty) docker compose up -d --build",
     "dev": "tsx watch src/server.ts",
     "lint": "eslint .",
     "test": "npm run build && node --test dist/tests/*.test.js && node --test scripts/*.test.mjs",
@@ -91,6 +93,10 @@ The `package.json` scripts automate the build, development, execution, and testi
   - Utilizes [`tsx`](https://github.com/privatenumber/tsx) (powered by esbuild) to execute TypeScript directly without a manual compilation step.
   - The `watch` flag monitors the filesystem for changes in `src/` and restarts the Fastify server upon file modifications.
   - Formats terminal logs with colored, human-readable output using `pino-pretty`.
+
+### `npm run docker:up`
+- **Command**: `APP_BUILD=$(git describe --tags --always --dirty) docker compose up -d --build`
+- **Description**: Builds the image from the current checkout and starts it, recording the build (`v2.0.0`, `v2.0.0-14-g4dfea75`, with `-dirty` for uncommitted changes). The dashboard, `GET /api/health/details` and the startup log show it. A plain `docker compose up -d --build` works too, but the version then reads `v2.0.0 (unknown build)`.
 
 ### `npm run lint`
 - **Command**: `eslint .`
