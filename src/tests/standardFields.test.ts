@@ -91,3 +91,19 @@ test('a group mapping with ids in its option rows writes the id and reads it bac
   assert.deepEqual(mapCustomFieldsFreshToJira(rule, { group_id: 101 } as any).custom, { customfield_1: 'Support Team A' });
   assert.deepEqual(mapCustomFieldsFreshToJira(rule, { group_id: null } as any).custom, { customfield_1: 'Support Team B' });
 });
+
+for (const { field, name, id } of [{ field: 'status', name: 'On hold', id: 6 }, { field: 'priority', name: 'Urgent', id: 4 }, { field: 'urgency', name: 'High', id: 3 }, { field: 'impact', name: 'High', id: 3 },
+  { field: 'source', name: 'Phone', id: 3 }, { field: 'product_id', name: 'Example', id: 10000021184 }]) {
+  test(`a ${field} mapping with codes in its option rows writes the code and reads it back as the Jira option`, () => {
+    const rule = (to: string) => ({ fieldMappings: [{ jiraField: 'customfield_1', freshField: field, direction: 'BIDIRECTIONAL', defaultValueOnCreate: name,
+      valueMapping: [{ from: name, to }] }] }) as any;
+    const written = (to: string, value: unknown) => normalizeFreshPayload(mapCustomFieldsJiraToFresh(rule(to), { customfield_1: value } as any, true).standard);
+    const coded = `${name} (ID: ${id})`;
+    assert.deepEqual(written(coded, { value: name }), { [field]: id });
+    assert.deepEqual(written(coded, null), { [field]: id }, 'the default value passes through the row');
+    assert.deepEqual(mapCustomFieldsFreshToJira(rule(coded), { [field]: id } as any).custom, { customfield_1: name });
+    // What the rule editor saved before JFSHD-198 and warns about now.
+    assert.throws(() => written(name, { value: name }), /requires a positive integer ID or code/);
+    assert.deepEqual(mapCustomFieldsFreshToJira(rule(name), { [field]: id } as any).custom, { customfield_1: id });
+  });
+}

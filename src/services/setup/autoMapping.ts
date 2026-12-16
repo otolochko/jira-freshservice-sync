@@ -67,14 +67,49 @@ export function choiceLabels(choices: unknown): string[] {
 }
 
 /**
+ * The choices of a Freshworks field whose value is a numeric code, as code -> label in the provider's order: Freshservice
+ * `[{ id, value }]`; Freshdesk `{ "<label>": code }` (priority, source, product) or `{ "<id>": [agentLabel, customerLabel] }`
+ * (status, the agent label is used); `[[id, label]]` or `{ "<id>": label }`. Only positive integer codes with a label are
+ * kept, each once.
+ */
+function codedChoices(choices: unknown): Map<number, string> {
+  const entries: Array<[unknown, unknown[]]> = [];
+  if (Array.isArray(choices)) {
+    for (const item of choices) {
+      if (Array.isArray(item)) entries.push([item[0], item.slice(1)]);
+      else if (item && typeof item === 'object') {
+        const record = item as Record<string, unknown>;
+        entries.push([record.id, ['value', 'label', 'name'].map(key => record[key])]);
+      }
+    }
+  } else if (choices && typeof choices === 'object') {
+    for (const [key, value] of Object.entries(choices)) entries.push(typeof value === 'number' ? [value, [key]] : [key, Array.isArray(value) ? value : [value]]);
+  }
+  const coded = new Map<number, string>();
+  for (const [rawId, labels] of entries) {
+    const id = typeof rawId === 'string' && /^\d+$/.test(rawId.trim()) ? Number(rawId) : rawId;
+    const name = labels.find((label): label is string => typeof label === 'string' && label.trim().length > 0);
+    if (typeof id !== 'number' || !Number.isSafeInteger(id) || id < 1 || name === undefined || coded.has(id)) continue;
+    coded.set(id, name.trim());
+  }
+  return coded;
+}
+
+/** Built-in form fields the rule editor maps by the code of their choices (`freshIdField` in wizardWarnings.ts): Freshworks takes and returns the code, never the label. */
+const CODED_FIELDS = ['status', 'priority', 'urgency', 'impact', 'source', 'product'];
+
+/**
  * The option labels of each Freshworks ticket field with choices (`choiceLabels`, each once), by field name, for the
- * rule editor's value mapping pickers (JFSHD-117). Fields without a name or without labels are left out.
+ * rule editor's value mapping pickers (JFSHD-117); a field of `CODED_FIELDS` gives `Label (ID: code)` (JFSHD-198). Fields
+ * without a name or without labels are left out.
  */
 export function freshFieldOptions(fields: unknown): Record<string, string[]> {
   const options: Record<string, string[]> = {};
   for (const field of Array.isArray(fields) ? fields : []) {
     const name = typeof field?.name === 'string' ? field.name : '';
-    const labels = [...new Set(choiceLabels(field?.choices).map(label => label.trim()))];
+    const coded = CODED_FIELDS.includes(name) && !isFreshCustom(field)
+      ? [...codedChoices(field.choices)].map(([id, label]) => `${label} (ID: ${id})`) : [];
+    const labels = coded.length ? coded : [...new Set(choiceLabels(field?.choices).map(label => label.trim()))];
     if (name && labels.length) options[name] = labels;
   }
   return options;
@@ -94,34 +129,10 @@ export function allowedValueLabels(allowedValues: unknown): string[] {
   return [...labels];
 }
 
-/**
- * Statuses offered by the Freshworks `status` ticket field, sorted by code: Freshservice `[{ id, value }]`,
- * Freshdesk `{ "<id>": [agentLabel, customerLabel] }` (the agent label is used), `[[id, label]]` or `{ "<id>": label }`.
- * Only positive integer codes with a label are kept, each once; `[]` when the field is absent.
- */
+/** Statuses offered by the Freshworks `status` ticket field (`codedChoices`), sorted by code; `[]` when the field is absent. */
 export function freshStatusChoices(fields: unknown): Array<{ id: number; name: string }> {
   const field = Array.isArray(fields) ? fields.find(item => item?.name === 'status') : undefined;
-  const choices: unknown = field?.choices;
-  const entries: Array<[unknown, unknown]> = [];
-  if (Array.isArray(choices)) {
-    for (const item of choices) {
-      if (Array.isArray(item)) entries.push([item[0], item.slice(1)]);
-      else if (item && typeof item === 'object') {
-        const record = item as Record<string, unknown>;
-        entries.push([record.id, ['value', 'label', 'name'].map(key => record[key])]);
-      }
-    }
-  } else if (choices && typeof choices === 'object') {
-    for (const [id, value] of Object.entries(choices)) entries.push([id, Array.isArray(value) ? value : [value]]);
-  }
-  const statuses = new Map<number, string>();
-  for (const [rawId, labels] of entries) {
-    const id = typeof rawId === 'string' && /^\d+$/.test(rawId.trim()) ? Number(rawId) : rawId;
-    const name = (labels as unknown[]).find((label): label is string => typeof label === 'string' && label.trim().length > 0);
-    if (typeof id !== 'number' || !Number.isSafeInteger(id) || id < 1 || name === undefined || statuses.has(id)) continue;
-    statuses.set(id, name.trim());
-  }
-  return [...statuses].sort((a, b) => a[0] - b[0]).map(([id, name]) => ({ id, name }));
+  return [...codedChoices(field?.choices)].sort((a, b) => a[0] - b[0]).map(([id, name]) => ({ id, name }));
 }
 
 const freshLabel = (field: any): string => String(field?.label || field?.name || '');

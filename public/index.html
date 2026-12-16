@@ -5297,7 +5297,7 @@
             x-text="(valueMappingOptions('jira').length ? valueMappingOptions('jira').length + ' Jira options' : 'No Jira options loaded (only fields on the issue type\'s create screen list them)')
               + ' · ' + (valueMappingOptions('fresh').length ? valueMappingOptions('fresh').length + ' ' + wizardFreshName + ' choices' : 'no ' + wizardFreshName + ' choices loaded')
               + '. Type any other value.'"></p>
-          <p x-show="selectedFreshIdField && freshListsTruncated.includes(selectedFreshIdField === 'group_id' ? 'groups' : 'departments')" x-cloak
+          <p x-show="(selectedFreshIdField === 'group_id' && freshListsTruncated.includes('groups')) || (selectedFreshIdField === 'department_id' && freshListsTruncated.includes('departments'))" x-cloak
             class="text-[11px] text-amber-400">Only the first 5,000 are listed; type any other as Name (ID: 12).</p>
 
           <template x-for="sd in [{ side: 'jira', label: 'Jira options without a mapping' }, { side: 'fresh', label: wizardFreshName + ' choices without a mapping' }]" :key="sd.side">

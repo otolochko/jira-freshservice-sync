@@ -1198,7 +1198,7 @@ test('metadata routes require the connectionId of a connection of the right type
   assert.deepEqual(freshMetadata.json(), {
     fields: ticketFields.map(field => ({ ...field, custom: false })), agents: [], departments: [], groups: [],
     statuses: [{ id: 2, name: 'Open' }, { id: 3, name: 'Pending' }, { id: 6, name: 'On hold' }],
-    fieldOptions: { status: ['Pending', 'Open', 'On hold'] }, truncated: []
+    fieldOptions: { status: ['Pending (ID: 3)', 'Open (ID: 2)', 'On hold (ID: 6)'] }, truncated: []
   });
   // One page of assignable users is all the details read; a full page says the list may be cut (Project Pitfalls §33).
   assert.equal((await f.call('GET', `/api/jira/project/P/details?connectionId=${ids.jiraConnectionId}`)).json().assignableUsersTruncated, false);

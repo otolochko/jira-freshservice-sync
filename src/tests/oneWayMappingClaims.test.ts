@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { AppDatabase } from '../db/database.js';
+import { normalizeFreshPayload } from '../services/freshservice/freshPayload.js';
 import { SyncEngine } from '../services/sync/syncEngine.js';
 import { findPreferredFieldMapping, mapCustomFieldsFreshToJira, mapCustomFieldsJiraToFresh } from '../services/sync/fieldMappers.js';
 import { buildFreshBaseline, buildJiraBaseline, mappingSignatures, recordFreshWrite, recordJiraWrite } from '../services/sync/linkSnapshots.js';
@@ -163,13 +164,14 @@ function linkedFixture(t: import('node:test').TestContext, fieldMappings: Partia
     jiraSnapshot: { summary: 'Initial', description: '', status: 'Open', priority: 'Medium', customFields: {}, updatedAt: '2026-01-01T00:00:00Z' },
     freshSnapshot: { summary: 'Initial', description: '', status: 2, priority: 2, assignee: null, customFields: {}, updatedAt: '2026-01-01T00:00:00Z' } } } as any);
   const writes = { jira: [] as any[], transitions: [] as string[], fresh: [] as any[] };
+  let stored = (payload: any) => payload;
   const engine: any = new SyncEngine(db, { sendFailureAlert: async () => {} } as any);
   engine.getClients = () => ({ ...ids,
     jiraClient: { getIssue: async () => structuredClone(jira), validateFieldsAgainstEditMeta: async (_k: string, f: any) => ({ validFields: f, droppedFields: [] }),
       updateIssue: async (_k: string, f: any) => { writes.jira.push(f); Object.assign(jira.fields, f); },
       transitionIssueToStatus: async (_k: string, name: string) => { writes.transitions.push(name); jira.fields.status = { name }; return true; } },
-    freshClient: { getTicket: async () => structuredClone(fresh), updateTicket: async (_id: number, p: any) => { writes.fresh.push(p); Object.assign(fresh, p); return structuredClone(fresh); } } });
-  return { jira, fresh, writes,
+    freshClient: { getTicket: async () => structuredClone(fresh), updateTicket: async (_id: number, p: any) => { writes.fresh.push(p); Object.assign(fresh, stored(p)); return structuredClone(fresh); } } });
+  return { jira, fresh, writes, normalizeWrites: () => { stored = normalizeFreshPayload; },
     fromJira: () => { jira.fields.updated = '2026-01-02T00:00:00Z'; return engine.handleJiraEvent({ integrationId: 'r', issue: structuredClone(jira) }); },
     fromFresh: () => { fresh.updated_at = '2026-01-02T00:00:00Z'; return engine.handleFreshEvent({ integrationId: 'r', ticket: structuredClone(fresh) }); } };
 }
@@ -211,6 +213,23 @@ test('a linked pair: a one-way mapping of the same pair still keeps the other di
   Object.assign(f.fresh, { status: 3, subject: 'Edited in Freshworks' });
   await f.fromFresh();
   assert.deepEqual([f.writes.transitions, f.writes.jira.map(fields => fields.summary).filter(Boolean)], [[], []]);
+});
+
+test('a linked pair: status and priority mapped with `Name (ID: code)` rows sync both ways without an echo', async t => {
+  const f = linkedFixture(t, [
+    { jiraField: 'status', freshField: 'status', direction: 'BIDIRECTIONAL' as never, valueMapping: [{ from: 'Open', to: 'Open (ID: 2)' }, { from: 'Done', to: 'Closed (ID: 5)' }] },
+    { jiraField: 'priority', freshField: 'priority', direction: 'BIDIRECTIONAL' as never, valueMapping: [{ from: 'Medium', to: 'Medium (ID: 2)' }, { from: 'Highest', to: 'Urgent (ID: 4)' }] }
+  ]);
+  // The fake keeps the numbers Freshworks stores, as FreshClient.updateTicket sends them.
+  f.normalizeWrites();
+  Object.assign(f.jira.fields, { status: { name: 'Done' }, priority: { name: 'Highest' } });
+  await f.fromJira();
+  assert.deepEqual([f.fresh.status, f.fresh.priority], [5, 4]);
+  await f.fromFresh();
+  assert.deepEqual([f.writes.jira, f.writes.transitions], [[], []], 'the written codes are the baseline, so nothing comes back');
+  Object.assign(f.fresh, { status: 2, priority: 2 });
+  await f.fromFresh();
+  assert.deepEqual([f.writes.transitions, f.writes.jira.map(fields => fields.priority)], [['Open'], [{ name: 'Medium' }]]);
 });
 
 // --- Handlers: one-way mirrors refreshed after a write the other way (JFSHD-144) ---

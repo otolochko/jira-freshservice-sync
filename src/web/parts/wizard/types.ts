@@ -16,7 +16,7 @@ export interface FieldOption {
   name: string;
   /** Jira fields only: the field's schema from GET /rest/api/3/field (read by the pre-save warnings). */
   schema?: JiraFieldSchema;
-  /** Freshworks fields only: the labels of its choices (GET /api/fresh/metadata `fieldOptions`); absent without choices. */
+  /** Freshworks fields only: the labels of its choices, with the code for status, priority, urgency, impact, source and product (GET /api/fresh/metadata `fieldOptions`); absent without choices. */
   options?: string[];
   /** Freshworks fields only: true for a custom ticket field of either product (GET /api/fresh/metadata `fields`). */
   custom?: boolean;

@@ -1477,7 +1477,7 @@ Each returned field carries `custom` (boolean): `true` for a custom field (Fresh
 
 `statuses` is derived from the `status` ticket field (no extra request): every choice with a positive integer code and a label, custom statuses included, once per code, sorted by code. Freshservice choices (`[{ "id": 2, "value": "Open" }, ...]`), Freshdesk choices (`{ "2": ["Open", "Open"], "6": ["Waiting on Customer", "Awaiting your Reply"], ... }`, the first (agent) label is used) and `{ "<code>": "label" }` maps are read. It is `[]` when the account exposes no `status` field. The rule editor offers these statuses in the Status matrix.
 
-`fieldOptions` is also derived from the fields (no extra request): for each field with choices, by field `name`, the labels the auto-map compares option values by (`choiceLabels`: a string, an object's `value`, `label` or `name`, the label of an `[id, label]` pair, or the keys of a `{ key: … }` map, so an id-keyed map such as the example's `status` gives its codes), trimmed, once each. Fields without choices are left out. The rule editor suggests them in the field settings' **Option value mappings**. The raw `fields` are returned with only `custom` added.
+`fieldOptions` is also derived from the fields (no extra request): for each field with choices, by field `name`, the labels the auto-map compares option values by (`choiceLabels`: a string, an object's `value`, `label` or `name`, the label of an `[id, label]` pair, or the keys of a `{ key: … }` map), trimmed, once each. The built-in `status`, `priority`, `urgency`, `impact`, `source` and `product` fields give `Label (ID: code)` instead, because a ticket holds their code: it is read from Freshservice choices (`[{ "id": 3, "value": "High" }, ...]`) and Freshdesk choices (`{ "Email": 1, "Portal": 2, ... }`, for `status` the code-keyed map above); choices without a positive integer code give their labels. Fields without choices are left out. The rule editor suggests them in the field settings' **Option value mappings**. The raw `fields` are returned with only `custom` added.
 
 - **Method**: `GET`
 - **Path**: `/api/fresh/metadata`
@@ -1527,6 +1527,17 @@ Each returned field carries `custom` (boolean): `true` for a custom field (Fresh
         "type": "default_description"
       },
       {
+        "id": 5,
+        "name": "urgency",
+        "label": "Urgency",
+        "type": "default_urgency",
+        "choices": [
+          { "id": 1, "value": "Low" },
+          { "id": 2, "value": "Medium" },
+          { "id": 3, "value": "High" }
+        ]
+      },
+      {
         "id": 105,
         "name": "cf_jira_key",
         "label": "Jira Issue Key",
@@ -1557,8 +1568,9 @@ Each returned field carries `custom` (boolean): `true` for a custom field (Fresh
       { "id": 5, "name": "Closed" }
     ],
     "fieldOptions": {
-      "status": ["2", "3", "4", "5"],
-      "priority": ["1", "2", "3", "4"]
+      "status": ["Open (ID: 2)", "Pending (ID: 3)", "Resolved (ID: 4)", "Closed (ID: 5)"],
+      "priority": ["Low (ID: 1)", "Medium (ID: 2)", "High (ID: 3)", "Urgent (ID: 4)"],
+      "urgency": ["Low (ID: 1)", "Medium (ID: 2)", "High (ID: 3)"]
     },
     "truncated": []
   }
