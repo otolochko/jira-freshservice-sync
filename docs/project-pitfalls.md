@@ -904,7 +904,10 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
   Freshdesk admin ticket field API only (a multi select needs a plan that has it). Freshservice names a multi
   select `custom_multi_select_dropdown`, so auto-map skips it and it must be mapped by hand (JFSHD-205).
   A Freshservice date field can hold a time (`date_only: false`) and returns it in UTC, while a Jira date field gets the
-  UTC day: `2026-12-20T00:30+02:00` became `2026-12-19` in Jira (JFSHD-206).
+  UTC day: `2026-12-20T00:30+02:00` became `2026-12-19` in Jira. A day picked in the
+  Freshservice UI without choosing a time is stored as local midnight (seen: `2026-12-17T05:00:00Z` for an agent in
+  Eastern Time), so east of UTC every such date reaches Jira a day early; a Jira date is stored as midnight UTC, which is
+  the previous evening west of UTC (JFSHD-206). A Jira date-time field gets the right instant.
   A Jira number with a fraction mapped to a Freshservice `custom_number` fails the whole ticket update with HTTP 400
   until the Jira value is a whole number. A Jira change of only the upper levels of a dependent field leaves the lowest
   Jira value in place although Freshservice has reset it, because unchanged fields are not sent.
