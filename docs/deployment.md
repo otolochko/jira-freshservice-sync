@@ -281,6 +281,21 @@ services:
       - ./data:/app/data
 ```
 
+#### Data Directory Permissions
+
+The image runs as the non-root `node` user (UID 1000) and writes the database to `/app/data/sync.db`, which Compose bind-mounts from `./data`. If `./data` does not exist when the stack first starts, Docker creates it owned by `root:root`, and the container then crash-loops (`Restarting`) with `unable to open database file`, so the port never opens.
+
+Create the directory yourself before the first start, or fix the owner afterwards:
+
+```bash
+mkdir -p data                    # before the first start, as the user with UID 1000
+sudo chown -R 1000:1000 data     # if Docker already created it as root
+docker compose restart jira-freshservice-sync
+curl -i http://127.0.0.1:${PORT:-3000}/api/health
+```
+
+If your deploy user has a different UID, `chown` to `1000:1000` anyway: the UID that matters is the container's, not the host user's.
+
 #### Network Exposure, SSH Tunneling, and TLS
 
 The container serves plain HTTP on port `3000`. By default Compose publishes the port on the host loopback only (`BIND_ADDRESS=127.0.0.1`, so `http://127.0.0.1:3000`).
