@@ -470,6 +470,21 @@ test('Freshdesk inline token URL bounces through the tenant origin without crede
   }
 });
 
+test('Freshservice inline token URL redirects straight to the signed attachment host without credentials', async () => {
+  // Chain seen live for an image pasted into a description and into a private note (JFSHD-193).
+  const f = fixture([
+    { status: 302, location: 'https://tenant.euc-attachments.freshservice.com/data/helpdesk/attachments/production/1/original/a.png?Expires=1&Signature=s&Key-Pair-Id=k' },
+    { status: 200 }
+  ]);
+  const body = await downloadAttachment({ ...common, baseUrl: 'https://tenant.freshservice.com', freshPlatform: 'freshservice', allowCredentialed: false,
+    url: 'https://eucattachment.freshservice.com/inline/attachment?token=t', dependencies: f.dependencies });
+  assert.equal(body.toString(), 'ok');
+  assert.deepEqual(f.calls, [
+    { url: 'https://eucattachment.freshservice.com', auth: undefined, address: '8.8.8.8' },
+    { url: 'https://tenant.euc-attachments.freshservice.com', auth: undefined, address: '8.8.8.8' }
+  ]);
+});
+
 test('Freshdesk inline token exception is limited to the exact path on Freshworks SaaS origins', async () => {
   for (const url of ['/inline/attachment/x', '/inline/attachments', '/inline/../api/v2/tickets', '/inline/%2e%2e/x', '//inline/attachment', '/inline/%61ttachment', '/inline/./attachment', 'http://tenant.freshdesk.com/inline/attachment', 'https://tenant.freshdesk.com:444/inline/attachment']) {
     const f = fixture([{ status: 200 }]);
