@@ -222,13 +222,13 @@ test('historical migration listing includes an explicit lower bound with or with
   }
 });
 
-test('unfiltered historical listing asks Freshdesk for 100 per page and Freshservice for 30, and reports the page size', async () => {
-  for (const [platform, size] of [['freshdesk', 100], ['freshservice', 30]] as const) {
+test('unfiltered historical listing asks both products for 100 per page and reports the page size', async () => {
+  for (const platform of ['freshdesk', 'freshservice'] as const) {
     const client = createClient(platform);
     const requests: any[] = [];
     (client as any).client = { get: async (_url: string, options: any) => { requests.push(options.params); return { data: { tickets: [{ id: 1 }] } }; } };
-    assert.deepEqual(await client.filterTickets(''), { tickets: [{ id: 1 }], pageSize: size });
-    assert.equal(requests[0].per_page, size);
+    assert.deepEqual(await client.filterTickets(''), { tickets: [{ id: 1 }], pageSize: 100 });
+    assert.equal(requests[0].per_page, 100);
     // The department branch keeps 30 on both products.
     assert.equal((await client.filterTickets('department_id:7')).pageSize, 30);
     assert.equal(requests[1].per_page, 30);

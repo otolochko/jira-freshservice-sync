@@ -375,8 +375,8 @@ export class FreshClient {
       if (this.config.platform === 'freshdesk' && page > 300) {
         throw new Error('Freshdesk ticket listing page limit reached; narrow the migration scope');
       }
-      // Freshdesk allows 100 per page and 300 pages (30,000 tickets); Freshservice keeps 30.
-      const pageSize = this.config.platform === 'freshdesk' ? 100 : 30;
+      // Both products allow at most 100 per page; Freshdesk also stops at 300 pages (30,000 tickets).
+      const pageSize = 100;
       const res = await this.client.get('/api/v2/tickets', {
         params: { page, per_page: pageSize, updated_since: historicalSince }
       });

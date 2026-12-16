@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
+import { FreshClient } from '../services/freshservice/freshClient.js';
 import { JiraClient } from '../services/jira/jiraClient.js';
 import { MigrationCancelledError, MigrationEngine, MigrationError } from '../services/migration/migrationEngine.js';
 import { RateLimitPause } from '../services/queue/rateLimitPause.js';
@@ -323,7 +324,7 @@ test('Freshworks dry run stops at 100 pages and flags the total as capped', asyn
   assert.equal(result.preview.length, 10);
 });
 
-test('Freshdesk 100-ticket pages: a full page is followed by page 2, a short one ends the scan; 30 is full on Freshservice', async () => {
+test('a full page of the reported size is followed by the next one and a short page ends the scan, for pages of 100 and of 30', async () => {
   const batch = (size: number, offset = 0) => Array.from({ length: size }, (_, i) => ({ id: offset + i + 1 }));
   for (const [pageSize, sizes, expectedPages] of [[100, [100, 30], [1, 2]], [30, [30, 30, 5], [1, 2, 3]]] as const) {
     for (const mode of ['dry run', 'run']) {
@@ -337,6 +338,35 @@ test('Freshdesk 100-ticket pages: a full page is followed by page 2, a short one
       if (mode === 'dry run') await (f.migration as any).dryRun({ integrationId: 'selected', direction: 'FRESH_TO_JIRA' });
       else await f.run('FRESH_TO_JIRA');
       assert.deepEqual([...new Set(pages)], expectedPages, `${pageSize} ${mode}`);
+    }
+  }
+});
+
+test('the unfiltered Freshservice listing of the real client is read to the end in pages of 100', async () => {
+  for (const [count, expectedPages] of [[130, [1, 2]], [200, [1, 2, 3]]] as const) {
+    for (const mode of ['dry run', 'run']) {
+      const pages: number[] = [];
+      const fresh = new FreshClient({ platform: 'freshservice', domain: 'example.freshservice.com', apiKey: 'k' });
+      (fresh as any).client = { get: async (_url: string, { params }: any) => {
+        pages.push(params.page);
+        const start = (params.page - 1) * params.per_page;
+        const length = Math.max(0, Math.min(params.per_page, count - start));
+        return { data: { tickets: Array.from({ length }, (_, i) => ({ id: start + i + 1 })) } };
+      } };
+      const handled: number[] = [];
+      const f = fixture({
+        filterTickets: (filter, page) => fresh.filterTickets(filter, page),
+        handleFreshEvent: async event => { handled.push(event.ticket.id); }
+      });
+      if (mode === 'dry run') {
+        const result = await (f.migration as any).dryRun({ integrationId: 'selected', direction: 'FRESH_TO_JIRA' });
+        assert.equal(result.total, count);
+      } else {
+        assert.equal((await f.run('FRESH_TO_JIRA')).status, 'COMPLETED');
+        assert.deepEqual(handled, Array.from({ length: count }, (_, i) => i + 1));
+      }
+      // A run counts the tickets with a dry run first.
+      assert.deepEqual(pages, mode === 'dry run' ? expectedPages : [...expectedPages, ...expectedPages], `${count} ${mode}`);
     }
   }
 });
