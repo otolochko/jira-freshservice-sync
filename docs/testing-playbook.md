@@ -101,7 +101,7 @@ The repository provides a `sandbox` service in [`docker-compose.live-test.yml`](
 From the repository root, update the container to the current checkout and run the live runner from the host.
 
 ```bash
-docker compose -f docker-compose.live-test.yml up -d --build
+APP_BUILD=$(git describe --tags --always --dirty) docker compose -f docker-compose.live-test.yml up -d --build
 npm run test:live:sandbox
 ```
 

@@ -222,6 +222,11 @@ COPY --from=css /app/public ./public
 COPY --from=web /app/public/assets ./public/assets
 COPY --from=server /app/dist ./dist
 
+# Build shown in the dashboard and the startup log (`git describe`; .git is not in the build context).
+# Last, so a new value reuses every layer above.
+ARG APP_BUILD=
+ENV APP_BUILD=$APP_BUILD
+
 USER node
 EXPOSE 3000
 
@@ -334,8 +339,13 @@ sqlite3 ./data/sync.db "UPDATE queue_jobs SET priority = CASE WHEN priority <= 2
 ### Operational Commands
 
 ```bash
-# Build image and start container in background
-docker compose up -d --build
+# Build image and start container in background, recording the version (git describe) it was built from
+npm run docker:up
+# The same without npm; leaving out APP_BUILD shows "(unknown build)"
+APP_BUILD=$(git describe --tags --always --dirty) docker compose up -d --build
+
+# See which version is running
+docker compose logs jira-freshservice-sync | grep 'Sync Hub version'
 
 # Inspect running container status
 docker compose ps

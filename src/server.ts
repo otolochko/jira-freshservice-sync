@@ -19,6 +19,7 @@ import { registerDashboardRoutes } from './routes/dashboard.js';
 import { safeErrorHandler, safeLoggerOptions } from './services/http/logSafety.js';
 import { applySecurityHeaders } from './services/http/securityHeaders.js';
 import { managementTokenDigest } from './services/http/sessionAuth.js';
+import { appVersion } from './services/health/appVersion.js';
 
 dotenv.config({ quiet: true }); // newer dotenv prints a banner that would break JSON logs
 
@@ -202,6 +203,7 @@ async function bootstrap() {
     await fastify.listen({ port: PORT, host: HOST });
     queueWorker.start();
     pollingService.start();
+    fastify.log.info(appVersion(), 'Sync Hub version');
     fastify.log.info(`🚀 Sync server listening at http://${HOST}:${PORT}`);
   } catch (err) {
     fastify.log.error(err);

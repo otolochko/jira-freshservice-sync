@@ -62,6 +62,11 @@ export function healthPart(api: ApiClient) {
       return ({ offline: 'bg-rose-400', checking: 'bg-slate-500', ok: this.maintenancePaused ? 'bg-amber-400' : 'bg-emerald-400',
         degraded: 'bg-amber-400', error: 'bg-rose-400' } as Record<string, string>)[this.healthState] || 'bg-slate-500';
     },
+    /** The running build ("v2.0.0", "v2.0.0-14-g4dfea75"), '' until the first health answer. */
+    get appBuild(): string {
+      if (!this.health) return '';
+      return this.health.build || 'v' + this.health.version + ' (unknown build)';
+    },
     /** Compact relative time ("40s ago", "5m ago", "3h ago", "2d ago"). */
     healthAgo(iso: string | null | undefined): string {
       const t = iso ? Date.parse(iso) : NaN;

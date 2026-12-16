@@ -3,6 +3,9 @@ services:
     build:
       context: .
       dockerfile: Dockerfile
+      args:
+        # Set by `npm run docker:up`; empty shows "(unknown build)".
+        APP_BUILD: ${APP_BUILD:-}
     container_name: jira-freshservice-sync
     restart: unless-stopped
     stop_grace_period: 5m

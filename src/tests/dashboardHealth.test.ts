@@ -24,6 +24,15 @@ const report = (rateLimits: unknown[]) => ({
   backups: { supported: true, enabled: false, lastBackupAt: null, lastError: null, overdue: false }
 });
 
+test('the version line shows the build, and marks a build without one as unknown', () => {
+  const app = dashboard();
+  assert.equal(app.appBuild, '', 'no report yet');
+  app.health = { ...report([]), version: '2.0.0', build: 'v2.0.0-14-g4dfea75' };
+  assert.equal(app.appBuild, 'v2.0.0-14-g4dfea75');
+  app.health = { ...report([]), version: '2.0.0', build: null };
+  assert.equal(app.appBuild, 'v2.0.0 (unknown build)');
+});
+
 test('the sidebar rate-limit metric shows paused connections and lists them in its tooltip', () => {
   const app = dashboard();
   app.health = report([]);

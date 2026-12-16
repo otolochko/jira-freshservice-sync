@@ -122,7 +122,7 @@ MANAGEMENT_API_TOKEN=generated_token
 
 ```bash
 # 2. Build and start (Docker Compose persists SQLite data in `./data/sync.db`)
-docker compose up -d --build
+APP_BUILD=$(git describe --tags --always --dirty) docker compose up -d --build
 
 # 3. Check status
 docker compose ps
@@ -696,7 +696,7 @@ echo "MANAGEMENT_API_TOKEN=$(openssl rand -hex 32)" >> .env
 
 # 3. Start with Docker
 mkdir -p data && sudo chown 1000:1000 data
-docker compose up -d --build
+APP_BUILD=$(git describe --tags --always --dirty) docker compose up -d --build
 
 # 4. Open the dashboard
 open http://localhost:3000

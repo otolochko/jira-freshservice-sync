@@ -68,6 +68,11 @@ COPY --from=css /app/public ./public
 COPY --from=web /app/public/assets ./public/assets
 COPY --from=server /app/dist ./dist
 
+# Build shown in the dashboard and the startup log (`git describe`; .git is not in the build context).
+# Last, so a new value reuses every layer above.
+ARG APP_BUILD=
+ENV APP_BUILD=$APP_BUILD
+
 USER node
 EXPOSE 3000
 

@@ -6,6 +6,7 @@ import type { HealthProblem, HealthReport, IntegrationRule } from '../../types/i
 export type { HealthProblem, HealthReport };
 import { isWithinSchedule } from '../sync/scheduleHelper.js';
 import { maintenanceState } from '../../db/maintenance.js';
+import { appVersion } from './appVersion.js';
 
 /** Polling counts as stale after this many polling intervals without a completed cycle... */
 export const POLLING_STALE_INTERVALS = 3;
@@ -65,7 +66,7 @@ export function buildHealthReport(
   nowMs: number = Date.now()
 ): HealthReport {
   const report: HealthReport = {
-    status: 'ok', checkedAt: new Date(nowMs).toISOString(), uptimeSeconds: process.uptime(), problems: [],
+    status: 'ok', checkedAt: new Date(nowMs).toISOString(), ...appVersion(), uptimeSeconds: process.uptime(), problems: [],
     database: { ok: true, sizeBytes: null, walBytes: null },
     queue: { pending: 0, processing: 0, failed: 0, oldestDueAgeSeconds: null },
     rateLimits: [],

@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -54,6 +55,23 @@ test('healthReport is ok when nothing is wrong', () => {
   assert.equal(report.polling.length, 1);
   assert.equal(report.polling[0]!.stale, false);
   db.close();
+});
+
+test('healthReport names the running build, and null when APP_BUILD is empty', () => {
+  const { db, backups } = setup();
+  const saved = process.env.APP_BUILD;
+  try {
+    process.env.APP_BUILD = 'v2.0.0-14-g4dfea75';
+    const report = buildHealthReport(db, backups, undefined, NOW);
+    assert.equal(report.version, JSON.parse(readFileSync('package.json', 'utf8')).version);
+    assert.equal(report.build, 'v2.0.0-14-g4dfea75');
+    process.env.APP_BUILD = '';
+    assert.equal(buildHealthReport(db, backups, undefined, NOW).build, null);
+  } finally {
+    if (saved === undefined) delete process.env.APP_BUILD;
+    else process.env.APP_BUILD = saved;
+    db.close();
+  }
 });
 
 test('healthReport flags polling errors and stale polling, and ignores disabled or unconnected integrations', () => {
