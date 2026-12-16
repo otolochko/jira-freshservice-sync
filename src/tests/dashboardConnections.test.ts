@@ -356,7 +356,7 @@ test('a readable connection card keeps its site, account, bot ID, Test and Edit 
     ],
   });
   assert.deepEqual(renderCard(readableFresh), {
-    texts: ['Fresh B', 'Freshdesk', 'acme.freshdesk.com', 'Bot ID:', '42', 'Not used by any integration'],
+    texts: ['Fresh B', 'Freshdesk', 'acme.freshdesk.com', 'Bot ID:', '42', 'Dates in:', 'UTC', 'Not used by any integration'],
     titles: [],
     buttons: [
       { click: 'testConnectionById(c)', label: 'Test connection Fresh B', disabled: false, text: 'Test' },
@@ -364,6 +364,17 @@ test('a readable connection card keeps its site, account, bot ID, Test and Edit 
       deleteButton('Fresh B'),
     ],
   });
+});
+
+test('a Freshworks connection shows its time zone of dates and keeps it in the dialog (JFSHD-206)', () => {
+  const zoned = { ...readableFresh, config: { ...readableFresh.config, dateTimezone: 'Europe/Copenhagen' } };
+  assert.ok(renderCard(zoned).texts.join(' ').includes('Dates in: Europe/Copenhagen'));
+  const { app } = dashboard();
+  app.openConnectionModal('fresh', zoned);
+  assert.equal(app.connectionForm.dateTimezone, 'Europe/Copenhagen');
+  app.openConnectionModal('fresh', readableFresh);
+  assert.equal(app.connectionForm.dateTimezone, '');
+  assert.ok(app.connectionFieldKeys.includes('dateTimezone'), 'a refused zone is shown under its input');
 });
 
 test('the notice of a connection card: an alert for an error, a status otherwise, empty without a notice', () => {
@@ -416,14 +427,14 @@ test('the dialog of a connection that cannot be read starts blank and requires t
   app.openConnectionModal('jira', unreadableJira);
   assert.deepEqual(plain(app.connectionForm), {
     id: 'c-j', unreadable: true, type: 'jira', name: 'Jira A', baseUrl: '', email: '', apiToken: '', serviceAccountId: '', apiGateway: false,
-    platform: 'freshservice', domain: '', apiKey: '', serviceAgentId: '',
+    platform: 'freshservice', domain: '', apiKey: '', serviceAgentId: '', dateTimezone: '',
   });
   assert.deepEqual(view('jira-api-token'), { title: 'Replace configuration of Jira connection', notice: true, required: true, placeholder: 'Atlassian API Token', keepHint: false });
 
   app.openConnectionModal('fresh', unreadableFresh);
   assert.deepEqual(plain(app.connectionForm), {
     id: 'c-f', unreadable: true, type: 'fresh', name: 'Fresh A', baseUrl: '', email: '', apiToken: '', serviceAccountId: '', apiGateway: false,
-    platform: 'freshservice', domain: '', apiKey: '', serviceAgentId: '',
+    platform: 'freshservice', domain: '', apiKey: '', serviceAgentId: '', dateTimezone: '',
   });
   assert.deepEqual(view('fresh-api-key'), { title: 'Replace configuration of Freshworks connection', notice: true, required: true, placeholder: 'Freshworks API Key', keepHint: false });
 
@@ -454,10 +465,22 @@ const unreadableSiteConflict = {
   },
 };
 
+test('a save sends the time zone of dates: the kept one, a typed one trimmed, and an empty one to remove it (JFSHD-206)', async () => {
+  const zoned = { ...readableFresh, config: { ...readableFresh.config, dateTimezone: 'Europe/Copenhagen' } };
+  for (const [typed, sent] of [[null, 'Europe/Copenhagen'], [' Europe/Kyiv ', 'Europe/Kyiv'], ['', '']] as const) {
+    const { app, context } = dashboard();
+    app.connections = [zoned];
+    app.openConnectionModal('fresh', zoned);
+    if (typed !== null) app.connectionForm.dateTimezone = typed;
+    const { requests } = await saveWith(app, context, ok);
+    assert.equal((requests[0].body as any).config.dateTimezone, sent);
+  }
+});
+
 test('replacing an unreadable connection sends the whole configuration and its secret in one PUT (JFSHD-142)', async () => {
   for (const [row, config] of [
     [unreadableJira, { baseUrl: 'https://acme.atlassian.net', email: 'bot@acme.test', serviceAccountId: '', apiGateway: false, apiToken: 'SECRET-TOKEN-123' }],
-    [unreadableFresh, { platform: 'freshservice', domain: 'acme.freshservice.com', serviceAgentId: '', apiKey: 'SECRET-TOKEN-123' }],
+    [unreadableFresh, { platform: 'freshservice', domain: 'acme.freshservice.com', serviceAgentId: '', dateTimezone: '', apiKey: 'SECRET-TOKEN-123' }],
   ] as const) {
     const { app, context, messages } = dashboard();
     openReplacement(app, row);

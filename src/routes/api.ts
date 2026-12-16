@@ -169,8 +169,9 @@ const labelTagFilterSchema = z.object({
     .min(1, 'labelTagFilter needs at least one pattern').max(50, 'labelTagFilter takes at most 50 patterns')
 }).strict().nullable().optional();
 // Operating schedule (JFSHD-112). null (or an empty string for the time zone) removes the setting; absent keeps the stored one.
-const scheduleTimezoneSchema = z.preprocess(value => value === '' ? null : value, z.string().trim()
-  .refine(isValidTimeZone, 'scheduleTimezone must be an IANA time zone name such as Europe/Kyiv or UTC').transform(canonicalTimeZoneCase).nullable().optional());
+const timeZoneSchema = (name: string) => z.preprocess(value => value === '' ? null : value, z.string().trim()
+  .refine(isValidTimeZone, `${name} must be an IANA time zone name such as Europe/Kyiv or UTC`).transform(canonicalTimeZoneCase).nullable().optional());
+const scheduleTimezoneSchema = timeZoneSchema('scheduleTimezone');
 const workingDaysSchema = z.array(z.number().int().min(0, 'workingDays takes 0 (Sunday) to 6 (Saturday)').max(6, 'workingDays takes 0 (Sunday) to 6 (Saturday)'))
   .min(1, 'workingDays needs at least one day').transform(days => [...new Set(days)].sort((a, b) => a - b)).nullable().optional();
 const holidayDatesSchema = z.array(z.string().trim().refine(isValidDateKey, 'holidayDates takes calendar dates written YYYY-MM-DD'))
@@ -331,7 +332,9 @@ const platformMatchesDomain = (config: { platform: string; domain: string }, ctx
     ctx.addIssue({ code: 'custom', path: ['platform'], message: `This domain is a ${name} account; choose the ${name} platform` });
   }
 };
-const freshConfigFields = { platform: z.enum(['freshservice', 'freshdesk']).default('freshservice'), domain: freshDomainSchema, serviceAgentId };
+const freshConfigFields = { platform: z.enum(['freshservice', 'freshdesk']).default('freshservice'), domain: freshDomainSchema, serviceAgentId,
+  // null or an empty string removes it (dates are then read and written in UTC); absent keeps the stored one on an update.
+  dateTimezone: timeZoneSchema('dateTimezone') };
 /** Body of PUT /connections/:id by connection type: the secret may be blank or absent, which keeps the stored one. */
 const connectionUpdateSchemas = {
   jira: z.object({ name: connectionName.optional(), confirmSiteChange: z.boolean().optional(), config: z.object({ ...jiraConfigFields, apiToken: z.string().trim().optional() }) }),
@@ -816,8 +819,8 @@ export async function apiRoutes(
       const { baseUrl, email, serviceAccountId, cloudId } = connection.config;
       return { ...base, config: { baseUrl, email, serviceAccountId, ...(cloudId ? { cloudId } : {}) } };
     }
-    const { platform, domain, serviceAgentId } = connection.config;
-    return { ...base, config: { platform, domain, serviceAgentId } };
+    const { platform, domain, serviceAgentId, dateTimezone } = connection.config;
+    return { ...base, config: { platform, domain, serviceAgentId, dateTimezone } };
   };
   /** A connection whose configuration cannot be read: no `config`, only the fixed reason (never the stored text). */
   const unreadableConnection = (connection: UnreadableConnection) => ({
@@ -839,7 +842,8 @@ export async function apiRoutes(
       }
       return { ok: true, user: test.user, config: { ...jira, serviceAccountId: jira.serviceAccountId || test.user?.accountId } };
     }
-    const fresh = config as FreshConfig;
+    // A removed time zone (null) is stored as an absent one.
+    const fresh = { ...config as FreshConfig, dateTimezone: (config as FreshConfig).dateTimezone ?? undefined };
     const test = await new FreshClient(fresh).testConnection();
     if (!test.success) {
       log.warn({ error: test.error, domain: fresh.domain, platform: fresh.platform }, 'Freshworks connection test failed');
@@ -973,7 +977,8 @@ export async function apiRoutes(
       if (!routed.ok) return reply.code(400).send({ error: routed.error });
       merged = routed.config;
     } else {
-      merged = { ...config, apiKey: config.apiKey || (existing.config as FreshConfig).apiKey };
+      const stored = existing.config as FreshConfig;
+      merged = { ...config, dateTimezone: config.dateTimezone === undefined ? stored.dateTimezone : config.dateTimezone, apiKey: config.apiKey || stored.apiKey };
     }
     const verified = await verifyConnection(existing.type, merged, req.log);
     if (!verified.ok) return reply.code(400).send({ error: verified.error });

@@ -861,6 +861,6 @@ test('Edit connection on a polling item opens the replacement dialog of a connec
   assert.equal(app.tab, 'inbox');
   assert.deepEqual(plain(app.connectionForm), {
     id: 'c-j', unreadable: true, type: 'jira', name: 'Jira A', baseUrl: '', email: '', apiToken: '', serviceAccountId: '', apiGateway: false,
-    platform: 'freshservice', domain: '', apiKey: '', serviceAgentId: '',
+    platform: 'freshservice', domain: '', apiKey: '', serviceAgentId: '', dateTimezone: '',
   });
 });

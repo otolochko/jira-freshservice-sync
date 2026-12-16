@@ -1997,6 +1997,7 @@
                     <p x-show="!c.unreadable" class="text-xs text-slate-400 flex items-center gap-x-3 gap-y-0.5 flex-wrap">
                       <span x-show="c.type === 'jira'">Account: <b class="text-slate-200 font-medium" x-text="connectionConfig(c).email"></b></span>
                       <span>Bot ID: <b class="text-slate-200 font-mono font-medium" x-text="(c.type === 'jira' ? connectionConfig(c).serviceAccountId : connectionConfig(c).serviceAgentId) || 'Not set'"></b></span>
+                      <span x-show="c.type === 'fresh'">Dates in: <b class="text-slate-200 font-medium" x-text="connectionConfig(c).dateTimezone || 'UTC'"></b></span>
                     </p>
                     <p class="text-xs text-slate-400">
                       <span x-show="!c.usedBy || c.usedBy.length === 0">Not used by any integration</span>
@@ -5177,6 +5178,29 @@
                 <p id="fresh-service-agent-id-error" x-show="connectionFieldErrors.serviceAgentId" x-cloak role="alert" class="text-[11px] text-rose-300 mt-1 break-words" x-text="connectionFieldErrors.serviceAgentId"></p>
                 <p class="text-[11px] text-slate-400 mt-1">Leave empty to use the agent of the API key</p>
               </div>
+            </div>
+            <div>
+              <label for="fresh-date-timezone" class="block text-xs font-medium text-slate-300 mb-1.5">Time zone of dates</label>
+              <input
+                id="fresh-date-timezone"
+                :aria-invalid="connectionFieldErrors.dateTimezone ? 'true' : null"
+                @input="connectionFieldErrors.dateTimezone = ''"
+                :aria-describedby="(connectionFieldErrors.dateTimezone ? 'fresh-date-timezone-error ' : '') + 'fresh-date-timezone-hint'"
+                name="freshDateTimezone"
+                type="text"
+                list="fresh-date-time-zones"
+                autocomplete="off"
+                spellcheck="false"
+                x-model="connectionForm.dateTimezone"
+                placeholder="UTC"
+                class="w-full bg-slate-900 border border-slate-700/80 rounded-md px-3.5 py-2 text-sm text-fg focus:border-blue-500 transition-colors">
+              <datalist id="fresh-date-time-zones">
+                <template x-for="zone in scheduleTimeZones" :key="zone">
+                  <option :value="zone"></option>
+                </template>
+              </datalist>
+              <p id="fresh-date-timezone-error" x-show="connectionFieldErrors.dateTimezone" x-cloak role="alert" class="text-[11px] text-rose-300 mt-1 break-words" x-text="connectionFieldErrors.dateTimezone"></p>
+              <p id="fresh-date-timezone-hint" class="text-[11px] text-slate-400 mt-1">The time zone in the profiles of the agents who pick dates, such as Europe/Copenhagen. A day picked in Freshservice is stored as midnight there, so another zone can shift it by one day in Jira. Empty is UTC.</p>
             </div>
           </div>
         </template>

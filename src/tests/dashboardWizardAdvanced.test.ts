@@ -165,7 +165,8 @@ test('assignable users and agents load with the project and the connection, norm
       ] });
     }
     return response({
-      fields: [{ name: 'cf_tier', label: 'Tier', type: 'custom_dropdown', choices: ['Gold'] }, { name: 'subject', label: 'Subject' }],
+      fields: [{ name: 'cf_tier', label: 'Tier', type: 'custom_dropdown', choices: ['Gold'] }, { name: 'subject', label: 'Subject' },
+        { name: 'due', label: 'Due', type: 'custom_date', date_only: false, custom: true }, { name: 'day', label: 'Day', type: 'custom_date', date_only: true, custom: true }],
       fieldOptions: { cf_tier: ['Gold', 'Silver', 7] },
       agents: [
         { id: 11, first_name: 'Ann', last_name: 'F', email: 'ann@example.com' },
@@ -191,6 +192,8 @@ test('assignable users and agents load with the project and the connection, norm
   assert.deepEqual(plain(app.freshFields), [
     { id: 'cf_tier', name: 'Tier', type: 'custom_dropdown', options: ['Gold', 'Silver'], custom: false },
     { id: 'subject', name: 'Subject', type: 'text', custom: false },
+    { id: 'due', name: 'Due', type: 'custom_date', custom: true, timed: true },
+    { id: 'day', name: 'Day', type: 'custom_date', custom: true },
   ]);
 
   app.wizardForm.jiraConnectionId = 'j2';

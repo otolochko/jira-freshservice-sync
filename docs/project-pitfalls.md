@@ -846,7 +846,7 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
     overwrites a real user. An explicit assignee mapping resolves an agent id or e-mail the same way, otherwise it reads
     an account id or `Name (ID: accountId)` as before;
   - number: a JSON number; date: `YYYY-MM-DD`; date-time: `YYYY-MM-DDTHH:mm:ss.SSS+0000` in UTC (a date alone is
-    midnight UTC);
+    midnight UTC). The day of an instant and the start of a day follow the connection's `dateTimezone` (below);
   - labels (system `labels` or a `:labels` custom field): a list, a label with a space is not written; another list of
     text (`array` of `string`, e.g. an app field): a list of strings; paragraph (`:textarea`) and the system `environment` field: ADF
     (`descriptionToAdf`); other text fields: a string (a list of plain values joined with `, `);
@@ -876,6 +876,31 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
   is stored as the text `["Full outage"]` (seen live 2026-12-16). Never map a Jira multi select to a Freshservice
   dropdown Jira → Freshworks: no job fails, the ticket just holds a value outside its choices. Auto-map proposes that
   pair Freshworks → Jira only.
+- **A Freshworks date with a time is an instant; its day depends on a time zone (JFSHD-206).** A Freshservice date field
+  can hold a time (`date_only: false`). A day picked in its UI is stored as midnight in the agent's time zone and returned
+  in UTC (seen: `2026-12-17T05:00:00Z` for 17 December in Eastern Time), so cutting off the time gives the day before
+  east of UTC, and a Jira date written as it is becomes midnight UTC, the evening before west of UTC. No error shows
+  either. The Freshworks connection therefore has `dateTimezone`: `shapeDate` reads the day of an instant there, and
+  `startFreshDatesAtLocalMidnight` (`ruleMapping.ts`) writes a Jira day as its start there, only into fields
+  `FreshClient.getTimedDateFields` names. Without it both stay in UTC, as before. Snapshots keep the raw provider values,
+  so setting a zone causes no write by itself, and the stored instant is no change on the next poll (§1). Use
+  `localTime` and `startOfLocalDay` of `scheduleHelper.ts`; never slice a date with a time or add offsets by hand.
+  - **Catalogue read:** it happens only for a Jira day on a connection with a zone, and a failed read fails the job
+    before any write, because the value would be stored as another day. A field missing from the catalogue (a key
+    that may not read it, HTTP 403, or a field the catalogue does not list) is written as midnight UTC, without a log entry.
+  - **Dates synced before the zone was set** stay until they change, but a forced sync or an edit of the date mapping reads
+    them in the new zone. A day picked in Freshservice east of UTC is wrong in Jira (correct it Freshworks → Jira). A day
+    the Hub wrote from Jira is stored as midnight UTC, which west of UTC is the day before: there Jira is right, and a
+    Freshworks → Jira run moves it back a day (correct it Jira → Freshworks). The engine cannot tell the two apart: midnight
+    UTC is also 17:00 in California in summer, so it must not be read as "a date alone".
+  - **Known remainders:** one zone per connection, so agents in several zones can see a neighbouring day. A Jira date
+    holds no time: a forced Jira → Freshworks resync, or a Jira edit of the date, replaces a time picked in Freshservice
+    with the start of the day. A time without an offset keeps its written day.
+    Not checked live: what a Freshservice field with `date_only: true` returns. A plain date keeps its day; midnight UTC
+    would be read as the day before west of UTC.
+  - **Check:** `src/tests/typedJiraFieldSync.test.ts` (both directions, echo, a zone set later, a failed catalogue read),
+    `src/tests/jiraFieldShaping.test.ts`, `src/tests/scheduleAndSettings.test.ts` (daylight saving time). Checked live on
+    Freshservice on 2026-12-16 in Europe/Copenhagen (winter and summer) and America/New_York.
 - **Freshservice typed fields (checked live 2026-12-16, JFSHD-193):** the field catalogue names them `custom_date`,
   `custom_number`, `custom_multi_select_dropdown` and `nested_field` (a dependent field; its lower levels are listed in
   `nested_fields` and are separate keys of `custom_fields`). `null` clears each of them; `''` is refused (HTTP 400) for
@@ -903,11 +928,6 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
   them. Of the Freshworks field types auto-map uses, `custom_date` and `custom_multi_select` were checked against the
   Freshdesk admin ticket field API only (a multi select needs a plan that has it). Freshservice names a multi
   select `custom_multi_select_dropdown`, so auto-map skips it and it must be mapped by hand (JFSHD-205).
-  A Freshservice date field can hold a time (`date_only: false`) and returns it in UTC, while a Jira date field gets the
-  UTC day: `2026-12-20T00:30+02:00` became `2026-12-19` in Jira. A day picked in the
-  Freshservice UI without choosing a time is stored as local midnight (seen: `2026-12-17T05:00:00Z` for an agent in
-  Eastern Time), so east of UTC every such date reaches Jira a day early; a Jira date is stored as midnight UTC, which is
-  the previous evening west of UTC (JFSHD-206). A Jira date-time field gets the right instant.
   A Jira number with a fraction mapped to a Freshservice `custom_number` fails the whole ticket update with HTTP 400
   until the Jira value is a whole number. A Jira change of only the upper levels of a dependent field leaves the lowest
   Jira value in place although Freshservice has reset it, because unchanged fields are not sent.
@@ -2641,6 +2661,10 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
     rule, when a field mapping owns the Jira status (one into it that is not Jira → Freshworks, or the pair status ⟷
     status in any direction), or while the connection's statuses are not loaded. A fallback added to the engine for
     another code (Freshdesk's built-in 6 and 7, for example) must narrow this check in the same change.
+  - **Dates without a time zone** (`shapeDate`, `startFreshDatesAtLocalMidnight`, JFSHD-206, §9): one warning that lists the
+    mappings that run (not against the rule direction) between a Jira field of schema `date` and a Freshservice date field with `date_only: false`,
+    while the Freshworks connection has no `dateTimezone`. Freshworks system fields that hold a time (`due_by`) are not
+    listed. Nothing is shown while the connection or its fields are not loaded.
   - **Labels ⟷ tags filter** (`isLabelTagMapping` in `labelTagMerge.ts`, JFSHD-110, §36): a filter that is on (`ALLOW`
     or `DENY`) while no field mapping, in any direction, pairs Jira `labels` or `fields.labels` with Freshworks `tags`;
     the filter then has no effect. The module keeps its own copy of the predicate, so a change to `isLabelTagMapping`

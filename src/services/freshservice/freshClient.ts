@@ -102,6 +102,11 @@ export class FreshClient {
     return `${this.baseUrl}/helpdesk/attachments/${attachmentId}`;
   }
 
+  /** The connection's time zone of dates (JFSHD-206); undefined reads and writes them in UTC. */
+  get dateTimezone(): string | undefined {
+    return this.config.dateTimezone;
+  }
+
   getTicketUrl(ticketId: number): string {
     return buildFreshTicketUrl(this.config, ticketId);
   }
@@ -536,8 +541,20 @@ export class FreshClient {
    * with '' instead of null, which Freshdesk rejects for text and paragraph fields (JFSHD-106).
    */
   async getTicketFieldTypes(): Promise<Map<string, string>> {
-    const list = await this.metadataLists.get('ticketFieldTypes', async () => ({ items: await this.getTicketFields(), truncated: false }));
-    return new Map(list.items.map((field: any) => [String(field.name), String(field.type)]));
+    return new Map((await this.cachedTicketFields()).map((field: any) => [String(field.name), String(field.type)]));
+  }
+
+  /**
+   * Names of the date fields whose value holds a time: Freshservice `custom_date` fields with `date_only: false`. A
+   * Freshdesk date field takes only a date, and its catalogue has no `date_only`.
+   */
+  async getTimedDateFields(): Promise<Set<string>> {
+    return new Set((await this.cachedTicketFields())
+      .filter((field: any) => field.type === 'custom_date' && field.date_only === false).map((field: any) => String(field.name)));
+  }
+
+  private async cachedTicketFields(): Promise<any[]> {
+    return (await this.metadataLists.get('ticketFieldTypes', async () => ({ items: await this.getTicketFields(), truncated: false }))).items;
   }
 
   async getTicketFields(): Promise<any[]> {

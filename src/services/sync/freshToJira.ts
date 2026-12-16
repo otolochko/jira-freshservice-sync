@@ -440,7 +440,7 @@ export async function handleFreshEvent(ctx: SyncHandlerContext, event: FreshSync
       // connection (bulk migration, manual link) has begun its intent or saved its link by now (Project Pitfalls §18).
       if (skipSameSiteRecord(ctx.db, event, integration.id, 'FRESH', freshConnectionId, String(ticketId))) return false;
       let recoveredCreation = false;
-      const built = buildFreshToJiraCreateInput(integration, ticketId, rawSubject, rawDescription, resolved, createMeta ?? undefined);
+      const built = buildFreshToJiraCreateInput(integration, ticketId, rawSubject, rawDescription, resolved, createMeta ?? undefined, freshClient.dateTimezone);
       const { createSummary, createFields } = built;
       let description = built.description;
 
@@ -882,7 +882,7 @@ export async function handleFreshEvent(ctx: SyncHandlerContext, event: FreshSync
         let logShaping = () => {};
         if (shapedKeys.length > 0) {
           const editMeta = await readJiraFieldMeta(jiraClient, client => client.getEditMeta(link!.jiraIssueKey));
-          const shaped = shapeFreshToJiraFields(integration, Object.fromEntries(shapedKeys.map(key => [key, fieldsToUpdate[key]])), editMeta ?? undefined);
+          const shaped = shapeFreshToJiraFields(integration, Object.fromEntries(shapedKeys.map(key => [key, fieldsToUpdate[key]])), editMeta ?? undefined, freshClient.dateTimezone);
           for (const key of shapedKeys) delete fieldsToUpdate[key];
           Object.assign(fieldsToUpdate, shaped.fields);
           logShaping = () => logJiraFieldShaping(ctx, event, integration.id, link!.jiraIssueKey, ticketId, 'UPDATE_ISSUE', shaped.skipped, editMeta, shaped.fields);

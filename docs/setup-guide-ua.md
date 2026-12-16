@@ -230,6 +230,7 @@ Go to **Connections** → **Freshworks** → **Add**.
 | **Domain** | Your Freshworks domain | `company.freshservice.com` |
 | **API Key** | Agent API key | Find it under **Profile** → **API Key** |
 | **Service Agent ID** | Numeric bot agent ID used as requester for tickets created from Jira when no requester is mapped | Automatically detected when saved |
+| **Time zone of dates** | Time zone in the profiles of the agents who pick dates ([details](configuration.md#time-zone-of-dates)). Set it when a rule maps dates; empty is UTC | `Europe/Copenhagen` |
 
 You can also create a connection through the API.
 

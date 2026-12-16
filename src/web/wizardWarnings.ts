@@ -8,6 +8,8 @@
 // - status and priority rows: src/services/sync/statusPriorityMapping.ts, where the first matching row wins;
 // - Freshworks -> Jira status: resolveFreshStatusToJira (statusPriorityMapping.ts) has a fallback only for codes 2-5, and is
 //   used only when no field mapping owns the Jira status (systemMapping in ruleMapping.ts);
+// - dates: shapeDate (jiraFieldShaping.ts) and startFreshDatesAtLocalMidnight (ruleMapping.ts) use the time zone of the
+//   Freshworks connection, UTC without one;
 // - the labels <-> tags filter: isLabelTagMapping (src/services/sync/labelTagMerge.ts), the only mappings it applies to.
 import type { JiraCreateMetaFieldInfo } from './dto.js';
 
@@ -151,9 +153,10 @@ function unusedRows(
  * used, the status of new Freshworks tickets, Freshworks statuses that never reach Jira, a labels <-> tags filter without a
  * mapping to apply to, and option values without the numeric id Freshworks uses for the field (`freshIdField`). `jiraFields` is the field catalogue with schema (a field without one
  * is skipped); `createMeta` the create screen of the rule's issue type, or null while unknown; `freshStatuses` the statuses of the
- * Freshworks connection, empty while they are not loaded (then no status is reported as uncovered).
+ * Freshworks connection, empty while they are not loaded (then no status is reported as uncovered); `zonelessDates` the
+ * Freshservice date fields that hold a time, only for a connection without a time zone of dates.
  */
-export function collectWizardWarnings(rule: WarningRule, jiraFields: WarningJiraField[], createMeta: JiraCreateMetaFieldInfo[] | null, freshStatuses: Array<{ id: number; name: string }> = []): WizardWarning[] {
+export function collectWizardWarnings(rule: WarningRule, jiraFields: WarningJiraField[], createMeta: JiraCreateMetaFieldInfo[] | null, freshStatuses: Array<{ id: number; name: string }> = [], zonelessDates: string[] = []): WizardWarning[] {
   const warnings: WizardWarning[] = [];
   const direction = rule.direction;
   const fieldMappings = rule.fieldMappings || [];
@@ -239,6 +242,16 @@ export function collectWizardWarnings(rule: WarningRule, jiraFields: WarningJira
   const filterMode = rule.labelTagFilter?.mode;
   if ((filterMode === 'ALLOW' || filterMode === 'DENY') && !fieldMappings.some(isLabelTagMapping)) {
     warnings.push({ stage: 'features', message: 'The labels ⟷ tags filter has no effect: the rule has no field mapping between Jira labels and Freshworks tags. Add one under Field mappings, or turn the filter off.' });
+  }
+
+  // e2. Without a time zone on the connection the day of a Freshservice date that holds a time is the UTC day.
+  // A mapping against the rule direction never runs.
+  const shifted = fieldMappings.filter(m => (m.syncOnCreate !== false || m.syncOnUpdate !== false)
+    && !(direction === 'FRESH_TO_JIRA' && m.direction === 'JIRA_TO_FRESH') && !(direction === 'JIRA_TO_FRESH' && m.direction === 'FRESH_TO_JIRA')
+    && zonelessDates.includes(String(m.freshField ?? '').trim().replace(/^custom_fields\./i, ''))
+    && (jiraFields.find(f => f.id === jiraTarget(m.jiraField))?.schema ?? createMeta?.find(f => f.fieldId === jiraTarget(m.jiraField))?.schema)?.type === 'date');
+  if (shifted.length > 0) {
+    warnings.push({ stage: 'fields', message: `${shifted.map(m => m.freshField).join(', ')}: Freshservice stores a picked day as midnight in the agent's time zone, and the Freshworks connection has no time zone of dates, so the day can shift by one between Freshservice and Jira. Set "Time zone of dates" on the connection.` });
   }
 
   // f. A group, department, product, status, priority, urgency, impact or source is a number in Freshworks: a name fails

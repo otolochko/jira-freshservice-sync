@@ -158,6 +158,25 @@ Typed by [`FreshConfig`](../src/types/index.ts).
 | `domain` | string | Yes | Domain of the Freshworks instance (e.g., `helpdesk.freshservice.com` or `company.freshdesk.com`). |
 | `apiKey` | string | Yes (on create) | Freshworks API key generated from an admin/agent profile. |
 | `serviceAgentId` | number | Required for Jira → Freshworks creation | Freshworks Agent User ID (numeric, e.g., `19001234567`) of the sync bot. Filled in automatically from the credential test when left blank. |
+| `dateTimezone` | string | No | IANA time zone of dates, such as `Europe/Copenhagen` (**Time zone of dates** in the connection dialog). Unset means UTC. See [Time zone of dates](#time-zone-of-dates). |
+
+#### Time zone of dates
+
+Freshservice stores a day picked in a date field as midnight in the time zone of the agent's profile and returns it in UTC. For an agent in Copenhagen, 17 December is `2026-12-16T23:00:00Z`, so without a time zone a Jira date field gets 16 December. Set `dateTimezone` to the time zone in the profiles of the agents who pick dates:
+
+- **Freshworks → Jira:** a Jira date field gets the day on which the Freshworks date and time falls in that zone. This applies to every Freshworks field that holds a time, such as `due_by`, on both products. A Jira date-time field gets the same instant as before; a date without a time becomes the start of that day in the zone.
+- **Jira → Freshworks:** a date written to a Freshservice date field that holds a time (`date_only: false` in the field catalogue) is stored as the start of that day in the zone, as the Freshservice UI does. Freshdesk date fields hold no time and get the plain date.
+
+Daylight saving time is followed. One connection has one zone, so agents in several time zones can still see a neighbouring day. The rule editor warns when a Jira date field is mapped to such a Freshservice field and the connection has no time zone.
+
+**Existing pairs.** Set the zone before you map dates where you can. Setting or changing it writes nothing by itself, and ordinary polling leaves existing dates alone. A forced sync, or a change of the date mapping, reads them again in the new zone, so a pair whose sides disagree then gets the day of the side the sync runs from. The side that is right depends on where the date was entered:
+
+| The date was | Wrong side | Resync the pair with `direction` |
+|---|---|---|
+| picked in Freshservice by an agent east of UTC | Jira has the day before | `FRESH_TO_JIRA` |
+| written by the Hub from Jira, with agents west of UTC | Freshservice shows the evening before | `JIRA_TO_FRESH` |
+
+Use `POST /api/integrations/:id/links/:linkId/resync` with that `direction`, or enter the date again on the side that is right. The other direction puts the wrong day on both sides. West of UTC, correct the pairs before you use the dashboard's **Resync** or change the date mapping: both can run from Freshworks and move a correct Jira date to the day before. A resync rewrites every mapped field of the pair.
 
 #### Service agent identity
 
@@ -168,7 +187,8 @@ Typed by [`FreshConfig`](../src/types/index.ts).
   "platform": "freshservice",
   "domain": "company.freshservice.com",
   "apiKey": "f8a7d90e6b5c4a3b2a1",
-  "serviceAgentId": 19001234567
+  "serviceAgentId": 19001234567,
+  "dateTimezone": "Europe/Copenhagen"
 }
 ```
 
@@ -842,6 +862,7 @@ Three read-only aids in the editor; none of them saves, changes the form or bloc
   - for a rule that syncs Freshworks → Jira and has no field mapping that sets the Jira status: the statuses of the Freshworks connection outside `2`–`5` that have no row usable Freshworks → Jira, listed by name and code (for example Freshdesk's built-in `6` Waiting on Customer and `7` Waiting on Third Party). A ticket in such a status leaves the Jira status unchanged. Nothing is listed while the connection's statuses are not loaded.
   - in Stage 2: a labels ⟷ tags filter that is on while the rule has no field mapping between Jira `labels` (or `fields.labels`) and Freshworks `tags` in any direction, so the filter has no effect ([3.13](#313-title-templates-comment-headers-and-labels--tags)).
   - in Stage 6, for a mapping of `group_id`, `department_id`, `product_id`, `status`, `priority`, `source`, `urgency` or `impact`, which hold a number in Freshworks: no option rows (unless the Jira field is a number) or rows without the number; for Jira → Freshworks also a default or fallback value that no row maps and that has no number, that a row for another value takes, or that is stored empty (not for the `_id` fields), and a row without a Freshworks value; for Freshworks → Jira also a row without a Jira value, which clears the Jira field (not reported for the Jira status, which it leaves unchanged). See [Project Pitfalls §32](project-pitfalls.md#32-rule-editor-warnings-mirror-runtime-rules).
+  - in Stage 6, a mapping between a Jira date field and a Freshservice date field that holds a time, while the Freshworks connection has no [time zone of dates](#time-zone-of-dates): the day can shift by one.
 
 ### 4.5 Change notes and rule history
 

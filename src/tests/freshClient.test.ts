@@ -1168,3 +1168,16 @@ test('assertFreshRuleOptionsSupported refuses sub-task sync and a department on 
   assertFreshRuleOptionsSupported('freshdesk', {});
   assertFreshRuleOptionsSupported('freshservice', { subtaskSync: { enabled: true } as any, freshDepartmentId: 5 });
 });
+
+test('getTimedDateFields names only the Freshservice date fields whose value holds a time (JFSHD-206)', async () => {
+  const fresh = new FreshClient({ platform: 'freshservice', domain: 'test.freshservice.com', apiKey: 'k', dateTimezone: 'Europe/Kyiv' });
+  assert.equal(fresh.dateTimezone, 'Europe/Kyiv');
+  let reads = 0;
+  (fresh as any).client = { get: async () => { reads++; return { data: { ticket_fields: [
+    { name: 'due', field_type: 'custom_date', date_only: false }, { name: 'day', field_type: 'custom_date', date_only: true },
+    { name: 'cf_date', type: 'custom_date' }, { name: 'note', field_type: 'custom_text', date_only: false }
+  ] } }; } };
+  assert.deepEqual([...await fresh.getTimedDateFields()], ['due']);
+  assert.equal((await fresh.getTicketFieldTypes()).get('day'), 'custom_date');
+  assert.equal(reads, 1, 'both read one cached catalogue');
+});

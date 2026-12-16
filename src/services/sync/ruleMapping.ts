@@ -4,6 +4,7 @@ import type { FieldMapping, FreshConfig, FreshTicket, IntegrationRule, JiraIssue
 import { classifyFreshField } from './fieldMapping.js';
 import { findPreferredFieldMapping, jiraTargetField, jiraMappedAssignee, jiraMappedPriority, jiraMappedStatus, mapCustomFieldsFreshToJira, mapCustomFieldsJiraToFresh, mappedJiraUsers } from './fieldMappers.js';
 import { shapeJiraFields, type JiraFieldMetaMap } from './jiraFieldShaping.js';
+import { isValidDateKey, startOfLocalDay } from './scheduleHelper.js';
 import { resolveFreshPriorityToJira, resolveFreshStatusToJira, resolveJiraPriorityToFresh, resolveJiraStatusToFresh } from './statusPriorityMapping.js';
 import { renderFreshSubjectOnCreate, renderJiraSummaryOnCreate, stripFreshSubject, stripJiraSummary } from './textTemplate.js';
 import { resolveFreshAgentToJiraUser, resolveFreshValueToJiraAccount, resolveJiraUserToFreshAgent, resolveJiraUserToFreshAgentStrict } from './userMapping.js';
@@ -55,6 +56,7 @@ export async function resolveJiraToFreshValues(
   }
   const mappedCustomFields = mapCustomFieldsJiraToFresh(integration, issue.fields, isCreate, issue.key, freshAgents);
   await clearFreshTextFieldsWithEmptyString(mappedCustomFields.custom, freshClient);
+  await startFreshDatesAtLocalMidnight(mappedCustomFields.custom, freshClient);
   if (isCreate && integration.freshCustomFieldForIssueKey) {
     mappedCustomFields.custom[integration.freshCustomFieldForIssueKey] = jiraKey;
   }
@@ -80,6 +82,20 @@ async function clearFreshTextFieldsWithEmptyString(custom: Record<string, any>, 
     return;
   }
   for (const key of cleared) if (FRESH_TEXT_TYPES.has(types.get(key) ?? '')) custom[key] = '';
+}
+
+/**
+ * A date without a time written to a Freshservice date field that holds one is stored as midnight UTC, the evening before
+ * west of UTC. With a time zone on the connection it is written as the start of that day there, as the Freshservice UI
+ * stores a picked day (JFSHD-206). The field catalogue is read only for such a value; a failed read is thrown, before
+ * any write, because the value would be stored as another day.
+ */
+export async function startFreshDatesAtLocalMidnight(custom: Record<string, any>, freshClient: FreshClient): Promise<void> {
+  const zone = freshClient.dateTimezone;
+  const dates = Object.keys(custom).filter(key => isValidDateKey(custom[key]));
+  if (!zone || !dates.length) return;
+  const timed = await freshClient.getTimedDateFields();
+  for (const key of dates) if (timed.has(key)) custom[key] = startOfLocalDay(custom[key], zone).toISOString().replace('.000Z', 'Z');
 }
 
 /**
@@ -166,11 +182,12 @@ function mappedAssignee(value: any, integration: IntegrationRule): { accountId: 
 /**
  * Freshworks -> Jira field values shaped by the Jira screen metadata (JFSHD-106): `meta` is the issue's editmeta on
  * an update and the create screen on a create; undefined when it could not be read, which keeps the values as
- * mapped. Fields that cannot be written are left out and returned in `skipped`. Shared by the handler and the
- * rule preview (Project Pitfalls §10).
+ * mapped. Fields that cannot be written are left out and returned in `skipped`. `dateTimezone` is the Freshworks
+ * connection's time zone of dates (`FreshClient.dateTimezone`, JFSHD-206). Shared by the handler and the rule preview
+ * (Project Pitfalls §10).
  */
-export function shapeFreshToJiraFields(integration: IntegrationRule, fields: Record<string, any>, meta: JiraFieldMetaMap | undefined) {
-  return shapeJiraFields(fields, meta && Object.keys(meta).length ? meta : undefined, integration);
+export function shapeFreshToJiraFields(integration: IntegrationRule, fields: Record<string, any>, meta: JiraFieldMetaMap | undefined, dateTimezone: string | undefined) {
+  return shapeJiraFields(fields, meta && Object.keys(meta).length ? meta : undefined, integration, dateTimezone);
 }
 
 /**
@@ -195,7 +212,8 @@ export function buildFreshToJiraCreateInput(
   rawDescription: string,
   resolved: Pick<Awaited<ReturnType<typeof resolveFreshToJiraValues>>,
     'mappedCustomFields' | 'systemMapping' | 'priorityMapping' | 'assigneeMapping' | 'targetJiraPriority' | 'targetJiraAssignee'>,
-  createMeta?: JiraFieldMetaMap
+  createMeta?: JiraFieldMetaMap,
+  dateTimezone?: string
 ) {
   const { mappedCustomFields, systemMapping, priorityMapping, assigneeMapping, targetJiraPriority, targetJiraAssignee } = resolved;
   if (integration.jiraCustomFieldForTicketId) {
@@ -208,7 +226,7 @@ export function buildFreshToJiraCreateInput(
   if (!chosenSummary) throw new Error('Jira issue summary is required; enable a creation mapping or provide a non-empty mapped value');
   const createSummary = renderJiraSummaryOnCreate(integration, chosenSummary, ticketId);
   const description = createDescriptionMapping ? (mappedCustomFields.description ?? '') : rawDescription;
-  const { fields: createFields, skipped: skippedFields } = shapeFreshToJiraFields(integration, mappedCustomFields.custom, createMeta);
+  const { fields: createFields, skipped: skippedFields } = shapeFreshToJiraFields(integration, mappedCustomFields.custom, createMeta, dateTimezone);
   if (priorityMapping && targetJiraPriority !== undefined) createFields.priority = targetJiraPriority;
   if (assigneeMapping && targetJiraAssignee !== undefined) createFields.assignee = targetJiraAssignee;
   return { createSummary, description, createFields, skippedFields };

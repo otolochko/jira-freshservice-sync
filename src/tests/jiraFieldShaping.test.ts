@@ -403,3 +403,27 @@ test('a disabled option is never written: an enabled one with the same name wins
   skips(meta, 'Retired (ID: 3)', /is a disabled option/);
   skips({ schema: { type: 'array', items: 'option' }, allowedValues: meta.allowedValues }, ['gold', 'Retired'], /"Retired" is a disabled option/);
 });
+
+test('with a time zone of dates an instant is the day it falls on there; a date alone keeps its day (JFSHD-206)', () => {
+  const date: JiraFieldMeta = { schema: { type: 'date' } };
+  const datetime: JiraFieldMeta = { schema: { type: 'datetime' } };
+  const day = (value: string, zone?: string) => shapeJiraFieldValue(date, value, integration, zone);
+  // What Freshservice returns for 17 December picked in its UI by an agent in each zone.
+  assert.deepEqual(day('2026-12-16T23:00:00Z', 'Europe/Copenhagen'), { value: '2026-12-17' });
+  assert.deepEqual(day('2026-12-16T22:00:00Z', 'Europe/Kyiv'), { value: '2026-12-17' });
+  assert.deepEqual(day('2026-12-17T05:00:00Z', 'America/New_York'), { value: '2026-12-17' });
+  assert.deepEqual(day('2026-06-30T22:00:00Z', 'Europe/Copenhagen'), { value: '2026-07-01' }, 'summer time');
+  for (const same of ['2026-12-17T00:30:00+02:00', '2026-12-17T00:30:00.000+0200', '2026-12-17 00:30:00+0200']) {
+    assert.deepEqual(day(same, 'Europe/Kyiv'), { value: '2026-12-17' }, same);
+    assert.deepEqual(day(same, 'UTC'), { value: '2026-12-16' }, same);
+  }
+  assert.deepEqual(day('2026-12-16T23:00:00Z'), { value: '2026-12-16' }, 'without a zone the written day, as before');
+  assert.deepEqual(day('2026-12-17', 'America/New_York'), { value: '2026-12-17' });
+  assert.deepEqual(day('2026-12-17T01:00:00', 'America/New_York'), { value: '2026-12-17' }, 'no offset: not an instant');
+  assert.ok('skip' in day('2026-02-30T10:00:00Z', 'Europe/Kyiv'));
+
+  const when = (value: string, zone?: string) => shapeJiraFieldValue(datetime, value, integration, zone);
+  assert.deepEqual(when('2026-12-17', 'Europe/Copenhagen'), { value: '2026-12-16T23:00:00.000+0000' });
+  assert.deepEqual(when('2026-12-17'), { value: '2026-12-17T00:00:00.000+0000' });
+  assert.deepEqual(when('2026-12-17T10:00:00Z', 'Europe/Copenhagen'), { value: '2026-12-17T10:00:00.000+0000' }, 'an instant stays the same instant');
+});

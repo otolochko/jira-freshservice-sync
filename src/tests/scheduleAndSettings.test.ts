@@ -6,7 +6,7 @@ import path from 'node:path';
 import assert from 'node:assert/strict';
 import Database from 'better-sqlite3';
 import { isWithinSchedule, ScheduleDeferredError, isValidTimeZone, isValidDateKey, effectiveWorkingDays, effectiveTimeZone,
-  MAX_HOLIDAY_DATES, type ScheduleRule } from '../services/sync/scheduleHelper.js';
+  MAX_HOLIDAY_DATES, startOfLocalDay, type ScheduleRule } from '../services/sync/scheduleHelper.js';
 import { assertWithinSchedule } from '../services/sync/handlerSteps.js';
 import { AppDatabase } from '../db/database.js';
 import { apiRoutes } from '../routes/api.js';
@@ -865,4 +865,16 @@ test('JFSHD-112 the rule preview draft validates the schedule settings like a sa
     assert.equal(res.statusCode, 400);
     assert.ok(res.json().details.fields['rule.scheduleTimezone'], res.body);
   } finally { await f.close(); }
+});
+
+test('startOfLocalDay is local midnight, also when daylight saving time moves or skips it (JFSHD-206)', () => {
+  const start = (day: string, zone: string) => startOfLocalDay(day, zone).toISOString();
+  assert.equal(start('2026-12-20', 'UTC'), '2026-12-20T00:00:00.000Z');
+  assert.equal(start('2026-12-20', 'Europe/Copenhagen'), '2026-12-19T23:00:00.000Z');
+  assert.equal(start('2026-07-01', 'Europe/Copenhagen'), '2026-06-30T22:00:00.000Z');
+  assert.equal(start('2026-12-17', 'America/New_York'), '2026-12-17T05:00:00.000Z');
+  // The day of a clock change starts before the change.
+  assert.equal(start('2026-03-29', 'Europe/Copenhagen'), '2026-03-28T23:00:00.000Z');
+  // Cairo skips midnight on 2026-04-24: the day starts at 01:00 local time.
+  assert.equal(start('2026-04-24', 'Africa/Cairo'), '2026-04-23T22:00:00.000Z');
 });

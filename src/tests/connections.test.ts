@@ -2012,3 +2012,27 @@ test('polling records an unavailable assigned connection and queues no work for 
   }
   assert.deepEqual((db as any).db.prepare('SELECT id FROM queue_jobs').all(), []);
 });
+
+test('a Freshworks connection keeps a time zone of dates until it is removed, and refuses an unknown one (JFSHD-206)', async t => {
+  const f = await fixture(t);
+  stubProviders(t);
+  const created = await f.call('POST', '/api/connections', freshBody({ dateTimezone: 'europe/copenhagen' }));
+  assert.equal(created.statusCode, 201, created.body);
+  const { id, config } = created.json().connection;
+  assert.equal(config.dateTimezone, 'Europe/Copenhagen', 'in the letter case of the runtime');
+  const put = (over: object) => f.call('PUT', `/api/connections/${id}`, { config: { platform: 'freshservice', domain: 'a.freshservice.com', ...over } });
+
+  assert.equal((await put({})).json().connection.config.dateTimezone, 'Europe/Copenhagen', 'absent keeps it');
+  const refused = await put({ dateTimezone: '+02:00' });
+  assert.equal(refused.statusCode, 400);
+  assert.ok(refused.json().details.fields['config.dateTimezone'][0].includes('IANA'));
+  assert.equal(f.db.getFreshConnectionConfig(id)!.dateTimezone, 'Europe/Copenhagen');
+  for (const removed of ['', null]) {
+    assert.equal((await put({ dateTimezone: 'Europe/Kyiv' })).json().connection.config.dateTimezone, 'Europe/Kyiv');
+    assert.equal((await put({ dateTimezone: removed })).statusCode, 200);
+    assert.equal(Object.hasOwn(f.db.getFreshConnectionConfig(id)!, 'dateTimezone'), false, JSON.stringify(removed));
+  }
+  const without = await f.call('POST', '/api/connections', freshBody({ dateTimezone: '' }));
+  assert.equal(without.statusCode, 201);
+  assert.equal(Object.hasOwn(f.db.getFreshConnectionConfig(without.json().connection.id)!, 'dateTimezone'), false);
+});
