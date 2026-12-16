@@ -1,7 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { FreshClient, assertFreshTicketTypeCanCreate } from '../services/freshservice/freshClient.js';
-import { mapCustomFieldsJiraToFresh } from '../services/sync/fieldMappers.js';
+import { normalizeFreshPayload } from '../services/freshservice/freshPayload.js';
+import { mapCustomFieldsFreshToJira, mapCustomFieldsJiraToFresh } from '../services/sync/fieldMappers.js';
 
 function client(platform: 'freshservice' | 'freshdesk') {
   return new FreshClient({ platform, domain: 'example.invalid', apiKey: 'test', serviceAgentId: 7 });
@@ -79,4 +80,14 @@ test('created tickets are raised by the service agent unless a requester is mapp
   (unconfigured as any).client = stub;
   await assert.rejects(unconfigured.createTicket({ subject: 'S', description: 'D' }), (error: any) => error.status === 400 && /service agent ID/.test(error.message));
   assert.equal(bodies.length, 3);
+});
+
+test('a group mapping with ids in its option rows writes the id and reads it back as the Jira option, fallbacks included', () => {
+  const rule = { fieldMappings: [{ jiraField: 'customfield_1', freshField: 'group_id', direction: 'BIDIRECTIONAL', defaultValueOnCreate: 'Support Team B',
+    emptyFallback: 'Support Team B', valueMapping: [{ from: 'Support Team A', to: 'Support Team A (ID: 101)' }, { from: 'Support Team B', to: 'Support Team B (ID: 102)' }] }] } as any;
+  const written = (value: unknown) => normalizeFreshPayload(mapCustomFieldsJiraToFresh(rule, { customfield_1: value } as any, true).standard);
+  assert.deepEqual(written({ value: 'Support Team A' }), { group_id: 101 });
+  assert.deepEqual(written(null), { group_id: 102 });
+  assert.deepEqual(mapCustomFieldsFreshToJira(rule, { group_id: 101 } as any).custom, { customfield_1: 'Support Team A' });
+  assert.deepEqual(mapCustomFieldsFreshToJira(rule, { group_id: null } as any).custom, { customfield_1: 'Support Team B' });
 });

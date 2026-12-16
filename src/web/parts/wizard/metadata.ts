@@ -1,6 +1,7 @@
 import type { ApiClient } from '../../apiClient.js';
 import type { App } from '../../app.js';
-import { defaultFreshStatuses, defaultJiraIssueTypes, defaultJiraPriorities, defaultJiraProjects, defaultJiraStatuses } from './catalogues.js';
+import { defaultFreshStatuses, defaultJiraIssueTypes, defaultJiraPriorities, defaultJiraProjects, defaultJiraStatuses, freshTicketKey } from './catalogues.js';
+import { completeFreshIds } from './mappings.js';
 import type { FieldOption, FreshAgentOption, FreshStatus, IdName, JiraIssueType, JiraPriority, JiraProject, JiraStatus, JiraUserOption } from './types.js';
 import type { JiraFieldSchema } from '../../wizardWarnings.js';
 
@@ -359,13 +360,25 @@ export function wizardMetadataPart(api: ApiClient) {
                     const options = f.name && Array.isArray(fieldOptions[f.name])
                       ? (fieldOptions[f.name] as unknown[]).filter((o): o is string => typeof o === 'string') : [];
                     return {
-                      id: f.name || String(f.id),
+                      id: f.name ? freshTicketKey(f.name, f.custom === true) : String(f.id),
                       name: f.label || f.name || String(f.id),
                       type: f.type || 'text',
                       custom: f.custom === true,
                       ...(options.length ? { options } : {})
                     };
                   });
+                  // Rules saved before the picker offered ticket keys hold the form field name, which Freshworks rejects.
+                  const renamed = new Set<string>();
+                  // Closing the field settings keeps their copy of the row, which can belong to another rule: only open ones count.
+                  // A closed editor keeps its form too, and has nothing to save.
+                  if (this.wizardOpen) for (const row of [...(this.wizardForm.fieldMappings || []), this.fieldSettingsModalOpen ? this.selectedFieldMapping : null]) {
+                    const field = row && (data.fields as RawFreshField[]).find(f => f.name === row.freshField);
+                    const key = field?.name ? freshTicketKey(field.name, field.custom === true) : '';
+                    if (!row || !key || key === row.freshField) continue;
+                    renamed.add(row.freshField + ' → ' + key);
+                    row.freshField = key;
+                  }
+                  if (renamed.size) this.notify('Field mapping keys corrected: ' + [...renamed].join(', ') + '. Check their option rows and save the rule.', 'info', 20000);
                 }
                 this.freshAgents = toFreshAgentOptions(data.agents);
                 const fields: Array<RawFreshField | null> = Array.isArray(data.fields) ? data.fields : [];
@@ -381,6 +394,8 @@ export function wizardMetadataPart(api: ApiClient) {
                   : [];
                 this.freshDepartments = toIdNameList(data.departments);
                 this.freshGroups = toIdNameList(data.groups);
+                // Field settings opened before the groups arrived get their ids now, as those opened later do.
+                if (this.fieldSettingsModalOpen && this.selectedFieldMapping) completeFreshIds(this.selectedFieldMapping, this.valueMappingOptions('fresh'));
                 this.freshListsTruncated = Array.isArray(data.truncated) ? data.truncated.filter((x: unknown): x is string => typeof x === 'string') : [];
                 this.freshStatuses = (Array.isArray(data.statuses) ? data.statuses : [])
                   .map((x: { id?: unknown; name?: unknown } | null) => ({ id: Number(x?.id), name: String(x?.name || ('Status ' + x?.id)) }))
