@@ -283,11 +283,12 @@ export function collectWizardWarnings(rule: WarningRule, jiraFields: WarningJira
         : `Freshworks returns ${idField} as a numeric id, and its mapping to ${jiraName} has no option row with a Freshworks value: ${unmapped}. Open the field settings and add a row per ${noun}.` });
       continue;
     }
-    // An empty cell clears an `_id` field (normalizeFreshPayload sends null) and fails the write of any other.
-    const empty = toFresh ? rows.filter(row => blank(sentToFresh(row))).map(row => String(row.from).trim()) : [];
-    if (empty.length > 0) {
+    // An empty cell clears an `_id` field (normalizeFreshPayload sends null for '') and fails the write of any other, as spaces do.
+    for (const clears of toFresh ? [true, false] : []) {
+      const empty = rows.filter(row => blank(sentToFresh(row)) && (idField.endsWith('_id') && String(sentToFresh(row) ?? '') === '') === clears).map(row => String(row.from).trim());
+      if (empty.length === 0) continue;
       const one = empty.length === 1;
-      const effect = idField.endsWith('_id') ? `${one ? 'that value clears' : 'those values clear'} the ${noun} of the ticket` : `${one ? 'that value fails' : 'those values fail'} the sync`;
+      const effect = clears ? `${one ? 'that value clears' : 'those values clear'} the ${noun} of the ticket` : `${one ? 'that value fails' : 'those values fail'} the sync`;
       warnings.push({ stage: 'fields', message: `${one ? '1 option row' : empty.length + ' option rows'} of ${idField} (${empty.slice(0, 5).join(', ')}${empty.length > 5 ? `, and ${empty.length - 5} more` : ''}) ${one ? 'names' : 'name'} no ${noun}, so ${effect}.` });
     }
     // A row without a Jira value writes an empty value to Jira (applyValueMapping); an empty status makes no transition.

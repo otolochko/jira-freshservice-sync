@@ -812,6 +812,10 @@ test('warnings: status, priority, urgency, impact, source and product values nee
   const empty = { valueMapping: [{ from: 'P3', to: '' }] };
   assert.deepEqual(of(empty), ['1 option row of urgency (P3) names no urgency, so that value fails the sync.']);
   assert.deepEqual(of({ ...empty, freshField: 'product_id' }), ['1 option row of product_id (P3) names no product, so that value clears the product of the ticket.']);
+  // Only '' becomes null: spaces fail the write of an `_id` field too.
+  assert.deepEqual(of({ freshField: 'product_id', valueMapping: [{ from: 'P3', to: '' }, { from: 'P4', to: ' ' }] }), [
+    '1 option row of product_id (P3) names no product, so that value clears the product of the ticket.',
+    '1 option row of product_id (P4) names no product, so that value fails the sync.']);
 
   // Freshworks -> Jira only: nothing fails, but the code never matches a name, so Jira gets the number.
   for (const oneWay of [(mapping: object) => of({ ...mapping, direction: 'FRESH_TO_JIRA' }), (mapping: object) => of(mapping, 'FRESH_TO_JIRA')]) {

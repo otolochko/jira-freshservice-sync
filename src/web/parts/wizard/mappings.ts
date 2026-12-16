@@ -19,6 +19,8 @@ function namedIdOption(options: string[], value: unknown): string | undefined {
 export function completeFreshIds(row: FieldRow, options: string[]): void {
   if (!freshIdField(row.freshField)) return;
   for (const vm of row.valueMapping || []) {
+    // Only '' clears an `_id` field (normalizeFreshPayload); spaces fail the write.
+    if (String(vm.to ?? '').trim() === '') vm.to = '';
     // A row with `Name (ID: 12)` on its Jira side is complete for applyValueMapping; a bare number there is a Jira value.
     if (!freshIdOf(vm.to) && !hasLabelledId(vm.from)) vm.to = namedIdOption(options, vm.to) ?? vm.to;
   }

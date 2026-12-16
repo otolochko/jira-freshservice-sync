@@ -465,6 +465,19 @@ test('Jira options that are numbers do not collide with Freshworks codes: the ro
   assert.deepEqual(saved([{ from: '', to: 'High' }, { from: 'Old', to: 'Gone' }]), [{ from: '', to: 'High (ID: 3)' }, { from: 'Old', to: 'Gone' }]);
 });
 
+test('an option cell of spaces is saved as empty for a group, and kept for a field without codes', () => {
+  const { app } = dashboard();
+  const saved = (freshField: string) => {
+    const row = { jiraField: 'customfield_1', freshField, direction: 'BIDIRECTIONAL', valueMapping: [{ from: 'None', to: ' ' }] };
+    app.wizardForm.fieldMappings = [row];
+    app.openFieldSettings(row, 0);
+    app.selectedFieldMapping.valueMapping[0].to = ' ';
+    app.saveFieldSettings();
+    return app.wizardForm.fieldMappings[0].valueMapping[0].to;
+  };
+  assert.deepEqual(['group_id', 'product_id', 'urgency', 'cf_notes'].map(saved), ['', '', '', ' ']);
+});
+
 test('an emptied default or fallback of a field with codes is saved as not set', () => {
   const { app } = dashboard();
   const saved = (freshField: string) => {

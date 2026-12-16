@@ -2623,7 +2623,8 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
     unchanged. Only for Jira → Freshworks: a default or fallback value (one the engine can reach) is reported when it has no
     id and no row maps it, when it is `''` for a field that is not an `_id`, and when it has the `Name (ID: 3)` form but a
     row with that name or number as its Jira value takes it; a row with an empty Freshworks side is reported as
-    clearing an `_id` field (`normalizeFreshPayload` sends `null`) and as failing for the other fields (`''` is rejected).
+    clearing an `_id` field (`normalizeFreshPayload` sends `null` for `''`) and as failing for the other fields (`''`
+    is rejected). Spaces are rejected for every field; the field settings save them as `''`.
 - **Rule (form field names are not ticket keys):** the Freshworks form field catalogue names some built-in fields
   differently from the ticket (`group` → `group_id`, `department`, `agent`, `requester`, `ticket_type`, `company`,
   `product`). The editor turns them into ticket keys with `freshTicketKey` (`src/web/parts/wizard/catalogues.ts`) for
