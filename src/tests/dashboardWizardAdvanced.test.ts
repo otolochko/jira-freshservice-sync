@@ -468,13 +468,14 @@ test('Jira options that are numbers do not collide with Freshworks codes: the ro
 test('an emptied default or fallback of a field with codes is saved as not set', () => {
   const { app } = dashboard();
   const saved = (freshField: string) => {
-    const row = { jiraField: 'customfield_1', freshField, direction: 'BIDIRECTIONAL', defaultValueOnCreate: '', emptyFallback: '' };
+    const row = { jiraField: 'customfield_1', freshField, direction: 'BIDIRECTIONAL', defaultValueOnCreate: '', emptyFallback: ' ' };
     app.wizardForm.fieldMappings = [row];
     app.openFieldSettings(row, 0);
     app.saveFieldSettings();
     return Object.keys(app.wizardForm.fieldMappings[0]).filter(key => key === 'defaultValueOnCreate' || key === 'emptyFallback');
   };
   assert.deepEqual(saved('urgency'), []);
+  assert.deepEqual(saved('group_id'), []);
   assert.deepEqual(saved('cf_notes'), ['defaultValueOnCreate', 'emptyFallback']);
 });
 

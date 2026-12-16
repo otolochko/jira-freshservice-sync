@@ -222,9 +222,10 @@ export function wizardMappingsPart() {
     saveFieldSettings(): void {
       if (this.selectedFieldIndex >= 0 && this.selectedFieldMapping) {
         completeFreshIds(this.selectedFieldMapping, this.valueMappingOptions('fresh'));
-        // An emptied input is '', which is no number and fails the write of a code (normalizeFreshPayload): saved as not set.
+        // An emptied input is '' (or spaces), which is no number and fails the write of a code (normalizeFreshPayload): saved as not set.
         if (this.selectedFreshIdField) for (const key of ['defaultValueOnCreate', 'emptyFallback']) {
-          if (this.selectedFieldMapping[key] === '') delete this.selectedFieldMapping[key];
+          const value = this.selectedFieldMapping[key];
+          if (typeof value === 'string' && value.trim() === '') delete this.selectedFieldMapping[key];
         }
         this.wizardForm.fieldMappings[this.selectedFieldIndex] = JSON.parse(JSON.stringify(this.selectedFieldMapping));
       }
