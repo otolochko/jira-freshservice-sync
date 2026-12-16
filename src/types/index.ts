@@ -53,6 +53,8 @@ export interface FreshConfig {
   domain: string; // e.g. "mycompany.freshservice.com"
   apiKey: string;
   serviceAgentId?: number; // ID of the bot agent in Freshworks to avoid echo loops
+  /** IANA time zone in which a Freshworks date with a time is a calendar day (JFSHD-206); absent means UTC. */
+  dateTimezone?: string;
 }
 
 /** A named Jira site. `config` holds the credentials and is never returned by the API. */

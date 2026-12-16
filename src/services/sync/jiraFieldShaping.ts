@@ -7,6 +7,7 @@
 import { descriptionToAdf } from '../jira/adfHelper.js';
 import type { IntegrationRule } from '../../types/index.js';
 import { extractIdAndLabel } from './fieldMappers.js';
+import { localTime, startOfLocalDay } from './scheduleHelper.js';
 import { resolveFreshValueToJiraAccount } from './userMapping.js';
 
 /** Schema and allowed values of one Jira field, as editmeta and createmeta return them. */
@@ -79,19 +80,29 @@ function calendarDate(text: string): string | undefined {
   return date.getUTCFullYear() === year && date.getUTCMonth() === month - 1 && date.getUTCDate() === day ? text.slice(0, 10) : undefined;
 }
 
-function shapeDate(value: unknown): ShapedJiraValue {
-  const date = calendarDate(String(value).trim());
-  return date ? { value: date } : { skip: `${quoted(value)} is not a date (YYYY-MM-DD)` };
+/**
+ * The calendar day of a value. An instant (a time with `Z` or an offset) is the day it falls on in `dateTimezone`, the
+ * time zone of the Freshworks connection: Freshservice stores a picked day as local midnight and returns it in UTC, which
+ * is the day before east of UTC (JFSHD-206). Without a time zone, and for a date alone, the day is the one written.
+ */
+function shapeDate(value: unknown, dateTimezone: string | undefined): ShapedJiraValue {
+  const text = String(value).trim();
+  const date = calendarDate(text);
+  if (!date) return { skip: `${quoted(value)} is not a date (YYYY-MM-DD)` };
+  const instant = dateTimezone && /[T ].*(?:Z|[+-]\d{2}:?\d{2})$/i.test(text)
+    ? Date.parse(text.replace(' ', 'T').replace(/([+-]\d{2})(\d{2})$/, '$1:$2')) : NaN;
+  return { value: Number.isFinite(instant) ? localTime(new Date(instant), dateTimezone!).dateKey : date };
 }
 
 /**
- * Jira's datetime format, always UTC: `2026-12-04T10:00:00.000+0000`. A date alone is midnight UTC, and a time
- * without an offset is read as UTC, never in the server's time zone.
+ * Jira's datetime format, always UTC: `2026-12-04T10:00:00.000+0000`. A date alone is the start of that day in
+ * `dateTimezone` (UTC without one), and a time without an offset is read as UTC, never in the server's time zone.
  */
-function shapeDateTime(value: unknown): ShapedJiraValue {
+function shapeDateTime(value: unknown, dateTimezone: string | undefined): ShapedJiraValue {
   const text = String(value).trim().replace(' ', 'T');
   const date = calendarDate(text);
   const rest = text.slice(10);
+  if (date && rest === '' && dateTimezone) return { value: startOfLocalDay(date, dateTimezone).toISOString().replace('Z', '+0000') };
   const withOffset = rest === '' ? `${text}T00:00:00Z` : /(?:Z|[+-]\d{2}:?\d{2})$/i.test(rest) ? text : `${text}Z`;
   const time = date && /^(?:T\d{2}:\d{2}(?::\d{2}(?:\.\d{1,3})?)?(?:Z|[+-]\d{2}:?\d{2})?)?$/i.test(rest)
     ? Date.parse(withOffset.replace(/([+-]\d{2})(\d{2})$/, '$1:$2')) : NaN;
@@ -139,8 +150,9 @@ function shapeLabel(value: unknown): ShapedJiraValue {
 /**
  * One Freshworks value shaped for a Jira field by its schema. An empty value clears the field (`[]` for a list,
  * `null` otherwise). A schema type the engine does not know keeps the value unchanged, as before JFSHD-106.
+ * `dateTimezone` is the Freshworks connection's time zone of dates (JFSHD-206).
  */
-export function shapeJiraFieldValue(meta: JiraFieldMeta, value: unknown, integration: IntegrationRule): ShapedJiraValue {
+export function shapeJiraFieldValue(meta: JiraFieldMeta, value: unknown, integration: IntegrationRule, dateTimezone?: string): ShapedJiraValue {
   const schema = meta.schema ?? {};
   const type = schema.type;
   const custom = String(schema.custom ?? '');
@@ -158,9 +170,9 @@ export function shapeJiraFieldValue(meta: JiraFieldMeta, value: unknown, integra
     case 'number':
       return Array.isArray(value) ? { skip: 'a list cannot be written to a number field' } : shapeNumber(value);
     case 'date':
-      return shapeDate(value);
+      return shapeDate(value, dateTimezone);
     case 'datetime':
-      return shapeDateTime(value);
+      return shapeDateTime(value, dateTimezone);
     case 'array':
       switch (schema.items) {
         case 'option': return shapeList(value, entry => reference(meta, entry, 'value'));
@@ -193,14 +205,15 @@ export function shapeJiraFieldValue(meta: JiraFieldMeta, value: unknown, integra
 export function shapeJiraFields(
   fields: Record<string, any>,
   meta: JiraFieldMetaMap | undefined,
-  integration: IntegrationRule
+  integration: IntegrationRule,
+  dateTimezone?: string
 ): { fields: Record<string, any>; skipped: Array<{ field: string; reason: string }> } {
   const shaped: Record<string, any> = {};
   const skipped: Array<{ field: string; reason: string }> = [];
   for (const [field, value] of Object.entries(fields)) {
     const fieldMeta = meta?.[field];
     if (!fieldMeta?.schema) { shaped[field] = value; continue; }
-    const result = shapeJiraFieldValue(fieldMeta, value, integration);
+    const result = shapeJiraFieldValue(fieldMeta, value, integration, dateTimezone);
     if ('skip' in result) skipped.push({ field, reason: result.skip });
     else shaped[field] = result.value;
   }

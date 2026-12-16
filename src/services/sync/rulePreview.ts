@@ -285,7 +285,7 @@ async function previewFreshToJira(db: AppDatabase, clients: IntegrationClients, 
       result.errors.push(messageOf(error));
     }
     try {
-      const built = buildFreshToJiraCreateInput(integration, ticketId, rawSubject, rawDescription, resolved, createMeta);
+      const built = buildFreshToJiraCreateInput(integration, ticketId, rawSubject, rawDescription, resolved, createMeta, freshClient.dateTimezone);
       summary = built.createSummary;
       description = built.description;
       createFields = built.createFields;
@@ -369,7 +369,7 @@ async function previewFreshToJira(db: AppDatabase, clients: IntegrationClients, 
       // A rate limit (429) on the edit screen is reported like the create screen's, not thrown.
       result.errors.push(messageOf(error));
     }
-    const shaped = shapeFreshToJiraFields(integration, unshaped, editMeta);
+    const shaped = shapeFreshToJiraFields(integration, unshaped, editMeta, freshClient.dateTimezone);
     for (const [key, value] of Object.entries(shaped.fields)) {
       const changes = key === idField && !Object.hasOwn(mappedCustomFields.custom ?? {}, key) ? true
         : key === 'labels' && mergesLabels ? !sameLabelTagSet(value, tf.labels) : !jiraFieldMatches(value, tf[key]);

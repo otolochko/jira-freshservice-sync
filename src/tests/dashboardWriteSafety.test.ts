@@ -217,7 +217,7 @@ const EXPECTED: Record<string, { confirms: number; requests: Array<[string, stri
   'setMaintenancePaused resume': { confirms: 0, requests: [['POST', '/api/settings/maintenance', { paused: false }]] },
   saveBackupSettings: { confirms: 0, requests: [['POST', '/api/settings/backup', { enabled: true, intervalHours: 12, keep: 5 }]] },
   createBackup: { confirms: 0, requests: [['POST', '/api/backups', {}]] },
-  'saveConnection new': { confirms: 0, requests: [['POST', '/api/connections', { type: 'fresh', name: 'Fresh', config: { platform: 'freshservice', domain: 'acme.freshservice.com', serviceAgentId: '', apiKey: 'KEY' } }]] },
+  'saveConnection new': { confirms: 0, requests: [['POST', '/api/connections', { type: 'fresh', name: 'Fresh', config: { platform: 'freshservice', domain: 'acme.freshservice.com', serviceAgentId: '', dateTimezone: '', apiKey: 'KEY' } }]] },
   'saveConnection replace unreadable': { confirms: 0, requests: [['PUT', '/api/connections/c%201', { name: 'Jira', config: { baseUrl: 'https://acme.atlassian.net', email: 'bot@acme.test', serviceAccountId: '', apiGateway: false, apiToken: 'TOKEN' } }]] },
   testConnectionById: { confirms: 0, requests: [['POST', '/api/connections/c%201/test']] },
   deleteConnection: { confirms: 1, requests: [['DELETE', '/api/connections/c%201']] },

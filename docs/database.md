@@ -325,7 +325,7 @@ Named Jira sites and Freshworks accounts. Integrations reference them by ID (col
 | `id` | `TEXT` | `PRIMARY KEY` | *None* | Connection UUID. |
 | `type` | `TEXT` | `NOT NULL`, `CHECK (type IN ('jira', 'fresh'))` | *None* | Provider kind; fixed after creation. |
 | `name` | `TEXT` | `NOT NULL` | *None* | Display name chosen by the operator (1-120 characters through the API). |
-| `config` | `TEXT` | `NOT NULL` | *None* | Serialized [`JiraConfig`](../src/types/index.ts) (`baseUrl`, `email`, `apiToken`, `serviceAccountId`) or [`FreshConfig`](../src/types/index.ts) (`platform`, `domain`, `apiKey`, `serviceAgentId`). Stored as `enc:v1:...` when `SETTINGS_ENCRYPTION_KEY` is set. |
+| `config` | `TEXT` | `NOT NULL` | *None* | Serialized [`JiraConfig`](../src/types/index.ts) (`baseUrl`, `email`, `apiToken`, `serviceAccountId`) or [`FreshConfig`](../src/types/index.ts) (`platform`, `domain`, `apiKey`, `serviceAgentId`, `dateTimezone`). Stored as `enc:v1:...` when `SETTINGS_ENCRYPTION_KEY` is set. |
 | `created_at` | `DATETIME` | `NULL` | `CURRENT_TIMESTAMP` | Creation time; connections are listed oldest first. |
 | `updated_at` | `DATETIME` | `NULL` | `CURRENT_TIMESTAMP` | Last modification. |
 
@@ -781,6 +781,7 @@ export interface FreshConfig {
   domain: string; // e.g. "mycompany.freshservice.com"
   apiKey: string;
   serviceAgentId?: number; // ID of the bot agent in Freshworks to avoid echo loops
+  dateTimezone?: string; // IANA time zone in which a date with a time is a calendar day; absent means UTC
 }
 
 // A named Jira site / Freshworks account; `config` holds the credentials and is never returned by the API

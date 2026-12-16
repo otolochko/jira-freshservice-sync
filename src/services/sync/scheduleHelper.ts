@@ -172,6 +172,14 @@ function findNextAvailable(now: Date, local: LocalTime, zone: string, days: Set<
 }
 
 /**
+ * The instant the calendar day `dateKey` (`YYYY-MM-DD`) starts in `zone`: local midnight, or the end of a daylight
+ * saving gap that skips it.
+ */
+export function startOfLocalDay(dateKey: string, zone: string): Date {
+  return new Date(wallInstants(Date.parse(`${dateKey}T00:00:00Z`), zone)[0]);
+}
+
+/**
  * The instants at which the wall clock in `zone` shows `wall` (a local date and time written as UTC milliseconds):
  * one normally, two in a repeated hour (fall back), and the end of the gap when daylight saving skips it (spring forward).
  */

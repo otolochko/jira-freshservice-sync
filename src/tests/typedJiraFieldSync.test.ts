@@ -99,7 +99,9 @@ function storeLikeJira(field: string, value: any, strict: boolean): any {
  * A linked pair (or, with `linked: false`, an unlinked ticket) between a fake Jira Cloud and a fake Freshworks, with a real
  * in-memory database and sync engine. `editMeta: false`: Jira's edit screen metadata cannot be read (and Jira stores what it gets).
  */
-function fixture(t: TestContext, options: { linked?: boolean; editMeta?: boolean; synced?: boolean; rule?: Partial<IntegrationRule> } = {}) {
+function fixture(t: TestContext, options: { linked?: boolean; editMeta?: boolean; synced?: boolean; rule?: Partial<IntegrationRule>;
+  /** cf_due as a Freshservice date field that holds a time, on a connection with this time zone of dates. */
+  timedDue?: { dateTimezone?: string } } = {}) {
   const db = new AppDatabase(':memory:');
   t.after(() => db.close());
   const rule: IntegrationRule = {
@@ -125,7 +127,7 @@ function fixture(t: TestContext, options: { linked?: boolean; editMeta?: boolean
   } };
   const jiraWrites = { updates: [] as Array<{ fields: Record<string, any>; description?: unknown }>, creates: [] as any[], createMeta: [] as string[][] };
   /** Remote writes that fail (HTTP 503) before the next one succeeds, as a job that is retried sees them. */
-  const fail = { jira: 0, fresh: 0 };
+  const fail = { jira: 0, fresh: 0, catalogue: 0 };
   const jira: any = {
     getIssue: async () => structuredClone(issue),
     getEditMeta: async () => options.editMeta === false ? {} : structuredClone(SCREEN),
@@ -154,7 +156,14 @@ function fixture(t: TestContext, options: { linked?: boolean; editMeta?: boolean
   const ticket: any = { id: 1, subject: 'subject', description: '', status: 2, priority: 1, responder_id: null,
     custom_fields: { ...EMPTY_FRESH, ...(options.synced ? FRESH_VALUES : {}) }, updated_at: tick() };
   const freshWrites: any[] = [];
+  /** Freshservice stores a date field that holds a time as an instant in UTC; a date alone is midnight UTC. */
+  const storeDue = (value: unknown) => options.timedDue && typeof value === 'string' ? new Date(value).toISOString().replace('.000Z', 'Z') : value;
   const fresh: any = {
+    dateTimezone: options.timedDue?.dateTimezone,
+    getTimedDateFields: async () => {
+      if (fail.catalogue > 0) { fail.catalogue--; throw Object.assign(new Error('Freshworks is down'), { response: { status: 503 } }); }
+      return new Set(options.timedDue ? ['cf_due'] : []);
+    },
     getTicket: async () => structuredClone(ticket),
     getTicketUrl: (id: number) => `https://fresh.invalid/${id}`,
     findAgentByEmail: async () => null,
@@ -166,6 +175,7 @@ function fixture(t: TestContext, options: { linked?: boolean; editMeta?: boolean
       const { customFields, responderId, ...rest } = payload;
       Object.assign(ticket, structuredClone(rest), { updated_at: tick() });
       if (customFields) ticket.custom_fields = { ...ticket.custom_fields, ...structuredClone(customFields) };
+      if (customFields && Object.hasOwn(customFields, 'cf_due')) ticket.custom_fields.cf_due = storeDue(customFields.cf_due);
       if (responderId !== undefined) ticket.responder_id = responderId;
       return structuredClone(ticket);
     }
@@ -199,7 +209,7 @@ function fixture(t: TestContext, options: { linked?: boolean; editMeta?: boolean
   const editJira = (fields: Record<string, unknown>) => Object.assign(issue.fields, storeAll(fields), { updated: tick() });
   const logs = (prefix: string) => db.getLogs(500).filter(log => log.message.startsWith(prefix));
   const stored = (): SyncLink => db.getSyncLinkByFreshId(ids.freshConnectionId, 1)!;
-  return { db, issue, ticket, jiraWrites, freshWrites, poll, pollAround, editFresh, editJira, logs, stored, saveLink, rule, tick, fail };
+  return { db, fresh, issue, ticket, jiraWrites, freshWrites, poll, pollAround, editFresh, editJira, logs, stored, saveLink, rule, tick, fail };
 }
 
 // --- Freshworks -> Jira ---
@@ -391,4 +401,78 @@ test('a link whose Jira snapshot holds raw expanded values from before JFSHD-106
   // Both directions compared field by field (the stale checksums allow no shortcut) and found nothing to write.
   assert.equal(f.logs('No field changes for Freshworks ticket').length, 1);
   assert.equal(f.logs('No field changes for Jira issue').length, 1);
+});
+
+// --- Dates of a Freshservice date field that holds a time (JFSHD-206) ---
+
+test('a day picked in Freshservice reaches Jira as that day, and a Jira day is stored as local midnight, without an echo', async t => {
+  for (const [dateTimezone, picked, written] of [
+    ['Europe/Copenhagen', '2026-12-16T23:00:00Z', '2026-12-19T23:00:00Z'],
+    ['America/New_York', '2026-12-17T05:00:00Z', '2026-12-20T05:00:00Z']
+  ]) {
+    const f = fixture(t, { timedDue: { dateTimezone } });
+    f.editFresh({ cf_due: picked });
+    await f.poll('fresh');
+    assert.deepEqual(f.jiraWrites.updates, [{ fields: { customfield_14: '2026-12-17' } }], dateTimezone);
+    await f.pollAround();
+    assert.equal(f.jiraWrites.updates.length, 1);
+    assert.deepEqual(f.freshWrites, [], 'the day written to Jira is not copied back');
+
+    f.editJira({ customfield_14: '2026-12-20' });
+    await f.poll('jira');
+    assert.deepEqual(f.freshWrites, [{ customFields: { cf_due: written } }], dateTimezone);
+    await f.pollAround();
+    assert.equal(f.freshWrites.length, 1);
+    assert.equal(f.jiraWrites.updates.length, 1, 'the stored instant is not copied back');
+    assert.equal(f.issue.fields.customfield_14, '2026-12-20');
+
+    f.editJira({ customfield_14: null });
+    await f.poll('jira');
+    assert.equal(f.ticket.custom_fields.cf_due, null, 'clearing is unchanged');
+  }
+});
+
+test('a time picked in Freshservice survives a Jira edit of another field', async t => {
+  const f = fixture(t, { timedDue: { dateTimezone: 'Europe/Copenhagen' } });
+  f.editFresh({ cf_due: '2026-12-17T23:30:00Z' });
+  await f.poll('fresh');
+  assert.equal(f.issue.fields.customfield_14, '2026-12-18');
+  f.editJira({ customfield_13: 9 });
+  await f.poll('jira');
+  assert.deepEqual(f.freshWrites, [{ customFields: { cf_count: 9 } }]);
+  assert.equal(f.ticket.custom_fields.cf_due, '2026-12-17T23:30:00Z');
+});
+
+test('a date set by the rule\'s resolve fields is the start of that day in the zone', async t => {
+  const f = fixture(t, { timedDue: { dateTimezone: 'America/New_York' }, rule: {
+    fieldMappings: MAPPINGS.filter(m => m.freshField !== 'cf_due'), freshResolveFields: [{ field: 'custom_fields.cf_due', value: '2026-12-31' }],
+    statusMappings: [{ jiraStatus: 'To Do', freshStatus: 2 }, { jiraStatus: 'Done', freshStatus: 5 }] } });
+  f.editJira({ status: { name: 'Done', statusCategory: { key: 'done' } } });
+  await f.poll('jira');
+  assert.deepEqual(f.freshWrites, [{ status: 5, customFields: { cf_due: '2026-12-31T05:00:00Z' } }]);
+});
+
+test('a time zone set later writes nothing by itself', async t => {
+  const f = fixture(t, { timedDue: {} });
+  f.editFresh({ cf_due: '2026-12-16T23:00:00Z' });
+  await f.poll('fresh');
+  assert.deepEqual(f.jiraWrites.updates, [{ fields: { customfield_14: '2026-12-16' } }], 'UTC without a time zone, as before');
+  f.fresh.dateTimezone = 'Europe/Copenhagen';
+  f.editFresh({ cf_count: 3 });
+  await f.pollAround();
+  assert.deepEqual(f.jiraWrites.updates.slice(1), [{ fields: { customfield_13: 3 } }]);
+  assert.deepEqual(f.freshWrites, []);
+  f.editFresh({ cf_due: '2026-12-17T23:00:00Z' });
+  await f.poll('fresh');
+  assert.deepEqual(f.jiraWrites.updates.slice(2), [{ fields: { customfield_14: '2026-12-18' } }], 'the next picked day uses the zone');
+});
+
+test('a day whose field catalogue cannot be read is not written as another day: the job fails before any write and retries', async t => {
+  const f = fixture(t, { timedDue: { dateTimezone: 'Europe/Copenhagen' } });
+  f.editJira({ customfield_14: '2026-12-20', customfield_13: 9 });
+  f.fail.catalogue = 1;
+  await assert.rejects(f.poll('jira'), /Freshworks is down/);
+  assert.deepEqual(f.freshWrites, []);
+  await f.poll('jira');
+  assert.deepEqual(f.freshWrites, [{ customFields: { cf_count: 9, cf_due: '2026-12-19T23:00:00Z' } }]);
 });

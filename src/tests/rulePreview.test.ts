@@ -36,7 +36,7 @@ const TABLES = ['sync_links', 'sync_logs', 'creation_intents', 'side_effect_inte
 const counts = (db: AppDatabase) => Object.fromEntries(TABLES.map(table =>
   [table, ((db as any).db.prepare(`SELECT COUNT(*) AS n FROM ${table}`).get() as { n: number }).n]));
 
-function fixture(t: TestContext, ruleOver: Partial<IntegrationRule> = {}, remote: { issue?: any; ticket?: any; jql?: boolean; editMeta?: any; editMetaError?: Error; createMeta?: any; comments?: any[]; conversations?: any[] } = {}) {
+function fixture(t: TestContext, ruleOver: Partial<IntegrationRule> = {}, remote: { issue?: any; ticket?: any; jql?: boolean; editMeta?: any; editMetaError?: Error; createMeta?: any; comments?: any[]; conversations?: any[]; dateTimezone?: string } = {}) {
   const db = new AppDatabase(':memory:');
   t.after(() => db.close());
   const ids = saveConnectedIntegration(db, rule(ruleOver));
@@ -44,7 +44,8 @@ function fixture(t: TestContext, ruleOver: Partial<IntegrationRule> = {}, remote
   const jiraClient = readOnlyClient({ getIssue: async () => remote.issue ?? jiraIssue(), matchesIssueJql: async () => remote.jql ?? true,
     getEditMeta: async () => { if (remote.editMetaError) throw remote.editMetaError; return remote.editMeta ?? {}; }, getCreateFieldMeta: async () => remote.createMeta,
     getComments: async () => remote.comments ?? [] });
-  const freshClient = readOnlyClient({ getTicket: async () => remote.ticket ?? freshTicket(), getConversations: async () => remote.conversations ?? [] });
+  const freshClient = readOnlyClient({ getTicket: async () => remote.ticket ?? freshTicket(), getConversations: async () => remote.conversations ?? [],
+    dateTimezone: remote.dateTimezone as any, getTimedDateFields: async () => new Set(['due']) });
   const clients = { jiraClient, freshClient, ...ids };
   const link = (over: any = {}) => db.saveSyncLink({ id: 'l1', integrationId: 'i', jiraIssueId: '1', jiraIssueKey: 'P-1', freshTicketId: 5, ...over, ...ids } as any);
   const run = async (input: { jiraKey?: string; freshTicketId?: number }) => {
@@ -405,4 +406,17 @@ test('comment header row: rendered for the newest comment the rule copies, bot a
   assert.equal(field(ownJira, 'comment header'), undefined);
   assert.deepEqual(ownJira.errors, []);
   assert.equal(field(await onlyOwn.run({ freshTicketId: 5 }), 'comment header'), undefined);
+});
+
+test('the preview reads and writes dates in the time zone of the Freshworks connection, as the sync does (JFSHD-206)', async t => {
+  const mapping = { fieldMappings: [{ jiraField: 'customfield_1', freshField: 'due', direction: 'BIDIRECTIONAL' as const }] };
+  const remote = (dateTimezone?: string) => ({ dateTimezone, issue: jiraIssue({ customfield_1: '2026-12-17' }),
+    ticket: freshTicket({ custom_fields: { due: '2026-12-16T23:00:00Z' } }), editMeta: { customfield_1: { name: 'Due', schema: { type: 'date' } } } });
+  const rows = async (dateTimezone?: string) => {
+    const f = fixture(t, mapping, remote(dateTimezone));
+    f.link();
+    return [field(await f.run({ freshTicketId: 5 }), 'customfield_1'), field(await f.run({ jiraKey: 'P-1' }), 'custom_fields.due')];
+  };
+  assert.deepEqual((await rows('Europe/Copenhagen')).map(row => [row.proposed, row.changes]), [['2026-12-17', false], ['2026-12-16T23:00:00Z', false]]);
+  assert.deepEqual((await rows()).map(row => [row.proposed, row.changes]), [['2026-12-16', true], ['2026-12-17', true]]);
 });

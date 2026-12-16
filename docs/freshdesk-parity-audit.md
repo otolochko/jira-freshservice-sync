@@ -76,7 +76,8 @@ results are in the Project Pitfalls sections named here:
   in both directions and cleared from Jira, and the live runner's Freshworks to Jira checks saw no echo (§9; the runner
   does not cover dependent fields). The type strings differ, as the entry suspected: a multi-select is
   `custom_multi_select_dropdown`, which auto-map skips (JFSHD-205), and a dependent field is `nested_field`. A date
-  field can hold a time, so its day can shift in a Jira date field (JFSHD-206).
+  field can hold a time, so its day could shift in a Jira date field; the connection now has a time zone of dates
+  (JFSHD-206).
 - **F25** (native-editor inline images): images pasted into a description and a private note reached Jira with the same
   bytes (§6).
 - **F26** (Jira images in Freshworks): `--media` gave the outcome `inline` for comment and description images (§3).

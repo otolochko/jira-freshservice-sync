@@ -20,6 +20,8 @@ export interface FieldOption {
   options?: string[];
   /** Freshworks fields only: true for a custom ticket field of either product (GET /api/fresh/metadata `fields`). */
   custom?: boolean;
+  /** Freshworks fields only: true for a Freshservice date field whose value holds a time (`date_only: false`). */
+  timed?: boolean;
   [key: string]: unknown;
 }
 

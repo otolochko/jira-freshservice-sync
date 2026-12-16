@@ -78,6 +78,8 @@ export interface PublicConnection {
     platform?: string;
     domain?: string;
     serviceAgentId?: string | number;
+    /** Freshworks only: the IANA time zone of dates; absent means UTC. */
+    dateTimezone?: string;
   };
 }
 

@@ -6,7 +6,7 @@ import type { FieldMapping, FreshTicket, IntegrationRule, JiraSyncEvent, SyncLin
 import { ScheduleDeferredError } from './scheduleHelper.js';
 import { stampRunRuleVersion } from '../../db/logRun.js';
 import { acquireRecordLocks, assertWithinSchedule, cleanupCreationMarker, RecordBusyError, reportDiagnostic, skipSameSiteRecord, writeLinkArtifacts } from './handlerSteps.js';
-import { buildJiraToFreshCreateInput, jiraToFreshUpdateSubject, preflightFreshCreatePayload, resolveJiraToFreshValues } from './ruleMapping.js';
+import { buildJiraToFreshCreateInput, jiraToFreshUpdateSubject, preflightFreshCreatePayload, resolveJiraToFreshValues, startFreshDatesAtLocalMidnight } from './ruleMapping.js';
 import { createWithRecovery, findFreshCreationMarker, needsCreationRecoveryReview, guardPendingCreationTarget, CREATION_RECOVERY_REVIEW_MESSAGE } from './creationRecovery.js';
 import { classifyFreshField } from './fieldMapping.js';
 import { addFreshResolveFields, closesFreshTicket } from './freshResolveFields.js';
@@ -644,6 +644,7 @@ export async function handleJiraEvent(ctx: SyncHandlerContext, event: JiraSyncEv
             const target = targetFreshTicket ?? await freshClient.getTicket(link.freshTicketId);
             targetFreshTicket = target;
             addFreshResolveFields(updatePayload, integration.freshResolveFields, target, jiraKey);
+            await startFreshDatesAtLocalMidnight(updatePayload.customFields ?? {}, freshClient);
           }
           bypassMandatory = integration.freshBypassMandatoryOnResolve === true;
         }

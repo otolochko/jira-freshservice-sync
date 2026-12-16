@@ -858,3 +858,35 @@ test('warnings: status, priority, urgency, impact, source and product values nee
   assert.deepEqual(of({ ...named, direction: 'FRESH_TO_JIRA' }, 'JIRA_TO_FRESH'), [], 'a mapping against the rule direction never runs');
   assert.deepEqual(of({ ...named, direction: 'JIRA_TO_FRESH' }, 'FRESH_TO_JIRA'), []);
 });
+
+// --- Dates of a Freshservice field that holds a time, on a connection without a time zone ------------
+
+test('a Jira date mapped to a Freshservice date with a time is warned about only without a time zone of dates (JFSHD-206)', () => {
+  const jira = [{ id: 'duedate', name: 'Due date', schema: { type: 'date' } }, { id: 'customfield_2', name: 'When', schema: { type: 'datetime' } }];
+  const run = (mapping: object, zoneless: string[] = ['due'], direction = 'BIDIRECTIONAL') => plain(collectWizardWarnings({ direction, statusMappings: [],
+    fieldMappings: [{ jiraField: 'duedate', freshField: 'due', direction: 'BIDIRECTIONAL', ...mapping }] }, jira, null, [], zoneless))
+    .filter((w: { message: string }) => w.message.includes('time zone of dates'));
+  assert.equal(run({}).length, 1);
+  assert.match(run({})[0].message, /^due: .*can shift by one.*Set "Time zone of dates" on the connection\.$/);
+  assert.equal(run({})[0].stage, 'fields');
+  assert.equal(run({ freshField: 'custom_fields.due' }).length, 1);
+  assert.deepEqual(run({}, []), []);
+  assert.deepEqual(run({ jiraField: 'customfield_2' }), [], 'a Jira date-time gets the instant');
+  assert.deepEqual(run({ freshField: 'other' }), []);
+  for (const [rule, mapping] of [['FRESH_TO_JIRA', 'JIRA_TO_FRESH'], ['JIRA_TO_FRESH', 'FRESH_TO_JIRA']]) {
+    assert.deepEqual(run({ direction: mapping }, ['due'], rule), [], 'a mapping against the rule direction never runs');
+    assert.equal(run({ direction: rule }, ['due'], rule).length, 1, rule);
+  }
+  assert.deepEqual(run({ syncOnCreate: false, syncOnUpdate: false }), []);
+
+  const { app } = dashboard();
+  app.connections = [{ id: 'f1', type: 'fresh', name: 'Fresh', usedBy: [], config: { platform: 'freshservice', domain: 'a.freshservice.com' } }];
+  app.jiraFields = jira;
+  app.freshFields = [{ id: 'due', name: 'Due', type: 'custom_date', timed: true }];
+  app.wizardForm.freshConnectionId = 'f1';
+  app.wizardForm.fieldMappings = [{ jiraField: 'duedate', freshField: 'due', direction: 'BIDIRECTIONAL' }];
+  const shown = () => app.wizardWarnings.filter((w: { message: string }) => w.message.includes('time zone of dates')).length;
+  assert.equal(shown(), 1);
+  app.connections[0].config.dateTimezone = 'Europe/Kyiv';
+  assert.equal(shown(), 0);
+});

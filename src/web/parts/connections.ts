@@ -18,6 +18,8 @@ export interface ConnectionForm {
   domain: string;
   apiKey: string;
   serviceAgentId: string;
+  /** The IANA time zone of dates; '' is UTC. */
+  dateTimezone: string;
 }
 
 /** The Connections tab: named Jira and Freshworks connections, the connection dialog, tests and deletion. */
@@ -32,8 +34,8 @@ export function connectionsPart(api: ApiClient) {
     connectionSaving: false,
     connectionFormError: '',
     connectionFieldErrors: {} as Record<string, string>,
-    connectionFieldKeys: ['name', 'baseUrl', 'email', 'apiToken', 'serviceAccountId', 'platform', 'domain', 'apiKey', 'serviceAgentId'],
-    connectionForm: { id: null, unreadable: false, type: 'jira', name: '', baseUrl: '', email: '', apiToken: '', serviceAccountId: '', apiGateway: false, platform: 'freshservice', domain: '', apiKey: '', serviceAgentId: '' } as ConnectionForm,
+    connectionFieldKeys: ['name', 'baseUrl', 'email', 'apiToken', 'serviceAccountId', 'platform', 'domain', 'apiKey', 'serviceAgentId', 'dateTimezone'],
+    connectionForm: { id: null, unreadable: false, type: 'jira', name: '', baseUrl: '', email: '', apiToken: '', serviceAccountId: '', apiGateway: false, platform: 'freshservice', domain: '', apiKey: '', serviceAgentId: '', dateTimezone: '' } as ConnectionForm,
     connectionSections: [
       { type: 'jira', title: 'Atlassian Jira', icon: 'fa-brands fa-jira', description: 'Jira Cloud / Data Center sites', addLabel: 'Add Jira connection', emptyText: 'No Jira connection yet' },
       { type: 'fresh', title: 'Freshworks', icon: 'icon-ticket', description: 'Freshservice and Freshdesk accounts', addLabel: 'Add Freshworks connection', emptyText: 'No Freshworks connection yet' }
@@ -99,7 +101,8 @@ export function connectionsPart(api: ApiClient) {
         platform: cfg.platform || 'freshservice',
         domain: cfg.domain || '',
         apiKey: '',
-        serviceAgentId: cfg.serviceAgentId ? String(cfg.serviceAgentId) : ''
+        serviceAgentId: cfg.serviceAgentId ? String(cfg.serviceAgentId) : '',
+        dateTimezone: cfg.dateTimezone || ''
       };
       this.connectionModalOpen = true;
     },
@@ -108,7 +111,7 @@ export function connectionsPart(api: ApiClient) {
       const form = this.connectionForm;
       const config: Record<string, unknown> = form.type === 'jira'
         ? { baseUrl: form.baseUrl.trim(), email: form.email.trim(), serviceAccountId: form.serviceAccountId.trim(), apiGateway: form.apiGateway }
-        : { platform: form.platform, domain: form.domain.trim(), serviceAgentId: form.serviceAgentId.trim() };
+        : { platform: form.platform, domain: form.domain.trim(), serviceAgentId: form.serviceAgentId.trim(), dateTimezone: form.dateTimezone.trim() };
       const secret = form.type === 'jira' ? form.apiToken.trim() : form.apiKey.trim();
       if (secret) config[form.type === 'jira' ? 'apiToken' : 'apiKey'] = secret;
       this.connectionSaving = true;

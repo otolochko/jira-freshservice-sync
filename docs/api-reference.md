@@ -592,7 +592,8 @@ Lists connections, oldest first.
       "config": {
         "platform": "freshservice",
         "domain": "company.freshservice.com",
-        "serviceAgentId": 19000123456
+        "serviceAgentId": 19000123456,
+        "dateTimezone": "Europe/Copenhagen"
       }
     }
   ]
@@ -662,6 +663,7 @@ Tests the credentials against the provider (Jira `/rest/api/3/myself`; Freshwork
 | `apiKey` | string | **Yes** | Freshworks API key |
 | `platform` | string | No | `"freshservice"` or `"freshdesk"` (default `"freshservice"`) |
 | `serviceAgentId` | number | No | ID of the bot agent in Freshworks to suppress copied comment echoes; also the requester of tickets created from Jira unless a mapping supplies `requester_id`/`email` (creation fails without it). Resolved automatically when omitted |
+| `dateTimezone` | string \| null | No | IANA [time zone of dates](configuration.md#time-zone-of-dates), such as `Europe/Copenhagen`; a fixed offset or unknown name returns `400` under `details.fields['config.dateTimezone']`. `null` or `""` means UTC. On `PUT`, omitting it keeps the stored value |
 
 ```json
 {
@@ -730,7 +732,7 @@ curl -H "Authorization: Bearer $MANAGEMENT_API_TOKEN" -X POST http://localhost:3
 
 ### PUT /api/connections/:id
 
-Updates a connection and re-tests the merged credentials before saving. A blank or omitted `apiToken` / `apiKey` keeps the stored secret only while the credential target is unchanged (Jira: `baseUrl` and `email`, compared case-insensitively and ignoring trailing slashes; Freshworks: `domain` and `platform`). Changing the target without supplying a new secret returns `400` before any provider call, with the error under `details.fields['config.apiToken']` / `['config.apiKey']`, so the stored secret never reaches a different site. (A Jira `cloudId` is resolved from `baseUrl`, so the API gateway route reaches the same site as the URL.) The type of a connection cannot be changed, so `config` must use the fields of the stored type. The `config` object replaces the stored one (apart from the secret), so resend `serviceAccountId` / `serviceAgentId` to keep a custom value; when it is omitted it is resolved again from the authenticated user. A Jira `serviceAccountId` that is unchanged while `email` changes is also resolved again, since another account has another `accountId`. Resend `apiGateway: true` to keep a scoped-token connection on the gateway: without it `cloudId` is dropped. The cloud ID is read after the `400` and `409` checks, right before the credential test.
+Updates a connection and re-tests the merged credentials before saving. A blank or omitted `apiToken` / `apiKey` keeps the stored secret only while the credential target is unchanged (Jira: `baseUrl` and `email`, compared case-insensitively and ignoring trailing slashes; Freshworks: `domain` and `platform`). Changing the target without supplying a new secret returns `400` before any provider call, with the error under `details.fields['config.apiToken']` / `['config.apiKey']`, so the stored secret never reaches a different site. (A Jira `cloudId` is resolved from `baseUrl`, so the API gateway route reaches the same site as the URL.) The type of a connection cannot be changed, so `config` must use the fields of the stored type. The `config` object replaces the stored one (apart from the secret and an omitted `dateTimezone`), so resend `serviceAccountId` / `serviceAgentId` to keep a custom value; when it is omitted it is resolved again from the authenticated user. A Jira `serviceAccountId` that is unchanged while `email` changes is also resolved again, since another account has another `accountId`. Resend `apiGateway: true` to keep a scoped-token connection on the gateway: without it `cloudId` is dropped. The cloud ID is read after the `400` and `409` checks, right before the credential test.
 
 **A connection whose configuration cannot be read** (listed with `unreadable: true` by [`GET /api/connections`](#get-apiconnections)) gets the same request body, but the body replaces its whole configuration: nothing stored is reused. `config` uses the fields of the connection's type and must carry the secret; a blank or omitted `apiToken` / `apiKey` returns `400` before any provider call (bodies under Responses below). Because its old site cannot be compared with the new one, a connection with sync links or non-rejected creation intents needs `confirmSiteChange: true` even for the same site (`409` with `requiresConfirmation` otherwise, also before any provider call); confirm only if it is the site those records were synchronized with. Then `apiGateway: true` resolves the cloud ID as usual, the credentials are tested (`400` when either fails, nothing changed) and one transaction writes the configuration. `serviceAccountId` / `serviceAgentId` come from the body or are filled in from the authenticated user/agent, as for a new connection, so enter the old bot ID when the test does not sign in as the bot. An omitted `name` keeps the current one. Without `SETTINGS_ENCRYPTION_KEY` the replacement is stored in plaintext, like every write without the key, and encrypted at the next start with the key. After the replacement the connection's links count for the new site in the same-site check ([Project Pitfalls §18, §25](project-pitfalls.md)).
 
