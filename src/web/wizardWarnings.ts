@@ -40,7 +40,7 @@ export interface WarningRule {
   statusMappings?: Array<{ jiraStatus?: string; freshStatus?: unknown; direction?: string; isCreationDefault?: boolean }>;
   priorityMappings?: Array<{ jiraPriority?: string; freshPriority?: unknown; direction?: string }>;
   fieldMappings?: Array<{ jiraField?: string; freshField?: string; direction?: string; syncOnCreate?: boolean; syncOnUpdate?: boolean;
-    valueMapping?: Array<{ from?: unknown; to?: unknown }> }>;
+    defaultValueOnCreate?: unknown; emptyFallback?: unknown; valueMapping?: Array<{ from?: unknown; to?: unknown }> }>;
   userSync?: { userMappings?: unknown[]; fallbackJiraAccountId?: unknown; [key: string]: unknown };
   /** The form's filter (mode '' is Off) or the payload's (null is Off). */
   labelTagFilter?: { mode?: string; patterns?: unknown[] } | null;
@@ -88,11 +88,21 @@ export function freshIdField(field: string | undefined): 'group_id' | 'departmen
   const key = String(field ?? '').trim().toLowerCase();
   return key === 'group_id' || key === 'groupid' ? 'group_id' : key === 'department_id' || key === 'departmentid' ? 'department_id' : null;
 }
-/** The numeric id of a value as normalizeFreshPayload (freshPayload.ts) reads it: `12` or `Name (ID: 12)`; '' without one. */
+/**
+ * The numeric id of a value as normalizeFreshPayload (freshPayload.ts) reads it: `12` or `Name (ID: 12)`; '' without one
+ * it accepts (a positive safe integer).
+ */
 export const freshIdOf = (value: unknown): string => {
   const text = String(value ?? '').trim();
-  return /^\d+$/.test(text) ? text : /\(ID:\s*(\d+)\)$/i.exec(text)?.[1] ?? '';
+  const id = Number(/^\d+$/.test(text) ? text : /\(ID:\s*(\d+)\)$/i.exec(text)?.[1] ?? NaN);
+  return Number.isSafeInteger(id) && id > 0 ? String(id) : '';
 };
+/** An option value without the `Label (ID: x)` suffix a value mapping may carry (`extractIdAndLabel` in fieldMappers.ts). */
+export const optionKey = (value: unknown): string => String(value ?? '').replace(/\s*\(ID:\s*[^)]*\)\s*$/i, '').trim().toLowerCase();
+/** True for a value in the `Label (ID: x)` form, the only one applyValueMapping (`extractIdAndLabel`) reads as an id: a bare number is not. */
+export const hasLabelledId = (value: unknown): boolean => /\(ID:\s*[^)]+\)\s*$/i.test(String(value ?? ''));
+/** The side of an option row applyValueMapping (fieldMappers.ts) sends to Freshworks: `to`, unless only `from` has a labelled id. */
+export const sentToFresh = (row: { from?: unknown; to?: unknown }): unknown => !hasLabelledId(row.to) && hasLabelledId(row.from) ? row.from : row.to;
 /** A mapping between Jira labels and Freshworks tags, in any direction, as isLabelTagMapping (labelTagMerge.ts) reads it. */
 const isLabelTagMapping = (m: { jiraField?: string; freshField?: string }) =>
   (m.jiraField === 'labels' || m.jiraField === 'fields.labels') && m.freshField === 'tags';
@@ -239,13 +249,24 @@ export function collectWizardWarnings(rule: WarningRule, jiraFields: WarningJira
       const source = jiraFields.find(f => f.id === jiraTarget(mapping.jiraField));
       const rows = (mapping.valueMapping || []).filter(row => !blank(row.from) || !blank(row.to));
       const noun = idField === 'group_id' ? 'group' : 'department';
+      // A default or fallback goes through the same rows: it needs an id itself or a row for its name (applyValueMapping).
+      const fallbacks = new Set([mapping.syncOnCreate === false ? '' : mapping.defaultValueOnCreate, mapping.emptyFallback]
+        .filter(value => !blank(value)).map(value => String(value).trim()));
+      for (const value of fallbacks) {
+        if (freshIdOf(value) || rows.some(row => optionKey(row.from) === optionKey(value) || (hasLabelledId(row.to) && optionKey(row.to) === optionKey(value)))) continue;
+        warnings.push({ stage: 'fields', message: `${idField} takes a numeric Freshworks ${noun} id, but its default or fallback value "${value}" has none and no option row maps it, so the sync fails when ${source?.name || mapping.jiraField || 'the Jira field'} is empty. Add a row for it, or use a ${noun} id.` });
+      }
       if (rows.length === 0) {
         if (source?.schema?.type === 'number') continue;
         warnings.push({ stage: 'fields', message: `${idField} takes a numeric Freshworks ${noun} id, but its mapping from ${source?.name || mapping.jiraField || 'the Jira field'} has no option rows, so a Jira value that is a name fails the sync. Open the field settings and add a row per ${noun}.` });
         continue;
       }
-      // applyValueMapping sends whichever side of the row carries an id.
-      const missing = rows.filter(row => !freshIdOf(row.to) && !freshIdOf(row.from)).map(row => String(blank(row.to) ? row.from : row.to).trim());
+      // An empty cell is sent as null (normalizeFreshPayload): it clears the field instead of failing.
+      const cleared = rows.filter(row => blank(sentToFresh(row))).map(row => String(row.from).trim());
+      if (cleared.length > 0) {
+        warnings.push({ stage: 'fields', message: `${cleared.length === 1 ? '1 option row' : cleared.length + ' option rows'} of ${idField} (${cleared.slice(0, 5).join(', ')}${cleared.length > 5 ? `, and ${cleared.length - 5} more` : ''}) ${cleared.length === 1 ? 'names' : 'name'} no ${noun}, so ${cleared.length === 1 ? 'that value clears' : 'those values clear'} the ${noun} of the ticket.` });
+      }
+      const missing = rows.map(sentToFresh).filter(value => !blank(value) && !freshIdOf(value)).map(value => String(value).trim());
       if (missing.length === 0) continue;
       const names = missing.slice(0, 5).join(', ') + (missing.length > 5 ? `, and ${missing.length - 5} more` : '');
       warnings.push({ stage: 'fields', message: `${idField} takes a numeric Freshworks ${noun} id, but ${missing.length === 1 ? '1 option row has' : missing.length + ' option rows have'} none (${names}), so those values fail the sync. Open the field settings and pick each ${noun} from the list, as "Name (ID: 12)".` });

@@ -761,13 +761,32 @@ test('warnings: a group or department written from Jira needs a numeric id in ev
   const named = { valueMapping: [{ from: 'A', to: 'Support Team A' }, { from: 'B', to: 'Support Team B (ID: 102)' }, { from: 'C', to: '' }, { from: '', to: '' }] };
 
   assert.equal(of(named).length, 1);
-  assert.match(of(named)[0], /^group_id .* 2 option rows have none \(Support Team A, C\)/);
+  assert.match(of(named)[0], /^group_id .* 1 option row has none \(Support Team A\)/);
   assert.match(of({ ...named, freshField: 'department_id' })[0], /^department_id takes a numeric Freshworks department id/);
   assert.match(of({})[0], /from Team has no option rows/);
   assert.deepEqual(of({ valueMapping: [{ from: 'A', to: 'Support Team A (ID: 101)' }, { from: 'B', to: '102' }, { from: 'Support Team C (ID: 103)', to: 'C' }] }), []);
+  // As applyValueMapping and normalizeFreshPayload read them: a bare number in `from` is a Jira value, and 0 is no id.
+  for (const row of [{ from: '101', to: 'Support Team A' }, { from: 'A', to: '0' }, { from: 'A', to: 'Support Team A (ID: 0)' },
+    { from: 'A', to: '9007199254740992' }, { from: 'Support Team A (ID: x)', to: '101' }]) {
+    assert.match(of({ valueMapping: [row] })[0] ?? '', /1 option row has none/, JSON.stringify(row));
+  }
+  assert.deepEqual(of({ valueMapping: [{ from: '101', to: '102' }] }), []);
+  // A default or fallback value passes through the rows; the sync fails on a name none of them maps.
+  const rows = { valueMapping: [{ from: 'A', to: 'Support Team A (ID: 101)' }] };
+  assert.match(of({ ...rows, emptyFallback: 'Unassigned' })[0], /default or fallback value "Unassigned" has none and no option row maps it/);
+  assert.equal(of({ ...rows, emptyFallback: 'Unassigned', defaultValueOnCreate: 'Unassigned' }).length, 1, 'the same value once');
+  assert.equal(of({ jiraField: 'customfield_2', emptyFallback: 'Unassigned' }).length, 1, 'also for a Jira number without rows');
+  for (const emptyFallback of ['a', 'support team a', '101', 'Any (ID: 5)', '', undefined]) assert.deepEqual(of({ ...rows, emptyFallback }), [], String(emptyFallback));
+  assert.deepEqual(of({ ...rows, defaultValueOnCreate: 'Unassigned', syncOnCreate: false }), []);
   assert.deepEqual(of({ jiraField: 'customfield_2' }), [], 'a Jira number can hold the id itself');
   assert.deepEqual(of({ ...named, freshField: 'custom_fields.group_id' }), [], 'a custom field takes any value');
   assert.deepEqual(of({ ...named, direction: 'FRESH_TO_JIRA' }), []);
   assert.deepEqual(of(named, 'FRESH_TO_JIRA'), []);
   assert.deepEqual(of({ ...named, syncOnCreate: false, syncOnUpdate: false }), []);
+
+  // An empty cell clears the field (normalizeFreshPayload sends null), so it is not reported as a failure.
+  const cleared = plain(collectWizardWarnings({ direction: 'BIDIRECTIONAL', statusMappings: [],
+    fieldMappings: [{ jiraField: 'customfield_1', freshField: 'group_id', direction: 'BIDIRECTIONAL', valueMapping: [{ from: 'C', to: '' }] }] }, [], null))
+    .map((w: { message: string }) => w.message).filter((message: string) => message.includes('group_id'));
+  assert.deepEqual(cleared, ['1 option row of group_id (C) names no group, so that value clears the group of the ticket.']);
 });

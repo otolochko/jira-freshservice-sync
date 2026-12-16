@@ -2608,8 +2608,11 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
     updates it in the same change.
   - **Group and department ids** (`normalizeFreshPayload` in `freshPayload.ts`, `applyValueMapping` in
     `fieldMappers.ts`): a mapping that writes Jira → Freshworks into `group_id` or `department_id` and has no option
-    rows (unless the Jira field is a number), or a row with an id on neither side. `freshIdOf` reads an id as
-    `normalizeFreshPayload` does (`12` or `Name (ID: 12)`).
+    rows (unless the Jira field is a number), or a row whose value sent to Freshworks has no id. The sent side is `to`,
+    unless only `from` has the `Name (ID: 12)` form: `applyValueMapping` does not read a bare number in `from` as an id
+    (it is a Jira value). `freshIdOf` reads an id as `normalizeFreshPayload` does: `12` or `Name (ID: 12)`, a positive
+    safe integer. A default or fallback value without an id that no row maps is reported too, and a row with an empty
+    sent side is reported as clearing the field (`normalizeFreshPayload` sends `null`), not as failing.
 - **Rule (form field names are not ticket keys):** the Freshworks form field catalogue names some built-in fields
   differently from the ticket (`group` → `group_id`, `department`, `agent`, `requester`, `ticket_type`, `company`,
   `product`). The editor turns them into ticket keys with `freshTicketKey` (`src/web/parts/wizard/catalogues.ts`) for
@@ -2617,7 +2620,11 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
   change the operator is told about). It never renames a field the server marks `custom`, and the server never renames
   a stored or posted mapping: Freshservice custom fields have no `cf_` prefix, so `product` can be a custom field, and
   only the catalogue tells them apart. A group or department is offered as `Name (ID: 12)`; a row that holds only a
-  name gets the id when exactly one entry has that name, never by guessing between two.
+  name gets the id when exactly one entry has that name, never by guessing between two. The first row that matches a
+  Jira value wins, and `applyValueMapping` also matches it against the name in `Name (ID: 12)`: with
+  `Network → Infrastructure (ID: 12)` above `Infrastructure → Platform (ID: 13)`, the Jira value `Infrastructure` would
+  go to 12. `completeFreshIds` (`mappings.ts`) writes the bare `12` in such an earlier row. A rule built outside the
+  editor must do the same.
   - **Why:** a mapping saved with `group` was sent as `custom_fields.group`, so every Jira → Freshworks create or
     update failed with HTTP 400 (`invalid_field`); Freshworks → Jira the ticket has no such key, so the empty fallback
     was written to Jira whatever the ticket's group was.

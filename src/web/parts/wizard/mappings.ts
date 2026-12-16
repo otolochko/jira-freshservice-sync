@@ -1,11 +1,8 @@
 import type { App } from '../../app.js';
 import { plural } from '../confirm.js';
-import { freshIdField, freshIdOf } from '../../wizardWarnings.js';
+import { freshIdField, freshIdOf, hasLabelledId, optionKey, sentToFresh } from '../../wizardWarnings.js';
 import { defaultFreshFields, defaultJiraFields, freshTicketKey, FRESHSERVICE_ONLY_FIELD_IDS } from './catalogues.js';
 import type { FieldOption, FieldRow } from './types.js';
-
-/** An option value without the `Label (ID: x)` suffix a value mapping may carry (`extractIdAndLabel` in fieldMappers.ts). */
-const optionKey = (value: unknown): string => String(value ?? '').replace(/\s*\(ID:\s*[^)]*\)\s*$/i, '').trim().toLowerCase();
 
 /** The one option with the name of `value` and an id (`Name (ID: 12)`); undefined when none or several have that name. */
 function namedIdOption(options: string[], value: unknown): string | undefined {
@@ -13,13 +10,24 @@ function namedIdOption(options: string[], value: unknown): string | undefined {
   return named.length === 1 ? named[0] : undefined;
 }
 
-/** Adds the id to every option row of a group or department mapping that holds only the name of one loaded entry. */
-function completeFreshIds(row: FieldRow, options: string[]): void {
+/**
+ * Adds the id to every option row of a group or department mapping that holds only the name of one loaded entry. Where a
+ * later row maps a Jira value of that same name to another entry, the cell holds the bare id: applyValueMapping also
+ * matches a Jira value against the name in `Name (ID: 12)`, so the earlier row would take the later row's value.
+ */
+export function completeFreshIds(row: FieldRow, options: string[]): void {
   if (!freshIdField(row.freshField)) return;
   for (const vm of row.valueMapping || []) {
-    // A row with the id on its Jira side is complete for applyValueMapping.
-    if (!freshIdOf(vm.to) && !freshIdOf(vm.from)) vm.to = namedIdOption(options, vm.to) ?? vm.to;
+    // A row with `Name (ID: 12)` on its Jira side is complete for applyValueMapping; a bare number there is a Jira value.
+    if (!freshIdOf(vm.to) && !hasLabelledId(vm.from)) vm.to = namedIdOption(options, vm.to) ?? vm.to;
   }
+  (row.valueMapping || []).forEach((vm, index, rows) => {
+    const id = freshIdOf(vm.to);
+    if (!id || !hasLabelledId(vm.to) || hasLabelledId(vm.from)) return;
+    const takesLaterValue = rows.slice(index + 1).some(later => optionKey(later.from) === optionKey(vm.to)
+      && optionKey(later.from) !== optionKey(vm.from) && freshIdOf(sentToFresh(later)) !== id);
+    if (takesLaterValue) vm.to = id;
+  });
 }
 
 /** The most rows or codes the API accepts in each Status matrix list (src/routes/api.ts); the add buttons stop there. */
@@ -261,12 +269,15 @@ export function wizardMappingsPart() {
       const other = this.valueMappingOptions(side === 'jira' ? 'fresh' : 'jira');
       if (!own.length || !other.length) return [];
       const rows = (row.valueMapping || []).map(vm => side === 'jira' ? vm.from : vm.to);
-      if (this.selectedFreshIdField && side === 'fresh') {
-        // Two groups can share a name, so a row covers the one whose id it holds.
-        const ids = new Set(rows.map(freshIdOf));
+      if (this.selectedFreshIdField && side === 'fresh' && own.some(freshIdOf)) {
+        // Two groups can share a name, so a row covers the one whose id it holds. The form field's choices, offered when the
+        // groups cannot be listed, have no ids and are compared by name below.
+        const ids = new Set((row.valueMapping || []).map(vm => freshIdOf(sentToFresh(vm))));
         return own.filter(option => !ids.has(freshIdOf(option)));
       }
-      const covered = new Set([...(this.selectedFreshIdField ? [] : other.map(optionKey)), ...rows.map(optionKey)]);
+      // The name in `Name (ID: 12)` maps a Jira value of that name too (applyValueMapping); a name without an id does not.
+      const named = this.selectedFreshIdField ? (row.valueMapping || []).map(vm => vm.to).filter(hasLabelledId) : other;
+      const covered = new Set([...named, ...rows].map(optionKey));
       return own.filter(option => !covered.has(optionKey(option)));
     },
 
@@ -277,12 +288,12 @@ export function wizardMappingsPart() {
 
     /**
      * True for a typed value that is not one of the loaded options of its side (case ignored; a group or department by
-     * its id, so a name alone is unknown); false while none are loaded.
+     * its id, so a name alone is unknown, unless the row holds the id on its Jira side `from`); false while none are loaded.
      */
-    isUnknownValueOption(side: 'jira' | 'fresh', value: unknown): boolean {
+    isUnknownValueOption(side: 'jira' | 'fresh', value: unknown, from?: unknown): boolean {
       const options = this.valueMappingOptions(side);
       if (side === 'fresh' && this.selectedFreshIdField && options.some(freshIdOf)) {
-        return optionKey(value) !== '' && !options.some(option => freshIdOf(option) === freshIdOf(value));
+        return optionKey(value) !== '' && !options.some(option => freshIdOf(option) === freshIdOf(sentToFresh({ from, to: value })));
       }
       return options.length > 0 && optionKey(value) !== '' && !options.some(option => optionKey(option) === optionKey(value));
     },

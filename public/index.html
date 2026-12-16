@@ -5335,8 +5335,8 @@
                   autocomplete="off"
                   placeholder="Freshworks Option Value"
                   :aria-label="wizardFreshName + ' option value, row ' + (vIdx + 1)"
-                  :title="isUnknownValueOption('fresh', vm.to) ? 'Not one of the loaded ' + wizardFreshName + ' choices' : ''"
-                  :class="isUnknownValueOption('fresh', vm.to) ? 'border-amber-500/60' : 'border-slate-700'"
+                  :title="isUnknownValueOption('fresh', vm.to, vm.from) ? 'Not one of the loaded ' + wizardFreshName + ' choices' : ''"
+                  :class="isUnknownValueOption('fresh', vm.to, vm.from) ? 'border-amber-500/60' : 'border-slate-700'"
                   class="flex-1 min-w-0 bg-slate-900 border rounded-lg px-2.5 py-1.5 text-xs text-fg">
                 <button 
                   type="button" 
