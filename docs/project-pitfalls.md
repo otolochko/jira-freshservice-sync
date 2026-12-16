@@ -2207,6 +2207,10 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
   `content` paths, compare the image's CSS with a local build:
   `docker run --rm --entrypoint cat <image> /app/public/tailwind.css | cmp - public/tailwind.css` after
   `npm run build:css`.
+- **Data directory owner:** the runtime image runs as `node` (UID 1000) and the compose file bind-mounts `./data`.
+  A `./data` that Docker created as `root:root` on first start makes the container crash-loop with `unable to open
+  database file`. Check: `ls -ld data` shows owner UID 1000; fix with `chown -R 1000:1000 data`
+  (`deployment.md`, Data Directory Permissions).
 
 ## 27. Audit log search is bounded; a short page is not the end
 
