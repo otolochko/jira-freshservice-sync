@@ -97,7 +97,7 @@ A migration runs for one integration and uses that integration's Jira and Freshw
      - Default query: `project = "{jiraProjectKey}" AND issuetype = "{jiraIssueType}" ORDER BY created ASC`
      - Custom JQL can be supplied to filter by creation date ranges, labels, components, or specific statuses.
    - **`FRESH_TO_JIRA`**:
-     - Default query: `department_id:{freshDepartmentId}`
+     - Default query: `department_id:{freshDepartmentId}`. **Known defect (JFSHD-196):** Freshservice rejects this parameter on its ticket listing with HTTP 400 (checked live 2026-12-16), so the dry run and the migration of a rule with a department fail, also when `department_id:123` is typed as the query. Until it is fixed, enter the query in parentheses, `(department_id:123)`: it goes to `/api/v2/tickets/filter`, which accepts it.
      - Custom expressions use the selected platform's filter endpoint. Invalid queries and unsupported endpoints fail without falling back to an unfiltered listing. A string such as `updated_since=...` is not parsed as a listing parameter. Freshdesk filtered searches are limited to 300 results; narrow the query if it exceeds this limit. Freshdesk standard listings read 100 tickets per page and are limited to 300 pages (30,000 tickets), and fail if another page would be required. Provider workspace, visibility, archive and indexing restrictions still apply.
 
 ---
@@ -158,7 +158,7 @@ Initializes and launches a background migration job.
   {
     "integrationId": "d1645e22-cce7-44f2-95db-8fbbcfc656da",
     "direction": "FRESH_TO_JIRA",
-    "query": "department_id:52000095855"
+    "query": "(department_id:52000095855)"
   }
   ```
 * **Response `(200 OK)`**:
@@ -169,7 +169,7 @@ Initializes and launches a background migration job.
       "id": "e7b0bcbb-9d7a-4ec2-9e85-3b9944a9582d",
       "integrationId": "d1645e22-cce7-44f2-95db-8fbbcfc656da",
       "direction": "FRESH_TO_JIRA",
-      "query": "department_id:52000095855",
+      "query": "(department_id:52000095855)",
       "totalItems": 85,
       "processedItems": 0,
       "successItems": 0,
@@ -195,7 +195,7 @@ Retrieves up to the 50 most recent migration tasks and their current progress st
         "id": "e7b0bcbb-9d7a-4ec2-9e85-3b9944a9582d",
         "integrationId": "d1645e22-cce7-44f2-95db-8fbbcfc656da",
         "direction": "FRESH_TO_JIRA",
-        "query": "department_id:52000095855",
+        "query": "(department_id:52000095855)",
         "totalItems": 85,
         "processedItems": 85,
         "successItems": 83,

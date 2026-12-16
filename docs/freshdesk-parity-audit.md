@@ -69,6 +69,28 @@ Later changes closed one more entry:
   with their id or code, and the editor warns about option rows, default values and fallback values without one. See
   Project Pitfalls §32.
 
+Live checks on a Freshservice account on 2026-12-16 (JFSHD-193; `main` at `e3b9680`) answered five entries. The
+results are in the Project Pitfalls sections named here:
+
+- **F24** (typed custom fields): text, paragraph, dropdown, date, number, multi-select and dependent fields were written
+  in both directions and cleared from Jira, and the live runner's Freshworks to Jira checks saw no echo (§9; the runner
+  does not cover dependent fields). The type strings differ, as the entry suspected: a multi-select is
+  `custom_multi_select_dropdown`, which auto-map skips (JFSHD-205), and a dependent field is `nested_field`. A date
+  field can hold a time, so its day can shift in a Jira date field (JFSHD-206).
+- **F25** (native-editor inline images): images pasted into a description and a private note reached Jira with the same
+  bytes (§6).
+- **F26** (Jira images in Freshworks): `--media` gave the outcome `inline` for comment and description images (§3).
+- **F31** (rate limits), partly: direct API calls confirmed the header names and the `Retry-After` of a real 429. The
+  Hub's own pacing and pause were not exercised there, and per-endpoint sublimits share the site's one bucket (§20).
+  Contrary to F28, `X-RateLimit-Total` of the Freshservice ticket listing is its sublimit, not the account limit; the
+  rest of F28 stays open.
+- **F39** (`/api/v2/agents/me`): it answers 200 with the agent's id for an administrator's key and for the sync agent's
+  key.
+
+The same session answered the open question of **F30**, which stays open as a defect (JFSHD-196): Freshservice rejects
+`department_id` on the ticket listing with HTTP 400 (`invalid_field`), so the default migration of a rule with a
+department fails.
+
 ## Method and limits
 
 Six analysts read the code by area (Freshworks client and API layer, Jira to Freshworks, Freshworks to Jira and polling,
@@ -107,8 +129,8 @@ Limits of the audit:
 
 Severity is the verifier's. Verdict is the least certain verdict among the merged source ids (Confirmed, Partly,
 Unverifiable); a Partly or Unverifiable entry states what remains unproven. The Documented column says whether the
-repository already documents the finding (Yes, Partly, No). Status is `Fixed` or `Partly fixed` for the entries closed after the audit (see "Status after the audit") and
-`Open` otherwise. Evidence references
+repository already documents the finding (Yes, Partly, No). Status is `Fixed` or `Partly fixed` for the entries closed after the audit, `Verified` or `Partly verified` for the ones
+a later live check answered (see "Status after the audit") and `Open` otherwise. Evidence references
 are `path:line` from the audit data. "Provider fact check" names how the provider-side fact was established:
 `official-reference-fetched` (the official API reference was read), `repo-docs`, `repo-tests-or-fixtures`, `memory`, or
 `none-needed` (the finding is about the repository only).
@@ -540,14 +562,14 @@ are `path:line` from the audit data. "Provider fact check" names how the provide
 
 | # | Finding | Severity | Verdict | Documented | Status |
 |---|---|---|---|---|---|
-| F24 | Typed custom fields are live-verified only on Freshdesk | Medium | Partly | Yes | Open |
-| F25 | Native-editor inline images are live-verified only on Freshdesk | Medium | Confirmed | Yes | Open |
-| F26 | Inline display of Jira images through the attachment page URL is live-verified only on Freshdesk | Medium | Confirmed | Yes | Open |
+| F24 | Typed custom fields are live-verified only on Freshdesk | Medium | Partly | Yes | Verified |
+| F25 | Native-editor inline images are live-verified only on Freshdesk | Medium | Confirmed | Yes | Verified |
+| F26 | Inline display of Jira images through the attachment page URL is live-verified only on Freshdesk | Medium | Confirmed | Yes | Verified |
 | F27 | Linked pairs whose Freshdesk ticket is archived are untested and may break | Medium | Partly | No | Open |
 | F28 | Large catch-up windows can loop on both platforms; the partial cursor needs Freshdesk Enterprise | Medium | Confirmed | Partly | Open |
 | F29 | Migration, reconcile, manual link and rule preview have no test on a Freshdesk connection | Medium | Confirmed | Yes | Open |
 | F30 | Department-scoped migration on Freshservice relies on an undocumented list parameter | Medium | Confirmed | No | Open |
-| F31 | Rate-limit pacing was checked live only on Freshdesk | Low | Confirmed | Yes | Open |
+| F31 | Rate-limit pacing was checked live only on Freshdesk | Low | Confirmed | Yes | Partly verified |
 | F32 | The author-name lookup for Freshdesk notes has no test | Low | Confirmed | No | Open |
 | F33 | The attachment host allowlist comes from one tenant per platform | Low | Unverifiable | Yes | Open |
 | F34 | Conversation kinds (source, incoming) are not filtered | Low | Confirmed | No | Open |
@@ -555,7 +577,7 @@ are `path:line` from the audit data. "Provider fact check" names how the provide
 | F36 | No tag length limit is applied when labels are written as tags | Low | Unverifiable | No | Open |
 | F37 | A connection without `platform` behaves partly as Freshservice and partly as Freshdesk | Low | Partly | No | Open |
 | F38 | The external configuration importer is tied to one tenant-specific field name | Low | Partly | No | Open |
-| F39 | `/api/v2/agents/me` is not in the Freshservice reference | Low | Confirmed | Yes | Open |
+| F39 | `/api/v2/agents/me` is not in the Freshservice reference | Low | Confirmed | Yes | Verified |
 | F40 | The field-mapping picker stores raw catalogue names that the mapper does not know | Low | Confirmed | No | Fixed |
 
 #### F24. Typed custom fields are live-verified only on Freshdesk

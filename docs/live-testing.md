@@ -148,7 +148,7 @@ On the Jira project of the sandbox rule (`LIVE_TEST_JIRA_PROJECT_KEY`), add thes
 | Check | Jira field | Freshworks field | Value the runner writes in Freshworks | Jira value compared |
 |---|---|---|---|---|
 | `option` | Select List (single choice), at least two options | Dropdown with the same choices, spelled exactly like the Jira options | The value of the first, then the second enabled Jira option | The option value |
-| `multiselect` | Select List (multiple choices), at least two options | Another dropdown with the same choices | One option value per step | The option values, sorted |
+| `multiselect` | Select List (multiple choices), at least two options | Multi-select with the same choices, or `tags` (not a dropdown: the runner writes a list, which Freshservice stores there as text) | A list with one option value per step | The option values, sorted |
 | `textarea` | Paragraph (multi-line text) | Paragraph (multi-line text) | `<run prefix> first` and a second line | The ADF text, line by line (empty lines and edge spaces ignored) |
 | `number` | Number | Number | `17`, then `42` | The number |
 | `date` | Date Picker | Date | Today and yesterday (UTC), `YYYY-MM-DD` | The date |
@@ -156,7 +156,7 @@ On the Jira project of the sandbox rule (`LIVE_TEST_JIRA_PROJECT_KEY`), add thes
 | `user` | User Picker (single user) | Number holding a Freshworks agent ID | The `freshUserId` of the rule's user mappings | `accountId` |
 | `labels` | Labels (system field) | `tags`, or a single-line text field | Two labels (`tags`) or one label (text field) made from the run prefix, without spaces | The labels, sorted |
 
-The user check needs **User mappings** on the rule (`userSync.userMappings`) with both a Freshworks agent ID and a Jira account ID, ideally two rows for two different users; the runner writes the first two. With one row it clears the field in between, so the user is always a change. A Freshworks dropdown accepts only its own choices, so a choice spelled differently from the Jira option fails the Freshworks write and the check. The `labels` check overwrites the tags of the test ticket.
+The user check needs **User mappings** on the rule (`userSync.userMappings`) with both a Freshworks agent ID and a Jira account ID, ideally two rows for two different users; the runner writes the first two. With one row it clears the field in between, so the user is always a change. A Freshworks dropdown accepts only its own choices, so a choice spelled differently from the Jira option fails the check: Freshdesk rejects the write, while Freshservice was seen to store a list outside the choices as text. The `labels` check overwrites the tags of the test ticket.
 
 #### What a check does
 

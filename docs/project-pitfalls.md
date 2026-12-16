@@ -339,8 +339,8 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
     split text (`"… The app shows: "`, `" Please help."`) around the `mediaSingle`; an ordinary polling cycle in both
     directions after the transfer writes nothing to the pair; a Jira edit next to the image is written once, adds no
     note or file, and Freshdesk stores the re-sent original tag unchanged (`data-id`, `src` page URL, `alt`).
-  - **Not verified live:** (1) the Freshservice trailing empty paragraph after a `<p>` (the sandbox has no
-    Freshservice rule). If Jira drops it, its readback differs from the sent ADF that `storedJiraDescription` keeps,
+  - **Not verified live:** (1) the Freshservice trailing empty paragraph after a `<p>` (`--image-next-to-text` has not
+    been run on Freshservice). If Jira drops it, its readback differs from the sent ADF that `storedJiraDescription` keeps,
     so the first ordinary Jira poll after the transfer already writes once (as before this fix), in Jira's layout
     with the tags restored. That write keeps the text and the tags, so the live check's `ordinary_polling` step finds
     it in the job's log run (`description` in `updatedFields`), not in its record comparison, and fails with
@@ -453,8 +453,10 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
   edits to the text, formatting, or image URLs. Test reuse and interrupted edits independently of
   description embedding.
 - Both Freshservice and Freshdesk serve `/helpdesk/attachments/<id>` only to signed-in users (302 to login
-  otherwise; unknown ids 404; verified live on Freshdesk 2026-11-23). Requesters on the portal may not
-  see such images; see §4.
+  otherwise; unknown ids 404; verified live on Freshdesk 2026-11-23 and on Freshservice 2026-12-16, where an API key
+  does not open the page either). Requesters on the portal may not see such images; see §4. The live runner's `--media`
+  gave the outcome `inline` for Jira comment and description images on Freshservice on 2026-12-15 and 2026-12-16, with
+  two quiet forced resyncs of the description.
 - Freshdesk also issues `/inline/attachment?token=…` URLs. A sandbox request with a valid token
   reached the image without a session. Treat these URLs as file credentials. Use the attachment
   page URL for generated HTML and keep tokenized URLs out of logs. To check visibility, inspect
@@ -636,8 +638,16 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
   host ending `.freshdesk.com`/`.freshservice.com`, is an uncredentialed, DNS-pinned public hop. It never gets
   `Authorization`, is allowed after leaving the origin, and does not clear the left-origin state, so any other
   same-origin path is still rejected. Never log the token or signed query. The live runner cannot reproduce
-  this (API-created notes always carry attachments plus `data-id`); check it by pasting an image into a
-  Freshdesk note in the UI. Tests: `attachmentDownloader.test.ts` (inline token cases).
+  this (API-created notes always carry attachments plus `data-id`, and Freshservice drops the `src` of a `data:` image
+  sent through the API); check it by pasting an image into a note in the UI. Tests: `attachmentDownloader.test.ts`
+  (inline token cases).
+- **Freshservice native-editor inline images skip the tenant hop.** Verified live 2026-12-16 with images pasted into a
+  ticket description and a private note: the `<img>` has the same form
+  (`https://eucattachment.freshservice.com/inline/attachment?token=<JWT>` with a `data-id`, and an empty `attachments`
+  array), but it redirects (302) straight to the signed
+  `<tenant>.euc-attachments.freshservice.com/data/helpdesk/attachments/...` URL (200). Both images reached Jira
+  byte-identical, the description's in the description and the private note's in an internal comment. Only the `euc`
+  region was seen.
 
 - **Freshdesk ticket-level attachments use path-style regional S3, conversation attachments do not.**
   Files in a ticket description (`GET /api/v2/tickets/<id>` → `attachments[].attachment_url`) are
@@ -860,7 +870,17 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
   value clears a Freshworks `custom_text` or `custom_paragraph` field with `''`, because Freshdesk rejects `null` for
   them with HTTP 400 (checked on a sandbox; it reads both back as `null`). The field types come from
   `FreshClient.getTicketFieldTypes` (the ticket field catalogue, cached 60 seconds) and are read only when a mapped
-  value is `null`; when they cannot be read the value stays `null`.
+  value is `null`; when they cannot be read the value stays `null`. Freshservice accepts both `''` and `null` for text,
+  paragraph and dropdown fields and reads them back as `null` (checked live 2026-12-16).
+- **Freshservice does not validate the type of a dropdown value:** a list written to a `custom_dropdown` answers 200 and
+  is stored as the text `["Full outage"]` (seen live 2026-12-16). Never map a Jira multi select to a Freshservice
+  dropdown Jira → Freshworks: no job fails, the ticket just holds a value outside its choices. Auto-map proposes that
+  pair Freshworks → Jira only.
+- **Freshservice typed fields (checked live 2026-12-16, JFSHD-193):** the field catalogue names them `custom_date`,
+  `custom_number`, `custom_multi_select_dropdown` and `nested_field` (a dependent field; its lower levels are listed in
+  `nested_fields` and are separate keys of `custom_fields`). `null` clears each of them; `''` is refused (HTTP 400) for
+  a date and a number. `custom_number` takes whole numbers only. Changing an upper level of a dependent field resets the
+  levels below it, and a lower value that does not belong to the upper one is refused with HTTP 400.
 - **Labels ⟷ tags (JFSHD-110):** a Freshworks tags → Jira labels mapping is filtered by `labelTagFilter` before its
   value mapping and merged with the issue's current labels before `shapeFreshToJiraFields`, so labels that never came
   from Freshworks stay (§36).
@@ -881,7 +901,16 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
   that is not in the user mappings is not looked up in Jira (no user search API). Fields not on the issue's edit screen
   are still dropped by `validateFieldsAgainstEditMeta` (§15.2 of Sync Engine), although Jira Cloud may accept some of
   them. Of the Freshworks field types auto-map uses, `custom_date` and `custom_multi_select` were checked against the
-  Freshdesk admin ticket field API only (a multi select needs a plan that has it); Freshservice was not checked.
+  Freshdesk admin ticket field API only (a multi select needs a plan that has it). Freshservice names a multi
+  select `custom_multi_select_dropdown`, so auto-map skips it and it must be mapped by hand (JFSHD-205).
+  A Freshservice date field can hold a time (`date_only: false`) and returns it in UTC, while a Jira date field gets the
+  UTC day: `2026-12-20T00:30+02:00` became `2026-12-19` in Jira. A day picked in the
+  Freshservice UI without choosing a time is stored as local midnight (seen: `2026-12-17T05:00:00Z` for an agent in
+  Eastern Time), so east of UTC every such date reaches Jira a day early; a Jira date is stored as midnight UTC, which is
+  the previous evening west of UTC (JFSHD-206). A Jira date-time field gets the right instant.
+  A Jira number with a fraction mapped to a Freshservice `custom_number` fails the whole ticket update with HTTP 400
+  until the Jira value is a whole number. A Jira change of only the upper levels of a dependent field leaves the lowest
+  Jira value in place although Freshservice has reset it, because unchanged fields are not sent.
 - **Check:** `src/tests/jiraFieldShaping.test.ts` (each schema type, skips, empty values, user resolution),
   `src/tests/typedJiraFieldSync.test.ts` (create and update shaping in the handler, skipped fields logged and the
   others written, unreadable metadata, 429, Jira users and ADF into Freshworks), `src/tests/autoMapping.test.ts`
@@ -1822,9 +1851,15 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
   Seen live on 2026-11-29 (sandbox): Freshdesk sends `X-Ratelimit-Total`/`X-RateLimit-Remaining` as decimals (`50.0`)
   plus the `X-RateLimit-Account-*` window on every response; Jira Cloud through the API gateway with a scoped token
   sends `X-RateLimit-Limit`/`X-RateLimit-Remaining` (per-second burst) and `RateLimit-Policy: "jira-burst-based"` but
-  no `X-RateLimit-NearLimit` while far from the limit, hence the 20% fallback. Freshservice was not checked live.
-- **Known remainders:** clients built per request in `src/routes/api.ts` (connection checks, auto-map) and
-  attachment downloads (`attachmentDownloader`) are not paced, and a downloader 429 is not classified as a rate limit;
+  no `X-RateLimit-NearLimit` while far from the limit, hence the 20% fallback.
+  Seen live on 2026-12-16: Freshservice sends whole numbers and the `X-RateLimit-Account-*` window. On an endpoint with
+  its own limit, such as `GET /api/v2/tickets`, `X-RateLimit-Total`/`-Remaining` carry that sublimit (140 per minute)
+  and not the account's (500), while other endpoints still answer. A 429 has an empty body, `Retry-After` (58, the rest of the minute) and only
+  `X-RateLimit-Sublimit-*`, no `X-RateLimit-Total`; the next request after that wait succeeded.
+- **Known remainders:** Freshservice sublimits share the site's one bucket: the spacing and the hold follow a sublimit
+  only until the next response from another endpoint (budget of 500 again, not a new window) resets them, so with mixed
+  traffic a sublimit is normally met as a 429 with `Retry-After`; clients built per request in `src/routes/api.ts`
+  (connection checks, auto-map) and attachment downloads (`attachmentDownloader`) are not paced, and a downloader 429 is not classified as a rate limit;
   the metadata routes (`/api/jira/*`, `/api/fresh/metadata`) use the engine's paced clients and pause the site on a 429
   (`metadataFailure`, §33); catalogue reads send no page to a paused or held site, but the other metadata requests do
   not wait for a pause or hold already in force, so one sent during it can meet a 429;

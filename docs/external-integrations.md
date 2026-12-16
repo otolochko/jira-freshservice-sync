@@ -249,9 +249,9 @@ Freshworks uses HTTP Basic Authentication where the **API Key** serves as the us
 
 ### Connection Checks, Pagination & Query Fallbacks
 
-`testConnection()` first tries `/api/v2/agents/me`. HTTP 401/403 stops immediately; otherwise it tries the platform-specific field endpoint, the alternate field endpoint on 404, then a one-ticket listing if both field endpoints return 404. An agent ID can be inferred only when the profile endpoint returns one; otherwise configure `serviceAgentId` explicitly for bot filtering.
+`testConnection()` first tries `/api/v2/agents/me`. HTTP 401/403 stops immediately; otherwise it tries the platform-specific field endpoint, the alternate field endpoint on 404, then a one-ticket listing if both field endpoints return 404. An agent ID can be inferred only when the profile endpoint returns one; otherwise configure `serviceAgentId` explicitly for bot filtering. The Freshservice reference does not list `/api/v2/agents/me`, but it answered 200 with the agent's ID there (checked live 2026-12-16).
 
-Jira comments and Freshworks conversations are paginated. Freshworks `filterTickets()` lists 30 tickets per page (100 on Freshdesk for an empty query, which reaches at most 30,000 tickets) for empty/department queries with `updated_since=1970-01-01T00:00:00Z`. Other strings are passed to the selected provider's filter endpoint; HTTP errors propagate without an unfiltered fallback. Freshdesk searches exceeding 300 tickets and listings exceeding 300 pages fail instead of silently truncating. The client does not parse `updated_since=...` into a listing query parameter. Provider workspace, archive, indexing, and access restrictions still apply.
+Jira comments and Freshworks conversations are paginated. Freshworks `filterTickets()` lists 30 tickets per page (100 on Freshdesk for an empty query, which reaches at most 30,000 tickets) for empty/department queries with `updated_since=1970-01-01T00:00:00Z`. Other strings are passed to the selected provider's filter endpoint; HTTP errors propagate without an unfiltered fallback. Freshdesk searches exceeding 300 tickets and listings exceeding 300 pages fail instead of silently truncating. The client does not parse `updated_since=...` into a listing query parameter. Freshservice rejects the `department_id` parameter of a department query with HTTP 400 ([Historical Migration](migration.md), JFSHD-196). Provider workspace, archive, indexing, and access restrictions still apply.
 
 Freshworks agents, departments and groups are read with `page`/`per_page=100` while the `Link` header names a next page or the page was full, until an empty page, at most 50 pages each, and Jira projects with `/rest/api/3/project/search` by `startAt` until `isLast`, at most 100 pages. A list that stops at its cap is returned with `truncated: true` instead of failing, each client keeps the lists for 60 seconds after a read finishes, and no page is sent to a site paused for its rate limit ([Project Pitfalls §33](project-pitfalls.md)).
 
@@ -631,5 +631,6 @@ Validation on 2026-11-11 confirmed that a retained Freshservice test ticket's co
 attachments use signed regional `*-attachments.freshservice.com` URLs, and the documented
 GET attachment API redirects to an external host. The live runner additionally checks byte
 identity through both routes and metadata-based inline resolution with synthetic hostile HTML
-and an in-memory Jira upload sink. This does not verify the native editor's `data-id` contract;
-Freshdesk runtime behavior also requires a configured Freshdesk test tenant.
+and an in-memory Jira upload sink. Images pasted into the native editor were checked by hand on
+Freshdesk (2026-11-26) and Freshservice (2026-12-16); their redirect chains differ
+([Project Pitfalls §6](project-pitfalls.md)).
