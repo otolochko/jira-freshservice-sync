@@ -80,11 +80,17 @@ test('select to dropdown follows the rule direction, value mapping included', ()
 
 test('multi select to a Freshworks multi select follows the rule direction', () => {
   const jira = [jMulti('customfield_9', 'Products', ['Mail', 'VPN access'])];
-  const fresh = [fField('cf_products', 'Products', 'custom_multi_select', { choices: ['Mail', 'VPN-access'] })];
-  for (const direction of ['BIDIRECTIONAL', 'JIRA_TO_FRESH', 'FRESH_TO_JIRA'] as const) {
-    const result = suggestFieldMappings(jira, fresh, direction);
-    assert.deepEqual(result.mappings.map(m => [m.jiraField, m.freshField, m.direction]), [['customfield_9', 'cf_products', direction]]);
-    assert.deepEqual(result.mappings[0].valueMapping, [{ from: 'VPN access', to: 'VPN-access' }]);
+  const freshdesk = fField('cf_products', 'Products', 'custom_multi_select', { choices: ['Mail', 'VPN-access'] });
+  // Freshservice uses another type name, no `cf_` prefix and choices with ids (JFSHD-205).
+  const freshservice = { name: 'products', label: 'Products', type: 'custom_multi_select_dropdown', default_field: false,
+    choices: [{ id: 1, value: 'Mail' }, { id: 2, value: 'VPN-access' }] };
+  for (const fresh of [freshdesk, freshservice]) {
+    for (const direction of ['BIDIRECTIONAL', 'JIRA_TO_FRESH', 'FRESH_TO_JIRA'] as const) {
+      const result = suggestFieldMappings(jira, [fresh], direction);
+      assert.deepEqual(result.mappings.map(m => [m.jiraField, m.freshField, m.direction]), [['customfield_9', fresh.name, direction]]);
+      assert.deepEqual(result.mappings[0].valueMapping, [{ from: 'VPN access', to: 'VPN-access' }]);
+      assert.deepEqual(result.skipped, []);
+    }
   }
 });
 
