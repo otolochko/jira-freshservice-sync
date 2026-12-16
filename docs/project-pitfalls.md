@@ -2606,6 +2606,24 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
     or `DENY`) while no field mapping, in any direction, pairs Jira `labels` or `fields.labels` with Freshworks `tags`;
     the filter then has no effect. The module keeps its own copy of the predicate, so a change to `isLabelTagMapping`
     updates it in the same change.
+  - **Group and department ids** (`normalizeFreshPayload` in `freshPayload.ts`, `applyValueMapping` in
+    `fieldMappers.ts`): a mapping that writes Jira → Freshworks into `group_id` or `department_id` and has no option
+    rows (unless the Jira field is a number), or a row with an id on neither side. `freshIdOf` reads an id as
+    `normalizeFreshPayload` does (`12` or `Name (ID: 12)`).
+- **Rule (form field names are not ticket keys):** the Freshworks form field catalogue names some built-in fields
+  differently from the ticket (`group` → `group_id`, `department`, `agent`, `requester`, `ticket_type`, `company`,
+  `product`). The editor turns them into ticket keys with `freshTicketKey` (`src/web/parts/wizard/catalogues.ts`) for
+  the field picker and the trigger filters, and corrects the rows of an opened rule when the fields load (an unsaved
+  change the operator is told about). It never renames a field the server marks `custom`, and the server never renames
+  a stored or posted mapping: Freshservice custom fields have no `cf_` prefix, so `product` can be a custom field, and
+  only the catalogue tells them apart. A group or department is offered as `Name (ID: 12)`; a row that holds only a
+  name gets the id when exactly one entry has that name, never by guessing between two.
+  - **Why:** a mapping saved with `group` was sent as `custom_fields.group`, so every Jira → Freshworks create or
+    update failed with HTTP 400 (`invalid_field`); Freshworks → Jira the ticket has no such key, so the empty fallback
+    was written to Jira whatever the ticket's group was.
+  - **Known remainders:** a rule created through the API or a configuration file with a form field name fails until it
+    is corrected there or opened and saved in the editor. Responder, requester, company and product values get no id
+    help or warning.
 - **Why:** a warning that disagrees with the engine is worse than none. A missing one lets a rule fail every Freshworks
   → Jira create or update with HTTP 400; a wrong one teaches operators to ignore the list or to "fix" a correct
   many-to-one status matrix.

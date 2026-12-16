@@ -39,7 +39,8 @@ export interface WarningRule {
   jiraCustomFieldForTicketId?: unknown;
   statusMappings?: Array<{ jiraStatus?: string; freshStatus?: unknown; direction?: string; isCreationDefault?: boolean }>;
   priorityMappings?: Array<{ jiraPriority?: string; freshPriority?: unknown; direction?: string }>;
-  fieldMappings?: Array<{ jiraField?: string; freshField?: string; direction?: string; syncOnCreate?: boolean; syncOnUpdate?: boolean }>;
+  fieldMappings?: Array<{ jiraField?: string; freshField?: string; direction?: string; syncOnCreate?: boolean; syncOnUpdate?: boolean;
+    valueMapping?: Array<{ from?: unknown; to?: unknown }> }>;
   userSync?: { userMappings?: unknown[]; fallbackJiraAccountId?: unknown; [key: string]: unknown };
   /** The form's filter (mode '' is Off) or the payload's (null is Off). */
   labelTagFilter?: { mode?: string; patterns?: unknown[] } | null;
@@ -78,6 +79,19 @@ const jiraTarget = (field: string | undefined) => {
 const freshStandard = (field: string | undefined): string | null => {
   const key = String(field ?? '').trim().toLowerCase();
   return key === 'status' ? 'status' : key === 'responder_id' || key === 'responderid' ? 'responder_id' : null;
+};
+/**
+ * The Freshworks field with a catalogue of ids the editor loads (groups, departments) that a mapping names, as
+ * classifyFreshField reads it, else null. Freshworks takes only a numeric id there.
+ */
+export function freshIdField(field: string | undefined): 'group_id' | 'department_id' | null {
+  const key = String(field ?? '').trim().toLowerCase();
+  return key === 'group_id' || key === 'groupid' ? 'group_id' : key === 'department_id' || key === 'departmentid' ? 'department_id' : null;
+}
+/** The numeric id of a value as normalizeFreshPayload (freshPayload.ts) reads it: `12` or `Name (ID: 12)`; '' without one. */
+export const freshIdOf = (value: unknown): string => {
+  const text = String(value ?? '').trim();
+  return /^\d+$/.test(text) ? text : /\(ID:\s*(\d+)\)$/i.exec(text)?.[1] ?? '';
 };
 /** A mapping between Jira labels and Freshworks tags, in any direction, as isLabelTagMapping (labelTagMerge.ts) reads it. */
 const isLabelTagMapping = (m: { jiraField?: string; freshField?: string }) =>
@@ -124,7 +138,8 @@ function unusedRows(
 /**
  * The warnings for a rule: Jira field types a Freshworks -> Jira mapping writes only in part, required Jira create fields a
  * Freshworks -> Jira create leaves empty (only when the create screen is known), status and priority rows that are never
- * used, the status of new Freshworks tickets, Freshworks statuses that never reach Jira, and a labels <-> tags filter without a mapping to apply to. `jiraFields` is the field catalogue with schema (a field without one
+ * used, the status of new Freshworks tickets, Freshworks statuses that never reach Jira, a labels <-> tags filter without a
+ * mapping to apply to, and group or department values without the numeric id Freshworks needs. `jiraFields` is the field catalogue with schema (a field without one
  * is skipped); `createMeta` the create screen of the rule's issue type, or null while unknown; `freshStatuses` the statuses of the
  * Freshworks connection, empty while they are not loaded (then no status is reported as uncovered).
  */
@@ -214,6 +229,27 @@ export function collectWizardWarnings(rule: WarningRule, jiraFields: WarningJira
   const filterMode = rule.labelTagFilter?.mode;
   if ((filterMode === 'ALLOW' || filterMode === 'DENY') && !fieldMappings.some(isLabelTagMapping)) {
     warnings.push({ stage: 'features', message: 'The labels ⟷ tags filter has no effect: the rule has no field mapping between Jira labels and Freshworks tags. Add one under Field mappings, or turn the filter off.' });
+  }
+
+  // f. A group or department is written as a numeric id; a name without one fails the write (normalizeFreshPayload).
+  if (direction !== 'FRESH_TO_JIRA') {
+    for (const mapping of fieldMappings) {
+      const idField = freshIdField(mapping.freshField);
+      if (!idField || mapping.direction === 'FRESH_TO_JIRA' || (mapping.syncOnCreate === false && mapping.syncOnUpdate === false)) continue;
+      const source = jiraFields.find(f => f.id === jiraTarget(mapping.jiraField));
+      const rows = (mapping.valueMapping || []).filter(row => !blank(row.from) || !blank(row.to));
+      const noun = idField === 'group_id' ? 'group' : 'department';
+      if (rows.length === 0) {
+        if (source?.schema?.type === 'number') continue;
+        warnings.push({ stage: 'fields', message: `${idField} takes a numeric Freshworks ${noun} id, but its mapping from ${source?.name || mapping.jiraField || 'the Jira field'} has no option rows, so a Jira value that is a name fails the sync. Open the field settings and add a row per ${noun}.` });
+        continue;
+      }
+      // applyValueMapping sends whichever side of the row carries an id.
+      const missing = rows.filter(row => !freshIdOf(row.to) && !freshIdOf(row.from)).map(row => String(blank(row.to) ? row.from : row.to).trim());
+      if (missing.length === 0) continue;
+      const names = missing.slice(0, 5).join(', ') + (missing.length > 5 ? `, and ${missing.length - 5} more` : '');
+      warnings.push({ stage: 'fields', message: `${idField} takes a numeric Freshworks ${noun} id, but ${missing.length === 1 ? '1 option row has' : missing.length + ' option rows have'} none (${names}), so those values fail the sync. Open the field settings and pick each ${noun} from the list, as "Name (ID: 12)".` });
+    }
   }
   return warnings;
 }

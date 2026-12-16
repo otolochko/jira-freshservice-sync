@@ -1,6 +1,20 @@
 // Fallback catalogues of the rule editor, shown while (or when) the connection's metadata cannot be loaded.
 import type { FieldOption, FreshStatus } from './types.js';
 
+/** Ticket form field names that differ from the key the same value has on a ticket (the key the API reads and writes). */
+const FORM_FIELD_KEYS: Record<string, string> = {
+  requester: 'requester_id', ticket_type: 'type', group: 'group_id', responder: 'responder_id', agent: 'responder_id',
+  department: 'department_id', company: 'company_id', product: 'product_id'
+};
+
+/**
+ * The ticket key of a form field (`group` -> `group_id`); any other name is its own key. A custom field always keeps its
+ * name: Freshservice custom fields have no `cf_` prefix, so one can be named `product` (Project Pitfalls §32).
+ */
+export function freshTicketKey(name: string, custom = false): string {
+  return !custom && Object.hasOwn(FORM_FIELD_KEYS, name) ? FORM_FIELD_KEYS[name] : name;
+}
+
 export const defaultJiraFields: FieldOption[] = [
   { id: 'summary', name: 'Summary / Title' },
   { id: 'description', name: 'Description' },

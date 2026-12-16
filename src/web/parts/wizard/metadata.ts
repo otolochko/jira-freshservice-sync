@@ -1,6 +1,6 @@
 import type { ApiClient } from '../../apiClient.js';
 import type { App } from '../../app.js';
-import { defaultFreshStatuses, defaultJiraIssueTypes, defaultJiraPriorities, defaultJiraProjects, defaultJiraStatuses } from './catalogues.js';
+import { defaultFreshStatuses, defaultJiraIssueTypes, defaultJiraPriorities, defaultJiraProjects, defaultJiraStatuses, freshTicketKey } from './catalogues.js';
 import type { FieldOption, FreshAgentOption, FreshStatus, IdName, JiraIssueType, JiraPriority, JiraProject, JiraStatus, JiraUserOption } from './types.js';
 import type { JiraFieldSchema } from '../../wizardWarnings.js';
 
@@ -359,13 +359,23 @@ export function wizardMetadataPart(api: ApiClient) {
                     const options = f.name && Array.isArray(fieldOptions[f.name])
                       ? (fieldOptions[f.name] as unknown[]).filter((o): o is string => typeof o === 'string') : [];
                     return {
-                      id: f.name || String(f.id),
+                      id: f.name ? freshTicketKey(f.name, f.custom === true) : String(f.id),
                       name: f.label || f.name || String(f.id),
                       type: f.type || 'text',
                       custom: f.custom === true,
                       ...(options.length ? { options } : {})
                     };
                   });
+                  // Rules saved before the picker offered ticket keys hold the form field name, which Freshworks rejects.
+                  const renamed = new Set<string>();
+                  for (const row of [...(this.wizardForm.fieldMappings || []), this.selectedFieldMapping]) {
+                    const field = row && (data.fields as RawFreshField[]).find(f => f.name === row.freshField);
+                    const key = field?.name ? freshTicketKey(field.name, field.custom === true) : '';
+                    if (!row || !key || key === row.freshField) continue;
+                    renamed.add(row.freshField + ' → ' + key);
+                    row.freshField = key;
+                  }
+                  if (renamed.size) this.notify('Field mapping keys corrected: ' + [...renamed].join(', ') + '. Check their option rows and save the rule.', 'info', 20000);
                 }
                 this.freshAgents = toFreshAgentOptions(data.agents);
                 const fields: Array<RawFreshField | null> = Array.isArray(data.fields) ? data.fields : [];

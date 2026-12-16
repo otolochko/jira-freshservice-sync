@@ -752,3 +752,22 @@ test('the fallback Fresh field list leaves out the Freshservice-only fields on a
     assert.ok(ids('freshdesk')[picker].includes('subject'));
   }
 });
+
+test('warnings: a group or department written from Jira needs a numeric id in every option row', () => {
+  const of = (mapping: object, direction = 'BIDIRECTIONAL') => plain(collectWizardWarnings({ direction, statusMappings: [],
+    fieldMappings: [{ jiraField: 'customfield_1', freshField: 'group_id', direction: 'BIDIRECTIONAL', ...mapping }] },
+  [{ id: 'customfield_1', name: 'Team', schema: { type: 'option' } }, { id: 'customfield_2', name: 'Group no.', schema: { type: 'number' } }], null))
+    .filter((w: { message: string }) => / takes a numeric Freshworks /.test(w.message)).map((w: { message: string }) => w.message);
+  const named = { valueMapping: [{ from: 'A', to: 'Support Team A' }, { from: 'B', to: 'Support Team B (ID: 102)' }, { from: 'C', to: '' }, { from: '', to: '' }] };
+
+  assert.equal(of(named).length, 1);
+  assert.match(of(named)[0], /^group_id .* 2 option rows have none \(Support Team A, C\)/);
+  assert.match(of({ ...named, freshField: 'department_id' })[0], /^department_id takes a numeric Freshworks department id/);
+  assert.match(of({})[0], /from Team has no option rows/);
+  assert.deepEqual(of({ valueMapping: [{ from: 'A', to: 'Support Team A (ID: 101)' }, { from: 'B', to: '102' }, { from: 'Support Team C (ID: 103)', to: 'C' }] }), []);
+  assert.deepEqual(of({ jiraField: 'customfield_2' }), [], 'a Jira number can hold the id itself');
+  assert.deepEqual(of({ ...named, freshField: 'custom_fields.group_id' }), [], 'a custom field takes any value');
+  assert.deepEqual(of({ ...named, direction: 'FRESH_TO_JIRA' }), []);
+  assert.deepEqual(of(named, 'FRESH_TO_JIRA'), []);
+  assert.deepEqual(of({ ...named, syncOnCreate: false, syncOnUpdate: false }), []);
+});

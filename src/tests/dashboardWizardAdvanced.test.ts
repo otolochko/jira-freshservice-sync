@@ -269,6 +269,93 @@ test('value mapping options: the Jira create screen of the form and the Freshwor
   assert.deepEqual(plain(app.valueMappingOptions('jira')), []);
 });
 
+/** GET /api/fresh/metadata of a Freshservice connection: form field names, which differ from the ticket keys. */
+const freshMetadata = {
+  fields: [
+    { id: 1, name: 'group', label: 'Assignment group', type: 'default_group', custom: false, choices: [] },
+    { id: 2, name: 'department', label: 'Department', type: 'default_department', custom: false },
+    { id: 3, name: 'ticket_type', label: 'Type', type: 'default_ticket_type', custom: false, choices: ['Incident'] },
+    { id: 4, name: 'product', label: 'Product', type: 'custom_dropdown', custom: true },
+    { id: 5, name: 'category', label: 'Category', type: 'default_category', custom: false },
+  ],
+  fieldOptions: { group: ['Support Team A'], ticket_type: ['Incident'], product: ['Laptop'] },
+  groups: [{ id: 101, name: 'Support Team A' }, { id: 102, name: 'Support Team B' }, { id: 103, name: 'Shared' }, { id: 104, name: 'Shared' }],
+  departments: [{ id: 201, name: 'Finance' }], agents: [], statuses: [], truncated: [],
+};
+
+test('the field picker offers the ticket key of a form field, and a custom field keeps its name', async () => {
+  const { app, context } = dashboard();
+  context.apiRequest = async () => response(freshMetadata);
+  app.wizardForm.freshConnectionId = 'f';
+  await app.loadSchemaMetadata();
+  assert.deepEqual(plain(app.filteredFreshFields('')).map((f: any) => f.id), ['group_id', 'department_id', 'type', 'product', 'category']);
+  assert.deepEqual(plain(app.filterFieldOptions('fresh', '')).map((f: any) => f.id), ['group_id', 'department_id', 'type', 'product', 'category', 'tags']);
+  assert.equal(app.getFreshFieldLabel('group_id'), 'Assignment group');
+  app.selectedFieldMapping = { jiraField: 'customfield_1', freshField: 'type', direction: 'BIDIRECTIONAL', valueMapping: [] };
+  assert.deepEqual(plain(app.valueMappingOptions('fresh')), ['Incident'], 'choices are still found by the form field name');
+});
+
+test('a rule saved with form field names gets the ticket keys when the fields load, as an unsaved change', async () => {
+  const { app, context } = dashboard();
+  const notes: string[] = [];
+  app.notify = (text: string) => { notes.push(text); };
+  context.apiRequest = async (url: string) => response(url.startsWith('/api/fresh/metadata') ? freshMetadata : {});
+  app.openWizardEdit({ ...savedRule(), fieldMappings: [
+    { jiraField: 'customfield_1', freshField: 'group', direction: 'BIDIRECTIONAL', valueMapping: [{ from: 'Support Team A', to: 'Support Team A' }] },
+    { jiraField: 'customfield_2', freshField: 'product', direction: 'BIDIRECTIONAL' },
+  ] });
+  app.openFieldSettings(app.wizardForm.fieldMappings[0], 0);
+  await app.loadSchemaMetadata();
+  assert.deepEqual(plain(app.wizardForm.fieldMappings).map((r: any) => r.freshField), ['group_id', 'product']);
+  assert.equal(app.selectedFieldMapping.freshField, 'group_id', 'field settings already open do not bring the old key back');
+  assert.equal(app.isWizardDirty(), true);
+  assert.equal(notes.length, 1);
+  assert.match(notes[0], /group → group_id/);
+
+  app.saveFieldSettings();
+  assert.deepEqual(plain(app.wizardForm.fieldMappings[0].valueMapping), [{ from: 'Support Team A', to: 'Support Team A (ID: 101)' }]);
+  await app.loadSchemaMetadata();
+  assert.equal(notes.length, 1, 'a corrected rule is not reported again');
+});
+
+test('group option rows: names get the id of the one group they name, and every value needs a row', () => {
+  const { app } = dashboard();
+  Object.assign(app.wizardForm, { jiraConnectionId: 'j', jiraProjectKey: 'SD', jiraIssueType: 'Task' });
+  app.jiraCreateMetaKey = 'j\nSD\nTask';
+  app.jiraCreateMeta = [{ fieldId: 'customfield_1', name: 'Team', required: false, hasDefaultValue: false, options: ['support team a', 'Support Team B', 'Shared'] }];
+  app.freshGroups = freshMetadata.groups;
+  const row = { jiraField: 'customfield_1', freshField: 'group_id', direction: 'BIDIRECTIONAL', valueMapping: [
+    { from: 'support team a', to: 'support team a' }, { from: 'Shared', to: 'Shared' }, { from: 'Old', to: 'Gone' }, { from: 'Kept', to: 'Renamed (ID: 102)' }] };
+  app.wizardForm.fieldMappings = [row];
+  app.openFieldSettings(row, 0);
+  assert.deepEqual(plain(app.selectedFieldMapping.valueMapping).map((vm: any) => vm.to),
+    ['Support Team A (ID: 101)', 'Shared', 'Gone', 'Renamed (ID: 102)'], 'an ambiguous or unknown name stays as typed');
+  assert.equal(row.valueMapping[0].to, 'support team a', 'the rule changes only when the settings are saved');
+  assert.equal(app.isUnknownValueOption('fresh', 'Shared'), true, 'a name without an id is marked');
+  assert.equal(app.isUnknownValueOption('fresh', 'Shared (ID: 104)'), false);
+  assert.equal(app.isUnknownValueOption('fresh', 'Renamed (ID: 102)'), false, 'the id decides, not the name');
+  assert.equal(app.isUnknownValueOption('fresh', '999'), true);
+  assert.equal(app.isUnknownValueOption('fresh', ''), false);
+
+  app.selectedFieldMapping.valueMapping = [];
+  assert.deepEqual(plain(app.unmappedValueOptions('jira')), ['support team a', 'Support Team B', 'Shared'], 'a group of the same name is not enough');
+  app.addValueMappingRow('support team a', '');
+  app.addValueMappingRow('', 'Support Team B (ID: 102)');
+  app.addValueMappingRow('Shared', '');
+  assert.deepEqual(plain(app.selectedFieldMapping.valueMapping), [{ from: 'support team a', to: 'Support Team A (ID: 101)' },
+    { from: 'Support Team B', to: 'Support Team B (ID: 102)' }, { from: 'Shared', to: '' }]);
+  assert.deepEqual(plain(app.unmappedValueOptions('jira')), []);
+  assert.deepEqual(plain(app.unmappedValueOptions('fresh')), ['Shared (ID: 103)', 'Shared (ID: 104)']);
+
+  // Without permission to list groups the choices of the form field are offered, as before.
+  app.freshGroups = [];
+  app.freshFields = [{ id: 'group_id', name: 'Group', options: ['Support Team A'] }];
+  assert.deepEqual(plain(app.valueMappingOptions('fresh')), ['Support Team A']);
+  app.freshDepartments = freshMetadata.departments;
+  app.selectedFieldMapping = { jiraField: 'customfield_1', freshField: 'department_id', direction: 'BIDIRECTIONAL' };
+  assert.deepEqual(plain(app.valueMappingOptions('fresh')), ['Finance (ID: 201)']);
+});
+
 test('a rejected save naming a user mapping or cross-reference field opens the Features stage', () => {
   const { app } = dashboard();
   app.wizardTab = 'fields';

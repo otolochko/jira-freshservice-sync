@@ -5297,12 +5297,14 @@
             x-text="(valueMappingOptions('jira').length ? valueMappingOptions('jira').length + ' Jira options' : 'No Jira options loaded (only fields on the issue type\'s create screen list them)')
               + ' · ' + (valueMappingOptions('fresh').length ? valueMappingOptions('fresh').length + ' ' + wizardFreshName + ' choices' : 'no ' + wizardFreshName + ' choices loaded')
               + '. Type any other value.'"></p>
+          <p x-show="selectedFreshIdField && freshListsTruncated.includes(selectedFreshIdField === 'group_id' ? 'groups' : 'departments')" x-cloak
+            class="text-[11px] text-amber-400">Only the first 5,000 are listed; type any other as Name (ID: 12).</p>
 
           <template x-for="sd in [{ side: 'jira', label: 'Jira options without a mapping' }, { side: 'fresh', label: wizardFreshName + ' choices without a mapping' }]" :key="sd.side">
             <div x-show="unmappedValueOptions(sd.side).length > 0" class="rounded-md border border-amber-500/30 bg-amber-500/5 p-2.5 space-y-1.5">
               <p class="text-[11px] text-amber-400"
-                x-text="sd.label + ' (' + unmappedValueOptions(sd.side).length + '): no row and no choice of the same name on the other side, so the value is sent as is. Select one to add a row.'"></p>
-              <div class="flex flex-wrap gap-1.5">
+                x-text="sd.label + ' (' + unmappedValueOptions(sd.side).length + '): ' + (selectedFreshIdField ? 'no row. Freshworks needs the id, so each value needs a row. Select one to add it.' : 'no row and no choice of the same name on the other side, so the value is sent as is. Select one to add a row.')"></p>
+              <div class="flex flex-wrap gap-1.5 max-h-32 overflow-y-auto">
                 <template x-for="option in unmappedValueOptions(sd.side)" :key="option">
                   <button type="button" @click="sd.side === 'jira' ? addValueMappingRow(option, '') : addValueMappingRow('', option)"
                     class="px-2 py-0.5 rounded border border-amber-500/40 text-[11px] text-amber-300 hover:bg-amber-500/10 cursor-pointer"

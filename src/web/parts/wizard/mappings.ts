@@ -1,10 +1,26 @@
 import type { App } from '../../app.js';
 import { plural } from '../confirm.js';
-import { defaultFreshFields, defaultJiraFields, FRESHSERVICE_ONLY_FIELD_IDS } from './catalogues.js';
+import { freshIdField, freshIdOf } from '../../wizardWarnings.js';
+import { defaultFreshFields, defaultJiraFields, freshTicketKey, FRESHSERVICE_ONLY_FIELD_IDS } from './catalogues.js';
 import type { FieldOption, FieldRow } from './types.js';
 
 /** An option value without the `Label (ID: x)` suffix a value mapping may carry (`extractIdAndLabel` in fieldMappers.ts). */
 const optionKey = (value: unknown): string => String(value ?? '').replace(/\s*\(ID:\s*[^)]*\)\s*$/i, '').trim().toLowerCase();
+
+/** The one option with the name of `value` and an id (`Name (ID: 12)`); undefined when none or several have that name. */
+function namedIdOption(options: string[], value: unknown): string | undefined {
+  const named = options.filter(option => freshIdOf(option) && optionKey(option) === optionKey(value));
+  return named.length === 1 ? named[0] : undefined;
+}
+
+/** Adds the id to every option row of a group or department mapping that holds only the name of one loaded entry. */
+function completeFreshIds(row: FieldRow, options: string[]): void {
+  if (!freshIdField(row.freshField)) return;
+  for (const vm of row.valueMapping || []) {
+    // A row with the id on its Jira side is complete for applyValueMapping.
+    if (!freshIdOf(vm.to) && !freshIdOf(vm.from)) vm.to = namedIdOption(options, vm.to) ?? vm.to;
+  }
+}
 
 /** The most rows or codes the API accepts in each Status matrix list (src/routes/api.ts); the add buttons stop there. */
 export const MAX_TRANSITION_FIELD_ROWS = 20;
@@ -140,10 +156,9 @@ export function wizardMappingsPart() {
         && (isJira || this.wizardFreshPlatform !== 'freshdesk' || !FRESHSERVICE_ONLY_FIELD_IDS.includes(f.id)));
       if (!isJira) {
         // Form-field names that differ from the ticket JSON keys the trigger filters are evaluated against
-        const alias: Record<string, string> = { requester: 'requester_id', ticket_type: 'type', group: 'group_id', responder: 'responder_id', agent: 'responder_id', department: 'department_id', company: 'company_id', product: 'product_id' };
         const seen = new Set();
         // Tags are on every ticket but are not a form field, so ticket_form_fields never lists them
-        list = [...list, { id: 'tags', name: 'Tags' }].map(f => ({ ...f, id: alias[f.id] || f.id })).filter(f => !seen.has(f.id) && seen.add(f.id));
+        list = [...list, { id: 'tags', name: 'Tags' }].map(f => ({ ...f, id: freshTicketKey(f.id, f.custom === true) })).filter(f => !seen.has(f.id) && seen.add(f.id));
       }
       if (!q) return list;
       return list.filter(f => (f.name && f.name.toLowerCase().includes(q)) || f.id.toLowerCase().includes(q));
@@ -187,12 +202,14 @@ export function wizardMappingsPart() {
       if (row.syncOnCreate === undefined) row.syncOnCreate = true;
       if (row.syncOnUpdate === undefined) row.syncOnUpdate = true;
       if (!row.valueMapping) row.valueMapping = [];
-      this.selectedFieldMapping = JSON.parse(JSON.stringify(row));
+      this.selectedFieldMapping = JSON.parse(JSON.stringify(row)) as FieldRow;
+      completeFreshIds(this.selectedFieldMapping, this.valueMappingOptions('fresh'));
       this.fieldSettingsModalOpen = true;
     },
 
     saveFieldSettings(): void {
       if (this.selectedFieldIndex >= 0 && this.selectedFieldMapping) {
+        completeFreshIds(this.selectedFieldMapping, this.valueMappingOptions('fresh'));
         this.wizardForm.fieldMappings[this.selectedFieldIndex] = JSON.parse(JSON.stringify(this.selectedFieldMapping));
       }
       this.fieldSettingsModalOpen = false;
@@ -200,8 +217,13 @@ export function wizardMappingsPart() {
       this.selectedFieldIndex = -1;
     },
 
+    /** Adds an option row; for a group or department, a row given one side gets the entry of the same name on the other. */
     addValueMappingRow(from = '', to = ''): void {
       if (this.selectedFieldMapping) {
+        if (this.selectedFreshIdField) {
+          if (from && !to) to = namedIdOption(this.valueMappingOptions('fresh'), from) ?? '';
+          else if (to && !from) from = this.valueMappingOptions('jira').find(option => optionKey(option) === optionKey(to)) ?? '';
+        }
         if (!this.selectedFieldMapping.valueMapping) this.selectedFieldMapping.valueMapping = [];
         this.selectedFieldMapping.valueMapping.push({ from, to });
       }
@@ -210,7 +232,7 @@ export function wizardMappingsPart() {
     /**
      * The option values of one side of the field mapping open in the field settings (JFSHD-117): the Jira field's
      * allowed values on the rule's create screen (GET /api/jira/createmeta, so only fields on that screen), or the
-     * Freshworks field's choices. Empty when not loaded or the field has none; any value can still be typed.
+     * Freshworks field's choices; for a group or department its loaded entries as `Name (ID: 12)`. Empty when not loaded or the field has none; any value can still be typed.
      */
     valueMappingOptions(side: 'jira' | 'fresh'): string[] {
       const row = this.selectedFieldMapping;
@@ -219,13 +241,17 @@ export function wizardMappingsPart() {
         const id = String(row.jiraField || '').replace(/^fields\./, '');
         return (this.wizardCreateMeta || []).find(f => f.fieldId === id)?.options || [];
       }
-      const id = String(row.freshField || '').replace(/^custom_fields\./, '');
+      const idField = freshIdField(row.freshField);
+      const entries = idField === 'group_id' ? this.freshGroups : idField ? this.freshDepartments : [];
+      if (entries.length) return entries.map(entry => `${entry.name.trim()} (ID: ${entry.id})`);
+      const id = idField ?? String(row.freshField || '').replace(/^custom_fields\./, '');
       return this.freshFields.find(f => f.id === id)?.options || [];
     },
 
     /**
      * Options of one side that no row maps and that the other side has no option of the same name for (case
      * ignored, as `applyValueMapping` does), only while both sides have options and the mapping writes from that side.
+     * A group or department always needs a row: Freshworks takes and returns its id, never the name.
      */
     unmappedValueOptions(side: 'jira' | 'fresh'): string[] {
       const row = this.selectedFieldMapping;
@@ -234,16 +260,30 @@ export function wizardMappingsPart() {
       const own = this.valueMappingOptions(side);
       const other = this.valueMappingOptions(side === 'jira' ? 'fresh' : 'jira');
       if (!own.length || !other.length) return [];
-      const covered = new Set([
-        ...other.map(optionKey),
-        ...(row.valueMapping || []).map(vm => optionKey(side === 'jira' ? vm.from : vm.to))
-      ]);
+      const rows = (row.valueMapping || []).map(vm => side === 'jira' ? vm.from : vm.to);
+      if (this.selectedFreshIdField && side === 'fresh') {
+        // Two groups can share a name, so a row covers the one whose id it holds.
+        const ids = new Set(rows.map(freshIdOf));
+        return own.filter(option => !ids.has(freshIdOf(option)));
+      }
+      const covered = new Set([...(this.selectedFreshIdField ? [] : other.map(optionKey)), ...rows.map(optionKey)]);
       return own.filter(option => !covered.has(optionKey(option)));
     },
 
-    /** True for a typed value that is not one of the loaded options of its side (case ignored); false while none are loaded. */
+    /** `group_id` or `department_id` when the mapping open in the field settings writes one of them, else null. */
+    get selectedFreshIdField(): 'group_id' | 'department_id' | null {
+      return freshIdField(this.selectedFieldMapping?.freshField);
+    },
+
+    /**
+     * True for a typed value that is not one of the loaded options of its side (case ignored; a group or department by
+     * its id, so a name alone is unknown); false while none are loaded.
+     */
     isUnknownValueOption(side: 'jira' | 'fresh', value: unknown): boolean {
       const options = this.valueMappingOptions(side);
+      if (side === 'fresh' && this.selectedFreshIdField && options.some(freshIdOf)) {
+        return optionKey(value) !== '' && !options.some(option => freshIdOf(option) === freshIdOf(value));
+      }
       return options.length > 0 && optionKey(value) !== '' && !options.some(option => optionKey(option) === optionKey(value));
     },
 
