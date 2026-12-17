@@ -975,6 +975,30 @@ test('an enabled rule on a Freshdesk connection cannot have sub-task sync or a F
   assert.equal((await post(body(desk, { subtaskSync: { enabled: false } }))).statusCode, 200);
 });
 
+test('an enabled rule on a Freshservice connection cannot have a company or product; Freshdesk stores both and a save without them clears them', async t => {
+  const f = await fixture(t);
+  const jiraConnectionId = addJiraConnection(f.db);
+  const desk = addFreshConnection(f.db, { config: { platform: 'freshdesk', domain: 'a.freshdesk.com' } });
+  const service = addFreshConnection(f.db, { config: { platform: 'freshservice' } });
+  const post = (freshConnectionId: string, over: Record<string, unknown>) => f.call('POST', '/api/integrations', ruleBody({ jiraConnectionId, freshConnectionId, ...over }));
+  for (const options of [{ freshCompanyId: 10000180801 }, { freshProductId: 10000021184 }]) {
+    const refused = await post(service, options);
+    assert.equal(refused.statusCode, 400, refused.body);
+    assert.equal(refused.json().error, 'Freshservice tickets have no company or product; clear the Freshdesk company and product of this rule');
+    assert.equal((await post(service, { ...options, enabled: false })).statusCode, 200, 'a disabled rule can keep them');
+  }
+  const saved = await post(desk, { freshCompanyId: 10000180801, freshProductId: 10000021184 });
+  assert.equal(saved.statusCode, 200, saved.body);
+  const id = saved.json().integration.id;
+  const stored = f.db.getIntegration(id)!;
+  assert.deepEqual([stored.freshCompanyId, stored.freshProductId], [10000180801, 10000021184]);
+  // The rule editor sends '' for None.
+  assert.equal((await post(desk, { id, freshCompanyId: '', freshProductId: '' })).statusCode, 200);
+  const cleared = f.db.getIntegration(id)!;
+  assert.deepEqual([cleared.freshCompanyId, cleared.freshProductId], [undefined, undefined]);
+  assert.equal((await post(desk, { freshCompanyId: 'Acme' })).statusCode, 400, 'an id, not a name');
+});
+
 test('a Freshworks connection must use the platform its domain belongs to (create and update)', async t => {
   const f = await fixture(t);
   stubProviders(t);
@@ -1172,7 +1196,8 @@ test('metadata routes require the connectionId of a connection of the right type
   t.mock.method(JiraClient.prototype, 'getAssignableUsers', async () => []);
   const ticketFields = [
     { name: 'subject', label: 'Subject' },
-    { name: 'status', label: 'Status', choices: [{ id: 3, value: 'Pending' }, { id: 2, value: 'Open' }, { id: 6, value: 'On hold' }] }
+    { name: 'status', label: 'Status', choices: [{ id: 3, value: 'Pending' }, { id: 2, value: 'Open' }, { id: 6, value: 'On hold' }] },
+    { name: 'product', label: 'Product', choices: { Example: 12 } }
   ];
   t.mock.method(FreshClient.prototype, 'getTicketFields', async () => ticketFields);
   t.mock.method(FreshClient.prototype, 'getAgents', async () => ({ items: [], truncated: false }));
@@ -1196,10 +1221,16 @@ test('metadata routes require the connectionId of a connection of the right type
   assert.equal(freshMetadata.statusCode, 200);
   // The status choices are offered beside the raw fields, which gain only `custom`.
   assert.deepEqual(freshMetadata.json(), {
-    fields: ticketFields.map(field => ({ ...field, custom: false })), agents: [], departments: [], groups: [],
+    fields: ticketFields.map(field => ({ ...field, custom: false })), agents: [], departments: [], groups: [], companies: [],
+    products: [],
     statuses: [{ id: 2, name: 'Open' }, { id: 3, name: 'Pending' }, { id: 6, name: 'On hold' }],
-    fieldOptions: { status: ['Pending (ID: 3)', 'Open (ID: 2)', 'On hold (ID: 6)'] }, truncated: []
+    fieldOptions: { status: ['Pending (ID: 3)', 'Open (ID: 2)', 'On hold (ID: 6)'], product: ['Example (ID: 12)'] }, truncated: []
   });
+  // Products are a Freshdesk routing choice: the same field on a Freshservice connection (above) offers none.
+  const desk = addFreshConnection(f.db, { config: { platform: 'freshdesk', domain: 'test.freshdesk.com' } });
+  t.mock.method(FreshClient.prototype, 'getCompanies', async () => ({ items: [{ id: 5, name: 'Acme' }], truncated: false }));
+  const deskMetadata = (await f.call('GET', `/api/fresh/metadata?connectionId=${desk}`)).json();
+  assert.deepEqual([deskMetadata.products, deskMetadata.companies], [[{ id: 12, name: 'Example' }], [{ id: 5, name: 'Acme' }]]);
   // One page of assignable users is all the details read; a full page says the list may be cut (Project Pitfalls §33).
   assert.equal((await f.call('GET', `/api/jira/project/P/details?connectionId=${ids.jiraConnectionId}`)).json().assignableUsersTruncated, false);
 
@@ -1229,6 +1260,7 @@ test('metadata routes reuse one paced client per connection until its configurat
   const ids = addConnections(f.db);
   const jiraClients: any[] = [];
   const freshClients: any[] = [];
+  t.mock.method(FreshClient.prototype, 'getCompanies', async () => ({ items: [{ id: 5 }], truncated: true }));
   t.mock.method(JiraClient.prototype, 'getAllProjects', async function (this: any) { jiraClients.push(this); return { items: [{ key: 'P' }], truncated: true }; });
   t.mock.method(JiraClient.prototype, 'getAllStatuses', async function (this: any) { jiraClients.push(this); return []; });
   t.mock.method(FreshClient.prototype, 'getTicketFields', async function (this: any) { freshClients.push(this); return []; });
@@ -1240,7 +1272,7 @@ test('metadata routes reuse one paced client per connection until its configurat
   assert.deepEqual(projects.json(), { projects: [{ key: 'P' }], truncated: true });
   await f.call('GET', `/api/jira/statuses?connectionId=${ids.jiraConnectionId}`);
   const fresh = await f.call('GET', `/api/fresh/metadata?connectionId=${ids.freshConnectionId}`);
-  assert.deepEqual(fresh.json(), { fields: [], agents: [{ id: 1 }], departments: [], groups: [{ id: 7 }], statuses: [], fieldOptions: {}, truncated: ['departments', 'groups'] });
+  assert.deepEqual(fresh.json(), { fields: [], agents: [{ id: 1 }], departments: [], groups: [{ id: 7 }], companies: [{ id: 5 }], products: [], statuses: [], fieldOptions: {}, truncated: ['departments', 'groups', 'companies'] });
   await f.call('GET', `/api/fresh/metadata?connectionId=${ids.freshConnectionId}`);
 
   assert.equal(jiraClients.length, 2);

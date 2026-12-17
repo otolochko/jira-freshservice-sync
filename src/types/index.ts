@@ -206,6 +206,8 @@ export interface IntegrationRule {
   freshTicketType?: string; // e.g. Incident, Service Request
   freshDepartmentId?: number;
   freshGroupId?: number;
+  freshCompanyId?: number; // Freshdesk only: matches new tickets, never sent on create
+  freshProductId?: number; // Freshdesk only: matches new tickets and is set on create
   /** Jira and Freshworks connections this rule syncs between; null or absent means unassigned (the rule is skipped). */
   jiraConnectionId?: string | null;
   freshConnectionId?: string | null;
@@ -525,6 +527,8 @@ export interface FreshTicket {
   responder_id?: number | null;
   type?: string | null;
   department_id?: number | null;
+  company_id?: number | null;
+  product_id?: number | null;
   group_id?: number | null;
   created_at?: string;
   updated_at?: string;

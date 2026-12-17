@@ -139,6 +139,10 @@ export async function handleFreshEvent(ctx: SyncHandlerContext, event: FreshSync
             reason = `Ticket department ID '${ticket.department_id || 'none'}' does not match rule department ID '${rule.freshDepartmentId}'`;
           } else if (rule.freshGroupId && rule.freshGroupId !== ticket.group_id) {
             reason = `Ticket group ID '${ticket.group_id || 'none'}' does not match rule group ID '${rule.freshGroupId}'`;
+          } else if (rule.freshCompanyId && rule.freshCompanyId !== ticket.company_id) {
+            reason = `Ticket company ID '${ticket.company_id || 'none'}' does not match rule company ID '${rule.freshCompanyId}'`;
+          } else if (rule.freshProductId && rule.freshProductId !== ticket.product_id) {
+            reason = `Ticket product ID '${ticket.product_id || 'none'}' does not match rule product ID '${rule.freshProductId}'`;
           } else if (rule.direction === 'JIRA_TO_FRESH') {
             reason = `Rule direction is one-way Jira ⟶ Freshworks`;
           } else if (!rule.enabled) {

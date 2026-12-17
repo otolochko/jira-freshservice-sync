@@ -527,6 +527,47 @@ test('dashboard smoke without a token (ALLOW_INSECURE_LOCAL) over the seeded dat
     await view.getByRole('radio', { name: exactName('List') }).click();
     await view.getByRole('radio', { name: exactName('List') }).and(page.locator('[aria-checked="true"]')).waitFor();
   });
+
+  // Last, because it saves: the steps before count the seeded rules and targets.
+  await smoke.step(t, 'the rule editor offers company and product on a Freshdesk connection only, and keeps the saved choice', async () => {
+    const wizard = d.dialog('wizard-dialog');
+    const connection = wizard.locator('#wizard-fresh-connection');
+    const company = wizard.locator('#wizard-fresh-company');
+    const product = wizard.locator('#wizard-fresh-product');
+    const chosen = (select: Locator) => select.locator('option:checked').innerText();
+    const edit = async () => {
+      await main.locator('ul[aria-label="Integration rules"] > li').filter({ hasText: 'Hardware requests' })
+        .getByRole('button', { name: exactName('Edit') }).click();
+      await expectOpen(wizard, 'rule editor');
+      await smoke.settle();
+    };
+
+    await d.gotoTab('Sync rules', 'Hardware requests');
+    await edit();
+    assert.deepEqual([await company.isVisible(), await product.isVisible()], [false, false], 'hidden on Freshservice');
+
+    await connection.selectOption('desk-1');
+    await company.waitFor();
+    await product.waitFor();
+    await smoke.settle();
+    assert.deepEqual(await company.locator('option').allInnerTexts(), ['None', 'Acme', 'Globex']);
+    assert.deepEqual(await product.locator('option').allInnerTexts(), ['None', 'Alpha', 'Beta']);
+    await company.selectOption({ label: 'Globex' });
+    await product.selectOption({ label: 'Beta' });
+
+    const request = page.waitForRequest(r => r.method() === 'POST' && new URL(r.url()).pathname === '/api/integrations');
+    await smoke.userAction([/^POST \/api\/integrations$/], async () => {
+      await wizard.getByRole('button', { name: /Save/ }).click();
+      await expectClosed(wizard, 'saved rule editor');
+    });
+    const saved = (await request).postDataJSON();
+    assert.deepEqual([saved.freshConnectionId, saved.freshCompanyId, saved.freshProductId], ['desk-1', 32, 42]);
+
+    await edit();
+    assert.deepEqual([await chosen(company), await chosen(product)], ['Globex', 'Beta'], 'the saved choice is shown');
+    await wizard.getByRole('button', { name: 'Close wizard' }).click();
+    await expectClosed(wizard, 'unchanged rule editor');
+  });
 });
 
 test('dashboard smoke with a token: sign-in, expired session and credentials that cannot be read', RUN_TIMEOUT, async t => {
@@ -563,7 +604,7 @@ test('dashboard smoke with a token: sign-in, expired session and credentials tha
   await smoke.step(t, 'connections and alert destinations that cannot be read are listed with their reason', async () => {
     await d.gotoTab('Connections', 'Smoke Freshservice');
     const unreadable = main.getByText('Configuration cannot be read', { exact: true }).filter({ visible: true });
-    await until(async () => (await unreadable.count()) === 3, 'three connections that cannot be read');
+    await until(async () => (await unreadable.count()) === 4, 'four connections that cannot be read');
     assert.equal(await main.getByRole('button', { name: exactName('Test') }).filter({ visible: true }).count(), 0, 'no Test button');
     await main.getByRole('button', { name: 'Replace the configuration of connection Smoke Jira' }).click();
     await expectOpen(d.dialog('connection-dialog'), 'Replace configuration');

@@ -3,7 +3,7 @@
 import type { FreshResolveField, JiraTransitionField, JiraTransitionPath, LinkedSweepConfig } from '../../dto.js';
 import type { JiraFieldSchema } from '../../wizardWarnings.js';
 
-/** An id/name pair of a picker (fields, departments, groups, issue types). */
+/** An id/name pair of a picker (fields, departments, groups, companies, products, issue types). */
 export interface IdName {
   id: string | number;
   name: string;
@@ -135,6 +135,8 @@ export interface WizardForm {
   freshTicketType?: string;
   freshDepartmentId?: number | string;
   freshGroupId?: number | string;
+  freshCompanyId?: number | string;
+  freshProductId?: number | string;
   direction?: string;
   conflictResolution?: string;
   statusMappings: StatusRow[];

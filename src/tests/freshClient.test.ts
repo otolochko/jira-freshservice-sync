@@ -222,6 +222,22 @@ test('historical migration listing includes an explicit lower bound with or with
   }
 });
 
+test('a company query lists the tickets of that company on Freshdesk, 100 per page; Freshservice treats it as a filter expression', async () => {
+  const desk = createClient('freshdesk');
+  const requests: any[] = [];
+  (desk as any).client = { get: async (url: string, options: any) => { requests.push({ url, ...options.params }); return { data: [{ id: 1, company_id: 10000180801 }] }; } };
+  assert.deepEqual(await desk.filterTickets('company_id:10000180801', 3), { tickets: [{ id: 1, company_id: 10000180801 }], pageSize: 100 });
+  assert.deepEqual(requests, [{ url: '/api/v2/tickets', company_id: '10000180801', page: 3, per_page: 100, updated_since: '1970-01-01T00:00:00Z' }]);
+  await assert.rejects(desk.filterTickets('company_id:0'), /Invalid company ID/);
+  await assert.rejects(desk.filterTickets('company_id:5', 301), /page limit/);
+  assert.equal(requests.length, 1);
+
+  const service = createClient('freshservice');
+  (service as any).client = { get: async (url: string, options: any) => { requests.push({ url, ...options.params }); return { data: { tickets: [], total: 0 } }; } };
+  await service.filterTickets('company_id:5');
+  assert.deepEqual(requests[1], { url: '/api/v2/tickets/filter', query: '"company_id:5"', page: 1 });
+});
+
 test('unfiltered historical listing asks both products for 100 per page and reports the page size', async () => {
   for (const platform of ['freshdesk', 'freshservice'] as const) {
     const client = createClient(platform);
@@ -338,6 +354,35 @@ test('Freshdesk does not request department metadata', async () => {
   const fresh = createClient('freshdesk');
   (fresh as any).client = { get: async (path: string) => assert.fail(`Unexpected request to ${path}`) };
   assert.deepEqual(await fresh.getDepartments(), { items: [], truncated: false });
+});
+
+test('companies are read page by page on Freshdesk and never requested from Freshservice', async () => {
+  const desk = createClient('freshdesk');
+  const pages: any[] = [];
+  (desk as any).client = { get: async (url: string, { params }: any) => {
+    assert.equal(url, '/api/v2/companies');
+    pages.push(params);
+    return { data: Array.from({ length: params.page === 1 ? 100 : 2 }, (_, i) => ({ id: params.page * 1000 + i })), headers: {} };
+  } };
+  const list = await desk.getCompanies();
+  assert.equal(list.items.length, 102);
+  assert.equal(list.truncated, false);
+  assert.deepEqual(pages, [{ page: 1, per_page: 100 }, { page: 2, per_page: 100 }]);
+
+  const service = createClient('freshservice');
+  (service as any).client = { get: async (path: string) => assert.fail(`Unexpected request to ${path}`) };
+  assert.deepEqual(await service.getCompanies(), { items: [], truncated: false });
+});
+
+test('createTicket sends the product of the rule, which a mapped product replaces', async () => {
+  const desk = new FreshClient({ platform: 'freshdesk', domain: 'test.freshdesk.com', apiKey: 'k', serviceAgentId: 9 });
+  const bodies: any[] = [];
+  (desk as any).client = { post: async (_url: string, body: any) => { bodies.push(body); return { data: { id: bodies.length } }; } };
+  await desk.createTicket({ subject: 's', description: 'd', productId: 6 });
+  await desk.createTicket({ subject: 's', description: 'd', productId: 6, standardFields: { product_id: 'Other (ID: 7)' } });
+  await desk.createTicket({ subject: 's', description: 'd', productId: null as any });
+  assert.deepEqual(bodies.map(body => body.product_id), [6, 7, undefined]);
+  assert.equal('product_id' in bodies[2], false);
 });
 
 test('metadata lists read every page of 100 until a short page, with the page and per_page parameters', async () => {
@@ -1159,7 +1204,7 @@ test('Freshdesk has no ticket tasks: the task methods fail with a fatal validati
   assert.equal(classified.category, 'VALIDATION');
 });
 
-test('assertFreshRuleOptionsSupported refuses sub-task sync and a department on Freshdesk only', () => {
+test('assertFreshRuleOptionsSupported refuses sub-task sync and a department on Freshdesk only, a company and a product on Freshservice only', () => {
   assert.throws(() => assertFreshRuleOptionsSupported('freshdesk', { subtaskSync: { enabled: true } as any }),
     (err: any) => err.status === 400 && err.message === 'Freshdesk has no ticket tasks; turn off sub-task sync for this rule');
   assert.throws(() => assertFreshRuleOptionsSupported('freshdesk', { freshDepartmentId: 5 }),
@@ -1167,6 +1212,12 @@ test('assertFreshRuleOptionsSupported refuses sub-task sync and a department on 
   assertFreshRuleOptionsSupported('freshdesk', { subtaskSync: { enabled: false } as any });
   assertFreshRuleOptionsSupported('freshdesk', {});
   assertFreshRuleOptionsSupported('freshservice', { subtaskSync: { enabled: true } as any, freshDepartmentId: 5 });
+  for (const options of [{ freshCompanyId: 5 }, { freshProductId: 5 }]) {
+    assert.throws(() => assertFreshRuleOptionsSupported('freshservice', options),
+      (err: any) => err.status === 400 && err.message === 'Freshservice tickets have no company or product; clear the Freshdesk company and product of this rule');
+    assertFreshRuleOptionsSupported('freshdesk', options);
+  }
+  assertFreshRuleOptionsSupported('freshservice', { freshCompanyId: null, freshProductId: null });
 });
 
 test('getTimedDateFields names only the Freshservice date fields whose value holds a time (JFSHD-206)', async () => {

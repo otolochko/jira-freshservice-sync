@@ -1,7 +1,7 @@
 import type { ClientRateLimit } from '../queue/rateLimitPause.js';
 
 /**
- * A provider catalogue (Jira projects, Freshworks agents, groups, departments) read page by page.
+ * A provider catalogue (Jira projects, Freshworks agents, groups, departments, companies) read page by page.
  * `truncated` is true when the page cap stopped the read while more pages were indicated, so entries may be missing.
  */
 export interface MetadataList<T = any> {

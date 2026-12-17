@@ -22,11 +22,13 @@ function dashboard() {
 const response = (data: unknown, ok = true) => ({ ok, json: async () => data });
 const plain = (value: unknown) => JSON.parse(JSON.stringify(value));
 
-const emptyLists = { freshTicketTypes: [], freshDepartments: [], freshGroups: [] };
+const emptyLists = { freshTicketTypes: [], freshDepartments: [], freshGroups: [], freshCompanies: [], freshProducts: [] };
 const existingLists = {
   freshTicketTypes: ['Incident'],
   freshDepartments: [{ id: 11, name: 'IT' }],
   freshGroups: [{ id: 21, name: 'Support' }],
+  freshCompanies: [{ id: 31, name: 'Acme' }],
+  freshProducts: [{ id: 41, name: 'Example' }],
 };
 
 function routingLists(app: ReturnType<typeof dashboard>['app']) {
@@ -34,6 +36,8 @@ function routingLists(app: ReturnType<typeof dashboard>['app']) {
     freshTicketTypes: app.freshTicketTypes,
     freshDepartments: app.freshDepartments,
     freshGroups: app.freshGroups,
+    freshCompanies: app.freshCompanies,
+    freshProducts: app.freshProducts,
   });
 }
 
@@ -84,6 +88,8 @@ test('Freshworks metadata normalizes ticket types, departments and groups for th
         { id: 1.5 },
         { id: 'invalid' },
       ],
+      companies: [{ id: '31', name: 'Acme' }, { id: 0, name: 'Zero' }],
+      products: [{ id: 41, name: 'Example' }],
     });
   };
 
@@ -94,6 +100,8 @@ test('Freshworks metadata normalizes ticket types, departments and groups for th
     freshTicketTypes: ['Question', 'Incident', 'Service Request', 'Problem'],
     freshDepartments: [{ id: 11, name: 'IT' }, { id: 12, name: 'ID 012' }, { id: 13, name: '123' }],
     freshGroups: [{ id: 21, name: 'Support' }, { id: 22, name: 'ID 22' }],
+    freshCompanies: [{ id: 31, name: 'Acme' }],
+    freshProducts: [{ id: 41, name: 'Example' }],
   });
 });
 
@@ -111,6 +119,8 @@ for (const { description, fields } of [
       agents: [],
       departments: [{ id: '11', name: 'IT' }],
       groups: [{ id: '21', name: 'Support' }],
+      companies: existingLists.freshCompanies,
+      products: existingLists.freshProducts,
     });
 
     await app.loadSchemaMetadata();
@@ -141,6 +151,8 @@ test('a response from a previous Freshworks connection leaves all routing lists 
       agents: [],
       departments: existingLists.freshDepartments,
       groups: existingLists.freshGroups,
+      companies: existingLists.freshCompanies,
+      products: existingLists.freshProducts,
     });
   };
 
@@ -211,6 +223,8 @@ test('ticket type options use provider choices and append the saved type as-is w
 for (const { label, list, field, getter } of [
   { label: 'department', list: 'freshDepartments', field: 'freshDepartmentId', getter: 'wizardFreshDepartmentOptions' },
   { label: 'group', list: 'freshGroups', field: 'freshGroupId', getter: 'wizardFreshGroupOptions' },
+  { label: 'company', list: 'freshCompanies', field: 'freshCompanyId', getter: 'wizardFreshCompanyOptions' },
+  { label: 'product', list: 'freshProducts', field: 'freshProductId', getter: 'wizardFreshProductOptions' },
 ]) {
   test(`${label} options copy the metadata and include a saved ID only when it is missing`, () => {
     const { app } = dashboard();
@@ -228,13 +242,15 @@ for (const { label, list, field, getter } of [
   });
 }
 
-test('Freshworks ticket type, department and group are optional selects', () => {
+test('Freshworks ticket type, department, group, company and product are optional selects', () => {
   assert.doesNotMatch(html, /<datalist\b[^>]*\sid\s*=\s*(["'])freshTicketTypeOptions\1/i);
   const selects = [...html.matchAll(/<select\b([^>]*)>([\s\S]*?)<\/select\s*>/gi)];
   for (const { attribute, field } of [
     { attribute: 'x-model', field: 'freshTicketType' },
     { attribute: 'x-model\\.number', field: 'freshDepartmentId' },
     { attribute: 'x-model\\.number', field: 'freshGroupId' },
+    { attribute: 'x-model\\.number', field: 'freshCompanyId' },
+    { attribute: 'x-model\\.number', field: 'freshProductId' },
   ]) {
     const binding = new RegExp(`\\s${attribute}\\s*=\\s*(["'])wizardForm\\.${field}\\1`);
     const select = selects.find(([, attributes]) => binding.test(attributes));
@@ -297,26 +313,30 @@ test('a saved ticket type missing from the loaded Freshdesk types is kept but fl
   assert.equal(app.wizardFreshTicketTypeUnavailable, false);
 });
 
-test('switching the Freshworks connection clears type, department and group; a first assignment keeps them', () => {
+test('switching the Freshworks connection clears type, department, group, company and product; a first assignment keeps them', () => {
   const { app } = dashboard();
   app.loadSchemaMetadata = async () => {};
   withFreshConnection(app, 'freshdesk');
   app.wizardLoadedFreshConnectionId = 'fresh-a';
-  Object.assign(app.wizardForm, { freshTicketType: 'Incident', freshDepartmentId: 11, freshGroupId: 21 });
+  Object.assign(app.wizardForm, { freshTicketType: 'Incident', freshDepartmentId: 11, freshGroupId: 21, freshCompanyId: 31, freshProductId: 41 });
   app.wizardForm.freshConnectionId = 'fresh-b';
   app.onWizardFreshConnectionChange();
   assert.equal(app.wizardForm.freshTicketType, '');
   assert.equal(app.wizardForm.freshDepartmentId, '');
   assert.equal(app.wizardForm.freshGroupId, '');
+  assert.equal(app.wizardForm.freshCompanyId, '');
+  assert.equal(app.wizardForm.freshProductId, '');
   assert.equal(app.wizardLoadedFreshConnectionId, 'fresh-b');
 
   app.wizardLoadedFreshConnectionId = '';
-  Object.assign(app.wizardForm, { freshTicketType: 'Incident', freshDepartmentId: 11, freshGroupId: 21 });
+  Object.assign(app.wizardForm, { freshTicketType: 'Incident', freshDepartmentId: 11, freshGroupId: 21, freshCompanyId: 31, freshProductId: 41 });
   app.wizardForm.freshConnectionId = 'fresh-a';
   app.onWizardFreshConnectionChange();
   assert.equal(app.wizardForm.freshTicketType, 'Incident');
   assert.equal(app.wizardForm.freshDepartmentId, 11);
   assert.equal(app.wizardForm.freshGroupId, 21);
+  assert.equal(app.wizardForm.freshCompanyId, 31);
+  assert.equal(app.wizardForm.freshProductId, 41);
 });
 
 test('Freshworks statuses load from the metadata of the selected connection; a stale response, a reset or a connection change leaves none (JFSHD-107)', async () => {
@@ -372,6 +392,7 @@ test('the rule editor keeps the truncated catalogues of the connection it loaded
   assert.match(html, /x-show="jiraProjectsTruncated"/);
   assert.match(html, /x-show="freshListsTruncated\.includes\('groups'\)"/);
   assert.match(html, /x-show="freshListsTruncated\.includes\('departments'\)"/);
+  assert.match(html, /x-show="freshListsTruncated\.includes\('companies'\)"/);
 
   app.resetWizardMetadata();
   assert.equal(app.jiraProjectsTruncated, false);
@@ -402,6 +423,35 @@ test('on a Freshservice connection, or with none chosen, the payload keeps sub-t
     assert.deepEqual(payload.subtaskSync, SUBTASK_SYNC);
     assert.equal(payload.freshDepartmentId, 11);
   }
+});
+
+test('a Freshservice connection sends no company or product and leaves the form alone; Freshdesk, or none chosen, sends both', () => {
+  const { app } = dashboard();
+  for (const [platform, sent] of [['freshservice', ['', '']], ['freshdesk', [31, 41]], [undefined, [31, 41]]] as const) {
+    withFreshConnection(app, platform);
+    Object.assign(app.wizardForm, { freshCompanyId: 31, freshProductId: 41 });
+    const payload = plain(app.wizardPayload());
+    assert.deepEqual([payload.freshCompanyId, payload.freshProductId], sent, String(platform));
+    assert.deepEqual([app.wizardForm.freshCompanyId, app.wizardForm.freshProductId], [31, 41]);
+  }
+});
+
+test('the company picker is shown only on Freshdesk, the product picker only when the account lists one or the rule stores one', () => {
+  const shown = (field: string) => new RegExp(`<div x-show="([^"]*)">\\s*<label[^>]*>(?:(?!</label>)[\\s\\S])*</label>\\s*<select[^>]*x-model\\.number="wizardForm\\.${field}"`).exec(html)?.[1].replaceAll('&amp;', '&');
+  const visible = (field: string, app: ReturnType<typeof dashboard>['app']) =>
+    Boolean(vm.runInNewContext(shown(field)!, { wizardFreshPlatform: app.wizardFreshPlatform, wizardFreshProductOptions: app.wizardFreshProductOptions }));
+  const { app } = dashboard();
+  for (const [platform, company, product] of [['freshdesk', true, true], ['freshservice', false, false], [undefined, false, false]] as const) {
+    withFreshConnection(app, platform);
+    app.freshProducts = [{ id: 41, name: 'Example' }];
+    assert.deepEqual([visible('freshCompanyId', app), visible('freshProductId', app)], [company, product], String(platform));
+  }
+  withFreshConnection(app, 'freshdesk');
+  app.freshProducts = [];
+  app.wizardForm.freshProductId = '';
+  assert.equal(visible('freshProductId', app), false);
+  app.wizardForm.freshProductId = 41;
+  assert.equal(visible('freshProductId', app), true, 'a stored product can be cleared');
 });
 
 test('the sub-task card and its details are shown only off Freshdesk', () => {

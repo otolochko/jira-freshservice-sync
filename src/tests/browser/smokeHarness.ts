@@ -96,7 +96,7 @@ export class SmokePage {
   loads = 0;
   private allowedWrites: RegExp[] = [];
   private expectedErrors: ExpectedError[] = [];
-  private inflight = 0;
+  private readonly inflight = new Set<Request>();
   private lastActivity = Date.now();
 
   private constructor(readonly browser: Browser, readonly context: BrowserContext, readonly page: Page, readonly base: string) {}
@@ -138,7 +138,7 @@ export class SmokePage {
     });
     await context.route('**/*', route => this.guard(route));
     page.on('request', request => {
-      this.inflight++;
+      this.inflight.add(request);
       this.lastActivity = Date.now();
       if (request.isNavigationRequest() && request.frame() === page.mainFrame()) this.loads++;
       const url = new URL(request.url());
@@ -146,10 +146,12 @@ export class SmokePage {
         this.requests.push({ load: this.loads, method: request.method(), path: url.pathname + url.search, at: Date.now() });
       }
     });
-    const done = () => { this.inflight = Math.max(0, this.inflight - 1); this.lastActivity = Date.now(); };
+    const done = (request: Request) => { this.inflight.delete(request); this.lastActivity = Date.now(); };
     page.on('requestfinished', done);
     page.on('requestfailed', done);
     page.on('response', response => {
+      // Chrome reports no requestfinished while the page leaves the answer unread, as the rule editor does after a save.
+      if (response.request().method() !== 'GET') done(response.request());
       if (response.status() < 400) return;
       const request = response.request();
       if (!this.isExpected(request.method(), new URL(response.url()).pathname, response.status())) {
@@ -218,7 +220,7 @@ export class SmokePage {
   async settle(maxMs = 5_000, quietMs = 300): Promise<void> {
     const start = Date.now();
     while (Date.now() - start < maxMs) {
-      if (this.inflight === 0 && Date.now() - Math.max(this.lastActivity, start) >= quietMs) break;
+      if (this.inflight.size === 0 && Date.now() - Math.max(this.lastActivity, start) >= quietMs) break;
       await new Promise(resolve => setTimeout(resolve, 50));
     }
     await this.page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))).catch(() => {});

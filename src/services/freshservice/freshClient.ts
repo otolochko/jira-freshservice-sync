@@ -28,11 +28,19 @@ export function assertFreshTicketTypeCanCreate(platform: FreshConfig['platform']
   }
 }
 
-/** Freshdesk has neither ticket tasks nor departments, so an enabled rule on it cannot use sub-task sync or a department. */
+/**
+ * Freshdesk has neither ticket tasks nor departments, so an enabled rule on it cannot use sub-task sync or a department;
+ * Freshservice tickets have no company or product, so one on it cannot use those.
+ */
 export function assertFreshRuleOptionsSupported(
-  platform: FreshConfig['platform'], rule: { subtaskSync?: { enabled?: boolean } | null; freshDepartmentId?: number | null }
+  platform: FreshConfig['platform'], rule: { subtaskSync?: { enabled?: boolean } | null; freshDepartmentId?: number | null; freshCompanyId?: number | null; freshProductId?: number | null }
 ): void {
-  if (platform !== 'freshdesk') return;
+  if (platform !== 'freshdesk') {
+    if (rule.freshCompanyId || rule.freshProductId) {
+      throw Object.assign(new Error('Freshservice tickets have no company or product; clear the Freshdesk company and product of this rule'), { status: 400 });
+    }
+    return;
+  }
   if (rule.subtaskSync?.enabled) throw Object.assign(new Error(FRESHDESK_NO_TASKS), { status: 400 });
   if (rule.freshDepartmentId) throw Object.assign(new Error('Freshdesk has no departments; clear the Freshworks department of this rule'), { status: 400 });
 }
@@ -202,6 +210,12 @@ export class FreshClient {
     return this.metadataLists.get('departments', () => this.listAllPages('/api/v2/departments', 'departments'));
   }
 
+  /** Every company (Freshdesk only), read page by page (Project Pitfalls §33). */
+  getCompanies(): Promise<MetadataList> {
+    if (this.config.platform !== 'freshdesk') return Promise.resolve({ items: [], truncated: false });
+    return this.metadataLists.get('companies', () => this.listAllPages('/api/v2/companies', 'companies'));
+  }
+
   /** Every agent group, read page by page (Project Pitfalls §33). */
   getGroups(): Promise<MetadataList> {
     return this.metadataLists.get('groups', () => this.listAllPages('/api/v2/groups', 'groups'));
@@ -268,6 +282,7 @@ export class FreshClient {
     priority?: number; // 1=Low, 2=Medium, 3=High, 4=Urgent
     departmentId?: number;
     groupId?: number;
+    productId?: number;
     ticketType?: string;
     standardFields?: Record<string, any>;
     customFields?: Record<string, any>;
@@ -286,6 +301,7 @@ export class FreshClient {
       ...(params.responderId != null ? { responder_id: params.responderId } : {}),
       ...(params.departmentId != null ? { department_id: params.departmentId } : {}),
       ...(params.groupId != null ? { group_id: params.groupId } : {}),
+      ...(params.productId != null ? { product_id: params.productId } : {}),
       ...standard
     };
     if (params.email !== undefined && payload.email === undefined) payload.email = params.email;
@@ -385,23 +401,25 @@ export class FreshClient {
       return { tickets, pageSize };
     }
 
-    // 2. Department-based query: e.g. "department_id:12345"
-    const depMatch = q.match(/^department_id:(\d+)$/);
-    if (depMatch) {
-      if (Number(depMatch[1]) === 0) throw new Error('Invalid department ID in migration filter');
-      if (this.config.platform === 'freshdesk' && page > 300) {
+    // 2. Department-based query: e.g. "department_id:12345"; on Freshdesk also a company: "company_id:12345"
+    const isDesk = this.config.platform === 'freshdesk';
+    const scopeMatch = q.match(isDesk ? /^(department|company)_id:(\d+)$/ : /^(department)_id:(\d+)$/);
+    if (scopeMatch) {
+      const [, scope, id] = scopeMatch;
+      if (Number(id) === 0) throw new Error(`Invalid ${scope} ID in migration filter`);
+      if (isDesk && page > 300) {
         throw new Error('Freshdesk ticket listing page limit reached; narrow the migration scope');
       }
+      const pageSize = scope === 'company' ? 100 : 30;
       const res = await this.client.get('/api/v2/tickets', {
-        params: { department_id: depMatch[1], page, per_page: 30, updated_since: historicalSince }
+        params: { [`${scope}_id`]: id, page, per_page: pageSize, updated_since: historicalSince }
       });
       const tickets = Array.isArray(res.data) ? res.data : res.data?.tickets;
       if (!Array.isArray(tickets)) throw new Error('Invalid Freshworks ticket listing response');
-      return { tickets, pageSize: 30 };
+      return { tickets, pageSize };
     }
 
     // 3. Custom query expression: e.g. "status:2" or "created_at:>'2024-01-01'"
-    const isDesk = this.config.platform === 'freshdesk';
     if (isDesk && page > 10) throw new Error('Freshdesk filter page limit reached; narrow the migration query');
     const queryStr = q.startsWith('"') && q.endsWith('"') ? q : `"${q}"`;
     const res = await this.client.get(isDesk ? '/api/v2/search/tickets' : '/api/v2/tickets/filter', {

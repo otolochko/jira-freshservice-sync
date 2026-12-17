@@ -135,6 +135,15 @@ export function freshStatusChoices(fields: unknown): Array<{ id: number; name: s
   return [...codedChoices(field?.choices)].sort((a, b) => a[0] - b[0]).map(([id, name]) => ({ id, name }));
 }
 
+/**
+ * Products of a Freshdesk account, from the choices of its built-in `product` ticket field, which every agent can read
+ * (`GET /api/v2/products` answers 403 to a non-administrator); `[]` when the field is absent or custom.
+ */
+export function freshProductChoices(fields: unknown): Array<{ id: number; name: string }> {
+  const field = Array.isArray(fields) ? fields.find(item => item?.name === 'product' && !isFreshCustom(item)) : undefined;
+  return [...codedChoices(field?.choices)].map(([id, name]) => ({ id, name }));
+}
+
 const freshLabel = (field: any): string => String(field?.label || field?.name || '');
 /** Freshdesk marks custom fields with `default: false`, Freshservice with `default_field: false`. */
 export const isFreshCustom = (field: any): boolean =>

@@ -79,6 +79,23 @@ test('J->F create maps summary, status, priority and custom fields without writi
   assert.ok(result.fields.every(x => x.changes && x.current === undefined));
 });
 
+test('J->F create proposes the product of the rule and never its company, which Freshdesk takes from the requester (JFSHD-199)', async t => {
+  const f = fixture(t, { freshCompanyId: 5, freshProductId: 6 });
+  const result = await f.run({ jiraKey: 'P-1' });
+  assert.equal(result.action, 'CREATE');
+  assert.equal(field(result, 'product_id').proposed, 6);
+  assert.equal(field(result, 'company_id'), undefined);
+});
+
+test('F->J: a ticket of another company or product is outside the rule scope', async t => {
+  for (const [ticket, action] of [[{ company_id: 5, product_id: 6 }, 'CREATE'], [{ company_id: 7, product_id: 6 }, 'SKIP'], [{ company_id: 5, product_id: 7 }, 'SKIP']] as const) {
+    const f = fixture(t, { freshCompanyId: 5, freshProductId: 6 }, { ticket: freshTicket(ticket) });
+    const result = await f.run({ freshTicketId: 5 });
+    assert.equal(result.action, action, JSON.stringify(ticket));
+    if (action === 'SKIP') assert.match(result.reasons.join(), /outside the rule scope \(ticket type, department, group, company or product does not match\)/);
+  }
+});
+
 test('J->F linked shows a diff against the current ticket and marks equal fields as unchanged', async t => {
   const f = fixture(t, {}, { issue: jiraIssue(), ticket: freshTicket({ id: 5, subject: 'Old subject', description: '', status: 3, priority: 1 }) });
   f.link();

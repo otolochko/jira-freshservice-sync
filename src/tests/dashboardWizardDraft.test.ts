@@ -763,6 +763,7 @@ test('warnings: a group or department written from Jira needs a numeric id in ev
   assert.equal(of(named).length, 1);
   assert.match(of(named)[0], /^group_id .* 1 option row has none \(Support Team A\)/);
   assert.match(of({ ...named, freshField: 'department_id' })[0], /^department_id takes a numeric Freshworks department id/);
+  assert.match(of({ ...named, freshField: 'company_id' })[0], /^company_id takes a numeric Freshworks company id/);
   assert.match(of({})[0], /from Team has no option rows/);
   assert.deepEqual(of({ valueMapping: [{ from: 'A', to: 'Support Team A (ID: 101)' }, { from: 'B', to: '102' }, { from: 'Support Team C (ID: 103)', to: 'C' }] }), []);
   // As applyValueMapping and normalizeFreshPayload read them: a bare number in `from` is a Jira value, and 0 is no id.

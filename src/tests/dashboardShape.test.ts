@@ -12,8 +12,8 @@ const VALUES = [
   'connectionBusyId', 'connectionFieldErrors', 'connectionFieldKeys', 'connectionForm', 'connectionFormError',
   'connectionModalOpen', 'connectionNotices', 'connectionSaving', 'connectionSections', 'connections', 'connectionsError',
   'connectionsLoaded', 'dryRunResult', 'engineOnline', 'expandedLinkId', 'expandedPairs', 'expandedRuns',
-  'failedJobsBusy', 'fieldSettingsModalOpen', 'filterScopes', 'filterSides', 'freshAgents', 'freshClosedStatusInput', 'freshDepartments', 'freshFields',
-  'freshGroups', 'freshListsTruncated', 'freshStatuses', 'freshTicketTypes', 'globalJiraIssueTypes', 'globalJiraStatuses', 'health', 'healthTick', 'holidayDateInput',
+  'failedJobsBusy', 'fieldSettingsModalOpen', 'filterScopes', 'filterSides', 'freshAgents', 'freshClosedStatusInput', 'freshCompanies', 'freshDepartments', 'freshFields',
+  'freshGroups', 'freshListsTruncated', 'freshProducts', 'freshStatuses', 'freshTicketTypes', 'globalJiraIssueTypes', 'globalJiraStatuses', 'health', 'healthTick', 'holidayDateInput',
   'importModalOpen', 'importParseError', 'importParsedPreview', 'importRawJson', 'importingRules', 'inbox', 'inboxError',
   'inboxLoading', 'inboxResolve', 'inboxSeq', 'integrationSummary', 'integrations', 'integrationsLoaded', 'invalidIntegrations', 'isAutoMapping',
   'isCreatingBackup', 'isDryRunning', 'isLoadingIssueTypes', 'isLoadingPriorities', 'isLoadingProjects', 'isLoadingSchema',
@@ -92,7 +92,8 @@ const GETTERS = [
   'logFilters', 'logFiltersActive', 'logIntegrationMissing', 'logQuery', 'logsEmptyText', 'logsOlderLabel', 'logsRangeInvalid', 'logsSummary', 'maintenancePaused',
   'maintenanceSince', 'manualSyncIntegrations', 'manualSyncRuleUnavailable', 'migrationInProgress', 'migrationTask', 'migrationTaskDiagnostics', 'migrationTaskErrors', 'moreNavActive', 'notificationBusy', 'notificationEditingRecord', 'notificationRoutingHint', 'notificationRuleOptions', 'notificationSettingsDirty', 'notificationWebhookHint',
   'notificationWebhookPlaceholder', 'overviewRules', 'paletteGroups', 'paletteItems', 'pollingIntervalOptions', 'previewBidirectional', 'queueRangeLabel', 'reconcileBlocked', 'ruleFiltersActive', 'runSuccess', 'schedulePreview', 'schedulePreviewShown', 'scheduleTimeZoneError', 'selectedFreshIdField', 'syncLinksFigure', 'timeZoneToggleLabel', 'topologyCanZoomIn', 'topologyCanZoomOut', 'topologyCanvasStyle', 'topologyDependentRules', 'topologyLayout', 'topologyNodeSummary', 'topologyRows', 'topologyRuleDetails', 'topologySelectedNode', 'topologySelectedNodeTitle', 'topologySelectedRule', 'topologySelectionStatus', 'topologySizerStyle', 'topologySummary', 'topologyZoomLabel', 'visibleChartCards',
-  'wizardCreateMeta', 'wizardFreshClosedStatusOptions', 'wizardFreshDepartmentOptions', 'wizardFreshGroupOptions', 'wizardFreshName', 'wizardFreshPlatform',
+  'wizardCreateMeta', 'wizardFreshClosedStatusOptions', 'wizardFreshCompanyOptions', 'wizardFreshDepartmentOptions', 'wizardFreshGroupOptions', 'wizardFreshName', 'wizardFreshPlatform',
+  'wizardFreshProductOptions',
   'wizardFreshTicketTypeOptions', 'wizardFreshTicketTypeUnavailable', 'wizardJqlMatchText', 'wizardJqlTest', 'wizardJqlTestBlocked', 'wizardRuleTemplates', 'wizardSlugError', 'wizardWarnings',
 ];
 const ACCESSORS = ['activeSweepChoice'];

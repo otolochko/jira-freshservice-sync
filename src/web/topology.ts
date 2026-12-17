@@ -48,9 +48,9 @@ export interface TopologyConnection extends TopologyBox {
   ruleIds: string[];
 }
 
-/** A Jira project or a Freshworks group/department target inside its connection. */
+/** A Jira project or a Freshworks group/department/company/product target inside its connection. */
 export interface TopologyEndpoint extends TopologyBox {
-  /** `end:jira:<connection id or unassigned>:<PROJECT KEY>` or `end:fresh:<connection id or unassigned>:<group id or ->:<department id or ->`. */
+  /** `end:jira:<connection id or unassigned>:<PROJECT KEY>` or `end:fresh:<connection id or unassigned>:<group>:<department>:<company>:<product>` (an id or `-` each). */
   id: string;
   connectionNodeId: string;
   siteId: string;
@@ -169,17 +169,19 @@ export function connectionSite(connection: PublicConnection): { key: string; lab
   return { key: `${host}\n${config.platform}`, label };
 }
 
-/** A stored group or department id counts as present only when it is a positive number. */
+/** A stored group, department, company or product id counts as present only when it is a positive number. */
 const hasId = (id: number | null | undefined): id is number => typeof id === 'number' && Number.isFinite(id) && id !== 0;
 
 /**
  * The Freshworks target of a rule in words, from the ids the rule stores (the map makes no provider call, so it has
- * no names): `Group 12`, `Department 5`, `Group 12 · Department 5`, or `No group or department`.
+ * no names): `Group 12`, `Department 5`, `Group 12 · Department 5`, `Company 8 · Product 3`, or `No group or department`.
  */
 export function freshTargetLabel(rule: IntegrationRule): string {
   const parts: string[] = [];
   if (hasId(rule.freshGroupId)) parts.push(`Group ${rule.freshGroupId}`);
   if (hasId(rule.freshDepartmentId)) parts.push(`Department ${rule.freshDepartmentId}`);
+  if (hasId(rule.freshCompanyId)) parts.push(`Company ${rule.freshCompanyId}`);
+  if (hasId(rule.freshProductId)) parts.push(`Product ${rule.freshProductId}`);
   return parts.length ? parts.join(' · ') : 'No group or department';
 }
 
@@ -351,12 +353,11 @@ export function buildTopology(rules: IntegrationRule[], connections: PublicConne
 
   const placed = rules.map((rule) => {
     const key = (rule.jiraProjectKey ?? '').trim().toUpperCase();
-    const group = hasId(rule.freshGroupId) ? rule.freshGroupId : '-';
-    const department = hasId(rule.freshDepartmentId) ? rule.freshDepartmentId : '-';
+    const target = [rule.freshGroupId, rule.freshDepartmentId, rule.freshCompanyId, rule.freshProductId].map((id) => (hasId(id) ? id : '-')).join(':');
     return {
       rule,
       jira: jira.endpoint(rule.jiraConnectionId, key, key || 'No project'),
-      fresh: fresh.endpoint(rule.freshConnectionId, `${group}:${department}`, freshTargetLabel(rule)),
+      fresh: fresh.endpoint(rule.freshConnectionId, target, freshTargetLabel(rule)),
     };
   });
 
@@ -365,7 +366,7 @@ export function buildTopology(rules: IntegrationRule[], connections: PublicConne
   const jiraIndex = new Map<string, number>();
   for (const s of jiraSites) for (const c of s.connections) for (const e of c.endpoints) jiraIndex.set(e.id, jiraIndex.size);
 
-  // Chips inside one Jira endpoint: by Freshworks connection (unassigned last), then group and department as numbers.
+  // Chips inside one Jira endpoint: by Freshworks connection (unassigned last), then group, department, company and product as numbers.
   const freshOrder = (p: (typeof placed)[number]) => {
     const { site, connection } = fresh.chain(p.fresh);
     return { unassigned: connection.connectionId === null, site: site.label, connection };
@@ -377,6 +378,7 @@ export function buildTopology(rules: IntegrationRule[], connections: PublicConne
     return jiraIndex.get(a.jira.id)! - jiraIndex.get(b.jira.id)! || Number(fa.unassigned) - Number(fb.unassigned) || collate(fa.site, fb.site)
       || collate(fa.connection.label, fb.connection.label) || compare(fa.connection.id, fb.connection.id)
       || byNumber(ordinal(a.rule.freshGroupId), ordinal(b.rule.freshGroupId)) || byNumber(ordinal(a.rule.freshDepartmentId), ordinal(b.rule.freshDepartmentId))
+      || byNumber(ordinal(a.rule.freshCompanyId), ordinal(b.rule.freshCompanyId)) || byNumber(ordinal(a.rule.freshProductId), ordinal(b.rule.freshProductId))
       || collate(a.rule.name, b.rule.name) || compare(a.rule.id, b.rule.id);
   });
 
