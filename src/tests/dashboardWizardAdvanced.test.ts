@@ -517,6 +517,17 @@ test('a rejected save naming a user mapping or cross-reference field opens the F
   assert.equal(app.wizardTab, 'features');
 });
 
+test('a rejected save naming a Freshworks routing field opens the General stage', () => {
+  const { app } = dashboard();
+  const invalid = (path: string) => ({ error: 'Invalid request body', details: { fields: { [path]: ['Expected number'] } } });
+  const refused = { error: 'Freshservice tickets have no company or product; clear the Freshdesk company and product of this rule' };
+  for (const err of [...['freshDepartmentId', 'freshGroupId', 'freshCompanyId', 'freshProductId'].map(invalid), refused]) {
+    app.wizardTab = 'fields';
+    app.wizardRequestError(err, 'x');
+    assert.equal(app.wizardTab, 'general', JSON.stringify(err));
+  }
+});
+
 test('the warnings count user pairs as the save sends them: a blank row is no mapping yet', () => {
   const { app } = dashboard();
   app.openWizardEdit({ ...savedRule(), userSync: { autoMapByEmail: false, userMappings: [] } });

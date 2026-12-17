@@ -16,6 +16,22 @@ const CREATE_META: JiraCreateMetaResult = { issueTypeId: '10001', fields: [
   { fieldId: 'customfield_10010', name: 'Category', required: false, hasDefaultValue: false, schema: { type: 'option' }, options: ['Hardware', 'Software'] },
 ] };
 
+const FRESH_METADATA = {
+  fields: [
+    { id: 1, name: 'subject', label: 'Subject', type: 'default_subject' },
+    { id: 2, name: 'description', label: 'Description', type: 'default_description' },
+    { id: 3, name: 'ticket_type', label: 'Type', type: 'default_ticket_type', choices: ['Incident', 'Service Request'] },
+    { id: 4, name: 'category', label: 'Category', type: 'default_category', choices: ['Hardware', 'Software'] },
+  ],
+  agents: [{ id: 7, first_name: 'Smoke', last_name: 'Agent', email: 'agent@smoke.invalid' }],
+  departments: [{ id: 11, name: 'IT' }], groups: [{ id: 21, name: 'Service Desk' }], companies: [], products: [],
+  statuses: [{ id: 2, name: 'Open' }, { id: 3, name: 'Pending' }, { id: 4, name: 'Resolved' }, { id: 5, name: 'Closed' }],
+  fieldOptions: { category: ['Hardware', 'Software'] }, truncated: [],
+};
+/** The Freshdesk connection (`desk-1`): no departments, but companies and products. */
+const FRESHDESK_METADATA = { ...FRESH_METADATA, departments: [],
+  companies: [{ id: 31, name: 'Acme' }, { id: 32, name: 'Globex' }], products: [{ id: 41, name: 'Alpha' }, { id: 42, name: 'Beta' }] };
+
 /**
  * Answers in the browser the dashboard requests that the server would forward to Jira or Freshworks (the rule editor's
  * metadata), so the wizard shows projects, fields and statuses while nothing reaches a provider.
@@ -38,21 +54,11 @@ export async function stubProviderMetadata(context: BrowserContext): Promise<voi
       assignableUsersTruncated: false,
     }],
     [/^\/api\/jira\/createmeta$/, CREATE_META],
-    [/^\/api\/fresh\/metadata$/, {
-      fields: [
-        { id: 1, name: 'subject', label: 'Subject', type: 'default_subject' },
-        { id: 2, name: 'description', label: 'Description', type: 'default_description' },
-        { id: 3, name: 'ticket_type', label: 'Type', type: 'default_ticket_type', choices: ['Incident', 'Service Request'] },
-        { id: 4, name: 'category', label: 'Category', type: 'default_category', choices: ['Hardware', 'Software'] },
-      ],
-      agents: [{ id: 7, first_name: 'Smoke', last_name: 'Agent', email: 'agent@smoke.invalid' }],
-      departments: [{ id: 11, name: 'IT' }], groups: [{ id: 21, name: 'Service Desk' }],
-      statuses: [{ id: 2, name: 'Open' }, { id: 3, name: 'Pending' }, { id: 4, name: 'Resolved' }, { id: 5, name: 'Closed' }],
-      fieldOptions: { category: ['Hardware', 'Software'] }, truncated: [],
-    }],
+    [/^\/api\/fresh\/metadata$/, FRESH_METADATA],
   ];
   await context.route(url => url.pathname.startsWith('/api/jira/') || url.pathname.startsWith('/api/fresh/'), route => {
-    const { pathname } = new URL(route.request().url());
+    const { pathname, searchParams } = new URL(route.request().url());
+    if (pathname === '/api/fresh/metadata' && searchParams.get('connectionId') === 'desk-1') return route.fulfill(json(FRESHDESK_METADATA));
     const answer = route.request().method() === 'GET' ? answers.find(([pattern]) => pattern.test(pathname)) : undefined;
     return answer ? route.fulfill(json(answer[1])) : route.fallback();
   });
@@ -68,6 +74,7 @@ export function seedSmokeDatabase(dbPath: string, encryptionKey: string): void {
   try {
     addJiraConnection(db, { id: 'jira-1', name: 'Smoke Jira', config: { baseUrl: 'https://smoke-jira.invalid' } });
     addFreshConnection(db, { id: 'fresh-1', name: 'Smoke Freshservice', config: { domain: 'smoke-fresh.invalid' } });
+    addFreshConnection(db, { id: 'desk-1', name: 'Smoke Freshdesk', config: { platform: 'freshdesk', domain: 'smoke-desk.invalid' } });
     db.saveIntegration(rule('rule-1', 'Service desk incidents', true));
     db.saveIntegration(rule('rule-2', 'Hardware requests', false));
     // A second Jira connection to the same site and a rule on it: the topology map shows one site frame with two

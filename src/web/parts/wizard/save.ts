@@ -232,7 +232,7 @@ export function wizardSavePart(api: ApiClient) {
       }
       const baseMessage = err.error || fallback;
       const fullMessage = details.length ? `${baseMessage} (${details.join('; ')})` : baseMessage;
-      if (/connection|slug|jiraProjectKey|jiraIssueType|scheduleTimezone|workingDays|holidayDates|workingHours/i.test(fullMessage)) this.wizardTab = 'general';
+      if (/connection|slug|jiraProjectKey|jiraIssueType|freshDepartmentId|freshGroupId|freshCompanyId|freshProductId|tickets have no company or product|scheduleTimezone|workingDays|holidayDates|workingHours/i.test(fullMessage)) this.wizardTab = 'general';
       else if (/statusMappings|freshResolveFields|jiraTransitionFields|jiraTransitionPaths|freshClosedStatuses/.test(fullMessage)) this.wizardTab = 'statuses';
       else if (/priorityMappings/.test(fullMessage)) this.wizardTab = 'priorities';
       else if (/userSync|issueLinking|subtaskSync|jiraCustomFieldForTicketId|freshCustomFieldForIssueKey|titleTemplates|commentHeaderTemplates|labelTagFilter/.test(fullMessage)) this.wizardTab = 'features';

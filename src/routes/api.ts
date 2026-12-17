@@ -1414,7 +1414,7 @@ export async function apiRoutes(
       // The catalogues that stopped at the page cap (Project Pitfalls §33).
       const truncated = Object.entries({ agents, departments, groups, companies }).filter(([, list]) => list.truncated).map(([name]) => name);
       return { fields: fields.map((field: any) => ({ ...field, custom: isFreshCustom(field) })), agents: agents.items, departments: departments.items, groups: groups.items, companies: companies.items,
-        products: freshProductChoices(fields), statuses: freshStatusChoices(fields),
+        products: connection.config.platform === 'freshdesk' ? freshProductChoices(fields) : [], statuses: freshStatusChoices(fields),
         fieldOptions: freshFieldOptions(fields), truncated };
     } catch (err: any) {
       return metadataFailure(reply, err, connection.id);
