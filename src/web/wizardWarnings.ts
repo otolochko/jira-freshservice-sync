@@ -83,7 +83,7 @@ const freshStandard = (field: string | undefined): string | null => {
   return key === 'status' ? 'status' : key === 'responder_id' || key === 'responderid' ? 'responder_id' : null;
 };
 /** The Freshworks fields with a numeric id or code (normalizeFreshPayload) whose names the editor loads, and what one value is called. */
-const FRESH_ID_FIELDS = { group_id: 'group', department_id: 'department', product_id: 'product', status: 'status', priority: 'priority', urgency: 'urgency', impact: 'impact', source: 'source' };
+const FRESH_ID_FIELDS = { group_id: 'group', department_id: 'department', company_id: 'company', product_id: 'product', status: 'status', priority: 'priority', urgency: 'urgency', impact: 'impact', source: 'source' };
 export type FreshIdField = keyof typeof FRESH_ID_FIELDS;
 /** The field of `FRESH_ID_FIELDS` a mapping names, as classifyFreshField reads it, else null. Freshworks takes and returns only a number there. */
 export function freshIdField(field: string | undefined): FreshIdField | null {
@@ -254,7 +254,7 @@ export function collectWizardWarnings(rule: WarningRule, jiraFields: WarningJira
     warnings.push({ stage: 'fields', message: `${shifted.map(m => m.freshField).join(', ')}: Freshservice stores a picked day as midnight in the agent's time zone, and the Freshworks connection has no time zone of dates, so the day can shift by one between Freshservice and Jira. Set "Time zone of dates" on the connection.` });
   }
 
-  // f. A group, department, product, status, priority, urgency, impact or source is a number in Freshworks: a name fails
+  // f. A group, department, company, product, status, priority, urgency, impact or source is a number in Freshworks: a name fails
   // the write (normalizeFreshPayload) and never matches what Freshworks returns (applyValueMapping).
   for (const mapping of fieldMappings) {
     const idField = freshIdField(mapping.freshField);

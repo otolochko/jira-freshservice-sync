@@ -170,6 +170,32 @@ test('scope-filtered tickets do not trigger an incomplete result set error', asy
   assert.ok(!(task.errors || []).some((e: string) => /incomplete/.test(e)));
 });
 
+test('the default migration of a Freshdesk rule reads only its company, checked locally too; a typed query replaces it', async () => {
+  const filters: string[] = [];
+  const f = fixture({
+    integration: { id: 'selected', name: 'rule', freshCompanyId: 5, freshProductId: 6 },
+    filterTickets: async (filter, page) => {
+      filters.push(filter);
+      return { tickets: page === 1 ? [{ id: 1, company_id: 5 }, { id: 2, company_id: null }, { id: 3, company_id: 6 }] : [], pageSize: 100 };
+    }
+  });
+  const task = await f.run('FRESH_TO_JIRA');
+  assert.equal(task.status, 'COMPLETED');
+  assert.equal(task.processedItems, 1);
+  assert.equal(task.totalItems, 1);
+  assert.deepEqual([...new Set(filters)], ['company_id:5']);
+  filters.length = 0;
+  await f.run('FRESH_TO_JIRA', 'status:2');
+  assert.deepEqual([...new Set(filters)], ['status:2']);
+});
+
+test('a company listing without company_id fails the migration instead of migrating every ticket', async () => {
+  const f = fixture({ integration: { id: 'selected', name: 'rule', freshCompanyId: 5 }, filterTickets: async () => ({ tickets: [{ id: 1 }], pageSize: 100 }) });
+  const task = await f.run('FRESH_TO_JIRA');
+  assert.equal(task.status, 'FAILED');
+  assert.equal(task.processedItems, 0);
+});
+
 test('persisted errors and diagnostics stay bounded to the most recent entries', async () => {
   const issues = Array.from({ length: 130 }, (_, i) => ({ key: `T-${i + 1}` }));
   const f = fixture({

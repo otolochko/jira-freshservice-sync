@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { allowedValueLabels, choiceLabels, freshFieldOptions, freshStatusChoices, normalizeName, suggestFieldMappings, suggestPriorityMappings, suggestStatusMappings } from '../services/setup/autoMapping.js';
+import { allowedValueLabels, choiceLabels, freshFieldOptions, freshProductChoices, freshStatusChoices, normalizeName, suggestFieldMappings, suggestPriorityMappings, suggestStatusMappings } from '../services/setup/autoMapping.js';
 import { matchesTriggerFilters } from '../services/sync/triggerFilters.js';
 import { RULE_TEMPLATES } from '../services/setup/ruleTemplates.js';
 
@@ -176,6 +176,14 @@ test('freshStatusChoices reads the Freshservice and Freshdesk status shapes, sor
     { id: 2, name: 'Open' }, { id: 3, name: 'Pending' }, { id: 4, name: 'Resolved' }, { id: 5, name: 'Closed' },
     { id: 6, name: 'Waiting on Customer' }, { id: 7, name: 'Waiting on Third Party' }, { id: 9000, name: 'Assigned to AI Agent' }
   ]);
+});
+
+test('freshProductChoices reads the products of the built-in Freshdesk field only', () => {
+  assert.deepEqual(freshProductChoices([FRESHDESK_STATUS, { name: 'product', default: true, choices: { Example: 10000021184, ' Second ': 10000021185 } }]),
+    [{ id: 10000021184, name: 'Example' }, { id: 10000021185, name: 'Second' }]);
+  // A Freshservice custom field can be named `product`: its choice ids are no products.
+  assert.deepEqual(freshProductChoices([{ name: 'product', default_field: false, choices: [{ id: 1, value: 'Laptop' }] }]), []);
+  for (const fields of [[], [{ name: 'product' }], undefined, null]) assert.deepEqual(freshProductChoices(fields), []);
 });
 
 test('freshStatusChoices accepts [id, label] pairs, plain string values and label/name keys', () => {

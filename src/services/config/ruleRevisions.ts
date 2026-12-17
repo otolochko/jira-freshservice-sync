@@ -21,6 +21,8 @@ export const RULE_FIELD_LABELS: Record<RuleSetting, string> = {
   freshTicketType: 'Freshworks ticket type',
   freshDepartmentId: 'Freshworks department',
   freshGroupId: 'Freshworks group',
+  freshCompanyId: 'Freshdesk company',
+  freshProductId: 'Freshdesk product',
   direction: 'Sync direction',
   conflictResolution: 'Conflict resolution',
   pollingIntervalSeconds: 'Polling interval',

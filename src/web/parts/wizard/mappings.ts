@@ -251,7 +251,7 @@ export function wizardMappingsPart() {
     /**
      * The option values of one side of the field mapping open in the field settings (JFSHD-117): the Jira field's
      * allowed values on the rule's create screen (GET /api/jira/createmeta, so only fields on that screen), or the
-     * Freshworks field's choices; for a `freshIdField` as `Name (ID: 12)`, groups and departments from their own lists. Empty when not loaded or the field has none; any value can still be typed.
+     * Freshworks field's choices; for a `freshIdField` as `Name (ID: 12)`, groups, departments and companies from their own lists. Empty when not loaded or the field has none; any value can still be typed.
      */
     valueMappingOptions(side: 'jira' | 'fresh'): string[] {
       const row = this.selectedFieldMapping;
@@ -261,7 +261,8 @@ export function wizardMappingsPart() {
         return (this.wizardCreateMeta || []).find(f => f.fieldId === id)?.options || [];
       }
       const idField = freshIdField(row.freshField);
-      const entries = idField === 'group_id' ? this.freshGroups : idField === 'department_id' ? this.freshDepartments : [];
+      const entries = idField === 'group_id' ? this.freshGroups : idField === 'department_id' ? this.freshDepartments
+        : idField === 'company_id' ? this.freshCompanies : [];
       if (entries.length) return entries.map(entry => `${entry.name.trim()} (ID: ${entry.id})`);
       const id = idField ?? String(row.freshField || '').replace(/^custom_fields\./, '');
       return this.freshFields.find(f => f.id === id)?.options || [];

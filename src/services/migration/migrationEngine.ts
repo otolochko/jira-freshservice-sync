@@ -40,17 +40,24 @@ function isKnownProviderValidationError(err: unknown): boolean {
   if (classifySyncError(err).category === 'VALIDATION') return true;
   const msg = (err as any)?.message;
   if (typeof msg !== 'string') return false;
-  return /Freshdesk .*?(?:300 ticket limit|page limit)|Invalid department ID in migration filter/i.test(msg);
+  return /Freshdesk .*?(?:300 ticket limit|page limit)|Invalid (?:department|company) ID in migration filter/i.test(msg);
 }
 
-/** Department listing parameters are not consistently supported; enforce this scope locally. */
+/** The default Freshworks query of a rule: its department or company; the other routing fields have no listing parameter and are checked per ticket. */
+function defaultFreshFilter(integration: IntegrationRule): string {
+  if (integration.freshDepartmentId) return `department_id:${integration.freshDepartmentId}`;
+  return integration.freshCompanyId ? `company_id:${integration.freshCompanyId}` : '';
+}
+
+/** Department and company listing parameters are not consistently supported; enforce this scope locally. */
 function ticketsInMigrationScope(filter: string, tickets: FreshTicket[]): FreshTicket[] {
-  const match = filter.trim().match(/^department_id:(\d+)$/);
+  const match = filter.trim().match(/^(department|company)_id:(\d+)$/);
   if (!match) return tickets;
-  const departmentId = Number(match[1]);
+  const key = `${match[1]}_id`;
+  const scopeId = Number(match[2]);
   return tickets.filter(ticket => {
-    if (!Object.hasOwn(ticket, 'department_id')) throw new Error('Cannot verify migration department scope: ticket has no department_id');
-    return Number(ticket.department_id) === departmentId;
+    if (!Object.hasOwn(ticket, key)) throw new Error(`Cannot verify migration ${match[1]} scope: ticket has no ${key}`);
+    return Number(ticket[key]) === scopeId;
   });
 }
 
@@ -136,7 +143,7 @@ export class MigrationEngine {
           }))
         };
       } else {
-        const filter = params.query || (integration.freshDepartmentId ? `department_id:${integration.freshDepartmentId}` : '');
+        const filter = params.query || defaultFreshFilter(integration);
         let total = 0;
         const preview: any[] = [];
         let totalCapped = false;
@@ -605,7 +612,7 @@ export class MigrationEngine {
         }
       } else {
         let page = 1;
-        const filter = task.query || (integration.freshDepartmentId ? `department_id:${integration.freshDepartmentId}` : '');
+        const filter = task.query || defaultFreshFilter(integration);
 
         while (this.runningTasks.has(task.id)) {
           const res = await this.withTransientRetry(task.id, [clients.freshConnectionId], () => clients.freshClient.filterTickets(filter, page));

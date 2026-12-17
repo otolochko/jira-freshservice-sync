@@ -973,7 +973,7 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
   transition would be used, the `jiraTransitionFields` it would send, a `jiraTransitionPaths` walk, or whether the
   workflow can reach the status at all (that needs the issue's transitions, §30).
 - **Known remainders (draft):** only the draft's own Freshworks routing (ticket type,
-  department, group, `matchesFreshNewItem`) is checked: another enabled rule that matches the same new ticket and may
+  department, group, company, product, `matchesFreshNewItem`) is checked: another enabled rule that matches the same new ticket and may
   take it first is not modelled. The save's checks that are not about mapping (the connection-move 409s and whether a
   Freshservice connection can create the ticket type) are not run.
   An edited draft sees the rule's records as they are stored now, not as its save would leave them: when the draft
@@ -1809,7 +1809,7 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
 - **Why:** filters hide rules; a feature built on the filtered list silently skips them, and an unreadable rule has no
   chip to draw.
 - **Check:** `src/tests/dashboardTopology.test.ts` (the filters; an unreadable rule row stays listed in both views), `src/tests/dashboardPollNow.test.ts` (the invalid rows' `x-show`).
-- **Known remainders (map):** (1) Freshworks targets show group and department ids, not names: names need a provider
+- **Known remainders (map):** (1) Freshworks targets show group, department, company and product ids, not names: names need a provider
   metadata call and the map makes none. (2) On narrow screens the map scrolls sideways; the list and the table are the
   alternative. (3) Overlaps between rules are not shown: a shared node is not a conflict (each rule has its own
   filters); confirmed overlaps would need the overlap work of JFSHD-168. (4) Escape after selecting by a click on a
@@ -2670,7 +2670,7 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
     the filter then has no effect. The module keeps its own copy of the predicate, so a change to `isLabelTagMapping`
     updates it in the same change.
   - **Numeric ids and codes** (`normalizeFreshPayload` in `freshPayload.ts`, `applyValueMapping` in
-    `fieldMappers.ts`): a mapping of a `freshIdField` (`group_id`, `department_id`, `product_id`, `status`, `priority`,
+    `fieldMappers.ts`): a mapping of a `freshIdField` (`group_id`, `department_id`, `company_id`, `product_id`, `status`, `priority`,
     `source`, `urgency`, `impact`; JFSHD-198) that has no option rows (unless the Jira field is a number), or a row whose Freshworks side has
     no id. The Freshworks side is `to`, unless only `from` has the `Name (ID: 12)` form: `applyValueMapping` does not read
     a bare number in `from` as an id (it is a Jira value). `freshIdOf` reads an id as `normalizeFreshPayload` does: `12`
@@ -2697,8 +2697,8 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
   - **Known remainder:** a rule created through the API or a configuration file with a form field name fails until it is
     corrected there or opened and saved in the editor.
 - **Rule (option rows hold the number):** a value of a `freshIdField` is offered as `Name (ID: 12)`; a row that holds only
-  a name gets the id when exactly one entry has that name, never by guessing between two. Groups and departments come
-  from their own lists; the codes of `status`, `priority`, `urgency`, `impact`, `source` and `product` come from the form
+  a name gets the id when exactly one entry has that name, never by guessing between two. Groups, departments and
+  companies come from their own lists; the codes of `status`, `priority`, `urgency`, `impact`, `source` and `product` come from the form
   field's choices (`freshFieldOptions` in `autoMapping.ts`). Their shape, read from both sandboxes on 2026-12-16:
   Freshservice `[{ "id": 3, "value": "High" }]`, Freshdesk `{ "Email": 1 }` (label to code) and, for `status` only,
   `{ "2": ["Open", "Open"] }` (code to agent and customer label). The first row that matches a Jira value wins, and `applyValueMapping` also matches it against the name in `Name (ID: 12)`: with
@@ -2710,7 +2710,7 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
   rule built outside the editor must do the same.
   - **Why:** an option saved as `High` failed every Jira → Freshworks write that used it, with the whole create or update
     of the record, and Freshworks → Jira passed on `3`, not `High`.
-  - **Known remainders:** responder, requester and company values get no id help or warning. The rule preview compares the
+  - **Known remainders:** responder and requester values get no id help or warning. The rule preview compares the
     mapped value as written in the row, so it lists `High (ID: 3)` as a change of a ticket that already holds `3`. A Jira
     option id in `from` (`P1 (ID: 10257)`) is read as the Freshworks id when `to` has none, and such a row gets no
     collision handling: use the plain option name for these fields.
@@ -2733,7 +2733,7 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
 ## 33. Metadata catalogues are paged, capped and say when they are cut
 
 - **Rule:** catalogues that fill the rule editor's pickers are read page by page, never as one default page:
-  `FreshClient.getAgents`, `getDepartments` and `getGroups` page with `page`/`per_page=100` while the `Link` header
+  `FreshClient.getAgents`, `getDepartments`, `getGroups` and `getCompanies` page with `page`/`per_page=100` while the `Link` header
   names a next page (Freshworks sets it only when there is one) or the page was full, until an empty page, up to 50
   pages; following `Link` keeps an endpoint that caps `per_page` below 100 from ending the read after its first page; `JiraClient.getAllProjects` reads `/rest/api/3/project/search` by `startAt`, advancing by the
   number of projects Jira returned (it may return fewer than `maxResults`), until `isLast`, an empty page or `total`, up
@@ -2762,11 +2762,12 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
   exhausted site at once.
 - **Rule:** a catalogue read checks its site before every page (`assertSiteNotRateLimited`) and stops with an error when
   the site is paused or held, also by a parallel read or the sync. Pacing never waits out a pause (§20), and
-  `GET /api/fresh/metadata` reads four lists at once: after a 429 in one, the others would keep paging (up to 50 pages
+  `GET /api/fresh/metadata` reads five lists at once: after a 429 in one, the others would keep paging (up to 50 pages
   each) into the exhausted site after the route had already answered.
 - **Why:** a client per request was neither paced nor attributed to its site (§20), and the editor loads the same lists
   several times while a rule is edited; a short TTL keeps a group or project created a minute ago visible.
-- **Known remainders:** the 60-second cache can hide a group, department or project created a moment ago until it
+- **Known remainders:** a Freshdesk account with more than 5,000 companies offers only the first 5,000 in the editor; set
+  another company by its id through the rule API or a declarative apply. The 60-second cache can hide a group, department or project created a moment ago until it
   expires or the connection is changed; `agents` of `GET /api/fresh/metadata` is read in full (up to 50 paced requests
   per load, shared with the sync's budget for that site) and fills the **User mappings** pickers (JFSHD-117), with the
   editor's note when `truncated` names it; `getAssignableUsers` still reads one page of 100 (`ASSIGNABLE_USERS_PAGE`):
@@ -3470,13 +3471,19 @@ ticket satisfies for more than one rule). Behaviour: docs/sync-engine.md §2; li
 Freshservice and Freshdesk share one client and one pair of handlers, and most of that code has no platform branch.
 The 2026-12-14 audit of the differences is docs/freshdesk-parity-audit.md.
 
-- **Rule (rule options):** Freshdesk has no ticket tasks and no departments. `assertFreshRuleOptionsSupported`
-  (`freshClient.ts`) refuses an enabled rule on a Freshdesk connection that has `subtaskSync.enabled` or
-  `freshDepartmentId`, in any direction. `ruleSaveRefusal` calls it, so a save, a rollback, a declarative apply and its
-  dry run all refuse, and the external import calls it too. A disabled rule can keep either, like the ticket type
+- **Rule (rule options):** Freshdesk has no ticket tasks and no departments; Freshservice tickets have no company or
+  product. `assertFreshRuleOptionsSupported` (`freshClient.ts`) refuses an enabled rule on a Freshdesk connection that has
+  `subtaskSync.enabled` or `freshDepartmentId`, and one on a Freshservice connection that has `freshCompanyId` or
+  `freshProductId` (JFSHD-199), in any direction. `ruleSaveRefusal` calls it, so a save, a rollback, a declarative apply and its
+  dry run all refuse, and the external import calls it too. A disabled rule can keep them, like the ticket type
   check, so an import or a file written for Freshservice still lands and is repaired before it is enabled.
-- **Rule (editor):** the rule editor hides the department picker and the sub-task card for a Freshdesk connection, and
-  `wizardPayload` sends sub-task sync off and the department unset there without changing the form. Opening a stored
+- **Rule (Freshdesk company):** `freshCompanyId` only selects incoming tickets (discovery, the handler, rule preview, the
+  default migration query). Never send it: Freshdesk answers 400 to a `company_id` the requester does not belong to, on
+  create and on update (checked on an Enterprise plan), and the requester of a ticket created from Jira is the service agent unless the
+  rule maps one. `freshProductId` is both matched and sent, like the group.
+- **Rule (editor):** the rule editor hides the department picker and the sub-task card for a Freshdesk connection, and the
+  company and product pickers for any other. `wizardPayload` sends sub-task sync off and the department unset on
+  Freshdesk, and the company and product unset on Freshservice, without changing the form. Opening a stored
   rule and saving it repairs it; switching back to a Freshservice connection before saving sends what was entered.
 - **Rule (templates):** a rule template may name its products (`platforms` in `ruleTemplates.ts`); the editor offers
   it only for a connection of one of them (`wizardRuleTemplates`), and every template while no connection is chosen.
@@ -3495,7 +3502,9 @@ The 2026-12-14 audit of the differences is docs/freshdesk-parity-audit.md.
   (`matchesFreshNewItem` compares it with a `department_id` the ticket never has) and was sent as `department_id` in
   the create. A connection saved with the other product's platform passed its test, which accepts either product's
   answer, and then ran the wrong branches of the client.
-- **Known remainders:** a rule stored before these checks keeps its options until it is saved again. With a
+- **Known remainders:** a ticket a company rule created from Jira usually has no company or another one, so once its link
+  is gone (an unlink without suppression, a restored database) discovery does not take it as a new ticket of the rule, and a
+  link reconcile (§15) finds the pair from its Jira issue only. A rule stored before these checks keeps its options until it is saved again. With a
   department it matches no new Freshdesk ticket; the handlers do not ignore the department, because that would widen
   the rule without anyone asking. With sub-task sync the Jira poller still adds `subTaskIssueTypes()` to its JQL and
   each job that reaches a task call fails once with the 400 message. A custom host

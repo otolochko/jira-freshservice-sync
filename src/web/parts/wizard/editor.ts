@@ -23,6 +23,8 @@ export function wizardEditorPart(api: ApiClient) {
         freshTicketType: '',
         freshDepartmentId: '',
         freshGroupId: '',
+        freshCompanyId: '',
+        freshProductId: '',
         // A single connection of a kind is preselected, unless it cannot be read; otherwise the user chooses.
         jiraConnectionId: this.jiraConnections.length === 1 && !this.jiraConnections[0].unreadable ? this.jiraConnections[0].id : '',
         freshConnectionId: this.freshConnections.length === 1 && !this.freshConnections[0].unreadable ? this.freshConnections[0].id : '',
@@ -396,6 +398,8 @@ export function wizardEditorPart(api: ApiClient) {
       this.freshTicketTypes = [];
       this.freshDepartments = [];
       this.freshGroups = [];
+      this.freshCompanies = [];
+      this.freshProducts = [];
       this.freshListsTruncated = [];
       this.freshStatuses = [];
       this.jiraAssignableUsers = [];
@@ -451,14 +455,18 @@ export function wizardEditorPart(api: ApiClient) {
       this.freshTicketTypes = [];
       this.freshDepartments = [];
       this.freshGroups = [];
+      this.freshCompanies = [];
+      this.freshProducts = [];
       this.freshListsTruncated = [];
       this.freshStatuses = [];
       this.freshAgents = [];
-      // Types, departments and groups belong to one instance; assigning a first connection to a legacy rule keeps them.
+      // Types, departments, groups, companies and products belong to one instance; assigning a first connection to a legacy rule keeps them.
       if (previous) {
         this.wizardForm.freshTicketType = '';
         this.wizardForm.freshDepartmentId = '';
         this.wizardForm.freshGroupId = '';
+        this.wizardForm.freshCompanyId = '';
+        this.wizardForm.freshProductId = '';
       }
       void this.loadSchemaMetadata();
     },

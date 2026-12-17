@@ -145,7 +145,7 @@ export function preflightFreshCreatePayload(
   mappedCustomFields: JiraToFreshMapped
 ): void {
   normalizeFreshPayload({ status: values.mappedStatus, priority: values.mappedPriority, responder_id: values.mappedResponderId,
-    department_id: integration.freshDepartmentId, group_id: integration.freshGroupId,
+    department_id: integration.freshDepartmentId, group_id: integration.freshGroupId, product_id: integration.freshProductId,
     ...mappedCustomFields.standard });
 }
 

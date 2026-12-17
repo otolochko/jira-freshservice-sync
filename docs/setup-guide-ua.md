@@ -414,7 +414,8 @@ Click **Sync rules → New rule** to open the six-step wizard.
 | **Jira Project** | Available projects from the selected Jira connection |
 | **Jira Issue Type** | Issue type such as Task, Bug or Story |
 | **Fresh Ticket Type** | Freshworks ticket type |
-| **Department / Group** | Freshworks department and group |
+| **Department / Group** | Freshworks department (Freshservice) and group |
+| **Company / Product** | Freshdesk only: take new tickets of this company or product only |
 | **Sync direction** | `↔ Bidirectional`, `→ Jira→Fresh` or `← Fresh→Jira` |
 | **Conflict resolution** | `LAST_WINS`, `JIRA_WINS` or `FRESH_WINS` |
 | **Schedule** | Time zone (UTC by default), working days, holidays and operating hours; the preview shows the local time and whether the rule is active now or paused until when |

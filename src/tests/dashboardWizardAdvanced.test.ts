@@ -418,6 +418,11 @@ test('group option rows: names get the id of the one group they name, and every 
   app.freshDepartments = freshMetadata.departments;
   app.selectedFieldMapping = { jiraField: 'customfield_1', freshField: 'department_id', direction: 'BIDIRECTIONAL' };
   assert.deepEqual(plain(app.valueMappingOptions('fresh')), ['Finance (ID: 201)']);
+  app.freshCompanies = [{ id: 301, name: 'Acme Inc' }];
+  app.selectedFieldMapping = { jiraField: 'customfield_1', freshField: 'company_id', direction: 'BIDIRECTIONAL' };
+  assert.deepEqual(plain(app.valueMappingOptions('fresh')), ['Acme Inc (ID: 301)']);
+  app.addValueMappingRow('acme inc', '');
+  assert.deepEqual(plain(app.selectedFieldMapping.valueMapping), [{ from: 'acme inc', to: 'Acme Inc (ID: 301)' }]);
 });
 
 /** GET /api/fresh/metadata `fields` and `fieldOptions` of the fields whose choices have a numeric code (JFSHD-198). */
@@ -498,8 +503,8 @@ test('an emptied default or fallback of a field with codes is saved as not set',
 test('the note about a truncated list is shown only for the list of the open field', () => {
   const expression = /x-show="([^"]*freshListsTruncated\.includes\('groups'\)[^"]*selectedFreshIdField[^"]*)"/.exec(html)?.[1];
   assert.ok(expression);
-  const shown = (selectedFreshIdField: string | null) => Boolean(vm.runInNewContext(expression, { selectedFreshIdField, freshListsTruncated: ['departments'] }));
-  assert.deepEqual(['group_id', 'department_id', 'urgency', 'product_id', null].map(shown), [false, true, false, false, false]);
+  const shown = (selectedFreshIdField: string | null) => Boolean(vm.runInNewContext(expression, { selectedFreshIdField, freshListsTruncated: ['departments', 'companies'] }));
+  assert.deepEqual(['group_id', 'department_id', 'company_id', 'urgency', 'product_id', null].map(shown), [false, true, true, false, false, false]);
 });
 
 test('a rejected save naming a user mapping or cross-reference field opens the Features stage', () => {

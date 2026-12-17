@@ -24,6 +24,45 @@ test('new Freshworks routing checks type, department, group and direction', () =
   assert.equal(matchesFreshNewItem(rule('any'), {}), true);
 });
 
+test('new Freshdesk routing checks company and product; a ticket without one matches no rule that names it', () => {
+  const ticket = { company_id: 5, product_id: 6 };
+  const scoped = { ...rule('r'), freshCompanyId: 5, freshProductId: 6 };
+  assert.equal(matchesFreshNewItem(scoped, ticket), true);
+  for (const changes of [{ company_id: 7 }, { company_id: null }, { company_id: undefined }, { product_id: 7 }, { product_id: null }]) {
+    assert.equal(matchesFreshNewItem(scoped, { ...ticket, ...changes }), false, JSON.stringify(changes));
+  }
+  assert.equal(matchesFreshNewItem({ ...rule('r'), freshCompanyId: 5 }, { company_id: 5, product_id: null }), true);
+  // The database returns null for a rule without one.
+  assert.equal(matchesFreshNewItem({ ...rule('r'), freshCompanyId: null, freshProductId: null } as any, { company_id: null }), true);
+});
+
+test('a ticket of another company or product is skipped with the reason, and a linked one keeps syncing after it moves', async () => {
+  const db = new AppDatabase(':memory:');
+  const ids = addConnections(db);
+  db.saveIntegration({ ...rule('acme'), ...ids, freshCompanyId: 5, freshProductId: 6 });
+  let creates = 0;
+  const engine: any = new SyncEngine(db, { sendFailureAlert: async () => {} } as any);
+  engine.getClients = () => ({ jiraClient: { createIssue: async () => ({ id: String(++creates), key: `P-${creates}` }), transitionIssueToStatus: async () => true },
+    freshClient: {}, ...ids });
+  const sync = async (id: number, company_id: number | null, product_id: number | null) => {
+    let reason = '';
+    await engine.handleFreshEvent({ integrationId: 'acme', onDiagnostic: (d: any) => { reason = d.reason; },
+      ticket: { id, subject: 'test', description: '<p>body</p>', priority: 2, status: 2, responder_id: null, company_id, product_id } });
+    return reason;
+  };
+  try {
+    assert.equal(await sync(1, 9, 6), "Ticket company ID '9' does not match rule company ID '5'");
+    assert.equal(await sync(1, null, 6), "Ticket company ID 'none' does not match rule company ID '5'");
+    assert.equal(await sync(1, 5, 8), "Ticket product ID '8' does not match rule product ID '6'");
+    assert.equal(creates, 0);
+    await sync(1, 5, 6);
+    assert.equal(creates, 1);
+    await sync(1, 9, 8);
+    assert.equal(creates, 1);
+    assert.equal(db.getSyncLinkByFreshId(ids.freshConnectionId, 1)!.integrationId, 'acme');
+  } finally { db.close(); }
+});
+
 test('unlinked Incident and Service Request use separate integrations; linked records retain ownership', async () => {
   const db = new AppDatabase(':memory:');
   const ids = addConnections(db);

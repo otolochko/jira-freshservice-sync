@@ -60,8 +60,10 @@ A second change closed five more entries:
   carries the Freshdesk application type and icon, and the fallback field list leaves out the Freshservice-only fields
   on a Freshdesk connection. Example texts and placeholders that name Freshservice are unchanged.
 
-Later changes closed one more entry:
+Later changes closed two more entries:
 
+- **F12** (no company or product routing): a rule can name a Freshdesk company and product (JFSHD-199). The company only
+  matches incoming tickets and is never sent. See Project Pitfalls §43.
 - **F40** (raw catalogue names in the field-mapping picker): the picker offers the ticket keys (`group_id`,
   `product_id`) and corrects a rule saved with the form field names when it is opened. The values had the same kind of
   defect, which the audit did not list: the editor saved option names where Freshworks takes a number. Groups and
@@ -151,7 +153,7 @@ are `path:line` from the audit data. "Provider fact check" names how the provide
 | F9 | A `department_id:N` migration filter is not refused on a Freshdesk connection | Low | Partly | No | Open |
 | F10 | `bypass_mandatory` is Freshservice-only and `resolution_notes` is a Freshservice-only resolve field | Low | Partly | Partly | Open |
 | F11 | Top-level field classification is not platform-aware | Low | Partly | Partly | Open |
-| F12 | No company or product routing for new Freshdesk tickets | Low | Confirmed | Partly | Open |
+| F12 | No company or product routing for new Freshdesk tickets | Low | Confirmed | Partly | Fixed |
 | F13 | Freshdesk outbound-email tickets do not accept `subject` or `description` updates | Low | Partly | No | Open |
 | F14 | Freshdesk statuses 6 and 7 have no default mapping to Jira | Low | Confirmed | No | Fixed |
 | F15 | Connection test does not show the authenticated agent on Freshdesk | Low | Confirmed | No | Open |
@@ -400,6 +402,8 @@ are `path:line` from the audit data. "Provider fact check" names how the provide
   the missing company and product scope is not. Source ids: `jira-to-fresh-no-company-product-routing`,
   `fresh-to-jira-polling-no-company-product-routing` (analyst kind handled-difference),
   `migration-recovery-no-company-scope-on-freshdesk`, `setup-ui-api-no-company-product-routing`.
+  Fixed by JFSHD-199: a rule can name a Freshdesk company and product. The company only matches incoming tickets, because
+  Freshdesk refuses a company the requester does not belong to (checked live on 2026-12-17, on an Enterprise plan).
 - F13. Freshdesk does not allow changing `subject` or `description` of a ticket created as outbound email (source 10),
   and the code does not check the ticket source: a Jira summary or description change sends a `PUT` with those fields
   together with the others. What Freshdesk answers (400 for the whole request or silently ignoring the two fields) is

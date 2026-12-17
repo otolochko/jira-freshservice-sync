@@ -41,6 +41,12 @@ export function wizardOptionsPart() {
     get wizardFreshDepartmentOptions(): IdName[] {
       return this.withCurrentIdOption(this.freshDepartments, this.wizardForm.freshDepartmentId);
     },
+    get wizardFreshCompanyOptions(): IdName[] {
+      return this.withCurrentIdOption(this.freshCompanies, this.wizardForm.freshCompanyId);
+    },
+    get wizardFreshProductOptions(): IdName[] {
+      return this.withCurrentIdOption(this.freshProducts, this.wizardForm.freshProductId);
+    },
     /** The comment header choice of one side: DEFAULT (unset), NONE (false) or CUSTOM (a template). */
     commentHeaderMode(side: 'freshNote' | 'jiraComment'): 'DEFAULT' | 'NONE' | 'CUSTOM' {
       const value = this.wizardForm.commentHeaderTemplates[side];

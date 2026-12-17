@@ -723,6 +723,33 @@ test('apply refuses updating an enabled Freshdesk rule to sub-task sync or a dep
   } finally { await f.close(); }
 });
 
+test('apply sets and clears the company and product of a Freshdesk rule, the export carries them, and a Freshservice rule is refused them (JFSHD-199)', async () => {
+  const f = await fixture();
+  try {
+    const jiraConnectionId = addJiraConnection(f.db, { name: 'Jira Prod' });
+    const deskId = addFreshConnection(f.db, { name: 'Desk Prod', config: { platform: 'freshdesk', domain: 'a.freshdesk.com' } });
+    const serviceId = addFreshConnection(f.db, { name: 'Service Prod' });
+    const created = await savePost(f, { ...minimal, name: 'Desk', slug: 'desk', jiraConnectionId, freshConnectionId: deskId });
+    assert.equal(created.statusCode, 200, created.body);
+    assert.equal((await savePost(f, { ...minimal, name: 'Service', slug: 'service', jiraConnectionId, freshConnectionId: serviceId })).statusCode, 200);
+    const id = created.json().integration.id;
+    await expectApplyRefused(f, envelope([{ ...minimal, name: 'Service', slug: 'service', freshCompanyId: 5 }]), {
+      service: 'Freshservice tickets have no company or product; clear the Freshdesk company and product of this rule'
+    });
+
+    const scoped = { ...minimal, name: 'Desk', slug: 'desk', freshCompanyId: 5, freshProductId: 6 };
+    const applied = await applyPost(f, envelope([scoped]));
+    assert.equal(applied.statusCode, 200, applied.body);
+    assert.deepEqual(applied.json().results[0].changes, [{ field: 'freshCompanyId', label: 'Freshdesk company', before: null, after: 5 },
+      { field: 'freshProductId', label: 'Freshdesk product', before: null, after: 6 }]);
+    const exported = (await f.app.inject({ url: `/api/integrations/${id}/export`, headers: admin })).json().integrations[0];
+    assert.deepEqual([exported.freshCompanyId, exported.freshProductId], [5, 6]);
+    assert.equal((await applyPost(f, envelope([scoped]))).json().results[0].action, 'unchanged');
+    assert.equal((await applyPost(f, envelope([{ ...minimal, name: 'Desk', slug: 'desk' }]))).statusCode, 200);
+    assert.equal(f.db.getIntegration(id)!.freshCompanyId, undefined, 'the rule is built from the file alone');
+  } finally { await f.close(); }
+});
+
 test('apply refuses updating an enabled rule the save guards refuse (ticket type, unreadable connection), quoting nothing stored (JFSHD-165)', async () => {
   const f = await fixture();
   try {

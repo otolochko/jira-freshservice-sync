@@ -429,6 +429,7 @@ export async function handleJiraEvent(ctx: SyncHandlerContext, event: JiraSyncEv
         responderId: mappedResponderId,
         departmentId: integration.freshDepartmentId,
         groupId: integration.freshGroupId,
+        productId: integration.freshProductId,
         ticketType: integration.freshTicketType,
         standardFields: mappedCustomFields.standard,
         customFields: mappedCustomFields.custom

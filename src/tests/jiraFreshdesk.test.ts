@@ -35,6 +35,24 @@ test('Freshdesk routes a Question to Jira and skips a different ticket type', as
   } finally { s.db.close(); }
 });
 
+test('a Jira issue creates a Freshdesk ticket with the product of the rule but not its company, and the pair then syncs back (JFSHD-199)', async () => {
+  const s = createSyncScenario('freshdesk', 'Question');
+  try {
+    s.db.saveIntegration({ ...s.db.getIntegration(s.rule.id)!, freshCompanyId: 5, freshProductId: 6 });
+    await s.engine.handleJiraEvent({ integrationId: s.rule.id, issue: s.issue });
+    assert.equal(s.posts.length, 1);
+    assert.equal(s.posts[0].product_id, 6);
+    // Freshdesk refuses a company the requester does not belong to; it sets the requester's own.
+    assert.equal('company_id' in s.posts[0], false);
+    // The linked ticket has no company, so it would not match the rule as a new one; it still syncs.
+    s.ticket.subject = 'Changed in Freshdesk';
+    s.ticket.updated_at = '2026-01-02T00:00:00.000Z';
+    await s.engine.handleFreshEvent({ integrationId: s.rule.id, ticket: { id: s.ticket.id } });
+    assert.equal(s.jiraUpdates, 1);
+    assert.equal(s.jiraCreates.length, 0);
+  } finally { s.db.close(); }
+});
+
 test('Freshdesk reads configurable ticket types from its ticket fields endpoint', async () => {
   const s = createSyncScenario('freshdesk', 'Question');
   try {

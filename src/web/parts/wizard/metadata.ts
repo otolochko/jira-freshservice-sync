@@ -83,6 +83,9 @@ export function wizardMetadataPart(api: ApiClient) {
     freshTicketTypes: [] as string[],
     freshDepartments: [] as IdName[],
     freshGroups: [] as IdName[],
+    // Freshdesk only; empty on Freshservice.
+    freshCompanies: [] as IdName[],
+    freshProducts: [] as IdName[],
     // Freshworks catalogues that stopped at the page cap (GET /api/fresh/metadata `truncated`), e.g. ['groups'].
     freshListsTruncated: [] as string[],
     // Statuses of the Freshworks connection (GET /api/fresh/metadata `statuses`); empty until loaded.
@@ -396,6 +399,8 @@ export function wizardMetadataPart(api: ApiClient) {
                   : [];
                 this.freshDepartments = toIdNameList(data.departments);
                 this.freshGroups = toIdNameList(data.groups);
+                this.freshCompanies = toIdNameList(data.companies);
+                this.freshProducts = toIdNameList(data.products);
                 // Field settings opened before the groups arrived get their ids now, as those opened later do.
                 if (this.fieldSettingsModalOpen && this.selectedFieldMapping) completeFreshIds(this.selectedFieldMapping, this.valueMappingOptions('fresh'));
                 this.freshListsTruncated = Array.isArray(data.truncated) ? data.truncated.filter((x: unknown): x is string => typeof x === 'string') : [];

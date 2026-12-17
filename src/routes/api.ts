@@ -36,7 +36,7 @@ import { ManualLinkError, ManualLinkService } from '../services/sync/manualLinkS
 import { importExternalConfig, externalConfigWarnings } from '../services/migration/externalConfigImporter.js';
 import { duplicateSlug, exportIntegrations, parseIntegrationExport, type ExportedIntegration } from '../services/migration/integrationTransfer.js';
 import { RULE_TEMPLATES } from '../services/setup/ruleTemplates.js';
-import { allowedValueLabels, freshFieldOptions, isFreshCustom, freshStatusChoices, suggestFieldMappings, suggestPriorityMappings, suggestStatusMappings } from '../services/setup/autoMapping.js';
+import { allowedValueLabels, freshFieldOptions, freshProductChoices, isFreshCustom, freshStatusChoices, suggestFieldMappings, suggestPriorityMappings, suggestStatusMappings } from '../services/setup/autoMapping.js';
 import { classifySyncError } from '../services/queue/errorClassifier.js';
 import { linkState } from '../services/sync/linkSnapshots.js';
 import { connectionReader, linkRow, linkSideState } from '../services/sync/linkRow.js';
@@ -200,7 +200,7 @@ const integrationSchema = z.object({
     closedEnabled: z.boolean().optional(), closedIntervalMinutes: sweepIntervalMinutes.optional()
   }).strict().optional(),
   jiraProjectKey: text, jiraIssueType: text,
-  freshTicketType: optionalText, freshDepartmentId: optionalId, freshGroupId: optionalId,
+  freshTicketType: optionalText, freshDepartmentId: optionalId, freshGroupId: optionalId, freshCompanyId: optionalId, freshProductId: optionalId,
   direction: directionSchema.optional(), conflictResolution: z.enum(['LAST_WINS', 'JIRA_WINS', 'FRESH_WINS']).optional(),
   syncComments: z.boolean().optional(), syncAttachments: z.boolean().optional(), syncOnlyPublicAttachments: z.boolean().optional(),
   syncInternalNotes: z.boolean().optional(), syncInlineImages: z.boolean().optional(), pairingCommentEnabled: z.boolean().optional(), technicalSignaturesEnabled: z.boolean().optional(), jiraUnflaggedCommentVisibility: z.enum(['INTERNAL', 'PUBLIC']).optional(),
@@ -424,6 +424,8 @@ function buildIntegrationRule(body: Omit<Partial<IntegrationRule>, keyof Nullabl
     freshTicketType: body.freshTicketType || undefined,
     freshDepartmentId: body.freshDepartmentId,
     freshGroupId: body.freshGroupId,
+    freshCompanyId: body.freshCompanyId,
+    freshProductId: body.freshProductId,
     jiraConnectionId: body.jiraConnectionId !== undefined ? body.jiraConnectionId : existing?.jiraConnectionId ?? null,
     freshConnectionId: body.freshConnectionId !== undefined ? body.freshConnectionId : existing?.freshConnectionId ?? null,
     direction: body.direction || 'BIDIRECTIONAL',
@@ -1402,15 +1404,17 @@ export async function apiRoutes(
     if (connection?.type !== 'fresh') return;
     const client = syncEngine.freshClientFor(connection.id, connection.config);
     try {
-      const [fields, agents, departments, groups] = await Promise.all([
+      const [fields, agents, departments, groups, companies] = await Promise.all([
         client.getTicketFields(),
         client.getAgents(),
         client.getDepartments(),
-        client.getGroups()
+        client.getGroups(),
+        client.getCompanies()
       ]);
       // The catalogues that stopped at the page cap (Project Pitfalls §33).
-      const truncated = Object.entries({ agents, departments, groups }).filter(([, list]) => list.truncated).map(([name]) => name);
-      return { fields: fields.map((field: any) => ({ ...field, custom: isFreshCustom(field) })), agents: agents.items, departments: departments.items, groups: groups.items, statuses: freshStatusChoices(fields),
+      const truncated = Object.entries({ agents, departments, groups, companies }).filter(([, list]) => list.truncated).map(([name]) => name);
+      return { fields: fields.map((field: any) => ({ ...field, custom: isFreshCustom(field) })), agents: agents.items, departments: departments.items, groups: groups.items, companies: companies.items,
+        products: freshProductChoices(fields), statuses: freshStatusChoices(fields),
         fieldOptions: freshFieldOptions(fields), truncated };
     } catch (err: any) {
       return metadataFailure(reply, err, connection.id);

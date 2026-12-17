@@ -3411,6 +3411,29 @@
               </select>
               <p x-show="freshListsTruncated.includes('groups')" x-cloak class="text-[11px] text-amber-400 mt-1">Only the first 5,000 groups are listed.</p>
             </div>
+            <div x-show="wizardFreshPlatform === 'freshdesk'">
+              <label for="wizard-fresh-company" class="block text-xs font-medium text-slate-300 mb-1.5"><span x-text="wizardFreshName + ' Company (optional)'"></span></label>
+              <select id="wizard-fresh-company" x-model.number="wizardForm.freshCompanyId"
+                class="w-full bg-slate-950 border border-slate-700/80 rounded-md px-3.5 py-2 text-sm text-fg focus:border-blue-500 transition-colors">
+                <option value="">None</option>
+                <template x-for="c in wizardFreshCompanyOptions" :key="c.id">
+                  <option :value="c.id" :selected="optionMatchesNumber(c.id, wizardForm.freshCompanyId)" x-text="c.name"></option>
+                </template>
+              </select>
+              <p class="text-[11px] text-slate-400 mt-1">Only selects new tickets from Freshdesk. A ticket created from Jira gets the company of its requester.</p>
+              <p x-show="freshListsTruncated.includes('companies')" x-cloak class="text-[11px] text-amber-400 mt-1">Only the first 5,000 companies are listed.</p>
+            </div>
+            <div x-show="wizardFreshPlatform === 'freshdesk' &amp;&amp; wizardFreshProductOptions.length > 0">
+              <label for="wizard-fresh-product" class="block text-xs font-medium text-slate-300 mb-1.5"><span x-text="wizardFreshName + ' Product (optional)'"></span></label>
+              <select id="wizard-fresh-product" x-model.number="wizardForm.freshProductId"
+                class="w-full bg-slate-950 border border-slate-700/80 rounded-md px-3.5 py-2 text-sm text-fg focus:border-blue-500 transition-colors">
+                <option value="">None</option>
+                <template x-for="p in wizardFreshProductOptions" :key="p.id">
+                  <option :value="p.id" :selected="optionMatchesNumber(p.id, wizardForm.freshProductId)" x-text="p.name"></option>
+                </template>
+              </select>
+              <p class="text-[11px] text-slate-400 mt-1">Selects new tickets from Freshdesk and is set on tickets created from Jira.</p>
+            </div>
               </div>
             </section>
           </div>
@@ -5331,7 +5354,7 @@
             x-text="(valueMappingOptions('jira').length ? valueMappingOptions('jira').length + ' Jira options' : 'No Jira options loaded (only fields on the issue type\'s create screen list them)')
               + ' · ' + (valueMappingOptions('fresh').length ? valueMappingOptions('fresh').length + ' ' + wizardFreshName + ' choices' : 'no ' + wizardFreshName + ' choices loaded')
               + '. Type any other value.'"></p>
-          <p x-show="(selectedFreshIdField === 'group_id' && freshListsTruncated.includes('groups')) || (selectedFreshIdField === 'department_id' && freshListsTruncated.includes('departments'))" x-cloak
+          <p x-show="(selectedFreshIdField === 'group_id' && freshListsTruncated.includes('groups')) || (selectedFreshIdField === 'department_id' && freshListsTruncated.includes('departments')) || (selectedFreshIdField === 'company_id' && freshListsTruncated.includes('companies'))" x-cloak
             class="text-[11px] text-amber-400">Only the first 5,000 are listed; type any other as Name (ID: 12).</p>
 
           <template x-for="sd in [{ side: 'jira', label: 'Jira options without a mapping' }, { side: 'fresh', label: wizardFreshName + ' choices without a mapping' }]" :key="sd.side">

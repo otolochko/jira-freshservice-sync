@@ -131,6 +131,20 @@ function freshPaginationFixture(platform: FreshPlatform, fullPages: number, full
   return { db: f.db, rule, polling, now, cursor, since, requests, fullPageTicketCount, updatedAt };
 }
 
+test('discovery queues the new Freshdesk tickets of the company and product of the rule, and linked ones of any (JFSHD-199)', async () => {
+  const f = fixture();
+  try {
+    Object.assign(f.rule, { direction: 'FRESH_TO_JIRA', freshCompanyId: 5, freshProductId: 6 });
+    const ids = saveConnectedIntegration(f.db, f.rule);
+    Object.assign(f.clients, ids);
+    f.db.saveSyncLink({ id: 'l', integrationId: f.rule.id, jiraIssueId: '9', jiraIssueKey: 'P-9', freshTicketId: 4, lastSyncedAt: new Date().toISOString(), ...ids } as any);
+    f.clients.freshClient.getUpdatedTickets = async () => [{ id: 1, company_id: 5, product_id: 6 }, { id: 2, company_id: 7, product_id: 6 },
+      { id: 3, company_id: null, product_id: 6 }, { id: 4, company_id: null, product_id: null }, { id: 5, company_id: 5, product_id: 8 }] as any;
+    await f.polling.runOnce();
+    assert.deepEqual(queue(f.db).map(row => row.payload.freshTicketId), [1, 4]);
+  } finally { f.db.close(); }
+});
+
 test('Freshdesk checkpoints the last ticket at the page limit and resumes immediately without sweeping', async t => {
   const f = freshPaginationFixture('freshdesk', freshdeskPageLimit, 2 * pollingOverlapMs);
   t.after(() => f.db.close());

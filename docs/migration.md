@@ -53,7 +53,7 @@ A migration runs for one integration and uses that integration's Jira and Freshw
    - The migration task runs in the background detached from the HTTP request thread.
    - Items are processed page by page:
      - **Jira to Freshworks**: Uses cursor-based `nextPageToken` pagination on Jira Cloud (`/rest/api/3/search/jql`) and falls back automatically to offset pagination (`startAt`, `pageSize = 25`) on Jira Data Center/Server.
-     - **Freshworks to Jira**: Iterates through pages of 100 tickets for the unfiltered listing and of 30 for a department or custom query. Completeness is checked against the number of tickets the API returned (before local department filtering), so tickets dropped by the department scope do not cause an "incomplete result set" failure. Standard and department listings set `updated_since=1970-01-01T00:00:00Z` to include older tickets; department scope is also checked on each returned ticket. Custom expressions use Freshservice `/api/v2/tickets/filter` or Freshdesk `/api/v2/search/tickets`.
+     - **Freshworks to Jira**: Iterates through pages of 100 tickets for the unfiltered listing and for a company (Freshdesk), and of 30 for a department or custom query. Completeness is checked against the number of tickets the API returned (before local department or company filtering), so tickets dropped by that scope do not cause an "incomplete result set" failure. Standard, department and company listings set `updated_since=1970-01-01T00:00:00Z` to include older tickets; department and company scope is also checked on each returned ticket. Custom expressions use Freshservice `/api/v2/tickets/filter` or Freshdesk `/api/v2/search/tickets`.
    - Includes a courtesy rate-limiting pause (`500ms`) between batch iterations to avoid hitting remote API rate limits.
    - Operating schedule constraints (`ScheduleDeferredError`) are bypassed for migration, treating it as an intentional admin batch action.
 
@@ -82,7 +82,7 @@ A migration runs for one integration and uses that integration's Jira and Freshw
      - Trigger filter mismatch: e.g. `Did not match trigger filter (new): Labels contains "freshservice-integration"`
      - Checksum unchanged: e.g. `Already in sync (linked to Freshworks #123, checksum unchanged)`
      - Linked or being created through another connection to the same site: e.g. `Not creating a duplicate: Jira issue ABC-1 is already linked to Freshworks ticket #5 by integration 'Old rule' (…) …` (the dry run's `alreadySynced` count does not include these; see [Project Pitfalls §18](project-pitfalls.md))
-     - Unmapped department/group or disabled rule: e.g. `Ticket department ID '12' does not match rule department ID '99'`
+     - Unmapped department, group, company or product, or a disabled rule: e.g. `Ticket department ID '12' does not match rule department ID '99'`
      - Direction mismatch: e.g. `Rule direction is one-way Jira ⟶ Freshworks`
    - In the Web Dashboard:
      - Clicking on any breakdown badge (`X ok`, `X skip`, `X err`) or KPI tile opens the Migration Details Modal pre-filtered to that status.
@@ -98,6 +98,7 @@ A migration runs for one integration and uses that integration's Jira and Freshw
      - Custom JQL can be supplied to filter by creation date ranges, labels, components, or specific statuses.
    - **`FRESH_TO_JIRA`**:
      - Default query: `department_id:{freshDepartmentId}`. **Known defect (JFSHD-196):** Freshservice rejects this parameter on its ticket listing with HTTP 400 (checked live 2026-12-16), so the dry run and the migration of a rule with a department fail, also when `department_id:123` is typed as the query. Until it is fixed, enter the query in parentheses, `(department_id:123)`: it goes to `/api/v2/tickets/filter`, which accepts it.
+     - On Freshdesk: `company_id:{freshCompanyId}` for a rule with a company, which lists only the tickets of that company (100 per page, at most 300 pages; also when typed as the query). Freshdesk has no listing parameter for a product, group or ticket type: such a rule reads every ticket in its listing, and tickets outside the rule are reported as skipped.
      - Custom expressions use the selected platform's filter endpoint. Invalid queries and unsupported endpoints fail without falling back to an unfiltered listing. A string such as `updated_since=...` is not parsed as a listing parameter. Freshdesk filtered searches are limited to 300 results; narrow the query if it exceeds this limit. The unfiltered listing reads 100 tickets per page on both products. On Freshdesk it is limited to 300 pages (30,000 tickets) and fails if another page would be required. Freshservice has no such limit, but its API reference advises against page numbers over 500 (50,000 tickets). Provider workspace, visibility, archive and indexing restrictions still apply.
 
 ---
@@ -146,7 +147,7 @@ Executes a read-only query against the target platform to calculate the total ma
 
 Each preview item has `alreadySynced`: `true` when a sync link already exists for the record (connection-scoped lookup, read-only). The dashboard shows it as "Already Linked" or "Ready to Sync". An unknown integration returns `404`.
 
-For Freshworks tickets without a definitive total from the API, the dry run counts at most 100 pages; if the cap is hit it returns the count so far with `"totalCapped": true` (shown with a `+` in the dashboard: `10000+` for the unfiltered listing, which reads 100 tickets per page, and `3000+` for a department listing, which reads 30).
+For Freshworks tickets without a definitive total from the API, the dry run counts at most 100 pages; if the cap is hit it returns the count so far with `"totalCapped": true` (shown with a `+` in the dashboard: `10000+` for the unfiltered and the company listing, which read 100 tickets per page, and `3000+` for a department listing, which reads 30).
 
 ### 2.2. Start Migration Task
 Initializes and launches a background migration job.
@@ -369,7 +370,7 @@ Rules can be kept in Git and applied to an instance (JFSHD-165). `POST /api/inte
 * **Connections by name**: the export names each rule's connections (`jiraConnectionName`, `freshConnectionName`), and apply assigns the connection of that name and type. Give the connections of both instances the same names, each name used by one connection of its type. A rule without a name keeps its connections; a new rule then has none.
 * **Whole rules**: each rule is built from the file alone, so a setting the file leaves out takes its default, not the stored value. Edit an exported file rather than writing partial rules.
 * **What apply never does**: delete a rule missing from the file, enable or disable a rule (the file's `enabled` is ignored and a new rule is created disabled; enable it on the instance after review), or write to Jira or Freshworks.
-* **Site-specific values**: mappings are copied as they are. Custom field ids (`customfield_10050`, `cf_jira_key`), Jira account ids, Freshworks agent, group and department ids, ticket types and Jira status and priority names must be the same on both instances. When staging and production use different sites, check that these match, or keep one file per instance; the [rule preview](sync-engine.md#rule-preview-dry-run) on the target shows what a rule would write before it is enabled.
+* **Site-specific values**: mappings are copied as they are. Custom field ids (`customfield_10050`, `cf_jira_key`), Jira account ids, Freshworks agent, group, department, company and product ids, ticket types and Jira status and priority names must be the same on both instances. When staging and production use different sites, check that these match, or keep one file per instance; the [rule preview](sync-engine.md#rule-preview-dry-run) on the target shows what a rule would write before it is enabled.
 
 Workflow, staging → Git → production:
 
