@@ -156,11 +156,14 @@ function jiraKind(field: CreateMetaFieldLike): JiraKind {
   return 'other';
 }
 
+/** A multi select in the Freshdesk and in the Freshservice field catalogue (JFSHD-205). */
+const FRESH_MULTI_SELECT_TYPES = ['custom_multi_select', 'custom_multi_select_dropdown'];
+
 /**
  * Freshworks custom field types auto-map knows. The Freshdesk admin ticket field API lists `custom_date` and
  * `custom_multi_select` among its types (checked on a sandbox, JFSHD-106; multi select depends on the plan).
  */
-const KNOWN_FRESH_TYPES = ['custom_text', 'custom_number', 'custom_decimal', 'custom_dropdown', 'custom_paragraph', 'custom_date', 'custom_multi_select'];
+const KNOWN_FRESH_TYPES = ['custom_text', 'custom_number', 'custom_decimal', 'custom_dropdown', 'custom_paragraph', 'custom_date', ...FRESH_MULTI_SELECT_TYPES];
 
 function groupBy<T>(items: T[], key: (item: T) => string): Map<string, T[]> {
   const groups = new Map<string, T[]>();
@@ -230,7 +233,7 @@ export function suggestFieldMappings(
     } else if (kind === 'select' && freshType === 'custom_dropdown') {
       const valueMapping = buildValueMapping(jira, fresh, skipped);
       mappings.push({ ...base, direction, ...(valueMapping.length ? { valueMapping } : {}), reason: `Select to dropdown with the same name "${jira.name}"` });
-    } else if (kind === 'multiselect' && freshType === 'custom_multi_select') {
+    } else if (kind === 'multiselect' && FRESH_MULTI_SELECT_TYPES.includes(freshType)) {
       const valueMapping = buildValueMapping(jira, fresh, skipped);
       mappings.push({ ...base, direction, ...(valueMapping.length ? { valueMapping } : {}), reason: `Multi select fields with the same name "${jira.name}"` });
     } else if (kind === 'multiselect' && freshType === 'custom_dropdown') {

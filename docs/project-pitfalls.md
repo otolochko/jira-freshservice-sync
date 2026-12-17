@@ -911,7 +911,7 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
   from Freshworks stay (§36).
 - **Proposals and warnings:** helpers that propose mappings (the wizard's auto-map in
   `src/services/setup/autoMapping.ts`, templates, importers) propose only pairs the engine writes in the proposed
-  direction. Auto-map proposes text, number, single select, paragraph and date pairs in the rule direction, a Jira multi
+  direction. Auto-map proposes text, number, single select, multi select, paragraph and date pairs in the rule direction, a Jira multi
   select with a Freshworks dropdown Freshworks → Jira only (Jira → Freshworks would write a list into one dropdown), and
   skips date-time, user and cascading fields. The rule editor warns about types written only in part (§32).
 - **Why:** Jira Cloud REST v3 rejects raw strings for selects, user pickers, paragraphs (ADF), labels with spaces,
@@ -927,7 +927,7 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
   are still dropped by `validateFieldsAgainstEditMeta` (§15.2 of Sync Engine), although Jira Cloud may accept some of
   them. Of the Freshworks field types auto-map uses, `custom_date` and `custom_multi_select` were checked against the
   Freshdesk admin ticket field API only (a multi select needs a plan that has it). Freshservice names a multi
-  select `custom_multi_select_dropdown`, so auto-map skips it and it must be mapped by hand (JFSHD-205).
+  select `custom_multi_select_dropdown`; auto-map treats both names as a multi select (JFSHD-205).
   A Jira number with a fraction mapped to a Freshservice `custom_number` fails the whole ticket update with HTTP 400
   until the Jira value is a whole number. A Jira change of only the upper levels of a dependent field leaves the lowest
   Jira value in place although Freshservice has reset it, because unchanged fields are not sent.

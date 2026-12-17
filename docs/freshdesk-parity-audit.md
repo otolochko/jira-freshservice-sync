@@ -75,7 +75,7 @@ results are in the Project Pitfalls sections named here:
 - **F24** (typed custom fields): text, paragraph, dropdown, date, number, multi-select and dependent fields were written
   in both directions and cleared from Jira, and the live runner's Freshworks to Jira checks saw no echo (§9; the runner
   does not cover dependent fields). The type strings differ, as the entry suspected: a multi-select is
-  `custom_multi_select_dropdown`, which auto-map skips (JFSHD-205), and a dependent field is `nested_field`. A date
+  `custom_multi_select_dropdown`, which auto-map now pairs too (JFSHD-205), and a dependent field is `nested_field`. A date
   field can hold a time, so its day could shift in a Jira date field; the connection now has a time zone of dates
   (JFSHD-206).
 - **F25** (native-editor inline images): images pasted into a description and a private note reached Jira with the same

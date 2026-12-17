@@ -831,7 +831,7 @@ The **Auto-map** button (Stages 4–6) needs both connections, the project key a
   | paragraph | `custom_paragraph` | rule direction (both ways is lossy: Jira formatting and images become text, [§9](project-pitfalls.md#9-freshworks--jira-field-values-are-shaped-by-the-jira-field-schema)) |
   | date | `custom_date` | rule direction |
   | single select | `custom_dropdown` | rule direction |
-  | multi select | `custom_multi_select` | rule direction |
+  | multi select | `custom_multi_select` (Freshdesk), `custom_multi_select_dropdown` (Freshservice) | rule direction |
   | multi select | `custom_dropdown` | Freshworks → Jira only (skipped for `JIRA_TO_FRESH` rules) |
   | anything else (date-time, user, cascading) | — | skipped, map manually |
 
