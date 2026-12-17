@@ -465,7 +465,7 @@ Maintains a registry of replicated file attachments between paired tickets to pr
 | `fresh_attachment_id`| `INTEGER`| `NULL` | `NULL` | Freshworks attachment identifier. |
 | `file_name` | `TEXT` | `NOT NULL` | *None* | Base file name (including extension). |
 | `file_size` | `INTEGER` | `NOT NULL` | *None* | File size in bytes. |
-| `file_hash` | `TEXT` | `NULL` | `NULL` | `NULL` also for the one-sided rows a manual link seeds for existing attachments (one provider id set). Lookup key for inline images: `inline:id:<data-id>` or `inline:sha:<SHA-256 of content>` (see [Sync Engine](sync-engine.md#11-inline-image-processing)); `NULL` for ordinary attachments. |
+| `file_hash` | `TEXT` | `NULL` | `NULL` | `NULL` also for the one-sided rows a manual link seeds for existing attachments (one provider id set). Lookup key for inline images: `inline:id:<data-id>` or `inline:sha:<SHA-256 of content>` (see [Sync Engine](sync-engine.md#11-inline-image-processing)); `NULL` for ordinary attachments. `oversize:jira:<Jira attachment id>`, `oversize:fresh:<Freshworks attachment id>` or `oversize:image:<key>` marks a file over a size limit that was seen and never transferred: a one-sided row (only one provider id set) that stops later passes from trying the file again ([Project Pitfalls §44](project-pitfalls.md#44-attachment-size-limits-count-the-files-of-one-note-an-oversized-file-is-skipped-once)). |
 | `created_at` | `DATETIME` | `NULL` | `CURRENT_TIMESTAMP` | Timestamp when attachment was recorded. |
 
 ---

@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
-import { downloadAttachment, pinnedLookup, publicAddress, resolvePublicAddress } from '../services/http/attachmentDownloader.js';
+import { assertAttachmentSize, downloadAttachment, isAttachmentTooLarge, pinnedLookup, publicAddress, resolvePublicAddress } from '../services/http/attachmentDownloader.js';
 import { InlineImageService } from '../services/sync/inlineImageService.js';
 
 const common = { baseUrl: 'https://tenant.freshservice.com', provider: 'fresh' as const, freshPlatform: 'freshservice' as const, authorization: 'Basic secret' };
@@ -139,6 +139,37 @@ test('size, compression, redirect loops and HTTP errors fail closed without leak
   const f = fixture(Array.from({ length: 6 }, () => ({ status: 302, location: '/api/v2/attachments/1' })));
   await assert.rejects(downloadAttachment({ ...common, url: '/api/v2/attachments/1', dependencies: f.dependencies }), /redirect/i);
   assert.equal(f.calls.length, 6);
+});
+
+test('a body over the cap reports the size limit, a transport failure does not', async () => {
+  const over = fixture([{ status: 200, body: Buffer.alloc(25 * 1024 * 1024 + 1) }]);
+  await assert.rejects(downloadAttachment({ ...common, url: '/api/v2/attachments/1', dependencies: over.dependencies }), /^Error: Attachment exceeds size limit \(25 MB\)$/);
+  const reset = { resolve: async () => [{ address: '8.8.8.8', family: 4 as const }], request: async () => { throw new Error('socket hang up'); } };
+  await assert.rejects(downloadAttachment({ ...common, url: '/api/v2/attachments/1', dependencies: reset }), /^Error: Attachment download failed$/);
+});
+
+test('isAttachmentTooLarge separates a size refusal from every other failure', () => {
+  const http = (status: number, data?: unknown) => Object.assign(new Error(`HTTP ${status}`), { response: { status, data } });
+  const sizeBody = { description: 'Validation failed', errors: [{ field: 'attachments', message: 'Total attachment(s) size is 41 MB, it should not exceed 40 MB', code: 'invalid_size' }] };
+  assert.equal(isAttachmentTooLarge(new Error('Attachment exceeds size limit (25 MB)')), true);
+  assert.equal(isAttachmentTooLarge(http(413, '<html>413 Request Entity Too Large</html>')), true);
+  assert.equal(isAttachmentTooLarge(http(400, sizeBody)), true);
+  assert.equal(isAttachmentTooLarge(http(400, { errors: [{ code: 'invalid_value' }, { code: 'invalid_size' }] })), true);
+  assert.equal(isAttachmentTooLarge(http(400, { errors: [{ field: 'body', code: 'invalid_value' }] })), false);
+  assert.equal(isAttachmentTooLarge(http(400, { errors: [] })), false);
+  assert.equal(isAttachmentTooLarge(http(400, 'invalid_size')), false);
+  assert.equal(isAttachmentTooLarge(http(400)), false);
+  assert.equal(isAttachmentTooLarge(http(422, sizeBody)), false);
+  assert.equal(isAttachmentTooLarge(http(500, sizeBody)), false);
+  assert.equal(isAttachmentTooLarge(new Error('Attachment download failed')), false);
+  for (const value of [undefined, null, 'Attachment exceeds size limit (25 MB)', {}]) assert.equal(isAttachmentTooLarge(value), false);
+});
+
+test('assertAttachmentSize rejects only a size above the cap', () => {
+  const cap = 25 * 1024 * 1024;
+  for (const size of [cap, 0, 1, undefined, null, 'text', NaN]) assert.doesNotThrow(() => assertAttachmentSize(size));
+  assert.throws(() => assertAttachmentSize(cap + 1), (error: Error) => error.message === 'Attachment exceeds size limit (25 MB)' && isAttachmentTooLarge(error));
+  assert.throws(() => assertAttachmentSize(String(cap + 1)), /Attachment exceeds size limit \(25 MB\)/);
 });
 
 test('inline image download and upload failures propagate without fallback or success', async () => {
@@ -408,10 +439,10 @@ test('downloadAttachment exercises real defaultDependencies.request over loopbac
     /Encoded attachment response rejected/
   );
 
-  // 5. Oversized response rejected by axios maxContentLength
+  // 5. Oversized response rejected by axios maxContentLength, reported as a size error and not as a transport failure
   await assert.rejects(
     downloadAttachment({ ...baseOpts, url: '/rest/api/3/attachment/content/4' }),
-    /Attachment download failed/
+    (error: Error) => /Attachment exceeds size limit \(25 MB\)/.test(error.message) && isAttachmentTooLarge(error)
   );
 });
 

@@ -7,6 +7,7 @@ import { BlockList, isIP } from 'node:net';
 const MAX_BYTES = 25 * 1024 * 1024;
 const MAX_REDIRECTS = 5;
 const TIMEOUT_MS = 30_000;
+const TOO_LARGE = `Attachment exceeds size limit (${MAX_BYTES / 1024 / 1024} MB)`;
 export type Address = { address: string; family: 4 | 6 };
 type Response = { status: number; location?: string; encoding?: string; body: Buffer };
 type Dependencies = {
@@ -125,6 +126,10 @@ const defaultDependencies: Dependencies = {
       const encoding = result.headers['content-encoding'];
       return { status: result.status, location: typeof location === 'string' ? location : undefined,
         encoding: typeof encoding === 'string' ? encoding : undefined, body: Buffer.from(result.data) };
+    } catch (err) {
+      // axios stops reading at the cap with a plain error; only its message tells it from a transport failure.
+      if (err instanceof Error && err.message.startsWith('maxContentLength size of')) throw new Error(TOO_LARGE);
+      throw err;
     } finally {
       httpAgent.destroy();
       httpsAgent.destroy();
@@ -167,6 +172,22 @@ export function isAttachmentPolicyRejection(err: unknown): boolean {
   return err instanceof Error && POLICY_REJECTIONS.has(err.message);
 }
 
+/** Throws the size-limit error for a file whose provider metadata already says it is over the cap, before any request. */
+export function assertAttachmentSize(size: unknown): void {
+  if (Number(size) > MAX_BYTES) throw new Error(TOO_LARGE);
+}
+
+/**
+ * True when a file is over a size limit, so repeating the transfer cannot succeed: the download cap, or a provider that
+ * refused the upload (HTTP 413, or HTTP 400 with the Freshworks error code `invalid_size`; Project Pitfalls §44).
+ */
+export function isAttachmentTooLarge(err: unknown): boolean {
+  if (err instanceof Error && err.message === TOO_LARGE) return true;
+  const response = (err as any)?.response;
+  return response?.status === 413 || (response?.status === 400 && Array.isArray(response.data?.errors) &&
+    response.data.errors.some((item: any) => item?.code === 'invalid_size'));
+}
+
 /** Download an attachment without disclosing credentials or allowing external DNS rebinding. */
 export async function downloadAttachment(options: {
   url: string; baseUrl: string; authorization: string; provider: 'jira' | 'fresh';
@@ -205,9 +226,9 @@ export async function downloadAttachment(options: {
     if (remaining <= 0) throw new Error('Attachment download timed out');
     let response: Response;
     try { response = await deps.request(url, sameOrigin && !inlineHop ? options.authorization : undefined, address, remaining); }
-    catch { throw new Error('Attachment download failed'); }
+    catch (err) { throw isAttachmentTooLarge(err) ? err : new Error('Attachment download failed'); }
     if (response.encoding && response.encoding.toLowerCase() !== 'identity') throw new Error('Encoded attachment response rejected');
-    if (response.body.length > MAX_BYTES) throw new Error('Attachment exceeds size limit');
+    if (response.body.length > MAX_BYTES) throw new Error(TOO_LARGE);
     if (response.status >= 300 && response.status < 400) {
       if (!response.location || redirects === MAX_REDIRECTS) throw new Error('Attachment redirect rejected');
       try { if (response.location.includes('\\')) throw new Error(); raw = response.location; url = new URL(raw, url); } catch { throw new Error('Invalid attachment redirect'); }

@@ -607,9 +607,9 @@ if (lastSent && now - lastSent < DEDUPE_MS) { // 120_000
 
 Attachment downloads share a bounded Axios transport. Only the configured provider origin receives its Basic authorization header; private/on-prem configured origins remain supported. External URLs must be HTTPS on the default port and match the supported Freshworks attachment hosts (including tenant regional attachment hosts), path-style S3 (`s3.amazonaws.com` or `s3.<region>.amazonaws.com`) with a Freshworks CDN bucket such as `cdn.freshservice.com` or a Freshworks data-center bucket (`euc|ind|aus|mec-cdn.freshdesk.com` / `.freshservice.com`) under `/data/helpdesk/attachments/`, or Atlassian media hosts. External downloads never receive provider credentials. Unknown hosts, URL user information and unsafe redirects fail closed.
 
-Every external redirect resolves and validates public DNS addresses and pins the selected address for the connection. Proxy environment variables are not used. Downloads allow at most five redirects, 25 MiB and 30 seconds total including DNS; encoded responses are rejected to avoid unbounded decompression. Errors omit signed URLs and credentials. A newly encountered CDN host needs explicit implementation review rather than a fallback fetch.
+Every external redirect resolves and validates public DNS addresses and pins the selected address for the connection. Proxy environment variables are not used. Downloads allow at most five redirects, 25 MiB and 30 seconds total including DNS; a file over the cap, whether announced by the provider's `size` or found while reading, fails with the one message `Attachment exceeds size limit (25 MB)` (a response aborted by the transport's `maxContentLength` is reported the same way), which the sync treats as a skipped file, not a failure ([Project Pitfalls §44](project-pitfalls.md#44-attachment-size-limits-count-the-files-of-one-note-an-oversized-file-is-skipped-once)); encoded responses are rejected to avoid unbounded decompression. Errors omit signed URLs and credentials. A newly encountered CDN host needs explicit implementation review rather than a fallback fetch.
 
-Inline-image download/upload failures propagate and leave the comment unsynchronized for retry. A partial multi-image attempt can leave an earlier uploaded attachment before a later failure; a retry may upload that earlier image again. Issue creation remains protected by durable creation intents.
+Inline-image download/upload failures other than a size limit propagate and leave the comment unsynchronized for retry. A partial multi-image attempt can leave an earlier uploaded attachment before a later failure; a retry may upload that earlier image again. Issue creation remains protected by durable creation intents.
 
 
 ## Freshworks attachment download policy
@@ -641,3 +641,15 @@ identity through both routes and metadata-based inline resolution with synthetic
 and an in-memory Jira upload sink. Images pasted into the native editor were checked by hand on
 Freshdesk (2026-11-26) and Freshservice (2026-12-16); their redirect chains differ
 ([Project Pitfalls §6](project-pitfalls.md)).
+
+### Attachment size limits of the providers
+
+The limit counts all files of one note (conversation), including the files already on it when a multipart `PUT` appends more; it is not a limit per ticket. Measured live on 2026-12-17 with throwaway tickets:
+
+| Product | Limit of one note | Refusal |
+|---|---|---|
+| Freshservice | 40 MB (exactly 40 MiB is accepted, 40.004 MiB is refused) | `POST` and `PUT` answer HTTP 400 `{"description":"Validation failed","errors":[{"field":"attachments","message":"Total attachment(s) size is 41 MB, it should not exceed 40 MB","code":"invalid_size"}]}` |
+| Freshdesk | The documentation says 20 MB; the tested account enforced 25 MB (24 MB accepted, 41 MB refused) | The same HTTP 400 with `invalid_size`. About 100 MB and more is refused by nginx with HTTP 413 and an HTML body |
+| Jira Cloud | Configured per site | HTTP 413 as documented; not measured |
+
+Sync Hub treats HTTP 413, and HTTP 400 with an `errors[].code` of `invalid_size`, as "file over a size limit" (`isAttachmentTooLarge`). Its own download cap of 25 MiB is shared by both products and both directions, so a Jira or Freshservice file over 25 MiB is not copied although a Freshservice note would take up to 40 MB. What the sync does with such a file: [Project Pitfalls §44](project-pitfalls.md#44-attachment-size-limits-count-the-files-of-one-note-an-oversized-file-is-skipped-once).

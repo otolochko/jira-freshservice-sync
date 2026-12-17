@@ -8,6 +8,7 @@ import { deliverSideEffect, recoveryAttachmentFilename, sideEffectKey, throwSide
 import { AmbiguousMediaError, collectAdfMedia, comparableFilename, isTransientError, resolveJiraMediaAttachments } from './inlineMediaEmbedding.js';
 import { isJiraCommentInternal } from './commentSync.js';
 import { classifySyncError } from '../queue/errorClassifier.js';
+import { assertAttachmentSize, isAttachmentTooLarge } from '../http/attachmentDownloader.js';
 import { completeEffect, effectIdentity, escapeHtml, itemFailure, requireMarkerlessTargetBot } from './sideEffectHelpers.js';
 
 /** Attachment transfer in both directions and the inline-image registry. */
@@ -17,6 +18,23 @@ const FRESH_INLINE_EFFECT = 'INLINE_FRESH_TO_JIRA';
 const inlineIdKey = (id: number) => `inline:id:${id}`;
 const INLINE_HASH_PREFIX = 'inline:sha:';
 const REGULAR_HASH_PREFIX = 'regular:sha:';
+
+/** `file_hash` of the ledger row of a file over a size limit: seen, never transferred. */
+const oversizeKey = (source: 'jira' | 'fresh' | 'image', id: string | number) => `oversize:${source}:${id}`;
+
+/**
+ * A file over a size limit can never be delivered, so it is recorded as seen (a one-sided ledger row, which no later
+ * pass tries again) with one SKIPPED entry instead of a failure on every pass (Project Pitfalls §44).
+ */
+function skipOversized(
+  db: AppDatabase, syncLinkId: string, row: { key: string; jiraId?: string; freshId?: number; filename: string; size: number },
+  log: Pick<SyncLog, 'integrationId' | 'jiraKey' | 'freshId' | 'triggerSource'>, outcome: string, error: unknown
+): void {
+  if (db.isAttachmentSynced(syncLinkId, row.filename, row.size, row.key)) return;
+  db.recordSyncedAttachment(syncLinkId, row.jiraId ?? null, row.freshId ?? null, row.filename, row.size, row.key);
+  db.addLog({ id: crypto.randomUUID(), ...log, action: 'SYNC_ATTACHMENTS', status: 'SKIPPED',
+    message: `${outcome}: ${classifySyncError(error).sanitizedMessage}` });
+}
 
 async function deliverFreshAttachment(
   db: AppDatabase, jira: JiraClient, jiraKey: string, identity: ReturnType<typeof effectIdentity>,
@@ -40,8 +58,14 @@ async function deliverFreshAttachment(
   return { id: String(attachment.id), filename: identity.marker };
 }
 
-/** Inline images share the Freshworks attachment identity whenever provider metadata confirms it. */
-export function inlineImageRegistry(db: AppDatabase, syncLinkId: string, integrationId: string): InlineImageRegistry {
+/**
+ * Inline images share the Freshworks attachment identity whenever provider metadata confirms it. `source` is the ticket
+ * and the trigger of the run, for its log entries.
+ */
+export function inlineImageRegistry(
+  db: AppDatabase, syncLinkId: string, integrationId: string, source: Required<Pick<SyncLog, 'freshId' | 'triggerSource'>>
+): InlineImageRegistry {
+  const imageOversizeKey = (imageKey: string, freshId?: number) => freshId ? oversizeKey('fresh', freshId) : oversizeKey('image', imageKey);
   const effect = (key: string, freshId?: number) => {
     const legacy = effectIdentity(FRESH_INLINE_EFFECT, integrationId, syncLinkId, key);
     return freshId && !db.getSideEffectIntent(sideEffectKey(legacy))
@@ -84,7 +108,12 @@ export function inlineImageRegistry(db: AppDatabase, syncLinkId: string, integra
       db.recordSyncedAttachment(syncLinkId, jiraAttachmentId, sourceId ?? null, filename, size, key);
       const identity = effect(key, sourceId);
       db.completeSideEffectIntent(sideEffectKey(identity));
-    }
+    },
+    oversized: (imageKey, jiraKey, error, freshId) => skipOversized(db, syncLinkId,
+      { key: imageOversizeKey(imageKey, freshId), freshId, filename: 'inline image', size: 0 },
+      { integrationId, jiraKey, ...source },
+      `Freshworks inline image${freshId ? ` ${freshId}` : ''} not copied to Jira ${jiraKey}, "[Image omitted]" written instead`, error),
+    isOversized: (imageKey, freshId) => db.isAttachmentSynced(syncLinkId, '', 0, imageOversizeKey(imageKey, freshId))
   };
 }
 
@@ -131,6 +160,7 @@ export async function syncFreshAttachmentsToJira(
       const priorIntent = db.getSideEffectIntent(sideEffectKey(identity));
       const download = async () => {
         if (typeof downloadUrl !== 'string' || !downloadUrl) throw new Error('Freshworks attachment has no download URL');
+        assertAttachmentSize(fileSize);
         return freshClient.downloadAttachment(downloadUrl);
       };
       const freshId = Number(att.id);
@@ -166,7 +196,13 @@ export async function syncFreshAttachmentsToJira(
           : `Synced Freshworks attachment ${att.id} to Jira ${jiraKey}` });
       completeEffect(db, FRESH_ATTACHMENT_EFFECT, integration.id, syncLinkId, att.id);
 
-    } catch (error) { itemFailure(db, failures, error, 'SYNC_ATTACHMENTS', syncLinkId, att.id); }
+    } catch (error) {
+      if (!isAttachmentTooLarge(error)) { itemFailure(db, failures, error, 'SYNC_ATTACHMENTS', syncLinkId, att.id); continue; }
+      const filename = att.name || att.file_name || 'attachment';
+      skipOversized(db, syncLinkId, { key: oversizeKey('fresh', att.id), freshId: att.id, filename, size: Number(att.size) || 0 },
+        { integrationId: integration.id, jiraKey, freshId: freshTicket.id, triggerSource },
+        `Freshworks attachment ${att.id} "${filename}" not copied to Jira ${jiraKey}`, error);
+    }
   }
   throwSideEffectFailures(failures);
 }
@@ -339,7 +375,8 @@ export async function syncJiraAttachmentsToFresh(
  * Transfers one Jira attachment to Freshworks as a private note and records it with the Freshworks attachment id
  * and the `inline:sha:` content hash. That hash is the key under which an image of the same content, coming back
  * inside a Freshworks description, resolves to this Jira attachment instead of being uploaded again.
- * Returns the Freshworks attachment id, or null when it is unknown (a recovered note whose listing carries no attachments).
+ * Returns the Freshworks attachment id, or null when it is unknown (a recovered note whose listing carries no attachments)
+ * or the file is over a size limit (then it is recorded once by skipOversized and never tried again).
  */
 export async function transferJiraAttachmentToFresh(
   db: AppDatabase,
@@ -352,7 +389,10 @@ export async function transferJiraAttachmentToFresh(
   att: JiraAttachment,
   triggerSource: SyncLog['triggerSource'] = 'POLLING'
 ): Promise<number | null> {
+  const oversize = oversizeKey('jira', att.id);
+  if (db.isAttachmentSynced(syncLinkId, att.filename, att.size, oversize)) return null;
   let fileBuffer: Buffer | undefined;
+  let tooLarge: unknown;
   const identity = effectIdentity('ATTACHMENT_JIRA_TO_FRESH', integration.id, syncLinkId, att.id);
   const result = await deliverSideEffect({ db, identity,
     find: async () => (await freshClient.getConversations(freshTicketId)).filter(item =>
@@ -360,13 +400,20 @@ export async function transferJiraAttachmentToFresh(
     prepare: async () => {
       requireMarkerlessTargetBot(db, integration, 'FRESH');
       if (!att.content) throw new Error('Jira attachment has no download URL');
+      assertAttachmentSize(att.size);
       fileBuffer = await jiraClient.downloadAttachment(att.content);
     },
     create: async () => {
       return freshClient.addAttachmentAsNote(freshTicketId, att.filename, fileBuffer!,
         `Attachment from Jira: ${escapeHtml(att.filename)}${integration.technicalSignaturesEnabled === false ? '' : `<br/>${identity.marker}`}`);
     }
-  });
+  }).catch((error: unknown) => { if (!isAttachmentTooLarge(error)) throw error; tooLarge = error; });
+  if (tooLarge) {
+    skipOversized(db, syncLinkId, { key: oversize, jiraId: att.id, filename: att.filename, size: att.size },
+      { integrationId: integration.id, jiraKey, freshId: freshTicketId, triggerSource },
+      `Jira attachment ${att.id} "${att.filename}" not copied to Freshworks #${freshTicketId}`, tooLarge);
+    return null;
+  }
   const noteAttachments: any[] = (result?.conversation ?? result)?.attachments ?? [];
   const named = noteAttachments.filter(item => comparableFilename(String(item?.name ?? '')) === comparableFilename(att.filename));
   const freshAttachmentId = Number((noteAttachments.length === 1 ? noteAttachments[0] : named.length === 1 ? named[0] : undefined)?.id);

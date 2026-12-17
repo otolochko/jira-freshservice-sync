@@ -164,10 +164,10 @@ test('one rejected Jira attachment does not block later attachments or tasks; re
   f.jiraAttachments.push({ id: 'bad', filename: 'bad.pdf', size: 1, content: 'x' }, { id: 'good', filename: 'good.pdf', size: 1, content: 'y' });
   const original = f.fresh.addAttachmentAsNote;
   let reject = true;
-  f.fresh.addAttachmentAsNote = async (...args: any[]) => { if (args[1] === 'bad.pdf' && reject) throw httpError(413); return original(...args); };
+  f.fresh.addAttachmentAsNote = async (...args: any[]) => { if (args[1] === 'bad.pdf' && reject) throw httpError(422); return original(...args); };
   const parent = { fields: { subtasks: [{ key: 'P-2', fields: { summary: 'Task', description: null, status: { name: 'Done' } } }] } };
   const deliver = () => f.engine.syncJiraResources(parent, 'P-1', 1, 'pair', f.jira, f.fresh, f.rule);
-  await assert.rejects(deliver(), error => (error as any).response.status === 413);
+  await assert.rejects(deliver(), error => (error as any).response.status === 422);
   assert.equal(f.calls.freshAttachments, 1);
   assert.equal(f.calls.freshTasks, 1);
   reject = false;
@@ -187,6 +187,101 @@ test('one rejected Fresh attachment does not block later attachments or tasks', 
   assert.equal(f.calls.jiraAttachments, 1);
   assert.equal(f.calls.jiraTasks, 1);
 });
+
+const OVER_CAP = 25 * 1024 * 1024 + 1;
+const invalidSize = httpError(400);
+(invalidSize as any).response.data = { description: 'Validation failed', errors: [{ field: 'attachments', message: 'Total attachment(s) size is 41 MB, it should not exceed 40 MB', code: 'invalid_size' }] };
+const otherBadRequest = httpError(400);
+(otherBadRequest as any).response.data = { description: 'Validation failed', errors: [{ field: 'attachments', message: 'is invalid', code: 'invalid_value' }] };
+
+/** Standalone attachment pass of one direction: a big file and a normal file, with counters for every request. */
+function attachmentPass(t: TestContext, direction: 'JIRA_TO_FRESH' | 'FRESH_TO_JIRA', bigSize = OVER_CAP) {
+  const f = fixture(t);
+  f.rule.syncComments = false; f.rule.syncInternalNotes = false;
+  const downloads: string[] = [];
+  const uploads: string[] = [];
+  const toJira = direction === 'FRESH_TO_JIRA';
+  const ticket = { id: 1, attachments: [{ id: 11, name: 'big.zip', size: bigSize, attachment_url: 'https://fresh.invalid/big' },
+    { id: 12, name: 'ok.pdf', size: 4, attachment_url: 'https://fresh.invalid/ok' }] };
+  if (!toJira) f.jiraAttachments.push({ id: 'big', filename: 'big.zip', size: bigSize, content: 'https://jira.invalid/big' },
+    { id: 'ok', filename: 'ok.pdf', size: 4, content: 'https://jira.invalid/ok' });
+  f.jira.downloadAttachment = async (url: string) => { downloads.push(url); return Buffer.from('file'); };
+  f.fresh.downloadAttachment = async (url: string) => { downloads.push(url); return Buffer.from('file'); };
+  const refuse: { error?: unknown } = {};
+  const upload = (original: (...args: any[]) => Promise<any>) => async (...args: any[]) => {
+    const name = String(args[1]);
+    uploads.push(name);
+    if (name.startsWith('big') && refuse.error) throw refuse.error;
+    return original(...args);
+  };
+  f.jira.addAttachment = upload(f.jira.addAttachment);
+  f.fresh.addAttachmentAsNote = upload(f.fresh.addAttachmentAsNote);
+  const run = () => toJira ? f.engine.syncFreshAttachmentsToJira(ticket, 'P-1', 'pair', f.jira, f.fresh, f.rule)
+    : f.engine.syncJiraAttachmentsToFresh('P-1', 1, 'pair', f.jira, f.fresh, f.rule);
+  const logs = (status: string) => f.db.getLogs(100, 0, status).filter(log => log.action === 'SYNC_ATTACHMENTS');
+  const delivered = () => toJira ? f.calls.jiraAttachments : f.calls.freshAttachments;
+  return { f, run, downloads, uploads, refuse, logs, delivered, toJira, key: toJira ? 'oversize:fresh:11' : 'oversize:jira:big' };
+}
+
+for (const direction of ['JIRA_TO_FRESH', 'FRESH_TO_JIRA'] as const) {
+  test(`${direction} attachment over the download cap by metadata is skipped once and does not fail the pass`, async t => {
+    const p = attachmentPass(t, direction);
+    await p.run();
+    assert.deepEqual(p.downloads, [p.toJira ? 'https://fresh.invalid/ok' : 'https://jira.invalid/ok'], 'the big file is never downloaded');
+    assert.equal(p.uploads.length, 1, 'the big file is never uploaded');
+    assert.equal(p.delivered(), 1, 'the normal file of the same pass is delivered');
+    assert.equal(p.logs('SKIPPED').length, 1);
+    assert.match(p.logs('SKIPPED')[0].message, /big\.zip.*Attachment exceeds size limit \(25 MB\)/);
+    assert.equal(p.logs('FAILED').length, 0);
+    assert.equal(pending(p.f.db), 0);
+    assert.equal(p.f.db.isAttachmentSynced('pair', 'big.zip', OVER_CAP, p.key), true, 'one-sided ledger row');
+
+    await p.run();
+    assert.equal(p.downloads.length, 1);
+    assert.equal(p.uploads.length, 1);
+    assert.equal(p.logs('SKIPPED').length, 1, 'a later pass logs nothing again');
+    assert.equal(p.logs('FAILED').length, 0);
+  });
+}
+
+const refusals: Array<[string, 'JIRA_TO_FRESH' | 'FRESH_TO_JIRA', unknown]> = [
+  ['HTTP 413', 'JIRA_TO_FRESH', httpError(413)], ['HTTP 400 invalid_size', 'JIRA_TO_FRESH', invalidSize],
+  ['HTTP 413', 'FRESH_TO_JIRA', httpError(413)]
+];
+for (const [label, direction, error] of refusals) {
+  test(`${direction} attachment refused by the provider with ${label} is skipped once, never retried and does not fail the pass`, async t => {
+    const p = attachmentPass(t, direction, 1000);
+    p.refuse.error = error;
+    await p.run();
+    assert.equal(p.uploads.filter(name => name.startsWith('big')).length, 1);
+    assert.equal(p.delivered(), 1, 'the normal file of the same pass is delivered');
+    assert.equal(p.logs('SKIPPED').length, 1);
+    assert.match(p.logs('SKIPPED')[0].message, /big\.zip/);
+    assert.equal(p.logs('FAILED').length, 0);
+    assert.equal(pending(p.f.db), 0);
+    assert.equal(p.f.db.isAttachmentSynced('pair', 'big.zip', 1000, p.key), true);
+
+    await p.run();
+    assert.equal(p.uploads.filter(name => name.startsWith('big')).length, 1, 'one upload attempt over two passes');
+    assert.equal(p.uploads.length, 2);
+    assert.equal(p.logs('SKIPPED').length, 1);
+    assert.equal(p.logs('FAILED').length, 0);
+  });
+}
+
+for (const direction of ['JIRA_TO_FRESH', 'FRESH_TO_JIRA'] as const) {
+  test(`${direction} attachment refused with HTTP 400 and another error code still fails the pass`, async t => {
+    const p = attachmentPass(t, direction, 1000);
+    p.refuse.error = otherBadRequest;
+    await assert.rejects(p.run(), error => (error as any).response.status === 400);
+    assert.equal(p.delivered(), 1, 'the normal file is still delivered');
+    assert.equal(p.logs('FAILED').length, 1);
+    assert.equal(p.logs('SKIPPED').length, 0);
+    assert.equal(p.f.db.isAttachmentSynced('pair', 'big.zip', 1000, p.key), false);
+    await assert.rejects(p.run());
+    assert.equal(p.uploads.filter(name => name.startsWith('big')).length, 2, 'the next pass tries again');
+  });
+}
 
 test('aggregated failures preserve 429 Retry-After and authentication classification', async () => {
   const rateLimit = httpError(429, { 'retry-after': '173' });
@@ -278,7 +373,7 @@ test('inline upload accepted before registry record failure recovers the same at
   const service = new InlineImageService();
   failOnce(f.db, 'recordSyncedAttachment');
   const deliver = () => service.processFreshHtmlImagesForJira('<p>Image <img src="https://fresh.invalid/image"></p>',
-    'P-1', f.jira, f.fresh, inlineImageRegistry(f.db, 'pair', 'i'));
+    'P-1', f.jira, f.fresh, inlineImageRegistry(f.db, 'pair', 'i', { freshId: 1, triggerSource: 'POLLING' }));
   await assert.rejects(deliver(), /local ledger unavailable/);
   assert.equal(pending(f.db), 1);
   await f.engine.syncJiraAttachmentsToFresh('P-1', 1, 'pair', f.jira, f.fresh, f.rule);

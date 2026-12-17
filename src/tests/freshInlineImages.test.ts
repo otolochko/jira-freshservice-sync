@@ -31,7 +31,17 @@ test('resolves media-id labels through the filename map and escapes attributes',
     + '<p><img src="https://acme.freshservice.com/helpdesk/attachments/8" alt="a&amp;b&quot;.png"></p>');
 });
 
-function fixture(t: TestContext, platform: 'freshservice' | 'freshdesk' = 'freshservice', filename = 'Shot 1.png') {
+/** What a Freshworks fake answers to a note request: a status, or a status with its response body. */
+type Refusal = number | { status: number; data?: unknown };
+type NoteRequest = { kind: 'POST' | 'PUT'; files: string[] };
+
+/**
+ * `images` replaces the single image of the comment (each Jira attachment is 900 + its index; `size` is the size Jira reports
+ * and the size the Freshworks fake counts); `limit` makes the fake refuse a note whose files, those already on it included,
+ * add up to more than that many bytes, as Freshworks does with HTTP 400 `invalid_size`.
+ */
+function fixture(t: TestContext, platform: 'freshservice' | 'freshdesk' = 'freshservice', filename = 'Shot 1.png',
+  options: { images?: Array<{ name: string; size?: number }>; limit?: number } = {}) {
   const db = new AppDatabase(':memory:');
   t.after(() => db.close());
   const rule: any = { id: 'i', name: 'i', enabled: true, jiraProjectKey: 'P', jiraIssueType: 'Task', direction: 'BIDIRECTIONAL', conflictResolution: 'LAST_WINS',
@@ -40,11 +50,12 @@ function fixture(t: TestContext, platform: 'freshservice' | 'freshdesk' = 'fresh
   db.saveSyncLink({ id: 'pair', integrationId: 'i', jiraIssueId: '1', jiraIssueKey: 'P-1', freshTicketId: 1 } as any);
   db.getJiraConnectionConfig = () => ({ serviceAccountId: 'jira-bot' }) as any;
   db.getFreshConnectionConfig = () => ({ serviceAgentId: 77 }) as any;
+  const images = options.images ?? [{ name: filename, size: 3 }];
   const comment = (text: string) => ({ id: '10', author: { accountId: 'human', displayName: 'Human' },
     properties: [{ key: 'sd.public.comment', value: { internal: false } }],
     body: { type: 'doc', version: 1, content: [
       { type: 'paragraph', content: [{ type: 'text', text }] },
-      { type: 'mediaSingle', content: [{ type: 'media', attrs: { type: 'file', id: 'uuid-1', alt: filename } }] }] } });
+      ...images.map((image, i) => ({ type: 'mediaSingle', content: [{ type: 'media', attrs: { type: 'file', id: `uuid-${i + 1}`, alt: image.name } }] }))] } });
   const plain = (text: string) => ({ ...comment(text), body: { type: 'doc', version: 1, content: [{ type: 'paragraph', content: [{ type: 'text', text }] }] } });
   const jiraComments = [comment('first')];
   const conversations: any[] = [];
@@ -58,25 +69,49 @@ function fixture(t: TestContext, platform: 'freshservice' | 'freshdesk' = 'fresh
   let listing = async () => conversations;
   let stored = (name: string) => name.replace(/ /g, '_');
   let bareResponse = false;
+  let refuse: (request: NoteRequest) => Refusal | undefined = () => undefined;
+  const requests: NoteRequest[] = [];
+  const downloads: string[] = [];
+  const fileSizes = new Map<number, number>();
+  const sizeOf = (name: string) => images.find(image => image.name === name)?.size ?? 0;
   const jira: any = {
     getComments: async () => jiraComments,
-    getIssue: async () => ({ fields: { attachment: [{ id: '900', filename, size: 3, content: 'https://jira/att/900' }] } }),
-    downloadAttachment: async () => Buffer.from('png')
+    getIssue: async () => ({ fields: { attachment: images.map((image, i) => ({ id: String(900 + i), filename: image.name, size: image.size ?? 3, content: `https://jira/att/${900 + i}` })) } }),
+    downloadAttachment: async (url: string) => { downloads.push(url); return Buffer.from(options.images ? `png:${url}` : 'png'); }
+  };
+  /** Records the request, then refuses it the way Freshworks does: by the test's rule, or by the limit on all files of the note. */
+  const admit = (kind: 'POST' | 'PUT', files: any[], onNote: any[] = []) => {
+    const request = { kind, files: files.map(file => file.filename as string) };
+    requests.push(request);
+    const forced = refuse(request);
+    const total = [...onNote.map(file => fileSizes.get(Number(file.id)) ?? 0), ...request.files.map(sizeOf)].reduce((sum, size) => sum + size, 0);
+    const spec = forced ?? (options.limit && request.files.length && total > options.limit ? 400 : undefined);
+    if (spec === undefined) return;
+    const { status, data } = typeof spec === 'number' ? { status: spec, data: undefined } : spec;
+    const limitMb = Math.round((options.limit ?? 0) / 1_000_000);
+    throw Object.assign(new Error(`Request failed with status code ${status}`), { response: { status, data: data ??
+      (status === 400 && forced === undefined ? { description: 'Validation failed', errors: [{ field: 'attachments', code: 'invalid_size',
+        message: `Total attachment(s) size is ${Math.ceil(total / 1_000_000)} MB, it should not exceed ${limitMb} MB` }] }
+        : status === 413 ? '<html><body><h1>413 Request Entity Too Large</h1></body></html>' : undefined) } });
   };
   const attachmentClient = new FreshClient({ platform, domain: `acme.${platform}.com`, apiKey: 'test-key' });
   const freshClient: any = {
     getConversations: () => listing(),
     addNote: async (_t: number, noteBody: string, isPrivate: boolean, files: any[]) => {
+      admit('POST', files);
       uploaded.push(...files.map(f => f.filename));
       const n = { id: 501 + conversations.length, body: noteBody, private: isPrivate, user_id: 77, attachments: files.map((f, i) => ({ id: 60 + uploaded.length - files.length + i, name: f.filename.replace(/ /g, '_') })) };
+      n.attachments.forEach((file, i) => fileSizes.set(file.id, sizeOf(files[i].filename)));
       created.push(noteBody); conversations.push(n); return n;
     },
     updateNote: async (id: number, noteBody: string, files: any[] = []) => {
+      admit('PUT', files, conversations.find(c => c.id === id)?.attachments);
       if (files.length) multipartAttempts++;
       if (failUpdate && (files.length || !failFilesOnly)) throw Object.assign(new Error('boom'), { response: { status: failUpdate } });
       const n = conversations.find(c => c.id === id);
       if (!files.length) { updates.push({ id, body: noteBody }); n.body = noteBody; return; }
       // Freshdesk appends the files of a multipart update to the note and returns the whole conversation.
+      files.forEach((f, i) => fileSizes.set(60 + uploaded.length + i, sizeOf(f.filename)));
       n.attachments.push(...files.map((f, i) => ({ id: 60 + uploaded.length + i, name: stored(f.filename) })));
       uploaded.push(...files.map(f => f.filename));
       attached.push({ id, body: noteBody, files: files.map(f => f.filename) }); n.body = noteBody;
@@ -85,7 +120,9 @@ function fixture(t: TestContext, platform: 'freshservice' | 'freshdesk' = 'fresh
     getAttachmentPageUrl: (id: number) => attachmentClient.getAttachmentPageUrl(id)
   };
   const engine: any = new SyncEngine(db);
-  return { db, rule, jiraComments, conversations, updates, attached, created, uploaded, comment, plain, setFailUpdate: (v: boolean, status = 500, filesOnly = false) => { failUpdate = v ? status : 0; failFilesOnly = filesOnly; },
+  return { db, rule, jiraComments, conversations, updates, attached, created, uploaded, comment, plain, requests, downloads,
+    setRefuse: (v: (request: NoteRequest) => Refusal | undefined) => { refuse = v; },
+    setFailUpdate: (v: boolean, status = 500, filesOnly = false) => { failUpdate = v ? status : 0; failFilesOnly = filesOnly; },
     multipartAttempts: () => multipartAttempts,
     setListing: (v?: () => Promise<any[]>) => { listing = v ?? (async () => conversations); },
     intents: () => (db as any).db.prepare('SELECT COUNT(*) AS n FROM side_effect_intents').get().n as number,
@@ -797,3 +834,296 @@ test('Freshdesk: an unverifiable note after the upload does not get the file ref
   assert.equal(f.updates.length, 0);
   assert.doesNotMatch(note.body, /helpdesk\/attachments/);
 });
+
+// Size limits (JFSHD-192): Freshworks counts ALL files of one note, those already on it included. Freshservice allows
+// 40 MB, Freshdesk 20 to 25 MB; a request over the limit answers HTTP 400 `invalid_size` (nginx HTTP 413 far above it).
+const MB = 1_000_000;
+const OVER_CAP = 25 * 1024 * 1024 + 1;
+const limits = { freshservice: { limit: 40 * MB, size: 15 * MB }, freshdesk: { limit: 25 * MB, size: 10 * MB } } as const;
+const platforms = ['freshdesk', 'freshservice'] as const;
+const tag = (platform: string, id: number, name: string) => `<img src="https://acme.${platform}.com/helpdesk/attachments/${id}" alt="${name}">`;
+const sent = (f: ReturnType<typeof fixture>) => f.requests.map(request => `${request.kind}:${request.files.join('+')}`);
+const skippedLogs = (f: ReturnType<typeof fixture>) => f.db.getLogs(100, 0, 'SKIPPED').map(log => log.message);
+const failedLogs = (f: ReturnType<typeof fixture>) => f.db.getLogs(100, 0, 'FAILED').length;
+const abcImages = (size: number) => ['a.png', 'b.png', 'c.png'].map(name => ({ name, size }));
+const crashOnce = (f: ReturnType<typeof fixture>) => {
+  const original = f.db.recordSyncedComment.bind(f.db);
+  f.db.recordSyncedComment = () => { f.db.recordSyncedComment = original; throw new Error('process died'); };
+};
+
+for (const platform of platforms) for (const status of [400, 413, 422]) {
+  test(`${platform}: a new comment whose only image Freshworks refuses (HTTP ${status}) is delivered with the placeholder, once`, async t => {
+    const f = fixture(t, platform, 'Shot 1.png', { images: [{ name: 'Shot 1.png', size: 15 * MB }], limit: status === 400 ? 10 * MB : undefined });
+    if (status !== 400) f.setRefuse(request => request.files.length ? status : undefined);
+    f.jiraComments[0] = f.comment('first text');
+    await f.run();
+    assert.equal(f.conversations.length, 1, 'exactly one note');
+    assert.equal(f.created.length, 1);
+    const [note] = f.conversations;
+    assert.match(note.body, /first text/);
+    assert.match(note.body, /<em>\[Image: Shot 1\.png\]<\/em>/);
+    assert.doesNotMatch(note.body, /<img /);
+    assert.deepEqual(note.attachments, []);
+    assert.deepEqual(sent(f), ['POST:Shot 1.png', 'POST:', 'PUT:Shot 1.png', 'PUT:'], 'files with the note, text alone, the image alone, the edit');
+    assert.deepEqual(skippedLogs(f), [`Jira comment 10: Freshworks rejected inline image "Shot 1.png" (HTTP ${status}); text placeholder kept`]);
+    assert.equal(failedLogs(f), 0);
+    assert.equal(f.intents(), 0);
+    assert.equal(f.db.isAttachmentSynced('pair', 'Shot 1.png', 15 * MB, undefined, '900'), false, 'no ledger row claims the file was delivered');
+    assert.equal(f.db.getSyncedComment('pair', '10')?.inlineMediaComplete, true);
+
+    const requests = f.requests.length;
+    const logs = f.db.getLogs(100, 0).length;
+    await f.run();
+    assert.equal(f.requests.length, requests, 'a second run sends nothing');
+    assert.equal(f.db.getLogs(100, 0).length, logs, 'and logs nothing');
+    assert.equal(f.downloads.length, 2, 'and downloads nothing');
+  });
+}
+
+for (const platform of platforms) {
+  const { limit, size } = limits[platform];
+  test(`${platform}: of three images of which two fit in a note, those two are embedded each with its own attachment id`, async t => {
+    const f = fixture(t, platform, 'a.png', { images: abcImages(size), limit });
+    await f.run();
+    assert.equal(f.conversations.length, 1, 'one note');
+    assert.equal(f.created.length, 1);
+    const [note] = f.conversations;
+    assert.deepEqual(sent(f), ['POST:a.png+b.png+c.png', 'POST:', 'PUT:a.png', 'PUT:b.png', 'PUT:c.png', 'PUT:']);
+    assert.deepEqual(note.attachments, [{ id: 60, name: 'a.png' }, { id: 61, name: 'b.png' }]);
+    assert.equal((note.body.match(/<img /g) || []).length, 2);
+    assert.ok(note.body.includes(tag(platform, 60, 'a.png')));
+    assert.ok(note.body.includes(tag(platform, 61, 'b.png')));
+    assert.equal((note.body.match(/\[Image: /g) || []).length, 1);
+    assert.match(note.body, /<em>\[Image: c\.png\]<\/em>/);
+    const ids = f.db.getSyncedFreshAttachmentIds('pair');
+    assert.equal(ids.get('900'), 60);
+    assert.equal(ids.get('901'), 61);
+    assert.equal(ids.has('902'), false);
+    assert.equal(skippedLogs(f).length, 1);
+    assert.match(skippedLogs(f)[0], /"c\.png" \(HTTP 400\)/);
+    assert.equal(failedLogs(f), 0);
+    assert.equal(f.intents(), 0);
+
+    const requests = f.requests.length;
+    await f.run();
+    assert.equal(f.requests.length, requests);
+    assert.equal(skippedLogs(f).length, 1);
+  });
+
+  test(`${platform}: an image over the download cap by metadata is never downloaded and the small one next to it is embedded`, async t => {
+    const f = fixture(t, platform, 'small.png', { images: [{ name: 'small.png', size: 3 }, { name: 'big.png', size: OVER_CAP }] });
+    await f.run();
+    assert.equal(f.conversations.length, 1);
+    const [note] = f.conversations;
+    assert.deepEqual(f.downloads, ['https://jira/att/900'], 'the small file is downloaded once, the big one never');
+    assert.equal(f.requests.some(request => request.files.includes('big.png')), false, 'the big file is not uploaded');
+    assert.deepEqual(sent(f), ['POST:', 'PUT:small.png', 'PUT:']);
+    assert.ok(note.body.includes(tag(platform, 60, 'small.png')));
+    assert.match(note.body, /<em>\[Image: big\.png\]<\/em>/);
+    assert.equal(skippedLogs(f).length, 1);
+    assert.match(skippedLogs(f)[0], /"big\.png" is over the download size limit/);
+    assert.equal(failedLogs(f), 0);
+    assert.equal(f.intents(), 0);
+    assert.equal(f.db.isAttachmentSynced('pair', 'big.png', OVER_CAP, undefined, '901'), false);
+    await f.run();
+    assert.equal(f.requests.length, 3);
+    assert.equal(skippedLogs(f).length, 1);
+  });
+
+  test(`${platform}: a crash after the text-only note was accepted creates no second note and delivers the images that fit`, async t => {
+    const f = fixture(t, platform, 'a.png', { images: abcImages(15 * MB).slice(0, 2), limit: 20 * MB });
+    crashOnce(f);
+    await assert.rejects(f.run(), /process died/);
+    assert.equal(f.conversations.length, 1, 'the text-only note was accepted');
+    assert.deepEqual(sent(f), ['POST:a.png+b.png', 'POST:']);
+    assert.equal(f.db.getSyncedComment('pair', '10'), undefined);
+
+    await f.run();
+    assert.equal(f.conversations.length, 1, 'no second note');
+    assert.equal(f.created.length, 1);
+    assert.deepEqual(sent(f), ['POST:a.png+b.png', 'POST:', 'PUT:a.png', 'PUT:b.png', 'PUT:'], 'no further POST');
+    const [note] = f.conversations;
+    assert.deepEqual(note.attachments, [{ id: 60, name: 'a.png' }]);
+    assert.ok(note.body.includes(tag(platform, 60, 'a.png')));
+    assert.match(note.body, /<em>\[Image: b\.png\]<\/em>/);
+    assert.equal(skippedLogs(f).length, 1);
+    assert.match(skippedLogs(f)[0], /"b\.png" \(HTTP 400\)/);
+    assert.equal(f.intents(), 0);
+    assert.equal(f.db.getSyncedComment('pair', '10')?.inlineMediaComplete, true);
+  });
+
+  for (const failure of [500, 429]) {
+    test(`${platform}: after the text-only note, an image failing with HTTP ${failure} is embedded by the next run with its own attachment id`, async t => {
+      const f = fixture(t, platform, 'a.png', { images: abcImages(15 * MB).slice(0, 2) });
+      let failB: number | undefined = failure;
+      f.setRefuse(request => request.kind === 'POST' && request.files.length > 1 ? 413 : request.files.includes('b.png') ? failB : undefined);
+      await assert.rejects(f.run(), new RegExp(`status code ${failure}`));
+      assert.equal(f.conversations.length, 1);
+      const [note] = f.conversations;
+      assert.deepEqual(f.uploaded, ['a.png'], 'image a is appended');
+      assert.deepEqual(note.attachments, [{ id: 60, name: 'a.png' }]);
+      assert.doesNotMatch(note.body, /<img /);
+      assert.equal(f.intents(), failure === 500 ? 1 : 0, 'only an upload of unknown outcome stays reserved');
+      assert.equal(skippedLogs(f).length, 0);
+
+      failB = undefined;
+      f.ageIntents(6);
+      await f.run();
+      assert.equal(f.conversations.length, 1);
+      assert.deepEqual(f.uploaded, ['a.png', 'b.png'], 'image a is not uploaded twice');
+      assert.deepEqual(note.attachments, [{ id: 60, name: 'a.png' }, { id: 61, name: 'b.png' }]);
+      assert.ok(note.body.includes(tag(platform, 60, 'a.png')));
+      assert.ok(note.body.includes(tag(platform, 61, 'b.png')), 'b points at its own file, never at the file of a');
+      assert.doesNotMatch(note.body, /\[Image:/);
+      const ids = f.db.getSyncedFreshAttachmentIds('pair');
+      assert.equal(ids.get('900'), 60);
+      assert.equal(ids.get('901'), 61);
+      assert.equal(f.requests.filter(request => request.kind === 'PUT' && request.files.includes('a.png')).length, 1);
+      assert.equal(f.intents(), 0);
+      assert.equal(skippedLogs(f).length, 0);
+
+      const requests = f.requests.length;
+      await f.run();
+      assert.equal(f.requests.length, requests);
+    });
+  }
+
+  for (const status of [401, 403, 429, 500]) {
+    test(`${platform}: HTTP ${status} on the first POST with files fails the comment and posts no text-only note`, async t => {
+      const f = fixture(t, platform, 'a.png', { images: abcImages(15 * MB).slice(0, 2) });
+      f.setRefuse(request => request.files.length ? status : undefined);
+      await assert.rejects(f.run(), new RegExp(`status code ${status}`));
+      assert.deepEqual(sent(f), ['POST:a.png+b.png']);
+      assert.equal(f.conversations.length, 0);
+      assert.equal(f.db.getSyncedComment('pair', '10'), undefined);
+      assert.equal(skippedLogs(f).length, 0);
+      assert.equal(failedLogs(f), 1);
+      assert.equal(f.intents(), status === 500 ? 1 : 0);
+    });
+  }
+
+  test(`${platform}: a 400 caused by the text itself fails the comment although the text-only note is tried`, async t => {
+    const f = fixture(t, platform, 'a.png', { images: abcImages(15 * MB).slice(0, 1) });
+    f.setRefuse(() => ({ status: 400, data: { description: 'Validation failed', errors: [{ field: 'body', message: 'is invalid', code: 'invalid_value' }] } }));
+    await assert.rejects(f.run(), /status code 400/);
+    assert.deepEqual(sent(f), ['POST:a.png', 'POST:']);
+    assert.equal(f.conversations.length, 0);
+    assert.equal(f.db.getSyncedComment('pair', '10'), undefined);
+    assert.equal(failedLogs(f), 1);
+    assert.equal(skippedLogs(f).length, 0);
+    assert.equal(f.intents(), 0);
+  });
+
+  test(`${platform}: a comment edit adding an image over the download cap delivers the text edit and keeps the placeholder`, async t => {
+    const f = fixture(t, platform, 'big.png', { images: [{ name: 'big.png', size: OVER_CAP }] });
+    f.jiraComments[0] = f.plain('first');
+    await f.run();
+    f.jiraComments[0] = f.comment('second');
+    await f.run();
+    const [note] = f.conversations;
+    assert.equal(f.conversations.length, 1);
+    assert.equal(f.updates.length, 1, 'the text edit is delivered');
+    assert.match(note.body, /second/);
+    assert.match(note.body, /<em>\[Image: big\.png\]<\/em>/);
+    assert.doesNotMatch(note.body, /<img /);
+    assert.equal(f.downloads.length, 0, 'the big file is never downloaded');
+    assert.equal(f.requests.some(request => request.files.length), false, 'and never uploaded');
+    assert.equal(skippedLogs(f).length, 1);
+    assert.match(skippedLogs(f)[0], /Jira comment 10: inline image "big\.png" is over the download size limit; text placeholder kept/);
+    assert.equal(failedLogs(f), 0);
+    assert.equal(f.intents(), 0);
+    assert.equal(f.db.getSyncedComment('pair', '10')?.inlineMediaComplete, true);
+
+    const requests = f.requests.length;
+    await f.run();
+    assert.equal(f.requests.length, requests);
+    assert.equal(skippedLogs(f).length, 1);
+  });
+
+  test(`${platform}: a private comment stays private on the text-only note and its images`, async t => {
+    const f = fixture(t, platform, 'a.png', { images: abcImages(15 * MB).slice(0, 2) });
+    f.setRefuse(request => request.kind === 'POST' && request.files.length ? 413 : undefined);
+    f.jiraComments[0] = f.comment('secret');
+    f.jiraComments[0].properties[0].value.internal = true;
+    await f.run();
+    assert.equal(f.conversations.length, 1);
+    const [note] = f.conversations;
+    assert.equal(f.created.length, 1);
+    assert.equal(note.private, true);
+    assert.ok(note.body.includes(tag(platform, 60, 'a.png')));
+    assert.ok(note.body.includes(tag(platform, 61, 'b.png')));
+    assert.equal(f.db.getSyncedComment('pair', '10')?.targetPrivate, true);
+    assert.deepEqual(sent(f), ['POST:a.png+b.png', 'POST:', 'PUT:a.png', 'PUT:b.png', 'PUT:']);
+    assert.equal(failedLogs(f), 0);
+    assert.equal(f.intents(), 0);
+  });
+}
+
+for (const platform of platforms) {
+  // Freshworks stores note HTML its own way. A comparison with the markup we sent must not take that for an agent's edit.
+  const listedAs = (f: ReturnType<typeof fixture>, rewrite: (body: string) => string) =>
+    f.setListing(async () => f.conversations.map(note => ({ ...note, body: rewrite(note.body) })));
+  const decodeQuotes = (body: string) => body.replace(/&#0*39;/g, "'").replace(/&quot;/g, '"');
+
+  test(`${platform}: the images follow a text-only note whatever Freshworks changed in its markup`, async t => {
+    const f = fixture(t, platform, 'a.png', { images: abcImages(15 * MB).slice(0, 2), limit: 20 * MB });
+    f.jiraComments[0] = f.comment(`It doesn't "work"`);
+    listedAs(f, body => decodeQuotes(body).replace('<strong>', '<strong class="stored">'));
+    await f.run();
+    assert.equal(f.conversations.length, 1);
+    assert.ok(f.conversations[0].body.includes(tag(platform, 60, 'a.png')));
+    assert.equal(skippedLogs(f).length, 1);
+    assert.equal(f.db.getSyncedComment('pair', '10')?.inlineMediaComplete, true);
+  });
+
+  test(`${platform}: a later run continues a text-only note whose quotes and links Freshworks stored its own way`, async t => {
+    const f = fixture(t, platform, 'a.png', { images: abcImages(3).slice(0, 1) });
+    f.jiraComments[0] = f.comment(`It doesn't "work"`);
+    f.jiraComments[0].body.content[0].content!.push({ type: 'text', text: 'page', marks: [{ type: 'link', attrs: { href: 'https://example.com/' } }] } as any);
+    listedAs(f, body => decodeQuotes(body).replace(/(<a href="[^"]*")>/g, '$1 rel="noreferrer">'));
+    f.setRefuse(request => !request.files.length ? undefined : request.kind === 'POST' ? 413 : 429);
+    await assert.rejects(f.run(), /status code 429/);
+    f.setRefuse(() => undefined);
+    await f.run();
+    assert.ok(f.conversations[0].body.includes(tag(platform, 60, 'a.png')));
+  });
+
+  test(`${platform}: a file an agent added to a text-only note is never taken for the image still to be uploaded`, async t => {
+    const f = fixture(t, platform, 'a.png', { images: abcImages(3).slice(0, 1) });
+    f.setRefuse(request => !request.files.length ? undefined : request.kind === 'POST' ? 413 : 429);
+    await assert.rejects(f.run(), /status code 429/);
+    const [note] = f.conversations;
+    note.attachments.push({ id: 999, name: 'agent-log.txt' });
+    f.setRefuse(() => undefined);
+    await f.run();
+    assert.deepEqual(f.uploaded, ['a.png']);
+    assert.ok(note.body.includes(tag(platform, 60, 'a.png')));
+    assert.equal(f.db.getSyncedFreshAttachmentIds('pair').get('900'), 60);
+  });
+
+  test(`${platform}: the reservation of an image is cleared when the standalone pass delivered it meanwhile`, async t => {
+    const f = fixture(t, platform, 'a.png', { images: abcImages(3).slice(0, 1) });
+    f.jiraComments[0].properties[0].value.internal = true;
+    f.setRefuse(request => !request.files.length ? undefined : request.kind === 'POST' ? 413 : 500);
+    await assert.rejects(f.run(), /status code 500/);
+    assert.equal(f.intents(), 1);
+    f.conversations.push({ id: 700, body: 'Attachment from Jira: a.png', private: true, user_id: 77, attachments: [{ id: 99, name: 'a.png' }] });
+    f.db.recordSyncedAttachment('pair', '900', 99, 'a.png', 3, null);
+    f.setRefuse(() => undefined);
+    await f.run();
+    assert.deepEqual(f.uploaded, [], 'nothing is uploaded again');
+    assert.ok(f.conversations[0].body.includes(tag(platform, 99, 'a.png')));
+    assert.equal(f.intents(), 0);
+  });
+
+  test(`${platform}: a text-only note made private before its image was uploaded leaves the image to the standalone pass`, async t => {
+    const f = fixture(t, platform, 'a.png', { images: abcImages(3).slice(0, 1) });
+    f.setRefuse(request => !request.files.length ? undefined : request.kind === 'POST' ? 413 : 429);
+    await assert.rejects(f.run(), /status code 429/);
+    f.conversations[0].private = true;
+    f.setRefuse(() => undefined);
+    await f.run();
+    assert.deepEqual(f.uploaded, []);
+    assert.equal(f.db.isAttachmentSynced('pair', 'a.png', 3, undefined, '900'), false, 'no ledger row claims the file was delivered');
+  });
+}

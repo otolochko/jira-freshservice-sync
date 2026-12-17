@@ -40,7 +40,7 @@ function fixture(t: TestContext, mediaLookup: (attachmentId: string) => Promise<
     downloadAttachment: async (url: string) => { downloads++; return download ? download(url) : Buffer.from(`bytes:${url}`); }
   };
   const engine: any = new SyncEngine(db);
-  return { db, jiraComments, visibility, conversations, calls, downloads: () => downloads,
+  return { db, jira, fresh, rule, engine, jiraComments, visibility, conversations, calls, downloads: () => downloads,
     toJira: () => engine.syncFreshConversationsToJira(1, 'P-1', 'pair', jira, fresh, rule) };
 }
 
@@ -174,4 +174,119 @@ test('a policy-rejected external image degrades to [Image omitted] and the note 
   await f.toJira();
   assert.equal(f.jiraComments.length, 1);
   assert.equal(f.calls.uploads, 0);
+});
+
+// Size limits (JFSHD-192): an image over a limit becomes [Image omitted] instead of failing the comment.
+const OVER_CAP = 25 * 1024 * 1024 + 1;
+const sizeError = () => new Error('Attachment exceeds size limit (25 MB)');
+const skipped = (f: ReturnType<typeof fixture>) => f.db.getLogs(100, 0, 'SKIPPED').filter(log => log.action === 'SYNC_ATTACHMENTS');
+const BIG_URL = 'https://eucattachment.freshdesk.com/inline/attachment?token=t';
+const bigNote = (size: number) => note(`<p>hello</p><img src="${BIG_URL}" data-id="55">`,
+  { attachments: [{ id: 55, name: 'big.png', size, attachment_url: BIG_URL }] });
+
+for (const source of ['metadata size over the cap', 'download error'] as const) {
+  test(`an inline image over the limit (${source}) becomes [Image omitted], the note is delivered once and the standalone pass logs nothing more`, async t => {
+    const f = fixture(t, async () => UUID_A, source === 'download error' ? async () => { throw sizeError(); } : undefined);
+    f.rule.syncAttachments = true;
+    f.conversations.push(bigNote(source === 'download error' ? 3 : OVER_CAP));
+    await f.toJira();
+    assert.equal(f.jiraComments.length, 1);
+    const text = adfToText(f.jiraComments[0].body);
+    assert.match(text, /hello/);
+    assert.match(text, /\[Image omitted\]/);
+    assert.equal(mediaNodes(f.jiraComments[0].body).length, 0);
+    assert.equal(f.calls.uploads, 0);
+    assert.equal(f.downloads(), source === 'download error' ? 1 : 0, 'an image over the cap by metadata is never downloaded');
+    assert.equal(skipped(f).length, 1);
+    assert.match(skipped(f)[0].message, /Freshworks inline image 55 not copied to Jira P-1.*Attachment exceeds size limit \(25 MB\)/);
+    assert.equal(f.db.getLogs(100, 0, 'FAILED').length, 0);
+    assert.equal(((f.db as any).db.prepare('SELECT COUNT(*) n FROM side_effect_intents').get() as any).n, 0);
+
+    const downloads = f.downloads();
+    await f.engine.syncFreshAttachmentsToJira({ id: 1, attachments: [] }, 'P-1', 'pair', f.jira, f.fresh, f.rule);
+    assert.equal(skipped(f).length, 1, 'the standalone pass does not log the same attachment again');
+    assert.equal(f.downloads(), downloads);
+    assert.equal(f.calls.uploads, 0);
+    assert.equal(f.db.getLogs(100, 0, 'FAILED').length, 0);
+    await f.toJira();
+    assert.equal(f.jiraComments.length, 1);
+    assert.equal(skipped(f).length, 1);
+  });
+}
+
+test('an inline image without metadata whose download is over the limit is omitted once, also when the note is edited', async t => {
+  const f = fixture(t, async () => UUID_A, async () => { throw sizeError(); });
+  f.conversations.push(note('<p>first</p><img src="https://example.invalid/big.png">', { body_text: 'first' }));
+  await f.toJira();
+  assert.match(adfToText(f.jiraComments[0].body), /\[Image omitted\]/);
+  assert.equal(skipped(f).length, 1);
+  assert.match(skipped(f)[0].message, /Freshworks inline image not copied to Jira P-1/);
+
+  f.conversations[0].body = '<p>second</p><img src="https://example.invalid/big.png">'; f.conversations[0].body_text = 'second';
+  await f.toJira();
+  assert.equal(f.calls.updates.length, 1);
+  assert.match(adfToText(f.calls.updates[0].body), /second[\s\S]*\[Image omitted\]/);
+  assert.equal(skipped(f).length, 1, 'the same image is not logged again');
+  assert.equal(f.downloads(), 1, 'nor downloaded again');
+  assert.equal(f.db.getLogs(100, 0, 'FAILED').length, 0);
+});
+
+for (const [label, tag, attachments] of [
+  ['with attachment metadata', `<img src="${BIG_URL}" data-id="55">`, [{ id: 55, name: 'big.png', size: 3, attachment_url: BIG_URL }]],
+  ['with a data-id only', `<img src="${BIG_URL}" data-id="55">`, []]
+] as const) {
+  test(`an inline image Jira refused for its size (${label}) is neither downloaded nor uploaded again when the note is edited`, async t => {
+    const f = fixture(t, async () => UUID_A);
+    let attempts = 0;
+    f.jira.addAttachment = async () => { attempts++; throw Object.assign(new Error('HTTP 413'), { response: { status: 413 } }); };
+    f.conversations.push(note(`<p>first</p>${tag}`, { body_text: 'first', attachments }));
+    await f.engine.syncFreshConversationsToJira(1, 'P-1', 'pair', f.jira, f.fresh, f.rule, 'MANUAL');
+    assert.deepEqual({ attempts, downloads: f.downloads() }, { attempts: 1, downloads: 1 });
+    assert.deepEqual(skipped(f).map(log => [log.jiraKey, log.freshId, log.triggerSource]), [['P-1', 1, 'MANUAL']], 'the entry names the ticket and the trigger of the run');
+
+    f.conversations[0].body = `<p>second</p>${tag}`; f.conversations[0].body_text = 'second';
+    await f.toJira();
+    assert.match(adfToText(f.calls.updates[0].body), /second[\s\S]*\[Image omitted\]/);
+    assert.deepEqual({ attempts, downloads: f.downloads() }, { attempts: 1, downloads: 1 });
+    assert.equal(skipped(f).length, 1);
+  });
+}
+
+test('an oversized image does not hide another image whose URL differs only in the signature', async t => {
+  const url = (token: string) => `https://eucattachment.freshdesk.com/inline/attachment?token=${token}`;
+  const f = fixture(t, async () => UUID_A, async src => { if (src.endsWith('big')) throw sizeError(); return Buffer.from('small'); });
+  const body = (text: string) => `<p>${text}</p><p><img src="${url('small')}"></p><p><img src="${url('big')}"></p>`;
+  f.conversations.push(note(body('first'), { body_text: 'first' }));
+  await f.toJira();
+  assert.equal(mediaNodes(f.jiraComments[0].body).length, 1);
+  f.conversations[0].body = body('second'); f.conversations[0].body_text = 'second';
+  await f.toJira();
+  assert.equal(mediaNodes(f.calls.updates[0].body).length, 1, 'the small image stays embedded');
+  assert.match(adfToText(f.calls.updates[0].body), /\[Image omitted\]/);
+});
+
+for (const status of [413, 400]) {
+  test(`an inline image Jira refuses with HTTP ${status}${status === 400 ? ' invalid_size' : ''} becomes [Image omitted]`, async t => {
+    const f = fixture(t, async () => UUID_A);
+    let attempts = 0;
+    f.jira.addAttachment = async () => {
+      attempts++;
+      throw Object.assign(new Error(`HTTP ${status}`), { response: { status, data: status === 400 ? { errors: [{ code: 'invalid_size' }] } : '<html>413</html>' } });
+    };
+    f.conversations.push(note(`<p>hello</p>${img(1)}`));
+    await f.toJira();
+    assert.equal(f.jiraComments.length, 1);
+    assert.match(adfToText(f.jiraComments[0].body), /\[Image omitted\]/);
+    assert.equal(attempts, 1);
+    assert.equal(skipped(f).length, 1);
+    assert.equal(f.db.getLogs(100, 0, 'FAILED').length, 0);
+  });
+}
+
+test('only a size problem is omitted: another download failure still fails the note and creates no comment', async t => {
+  const f = fixture(t, async () => UUID_A, async () => { throw new Error('socket hang up'); });
+  f.conversations.push(bigNote(3));
+  await assert.rejects(f.toJira(), /socket hang up/);
+  assert.equal(f.jiraComments.length, 0);
+  assert.equal(skipped(f).length, 0);
 });

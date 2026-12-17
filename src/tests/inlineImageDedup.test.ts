@@ -23,7 +23,7 @@ function setup() {
 
 test('repeated description edits upload each inline image to Jira once', async () => {
   const f = setup();
-  const registry = inlineImageRegistry(f.db, 'pair', 'i');
+  const registry = inlineImageRegistry(f.db, 'pair', 'i', { freshId: 1, triggerSource: 'POLLING' });
   const first = await f.service.processFreshHtmlImagesForJira('<p>v1<img src="https://f/a?token=1" data-id="77"><img src="https://f/b"></p>', 'P-1', f.jira, f.fresh, registry, [{ id: 77, attachment_url: 'https://f/a?token=1' }]);
   assert.match(f.uploads[0], /^inline_image\.sync-[a-f0-9]{24}\.png$/);
   assert.match(f.uploads[1], /^inline_image\.sync-[a-f0-9]{24}\.jpg$/);
@@ -38,7 +38,7 @@ test('repeated description edits upload each inline image to Jira once', async (
 
 test('inline images uploaded to Jira are not echoed back to Freshworks as attachments', async () => {
   const f = setup();
-  await f.service.processFreshHtmlImagesForJira('<img src="https://f/b">', 'P-1', f.jira, f.fresh, inlineImageRegistry(f.db, 'pair', 'i'));
+  await f.service.processFreshHtmlImagesForJira('<img src="https://f/b">', 'P-1', f.jira, f.fresh, inlineImageRegistry(f.db, 'pair', 'i', { freshId: 1, triggerSource: 'POLLING' }));
   const notes: string[] = [];
   const jira: any = { getIssue: async () => ({ fields: { attachment: [{ id: 'att-1', filename: f.uploads[0], size: 5, content: 'x' }, { id: 'user-file', filename: 'report.pdf', size: 9, content: 'y' }] } }), downloadAttachment: async () => Buffer.from('z') };
   const fresh: any = { getConversations: async () => [], addAttachmentAsNote: async (_: number, filename: string) => { notes.push(filename); } };

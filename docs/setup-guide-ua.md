@@ -571,7 +571,7 @@ curl -X POST http://localhost:3000/api/migration/dry-run \
 | **HTTPS** | Use a reverse proxy for TLS in production. |
 | **Non-root container** | Docker runs as `node` with UID 1000. |
 | **Development bypass** | `ALLOW_INSECURE_LOCAL=true` works only with `127.0.0.1` or `localhost`. |
-| **Upload limit** | The maximum file download size is 25 MiB. |
+| **Upload limit** | The maximum file download size is 25 MiB, in both directions. A larger file is not copied, and neither is a file that Jira or Freshworks refuses for its size (Freshservice accepts up to 40 MB and Freshdesk up to 25 MB on the tested account, 20 MB in its documentation, of files per note). Activity logs show one `SKIPPED` entry (action `SYNC_ATTACHMENTS`, or `SYNC_COMMENTS` for an image of a comment) that names the file, and the sync does not fail or try that file again. A refused comment image stays as an `[Image: filename]` placeholder in the note, and the text is delivered. A Freshworks image over the limit is replaced with `[Image omitted]` in Jira. |
 
 ---
 

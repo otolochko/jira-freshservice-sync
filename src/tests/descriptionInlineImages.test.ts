@@ -542,6 +542,61 @@ for (const platform of ['freshservice', 'freshdesk'] as const) {
   });
 }
 
+// Size limits (JFSHD-192): a Jira description image Freshworks cannot take keeps its placeholder, once and without failing.
+const OVER_CAP = 25 * 1024 * 1024 + 1;
+const refused = (status: number, data: unknown) => Object.assign(new Error(`HTTP ${status}`), { response: { status, data } });
+const invalidSize = { description: 'Validation failed', errors: [{ field: 'attachments', code: 'invalid_size', message: 'Total attachment(s) size is 41 MB, it should not exceed 40 MB' }] };
+
+for (const platform of ['freshservice', 'freshdesk'] as const) {
+  const skipped = (f: ReturnType<typeof fixture>) => f.db.getLogs(100, 0, 'SKIPPED').filter(log => log.action === 'SYNC_ATTACHMENTS');
+  const assertPlaceholderStays = async (f: ReturnType<typeof fixture>) => {
+    assert.equal(f.freshUpdates.length, 0);
+    assert.equal(f.ticket.description, '<p>Original text</p>' + placeholder(ORIGINAL_NAME), 'the placeholder stays in Freshworks');
+    assert.equal(skipped(f).length, 1);
+    assert.match(skipped(f)[0].message, new RegExp(`Jira attachment ${ORIGINAL_ID} "${ORIGINAL_NAME}" not copied to Freshworks #${TICKET_ID}`));
+    assert.equal(f.db.getLogs(100, 0, 'FAILED').length, 0);
+    assert.equal(f.db.isAttachmentSynced(LINK_ID, ORIGINAL_NAME, 0, undefined, ORIGINAL_ID), true, 'a one-sided ledger row');
+    assert.equal(f.db.getSyncedFreshAttachmentIds(LINK_ID).has(ORIGINAL_ID), false, 'which does not count as a delivered attachment');
+    // The standalone attachment pass finds the ledger row and does not try the file again either.
+    await f.transferAttachments();
+    assert.equal(skipped(f).length, 1);
+  };
+
+  test(`${platform}: a Jira description image over the download cap keeps its placeholder, logged once over two passes`, async t => {
+    const f = fixture(t, {}, platform);
+    f.seedLink();
+    f.original.size = OVER_CAP;
+    await f.embedDescription();
+    await f.embedDescription();
+    assert.equal(f.freshUploads.length, 0, 'never uploaded');
+    await assertPlaceholderStays(f);
+    assert.equal(f.freshUploads.length, 0);
+  });
+
+  for (const [label, error] of [['HTTP 413', refused(413, '<html>413 Request Entity Too Large</html>')], ['HTTP 400 invalid_size', refused(400, invalidSize)]] as const) {
+    test(`${platform}: a Jira description image Freshworks refuses with ${label} keeps its placeholder after one upload attempt`, async t => {
+      const f = fixture(t, {}, platform);
+      f.seedLink();
+      let attempts = 0;
+      (f.freshClient as unknown as { addAttachmentAsNote: () => Promise<never> }).addAttachmentAsNote = async () => { attempts++; throw error; };
+      await f.embedDescription();
+      await f.embedDescription();
+      assert.equal(attempts, 1);
+      await assertPlaceholderStays(f);
+      assert.equal(attempts, 1);
+    });
+  }
+
+  test(`${platform}: a Jira description image refused with another HTTP 400 still fails the pass`, async t => {
+    const f = fixture(t, {}, platform);
+    f.seedLink();
+    (f.freshClient as unknown as { addAttachmentAsNote: () => Promise<never> }).addAttachmentAsNote = async () => { throw refused(400, { errors: [{ code: 'invalid_value' }] }); };
+    await assert.rejects(f.embedDescription(), /HTTP 400/);
+    assert.equal(skipped(f).length, 0);
+    assert.equal(f.db.getLogs(100, 0, 'FAILED').length, 1);
+  });
+}
+
 test('description images round-trip through provider rewrites without echoing writes or uploads', async t => {
   const f = fixture(t, { syncAttachments: true });
   const counts = () => ({
