@@ -399,3 +399,80 @@ for (const platform of ['freshservice', 'freshdesk'] as const) {
     await f.assertNoEcho(written);
   });
 }
+
+// Size limits (JFSHD-192): an image over a limit is omitted like a policy-rejected one, never blocking the pair.
+const OVER_CAP = 25 * 1024 * 1024 + 1;
+const sizeError = () => new Error('Attachment exceeds size limit (25 MB)');
+
+for (const platform of ['freshservice', 'freshdesk'] as const) for (const source of ['metadata size over the cap', 'download error'] as const) {
+  const url = `https://eucattachment.${platform}.com/inline/attachment?token=big`;
+  const big = `<img src="${url}" data-id="55">`;
+  /** Registers the image as the ticket's attachment (its size is what the provider reports) and, for a download error, makes every download fail. */
+  const prepare = (f: ReturnType<typeof fixture>) => {
+    f.ticket.attachments = [{ id: 55, name: 'big.png', size: source === 'download error' ? 3 : OVER_CAP, attachment_url: url }];
+    if (source === 'download error') f.failDownloads(sizeError());
+  };
+  const skipped = (f: ReturnType<typeof fixture>) => f.db.getLogs(100, 0, 'SKIPPED').filter(log => log.action === 'SYNC_ATTACHMENTS');
+  /** The Jira description is written with the placeholder, nothing is left pending, and a Jira text edit gives the customer's tag back. */
+  const assertOmitted = async (f: ReturnType<typeof fixture>, description: string) => {
+    assert.equal(f.jiraHtml(), '<p>Hello</p><p><em>[Image omitted]</em></p>');
+    assert.equal(f.link()?.metadata?.pendingJiraDescription, undefined);
+    assert.equal(f.link()?.metadata?.omittedDescriptionImages?.length, 1);
+    assert.deepEqual({ uploads: f.jiraUploads.length, requests: f.requested.length }, { uploads: 0, requests: 0 });
+    assert.equal(skipped(f).length, 1);
+    assert.match(skipped(f)[0].message, /Freshworks inline image 55 not copied to Jira P-1.*Attachment exceeds size limit \(25 MB\)/);
+    assert.equal(f.db.getLogs(100, 0, 'FAILED').length, 0);
+
+    f.editJiraDescription(html => html.replace('Hello', 'Hello, edited in Jira'));
+    assert.equal(await f.pollJira(), true);
+    const edited = description.replace('Hello', 'Hello, edited in Jira');
+    // The signed URL of one read can expire, so the ticket's own attachment comes back with its page URL (Pitfalls §3).
+    assert.deepEqual(f.freshUpdates.map(update => update.description),
+      [edited.replace(url, `https://test.${platform}.com/helpdesk/attachments/55`)], 'the original <img> tag is written back');
+    await f.assertNoEcho(f.ticket.description ?? '');
+    assert.equal(skipped(f).length, 1, 'no further log in later passes');
+  };
+
+  test(`${platform}: a ticket created with a description image over the limit (${source}) is written with [Image omitted]`, async t => {
+    const description = `<p>Hello</p><p>${big}</p>`;
+    const f = fixture(t, platform, description);
+    prepare(f);
+    assert.equal(await f.pollFresh(), true);
+    await assertOmitted(f, description);
+  });
+
+  test(`${platform}: a description update adding an image over the limit (${source}) is written with [Image omitted]`, async t => {
+    const f = fixture(t, platform, '<p>Plain</p>');
+    prepare(f);
+    assert.equal(await f.pollFresh(), true);
+    const description = `<p>Hello</p><p>${big}</p>`;
+    f.editFreshDescription(description);
+    assert.equal(await f.pollFresh(), true);
+    await assertOmitted(f, description);
+  });
+
+  // The third call site of the description images: the repair of a creation left pending by a transient error.
+  if (source === 'download error') test(`${platform}: a link stuck on a transient download error is repaired when the image turns out to be over the limit`, async t => {
+    const f = fixture(t, platform, `<p>Hello</p><p>${big}</p>`);
+    prepare(f);
+    f.failDownloads(new Error('socket hang up'));
+    await assert.rejects(f.pollFresh(), /Failed to transfer Freshworks description images/);
+    assert.ok(f.link()?.metadata?.pendingJiraDescription);
+    assert.equal(skipped(f).length, 0);
+    f.failDownloads(sizeError());
+    assert.equal(await f.pollFresh(), true);
+    assert.equal(f.jiraHtml(), '<p>Hello</p><p><em>[Image omitted]</em></p>');
+    assert.equal(f.link()?.metadata?.pendingJiraDescription, undefined);
+    assert.equal(skipped(f).length, 1);
+    assert.equal(await f.pollFresh(), true);
+    assert.equal(skipped(f).length, 1);
+  });
+}
+
+test('a description image that fails to download for another reason still blocks the pair', async t => {
+  const f = fixture(t, 'freshservice', `<p>Hello</p><p><img src="https://eucattachment.freshservice.com/inline/attachment?token=a"></p>`);
+  f.failDownloads(new Error('socket hang up'));
+  await assert.rejects(f.pollFresh(), /Failed to transfer Freshworks description images/);
+  assert.ok(f.link()?.metadata?.pendingJiraDescription);
+  assert.equal(f.db.getLogs(100, 0, 'SKIPPED').filter(log => log.action === 'SYNC_ATTACHMENTS').length, 0);
+});

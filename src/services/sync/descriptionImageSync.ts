@@ -109,7 +109,8 @@ function buildFreshAltLookup(
  * metadata, through the
  * `omittedImageKey` recorded at the transfer (`link.metadata.transferredDescriptionImages`). Only copies the Jira
  * issue still holds count, and a key recorded for two different files identifies neither. `freshId` is the verified
- * Freshworks id through which the registry tied a tag, if it did. `copy` is the Jira attachment id of the copy
+ * Freshworks id through which the registry tied a tag, if it did; `attachmentId` the id of the attachment of `target` it
+ * shows, transferred or not. `copy` is the Jira attachment id of the copy
  * transferred for the tag, where it is known: the attachment of that registry row, or the one recorded with the key.
  * An entry recorded without that id (before JFSHD-105 stored it) names the one attachment with its filename only when
  * the registry holds that attachment without a Freshworks id, as the transfer of an image without provider metadata
@@ -120,6 +121,7 @@ function transferredImageLabels(
 ): {
   label: (attribs: Record<string, string>) => string | undefined;
   freshId: (attribs: Record<string, string>) => number | undefined;
+  attachmentId: (attribs: Record<string, string>) => number | undefined;
   copy: (attribs: Record<string, string>) => string | undefined;
 } {
   const jiraNames = new Map((issue.fields?.attachment || []).map(att => [String(att.id), att.filename]));
@@ -139,17 +141,20 @@ function transferredImageLabels(
   }
   // Provider URL -> attachment id; a URL two attachments share (a Freshdesk ?token= URL without its token) is null.
   const byUrl = new Map<string, number | null>();
+  const held = new Set<number>();
   const addUrl = (url: string, id: number) => byUrl.set(url, byUrl.has(url) && byUrl.get(url) !== id ? null : id);
   for (const att of target.attachments || []) {
     const id = positiveIntId(att?.id);
+    if (id) held.add(id);
     const url = id ? freshAttachmentUrl(att) : undefined;
     if (!id || !url) continue;
     addUrl(url, id);
     if (stableImageUrl(url) !== url) addUrl(stableImageUrl(url), id);
   }
   const urlId = (src: string) => byUrl.get(src) ?? byUrl.get(stableImageUrl(src)) ?? freshUrlAttachmentId(src);
+  const tagId = (attribs: Record<string, string>) => positiveIntId(attribs['data-id']) ?? (attribs.src ? urlId(attribs.src) : undefined);
   const freshId = (attribs: Record<string, string>) => {
-    const id = positiveIntId(attribs['data-id']) ?? (attribs.src ? urlId(attribs.src) : undefined);
+    const id = tagId(attribs);
     return id && byFreshId.has(id) ? id : undefined;
   };
   return {
@@ -158,6 +163,10 @@ function transferredImageLabels(
       return (id ? byFreshId.get(id)?.name : undefined) ?? byKey.get(omittedImageKey(attribs)) ?? undefined;
     },
     freshId,
+    attachmentId: attribs => {
+      const id = tagId(attribs);
+      return id && held.has(id) ? id : undefined;
+    },
     copy: attribs => {
       const id = freshId(attribs);
       if (id) return byFreshId.get(id)?.id;
@@ -247,7 +256,7 @@ export async function freshDescriptionToWrite(
 ): Promise<any> {
   const targetDescription = target.description ?? target.description_text ?? '';
   const imagesSync = integration.syncInlineImages !== false && typeof proposed === 'string';
-  const { label: transferred, freshId, copy } = transferredImageLabels(db, link, issue, target);
+  const { label: transferred, freshId, attachmentId, copy } = transferredImageLabels(db, link, issue, target);
   // Images the Freshworks -> Jira write left out as "[Image omitted]" or transferred to Jira go back as the tags
   // Freshworks holds, with images on and off (JFSHD-105). A filename names a copy only when one Jira attachment has it,
   // it is the copy transferred for that tag and the registry recorded it (not a new one uploaded under the copy's name,
@@ -265,7 +274,10 @@ export async function freshDescriptionToWrite(
     return (id && freshClient.getAttachmentPageUrl?.(id)) || undefined;
   };
   const omitted = link.metadata?.omittedDescriptionImages;
-  const omittedRestored = typeof proposed === 'string' ? restoreOmittedImages(proposed, targetDescription, omitted) : proposed;
+  const omittedRestored = typeof proposed === 'string' ? restoreOmittedImages(proposed, targetDescription, omitted, attribs => {
+    const id = attachmentId(attribs);
+    return (id && freshClient.getAttachmentPageUrl?.(id)) || undefined;
+  }) : proposed;
   let description = typeof proposed === 'string'
     ? restoreTransferredImages(omittedRestored, targetDescription, restorable, pageUrl) : proposed;
   const altLookup: ImageAltLookup = imagesSync

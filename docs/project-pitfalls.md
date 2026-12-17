@@ -523,13 +523,17 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
       request late. A new file under another name blocks the release as well (it may be the late upload, renamed),
       so that one case still waits for an operator to remove the `side_effect_intents` row.
     - **Definitive rejection** (`FRESH_NOTE_UPLOAD_REJECTIONS`: HTTP 400, 413, 422 on the multipart PUT, e.g. the
-      attachment size limit): the comment is not failed. The image keeps its text placeholder, the body edit still
+      attachment size limit, which counts all files of the note and is 40 MB on Freshservice and 25 MB on the tested
+      Freshdesk account, §44; an image over the 25 MiB download cap is treated the same way, before any request): the
+      comment is not failed. The image keeps its text placeholder, the body edit still
       runs, one `SKIPPED` log names the Jira comment, filename and status, and the comment is finished
       (`inline_media_complete`), so sweeps do not retry it; a later edit of the comment tries the upload again.
       `deliverSideEffect` has already deleted the reservation, and **no `synced_attachments` row is written**: a
       row with a null Freshworks ID makes `isAttachmentSynced` true, which would stop
       `syncJiraAttachmentsToFresh` from ever delivering the file and, for a private comment, drop it from
-      `missing` for good. 401/403/429/5xx/network errors still fail the comment for retry.
+      `missing` for good. 401/403/429/5xx/network errors still fail the comment for retry. The create branch ends in the
+      same place since JFSHD-192: a new note whose files are refused (HTTP 400/413/422 or over the cap) is posted again
+      as text only and the images are appended one by one through this branch (§44).
   - Marker notes created by the earlier delivery are not removed on either platform.
   - **Check:** the `Freshdesk:` and `Freshservice:` cases in `freshInlineImages.test.ts` (same note, no extra
     note or marker, crash after the accepted upload, pre-existing same-named file, renamed upload with a known and
@@ -676,16 +680,17 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
   (`renderJiraCommentBody` passes `{ omitRejected: true }`), an unverified image rejected by the download
   policy (email-signature logo on an external host, quoted `/helpdesk/attachments/<id>`, an unverified
   `/api/v2/attachments/<id>`) degrades to `[Image omitted]` and the comment is delivered. The URL is
-  still never downloaded. Images with verified metadata and transient errors (timeouts, DNS, HTTP, size)
-  still fail so the job retries. Why: the rejection used to throw for the whole note, so it never reached
+  still never downloaded. Images with verified metadata and transient errors (timeouts, DNS, HTTP)
+  still fail so the job retries. An image over a size limit no longer fails the comment: it becomes `[Image omitted]`
+  too, with one `SKIPPED` log (§44). Why: the rejection used to throw for the whole note, so it never reached
   Jira and failed on every sweep.
   - **Check:** the `omitRejected` tests in `inlineImageUrls.test.ts` and the pipeline test in
     `inlineMediaComments.test.ts`; `isAttachmentPolicyRejection` matches only pre-fetch policy errors.
 
 - **One rejected external image must not block a description, and must not be lost in Freshworks.** The
   three description call sites of `freshToJira.ts` (creation, `pendingJiraDescription` repair, update) pass
-  `{ omitRejected: true }` too. Jira gets `<em>[Image omitted]</em>` at the image's position; allowed images are
-  still uploaded and embedded. The guard `No inline images transferred` now fires only when nothing was
+  `{ omitRejected: true }` too. Jira gets `<em>[Image omitted]</em>` at the image's position, for an image over a
+  size limit as well (one `SKIPPED` log, §44); allowed images are still uploaded and embedded. The guard `No inline images transferred` now fires only when nothing was
   transferred **and** nothing was omitted (e.g. an `<img>` without `src`), so a description holding only rejected
   images is written and `pendingJiraDescription` is cleared.
   - **Why it used to matter:** a ticket created from an email with a signature logo created the Jira issue with
@@ -3038,7 +3043,7 @@ that the opposite poll reads back, so each needs its own echo and loss guard. Co
     matches `link.jiraIssueKey`, so the next subject copy carries it into the Jira summary.
   - With a `valueMapping` on the summary or subject mapping, the strip runs after the value mapping; it matters only if
     the value mapping changes the prefixed title.
-  - A Jira → Freshworks comment whose inline media is not finished (`inline_media_complete` 0) and whose expected note
+  - A Jira → Freshworks comment whose inline media is not finished (`inline_media_complete` 0 or `NULL`) and whose expected note
     body changed because its header changed (a template change, a `{{jiraKey}}` after a move, or, as before, an author's
     new display name) fails the recovery guard (`equivalentFreshNoteBodies`), which takes the difference for a target
     edit: the comment is skipped on every pass of the link (the reads repeat, nothing is written) and its `[Image: …]`
@@ -3522,3 +3527,85 @@ The 2026-12-14 audit of the differences is docs/freshdesk-parity-audit.md.
   `src/tests/freshClient.test.ts` (no request is made; the error is a fatal `VALIDATION`, not `NOT_FOUND`) and
   `src/tests/dashboardFreshRouting.test.ts` (payload and markup); `src/tests/ruleTemplates.test.ts` and
   `src/tests/dashboardRuleTemplates.test.ts` (templates per product).
+
+## 44. Attachment size limits count the files of one note; an oversized file is skipped once
+
+A file over a size limit can never be delivered, and a pass that retries it fails again on every sweep. Before JFSHD-192
+such a file failed its attachment step on every pass, and a new Jira comment with an inline image over a limit was not
+delivered at all, text included. docs/freshdesk-parity-audit.md (F7, F20) assumed a limit per ticket; the live check
+below found a limit per note.
+
+- **Provider facts (measured live on the sandbox accounts on 2026-12-17 with throwaway tickets):** the limit counts all
+  files of one note (conversation), including the files already on it when a multipart `PUT` appends more. It is not per
+  ticket: 100 MB spread over several notes fitted on one ticket.
+
+  | Side | Limit of one note | Refusal |
+  |---|---|---|
+  | Freshservice | 40 MB (exactly 40 MiB was accepted, 40.004 MiB refused) | `POST` and `PUT`: HTTP 400 `{"description":"Validation failed","errors":[{"field":"attachments","message":"Total attachment(s) size is 41 MB, it should not exceed 40 MB","code":"invalid_size"}]}` |
+  | Freshdesk | The documentation says 20 MB; the tested account enforced 25 MB (24 MB accepted, 41 MB refused) | The same HTTP 400 with `invalid_size` ("should not exceed 25 MB"). About 100 MB and more is refused by nginx with HTTP 413 and an HTML body |
+  | Jira Cloud | Set per site | Documented as HTTP 413; not measured |
+
+- **Rule (own cap):** Sync Hub's download cap is 25 MiB (`MAX_BYTES` in `attachmentDownloader.ts`), shared by both
+  providers and both directions. It is below the Freshservice note limit of 40 MB, so a Jira or Freshservice file over
+  25 MiB is never copied although a Freshservice note would take it. There is one message for it, `Attachment exceeds
+  size limit (25 MB)`. `assertAttachmentSize(size)` throws it from provider metadata before any request, and the
+  download throws it when a body is over the cap. axios' own `maxContentLength` abort must stay translated into this
+  error: it used to be rethrown as `Attachment download failed`, so the size was never visible.
+- **Rule (detection):** `isAttachmentTooLarge(err)` is true for that error, for HTTP 413, and for HTTP 400 whose
+  `errors[]` has the code `invalid_size`. New transfer code must use it and must not compare messages or statuses of its
+  own.
+- **Rule (a single file that cannot fit):** a standalone attachment in either direction (`syncJiraAttachmentsToFresh`,
+  `syncFreshAttachmentsToJira`) and a Jira description image (`transferJiraAttachmentToFresh` then returns null; the
+  `[Image: X]` placeholder stays) are skipped through `skipOversized` (`attachmentSync.ts`): one `SKIPPED`
+  `SYNC_ATTACHMENTS` log and a one-sided `synced_attachments` row whose `file_hash` is `oversize:jira:<id>` or
+  `oversize:fresh:<id>`. Later passes find the row, so they neither try the file nor log it again, and the job does not
+  fail. A Freshworks inline image over a limit that has no attachment id is recorded as `oversize:image:<key>`.
+- **Rule (a comment image refused with its note):** in the create branch of `syncJiraCommentsToFresh` all files go with
+  the note, as before. When one is over the cap or Freshworks answers 400, 413 or 422, the note is posted again as text
+  only, and the comment is processed once more in the same run through the edit branch, which appends the images one by
+  one to that note (`updateNote`). Those that fit are embedded. Each refused image keeps its placeholder with one
+  `SKIPPED` `SYNC_COMMENTS` log. **No ledger row is written there**: a row would make `isAttachmentSynced` true and stop
+  the standalone attachment pass, which can still deliver that file in a private note of its own. 401, 403, 429 and 5xx
+  still fail the comment. The edit branch treats an image over the download cap like a refused upload (placeholder
+  kept). A crash after the text-only `POST` is recovered through the note marker and continues the same way.
+- **Rule (binding the files of a text-first note):** never bind a file of such a note by "it is the only file on the
+  note": it can belong to another image of the comment, or an agent added it. `synced_comments.inline_media_complete`
+  carries the difference. `0` means the files were sent with the new note, and only then may the recovery
+  (`remember()` in the edit branch of `commentSync.ts`) bind files found on it. A text-first note, and every note whose
+  images go through the edit branch, has `NULL` until it is finished: each image is bound by its own reserved upload.
+  A reservation left by an upload of unknown outcome is cleared when the standalone pass delivered the image meanwhile.
+- **Rule (a text-first note is not an edited note):** the edit branch stops when the note differs from the markup we
+  sent, so that a retry never overwrites an agent's edit. Both products change that markup: quotes are stored decoded,
+  links get `rel="noreferrer"`, `<br/>` becomes `<br>` (verified live 2026-12-17). `equivalentFreshNoteBodies` must
+  know every such rewrite, or a retry leaves the images out without a log. The pass that follows in the same run skips
+  the comparison (`textFirst`).
+- **Rule (Freshworks to Jira inline images):** with `omitRejected` (the comment path and the three description call
+  sites of `freshToJira.ts`, see §6) an image over a limit becomes `[Image omitted]` instead of failing the comment or
+  keeping `pendingJiraDescription`, which blocks the pair. `registry.oversized` writes one `SKIPPED`
+  `SYNC_ATTACHMENTS` log per image. The omitted key is recorded as for a policy-rejected image, so
+  `restoreOmittedImages` puts the original tag back on a Jira to Freshworks write (§6). Such an image can be an
+  attachment of the ticket with a signed `src` that expires, so its tag gets the attachment page URL instead (§3).
+- **Rule (`oversize:` rows are not deliveries):** `getSyncedFreshAttachmentIds` leaves them out. A reader that takes
+  such a row for a copy would tie an image to a file that was never sent.
+- **Why:** a limit that is not known to the code looks like a transient error, so the same file failed the step on every
+  pass and, for a comment, the text was lost with the image. The limit is on the note, so a refused request says nothing
+  about the other files of the comment, and they are tried one by one.
+- **Check:** write a new transfer so that an over-limit file ends in `skipOversized` or a placeholder, never in a thrown
+  error; the unit tests use fakes, so the limits themselves need a live check (throwaway ticket, a file of 41 MB).
+- **Known remainders:**
+  - A skipped file is not tried again after a limit is raised, until its ledger row is deleted:
+    `DELETE FROM synced_attachments WHERE file_hash LIKE 'oversize:%'` (add a `sync_link_id` condition to retry one
+    pair).
+  - A comment image that was refused is copied as a file of its own only with `syncAttachments` on.
+  - A file between 25 and 40 MB on Freshservice stays uncopied: raising the cap raises the memory held per queue slot
+    (§35, `QUEUE_CONCURRENCY` buffers).
+  - Uploads and downloads keep their 30 second timeout; a file that fits the limit but is slow can still fail on it.
+  - The Jira HTTP 413 was not measured. Jira may also answer it when the issue has reached its attachment limit; the
+    file is then skipped for good as well, and its ledger row has to be deleted once the issue has room.
+  - Two description images without `data-id` whose URLs differ only in the signature share one `omittedImageKey` (§3).
+    When one is over a limit and the other is not, a later Jira edit puts the wrong one of the two back.
+  - Other markup changes by Freshworks, such as an attribute not listed above, still look like an agent's edit to a retry
+    in a later run.
+- **Tests:** `freshInlineImages.test.ts`, `sideEffectRecovery.test.ts`, `attachmentDownloader.test.ts`,
+  `inlineMediaComments.test.ts`, `descriptionRejectedImages.test.ts`, `descriptionInlineImages.test.ts` in
+  `src/tests`.

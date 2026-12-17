@@ -2561,9 +2561,12 @@ export class AppDatabase {
     this.db.prepare('UPDATE synced_comments SET content_hash = ? WHERE id = ?').run(contentHash, rowId);
   }
 
-  /** Durable completion of the follow-up note embedding edit; NULL identifies legacy deliveries. */
-  setSyncedCommentInlineMediaComplete(rowId: number, complete: boolean): void {
-    this.db.prepare('UPDATE synced_comments SET inline_media_complete = ? WHERE id = ?').run(complete ? 1 : 0, rowId);
+  /**
+   * Durable completion of the follow-up note embedding edit. false: the files were sent with the new note; NULL: a legacy
+   * delivery, or images uploaded to the note one by one. Both are replayed, but only false may bind files found on the note.
+   */
+  setSyncedCommentInlineMediaComplete(rowId: number, complete: boolean | null): void {
+    this.db.prepare('UPDATE synced_comments SET inline_media_complete = ? WHERE id = ?').run(complete == null ? null : complete ? 1 : 0, rowId);
   }
 
   recordSyncedComment(syncLinkId: string, jiraCommentId: string | null, freshNoteId: number | null, contentHash: string, targetPrivate: boolean | null = null): void {
@@ -2661,10 +2664,11 @@ export class AppDatabase {
 
   /**
    * Freshworks attachment id of every Jira attachment recorded for this link, by Jira attachment id.
-   * A recorded attachment without a known Freshworks id (older rows, comment uploads) maps to null.
+   * A recorded attachment without a known Freshworks id (older rows, comment uploads) maps to null; a file skipped for
+   * its size (`oversize:` row) was never sent and is left out.
    */
   getSyncedFreshAttachmentIds(syncLinkId: string): Map<string, number | null> {
-    const rows = this.db.prepare('SELECT jira_attachment_id, fresh_attachment_id FROM synced_attachments WHERE sync_link_id = ? AND jira_attachment_id IS NOT NULL ORDER BY id')
+    const rows = this.db.prepare('SELECT jira_attachment_id, fresh_attachment_id FROM synced_attachments WHERE sync_link_id = ? AND jira_attachment_id IS NOT NULL AND COALESCE(file_hash, \'\') NOT LIKE \'oversize:%\' ORDER BY id')
       .all(syncLinkId) as Array<{ jira_attachment_id: string; fresh_attachment_id: number | null }>;
     const ids = new Map<string, number | null>();
     for (const row of rows) {

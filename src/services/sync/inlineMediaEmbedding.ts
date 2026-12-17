@@ -362,9 +362,12 @@ const isOwnPlaceholder = (open: string, close: string) => open.includes('<em>') 
  * their `[Image omitted]` placeholders, as the exact tags of the current Freshworks description `target`, so a Jira
  * description written to Freshworks never replaces them with text. Only when every placeholder is still there and
  * every image is still in `target`; otherwise `html` is returned unchanged, because which image a placeholder
- * stands for is then unknown. The tags come from the field being written, so nothing new becomes visible.
+ * stands for is then unknown. The tags come from the field being written, so nothing new becomes visible. A signed `src`
+ * `pageUrl` knows (an attachment of the ticket, omitted for its size) becomes that URL, as in restoreTransferredImages.
  */
-export function restoreOmittedImages(html: string, target: string, omitted: readonly string[] | undefined): string {
+export function restoreOmittedImages(
+  html: string, target: string, omitted: readonly string[] | undefined, pageUrl?: (attribs: Record<string, string>) => string | undefined
+): string {
   if (!omitted?.length || [...html.matchAll(OMITTED_IMAGE)].filter(match => isOwnPlaceholder(match[1], match[2])).length !== omitted.length) return html;
   const document = parseDocument(target, { decodeEntities: true, withStartIndices: true, withEndIndices: true });
   const images = DomUtils.getElementsByTagName('img', document.children, true);
@@ -373,7 +376,9 @@ export function restoreOmittedImages(html: string, target: string, omitted: read
     const index = images.findIndex(image => omittedImageKey(image.attribs) === key);
     const image = index < 0 ? undefined : images.splice(index, 1)[0];
     if (image?.startIndex == null || image.endIndex == null) return html;
-    tags.push(target.slice(image.startIndex, image.endIndex + 1));
+    const page = image.attribs.src && isSignedUrl(image.attribs.src) ? pageUrl?.(image.attribs) : undefined;
+    const tag = target.slice(image.startIndex, image.endIndex + 1);
+    tags.push(page ? withSrc(tag, page) : tag);
   }
   let next = 0;
   // The other marks (bold signature block, link around a logo) stay around the restored tag.

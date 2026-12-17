@@ -3,7 +3,7 @@ import { JiraClient } from '../jira/jiraClient.js';
 import { FreshClient } from '../freshservice/freshClient.js';
 import { adfToText, htmlToAdf } from '../jira/adfHelper.js';
 import { DomUtils, parseDocument } from 'htmlparser2';
-import { isAttachmentPolicyRejection } from '../http/attachmentDownloader.js';
+import { assertAttachmentSize, isAttachmentPolicyRejection, isAttachmentTooLarge } from '../http/attachmentDownloader.js';
 import { omittedImageKey, transferredImagePlaceholder } from './inlineMediaEmbedding.js';
 import type { TransferredDescriptionImage } from '../../types/index.js';
 
@@ -14,6 +14,8 @@ export interface InlineImageRegistry {
   attachmentId?(key: string, freshId?: number): string | undefined;
   record(key: string, filename: string, jiraAttachmentId: string | null, size: number, freshId?: number): void;
   upload?(key: string, filename: string, buffer: Buffer, jiraKey: string, jira: JiraClient, freshId?: number): Promise<{ filename: string; id: string }>;
+  /** Reports an image left out because it is over a size limit, once per image (`imageKey`: its `omittedImageKey`). */
+  oversized?(imageKey: string, jiraKey: string, error: unknown, freshId?: number): void;
 }
 
 /** One transferred inline image: its Jira attachment filename and REST attachment id (null when unknown). */
@@ -40,6 +42,7 @@ export interface FreshInlineAttachmentMetadata {
   attachment_url?: string | null;
   content_url?: string | null;
   url?: string | null;
+  size?: number;
 }
 
 function attachmentId(value: unknown): string | undefined {
@@ -150,7 +153,8 @@ export class InlineImageService {
    * replaces the <img> tags in HTML with `[Image: filename]` placeholders, and derives
    * plain text (for Jira ADF comments) from the transformed HTML.
    * With `omitRejected`, an image without verified provider metadata whose URL the download policy rejects
-   * (never fetched) becomes `[Image omitted]` instead of failing; verified images and transient errors still throw.
+   * (never fetched) becomes `[Image omitted]` instead of failing, and so does any image over a size limit (reported
+   * through `registry.oversized`); other errors of verified images and transient errors still throw.
    * `omitted` lists those images in document order by `omittedImageKey`, so `restoreOmittedImages` can find them again.
    * `tied` names the Jira copy the registry ties such an image to (`registryTiedCopy`); it then becomes that copy's
    * placeholder instead (counted in `tiedCount`, never downloaded and not listed in `media`), so a Jira image the
@@ -216,13 +220,21 @@ export class InlineImageService {
       let filename = idKey ? registry?.find(idKey, freshId) : undefined;
       let mediaAttachmentId: string | null = filename && idKey ? registry?.attachmentId?.(idKey, freshId) ?? null : null;
       if (!filename) {
+        const omitOversized = (err: unknown): boolean => {
+          if (!options?.omitRejected || !isAttachmentTooLarge(err)) return false;
+          registry?.oversized?.(omittedImageKey(image.attribs), jiraKey, err, freshId);
+          omitImage();
+          return true;
+        };
         let buffer: Buffer;
         try {
+          assertAttachmentSize(metadata?.size);
           buffer = metadata
             ? await freshClient.downloadAttachment(src)
             : await freshClient.downloadAttachment(src, { allowCredentialed: false });
         } catch (err) {
           if (options?.omitRejected && !metadata && isAttachmentPolicyRejection(err)) { omitImage(); continue; }
+          if (omitOversized(err)) continue;
           throw err;
         }
         const hashKey = `inline:sha:${crypto.createHash('sha256').update(buffer).digest('hex')}`;
@@ -233,7 +245,9 @@ export class InlineImageService {
           filename = `inline_${filenameId || Date.now()}_${index}.${imageExtension(buffer)}`;
           let jiraAttachmentId: string | null;
           if (registry?.upload) {
-            const uploaded = await registry.upload(hashKey, filename, buffer, jiraKey, jiraClient, freshId);
+            let uploaded: { filename: string; id: string };
+            try { uploaded = await registry.upload(hashKey, filename, buffer, jiraKey, jiraClient, freshId); }
+            catch (err) { if (omitOversized(err)) continue; throw err; }
             filename = uploaded.filename;
             jiraAttachmentId = uploaded.id;
           } else {

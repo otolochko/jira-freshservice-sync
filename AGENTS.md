@@ -61,7 +61,7 @@ All files are in [`docs/`](docs/). They are large (`api-reference.md` and `proje
 | Sync handlers, anti-loop, conflict policy, identity | `sync-engine.md` §1–3, §13 | 1, 2, 35, 42 |
 | Field, status, priority and user mapping; trigger filters | `sync-engine.md` §4–8, `configuration.md` §3 | 9, 11, 21, 31 |
 | Jira transitions, templates, labels ⟷ tags | `configuration.md` §3.5, §3.13 | 30, 36 |
-| Comments, attachments, inline images, sub-tasks | `sync-engine.md` §9–12 | 1–4, 6, 43 |
+| Comments, attachments, inline images, sub-tasks | `sync-engine.md` §9–12 | 1–4, 6, 43, 44 |
 | Record creation, recovery, creation intents | `database.md` §3.11, `api-reference.md` (Resolving uncertain remote creations) | 5, 7, 14, 28 |
 | Rule preview | `sync-engine.md` (Rule preview) | 10 |
 | Manual link, unlink, pushes, resync of one pair | `sync-engine.md` §17 | 13, 17 |
@@ -125,6 +125,7 @@ Invariants that are easy to break. Each is one line; the details are in the docs
 - **A deferral is not a failure:** a job postponed by the schedule, a rate-limit pause, `RecordBusyError`, or a missing or unreadable connection does not consume a retry attempt; while paused for maintenance the worker claims nothing (§20, §23, §25, §35, §37).
 - **Schedule:** `isWithinSchedule` in `scheduleHelper.ts` is the single implementation for polling, the queue, Poll Now, health and the dashboard preview; never re-implement time-zone logic. Manual sync and migration bypass the schedule (§37).
 - **Queue:** priority tiers are strict (`MANUAL`, `DISCOVERY`, `RESYNC`, `SWEEP`), and an enqueue of a waiting record raises its tier, never lowers it. Jobs run concurrently in `QUEUE_CONCURRENCY` slots (§35).
+- **Attachment size:** the provider limit counts all files of one note, and Sync Hub's own download cap is 25 MiB; a file over a limit is skipped once with one `SKIPPED` log and an `oversize:` ledger row, a comment image the note refuses stays a placeholder with the text delivered first, and new transfer code uses `isAttachmentTooLarge` (§44).
 - **Rate limits are per site:** HTTP 429 pauses only the site it came from, and header-based pacing waits but never fails a request (§20).
 - **Mapping:** `ruleMapping.ts` is the one mapping core for both handlers and rule preview; preview never re-implements it (§10).
 - **Topology map:** the Sync rules Map view draws what the tab already holds (rules, their summary, connections, health); opening or using it makes no request and adds no timer, and a rule's state text everywhere comes from `ruleStateOf` (§19).

@@ -60,8 +60,14 @@ A second change closed five more entries:
   carries the Freshdesk application type and icon, and the fallback field list leaves out the Freshservice-only fields
   on a Freshdesk connection. Example texts and placeholders that name Freshservice are unchanged.
 
-Later changes closed two more entries:
+Later changes closed four more entries:
 
+- **F7** and **F20** (attachment size limits, JFSHD-192): a file over a size limit is skipped once, with one `SKIPPED`
+  entry and a ledger row, instead of failing on every pass, and a new Jira comment with an inline image over a limit
+  is delivered as text first and the images follow one by one. A live check on 2026-12-17 found that the limit counts
+  the files of one note, not of the ticket: 40 MB on Freshservice, 25 MB on the tested Freshdesk account, answered
+  with HTTP 400 `invalid_size` (HTTP 413 from about 100 MB on Freshdesk). The own download cap of 25 MiB is unchanged,
+  so a Freshservice file of 25-40 MB is still not copied. See Project Pitfalls §44.
 - **F12** (no company or product routing): a rule can name a Freshdesk company and product (JFSHD-199). The company only
   matches incoming tickets and is never sent. See Project Pitfalls §43.
 - **F40** (raw catalogue names in the field-mapping picker): the picker offers the ticket keys (`group_id`,
@@ -120,7 +126,8 @@ Limits of the audit:
   - whether a new note or an edited note changes the ticket's `updated_at` on each platform, which decides whether
     comment changes of linked pairs arrive through discovery or only through the sweep;
   - the expiry time of a signed `attachment_url` during a long job with rate-limit pauses, and the HTTP status each
-    platform returns when the attachment size limit is exceeded;
+    platform returns when the attachment size limit is exceeded (answered by JFSHD-192 on 2026-12-17: HTTP 400 with
+    the error code `invalid_size` on both products, HTTP 413 from nginx on Freshdesk at about 100 MB and more);
   - the sort key of the Freshservice ticket listing under `order_type=asc`, and its deep-pagination behaviour;
   - requester e-mail notification of a public note created from Jira, and the portal visibility of transferred files;
   - the database-side code of manual link, unlink and creation intents, the CLI (`src/cli/configCli.ts`), parts of
@@ -148,7 +155,7 @@ are `path:line` from the audit data. "Provider fact check" names how the provide
 | F4 | A Freshworks connection's `platform` is never checked against its domain | Medium | Confirmed | No | Fixed |
 | F5 | Freshdesk historical migration stops at 9,000 tickets, or at 300 results with a query | Medium | Confirmed | Yes | Partly fixed |
 | F6 | Creation-marker scan reads every candidate ticket separately on Freshdesk | Medium | Confirmed | No | Open |
-| F7 | Total attachment size per ticket is 20 MB on Freshdesk and is not handled | Medium | Confirmed | No | Open |
+| F7 | Total attachment size per ticket is 20 MB on Freshdesk and is not handled | Medium | Confirmed | No | Fixed |
 | F8 | Freshdesk discovery orders by `updated_at`, so a ticket changed during a scan can be skipped | Medium | Partly | Partly | Open |
 | F9 | A `department_id:N` migration filter is not refused on a Freshdesk connection | Low | Partly | No | Open |
 | F10 | `bypass_mandatory` is Freshservice-only and `resolution_notes` is a Freshservice-only resolve field | Low | Partly | Partly | Open |
@@ -329,6 +336,11 @@ are `path:line` from the audit data. "Provider fact check" names how the provide
   (deliver the text, leave the image as a placeholder); write one SKIPPED entry for an individual attachment instead of
   failing on every sweep.
 - Source ids: `comments-media-attachment-total-size-limit`.
+- Fixed by JFSHD-192: the live check on 2026-12-17 showed that the limit is per note, not per ticket (100 MB in several
+  notes fitted on one ticket), 25 MB on the tested Freshdesk account although the reference says 20 MB, and 40 MB on
+  Freshservice, refused with HTTP 400 `invalid_size`. An individual attachment is now skipped once with one SKIPPED
+  entry, and a new comment with an inline image that the note refuses is delivered as text with the images appended
+  one by one. See Project Pitfalls §44.
 
 #### F8. Freshdesk discovery orders by `updated_at`, so a ticket changed during a scan can be skipped
 
@@ -444,7 +456,7 @@ are `path:line` from the audit data. "Provider fact check" names how the provide
 | F17 | Only the primary workspace is discovered, migrated, reconciled and scanned on Freshservice | High | Confirmed | Yes | Open |
 | F18 | Jira to Freshservice can create only Incidents | Medium | Confirmed | Yes | Open |
 | F19 | A Freshservice task in status 4 (Blocked) fails the tasks step on every pass | Medium | Confirmed | No | Fixed |
-| F20 | Freshservice files of 25-40 MB exceed the download cap and are not transferred | Medium | Confirmed | Partly | Open |
+| F20 | Freshservice files of 25-40 MB exceed the download cap and are not transferred | Medium | Confirmed | Partly | Fixed |
 | F21 | Rejecting an uncertain creation on Freshservice always needs a second confirmation | Low | Confirmed | Yes | Open |
 | F22 | Custom-field suggestions in the editor are filtered by the `cf_` prefix, which Freshservice fields do not have | Low | Confirmed | No | Fixed |
 | F23 | Rule preview does not reproduce the Freshservice refusal to change the ticket type | Low | Confirmed | No | Open |
@@ -531,6 +543,11 @@ are `path:line` from the audit data. "Provider fact check" names how the provide
 - Suggested fix: document it as a Freshservice limitation and skip with a single SKIPPED entry instead of a repeating
   error.
 - Source ids: `comments-media-freshservice-large-file-cap`.
+- Fixed by JFSHD-192: a file over the 25 MiB cap is skipped once with one SKIPPED entry and a ledger row, and an inline
+  image of that size becomes `[Image omitted]` instead of failing the comment. The cap itself is unchanged, so a
+  Freshservice file of 25-40 MB is still not copied (raising it raises the memory per queue slot). Freshdesk accepted
+  25 MB per note on the tested account, so the statement about 20 MB below the cap does not hold there. See Project
+  Pitfalls §44.
 
 #### Low-severity entries in this subsection
 
@@ -1032,8 +1049,8 @@ a verifier's capability correction say so in the Note column.
 | Inline image of a Jira comment to a file on the note plus <img src=/helpdesk/attachments/`<id>`> | unknown | supported | both | The same code and URL on both (src/services/freshservice/freshClient.ts:89-92, src/services/sync/commentSync.ts:495-517). A dated live confirmation of the URL exists only for Freshdesk (docs/project-pitfalls.md:455-457). Corrected by the verifier: on Freshservice only the delivery of the file to the note is verified; storing and displaying the `<img>` is not. |
 | An image added by editing a comment is appended to the same note (multipart PUT) | supported | supported | both | No capability gate; verified live on both sandboxes on 2026-11-26 (docs/project-pitfalls.md:488-489); src/services/sync/commentSync.ts:166-235. |
 | A rejected upload (400/413/422) leaves a placeholder; auto-release of the reservation after 5 minutes | supported | supported | freshdesk-only | The code has no platform branch (src/services/sync/commentSync.ts:16-19,189-225), although the constants and docs call this Freshdesk behaviour; tests of these branches run only with the freshdesk fixture (src/tests/freshInlineImages.test.ts:350-787). |
-| Jira attachments to Freshworks (private note with a file) | supported | partial | platform-agnostic-mocks | The same multipart POST (src/services/sync/attachmentSync.ts:344-379, src/services/freshservice/freshClient.ts:483-500), but the reference gives a total ticket attachment limit of 20 MB on Freshdesk against 40 MB on Freshservice; an overrun fails on every pass. |
-| Freshworks attachments (ticket + conversations) → Jira | partial | supported | platform-agnostic-mocks | src/services/sync/attachmentSync.ts:91-172 is the same; the own download limit of 25 MiB (src/services/http/attachmentDownloader.ts:7) is below the 40 MB of Freshservice, so files of 25-40 MB are not transferred; on Freshdesk the provider limit of 20 MB is below the cap. |
+| Jira attachments to Freshworks (private note with a file) | supported | partial | platform-agnostic-mocks | The same multipart POST (src/services/sync/attachmentSync.ts:344-379, src/services/freshservice/freshClient.ts:483-500), but the reference gives a total ticket attachment limit of 20 MB on Freshdesk against 40 MB on Freshservice; an overrun fails on every pass. Fixed by JFSHD-192: the limit is per note (25 MB measured on Freshdesk), and an over-limit file is skipped once (Project Pitfalls §44). |
+| Freshworks attachments (ticket + conversations) → Jira | partial | supported | platform-agnostic-mocks | src/services/sync/attachmentSync.ts:91-172 is the same; the own download limit of 25 MiB (src/services/http/attachmentDownloader.ts:7) is below the 40 MB of Freshservice, so files of 25-40 MB are not transferred; on Freshdesk the provider limit of 20 MB is below the cap. JFSHD-192: such a file is now skipped once with a SKIPPED entry, and the Freshdesk limit measured live is 25 MB per note (Project Pitfalls §44). |
 | Authorisation and kinds of download URL | supported | supported | both | A deliberate difference: a credentialed GET /api/v2/attachments/`<id>` only for Freshservice, Freshdesk downloads only signed external URLs without the key (src/services/http/attachmentDownloader.ts:61-85). |
 | Attachment host allowlist by region / data centre | partial | partial | both | The lists were compiled from observations of one tenant per platform (src/services/http/attachmentDownloader.ts:35-54); a new region gives Attachment host rejected until a manual addition (docs/project-pitfalls.md:651). |
 | syncOnlyPublicAttachments (filter of internal Jira attachments) | supported | supported | platform-agnostic-mocks | The logic is entirely on the Jira side: src/services/sync/attachmentSync.ts:235-302,318-330. |
