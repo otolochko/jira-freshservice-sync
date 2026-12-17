@@ -58,8 +58,14 @@ async function deliverFreshAttachment(
   return { id: String(attachment.id), filename: identity.marker };
 }
 
-/** Inline images share the Freshworks attachment identity whenever provider metadata confirms it. */
-export function inlineImageRegistry(db: AppDatabase, syncLinkId: string, integrationId: string): InlineImageRegistry {
+/**
+ * Inline images share the Freshworks attachment identity whenever provider metadata confirms it. `source` is the ticket
+ * and the trigger of the run, for its log entries.
+ */
+export function inlineImageRegistry(
+  db: AppDatabase, syncLinkId: string, integrationId: string, source: Required<Pick<SyncLog, 'freshId' | 'triggerSource'>>
+): InlineImageRegistry {
+  const imageOversizeKey = (imageKey: string, freshId?: number) => freshId ? oversizeKey('fresh', freshId) : oversizeKey('image', imageKey);
   const effect = (key: string, freshId?: number) => {
     const legacy = effectIdentity(FRESH_INLINE_EFFECT, integrationId, syncLinkId, key);
     return freshId && !db.getSideEffectIntent(sideEffectKey(legacy))
@@ -104,9 +110,10 @@ export function inlineImageRegistry(db: AppDatabase, syncLinkId: string, integra
       db.completeSideEffectIntent(sideEffectKey(identity));
     },
     oversized: (imageKey, jiraKey, error, freshId) => skipOversized(db, syncLinkId,
-      { key: freshId ? oversizeKey('fresh', freshId) : oversizeKey('image', imageKey), freshId, filename: 'inline image', size: 0 },
-      { integrationId, jiraKey, triggerSource: 'POLLING' },
-      `Freshworks inline image${freshId ? ` ${freshId}` : ''} not copied to Jira ${jiraKey}, "[Image omitted]" written instead`, error)
+      { key: imageOversizeKey(imageKey, freshId), freshId, filename: 'inline image', size: 0 },
+      { integrationId, jiraKey, ...source },
+      `Freshworks inline image${freshId ? ` ${freshId}` : ''} not copied to Jira ${jiraKey}, "[Image omitted]" written instead`, error),
+    isOversized: (imageKey, freshId) => db.isAttachmentSynced(syncLinkId, '', 0, imageOversizeKey(imageKey, freshId))
   };
 }
 

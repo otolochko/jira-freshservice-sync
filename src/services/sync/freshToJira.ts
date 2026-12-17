@@ -281,7 +281,7 @@ export async function handleFreshEvent(ctx: SyncHandlerContext, event: FreshSync
             let result;
             let descriptionAdf;
             try {
-              result = await ctx.inlineImageService.processFreshHtmlImagesForJira(value, link.jiraIssueKey, jiraClient, freshClient, inlineImageRegistry(ctx.db, link.id, integration.id), ticket.attachments, { omitRejected: true });
+              result = await ctx.inlineImageService.processFreshHtmlImagesForJira(value, link.jiraIssueKey, jiraClient, freshClient, inlineImageRegistry(ctx.db, link.id, integration.id, { freshId: ticketId, triggerSource: event.triggerSource || 'POLLING' }), ticket.attachments, { omitRejected: true });
               if (!result.downloadedCount && !result.omitted.length) throw new Error('No inline images transferred');
               const built = await buildJiraDescriptionAdf(result.transformedHtml, result.media, link.jiraIssueKey, jiraClient);
               if (hasMediaSingle(built)) descriptionAdf = built;
@@ -595,7 +595,7 @@ export async function handleFreshEvent(ctx: SyncHandlerContext, event: FreshSync
             jiraKey,
             jiraClient,
             freshClient,
-            inlineImageRegistry(ctx.db, newLinkId, integration.id),
+            inlineImageRegistry(ctx.db, newLinkId, integration.id, { freshId: ticketId, triggerSource: event.triggerSource || 'POLLING' }),
             ticket.attachments,
             { omitRejected: true }
           );
@@ -932,7 +932,7 @@ export async function handleFreshEvent(ctx: SyncHandlerContext, event: FreshSync
           let uploaded: InlineImageMedia[] = [];
           if (/<img\b/i.test(descToUpdate)) {
             const imgResult = await ctx.inlineImageService.processFreshHtmlImagesForJira(
-              descToUpdate, link.jiraIssueKey, jiraClient, freshClient, inlineImageRegistry(ctx.db, link.id, integration.id), ticket.attachments,
+              descToUpdate, link.jiraIssueKey, jiraClient, freshClient, inlineImageRegistry(ctx.db, link.id, integration.id, { freshId: ticketId, triggerSource: event.triggerSource || 'POLLING' }), ticket.attachments,
               { omitRejected: true, tied: descReadTarget ? registryTiedCopy(ctx.db, link, descReadTarget, ticket) : undefined }
             );
             if (imgResult.downloadedCount > 0 || imgResult.omitted.length || imgResult.tiedCount) { descToUpdate = imgResult.transformedHtml; uploaded = imgResult.media; }

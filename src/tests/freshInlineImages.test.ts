@@ -911,11 +911,11 @@ for (const platform of platforms) {
   });
 
   test(`${platform}: an image over the download cap by metadata is never downloaded and the small one next to it is embedded`, async t => {
-    const f = fixture(t, platform, 'big.png', { images: [{ name: 'big.png', size: OVER_CAP }, { name: 'small.png', size: 3 }] });
+    const f = fixture(t, platform, 'small.png', { images: [{ name: 'small.png', size: 3 }, { name: 'big.png', size: OVER_CAP }] });
     await f.run();
     assert.equal(f.conversations.length, 1);
     const [note] = f.conversations;
-    assert.equal(f.downloads.includes('https://jira/att/900'), false, 'the big file is not downloaded');
+    assert.deepEqual(f.downloads, ['https://jira/att/900'], 'the small file is downloaded once, the big one never');
     assert.equal(f.requests.some(request => request.files.includes('big.png')), false, 'the big file is not uploaded');
     assert.deepEqual(sent(f), ['POST:', 'PUT:small.png', 'PUT:']);
     assert.ok(note.body.includes(tag(platform, 60, 'small.png')));
@@ -924,7 +924,7 @@ for (const platform of platforms) {
     assert.match(skippedLogs(f)[0], /"big\.png" is over the download size limit/);
     assert.equal(failedLogs(f), 0);
     assert.equal(f.intents(), 0);
-    assert.equal(f.db.isAttachmentSynced('pair', 'big.png', OVER_CAP, undefined, '900'), false);
+    assert.equal(f.db.isAttachmentSynced('pair', 'big.png', OVER_CAP, undefined, '901'), false);
     await f.run();
     assert.equal(f.requests.length, 3);
     assert.equal(skippedLogs(f).length, 1);

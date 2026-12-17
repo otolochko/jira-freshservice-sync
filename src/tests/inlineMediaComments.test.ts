@@ -227,7 +227,42 @@ test('an inline image without metadata whose download is over the limit is omitt
   assert.equal(f.calls.updates.length, 1);
   assert.match(adfToText(f.calls.updates[0].body), /second[\s\S]*\[Image omitted\]/);
   assert.equal(skipped(f).length, 1, 'the same image is not logged again');
+  assert.equal(f.downloads(), 1, 'nor downloaded again');
   assert.equal(f.db.getLogs(100, 0, 'FAILED').length, 0);
+});
+
+for (const [label, tag, attachments] of [
+  ['with attachment metadata', `<img src="${BIG_URL}" data-id="55">`, [{ id: 55, name: 'big.png', size: 3, attachment_url: BIG_URL }]],
+  ['with a data-id only', `<img src="${BIG_URL}" data-id="55">`, []]
+] as const) {
+  test(`an inline image Jira refused for its size (${label}) is neither downloaded nor uploaded again when the note is edited`, async t => {
+    const f = fixture(t, async () => UUID_A);
+    let attempts = 0;
+    f.jira.addAttachment = async () => { attempts++; throw Object.assign(new Error('HTTP 413'), { response: { status: 413 } }); };
+    f.conversations.push(note(`<p>first</p>${tag}`, { body_text: 'first', attachments }));
+    await f.engine.syncFreshConversationsToJira(1, 'P-1', 'pair', f.jira, f.fresh, f.rule, 'MANUAL');
+    assert.deepEqual({ attempts, downloads: f.downloads() }, { attempts: 1, downloads: 1 });
+    assert.deepEqual(skipped(f).map(log => [log.jiraKey, log.freshId, log.triggerSource]), [['P-1', 1, 'MANUAL']], 'the entry names the ticket and the trigger of the run');
+
+    f.conversations[0].body = `<p>second</p>${tag}`; f.conversations[0].body_text = 'second';
+    await f.toJira();
+    assert.match(adfToText(f.calls.updates[0].body), /second[\s\S]*\[Image omitted\]/);
+    assert.deepEqual({ attempts, downloads: f.downloads() }, { attempts: 1, downloads: 1 });
+    assert.equal(skipped(f).length, 1);
+  });
+}
+
+test('an oversized image does not hide another image whose URL differs only in the signature', async t => {
+  const url = (token: string) => `https://eucattachment.freshdesk.com/inline/attachment?token=${token}`;
+  const f = fixture(t, async () => UUID_A, async src => { if (src.endsWith('big')) throw sizeError(); return Buffer.from('small'); });
+  const body = (text: string) => `<p>${text}</p><p><img src="${url('small')}"></p><p><img src="${url('big')}"></p>`;
+  f.conversations.push(note(body('first'), { body_text: 'first' }));
+  await f.toJira();
+  assert.equal(mediaNodes(f.jiraComments[0].body).length, 1);
+  f.conversations[0].body = body('second'); f.conversations[0].body_text = 'second';
+  await f.toJira();
+  assert.equal(mediaNodes(f.calls.updates[0].body).length, 1, 'the small image stays embedded');
+  assert.match(adfToText(f.calls.updates[0].body), /\[Image omitted\]/);
 });
 
 for (const status of [413, 400]) {

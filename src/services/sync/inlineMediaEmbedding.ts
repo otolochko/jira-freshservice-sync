@@ -215,7 +215,7 @@ export function freshUrlAttachmentId(src: string): number | undefined {
 const SIGNATURE_PARAM = /^(?:token|jwt|signature|expires|policy|key-pair-id|x-amz-.+|x-goog-.+)$/i;
 
 /** Whether `src` carries a signature parameter: it may be signed for one read and expire. */
-function isSignedUrl(src: string): boolean {
+export function isSignedUrl(src: string): boolean {
   try { return [...new URL(src).searchParams.keys()].some(key => SIGNATURE_PARAM.test(key)); } catch { return false; }
 }
 

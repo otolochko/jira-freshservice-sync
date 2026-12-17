@@ -420,6 +420,7 @@ for (const platform of ['freshservice', 'freshdesk'] as const) for (const source
     assert.equal(f.link()?.metadata?.omittedDescriptionImages?.length, 1);
     assert.deepEqual({ uploads: f.jiraUploads.length, requests: f.requested.length }, { uploads: 0, requests: 0 });
     assert.equal(skipped(f).length, 1);
+    assert.equal(skipped(f)[0].freshId, f.ticket.id, 'the entry is found by the ticket');
     assert.match(skipped(f)[0].message, /Freshworks inline image 55 not copied to Jira P-1.*Attachment exceeds size limit \(25 MB\)/);
     assert.equal(f.db.getLogs(100, 0, 'FAILED').length, 0);
 

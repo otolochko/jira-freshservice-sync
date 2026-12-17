@@ -373,7 +373,7 @@ test('inline upload accepted before registry record failure recovers the same at
   const service = new InlineImageService();
   failOnce(f.db, 'recordSyncedAttachment');
   const deliver = () => service.processFreshHtmlImagesForJira('<p>Image <img src="https://fresh.invalid/image"></p>',
-    'P-1', f.jira, f.fresh, inlineImageRegistry(f.db, 'pair', 'i'));
+    'P-1', f.jira, f.fresh, inlineImageRegistry(f.db, 'pair', 'i', { freshId: 1, triggerSource: 'POLLING' }));
   await assert.rejects(deliver(), /local ledger unavailable/);
   assert.equal(pending(f.db), 1);
   await f.engine.syncJiraAttachmentsToFresh('P-1', 1, 'pair', f.jira, f.fresh, f.rule);

@@ -4,7 +4,7 @@ import { FreshClient } from '../freshservice/freshClient.js';
 import { adfToText, htmlToAdf } from '../jira/adfHelper.js';
 import { DomUtils, parseDocument } from 'htmlparser2';
 import { assertAttachmentSize, isAttachmentPolicyRejection, isAttachmentTooLarge } from '../http/attachmentDownloader.js';
-import { omittedImageKey, transferredImagePlaceholder } from './inlineMediaEmbedding.js';
+import { isSignedUrl, omittedImageKey, transferredImagePlaceholder } from './inlineMediaEmbedding.js';
 import type { TransferredDescriptionImage } from '../../types/index.js';
 
 /** Remembers which inline images already exist as Jira attachments for one linked pair. */
@@ -16,6 +16,8 @@ export interface InlineImageRegistry {
   upload?(key: string, filename: string, buffer: Buffer, jiraKey: string, jira: JiraClient, freshId?: number): Promise<{ filename: string; id: string }>;
   /** Reports an image left out because it is over a size limit, once per image (`imageKey`: its `omittedImageKey`). */
   oversized?(imageKey: string, jiraKey: string, error: unknown, freshId?: number): void;
+  /** Whether `oversized` (or the attachment pass) already recorded this image: it is left out without another transfer. */
+  isOversized?(imageKey: string, freshId?: number): boolean;
 }
 
 /** One transferred inline image: its Jira attachment filename and REST attachment id (null when unknown). */
@@ -220,6 +222,9 @@ export class InlineImageService {
       let filename = idKey ? registry?.find(idKey, freshId) : undefined;
       let mediaAttachmentId: string | null = filename && idKey ? registry?.attachmentId?.(idKey, freshId) ?? null : null;
       if (!filename) {
+        // Images without an id whose URLs differ only in the signature share one key, so such a key proves nothing here.
+        const identified = Boolean(freshId || image.attribs['data-id'] || !isSignedUrl(src));
+        if (options?.omitRejected && identified && registry?.isOversized?.(omittedImageKey(image.attribs), freshId)) { omitImage(); continue; }
         const omitOversized = (err: unknown): boolean => {
           if (!options?.omitRejected || !isAttachmentTooLarge(err)) return false;
           registry?.oversized?.(omittedImageKey(image.attribs), jiraKey, err, freshId);

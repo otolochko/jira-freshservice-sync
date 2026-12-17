@@ -115,9 +115,10 @@ export async function syncJiraCommentsToFresh(
       const fileHashes = new Map<string, string>();
       let files: Array<{ filename: string; buffer: Buffer }> = [];
       const download = async (selected = missing) => {
+        // All sizes first, so no other file is downloaded for a note that will not carry it.
+        for (const att of selected) assertAttachmentSize(att.size);
         files = await Promise.all(selected.map(async att => {
           if (!att.content) throw new Error('Jira comment attachment has no download URL');
-          assertAttachmentSize(att.size);
           const buffer = await jiraClient.downloadAttachment(att.content);
           fileHashes.set(String(att.id), `inline:sha:${crypto.createHash('sha256').update(buffer).digest('hex')}`);
           return { filename: att.filename, buffer };
@@ -365,7 +366,7 @@ export async function syncFreshConversationsToJira(
             message: `Freshworks note ${conv.id}: visibility tightened (or unknown for older rows); edit not propagated to a possibly public copy` });
           continue;
         }
-        const updated = await renderJiraCommentBody(db, inlineImageService, conv, bodyText, marker, jiraKey, freshTicketId, syncLinkId, jiraClient, freshClient, integration);
+        const updated = await renderJiraCommentBody(db, inlineImageService, conv, bodyText, marker, jiraKey, freshTicketId, syncLinkId, jiraClient, freshClient, integration, triggerSource);
         try {
           await jiraClient.updateComment(jiraKey, syncedRow.jiraCommentId, updated);
         } catch (err: any) {
@@ -383,7 +384,7 @@ export async function syncFreshConversationsToJira(
         continue;
       }
 
-      const formattedComment = await renderJiraCommentBody(db, inlineImageService, conv, bodyText, marker, jiraKey, freshTicketId, syncLinkId, jiraClient, freshClient, integration);
+      const formattedComment = await renderJiraCommentBody(db, inlineImageService, conv, bodyText, marker, jiraKey, freshTicketId, syncLinkId, jiraClient, freshClient, integration, triggerSource);
 
       const createdComment = await deliverSideEffect({ db,
         identity: effectIdentity('COMMENT_FRESH_TO_JIRA', integration.id, syncLinkId, conv.id, marker),
@@ -564,7 +565,8 @@ function renderFreshNoteBody(comment: any, header: string | null, marker: string
  */
 async function renderJiraCommentBody(
   db: AppDatabase, inlineImageService: InlineImageService, conv: any, bodyText: string, marker: string,
-  jiraKey: string, freshTicketId: number, syncLinkId: string, jiraClient: JiraClient, freshClient: FreshClient, integration: IntegrationRule
+  jiraKey: string, freshTicketId: number, syncLinkId: string, jiraClient: JiraClient, freshClient: FreshClient, integration: IntegrationRule,
+  triggerSource: SyncLog['triggerSource']
 ): Promise<any> {
   const rawBody = conv.body || conv.body_text || '';
   const hasHtml = Boolean(conv.body);
@@ -574,7 +576,7 @@ async function renderJiraCommentBody(
   if (integration.syncInlineImages !== false && /<img\b/i.test(rawBody)) {
     try {
       const imgResult = await inlineImageService.processFreshHtmlImagesForJira(
-        rawBody, jiraKey, jiraClient, freshClient, inlineImageRegistry(db, syncLinkId, integration.id), conv.attachments, { omitRejected: true }
+        rawBody, jiraKey, jiraClient, freshClient, inlineImageRegistry(db, syncLinkId, integration.id, { freshId: freshTicketId, triggerSource }), conv.attachments, { omitRejected: true }
       );
       processedHtml = imgResult.transformedHtml;
       // Resolved before the comment is created, so a transient failure here is retried without a side effect.

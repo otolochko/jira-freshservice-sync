@@ -3582,7 +3582,9 @@ below found a limit per note.
 - **Rule (Freshworks to Jira inline images):** with `omitRejected` (the comment path and the three description call
   sites of `freshToJira.ts`, see §6) an image over a limit becomes `[Image omitted]` instead of failing the comment or
   keeping `pendingJiraDescription`, which blocks the pair. `registry.oversized` writes one `SKIPPED`
-  `SYNC_ATTACHMENTS` log per image. The omitted key is recorded as for a policy-rejected image, so
+  `SYNC_ATTACHMENTS` log per image, with the ticket id and the trigger of the run, and `registry.isOversized` keeps a
+  later edit or resync from downloading and uploading the recorded image again. Only a key that names one image counts
+  there: a Freshworks id, a `data-id` or an unsigned URL. The omitted key is recorded as for a policy-rejected image, so
   `restoreOmittedImages` puts the original tag back on a Jira to Freshworks write (§6). Such an image can be an
   attachment of the ticket with a signed `src` that expires, so its tag gets the attachment page URL instead (§3).
 - **Rule (`oversize:` rows are not deliveries):** `getSyncedFreshAttachmentIds` leaves them out. A reader that takes
@@ -3603,7 +3605,8 @@ below found a limit per note.
   - The Jira HTTP 413 was not measured. Jira may also answer it when the issue has reached its attachment limit; the
     file is then skipped for good as well, and its ledger row has to be deleted once the issue has room.
   - Two description images without `data-id` whose URLs differ only in the signature share one `omittedImageKey` (§3).
-    When one is over a limit and the other is not, a later Jira edit puts the wrong one of the two back.
+    When one is over a limit and the other is not, a later Jira edit puts the wrong one of the two back. An image with
+    such a key is also transferred again (and refused again) on every edit, because its row may belong to the other one.
   - Other markup changes by Freshworks, such as an attribute not listed above, still look like an agent's edit to a retry
     in a later run.
 - **Tests:** `freshInlineImages.test.ts`, `sideEffectRecovery.test.ts`, `attachmentDownloader.test.ts`,
