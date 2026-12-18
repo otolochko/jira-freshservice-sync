@@ -249,7 +249,7 @@ Problems are reported only for enabled integrations that have both connections a
 
 A rule switched from bidirectional to one-way keeps the `polling_state` row of the dropped direction: `polling` still lists it, with `stale: false` and the `lastError` it last recorded, but it raises no problem, and `GET /api/metrics` does not export it. The row keeps the direction's checkpoint, so switching the rule back to bidirectional continues from it.
 
-**Polling rows.** `polling` lists every checkpoint row of a parsed rule (in `polling_state` order), then every direction an enabled rule polls that has no row yet, with `cursor`, `lastCompletedAt` and `nextRunAt` null. Besides the fields above, each row has:
+**Polling rows.** `polling` lists every checkpoint row of a parsed rule (in `polling_state` order), then every direction an enabled rule with both connections assigned polls that has no row yet, with `cursor`, `lastCompletedAt` and `nextRunAt` null. An enabled rule without both connections gets rows only once the poller records its `No Jira/Freshworks connection assigned` error in `polling_state` (`coverage` `OFF`, with that `lastError`). Besides the fields above, each row has:
 
 - `cursor`: the checkpoint. Changes before it were discovered and queued (the checkpoint moves only after the queue write); the next cycle reads from it minus the five-minute overlap. Before the first completed cycle it is where discovery starts.
 - `lastScan`: `FULL` or `PARTIAL` for the last completed cycle, `null` before the first one or for a cycle completed before this was recorded. A failed cycle does not change it.

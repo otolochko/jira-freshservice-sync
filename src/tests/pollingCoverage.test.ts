@@ -164,7 +164,14 @@ test('a rule without checkpoint rows lists every direction it polls, waiting for
 
     f.db.saveIntegration({ ...f.db.getIntegration('rule')!, enabled: false });
     assert.deepEqual(report(f).polling, [], 'a disabled rule without rows lists nothing');
-    f.db.saveIntegration({ ...f.db.getIntegration('rule')!, enabled: true, direction: 'FRESH_TO_JIRA' });
+    f.db.saveIntegration({ ...f.db.getIntegration('rule')!, enabled: true, freshConnectionId: undefined });
+    assert.deepEqual(report(f).polling, [], 'an enabled rule without both connections is not polled and lists nothing');
+    f.db.getOrCreatePollingState('rule', 'JIRA_TO_FRESH', iso(0));
+    f.db.failPollingCycle('rule', 'JIRA_TO_FRESH', 'No Jira/Freshworks connection assigned', iso(60));
+    assert.deepEqual(report(f).polling.map(row => [row.direction, row.coverage, row.lastError]),
+      [['JIRA_TO_FRESH', 'OFF', 'No Jira/Freshworks connection assigned']], 'the row the poller writes for it is listed as not polled');
+    raw(f.db).prepare('DELETE FROM polling_state').run();
+    f.db.saveIntegration({ ...f.db.getIntegration('rule')!, freshConnectionId: f.ids.freshConnectionId, direction: 'FRESH_TO_JIRA' });
     assert.deepEqual(report(f).polling.map(row => row.direction), ['FRESH_TO_JIRA'], 'only the direction the rule polls');
   } finally { f.db.close(); }
 });

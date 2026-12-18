@@ -154,14 +154,17 @@ export function buildHealthReport(
     report.problems.push({ area: 'rules', message: `Rule "${row.name}" (${row.id}) has invalid configuration; polling and sync skip it. ` +
       'Restore the database from a backup to keep its synced pairs, or delete the rule on the Sync rules tab (its pairs are forgotten)' });
   }
-  // The checkpoint rows of parsed rules, then every direction an enabled rule polls that has no row yet (the poller has not
-  // reached it: paused, rate limited, or its row was deleted by a connection move), so a direction without history is listed.
+  // The checkpoint rows of parsed rules, then every direction an enabled rule with both connections polls that has no row yet
+  // (the poller has not reached it: paused, rate limited, or its row was deleted by a connection move), so a direction
+  // without history is listed. A rule without both connections is not polled, so it gets no such row: the card's empty
+  // text names that case, and the poller's own "No Jira/Freshworks connection assigned" row lists it once written.
   const states = db.getPollingStates();
   const directions: Array<{ rule: IntegrationRule; direction: PollingDirection; state: PollingState | null }> = states
     .flatMap(state => { const rule = integrations.get(state.integrationId); return rule ? [{ rule, direction: state.direction, state }] : []; });
   for (const rule of rules) {
+    if (!rule.enabled || !rule.jiraConnectionId || !rule.freshConnectionId) continue;
     for (const direction of POLLING_DIRECTIONS) {
-      if (rule.enabled && pollsDirection(rule, direction) && !states.some(s => s.integrationId === rule.id && s.direction === direction)) {
+      if (pollsDirection(rule, direction) && !states.some(s => s.integrationId === rule.id && s.direction === direction)) {
         directions.push({ rule, direction, state: null });
       }
     }

@@ -875,7 +875,7 @@ export interface LinkedSweepStatus {
 
 /**
  * One polling direction of a parsed rule in the health report: every direction with a checkpoint row, and every direction an
- * enabled rule polls that has none yet (then `cursor`, `lastCompletedAt` and `nextRunAt` are null).
+ * enabled rule with both connections assigned polls that has none yet (then `cursor`, `lastCompletedAt` and `nextRunAt` are null).
  */
 export interface HealthPollingRow {
   integrationId: string;
