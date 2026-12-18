@@ -47,6 +47,14 @@ export function wizardOptionsPart() {
     get wizardFreshProductOptions(): IdName[] {
       return this.withCurrentIdOption(this.freshProducts, this.wizardForm.freshProductId);
     },
+    get wizardFreshWorkspaceOptions(): IdName[] {
+      return this.withCurrentIdOption(this.freshWorkspaces, this.wizardForm.freshWorkspaceId);
+    },
+    /** What a rule without a workspace reads: `Primary workspace (IT)`, without the name until it is loaded. */
+    get wizardFreshPrimaryWorkspaceLabel(): string {
+      const primary = this.freshWorkspaces.find(w => w.primary === true);
+      return 'Primary workspace' + (primary ? ' (' + primary.name + ')' : '');
+    },
     /** The comment header choice of one side: DEFAULT (unset), NONE (false) or CUSTOM (a template). */
     commentHeaderMode(side: 'freshNote' | 'jiraComment'): 'DEFAULT' | 'NONE' | 'CUSTOM' {
       const value = this.wizardForm.commentHeaderTemplates[side];

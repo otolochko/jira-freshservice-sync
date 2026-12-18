@@ -171,7 +171,7 @@ export function topologyPart() {
     /** The layout of the filtered rules over the loaded connections (rebuilt only when its inputs changed). */
     get topologyLayout(): TopologyLayout {
       const rules = this.filteredIntegrations;
-      const rule = (r: IntegrationRule) => [r.id, r.name, r.direction, r.jiraProjectKey, r.jiraConnectionId, r.freshConnectionId, r.freshGroupId, r.freshDepartmentId, r.freshCompanyId, r.freshProductId].join('\u0001');
+      const rule = (r: IntegrationRule) => [r.id, r.name, r.direction, r.jiraProjectKey, r.jiraConnectionId, r.freshConnectionId, r.freshGroupId, r.freshDepartmentId, r.freshCompanyId, r.freshProductId, r.freshWorkspaceId].join('\u0001');
       const connection = (c: App['connections'][number]) => [c.id, c.name, c.type, c.unreadable, c.config?.baseUrl, c.config?.domain, c.config?.platform].join('\u0001');
       const key = rules.map(rule).join('\u0002') + '\u0003' + this.connections.map(connection).join('\u0002');
       if (layoutCache && layoutCache.key === key && layoutCache.rules.length === rules.length && rules.every((r, i) => r === layoutCache!.rules[i])) return layoutCache.layout;

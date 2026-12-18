@@ -125,7 +125,7 @@ export class CreationIntentService {
       // An attempt may have started or ended before the lock was taken.
       const checked = this.rejectable(integrationId, rejection);
       if (checked.sourceConnectionId !== sourceConnectionId) throw new CreationIntentResolutionError(409, 'The creation intent changed; reload the Inbox');
-      if (markerSearch === 'none-found') await this.searchMarker(integrationId, direction, marker, checked.intent.createdAt);
+      if (markerSearch === 'none-found') await this.searchMarker(integrationId, direction, marker, checked.intent.createdAt, checked.freshWorkspaceId);
       // The rule may have been disabled or changed direction during the search.
       const current = this.readRule(integrationId);
       const queue = current.enabled && (current.direction === 'BIDIRECTIONAL' || current.direction === direction);
@@ -140,7 +140,7 @@ export class CreationIntentService {
   }
 
   /**
-   * The rule, source connection and intent of a reject, or the 404/409 that refuses it: the intent must belong to the
+   * The source connection, intent and Freshservice workspace of a reject, or the 404/409 that refuses it: the intent must belong to the
    * rule, still be the attempt the operator saw (same marker and `createdAt`; a reopened attempt keeps its marker but
    * restarts `createdAt`) and be neither resolved nor rejected.
    */
@@ -157,7 +157,7 @@ export class CreationIntentService {
     }
     if (intent.remoteResult !== undefined) throw new CreationIntentResolutionError(409, 'Creation intent is already resolved');
     if (intent.rejected) throw new CreationIntentResolutionError(409, 'Creation intent is already rejected');
-    return { sourceConnectionId, intent };
+    return { sourceConnectionId, intent, freshWorkspaceId: rule.freshWorkspaceId };
   }
 
   /** The rule; a row whose configuration cannot be parsed answers a fixed message, never the stored text. */
@@ -170,7 +170,7 @@ export class CreationIntentService {
   }
 
   /** Searches the target provider for the marker; throws 409 when a record has it or the search cannot be completed. */
-  private async searchMarker(integrationId: string, direction: Rejection['direction'], marker: string, createdAt: string): Promise<void> {
+  private async searchMarker(integrationId: string, direction: Rejection['direction'], marker: string, createdAt: string, freshWorkspaceId?: number): Promise<void> {
     let clients: VerificationClients | null;
     try { clients = this.getClients(integrationId); }
     catch (error) {
@@ -191,7 +191,8 @@ export class CreationIntentService {
     try {
       if (direction === 'JIRA_TO_FRESH') {
         const tickets = await findFreshCreationMarker(clients.freshClient, marker, createdAt,
-          { maxPages: this.options.scanPages ?? 10, deadline: now() + (this.options.scanBudgetMs ?? 20_000), now });
+          { maxPages: this.options.scanPages ?? 10, deadline: now() + (this.options.scanBudgetMs ?? 20_000), now },
+          freshWorkspaceId);
         found = tickets.map(ticket => ({ freshTicketId: Number(ticket.id) }));
       } else {
         found = (await clients.jiraClient.findCreationMarker(marker)).map(issue => ({ jiraKey: issue.key }));
@@ -210,10 +211,10 @@ export class CreationIntentService {
     if (found.length) {
       throw new CreationIntentResolutionError(409, 'A record containing the creation marker exists; resolve the creation with it instead of rejecting', { found });
     }
-    // A Freshservice listing covers only the primary workspace and has no documented creation-time order, so a
-    // ticket created in another workspace, or moved between pages, is never seen: only a match is evidence there.
+    // A Freshservice listing covers one workspace (the rule's, else the primary one) and has no documented creation-time
+    // order, so a ticket created in another workspace, or moved between pages, is never seen: only a match is evidence there.
     if (direction === 'JIRA_TO_FRESH' && this.db.getFreshConnectionConfig(clients.freshConnectionId)?.platform !== 'freshdesk') {
-      throw incomplete('Freshservice lists only the primary workspace, so a scan without a match is not proof that no ticket has the marker');
+      throw incomplete('Sync Hub reads one Freshservice workspace at a time, so a scan without a match is not proof that no ticket has the marker');
     }
   }
 }

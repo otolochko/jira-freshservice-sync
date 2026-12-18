@@ -646,6 +646,7 @@ export class AppDatabase {
         fresh_group_id INTEGER,
         fresh_company_id INTEGER,
         fresh_product_id INTEGER,
+        fresh_workspace_id INTEGER,
         direction TEXT NOT NULL,
         conflict_resolution TEXT DEFAULT 'LAST_WINS',
         sync_comments INTEGER NOT NULL DEFAULT 1,
@@ -854,6 +855,7 @@ export class AppDatabase {
     ensureColumn('integrations', 'slug', 'TEXT');
     ensureColumn('integrations', 'fresh_company_id', 'INTEGER');
     ensureColumn('integrations', 'fresh_product_id', 'INTEGER');
+    ensureColumn('integrations', 'fresh_workspace_id', 'INTEGER');
     ensureColumn('queue_jobs', 'dedup_key', 'TEXT');
     ensureColumn('queue_jobs', 'priority', 'INTEGER NOT NULL DEFAULT 0');
     ensureColumn('queue_jobs', 'integration_id', 'TEXT');
@@ -1403,6 +1405,7 @@ export class AppDatabase {
       freshGroupId: r.fresh_group_id,
       freshCompanyId: r.fresh_company_id ?? undefined,
       freshProductId: r.fresh_product_id ?? undefined,
+      freshWorkspaceId: r.fresh_workspace_id ?? undefined,
       jiraConnectionId: r.jira_connection_id ?? null,
       freshConnectionId: r.fresh_connection_id ?? null,
       direction: r.direction,
@@ -1587,7 +1590,7 @@ export class AppDatabase {
     this.db.prepare(`
       INSERT INTO integrations (
         id, name, enabled, jira_project_key, jira_issue_type,
-        fresh_ticket_type, fresh_department_id, fresh_group_id, fresh_company_id, fresh_product_id, direction,
+        fresh_ticket_type, fresh_department_id, fresh_group_id, fresh_company_id, fresh_product_id, fresh_workspace_id, direction,
         conflict_resolution, sync_comments, sync_attachments, sync_only_public_attachments,
         sync_internal_notes, sync_inline_images, pairing_comment_enabled, technical_signatures_enabled, jira_unflagged_comment_visibility, trigger_filters,
         jira_custom_field_for_ticket_id, fresh_custom_field_for_issue_key,
@@ -1598,7 +1601,7 @@ export class AppDatabase {
         fresh_resolve_fields, fresh_bypass_mandatory_on_resolve, jira_transition_fields, jira_transition_paths, fresh_closed_statuses,
         title_templates, comment_header_templates, label_tag_filter,
         jira_connection_id, fresh_connection_id, slug, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
       ON CONFLICT(id) DO UPDATE SET
         name = excluded.name,
         enabled = excluded.enabled,
@@ -1609,6 +1612,7 @@ export class AppDatabase {
         fresh_group_id = excluded.fresh_group_id,
         fresh_company_id = excluded.fresh_company_id,
         fresh_product_id = excluded.fresh_product_id,
+        fresh_workspace_id = excluded.fresh_workspace_id,
         direction = excluded.direction,
         conflict_resolution = excluded.conflict_resolution,
         sync_comments = excluded.sync_comments,
@@ -1661,6 +1665,7 @@ export class AppDatabase {
       rule.freshGroupId || null,
       rule.freshCompanyId || null,
       rule.freshProductId || null,
+      rule.freshWorkspaceId || null,
       rule.direction,
       rule.conflictResolution || 'LAST_WINS',
       rule.syncComments ? 1 : 0,

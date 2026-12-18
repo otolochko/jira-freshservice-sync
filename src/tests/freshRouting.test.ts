@@ -63,6 +63,50 @@ test('a ticket of another company or product is skipped with the reason, and a l
   } finally { db.close(); }
 });
 
+test('new Freshservice routing checks the workspace; a ticket without one matches no rule that names it, an unset rule takes any', () => {
+  const scoped = { ...rule('r'), freshWorkspaceId: 3 };
+  assert.equal(matchesFreshNewItem(scoped, { workspace_id: 3 }), true);
+  for (const ticket of [{ workspace_id: 2 }, { workspace_id: null }, {}]) {
+    assert.equal(matchesFreshNewItem(scoped, ticket), false, JSON.stringify(ticket));
+  }
+  for (const ticket of [{ workspace_id: 2 }, { workspace_id: null }, {}]) {
+    assert.equal(matchesFreshNewItem(rule('any'), ticket), true, JSON.stringify(ticket));
+    // The database returns null for a rule without one.
+    assert.equal(matchesFreshNewItem({ ...rule('any'), freshWorkspaceId: null } as any, ticket), true);
+  }
+});
+
+test('a ticket of another workspace is skipped with the reason naming both ids, and a linked one keeps syncing after it moves', async () => {
+  const db = new AppDatabase(':memory:');
+  const ids = addConnections(db);
+  db.saveIntegration({ ...rule('hr'), ...ids, freshWorkspaceId: 3 });
+  let creates = 0;
+  const engine: any = new SyncEngine(db, { sendFailureAlert: async () => {} } as any);
+  let current: any;
+  // A manual sync reads the ticket again, as the provider holds it.
+  engine.getClients = () => ({ jiraClient: { createIssue: async () => ({ id: String(++creates), key: `P-${creates}` }), transitionIssueToStatus: async () => true },
+    freshClient: { getTicket: async () => current }, ...ids });
+  const sync = async (id: number, workspace_id: number | null | undefined, triggerSource?: 'MANUAL') => {
+    let reason = '';
+    current = { id, subject: 'test', description: '<p>body</p>', priority: 2, status: 2, responder_id: null, workspace_id };
+    await engine.handleFreshEvent({ integrationId: 'hr', triggerSource, onDiagnostic: (d: any) => { reason = d.reason; }, ticket: current });
+    return reason;
+  };
+  try {
+    assert.equal(await sync(1, 2, 'MANUAL'), "Ticket workspace ID '2' does not match rule workspace ID '3'");
+    assert.equal(await sync(1, undefined), "Ticket workspace ID 'none' does not match rule workspace ID '3'");
+    assert.equal(creates, 0);
+    // A manual sync leaves a SKIPPED log with the same reason.
+    const logs = db.getLogs(10, 0).filter((log: any) => log.status === 'SKIPPED');
+    assert.deepEqual(logs.map((log: any) => log.message), ["SKIPPED: Freshworks ticket #1: Ticket workspace ID '2' does not match rule workspace ID '3'"]);
+    await sync(1, 3);
+    assert.equal(creates, 1);
+    await sync(1, 2);
+    assert.equal(creates, 1);
+    assert.equal(db.getSyncLinkByFreshId(ids.freshConnectionId, 1)!.integrationId, 'hr');
+  } finally { db.close(); }
+});
+
 test('unlinked Incident and Service Request use separate integrations; linked records retain ownership', async () => {
   const db = new AppDatabase(':memory:');
   const ids = addConnections(db);

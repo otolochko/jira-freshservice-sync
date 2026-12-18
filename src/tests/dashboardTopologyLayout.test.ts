@@ -97,6 +97,9 @@ test('freshTargetLabel: variants', () => {
   assert.equal(freshTargetLabel(rule('r', { freshDepartmentId: 5 })), 'Department 5');
   assert.equal(freshTargetLabel(rule('r', { freshCompanyId: 8, freshProductId: 3 })), 'Company 8 · Product 3');
   assert.equal(freshTargetLabel(rule('r', { freshGroupId: 12, freshCompanyId: 8 })), 'Group 12 · Company 8');
+  assert.equal(freshTargetLabel(rule('r', { freshWorkspaceId: 3, freshGroupId: 12 })), 'Workspace 3 · Group 12');
+  assert.equal(freshTargetLabel(rule('r', { freshWorkspaceId: 3 })), 'Workspace 3');
+  assert.equal(freshTargetLabel(rule('r', { freshWorkspaceId: 0 })), 'No group or department');
   assert.equal(freshTargetLabel(rule('r')), 'No group or department');
   assert.equal(freshTargetLabel(rule('r', { freshGroupId: 0, freshDepartmentId: NaN })), 'No group or department');
   assert.equal(freshTargetLabel(rule('r', { freshGroupId: null, freshDepartmentId: null })), 'No group or department');
@@ -162,7 +165,7 @@ test('buildTopology: two rules between the same endpoints share boxes and have f
   assert.equal(layout.rules.length, 2);
   assert.equal(new Set(layout.edges.map((e: any) => e.d)).size, 4);
   assert.equal(layout.endpoints[0].id, 'end:jira:j1:ABC');
-  assert.equal(layout.endpoints[1].id, 'end:fresh:f1:3:-:-:-');
+  assert.equal(layout.endpoints[1].id, 'end:fresh:f1:-:3:-:-:-');
 });
 
 test('buildTopology: endpoint sharing and ids', () => {
@@ -174,18 +177,23 @@ test('buildTopology: endpoint sharing and ids', () => {
   const layout = buildTopology(input, conns);
   checkGeometry(layout, 4);
   const ids = layout.endpoints.map((e: any) => e.id);
-  assert.ok(ids.includes('end:fresh:f1:7:-:-:-') && ids.includes('end:fresh:f2:7:-:-:-') && ids.includes('end:fresh:f1:7:2:-:-') && ids.includes('end:fresh:f1:-:-:-:-'));
+  assert.ok(ids.includes('end:fresh:f1:-:7:-:-:-') && ids.includes('end:fresh:f2:-:7:-:-:-') && ids.includes('end:fresh:f1:-:7:2:-:-') && ids.includes('end:fresh:f1:-:-:-:-:-'));
   assert.ok(ids.includes('end:jira:j1:ABC') && ids.includes('end:jira:j1:'));
   // Rules of two companies, or of two products, hang on boxes of their own.
   assert.deepEqual(plain(buildTopology([rule('x', { freshCompanyId: 8 }), rule('y', { freshCompanyId: 9 }), rule('z', { freshCompanyId: 8, freshProductId: 3 })], conns)
-    .endpoints.filter((e: any) => e.side === 'fresh').map((e: any) => e.id).sort()), ['end:fresh:f1:-:-:8:-', 'end:fresh:f1:-:-:8:3', 'end:fresh:f1:-:-:9:-']);
+    .endpoints.filter((e: any) => e.side === 'fresh').map((e: any) => e.id).sort()), ['end:fresh:f1:-:-:-:8:-', 'end:fresh:f1:-:-:-:8:3', 'end:fresh:f1:-:-:-:9:-']);
+  // Two workspaces of one connection hang on boxes of their own; a rule without a workspace keeps its id with a leading `-`.
+  const workspaces = buildTopology([rule('w2', { freshWorkspaceId: 2, freshGroupId: 7 }), rule('w3', { freshWorkspaceId: 3, freshGroupId: 7 }), rule('w0', { freshGroupId: 7 })], conns);
+  assert.deepEqual(plain(workspaces.endpoints.filter((e: any) => e.side === 'fresh').map((e: any) => [e.id, e.label]).sort()), [
+    ['end:fresh:f1:-:7:-:-:-', 'Group 7'], ['end:fresh:f1:2:7:-:-:-', 'Workspace 2 · Group 7'], ['end:fresh:f1:3:7:-:-:-', 'Workspace 3 · Group 7'],
+  ]);
   assert.equal(layout.endpoints.find((e: any) => e.id === 'end:jira:j1:').label, 'No project');
-  assert.equal(layout.endpoints.find((e: any) => e.id === 'end:fresh:f1:7:2:-:-').label, 'Group 7 · Department 2');
+  assert.equal(layout.endpoints.find((e: any) => e.id === 'end:fresh:f1:-:7:2:-:-').label, 'Group 7 · Department 2');
   assert.deepEqual(plain(layout.endpoints.find((e: any) => e.id === 'end:jira:j1:ABC').ruleIds.sort()), ['a', 'b', 'c']);
   // The chip holds the very rule object passed in: the dashboard changes a rule in place and reads it live.
   assert.equal(layout.rules.find((r: any) => r.id === 'rule:a').rule, input[0]);
   // An endpoint says whose it is.
-  const owned = layout.endpoints.find((e: any) => e.id === 'end:fresh:f2:7:-:-:-');
+  const owned = layout.endpoints.find((e: any) => e.id === 'end:fresh:f2:-:7:-:-:-');
   assert.deepEqual(plain([owned.connectionLabel, owned.siteLabel]), ['f2', 'two.freshservice.com']);
   const unowned = layout.endpoints.find((e: any) => e.id === 'end:jira:j1:ABC');
   assert.deepEqual(plain([unowned.connectionLabel, unowned.siteLabel]), ['j1', 'one.atlassian.net']);
@@ -377,7 +385,7 @@ test('buildTopology: a layout that stays clear of the ceiling keeps every endpoi
   const y = (id: string) => layout.endpoints.find((e: any) => e.id === id).y;
   assert.equal(y('end:jira:j1:AAA'), wished(0, 5));
   assert.equal(y('end:jira:j1:BBB'), wished(5, 10));
-  assert.equal(y('end:fresh:f1:3:-:-:-'), wished(0, 10));
+  assert.equal(y('end:fresh:f1:-:3:-:-:-'), wished(0, 10));
 });
 
 test('buildTopology: chips inside one Jira endpoint are in human order', () => {
@@ -400,6 +408,10 @@ test('buildTopology: chips inside one Jira endpoint are in human order', () => {
   assert.deepEqual(order([
     at('none', 'fp', null), at('c9', 'fp', null, { freshCompanyId: 9 }), at('c2p4', 'fp', null, { freshCompanyId: 2, freshProductId: 4 }), at('c2p3', 'fp', null, { freshCompanyId: 2, freshProductId: 3 }), at('p1', 'fp', null, { freshProductId: 1 }),
   ]), ['c2p3', 'c2p4', 'c9', 'p1', 'none']);
+  // The workspace comes first, as a number, before group and department; none after a present one.
+  assert.deepEqual(order([
+    at('none', 'fp', 1), at('w10', 'fp', 1, { freshWorkspaceId: 10 }), at('w2g9', 'fp', 9, { freshWorkspaceId: 2 }), at('w2g1', 'fp', 1, { freshWorkspaceId: 2 }),
+  ]), ['w2g1', 'w2g9', 'w10', 'none']);
   // Then the rule name (digits as numbers), then the rule id.
   assert.deepEqual(order([at('x', 'fp', 1, { name: 'Rule 10' }), at('y', 'fp', 1, { name: 'Rule 9' }), at('w', 'fp', 1, { name: 'rule 9' })]), ['w', 'y', 'x']);
 });
@@ -412,8 +424,8 @@ test('topologyNode and topologyNeighbour', () => {
   const site = 'site:jira:https://one.atlassian.net';
   assert.deepEqual(plain(topologyNode(layout, site)), { id: site, kind: 'site', side: 'jira', label: 'one.atlassian.net', ruleIds: ['a', 'b'] });
   assert.deepEqual(plain(topologyNode(layout, 'conn:jira:j2')), { id: 'conn:jira:j2', kind: 'connection', side: 'jira', label: 'J2', ruleIds: ['b'] });
-  assert.deepEqual(plain(topologyNode(layout, 'end:fresh:f1:5:-:-:-')), {
-    id: 'end:fresh:f1:5:-:-:-', kind: 'endpoint', side: 'fresh', label: 'Group 5', ruleIds: ['b'], connectionLabel: 'f1', siteLabel: 'one.freshservice.com',
+  assert.deepEqual(plain(topologyNode(layout, 'end:fresh:f1:-:5:-:-:-')), {
+    id: 'end:fresh:f1:-:5:-:-:-', kind: 'endpoint', side: 'fresh', label: 'Group 5', ruleIds: ['b'], connectionLabel: 'f1', siteLabel: 'one.freshservice.com',
   });
   assert.equal(topologyNode(layout, 'rule:a'), null);
   assert.equal(topologyNode(layout, 'nope'), null);
@@ -429,17 +441,17 @@ test('topologyNode and topologyNeighbour', () => {
   assert.equal(topologyNeighbour(layout, 'end:jira:j2:BBB', 'ArrowRight'), 'rule:b');
 
   const freshSite = 'site:fresh:one.freshservice.com\nfreshservice';
-  const freshOrder = [freshSite, 'conn:fresh:f1', 'end:fresh:f1:-:-:-:-', 'end:fresh:f1:5:-:-:-'];
+  const freshOrder = [freshSite, 'conn:fresh:f1', 'end:fresh:f1:-:-:-:-:-', 'end:fresh:f1:-:5:-:-:-'];
   freshOrder.forEach((id, i) => {
     assert.equal(topologyNeighbour(layout, id, 'ArrowDown'), freshOrder[i + 1] ?? null, `down ${id}`);
     assert.equal(topologyNeighbour(layout, id, 'ArrowUp'), freshOrder[i - 1] ?? null, `up ${id}`);
     assert.equal(topologyNeighbour(layout, id, 'ArrowRight'), null);
   });
   assert.equal(topologyNeighbour(layout, freshSite, 'ArrowLeft'), 'rule:a');
-  assert.equal(topologyNeighbour(layout, 'end:fresh:f1:5:-:-:-', 'ArrowLeft'), 'rule:b');
+  assert.equal(topologyNeighbour(layout, 'end:fresh:f1:-:5:-:-:-', 'ArrowLeft'), 'rule:b');
 
   assert.equal(topologyNeighbour(layout, 'rule:a', 'ArrowLeft'), 'end:jira:j1:AAA');
-  assert.equal(topologyNeighbour(layout, 'rule:a', 'ArrowRight'), 'end:fresh:f1:-:-:-:-');
+  assert.equal(topologyNeighbour(layout, 'rule:a', 'ArrowRight'), 'end:fresh:f1:-:-:-:-:-');
   assert.equal(topologyNeighbour(layout, 'rule:a', 'ArrowUp'), null);
   assert.equal(topologyNeighbour(layout, 'rule:a', 'ArrowDown'), 'rule:b');
   assert.equal(topologyNeighbour(layout, 'rule:b', 'ArrowDown'), null);

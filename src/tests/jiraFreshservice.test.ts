@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createSyncScenario } from './helpers/jiraFreshworks.js';
 import { addJiraConnection } from './helpers/connections.js';
+import type { IntegrationRule } from '../types/index.js';
 
 test('Jira to Freshservice creates an incident with ITSM routing and persists the link', async () => {
   const s = createSyncScenario('freshservice', 'Incident');
@@ -89,4 +90,81 @@ test('a corrupt row of another rule does not block creations in either direction
     assert.equal(s.db.getSyncLinkByFreshId(s.ids.freshConnectionId, 99)?.jiraIssueKey, 'P-50');
     assert.equal(raw.prepare("SELECT COUNT(*) AS n FROM sync_logs WHERE status = 'FAILED'").get().n, 0);
   } finally { s.db.close(); }
+});
+
+/** A create whose response is lost, then retried: the requests of the create and of the scan that recovers it. */
+async function lostCreate(rule: Partial<IntegrationRule>, mapWorkspace: boolean) {
+  const s = createSyncScenario('freshservice', 'Incident');
+  try {
+    s.db.saveIntegration({ ...s.rule, ...s.ids, ...rule, fieldMappings: s.rule.fieldMappings.filter(mapping => mapWorkspace || mapping.freshField !== 'workspace_id') });
+    const posts: any[] = [];
+    const listings: any[] = [];
+    let created: any;
+    Object.assign(s.fresh, { client: {
+      post: async (_url: string, body: any) => {
+        posts.push(structuredClone(body));
+        created = { ...body, id: 42, type: 'Incident', updated_at: '2026-01-01T00:00:01.000Z' };
+        if (posts.length === 1) throw new Error('lost response');
+        return { data: { ticket: created } };
+      },
+      get: async (url: string, options: any) => {
+        if (url === '/api/v2/tickets') { listings.push(options.params); return { data: { tickets: options.params.page === 1 ? [structuredClone(created)] : [] } }; }
+        assert.equal(url, '/api/v2/tickets/42');
+        return { data: { ticket: structuredClone(created) } };
+      },
+      put: async (_url: string, body: any) => { Object.assign(created, body); return { data: { ticket: structuredClone(created) } }; }
+    } });
+    await assert.rejects(s.engine.handleJiraEvent({ integrationId: s.rule.id, issue: s.issue }), /lost response/);
+    await s.engine.handleJiraEvent({ integrationId: s.rule.id, issue: s.issue });
+    assert.equal(s.db.getSyncLinkByJiraKey(s.ids.jiraConnectionId, 'P-1')?.freshTicketId, 42, 'the retry found the ticket instead of creating another');
+    return { posts, listings };
+  } finally { s.db.close(); }
+}
+
+test('a ticket created from Jira goes to the workspace of the rule, and the scan after a lost response lists that workspace (JFSHD-190)', async () => {
+  const { posts, listings } = await lostCreate({ freshWorkspaceId: 3 }, false);
+  assert.deepEqual(posts.map(post => post.workspace_id), [3]);
+  assert.ok(listings.length > 0);
+  assert.ok(listings.every(params => params.workspace_id === 3));
+});
+
+test('a field mapping into workspace_id wins over the workspace of the rule, in the create and in the scan (JFSHD-190)', async () => {
+  const { posts, listings } = await lostCreate({ freshWorkspaceId: 3 }, true);
+  assert.deepEqual(posts.map(post => post.workspace_id), [4]);
+  assert.ok(listings.length > 0);
+  assert.ok(listings.every(params => params.workspace_id === 4));
+});
+
+test('a mapping into workspace_id alone sends the recovery scan to the mapped workspace as well (JFSHD-190)', async () => {
+  const { posts, listings } = await lostCreate({}, true);
+  assert.deepEqual(posts.map(post => post.workspace_id), [4]);
+  assert.ok(listings.length > 0);
+  assert.ok(listings.every(params => params.workspace_id === 4));
+});
+
+test('an update of a linked ticket never sends the workspace of the rule (JFSHD-190)', async () => {
+  const s = createSyncScenario('freshservice', 'Incident');
+  try {
+    s.db.saveIntegration({ ...s.rule, ...s.ids, freshWorkspaceId: 3, fieldMappings: s.rule.fieldMappings.filter(mapping => mapping.freshField !== 'workspace_id') });
+    let ticket: any;
+    const puts: any[] = [];
+    Object.assign(s.fresh, { client: {
+      post: async (_url: string, body: any) => { ticket = { ...body, id: 42, type: 'Incident', updated_at: '2026-01-01T00:00:01.000Z' }; return { data: { ticket: structuredClone(ticket) } }; },
+      get: async () => ({ data: { ticket: structuredClone(ticket) } }),
+      put: async (_url: string, body: any) => { puts.push(structuredClone(body)); Object.assign(ticket, body); return { data: { ticket: structuredClone(ticket) } }; }
+    } });
+    await s.engine.handleJiraEvent({ integrationId: s.rule.id, issue: s.issue });
+    puts.length = 0; // the removal of the creation marker
+    Object.assign(s.issue.fields, { summary: 'Edited in Jira', updated: '2026-01-02T00:00:00.000Z' });
+    await s.engine.handleJiraEvent({ integrationId: s.rule.id, triggerSource: 'MANUAL', issue: structuredClone(s.issue) });
+    assert.ok(puts.some(body => body.subject === 'Edited in Jira'));
+    assert.ok(puts.every(body => !('workspace_id' in body)));
+  } finally { s.db.close(); }
+});
+
+test('a rule without a workspace creates and scans with none (JFSHD-190)', async () => {
+  const { posts, listings } = await lostCreate({}, false);
+  assert.equal('workspace_id' in posts[0], false);
+  assert.ok(listings.length > 0);
+  assert.ok(listings.every(params => !('workspace_id' in params)));
 });

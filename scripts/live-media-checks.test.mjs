@@ -268,7 +268,7 @@ test('a private Freshworks note delivers its inline image to an internal Jira co
   assert.equal(result.bytesMatch, true);
 });
 
-test('Freshdesk description fixture sends the rule ticket type, Freshservice does not', async () => {
+test('Freshdesk description fixture sends the rule ticket type, the Freshservice one the rule workspace', async () => {
   const marker = 'fixture fresh_description_inline_on_create';
   const bytes = mediaFixtureBytes(png, marker);
   const run = async freshPlatform => {
@@ -279,14 +279,18 @@ test('Freshdesk description fixture sends the rule ticket type, Freshservice doe
         getTicket: async () => ticket, getConversations: async () => [], downloadAttachment: async () => bytes,
         getAttachmentPageUrl: () => 'https://example.invalid/attachments/21',
         updateTicket: async (_id, fields) => { Object.assign(ticket, fields); } },
-      freshPlatform, rule: { freshTicketType: 'Service Request' }, mediaGates: { freshTag: 't' },
+      freshPlatform, rule: { freshTicketType: 'Service Request', freshWorkspaceId: 3 }, mediaGates: { freshTag: 't' },
       requesterId: 1, prefix: 'fixture', png, findLink: async () => null, manual: async () => {}, record() {}, checkAbort() {}, save() {}
     });
     await runCheck(mediaChecks.find(spec => spec.name === 'fresh_description_inline_on_create'));
     return form.getBuffer().toString();
   };
-  assert.match(await run('freshdesk'), /name="type"\r\n\r\nService Request/);
-  assert.doesNotMatch(await run('freshservice'), /name="type"/);
+  const desk = await run('freshdesk');
+  assert.match(desk, /name="type"\r\n\r\nService Request/);
+  assert.doesNotMatch(desk, /name="workspace_id"/);
+  const service = await run('freshservice');
+  assert.doesNotMatch(service, /name="type"/);
+  assert.match(service, /name="workspace_id"\r\n\r\n3\r\n/);
 });
 
 test('Freshdesk attachments are downloaded from attachment_url, never from the Freshservice-only endpoint', async () => {

@@ -6,7 +6,7 @@ import type { WizardForm } from './types.js';
 /** The wizard stages in order, with the top-level rule keys each one edits; the unsaved-changes question names them. */
 const WIZARD_SECTIONS: Array<[label: string, keys: string[]]> = [
   ['General & direction', ['name', 'slug', 'jiraConnectionId', 'freshConnectionId', 'jiraProjectKey', 'jiraIssueType', 'freshTicketType',
-    'freshDepartmentId', 'freshGroupId', 'freshCompanyId', 'freshProductId', 'direction', 'conflictResolution', 'pollingIntervalSeconds', 'resyncChecks', 'linkedSweep',
+    'freshDepartmentId', 'freshGroupId', 'freshCompanyId', 'freshProductId', 'freshWorkspaceId', 'direction', 'conflictResolution', 'pollingIntervalSeconds', 'resyncChecks', 'linkedSweep',
     'workingOnWeekends', 'workingHoursFrom', 'workingHoursTo', 'scheduleTimezone', 'workingDays', 'holidayDates']],
   ['Features & subtasks', ['syncComments', 'syncInternalNotes', 'syncAttachments', 'syncInlineImages', 'syncOnlyPublicAttachments',
     'pairingCommentEnabled', 'technicalSignaturesEnabled', 'jiraUnflaggedCommentVisibility', 'jiraCustomFieldForTicketId',
@@ -113,7 +113,7 @@ export function wizardSavePart(api: ApiClient) {
      * sorted, distinct numbers, `userSync` cleaned up by `userSyncPayload`, the title templates, comment headers and
      * labels <-> tags filter normalised (null when unset, since an absent key keeps the stored value), and the operating
      * schedule as `schedulePayload` sends it (working days with `workingOnWeekends` derived from them). On a Freshdesk
-     * connection, which has no ticket tasks and no departments, sub-task sync is sent off and the department unset; on
+     * connection, which has no ticket tasks, departments or workspaces, sub-task sync is sent off and the other two unset; on
      * a Freshservice one, which has no ticket companies or products, those are unset (the form keeps what was entered). The unsaved-changes guard compares the same body.
      */
     wizardPayload(): Record<string, unknown> {
@@ -123,7 +123,7 @@ export function wizardSavePart(api: ApiClient) {
       const freshdesk = this.wizardFreshPlatform === 'freshdesk';
       return {
         ...this.wizardForm,
-        ...(freshdesk ? { subtaskSync: { ...this.wizardForm.subtaskSync, enabled: false }, freshDepartmentId: '' } : {}),
+        ...(freshdesk ? { subtaskSync: { ...this.wizardForm.subtaskSync, enabled: false }, freshDepartmentId: '', freshWorkspaceId: '' } : {}),
         ...(this.wizardFreshPlatform === 'freshservice' ? { freshCompanyId: '', freshProductId: '' } : {}),
         statusMappings: dropEmptyDirection(stripAuto(this.wizardForm.statusMappings)),
         priorityMappings: dropEmptyDirection(stripAuto(this.wizardForm.priorityMappings)),
@@ -232,7 +232,7 @@ export function wizardSavePart(api: ApiClient) {
       }
       const baseMessage = err.error || fallback;
       const fullMessage = details.length ? `${baseMessage} (${details.join('; ')})` : baseMessage;
-      if (/connection|slug|jiraProjectKey|jiraIssueType|freshDepartmentId|freshGroupId|freshCompanyId|freshProductId|tickets have no company or product|scheduleTimezone|workingDays|holidayDates|workingHours/i.test(fullMessage)) this.wizardTab = 'general';
+      if (/connection|slug|jiraProjectKey|jiraIssueType|freshDepartmentId|freshGroupId|freshCompanyId|freshProductId|freshWorkspaceId|tickets have no company or product|scheduleTimezone|workingDays|holidayDates|workingHours/i.test(fullMessage)) this.wizardTab = 'general';
       else if (/statusMappings|freshResolveFields|jiraTransitionFields|jiraTransitionPaths|freshClosedStatuses/.test(fullMessage)) this.wizardTab = 'statuses';
       else if (/priorityMappings/.test(fullMessage)) this.wizardTab = 'priorities';
       else if (/userSync|issueLinking|subtaskSync|jiraCustomFieldForTicketId|freshCustomFieldForIssueKey|titleTemplates|commentHeaderTemplates|labelTagFilter/.test(fullMessage)) this.wizardTab = 'features';

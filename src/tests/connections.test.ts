@@ -999,6 +999,104 @@ test('an enabled rule on a Freshservice connection cannot have a company or prod
   assert.equal((await post(desk, { freshCompanyId: 'Acme' })).statusCode, 400, 'an id, not a name');
 });
 
+test('a rule stores a Freshservice workspace, reads it back, clears it with null or an empty string, and refuses 0, a negative number and text (JFSHD-190)', async t => {
+  const f = await fixture(t);
+  const jiraConnectionId = addJiraConnection(f.db);
+  const freshConnectionId = addFreshConnection(f.db, { config: { platform: 'freshservice' } });
+  const post = (over: Record<string, unknown>) => f.call('POST', '/api/integrations', ruleBody({ jiraConnectionId, freshConnectionId, ...over }));
+  const saved = await post({ freshWorkspaceId: 3 });
+  assert.equal(saved.statusCode, 200, saved.body);
+  assert.equal(saved.json().integration.freshWorkspaceId, 3);
+  const id = saved.json().integration.id;
+  assert.equal(f.db.getIntegration(id)!.freshWorkspaceId, 3);
+  const listed = (await f.call('GET', '/api/integrations')).json().integrations.find((rule: any) => rule.id === id);
+  assert.equal(listed.freshWorkspaceId, 3, 'the list reads it back');
+  // The id is accepted as text of digits too, like the other Freshworks ids.
+  assert.equal((await post({ id, freshWorkspaceId: '4' })).statusCode, 200);
+  assert.equal(f.db.getIntegration(id)!.freshWorkspaceId, 4);
+
+  for (const cleared of [null, '']) {
+    assert.equal((await post({ id, freshWorkspaceId: 3 })).statusCode, 200);
+    assert.equal((await post({ id, freshWorkspaceId: cleared })).statusCode, 200, JSON.stringify(cleared));
+    assert.equal(f.db.getIntegration(id)!.freshWorkspaceId, undefined, JSON.stringify(cleared));
+  }
+  assert.equal((await post({ id, freshWorkspaceId: 3 })).statusCode, 200);
+  assert.equal((await post({ id })).statusCode, 200);
+  assert.equal(f.db.getIntegration(id)!.freshWorkspaceId, undefined, 'a save without one clears it, as for the group');
+
+  for (const bad of [0, -1, 'IT', 1.5]) {
+    const refused = await post({ id, freshWorkspaceId: bad });
+    assert.equal(refused.statusCode, 400, JSON.stringify(bad));
+  }
+  assert.equal(f.db.getIntegration(id)!.freshWorkspaceId, undefined, 'a refused save changes nothing');
+});
+
+test('an enabled rule on a Freshdesk connection cannot have a Freshservice workspace; a disabled one can keep it (JFSHD-190)', async t => {
+  const f = await fixture(t);
+  const jiraConnectionId = addJiraConnection(f.db);
+  const desk = addFreshConnection(f.db, { config: { platform: 'freshdesk', domain: 'a.freshdesk.com' } });
+  const service = addFreshConnection(f.db, { config: { platform: 'freshservice' } });
+  const post = (freshConnectionId: string, over: Record<string, unknown>) => f.call('POST', '/api/integrations', ruleBody({ jiraConnectionId, freshConnectionId, freshWorkspaceId: 3, ...over }));
+  const refused = await post(desk, {});
+  assert.equal(refused.statusCode, 400, refused.body);
+  assert.equal(refused.json().error, 'Freshdesk has no workspaces; clear the Freshservice workspace of this rule');
+  assert.equal((await post(desk, { direction: 'FRESH_TO_JIRA' })).statusCode, 400, 'in any direction');
+  assert.equal((await post(desk, { enabled: false })).statusCode, 200, 'a disabled rule can keep it');
+  assert.equal((await post(service, {})).statusCode, 200, 'Freshservice has workspaces');
+});
+
+test('GET /api/fresh/metadata with workspaceId reads the fields and groups of that workspace only, and answers the workspaces (JFSHD-190)', async t => {
+  const f = await fixture(t);
+  const ids = addConnections(f.db);
+  const fields = t.mock.method(FreshClient.prototype, 'getTicketFields', async () => []);
+  const groups = t.mock.method(FreshClient.prototype, 'getGroups', async () => ({ items: [], truncated: false }));
+  const agents = t.mock.method(FreshClient.prototype, 'getAgents', async () => ({ items: [], truncated: false }));
+  const departments = t.mock.method(FreshClient.prototype, 'getDepartments', async () => ({ items: [], truncated: false }));
+  const workspaces = t.mock.method(FreshClient.prototype, 'getWorkspaces', async () => ({ items: [{ id: 2, name: 'IT', primary: true }, { id: 3, name: 'HR', primary: false }], truncated: false }));
+  const args = (mocked: { mock: { calls: Array<{ arguments: unknown[] }> } }) => mocked.mock.calls.map(call => call.arguments);
+
+  const scoped = await f.call('GET', `/api/fresh/metadata?connectionId=${ids.freshConnectionId}&workspaceId=3`);
+  assert.equal(scoped.statusCode, 200, scoped.body);
+  assert.deepEqual(scoped.json().workspaces, [{ id: 2, name: 'IT', primary: true }, { id: 3, name: 'HR', primary: false }]);
+  assert.deepEqual([args(fields), args(groups)], [[[3]], [[3]]]);
+  assert.deepEqual([args(agents), args(departments), args(workspaces)], [[[]], [[]], [[]]], 'agents, departments and workspaces belong to the account');
+
+  await f.call('GET', `/api/fresh/metadata?connectionId=${ids.freshConnectionId}`);
+  assert.deepEqual([args(fields)[1], args(groups)[1]], [[undefined], [undefined]], 'without it the primary workspace is read');
+  await f.call('GET', `/api/fresh/metadata?connectionId=${ids.freshConnectionId}&workspaceId=`);
+  assert.deepEqual(args(fields)[2], [undefined], 'an empty value means none');
+});
+
+test('GET /api/fresh/metadata refuses a bad workspaceId with 400 before any provider request (JFSHD-190)', async t => {
+  const f = await fixture(t);
+  const ids = addConnections(f.db);
+  const calls = [FreshClient.prototype.getTicketFields, FreshClient.prototype.getGroups, FreshClient.prototype.getAgents,
+    FreshClient.prototype.getDepartments, FreshClient.prototype.getCompanies, FreshClient.prototype.getWorkspaces]
+    .map(method => t.mock.method(FreshClient.prototype, method.name as 'getTicketFields', (async () => assert.fail('no provider request') as never) as never));
+  for (const bad of ['0', '-1', 'IT', '1.5']) {
+    const res = await f.call('GET', `/api/fresh/metadata?connectionId=${ids.freshConnectionId}&workspaceId=${bad}`);
+    assert.equal(res.statusCode, 400, bad);
+    assert.deepEqual(res.json(), { error: 'workspaceId must be a positive integer' }, bad);
+  }
+  assert.deepEqual(calls.map(call => call.mock.callCount()), [0, 0, 0, 0, 0, 0]);
+});
+
+test('auto-map reads the field catalogue of the Freshservice workspace it is given (JFSHD-190)', async t => {
+  const f = await fixture(t);
+  const jiraConnectionId = addJiraConnection(f.db);
+  const freshConnectionId = addFreshConnection(f.db);
+  t.mock.method(JiraClient.prototype, 'getProjectFieldsAndStatuses', async () => ({ issueTypes: [{ id: '1', name: 'Incident' }], statuses: [], priorities: [] }));
+  t.mock.method(JiraClient.prototype, 'getCreateMetaFields', async () => []);
+  const fields = t.mock.method(FreshClient.prototype, 'getTicketFields', async () => []);
+  const base = { jiraConnectionId, freshConnectionId, jiraProjectKey: 'P', jiraIssueType: 'Incident', direction: 'BIDIRECTIONAL' };
+  assert.equal((await f.call('POST', '/api/integrations/auto-map', { ...base, freshWorkspaceId: 3 })).statusCode, 200);
+  assert.equal((await f.call('POST', '/api/integrations/auto-map', base)).statusCode, 200);
+  assert.equal((await f.call('POST', '/api/integrations/auto-map', { ...base, freshWorkspaceId: '' })).statusCode, 200);
+  assert.deepEqual(fields.mock.calls.map(call => call.arguments), [[3], [undefined], [undefined]]);
+  assert.equal((await f.call('POST', '/api/integrations/auto-map', { ...base, freshWorkspaceId: 0 })).statusCode, 400);
+  assert.equal(fields.mock.callCount(), 3);
+});
+
 test('a Freshworks connection must use the platform its domain belongs to (create and update)', async t => {
   const f = await fixture(t);
   stubProviders(t);
@@ -1179,6 +1277,7 @@ test('GET /api/fresh/metadata marks custom fields of either product', async t =>
   t.mock.method(FreshClient.prototype, 'getAgents', async () => ({ items: [], truncated: false }));
   t.mock.method(FreshClient.prototype, 'getDepartments', async () => ({ items: [], truncated: false }));
   t.mock.method(FreshClient.prototype, 'getGroups', async () => ({ items: [], truncated: false }));
+  t.mock.method(FreshClient.prototype, 'getWorkspaces', async () => ({ items: [], truncated: false }));
   const res = await f.call('GET', `/api/fresh/metadata?connectionId=${ids.freshConnectionId}`);
   assert.deepEqual(res.json().fields.map((field: any) => [field.name, field.custom]),
     [['site', true], ['tier', true], ['subject', false], ['status', false]]);
@@ -1203,6 +1302,7 @@ test('metadata routes require the connectionId of a connection of the right type
   t.mock.method(FreshClient.prototype, 'getAgents', async () => ({ items: [], truncated: false }));
   t.mock.method(FreshClient.prototype, 'getDepartments', async () => ({ items: [], truncated: false }));
   t.mock.method(FreshClient.prototype, 'getGroups', async () => ({ items: [], truncated: false }));
+  t.mock.method(FreshClient.prototype, 'getWorkspaces', async () => ({ items: [], truncated: false }));
 
   const jiraUrls = ['/api/jira/projects', '/api/jira/issuetypes', '/api/jira/statuses', '/api/jira/priorities', '/api/jira/project/P/details'];
   for (const url of [...jiraUrls, '/api/fresh/metadata']) {
@@ -1224,7 +1324,8 @@ test('metadata routes require the connectionId of a connection of the right type
     fields: ticketFields.map(field => ({ ...field, custom: false })), agents: [], departments: [], groups: [], companies: [],
     products: [],
     statuses: [{ id: 2, name: 'Open' }, { id: 3, name: 'Pending' }, { id: 6, name: 'On hold' }],
-    fieldOptions: { status: ['Pending (ID: 3)', 'Open (ID: 2)', 'On hold (ID: 6)'], product: ['Example (ID: 12)'] }, truncated: []
+    fieldOptions: { status: ['Pending (ID: 3)', 'Open (ID: 2)', 'On hold (ID: 6)'], product: ['Example (ID: 12)'] }, truncated: [],
+    workspaces: []
   });
   // Products are a Freshdesk routing choice: the same field on a Freshservice connection (above) offers none.
   const desk = addFreshConnection(f.db, { config: { platform: 'freshdesk', domain: 'test.freshdesk.com' } });
@@ -1267,12 +1368,14 @@ test('metadata routes reuse one paced client per connection until its configurat
   t.mock.method(FreshClient.prototype, 'getAgents', async () => ({ items: [{ id: 1 }], truncated: false }));
   t.mock.method(FreshClient.prototype, 'getDepartments', async () => ({ items: [], truncated: true }));
   t.mock.method(FreshClient.prototype, 'getGroups', async () => ({ items: [{ id: 7 }], truncated: true }));
+  t.mock.method(FreshClient.prototype, 'getWorkspaces', async () => ({ items: [{ id: 3, name: 'HR', primary: false }], truncated: true }));
 
   const projects = await f.call('GET', `/api/jira/projects?connectionId=${ids.jiraConnectionId}`);
   assert.deepEqual(projects.json(), { projects: [{ key: 'P' }], truncated: true });
   await f.call('GET', `/api/jira/statuses?connectionId=${ids.jiraConnectionId}`);
   const fresh = await f.call('GET', `/api/fresh/metadata?connectionId=${ids.freshConnectionId}`);
-  assert.deepEqual(fresh.json(), { fields: [], agents: [{ id: 1 }], departments: [], groups: [{ id: 7 }], companies: [{ id: 5 }], products: [], statuses: [], fieldOptions: {}, truncated: ['departments', 'groups', 'companies'] });
+  assert.deepEqual(fresh.json(), { fields: [], agents: [{ id: 1 }], departments: [], groups: [{ id: 7 }], companies: [{ id: 5 }], products: [], statuses: [], fieldOptions: {}, truncated: ['departments', 'groups', 'companies', 'workspaces'],
+    workspaces: [{ id: 3, name: 'HR', primary: false }] });
   await f.call('GET', `/api/fresh/metadata?connectionId=${ids.freshConnectionId}`);
 
   assert.equal(jiraClients.length, 2);
@@ -1297,6 +1400,7 @@ test('a rate limit on a metadata route pauses the connection site like a sync re
   t.mock.method(FreshClient.prototype, 'getAgents', async () => ({ items: [], truncated: false }));
   t.mock.method(FreshClient.prototype, 'getDepartments', async () => ({ items: [], truncated: false }));
   t.mock.method(FreshClient.prototype, 'getGroups', async () => ({ items: [], truncated: false }));
+  t.mock.method(FreshClient.prototype, 'getWorkspaces', async () => ({ items: [], truncated: false }));
   t.mock.method(JiraClient.prototype, 'getAllStatuses', async () => { throw Object.assign(new Error('boom'), { response: { status: 500 } }); });
 
   const limited = await f.call('GET', `/api/fresh/metadata?connectionId=${ids.freshConnectionId}`);

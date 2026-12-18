@@ -226,7 +226,7 @@ export class LinkReconciler {
       if (page > cap) throw incomplete();
       let tickets: FreshTicket[];
       try {
-        tickets = await this.ctx.retry([freshConnectionId], () => freshClient.getUpdatedTickets(this.windowStart, page));
+        tickets = await this.ctx.retry([freshConnectionId], () => freshClient.getUpdatedTickets(this.windowStart, page, { workspaceId: this.rule.freshWorkspaceId }));
       } catch (error) {
         this.stopIfCancelled(error);
         this.errors.push(`Freshworks listing failed: ${classifySyncError(error).sanitizedMessage}`);

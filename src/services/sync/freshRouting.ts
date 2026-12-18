@@ -7,5 +7,6 @@ export function matchesFreshNewItem(rule: IntegrationRule, ticket: Partial<Fresh
     (!rule.freshDepartmentId || rule.freshDepartmentId === ticket.department_id) &&
     (!rule.freshGroupId || rule.freshGroupId === ticket.group_id) &&
     (!rule.freshCompanyId || rule.freshCompanyId === ticket.company_id) &&
-    (!rule.freshProductId || rule.freshProductId === ticket.product_id);
+    (!rule.freshProductId || rule.freshProductId === ticket.product_id) &&
+    (!rule.freshWorkspaceId || rule.freshWorkspaceId === ticket.workspace_id);
 }

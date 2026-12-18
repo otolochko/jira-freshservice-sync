@@ -1,7 +1,7 @@
 import type { ClientRateLimit } from '../queue/rateLimitPause.js';
 
 /**
- * A provider catalogue (Jira projects, Freshworks agents, groups, departments, companies) read page by page.
+ * A provider catalogue (Jira projects, Freshworks agents, groups, departments, companies, workspaces) read page by page.
  * `truncated` is true when the page cap stopped the read while more pages were indicated, so entries may be missing.
  */
 export interface MetadataList<T = any> {
@@ -15,7 +15,7 @@ export const METADATA_LIST_TTL_MS = 60_000;
 /**
  * Reuses one read per key: shared while it runs (however long paced paging takes), then for METADATA_LIST_TTL_MS from
  * its end, so the parallel loads of the rule editor share it. A failed read is dropped at once and never served from
- * the cache. The keys are a fixed few per client, so the cache needs no size bound.
+ * the cache. The keys are a fixed few per client and Freshservice workspace, so the cache needs no size bound.
  */
 export class MetadataListCache {
   private entries = new Map<string, { list: Promise<MetadataList>; loadedAt: number | null }>();

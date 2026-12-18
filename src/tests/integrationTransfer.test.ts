@@ -40,7 +40,7 @@ type Fixture = Awaited<ReturnType<typeof fixture>>;
 const richRules = [
   {
     name: 'Service Desk / Incidents', jiraProjectKey: 'SD', jiraIssueType: 'Bug', freshTicketType: 'Incident',
-    freshDepartmentId: 7, freshGroupId: 9, direction: 'JIRA_TO_FRESH', conflictResolution: 'JIRA_WINS',
+    freshDepartmentId: 7, freshGroupId: 9, freshWorkspaceId: 3, direction: 'JIRA_TO_FRESH', conflictResolution: 'JIRA_WINS',
     workingOnWeekends: false, workingHoursFrom: '08:00', workingHoursTo: '18:00', resyncChecks: true, pollingIntervalSeconds: 300,
     linkedSweep: { activeEnabled: true, activeIntervalMinutes: 60, closedEnabled: false, closedIntervalMinutes: 4320 },
     syncComments: false, syncAttachments: true, syncOnlyPublicAttachments: true, syncInternalNotes: false, syncInlineImages: false,
@@ -89,6 +89,7 @@ test('export then import into a fresh database round-trips rules as new disabled
     const exported = file.integrations.find((r: any) => r.name === richRules[0].name);
     assert.deepEqual(exported.freshResolveFields, richRules[0].freshResolveFields);
     assert.equal(exported.freshBypassMandatoryOnResolve, true);
+    assert.equal(exported.freshWorkspaceId, 3);
     for (const key of ['jiraTransitionFields', 'jiraTransitionPaths', 'freshClosedStatuses', 'titleTemplates', 'commentHeaderTemplates', 'labelTagFilter'] as const) assert.deepEqual(exported[key], richRules[0][key], key);
     assert.deepEqual(Object.keys(file).slice(0, 3), ['format', 'version', 'exportedAt']);
     const imported = await importPost(b, file);
@@ -102,6 +103,7 @@ test('export then import into a fresh database round-trips rules as new disabled
       if (original.name === richRules[0].name) {
         assert.deepEqual(copy.freshResolveFields, richRules[0].freshResolveFields);
         assert.equal(copy.freshBypassMandatoryOnResolve, true);
+        assert.equal(copy.freshWorkspaceId, 3);
         for (const key of ['jiraTransitionFields', 'jiraTransitionPaths', 'freshClosedStatuses', 'titleTemplates', 'commentHeaderTemplates', 'labelTagFilter'] as const) assert.deepEqual(copy[key], richRules[0][key], key);
       }
       assert.equal(copy.enabled, false);
@@ -747,6 +749,33 @@ test('apply sets and clears the company and product of a Freshdesk rule, the exp
     assert.equal((await applyPost(f, envelope([scoped]))).json().results[0].action, 'unchanged');
     assert.equal((await applyPost(f, envelope([{ ...minimal, name: 'Desk', slug: 'desk' }]))).statusCode, 200);
     assert.equal(f.db.getIntegration(id)!.freshCompanyId, undefined, 'the rule is built from the file alone');
+  } finally { await f.close(); }
+});
+
+test('apply sets and clears the Freshservice workspace of a rule, the export carries it, and a Freshdesk rule is refused it (JFSHD-190)', async () => {
+  const f = await fixture();
+  try {
+    const jiraConnectionId = addJiraConnection(f.db, { name: 'Jira Prod' });
+    const deskId = addFreshConnection(f.db, { name: 'Desk Prod', config: { platform: 'freshdesk', domain: 'a.freshdesk.com' } });
+    const serviceId = addFreshConnection(f.db, { name: 'Service Prod' });
+    const created = await savePost(f, { ...minimal, name: 'Service', slug: 'service', jiraConnectionId, freshConnectionId: serviceId });
+    assert.equal(created.statusCode, 200, created.body);
+    assert.equal((await savePost(f, { ...minimal, name: 'Desk', slug: 'desk', jiraConnectionId, freshConnectionId: deskId })).statusCode, 200);
+    const id = created.json().integration.id;
+    await expectApplyRefused(f, envelope([{ ...minimal, name: 'Desk', slug: 'desk', freshWorkspaceId: 3 }]), {
+      desk: 'Freshdesk has no workspaces; clear the Freshservice workspace of this rule'
+    });
+
+    const scoped = { ...minimal, name: 'Service', slug: 'service', freshWorkspaceId: 3 };
+    const applied = await applyPost(f, envelope([scoped]));
+    assert.equal(applied.statusCode, 200, applied.body);
+    assert.deepEqual(applied.json().results[0].changes, [{ field: 'freshWorkspaceId', label: 'Freshservice workspace', before: null, after: 3 }]);
+    assert.equal(f.db.getIntegration(id)!.freshWorkspaceId, 3);
+    const exported = (await f.app.inject({ url: `/api/integrations/${id}/export`, headers: admin })).json().integrations[0];
+    assert.equal(exported.freshWorkspaceId, 3);
+    assert.equal((await applyPost(f, envelope([scoped]))).json().results[0].action, 'unchanged');
+    assert.equal((await applyPost(f, envelope([{ ...minimal, name: 'Service', slug: 'service' }]))).statusCode, 200);
+    assert.equal(f.db.getIntegration(id)!.freshWorkspaceId, undefined, 'the rule is built from the file alone');
   } finally { await f.close(); }
 });
 

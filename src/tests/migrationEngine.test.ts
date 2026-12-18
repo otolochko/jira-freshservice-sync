@@ -17,7 +17,7 @@ function fixture(opts: {
   handleJiraEvent?: (event: any) => Promise<void | boolean>;
   handleFreshEvent?: (event: any) => Promise<void | boolean>;
   searchIssues?: (jql: string, start: number, size: number, fields: string[], nextPageToken?: string) => Promise<any>;
-  filterTickets?: (filter: string, page: number) => Promise<any>;
+  filterTickets?: (filter: string, page: number, workspaceId?: number) => Promise<any>;
   onSleep?: (ms: number) => void;
   linked?: Array<string | number>;
 } = {}) {
@@ -55,8 +55,8 @@ function fixture(opts: {
         if (opts.searchIssues) return opts.searchIssues(jql, start, size, fields, nextPageToken);
         return { total: issues.length, issues: start === 0 ? issues : [], isLast: true };
       } },
-      freshClient: { filterTickets: async (filter: string, page: number) => {
-        if (opts.filterTickets) return opts.filterTickets(filter, page);
+      freshClient: { filterTickets: async (filter: string, page: number, workspaceId?: number) => {
+        if (opts.filterTickets) return opts.filterTickets(filter, page, workspaceId);
         return { total: opts.total, tickets: page === 1 ? tickets : [] };
       } }
     }) : opts.clients,
@@ -187,6 +187,40 @@ test('the default migration of a Freshdesk rule reads only its company, checked 
   filters.length = 0;
   await f.run('FRESH_TO_JIRA', 'status:2');
   assert.deepEqual([...new Set(filters)], ['status:2']);
+});
+
+test('a dry run and a run list the workspace of the rule, for the default listing and for a typed query (JFSHD-190)', async () => {
+  const seen: Array<[string, number | undefined]> = [];
+  const f = fixture({
+    integration: { id: 'selected', name: 'rule', freshWorkspaceId: 3 },
+    filterTickets: async (filter, page, workspaceId) => { seen.push([filter, workspaceId]); return { tickets: page === 1 ? [{ id: 1 }] : [], pageSize: 100 }; }
+  });
+  await (f.migration as any).dryRun({ integrationId: 'selected', direction: 'FRESH_TO_JIRA' });
+  await (f.migration as any).dryRun({ integrationId: 'selected', direction: 'FRESH_TO_JIRA', query: 'status:2' });
+  assert.deepEqual([...new Set(seen.map(entry => JSON.stringify(entry)))], ['["",3]', '["status:2",3]']);
+  seen.length = 0;
+  assert.equal((await f.run('FRESH_TO_JIRA')).status, 'COMPLETED');
+  assert.equal((await f.run('FRESH_TO_JIRA', 'status:2')).status, 'COMPLETED');
+  assert.deepEqual([...new Set(seen.map(entry => JSON.stringify(entry)))], ['["",3]', '["status:2",3]']);
+
+  // A rule without a workspace passes none.
+  seen.length = 0;
+  const plain = fixture({ filterTickets: async (filter, _page, workspaceId) => { seen.push([filter, workspaceId]); return { tickets: [], pageSize: 100 }; } });
+  await plain.run('FRESH_TO_JIRA');
+  assert.ok(seen.length > 0 && seen.every(([, workspaceId]) => workspaceId === undefined));
+});
+
+test('the requests of a migration of a workspace carry it as a URL parameter, or inside a typed query', async () => {
+  const requests: Array<{ url: string; params: any }> = [];
+  const fresh = new FreshClient({ platform: 'freshservice', domain: 'example.freshservice.com', apiKey: 'k' });
+  (fresh as any).client = { get: async (url: string, { params }: any) => { requests.push({ url, params }); return { data: { tickets: [], total: 0 } }; } };
+  const f = fixture({ integration: { id: 'selected', name: 'rule', freshWorkspaceId: 3 }, filterTickets: (filter, page, workspaceId) => fresh.filterTickets(filter, page, workspaceId) });
+  await (f.migration as any).dryRun({ integrationId: 'selected', direction: 'FRESH_TO_JIRA' });
+  await (f.migration as any).dryRun({ integrationId: 'selected', direction: 'FRESH_TO_JIRA', query: 'status:2 OR status:3' });
+  assert.deepEqual(requests.map(request => [request.url, request.params.workspace_id, request.params.query]), [
+    ['/api/v2/tickets', 3, undefined],
+    ['/api/v2/tickets/filter', undefined, '"(status:2 OR status:3) AND workspace_id:3"']
+  ]);
 });
 
 test('a company listing without company_id fails the migration instead of migrating every ticket', async () => {

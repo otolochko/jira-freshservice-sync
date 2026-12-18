@@ -86,6 +86,8 @@ export function wizardMetadataPart(api: ApiClient) {
     // Freshdesk only; empty on Freshservice.
     freshCompanies: [] as IdName[],
     freshProducts: [] as IdName[],
+    // Freshservice only, with the primary one marked (`primary`); empty on Freshdesk or when the agent may not list them.
+    freshWorkspaces: [] as IdName[],
     // Freshworks catalogues that stopped at the page cap (GET /api/fresh/metadata `truncated`), e.g. ['groups'].
     freshListsTruncated: [] as string[],
     // Statuses of the Freshworks connection (GET /api/fresh/metadata `statuses`); empty until loaded.
@@ -352,12 +354,15 @@ export function wizardMetadataPart(api: ApiClient) {
       try {
         // 1. Freshworks fields
         const freshConnectionId = this.wizardForm.freshConnectionId;
+        // The fields and groups are those of the rule's workspace, so an answer for another one is dropped as well.
+        const workspaceId = this.wizardForm.freshWorkspaceId || '';
         if (freshConnectionId) {
           try {
-            const res = await api.request('/api/fresh/metadata?connectionId=' + encodeURIComponent(freshConnectionId));
+            const res = await api.request('/api/fresh/metadata?connectionId=' + encodeURIComponent(freshConnectionId)
+              + (workspaceId ? '&workspaceId=' + encodeURIComponent(workspaceId) : ''));
             if (res.ok) {
               const data = await res.json();
-              if (freshConnectionId === this.wizardForm.freshConnectionId) {
+              if (freshConnectionId === this.wizardForm.freshConnectionId && workspaceId === (this.wizardForm.freshWorkspaceId || '')) {
                 if (Array.isArray(data.fields)) {
                   const fieldOptions: Record<string, unknown> = data.fieldOptions && typeof data.fieldOptions === 'object' ? data.fieldOptions : {};
                   this.freshFields = data.fields.map((f: RawFreshField) => {
@@ -401,6 +406,8 @@ export function wizardMetadataPart(api: ApiClient) {
                 this.freshGroups = toIdNameList(data.groups);
                 this.freshCompanies = toIdNameList(data.companies);
                 this.freshProducts = toIdNameList(data.products);
+                const primaryId = Array.isArray(data.workspaces) ? Number(data.workspaces.find((w: { primary?: unknown } | null) => w?.primary === true)?.id) : NaN;
+                this.freshWorkspaces = toIdNameList(data.workspaces).map(w => ({ ...w, primary: w.id === primaryId }));
                 // Field settings opened before the groups arrived get their ids now, as those opened later do.
                 if (this.fieldSettingsModalOpen && this.selectedFieldMapping) completeFreshIds(this.selectedFieldMapping, this.valueMappingOptions('fresh'));
                 this.freshListsTruncated = Array.isArray(data.truncated) ? data.truncated.filter((x: unknown): x is string => typeof x === 'string') : [];

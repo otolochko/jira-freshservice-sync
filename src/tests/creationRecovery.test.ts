@@ -171,8 +171,8 @@ test('Freshworks scan without bounds still allows 100 pages; bounds stop it with
   await assert.rejects(findFreshCreationMarker(client, marker, new Date().toISOString()),
     (err: Error) => !(err instanceof CreationScanIncompleteError) && err.message === 'Freshworks creation scan exceeded 100 pages');
   assert.equal(calls, 100);
-  // The default scan (creation recovery) keeps the polling request: no ordering argument.
-  assert.ok(args.every(call => call.length === 2));
+  // The default scan (creation recovery) keeps the polling request: no ordering option (and no workspace without one).
+  assert.ok(args.every(call => !('orderBy' in ((call[2] as object | undefined) ?? {}))));
 
   calls = 0;
   args = [];
@@ -180,7 +180,7 @@ test('Freshworks scan without bounds still allows 100 pages; bounds stop it with
     (err: Error) => err instanceof CreationScanIncompleteError && /more than 3 pages/.test(err.message));
   assert.equal(calls, 3);
   // A bounded scan lists by creation time, so a ticket updated during the scan keeps its place.
-  assert.deepEqual(args.map(call => [call[1], call[2]]), [[1, { orderBy: 'created_at' }], [2, { orderBy: 'created_at' }], [3, { orderBy: 'created_at' }]]);
+  assert.deepEqual(args.map(call => [call[1], call[2]]), [[1, { orderBy: 'created_at', workspaceId: undefined }], [2, { orderBy: 'created_at', workspaceId: undefined }], [3, { orderBy: 'created_at', workspaceId: undefined }]]);
 
   // The deadline is checked before every provider call, hydration included.
   let clock = 1_000;
@@ -211,6 +211,18 @@ test('Freshworks scan without bounds still allows 100 pages; bounds stop it with
   const short: any = { getUpdatedTickets: async () => [{ id: 7, description: `<p>${marker}</p>` }], getTicket: async () => ({}) };
   assert.deepEqual(await findFreshCreationMarker(short, marker, new Date().toISOString(), { maxPages: 1, deadline: Date.now() + 60_000 }),
     [{ id: 7, description: `<p>${marker}</p>` }]);
+});
+
+test('Freshworks scan lists the workspace it is given, bounded or not, and none without one (JFSHD-190)', async () => {
+  const marker = `syncintent${'d'.repeat(32)}`;
+  const options: unknown[] = [];
+  const client: any = { getUpdatedTickets: async (_since: string, _page: number, listing: unknown) => { options.push(listing); return [{ id: 5, description: `<p>${marker}</p>` }]; },
+    getTicket: async () => { throw new Error('unexpected hydration'); } };
+  const createdAt = new Date().toISOString();
+  await findFreshCreationMarker(client, marker, createdAt, undefined, 3);
+  await findFreshCreationMarker(client, marker, createdAt, { maxPages: 2 }, 3);
+  await findFreshCreationMarker(client, marker, createdAt);
+  assert.deepEqual(options, [{ workspaceId: 3 }, { orderBy: 'created_at', workspaceId: 3 }, { workspaceId: undefined }]);
 });
 
 test('reopening a rejected creation intent restarts its creation time and keeps its marker', async () => {

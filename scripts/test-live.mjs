@@ -450,7 +450,7 @@ try {
     let complete = false;
     for (let page = 1; page <= 100; page++) {
       checkAbort();
-      const tickets = await fresh.getUpdatedTickets(since, page);
+      const tickets = await fresh.getUpdatedTickets(since, page, { workspaceId: rule.freshWorkspaceId });
       for (const ticket of tickets) if (String(ticket.subject || '').includes(prefix)) found.add(Number(ticket.id));
       if (tickets.length < 30) { complete = true; break; }
     }

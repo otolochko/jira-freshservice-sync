@@ -23,6 +23,7 @@ export const RULE_FIELD_LABELS: Record<RuleSetting, string> = {
   freshGroupId: 'Freshworks group',
   freshCompanyId: 'Freshdesk company',
   freshProductId: 'Freshdesk product',
+  freshWorkspaceId: 'Freshservice workspace',
   direction: 'Sync direction',
   conflictResolution: 'Conflict resolution',
   pollingIntervalSeconds: 'Polling interval',

@@ -12,6 +12,7 @@ const METADATA_PAGE_SIZE = 100;
 /** Catalogues stop at 5,000 entries and say so (`truncated`, Project Pitfalls §33). */
 const METADATA_MAX_PAGES = 50;
 
+const FRESHDESK_NO_WORKSPACES = 'Freshdesk has no workspaces; clear the Freshservice workspace of this rule';
 const FRESHDESK_NO_TASKS = 'Freshdesk has no ticket tasks; turn off sub-task sync for this rule';
 
 /** 403/404 mean no permission or the feature is absent on this platform; anything else is a real failure. */
@@ -29,11 +30,11 @@ export function assertFreshTicketTypeCanCreate(platform: FreshConfig['platform']
 }
 
 /**
- * Freshdesk has neither ticket tasks nor departments, so an enabled rule on it cannot use sub-task sync or a department;
- * Freshservice tickets have no company or product, so one on it cannot use those.
+ * Freshdesk has neither ticket tasks nor departments nor workspaces, so an enabled rule on it cannot use sub-task sync, a
+ * department or a workspace; Freshservice tickets have no company or product, so one on it cannot use those.
  */
 export function assertFreshRuleOptionsSupported(
-  platform: FreshConfig['platform'], rule: { subtaskSync?: { enabled?: boolean } | null; freshDepartmentId?: number | null; freshCompanyId?: number | null; freshProductId?: number | null }
+  platform: FreshConfig['platform'], rule: { subtaskSync?: { enabled?: boolean } | null; freshDepartmentId?: number | null; freshCompanyId?: number | null; freshProductId?: number | null; freshWorkspaceId?: number | null }
 ): void {
   if (platform !== 'freshdesk') {
     if (rule.freshCompanyId || rule.freshProductId) {
@@ -43,6 +44,7 @@ export function assertFreshRuleOptionsSupported(
   }
   if (rule.subtaskSync?.enabled) throw Object.assign(new Error(FRESHDESK_NO_TASKS), { status: 400 });
   if (rule.freshDepartmentId) throw Object.assign(new Error('Freshdesk has no departments; clear the Freshworks department of this rule'), { status: 400 });
+  if (rule.freshWorkspaceId) throw Object.assign(new Error(FRESHDESK_NO_WORKSPACES), { status: 400 });
 }
 
 /** Normalizes a configured Freshworks domain (hostname or URL) to an `https://host` base URL without trailing slash. */
@@ -216,9 +218,25 @@ export class FreshClient {
     return this.metadataLists.get('companies', () => this.listAllPages('/api/v2/companies', 'companies'));
   }
 
-  /** Every agent group, read page by page (Project Pitfalls §33). */
-  getGroups(): Promise<MetadataList> {
-    return this.metadataLists.get('groups', () => this.listAllPages('/api/v2/groups', 'groups'));
+  /** Every workspace the API agent can see (Freshservice only), read page by page (Project Pitfalls §33). */
+  getWorkspaces(): Promise<MetadataList> {
+    if (this.config.platform === 'freshdesk') return Promise.resolve({ items: [], truncated: false });
+    return this.metadataLists.get('workspaces', () => this.listAllPages('/api/v2/workspaces', 'workspaces'));
+  }
+
+  /** Every agent group, of one Freshservice workspace or, without one, of the primary workspace, read page by page (Project Pitfalls §33). */
+  getGroups(workspaceId?: number): Promise<MetadataList> {
+    const scope = this.workspaceParam(workspaceId);
+    return this.metadataLists.get(`groups:${scope.workspace_id ?? ''}`, () => this.listAllPages('/api/v2/groups', 'groups', scope));
+  }
+
+  /**
+   * The query parameter that selects a Freshservice workspace; empty without one, which Freshservice reads as the primary
+   * workspace, and on Freshdesk. Never 0 ("all workspaces"): an account with one workspace answers it with an empty list
+   * (Project Pitfalls §45).
+   */
+  private workspaceParam(workspaceId?: number): { workspace_id?: number } {
+    return workspaceId && this.config.platform !== 'freshdesk' ? { workspace_id: workspaceId } : {};
   }
 
   /**
@@ -228,12 +246,12 @@ export class FreshClient {
    * site paused for its rate limit (`assertSiteNotRateLimited`). 403/404 mean no permission or no such catalogue on this
    * platform and give an empty list; other errors propagate.
    */
-  private async listAllPages(path: string, key: string): Promise<MetadataList> {
+  private async listAllPages(path: string, key: string, scope: { workspace_id?: number } = {}): Promise<MetadataList> {
     const items: any[] = [];
     try {
       for (let page = 1; page <= METADATA_MAX_PAGES; page++) {
         assertSiteNotRateLimited(this.rateLimit, 'Freshworks');
-        const res = await this.client.get(path, { params: { page, per_page: METADATA_PAGE_SIZE } });
+        const res = await this.client.get(path, { params: { page, per_page: METADATA_PAGE_SIZE, ...scope } });
         const batch = res.data?.[key] || (Array.isArray(res.data) ? res.data : []);
         if (!Array.isArray(batch) || batch.length === 0) return { items, truncated: false };
         items.push(...batch);
@@ -283,6 +301,7 @@ export class FreshClient {
     departmentId?: number;
     groupId?: number;
     productId?: number;
+    workspaceId?: number; // Freshservice only
     ticketType?: string;
     standardFields?: Record<string, any>;
     customFields?: Record<string, any>;
@@ -302,6 +321,7 @@ export class FreshClient {
       ...(params.departmentId != null ? { department_id: params.departmentId } : {}),
       ...(params.groupId != null ? { group_id: params.groupId } : {}),
       ...(params.productId != null ? { product_id: params.productId } : {}),
+      ...this.workspaceParam(params.workspaceId),
       ...standard
     };
     if (params.email !== undefined && payload.email === undefined) payload.email = params.email;
@@ -369,20 +389,24 @@ export class FreshClient {
   /**
    * Incremental discovery; never falls back to an unfiltered listing on errors. Freshdesk lists by `updated_at`, or by
    * creation time with `orderBy: 'created_at'` (an operator's marker scan: an update then does not move a ticket
-   * between pages). Freshservice documents no `order_by` for tickets, so it always gets its default order.
+   * between pages). Freshservice documents no `order_by` for tickets, so it always gets its default order; it lists the
+   * workspace `workspaceId`, or the primary one without it.
    */
-  async getUpdatedTickets(updatedSince: string, page = 1, options: { orderBy?: 'created_at' } = {}): Promise<FreshTicket[]> {
+  async getUpdatedTickets(updatedSince: string, page = 1, options: { orderBy?: 'created_at'; workspaceId?: number } = {}): Promise<FreshTicket[]> {
     const order = this.config.platform === 'freshdesk' ? { order_by: options.orderBy ?? 'updated_at' } : {};
     const res = await this.client.get('/api/v2/tickets', {
-      params: { updated_since: updatedSince, page, per_page: 30, order_type: 'asc', ...order }
+      params: { updated_since: updatedSince, page, per_page: 30, order_type: 'asc', ...order, ...this.workspaceParam(options.workspaceId) }
     });
     const tickets = Array.isArray(res.data) ? res.data : res.data?.tickets;
     if (!Array.isArray(tickets)) throw new Error('Invalid Freshworks ticket listing response');
     return tickets;
   }
 
-  /** `pageSize` is the per-page count requested, so a caller can tell a short (last) page from a full one. */
-  async filterTickets(filterQuery?: string, page = 1): Promise<{ tickets: FreshTicket[]; total?: number; pageSize: number }> {
+  /**
+   * `pageSize` is the per-page count requested, so a caller can tell a short (last) page from a full one. With
+   * `workspaceId` (Freshservice only) the listing and any query cover that workspace.
+   */
+  async filterTickets(filterQuery?: string, page = 1, workspaceId?: number): Promise<{ tickets: FreshTicket[]; total?: number; pageSize: number }> {
     const q = (filterQuery || '').trim();
     const historicalSince = '1970-01-01T00:00:00Z';
 
@@ -394,7 +418,7 @@ export class FreshClient {
       // Both products allow at most 100 per page; Freshdesk also stops at 300 pages (30,000 tickets).
       const pageSize = 100;
       const res = await this.client.get('/api/v2/tickets', {
-        params: { page, per_page: pageSize, updated_since: historicalSince }
+        params: { page, per_page: pageSize, updated_since: historicalSince, ...this.workspaceParam(workspaceId) }
       });
       const tickets = Array.isArray(res.data) ? res.data : res.data?.tickets;
       if (!Array.isArray(tickets)) throw new Error('Invalid Freshworks ticket listing response');
@@ -412,7 +436,7 @@ export class FreshClient {
       }
       const pageSize = scope === 'company' ? 100 : 30;
       const res = await this.client.get('/api/v2/tickets', {
-        params: { [`${scope}_id`]: id, page, per_page: pageSize, updated_since: historicalSince }
+        params: { [`${scope}_id`]: id, page, per_page: pageSize, updated_since: historicalSince, ...this.workspaceParam(workspaceId) }
       });
       const tickets = Array.isArray(res.data) ? res.data : res.data?.tickets;
       if (!Array.isArray(tickets)) throw new Error('Invalid Freshworks ticket listing response');
@@ -421,7 +445,11 @@ export class FreshClient {
 
     // 3. Custom query expression: e.g. "status:2" or "created_at:>'2024-01-01'"
     if (isDesk && page > 10) throw new Error('Freshdesk filter page limit reached; narrow the migration query');
-    const queryStr = q.startsWith('"') && q.endsWith('"') ? q : `"${q}"`;
+    const unquoted = q.startsWith('"') && q.endsWith('"') ? q.slice(1, -1) : q;
+    // The filter endpoint refused a `workspace_id` URL parameter (HTTP 400) on an account with one workspace and took it on
+    // one with three (Project Pitfalls §45), so the workspace joins the query, which works on both.
+    const { workspace_id: workspace } = this.workspaceParam(workspaceId);
+    const queryStr = workspace ? `"(${unquoted}) AND workspace_id:${workspace}"` : `"${unquoted}"`;
     const res = await this.client.get(isDesk ? '/api/v2/search/tickets' : '/api/v2/tickets/filter', {
       params: { query: queryStr, page }
     });
@@ -558,36 +586,40 @@ export class FreshClient {
    * Field name -> type of every ticket field, cached like the other catalogues (60 seconds). Used to clear a text field
    * with '' instead of null, which Freshdesk rejects for text and paragraph fields (JFSHD-106).
    */
-  async getTicketFieldTypes(): Promise<Map<string, string>> {
-    return new Map((await this.cachedTicketFields()).map((field: any) => [String(field.name), String(field.type)]));
+  async getTicketFieldTypes(workspaceId?: number): Promise<Map<string, string>> {
+    return new Map((await this.cachedTicketFields(workspaceId)).map((field: any) => [String(field.name), String(field.type)]));
   }
 
   /**
    * Names of the date fields whose value holds a time: Freshservice `custom_date` fields with `date_only: false`. A
    * Freshdesk date field takes only a date, and its catalogue has no `date_only`.
    */
-  async getTimedDateFields(): Promise<Set<string>> {
-    return new Set((await this.cachedTicketFields())
+  async getTimedDateFields(workspaceId?: number): Promise<Set<string>> {
+    return new Set((await this.cachedTicketFields(workspaceId))
       .filter((field: any) => field.type === 'custom_date' && field.date_only === false).map((field: any) => String(field.name)));
   }
 
-  private async cachedTicketFields(): Promise<any[]> {
-    return (await this.metadataLists.get('ticketFieldTypes', async () => ({ items: await this.getTicketFields(), truncated: false }))).items;
+  private async cachedTicketFields(workspaceId?: number): Promise<any[]> {
+    const key = `ticketFieldTypes:${this.workspaceParam(workspaceId).workspace_id ?? ''}`;
+    return (await this.metadataLists.get(key, async () => ({ items: await this.getTicketFields(workspaceId), truncated: false }))).items;
   }
 
-  async getTicketFields(): Promise<any[]> {
+  /** The ticket fields: on Freshservice the global ones and those of one workspace (the primary one without `workspaceId`). */
+  async getTicketFields(workspaceId?: number): Promise<any[]> {
     const isDesk = this.config.platform === 'freshdesk';
     const primary = isDesk ? '/api/v2/ticket_fields' : '/api/v2/ticket_form_fields';
     const fallback = isDesk ? '/api/v2/ticket_form_fields' : '/api/v2/ticket_fields';
 
     let rawList: any[] = [];
+    const params = this.workspaceParam(workspaceId);
     try {
-      const res = await this.client.get(primary);
+      const res = await this.client.get(primary, { params });
       rawList = res.data?.ticket_fields || (Array.isArray(res.data) ? res.data : []);
     } catch (err: any) {
       if (err.response?.status === 404) {
         try {
-          const fbRes = await this.client.get(fallback);
+          // The workspace goes to the fallback too, so a rule never reads the catalogue of another workspace (Project Pitfalls §45).
+          const fbRes = await this.client.get(fallback, { params });
           rawList = fbRes.data?.ticket_fields || (Array.isArray(fbRes.data) ? fbRes.data : []);
         } catch (fallbackErr: any) {
           if (!isMissingOrForbidden(fallbackErr)) throw fallbackErr;

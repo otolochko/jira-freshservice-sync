@@ -69,6 +69,20 @@ test('a create, an update, a no-op save and a toggle record the expected revisio
   } finally { db.close(); }
 });
 
+test('a change of the Freshservice workspace is named in the revision (JFSHD-190)', () => {
+  const db = new AppDatabase(':memory:');
+  try {
+    const ids = addConnections(db);
+    db.saveIntegration(rule(ids));
+    const set = db.saveIntegration(rule({ ...ids, freshWorkspaceId: 3 }));
+    assert.deepEqual(set?.changes.map(change => [change.field, change.label, change.before, change.after]), [['freshWorkspaceId', 'Freshservice workspace', null, 3]]);
+    assert.equal(revisionRows(db)[1].summary, 'Changed: Freshservice workspace');
+    assert.equal(JSON.parse(revisionRows(db)[1].snapshot_json).freshWorkspaceId, 3);
+    const cleared = db.saveIntegration(rule({ ...ids, freshWorkspaceId: undefined }));
+    assert.deepEqual(cleared?.changes.map(change => [change.label, change.before, change.after]), [['Freshservice workspace', 3, null]]);
+  } finally { db.close(); }
+});
+
 test('import and rollback kinds, reads, and paging of the history', () => {
   const db = new AppDatabase(':memory:');
   try {

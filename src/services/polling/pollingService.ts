@@ -243,7 +243,7 @@ export class PollingService {
                 }
                 throw new Error('Freshworks polling page limit reached; checkpoint retained');
               }
-              const tickets = await clients.freshClient.getUpdatedTickets(since, page);
+              const tickets = await clients.freshClient.getUpdatedTickets(since, page, { workspaceId: rule.freshWorkspaceId });
               if (!this.isActive(rule, direction, connectionId)) break;
               for (const ticket of tickets) {
                 if (!Number.isSafeInteger(Number(ticket.id)) || Number(ticket.id) <= 0) throw new Error('Freshworks polling record is missing its ID');

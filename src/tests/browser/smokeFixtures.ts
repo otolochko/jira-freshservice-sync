@@ -25,11 +25,12 @@ const FRESH_METADATA = {
   ],
   agents: [{ id: 7, first_name: 'Smoke', last_name: 'Agent', email: 'agent@smoke.invalid' }],
   departments: [{ id: 11, name: 'IT' }], groups: [{ id: 21, name: 'Service Desk' }], companies: [], products: [],
+  workspaces: [{ id: 2, name: 'IT', primary: true }, { id: 3, name: 'HR', primary: false }],
   statuses: [{ id: 2, name: 'Open' }, { id: 3, name: 'Pending' }, { id: 4, name: 'Resolved' }, { id: 5, name: 'Closed' }],
   fieldOptions: { category: ['Hardware', 'Software'] }, truncated: [],
 };
-/** The Freshdesk connection (`desk-1`): no departments, but companies and products. */
-const FRESHDESK_METADATA = { ...FRESH_METADATA, departments: [],
+/** The Freshdesk connection (`desk-1`): no departments or workspaces, but companies and products. */
+const FRESHDESK_METADATA = { ...FRESH_METADATA, departments: [], workspaces: [],
   companies: [{ id: 31, name: 'Acme' }, { id: 32, name: 'Globex' }], products: [{ id: 41, name: 'Alpha' }, { id: 42, name: 'Beta' }] };
 
 /**

@@ -6,7 +6,7 @@ import type { FieldMapping, FreshTicket, IntegrationRule, JiraSyncEvent, SyncLin
 import { ScheduleDeferredError } from './scheduleHelper.js';
 import { stampRunRuleVersion } from '../../db/logRun.js';
 import { acquireRecordLocks, assertWithinSchedule, cleanupCreationMarker, RecordBusyError, reportDiagnostic, skipSameSiteRecord, writeLinkArtifacts } from './handlerSteps.js';
-import { buildJiraToFreshCreateInput, jiraToFreshUpdateSubject, preflightFreshCreatePayload, resolveJiraToFreshValues, startFreshDatesAtLocalMidnight } from './ruleMapping.js';
+import { buildJiraToFreshCreateInput, freshCreateWorkspace, jiraToFreshUpdateSubject, preflightFreshCreatePayload, resolveJiraToFreshValues, startFreshDatesAtLocalMidnight } from './ruleMapping.js';
 import { createWithRecovery, findFreshCreationMarker, needsCreationRecoveryReview, guardPendingCreationTarget, CREATION_RECOVERY_REVIEW_MESSAGE } from './creationRecovery.js';
 import { classifyFreshField } from './fieldMapping.js';
 import { addFreshResolveFields, closesFreshTicket } from './freshResolveFields.js';
@@ -420,7 +420,8 @@ export async function handleJiraEvent(ctx: SyncHandlerContext, event: JiraSyncEv
         db: ctx.db, direction: 'JIRA_TO_FRESH', sourceId: jiraKey, sourceConnectionId: jiraConnectionId, integrationId: integration.id,
         onRecovered: () => { recoveredCreation = true; },
         valid: (ticket: FreshTicket) => Number.isSafeInteger(Number(ticket?.id)) && Number(ticket.id) > 0,
-        find: marker => findFreshCreationMarker(freshClient, marker, ctx.db.getCreationIntent('JIRA_TO_FRESH', jiraKey, jiraConnectionId)!.createdAt),
+        find: marker => findFreshCreationMarker(freshClient, marker, ctx.db.getCreationIntent('JIRA_TO_FRESH', jiraKey, jiraConnectionId)!.createdAt, undefined,
+          freshCreateWorkspace(integration, mappedCustomFields)),
         create: marker => freshClient.createTicket({
         subject: createSubject,
         description: `${description}<p>${marker}</p>`,
@@ -430,6 +431,7 @@ export async function handleJiraEvent(ctx: SyncHandlerContext, event: JiraSyncEv
         departmentId: integration.freshDepartmentId,
         groupId: integration.freshGroupId,
         productId: integration.freshProductId,
+        workspaceId: integration.freshWorkspaceId,
         ticketType: integration.freshTicketType,
         standardFields: mappedCustomFields.standard,
         customFields: mappedCustomFields.custom
@@ -645,7 +647,7 @@ export async function handleJiraEvent(ctx: SyncHandlerContext, event: JiraSyncEv
             const target = targetFreshTicket ?? await freshClient.getTicket(link.freshTicketId);
             targetFreshTicket = target;
             addFreshResolveFields(updatePayload, integration.freshResolveFields, target, jiraKey);
-            await startFreshDatesAtLocalMidnight(updatePayload.customFields ?? {}, freshClient);
+            await startFreshDatesAtLocalMidnight(updatePayload.customFields ?? {}, freshClient, integration.freshWorkspaceId);
           }
           bypassMandatory = integration.freshBypassMandatoryOnResolve === true;
         }

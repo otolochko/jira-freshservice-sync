@@ -152,7 +152,7 @@ export class MigrationEngine {
             totalCapped = true; // no definitive total within the page cap
             break;
           }
-          const searchRes = await clients.freshClient.filterTickets(filter, page);
+          const searchRes = await clients.freshClient.filterTickets(filter, page, integration.freshWorkspaceId);
           const matchingTickets = ticketsInMigrationScope(filter, searchRes.tickets);
           total += matchingTickets.length;
           for (const ticket of matchingTickets) {
@@ -615,7 +615,7 @@ export class MigrationEngine {
         const filter = task.query || defaultFreshFilter(integration);
 
         while (this.runningTasks.has(task.id)) {
-          const res = await this.withTransientRetry(task.id, [clients.freshConnectionId], () => clients.freshClient.filterTickets(filter, page));
+          const res = await this.withTransientRetry(task.id, [clients.freshConnectionId], () => clients.freshClient.filterTickets(filter, page, integration.freshWorkspaceId));
           if (!res.tickets || res.tickets.length === 0) {
             if (res.total !== undefined && fetched < res.total) {
               throw new Error(`Freshworks filter returned an incomplete result set (${fetched} of ${res.total})`);

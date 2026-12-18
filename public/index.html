@@ -3374,6 +3374,18 @@
                 </template>
               </select>
             </div>
+            <div x-show="wizardFreshPlatform === 'freshservice'">
+              <label for="wizard-fresh-workspace" class="block text-xs font-medium text-slate-300 mb-1.5"><span x-text="wizardFreshName + ' Workspace'"></span></label>
+              <select id="wizard-fresh-workspace" x-model.number="wizardForm.freshWorkspaceId" @change="onWizardFreshWorkspaceChange()"
+                class="w-full bg-slate-950 border border-slate-700/80 rounded-md px-3.5 py-2 text-sm text-fg focus:border-blue-500 transition-colors">
+                <option value="" x-text="wizardFreshPrimaryWorkspaceLabel"></option>
+                <template x-for="w in wizardFreshWorkspaceOptions" :key="w.id">
+                  <option :value="w.id" :selected="optionMatchesNumber(w.id, wizardForm.freshWorkspaceId)" x-text="w.name"></option>
+                </template>
+              </select>
+              <p class="text-[11px] text-slate-400 mt-1">The rule finds new tickets only in this workspace and creates tickets from Jira in it. Use one rule per workspace.</p>
+              <p x-show="freshListsTruncated.includes('workspaces')" x-cloak class="text-[11px] text-amber-400 mt-1">Only the first 5,000 workspaces are listed.</p>
+            </div>
             <div class="sm:col-span-2">
               <label class="block text-xs font-medium text-slate-300 mb-1.5"><span x-text="wizardFreshName + ' Ticket Type'"></span></label>
               <select x-model="wizardForm.freshTicketType"

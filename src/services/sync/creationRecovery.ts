@@ -42,9 +42,10 @@ export class CreationScanIncompleteError extends Error {
  * request) stops the scan after `maxPages` listing pages or at `deadline` (epoch ms, checked before each provider call)
  * with a CreationScanIncompleteError, returns at its first match, and lists Freshdesk by creation time (a ticket deleted or moved to spam on a page
  * already read still shifts the next one up unseen); without bounds the scan allows 100 pages in the polling order.
+ * On Freshservice it reads the workspace `workspaceId`, or the primary one without it.
  */
 export async function findFreshCreationMarker(client: Pick<FreshClient, 'getUpdatedTickets' | 'getTicket'>, marker: string, createdAt: string,
-  bounds?: { maxPages?: number; deadline?: number; now?: () => number }): Promise<FreshTicket[]> {
+  bounds?: { maxPages?: number; deadline?: number; now?: () => number }, workspaceId?: number): Promise<FreshTicket[]> {
   const timestamp = Date.parse(createdAt);
   if (!Number.isFinite(timestamp)) throw new Error('Invalid creation intent timestamp');
   const since = new Date(timestamp - 300_000).toISOString();
@@ -59,7 +60,7 @@ export async function findFreshCreationMarker(client: Pick<FreshClient, 'getUpda
     checkDeadline();
     // A bounded (operator) scan lists Freshdesk by creation time, so a ticket updated meanwhile keeps its place and
     // cannot push an unread one onto a page already read; the default scan keeps the polling order.
-    const tickets = bounds ? await client.getUpdatedTickets(since, page, { orderBy: 'created_at' }) : await client.getUpdatedTickets(since, page);
+    const tickets = await client.getUpdatedTickets(since, page, { ...(bounds ? { orderBy: 'created_at' as const } : {}), workspaceId });
     for (const candidate of tickets) {
       if (!Number.isSafeInteger(Number(candidate.id))) throw new Error('Invalid Freshworks ticket in creation scan');
       // Listings shift while tickets are updated during paging, so repeats are expected and harmless here.
