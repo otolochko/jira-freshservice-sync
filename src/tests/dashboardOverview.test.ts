@@ -47,6 +47,23 @@ test('Overview checks both polling directions and distinguishes intentional paus
   assert.equal(status(), 'Maintenance');
 });
 
+test('Overview shows Catching up for a partial direction, below Poll failed and Rate limited and above Awaiting poll', () => {
+  const app = overview();
+  app.integrations = [{ ...rule }];
+  const status = () => app.overviewRules[0];
+  const poll = { integrationId: 'a', direction: 'JIRA_TO_FRESH', lastCompletedAt: app.health.checkedAt, coverage: 'CURRENT' };
+  app.health.polling = [poll, { ...poll, direction: 'FRESH_TO_JIRA', coverage: 'CATCHING_UP' }];
+  assert.deepEqual([status().status, status().priority], ['Catching up', 2], 'one catching-up direction of a bidirectional rule is enough');
+  app.health.polling = [{ ...poll, lastCompletedAt: null, coverage: 'CATCHING_UP' }];
+  assert.equal(status().status, 'Catching up', 'ahead of Awaiting poll');
+  app.health.polling = [poll, { ...poll, direction: 'FRESH_TO_JIRA', coverage: 'CATCHING_UP' }];
+  app.health.rateLimits = [{ connectionId: 'f', pausedUntil: '2026-12-10T12:02:00Z' }];
+  assert.equal(status().status, 'Rate limited');
+  app.health.rateLimits = [];
+  app.health.polling[1].lastError = 'Error';
+  assert.equal(status().status, 'Poll failed');
+});
+
 test('Direction shows the percentage split for the whole period and omits it when no direction was recorded', () => {
   const app = overview();
   assert.deepEqual(plain(app.directionShare), {});

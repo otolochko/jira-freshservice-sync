@@ -85,6 +85,10 @@ export function renderMetrics(
     out.family('sync_hub_polling_last_success_timestamp_seconds', 'gauge', 'Unix time of the last completed polling cycle.',
       states.filter(s => s.lastCompletedAt && Number.isFinite(Date.parse(s.lastCompletedAt)))
         .map(s => ({ labels: { integration_id: s.integrationId, direction: s.direction }, value: Date.parse(s.lastCompletedAt!) / 1000 })));
+    // A partial (catch-up) cycle sets a fresh last success while its checkpoint stays behind: time() minus this is the discovery lag.
+    out.family('sync_hub_polling_checkpoint_timestamp_seconds', 'gauge', 'Unix time of the polling checkpoint: changes before it were discovered and queued.',
+      states.filter(s => Number.isFinite(Date.parse(s.cursor)))
+        .map(s => ({ labels: { integration_id: s.integrationId, direction: s.direction }, value: Date.parse(s.cursor) / 1000 })));
     out.family('sync_hub_polling_error', 'gauge', 'Whether the last polling cycle failed (1) or not (0).',
       states.map(s => ({ labels: { integration_id: s.integrationId, direction: s.direction }, value: s.lastError ? 1 : 0 })));
   }

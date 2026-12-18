@@ -391,6 +391,7 @@ Suggested alerts:
 - `sync_hub_queue_oldest_due_job_age_seconds > 900 unless on() (sync_hub_maintenance_paused == 1 or time() - sync_hub_maintenance_resumed_timestamp_seconds < 900)` - the queue is stuck (jobs of a rate-limited site are parked, not due, so a rate-limit pause does not trigger it; the `unless` keeps a [maintenance pause](#maintenance-windows) quiet, and the 15 minutes after its resume while the backlog drains, the same grace health gives).
 - `increase(sync_hub_rate_limit_pauses_total[30m]) > 10` - a provider keeps rate limiting that connection's site (pick the threshold for your traffic; with `QUEUE_CONCURRENCY` above 1, several running jobs can each meet and count the same throttling event; the remaining-seconds gauge drops to 0 between pauses, so it is not suited to a `for:` duration).
 - `(time() - sync_hub_polling_last_success_timestamp_seconds > 900) and on(integration_id) sync_hub_integration_active == 1 unless on() (time() - sync_hub_maintenance_resumed_timestamp_seconds < 900)` - polling stalled. The join skips disabled integrations, integrations without connections, those outside their operating schedule, where polling deliberately does not run, and every integration while sync is paused for maintenance; the `unless` gives the first catch-up cycles 15 minutes after a resume (health uses its own polling grace, max(3 × interval, 600 s) counted from the resume).
+- `(time() - sync_hub_polling_checkpoint_timestamp_seconds > 3600) and on(integration_id) sync_hub_integration_active == 1 unless on() (sync_hub_maintenance_paused == 1 or time() - sync_hub_maintenance_resumed_timestamp_seconds < 900)` - discovery lag: the checkpoint, the point up to which changes were discovered and queued, is more than an hour behind. A catch-up after a partial Freshdesk scan keeps the last success fresh while the checkpoint stays behind, so the stalled-polling alert above does not see it; pick the threshold above the lag you accept after downtime. The same join and `unless` apply as above.
 
 See the [API reference](api-reference.md#get-apimetrics) for all metrics.
 
@@ -452,7 +453,7 @@ The database stores all critical state:
 - `synced_attachments`: Transferred regular attachments and inline-image hash/ID registry.
 - `queue_jobs`: Asynchronous jobs, retry counters, and dead-letter queue.
 - `migration_tasks`: Historical migration progress, counters, and errors; no automatic checkpoint resume.
-- `polling_state`: Per-rule/direction incremental checkpoints, completed discovery times, reconciliation times, cooldowns, and errors.
+- `polling_state`: Per-rule/direction incremental checkpoints, completed discovery times, the scan result of the last completed cycle (`last_scan`, `FULL` or `PARTIAL`), reconciliation times, cooldowns, and errors.
 - `sync_logs`: Historical audit trails.
 
 #### Volume Permissions:

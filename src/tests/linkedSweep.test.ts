@@ -6,6 +6,7 @@ import path from 'node:path';
 import Database from 'better-sqlite3';
 import { AppDatabase, DEFAULT_LINKED_SWEEP, QUEUE_PRIORITY } from '../db/database.js';
 import { PollingService } from '../services/polling/pollingService.js';
+import { dueLinkedSweeps } from '../services/polling/sweepSchedule.js';
 import { SyncEngine } from '../services/sync/syncEngine.js';
 import { isClosedLink, linkState, pendingWork, recordJiraWrite } from '../services/sync/linkSnapshots.js';
 import type { IntegrationRule, SyncLink, SyncLinkMetadata } from '../types/index.js';
@@ -182,34 +183,44 @@ function sweepFixture(t: TestContext, overrides: Partial<IntegrationRule> = {}) 
   return { db, rule, cycle };
 }
 
-test('a database created before the sweep groups gets the new columns and completes a polling cycle', async t => {
+test('a database created before the sweep groups and the scan result gets the new columns and completes a polling cycle', async t => {
   const dir = mkdtempSync(path.join(tmpdir(), 'sweep-upgrade-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const file = path.join(dir, 'sync.db');
-  // The schema as it was before this change: no linked_sweep and no last_closed_reconciled_at.
-  const created = new AppDatabase(file);
-  created.close();
-  const legacy = new Database(file);
-  legacy.exec(`
-    ALTER TABLE integrations DROP COLUMN linked_sweep;
-    ALTER TABLE polling_state DROP COLUMN last_closed_reconciled_at;
-  `);
-  legacy.close();
-
-  const db = new AppDatabase(file);
-  t.after(() => db.close());
   const rule = { id: 'rule', name: 'Upgrade', enabled: true, direction: 'JIRA_TO_FRESH', conflictResolution: 'LAST_WINS',
     jiraProjectKey: 'P', jiraIssueType: 'Task', statusMappings: [], priorityMappings: [], fieldMappings: [],
     userSync: { autoMapByEmail: false, userMappings: [] }, issueLinking: { syncRemoteLinks: false }, subtaskSync: { enabled: false },
     syncComments: true, syncInternalNotes: true, syncAttachments: true, syncInlineImages: false,
     createdAt: new Date().toISOString(), updatedAt: new Date().toISOString() } as IntegrationRule;
-  db.saveIntegration(rule);
+  // The schema as it was before this change: no linked_sweep, no last_closed_reconciled_at and no last_scan, with a checkpoint
+  // row of a cycle that completed back then (JFSHD-171).
+  const created = new AppDatabase(file);
+  created.saveIntegration(rule);
+  const checkpoint = new Date(Date.now() - 60 * 60_000).toISOString();
+  created.getOrCreatePollingState('rule', 'JIRA_TO_FRESH', checkpoint);
+  created.completePollingCycle('rule', 'JIRA_TO_FRESH', checkpoint, checkpoint, '2000-01-01T00:00:00Z', false);
+  created.close();
+  const legacy = new Database(file);
+  legacy.exec(`
+    ALTER TABLE integrations DROP COLUMN linked_sweep;
+    ALTER TABLE polling_state DROP COLUMN last_closed_reconciled_at;
+    ALTER TABLE polling_state DROP COLUMN last_scan;
+  `);
+  legacy.close();
+
+  const db = new AppDatabase(file);
+  t.after(() => db.close());
+  const columns = (db as any).db.prepare('PRAGMA table_info(polling_state)').all().map((column: { name: string }) => column.name);
+  assert.ok(columns.includes('last_scan') && columns.includes('last_closed_reconciled_at'), columns.join());
   assert.deepEqual(db.getIntegration('rule')!.linkedSweep, DEFAULT_LINKED_SWEEP);
+  const existing = db.getPollingStates()[0];
+  assert.deepEqual([existing.cursor, existing.lastCompletedAt, existing.lastScan], [checkpoint, checkpoint, undefined], 'an existing row has no recorded scan result');
   const engine = { getClients: () => ({ jiraClient: { searchIssues: async () => ({ issues: [], isLast: true }) }, freshClient: {} }) };
   await new PollingService(db, engine as any).runOnce();
   const state = db.getPollingStates()[0];
   assert.equal(state.lastError, undefined);
   assert.ok(state.lastCompletedAt && state.lastReconciledAt && state.lastClosedReconciledAt);
+  assert.equal(state.lastScan, 'FULL');
 });
 
 const ACTIVE_KEYS = ['P-OPEN', 'P-HALF', 'P-RETRY', 'P-EFFECT'];
@@ -294,4 +305,27 @@ test('a link with pending work is never closed', () => {
     assert.ok(pendingWork(candidate.metadata).length > 0);
     assert.equal(isClosedLink(candidate), false);
   }
+});
+
+test('dueLinkedSweeps: a group is due when enabled and its interval elapsed or it was never swept (JFSHD-171)', () => {
+  const NOW = Date.parse('2030-01-01T12:00:00.000Z');
+  const ago = (minutes: number) => new Date(NOW - minutes * 60_000).toISOString();
+  const due = (rule: Partial<IntegrationRule>, state: { lastReconciledAt?: string; lastClosedReconciledAt?: string }) =>
+    dueLinkedSweeps(rule as IntegrationRule, state, NOW);
+
+  assert.deepEqual(due({}, {}), { active: true, closed: true }, 'never swept, default settings');
+  assert.deepEqual(due({}, { lastReconciledAt: ago(14), lastClosedReconciledAt: ago(1439) }), { active: false, closed: false }, 'defaults are 15 minutes and 1440');
+  assert.deepEqual(due({}, { lastReconciledAt: ago(15), lastClosedReconciledAt: ago(1440) }), { active: true, closed: true }, 'due when the interval has just elapsed');
+  assert.deepEqual(due({}, { lastReconciledAt: ago(14) }), { active: false, closed: true }, 'the groups are independent');
+
+  const custom = { linkedSweep: { activeEnabled: true, activeIntervalMinutes: 60, closedEnabled: true, closedIntervalMinutes: 30 } };
+  assert.deepEqual(due(custom, { lastReconciledAt: ago(40), lastClosedReconciledAt: ago(40) }), { active: false, closed: true });
+
+  const off = { linkedSweep: { ...DEFAULT_LINKED_SWEEP, activeEnabled: false, closedEnabled: false } };
+  assert.deepEqual(due(off, {}), { active: false, closed: false }, 'a switched-off group is never due');
+  assert.deepEqual(due({ ...off, resyncChecks: true }, {}), { active: false, closed: false }, 'resyncChecks does not switch a group on');
+
+  assert.deepEqual(due({ resyncChecks: true }, { lastReconciledAt: ago(1), lastClosedReconciledAt: ago(60) }), { active: true, closed: false },
+    'resyncChecks makes the active group due every cycle and leaves the closed one on its interval');
+  assert.deepEqual(due({ linkedSweep: { activeEnabled: true } as any }, {}), { active: true, closed: true }, 'a partial setting falls back to the defaults');
 });

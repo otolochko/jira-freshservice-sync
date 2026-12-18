@@ -131,7 +131,7 @@ export function shellPart(api: ApiClient) {
           void this.fetchDailyStats({ background: true });
           void this.fetchRecentRuns();
         }
-        if (tab === 'settings') void this.fetchPollingStatus();
+        if (tab === 'settings') void this.fetchHealth();
       });
       if (this.tab === 'links') void this.fetchLinks();
       if (this.tab === 'queue') this.openQueuePage();
@@ -188,8 +188,7 @@ export function shellPart(api: ApiClient) {
         this.fetchIntegrations(),
         this.tab === 'logs' ? (this.logView === 'admin' ? this.fetchAdminAudit() : this.fetchLogs()) : undefined,
         this.fetchRecentRuns(),
-        this.fetchMigrationTasks(),
-        this.fetchPollingStatus()
+        this.fetchMigrationTasks()
       ]);
 
       // A hidden browser tab skips the ticks; showing it again refreshes at once instead of at the next tick.
@@ -235,7 +234,6 @@ export function shellPart(api: ApiClient) {
         void this.fetchRecentRuns();
       }
       if (this.tab === 'logs') void (this.logView === 'admin' ? this.fetchAdminAudit() : this.fetchLogs());
-      if (this.tab === 'settings') void this.fetchPollingStatus();
       if (this.tab === 'migration' && (returning || this.migrationInProgress)) void this.fetchMigrationTasks();
       if (!returning) return;
       if (this.tab === 'inbox') void this.fetchInbox();
@@ -260,7 +258,7 @@ export function shellPart(api: ApiClient) {
         case 'inbox': void this.fetchInbox(); break;
         case 'migration': void this.fetchMigrationTasks(); break;
         case 'logs': void (this.logView === 'admin' ? this.fetchAdminAudit() : this.fetchLogs()); break;
-        case 'settings': void this.fetchPollingStatus(); break;
+        case 'settings': void this.fetchHealth(); break;
       }
     },
 

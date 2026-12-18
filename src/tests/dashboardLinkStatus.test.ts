@@ -902,7 +902,7 @@ test('tab watcher reloads the rules and their summary when the Integrations tab 
   assert.deepEqual(d.calls, ['fetchIntegrations', 'fetchDailyStats', 'fetchRecentRuns']);
   d.calls.length = 0;
   watch('settings', 'dashboard');
-  assert.deepEqual(d.calls, ['fetchPollingStatus']);
+  assert.deepEqual(d.calls, ['fetchHealth']);
 });
 
 test('Total synced issues card and both navigations open the links tab', () => {

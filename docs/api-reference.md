@@ -234,7 +234,7 @@ Detailed, read-only health evaluation. Requires the management token (Bearer or 
   "database": { "ok": true, "sizeBytes": 50331648, "walBytes": 4120032 },
   "queue": { "pending": 3, "processing": 0, "failed": 1, "oldestDueAgeSeconds": 4 },
   "rateLimits": [{ "connectionId": "c1", "name": "Freshservice prod", "provider": "fresh", "pausedUntil": "2026-11-05T14:34:00.000Z" }],
-  "polling": [{ "integrationId": "abc", "name": "IT desk", "direction": "JIRA_TO_FRESH", "lastCompletedAt": "2026-11-05T14:29:10.000Z", "lastError": null, "nextRunAt": "2026-11-05T14:31:10.000Z", "stale": false }],
+  "polling": [{ "integrationId": "abc", "name": "IT desk", "direction": "JIRA_TO_FRESH", "lastCompletedAt": "2026-11-05T14:29:10.000Z", "lastError": null, "nextRunAt": "2026-11-05T14:31:10.000Z", "stale": false, "cursor": "2026-11-05T14:29:10.000Z", "lastScan": "FULL", "coverage": "CURRENT", "activeSweep": { "state": "DONE", "lastAt": "2026-11-05T14:29:10.000Z" }, "closedSweep": { "state": "DONE", "lastAt": "2026-11-05T02:29:10.000Z" } }],
   "backups": { "supported": true, "enabled": true, "lastBackupAt": "2026-11-05T02:00:00.000Z", "lastError": null, "overdue": false },
   "maintenance": { "paused": false, "since": null, "resumedAt": null },
   "inbox": { "total": 2, "counts": { "system": 0, "rules": 0, "polling": 0, "intents": 0, "links": 1, "jobs": 1 }, "unavailable": [] }
@@ -248,6 +248,15 @@ Problems are reported only for enabled integrations that have both connections a
 `maintenance` is the [maintenance pause](#get-apisettingsmaintenance) (`{ paused: false, since: null, resumedAt: null }` in a `503` answer). While paused, polling and the queue wait on purpose: the `polling` rows keep their data with `stale: false` and raise no problem (not even a recorded `lastError`), and the oldest due job raises none however long it waits; `queue.oldestDueAgeSeconds` stays the raw age, and FAILED jobs, backups, the alert destinations and the database are still checked. The pause itself is not a problem, so it alone leaves `status` at `ok`. After a resume, polling staleness counts from `resumedAt` when that is later than `lastCompletedAt`, and the oldest due job counts as waiting at most since `resumedAt`, so the backlog has the usual 900 s to drain.
 
 A rule switched from bidirectional to one-way keeps the `polling_state` row of the dropped direction: `polling` still lists it, with `stale: false` and the `lastError` it last recorded, but it raises no problem, and `GET /api/metrics` does not export it. The row keeps the direction's checkpoint, so switching the rule back to bidirectional continues from it.
+
+**Polling rows.** `polling` lists every checkpoint row of a parsed rule (in `polling_state` order), then every direction an enabled rule polls that has no row yet, with `cursor`, `lastCompletedAt` and `nextRunAt` null. Besides the fields above, each row has:
+
+- `cursor`: the checkpoint. Changes before it were discovered and queued (the checkpoint moves only after the queue write); the next cycle reads from it minus the five-minute overlap. Before the first completed cycle it is where discovery starts.
+- `lastScan`: `FULL` or `PARTIAL` for the last completed cycle, `null` before the first one or for a cycle completed before this was recorded. A failed cycle does not change it.
+- `coverage`, the first match of: `OFF` (the rule is disabled, a connection is missing or the rule does not poll the direction), `PAUSED` (maintenance pause), `OUTSIDE_SCHEDULE` (outside the operating hours), `FAILED` (`lastError`), `OVERDUE` (`stale`), `RATE_LIMITED` (the connection the direction reads, Jira for `JIRA_TO_FRESH` and Freshworks for `FRESH_TO_JIRA`, is paused by a rate limit, same-site siblings included), `INITIAL` (no cycle completed yet), `CATCHING_UP` (`lastScan` is `PARTIAL`), `CURRENT` (also a completed cycle with no recorded `lastScan`).
+- `activeSweep` and `closedSweep`: `{ state, lastAt }` of the linked-pair check groups. `state` is `OFF` (the group is switched off in `linkedSweep`), `DEFERRED` (coverage is not `OFF`, the last cycle was partial or failed, and the group is due), `DONE` (`lastAt` is set) or `NEVER`. `lastAt` is the last time the poller queued the group's pairs, not when the checks finished; a deferred group keeps its previous `lastAt`.
+
+Health monitors polling (problems and `stale`) exactly when `coverage` is not `OFF`, `PAUSED` or `OUTSIDE_SCHEDULE`. `CATCHING_UP` is neither a problem nor an Inbox item: it advances on its own, and a scan that makes no progress fails with a `lastError`, which is both.
 
 `inbox` holds the counts of [`GET /api/inbox`](#get-apiinbox) (`total`, `counts`, `unavailable`), computed from the same database state as the rest of the report; the dashboard's Inbox badge reads it, so the badge costs no request of its own. It is absent from a `503` answer and `null` when the counts could not be computed (the server logs `Inbox summary failed`). Inbox items never change `status` or `problems`, and the two count different things: `"3 failed queue jobs need attention"` is one problem, while the Inbox counts each failed job once, under the pair or creation it belongs to or on its own, and also lists things that are not health problems (a missing `SETTINGS_ENCRYPTION_KEY`, rules without a connection, uncertain creations, pairs in review).
 
@@ -333,6 +342,7 @@ Prometheus text exposition format 0.0.4 (`Content-Type: text/plain; version=0.0.
 | `sync_hub_sync_links` | gauge | none |
 | `sync_hub_polling_last_success_timestamp_seconds` | gauge | `integration_id`, `direction` |
 | `sync_hub_polling_error` | gauge | `integration_id`, `direction` |
+| `sync_hub_polling_checkpoint_timestamp_seconds` | gauge | `integration_id`, `direction` (Unix time of the checkpoint) |
 | `sync_hub_rate_limit_pause_remaining_seconds` | gauge | `connection_id` (one series per connection, 0 when its site is not paused) |
 | `sync_hub_backup_last_success_timestamp_seconds` | gauge | none |
 | `sync_hub_queue_job_outcomes_total` | counter | `type`, `outcome` (`completed`, `failed`, `retried`, `deferred`) |
@@ -340,7 +350,7 @@ Prometheus text exposition format 0.0.4 (`Content-Type: text/plain; version=0.0.
 
 `sync_hub_integrations`, `sync_hub_integration_info` and `sync_hub_integration_active` cover only the integrations whose stored configuration can be parsed; a row that cannot be parsed is left out of them and reported by `GET /api/health/details` as a `rules` problem.
 
-`sync_hub_polling_last_success_timestamp_seconds` and `sync_hub_polling_error` have one series per direction that a parsed integration polls (both for a bidirectional rule, one for a one-way rule), the same directions `GET /api/health/details` checks. A direction dropped from a rule is no longer exported, and neither are the polling states of a row that cannot be parsed. The series are exported whether or not the integration is enabled, has connections or is inside its schedule; join `sync_hub_integration_active` for that, as the [suggested alerts](deployment.md#monitoring) do.
+`sync_hub_polling_last_success_timestamp_seconds`, `sync_hub_polling_error` and `sync_hub_polling_checkpoint_timestamp_seconds` have one series per direction that a parsed integration polls (both for a bidirectional rule, one for a one-way rule), the same directions `GET /api/health/details` checks. `time()` minus the checkpoint gauge is the discovery lag: during a catch-up after a partial scan the last success is fresh while the checkpoint stays behind. A direction dropped from a rule is no longer exported, and neither are the polling states of a row that cannot be parsed. The series are exported whether or not the integration is enabled, has connections or is inside its schedule; join `sync_hub_integration_active` for that, as the [suggested alerts](deployment.md#monitoring) do.
 
 `failed` means a job moved to FAILED, `retried` means it was rescheduled and consumed an attempt, `deferred` means it was postponed without consuming one (429 pause of its connection, schedule deferral, missing connections, a connection that cannot be read, or another run holding the same record or pair: `RecordBusyError`, `last_error` `Waiting for another sync of the same record`). A maintenance pause counts no outcome: the worker claims no job while it lasts.
 
@@ -543,7 +553,7 @@ curl -H "Authorization: Bearer $MANAGEMENT_API_TOKEN" "http://localhost:3000/api
 
 ### GET /api/polling/status
 
-Returns `{ "states": PollingState[] }` for initialized integration/direction checkpoints. Requires management authentication. Each state contains `integrationId`, `direction`, `cursor`, `nextRunAt`, and optional `lastCompletedAt`, `lastReconciledAt` (last sweep of active linked pairs), `lastClosedReconciledAt` (last sweep of closed linked pairs), `lastError`. This reports discovery progress, not completion of queued destination writes. See [Scheduled Synchronization](polling.md#status-and-failures).
+Returns `{ "states": PollingState[] }` for initialized integration/direction checkpoints. Requires management authentication. Each state contains `integrationId`, `direction`, `cursor`, `nextRunAt`, and optional `lastCompletedAt`, `lastReconciledAt` (last sweep of active linked pairs), `lastClosedReconciledAt` (last sweep of closed linked pairs), `lastError`, and `lastScan` (`FULL` or `PARTIAL`, how the last completed cycle read its window; absent until a cycle completes after it was first recorded). This reports discovery progress, not completion of queued destination writes. See [Scheduled Synchronization](polling.md#status-and-failures).
 
 ---
 

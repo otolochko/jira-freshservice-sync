@@ -21,6 +21,7 @@ import {
   NotificationConfig,
   AlertNotification,
   PollingState,
+  PollingScan,
   LinkedSweepConfig,
   ResyncLinkJobPayload,
   IntegrationSummary,
@@ -956,6 +957,8 @@ export class AppDatabase {
     `);
     // polling_state is created just above, so its later columns are added here.
     ensureColumn('polling_state', 'last_closed_reconciled_at', 'TEXT');
+    // 'FULL' or 'PARTIAL' (PollingScan); NULL until a cycle completes after the column was added.
+    ensureColumn('polling_state', 'last_scan', 'TEXT');
   }
 
   // --- Settings ---
@@ -2850,6 +2853,7 @@ export class AppDatabase {
     return (this.db.prepare('SELECT * FROM polling_state').all() as any[]).map(row => ({
       integrationId: row.integration_id, direction: row.direction, cursor: row.cursor,
       lastCompletedAt: row.last_completed_at || undefined,
+      lastScan: row.last_scan || undefined,
       lastReconciledAt: row.last_reconciled_at || undefined,
       lastClosedReconciledAt: row.last_closed_reconciled_at || undefined,
       nextRunAt: row.next_run_at, lastError: row.last_error || undefined
@@ -2865,15 +2869,16 @@ export class AppDatabase {
 
   /**
    * Called only after every discovered page and linked-record sweep is durably queued.
-   * `reconciled` is the sweep of active pairs, `closedReconciled` the sweep of closed pairs.
+   * `reconciled` is the sweep of active pairs, `closedReconciled` the sweep of closed pairs, `scan` how the cycle read its
+   * window (a failed cycle keeps the result of the last completed one).
    */
   completePollingCycle(integrationId: string, direction: PollingState['direction'], cursor: string,
-    completedAt: string, nextRunAt: string, reconciled: boolean, closedReconciled = false): void {
-    this.db.prepare(`UPDATE polling_state SET cursor = ?, last_completed_at = ?, next_run_at = ?,
+    completedAt: string, nextRunAt: string, reconciled: boolean, closedReconciled = false, scan: PollingScan = 'FULL'): void {
+    this.db.prepare(`UPDATE polling_state SET cursor = ?, last_completed_at = ?, next_run_at = ?, last_scan = ?,
       last_reconciled_at = CASE WHEN ? THEN ? ELSE last_reconciled_at END,
       last_closed_reconciled_at = CASE WHEN ? THEN ? ELSE last_closed_reconciled_at END, last_error = NULL
       WHERE integration_id = ? AND direction = ?`)
-      .run(cursor, completedAt, nextRunAt, reconciled ? 1 : 0, completedAt, closedReconciled ? 1 : 0, completedAt, integrationId, direction);
+      .run(cursor, completedAt, nextRunAt, scan, reconciled ? 1 : 0, completedAt, closedReconciled ? 1 : 0, completedAt, integrationId, direction);
   }
 
   failPollingCycle(integrationId: string, direction: PollingState['direction'], error: string, nextRunAt: string): void {

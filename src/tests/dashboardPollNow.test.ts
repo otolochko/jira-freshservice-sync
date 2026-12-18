@@ -50,9 +50,9 @@ const report = (polling: unknown[], extra: Record<string, unknown> = {}) => ({
 
 test('rulePolling: placeholders before the first health report, never and due before the first cycle', () => {
   const { app } = dashboard();
-  assert.deepEqual(plain(app.rulePolling(rule)), { last: '—', lastTitle: '', next: '—', failed: false, error: '' });
+  assert.deepEqual(plain(app.rulePolling(rule)), { last: '—', lastTitle: '', next: '—', failed: false, error: '', catchingUp: false, catchingUpTitle: '' });
   app.health = report([]);
-  assert.deepEqual(plain(app.rulePolling(rule)), { last: 'never', lastTitle: '', next: 'due', failed: false, error: '' });
+  assert.deepEqual(plain(app.rulePolling(rule)), { last: 'never', lastTitle: '', next: 'due', failed: false, error: '', catchingUp: false, catchingUpTitle: '' });
 });
 
 test('rulePolling: the latest completed cycle and the earliest next run of the directions the rule polls', () => {
@@ -93,7 +93,7 @@ test('rulePolling: paused under maintenance, a dash for disabled or unconnected 
   const { app } = dashboard();
   const polled = [row('JIRA_TO_FRESH', { lastCompletedAt: at(-120), nextRunAt: at(60), lastError: 'HTTP 500' }), row('FRESH_TO_JIRA', { nextRunAt: at(60) })];
   app.health = report(polled);
-  assert.deepEqual(plain(app.rulePolling(rule)), { last: '2m ago', lastTitle: app.formatDate(polled[0].lastCompletedAt), next: 'in 1m', failed: true, error: 'Jira → Freshworks: HTTP 500' });
+  assert.deepEqual(plain(app.rulePolling(rule)), { last: '2m ago', lastTitle: app.formatDate(polled[0].lastCompletedAt), next: 'in 1m', failed: true, error: 'Jira → Freshworks: HTTP 500', catchingUp: false, catchingUpTitle: '' });
 
   const disabled = app.rulePolling({ ...rule, enabled: false });
   assert.deepEqual([disabled.last, disabled.next, disabled.failed, disabled.error], ['2m ago', '—', false, '']);
@@ -416,19 +416,17 @@ test('markup: the Synced issues page shows a removable rule chip and names the r
   assert.equal(empty({ linksSearched: 'SD-1' }), 'No pairs needing attention match “SD-1” in rule “Rule”');
 });
 
-test('markup: a Scheduled sync row of Settings names its rule, or shows the rule id when no rule has it, with the direction', () => {
+test('markup: a Scheduled sync row of Settings names its rule, or shows the rule id when it has no name, with the direction', () => {
   const { app, context } = dashboard();
-  const start = html.indexOf('<template x-for="state in pollingStates"');
+  const start = html.indexOf('<template x-for="row in (health ? health.polling : [])"');
   assert.ok(start > 0);
-  const heading = html.slice(start, html.indexOf('</template>', start)).match(/<p class="font-semibold[^"]*" x-text="([^"]*)"/)![1];
-  const run = (state: Record<string, unknown>) => {
+  const heading = html.slice(start, html.indexOf('</template>', start)).match(/<span class="font-semibold[^"]*" x-text="([^"]*)"/)![1];
+  const run = (polling: Record<string, unknown>) => {
     context.app = app;
-    context.scope = { state };
+    context.scope = { row: polling };
     return vm.runInContext(`with (app) { with (scope) { (${heading}) } }`, context);
   };
-  app.integrations = [rule];
-  assert.equal(run(row('JIRA_TO_FRESH')), 'Rule · JIRA_TO_FRESH');
-  assert.equal(run(row('FRESH_TO_JIRA', { integrationId: 'gone' })), 'gone · FRESH_TO_JIRA');
-  app.integrations = [{ ...rule, name: '' }];
-  assert.equal(run(row('JIRA_TO_FRESH')), 'i1 · JIRA_TO_FRESH', 'a rule without a name shows its id');
+  assert.equal(run(row('JIRA_TO_FRESH')), 'Rule · Jira → Freshworks');
+  assert.equal(run(row('FRESH_TO_JIRA', { name: 'Other' })), 'Other · Freshworks → Jira');
+  assert.equal(run(row('JIRA_TO_FRESH', { name: '' })), 'i1 · Jira → Freshworks', 'a rule without a name shows its id');
 });

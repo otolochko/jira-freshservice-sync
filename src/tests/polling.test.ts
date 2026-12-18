@@ -4,7 +4,9 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { AppDatabase, QUEUE_PRIORITY } from '../db/database.js';
-import { PollingService } from '../services/polling/pollingService.js';
+import { PollingService, type PollingServiceOptions } from '../services/polling/pollingService.js';
+import { BackupService } from '../db/backup.js';
+import { buildHealthReport } from '../services/health/healthReport.js';
 import { QueueWorker } from '../services/queue/queueWorker.js';
 import { FreshClient } from '../services/freshservice/freshClient.js';
 import { JiraClient } from '../services/jira/jiraClient.js';
@@ -104,8 +106,25 @@ const freshdeskPageLimit = 300;
 const pollingOverlapMs = 5 * 60_000;
 const freshDirection = 'FRESH_TO_JIRA' as const;
 
-function freshPaginationFixture(platform: FreshPlatform, fullPages: number, fullPageWindowMs: number) {
-  const f = fixture();
+/** The Activity log entries of a partial discovery scan. */
+const skippedLogs = (db: AppDatabase) => db.getLogs(100, 0, 'SKIPPED').filter(log => log.triggerSource === 'POLLING' && log.action === 'RECONCILE');
+/** The first polling row of the health report. */
+const healthRow = (db: AppDatabase, nowMs = Date.now()) => buildHealthReport(db, new BackupService(db), undefined, nowMs).polling[0]!;
+/**
+ * A Freshdesk listing relative to the requested `since`: `fullPages` full pages spread over `windowMs`, then a page of two tickets.
+ * Unlike the fixture's own listing it follows the checkpoint, so consecutive cycles each make progress.
+ */
+const listingSince = (fullPages: number, windowMs: number) => async (since: string, page: number) => {
+  const total = Math.max(1, fullPages * freshPageSize);
+  return Array.from({ length: page <= fullPages ? freshPageSize : 2 }, (_, index) => {
+    const id = (page - 1) * freshPageSize + index + 1;
+    return { id, group_id: 42, updated_at: new Date(Date.parse(since) + Math.floor(id * windowMs / total)).toISOString().replace('Z', '+00:00') };
+  });
+};
+
+function freshPaginationFixture(platform: FreshPlatform, fullPages: number, fullPageWindowMs: number,
+  options: { dbPath?: string; polling?: PollingServiceOptions } = {}) {
+  const f = fixture(options.dbPath);
   const now = new Date();
   const cursor = new Date(now.getTime() - 60 * 60_000).toISOString();
   const since = new Date(Date.parse(cursor) - pollingOverlapMs).toISOString();
@@ -127,8 +146,8 @@ function freshPaginationFixture(platform: FreshPlatform, fullPages: number, full
       return { id, group_id: groupId, updated_at: updatedAt(id).replace('Z', '+00:00') };
     });
   };
-  const polling = new PollingService(f.db, { getClients: () => ({ ...f.clients, ...connections }) } as any);
-  return { db: f.db, rule, polling, now, cursor, since, requests, fullPageTicketCount, updatedAt };
+  const polling = new PollingService(f.db, { getClients: () => ({ ...f.clients, ...connections }) } as any, options.polling);
+  return { db: f.db, rule, polling, now, cursor, since, requests, fullPageTicketCount, updatedAt, clients: f.clients, connections };
 }
 
 test('discovery queues the new Freshdesk tickets of the company and product of the rule, and linked ones of any (JFSHD-199)', async () => {
@@ -198,6 +217,13 @@ test('Freshdesk checkpoints the last ticket at the page limit and resumes immedi
   assert.equal(row.last_error, null);
   assert.ok(Date.parse(state.nextRunAt) <= Date.now() + 1000, `expected an immediately due poll, got ${state.nextRunAt}`);
   assert.equal(state.lastReconciledAt, f.cursor);
+  // JFSHD-171: the cycle is recorded as partial, with exactly one Activity log entry for the catch-up.
+  assert.equal(state.lastScan, 'PARTIAL');
+  assert.equal(f.db.getLogs().length, 1);
+  const [entry] = skippedLogs(f.db);
+  assert.deepEqual([entry.triggerSource, entry.action, entry.status, entry.integrationId], ['POLLING', 'RECONCILE', 'SKIPPED', f.rule.id]);
+  assert.match(entry.message, /^FRESH_TO_JIRA discovery stopped at the Freshdesk page limit; checkpoint advanced to /);
+  assert.ok(entry.message.includes(state.cursor), 'the message names the new checkpoint');
   const jobs = queue(f.db);
   assert.ok(jobs.every(job => job.type === 'POLL_SYNC' && job.priority === QUEUE_PRIORITY.DISCOVERY), 'only discovery jobs are queued');
   const queuedIds = new Set(jobs.map(job => job.payload.freshTicketId));
@@ -210,6 +236,8 @@ test('Freshdesk checkpoints the last ticket at the page limit and resumes immedi
 test('Freshdesk retains the checkpoint when the page limit is reached inside the overlap', async t => {
   const f = freshPaginationFixture('freshdesk', freshdeskPageLimit, pollingOverlapMs);
   t.after(() => f.db.close());
+  // JFSHD-171: the previous completed cycle was partial, so a kept lastScan is not the default.
+  f.db.completePollingCycle(f.rule.id, freshDirection, f.cursor, f.cursor, f.cursor, true, false, 'PARTIAL');
 
   await f.polling.runOnce(f.now);
 
@@ -218,6 +246,11 @@ test('Freshdesk retains the checkpoint when the page limit is reached inside the
   const state = f.db.getPollingStates()[0];
   assert.equal(state.cursor, f.cursor);
   assert.match(state.lastError ?? '', /Freshworks polling page limit reached; checkpoint retained/);
+  assert.equal(state.lastScan, 'PARTIAL', 'a failed cycle keeps the result of the last completed one');
+  assert.deepEqual(skippedLogs(f.db), [], 'no catch-up is logged for a cycle that made no progress');
+  const row = healthRow(f.db, f.now.getTime());
+  assert.deepEqual([row.coverage, row.cursor, row.lastScan, row.lastError], ['FAILED', f.cursor, 'PARTIAL', state.lastError]);
+  assert.deepEqual([row.activeSweep, row.closedSweep], [{ state: 'DEFERRED', lastAt: f.cursor }, { state: 'DEFERRED', lastAt: null }]);
 });
 
 test('Freshservice continues past 300 pages and completes after a short page', async t => {
@@ -233,6 +266,187 @@ test('Freshservice continues past 300 pages and completes after a short page', a
   assert.equal(state.cursor, f.now.toISOString());
   assert.equal(state.lastError, undefined);
   assert.ok(queue(f.db).some(job => job.type === 'POLL_SYNC' && job.payload.freshTicketId === f.fullPageTicketCount + 1));
+});
+
+test('after a partial Freshdesk scan the next cycle reads a short window, completes FULL and sweeps the linked pair (JFSHD-171)', async t => {
+  const f = freshPaginationFixture('freshdesk', freshdeskPageLimit, 2 * pollingOverlapMs);
+  t.after(() => f.db.close());
+  const linkedTicketId = f.fullPageTicketCount + 2;
+  f.db.saveSyncLink({ id: 'sweep-link', integrationId: f.rule.id, jiraIssueId: '200', jiraIssueKey: 'P-200', freshTicketId: linkedTicketId, lastSyncedAt: f.cursor });
+  assert.equal(f.db.getPollingStates()[0].lastScan, undefined, 'no cycle completed yet');
+
+  await f.polling.runOnce(f.now);
+  let state = f.db.getPollingStates()[0];
+  assert.equal(state.lastScan, 'PARTIAL');
+  assert.deepEqual([state.lastReconciledAt, state.lastClosedReconciledAt], [undefined, undefined], 'a partial cycle sweeps nothing');
+  assert.equal(skippedLogs(f.db).length, 1);
+
+  // The next cycle is due at once and reads a window that fits on one short page.
+  f.clients.freshClient.getUpdatedTickets = async (since: string, page: number) => listingSince(0, pollingOverlapMs)(since, page);
+  await f.polling.runOnce();
+  state = f.db.getPollingStates()[0];
+  assert.equal(state.lastScan, 'FULL');
+  assert.equal(state.lastError, undefined);
+  assert.ok(state.lastReconciledAt && state.lastClosedReconciledAt, 'both sweep groups ran');
+  assert.ok(Date.parse(state.nextRunAt) > Date.now(), 'a full cycle waits for the polling interval');
+  assert.equal(queue(f.db).find(job => job.payload.freshTicketId === linkedTicketId)?.priority, QUEUE_PRIORITY.SWEEP);
+  assert.equal(skippedLogs(f.db).length, 1, 'finishing the catch-up logs nothing more');
+  assert.equal(healthRow(f.db).coverage, 'CURRENT');
+});
+
+test('a partial scan is logged once per catch-up, not while it stays partial or after a failed cycle in between (JFSHD-171)', async t => {
+  const f = freshPaginationFixture('freshdesk', freshdeskPageLimit, 2 * pollingOverlapMs);
+  t.after(() => f.db.close());
+  let mode: 'partial' | 'short' | 'failing' = 'partial';
+  const partial = listingSince(freshdeskPageLimit, 2 * pollingOverlapMs);
+  const short = listingSince(0, pollingOverlapMs);
+  f.clients.freshClient.getUpdatedTickets = async (since: string, page: number) => {
+    if (mode === 'failing') throw { response: { status: 503 } };
+    return (mode === 'partial' ? partial : short)(since, page);
+  };
+  const cycle = async (next: typeof mode) => { mode = next; due(f.db); await f.polling.runOnce(); return f.db.getPollingStates()[0]; };
+
+  const first = await cycle('partial');
+  assert.equal(first.lastScan, 'PARTIAL');
+  assert.equal(skippedLogs(f.db).length, 1);
+  const second = await cycle('partial');
+  assert.equal(second.lastScan, 'PARTIAL');
+  assert.ok(Date.parse(second.cursor) > Date.parse(first.cursor), 'the second partial cycle continued from the checkpoint');
+  assert.equal(skippedLogs(f.db).length, 1, 'two partial cycles in a row log once');
+
+  const failed = await cycle('failing');
+  assert.match(failed.lastError ?? '', /503/);
+  assert.deepEqual([failed.cursor, failed.lastScan], [second.cursor, 'PARTIAL'], 'a failure keeps the checkpoint and the scan result');
+  const resumed = await cycle('partial');
+  assert.equal(resumed.lastError, undefined);
+  assert.equal(skippedLogs(f.db).length, 1, 'partial, failed, partial logs once');
+
+  assert.equal((await cycle('short')).lastScan, 'FULL');
+  assert.equal(skippedLogs(f.db).length, 1);
+  assert.equal((await cycle('partial')).lastScan, 'PARTIAL');
+  assert.equal(skippedLogs(f.db).length, 2, 'a new catch-up after a full cycle is logged again');
+});
+
+/**
+ * A Freshdesk or Freshservice listing of 10 pages (300 tickets) over `windowMs` whose every page "takes" 400 ms of a mocked
+ * clock against a direction budget of 1 s: the scan runs out of time before its fourth page, after 90 tickets. Returns the
+ * fixture and `restore`, which ends the mocked clock (health and the log read the real one).
+ */
+function budgetFixture(t: any, platform: FreshPlatform, windowMs: number) {
+  const f = freshPaginationFixture(platform, 10, windowMs, { polling: { directionBudgetMs: 1000 } });
+  let clock = Date.now();
+  const listing = f.clients.freshClient.getUpdatedTickets;
+  f.clients.freshClient.getUpdatedTickets = async (...args: any[]) => { clock += 400; return (listing as any)(...args); };
+  const dateNow = t.mock.method(Date, 'now', () => clock);
+  return { ...f, restore: () => dateNow.mock.restore() };
+}
+
+test('a Freshdesk scan stopped by the direction time budget after real progress is partial and due at once (JFSHD-171)', async t => {
+  const f = budgetFixture(t, 'freshdesk', 4 * pollingOverlapMs);
+  t.after(() => f.db.close());
+
+  await f.polling.runOnce(f.now);
+  f.restore();
+
+  assert.deepEqual(f.requests.map(request => request.page), [1, 2, 3], 'the budget ran out before the fourth page');
+  const state = f.db.getPollingStates()[0];
+  assert.equal(state.cursor, f.updatedAt(90), 'the checkpoint is the last ticket read');
+  assert.equal(state.lastScan, 'PARTIAL');
+  assert.equal(state.lastError, undefined);
+  assert.ok(state.lastCompletedAt);
+  assert.equal(state.nextRunAt, state.lastCompletedAt, 'due at once');
+  assert.equal(state.lastReconciledAt, undefined);
+  assert.deepEqual(queue(f.db).map(job => job.payload.freshTicketId), Array.from({ length: 90 }, (_, i) => i + 1), 'every ticket read was queued');
+  const [entry] = skippedLogs(f.db);
+  assert.equal(skippedLogs(f.db).length, 1);
+  assert.match(entry.message, /^FRESH_TO_JIRA discovery stopped at the Freshdesk time budget; checkpoint advanced to /);
+  assert.ok(entry.message.includes(state.cursor));
+  assert.equal(healthRow(f.db).coverage, 'CATCHING_UP');
+});
+
+test('a Freshservice scan that runs out of the direction time budget still fails and keeps its checkpoint and scan result (JFSHD-171)', async t => {
+  const f = budgetFixture(t, 'freshservice', 4 * pollingOverlapMs);
+  t.after(() => f.db.close());
+  f.db.completePollingCycle(f.rule.id, freshDirection, f.cursor, f.cursor, f.cursor, false, false, 'PARTIAL');
+
+  await f.polling.runOnce(f.now);
+  f.restore();
+
+  assert.equal(f.requests.length, 3);
+  const state = f.db.getPollingStates()[0];
+  assert.match(state.lastError ?? '', /Polling direction time budget exceeded; checkpoint retained/);
+  assert.deepEqual([state.cursor, state.lastScan, state.lastCompletedAt], [f.cursor, 'PARTIAL', f.cursor]);
+  assert.deepEqual(skippedLogs(f.db), []);
+});
+
+test('a Freshdesk scan that runs out of the direction time budget inside the overlap fails and keeps its checkpoint (JFSHD-171)', async t => {
+  // 90 tickets over a window of one overlap: the last one read is not past the old checkpoint.
+  const f = budgetFixture(t, 'freshdesk', pollingOverlapMs);
+  t.after(() => f.db.close());
+  f.db.completePollingCycle(f.rule.id, freshDirection, f.cursor, f.cursor, f.cursor, false, false, 'FULL');
+
+  await f.polling.runOnce(f.now);
+  f.restore();
+
+  assert.equal(f.requests.length, 3);
+  const state = f.db.getPollingStates()[0];
+  assert.match(state.lastError ?? '', /Polling direction time budget exceeded; checkpoint retained/);
+  assert.deepEqual([state.cursor, state.lastScan], [f.cursor, 'FULL']);
+  assert.deepEqual(skippedLogs(f.db), []);
+  assert.equal(healthRow(f.db, f.now.getTime()).coverage, 'FAILED');
+});
+
+test('after a restart a partial scan still shows as catching up and the next cycle continues from the saved checkpoint (JFSHD-171)', async () => {
+  const directory = mkdtempSync(path.join(tmpdir(), 'polling-partial-restart-'));
+  const dbPath = path.join(directory, 'sync.db');
+  const f = freshPaginationFixture('freshdesk', freshdeskPageLimit, 2 * pollingOverlapMs, { dbPath });
+  let db: AppDatabase | undefined = f.db;
+  try {
+    await f.polling.runOnce(f.now);
+    const saved = f.db.getPollingStates()[0];
+    assert.equal(saved.lastScan, 'PARTIAL');
+    f.db.close();
+    db = new AppDatabase(dbPath);
+
+    const [row] = buildHealthReport(db, new BackupService(db), undefined).polling;
+    assert.deepEqual([row.coverage, row.cursor, row.lastScan, row.lastCompletedAt], ['CATCHING_UP', saved.cursor, 'PARTIAL', saved.lastCompletedAt]);
+
+    const requests: string[] = [];
+    const listing = listingSince(0, pollingOverlapMs);
+    const clients = { ...f.clients, ...f.connections, freshClient: { getUpdatedTickets: async (since: string, page: number) => { requests.push(since); return listing(since, page); } } };
+    await new PollingService(db, { getClients: () => clients } as any).runOnce();
+    assert.equal(requests[0], new Date(Date.parse(saved.cursor) - pollingOverlapMs).toISOString(), 'the first request starts at the saved checkpoint less the overlap');
+    assert.equal(db.getPollingStates()[0].lastScan, 'FULL');
+    assert.equal(buildHealthReport(db, new BackupService(db), undefined).polling[0]!.coverage, 'CURRENT');
+  } finally {
+    db.close();
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test('a new rule goes from no checkpoint to a full scan with both sweeps done after its first cycle (JFSHD-171)', async t => {
+  const f = fixture();
+  t.after(() => f.db.close());
+  Object.assign(f.clients, saveConnectedIntegration(f.db, f.rule));
+  const rows = () => buildHealthReport(f.db, new BackupService(f.db), undefined).polling
+    .map(row => [row.direction, row.coverage, row.lastScan, row.activeSweep, row.closedSweep, row.cursor === null]);
+  const never = { state: 'NEVER', lastAt: null };
+
+  // Before any cycle: no checkpoint row, so both directions are listed without a cursor.
+  assert.deepEqual(rows(), [['JIRA_TO_FRESH', 'INITIAL', null, never, never, true], ['FRESH_TO_JIRA', 'INITIAL', null, never, never, true]]);
+  // A seeded checkpoint is where discovery will start, and the direction is still waiting for its first check.
+  const seeded = new Date(Date.now() - 60 * 60_000).toISOString();
+  f.db.getOrCreatePollingState(f.rule.id, 'JIRA_TO_FRESH', seeded);
+  const [jira] = buildHealthReport(f.db, new BackupService(f.db), undefined).polling;
+  assert.deepEqual([jira.direction, jira.coverage, jira.cursor, jira.lastCompletedAt], ['JIRA_TO_FRESH', 'INITIAL', seeded, null]);
+
+  await f.polling.runOnce();
+  const after = buildHealthReport(f.db, new BackupService(f.db), undefined).polling;
+  assert.deepEqual(after.map(row => [row.direction, row.coverage, row.lastScan]), [['JIRA_TO_FRESH', 'CURRENT', 'FULL'], ['FRESH_TO_JIRA', 'CURRENT', 'FULL']]);
+  for (const row of after) {
+    assert.deepEqual([row.activeSweep, row.closedSweep], [{ state: 'DONE', lastAt: row.lastCompletedAt }, { state: 'DONE', lastAt: row.lastCompletedAt }]);
+    assert.ok(row.cursor);
+  }
 });
 
 test('disabled rules, missing credentials, and UTC schedule do not advance checkpoints', async () => {

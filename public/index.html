@@ -1574,6 +1574,9 @@
                   <span x-show="rulePolling(item).failed" class="text-amber-400 flex items-center gap-1" :title="rulePolling(item).error">
                     <i class="icon-triangle-alert" aria-hidden="true"></i> last poll failed
                   </span>
+                  <span x-show="rulePolling(item).catchingUp" class="text-amber-400 flex items-center gap-1" :title="rulePolling(item).catchingUpTitle">
+                    <i class="icon-triangle-alert" aria-hidden="true"></i> catching up
+                  </span>
                 </p>
 
                 <!-- Synced features and ID -->
@@ -2543,13 +2546,20 @@
         <h2 class="text-base font-semibold text-fg flex items-center gap-2">
           <i class="icon-clock text-slate-400"></i><span>Scheduled sync</span>
         </h2>
-        <p class="text-xs text-slate-400">Enabled integrations automatically check Jira and Freshworks for changes. Set the interval in each integration. First activation checks the last five minutes; use Bulk migration for older unlinked tickets.</p>
-        <p x-show="pollingStates.length === 0" class="text-xs text-slate-400">Polling starts once an enabled integration has a Jira connection and a Freshworks connection assigned.</p>
-        <template x-for="state in pollingStates" :key="state.integrationId + state.direction">
+        <p class="text-xs text-slate-400">Enabled rules check Jira and Freshworks for changes on their interval. Discovery finds changed records and writes them to the queue, and only then moves the checkpoint; delivery to the other side happens later, when the queue worker runs those jobs (see Queue). First activation checks the last five minutes; use Bulk migration for older unlinked tickets. A partial scan (Freshdesk page or time limit) moves the checkpoint only to the last ticket it read and continues at once; linked-pair checks wait until it has caught up.</p>
+        <p x-show="health &amp;&amp; health.status !== 'error' &amp;&amp; health.polling.length === 0" class="text-xs text-slate-400">Polling starts once an enabled integration has a Jira connection and a Freshworks connection assigned.</p>
+        <p x-show="health &amp;&amp; health.status === 'error'" class="text-xs text-rose-400">The polling status cannot be read while the database is not responding.</p>
+        <template x-for="row in (health ? health.polling : [])" :key="row.integrationId + row.direction">
           <div class="rounded-md bg-slate-900/50 border border-slate-800 p-3 text-xs space-y-1">
-            <p class="font-semibold text-slate-200" x-text="pollingStateTitle(state)"></p>
-            <p class="text-slate-400" x-text="'Last discovery: ' + (state.lastCompletedAt ? formatDate(state.lastCompletedAt) : 'Waiting for first successful check')"></p>
-            <p class="text-rose-400 break-words" x-show="state.lastError" x-text="state.lastError"></p>
+            <p class="flex items-center gap-2 flex-wrap">
+              <span class="font-semibold text-slate-200" x-text="pollingRowTitle(row)"></span>
+              <span class="px-2 py-0.5 rounded-full text-[11px] font-medium border" :class="pollingCoverageTone(row.coverage)" x-text="pollingCoverageLabel(row.coverage)"></span>
+            </p>
+            <p class="text-slate-400" x-text="pollingScanText(row)"></p>
+            <p class="text-slate-400" x-text="pollingCheckpointText(row)"></p>
+            <p class="text-slate-400" x-text="'Active pairs: ' + pollingSweepText(row.activeSweep)"></p>
+            <p class="text-slate-400" x-text="'Closed pairs: ' + pollingSweepText(row.closedSweep)"></p>
+            <p class="text-rose-400 break-words" x-show="row.lastError" x-text="row.lastError"></p>
           </div>
         </template>
       </div>

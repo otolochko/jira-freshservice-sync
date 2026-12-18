@@ -111,6 +111,28 @@ test('budget exhaustion retains cursor and allows later rules', async t => {
   assert.equal(calls, 2); assert.equal(f.states.get('A')!.cursor, before); assert.deepEqual(f.completed, ['B']);
 });
 
+test('a completed cycle is recorded as a FULL scan; a Jira direction out of budget is no partial scan (JFSHD-171)', async t => {
+  let clock = 1_700_000_000_000;
+  t.mock.method(Date, 'now', () => clock);
+  const f = fixture(['A']);
+  const completions: unknown[][] = [];
+  f.db.completePollingCycle = (...args: unknown[]) => { completions.push(args); };
+  const failures: unknown[][] = [];
+  f.db.failPollingCycle = (...args: unknown[]) => { failures.push(args); };
+  const polling = new PollingService(f.db as any, f.engine as any, { directionBudgetMs: 1000 });
+
+  await polling.runOnce(new Date(clock));
+  assert.deepEqual(completions.map(args => args[7]), ['FULL']);
+  assert.equal(failures.length, 0);
+
+  // Jira lists by key, not by update time, so a scan that ran out of time has no checkpoint it could advance to.
+  f.client.searchIssues = async () => { clock += 1500; return { issues: Array.from({ length: 50 }, (_, i) => ({ key: `A-${i}` })), isLast: false }; };
+  await polling.runOnce(new Date(clock));
+  assert.equal(completions.length, 1, 'no second completion, partial or not');
+  assert.match(String(failures[0]![2]), /Polling direction time budget exceeded; checkpoint retained/);
+  assert.deepEqual(f.logs.map(log => log.status), ['FAILED'], 'no SKIPPED catch-up entry');
+});
+
 test('repeated identical failures log once and alert at threshold', async () => {
   const f = fixture(['A']); let alerts = 0;
   f.client.searchIssues = async () => { throw new Error('outage'); };

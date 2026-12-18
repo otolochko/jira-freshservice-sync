@@ -1,9 +1,11 @@
 import type { AppDatabase } from '../../db/database.js';
 import type { BackupService } from '../../db/backup.js';
 import type { RateLimitPause } from '../queue/rateLimitPause.js';
-import type { HealthProblem, HealthReport, IntegrationRule } from '../../types/index.js';
+import type { HealthProblem, HealthReport, IntegrationRule, LinkedSweepStatus, PollingCoverage, PollingState } from '../../types/index.js';
 
 export type { HealthProblem, HealthReport };
+import { DEFAULT_LINKED_SWEEP } from '../../db/database.js';
+import { dueLinkedSweeps } from '../polling/sweepSchedule.js';
 import { isWithinSchedule } from '../sync/scheduleHelper.js';
 import { maintenanceState } from '../../db/maintenance.js';
 import { appVersion } from './appVersion.js';
@@ -36,6 +38,45 @@ export function pollsDirection(rule: IntegrationRule, direction: string): boolea
 /** Polling is expected for the rule and the rule still polls this direction (a dropped direction keeps its state row). */
 export function isPollingMonitored(rule: IntegrationRule, direction: string, nowMs: number): boolean {
   return isPollingExpected(rule, nowMs) && pollsDirection(rule, direction);
+}
+
+const POLLING_DIRECTIONS = ['JIRA_TO_FRESH', 'FRESH_TO_JIRA'] as const;
+type PollingDirection = PollingState['direction'];
+
+/**
+ * Where discovery of one direction stands, in the order of `PollingCoverage`; `state` is null for a direction without a
+ * checkpoint row. Health monitors polling exactly when this is neither OFF, PAUSED nor OUTSIDE_SCHEDULE, and `stale` is
+ * computed only then. The dashboard and API clients read it from the health report and never derive it.
+ */
+export function pollingCoverageOf(rule: IntegrationRule, direction: PollingDirection, state: PollingState | null,
+  context: { paused: boolean; stale: boolean; rateLimited: boolean; nowMs: number }): PollingCoverage {
+  if (!rule.enabled || !rule.jiraConnectionId || !rule.freshConnectionId || !pollsDirection(rule, direction)) return 'OFF';
+  if (context.paused) return 'PAUSED';
+  if (!isWithinSchedule(rule, new Date(context.nowMs)).allowed) return 'OUTSIDE_SCHEDULE';
+  if (state?.lastError) return 'FAILED';
+  if (context.stale) return 'OVERDUE';
+  if (context.rateLimited) return 'RATE_LIMITED';
+  if (!state?.lastCompletedAt) return 'INITIAL';
+  return state.lastScan === 'PARTIAL' ? 'CATCHING_UP' : 'CURRENT';
+}
+
+/**
+ * The active and closed linked-pair sweeps of a direction. The poller sweeps only at the end of a full scan, so a group that
+ * `dueLinkedSweeps` (the poller's own test) finds due while the last cycle was partial or failed is DEFERRED, and its
+ * timestamp stays the last sweep that ran.
+ */
+export function linkedSweepStatusOf(rule: IntegrationRule, state: PollingState | null, coverage: PollingCoverage, nowMs: number):
+  { activeSweep: LinkedSweepStatus; closedSweep: LinkedSweepStatus } {
+  const sweep = { ...DEFAULT_LINKED_SWEEP, ...rule.linkedSweep };
+  const due = dueLinkedSweeps(rule, state ?? {}, nowMs);
+  const deferring = coverage !== 'OFF' && (state?.lastScan === 'PARTIAL' || Boolean(state?.lastError));
+  const status = (enabled: boolean, isDue: boolean, last: string | undefined): LinkedSweepStatus => ({
+    state: !enabled ? 'OFF' : deferring && isDue ? 'DEFERRED' : last ? 'DONE' : 'NEVER', lastAt: last ?? null
+  });
+  return {
+    activeSweep: status(sweep.activeEnabled, due.active, state?.lastReconciledAt),
+    closedSweep: status(sweep.closedEnabled, due.closed, state?.lastClosedReconciledAt)
+  };
 }
 
 /** Unix ms of the last resume from a maintenance pause, -Infinity when unknown. */
@@ -113,17 +154,31 @@ export function buildHealthReport(
     report.problems.push({ area: 'rules', message: `Rule "${row.name}" (${row.id}) has invalid configuration; polling and sync skip it. ` +
       'Restore the database from a backup to keep its synced pairs, or delete the rule on the Sync rules tab (its pairs are forgotten)' });
   }
-  for (const state of db.getPollingStates()) {
-    const rule = integrations.get(state.integrationId);
-    if (!rule) continue;
-    const monitored = !maintenance.paused && isPollingMonitored(rule, state.direction, nowMs);
+  // The checkpoint rows of parsed rules, then every direction an enabled rule polls that has no row yet (the poller has not
+  // reached it: paused, rate limited, or its row was deleted by a connection move), so a direction without history is listed.
+  const states = db.getPollingStates();
+  const directions: Array<{ rule: IntegrationRule; direction: PollingDirection; state: PollingState | null }> = states
+    .flatMap(state => { const rule = integrations.get(state.integrationId); return rule ? [{ rule, direction: state.direction, state }] : []; });
+  for (const rule of rules) {
+    for (const direction of POLLING_DIRECTIONS) {
+      if (rule.enabled && pollsDirection(rule, direction) && !states.some(s => s.integrationId === rule.id && s.direction === direction)) {
+        directions.push({ rule, direction, state: null });
+      }
+    }
+  }
+  for (const { rule, direction, state } of directions) {
+    const monitored = !maintenance.paused && isPollingMonitored(rule, direction, nowMs);
     const staleAfterSec = Math.max(POLLING_STALE_INTERVALS * (rule.pollingIntervalSeconds ?? DEFAULT_POLLING_INTERVAL_SECONDS), POLLING_STALE_MIN_SECONDS);
-    const completedMs = state.lastCompletedAt ? Date.parse(state.lastCompletedAt) : NaN;
+    const completedMs = state?.lastCompletedAt ? Date.parse(state.lastCompletedAt) : NaN;
     const stale = monitored && Number.isFinite(completedMs) && nowMs - Math.max(completedMs, resumedAtMs(report)) > staleAfterSec * 1000;
-    report.polling.push({ integrationId: rule.id, name: rule.name ?? rule.id, direction: state.direction,
-      lastCompletedAt: state.lastCompletedAt ?? null, lastError: state.lastError ?? null, nextRunAt: state.nextRunAt ?? null, stale });
-    if (!monitored) continue;
-    const label = `Polling ${state.direction} of "${rule.name ?? rule.id}"`;
+    const source = direction === 'JIRA_TO_FRESH' ? rule.jiraConnectionId : rule.freshConnectionId;
+    const coverage = pollingCoverageOf(rule, direction, state, { paused: maintenance.paused, stale,
+      rateLimited: Boolean(source && paused.has(source)), nowMs });
+    report.polling.push({ integrationId: rule.id, name: rule.name ?? rule.id, direction,
+      lastCompletedAt: state?.lastCompletedAt ?? null, lastError: state?.lastError ?? null, nextRunAt: state?.nextRunAt ?? null, stale,
+      cursor: state?.cursor ?? null, lastScan: state?.lastScan ?? null, coverage, ...linkedSweepStatusOf(rule, state, coverage, nowMs) });
+    if (!monitored || !state) continue;
+    const label = `Polling ${direction} of "${rule.name ?? rule.id}"`;
     if (state.lastError) report.problems.push({ area: 'polling', message: `${label} failed: ${state.lastError}` });
     if (stale) report.problems.push({ area: 'polling', message: `${label} has not completed since ${state.lastCompletedAt}` });
   }

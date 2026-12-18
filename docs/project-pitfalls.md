@@ -776,10 +776,36 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
 - **Never checkpoint a capped or truncated scan past the last record actually seen:** when a listing
   hits a page cap (Freshdesk: 300 pages), either advance only to the last seen ordering key
   (`updated_at`, ascending, minus the overlap window) and only if that is real progress, or keep the
-  checkpoint and fail. Checkpointing to "now" silently drops every record on the unread pages.
+  checkpoint and fail. Checkpointing to "now" silently drops every record on the unread pages. On Freshdesk the
+  partial cursor is also taken when the direction budget runs out after real progress (JFSHD-171), and the final
+  budget check before completing is skipped for a partial cursor, because every page up to it is queued.
   - **Why:** a retained checkpoint alone makes the window grow forever; a "now" checkpoint loses data.
   - **Check:** `src/services/polling/pollingService.ts` Freshworks loop; the partial cursor is set
     only when `lastUpdatedAt - OVERLAP_MS > since`, and the sweep is skipped for that cycle.
+- **A partial scan is recorded and shown, never as a plain completed cycle (JFSHD-171):** a cycle that stops at the
+  Freshdesk page cap or the direction budget completes with `scan = 'PARTIAL'`, which `completePollingCycle` writes to
+  `polling_state.last_scan` in the same update as the cursor; a full cycle writes `'FULL'`, and `failPollingCycle`
+  never touches it, so it always describes the last completed cycle. Health derives `coverage` from it
+  (`pollingCoverageOf`: `CATCHING_UP` for `PARTIAL`, after `FAILED`, `OVERDUE` and `RATE_LIMITED`, before `CURRENT`),
+  and the sweep status of a due group held by a partial or failed cycle is `DEFERRED`, with no timestamp written. One
+  `SKIPPED` Activity log entry is written when a partial cycle follows one that was not partial (no log run is active, so `addLog` stores `run_id = log.id`: it counts as one run in
+  `GET /api/stats/daily` and the Overview runs chart, but neither as a sync nor as a failed run). A scan without progress still throws and keeps the previous checkpoint with a
+  `lastError`. Never show "last poll" alone as proof that a direction is current, and never write a sweep timestamp for
+  a check that was not queued.
+  - **Why:** after a long downtime Freshdesk returns only part of the changes per cycle; a fresh completion time next
+    to an old checkpoint hid that, and a deferred sweep with a fresh time claimed a check that never ran.
+  - **Known remainders:** a row completed before the upgrade shows "scan result not recorded yet" until its next
+    completed cycle (`last_scan` is NULL). The budget partial path applies only when the budget has run out before a page
+    request: a scan whose last, short page returns after the deadline still fails at the final budget check and keeps
+    the checkpoint, and its retry usually stops between pages and completes as partial. On Freshservice and Jira a scan that runs out of its 120 s budget still
+    fails and keeps the checkpoint (oversized windows need Bulk Migration). The Settings card lists no row for a rule
+    whose stored configuration cannot be parsed (it is a `rules` health problem and Inbox item instead). A sweep
+    timestamp is the time the pairs were queued, not the time their checks completed.
+  - **Check:** `src/tests/polling.test.ts` (partial and full scans, checkpoint, sweep timestamps, the log entry,
+    a scan without progress), `src/tests/pollingCoverage.test.ts`
+    (coverage precedence, sweep states, rows without a checkpoint row), `src/tests/observability.test.ts` (the
+    checkpoint gauge and the health rows), `src/tests/dashboardPollingCoverage.test.ts` (the card texts and the
+    catching-up marker).
 - **A short Jira page ends a scan only when Jira does not say that more follow (JFSHD-148):** the Jira loop in
   `pollingService.ts` stops on `isLast`, and on a page shorter than `PAGE_SIZE` without a token only when the client
   reports no `isLast` at all. `JiraClient.searchIssues` always sets it: from the response on `/search/jql`, and on the
@@ -1031,6 +1057,10 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
 - **Rule:** `statusCategory` is recorded only from an issue that was actually read (`jiraStatusCategory`); a status
   written without a matching readback clears it. Never derive it from the status name or a mapping: names differ per
   workflow and language. It is not part of any checksum or of `fieldsChangedSince`, so it cannot cause an echo.
+- **Rule:** "due" has one implementation, `dueLinkedSweeps` (`src/services/polling/sweepSchedule.ts`), used by the
+  poller and by the health report; never re-implement the interval test. A due group held back by a partial or failed
+  cycle is reported `DEFERRED` and never gets a timestamp (§8); a sweep timestamp is the time the poller queued the
+  pairs, not when their checks completed.
 - **Known remainder:** a `FAILED` job of a closed pair is retried automatically only by the next closed-group sweep.
   For a `FRESH_TO_JIRA`-only rule the Jira category is known only after a handler read the issue (for example the
   readback after a status transition); without that the pair stays active, which is the safe side.
@@ -1550,9 +1580,9 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
   page's 10-second one (`queueTick`) while that page is shown; there is no push channel (no SSE). The Auto-refresh
   switch (`autoRefresh`, `localStorage` `syncHub.autoRefresh`, only `'0'` turns it off, changed only through
   `setAutoRefresh`, no `$watch`) gates every page refresh, read inside the tick: `refreshPage` (Overview charts and
-  recent activity, Activity logs, Settings polling status, Bulk migration), the Inbox reload on the health tick and
+  recent activity, Activity logs, the Bulk migration), the Inbox reload on the health tick and
   `queueTick`. It never gates `fetchStats` (the engine state) or `fetchHealth` (the Inbox badge, the health widget, the
-  maintenance banner, the rule rows' poll times). Bulk migration reloads on a tick only while `migrationInProgress`
+  maintenance banner, the rule rows' poll times, the Settings polling card: its `polling` rows are health rows, JFSHD-171, so it rides the ungated 16-second health refresh and also loads on entering the Settings tab, on Refresh and when the browser tab is shown again). Bulk migration reloads on a tick only while `migrationInProgress`
   (a task `QUEUED`, `RUNNING` or `CANCELLING` in the list, or in the open details dialog); entering its tab, a return to the browser
   tab and its own actions load it. Entering the Overview or Settings tab loads it once whatever the switch says, so a
   page shown while the switch is off never keeps the data of the dashboard's first load. `init()` registers one `visibilitychange` listener, only when
@@ -1802,7 +1832,10 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
   Whatever the map marks on a connection is a state too: a side without a connection, a connection that cannot be read
   and one the map draws as *Not found* (not in the list, or of the other product) are all *Check connections*. A
   connection missing from the list counts only once the list is held (`connectionsLoaded`, and no failed load that left
-  the list empty: the gate of the map), so no rule shows *Check connections* before the first load.
+  the list empty: the gate of the map), so no rule shows *Check connections* before the first load. *Catching up*
+  (JFSHD-171: a polled direction of an enabled, connected rule is `CATCHING_UP` in the health report) is a waiting
+  state of priority 2, after *Rate limited* and before *Awaiting poll*, so the **Needs attention** filter does not
+  include it; the Sync rules row also shows an amber "catching up" marker beside Last poll.
 - **Why:** a second wording or threshold shows one rule as failing in one place and healthy in another; a chip that
   says *Healthy* beside a *Not found* connection is the same disagreement, and the **Needs attention** filter misses it.
 - **Check:** `src/tests/dashboardTopology.test.ts` (the chip shows the list's and the Overview's state; health-driven
@@ -1969,6 +2002,9 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
   checkpoint survives a switch back, but none of the three reports it. The gauges are not filtered by enabled,
   connections, schedule or a maintenance pause, so the series stay stable; alert rules join
   `sync_hub_integration_active` for that.
+- **Rule:** catching up after a partial scan (`coverage` `CATCHING_UP`, §8) is neither a `HealthProblem` nor an Inbox
+  item: it advances on its own every cycle. A scan that makes no progress fails with `lastError`, which is both, so
+  the operator still hears about a direction that is stuck. Do not add an Inbox group or a problem for it.
 - **Why:** a frozen `lastError` or last-success time of a direction nobody polls fired Prometheus alerts for good while
   health said everything was fine (JFSHD-141).
 - **Known remainders:** pending work recorded only in the link metadata is not listed (§12); a `FAILED` job whose key

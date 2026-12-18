@@ -1,12 +1,10 @@
 import type { ApiClient } from '../apiClient.js';
 import type { App } from '../app.js';
-import type { BackupStatus, PollingState } from '../dto.js';
+import type { BackupStatus, HealthPollingRow, LinkedSweepStatus, PollingCoverage } from '../dto.js';
 
 /** The Settings tab: maintenance pause, scheduled-sync status, log retention and database backups. */
 export function settingsPart(api: ApiClient) {
   return {
-    pollingStates: [] as PollingState[],
-
     retentionForm: { logsDays: 30, source: 'default' } as { logsDays: number; source: string },
     isSavingRetention: false,
     backupState: { config: { enabled: true, intervalHours: 24, keep: 7 }, supported: true, downloadAllowed: false, directory: '', running: false, lastError: null, backups: [] } as BackupStatus,
@@ -15,17 +13,49 @@ export function settingsPart(api: ApiClient) {
     isCreatingBackup: false,
     maintenanceBusy: false,
 
-    async fetchPollingStatus(): Promise<void> {
-      try {
-        const res = await api.request('/api/polling/status');
-        if (res.ok) this.pollingStates = (await res.json()).states || [];
-      } catch (e) { console.error('Failed to load polling status', e); }
+    /** The heading of a polling row of the health report: the rule's name (its id when it has none) and the direction. */
+    pollingRowTitle(row: HealthPollingRow): string {
+      return (row.name || row.integrationId) + ' · ' + this.directionLabel(row.direction);
     },
 
-    /** The heading of a polling status row: the rule's name (its id when no rule has it) and the direction. */
-    pollingStateTitle(state: PollingState): string {
-      const rule = this.integrations.find(i => i.id === state.integrationId);
-      return ((rule && rule.name) || state.integrationId) + ' · ' + state.direction;
+    /** The badge text of a direction's coverage. */
+    pollingCoverageLabel(coverage: PollingCoverage): string {
+      return ({
+        OFF: 'Not polled', PAUSED: 'Paused', OUTSIDE_SCHEDULE: 'Outside operating hours', FAILED: 'Failed', OVERDUE: 'Overdue',
+        RATE_LIMITED: 'Rate limited', INITIAL: 'Waiting for first check', CATCHING_UP: 'Catching up', CURRENT: 'Up to date'
+      } as Record<PollingCoverage, string>)[coverage] || coverage;
+    },
+
+    /** The badge classes of a direction's coverage: rose failed, amber behind or held, emerald current, slate otherwise. */
+    pollingCoverageTone(coverage: PollingCoverage): string {
+      if (coverage === 'FAILED') return 'bg-rose-500/10 text-rose-400 border-rose-500/20';
+      if (coverage === 'OVERDUE' || coverage === 'RATE_LIMITED' || coverage === 'CATCHING_UP') return 'bg-amber-500/10 text-amber-400 border-amber-500/20';
+      if (coverage === 'CURRENT') return 'bg-emerald-500/10 text-emerald-400 border-emerald-500/20';
+      return 'bg-slate-800 text-slate-300 border-slate-700';
+    },
+
+    /** The "Last cycle" line: when the last completed cycle ended and whether it read its whole window. */
+    pollingScanText(row: HealthPollingRow): string {
+      if (!row.lastCompletedAt) return 'No completed cycle yet';
+      const scan = row.lastScan === 'FULL' ? 'full scan'
+        : row.lastScan === 'PARTIAL' ? 'partial scan: stopped at the Freshdesk page or time limit; the next cycle continues from the checkpoint'
+          : 'scan result not recorded yet';
+      return 'Last cycle completed ' + this.formatDate(row.lastCompletedAt) + ' · ' + scan;
+    },
+
+    /** The checkpoint line: where discovery starts (before the first completed cycle) or how far changes are queued. */
+    pollingCheckpointText(row: HealthPollingRow): string {
+      if (!row.cursor) return 'Checkpoint: not set yet';
+      if (!row.lastCompletedAt) return 'Discovery starts from ' + this.formatDate(row.cursor);
+      return 'Changes discovered and queued up to ' + this.formatDate(row.cursor);
+    },
+
+    /** One linked-pair check group of a direction: off, never queued, last queued, or deferred until a full scan. */
+    pollingSweepText(sweep: LinkedSweepStatus): string {
+      if (sweep.state === 'OFF') return 'checks off';
+      if (sweep.state === 'NEVER') return 'not queued for a check yet';
+      if (sweep.state === 'DONE') return 'last queued for a check ' + this.formatDate(sweep.lastAt);
+      return 'deferred until discovery completes a full scan' + (sweep.lastAt ? ' (last queued ' + this.formatDate(sweep.lastAt) + ')' : ' (never queued)');
     },
 
     async fetchRetentionSettings(): Promise<void> {
