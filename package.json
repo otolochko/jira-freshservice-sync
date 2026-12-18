@@ -1,6 +1,6 @@
 {
   "name": "jira-freshservice-sync",
-  "version": "2.0.0",
+  "version": "2.1.0",
   "type": "module",
   "description": "Self-hosted scheduled two-way sync between Jira and Freshservice / Freshdesk",
   "main": "dist/server.js",
