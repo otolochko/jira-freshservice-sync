@@ -478,9 +478,9 @@ A Freshservice instance can reject `{ "status": 4 }` with HTTP 400 (for example 
 ```
 
 - **When they apply**: only on the Jira-to-Freshworks update that sets status `4` (Resolved) or `5` (Closed). Other updates are unchanged. Creating a ticket directly in Resolved or Closed is not covered.
-- **`freshResolveFields`** (at most 20 rows): `field` is a Freshworks field name classified like a field-mapping target (`resolution_notes` is a top-level field; `custom_fields.<name>` or an unknown name is a custom field). `value` is fixed text; `{{jiraKey}}` is replaced with the Jira issue key. `status`, `subject`, `title` and `description` are rejected because the engine owns them.
+- **`freshResolveFields`** (at most 20 rows): `field` is a Freshworks field name classified like a field-mapping target (`resolution_notes` is a top-level field; `custom_fields.<name>` or an unknown name is a custom field; Freshdesk has no `resolution_notes`, so on Freshdesk use a custom field such as `cf_resolution`). `value` is fixed text; `{{jiraKey}}` is replaced with the Jira issue key. `status`, `subject`, `title` and `description` are rejected because the engine owns them.
 - **Existing values are kept**: a field that already has a value in the ticket is not overwritten, and a field mapping that sets the same field in that update wins over the fixed value.
-- **`freshBypassMandatoryOnResolve`**: sends `?bypass_mandatory=true` with that update. Freshservice only; it needs an admin API key and skips mandatory fields and business rules.
+- **`freshBypassMandatoryOnResolve`**: sends `?bypass_mandatory=true` with that update. Freshservice only; it needs an admin API key and skips mandatory fields and business rules. The editor shows the checkbox only for a Freshservice connection (or while none is chosen), and a save from the editor sends it off on Freshdesk.
 - Required fields differ per instance, and business rules are only visible in the 400 response, so the fields to configure must be found by trying a resolve on the instance.
 - Only codes `4` and `5` trigger these fields. A custom status listed in `freshClosedStatuses` ([3.5.4](#354-custom-closed-statuses-freshclosedstatuses)) does not.
 

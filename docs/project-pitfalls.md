@@ -3495,8 +3495,8 @@ The 2026-12-14 audit of the differences is docs/freshdesk-parity-audit.md.
   default migration query). Never send it: Freshdesk answers 400 to a `company_id` the requester does not belong to, on
   create and on update (checked on an Enterprise plan), and the requester of a ticket created from Jira is the service agent unless the
   rule maps one. `freshProductId` is both matched and sent, like the group.
-- **Rule (editor):** the rule editor hides the department picker, the workspace select and the sub-task card for a Freshdesk connection, and the
-  company and product pickers for any other. `wizardPayload` sends sub-task sync off and the department and workspace unset on
+- **Rule (editor):** the rule editor hides the department picker, the workspace select, the sub-task card and the bypass-mandatory-fields checkbox for a Freshdesk connection, and the
+  company and product pickers for any other. `wizardPayload` sends sub-task sync and the bypass of mandatory fields off and the department and workspace unset on
   Freshdesk, and the company and product unset on Freshservice, without changing the form. Opening a stored
   rule and saving it repairs it; switching back to a Freshservice connection before saving sends what was entered.
 - **Rule (templates):** a rule template may name its products (`platforms` in `ruleTemplates.ts`); the editor offers

@@ -113,7 +113,7 @@ export function wizardSavePart(api: ApiClient) {
      * sorted, distinct numbers, `userSync` cleaned up by `userSyncPayload`, the title templates, comment headers and
      * labels <-> tags filter normalised (null when unset, since an absent key keeps the stored value), and the operating
      * schedule as `schedulePayload` sends it (working days with `workingOnWeekends` derived from them). On a Freshdesk
-     * connection, which has no ticket tasks, departments or workspaces, sub-task sync is sent off and the other two unset; on
+     * connection, which has no ticket tasks, departments or workspaces, sub-task sync and the bypass of mandatory fields on resolve are sent off and the department and workspace unset; on
      * a Freshservice one, which has no ticket companies or products, those are unset (the form keeps what was entered). The unsaved-changes guard compares the same body.
      */
     wizardPayload(): Record<string, unknown> {
@@ -123,7 +123,7 @@ export function wizardSavePart(api: ApiClient) {
       const freshdesk = this.wizardFreshPlatform === 'freshdesk';
       return {
         ...this.wizardForm,
-        ...(freshdesk ? { subtaskSync: { ...this.wizardForm.subtaskSync, enabled: false }, freshDepartmentId: '', freshWorkspaceId: '' } : {}),
+        ...(freshdesk ? { subtaskSync: { ...this.wizardForm.subtaskSync, enabled: false }, freshDepartmentId: '', freshWorkspaceId: '', freshBypassMandatoryOnResolve: false } : {}),
         ...(this.wizardFreshPlatform === 'freshservice' ? { freshCompanyId: '', freshProductId: '' } : {}),
         statusMappings: dropEmptyDirection(stripAuto(this.wizardForm.statusMappings)),
         priorityMappings: dropEmptyDirection(stripAuto(this.wizardForm.priorityMappings)),

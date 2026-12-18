@@ -414,6 +414,30 @@ test('on a Freshdesk connection the payload sends sub-task sync off and no depar
   assert.equal(app.wizardForm.freshDepartmentId, 11);
 });
 
+test('on a Freshdesk connection the payload sends the bypass of mandatory fields off, keeps it on Freshservice, and opening a stored rule is not a change', () => {
+  const { app } = dashboard();
+  withFreshConnection(app, 'freshdesk');
+  app.wizardForm.freshBypassMandatoryOnResolve = true;
+  assert.equal(plain(app.wizardPayload()).freshBypassMandatoryOnResolve, false);
+  assert.equal(app.wizardForm.freshBypassMandatoryOnResolve, true);
+  app.wizardBaseline = app.wizardSnapshot();
+  assert.equal(app.isWizardDirty(), false);
+  app.wizardForm.freshBypassMandatoryOnResolve = false;
+  assert.equal(app.isWizardDirty(), false, 'the form value does not reach the payload on Freshdesk');
+  for (const platform of ['freshservice', undefined]) {
+    withFreshConnection(app, platform);
+    app.wizardForm.freshBypassMandatoryOnResolve = true;
+    assert.equal(plain(app.wizardPayload()).freshBypassMandatoryOnResolve, true);
+  }
+});
+
+test('the bypass card is hidden on Freshdesk and the resolve-field placeholder suggests a custom field there', () => {
+  const card = html.match(/<label\b[^>]*>\s*<input type="checkbox" x-model="wizardForm\.freshBypassMandatoryOnResolve"/);
+  assert.ok(card, 'bypass card found');
+  assert.match(card[0], /x-show="wizardFreshPlatform !== 'freshdesk'"/);
+  assert.ok(html.includes(`:placeholder="wizardFreshPlatform === 'freshdesk' ? 'cf_resolution' : 'resolution_notes'"`));
+});
+
 test('on a Freshservice connection, or with none chosen, the payload keeps sub-task sync and the department', () => {
   const { app } = dashboard();
   for (const platform of ['freshservice', undefined]) {
