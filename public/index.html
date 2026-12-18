@@ -31,8 +31,8 @@
     Skip to main content
   </a>
 
-  <!-- Floating Toast Notifications -->
-  <div class="fixed top-5 right-5 z-[100] flex flex-col gap-2 max-w-md w-full pointer-events-none" aria-live="polite">
+  <!-- Floating Toast Notifications: a manual popover that keepToastsAboveDialogs moves into the topmost modal dialog -->
+  <div id="toast-region" x-ref="toastRegion" popover="manual" class="fixed top-5 right-5 z-[100] flex flex-col gap-2 max-w-md w-full pointer-events-none" aria-live="polite">
     <template x-for="item in notifications" :key="item.id">
       <div 
         x-show="true"

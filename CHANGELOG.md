@@ -18,6 +18,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - A deferral no longer overwrites a job's last error (JFSHD-175). A postponement by the schedule, a rate limit (also a 429 during a run), a missing or unreadable connection or a busy record is recorded as the job's last deferral (`deferral_reason`, `deferred_at`, `scheduled_by`) and gives back the attempt as before; `last_error` holds real errors only. The Queue's Attempts column counts against a job's retry budget once it has retried (12 for outages and authentication errors), so a job no longer reads "6/5" while it still has tries left. A push tracked from Synced issues that is deferred now reads "Still queued: check the queue" instead of "Still retrying: <deferral text>". A deferral between two authentication failures no longer sends a second alert, because the first-rejection check now sees the last real error.
 - A Freshdesk scan that runs out of its direction time budget between two page requests after real progress is now a partial scan instead of a failure (JFSHD-171): like the 300-page cap, it advances the checkpoint to the last ticket it read, the next cycle runs at once, linked-record checks wait until discovery has caught up, and one `SKIPPED` Activity log entry records it. Without progress the checkpoint is kept and the error stays visible. Freshservice and Jira still fail and keep the checkpoint when they run out of budget.
 
+### Fixed
+
+- A message shown while a dialog is open, such as an error when saving a rule in the rule editor, appeared behind the dialog under its blurred backdrop, where it could not be read, dismissed or heard by a screen reader. Messages are now drawn above the topmost open dialog in every dialog of the dashboard.
+
 ### Upgrade Notes
 
 - The first start adds the columns `queue_jobs.scheduled_by`, `deferral_reason` and `deferred_at`; the schema version does not change (JFSHD-175). Jobs queued before the upgrade show an earlier deferral text as their last error until they run again, and a future scheduled time without a recorded cause shows as a plain delay. An earlier version ignores the columns.

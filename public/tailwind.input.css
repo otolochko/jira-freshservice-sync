@@ -120,6 +120,17 @@ dialog:modal,
   overscroll-behavior: contain;
 }
 
+/* Toast region: a manual popover (top layer, above an open modal dialog); undoes the UA popover box, keeps its classes */
+#toast-region {
+  inset: 1.25rem 1.25rem auto auto;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  overflow: visible;
+}
+
 /* Health popover: top-layer, anchored to the invoking button; centered by the UA where anchor positioning is unsupported */
 #health-popover {
   color: inherit;

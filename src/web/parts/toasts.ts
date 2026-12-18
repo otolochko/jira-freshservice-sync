@@ -16,6 +16,40 @@ export function toastsPart() {
       this.notifications = this.notifications.filter(n => n.id !== id);
     },
 
+    /**
+     * Keeps the toast region (`x-ref="toastRegion"`, a manual popover) inside the topmost modal dialog, or at its place
+     * in `<body>` while none is open, and shows it again after every move so it is the last element of the top layer.
+     * A dialog opened with showModal() is in the top layer and makes everything outside it inert: a toast left outside
+     * sits under its blurred backdrop, cannot be dismissed and is hidden from screen readers. Called once by `init()`.
+     */
+    keepToastsAboveDialogs(): void {
+      const region = this.$refs?.toastRegion;
+      if (!region || typeof MutationObserver !== 'function') return;
+      const home = region.parentNode!;
+      const homeNext = region.nextSibling;
+      // The open modal dialogs in the order they were opened; the last one is on top.
+      const modals: HTMLDialogElement[] = [];
+      const place = () => {
+        const host = modals[modals.length - 1] ?? home;
+        if (region.parentNode !== host) host.insertBefore(region, host === home ? homeNext : null);
+        if (typeof region.showPopover !== 'function') return;
+        if (region.matches(':popover-open')) region.hidePopover();
+        region.showPopover();
+      };
+      new MutationObserver(records => {
+        let changed = false;
+        for (const { target } of records) {
+          if (!(target instanceof HTMLDialogElement)) continue;
+          changed = true;
+          const at = modals.indexOf(target);
+          if (at !== -1) modals.splice(at, 1);
+          if (target.matches(':modal')) modals.push(target);
+        }
+        if (changed) place();
+      }).observe(document.body, { subtree: true, attributes: true, attributeFilter: ['open'] });
+      place();
+    },
+
     copyToClipboard(text: unknown, message = 'Copied to clipboard!'): void {
       if (!text) return;
       navigator.clipboard.writeText(String(text)).then(() => {

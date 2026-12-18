@@ -318,7 +318,7 @@ test('dashboard smoke without a token (ALLOW_INSECURE_LOCAL) over the seeded dat
     await d.decline('Cancel');
   });
 
-  await smoke.step(t, 'the rule editor: every stage of an existing and a new rule, field settings, and questions above it', async () => {
+  await smoke.step(t, 'the rule editor: every stage of an existing and a new rule, field settings, and questions and errors above it', async () => {
     const wizard = d.dialog('wizard-dialog');
     const stages = wizard.getByRole('button', { name: /^\d+\.\s/ });
     const walkStages = async () => {
@@ -359,6 +359,11 @@ test('dashboard smoke without a token (ALLOW_INSECURE_LOCAL) over the seeded dat
     await expectOpen(wizard, 'new rule editor');
     await smoke.settle();
     await walkStages();
+    // The editor's own check refuses the save (no request); its error toast is above the editor, not under its backdrop.
+    await wizard.getByRole('button', { name: /Save/ }).click();
+    const error = page.getByRole('alert').filter({ hasText: 'Please specify Jira Project Key' });
+    await error.waitFor();
+    assert.ok(await d.onTop(error), 'the error toast is above the editor');
     // An edited form asks before it closes (Esc), a no keeps editing; the X then discards after a yes. Nothing is saved.
     const name = wizard.locator('input').first();
     await stages.first().click();
