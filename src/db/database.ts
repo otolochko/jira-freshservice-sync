@@ -1512,14 +1512,23 @@ export class AppDatabase {
   /**
    * `ignored_records` name records of the rule's current connections. When the rule's Jira or Freshworks connection
    * changes, that provider's rows are deleted, so a record with the same key or id on the new connection is not skipped.
+   * The other provider's rows stay ignored, but their `counterpart` (display only) names a record of the old
+   * connection, so it is cleared: the dashboard would otherwise offer to link that key or id on the new connection.
    */
   private dropIgnoredRecordsOfMovedConnections(rule: IntegrationRule): void {
     const before = this.db.prepare('SELECT jira_connection_id, fresh_connection_id FROM integrations WHERE id = ?').get(rule.id) as
       { jira_connection_id: string | null; fresh_connection_id: string | null } | undefined;
     if (!before) return;
     const drop = this.db.prepare('DELETE FROM ignored_records WHERE integration_id = ? AND provider = ?');
-    if ((before.jira_connection_id || null) !== (rule.jiraConnectionId || null)) drop.run(rule.id, 'JIRA');
-    if ((before.fresh_connection_id || null) !== (rule.freshConnectionId || null)) drop.run(rule.id, 'FRESH');
+    const forgetCounterpart = this.db.prepare('UPDATE ignored_records SET counterpart = NULL WHERE integration_id = ? AND provider = ?');
+    if ((before.jira_connection_id || null) !== (rule.jiraConnectionId || null)) {
+      drop.run(rule.id, 'JIRA');
+      forgetCounterpart.run(rule.id, 'FRESH');
+    }
+    if ((before.fresh_connection_id || null) !== (rule.freshConnectionId || null)) {
+      drop.run(rule.id, 'FRESH');
+      forgetCounterpart.run(rule.id, 'JIRA');
+    }
   }
 
   /**

@@ -402,6 +402,66 @@ test('a manual link of an ignored record lifts its suppression', async () => {
   } finally { await f.close(); }
 });
 
+test('lifting one ignored record by its row id changes nothing else, also after the Jira key moved', async () => {
+  const f = await fixture();
+  try {
+    const link = await f.createPair();
+    assert.equal((await f.unlink(link.id, { jiraKey: 'P-1', freshTicketId: 42, suppressRediscovery: true })).statusCode, 200);
+
+    const jobsBefore = f.jobs();
+    const createdBefore = structuredClone(f.created);
+    const logCountBefore = f.logs().length;
+    const providerBefore = JSON.stringify([[...f.issues.values()], [...f.tickets.values()]]);
+    assert.equal(f.db.getSyncLinksByIntegration('rule').length, 0);
+
+    // The issue gets a new key; the old key still resolves to it, as in Jira.
+    f.findIssue('P-1').key = 'P-7';
+    f.oldKeys.set('P-1', '10');
+    const providerMoved = JSON.stringify([[...f.issues.values()], [...f.tickets.values()]]);
+
+    const listed = await f.call('GET', '/api/integrations/rule/ignored-records');
+    assert.equal(listed.statusCode, 200, listed.body);
+    const rows = listed.json().records as Array<{ id: string; provider: string; recordId: string; jiraIssueId?: string; counterpart?: string }>;
+    assert.equal(rows.length, 2);
+    const jiraRow = rows.find(r => r.provider === 'JIRA')!;
+    const freshRow = rows.find(r => r.provider === 'FRESH')!;
+    assert.equal(jiraRow.recordId, 'P-1');
+    assert.equal(jiraRow.jiraIssueId, '10');
+    assert.equal(freshRow.recordId, '42');
+
+    const lifted = await f.call('DELETE', `/api/integrations/rule/ignored-records/${jiraRow.id}`);
+    assert.equal(lifted.statusCode, 200, lifted.body);
+    assert.deepEqual(lifted.json(), { success: true });
+
+    const after = await f.call('GET', '/api/integrations/rule/ignored-records');
+    const remaining = after.json().records as Array<{ id: string; provider: string; recordId: string; counterpart?: string }>;
+    assert.equal(remaining.length, 1);
+    assert.equal(remaining[0].id, freshRow.id);
+    assert.equal(remaining[0].provider, 'FRESH');
+    assert.equal(remaining[0].counterpart, 'P-1');
+    assert.deepEqual(f.jobs(), jobsBefore, 'nothing was queued');
+    assert.deepEqual(f.created, createdBefore, 'nothing was created remotely');
+    assert.equal(JSON.stringify([[...f.issues.values()], [...f.tickets.values()]]), providerMoved, 'no remote update or comment');
+    assert.notEqual(providerMoved, providerBefore, 'sanity: the fixture did record the key move');
+    assert.equal(f.logs().length, logCountBefore, 'the DELETE writes no sync log');
+    assert.equal(f.db.getSyncLinksByIntegration('rule').length, 0, 'the old pair is not restored');
+    assert.equal(f.db.isRecordIgnored('rule', 'JIRA', 'P-7', '10'), false);
+    assert.equal(f.db.isRecordIgnored('rule', 'FRESH', '42'), true);
+
+    const again = await f.call('DELETE', `/api/integrations/rule/ignored-records/${jiraRow.id}`);
+    assert.equal(again.statusCode, 404);
+    assert.deepEqual(again.json(), { error: 'Ignored record not found' });
+
+    // The moved issue is no longer suppressed: it gets a counterpart. #42 stays ignored.
+    assert.equal(await f.engine.handleJiraEvent({ triggerSource: 'MANUAL', integrationId: 'rule', issue: { key: 'P-7' } }), true);
+    assert.equal(f.created.tickets.length, 2);
+    assert.deepEqual(f.created.tickets, [42, 43]);
+    f.touch('P-7', 42);
+    await f.pollCycle();
+    assert.deepEqual(f.created.issues, [], 'no Jira issue for #42, it is still ignored');
+  } finally { await f.close(); }
+});
+
 test('DELETE of a pair whose records are both gone also removes its reserved deliveries, failed jobs and resolved intents', async () => {
   const f = await fixture();
   try {
@@ -459,16 +519,32 @@ test('changing a rule\'s connection deletes the ignored records of that provider
   assert.equal(db.unlinkSyncLink(RULE.id, 'L1', 'P-5', 12, { suppressRediscovery: true }).status, 'removed');
   const saved = db.getIntegration(RULE.id)!;
 
-  // Saving without a connection change keeps both rows.
+  // Saving without a connection change keeps both rows and their former pairs.
   db.saveIntegration(saved);
   assert.equal(db.isRecordIgnored(RULE.id, 'JIRA', 'P-5'), true);
   assert.equal(db.isRecordIgnored(RULE.id, 'FRESH', '12'), true);
+  assert.deepEqual(db.listIgnoredRecords(RULE.id).map(r => [r.provider, r.counterpart]).sort(), [['FRESH', 'P-5'], ['JIRA', '12']]);
 
   db.saveIntegration({ ...saved, freshConnectionId: addFreshConnection(db, { config: { domain: 'other.freshservice.com' } }) });
   assert.equal(db.isRecordIgnored(RULE.id, 'FRESH', '12'), false, 'ticket #12 on the new Freshworks connection is another ticket');
   assert.equal(db.isRecordIgnored(RULE.id, 'JIRA', 'P-5'), true);
+  // P-5 stays ignored, but its former pair #12 was on the old connection: it is no longer named (JFSHD-173).
+  assert.deepEqual(db.listIgnoredRecords(RULE.id).map(r => [r.provider, r.recordId, r.counterpart]), [['JIRA', 'P-5', undefined]]);
 
   db.saveIntegration({ ...db.getIntegration(RULE.id)!, jiraConnectionId: addJiraConnection(db, { config: { baseUrl: 'https://other.atlassian.net' } }) });
   assert.equal(db.isRecordIgnored(RULE.id, 'JIRA', 'P-5', '10'), false);
   assert.deepEqual(db.listIgnoredRecords(RULE.id), []);
+});
+
+test('a Jira connection change keeps the ignored tickets but forgets their former Jira pair', t => {
+  const db = new AppDatabase(':memory:');
+  t.after(() => db.close());
+  saveConnectedIntegration(db, RULE);
+  db.saveSyncLink({ id: 'L1', integrationId: RULE.id, jiraIssueId: '10', jiraIssueKey: 'P-5', freshTicketId: 12, lastSyncedAt: new Date().toISOString() });
+  assert.equal(db.unlinkSyncLink(RULE.id, 'L1', 'P-5', 12, { suppressRediscovery: true }).status, 'removed');
+
+  db.saveIntegration({ ...db.getIntegration(RULE.id)!, jiraConnectionId: addJiraConnection(db, { config: { baseUrl: 'https://other.atlassian.net' } }) });
+  assert.equal(db.isRecordIgnored(RULE.id, 'JIRA', 'P-5', '10'), false, 'P-5 on the new Jira connection is another issue');
+  assert.equal(db.isRecordIgnored(RULE.id, 'FRESH', '12'), true, 'ticket #12 stays ignored');
+  assert.deepEqual(db.listIgnoredRecords(RULE.id).map(r => [r.provider, r.recordId, r.counterpart]), [['FRESH', '12', undefined]]);
 });

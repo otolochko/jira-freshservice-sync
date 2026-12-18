@@ -1353,15 +1353,35 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
 - **Rule:** a manual link never re-binds an existing link: plain `INSERT`, both sides re-checked inside the
   transaction (Jira also by issue id), never `saveSyncLink`, which upserts by the Jira side.
 - **Rule:** ignored records are scoped by rule; saving a rule whose Jira or Freshworks connection changed deletes
-  that provider's rows, so a record with the same key or id on the new connection is not skipped.
+  that provider's rows, so a record with the same key or id on the new connection is not skipped. The same save
+  clears the `counterpart` of the other provider's rows, which stay ignored: their former pair lives on the old
+  connection, and a key or id that names it would name another record on the new one.
+- **Rule:** the dashboard lifts an ignored record (Synced issues → Ignored records, **Allow re-creation**) with
+  exactly one `DELETE /api/integrations/:id/ignored-records/:recordId` by the row's id and nothing else: no sync, no
+  relink, no remote write. The confirmation names the rule and the connection, and the duplicate risk of the rule's
+  direction. A late answer of another rule or a hidden view never changes the list shown (`ignoredSeq`), a `404`
+  reloads the list with an explanation, and restoring the old pair goes through **Link existing pair**, which
+  fills the form and sends nothing. The row offers it (and the question mentions it) only when the row still names
+  its former pair and the rule has both connections, and it is refused while a link request runs (`linkForm.busy`):
+  a new form would detach that request's answer.
+- **Why:** the same Jira key or ticket number can be ignored by several rules and on several connections, and a lifted
+  row makes the rule create a second copy of a record that still has its former pair; the operator must see which
+  row goes. A stale answer would show the rows of a rule that is no longer selected, and a wrong row id would
+  lift another record. A former pair kept across a connection change would prefill the link form with an unrelated
+  record of the new connection, and the link writes pairing artifacts to it.
 - **Known remainders:** unlinking a pair with unfinished work
   (review, creation recovery, a pending post-create step or marker cleanup) drops that work; a `syncintent`
   marker can stay in a remote description, and once its intent is gone it is ignored. Without suppression a
-  re-created record is a new record, by design.
+  re-created record is a new record, by design. A rule whose connection changed before JFSHD-173 keeps the former
+  pair on the other side's rows (it cannot be told from a valid one); check the connection before linking it.
 - **Check:** `src/tests/apiUnlinkLive.test.ts` (cleanup counts; nothing left for `retryFailedJobs` and
   `purgeExpired`; poll whose window covers a fresh update, migration and a moved Jira key create nothing with
   suppression; without it a new record is created and the old pair is not restored; a manual link lifts the
-  suppression; `DELETE` also removes side-effect intents), `src/tests/apiManualLink.test.ts` (refusals write
+  suppression; `DELETE` also removes side-effect intents; lifting one ignored record by its row id changes nothing
+  else, also after the Jira key moved; a connection change drops that provider's rows and clears the other side's
+  former pair), `src/tests/dashboardIgnoredRecords.test.ts` (list, search and filters, confirmation texts, one
+  `DELETE` by row id, late answers dropped, Link existing pair refused while a link runs), `src/tests/dashboardWriteSafety.test.ts`
+  (`removeIgnoredRecord`), `src/tests/apiManualLink.test.ts` (refusals write
   nothing, a target-pointing resolved intent, the Jira-side link is never re-bound),
   `src/tests/deleteIntegrationCleanup.test.ts`, `src/tests/schemaMigration.test.ts`.
 
@@ -1613,8 +1633,8 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
   `<dialog id="confirm-dialog" x-ref="confirmDialog">` of `index.html`, never the browser's `confirm()` or
   `window.confirm()`. Busy guards stay in front of the question, busy markers are set only after a yes, and a no
   sends nothing and changes no state. The actions that leaving a page silences (`pushLink`, `unlinkLink`,
-  `retireLink`, `rejectInboxIntent`) read `linkPushSeq` before they ask and send nothing when the page was left while
-  the dialog was open; `rejectInboxIntent` checks it again after its second question ("Marker search incomplete"), and
+  `retireLink`, `removeIgnoredRecord`, `rejectInboxIntent`) read `linkPushSeq` before they ask and send nothing when the page was left while
+  the dialog was open (`removeIgnoredRecord` also when the view or the rule changed meanwhile); `rejectInboxIntent` checks it again after its second question ("Marker search incomplete"), and
   a declined second question sends nothing more and leaves the server's error under the row. A method that asks only sometimes has no `await` on the path that does not ask (`applyRuleTemplate` on an
   untouched form applies at once). The dialog is never nested in another `<dialog>`: it opens with `showModal()` from
   `askConfirm` (no `$watch`) above the wizard or the connection dialog that asked, and Esc closes only it. Its

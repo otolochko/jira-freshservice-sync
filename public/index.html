@@ -991,8 +991,13 @@
     <div x-show="tab === 'links'" x-cloak id="links-page" class="space-y-4" aria-labelledby="links-heading">
 
       <div class="flex flex-wrap items-center justify-between gap-3">
-        <div>
-          <p class="text-xs text-slate-400 tabular-nums" x-show="!linksError" x-text="linksTotal.toLocaleString() + (linksTotal === 1 ? ' pair' : ' pairs')"></p>
+        <div class="flex flex-wrap items-center gap-3">
+          <div role="radiogroup" aria-label="Synced issues view" class="flex items-center bg-slate-900 p-1 rounded-md border border-slate-800 text-xs font-medium">
+            <button type="button" role="radio" :aria-checked="linksView === 'pairs' ? 'true' : 'false'" @click="setLinksView('pairs')" :class="linksView === 'pairs' ? 'bg-slate-800 text-fg' : 'text-slate-400 hover:text-fg'" class="px-3 py-1.5 rounded-lg transition-colors cursor-pointer">Pairs</button>
+            <button type="button" role="radio" :aria-checked="linksView === 'ignored' ? 'true' : 'false'" @click="setLinksView('ignored')" :class="linksView === 'ignored' ? 'bg-slate-800 text-fg' : 'text-slate-400 hover:text-fg'" title="Records a rule does not create a counterpart for after an unlink" class="px-3 py-1.5 rounded-lg transition-colors cursor-pointer">Ignored records</button>
+          </div>
+          <p class="text-xs text-slate-400 tabular-nums" x-show="linksView === 'pairs' &amp;&amp; !linksError" x-text="linksTotal.toLocaleString() + (linksTotal === 1 ? ' pair' : ' pairs')"></p>
+          <p class="text-xs text-slate-400 tabular-nums" x-show="linksView === 'ignored'" x-cloak x-text="ignoredCountText()"></p>
         </div>
         <button type="button" @click="linkFormOpen ? closeLinkForm() : openLinkForm()" :aria-expanded="linkFormOpen ? 'true' : 'false'" aria-controls="link-form" class="self-start sm:self-auto px-3 py-2 rounded-md bg-fg text-canvas text-xs font-medium hover:bg-fg/90 cursor-pointer">
           <i class="icon-link mr-1" aria-hidden="true"></i>Link existing pair
@@ -1056,171 +1061,251 @@
           </div>
         </form>
         <div class="px-5 pt-4">
-          <label for="links-search" class="block text-xs font-medium text-slate-300 mb-1.5">Search</label>
-          <div class="flex flex-wrap items-center gap-3">
-            <div class="w-full sm:max-w-xs">
-              <input id="links-search" type="search" x-model="linksQuery" @input="onLinksSearch()" placeholder="SD-101 or #105" autocomplete="off" class="w-full px-3 py-1.5 bg-slate-950 border border-slate-800 rounded-md text-sm text-fg font-mono">
+          <div x-show="linksView === 'pairs'">
+            <label for="links-search" class="block text-xs font-medium text-slate-300 mb-1.5">Search</label>
+            <div class="flex flex-wrap items-center gap-3">
+              <div class="w-full sm:max-w-xs">
+                <input id="links-search" type="search" x-model="linksQuery" @input="onLinksSearch()" placeholder="SD-101 or #105" autocomplete="off" class="w-full px-3 py-1.5 bg-slate-950 border border-slate-800 rounded-md text-sm text-fg font-mono">
+              </div>
+              <div role="radiogroup" aria-label="Synced issues filter" class="flex items-center bg-slate-900 p-1 rounded-md border border-slate-800 text-xs font-medium">
+                <button type="button" role="radio" :aria-checked="!linksAttention ? 'true' : 'false'" @click="setLinksAttention(false)" :class="!linksAttention ? 'bg-slate-800 text-fg' : 'text-slate-400 hover:text-fg'" class="px-3 py-1.5 rounded-lg transition-colors cursor-pointer">All</button>
+                <button type="button" role="radio" :aria-checked="linksAttention ? 'true' : 'false'" @click="setLinksAttention(true)" :class="linksAttention ? 'bg-slate-800 text-fg' : 'text-slate-400 hover:text-fg'" class="px-3 py-1.5 rounded-lg transition-colors cursor-pointer">Needs attention</button>
+              </div>
+              <span x-show="linksIntegrationId" x-cloak class="inline-flex items-center gap-1.5 pl-2.5 pr-1 py-1 rounded-md border border-slate-700 bg-slate-900 text-xs text-slate-300">
+                <span>Rule: <b class="text-fg font-medium" x-text="getIntegrationName(linksIntegrationId)"></b></span>
+                <button type="button" @click="clearLinksRule()" class="p-0.5 rounded text-slate-400 hover:text-fg cursor-pointer" aria-label="Remove the rule filter" title="Show the pairs of every rule"><i class="icon-x" aria-hidden="true"></i></button>
+              </span>
             </div>
-            <div role="radiogroup" aria-label="Synced issues filter" class="flex items-center bg-slate-900 p-1 rounded-md border border-slate-800 text-xs font-medium">
-              <button type="button" role="radio" :aria-checked="!linksAttention ? 'true' : 'false'" @click="setLinksAttention(false)" :class="!linksAttention ? 'bg-slate-800 text-fg' : 'text-slate-400 hover:text-fg'" class="px-3 py-1.5 rounded-lg transition-colors cursor-pointer">All</button>
-              <button type="button" role="radio" :aria-checked="linksAttention ? 'true' : 'false'" @click="setLinksAttention(true)" :class="linksAttention ? 'bg-slate-800 text-fg' : 'text-slate-400 hover:text-fg'" class="px-3 py-1.5 rounded-lg transition-colors cursor-pointer">Needs attention</button>
+          </div>
+          <div x-show="linksView === 'ignored'" x-cloak>
+            <p class="text-xs text-slate-400 mb-3">Records a rule does not create a counterpart for, because their pair was unlinked with “Prevent automatic re-creation”. Each record is listed on its own.</p>
+            <div class="flex flex-wrap items-end gap-3">
+              <div class="w-full sm:max-w-xs">
+                <label for="ignored-rule" class="block text-xs font-medium text-slate-300 mb-1.5">Integration rule</label>
+                <select id="ignored-rule" x-model="ignoredIntegrationId" @change="selectIgnoredRule()" class="w-full bg-slate-900 border border-slate-700/80 rounded-md px-3 py-1.5 text-sm text-fg focus:border-blue-500 transition-colors">
+                  <option value="">Select a rule</option>
+                  <template x-for="item in integrations" :key="item.id">
+                    <option :value="item.id" :selected="item.id === ignoredIntegrationId" x-text="(item.name || 'Unnamed integration') + ' (' + item.jiraProjectKey + ')' + (item.enabled ? '' : ', disabled')"></option>
+                  </template>
+                </select>
+              </div>
+              <div class="w-full sm:max-w-xs">
+                <label for="ignored-search" class="block text-xs font-medium text-slate-300 mb-1.5">Search</label>
+                <input id="ignored-search" type="search" x-model="ignoredQuery" placeholder="SD-101 or #105" autocomplete="off" class="w-full px-3 py-1.5 bg-slate-950 border border-slate-800 rounded-md text-sm text-fg font-mono">
+              </div>
+              <div role="radiogroup" aria-label="Ignored records side" class="flex items-center bg-slate-900 p-1 rounded-md border border-slate-800 text-xs font-medium">
+                <button type="button" role="radio" :aria-checked="ignoredSide === '' ? 'true' : 'false'" @click="setIgnoredSide('')" :class="ignoredSide === '' ? 'bg-slate-800 text-fg' : 'text-slate-400 hover:text-fg'" class="px-3 py-1.5 rounded-lg transition-colors cursor-pointer">All</button>
+                <button type="button" role="radio" :aria-checked="ignoredSide === 'JIRA' ? 'true' : 'false'" @click="setIgnoredSide('JIRA')" :class="ignoredSide === 'JIRA' ? 'bg-slate-800 text-fg' : 'text-slate-400 hover:text-fg'" class="px-3 py-1.5 rounded-lg transition-colors cursor-pointer">Jira</button>
+                <button type="button" role="radio" :aria-checked="ignoredSide === 'FRESH' ? 'true' : 'false'" @click="setIgnoredSide('FRESH')" :class="ignoredSide === 'FRESH' ? 'bg-slate-800 text-fg' : 'text-slate-400 hover:text-fg'" class="px-3 py-1.5 rounded-lg transition-colors cursor-pointer">Freshworks</button>
+              </div>
             </div>
-            <span x-show="linksIntegrationId" x-cloak class="inline-flex items-center gap-1.5 pl-2.5 pr-1 py-1 rounded-md border border-slate-700 bg-slate-900 text-xs text-slate-300">
-              <span>Rule: <b class="text-fg font-medium" x-text="getIntegrationName(linksIntegrationId)"></b></span>
-              <button type="button" @click="clearLinksRule()" class="p-0.5 rounded text-slate-400 hover:text-fg cursor-pointer" aria-label="Remove the rule filter" title="Show the pairs of every rule"><i class="icon-x" aria-hidden="true"></i></button>
-            </span>
           </div>
           <p role="status" class="text-xs text-slate-300 break-words" :class="linkLastPush ? 'mt-3' : ''">
             <span x-show="linkLastPush" x-cloak class="status-label" :class="linkToneClass(linkLastPush ? linkLastPush.tone : '')" x-text="linkLastPush ? linkLastPush.label + ': ' + linkLastPush.text : ''"></span>
           </p>
         </div>
         <div class="p-5 flex-1 min-h-0 flex flex-col gap-3">
-          <div x-show="linksError" x-cloak role="alert" class="flex flex-wrap items-center gap-3 rounded-md border border-rose-500/30 bg-rose-500/10 px-4 py-2.5 text-xs text-rose-300">
-            <span><i class="icon-triangle-alert mr-2" aria-hidden="true"></i>Synced issues could not be loaded.</span>
-            <button type="button" @click="fetchLinks()" class="font-medium underline hover:text-rose-200 cursor-pointer">Retry</button>
-          </div>
-          <div x-show="!linksError" class="overflow-auto max-h-[70vh] custom-scrollbar rounded-md border border-slate-800" tabindex="0" role="region" aria-label="Synced issues" :aria-busy="linksLoading ? 'true' : 'false'">
-            <table class="w-full text-left text-xs border-collapse transition-opacity" :class="linksLoading ? 'opacity-50' : ''">
-              <thead>
-                <tr class="text-slate-400 border-b border-slate-800">
-                  <th scope="col" class="sticky top-0 bg-slate-900 py-2.5 pl-4 pr-0 w-6"><span class="sr-only">Details</span></th>
-                  <th scope="col" class="sticky top-0 bg-slate-900 py-2.5 px-4 font-medium">Jira issue</th>
-                  <th scope="col" class="sticky top-0 bg-slate-900 py-2.5 px-4 font-medium">Freshworks ticket</th>
-                  <th scope="col" class="sticky top-0 bg-slate-900 py-2.5 px-4 font-medium">Integration</th>
-                  <th scope="col" class="sticky top-0 bg-slate-900 py-2.5 px-4 font-medium">State</th>
-                  <th scope="col" class="sticky top-0 bg-slate-900 py-2.5 px-4 font-medium">Last synced</th>
-                </tr>
-              </thead>
-              <template x-for="link in linksRows" :key="link.id">
-                <tbody class="border-b border-slate-800/60">
-                  <tr @click="toggleLink(link.id)" class="hover:bg-slate-800/40 transition-colors cursor-pointer">
-                    <td class="py-2 pl-4 pr-0 w-6">
-                      <button type="button" @click.stop="toggleLink(link.id)" :aria-expanded="expandedLinkId === link.id ? 'true' : 'false'" :aria-label="(expandedLinkId === link.id ? 'Hide' : 'Show') + ' sync status of this pair'" class="text-slate-500 hover:text-fg cursor-pointer">
-                        <i class="icon-chevron-right text-[11px] transition-transform" :class="expandedLinkId === link.id ? 'rotate-90' : ''"></i>
-                      </button>
-                    </td>
-                    <td class="py-2 px-4 font-mono text-[11px] whitespace-nowrap">
-                      <a x-show="link.jiraUrl" @click.stop :href="link.jiraUrl" target="_blank" rel="noopener noreferrer" class="text-slate-200 hover:text-fg underline decoration-slate-600 underline-offset-2" x-text="link.jiraIssueKey"></a>
-                      <span x-show="!link.jiraUrl" class="text-slate-200" x-text="link.jiraIssueKey"></span>
-                    </td>
-                    <td class="py-2 px-4 font-mono text-[11px] whitespace-nowrap">
-                      <a x-show="link.freshUrl" @click.stop :href="link.freshUrl" target="_blank" rel="noopener noreferrer" class="text-slate-200 hover:text-fg underline decoration-slate-600 underline-offset-2" x-text="'#' + link.freshTicketId"></a>
-                      <span x-show="!link.freshUrl" class="text-slate-200" x-text="'#' + link.freshTicketId"></span>
-                    </td>
-                    <td class="py-2 px-4 text-slate-300" x-text="link.integrationName"></td>
-                    <td class="py-2 px-4 whitespace-nowrap">
-                      <span x-show="linkStateLabel(link.state)" class="status-label text-[11px]" :class="linkStateClass(link.state)" x-text="linkStateLabel(link.state)"></span>
-                    </td>
-                    <td class="py-2 px-4 text-slate-400 whitespace-nowrap tabular-nums" x-text="queueDate(link.lastSyncedAt)"></td>
+          <div x-show="linksView === 'pairs'" class="flex flex-col gap-3">
+            <div x-show="linksError" x-cloak role="alert" class="flex flex-wrap items-center gap-3 rounded-md border border-rose-500/30 bg-rose-500/10 px-4 py-2.5 text-xs text-rose-300">
+              <span><i class="icon-triangle-alert mr-2" aria-hidden="true"></i>Synced issues could not be loaded.</span>
+              <button type="button" @click="fetchLinks()" class="font-medium underline hover:text-rose-200 cursor-pointer">Retry</button>
+            </div>
+            <div x-show="!linksError" class="overflow-auto max-h-[70vh] custom-scrollbar rounded-md border border-slate-800" tabindex="0" role="region" aria-label="Synced issues" :aria-busy="linksLoading ? 'true' : 'false'">
+              <table class="w-full text-left text-xs border-collapse transition-opacity" :class="linksLoading ? 'opacity-50' : ''">
+                <thead>
+                  <tr class="text-slate-400 border-b border-slate-800">
+                    <th scope="col" class="sticky top-0 bg-slate-900 py-2.5 pl-4 pr-0 w-6"><span class="sr-only">Details</span></th>
+                    <th scope="col" class="sticky top-0 bg-slate-900 py-2.5 px-4 font-medium">Jira issue</th>
+                    <th scope="col" class="sticky top-0 bg-slate-900 py-2.5 px-4 font-medium">Freshworks ticket</th>
+                    <th scope="col" class="sticky top-0 bg-slate-900 py-2.5 px-4 font-medium">Integration</th>
+                    <th scope="col" class="sticky top-0 bg-slate-900 py-2.5 px-4 font-medium">State</th>
+                    <th scope="col" class="sticky top-0 bg-slate-900 py-2.5 px-4 font-medium">Last synced</th>
                   </tr>
-                  <tr x-show="expandedLinkId === link.id" x-cloak>
-                    <td colspan="6" class="px-4 pb-3 pt-1 bg-slate-950/40 text-[11px]">
-                      <div class="flex flex-col gap-1.5 pl-6">
-                        <template x-for="(item, i) in (link.pending || [])" :key="i">
-                          <p class="text-slate-300" x-text="linkPendingText(item)"></p>
-                        </template>
-                        <p x-show="!(link.pending || []).length &amp;&amp; !link.missingRemote" class="text-slate-500">Nothing pending</p>
-                        <template x-if="link.missingRemote">
-                          <div class="flex flex-col gap-0.5">
-                            <p class="text-slate-300" x-text="'A record was not found on ' + formatDate(link.missingRemote.since) + '; periodic sweeps skip this pair until both records can be read again'"></p>
-                            <p class="text-slate-500 break-words" x-text="link.missingRemote.error"></p>
-                          </div>
-                        </template>
-                        <div class="flex flex-wrap items-center gap-2 pt-1">
-                          <template x-for="side in ['jira', 'fresh']" :key="side">
-                            <button type="button" x-show="linkPushOptions(link)[side]" @click="pushLink(link, side)" :aria-disabled="linkPushBusy(link.id) ? 'true' : 'false'" :class="linkPushBusy(link.id) ? 'opacity-50 cursor-not-allowed' : 'cursor-pointer'" class="px-3 py-1.5 rounded-md border border-slate-700/80 text-slate-300 hover:bg-slate-800/40 transition-colors">
-                              <i x-show="linkPushBusy(link.id)" class="icon-loader-circle animate-spin mr-1" aria-hidden="true"></i>
-                              <span x-text="linkPushLabel(link, side)"></span>
-                            </button>
+                </thead>
+                <template x-for="link in linksRows" :key="link.id">
+                  <tbody class="border-b border-slate-800/60">
+                    <tr @click="toggleLink(link.id)" class="hover:bg-slate-800/40 transition-colors cursor-pointer">
+                      <td class="py-2 pl-4 pr-0 w-6">
+                        <button type="button" @click.stop="toggleLink(link.id)" :aria-expanded="expandedLinkId === link.id ? 'true' : 'false'" :aria-label="(expandedLinkId === link.id ? 'Hide' : 'Show') + ' sync status of this pair'" class="text-slate-500 hover:text-fg cursor-pointer">
+                          <i class="icon-chevron-right text-[11px] transition-transform" :class="expandedLinkId === link.id ? 'rotate-90' : ''"></i>
+                        </button>
+                      </td>
+                      <td class="py-2 px-4 font-mono text-[11px] whitespace-nowrap">
+                        <a x-show="link.jiraUrl" @click.stop :href="link.jiraUrl" target="_blank" rel="noopener noreferrer" class="text-slate-200 hover:text-fg underline decoration-slate-600 underline-offset-2" x-text="link.jiraIssueKey"></a>
+                        <span x-show="!link.jiraUrl" class="text-slate-200" x-text="link.jiraIssueKey"></span>
+                      </td>
+                      <td class="py-2 px-4 font-mono text-[11px] whitespace-nowrap">
+                        <a x-show="link.freshUrl" @click.stop :href="link.freshUrl" target="_blank" rel="noopener noreferrer" class="text-slate-200 hover:text-fg underline decoration-slate-600 underline-offset-2" x-text="'#' + link.freshTicketId"></a>
+                        <span x-show="!link.freshUrl" class="text-slate-200" x-text="'#' + link.freshTicketId"></span>
+                      </td>
+                      <td class="py-2 px-4 text-slate-300" x-text="link.integrationName"></td>
+                      <td class="py-2 px-4 whitespace-nowrap">
+                        <span x-show="linkStateLabel(link.state)" class="status-label text-[11px]" :class="linkStateClass(link.state)" x-text="linkStateLabel(link.state)"></span>
+                      </td>
+                      <td class="py-2 px-4 text-slate-400 whitespace-nowrap tabular-nums" x-text="queueDate(link.lastSyncedAt)"></td>
+                    </tr>
+                    <tr x-show="expandedLinkId === link.id" x-cloak>
+                      <td colspan="6" class="px-4 pb-3 pt-1 bg-slate-950/40 text-[11px]">
+                        <div class="flex flex-col gap-1.5 pl-6">
+                          <template x-for="(item, i) in (link.pending || [])" :key="i">
+                            <p class="text-slate-300" x-text="linkPendingText(item)"></p>
                           </template>
-                          <button type="button" x-show="linkResyncOffered(link)" @click="resyncPair(link)" :aria-disabled="linkPushBusy(link.id) ? 'true' : 'false'" :class="linkPushBusy(link.id) ? 'opacity-50 cursor-not-allowed' : 'cursor-pointer'" class="px-3 py-1.5 rounded-md border border-slate-700/80 text-slate-300 hover:bg-slate-800/40 transition-colors">
-                            <i x-show="linkPushBusy(link.id)" class="icon-loader-circle animate-spin mr-1" aria-hidden="true"></i>
-                            <span>Resync this pair</span>
-                          </button>
-                          <button type="button" @click="unlinkLink(link)" :aria-disabled="linkPushBusy(link.id) ? 'true' : 'false'" :class="linkPushBusy(link.id) ? 'opacity-50 cursor-not-allowed' : 'cursor-pointer'" class="px-3 py-1.5 rounded-md border border-rose-500/30 text-rose-300 hover:bg-rose-500/10 transition-colors">Unlink</button>
-                          <label class="flex items-center gap-1.5 text-slate-400 cursor-pointer">
-                            <input type="checkbox" :checked="unlinkSuppress[link.id] !== false" @change="setUnlinkSuppress(link.id, $event.target.checked)" class="rounded bg-slate-900 border-slate-700 text-blue-600 focus:ring-0">
-                            <span>Prevent automatic re-creation</span>
-                          </label>
-                        </div>
-                        <template x-for="note in linkPushOptions(link).notes" :key="note">
-                          <p class="text-slate-500" x-text="note"></p>
-                        </template>
-                        <p x-show="linkPushText(link.id)" class="text-slate-300">
-                          <span class="status-label" :class="linkPushToneClass(link.id)" x-text="linkPushText(link.id)"></span>
-                        </p>
-                      </div>
-                      <div class="flex flex-col gap-3 pl-6 mt-3 pt-3 border-t border-slate-800/60" :aria-busy="linkDetailsLoading ? 'true' : 'false'">
-                        <p x-show="linkDetailsLoading &amp;&amp; !linkDetailsShown(link.id)" class="text-slate-500">Loading details...</p>
-                        <p x-show="linkDetailsError" role="alert" class="text-rose-300">
-                          <span x-text="linkDetailsError"></span>
-                          <button type="button" @click="fetchLinkDetails(link.id)" class="ml-2 font-medium underline hover:text-rose-200 cursor-pointer">Retry</button>
-                        </p>
-                        <template x-if="linkDetailsShown(link.id)">
-                          <div class="flex flex-col gap-3">
-                            <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                              <template x-for="side in ['jira', 'fresh']" :key="side">
-                                <section class="rounded-md border border-slate-800 p-3">
-                                  <h3 class="font-semibold text-fg mb-2" x-text="side === 'jira' ? 'Last synced state in Jira' : 'Last synced state in Freshworks'"></h3>
-                                  <p x-show="!linkDetailsSide(side)" class="text-slate-500">Nothing recorded for this record yet</p>
-                                  <dl x-show="linkDetailsSide(side)" class="grid grid-cols-[auto_1fr] gap-x-3 gap-y-1">
-                                    <template x-for="row in [['status', 'Status'], ['priority', 'Priority'], ['assignee', 'Assignee'], ['updatedAt', 'Updated']]" :key="row[0]">
-                                      <div class="contents">
-                                        <dt class="text-slate-500" x-text="row[1]"></dt>
-                                        <dd class="text-slate-200 break-words" x-text="linkSideText(linkDetails, side, row[0])"></dd>
-                                      </div>
-                                    </template>
-                                  </dl>
-                                </section>
-                              </template>
+                          <p x-show="!(link.pending || []).length &amp;&amp; !link.missingRemote" class="text-slate-500">Nothing pending</p>
+                          <template x-if="link.missingRemote">
+                            <div class="flex flex-col gap-0.5">
+                              <p class="text-slate-300" x-text="'A record was not found on ' + formatDate(link.missingRemote.since) + '; periodic sweeps skip this pair until both records can be read again'"></p>
+                              <p class="text-slate-500 break-words" x-text="link.missingRemote.error"></p>
                             </div>
-                            <p class="text-slate-500">Recorded by the hub when each record was last synced, not read live from Jira or Freshworks</p>
-                            <div class="flex flex-col gap-1.5">
-                              <h3 class="font-semibold text-fg">Recent syncs</h3>
-                              <p x-show="!linkDetailsRuns().length" class="text-slate-500">No syncs logged for this pair</p>
-                              <template x-for="run in linkDetailsRuns()" :key="run.runId">
-                                <div class="flex flex-col gap-0.5">
-                                  <p class="flex flex-wrap items-center gap-x-2">
-                                    <span class="status-label" :class="logStatusClass(run.status)" x-text="statusLabel(run.status)"></span>
-                                    <span class="text-slate-400 tabular-nums" x-text="queueDate(run.endedAt)"></span>
-                                    <span class="text-slate-500" x-text="linkRunMeta(run)"></span>
-                                  </p>
-                                  <p class="text-slate-300 break-words" x-text="run.message"></p>
-                                  <p x-show="run.error" class="text-rose-400 font-mono break-words" x-text="run.error"></p>
-                                  <template x-for="hint in errorHintsFor(run.error || run.message, link.integrationId)" :key="hint.code">
-                                    <p class="text-slate-400 break-words"><i class="icon-info mr-1" aria-hidden="true"></i><span x-text="hint.text"></span><button type="button" x-show="hint.action" @click="openErrorHint(hint, link.integrationId)" class="ml-2 font-medium text-slate-300 hover:text-fg underline decoration-slate-600 underline-offset-2 cursor-pointer" x-text="hint.action ? hint.action.label : ''"></button></p>
-                                  </template>
-                                </div>
-                              </template>
-                              <p x-show="linkDetailsMoreRuns()" class="text-slate-500">Older syncs are in the Activity logs</p>
-                            </div>
+                          </template>
+                          <div class="flex flex-wrap items-center gap-2 pt-1">
+                            <template x-for="side in ['jira', 'fresh']" :key="side">
+                              <button type="button" x-show="linkPushOptions(link)[side]" @click="pushLink(link, side)" :aria-disabled="linkPushBusy(link.id) ? 'true' : 'false'" :class="linkPushBusy(link.id) ? 'opacity-50 cursor-not-allowed' : 'cursor-pointer'" class="px-3 py-1.5 rounded-md border border-slate-700/80 text-slate-300 hover:bg-slate-800/40 transition-colors">
+                                <i x-show="linkPushBusy(link.id)" class="icon-loader-circle animate-spin mr-1" aria-hidden="true"></i>
+                                <span x-text="linkPushLabel(link, side)"></span>
+                              </button>
+                            </template>
+                            <button type="button" x-show="linkResyncOffered(link)" @click="resyncPair(link)" :aria-disabled="linkPushBusy(link.id) ? 'true' : 'false'" :class="linkPushBusy(link.id) ? 'opacity-50 cursor-not-allowed' : 'cursor-pointer'" class="px-3 py-1.5 rounded-md border border-slate-700/80 text-slate-300 hover:bg-slate-800/40 transition-colors">
+                              <i x-show="linkPushBusy(link.id)" class="icon-loader-circle animate-spin mr-1" aria-hidden="true"></i>
+                              <span>Resync this pair</span>
+                            </button>
+                            <button type="button" @click="unlinkLink(link)" :aria-disabled="linkPushBusy(link.id) ? 'true' : 'false'" :class="linkPushBusy(link.id) ? 'opacity-50 cursor-not-allowed' : 'cursor-pointer'" class="px-3 py-1.5 rounded-md border border-rose-500/30 text-rose-300 hover:bg-rose-500/10 transition-colors">Unlink</button>
+                            <label class="flex items-center gap-1.5 text-slate-400 cursor-pointer">
+                              <input type="checkbox" :checked="unlinkSuppress[link.id] !== false" @change="setUnlinkSuppress(link.id, $event.target.checked)" class="rounded bg-slate-900 border-slate-700 text-blue-600 focus:ring-0">
+                              <span>Prevent automatic re-creation</span>
+                            </label>
                           </div>
-                        </template>
-                        <div class="flex flex-wrap items-center gap-2">
-                          <button type="button" @click="openLinkLogs(link)" title="Open the Activity logs filtered to this pair" class="px-3 py-1.5 rounded-md border border-slate-700/80 text-slate-300 hover:bg-slate-800/40 transition-colors cursor-pointer">Open in Activity logs</button>
-                          <button type="button" x-show="linkPreviewRecord(link)" @click="previewLink(link)" title="Dry-run the rule for this pair (read-only)" class="px-3 py-1.5 rounded-md border border-slate-700/80 text-slate-300 hover:bg-slate-800/40 transition-colors cursor-pointer">Preview</button>
+                          <template x-for="note in linkPushOptions(link).notes" :key="note">
+                            <p class="text-slate-500" x-text="note"></p>
+                          </template>
+                          <p x-show="linkPushText(link.id)" class="text-slate-300">
+                            <span class="status-label" :class="linkPushToneClass(link.id)" x-text="linkPushText(link.id)"></span>
+                          </p>
                         </div>
-                      </div>
-                    </td>
+                        <div class="flex flex-col gap-3 pl-6 mt-3 pt-3 border-t border-slate-800/60" :aria-busy="linkDetailsLoading ? 'true' : 'false'">
+                          <p x-show="linkDetailsLoading &amp;&amp; !linkDetailsShown(link.id)" class="text-slate-500">Loading details...</p>
+                          <p x-show="linkDetailsError" role="alert" class="text-rose-300">
+                            <span x-text="linkDetailsError"></span>
+                            <button type="button" @click="fetchLinkDetails(link.id)" class="ml-2 font-medium underline hover:text-rose-200 cursor-pointer">Retry</button>
+                          </p>
+                          <template x-if="linkDetailsShown(link.id)">
+                            <div class="flex flex-col gap-3">
+                              <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                                <template x-for="side in ['jira', 'fresh']" :key="side">
+                                  <section class="rounded-md border border-slate-800 p-3">
+                                    <h3 class="font-semibold text-fg mb-2" x-text="side === 'jira' ? 'Last synced state in Jira' : 'Last synced state in Freshworks'"></h3>
+                                    <p x-show="!linkDetailsSide(side)" class="text-slate-500">Nothing recorded for this record yet</p>
+                                    <dl x-show="linkDetailsSide(side)" class="grid grid-cols-[auto_1fr] gap-x-3 gap-y-1">
+                                      <template x-for="row in [['status', 'Status'], ['priority', 'Priority'], ['assignee', 'Assignee'], ['updatedAt', 'Updated']]" :key="row[0]">
+                                        <div class="contents">
+                                          <dt class="text-slate-500" x-text="row[1]"></dt>
+                                          <dd class="text-slate-200 break-words" x-text="linkSideText(linkDetails, side, row[0])"></dd>
+                                        </div>
+                                      </template>
+                                    </dl>
+                                  </section>
+                                </template>
+                              </div>
+                              <p class="text-slate-500">Recorded by the hub when each record was last synced, not read live from Jira or Freshworks</p>
+                              <div class="flex flex-col gap-1.5">
+                                <h3 class="font-semibold text-fg">Recent syncs</h3>
+                                <p x-show="!linkDetailsRuns().length" class="text-slate-500">No syncs logged for this pair</p>
+                                <template x-for="run in linkDetailsRuns()" :key="run.runId">
+                                  <div class="flex flex-col gap-0.5">
+                                    <p class="flex flex-wrap items-center gap-x-2">
+                                      <span class="status-label" :class="logStatusClass(run.status)" x-text="statusLabel(run.status)"></span>
+                                      <span class="text-slate-400 tabular-nums" x-text="queueDate(run.endedAt)"></span>
+                                      <span class="text-slate-500" x-text="linkRunMeta(run)"></span>
+                                    </p>
+                                    <p class="text-slate-300 break-words" x-text="run.message"></p>
+                                    <p x-show="run.error" class="text-rose-400 font-mono break-words" x-text="run.error"></p>
+                                    <template x-for="hint in errorHintsFor(run.error || run.message, link.integrationId)" :key="hint.code">
+                                      <p class="text-slate-400 break-words"><i class="icon-info mr-1" aria-hidden="true"></i><span x-text="hint.text"></span><button type="button" x-show="hint.action" @click="openErrorHint(hint, link.integrationId)" class="ml-2 font-medium text-slate-300 hover:text-fg underline decoration-slate-600 underline-offset-2 cursor-pointer" x-text="hint.action ? hint.action.label : ''"></button></p>
+                                    </template>
+                                  </div>
+                                </template>
+                                <p x-show="linkDetailsMoreRuns()" class="text-slate-500">Older syncs are in the Activity logs</p>
+                              </div>
+                            </div>
+                          </template>
+                          <div class="flex flex-wrap items-center gap-2">
+                            <button type="button" @click="openLinkLogs(link)" title="Open the Activity logs filtered to this pair" class="px-3 py-1.5 rounded-md border border-slate-700/80 text-slate-300 hover:bg-slate-800/40 transition-colors cursor-pointer">Open in Activity logs</button>
+                            <button type="button" x-show="linkPreviewRecord(link)" @click="previewLink(link)" title="Dry-run the rule for this pair (read-only)" class="px-3 py-1.5 rounded-md border border-slate-700/80 text-slate-300 hover:bg-slate-800/40 transition-colors cursor-pointer">Preview</button>
+                          </div>
+                        </div>
+                      </td>
+                    </tr>
+                  </tbody>
+                </template>
+                <tbody>
+                  <tr x-show="!linksLoading &amp;&amp; linksRows.length === 0">
+                    <td colspan="6" class="py-8 px-4 text-center text-slate-400" x-text="(linksSearched ? (linksAttention ? 'No pairs needing attention match “' : 'No matches for “') + linksSearched + '”' : (linksAttention ? 'No pairs need attention' : 'No synced issues')) + (linksIntegrationId ? ' in rule “' + getIntegrationName(linksIntegrationId) + '”' : '')"></td>
+                  </tr>
+                  <tr x-show="linksLoading &amp;&amp; linksRows.length === 0">
+                    <td colspan="6" class="py-8 px-4 text-center text-slate-500">Loading...</td>
                   </tr>
                 </tbody>
-              </template>
-              <tbody>
-                <tr x-show="!linksLoading &amp;&amp; linksRows.length === 0">
-                  <td colspan="6" class="py-8 px-4 text-center text-slate-400" x-text="(linksSearched ? (linksAttention ? 'No pairs needing attention match “' : 'No matches for “') + linksSearched + '”' : (linksAttention ? 'No pairs need attention' : 'No synced issues')) + (linksIntegrationId ? ' in rule “' + getIntegrationName(linksIntegrationId) + '”' : '')"></td>
-                </tr>
-                <tr x-show="linksLoading &amp;&amp; linksRows.length === 0">
-                  <td colspan="6" class="py-8 px-4 text-center text-slate-500">Loading...</td>
-                </tr>
-              </tbody>
-            </table>
-          </div>
-          <div x-show="!linksError &amp;&amp; linksTotal > 0" class="flex items-center justify-between gap-3 text-xs text-slate-400">
-            <span class="tabular-nums" x-text="linksRangeLabel"></span>
-            <div class="flex items-center gap-2">
-              <button type="button" @click="linksPage(-1)" :disabled="linksOffset === 0 || linksLoading" class="px-3 py-1.5 rounded-md border border-slate-700/80 text-slate-300 hover:bg-slate-800/40 transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed">Previous</button>
-              <button type="button" @click="linksPage(1)" :disabled="linksOffset + linksPageSize >= linksTotal || linksLoading" class="px-3 py-1.5 rounded-md border border-slate-700/80 text-slate-300 hover:bg-slate-800/40 transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed">Next</button>
+              </table>
             </div>
+            <div x-show="!linksError &amp;&amp; linksTotal > 0" class="flex items-center justify-between gap-3 text-xs text-slate-400">
+              <span class="tabular-nums" x-text="linksRangeLabel"></span>
+              <div class="flex items-center gap-2">
+                <button type="button" @click="linksPage(-1)" :disabled="linksOffset === 0 || linksLoading" class="px-3 py-1.5 rounded-md border border-slate-700/80 text-slate-300 hover:bg-slate-800/40 transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed">Previous</button>
+                <button type="button" @click="linksPage(1)" :disabled="linksOffset + linksPageSize >= linksTotal || linksLoading" class="px-3 py-1.5 rounded-md border border-slate-700/80 text-slate-300 hover:bg-slate-800/40 transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed">Next</button>
+              </div>
+            </div>
+          </div>
+          <div x-show="linksView === 'ignored'" x-cloak class="flex flex-col gap-3">
+            <div x-show="ignoredError" x-cloak role="alert" class="flex flex-wrap items-center gap-3 rounded-md border border-rose-500/30 bg-rose-500/10 px-4 py-2.5 text-xs text-rose-300">
+              <span><i class="icon-triangle-alert mr-2" aria-hidden="true"></i><span x-text="ignoredError"></span></span>
+              <button type="button" @click="fetchIgnoredRecords()" class="font-medium underline hover:text-rose-200 cursor-pointer">Retry</button>
+            </div>
+            <div x-show="!ignoredError" class="overflow-auto max-h-[70vh] custom-scrollbar rounded-md border border-slate-800" tabindex="0" role="region" aria-label="Ignored records" :aria-busy="ignoredLoading ? 'true' : 'false'">
+              <table class="w-full text-left text-xs border-collapse transition-opacity" :class="ignoredLoading ? 'opacity-50' : ''">
+                <thead>
+                  <tr class="text-slate-400 border-b border-slate-800">
+                    <th scope="col" class="sticky top-0 bg-slate-900 py-2.5 px-4 font-medium">Record</th>
+                    <th scope="col" class="sticky top-0 bg-slate-900 py-2.5 px-4 font-medium">Side</th>
+                    <th scope="col" class="sticky top-0 bg-slate-900 py-2.5 px-4 font-medium">Former pair</th>
+                    <th scope="col" class="sticky top-0 bg-slate-900 py-2.5 px-4 font-medium">Reason</th>
+                    <th scope="col" class="sticky top-0 bg-slate-900 py-2.5 px-4 font-medium">Ignored since</th>
+                    <th scope="col" class="sticky top-0 bg-slate-900 py-2.5 px-4 font-medium"><span class="sr-only">Actions</span></th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <template x-for="row in ignoredFiltered" :key="row.id">
+                    <tr class="border-b border-slate-800/60 hover:bg-slate-800/40 transition-colors">
+                      <td class="py-2 px-4">
+                        <span class="block font-mono text-[11px] text-slate-200 whitespace-nowrap" x-text="ignoredRecordLabel(row)"></span>
+                        <span x-show="row.jiraIssueId" class="block text-[11px] text-slate-500 whitespace-nowrap" title="Also matched by this issue id, so the issue stays ignored after it moves to another key" x-text="'issue id ' + row.jiraIssueId"></span>
+                      </td>
+                      <td class="py-2 px-4">
+                        <span class="block text-slate-300 whitespace-nowrap" x-text="ignoredSideLabel(row)"></span>
+                        <span class="block text-[11px] text-slate-500" x-text="ignoredConnectionText(row)"></span>
+                      </td>
+                      <td class="py-2 px-4">
+                        <span class="block font-mono text-[11px] text-slate-200 whitespace-nowrap" x-text="ignoredCounterpartLabel(row)"></span>
+                        <span x-show="ignoredCounterpartRow(row)" class="block text-[11px] text-slate-500">also ignored</span>
+                      </td>
+                      <td class="py-2 px-4 text-slate-300" x-text="ignoredReasonText(row)"></td>
+                      <td class="py-2 px-4 text-slate-400 whitespace-nowrap tabular-nums" x-text="formatDate(row.createdAt)"></td>
+                      <td class="py-2 px-4 text-right whitespace-nowrap">
+                        <button type="button" x-show="ignoredLinkOffered(row)" @click="linkIgnoredPair(row)" aria-controls="link-form" :aria-disabled="linkForm.busy ? 'true' : 'false'" :class="linkForm.busy ? 'opacity-50 cursor-not-allowed' : 'cursor-pointer'" :aria-label="'Link existing pair ' + ignoredRecordLabel(row) + ' and ' + ignoredCounterpartLabel(row)" class="px-3 py-1.5 rounded-md border border-slate-700/80 text-slate-300 hover:bg-slate-800/40 transition-colors">Link existing pair</button>
+                        <button type="button" @click="removeIgnoredRecord(row)" :aria-disabled="ignoredRowBusy(row.id) ? 'true' : 'false'" :class="ignoredRowBusy(row.id) ? 'opacity-50 cursor-not-allowed' : 'cursor-pointer'" :aria-label="'Allow re-creation of ' + ignoredRecordLabel(row)" class="px-3 py-1.5 rounded-md border border-rose-500/30 text-rose-300 hover:bg-rose-500/10 transition-colors">
+                          <i x-show="ignoredRowBusy(row.id)" class="icon-loader-circle animate-spin mr-1" aria-hidden="true"></i>
+                          <span>Allow re-creation</span>
+                        </button>
+                      </td>
+                    </tr>
+                  </template>
+                </tbody>
+                <tbody>
+                  <tr x-show="!ignoredFiltered.length">
+                    <td colspan="6" class="py-8 px-4 text-center text-slate-400" x-text="ignoredEmptyText()"></td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+            <p class="text-xs text-slate-500">A Jira issue is listed under the key it had when it was unlinked; it stays ignored after it moves to another key, because its issue id is matched too.</p>
           </div>
         </div>
       </div>

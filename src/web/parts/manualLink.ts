@@ -148,6 +148,8 @@ export function manualLinkPart(api: ApiClient) {
       }
       form.subtasks = null;
       this.linkFormOpen = false;
+      // The link removed the ignored rows of both records.
+      if (this.linksView === 'ignored') void this.fetchIgnoredRecords();
       const id = data.link?.id as string;
       const label = (data.link?.jiraIssueKey || request.jiraKey) + ' / #' + (data.link?.freshTicketId || request.freshTicketId);
       const warnings = data.warnings || [];
