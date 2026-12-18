@@ -1892,14 +1892,15 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
   (`src/services/queue/rateLimitPause.ts`) is addressed by connection id, but `SyncEngine.getClients` registers every
   connection under `type + connectionSiteKey`, so connections to the same site (§18) share one pause and one pacer.
   The queue worker, polling and historical migration all go through `applyRateLimit`: pause the site, then park the
-  PENDING jobs of every integration using it (`parkQueueJobsForConnections`), each site until its own end.
+  PENDING jobs of every integration using it (`parkQueueJobsForConnections`), each site until its own end. Parking
+  records `scheduled_by` `RATE_LIMIT`, the fixed deferral reason and `deferred_at` (§46).
 - **Why:** Freshworks counts its limit per domain and Jira Cloud per tenant, so a pause per connection lets a sibling keep
   hitting an exhausted limit, while one pause for the process (before JFSHD-123) let a 429 from one tenant stop every
   unrelated integration for up to 15 minutes.
 - **Check:** `src/tests/queueRetryPolicy.test.ts`, `src/tests/pollingRobustness.test.ts`, `src/tests/clientReuse.test.ts`.
 - **Rule:** a rate limit never consumes an attempt and never moves a job to FAILED. Parking leaves attempts, priority,
-  dedup key and last error alone, a job claimed while one of its connections is paused is postponed with
-  `postponeJob`, and the worker then goes straight on to the next job (`processNext` returns `true`).
+  dedup key and last error alone (it writes only `scheduled_at` and the deferral columns, §46), a job claimed while one of
+  its connections is paused is postponed with `postponeJob` (kind `RATE_LIMIT`), and the worker then goes straight on to the next job (`processNext` returns `true`).
 - **Why:** a FAILED job of a closed pair waits a day for the next closed sweep (§12), and a failed push costs attempts,
   log entries and an alert (§13).
 - **Check:** `src/tests/queueRetryPolicy.test.ts`, `src/tests/resyncQueue.test.ts` (`attempts` stays 0).
@@ -2051,7 +2052,7 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
 - **Rule:** the global maintenance pause (setting `maintenance_paused`, `src/db/maintenance.ts`, `POST /api/settings/maintenance`)
   is checked by each background loop before it starts work, through the `isPaused` option the server wires to
   `maintenanceState(db).paused`. The queue worker checks it at the top of `processNext`, in every slot, **before**
-  `claimNextJob`: no claim, no attempt, no `postponeJob`, no outcome counted, no `last_error`; jobs that are already
+  `claimNextJob`: no claim, no attempt, no `postponeJob`, no outcome counted, no deferral recorded; jobs that are already
   running finish normally (one may be in the middle of a creation, §5/§7). Never pause by `QueueWorker.stop()`/`start()`
   (the stop waits for every running job, up to the watchdog; a start re-arms only idle slots while a slot still
   finishing a job re-arms itself, §35; a start after a watchdog trip is a no-op) or by
@@ -2182,7 +2183,7 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
   read`, to the no-clients branch, which records it as `lastError` on each direction of that rule with the 60 s backoff
   (no log, alert or failure streak) and continues with the next rule; the branch stays after the pause checks (§23). The
   queue worker postpones a sync job of such a rule by 60 s without an attempt (outcome `deferred`, no alert, no
-  `sync_logs` entry, the message as `last_error`), like a job of a rule without connections, and rethrows any other
+  `sync_logs` entry, the message as the job's deferral reason, kind `CONNECTION`), like a job of a rule without connections, and rethrows any other
   error. Poll Now answers 409 with the message (§24), and so do (JFSHD-120) the wizard metadata routes for a connection
   of their type (`connectionOfType` in `src/routes/api.ts`: `/api/jira/*` including `GET /api/jira/createmeta` and
   `POST /api/jira/jql/test`, and `/api/fresh/metadata`) and both rule previews (`sendRulePreview`: `/:id/preview` and
@@ -2243,7 +2244,7 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
   health, the Inbox or the console; an encrypted connection without the key; a client that cannot be built for another
   reason gets the fixed fallback text), `src/tests/maintenancePause.test.ts`
   (nothing written while paused, also for a connection that cannot be read), `src/tests/queueConnectionDeferral.test.ts`
-  (postponed without an attempt, fixed `last_error`, the worker going straight on to other jobs; any other client error
+  (postponed without an attempt, fixed deferral reason and `last_error` untouched, the worker going straight on to other jobs; any other client error
   takes the normal retry path), `src/tests/pollNow.test.ts` (409 without the stored text),
   `src/tests/connections.test.ts` (fixed messages from every connection read; an unreadable sibling, also one whose
   configuration has no site, counts as the same site for its links, intents and created records),
@@ -2959,7 +2960,8 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
   `Sync already in progress for <key>`, the prefix historical migration retries on) is thrown only before a handler
   wrote anything: by the pre-read check of both handlers, by `acquireRecordLocks` after the read, and by
   `SyncEngine.resyncLink` around its two reads. The worker postpones the job (`postponeJob`: attempt restored, outcome
-  `deferred`, no alert, no log entry, `last_error` `Waiting for another sync of the same record`) by 5 s, doubling per
+  `deferred`, no alert, no log entry, kind `RECORD_BUSY`, deferral reason `Waiting for another sync of the same record`)
+  by 5 s, doubling per
   consecutive wait up to 60 s, plus up to 1 s of jitter, and the slot goes straight on. A job that has waited longer
   than twice the job watchdog (30 minutes by default) takes the normal retry path (attempts with backoff, then
   `FAILED` and a "Critical Sync Job Failure" alert), so a lock nobody releases surfaces. Never throw
@@ -2998,8 +3000,9 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
   - The slots share each site's pacing budget and can each meet the same 429 (§20); lower `QUEUE_CONCURRENCY` for low
     rate-limit plans.
   - Attachment transfers buffer up to 25 MB per download, so peak memory grows with `QUEUE_CONCURRENCY`.
-  - A busy wait overwrites `last_error` with `Waiting for another sync of the same record` (the Queue page shows why
-    the job waits); the first-auth-rejection alert can repeat once after such a wait.
+  - A busy wait records `Waiting for another sync of the same record` as the job's deferral reason, never in
+    `last_error` (the Queue page shows it as a `RECORD_BUSY` hold, §46), so the real error and the first-auth-rejection
+    alert check survive the wait.
   - Historical migration items run next to the slots and meet `RecordBusyError` more often; an item retries it twice,
     5 s apart, and then fails. Jira → Freshworks migration items use the issue objects of a search page, which can be
     minutes old (before JFSHD-124 too; the read guard does not cover them), and a moved issue whose new key is not
@@ -3177,7 +3180,9 @@ monitoring and Poll Now. Configuration: docs/configuration.md §3.12; evaluation
   the first one strictly after `now` that the same predicate allows. The search is bounded (`7 × (holidays + 4)` days);
   past it the result is `now + 24 h`. Never return a computed instant without that confirmation, and never return
   `now` or earlier.
-  - **Why:** `QueueWorker` postpones a `ScheduleDeferredError` to `nextAvailable` without using an attempt. An instant
+  - **Why:** `QueueWorker` postpones a `ScheduleDeferredError` to `nextAvailable` without using an attempt (kind
+    `SCHEDULE`; the schedule reason is stored as the deferral reason, not in `last_error`, and the Queue page shows it
+    as a hold, §46). An instant
     that the predicate refuses (a start inside a spring-forward gap, the wrong occurrence of a repeated hour, a holiday
     in the rule's zone) defers again at once: an endless loop that never fails the job; a zero or negative delay spins
     the slot. The confirmation turns every DST corner case into "later, but allowed".
@@ -3837,3 +3842,55 @@ no Jira issue, with no error and no log entry (docs/freshdesk-parity-audit.md, F
   for that ticket only; an edit of it reached Jira through discovery; an issue created in Jira became a ticket of the
   rule's workspace; two more passes wrote nothing; the creation-marker scan found a ticket of the workspace only with
   the workspace; and the migration dry run, also with an `OR` query, listed tickets of the workspace only.
+
+## 46. The Queue explains a waiting job from the worker's own gates; a deferral never writes last_error
+
+The Queue page explains each `PENDING` job (JFSHD-175): its rule, tier, what holds it now, its last deferral, its last
+real error and the earliest time the worker may claim it. Before, a deferral wrote its text into `last_error`.
+
+- **Rule:** the holds come from `LIVE_HOLD_SQL`, `STORED_HOLD_SQL` and `READY_SQL` in `src/db/database.ts`: one
+  definition for the per-row flags and for the `hold` filter of `GET /api/queue`, so a filter and a row never disagree.
+  The live gates are read once per listing through the worker's own predicates: `queueGates.ts` (a rule's connection
+  problem, the rate-limited connections), `isWithinSchedule` (§37), `maintenanceState` (§23) and
+  `QueueWorker.runningDedupKeys()`. Do not write a second copy of a gate for the explanation. A deferral writes
+  `deferral_reason`, `deferred_at` and `scheduled_by` (a kind: `SCHEDULE`, `RATE_LIMIT`, `CONNECTION`, `RECORD_BUSY`;
+  `RETRY` for a failed attempt's delay) and gives back the attempt; `last_error` holds real errors only (a failed
+  attempt, a corrupt payload, crash recovery), also for a 429 inside a run (its classified text is the deferral
+  reason). `notBefore` is a lower bound, never a promise. The explanation only reads: no provider call, no way around a
+  gate (§22–24, §29), and no Retry or Dismiss on a `PENDING` job.
+- **Why:** deferral text in `last_error` made a schedule wait look like a failure, hid the real error after a
+  deferral, and made the first-authentication-rejection alert check (`isAuthErrorMessage(job.lastError)`) alert again
+  after a deferral between two failures. A second copy of the gate logic would drift from the worker.
+- **Check:** `src/tests/queuePendingWait.test.ts` (the agreement test between `?hold=K` and `wait.holds`, and the
+  acceptance scenarios), the queue worker suites (`queueConnectionDeferral.test.ts`, `queueConcurrency.test.ts`,
+  `queueRetryPolicy.test.ts`) that assert the deferral columns, and
+  `src/tests/dashboardQueueWait.test.ts`.
+- **Known remainders:**
+  - A `RESYNC_LINK` job of a pair with a pending Jira transition or post-create step runs its check under the schedule
+    (`RESYNC_CHECKS`); the Queue treats it as a scheduled job only once the schedule has deferred it (`scheduled_by`
+    `SCHEDULE`), until another cause sets its `scheduled_at`.
+  - Jobs queued before the upgrade keep an earlier deferral text in `last_error` until they run again, and a future
+    `scheduled_at` without `scheduled_by` shows as `DELAY`.
+  - Rate-limit pauses live in memory (§20): after a restart a parked job shows `RATE_LIMIT` until its parked
+    `scheduled_at`, without connection names.
+  - A record held by something other than a queue job with the same dedup key (a migration item, a handler lock, a
+    `POLL_SYNC` against a `RESYNC_LINK` of the same pair, which have different dedup keys) shows as `RECORD_BUSY` only
+    after the job meets it.
+  - `notBefore` accounts for the rule's next working window but not for gates met later (a new 429, a busy record), so
+    it is a lower bound.
+  - A disabled rule's job shows no schedule hold: the handler skips it before the schedule, so it completes without
+    syncing when claimed, after the connection and rate-limit gates. Other skips the handler makes before the schedule
+    (a direction, project or issue type the rule does not sync, an ignored record, a record linked under another rule)
+    still show the schedule hold, and the job completes when it is claimed. A linked pair that waits for the other
+    direction's creation or description recovery throws its "awaiting … recovery" error before the schedule check too,
+    so it takes the retry path (and can end `FAILED`) while the Queue shows the schedule hold; that order is the
+    handler's, not this page's (JFSHD-207).
+  - A connection whose stored configuration parses but cannot build a client (a hand-edited row without `baseUrl` or
+    `domain`, or an invalid `cloudId`) shows no `CONNECTION` hold: `ruleConnectionProblem` names only missing and
+    unreadable connections, and the worker sends any other client error down the retry path, so it shows as the job's
+    last error after its first attempt (JFSHD-208).
+  - A job whose payload cannot be parsed is explained from its `integration_id` column; the claim fails it
+    (`Corrupt job payload`).
+  - `ready` means due with no hold; with two or more slots the background cap (§35) can keep a ready `RESYNC` or
+    `SWEEP` job waiting while a slot is idle.
+  - A 429 inside a run is recorded as a deferral (its classified text in `deferral_reason`), not as the last error.

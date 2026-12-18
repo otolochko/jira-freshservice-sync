@@ -659,6 +659,70 @@ export interface QueueJob {
   integrationId?: string | null;
 }
 
+/** Name of a queue priority tier (`QUEUE_PRIORITY`); MANUAL is claimed first. */
+export type QueueTier = 'MANUAL' | 'DISCOVERY' | 'RESYNC' | 'SWEEP';
+
+/** Why the worker deferred a job without using an attempt (`queue_jobs.scheduled_by`, besides RETRY after a real error). */
+export type QueueDeferralKind = 'SCHEDULE' | 'RATE_LIMIT' | 'CONNECTION' | 'RECORD_BUSY';
+
+/**
+ * What holds a PENDING job now (GET /api/queue `wait.holds` and its `hold` filter): the maintenance pause, the rule's
+ * operating schedule, its site's rate-limit pause, an unusable connection, its record in another run, the wait for a retry
+ * after a real error, or a later `scheduled_at` with no recorded cause (DELAY).
+ */
+export type QueueHoldKind = 'MAINTENANCE' | 'SCHEDULE' | 'RATE_LIMIT' | 'CONNECTION' | 'RECORD_BUSY' | 'RETRY' | 'DELAY';
+
+/** One hold of a PENDING job. */
+export interface QueueJobHold {
+  kind: QueueHoldKind;
+  /** When the hold ends at the earliest (ISO 8601 UTC); null when that is not known: it ends when its condition does. */
+  until: string | null;
+  /** Server wording: the schedule reason, the connection's fixed reason or the rate-limited connections. */
+  detail?: string;
+  /** For a hold with no known end: where an operator ends it (Settings, the rule, or Connections). */
+  fix?: 'SETTINGS' | 'RULE' | 'CONNECTIONS';
+}
+
+/** Why a PENDING job is not running and when it may be claimed. */
+export interface QueueJobWait {
+  /** In the order the worker meets them. Empty when ready. */
+  holds: QueueJobHold[];
+  /** Due and nothing holds it: it waits for a free worker slot and its turn (priority tier, rule fairness, the background cap). */
+  ready: boolean;
+  /** The earliest known instant the worker may claim it (ISO 8601 UTC), never a promised start; null while a hold has no known end. */
+  notBefore: string | null;
+  /** `notBefore` was moved to the start of the rule's next working window. */
+  nextWindow: boolean;
+}
+
+/** A job as GET /api/queue lists it; the payload is never returned. */
+export interface QueueListJob {
+  id: string;
+  type: QueueJob['type'];
+  status: QueueJob['status'];
+  attempts: number;
+  maxAttempts: number;
+  /** The attempt limit of its retries so far (12 for outages and authentication errors), null before its first retry; it replaces maxAttempts once set. */
+  retryBudget: number | null;
+  /** The last real error, redacted; deferrals never write it. */
+  lastError: string | null;
+  scheduledAt: string;
+  createdAt: string;
+  updatedAt: string;
+  entity: string;
+  /** The rule named in the payload; absent when it names none. */
+  integrationId?: string;
+  /** null when the rule no longer exists. */
+  rule: { name: string; enabled: boolean; unreadable: boolean } | null;
+  tier: QueueTier | null;
+  /** The last deferral (redacted reason, ISO 8601 UTC time): history, not necessarily what holds the job now. */
+  lastDeferral: { reason: string; at: string } | null;
+  jiraUrl: string | null;
+  freshUrl: string | null;
+  /** PENDING jobs only. */
+  wait?: QueueJobWait;
+}
+
 /**
  * Payload of a RESYNC_LINK job. Without `direction` the engine picks the direction from the rule's policy;
  * with one (a manual link's initial sync) it syncs that way only, or not at all when the rule forbids it.

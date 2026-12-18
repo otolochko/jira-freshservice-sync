@@ -1407,11 +1407,38 @@
               </button>
             </template>
           </div>
-          <div x-show="queueStatus === 'FAILED' && queueTotal > 0" class="flex gap-4 text-xs">
+          <div x-show="queueStatus === 'FAILED' &amp;&amp; queueTotal > 0 &amp;&amp; !queueFiltersActive" class="flex gap-4 text-xs">
             <button type="button" @click="queueJobAction('retry')" :disabled="failedJobsBusy" class="text-blue-400 hover:underline disabled:opacity-50">Retry all failed</button>
             <button type="button" @click="queueJobAction('dismiss')" :disabled="failedJobsBusy" class="text-rose-400 hover:underline disabled:opacity-50">Dismiss all failed</button>
           </div>
           <span x-show="queueStatus === 'COMPLETED'" x-cloak class="text-xs text-slate-500">Completed jobs are kept for 24 hours by default</span>
+        </div>
+        <div role="group" aria-label="Queue filters" class="px-5 pt-3 flex flex-wrap items-center gap-2">
+          <select x-model="queueRule" @change="onQueueFilterChange()" aria-label="Rule" class="max-w-full bg-slate-900 border border-slate-700/80 rounded-md px-2.5 py-1.5 text-xs text-fg focus:border-blue-500 transition-colors">
+            <option value="">All rules</option>
+            <template x-for="opt in queueRuleOptions()" :key="opt.id">
+              <option :value="opt.id" :selected="opt.id === queueRule" x-text="opt.name"></option>
+            </template>
+          </select>
+          <select x-model="queueTier" @change="onQueueFilterChange()" aria-label="Priority" class="bg-slate-900 border border-slate-700/80 rounded-md px-2.5 py-1.5 text-xs text-fg focus:border-blue-500 transition-colors">
+            <option value="">All priorities</option>
+            <option value="MANUAL">Manual</option>
+            <option value="DISCOVERY">Discovery</option>
+            <option value="RESYNC">Resync</option>
+            <option value="SWEEP">Sweep</option>
+          </select>
+          <select x-show="queueStatus === 'PENDING'" x-model="queueHold" @change="onQueueFilterChange()" aria-label="Waiting for" class="bg-slate-900 border border-slate-700/80 rounded-md px-2.5 py-1.5 text-xs text-fg focus:border-blue-500 transition-colors">
+            <option value="">Any reason</option>
+            <option value="READY">Ready for a worker</option>
+            <option value="MAINTENANCE">Maintenance pause</option>
+            <option value="SCHEDULE">Operating schedule</option>
+            <option value="RATE_LIMIT">Provider rate limit</option>
+            <option value="CONNECTION">Connection</option>
+            <option value="RECORD_BUSY">Record busy</option>
+            <option value="RETRY">Retry after an error</option>
+            <option value="DELAY">Scheduled for later</option>
+          </select>
+          <button type="button" x-show="queueFiltersActive" x-cloak @click="clearQueueFilters()" class="px-1.5 py-1 text-xs text-slate-300 hover:text-fg underline decoration-slate-600 underline-offset-2 cursor-pointer">Clear filters</button>
         </div>
         <div class="p-5 flex flex-col gap-3">
           <div x-show="queueError" x-cloak role="alert" class="flex flex-wrap items-center gap-3 rounded-md border border-rose-500/30 bg-rose-500/10 px-4 py-2.5 text-xs text-rose-300">
@@ -1423,9 +1450,13 @@
               <thead>
                 <tr class="text-slate-400 border-b border-slate-800">
                   <th scope="col" class="bg-slate-900 py-2.5 px-4 font-medium">Entity</th>
+                  <th scope="col" class="bg-slate-900 py-2.5 px-4 font-medium">Rule</th>
+                  <th scope="col" class="bg-slate-900 py-2.5 px-4 font-medium">Priority</th>
                   <th scope="col" class="bg-slate-900 py-2.5 px-4 font-medium">Type</th>
                   <th scope="col" class="bg-slate-900 py-2.5 px-4 font-medium">Attempts</th>
-                  <th scope="col" class="bg-slate-900 py-2.5 px-4 font-medium" x-text="queueStatus === 'PENDING' ? 'Scheduled' : 'Updated'"></th>
+                  <th x-show="queueStatus === 'PENDING'" scope="col" class="bg-slate-900 py-2.5 px-4 font-medium">Waiting for</th>
+                  <th x-show="queueStatus === 'PENDING'" scope="col" class="bg-slate-900 py-2.5 px-4 font-medium" title="Earliest time the worker may pick the job up; not a promised start">Not before</th>
+                  <th x-show="queueStatus !== 'PENDING'" scope="col" class="bg-slate-900 py-2.5 px-4 font-medium">Updated</th>
                   <th scope="col" class="bg-slate-900 py-2.5 px-4 font-medium">Last error</th>
                   <th x-show="queueStatus === 'FAILED'" scope="col" class="bg-slate-900 py-2.5 px-4 font-medium text-right"><span class="sr-only">Actions</span></th>
                 </tr>
@@ -1437,9 +1468,31 @@
                       <a x-show="job.jiraUrl" :href="job.jiraUrl" target="_blank" rel="noopener noreferrer" class="ml-2 font-sans text-slate-400 hover:text-fg underline decoration-slate-600 underline-offset-2">Jira</a>
                       <a x-show="job.freshUrl" :href="job.freshUrl" target="_blank" rel="noopener noreferrer" class="ml-2 font-sans text-slate-400 hover:text-fg underline decoration-slate-600 underline-offset-2">Freshworks</a>
                     </td>
+                    <td class="py-2 px-4 text-slate-300">
+                      <div class="max-w-48 truncate" :title="queueRuleName(job)" x-text="queueRuleName(job)"></div>
+                      <p x-show="queueRuleNote(job)" class="text-[11px] text-slate-400 mt-0.5" x-text="queueRuleNote(job)"></p>
+                    </td>
+                    <td class="py-2 px-4 text-slate-400 whitespace-nowrap" x-text="queueTierLabel(job)"></td>
                     <td class="py-2 px-4 font-mono text-[11px] text-slate-400 whitespace-nowrap" x-text="job.type"></td>
-                    <td class="py-2 px-4 text-slate-400 tabular-nums" x-text="job.attempts + '/' + job.maxAttempts"></td>
-                    <td class="py-2 px-4 text-slate-400 whitespace-nowrap tabular-nums" x-text="queueDate(queueStatus === 'PENDING' ? job.scheduledAt : job.updatedAt)"></td>
+                    <td class="py-2 px-4 text-slate-400 tabular-nums" x-text="job.attempts + '/' + queueAttemptLimit(job)"></td>
+                    <td x-show="queueStatus === 'PENDING'" class="py-2 px-4 text-slate-300 align-top min-w-64">
+                      <div x-show="queueWaitReady(job)">
+                        <span class="flex items-center gap-1.5"><span class="h-1.5 w-1.5 shrink-0 rounded-full bg-slate-500" aria-hidden="true"></span><span class="font-medium text-fg">Ready</span></span>
+                        <p class="text-[11px] text-slate-400 mt-0.5">Waits for a free worker slot and its turn</p>
+                      </div>
+                      <template x-for="hold in queueHoldsOf(job)" :key="hold.kind">
+                        <div class="mb-1.5 last:mb-0">
+                          <span class="flex items-center gap-1.5"><span class="h-1.5 w-1.5 shrink-0 rounded-full" :class="queueHoldDot(hold)" aria-hidden="true"></span><span class="font-medium text-fg" x-text="queueHoldLabel(hold)"></span></span>
+                          <p class="text-[11px] text-slate-400 mt-0.5 break-words"><span x-text="queueHoldText(hold, job)"></span><button type="button" x-show="queueHoldButtonLabel(hold)" @click="openQueueHold(hold, job)" class="ml-2 font-medium text-slate-300 hover:text-fg underline decoration-slate-600 underline-offset-2 cursor-pointer" x-text="queueHoldButtonLabel(hold)"></button></p>
+                        </div>
+                      </template>
+                      <p x-show="queueDeferralText(job)" class="text-[11px] text-slate-400 mt-1 break-words" x-text="queueDeferralText(job)"></p>
+                    </td>
+                    <td x-show="queueStatus === 'PENDING'" class="py-2 px-4 text-slate-400 whitespace-nowrap tabular-nums align-top" :title="queueNotBeforeTitle(job)">
+                      <span x-text="queueNotBeforeText(job)"></span>
+                      <p x-show="queueNotBeforeNote(job)" class="text-[11px] text-slate-400 whitespace-normal" x-text="queueNotBeforeNote(job)"></p>
+                    </td>
+                    <td x-show="queueStatus !== 'PENDING'" class="py-2 px-4 text-slate-400 whitespace-nowrap tabular-nums" x-text="queueDate(job.updatedAt)"></td>
                     <td class="py-2 px-4 text-slate-300">
                       <div class="max-w-md">
                         <div class="truncate" :title="job.lastError || ''" x-text="job.lastError || '—'"></div>
@@ -1455,10 +1508,10 @@
                   </tr>
                 </template>
                 <tr x-show="!queueLoading &amp;&amp; queueJobs.length === 0">
-                  <td :colspan="queueStatus === 'FAILED' ? 6 : 5" class="py-8 px-4 text-center text-slate-400">Queue is empty</td>
+                  <td :colspan="queueColspan()" class="py-8 px-4 text-center text-slate-400" x-text="queueFiltersActive ? 'No jobs match the filters' : 'Queue is empty'"></td>
                 </tr>
                 <tr x-show="queueLoading &amp;&amp; queueJobs.length === 0">
-                  <td :colspan="queueStatus === 'FAILED' ? 6 : 5" class="py-8 px-4 text-center text-slate-500">Loading...</td>
+                  <td :colspan="queueColspan()" class="py-8 px-4 text-center text-slate-500">Loading...</td>
                 </tr>
               </tbody>
             </table>

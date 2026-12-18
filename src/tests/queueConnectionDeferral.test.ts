@@ -47,7 +47,10 @@ test('POLL_SYNC and MANUAL_SYNC jobs of an integration without connections are p
       const row = queueRow(f.db, id);
       assert.equal(row.status, 'PENDING');
       assert.equal(row.attempts, 0);
-      assert.equal(row.last_error, 'No Jira/Freshworks connection assigned');
+      assert.equal(row.deferral_reason, 'No Jira/Freshworks connection assigned');
+      assert.equal(row.scheduled_by, 'CONNECTION');
+      assert.ok(Number.isFinite(Date.parse(row.deferred_at)), 'the deferral is dated');
+      assert.equal(row.last_error, null, 'a deferral is not an error');
       const delaySec = (Date.parse(row.scheduled_at) - Date.now()) / 1000;
       assert.ok(delaySec > 55 && delaySec <= 60, `expected ~60 s, got ${delaySec}`);
     }
@@ -67,7 +70,9 @@ test('a missing connection row is reported as unavailable', async () => {
     const row = queueRow(f.db, 'poll');
     assert.equal(row.status, 'PENDING');
     assert.equal(row.attempts, 0);
-    assert.equal(row.last_error, 'Jira or Freshworks connection is unavailable');
+    assert.equal(row.deferral_reason, 'Jira or Freshworks connection is unavailable');
+    assert.equal(row.scheduled_by, 'CONNECTION');
+    assert.equal(row.last_error, null, 'a deferral is not an error');
     assert.equal(f.handled.length, 0);
     assert.equal(f.alertsSent.length, 0);
   } finally { f.db.close(); }
@@ -114,8 +119,10 @@ test('a job of a rule whose connection cannot be read is postponed 60 s without 
     const row = queueRow(f.db, 'poll');
     assert.equal(row.status, 'PENDING');
     assert.equal(row.attempts, 0);
-    assert.match(row.last_error, /^Jira connection ".*" \(.*\) cannot be read/);
-    assert.doesNotMatch(row.last_error, /SECRET/);
+    assert.match(row.deferral_reason, /^Jira connection ".*" \(.*\) cannot be read/);
+    assert.equal(row.scheduled_by, 'CONNECTION');
+    assert.equal(row.last_error, null, 'a deferral is not an error');
+    for (const text of [row.deferral_reason, row.last_error ?? '']) assert.doesNotMatch(text, /SECRET/);
     const delaySec = (Date.parse(row.scheduled_at) - Date.now()) / 1000;
     assert.ok(delaySec > 55 && delaySec <= 60, `expected ~60 s, got ${delaySec}`);
     assert.equal(f.handled.length, 0);

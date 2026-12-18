@@ -721,7 +721,12 @@ test('JFSHD-112 QueueWorker postpones a time-zone deferral on the spring-forward
     assert.equal(deferred.attempts, 0);
     assert.equal(deferred.scheduledAt, '2026-03-08T07:00:00.000Z');
     assert.ok(Date.parse(deferred.scheduledAt) > Date.now());
-    assert.equal(deferred.lastError, 'Before working hours (paused until Sunday 2026-03-08 03:00 America/New_York)');
+    const stored = (db as any).db.prepare("SELECT last_error, deferral_reason, scheduled_by, deferred_at FROM queue_jobs WHERE id = 'job-ny'").get();
+    assert.equal(stored.deferral_reason, 'Before working hours (paused until Sunday 2026-03-08 03:00 America/New_York)');
+    assert.equal(stored.scheduled_by, 'SCHEDULE');
+    assert.equal(stored.deferred_at, '2026-03-08T06:30:00.000Z');
+    assert.equal(stored.last_error, null, 'a deferral is not an error');
+    assert.equal(deferred.lastError, null);
     // Not due before the gap ends.
     t.mock.timers.setTime(Date.parse('2026-03-08T06:59:00Z'));
     assert.equal(await (worker as any).processNext(), false);

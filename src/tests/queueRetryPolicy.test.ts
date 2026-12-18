@@ -1,9 +1,10 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { AppDatabase } from '../db/database.js';
+import { AppDatabase, RATE_LIMIT_DEFERRAL_REASON } from '../db/database.js';
 import { QueueWorker } from '../services/queue/queueWorker.js';
 import { MAX_PACING_WAIT_MS, RateLimitPause } from '../services/queue/rateLimitPause.js';
 import { classifySyncError } from '../services/queue/errorClassifier.js';
+import { ScheduleDeferredError } from '../services/sync/scheduleHelper.js';
 import { SyncEngine } from '../services/sync/syncEngine.js';
 import { addFreshConnection, addJiraConnection } from './helpers/connections.js';
 
@@ -221,13 +222,165 @@ test('a job claimed while its site is paused is postponed without an attempt, al
     const z1 = queueRow(f.db, 'z1');
     assert.equal(z1.status, 'PENDING');
     assert.equal(z1.attempts, 0);
-    assert.equal(z1.last_error, 'Waiting for the provider rate limit of its connection');
+    assert.equal(z1.deferral_reason, RATE_LIMIT_DEFERRAL_REASON);
+    assert.equal(z1.scheduled_by, 'RATE_LIMIT');
+    assert.equal(z1.last_error, null, 'a deferral is not an error');
     assert.ok(Date.parse(z1.scheduled_at) >= before + 59_000);
-    assert.ok(Date.parse(queueRow(f.db, 'x1').scheduled_at) >= before + 59_000, 'jobs of the paused site are parked again');
+    const x1 = queueRow(f.db, 'x1');
+    assert.ok(Date.parse(x1.scheduled_at) >= before + 59_000, 'jobs of the paused site are parked again');
+    assert.equal(x1.scheduled_by, 'RATE_LIMIT');
+    assert.equal(x1.deferral_reason, RATE_LIMIT_DEFERRAL_REASON);
+    const y1 = queueRow(f.db, 'y1');
+    assert.equal(y1.scheduled_by, null, 'a job of another site is not parked');
+    assert.equal(y1.deferral_reason, null);
     assert.equal(await f.next(), true); // y1 runs
     assert.deepEqual(f.runs, ['Y']);
     assert.equal(await f.next(), false);
   } finally { f.db.close(); }
+});
+
+test('a deferral after a real transient failure keeps the error and does not use the attempt (JFSHD-175)', async () => {
+  let mode: 'fail' | 'schedule' | 'ok' = 'fail';
+  const f = rateFixture([['x1', 'X']], async () => {
+    if (mode === 'fail') throw { response: { status: 503 } };
+    if (mode === 'schedule') throw new ScheduleDeferredError('Outside the operating schedule', new Date(Date.now() + 3_600_000));
+  });
+  try {
+    const makeDue = () => (f.db as any).db.prepare("UPDATE queue_jobs SET scheduled_at = '2000-01-01T00:00:00.000Z' WHERE id = 'x1'").run();
+    assert.equal(await f.next(), true);
+    const failed = queueRow(f.db, 'x1');
+    assert.equal(failed.status, 'PENDING');
+    assert.equal(failed.attempts, 1);
+    assert.equal(failed.scheduled_by, 'RETRY');
+    assert.match(failed.last_error, /503/);
+    assert.equal(failed.deferral_reason, null);
+    const realError = failed.last_error;
+
+    // The next claim is a schedule deferral raised by the handler: not an attempt, the error stays.
+    mode = 'schedule';
+    makeDue();
+    assert.equal(await f.next(), false);
+    const scheduled = queueRow(f.db, 'x1');
+    assert.equal(scheduled.status, 'PENDING');
+    assert.equal(scheduled.attempts, 1, 'the claim\'s attempt is given back');
+    assert.equal(scheduled.last_error, realError);
+    assert.equal(scheduled.scheduled_by, 'SCHEDULE');
+    assert.equal(scheduled.deferral_reason, 'Outside the operating schedule');
+    assert.ok(Number.isFinite(Date.parse(scheduled.deferred_at)));
+
+    // Then the claim meets the site's rate-limit pause: a deferral too.
+    f.engine.getClients('X');
+    f.pause.pause('jira-a', 60);
+    makeDue();
+    assert.equal(await f.next(), true);
+    const limited = queueRow(f.db, 'x1');
+    assert.equal(limited.status, 'PENDING');
+    assert.equal(limited.attempts, 1);
+    assert.equal(limited.last_error, realError);
+    assert.equal(limited.scheduled_by, 'RATE_LIMIT');
+    assert.equal(limited.deferral_reason, RATE_LIMIT_DEFERRAL_REASON);
+  } finally { f.db.close(); }
+});
+
+test('a deferral between two auth rejections does not alert twice (JFSHD-175)', async () => {
+  const db = new AppDatabase(':memory:');
+  try {
+    const alertsSent: any[] = [];
+    const alerts = { sendFailureAlert: async (a: any) => { alertsSent.push(a); return true; } };
+    db.pushQueueJob({ id: 'job', type: 'POLL_SYNC', payload: { direction: 'JIRA_TO_FRESH', jiraKey: 'TEST-1' }, maxAttempts: 5 });
+    let nextError: any = { response: { status: 401, data: { message: 'Unauthorized' } } };
+    const worker = new QueueWorker(db, { handleJiraEvent: async () => { throw nextError; } } as any, alerts as any);
+    const makeDue = () => (db as any).db.prepare("UPDATE queue_jobs SET scheduled_at = '2000-01-01T00:00:00.000Z' WHERE id = 'job'").run();
+
+    await (worker as any).processNext();
+    assert.equal(queueRow(db, 'job').attempts, 1);
+    assert.equal(alertsSent.length, 1);
+    assert.match(alertsSent[0].title, /Authentication Error/);
+
+    // A deferral in between (a schedule window) used to overwrite last_error, so the next rejection looked like the first.
+    nextError = new ScheduleDeferredError('Outside the operating schedule', new Date(Date.now() + 3_600_000));
+    makeDue();
+    await (worker as any).processNext();
+    const deferred = queueRow(db, 'job');
+    assert.equal(deferred.attempts, 1);
+    assert.equal(deferred.scheduled_by, 'SCHEDULE');
+    assert.match(deferred.last_error, /401/);
+
+    nextError = { response: { status: 401, data: { message: 'Unauthorized' } } };
+    makeDue();
+    await (worker as any).processNext();
+    assert.equal(queueRow(db, 'job').status, 'PENDING');
+    assert.equal(queueRow(db, 'job').attempts, 2);
+    assert.equal(alertsSent.length, 1, 'exactly one auth alert');
+  } finally { db.close(); }
+});
+
+test('a 429 inside a run is recorded as a rate-limit deferral and leaves the last error alone (JFSHD-175)', async () => {
+  const f = rateFixture([['x1', 'X'], ['x2', 'X']], async () => { throw limited('jira-a'); });
+  try {
+    // x2 failed for real earlier: its error survives the 429 that parks it.
+    (f.db as any).db.prepare("UPDATE queue_jobs SET last_error = 'HTTP 500 earlier', attempts = 1, scheduled_by = 'RETRY' WHERE id = 'x2'").run();
+    assert.equal(await f.next(), true);
+    const row = queueRow(f.db, 'x1');
+    const expected = classifySyncError(limited('jira-a')).sanitizedMessage;
+    assert.equal(row.status, 'PENDING');
+    assert.equal(row.attempts, 0);
+    assert.equal(row.scheduled_by, 'RATE_LIMIT');
+    assert.equal(row.deferral_reason, expected);
+    assert.match(row.deferral_reason, /HTTP 429 Rate Limit Exceeded/);
+    assert.equal(row.last_error, null, 'a fresh job that was only rate limited has no error');
+    assert.ok(Number.isFinite(Date.parse(row.deferred_at)));
+    const parked = queueRow(f.db, 'x2');
+    assert.equal(parked.last_error, 'HTTP 500 earlier');
+    assert.equal(parked.attempts, 1);
+    assert.equal(parked.scheduled_by, 'RATE_LIMIT');
+  } finally { f.db.close(); }
+});
+
+test('parking for a rate limit records the deferral on the parked jobs only (JFSHD-175)', () => {
+  const db = new AppDatabase(':memory:');
+  try {
+    addJiraConnection(db, { id: 'jira-a', config: { baseUrl: 'https://a.atlassian.net' } });
+    addJiraConnection(db, { id: 'jira-b', config: { baseUrl: 'https://b.atlassian.net' } });
+    addFreshConnection(db, { id: 'fresh' });
+    db.saveIntegration(rateRule('X', 'jira-a', 'fresh'));
+    db.saveIntegration(rateRule('Y', 'jira-b', 'fresh'));
+    const past = new Date(Date.now() - 60_000).toISOString();
+    const later = new Date(Date.now() + 3_600_000).toISOString();
+    const push = (id: string, integrationId: string, scheduledAt = past) => db.pushQueueJob({ id, type: 'POLL_SYNC',
+      payload: { integrationId, direction: 'JIRA_TO_FRESH', jiraKey: id }, maxAttempts: 5, scheduledAt });
+    push('parked', 'X');
+    push('parked-retry', 'X');
+    push('later', 'X', later);
+    push('other-site', 'Y');
+    (db as any).db.prepare("UPDATE queue_jobs SET attempts = 2, last_error = 'HTTP 500 earlier', scheduled_by = 'RETRY' WHERE id = 'parked-retry'").run();
+    (db as any).db.prepare("UPDATE queue_jobs SET scheduled_by = 'RETRY' WHERE id = 'later'").run();
+
+    const runAt = new Date(Date.now() + 120_000);
+    assert.equal(db.parkQueueJobsForConnections(['jira-a'], runAt), 2);
+    for (const id of ['parked', 'parked-retry']) {
+      const row = queueRow(db, id);
+      assert.equal(row.scheduled_at, runAt.toISOString());
+      assert.equal(row.scheduled_by, 'RATE_LIMIT');
+      assert.equal(row.deferral_reason, RATE_LIMIT_DEFERRAL_REASON);
+      assert.ok(Math.abs(Date.parse(row.deferred_at) - Date.now()) < 5_000);
+      assert.equal(row.status, 'PENDING');
+    }
+    const retry = queueRow(db, 'parked-retry');
+    assert.equal(retry.attempts, 2);
+    assert.equal(retry.last_error, 'HTTP 500 earlier');
+    assert.equal(queueRow(db, 'parked').attempts, 0);
+    assert.equal(queueRow(db, 'parked').last_error, null);
+    const later_ = queueRow(db, 'later');
+    assert.equal(later_.scheduled_at, later, 'a job already scheduled later is not touched');
+    assert.equal(later_.scheduled_by, 'RETRY');
+    assert.equal(later_.deferral_reason, null);
+    const other = queueRow(db, 'other-site');
+    assert.equal(other.scheduled_at, past);
+    assert.equal(other.scheduled_by, null);
+    assert.equal(other.deferral_reason, null);
+    assert.equal(other.deferred_at, null);
+  } finally { db.close(); }
 });
 
 test('a short pause of one site never parks jobs to the long pause of another', async () => {

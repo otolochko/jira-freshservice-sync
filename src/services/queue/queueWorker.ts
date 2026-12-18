@@ -1,5 +1,5 @@
 import crypto from 'node:crypto';
-import { AppDatabase, ConnectionUnreadableError, QUEUE_PRIORITY, type ClaimFairness, type RunningJob } from '../../db/database.js';
+import { AppDatabase, QUEUE_PRIORITY, RATE_LIMIT_DEFERRAL_REASON, type ClaimFairness, type RunningJob } from '../../db/database.js';
 import type { IntegrationRule, QueueJob, SyncLink } from '../../types/index.js';
 import { SyncEngine } from '../sync/syncEngine.js';
 import { AlertService } from '../notifications/alertService.js';
@@ -8,6 +8,7 @@ import { ScheduleDeferredError } from '../sync/scheduleHelper.js';
 import { RecordBusyError } from '../sync/handlerSteps.js';
 import { serializeErrorSafely } from '../http/logSafety.js';
 import { MAX_RATE_LIMIT_PAUSE_SEC, RateLimitPause, applyRateLimit, parkPausedJobs, rateLimitedConnections } from './rateLimitPause.js';
+import { connectionIdsOf, isSyncJob, rateLimitedConnectionIds, ruleConnectionProblem } from './queueGates.js';
 
 /**
  * Outage-class errors (gateway outages, network failures) are expected to last
@@ -194,13 +195,9 @@ export class QueueWorker {
     return null;
   }
 
-  private static isSyncJob(job: { type: string }): boolean {
-    return job.type === 'POLL_SYNC' || job.type === 'MANUAL_SYNC' || job.type === 'RESYNC_LINK';
-  }
-
-  /** The Jira and Freshworks connections of the job's integration, [] when it has none. */
-  private static connectionIdsOf(rule: IntegrationRule | null): string[] {
-    return rule ? [rule.jiraConnectionId, rule.freshConnectionId].filter((id): id is string => Boolean(id)) : [];
+  /** Dedup keys of the jobs running now: a waiting job with one of them is not claimed until that run ends (read-only). */
+  runningDedupKeys(): string[] {
+    return [...this.running.values()].map(job => job.dedupKey).filter((key): key is string => Boolean(key));
   }
 
   /**
@@ -208,15 +205,8 @@ export class QueueWorker {
    * Null for other jobs, for integrations that do not exist (those fail as before) and when clients resolve.
    */
   private missingConnectionReason(job: { type: string }, rule: IntegrationRule | null): string | null {
-    if (!QueueWorker.isSyncJob(job) || !rule) return null;
-    try {
-      if (this.syncEngine.getClients(rule.id)) return null;
-    } catch (error) {
-      if (error instanceof ConnectionUnreadableError) return error.message;
-      throw error;
-    }
-    return rule.jiraConnectionId && rule.freshConnectionId
-      ? 'Jira or Freshworks connection is unavailable' : 'No Jira/Freshworks connection assigned';
+    if (!isSyncJob(job) || !rule) return null;
+    return ruleConnectionProblem(this.syncEngine, rule);
   }
 
   /** Claims one job and runs it; false when nothing was claimed (or the job was abandoned to the watchdog). */
@@ -261,17 +251,17 @@ export class QueueWorker {
       const missingConnection = this.missingConnectionReason(job, rule);
       if (missingConnection) {
         clearTimeout(watchdog);
-        this.db.postponeJob(job.id, new Date(Date.now() + MISSING_CONNECTION_DELAY_MS), missingConnection);
+        this.db.postponeJob(job.id, new Date(Date.now() + MISSING_CONNECTION_DELAY_MS), missingConnection, 'CONNECTION');
         this.countOutcome(job.type, 'deferred');
         return true;
       }
 
       // A site under a provider rate limit: wait without consuming an attempt and go straight on to other jobs.
       // Parking again also moves jobs queued for that site since the pause began.
-      const held = QueueWorker.isSyncJob(job) ? QueueWorker.connectionIdsOf(rule).filter(id => this.rateLimitPause.remainingMs(id) > 0) : [];
+      const held = isSyncJob(job) ? rateLimitedConnectionIds(this.rateLimitPause, rule) : [];
       if (held.length) {
         clearTimeout(watchdog);
-        this.db.postponeJob(job.id, new Date(Math.max(...held.map(id => this.rateLimitPause.until(id)))), 'Waiting for the provider rate limit of its connection');
+        this.db.postponeJob(job.id, new Date(Math.max(...held.map(id => this.rateLimitPause.until(id)))), RATE_LIMIT_DEFERRAL_REASON, 'RATE_LIMIT');
         parkPausedJobs(this.rateLimitPause, this.db, held);
         this.countOutcome(job.type, 'deferred');
         return true;
@@ -334,7 +324,7 @@ export class QueueWorker {
       if (timedOut) return false;
       clearTimeout(watchdog);
       if (err instanceof ScheduleDeferredError) {
-        this.db.postponeJob(job.id, err.nextAvailable, err.message);
+        this.db.postponeJob(job.id, err.nextAvailable, err.message, 'SCHEDULE');
         this.countOutcome(job.type, 'deferred');
         return false;
       }
@@ -354,7 +344,7 @@ export class QueueWorker {
           wait.count++;
           const delayMs = Math.min(BUSY_MAX_DELAY_MS, BUSY_BASE_DELAY_MS * 2 ** (wait.count - 1)) + Math.floor(Math.random() * 1000);
           wait.waitedMs += delayMs;
-          this.db.postponeJob(job.id, new Date(now + delayMs), 'Waiting for another sync of the same record');
+          this.db.postponeJob(job.id, new Date(now + delayMs), 'Waiting for another sync of the same record', 'RECORD_BUSY');
           this.countOutcome(job.type, 'deferred');
           return true;
         }
@@ -367,9 +357,9 @@ export class QueueWorker {
         // Pause the site the limit came from (both connections of the integration when the error is untagged) and
         // park its jobs instead of burning their attempts; jobs of other connections keep running. Not an attempt.
         const pauseSec = Math.min(MAX_RATE_LIMIT_PAUSE_SEC, classification.retryDelaySec ?? 60);
-        const connectionIds = rateLimitedConnections(err, QueueWorker.connectionIdsOf(rule));
+        const connectionIds = rateLimitedConnections(err, connectionIdsOf(rule));
         const until = applyRateLimit(this.rateLimitPause, this.db, connectionIds, pauseSec);
-        this.db.postponeJob(job.id, new Date(until), errorMsg);
+        this.db.postponeJob(job.id, new Date(until), errorMsg, 'RATE_LIMIT');
         this.countOutcome(job.type, 'deferred');
         console.warn(`Queue job ${job.id} postponed ${pauseSec}s after a provider rate limit${connectionIds.length ? ` on connection ${connectionIds.join(', ')}` : ''}`);
         return true;

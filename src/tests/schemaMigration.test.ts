@@ -288,6 +288,37 @@ test('integrations.fresh_workspace_id is added to an existing database and its r
   });
 });
 
+test('queue_jobs gains the deferral columns on an existing database and its old rows read NULL in them (JFSHD-175)', () => {
+  const columns = (db: AppDatabase) => ((db as any).db.prepare('PRAGMA table_info(queue_jobs)').all() as Array<{ name: string }>).map(c => c.name);
+  const added = ['scheduled_by', 'deferral_reason', 'deferred_at'];
+  const fresh = new AppDatabase(':memory:');
+  try { for (const name of added) assert.ok(columns(fresh).includes(name), `a new database has ${name}`); } finally { fresh.close(); }
+
+  withTempDb(file => {
+    const initial = new AppDatabase(file);
+    initial.pushQueueJob({ id: 'old', type: 'POLL_SYNC', payload: { integrationId: 'r', direction: 'JIRA_TO_FRESH', jiraKey: 'P-1' }, maxAttempts: 5,
+      scheduledAt: '2099-01-01T00:00:00.000Z' });
+    initial.close();
+    // A database from before the deferral columns.
+    const raw = new Database(file);
+    for (const name of added) raw.exec(`ALTER TABLE queue_jobs DROP COLUMN ${name}`);
+    raw.close();
+
+    const migrated = new AppDatabase(file);
+    try {
+      for (const name of added) assert.ok(columns(migrated).includes(name), `${name} is added on open`);
+      const old = (migrated as any).db.prepare('SELECT status, scheduled_by, deferral_reason, deferred_at FROM queue_jobs WHERE id = ?').get('old');
+      assert.deepEqual(old, { status: 'PENDING', scheduled_by: null, deferral_reason: null, deferred_at: null });
+      assert.equal(migrated.getQueueJob('old')!.status, 'PENDING');
+    } finally { migrated.close(); }
+    assert.equal(userVersion(file), 3, 'the schema version does not change');
+
+    const reopened = new AppDatabase(file);
+    try { for (const name of added) assert.ok(columns(reopened).includes(name)); } finally { reopened.close(); }
+    assert.equal(userVersion(file), 3);
+  });
+});
+
 test('technical signature setting migrates legacy rules and persists disabled values', () => {
   withTempDb(file => {
     const initial = new AppDatabase(file);

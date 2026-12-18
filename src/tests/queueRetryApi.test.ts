@@ -75,6 +75,34 @@ test('retry-all requeues FAILED jobs, resets attempts and leaves other statuses 
   } finally { await f.close(); }
 });
 
+test('retrying a FAILED job clears what set its schedule and keeps its last error (JFSHD-175)', async () => {
+  const f = await fixture();
+  try {
+    const raw = (f.db as any).db;
+    const scheduledBy = (id: string) => raw.prepare('SELECT scheduled_by FROM queue_jobs WHERE id = ?').get(id).scheduled_by;
+    const first = seed(f);
+    f.db.enqueuePollingEntities('rule-1', 'JIRA_TO_FRESH', ['ITSM-2']);
+    const second = f.db.claimNextJob()!.id;
+    f.db.failJob(second, 'HTTP 500 boom', 30, 5); // a retry backoff: scheduled_by RETRY
+    assert.equal(scheduledBy(second), 'RETRY');
+    f.db.failJob(second, 'HTTP 500 boom'); // and the last attempt: FAILED, the stale marker may remain
+    // Whatever a failed job carried, the requeue starts with no hold of its own.
+    raw.prepare("UPDATE queue_jobs SET scheduled_by = 'RETRY' WHERE id = ?").run(first);
+    assert.equal(f.db.getQueueJob(first)!.status, 'FAILED');
+
+    const one = await f.app.inject({ method: 'POST', url: `/api/queue/${first}/retry`, headers: admin });
+    assert.deepEqual(one.json(), { requeued: 1, skipped: 0 });
+    assert.equal(scheduledBy(first), null);
+    assert.match(f.db.getQueueJob(first)!.lastError!, /boom/);
+
+    const all = await f.app.inject({ method: 'POST', url: '/api/queue/retry-all', headers: admin });
+    assert.deepEqual(all.json(), { requeued: 1, skipped: 0 });
+    assert.equal(scheduledBy(second), null);
+    assert.equal(f.db.getQueueJob(second)!.lastError, 'HTTP 500 boom');
+    assert.equal(f.db.getQueueJob(second)!.attempts, 0);
+  } finally { await f.close(); }
+});
+
 test('single retry returns 404, 409 and 200', async () => {
   const f = await fixture();
   try {
