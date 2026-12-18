@@ -1648,6 +1648,19 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
   details of each confirmation). The other dashboard suites replace `app.askConfirm` with a recorder, the same seam
   as `app.notify`: `dashboardWriteSafety.test.ts` counts the confirmations in front of every write and declines
   each, `dashboardLinkStatus.test.ts` and `dashboardManualLink.test.ts` leave the page while the dialog is open.
+- **Rule:** every toast (`notify`) is drawn in the one toast region of `index.html`, `<div id="toast-region"
+  x-ref="toastRegion" popover="manual">`. `keepToastsAboveDialogs()` (`src/web/parts/toasts.ts`, called once by
+  `init()`) watches the `open` attribute of every `<dialog>`, moves the region into the topmost modal dialog when one
+  opens, back to its place in `<body>` when the last one closes, and shows it again after each move, so it is the last
+  element of the top layer. A new dialog opened with `showModal()` needs nothing for its toasts; never raise the
+  region's `z-index` instead or give a dialog a toast list of its own.
+- **Why:** a dialog opened with `showModal()` is in the browser's top layer, above any `z-index`, and makes everything
+  outside it inert. Until this rule a toast raised while the rule editor (or any other dialog) was open stayed under
+  the blurred backdrop: hard to read, its Dismiss button could not be clicked and screen readers did not announce it.
+  A popover shown above the dialog but outside it is drawn on top and is still inert (Chrome hit-tests through it), so
+  the region must be inside the dialog.
+- **Check:** `src/tests/browser/dashboardSmoke.test.ts` (an error toast of the open rule editor is the element at its
+  own centre, not covered by the editor's backdrop).
 - **Rule:** the rule editor closes only through `requestCloseWizard(after?)`: the backdrop, the X button, Cancel,
   "Open connections" (which switches tab in `after`) and Esc (`@cancel.prevent`). Only a successful save sets
   `wizardOpen` false directly (and clears `wizardBaseline`). The baseline is `wizardSnapshot()`, taken at the end of

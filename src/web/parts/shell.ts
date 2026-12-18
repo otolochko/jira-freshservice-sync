@@ -175,6 +175,7 @@ export function shellPart(api: ApiClient) {
       this.$watch('connectionModalOpen', (open) => syncDialog('connectionDialog', open));
       this.$watch('migrationDetailsModalOpen', (open) => syncDialog('migrationDetailsDialog', open));
       this.$watch('previewModalOpen', (open) => syncDialog('previewDialog', open));
+      this.keepToastsAboveDialogs();
 
       await Promise.all([
         this.fetchSession(),

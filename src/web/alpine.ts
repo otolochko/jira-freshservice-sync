@@ -15,6 +15,7 @@ export interface DashboardRefs {
   topologyEdges: SVGSVGElement;
   rulesViewList: HTMLButtonElement;
   topologyDetails: HTMLElement;
+  toastRegion: HTMLElement;
 }
 
 /** The Alpine magics the dashboard code uses on its x-data object `T`. */
