@@ -4350,7 +4350,7 @@
                     <input 
                       type="text" 
                       x-model="row.field" 
-                      placeholder="resolution_notes"
+                      :placeholder="wizardFreshPlatform === 'freshdesk' ? 'cf_resolution' : 'resolution_notes'"
                       class="w-full bg-slate-900 border border-slate-700 rounded-lg px-2.5 py-1.5 text-xs text-fg focus:border-blue-500">
                   </div>
 
@@ -4376,7 +4376,7 @@
               </template>
             </div>
 
-            <label class="glass-card rounded-md p-4 flex items-start gap-3 cursor-pointer border border-slate-800 hover:border-slate-700 transition-colors">
+            <label x-show="wizardFreshPlatform !== 'freshdesk'" class="glass-card rounded-md p-4 flex items-start gap-3 cursor-pointer border border-slate-800 hover:border-slate-700 transition-colors">
               <input type="checkbox" x-model="wizardForm.freshBypassMandatoryOnResolve" class="mt-0.5 rounded bg-slate-900 border-slate-700 text-blue-600 focus:ring-0">
               <div>
                 <span class="block text-xs font-semibold text-fg">Bypass mandatory fields</span>

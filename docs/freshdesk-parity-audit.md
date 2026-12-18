@@ -60,7 +60,7 @@ A second change closed five more entries:
   carries the Freshdesk application type and icon, and the fallback field list leaves out the Freshservice-only fields
   on a Freshdesk connection. Example texts and placeholders that name Freshservice are unchanged.
 
-Later changes closed seven more entries:
+Later changes closed eight more entries:
 
 - **F7** and **F20** (attachment size limits, JFSHD-192): a file over a size limit is skipped once, with one `SKIPPED`
   entry and a ledger row, instead of failing on every pass, and a new Jira comment with an inline image over a limit
@@ -68,6 +68,10 @@ Later changes closed seven more entries:
   the files of one note, not of the ticket: 40 MB on Freshservice, 25 MB on the tested Freshdesk account, answered
   with HTTP 400 `invalid_size` (HTTP 413 from about 100 MB on Freshdesk). The own download cap of 25 MiB is unchanged,
   so a Freshservice file of 25-40 MB is still not copied. See Project Pitfalls §44.
+- **F10** (`bypass_mandatory` and `resolution_notes` are Freshservice-only), partly: the rule editor hides the bypass
+  checkbox for a Freshdesk connection, a save from it sends the bypass off there, and the resolve-field placeholder
+  suggests `cf_resolution` instead of `resolution_notes` (JFSHD-202). A `resolution_notes` typed into a resolve row of
+  a Freshdesk rule is still sent top-level and refused, without a warning (see F11). See Project Pitfalls §43.
 - **F12** (no company or product routing): a rule can name a Freshdesk company and product (JFSHD-199). The company only
   matches incoming tickets and is never sent. See Project Pitfalls §43.
 - **F15** (connection test on Freshdesk): the message also reads `agent.contact.email` and `agent.contact.name`, so it
@@ -167,7 +171,7 @@ are `path:line` from the audit data. "Provider fact check" names how the provide
 | F7 | Total attachment size per ticket is 20 MB on Freshdesk and is not handled | Medium | Confirmed | No | Fixed |
 | F8 | Freshdesk discovery orders by `updated_at`, so a ticket changed during a scan can be skipped | Medium | Partly | Partly | Open |
 | F9 | A `department_id:N` migration filter is not refused on a Freshdesk connection | Low | Partly | No | Open |
-| F10 | `bypass_mandatory` is Freshservice-only and `resolution_notes` is a Freshservice-only resolve field | Low | Partly | Partly | Open |
+| F10 | `bypass_mandatory` is Freshservice-only and `resolution_notes` is a Freshservice-only resolve field | Low | Partly | Partly | Partly fixed |
 | F11 | Top-level field classification is not platform-aware | Low | Partly | Partly | Open |
 | F12 | No company or product routing for new Freshdesk tickets | Low | Confirmed | Partly | Fixed |
 | F13 | Freshdesk outbound-email tickets do not accept `subject` or `description` updates | Low | Partly | No | Open |
