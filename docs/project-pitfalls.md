@@ -2270,7 +2270,9 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
   §41, is one: the server never imports `src/cli`); Tailwind does not fail: a `content` path absent from the `css` stage silently drops its classes from the
   image's `public/tailwind.css`.
 - **Check:** the CI docker job (and the release smoke test) builds the image, probes `/api/health` and `/assets/*.js`
-  and runs `node dist/cli/syncHub.js config export` in the container. After changing the Tailwind
+  and runs `node dist/cli/syncHub.js config export` in the container. A local `npm run build:web` or `npm test` sees the
+  whole tree and never misses an input, so after browser code gains an import from outside `src/web` and `src/types`
+  run `docker build --target web .` (JFSHD-201 failed only in the CI docker job). After changing the Tailwind
   `content` paths, compare the image's CSS with a local build:
   `docker run --rm --entrypoint cat <image> /app/public/tailwind.css | cmp - public/tailwind.css` after
   `npm run build:css`.
