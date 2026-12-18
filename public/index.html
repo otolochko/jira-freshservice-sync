@@ -944,17 +944,119 @@
 
           <!-- Failed jobs that belong to none of the items above -->
           <section x-show="inbox.counts.jobs > 0 || inbox.unavailable.includes('jobs')" aria-labelledby="inbox-jobs-heading" class="glass-card rounded-lg border border-slate-800">
-            <div class="px-5 py-3 border-b border-slate-800/80 flex items-baseline justify-between gap-3">
-              <h2 id="inbox-jobs-heading" class="text-base font-semibold text-fg">Failed jobs</h2>
-              <span class="text-slate-400 tabular-nums" x-text="inbox.counts.jobs"></span>
+            <div class="px-5 py-3 border-b border-slate-800/80 flex flex-wrap items-center justify-between gap-x-4 gap-y-2">
+              <div class="flex items-baseline gap-3">
+                <h2 id="inbox-jobs-heading" class="text-base font-semibold text-fg">Failed jobs</h2>
+                <span class="text-slate-400 tabular-nums" x-text="inbox.counts.jobs"></span>
+              </div>
+              <div x-show="inbox.counts.jobs > 0" role="group" aria-label="Failed jobs view" class="inline-flex rounded-md border border-slate-700/80 overflow-hidden">
+                <button type="button" @click="setInboxJobsView('list')" :aria-pressed="inboxJobsView === 'list' ? 'true' : 'false'"
+                  :class="inboxJobsView === 'list' ? 'bg-slate-800 text-fg' : 'text-slate-400 hover:text-slate-200 hover:bg-slate-800/40'"
+                  class="px-3 py-1.5 text-xs font-medium transition-colors cursor-pointer border-r border-slate-700/80">List</button>
+                <button type="button" @click="setInboxJobsView('groups')" :aria-pressed="inboxJobsView === 'groups' ? 'true' : 'false'"
+                  :class="inboxJobsView === 'groups' ? 'bg-slate-800 text-fg' : 'text-slate-400 hover:text-slate-200 hover:bg-slate-800/40'"
+                  class="px-3 py-1.5 text-xs font-medium transition-colors cursor-pointer">By cause</button>
+              </div>
             </div>
             <p x-show="inbox.unavailable.includes('jobs')" class="px-5 py-3 text-rose-300">Could not be checked; see the server log</p>
-            <ul class="divide-y divide-slate-800/60 px-5">
-              <template x-for="job in inbox.items.jobs" :key="job.id">
+
+            <!-- Failed jobs by cause: the filters and the group list, or one open group -->
+            <div x-show="inboxJobsView === 'groups'" class="px-5 py-3 space-y-3">
+              <div x-show="!inboxGroupId" role="group" aria-label="Failed job group filters" class="flex flex-wrap items-center gap-2">
+                <select id="inbox-group-rule" x-model="inboxGroupRule" @change="onInboxGroupFilterChange()" aria-label="Rule" class="max-w-full bg-slate-900 border border-slate-700/80 rounded-md px-2.5 py-1.5 text-xs text-fg focus:border-blue-500 transition-colors">
+                  <option value="">All rules</option>
+                  <template x-for="opt in inboxGroupRuleOptions()" :key="opt.id">
+                    <option :value="opt.id" :selected="opt.id === inboxGroupRule" x-text="opt.name"></option>
+                  </template>
+                </select>
+                <select x-model="inboxGroupDirection" @change="onInboxGroupFilterChange()" aria-label="Direction" class="bg-slate-900 border border-slate-700/80 rounded-md px-2.5 py-1.5 text-xs text-fg focus:border-blue-500 transition-colors">
+                  <option value="">All directions</option>
+                  <option value="JIRA_TO_FRESH" x-text="directionLabel('JIRA_TO_FRESH')"></option>
+                  <option value="FRESH_TO_JIRA" x-text="directionLabel('FRESH_TO_JIRA')"></option>
+                </select>
+                <select x-model="inboxGroupCategory" @change="onInboxGroupFilterChange()" aria-label="Category" class="bg-slate-900 border border-slate-700/80 rounded-md px-2.5 py-1.5 text-xs text-fg focus:border-blue-500 transition-colors">
+                  <option value="">All categories</option>
+                  <template x-for="opt in inboxCategoryOptions()" :key="opt.id">
+                    <option :value="opt.id" :selected="opt.id === inboxGroupCategory" x-text="opt.label"></option>
+                  </template>
+                </select>
+                <button type="button" x-show="inboxGroupFiltersActive" x-cloak @click="clearInboxGroupFilters()" class="px-1.5 py-1 text-xs text-slate-300 hover:text-fg underline decoration-slate-600 underline-offset-2 cursor-pointer">Clear filters</button>
+              </div>
+              <p x-show="!inboxGroupId &amp;&amp; inboxGroupsState === 'ready'" class="text-slate-400 tabular-nums" x-text="inboxGroupsSummary"></p>
+              <div x-show="!inboxGroupId &amp;&amp; inboxGroupsState === 'failed'" x-cloak role="alert" class="flex flex-wrap items-center gap-3 text-rose-300">
+                <span>The failed job groups could not be loaded</span>
+                <button type="button" @click="fetchInbox()" class="font-medium underline hover:text-rose-200 cursor-pointer">Retry</button>
+              </div>
+              <p x-show="!inboxGroupId &amp;&amp; inboxGroupsState === 'unavailable'" class="text-rose-300">Could not group the failed jobs; see the server log</p>
+              <p x-show="!inboxGroupId &amp;&amp; inboxGroupsState === 'loading'" class="text-slate-500">Loading...</p>
+              <p x-show="!inboxGroupId &amp;&amp; inboxGroupsState === 'ready' &amp;&amp; inboxGroups.length === 0" class="text-slate-400" x-text="inboxGroupFiltersActive ? 'No groups match the filters' : 'No failed jobs to group'"></p>
+
+              <div x-show="!!inboxGroupId" class="flex flex-wrap items-center gap-3">
+                <button type="button" id="inbox-groups-back" @click="backToInboxGroups()" class="px-3 py-1.5 rounded-md border border-slate-700/80 text-slate-300 hover:bg-slate-800/40 transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"><i class="icon-arrow-left mr-1.5" aria-hidden="true"></i>All groups</button>
+              </div>
+              <p x-show="!!inboxGroupId &amp;&amp; inboxGroupPage &amp;&amp; inboxGroupPage.group === null" class="text-slate-400">No failed jobs are left in this group</p>
+
+              <ul x-show="inboxGroupRows.length > 0" class="divide-y divide-slate-800/60">
+                <template x-for="group in inboxGroupRows" :key="group.id">
+                  <li class="py-3 flex flex-wrap items-start justify-between gap-x-4 gap-y-2">
+                    <div class="min-w-0 grow basis-64 space-y-1">
+                      <p class="flex flex-wrap items-baseline gap-x-3 gap-y-0.5">
+                        <span class="px-2 py-0.5 rounded-md border border-slate-700 bg-slate-800 text-slate-300 text-[11px]" x-text="inboxCategoryLabel(group.category)"></span>
+                        <span class="text-fg" x-text="inboxGroupRuleLabel(group)"></span>
+                        <span x-show="group.direction" class="text-slate-400" x-text="directionLabel(group.direction || '')"></span>
+                      </p>
+                      <p class="flex flex-wrap items-baseline gap-x-3 gap-y-0.5 text-slate-400 tabular-nums">
+                        <span x-text="inboxGroupCounts(group)"></span>
+                        <span x-text="'Last ' + queueDate(group.lastFailedAt)"></span>
+                        <span x-text="'first ' + queueDate(group.firstFailedAt)"></span>
+                      </p>
+                      <details x-show="!inboxGroupId" class="text-slate-300">
+                        <summary class="truncate cursor-pointer" x-text="group.cause || 'No error text was stored'"></summary>
+                        <p class="mt-1 break-words text-slate-400" x-text="group.cause || 'No error text was stored'"></p>
+                      </details>
+                      <p x-show="!!inboxGroupId" class="break-words text-slate-300" x-text="group.cause || 'No error text was stored'"></p>
+                      <template x-for="hint in errorHintsFor(group.cause, group.integrationId)" :key="hint.code">
+                        <p class="text-slate-400 break-words"><i class="icon-info mr-1" aria-hidden="true"></i><span x-text="hint.text"></span><button type="button" x-show="hint.action" @click="openErrorHint(hint, group.integrationId)" class="ml-2 font-medium text-slate-300 hover:text-fg underline decoration-slate-600 underline-offset-2 cursor-pointer" x-text="hint.action ? hint.action.label : ''"></button></p>
+                      </template>
+                    </div>
+                    <div class="flex items-center gap-2">
+                      <button type="button" x-show="group.integrationId &amp;&amp; !inboxGroupHasHintAction(group)" @click="openInboxRule(group.integrationId)" class="px-3 py-1.5 rounded-md border border-slate-700/80 text-slate-300 hover:bg-slate-800/40 transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed">Edit rule</button>
+                      <button type="button" :id="'inbox-group-show-' + group.id" x-show="!inboxGroupId" @click="openInboxGroup(group.id)" class="px-3 py-1.5 rounded-md border border-slate-700/80 text-slate-300 hover:bg-slate-800/40 transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed">Show jobs</button>
+                    </div>
+                  </li>
+                </template>
+              </ul>
+              <div x-show="!inboxGroupId &amp;&amp; inboxGroupsRangeLabel" class="flex items-center justify-between gap-3 text-slate-400">
+                <span class="tabular-nums" x-text="inboxGroupsRangeLabel"></span>
+                <div class="flex items-center gap-2">
+                  <button type="button" @click="inboxGroupsPage(-1)" :disabled="inboxGroupsOffset === 0 || inboxLoading" class="px-3 py-1.5 rounded-md border border-slate-700/80 text-slate-300 hover:bg-slate-800/40 transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed">Previous</button>
+                  <button type="button" @click="inboxGroupsPage(1)" :disabled="inboxGroupsAtEnd || inboxLoading" class="px-3 py-1.5 rounded-md border border-slate-700/80 text-slate-300 hover:bg-slate-800/40 transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed">Next</button>
+                </div>
+              </div>
+
+              <form x-show="!!inboxGroupId &amp;&amp; !!inboxOpenGroup" @submit.prevent="applyInboxGroupRecord()" class="flex flex-wrap items-center gap-2">
+                <input type="text" x-model="inboxGroupRecord" aria-label="Search by record" placeholder="Jira key or ticket, such as SD-1 or 105" autocomplete="off" spellcheck="false"
+                  class="w-full sm:w-64 bg-slate-900 border border-slate-700/80 rounded-md px-3 py-1.5 text-xs text-fg focus:border-blue-500 transition-colors font-mono placeholder-slate-500">
+                <button type="submit" :disabled="inboxGroupLoading" class="px-3 py-1.5 rounded-md border border-slate-700/80 text-slate-300 hover:bg-slate-800/40 transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed">Search</button>
+                <button type="button" x-show="inboxGroupRecordApplied" @click="clearInboxGroupRecord()" class="px-1.5 py-1 text-xs text-slate-300 hover:text-fg underline decoration-slate-600 underline-offset-2 cursor-pointer">Clear</button>
+              </form>
+              <p x-show="inboxGroupRecordError" role="alert" class="text-rose-300 break-words" x-text="inboxGroupRecordError"></p>
+              <p x-show="!!inboxGroupId &amp;&amp; inboxGroupLoading &amp;&amp; !inboxGroupPage" class="text-slate-500">Loading...</p>
+              <div x-show="!!inboxGroupId &amp;&amp; inboxGroupError" x-cloak role="alert" class="flex flex-wrap items-center gap-3 text-rose-300">
+                <span x-text="inboxGroupPage ? 'Could not refresh; showing the last result' : 'The failed jobs of this group could not be loaded'"></span>
+                <button type="button" @click="fetchInboxGroup()" class="font-medium underline hover:text-rose-200 cursor-pointer">Retry</button>
+              </div>
+              <p x-show="!!inboxGroupId &amp;&amp; inboxGroupPage &amp;&amp; inboxGroupPage.group &amp;&amp; inboxGroupPage.total === 0" class="text-slate-400">No failed job of this group matches the record</p>
+            </div>
+
+            <!-- Failed job rows: the newest jobs (List) or the jobs of the open group (By cause) -->
+            <ul x-show="inboxJobsView === 'list' || !!inboxGroupId" class="divide-y divide-slate-800/60 px-5">
+              <template x-for="job in inboxJobRows" :key="job.id">
                 <li class="py-2 flex flex-wrap items-start justify-between gap-x-4 gap-y-1">
                   <div class="min-w-0 grow basis-64 space-y-0.5">
                     <p class="flex flex-wrap items-baseline gap-x-3 gap-y-0.5">
-                      <span class="status-label status-failed font-mono text-[11px]" x-text="job.jiraKey || (job.freshTicketId ? '#' + job.freshTicketId : job.id)"></span>
+                      <span x-show="!inboxJobUrl(job)" class="status-label status-failed font-mono text-[11px]" x-text="inboxJobLabel(job)"></span>
+                      <a x-show="!!inboxJobUrl(job)" :href="inboxJobUrl(job)" target="_blank" rel="noopener noreferrer" class="status-label status-failed font-mono text-[11px] underline decoration-slate-600 underline-offset-2" x-text="inboxJobLabel(job)"></a>
                       <span x-show="job.integrationId" class="text-slate-400" x-text="job.integrationName || 'Rule no longer exists'"></span>
                       <span class="font-mono text-[11px] text-slate-400" x-text="job.type"></span>
                       <span class="text-slate-400 tabular-nums" x-text="'Attempts ' + job.attempts + '/' + job.maxAttempts"></span>
@@ -970,13 +1072,21 @@
                     <p x-show="job.note" class="text-slate-500" x-text="job.note"></p>
                   </div>
                   <div class="flex items-center gap-2">
+                    <button type="button" x-show="job.jiraKey || job.freshTicketId" @click="openInboxJobLogs(job)" class="px-3 py-1.5 rounded-md border border-slate-700/80 text-slate-300 hover:bg-slate-800/40 transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed">Log</button>
                     <button x-show="job.retryable" type="button" @click="queueJobAction('retry', job.id)" :disabled="failedJobsBusy" class="px-3 py-1.5 rounded-md border border-slate-700/80 text-slate-300 hover:bg-slate-800/40 transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed">Retry</button>
                     <button type="button" @click="queueJobAction('dismiss', job.id)" :disabled="failedJobsBusy" title="A record not linked yet is picked up again only when it changes or by a bulk migration" class="px-3 py-1.5 rounded-md border border-slate-700/80 text-slate-300 hover:bg-slate-800/40 transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed">Dismiss</button>
                   </div>
                 </li>
               </template>
             </ul>
-            <div x-show="inbox.counts.jobs > inbox.items.jobs.length" class="px-5 py-3 border-t border-slate-800/80 flex flex-wrap items-center justify-between gap-3 text-slate-400">
+            <div x-show="!!inboxGroupId &amp;&amp; inboxGroupJobsRangeLabel" class="px-5 py-3 border-t border-slate-800/80 flex items-center justify-between gap-3 text-slate-400">
+              <span class="tabular-nums" x-text="inboxGroupJobsRangeLabel"></span>
+              <div class="flex items-center gap-2">
+                <button type="button" @click="inboxGroupJobsPage(-1)" :disabled="inboxGroupJobsOffset === 0 || inboxGroupLoading" class="px-3 py-1.5 rounded-md border border-slate-700/80 text-slate-300 hover:bg-slate-800/40 transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed">Previous</button>
+                <button type="button" @click="inboxGroupJobsPage(1)" :disabled="inboxGroupJobsAtEnd || inboxGroupLoading" class="px-3 py-1.5 rounded-md border border-slate-700/80 text-slate-300 hover:bg-slate-800/40 transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed">Next</button>
+              </div>
+            </div>
+            <div x-show="inboxJobsView === 'list' &amp;&amp; inbox.counts.jobs > inbox.items.jobs.length" class="px-5 py-3 border-t border-slate-800/80 flex flex-wrap items-center justify-between gap-3 text-slate-400">
               <span x-text="'Showing the first ' + inbox.items.jobs.length + ' of ' + inbox.counts.jobs"></span>
               <button type="button" @click="openInboxTab('queue', 'FAILED')" class="px-3 py-1.5 rounded-md border border-slate-700/80 text-slate-300 hover:bg-slate-800/40 transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed">Open queue</button>
             </div>

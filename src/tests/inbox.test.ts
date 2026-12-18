@@ -4,9 +4,12 @@ import { AppDatabase, pollJobKey, resyncJobKey } from '../db/database.js';
 import { BackupService } from '../db/backup.js';
 import { setMaintenancePaused } from '../db/maintenance.js';
 import { buildHealthReport } from '../services/health/healthReport.js';
-import { INBOX_ITEM_LIMIT, STUCK_AFTER_MS, inboxDetails, inboxSummary } from '../services/health/inbox.js';
+import { INBOX_ITEM_LIMIT, STUCK_AFTER_MS, inboxDetails, inboxDetailsWithJobGroups, inboxJobGroupPage, inboxSummary } from '../services/health/inbox.js';
+import type { InboxJobGroupPageQuery, InboxJobGroupQuery } from '../services/health/inbox.js';
+import { jobGroupId } from '../services/health/inboxCause.js';
+import { freshTicketUrl, jiraIssueUrl } from '../services/sync/linkRow.js';
 import { linkState } from '../services/sync/linkSnapshots.js';
-import type { InboxDetails, IntegrationRule, SyncLinkMetadata } from '../types/index.js';
+import type { InboxDetails, InboxJobGroup, IntegrationRule, SyncLinkMetadata } from '../types/index.js';
 import { addFreshConnection, addJiraConnection } from './helpers/connections.js';
 
 // Rows written with CURRENT_TIMESTAMP are seconds old at NOW; the tests age them with raw SQL.
@@ -453,5 +456,454 @@ test('every health problem has an inbox item', () => {
   assert.deepEqual([...new Set(report.problems.map(problem => problem.area))].sort(), ['backups', 'polling', 'queue', 'rules']);
   for (const problem of report.problems) assert.ok(groups[problem.area]! > 0, problem.area);
   assert.ok(details.total > 0);
+  db.close();
+});
+
+// --- Job groups (JFSHD-172) ---------------------------------------------------------------------
+
+const FIELD_A = 'HTTP 400 Field Validation Error: customfield_10050: Performance Details is required.';
+const FIELD_B = 'HTTP 400 Field Validation Error: customfield_10051: Justification is required.';
+const FIRST_PAGE: InboxJobGroupQuery = { limit: 50, offset: 0 };
+
+/** The Inbox with its job groups, from one evaluation. */
+function grouped(db: AppDatabase, query: Partial<InboxJobGroupQuery> = {}) {
+  const report = buildHealthReport(db, new BackupService(db), undefined, NOW);
+  return { report, details: inboxDetailsWithJobGroups(db, report, NOW, { ...FIRST_PAGE, ...query }) };
+}
+
+function groupPage(db: AppDatabase, groupId: string, query: Partial<InboxJobGroupPageQuery> = {}) {
+  const report = buildHealthReport(db, new BackupService(db), undefined, NOW);
+  return inboxJobGroupPage(db, report, NOW, groupId, { limit: 50, offset: 0, ...query });
+}
+
+/** The standalone FAILED poll job of a record, as the poller leaves it. */
+function failedPoll(db: AppDatabase, id: string, ageSec: number, lastError: string,
+  entity: { direction: 'JIRA_TO_FRESH'; jiraKey: string } | { direction: 'FRESH_TO_JIRA'; freshTicketId: number }, integrationId = 'r1') {
+  const record = entity.direction === 'JIRA_TO_FRESH' ? entity.jiraKey : entity.freshTicketId;
+  addJob(db, { id, ageSec, lastError, key: pollJobKey(integrationId, entity.direction, record), payload: { integrationId, ...entity } });
+}
+
+function groupItems(details: InboxDetails): InboxJobGroup[] {
+  return details.jobGroups!.items;
+}
+
+test('job groups: 344 failed tickets of one rule form two groups that add up to the jobs count and page by 50', () => {
+  const db = setup();
+  const ids = Array.from({ length: 342 }, (_, i) => `a-${String(i).padStart(3, '0')}`);
+  // a-000 is the newest, a-341 the oldest.
+  ids.forEach((id, i) => failedPoll(db, id, 1000 + i, FIELD_A, { direction: 'FRESH_TO_JIRA', freshTicketId: 5000 + i }));
+  failedPoll(db, 'b-1', 10, FIELD_B, { direction: 'FRESH_TO_JIRA', freshTicketId: 9001 });
+  failedPoll(db, 'b-2', 20, FIELD_B, { direction: 'FRESH_TO_JIRA', freshTicketId: 9002 });
+
+  const { report, details } = grouped(db);
+  const summary = inboxSummary(db, report, NOW);
+  assert.equal(details.counts.jobs, 344);
+  assert.equal(details.total, 344);
+  assert.equal(details.total, inboxDetails(db, report, NOW).total);
+  assert.equal(details.total, summary.total);
+  const groups = details.jobGroups!;
+  assert.deepEqual([groups.total, groups.jobs, groups.limit, groups.offset], [2, 344, 50, 0]);
+  assert.equal(groups.jobs, details.counts.jobs);
+  assert.deepEqual(groups.items.map(group => [group.jobs, group.records]), [[342, 342], [2, 2]]);
+  assert.deepEqual(groups.items.map(group => group.cause), [FIELD_A, FIELD_B]);
+  assert.deepEqual(groups.items.map(group => group.category), ['VALIDATION', 'VALIDATION']);
+  assert.deepEqual(groups.items.map(group => [group.integrationId, group.integrationName, group.direction]), Array(2).fill(['r1', 'Rule r1', 'FRESH_TO_JIRA']));
+  assert.deepEqual([groups.items[0]!.firstFailedAt, groups.items[0]!.lastFailedAt], [sqliteTime(-(1000 + 341)), sqliteTime(-1000)]);
+  assert.deepEqual([groups.items[1]!.firstFailedAt, groups.items[1]!.lastFailedAt], [sqliteTime(-20), sqliteTime(-10)]);
+  assert.equal(new Set(groups.items.map(group => group.id)).size, 2);
+
+  const id = groups.items[0]!.id;
+  const first = groupPage(db, id);
+  assert.deepEqual([first.total, first.jobs.length, first.limit, first.offset, first.checkedAt], [342, 50, 50, 0, iso(0)]);
+  assert.deepEqual(first.group, groups.items[0]);
+  const page = groupPage(db, id, { limit: 50, offset: 100 });
+  assert.equal(page.total, 342);
+  assert.deepEqual(page.jobs.map(job => job.id), ids.slice(100, 150));
+  assert.ok(page.jobs.every(job => job.retryable && job.note === null));
+  assert.deepEqual([page.jobs[0]!.freshTicketId, page.jobs[0]!.lastError], [5100, FIELD_A]);
+  const last = groupPage(db, id, { limit: 50, offset: 300 });
+  assert.deepEqual(last.jobs.map(job => job.id), ids.slice(300));
+  assert.equal(last.jobs.length, 42);
+  assert.equal(groupPage(db, id, { limit: 50, offset: 342 }).jobs.length, 0);
+  assertCountedOnce(details, report.queue.failed);
+  db.close();
+});
+
+test('job groups: the same errors of another rule are other groups; the filters and the paging act on the groups', () => {
+  const db = setup();
+  db.saveIntegration(rule('r2', { jiraConnectionId: addJiraConnection(db), freshConnectionId: addFreshConnection(db) }));
+  const AUTH = 'HTTP 401 Authentication/Permission Denied: Unauthorized';
+  let n = 0;
+  const fail = (count: number, integrationId: string, direction: 'JIRA_TO_FRESH' | 'FRESH_TO_JIRA', error: string, ageSec: number) => {
+    for (let i = 0; i < count; i++, n++) {
+      failedPoll(db, `j${n}`, ageSec + i, error, direction === 'JIRA_TO_FRESH' ? { direction, jiraKey: `SD-${n}` } : { direction, freshTicketId: 100 + n }, integrationId);
+    }
+  };
+  fail(3, 'r1', 'FRESH_TO_JIRA', FIELD_A, 100);
+  fail(1, 'r1', 'FRESH_TO_JIRA', FIELD_B, 100);
+  fail(2, 'r1', 'JIRA_TO_FRESH', FIELD_A, 100);
+  fail(2, 'r2', 'FRESH_TO_JIRA', FIELD_A, 50);
+  fail(1, 'r2', 'JIRA_TO_FRESH', AUTH, 100);
+
+  const { report, details } = grouped(db);
+  const all = groupItems(details);
+  assert.deepEqual([details.jobGroups!.total, details.jobGroups!.jobs, details.counts.jobs], [5, 9, 9]);
+  assert.deepEqual(all.map(group => group.jobs), [3, 2, 2, 1, 1]);
+  assert.equal(new Set(all.map(group => group.id)).size, 5);
+  const ofRule = (rule: string, direction: string, cause: string) => all.find(group => group.integrationId === rule && group.direction === direction && group.cause === cause)!;
+  assert.notEqual(ofRule('r1', 'FRESH_TO_JIRA', FIELD_A).id, ofRule('r2', 'FRESH_TO_JIRA', FIELD_A).id);
+  assert.notEqual(ofRule('r1', 'FRESH_TO_JIRA', FIELD_A).id, ofRule('r1', 'JIRA_TO_FRESH', FIELD_A).id);
+  assert.equal(ofRule('r2', 'FRESH_TO_JIRA', FIELD_A).integrationName, 'Rule r2');
+  // Equal sizes: the group that failed last comes first.
+  assert.deepEqual(all.slice(1, 3).map(group => [group.integrationId, group.direction]), [['r2', 'FRESH_TO_JIRA'], ['r1', 'JIRA_TO_FRESH']]);
+
+  const filtered = (query: Partial<InboxJobGroupQuery>) => {
+    const groups = grouped(db, query).details.jobGroups!;
+    return [groups.total, groups.jobs, groups.items.length];
+  };
+  assert.deepEqual(filtered({ integrationId: 'r2' }), [2, 3, 2]);
+  assert.deepEqual(filtered({ integrationId: 'r1' }), [3, 6, 3]);
+  assert.deepEqual(filtered({ integrationId: 'nope' }), [0, 0, 0]);
+  assert.deepEqual(filtered({ direction: 'JIRA_TO_FRESH' }), [2, 3, 2]);
+  assert.deepEqual(filtered({ direction: 'FRESH_TO_JIRA' }), [3, 6, 3]);
+  assert.deepEqual(filtered({ category: 'AUTH' }), [1, 1, 1]);
+  assert.deepEqual(filtered({ category: 'VALIDATION' }), [4, 8, 4]);
+  assert.deepEqual(filtered({ category: 'RATE_LIMIT' }), [0, 0, 0]);
+  assert.deepEqual(filtered({ integrationId: 'r1', direction: 'FRESH_TO_JIRA', category: 'VALIDATION' }), [2, 4, 2]);
+  assert.deepEqual(groupItems(grouped(db, { category: 'AUTH' }).details).map(group => group.integrationId), ['r2']);
+
+  // Paging moves over the groups only: the totals stay.
+  const second = grouped(db, { limit: 1, offset: 1 }).details.jobGroups!;
+  assert.deepEqual([second.total, second.jobs, second.limit, second.offset], [5, 9, 1, 1]);
+  assert.deepEqual(second.items, [all[1]]);
+  assert.deepEqual(grouped(db, { limit: 2, offset: 4 }).details.jobGroups!.items, [all[4]]);
+  assert.deepEqual(grouped(db, { limit: 1, offset: 1, integrationId: 'r1' }).details.jobGroups!.items.map(group => group.id), [groupItems(grouped(db, { integrationId: 'r1' }).details)[1]!.id]);
+  assert.deepEqual(grouped(db, { limit: 5, offset: 9 }).details.jobGroups!.items, []);
+  assertCountedOnce(details, report.queue.failed);
+  db.close();
+});
+
+test('job groups hold exactly the standalone jobs: a pair or creation that owns a failed job never doubles it', () => {
+  const db = setup();
+  addLink(db, 'review', 'SD-1', 1, { creationRecoveryNeedsReview: true });
+  assert.equal(linkState(db.getSyncLinkById('r1', 'review')!), 'NEEDS_REVIEW');
+  addIntent(db, 'JIRA_TO_FRESH', 'SD-2', STUCK_SEC + 1);
+  failedPoll(db, 'pair-job', 50, FIELD_A, { direction: 'JIRA_TO_FRESH', jiraKey: 'SD-1' });
+  failedPoll(db, 'intent-job', 40, FIELD_A, { direction: 'JIRA_TO_FRESH', jiraKey: 'SD-2' });
+
+  let { report, details } = grouped(db);
+  assert.deepEqual(details.counts, { system: 0, rules: 0, polling: 0, intents: 1, links: 1, jobs: 0 });
+  assert.deepEqual([details.items.links[0]!.failedJobs, details.items.intents[0]!.failedJobs], [1, 1]);
+  assert.deepEqual(details.jobGroups, { total: 0, jobs: 0, limit: 50, offset: 0, items: [] });
+  const sharedId = jobGroupId('x', 'r1', 'JIRA_TO_FRESH', FIELD_A);
+  assert.deepEqual(groupPage(db, sharedId), { checkedAt: iso(0), group: null, total: 0, limit: 50, offset: 0, jobs: [] });
+  assertCountedOnce(details, report.queue.failed);
+
+  // A standalone job with the same text is the only member of the group.
+  failedPoll(db, 'free-job', 30, FIELD_A, { direction: 'JIRA_TO_FRESH', jiraKey: 'SD-3' });
+  ({ report, details } = grouped(db));
+  const inbox = inboxDetails(db, report, NOW);
+  const summary = inboxSummary(db, report, NOW);
+  assert.deepEqual([details.counts, details.total, details.unavailable], [inbox.counts, inbox.total, inbox.unavailable]);
+  assert.deepEqual([summary.counts, summary.total], [inbox.counts, inbox.total]);
+  assert.deepEqual(details.counts, { system: 0, rules: 0, polling: 0, intents: 1, links: 1, jobs: 1 });
+  assert.equal(groupItems(details).reduce((sum, group) => sum + group.jobs, 0), details.counts.jobs);
+  assert.deepEqual(groupItems(details).map(group => [group.id, group.jobs, group.records]), [[sharedId, 1, 1]]);
+  assert.deepEqual(groupPage(db, sharedId).jobs.map(job => job.id), ['free-job']);
+  assert.deepEqual(details.items.links[0]!.jobs.map(job => job.id), ['pair-job']);
+  assert.deepEqual(details.items.intents[0]!.jobs.map(job => job.id), ['intent-job']);
+  assertCountedOnce(details, report.queue.failed);
+  db.close();
+});
+
+test('job group page: a manual push and a resync stay unretryable with their notes, a job of a missing rule is another group', () => {
+  const db = setup();
+  addLink(db, 'active', 'SD-6', 6);
+  const payload = { integrationId: 'r1', direction: 'JIRA_TO_FRESH' };
+  addJob(db, { id: 'manual', type: 'MANUAL_SYNC', ageSec: 30, lastError: FIELD_A, payload: { ...payload, jiraKey: 'SD-5' } });
+  addJob(db, { id: 'resync', type: 'RESYNC_LINK', ageSec: 20, lastError: FIELD_A, key: resyncJobKey('r1', 'active'), payload: { ...payload, linkId: 'active', jiraKey: 'SD-6' } });
+  failedPoll(db, 'poll', 10, FIELD_A, { direction: 'JIRA_TO_FRESH', jiraKey: 'SD-7' });
+  failedPoll(db, 'gone', 15, FIELD_A, { direction: 'JIRA_TO_FRESH', jiraKey: 'SD-8' }, 'deleted-rule');
+
+  const { report, details } = grouped(db);
+  assert.equal(details.counts.jobs, 4);
+  assert.deepEqual(groupItems(details).map(group => [group.integrationId, group.integrationName, group.jobs]), [['r1', 'Rule r1', 3], ['deleted-rule', null, 1]]);
+  const [own, missing] = groupItems(details);
+  assert.notEqual(own!.id, missing!.id);
+
+  const page = groupPage(db, own!.id);
+  assert.deepEqual(page.jobs.map(job => [job.id, job.retryable, job.note]), [
+    ['poll', true, null],
+    ['resync', false, 'A resync is not replayed from the Inbox; the next sweep or a new resync runs the pair again'],
+    ['manual', false, 'A manual push is not replayed from the Inbox; push the pair again from its row']
+  ]);
+  const gone = groupPage(db, missing!.id);
+  assert.deepEqual(gone.group, missing);
+  assert.deepEqual(gone.jobs.map(job => [job.id, job.integrationName, job.retryable, job.note]), [['gone', null, false, 'The rule of this job no longer exists']]);
+  assertCountedOnce(details, report.queue.failed);
+  db.close();
+});
+
+test('job groups follow the queue: a retried or dismissed job leaves its group, an emptied group is gone', () => {
+  const db = setup();
+  const ids = ['a', 'b', 'c', 'd', 'e'];
+  ids.forEach((id, i) => failedPoll(db, id, 10 + i, FIELD_A, { direction: 'FRESH_TO_JIRA', freshTicketId: 100 + i }));
+  const id = groupItems(grouped(db).details)[0]!.id;
+  assert.equal(groupPage(db, id).total, 5);
+
+  assert.deepEqual(db.retryFailedJobs(['a', 'b']), { requeued: 2, skipped: 0 });
+  let { details } = grouped(db);
+  assert.deepEqual([details.counts.jobs, groupItems(details).map(group => group.jobs), details.jobGroups!.jobs], [3, [3], 3]);
+  assert.deepEqual(groupPage(db, id).jobs.map(job => job.id), ['c', 'd', 'e']);
+
+  assert.equal(db.deleteFailedJobs(['c']), 1);
+  assert.equal(groupPage(db, id).group!.jobs, 2);
+  assert.deepEqual(db.retryFailedJobs(['d']), { requeued: 1, skipped: 0 });
+  assert.equal(db.deleteFailedJobs(['e']), 1);
+  const empty = groupPage(db, id);
+  assert.deepEqual([empty.group, empty.total, empty.jobs], [null, 0, []]);
+  ({ details } = grouped(db));
+  assert.deepEqual(details.jobGroups, { total: 0, jobs: 0, limit: 50, offset: 0, items: [] });
+  assert.equal(details.counts.jobs, 0);
+
+  // Dismissing every job of a group in one call gives the same.
+  failedPoll(db, 'f', 10, FIELD_B, { direction: 'FRESH_TO_JIRA', freshTicketId: 200 });
+  failedPoll(db, 'g', 20, FIELD_B, { direction: 'FRESH_TO_JIRA', freshTicketId: 201 });
+  const other = groupItems(grouped(db).details)[0]!.id;
+  assert.equal(db.deleteFailedJobs(['f', 'g']), 2);
+  assert.equal(groupPage(db, other).group, null);
+  assert.deepEqual(groupItems(grouped(db).details), []);
+  db.close();
+});
+
+test('job groups: unknown errors group only when identical, a job without error text is a group of its own', () => {
+  const db = setup();
+  const entity = (n: number) => ({ direction: 'JIRA_TO_FRESH', jiraKey: `SD-${n}` }) as const;
+  failedPoll(db, 'u1', 10, 'Something odd happened', entity(1));
+  failedPoll(db, 'u2', 20, 'Something else happened', entity(2));
+  failedPoll(db, 'u3', 30, 'Third thing happened', entity(3));
+  failedPoll(db, 'd1', 40, 'Same thing happened', entity(4));
+  failedPoll(db, 'd2', 50, 'Same thing happened', entity(5));
+  failedPoll(db, 'n1', 60, '  ', entity(6));
+  failedPoll(db, 'n2', 70, 'x', entity(7));
+  raw(db).prepare('UPDATE queue_jobs SET last_error = NULL WHERE id = ?').run('n2');
+
+  const { details } = grouped(db);
+  const groups = groupItems(details);
+  assert.equal(details.counts.jobs, 7);
+  assert.equal(groups.length, 6);
+  assert.deepEqual(groups.map(group => group.jobs), [2, 1, 1, 1, 1, 1]);
+  assert.deepEqual([groups[0]!.cause, groups[0]!.category, groups[0]!.records], ['Same thing happened', 'UNKNOWN', 2]);
+  assert.ok(groups.every(group => group.category === 'UNKNOWN'));
+  assert.deepEqual(groups.filter(group => group.cause === null).length, 2);
+  assert.equal(groups.filter(group => group.cause !== null && group.jobs === 1).length, 3);
+  assert.equal(new Set(groups.map(group => group.id)).size, 6);
+  for (const group of groups.filter(group => group.cause === null)) {
+    const page = groupPage(db, group.id);
+    assert.equal(page.jobs.length, 1);
+    assert.equal(page.jobs[0]!.lastError === null || page.jobs[0]!.lastError!.trim() === '', true);
+  }
+  db.close();
+});
+
+test('job group page: the record filter keeps one Jira issue or Freshworks ticket; a record with two failed rows counts once as a record', () => {
+  const db = setup();
+  // A key can hold several FAILED rows (a retry of an earlier row is a new row).
+  failedPoll(db, 'j1', 10, FIELD_A, { direction: 'JIRA_TO_FRESH', jiraKey: 'SD-1' });
+  failedPoll(db, 'j2a', 20, FIELD_A, { direction: 'JIRA_TO_FRESH', jiraKey: 'SD-2' });
+  failedPoll(db, 'j2b', 30, FIELD_A, { direction: 'JIRA_TO_FRESH', jiraKey: 'SD-2' });
+  failedPoll(db, 'f105a', 10, FIELD_B, { direction: 'FRESH_TO_JIRA', freshTicketId: 105 });
+  failedPoll(db, 'f105b', 20, FIELD_B, { direction: 'FRESH_TO_JIRA', freshTicketId: 105 });
+  failedPoll(db, 'f106', 30, FIELD_B, { direction: 'FRESH_TO_JIRA', freshTicketId: 106 });
+  failedPoll(db, 'f107a', 10, 'HTTP 404 gone', { direction: 'FRESH_TO_JIRA', freshTicketId: 107 });
+  failedPoll(db, 'f107b', 20, 'HTTP 404 gone', { direction: 'FRESH_TO_JIRA', freshTicketId: 107 });
+
+  const { details } = grouped(db);
+  const byCause = (cause: string) => groupItems(details).find(group => group.cause === cause)!;
+  assert.deepEqual([byCause(FIELD_A).jobs, byCause(FIELD_A).records], [3, 2]);
+  assert.deepEqual([byCause(FIELD_B).jobs, byCause(FIELD_B).records], [3, 2]);
+  assert.deepEqual([byCause('HTTP 404 gone').jobs, byCause('HTTP 404 gone').records], [2, 1]);
+
+  const jira = byCause(FIELD_A).id;
+  const sd2 = groupPage(db, jira, { record: { jiraKey: 'SD-2' } });
+  assert.deepEqual([sd2.total, sd2.jobs.map(job => job.id)], [2, ['j2a', 'j2b']]);
+  assert.equal(sd2.group!.jobs, 3);
+  assert.deepEqual(groupPage(db, jira, { record: { jiraKey: 'SD-1' } }).jobs.map(job => job.id), ['j1']);
+  // Matched exactly: neither a prefix nor another case.
+  assert.equal(groupPage(db, jira, { record: { jiraKey: 'SD' } }).total, 0);
+  assert.equal(groupPage(db, jira, { record: { jiraKey: 'sd-2' } }).total, 0);
+  assert.deepEqual(groupPage(db, jira, { record: { jiraKey: 'SD-2' }, limit: 1, offset: 1 }).jobs.map(job => job.id), ['j2b']);
+  const nothing = groupPage(db, jira, { record: { jiraKey: 'SD-99' } });
+  assert.deepEqual([nothing.total, nothing.jobs, nothing.group!.jobs], [0, [], 3]);
+
+  const fresh = byCause(FIELD_B).id;
+  const t105 = groupPage(db, fresh, { record: { freshTicketId: 105 } });
+  assert.deepEqual([t105.total, t105.jobs.map(job => job.id)], [2, ['f105a', 'f105b']]);
+  assert.deepEqual(groupPage(db, fresh, { record: { freshTicketId: 106 } }).jobs.map(job => job.id), ['f106']);
+  assert.equal(groupPage(db, fresh, { record: { freshTicketId: 10 } }).total, 0);
+  // A ticket of another group is not in this one.
+  assert.equal(groupPage(db, fresh, { record: { freshTicketId: 107 } }).total, 0);
+  assert.equal(groupPage(db, jira, { record: { freshTicketId: 105 } }).total, 0);
+  db.close();
+});
+
+test('job groups: the id is stable across evaluations and changes with the rule', () => {
+  const db = setup();
+  db.saveIntegration(rule('r2', { jiraConnectionId: addJiraConnection(db), freshConnectionId: addFreshConnection(db) }));
+  failedPoll(db, 'x1', 10, FIELD_A, { direction: 'FRESH_TO_JIRA', freshTicketId: 1 });
+  failedPoll(db, 'x2', 20, FIELD_A, { direction: 'FRESH_TO_JIRA', freshTicketId: 2 }, 'r2');
+  const first = groupItems(grouped(db).details);
+  const second = groupItems(grouped(db).details);
+  assert.deepEqual(first, second);
+  assert.equal(first.length, 2);
+  assert.notEqual(first[0]!.id, first[1]!.id);
+  assert.match(first[0]!.id, /^[0-9a-f]{24}$/);
+  assert.equal(first.find(group => group.integrationId === 'r1')!.id, jobGroupId('any', 'r1', 'FRESH_TO_JIRA', FIELD_A));
+  // The id does not depend on the record or the job: a new failure of another ticket joins the group.
+  failedPoll(db, 'x3', 5, FIELD_A, { direction: 'FRESH_TO_JIRA', freshTicketId: 3 });
+  assert.deepEqual(groupItems(grouped(db).details).map(group => [group.id, group.jobs]).sort(), first.map(group => [group.id, group.jobs + (group.integrationId === 'r1' ? 1 : 0)]).sort());
+  db.close();
+});
+
+test('the health path never groups: it works while grouping fails, and a grouping failure leaves the counts alone', () => {
+  const db = setup();
+  failedPoll(db, 'x1', 10, FIELD_A, { direction: 'FRESH_TO_JIRA', freshTicketId: 1 });
+  failedPoll(db, 'x2', 20, FIELD_B, { direction: 'FRESH_TO_JIRA', freshTicketId: 2 });
+  const expected = evaluate(db);
+  let calls = 0;
+  db.listFailedJobGroups = () => { calls++; throw new Error('SECRET-GROUPING-ERROR'); };
+
+  const { report, summary, details } = evaluate(db);
+  assert.equal(calls, 0);
+  assert.deepEqual(summary, expected.summary);
+  assert.deepEqual(details, expected.details);
+  assert.ok(!('jobGroups' in details) && !('jobGroups' in summary));
+  assert.equal(details.counts.jobs, 2);
+
+  const errors: unknown[] = [];
+  const withGroups = inboxDetailsWithJobGroups(db, report, NOW, FIRST_PAGE, undefined, error => errors.push(error));
+  assert.equal(calls, 1);
+  assert.equal(errors.length, 1);
+  assert.equal((errors[0] as Error).message, 'SECRET-GROUPING-ERROR');
+  assert.equal(withGroups.jobGroups, null);
+  assert.deepEqual([withGroups.counts, withGroups.total, withGroups.unavailable, withGroups.items], [details.counts, details.total, details.unavailable, details.items]);
+  assert.ok(!JSON.stringify(withGroups).includes('SECRET-GROUPING-ERROR'));
+  // Without a handler the failure is silent.
+  assert.equal(inboxDetailsWithJobGroups(db, report, NOW, FIRST_PAGE).jobGroups, null);
+  db.close();
+});
+
+test('job groups: when the links group is unavailable its pairs\' failed jobs are standalone and the sum still equals the jobs count', () => {
+  const db = setup();
+  addLink(db, 'review', 'SD-1', 1, { creationRecoveryNeedsReview: true });
+  failedPoll(db, 'pair-job', 10, FIELD_A, { direction: 'JIRA_TO_FRESH', jiraKey: 'SD-1' });
+  failedPoll(db, 'free-job', 20, FIELD_A, { direction: 'JIRA_TO_FRESH', jiraKey: 'SD-2' });
+  const healthy = grouped(db);
+  assert.deepEqual([healthy.details.counts.links, healthy.details.counts.jobs, healthy.details.jobGroups!.jobs], [1, 1, 1]);
+
+  db.listFlaggedSyncLinks = () => { throw new Error('SECRET-INTERNAL-ERROR'); };
+  const errors: string[] = [];
+  const report = buildHealthReport(db, new BackupService(db), undefined, NOW);
+  const details = inboxDetailsWithJobGroups(db, report, NOW, FIRST_PAGE, group => errors.push(group));
+  assert.deepEqual(details.unavailable, ['links']);
+  assert.deepEqual(errors, ['links']);
+  assert.deepEqual(details.counts, { system: 0, rules: 0, polling: 0, intents: 0, links: 0, jobs: 2 });
+  assert.equal(details.jobGroups!.jobs, details.counts.jobs);
+  assert.deepEqual(groupItems(details).map(group => group.jobs), [2]);
+  const page = inboxJobGroupPage(db, report, NOW, groupItems(details)[0]!.id, { limit: 50, offset: 0 });
+  assert.deepEqual(page.jobs.map(job => [job.id, job.retryable]), [['pair-job', true], ['free-job', true]]);
+  db.close();
+});
+
+test('jobs carry the browser URL of their record through the rule\'s connections', () => {
+  const db = setup();
+  const jira = db.getConnection('jira-1');
+  const fresh = db.getConnection('fresh-1');
+  const jiraUrl = jiraIssueUrl(jira, 'SD-1');
+  const freshUrl = freshTicketUrl(fresh, 105);
+  assert.equal(jiraUrl, 'https://test.atlassian.net/browse/SD-1');
+  assert.equal(freshUrl, 'https://test.freshservice.com/helpdesk/tickets/105');
+
+  addJob(db, { id: 'both', ageSec: 10, lastError: FIELD_A, payload: { integrationId: 'r1', direction: 'JIRA_TO_FRESH', jiraKey: 'SD-1', freshTicketId: 105 } });
+  addJob(db, { id: 'jira-only', ageSec: 20, lastError: FIELD_A, payload: { integrationId: 'r1', direction: 'JIRA_TO_FRESH', jiraKey: 'SD-1' } });
+  addJob(db, { id: 'fresh-only', ageSec: 30, lastError: FIELD_A, payload: { integrationId: 'r1', direction: 'JIRA_TO_FRESH', freshTicketId: 105 } });
+  addJob(db, { id: 'neither', ageSec: 40, lastError: FIELD_A, payload: { integrationId: 'r1', direction: 'JIRA_TO_FRESH' } });
+  addJob(db, { id: 'gone', ageSec: 50, lastError: FIELD_A, payload: { integrationId: 'deleted-rule', direction: 'JIRA_TO_FRESH', jiraKey: 'SD-1', freshTicketId: 105 } });
+  addLink(db, 'review', 'SD-2', 2, { creationRecoveryNeedsReview: true });
+  addJob(db, { id: 'pair-job', ageSec: 60, lastError: FIELD_A, key: pollJobKey('r1', 'JIRA_TO_FRESH', 'SD-2'),
+    payload: { integrationId: 'r1', direction: 'JIRA_TO_FRESH', jiraKey: 'SD-2', freshTicketId: 2 } });
+  addIntent(db, 'JIRA_TO_FRESH', 'SD-3', STUCK_SEC + 1);
+  addJob(db, { id: 'intent-job', ageSec: 70, lastError: FIELD_A, key: pollJobKey('r1', 'JIRA_TO_FRESH', 'SD-3'),
+    payload: { integrationId: 'r1', direction: 'JIRA_TO_FRESH', jiraKey: 'SD-3' } });
+
+  const { details } = grouped(db);
+  const urls = (job: { id: string; jiraUrl: string | null; freshUrl: string | null }) => [job.id, job.jiraUrl, job.freshUrl];
+  assert.deepEqual(details.items.jobs.map(urls), [
+    ['both', jiraUrl, freshUrl], ['jira-only', jiraUrl, null], ['fresh-only', null, freshUrl], ['neither', null, null], ['gone', null, null]
+  ]);
+  assert.deepEqual(details.items.links[0]!.jobs.map(urls), [['pair-job', 'https://test.atlassian.net/browse/SD-2', freshTicketUrl(fresh, 2)]]);
+  assert.deepEqual(details.items.intents[0]!.jobs.map(urls), [['intent-job', 'https://test.atlassian.net/browse/SD-3', null]]);
+  // The same rows on a group page.
+  const group = groupItems(details).find(item => item.integrationId === 'r1')!;
+  assert.deepEqual(groupPage(db, group.id).jobs.map(urls), [['both', jiraUrl, freshUrl], ['jira-only', jiraUrl, null], ['fresh-only', null, freshUrl], ['neither', null, null]]);
+  db.close();
+});
+
+test('the group page and the grouped list agree when a pair\'s row cannot be built', () => {
+  const db = setup();
+  // A missing-remote error that is not text makes linkRow throw while the rows are built: the links group is unavailable.
+  addLink(db, 'broken', 'SD-1', 1, { missingRemote: { since: iso(-10), error: 123 as any } });
+  failedPoll(db, 'pair-job', 10, FIELD_A, { direction: 'JIRA_TO_FRESH', jiraKey: 'SD-1' });
+  failedPoll(db, 'free-job', 20, FIELD_A, { direction: 'JIRA_TO_FRESH', jiraKey: 'SD-2' });
+
+  const errors: string[] = [];
+  const report = buildHealthReport(db, new BackupService(db), undefined, NOW);
+  const details = inboxDetailsWithJobGroups(db, report, NOW, FIRST_PAGE, group => errors.push(group));
+  assert.deepEqual(details.unavailable, ['links']);
+  assert.deepEqual(errors, ['links']);
+  assert.equal(details.counts.links, 0);
+  assert.equal(details.counts.jobs, 2);
+  assert.deepEqual(groupItems(details).map(group => group.jobs), [2]);
+  assert.equal(details.jobGroups!.jobs, details.counts.jobs);
+
+  const page = inboxJobGroupPage(db, report, NOW, groupItems(details)[0]!.id, { limit: 50, offset: 0 });
+  assert.deepEqual([page.group!.jobs, page.total], [2, 2]);
+  assert.deepEqual(page.jobs.map(job => job.id), ['pair-job', 'free-job']);
+  db.close();
+});
+
+test('one group is read with one call of inbox_job_group per job', () => {
+  const db = setup();
+  for (let i = 0; i < 200; i++) {
+    failedPoll(db, `j${String(i).padStart(3, '0')}`, 10 + i, i % 2 ? FIELD_A : FIELD_B, { direction: 'FRESH_TO_JIRA', freshTicketId: 1000 + i });
+  }
+  let calls = 0;
+  raw(db).function('inbox_job_group', { deterministic: true }, (id: unknown, integrationId: unknown, direction: unknown, lastError: unknown) => {
+    // Four named parameters: better-sqlite3 registers the function by its declared arity, so a rest parameter would add a different one.
+    calls++;
+    return jobGroupId(String(id), typeof integrationId === 'string' ? integrationId : null, typeof direction === 'string' ? direction : null, typeof lastError === 'string' ? lastError : null);
+  });
+  const measure = <T>(read: () => T): [T, number] => {
+    calls = 0;
+    const result = read();
+    return [result, calls];
+  };
+
+  const [groups, listCalls] = measure(() => db.listFailedJobGroups([]));
+  assert.equal(listCalls, 200);
+  assert.deepEqual(groups.map(group => group.jobs), [100, 100]);
+  const id = groups[0]!.groupId;
+
+  const [one, oneCalls] = measure(() => db.listFailedJobGroups([], id));
+  assert.ok(oneCalls <= 201, `${oneCalls} calls`);
+  assert.deepEqual(one, [groups[0]]);
+
+  const [unknown, unknownCalls] = measure(() => db.listFailedJobGroups([], '0'.repeat(24)));
+  assert.deepEqual(unknown, []);
+  assert.ok(unknownCalls <= 201, `${unknownCalls} calls`);
+
+  const [page, pageCalls] = measure(() => db.listFailedJobsInGroup([], id, { limit: 50, offset: 0 }));
+  assert.deepEqual([page.total, page.jobs.length], [100, 50]);
+  assert.ok(pageCalls <= 400, `${pageCalls} calls`);
   db.close();
 });

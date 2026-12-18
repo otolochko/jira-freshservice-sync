@@ -318,6 +318,20 @@ test('dashboard smoke without a token (ALLOW_INSECURE_LOCAL) over the seeded dat
     await d.decline('Cancel');
   });
 
+  await smoke.step(t, 'Inbox: failed jobs by cause, one group opened and closed, then back to the list', async () => {
+    const jobs = main.locator('section[aria-labelledby="inbox-jobs-heading"]');
+    await jobs.getByRole('button', { name: exactName('By cause') }).click();
+    await jobs.getByText('1 failed job in 1 group').waitFor();
+    await jobs.getByText('1 job · 1 record').waitFor();
+    await jobs.getByRole('button', { name: exactName('Show jobs') }).click();
+    await jobs.getByText('SD-4', { exact: true }).filter({ visible: true }).first().waitFor();
+    await jobs.getByRole('button', { name: exactName('Log') }).waitFor();
+    await jobs.getByRole('button', { name: /All groups/ }).click();
+    await jobs.getByRole('button', { name: exactName('Show jobs') }).waitFor();
+    await jobs.getByRole('button', { name: exactName('List') }).click();
+    await jobs.getByText('SD-4', { exact: true }).filter({ visible: true }).first().waitFor();
+  });
+
   await smoke.step(t, 'the rule editor: every stage of an existing and a new rule, field settings, and questions and errors above it', async () => {
     const wizard = d.dialog('wizard-dialog');
     const stages = wizard.getByRole('button', { name: /^\d+\.\s/ });

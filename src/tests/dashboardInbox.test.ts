@@ -29,6 +29,8 @@ function dashboard(overrides: Record<string, unknown> = {}) {
   app.notify = (text: string, type = 'success') => notices.push({ text, type });
   app.askConfirm = async (request: { message: string }) => { confirms.push(request.message); return true; };
   app.linkPushDelay = async () => {};
+  // Alpine's $nextTick; the VM has none. The callback runs at once.
+  app.$nextTick = (callback?: () => void) => { callback?.(); return Promise.resolve(); };
   return { app, context, notices, confirms, intervals };
 }
 
@@ -700,7 +702,10 @@ test('the Inbox markup renders text only, offers Retire for missing records only
   const { app } = dashboard();
   const globals = new Set(['if', 'in', 'String', 'Number', 'Boolean', 'Array', 'Object', 'Math', 'Date', 'JSON']);
   const called = [...names].filter(n => !globals.has(n));
-  for (const name of ['resolveInboxIntent', 'rejectInboxIntent', 'setInboxResolveTarget', 'pushLink', 'unlinkLink', 'retireLink', 'queueJobAction', 'openInboxRule', 'openInboxConnection', 'openInboxTab', 'createBackup', 'copyToClipboard', 'fetchInbox']) {
+  for (const name of ['resolveInboxIntent', 'rejectInboxIntent', 'setInboxResolveTarget', 'pushLink', 'unlinkLink', 'retireLink', 'queueJobAction', 'openInboxRule', 'openInboxConnection', 'openInboxTab', 'createBackup', 'copyToClipboard', 'fetchInbox',
+    'setInboxJobsView', 'onInboxGroupFilterChange', 'clearInboxGroupFilters', 'inboxGroupRuleOptions', 'inboxCategoryOptions', 'inboxCategoryLabel', 'inboxGroupCounts', 'inboxGroupRuleLabel',
+    'inboxGroupHasHintAction', 'inboxGroupsPage', 'openInboxGroup', 'backToInboxGroups', 'fetchInboxGroup', 'inboxGroupJobsPage', 'applyInboxGroupRecord', 'clearInboxGroupRecord',
+    'inboxJobLabel', 'inboxJobUrl', 'openInboxJobLogs', 'errorHintsFor', 'openErrorHint', 'directionLabel', 'queueDate']) {
     assert.ok(called.includes(name), name + ' is used');
   }
   for (const name of called) assert.equal(typeof app[name], 'function', `${name} is not a method of syncApp()`);
@@ -863,4 +868,670 @@ test('Edit connection on a polling item opens the replacement dialog of a connec
     id: 'c-j', unreadable: true, type: 'jira', name: 'Jira A', baseUrl: '', email: '', apiToken: '', serviceAccountId: '', apiGateway: false,
     platform: 'freshservice', domain: '', apiKey: '', serviceAgentId: '', dateTimezone: '',
   });
+});
+
+// --- Failed jobs by cause (JFSHD-172) -----------------------------------------------
+
+const cause = (over: Record<string, unknown> = {}) => ({
+  id: 'g1', integrationId: 'i1', integrationName: 'Rule', direction: 'JIRA_TO_FRESH', category: 'VALIDATION', cause: 'Freshservice rejected <issue>',
+  jobs: 342, records: 341, firstFailedAt: '2026-11-29 10:00:00', lastFailedAt: '2026-11-30 09:00:00', ...over,
+});
+const jobGroups = (items: unknown[], over: Record<string, unknown> = {}) => ({ total: items.length, jobs: 344, limit: 50, offset: 0, items, ...over });
+const failedJob = (id: string, over: Record<string, unknown> = {}) => ({
+  id, type: 'SYNC_ISSUE', attempts: 3, maxAttempts: 3, lastError: 'boom', updatedAt: '2026-11-30 09:00:00', integrationId: 'i1', integrationName: 'Rule',
+  direction: 'JIRA_TO_FRESH', jiraKey: 'SD-1', freshTicketId: null, jiraUrl: null, freshUrl: null, retryable: true, note: null, ...over,
+});
+const groupPage = (over: Record<string, unknown> = {}) => ({
+  checkedAt: '2026-11-30T10:00:00.000Z', group: cause(), total: 2, limit: 50, offset: 0, jobs: [failedJob('j1'), failedJob('j2')], ...over,
+});
+
+/** A dashboard on the Inbox whose requests are recorded and answered by `reply(url)`. */
+function groupsDashboard(reply: (url: string) => unknown, view: 'list' | 'groups' = 'groups') {
+  const d = dashboard({ localStorage: { getItem: (key: string) => (key === 'syncHub.inboxJobsView' ? view : null), setItem: () => {} } });
+  const urls: string[] = [];
+  d.context.apiRequest = async (url: string) => { urls.push(url); return reply(url); };
+  d.app.tab = 'inbox';
+  return { ...d, urls };
+}
+
+test('the Failed jobs view is read from and written to syncHub.inboxJobsView; only "groups" selects the groups', async () => {
+  for (const [stored, expected] of [[null, 'list'], ['', 'list'], ['list', 'list'], ['Groups', 'list'], ['groups', 'groups']] as const) {
+    const { app } = dashboard({ localStorage: { getItem: (key: string) => (key === 'syncHub.inboxJobsView' ? stored : null), setItem: () => {} } });
+    assert.equal(app.inboxJobsView, expected, String(stored));
+  }
+  const { app } = dashboard({ localStorage: { getItem: () => { throw new Error('denied'); }, setItem: () => { throw new Error('denied'); } } });
+  assert.equal(app.inboxJobsView, 'list');
+
+  const writes: Array<[string, string]> = [];
+  const d = groupsDashboard(() => jsonRes(details({ jobGroups: jobGroups([cause()]) })), 'list');
+  d.context.localStorage.setItem = (key: string, value: string) => { writes.push([key, value]); };
+  d.app.inboxGroupsOffset = 100;
+  d.app.setInboxJobsView('list');
+  await settle();
+  assert.deepEqual(d.urls, [], 'the same view changes nothing');
+  d.app.setInboxJobsView('groups');
+  await settle();
+  assert.deepEqual(writes, [['syncHub.inboxJobsView', 'groups']]);
+  assert.deepEqual(d.urls, ['/api/inbox?view=groups&limit=50&offset=0']);
+  d.app.setInboxJobsView('list');
+  await settle();
+  assert.deepEqual(d.urls.at(-1), '/api/inbox');
+  assert.deepEqual(writes.at(-1), ['syncHub.inboxJobsView', 'list']);
+  // A storage that refuses writes does not stop the switch.
+  d.context.localStorage.setItem = () => { throw new Error('denied'); };
+  d.app.setInboxJobsView('groups');
+  assert.equal(d.app.inboxJobsView, 'groups');
+});
+
+test('switching the view closes the open group and starts at the first page', async () => {
+  const d = groupsDashboard(() => jsonRes(details({ jobGroups: jobGroups([cause()]) })), 'list');
+  d.app.inboxGroupId = 'g1';
+  d.app.inboxGroupPage = groupPage();
+  d.app.inboxGroupsOffset = 50;
+  d.app.setInboxJobsView('groups');
+  assert.equal(d.app.inboxGroupId, null);
+  assert.equal(d.app.inboxGroupPage, null);
+  assert.equal(d.app.inboxGroupsOffset, 0);
+});
+
+test('the groups request carries limit and offset and only the filters that are set, encoded', async () => {
+  const d = groupsDashboard(() => jsonRes(details({ jobGroups: jobGroups([cause()]) })));
+  await d.app.fetchInbox();
+  assert.deepEqual(d.urls, ['/api/inbox?view=groups&limit=50&offset=0']);
+  d.app.inboxGroupRule = 'rule 1/a';
+  d.app.inboxGroupCategory = 'NOT_FOUND';
+  d.app.inboxGroupsOffset = 100;
+  await d.app.fetchInbox();
+  assert.equal(d.urls.at(-1), '/api/inbox?view=groups&limit=50&offset=100&integrationId=rule%201%2Fa&category=NOT_FOUND');
+  d.app.inboxGroupDirection = 'FRESH_TO_JIRA';
+  await d.app.fetchInbox();
+  assert.equal(d.urls.at(-1), '/api/inbox?view=groups&limit=50&offset=100&integrationId=rule%201%2Fa&direction=FRESH_TO_JIRA&category=NOT_FOUND');
+  assert.equal(d.app.inboxGroupFiltersActive, true);
+  d.app.inboxJobsView = 'list';
+  await d.app.fetchInbox();
+  assert.equal(d.urls.at(-1), '/api/inbox', 'the list view sends no query');
+});
+
+test('a group filter change resets the offset and closes the open group; Clear filters empties them', async () => {
+  const d = groupsDashboard(() => jsonRes(details({ jobGroups: jobGroups([cause()]) })));
+  d.app.inboxGroupsOffset = 50;
+  d.app.inboxGroupId = 'g1';
+  d.app.inboxGroupPage = groupPage();
+  d.app.inboxGroupDirection = 'JIRA_TO_FRESH';
+  d.app.onInboxGroupFilterChange();
+  await settle();
+  assert.equal(d.app.inboxGroupsOffset, 0);
+  assert.equal(d.app.inboxGroupId, null);
+  assert.equal(d.urls.at(-1), '/api/inbox?view=groups&limit=50&offset=0&direction=JIRA_TO_FRESH');
+  d.app.inboxGroupRule = 'i1';
+  d.app.inboxGroupCategory = 'AUTH';
+  d.app.clearInboxGroupFilters();
+  await settle();
+  assert.equal(d.app.inboxGroupFiltersActive, false);
+  assert.equal(d.urls.at(-1), '/api/inbox?view=groups&limit=50&offset=0');
+});
+
+test('the group list pages through the groups and clamps a page the groups moved away from, once', async () => {
+  let total = 120;
+  const d = groupsDashboard(url => {
+    const offset = Number(/offset=(\d+)/.exec(url)![1]);
+    return jsonRes(details({ jobGroups: jobGroups(offset < total ? [cause()] : [], { total, offset }) }));
+  });
+  await d.app.fetchInbox();
+  assert.equal(d.app.inboxGroupsRangeLabel, '1–50 of 120');
+  assert.equal(d.app.inboxGroupsAtEnd, false);
+  d.app.inboxGroupsPage(-1);
+  assert.equal(d.app.inboxGroupsOffset, 0, 'no page before the first');
+  d.app.inboxGroupsPage(1);
+  d.app.inboxGroupsPage(1);
+  await settle();
+  assert.equal(d.app.inboxGroupsOffset, 100);
+  assert.equal(d.app.inboxGroupsRangeLabel, '101–120 of 120');
+  assert.equal(d.app.inboxGroupsAtEnd, true);
+  const before = d.urls.length;
+  d.app.inboxGroupsPage(1);
+  assert.equal(d.urls.length, before, 'no page after the last');
+
+  total = 60;
+  await d.app.fetchInbox();
+  assert.deepEqual(d.urls.slice(before), ['/api/inbox?view=groups&limit=50&offset=100', '/api/inbox?view=groups&limit=50&offset=50']);
+  assert.equal(d.app.inboxGroupsOffset, 50);
+  assert.equal(d.app.inboxGroups.length, 1);
+
+  // An answer that stays empty is not requested again and again.
+  total = 0;
+  d.app.inboxGroupsOffset = 50;
+  const empty = d.urls.length;
+  await d.app.fetchInbox();
+  assert.equal(d.urls.length, empty + 1, 'no groups at all: nothing to clamp to');
+  assert.equal(d.app.inboxGroupsRangeLabel, '');
+});
+
+test('the groups state tells loading, unavailable and ready apart, and the summary and counts use singular forms', () => {
+  const { app } = dashboard();
+  assert.equal(app.inboxGroupsState, 'loading');
+  assert.equal(app.inboxGroupsSummary, '');
+  app.inbox = details();
+  assert.equal(app.inboxGroupsState, 'loading', 'a list-view answer still shown while the groups load');
+  app.inbox = details({ jobGroups: null });
+  assert.equal(app.inboxGroupsState, 'unavailable');
+  assert.deepEqual(plain(app.inboxGroups), []);
+  app.inbox = details({ jobGroups: jobGroups([cause()], { total: 2, jobs: 344 }) });
+  assert.equal(app.inboxGroupsState, 'ready');
+  assert.equal(app.inboxGroupsSummary, '344 failed jobs in 2 groups');
+  app.inbox = details({ jobGroups: jobGroups([cause()], { total: 1, jobs: 1 }) });
+  assert.equal(app.inboxGroupsSummary, '1 failed job in 1 group');
+  assert.equal(app.inboxGroupCounts(cause()), '342 jobs · 341 records');
+  assert.equal(app.inboxGroupCounts(cause({ jobs: 1, records: 1 })), '1 job · 1 record');
+  assert.equal(app.inboxGroupCounts(cause({ jobs: 2, records: 1 })), '2 jobs · 1 record');
+});
+
+test('inboxCategoryLabel names all eight categories and the filter offers them', () => {
+  const { app } = dashboard();
+  const labels = { VALIDATION: 'Validation', AUTH: 'Authentication', NOT_FOUND: 'Not found', RATE_LIMIT: 'Rate limit', UPSTREAM_OUTAGE: 'Provider outage', NETWORK_ERROR: 'Network', CONFLICT: 'Conflict', UNKNOWN: 'Other' };
+  for (const [category, label] of Object.entries(labels)) assert.equal(app.inboxCategoryLabel(category), label);
+  assert.deepEqual(plain(app.inboxCategoryOptions()).map((o: any) => [o.id, o.label]), Object.entries(labels));
+});
+
+test('the group rule filter lists the rules and keeps a deleted rule selected', () => {
+  const { app } = dashboard();
+  app.integrations = [{ id: 'i1', name: 'Rule' }];
+  app.invalidIntegrations = [{ id: 'i2', name: '' }];
+  assert.deepEqual(plain(app.inboxGroupRuleOptions()), [{ id: 'i1', name: 'Rule' }, { id: 'i2', name: 'Unnamed rule' }]);
+  app.inboxGroupRule = 'gone';
+  assert.deepEqual(plain(app.inboxGroupRuleOptions()).at(-1), { id: 'gone', name: 'Deleted rule' });
+  assert.equal(app.inboxGroupRuleLabel(cause()), 'Rule');
+  assert.equal(app.inboxGroupRuleLabel(cause({ integrationName: null })), 'Rule no longer exists');
+  assert.equal(app.inboxGroupRuleLabel(cause({ integrationName: null, integrationId: null })), 'No rule');
+});
+
+test('openInboxGroup requests the first page of the group, with the record only when one is applied', async () => {
+  const d = groupsDashboard(() => jsonRes(groupPage()));
+  d.app.openInboxGroup('g 1/x');
+  await settle();
+  assert.deepEqual(d.urls, ['/api/inbox/job-groups/g%201%2Fx?limit=50&offset=0']);
+  assert.equal(d.app.inboxGroupId, 'g 1/x');
+  assert.equal(d.app.inboxGroupPage.total, 2);
+  assert.equal(d.app.inboxGroupLoading, false);
+  assert.equal(d.app.inboxGroupError, false);
+
+  d.app.inboxGroupRecord = '  SD-1 ';
+  d.app.inboxGroupJobsOffset = 50;
+  d.app.applyInboxGroupRecord();
+  await settle();
+  assert.equal(d.app.inboxGroupRecord, 'SD-1');
+  assert.equal(d.urls.at(-1), '/api/inbox/job-groups/g%201%2Fx?limit=50&offset=0&record=SD-1');
+  d.app.inboxGroupRecord = '#105';
+  d.app.applyInboxGroupRecord();
+  await settle();
+  assert.equal(d.urls.at(-1), '/api/inbox/job-groups/g%201%2Fx?limit=50&offset=0&record=%23105');
+  d.app.clearInboxGroupRecord();
+  await settle();
+  assert.equal(d.app.inboxGroupRecord, '');
+  assert.equal(d.app.inboxGroupRecordApplied, '');
+  assert.equal(d.urls.at(-1), '/api/inbox/job-groups/g%201%2Fx?limit=50&offset=0');
+  // Another group starts clean.
+  d.app.inboxGroupRecord = 'SD-9';
+  d.app.applyInboxGroupRecord();
+  d.app.openInboxGroup('g2');
+  assert.equal(d.app.inboxGroupRecordApplied, '');
+  assert.equal(d.app.inboxGroupPage, null);
+});
+
+test('the drill-down pages through the jobs and clamps an empty page once', async () => {
+  let total = 120;
+  const d = groupsDashboard(url => {
+    const offset = Number(/offset=(\d+)/.exec(url)![1]);
+    return jsonRes(groupPage({ total, offset, jobs: offset < total ? [failedJob('j' + offset)] : [] }));
+  });
+  d.app.openInboxGroup('g1');
+  await settle();
+  assert.equal(d.app.inboxGroupJobsRangeLabel, '1–50 of 120');
+  assert.equal(d.app.inboxGroupJobsAtEnd, false);
+  d.app.inboxGroupJobsPage(-1);
+  assert.equal(d.app.inboxGroupJobsOffset, 0);
+  d.app.inboxGroupJobsPage(1);
+  d.app.inboxGroupJobsPage(1);
+  await settle();
+  assert.equal(d.app.inboxGroupJobsOffset, 100);
+  assert.equal(d.app.inboxGroupJobsRangeLabel, '101–120 of 120');
+  assert.equal(d.app.inboxGroupJobsAtEnd, true);
+  const before = d.urls.length;
+  d.app.inboxGroupJobsPage(1);
+  assert.equal(d.urls.length, before);
+
+  total = 60;
+  await d.app.fetchInboxGroup();
+  assert.deepEqual(d.urls.slice(before), ['/api/inbox/job-groups/g1?limit=50&offset=100', '/api/inbox/job-groups/g1?limit=50&offset=50']);
+  assert.equal(d.app.inboxGroupJobsOffset, 50);
+  assert.equal(d.app.inboxGroupJobsRangeLabel, '51–60 of 60');
+});
+
+test('a group answer that is superseded, from a closed group, after leaving the page or a 401 is ignored', async () => {
+  const d = groupsDashboard(() => jsonRes({}));
+  const pending: Array<(res: unknown) => void> = [];
+  d.context.apiRequest = () => new Promise(resolve => pending.push(resolve));
+  d.app.inboxGroupId = 'g1';
+  const first = d.app.fetchInboxGroup();
+  const second = d.app.fetchInboxGroup();
+  pending[1](jsonRes(groupPage({ total: 2 })));
+  await second;
+  pending[0](jsonRes(groupPage({ total: 9 })));
+  await first;
+  assert.equal(d.app.inboxGroupPage.total, 2);
+  assert.equal(d.app.inboxGroupLoading, false);
+
+  const third = d.app.fetchInboxGroup();
+  d.app.closeInboxGroup();
+  pending[2](jsonRes(groupPage({ total: 5 })));
+  await third;
+  assert.equal(d.app.inboxGroupPage, null);
+  assert.equal(d.app.inboxGroupLoading, false);
+
+  d.app.inboxGroupId = 'g1';
+  const fourth = d.app.fetchInboxGroup();
+  assert.equal(d.app.inboxGroupLoading, true);
+  d.app.leaveInboxPage();
+  assert.equal(d.app.inboxGroupLoading, false);
+  pending[3](jsonRes(groupPage({ total: 7 })));
+  await fourth;
+  assert.equal(d.app.inboxGroupPage, null, 'leaving the Inbox drops the answer in flight');
+
+  const fifth = d.app.fetchInboxGroup();
+  pending[4](jsonRes({}, false, 401));
+  await fifth;
+  assert.equal(d.app.inboxGroupPage, null);
+  assert.equal(d.app.inboxGroupError, false);
+  assert.equal(d.app.inboxGroupLoading, false);
+});
+
+test('a failed group load keeps the last page and sets the error; a later success clears it', async () => {
+  let reply: unknown = jsonRes(groupPage({ total: 2 }));
+  const d = groupsDashboard(() => reply);
+  d.app.openInboxGroup('g1');
+  await settle();
+  for (const failed of [jsonRes({ error: 'Invalid group' }, false, 400), jsonRes({}), Promise.reject(new Error('network down'))]) {
+    reply = failed;
+    await d.app.fetchInboxGroup();
+    assert.equal(d.app.inboxGroupPage.total, 2);
+    assert.equal(d.app.inboxGroupError, true);
+    assert.equal(d.app.inboxGroupLoading, false);
+  }
+  reply = jsonRes(groupPage({ total: 3 }));
+  await d.app.fetchInboxGroup();
+  assert.equal(d.app.inboxGroupPage.total, 3);
+  assert.equal(d.app.inboxGroupError, false);
+});
+
+test('a successful Inbox load in the By cause view refreshes the open group, and the list view and a closed group do not', async () => {
+  const d = groupsDashboard(url => (url.startsWith('/api/inbox/job-groups/') ? jsonRes(groupPage()) : jsonRes(details({ jobGroups: jobGroups([cause()]) }))));
+  await d.app.fetchInbox();
+  assert.deepEqual(d.urls, ['/api/inbox?view=groups&limit=50&offset=0'], 'no open group');
+  d.app.inboxGroupId = 'g1';
+  await d.app.fetchInbox();
+  await settle();
+  assert.deepEqual(d.urls.slice(1), ['/api/inbox?view=groups&limit=50&offset=0', '/api/inbox/job-groups/g1?limit=50&offset=0']);
+  assert.equal(d.app.inboxGroupPage.total, 2);
+
+  d.app.inboxJobsView = 'list';
+  d.urls.length = 0;
+  await d.app.fetchInbox();
+  await settle();
+  assert.deepEqual(d.urls, ['/api/inbox']);
+
+  // A failed Inbox load leaves the open group alone.
+  d.app.inboxJobsView = 'groups';
+  d.context.apiRequest = async (url: string) => { d.urls.push(url); return jsonRes({}, false, 503); };
+  d.urls.length = 0;
+  await d.app.fetchInbox();
+  await settle();
+  assert.deepEqual(d.urls, ['/api/inbox?view=groups&limit=50&offset=0']);
+});
+
+test('openInboxPage resets the groups and keeps the view; leaveInboxPage drops a group request in flight', () => {
+  const { app } = dashboard({ localStorage: { getItem: (key: string) => (key === 'syncHub.inboxJobsView' ? 'groups' : null), setItem: () => {} } });
+  countLoaders(app);
+  app.inboxGroupRule = 'i1';
+  app.inboxGroupDirection = 'FRESH_TO_JIRA';
+  app.inboxGroupCategory = 'AUTH';
+  app.inboxGroupsOffset = 100;
+  app.inboxGroupId = 'g1';
+  app.inboxGroupPage = groupPage();
+  app.inboxGroupJobsOffset = 50;
+  app.inboxGroupRecordApplied = 'SD-1';
+  app.openInboxPage();
+  assert.equal(app.inboxJobsView, 'groups');
+  assert.equal(app.inboxGroupRule, '');
+  assert.equal(app.inboxGroupDirection, '');
+  assert.equal(app.inboxGroupCategory, '');
+  assert.equal(app.inboxGroupsOffset, 0);
+  assert.equal(app.inboxGroupId, null);
+  assert.equal(app.inboxGroupPage, null);
+  assert.equal(app.inboxGroupJobsOffset, 0);
+  assert.equal(app.inboxGroupRecordApplied, '');
+
+  const seq = app.inboxGroupSeq;
+  app.inboxGroupLoading = true;
+  app.leaveInboxPage();
+  assert.equal(app.inboxGroupSeq, seq + 1);
+  assert.equal(app.inboxGroupLoading, false);
+});
+
+test('inboxJobRows is the newest jobs in the list view and the open group\'s page in the By cause view', () => {
+  const { app } = dashboard();
+  assert.deepEqual(plain(app.inboxJobRows), []);
+  app.inbox = details({ items: { ...details().items, jobs: [failedJob('flat')] } });
+  assert.deepEqual(plain(app.inboxJobRows).map((j: any) => j.id), ['flat']);
+  app.inboxJobsView = 'groups';
+  assert.deepEqual(plain(app.inboxJobRows), [], 'no open group');
+  app.inboxGroupPage = groupPage();
+  assert.deepEqual(plain(app.inboxJobRows).map((j: any) => j.id), ['j1', 'j2']);
+  app.inboxJobsView = 'list';
+  assert.deepEqual(plain(app.inboxJobRows).map((j: any) => j.id), ['flat']);
+});
+
+test('inboxOpenGroup is the group of the list before its page loads and the page\'s group after', () => {
+  const { app } = dashboard();
+  assert.equal(app.inboxOpenGroup, null);
+  app.inbox = details({ jobGroups: jobGroups([cause(), cause({ id: 'g2', jobs: 2 })]) });
+  app.inboxGroupId = 'g2';
+  assert.equal(app.inboxOpenGroup.jobs, 2);
+  assert.deepEqual(plain(app.inboxGroupRows).map((g: any) => g.id), ['g2']);
+  app.inboxGroupPage = groupPage({ group: cause({ id: 'g2', jobs: 1 }) });
+  assert.equal(app.inboxOpenGroup.jobs, 1);
+  app.inboxGroupPage = groupPage({ group: null });
+  assert.equal(app.inboxOpenGroup, null, 'the group has no failed job any more');
+  assert.deepEqual(plain(app.inboxGroupRows), []);
+  app.inboxGroupId = 'missing';
+  app.inboxGroupPage = null;
+  assert.equal(app.inboxOpenGroup, null);
+  app.inboxGroupId = null;
+  assert.deepEqual(plain(app.inboxGroupRows).map((g: any) => g.id), ['g1', 'g2']);
+});
+
+test('a group offers the jump of its hint, otherwise Edit rule', () => {
+  const { app } = dashboard();
+  app.integrations = [{ id: 'i1', name: 'Rule', enabled: true, jiraProjectKey: 'SD', jiraConnectionId: 'cj', freshConnectionId: 'cf', direction: 'BIDIRECTIONAL', conflictResolution: 'LAST_WINS', freshBypassMandatoryOnResolve: false }];
+  app.connections = [{ id: 'cj', type: 'jira', name: 'Jira', usedBy: [], config: { baseUrl: 'https://example.atlassian.net', email: 'sync@example.com' } }, { id: 'cf', type: 'fresh', name: 'Fresh', usedBy: [], config: { platform: 'freshservice', domain: 'example.freshservice.com' } }];
+  const validation = 'HTTP 400 Field Validation Error: business_rules: Resolution Note is required; Validation failed';
+  assert.ok(app.errorHintFor(validation, 'i1').action, 'the hint has a button');
+  assert.equal(app.inboxGroupHasHintAction(cause({ cause: validation })), true);
+  assert.equal(app.inboxGroupHasHintAction(cause({ cause: null })), false);
+  assert.equal(app.inboxGroupHasHintAction(cause({ cause: 'Something nobody has a hint for' })), false);
+});
+
+test('openInboxJobLogs filters the Activity logs to the record of the job under its rule', () => {
+  const { app } = dashboard();
+  const filters: unknown[] = [];
+  app.setLogFilters = (f: unknown) => filters.push(f);
+  app.tab = 'inbox';
+  app.openInboxJobLogs(failedJob('j1'));
+  assert.equal(app.tab, 'logs');
+  app.tab = 'inbox';
+  app.openInboxJobLogs(failedJob('j2', { jiraKey: null, freshTicketId: 105, integrationId: null }));
+  assert.equal(app.tab, 'logs');
+  assert.deepEqual(plain(filters), [
+    { status: 'ALL', search: 'SD-1', integrationId: 'i1', triggerSource: '', direction: '', from: '', to: '' },
+    { status: 'ALL', search: '#105', integrationId: '', triggerSource: '', direction: '', from: '', to: '' },
+  ]);
+  // The real filter state follows.
+  const real = dashboard().app;
+  real.openInboxJobLogs(failedJob('j3'));
+  assert.equal(real.logSearch, 'SD-1');
+  assert.equal(real.logIntegrationId, 'i1');
+});
+
+test('a job names its record and links it only through an http(s) URL', () => {
+  const { app } = dashboard();
+  assert.equal(app.inboxJobLabel(failedJob('j1')), 'SD-1');
+  assert.equal(app.inboxJobLabel(failedJob('j2', { jiraKey: null, freshTicketId: 105 })), '#105');
+  assert.equal(app.inboxJobLabel(failedJob('j3', { jiraKey: null })), 'j3');
+  assert.equal(app.inboxJobUrl(failedJob('j1')), '');
+  assert.equal(app.inboxJobUrl(failedJob('j1', { jiraUrl: 'https://jira.example/browse/SD-1' })), 'https://jira.example/browse/SD-1');
+  assert.equal(app.inboxJobUrl(failedJob('j2', { jiraKey: null, freshTicketId: 105, freshUrl: 'https://x.freshservice.com/a/tickets/105' })), 'https://x.freshservice.com/a/tickets/105');
+  assert.equal(app.inboxJobUrl(failedJob('j2', { jiraKey: null, freshTicketId: 105, jiraUrl: 'https://jira.example/browse/SD-1' })), '', 'the URL of the record the label shows');
+  assert.equal(app.inboxJobUrl(failedJob('j1', { jiraUrl: 'javascript:alert(1)' })), '');
+});
+
+test('Retry and Dismiss from an open group reload the Inbox, and through it the group, and health', async () => {
+  for (const action of ['retry', 'dismiss']) {
+    const d = groupsDashboard(url => (url.startsWith('/api/inbox/job-groups/') ? jsonRes(groupPage()) : url.startsWith('/api/inbox') ? jsonRes(details({ jobGroups: jobGroups([cause()]) })) : jsonRes({ requeued: 1, skipped: 0, deleted: 1 })));
+    const calls = countLoaders(d.app);
+    d.app.inboxGroupId = 'g1';
+    await d.app.queueJobAction(action, 'j1');
+    assert.deepEqual(plain(calls), { fetchStats: 1, fetchInbox: 1, fetchHealth: 1 });
+  }
+  // With the real loader the open group is requested again.
+  const d = groupsDashboard(url => (url.startsWith('/api/queue') ? jsonRes({ requeued: 1, skipped: 0 }) : url.startsWith('/api/inbox/job-groups/') ? jsonRes(groupPage()) : jsonRes(details({ jobGroups: jobGroups([cause()]) }))));
+  d.app.fetchStats = async () => {};
+  d.app.fetchHealth = async () => {};
+  d.app.inboxGroupId = 'g1';
+  await d.app.queueJobAction('retry', 'j1');
+  await settle();
+  assert.deepEqual(d.urls, ['/api/queue/j1/retry', '/api/inbox?view=groups&limit=50&offset=0', '/api/inbox/job-groups/g1?limit=50&offset=0']);
+});
+
+// --- Failed jobs by cause: markup -------------------------------------------------------
+
+const jobsSection = block.slice(block.indexOf('aria-labelledby="inbox-jobs-heading"'), block.indexOf('</section>', block.indexOf('aria-labelledby="inbox-jobs-heading"')));
+
+test('the job rows are one list over inboxJobRows, with Retry only where the server allows it and no group-level action', () => {
+  assert.equal((jobsSection.match(/<template x-for="job in /g) || []).length, 1);
+  assert.equal((jobsSection.match(/<template x-for="job in inboxJobRows" :key="job\.id">/g) || []).length, 1);
+  assert.doesNotMatch(jobsSection, /inbox\.items\.jobs\b(?!\.length)/, 'the flat list is read through inboxJobRows');
+  const retries = [...jobsSection.matchAll(/<button[^>]*@click="queueJobAction\('retry'[^>]*>/g)].map(m => m[0]);
+  assert.equal(retries.length, 1);
+  assert.match(retries[0], /x-show="job\.retryable"/);
+  const actions = [...jobsSection.matchAll(/queueJobAction\(([^)]*)\)/g)].map(m => m[1]);
+  assert.deepEqual(actions, ["'retry', job.id", "'dismiss', job.id"], 'there is no retry or dismiss of a whole group');
+  assert.equal(/group\.id[^"]*(retry|dismiss)|(retry|dismiss)[^"]*group\.id/i.test(jobsSection.replace(/openInboxGroup\(group\.id\)/g, '')), false);
+  assert.equal(jobsSection.includes('x-html'), false);
+});
+
+test('the view toggle is a labelled group of two pressed buttons that call setInboxJobsView', () => {
+  assert.match(jobsSection, /<div x-show="inbox\.counts\.jobs > 0" role="group" aria-label="Failed jobs view"/);
+  assert.match(jobsSection, /<button type="button" @click="setInboxJobsView\('list'\)" :aria-pressed="inboxJobsView === 'list' \? 'true' : 'false'"/);
+  assert.match(jobsSection, /<button type="button" @click="setInboxJobsView\('groups'\)" :aria-pressed="inboxJobsView === 'groups' \? 'true' : 'false'"/);
+  assert.match(jobsSection, />List<\/button>/);
+  assert.match(jobsSection, />By cause<\/button>/);
+  assert.match(jobsSection, /<span class="text-slate-400 tabular-nums" x-text="inbox\.counts\.jobs"><\/span>/, 'the count does not depend on the view');
+});
+
+test('record links open in a new tab without an opener, and Log is offered only for a job that names a record', () => {
+  const links = [...jobsSection.matchAll(/<a [^>]*>/g)].map(m => m[0]);
+  assert.equal(links.length, 1);
+  assert.match(links[0], /:href="inboxJobUrl\(job\)"/);
+  assert.match(links[0], /target="_blank" rel="noopener noreferrer"/);
+  assert.match(jobsSection, /<button type="button" x-show="job\.jiraKey \|\| job\.freshTicketId" @click="openInboxJobLogs\(job\)"[^>]*>Log<\/button>/);
+  for (const tag of jobsSection.match(/<[^>]*target="_blank"[^>]*>/g) || []) assert.match(tag, /rel="noopener noreferrer"/);
+});
+
+test('the group rows and the drill-down use the texts of the design', () => {
+  for (const text of ['Could not group the failed jobs; see the server log', 'No groups match the filters', 'No failed jobs are left in this group', 'No error text was stored', 'All groups', 'Show jobs', 'Edit rule', 'All directions', 'All categories', 'Clear filters']) {
+    assert.ok(jobsSection.includes(text), text);
+  }
+  assert.match(jobsSection, /@click="backToInboxGroups\(\)"/);
+  assert.match(jobsSection, /@click="openInboxGroup\(group\.id\)"/);
+  assert.match(jobsSection, /<form [^>]*@submit\.prevent="applyInboxGroupRecord\(\)"/);
+  assert.match(jobsSection, /x-model="inboxGroupRecord"/);
+  assert.match(jobsSection, /@click="clearInboxGroupRecord\(\)"/);
+  assert.match(jobsSection, /x-text="'Last ' \+ queueDate\(group\.lastFailedAt\)"/);
+  assert.match(jobsSection, /x-text="'first ' \+ queueDate\(group\.firstFailedAt\)"/);
+  assert.match(jobsSection, /errorHintsFor\(group\.cause, group\.integrationId\)/);
+  assert.match(jobsSection, /openErrorHint\(hint, group\.integrationId\)/);
+  assert.match(jobsSection, /x-show="group\.integrationId &amp;&amp; !inboxGroupHasHintAction\(group\)" @click="openInboxRule\(group\.integrationId\)"/);
+  assert.equal((jobsSection.match(/<template x-for="group in /g) || []).length, 1);
+});
+
+// --- Review corrections: record search, failed first load, offsets, clamp guard, focus ------------------------
+
+test('the record search sends only a Jira key or a ticket id; anything else shows the message and changes nothing', async () => {
+  const d = groupsDashboard(() => jsonRes(groupPage()));
+  d.app.openInboxGroup('g1');
+  await settle();
+  d.app.inboxGroupRecord = 'SD-1';
+  d.app.applyInboxGroupRecord();
+  await settle();
+  d.app.inboxGroupJobsOffset = 50;
+  const before = d.urls.length;
+  for (const bad of ['SD 1', 'SD-', '-1', '1-SD', '0', '#0', '##5', '105 106', 'SD-1; drop', 'a'.repeat(51) + '-1', 'SD-' + '1'.repeat(16), '1'.repeat(16)]) {
+    d.app.inboxGroupRecord = bad;
+    d.app.applyInboxGroupRecord();
+    assert.equal(d.app.inboxGroupRecordError, 'Enter a Jira key such as SD-1 or a Freshworks ticket id such as 105', bad);
+    assert.equal(d.app.inboxGroupRecordApplied, 'SD-1', bad);
+    assert.equal(d.app.inboxGroupJobsOffset, 50, bad);
+  }
+  await settle();
+  assert.equal(d.urls.length, before, 'nothing was sent');
+  assert.equal(d.app.inboxGroupPage.total, 2, 'the rows stay');
+  assert.equal(d.app.inboxGroupError, false);
+
+  for (const [good, sent] of [['SD-1', 'SD-1'], ['  sd_x-12 ', 'sd_x-12'], ['#105', '%23105'], ['105', '105']]) {
+    d.app.inboxGroupRecord = good;
+    d.app.applyInboxGroupRecord();
+    await settle();
+    assert.equal(d.app.inboxGroupRecordError, '', good);
+    assert.equal(d.urls.at(-1), '/api/inbox/job-groups/g1?limit=50&offset=0&record=' + sent, good);
+  }
+  // The message goes with a valid search, Clear, and opening or closing a group.
+  d.app.inboxGroupRecord = 'nope';
+  d.app.applyInboxGroupRecord();
+  d.app.inboxGroupRecord = '';
+  d.app.applyInboxGroupRecord();
+  assert.equal(d.app.inboxGroupRecordError, '', 'an empty input clears the search');
+  assert.equal(d.app.inboxGroupRecordApplied, '');
+  d.app.inboxGroupRecord = 'nope';
+  d.app.applyInboxGroupRecord();
+  d.app.clearInboxGroupRecord();
+  assert.equal(d.app.inboxGroupRecordError, '');
+  d.app.inboxGroupRecord = 'nope';
+  d.app.applyInboxGroupRecord();
+  d.app.openInboxGroup('g2');
+  assert.equal(d.app.inboxGroupRecordError, '');
+  d.app.inboxGroupRecord = 'nope';
+  d.app.applyInboxGroupRecord();
+  d.app.closeInboxGroup();
+  assert.equal(d.app.inboxGroupRecordError, '');
+});
+
+test('a failed first groups load is "failed", not "loading", and Retry loads again', async () => {
+  const { app, context } = dashboard();
+  let reply: unknown = jsonRes({}, false, 503);
+  context.apiRequest = async () => reply;
+  app.inboxJobsView = 'groups';
+  app.inbox = details();
+  assert.equal(app.inboxGroupsState, 'loading');
+  await app.fetchInbox();
+  assert.equal(app.inboxError, true);
+  assert.equal(app.inboxGroupsState, 'failed');
+  app.inboxLoading = true;
+  assert.equal(app.inboxGroupsState, 'loading', 'a retry in flight');
+  app.inboxLoading = false;
+  reply = jsonRes(details({ jobGroups: jobGroups([cause()]) }));
+  await app.fetchInbox();
+  assert.equal(app.inboxGroupsState, 'ready');
+  // A failed reload after groups were shown keeps them.
+  reply = jsonRes({}, false, 503);
+  await app.fetchInbox();
+  assert.equal(app.inboxGroupsState, 'ready');
+  app.inbox = details({ jobGroups: null });
+  assert.equal(app.inboxGroupsState, 'unavailable');
+});
+
+test('a failed page load keeps the offset of the rows on screen: the range label and the next request do not skip a page', async () => {
+  let fail = false;
+  const d = groupsDashboard(url => {
+    if (fail) return jsonRes({}, false, 503);
+    const offset = Number(/offset=(\d+)/.exec(url)![1]);
+    return url.startsWith('/api/inbox/job-groups/')
+      ? jsonRes(groupPage({ total: 120, offset, jobs: [failedJob('j' + offset)] }))
+      : jsonRes(details({ jobGroups: jobGroups([cause()], { total: 120, offset }) }));
+  });
+  await d.app.fetchInbox();
+  fail = true;
+  d.app.inboxGroupsPage(1);
+  await settle();
+  assert.equal(d.app.inboxError, true);
+  assert.equal(d.app.inboxGroupsOffset, 0);
+  assert.equal(d.app.inboxGroupsRangeLabel, '1–50 of 120');
+  fail = false;
+  d.app.inboxGroupsPage(1);
+  await settle();
+  assert.equal(d.urls.at(-1), '/api/inbox?view=groups&limit=50&offset=50', 'the next page, not the one after');
+
+  d.app.openInboxGroup('g1');
+  await settle();
+  fail = true;
+  d.app.inboxGroupJobsPage(1);
+  await settle();
+  assert.equal(d.app.inboxGroupError, true);
+  assert.equal(d.app.inboxGroupJobsOffset, 0);
+  assert.equal(d.app.inboxGroupJobsRangeLabel, '1–50 of 120');
+  fail = false;
+  d.app.inboxGroupJobsPage(1);
+  await settle();
+  assert.equal(d.urls.at(-1), '/api/inbox/job-groups/g1?limit=50&offset=50');
+});
+
+test('an answer that stays empty past the end is clamped once, never twice, in the list and the drill-down', async () => {
+  const list = groupsDashboard(() => jsonRes(details({ jobGroups: jobGroups([], { total: 120, offset: 100 }) })));
+  list.app.inboxGroupsOffset = 100;
+  await list.app.fetchInbox();
+  await settle();
+  assert.deepEqual(list.urls, ['/api/inbox?view=groups&limit=50&offset=100', '/api/inbox?view=groups&limit=50&offset=100']);
+
+  const drill = groupsDashboard(() => jsonRes(groupPage({ total: 120, offset: 100, jobs: [] })));
+  drill.app.inboxGroupId = 'g1';
+  drill.app.inboxGroupJobsOffset = 100;
+  await drill.app.fetchInboxGroup();
+  await settle();
+  assert.deepEqual(drill.urls, ['/api/inbox/job-groups/g1?limit=50&offset=100', '/api/inbox/job-groups/g1?limit=50&offset=100']);
+});
+
+test('opening a group moves the focus to All groups; the All groups button moves it to the Show jobs button of that group', async () => {
+  const focused: string[] = [];
+  const element = (id: string) => ({ focus: () => focused.push(id) });
+  const present = new Set(['inbox-groups-back', 'inbox-group-show-g1', 'inbox-group-rule']);
+  const d = groupsDashboard(() => jsonRes(groupPage()));
+  d.context.document.getElementById = (id: string) => (present.has(id) ? element(id) : null);
+  d.context.document.querySelector = (selector: string) => (selector === '[id^="inbox-group-show-"]' ? element('first-show') : null);
+  d.app.openInboxGroup('g1');
+  await settle();
+  assert.deepEqual(focused, ['inbox-groups-back']);
+  focused.length = 0;
+  d.app.backToInboxGroups();
+  assert.equal(d.app.inboxGroupId, null);
+  assert.deepEqual(focused, ['inbox-group-show-g1']);
+
+  // The group is gone from the list: the first group control takes the focus; with no group, the rule filter.
+  focused.length = 0;
+  d.app.inboxGroupId = 'gone';
+  d.app.backToInboxGroups();
+  assert.deepEqual(focused, ['first-show']);
+  focused.length = 0;
+  d.context.document.querySelector = () => null;
+  d.app.inboxGroupId = 'gone';
+  d.app.backToInboxGroups();
+  assert.deepEqual(focused, ['inbox-group-rule']);
+
+  // Filters, view switches and page entry close a group without moving the focus.
+  focused.length = 0;
+  d.app.inboxGroupId = 'g1';
+  d.app.onInboxGroupFilterChange();
+  d.app.inboxGroupId = 'g1';
+  d.app.setInboxJobsView('list');
+  d.app.inboxGroupId = 'g1';
+  countLoaders(d.app);
+  d.app.openInboxPage();
+  await settle();
+  assert.deepEqual(focused, []);
+});
+
+test('the group controls the focus moves to exist, and the record message sits under the search form', () => {
+  assert.match(jobsSection, /<button type="button" id="inbox-groups-back" @click="backToInboxGroups\(\)"/);
+  assert.match(jobsSection, /<button type="button" :id="'inbox-group-show-' \+ group\.id" x-show="!inboxGroupId" @click="openInboxGroup\(group\.id\)"/);
+  assert.match(jobsSection, /<select id="inbox-group-rule"/);
+  assert.doesNotMatch(jobsSection, /@click="closeInboxGroup\(\)"/);
+  assert.match(jobsSection, /<\/form>\s*<p x-show="inboxGroupRecordError" role="alert" class="text-rose-300 break-words" x-text="inboxGroupRecordError"><\/p>/);
+  assert.match(jobsSection, /inboxGroupsState === 'failed'[^>]*role="alert"[^>]*>\s*<span>The failed job groups could not be loaded<\/span>\s*<button type="button" @click="fetchInbox\(\)"/);
 });

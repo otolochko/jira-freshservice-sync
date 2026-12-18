@@ -35,6 +35,7 @@ import {
 import { decryptSetting, deriveSettingsKey, encryptSetting, isEncryptedSetting } from './settingsCrypto.js';
 import { currentLogRun } from './logRun.js';
 import { diffRuleSnapshots, revisionSummary, type RuleSnapshot } from '../services/config/ruleRevisions.js';
+import { jobGroupId } from '../services/health/inboxCause.js';
 
 /** Linked-record sweep of an integration that has no stored setting: active pairs every 15 minutes, closed pairs daily. */
 export const DEFAULT_LINKED_SWEEP: LinkedSweepConfig = {
@@ -241,6 +242,25 @@ export interface FailedJobRow {
   jiraKey: string | null;
   freshTicketId: number | null;
 }
+
+/** Aggregates of one Inbox group of FAILED jobs (listFailedJobGroups). */
+export interface FailedJobGroupRow {
+  groupId: string;
+  integrationId: string | null;
+  direction: string | null;
+  jobs: number;
+  /** Distinct records its jobs name (Jira key, else Freshworks ticket id); a job that names neither counts alone. */
+  records: number;
+  firstFailedAt: string;
+  lastFailedAt: string;
+  /** The stored error of one of its jobs; all of them have the same cause. */
+  sampleError: string | null;
+}
+
+/** The FAILED jobs outside the given dedup keys (as listFailedJobsExcept), with their payload as `p` and Inbox group as `g`. */
+const STANDALONE_FAILED_SQL = `SELECT *, inbox_job_group(id, json_extract(p, '$.integrationId'), json_extract(p, '$.direction'), last_error) AS g FROM (
+    SELECT *, ${JOB_PAYLOAD_SQL} AS p FROM queue_jobs
+    WHERE status = 'FAILED' AND (dedup_key IS NULL OR dedup_key NOT IN (SELECT value FROM json_each(?))))`;
 
 function failedJobFromRow(row: any): FailedJobRow {
   const freshTicketId = Number(row.fresh_ticket_id);
@@ -611,6 +631,10 @@ export class AppDatabase {
     this.db.pragma('journal_mode = WAL');
     this.db.pragma('foreign_keys = ON');
     this.db.pragma('busy_timeout = 5000');
+    // The Inbox group of a FAILED job (listFailedJobGroups); arguments the payload holds with another type count as absent.
+    const text = (value: unknown): string | null => (typeof value === 'string' ? value : null);
+    this.db.function('inbox_job_group', { deterministic: true },
+      (id: unknown, integrationId: unknown, direction: unknown, lastError: unknown) => jobGroupId(String(id), text(integrationId), text(direction), text(lastError)));
     this.initSchema();
     if (encryptionKey) {
       this.settingsKey = deriveSettingsKey(encryptionKey);
@@ -3211,6 +3235,48 @@ export class AppDatabase {
         SELECT *, ${JOB_PAYLOAD_SQL} AS p FROM queue_jobs
         WHERE status = 'FAILED' AND (dedup_key IS NULL OR dedup_key NOT IN (SELECT value FROM json_each(?)))
       ) ORDER BY updated_at DESC, id LIMIT ?`).all(JSON.stringify(keys), limit) as any[]).map(failedJobFromRow);
+  }
+
+  /**
+   * The Inbox groups of the FAILED jobs outside `exceptKeys` (the jobs listFailedJobsExcept lists), or only group
+   * `groupId`. One pass: each job's error goes through `inbox_job_group` once; the payload stays in SQLite and one error
+   * per group is returned.
+   */
+  listFailedJobGroups(exceptKeys: string[], groupId?: string): FailedJobGroupRow[] {
+    const rows = this.db.prepare(`SELECT g, json_extract(p, '$.integrationId') AS integration_id, json_extract(p, '$.direction') AS direction,
+        COUNT(*) AS jobs, COUNT(DISTINCT CASE
+          WHEN COALESCE(json_extract(p, '$.jiraKey'), json_extract(p, '$.issue.key')) IS NOT NULL
+            THEN 'j:' || COALESCE(json_extract(p, '$.jiraKey'), json_extract(p, '$.issue.key'))
+          WHEN COALESCE(json_extract(p, '$.freshTicketId'), json_extract(p, '$.ticket.id')) IS NOT NULL
+            THEN 'f:' || COALESCE(json_extract(p, '$.freshTicketId'), json_extract(p, '$.ticket.id'))
+          ELSE 'x:' || id END) AS records,
+        MIN(updated_at) AS first_failed_at, MAX(updated_at) AS last_failed_at, MAX(last_error) AS sample_error
+      FROM (${STANDALONE_FAILED_SQL}) ${groupId === undefined ? 'GROUP BY g' : 'WHERE g = ?'}`)
+      .all(...(groupId === undefined ? [JSON.stringify(exceptKeys)] : [JSON.stringify(exceptKeys), groupId])) as any[];
+    // One group is a single aggregate row without GROUP BY (a filter and a GROUP BY would each call the function):
+    // COUNT 0 when no job has it.
+    return rows.filter(row => row.jobs > 0).map(row => ({
+      groupId: row.g, integrationId: typeof row.integration_id === 'string' ? row.integration_id : null,
+      direction: typeof row.direction === 'string' ? row.direction : null, jobs: row.jobs, records: row.records,
+      firstFailedAt: row.first_failed_at, lastFailedAt: row.last_failed_at, sampleError: row.sample_error
+    }));
+  }
+
+  /**
+   * One page of the FAILED jobs of Inbox group `groupId` outside `exceptKeys`, newest first, and how many there are.
+   * `record` keeps the jobs of one Jira issue (`jiraKey`, matched exactly) or Freshworks ticket.
+   */
+  listFailedJobsInGroup(exceptKeys: string[], groupId: string, options: { record?: { jiraKey: string } | { freshTicketId: number }; limit: number; offset: number }): { jobs: FailedJobRow[]; total: number } {
+    const record = !options.record ? ''
+      : 'jiraKey' in options.record ? "AND COALESCE(json_extract(p, '$.jiraKey'), json_extract(p, '$.issue.key')) = ?"
+        : "AND CAST(COALESCE(json_extract(p, '$.freshTicketId'), json_extract(p, '$.ticket.id')) AS TEXT) = ?";
+    const params = [JSON.stringify(exceptKeys), groupId,
+      ...(!options.record ? [] : 'jiraKey' in options.record ? [options.record.jiraKey] : [String(options.record.freshTicketId)])];
+    const matching = `FROM (${STANDALONE_FAILED_SQL}) WHERE g = ? ${record}`;
+    const total = (this.db.prepare(`SELECT COUNT(*) AS n ${matching}`).get(...params) as { n: number }).n;
+    const jobs = total === 0 ? [] : (this.db.prepare(`SELECT ${FAILED_JOB_COLUMNS} ${matching} ORDER BY updated_at DESC, id LIMIT ? OFFSET ?`)
+      .all(...params, options.limit, options.offset) as any[]).map(failedJobFromRow);
+    return { jobs, total };
   }
 
   /**

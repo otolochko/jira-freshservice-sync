@@ -15,6 +15,7 @@ The **Jira ⟷ Freshworks Sync Hub** exposes a RESTful management API and pollin
   - [GET /api/health](#get-apihealth)
   - [GET /api/health/details](#get-apihealthdetails)
   - [GET /api/inbox](#get-apiinbox)
+  - [GET /api/inbox/job-groups/:groupId](#get-apiinboxjob-groupsgroupid)
   - [GET /api/metrics](#get-apimetrics)
   - [GET /api/stats](#get-apistats)
   - [GET /api/stats/daily](#get-apistatsdaily)
@@ -264,7 +265,7 @@ Health monitors polling (problems and `stale`) exactly when `coverage` is not `O
 
 ### GET /api/inbox
 
-Everything failing or blocked that needs an operator decision, across all integrations ([`inbox.ts`](../src/services/health/inbox.ts)); the dashboard shows it on the **Inbox** tab. Requires the management token. The route accepts no query parameters (any parameter returns 400 `{ "error": "Invalid inbox query" }`) and returns 503 `{ "error": "Database is not responding" }` when the database does not answer. It is read-only and makes no provider call.
+Everything failing or blocked that needs an operator decision, across all integrations ([`inbox.ts`](../src/services/health/inbox.ts)); the dashboard shows it on the **Inbox** tab. Requires the management token. Without a query it answers as described below; `view=groups` adds the failed jobs grouped by cause (see **Failed job groups**). Any other parameter, a filter or paging parameter without `view=groups` and any invalid value return 400 `{ "error": "Invalid inbox query" }`. The route returns 503 `{ "error": "Database is not responding" }` when the database does not answer. It is read-only and makes no provider call.
 
 ```json
 {
@@ -284,11 +285,13 @@ Everything failing or blocked that needs an operator decision, across all integr
       "failedJobs": 1,
       "jobs": [{ "id": "JOB_ID", "type": "POLL_SYNC", "attempts": 1, "maxAttempts": 5, "lastError": "Request failed with status code 404",
         "updatedAt": "2026-11-05 13:00:00", "integrationId": "abc", "integrationName": "IT desk", "direction": "FRESH_TO_JIRA",
-        "jiraKey": null, "freshTicketId": 2048, "retryable": false, "note": "Push, retire or unlink the pair instead; a retry fails while a record is missing" }]
+        "jiraKey": null, "freshTicketId": 2048, "jiraUrl": null, "freshUrl": "https://example.freshservice.com/helpdesk/tickets/2048",
+        "retryable": false, "note": "Push, retire or unlink the pair instead; a retry fails while a record is missing" }]
     }],
     "jobs": [{ "id": "JOB_ID_2", "type": "MANUAL_SYNC", "attempts": 3, "maxAttempts": 3, "lastError": "Request failed with status code 500",
       "updatedAt": "2026-11-05 14:10:00", "integrationId": "abc", "integrationName": "IT desk", "direction": null,
-      "jiraKey": "ITSM-7", "freshTicketId": null, "retryable": false, "note": "A manual push is not replayed from the Inbox; push the pair again from its row" }]
+      "jiraKey": "ITSM-7", "freshTicketId": null, "jiraUrl": "https://example.atlassian.net/browse/ITSM-7", "freshUrl": null,
+      "retryable": false, "note": "A manual push is not replayed from the Inbox; push the pair again from its row" }]
   }
 }
 ```
@@ -310,7 +313,7 @@ Fifteen minutes is the job watchdog (`DEFAULT_JOB_TIMEOUT_MS`): no running job h
 
 **Not listed:** pending work recorded only in the link metadata (a pending creation recovery, post-create step, Jira description repair or marker cleanup, fields Jira rejected): it has no timestamp, so stuck cannot be told from in flight; the sweep retries it and the Synced issues "Needs attention" filter (`GET /api/links?attention=1`) shows it. Also not listed: rate-limit pauses (they end on their own), resolved creation intents that were never linked, failed historical migrations, alert delivery failures, ignored records, and records skipped because another rule on the same site holds them.
 
-**Fields.** `items.system`: `{ kind, severity, message }`. `items.rules`: `{ integrationId, integrationName, enabled, missing, waitingJobs }`, plus `invalid: true` only for a row whose configuration cannot be parsed. `items.polling`: `{ integrationId, integrationName, direction, connectionId, connectionName, lastError, lastCompletedAt, stale }`. `items.intents`: `{ integrationId, integrationName (null when the rule is gone), ruleEnabled (false when the rule is gone or its row cannot be parsed), ruleDirection, direction, sourceId, sourceUrl, marker, createdAt (ISO), failedJobs, jobs }`; resolve one with [`POST /api/integrations/:id/creation-intents/resolve`](#resolving-uncertain-remote-creations) or reject it with [`POST /api/integrations/:id/creation-intents/reject`](#post-apiintegrationsidcreation-intentsreject) (send its `marker` and `createdAt`). `items.links`: the row of [`GET /api/links`](#get-apilinks) (the same whitelist) plus `failedJobs` and `jobs`; unlike that list, `integrationName` is filled in for a rule whose row cannot be parsed. A job is `{ id, type, attempts, maxAttempts, lastError, updatedAt (SQLite UTC text, YYYY-MM-DD HH:MM:SS), integrationId, integrationName (null when the rule is gone), direction, jiraKey, freshTicketId, retryable, note }`; the entity ids are read from the payload on the server and the payload is never returned. Every stored error (backup, polling, missing record, job) is redacted as in `GET /api/queue`. A record URL is null when the connection is missing or its credentials cannot be read (encrypted rows without the key).
+**Fields.** `items.system`: `{ kind, severity, message }`. `items.rules`: `{ integrationId, integrationName, enabled, missing, waitingJobs }`, plus `invalid: true` only for a row whose configuration cannot be parsed. `items.polling`: `{ integrationId, integrationName, direction, connectionId, connectionName, lastError, lastCompletedAt, stale }`. `items.intents`: `{ integrationId, integrationName (null when the rule is gone), ruleEnabled (false when the rule is gone or its row cannot be parsed), ruleDirection, direction, sourceId, sourceUrl, marker, createdAt (ISO), failedJobs, jobs }`; resolve one with [`POST /api/integrations/:id/creation-intents/resolve`](#resolving-uncertain-remote-creations) or reject it with [`POST /api/integrations/:id/creation-intents/reject`](#post-apiintegrationsidcreation-intentsreject) (send its `marker` and `createdAt`). `items.links`: the row of [`GET /api/links`](#get-apilinks) (the same whitelist) plus `failedJobs` and `jobs`; unlike that list, `integrationName` is filled in for a rule whose row cannot be parsed. A job is `{ id, type, attempts, maxAttempts, lastError, updatedAt (SQLite UTC text, YYYY-MM-DD HH:MM:SS), integrationId, integrationName (null when the rule is gone), direction, jiraKey, freshTicketId, jiraUrl, freshUrl, retryable, note }`; the entity ids are read from the payload on the server and the payload is never returned. `jiraUrl` and `freshUrl` are the browser URLs of `jiraKey` and `freshTicketId` through the rule's connections, built as in [`GET /api/queue`](#get-apiqueue). Every stored error (backup, polling, missing record, job) is redacted as in `GET /api/queue`. A record URL is null when the connection is missing or its credentials cannot be read (encrypted rows without the key), and for a job of a rule whose configuration cannot be parsed.
 
 **`retryable`** is true only for a `POLL_SYNC` job of an existing rule whose pair is neither `NEEDS_REVIEW` nor `MISSING_REMOTE`; the dashboard offers Retry only then. Otherwise `note` says why: "A manual push is not replayed from the Inbox; push the pair again from its row" (`MANUAL_SYNC`), "A resync is not replayed from the Inbox; the next sweep or a new resync runs the pair again" (`RESYNC_LINK`), "Only scheduled sync jobs can be retried here" (another type), "The rule of this job no longer exists", "The rule of this job has invalid configuration; restore or delete the rule first" (its row cannot be parsed; the job's `integrationName` is still filled in), "Resume the pair instead; a retry fails while it needs review", "Push, retire or unlink the pair instead; a retry fails while a record is missing". [`POST /api/queue/:id/retry`](#post-apiqueueidretry) itself does not check this flag.
 
@@ -318,8 +321,83 @@ Fifteen minutes is the job watchdog (`DEFAULT_JOB_TIMEOUT_MS`): no running job h
 
 **`unavailable`** names the groups whose evaluation failed. Such a group counts 0 and has an empty list; the server logs `Inbox group could not be evaluated` with the group, and the error never reaches the response. The `FAILED` jobs its intents or pairs would own then count as jobs of their own, so each one still counts once.
 
+**Failed job groups (`view=groups`).** After a Jira required field changes, hundreds of records can fail with the same error while the `jobs` list holds only the newest 100. `GET /api/inbox?view=groups` adds `jobGroups`, the standalone `FAILED` jobs (the ones `counts.jobs` counts, not those a counted pair or creation intent owns, which stay under their owner) grouped by cause. It comes from the same evaluation as the counts, so without filters the groups' `jobs` add up to `counts.jobs`, and the counts and `total` are the same with or without the view.
+
+| Parameter | Meaning |
+|---|---|
+| `view` | `groups`; required for every parameter below |
+| `integrationId` | Only the groups of this rule |
+| `direction` | `JIRA_TO_FRESH` or `FRESH_TO_JIRA` |
+| `category` | `VALIDATION`, `AUTH`, `NOT_FOUND`, `RATE_LIMIT`, `UPSTREAM_OUTAGE`, `NETWORK_ERROR`, `CONFLICT` or `UNKNOWN` |
+| `limit` | Groups per page, 1-200, default 50 |
+| `offset` | Groups to skip, default 0 |
+
+```json
+{
+  "jobGroups": {
+    "total": 2, "jobs": 344, "limit": 50, "offset": 0,
+    "items": [
+      { "id": "9f2c41d07a3b5e68c0d1f4a2", "integrationId": "abc", "integrationName": "IT desk", "direction": "JIRA_TO_FRESH",
+        "category": "VALIDATION",
+        "cause": "HTTP 400 Field Validation Error: customfield_10050: Field 'customfield_10050' is required",
+        "jobs": 342, "records": 342, "firstFailedAt": "2026-11-05 09:12:41", "lastFailedAt": "2026-11-05 14:10:03" },
+      { "id": "c71e0b5d93a8f246e1b07d35", "integrationId": "abc", "integrationName": "IT desk", "direction": "FRESH_TO_JIRA",
+        "category": "UNKNOWN", "cause": "No Jira transition to status Resolved",
+        "jobs": 2, "records": 2, "firstFailedAt": "2026-11-05 13:58:20", "lastFailedAt": "2026-11-05 14:01:17" }
+    ]
+  }
+}
+```
+
+- A group is one rule (`integrationId` of the job payload), direction, `category` and `cause`. `id` is the first 24 hex characters of a SHA-256 over them (over the job id for a job without error text), so it stays the same while they do.
+- `category` is read from the template of the stored text that the error classifier wrote (`classifySyncError`): `VALIDATION`, `AUTH`, `NOT_FOUND`, `RATE_LIMIT`, `UPSTREAM_OUTAGE`, `NETWORK_ERROR`, `CONFLICT` or `UNKNOWN`. A thrown message without an HTTP status (a missing Jira transition, a record busy for too long, a fixed queue text) is `UNKNOWN`, as the classifier made it; the dashboard labels it "Other".
+- `cause` is the stored error redacted as `lastError` is, with creation markers and pairing signatures masked as `[marker]`, whitespace runs collapsed and what differs per record replaced: a Jira-key-shaped token by `<issue>`, `#123` by `#<id>`, a UUID by `<id>`, an email address by `<email>`, `JIRA_TO_FRESH 123` and `FRESH_TO_JIRA 123` by `… <id>`, the ` Retrying in Ns.` of a 429 dropped, `No Jira transition to status <S> for <KEY>` (with or without the ` (stopped at …)` part) cut to `No Jira transition to status <S>` and `Sync already in progress for <lock key>` to `Sync already in progress for <record>`. Field ids (`customfield_10050`, `cf_x`), status names, host names and every other number stay, so two required fields with the same HTTP status are two groups. A text with no known template groups only with an identical text; there is no catch-all bucket. A job whose stored error is null, empty or blank is a group of its own with `cause: null`.
+- `jobs` is the exact number of the group's `FAILED` jobs. `records` is the number of distinct Jira keys, else Freshworks ticket ids, among them; a job that names neither counts alone. `firstFailedAt` and `lastFailedAt` (SQLite UTC text) are the oldest and the newest failure among the `FAILED` jobs still stored, so "first" means first available: retention (`RETENTION_FAILED_JOBS_DAYS`, default 30), dismissals and retries remove older ones.
+- `jobGroups.total` is the number of groups matching the filters and `jobGroups.jobs` the number of jobs in them. `items` is one page, ordered by `jobs` descending, then `lastFailedAt` descending, then `id`.
+- `jobGroups` is `null` when grouping threw (the server logs `Inbox job groups could not be built`); the counts and the rest of the response are unaffected. Grouping runs only on request: [`GET /api/health/details`](#get-apihealthdetails) never groups.
+- The groups add no action. Retry and Dismiss stay per job ([`POST /api/queue/:id/retry`](#post-apiqueueidretry) and [`DELETE /api/queue/:id`](#delete-apiqueueid)), and there is no retry or dismiss of a whole group.
+
 ```bash
 curl -H "Authorization: Bearer $MANAGEMENT_API_TOKEN" http://localhost:3000/api/inbox
+curl -H "Authorization: Bearer $MANAGEMENT_API_TOKEN" "http://localhost:3000/api/inbox?view=groups&category=VALIDATION&limit=20"
+```
+
+---
+
+### GET /api/inbox/job-groups/:groupId
+
+The jobs of one [failed job group](#get-apiinbox) of the Inbox, newest first, for the dashboard's **Show jobs** drill-down. `groupId` is the `id` of a group (24 lowercase hex characters). Requires the management token; it is read-only, makes no provider call and, like every GET route, is not written to the admin audit log.
+
+| Parameter | Meaning |
+|---|---|
+| `limit` | Jobs per page, 1-200, default 50 |
+| `offset` | Jobs to skip, default 0 |
+| `record` | Only the jobs of one record: a Jira key (matched upper-cased) or a Freshworks ticket id, with or without `#` |
+
+```json
+{
+  "checkedAt": "2026-11-05T14:30:00.000Z",
+  "group": {
+    "id": "9f2c41d07a3b5e68c0d1f4a2", "integrationId": "abc", "integrationName": "IT desk", "direction": "JIRA_TO_FRESH",
+    "category": "VALIDATION", "cause": "HTTP 400 Field Validation Error: customfield_10050: Field 'customfield_10050' is required",
+    "jobs": 342, "records": 342, "firstFailedAt": "2026-11-05 09:12:41", "lastFailedAt": "2026-11-05 14:10:03"
+  },
+  "total": 342, "limit": 50, "offset": 0,
+  "jobs": [{ "id": "JOB_ID", "type": "POLL_SYNC", "attempts": 5, "maxAttempts": 5,
+    "lastError": "HTTP 400 Field Validation Error: customfield_10050: Field 'customfield_10050' is required",
+    "updatedAt": "2026-11-05 14:10:03", "integrationId": "abc", "integrationName": "IT desk", "direction": "JIRA_TO_FRESH",
+    "jiraKey": "ITSM-342", "freshTicketId": null, "jiraUrl": "https://example.atlassian.net/browse/ITSM-342", "freshUrl": null,
+    "retryable": true, "note": null }]
+}
+```
+
+- `group` is the group as `jobGroups.items` lists it, evaluated now, and `null` when no standalone `FAILED` job has that id any more (every job was retried, dismissed or purged, or is now listed under a pair or creation intent); `total` is then 0 and `jobs` empty. The group holds exactly the jobs `GET /api/inbox` counts in `counts.jobs`: the jobs a counted pair or creation intent owns are left out, as there. The page is evaluated like `GET /api/inbox?view=groups`, so a pair or creation group that could not be evaluated there is unavailable here too and its jobs belong to the standalone group.
+- `total` is the number of the group's jobs that match `record` (`group.jobs` without it). `jobs` are the same rows as `items.jobs` of `GET /api/inbox`, with `retryable` and `note` unchanged, newest update first.
+- An invalid `groupId`, an unknown parameter or an invalid value returns 400 `{ "error": "Invalid job group query" }`. The route returns 503 `{ "error": "Database is not responding" }` like `GET /api/inbox`.
+- Cost: each request evaluates the Inbox and runs exactly three passes over the standalone `FAILED` jobs (the group, the count, the page), about 150 ms each for 10,000 failed jobs with 1 KB errors. Nothing is stored between requests.
+
+```bash
+curl -H "Authorization: Bearer $MANAGEMENT_API_TOKEN" "http://localhost:3000/api/inbox/job-groups/9f2c41d07a3b5e68c0d1f4a2?record=ITSM-342"
 ```
 
 ---
@@ -3471,7 +3549,8 @@ curl -H "Authorization: Bearer $MANAGEMENT_API_TOKEN" -X POST http://localhost:3
 |---|---|---|---|---|
 | `GET` | `/api/health` | Healthcheck with database probe (status, uptime, timestamp; 503 when the database fails) | None | `{ status, uptime, timestamp }` |
 | `GET` | `/api/health/details` | Authenticated health evaluation (503 when the database is down) | None | `{ status, problems, queue, polling, backups, maintenance, inbox, ... }` |
-| `GET` | `/api/inbox` | Failed and blocked work across all integrations, grouped and counted (read-only) | None | `{ total, counts, unavailable, checkedAt, items }` |
+| `GET` | `/api/inbox` | Failed and blocked work across all integrations, grouped and counted (read-only); query `view`, `integrationId`, `direction`, `category`, `limit`, `offset`, all but `view` only with `view=groups`, adds the failed jobs grouped by cause | None | `{ total, counts, unavailable, checkedAt, items, jobGroups? }` |
+| `GET` | `/api/inbox/job-groups/:groupId` | The failed jobs of one Inbox group, newest first (read-only); query `limit`, `offset`, `record` | None | `{ checkedAt, group, total, limit, offset, jobs }` |
 | `GET` | `/api/metrics` | Authenticated Prometheus metrics | None | Prometheus text format |
 | `GET` | `/api/polling/status` | Discovery checkpoints, timestamps, cooldowns and errors | None | `{ states: [...] }` |
 | `GET` | `/api/stats` | Dashboard statistics (link count, queue depth, error/success counts) | None | `{ syncLinksCount, queuePendingCount, ... }` |
