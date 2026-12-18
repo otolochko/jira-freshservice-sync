@@ -445,6 +445,47 @@ test('Freshservice ticket type check is case-insensitive on updates', async () =
   assert.deepEqual(updates, []);
 });
 
+test('a mapped type change fails the update on Freshservice and is written on Freshdesk (JFSHD-204)', async () => {
+  const run = async (platform: 'freshservice' | 'freshdesk') => {
+    const rule: any = {
+      id: 'i', enabled: true, jiraProjectKey: 'P', jiraIssueType: 'Task', direction: 'JIRA_TO_FRESH', conflictResolution: 'JIRA_WINS',
+      fieldMappings: [{ jiraField: 'customfield_type', freshField: 'type', direction: 'JIRA_TO_FRESH' }],
+      syncInlineImages: false
+    };
+    const link: any = {
+      id: 'pair', integrationId: 'i', jiraIssueKey: 'P-1', freshTicketId: 1,
+      metadata: { jiraSnapshot: { summary: 'S', description: '', status: 'Open', priority: 'Medium', customFields: { customfield_type: 'Incident' } } }
+    };
+    const updates: any[] = [];
+    const db: any = {
+      getJiraConnectionConfig: () => ({}),
+      getFreshConnectionConfig: () => ({ platform }),
+      rekeyMovedJiraIssue: () => null,
+      getSyncLinkByJiraKey: () => link,
+      getIntegration: () => rule,
+      saveSyncLink: () => {},
+      addLog: () => {}
+    };
+    const engine: any = new SyncEngine(db, { sendFailureAlert: async () => {} } as any);
+    engine.getClients = () => ({
+      jiraClient: {},
+      freshClient: {
+        getTicket: async () => ({ id: 1, type: 'Incident', subject: 'S', description: '', status: 2, priority: 2 }),
+        updateTicket: async (_: number, payload: any) => { updates.push(payload); return { id: 1, ...payload }; }
+      }
+    });
+    const outcome = await engine.handleJiraEvent({
+      issue: { id: '1', key: 'P-1', fields: { project: { key: 'P' }, issuetype: { name: 'Task' }, summary: 'S', description: null, status: { name: 'Open' }, priority: { name: 'Medium' }, assignee: null, customfield_type: 'Problem' } }
+    }).then(() => undefined, (error: Error) => error.message);
+    return { updates, outcome };
+  };
+  assert.deepEqual(await run('freshservice'), { updates: [], outcome: 'Freshservice ticket type cannot be changed by a field mapping; verify the target record type' });
+  const desk = await run('freshdesk');
+  assert.equal(desk.outcome, undefined);
+  assert.equal(desk.updates.length, 1);
+  assert.equal(desk.updates[0].type, 'Problem');
+});
+
 test('conflict suppression diagnostic uses integration.conflictResolution and failure alerts use event.triggerSource', async () => {
   for (const direction of ['JIRA_TO_FRESH', 'FRESH_TO_JIRA'] as const) {
     const diagnostics: any[] = [];

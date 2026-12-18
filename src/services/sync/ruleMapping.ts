@@ -138,6 +138,22 @@ export function jiraToFreshUpdateSubject(integration: IntegrationRule, summaryMa
   return stripJiraSummary(integration, summaryMapping ? mappedCustomFields.subject : rawSummary, freshTicketId);
 }
 
+/**
+ * Whether a Jira -> Freshworks update of a linked pair writes the mapped ticket `type`. A field mapping never changes a
+ * Freshservice ticket's type: a mapped type that differs from the ticket's (ignoring case) throws, which fails the whole
+ * update, and an equal one is not written; only then is the ticket read, with `readTarget`. Freshdesk takes the type.
+ * Shared by the handler and the rule preview (Project Pitfalls §10).
+ */
+export async function freshUpdateWritesType(platform: FreshConfig['platform'] | undefined, mappedType: unknown,
+  readTarget: () => Promise<FreshTicket>): Promise<boolean> {
+  if (platform !== 'freshservice') return true;
+  const target = await readTarget();
+  if (target.type == null || String(target.type).toLowerCase() !== String(mappedType ?? '').toLowerCase()) {
+    throw new Error('Freshservice ticket type cannot be changed by a field mapping; verify the target record type');
+  }
+  return false;
+}
+
 /** Rejects invalid local mappings before a remote create is reserved. */
 export function preflightFreshCreatePayload(
   integration: IntegrationRule,

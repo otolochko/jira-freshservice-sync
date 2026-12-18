@@ -30,6 +30,15 @@ export function assertFreshTicketTypeCanCreate(platform: FreshConfig['platform']
 }
 
 /**
+ * The ticket type a create sends: none on Freshservice, whose `/tickets` creates incidents (service requests use the
+ * catalog API); otherwise the rule's ticket type, else the mapped one. Shared by `createTicket` and the rule preview
+ * (Project Pitfalls §10).
+ */
+export function freshCreateTicketType(platform: FreshConfig['platform'] | undefined, ticketType: unknown, mappedType: unknown): unknown {
+  return platform === 'freshservice' ? undefined : ticketType || mappedType;
+}
+
+/**
  * Freshdesk has neither ticket tasks nor departments nor workspaces, so an enabled rule on it cannot use sub-task sync, a
  * department or a workspace; Freshservice tickets have no company or product, so one on it cannot use those.
  */
@@ -334,8 +343,9 @@ export class FreshClient {
       if (!this.config.serviceAgentId) throw Object.assign(new Error('Freshworks service agent ID is not configured; it is used as the requester of created tickets'), { status: 400 });
       payload.requester_id = this.config.serviceAgentId;
     }
-    if (this.config.platform === 'freshservice') delete payload.type; // /tickets creates incidents; service requests use the catalog API.
-    else if (ticketType) payload.type = ticketType;
+    const type = freshCreateTicketType(this.config.platform, params.ticketType, standard.type);
+    if (type === undefined) delete payload.type;
+    else payload.type = type;
     if (params.customFields && Object.keys(params.customFields).length > 0) {
       payload.custom_fields = params.customFields;
     }
