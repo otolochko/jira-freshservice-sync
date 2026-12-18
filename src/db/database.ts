@@ -3161,7 +3161,7 @@ export class AppDatabase {
       } : {})
     };
     const rows = this.db.prepare(`SELECT id, type, status, attempts, max_attempts, last_error, scheduled_at, created_at, updated_at, payload,
-        priority, retry_budget, scheduled_by, deferral_reason, deferred_at
+        priority, integration_id, retry_budget, scheduled_by, deferral_reason, deferred_at
       FROM queue_jobs WHERE ${where.join(' AND ')} ORDER BY updated_at DESC, id LIMIT @limit OFFSET @offset`).all(params) as any[];
     const total = (this.db.prepare(`SELECT COUNT(*) AS count FROM queue_jobs WHERE ${where.join(' AND ')}`).get(params) as any).count as number;
     // The holds of the page's rows only (the sort would otherwise compute them for every match), with the same parameters
@@ -3179,7 +3179,8 @@ export class AppDatabase {
       return { id: row.id, type: row.type, status: row.status, attempts: row.attempts, maxAttempts: row.max_attempts,
         lastError: row.last_error, scheduledAt: row.scheduled_at, createdAt: row.created_at, updatedAt: row.updated_at, entity,
         // The record the job is about, for display URLs; the API route returns only the integrationId (error hints).
-        integrationId: typeof payload.integrationId === 'string' ? payload.integrationId : undefined,
+        // A corrupt payload falls back to the column, which the hold flags read too.
+        integrationId: typeof payload.integrationId === 'string' ? payload.integrationId : (row.integration_id ?? undefined),
         jiraKey: typeof payload.jiraKey === 'string' ? payload.jiraKey : undefined,
         freshTicketId: Number.isSafeInteger(Number(payload.freshTicketId)) && Number(payload.freshTicketId) > 0 ? Number(payload.freshTicketId) : undefined,
         priority: row.priority, retryBudget: row.retry_budget ?? null, scheduledBy: row.scheduled_by ?? null, deferralReason: row.deferral_reason ?? null, deferredAt: row.deferred_at ?? null,

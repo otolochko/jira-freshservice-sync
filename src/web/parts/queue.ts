@@ -286,7 +286,10 @@ export function queuePart(api: ApiClient) {
         if (res.status === 401) return;
         if (!res.ok) throw new Error('HTTP ' + res.status);
         const data = await res.json();
-        const counts: Record<string, number> = { ...this.queueCounts, [status]: Number(data.total) || 0 };
+        // While Waiting for narrows the list, its total is not the status count: that comes from its own request, and
+        // the count shown before stays when that request fails.
+        const counts: Record<string, number> = { ...this.queueCounts };
+        if (!holdFiltered) counts[status] = Number(data.total) || 0;
         for (let i = 0; i < counted.length; i++) {
           if (countRes[i] && countRes[i]!.ok) counts[counted[i]] = Number((await countRes[i]!.json()).total) || 0;
         }

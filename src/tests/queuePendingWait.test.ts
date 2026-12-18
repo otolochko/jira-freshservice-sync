@@ -420,6 +420,28 @@ test('JFSHD-175 a job the schedule deferred keeps to the next working window wha
   } finally { await f.close(); }
 });
 
+test('JFSHD-175 a job whose payload cannot be parsed is explained from its rule column, the one its hold flags read', async () => {
+  const f = await fixture();
+  try {
+    f.addRule('wk', { workingOnWeekends: false }); // Saturday noon: closed until Monday
+    f.db.saveIntegration(rule('nocon'));
+    f.insertJob('bad-wk', { rule: 'wk' });
+    f.insertJob('bad-nc', { rule: 'nocon' });
+    f.raw.prepare("UPDATE queue_jobs SET payload = '{not json' WHERE id IN ('bad-wk', 'bad-nc')").run();
+
+    const listed = await f.pending();
+    const wk = listed.byId.get('bad-wk')!;
+    assert.deepEqual([wk.integrationId, wk.rule], ['wk', { name: 'Rule wk', enabled: true, unreadable: false }]);
+    assert.deepEqual(waitOf(wk).holds.map(h => [h.kind, h.until]), [['SCHEDULE', '2026-12-21T00:00:00.000Z']]);
+    assert.match(waitOf(wk).holds[0]!.detail!, /^Weekend execution disabled/);
+    assert.equal(waitOf(wk).notBefore, '2026-12-21T00:00:00.000Z', 'a known end, not "not known"');
+    const nc = listed.byId.get('bad-nc')!;
+    assert.equal(nc.rule!.name, 'Rule nocon');
+    assert.deepEqual(waitOf(nc).holds,
+      [{ kind: 'CONNECTION', until: null, detail: 'No Jira/Freshworks connection assigned', fix: 'RULE' }], 'with its reason and the place to fix it');
+  } finally { await f.close(); }
+});
+
 test('JFSHD-175 a record another run holds keeps its polling job waiting with no known start; a manual sync of it is not held', async () => {
   const f = await fixture();
   try {

@@ -375,7 +375,26 @@ test('the Pending count follows the rule and priority filters only, also while W
   app.setQueueStatus('FAILED');
   await settle();
   assert.equal(app.queueCounts.PENDING, 40);
+
+  // Back on Pending with Waiting for set, the count request fails: the badge keeps 40, never the narrowed total.
+  context.apiRequest = async (url: string) => url.startsWith('/api/queue?status=PENDING&limit=1')
+    ? { ok: false, status: 500, json: async () => ({}) }
+    : jsonRes({ jobs: [], total: url.includes('hold=RETRY') ? 3 : 1 });
+  app.setQueueStatus('PENDING');
+  await settle();
+  assert.equal(app.queueTotal, 3);
+  assert.equal(app.queueCounts.PENDING, 40, 'the count shown before stays');
   app.leaveQueuePage();
+
+  // With no count shown yet, a failed count request leaves none rather than the narrowed total.
+  const fresh = dashboard();
+  fresh.context.apiRequest = context.apiRequest;
+  fresh.app.queueHold = 'RETRY';
+  fresh.app.onQueueFilterChange();
+  await settle();
+  assert.equal(fresh.app.queueTotal, 3);
+  assert.equal(fresh.app.queueCounts.PENDING, undefined);
+  fresh.app.leaveQueuePage();
 });
 
 test('the bulk actions on failed jobs act on every rule, so they hide while a filter is set; the empty row says why it is empty', () => {
