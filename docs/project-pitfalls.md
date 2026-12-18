@@ -2697,6 +2697,17 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
     row with that name or number as its Jira value takes it; a row with an empty Freshworks side is reported as
     clearing an `_id` field (`normalizeFreshPayload` sends `null` for `''`) and as failing for the other fields (`''`
     is rejected). Spaces are rejected for every field; the field settings save them as `''`.
+  - **Fields the product lacks** (`classifyFreshField` in `fieldMapping.ts`, §43, JFSHD-201): a mapping, or a "Fields on
+    resolve / close" row, whose Freshworks field classifies as a standard key (`kind === 'standard'`; `custom_fields.x` and
+    `cf_x` never count) that the connection's product lacks (`FRESHSERVICE_ONLY_FIELD_IDS` on Freshdesk,
+    `FRESHDESK_ONLY_FIELD_IDS` on Freshservice in `catalogues.ts`). A mapping that writes to Freshworks gets "the provider
+    refuses the whole write", one that only reads Freshworks → Jira gets "never reads a value"; a mapping off on both create
+    and update, or against the rule direction, is skipped. A resolve row is checked only when the rule is not Freshworks →
+    Jira (resolve fields are sent only Jira → Freshworks) and is shown on the Statuses stage. Freshservice also gets a
+    warning for `workspace_id` written on update (the provider refuses a changed workspace). A numeric-id field the
+    product lacks (`urgency` or `department_id` on Freshdesk, `product_id` on Freshservice) gets only this warning, not
+    the option-row ones above. Nothing is shown while the connection's platform is unknown. The module imports
+    `classifyFreshField` instead of copying it.
 - **Rule (form field names are not ticket keys):** the Freshworks form field catalogue names some built-in fields
   differently from the ticket (`group` → `group_id`, `department`, `agent`, `requester`, `ticket_type`, `company`,
   `product`). The editor turns them into ticket keys with `freshTicketKey` (`src/web/parts/wizard/catalogues.ts`) for
@@ -3523,10 +3534,16 @@ The 2026-12-14 audit of the differences is docs/freshdesk-parity-audit.md.
   department it matches no new Freshdesk ticket; the handlers do not ignore the department, because that would widen
   the rule without anyone asking. With sub-task sync the Jira poller still adds `subTaskIssueTypes()` to its JQL and
   each job that reaches a task call fails once with the 400 message. A custom host
-  (`ALLOW_CUSTOM_PROVIDER_HOSTS=true`) is not tied to a platform. Field mappings are not checked against the
-  platform: a Freshservice-only field name (`category`, `urgency`, `impact`, `department_id`) typed into a Freshdesk
-  rule, or `company_id` / `product_id` into a Freshservice rule, is sent and rejected by the provider; the same holds
-  for `workspace_id` mapped on a Freshdesk rule. An update of a
+  (`ALLOW_CUSTOM_PROVIDER_HOSTS=true`) is not tied to a platform. Field mappings and "Fields on resolve / close" rows are
+  only warned about by the rule editor (JFSHD-201), never refused, so a rule saved through the API, an import or a declarative apply gets no
+  warning. Such a name (a Freshservice-only `category`, `sub_category`, `item_category`, `urgency`, `impact`, `workspace_id`,
+  `department_id` or `resolution_notes` on a Freshdesk rule; `company_id` or `product_id` on a Freshservice rule) is still
+  sent top-level, because `classifyFreshField` does not know the product, and the provider refuses the whole create or
+  update with HTTP 400: `invalid_field`, and `require_feature` for `workspace_id` and `department_id` on the tested Freshdesk
+  plan (checked on the sandboxes on 2026-12-18). A Freshservice update that sends `workspace_id` is refused with
+  `invalid_value` ("The workspace of a Ticket cannot be changed through the Update action") when it differs from the
+  ticket's workspace, and then nothing in that update is applied; the same workspace is accepted and changes nothing. A warning
+  and not a refusal, because a refusal would block saving rules that exist today. An update of a
   connection (`PUT /api/connections/:id`) does not look at the enabled rules that use it: a connection moved to the
   other product (platform and domain together; without a confirmation when it has no synchronized records) leaves
   those rules with their options, as it always did with the Service Request ticket type, until each is saved again.
@@ -3537,7 +3554,8 @@ The 2026-12-14 audit of the differences is docs/freshdesk-parity-audit.md.
   create and update; custom hosts), `src/tests/integrationTransfer.test.ts` (apply and its dry run),
   `src/tests/freshClient.test.ts` (no request is made; the error is a fatal `VALIDATION`, not `NOT_FOUND`) and
   `src/tests/dashboardFreshRouting.test.ts` (payload and markup); `src/tests/ruleTemplates.test.ts` and
-  `src/tests/dashboardRuleTemplates.test.ts` (templates per product).
+  `src/tests/dashboardRuleTemplates.test.ts` (templates per product); `src/tests/dashboardWizardDraft.test.ts` (the editor
+  warnings for fields the product lacks, and that the dashboard passes the connection's platform).
 
 ## 44. Attachment size limits count the files of one note; an oversized file is skipped once
 

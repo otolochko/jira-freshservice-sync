@@ -9,7 +9,11 @@ const standardFields: Record<string, string> = {
   resolution_notes: 'resolution_notes'
 };
 
-/** An explicit custom_fields prefix allows custom fields with standard-looking names. */
+/**
+ * An explicit custom_fields prefix allows custom fields with standard-looking names. It does not know the product: a standard
+ * name the connection's product lacks is still sent top-level, and the rule editor warns about it (`src/web/wizardWarnings.ts`,
+ * Project Pitfalls §43).
+ */
 export function classifyFreshField(field: string): { kind: 'standard' | 'custom'; key: string } {
   const trimmed = field.trim();
   const explicit = trimmed.match(/^custom_fields\.(.+)$/i);

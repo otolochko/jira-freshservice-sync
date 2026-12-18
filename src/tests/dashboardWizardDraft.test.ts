@@ -891,3 +891,97 @@ test('a Jira date mapped to a Freshservice date with a time is warned about only
   app.connections[0].config.dateTimezone = 'Europe/Kyiv';
   assert.equal(shown(), 0);
 });
+
+test('a standard ticket field only the other Freshworks product has is warned about in a mapping (JFSHD-201)', () => {
+  const run = (platform: string | undefined, freshField: string, extra: Record<string, unknown> = {}, rule: Record<string, unknown> = {}) =>
+    plain(collectWizardWarnings({ direction: 'BIDIRECTIONAL', statusMappings: [],
+      fieldMappings: [{ jiraField: 'customfield_1', freshField, direction: 'BIDIRECTIONAL', ...extra }], ...rule }, [], null, [], [], platform))
+      .filter((w: { message: string }) => / is not a Fresh(desk|service) ticket field/.test(w.message));
+  const writes = 'Freshdesk refuses every create or update that sends it (HTTP 400), so the whole write fails. Map a custom field (custom_fields.<name>) instead, or remove the mapping.';
+
+  // Freshdesk
+  assert.deepEqual(run('freshdesk', 'category'), [{ stage: 'fields', message: `category is not a Freshdesk ticket field (only Freshservice has it). ${writes}` }]);
+  assert.equal(run('freshdesk', ' Category ')[0].message.startsWith('Category is not a Freshdesk ticket field'), true, 'the name as typed, trimmed');
+  assert.equal(run('freshdesk', 'subcategory').length, 1, 'an alias of sub_category');
+  for (const field of ['sub_category', 'item_category', 'urgency', 'impact', 'workspace_id', 'department_id', 'departmentid', 'resolution_notes']) {
+    assert.equal(run('freshdesk', field).length, 1, field);
+  }
+  for (const field of ['custom_fields.category', 'cf_category', 'company_id', 'subject', 'tags', 'status', 'group_id']) {
+    assert.deepEqual(run('freshdesk', field), [], field);
+  }
+  assert.deepEqual(run('freshdesk', 'category', { syncOnCreate: false, syncOnUpdate: false }), []);
+  assert.equal(run('freshdesk', 'category', { syncOnCreate: false }).length, 1);
+  assert.deepEqual(run('freshdesk', 'category', { direction: 'FRESH_TO_JIRA' }),
+    [{ stage: 'fields', message: 'category is not a Freshdesk ticket field (only Freshservice has it), so this Freshdesk → Jira mapping never reads a value.' }]);
+  assert.equal(run('freshdesk', 'category', {}, { direction: 'FRESH_TO_JIRA' })[0].message.endsWith('never reads a value.'), true);
+  assert.deepEqual(run('freshdesk', 'category', { direction: 'JIRA_TO_FRESH' }, { direction: 'FRESH_TO_JIRA' }), [], 'against the rule direction it never runs');
+  assert.deepEqual(run('freshdesk', 'category', { direction: 'FRESH_TO_JIRA' }, { direction: 'JIRA_TO_FRESH' }), []);
+  assert.equal(run('freshdesk', 'category', { direction: 'JIRA_TO_FRESH' }, { direction: 'JIRA_TO_FRESH' }).length, 1);
+  // Without a known product nothing is reported
+  assert.deepEqual(run('', 'category'), []);
+  assert.deepEqual(run(undefined, 'category'), []);
+  assert.deepEqual(run('other', 'company_id'), []);
+
+  // Freshservice
+  assert.deepEqual(run('freshservice', 'company_id'), [{ stage: 'fields', message: 'company_id is not a Freshservice ticket field (only Freshdesk has it). '
+    + writes.replace('Freshdesk refuses', 'Freshservice refuses') }]);
+  assert.equal(run('freshservice', 'product_id').length, 1);
+  for (const field of ['category', 'urgency', 'department_id', 'resolution_notes', 'cf_category']) assert.deepEqual(run('freshservice', field), [], field);
+
+  // A numeric-id field the product lacks gets no option-row warning beside it
+  const all = (platform: string, freshField: string) => plain(collectWizardWarnings({ direction: 'BIDIRECTIONAL', statusMappings: [],
+    fieldMappings: [{ jiraField: 'customfield_1', freshField, direction: 'BIDIRECTIONAL' }] }, [], null, [], [], platform))
+    .filter((w: { stage: string }) => w.stage === 'fields').length;
+  for (const field of ['urgency', 'impact', 'department_id']) assert.equal(all('freshdesk', field), 1, field);
+  assert.equal(all('freshservice', 'product_id'), 1);
+  assert.equal(all('freshservice', 'urgency'), 1, 'the option-row warning stays where the product has the field');
+});
+
+test('workspace_id is warned about on a Freshservice mapping that writes on update (JFSHD-201)', () => {
+  const run = (freshField: string, extra: Record<string, unknown> = {}, direction = 'BIDIRECTIONAL', platform = 'freshservice') =>
+    plain(collectWizardWarnings({ direction, statusMappings: [], fieldMappings: [{ jiraField: 'customfield_1', freshField, direction: 'JIRA_TO_FRESH', ...extra }] }, [], null, [], [], platform))
+      .filter((w: { message: string }) => w.message.startsWith('workspace_id is set only'));
+  assert.deepEqual(run('workspace_id'), [{ stage: 'fields', message: 'workspace_id is set only when a ticket is created: Freshservice refuses an update that changes the workspace '
+    + '(HTTP 400; a ticket changes workspace only by a move), so the whole update fails whenever the mapped value differs from the ticket\'s workspace. Turn off "Sync on update" for this mapping.' }]);
+  assert.equal(run('workspace_id', { direction: 'BIDIRECTIONAL' }).length, 1);
+  assert.equal(run('workspace_id', { syncOnUpdate: true, syncOnCreate: false }).length, 1);
+  assert.deepEqual(run('workspace_id', { syncOnUpdate: false }), [], 'a create-only mapping is fine');
+  assert.deepEqual(run('workspace_id', { direction: 'FRESH_TO_JIRA' }), []);
+  assert.deepEqual(run('workspace_id', {}, 'FRESH_TO_JIRA'), []);
+  assert.deepEqual(run('custom_fields.workspace_id'), []);
+  assert.deepEqual(run('cf_workspace_id'), []);
+  assert.deepEqual(run('workspace_id', {}, 'BIDIRECTIONAL', 'freshdesk'), [], 'Freshdesk has the other warning');
+  assert.deepEqual(run('workspace_id', {}, 'BIDIRECTIONAL', ''), []);
+});
+
+test('a resolve / close field the product lacks is warned about under the status matrix (JFSHD-201)', () => {
+  const run = (platform: string, field: string, direction = 'BIDIRECTIONAL') =>
+    plain(collectWizardWarnings({ direction, statusMappings: [{ jiraStatus: 'To Do', freshStatus: '2', isCreationDefault: true }], freshResolveFields: [{ field, value: 'Done' }] }, [], null, [], [], platform))
+      .filter((w: { message: string }) => w.message.startsWith('Fields on resolve'));
+  assert.deepEqual(run('freshdesk', 'resolution_notes'), [{ stage: 'statuses', message: 'Fields on resolve / close: resolution_notes is not a Freshdesk ticket field (only Freshservice has it), '
+    + 'so Freshdesk refuses the update that resolves or closes the ticket (HTTP 400). Use a custom field such as cf_resolution.' }]);
+  assert.equal(run('freshdesk', 'category').length, 1);
+  assert.deepEqual(run('freshdesk', 'cf_resolution'), []);
+  assert.deepEqual(run('freshdesk', 'custom_fields.resolution_notes'), []);
+  assert.deepEqual(run('freshdesk', 'resolution_notes', 'FRESH_TO_JIRA'), [], 'resolve fields are sent only Jira → Freshworks');
+  assert.equal(run('freshdesk', 'resolution_notes', 'JIRA_TO_FRESH').length, 1);
+  assert.deepEqual(run('freshservice', 'resolution_notes'), []);
+  assert.deepEqual(run('', 'resolution_notes'), []);
+  assert.equal(run('freshservice', 'company_id')[0].message,
+    'Fields on resolve / close: company_id is not a Freshservice ticket field (only Freshdesk has it), so Freshservice refuses the update that resolves or closes the ticket (HTTP 400). Use a custom field.');
+});
+
+test('the dashboard passes the platform of the selected Freshworks connection to the field warnings (JFSHD-201)', () => {
+  const { app } = dashboard();
+  app.connections = [{ id: 'fd', type: 'fresh', name: 'Desk', usedBy: [], config: { platform: 'freshdesk', domain: 'a.freshdesk.com' } },
+    { id: 'fs', type: 'fresh', name: 'Service', usedBy: [], config: { platform: 'freshservice', domain: 'a.freshservice.com' } }];
+  app.wizardForm.fieldMappings = [{ jiraField: 'customfield_1', freshField: 'category', direction: 'BIDIRECTIONAL' }];
+  app.wizardForm.freshResolveFields = [{ field: 'resolution_notes', value: 'Done' }];
+  const lacking = () => app.wizardWarnings.filter((w: { message: string }) => /is not a Fresh(desk|service) ticket field/.test(w.message)).map((w: { stage: string }) => w.stage);
+  app.wizardForm.freshConnectionId = 'fd';
+  assert.deepEqual(plain(lacking()), ['fields', 'statuses']);
+  app.wizardForm.freshConnectionId = 'fs';
+  assert.deepEqual(plain(lacking()), []);
+  app.wizardForm.freshConnectionId = '';
+  assert.deepEqual(plain(lacking()), []);
+});

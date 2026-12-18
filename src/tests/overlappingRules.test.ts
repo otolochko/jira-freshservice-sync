@@ -42,7 +42,7 @@ test('two rules match one new Jira issue: the job that runs first creates and li
 test('two rules match one new Freshworks ticket: the job that runs first creates and links it, the other rule skips it', async () => {
   const s = overlappingRules();
   try {
-    s.ticket = { id: 99, type: 'Question', group_id: 23, subject: 'Customer question', description: '<p>Help</p>', status: 2, priority: 2, category: 'Software', updated_at: '2026-01-01T00:00:00.000Z' };
+    s.ticket = { id: 99, type: 'Question', group_id: 23, subject: 'Customer question', description: '<p>Help</p>', status: 2, priority: 2, custom_fields: { cf_category: 'Software' }, updated_at: '2026-01-01T00:00:00.000Z' };
     await s.engine.handleFreshEvent({ triggerSource: 'POLLING', integrationId: 'rule', runId: 'r1', ticket: { id: 99 } });
     assert.equal(s.jiraCreates.length, 1);
     assert.equal(s.db.getSyncLinkByFreshId(s.ids.freshConnectionId, 99)?.integrationId, 'rule');

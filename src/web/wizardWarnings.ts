@@ -10,7 +10,11 @@
 //   used only when no field mapping owns the Jira status (systemMapping in ruleMapping.ts);
 // - dates: shapeDate (jiraFieldShaping.ts) and startFreshDatesAtLocalMidnight (ruleMapping.ts) use the time zone of the
 //   Freshworks connection, UTC without one;
-// - the labels <-> tags filter: isLabelTagMapping (src/services/sync/labelTagMerge.ts), the only mappings it applies to.
+// - the labels <-> tags filter: isLabelTagMapping (src/services/sync/labelTagMerge.ts), the only mappings it applies to;
+// - the product of a field: classifyFreshField (src/services/sync/fieldMapping.ts) sends a standard name top-level whatever
+//   the product, and the provider refuses one its product lacks (Project Pitfalls §43).
+import { classifyFreshField } from '../services/sync/fieldMapping.js';
+import { FRESHDESK_ONLY_FIELD_IDS, FRESHSERVICE_ONLY_FIELD_IDS } from './parts/wizard/catalogues.js';
 import type { JiraCreateMetaFieldInfo } from './dto.js';
 
 export type WizardStage = 'general' | 'features' | 'filters' | 'statuses' | 'priorities' | 'fields';
@@ -41,6 +45,7 @@ export interface WarningRule {
   jiraCustomFieldForTicketId?: unknown;
   statusMappings?: Array<{ jiraStatus?: string; freshStatus?: unknown; direction?: string; isCreationDefault?: boolean }>;
   priorityMappings?: Array<{ jiraPriority?: string; freshPriority?: unknown; direction?: string }>;
+  freshResolveFields?: Array<{ field?: string; value?: string }>;
   fieldMappings?: Array<{ jiraField?: string; freshField?: string; direction?: string; syncOnCreate?: boolean; syncOnUpdate?: boolean;
     defaultValueOnCreate?: unknown; emptyFallback?: unknown; valueMapping?: Array<{ from?: unknown; to?: unknown }> }>;
   userSync?: { userMappings?: unknown[]; fallbackJiraAccountId?: unknown; [key: string]: unknown };
@@ -111,6 +116,16 @@ const isLabelTagMapping = (m: { jiraField?: string; freshField?: string }) =>
 const blank = (value: unknown) => value === undefined || value === null || String(value).trim() === '';
 
 /**
+ * The standard ticket key a Freshworks field names when the product lacks it (`classifyFreshField` reads the name; a custom
+ * field never counts), else null. `platform` is 'freshservice' or 'freshdesk'; anything else lacks no key.
+ */
+function keyMissingOnProduct(field: string | undefined, platform: string): string | null {
+  const missing = platform === 'freshdesk' ? FRESHSERVICE_ONLY_FIELD_IDS : platform === 'freshservice' ? FRESHDESK_ONLY_FIELD_IDS : [];
+  const { kind, key } = classifyFreshField(String(field ?? ''));
+  return kind === 'standard' && missing.includes(key) ? key : null;
+}
+
+/**
  * Status or priority rows that can never be used. A row's Jira -> Freshworks use is shadowed by an earlier row usable
  * Jira -> Freshworks with the same Jira name (case-insensitive); its Freshworks -> Jira use by an earlier row usable
  * Freshworks -> Jira with the same Freshworks code. Only a row shadowed in every direction it takes part in that the rule
@@ -154,9 +169,11 @@ function unusedRows(
  * mapping to apply to, and option values without the numeric id Freshworks uses for the field (`freshIdField`). `jiraFields` is the field catalogue with schema (a field without one
  * is skipped); `createMeta` the create screen of the rule's issue type, or null while unknown; `freshStatuses` the statuses of the
  * Freshworks connection, empty while they are not loaded (then no status is reported as uncovered); `zonelessDates` the
- * Freshservice date fields that hold a time, only for a connection without a time zone of dates.
+ * Freshservice date fields that hold a time, only for a connection without a time zone of dates. `freshPlatform` ('freshservice' or 'freshdesk', anything
+ * else is unknown) is the product of the Freshworks connection: it adds the warnings for a standard ticket field in a mapping or a
+ * resolve / close row that the product lacks, and for `workspace_id` written by a Freshservice update.
  */
-export function collectWizardWarnings(rule: WarningRule, jiraFields: WarningJiraField[], createMeta: JiraCreateMetaFieldInfo[] | null, freshStatuses: Array<{ id: number; name: string }> = [], zonelessDates: string[] = []): WizardWarning[] {
+export function collectWizardWarnings(rule: WarningRule, jiraFields: WarningJiraField[], createMeta: JiraCreateMetaFieldInfo[] | null, freshStatuses: Array<{ id: number; name: string }> = [], zonelessDates: string[] = [], freshPlatform: string = ''): WizardWarning[] {
   const warnings: WizardWarning[] = [];
   const direction = rule.direction;
   const fieldMappings = rule.fieldMappings || [];
@@ -256,9 +273,10 @@ export function collectWizardWarnings(rule: WarningRule, jiraFields: WarningJira
 
   // f. A group, department, company, product, status, priority, urgency, impact or source is a number in Freshworks: a name fails
   // the write (normalizeFreshPayload) and never matches what Freshworks returns (applyValueMapping).
+  // A field the product lacks gets only its own warning (g): its option rows do not matter.
   for (const mapping of fieldMappings) {
     const idField = freshIdField(mapping.freshField);
-    if (!idField || (mapping.syncOnCreate === false && mapping.syncOnUpdate === false)) continue;
+    if (!idField || (mapping.syncOnCreate === false && mapping.syncOnUpdate === false) || keyMissingOnProduct(mapping.freshField, freshPlatform)) continue;
     const toFresh = direction !== 'FRESH_TO_JIRA' && mapping.direction !== 'FRESH_TO_JIRA';
     if (!toFresh && (direction === 'JIRA_TO_FRESH' || mapping.direction === 'JIRA_TO_FRESH')) continue;
     const target = jiraTarget(mapping.jiraField);
@@ -317,6 +335,39 @@ export function collectWizardWarnings(rule: WarningRule, jiraFields: WarningJira
       ? `${idField} takes a numeric Freshworks ${noun} id, but ${without}, so those values fail the sync.`
       : `Freshworks returns ${idField} as a numeric id, but ${without}, so those rows never match: ${unmapped}.`)
       + ` Open the field settings and pick each ${noun} from the list, as "Name (ID: 12)".` });
+  }
+  // g. A standard name only the other product has is sent top-level (classifyFreshField) and the provider refuses it, with the
+  // whole create or update. A mapping that is off or against the rule direction never runs.
+  const product = freshPlatform === 'freshdesk' ? 'Freshdesk' : 'Freshservice';
+  const other = freshPlatform === 'freshdesk' ? 'Freshservice' : 'Freshdesk';
+  for (const mapping of fieldMappings) {
+    const key = keyMissingOnProduct(mapping.freshField, freshPlatform);
+    if (!key || (mapping.syncOnCreate === false && mapping.syncOnUpdate === false)
+      || (direction === 'FRESH_TO_JIRA' && mapping.direction === 'JIRA_TO_FRESH') || (direction === 'JIRA_TO_FRESH' && mapping.direction === 'FRESH_TO_JIRA')) continue;
+    const name = String(mapping.freshField).trim();
+    const writes = direction !== 'FRESH_TO_JIRA' && mapping.direction !== 'FRESH_TO_JIRA';
+    const lack = `${name} is not a ${product} ticket field (only ${other} has it)`;
+    warnings.push({ stage: 'fields', message: writes
+      ? `${lack}. ${product} refuses every create or update that sends it (HTTP 400), so the whole write fails. Map a custom field (custom_fields.<name>) instead, or remove the mapping.`
+      : `${lack}, so this ${product} → Jira mapping never reads a value.` });
+  }
+
+  // g2. Freshservice refuses an update that changes the workspace of a ticket (a ticket changes workspace only by a move).
+  if (freshPlatform === 'freshservice') {
+    for (const mapping of fieldMappings) {
+      const { kind, key } = classifyFreshField(String(mapping.freshField ?? ''));
+      if (kind !== 'standard' || key !== 'workspace_id') continue;
+      if (direction === 'FRESH_TO_JIRA' || mapping.direction === 'FRESH_TO_JIRA' || mapping.syncOnUpdate === false) continue;
+      warnings.push({ stage: 'fields', message: `${String(mapping.freshField).trim()} is set only when a ticket is created: Freshservice refuses an update that changes the workspace (HTTP 400; a ticket changes workspace only by a move), so the whole update fails whenever the mapped value differs from the ticket's workspace. Turn off "Sync on update" for this mapping.` });
+    }
+  }
+
+  // h. The same for a "Fields on resolve / close" row; these are sent only Jira -> Freshworks.
+  if (direction !== 'FRESH_TO_JIRA') {
+    for (const row of rule.freshResolveFields || []) {
+      if (!keyMissingOnProduct(row.field, freshPlatform)) continue;
+      warnings.push({ stage: 'statuses', message: `Fields on resolve / close: ${String(row.field).trim()} is not a ${product} ticket field (only ${other} has it), so ${product} refuses the update that resolves or closes the ticket (HTTP 400). Use a custom field${freshPlatform === 'freshdesk' ? ' such as cf_resolution' : ''}.` });
+    }
   }
   return warnings;
 }
