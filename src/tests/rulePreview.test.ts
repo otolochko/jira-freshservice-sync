@@ -36,10 +36,12 @@ const TABLES = ['sync_links', 'sync_logs', 'creation_intents', 'side_effect_inte
 const counts = (db: AppDatabase) => Object.fromEntries(TABLES.map(table =>
   [table, ((db as any).db.prepare(`SELECT COUNT(*) AS n FROM ${table}`).get() as { n: number }).n]));
 
-function fixture(t: TestContext, ruleOver: Partial<IntegrationRule> = {}, remote: { issue?: any; ticket?: any; jql?: boolean; editMeta?: any; editMetaError?: Error; createMeta?: any; comments?: any[]; conversations?: any[]; dateTimezone?: string } = {}) {
+function fixture(t: TestContext, ruleOver: Partial<IntegrationRule> = {}, remote: { issue?: any; ticket?: any; jql?: boolean; editMeta?: any; editMetaError?: Error; createMeta?: any; comments?: any[]; conversations?: any[]; dateTimezone?: string; freshdesk?: boolean } = {}) {
   const db = new AppDatabase(':memory:');
   t.after(() => db.close());
-  const ids = saveConnectedIntegration(db, rule(ruleOver));
+  const ids = saveConnectedIntegration(db, rule(ruleOver), remote.freshdesk
+    ? { jiraConnectionId: addJiraConnection(db), freshConnectionId: addFreshConnection(db, { config: { platform: 'freshdesk', domain: 'test.freshdesk.com' } }) }
+    : undefined);
   const integration = db.getIntegration('i')!;
   const jiraClient = readOnlyClient({ getIssue: async () => remote.issue ?? jiraIssue(), matchesIssueJql: async () => remote.jql ?? true,
     getEditMeta: async () => { if (remote.editMetaError) throw remote.editMetaError; return remote.editMeta ?? {}; }, getCreateFieldMeta: async () => remote.createMeta,
@@ -145,6 +147,42 @@ test('J->F linked: Jira holding only our "[Image: X]" text for a Freshworks imag
   const edited = fixture(t, {}, { issue: lossyIssue('[Image: error screen.png] and more'), ticket: freshTicket({ description: html }) });
   edited.link();
   assert.equal(field(await edited.run({ jiraKey: 'P-1' }), 'description').changes, true);
+});
+
+test('J->F ticket type: the preview reports the Freshservice refusal of a type change and lists the type a create sends (JFSHD-204)', async t => {
+  const typeMapping: Partial<IntegrationRule> = { fieldMappings: [{ jiraField: 'customfield_type', freshField: 'type', direction: 'JIRA_TO_FRESH' }] };
+  const refusal = 'Freshservice ticket type cannot be changed by a field mapping; verify the target record type';
+  // Freshservice, linked: a differing type fails the whole update, an equal one (ignoring case) is not written.
+  const differs = fixture(t, typeMapping, { issue: jiraIssue({ customfield_type: 'Service Request' }) });
+  differs.link();
+  const refused = await differs.run({ jiraKey: 'P-1' });
+  assert.equal(refused.action, 'UPDATE');
+  assert.deepEqual(refused.errors, [refusal]);
+  assert.deepEqual(field(refused, 'type'), { field: 'type', current: 'Incident', proposed: 'Service Request', changes: true });
+  const equal = fixture(t, typeMapping, { issue: jiraIssue({ customfield_type: 'incident' }) });
+  equal.link();
+  const kept = await equal.run({ jiraKey: 'P-1' });
+  assert.deepEqual(kept.errors, []);
+  assert.equal(field(kept, 'type').changes, false);
+  const untyped = fixture(t, typeMapping, { issue: jiraIssue({ customfield_type: 'Incident' }), ticket: freshTicket({ type: null }) });
+  untyped.link();
+  assert.deepEqual((await untyped.run({ jiraKey: 'P-1' })).errors, [refusal]);
+  // Freshservice, create: createTicket sends no type, neither the rule's nor the mapped one.
+  const created = await fixture(t, { ...typeMapping, freshTicketType: 'Incident' }, { issue: jiraIssue({ customfield_type: 'incident' }) }).run({ jiraKey: 'P-1' });
+  assert.equal(created.action, 'CREATE');
+  assert.deepEqual(created.errors, []);
+  assert.equal(field(created, 'type'), undefined);
+  // Freshdesk: an update writes the mapped type; a create sends the rule's type, else the mapped one.
+  const desk = fixture(t, typeMapping, { issue: jiraIssue({ customfield_type: 'Problem' }), freshdesk: true });
+  desk.link();
+  const deskUpdate = await desk.run({ jiraKey: 'P-1' });
+  assert.deepEqual(deskUpdate.errors, []);
+  assert.deepEqual(field(deskUpdate, 'type'), { field: 'type', current: 'Incident', proposed: 'Problem', changes: true });
+  const deskMapped = await fixture(t, typeMapping, { issue: jiraIssue({ customfield_type: 'Problem' }), freshdesk: true }).run({ jiraKey: 'P-1' });
+  assert.equal(field(deskMapped, 'type').proposed, 'Problem');
+  const deskRule = await fixture(t, { ...typeMapping, freshTicketType: 'Question' }, { issue: jiraIssue({ customfield_type: 'question' }), freshdesk: true }).run({ jiraKey: 'P-1' });
+  assert.deepEqual(deskRule.errors, []);
+  assert.equal(field(deskRule, 'type').proposed, 'Question');
 });
 
 test('J->F linked under FRESH_WINS notes that polling writes are blocked', async t => {

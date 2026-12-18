@@ -37,6 +37,8 @@ test('Freshdesk creation passes type and invalid Freshservice type fails before 
   await assert.rejects(service.createTicket({ subject: 'S', description: 'D', ticketType: 'Service Request' }), /catalog item/);
   assert.throws(() => assertFreshTicketTypeCanCreate('freshservice', 'Service Request'), /catalog item/);
   assert.equal(called, 1);
+  await desk.createTicket({ subject: 'S', description: 'D', standardFields: { type: 'Question' } });
+  assert.equal(body.type, 'Question'); // without a rule type the mapped one is sent
   await assert.rejects(desk.createTicket({ subject: 'S', description: 'D', ticketType: 'Problem', standardFields: { type: 'Incident' } }), /conflicts/);
 });
 

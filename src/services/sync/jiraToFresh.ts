@@ -6,7 +6,7 @@ import type { FieldMapping, FreshTicket, IntegrationRule, JiraSyncEvent, SyncLin
 import { ScheduleDeferredError } from './scheduleHelper.js';
 import { stampRunRuleVersion } from '../../db/logRun.js';
 import { acquireRecordLocks, assertWithinSchedule, cleanupCreationMarker, RecordBusyError, reportDiagnostic, skipSameSiteRecord, writeLinkArtifacts } from './handlerSteps.js';
-import { buildJiraToFreshCreateInput, freshCreateWorkspace, jiraToFreshUpdateSubject, preflightFreshCreatePayload, resolveJiraToFreshValues, startFreshDatesAtLocalMidnight } from './ruleMapping.js';
+import { buildJiraToFreshCreateInput, freshCreateWorkspace, freshUpdateWritesType, jiraToFreshUpdateSubject, preflightFreshCreatePayload, resolveJiraToFreshValues, startFreshDatesAtLocalMidnight } from './ruleMapping.js';
 import { createWithRecovery, findFreshCreationMarker, needsCreationRecoveryReview, guardPendingCreationTarget, CREATION_RECOVERY_REVIEW_MESSAGE } from './creationRecovery.js';
 import { classifyFreshField } from './fieldMapping.js';
 import { addFreshResolveFields, closesFreshTicket } from './freshResolveFields.js';
@@ -617,12 +617,8 @@ export async function handleJiraEvent(ctx: SyncHandlerContext, event: JiraSyncEv
         for (const key of Object.keys(updatePayload)) {
           if (updatePayload[key] === undefined) delete updatePayload[key];
         }
-        if (updatePayload.type !== undefined && ctx.db.getFreshConnectionConfig(freshConnectionId)?.platform === 'freshservice') {
-          const target = targetFreshTicket ?? await freshClient.getTicket(link.freshTicketId);
-          targetFreshTicket = target;
-          if (target.type == null || String(target.type).toLowerCase() !== String(updatePayload.type ?? '').toLowerCase()) {
-            throw new Error('Freshservice ticket type cannot be changed by a field mapping; verify the target record type');
-          }
+        if (updatePayload.type !== undefined && !await freshUpdateWritesType(ctx.db.getFreshConnectionConfig(freshConnectionId)?.platform,
+          updatePayload.type, async () => targetFreshTicket ??= await freshClient.getTicket(link.freshTicketId))) {
           delete updatePayload.type;
         }
         if (updatePayload.description !== undefined) {

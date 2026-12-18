@@ -974,6 +974,12 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
   `mergeLabelTags` / `sameLabelTagSet` give the tags or labels row, and `newestCommentHeader` (`commentSync.ts`) picks
   the comment with `copiesJiraComment` / `copiesFreshConversation`, the predicates of the comment passes, and renders it
   with `renderCommentHeader` (§36).
+- **Rule (JFSHD-204):** the Freshworks `type` row calls the sync's own decisions, which live outside the handler's field
+  conditions: `freshCreateTicketType` (`freshClient.ts`, used by `createTicket`) gives the type a create sends (none on
+  Freshservice), and `freshUpdateWritesType` (`ruleMapping.ts`, used by `jiraToFresh.ts`) refuses a differing type on
+  a Freshservice update, which the preview lists in `errors`, and leaves out an equal one (`changes: false`). A check
+  that the handler or the client makes on a mapped value belongs in such a shared function, not inline.
+  - **Check:** the ticket type test of `src/tests/rulePreview.test.ts` covers both platforms, linked and new.
 - **Known remainder:** for a Freshworks ticket the preview shows only the target Jira status. It does not show which
   transition would be used, the `jiraTransitionFields` it would send, a `jiraTransitionPaths` walk, or whether the
   workflow can reach the status at all (that needs the issue's transitions, §30).

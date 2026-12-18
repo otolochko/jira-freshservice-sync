@@ -9,7 +9,8 @@ import { classifyFreshField } from './fieldMapping.js';
 import { extractFieldValue, findPreferredFieldMapping } from './fieldMappers.js';
 import { isLabelTagMapping, mergeLabelTags, sameLabelTagSet } from './labelTagMerge.js';
 import { jiraFieldMatches } from './linkSnapshots.js';
-import { buildFreshToJiraCreateInput, buildJiraToFreshCreateInput, freshToJiraUpdateSummary, jiraToFreshUpdateSubject, preflightFreshCreatePayload, resolveFreshToJiraValues, resolveJiraToFreshValues, shapeFreshToJiraFields } from './ruleMapping.js';
+import { freshCreateTicketType } from '../freshservice/freshClient.js';
+import { buildFreshToJiraCreateInput, buildJiraToFreshCreateInput, freshToJiraUpdateSummary, freshUpdateWritesType, jiraToFreshUpdateSubject, preflightFreshCreatePayload, resolveFreshToJiraValues, resolveJiraToFreshValues, shapeFreshToJiraFields } from './ruleMapping.js';
 import type { JiraFieldMetaMap } from './jiraFieldShaping.js';
 import type { JiraClient } from '../jira/jiraClient.js';
 import { describeTriggerFilters, matchesTriggerFilters, resolveActiveTriggerFilters } from './triggerFilters.js';
@@ -142,13 +143,14 @@ async function previewJiraToFresh(db: AppDatabase, clients: IntegrationClients, 
   for (const entry of mapped.mappedCustomFields.skipped) result.reasons.push(`Not written: ${entry.field} (${entry.reason})`);
   const { mappedResponderId, mappedStatus, mappedPriority, mappedCustomFields } = mapped;
 
+  const freshPlatform = db.getFreshConnectionConfig(freshConnectionId)?.platform;
   if (!link) {
     result.action = 'CREATE';
     let subject: unknown = rawSummary;
     let description: unknown = rawDescHtml;
     try {
       const built = buildJiraToFreshCreateInput(integration, issue.key ?? jiraKey, rawSummary, rawDescHtml, mappedCustomFields,
-        db.getFreshConnectionConfig(freshConnectionId)?.platform ?? 'freshservice');
+        freshPlatform ?? 'freshservice');
       subject = built.createSubject;
       description = built.description;
       preflightFreshCreatePayload(integration, { mappedStatus, mappedPriority, mappedResponderId }, mappedCustomFields);
@@ -158,9 +160,11 @@ async function previewJiraToFresh(db: AppDatabase, clients: IntegrationClients, 
     const proposed = new Map<string, unknown>([
       ['subject', subject], ['description', description], ['status', mappedStatus], ['priority', mappedPriority],
       ['responder_id', mappedResponderId], ['department_id', integration.freshDepartmentId], ['group_id', integration.freshGroupId],
-      ['product_id', integration.freshProductId], ['workspace_id', integration.freshWorkspaceId], ['type', integration.freshTicketType]
+      ['product_id', integration.freshProductId], ['workspace_id', integration.freshWorkspaceId],
+      ['type', freshCreateTicketType(freshPlatform, integration.freshTicketType, mappedCustomFields.standard.type)]
     ]);
-    for (const [key, value] of Object.entries(mappedCustomFields.standard)) proposed.set(key, value);
+    // The type is the one createTicket sends (none on Freshservice), not the mapped value as is.
+    for (const [key, value] of Object.entries(mappedCustomFields.standard)) if (key !== 'type') proposed.set(key, value);
     for (const [key, value] of Object.entries(mappedCustomFields.custom)) proposed.set(`custom_fields.${key}`, value);
     for (const [field, value] of proposed) {
       if (value !== undefined) result.fields.push({ field, proposed: value, changes: true });
@@ -216,6 +220,15 @@ async function previewJiraToFresh(db: AppDatabase, clients: IntegrationClients, 
       current = target.description ?? target.description_text ?? '';
       // The same comparison as jiraToFresh.ts (omitted, embedded, transferred images; our own "[Image: ...]" text).
       changes = await freshDescriptionToWrite(db, issue, issue.key ?? jiraKey, link, jiraClient, freshClient, integration, value, target) !== undefined;
+    } else if (field === 'type') {
+      // The handler's check: on Freshservice a differing type fails the update and an equal one is not written.
+      current = target.type;
+      changes = !same(current, value);
+      try {
+        if (!await freshUpdateWritesType(freshPlatform, value, async () => target)) changes = false;
+      } catch (error) {
+        result.errors.push(messageOf(error));
+      }
     } else {
       current = field.startsWith('custom_fields.') ? target.custom_fields?.[field.slice('custom_fields.'.length)] : target[field];
       changes = !same(current, value);

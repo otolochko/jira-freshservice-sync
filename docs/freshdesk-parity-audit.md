@@ -60,7 +60,7 @@ A second change closed five more entries:
   carries the Freshdesk application type and icon, and the fallback field list leaves out the Freshservice-only fields
   on a Freshdesk connection. Example texts and placeholders that name Freshservice are unchanged.
 
-Later changes closed six more entries:
+Later changes closed seven more entries:
 
 - **F7** and **F20** (attachment size limits, JFSHD-192): a file over a size limit is skipped once, with one `SKIPPED`
   entry and a ledger row, instead of failing on every pass, and a new Jira comment with an inline image over a limit
@@ -75,6 +75,10 @@ Later changes closed six more entries:
 - **F17** (primary workspace only on Freshservice): a rule can name one Freshservice workspace (JFSHD-190). Discovery,
   the Freshworks pass of link reconcile, the default migration listing and both creation-marker scans then send
   `workspace_id`; a rule without one reads the primary workspace as before. See Project Pitfalls §45.
+- **F23** (rule preview and the Freshservice ticket type): the handler and the preview share the check of a mapped type
+  on update (`freshUpdateWritesType`) and `createTicket` and the preview the type a create sends
+  (`freshCreateTicketType`), so the preview reports the refusal and lists no `type` on a Freshservice create
+  (JFSHD-204). See Project Pitfalls §10.
 - **F40** (raw catalogue names in the field-mapping picker): the picker offers the ticket keys (`group_id`,
   `product_id`) and corrects a rule saved with the form field names when it is opened. The values had the same kind of
   defect, which the audit did not list: the editor saved option names where Freshworks takes a number. Groups and
@@ -464,7 +468,7 @@ are `path:line` from the audit data. "Provider fact check" names how the provide
 | F20 | Freshservice files of 25-40 MB exceed the download cap and are not transferred | Medium | Confirmed | Partly | Fixed |
 | F21 | Rejecting an uncertain creation on Freshservice always needs a second confirmation | Low | Confirmed | Yes | Open |
 | F22 | Custom-field suggestions in the editor are filtered by the `cf_` prefix, which Freshservice fields do not have | Low | Confirmed | No | Fixed |
-| F23 | Rule preview does not reproduce the Freshservice refusal to change the ticket type | Low | Confirmed | No | Open |
+| F23 | Rule preview does not reproduce the Freshservice refusal to change the ticket type | Low | Confirmed | No | Fixed |
 
 #### F17. Only the primary workspace is discovered, migrated, reconciled and scanned on Freshservice
 
