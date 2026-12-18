@@ -182,7 +182,7 @@ export function connectionsPart(api: ApiClient) {
         const res = await api.request('/api/connections/' + encodeURIComponent(c.id) + '/test', { method: 'POST' });
         const data = await res.json().catch(() => ({}));
         if (!res.ok) throw new Error(data.error || 'Connection test failed');
-        const who = data.user?.displayName || data.user?.emailAddress || data.agent?.email || '';
+        const who = data.user?.displayName || data.user?.emailAddress || data.agent?.email || data.agent?.contact?.email || data.agent?.contact?.name || '';
         this.connectionNotices[c.id] = { kind: 'ok', text: 'Connection works' + (who ? ' (authenticated as ' + who + ')' : '') + '.' };
       } catch (e) {
         this.connectionNotices[c.id] = { kind: 'error', text: (e as Error).message };

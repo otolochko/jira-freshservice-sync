@@ -582,3 +582,17 @@ test('pickers name an unreadable connection, disable it and never preselect it (
   assert.ok(requests.length > 0, 'the editor loads its metadata');
   assert.equal(requests.some(url => /connectionId=c-[jf]\b/.test(url)), false, 'no request names an unreadable connection');
 });
+
+test('the connection test names the agent behind the key for Freshservice and Freshdesk', async () => {
+  const cases: Array<[unknown, string]> = [
+    [{ ok: true, agent: { id: 1, email: 'sync@example.com' } }, 'Connection works (authenticated as sync@example.com).'],
+    [{ ok: true, agent: { id: 2, contact: { name: 'Sync Bot', email: 'bot@example.com' } } }, 'Connection works (authenticated as bot@example.com).'],
+    [{ ok: true, agent: { id: 3, contact: { name: 'Sync Bot' } } }, 'Connection works (authenticated as Sync Bot).']
+  ];
+  for (const [body, text] of cases) {
+    const { app, context } = dashboard();
+    context.apiRequest = async () => response(body);
+    await app.testConnectionById({ id: 'c1', name: 'C' });
+    assert.equal(app.connectionNotices.c1.text, text);
+  }
+});

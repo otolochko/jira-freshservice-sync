@@ -60,7 +60,7 @@ A second change closed five more entries:
   carries the Freshdesk application type and icon, and the fallback field list leaves out the Freshservice-only fields
   on a Freshdesk connection. Example texts and placeholders that name Freshservice are unchanged.
 
-Later changes closed five more entries:
+Later changes closed six more entries:
 
 - **F7** and **F20** (attachment size limits, JFSHD-192): a file over a size limit is skipped once, with one `SKIPPED`
   entry and a ledger row, instead of failing on every pass, and a new Jira comment with an inline image over a limit
@@ -70,6 +70,8 @@ Later changes closed five more entries:
   so a Freshservice file of 25-40 MB is still not copied. See Project Pitfalls §44.
 - **F12** (no company or product routing): a rule can name a Freshdesk company and product (JFSHD-199). The company only
   matches incoming tickets and is never sent. See Project Pitfalls §43.
+- **F15** (connection test on Freshdesk): the message also reads `agent.contact.email` and `agent.contact.name`, so it
+  names the agent behind a Freshdesk key (JFSHD-203).
 - **F17** (primary workspace only on Freshservice): a rule can name one Freshservice workspace (JFSHD-190). Discovery,
   the Freshworks pass of link reconcile, the default migration listing and both creation-marker scans then send
   `workspace_id`; a rule without one reads the primary workspace as before. See Project Pitfalls §45.
@@ -166,7 +168,7 @@ are `path:line` from the audit data. "Provider fact check" names how the provide
 | F12 | No company or product routing for new Freshdesk tickets | Low | Confirmed | Partly | Fixed |
 | F13 | Freshdesk outbound-email tickets do not accept `subject` or `description` updates | Low | Partly | No | Open |
 | F14 | Freshdesk statuses 6 and 7 have no default mapping to Jira | Low | Confirmed | No | Fixed |
-| F15 | Connection test does not show the authenticated agent on Freshdesk | Low | Confirmed | No | Open |
+| F15 | Connection test does not show the authenticated agent on Freshdesk | Low | Confirmed | No | Fixed |
 | F16 | A Freshdesk connection on a custom domain cannot download attachments from the regional host | Low | Confirmed | Partly | Open |
 
 #### F1. Sub-task sync is offered and saved for Freshdesk rules but calls ticket-task endpoints Freshdesk does not have
