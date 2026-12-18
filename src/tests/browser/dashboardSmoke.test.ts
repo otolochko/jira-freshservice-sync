@@ -134,6 +134,14 @@ test('dashboard smoke without a token (ALLOW_INSECURE_LOCAL) over the seeded dat
     }
   });
 
+  await smoke.step(t, 'the Queue row of the waiting job says that the maintenance pause holds it', async () => {
+    await d.gotoTab('Queue', 'SD-5');
+    const row = main.locator('#queue-page tbody tr').filter({ hasText: 'SD-5' });
+    await row.getByText('Maintenance pause').filter({ visible: true }).first().waitFor();
+    await row.getByText('Waits until sync is resumed in Settings').waitFor();
+    await row.getByText('Not known').waitFor();
+  });
+
   await smoke.step(t, 'every tab opens from the collapsed rail', async () => {
     await d.sidebar.getByRole('button', { name: 'Collapse sidebar' }).click();
     await d.sidebar.getByRole('button', { name: 'Expand sidebar' }).waitFor();

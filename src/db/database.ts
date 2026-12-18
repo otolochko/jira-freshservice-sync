@@ -29,7 +29,8 @@ import {
   RevisionKind,
   RuleChange,
   AdminAuditEntry,
-  AdminAuthMode
+  AdminAuthMode,
+  QueueDeferralKind
 } from '../types/index.js';
 import { decryptSetting, deriveSettingsKey, encryptSetting, isEncryptedSetting } from './settingsCrypto.js';
 import { currentLogRun } from './logRun.js';
@@ -75,6 +76,8 @@ export const resyncJobKey = (integrationId: string, linkId: string): string => J
  */
 export const QUEUE_PRIORITY = { MANUAL: 10, DISCOVERY: 20, RESYNC: 30, SWEEP: 40 } as const;
 export type QueuePriority = typeof QUEUE_PRIORITY[keyof typeof QUEUE_PRIORITY];
+/** The tier names, most urgent first. */
+export const QUEUE_TIERS = ['MANUAL', 'DISCOVERY', 'RESYNC', 'SWEEP'] as const satisfies ReadonlyArray<keyof typeof QUEUE_PRIORITY>;
 
 /** A job the queue worker is running, as the fair claim weighs it. */
 export interface RunningJob {
@@ -92,6 +95,121 @@ export interface ClaimFairness {
   running: RunningJob[];
   lastClaimed: ReadonlyMap<string, number>;
   maxBackground?: number;
+}
+
+/** The job types the worker runs as sync jobs: the connection and rate-limit gates apply to them (queueGates.ts). */
+export const SYNC_JOB_TYPES = ['POLL_SYNC', 'MANUAL_SYNC', 'RESYNC_LINK'] as const;
+
+/** Fixed deferral reason of a job held back by its site's rate-limit pause (the worker's gate and parking). */
+export const RATE_LIMIT_DEFERRAL_REASON = 'Waiting for the provider rate limit of its connection';
+
+/**
+ * The gate state a listing of PENDING jobs is explained with (built by pendingWait.ts): rule ids are those of readable
+ * rules, `runningKeys` the dedup keys of the jobs the worker runs.
+ */
+export interface QueueWaitSql {
+  /** ISO 8601 UTC. */
+  now: string;
+  paused: boolean;
+  /** Enabled rules: the operating schedule applies to their POLL_SYNC jobs. */
+  scheduleRules: string[];
+  /** Of those, the rules outside their operating schedule now. */
+  scheduleClosed: string[];
+  rateLimited: string[];
+  connectionDown: string[];
+  runningKeys: string[];
+}
+
+/** Holds read from the gate state now. */
+type LiveHold = 'MAINTENANCE' | 'SCHEDULE' | 'RATE_LIMIT' | 'CONNECTION' | 'RECORD_BUSY';
+/** Holds read from what set the job's future `scheduled_at`. */
+type StoredHold = 'SCHEDULE' | 'RATE_LIMIT' | 'CONNECTION' | 'RECORD_BUSY' | 'RETRY' | 'DELAY';
+
+const SYNC_JOB_SQL = `type IN (${SYNC_JOB_TYPES.map(type => `'${type}'`).join(', ')})`;
+const SCHEDULED_BY_KINDS = `('RETRY', 'SCHEDULE', 'RATE_LIMIT', 'CONNECTION', 'RECORD_BUSY')`;
+/** A condition as 0 or 1: `x IN (...)` of a NULL column is NULL, which NOT would keep NULL. */
+const flagSql = (condition: string) => `IFNULL((${condition}), 0)`;
+/**
+ * The jobs whose run checks the rule's operating schedule: polling jobs, and a job the schedule deferred before (a
+ * resync that checks a pending status runs under it). Manual sync and other resyncs bypass it.
+ */
+const SCHEDULED_JOB_SQL = `(type = 'POLL_SYNC' OR scheduled_by = 'SCHEDULE')`;
+/**
+ * The single definition of what holds a PENDING job, used for both its explanation and the `hold` filter, so the two
+ * cannot disagree. Live holds mirror the worker's gates in claim order: the maintenance pause before the claim, then the
+ * connection and rate-limit gates of a sync job, then in the handler the schedule (scheduled jobs of an enabled rule
+ * only: a disabled rule's job is skipped before it). A running job with the same dedup key keeps the job unclaimed.
+ * Stored holds are the cause of a `scheduled_at` still ahead.
+ */
+const LIVE_HOLD_SQL: Record<LiveHold, string> = {
+  MAINTENANCE: '@paused = 1',
+  SCHEDULE: `${SCHEDULED_JOB_SQL} AND integration_id IN (SELECT value FROM json_each(@scheduleClosed))`,
+  RATE_LIMIT: `${SYNC_JOB_SQL} AND integration_id IN (SELECT value FROM json_each(@rateLimited))`,
+  CONNECTION: `${SYNC_JOB_SQL} AND integration_id IN (SELECT value FROM json_each(@connectionDown))`,
+  RECORD_BUSY: `dedup_key IN (SELECT value FROM json_each(@runningKeys))`
+};
+const STORED_HOLD_SQL: Record<StoredHold, string> = {
+  SCHEDULE: `scheduled_by = 'SCHEDULE' AND scheduled_at > @now`,
+  RATE_LIMIT: `scheduled_by = 'RATE_LIMIT' AND scheduled_at > @now`,
+  CONNECTION: `scheduled_by = 'CONNECTION' AND scheduled_at > @now`,
+  RECORD_BUSY: `scheduled_by = 'RECORD_BUSY' AND scheduled_at > @now`,
+  RETRY: `scheduled_by = 'RETRY' AND scheduled_at > @now`,
+  DELAY: `scheduled_at > @now AND (scheduled_by IS NULL OR scheduled_by NOT IN ${SCHEDULED_BY_KINDS})`
+};
+/** Due and nothing live holds it: it waits for a free worker slot and its turn. */
+const READY_SQL = `scheduled_at <= @now AND NOT (${Object.values(LIVE_HOLD_SQL).map(flagSql).join(' OR ')})`;
+/** The rule's operating schedule decides when the job may run (the handler checks it): its notBefore respects the next window. */
+const SCHEDULE_APPLIES_SQL = `${SCHEDULED_JOB_SQL} AND integration_id IN (SELECT value FROM json_each(@scheduleRules))`;
+
+/** The `hold` filter of a PENDING listing: a hold kind, or READY. */
+export type QueueHoldFilter = LiveHold | StoredHold | 'READY';
+
+function holdFilterSql(hold: QueueHoldFilter): string {
+  if (hold === 'READY') return flagSql(READY_SQL);
+  return [LIVE_HOLD_SQL[hold as LiveHold], STORED_HOLD_SQL[hold as StoredHold]].filter(Boolean).map(sql => flagSql(sql!)).join(' OR ');
+}
+
+/** A PENDING job's holds as read by listQueueJobs. */
+export interface QueueRowHolds {
+  live: LiveHold[];
+  stored: StoredHold[];
+  ready: boolean;
+  scheduleApplies: boolean;
+}
+
+/** One row of listQueueJobs: never the payload, only a short entity label and its ids. */
+export interface QueueListRow {
+  id: string;
+  type: string;
+  status: string;
+  attempts: number;
+  maxAttempts: number;
+  lastError: string | null;
+  scheduledAt: string;
+  createdAt: string;
+  updatedAt: string;
+  entity: string;
+  integrationId?: string;
+  jiraKey?: string;
+  freshTicketId?: number;
+  priority: number;
+  /** The attempt limit of the job's retries so far (`retry_budget`: 12 for outages and authentication errors); null before its first retry. */
+  retryBudget: number | null;
+  /** What set `scheduled_at` last (`RETRY` or a deferral kind); null when queued or requeued. */
+  scheduledBy: string | null;
+  deferralReason: string | null;
+  /** ISO 8601 UTC. */
+  deferredAt: string | null;
+  /** PENDING listings with a wait state only. */
+  holds?: QueueRowHolds;
+}
+
+/** Filters of listQueueJobs; `hold` needs `wait` (PENDING only). */
+export interface QueueListFilters {
+  integrationId?: string;
+  priority?: number;
+  hold?: QueueHoldFilter;
+  wait?: QueueWaitSql;
 }
 
 /**
@@ -860,6 +978,10 @@ export class AppDatabase {
     ensureColumn('queue_jobs', 'dedup_key', 'TEXT');
     ensureColumn('queue_jobs', 'priority', 'INTEGER NOT NULL DEFAULT 0');
     ensureColumn('queue_jobs', 'integration_id', 'TEXT');
+    // What set `scheduled_at` last (a retry backoff or a deferral kind), and the last deferral: `last_error` keeps real errors only.
+    ensureColumn('queue_jobs', 'scheduled_by', 'TEXT');
+    ensureColumn('queue_jobs', 'deferral_reason', 'TEXT');
+    ensureColumn('queue_jobs', 'deferred_at', 'TEXT');
     ensureColumn('creation_intents', 'rejected', 'INTEGER NOT NULL DEFAULT 0');
     ensureColumn('sync_logs', 'run_id', 'TEXT');
     ensureColumn('sync_logs', 'attempt', 'INTEGER NOT NULL DEFAULT 1');
@@ -3006,12 +3128,50 @@ export class AppDatabase {
       lastError: row.last_error, scheduledAt: row.scheduled_at, createdAt: row.created_at, updatedAt: row.updated_at } : null;
   }
 
-  /** List queue jobs for the dashboard; only a short entity label is derived from the payload. */
-  listQueueJobs(status: string, limit: number, offset: number): { jobs: Array<NonNullable<ReturnType<AppDatabase['getQueueJob']>> & { entity: string; integrationId?: string; jiraKey?: string; freshTicketId?: number }>; total: number } {
-    const rows = this.db.prepare(`SELECT id, type, status, attempts, max_attempts, last_error, scheduled_at, created_at, updated_at, payload
-      FROM queue_jobs WHERE status = ? ORDER BY updated_at DESC, id LIMIT ? OFFSET ?`).all(status, limit, offset) as any[];
-    const total = (this.db.prepare('SELECT COUNT(*) AS count FROM queue_jobs WHERE status = ?').get(status) as any).count as number;
-    const jobs = rows.map(row => {
+  /**
+   * List queue jobs for the dashboard, newest update first; only a short entity label is derived from the payload.
+   * Filters: the rule (`integration_id`), the priority tier and, for PENDING with a wait state, what holds the job now
+   * (`hold`); `total` counts every match. With `wait`, each PENDING row carries its holds from the same SQL as the filter.
+   */
+  listQueueJobs(status: string, limit: number, offset: number, filters: QueueListFilters = {}): { jobs: QueueListRow[]; total: number } {
+    const wait = status === 'PENDING' ? filters.wait : undefined;
+    if (filters.hold && !wait) throw new Error('A hold filter needs the wait state of PENDING jobs');
+    const where = ['status = @status'];
+    if (filters.integrationId !== undefined) where.push('integration_id = @integrationId');
+    if (filters.priority !== undefined) where.push('priority = @priority');
+    if (filters.hold) where.push(`(${holdFilterSql(filters.hold)})`);
+    const liveKinds = Object.keys(LIVE_HOLD_SQL) as LiveHold[];
+    const storedKinds = Object.keys(STORED_HOLD_SQL) as StoredHold[];
+    const holdsOf = (flags: any): QueueRowHolds => ({
+      live: liveKinds.filter(kind => flags[`live_${kind}`] === 1),
+      stored: storedKinds.filter(kind => flags[`stored_${kind}`] === 1),
+      ready: flags.hold_ready === 1,
+      scheduleApplies: flags.schedule_applies === 1
+    });
+    const holdColumns = wait ? [
+      ...liveKinds.map(kind => `${flagSql(LIVE_HOLD_SQL[kind])} AS live_${kind}`),
+      ...storedKinds.map(kind => `${flagSql(STORED_HOLD_SQL[kind])} AS stored_${kind}`),
+      `${flagSql(READY_SQL)} AS hold_ready`, `${flagSql(SCHEDULE_APPLIES_SQL)} AS schedule_applies`
+    ].map(column => `, ${column}`).join('') : '';
+    const params: Record<string, unknown> = {
+      status, limit, offset, integrationId: filters.integrationId, priority: filters.priority,
+      ...(wait ? {
+        now: wait.now, paused: wait.paused ? 1 : 0, scheduleRules: JSON.stringify(wait.scheduleRules), scheduleClosed: JSON.stringify(wait.scheduleClosed),
+        rateLimited: JSON.stringify(wait.rateLimited), connectionDown: JSON.stringify(wait.connectionDown), runningKeys: JSON.stringify(wait.runningKeys)
+      } : {})
+    };
+    const rows = this.db.prepare(`SELECT id, type, status, attempts, max_attempts, last_error, scheduled_at, created_at, updated_at, payload,
+        priority, retry_budget, scheduled_by, deferral_reason, deferred_at
+      FROM queue_jobs WHERE ${where.join(' AND ')} ORDER BY updated_at DESC, id LIMIT @limit OFFSET @offset`).all(params) as any[];
+    const total = (this.db.prepare(`SELECT COUNT(*) AS count FROM queue_jobs WHERE ${where.join(' AND ')}`).get(params) as any).count as number;
+    // The holds of the page's rows only (the sort would otherwise compute them for every match), with the same parameters
+    // in the same synchronous call, so they agree with the filter.
+    const flagsById = new Map<string, any>();
+    if (wait && rows.length) {
+      for (const flags of this.db.prepare(`SELECT id${holdColumns} FROM queue_jobs WHERE id IN (SELECT value FROM json_each(@ids))`)
+        .all({ ...params, ids: JSON.stringify(rows.map(row => row.id)) }) as any[]) flagsById.set(flags.id, flags);
+    }
+    const jobs = rows.map((row): QueueListRow => {
       let payload: any = {};
       try { payload = JSON.parse(row.payload) ?? {}; } catch { /* label falls back to the type */ }
       const entity = [payload.jiraKey ?? (payload.freshTicketId != null ? `#${payload.freshTicketId}` : undefined),
@@ -3021,7 +3181,9 @@ export class AppDatabase {
         // The record the job is about, for display URLs; the API route returns only the integrationId (error hints).
         integrationId: typeof payload.integrationId === 'string' ? payload.integrationId : undefined,
         jiraKey: typeof payload.jiraKey === 'string' ? payload.jiraKey : undefined,
-        freshTicketId: Number.isSafeInteger(Number(payload.freshTicketId)) && Number(payload.freshTicketId) > 0 ? Number(payload.freshTicketId) : undefined };
+        freshTicketId: Number.isSafeInteger(Number(payload.freshTicketId)) && Number(payload.freshTicketId) > 0 ? Number(payload.freshTicketId) : undefined,
+        priority: row.priority, retryBudget: row.retry_budget ?? null, scheduledBy: row.scheduled_by ?? null, deferralReason: row.deferral_reason ?? null, deferredAt: row.deferred_at ?? null,
+        ...(wait ? { holds: holdsOf(flagsById.get(row.id) ?? {}) } : {}) };
     });
     return { jobs, total };
   }
@@ -3092,7 +3254,7 @@ export class AppDatabase {
         : this.db.prepare("SELECT id, dedup_key FROM queue_jobs WHERE status = 'FAILED' ORDER BY updated_at").all()
       ).filter(Boolean) as Array<{ id: string; dedup_key: string | null }>;
       const waiting = this.db.prepare("SELECT 1 FROM queue_jobs WHERE dedup_key = ? AND status = 'PENDING'");
-      const requeue = this.db.prepare("UPDATE queue_jobs SET status = 'PENDING', attempts = 0, retry_budget = NULL, scheduled_at = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?");
+      const requeue = this.db.prepare("UPDATE queue_jobs SET status = 'PENDING', attempts = 0, retry_budget = NULL, scheduled_at = ?, scheduled_by = NULL, updated_at = CURRENT_TIMESTAMP WHERE id = ?");
       let requeued = 0, skipped = 0;
       for (const job of failed) {
         if (job.dedup_key && waiting.get(job.dedup_key)) { skipped++; continue; }
@@ -3247,12 +3409,13 @@ export class AppDatabase {
     `).run(id);
   }
 
+  /** Records a real error: with a delay the job waits for its retry (`scheduled_by` RETRY), without one it ends FAILED. */
   failJob(id: string, error: string, retryDelaySec?: number, retryBudget?: number): void {
     if (retryDelaySec) {
       const nextDate = new Date(Date.now() + retryDelaySec * 1000).toISOString();
       this.db.prepare(`
         UPDATE queue_jobs
-        SET status = 'PENDING', last_error = ?, scheduled_at = ?, retry_budget = ?, updated_at = CURRENT_TIMESTAMP
+        SET status = 'PENDING', last_error = ?, scheduled_at = ?, scheduled_by = 'RETRY', retry_budget = ?, updated_at = CURRENT_TIMESTAMP
         WHERE id = ?
       `).run(error, nextDate, retryBudget ?? null, id);
     } else {
@@ -3266,27 +3429,33 @@ export class AppDatabase {
 
   /**
    * Moves the due-earlier PENDING jobs of every integration that uses one of the connections to `runAt` (a provider
-   * rate-limit pause). Attempts, priority, dedup key and last error stay; a job already scheduled later is not touched.
+   * rate-limit pause), recorded as their last deferral. Attempts, priority, dedup key and last error stay; a job already
+   * scheduled later is not touched.
    */
   parkQueueJobsForConnections(connectionIds: string[], runAt: Date): number {
     if (!connectionIds.length) return 0;
     const ids = JSON.stringify(connectionIds);
     const at = runAt.toISOString();
     return this.db.prepare(`
-      UPDATE queue_jobs SET scheduled_at = ?, updated_at = CURRENT_TIMESTAMP
+      UPDATE queue_jobs SET scheduled_at = ?, scheduled_by = 'RATE_LIMIT', deferral_reason = ?, deferred_at = ?, updated_at = CURRENT_TIMESTAMP
       WHERE status = 'PENDING' AND scheduled_at < ?
         AND json_extract(CASE WHEN json_valid(payload) THEN payload ELSE '{}' END, '$.integrationId') IN (
           SELECT id FROM integrations
           WHERE jira_connection_id IN (SELECT value FROM json_each(?)) OR fresh_connection_id IN (SELECT value FROM json_each(?)))
-    `).run(at, at, ids, ids).changes;
+    `).run(at, RATE_LIMIT_DEFERRAL_REASON, new Date().toISOString(), at, ids, ids).changes;
   }
 
-  postponeJob(id: string, runAt: Date, reason?: string): void {
+  /**
+   * Defers a claimed job without using an attempt (the claim's attempt is given back): it waits until `runAt`, and the
+   * reason and kind are recorded as its last deferral. The last real error (`last_error`) is kept.
+   */
+  postponeJob(id: string, runAt: Date, reason?: string, kind: QueueDeferralKind = 'SCHEDULE'): void {
     this.db.prepare(`
       UPDATE queue_jobs
-      SET status = 'PENDING', attempts = MAX(0, attempts - 1), last_error = ?, scheduled_at = ?, updated_at = CURRENT_TIMESTAMP
+      SET status = 'PENDING', attempts = MAX(0, attempts - 1), deferral_reason = ?, deferred_at = ?, scheduled_by = ?, scheduled_at = ?,
+        updated_at = CURRENT_TIMESTAMP
       WHERE id = ?
-    `).run(reason || 'Postponed by schedule', runAt.toISOString(), id);
+    `).run(reason || 'Postponed by schedule', new Date().toISOString(), kind, runAt.toISOString(), id);
   }
 
   // --- Migration Tasks ---

@@ -459,11 +459,13 @@ test('a busy record postpones its job without an attempt, longer each time, unti
     return { processed, row, delayMs: Date.parse(row.scheduled_at) - before };
   };
   const outcome = (worker: QueueWorker, kind: string) => worker.getOutcomeCounts().find(entry => entry.outcome === kind)?.count ?? 0;
-  const assertWaiting = (result: Awaited<ReturnType<typeof run>>, minMs: number, attempts = 0) => {
+  const assertWaiting = (result: Awaited<ReturnType<typeof run>>, minMs: number, attempts = 0, lastError: string | null = null) => {
     assert.equal(result.processed, true, 'the slot goes straight on');
     assert.equal(result.row.status, 'PENDING');
     assert.equal(result.row.attempts, attempts, 'a busy wait consumes no attempt');
-    assert.equal(result.row.last_error, 'Waiting for another sync of the same record');
+    assert.equal(result.row.deferral_reason, 'Waiting for another sync of the same record');
+    assert.equal(result.row.scheduled_by, 'RECORD_BUSY');
+    assert.equal(result.row.last_error, lastError, 'a deferral keeps the last real error and records none of its own');
     assert.ok(result.delayMs >= minMs && result.delayMs < minMs + 1000, `expected ${minMs}-${minMs + 1000} ms, got ${result.delayMs}`);
   };
 
@@ -501,7 +503,7 @@ test('a busy record postpones its job without an attempt, longer each time, unti
   // Time the job spends unclaimable for another reason (a maintenance pause, a park, a backlog) is not waiting for the
   // record: after 40 minutes away the next busy run still waits without an attempt.
   t.mock.timers.tick(40 * 60_000);
-  assertWaiting(await run(worker, 'job'), 10_000, 1); // the one attempt is the earlier retried failure's
+  assertWaiting(await run(worker, 'job'), 10_000, 1, 'transient glitch'); // the one attempt is the earlier retried failure's
 
   // Once the job was told to wait longer in total than twice the watchdog timeout, it takes the normal retry path, so a
   // stuck lock surfaces. With a 1 s timeout the first 5 s wait already exceeds the 2 s budget.
@@ -522,7 +524,7 @@ test('a busy record postpones its job without an attempt, longer each time, unti
   mode = 'error';
   assert.equal((await run(short, 'stuck')).row.attempts, 2);
   mode = 'busy';
-  assertWaiting(await run(short, 'stuck'), 5_000, 2);
+  assertWaiting(await run(short, 'stuck'), 5_000, 2, 'transient glitch');
 
   // An expired wait stays expired while the record stays busy, so the job ends FAILED with an alert.
   const expiredAgain = await run(short, 'stuck');

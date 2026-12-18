@@ -183,7 +183,10 @@ erDiagram
         INTEGER attempts "Current attempt counter"
         INTEGER max_attempts "Retry threshold limit (default 5; outage-class errors allow 12)"
         INTEGER retry_budget "Effective retry limit persisted for crash recovery"
-        TEXT last_error "Error details from last failed execution"
+        TEXT last_error "Most recent real error; deferrals never write it"
+        TEXT scheduled_by "What set scheduled_at last: RETRY or a deferral kind (optional)"
+        TEXT deferral_reason "Text of the last deferral (optional)"
+        TEXT deferred_at "Time of the last deferral (optional)"
         TEXT dedup_key "Polling integration/direction/entity identity"
         INTEGER priority "Claim tier: 10 manual, 20 discovery, 30 resync, 40 sweep"
         TEXT integration_id "Rule from the payload, for fair claims"
@@ -511,13 +514,18 @@ Persistent, retryable job queue for automatic `POLL_SYNC` jobs, manual sync, and
 | `attempts` | `INTEGER` | `NOT NULL` | `0` | Number of executed execution attempts. |
 | `max_attempts` | `INTEGER` | `NOT NULL` | `5` | Maximum attempts before marking permanently `FAILED`. Gateway outage, network and authentication errors use `max(max_attempts, 12)`. |
 | `retry_budget` | `INTEGER` | `NULL` | `NULL` | Effective retry limit persisted for crash recovery; null uses `max_attempts`. Manual retry clears it. |
-| `last_error` | `TEXT` | `NULL` | `NULL` | Description of the most recent error. |
+| `last_error` | `TEXT` | `NULL` | `NULL` | The most recent real error (a failed attempt, a corrupt payload, crash recovery). Deferrals never write it. |
 | `dedup_key` | `TEXT` | `NULL` | `NULL` | Polling entity identity for coalescing waiting jobs; indexed with status. |
 | `priority` | `INTEGER` | `NOT NULL` | `0` | Claim tier (`QUEUE_PRIORITY` in `src/db/database.ts`; lower is claimed first): `10` `MANUAL` (`MANUAL_SYNC`, a manual link's initial `RESYNC_LINK`, the requeue of a creation-intent resolve or reject), `20` `DISCOVERY` (polling discovery and handler follow-ups; the default of `enqueuePollingEntities` and of `pushQueueJob` for types other than `MANUAL_SYNC`), `30` `RESYNC` (`enqueueResyncLinks`, the bulk resync), `40` `SWEEP` (the linked-record sweep). An enqueue of a record that already has a `PENDING` job sets `priority = MIN(priority, tier)`: a discovered change raises a waiting sweep job to `20`, and nothing lowers a tier. Every writer sets the tier explicitly; the column default `0` only exists for rows of older builds, which every start remaps (see below). |
 | `integration_id` | `TEXT` | `NULL` (added via `ensureColumn`) | `NULL` | The payload's `integrationId`, set by every insert, so the fair claim can group jobs by rule with an index. `NULL` (a payload without one) is a group of its own. |
-| `scheduled_at` | `DATETIME` | `NULL` | `CURRENT_TIMESTAMP` | Scheduled execution time (used for exponential backoff delays capped at 300 s, and for rate-limit parking and schedule postponement). |
+| `scheduled_at` | `DATETIME` | `NULL` | `CURRENT_TIMESTAMP` | Scheduled execution time (used for exponential backoff delays capped at 300 s, and for rate-limit parking and schedule, connection and busy-record postponement). What set it last is recorded in `scheduled_by`. |
+| `scheduled_by` | `TEXT` | `NULL` (added via `ensureColumn`) | `NULL` | What set `scheduled_at` last: `'RETRY'` (`failJob` with a delay) or a deferral kind, `'SCHEDULE'`, `'RATE_LIMIT'`, `'CONNECTION'` or `'RECORD_BUSY'` (`postponeJob`, and rate-limit parking for `'RATE_LIMIT'`). `NULL` when the job was queued or requeued (`retryFailedJobs` clears it) and for rows from before the column. The Queue page reads it as a stored hold while `scheduled_at` is in the future. |
+| `deferral_reason` | `TEXT` | `NULL` (added via `ensureColumn`) | `NULL` | Text of the last deferral (redacted when listed). Kept after the job runs again, so the Queue page can show the last deferral next to the last error. |
+| `deferred_at` | `TEXT` | `NULL` (added via `ensureColumn`) | `NULL` | ISO time of the last deferral. |
 | `created_at` | `DATETIME` | `NULL` | `CURRENT_TIMESTAMP` | Job creation timestamp. |
 | `updated_at` | `DATETIME` | `NULL` | `CURRENT_TIMESTAMP` | Last status transition timestamp. |
+
+**Deferrals.** `postponeJob(id, runAt, reason?, kind = 'SCHEDULE')` writes `deferral_reason`, `deferred_at`, `scheduled_by` and `scheduled_at`, and gives back the claimed attempt (`attempts = MAX(0, attempts - 1)`); it never writes `last_error`. Rate-limit parking (`parkQueueJobsForConnections`) sets `scheduled_by = 'RATE_LIMIT'`, the fixed `deferral_reason` (`RATE_LIMIT_DEFERRAL_REASON`) and `deferred_at`, and leaves `attempts` and `last_error` alone. The Queue page ([`GET /api/queue`](api-reference.md#get-apiqueue)) derives a `PENDING` job's holds from these columns and the live gates with one SQL definition (`LIVE_HOLD_SQL`, `STORED_HOLD_SQL`, `READY_SQL` in `src/db/database.ts`). The three columns are added at every start by `ensureColumn`; `SCHEMA_VERSION` does not change. Rows queued before the upgrade keep an earlier deferral text in `last_error` until they run again.
 
 **Claiming.** `claimNextJob()` without arguments (direct callers and tests) takes the most urgent tier first, then the oldest job (`scheduled_at`, then insertion order). The queue worker, which runs up to `QUEUE_CONCURRENCY` jobs at once, calls `claimNextJob(fairness)` with its running jobs and its claim history (`ClaimFairness`): it skips `PENDING` jobs whose `dedup_key` belongs to a running job (that record's follow-up waits instead of contending for its lock), skips the background tiers (`RESYNC`, `SWEEP`) while `maxBackground` (N−1 with two or more slots) of them run, and within the most urgent tier with an eligible due job lets each `integration_id` offer its oldest one; the winner is the integration with the fewest running jobs, then the one claimed least recently (never claimed first), then the oldest job. With nothing running and no history this is oldest-first. The candidate is read with `MIN()` skip scans over `idx_queue_claim` and `idx_queue_fair` and one ordered probe per integration, so a claim stays in the low milliseconds with tens of thousands of `PENDING` rows. Tiers are strict: a large bulk resync holds back every rule's sweep jobs until it drains.
 
@@ -1207,6 +1215,9 @@ ensureColumn('integrations', 'fresh_workspace_id', 'INTEGER');
 ensureColumn('queue_jobs', 'dedup_key', 'TEXT');
 ensureColumn('queue_jobs', 'priority', 'INTEGER NOT NULL DEFAULT 0');
 ensureColumn('queue_jobs', 'integration_id', 'TEXT');
+ensureColumn('queue_jobs', 'scheduled_by', 'TEXT');
+ensureColumn('queue_jobs', 'deferral_reason', 'TEXT');
+ensureColumn('queue_jobs', 'deferred_at', 'TEXT');
 ensureColumn('creation_intents', 'rejected', 'INTEGER NOT NULL DEFAULT 0');
 ensureColumn('sync_logs', 'run_id', 'TEXT');
 ensureColumn('sync_logs', 'attempt', 'INTEGER NOT NULL DEFAULT 1');

@@ -17,7 +17,7 @@ import {
   sessionTtlMs,
   verifySameOrigin
 } from '../services/http/sessionAuth.js';
-import { AppDatabase, ConnectionUnreadableError, type LogRunFilters, DEFAULT_LINKED_SWEEP, LegacyLinkConflictError, connectionSiteKey, connectionTargetKey } from '../db/database.js';
+import { AppDatabase, ConnectionUnreadableError, type LogRunFilters, DEFAULT_LINKED_SWEEP, LegacyLinkConflictError, QUEUE_PRIORITY, QUEUE_TIERS, connectionSiteKey, connectionTargetKey } from '../db/database.js';
 import type { UnreadableConnection, RevisionContext, RecordedRevision } from '../db/database.js';
 import { adminActor, auditDetails, registerAdminAudit, type AuditIdentity } from '../services/http/adminAudit.js';
 import { diffRuleSnapshots, type RuleSnapshot } from '../services/config/ruleRevisions.js';
@@ -50,13 +50,14 @@ import { redactError, redactMarkers, serializeErrorSafely } from '../services/ht
 import { METRICS_CONTENT_TYPE, renderMetrics } from '../services/health/metrics.js';
 import { applyRateLimit, rateLimitedConnections, type RateLimitPause } from '../services/queue/rateLimitPause.js';
 import type { QueueWorker } from '../services/queue/queueWorker.js';
+import { explainWait, queueWaitContext, queueWaitSql } from '../services/queue/pendingWait.js';
 import type { PollingService } from '../services/polling/pollingService.js';
 import type { IntegrationClients } from '../services/sync/handlerContext.js';
 import { isWithinSchedule, isValidTimeZone, isValidDateKey, canonicalTimeZoneCase, MAX_HOLIDAY_DATES } from '../services/sync/scheduleHelper.js';
 import { IntegrationRule, Connection, JiraConfig, FreshConfig, NotificationConfig, AlertNotification, type LinkDetails,
   type TitleTemplates, type CommentHeaderTemplates, type LabelTagFilter, type JiraCreateMetaResult,
   type JqlTestResult, type RulePreviewResult, type AdminAuthMode, type IntegrationRevision, type IntegrationRevisionsPage,
-  type AdminAuditPage, type IntegrationApplyItem, type IntegrationApplyResponse } from '../types/index.js';
+  type AdminAuditPage, type IntegrationApplyItem, type IntegrationApplyResponse, type QueueListJob } from '../types/index.js';
 
 /** Failed-authentication limiter: at most this many failures per client IP per window. */
 const AUTH_FAILURE_LIMIT = 20;
@@ -2195,19 +2196,46 @@ export async function apiRoutes(
   });
 
   fastify.get('/queue', async (req: FastifyRequest, reply: FastifyReply) => {
+    const upper = <T extends readonly [string, ...string[]]>(values: T) => z.string().transform(value => value.toUpperCase()).pipe(z.enum(values));
     const query = z.object({
-      status: z.string().transform(value => value.toUpperCase()).pipe(z.enum(['FAILED', 'PENDING', 'PROCESSING', 'COMPLETED'])).default('FAILED'),
+      status: upper(['FAILED', 'PENDING', 'PROCESSING', 'COMPLETED'] as const).default('FAILED'),
       limit: z.coerce.number().int().min(1).max(200).default(50),
-      offset: z.coerce.number().int().min(0).default(0)
+      offset: z.coerce.number().int().min(0).default(0),
+      integrationId: z.string().trim().min(1).max(200).optional(),
+      tier: upper(QUEUE_TIERS).optional(),
+      // What holds a PENDING job now; only PENDING jobs wait.
+      hold: upper(['READY', 'MAINTENANCE', 'SCHEDULE', 'RATE_LIMIT', 'CONNECTION', 'RECORD_BUSY', 'RETRY', 'DELAY'] as const).optional()
     }).strict().safeParse(req.query);
-    if (!query.success) return reply.code(400).send({ error: 'Invalid queue query' });
-    const { jobs, total } = db.listQueueJobs(query.data.status, query.data.limit, query.data.offset);
+    if (!query.success || (query.data.hold && query.data.status !== 'PENDING')) return reply.code(400).send({ error: 'Invalid queue query' });
+    const { status, limit, offset, integrationId, tier, hold } = query.data;
+    const { rules, invalid } = db.listIntegrations();
+    // Every gate is read once for the whole page, the way the worker reads it; nothing here calls a provider.
+    const waitContext = status === 'PENDING' ? queueWaitContext({
+      db, rules, syncEngine, rateLimitPause: opts.rateLimitPause, runningKeys: opts.queueWorker?.runningDedupKeys(), now: now()
+    }) : null;
+    const { jobs, total } = db.listQueueJobs(status, limit, offset, {
+      integrationId, priority: tier ? QUEUE_PRIORITY[tier] : undefined, hold, wait: waitContext ? queueWaitSql(waitContext) : undefined
+    });
+    const ruleInfo = new Map<string, NonNullable<QueueListJob['rule']>>([
+      ...rules.map(rule => [rule.id, { name: rule.name, enabled: rule.enabled, unreadable: false }] as const),
+      ...invalid.map(rule => [rule.id, { name: rule.name, enabled: rule.enabled, unreadable: true }] as const)
+    ]);
     const resolver = recordRefResolver(db);
     return {
-      jobs: jobs.map(({ integrationId, jiraKey, freshTicketId, ...job }) => {
-        const { jiraUrl, freshUrl } = resolver.refs(integrationId, jiraKey, freshTicketId);
+      jobs: jobs.map((row): QueueListJob => {
+        const { jiraUrl, freshUrl } = resolver.refs(row.integrationId, row.jiraKey, row.freshTicketId);
         // The rule lets the Queue page offer the error hint's fix; the payload itself is never returned.
-        return { ...job, integrationId, lastError: redactError(job.lastError), jiraUrl, freshUrl };
+        return {
+          id: row.id, type: row.type as QueueListJob['type'], status: row.status as QueueListJob['status'],
+          attempts: row.attempts, maxAttempts: row.maxAttempts, retryBudget: row.retryBudget, lastError: redactError(row.lastError),
+          scheduledAt: row.scheduledAt, createdAt: row.createdAt, updatedAt: row.updatedAt, entity: row.entity,
+          integrationId: row.integrationId,
+          rule: row.integrationId ? ruleInfo.get(row.integrationId) ?? null : null,
+          tier: QUEUE_TIERS.find(name => QUEUE_PRIORITY[name] === row.priority) ?? null,
+          lastDeferral: row.deferralReason && row.deferredAt ? { reason: redactError(row.deferralReason) ?? '', at: row.deferredAt } : null,
+          jiraUrl, freshUrl,
+          ...(waitContext ? { wait: explainWait(row, waitContext) } : {})
+        };
       }),
       total
     };

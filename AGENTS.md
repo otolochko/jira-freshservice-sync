@@ -66,7 +66,7 @@ All files are in [`docs/`](docs/). They are large (`api-reference.md` and `proje
 | Rule preview | `sync-engine.md` (Rule preview) | 10 |
 | Manual link, unlink, pushes, resync of one pair | `sync-engine.md` §17 | 13, 17 |
 | Polling, checkpoints, linked sweeps, Poll Now | `polling.md` | 8, 12, 24, 45 |
-| Queue: concurrency, priorities, retries, rate limits | `architecture.md` (Queue and error handling) | 20, 35 |
+| Queue: concurrency, priorities, retries, rate limits | `architecture.md` (Queue and error handling) | 20, 35, 46 |
 | Operating schedule | `configuration.md` §3.12, `sync-engine.md` §16 | 37 |
 | Maintenance pause | `configuration.md` §2.6, `polling.md` | 23 |
 | Connections, same-site identity, encryption, unreadable rows | `configuration.md` §2, `database.md` §6, `deployment.md` (Rotating the encryption key) | 16, 18, 25, 39, 43 |
@@ -122,9 +122,9 @@ Invariants that are easy to break. Each is one line; the details are in the docs
 - **Delivery model:** there are no inbound webhook routes. Automatic sync is outbound polling → SQLite queue → worker, and a checkpoint advance means durable enqueue, not completed delivery; a partial scan is recorded (`last_scan`) and shown as catching up, and a deferred sweep never gets a timestamp (§8).
 - **One server process per database.**
 - **Gates:** the maintenance pause, a disabled rule, the operating schedule, a site's rate-limit pause and an unreadable connection hold work. Poll Now, the Inbox and error hints never add a way around them (§22–24, §29).
-- **A deferral is not a failure:** a job postponed by the schedule, a rate-limit pause, `RecordBusyError`, or a missing or unreadable connection does not consume a retry attempt; while paused for maintenance the worker claims nothing (§20, §23, §25, §35, §37).
+- **A deferral is not a failure:** a job postponed by the schedule, a rate-limit pause, `RecordBusyError`, or a missing or unreadable connection does not consume a retry attempt and records `deferral_reason`/`scheduled_by`, never `last_error`, which holds real errors only; while paused for maintenance the worker claims nothing (§20, §23, §25, §35, §37, §46).
 - **Schedule:** `isWithinSchedule` in `scheduleHelper.ts` is the single implementation for polling, the queue, Poll Now, health and the dashboard preview; never re-implement time-zone logic. Manual sync and migration bypass the schedule (§37).
-- **Queue:** priority tiers are strict (`MANUAL`, `DISCOVERY`, `RESYNC`, `SWEEP`), and an enqueue of a waiting record raises its tier, never lowers it. Jobs run concurrently in `QUEUE_CONCURRENCY` slots (§35).
+- **Queue:** priority tiers are strict (`MANUAL`, `DISCOVERY`, `RESYNC`, `SWEEP`), and an enqueue of a waiting record raises its tier, never lowers it. Jobs run concurrently in `QUEUE_CONCURRENCY` slots (§35). The Queue page explains a PENDING job's holds from one SQL definition in `database.ts` (list row and `hold` filter alike), read through the worker's own gate predicates (`queueGates.ts`, `isWithinSchedule`, the maintenance setting); it only reads (§46).
 - **Attachment size:** the provider limit counts all files of one note, and Sync Hub's own download cap is 25 MiB; a file over a limit is skipped once with one `SKIPPED` log and an `oversize:` ledger row, a comment image the note refuses stays a placeholder with the text delivered first, and new transfer code uses `isAttachmentTooLarge` (§44).
 - **Rate limits are per site:** HTTP 429 pauses only the site it came from, and header-based pacing waits but never fails a request (§20).
 - **Mapping:** `ruleMapping.ts` is the one mapping core for both handlers and rule preview; preview never re-implements it (§10).

@@ -4,7 +4,7 @@ export type {
   AdminAuditEntry, AdminAuditPage, AdminAuthMode, DailyStatsDay, DashboardStats, FreshResolveField, HealthPollingRow, HealthReport, IgnoredRecord, InboxDetails, InboxGroup, InboxIntent, InboxJob, InboxLink, InboxPollingItem,
   InboxRuleItem, InboxSummary, InboxSystemItem, IntegrationRevision, IntegrationRevisionsPage, IntegrationRule, IntegrationSummary, InvalidIntegration, JiraCreateMetaFieldInfo, JiraCreateMetaResult, JiraTransitionField, JiraTransitionPath, LinkDetails, LinkedSweepConfig, LinkedSweepStatus, LinkPendingItem, LinkRow, LinkRunSummary,
   JqlTestResult, LinkSideState, LinkState, MigrationItemDiagnostic,
-  MigrationTask, PendingWork, PollingCoverage, PollingScan, PollingState, QueueHourlyStats, QueueJob, RevisionKind, RuleChange, RulePreviewResult, SyncLog, SyncLogRun, SyncLogStatus, TriggerFiltersConfig,
+  MigrationTask, PendingWork, PollingCoverage, PollingScan, PollingState, QueueHoldKind, QueueHourlyStats, QueueJob, QueueJobHold, QueueJobWait, QueueListJob, QueueTier, RevisionKind, RuleChange, RulePreviewResult, SyncLog, SyncLogRun, SyncLogStatus, TriggerFiltersConfig,
   TriggerFiltersListOrScope,
 } from '../types/index.js';
 import type { MigrationTask } from '../types/index.js';

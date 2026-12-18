@@ -144,7 +144,9 @@ test('a resync job without usable connections is postponed without consuming an 
   const [job] = rows(f.db);
   assert.equal(job.status, 'PENDING');
   assert.equal(job.attempts, 0);
-  assert.equal(job.last_error, 'No Jira/Freshworks connection assigned');
+  assert.equal(job.deferral_reason, 'No Jira/Freshworks connection assigned');
+  assert.equal(job.scheduled_by, 'CONNECTION');
+  assert.equal(job.last_error, null, 'a deferral is not an error');
   assert.ok(Date.parse(job.scheduled_at) >= before + 60_000);
   assert.equal(f.resyncLink.mock.callCount(), 0);
   assert.equal(f.alerts.sendFailureAlert.mock.callCount(), 0);

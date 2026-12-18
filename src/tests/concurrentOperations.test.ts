@@ -209,7 +209,7 @@ function boot(t: TestContext, remote: Sites, file = ':memory:', over: Partial<In
 
   const jobs = () => (raw.prepare('SELECT * FROM queue_jobs ORDER BY rowid').all() as any[]).map(row => ({
     id: row.id as string, type: row.type as string, status: row.status as string, attempts: row.attempts as number,
-    lastError: row.last_error as string | null, scheduledAt: row.scheduled_at as string, payload: JSON.parse(row.payload) }));
+    lastError: row.last_error as string | null, deferralReason: row.deferral_reason as string | null, scheduledAt: row.scheduled_at as string, payload: JSON.parse(row.payload) }));
   return {
     db, raw, engine, worker, polling, migration, alerts, jobs, createdThrough,
     connections: () => { const current = db.getIntegration(RULE_ID)!; return { jira: current.jiraConnectionId!, fresh: current.freshConnectionId! }; },
@@ -295,7 +295,7 @@ for (const side of ['jira', 'fresh'] as const) {
     assert.equal(await p.slot(), true);
     // The discovery job waits for the record: no read, no attempt, no log entry, no alert.
     const waiting = p.job(discovery);
-    assert.deepEqual([waiting.status, waiting.attempts, waiting.lastError], ['PENDING', 0, 'Waiting for another sync of the same record']);
+    assert.deepEqual([waiting.status, waiting.attempts, waiting.lastError, waiting.deferralReason], ['PENDING', 0, null, 'Waiting for another sync of the same record']);
     assert.ok(Date.parse(waiting.scheduledAt) > Date.now());
     assert.equal(reads(), readsBefore);
     assert.deepEqual(p.logs('%'), []);
@@ -357,7 +357,7 @@ test('a discovery job that meets a migration item creating the same record waits
 
   p.db.enqueuePollingEntities(RULE_ID, 'JIRA_TO_FRESH', ['P-1']);
   assert.equal(await p.slot(), true);
-  assert.deepEqual(p.jobs().map(job => [job.status, job.attempts, job.lastError]), [['PENDING', 0, 'Waiting for another sync of the same record']]);
+  assert.deepEqual(p.jobs().map(job => [job.status, job.attempts, job.lastError, job.deferralReason]), [['PENDING', 0, null, 'Waiting for another sync of the same record']]);
   assert.equal(remote.calls.getIssue, 0, 'the waiting job read nothing');
 
   creating.release();
