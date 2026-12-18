@@ -629,7 +629,7 @@ Records an operator unlinked with `suppressRediscovery: true` ([`POST /api/integ
 | `connection_id` | `TEXT` | `NOT NULL` | *None* | Connection the record lived in when it was unlinked (informational). |
 | `record_id` | `TEXT` | `NOT NULL`, `UNIQUE (integration_id, provider, record_id)` | *None* | Jira issue key or Freshworks ticket id as text. Unlinking again refreshes the row. |
 | `jira_issue_id` | `TEXT` | `NULL` | `NULL` | Jira issue id of a `JIRA` row; a moved issue (new key) still matches. |
-| `counterpart` | `TEXT` | `NULL` | `NULL` | The record it was paired with (ticket id or Jira key). |
+| `counterpart` | `TEXT` | `NULL` | `NULL` | The record it was paired with (ticket id or Jira key); display only. `saveIntegration()` clears it when the rule's connection of the other provider changes. |
 | `reason` | `TEXT` | `NULL` | `NULL` | Why it is ignored (`unlinked by an operator`). |
 | `created_at` | `DATETIME` | `NULL` | `CURRENT_TIMESTAMP` | When the row was added or last refreshed. |
 

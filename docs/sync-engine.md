@@ -907,7 +907,7 @@ replays. Rate-limit and authentication classifications remain available to the q
 
 ## 17. Manual Link, Unlink & Ignored Records
 
-Operators can pair an existing Jira issue with an existing Freshworks ticket, and unlink a live pair, without creating, deleting or copying anything ([`ManualLinkService`](../src/services/sync/manualLinkService.ts); API: [`POST /api/integrations/:id/links`](api-reference.md#post-apiintegrationsidlinks), [`POST /api/integrations/:id/links/:linkId/unlink`](api-reference.md#post-apiintegrationsidlinkslinkidunlink); dashboard: **Link existing pair** and **Unlink** on the Synced issues page; **Unlink** also on the Inbox). After a database restore, [link reconcile](#reconcile-links-after-a-restore) links the pairs it proves the same way.
+Operators can pair an existing Jira issue with an existing Freshworks ticket, and unlink a live pair, without creating, deleting or copying anything ([`ManualLinkService`](../src/services/sync/manualLinkService.ts); API: [`POST /api/integrations/:id/links`](api-reference.md#post-apiintegrationsidlinks), [`POST /api/integrations/:id/links/:linkId/unlink`](api-reference.md#post-apiintegrationsidlinkslinkidunlink); dashboard: **Link existing pair**, **Unlink** and the **Ignored records** view on the Synced issues page; **Unlink** also on the Inbox). After a database restore, [link reconcile](#reconcile-links-after-a-restore) links the pairs it proves the same way.
 
 ### Manual link
 
@@ -933,7 +933,7 @@ An unlink with `suppressRediscovery: true` adds both records to `ignored_records
 
 The [same-site check](#connection-scoped-identity) runs next to it in both handlers and the preview; unlike this skip, it is logged for `POLLING` too, and the Freshworks poller does not filter for it.
 
-Linked records are never affected. A manual link of either record removes its rows, `DELETE /api/integrations/:id/ignored-records/:recordId` removes one, and deleting the integration removes all. The scope is the rule: when the rule's Jira or Freshworks connection changes, saving it deletes that provider's rows, so a record with the same key or id on the new connection is not skipped.
+Linked records are never affected. A manual link of either record removes its rows, `DELETE /api/integrations/:id/ignored-records/:recordId` removes one, and deleting the integration removes all. The dashboard lists a rule's rows in the **Ignored records** view of Synced issues: **Allow re-creation** removes one row (that side only; the counterpart's row and other rules' rows stay, and nothing is synced or written remotely), and **Link existing pair** on a row restores the pair through the manual link. The scope is the rule: when the rule's Jira or Freshworks connection changes, saving it deletes that provider's rows, so a record with the same key or id on the new connection is not skipped, and clears the former pair (`counterpart`) of the other provider's rows, which stay ignored but no longer name a record of the old connection.
 
 ### Reconcile links after a restore
 

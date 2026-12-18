@@ -65,6 +65,7 @@ const flush = async () => { for (let i = 0; i < 20; i++) await new Promise(resol
 
 const rule = { id: 'i1', name: 'Rule', jiraProjectKey: 'SD', enabled: true, jiraConnectionId: 'j', freshConnectionId: 'f', direction: 'BIDIRECTIONAL', conflictResolution: 'LAST_WINS' };
 const link = { id: 'l 1', integrationId: 'i1', jiraIssueKey: 'SD-1', freshTicketId: 105, state: 'ACTIVE', pending: [], missingRemote: null };
+const ignoredRow = { id: 'r 1', integrationId: 'i1', provider: 'JIRA', connectionId: 'j', recordId: 'SD-1', jiraIssueId: '10001', counterpart: '105', reason: 'unlinked by an operator', createdAt: '2026-12-01T10:00:00Z' };
 const intent = { integrationId: 'i1', integrationName: 'Rule', ruleEnabled: true, ruleDirection: 'BIDIRECTIONAL', sourceUrl: null, createdAt: '2026-11-30T10:00:00Z', failedJobs: 0, jobs: [] };
 const revision = { version: 2, kind: 'UPDATE', actor: 'session:abcd1234', summary: 'Changed: Field mappings', note: null, restoredVersion: null, createdAt: '2026-12-01 10:00:00', changes: [], restorable: true };
 const wizardRule = () => ({
@@ -196,6 +197,13 @@ const scenarios: Record<string, (app: any) => Promise<unknown> | unknown> = {
     return app.resolveInboxIntent({ integrationId: 'i1', direction: 'FRESH_TO_JIRA', sourceId: '105', marker: 'syncintent2' });
   },
   retireLink: app => app.retireLink({ ...link, state: 'MISSING_REMOTE' }),
+  // Allowing re-creation of an ignored record (JFSHD-173): a confirmation, then one DELETE of the ignored row by its row id.
+  removeIgnoredRecord: app => {
+    app.integrations = [rule];
+    app.linksView = 'ignored';
+    app.ignoredIntegrationId = 'i1';
+    return app.removeIgnoredRecord({ ...ignoredRow });
+  },
   'rejectInboxIntent jira': app => app.rejectInboxIntent({ ...intent, direction: 'JIRA_TO_FRESH', sourceId: 'SD-1', marker: 'syncintent1' }),
   'rejectInboxIntent fresh': app => app.rejectInboxIntent({ ...intent, integrationId: 'i 1', direction: 'FRESH_TO_JIRA', sourceId: '105', marker: 'syncintent2' }),
 };
@@ -281,6 +289,7 @@ const EXPECTED: Record<string, { confirms: number; requests: Array<[string, stri
   'resolveInboxIntent jira': { confirms: 0, requests: [['POST', '/api/integrations/i1/creation-intents/resolve', { direction: 'JIRA_TO_FRESH', sourceId: 'SD-1', freshTicketId: 105 }]] },
   'resolveInboxIntent fresh': { confirms: 0, requests: [['POST', '/api/integrations/i1/creation-intents/resolve', { direction: 'FRESH_TO_JIRA', sourceId: '105', jiraKey: 'SD-1' }]] },
   retireLink: { confirms: 1, requests: [['DELETE', '/api/integrations/i1/links/l%201']] },
+  removeIgnoredRecord: { confirms: 1, requests: [['DELETE', '/api/integrations/i1/ignored-records/r%201']] },
   'rejectInboxIntent jira': { confirms: 1, requests: [['POST', '/api/integrations/i1/creation-intents/reject', { direction: 'JIRA_TO_FRESH', sourceId: 'SD-1', marker: 'syncintent1', createdAt: '2026-11-30T10:00:00Z', noRecordContainsMarker: true }]] },
   'rejectInboxIntent fresh': { confirms: 1, requests: [['POST', '/api/integrations/i%201/creation-intents/reject', { direction: 'FRESH_TO_JIRA', sourceId: '105', marker: 'syncintent2', createdAt: '2026-11-30T10:00:00Z', noRecordContainsMarker: true }]] },
 };
@@ -304,6 +313,7 @@ test('declining a confirmation sends no change and leaves local state alone', as
     resyncPair: scenarios.resyncPair,
     unlinkLink: scenarios.unlinkLink,
     retireLink: scenarios.retireLink,
+    removeIgnoredRecord: scenarios.removeIgnoredRecord,
     'rejectInboxIntent jira': scenarios['rejectInboxIntent jira'],
     'rejectInboxIntent fresh': scenarios['rejectInboxIntent fresh'],
     'dismissFailedJobs all': scenarios['dismissFailedJobs all'],
@@ -412,6 +422,7 @@ test('a second click while a request runs sends nothing more', async () => {
     submitLinkForm: scenarios.submitLinkForm,
     unlinkLink: scenarios.unlinkLink,
     retireLink: scenarios.retireLink,
+    removeIgnoredRecord: scenarios.removeIgnoredRecord,
     'resolveInboxIntent jira': scenarios['resolveInboxIntent jira'],
     'rejectInboxIntent jira': scenarios['rejectInboxIntent jira'],
     'retryFailedJobs all': scenarios['retryFailedJobs all'],

@@ -32,7 +32,10 @@ const FRESH_STATUSES: Record<number, string> = { 2: 'Open', 3: 'Pending', 4: 'Re
 const FRESH_PRIORITIES: Record<number, string> = { 1: 'Low', 2: 'Medium', 3: 'High', 4: 'Urgent' };
 const JIRA_STATUS_CATEGORIES: Record<string, string> = { new: 'To Do', indeterminate: 'In Progress', done: 'Done' };
 
-/** The Synced issues tab: the paginated link list (GET /api/links), link state labels, manual pushes and their job tracking. */
+/**
+ * The Synced issues tab: the paginated link list (GET /api/links), link state labels, manual pushes and their job tracking,
+ * and the switch between its two views, the pairs and the ignored records (ignoredRecords.ts).
+ */
 export function linksPart(api: ApiClient) {
   return {
     linksPageSize: 50,
@@ -45,6 +48,8 @@ export function linksPart(api: ApiClient) {
     linksError: false,
     linksSeq: 0,
     linksAttention: false,
+    /** Which view of the page is shown: the pairs or the ignored records of a rule; entering the page shows the pairs. */
+    linksView: 'pairs' as 'pairs' | 'ignored',
     /** The rule the list is narrowed to ('' for all): set by openLinksForRule, kept by openLinksPage, cleared on leaving. */
     linksIntegrationId: '',
     /** A search for the next entry into the page (openLinksForRecord): openLinksPage resets the box, then takes it. */
@@ -70,6 +75,18 @@ export function linksPart(api: ApiClient) {
       return `${from.toLocaleString()}–${to.toLocaleString()} of ${this.linksTotal.toLocaleString()}`;
     },
 
+    /** Switches between the pairs and the ignored records; the ignored view loads on entering, and the hidden one drops a late answer. */
+    setLinksView(view: 'pairs' | 'ignored'): void {
+      if (this.linksView === view) return;
+      this.linksView = view;
+      if (view === 'ignored') {
+        this.openIgnoredRecords();
+      } else {
+        this.ignoredSeq++;
+        this.ignoredLoading = false;
+      }
+    },
+
     /** Entering the Synced issues page starts it fresh and reloads the rules, which decide the push buttons. */
     openLinksPage(): void {
       this.linksQuery = this.linksOpenQuery;
@@ -79,6 +96,8 @@ export function linksPart(api: ApiClient) {
       this.linksRows = [];
       this.linksTotal = 0;
       this.linksAttention = false;
+      this.linksView = 'pairs';
+      this.resetIgnoredRecords();
       this.expandedLinkId = null;
       this.resetLinkDetails();
       this.linkPushes = {};
@@ -99,10 +118,12 @@ export function linksPart(api: ApiClient) {
       this.linksIntegrationId = '';
       this.linksOpenPairId = '';
       this.resetLinkDetails();
+      this.resetIgnoredRecords();
     },
 
     /** Opens the Synced issues page narrowed to one rule (the linked count of a rule row). */
     openLinksForRule(id: string): void {
+      this.setLinksView('pairs');
       this.linksIntegrationId = id;
       if (this.tab !== 'links') {
         this.tab = 'links';
@@ -114,6 +135,7 @@ export function linksPart(api: ApiClient) {
 
     /** Opens the Synced issues page narrowed to one rule and searching one record (a Jira key or `#id`). */
     openLinksForRecord(integrationId: string, query: string): void {
+      this.setLinksView('pairs');
       this.linksIntegrationId = integrationId;
       if (this.tab !== 'links') {
         // Entering the page resets the search box; openLinksPage takes this one instead.

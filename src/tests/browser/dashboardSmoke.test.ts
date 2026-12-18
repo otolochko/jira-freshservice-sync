@@ -255,6 +255,50 @@ test('dashboard smoke without a token (ALLOW_INSECURE_LOCAL) over the seeded dat
     await d.decline('Cancel');
   });
 
+  await smoke.step(t, 'Synced issues: the Ignored records view lists both sides, filters, and a cancelled Allow re-creation sends nothing', async () => {
+    await d.gotoTab('Synced issues', 'SD-1');
+    const view = (name: string) => main.getByRole('radiogroup', { name: 'Synced issues view' }).getByRole('radio', { name });
+    // A row is named by its own record: the Allow re-creation button carries it in its label.
+    const region = main.getByRole('region', { name: 'Ignored records' });
+    const rows = (record: string) => region.locator('tr').filter({ has: page.getByRole('button', { name: 'Allow re-creation of ' + record }) }).filter({ visible: true });
+    await view('Ignored records').click();
+    await main.locator('#ignored-rule').selectOption({ label: 'Service desk incidents (SD)' });
+    await rows('SD-7').first().waitFor();
+    await rows('#107').first().waitFor();
+    await main.getByText('2 ignored records').filter({ visible: true }).first().waitFor();
+
+    // The Jira row's former pair is #107, so the search keeps both rows; the Freshworks side keeps one.
+    await main.locator('#ignored-search').fill('SD-9');
+    await until(async () => (await rows('SD-7').count()) === 0 && (await rows('#107').count()) === 0, 'no row for another key');
+    await region.getByText('No ignored record matches “SD-9”').filter({ visible: true }).first().waitFor();
+    await main.locator('#ignored-search').fill('107');
+    await until(async () => (await rows('SD-7').count()) === 1 && (await rows('#107').count()) === 1, 'both rows after the search');
+    const side = main.getByRole('radiogroup', { name: 'Ignored records side' });
+    await side.getByRole('radio', { name: 'Freshworks' }).click();
+    await until(async () => (await rows('SD-7').count()) === 0 && (await rows('#107').count()) === 1, 'only the Freshworks row');
+    await side.getByRole('radio', { name: 'All' }).click();
+    await main.locator('#ignored-search').fill('');
+    await until(async () => (await rows('SD-7').count()) === 1 && (await rows('#107').count()) === 1, 'both rows again');
+
+    await d.button('Allow re-creation of #107').click();
+    await d.decline('Cancel');
+    await until(async () => (await rows('SD-7').count()) === 1 && (await rows('#107').count()) === 1, 'both rows after the cancel');
+
+    await d.button('Link existing pair SD-7 and #107').click();
+    await main.locator('#link-form').waitFor();
+    assert.equal(await main.locator('#link-form-jira').inputValue(), 'SD-7');
+    assert.equal(await main.locator('#link-form-fresh').inputValue(), '107');
+    await main.locator('#link-form').getByRole('button', { name: exactName('Cancel') }).click();
+    await main.locator('#link-form').waitFor({ state: 'hidden' });
+
+    await main.locator('#ignored-rule').selectOption({ label: 'Platform operations (OPS)' });
+    await rows('#107').first().waitFor();
+    assert.equal(await rows('SD-7').count(), 0, 'the rule-1 rows are not listed under rule-3');
+    await region.getByText('OPS-7').filter({ visible: true }).first().waitFor();
+    await view('Pairs').click();
+    await main.locator('tr').filter({ hasText: 'SD-1' }).filter({ visible: true }).first().waitFor();
+  });
+
   await smoke.step(t, 'Inbox: Needs attention leads there, and a cancelled Unlink or Retire pair sends nothing', async () => {
     await d.gotoTab('Overview');
     await d.button(/^Open inbox/).click();

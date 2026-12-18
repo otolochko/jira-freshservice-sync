@@ -101,6 +101,14 @@ export function seedSmokeDatabase(dbPath: string, encryptionKey: string): void {
       .prepare(`UPDATE queue_jobs SET status = 'FAILED', attempts = 5, last_error = 'HTTP 500 from Freshservice'
         WHERE json_extract(payload, '$.jiraKey') = 'SD-4'`).run();
 
+    // An unlinked pair of rule-1 (both sides ignored) and the same ticket number ignored under rule-3.
+    const insertIgnored = (db as unknown as { db: { prepare(sql: string): { run(...args: unknown[]): unknown } } }).db
+      .prepare(`INSERT INTO ignored_records (id, integration_id, provider, connection_id, record_id, jira_issue_id, counterpart, reason)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)`);
+    insertIgnored.run('ignored-1', 'rule-1', 'JIRA', 'jira-1', 'SD-7', '10007', '107', 'unlinked by an operator');
+    insertIgnored.run('ignored-2', 'rule-1', 'FRESH', 'fresh-1', '107', null, 'SD-7', 'unlinked by an operator');
+    insertIgnored.run('ignored-3', 'rule-3', 'FRESH', 'fresh-1', '107', null, 'OPS-7', 'unlinked by an operator');
+
     db.createMigrationTask({ id: 'migration-1', integrationId: 'rule-1', direction: 'JIRA_TO_FRESH', query: 'project = SD',
       totalItems: 2, processedItems: 2, successItems: 1, failedItems: 1, status: 'COMPLETED', errors: ['SD-9: HTTP 500'],
       diagnostics: [
