@@ -978,7 +978,7 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
   transition would be used, the `jiraTransitionFields` it would send, a `jiraTransitionPaths` walk, or whether the
   workflow can reach the status at all (that needs the issue's transitions, §30).
 - **Known remainders (draft):** only the draft's own Freshworks routing (ticket type,
-  department, group, company, product, `matchesFreshNewItem`) is checked: another enabled rule that matches the same new ticket and may
+  department, group, company, product, workspace, `matchesFreshNewItem`) is checked: another enabled rule that matches the same new ticket and may
   take it first is not modelled. The save's checks that are not about mapping (the connection-move 409s and whether a
   Freshservice connection can create the ticket type) are not run.
   An edited draft sees the rule's records as they are stored now, not as its save would leave them: when the draft
@@ -1244,8 +1244,8 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
     as seen and never copied, and field edits made in that gap become the baseline (copied only after the next edit).
   - Children of a linked pair without a mirror are mirrored when the rule is enabled (the outcome counts them); a child
     whose mirror marker was edited counts as unmirrored and is duplicated.
-  - The Freshservice listing covers only the primary workspace, as polling does; a ticket elsewhere is reached only
-    from its Jira issue.
+  - The Freshservice listing covers one workspace, the rule's (the primary one without a workspace), as polling does; a
+    ticket elsewhere is reached only from its Jira issue (§45).
   - The pairing template is verified against what the code writes, not on a live account. If a provider returns the
     text differently, the records are unrecognised (needs review), never linked.
   - With technical signatures off, a bot-copied comment or attachment note carries no copy marker, so a token-like
@@ -1814,7 +1814,7 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
 - **Why:** filters hide rules; a feature built on the filtered list silently skips them, and an unreadable rule has no
   chip to draw.
 - **Check:** `src/tests/dashboardTopology.test.ts` (the filters; an unreadable rule row stays listed in both views), `src/tests/dashboardPollNow.test.ts` (the invalid rows' `x-show`).
-- **Known remainders (map):** (1) Freshworks targets show group, department, company and product ids, not names: names need a provider
+- **Known remainders (map):** (1) Freshworks targets show workspace, group, department, company and product ids, not names: names need a provider
   metadata call and the map makes none. (2) On narrow screens the map scrolls sideways; the list and the table are the
   alternative. (3) Overlaps between rules are not shown: a shared node is not a conflict (each rule has its own
   filters); confirmed overlaps would need the overlap work of JFSHD-168. (4) Escape after selecting by a click on a
@@ -2344,12 +2344,14 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
   lists by `updated_at`, so a ticket updated during the scan moves to the end and shifts every later ticket up one
   place, and one of them lands on a page already read. By creation time an update moves nothing, a new ticket is
   appended, and a ticket that newly matches `updated_since` only repeats one already read (de-duplicated). The default
-  scan and the polling request stay byte-identical (no third argument).
+  scan and the polling request never ask for this order; their only option is the rule's workspace (§45).
 - **Rule:** on Freshservice only a match counts. Its ticket listing documents no `order_by` (the client never sends
-  one there) and, without `workspace_id`, covers only the primary workspace, while a rule may create tickets in another
-  workspace (`workspace_id` is a mappable field). A Freshservice scan without a match therefore answers
-  `searchIncomplete`, so every Freshservice reject without a match needs the operator's second confirmation. Listing
-  all workspaces (`workspace_id=0`, documented to return only global fields) is unverified on a live account.
+  one there) and covers one workspace, the rule's `freshWorkspaceId` or, without one, the primary workspace (§45), while
+  a rule may create tickets in another workspace (`workspace_id` is a mappable field, and the operator's scan does not
+  read the mapping). A Freshservice scan without a match therefore answers `searchIncomplete` ("Sync Hub reads one
+  Freshservice workspace at a time, so a scan without a match is not proof that no ticket has the marker"), so every
+  Freshservice reject without a match needs the operator's second confirmation. Listing all workspaces with
+  `workspace_id=0` is no way out: an account with one workspace answers it with an empty list (§45).
 - **Rule:** only an explicit second decision bypasses an incomplete search: `markerSearchedManually: true`, which the
   dashboard sends only after a second confirmation ("Marker search incomplete", "I searched; reject anyway"). The body
   must also carry `noRecordContainsMarker: true`, the listed `marker` and the listed `createdAt`; a different stored
@@ -2738,7 +2740,7 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
 ## 33. Metadata catalogues are paged, capped and say when they are cut
 
 - **Rule:** catalogues that fill the rule editor's pickers are read page by page, never as one default page:
-  `FreshClient.getAgents`, `getDepartments`, `getGroups` and `getCompanies` page with `page`/`per_page=100` while the `Link` header
+  `FreshClient.getAgents`, `getDepartments`, `getGroups`, `getCompanies` and `getWorkspaces` page with `page`/`per_page=100` while the `Link` header
   names a next page (Freshworks sets it only when there is one) or the page was full, until an empty page, up to 50
   pages; following `Link` keeps an endpoint that caps `per_page` below 100 from ending the read after its first page; `JiraClient.getAllProjects` reads `/rest/api/3/project/search` by `startAt`, advancing by the
   number of projects Jira returned (it may return fewer than `maxResults`), until `isLast`, an empty page or `total`, up
@@ -2750,13 +2752,13 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
   true when the cap stopped the read before the end (Freshworks: the 50th page was full or linked a next page, so a
   catalogue of exactly 5,000 can also report it; Jira: 100 pages passed without `isLast`, an empty page or `total`,
   whatever their size). `GET /api/jira/projects` answers `truncated: boolean` and
-  `GET /api/fresh/metadata` `truncated: ["groups", …]` (the catalogues that stopped at the cap); the rule editor shows a
+  `GET /api/fresh/metadata` `truncated: ["groups", "workspaces", …]` (the catalogues that stopped at the cap); the rule editor shows a
   note under the picker (`jiraProjectsTruncated`, `freshListsTruncated`). Never cut a catalogue silently and never fail the whole response for it: the editor would
   then show an empty list with the error only in the console.
 - **Rule:** the metadata routes (`/api/jira/*`, `POST /api/jira/jql/test`, `/api/fresh/metadata`) take their clients
   from `SyncEngine.jiraClientFor`/`freshClientFor`, the same cached, paced, site-registered clients the sync uses
   (`clientsForConnections` is built on them), never `new JiraClient(...)`. The catalogues are cached in the client
-  (`MetadataListCache`, `src/services/http/metadataList.ts`): a running read is shared however long paced paging takes,
+  (`MetadataListCache`, `src/services/http/metadataList.ts`; the groups and the ticket field types under one key per Freshservice workspace, §45): a running read is shared however long paced paging takes,
   and a finished one is reused for 60 seconds from its end (never from its start: a read that outlasts the TTL would
   otherwise start a second, parallel read); a failed read is dropped at once. A changed connection configuration replaces the client and so the
   cache. A Freshworks 403/404 gives an empty list, cached like any answer; a Jira error other than the first-page
@@ -2767,12 +2769,13 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
   exhausted site at once.
 - **Rule:** a catalogue read checks its site before every page (`assertSiteNotRateLimited`) and stops with an error when
   the site is paused or held, also by a parallel read or the sync. Pacing never waits out a pause (§20), and
-  `GET /api/fresh/metadata` reads five lists at once: after a 429 in one, the others would keep paging (up to 50 pages
+  `GET /api/fresh/metadata` reads six lists at once: after a 429 in one, the others would keep paging (up to 50 pages
   each) into the exhausted site after the route had already answered.
 - **Why:** a client per request was neither paced nor attributed to its site (§20), and the editor loads the same lists
   several times while a rule is edited; a short TTL keeps a group or project created a minute ago visible.
 - **Known remainders:** a Freshdesk account with more than 5,000 companies offers only the first 5,000 in the editor; set
-  another company by its id through the rule API or a declarative apply. The 60-second cache can hide a group, department or project created a moment ago until it
+  another company by its id through the rule API or a declarative apply. The same holds for more than 5,000 Freshservice workspaces
+  (`truncated` names `workspaces`; the editor notes it). The 60-second cache can hide a group, department or project created a moment ago until it
   expires or the connection is changed; `agents` of `GET /api/fresh/metadata` is read in full (up to 50 paced requests
   per load, shared with the sync's budget for that site) and fills the **User mappings** pickers (JFSHD-117), with the
   editor's note when `truncated` names it; `getAssignableUsers` still reads one page of 100 (`ASSIGNABLE_USERS_PAGE`):
@@ -3431,7 +3434,7 @@ workflow: docs/migration.md (Declarative apply); CLI: docs/tools-and-scripts.md 
   - The plan can go stale between a dry run and the apply. The apply plans again and runs every guard inside its
     transaction, so it never saves on a stale plan, but its result can differ from the reviewed diff.
   - Rules removed from the file stay on the instance (there is no prune), and on/off state is not managed by the file.
-  - Site-specific ids in mappings (custom field ids, Jira account ids, Freshworks agent, group and department ids,
+  - Site-specific ids in mappings (custom field ids, Jira account ids, Freshworks agent, workspace, group and department ids,
     status names) are copied as they are; nothing checks them against the target's metadata.
   - A rule row whose configuration cannot be parsed (§25) is left out of the export, as before, and blocks an apply of
     its slug with a fixed error until it is deleted.
@@ -3476,9 +3479,9 @@ ticket satisfies for more than one rule). Behaviour: docs/sync-engine.md §2; li
 Freshservice and Freshdesk share one client and one pair of handlers, and most of that code has no platform branch.
 The 2026-12-14 audit of the differences is docs/freshdesk-parity-audit.md.
 
-- **Rule (rule options):** Freshdesk has no ticket tasks and no departments; Freshservice tickets have no company or
+- **Rule (rule options):** Freshdesk has no ticket tasks, no departments and no workspaces (JFSHD-190); Freshservice tickets have no company or
   product. `assertFreshRuleOptionsSupported` (`freshClient.ts`) refuses an enabled rule on a Freshdesk connection that has
-  `subtaskSync.enabled` or `freshDepartmentId`, and one on a Freshservice connection that has `freshCompanyId` or
+  `subtaskSync.enabled`, `freshDepartmentId` or `freshWorkspaceId`, and one on a Freshservice connection that has `freshCompanyId` or
   `freshProductId` (JFSHD-199), in any direction. `ruleSaveRefusal` calls it, so a save, a rollback, a declarative apply and its
   dry run all refuse, and the external import calls it too. A disabled rule can keep them, like the ticket type
   check, so an import or a file written for Freshservice still lands and is repaired before it is enabled.
@@ -3486,8 +3489,8 @@ The 2026-12-14 audit of the differences is docs/freshdesk-parity-audit.md.
   default migration query). Never send it: Freshdesk answers 400 to a `company_id` the requester does not belong to, on
   create and on update (checked on an Enterprise plan), and the requester of a ticket created from Jira is the service agent unless the
   rule maps one. `freshProductId` is both matched and sent, like the group.
-- **Rule (editor):** the rule editor hides the department picker and the sub-task card for a Freshdesk connection, and the
-  company and product pickers for any other. `wizardPayload` sends sub-task sync off and the department unset on
+- **Rule (editor):** the rule editor hides the department picker, the workspace select and the sub-task card for a Freshdesk connection, and the
+  company and product pickers for any other. `wizardPayload` sends sub-task sync off and the department and workspace unset on
   Freshdesk, and the company and product unset on Freshservice, without changing the form. Opening a stored
   rule and saving it repairs it; switching back to a Freshservice connection before saving sends what was entered.
 - **Rule (templates):** a rule template may name its products (`platforms` in `ruleTemplates.ts`); the editor offers
@@ -3495,7 +3498,8 @@ The 2026-12-14 audit of the differences is docs/freshdesk-parity-audit.md.
   On a Freshdesk connection `applyRuleTemplate` sets the template's ticket type only when the connection's ticket
   types include it, in the catalogue's spelling, because Freshdesk types are the account's own.
 - **Rule (client):** `FreshClient.createTask`, `updateTask` and `getTasks` throw status 400 on Freshdesk before any
-  request. This is the only runtime guard: the engine, manual link, link reconcile and polling have no platform check
+  request, and the client never adds a rule's workspace to a request there (`workspaceParam`, §45; a field mapping
+  into `workspace_id` is still sent, see the known remainders below). This is the only runtime guard: the engine, manual link, link reconcile and polling have no platform check
   of their own, and none should be added beside it.
 - **Rule (connection):** the create and update schemas of a Freshworks connection (`platformMatchesDomain` in
   `api.ts`) accept a `*.freshdesk.com` domain only with platform `freshdesk` and a `*.freshservice.com` domain only
@@ -3515,14 +3519,15 @@ The 2026-12-14 audit of the differences is docs/freshdesk-parity-audit.md.
   each job that reaches a task call fails once with the 400 message. A custom host
   (`ALLOW_CUSTOM_PROVIDER_HOSTS=true`) is not tied to a platform. Field mappings are not checked against the
   platform: a Freshservice-only field name (`category`, `urgency`, `impact`, `department_id`) typed into a Freshdesk
-  rule, or `company_id` / `product_id` into a Freshservice rule, is sent and rejected by the provider. An update of a
+  rule, or `company_id` / `product_id` into a Freshservice rule, is sent and rejected by the provider; the same holds
+  for `workspace_id` mapped on a Freshdesk rule. An update of a
   connection (`PUT /api/connections/:id`) does not look at the enabled rules that use it: a connection moved to the
   other product (platform and domain together; without a confirmation when it has no synchronized records) leaves
   those rules with their options, as it always did with the Service Request ticket type, until each is saved again.
   A template applied before a connection is chosen keeps its ticket type and direction when a Freshdesk connection
   is chosen afterwards (a first assignment clears nothing); the editor's "is not a ticket type" note is then the only
   sign.
-- **Check:** `src/tests/connections.test.ts` (rule options per platform and direction; platform against domain on
+- **Check:** `src/tests/connections.test.ts` (rule options per platform and direction, the workspace included; platform against domain on
   create and update; custom hosts), `src/tests/integrationTransfer.test.ts` (apply and its dry run),
   `src/tests/freshClient.test.ts` (no request is made; the error is a fatal `VALIDATION`, not `NOT_FOUND`) and
   `src/tests/dashboardFreshRouting.test.ts` (payload and markup); `src/tests/ruleTemplates.test.ts` and
@@ -3612,3 +3617,139 @@ below found a limit per note.
 - **Tests:** `freshInlineImages.test.ts`, `sideEffectRecovery.test.ts`, `attachmentDownloader.test.ts`,
   `inlineMediaComments.test.ts`, `descriptionRejectedImages.test.ts`, `descriptionInlineImages.test.ts` in
   `src/tests`.
+
+## 45. A Freshservice request without workspace_id covers only the primary workspace
+
+A Freshservice account can have several workspaces. Until JFSHD-190 the client never sent `workspace_id`, so discovery,
+the default migration listing, the Freshworks pass of link reconcile, the creation-marker scan and the field, status,
+type and group catalogues of the rule editor covered only the primary workspace. A ticket in another workspace created
+no Jira issue, with no error and no log entry (docs/freshdesk-parity-audit.md, F17).
+
+- **Rule (decision):** a rule has an optional `freshWorkspaceId`, a positive integer, for a Freshservice connection only.
+  One rule reads one workspace. Unset means the primary workspace, with the requests a rule sent before the
+  setting existed. An account with several workspaces needs one rule per workspace.
+- **Rule (never `workspace_id=0`):** the provider reference documents `0` as "all workspaces", and it looks like the
+  way to cover an account with one rule. Do not use it. Checked live on 2026-12-17 on a Freshservice sandbox with one
+  workspace (id 2, 7 tickets): `GET /tickets` gave 7 tickets without `workspace_id`, 7 with `workspace_id=2` and HTTP
+  200 with an **empty list** with `workspace_id=0` (the empty list with both agents); so `0` would silently stop
+  discovery on such an account, the failure this entry exists to remove. On 2026-12-18, after two more workspaces had
+  been added to the same sandbox (IT 2 primary, HR 3, General 4), `workspace_id=0` returned 12 tickets for the sync
+  agent: by count the 10 IT and HR tickets it could list plus the two just created, and none of General's 4, where it
+  has no role (the run logged counts, not each ticket's workspace); once the agent had a role in General it returned
+  16, the tickets of all three plus the two new ones. So the same sandbox answered differently with one
+  workspace and with three, and one rule over several workspaces would also mix their ticket types and groups (see the
+  catalogues rule). `GET /ticket_form_fields?workspace_id=0`
+  returns only the global fields. `FreshClient.workspaceParam` is the one place that builds the parameter: it sends it
+  only for a positive id on Freshservice, never `0` and never on Freshdesk.
+- **Rule (unknown or forbidden workspace):** `GET /tickets?workspace_id=<unknown>` answers HTTP 403 `access_denied`,
+  never an empty list. So does a workspace that exists but in which the agent has no role, on `/tickets` and
+  `/ticket_form_fields`, although `GET /workspaces` lists it (seen on 2026-12-18 for the sync agent and General;
+  `/groups` answered 403 too, but this agent gets 403 from `/groups` in its own workspace as well). Discovery of such a rule stores `HTTP 403 Authentication/Permission Denied: You are not authorized to
+  perform this action.` as its polling error, logs `FRESH_TO_JIRA discovery failed; checkpoint retained` and keeps the
+  checkpoint; it does not fail silently. The editor's catalogue calls read the same 403 as "no permission" and give an
+  empty list (§33), so its field and group lists for that workspace are empty and its ticket type list shows only the
+  Freshservice fallback (Incident, Service Request), with no message (known remainder below).
+- **Rule (filter query form):** on the one-workspace sandbox (2026-12-17) `GET /tickets/filter?query=...&workspace_id=N`
+  answered HTTP 400 `invalid_field`, although the reference documents the parameter; after the two workspaces were added
+  (2026-12-18) the same request with `workspace_id=3` answered 200 with HR tickets only (ticket 24; ticket A, created
+  seconds before, was not yet in it). The same sandbox refused the parameter with one workspace and took it with three,
+  so the workspace goes inside the query instead, which worked on both: `"(<query>) AND workspace_id:N"`,
+  and an unknown workspace there is HTTP 400. Without either the filter lists the primary workspace only.
+  `filterTickets` removes the surrounding quotes of the operator's query first and wraps it in parentheses, so a query
+  with `OR` keeps its meaning (checked live with `priority:1 OR priority:2`). The default listing and the
+  `department_id` listing take `workspace_id=N` as a URL parameter.
+- **Rule (one workspace everywhere):** every read and write of one rule must use the same workspace, or the pieces
+  disagree and the failure is silent. Discovery, the Freshworks pass of reconcile, the migration listing and both
+  creation-marker scans list it (`getUpdatedTickets` with `workspaceId`, `filterTickets` with `workspaceId`); a new
+  ticket is matched on `ticket.workspace_id` (`matchesFreshNewItem`, so manual sync, migration and preview of an unlinked
+  ticket of another workspace are skipped with a reason, as for group and department); a ticket created from Jira gets
+  `workspace_id: N`; the field types and timed date fields the mapping core reads come from
+  `ticket_form_fields?workspace_id=N`. A rule that lists workspace 3 but creates in the primary workspace does not
+  see later changes of its own tickets, and a scan of the wrong workspace cannot find a lost creation, which then waits
+  for the operator (§28).
+- **Rule (creation):** a field mapping into `workspace_id` still wins over the rule's value on create, as before. The
+  automatic recovery scan looks in the workspace the ticket would be created in (`freshCreateWorkspace` in
+  `ruleMapping.ts`: the mapping, else the rule), because `createTicket` sends that one. This also holds for a rule that
+  only maps `workspace_id`: before JFSHD-190 its scan read the primary workspace and could not find the ticket. The operator's reject scan
+  (`creationIntentService.ts`) uses the rule's workspace only, and as before never proves absence on Freshservice (§28);
+  its text is "Sync Hub reads one Freshservice workspace at a time, so a scan without a match is not proof that no ticket
+  has the marker". An update never sends the rule's workspace: the provider changes `workspace_id` only through its move
+  operation (`PUT /tickets/N/move_workspace`). `PUT /tickets/N` with another `workspace_id` answers HTTP 400 `The
+  workspace of a Ticket cannot be changed through the Update action. Use the Move action instead.` (2026-12-18).
+- **Rule (catalogues):** `GET /api/fresh/metadata` takes an optional `workspaceId` (HTTP 400 `workspaceId must be a
+  positive integer` otherwise) and reads the fields and groups of that workspace (groups are defined per workspace;
+  agents and departments per account). It also returns `workspaces`, the raw items of `GET /api/v2/workspaces`
+  (`[]` on Freshdesk and on a 403/404). The client caches the groups and the ticket field types per workspace, so the
+  lists of two workspaces never share an entry (§33). `POST /api/integrations/auto-map` takes `freshWorkspaceId` for the
+  same reason. Seen on 2026-12-18: each workspace has its own groups, custom fields and ticket types (IT: Incident,
+  Service Request, Major Incident; HR: Case; General: Request), and a new workspace has only the global fields;
+  statuses were the same in all three. Without `workspace_id` the catalogue has the custom fields of the primary
+  workspace but the ticket types of all three workspaces plus `Query` and `Issue`, which none of them lists. In the
+  editor the **Freshservice Workspace** select
+  (`wizard-fresh-workspace`) clears the group when the workspace changes, because the group belongs to the old
+  workspace, reloads the lists and drops an answer that arrives for another workspace (§19). It keeps the ticket type,
+  which may exist in both workspaces; when the new workspace lacks it, the existing note `"<type>" is not a ticket type
+  on this Freshservice` shows (`wizardFreshTicketTypeUnavailable`).
+- **Rule (Freshdesk):** Freshdesk has no workspaces. An enabled rule with a workspace on a Freshdesk connection is
+  refused (`Freshdesk has no workspaces; clear the Freshservice workspace of this rule`, §43), and the client never
+  adds the rule's workspace there (`workspaceParam`); a field mapping into `workspace_id` on a Freshdesk rule is still
+  sent and rejected (§43).
+- **Why:** `workspace_id` without a value is read as the primary workspace, which is right for an account with one
+  workspace and wrong for one with several. The choice was between a rule setting and `workspace_id=0`; `0` returned
+  an empty list while the sandbox had one workspace and, with three, the tickets of several workspaces at once (live
+  checks above), and a setting keeps the one-rule-one-place model of group, department, company and product. The
+  provider reference says that on Freshservice for MSPs a workspace is a client, so an automatic "all workspaces" would
+  also mix clients in one rule.
+- **Known remainders:**
+  - A linked ticket moved to another workspace is no longer listed by discovery and is found only by the linked-record
+    sweeps (§12). The move changes the ticket's `updated_at`, so an unlinked ticket moved into a rule's workspace was
+    discovered at the next pass like a new one, as it matched the rule's new-ticket filters (seen on 2026-12-18).
+  - A rule without a workspace on a multi-workspace account still reads only the primary workspace. The editor says so
+    (the empty option reads `Primary workspace (<name>)`), but a rule saved through the API or a configuration file
+    gets no warning.
+  - Changing a rule's workspace backfills nothing: discovery goes on from the rule's checkpoint, and older tickets of
+    the new workspace need Bulk Migration. Tickets already linked stay linked whatever their workspace.
+  - A field mapping into `workspace_id` can create tickets outside the rule's workspace. Their later changes are not
+    listed by discovery, and only the linked-record sweeps see them. The editor offers no list of workspace ids for such
+    a mapping.
+  - A creation made before the rule's workspace was changed is not found by the recovery scan, which looks in the new
+    workspace, and stays for the operator (resolve it with the record, §28).
+  - For an agent that may not list workspaces (`workspaces` is `[]`) the editor's select offers only the empty option and
+    the stored id; the API and a configuration file still accept any id.
+  - A rule without a workspace lists and creates in the primary workspace but does not check a ticket's workspace
+    (`matchesFreshNewItem`), as before: a manual sync, or a migration query such as `workspace_id:3`, can take a ticket of
+    another workspace, whose later changes only the linked-record sweeps see.
+  - A workspace the agent cannot access answers 403 on the listing: the rule's polling shows an error, and the
+    migration of such a rule fails. The editor still offers a workspace in which the agent has no role, because
+    `GET /workspaces` lists every workspace of the account, and shows empty field and group lists for it and only the
+    Freshservice fallback ticket types (Incident, Service Request), with no message. Give the agent a role in the
+    workspace.
+  - Ticket types belong to a workspace. A type kept across a workspace change (flagged in the editor, see the
+    catalogues rule) or set through the API or a configuration file may not exist in the rule's workspace: no new
+    ticket then matches the rule. A create from Jira is not refused for it, because a Freshservice create never sends
+    `type`: the ticket gets the type Freshservice assigns in that workspace (a create without `type` into HR succeeded on
+    2026-12-18). Without a workspace the editor offers the ticket types of all workspaces and more, although the rule
+    reads only the primary one.
+  - A Jira-to-Freshservice field mapping into `workspace_id` is also sent on update, unless its `syncOnUpdate` is off,
+    when its Jira source changes or a sync is forced. A value other than the ticket's workspace answers HTTP 400 (`Use
+    the Move action instead`, seen for a plain `PUT`), and that pair's update fails. Make such a mapping create-only.
+  - The default migration of a Freshservice rule with a department fails with HTTP 400 whether or not it has a workspace
+    (JFSHD-196; docs/migration.md has the query to enter until it is fixed).
+- **Check:** `src/tests/freshClient.test.ts` (the parameter on every listing, `AND workspace_id:N` inside a query with
+  and without quotes, never `0`, nothing on Freshdesk, the cache per workspace, `getWorkspaces`),
+  `src/tests/polling.test.ts` (discovery), `src/tests/migrationEngine.test.ts` (listing and dry run),
+  `src/tests/reconcileLinksEngine.test.ts` (the Freshworks pass), `src/tests/creationRecovery.test.ts` and
+  `src/tests/creationIntentApi.test.ts` (both scans and the reject text), `src/tests/freshRouting.test.ts` and
+  `src/tests/rulePreview.test.ts` (matching and the skip reason), `src/tests/jiraFreshservice.test.ts` (create),
+  `src/tests/freshResolveFields.test.ts` and `src/tests/typedJiraFieldSync.test.ts` (catalogues of the rule's
+  workspace), `src/tests/connections.test.ts` (the metadata route, auto-map, the Freshdesk refusal),
+  `src/tests/dashboardFreshRouting.test.ts` and `src/tests/dashboardWizardGuard.test.ts` (the select, the stale answers,
+  the payload), `src/tests/dashboardTopologyLayout.test.ts` (the map label and endpoint id) and
+  `src/tests/browser/dashboardSmoke.test.ts`. A change that touches a request to a Freshservice list needs a live check
+  on an account with more than one workspace, which the unit tests with mocks cannot give; the sandbox has three since
+  2026-12-18. The check of that day ran a rule on HR, then one on General, with sweeps off. Each time a ticket
+  created without `workspace_id` landed in the primary workspace; the listing without the parameter missed the ticket
+  of the rule's workspace, and the listing of that workspace had it but not the IT one; discovery created a Jira issue
+  for that ticket only; an edit of it reached Jira through discovery; an issue created in Jira became a ticket of the
+  rule's workspace; two more passes wrote nothing; the creation-marker scan found a ticket of the workspace only with
+  the workspace; and the migration dry run, also with an `OR` query, listed tickets of the workspace only.

@@ -354,7 +354,9 @@ async function createFreshFixture({ fresh, freshPlatform, rule, requesterId, rec
   const form = new FormData();
   // Freshdesk routes new tickets by type; the sandbox has rules that differ only by it. Freshservice /tickets always creates incidents.
   const type = freshPlatform === 'freshdesk' && rule?.freshTicketType?.trim() ? { type: rule.freshTicketType.trim() } : {};
-  for (const [field, value] of Object.entries({ subject: marker, description: `<p>${marker}</p>`, requester_id: requesterId, status: 2, priority: 2, ...type })) {
+  // A Freshservice rule with a workspace finds new tickets only there.
+  const workspace = freshPlatform === 'freshservice' && rule?.freshWorkspaceId ? { workspace_id: rule.freshWorkspaceId } : {};
+  for (const [field, value] of Object.entries({ subject: marker, description: `<p>${marker}</p>`, requester_id: requesterId, status: 2, priority: 2, ...type, ...workspace })) {
     form.append(field, String(value));
   }
   form.append('attachments[]', bytes, { filename });

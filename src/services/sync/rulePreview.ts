@@ -158,7 +158,7 @@ async function previewJiraToFresh(db: AppDatabase, clients: IntegrationClients, 
     const proposed = new Map<string, unknown>([
       ['subject', subject], ['description', description], ['status', mappedStatus], ['priority', mappedPriority],
       ['responder_id', mappedResponderId], ['department_id', integration.freshDepartmentId], ['group_id', integration.freshGroupId],
-      ['product_id', integration.freshProductId], ['type', integration.freshTicketType]
+      ['product_id', integration.freshProductId], ['workspace_id', integration.freshWorkspaceId], ['type', integration.freshTicketType]
     ]);
     for (const [key, value] of Object.entries(mappedCustomFields.standard)) proposed.set(key, value);
     for (const [key, value] of Object.entries(mappedCustomFields.custom)) proposed.set(`custom_fields.${key}`, value);
@@ -243,7 +243,7 @@ async function previewFreshToJira(db: AppDatabase, clients: IntegrationClients, 
     return skip(`Ticket #${ticketId} is already linked under another integration (${link.integrationId})`);
   }
   if (!link && !matchesFreshNewItem(integration, ticket)) {
-    return skip(`Ticket #${ticketId} is outside the rule scope (ticket type, department, group, company or product does not match)`);
+    return skip(`Ticket #${ticketId} is outside the rule scope (ticket type, department, group, company, product or workspace does not match)`);
   }
   if (!link && db.isRecordIgnored(integration.id, 'FRESH', String(ticketId))) {
     return skip(`Freshworks ticket #${ticketId} was unlinked with re-creation suppressed for this rule`);

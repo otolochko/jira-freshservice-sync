@@ -393,6 +393,7 @@ test('the rule editor keeps the truncated catalogues of the connection it loaded
   assert.match(html, /x-show="freshListsTruncated\.includes\('groups'\)"/);
   assert.match(html, /x-show="freshListsTruncated\.includes\('departments'\)"/);
   assert.match(html, /x-show="freshListsTruncated\.includes\('companies'\)"/);
+  assert.match(html, /x-show="freshListsTruncated\.includes\('workspaces'\)"/);
 
   app.resetWizardMetadata();
   assert.equal(app.jiraProjectsTruncated, false);
@@ -459,4 +460,198 @@ test('the sub-task card and its details are shown only off Freshdesk', () => {
   assert.ok(card, 'sub-task card found');
   assert.match(card[0], /x-show="wizardFreshPlatform !== 'freshdesk'"/);
   assert.match(html, /<div x-show="wizardForm\.subtaskSync\.enabled &amp;&amp; wizardFreshPlatform !== 'freshdesk'"/);
+});
+
+const WORKSPACES = [{ id: 2, name: 'IT', primary: true }, { id: 3, name: 'HR', primary: false }, { id: '4', name: '', primary: false }, { id: 0, name: 'Zero' }, null];
+
+test('Freshservice workspaces come from the metadata, with the primary one marked; none means an empty list', async () => {
+  const { app, context } = dashboard();
+  withFreshConnection(app, 'freshservice');
+  context.apiRequest = async () => response({ fields: [], workspaces: WORKSPACES });
+  await app.loadSchemaMetadata();
+  assert.deepEqual(plain(app.freshWorkspaces), [{ id: 2, name: 'IT', primary: true }, { id: 3, name: 'HR', primary: false }, { id: 4, name: 'ID 4', primary: false }]);
+
+  context.apiRequest = async () => response({ fields: [], workspaces: [{ id: 3, name: 'HR' }] });
+  await app.loadSchemaMetadata();
+  assert.deepEqual(plain(app.freshWorkspaces), [{ id: 3, name: 'HR', primary: false }], 'without a primary one, nothing is marked');
+
+  context.apiRequest = async () => response({ fields: [] });
+  await app.loadSchemaMetadata();
+  assert.deepEqual(plain(app.freshWorkspaces), []);
+
+  app.freshWorkspaces = [{ id: 2, name: 'IT' }];
+  app.resetWizardMetadata();
+  assert.deepEqual(plain(app.freshWorkspaces), []);
+});
+
+test('the metadata request names the workspace of the rule, and only then', async () => {
+  const { app, context } = dashboard();
+  withFreshConnection(app, 'freshservice');
+  const urls: string[] = [];
+  context.apiRequest = async (url: string) => { urls.push(url); return response({ fields: [] }); };
+  for (const workspace of ['', null, undefined, 0, 3, '3']) {
+    app.wizardForm.freshWorkspaceId = workspace;
+    await app.loadSchemaMetadata();
+  }
+  const base = '/api/fresh/metadata?connectionId=fresh-b';
+  assert.deepEqual(urls, [base, base, base, base, base + '&workspaceId=3', base + '&workspaceId=3']);
+});
+
+test('a metadata answer for another workspace is dropped, whichever finishes last', async () => {
+  const { app, context } = dashboard();
+  withFreshConnection(app, 'freshservice');
+  app.wizardForm.freshWorkspaceId = 2;
+  let releaseOld!: () => void;
+  const oldPending = new Promise<void>((resolve) => { releaseOld = resolve; });
+  context.apiRequest = async (url: string) => {
+    if (url.endsWith('&workspaceId=2')) {
+      await oldPending;
+      return response({ fields: [{ name: 'ticket_type', choices: ['Old type'] }], groups: [{ id: 22, name: 'Old group' }], statuses: [{ id: 7, name: 'Old status' }], workspaces: [{ id: 2, name: 'Old', primary: true }] });
+    }
+    return response({ fields: [{ name: 'ticket_type', choices: ['New type'] }], groups: [{ id: 33, name: 'New group' }], statuses: [{ id: 8, name: 'New status' }], workspaces: [{ id: 2, name: 'IT', primary: true }, { id: 3, name: 'HR' }] });
+  };
+  const oldLoad = app.loadSchemaMetadata();
+  app.wizardForm.freshWorkspaceId = 3;
+  await app.loadSchemaMetadata();
+  releaseOld();
+  await oldLoad;
+  assert.deepEqual(plain(app.freshTicketTypes), ['New type']);
+  assert.deepEqual(plain(app.freshGroups), [{ id: 33, name: 'New group' }]);
+  assert.deepEqual(plain(app.freshStatuses), [{ id: 8, name: 'New status' }]);
+  assert.deepEqual(plain(app.freshWorkspaces.map((w: { id: number }) => w.id)), [2, 3]);
+});
+
+test('changing the workspace clears the group, keeps the department and the ticket type, empties the old lists and reloads', async () => {
+  const { app, context } = dashboard();
+  withFreshConnection(app, 'freshservice');
+  Object.assign(app, structuredClone(existingLists), { freshFields: [{ id: 'cf_a', name: 'A' }], freshStatuses: [{ id: 2, name: 'Open' }], freshWorkspaces: [{ id: 2, name: 'IT', primary: true }, { id: 3, name: 'HR', primary: false }] });
+  Object.assign(app.wizardForm, { freshTicketType: 'Incident', freshDepartmentId: 11, freshGroupId: 21, freshWorkspaceId: 3 });
+  const urls: string[] = [];
+  let seenDuringLoad: unknown;
+  context.apiRequest = async (url: string) => {
+    urls.push(url);
+    seenDuringLoad = plain({ fields: app.freshFields, types: app.freshTicketTypes, groups: app.freshGroups, statuses: app.freshStatuses });
+    return response({ fields: [], groups: [{ id: 33, name: 'HR group' }], departments: existingLists.freshDepartments, workspaces: [{ id: 2, name: 'IT', primary: true }, { id: 3, name: 'HR' }] });
+  };
+
+  app.onWizardFreshWorkspaceChange();
+  assert.deepEqual(plain({ fields: app.freshFields, types: app.freshTicketTypes, groups: app.freshGroups, statuses: app.freshStatuses }), { fields: [], types: [], groups: [], statuses: [] });
+  await app.loadSchemaMetadata();
+
+  assert.deepEqual(urls.slice(-1), ['/api/fresh/metadata?connectionId=fresh-b&workspaceId=3']);
+  assert.deepEqual(seenDuringLoad, { fields: [], types: [], groups: [], statuses: [] });
+  const { freshTicketType, freshDepartmentId, freshGroupId, freshWorkspaceId } = app.wizardForm;
+  assert.deepEqual({ freshTicketType, freshDepartmentId, freshGroupId, freshWorkspaceId }, { freshTicketType: 'Incident', freshDepartmentId: 11, freshGroupId: '', freshWorkspaceId: 3 });
+  assert.deepEqual(plain(app.freshGroups), [{ id: 33, name: 'HR group' }]);
+  assert.deepEqual(plain(app.freshDepartments), existingLists.freshDepartments, 'departments belong to the account and stay');
+});
+
+test('onWizardFreshWorkspaceChange itself requests the lists of the new workspace', async () => {
+  const { app, context } = dashboard();
+  withFreshConnection(app, 'freshservice');
+  const urls: string[] = [];
+  context.apiRequest = async (url: string) => { urls.push(url); return response({ fields: [] }); };
+  app.wizardForm.freshWorkspaceId = 3;
+  app.onWizardFreshWorkspaceChange();
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(urls, ['/api/fresh/metadata?connectionId=fresh-b&workspaceId=3']);
+});
+
+test('switching the Freshworks connection clears the workspace and its list; a first assignment keeps the workspace', () => {
+  const { app } = dashboard();
+  app.loadSchemaMetadata = async () => {};
+  withFreshConnection(app, 'freshservice');
+  app.wizardLoadedFreshConnectionId = 'fresh-b';
+  app.freshWorkspaces = [{ id: 3, name: 'HR', primary: false }];
+  app.wizardForm.freshWorkspaceId = 3;
+  app.wizardForm.freshConnectionId = 'fresh-c';
+  app.onWizardFreshConnectionChange();
+  assert.equal(app.wizardForm.freshWorkspaceId, '');
+  assert.deepEqual(plain(app.freshWorkspaces), []);
+
+  app.wizardLoadedFreshConnectionId = '';
+  app.wizardForm.freshWorkspaceId = 3;
+  app.wizardForm.freshConnectionId = 'fresh-b';
+  app.onWizardFreshConnectionChange();
+  assert.equal(app.wizardForm.freshWorkspaceId, 3);
+});
+
+test('the workspace select is always offered on a Freshservice connection, and only there', () => {
+  // Not tied to the loaded list or the chosen value: choosing "Primary workspace" must never hide the control in use.
+  assert.match(html, /<div x-show="wizardFreshPlatform === 'freshservice'">\s*<label for="wizard-fresh-workspace"/);
+});
+
+test('the empty workspace option names the primary workspace once loaded; a stored id missing from the list stays selectable', () => {
+  const { app } = dashboard();
+  assert.equal(app.wizardFreshPrimaryWorkspaceLabel, 'Primary workspace');
+  app.freshWorkspaces = [{ id: 3, name: 'HR', primary: false }];
+  assert.equal(app.wizardFreshPrimaryWorkspaceLabel, 'Primary workspace');
+  app.freshWorkspaces = [{ id: 3, name: 'HR', primary: false }, { id: 2, name: 'IT', primary: true }];
+  assert.equal(app.wizardFreshPrimaryWorkspaceLabel, 'Primary workspace (IT)');
+
+  for (const saved of ['', null, undefined, 3, '3']) {
+    app.wizardForm.freshWorkspaceId = saved;
+    const options = app.wizardFreshWorkspaceOptions;
+    assert.notStrictEqual(options, app.freshWorkspaces);
+    assert.deepEqual(plain(options.map((w: { id: number }) => w.id)), [3, 2], `saved value ${String(saved)}`);
+  }
+  app.wizardForm.freshWorkspaceId = 9;
+  assert.deepEqual(plain(app.wizardFreshWorkspaceOptions.at(-1)), { id: 9, name: 'ID 9 (not found)' });
+  assert.equal(app.freshWorkspaces.length, 2);
+});
+
+test('the payload sends the workspace as a number on Freshservice and as an empty value on Freshdesk, and leaves the form alone', () => {
+  const { app } = dashboard();
+  for (const [platform, sent] of [['freshservice', 3], ['freshdesk', ''], [undefined, 3]] as const) {
+    withFreshConnection(app, platform);
+    app.wizardForm.freshWorkspaceId = 3;
+    assert.equal(plain(app.wizardPayload()).freshWorkspaceId, sent, String(platform));
+    assert.equal(app.wizardForm.freshWorkspaceId, 3);
+  }
+  withFreshConnection(app, 'freshservice');
+  app.wizardForm.freshWorkspaceId = '';
+  assert.equal(plain(app.wizardPayload()).freshWorkspaceId, '');
+});
+
+test('auto-map carries the workspace of the rule, and only when there is one', async () => {
+  const { app, context } = dashboard();
+  const bodies: Array<Record<string, unknown>> = [];
+  context.apiRequest = async (_url: string, options: { body: string }) => { bodies.push(JSON.parse(options.body)); return response({}); };
+  app.mergeAutoMap = () => ({ added: { fields: 0, statuses: 0, priorities: 0 }, skipped: [] });
+  Object.assign(app.wizardForm, { jiraConnectionId: 'j', freshConnectionId: 'fresh-b', jiraProjectKey: 'ABC', jiraIssueType: 'Task', direction: 'BIDIRECTIONAL' });
+  await app.autoMapWizard();
+  app.wizardForm.freshWorkspaceId = 3;
+  await app.autoMapWizard();
+  assert.equal('freshWorkspaceId' in bodies[0], false);
+  assert.equal(bodies[1].freshWorkspaceId, 3);
+});
+
+test('an auto-map answer is dropped when the workspace changed meanwhile', async () => {
+  const { app, context } = dashboard();
+  let release!: () => void;
+  const pending = new Promise<void>((resolve) => { release = resolve; });
+  context.apiRequest = async () => { await pending; return response({ fieldMappings: [] }); };
+  let merged = 0;
+  app.mergeAutoMap = () => { merged++; return { added: { fields: 0, statuses: 0, priorities: 0 }, skipped: [] }; };
+  Object.assign(app.wizardForm, { jiraConnectionId: 'j', freshConnectionId: 'fresh-b', jiraProjectKey: 'ABC', jiraIssueType: 'Task', direction: 'BIDIRECTIONAL', freshWorkspaceId: 2 });
+  const run = app.autoMapWizard();
+  app.wizardForm.freshWorkspaceId = 3;
+  release();
+  await run;
+  assert.equal(merged, 0);
+  assert.equal(app.isAutoMapping, false);
+
+  const again = app.autoMapWizard();
+  await again;
+  assert.equal(merged, 1, 'an unchanged workspace is merged');
+});
+
+test('a rejected save naming the workspace opens the General stage', () => {
+  const { app } = dashboard();
+  const invalid = { error: 'Invalid request body', details: { fields: { freshWorkspaceId: ['Expected number'] } } };
+  for (const err of [invalid, { error: 'freshWorkspaceId must be a positive integer' }]) {
+    app.wizardTab = 'fields';
+    app.wizardRequestError(err, 'x');
+    assert.equal(app.wizardTab, 'general', JSON.stringify(err));
+  }
 });

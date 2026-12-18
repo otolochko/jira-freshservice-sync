@@ -13,7 +13,7 @@ const VALUES = [
   'connectionModalOpen', 'connectionNotices', 'connectionSaving', 'connectionSections', 'connections', 'connectionsError',
   'connectionsLoaded', 'dryRunResult', 'engineOnline', 'expandedLinkId', 'expandedPairs', 'expandedRuns',
   'failedJobsBusy', 'fieldSettingsModalOpen', 'filterScopes', 'filterSides', 'freshAgents', 'freshClosedStatusInput', 'freshCompanies', 'freshDepartments', 'freshFields',
-  'freshGroups', 'freshListsTruncated', 'freshProducts', 'freshStatuses', 'freshTicketTypes', 'globalJiraIssueTypes', 'globalJiraStatuses', 'health', 'healthTick', 'holidayDateInput',
+  'freshGroups', 'freshListsTruncated', 'freshProducts', 'freshStatuses', 'freshTicketTypes', 'freshWorkspaces', 'globalJiraIssueTypes', 'globalJiraStatuses', 'health', 'healthTick', 'holidayDateInput',
   'importModalOpen', 'importParseError', 'importParsedPreview', 'importRawJson', 'importingRules', 'inbox', 'inboxError',
   'inboxLoading', 'inboxResolve', 'inboxSeq', 'integrationSummary', 'integrations', 'integrationsLoaded', 'invalidIntegrations', 'isAutoMapping',
   'isCreatingBackup', 'isDryRunning', 'isLoadingIssueTypes', 'isLoadingPriorities', 'isLoadingProjects', 'isLoadingSchema',
@@ -66,7 +66,7 @@ const METHODS = [
   'loadSchemaMetadata', 'loadWizardJiraMetadata', 'logRecordKey', 'logStatusClass', 'logout', 'logsUrl', 'mergeAutoMap', 'migrationDiagnosticCount', 'migrationProgress', 'migrationSkippedItems',
   'newFilterCondition', 'newFilterGroup', 'normalizeTriggerFilters', 'notificationChannelIcon', 'notificationChannelLabel', 'notificationRegionLabel', 'notificationRoutingSummary', 'notificationRuleExists',
   'notify', 'offersCustomField', 'offersCustomFilterField', 'offersCustomJiraIssueType', 'offersCustomJiraProject', 'onLabelTagFilterModeChange', 'onLinkFormRuleChange', 'onLinksSearch', 'onPaletteClosed', 'onPaletteHotkey', 'onPaletteInput',
-  'onPaletteKeydown', 'onRuleHistoryClosed', 'onTopologyFocus', 'onTopologyKey', 'onUserMappingFreshChange', 'onUserMappingJiraChange', 'onWizardDialogClosed', 'onWizardFreshConnectionChange',
+  'onPaletteKeydown', 'onRuleHistoryClosed', 'onTopologyFocus', 'onTopologyKey', 'onUserMappingFreshChange', 'onUserMappingJiraChange', 'onWizardDialogClosed', 'onWizardFreshConnectionChange', 'onWizardFreshWorkspaceChange',
   'onWizardJiraConnectionChange', 'openActivityLogs', 'openConnectionModal', 'openDraftPreview', 'openErrorHint', 'openFieldSettings', 'openHealthArea', 'openImportModal',
   'openInboxConnection', 'openInboxPage', 'openInboxRule', 'openInboxTab', 'openLinkForm', 'openLinkLogs', 'openLinksForPair',
   'openLinksForRecord',
@@ -93,8 +93,8 @@ const GETTERS = [
   'maintenanceSince', 'manualSyncIntegrations', 'manualSyncRuleUnavailable', 'migrationInProgress', 'migrationTask', 'migrationTaskDiagnostics', 'migrationTaskErrors', 'moreNavActive', 'notificationBusy', 'notificationEditingRecord', 'notificationRoutingHint', 'notificationRuleOptions', 'notificationSettingsDirty', 'notificationWebhookHint',
   'notificationWebhookPlaceholder', 'overviewRules', 'paletteGroups', 'paletteItems', 'pollingIntervalOptions', 'previewBidirectional', 'queueRangeLabel', 'reconcileBlocked', 'ruleFiltersActive', 'runSuccess', 'schedulePreview', 'schedulePreviewShown', 'scheduleTimeZoneError', 'selectedFreshIdField', 'syncLinksFigure', 'timeZoneToggleLabel', 'topologyCanZoomIn', 'topologyCanZoomOut', 'topologyCanvasStyle', 'topologyDependentRules', 'topologyLayout', 'topologyNodeSummary', 'topologyRows', 'topologyRuleDetails', 'topologySelectedNode', 'topologySelectedNodeTitle', 'topologySelectedRule', 'topologySelectionStatus', 'topologySizerStyle', 'topologySummary', 'topologyZoomLabel', 'visibleChartCards',
   'wizardCreateMeta', 'wizardFreshClosedStatusOptions', 'wizardFreshCompanyOptions', 'wizardFreshDepartmentOptions', 'wizardFreshGroupOptions', 'wizardFreshName', 'wizardFreshPlatform',
-  'wizardFreshProductOptions',
-  'wizardFreshTicketTypeOptions', 'wizardFreshTicketTypeUnavailable', 'wizardJqlMatchText', 'wizardJqlTest', 'wizardJqlTestBlocked', 'wizardRuleTemplates', 'wizardSlugError', 'wizardWarnings',
+  'wizardFreshPrimaryWorkspaceLabel', 'wizardFreshProductOptions',
+  'wizardFreshTicketTypeOptions', 'wizardFreshTicketTypeUnavailable', 'wizardFreshWorkspaceOptions', 'wizardJqlMatchText', 'wizardJqlTest', 'wizardJqlTestBlocked', 'wizardRuleTemplates', 'wizardSlugError', 'wizardWarnings',
 ];
 const ACCESSORS = ['activeSweepChoice'];
 

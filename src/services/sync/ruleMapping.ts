@@ -55,8 +55,8 @@ export async function resolveJiraToFreshValues(
     freshAgents.set(accountId, (await resolveJiraUserToFreshAgentStrict(user, integration, freshClient)) ?? undefined);
   }
   const mappedCustomFields = mapCustomFieldsJiraToFresh(integration, issue.fields, isCreate, issue.key, freshAgents);
-  await clearFreshTextFieldsWithEmptyString(mappedCustomFields.custom, freshClient);
-  await startFreshDatesAtLocalMidnight(mappedCustomFields.custom, freshClient);
+  await clearFreshTextFieldsWithEmptyString(mappedCustomFields.custom, freshClient, integration.freshWorkspaceId);
+  await startFreshDatesAtLocalMidnight(mappedCustomFields.custom, freshClient, integration.freshWorkspaceId);
   if (isCreate && integration.freshCustomFieldForIssueKey) {
     mappedCustomFields.custom[integration.freshCustomFieldForIssueKey] = jiraKey;
   }
@@ -71,12 +71,12 @@ const FRESH_TEXT_TYPES = new Set(['custom_text', 'custom_paragraph']);
  * Freshdesk sandbox). The field types are read only when a mapped value is null; when they cannot be read the value
  * stays null, as before. A rate limit (429) is thrown (Project Pitfalls §20).
  */
-async function clearFreshTextFieldsWithEmptyString(custom: Record<string, any>, freshClient: FreshClient): Promise<void> {
+async function clearFreshTextFieldsWithEmptyString(custom: Record<string, any>, freshClient: FreshClient, workspaceId?: number): Promise<void> {
   const cleared = Object.keys(custom).filter(key => custom[key] === null);
   if (!cleared.length || typeof freshClient.getTicketFieldTypes !== 'function') return;
   let types: Map<string, string>;
   try {
-    types = await freshClient.getTicketFieldTypes();
+    types = await freshClient.getTicketFieldTypes(workspaceId);
   } catch (error: any) {
     if (error?.response?.status === 429) throw error;
     return;
@@ -90,11 +90,11 @@ async function clearFreshTextFieldsWithEmptyString(custom: Record<string, any>, 
  * stores a picked day (JFSHD-206). The field catalogue is read only for such a value; a failed read is thrown, before
  * any write, because the value would be stored as another day.
  */
-export async function startFreshDatesAtLocalMidnight(custom: Record<string, any>, freshClient: FreshClient): Promise<void> {
+export async function startFreshDatesAtLocalMidnight(custom: Record<string, any>, freshClient: FreshClient, workspaceId?: number): Promise<void> {
   const zone = freshClient.dateTimezone;
   const dates = Object.keys(custom).filter(key => isValidDateKey(custom[key]));
   if (!zone || !dates.length) return;
-  const timed = await freshClient.getTimedDateFields();
+  const timed = await freshClient.getTimedDateFields(workspaceId);
   for (const key of dates) if (timed.has(key)) custom[key] = startOfLocalDay(custom[key], zone).toISOString().replace('.000Z', 'Z');
 }
 
@@ -146,7 +146,13 @@ export function preflightFreshCreatePayload(
 ): void {
   normalizeFreshPayload({ status: values.mappedStatus, priority: values.mappedPriority, responder_id: values.mappedResponderId,
     department_id: integration.freshDepartmentId, group_id: integration.freshGroupId, product_id: integration.freshProductId,
+    workspace_id: integration.freshWorkspaceId,
     ...mappedCustomFields.standard });
+}
+
+/** The Freshservice workspace a ticket created from Jira goes to: a field mapping into `workspace_id` wins over the rule's, as in `createTicket`; undefined means the primary one. */
+export function freshCreateWorkspace(integration: IntegrationRule, mappedCustomFields: JiraToFreshMapped): number | undefined {
+  return normalizeFreshPayload({ workspace_id: integration.freshWorkspaceId, ...mappedCustomFields.standard }).workspace_id ?? undefined;
 }
 
 /** Resolves the Jira custom fields, priority, assignee and status for a Freshworks ticket. */

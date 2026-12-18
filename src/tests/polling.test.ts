@@ -145,6 +145,38 @@ test('discovery queues the new Freshdesk tickets of the company and product of t
   } finally { f.db.close(); }
 });
 
+test('discovery lists the workspace of the rule, queues its new tickets, and a linked ticket whatever its workspace (JFSHD-190)', async () => {
+  const f = fixture();
+  try {
+    Object.assign(f.rule, { direction: 'FRESH_TO_JIRA', freshWorkspaceId: 3 });
+    const ids = saveConnectedIntegration(f.db, f.rule);
+    Object.assign(f.clients, ids);
+    f.db.saveSyncLink({ id: 'l', integrationId: f.rule.id, jiraIssueId: '9', jiraIssueKey: 'P-9', freshTicketId: 4, lastSyncedAt: new Date().toISOString(), ...ids } as any);
+    f.clients.freshClient.getUpdatedTickets = async (...args: any[]) => {
+      f.calls.push(args);
+      return [{ id: 1, workspace_id: 3 }, { id: 2, workspace_id: 5 }, { id: 3 }, { id: 4, workspace_id: 5 }] as any;
+    };
+    await f.polling.runOnce();
+    assert.ok(f.calls.length > 0);
+    assert.ok(f.calls.every(call => call[2]?.workspaceId === 3), 'every page names the workspace of the rule');
+    assert.deepEqual(queue(f.db).map(row => row.payload.freshTicketId), [1, 4]);
+  } finally { f.db.close(); }
+});
+
+test('discovery of a rule without a workspace asks for none (JFSHD-190)', async () => {
+  const f = fixture();
+  try {
+    Object.assign(f.rule, { direction: 'FRESH_TO_JIRA' });
+    const ids = saveConnectedIntegration(f.db, f.rule);
+    Object.assign(f.clients, ids);
+    f.clients.freshClient.getUpdatedTickets = async (...args: any[]) => { f.calls.push(args); return [{ id: 1, workspace_id: 5 }] as any; };
+    await f.polling.runOnce();
+    assert.ok(f.calls.length > 0);
+    assert.ok(f.calls.every(call => call[2]?.workspaceId === undefined));
+    assert.deepEqual(queue(f.db).map(row => row.payload.freshTicketId), [1]);
+  } finally { f.db.close(); }
+});
+
 test('Freshdesk checkpoints the last ticket at the page limit and resumes immediately without sweeping', async t => {
   const f = freshPaginationFixture('freshdesk', freshdeskPageLimit, 2 * pollingOverlapMs);
   t.after(() => f.db.close());

@@ -255,6 +255,39 @@ test('integrations.slug and its partial unique index are added to an existing da
   });
 });
 
+test('integrations.fresh_workspace_id is added to an existing database and its rules read as having no workspace (JFSHD-190)', () => {
+  const columns = (db: AppDatabase) => ((db as any).db.prepare('PRAGMA table_info(integrations)').all() as Array<{ name: string }>).map(c => c.name);
+  const fresh = new AppDatabase(':memory:');
+  try { assert.ok(columns(fresh).includes('fresh_workspace_id'), 'a new database has the column'); } finally { fresh.close(); }
+
+  withTempDb(file => {
+    const initial = new AppDatabase(file);
+    initial.saveIntegration({ id: 'a', name: 'A', enabled: false, jiraProjectKey: 'P', jiraIssueType: 'Task', direction: 'BIDIRECTIONAL', conflictResolution: 'LAST_WINS', fieldMappings: [] } as any);
+    initial.close();
+    // A database from before workspaces: no column.
+    const raw = new Database(file);
+    raw.exec('ALTER TABLE integrations DROP COLUMN fresh_workspace_id');
+    raw.close();
+
+    const migrated = new AppDatabase(file);
+    try {
+      assert.ok(columns(migrated).includes('fresh_workspace_id'));
+      assert.equal(migrated.getIntegration('a')!.freshWorkspaceId, undefined, 'an old rule has no workspace');
+      assert.equal('freshWorkspaceId' in migrated.getIntegration('a')!, true);
+      migrated.saveIntegration({ ...migrated.getIntegration('a')!, freshWorkspaceId: 3 });
+      assert.equal(migrated.getIntegration('a')!.freshWorkspaceId, 3);
+    } finally { migrated.close(); }
+
+    const reopened = new AppDatabase(file);
+    try {
+      assert.equal(reopened.getIntegration('a')!.freshWorkspaceId, 3, 'reopening keeps the workspace');
+      reopened.saveIntegration({ ...reopened.getIntegration('a')!, freshWorkspaceId: undefined });
+      assert.equal(reopened.getIntegration('a')!.freshWorkspaceId, undefined, 'a save without one clears it');
+    } finally { reopened.close(); }
+    assert.equal(userVersion(file), 3);
+  });
+});
+
 test('technical signature setting migrates legacy rules and persists disabled values', () => {
   withTempDb(file => {
     const initial = new AppDatabase(file);

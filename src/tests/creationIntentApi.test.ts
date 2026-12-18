@@ -12,7 +12,7 @@ import { addConnections, addFreshConnection, addJiraConnection, saveConnectedInt
 const admin = { authorization: 'Bearer recovery-test' };
 const base = '/api/integrations/rule/creation-intents';
 
-async function fixture(options: { rateLimitPause?: RateLimitPause; now?: () => number; freshPlatform?: 'freshdesk' | 'freshservice' } = {}) {
+async function fixture(options: { rateLimitPause?: RateLimitPause; now?: () => number; freshPlatform?: 'freshdesk' | 'freshservice'; workspaceId?: number } = {}) {
   const prior = process.env.MANAGEMENT_API_TOKEN;
   process.env.MANAGEMENT_API_TOKEN = 'recovery-test';
   const db = new AppDatabase(':memory:');
@@ -30,7 +30,7 @@ async function fixture(options: { rateLimitPause?: RateLimitPause; now?: () => n
     syncEngine: engine, rateLimitPause: options.rateLimitPause, now: options.now
   });
   await app.inject({ method: 'POST', url: '/api/integrations', headers: admin,
-    payload: { id: 'rule', jiraProjectKey: 'P', jiraIssueType: 'Task', ...ids } });
+    payload: { id: 'rule', jiraProjectKey: 'P', jiraIssueType: 'Task', ...ids, freshWorkspaceId: options.workspaceId } });
   return {
     db, clients, app, ids, engine, state,
     async close() {
@@ -440,7 +440,7 @@ test('reject holds the source record lock through the marker search, so no sync 
     assert.equal((await f.app.inject(rejectRequest(rejectBody(toJira)))).statusCode, 200);
     assert.deepEqual(attempts, [{ acquired: false }, { acquired: false }]);
     // The operator scan lists by creation time, so an update during the scan does not move a ticket between pages.
-    assert.deepEqual(options, { orderBy: 'created_at' });
+    assert.deepEqual(options, { orderBy: 'created_at', workspaceId: undefined });
     // Released afterwards.
     assert.deepEqual(await f.engine.withRecordLocks([`jira:${f.ids.jiraConnectionId}:P-1`, `fresh:${f.ids.freshConnectionId}:43`], async () => 'synced'),
       { acquired: true, value: 'synced' });
@@ -516,7 +516,7 @@ test('a match on the first page refuses the reject with found even when the next
   } finally { await f.close(); }
 });
 
-test('on Freshservice only a match counts: a scan without one is incomplete (primary workspace only)', async () => {
+test('on Freshservice only a match counts: a scan without one is incomplete (one workspace at a time)', async () => {
   const f = await fixture();
   try {
     const intent = f.db.beginCreationIntent('JIRA_TO_FRESH', 'P-1', 'rule', f.ids.jiraConnectionId);
@@ -528,8 +528,8 @@ test('on Freshservice only a match counts: a scan without one is incomplete (pri
     const empty = await f.app.inject(rejectRequest(rejectBody(intent)));
     assert.equal(empty.statusCode, 409);
     assert.deepEqual(empty.json(), { searchIncomplete: true, error: 'The marker search could not be completed: '
-      + 'Freshservice lists only the primary workspace, so a scan without a match is not proof that no ticket has the marker' });
-    assert.deepEqual(options, { orderBy: 'created_at' });
+      + 'Sync Hub reads one Freshservice workspace at a time, so a scan without a match is not proof that no ticket has the marker' });
+    assert.deepEqual(options, { orderBy: 'created_at', workspaceId: undefined });
     assertOpen(f, intent);
 
     f.clients.freshClient.getUpdatedTickets = async () => [{ id: 105, description: `<p>${intent.marker}</p>` }];
@@ -542,6 +542,23 @@ test('on Freshservice only a match counts: a scan without one is incomplete (pri
     const manual = await f.app.inject(rejectRequest(rejectBody(intent, { markerSearchedManually: true })));
     assert.equal(manual.statusCode, 200);
     assert.equal(manual.json().markerSearch, 'skipped');
+  } finally { await f.close(); }
+});
+
+test('the marker scan of a reject lists the workspace of the rule, and a match there refuses the reject (JFSHD-190)', async () => {
+  const f = await fixture({ workspaceId: 3 });
+  try {
+    const intent = f.db.beginCreationIntent('JIRA_TO_FRESH', 'P-1', 'rule', f.ids.jiraConnectionId);
+    let options: unknown;
+    f.clients.freshClient.getUpdatedTickets = async (_since: string, _page: number, listing: unknown) => {
+      options = listing;
+      return [{ id: 105, description: `<p>${intent.marker}</p>` }];
+    };
+    const match = await f.app.inject(rejectRequest(rejectBody(intent)));
+    assert.equal(match.statusCode, 409);
+    assert.deepEqual(match.json().found, [{ freshTicketId: 105 }]);
+    assert.deepEqual(options, { orderBy: 'created_at', workspaceId: 3 });
+    assertOpen(f, intent);
   } finally { await f.close(); }
 });
 

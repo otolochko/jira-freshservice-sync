@@ -67,6 +67,7 @@ erDiagram
         INTEGER fresh_group_id "Freshworks assignment group ID"
         INTEGER fresh_company_id "Freshdesk company ID"
         INTEGER fresh_product_id "Freshdesk product ID"
+        INTEGER fresh_workspace_id "Freshservice workspace ID"
         TEXT direction "BIDIRECTIONAL | JIRA_TO_FRESH | FRESH_TO_JIRA"
         TEXT conflict_resolution "LAST_WINS | JIRA_WINS | FRESH_WINS"
         INTEGER sync_comments "Flag: 1 enables comment sync"
@@ -356,6 +357,7 @@ Databases created before the removal of the cosmetic rule group label keep an un
 | `fresh_group_id` | `INTEGER`| `NULL` | `NULL` | Target Freshworks assignment group ID. |
 | `fresh_company_id` | `INTEGER`| `NULL` | `NULL` | Freshdesk company whose new tickets the rule takes. |
 | `fresh_product_id` | `INTEGER`| `NULL` | `NULL` | Freshdesk product whose new tickets the rule takes, set on created tickets. |
+| `fresh_workspace_id` | `INTEGER`| `NULL` | `NULL` | Freshservice workspace the rule lists, takes new tickets from and creates tickets in (added via `ensureColumn`). `NULL` means the account's primary workspace; never `0`. |
 | `direction` | `TEXT` | `NOT NULL` | *None* | Synchronization direction: `'BIDIRECTIONAL'`, `'JIRA_TO_FRESH'`, or `'FRESH_TO_JIRA'`. |
 | `conflict_resolution` | `TEXT` | `NULL` | `'LAST_WINS'` | Strategy for write conflicts: `'LAST_WINS'`, `'JIRA_WINS'`, or `'FRESH_WINS'`. |
 | `sync_comments` | `INTEGER` | `NOT NULL` | `1` | Boolean flag (`1`/`0`) controlling comment replication. |
@@ -928,6 +930,7 @@ export interface IntegrationRule {
   freshGroupId?: number;
   freshCompanyId?: number;
   freshProductId?: number;
+  freshWorkspaceId?: number;
   jiraConnectionId?: string | null;
   freshConnectionId?: string | null;
   direction: SyncDirection;
@@ -1199,6 +1202,7 @@ ensureColumn('integrations', 'fresh_connection_id', 'TEXT');
 ensureColumn('integrations', 'slug', 'TEXT');
 ensureColumn('integrations', 'fresh_company_id', 'INTEGER');
 ensureColumn('integrations', 'fresh_product_id', 'INTEGER');
+ensureColumn('integrations', 'fresh_workspace_id', 'INTEGER');
 ensureColumn('queue_jobs', 'dedup_key', 'TEXT');
 ensureColumn('queue_jobs', 'priority', 'INTEGER NOT NULL DEFAULT 0');
 ensureColumn('queue_jobs', 'integration_id', 'TEXT');

@@ -21,7 +21,8 @@ function metadata(url: string): unknown {
   if (url.startsWith('/api/jira/project/')) return { fields: [{ id: 'summary', name: 'Summary' }], issueTypes: [{ id: '1', name: 'Task', subtask: false }] };
   if (url.startsWith('/api/fresh/metadata')) {
     return { fields: [{ name: 'ticket_type', label: 'Type', choices: ['Incident'] }], departments: [{ id: 5, name: 'IT' }], groups: [{ id: 7, name: 'Ops' }],
-      statuses: [{ id: 2, name: 'Open' }, { id: 4, name: 'Resolved' }, { id: 6, name: 'Waiting on Customer' }] };
+      statuses: [{ id: 2, name: 'Open' }, { id: 4, name: 'Resolved' }, { id: 6, name: 'Waiting on Customer' }],
+      workspaces: [{ id: 2, name: 'IT', primary: true }, { id: 3, name: 'HR', primary: false }] };
   }
   if (url.startsWith('/api/integrations/templates')) return { templates: [{ id: 't1', name: 'Template' }] };
   return { success: true };
@@ -327,6 +328,31 @@ test('wizardPayload is the save body: editor-only row fields stripped, filters t
 });
 
 // --- Config slug (JFSHD-165) ---------------------------------------------------
+
+test('a rule with a Freshservice workspace opens clean once its lists load, and changing the workspace is a General change (JFSHD-190)', async () => {
+  const d = dashboard({ answer: false });
+  d.app.openWizardEdit({ ...savedRule(), freshWorkspaceId: 3 });
+  await flush();
+  assert.ok(d.requests.some(r => r.url === '/api/fresh/metadata?connectionId=f1&workspaceId=3'));
+  assert.deepEqual(plain(d.app.freshWorkspaces.map((w: { id: number }) => w.id)), [2, 3]);
+  assert.equal(d.app.wizardPayload().freshWorkspaceId, 3);
+  assert.equal(d.app.isWizardDirty(), false);
+  d.app.wizardForm.freshWorkspaceId = 2;
+  assert.equal(d.app.isWizardDirty(), true);
+  await d.app.requestCloseWizard();
+  assert.deepEqual(d.asked.at(-1).details, ['Changed: General & direction']);
+  assert.equal(d.app.wizardOpen, true, 'a no keeps the editor open');
+
+  // A rule without one: choosing the primary workspace again is no change.
+  const none = dashboard();
+  none.app.openWizardEdit(savedRule());
+  await flush();
+  assert.equal(none.app.isWizardDirty(), false);
+  none.app.wizardForm.freshWorkspaceId = 3;
+  assert.equal(none.app.isWizardDirty(), true);
+  none.app.wizardForm.freshWorkspaceId = '';
+  assert.equal(none.app.isWizardDirty(), false);
+});
 
 test('the config slug: a rule without one opens and closes clean, the save trims it and sends null when blank, a change is General', async () => {
   // A rule without a slug: absent, '', spaces and null are all the same no-slug, sent as null (which keeps it removed).

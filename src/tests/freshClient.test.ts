@@ -1232,3 +1232,155 @@ test('getTimedDateFields names only the Freshservice date fields whose value hol
   assert.equal((await fresh.getTicketFieldTypes()).get('day'), 'custom_date');
   assert.equal(reads, 1, 'both read one cached catalogue');
 });
+
+// --- Freshservice workspaces (JFSHD-190) ---
+
+/** A client whose requests are recorded; `answer` builds the response of each. */
+function recordingClient(platform: 'freshservice' | 'freshdesk', answer: (url: string, params: any) => any = () => ({ data: platform === 'freshdesk' ? [] : { tickets: [] } })) {
+  const client = new FreshClient({ platform, domain: platform === 'freshdesk' ? 'test.freshdesk.com' : 'test.freshservice.com', apiKey: 'k', serviceAgentId: 9 });
+  const requests: Array<{ url: string; params: any }> = [];
+  (client as any).client = {
+    get: async (url: string, cfg: any = {}) => { requests.push({ url, params: cfg.params }); return answer(url, cfg.params); },
+    post: async (url: string, body: any) => { requests.push({ url, params: body }); return { data: { id: 1 } }; }
+  };
+  return { client, requests };
+}
+
+test('getUpdatedTickets sends workspace_id to Freshservice when given, nothing without it, and never to Freshdesk', async () => {
+  const since = '2026-01-01T00:00:00Z';
+  const service = recordingClient('freshservice');
+  await service.client.getUpdatedTickets(since, 2, { workspaceId: 3 });
+  await service.client.getUpdatedTickets(since, 2);
+  await service.client.getUpdatedTickets(since, 2, { workspaceId: undefined });
+  const polling = { updated_since: since, page: 2, per_page: 30, order_type: 'asc' };
+  assert.deepEqual(service.requests.map(request => request.params), [{ ...polling, workspace_id: 3 }, polling, polling]);
+
+  const desk = recordingClient('freshdesk');
+  await desk.client.getUpdatedTickets(since, 2, { workspaceId: 3, orderBy: 'created_at' });
+  assert.deepEqual(desk.requests.map(request => request.params), [{ ...polling, order_by: 'created_at' }]);
+});
+
+test('filterTickets sends the workspace as a URL parameter on the default listing, and inside the query for a custom one', async () => {
+  const service = recordingClient('freshservice', () => ({ data: { tickets: [{ id: 1 }], total: 1 } }));
+  await service.client.filterTickets('', 2, 3);
+  assert.deepEqual(service.requests[0], { url: '/api/v2/tickets', params: { page: 2, per_page: 100, updated_since: '1970-01-01T00:00:00Z', workspace_id: 3 } });
+
+  // The filter endpoint refuses a workspace_id URL parameter, so a query with OR is grouped and the workspace joins it.
+  await service.client.filterTickets('status:2 OR status:3', 1, 3);
+  assert.deepEqual(service.requests[1], { url: '/api/v2/tickets/filter', params: { query: '"(status:2 OR status:3) AND workspace_id:3"', page: 1 } });
+  assert.equal('workspace_id' in service.requests[1]!.params, false);
+  // A query that is already quoted is not quoted twice.
+  await service.client.filterTickets('"status:2"', 1, 3);
+  assert.equal(service.requests[2]!.params.query, '"(status:2) AND workspace_id:3"');
+
+  // Without a workspace the request is what it was before: the query string is byte-identical.
+  await service.client.filterTickets('status:2 OR status:3');
+  await service.client.filterTickets('"status:2"');
+  assert.deepEqual(service.requests.slice(3).map(request => request.params), [{ query: '"status:2 OR status:3"', page: 1 }, { query: '"status:2"', page: 1 }]);
+  await service.client.filterTickets('', 1);
+  assert.equal('workspace_id' in service.requests[5]!.params, false);
+});
+
+test('workspace 0 ("all workspaces") is never sent: an account with one workspace answers it with an empty list', async () => {
+  const { client, requests } = recordingClient('freshservice', url => ({ data: url === '/api/v2/tickets/filter' ? { tickets: [], total: 0 } : { tickets: [], groups: [], ticket_fields: [], ticket: { id: 1 } } }));
+  await client.getUpdatedTickets('2026-01-01T00:00:00Z', 1, { workspaceId: 0 });
+  await client.filterTickets('', 1, 0);
+  await client.filterTickets('status:2', 1, 0);
+  await client.getGroups(0);
+  await client.getTicketFields(0);
+  await client.createTicket({ subject: 's', description: 'd', workspaceId: 0 });
+  assert.equal(requests.length, 6);
+  assert.ok(requests.every(request => !JSON.stringify(request.params).includes('workspace_id')));
+});
+
+test('filterTickets never sends a workspace to Freshdesk', async () => {
+  const desk = recordingClient('freshdesk', url => ({ data: url === '/api/v2/search/tickets' ? { results: [{ id: 1 }], total: 1 } : [{ id: 1 }] }));
+  await desk.client.filterTickets('', 1, 3);
+  await desk.client.filterTickets('status:2 OR status:3', 1, 3);
+  await desk.client.filterTickets('company_id:5', 1, 3);
+  assert.deepEqual(desk.requests, [
+    { url: '/api/v2/tickets', params: { page: 1, per_page: 100, updated_since: '1970-01-01T00:00:00Z' } },
+    { url: '/api/v2/search/tickets', params: { query: '"status:2 OR status:3"', page: 1 } },
+    { url: '/api/v2/tickets', params: { company_id: '5', page: 1, per_page: 100, updated_since: '1970-01-01T00:00:00Z' } }
+  ]);
+});
+
+test('the department listing of a migration also carries the workspace on Freshservice', async () => {
+  const service = recordingClient('freshservice', () => ({ data: { tickets: [] } }));
+  await service.client.filterTickets('department_id:7', 1, 3);
+  assert.deepEqual(service.requests[0]!.params, { department_id: '7', page: 1, per_page: 30, updated_since: '1970-01-01T00:00:00Z', workspace_id: 3 });
+});
+
+test('ticket fields and groups of a workspace are requested with workspace_id and cached apart from the primary workspace', async () => {
+  const service = recordingClient('freshservice', (url, params) => url === '/api/v2/groups'
+    ? { data: { groups: [{ id: params.workspace_id ?? 1 }] } }
+    : { data: { ticket_fields: [{ name: params.workspace_id ? 'hr_only' : 'primary_only', field_type: 'custom_text' }] } });
+  assert.deepEqual((await service.client.getTicketFields(3)).map(field => field.name), ['hr_only']);
+  assert.deepEqual(service.requests[0], { url: '/api/v2/ticket_form_fields', params: { workspace_id: 3 } });
+  assert.deepEqual((await service.client.getTicketFields()).map(field => field.name), ['primary_only']);
+  assert.deepEqual(service.requests[1], { url: '/api/v2/ticket_form_fields', params: {} });
+
+  // Field types: one catalogue per workspace, each read once.
+  assert.deepEqual([...await service.client.getTicketFieldTypes(3)], [['hr_only', 'custom_text']]);
+  assert.deepEqual([...await service.client.getTicketFieldTypes()], [['primary_only', 'custom_text']]);
+  assert.deepEqual([...await service.client.getTicketFieldTypes(3)], [['hr_only', 'custom_text']]);
+  assert.deepEqual([...await service.client.getTimedDateFields(3)], []);
+  assert.equal(service.requests.length, 4, 'two catalogue reads for the field types, none repeated');
+
+  // Groups: the parameter goes with the page parameters, and two workspaces never share a list.
+  assert.deepEqual((await service.client.getGroups(3)).items, [{ id: 3 }]);
+  assert.deepEqual((await service.client.getGroups(4)).items, [{ id: 4 }]);
+  assert.deepEqual((await service.client.getGroups()).items, [{ id: 1 }]);
+  assert.deepEqual((await service.client.getGroups(3)).items, [{ id: 3 }]);
+  assert.deepEqual(service.requests.slice(4).map(request => request.params), [
+    { page: 1, per_page: 100, workspace_id: 3 }, { page: 1, per_page: 100, workspace_id: 4 }, { page: 1, per_page: 100 }
+  ]);
+});
+
+test('Freshdesk never gets workspace_id on its fields and groups', async () => {
+  const desk = recordingClient('freshdesk', url => ({ data: url === '/api/v2/groups' ? { groups: [] } : [] }));
+  await desk.client.getTicketFields(3);
+  await desk.client.getGroups(3);
+  assert.deepEqual(desk.requests.map(request => request.params), [{}, { page: 1, per_page: 100 }]);
+});
+
+test('getWorkspaces reads page by page on Freshservice, is empty on Freshdesk without a request and on 403', async () => {
+  const service = recordingClient('freshservice', (_url, params) => ({
+    data: { workspaces: Array.from({ length: params.page === 1 ? 100 : 2 }, (_, i) => ({ id: params.page * 1000 + i, primary: params.page === 1 && i === 0 })) }
+  }));
+  const list = await service.client.getWorkspaces();
+  assert.equal(list.items.length, 102);
+  assert.equal(list.truncated, false);
+  assert.deepEqual(service.requests, [
+    { url: '/api/v2/workspaces', params: { page: 1, per_page: 100 } }, { url: '/api/v2/workspaces', params: { page: 2, per_page: 100 } }
+  ]);
+
+  const desk = recordingClient('freshdesk', url => assert.fail(`Unexpected request to ${url}`));
+  assert.deepEqual(await desk.client.getWorkspaces(), { items: [], truncated: false });
+  assert.equal(desk.requests.length, 0);
+
+  const forbidden = new FreshClient({ platform: 'freshservice', domain: 'test.freshservice.com', apiKey: 'k' });
+  (forbidden as any).client = { get: async () => { throw { response: { status: 403 } }; } };
+  assert.deepEqual(await forbidden.getWorkspaces(), { items: [], truncated: false });
+});
+
+test('createTicket sends the workspace of the rule on Freshservice, a standard-field mapping wins, and Freshdesk never gets it', async () => {
+  const service = recordingClient('freshservice');
+  await service.client.createTicket({ subject: 's', description: 'd', workspaceId: 3 });
+  await service.client.createTicket({ subject: 's', description: 'd', workspaceId: 3, standardFields: { workspace_id: 'HR (ID: 5)' } });
+  await service.client.createTicket({ subject: 's', description: 'd' });
+  assert.deepEqual(service.requests.map(request => request.params.workspace_id), [3, 5, undefined]);
+  assert.equal('workspace_id' in service.requests[2]!.params, false);
+
+  const desk = recordingClient('freshdesk');
+  await desk.client.createTicket({ subject: 's', description: 'd', workspaceId: 3 });
+  assert.equal('workspace_id' in desk.requests[0]!.params, false);
+});
+
+test('assertFreshRuleOptionsSupported refuses a workspace on Freshdesk only', () => {
+  assert.throws(() => assertFreshRuleOptionsSupported('freshdesk', { freshWorkspaceId: 3 }),
+    (err: any) => err.status === 400 && err.message === 'Freshdesk has no workspaces; clear the Freshservice workspace of this rule');
+  assertFreshRuleOptionsSupported('freshservice', { freshWorkspaceId: 3 });
+  assertFreshRuleOptionsSupported('freshdesk', { freshWorkspaceId: null });
+  assertFreshRuleOptionsSupported('freshdesk', {});
+});

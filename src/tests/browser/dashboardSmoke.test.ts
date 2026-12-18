@@ -528,7 +528,41 @@ test('dashboard smoke without a token (ALLOW_INSECURE_LOCAL) over the seeded dat
     await view.getByRole('radio', { name: exactName('List') }).and(page.locator('[aria-checked="true"]')).waitFor();
   });
 
-  // Last, because it saves: the steps before count the seeded rules and targets.
+  // Last, because they save: the steps before count the seeded rules and targets.
+  await smoke.step(t, 'the rule editor offers the Freshservice workspaces, asks for the lists of the chosen one, and keeps the saved choice', async () => {
+    const wizard = d.dialog('wizard-dialog');
+    const workspace = wizard.locator('#wizard-fresh-workspace');
+    const edit = async () => {
+      await main.locator('ul[aria-label="Integration rules"] > li').filter({ hasText: 'Hardware requests' })
+        .getByRole('button', { name: exactName('Edit') }).click();
+      await expectOpen(wizard, 'rule editor');
+      await workspace.waitFor();
+      await smoke.settle();
+    };
+
+    await d.gotoTab('Sync rules', 'Hardware requests');
+    await edit();
+    assert.deepEqual(await workspace.locator('option').allInnerTexts(), ['Primary workspace (IT)', 'IT', 'HR']);
+    assert.equal(await workspace.locator('option:checked').innerText(), 'Primary workspace (IT)');
+
+    const metadata = page.waitForRequest(r => new URL(r.url()).pathname === '/api/fresh/metadata' && new URL(r.url()).searchParams.get('workspaceId') === '3');
+    await workspace.selectOption({ label: 'HR' });
+    assert.equal(new URL((await metadata).url()).searchParams.get('connectionId'), 'fresh-1');
+    await smoke.settle();
+
+    const request = page.waitForRequest(r => r.method() === 'POST' && new URL(r.url()).pathname === '/api/integrations');
+    await smoke.userAction([/^POST \/api\/integrations$/], async () => {
+      await wizard.getByRole('button', { name: /Save/ }).click();
+      await expectClosed(wizard, 'saved rule editor');
+    });
+    assert.equal((await request).postDataJSON().freshWorkspaceId, 3);
+
+    await edit();
+    assert.equal(await workspace.locator('option:checked').innerText(), 'HR', 'the saved choice is shown');
+    await wizard.getByRole('button', { name: 'Close wizard' }).click();
+    await expectClosed(wizard, 'unchanged rule editor');
+  });
+
   await smoke.step(t, 'the rule editor offers company and product on a Freshdesk connection only, and keeps the saved choice', async () => {
     const wizard = d.dialog('wizard-dialog');
     const connection = wizard.locator('#wizard-fresh-connection');

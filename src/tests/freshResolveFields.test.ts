@@ -69,7 +69,7 @@ const rule = (over: any = {}): any => ({ id: 'i', name: 'rule', enabled: true, j
   fieldMappings: [], statusMappings: [{ jiraStatus: 'Done', freshStatus: 4 }, { jiraStatus: 'Closed', freshStatus: 5 }, { jiraStatus: 'Working', freshStatus: 3 }], priorityMappings: [],
   userSync: { autoMapByEmail: false, userMappings: [] }, syncComments: false, syncInternalNotes: false, syncAttachments: false, syncInlineImages: false, ...over });
 
-function fixture(t: TestContext, over: any = {}, ticketOver: any = {}) {
+function fixture(t: TestContext, over: any = {}, ticketOver: any = {}, timedDates?: string[]) {
   const db = new AppDatabase(':memory:');
   t.after(() => db.close());
   const ids = saveConnectedIntegration(db, rule(over));
@@ -81,7 +81,10 @@ function fixture(t: TestContext, over: any = {}, ticketOver: any = {}) {
   const calls: { payload: any; args: any[] }[] = [];
   let getTicketCalls = 0;
   const jira: any = { getIssue: async () => ({ key: 'P-1', fields: { description: null, status: { name: 'Open' } } }), createRemoteLink: async () => ({}) };
+  const timedDateReads: Array<number | undefined> = [];
   const fresh: any = {
+    // Set only when a test asks for a timed date field: the field names it lists hold a time, in this time zone of dates.
+    ...(timedDates ? { dateTimezone: 'Europe/Copenhagen', getTimedDateFields: async (workspaceId?: number) => { timedDateReads.push(workspaceId); return new Set(timedDates); } } : {}),
     getTicketUrl: () => 'https://fresh.invalid/tickets/1',
     getTicket: async () => { getTicketCalls++; return { id: 1, subject: 'subject', description: '<p>body</p>', status: 2, priority: 2, responder_id: null, ...ticketOver }; },
     updateTicket: async (...args: any[]) => { calls.push({ payload: args[1], args }); return { id: 1, ...args[1] }; }
@@ -90,7 +93,7 @@ function fixture(t: TestContext, over: any = {}, ticketOver: any = {}) {
   engine.getClients = () => ({ jiraClient: jira, freshClient: fresh, ...ids });
   const run = (status: string) => engine.handleJiraEvent({ triggerSource: 'POLLING', issue: { id: '1', key: 'P-1', fields: { project: { key: 'P' }, issuetype: { name: 'Task' }, summary: 'subject',
     description: null, assignee: null, status: { name: status }, priority: { name: 'Medium' } } } });
-  return { calls, run, getTicketCalls: () => getTicketCalls };
+  return { calls, run, timedDateReads, getTicketCalls: () => getTicketCalls };
 }
 
 const resolveFields = [{ field: 'resolution_notes', value: 'Resolved from Jira {{jiraKey}}' }];
@@ -104,6 +107,17 @@ for (const [status, id] of [['Done', 4], ['Closed', 5]] as const) {
     assert.equal(f.calls[0].payload.resolution_notes, 'Resolved from Jira P-1');
   });
 }
+
+test('handler: a date resolve field is stored as local midnight using the field catalogue of the workspace of the rule (JFSHD-190)', async t => {
+  const dateField = [{ field: 'custom_fields.cf_closed_on', value: '2026-12-20' }];
+  const f = fixture(t, { freshResolveFields: dateField, freshWorkspaceId: 3 }, {}, ['cf_closed_on']);
+  await f.run('Done');
+  assert.deepEqual(f.timedDateReads, [3]);
+  assert.equal(f.calls[0].payload.customFields.cf_closed_on, '2026-12-19T23:00:00Z');
+  const primary = fixture(t, { freshResolveFields: dateField }, {}, ['cf_closed_on']);
+  await primary.run('Done');
+  assert.deepEqual(primary.timedDateReads, [undefined]);
+});
 
 test('handler: a non-closing status change leaves the payload unchanged and fetches nothing', async t => {
   const f = fixture(t, { freshResolveFields: resolveFields });

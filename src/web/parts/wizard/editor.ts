@@ -25,6 +25,7 @@ export function wizardEditorPart(api: ApiClient) {
         freshGroupId: '',
         freshCompanyId: '',
         freshProductId: '',
+        freshWorkspaceId: '',
         // A single connection of a kind is preselected, unless it cannot be read; otherwise the user chooses.
         jiraConnectionId: this.jiraConnections.length === 1 && !this.jiraConnections[0].unreadable ? this.jiraConnections[0].id : '',
         freshConnectionId: this.freshConnections.length === 1 && !this.freshConnections[0].unreadable ? this.freshConnections[0].id : '',
@@ -277,7 +278,8 @@ export function wizardEditorPart(api: ApiClient) {
         freshConnectionId: f.freshConnectionId,
         jiraProjectKey: f.jiraProjectKey!.trim(),
         jiraIssueType: f.jiraIssueType!.trim(),
-        direction: f.direction
+        direction: f.direction,
+        ...(f.freshWorkspaceId ? { freshWorkspaceId: f.freshWorkspaceId } : {})
       };
       try {
         const res = await api.request('/api/integrations/auto-map', {
@@ -290,9 +292,10 @@ export function wizardEditorPart(api: ApiClient) {
           throw new Error(err.error || err.message || 'Auto-map failed');
         }
         const result = await res.json();
-        // The user may have switched rule, connection or project while the request ran.
+        // The user may have switched rule, connection, workspace or project while the request ran.
         const now = this.wizardForm;
         if (now !== f || now.jiraConnectionId !== request.jiraConnectionId || now.freshConnectionId !== request.freshConnectionId
+          || (now.freshWorkspaceId || undefined) !== request.freshWorkspaceId
           || now.jiraProjectKey?.trim() !== request.jiraProjectKey || now.jiraIssueType?.trim() !== request.jiraIssueType) return;
         const { added, skipped } = this.mergeAutoMap(result);
         this.autoMapSkipped = skipped;
@@ -400,6 +403,7 @@ export function wizardEditorPart(api: ApiClient) {
       this.freshGroups = [];
       this.freshCompanies = [];
       this.freshProducts = [];
+      this.freshWorkspaces = [];
       this.freshListsTruncated = [];
       this.freshStatuses = [];
       this.jiraAssignableUsers = [];
@@ -457,17 +461,29 @@ export function wizardEditorPart(api: ApiClient) {
       this.freshGroups = [];
       this.freshCompanies = [];
       this.freshProducts = [];
+      this.freshWorkspaces = [];
       this.freshListsTruncated = [];
       this.freshStatuses = [];
       this.freshAgents = [];
-      // Types, departments, groups, companies and products belong to one instance; assigning a first connection to a legacy rule keeps them.
+      // Types, departments, groups, companies, products and workspaces belong to one instance; assigning a first connection to a legacy rule keeps them.
       if (previous) {
         this.wizardForm.freshTicketType = '';
         this.wizardForm.freshDepartmentId = '';
         this.wizardForm.freshGroupId = '';
         this.wizardForm.freshCompanyId = '';
         this.wizardForm.freshProductId = '';
+        this.wizardForm.freshWorkspaceId = '';
       }
+      void this.loadSchemaMetadata();
+    },
+
+    /** Freshservice groups, custom fields and their choices belong to one workspace: the group is cleared and the lists are read again. */
+    onWizardFreshWorkspaceChange(): void {
+      this.freshFields = [];
+      this.freshTicketTypes = [];
+      this.freshGroups = [];
+      this.freshStatuses = [];
+      this.wizardForm.freshGroupId = '';
       void this.loadSchemaMetadata();
     },
   } satisfies ThisType<App>;

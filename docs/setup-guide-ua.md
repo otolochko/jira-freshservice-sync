@@ -415,6 +415,7 @@ Click **Sync rules → New rule** to open the six-step wizard.
 | **Jira Issue Type** | Issue type such as Task, Bug or Story |
 | **Fresh Ticket Type** | Freshworks ticket type |
 | **Department / Group** | Freshworks department (Freshservice) and group |
+| **Freshservice Workspace** | Freshservice only: the one workspace this rule reads and creates tickets in. Left empty, the rule reads the primary workspace only; use one rule per workspace. The group and ticket type lists follow the chosen workspace. The API agent needs a role in that workspace: otherwise the group list stays empty, the ticket type list offers only Incident and Service Request, and polling fails with HTTP 403 |
 | **Company / Product** | Freshdesk only: take new tickets of this company or product only |
 | **Sync direction** | `↔ Bidirectional`, `→ Jira→Fresh` or `← Fresh→Jira` |
 | **Conflict resolution** | `LAST_WINS`, `JIRA_WINS` or `FRESH_WINS` |

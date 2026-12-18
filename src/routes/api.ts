@@ -200,7 +200,7 @@ const integrationSchema = z.object({
     closedEnabled: z.boolean().optional(), closedIntervalMinutes: sweepIntervalMinutes.optional()
   }).strict().optional(),
   jiraProjectKey: text, jiraIssueType: text,
-  freshTicketType: optionalText, freshDepartmentId: optionalId, freshGroupId: optionalId, freshCompanyId: optionalId, freshProductId: optionalId,
+  freshTicketType: optionalText, freshDepartmentId: optionalId, freshGroupId: optionalId, freshCompanyId: optionalId, freshProductId: optionalId, freshWorkspaceId: optionalId,
   direction: directionSchema.optional(), conflictResolution: z.enum(['LAST_WINS', 'JIRA_WINS', 'FRESH_WINS']).optional(),
   syncComments: z.boolean().optional(), syncAttachments: z.boolean().optional(), syncOnlyPublicAttachments: z.boolean().optional(),
   syncInternalNotes: z.boolean().optional(), syncInlineImages: z.boolean().optional(), pairingCommentEnabled: z.boolean().optional(), technicalSignaturesEnabled: z.boolean().optional(), jiraUnflaggedCommentVisibility: z.enum(['INTERNAL', 'PUBLIC']).optional(),
@@ -359,7 +359,7 @@ const bodySchemas: Record<string, z.ZodTypeAny> = {
   // changeNote is accepted here only: an export file or a preview draft never carries one.
   '/integrations': integrationSchema.extend({ changeNote: changeNoteSchema }),
   '/integrations/:id/revisions/:version/rollback': z.object({ changeNote: changeNoteSchema }).strict().optional(),
-  '/integrations/auto-map': z.object({ jiraConnectionId: text, freshConnectionId: text, jiraProjectKey: text, jiraIssueType: text, direction: directionSchema }),
+  '/integrations/auto-map': z.object({ jiraConnectionId: text, freshConnectionId: text, jiraProjectKey: text, jiraIssueType: text, direction: directionSchema, freshWorkspaceId: optionalId }),
   '/migration/dry-run': z.object({ integrationId: text, direction: z.enum(['JIRA_TO_FRESH', 'FRESH_TO_JIRA']), query: optionalText }),
   '/migration/start': z.object({ integrationId: text, direction: z.enum(['JIRA_TO_FRESH', 'FRESH_TO_JIRA']), query: optionalText }),
   '/sync/manual': z.object({ jiraKey: text.optional(), freshTicketId: positiveId.optional(), integrationId: text.optional(),
@@ -426,6 +426,7 @@ function buildIntegrationRule(body: Omit<Partial<IntegrationRule>, keyof Nullabl
     freshGroupId: body.freshGroupId,
     freshCompanyId: body.freshCompanyId,
     freshProductId: body.freshProductId,
+    freshWorkspaceId: body.freshWorkspaceId,
     jiraConnectionId: body.jiraConnectionId !== undefined ? body.jiraConnectionId : existing?.jiraConnectionId ?? null,
     freshConnectionId: body.freshConnectionId !== undefined ? body.freshConnectionId : existing?.freshConnectionId ?? null,
     direction: body.direction || 'BIDIRECTIONAL',
@@ -1402,18 +1403,23 @@ export async function apiRoutes(
   fastify.get('/fresh/metadata', async (req, reply) => {
     const connection = metadataConnection(req, reply, 'fresh');
     if (connection?.type !== 'fresh') return;
+    // The Freshservice workspace whose fields and groups are read; the primary one without it.
+    const query = z.object({ workspaceId: optionalId }).safeParse(req.query);
+    if (!query.success) return reply.code(400).send({ error: 'workspaceId must be a positive integer' });
+    const { workspaceId } = query.data;
     const client = syncEngine.freshClientFor(connection.id, connection.config);
     try {
-      const [fields, agents, departments, groups, companies] = await Promise.all([
-        client.getTicketFields(),
+      const [fields, agents, departments, groups, companies, workspaces] = await Promise.all([
+        client.getTicketFields(workspaceId),
         client.getAgents(),
         client.getDepartments(),
-        client.getGroups(),
-        client.getCompanies()
+        client.getGroups(workspaceId),
+        client.getCompanies(),
+        client.getWorkspaces()
       ]);
       // The catalogues that stopped at the page cap (Project Pitfalls §33).
-      const truncated = Object.entries({ agents, departments, groups, companies }).filter(([, list]) => list.truncated).map(([name]) => name);
-      return { fields: fields.map((field: any) => ({ ...field, custom: isFreshCustom(field) })), agents: agents.items, departments: departments.items, groups: groups.items, companies: companies.items,
+      const truncated = Object.entries({ agents, departments, groups, companies, workspaces }).filter(([, list]) => list.truncated).map(([name]) => name);
+      return { fields: fields.map((field: any) => ({ ...field, custom: isFreshCustom(field) })), agents: agents.items, departments: departments.items, groups: groups.items, companies: companies.items, workspaces: workspaces.items,
         products: connection.config.platform === 'freshdesk' ? freshProductChoices(fields) : [], statuses: freshStatusChoices(fields),
         fieldOptions: freshFieldOptions(fields), truncated };
     } catch (err: any) {
@@ -1436,7 +1442,7 @@ export async function apiRoutes(
   fastify.get('/integrations/templates', async () => ({ templates: RULE_TEMPLATES }));
 
   fastify.post('/integrations/auto-map', async (req: FastifyRequest, reply: FastifyReply) => {
-    const body = req.body as { jiraConnectionId: string; freshConnectionId: string; jiraProjectKey: string; jiraIssueType: string; direction: IntegrationRule['direction'] };
+    const body = req.body as { jiraConnectionId: string; freshConnectionId: string; jiraProjectKey: string; jiraIssueType: string; direction: IntegrationRule['direction']; freshWorkspaceId?: number };
     const jira = db.getConnection(body.jiraConnectionId);
     if (jira?.type !== 'jira') return reply.code(400).send({ error: 'jiraConnectionId does not refer to a Jira connection' });
     const fresh = db.getConnection(body.freshConnectionId);
@@ -1449,7 +1455,7 @@ export async function apiRoutes(
       if (!issueType) return reply.code(400).send({ error: `Issue type "${body.jiraIssueType}" is not available in project ${body.jiraProjectKey}` });
       const [createMeta, freshFields] = await Promise.all([
         jiraClient.getCreateMetaFields(body.jiraProjectKey, String(issueType.id)),
-        freshClient.getTicketFields()
+        freshClient.getTicketFields(body.freshWorkspaceId)
       ]);
       const fields = suggestFieldMappings(createMeta, freshFields, body.direction);
       const statuses = suggestStatusMappings(collectProjectStatuses(meta), freshStatusChoices(freshFields));

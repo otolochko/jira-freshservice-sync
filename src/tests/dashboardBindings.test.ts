@@ -303,7 +303,7 @@ const REWRITTEN: Array<{ before: string; after: string; compare: 'value' | 'trut
     after: 'freshAgentCaption(um)', compare: 'value',
     inputs: [{}, { freshUserId: '' }, { freshUserId: 7 }, { freshUserId: '7' }, { freshUserId: 0 }, { freshUserId: 99 }, { freshUserId: 99, freshName: 'Saved' }]
       .map(um => ({ scope: { um } })) },
-  ...['freshDepartmentId', 'freshGroupId', 'freshCompanyId', 'freshProductId', 'pollingIntervalSeconds'].map(key => ({
+  ...['freshDepartmentId', 'freshGroupId', 'freshCompanyId', 'freshProductId', 'freshWorkspaceId', 'pollingIntervalSeconds'].map(key => ({
     before: `o.value === Number(wizardForm.${key})`, after: `optionMatchesNumber(o.value, wizardForm.${key})`, compare: 'value' as const,
     inputs: [2, 60, 0].flatMap(value => [60, '60', '', null, '2', 'x'].map(stored => ({ scope: { o: { value } }, form: { [key]: stored } }))),
   })),

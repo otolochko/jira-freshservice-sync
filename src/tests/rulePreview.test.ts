@@ -87,12 +87,31 @@ test('J->F create proposes the product of the rule and never its company, which 
   assert.equal(field(result, 'company_id'), undefined);
 });
 
+test('J->F create proposes the workspace of the rule among the create fields (JFSHD-190)', async t => {
+  const f = fixture(t, { freshWorkspaceId: 3 });
+  assert.equal(field(await f.run({ jiraKey: 'P-1' }), 'workspace_id').proposed, 3);
+  const none = fixture(t, {});
+  assert.equal(field(await none.run({ jiraKey: 'P-1' }), 'workspace_id'), undefined);
+});
+
+test('F->J: a ticket of another workspace is outside the rule scope, and a linked one is not (JFSHD-190)', async t => {
+  for (const [ticket, action] of [[{ workspace_id: 3 }, 'CREATE'], [{ workspace_id: 4 }, 'SKIP'], [{ workspace_id: null }, 'SKIP'], [{}, 'SKIP']] as const) {
+    const f = fixture(t, { freshWorkspaceId: 3 }, { ticket: freshTicket(ticket) });
+    const result = await f.run({ freshTicketId: 5 });
+    assert.equal(result.action, action, JSON.stringify(ticket));
+    if (action === 'SKIP') assert.match(result.reasons.join(), /outside the rule scope \(ticket type, department, group, company, product or workspace does not match\)/);
+  }
+  const linked = fixture(t, { freshWorkspaceId: 3 }, { ticket: freshTicket({ workspace_id: 4 }) });
+  linked.link();
+  assert.notEqual((await linked.run({ freshTicketId: 5 })).action, 'SKIP');
+});
+
 test('F->J: a ticket of another company or product is outside the rule scope', async t => {
   for (const [ticket, action] of [[{ company_id: 5, product_id: 6 }, 'CREATE'], [{ company_id: 7, product_id: 6 }, 'SKIP'], [{ company_id: 5, product_id: 7 }, 'SKIP']] as const) {
     const f = fixture(t, { freshCompanyId: 5, freshProductId: 6 }, { ticket: freshTicket(ticket) });
     const result = await f.run({ freshTicketId: 5 });
     assert.equal(result.action, action, JSON.stringify(ticket));
-    if (action === 'SKIP') assert.match(result.reasons.join(), /outside the rule scope \(ticket type, department, group, company or product does not match\)/);
+    if (action === 'SKIP') assert.match(result.reasons.join(), /outside the rule scope \(ticket type, department, group, company, product or workspace does not match\)/);
   }
 });
 

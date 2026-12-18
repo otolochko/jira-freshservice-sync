@@ -220,7 +220,7 @@ Map the Jira summary to the Freshworks subject and map descriptions in both dire
 
 Under **New items**, require a Jira label and a Freshworks tag. Leave **All items** and **Synced items** filters empty for this rule. The runner stages each description and verifies its image before it adds the label or tag that allows the record to sync.
 
-On Freshdesk, the runner creates the description fixture ticket with the rule's ticket type (`freshTicketType`), so the rule that routes new tickets by type picks it up. It reads attachments from their `attachment_url` and never from the Freshservice-only `/api/v2/attachments/<id>` endpoint.
+On Freshdesk, the runner creates the description fixture ticket with the rule's ticket type (`freshTicketType`), so the rule that routes new tickets by type picks it up. On Freshservice it creates the ticket in the rule's workspace (`freshWorkspaceId`), when the rule names one. It reads attachments from their `attachment_url` and never from the Freshservice-only `/api/v2/attachments/<id>` endpoint.
 
 Set `LIVE_TEST_MEDIA_JIRA_LABEL` and `LIVE_TEST_MEDIA_FRESH_TAG` in `.env.live-test` to match the rule. The defaults are `freshservice-integration` and `escalate`.
 

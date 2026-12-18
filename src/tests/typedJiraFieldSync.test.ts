@@ -156,11 +156,14 @@ function fixture(t: TestContext, options: { linked?: boolean; editMeta?: boolean
   const ticket: any = { id: 1, subject: 'subject', description: '', status: 2, priority: 1, responder_id: null,
     custom_fields: { ...EMPTY_FRESH, ...(options.synced ? FRESH_VALUES : {}) }, updated_at: tick() };
   const freshWrites: any[] = [];
+  /** The catalogue each read of the field types or timed date fields asked for, with the workspace it named. */
+  const catalogueReads: Array<[string, number | undefined]> = [];
   /** Freshservice stores a date field that holds a time as an instant in UTC; a date alone is midnight UTC. */
   const storeDue = (value: unknown) => options.timedDue && typeof value === 'string' ? new Date(value).toISOString().replace('.000Z', 'Z') : value;
   const fresh: any = {
     dateTimezone: options.timedDue?.dateTimezone,
-    getTimedDateFields: async () => {
+    getTimedDateFields: async (workspaceId?: number) => {
+      catalogueReads.push(['timed dates', workspaceId]);
       if (fail.catalogue > 0) { fail.catalogue--; throw Object.assign(new Error('Freshworks is down'), { response: { status: 503 } }); }
       return new Set(options.timedDue ? ['cf_due'] : []);
     },
@@ -168,7 +171,7 @@ function fixture(t: TestContext, options: { linked?: boolean; editMeta?: boolean
     getTicketUrl: (id: number) => `https://fresh.invalid/${id}`,
     findAgentByEmail: async () => null,
     // Freshdesk clears a text or paragraph field with '' and rejects null.
-    getTicketFieldTypes: async () => new Map([['cf_notes', 'custom_paragraph'], ['cf_tier', 'custom_dropdown'], ['cf_count', 'custom_number']]),
+    getTicketFieldTypes: async (workspaceId?: number) => catalogueReads.push(['field types', workspaceId]) && new Map([['cf_notes', 'custom_paragraph'], ['cf_tier', 'custom_dropdown'], ['cf_count', 'custom_number']]),
     updateTicket: async (_id: number, payload: any) => {
       if (fail.fresh > 0) { fail.fresh--; throw Object.assign(new Error('Freshworks is down'), { response: { status: 503 } }); }
       freshWrites.push(structuredClone(payload));
@@ -209,7 +212,7 @@ function fixture(t: TestContext, options: { linked?: boolean; editMeta?: boolean
   const editJira = (fields: Record<string, unknown>) => Object.assign(issue.fields, storeAll(fields), { updated: tick() });
   const logs = (prefix: string) => db.getLogs(500).filter(log => log.message.startsWith(prefix));
   const stored = (): SyncLink => db.getSyncLinkByFreshId(ids.freshConnectionId, 1)!;
-  return { db, fresh, issue, ticket, jiraWrites, freshWrites, poll, pollAround, editFresh, editJira, logs, stored, saveLink, rule, tick, fail };
+  return { db, fresh, issue, ticket, jiraWrites, freshWrites, catalogueReads, poll, pollAround, editFresh, editJira, logs, stored, saveLink, rule, tick, fail };
 }
 
 // --- Freshworks -> Jira ---
@@ -353,6 +356,19 @@ test('an emptied Jira paragraph clears a Freshworks paragraph with an empty stri
   assert.equal(f.freshWrites.length, 1);
   assert.equal(f.freshWrites[0].customFields.cf_notes, '');
   assert.equal(f.freshWrites[0].customFields.cf_tier, null);
+});
+
+test('clearing a text field and a timed date read the field catalogue of the workspace of the rule (JFSHD-190)', async t => {
+  for (const freshWorkspaceId of [3, undefined]) {
+    const f = fixture(t, { synced: true, timedDue: { dateTimezone: 'Europe/Copenhagen' }, rule: { freshWorkspaceId } });
+    f.saveLink();
+    f.editJira({ customfield_12: null, customfield_14: '2026-12-20' });
+    await f.poll('jira');
+    assert.equal(f.freshWrites[0].customFields.cf_notes, '');
+    assert.deepEqual([...new Set(f.catalogueReads.map(read => JSON.stringify(read)))].sort(),
+      [JSON.stringify(['field types', freshWorkspaceId]), JSON.stringify(['timed dates', freshWorkspaceId])].sort(), String(freshWorkspaceId));
+    assert.ok(f.catalogueReads.length >= 2);
+  }
 });
 
 test('a failed write that is retried names its skipped fields once, in both directions', async t => {

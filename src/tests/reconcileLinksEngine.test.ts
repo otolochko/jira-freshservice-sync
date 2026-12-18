@@ -66,10 +66,12 @@ function restoreScenario(t: TestContext) {
   const conversations: any[] = [{ id: 5001, body: '<div>Public reply</div>', body_text: 'Public reply', private: false, incoming: true, user_id: 9, attachments: [] }];
   const readback = () => ({ data: { ticket: structuredClone(s.ticket) } });
   const listings: string[] = [];
+  const listingParams: Array<Record<string, unknown> | undefined> = [];
   Object.assign(fresh, { client: {
     get: async (url: string, options?: { params?: Record<string, unknown> }) => {
       if (url === '/api/v2/tickets') {
         listings.push(String(options?.params?.updated_since));
+        listingParams.push(options?.params);
         return { data: Number(options?.params?.page) === 1 ? [structuredClone(s.ticket)] : [] };
       }
       if (url === '/api/v2/tickets/' + s.ticket.id) return readback();
@@ -111,7 +113,7 @@ function restoreScenario(t: TestContext) {
     s.db.enqueuePollingEntities(rule.id, 'FRESH_TO_JIRA', [s.ticket.id], { priority: QUEUE_PRIORITY.SWEEP });
     while (await (worker as any).processNext()) { /* drain */ }
   };
-  return { s, rule, issue, jiraComments, conversations, writes, searches, listings, setEnabled, enableAndPoll };
+  return { s, rule, issue, jiraComments, conversations, writes, searches, listings, listingParams, setEnabled, enableAndPoll };
 }
 
 /** The first link, with its pairing comment, pairing note and cross-reference fields; then the restore loses it. */
@@ -178,4 +180,21 @@ test('a Jira -> Freshworks rule is reconciled from the Jira listing alone and wr
   assert.deepEqual(x.issue.fields.description, descriptionToAdf('<p>Jira body</p>'));
   assert.deepEqual(x.writes, []);
   await migration.stop();
+});
+
+test('the Freshworks pass lists the workspace of the rule (JFSHD-190)', async (t) => {
+  for (const workspaceId of [4, undefined]) {
+    const x = restoreScenario(t);
+    await linkThenLoseIt(x);
+    x.s.db.saveIntegration({ ...x.rule, ...x.s.ids, enabled: false, freshWorkspaceId: workspaceId });
+    const migration = new MigrationEngine(x.s.db, x.s.engine);
+    const started = migration.startReconcile(x.rule.id, { since: new Date(Date.now() - 60 * 60_000).toISOString() });
+    await Promise.all((migration as any).activeTasks.values());
+    assert.equal(x.s.db.getMigrationTask(started.id)!.successItems, 1);
+    assert.equal(x.listingParams.length, 1);
+    assert.equal(x.listingParams[0]!.workspace_id, workspaceId);
+    assert.equal('workspace_id' in x.listingParams[0]!, workspaceId !== undefined, 'a rule without a workspace sends no parameter');
+    assert.deepEqual(x.writes, []);
+    await migration.stop();
+  }
 });
