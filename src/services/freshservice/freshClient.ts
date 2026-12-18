@@ -611,13 +611,15 @@ export class FreshClient {
     const fallback = isDesk ? '/api/v2/ticket_form_fields' : '/api/v2/ticket_fields';
 
     let rawList: any[] = [];
+    const params = this.workspaceParam(workspaceId);
     try {
-      const res = await this.client.get(primary, { params: this.workspaceParam(workspaceId) });
+      const res = await this.client.get(primary, { params });
       rawList = res.data?.ticket_fields || (Array.isArray(res.data) ? res.data : []);
     } catch (err: any) {
       if (err.response?.status === 404) {
         try {
-          const fbRes = await this.client.get(fallback);
+          // The workspace goes to the fallback too, so a rule never reads the catalogue of another workspace (Project Pitfalls §45).
+          const fbRes = await this.client.get(fallback, { params });
           rawList = fbRes.data?.ticket_fields || (Array.isArray(fbRes.data) ? fbRes.data : []);
         } catch (fallbackErr: any) {
           if (!isMissingOrForbidden(fallbackErr)) throw fallbackErr;

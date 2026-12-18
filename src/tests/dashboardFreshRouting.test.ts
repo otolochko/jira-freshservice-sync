@@ -557,6 +557,17 @@ test('onWizardFreshWorkspaceChange itself requests the lists of the new workspac
   assert.deepEqual(urls, ['/api/fresh/metadata?connectionId=fresh-b&workspaceId=3']);
 });
 
+test('changing the workspace drops the truncated note of the old groups even when the new lists fail to load', async () => {
+  const { app, context } = dashboard();
+  withFreshConnection(app, 'freshservice');
+  app.freshListsTruncated = ['agents', 'groups', 'workspaces'];
+  context.apiRequest = async () => { throw new Error('metadata failed'); };
+  app.wizardForm.freshWorkspaceId = 3;
+  app.onWizardFreshWorkspaceChange();
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(plain(app.freshListsTruncated), ['agents', 'workspaces'], 'agents and workspaces belong to the account');
+});
+
 test('switching the Freshworks connection clears the workspace and its list; a first assignment keeps the workspace', () => {
   const { app } = dashboard();
   app.loadSchemaMetadata = async () => {};

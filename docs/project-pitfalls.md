@@ -3664,7 +3664,8 @@ no Jira issue, with no error and no log entry (docs/freshdesk-parity-audit.md, F
   ticket is matched on `ticket.workspace_id` (`matchesFreshNewItem`, so manual sync, migration and preview of an unlinked
   ticket of another workspace are skipped with a reason, as for group and department); a ticket created from Jira gets
   `workspace_id: N`; the field types and timed date fields the mapping core reads come from
-  `ticket_form_fields?workspace_id=N`. A rule that lists workspace 3 but creates in the primary workspace does not
+  `ticket_form_fields?workspace_id=N`, and the legacy `ticket_fields` the client tries after a 404 gets the same
+  parameter (on the sandbox that endpoint does not exist: 404 without a workspace, 403 or 400 with one). A rule that lists workspace 3 but creates in the primary workspace does not
   see later changes of its own tickets, and a scan of the wrong workspace cannot find a lost creation, which then waits
   for the operator (§28).
 - **Rule (creation):** a field mapping into `workspace_id` still wins over the rule's value on create, as before. The

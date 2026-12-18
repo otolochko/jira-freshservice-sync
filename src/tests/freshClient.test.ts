@@ -1305,6 +1305,23 @@ test('filterTickets never sends a workspace to Freshdesk', async () => {
   ]);
 });
 
+test('the fallback ticket field catalogue gets the workspace too, and Freshdesk gets none on either endpoint', async () => {
+  const missing = (primary: string) => (url: string) => {
+    if (url === primary) throw { response: { status: 404 } };
+    return { data: { ticket_fields: [{ name: 'fallback', field_type: 'custom_text' }] } };
+  };
+  const service = recordingClient('freshservice', missing('/api/v2/ticket_form_fields'));
+  assert.deepEqual((await service.client.getTicketFields(3)).map(field => field.name), ['fallback']);
+  assert.deepEqual(service.requests, [
+    { url: '/api/v2/ticket_form_fields', params: { workspace_id: 3 } },
+    { url: '/api/v2/ticket_fields', params: { workspace_id: 3 } }
+  ]);
+
+  const desk = recordingClient('freshdesk', missing('/api/v2/ticket_fields'));
+  await desk.client.getTicketFields(3);
+  assert.deepEqual(desk.requests, [{ url: '/api/v2/ticket_fields', params: {} }, { url: '/api/v2/ticket_form_fields', params: {} }]);
+});
+
 test('the department listing of a migration also carries the workspace on Freshservice', async () => {
   const service = recordingClient('freshservice', () => ({ data: { tickets: [] } }));
   await service.client.filterTickets('department_id:7', 1, 3);

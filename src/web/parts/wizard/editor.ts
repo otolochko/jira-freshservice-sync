@@ -483,6 +483,8 @@ export function wizardEditorPart(api: ApiClient) {
       this.freshTicketTypes = [];
       this.freshGroups = [];
       this.freshStatuses = [];
+      // The groups' truncated note belonged to the old workspace; the other lists are the account's and keep theirs.
+      this.freshListsTruncated = this.freshListsTruncated.filter((list: string) => list !== 'groups');
       this.wizardForm.freshGroupId = '';
       void this.loadSchemaMetadata();
     },
