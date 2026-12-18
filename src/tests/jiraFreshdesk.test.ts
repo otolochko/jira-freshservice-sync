@@ -9,7 +9,8 @@ test('Jira to Freshdesk creates a configured ticket type and persists the connec
     assert.equal(s.posts.length, 1);
     assert.equal(s.posts[0].type, 'Question');
     assert.equal(s.posts[0].subject, 'Jira subject');
-    assert.equal(s.posts[0].category, 'Hardware');
+    assert.deepEqual(s.posts[0].custom_fields, { cf_category: 'Hardware' });
+    assert.equal('category' in s.posts[0], false);
     assert.equal(s.posts[0].group_id, 23);
     assert.equal(s.posts[0].status, 2);
     assert.equal(s.db.getSyncLinkByJiraKey(s.ids.jiraConnectionId, 'P-1')?.freshTicketId, 42);
@@ -22,7 +23,7 @@ test('Jira to Freshdesk creates a configured ticket type and persists the connec
 test('Freshdesk routes a Question to Jira and skips a different ticket type', async () => {
   const s = createSyncScenario('freshdesk', 'Question');
   try {
-    s.ticket = { id: 99, type: 'Problem', group_id: 23, subject: 'Customer question', description: '<p>Help</p>', status: 2, priority: 2, category: 'Software', updated_at: '2026-01-01T00:00:00.000Z' };
+    s.ticket = { id: 99, type: 'Problem', group_id: 23, subject: 'Customer question', description: '<p>Help</p>', status: 2, priority: 2, custom_fields: { cf_category: 'Software' }, updated_at: '2026-01-01T00:00:00.000Z' };
     await s.engine.handleFreshEvent({ integrationId: s.rule.id, ticket: { id: s.ticket.id } });
     assert.equal(s.jiraCreates.length, 0);
     assert.equal(s.db.getSyncLinkByFreshId(s.ids.freshConnectionId, 99), null);

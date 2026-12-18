@@ -70,7 +70,7 @@ export function wizardChecksPart(api: ApiClient) {
       const form = this.wizardForm.userSync ? { ...this.wizardForm, userSync: this.userSyncPayload() } : this.wizardForm;
       const connection = this.connectionById(form.freshConnectionId);
       const timedFields = connection?.config && !connection.config.dateTimezone ? this.freshFields.filter(f => f.timed).map(f => f.id) : [];
-      return collectWizardWarnings(form, this.jiraFields, createMeta, this.freshStatuses, timedFields);
+      return collectWizardWarnings(form, this.jiraFields, createMeta, this.freshStatuses, timedFields, this.wizardFreshPlatform);
     },
 
     /** The warnings of one editor stage, in the order `wizardWarnings` lists them. */

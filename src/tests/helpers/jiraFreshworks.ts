@@ -13,7 +13,8 @@ export function createSyncScenario(platform: FreshConfig['platform'], ticketType
     jiraConnectionId: addJiraConnection(db, { config: { baseUrl: 'https://jira.example.invalid' } }),
     freshConnectionId: addFreshConnection(db, { config: { platform, domain: 'fresh.example.invalid' } })
   };
-  const fieldMappings: FieldMapping[] = [{ jiraField: 'customfield_100', freshField: 'category', direction: 'BIDIRECTIONAL' }];
+  // Freshdesk has no top-level category (the provider refuses it): the mapping reaches its custom field instead.
+  const fieldMappings: FieldMapping[] = [{ jiraField: 'customfield_100', freshField: platform === 'freshdesk' ? 'cf_category' : 'category', direction: 'BIDIRECTIONAL' }];
   if (platform === 'freshservice') {
     fieldMappings.push({ jiraField: 'customfield_101', freshField: 'workspace_id', direction: 'JIRA_TO_FRESH' });
   }

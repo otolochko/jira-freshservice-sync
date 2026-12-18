@@ -26,12 +26,13 @@ COPY public ./public
 COPY src/web ./src/web
 RUN npm run build:css && chmod -R a+rX ./public
 
-# Browser bundles: src/web, the shared API types it imports (src/types) and the operating schedule check the rule
-# editor's preview shares with the server (scheduleHelper.ts, which imports only src/types).
+# Browser bundles: src/web, the shared API types it imports (src/types), the operating schedule check the rule
+# editor's preview shares with the server (scheduleHelper.ts, which imports only src/types) and the Freshworks field
+# classification its warnings share with it (fieldMapping.ts, which imports nothing).
 FROM deps AS web
 COPY scripts/build-web.mjs ./scripts/
 COPY src/types ./src/types
-COPY src/services/sync/scheduleHelper.ts ./src/services/sync/
+COPY src/services/sync/scheduleHelper.ts src/services/sync/fieldMapping.ts ./src/services/sync/
 COPY src/web ./src/web
 RUN npm run build:web
 
