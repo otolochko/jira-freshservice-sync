@@ -2254,7 +2254,8 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
   `package.json` and `package-lock.json` before `npm ci`; `prod-deps` (`npm prune --omit=dev`), `css`, `web` and
   `server` each start from `deps`. `css` copies `tailwind.config.cjs`, `public` and `src/web` (the Tailwind `content`
   paths); `web` copies `scripts/build-web.mjs`, `src/types`, `src/services/sync/scheduleHelper.ts` (the operating
-  schedule check the rule editor's preview imports, §37) and `src/web`; `server` copies the tsconfigs and the src
+  schedule check the rule editor's preview imports, §37), `src/services/sync/fieldMapping.ts` (the field
+  classification the editor's warnings import, §43) and `src/web`; `server` copies the tsconfigs and the src
   entries `tsconfig.build.json` compiles, one by one: `src/server.ts`, `src/types`, `src/db`, `src/routes`,
   `src/services`, `src/cli` (so a `src/web` or test edit never reruns `tsc`). The runtime image copies `node_modules` first and
   `dist` last. When a build step gains an input (a new Tailwind `content` path, a file `build-web.mjs` reads, a folder
