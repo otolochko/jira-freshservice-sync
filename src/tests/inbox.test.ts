@@ -201,6 +201,26 @@ test('polling items: a stale direction without an error is listed, a recent one 
   db.close();
 });
 
+test('polling items: a direction that is catching up after a partial scan is no item, a failed or stale one still is (JFSHD-171)', () => {
+  const db = setup();
+  db.getOrCreatePollingState('r1', 'JIRA_TO_FRESH', iso(-5000));
+  db.completePollingCycle('r1', 'JIRA_TO_FRESH', iso(-600), iso(-30), iso(-30), false, false, 'PARTIAL');
+  let { report, summary, details } = evaluate(db);
+  assert.deepEqual(report.polling.map(p => [p.direction, p.coverage]), [['JIRA_TO_FRESH', 'CATCHING_UP'], ['FRESH_TO_JIRA', 'INITIAL']]);
+  assert.deepEqual([summary.counts.polling, details.items.polling], [0, []]);
+
+  db.failPollingCycle('r1', 'JIRA_TO_FRESH', 'timeout', iso(60));
+  ({ report, summary, details } = evaluate(db));
+  assert.equal(report.polling[0]!.coverage, 'FAILED');
+  assert.deepEqual([summary.counts.polling, details.items.polling.map(item => [item.direction, item.lastError, item.stale])], [1, [['JIRA_TO_FRESH', 'timeout', false]]]);
+
+  db.completePollingCycle('r1', 'JIRA_TO_FRESH', iso(-600), iso(-4000), iso(-3900), false, false, 'PARTIAL');
+  ({ report, summary, details } = evaluate(db));
+  assert.equal(report.polling[0]!.coverage, 'OVERDUE');
+  assert.deepEqual([summary.counts.polling, details.items.polling.map(item => [item.direction, item.lastError, item.stale])], [1, [['JIRA_TO_FRESH', null, true]]]);
+  db.close();
+});
+
 test('links: pairs in review or with a missing record count at any age, reservations only after the job watchdog', () => {
   const db = setup();
   const closed = { jiraSnapshot: { status: 'Done', statusCategory: 'done' }, freshSnapshot: { status: 5 } } as SyncLinkMetadata;

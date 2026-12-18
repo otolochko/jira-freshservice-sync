@@ -60,7 +60,7 @@ A second change closed five more entries:
   carries the Freshdesk application type and icon, and the fallback field list leaves out the Freshservice-only fields
   on a Freshdesk connection. Example texts and placeholders that name Freshservice are unchanged.
 
-Later changes closed nine more entries:
+Later changes closed ten more entries:
 
 - **F7** and **F20** (attachment size limits, JFSHD-192): a file over a size limit is skipped once, with one `SKIPPED`
   entry and a ledger row, instead of failing on every pass, and a new Jira comment with an inline image over a limit
@@ -93,6 +93,10 @@ Later changes closed nine more entries:
   on update (`freshUpdateWritesType`) and `createTicket` and the preview the type a create sends
   (`freshCreateTicketType`), so the preview reports the refusal and lists no `type` on a Freshservice create
   (JFSHD-204). See Project Pitfalls §10.
+- **F28** (large catch-up windows), partly (JFSHD-171): a Freshdesk scan stopped by the direction budget between page
+  requests after real progress now completes as a partial scan with the checkpoint at the last ticket read, like the
+  300-page cap, and the Settings card shows it as catching up. Still open: the 429 case on the listing sublimit and
+  Freshservice, which has no partial cursor. See Project Pitfalls §8.
 - **F40** (raw catalogue names in the field-mapping picker): the picker offers the ticket keys (`group_id`,
   `product_id`) and corrects a rule saved with the form field names when it is opened. The values had the same kind of
   defect, which the audit did not list: the editor saved option names where Freshworks takes a number. Groups and
@@ -115,7 +119,7 @@ results are in the Project Pitfalls sections named here:
 - **F31** (rate limits), partly: direct API calls confirmed the header names and the `Retry-After` of a real 429. The
   Hub's own pacing and pause were not exercised there, and per-endpoint sublimits share the site's one bucket (§20).
   Contrary to F28, `X-RateLimit-Total` of the Freshservice ticket listing is its sublimit, not the account limit; the
-  rest of F28 stays open.
+  rest of F28 stays open (see the partial fix above).
 - **F39** (`/api/v2/agents/me`): it answers 200 with the agent's id for an administrator's key and for the sync agent's
   key.
 
@@ -622,7 +626,7 @@ are `path:line` from the audit data. "Provider fact check" names how the provide
 | F25 | Native-editor inline images are live-verified only on Freshdesk | Medium | Confirmed | Yes | Verified |
 | F26 | Inline display of Jira images through the attachment page URL is live-verified only on Freshdesk | Medium | Confirmed | Yes | Verified |
 | F27 | Linked pairs whose Freshdesk ticket is archived are untested and may break | Medium | Partly | No | Open |
-| F28 | Large catch-up windows can loop on both platforms; the partial cursor needs Freshdesk Enterprise | Medium | Confirmed | Partly | Open |
+| F28 | Large catch-up windows can loop on both platforms; the partial cursor needs Freshdesk Enterprise | Medium | Confirmed | Partly | Partly fixed |
 | F29 | Migration, reconcile, manual link and rule preview have no test on a Freshdesk connection | Medium | Confirmed | Yes | Open |
 | F30 | Department-scoped migration on Freshservice relies on an undocumented list parameter | Medium | Confirmed | No | Open |
 | F31 | Rate-limit pacing was checked live only on Freshdesk | Low | Confirmed | Yes | Partly verified |

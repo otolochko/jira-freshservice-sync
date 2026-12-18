@@ -60,7 +60,7 @@ test('Alerts and Settings have distinct page containers and sidebar/mobile navig
 test('the Alerts page is restored from saved navigation', async () => {
   const { app } = dashboard();
   app.$watch = () => {};
-  for (const name of ['fetchStats', 'fetchConnections', 'fetchNotificationSettings', 'fetchIntegrations', 'fetchLogs', 'fetchMigrationTasks', 'fetchPollingStatus']) {
+  for (const name of ['fetchStats', 'fetchConnections', 'fetchNotificationSettings', 'fetchIntegrations', 'fetchLogs', 'fetchMigrationTasks']) {
     app[name] = async () => {};
   }
   await app.init();

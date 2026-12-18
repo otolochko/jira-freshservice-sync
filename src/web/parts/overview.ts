@@ -43,6 +43,7 @@ function ruleStatus(app: App, rule: IntegrationRule): [string, number] {
   if (polls.some(p => p?.lastError)) return ['Poll failed', 0];
   if (polls.some(p => p?.stale)) return ['Poll overdue', 1];
   if (health.rateLimits?.some(r => ids.includes(r.connectionId) && Date.parse(r.pausedUntil) > now.getTime())) return ['Rate limited', 1];
+  if (polls.some(p => p?.coverage === 'CATCHING_UP')) return ['Catching up', 2];
   if (polls.some(p => !p?.lastCompletedAt)) return ['Awaiting poll', 2];
   return ['Healthy', 3];
 }
@@ -50,7 +51,7 @@ function ruleStatus(app: App, rule: IntegrationRule): [string, number] {
 export function overviewPart() {
   return {
     /**
-     * The state of one rule in words with its priority (0 failing, 1 overdue or limited, 2 waiting or paused, 3 healthy,
+     * The state of one rule in words with its priority (0 failing, 1 overdue or limited, 2 waiting, paused or catching up, 3 healthy,
      * 4 disabled): the single source of the state text of the Overview table, the rule list rows and the topology map.
      */
     ruleStateOf(rule: IntegrationRule): { label: string; priority: number } {

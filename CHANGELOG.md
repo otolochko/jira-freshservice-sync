@@ -6,6 +6,19 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Added
+
+- **Polling coverage in Settings and Sync rules** (JFSHD-171): after a long downtime a fresh "last poll" no longer hides that Freshdesk returned only part of the changes. **Settings → Scheduled sync** now reads the health report and shows, per rule and direction, a state (Not polled, Paused, Outside operating hours, Failed, Overdue, Rate limited, Waiting for first check, Catching up, Up to date), the last completed cycle with its scan result (full or partial), the checkpoint ("changes discovered and queued up to ..."), and the last queueing of active and closed pairs, with a pair check that is held back until discovery completes a full scan shown as deferred and given no run time. The card explains discovery, queue write and delivery. A Sync rules row shows an amber "catching up" marker, and *Catching up* is a new waiting state of `ruleStateOf` that is not in the Needs attention filter. `GET /api/health/details` rows gain `cursor`, `lastScan`, `coverage`, `activeSweep` and `closedSweep`, and list the polled directions of enabled rules that have no checkpoint yet; `GET /api/polling/status` gains `lastScan`. Catching up is neither a health problem nor an Inbox item.
+- **Checkpoint gauge** (JFSHD-171): `sync_hub_polling_checkpoint_timestamp_seconds{integration_id, direction}` exports the checkpoint, so `time()` minus it is the discovery lag, which stays behind during a catch-up while the last success is fresh. The [deployment guide](docs/deployment.md#monitoring) suggests an alert for it.
+
+### Changed
+
+- A Freshdesk scan that runs out of its direction time budget between two page requests after real progress is now a partial scan instead of a failure (JFSHD-171): like the 300-page cap, it advances the checkpoint to the last ticket it read, the next cycle runs at once, linked-record checks wait until discovery has caught up, and one `SKIPPED` Activity log entry records it. Without progress the checkpoint is kept and the error stays visible. Freshservice and Jira still fail and keep the checkpoint when they run out of budget.
+
+### Upgrade Notes
+
+- The first start adds the column `polling_state.last_scan`; the schema version does not change (JFSHD-171). Existing directions show "scan result not recorded yet" until their next completed cycle. An earlier version ignores the column.
+
 ## [2.1.0] - 2026-12-18
 
 ### Highlights

@@ -64,7 +64,7 @@ const flush = async () => { for (let i = 0; i < 20; i++) await new Promise(resol
 const PAGE_REQUESTS: Record<string, (url: string) => boolean> = {
   dashboard: url => url === '/api/integrations' || url.startsWith('/api/stats/daily') || url === '/api/logs/runs?limit=5',
   logs: url => url.startsWith('/api/logs/runs?limit=200'),
-  settings: url => url === '/api/polling/status',
+  // Settings renders the health report and rides the shared health refresh: no requests of its own on a tick.
   migration: url => url === '/api/migration/tasks',
   inbox: url => url === '/api/inbox',
   queue: url => url.startsWith('/api/queue?') || url === '/api/stats/queue-hourly',
@@ -117,7 +117,6 @@ test('with auto-refresh on each page reloads on the poll as before, the Inbox on
   const expected: Record<string, string[]> = {
     dashboard: ['/api/integrations', '/api/stats/daily?days=14', '/api/logs/runs?limit=5'],
     logs: ['/api/logs/runs?limit=200'],
-    settings: ['/api/polling/status'],
     inbox: ['/api/inbox'],
   };
   for (const tab of ['dashboard', 'inbox', 'links', 'queue', 'integrations', 'connections', 'alerts', 'settings', 'logs']) {
@@ -133,7 +132,7 @@ test('with auto-refresh on each page reloads on the poll as before, the Inbox on
     await flush();
     const pages = [...new Set(pageRequests(d.urls()))].sort();
     assert.deepEqual(pages, [...(expected[tab] ?? [])].sort(), tab);
-    assert.deepEqual(d.urls().filter(url => !PAGE_REQUESTS[tab]?.(url)).sort(), ALWAYS, tab + ': plus stats and health');
+    assert.deepEqual(d.urls().filter(url => !PAGE_REQUESTS[tab]?.(url)).sort(), ALWAYS, tab + ': plus stats and health (Settings shows that health report)');
     if (tab === 'queue') {
       d.reset();
       d.queueTick();
@@ -169,7 +168,6 @@ test('showing the browser tab again refreshes the stats, health and the page sho
   const expected: Record<string, string[]> = {
     dashboard: ['/api/integrations', '/api/logs/runs?limit=5', '/api/stats/daily?days=14'],
     logs: ['/api/logs/runs?limit=200'],
-    settings: ['/api/polling/status'],
     inbox: ['/api/inbox'],
     // Returning loads the migration list once even when no migration runs.
     migration: ['/api/migration/tasks'],
@@ -197,7 +195,7 @@ test('showing the browser tab again refreshes the stats, health and the page sho
     await flush();
     assert.deepEqual(d.urls().filter(url => url !== '/api/stats' && url !== '/api/health/details').sort(), [...(expected[tab] ?? [])].sort(), tab);
     assert.equal(d.urls().filter(url => url === '/api/stats').length, 1, tab);
-    assert.equal(d.urls().filter(url => url === '/api/health/details').length, 1, tab);
+    assert.equal(d.urls().filter(url => url === '/api/health/details').length, 1, tab + ': one health request, also on Settings');
     assert.equal(d.intervals.length, intervals, tab + ': no new timer');
     assert.ok(d.requests.every(r => r.method === 'GET'));
 
@@ -327,11 +325,11 @@ test('with auto-refresh off, entering the Dashboard or Settings tab still loads 
     d.app.tab = tab;
     d.watchers.tab(tab, 'integrations');
     await flush();
-    const loaded = d.urls().filter(PAGE_REQUESTS[tab]);
+    const loaded = d.urls().filter(PAGE_REQUESTS[tab] ?? (() => false));
     if (tab === 'dashboard') {
       assert.ok(loaded.includes('/api/logs/runs?limit=5'), 'recent activity');
       assert.ok(loaded.some(url => url.startsWith('/api/stats/daily')), 'daily charts');
-    } else assert.deepEqual(loaded, ['/api/polling/status']);
+    } else assert.deepEqual(d.urls(), ['/api/health/details'], 'Settings loads the health report it shows, once');
     d.reset();
     d.poll();
     await flush();
@@ -382,7 +380,7 @@ test('one shared switch controls live pages and explicit refresh loads the curre
     queue: ['fetchQueue', 'fetchQueueHours'],
     migration: ['fetchMigrationTasks'],
     logs: ['fetchLogs'],
-    settings: ['fetchPollingStatus'],
+    settings: ['fetchHealth'],
   };
   const shared = dashboardHtml.slice(dashboardHtml.indexOf('<!-- Shared page heading'), dashboardHtml.indexOf('<!-- TAB 1:'));
   assert.equal([...dashboardHtml.matchAll(/setAutoRefresh\(/g)].length, 1);

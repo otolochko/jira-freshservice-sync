@@ -302,6 +302,39 @@ test('while paused, polling calls no provider and writes no polling state, also 
   }
 });
 
+test('while paused, the health report shows every polled direction as paused and polling writes nothing; the resume restores what the state says (JFSHD-171)', async () => {
+  const f = pollingFixture();
+  try {
+    const backups = new BackupService(f.db);
+    const rows = () => buildHealthReport(f.db, backups, undefined).polling.map(row => [row.direction, row.coverage, row.cursor === null]);
+    const pause = (paused: boolean) => { f.state.paused = paused; setMaintenancePaused(f.db, paused); };
+
+    // No checkpoint rows yet: the directions are listed, as paused.
+    pause(true);
+    await f.polling.runOnce();
+    assert.deepEqual(rows(), [['JIRA_TO_FRESH', 'PAUSED', true], ['FRESH_TO_JIRA', 'PAUSED', true]]);
+    assert.deepEqual(f.db.getPollingStates(), [], 'the pause creates no row');
+    pause(false);
+    assert.deepEqual(rows(), [['JIRA_TO_FRESH', 'INITIAL', true], ['FRESH_TO_JIRA', 'INITIAL', true]]);
+
+    // A partial result, an error and a stale cycle all read as paused, and the saved state is untouched by the pause.
+    for (const direction of ['JIRA_TO_FRESH', 'FRESH_TO_JIRA'] as const) {
+      f.db.getOrCreatePollingState('rule', direction, iso(-5000));
+      f.db.completePollingCycle('rule', direction, iso(-4000), new Date(Date.now() - 30_000).toISOString(), iso(-3900), false, false, 'PARTIAL');
+    }
+    f.db.failPollingCycle('rule', 'FRESH_TO_JIRA', 'boom', iso(-3800));
+    const saved = JSON.stringify(f.db.getPollingStates());
+    assert.deepEqual(rows(), [['JIRA_TO_FRESH', 'CATCHING_UP', false], ['FRESH_TO_JIRA', 'FAILED', false]]);
+    pause(true);
+    await f.polling.runOnce();
+    assert.deepEqual(rows(), [['JIRA_TO_FRESH', 'PAUSED', false], ['FRESH_TO_JIRA', 'PAUSED', false]]);
+    assert.equal(JSON.stringify(f.db.getPollingStates()), saved, 'nothing is written to polling_state while paused');
+    assert.equal(f.calls.length, 0);
+    pause(false);
+    assert.deepEqual(rows(), [['JIRA_TO_FRESH', 'CATCHING_UP', false], ['FRESH_TO_JIRA', 'FAILED', false]]);
+  } finally { f.db.close(); }
+});
+
 test('a pause stops a running direction at its next page without completing the cycle; the checkpoint is kept', async () => {
   const f = pollingFixture();
   try {

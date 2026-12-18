@@ -15,6 +15,10 @@ export interface RulePolling {
   failed: boolean;
   /** The errors of the failed directions, one per line. */
   error: string;
+  /** An active rule has a polled direction whose last cycle was partial: discovery is behind and continues from its checkpoint. */
+  catchingUp: boolean;
+  /** Names the earliest checkpoint of the directions catching up, '' when none is. */
+  catchingUpTitle: string;
 }
 
 /** Compact time until an instant: "in 40s", "in 5m", "in 3h", "in 2d". */
@@ -250,8 +254,12 @@ export function integrationsPart(api: ApiClient) {
           next = wait > 0 ? untilLabel(wait) : 'due';
         }
       }
+      const behind = active ? rows.filter(p => p.coverage === 'CATCHING_UP') : [];
+      const cursors = behind.map(p => Date.parse(p.cursor ?? '')).filter(t => !Number.isNaN(t));
+      const catchingUpTitle = behind.length ? 'Discovery is catching up: changes are discovered up to '
+        + (cursors.length ? this.formatDate(new Date(Math.min(...cursors)).toISOString()) : 'an unknown point') + '; the next cycle continues from there' : '';
       return { last: !health ? '—' : lastIso ? this.healthAgo(lastIso) : 'never', lastTitle: lastIso ? this.formatDate(lastIso) : '',
-        next, failed: errors.length > 0, error: errors.join('\n') };
+        next, failed: errors.length > 0, error: errors.join('\n'), catchingUp: behind.length > 0, catchingUpTitle };
     },
 
     getIntegrationName(id: string | null | undefined): string {

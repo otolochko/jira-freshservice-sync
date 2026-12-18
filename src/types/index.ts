@@ -733,12 +733,20 @@ export interface InvalidIntegration {
   enabled: boolean;
 }
 
+/**
+ * How the last completed discovery cycle of a direction read its window: `FULL` read all of it; `PARTIAL` (Freshdesk only)
+ * stopped at the 300-page limit or the direction time budget and advanced the checkpoint only to the last ticket it saw.
+ */
+export type PollingScan = 'FULL' | 'PARTIAL';
+
 /** Durable per-integration, per-direction discovery checkpoint. */
 export interface PollingState {
   integrationId: string;
   direction: 'JIRA_TO_FRESH' | 'FRESH_TO_JIRA';
   cursor: string;
   lastCompletedAt?: string;
+  /** Result of the last completed cycle; unset until a cycle completes (also for a cycle completed before this was recorded). */
+  lastScan?: PollingScan;
   /** Last sweep of active linked pairs. */
   lastReconciledAt?: string;
   /** Last sweep of closed linked pairs. */
@@ -845,6 +853,50 @@ export interface MaintenanceState {
   resumedAt: string | null;
 }
 
+/**
+ * Where discovery of one rule direction stands (`pollingCoverageOf`), first match wins: `OFF` not polled (rule disabled,
+ * direction not polled by the rule, a connection not assigned); `PAUSED` maintenance pause; `OUTSIDE_SCHEDULE` outside
+ * the rule's operating hours; `FAILED` the last cycle failed and kept its checkpoint; `OVERDUE` no cycle completed for
+ * too long (`stale`); `RATE_LIMITED` the site the direction reads is paused by a rate limit; `INITIAL` no cycle completed
+ * yet; `CATCHING_UP` the last completed cycle was partial and the next one continues from its checkpoint; `CURRENT` the
+ * last completed cycle read its whole window.
+ */
+export type PollingCoverage = 'OFF' | 'PAUSED' | 'OUTSIDE_SCHEDULE' | 'FAILED' | 'OVERDUE' | 'RATE_LIMITED' | 'INITIAL' | 'CATCHING_UP' | 'CURRENT';
+
+/**
+ * One linked-pair sweep group of a direction, as of the last time its pairs were queued for a check (the checks run later
+ * in the queue): `OFF` switched off in `linkedSweep`; `DEFERRED` due, but held because the last cycle was partial or failed
+ * (`lastAt` stays the last sweep that ran); `NEVER` not swept yet; `DONE` last swept at `lastAt`.
+ */
+export interface LinkedSweepStatus {
+  state: 'OFF' | 'DEFERRED' | 'NEVER' | 'DONE';
+  lastAt: string | null;
+}
+
+/**
+ * One polling direction of a parsed rule in the health report: every direction with a checkpoint row, and every direction an
+ * enabled rule with both connections assigned polls that has none yet (then `cursor`, `lastCompletedAt` and `nextRunAt` are null).
+ */
+export interface HealthPollingRow {
+  integrationId: string;
+  name: string;
+  direction: string;
+  lastCompletedAt: string | null;
+  lastError: string | null;
+  nextRunAt: string | null;
+  stale: boolean;
+  /**
+   * The checkpoint: changes before it were discovered and queued; the next cycle reads from it minus the five-minute overlap.
+   * Before the first completed cycle it is where discovery starts; null without a checkpoint row.
+   */
+  cursor: string | null;
+  /** How the last completed cycle read its window; null before the first one (or for one completed before this was recorded). */
+  lastScan: PollingScan | null;
+  coverage: PollingCoverage;
+  activeSweep: LinkedSweepStatus;
+  closedSweep: LinkedSweepStatus;
+}
+
 /** Response of GET /api/health/details (also the source of the dashboard health widget). */
 export interface HealthReport {
   status: 'ok' | 'degraded' | 'error';
@@ -859,7 +911,7 @@ export interface HealthReport {
   queue: { pending: number; processing: number; failed: number; oldestDueAgeSeconds: number | null };
   /** Connections held back by a provider rate limit, same-site siblings included; [] when none. */
   rateLimits: RateLimitedConnection[];
-  polling: Array<{ integrationId: string; name: string; direction: string; lastCompletedAt: string | null; lastError: string | null; nextRunAt: string | null; stale: boolean }>;
+  polling: HealthPollingRow[];
   backups: { supported: boolean; enabled: boolean; lastBackupAt: string | null; lastError: string | null; overdue: boolean };
   /** The maintenance pause; while paused, polling staleness and waiting queue jobs are not reported as problems. */
   maintenance: MaintenanceState;

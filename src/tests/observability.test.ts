@@ -52,8 +52,9 @@ test('healthReport is ok when nothing is wrong', () => {
   const report = buildHealthReport(db, backups, undefined, NOW);
   assert.equal(report.status, 'ok');
   assert.deepEqual(report.problems, []);
-  assert.equal(report.polling.length, 1);
-  assert.equal(report.polling[0]!.stale, false);
+  // The direction without a checkpoint row is listed too (JFSHD-171).
+  assert.deepEqual(report.polling.map(p => [p.direction, p.coverage, p.cursor, p.stale]),
+    [['JIRA_TO_FRESH', 'INITIAL', iso(0), false], ['FRESH_TO_JIRA', 'INITIAL', null, false]]);
   db.close();
 });
 
@@ -402,6 +403,67 @@ test('a corrupt integration row is one health problem and metrics still render (
     assert.equal(metrics.statusCode, 200, metrics.body);
     assert.equal(metrics.headers['content-type'], METRICS_CONTENT_TYPE);
     for (const res of [health, metrics]) assert.doesNotMatch(res.body, /SECRET/);
+  } finally {
+    await f.close();
+    f.db.close();
+  }
+});
+
+test('renderMetrics exports the polling checkpoint per polled direction, and a catch-up keeps it behind the fresh last success (JFSHD-171)', () => {
+  const { db, backups } = setup({ pollingIntervalSeconds: 120 });
+  const family = 'sync_hub_polling_checkpoint_timestamp_seconds';
+  const checkpoints = () => renderMetrics(db, backups, {}, NOW).match(new RegExp(`^${family}\\{.*$`, 'gm'))?.sort() ?? [];
+  const series = (direction: string, offsetSec: number) => `${family}{integration_id="rule",direction="${direction}"} ${(NOW + offsetSec * 1000) / 1000}`;
+  assert.match(renderMetrics(db, backups, {}, NOW), new RegExp(`^# TYPE ${family} gauge$`, 'm'));
+  assert.deepEqual(checkpoints(), [], 'no checkpoint rows, no series');
+
+  // A seeded checkpoint is exported before the first completed cycle; a completed partial cycle moves last success, not the checkpoint.
+  db.getOrCreatePollingState('rule', 'FRESH_TO_JIRA', iso(-9000));
+  db.getOrCreatePollingState('rule', 'JIRA_TO_FRESH', iso(-300));
+  db.completePollingCycle('rule', 'FRESH_TO_JIRA', iso(-9000), iso(-10), iso(-10), false, false, 'PARTIAL');
+  assert.deepEqual(checkpoints(), [series('FRESH_TO_JIRA', -9000), series('JIRA_TO_FRESH', -300)].sort());
+  const text = renderMetrics(db, backups, {}, NOW);
+  assert.ok(text.includes(`sync_hub_polling_last_success_timestamp_seconds{integration_id="rule",direction="FRESH_TO_JIRA"} ${(NOW - 10_000) / 1000}`));
+  assert.ok(text.includes(series('FRESH_TO_JIRA', -9000)), 'time() minus the checkpoint is the discovery lag');
+
+  // Same filter as the last-success gauge: a dropped direction is not exported, and an unreadable cursor has no series.
+  db.saveIntegration({ ...db.getIntegration('rule')!, direction: 'JIRA_TO_FRESH' });
+  assert.deepEqual(checkpoints(), [series('JIRA_TO_FRESH', -300)]);
+  db.saveIntegration({ ...db.getIntegration('rule')!, direction: 'BIDIRECTIONAL' });
+  raw(db).prepare("UPDATE polling_state SET cursor = 'not a date' WHERE direction = 'JIRA_TO_FRESH'").run();
+  assert.deepEqual(checkpoints(), [series('FRESH_TO_JIRA', -9000)]);
+  // Not filtered by enabled, schedule or a maintenance pause.
+  db.saveIntegration({ ...db.getIntegration('rule')!, enabled: false });
+  setMaintenancePaused(db, true, new Date(NOW));
+  assert.deepEqual(checkpoints(), [series('FRESH_TO_JIRA', -9000)]);
+  db.close();
+});
+
+test('GET /api/polling/status returns the scan result of each direction, and /api/health/details the coverage (JFSHD-171)', async () => {
+  const f = await apiFixture();
+  try {
+    f.db.saveIntegration(rule({ ...addConnections(f.db) }));
+    f.db.getOrCreatePollingState('rule', 'JIRA_TO_FRESH', iso(-5000));
+    f.db.getOrCreatePollingState('rule', 'FRESH_TO_JIRA', iso(-5000));
+    const recent = new Date(Date.now() - 30_000).toISOString();
+    f.db.completePollingCycle('rule', 'JIRA_TO_FRESH', iso(-5000), recent, recent, false, false, 'PARTIAL');
+    f.db.completePollingCycle('rule', 'FRESH_TO_JIRA', iso(-5000), recent, recent, false);
+    // A row completed before the result was recorded has none.
+    raw(f.db).prepare("UPDATE polling_state SET last_scan = NULL WHERE direction = 'FRESH_TO_JIRA'").run();
+    const headers = { authorization: 'Bearer test-management' };
+
+    const status = await f.app.inject({ method: 'GET', url: '/api/polling/status', headers });
+    assert.equal(status.statusCode, 200, status.body);
+    const states = status.json().states as Array<{ direction: string; lastScan?: string }>;
+    assert.equal(states.find(s => s.direction === 'JIRA_TO_FRESH')!.lastScan, 'PARTIAL');
+    assert.equal('lastScan' in states.find(s => s.direction === 'FRESH_TO_JIRA')!, false);
+
+    const details = await f.app.inject({ method: 'GET', url: '/api/health/details', headers });
+    assert.equal(details.statusCode, 200, details.body);
+    const rows = details.json().polling as Array<{ direction: string; coverage: string; lastScan: string | null; cursor: string }>;
+    assert.deepEqual(rows.map(r => [r.direction, r.coverage, r.lastScan, r.cursor]),
+      [['JIRA_TO_FRESH', 'CATCHING_UP', 'PARTIAL', iso(-5000)], ['FRESH_TO_JIRA', 'CURRENT', null, iso(-5000)]]);
+    assert.equal(details.json().status, 'ok', 'catching up is no health problem');
   } finally {
     await f.close();
     f.db.close();

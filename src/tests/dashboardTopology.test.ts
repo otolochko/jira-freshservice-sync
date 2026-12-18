@@ -661,27 +661,29 @@ test('drawTopology draws nothing without the svg, and the look flags reach the d
   assert.equal(app.topologySelectedRule.rule.id, 'r7');
 });
 
-/** The three health-driven rules: h0 Poll failed (priority 0), h1 Poll overdue (1), h2 Awaiting poll (2). */
+/** The health-driven rules: h0 Poll failed (priority 0), h1 Poll overdue (1), h2 Awaiting poll (2), h3 Catching up (2). */
 function withHealthRules() {
   const rules = [...RULES,
     rule('h0', { name: 'Theta', jiraProjectKey: 'H0', direction: 'JIRA_TO_FRESH' }),
     rule('h1', { name: 'Iota', jiraProjectKey: 'H1', direction: 'JIRA_TO_FRESH' }),
     rule('h2', { name: 'Kappa', jiraProjectKey: 'H2', direction: 'JIRA_TO_FRESH' }),
+    rule('h3', { name: 'Lambda', jiraProjectKey: 'H3', direction: 'JIRA_TO_FRESH' }),
   ];
   const harness = loaded({}, rules);
   const poll = (id: string, over: Record<string, unknown>) => ({ integrationId: id, direction: 'JIRA_TO_FRESH', lastCompletedAt: '2026-12-10T12:00:00Z', ...over });
-  harness.app.health.polling.push(poll('h0', { lastError: 'boom' }), poll('h1', { stale: true }));
+  harness.app.health.polling.push(poll('h0', { lastError: 'boom' }), poll('h1', { stale: true }), poll('h3', { coverage: 'CATCHING_UP' }));
   return harness;
 }
 
-test('the health report sets the states Poll failed, Poll overdue and Awaiting poll, and the attention filter keeps priorities 0 and 1 only', () => {
+test('the health report sets the states Poll failed, Poll overdue, Awaiting poll and Catching up, and the attention filter keeps priorities 0 and 1 only', () => {
   const { app } = withHealthRules();
   const state = (id: string) => plain(app.ruleStateOf(app.integrations.find((r: any) => r.id === id)));
   assert.deepEqual(state('h0'), { label: 'Poll failed', priority: 0 });
   assert.deepEqual(state('h1'), { label: 'Poll overdue', priority: 1 });
   assert.deepEqual(state('h2'), { label: 'Awaiting poll', priority: 2 });
+  assert.deepEqual(state('h3'), { label: 'Catching up', priority: 2 });
   app.ruleStateFilter = 'attention';
-  assert.deepEqual(ids(app.filteredIntegrations), ['r3', 'r4', 'r5', 'h0', 'h1'], 'failing and overdue, not waiting');
+  assert.deepEqual(ids(app.filteredIntegrations), ['r3', 'r4', 'r5', 'h0', 'h1'], 'failing and overdue, not waiting or catching up');
   app.ruleStateFilter = 'all';
 
   const svg = new FakeElement('svg');

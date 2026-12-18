@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
-import { AppDatabase, ConnectionUnreadableError, DEFAULT_LINKED_SWEEP, QUEUE_PRIORITY } from '../../db/database.js';
+import { AppDatabase, ConnectionUnreadableError, QUEUE_PRIORITY } from '../../db/database.js';
+import { dueLinkedSweeps } from './sweepSchedule.js';
 import { SyncEngine } from '../sync/syncEngine.js';
 import type { IntegrationClients } from '../sync/handlerContext.js';
 import { isWithinSchedule } from '../sync/scheduleHelper.js';
@@ -171,6 +172,8 @@ export class PollingService {
           if (Date.now() >= deadline) throw new Error('Polling direction time budget exceeded; checkpoint retained');
         };
         let partialCursor: string | undefined;
+        /** What stopped a partial Freshdesk scan, for its log entry. */
+        let partialLimit: 'page limit' | 'time budget' = 'page limit';
         let taken = false;
         this.current = { integrationId: rule.id, direction };
         try {
@@ -186,10 +189,7 @@ export class PollingService {
         taken = this.requested.delete(streakKey);
         const since = new Date(Date.parse(state.cursor) - OVERLAP_MS).toISOString();
         // Linked pairs are swept in two groups, each on its own interval; resyncChecks sweeps the active group every cycle.
-        const sweep = { ...DEFAULT_LINKED_SWEEP, ...rule.linkedSweep };
-        const sweepDue = (last: string | undefined, minutes: number) => !last || now.getTime() - Date.parse(last) >= minutes * 60_000;
-        const sweepActive = sweep.activeEnabled && (Boolean(rule.resyncChecks) || sweepDue(state.lastReconciledAt, sweep.activeIntervalMinutes));
-        const sweepClosed = sweep.closedEnabled && sweepDue(state.lastClosedReconciledAt, sweep.closedIntervalMinutes);
+        const { active: sweepActive, closed: sweepClosed } = dueLinkedSweeps(rule, state, now.getTime());
           if (direction === 'JIRA_TO_FRESH') {
             // Relative JQL avoids interpreting a UTC timestamp in the Jira bot's timezone.
             const minutes = Math.max(1, Math.ceil((Date.now() - Date.parse(since)) / 60_000) + 1);
@@ -229,18 +229,22 @@ export class PollingService {
           } else {
             let lastUpdatedAt: string | undefined;
             for (let page = 1; ; page++) {
-              checkBudget();
               // Freshdesk caps listing at 300 pages. Never checkpoint a truncated scan past the last ticket seen.
               const isFreshdesk = this.db.getFreshConnectionConfig(clients.freshConnectionId)?.platform === 'freshdesk';
               const cap = isFreshdesk ? 300 : 10_000;
-              if (page > cap) {
-                // Listing is updated_at ascending: later tickets are on later pages, and OVERLAP_MS re-reads
-                // tickets sharing the boundary timestamp. Only real progress over this window is safe.
+              const outOfTime = Date.now() >= deadline;
+              if (page > cap || outOfTime) {
+                // Freshdesk lists by updated_at ascending: later tickets are on later pages, every page read so far is
+                // queued, and OVERLAP_MS re-reads tickets sharing the boundary timestamp. So a scan stopped by the page cap
+                // or by the direction budget (JFSHD-171) checkpoints the last ticket it saw, and only after real progress
+                // over this window. Freshservice documents no such order and fails as before.
                 const lastMs = Date.parse(lastUpdatedAt ?? '');
                 if (isFreshdesk && Number.isFinite(lastMs) && lastMs - OVERLAP_MS > Date.parse(since)) {
                   partialCursor = new Date(lastMs).toISOString();
+                  partialLimit = outOfTime ? 'time budget' : 'page limit';
                   break;
                 }
+                checkBudget();
                 throw new Error('Freshworks polling page limit reached; checkpoint retained');
               }
               const tickets = await clients.freshClient.getUpdatedTickets(since, page, { workspaceId: rule.freshWorkspaceId });
@@ -277,12 +281,18 @@ export class PollingService {
                 .map(link => direction === 'JIRA_TO_FRESH' ? link.jiraIssueKey : link.freshTicketId), { priority: QUEUE_PRIORITY.SWEEP });
             }
           }
-          checkBudget();
+          // A partial cursor is safe to commit whatever the time: every page up to it is queued.
+          if (!partialCursor) checkBudget();
           const completedAt = new Date().toISOString();
           // A partial scan resumes immediately from its cursor and leaves the sweep for when it has caught up.
           this.db.completePollingCycle(rule.id, direction, partialCursor ?? now.toISOString(), completedAt,
             partialCursor ? completedAt : new Date(Date.now() + (rule.pollingIntervalSeconds ?? 120) * 1000).toISOString(),
-            sweepActive && !partialCursor, sweepClosed && !partialCursor);
+            sweepActive && !partialCursor, sweepClosed && !partialCursor, partialCursor ? 'PARTIAL' : 'FULL');
+          // Logged once per catch-up: when the previous completed cycle was not partial (a failure in between keeps it).
+          if (partialCursor && state.lastScan !== 'PARTIAL') this.db.addLog({ id: crypto.randomUUID(), integrationId: rule.id,
+            triggerSource: 'POLLING', action: 'RECONCILE', status: 'SKIPPED',
+            message: `${direction} discovery stopped at the Freshdesk ${partialLimit}; checkpoint advanced to ${partialCursor}, ` +
+              'the next cycle continues from there and linked-record checks wait until it has caught up' });
           this.failureStreaks.delete(streakKey);
         } catch (error) {
           const classified = classifySyncError(error);
