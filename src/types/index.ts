@@ -1009,9 +1009,65 @@ export interface InboxJob {
   direction: string | null;
   jiraKey: string | null;
   freshTicketId: number | null;
+  /** Browser URL of `jiraKey` / `freshTicketId` through the rule's connection; null when it cannot be built. */
+  jiraUrl: string | null;
+  freshUrl: string | null;
   /** Whether the Inbox offers Retry; `note` says why it does not. */
   retryable: boolean;
   note: string | null;
+}
+
+/** Category of a stored sync error, read from the template of `classifySyncError` (`errorCategoryOf`). */
+export type ErrorCategory = 'RATE_LIMIT' | 'UPSTREAM_OUTAGE' | 'NETWORK_ERROR' | 'VALIDATION' | 'AUTH' | 'NOT_FOUND' | 'CONFLICT' | 'UNKNOWN';
+
+/**
+ * Standalone FAILED jobs of the Inbox (those `counts.jobs` counts) of one rule and direction that failed with the same
+ * cause (GET /api/inbox?view=groups). A job that stored no error text is a group of its own.
+ */
+export interface InboxJobGroup {
+  /** Stable while the rule, direction, category and cause stay the same (24 hex characters). */
+  id: string;
+  integrationId: string | null;
+  /** null when the rule no longer exists or the jobs name none. */
+  integrationName: string | null;
+  direction: string | null;
+  category: ErrorCategory;
+  /**
+   * The redacted error with record-specific parts replaced (`<issue>`, `#<id>`, `<id>`, `<email>`, `[marker]`, the
+   * retry delay of a 429, the issue and stop of a missing Jira transition); null when the job stored no error text.
+   */
+  cause: string | null;
+  /** Exact number of its FAILED jobs. */
+  jobs: number;
+  /** Distinct records its jobs name (Jira issue or Freshworks ticket); a job that names none counts as one. */
+  records: number;
+  /** SQLite UTC text: the oldest and the newest failure among its FAILED jobs still stored. */
+  firstFailedAt: string;
+  lastFailedAt: string;
+}
+
+/** The `jobGroups` part of GET /api/inbox?view=groups: one page of the groups that match the filters. */
+export interface InboxJobGroups {
+  /** Groups matching the filters. */
+  total: number;
+  /** FAILED jobs in the groups matching the filters; without filters it equals `counts.jobs`. */
+  jobs: number;
+  limit: number;
+  offset: number;
+  /** Most jobs first, then the latest failure first. */
+  items: InboxJobGroup[];
+}
+
+/** Response of GET /api/inbox/job-groups/:id: one page of a group's FAILED jobs, newest first. */
+export interface InboxJobGroupPage {
+  checkedAt: string;
+  /** null when the group has no standalone FAILED job any more (retried, dismissed, purged or now listed under a pair or creation). */
+  group: InboxJobGroup | null;
+  /** Jobs of the group matching `record`; equals `group.jobs` without it. */
+  total: number;
+  limit: number;
+  offset: number;
+  jobs: InboxJob[];
 }
 
 /** A service-wide problem the Inbox lists. */
@@ -1077,6 +1133,8 @@ export interface InboxLink extends LinkRow {
 /** Response of GET /api/inbox. The intents, links and jobs lists hold at most 100 items; `counts` stay exact. */
 export interface InboxDetails extends InboxSummary {
   checkedAt: string;
+  /** Only with `view=groups`; null when the jobs could not be grouped (the counts are unaffected). */
+  jobGroups?: InboxJobGroups | null;
   items: {
     system: InboxSystemItem[];
     rules: InboxRuleItem[];

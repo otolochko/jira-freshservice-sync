@@ -400,7 +400,8 @@ test('every surface shows the hint under its stored error, with the rule it belo
     ['Inbox polling', 'id="inbox-polling-heading"', 'id="inbox-intents-heading"', "item.lastError, item.integrationId, item.direction === 'FRESH_TO_JIRA' ? 'fresh' : 'jira'"],
     ['Inbox uncertain creations', 'id="inbox-intents-heading"', 'id="inbox-links-heading"', 'job.lastError, job.integrationId'],
     ['Inbox pairs', 'id="inbox-links-heading"', 'id="inbox-jobs-heading"', 'job.lastError, job.integrationId'],
-    ['Inbox failed jobs', 'id="inbox-jobs-heading"', '<!-- TAB: SYNCED ISSUES', 'job.lastError, job.integrationId'],
+    ['Inbox failed job groups', 'id="inbox-jobs-heading"', '<!-- Failed job rows', 'group.cause, group.integrationId'],
+    ['Inbox failed jobs', '<!-- Failed job rows', '<!-- TAB: SYNCED ISSUES', 'job.lastError, job.integrationId'],
     ['Link Inspector', '<h3 class="font-semibold text-fg">Recent syncs</h3>', 'Older syncs are in the Activity logs', 'run.error || run.message, link.integrationId'],
     ['Queue', 'aria-label="Queue jobs"', '<!-- TAB 2: INTEGRATIONS MANAGER', 'job.lastError, job.integrationId'],
     ['Activity logs by ticket', 'aria-label="Activity logs grouped by ticket"', 'aria-label="Detailed activity logs"', 'pair.error || pair.message, pair.integrationId'],
@@ -431,6 +432,7 @@ test('the hint templates evaluate against the dashboard and call its methods', (
   const scope = {
     item: { lastError: AUTH_401, integrationId: 'i1', direction: 'FRESH_TO_JIRA' },
     job: { lastError: FRESH_400, integrationId: 'i1' },
+    group: { cause: FRESH_400, integrationId: 'i1' },
     run: { error: undefined, message: EDITMETA, integrationId: 'i1' },
     pair: { error: RATE, message: 'Error syncing', integrationId: 'i1' },
     link: { integrationId: 'i1' },
@@ -440,11 +442,12 @@ test('the hint templates evaluate against the dashboard and call its methods', (
   const expected: Record<string, string> = {
     "item.lastError, item.integrationId, item.direction === 'FRESH_TO_JIRA' ? 'fresh' : 'jira'": 'AUTH_REJECTED',
     'job.lastError, job.integrationId': 'FRESH_RESOLVE_REQUIRED',
+    'group.cause, group.integrationId': 'FRESH_RESOLVE_REQUIRED',
     'run.error || run.message, link.integrationId': 'JIRA_FIELD_NOT_ON_SCREEN',
     'run.error || run.message, run.integrationId': 'JIRA_FIELD_NOT_ON_SCREEN',
     'pair.error || pair.message, pair.integrationId': 'RATE_LIMITED',
   };
-  assert.equal(templates.length, 8, 'every hint template is checked');
+  assert.equal(templates.length, 9, 'every hint template is checked');
   for (const t of templates) {
     const hints = plain(vm.runInContext(`with (app) { with (scope) { errorHintsFor(${t.args}) } }`, context));
     assert.equal(hints.length, 1, t.args);

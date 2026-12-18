@@ -10,6 +10,7 @@ import type { MigrationEngine } from '../services/migration/migrationEngine.js';
 import { AlertService } from '../services/notifications/alertService.js';
 import type { SyncEngine } from '../services/sync/syncEngine.js';
 import { STUCK_AFTER_MS } from '../services/health/inbox.js';
+import { jobGroupId } from '../services/health/inboxCause.js';
 import type { IntegrationRule, SyncLinkMetadata } from '../types/index.js';
 import { addFreshConnection, addJiraConnection } from './helpers/connections.js';
 
@@ -65,7 +66,7 @@ function addLink(db: AppDatabase, id: string, key: string, fresh: number, metada
   db.saveSyncLink({ id, integrationId: 'r1', jiraIssueId: id, jiraIssueKey: key, freshTicketId: fresh, lastSyncedAt: '', metadata });
 }
 
-test('GET /api/inbox requires authentication, accepts no query and answers 503 when the database does not respond', async () => {
+test('GET /api/inbox requires authentication, accepts no query outside the grouped view and answers 503 when the database does not respond', async () => {
   const f = await fixture({ encryptionKey: 'k' });
   try {
     assert.equal((await f.app.inject({ method: 'GET', url: '/api/inbox' })).statusCode, 401);
@@ -134,6 +135,10 @@ test('GET /api/inbox and /api/health/details are read-only and never return meta
     const before = snapshot();
     const details = await f.get('/api/inbox');
     const health = await f.get('/api/health/details');
+    // The grouped view and a group page read the same tables and change none (JFSHD-172).
+    const grouped = await f.get('/api/inbox?view=groups');
+    const groupId = grouped.json().jobGroups.items[0].id;
+    const page = await f.get(`/api/inbox/job-groups/${groupId}`);
     assert.equal(snapshot(), before, 'read-only');
     assert.equal(details.statusCode, 200);
     const body = details.json();
@@ -146,6 +151,18 @@ test('GET /api/inbox and /api/health/details are read-only and never return meta
     for (const text of [details.body, health.body]) {
       for (const leaked of ['SNAPSHOT-DESCRIPTION-TEXT', 'MARKER-STRING-VALUE', 'EXPECTED-HASH-VALUE', 'CHECKSUM-VALUE', 'SOURCE-SNAPSHOT-TEXT',
         'REMOTE-RESULT-TEXT', 'PAYLOAD-ONLY-TOKEN', 'abc123', 'tok.en', 'secret-token', 'metadata', 'jiraSnapshot', 'payload', 'Snapshot', 'remoteResult']) {
+        assert.ok(!text.includes(leaked), leaked);
+      }
+    }
+    // The grouped view shows the redacted cause only: never the payload, the URL or a secret of the stored error.
+    assert.equal(grouped.statusCode, 200);
+    assert.equal(page.statusCode, 200);
+    const cause = 'failed [URL] [credentials] token=[redacted]';
+    assert.deepEqual(grouped.json().jobGroups.items.map((group: any) => [group.cause, group.category, group.jobs, group.records]), [[cause, 'UNKNOWN', 1, 1]]);
+    assert.deepEqual([page.json().group.id, page.json().group.cause, page.json().total, page.json().jobs.map((job: any) => [job.id, job.lastError])], [groupId, cause, 1, [['j1', cause]]]);
+    for (const text of [grouped.body, page.body]) {
+      for (const leaked of ['PAYLOAD-ONLY-TOKEN', 'https://x.example.com', 'secret-token', 'abc123', 'SNAPSHOT-DESCRIPTION-TEXT', 'MARKER-STRING-VALUE', 'EXPECTED-HASH-VALUE',
+        'CHECKSUM-VALUE', 'SOURCE-SNAPSHOT-TEXT', 'REMOTE-RESULT-TEXT', 'tok.en', 'metadata', 'jiraSnapshot', 'payload', 'Snapshot', 'remoteResult']) {
         assert.ok(!text.includes(leaked), leaked);
       }
     }
@@ -211,5 +228,121 @@ test('GET /api/integrations/:id/links returns the state of the pair', async () =
     const states = [];
     for (const id of [1, 2, 3, 4]) states.push((await f.get(`/api/integrations/r1/links?freshTicketId=${id}`)).json().link.state);
     assert.deepEqual(states, ['NEEDS_REVIEW', 'MISSING_REMOTE', 'RECOVERY_PENDING', 'ACTIVE']);
+  } finally { await f.close(); }
+});
+
+// --- Job groups (JFSHD-172) ---------------------------------------------------------------------
+
+const FIELD_A = 'HTTP 400 Field Validation Error: customfield_10050: Performance Details is required.';
+
+function addFailedJob(db: AppDatabase, id: string, lastError: string, payload: object, dedupKey: string | null = null) {
+  raw(db).prepare(`INSERT INTO queue_jobs (id, type, payload, status, attempts, max_attempts, last_error, dedup_key)
+    VALUES (?, 'POLL_SYNC', ?, 'FAILED', 5, 5, ?, ?)`).run(id, JSON.stringify(payload), lastError, dedupKey);
+}
+
+test('GET /api/inbox has no jobGroups without view=groups and answers the grouped view only on request', async () => {
+  const f = await fixture({ encryptionKey: 'k' });
+  try {
+    seedRule(f.db);
+    addFailedJob(f.db, 'a1', FIELD_A, { integrationId: 'r1', direction: 'FRESH_TO_JIRA', freshTicketId: 1 }, pollJobKey('r1', 'FRESH_TO_JIRA', 1));
+    addFailedJob(f.db, 'a2', FIELD_A, { integrationId: 'r1', direction: 'JIRA_TO_FRESH', jiraKey: 'SD-2' }, pollJobKey('r1', 'JIRA_TO_FRESH', 'SD-2'));
+    addFailedJob(f.db, 'a3', 'HTTP 401 Authentication/Permission Denied: Unauthorized', { integrationId: 'r1', direction: 'FRESH_TO_JIRA', freshTicketId: 3 }, pollJobKey('r1', 'FRESH_TO_JIRA', 3));
+
+    const plain = (await f.get('/api/inbox')).json();
+    assert.ok(!('jobGroups' in plain));
+    assert.deepEqual(Object.keys(plain).sort(), ['checkedAt', 'counts', 'items', 'total', 'unavailable']);
+    assert.equal(plain.counts.jobs, 3);
+
+    const res = await f.get('/api/inbox?view=groups');
+    assert.equal(res.statusCode, 200);
+    assert.equal(res.headers['cache-control'], 'no-store');
+    const body = res.json();
+    const { jobGroups, ...rest } = body;
+    assert.deepEqual(rest, plain);
+    assert.deepEqual([jobGroups.total, jobGroups.jobs, jobGroups.limit, jobGroups.offset, jobGroups.items.length], [3, 3, 50, 0, 3]);
+    assert.equal(jobGroups.jobs, body.counts.jobs);
+    assert.deepEqual(Object.keys(jobGroups.items[0]).sort(),
+      ['category', 'cause', 'direction', 'firstFailedAt', 'id', 'integrationId', 'integrationName', 'jobs', 'lastFailedAt', 'records']);
+    assert.ok(jobGroups.items.some((group: any) => group.id === jobGroupId('a1', 'r1', 'FRESH_TO_JIRA', FIELD_A) && group.cause === FIELD_A));
+
+    const filtered = (await f.get('/api/inbox?view=groups&integrationId=r1&direction=FRESH_TO_JIRA&category=VALIDATION&limit=1&offset=0')).json().jobGroups;
+    assert.deepEqual([filtered.total, filtered.jobs, filtered.limit, filtered.offset, filtered.items.map((group: any) => group.cause)], [1, 1, 1, 0, [FIELD_A]]);
+    const paged = (await f.get('/api/inbox?view=groups&limit=2&offset=2')).json().jobGroups;
+    assert.deepEqual([paged.total, paged.jobs, paged.limit, paged.offset, paged.items.length], [3, 3, 2, 2, 1]);
+    assert.equal((await f.get('/api/inbox?view=groups&limit=200')).statusCode, 200);
+    assert.equal((await f.get('/api/inbox?view=groups&integrationId=nope')).json().jobGroups.total, 0);
+    assert.equal((await f.get('/api/inbox?view=groups&category=AUTH')).json().jobGroups.items[0].category, 'AUTH');
+
+    for (const query of ['?view=list', '?view=', '?view=groups&limit=0', '?view=groups&limit=201', '?view=groups&limit=x', '?view=groups&offset=-1',
+      '?view=groups&direction=BOTH', '?view=groups&category=FOO', '?view=groups&integrationId=', '?view=groups&x=1', '?x=1',
+      // Filters and paging belong to the groups view.
+      '?limit=5', '?offset=0', '?integrationId=r1', '?direction=JIRA_TO_FRESH', '?category=AUTH']) {
+      const bad = await f.get(`/api/inbox${query}`);
+      assert.equal(bad.statusCode, 400, query);
+      assert.deepEqual(bad.json(), { error: 'Invalid inbox query' }, query);
+    }
+    assert.equal((await f.app.inject({ method: 'GET', url: '/api/inbox?view=groups' })).statusCode, 401);
+
+    f.db.ping = () => { throw new Error('locked'); };
+    const down = await f.get('/api/inbox?view=groups');
+    assert.equal(down.statusCode, 503);
+    assert.deepEqual(down.json(), { error: 'Database is not responding' });
+  } finally { await f.close(); }
+});
+
+test('GET /api/inbox/job-groups/:groupId answers one page of a group, filtered by record, and rejects bad queries', async () => {
+  const f = await fixture({ encryptionKey: 'k' });
+  try {
+    seedRule(f.db);
+    addFailedJob(f.db, 'sd9', FIELD_A, { integrationId: 'r1', direction: 'JIRA_TO_FRESH', jiraKey: 'SD-9' }, pollJobKey('r1', 'JIRA_TO_FRESH', 'SD-9'));
+    addFailedJob(f.db, 'sd10', FIELD_A, { integrationId: 'r1', direction: 'JIRA_TO_FRESH', jiraKey: 'SD-10' }, pollJobKey('r1', 'JIRA_TO_FRESH', 'SD-10'));
+    addFailedJob(f.db, 't105', FIELD_A, { integrationId: 'r1', direction: 'FRESH_TO_JIRA', freshTicketId: 105 }, pollJobKey('r1', 'FRESH_TO_JIRA', 105));
+    addFailedJob(f.db, 't1050', FIELD_A, { integrationId: 'r1', direction: 'FRESH_TO_JIRA', freshTicketId: 1050 }, pollJobKey('r1', 'FRESH_TO_JIRA', 1050));
+    const groups = (await f.get('/api/inbox?view=groups')).json().jobGroups.items;
+    const jira = groups.find((group: any) => group.direction === 'JIRA_TO_FRESH').id;
+    const fresh = groups.find((group: any) => group.direction === 'FRESH_TO_JIRA').id;
+
+    assert.equal((await f.app.inject({ method: 'GET', url: `/api/inbox/job-groups/${jira}` })).statusCode, 401);
+    const ok = await f.get(`/api/inbox/job-groups/${jira}`);
+    assert.equal(ok.statusCode, 200);
+    assert.equal(ok.headers['cache-control'], 'no-store');
+    assert.deepEqual([ok.json().checkedAt, ok.json().limit, ok.json().offset, ok.json().total], [new Date(NOW).toISOString(), 50, 0, 2]);
+    assert.deepEqual(ok.json().group, groups.find((group: any) => group.id === jira));
+    assert.deepEqual(ok.json().jobs.map((job: any) => job.id).sort(), ['sd10', 'sd9']);
+    assert.deepEqual(Object.keys(ok.json().jobs[0]).sort(), ['attempts', 'direction', 'freshTicketId', 'freshUrl', 'id', 'integrationId', 'integrationName', 'jiraKey',
+      'jiraUrl', 'lastError', 'maxAttempts', 'note', 'retryable', 'type', 'updatedAt']);
+
+    const ids = async (url: string) => (await f.get(url)).json().jobs.map((job: any) => job.id);
+    // Jira keys match case-insensitively and exactly; ticket ids with or without '#'.
+    assert.deepEqual(await ids(`/api/inbox/job-groups/${jira}?record=sd-9`), ['sd9']);
+    assert.deepEqual(await ids(`/api/inbox/job-groups/${jira}?record=SD-9`), ['sd9']);
+    assert.equal((await f.get(`/api/inbox/job-groups/${jira}?record=sd-9`)).json().total, 1);
+    assert.deepEqual(await ids(`/api/inbox/job-groups/${fresh}?record=%23105`), ['t105']);
+    assert.deepEqual(await ids(`/api/inbox/job-groups/${fresh}?record=105`), ['t105']);
+    assert.deepEqual(await ids(`/api/inbox/job-groups/${fresh}?record=%231050`), ['t1050']);
+    assert.deepEqual(await ids(`/api/inbox/job-groups/${jira}?record=105`), []);
+    assert.equal((await f.get(`/api/inbox/job-groups/${jira}?record=SD-99`)).json().total, 0);
+    const second = (await f.get(`/api/inbox/job-groups/${jira}?limit=1&offset=1`)).json();
+    assert.deepEqual([second.total, second.limit, second.offset, second.jobs.length], [2, 1, 1, 1]);
+    assert.equal((await f.get(`/api/inbox/job-groups/${jira}?limit=200&offset=0`)).statusCode, 200);
+
+    const unknown = await f.get(`/api/inbox/job-groups/${'0'.repeat(24)}`);
+    assert.equal(unknown.statusCode, 200);
+    assert.deepEqual(unknown.json(), { checkedAt: new Date(NOW).toISOString(), group: null, total: 0, limit: 50, offset: 0, jobs: [] });
+
+    for (const url of [`/api/inbox/job-groups/${jira.slice(0, 23)}`, `/api/inbox/job-groups/${jira}0`, `/api/inbox/job-groups/ABCDEF0123456789ABCDEF01`,
+      `/api/inbox/job-groups/${'g'.repeat(24)}`, `/api/inbox/job-groups/${jira}?x=1`, `/api/inbox/job-groups/${jira}?view=groups`, `/api/inbox/job-groups/${jira}?category=AUTH`,
+      `/api/inbox/job-groups/${jira}?record=a%20b`, `/api/inbox/job-groups/${jira}?record=0`, `/api/inbox/job-groups/${jira}?record=%230`,
+      `/api/inbox/job-groups/${jira}?record=`, `/api/inbox/job-groups/${jira}?record=SD-`, `/api/inbox/job-groups/${jira}?limit=0`,
+      `/api/inbox/job-groups/${jira}?limit=201`, `/api/inbox/job-groups/${jira}?offset=-1`, `/api/inbox/job-groups/${jira}?limit=x`]) {
+      const bad = await f.get(url);
+      assert.equal(bad.statusCode, 400, url);
+      assert.deepEqual(bad.json(), { error: 'Invalid job group query' }, url);
+    }
+
+    f.db.ping = () => { throw new Error('locked'); };
+    const down = await f.get(`/api/inbox/job-groups/${jira}`);
+    assert.equal(down.statusCode, 503);
+    assert.deepEqual(down.json(), { error: 'Database is not responding' });
   } finally { await f.close(); }
 });

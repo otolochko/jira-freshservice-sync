@@ -37,7 +37,7 @@ import { importExternalConfig, externalConfigWarnings } from '../services/migrat
 import { duplicateSlug, exportIntegrations, parseIntegrationExport, type ExportedIntegration } from '../services/migration/integrationTransfer.js';
 import { RULE_TEMPLATES } from '../services/setup/ruleTemplates.js';
 import { allowedValueLabels, freshFieldOptions, freshProductChoices, isFreshCustom, freshStatusChoices, suggestFieldMappings, suggestPriorityMappings, suggestStatusMappings } from '../services/setup/autoMapping.js';
-import { classifySyncError } from '../services/queue/errorClassifier.js';
+import { classifySyncError, ERROR_CATEGORIES } from '../services/queue/errorClassifier.js';
 import { linkState } from '../services/sync/linkSnapshots.js';
 import { connectionReader, linkRow, linkSideState } from '../services/sync/linkRow.js';
 import { recordRefResolver } from '../services/sync/logRunUrls.js';
@@ -45,7 +45,7 @@ import { exportLogs } from '../services/http/logExport.js';
 import { previewRule } from '../services/sync/rulePreview.js';
 import { templatePlaceholders } from '../services/sync/textTemplate.js';
 import { buildHealthReport } from '../services/health/healthReport.js';
-import { inboxDetails, inboxSummary, type InboxErrorHandler } from '../services/health/inbox.js';
+import { inboxDetails, inboxDetailsWithJobGroups, inboxJobGroupPage, inboxSummary, type InboxErrorHandler } from '../services/health/inbox.js';
 import { redactError, redactMarkers, serializeErrorSafely } from '../services/http/logSafety.js';
 import { METRICS_CONTENT_TYPE, renderMetrics } from '../services/health/metrics.js';
 import { applyRateLimit, rateLimitedConnections, type RateLimitPause } from '../services/queue/rateLimitPause.js';
@@ -739,11 +739,42 @@ export async function apiRoutes(
   });
 
   fastify.get('/inbox', async (req, reply) => {
-    if (!z.object({}).strict().safeParse(req.query).success) return reply.code(400).send({ error: 'Invalid inbox query' });
+    const query = z.object({
+      view: z.literal('groups').optional(),
+      integrationId: z.string().trim().min(1).max(200).optional(),
+      direction: z.enum(['JIRA_TO_FRESH', 'FRESH_TO_JIRA']).optional(),
+      category: z.enum(ERROR_CATEGORIES).optional(),
+      limit: z.coerce.number().int().min(1).max(200).optional(),
+      offset: z.coerce.number().int().min(0).optional()
+    }).strict().safeParse(req.query);
+    // Filters and paging belong to the groups view; without it the route answers exactly as before.
+    if (!query.success || (!query.data.view && Object.keys(query.data).length > 0)) return reply.code(400).send({ error: 'Invalid inbox query' });
     const nowMs = now();
     const report = buildHealthReport(db, backupService, opts.rateLimitPause, nowMs);
     if (report.status === 'error') return reply.code(503).send({ error: 'Database is not responding' });
-    return inboxDetails(db, report, nowMs, logInboxGroupError(req));
+    if (!query.data.view) return inboxDetails(db, report, nowMs, logInboxGroupError(req));
+    const { view: _view, limit = 50, offset = 0, ...filters } = query.data;
+    return inboxDetailsWithJobGroups(db, report, nowMs, { ...filters, limit, offset }, logInboxGroupError(req),
+      err => req.log.error({ err: serializeErrorSafely(err) }, 'Inbox job groups could not be built'));
+  });
+
+  // One page of a job group of the Inbox: the same evaluation as GET /api/inbox, read-only, no provider call.
+  fastify.get('/inbox/job-groups/:groupId', async (req, reply) => {
+    const params = z.object({ groupId: z.string().regex(/^[0-9a-f]{24}$/) }).safeParse(req.params);
+    const query = z.object({
+      limit: z.coerce.number().int().min(1).max(200).default(50),
+      offset: z.coerce.number().int().min(0).default(0),
+      // A Jira issue key, or a Freshworks ticket id with or without '#'.
+      record: z.string().trim().regex(/^(?:[A-Za-z][A-Za-z0-9_]{0,49}-\d{1,15}|#?[1-9]\d{0,14})$/).optional()
+    }).strict().safeParse(req.query);
+    if (!params.success || !query.success) return reply.code(400).send({ error: 'Invalid job group query' });
+    const nowMs = now();
+    const report = buildHealthReport(db, backupService, opts.rateLimitPause, nowMs);
+    if (report.status === 'error') return reply.code(503).send({ error: 'Database is not responding' });
+    const { record, ...page } = query.data;
+    const target = record === undefined ? undefined
+      : /^#?\d+$/.test(record) ? { freshTicketId: Number(record.replace('#', '')) } : { jiraKey: record.toUpperCase() };
+    return inboxJobGroupPage(db, report, nowMs, params.data.groupId, { ...page, record: target }, logInboxGroupError(req));
   });
 
   fastify.get('/metrics', async (_req, reply) => {

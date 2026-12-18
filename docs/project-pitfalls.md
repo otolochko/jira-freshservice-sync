@@ -2041,6 +2041,40 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
   the operator still hears about a direction that is stuck. Do not add an Inbox group or a problem for it.
 - **Why:** a frozen `lastError` or last-success time of a direction nobody polls fired Prometheus alerts for good while
   health said everything was fine (JFSHD-141).
+- **Rule:** the failed-job groups (`GET /api/inbox?view=groups`, `GET /api/inbox/job-groups/:groupId`, JFSHD-172) are
+  built only on request: by the Inbox page in its **By cause** view and by the drill-down, never in
+  `GET /api/health/details`, `inboxSummary` or the badge path. They read every standalone `FAILED` job through the SQL
+  function `inbox_job_group` (registered by `AppDatabase`; every job's error goes through that JavaScript function once per pass, while the payload stays in SQLite and one error text per group is returned), so the
+  drill-down costs three passes (the group, the count, the page), about 150 ms each for 10,000 failed jobs with 1 KB
+  errors. Adding grouping to the health report would put that on the 16-second refresh of every open dashboard.
+- **Rule:** the groups hold exactly the standalone jobs: they take the owned keys of the same `collect` evaluation
+  that `counts.jobs` comes from, so each `FAILED` job counts once, without filters the groups' `jobs` add up to
+  `counts.jobs`, and switching views changes neither the counts nor the badge. A job a counted pair or intent owns stays
+  under it. A new owner kind (a new way a job is counted elsewhere) must be excluded from the groups the same way, by
+  adding its keys to the same set. While the `jobs` group itself is unavailable (it counts 0), nothing is grouped
+  (`jobGroups: null`) and the Failed jobs card shows only `Could not be checked; see the server log`.
+- **Rule:** a cause never merges different texts beyond the listed identifiers and never puts unrelated failures into a
+  shared bucket. `jobCause` (`src/services/health/inboxCause.ts`) takes the text through `redactError` and
+  `redactMarkers`, collapses whitespace runs, applies the template rules (a 429 loses ` Retrying in Ns.`; `No Jira
+  transition to status <S> for <KEY>` keeps `No Jira transition to status <S>`; `Sync already in progress for <lock
+  key>` becomes `… for <record>`), then replaces UUIDs, emails, Jira-key-shaped tokens, `#123` and `JIRA_TO_FRESH
+  123` / `FRESH_TO_JIRA 123`. Field ids, status names, host names and every other number stay on purpose, so two
+  required fields with the same HTTP code are two groups, and a text without a known template groups only with an
+  identical text (no catch-all "unknown" group). A job without error text is a group of its own (`cause: null`). The
+  category is read from the template prefix of the stored text by `errorCategoryOf`
+  (`src/services/queue/errorClassifier.ts`); thrown messages without an HTTP status are `UNKNOWN`, as the classifier
+  made them. The group id is a SHA-256 over rule, direction, category and cause, so it stays the same while they do.
+  An identifier pattern must not backtrack quadratically on a long word (the email pattern starts only where a run of
+  its characters starts).
+- **Rule:** the grouped view adds no action and no way around a gate. Retry and Dismiss stay per job through the
+  existing queue routes, `retryable` and `note` are unchanged (a `MANUAL_SYNC` or `RESYNC_LINK` job in a group keeps its
+  note), there is no group-level retry or dismiss, and a group's fix is the error hint's button (§29) run on its cause,
+  or **Edit rule**. Both routes are read-only and make no provider call.
+- **Why:** after a Jira required field changed, hundreds of records failed with one error, and the Inbox listed only the
+  newest 100 jobs, so the scale and the other causes were hard to see. A cause that kept record ids would make every
+  record its own group, and one that merged by category alone would hide a second failing field behind the first. A
+  group-level retry or dismiss was left out by the maintainer's decision for JFSHD-172: each retry stays a choice per
+  job, with its note.
 - **Known remainders:** pending work recorded only in the link metadata is not listed (§12); a `FAILED` job whose key
   names a record the pair no longer has (a moved Jira key) is listed on its own, still counted once; after an intent is
   resolved, its old `FAILED` jobs stay until dismissed and are listed on their own unless their pair is listed (a
@@ -2050,15 +2084,28 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
   health problem and one Inbox rules item (`invalid: true`, listed enabled or not), and its `POLL_SYNC` jobs carry the
   note `The rule of this job has invalid configuration; restore or delete the rule first`; its jobs, pairs and creation
   intents carry its name (taken from the row's `name` column), but its intents have `ruleEnabled: false` whatever its
-  `enabled`, because polling and sync skip it; see §25.
+  `enabled`, because polling and sync skip it; see §25. For the failed-job groups: a record-specific bare number in a
+  message without a template (a side-effect source id, for example) keeps such errors in one group per record; a token
+  shaped like a Jira key that is not one (`UTF-8`, `ISO-8601`) shows as `<issue>`; when a provider rewords a message
+  the cause and the group id change, so old and new failures are two groups; `MANUAL_SYNC`, `RESYNC_LINK` and
+  `POLL_SYNC` jobs with the same cause share a group, and Retry stays per job; `firstFailedAt` and `lastFailedAt` count
+  only the `FAILED` jobs still stored (retention, dismissals and retries remove older ones); a cause can contain
+  provider field text, like `lastError`, and is redacted the same way.
 - **Check:** `src/tests/inbox.test.ts` (groups and thresholds, the pre-filter superset, each failed job once, the retry
   notes, caps and order with exact counts, an unavailable group, the key helpers, an item for every health problem,
   a rule with invalid configuration, its pairs and intents named, also disabled and while paused),
   `src/tests/inboxApi.test.ts` (read-only byte snapshot, no metadata, payload, snapshot or unredacted error, encrypted
-  rows without the key, a corrupt rule row), `src/tests/observability.test.ts`
+  rows without the key, a corrupt rule row, the query validation of both group routes, redacted causes),
+  `src/tests/inboxCause.test.ts` (the classifier contract of `errorCategoryOf` and `ERROR_CATEGORIES`, cause
+  normalisation per rule, the parts that stay, redaction, hints surviving normalisation, the no-backtracking
+  regression, `jobGroupId`), `src/tests/inbox.test.ts` also for the groups (the 342 + 2 scenario, the 101st job, rules
+  not mixed, filters and paging, no double counting with pairs and intents, notes inside a group, after retry and
+  dismiss, unknown causes, the record filter, the health path never grouping, an unavailable links group, record URLs),
+  `src/tests/observability.test.ts`
   (one `rules` problem per corrupt row; a dropped direction in health, the Inbox count and the polling gauges),
   `src/tests/apiSurface.test.ts` (`GET /api/links` with a pair of a corrupt
-  rule), `src/tests/dashboardInbox.test.ts`, `src/tests/dashboardWriteSafety.test.ts`.
+  rule), `src/tests/dashboardInbox.test.ts` (also the view switch, filters, paging and clamps, the drill-down and its
+  refresh, the record search, the Activity logs jump and the markup), `src/tests/dashboardWriteSafety.test.ts`.
 
 ## 23. The maintenance pause holds work; it never fails or advances it
 
@@ -2493,6 +2540,10 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
   matrix and focuses **Jira transition paths**; its fixed wording says that paths and transition fields apply to the
   Jira issues of Freshworks tickets, not to sub-tasks. Changing one of these templates must update `errorHints.ts` and
   the contract tests in the same change.
+- **Rule:** the Inbox's failed-job groups (§22, JFSHD-172) run `errorHint` on a group's cause, which keeps the template
+  text the hints match: changing a classifier template, the missing-transition message of `jiraTransitions.ts` or the
+  `RecordBusyError` message must update `errorCategoryOf` (`errorClassifier.ts`) and `jobCause` (`inboxCause.ts`) and
+  `src/tests/inboxCause.test.ts` in the same change.
 - **Rule:** a hint is fixed wording; it never repeats provider text (field names, messages, URLs), which the stored
   error may still carry (`GET /api/logs/runs` does not redact URLs, §27), and it never shows a stored configuration
   value such as the `cloudId` (§16, §25).

@@ -1,11 +1,15 @@
 import { pollJobKey, resyncJobKey } from '../../db/database.js';
-import type { AppDatabase, FailedJobRow } from '../../db/database.js';
-import type { HealthReport, InboxDetails, InboxGroup, InboxJob, InboxPollingItem, InboxSummary, LinkState, SyncLink } from '../../types/index.js';
+import type { AppDatabase, FailedJobGroupRow, FailedJobRow } from '../../db/database.js';
+import type {
+  ErrorCategory, HealthReport, InboxDetails, InboxGroup, InboxJob, InboxJobGroup, InboxJobGroupPage, InboxJobGroups, InboxPollingItem, InboxSummary,
+  LinkState, SyncLink
+} from '../../types/index.js';
 import { redactError } from '../http/logSafety.js';
 import { DEFAULT_JOB_TIMEOUT_MS } from '../queue/queueWorker.js';
 import { linkState } from '../sync/linkSnapshots.js';
 import { connectionReader, freshTicketUrl, jiraIssueUrl, linkRow } from '../sync/linkRow.js';
 import { isPollingMonitored, isQueueStale } from './healthReport.js';
+import { jobCause } from './inboxCause.js';
 
 /**
  * Side-effect reservations and unresolved creation intents younger than this are still in flight: the job watchdog
@@ -23,6 +27,22 @@ const KEY_MISSING_MESSAGE = 'SETTINGS_ENCRYPTION_KEY is not set: stored credenti
 
 /** Called for a group that could not be evaluated; the error never reaches the response. */
 export type InboxErrorHandler = (group: InboxGroup, error: unknown) => void;
+
+/** Filters and page of the job groups (GET /api/inbox?view=groups). */
+export interface InboxJobGroupQuery {
+  integrationId?: string;
+  direction?: string;
+  category?: ErrorCategory;
+  limit: number;
+  offset: number;
+}
+
+/** Page of one job group (GET /api/inbox/job-groups/:id); `record` keeps the jobs of one Jira issue or Freshworks ticket. */
+export interface InboxJobGroupPageQuery {
+  record?: { jiraKey: string } | { freshTicketId: number };
+  limit: number;
+  offset: number;
+}
 
 /** An intent or a pair: it owns the FAILED jobs of its queue dedup keys. */
 interface Owner { keys: string[] }
@@ -51,7 +71,7 @@ function retryNote(job: FailedJobRow, ruleExists: boolean, invalidRule: boolean,
  * `report`: buildHealthReport at the same `nowMs`, called without an await in between, with a status other than 'error'.
  */
 export function inboxSummary(db: AppDatabase, report: HealthReport, nowMs: number, onError?: InboxErrorHandler): InboxSummary {
-  const { total, counts, unavailable } = collect(db, report, nowMs, onError, false);
+  const { total, counts, unavailable } = collect(db, report, nowMs, onError, false).details;
   return { total, counts, unavailable };
 }
 
@@ -61,10 +81,78 @@ export function inboxSummary(db: AppDatabase, report: HealthReport, nowMs: numbe
  * and counts 0; the FAILED jobs of its intents or pairs then count as standalone jobs, so each FAILED job counts once.
  */
 export function inboxDetails(db: AppDatabase, report: HealthReport, nowMs: number, onError?: InboxErrorHandler): InboxDetails {
-  return collect(db, report, nowMs, onError, true);
+  return collect(db, report, nowMs, onError, true).details;
 }
 
-function collect(db: AppDatabase, report: HealthReport, nowMs: number, onError: InboxErrorHandler | undefined, rows: boolean): InboxDetails {
+/**
+ * inboxDetails with `jobGroups`: the standalone FAILED jobs (those `counts.jobs` counts, from the same evaluation)
+ * grouped by rule, direction, category and cause, filtered and paged. Only on request, never in the health report: it
+ * reads every standalone FAILED job. Grouping that throws gives `jobGroups: null` and leaves the counts as they are;
+ * `onGroupingError` gets that error. While the `jobs` group is unavailable (it counts 0) nothing is grouped either.
+ */
+export function inboxDetailsWithJobGroups(db: AppDatabase, report: HealthReport, nowMs: number, query: InboxJobGroupQuery,
+  onError?: InboxErrorHandler, onGroupingError?: (error: unknown) => void): InboxDetails {
+  const { details, taken, names } = collect(db, report, nowMs, onError, true);
+  if (details.unavailable.includes('jobs')) {
+    details.jobGroups = null;
+    return details;
+  }
+  try {
+    details.jobGroups = jobGroupsOf(db, taken, names, query);
+  } catch (error) {
+    details.jobGroups = null;
+    onGroupingError?.(error);
+  }
+  return details;
+}
+
+/**
+ * One page of the jobs of a job group, newest first, from the same evaluation as the Inbox: the jobs a counted pair or
+ * creation owns are left out, so the group holds what GET /api/inbox?view=groups counts. `group` is null when no
+ * standalone FAILED job has that group any more.
+ */
+export function inboxJobGroupPage(db: AppDatabase, report: HealthReport, nowMs: number, groupId: string, query: InboxJobGroupPageQuery,
+  onError?: InboxErrorHandler): InboxJobGroupPage {
+  // With rows, as GET /api/inbox: a pair or intent group whose rows cannot be built is unavailable there, and its jobs
+  // must then be standalone here too.
+  const { details, taken, names, job } = collect(db, report, nowMs, onError, true);
+  const [row] = db.listFailedJobGroups(taken, groupId);
+  const page = { checkedAt: details.checkedAt, limit: query.limit, offset: query.offset };
+  if (!row) return { ...page, group: null, total: 0, jobs: [] };
+  const { jobs, total } = db.listFailedJobsInGroup(taken, groupId, query);
+  return { ...page, group: jobGroup(row, names), total, jobs: jobs.map(row => job(row, null)) };
+}
+
+/** Rule name of a job, group, pair or intent: a rule whose configuration cannot be parsed is named by its row. */
+type RuleNames = (integrationId: string | null) => string | null;
+
+function jobGroup(row: FailedJobGroupRow, names: RuleNames): InboxJobGroup {
+  const { category, cause } = jobCause(row.sampleError);
+  return {
+    id: row.groupId, integrationId: row.integrationId, integrationName: names(row.integrationId), direction: row.direction, category, cause,
+    jobs: row.jobs, records: row.records, firstFailedAt: row.firstFailedAt, lastFailedAt: row.lastFailedAt
+  };
+}
+
+/** All groups of the standalone FAILED jobs, then the filtered page: most jobs first, then the latest failure first. */
+function jobGroupsOf(db: AppDatabase, taken: string[], names: RuleNames, query: InboxJobGroupQuery): InboxJobGroups {
+  const groups = db.listFailedJobGroups(taken).map(row => jobGroup(row, names)).filter(group =>
+    (query.integrationId === undefined || group.integrationId === query.integrationId) &&
+    (query.direction === undefined || group.direction === query.direction) &&
+    (query.category === undefined || group.category === query.category));
+  groups.sort((a, b) => b.jobs - a.jobs || binary(b.lastFailedAt, a.lastFailedAt) || binary(a.id, b.id));
+  return {
+    total: groups.length, jobs: groups.reduce((sum, group) => sum + group.jobs, 0), limit: query.limit, offset: query.offset,
+    items: groups.slice(query.offset, query.offset + query.limit)
+  };
+}
+
+/**
+ * Evaluates every group. Besides the details it returns the dedup keys the counted pairs and intents own (`taken`: the
+ * FAILED jobs outside them are the standalone jobs), the rule names and the InboxJob builder.
+ */
+function collect(db: AppDatabase, report: HealthReport, nowMs: number, onError: InboxErrorHandler | undefined, rows: boolean):
+  { details: InboxDetails; taken: string[]; names: RuleNames; job: (job: FailedJobRow, owner: LinkState | null) => InboxJob } {
   const counts: Record<InboxGroup, number> = { system: 0, rules: 0, polling: 0, intents: 0, links: 0, jobs: 0 };
   const items: InboxDetails['items'] = { system: [], rules: [], polling: [], intents: [], links: [], jobs: [] };
   const unavailable: InboxGroup[] = [];
@@ -102,6 +190,7 @@ function collect(db: AppDatabase, report: HealthReport, nowMs: number, onError: 
       takenFailed += failed.get(key) ?? 0;
     }
   };
+  const names: RuleNames = id => (id ? rules.get(id)?.name ?? invalidById.get(id)?.name ?? null : null);
   const inboxJob = (job: FailedJobRow, owner: LinkState | null): InboxJob => {
     const rule = job.integrationId ? rules.get(job.integrationId) : undefined;
     const invalidRule = job.integrationId ? invalidById.get(job.integrationId) : undefined;
@@ -109,7 +198,11 @@ function collect(db: AppDatabase, report: HealthReport, nowMs: number, onError: 
     return {
       id: job.id, type: job.type, attempts: job.attempts, maxAttempts: job.maxAttempts, lastError: redactError(job.lastError),
       updatedAt: job.updatedAt, integrationId: job.integrationId, integrationName: rule?.name ?? invalidRule?.name ?? null, direction: job.direction,
-      jiraKey: job.jiraKey, freshTicketId: job.freshTicketId, retryable: note === null, note
+      jiraKey: job.jiraKey, freshTicketId: job.freshTicketId,
+      // A rule whose configuration cannot be parsed has no connections here: no URL.
+      jiraUrl: job.jiraKey ? jiraIssueUrl(connection(rule?.jiraConnectionId), job.jiraKey) : null,
+      freshUrl: job.freshTicketId ? freshTicketUrl(connection(rule?.freshConnectionId), job.freshTicketId) : null,
+      retryable: note === null, note
     };
   };
   /** Reads the newest FAILED jobs of the listed owners in one query; returns the jobs part of one owner's row. */
@@ -242,5 +335,5 @@ function collect(db: AppDatabase, report: HealthReport, nowMs: number, onError: 
 
   unavailable.sort((a, b) => GROUPS.indexOf(a) - GROUPS.indexOf(b));
   const total = GROUPS.reduce((sum, group) => sum + counts[group], 0);
-  return { total, counts, unavailable, checkedAt: report.checkedAt, items };
+  return { details: { total, counts, unavailable, checkedAt: report.checkedAt, items }, taken: [...taken], names, job: inboxJob };
 }
