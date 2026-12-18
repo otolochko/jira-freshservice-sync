@@ -2051,7 +2051,8 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
   that `counts.jobs` comes from, so each `FAILED` job counts once, without filters the groups' `jobs` add up to
   `counts.jobs`, and switching views changes neither the counts nor the badge. A job a counted pair or intent owns stays
   under it. A new owner kind (a new way a job is counted elsewhere) must be excluded from the groups the same way, by
-  adding its keys to the same set.
+  adding its keys to the same set. While the `jobs` group itself is unavailable (it counts 0), nothing is grouped
+  (`jobGroups: null`) and the Failed jobs card shows only `Could not be checked; see the server log`.
 - **Rule:** a cause never merges different texts beyond the listed identifiers and never puts unrelated failures into a
   shared bucket. `jobCause` (`src/services/health/inboxCause.ts`) takes the text through `redactError` and
   `redactMarkers`, collapses whitespace runs, applies the template rules (a 429 loses ` Retrying in Ns.`; `No Jira

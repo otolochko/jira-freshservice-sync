@@ -87,12 +87,16 @@ export function inboxDetails(db: AppDatabase, report: HealthReport, nowMs: numbe
 /**
  * inboxDetails with `jobGroups`: the standalone FAILED jobs (those `counts.jobs` counts, from the same evaluation)
  * grouped by rule, direction, category and cause, filtered and paged. Only on request, never in the health report: it
- * reads every standalone FAILED job. Grouping that throws gives `jobGroups: null` and leaves the counts as they are.
- * `onGroupingError` gets that error.
+ * reads every standalone FAILED job. Grouping that throws gives `jobGroups: null` and leaves the counts as they are;
+ * `onGroupingError` gets that error. While the `jobs` group is unavailable (it counts 0) nothing is grouped either.
  */
 export function inboxDetailsWithJobGroups(db: AppDatabase, report: HealthReport, nowMs: number, query: InboxJobGroupQuery,
   onError?: InboxErrorHandler, onGroupingError?: (error: unknown) => void): InboxDetails {
   const { details, taken, names } = collect(db, report, nowMs, onError, true);
+  if (details.unavailable.includes('jobs')) {
+    details.jobGroups = null;
+    return details;
+  }
   try {
     details.jobGroups = jobGroupsOf(db, taken, names, query);
   } catch (error) {

@@ -1359,7 +1359,7 @@ test('the group rows and the drill-down use the texts of the design', () => {
   assert.match(jobsSection, /x-text="'first ' \+ queueDate\(group\.firstFailedAt\)"/);
   assert.match(jobsSection, /errorHintsFor\(group\.cause, group\.integrationId\)/);
   assert.match(jobsSection, /openErrorHint\(hint, group\.integrationId\)/);
-  assert.match(jobsSection, /x-show="group\.integrationId &amp;&amp; !inboxGroupHasHintAction\(group\)" @click="openInboxRule\(group\.integrationId\)"/);
+  assert.match(jobsSection, /x-show="group\.integrationId &amp;&amp; group\.integrationName &amp;&amp; !inboxGroupHasHintAction\(group\)" @click="openInboxRule\(group\.integrationId\)"/);
   assert.equal((jobsSection.match(/<template x-for="group in /g) || []).length, 1);
 });
 
@@ -1534,4 +1534,47 @@ test('the group controls the focus moves to exist, and the record message sits u
   assert.doesNotMatch(jobsSection, /@click="closeInboxGroup\(\)"/);
   assert.match(jobsSection, /<\/form>\s*<p x-show="inboxGroupRecordError" role="alert" class="text-rose-300 break-words" x-text="inboxGroupRecordError"><\/p>/);
   assert.match(jobsSection, /inboxGroupsState === 'failed'[^>]*role="alert"[^>]*>\s*<span>The failed job groups could not be loaded<\/span>\s*<button type="button" @click="fetchInbox\(\)"/);
+});
+
+test('while the Failed jobs group cannot be checked, the card shows only that message and the open group is not reloaded', async () => {
+  const d = groupsDashboard(url => (url.startsWith('/api/inbox/job-groups/') ? jsonRes(groupPage())
+    : jsonRes(details({ counts: { ...counts, jobs: 0 }, unavailable: ['jobs'], jobGroups: null }))));
+  d.app.inboxGroupId = 'g1';
+  await d.app.fetchInbox();
+  await settle();
+  assert.equal(d.app.inboxJobsChecked, false);
+  assert.deepEqual(d.urls, ['/api/inbox?view=groups&limit=50&offset=0'], 'no group request');
+  d.context.apiRequest = async (url: string) => { d.urls.push(url); return url.startsWith('/api/inbox/job-groups/') ? jsonRes(groupPage()) : jsonRes(details({ jobGroups: jobGroups([cause()]) })); };
+  await d.app.fetchInbox();
+  await settle();
+  assert.equal(d.app.inboxJobsChecked, true);
+  assert.equal(d.urls.at(-1), '/api/inbox/job-groups/g1?limit=50&offset=0', 'reloaded once it can be checked');
+
+  // The By cause block, the job rows and the group pager all wait for the jobs group.
+  assert.match(jobsSection, /<div x-show="inboxJobsView === 'groups' &amp;&amp; inboxJobsChecked"/);
+  assert.match(jobsSection, /<ul x-show="inboxJobsChecked &amp;&amp; \(inboxJobsView === 'list' \|\| !!inboxGroupId\)"/);
+  assert.match(jobsSection, /<div x-show="inboxJobsChecked &amp;&amp; !!inboxGroupId &amp;&amp; inboxGroupJobsRangeLabel"/);
+});
+
+test('Edit rule is offered only for a group whose rule still exists', () => {
+  assert.match(jobsSection, /x-show="group\.integrationId &amp;&amp; group\.integrationName &amp;&amp; !inboxGroupHasHintAction\(group\)" @click="openInboxRule\(group\.integrationId\)"/);
+});
+
+test('a range label is empty while the shown offset is past a total that shrank, never inverted', async () => {
+  const { app } = dashboard();
+  app.inbox = details({ jobGroups: jobGroups([], { total: 40, offset: 50 }) });
+  app.inboxGroupsOffset = 50;
+  assert.equal(app.inboxGroupsRangeLabel, '');
+  app.inboxGroupsOffset = 0;
+  assert.equal(app.inboxGroupsRangeLabel, '1–40 of 40');
+  app.inboxGroupPage = groupPage({ total: 40, offset: 50, jobs: [] });
+  app.inboxGroupJobsOffset = 50;
+  assert.equal(app.inboxGroupJobsRangeLabel, '');
+  app.inboxGroupJobsOffset = 0;
+  assert.equal(app.inboxGroupJobsRangeLabel, '1–40 of 40');
+});
+
+test('the groups empty state follows the total, not the page: no "nothing to group" while the offset is past a shrunken total', () => {
+  assert.match(jobsSection, /<p x-show="!inboxGroupId &amp;&amp; inboxGroupsState === 'ready' &amp;&amp; inbox\.jobGroups\.total === 0" class="text-slate-400" x-text="inboxGroupFiltersActive \? 'No groups match the filters' : 'No failed jobs to group'"><\/p>/);
+  assert.doesNotMatch(jobsSection, /inboxGroups\.length === 0/);
 });

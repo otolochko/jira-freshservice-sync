@@ -122,7 +122,8 @@ export function inboxPart(api: ApiClient) {
         this.inboxError = false;
         const groups = grouped ? data.jobGroups : null;
         if (groups && !groups.items.length && groups.total > 0 && this.inboxGroupsOffset > 0) clampTo = lastPageOffset(groups.total, this.inboxGroupsPageSize);
-        else if (grouped && this.inboxGroupId) void this.fetchInboxGroup();
+        // The open group is hidden while the jobs group cannot be checked; it reloads once it can.
+        else if (grouped && this.inboxGroupId && this.inboxJobsChecked) void this.fetchInboxGroup();
       } catch (e) {
         if (seq !== this.inboxSeq) return;
         this.inboxError = true;
@@ -194,6 +195,11 @@ export function inboxPart(api: ApiClient) {
       return INBOX_CATEGORIES.find(c => c.id === category)?.label ?? category;
     },
 
+    /** The jobs group could be evaluated: while it cannot ("Could not be checked"), the card shows nothing else. */
+    get inboxJobsChecked(): boolean {
+      return !this.inbox?.unavailable.includes('jobs');
+    },
+
     /**
      * The group list of the By cause view: 'loading' until the answer has it, 'failed' when that load failed and nothing
      * is in flight, 'unavailable' when the server could not group.
@@ -242,7 +248,8 @@ export function inboxPart(api: ApiClient) {
     /** '1–50 of 342' groups; empty when there are none. */
     get inboxGroupsRangeLabel(): string {
       const total = this.inbox?.jobGroups?.total ?? 0;
-      if (!total) return '';
+      // The total can shrink below the shown offset until the clamped load arrives.
+      if (this.inboxGroupsOffset >= total) return '';
       const from = this.inboxGroupsOffset + 1;
       const to = Math.min(this.inboxGroupsOffset + this.inboxGroupsPageSize, total);
       return `${from.toLocaleString()}–${to.toLocaleString()} of ${total.toLocaleString()}`;
@@ -351,7 +358,7 @@ export function inboxPart(api: ApiClient) {
     /** '1–50 of 342' jobs of the open group (the ones matching the record search); empty when there are none. */
     get inboxGroupJobsRangeLabel(): string {
       const total = this.inboxGroupPage?.total ?? 0;
-      if (!total) return '';
+      if (this.inboxGroupJobsOffset >= total) return '';
       const from = this.inboxGroupJobsOffset + 1;
       const to = Math.min(this.inboxGroupJobsOffset + this.inboxGroupJobsPageSize, total);
       return `${from.toLocaleString()}–${to.toLocaleString()} of ${total.toLocaleString()}`;

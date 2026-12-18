@@ -793,6 +793,22 @@ test('the health path never groups: it works while grouping fails, and a groupin
   db.close();
 });
 
+test('job groups: while the jobs group itself is unavailable nothing is grouped and the counts stay as listed', () => {
+  const db = setup();
+  failedPoll(db, 'x1', 10, FIELD_A, { direction: 'FRESH_TO_JIRA', freshTicketId: 1 });
+  let calls = 0;
+  db.listFailedJobGroups = () => { calls++; return []; };
+  db.listFailedJobsExcept = () => { throw new Error('jobs down'); };
+  const { report, details } = evaluate(db);
+  const withGroups = inboxDetailsWithJobGroups(db, report, NOW, FIRST_PAGE);
+  assert.deepEqual(withGroups.unavailable, ['jobs']);
+  assert.equal(withGroups.counts.jobs, 0);
+  assert.equal(withGroups.total, details.total);
+  assert.equal(withGroups.jobGroups, null);
+  assert.equal(calls, 0, 'no grouping pass');
+  db.close();
+});
+
 test('job groups: when the links group is unavailable its pairs\' failed jobs are standalone and the sum still equals the jobs count', () => {
   const db = setup();
   addLink(db, 'review', 'SD-1', 1, { creationRecoveryNeedsReview: true });
