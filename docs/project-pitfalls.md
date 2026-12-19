@@ -2372,7 +2372,8 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
   `server` each start from `deps`. `css` copies `tailwind.config.cjs`, `public` and `src/web` (the Tailwind `content`
   paths); `web` copies `scripts/build-web.mjs`, `src/types`, `src/services/sync/scheduleHelper.ts` (the operating
   schedule check the rule editor's preview imports, §37), `src/services/sync/fieldMapping.ts` (the field
-  classification the editor's warnings import, §43) and `src/web`; `server` copies the tsconfigs and the src
+  classification the editor's warnings import, §43), `src/services/config/ruleOrganization.ts` (the folder and tag
+  normalization the Sync rules page imports, §47) and `src/web`; `server` copies the tsconfigs and the src
   entries `tsconfig.build.json` compiles, one by one: `src/server.ts`, `src/types`, `src/db`, `src/routes`,
   `src/services`, `src/cli` (so a `src/web` or test edit never reruns `tsc`). The runtime image copies `node_modules` first and
   `dist` last. When a build step gains an input (a new Tailwind `content` path, a file `build-web.mjs` reads, a folder
@@ -3986,7 +3987,8 @@ behaviour: docs/configuration.md §3.15; dashboard: docs/ui-design.md and §19 a
   folder name is trimmed with runs of white space as one space, keeps its letter case, has 1–64 characters and is unique
   without regard to case (`rule_folders.name_key`); a tag is normalized the same way and lower-cased, has 1–32
   characters and no comma, and a rule has each tag once, sorted by code point, at most 20. The dashboard imports these
-  functions; never write a second copy.
+  functions; never write a second copy. The Dockerfile's `web` stage copies this one file (§26), so it imports nothing
+  but types from `src/types`; a new import from elsewhere under `src` breaks the image build.
 - **Rule (files name folders; a missing key keeps):** the export writes `organization: { folder: <name> | null, tags }`
   for every rule. Import sets it, finding a folder by name without regard to case or creating it; a file without
   `organization` imports the rule without folder and tags. Apply with `organization` sets exactly that, creating a
