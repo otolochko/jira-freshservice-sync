@@ -894,3 +894,277 @@ test('a save refused inside the apply transaction rolls back every rule of the f
     assert.deepEqual(audit.entries.map((entry: any) => [entry.outcome, entry.summary]), [[409, { count: 2, create: 1, update: 1, unchanged: 0, refused: ['new'] }]]);
   } finally { await f.close(); }
 });
+
+// --- Folders and tags of the Sync rules page in export, import and apply (JFSHD-179) ---
+
+const orgOf = (f: Fixture, id: string) => f.db.getRuleOrganization(id)!;
+const folderNames = (f: Fixture) => f.db.listRuleFolders().map(folder => folder.name);
+const setOrganization = (f: Fixture, id: string, folder: string | null, tags: string[]) =>
+  f.db.setRuleOrganization(id, { folderId: folder ? f.db.ensureRuleFolder(folder).id : null, tags });
+
+test('export carries each rule\'s folder name and tags after the connection names, none as {folder: null, tags: []}, also for the single-rule export (JFSHD-179)', async () => {
+  const f = await fixture();
+  try {
+    const connections = { jiraConnectionId: addJiraConnection(f.db, { name: 'Jira Prod' }), freshConnectionId: addFreshConnection(f.db, { name: 'Fresh Prod' }) };
+    const organized = (await savePost(f, { ...minimal, name: 'Organized', slug: 'organized', ...connections })).json().integration.id;
+    const loose = (await savePost(f, { ...minimal, name: 'Loose', enabled: false })).json().integration.id;
+    setOrganization(f, organized, 'Customers', ['eu', 'prod']);
+    f.db.ensureRuleFolder('Empty');
+
+    const file = (await f.app.inject({ url: '/api/integrations/export', headers: admin })).json();
+    const exported = file.integrations.find((r: any) => r.name === 'Organized');
+    assert.deepEqual(exported.organization, { folder: 'Customers', tags: ['eu', 'prod'] });
+    assert.deepEqual(file.integrations.find((r: any) => r.name === 'Loose').organization, { folder: null, tags: [] }, 'always written');
+    const keys = Object.keys(exported);
+    assert.ok(keys.indexOf('organization') > keys.indexOf('freshConnectionName'), 'after the connection names');
+    assert.equal(keys[keys.length - 1], 'organization');
+    // The folder travels by name: no folder id, and an empty folder is not exported.
+    assert.doesNotMatch(JSON.stringify(file), new RegExp(f.db.findRuleFolderByName('Customers')!.id));
+    assert.doesNotMatch(JSON.stringify(file), /Empty/);
+
+    const single = (await f.app.inject({ url: `/api/integrations/${organized}/export`, headers: admin })).json();
+    assert.deepEqual(single.integrations, [exported]);
+    const singleLoose = (await f.app.inject({ url: `/api/integrations/${loose}/export`, headers: admin })).json();
+    assert.deepEqual(singleLoose.integrations[0].organization, { folder: null, tags: [] });
+  } finally { await f.close(); }
+});
+
+test('import with organization creates a missing folder, reuses one case-insensitively and normalizes the tags (JFSHD-179)', async () => {
+  const f = await fixture();
+  try {
+    f.db.createRuleFolder('Existing');
+    const file = envelope([
+      { ...minimal, name: 'A', organization: { folder: 'existing', tags: ['Prod', ' prod ', 'Team  A'] } },
+      { ...minimal, name: 'B', organization: { folder: '  Brand   New ', tags: [] } },
+      { ...minimal, name: 'C', organization: { folder: 'BRAND NEW', tags: ['x'] } },
+      { ...minimal, name: 'D', organization: { folder: '   ', tags: ['only-tags'] } },
+      { ...minimal, name: 'E', organization: {} }
+    ]);
+    const res = await importPost(f, file);
+    assert.equal(res.statusCode, 200, res.body);
+    const idOf = (name: string) => f.db.getAllIntegrations().find(rule => rule.name === name)!.id;
+    assert.deepEqual(folderNames(f).sort(), ['Brand New', 'Existing'], 'one new folder, the existing one reused');
+    const existing = f.db.findRuleFolderByName('Existing')!;
+    const brandNew = f.db.findRuleFolderByName('brand new')!;
+    assert.deepEqual(orgOf(f, idOf('A')), { folderId: existing.id, tags: ['prod', 'team a'] });
+    assert.deepEqual(orgOf(f, idOf('B')), { folderId: brandNew.id, tags: [] });
+    assert.deepEqual(orgOf(f, idOf('C')), { folderId: brandNew.id, tags: ['x'] });
+    assert.deepEqual(orgOf(f, idOf('D')), { folderId: null, tags: ['only-tags'] }, 'a blank folder is none');
+    assert.deepEqual(orgOf(f, idOf('E')), { folderId: null, tags: [] });
+    // The imported rules themselves hold no organization and are written as always.
+    assert.ok(f.db.getAllIntegrations().every(rule => !('organization' in rule) && rule.enabled === false));
+    assert.equal(f.db.currentRuleVersion(idOf('A')), 1);
+  } finally { await f.close(); }
+});
+
+test('import without organization (an older file) imports the rule with no folder and no tags; a malformed organization is refused and saves nothing (JFSHD-179)', async () => {
+  const f = await fixture();
+  try {
+    const res = await importPost(f, envelope([{ ...minimal, name: 'Old file' }]));
+    assert.equal(res.statusCode, 200, res.body);
+    const id = res.json().integrations[0].id;
+    assert.deepEqual(orgOf(f, id), { folderId: null, tags: [] });
+    assert.deepEqual(folderNames(f), []);
+
+    const before = storedCounts(f);
+    for (const organization of [{ folder: 'x'.repeat(65), tags: [] }, { folder: 'A', tags: ['a,b'] }, { folder: 'A', tags: Array.from({ length: 21 }, (_, i) => `t${i}`) }, 'nope']) {
+      const bad = await importPost(f, envelope([{ ...minimal, name: 'Fine' }, { ...minimal, name: 'Bad', organization }]));
+      assert.equal(bad.statusCode, 400, JSON.stringify(organization));
+    }
+    assert.deepEqual(storedCounts(f), before);
+    assert.deepEqual(folderNames(f), [], 'a refused file creates no folder');
+  } finally { await f.close(); }
+});
+
+test('apply with organization creates a missing folder, sets the tags, and folder null with tags [] clears them; the dry run lists the changes and saves nothing (JFSHD-179)', async () => {
+  const f = await fixture();
+  try {
+    const item = { ...minimal, name: 'Desk', slug: 'desk' };
+    const created = envelope([{ ...item, organization: { folder: 'Customers', tags: ['Prod', 'eu'] } }]);
+    const dryCreate = await applyPost(f, created, true);
+    assert.equal(dryCreate.statusCode, 200, dryCreate.body);
+    assert.deepEqual(dryCreate.json().results, [{ slug: 'desk', name: 'Desk', action: 'create', integrationId: null, changes: [] }], 'a create lists no changes');
+    assert.deepEqual([folderNames(f), storedCounts(f)], [[], { rules: 0, revisions: 0 }], 'a dry run creates no folder');
+
+    const first = await applyPost(f, created);
+    assert.equal(first.statusCode, 200, first.body);
+    assert.deepEqual(first.json().results[0].changes, []);
+    const id = f.db.findIntegrationBySlug('desk')!.id;
+    assert.deepEqual(folderNames(f), ['Customers']);
+    assert.deepEqual(orgOf(f, id), { folderId: f.db.findRuleFolderByName('Customers')!.id, tags: ['eu', 'prod'] });
+    assert.deepEqual(first.json().results[0].version, 1);
+
+    // Another folder and other tags: the two changes, with what was added and removed.
+    const moved = envelope([{ ...item, organization: { folder: 'Internal', tags: ['prod', 'beta'] } }]);
+    const dry = await applyPost(f, moved, true);
+    assert.equal(dry.statusCode, 200, dry.body);
+    assert.deepEqual(dry.json().summary, { create: 0, update: 1, unchanged: 0 });
+    assert.deepEqual(dry.json().results[0].changes, [
+      { field: 'organization.folder', label: 'Folder', before: 'Customers', after: 'Internal' },
+      { field: 'organization.tags', label: 'Rule tags', before: ['eu', 'prod'], after: ['beta', 'prod'], added: ['beta'], removed: ['eu'] }
+    ]);
+    assert.deepEqual(folderNames(f), ['Customers'], 'the dry run did not create the folder');
+    assert.deepEqual(orgOf(f, id).tags, ['eu', 'prod']);
+
+    const applied = await applyPost(f, moved);
+    assert.equal(applied.statusCode, 200, applied.body);
+    assert.deepEqual(folderNames(f), ['Customers', 'Internal']);
+    assert.deepEqual(orgOf(f, id), { folderId: f.db.findRuleFolderByName('Internal')!.id, tags: ['beta', 'prod'] });
+
+    // Clearing: folder null and no tags. The folders stay.
+    const clear = await applyPost(f, envelope([{ ...item, organization: { folder: null, tags: [] } }]));
+    assert.equal(clear.statusCode, 200, clear.body);
+    assert.equal(clear.json().results[0].action, 'update');
+    assert.deepEqual(clear.json().results[0].changes.map((change: any) => [change.field, change.after]), [['organization.folder', null], ['organization.tags', []]]);
+    assert.deepEqual(orgOf(f, id), { folderId: null, tags: [] });
+    assert.deepEqual(folderNames(f), ['Customers', 'Internal']);
+    // A missing folder or tags key in `organization` is none.
+    setOrganization(f, id, 'Internal', ['x']);
+    assert.equal((await applyPost(f, envelope([{ ...item, organization: {} }]))).statusCode, 200);
+    assert.deepEqual(orgOf(f, id), { folderId: null, tags: [] });
+  } finally { await f.close(); }
+});
+
+test('apply without organization (an older file) keeps the stored folder and tags, and its action follows the settings alone (JFSHD-179)', async () => {
+  const f = await fixture();
+  try {
+    const item = { ...minimal, name: 'Desk', slug: 'desk' };
+    assert.equal((await applyPost(f, envelope([item]))).statusCode, 200);
+    const id = f.db.findIntegrationBySlug('desk')!.id;
+    setOrganization(f, id, 'Customers', ['a', 'b']);
+    const stored = orgOf(f, id);
+
+    const same = await applyPost(f, envelope([item]), true);
+    assert.deepEqual(same.json().results.map((r: any) => [r.action, r.changes]), [['unchanged', []]]);
+    const unchanged = await applyPost(f, envelope([item]));
+    assert.equal(unchanged.statusCode, 200, unchanged.body);
+    assert.deepEqual(orgOf(f, id), stored);
+
+    const renamed = await applyPost(f, envelope([{ ...item, name: 'Desk 2' }]));
+    assert.equal(renamed.statusCode, 200, renamed.body);
+    assert.deepEqual(renamed.json().results[0].changes.map((change: any) => change.field), ['name'], 'no organization change is reported');
+    assert.equal(renamed.json().results[0].action, 'update');
+    assert.deepEqual(orgOf(f, id), stored, 'an update of the settings keeps the stored folder and tags');
+    assert.equal(f.db.currentRuleVersion(id), 2);
+  } finally { await f.close(); }
+});
+
+test('an update that changes only the folder or tags is an update with no revision and no save guard, where a settings change is refused (JFSHD-179)', async () => {
+  const f = await fixture();
+  try {
+    const ids = { jiraConnectionId: addJiraConnection(f.db, { name: 'Jira Prod' }), freshConnectionId: addFreshConnection(f.db, { name: 'Fresh Prod' }) };
+    const created = await savePost(f, { ...minimal, name: 'Desk', slug: 'desk', ...ids });
+    assert.equal(created.json().integration.enabled, true);
+    const id = created.json().integration.id as string;
+    rawDb(f).prepare("UPDATE integrations SET updated_at = '2020-01-01 00:00:00' WHERE id = ?").run(id);
+    // The save guard of an enabled rule reads its connections: this one cannot be read now.
+    rawDb(f).prepare('UPDATE connections SET config = ? WHERE id = ?').run('{SECRET-CONFIG-TEXT', ids.freshConnectionId);
+    const stored = f.db.getIntegration(id)!;
+    const item = { ...minimal, name: 'Desk', slug: 'desk' };
+
+    // A settings change is refused by the guard.
+    await expectApplyRefused(f, envelope([{ ...item, name: 'Desk renamed' }]), { desk: /^The rule cannot be saved enabled: Freshworks connection/ });
+
+    // Only the organization differs: not refused, nothing written to the rule.
+    const file = envelope([{ ...item, organization: { folder: 'Customers', tags: ['Prod'] } }]);
+    for (const dryRun of [true, false]) {
+      const res = await applyPost(f, file, dryRun);
+      assert.equal(res.statusCode, 200, res.body);
+      assert.deepEqual(res.json().summary, { create: 0, update: 1, unchanged: 0 });
+      const [result] = res.json().results;
+      assert.deepEqual([result.slug, result.action, result.integrationId, result.error], ['desk', 'update', id, undefined]);
+      assert.deepEqual(result.changes.map((change: any) => change.field), ['organization.folder', 'organization.tags']);
+      if (!dryRun) assert.equal(result.version, 1, 'the current version, no new revision');
+      assert.doesNotMatch(res.body, /SECRET-CONFIG-TEXT/);
+    }
+    assert.deepEqual(orgOf(f, id), { folderId: f.db.findRuleFolderByName('Customers')!.id, tags: ['prod'] });
+    assert.equal(f.db.currentRuleVersion(id), 1);
+    assert.equal(f.db.getIntegrationRevision(id, 2), null);
+    assert.deepEqual(f.db.getIntegration(id), stored, 'the rule, updated_at included, is untouched');
+    assert.equal(f.db.getIntegration(id)!.updatedAt, '2020-01-01 00:00:00');
+    // Applied again: now unchanged.
+    assert.deepEqual((await applyPost(f, file)).json().summary, { create: 0, update: 0, unchanged: 1 });
+  } finally { await f.close(); }
+});
+
+test('a folder name that differs only in letter case is no change, and apply keeps the stored name (JFSHD-179)', async () => {
+  const f = await fixture();
+  try {
+    const item = { ...minimal, name: 'Desk', slug: 'desk' };
+    assert.equal((await applyPost(f, envelope([item]))).statusCode, 200);
+    const id = f.db.findIntegrationBySlug('desk')!.id;
+    setOrganization(f, id, 'Acme Corp', ['a']);
+    const folder = f.db.findRuleFolderByName('Acme Corp')!;
+
+    for (const name of ['ACME CORP', 'acme corp', ' Acme   Corp ']) {
+      const file = envelope([{ ...item, organization: { folder: name, tags: ['a'] } }]);
+      for (const dryRun of [true, false]) {
+        const res = await applyPost(f, file, dryRun);
+        assert.equal(res.statusCode, 200, res.body);
+        assert.deepEqual(res.json().results.map((r: any) => [r.action, r.changes]), [['unchanged', []]], name);
+      }
+    }
+    assert.deepEqual(f.db.listRuleFolders(), [folder], 'no folder was created or renamed');
+    assert.deepEqual(orgOf(f, id), { folderId: folder.id, tags: ['a'] });
+
+    // A creation with the same name in another case joins the existing folder.
+    const other = await applyPost(f, envelope([{ ...minimal, name: 'Other', slug: 'other', organization: { folder: 'ACME CORP', tags: [] } }]));
+    assert.equal(other.statusCode, 200, other.body);
+    assert.deepEqual(f.db.listRuleFolders(), [folder]);
+    assert.equal(orgOf(f, f.db.findIntegrationBySlug('other')!.id).folderId, folder.id);
+  } finally { await f.close(); }
+});
+
+test('an export applied to the instance it came from reports every rule unchanged, organization included, and writes nothing (JFSHD-179)', async () => {
+  const f = await fixture();
+  try {
+    const connections = addConnections(f.db);
+    for (const [slug, folder, tags] of [['one', 'Customers', ['prod', 'eu']], ['two', 'Customers', []], ['three', null, ['solo']], ['four', null, []]] as const) {
+      const res = await savePost(f, { ...minimal, name: slug, slug, ...connections });
+      assert.equal(res.statusCode, 200, res.body);
+      setOrganization(f, res.json().integration.id, folder, [...tags]);
+    }
+    const before = { counts: storedCounts(f), rules: f.db.getAllIntegrations(), folders: f.db.listRuleFolders(), organization: [...f.db.listRuleOrganization()] };
+    const file = (await f.app.inject({ url: '/api/integrations/export', headers: admin })).json();
+    assert.equal(file.integrations.length, 4);
+    for (const dryRun of [true, false]) {
+      const res = await applyPost(f, file, dryRun);
+      assert.equal(res.statusCode, 200, res.body);
+      assert.deepEqual(res.json().summary, { create: 0, update: 0, unchanged: 4 });
+      assert.ok(res.json().results.every((r: any) => r.action === 'unchanged' && r.changes.length === 0), JSON.stringify(res.json().results));
+    }
+    assert.deepEqual({ counts: storedCounts(f), rules: f.db.getAllIntegrations(), folders: f.db.listRuleFolders(), organization: [...f.db.listRuleOrganization()] }, before);
+  } finally { await f.close(); }
+});
+
+test('a refused apply creates no folder, also when the refusal comes inside the transaction (JFSHD-179)', async t => {
+  const f = await fixture();
+  try {
+    addJiraConnection(f.db, { name: 'Jira Prod' });
+    assert.equal((await savePost(f, { ...minimal, name: 'Desk', slug: 'desk', enabled: false })).statusCode, 200);
+    const before = storedCounts(f);
+    const withFolder = (slug: string, folder: string, extra: Record<string, unknown> = {}) =>
+      ({ ...minimal, name: slug, slug, organization: { folder, tags: ['t'] }, ...extra });
+
+    // Refused by the plan: a connection that does not exist. The file's folders are not created.
+    await expectApplyRefused(f, envelope([withFolder('new-a', 'Plan Folder'), withFolder('new-b', 'Plan Folder 2', { jiraConnectionName: 'Missing' })]), {
+      'new-b': 'No Jira connection is named "Missing"'
+    });
+    assert.deepEqual(folderNames(f), []);
+
+    // Refused inside the transaction: the first rule is saved and its folder created before the second save throws.
+    let calls = 0;
+    const save = f.db.saveIntegration.bind(f.db);
+    t.mock.method(f.db, 'saveIntegration', (rule: IntegrationRule, revision?: RevisionContext) => {
+      if (++calls === 2) throw new LegacyLinkConflictError();
+      return save(rule, revision);
+    });
+    const res = await applyPost(f, envelope([withFolder('desk', 'Rolled Back Folder', { name: 'Desk renamed' }), withFolder('new', 'Another Folder')]));
+    assert.equal(res.statusCode, 409, res.body);
+    assert.equal(calls, 2);
+    assert.deepEqual(storedCounts(f), before);
+    assert.deepEqual(folderNames(f), [], 'the folders created before the refusal were rolled back');
+    assert.deepEqual(orgOf(f, f.db.findIntegrationBySlug('desk')!.id), { folderId: null, tags: [] });
+    assert.equal(f.db.findIntegrationBySlug('new'), null);
+  } finally { await f.close(); }
+});

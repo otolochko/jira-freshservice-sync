@@ -114,6 +114,10 @@ export function topologyPart() {
     ruleStateFilter: 'all' as RuleStateFilter,
     ruleDirectionFilter: '' as '' | SyncDirection,
     ruleConnectionFilter: '',
+    /** The folder filter: '' for all rules, 'none' for rules without a folder, else a folder id (not kept between visits, like the others). */
+    ruleFolderFilter: '',
+    /** The tag filter: '' for all rules, else a tag (JFSHD-179). */
+    ruleTagFilter: '',
     /** The layout element id (`rule:`, `site:`, `conn:`, `end:`) the map has selected; '' for none. */
     topologySelectedId: '',
     topologyZoom: 1,
@@ -135,18 +139,26 @@ export function topologyPart() {
       void this.$nextTick(() => this.$refs.rulesViewList?.focus());
     },
 
-    /** The rules the four filters keep, in the list's order. */
+    /** The rules the filters keep, in the list's order. */
     get filteredIntegrations(): IntegrationRule[] {
       const needle = this.ruleSearch.trim().toLowerCase();
       const state = this.ruleStateFilter;
       const direction = this.ruleDirectionFilter;
       const connection = this.ruleConnectionFilter;
+      const folder = this.ruleFolderFilter;
+      const tag = this.ruleTagFilter;
       return this.integrations.filter((rule): boolean => {
         if (direction && rule.direction !== direction) return false;
         if (connection && rule.jiraConnectionId !== connection && rule.freshConnectionId !== connection) return false;
         if (state === 'enabled' && !rule.enabled) return false;
         if (state === 'disabled' && rule.enabled) return false;
         if (state === 'attention' && this.ruleStateOf(rule).priority > 1) return false;
+        if (folder || tag) {
+          const organization = this.ruleOrganizationOf(rule.id);
+          if (folder === 'none' && organization.folderId && this.folderNameOf(organization.folderId)) return false;
+          if (folder && folder !== 'none' && organization.folderId !== folder) return false;
+          if (tag && !organization.tags.includes(tag)) return false;
+        }
         if (!needle) return true;
         return [
           rule.name, rule.slug ?? '', rule.jiraProjectKey,
@@ -158,7 +170,8 @@ export function topologyPart() {
     },
 
     get ruleFiltersActive(): boolean {
-      return this.ruleSearch.trim() !== '' || this.ruleStateFilter !== 'all' || this.ruleDirectionFilter !== '' || this.ruleConnectionFilter !== '';
+      return this.ruleSearch.trim() !== '' || this.ruleStateFilter !== 'all' || this.ruleDirectionFilter !== '' || this.ruleConnectionFilter !== ''
+        || this.ruleFolderFilter !== '' || this.ruleTagFilter !== '';
     },
 
     clearRuleFilters(): void {
@@ -166,6 +179,8 @@ export function topologyPart() {
       this.ruleStateFilter = 'all';
       this.ruleDirectionFilter = '';
       this.ruleConnectionFilter = '';
+      this.ruleFolderFilter = '';
+      this.ruleTagFilter = '';
     },
 
     /** The layout of the filtered rules over the loaded connections (rebuilt only when its inputs changed). */

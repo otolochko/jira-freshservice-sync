@@ -1,4 +1,4 @@
-import { IntegrationRule } from '../../types/index.js';
+import { IntegrationRule, type ExportedRuleOrganization } from '../../types/index.js';
 import type { z } from 'zod';
 
 export const INTEGRATION_EXPORT_FORMAT = 'jira-fresh-sync-hub/integrations';
@@ -7,10 +7,12 @@ export const MAX_IMPORT_INTEGRATIONS = 200;
 
 /**
  * A rule as exported. Connection ids are instance-specific: the export names the rule's connections instead
- * (`jiraConnectionName`, `freshConnectionName`), which only `POST /api/integrations/apply` reads.
+ * (`jiraConnectionName`, `freshConnectionName`), which only `POST /api/integrations/apply` reads. `organization` is the
+ * rule's folder (by name) and tags (JFSHD-179), which are not part of the rule: always exported; a file without it (an
+ * older export) imports a rule without folder and tags, and an apply of it keeps the stored ones.
  */
 export type ExportedIntegration = Omit<IntegrationRule, 'id' | 'createdAt' | 'updatedAt' | 'jiraConnectionId' | 'freshConnectionId'> &
-  { jiraConnectionName?: string; freshConnectionName?: string };
+  { jiraConnectionName?: string; freshConnectionName?: string; organization?: ExportedRuleOrganization };
 
 export interface IntegrationExport {
   format: typeof INTEGRATION_EXPORT_FORMAT;
@@ -21,17 +23,20 @@ export interface IntegrationExport {
 
 /**
  * Builds the export envelope. Rules hold no credentials; ids, timestamps and connection ids are instance-specific and
- * dropped. `connectionNames` (connection id → name) names each assigned connection of a rule.
+ * dropped. `connectionNames` (connection id → name) names each assigned connection of a rule; `organization` (rule id →
+ * folder name and tags) gives each rule's `organization`, none when it has no entry.
  */
-export function exportIntegrations(rules: IntegrationRule[], connectionNames: ReadonlyMap<string, string> = new Map(), now = new Date()): IntegrationExport {
+export function exportIntegrations(rules: IntegrationRule[], connectionNames: ReadonlyMap<string, string> = new Map(), now = new Date(),
+  organization: ReadonlyMap<string, ExportedRuleOrganization> = new Map()): IntegrationExport {
   return {
     format: INTEGRATION_EXPORT_FORMAT,
     version: INTEGRATION_EXPORT_VERSION,
     exportedAt: now.toISOString(),
-    integrations: rules.map(({ id: _id, createdAt: _createdAt, updatedAt: _updatedAt, jiraConnectionId, freshConnectionId, ...rest }) => {
+    integrations: rules.map(({ id, createdAt: _createdAt, updatedAt: _updatedAt, jiraConnectionId, freshConnectionId, ...rest }) => {
       const jiraConnectionName = jiraConnectionId ? connectionNames.get(jiraConnectionId) : undefined;
       const freshConnectionName = freshConnectionId ? connectionNames.get(freshConnectionId) : undefined;
-      return { ...rest, ...(jiraConnectionName ? { jiraConnectionName } : {}), ...(freshConnectionName ? { freshConnectionName } : {}) };
+      return { ...rest, ...(jiraConnectionName ? { jiraConnectionName } : {}), ...(freshConnectionName ? { freshConnectionName } : {}),
+        organization: organization.get(id) ?? { folder: null, tags: [] } };
     })
   };
 }

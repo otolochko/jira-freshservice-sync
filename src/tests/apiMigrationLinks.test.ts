@@ -288,6 +288,38 @@ test('POST /api/integrations/import/external imports rules, preserves connection
   }
 });
 
+test('POST /api/integrations/import/external keeps the folder and tags of a rule it replaces; a created rule has none (JFSHD-179)', async t => {
+  const f = await createFixture();
+  try {
+    const replaceId = 'replace-target-id';
+    f.db.saveIntegration(baseRule(replaceId));
+    const folder = f.db.createRuleFolder('Customers');
+    assert.equal(f.db.setRuleOrganization(replaceId, { folderId: folder.id, tags: ['eu', 'prod'] }), true);
+    const minimalExternal = {
+      triggers: { left: { configuration: { project: { key: 'DEMO' } } } },
+      types: [{ left: { name: 'Task' }, right: { name: 'Incident' }, direction: 'Both' }]
+    };
+    const origUuid = crypto.randomUUID.bind(crypto);
+    let uuidCalls = 0;
+    // The importer's first id is the rule id: it matches the stored rule, so the import replaces it.
+    t.mock.method(crypto, 'randomUUID', () => (++uuidCalls === 1 ? replaceId : origUuid()));
+
+    const replaced = await f.call('POST', '/api/integrations/import/external', minimalExternal);
+    assert.equal(replaced.statusCode, 200, replaced.body);
+    assert.equal(replaced.json().integrations[0].id, replaceId);
+    assert.equal(f.db.getIntegration(replaceId)!.jiraProjectKey, 'DEMO', 'the rule was replaced');
+    assert.deepEqual(f.db.getRuleOrganization(replaceId), { folderId: folder.id, tags: ['eu', 'prod'] });
+
+    const created = await f.call('POST', '/api/integrations/import/external', minimalExternal);
+    assert.equal(created.statusCode, 200, created.body);
+    const newId = created.json().integrations[0].id;
+    assert.notEqual(newId, replaceId);
+    assert.deepEqual(f.db.getRuleOrganization(newId), { folderId: null, tags: [] });
+  } finally {
+    await f.close();
+  }
+});
+
 test('POST /api/integrations/import/external keeps the slug of a rule it replaces (JFSHD-165)', async t => {
   const f = await createFixture();
   try {

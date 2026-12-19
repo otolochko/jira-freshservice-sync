@@ -83,6 +83,12 @@ export function seedSmokeDatabase(dbPath: string, encryptionKey: string): void {
     addJiraConnection(db, { id: 'jira-2', name: 'Operations Jira', config: { baseUrl: 'https://smoke-jira.invalid' } });
     db.saveIntegration({ ...rule('rule-3', 'Platform operations', true), jiraConnectionId: 'jira-2', jiraProjectKey: 'OPS' });
 
+    // Folders and tags of the Sync rules page (JFSHD-179): rule-3 has neither.
+    const operations = db.createRuleFolder('Operations');
+    const support = db.createRuleFolder('Support');
+    db.setRuleOrganization('rule-1', { folderId: operations.id, tags: ['eu', 'prod'] });
+    db.setRuleOrganization('rule-2', { folderId: support.id, tags: ['prod'] });
+
     const now = new Date().toISOString();
     db.saveSyncLink({ id: 'link-1', integrationId: 'rule-1', jiraIssueId: '10001', jiraIssueKey: 'SD-1', freshTicketId: 101, lastSyncedAt: now });
     db.saveSyncLink({ id: 'link-2', integrationId: 'rule-1', jiraIssueId: '10002', jiraIssueKey: 'SD-2', freshTicketId: 102, lastSyncedAt: now,

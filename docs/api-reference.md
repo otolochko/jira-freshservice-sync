@@ -71,6 +71,10 @@ The **Jira ⟷ Freshworks Sync Hub** exposes a RESTful management API and pollin
   - [DELETE /api/integrations/:id](#delete-apiintegrationsid)
   - [GET /api/integrations/:id/revisions](#get-apiintegrationsidrevisions)
   - [POST /api/integrations/:id/revisions/:version/rollback](#post-apiintegrationsidrevisionsversionrollback)
+  - [PUT /api/integrations/:id/organization](#put-apiintegrationsidorganization)
+  - [POST /api/rule-folders](#post-apirule-folders)
+  - [PUT /api/rule-folders/:id](#put-apirule-foldersid)
+  - [DELETE /api/rule-folders/:id](#delete-apirule-foldersid)
   - [POST /api/integrations/import/external](#post-apiintegrationsimportexternal)
 - [Historical Migration & Backfill Engine](#historical-migration--backfill-engine)
   - [POST /api/migration/dry-run](#post-apimigrationdry-run)
@@ -1696,6 +1700,8 @@ Lists all synchronization rules stored in the database. A rule that has no conne
 
 `summary` holds per-rule counts beside the rules (the rule objects themselves stay as stored): `links` is the number of sync links of the rule, `pendingJobs` and `failedJobs` count its `PENDING` and `FAILED` queue jobs by the integration named in the job payload, which are exactly the jobs `DELETE /api/integrations/:id` removes. `currentVersion` is the rule's latest [revision](#get-apiintegrationsidrevisions) (`null` when it has none). Every listed rule and every invalid row has an entry, with zeros when it has nothing. Each count is one grouped query per table. The version is never put on the rule object: a client that posts a listed rule back as it is (the dashboard's enable switch) must not send it.
 
+`folders` lists the rule folders of the Sync rules page (`{ id, name, createdAt, updatedAt }`, ordered by name without regard to letter case) and `organization` maps every rule id to its `{ folderId, tags }` (JFSHD-179): `folderId` is the id of its folder or `null` (no folder), `tags` its organizational tags. There is an entry for every stored row, rows in `invalid` included, and a rule that was never organized has `{ "folderId": null, "tags": [] }`. Like `summary`, both sit beside the rules and never on them, because the dashboard posts rule rows back as they are. Folders and tags only organize the page: the sync never reads them, and they are not Jira labels or Freshworks tags ([Configuration §3.15](configuration.md#315-folders-and-rule-tags)).
+
 `invalid` lists the integration rows whose stored configuration cannot be parsed, as `{ id, name, enabled }` (plain columns; the parse error is never returned). They are not in `integrations`; polling and sync skip them, and the dashboard shows them on the Sync rules tab only to be deleted (`DELETE /api/integrations/:id` works for them). Restoring the database from a backup keeps their synced pairs; deleting the rule forgets them. Normally `[]`.
 
 - **Method**: `GET`
@@ -1735,7 +1741,13 @@ Lists all synchronization rules stored in the database. A rule that has no conne
   "summary": {
     "7f8b9c1d-2e3a-4b5c-6d7e-8f9a0b1c2d3e": { "links": 128, "pendingJobs": 3, "failedJobs": 1, "currentVersion": 4 }
   },
-  "invalid": []
+  "invalid": [],
+  "folders": [
+    { "id": "b1c2d3e4-5f60-4a71-8b92-a3b4c5d6e7f8", "name": "Production", "createdAt": "2026-12-19 09:00:00", "updatedAt": "2026-12-19 09:00:00" }
+  ],
+  "organization": {
+    "7f8b9c1d-2e3a-4b5c-6d7e-8f9a0b1c2d3e": { "folderId": "b1c2d3e4-5f60-4a71-8b92-a3b4c5d6e7f8", "tags": ["itsm", "prod"] }
+  }
 }
 ```
 
@@ -1869,6 +1881,7 @@ Creates a new integration rule or updates an existing rule (upsert). This is not
 | `id` | string | No | Auto-generated UUID | Unique integration rule identifier |
 | `name` | string | No | `${jiraProjectKey} ⟷ Freshworks` | Descriptive name |
 | `slug` | string \| null | No | Stored value, else none | Config slug: the rule's stable identifier for [declarative apply](#post-apiintegrationsapply). 1–64 lowercase letters, digits and hyphens, starting and ending with a letter or digit (`^[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?$`), trimmed; anything else, uppercase included, returns `400` (it is never lowercased). Unique across rules: a slug another rule has returns `409`. Omitted edits keep the stored value; `null` or a blank string removes it |
+| `organization` | object | No | Stored folder and tags stay | `{ "folderId": string \| null, "tags": string[] }` (strict, both keys required when the object is sent): the rule's folder and tags for the Sync rules page (JFSHD-179). It is not a rule setting: it is removed before the rule is built, so it is never on the rule, never in a [revision](#get-apiintegrationsidrevisions) and never changes the rule's save, and it is written in the same transaction as the rule, or not at all. Omitted keeps the stored folder and tags (the enable switch posts the rule row without it); `folderId: null` means no folder. A `folderId` that names no folder answers `409` before anything is saved. Tags are normalized and limited as in [PUT /api/integrations/:id/organization](#put-apiintegrationsidorganization) |
 | `enabled` | boolean | No | `true` | Active synchronization flag. An enabled rule requires both connection IDs and both connection configurations readable, so send `enabled: false` when saving a rule that has none yet, or one whose connection [cannot be read](#get-apiconnections) (that is also how such a rule is disabled) |
 | `jiraConnectionId` | string \| null | No | Stored value, else `null` | ID of the [Jira connection](#connections) the rule syncs with. Omitted edits keep the stored value; `null` or `""` unassigns |
 | `freshConnectionId` | string \| null | No | Stored value, else `null` | ID of the [Freshworks connection](#connections) the rule syncs with. Omitted edits keep the stored value; `null` or `""` unassigns |
@@ -1918,7 +1931,7 @@ Creates a new integration rule or updates an existing rule (upsert). This is not
 | `pollingIntervalSeconds` | integer | No | `120` | Discovery interval, 30–86400 seconds; omitted edits preserve the existing value |
 | `changeNote` | string | No | None | Why the rule was changed: trimmed, at most 500 characters; blank or `null` means none. Stored on the revision this save records, never on the rule, so the response, `GET /api/integrations` and exports never carry it. Only this route accepts it: a rule inside an import file or a draft preview has no such key |
 
-Every save that changes the stored rule records a new [revision](#get-apiintegrationsidrevisions) in the same transaction: `CREATE` when the id did not exist, otherwise `UPDATE` (the enable switch of the dashboard, which posts the whole rule, records `Enabled` or `Disabled`). A save whose stored configuration equals the latest revision's records none. The revision's actor is the caller (see [GET /api/audit/admin](#get-apiauditadmin)), and the request is written to the admin audit log as `integration.save` with the version it recorded and the labels of the settings it changed.
+Every save that changes the stored rule records a new [revision](#get-apiintegrationsidrevisions) in the same transaction: `CREATE` when the id did not exist, otherwise `UPDATE` (the enable switch of the dashboard, which posts the whole rule, records `Enabled` or `Disabled`). A save whose stored configuration equals the latest revision's records none. The revision's actor is the caller (see [GET /api/audit/admin](#get-apiauditadmin)), and the request is written to the admin audit log as `integration.save` with the version it recorded and the labels of the settings it changed. A change of the `organization` field is not a rule change: it records no revision and is not among the `changed` labels, and the summary lists it separately as `organizationChanged` (`Folder`, `Rule tags`).
 
 Technical signatures apply only to future messages. Disabling them requires correctly configured bot accounts on relevant target systems. Uncertain writes are not automatically republished and may require manual review. Pairing comments, creation and task markers, and recovery filenames are unaffected.
 
@@ -2007,6 +2020,8 @@ Invalid templates and filters return `400 Invalid request body`; the `details` c
   }
   ```
   A `409` is also returned when assigning connections to a rule with links from before connections existed would collide with links already stored for the chosen connection. Assigning connections to a rule that has none is allowed and stamps its existing links with them.
+
+  A `organization.folderId` that names no folder answers `409` and nothing is saved: `{ "error": "The selected folder no longer exists; reload the page and choose another folder" }`.
 
   A `slug` that another rule already has answers `409` and nothing is saved: `{ "error": "The slug \"itsm-incidents\" is already used by the integration rule \"ITSM Incidents ⟷ Freshservice\"" }`.
 
@@ -2293,7 +2308,7 @@ curl -H "Authorization: Bearer $MANAGEMENT_API_TOKEN" "http://localhost:3000/api
 
 ### POST /api/integrations/:id/revisions/:version/rollback
 
-Restores the configuration of an earlier revision as an ordinary save of the rule. The rule is built from the revision's snapshot alone, as a new rule would be (`buildIntegrationRule` without the stored rule), so nothing falls back to the stored value: a setting the snapshot does not have (for example in a `BASELINE` of a rule saved before the setting existed) is cleared or takes its default. The rule keeps its id, `createdAt`, current `jiraConnectionId` and `freshConnectionId`, current `slug` (its identity for [declarative apply](#post-apiintegrationsapply)) and current `enabled`; everything else, the name included, comes from the revision. The body is validated with the schema of [POST /api/integrations](#post-apiintegrations) and goes through the same guards, mapping baselines and revision as a save: it records a new `ROLLBACK` revision and never rewrites the history.
+Restores the configuration of an earlier revision as an ordinary save of the rule. The rule is built from the revision's snapshot alone, as a new rule would be (`buildIntegrationRule` without the stored rule), so nothing falls back to the stored value: a setting the snapshot does not have (for example in a `BASELINE` of a rule saved before the setting existed) is cleared or takes its default. The rule keeps its id, `createdAt`, current `jiraConnectionId` and `freshConnectionId`, current `slug` (its identity for [declarative apply](#post-apiintegrationsapply)), current `enabled` and current folder and tags ([organization](#put-apiintegrationsidorganization), which are not part of a revision); everything else, the name included, comes from the revision. The body is validated with the schema of [POST /api/integrations](#post-apiintegrations) and goes through the same guards, mapping baselines and revision as a save: it records a new `ROLLBACK` revision and never rewrites the history.
 
 A rollback changes only the stored rule. It writes nothing to Jira or Freshworks and does not undo writes the sync already made there. On linked pairs, the mapped targets whose field, status, priority or user mappings (or labels ⟷ tags filter) differ from the pair's stored mapping signatures are written again when the pair is next synced (a change of one of its records or the linked-record sweep); the other settings (templates, Jira transition settings, comment and attachment options, filters, the schedule) apply only to later processing ([Sync Engine §18](sync-engine.md#18-rule-history-and-rollback)).
 
@@ -2345,6 +2360,81 @@ curl -H "Authorization: Bearer $MANAGEMENT_API_TOKEN" -X POST \
 
 ---
 
+### PUT /api/integrations/:id/organization
+
+Sets the folder and the tags of one rule (JFSHD-179). Both are organization of the Sync rules page only ([Configuration §3.15](configuration.md#315-folders-and-rule-tags)): this route is not a rule save. It runs none of the save guards, records no [revision](#get-apiintegrationsidrevisions), does not change the rule's `updatedAt`, configuration, queue jobs, checkpoints, links, owner or position in the list, and writes nothing to Jira or Freshworks. It also works on a row whose stored configuration cannot be parsed (listed in `invalid`).
+
+- **Method**: `PUT`
+- **Path**: `/api/integrations/:id/organization`
+- **Headers**: `Content-Type: application/json`
+- **Request Body** (strict; both keys required, unknown keys are refused):
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `folderId` | string \| null | **Yes** | Id of an existing folder, or `null` for no folder |
+| `tags` | string[] | **Yes** | The rule's tags, replacing the stored ones. Each tag is trimmed, Unicode NFC, runs of white space become one space, and it is lower-cased (`Prod` and `prod` are one tag); 1 to 32 characters, no commas or control characters. Each tag is kept once and the list is sorted by code point. At most 20 tags (`A rule takes at most 20 tags`) |
+
+- **Response `(200 OK)`**: `{ "success": true, "organization": { "folderId": "b1c2d3e4-5f60-4a71-8b92-a3b4c5d6e7f8", "tags": ["itsm", "prod"] } }` with the stored values
+- **Response `(400)`**: an invalid body (a tag that is blank, too long or has a comma, more than 20 tags, an unknown key, a missing key)
+- **Response `(404)`**: `{ "error": "Integration not found" }`
+- **Response `(409)`**: `{ "error": "The selected folder no longer exists; reload the page and choose another folder" }` when `folderId` names no folder (for example one deleted meanwhile); nothing changes
+
+The admin audit log records it as `integration.organize` with the summary `{ "changed": ["Folder", "Rule tags"] }` (the labels that changed) or `{ "unchanged": true }`.
+
+```bash
+curl -H "Authorization: Bearer $MANAGEMENT_API_TOKEN" -X PUT \
+  http://localhost:3000/api/integrations/7f8b9c1d-2e3a-4b5c-6d7e-8f9a0b1c2d3e/organization \
+  -H "Content-Type: application/json" \
+  -d '{ "folderId": "b1c2d3e4-5f60-4a71-8b92-a3b4c5d6e7f8", "tags": ["prod", "itsm"] }'
+```
+
+---
+
+### POST /api/rule-folders
+
+Creates an empty folder (one level, no nesting) for the Sync rules page (JFSHD-179).
+
+- **Method**: `POST`
+- **Path**: `/api/rule-folders`
+- **Request Body** (strict): `{ "name": "Production" }`. The name is trimmed, Unicode NFC, and every run of white space becomes one space; the letter case is kept. 1 to 64 characters, no control characters. Names are unique without regard to letter case (`Production` and `production` are one folder)
+- **Response `(201 Created)`**: `{ "success": true, "folder": { "id", "name", "createdAt", "updatedAt" } }`
+- **Response `(400)`**: an invalid body or name
+- **Response `(409)`**: `{ "error": "A folder named \"Production\" already exists" }` (the stored spelling), when another folder has the name without regard to letter case
+
+Admin audit: `rule_folder.create`, resource type `rule_folder`, resource id the new folder, summary `{ "name" }`.
+
+---
+
+### PUT /api/rule-folders/:id
+
+Renames a folder. Its rules stay in it. A change of letter case only (`production` to `Production`) is a valid rename.
+
+- **Method**: `PUT`
+- **Path**: `/api/rule-folders/:id`
+- **Request Body** (strict): `{ "name": "Prod" }`, normalized and limited as in [POST /api/rule-folders](#post-apirule-folders)
+- **Response `(200 OK)`**: `{ "success": true, "folder": { "id", "name", "createdAt", "updatedAt" } }`
+- **Response `(400)`**: an invalid body or name
+- **Response `(404)`**: `{ "error": "Folder not found" }`
+- **Response `(409)`**: `{ "error": "A folder named \"Prod\" already exists" }` when another folder has the name
+
+Admin audit: `rule_folder.rename`, summary `{ "name", "previousName" }`.
+
+---
+
+### DELETE /api/rule-folders/:id
+
+Deletes a folder. In one transaction its rules move to no folder and the folder is deleted. Only the folder is removed: the rules keep their settings, tags, links, history and on/off state, and nothing changes in Jira or Freshworks.
+
+- **Method**: `DELETE`
+- **Path**: `/api/rule-folders/:id`
+- **Request Body**: None
+- **Response `(200 OK)`**: `{ "success": true, "rulesMoved": 3 }`, the number of rules that were in the folder
+- **Response `(404)`**: `{ "error": "Folder not found" }`
+
+Admin audit: `rule_folder.delete`, summary `{ "name", "rulesMoved" }`.
+
+---
+
 ### GET /api/integrations/templates
 
 Starter rule templates for the setup wizard: `itsm-incident`, `service-request` (one-way `FRESH_TO_JIRA`, because Freshservice cannot create Service Requests) and `bug-escalation` (tag/label trigger filters on new items, and a two-way labels ⟷ tags mapping whose `DENY` `labelTagFilter` keeps those two routing items on their own side). A template carries no connections, project key or name. A template may carry `platforms` (`["freshservice"]` on `service-request`); absent, it is offered for both products. The editor offers 'Service request' only for a Freshservice connection (or before a connection is chosen), and on a Freshdesk connection a template sets its ticket type only when the connection's ticket types include it, otherwise the type already in the form is kept.
@@ -2378,7 +2468,7 @@ Matching rules are described in [Configuration § Setup Wizard](configuration.md
 
 ### GET /api/integrations/export
 
-Downloads every integration rule in Sync Hub's own export format. Rows whose stored configuration cannot be parsed are left out, without a note in the file. Rules are exported as stored, minus `id`, `createdAt`, `updatedAt`, `jiraConnectionId` and `freshConnectionId`; `slug` is included when the rule has one. Instead of the connection ids, `jiraConnectionName` and `freshConnectionName` carry the names of the rule's assigned connections (absent when unassigned); only [POST /api/integrations/apply](#post-apiintegrationsapply) reads them. Rules contain no credentials (those live in connections, which are instance-specific and not exported). An empty list is allowed.
+Downloads every integration rule in Sync Hub's own export format. Rows whose stored configuration cannot be parsed are left out, without a note in the file. Rules are exported as stored, minus `id`, `createdAt`, `updatedAt`, `jiraConnectionId` and `freshConnectionId`; `slug` is included when the rule has one. Each rule also carries `organization`, always written, after the connection names: `{ "folder": <folder name> | null, "tags": [...] }` (JFSHD-179; the folder by name, because folder ids belong to the instance). Instead of the connection ids, `jiraConnectionName` and `freshConnectionName` carry the names of the rule's assigned connections (absent when unassigned); only [POST /api/integrations/apply](#post-apiintegrationsapply) reads them. Rules contain no credentials (those live in connections, which are instance-specific and not exported). An empty list is allowed.
 
 - **Response `(200 OK)`**, header `Content-Disposition: attachment; filename="sync-hub-integrations-YYYY-MM-DD.json"`:
   ```json
@@ -2388,7 +2478,8 @@ Downloads every integration rule in Sync Hub's own export format. Rows whose sto
     "exportedAt": "2026-01-15T10:00:00.000Z",
     "integrations": [
       { "name": "SD ⟷ Freshworks", "slug": "sd-bugs", "enabled": true, "jiraProjectKey": "SD", "jiraIssueType": "Bug", "direction": "BIDIRECTIONAL", "statusMappings": [], "...": "...",
-        "jiraConnectionName": "Jira Cloud", "freshConnectionName": "Freshservice" }
+        "jiraConnectionName": "Jira Cloud", "freshConnectionName": "Freshservice",
+        "organization": { "folder": "Production", "tags": ["itsm", "prod"] } }
     ]
   }
   ```
@@ -2399,7 +2490,7 @@ Same envelope with a single rule. Filename: `sync-hub-integration-<slug-of-name>
 
 ### POST /api/integrations/import
 
-Imports a file produced by the export endpoints. The body is the envelope itself. `version` must be `1` and `integrations` a non-empty array of at most 200 rules; each rule is validated with the same schema as `POST /api/integrations`. Every rule is saved as a NEW integration: new id, `enabled: false` (enable after review), no connections (assign a Jira and a Freshworks connection before enabling), fresh `createdAt`/`updatedAt`; `id`, timestamps, `enabled`, connection IDs and connection names (`jiraConnectionName`, `freshConnectionName`) inside the file are ignored. A rule's `slug` is kept. Absent optional fields get the same defaults as `POST /api/integrations`. All rules are validated before any is saved, so a bad file imports nothing. Each saved rule gets an `IMPORT` [revision](#get-apiintegrationsidrevisions) in the same transaction.
+Imports a file produced by the export endpoints. The body is the envelope itself. `version` must be `1` and `integrations` a non-empty array of at most 200 rules; each rule is validated with the same schema as `POST /api/integrations`. Every rule is saved as a NEW integration: new id, `enabled: false` (enable after review), no connections (assign a Jira and a Freshworks connection before enabling), fresh `createdAt`/`updatedAt`; `id`, timestamps, `enabled`, connection IDs and connection names (`jiraConnectionName`, `freshConnectionName`) inside the file are ignored. A rule's `slug` is kept. A rule's `organization` (`{ folder, tags }`, both optional; a blank folder is none) sets its folder and tags (JFSHD-179): the folder is found by name without regard to letter case or created, and the tags are normalized and limited as in [PUT /api/integrations/:id/organization](#put-apiintegrationsidorganization). A rule without `organization` (a file from an earlier version) is imported with no folder and no tags. Absent optional fields get the same defaults as `POST /api/integrations`. All rules are validated before any is saved, so a bad file imports nothing. Each saved rule gets an `IMPORT` [revision](#get-apiintegrationsidrevisions) in the same transaction.
 
 Import always creates rules, so it refuses a slug that a stored rule already has; to update the rules of a file in place, apply it with [POST /api/integrations/apply](#post-apiintegrationsapply).
 
@@ -2424,6 +2515,7 @@ The export envelope: `format` `"jira-fresh-sync-hub/integrations"`, `version` `1
 | `slug` | string | **Yes** | The rule's config slug (format as in [POST /api/integrations](#post-apiintegrations)): apply finds the rule to update by it. Distinct within the file |
 | `jiraConnectionName` | string | No | Name of the Jira connection to assign, 1–120 characters, as the export writes it |
 | `freshConnectionName` | string | No | Name of the Freshworks connection to assign, 1–120 characters |
+| `organization` | object | No | `{ folder, tags }` as in the export (JFSHD-179). Present: apply sets exactly that folder and these tags. Absent (a file from an earlier version): the rule's stored folder and tags stay |
 
 `id`, `createdAt`, `updatedAt`, `jiraConnectionId`, `freshConnectionId` and `enabled` inside the file are ignored. A top-level key the schema does not know is ignored without an error, as in `POST /api/integrations`, so a misspelt setting takes its default (the dry run lists that as a change when the stored value differs); an unknown key inside `linkedSweep`, `titleTemplates`, `commentHeaderTemplates` or `labelTagFilter` is refused with `400`, as there. The body is limited to 1 MiB (Fastify's default, as for import; a larger one answers `413`).
 
@@ -2433,12 +2525,13 @@ For each rule of the file, in file order:
 
 1. **Match by slug.** The stored rule with the same `slug` is the one to update. When no rule has it, the rule is created.
 2. **Build from the file alone.** The rule is built as a new rule would be (`buildIntegrationRule` without the stored rule, as a [rollback](#post-apiintegrationsidrevisionsversionrollback) builds one): a setting the file leaves out takes the default of `POST /api/integrations`, never the stored value. Apply complete rules, such as an edited export.
-3. **Instance state stays.** An updated rule keeps its id, `createdAt` and on/off state. A created rule gets a new id and is saved disabled. The file's `enabled` is ignored either way: apply never switches a rule on or off.
+3. **Instance state stays.** An updated rule keeps its id, `createdAt` and on/off state (and, when the file has no `organization`, its folder and tags). A created rule gets a new id and is saved disabled. The file's `enabled` is ignored either way: apply never switches a rule on or off.
 4. **Connections by name.** A connection name must match exactly one connection of that type, otherwise the rule is refused with `No Jira connection is named "X"` or `2 Jira connections are named "X"; give them distinct names` (`Freshworks` for `freshConnectionName`). Without a name, an updated rule keeps its connection and a created rule has none.
-5. **Compare.** A rule whose built configuration equals the stored one (compared after normalisation, as the [rule history](#get-apiintegrationsidrevisions) compares revisions) is `unchanged` and is not written. Otherwise its `action` is `update`, or `create` when no rule had the slug.
-6. **Guards.** Each create and update must pass the guards of [POST /api/integrations](#post-apiintegrations): connection types, a slug another rule has, both connections for an enabled rule, a running link reconcile, a connection change of a rule with links or with open creation intents or while a job or migration of the rule runs, an unreadable connection of an enabled rule, the Freshservice Service Request ticket type, on a Freshdesk connection sub-task sync, a Freshworks department and a Freshservice workspace, and on a Freshservice connection a Freshdesk company and product. A stored rule with the slug whose configuration cannot be parsed is refused with the fixed text `The stored configuration of the integration rule with this slug cannot be read, so it cannot be updated; delete that rule first`.
+5. **Compare.** A rule whose built configuration equals the stored one (compared after normalisation, as the [rule history](#get-apiintegrationsidrevisions) compares revisions), and whose folder and tags do not change (step 6), is `unchanged` and is not written. Otherwise its `action` is `update`, or `create` when no rule had the slug.
+6. **Folder and tags.** When the file has `organization`, the folder is found by name without regard to letter case, or created when missing (at apply, not in the dry run), and the folder and tags are set as the file has them; a difference of letter case alone is no change. A difference is added to the item's `changes` as the two entries `{ "field": "organization.folder", "label": "Folder", ... }` and `{ "field": "organization.tags", "label": "Rule tags", "added": [...], "removed": [...], ... }`. A rule whose only difference is its folder or tags is `update` but is not written as a rule: no save guard runs, no `APPLY` revision is recorded and `updatedAt` stays, and its `version` is the current version. A create lists no `changes`.
+7. **Guards.** Each create, and each update that changes the rule itself, must pass the guards of [POST /api/integrations](#post-apiintegrations): connection types, a slug another rule has, both connections for an enabled rule, a running link reconcile, a connection change of a rule with links or with open creation intents or while a job or migration of the rule runs, an unreadable connection of an enabled rule, the Freshservice Service Request ticket type, on a Freshdesk connection sub-task sync, a Freshworks department and a Freshservice workspace, and on a Freshservice connection a Freshdesk company and product. A stored rule with the slug whose configuration cannot be parsed is refused with the fixed text `The stored configuration of the integration rule with this slug cannot be read, so it cannot be updated; delete that rule first`.
 
-When no rule is refused, every create and update is saved in one transaction through the save path of `POST /api/integrations`. Each records an `APPLY` [revision](#get-apiintegrationsidrevisions) with the caller as actor and no note. When any rule is refused, nothing is saved. A save that fails inside the transaction (a collision with legacy links when connections are assigned, see [POST /api/integrations](#post-apiintegrations)) rolls back every rule of the file and answers the same `409`.
+When no rule is refused, every create and update is saved in one transaction through the save path of `POST /api/integrations`, with the folders and tags of the file's `organization` (folders it names are created in the same transaction). Each create and each update that changes the rule itself records an `APPLY` [revision](#get-apiintegrationsidrevisions) with the caller as actor and no note. When any rule is refused, nothing is saved. A save that fails inside the transaction (a collision with legacy links when connections are assigned, see [POST /api/integrations](#post-apiintegrations)) rolls back every rule of the file, and every folder it created, and answers the same `409`.
 
 Apply never deletes a rule the file does not list, never changes on/off state and never writes to Jira or Freshworks. Mappings are copied as they are, so custom field ids, Jira account ids, Freshworks agent, workspace, group, department, company and product ids, and status and priority names must be valid on the target instance. The request is written to the admin audit log as `integration.apply` ([GET /api/audit/admin](#get-apiauditadmin)). See [Project Pitfalls §41](project-pitfalls.md#41-declarative-apply-matches-by-slug-builds-from-the-file-alone-and-saves-all-or-nothing).
 
@@ -2508,7 +2601,7 @@ curl -H "Authorization: Bearer $MANAGEMENT_API_TOKEN" -X POST http://localhost:3
 
 ### POST /api/integrations/apply/dry-run
 
-The plan of [POST /api/integrations/apply](#post-apiintegrationsapply) for the same body, with nothing saved: the same validation, matching, connection names, comparison and guards. It is a separate route rather than a flag so that a CI job diffing every pull request writes nothing, not even an admin audit entry: it is one of the read-only `POST` routes, never audited ([GET /api/audit/admin](#get-apiauditadmin)).
+The plan of [POST /api/integrations/apply](#post-apiintegrationsapply) for the same body, with nothing saved: the same validation, matching, connection names, comparison (folder and tags included) and guards. It is a separate route rather than a flag so that a CI job diffing every pull request writes nothing, not even an admin audit entry: it is one of the read-only `POST` routes, never audited ([GET /api/audit/admin](#get-apiauditadmin)).
 
 - **Method**: `POST`
 - **Path**: `/api/integrations/apply/dry-run`
@@ -2554,7 +2647,7 @@ curl -H "Authorization: Bearer $MANAGEMENT_API_TOKEN" -X POST http://localhost:3
 
 Imports exported configuration JSON from external sync engines. Automatically translates status transition configurations, priority tables, user sync configs, field mappings, and trigger filters into native Integration Rules and stores them in SQLite.
 
-Imported rules are always saved disabled (`enabled: false`); enable each one after review to start synchronization. Each saved rule gets an `IMPORT` [revision](#get-apiintegrationsidrevisions) in the import's transaction (none when a replaced rule does not change). An external configuration carries no connections and no slug: a new rule starts with none (assign connections before enabling), and a rule that replaces an existing one keeps that rule's connections and `slug`. The external format carries no resolve fields, Jira transition fields or paths and no custom closed statuses: `freshResolveFields`, `jiraTransitionFields`, `jiraTransitionPaths` and `freshClosedStatuses` are saved empty, also when the import replaces an existing rule, so re-enter them after a re-import.
+Imported rules are always saved disabled (`enabled: false`); enable each one after review to start synchronization. Each saved rule gets an `IMPORT` [revision](#get-apiintegrationsidrevisions) in the import's transaction (none when a replaced rule does not change). An external configuration carries no connections and no slug: a new rule starts with none (assign connections before enabling), and a rule that replaces an existing one keeps that rule's connections, `slug`, folder and tags. The external format carries no resolve fields, Jira transition fields or paths and no custom closed statuses: `freshResolveFields`, `jiraTransitionFields`, `jiraTransitionPaths` and `freshClosedStatuses` are saved empty, also when the import replaces an existing rule, so re-enter them after a re-import.
 
 - **Method**: `POST`
 - **Path**: `/api/integrations/import/external`
@@ -3104,9 +3197,9 @@ The admin audit log: who changed what through the management API or the dashboar
 
 **Actor.** `session:<first 8 hex characters of the session's token hash>` for a dashboard session (the hash SQLite stores, never any part of the cookie; one value per login), `management-token` for a bearer request (every bearer client shares the one token), or `insecure-local` (`ALLOW_INSECURE_LOCAL=true`). Rule [revisions](#get-apiintegrationsidrevisions) record the same string. `ipAddress` is the client address as the server saw it (`req.ip`, which follows `TRUST_PROXY`): informative, not proof.
 
-**Action and resource.** Each mutation route has a stable dotted action (the table `AUDITED_ROUTES` in [`src/services/http/adminAudit.ts`](../src/services/http/adminAudit.ts)): `session.login`, `session.logout`, `connection.create` / `.update` / `.delete`, `settings.notifications.update`, `settings.retention.update`, `settings.maintenance.update`, `settings.backup.update`, `backup.create`, `notification.create` / `.update` / `.delete` / `.discard`, `integration.save`, `integration.delete`, `integration.rollback`, `integration.import`, `integration.import_external`, `integration.apply`, `integration.resync`, `integration.poll`, `creation_intent.resolve` / `.reject`, `link.create`, `link.unlink`, `link.resync`, `link.retire`, `link.reconcile`, `ignored_record.delete`, `migration.start` / `.cancel` / `.delete` / `.clear`, `sync.manual`, `queue.retry`, `queue.retry_all`, `queue.dismiss`, `queue.dismiss_failed`. `resourceType` is `session`, `connection`, `settings`, `backup`, `notification`, `integration` (also for the link, creation-intent and ignored-record routes and a manual sync, with the rule's id), `migration` or `queue_job`. `resourceId` is the `:id` of the path; a create sets the id it generated (connection, notification, migration task, backup name, the rule of a save), an import or an apply sets none.
+**Action and resource.** Each mutation route has a stable dotted action (the table `AUDITED_ROUTES` in [`src/services/http/adminAudit.ts`](../src/services/http/adminAudit.ts)): `session.login`, `session.logout`, `connection.create` / `.update` / `.delete`, `settings.notifications.update`, `settings.retention.update`, `settings.maintenance.update`, `settings.backup.update`, `backup.create`, `notification.create` / `.update` / `.delete` / `.discard`, `integration.save`, `integration.delete`, `integration.rollback`, `integration.import`, `integration.import_external`, `integration.apply`, `integration.organize`, `rule_folder.create` / `.rename` / `.delete`, `integration.resync`, `integration.poll`, `creation_intent.resolve` / `.reject`, `link.create`, `link.unlink`, `link.resync`, `link.retire`, `link.reconcile`, `ignored_record.delete`, `migration.start` / `.cancel` / `.delete` / `.clear`, `sync.manual`, `queue.retry`, `queue.retry_all`, `queue.dismiss`, `queue.dismiss_failed`. `resourceType` is `session`, `connection`, `settings`, `backup`, `notification`, `integration` (also for the link, creation-intent and ignored-record routes and a manual sync, with the rule's id), `rule_folder`, `migration` or `queue_job`. `resourceId` is the `:id` of the path; a create sets the id it generated (connection, notification, migration task, backup name, the rule of a save), an import or an apply sets none.
 
-**Summary.** `summary` holds allowlisted details, never the request body and never a secret: the other path parameters (`linkId`, `recordId`, `version`), and per route for example a connection's `name`, `type`, `site` (Jira `baseUrl` or Freshworks `domain`) and `apiToken` / `apiKey` as `set`, `replaced` or `kept`; a notification's `name`, `channel`, `enabled`, `integrationIds`, `includeSystemAlerts` and `webhookUrl`, `apiKey`, `signingSecret` as `set`, `replaced`, `kept` or `cleared`, taken from what the write stored compared with the destination before (so a secret the channel ignores or drops is never `set` or `kept`, and a refused write reports none), also for the first destination written by `POST /api/settings/notifications`; a rule save's `name`, `revision` (the version it recorded), `kind` and `changed` (labels of the changed settings), or `unchanged: true` with the current version; a rollback's `restoredVersion`; an import's `count` and `integrationIds`; an apply's `count`, `create`, `update` and `unchanged`, with `integrationIds` (the rules it saved) or `refused` (the slugs of the rules it refused); the setting values of retention, maintenance and backup settings; a manual sync's `jobId`, `jiraKey` and `freshTicketId`; a link reconcile's `taskId` and `since` (the window start). A summary can carry details set before the handler refused the request. `null` when there are none.
+**Summary.** `summary` holds allowlisted details, never the request body and never a secret: the other path parameters (`linkId`, `recordId`, `version`), and per route for example a connection's `name`, `type`, `site` (Jira `baseUrl` or Freshworks `domain`) and `apiToken` / `apiKey` as `set`, `replaced` or `kept`; a notification's `name`, `channel`, `enabled`, `integrationIds`, `includeSystemAlerts` and `webhookUrl`, `apiKey`, `signingSecret` as `set`, `replaced`, `kept` or `cleared`, taken from what the write stored compared with the destination before (so a secret the channel ignores or drops is never `set` or `kept`, and a refused write reports none), also for the first destination written by `POST /api/settings/notifications`; a rule save's `name`, `revision` (the version it recorded), `kind` and `changed` (labels of the changed settings), or `unchanged: true` with the current version; a rule save's `organizationChanged` (`Folder`, `Rule tags`) when its `organization` field changed them; an organize request's `changed` (labels) or `unchanged: true`; a folder's `name`, `previousName` (rename) and `rulesMoved` (delete); a rollback's `restoredVersion`; an import's `count` and `integrationIds`; an apply's `count`, `create`, `update` and `unchanged`, with `integrationIds` (the rules it saved) or `refused` (the slugs of the rules it refused); the setting values of retention, maintenance and backup settings; a manual sync's `jobId`, `jiraKey` and `freshTicketId`; a link reconcile's `taskId` and `since` (the window start). A summary can carry details set before the handler refused the request. `null` when there are none.
 
 - **Method**: `GET`
 - **Path**: `/api/audit/admin`
@@ -3587,11 +3680,15 @@ curl -H "Authorization: Bearer $MANAGEMENT_API_TOKEN" -X POST http://localhost:3
 | `GET` | `/api/jira/statuses` | List Jira statuses | Query: `connectionId` | `{ statuses: [...] }` |
 | `GET` | `/api/jira/priorities` | List Jira priorities | Query: `connectionId` | `{ priorities: [...] }` |
 | `GET` | `/api/fresh/metadata` | Get Freshworks ticket fields, agents, departments, groups, companies, products, workspaces, statuses | Query: `connectionId`, optional `workspaceId` | `{ fields, agents, departments, groups, companies, products, workspaces, statuses }` |
-| `GET` | `/api/integrations` | List all integration rules, with per-rule link and job counts, the current revision and the rows that cannot be parsed | None | `{ integrations: [...], summary: { [id]: { links, pendingJobs, failedJobs, currentVersion } }, invalid: [{ id, name, enabled }] }` |
+| `GET` | `/api/integrations` | List all integration rules, with per-rule link and job counts, the current revision and the rows that cannot be parsed | None | `{ integrations: [...], summary: { [id]: { links, pendingJobs, failedJobs, currentVersion } }, invalid: [{ id, name, enabled }], folders: [{ id, name, createdAt, updatedAt }], organization: { [id]: { folderId, tags } } }` |
 | `GET` | `/api/integrations/export` | Export all integration rules as JSON | None | `{ format, version, exportedAt, integrations }` |
 | `GET` | `/api/integrations/:id/export` | Export a single integration rule as JSON | None | `{ format, version, exportedAt, integrations }` |
+| `PUT` | `/api/integrations/:id/organization` | Set a rule's folder and tags (organization only: no revision, no `updatedAt`, no save guards; 404, 409 for a missing folder) | `{ folderId, tags }` | `{ success: true, organization }` |
+| `POST` | `/api/rule-folders` | Create a rule folder (409 when the name is taken without regard to case) | `{ name }` | `201 { success: true, folder }` |
+| `PUT` | `/api/rule-folders/:id` | Rename a rule folder (404, 409) | `{ name }` | `{ success: true, folder }` |
+| `DELETE` | `/api/rule-folders/:id` | Delete a rule folder; its rules move to no folder (404) | None | `{ success: true, rulesMoved }` |
 | `POST` | `/api/integrations/import` | Import native integration export JSON | Export envelope JSON | `{ success: true, count, integrations }` |
-| `POST` | `/api/integrations/apply` | Declarative apply: create or update the rules of an export file by `slug`, all or nothing, each with an `APPLY` revision; never deletes, never changes on/off state, no remote writes (`409` with the results when a rule cannot be applied) | Export envelope JSON, each rule with `slug` and optional `jiraConnectionName`, `freshConnectionName` | `{ dryRun: false, applied: true, summary, results }` |
+| `POST` | `/api/integrations/apply` | Declarative apply: create or update the rules of an export file by `slug`, all or nothing, each rule write with an `APPLY` revision (none for a change of only folder and tags); never deletes, never changes on/off state, no remote writes (`409` with the results when a rule cannot be applied) | Export envelope JSON, each rule with `slug` and optional `jiraConnectionName`, `freshConnectionName` | `{ dryRun: false, applied: true, summary, results }` |
 | `POST` | `/api/integrations/apply/dry-run` | The plan of the same apply; nothing saved, not audited | Same as `/apply` | `{ dryRun: true, applied: false, summary, results }` |
 | `GET` | `/api/integrations/:id` | Get integration rule details | None | `IntegrationRule` object |
 | `POST` | `/api/integrations` | Create/update integration rule; records a revision when the rule changes (`409` when it would enable a rule whose link reconcile is running) | `Partial<IntegrationRule>` and optional `changeNote` | `{ success: true, integration }` |

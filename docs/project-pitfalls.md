@@ -1772,7 +1772,7 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
   `showModal()` by `openRuleHistory` (no `$watch`, no flag), and every list of open dialogs names it
   (`$refs.ruleHistoryDialog.open` in `openPalette` and `openErrorHint`). Every open, close and reload bumps
   `ruleHistorySeq`, so a late page for another rule or a closed dialog is dropped. **Restore** asks first
-  (`askConfirm`, impact lines: keeps the connections, config slug and on/off state, writes nothing to Jira or Freshworks and undoes
+  (`askConfirm`, impact lines: keeps the connections, config slug, folder and tags, and on/off state, writes nothing to Jira or Freshworks and undoes
   nothing there, re-sends differing pairs only when each is next synced, saved as a new version), re-checks
   `ruleHistorySeq` and `ruleHistoryRestoring` after the yes, and sends `{ changeNote }` only when a note is typed. The
   palette never offers a restore.
@@ -3507,14 +3507,16 @@ docs/api-reference.md (`POST /api/integrations/apply`, `POST /api/integrations/a
 workflow: docs/migration.md (Declarative apply); CLI: docs/tools-and-scripts.md §5; storage: docs/database.md §3.2.
 
 - **Rule (one write path):** `planApply` in `src/routes/api.ts` only reads: it parses the file, matches and builds
-  each rule and asks `ruleSaveRefusal` (the guards of `saveRule`, which only read) about every create and update. The
-  apply then saves each of them with `saveRule` inside one `db.runInTransaction`, with the revision `{ actor:
+  each rule and asks `ruleSaveRefusal` (the guards of `saveRule`, which only read) about every create and every update
+  that changes the rule (an update of only its folder and tags, §47, writes no rule). The apply then saves each of
+  them with `saveRule` inside one `db.runInTransaction`, with the revision `{ actor:
   actorOf(req), kind: 'APPLY' }`, so the guards run again inside the transaction. A save refused there (a
   `LegacyLinkConflictError`) throws `ApplyRefusedError`, which rolls back every rule of the file and answers the same
   409 as a planned refusal. Never write a rule of an apply any other way, and never save part of a file.
 - **Rule (built from the file alone):** each rule is built with `buildIntegrationRule(item, null)`, never with the
   stored rule, so a setting the file leaves out takes the `POST /api/integrations` default instead of keeping the
-  stored value, as in a rollback (§40). A rule is `unchanged` when `diffRuleSnapshots(stored, built)` is empty, so
+  stored value, as in a rollback (§40). A rule is `unchanged` when `diffRuleSnapshots(stored, built)` is empty (and the file's `organization`, if any,
+  matches the stored folder and tags, §47), so
   `buildIntegrationRule` must keep matching the storage defaults and normalisation of `upsertIntegration` /
   `mapIntegrationRow`: otherwise an applied export shows a phantom update on every diff (the CLI exits 2 on every run)
   while the save records no revision for it.
@@ -3958,3 +3960,74 @@ real error and the earliest time the worker may claim it. Before, a deferral wro
   - `ready` means due with no hold; with two or more slots the background cap (§35) can keep a ready `RESYNC` or
     `SWEEP` job waiting while a slot is idle.
   - A 429 inside a run is recorded as a deferral (its classified text in `deferral_reason`), not as the last error.
+
+## 47. Rule folders and tags organize the Sync rules page only
+
+Folders and rule tags (JFSHD-179). Routes: docs/api-reference.md (`GET /api/integrations`,
+`PUT /api/integrations/:id/organization`, `POST /api/rule-folders`, `PUT` and `DELETE /api/rule-folders/:id`, export,
+import, apply); storage: docs/database.md (`integrations.folder_id`, `integrations.org_tags`, `rule_folders`);
+behaviour: docs/configuration.md §3.15; dashboard: docs/ui-design.md and §19 above.
+
+- **Rule (beside the rule, never on it):** a rule's folder and tags live in the `rule_folders` table and the columns
+  `integrations.folder_id` and `integrations.org_tags`, which `mapIntegrationRow` and `upsertIntegration` never read or
+  write. They are not part of `IntegrationRule`, so a rule save keeps them, a revision snapshot (§40) never holds them,
+  `diffRuleSnapshots` never compares them, and polling, the queue, the handlers and the mapping signatures cannot read
+  them. `GET /api/integrations` returns them beside the rules (`folders`, `organization`), like `summary`, because the
+  dashboard posts a rule row back as it is. Never add them to `IntegrationRule`, `RULE_FIELD_LABELS` or a job payload.
+- **Rule (organizing writes nothing else):** `setRuleOrganization`, `renameRuleFolder` and `deleteRuleFolder` change
+  only those two columns and `rule_folders`: never a rule's configuration, `updated_at`, revisions, queue jobs,
+  `polling_state`, links, `created_at` or `rowid` (the list order, §42). `PUT /api/integrations/:id/organization`
+  therefore runs none of the guards of `saveRule`, also files a rule whose row cannot be read (§25), and records no
+  revision. The admin audit log records every change (`integration.organize`, `rule_folder.create`,
+  `rule_folder.rename`, `rule_folder.delete`, `organizationChanged` on `integration.save`; folders and tags an import or
+  an apply sets are in its `integration.import` or `integration.apply` entry). Which of two
+  overlapping rules owns a record (§42) never depends on a folder.
+- **Rule (one normalization):** `src/services/config/ruleOrganization.ts` normalizes for the API and the dashboard: a
+  folder name is trimmed with runs of white space as one space, keeps its letter case, has 1–64 characters and is unique
+  without regard to case (`rule_folders.name_key`); a tag is normalized the same way and lower-cased, has 1–32
+  characters and no comma, and a rule has each tag once, sorted by code point, at most 20. The dashboard imports these
+  functions; never write a second copy.
+- **Rule (files name folders; a missing key keeps):** the export writes `organization: { folder: <name> | null, tags }`
+  for every rule. Import sets it, finding a folder by name without regard to case or creating it; a file without
+  `organization` imports the rule without folder and tags. Apply with `organization` sets exactly that, creating a
+  missing folder and matching an existing one without regard to case (a case difference is no change); apply of a file
+  without it (an older export) keeps the stored folder and tags, as it keeps the connections a file does not name (§41).
+  Folder and tag differences are appended to an item's `changes` (`organization.folder`, `organization.tags`), so the
+  CLI diff is never stale; an update that changes only them calls no `saveRule`, gets no save guards and records no
+  revision.
+- **Rule (what keeps, copies or removes them):** a rollback never changes them (no snapshot has them); an external
+  import keeps those of a rule it replaces (the upsert leaves the columns alone); deleting a rule removes them with its
+  row; deleting a folder moves its rules to No folder in one transaction and keeps their tags. The dashboard's Duplicate
+  copies them and a new rule starts in the selected folder, both through the `organization` key of
+  `POST /api/integrations`, which is stored in the rule's transaction and never on the rule; without the key the stored
+  ones stay, so a toggle that posts the row back changes nothing.
+- **Rule (not access control, not provider labels):** folders, tags and the page's filters only change what the Sync
+  rules page shows; every administrator still sees and changes every rule with the same token. Rule tags are not Jira
+  labels or Freshworks tags and are never sent to either: keep their names (`organization`, "Rule tags", `org_tags`)
+  apart from `labelTagFilter` and the labels ⟷ tags merge (§36).
+- **Why:** as rule settings, a move would be a rule save: a revision for each rule of a deleted folder, a rollback that
+  files a rule back into an old (perhaps deleted) folder, an apply of an older file that clears every folder, and save
+  guards (an unreadable connection, a running reconcile) refusing a move that changes nothing the sync reads. Kept out
+  of `IntegrationRule`, "organizing changes nothing the sync reads" holds by construction instead of by checking every
+  reader.
+- **Check:** `src/tests/ruleOrganization.test.ts` (normalization; the folder routes; the organization route, also on an
+  unreadable row; `POST /api/integrations` with and without `organization`; two overlapping rules organized with their
+  rule rows, `updated_at`, list order, jobs, checkpoints, links and revisions unchanged), `src/tests/integrationTransfer.test.ts`
+  (export, import and apply with and without `organization`; the dry run's changes; an organization-only update without
+  revision or guards; an export applied to its own instance unchanged), `src/tests/schemaMigration.test.ts` (the table
+  and columns on an existing database, no schema version change), `src/tests/adminAudit.test.ts` (the four routes),
+  `src/tests/apiRuleRevisions.test.ts` (a rollback keeps them), `src/tests/apiMigrationLinks.test.ts` (an external
+  import keeps them) and `src/tests/dashboardRuleOrganization.test.ts` (counts, filters, Clear filters, a reload
+  without a chosen folder, the editor's body, Duplicate, the toggle's body).
+- **Known remainders:**
+  - The last write wins: the organization route and the rule editor replace a rule's whole folder and tag list, so an
+    editor saved after someone moved the same rule from the list puts back the folder it opened with, as for any rule
+    setting.
+  - One level of folders, no bulk move, and no rename or delete of a tag across rules (remove it from each rule).
+  - Apply creates the folders a file names, so a misspelt name creates a new folder (the dry run shows the name); a
+    folder left empty stays until it is deleted.
+  - An `org_tags` value that is not a JSON array (a hand-edited row) reads as no tags, and its elements that are not
+    strings are dropped.
+  - Letter case is compared by `toLowerCase` (then NFC), not by full Unicode case folding: `Straße` and `STRASSE` are two
+    folder names and two tags.
+  - The page's folder and tag filters, like its other filters, are not saved across reloads or in the URL.

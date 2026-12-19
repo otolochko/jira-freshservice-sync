@@ -148,6 +148,25 @@ const scenarios: Record<string, (app: any) => Promise<unknown> | unknown> = {
   // The change note goes beside the rule (trimmed), never into the form (JFSHD-127).
   'saveWizardIntegration change note': app => { app.wizardForm = wizardRule(); app.wizardChangeNote = '  Map the new priority  '; return app.saveWizardIntegration(); },
   toggleIntegration: app => app.toggleIntegration({ ...rule, enabled: false }),
+  // Folders and tags (JFSHD-179): organization only, each its own route; a save with organization carries it beside the rule.
+  'saveRuleFolder create': app => { app.openRuleFolderDialog(); app.ruleFolderName = '  Support   Desk '; return app.saveRuleFolder(); },
+  'saveRuleFolder rename': app => { app.openRuleFolderDialog({ id: 'f 1', name: 'Old' }); app.ruleFolderName = 'Support'; return app.saveRuleFolder(); },
+  deleteRuleFolder: app => { app.ruleFolders = [{ id: 'f 1', name: 'Support' }]; return app.deleteRuleFolder({ id: 'f 1', name: 'Support' }); },
+  saveRuleOrganization: app => {
+    app.integrations = [rule];
+    app.openRuleOrganize(rule);
+    app.organizeFolderId = '';
+    app.ruleTagEditors.organize.input = ' Prod, EU ';
+    return app.saveRuleOrganization();
+  },
+  'saveWizardIntegration organization': app => {
+    app.ruleFolders = [{ id: 'f 1', name: 'Support' }];
+    app.wizardForm = wizardRule();
+    app.wizardFolderId = 'f 1';
+    app.ruleTagEditors.wizard.tags = ['prod'];
+    app.ruleTagEditors.wizard.input = 'eu';
+    return app.saveWizardIntegration();
+  },
   deleteIntegration: app => app.deleteIntegration('i1'),
   // Restoring a revision of the rule history (JFSHD-127): a confirmation, then the rollback with the optional change note.
   restoreRevision: app => {
@@ -234,10 +253,21 @@ const EXPECTED: Record<string, { confirms: number; requests: Array<[string, stri
   deleteNotification: { confirms: 1, requests: [['DELETE', '/api/notifications/n%201']] },
   testNotification: { confirms: 0, requests: [['POST', '/api/notifications/n%201/test']] },
   discardNotifications: { confirms: 1, requests: [['POST', '/api/notifications/discard']] },
+  'saveRuleFolder create': { confirms: 0, requests: [['POST', '/api/rule-folders', { name: 'Support Desk' }]] },
+  'saveRuleFolder rename': { confirms: 0, requests: [['PUT', '/api/rule-folders/f%201', { name: 'Support' }]] },
+  deleteRuleFolder: { confirms: 1, requests: [['DELETE', '/api/rule-folders/f%201']] },
+  saveRuleOrganization: { confirms: 0, requests: [['PUT', '/api/integrations/i1/organization', { folderId: null, tags: ['eu', 'prod'] }]] },
+  'saveWizardIntegration organization': { confirms: 0, requests: [['POST', '/api/integrations', {
+    name: 'Rule', jiraProjectKey: 'SD', jiraIssueType: 'Task', enabled: false, jiraConnectionId: null, freshConnectionId: null, slug: null,
+    statusMappings: [], priorityMappings: [], fieldMappings: [], freshResolveFields: [], jiraTransitionFields: [], jiraTransitionPaths: [], freshClosedStatuses: [],
+    triggerFilters: { jiraFilters: { all: [], newItems: [], synced: [] }, freshFilters: { all: [], newItems: [], synced: [] } },
+    organization: { folderId: 'f 1', tags: ['eu', 'prod'] },
+  }]] },
   autoMapWizard: { confirms: 0, requests: [['POST', '/api/integrations/auto-map', { jiraConnectionId: 'j', freshConnectionId: 'f', jiraProjectKey: 'SD', jiraIssueType: 'Task', direction: 'BIDIRECTIONAL' }]] },
-  saveWizardIntegration: { confirms: 0, requests: [['POST', '/api/integrations', { name: 'Rule', jiraProjectKey: 'SD', jiraIssueType: 'Task', enabled: false, jiraConnectionId: null, freshConnectionId: null, slug: null, statusMappings: [], priorityMappings: [], fieldMappings: [], triggerFilters: { jiraFilters: { all: [], newItems: [], synced: [] }, freshFilters: { all: [], newItems: [], synced: [] } }, freshResolveFields: [], jiraTransitionFields: [], jiraTransitionPaths: [], freshClosedStatuses: [] }]] },
+  saveWizardIntegration: { confirms: 0, requests: [['POST', '/api/integrations', { organization: { folderId: null, tags: [] }, name: 'Rule', jiraProjectKey: 'SD', jiraIssueType: 'Task', enabled: false, jiraConnectionId: null, freshConnectionId: null, slug: null, statusMappings: [], priorityMappings: [], fieldMappings: [], triggerFilters: { jiraFilters: { all: [], newItems: [], synced: [] }, freshFilters: { all: [], newItems: [], synced: [] } }, freshResolveFields: [], jiraTransitionFields: [], jiraTransitionPaths: [], freshClosedStatuses: [] }]] },
   // A partly filled row is sent so the server names what is missing; a priority row's empty direction is left out.
   'saveWizardIntegration status matrix': { confirms: 0, requests: [['POST', '/api/integrations', {
+    organization: { folderId: null, tags: [] },
     name: 'Rule', jiraProjectKey: 'SD', jiraIssueType: 'Task', enabled: false, jiraConnectionId: null, freshConnectionId: null, slug: null,
     statusMappings: [{ jiraStatus: 'Done', freshStatus: '6', direction: 'JIRA_TO_FRESH', isCreationDefault: false }],
     priorityMappings: [{ jiraPriority: 'High', freshPriority: 3 }], fieldMappings: [],
@@ -249,6 +279,7 @@ const EXPECTED: Record<string, { confirms: number; requests: Array<[string, stri
   // A copy is a new rule: no id (an id would overwrite the original), no timestamps, no slug (it is unique, so the
   // save would be refused), "(copy)" and disabled.
   'saveWizardIntegration duplicate': { confirms: 0, requests: [['POST', '/api/integrations', {
+    organization: { folderId: null, tags: [] },
     name: 'Rule (copy)', jiraProjectKey: 'SD', jiraIssueType: 'Task', enabled: false, jiraConnectionId: 'j', freshConnectionId: 'f', slug: null,
     direction: 'BIDIRECTIONAL', conflictResolution: 'LAST_WINS', technicalSignaturesEnabled: true, jiraUnflaggedCommentVisibility: 'INTERNAL',
     freshResolveFields: [], freshBypassMandatoryOnResolve: false, jiraTransitionFields: [], jiraTransitionPaths: [], freshClosedStatuses: [],
@@ -264,8 +295,8 @@ const EXPECTED: Record<string, { confirms: number; requests: Array<[string, stri
     scheduleTimezone: null, workingDays: null, holidayDates: [],
     triggerFilters: { jiraFilters: { all: [], newItems: [], synced: [] }, freshFilters: { all: [], newItems: [], synced: [] } },
   }]] },
-  'saveWizardIntegration slug': { confirms: 0, requests: [['POST', '/api/integrations', { name: 'Rule', jiraProjectKey: 'SD', jiraIssueType: 'Task', enabled: false, jiraConnectionId: null, freshConnectionId: null, slug: 'it-service-desk', statusMappings: [], priorityMappings: [], fieldMappings: [], triggerFilters: { jiraFilters: { all: [], newItems: [], synced: [] }, freshFilters: { all: [], newItems: [], synced: [] } }, freshResolveFields: [], jiraTransitionFields: [], jiraTransitionPaths: [], freshClosedStatuses: [] }]] },
-  'saveWizardIntegration change note': { confirms: 0, requests: [['POST', '/api/integrations', { name: 'Rule', jiraProjectKey: 'SD', jiraIssueType: 'Task', enabled: false, jiraConnectionId: null, freshConnectionId: null, slug: null, statusMappings: [], priorityMappings: [], fieldMappings: [], triggerFilters: { jiraFilters: { all: [], newItems: [], synced: [] }, freshFilters: { all: [], newItems: [], synced: [] } }, freshResolveFields: [], jiraTransitionFields: [], jiraTransitionPaths: [], freshClosedStatuses: [], changeNote: 'Map the new priority' }]] },
+  'saveWizardIntegration slug': { confirms: 0, requests: [['POST', '/api/integrations', { organization: { folderId: null, tags: [] }, name: 'Rule', jiraProjectKey: 'SD', jiraIssueType: 'Task', enabled: false, jiraConnectionId: null, freshConnectionId: null, slug: 'it-service-desk', statusMappings: [], priorityMappings: [], fieldMappings: [], triggerFilters: { jiraFilters: { all: [], newItems: [], synced: [] }, freshFilters: { all: [], newItems: [], synced: [] } }, freshResolveFields: [], jiraTransitionFields: [], jiraTransitionPaths: [], freshClosedStatuses: [] }]] },
+  'saveWizardIntegration change note': { confirms: 0, requests: [['POST', '/api/integrations', { organization: { folderId: null, tags: [] }, name: 'Rule', jiraProjectKey: 'SD', jiraIssueType: 'Task', enabled: false, jiraConnectionId: null, freshConnectionId: null, slug: null, statusMappings: [], priorityMappings: [], fieldMappings: [], triggerFilters: { jiraFilters: { all: [], newItems: [], synced: [] }, freshFilters: { all: [], newItems: [], synced: [] } }, freshResolveFields: [], jiraTransitionFields: [], jiraTransitionPaths: [], freshClosedStatuses: [], changeNote: 'Map the new priority' }]] },
   toggleIntegration: { confirms: 0, requests: [['POST', '/api/integrations', { id: 'i1', name: 'Rule', jiraProjectKey: 'SD', enabled: true, jiraConnectionId: 'j', freshConnectionId: 'f', direction: 'BIDIRECTIONAL', conflictResolution: 'LAST_WINS' }]] },
   deleteIntegration: { confirms: 1, requests: [['DELETE', '/api/integrations/i1']] },
   restoreRevision: { confirms: 1, requests: [['POST', '/api/integrations/i1/revisions/2/rollback', { changeNote: 'Back to the known good mappings' }]] },
@@ -321,6 +352,7 @@ test('declining a confirmation sends no change and leaves local state alone', as
     deleteNotification: scenarios.deleteNotification,
     discardNotifications: scenarios.discardNotifications,
     deleteIntegration: scenarios.deleteIntegration,
+    deleteRuleFolder: scenarios.deleteRuleFolder,
     restoreRevision: scenarios.restoreRevision,
     resyncIntegration: scenarios.resyncIntegration,
     pollIntegrationNow: scenarios.pollIntegrationNow,

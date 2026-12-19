@@ -103,6 +103,7 @@ export function wizardEditorPart(api: ApiClient) {
       this.freshClosedStatusInput = '';
       this.holidayDateInput = '';
       this.wizardChangeNote = '';
+      this.loadWizardOrganization(null);
       this.scheduleClock = Date.now();
       this.appliedTemplateId = '';
       this.wizardDuplicate = false;
@@ -350,6 +351,7 @@ export function wizardEditorPart(api: ApiClient) {
       this.freshClosedStatusInput = '';
       this.holidayDateInput = '';
       this.wizardChangeNote = '';
+      this.loadWizardOrganization(item.id);
       this.scheduleClock = Date.now();
       this.appliedTemplateId = '';
       this.wizardDuplicate = false;
@@ -373,7 +375,7 @@ export function wizardEditorPart(api: ApiClient) {
      * Opens the editor on a copy of a rule, normalised like an edit: a new rule (no id or timestamps, so the save creates
      * one) named "<name> (copy)" and disabled, with the same connections, project, mappings and filters. Ignored records
      * belong to the original rule and are not copied, and neither is the config slug: it is unique, so the copy's save
-     * would be refused.
+     * would be refused. The copy keeps the source rule's folder and tags.
      */
     openWizardDuplicate(item: IntegrationRule): void {
       this.openWizardEdit(item);

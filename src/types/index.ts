@@ -798,6 +798,45 @@ export interface InvalidIntegration {
 }
 
 /**
+ * A folder of the Sync rules page (JFSHD-179): organization only, never read by the sync. Names are unique without regard
+ * to letter case; a folder can be empty.
+ */
+export interface RuleFolder {
+  id: string;
+  name: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+/**
+ * A rule's folder and tags (JFSHD-179), kept beside the rule: never on the rule object, never in its revisions, never
+ * read by the sync, and not Jira labels or Freshworks tags. `folderId` null is "No folder"; tags are normalized (lower
+ * case, each once, sorted).
+ */
+export interface RuleOrganization {
+  folderId: string | null;
+  tags: string[];
+}
+
+/** A rule's folder and tags in an export file: the folder by name, since folder ids are instance-specific. */
+export interface ExportedRuleOrganization {
+  folder: string | null;
+  tags: string[];
+}
+
+/** GET /api/integrations. */
+export interface IntegrationListResponse {
+  integrations: IntegrationRule[];
+  /** Per-rule counts by rule id, for every row (`invalid` ones included). */
+  summary: Record<string, IntegrationSummary>;
+  invalid: InvalidIntegration[];
+  /** Every folder, by name. */
+  folders: RuleFolder[];
+  /** Folder and tags by rule id, for every row (`invalid` ones included). */
+  organization: Record<string, RuleOrganization>;
+}
+
+/**
  * How the last completed discovery cycle of a direction read its window: `FULL` read all of it; `PARTIAL` (Freshdesk only)
  * stopped at the 300-page limit or the direction time budget and advanced the checkpoint only to the last ticket it saw.
  */
@@ -1213,7 +1252,10 @@ export interface IntegrationApplyItem {
   action: IntegrationApplyAction;
   /** The rule the slug names; null for a rule a dry run would create. */
   integrationId: string | null;
-  /** The settings an update changes, as the rule history lists them; empty for a create and an unchanged rule. */
+  /**
+   * The settings an update changes, as the rule history lists them, then its folder and tag changes
+   * (`organization.folder`, `organization.tags`) when the file has `organization`; empty for a create and an unchanged rule.
+   */
   changes: RuleChange[];
   /** The revision an applied create or update recorded; absent in a dry run and for an unchanged rule. */
   version?: number | null;
