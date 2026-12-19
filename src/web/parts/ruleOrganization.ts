@@ -175,11 +175,15 @@ export function ruleOrganizationPart(api: ApiClient) {
         this.notify('Folder "' + folder.name + '" no longer exists', 'error');
         return;
       }
-      const moved = Object.values(this.ruleOrganization).filter(o => o.folderId === folder.id).length;
+      // Every row moves, unreadable ones too (the server's `rulesMoved`), while the folder bar counts readable rules only.
+      const inFolder = Object.keys(this.ruleOrganization).filter(id => this.ruleOrganization[id].folderId === folder.id);
+      const moved = inFolder.length;
+      const unreadable = inFolder.filter(id => this.invalidIntegrations.some(row => row.id === id)).length;
       if (!await this.askConfirm({
         title: 'Delete folder "' + folder.name + '"',
         message: moved === 0 ? 'No rule is in this folder.' : plural(moved, 'rule') + ' in this folder will move to No folder.',
         details: [
+          ...(unreadable ? ['Includes ' + plural(unreadable, 'unreadable rule') + ', which the folder bar does not count'] : []),
           'Their settings, tags, links, history and on/off state stay as they are',
           'Nothing changes in Jira or Freshworks'
         ],

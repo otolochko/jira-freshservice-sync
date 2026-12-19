@@ -165,6 +165,7 @@ export function topologyPart() {
           rule.jiraConnectionId ? this.connectionName(rule.jiraConnectionId) : '',
           rule.freshConnectionId ? this.connectionName(rule.freshConnectionId) : '',
           freshTargetLabel(rule),
+          this.ruleFolderLabel(rule), ...this.ruleOrganizationOf(rule.id).tags,
         ].some(text => (text ?? '').toLowerCase().includes(needle));
       });
     },

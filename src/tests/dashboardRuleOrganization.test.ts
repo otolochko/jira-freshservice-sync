@@ -123,6 +123,18 @@ test('the folder, tag and name filters combine, and No folder keeps the rules wi
   assert.deepEqual(plain(app.invalidIntegrations.map((r: any) => r.id)), ['ghost'], 'unreadable rows are not filtered');
 });
 
+test('the search also matches folder names and rule tags', async () => {
+  const { app } = await loaded();
+  app.ruleSearch = 'BETA';
+  assert.deepEqual(ids(app.filteredIntegrations), ['r3'], 'the folder name, letter case ignored');
+  app.ruleSearch = 'eu';
+  assert.deepEqual(ids(app.filteredIntegrations), ['r2', 'r3'], 'a tag');
+  app.ruleSearch = 'pro';
+  assert.deepEqual(ids(app.filteredIntegrations), ['r1', 'r2', 'r4'], 'part of a tag');
+  app.ruleSearch = 'team';
+  assert.deepEqual(ids(app.filteredIntegrations), ['r3'], 'a folder without rules matches none');
+});
+
 test('Clear filters clears the folder and tag filters with the others', async () => {
   const { app } = await loaded();
   app.ruleFolderFilter = 'fa';
@@ -350,9 +362,10 @@ test('Delete folder asks first, naming the folder and the rules that move, then 
   assert.equal(question.title, 'Delete folder "Alpha"');
   assert.equal(question.message, '3 rules in this folder will move to No folder.', 'the unreadable row moves too');
   assert.deepEqual(plain(question.details), [
+    'Includes 1 unreadable rule, which the folder bar does not count',
     'Their settings, tags, links, history and on/off state stay as they are',
     'Nothing changes in Jira or Freshworks',
-  ]);
+  ], 'the count differs from the folder bar\'s 2, and the question says why');
   assert.equal(question.confirmLabel, 'Delete folder');
   assert.equal(question.tone, 'danger');
   assert.deepEqual(d.mutations(), [{ method: 'DELETE', url: '/api/rule-folders/fa' }]);
@@ -365,6 +378,7 @@ test('Delete folder asks first, naming the folder and the rules that move, then 
   d.answers['DELETE /api/rule-folders/fb'] = { body: { success: true, rulesMoved: 1 } };
   await app.deleteRuleFolder(FOLDERS[0]);
   assert.equal(d.asked[1].message, '1 rule in this folder will move to No folder.');
+  assert.equal(d.asked[1].details.length, 2, 'no unreadable rule, no extra line');
   assert.equal(app.ruleFolderFilter, 'f2', 'a filter on another folder stays');
   await app.deleteRuleFolder({ id: 'f2', name: 'Team 2' });
   assert.equal(d.asked[2].message, 'No rule is in this folder.');
@@ -485,6 +499,19 @@ test('the unsaved-changes check sees a folder or tag change and names the Genera
   assert.equal(app.wizardOpen, true);
   app.removeRuleTag('wizard', 'more');
   assert.equal(app.isWizardDirty(), false);
+
+  // A tag still being typed is a change, as Save would add it; blank input or a tag the rule has is none.
+  app.ruleTagEditors.wizard.input = ' , ';
+  assert.equal(app.isWizardDirty(), false, 'blank input');
+  app.ruleTagEditors.wizard.input = ' PROD';
+  assert.equal(app.isWizardDirty(), false, 'a tag the rule has');
+  app.ruleTagEditors.wizard.input = 'Night Shift';
+  assert.equal(app.isWizardDirty(), true, 'a new tag, not yet added');
+  await app.requestCloseWizard();
+  assert.deepEqual(plain(asked[1].details), ['Changed: General & direction']);
+  assert.equal(app.wizardOpen, true);
+  app.ruleTagEditors.wizard.input = 'x'.repeat(33);
+  assert.equal(app.isWizardDirty(), true, 'text Save would refuse is unsaved input too');
 });
 
 test('a preview of the draft and a toggle never carry the folder or tags', async () => {

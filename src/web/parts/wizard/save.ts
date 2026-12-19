@@ -1,5 +1,6 @@
 import type { ApiClient } from '../../apiClient.js';
 import type { App } from '../../app.js';
+import { normalizeRuleTags } from '../../../services/config/ruleOrganization.js';
 import { schedulePayload } from './schedule.js';
 import type { WizardForm } from './types.js';
 
@@ -152,9 +153,14 @@ export function wizardSavePart(api: ApiClient) {
       return !slug || SLUG_PATTERN.test(slug) ? '' : 'Not a valid slug: use 1 to 64 lower-case letters, digits and hyphens, starting and ending with a letter or digit';
     },
 
-    /** The form as the unsaved-changes guard compares it: the save payload and the rule's folder and tags, normalised for comparison only. */
+    /**
+     * The form as the unsaved-changes guard compares it: the save payload and the rule's folder and tags, normalised for
+     * comparison only. A tag still being typed counts as a tag, as Save would add it; typing one the rule has is no change.
+     */
     wizardSnapshot(): string {
-      return canonical({ ...comparable(this.wizardPayload()), organization: this.wizardOrganization() });
+      const organization = this.wizardOrganization();
+      const tags = normalizeRuleTags([...organization.tags, ...this.ruleTagEditors.wizard.input.split(',')]).filter(tag => tag !== '');
+      return canonical({ ...comparable(this.wizardPayload()), organization: { ...organization, tags } });
     },
 
     /** True when the form differs from what it was when the editor opened (`wizardBaseline`); a method, so it runs only on close. */
