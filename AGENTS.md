@@ -74,6 +74,7 @@ All files are in [`docs/`](docs/). They are large (`api-reference.md` and `proje
 | Health, metrics, Inbox, error hints | `api-reference.md` (System & Monitoring), `deployment.md` (Monitoring) | 22, 29 |
 | Alerts | `external-integrations.md` §4, `configuration.md` §2.3 | 25, 34, 38 |
 | Rule history, rollback, admin audit log | `sync-engine.md` §18, `database.md` §3.15–3.16, `api-reference.md` (revisions, rollback, `GET /api/audit/admin`), `configuration.md` §4.5 | 19, 27, 40 |
+| Rule folders and tags (Sync rules organization) | `configuration.md` §3.15, `ui-design.md`, `api-reference.md` (`/api/rule-folders`, organization) | 19, 40, 41, 47 |
 | Schema, retention, backups, restore | `database.md`, `deployment.md` §7, `sync-engine.md` §17 | 15 |
 | Historical migration, configuration import and export | `migration.md` | 41, 45 |
 | Jira and Freshworks API calls, ADF | `external-integrations.md` | 16, 21, 33, 45 |
@@ -134,7 +135,8 @@ Invariants that are easy to break. Each is one line; the details are in the docs
 - **Manual link and unlink:** a manual link copies nothing by default; unlink makes no remote call and, with `suppressRediscovery`, adds both records to `ignored_records`; lifting an ignored record (Synced issues → Ignored records, `DELETE …/ignored-records/:recordId`) removes that one row by its id and syncs nothing and writes nothing to Jira or Freshworks (§17).
 - **Retention** purges COMPLETED and FAILED jobs, logs and resolved, linked creation intents; PENDING and PROCESSING jobs, unresolved or rejected intents, rule revisions and admin audit rows are never purged.
 - **Rule history and admin audit:** a rule write records its revision inside `saveIntegration`/`deleteIntegration`; a rollback is an ordinary save through `saveRule` that keeps the rule's connections, slug and on/off state and undoes nothing in Jira or Freshworks; every non-GET route is in `AUDITED_ROUTES` or `READ_ONLY_POSTS`, and neither table ever holds a secret, a request body or any part of the session cookie (§40).
-- **Declarative apply:** `POST /api/integrations/apply` matches rules by `slug` (unique), builds each from the file alone, keeps id, `createdAt`, on/off state and the connections the file does not name, and saves every create and update through `saveRule` in one transaction (`APPLY` revisions) or nothing; it never deletes a rule or writes to Jira or Freshworks, and its dry run is a separate read-only route, never audited (§41).
+- **Declarative apply:** `POST /api/integrations/apply` matches rules by `slug` (unique), builds each from the file alone, keeps id, `createdAt`, on/off state, the connections the file does not name and the folder and tags of a file without `organization`, and saves every create and update of a rule through `saveRule` in one transaction (`APPLY` revisions) or nothing (an update of only folder and tags writes no rule); it never deletes a rule or writes to Jira or Freshworks, and its dry run is a separate read-only route, never audited (§41).
+- **Rule folders and tags** live beside the rule (`rule_folders`, `integrations.folder_id` and `org_tags`), never in `IntegrationRule`, a revision or a job: organizing (`PUT …/organization`, `/api/rule-folders`) runs no save guard and changes no configuration, `updated_at`, revision, job, checkpoint or list order; files carry them as `organization`; they are neither access control nor Jira labels or Freshworks tags (§47).
 - **Backups:** there is no restore in the UI (manual procedure in `deployment.md`), and a backup download is allowed only when `SETTINGS_ENCRYPTION_KEY` is set (§15).
 - **Reconcile links** (after a restore) links only pairs proven on both records, runs only on a disabled rule (also while sync is paused for maintenance), never writes to Jira or Freshworks and never lifts an ignored record (§15, §23).
 - **Migration cancel:** a cancel marks the task `CANCELLING`, which every "task running" check counts like `RUNNING`; the run writes `CANCELLED` when its operation in flight ends, so every exit path of a run writes a final status (§15).
@@ -167,12 +169,10 @@ Every script and the Docker commands: [`docs/tools-and-scripts.md`](docs/tools-a
 
 ## Coding Conventions
 
-- **Language:** TypeScript with strict ES2022 / NodeNext module resolution
-- **Framework:** Fastify v5 with plugin architecture
+- **Language and framework:** TypeScript with strict ES2022 / NodeNext module resolution; Fastify v5 with plugin architecture
 - **Database:** Synchronous `better-sqlite3` with WAL mode — no async DB calls
 - **HTTP Client:** Axios for all external API calls (Jira, Freshworks, alert webhooks)
-- **Logging:** Pino (structured JSON in production, pretty-print in development)
-- **Validation:** Zod schemas for input validation
+- **Logging and validation:** Pino (structured JSON in production, pretty-print in development); Zod schemas for input validation
 - **Error Handling:** Try/catch with structured error logging to `sync_logs` table
 - **ID Generation:** `crypto.randomUUID()` for all entity IDs
 - **Comments:** JSDoc-style comments on public functions and complex logic

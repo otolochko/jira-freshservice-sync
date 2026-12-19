@@ -358,3 +358,46 @@ test('a rollback goes through the save guards and captures the mapping baselines
     assert.match(refused.json().error, /^The rule cannot be saved enabled: /);
   } finally { await f.close(); }
 });
+
+test('revisions never hold a rule\'s folder or tags, organizing records none, and a rollback leaves them as they are (JFSHD-179)', async () => {
+  const f = await fixture();
+  try {
+    const folderA = f.db.createRuleFolder('Folder A');
+    const folderB = f.db.createRuleFolder('Folder B');
+    const base = { id: 'r1', jiraProjectKey: 'TEST', jiraIssueType: 'Task', enabled: false };
+    const organize = (folderId: string | null, tags: string[]) =>
+      f.app.inject({ method: 'PUT', url: '/api/integrations/r1/organization', headers: admin, payload: { folderId, tags } });
+    assert.equal((await f.save({ ...base, name: 'Original', organization: { folderId: folderA.id, tags: ['Alpha'] } })).statusCode, 200);
+    assert.equal((await f.save({ ...base, name: 'Changed', organization: { folderId: folderA.id, tags: ['alpha', 'beta'] } })).statusCode, 200);
+    assert.equal(f.db.currentRuleVersion('r1'), 2);
+
+    // Organizing alone adds no revision.
+    assert.equal((await organize(folderB.id, ['gamma'])).statusCode, 200);
+    assert.equal(f.db.currentRuleVersion('r1'), 2);
+
+    // Neither a stored snapshot nor the history's diffs mention folder or tags.
+    const stored = f.raw.prepare('SELECT snapshot_json, summary FROM integration_revisions WHERE integration_id = ?').all('r1') as Array<{ snapshot_json: string; summary: string }>;
+    assert.equal(stored.length, 2);
+    for (const row of stored) assert.doesNotMatch(`${row.snapshot_json} ${row.summary}`, /organization|folder|tags|alpha|beta|gamma/i);
+    for (const version of [1, 2]) assert.equal('organization' in f.db.getIntegrationRevision('r1', version)!.snapshot!, false, `v${version}`);
+    const history = await f.history('r1');
+    assert.deepEqual(history.body.revisions.map(r => [r.version, r.summary]), [[2, 'Changed: Rule name'], [1, 'Created']]);
+    assert.ok(history.body.revisions.every(r => r.changes.every(change => !change.field.startsWith('organization'))));
+
+    // A rollback restores the settings and leaves the folder and tags as they are now.
+    const response = await f.rollback('r1', 1);
+    assert.equal(response.statusCode, 200, response.body);
+    assert.equal(f.db.getIntegration('r1')!.name, 'Original');
+    assert.deepEqual(f.db.getRuleOrganization('r1'), { folderId: folderB.id, tags: ['gamma'] });
+    assert.equal('organization' in response.json().integration, false);
+    const rollback = (await f.history('r1', '?limit=1')).body.revisions[0];
+    assert.deepEqual([rollback.kind, rollback.summary, rollback.changes.map(change => change.field)], ['ROLLBACK', 'Rolled back to v1', ['name']]);
+    assert.doesNotMatch(JSON.stringify(f.db.getIntegrationRevision('r1', 3)), /organization|folder|gamma/i);
+
+    // Also when nothing is organized now: the rolled-back revision never brings folder or tags back.
+    assert.equal((await organize(null, [])).statusCode, 200);
+    assert.equal((await f.save({ ...base, name: 'Third' })).statusCode, 200);
+    assert.equal((await f.rollback('r1', 1)).statusCode, 200);
+    assert.deepEqual(f.db.getRuleOrganization('r1'), { folderId: null, tags: [] });
+  } finally { await f.close(); }
+});

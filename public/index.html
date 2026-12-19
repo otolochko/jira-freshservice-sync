@@ -361,6 +361,88 @@
       </form>
     </dialog>
 
+    <!-- Folder dialog (Sync rules): create and rename -->
+    <dialog x-ref="ruleFolderDialog" id="rule-folder-dialog" aria-labelledby="rule-folder-title" class="w-full max-w-md p-4"
+      @cancel="ruleFolderBusy &amp;&amp; $event.preventDefault()"
+      @click.self="ruleFolderBusy || $el.close()">
+      <form @submit.prevent="saveRuleFolder()" class="bg-slate-900 border border-slate-700 rounded-lg shadow-2xl p-5 space-y-4 text-sm">
+        <div>
+          <h2 id="rule-folder-title" class="font-semibold text-base text-fg" x-text="ruleFolderMode === 'rename' ? 'Rename folder' : 'New folder'"></h2>
+          <p class="mt-1 text-xs text-slate-400">Folders only organize the Sync rules page. They are not sent to Jira or Freshworks.</p>
+        </div>
+        <fieldset :disabled="ruleFolderBusy" class="min-w-0">
+          <label for="rule-folder-name" class="block text-xs font-medium text-slate-300">Folder name</label>
+          <input id="rule-folder-name" type="text" x-model="ruleFolderName" @input="ruleFolderError = ''" maxlength="64" autofocus required autocomplete="off"
+            class="mt-1.5 w-full bg-slate-900 border border-slate-700/80 rounded-md px-3 py-2 text-sm text-fg placeholder-slate-500 focus:border-blue-500">
+        </fieldset>
+        <p x-show="ruleFolderError" role="alert" class="text-xs text-rose-400 break-words" x-text="ruleFolderError"></p>
+        <div class="flex justify-end gap-2">
+          <button type="button" @click="$refs.ruleFolderDialog.close()" :disabled="ruleFolderBusy" class="px-4 py-2.5 text-xs font-medium rounded-md border border-slate-700 hover:bg-slate-800 cursor-pointer disabled:opacity-50">Cancel</button>
+          <button type="submit" :disabled="!ruleFolderName.trim() || ruleFolderBusy"
+            class="px-4 py-2.5 bg-fg hover:bg-fg/90 disabled:opacity-40 disabled:cursor-not-allowed text-canvas text-xs font-medium rounded-md flex items-center gap-2 cursor-pointer">
+            <i class="icon-folder-check" aria-hidden="true"></i>
+            <span x-text="ruleFolderBusy ? 'Saving…' : (ruleFolderMode === 'rename' ? 'Rename' : 'Create folder')"></span>
+          </button>
+        </div>
+      </form>
+    </dialog>
+
+    <!-- Folder and tags of one rule (Sync rules) -->
+    <dialog x-ref="ruleOrganizeDialog" id="rule-organize-dialog" aria-labelledby="rule-organize-title" class="w-full max-w-md p-4"
+      @cancel="organizeBusy &amp;&amp; $event.preventDefault()"
+      @click.self="organizeBusy || $el.close()">
+      <form @submit.prevent="saveRuleOrganization()" class="bg-slate-900 border border-slate-700 rounded-lg shadow-2xl p-5 space-y-4 text-sm">
+        <div>
+          <h2 id="rule-organize-title" class="font-semibold text-base text-fg">Folder and tags</h2>
+          <p class="mt-1 text-xs text-slate-400 break-words" x-text="getIntegrationName(organizeRuleId)"></p>
+          <p class="mt-2 text-xs text-slate-400">Tags and folders only organize the Sync rules page. They are not sent to Jira or Freshworks and are not Jira labels or Freshworks tags. Filters do not restrict access to any rule.</p>
+        </div>
+        <fieldset :disabled="organizeBusy" class="min-w-0 space-y-4">
+          <div>
+            <label for="rule-organize-folder" class="block text-xs font-medium text-slate-300">Folder</label>
+            <select id="rule-organize-folder" x-model="organizeFolderId" class="mt-1.5 w-full bg-slate-900 border border-slate-700/80 rounded-md px-3 py-2 text-sm text-fg focus:border-blue-500">
+              <option value="">No folder</option>
+              <template x-for="folder in ruleFolders" :key="folder.id">
+                <option :value="folder.id" :selected="folder.id === organizeFolderId" x-text="folder.name"></option>
+              </template>
+            </select>
+          </div>
+          <div>
+            <label for="rule-organize-tags" class="block text-xs font-medium text-slate-300">Rule tags</label>
+            <ul x-show="ruleTagEditors.organize.tags.length > 0" class="mt-1.5 flex flex-wrap gap-1.5" aria-label="Tags of the rule">
+              <template x-for="tag in ruleTagEditors.organize.tags" :key="tag">
+                <li class="inline-flex items-center gap-1 pl-2 pr-1 py-0.5 rounded-full text-[11px] font-medium border bg-slate-800 text-slate-300 border-slate-700">
+                  <span x-text="tag"></span>
+                  <button type="button" @click="removeRuleTag('organize', tag)" :aria-label="'Remove tag ' + tag" class="p-0.5 rounded-full text-slate-400 hover:text-fg cursor-pointer"><i class="icon-x text-[10px]" aria-hidden="true"></i></button>
+                </li>
+              </template>
+            </ul>
+            <input id="rule-organize-tags" type="text" list="rule-tag-suggestions" x-model="ruleTagEditors.organize.input" autocomplete="off" spellcheck="false"
+              @input="onRuleTagInput('organize')" @keydown.enter.prevent="commitRuleTagInput('organize')"
+              aria-describedby="rule-organize-tags-help"
+              class="mt-1.5 w-full bg-slate-900 border border-slate-700/80 rounded-md px-3 py-2 text-sm text-fg placeholder-slate-500 focus:border-blue-500" placeholder="Type a tag, then press Enter or a comma">
+            <p id="rule-organize-tags-help" class="mt-1 text-[11px] text-slate-500">Up to 20 tags of up to 32 characters; lower case, each tag once.</p>
+            <p x-show="ruleTagEditors.organize.error" role="alert" class="mt-1 text-xs text-rose-400 break-words" x-text="ruleTagEditors.organize.error"></p>
+          </div>
+        </fieldset>
+        <p x-show="organizeError" role="alert" class="text-xs text-rose-400 break-words" x-text="organizeError"></p>
+        <div class="flex justify-end gap-2">
+          <button type="button" @click="$refs.ruleOrganizeDialog.close()" :disabled="organizeBusy" class="px-4 py-2.5 text-xs font-medium rounded-md border border-slate-700 hover:bg-slate-800 cursor-pointer disabled:opacity-50">Cancel</button>
+          <button type="submit" :disabled="organizeBusy"
+            class="px-4 py-2.5 bg-fg hover:bg-fg/90 disabled:opacity-40 disabled:cursor-not-allowed text-canvas text-xs font-medium rounded-md flex items-center gap-2 cursor-pointer">
+            <i class="icon-tags" aria-hidden="true"></i>
+            <span x-text="organizeBusy ? 'Saving…' : 'Save'"></span>
+          </button>
+        </div>
+      </form>
+    </dialog>
+    <!-- The tags in use, offered by both tag inputs -->
+    <datalist id="rule-tag-suggestions">
+      <template x-for="choice in ruleTagChoices" :key="choice.tag">
+        <option :value="choice.tag"></option>
+      </template>
+    </datalist>
+
     <!-- ========================================== -->
     <!-- TAB 1: DASHBOARD VIEW                      -->
     <!-- ========================================== -->
@@ -1672,11 +1754,45 @@
         </div>
       </div>
 
+      <!-- Folders: one level, organization of this page only (never sent to Jira or Freshworks) -->
+      <div x-show="integrations.length > 0 || ruleFolders.length > 0" x-cloak class="flex flex-wrap items-center gap-2">
+        <div role="radiogroup" aria-label="Folders" class="flex flex-wrap items-center gap-1 bg-slate-900 p-1 rounded-md border border-slate-800 text-xs font-medium">
+          <template x-for="choice in ruleFolderTabs" :key="'folder-' + choice.id">
+            <button
+              type="button"
+              role="radio"
+              :aria-checked="ruleFolderFilter === choice.id ? 'true' : 'false'"
+              @click="ruleFolderFilter = choice.id"
+              :class="ruleFolderFilter === choice.id ? 'bg-slate-800 text-fg' : 'text-slate-400 hover:text-fg'"
+              class="px-3 py-1.5 rounded-lg transition-colors cursor-pointer inline-flex items-center gap-1.5 max-w-xs">
+              <i x-show="choice.id !== ''" class="icon-folder text-xs shrink-0" aria-hidden="true"></i>
+              <span class="truncate" x-text="choice.label"></span>
+              <span class="font-mono text-[11px] text-slate-400" x-text="choice.count"></span>
+            </button>
+          </template>
+        </div>
+        <button type="button" @click="openRuleFolderDialog()" aria-haspopup="dialog"
+          class="px-3 py-1.5 bg-card hover:bg-slate-800 text-fg text-xs font-medium rounded-lg transition-colors cursor-pointer flex items-center gap-1.5 border border-slate-700">
+          <i class="icon-folder-plus text-xs" aria-hidden="true"></i>
+          <span>New folder</span>
+        </button>
+        <button type="button" x-show="selectedRuleFolder" x-cloak @click="openRuleFolderDialog(selectedRuleFolder)" aria-haspopup="dialog"
+          class="px-3 py-1.5 bg-card hover:bg-slate-800 text-fg text-xs font-medium rounded-lg transition-colors cursor-pointer flex items-center gap-1.5 border border-slate-700">
+          <i class="icon-folder-pen text-xs" aria-hidden="true"></i>
+          <span>Rename folder</span>
+        </button>
+        <button type="button" x-show="selectedRuleFolder" x-cloak @click="deleteRuleFolder(selectedRuleFolder)"
+          class="px-3 py-1.5 bg-card hover:bg-rose-500/10 text-rose-400 text-xs font-medium rounded-lg border border-slate-700 transition-colors cursor-pointer flex items-center gap-1.5">
+          <i class="icon-folder-x text-xs" aria-hidden="true"></i>
+          <span>Delete folder</span>
+        </button>
+      </div>
+
       <!-- Filters and the List / Map switch -->
       <div x-show="integrations.length > 0" class="flex flex-wrap items-end gap-3">
         <div class="w-full sm:w-64">
           <label for="rules-search" class="block text-xs font-medium text-slate-300 mb-1.5">Search</label>
-          <input id="rules-search" type="search" x-model="ruleSearch" placeholder="Name, project key or connection" autocomplete="off" class="w-full px-3 py-1.5 bg-slate-950 border border-slate-800 rounded-md text-sm text-fg">
+          <input id="rules-search" type="search" x-model="ruleSearch" placeholder="Name, project, connection or tag" autocomplete="off" class="w-full px-3 py-1.5 bg-slate-950 border border-slate-800 rounded-md text-sm text-fg">
         </div>
         <div>
           <label for="rules-state" class="block text-xs font-medium text-slate-300 mb-1.5">State</label>
@@ -1702,6 +1818,15 @@
             <option value="">All connections</option>
             <template x-for="c in connections" :key="c.id">
               <option :value="c.id" :selected="c.id === ruleConnectionFilter" x-text="connectionLabel(c)"></option>
+            </template>
+          </select>
+        </div>
+        <div x-show="ruleTagChoices.length > 0" x-cloak class="max-w-full">
+          <label for="rules-tag" class="block text-xs font-medium text-slate-300 mb-1.5">Rule tag</label>
+          <select id="rules-tag" x-model="ruleTagFilter" class="max-w-full bg-slate-900 border border-slate-700/80 rounded-md px-3 py-1.5 text-sm text-fg focus:border-blue-500 transition-colors">
+            <option value="">All tags</option>
+            <template x-for="choice in ruleTagChoices" :key="choice.tag">
+              <option :value="choice.tag" :selected="choice.tag === ruleTagFilter" x-text="choice.tag + ' (' + choice.count + ')'"></option>
             </template>
           </select>
         </div>
@@ -1789,6 +1914,18 @@
                   </span>
                 </div>
 
+                <!-- Folder and tags (organization of this page only) -->
+                <p x-show="ruleFolderLabel(item) || ruleOrganizationOf(item.id).tags.length > 0" x-cloak class="text-xs text-slate-400 flex items-center gap-x-3 gap-y-1 flex-wrap">
+                  <span x-show="ruleFolderLabel(item)" class="flex items-center gap-1.5 min-w-0"><i class="icon-folder text-slate-500" aria-hidden="true"></i><span class="sr-only">Folder:</span><b class="text-slate-200 font-medium truncate" x-text="ruleFolderLabel(item)"></b></span>
+                  <template x-for="tag in ruleOrganizationOf(item.id).tags" :key="tag">
+                    <button type="button" @click="ruleTagFilter = tag" :aria-label="'Show rules tagged ' + tag" :title="'Show rules tagged ' + tag"
+                      :class="ruleTagFilter === tag ? 'bg-blue-500/10 text-blue-400 border-blue-500/30' : 'bg-slate-800 text-slate-300 border-slate-700 hover:text-fg'"
+                      class="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-medium border cursor-pointer transition-colors">
+                      <i class="icon-tag text-[10px]" aria-hidden="true"></i><span x-text="tag"></span>
+                    </button>
+                  </template>
+                </p>
+
                 <!-- Connections -->
                 <p class="text-xs text-slate-400 flex items-center gap-x-3 gap-y-0.5 flex-wrap">
                   <span x-show="item.jiraConnectionId" class="flex items-center gap-1.5 min-w-0"><i class="fa-brands fa-jira text-blue-400" aria-hidden="true"></i><span class="sr-only">Jira connection:</span><b class="text-slate-200 font-medium truncate" x-text="connectionName(item.jiraConnectionId)"></b></span>
@@ -1839,7 +1976,7 @@
               </div>
 
               <!-- Enable switch and actions -->
-              <div class="flex items-center gap-2 shrink-0 flex-wrap">
+              <div class="flex items-center gap-2 flex-wrap lg:justify-end">
                 <button 
                   @click="toggleIntegration(item)" 
                   class="relative inline-flex h-6 w-11 shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out mr-1"
@@ -1902,6 +2039,13 @@
                   title="Open a copy of this rule in the editor; the copy is saved as a new, disabled rule" :aria-label="'Duplicate ' + (item.name || item.jiraProjectKey)">
                   <i class="icon-copy text-xs" aria-hidden="true"></i>
                   <span>Duplicate</span>
+                </button>
+                <button type="button"
+                  @click="openRuleOrganize(item)" aria-haspopup="dialog"
+                  class="px-3 py-1.5 bg-card hover:bg-slate-800 text-fg text-xs font-medium rounded-lg transition-colors cursor-pointer flex items-center gap-1.5 border border-slate-700"
+                  title="Put this rule in a folder and tag it; this only organizes this page" :aria-label="'Folder and tags of ' + (item.name || item.jiraProjectKey)">
+                  <i class="icon-tags text-xs" aria-hidden="true"></i>
+                  <span>Folder and tags</span>
                 </button>
                 <button 
                   @click="deleteIntegration(item.id)"
@@ -3457,6 +3601,34 @@
               class="w-full bg-slate-950 border rounded-md px-3.5 py-2 text-sm text-fg font-mono focus:border-blue-500 transition-colors">
             <p id="wizard-slug-help" class="text-[11px] mt-1" :class="wizardSlugError ? 'text-rose-400' : 'text-slate-500'"
               x-text="wizardSlugError || 'Lowercase letters, digits and hyphens, unique across rules. sync-hub config apply and POST /api/integrations/apply find the rule by it.'"></p>
+          </div>
+          <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
+            <div>
+              <label for="wizard-folder" class="block text-xs font-medium text-slate-300 mb-1.5">Folder <span class="text-slate-500 font-normal">(optional)</span></label>
+              <select id="wizard-folder" x-model="wizardFolderId" class="w-full bg-slate-950 border border-slate-700/80 rounded-md px-3.5 py-2 text-sm text-fg focus:border-blue-500 transition-colors">
+                <option value="">No folder</option>
+                <template x-for="folder in ruleFolders" :key="folder.id">
+                  <option :value="folder.id" :selected="folder.id === wizardFolderId" x-text="folder.name"></option>
+                </template>
+              </select>
+            </div>
+            <div>
+              <label for="wizard-tags" class="block text-xs font-medium text-slate-300 mb-1.5">Rule tags <span class="text-slate-500 font-normal">(optional)</span></label>
+              <ul x-show="ruleTagEditors.wizard.tags.length > 0" class="mb-1.5 flex flex-wrap gap-1.5" aria-label="Tags of the rule">
+                <template x-for="tag in ruleTagEditors.wizard.tags" :key="tag">
+                  <li class="inline-flex items-center gap-1 pl-2 pr-1 py-0.5 rounded-full text-[11px] font-medium border bg-slate-800 text-slate-300 border-slate-700">
+                    <span x-text="tag"></span>
+                    <button type="button" @click="removeRuleTag('wizard', tag)" :aria-label="'Remove tag ' + tag" class="p-0.5 rounded-full text-slate-400 hover:text-fg cursor-pointer"><i class="icon-x text-[10px]" aria-hidden="true"></i></button>
+                  </li>
+                </template>
+              </ul>
+              <input id="wizard-tags" type="text" list="rule-tag-suggestions" x-model="ruleTagEditors.wizard.input" autocomplete="off" spellcheck="false"
+                @input="onRuleTagInput('wizard')" @keydown.enter.prevent="commitRuleTagInput('wizard')"
+                aria-describedby="wizard-tags-help" placeholder="Type a tag, then press Enter or a comma"
+                class="w-full bg-slate-950 border border-slate-700/80 rounded-md px-3.5 py-2 text-sm text-fg focus:border-blue-500 transition-colors">
+              <p x-show="ruleTagEditors.wizard.error" role="alert" class="text-[11px] mt-1 text-rose-400 break-words" x-text="ruleTagEditors.wizard.error"></p>
+            </div>
+            <p id="wizard-tags-help" class="sm:col-span-2 text-[11px] text-slate-500">Folders and tags only organize the Sync rules page. They are not sent to Jira or Freshworks, are not Jira labels or Freshworks tags, and are not part of the rule's history.</p>
           </div>
 
           <!-- Connections -->

@@ -35,6 +35,7 @@ erDiagram
     integrations ||--o{ creation_intents : "owns create attempts (logical, no FK)"
     integrations ||--o{ side_effect_intents : "reserves side effects (logical, no FK)"
     sync_links ||--o{ side_effect_intents : "link-scoped effects (logical, no FK)"
+    rule_folders ||--o{ integrations : "organizes (logical, no FK; organization only)"
     integrations ||--o{ ignored_records : "records excluded from re-creation"
     integrations ||--o{ integration_revisions : "configuration history (logical, no FK; kept after delete)"
 
@@ -57,6 +58,8 @@ erDiagram
         TEXT id PK "Rule UUID"
         TEXT name "Human-readable rule name"
         TEXT slug "Config slug for declarative apply (NULL = none; unique when set)"
+        TEXT folder_id "Rule folder of the Sync rules page (NULL = none; organization only, not on IntegrationRule)"
+        TEXT org_tags "JSON array of organizational tags (NULL = none; not on IntegrationRule)"
         INTEGER enabled "Flag: 1 active, 0 disabled"
         TEXT jira_connection_id "Jira connection (NULL = unassigned)"
         TEXT fresh_connection_id "Freshworks connection (NULL = unassigned)"
@@ -248,6 +251,14 @@ erDiagram
         DATETIME created_at "Creation timestamp"
     }
 
+    rule_folders {
+        TEXT id PK "Folder UUID"
+        TEXT name "Display name, letter case kept"
+        TEXT name_key UK "Lower-case name: unique without regard to letter case"
+        DATETIME created_at "Creation timestamp"
+        DATETIME updated_at "Rename timestamp"
+    }
+
     sessions {
         TEXT token_hash PK "SHA-256 hex digest of the session cookie token"
         TEXT token_digest "SHA-256 digest binding the session to MANAGEMENT_API_TOKEN"
@@ -399,6 +410,8 @@ Databases created before the removal of the cosmetic rule group label keep an un
 | `resync_checks` | `INTEGER` | `NOT NULL` | `0` | Sweep active links every polling cycle, whatever the active interval in `linked_sweep` says. |
 | `polling_interval_seconds` | `INTEGER` | `NOT NULL` | `120` | Seconds between successful discovery passes. |
 | `linked_sweep` | `TEXT` | `NULL` | `NULL` | JSON `LinkedSweepConfig`; `NULL` and missing keys read as active enabled / 15 min, closed enabled / 1440 min. |
+| `folder_id` | `TEXT` | `NULL` (added via `ensureColumn`), no foreign key | `NULL` | The rule's folder ([`rule_folders`](#317-rule_folders)) on the Sync rules page (JFSHD-179). `NULL` means no folder. An id that names no folder reads as no folder. Organization only: it is not mapped into `IntegrationRule`, so a rule save never touches it, rule revisions never contain it and the sync never reads it. |
+| `org_tags` | `TEXT` | `NULL` (added via `ensureColumn`) | `NULL` | The rule's organizational tags (JFSHD-179): a JSON array of normalized, sorted strings; `NULL`, or a value that is not a JSON array, reads as no tags, and elements that are not strings are dropped. Same scope as `folder_id`. Not Jira labels and not Freshworks tags. |
 | `created_at` | `DATETIME` | `NULL` | `CURRENT_TIMESTAMP` | Rule creation timestamp, whole seconds. Rules are listed newest first (`ORDER BY created_at DESC, rowid`), and rules created in the same second keep their creation order. The dashboard, the export and each polling pass follow this order; it never decides which of several matching rules syncs a record ([Sync Engine §2](sync-engine.md#2-event-flow)). |
 | `updated_at` | `DATETIME` | `NULL` | `CURRENT_TIMESTAMP` | Rule modification timestamp. |
 
@@ -685,6 +698,22 @@ The admin audit log (JFSHD-127): one row per authenticated mutation request to t
 
 ---
 
+### 3.17 `rule_folders`
+
+The folders of the Sync rules page (JFSHD-179), one level, no nesting. A folder only organizes the page: the sync never reads it, and it is not part of a rule's configuration or history ([Configuration §3.15](configuration.md#315-folders-and-rule-tags)). A rule belongs to at most one folder through `integrations.folder_id` (and carries its tags in `integrations.org_tags`).
+
+| Column | Type | Constraints | Default | Description |
+| :--- | :--- | :--- | :--- | :--- |
+| `id` | `TEXT` | `PRIMARY KEY` | *None* | Folder UUID. |
+| `name` | `TEXT` | `NOT NULL` | *None* | Display name as normalized: Unicode NFC, trimmed, every run of white space one space, letter case kept; 1 to 64 characters, no control characters (checked by the API). |
+| `name_key` | `TEXT` | `NOT NULL UNIQUE` | *None* | The name in lower case: two names that differ only in letter case are one folder. |
+| `created_at` | `DATETIME` | `NULL` | `CURRENT_TIMESTAMP` | Creation timestamp. |
+| `updated_at` | `DATETIME` | `NULL` | `CURRENT_TIMESTAMP` | Set by a rename. |
+
+There is no foreign key between `integrations.folder_id` and this table. `deleteRuleFolder` sets `folder_id` to `NULL` for the folder's rules and deletes the folder in one transaction; `deleteIntegration` removes a rule's `folder_id` and `org_tags` with its row. Setting a rule's folder and tags (`setRuleOrganization`) never changes `integrations.updated_at`, and it also works on a row whose configuration cannot be parsed. Retention never purges folders.
+
+---
+
 ## 4. Indexes
 
 The following database indexes are explicitly defined in [`AppDatabase.initSchema()`](../src/db/database.ts) to guarantee optimal query performance. `sync_links` `(jira_connection_id, jira_issue_key)` and `(fresh_connection_id, fresh_ticket_id)` are served by the automatic indexes of their `UNIQUE` constraints; the former explicit `idx_sync_links_jira_key` / `idx_sync_links_fresh_id` duplicates are dropped on startup.
@@ -715,6 +744,7 @@ The following database indexes are explicitly defined in [`AppDatabase.initSchem
 | `idx_queue_status_sched` | `queue_jobs` | `(status, scheduled_at)` | Crucial composite index used by [`claimNextJob()`](../src/db/database.ts) to retrieve pending jobs eligible for execution (`status = 'PENDING' AND scheduled_at <= ?`). |
 | `idx_migrations_created` | `migration_tasks` | `(created_at DESC)` | Optimizes listing and status monitoring for bulk migration tasks. |
 | `idx_sessions_expires_at` | `sessions` | `(expires_at)` | Speeds up periodic cleanup of expired dashboard sessions. |
+| `rule_folders.name_key` (automatic) | `rule_folders` | `(name_key)` | The `UNIQUE` constraint: at most one folder per name without regard to letter case; serves `findRuleFolderByName` and the name order of `listRuleFolders`. |
 | `idx_integrations_slug` | `integrations` | `(slug) WHERE slug IS NOT NULL` | Partial `UNIQUE` index: at most one rule per config slug (rules without one are not indexed); serves `findIntegrationBySlug`. |
 | `idx_admin_audit_action` | `admin_audit_logs` | `(action)` | Admin audit filter by action; the implicit rowid serves the newest-first order. |
 | `idx_admin_audit_resource` | `admin_audit_logs` | `(resource_type, resource_id)` | Admin audit filter by resource. |
@@ -1212,6 +1242,8 @@ ensureColumn('integrations', 'slug', 'TEXT');
 ensureColumn('integrations', 'fresh_company_id', 'INTEGER');
 ensureColumn('integrations', 'fresh_product_id', 'INTEGER');
 ensureColumn('integrations', 'fresh_workspace_id', 'INTEGER');
+ensureColumn('integrations', 'folder_id', 'TEXT');
+ensureColumn('integrations', 'org_tags', 'TEXT');
 ensureColumn('queue_jobs', 'dedup_key', 'TEXT');
 ensureColumn('queue_jobs', 'priority', 'INTEGER NOT NULL DEFAULT 0');
 ensureColumn('queue_jobs', 'integration_id', 'TEXT');
@@ -1254,6 +1286,9 @@ What changes:
 `SCHEMA_VERSION` is `3`. The idempotent schema step creates [`integration_revisions`](#315-integration_revisions) and [`admin_audit_logs`](#316-admin_audit_logs) with their indexes and adds `sync_logs.rule_version`. Then, only when `user_version < 3` and inside the same transaction, `seedBaselineRevisions()` gives every rule that has no revision a `BASELINE` revision 1 (actor `system`, summary `Recorded at upgrade`) with its current configuration as the snapshot, so its first change has something to compare with; a row that cannot be parsed gets no snapshot. It skips rules that already have a revision, so a rerun adds nothing.
 
 **Rolling back to v2.0.0.** A v2 build refuses a version 3 database (`Database schema version 3 is newer than this build supports (2)`). Stop the service, then either restore the backup taken before the upgrade, or run `PRAGMA user_version = 2;` on the database (for example `sqlite3 ./data/sync.db "PRAGMA user_version = 2;"`). The new tables and the column stay and are inert: v2 neither reads nor writes them. Rule changes made under v2 record no revision, and its admin requests no audit row. Upgrading again runs the baseline step once more, for rules created meanwhile only; a rule that already has revisions keeps them, so its next save compares with the last revision recorded before the rollback.
+
+### 2d. Folders and rule tags (no schema version change)
+The first start with JFSHD-179 creates [`rule_folders`](#317-rule_folders) and adds `integrations.folder_id` and `integrations.org_tags` with `ensureColumn`. `SCHEMA_VERSION` stays `3`; existing rules have no folder and no tags, and an earlier build ignores the table and the columns, so a rollback of the program needs no database step.
 
 ### 3. ORM Mapping & Resilience
 Data reading methods (such as [`mapIntegrationRow()`](../src/db/database.ts)) provide safe defaults when parsing JSON columns:

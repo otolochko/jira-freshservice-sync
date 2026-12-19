@@ -17,10 +17,12 @@ import {
   sessionTtlMs,
   verifySameOrigin
 } from '../services/http/sessionAuth.js';
-import { AppDatabase, ConnectionUnreadableError, type LogRunFilters, DEFAULT_LINKED_SWEEP, LegacyLinkConflictError, QUEUE_PRIORITY, QUEUE_TIERS, connectionSiteKey, connectionTargetKey } from '../db/database.js';
+import { AppDatabase, ConnectionUnreadableError, type LogRunFilters, DEFAULT_LINKED_SWEEP, LegacyLinkConflictError, QUEUE_PRIORITY, QUEUE_TIERS, RuleFolderNameTakenError, RuleFolderNotFoundError, connectionSiteKey, connectionTargetKey } from '../db/database.js';
 import type { UnreadableConnection, RevisionContext, RecordedRevision } from '../db/database.js';
 import { adminActor, auditDetails, registerAdminAudit, type AuditIdentity } from '../services/http/adminAudit.js';
 import { diffRuleSnapshots, type RuleSnapshot } from '../services/config/ruleRevisions.js';
+import { MAX_RULE_TAGS, folderNameProblem, normalizeFolderName, normalizeRuleTag, normalizeRuleTags, organizationChanges, ruleTagProblem,
+  type NamedRuleOrganization } from '../services/config/ruleOrganization.js';
 import { logRetention } from '../db/retention.js';
 import { maintenanceState, setMaintenancePaused } from '../db/maintenance.js';
 import { BackupService, BackupInProgressError } from '../db/backup.js';
@@ -57,7 +59,8 @@ import { isWithinSchedule, isValidTimeZone, isValidDateKey, canonicalTimeZoneCas
 import { IntegrationRule, Connection, JiraConfig, FreshConfig, NotificationConfig, AlertNotification, type LinkDetails,
   type TitleTemplates, type CommentHeaderTemplates, type LabelTagFilter, type JiraCreateMetaResult,
   type JqlTestResult, type RulePreviewResult, type AdminAuthMode, type IntegrationRevision, type IntegrationRevisionsPage,
-  type AdminAuditPage, type IntegrationApplyItem, type IntegrationApplyResponse, type QueueListJob } from '../types/index.js';
+  type AdminAuditPage, type IntegrationApplyItem, type IntegrationApplyResponse, type QueueListJob, type RuleOrganization,
+  type ExportedRuleOrganization, type IntegrationListResponse } from '../types/index.js';
 
 /** Failed-authentication limiter: at most this many failures per client IP per window. */
 const AUTH_FAILURE_LIMIT = 20;
@@ -222,6 +225,31 @@ const integrationSchema = z.object({
 /** Optional note of a rule save or rollback, stored on the revision only (never on the rule); blank means none. */
 const changeNoteSchema = z.preprocess(value => value === null || (typeof value === 'string' && value.trim() === '') ? undefined : value,
   z.string().trim().max(500, 'changeNote must be at most 500 characters').optional());
+/** Adds the problem a check reports (null when none) as the value's issue. */
+const problemOf = (check: (value: string) => string | null) => (value: string, ctx: z.RefinementCtx) => {
+  const problem = check(value);
+  if (problem) ctx.addIssue({ code: 'custom', message: problem });
+};
+/** A folder name of the Sync rules page (JFSHD-179), normalized: trimmed, runs of white space as one space, case kept. */
+const folderNameSchema = z.preprocess(value => typeof value === 'string' ? normalizeFolderName(value) : value,
+  z.string().superRefine(problemOf(folderNameProblem)));
+/** A rule's tags (JFSHD-179): each normalized (lower case), then each once and sorted; at most MAX_RULE_TAGS. */
+const ruleTagsSchema = z.array(z.preprocess(value => typeof value === 'string' ? normalizeRuleTag(value) : value,
+  z.string().superRefine(problemOf(ruleTagProblem))))
+  .transform(normalizeRuleTags)
+  .refine(tags => tags.length <= MAX_RULE_TAGS, `A rule takes at most ${MAX_RULE_TAGS} tags`);
+/** A rule's folder and tags as POST /integrations and PUT /integrations/:id/organization take them: both are replaced. */
+const ruleOrganizationSchema = z.object({ folderId: z.string().trim().min(1).nullable(), tags: ruleTagsSchema }).strict();
+/**
+ * A rule's folder (by name) and tags in an export file. A missing or blank folder is none, missing tags are none; a file
+ * without `organization` at all is handled by the caller (import: none; apply: keeps the stored folder and tags).
+ */
+const exportedOrganizationSchema = z.object({
+  folder: z.preprocess(value => typeof value === 'string' && value.trim() === '' ? null : value, folderNameSchema.nullable().optional()),
+  tags: ruleTagsSchema.optional()
+}).transform((value): ExportedRuleOrganization => ({ folder: value.folder ?? null, tags: value.tags ?? [] }));
+/** One rule of an import file: the POST /integrations schema with the rule's folder and tags. */
+const importItemSchema = integrationSchema.extend({ organization: exportedOrganizationSchema.optional() });
 const httpUrl = z.string().trim().url().refine(value => /^https?:\/\//i.test(value), 'HTTP(S) URL required');
 
 /**
@@ -317,7 +345,7 @@ const connectionName = text.max(120);
  * One rule of a declarative apply (POST /api/integrations/apply): the import schema with a required slug, and the
  * rule's connections named (as the export names them) instead of referenced by id.
  */
-const applyItemSchema = integrationSchema.extend({
+const applyItemSchema = importItemSchema.extend({
   slug: z.string({ error: 'slug is required: apply finds the rule to create or update by its slug' }).trim().regex(SLUG_PATTERN, SLUG_MESSAGE),
   jiraConnectionName: connectionName.optional(), freshConnectionName: connectionName.optional()
 });
@@ -357,8 +385,12 @@ const bodySchemas: Record<string, z.ZodTypeAny> = {
   '/settings/notifications': z.object({ enabled: z.boolean(), channel: z.enum(['SLACK', 'TEAMS', 'DISCORD', 'GENERIC_WEBHOOK']).default('SLACK'), webhookUrl: z.union([webhookUrl, z.literal('')]).default(''), notifyOnFailure: z.boolean().optional(), notifyOnPermanentFailOnly: z.boolean().optional() }),
   '/notifications': notificationSchema,
   '/notifications/:id': notificationSchema,
-  // changeNote is accepted here only: an export file or a preview draft never carries one.
-  '/integrations': integrationSchema.extend({ changeNote: changeNoteSchema }),
+  // changeNote is accepted here only: an export file or a preview draft never carries one. `organization` (the rule
+  // editor's folder and tags) is stored beside the rule, never on it; absent keeps the stored folder and tags.
+  '/integrations': integrationSchema.extend({ changeNote: changeNoteSchema, organization: ruleOrganizationSchema.optional() }),
+  '/integrations/:id/organization': ruleOrganizationSchema,
+  '/rule-folders': z.object({ name: folderNameSchema }).strict(),
+  '/rule-folders/:id': z.object({ name: folderNameSchema }).strict(),
   '/integrations/:id/revisions/:version/rollback': z.object({ changeNote: changeNoteSchema }).strict().optional(),
   '/integrations/auto-map': z.object({ jiraConnectionId: text, freshConnectionId: text, jiraProjectKey: text, jiraIssueType: text, direction: directionSchema, freshWorkspaceId: optionalId }),
   '/migration/dry-run': z.object({ integrationId: text, direction: z.enum(['JIRA_TO_FRESH', 'FRESH_TO_JIRA']), query: optionalText }),
@@ -692,7 +724,7 @@ export async function apiRoutes(
   });
   fastify.addHook('preValidation', async (req, reply) => {
     const route = req.routeOptions.url?.replace(/^\/api/, '') || '';
-    const schema = req.method === 'POST' || (req.method === 'PUT' && route === '/notifications/:id') ? bodySchemas[route] : undefined;
+    const schema = req.method === 'POST' || req.method === 'PUT' ? bodySchemas[route] : undefined;
     if (req.method === 'GET' && route === '/logs') {
       const query = z.object({ limit: z.coerce.number().int().min(1).max(500).optional(), offset: z.coerce.number().int().min(0).optional(), status: z.enum(['SUCCESS', 'FAILED', 'SKIPPED']).optional() }).safeParse(req.query);
       if (!query.success) return reply.code(400).send({ error: 'Invalid log query' });
@@ -1468,7 +1500,10 @@ export async function apiRoutes(
     const versions = db.currentRuleVersions();
     const summary = Object.fromEntries([...integrations, ...invalid].map(rule => [rule.id,
       { ...counts.get(rule.id) ?? { links: 0, pendingJobs: 0, failedJobs: 0 }, currentVersion: versions.get(rule.id) ?? null }]));
-    return { integrations, summary, invalid };
+    // Folders and each rule's folder and tags, beside the rules for the same reason (JFSHD-179).
+    const response: IntegrationListResponse = { integrations, summary, invalid, folders: db.listRuleFolders(),
+      organization: Object.fromEntries(db.listRuleOrganization()) };
+    return response;
   });
 
   fastify.get('/integrations/templates', async () => ({ templates: RULE_TEMPLATES }));
@@ -1508,9 +1543,20 @@ export async function apiRoutes(
   /** Connection id → name, for the export to name a rule's connections (plain columns: nothing is decrypted). */
   const connectionNames = () => new Map(db.getConnectionSummaries().map(connection => [connection.id, connection.name]));
 
+  /** Rule id → folder (by name: ids are instance-specific) and tags, for the export (JFSHD-179). */
+  const exportedOrganization = (): Map<string, ExportedRuleOrganization> => {
+    const folderNames = new Map(db.listRuleFolders().map(folder => [folder.id, folder.name]));
+    return new Map([...db.listRuleOrganization()].map(([id, organization]) =>
+      [id, { folder: organization.folderId ? folderNames.get(organization.folderId) ?? null : null, tags: organization.tags }]));
+  };
+
+  /** Sets a rule's folder (by name; created when no folder has the name) and tags as a file names them (JFSHD-179). */
+  const setNamedOrganization = (integrationId: string, organization: ExportedRuleOrganization) =>
+    db.setRuleOrganization(integrationId, { folderId: organization.folder ? db.ensureRuleFolder(organization.folder).id : null, tags: organization.tags });
+
   fastify.get('/integrations/export', async (_req: FastifyRequest, reply: FastifyReply) => {
     exportHeaders(reply, `sync-hub-integrations-${new Date().toISOString().slice(0, 10)}.json`);
-    return exportIntegrations(db.getAllIntegrations(), connectionNames());
+    return exportIntegrations(db.getAllIntegrations(), connectionNames(), new Date(), exportedOrganization());
   });
 
   fastify.get('/integrations/:id/export', async (req: FastifyRequest<{ Params: { id: string } }>, reply: FastifyReply) => {
@@ -1518,12 +1564,12 @@ export async function apiRoutes(
     if (!rule) return reply.code(404).send({ error: 'Integration not found' });
     const slug = rule.name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 60).replace(/-+$/g, '') || 'rule';
     exportHeaders(reply, `sync-hub-integration-${slug}-${new Date().toISOString().slice(0, 10)}.json`);
-    return exportIntegrations([rule], connectionNames());
+    return exportIntegrations([rule], connectionNames(), new Date(), exportedOrganization());
   });
 
   fastify.post('/integrations/import', async (req: FastifyRequest, reply: FastifyReply) => {
     let items;
-    try { items = parseIntegrationExport(req.body, integrationSchema); }
+    try { items = parseIntegrationExport(req.body, importItemSchema); }
     catch (err: any) { return reply.code(400).send({ error: err.message }); }
     const duplicate = duplicateSlug(items);
     if (duplicate) return reply.code(400).send({ error: duplicateSlugError(duplicate) });
@@ -1537,13 +1583,18 @@ export async function apiRoutes(
     // Everything is validated before the first save, so a bad item never leaves a partial import.
     const stamp = new Date().toISOString();
     // Connections are instance-specific: imported rules start unassigned.
-    const rules = items.map(item => ({
+    const rules = items.map(({ organization: _organization, ...item }) => ({
       ...buildIntegrationRule({ ...item, enabled: false }, null),
       id: crypto.randomUUID(), enabled: false, jiraConnectionId: null, freshConnectionId: null, createdAt: stamp, updatedAt: stamp
     }));
     const actor = actorOf(req);
     db.runInTransaction(() => {
-      for (const rule of rules) db.saveIntegration(rule, { actor, kind: 'IMPORT' });
+      for (const [index, rule] of rules.entries()) {
+        db.saveIntegration(rule, { actor, kind: 'IMPORT' });
+        // A file without `organization` (an older export) imports the rule without folder and tags.
+        const organization = items[index].organization;
+        if (organization) setNamedOrganization(rule.id, organization);
+      }
     });
     auditDetails(req, { summary: { count: rules.length, integrationIds: rules.map(rule => rule.id) } });
     return { success: true, count: rules.length, integrations: rules };
@@ -1645,9 +1696,16 @@ export async function apiRoutes(
       : { unchanged: true })
   });
 
+  /** The labels of what changes between two folder-and-tags states of a rule (for audit summaries). */
+  const organizationChangeLabels = (before: RuleOrganization, after: RuleOrganization): string[] => [
+    ...(before.folderId !== after.folderId ? ['Folder'] : []),
+    ...(before.tags.join('\n') !== after.tags.join('\n') ? ['Rule tags'] : [])
+  ];
+  const NO_ORGANIZATION: RuleOrganization = { folderId: null, tags: [] };
+
   fastify.post('/integrations', async (req: FastifyRequest, reply: FastifyReply) => {
-    // The note belongs to the revision, never to the rule.
-    const { changeNote, ...body } = req.body as Partial<IntegrationRule> & { changeNote?: string };
+    // The note belongs to the revision, and the folder and tags beside the rule: never to the rule.
+    const { changeNote, organization, ...body } = req.body as Partial<IntegrationRule> & { changeNote?: string; organization?: RuleOrganization };
     if (!body.jiraProjectKey || !body.jiraIssueType) {
       return reply.code(400).send({ error: 'jiraProjectKey and jiraIssueType are required' });
     }
@@ -1655,14 +1713,84 @@ export async function apiRoutes(
     const existing = body.id ? db.getIntegration(body.id) : null;
     const rule = buildIntegrationRule(body as Parameters<typeof buildIntegrationRule>[0], existing);
     auditDetails(req, { resourceId: rule.id });
-    const result = saveRule(rule, existing, { actor: actorOf(req), note: changeNote ?? null });
+    if (organization?.folderId && !db.getRuleFolder(organization.folderId)) return reply.code(409).send({ error: new RuleFolderNotFoundError().message });
+    const organizationBefore = db.getRuleOrganization(rule.id) ?? NO_ORGANIZATION;
+    // One transaction: the folder and tags are written with the rule or not at all.
+    const result = db.runInTransaction(() => {
+      const saved = saveRule(rule, existing, { actor: actorOf(req), note: changeNote ?? null });
+      if (saved.ok && organization) db.setRuleOrganization(rule.id, organization);
+      return saved;
+    });
     if (!result.ok) return reply.code(result.status).send({ error: result.error });
-    auditDetails(req, { summary: ruleSaveAudit(result) });
+    const organizationChanged = organization ? organizationChangeLabels(organizationBefore, organization) : [];
+    auditDetails(req, { summary: { ...ruleSaveAudit(result), ...(organizationChanged.length ? { organizationChanged } : {}) } });
     return { success: true, integration: result.rule };
   });
 
-  /** A rule of an apply file as apply builds it, with the stored rule it replaces (null when apply creates it). */
-  type ApplyEntry = { item: IntegrationApplyItem; rule: IntegrationRule; existing: IntegrationRule | null };
+  /**
+   * Sets a rule's folder and tags (JFSHD-179). Organization only: the rule's configuration, revisions, `updated_at`,
+   * jobs, checkpoints and links stay as they are, so none of the save guards applies (an unreadable rule row can be
+   * filed too). Writes nothing to Jira or Freshworks.
+   */
+  fastify.put<{ Params: { id: string } }>('/integrations/:id/organization', async (req, reply) => {
+    const organization = req.body as RuleOrganization;
+    const before = db.getRuleOrganization(req.params.id);
+    if (!before) return reply.code(404).send({ error: 'Integration not found' });
+    try {
+      db.setRuleOrganization(req.params.id, organization);
+    } catch (error) {
+      if (error instanceof RuleFolderNotFoundError) return reply.code(409).send({ error: error.message });
+      throw error;
+    }
+    const changed = organizationChangeLabels(before, organization);
+    auditDetails(req, { summary: changed.length ? { changed } : { unchanged: true } });
+    return { success: true, organization: db.getRuleOrganization(req.params.id)! };
+  });
+
+  // --- Rule folders (JFSHD-179): organization of the Sync rules page only; never read by the sync ---
+  fastify.post('/rule-folders', async (req: FastifyRequest, reply: FastifyReply) => {
+    const { name } = req.body as { name: string };
+    try {
+      const folder = db.createRuleFolder(name);
+      auditDetails(req, { resourceId: folder.id, summary: { name: folder.name } });
+      return reply.code(201).send({ success: true, folder });
+    } catch (error) {
+      if (error instanceof RuleFolderNameTakenError) return reply.code(409).send({ error: error.message });
+      throw error;
+    }
+  });
+
+  /** Renames a folder; its rules stay in it. */
+  fastify.put<{ Params: { id: string } }>('/rule-folders/:id', async (req, reply) => {
+    const { name } = req.body as { name: string };
+    const previous = db.getRuleFolder(req.params.id);
+    if (!previous) return reply.code(404).send({ error: 'Folder not found' });
+    try {
+      const folder = db.renameRuleFolder(req.params.id, name)!;
+      auditDetails(req, { summary: { name: folder.name, previousName: previous.name } });
+      return { success: true, folder };
+    } catch (error) {
+      if (error instanceof RuleFolderNameTakenError) return reply.code(409).send({ error: error.message });
+      throw error;
+    }
+  });
+
+  /** Deletes a folder; its rules move to No folder and keep everything else (settings, tags, links, history, on/off state). */
+  fastify.delete<{ Params: { id: string } }>('/rule-folders/:id', async (req, reply) => {
+    const folder = db.getRuleFolder(req.params.id);
+    const result = folder ? db.deleteRuleFolder(folder.id) : null;
+    if (!folder || !result) return reply.code(404).send({ error: 'Folder not found' });
+    auditDetails(req, { summary: { name: folder.name, rulesMoved: result.rulesMoved } });
+    return { success: true, rulesMoved: result.rulesMoved };
+  });
+
+  /**
+   * A rule of an apply file as apply builds it, with the stored rule it replaces (null when apply creates it).
+   * `organization` is the file's folder and tags (null when the file has none for the rule: the stored ones stay), and
+   * `configChanged` whether the rule itself is written (a create, or a changed setting).
+   */
+  type ApplyEntry = { item: IntegrationApplyItem; rule: IntegrationRule; existing: IntegrationRule | null;
+    organization: ExportedRuleOrganization | null; configChanged: boolean };
 
   /**
    * The plan of a declarative apply (JFSHD-165), shared by its dry run; reads only. Each rule of the file is built from
@@ -1684,7 +1812,8 @@ export async function apiRoutes(
       if (matches.length === 1) return { id: matches[0].id };
       return { error: matches.length ? `${matches.length} ${label} connections are named "${name}"; give them distinct names` : `No ${label} connection is named "${name}"` };
     };
-    const entries = items.map(({ jiraConnectionName, freshConnectionName, ...settings }): ApplyEntry => {
+    const folderNames = new Map(db.listRuleFolders().map(folder => [folder.id, folder.name]));
+    const entries = items.map(({ jiraConnectionName, freshConnectionName, organization: fileOrganization, ...settings }): ApplyEntry => {
       const slug = settings.slug;
       const holder = db.findIntegrationBySlug(slug);
       let existing: IntegrationRule | null = null;
@@ -1706,9 +1835,19 @@ export async function apiRoutes(
       const rule = existing ? { ...built, createdAt: existing.createdAt } : built;
       // Compared after normalisation, as the save that records the revision compares it.
       const changes = existing ? diffRuleSnapshots(existing, rule) : [];
-      const action = !holder ? 'create' : existing && changes.length === 0 ? 'unchanged' : 'update';
-      if (!error && action !== 'unchanged') error = ruleSaveRefusal(rule, existing)?.error;
-      return { item: { slug, name: rule.name, action, integrationId: holder?.id ?? null, changes, ...(error ? { error } : {}) }, rule, existing };
+      // Folder and tags (JFSHD-179) are set as the file has them; a file without `organization` (an older export) keeps
+      // the stored ones. A folder is matched by name without regard to case, so only another folder is a change.
+      const organization = fileOrganization ?? null;
+      const stored = holder ? db.getRuleOrganization(holder.id) : null;
+      const organizationChanged = organization && stored ? organizationChanges(
+        { folder: stored.folderId ? folderNames.get(stored.folderId) ?? null : null, tags: stored.tags } satisfies NamedRuleOrganization,
+        { folder: organization.folder ? db.findRuleFolderByName(organization.folder)?.name ?? organization.folder : null, tags: organization.tags }) : [];
+      const action = !holder ? 'create' : existing && changes.length === 0 && organizationChanged.length === 0 ? 'unchanged' : 'update';
+      const configChanged = !holder || changes.length > 0;
+      // Only a rule write gets the save guards: a change of folder or tags alone writes no rule.
+      if (!error && action !== 'unchanged' && configChanged) error = ruleSaveRefusal(rule, existing)?.error;
+      return { item: { slug, name: rule.name, action, integrationId: holder?.id ?? null, changes: [...changes, ...organizationChanged],
+        ...(error ? { error } : {}) }, rule, existing, organization, configChanged };
     });
     return { ok: true, entries };
   };
@@ -1745,11 +1884,17 @@ export async function apiRoutes(
     const saved = new Map<IntegrationApplyItem, number | null>();
     try {
       db.runInTransaction(() => {
-        for (const { item, rule, existing } of plan.entries) {
+        for (const { item, rule, existing, organization, configChanged } of plan.entries) {
           if (item.action === 'unchanged') continue;
-          const result = saveRule(rule, existing, { actor, kind: 'APPLY' });
-          if (!result.ok) throw new ApplyRefusedError(item.slug, result.error);
-          saved.set(item, result.version);
+          if (configChanged) {
+            const result = saveRule(rule, existing, { actor, kind: 'APPLY' });
+            if (!result.ok) throw new ApplyRefusedError(item.slug, result.error);
+            saved.set(item, result.version);
+          } else {
+            // A change of folder or tags alone: no rule write, no revision.
+            saved.set(item, db.currentRuleVersion(rule.id));
+          }
+          if (organization) setNamedOrganization(rule.id, organization);
         }
       });
     } catch (error) {

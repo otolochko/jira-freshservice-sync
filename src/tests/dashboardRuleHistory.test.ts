@@ -155,7 +155,7 @@ test('Restore asks first, sends the change note, then reloads the rules and the 
   assert.equal(d.asked.length, 1);
   assert.equal(d.asked[0].message, 'Restore version 4 of Service desk?');
   assert.ok(d.asked[0].details.includes('Writes nothing to Jira or Freshworks and does not undo changes already made there'));
-  assert.ok(d.asked[0].details.includes('Keeps the current connections, config slug and on/off state (enabled)'));
+  assert.ok(d.asked[0].details.includes('Keeps the current connections, config slug, folder and tags, and on/off state (enabled)'));
   assert.ok(d.asked[0].details.includes('Saved as a new version (v6); the history is kept'));
   assert.deepEqual(plain(d.requests.filter(r => r.method === 'POST')), [
     { method: 'POST', url: '/api/integrations/i%201/revisions/4/rollback', body: { changeNote: 'Undo the priority change' } },

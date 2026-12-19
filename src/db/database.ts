@@ -26,6 +26,8 @@ import {
   ResyncLinkJobPayload,
   IntegrationSummary,
   InvalidIntegration,
+  RuleFolder,
+  RuleOrganization,
   RevisionKind,
   RuleChange,
   AdminAuditEntry,
@@ -36,6 +38,7 @@ import { decryptSetting, deriveSettingsKey, encryptSetting, isEncryptedSetting }
 import { currentLogRun } from './logRun.js';
 import { diffRuleSnapshots, revisionSummary, type RuleSnapshot } from '../services/config/ruleRevisions.js';
 import { jobGroupId } from '../services/health/inboxCause.js';
+import { folderNameKey } from '../services/config/ruleOrganization.js';
 
 /** Linked-record sweep of an integration that has no stored setting: active pairs every 15 minutes, closed pairs daily. */
 export const DEFAULT_LINKED_SWEEP: LinkedSweepConfig = {
@@ -341,6 +344,22 @@ export class LegacyLinkConflictError extends Error {
   }
 }
 
+/** Thrown when a folder name is taken (folder names are unique without regard to letter case). */
+export class RuleFolderNameTakenError extends Error {
+  constructor(readonly existingName: string) {
+    super(`A folder named "${existingName}" already exists`);
+    this.name = 'RuleFolderNameTakenError';
+  }
+}
+
+/** Thrown when a rule is moved into a folder that does not exist (deleted meanwhile). */
+export class RuleFolderNotFoundError extends Error {
+  constructor() {
+    super('The selected folder no longer exists; reload the page and choose another folder');
+    this.name = 'RuleFolderNotFoundError';
+  }
+}
+
 /**
  * A stored connection whose configuration cannot be read: encrypted while SETTINGS_ENCRYPTION_KEY is not set, or not
  * valid. The message is built from the row only (type, name, id and a next step), never from the decrypt or parse
@@ -492,6 +511,22 @@ function revisionFromRow(r: any): IntegrationRevisionRecord {
     restoredVersion: r.restored_version ?? null,
     createdAt: r.created_at
   };
+}
+
+function ruleFolderFromRow(r: any): RuleFolder {
+  return { id: r.id, name: r.name, createdAt: r.created_at, updatedAt: r.updated_at };
+}
+
+/** `folder_id` is that of an existing folder (joined) or null; `org_tags` is a JSON array, and anything else reads as no tags. */
+function ruleOrganizationFromRow(r: any): RuleOrganization {
+  let tags: string[] = [];
+  if (r.org_tags) {
+    try {
+      const value = JSON.parse(r.org_tags);
+      if (Array.isArray(value)) tags = value.filter((tag): tag is string => typeof tag === 'string');
+    } catch { tags = []; }
+  }
+  return { folderId: r.folder_id ?? null, tags };
 }
 
 function adminAuditFromRow(r: any): AdminAuditEntry {
@@ -996,6 +1031,9 @@ export class AppDatabase {
     ensureColumn('integrations', 'jira_connection_id', 'TEXT');
     ensureColumn('integrations', 'fresh_connection_id', 'TEXT');
     ensureColumn('integrations', 'slug', 'TEXT');
+    // A rule's folder and tags (JFSHD-179): organization only, never mapped into the rule, so no save, revision or sync reads them.
+    ensureColumn('integrations', 'folder_id', 'TEXT');
+    ensureColumn('integrations', 'org_tags', 'TEXT');
     ensureColumn('integrations', 'fresh_company_id', 'INTEGER');
     ensureColumn('integrations', 'fresh_product_id', 'INTEGER');
     ensureColumn('integrations', 'fresh_workspace_id', 'INTEGER');
@@ -1100,6 +1138,14 @@ export class AppDatabase {
       CREATE INDEX IF NOT EXISTS idx_admin_audit_resource ON admin_audit_logs(resource_type, resource_id);
       CREATE INDEX IF NOT EXISTS idx_admin_audit_actor ON admin_audit_logs(actor);
       CREATE INDEX IF NOT EXISTS idx_admin_audit_created ON admin_audit_logs(created_at);
+      -- Folders of the Sync rules page (JFSHD-179): organization only. name_key is the name in lower case: unique without regard to case.
+      CREATE TABLE IF NOT EXISTS rule_folders (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        name_key TEXT NOT NULL UNIQUE,
+        created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+        updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
+      );
     `);
     // polling_state is created just above, so its later columns are added here.
     ensureColumn('polling_state', 'last_closed_reconciled_at', 'TEXT');
@@ -1888,6 +1934,89 @@ export class AppDatabase {
       this.db.prepare('DELETE FROM ignored_records WHERE integration_id = ?').run(id);
       this.db.prepare('DELETE FROM integrations WHERE id = ?').run(id);
       return { status: 'removed' as const, jobsRemoved: jobs.changes };
+    })();
+  }
+
+  // --- Rule organization (JFSHD-179) ---
+  // Folders and tags of the Sync rules page. Stored in rule_folders and the integrations columns folder_id and org_tags,
+  // which mapIntegrationRow and upsertIntegration never touch: a rule save keeps them, a revision never holds them and the
+  // sync never reads them. Writes here never change the rule's configuration, updated_at, revisions, jobs or checkpoints.
+
+  /** Every folder, ordered by name without regard to case. */
+  listRuleFolders(): RuleFolder[] {
+    return (this.db.prepare('SELECT * FROM rule_folders ORDER BY name_key, id').all() as any[]).map(ruleFolderFromRow);
+  }
+
+  getRuleFolder(id: string): RuleFolder | null {
+    const row = this.db.prepare('SELECT * FROM rule_folders WHERE id = ?').get(id);
+    return row ? ruleFolderFromRow(row) : null;
+  }
+
+  /** The folder with this name, compared without regard to case; null when none has it. */
+  findRuleFolderByName(name: string): RuleFolder | null {
+    const row = this.db.prepare('SELECT * FROM rule_folders WHERE name_key = ?').get(folderNameKey(name));
+    return row ? ruleFolderFromRow(row) : null;
+  }
+
+  /** Creates an empty folder with a normalized name; throws RuleFolderNameTakenError when another folder has the name. */
+  createRuleFolder(name: string): RuleFolder {
+    const taken = this.findRuleFolderByName(name);
+    if (taken) throw new RuleFolderNameTakenError(taken.name);
+    const id = crypto.randomUUID();
+    this.db.prepare('INSERT INTO rule_folders (id, name, name_key) VALUES (?, ?, ?)').run(id, name, folderNameKey(name));
+    return this.getRuleFolder(id)!;
+  }
+
+  /** The folder with this name, created when none has it (apply and import name folders). */
+  ensureRuleFolder(name: string): RuleFolder {
+    return this.findRuleFolderByName(name) ?? this.createRuleFolder(name);
+  }
+
+  /**
+   * Renames a folder (its rules stay in it); null when it does not exist. A change of letter case only is a rename;
+   * throws RuleFolderNameTakenError when another folder has the name.
+   */
+  renameRuleFolder(id: string, name: string): RuleFolder | null {
+    const taken = this.findRuleFolderByName(name);
+    if (taken && taken.id !== id) throw new RuleFolderNameTakenError(taken.name);
+    const changes = this.db.prepare('UPDATE rule_folders SET name = ?, name_key = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?')
+      .run(name, folderNameKey(name), id).changes;
+    return changes ? this.getRuleFolder(id) : null;
+  }
+
+  /** Deletes a folder and moves its rules to No folder, in one transaction; null when it does not exist. */
+  deleteRuleFolder(id: string): { rulesMoved: number } | null {
+    return this.db.transaction(() => {
+      if (!this.getRuleFolder(id)) return null;
+      const rulesMoved = this.db.prepare('UPDATE integrations SET folder_id = NULL WHERE folder_id = ?').run(id).changes;
+      this.db.prepare('DELETE FROM rule_folders WHERE id = ?').run(id);
+      return { rulesMoved };
+    })();
+  }
+
+  /** Folder and tags of every integration row (unreadable ones included), by rule id. Plain columns: nothing is parsed but the tags. */
+  listRuleOrganization(): Map<string, RuleOrganization> {
+    const rows = this.db.prepare(`SELECT i.id, f.id AS folder_id, i.org_tags FROM integrations i
+      LEFT JOIN rule_folders f ON f.id = i.folder_id`).all() as any[];
+    return new Map(rows.map(row => [row.id, ruleOrganizationFromRow(row)]));
+  }
+
+  /** Folder and tags of one integration row (also an unreadable one); null when the row does not exist. */
+  getRuleOrganization(integrationId: string): RuleOrganization | null {
+    const row = this.db.prepare(`SELECT i.id, f.id AS folder_id, i.org_tags FROM integrations i
+      LEFT JOIN rule_folders f ON f.id = i.folder_id WHERE i.id = ?`).get(integrationId);
+    return row ? ruleOrganizationFromRow(row) : null;
+  }
+
+  /**
+   * Sets a rule's folder and tags (normalized by the caller); false when the integration row does not exist. Throws
+   * RuleFolderNotFoundError when `folderId` names no folder. Only these two columns change: never updated_at.
+   */
+  setRuleOrganization(integrationId: string, organization: RuleOrganization): boolean {
+    return this.db.transaction(() => {
+      if (organization.folderId && !this.getRuleFolder(organization.folderId)) throw new RuleFolderNotFoundError();
+      return this.db.prepare('UPDATE integrations SET folder_id = ?, org_tags = ? WHERE id = ?')
+        .run(organization.folderId, organization.tags.length ? JSON.stringify(organization.tags) : null, integrationId).changes > 0;
     })();
   }
 

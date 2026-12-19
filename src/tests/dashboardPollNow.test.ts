@@ -344,7 +344,8 @@ test('when the reload before deleting a rule fails, the question has no counts r
 function ruleRows(): string {
   const start = html.indexOf('<template x-for="item in filteredIntegrations" :key="item.id">');
   assert.ok(start > 0);
-  return html.slice(start, html.indexOf('</template>', start));
+  // The row holds nested templates (tag chips): it ends with the list.
+  return html.slice(start, html.indexOf('</ul>', start));
 }
 
 test('markup: each rule row has Poll now, its linked count and last/next poll', () => {

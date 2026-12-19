@@ -1,5 +1,6 @@
 import type { ApiClient } from '../../apiClient.js';
 import type { App } from '../../app.js';
+import { normalizeRuleTags } from '../../../services/config/ruleOrganization.js';
 import { schedulePayload } from './schedule.js';
 import type { WizardForm } from './types.js';
 
@@ -7,7 +8,7 @@ import type { WizardForm } from './types.js';
 const WIZARD_SECTIONS: Array<[label: string, keys: string[]]> = [
   ['General & direction', ['name', 'slug', 'jiraConnectionId', 'freshConnectionId', 'jiraProjectKey', 'jiraIssueType', 'freshTicketType',
     'freshDepartmentId', 'freshGroupId', 'freshCompanyId', 'freshProductId', 'freshWorkspaceId', 'direction', 'conflictResolution', 'pollingIntervalSeconds', 'resyncChecks', 'linkedSweep',
-    'workingOnWeekends', 'workingHoursFrom', 'workingHoursTo', 'scheduleTimezone', 'workingDays', 'holidayDates']],
+    'workingOnWeekends', 'workingHoursFrom', 'workingHoursTo', 'scheduleTimezone', 'workingDays', 'holidayDates', 'organization']],
   ['Features & subtasks', ['syncComments', 'syncInternalNotes', 'syncAttachments', 'syncInlineImages', 'syncOnlyPublicAttachments',
     'pairingCommentEnabled', 'technicalSignaturesEnabled', 'jiraUnflaggedCommentVisibility', 'jiraCustomFieldForTicketId',
     'freshCustomFieldForIssueKey', 'issueLinking', 'userSync', 'subtaskSync', 'titleTemplates', 'commentHeaderTemplates', 'labelTagFilter']],
@@ -152,9 +153,14 @@ export function wizardSavePart(api: ApiClient) {
       return !slug || SLUG_PATTERN.test(slug) ? '' : 'Not a valid slug: use 1 to 64 lower-case letters, digits and hyphens, starting and ending with a letter or digit';
     },
 
-    /** The form as the unsaved-changes guard compares it: the save payload, normalised for comparison only. */
+    /**
+     * The form as the unsaved-changes guard compares it: the save payload and the rule's folder and tags, normalised for
+     * comparison only. A tag still being typed counts as a tag, as Save would add it; typing one the rule has is no change.
+     */
     wizardSnapshot(): string {
-      return canonical(comparable(this.wizardPayload()));
+      const organization = this.wizardOrganization();
+      const tags = normalizeRuleTags([...organization.tags, ...this.ruleTagEditors.wizard.input.split(',')]).filter(tag => tag !== '');
+      return canonical({ ...comparable(this.wizardPayload()), organization: { ...organization, tags } });
     },
 
     /** True when the form differs from what it was when the editor opened (`wizardBaseline`); a method, so it runs only on close. */
@@ -232,7 +238,7 @@ export function wizardSavePart(api: ApiClient) {
       }
       const baseMessage = err.error || fallback;
       const fullMessage = details.length ? `${baseMessage} (${details.join('; ')})` : baseMessage;
-      if (/connection|slug|jiraProjectKey|jiraIssueType|freshDepartmentId|freshGroupId|freshCompanyId|freshProductId|freshWorkspaceId|tickets have no company or product|scheduleTimezone|workingDays|holidayDates|workingHours/i.test(fullMessage)) this.wizardTab = 'general';
+      if (/connection|slug|jiraProjectKey|jiraIssueType|freshDepartmentId|freshGroupId|freshCompanyId|freshProductId|freshWorkspaceId|tickets have no company or product|scheduleTimezone|workingDays|holidayDates|workingHours|organization|folder/i.test(fullMessage)) this.wizardTab = 'general';
       else if (/statusMappings|freshResolveFields|jiraTransitionFields|jiraTransitionPaths|freshClosedStatuses/.test(fullMessage)) this.wizardTab = 'statuses';
       else if (/priorityMappings/.test(fullMessage)) this.wizardTab = 'priorities';
       else if (/userSync|issueLinking|subtaskSync|jiraCustomFieldForTicketId|freshCustomFieldForIssueKey|titleTemplates|commentHeaderTemplates|labelTagFilter/.test(fullMessage)) this.wizardTab = 'features';
@@ -271,14 +277,21 @@ export function wizardSavePart(api: ApiClient) {
 
       // The editor is closed below only if it still shows this form when the answer arrives.
       const form = this.wizardForm;
-      // The change note goes beside the rule, never into it: the server stores it on the revision only.
+      // The change note goes beside the rule, never into it: the server stores it on the revision only. The folder and
+      // tags go beside it as `organization`; a tag still being typed is added first.
       const changeNote = this.wizardChangeNote.trim();
+      if (!this.commitRuleTagInput('wizard')) {
+        this.notify(this.ruleTagEditors.wizard.error, 'error');
+        this.wizardTab = 'general';
+        return;
+      }
+      const body = { ...this.wizardPayload(), organization: this.wizardOrganization(), ...(changeNote ? { changeNote } : {}) };
       this.isSavingWizard = true;
       try {
         const res = await api.request('/api/integrations', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(changeNote ? { ...this.wizardPayload(), changeNote } : this.wizardPayload())
+          body: JSON.stringify(body)
         });
         if (!res.ok) throw new Error(this.wizardRequestError(await res.json().catch(() => ({})), 'Failed to save integration rule'));
         // Saved: close directly, without the unsaved-changes question.

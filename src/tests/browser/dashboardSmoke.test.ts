@@ -599,6 +599,94 @@ test('dashboard smoke without a token (ALLOW_INSECURE_LOCAL) over the seeded dat
     await view.getByRole('radio', { name: exactName('List') }).and(page.locator('[aria-checked="true"]')).waitFor();
   });
 
+  await smoke.step(t, 'Sync rules folders and tags: folder bar and counts, tag filter, chips, Clear filters, "Folder and tags" save and New folder cancel', async () => {
+    await d.gotoTab('Sync rules', 'Hardware requests');
+    const rows = main.locator('ul[aria-label="Integration rules"] > li');
+    const folders = main.getByRole('radiogroup', { name: 'Folders' });
+    const folder = (label: string, count: number) => folders.getByRole('radio', { name: new RegExp(`${label}\\s+${count}$`) });
+    const checked = (radio: Locator) => radio.and(page.locator('[aria-checked="true"]'));
+    const shown = async (...names: string[]) => {
+      await until(async () => (await rows.count()) === names.length, `${names.length} rule rows`);
+      for (const name of names) assert.equal(await rows.filter({ hasText: name }).count(), 1, name);
+    };
+    const tag = main.locator('#rules-tag');
+
+    for (const [label, count] of [['All rules', 3], ['No folder', 1], ['Operations', 1], ['Support', 1]] as const) await folder(label, count).waitFor();
+    await checked(folder('All rules', 3)).waitFor();
+    await main.getByRole('button', { name: exactName('Rename folder') }).waitFor({ state: 'hidden' });
+    await main.getByRole('button', { name: exactName('Delete folder') }).waitFor({ state: 'hidden' });
+
+    await folder('Operations', 1).click();
+    await checked(folder('Operations', 1)).waitFor();
+    await shown('Service desk incidents');
+    await main.getByRole('button', { name: exactName('Rename folder') }).waitFor();
+    await main.getByRole('button', { name: exactName('Delete folder') }).waitFor();
+    await folder('No folder', 1).click();
+    await shown('Platform operations');
+    await main.getByRole('button', { name: exactName('Rename folder') }).waitFor({ state: 'hidden' });
+    await folder('Support', 1).click();
+    await shown('Hardware requests');
+    await folder('All rules', 3).click();
+    await shown('Service desk incidents', 'Hardware requests', 'Platform operations');
+    assert.deepEqual(await tag.locator('option').allInnerTexts(), ['All tags', 'eu (1)', 'prod (2)']);
+
+    // The tag filter, then a chip on a card; Clear filters resets the folder, the tag and the rest.
+    await tag.selectOption({ label: 'prod (2)' });
+    await shown('Service desk incidents', 'Hardware requests');
+    await folder('Support', 1).click();
+    await shown('Hardware requests');
+    await main.getByRole('button', { name: exactName('Clear filters') }).first().click();
+    await shown('Service desk incidents', 'Hardware requests', 'Platform operations');
+    assert.equal(await tag.inputValue(), '');
+    await checked(folder('All rules', 3)).waitFor();
+    await rows.filter({ hasText: 'Service desk incidents' }).getByRole('button', { name: 'Show rules tagged eu' }).click();
+    await shown('Service desk incidents');
+    assert.equal(await tag.inputValue(), 'eu');
+    await main.getByRole('button', { name: exactName('Clear filters') }).first().click();
+    await shown('Service desk incidents', 'Hardware requests', 'Platform operations');
+
+    // "Folder and tags" of one rule: a typed tag is added by a comma, Save sends one PUT and the card shows the result.
+    const organize = d.dialog('rule-organize-dialog');
+    await rows.filter({ hasText: 'Hardware requests' }).getByRole('button', { name: /^Folder and tags of / }).click();
+    await expectOpen(organize, 'Folder and tags');
+    assert.equal(await d.onTop(organize.getByRole('button', { name: exactName('Cancel') })), true);
+    await organize.locator('#rule-organize-folder').selectOption({ label: 'Operations' });
+    await organize.locator('#rule-organize-tags').pressSequentially('Night Shift,', { delay: 20 });
+    await organize.getByRole('button', { name: 'Remove tag night shift' }).waitFor();
+    await organize.locator('#rule-organize-tags').pressSequentially('x'.repeat(33), { delay: 5 });
+    await organize.locator('#rule-organize-tags').press('Enter');
+    await organize.getByRole('alert').filter({ hasText: 'Rule tags must be at most 32 characters' }).waitFor();
+    await organize.locator('#rule-organize-tags').fill('');
+    const put = page.waitForRequest(r => r.method() === 'PUT' && new URL(r.url()).pathname === '/api/integrations/rule-2/organization');
+    await smoke.userAction([/^PUT \/api\/integrations\/rule-2\/organization$/], async () => {
+      await organize.getByRole('button', { name: exactName('Save') }).click();
+      await expectClosed(organize, 'Folder and tags');
+    });
+    const body = (await put).postDataJSON();
+    assert.deepEqual([typeof body.folderId, body.tags], ['string', ['night shift', 'prod']]);
+    await folder('Operations', 2).waitFor();
+    await rows.filter({ hasText: 'Hardware requests' }).getByRole('button', { name: 'Show rules tagged night shift' }).waitFor();
+    assert.deepEqual(await tag.locator('option').allInnerTexts(), ['All tags', 'eu (1)', 'night shift (1)', 'prod (2)']);
+
+    // New folder: the dialog opens, a Cancel sends nothing; at 390 px it fits the screen.
+    const dialog = d.dialog('rule-folder-dialog');
+    await main.getByRole('button', { name: exactName('New folder') }).click();
+    await expectOpen(dialog, 'New folder');
+    await dialog.locator('#rule-folder-name').fill('Smoke folder');
+    await page.setViewportSize({ width: 390, height: 844 });
+    try {
+      const box = (await dialog.locator('form').boundingBox())!;
+      assert.ok(box.x >= 0 && box.x + box.width <= 390, 'the folder dialog fits the screen');
+      await dialog.getByRole('button', { name: exactName('Cancel') }).click();
+      await expectClosed(dialog, 'New folder');
+      const overflow = await page.locator('html').evaluate(html => html.scrollWidth - html.clientWidth);
+      assert.ok(overflow <= 1, `the Sync rules page scrolls sideways by ${overflow}px at 390 px`);
+    } finally {
+      await page.setViewportSize({ width: 1280, height: 900 });
+    }
+    assert.equal(await main.getByText('Smoke folder').count(), 0, 'nothing was created');
+  });
+
   // Last, because they save: the steps before count the seeded rules and targets.
   await smoke.step(t, 'the rule editor offers the Freshservice workspaces, asks for the lists of the chosen one, and keeps the saved choice', async () => {
     const wizard = d.dialog('wizard-dialog');

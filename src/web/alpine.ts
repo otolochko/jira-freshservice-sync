@@ -12,6 +12,8 @@ export interface DashboardRefs {
   notificationName: HTMLInputElement;
   manualSyncDialog: HTMLDialogElement;
   manualSyncButton: HTMLButtonElement;
+  ruleFolderDialog: HTMLDialogElement;
+  ruleOrganizeDialog: HTMLDialogElement;
   topologyEdges: SVGSVGElement;
   rulesViewList: HTMLButtonElement;
   topologyDetails: HTMLElement;

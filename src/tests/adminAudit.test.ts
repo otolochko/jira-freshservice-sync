@@ -298,6 +298,77 @@ for (const encrypted of [false, true]) {
   });
 }
 
+test('folder and tag writes are audited with their action, resource and summary, a refused request with its outcome, and never with a request body (JFSHD-179)', async () => {
+  const f = await fixture();
+  try {
+    const call = (method: 'POST' | 'PUT' | 'DELETE', url: string, payload?: Record<string, unknown>) =>
+      f.app.inject({ method, url: `/api${url}`, headers: admin, ...(payload && { payload }) });
+    const save = (payload: Record<string, unknown>) => call('POST', '/integrations', payload);
+    const folderOf = async (name: string): Promise<string> => (await call('POST', '/rule-folders', { name })).json().folder.id;
+
+    const acme = await folderOf('  Acme   Corp ');                                                   // rule_folder.create 201
+    assert.equal((await call('POST', '/rule-folders', { name: 'ACME CORP' })).statusCode, 409);      // rule_folder.create 409
+    assert.equal((await call('POST', '/rule-folders', { name: '' })).statusCode, 400);               // rule_folder.create 400
+    const ops = await folderOf('Ops');
+    assert.equal((await call('PUT', `/rule-folders/${acme}`, { name: 'Acme Group' })).statusCode, 200);   // rename
+    assert.equal((await call('PUT', `/rule-folders/${ops}`, { name: 'acme group' })).statusCode, 409);    // rename refused
+    assert.equal((await call('PUT', '/rule-folders/missing', { name: 'Whatever' })).statusCode, 404);
+    await save({ id: 'r1', jiraProjectKey: 'P', jiraIssueType: 'Task', enabled: false });
+    await save({ id: 'r2', jiraProjectKey: 'P', jiraIssueType: 'Task', enabled: false });
+    const organize = (id: string, folderId: string | null, tags: string[]) => call('PUT', `/integrations/${id}/organization`, { folderId, tags });
+    assert.equal((await organize('r1', acme, ['Secret-Tag', 'b'])).statusCode, 200);                // changed: Folder, Rule tags
+    assert.equal((await organize('r1', acme, ['b', 'secret-tag'])).statusCode, 200);                  // unchanged
+    assert.equal((await organize('r1', acme, ['b'])).statusCode, 200);                                // changed: Rule tags
+    assert.equal((await organize('r1', null, ['b'])).statusCode, 200);                                // changed: Folder
+    assert.equal((await organize('r1', 'gone', [])).statusCode, 409);                                 // refused
+    assert.equal((await organize('nope', null, [])).statusCode, 404);
+    assert.equal((await call('PUT', '/integrations/r1/organization', { folderId: null })).statusCode, 400);
+    await organize('r2', acme, ['x']);
+    assert.equal((await call('DELETE', `/rule-folders/${acme}`)).statusCode, 200);                    // rulesMoved: 1
+    assert.equal((await call('DELETE', `/rule-folders/${acme}`)).statusCode, 404);
+    // A rule save with an organization names what changed beside the rule's own summary.
+    assert.equal((await save({ id: 'r1', jiraProjectKey: 'P', jiraIssueType: 'Task', enabled: false, organization: { folderId: ops, tags: ['b'] } })).statusCode, 200);
+    assert.equal((await save({ id: 'r1', jiraProjectKey: 'P', jiraIssueType: 'Task', enabled: false, organization: { folderId: ops, tags: ['b'] } })).statusCode, 200);
+
+    const entries = (await f.all()).reverse();
+    const organizeRows = entries.filter(entry => entry.action === 'integration.organize');
+    assert.deepEqual(organizeRows.map(entry => [entry.resourceType, entry.resourceId, entry.outcome, entry.summary]), [
+      ['integration', 'r1', 200, { changed: ['Folder', 'Rule tags'] }],
+      ['integration', 'r1', 200, { unchanged: true }],
+      ['integration', 'r1', 200, { changed: ['Rule tags'] }],
+      ['integration', 'r1', 200, { changed: ['Folder'] }],
+      ['integration', 'r1', 409, null],
+      ['integration', 'nope', 404, null],
+      ['integration', 'r1', 400, null],
+      ['integration', 'r2', 200, { changed: ['Folder', 'Rule tags'] }]
+    ]);
+
+    const folderRows = entries.filter(entry => entry.action.startsWith('rule_folder.'));
+    assert.deepEqual(folderRows.map(entry => [entry.action, entry.resourceType, entry.resourceId, entry.outcome, entry.summary]), [
+      ['rule_folder.create', 'rule_folder', acme, 201, { name: 'Acme Corp' }],
+      ['rule_folder.create', 'rule_folder', null, 409, null],
+      ['rule_folder.create', 'rule_folder', null, 400, null],
+      ['rule_folder.create', 'rule_folder', ops, 201, { name: 'Ops' }],
+      ['rule_folder.rename', 'rule_folder', acme, 200, { name: 'Acme Group', previousName: 'Acme Corp' }],
+      ['rule_folder.rename', 'rule_folder', ops, 409, null],
+      ['rule_folder.rename', 'rule_folder', 'missing', 404, null],
+      ['rule_folder.delete', 'rule_folder', acme, 200, { name: 'Acme Group', rulesMoved: 1 }],
+      ['rule_folder.delete', 'rule_folder', acme, 404, null]
+    ]);
+
+    const saves = entries.filter(entry => entry.action === 'integration.save' && entry.resourceId === 'r1').slice(-2);
+    assert.deepEqual(saves.map(entry => entry.summary), [
+      { name: 'P ⟷ Freshworks', revision: 1, unchanged: true, organizationChanged: ['Folder'] },
+      { name: 'P ⟷ Freshworks', revision: 1, unchanged: true }
+    ]);
+
+    // Tag text and request keys are never echoed: a summary holds labels and folder names only.
+    const raw = JSON.stringify(entries);
+    assert.doesNotMatch(raw, /secret-tag/i);
+    assert.doesNotMatch(raw, /"tags"|"folderId"/);
+  } finally { await f.close(); }
+});
+
 test('a destination write records each secret as the write stored it: a secret its channel drops is cleared, never kept or set', async () => {
   const f = await fixture();
   try {

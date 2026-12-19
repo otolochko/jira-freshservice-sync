@@ -1,6 +1,6 @@
 import type { ApiClient } from '../apiClient.js';
 import type { App } from '../app.js';
-import type { IntegrationRule, IntegrationSummary, InvalidIntegration } from '../dto.js';
+import type { IntegrationListResponse, IntegrationRule, IntegrationSummary, InvalidIntegration } from '../dto.js';
 import { plural } from './confirm.js';
 
 /** Last and next poll of a rule row (texts), from the health report's polling rows of the directions the rule polls. */
@@ -69,11 +69,12 @@ export function integrationsPart(api: ApiClient) {
       try {
         const res = await api.request('/api/integrations');
         if (!res.ok) return false;
-        const data = await res.json();
+        const data = await res.json() as Partial<IntegrationListResponse>;
         this.integrations = data.integrations || [];
         this.integrationsLoaded = true;
         this.integrationSummary = data.summary || {};
         this.invalidIntegrations = data.invalid || [];
+        this.applyRuleOrganization(data.folders, data.organization);
         if (!this.integrations.some(i => i.id === this.migrationForm.integrationId)) {
           this.migrationForm.integrationId = this.integrations[0]?.id || '';
         }

@@ -22,5 +22,8 @@ export function wizardStatePart() {
     // The optional change note of the next save, stored on the rule's revision only: never part of wizardForm, the
     // unsaved-changes comparison or a draft preview. Cleared when the editor opens and after a save.
     wizardChangeNote: '',
+    // The folder id ('' is No folder) the editor saves the rule into; with the editor's tags (`ruleTagEditors.wizard`) it is
+    // sent beside the rule as `organization`, never part of wizardForm (a toggle or a copy of the form must not carry it).
+    wizardFolderId: '',
   } satisfies ThisType<App>;
 }

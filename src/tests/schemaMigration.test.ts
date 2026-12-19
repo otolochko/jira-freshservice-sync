@@ -255,6 +255,63 @@ test('integrations.slug and its partial unique index are added to an existing da
   });
 });
 
+test('rule_folders and the integrations folder and tag columns are added to an existing database without a schema version change (JFSHD-179)', () => {
+  const columns = (raw: Database.Database, table: string) => (raw.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>).map(c => c.name);
+  const fresh = new AppDatabase(':memory:');
+  try {
+    assert.deepEqual(columns((fresh as any).db, 'rule_folders'), ['id', 'name', 'name_key', 'created_at', 'updated_at']);
+    assert.ok(['folder_id', 'org_tags'].every(name => columns((fresh as any).db, 'integrations').includes(name)), 'a new database has the columns');
+    assert.equal((fresh as any).db.pragma('user_version', { simple: true }), 3);
+  } finally { fresh.close(); }
+
+  withTempDb(file => {
+    const initial = new AppDatabase(file);
+    for (const id of ['a', 'b']) {
+      initial.saveIntegration({ id, name: id.toUpperCase(), enabled: false, jiraProjectKey: 'P', jiraIssueType: 'Task', direction: 'BIDIRECTIONAL', conflictResolution: 'LAST_WINS', fieldMappings: [] } as any);
+    }
+    initial.close();
+    // A database from before folders: no table, no columns.
+    const raw = new Database(file);
+    raw.exec('DROP TABLE rule_folders');
+    raw.exec('ALTER TABLE integrations DROP COLUMN folder_id');
+    raw.exec('ALTER TABLE integrations DROP COLUMN org_tags');
+    assert.ok(!columns(raw, 'integrations').includes('folder_id') && !columns(raw, 'integrations').includes('org_tags'));
+    raw.close();
+    assert.equal(userVersion(file), 3);
+
+    const migrated = new AppDatabase(file);
+    try {
+      const h: Database.Database = (migrated as any).db;
+      assert.equal(h.pragma('user_version', { simple: true }), 3, 'the schema version does not change');
+      assert.deepEqual(columns(h, 'rule_folders'), ['id', 'name', 'name_key', 'created_at', 'updated_at']);
+      assert.ok(columns(h, 'integrations').includes('folder_id') && columns(h, 'integrations').includes('org_tags'));
+      // Existing rules have no folder and no tags, and read as they did.
+      assert.deepEqual(migrated.listRuleFolders(), []);
+      assert.deepEqual([...migrated.listRuleOrganization()], [['a', { folderId: null, tags: [] }], ['b', { folderId: null, tags: [] }]]);
+      assert.deepEqual(h.prepare('SELECT COUNT(*) AS n FROM integrations WHERE folder_id IS NULL AND org_tags IS NULL').get(), { n: 2 });
+      assert.equal(migrated.getIntegration('a')!.name, 'A');
+      // name_key is unique.
+      const folder = migrated.createRuleFolder('Acme');
+      assert.throws(() => h.prepare("INSERT INTO rule_folders (id, name, name_key) VALUES ('x', 'ACME', 'acme')").run(), /UNIQUE/);
+      migrated.setRuleOrganization('a', { folderId: folder.id, tags: ['t'] });
+    } finally { migrated.close(); }
+
+    // A rerun is idempotent: nothing is added twice, nothing is lost, the version stays.
+    for (let run = 0; run < 2; run++) {
+      const reopened = new AppDatabase(file);
+      try {
+        assert.deepEqual(reopened.listRuleFolders().map(folder => folder.name), ['Acme']);
+        assert.deepEqual(reopened.getRuleOrganization('a'), { folderId: reopened.findRuleFolderByName('Acme')!.id, tags: ['t'] });
+        assert.deepEqual(reopened.getRuleOrganization('b'), { folderId: null, tags: [] });
+        const names = columns((reopened as any).db, 'integrations');
+        assert.equal(names.filter(name => name === 'folder_id').length, 1);
+        assert.equal(names.filter(name => name === 'org_tags').length, 1);
+      } finally { reopened.close(); }
+      assert.equal(userVersion(file), 3);
+    }
+  });
+});
+
 test('integrations.fresh_workspace_id is added to an existing database and its rules read as having no workspace (JFSHD-190)', () => {
   const columns = (db: AppDatabase) => ((db as any).db.prepare('PRAGMA table_info(integrations)').all() as Array<{ name: string }>).map(c => c.name);
   const fresh = new AppDatabase(':memory:');
