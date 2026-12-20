@@ -589,3 +589,22 @@ test('status reports size, count and WAL; a closed store is off', () => {
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('get sanitizes a body on the way out (a trace written before a redaction rule existed)', () => {
+  const store = TraceStore.memory();
+  const raw = trace({}, [{ seq: 1, t: NOW, level: 'INFO', msg: 'see https://site.test/?return=https://cdn.test/img?token=OLD-SECRET' }]);
+  store.write(raw);
+  const got = store.get(raw.id);
+  assert.equal(got?.lines[0].msg, 'see https://site.test/?return=https://cdn.test/img?token=[redacted]');
+  store.close();
+});
+
+test('list and get sanitize a stored reason on the way out', () => {
+  const store = TraceStore.memory();
+  const raw = trace({ reason: 'Download failed: https://cdn.test/x?return=https%253A%252F%252Fh%252Fy%253Ftoken%253DOLDREASON' });
+  store.write(raw);
+  for (const summary of [store.list({}, { limit: 10 }).traces[0], store.get(raw.id)!.trace]) {
+    assert.ok(!summary.reason!.includes('OLDREASON'), summary.reason!);
+  }
+  store.close();
+});

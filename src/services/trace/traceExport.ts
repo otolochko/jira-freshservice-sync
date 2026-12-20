@@ -1,6 +1,7 @@
 import type { AppDatabase, IntegrationRevisionRecord, UnreadableConnection } from '../../db/database.js';
 import type { TraceListFilters, TraceStore } from '../../db/traceStore.js';
 import type { Connection, TraceLine, TraceSummary } from '../../types/index.js';
+import { sanitizeTraceText, sanitizeTraceValue } from './traceSanitize.js';
 
 /**
  * The debug trace file (Project Pitfalls §48): plain text a person reads or attaches to a bug report. The renderers
@@ -17,10 +18,14 @@ export const TRACE_EXPORT_MAX_RAW_BYTES = 200 * 1024 * 1024;
 const EXPORT_PAGE = 200;
 const NOT_SHOWN_AFTER_TRACE = 'not shown (recorded after the trace; the database may have been restored)';
 
-/** One line of text: line breaks and other control characters become a space. */
+/**
+ * One line of text from the database or the request (a rule or connection name, a reason, a filter value): line breaks
+ * and other control characters become a space, and credentials are removed (`sanitizeTraceText`). The traces' own
+ * lines come sanitized from `TraceStore.get`.
+ */
 function oneLine(text: string): string {
   // eslint-disable-next-line no-control-regex
-  return text.replace(/[\u0000-\u001f\u007f\u2028\u2029]+/g, ' ').trim();
+  return sanitizeTraceText(text.replace(/[\u0000-\u001f\u007f\u2028\u2029]+/g, ' ').trim());
 }
 
 function orDash(value: string | number | null | undefined): string {
@@ -134,7 +139,8 @@ export function renderRuleContext(entry: RuleContextEntry): string {
   const name = revision.snapshot?.name ?? entry.currentName;
   const head = `# ---- rule ${orDash(name ? oneLine(name) : null)} (${entry.integrationId}) revision ${entry.version}\n`;
   if (!revision.snapshot) return `${head}# the snapshot of this revision cannot be read\n`;
-  return `${head}# ${JSON.stringify(revision.snapshot)}\n`;
+  // Structurally: a template may hold a signed URL or a pasted credential (rule snapshots hold no stored secret, §40).
+  return `${head}# ${JSON.stringify(sanitizeTraceValue(revision.snapshot))}\n`;
 }
 
 /** Resolves rule names for a request, once per rule; null when the rule is gone or cannot be read (Pitfalls §25). */

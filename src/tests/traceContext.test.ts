@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { setTimeout as delay } from 'node:timers/promises';
 import type { TraceLine } from '../types/index.js';
 import {
-  TRACE_MAX_RECORDS, currentTrace, ensureTraced, flushOpenTracesSync, openTraceSessionCount, runTraced, untraced,
+  TRACE_LINE_DATA_MAX, TRACE_MAX_RECORDS, currentTrace, ensureTraced, flushOpenTracesSync, openTraceSessionCount, runTraced, untraced,
   type FinishedTrace, type TraceMeta, type TraceSession, type TraceSink
 } from '../services/trace/traceContext.js';
 
@@ -410,4 +410,19 @@ test('a record the execution moves away from (a re-keyed Jira issue) stays in it
   const trace = traces[traces.length - 1];
   assert.equal(trace.jiraKey, 'NEW-1');
   assert.deepEqual([...trace.records].sort(), ['#7', 'NEW-1', 'OLD-1']);
+});
+
+test('a header split over lines in a message or reason is redacted after flattening; large data stays structured', async () => {
+  const { traces, sink } = collector();
+  await runTraced(sink, { kind: 'RUN', runId: 'job-split' }, async session => {
+    session?.info('Proxy said:\nAuthorization:\nBasic dXNlcjpwYXNz');
+    session?.debug('big', { comments: Array.from({ length: 400 }, (_, i) => ({ id: i, body: 'x'.repeat(400) + ' Authorization: Basic dXNlcjpwYXNz' })) });
+    session?.end('FAILED', 'Proxy said:\nAuthorization:\nBasic dXNlcjpwYXNz');
+  });
+  const trace = traces[traces.length - 1];
+  assert.ok(!trace.body.includes('dXNlcjpwYXNz'), trace.body.slice(0, 300));
+  assert.equal(trace.reason, 'Proxy said: Authorization: Basic [redacted]');
+  const big = linesOf(trace).find(line => line.msg === 'big')!;
+  assert.equal(typeof big.data, 'object', 'tighter caps, not a slice of serialized JSON');
+  assert.ok(JSON.stringify(big.data).length <= TRACE_LINE_DATA_MAX);
 });

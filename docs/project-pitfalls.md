@@ -4073,19 +4073,38 @@ docs/database.md (the trace file); behaviour: docs/sync-engine.md (Debug traces)
   trace). The watchdog flushes its job as `TIMEOUT` before `terminate()`; the `exit` hook
   (`installTraceExitFlush`) flushes every open session as `INTERRUPTED`, so the drain timeout and the fatal handlers
   keep the trace worth reading.
-- **Rule (what never goes in):** `src/services/trace/traceSanitize.ts` removes credentials by whole key name
-  in any spelling (`clientSecret`, `client_secret`, `client-secret`; `authorization`, `token`, `apiKey`, … — not
-  `nextPageToken`), `Bearer`/`Basic` tokens, URL userinfo and the values
-  of signed or credential query parameters in **every string**, wherever a `?`, `&`, `;` or `#` (also `&amp;`,
-  `&#38;`, `\u0026`) introduces them, so a URL that does not parse, a relative path or a markdown link is redacted too
-  (`SIGNATURE_PARAM` in `src/services/http/signedUrl.ts`, shared with inline media matching, plus the trace list);
-  buffers, streams and `form-data` bodies become placeholders; axios errors keep an allowlist without `config`,
-  request or headers. HTTP lines carry the path and parameters, never `baseURL` or request headers (response bodies still
-  name the gateway's cloud id in their `self` links: an identifier, not a credential); downloads log the host only, never the URL, `Location` or the body; the Jira media lookup logs no URL.
-  Interceptors are installed only on provider client instances, never on the global `axios`: alert webhooks post
-  through it with the secret in the URL path. Fixed reasons only for unreadable rows (§25). Personal data and the
-  pairing and creation markers are kept on purpose: a trace or an exported file is as sensitive as the tickets it
-  shows, readable with the management token only and served with `cache-control: no-store`.
+- **Rule (what never goes in):** `src/services/trace/traceSanitize.ts`. Raw strings go through `sanitizeTraceText`:
+  the values of credential names in `"name": "value"` pairs with any quote (literal, an HTML entity from an ADF → HTML
+  conversion, backslash-escaped; unbounded values; numbers too); credential headers written as text, decided per
+  header (`Authorization` after a known scheme or a token-like word, so "Authorization: pending manager approval"
+  stays; `Cookie` only with `name=value` pairs; `x-api-key` and the like when token-like), never past `<` or the line;
+  Atlassian API tokens (`ATATT3…`) anywhere; `curl -u` credentials; URL userinfo up to the last `@` (any scheme,
+  protocol-relative, escaped slashes, percent-encoded or nested); quoted assignments (`password='…'`,
+  `export JIRA_API_TOKEN="…"`); the values of credential and signature parameters (`SIGNATURE_PARAM` in
+  `src/services/http/signedUrl.ts`, shared with inline media matching, and the trace's own names) wherever a separator
+  introduces them, also as an HTML entity, a JSON escape or percent-encoded up to five times, after white space (a form
+  body), with an encoded or indexed name, nested in another parameter's value; and `Bearer`/`Basic` credentials in
+  prose (`Basic` only for base64 of `user:secret`, so "Basic SharePoint access" stays). `key=` counts only with a value
+  of 16+ characters (Jira issue and property keys stay), and signing metadata (`Expires`, `X-Amz-Date`, …) stays to
+  show whether a link expired. Object keys and pair names are compared in any spelling and by ending
+  (`clientSecret`, `client_secret`; `cf_temporary_password`, `JIRA_API_TOKEN`, but not a bare `token` ending:
+  `nextPageToken` stays; `isSecretKey`, also `x-amz-*`); a compound name redacts strings and numbers only (a
+  `hasPassword` flag stays). Name/value structures (HAR, Postman) and `[name, value]` tuples with a credential name lose
+  the value. Keys themselves are sanitized, and two keys that differed only by a secret keep both values (` (2)`).
+  Buffers, streams and `form-data` bodies become placeholders; axios errors keep an allowlist without `config`, request
+  or headers; data too large for a line is walked again with tighter caps, so a stored line is always structured.
+  Messages and reasons are flattened before they are sanitized (a header split over lines meets its value). Sanitizing
+  is idempotent.
+  **Never run `sanitizeTraceText` over serialized JSON** (escapes such as `\n` hide word boundaries and a pair can
+  reach across lines): stored lines and reasons are re-sanitized on the way out (`sanitizeTraceValue` and
+  `sanitizeTraceText` in `TraceStore.get` and `list`, which the viewer, the download and the export read), so a trace
+  written before a rule existed gets it; the export sanitizes its header and context strings one by one and the rule snapshot structurally. HTTP lines
+  carry the path and parameters, never `baseURL` or request headers (response bodies still name the gateway's cloud id
+  in their `self` links: an identifier, not a credential); downloads log the host only, never the URL, `Location` or
+  the body; the Jira media lookup logs no URL. Interceptors are installed only on provider client instances, never on
+  the global `axios`: alert webhooks post through it with the secret in the URL path. Fixed reasons only for unreadable
+  rows (§25). Personal data and the pairing and creation markers are kept on purpose: a trace or an exported file is as
+  sensitive as the tickets it shows, readable with the management token only and served with `cache-control: no-store`.
 - **Rule (no trace there):** rule preview (§10), API routes (connection tests, catalogues, manual link, Poll Now,
   creation-intent resolution) and alerts never run inside a session; never open one there. Code the dashboard bundles
   (`scheduleHelper.ts`, `fieldMapping.ts`, `ruleOrganization.ts`, `src/types`) never imports `traceContext.ts`
@@ -4129,6 +4148,10 @@ docs/database.md (the trace file); behaviour: docs/sync-engine.md (Debug traces)
   no-op, validation errors, nothing without a session), `src/tests/apiTraces.test.ts` (routes, export, no credential in
   a file, retention settings and audit) and `src/tests/dashboardTraces.test.ts`.
 - **Known remainders:**
+  - Text redaction is pattern-based: a credential value that itself contains a raw or encoded separator is redacted
+    only up to it; a webhook URL with its secret in the path (Slack, Discord) inside ticket content, an unquoted object
+    literal (`{ token: 'x' }`), proprietary link encodings (Proofpoint) and a short all-lowercase Bearer token outside
+    an explicit header are kept. Structured data is redacted by key, which covers request and response bodies.
   - A provider call shared through an in-flight cache (`MetadataListCache`) is traced in the execution that started
     it; another execution that awaits it shows no HTTP line for it.
   - A trace appears when its execution ends: a hung job shows up at its watchdog, and a process killed without an

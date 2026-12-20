@@ -4,6 +4,7 @@ import zlib from 'node:zlib';
 import Database from 'better-sqlite3';
 import type { TraceKind, TraceLine, TraceOutcome, TraceStoreStatus, TraceSummary } from '../types/index.js';
 import type { FinishedTrace, TraceSink } from '../services/trace/traceContext.js';
+import { sanitizeTraceText, sanitizeTraceValue } from '../services/trace/traceSanitize.js';
 
 /**
  * The debug trace store (Project Pitfalls §48): a separate SQLite file next to the main database, never part of a
@@ -208,7 +209,8 @@ function toSummary(row: TraceRow): TraceSummary {
     freshId: row.fresh_id,
     ruleVersion: row.rule_version,
     outcome: row.outcome as TraceOutcome,
-    reason: row.reason,
+    // Re-sanitized on the way out, like the lines: a reason stored before a redaction rule existed gets it.
+    reason: row.reason === null ? null : sanitizeTraceText(row.reason),
     failed: row.failed === 1,
     repeatCount: row.repeat_count,
     lastAt: row.last_at === null ? null : new Date(row.last_at).toISOString(),
@@ -470,7 +472,10 @@ export class TraceStore implements TraceSink {
       let lines: TraceLine[] = [];
       if (row.body) {
         try {
-          const parsed: unknown = JSON.parse(zlib.gunzipSync(row.body).toString('utf8'));
+          // Sanitized again on the way out, structurally (every string and key of the parsed lines): the viewer, the
+          // download and the export all read here, so a trace written before a redaction rule existed never leaves
+          // the store without it.
+          const parsed: unknown = sanitizeTraceValue(JSON.parse(zlib.gunzipSync(row.body).toString('utf8')));
           if (Array.isArray(parsed)) lines = parsed as TraceLine[];
           else this.warnOnce('trace body unreadable', new Error('the body is not a list of lines'));
         } catch (error) {

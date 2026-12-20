@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
 import { Readable } from 'node:stream';
-import { sanitizeTraceData, sanitizeTraceText } from '../services/trace/traceSanitize.js';
+import { sanitizeTraceData, sanitizeTraceText, sanitizeTraceValue } from '../services/trace/traceSanitize.js';
 
 const require = createRequire(import.meta.url);
 
@@ -18,7 +18,7 @@ test('redacts the token of a Freshdesk inline image in HTML and keeps the &amp; 
 test('redacts S3 signature parameters and keeps the others', () => {
   const url = 'https://s3.amazonaws.com/bucket/file.png?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=AKIAEXAMPLE%2F20261220&X-Amz-Signature=deadbeefcafe&response-content-type=image%2Fpng';
   const out = sanitizeTraceText(`attachment_url: ${url}`);
-  assert.equal(out, 'attachment_url: https://s3.amazonaws.com/bucket/file.png?X-Amz-Algorithm=[redacted]&X-Amz-Credential=[redacted]&X-Amz-Signature=[redacted]&response-content-type=image%2Fpng');
+  assert.equal(out, 'attachment_url: https://s3.amazonaws.com/bucket/file.png?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=[redacted]&X-Amz-Signature=[redacted]&response-content-type=image%2Fpng');
   assert.ok(!out.includes('AKIAEXAMPLE'));
   assert.ok(!out.includes('deadbeefcafe'));
 });
@@ -28,9 +28,15 @@ test('redacts an Atlassian media token, credential parameters and the userinfo o
     'https://api.media.atlassian.com/file/abc/binary?client=x&token=[redacted]&name=a.png');
   assert.equal(sanitizeTraceText('GET https://user:pass@host.example/path?q=1 failed'), 'GET https://host.example/path?q=1 failed');
   assert.equal(sanitizeTraceText('https://user@host.example'), 'https://host.example');
-  for (const name of ['sig', 'key', 'apikey', 'api_key', 'access_token', 'auth', 'Authorization', 'credential', 'credentials', 'x-api-key', 'jwt', 'Signature', 'Expires', 'Policy', 'Key-Pair-Id', 'X-Goog-Signature']) {
+  for (const name of ['sig', 'apikey', 'api_key', 'access_token', 'auth', 'Authorization', 'credential', 'credentials', 'x-api-key', 'jwt', 'Signature', 'Policy', 'Key-Pair-Id', 'X-Goog-Signature']) {
     assert.equal(sanitizeTraceText(`https://h.example/p?${name}=s3cr3t&page=2`), `https://h.example/p?${name}=[redacted]&page=2`, name);
   }
+  // `key` is an issue or property key in Jira URLs: only a long value is taken for an API key.
+  assert.equal(sanitizeTraceText('https://h.example/p?key=NEF-1&page=2'), 'https://h.example/p?key=NEF-1&page=2');
+  assert.equal(sanitizeTraceText('https://h.example/p?key=AIzaSyD-abcdefghijklmnopq&page=2'), 'https://h.example/p?key=[redacted]&page=2');
+  // Signing metadata grants nothing and tells whether a link expired.
+  assert.equal(sanitizeTraceText('https://h.example/p?Expires=1767225600&X-Amz-Date=20261220T100000Z&X-Amz-Expires=300'),
+    'https://h.example/p?Expires=1767225600&X-Amz-Date=20261220T100000Z&X-Amz-Expires=300');
 });
 
 test('keeps query parameters used for debugging, redacts unparseable URLs too, and leaves sentence punctuation alone', () => {
@@ -82,7 +88,7 @@ test('redacts credential keys exactly and case-insensitively at any depth', () =
 });
 
 test('sanitizes every string value and caps long strings', () => {
-  const out = sanitizeTraceData({ description: '<img src="https://a.freshdesk.com/inline/attachment?token=eyJ.x.y&amp;id=1">', list: ['Bearer abcdefghijklmnopqrstuvwx'] }) as Record<string, unknown>;
+  const out = sanitizeTraceData({ description: '<img src="https://a.freshdesk.com/inline/attachment?token=eyJ.x.y&amp;id=1">', list: ['Bearer abcdefghijklmnopqrstuvwx1234'] }) as Record<string, unknown>;
   assert.equal(out.description, '<img src="https://a.freshdesk.com/inline/attachment?token=[redacted]&amp;id=1">');
   assert.deepEqual(out.list, ['Bearer [redacted]']);
   assert.equal(sanitizeTraceData('a'.repeat(8192)), 'a'.repeat(8192));
@@ -267,4 +273,121 @@ test('credential names match in camelCase, snake_case and kebab-case, as keys an
   assert.equal(out.tokenCount, 3);
   assert.equal(sanitizeTraceText('https://h.example/cb?clientSecret=s1&accessToken=s2&api-key=s3&nextPageToken=n1'),
     'https://h.example/cb?clientSecret=[redacted]&accessToken=[redacted]&api-key=[redacted]&nextPageToken=n1');
+});
+
+test('a parameter nested in another value, after a semicolon or URL-encoded is redacted on its own', () => {
+  const cases: Array<[string, string]> = [
+    ['https://site.test/?return=https://cdn.test/img?token=EXAMPLE123', 'https://site.test/?return=https://cdn.test/img?token=[redacted]'],
+    ['https://site.test/?id=123;token=EXAMPLE123', 'https://site.test/?id=123;token=[redacted]'],
+    ['https://site.test/?return=https%3A%2F%2Fcdn.test%2Fimg%3Fa%3D1%26token%3DEXAMPLE123', 'https://site.test/?return=https%3A%2F%2Fcdn.test%2Fimg%3Fa%3D1%26token%3D[redacted]'],
+    ['https://site.test/?next=%2Fx%3Ftoken%3DEXAMPLE123&page=2', 'https://site.test/?next=%2Fx%3Ftoken%3D[redacted]&page=2']
+  ];
+  for (const [input, expected] of cases) assert.equal(sanitizeTraceText(input), expected, input);
+  // An encoded '=' inside a kept value does not start a parameter.
+  const jql = 'https://h.example/x?jql=project%3DNEF%20AND%20key%3DNEF-1&nextPageToken=abc';
+  assert.equal(sanitizeTraceText(jql), jql);
+});
+
+test('an Authorization credential is redacted whatever its length; short Bearer/Basic prose stays', () => {
+  for (const [input, expected] of [
+    ['Authorization: Basic dXNlcjpwYXNz', 'Authorization: Basic [redacted]'],
+    ['authorization=Bearer abc', 'authorization=Bearer [redacted]'],
+    ['Proxy-Authorization: Basic Zm9vOmJhcg==', 'Proxy-Authorization: Basic [redacted]'],
+    ['"Authorization":"Basic dXNlcjpwYXNz"', '"Authorization":"[redacted]"'],
+    ['the token was Basic dXNlcjpwYXNz here', 'the token was Basic [redacted] here'],
+    ['Basic information about Bearer tokens', 'Basic information about Bearer tokens'],
+    ['Basic Information', 'Basic Information']
+  ]) assert.equal(sanitizeTraceText(input), expected, input);
+});
+
+test('credential names in JSON text lose their values; other pairs stay', () => {
+  const json = '{"name":"Rule","webhookUrl":"https://hooks.example/abc","clientSecret":"s1","token":"t-1","nextPageToken":"n","key":"NEF-1"}';
+  assert.equal(sanitizeTraceText(json), '{"name":"Rule","webhookUrl":"[redacted]","clientSecret":"[redacted]","token":"[redacted]","nextPageToken":"n","key":"NEF-1"}');
+});
+
+test('sanitizing is idempotent, and a JSON value keeps its shape (the store sanitizes stored lines on the way out)', () => {
+  const pieces = ['Authorization: Basic dXNlcjpwYXNz"x', 'https://h/x?token=a"b', 'Bearer abcdefgh1234567\\', '"token":"v"', 'https://u:p@h/x?sig=1;key=2',
+    '?a=1%26token%3Dz"', '\\u0026token=q', 'x"y', 'Basic Zm9v\n', '%3Ftoken%3D\\\\', '&amp;jwt=abc', '#access_token=xyz', 'cookie: a=b; c=d', "{'token': 'q'}"];
+  for (let i = 0; i < 400; i++) {
+    const msg = Array.from({ length: 1 + (i % 5) }, (_, j) => pieces[(i * 7 + j * 3) % pieces.length]).join(i % 2 ? ' ' : '\n');
+    const once = sanitizeTraceText(msg);
+    assert.equal(sanitizeTraceText(once), once, `not idempotent: ${msg}`);
+    const value = [{ seq: i, msg, data: { header: msg, nested: { token: msg, list: [msg, msg] } } }];
+    const clean = sanitizeTraceValue(value) as Array<{ seq: number; msg: string; data: { header: string; nested: { token: string; list: string[] } } }>;
+    assert.equal(clean.length, 1);
+    assert.deepEqual(Object.keys(clean[0]), ['seq', 'msg', 'data']);
+    assert.equal(clean[0].seq, i);
+    assert.equal(clean[0].msg, once);
+    assert.equal(clean[0].data.nested.token, '[redacted]');
+    assert.equal(clean[0].data.nested.list.length, 2);
+    assert.deepEqual(sanitizeTraceValue(clean), clean, 'a second pass changes nothing');
+  }
+});
+
+test('the attack cases of the sanitizer review: encodings, userinfo, headers, key spellings, prose', () => {
+  const cases: Array<[string, string]> = [
+    ['https://site.test/?return=https%253A%252F%252Fcdn.test%252Fimg%253Ftoken%253DEX1', 'https://site.test/?return=https%253A%252F%252Fcdn.test%252Fimg%253Ftoken%253D[redacted]'],
+    ['https://app.test/login?next=https%3A%2F%2Fcdn.test%2Fcb%23access_token%3DEX2', 'https://app.test/login?next=https%3A%2F%2Fcdn.test%2Fcb%23access_token%3D[redacted]'],
+    ['https://john@corp.com:EX3@jira.corp.com/x', 'https://jira.corp.com/x'],
+    ['//user:EX4@host/x', '//host/x'],
+    ['https:\\/\\/user:EX5@host\\/x', 'https:\\/\\/host\\/x'],
+    ['https%3A%2F%2Fuser%3AEX6%40host%2Fx', 'https%3A%2F%2Fhost%2Fx'],
+    ['Authorization: SSWS 00aBcDeFgHiJkLmN', 'Authorization: SSWS [redacted]'],
+    ['Authorization: Digest username="bob", response="6629fae4"', 'Authorization: Digest [redacted]'],
+    ['cookie: atlassian.xsrf.token=BKP1; tenant.session.token=eyJx', 'cookie: [redacted]'],
+    ['x-api-key: pmkey1234567890abc', 'x-api-key: [redacted]'],
+    ['x-api-key: abc', 'x-api-key: abc'], // a short value is not taken for a key
+    ['{"Authorization":"Basic dXNlcjpwYXNz","b":1}', '{"Authorization":"[redacted]","b":1}'],
+    ["{'token': 'EX7'}", "{'token': '[redacted]'}"],
+    ['client_secret=EX8&grant_type=client_credentials', 'client_secret=[redacted]&grant_type=client_credentials'],
+    ['body: password=EX9', 'body: password=[redacted]'],
+    ['https://a/?token&#61;EX10', 'https://a/?token&#61;[redacted]'],
+    ['https://a/x\\u003ftoken=EX11', 'https://a/x\\u003ftoken=[redacted]'],
+    ['https://a/?token[0]=EX12', 'https://a/?token[0]=[redacted]'],
+    ['?%74oken=EX13&X%2DAmz%2DSignature=EX14&access%5Ftoken=EX15', '?%74oken=[redacted]&X%2DAmz%2DSignature=[redacted]&access%5Ftoken=[redacted]'],
+    ['Customer is on the Basic subscription.', 'Customer is on the Basic subscription.'],
+    ["Option value 'Basic plan-2026' is not valid", "Option value 'Basic plan-2026' is not valid"],
+    ['Bearer of the document', 'Bearer of the document'],
+    ['&nbsp;key=NEF-1 and /rest/api/3/application-properties?key=jira.title', '&nbsp;key=NEF-1 and /rest/api/3/application-properties?key=jira.title']
+  ];
+  for (const [input, expected] of cases) assert.equal(sanitizeTraceText(input), expected, input);
+  const data = sanitizeTraceData({ authToken: 'S', 'X-Auth-Token': 'S', signature: 'S', 'x-amz-signature': 'S', 'x-amz-date': '2026', key: 'NEF-1',
+    ['https://a/?token=K1']: 1, ['https://a/?token=K2']: 2 }) as Record<string, unknown>;
+  assert.deepEqual(data, { authToken: '[redacted]', 'X-Auth-Token': '[redacted]', signature: '[redacted]', 'x-amz-signature': '[redacted]', 'x-amz-date': '2026', key: 'NEF-1',
+    'https://a/?token=[redacted]': 1, 'https://a/?token=[redacted] (2)': 2 });
+});
+
+test('the second review round: entity quotes, compound names, header prose, Basic words, pasted credentials', async () => {
+  const { adfToHtml } = await import('../services/jira/adfHelper.js');
+  const html = adfToHtml({ type: 'doc', version: 1, content: [{ type: 'codeBlock', content: [{ type: 'text', text: '{"username": "svc-sync", "password": "hunter2SecretPw", "x-api-key": "k-SECRET-2"}' }] }] } as never);
+  const clean = sanitizeTraceText(html);
+  assert.ok(!clean.includes('hunter2SecretPw') && !clean.includes('k-SECRET-2') && clean.includes('svc-sync'), clean);
+  const kept = [
+    '<div>Hello team,</div><div>Authorization: pending manager approval</div><div>Laptop model: ThinkPad X1</div>',
+    'project = SD AND "Manager Authorization" = Approved ORDER BY key', 'Cookie: chocolate chip',
+    'Grant basic read/write access to the share', 'Basic Input/Output System (BIOS) update failed', 'Request Basic SharePoint access for John',
+    'Basic PowerShell training', 'Basic Office365 license'
+  ];
+  for (const text of kept) assert.equal(sanitizeTraceText(text), text, text);
+  const cases: Array<[string, string]> = [
+    ['curl -u admin@corp.com:ATATT3xFfGF0aB1cD2eF3gH4iJ5kL6mN7oP8q https://acme.atlassian.net', 'curl -u [redacted] https://acme.atlassian.net'],
+    ['curl --user Ab12Cd34Ef56Gh78Ij90:X https://acme.freshservice.com', 'curl --user [redacted] https://acme.freshservice.com'],
+    ['token ATATT3xFfGF0aB1cD2eF3gH4iJ5kL6mN7oP8q pasted', 'token [redacted] pasted'],
+    ["password='S3CRET'", "password='[redacted]'"],
+    ['export JIRA_API_TOKEN="S3CRET"', 'export JIRA_API_TOKEN="[redacted]"'],
+    ['GET https://svc:pa%2Fss@proxy.corp:8080/x failed', 'GET https://proxy.corp:8080/x failed'],
+    ['?next=https%253A%252F%252Fsvc%253Asvcpw%2540host%252Fx', '?next=https%253A%252F%252Fhost%252Fx'],
+    ['<img src="https://s3/x?a=1&amp;X-Amz-Signature&#X3D;SIGv4abc">', '<img src="https://s3/x?a=1&amp;X-Amz-Signature&#X3D;[redacted]">'],
+    [`{"access_token":"eyJ${'A1b2C3d4'.repeat(520)}","token_type":"bearer"}`, '{"access_token":"[redacted]","token_type":"bearer"}'],
+    ['{"password": 12345678, "expires_in": 3600}', '{"password": "[redacted]", "expires_in": 3600}']
+  ];
+  for (const [input, expected] of cases) assert.equal(sanitizeTraceText(input), expected, input.slice(0, 80));
+  assert.deepEqual(sanitizeTraceData({ cf_temporary_password: 'T1', newPassword: 'T2', api_secret: 'T3', hasPassword: true, cf_secret_question: 'Pet?', nextPageToken: 'n', syncToken: 's' }),
+    { cf_temporary_password: '[redacted]', newPassword: '[redacted]', api_secret: '[redacted]', hasPassword: true, cf_secret_question: 'Pet?', nextPageToken: 'n', syncToken: 's' });
+  const named = { headers: [{ name: 'Cookie', value: 'tenant.session.token=SIG' }], header: [{ key: 'x-api-key', value: 'pm1' }], tuples: [['X-Api-Key', 'k1'], ['Accept', 'json']], option: { id: '1', value: 'Hardware', name: 'Category' } };
+  const expected = { headers: [{ name: 'Cookie', value: '[redacted]' }], header: [{ key: 'x-api-key', value: '[redacted]' }], tuples: [['X-Api-Key', '[redacted]'], ['Accept', 'json']], option: { id: '1', value: 'Hardware', name: 'Category' } };
+  assert.deepEqual(sanitizeTraceData(named), expected);
+  assert.deepEqual(sanitizeTraceValue(named), expected);
+  const collided = sanitizeTraceValue(JSON.parse('{"see ?token=A Cookie:": 1, "see ?token=B Cookie:": 2}'));
+  assert.deepEqual(sanitizeTraceValue(collided), collided, 'a suffixed key is stable');
 });

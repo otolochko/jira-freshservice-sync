@@ -361,3 +361,20 @@ test('a disabled trace store behaves like no store', async t => {
   const status = ((await f.get('/settings/trace-retention')).json() as { status: { enabled: boolean } }).status;
   assert.equal(status.enabled, false);
 });
+
+test('the download and the export sanitize the rule snapshot and old trace bodies, not only new lines', async t => {
+  const f = await fixture(t);
+  // A template with a signed URL: rule snapshots hold no credentials, but their free text may hold a capability URL.
+  saveConnectedIntegration(f.db, { ...RULE, commentHeaderTemplates: { freshNote: 'See https://cdn.example/img?return=https://x.example/a?token=SNAPSHOT-SECRET-1' } });
+  // A body as a store written before a redaction rule would hold it (written raw, bypassing the session's sanitizer).
+  const item = trace({ integrationId: 'r1', ruleVersion: 1, startedAt: Date.now() + 5_000 },
+    [{ seq: 1, t: 1, level: 'DEBUG', msg: 'GET https://site.test/?id=123;token=BODY-SECRET-2', data: { header: 'Authorization: Basic dXNlcjpwYXNz' } }]);
+  f.store!.write(item);
+  const download = (await f.get(`/traces/${item.id}/download`)).body;
+  const exported = (await f.get('/traces/export?integrationId=r1')).body;
+  const detail = (await f.get(`/traces/${item.id}`)).body;
+  for (const [name, text] of [['download', download], ['export', exported], ['detail', detail]] as const) {
+    for (const secret of ['SNAPSHOT-SECRET-1', 'BODY-SECRET-2', 'dXNlcjpwYXNz']) assert.ok(!text.includes(secret), `${name} holds ${secret}`);
+  }
+  assert.ok(download.includes('token=[redacted]'), 'the redaction is visible where the value was');
+});

@@ -1,7 +1,7 @@
 import crypto from 'node:crypto';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import type { TraceKind, TraceLevel, TraceOutcome } from '../../types/index.js';
-import { sanitizeTraceData, sanitizeTraceText } from './traceSanitize.js';
+import { sanitizeTraceData, sanitizeTraceText, type TraceDataCaps } from './traceSanitize.js';
 
 /**
  * Debug traces (Project Pitfalls §48): one trace per execution — a queue job's run of a record, a historical-migration
@@ -106,14 +106,25 @@ function oneLine(text: string, max: number): string {
   return flat.length > max ? `${flat.slice(0, max)}…` : flat;
 }
 
-/** The serialized data of one line, or undefined when there is none. Never throws. */
+/** Tighter caps tried in turn when a line's data does not fit `TRACE_LINE_DATA_MAX` with the default ones. */
+const TIGHTER_CAPS: readonly TraceDataCaps[] = [{ string: 1024, items: 20, keys: 50 }, { string: 256, items: 5, keys: 20 }];
+
+/**
+ * The serialized data of one line, or undefined when there is none. Data that does not fit is walked again with
+ * tighter caps, so a stored line is always structured JSON (the store re-sanitizes it structurally), never a slice of
+ * serialized JSON. Never throws.
+ */
 function serializeData(data: unknown): string | undefined {
   if (data === undefined) return undefined;
   try {
-    const json = JSON.stringify(sanitizeTraceData(data));
+    let json = JSON.stringify(sanitizeTraceData(data));
     if (json === undefined) return undefined;
+    for (const caps of TIGHTER_CAPS) {
+      if (json.length <= TRACE_LINE_DATA_MAX) return json;
+      json = JSON.stringify(sanitizeTraceData(data, caps)) ?? '';
+    }
     if (json.length <= TRACE_LINE_DATA_MAX) return json;
-    return JSON.stringify({ _truncated: true, length: json.length, preview: json.slice(0, TRACE_LINE_DATA_MAX - 200) });
+    return JSON.stringify({ _truncated: true, length: json.length });
   } catch (error) {
     return JSON.stringify({ _unserializable: error instanceof Error ? error.name : 'error' });
   }
@@ -232,7 +243,7 @@ export class TraceSession {
     try {
       const json = serializeData(data);
       if (this.markerSeq === undefined && this.headBytes >= TRACE_HEAD_BUDGET) this.markerSeq = ++this.seq;
-      const text = `{"seq":${++this.seq},"t":${Date.now()},"level":"${level}","msg":${JSON.stringify(oneLine(sanitizeTraceText(String(msg)), TRACE_MSG_MAX))}${json === undefined ? '' : `,"data":${json}`}}`;
+      const text = `{"seq":${++this.seq},"t":${Date.now()},"level":"${level}","msg":${JSON.stringify(oneLine(sanitizeTraceText(oneLine(String(msg), Number.MAX_SAFE_INTEGER)), TRACE_MSG_MAX))}${json === undefined ? '' : `,"data":${json}`}}`;
       if (level === 'WARN' || level === 'ERROR') this.alerted = true;
       this.push({ text, level });
     } catch (error) {
@@ -303,7 +314,9 @@ export class TraceSession {
         freshId: this.meta.freshId ?? null,
         ruleVersion: this.meta.ruleVersion ?? null,
         outcome,
-        reason: reason ? oneLine(sanitizeTraceText(reason), 500) : null,
+        // Flattened (not cut) first: a header name and its value on separate lines must meet before the sanitizer runs,
+        // and a cut could leave half a credential unmatched.
+        reason: reason ? oneLine(sanitizeTraceText(oneLine(reason, Number.MAX_SAFE_INTEGER)), 500) : null,
         failed,
         startedAt: this.startedAt,
         durationMs: Date.now() - this.startedAt,
