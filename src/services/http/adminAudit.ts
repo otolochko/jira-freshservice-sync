@@ -37,6 +37,7 @@ export const AUDITED_ROUTES: Readonly<Record<string, AuditedRoute>> = {
   'DELETE /connections/:id': { action: 'connection.delete', resourceType: 'connection' },
   'POST /settings/notifications': { action: 'settings.notifications.update', resourceType: 'settings' },
   'POST /settings/retention': { action: 'settings.retention.update', resourceType: 'settings' },
+  'POST /settings/trace-retention': { action: 'settings.trace_retention.update', resourceType: 'settings' },
   'POST /settings/maintenance': { action: 'settings.maintenance.update', resourceType: 'settings' },
   'POST /settings/backup': { action: 'settings.backup.update', resourceType: 'settings' },
   'POST /backups': { action: 'backup.create', resourceType: 'backup' },

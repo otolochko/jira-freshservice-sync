@@ -29,6 +29,9 @@ Runtime infrastructure parameters are loaded at process startup using `dotenv` i
 | `RETENTION_COMPLETED_JOBS_HOURS` | Number | `24` | Age after which COMPLETED queue jobs are purged. Invalid or non-positive values use the default. |
 | `RETENTION_FAILED_JOBS_DAYS` | Number | `30` | Age after which FAILED queue jobs are purged. |
 | `RETENTION_LOGS_DAYS` | Number | `30` | Age after which `sync_logs` rows are purged. A value saved in the dashboard (`retention_config`) takes precedence. |
+| `TRACE_RETENTION_HOURS` | Number | `24` | Hours to keep [debug traces](sync-engine.md#19-debug-traces), 1-168. A value saved in the dashboard (`trace_retention`) takes precedence; an out-of-range value is ignored. |
+| `TRACE_FAILED_RETENTION_DAYS` | Number | `7` | Days to keep the traces of failed executions, 1-30 (never shorter than `TRACE_RETENTION_HOURS`). Same precedence. |
+| `TRACE_MAX_MB` | Number | `1024` | Size cap of the trace file in MB, 100-102400. Same precedence. |
 | `RCLONE_REMOTE` | String | Unset | Compose-only, used by the optional `backup-offsite` service (`--profile offsite`): rclone destination such as `gdrive:sync-hub-backups`. Required when the profile is started. |
 | `RCLONE_INTERVAL` | Number | `3600` | Compose-only: seconds between off-site copy runs. |
 | `RCLONE_KEEP_DAYS` | Number | `30` | Compose-only: remote `sync-*.db` copies older than this many days are deleted. |
@@ -236,6 +239,7 @@ Alerts come from the queue worker (fatal errors, exhausted jobs, and one alert o
 - `logsDays` is an integer from 1 to 365. The effective value is the saved setting, then `RETENTION_LOGS_DAYS`, then 30.
 - It applies at the next hourly purge, no restart needed. Lowering it permanently deletes older `sync_logs` rows at that purge.
 - `RETENTION_COMPLETED_JOBS_HOURS` and `RETENTION_FAILED_JOBS_DAYS` stay environment-only.
+- Debug traces have their own card and setting, see [§2.7](#27-debug-trace-retention-trace_retention).
 
 ### 2.5 Database Backups (`backup_config`)
 
@@ -277,6 +281,15 @@ Create via `POST /api/notifications` (edit via `PUT /api/notifications/:id`):
 - `since` is when the current pause began; `resumedAt` is when the last pause ended (health counts polling and queue waits from it after a resume).
 - Read on every check: a pause or resume applies at once and survives restarts. A missing or invalid row means not paused.
 - See [Deployment](deployment.md#maintenance-windows) for a maintenance-window procedure and [Project Pitfalls §23](project-pitfalls.md).
+
+### 2.7 Debug Trace Retention (`trace_retention`)
+
+`{ "traceHours": 24, "failedTraceDays": 7, "maxMb": 1024 }`, saved from Settings → Debug trace retention or `POST /api/settings/trace-retention`. Not a secret and never encrypted. The traces themselves live in their own file ([Database §3.18](database.md#318-the-trace-file-tracesdb)), never in the main database.
+
+- `traceHours` is an integer from 1 to 168 (default 24): how long traces are kept. `failedTraceDays` is an integer from 1 to 30 (default 7): how long the traces of failed executions are kept. A failed trace is kept for the longer of the two, so `max(traceHours, failedTraceDays × 24)` hours. `maxMb` is an integer from 100 to 102400 (default 1024): the size cap of the trace file.
+- Each value resolves on its own: the saved setting when it is an integer in range, then the environment variable (`TRACE_RETENTION_HOURS`, `TRACE_FAILED_RETENTION_DAYS`, `TRACE_MAX_MB`), then the default. The card shows where each value comes from.
+- Applies at once after a save (a purge starts) and at the hourly purge, no restart needed. Lowering a value permanently deletes older traces. Above the size cap, the oldest traces that did not fail are evicted first, then the oldest failed ones, until the file is under 90% of the cap.
+- Saving is recorded in the admin audit log as `settings.trace_retention.update` (the three values, nothing else).
 
 ---
 
@@ -931,6 +944,10 @@ ALLOW_INSECURE_LOCAL=false
 # RETENTION_COMPLETED_JOBS_HOURS=24
 # RETENTION_FAILED_JOBS_DAYS=30
 # RETENTION_LOGS_DAYS=30
+# Debug traces (Settings → Debug trace retention overrides these): hours 1-168, failed days 1-30, size cap in MB 100-102400.
+# TRACE_RETENTION_HOURS=24
+# TRACE_FAILED_RETENTION_DAYS=7
+# TRACE_MAX_MB=1024
 
 # Docker Compose only: host interface the container port is published on (default 127.0.0.1).
 # Traffic is plain HTTP; use 0.0.0.0 only behind a firewall or a TLS-terminating reverse proxy on another host.

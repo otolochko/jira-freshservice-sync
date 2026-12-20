@@ -5,6 +5,8 @@ import { adfToHtml, descriptionToAdf } from '../jira/adfHelper.js';
 import type { FreshAttachment, JiraAttachment, JiraIssue } from '../../types/index.js';
 import type { InlineImageMedia } from './inlineImageService.js';
 import { classifySyncError } from '../queue/errorClassifier.js';
+import { SIGNATURE_PARAM } from '../http/signedUrl.js';
+import { currentTrace } from '../trace/traceContext.js';
 
 /** Inline-image helpers shared by comments and descriptions: Jira media resolution and ADF media embedding. */
 
@@ -39,6 +41,7 @@ export async function resolveInlineMediaIds(
     } catch (err: any) {
       if (isTransientError(err)) throw err;
       console.warn(`[SyncEngine] Could not resolve Jira media id for inline image ${item.filename}:`, classifySyncError(err).sanitizedMessage);
+      currentTrace()?.warn(`[SyncEngine] Could not resolve Jira media id for inline image ${item.filename}: ${classifySyncError(err).sanitizedMessage}`);
     }
   }
   return ids;
@@ -210,9 +213,6 @@ export function freshUrlAttachmentId(src: string): number | undefined {
     return undefined;
   }
 }
-
-/** Query parameters that sign or authorise one URL, so the same file can be served under another value of them. */
-const SIGNATURE_PARAM = /^(?:token|jwt|signature|expires|policy|key-pair-id|x-amz-.+|x-goog-.+)$/i;
 
 /** Whether `src` carries a signature parameter: it may be signed for one read and expire. */
 export function isSignedUrl(src: string): boolean {

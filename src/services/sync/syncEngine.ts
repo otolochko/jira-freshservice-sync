@@ -9,6 +9,9 @@ import { FreshConfig, FreshSyncEvent, FreshTicket, IntegrationRule, JiraConfig, 
 import { InlineImageService } from './inlineImageService.js';
 import { runSideEffects } from './sideEffectRecovery.js';
 import { RecordBusyError } from './handlerSteps.js';
+import { ScheduleDeferredError } from './scheduleHelper.js';
+import { classifySyncError } from '../queue/errorClassifier.js';
+import { currentTrace, ensureTraced, type TraceErrorClassifier, type TraceMeta, type TraceSink } from '../trace/traceContext.js';
 import { mappingSignatures } from './linkSnapshots.js';
 import { syncFreshAttachmentsToJira as transferFreshAttachmentsToJira, syncJiraAttachmentsToFresh as transferJiraAttachmentsToFresh } from './attachmentSync.js';
 import { syncFreshConversationsToJira as deliverFreshConversationsToJira, syncJiraCommentsToFresh as deliverJiraCommentsToFresh } from './commentSync.js';
@@ -24,6 +27,17 @@ import { syncFreshTasksToJira as mirrorFreshTasksToJira, syncJiraSubtasksToFresh
  */
 const RELEASED_LOCK_MEMORY_MS = 10 * 60_000;
 
+/**
+ * How an error that escapes a handler ends its debug trace when the handler call is the root (a historical-migration
+ * item): a schedule deferral, a busy record and a provider rate limit are deferrals, not failures (Project Pitfalls §46).
+ */
+export const classifyRunTraceError: TraceErrorClassifier = (error) => {
+  if (error instanceof ScheduleDeferredError || error instanceof RecordBusyError) return { outcome: 'DEFERRED', reason: error.message };
+  const classified = classifySyncError(error);
+  if (classified.category === 'RATE_LIMIT') return { outcome: 'DEFERRED', reason: 'Provider rate limit' };
+  return { outcome: 'FAILED', reason: classified.sanitizedMessage };
+};
+
 export class SyncEngine {
   private db: AppDatabase;
   private alertService: AlertService;
@@ -36,10 +50,26 @@ export class SyncEngine {
   private jiraClients = new Map<string, { fingerprint: string; client: JiraClient }>();
   private freshClients = new Map<string, { fingerprint: string; client: FreshClient }>();
 
-  /** @param rateLimits Per-site rate limits; when given, provider clients are paced and attribute their errors. */
-  constructor(db: AppDatabase, alertService?: AlertService, private readonly rateLimits?: RateLimitPause) {
+  private readonly traceSink: TraceSink | undefined;
+
+  /**
+   * @param rateLimits Per-site rate limits; when given, provider clients are paced and attribute their errors.
+   * @param options.traceSink Where a handler call that is not part of a traced execution (a historical-migration item)
+   *   writes its own debug trace (Project Pitfalls §48).
+   */
+  constructor(db: AppDatabase, alertService?: AlertService, private readonly rateLimits?: RateLimitPause, options: { traceSink?: TraceSink } = {}) {
     this.db = db;
     this.alertService = alertService || new AlertService(db);
+    this.traceSink = options.traceSink;
+  }
+
+  /**
+   * Runs a handler call in the debug trace of its execution (the queue job's), or as its own root when there is none.
+   * The trigger of a running execution is kept: a RESYNC_LINK job calls the handlers as MANUAL or RESYNC_CHECKS.
+   */
+  private traced<T>(meta: TraceMeta, work: () => Promise<T>): Promise<T> {
+    const running = currentTrace();
+    return ensureTraced(this.traceSink, running?.meta.triggerSource ? { ...meta, triggerSource: undefined } : meta, work, classifyRunTraceError);
   }
 
   /**
@@ -182,7 +212,9 @@ export class SyncEngine {
   // =========================================================================
 
   async handleJiraEvent(event: JiraSyncEvent): Promise<boolean> {
-    return withLogRun({ runId: event.runId, direction: 'JIRA_TO_FRESH' }, () => processJiraEvent(this.handlerContext(), event));
+    return this.traced({ kind: 'RUN', runId: event.runId, integrationId: event.integrationId, direction: 'JIRA_TO_FRESH', triggerSource: event.triggerSource,
+      jiraKey: event.issue?.key || undefined },
+    () => withLogRun({ runId: event.runId, direction: 'JIRA_TO_FRESH' }, () => processJiraEvent(this.handlerContext(), event)));
   }
 
   // =========================================================================
@@ -205,7 +237,10 @@ export class SyncEngine {
   // =========================================================================
 
   async handleFreshEvent(event: FreshSyncEvent): Promise<boolean> {
-    return withLogRun({ runId: event.runId, direction: 'FRESH_TO_JIRA' }, () => processFreshEvent(this.handlerContext(), event));
+    const freshId = Number(event.ticket?.id);
+    return this.traced({ kind: 'RUN', runId: event.runId, integrationId: event.integrationId, direction: 'FRESH_TO_JIRA', triggerSource: event.triggerSource,
+      freshId: Number.isSafeInteger(freshId) && freshId > 0 ? freshId : undefined },
+    () => withLogRun({ runId: event.runId, direction: 'FRESH_TO_JIRA' }, () => processFreshEvent(this.handlerContext(), event)));
   }
 
   private async syncFreshTasksToJira(
@@ -344,10 +379,19 @@ export class SyncEngine {
    * (the initial sync of a manual link) replaces the policy's choice; false when the rule does not sync that way.
    */
   public async resyncLink(integrationId: string, linkId: string, runId?: string, direction?: 'JIRA_TO_FRESH' | 'FRESH_TO_JIRA'): Promise<boolean> {
+    return this.traced({ kind: 'RUN', runId, integrationId, direction, triggerSource: 'RESYNC' },
+      () => this.resyncLinkTraced(integrationId, linkId, runId, direction));
+  }
+
+  private async resyncLinkTraced(integrationId: string, linkId: string, runId?: string, direction?: 'JIRA_TO_FRESH' | 'FRESH_TO_JIRA'): Promise<boolean> {
     const integration = this.db.getIntegration(integrationId);
     if (!integration) throw { status: 404, message: `Integration ${integrationId} not found` };
     const link = this.db.getSyncLinkById(integrationId, linkId);
-    if (!link) return false;
+    if (!link) {
+      currentTrace()?.warn(`Link ${linkId} not found: nothing to resync`);
+      return false;
+    }
+    currentTrace()?.setMeta({ jiraKey: link.jiraIssueKey, freshId: link.freshTicketId });
 
     const clients = this.getClients(integrationId);
     if (!clients) throw new Error('Jira and Freshworks connections are required for resync');

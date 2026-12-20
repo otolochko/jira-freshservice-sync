@@ -345,14 +345,14 @@ test('summaries, resources and filter suggestions come from the loaded entries',
   assert.deepEqual(plain(d.app.adminAuditValues('action')), ['connection.update', 'integration.save']);
 });
 
-test('markup: a third log view, the sync filters hidden while it is shown, its own table, filters and paging', () => {
+test('markup: a third log view, the sync filters hidden while it is shown (and in the Debug traces view), its own table, filters and paging', () => {
   assert.match(html, /@click="setLogView\('admin'\)"[\s\S]{0,400}Admin changes/);
   for (const marker of ['aria-label="Log status filter"', '<search class="relative w-full sm:w-64">', '<!-- Server-side filters and export -->']) {
     const at = html.indexOf(marker);
     assert.ok(at > 0, marker);
-    assert.match(html.slice(Math.max(0, at - 200), at + 200), /x-show="logView !== 'admin'"/, marker);
+    assert.match(html.slice(Math.max(0, at - 200), at + 200), /x-show="logShowsRuns"/, marker);
   }
-  assert.match(html, /<div x-show="logView !== 'admin'" class="flex items-center justify-between gap-3 text-xs text-slate-400">\s*<span :class="logsError/);
+  assert.match(html, /<div x-show="logShowsRuns" class="flex items-center justify-between gap-3 text-xs text-slate-400">\s*<span :class="logsError/);
   assert.match(html, /<form x-show="logView === 'admin'" @submit.prevent="applyAdminAuditFilters\(\)"/);
   for (const id of ['admin-audit-action', 'admin-audit-actor', 'admin-audit-resource-type', 'admin-audit-resource-id', 'admin-audit-from', 'admin-audit-to']) {
     assert.ok(html.includes(`for="${id}"`) && html.includes(`id="${id}"`), id);

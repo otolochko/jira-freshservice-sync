@@ -171,6 +171,7 @@ All synchronization state, configuration, and history are stored in a **SQLite d
 - Default: `./data/sync.db` (relative to application root)
 - Configurable via `DB_PATH` environment variable
 - Docker: Persisted via volume mount at `/app/data`
+- Debug traces are kept in a separate file next to it (`./data/sync.traces.db`), which is not part of backups
 
 **Database Schema (13 Tables):**
 
@@ -245,6 +246,9 @@ All synchronization state, configuration, and history are stored in a **SQLite d
 | `RETENTION_COMPLETED_JOBS_HOURS` | No | `24` | Completed queue job retention in hours |
 | `RETENTION_FAILED_JOBS_DAYS` | No | `30` | Failed queue job retention in days |
 | `RETENTION_LOGS_DAYS` | No | `30` | Sync log retention in days; a value saved in the dashboard overrides it |
+| `TRACE_RETENTION_HOURS` | No | `24` | Debug trace retention in hours (1-168); a value saved in the dashboard overrides it |
+| `TRACE_FAILED_RETENTION_DAYS` | No | `7` | Retention of the debug traces of failed executions in days (1-30) |
+| `TRACE_MAX_MB` | No | `1024` | Size cap of the debug trace file in MB (100-102400) |
 | `RCLONE_REMOTE` | No | - | Docker Compose `backup-offsite` profile only: rclone remote destination (e.g., `gdrive:sync-hub-backups`) |
 | `RCLONE_INTERVAL` | No | `3600` | Docker Compose `backup-offsite` profile only: seconds between off-site copy runs |
 | `RCLONE_KEEP_DAYS` | No | `30` | Docker Compose `backup-offsite` profile only: delete remote backup copies older than this many days |
@@ -261,6 +265,7 @@ Configure through the web dashboard or REST API:
 - **Inline Images**: Extract and transfer inline images between platforms
 - **Notifications**: Slack, Teams, Discord, Opsgenie / Jira Service Management Operations, or webhook endpoints with deduplication (2-min window, 10/10min cap per destination)
 - **Maintenance Pause**: Hold polling, the queue worker and historical migrations without disabling any rule (Settings tab or `POST /api/settings/maintenance`); nothing is lost and no retry attempts are used
+- **Debug Traces**: A line-by-line trace of every queue job execution, migration item and polling cycle (Activity logs → Debug traces), downloadable as text, kept in a separate file for 24 hours by default (7 days for failed executions); credentials and file contents are never recorded
 
 ---
 

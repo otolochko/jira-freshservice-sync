@@ -7,6 +7,7 @@ import { shapeJiraFields, type JiraFieldMetaMap } from './jiraFieldShaping.js';
 import { isValidDateKey, startOfLocalDay } from './scheduleHelper.js';
 import { resolveFreshPriorityToJira, resolveFreshStatusToJira, resolveJiraPriorityToFresh, resolveJiraStatusToFresh } from './statusPriorityMapping.js';
 import { renderFreshSubjectOnCreate, renderJiraSummaryOnCreate, stripFreshSubject, stripJiraSummary } from './textTemplate.js';
+import { currentTrace } from '../trace/traceContext.js';
 import { resolveFreshAgentToJiraUser, resolveFreshValueToJiraAccount, resolveJiraUserToFreshAgent, resolveJiraUserToFreshAgentStrict } from './userMapping.js';
 
 /**
@@ -114,14 +115,21 @@ export function buildJiraToFreshCreateInput(
   const descriptionMapping = findPreferredFieldMapping(integration.fieldMappings, 'JIRA_TO_FRESH', true, m => m.freshField === 'description');
   const chosenSubject = subjectMapping ? mappedCustomFields.subject : rawSummary;
   if (typeof chosenSubject !== 'string' || !chosenSubject.trim()) {
+    currentTrace()?.error('Freshworks create input rejected locally: the ticket subject is empty', { jiraKey, subject: chosenSubject, fromSubjectMapping: Boolean(subjectMapping), rawSummary });
     throw new Error('Freshworks ticket subject is required; enable a Jira-to-Freshworks subject mapping for creation and provide a non-empty value');
   }
   const createSubject = renderFreshSubjectOnCreate(integration, chosenSubject, jiraKey);
   const mappedType = mappedCustomFields.standard.type;
   if (integration.freshTicketType && mappedType && String(integration.freshTicketType).trim().toLowerCase() !== String(mappedType).trim().toLowerCase()) {
+    currentTrace()?.error('Freshworks create input rejected locally: the mapped type conflicts with the rule ticket type', { ruleTicketType: integration.freshTicketType, mappedType });
     throw Object.assign(new Error('Mapped Freshworks type conflicts with the integration ticket type'), { status: 400 });
   }
-  assertFreshTicketTypeCanCreate(freshPlatform, integration.freshTicketType ?? mappedType);
+  try {
+    assertFreshTicketTypeCanCreate(freshPlatform, integration.freshTicketType ?? mappedType);
+  } catch (error) {
+    currentTrace()?.error('Freshworks create input rejected locally: the ticket type cannot be created', { platform: freshPlatform, ticketType: integration.freshTicketType ?? mappedType });
+    throw error;
+  }
   const description = descriptionMapping
     ? (mappedCustomFields.description ?? '')
     : (rawDescHtml || `Created from Jira ${jiraKey}`);
@@ -245,7 +253,10 @@ export function buildFreshToJiraCreateInput(
   const createSummaryMapping = findPreferredFieldMapping(integration.fieldMappings, 'FRESH_TO_JIRA', true, m => ['summary', 'title'].includes(m.jiraField.replace(/^fields\./, '')));
   const createDescriptionMapping = systemMapping('description');
   const chosenSummary = createSummaryMapping ? mappedCustomFields.summary : rawSubject;
-  if (!chosenSummary) throw new Error('Jira issue summary is required; enable a creation mapping or provide a non-empty mapped value');
+  if (!chosenSummary) {
+    currentTrace()?.error('Jira create input rejected locally: the issue summary is empty', { ticketId, summary: chosenSummary, fromSummaryMapping: Boolean(createSummaryMapping), rawSubject });
+    throw new Error('Jira issue summary is required; enable a creation mapping or provide a non-empty mapped value');
+  }
   const createSummary = renderJiraSummaryOnCreate(integration, chosenSummary, ticketId);
   const description = createDescriptionMapping ? (mappedCustomFields.description ?? '') : rawDescription;
   const { fields: createFields, skipped: skippedFields } = shapeFreshToJiraFields(integration, mappedCustomFields.custom, createMeta, dateTimezone);

@@ -1,4 +1,3 @@
-import type { AxiosInstance } from 'axios';
 import type { AppDatabase } from '../../db/database.js';
 
 /** Longest a provider rate limit may hold work, whatever `Retry-After` asks for. */
@@ -228,29 +227,4 @@ export function applyRateLimit(pause: RateLimitPause, db: Pick<AppDatabase, 'par
   until = Math.max(...connectionIds.map(id => pause.pause(id, seconds)));
   parkPausedJobs(pause, db, connectionIds);
   return until;
-}
-
-/**
- * Paces a provider client's requests and reports its rate-limit headers to the coordinator. Errors are tagged with
- * the connection id (`err.connectionId`) so callers can pause the right site; they are rethrown unchanged otherwise.
- */
-export function installRateLimitInterceptors(client: AxiosInstance, provider: RateLimitProvider, { connectionId, rateLimits }: ClientRateLimit): void {
-  // Send time per request config (axios hands the same object to the response and to its error).
-  const sentAt = new WeakMap<object, number>();
-  client.interceptors.request.use(async config => {
-    await rateLimits.pace(connectionId);
-    sentAt.set(config, rateLimits.now());
-    return config;
-  });
-  client.interceptors.response.use(response => {
-    rateLimits.observe(connectionId, provider, response.headers, undefined, response.config && sentAt.get(response.config));
-    return response;
-  }, (error: unknown) => {
-    if (error && typeof error === 'object') {
-      const { response, config } = error as { response?: { headers?: unknown }; config?: object };
-      rateLimits.observe(connectionId, provider, response?.headers, undefined, config && sentAt.get(config));
-      (error as { connectionId?: string }).connectionId = connectionId;
-    }
-    return Promise.reject(error);
-  });
 }

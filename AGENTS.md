@@ -82,6 +82,7 @@ All files are in [`docs/`](docs/). They are large (`api-reference.md` and `proje
 | Docker, environment variables, operations | `deployment.md`, `configuration.md` §1 | 26 |
 | Tests and the live sandbox | `testing-playbook.md`, `testing.md`, `live-testing.md` | |
 | Operator setup, local run | `setup-guide-ua.md`, `local-testing-ngrok.md` | |
+| Debug traces: collection, store, retention, export | `sync-engine.md` (Debug traces), `database.md` (trace file), `api-reference.md` (`/api/traces`), `configuration.md` (trace retention) | 48 |
 | Releases and hotfixes | `release.md` | |
 
 Write repository documentation in English.
@@ -142,6 +143,7 @@ Invariants that are easy to break. Each is one line; the details are in the docs
 - **Migration cancel:** a cancel marks the task `CANCELLING`, which every "task running" check counts like `RUNNING`; the run writes `CANCELLED` when its operation in flight ends, so every exit path of a run writes a final status (§15).
 - **Alerts** never block or fail the caller: `AlertService.sendFailureAlert` never rejects. A rule failure passes `integrationId` (without it the alert is a system alert), and nothing widens a destination's routing (§38).
 - **Jira:** the client uses REST API v3; its legacy search fallback is not a general Data Center REST v2 adapter. Scoped API tokens (service accounts) go through the API gateway (connection flag `apiGateway`); no OAuth (§16).
+- **Debug traces:** one trace per execution (queue job execution, migration item, polling cycle) in its own AsyncLocalStorage, written once to the separate `<db>.traces.db` (never in a backup). Tracing never changes, delays or fails an execution, never records credentials, signed URL parameters or file contents, never runs in rule preview or API routes, and installs interceptors only on provider client instances, never on the global axios (§48).
 - **Polling scope:** the first activation checks roughly the last five minutes; older unlinked records require Bulk Migration. Historical migrations do not resume a pagination checkpoint after a restart.
 
 ---
@@ -152,13 +154,11 @@ Invariants that are easy to break. Each is one line; the details are in the docs
 npm install
 npm run dev            # Dev server with hot reload (tsx watch)
 npm run dev:css        # Watch Tailwind CSS while editing public/index.html
-npm run dev:web        # Rebuild public/assets on every change in src/web
 npm run build          # Tailwind CSS (public/tailwind.css) + browser code (public/assets) + TypeScript → ./dist
 npm run build:web      # Type-check src/web and bundle it with esbuild into public/assets
 npm run lint           # ESLint correctness rules (no formatting) over src/ and scripts/
 npm test               # Build, then run all node:test suites in src/tests
 npm run test:browser   # Build, then run the dashboard smoke suite in Google Chrome (src/tests/browser)
-npm run test:coverage  # Build, then run the compiled suite with Node's built-in coverage report
 npm run test:live      # Build, then run scripts/test-live.mjs against the configured live instances
 npx tsx --test src/tests/<suite>.test.ts   # Run one suite without a build
 ```

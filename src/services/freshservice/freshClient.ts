@@ -3,7 +3,9 @@ import FormData from 'form-data';
 import { normalizeFreshPayload } from './freshPayload.js';
 import { FreshConfig, FreshTicket } from '../../types/index.js';
 import { downloadAttachment } from '../http/attachmentDownloader.js';
-import { installRateLimitInterceptors, type ClientRateLimit } from '../queue/rateLimitPause.js';
+import type { ClientRateLimit } from '../queue/rateLimitPause.js';
+import { installClientInterceptors } from '../trace/httpTrace.js';
+import { currentTrace } from '../trace/traceContext.js';
 import { assertSiteNotRateLimited, MetadataListCache, type MetadataList } from '../http/metadataList.js';
 
 const MAX_CONVERSATION_PAGES = 100;
@@ -109,7 +111,7 @@ export class FreshClient {
       },
       timeout: 30000
     });
-    if (rateLimit) installRateLimitInterceptors(this.client, 'fresh', rateLimit);
+    installClientInterceptors(this.client, { provider: 'fresh', rateLimit });
   }
 
   /**
@@ -317,6 +319,7 @@ export class FreshClient {
   }): Promise<FreshTicket> {
     const standard = params.standardFields || {};
     if (params.ticketType && standard.type && String(params.ticketType).trim().toLowerCase() !== String(standard.type).trim().toLowerCase()) {
+      currentTrace()?.error('Freshworks ticket create refused locally: the mapped type conflicts with the rule ticket type', { ticketType: params.ticketType, type: standard.type });
       throw Object.assign(new Error('Mapped Freshworks type conflicts with the integration ticket type'), { status: 400 });
     }
     const ticketType = params.ticketType ?? standard.type;
@@ -340,8 +343,14 @@ export class FreshClient {
     }
     if (payload.email == null && payload.requester_id == null) {
       // Without a mapped requester the ticket is raised by the connected service account.
-      if (!this.config.serviceAgentId) throw Object.assign(new Error('Freshworks service agent ID is not configured; it is used as the requester of created tickets'), { status: 400 });
+      if (!this.config.serviceAgentId) {
+        currentTrace()?.error('Freshworks ticket create refused locally: no requester is mapped and the service agent ID is not configured', { serviceAgentId: this.config.serviceAgentId ?? null });
+        throw Object.assign(new Error('Freshworks service agent ID is not configured; it is used as the requester of created tickets'), { status: 400 });
+      }
       payload.requester_id = this.config.serviceAgentId;
+      currentTrace()?.debug('Freshworks ticket requester: the connection service agent (serviceAgentId), no requester is mapped', { requester_id: payload.requester_id });
+    } else {
+      currentTrace()?.debug(`Freshworks ticket requester: the mapped ${payload.email != null ? 'email' : 'requester_id'}`, payload.email != null ? { email: payload.email } : { requester_id: payload.requester_id });
     }
     const type = freshCreateTicketType(this.config.platform, params.ticketType, standard.type);
     if (type === undefined) delete payload.type;
@@ -483,6 +492,9 @@ export class FreshClient {
       form.append('body', body);
       form.append('private', String(isPrivate));
       for (const attachment of attachments) form.append('attachments[]', attachment.buffer, { filename: attachment.filename });
+      currentTrace()?.debug(`Freshworks note on ticket ${ticketId} with attachments (multipart)`, {
+        body, private: isPrivate, files: attachments.map(attachment => ({ filename: attachment.filename, size: attachment.buffer.length }))
+      });
       const res = await this.client.post(`/api/v2/tickets/${ticketId}/notes`, form, { headers: form.getHeaders() });
       return res.data.conversation || res.data;
     }
@@ -539,6 +551,9 @@ export class FreshClient {
       const form = new FormData();
       form.append('body', body);
       for (const attachment of attachments) form.append('attachments[]', attachment.buffer, { filename: attachment.filename });
+      currentTrace()?.debug(`Freshworks note ${conversationId} update with attachments (multipart)`, {
+        body, files: attachments.map(attachment => ({ filename: attachment.filename, size: attachment.buffer.length }))
+      });
       const res = await this.client.put(`/api/v2/conversations/${conversationId}`, form, { headers: form.getHeaders() });
       return res.data?.conversation || res.data;
     }
@@ -572,6 +587,7 @@ export class FreshClient {
     form.append('body', noteBody);
     form.append('private', 'true');
     form.append('attachments[]', buffer, { filename });
+    currentTrace()?.debug(`Freshworks attachment note on ticket ${ticketId} (multipart)`, { body: noteBody, private: true, files: [{ filename, size: buffer.length }] });
 
     const res = await this.client.post(`/api/v2/tickets/${ticketId}/notes`, form, {
       headers: {

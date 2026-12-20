@@ -11,6 +11,7 @@ import { inlineImageRegistry } from './attachmentSync.js';
 import { collectAdfMedia, comparableFilename, embedInlineMedia, resolveInlineMediaIds, resolveJiraMediaAttachments, unescapeHtml } from './inlineMediaEmbedding.js';
 import { renderTemplate } from './textTemplate.js';
 import { assertAttachmentSize, isAttachmentTooLarge } from '../http/attachmentDownloader.js';
+import { currentTrace } from '../trace/traceContext.js';
 
 /** Comment and note delivery: Jira comments to Freshworks notes, Freshworks conversations to Jira comments. */
 
@@ -583,6 +584,7 @@ async function renderJiraCommentBody(
       mediaIds = await resolveInlineMediaIds(imgResult.media, jiraClient);
     } catch (imgErr: any) {
       console.warn(`[SyncEngine] Error processing conversation inline images for ${jiraKey}:`, imgErr.message);
+      currentTrace()?.warn(`[SyncEngine] Error processing conversation inline images for ${jiraKey}: ${imgErr.message}`);
       throw imgErr;
     }
   }
@@ -606,7 +608,10 @@ async function freshNoteAuthor(conv: any, freshClient: FreshClient): Promise<str
   if (!authorName && conv.user_id != null) {
     // Private notes carry no from_email; the name is cosmetic, so a failed lookup must not fail delivery.
     try { authorName = (await freshClient.getUserDisplayName(Number(conv.user_id))) || ''; }
-    catch (err: any) { console.warn(`[SyncEngine] Could not resolve Freshworks user ${conv.user_id}:`, err?.message); }
+    catch (err: any) {
+      console.warn(`[SyncEngine] Could not resolve Freshworks user ${conv.user_id}:`, err?.message);
+      currentTrace()?.warn(`[SyncEngine] Could not resolve Freshworks user ${conv.user_id}: ${err?.message}`);
+    }
   }
   return authorName || 'Freshworks User';
 }

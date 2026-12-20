@@ -3,7 +3,9 @@ import FormData from 'form-data';
 import { JiraConfig, JiraIssue } from '../../types/index.js';
 import { adfToText, descriptionToAdf, textToAdf } from './adfHelper.js';
 import { downloadAttachment } from '../http/attachmentDownloader.js';
-import { installRateLimitInterceptors, type ClientRateLimit } from '../queue/rateLimitPause.js';
+import type { ClientRateLimit } from '../queue/rateLimitPause.js';
+import { installClientInterceptors } from '../trace/httpTrace.js';
+import { currentTrace } from '../trace/traceContext.js';
 import { assertSiteNotRateLimited, MetadataListCache, type MetadataList } from '../http/metadataList.js';
 
 /** One field of a Jira create screen (createmeta). */
@@ -27,6 +29,17 @@ const PROJECT_MAX_PAGES = 100;
 export const ASSIGNABLE_USERS_PAGE = 100;
 /** Not always a plain UUID (e.g. `…-ecosystem`), but never anything outside this set. */
 const CLOUD_ID = /^[A-Za-z0-9-]{1,100}$/;
+
+/** The media UUID in the signed `Location` of Jira's 303 attachment redirect; undefined for any other answer. */
+function mediaIdFromRedirect(status: number, rawLocation: unknown): string | undefined {
+  if (status !== 303 || typeof rawLocation !== 'string') return undefined;
+  try {
+    const location = new URL(rawLocation);
+    if (location.protocol !== 'https:' || location.port || location.username || location.password ||
+        !['api.media.atlassian.com', 'media.atlassian.com'].includes(location.hostname)) return undefined;
+    return /^\/file\/([a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12})\/binary$/i.exec(location.pathname)?.[1].toLowerCase();
+  } catch { return undefined; }
+}
 
 export class JiraClient {
   private client: AxiosInstance;
@@ -62,7 +75,7 @@ export class JiraClient {
     });
     this.connectionId = rateLimit?.connectionId;
     this.rateLimit = rateLimit;
-    if (rateLimit) installRateLimitInterceptors(this.client, 'jira', rateLimit);
+    installClientInterceptors(this.client, { provider: 'jira', rateLimit });
   }
 
   /**
@@ -584,6 +597,7 @@ export class JiraClient {
   async addAttachment(issueIdOrKey: string, filename: string, buffer: Buffer): Promise<any> {
     const form = new FormData();
     form.append('file', buffer, { filename });
+    currentTrace()?.debug(`Jira attachment upload to ${issueIdOrKey} (multipart)`, { files: [{ filename, size: buffer.length }] });
 
     const res = await this.client.post(
       `/rest/api/3/issue/${encodeURIComponent(issueIdOrKey)}/attachments`,
@@ -612,18 +626,16 @@ export class JiraClient {
     // Never read the file, follow the signed URL, or retain it in local state.
     response.data?.destroy?.();
     if (response.status >= 400) {
+      currentTrace()?.debug(`Jira attachment ${attachmentId} media id lookup: HTTP ${response.status}`);
       throw Object.assign(new Error(`Jira attachment metadata request failed (HTTP ${response.status})`), {
         response: { status: response.status, headers: { 'retry-after': response.headers['retry-after'], 'x-ratelimit-reset': response.headers['x-ratelimit-reset'] } },
         connectionId: this.connectionId
       });
     }
-    if (response.status !== 303 || typeof response.headers.location !== 'string') return undefined;
-    try {
-      const location = new URL(response.headers.location);
-      if (location.protocol !== 'https:' || location.port || location.username || location.password ||
-          !['api.media.atlassian.com', 'media.atlassian.com'].includes(location.hostname)) return undefined;
-      return /^\/file\/([a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12})\/binary$/i.exec(location.pathname)?.[1].toLowerCase();
-    } catch { return undefined; }
+    const mediaId = mediaIdFromRedirect(response.status, response.headers.location);
+    // The status and whether an id came back only: the Location is a signed media URL.
+    currentTrace()?.debug(`Jira attachment ${attachmentId} media id lookup: HTTP ${response.status}, ${mediaId ? 'a media id came back' : 'no media id'}`);
+    return mediaId;
   }
 
   async getProjectFieldsAndStatuses(projectKey: string): Promise<any> {

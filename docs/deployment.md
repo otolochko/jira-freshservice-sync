@@ -76,6 +76,9 @@ ALLOW_INSECURE_LOCAL=false
 # RETENTION_COMPLETED_JOBS_HOURS=24
 # RETENTION_FAILED_JOBS_DAYS=30
 # RETENTION_LOGS_DAYS=30
+# TRACE_RETENTION_HOURS=24         # debug traces: hours kept (1-168); Settings → Debug trace retention overrides it
+# TRACE_FAILED_RETENTION_DAYS=7    # days kept for traces of failed executions (1-30)
+# TRACE_MAX_MB=1024                # size cap of the trace file (100-102400)
 ```
 
 Generate the management secret with `openssl rand -hex 32` and put it in `.env`. Startup requires this token unless the loopback-only development bypass is enabled. Browsers sign in at `/login` (`POST /api/login`), which sets an `HttpOnly`, `SameSite=Strict` session cookie backed by the SQLite `sessions` table (`SESSION_TTL_HOURS`, default 24 hours; `Secure` is added automatically when `req.protocol === 'https'`). API scripts and `curl` clients send `Authorization: Bearer <MANAGEMENT_API_TOKEN>`. `/api/health` is public.
@@ -393,6 +396,8 @@ Suggested alerts:
 - `(time() - sync_hub_polling_last_success_timestamp_seconds > 900) and on(integration_id) sync_hub_integration_active == 1 unless on() (time() - sync_hub_maintenance_resumed_timestamp_seconds < 900)` - polling stalled. The join skips disabled integrations, integrations without connections, those outside their operating schedule, where polling deliberately does not run, and every integration while sync is paused for maintenance; the `unless` gives the first catch-up cycles 15 minutes after a resume (health uses its own polling grace, max(3 × interval, 600 s) counted from the resume).
 - `(time() - sync_hub_polling_checkpoint_timestamp_seconds > 3600) and on(integration_id) sync_hub_integration_active == 1 unless on() (sync_hub_maintenance_paused == 1 or time() - sync_hub_maintenance_resumed_timestamp_seconds < 900)` - discovery lag: the checkpoint, the point up to which changes were discovered and queued, is more than an hour behind. A catch-up after a partial Freshdesk scan keeps the last success fresh while the checkpoint stays behind, so the stalled-polling alert above does not see it; pick the threshold above the lag you accept after downtime. The same join and `unless` apply as above.
 
+The debug trace file is information only: `traceStore` in `GET /api/health/details` (`enabled`, `sizeBytes`, `walBytes`, `traceCount`, `lastEvictionAt`) and the gauge `sync_hub_trace_store_bytes{file="main"|"wal"}` (only while the file is open) show its size. `enabled: false` means the file could not be opened and nothing is traced; sync is not affected and the status does not degrade. A recent `lastEvictionAt` means the size cap (`TRACE_MAX_MB`) is evicting traces younger than the retention: raise the cap or lower the retention. See [Database §3.18](database.md#318-the-trace-file-tracesdb).
+
 See the [API reference](api-reference.md#get-apimetrics) for all metrics.
 
 ## 6. Scheduled Sync Setup
@@ -437,6 +442,8 @@ In addition to `sync.db`, SQLite generates two temporary companion files in `./d
 - `sync.db-wal` (Write-ahead transaction log)
 - `sync.db-shm` (Shared memory index)
 
+The [debug traces](sync-engine.md#19-debug-traces) are kept in a separate database in the same directory: `sync.traces.db` with its own `sync.traces.db-wal` and `sync.traces.db-shm` (mode `0600`). It is not part of [backups](#database-backups) and holds no credentials, but its lines carry record data (descriptions, comments, field values), so treat the volume accordingly. It may be deleted **only while the service is stopped**; the server creates an empty one at the next start. Deleting it loses only the traces.
+
 ---
 
 ### Persistent Storage & Volume Mounts
@@ -455,6 +462,10 @@ The database stores all critical state:
 - `migration_tasks`: Historical migration progress, counters, and errors; no automatic checkpoint resume.
 - `polling_state`: Per-rule/direction incremental checkpoints, completed discovery times, the scan result of the last completed cycle (`last_scan`, `FULL` or `PARTIAL`), reconciliation times, cooldowns, and errors.
 - `sync_logs`: Historical audit trails.
+
+Not in this database: the debug traces (`sync.traces.db`, see above).
+
+**Sizing the volume for traces.** One trace is written per queue job execution and per polling cycle, so the count per day is roughly the number of polling cycles (every polling interval, per rule and direction) plus the number of job runs. Linked-record sweeps queue every active pair every 15 minutes, which is about 192 runs per pair per day for a bidirectional rule; a run that changes nothing keeps only its `INFO` lines and is small, but a run that writes to a provider stores its payloads and responses (up to about 1.25 MB per trace before compression). The `TRACE_MAX_MB` cap (default 1024 MB, plus the write-ahead log) bounds the file: above it the oldest traces that did not fail are evicted first. Plan the free space for the cap, not for the average.
 
 #### Volume Permissions:
 `docker-compose.yml` mounts `./data:/app/data` (which exists in git checkouts via `data/.gitkeep`). The container runs as `node` (UID `1000`), so ensure the host `./data` directory is readable and writable by UID `1000`:
@@ -530,6 +541,9 @@ Restoring is manual and replaces the whole database.
 
 > [!WARNING]
 > A snapshot older than the latest state lacks the sync links and creation intents made after it, and its polling checkpoints are older. An enabled rule then re-discovers records that were already synchronized and creates a duplicate ticket or issue for each. Prefer the newest backup, start with every integration disabled, and reconcile the links of every rule before enabling any (steps 5–10; [Project Pitfalls §15](project-pitfalls.md#15-restoring-an-older-database-snapshot)).
+
+> [!NOTE]
+> The trace file (`data/sync.traces.db`) is not replaced by a restore: leave it where it is. Its traces describe what ran before the restore. An export prints a rule revision only when it is not newer than the trace, so a restored database that lacks a revision shows the rule as "not shown" rather than a wrong one.
 
 1. Stop the service: `docker compose stop`.
 2. Move the current database files aside (do not delete them):

@@ -718,6 +718,7 @@
                   </td>
                   <td class="py-2 px-4 text-slate-300 max-w-xs">
                     <div class="flex items-baseline gap-2 min-w-0"><span class="truncate" :title="run.message" x-text="run.message || run.error || '-'"></span><span class="shrink-0 text-slate-500 text-[11px]" x-text="runMeta(run)"></span></div>
+                    <button type="button" x-show="run.traceCount > 0" @click.stop="openRunTraces(run.runId)" title="Open the debug traces of this run (read-only)" class="mt-0.5 text-[11px] text-slate-400 hover:text-fg underline decoration-slate-600 underline-offset-2 cursor-pointer" x-text="runTraceLabel(run)"></button>
                   </td>
                 </tr>
                 <tr x-show="expandedRuns[run.runId]" class="bg-slate-950/40">
@@ -2981,6 +2982,57 @@
         </div>
       </form>
 
+      <!-- Debug trace retention -->
+      <form @submit.prevent="saveTraceRetentionSettings()" class="glass-card rounded-lg p-6 border border-slate-800 space-y-4">
+        <h2 class="text-base font-semibold text-fg flex items-center gap-2">
+          <i class="icon-history text-slate-400"></i><span>Debug trace retention</span>
+        </h2>
+        <div class="grid grid-cols-1 sm:grid-cols-3 gap-4">
+          <div>
+            <label for="trace-retention-hours" class="block text-xs font-medium text-slate-300 mb-1.5">Keep traces for (hours)</label>
+            <input
+              id="trace-retention-hours"
+              name="traceHours"
+              type="number" min="1" max="168" step="1"
+              x-model="traceRetentionForm.traceHours"
+              class="w-full bg-slate-900 border border-slate-700/80 rounded-md px-3.5 py-2 text-sm text-fg focus:border-blue-500 transition-colors">
+            <p class="text-xs text-slate-400 mt-1.5" x-text="traceRetentionSourceText('traceHours')"></p>
+          </div>
+          <div>
+            <label for="trace-retention-failed-days" class="block text-xs font-medium text-slate-300 mb-1.5">Keep traces of failed executions for (days)</label>
+            <input
+              id="trace-retention-failed-days"
+              name="failedTraceDays"
+              type="number" min="1" max="30" step="1"
+              x-model="traceRetentionForm.failedTraceDays"
+              class="w-full bg-slate-900 border border-slate-700/80 rounded-md px-3.5 py-2 text-sm text-fg focus:border-blue-500 transition-colors">
+            <p class="text-xs text-slate-400 mt-1.5" x-text="traceRetentionSourceText('failedTraceDays')"></p>
+          </div>
+          <div>
+            <label for="trace-retention-max-mb" class="block text-xs font-medium text-slate-300 mb-1.5">Trace storage limit (MB)</label>
+            <input
+              id="trace-retention-max-mb"
+              name="traceMaxMb"
+              type="number" min="100" max="102400" step="1"
+              x-model="traceRetentionForm.maxMb"
+              class="w-full bg-slate-900 border border-slate-700/80 rounded-md px-3.5 py-2 text-sm text-fg focus:border-blue-500 transition-colors">
+            <p class="text-xs text-slate-400 mt-1.5" x-text="traceRetentionSourceText('maxMb')"></p>
+          </div>
+        </div>
+        <p class="text-xs text-slate-400">Debug traces record what each synchronization run and polling cycle did, for troubleshooting. They are kept in a separate file and purged by the hourly cleanup. Traces of failed executions are kept at least as long as the others. Above the storage limit the oldest traces are deleted first, those of failed executions last. Lowering a value permanently deletes older traces at the next cleanup.</p>
+        <p class="text-xs text-slate-400">
+          <span x-text="traceStoreText"></span>
+          <button type="button" @click="fetchTraceRetentionSettings(true)" class="ml-2 text-slate-300 hover:text-fg underline decoration-slate-600 underline-offset-2 cursor-pointer">Refresh</button>
+        </p>
+        <div class="pt-3 border-t border-slate-800 flex justify-end">
+          <button
+            type="submit" :disabled="isSavingTraceRetention"
+            class="px-5 py-2 bg-fg hover:bg-fg/90 text-canvas text-xs font-medium rounded-md transition-colors cursor-pointer disabled:opacity-50">
+            <span x-text="isSavingTraceRetention ? 'Saving…' : 'Save'"></span>
+          </button>
+        </div>
+      </form>
+
       <!-- Database backup -->
       <form @submit.prevent="saveBackupSettings()" class="glass-card rounded-lg p-6 border border-slate-800 space-y-4">
         <h2 class="text-base font-semibold text-fg flex items-center gap-2">
@@ -3084,9 +3136,19 @@
               class="px-3 py-1.5 rounded-lg transition-colors cursor-pointer">
               Admin changes
             </button>
+            <button
+              type="button"
+              role="radio"
+              :aria-checked="logView === 'traces' ? 'true' : 'false'"
+              @click="setLogView('traces')"
+              :class="logView === 'traces' ? 'bg-slate-800 text-fg' : 'text-slate-400 hover:text-fg'"
+              title="Step-by-step traces of what each synchronization run and polling cycle did, kept for a short time"
+              class="px-3 py-1.5 rounded-lg transition-colors cursor-pointer">
+              Debug traces
+            </button>
           </div>
           <!-- Status selector -->
-          <div x-show="logView !== 'admin'" role="radiogroup" aria-label="Log status filter" class="flex items-center bg-slate-900 p-1 rounded-md border border-slate-800 text-xs font-medium">
+          <div x-show="logShowsRuns" role="radiogroup" aria-label="Log status filter" class="flex items-center bg-slate-900 p-1 rounded-md border border-slate-800 text-xs font-medium">
             <button 
               type="button"
               role="radio"
@@ -3126,7 +3188,7 @@
           </div>
         </div>
 
-        <div x-show="logView !== 'admin'" class="flex items-center gap-3 w-full sm:w-auto">
+        <div x-show="logShowsRuns" class="flex items-center gap-3 w-full sm:w-auto">
           <!-- Search input -->
           <search class="relative w-full sm:w-64">
             <label for="audit-log-search" class="sr-only">Search activity logs</label>
@@ -3144,7 +3206,7 @@
       </div>
 
       <!-- Server-side filters and export -->
-      <div x-show="logView !== 'admin'" class="glass-card rounded-lg p-4 flex flex-wrap items-end gap-3">
+      <div x-show="logShowsRuns" class="glass-card rounded-lg p-4 flex flex-wrap items-end gap-3">
         <div>
           <label for="audit-log-integration" class="block text-[11px] font-medium text-slate-400 mb-1">Integration</label>
           <select id="audit-log-integration" x-model="logIntegrationId" class="bg-slate-900 border border-slate-700/80 rounded-md px-3 py-1.5 text-sm text-fg focus:border-blue-500 transition-colors max-w-[14rem]">
@@ -3259,6 +3321,11 @@
                             <span class="whitespace-nowrap" :class="item.runs.length > 1 ? 'text-slate-300 font-semibold' : 'text-slate-500'" x-text="itemMeta(item)"></span>
                           </button>
                           <div x-show="expandedRuns[item.run.runId]" class="ml-6 mt-1 mb-2 pl-4 border-l-2 border-slate-800 space-y-1.5">
+                            <p x-show="itemTraceRuns(item).length > 0" class="flex flex-wrap items-center gap-x-4 gap-y-1 text-[11px]">
+                              <template x-for="traced in itemTraceRuns(item)" :key="traced.runId">
+                                <button type="button" @click="openRunTraces(traced.runId)" title="Open the debug traces of this run (read-only)" class="text-slate-400 hover:text-fg underline decoration-slate-600 underline-offset-2 cursor-pointer" x-text="itemTraceLabel(item, traced)"></button>
+                              </template>
+                            </p>
                             <template x-for="log in itemEntries(item)" :key="log.id">
                               <div class="flex items-start gap-3">
                                 <span class="text-slate-500 font-mono whitespace-nowrap" x-text="formatDate(log.createdAt)"></span>
@@ -3336,6 +3403,7 @@
                       <p class="text-slate-400 text-[11px] mt-0.5 break-words"><i class="icon-info mr-1" aria-hidden="true"></i><span x-text="hint.text"></span><button type="button" x-show="hint.action" @click.stop="openErrorHint(hint, run.integrationId)" class="ml-2 font-medium text-slate-300 hover:text-fg underline decoration-slate-600 underline-offset-2 cursor-pointer" x-text="hint.action ? hint.action.label : ''"></button></p>
                     </template>
                     <div class="text-slate-500 text-[11px] mt-0.5" x-text="runMeta(run)"></div>
+                    <button type="button" x-show="run.traceCount > 0" @click.stop="openRunTraces(run.runId)" title="Open the debug traces of this run (read-only)" class="mt-1 text-[11px] text-slate-400 hover:text-fg underline decoration-slate-600 underline-offset-2 cursor-pointer" x-text="runTraceLabel(run)"></button>
                   </td>
                 </tr>
                 <tr x-show="expandedRuns[run.runId]" class="bg-slate-950/40">
@@ -3369,7 +3437,7 @@
         </div>
       </div>
 
-      <div x-show="logView !== 'admin'" class="flex items-center justify-between gap-3 text-xs text-slate-400">
+      <div x-show="logShowsRuns" class="flex items-center justify-between gap-3 text-xs text-slate-400">
         <span :class="logsError ? 'text-rose-400' : ''" x-text="logsSummary"></span>
         <button
           x-show="logsCursor !== null && !logsError"
@@ -3473,6 +3541,173 @@
         </button>
       </div>
 
+
+      <!-- Debug traces: what each run and polling cycle did (GET /api/traces). Loaded when shown or reloaded by hand, never on the poll. -->
+      <form x-show="logView === 'traces'" @submit.prevent="applyTraceFilters()" class="glass-card rounded-lg p-4 flex flex-wrap items-end gap-3" aria-label="Debug traces filters">
+        <div>
+          <label for="trace-filter-integration" class="block text-[11px] font-medium text-slate-400 mb-1">Rule</label>
+          <select id="trace-filter-integration" x-model="traceForm.integrationId" @change="applyTraceFilters()" class="bg-slate-900 border border-slate-700/80 rounded-md px-3 py-1.5 text-sm text-fg focus:border-blue-500 transition-colors max-w-[14rem]">
+            <option value="">All rules</option>
+            <template x-if="traceIntegrationMissing">
+              <option :value="traceForm.integrationId" selected>Deleted or unreadable rule</option>
+            </template>
+            <template x-for="rule in integrations" :key="rule.id">
+              <option :value="rule.id" :selected="rule.id === traceForm.integrationId" x-text="rule.name"></option>
+            </template>
+          </select>
+        </div>
+        <div>
+          <label for="trace-filter-direction" class="block text-[11px] font-medium text-slate-400 mb-1">Direction</label>
+          <select id="trace-filter-direction" x-model="traceForm.direction" @change="applyTraceFilters()" class="bg-slate-900 border border-slate-700/80 rounded-md px-3 py-1.5 text-sm text-fg focus:border-blue-500 transition-colors">
+            <option value="">Any direction</option>
+            <option value="JIRA_TO_FRESH">Jira to Freshworks</option>
+            <option value="FRESH_TO_JIRA">Freshworks to Jira</option>
+          </select>
+        </div>
+        <div>
+          <label for="trace-filter-kind" class="block text-[11px] font-medium text-slate-400 mb-1">Kind</label>
+          <select id="trace-filter-kind" x-model="traceForm.kind" @change="applyTraceFilters()" class="bg-slate-900 border border-slate-700/80 rounded-md px-3 py-1.5 text-sm text-fg focus:border-blue-500 transition-colors">
+            <option value="">Runs and polling cycles</option>
+            <option value="RUN">Runs</option>
+            <option value="POLL">Polling cycles</option>
+          </select>
+        </div>
+        <div>
+          <label for="trace-filter-record" class="block text-[11px] font-medium text-slate-400 mb-1">Record</label>
+          <input id="trace-filter-record" type="text" x-model="traceForm.record" maxlength="200" autocomplete="off" placeholder="Jira key or #ticket" class="bg-slate-900 border border-slate-700/80 rounded-md px-3 py-1.5 text-sm text-fg placeholder-slate-500 focus:border-blue-500 transition-colors w-40">
+        </div>
+        <div>
+          <label for="trace-filter-from" class="block text-[11px] font-medium text-slate-400 mb-1">From (UTC)</label>
+          <input id="trace-filter-from" type="date" x-model="traceForm.from" :max="traceForm.to || null" title="First day, UTC" class="bg-slate-900 border border-slate-700/80 rounded-md px-3 py-1.5 text-sm text-fg focus:border-blue-500 transition-colors">
+        </div>
+        <div>
+          <label for="trace-filter-to" class="block text-[11px] font-medium text-slate-400 mb-1">To (UTC)</label>
+          <input id="trace-filter-to" type="date" x-model="traceForm.to" :min="traceForm.from || null" title="Last day, UTC, included" class="bg-slate-900 border border-slate-700/80 rounded-md px-3 py-1.5 text-sm text-fg focus:border-blue-500 transition-colors">
+        </div>
+        <label for="trace-filter-failed" class="flex items-center gap-2 py-2 cursor-pointer text-xs font-medium text-slate-300">
+          <input id="trace-filter-failed" type="checkbox" x-model="traceForm.failed" @change="applyTraceFilters()" class="rounded bg-slate-900 border-slate-700 text-blue-600 focus:ring-0">
+          <span>Failed only</span>
+        </label>
+        <div x-show="traceFilters.runId" x-cloak class="flex items-center gap-2 px-2.5 py-1.5 rounded-md bg-slate-900 border border-slate-700/80 text-xs">
+          <span class="text-slate-400">Run</span>
+          <span class="font-mono text-slate-200 max-w-[16rem] truncate" :title="traceFilters.runId" x-text="traceFilters.runId"></span>
+          <button type="button" @click="clearTraceRun()" aria-label="Show the traces of all runs" title="Show the traces of all runs" class="text-slate-400 hover:text-fg cursor-pointer"><i class="icon-x text-[11px]" aria-hidden="true"></i></button>
+        </div>
+        <button type="submit" class="px-3.5 py-2 bg-card hover:bg-slate-800 text-fg text-xs font-medium rounded-md border border-slate-700 transition-colors cursor-pointer">Apply</button>
+        <button type="button" x-show="traceFiltersActive" x-cloak @click="clearTraceFilters()" class="px-3 py-2 text-xs text-slate-400 hover:text-fg underline decoration-slate-600 underline-offset-2 cursor-pointer">Clear filters</button>
+        <button type="button" @click="exportTraces()" :disabled="!!tracesExporting" title="Download every trace that matches the filters as one text file" class="ml-auto px-3 py-1.5 border border-slate-700 hover:bg-slate-800 text-slate-200 text-xs font-medium rounded-md transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed" x-text="tracesExporting ? 'Exporting…' : 'Export filtered'"></button>
+        <p class="basis-full text-[11px] text-slate-500">A trace records the steps of one synchronization run or polling cycle, with the field values, comments and request bodies it handled (never credentials or file contents). Traces are kept for a limited time, set under Settings, and are not refreshed automatically: use Reload.</p>
+      </form>
+
+      <div x-show="logView === 'traces'" class="glass-card rounded-lg overflow-hidden border border-slate-800">
+        <div class="overflow-x-auto" tabindex="0" role="region" aria-label="Debug traces">
+          <table class="w-full text-left text-xs border-collapse">
+            <thead>
+              <tr class="bg-slate-900/60 text-slate-400 border-b border-slate-800">
+                <th scope="col" class="py-3 pl-4 pr-0 w-6"><span class="sr-only">Expand</span></th>
+                <th scope="col" class="py-3 px-4 font-medium">Started</th>
+                <th scope="col" class="py-3 px-4 font-medium">Kind</th>
+                <th scope="col" class="py-3 px-4 font-medium">Rule</th>
+                <th scope="col" class="py-3 px-4 font-medium">Direction</th>
+                <th scope="col" class="py-3 px-4 font-medium">Record</th>
+                <th scope="col" class="py-3 px-4 font-medium">Outcome</th>
+                <th scope="col" class="py-3 px-4 font-medium">Duration</th>
+                <th scope="col" class="py-3 px-4 font-medium">Lines</th>
+                <th scope="col" class="py-3 px-4 font-medium">Size</th>
+              </tr>
+            </thead>
+            <template x-for="trace in traces" :key="trace.id">
+              <tbody class="border-b border-slate-800/60 text-[11px]">
+                <tr @click="toggleTrace(trace.id)" class="hover:bg-slate-800/30 transition-colors cursor-pointer">
+                  <td class="py-2.5 pl-4 pr-0 w-6">
+                    <button type="button" @click.stop="toggleTrace(trace.id)" :aria-expanded="expandedTraces[trace.id] ? 'true' : 'false'" :aria-label="(expandedTraces[trace.id] ? 'Hide' : 'Show') + ' the lines of this trace'" class="text-slate-500 hover:text-fg cursor-pointer">
+                      <i class="icon-chevron-right text-[11px] transition-transform" :class="expandedTraces[trace.id] ? 'rotate-90' : ''"></i>
+                    </button>
+                  </td>
+                  <td class="py-2.5 px-4 text-slate-400 font-mono whitespace-nowrap" x-text="formatDate(trace.startedAt)"></td>
+                  <td class="py-2.5 px-4 text-slate-300 whitespace-nowrap" x-text="traceKindLabel(trace)"></td>
+                  <td class="py-2.5 px-4 text-slate-200 max-w-[14rem] truncate" :title="traceRuleName(trace)" x-text="traceRuleName(trace)"></td>
+                  <td class="py-2.5 px-4 text-slate-300 whitespace-nowrap" x-text="traceDirectionText(trace)"></td>
+                  <td class="py-2.5 px-4 font-mono text-slate-200 whitespace-nowrap" x-text="traceRecordText(trace)"></td>
+                  <td class="py-2.5 px-4 whitespace-nowrap">
+                    <span class="px-2 py-0.5 rounded-full text-[11px] font-medium border" :class="traceOutcomeClass(trace.outcome)" :title="trace.reason || ''" x-text="traceOutcomeLabel(trace.outcome)"></span>
+                    <span x-show="traceRepeatText(trace)" class="ml-1 text-slate-300 font-semibold" :title="traceRepeatTitle(trace)" x-text="traceRepeatText(trace)"></span>
+                    <span x-show="traceShowsFailedMarker(trace)" class="ml-1 px-1.5 py-0.5 rounded border text-[10px] font-medium bg-rose-500/10 text-rose-400 border-rose-500/20" title="Kept as failed: this execution or a later one of its run failed">failed</span>
+                  </td>
+                  <td class="py-2.5 px-4 text-slate-400 whitespace-nowrap" x-text="traceDurationText(trace)"></td>
+                  <td class="py-2.5 px-4 text-slate-400 whitespace-nowrap" x-text="trace.lineCount"></td>
+                  <td class="py-2.5 px-4 text-slate-400 whitespace-nowrap" x-text="traceSizeText(trace)"></td>
+                </tr>
+                <template x-if="expandedTraces[trace.id]">
+                  <tr class="bg-slate-950/40">
+                    <td colspan="10" class="px-4 pt-2 pb-3">
+                      <div class="ml-1.5 pl-4 border-l-2 border-slate-700 space-y-2 font-sans">
+                        <p x-show="traceMetaText(trace)" class="text-slate-400 break-words" x-text="traceMetaText(trace)"></p>
+                        <p x-show="traceDroppedNote(trace)" class="text-amber-400" x-text="traceDroppedNote(trace)"></p>
+                        <p x-show="traceRecordsNote(trace)" class="text-amber-400" x-text="traceRecordsNote(trace)"></p>
+                        <div class="flex flex-wrap items-center gap-3">
+                          <label :for="'trace-level-' + trace.id" class="text-slate-400">Show</label>
+                          <select :id="'trace-level-' + trace.id" x-model="traceLevel" class="bg-slate-900 border border-slate-700/80 rounded-md px-2.5 py-1 text-xs text-fg focus:border-blue-500 transition-colors">
+                            <option value="ALL">All lines</option>
+                            <option value="INFO">INFO and above</option>
+                            <option value="WARN">WARN and above</option>
+                          </select>
+                          <span class="text-slate-500" x-text="traceLinesSummary(trace.id)"></span>
+                          <button type="button" @click="downloadTrace(trace.id)" :disabled="!!tracesDownloading" class="px-3 py-1 border border-slate-700 hover:bg-slate-800 text-slate-200 text-xs font-medium rounded-md transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed" x-text="tracesDownloading === trace.id ? 'Downloading…' : 'Download'"></button>
+                          <button type="button" x-show="trace.runId && !traceFilters.runId" @click="openRunTraces(trace.runId)" class="text-slate-400 hover:text-fg underline decoration-slate-600 underline-offset-2 cursor-pointer">All traces of this run</button>
+                        </div>
+                        <p x-show="traceDetailLoading(trace.id)" class="text-slate-400">Loading the trace…</p>
+                        <p x-show="traceDetailError(trace.id)" class="text-rose-400">
+                          <span x-text="traceDetailError(trace.id)"></span>
+                          <button type="button" @click="loadTraceDetail(trace.id)" class="ml-2 font-medium text-slate-300 hover:text-fg underline decoration-slate-600 underline-offset-2 cursor-pointer">Try again</button>
+                        </p>
+                        <div class="font-mono space-y-1">
+                          <template x-for="line in visibleTraceLines(trace.id)" :key="line.seq">
+                            <div>
+                              <div class="flex items-start gap-3">
+                                <span class="text-slate-500 whitespace-nowrap" x-text="traceTimeText(line.t)"></span>
+                                <span class="shrink-0 w-14 text-center px-1.5 py-0.5 rounded border text-[10px] font-medium" :class="traceLevelClass(line.level)" x-text="line.level"></span>
+                                <span class="text-slate-300 min-w-0 flex-1 whitespace-pre-wrap break-words" x-text="line.msg"></span>
+                                <button type="button" x-show="traceLineHasData(line)" @click="toggleTraceData(trace.id, line.seq)" :aria-expanded="isTraceDataOpen(trace.id, line.seq) ? 'true' : 'false'" class="shrink-0 font-sans text-slate-400 hover:text-fg underline decoration-slate-600 underline-offset-2 cursor-pointer" x-text="isTraceDataOpen(trace.id, line.seq) ? 'Hide data' : 'Data'"></button>
+                              </div>
+                              <template x-if="isTraceDataOpen(trace.id, line.seq)">
+                                <pre class="mt-1 ml-1 p-2 rounded-md bg-slate-900 border border-slate-800 text-slate-300 overflow-x-auto max-h-96 whitespace-pre-wrap break-words" x-text="traceDataText(line)"></pre>
+                              </template>
+                            </div>
+                          </template>
+                        </div>
+                        <button type="button" x-show="traceHiddenLines(trace.id) > 0" @click="showMoreTraceLines(trace.id)" class="px-3 py-1 border border-slate-700 hover:bg-slate-800 text-slate-200 text-xs font-medium rounded-md transition-colors cursor-pointer" x-text="'Show more (' + traceHiddenLines(trace.id) + ' left)'"></button>
+                      </div>
+                    </td>
+                  </tr>
+                </template>
+              </tbody>
+            </template>
+            <tbody x-show="traces.length === 0 && (!tracesLoading || !!tracesError)">
+              <tr>
+                <td colspan="10" class="py-8 text-center text-slate-500 font-sans">
+                  <span :class="tracesError ? 'text-rose-400' : ''" x-text="tracesEmptyText"></span>
+                </td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      <div x-show="logView === 'traces'" class="flex items-center justify-between gap-3 text-xs text-slate-400">
+        <span :class="tracesError ? 'text-rose-400' : ''" x-text="tracesSummary"></span>
+        <div class="flex items-center gap-2">
+          <button type="button" @click="fetchTraces()" :disabled="!!tracesLoading" class="px-3.5 py-2 bg-card hover:bg-slate-800 text-fg text-xs font-medium rounded-md border border-slate-700 transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed">Reload</button>
+          <button
+            x-show="tracesCursor !== null && !tracesError"
+            type="button"
+            @click="loadOlderTraces()"
+            :disabled="!!tracesLoadingOlder"
+            class="px-3.5 py-2 bg-card hover:bg-slate-800 text-fg text-xs font-medium rounded-md border border-slate-700 transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
+            x-text="tracesOlderLabel">
+          </button>
+        </div>
+      </div>
     </div>
 
     <!-- Project links, on every tab -->

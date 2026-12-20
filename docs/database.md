@@ -14,6 +14,7 @@ The synchronization engine employs an embedded **SQLite 3** relational database 
 * **Write-Ahead Logging (WAL)**: Enabled on connection via `PRAGMA journal_mode = WAL;` ([`src/db/database.ts`](../src/db/database.ts)). WAL provides concurrent reads during active writes, significantly reduces disk I/O bottlenecks, and guarantees ACID compliance.
 * **Foreign Key Constraints**: Enabled on connection via `PRAGMA foreign_keys = ON;` ([`src/db/database.ts`](../src/db/database.ts)). Enforces referential integrity with cascading deletions (`ON DELETE CASCADE`) across child entities. `queue_jobs` (payload `integrationId`), `creation_intents` and `side_effect_intents` have no foreign key to `integrations`, so `deleteIntegration` removes their `PENDING`/`FAILED` jobs and intents explicitly in one transaction (it also deletes the rule's `ignored_records` explicitly, although they cascade, so the cleanup does not depend on the foreign-key pragma) (and refuses while a job is `PROCESSING` or a migration task `RUNNING` or `CANCELLING`). `integration_revisions` has no foreign key either, on purpose: the rule's history is kept, with a `DELETE` revision on top. `countWorkByIntegration` (the `summary` of `GET /api/integrations`) counts the same `PENDING`/`FAILED` jobs per payload `integrationId`, next to the links per rule, with one grouped query per table.
 * **Concurrency & Job Locking**: Uses atomic SQLite transactions (`db.transaction(...)`) for queue job reservation and status updates. The worker claims jobs by priority tier and shares claims fairly among integrations within the highest eligible tier (see Claiming under [`queue_jobs`](#38-queue_jobs)).
+* **Debug trace file**: Debug traces are not stored in this database. They go to a second SQLite file next to it, `<db base>.traces.db` (`./data/sync.traces.db` by default), see [§3.18](#318-the-trace-file-tracesdb).
 * **JSON Serialization**: Complex relational properties (mappings, trigger filters, user mappings, payloads) are stored as UTF-8 `TEXT` JSON columns and mapped into strongly typed TypeScript structures on hydration.
 
 ---
@@ -316,6 +317,8 @@ Key-value storage for alert settings and other application-level configuration. 
 3. **`backup_config`**: `{ "enabled": boolean, "intervalHours": 1-168, "keep": 1-90 }` (defaults `true`, 24, 7), never encrypted. Controls the scheduled online backups written to `backups/` next to the database file; see [Deployment](deployment.md#database-backups).
 
 4. **`maintenance_paused`**: `{ "paused": boolean, "since": ISO string | null, "resumedAt": ISO string | null }`, never encrypted, written by `POST /api/settings/maintenance` ([`src/db/maintenance.ts`](../src/db/maintenance.ts)). While `paused`, polling, the queue worker and historical migrations hold; the queue worker, polling and migration read it on every check, so it survives restarts. A missing or invalid row reads as not paused. See [Configuration](configuration.md#26-maintenance-pause-maintenance_paused).
+
+5. **`trace_retention`**: `{ "traceHours": 1-168, "failedTraceDays": 1-30, "maxMb": 100-102400 }` (defaults 24, 7, 1024), never encrypted, written by `POST /api/settings/trace-retention`. A value that is not an integer in range is ignored and the environment variable, then the default, applies; see [Configuration](configuration.md#27-debug-trace-retention-trace_retention).
 
 **Legacy rows.** Databases created before connections existed may still hold `jira_config` and `fresh_config` rows (a single Jira site and Freshworks account). They are ignored: nothing reads them, they are not migrated into `connections` and they are not deleted. If a key is configured, a plaintext row is still encrypted at startup, but an encrypted one never stops a start: a row the key does not decrypt is left as it is, so a row encrypted with a lost key does not block a start with a new key (it keeps its old value). During a key rotation (below) such a row is re-encrypted with the current key when the previous key decrypts it, and is left untouched otherwise.
 
@@ -711,6 +714,57 @@ The folders of the Sync rules page (JFSHD-179), one level, no nesting. A folder 
 | `updated_at` | `DATETIME` | `NULL` | `CURRENT_TIMESTAMP` | Set by a rename. |
 
 There is no foreign key between `integrations.folder_id` and this table. `deleteRuleFolder` sets `folder_id` to `NULL` for the folder's rules and deletes the folder in one transaction; `deleteIntegration` removes a rule's `folder_id` and `org_tags` with its row. Setting a rule's folder and tags (`setRuleOrganization`) never changes `integrations.updated_at`, and it also works on a row whose configuration cannot be parsed. Retention never purges folders.
+
+---
+
+### 3.18 The trace file (`*.traces.db`)
+
+[Debug traces](sync-engine.md#19-debug-traces) live in their own SQLite file, `<db base>.traces.db` next to the main database (`DB_PATH=./data/sync.db` gives `./data/sync.traces.db`), implemented in [`src/db/traceStore.ts`](../src/db/traceStore.ts). The file is opened by `server.ts` after the main database, is never part of a [backup](deployment.md#database-backups) and holds no secret (the sanitizer runs before a line is stored, see [Sync Engine §19](sync-engine.md#what-is-never-recorded)); a `:memory:` main database gets an in-memory store.
+
+- **Pragmas and mode.** `auto_vacuum = INCREMENTAL` (set before the first table), `journal_mode = WAL`, `synchronous = NORMAL`, `secure_delete = FAST`, `busy_timeout = 5000`. The file and its `-wal` are created with mode `0600`.
+- **Version.** The file has its own `user_version` (1). A file with another version (or a non-empty file with none), or one SQLite reports as corrupt or not a database, is **recreated, never migrated**: the file with its `-wal` and `-shm` is deleted and created again. Any other open error turns tracing off for the process (`GET /api/health/details` shows `traceStore.enabled: false`) and never stops the start.
+- **Writes** happen once per execution, synchronously, in one transaction, with the body compressed (gzip level 1). A flush after the store is closed is dropped.
+
+#### `traces`
+
+One small row per execution; `rowid` follows the order traces were written, not the order they started.
+
+| Column | Type | Description |
+| :--- | :--- | :--- |
+| `rowid` | `INTEGER` | `PRIMARY KEY`. Used as the paging cursor. |
+| `id` | `TEXT` | `NOT NULL UNIQUE`. Trace UUID. |
+| `kind` | `TEXT` | `NOT NULL`. `RUN` or `POLL`. |
+| `run_id` | `TEXT` | The queue job id (or migration item run id) the execution belongs to; `NULL` for `POLL`. |
+| `attempt` | `INTEGER` | The Activity logs attempt the execution wrote its entries under, when it wrote any. |
+| `job_attempt` | `INTEGER` | The queue job's attempt number at the claim. |
+| `integration_id` | `TEXT` | The rule. No foreign key: traces outlive a deleted rule until retention removes them. |
+| `direction` | `TEXT` | `JIRA_TO_FRESH` or `FRESH_TO_JIRA`. |
+| `trigger_source` | `TEXT` | For `RUN` the Activity logs trigger source of the execution (`POLLING`, `MANUAL`, ...); for `POLL` `SCHEDULED` or `POLL_NOW`. |
+| `jira_key`, `fresh_id` | `TEXT`, `INTEGER` | The record pair, when known (a counterpart created during the run is added). |
+| `rule_version` | `INTEGER` | The rule revision the run used (`stampRunRuleVersion`). |
+| `outcome` | `TEXT` | `NOT NULL`. See [Sync Engine §19](sync-engine.md#outcomes). |
+| `reason` | `TEXT` | Short, sanitized, one line. |
+| `failed` | `INTEGER` | `NOT NULL DEFAULT 0`. Selects the failed retention. |
+| `repeat_count`, `last_at` | `INTEGER` | `NOT NULL DEFAULT 1` / epoch ms. Coalesced identical consecutive deferrals. |
+| `started_at`, `duration_ms` | `INTEGER` | Epoch ms. |
+| `line_count`, `dropped_lines` | `INTEGER` | Lines kept and lines left out (size budget, quiet rule). |
+| `raw_bytes`, `stored_bytes` | `INTEGER` | Body size before and after compression. |
+| `records_truncated` | `INTEGER` | `NOT NULL DEFAULT 0`. A polling cycle saw more record ids than the record search indexes (10,000). |
+| `coalescible` | `INTEGER` | `NOT NULL DEFAULT 0`. 1 when the execution changed nothing and wrote no WARN or ERROR line: only such a `DEFERRED` trace takes the repeats of the next identical deferrals of its run. |
+
+Indexes: `idx_traces_started(started_at)`, `idx_traces_run(run_id)`, `idx_traces_integration(integration_id)`, `idx_traces_failed(failed)`.
+
+#### `trace_bodies`
+
+`trace_rowid INTEGER PRIMARY KEY`, `body BLOB NOT NULL`: the gzip-compressed JSON array of the trace's lines (`seq`, `t`, `level`, `msg`, optional `data`). Kept apart so listing never reads bodies.
+
+#### `trace_records`
+
+`record TEXT`, `trace_rowid INTEGER`, `PRIMARY KEY (record, trace_rowid)` as a `WITHOUT ROWID` table, plus `idx_trace_records_trace(trace_rowid)`. The record search: a run's Jira key and `#<freshId>` (a counterpart created during the run included), and for a polling cycle the ids it discovered or dropped (at most 10,000). Sweep ids are never indexed.
+
+#### Retention and size
+
+[Settings](configuration.md#27-debug-trace-retention-trace_retention) decide: normal traces expire after `traceHours`, failed ones after `max(traceHours, failedTraceDays × 24h)`. The purge runs hourly with the main retention (`runRetention` in `server.ts`) and right after the setting is saved, in batches of 500 that yield between transactions, then evicts over the size cap (`maxMb`; oldest non-failed first, then oldest failed, until under 90%; also checked every 200 writes), runs `incremental_vacuum` in steps when more than a quarter of the file is free, and truncates the WAL. `trace_records` rows go with their trace. Unlike `sync_logs`, traces have no other purge: the main database's retention does not touch this file.
 
 ---
 

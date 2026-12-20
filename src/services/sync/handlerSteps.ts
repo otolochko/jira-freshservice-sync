@@ -9,13 +9,104 @@ import { InlineImageService } from './inlineImageService.js';
 import { isWithinSchedule, ScheduleDeferredError } from './scheduleHelper.js';
 import { classifyFreshField } from './fieldMapping.js';
 import { recordFreshWrite, recordJiraWrite } from './linkSnapshots.js';
-import { classifySyncError } from '../queue/errorClassifier.js';
+import { classifySyncError, type ErrorClassification } from '../queue/errorClassifier.js';
+import { currentTrace } from '../trace/traceContext.js';
 
 /** Steps that are identical in the Jira → Freshworks and Freshworks → Jira event handlers. */
 
 /** Reports the outcome to a caller that asked for diagnostics (manual sync, migration). */
 export function reportDiagnostic(event: SyncEvent, status: 'SKIPPED' | 'SYNCED' | 'FAILED', reason: string): void {
   if (typeof event.onDiagnostic === 'function') event.onDiagnostic({ status, reason });
+  // The debug trace keeps the reason in every trigger mode, not only for the callers that ask (Project Pitfalls §48).
+  const trace = currentTrace();
+  if (trace) {
+    if (status === 'FAILED') trace.error(`[decision] ${status}: ${reason}`);
+    else trace.info(`[decision] ${status}: ${reason}`);
+    if (status === 'SKIPPED') trace.hint('SKIPPED', reason);
+  }
+}
+
+/** Top-level issue keys and field names the source dump of a Jira issue leaves out: bulky and derived, not source data. */
+const TRACE_SKIPPED_ISSUE_KEYS: ReadonlySet<string> = new Set(['renderedFields', 'transitions', 'changelog']);
+
+function isEmptyTraceValue(value: unknown): boolean {
+  if (value === undefined || value === null || value === '') return true;
+  if (Array.isArray(value)) return value.length === 0;
+  return typeof value === 'object' && Object.keys(value as object).length === 0;
+}
+
+/** Starts the trace of a handler run: the record, direction and trigger become the trace's identity (no-op without a trace). */
+export function traceHandlerStart(event: SyncEvent, direction: 'JIRA_TO_FRESH' | 'FRESH_TO_JIRA', record: { jiraKey: string } | { freshId: number }): void {
+  const trace = currentTrace();
+  if (!trace) return;
+  // The trigger of a running execution stays (a RESYNC_LINK job calls the handlers as MANUAL or RESYNC_CHECKS).
+  trace.setMeta({ ...record, direction, triggerSource: trace.meta.triggerSource ? undefined : event.triggerSource, integrationId: event.integrationId });
+  const label = 'jiraKey' in record ? `Jira issue ${record.jiraKey}` : `Freshworks ticket #${record.freshId}`;
+  trace.info(`Handling ${label}`, { triggerSource: event.triggerSource, direction });
+}
+
+/**
+ * Dumps the Jira issue a run works from, right after the read: every non-empty field with its Jira name (`names`, when
+ * the read expanded it), not the rendered fields, transitions or changelog. `fetched` tells a read from the event's payload.
+ */
+export function traceJiraSource(issue: JiraIssue, fetched: boolean): void {
+  const trace = currentTrace();
+  if (!trace) return;
+  const fields: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(issue.fields ?? {})) {
+    if (!TRACE_SKIPPED_ISSUE_KEYS.has(key) && !isEmptyTraceValue(value)) fields[key] = value;
+  }
+  const allNames = issue.names;
+  let names: Record<string, unknown> | undefined;
+  if (allNames && typeof allNames === 'object') {
+    names = {};
+    for (const key of Object.keys(fields)) {
+      if ((allNames as Record<string, unknown>)[key] !== undefined) names[key] = (allNames as Record<string, unknown>)[key];
+    }
+  }
+  trace.debug('Source record as read', { key: issue.key, id: issue.id, fetched, fields, ...(names ? { names } : {}) });
+}
+
+/** Dumps the Freshworks ticket a run works from, right after the read; attachments keep their metadata only. */
+export function traceFreshSource(ticket: FreshTicket, fetched: boolean): void {
+  const trace = currentTrace();
+  if (!trace) return;
+  const attachments = Array.isArray(ticket.attachments)
+    ? ticket.attachments.map(a => ({ id: a?.id, name: a?.name ?? a?.file_name, size: a?.size, content_type: a?.content_type }))
+    : ticket.attachments;
+  trace.debug('Source record as read', { fetched, ticket: { ...ticket, ...(attachments !== undefined ? { attachments } : {}) } });
+}
+
+/**
+ * Names the link a run found, small: ids, checksums, the metadata keys present, the `pending*` flags and the snapshot
+ * times, never snapshot bodies. A record without a link is a creation. Also records the counterpart in the trace identity.
+ */
+export function traceLink(link: SyncLink | null | undefined): void {
+  const trace = currentTrace();
+  if (!trace) return;
+  if (!link) {
+    trace.info('No link: the record was never synced');
+    return;
+  }
+  trace.setMeta({ jiraKey: link.jiraIssueKey, freshId: link.freshTicketId });
+  const metadata = (link.metadata ?? {}) as Record<string, unknown>;
+  const present = Object.keys(metadata).filter(key => metadata[key] !== undefined);
+  const pending: Record<string, unknown> = {};
+  for (const key of present) if (key.startsWith('pending')) pending[key] = metadata[key];
+  trace.debug('Link', {
+    id: link.id, integrationId: link.integrationId, jiraIssueKey: link.jiraIssueKey, freshTicketId: link.freshTicketId,
+    jiraChecksum: link.jiraChecksum, freshChecksum: link.freshChecksum, lastSyncedAt: link.lastSyncedAt,
+    metadataKeys: present, pending,
+    snapshotUpdatedAt: { jira: link.metadata?.jiraSnapshot?.updatedAt, fresh: link.metadata?.freshSnapshot?.updatedAt }
+  });
+}
+
+/** The ERROR line of a failed run, from the classification the handler's catch block already computed. */
+export function traceRunFailure(classification: ErrorClassification): void {
+  currentTrace()?.error(`Run failed: ${classification.category}`, {
+    category: classification.category, sanitizedMessage: classification.sanitizedMessage,
+    isTransient: classification.isTransient, isFatal: classification.isFatal
+  });
 }
 
 /** Who holds a record through another connection to the same site, and what to do about it (Project Pitfalls §18). */
@@ -116,6 +207,7 @@ export async function postPairingArtifacts(db: AppDatabase, jiraClient: JiraClie
     }
   } catch (err: any) {
     console.warn(`[SyncEngine] Failed to post pairing comment to Jira ${jiraKey}:`, err.message);
+    currentTrace()?.warn(`[SyncEngine] Failed to post pairing comment to Jira ${jiraKey}: ${err.message}`);
     warnings.push(`Posting the pairing comment to Jira ${jiraKey} failed: ${classifySyncError(err).sanitizedMessage}`);
   }
 
@@ -128,6 +220,7 @@ export async function postPairingArtifacts(db: AppDatabase, jiraClient: JiraClie
     }
   } catch (err: any) {
     console.warn(`[SyncEngine] Failed to post pairing note to Freshworks #${freshTicketId}:`, err.message);
+    currentTrace()?.warn(`[SyncEngine] Failed to post pairing note to Freshworks #${freshTicketId}: ${err.message}`);
     warnings.push(`Posting the pairing note to Freshworks #${freshTicketId} failed: ${classifySyncError(err).sanitizedMessage}`);
   }
   return warnings;
@@ -220,6 +313,7 @@ export async function writeLinkArtifacts(db: AppDatabase, jiraClient: JiraClient
       await jiraClient.createRemoteLink(jiraKey, freshClient.getTicketUrl(freshTicketId), `Freshworks Ticket #${freshTicketId}`, `Status: ${options.remoteLinkStatus}`, freshClient.getRemoteLinkBranding());
     } catch (err: any) {
       console.warn(`[SyncEngine] Failed to create remote link on Jira ${jiraKey}:`, err.message);
+      currentTrace()?.warn(`[SyncEngine] Failed to create remote link on Jira ${jiraKey}: ${err.message}`);
       warnings.push(`Creating the remote link on Jira ${jiraKey} failed: ${classifySyncError(err).sanitizedMessage}`);
     }
   }

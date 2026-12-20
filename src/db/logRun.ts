@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import { AsyncLocalStorage } from 'node:async_hooks';
+import { currentTrace } from '../services/trace/traceContext.js';
 
 /**
  * A run is the processing of one record: one queue job, one manual sync, one migration item.
@@ -38,5 +39,7 @@ export function currentLogRun(): LogRun | undefined {
 export function stampRunRuleVersion(db: { currentRuleVersion?(integrationId: string): number | null }, integrationId: string): void {
   const run = storage.getStore();
   // `?.`: the handler suites' stand-in databases do not have it.
-  if (run) run.ruleVersion = db.currentRuleVersion?.(integrationId) ?? undefined;
+  const version = db.currentRuleVersion?.(integrationId) ?? undefined;
+  if (run) run.ruleVersion = version;
+  currentTrace()?.setMeta({ integrationId, ruleVersion: version });
 }

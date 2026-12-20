@@ -1,5 +1,5 @@
 import crypto from 'node:crypto';
-import { AppDatabase, QUEUE_PRIORITY, RATE_LIMIT_DEFERRAL_REASON, type ClaimFairness, type RunningJob } from '../../db/database.js';
+import { AppDatabase, QUEUE_PRIORITY, QUEUE_TIERS, RATE_LIMIT_DEFERRAL_REASON, type ClaimFairness, type RunningJob } from '../../db/database.js';
 import type { IntegrationRule, QueueJob, SyncLink } from '../../types/index.js';
 import { SyncEngine } from '../sync/syncEngine.js';
 import { AlertService } from '../notifications/alertService.js';
@@ -9,6 +9,7 @@ import { RecordBusyError } from '../sync/handlerSteps.js';
 import { serializeErrorSafely } from '../http/logSafety.js';
 import { MAX_RATE_LIMIT_PAUSE_SEC, RateLimitPause, applyRateLimit, parkPausedJobs, rateLimitedConnections } from './rateLimitPause.js';
 import { connectionIdsOf, isSyncJob, rateLimitedConnectionIds, ruleConnectionProblem } from './queueGates.js';
+import { runTraced, type TraceMeta, type TraceSession, type TraceSink } from '../trace/traceContext.js';
 
 /**
  * Outage-class errors (gateway outages, network failures) are expected to last
@@ -46,6 +47,32 @@ export interface QueueWorkerOptions {
   isPaused?: () => boolean;
   /** Jobs run at once, each in its own slot (1–10; default 1, the server passes `QUEUE_CONCURRENCY`). */
   concurrency?: number;
+  /** Where the debug trace of each job execution goes (Project Pitfalls §48); none: nothing is traced. */
+  traceSink?: TraceSink;
+}
+
+const TRACE_TRIGGER: Record<QueueJob['type'], string> = { POLL_SYNC: 'POLLING', MANUAL_SYNC: 'MANUAL', RESYNC_LINK: 'RESYNC' };
+
+/** The trace identity of one job execution, read from its payload (never throws on a malformed one). */
+function jobTraceMeta(job: QueueJob): TraceMeta {
+  const payload = job.payload && typeof job.payload === 'object' ? job.payload as Record<string, unknown> : {};
+  const direction = payload.direction === 'JIRA_TO_FRESH' || payload.direction === 'FRESH_TO_JIRA' ? payload.direction : undefined;
+  const freshId = Number(payload.freshTicketId);
+  return {
+    kind: 'RUN',
+    runId: job.id,
+    jobAttempt: job.attempts,
+    integrationId: typeof payload.integrationId === 'string' ? payload.integrationId : undefined,
+    direction,
+    triggerSource: TRACE_TRIGGER[job.type] ?? job.type,
+    jiraKey: typeof payload.jiraKey === 'string' && payload.jiraKey ? payload.jiraKey : undefined,
+    freshId: Number.isSafeInteger(freshId) && freshId > 0 ? freshId : undefined
+  };
+}
+
+/** The tier name of a claimed job's priority (`QUEUE_PRIORITY`). */
+function tierName(priority: number | undefined): string {
+  return QUEUE_TIERS.find(tier => QUEUE_PRIORITY[tier] === priority) ?? String(priority ?? 'unknown');
 }
 
 /** One job at a time: the timer of its next claim, or the run in progress. */
@@ -86,6 +113,7 @@ export class QueueWorker {
   private readonly terminate: () => void;
   private readonly isPaused: () => boolean;
   private readonly outcomes = new Map<string, number>();
+  private readonly traceSink: TraceSink | undefined;
   private watchdogStopped: Promise<void>;
   private signalWatchdogStopped!: () => void;
 
@@ -106,6 +134,7 @@ export class QueueWorker {
     if (!Number.isFinite(this.jobTimeoutMs) || this.jobTimeoutMs <= 0) throw new RangeError('jobTimeoutMs must be positive and finite');
     this.terminate = options.terminate ?? (() => process.exit(1));
     this.isPaused = options.isPaused ?? (() => false);
+    this.traceSink = options.traceSink;
     this.concurrency = options.concurrency ?? 1;
     if (!Number.isInteger(this.concurrency) || this.concurrency < MIN_QUEUE_CONCURRENCY || this.concurrency > MAX_QUEUE_CONCURRENCY) {
       throw new RangeError(`concurrency must be an integer from ${MIN_QUEUE_CONCURRENCY} to ${MAX_QUEUE_CONCURRENCY}`);
@@ -226,10 +255,30 @@ export class QueueWorker {
     }
   }
 
-  private async runJob(job: QueueJob): Promise<boolean> {
+  /**
+   * Runs a claimed job in its own debug trace (a root: never the session of the slot's async context). Entered here, so
+   * the slot's timers (arm, runSlot) stay outside every session.
+   */
+  private runJob(job: QueueJob): Promise<boolean> {
+    return runTraced(this.traceSink, jobTraceMeta(job), trace => this.executeJob(job, trace),
+      error => ({ outcome: 'FAILED', reason: classifySyncError(error).sanitizedMessage }));
+  }
+
+  private async executeJob(job: QueueJob, trace: TraceSession | undefined): Promise<boolean> {
+    if (trace) {
+      trace.info(`Job ${job.id} claimed: ${job.type}, tier ${tierName(job.priority)}, attempt ${job.attempts} of ${job.maxAttempts}`, {
+        jobId: job.id, type: job.type, tier: tierName(job.priority), attempt: job.attempts, maxAttempts: job.maxAttempts,
+        dedupKey: job.dedupKey ?? null, scheduledAt: job.scheduledAt ?? null, previousError: job.lastError ?? null, payload: job.payload
+      });
+    }
     let timedOut = false;
     const watchdog = setTimeout(() => {
       timedOut = true;
+      // Recorded before terminate(), which ends the process (its exit flush would call the job INTERRUPTED).
+      if (trace) {
+        trace.error(`Job watchdog timeout: the job ran longer than ${Math.round(this.jobTimeoutMs / 1000)} s; the worker is terminated`);
+        trace.flush('TIMEOUT', 'Job watchdog timeout');
+      }
       // Each slot has its own watchdog; the first trip stops the worker and the process.
       if (this.unhealthy) return;
       this.unhealthy = true;
@@ -246,6 +295,10 @@ export class QueueWorker {
     let rule: IntegrationRule | null = null;
     try {
       rule = job.payload?.integrationId ? this.db.getIntegration(job.payload.integrationId) : null;
+      if (trace) {
+        if (rule) trace.info(`Rule "${rule.name ?? rule.id}" (${rule.enabled ? 'enabled' : 'disabled'}, ${rule.direction})`);
+        else trace.info('Rule not found');
+      }
       // Fixed by the operator, not by retrying: wait without consuming an attempt, like a schedule deferral, and go
       // straight on to other jobs (this one is not due again for 60 s), so a broken rule's backlog cannot idle the worker.
       const missingConnection = this.missingConnectionReason(job, rule);
@@ -253,6 +306,10 @@ export class QueueWorker {
         clearTimeout(watchdog);
         this.db.postponeJob(job.id, new Date(Date.now() + MISSING_CONNECTION_DELAY_MS), missingConnection, 'CONNECTION');
         this.countOutcome(job.type, 'deferred');
+        if (trace) {
+          trace.info(`Deferred without using an attempt: ${missingConnection}; the job waits ${MISSING_CONNECTION_DELAY_MS / 1000} s`);
+          trace.end('DEFERRED', missingConnection);
+        }
         return true;
       }
 
@@ -261,9 +318,23 @@ export class QueueWorker {
       const held = isSyncJob(job) ? rateLimitedConnectionIds(this.rateLimitPause, rule) : [];
       if (held.length) {
         clearTimeout(watchdog);
-        this.db.postponeJob(job.id, new Date(Math.max(...held.map(id => this.rateLimitPause.until(id)))), RATE_LIMIT_DEFERRAL_REASON, 'RATE_LIMIT');
-        parkPausedJobs(this.rateLimitPause, this.db, held);
+        const until = new Date(Math.max(...held.map(id => this.rateLimitPause.until(id))));
+        this.db.postponeJob(job.id, until, RATE_LIMIT_DEFERRAL_REASON, 'RATE_LIMIT');
+        // Counted through the same database call, only when tracing.
+        let parked = 0;
+        parkPausedJobs(this.rateLimitPause, trace ? {
+          parkQueueJobsForConnections: (ids: string[], runAt: Date) => {
+            const count = this.db.parkQueueJobsForConnections(ids, runAt);
+            parked += count;
+            return count;
+          }
+        } : this.db, held);
         this.countOutcome(job.type, 'deferred');
+        if (trace) {
+          trace.info(`Deferred without using an attempt: the site is paused after a provider rate limit until ${until.toISOString()}`,
+            { connectionIds: held, until: until.toISOString(), parkedJobs: parked });
+          trace.end('DEFERRED', RATE_LIMIT_DEFERRAL_REASON);
+        }
         return true;
       }
 
@@ -312,6 +383,8 @@ export class QueueWorker {
           console.warn(`Could not verify the records of link ${synced.id}; it stays marked as missing`, serializeErrorSafely(err));
         }
         if (timedOut) return false;
+        trace?.info(`Link ${synced.id} is marked as missing a record: ${readable ? 'both records are readable' : 'its records are not both readable'}`
+          + (readable && this.lastNotFound.get(synced.id) !== notFoundBefore ? '; a newer not-found error keeps the mark' : ''));
         if (readable && this.lastNotFound.get(synced.id) === notFoundBefore) {
           this.db.setSyncLinkMissingRemote(synced.id, null);
           this.lastNotFound.delete(synced.id);
@@ -320,12 +393,18 @@ export class QueueWorker {
       clearTimeout(watchdog);
       this.db.completeJob(job.id);
       this.countOutcome(job.type, 'completed');
+      // No end(): the handler's own view (no change, skipped) stands, else the trace ends SUCCESS.
+      trace?.info('Job completed');
     } catch (err: any) {
       if (timedOut) return false;
       clearTimeout(watchdog);
       if (err instanceof ScheduleDeferredError) {
         this.db.postponeJob(job.id, err.nextAvailable, err.message, 'SCHEDULE');
         this.countOutcome(job.type, 'deferred');
+        if (trace) {
+          trace.info(`Deferred without using an attempt: ${err.message}; next available ${err.nextAvailable.toISOString()}`);
+          trace.end('DEFERRED', err.message);
+        }
         return false;
       }
       // Another run holds the record, or wrote it while this run read it: wait for it without consuming an attempt (only
@@ -346,8 +425,14 @@ export class QueueWorker {
           wait.waitedMs += delayMs;
           this.db.postponeJob(job.id, new Date(now + delayMs), 'Waiting for another sync of the same record', 'RECORD_BUSY');
           this.countOutcome(job.type, 'deferred');
+          if (trace) {
+            trace.info(`Deferred without using an attempt: ${err.message}; consecutive wait ${wait.count}, waiting ${Math.round(delayMs / 1000)} s`,
+              { lockKey: err.lockKey, consecutiveWaits: wait.count, delayMs, totalWaitMs: wait.waitedMs, nextRun: new Date(now + delayMs).toISOString() });
+            trace.end('DEFERRED', 'Waiting for another sync of the same record');
+          }
           return true;
         }
+        trace?.warn(`The record stayed busy for ${Math.round(wait.waitedMs / 1000)} s in ${wait.count} waits, longer than any run lasts: the job takes the retry path`);
       }
 
       const classification = classifySyncError(err);
@@ -362,6 +447,11 @@ export class QueueWorker {
         this.db.postponeJob(job.id, new Date(until), errorMsg, 'RATE_LIMIT');
         this.countOutcome(job.type, 'deferred');
         console.warn(`Queue job ${job.id} postponed ${pauseSec}s after a provider rate limit${connectionIds.length ? ` on connection ${connectionIds.join(', ')}` : ''}`);
+        if (trace) {
+          trace.info(`Deferred without using an attempt: provider rate limit, paused ${pauseSec} s`,
+            { connectionIds, pauseSec, classifierDelaySec: classification.retryDelaySec ?? null, until: new Date(until).toISOString(), error: errorMsg });
+          trace.end('DEFERRED', 'Provider rate limit');
+        }
         return true;
       }
       const maxAttempts = OUTAGE_CATEGORIES.has(classification.category)
@@ -377,6 +467,10 @@ export class QueueWorker {
         // Fail immediately without wasting attempts or clogging the queue.
         this.db.failJob(job.id, errorMsg);
         this.countOutcome(job.type, 'failed');
+        if (trace) {
+          trace.error(`Job failed: ${classification.category}, no retry (fatal)`, { category: classification.category, error: errorMsg, attempt: job.attempts });
+          trace.end('FAILED', errorMsg);
+        }
 
         // A deleted record keeps failing on every sweep: mark the pair once, then stay quiet.
         if (classification.category === 'NOT_FOUND') {
@@ -414,6 +508,13 @@ export class QueueWorker {
         const delaySec = Math.max(classification.retryDelaySec ?? 0, backoffSec);
         this.db.failJob(job.id, errorMsg, delaySec, maxAttempts);
         this.countOutcome(job.type, 'retried');
+        if (trace) {
+          trace.warn(`Attempt ${job.attempts} of ${maxAttempts} failed (${classification.category}); retry in ${delaySec} s`, {
+            category: classification.category, error: errorMsg, attempt: job.attempts, maxAttempts, jobMaxAttempts: job.maxAttempts,
+            classifierDelaySec: classification.retryDelaySec ?? null, backoffSec, delaySec, nextRun: new Date(Date.now() + delaySec * 1000).toISOString()
+          });
+          trace.end('RETRY', errorMsg);
+        }
 
         // Credentials need operator action, so report the first auth rejection instead of waiting for exhaustion.
         if (classification.category === 'AUTH' && !isAuthErrorMessage(job.lastError)) {
@@ -431,6 +532,11 @@ export class QueueWorker {
         // Exhausted attempts
         this.db.failJob(job.id, errorMsg);
         this.countOutcome(job.type, 'failed');
+        if (trace) {
+          trace.error(`Job failed: ${classification.category}, all ${maxAttempts} attempts used`,
+            { category: classification.category, error: errorMsg, attempt: job.attempts, maxAttempts, jobMaxAttempts: job.maxAttempts });
+          trace.end('FAILED', errorMsg);
+        }
 
         // Alert on permanent failure
         await this.alertService.sendFailureAlert({
