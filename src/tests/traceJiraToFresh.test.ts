@@ -221,9 +221,10 @@ test('a Jira field mapped into a credential-named Freshworks field shows its val
       { freshField: 'cf_temporary_password', jiraField: 'customfield_200', current: '[redacted]', why: 'value changed', rule: 'empty baseline' });
     assert.equal(lineOf(trace, 'Field customfield_200 → cf_temporary_password: written "[redacted]"')?.level, 'DEBUG');
     assert.deepEqual(dataOf(lineOf(trace, 'Baseline after the Freshworks write')).fields.cf_temporary_password, { value: '[redacted]', from: 'readback' });
-    // Only the source dump of the Jira issue, redacted by key (a Jira field id is no credential name), still shows it.
+    // The source dump too: the value of a Jira field id mapped from a credential-named field is registered as secret
+    // before the dump (TraceSession.addSecretValues), although the key-based redaction cannot see its name.
     const leaking = linesOf(trace).filter(line => /hunter2/i.test(JSON.stringify(line))).map(line => line.msg);
-    assert.deepEqual(leaking, ['Source record as read']);
+    assert.deepEqual(leaking, []);
   } finally { s.db.close(); }
 });
 
@@ -436,4 +437,23 @@ test('tracing changes nothing: the same create and update with and without a ses
     traced.db.close();
     plain.db.close();
   }
+});
+
+test('a credential-named Jira field mapped into the Freshworks subject leaks into no line of a create or an update', async () => {
+  const s = createSyncScenario('freshservice', 'Incident');
+  s.db.saveIntegration({ ...s.rule, ...s.ids, fieldMappings: [...s.rule.fieldMappings, { jiraField: 'temporary_password', freshField: 'subject', direction: 'JIRA_TO_FRESH' }] });
+  const { traces, sink } = collector();
+  try {
+    s.issue.fields.temporary_password = 'HiddenExample1';
+    await run(s, sink);
+    s.issue.fields.temporary_password = 'HiddenExample2';
+    s.issue.fields.updated = '2026-01-02T00:00:00.000Z';
+    await run(s, sink);
+    assert.equal(traces.length, 2);
+    assert.equal(s.ticket.subject, 'HiddenExample2', 'the value itself is synced');
+    for (const trace of traces) {
+      const leaks = linesOf(trace).filter(line => /hiddenexample/i.test(JSON.stringify(line))).map(line => line.msg);
+      assert.deepEqual(leaks, [], trace.outcome);
+    }
+  } finally { s.db.close(); }
 });

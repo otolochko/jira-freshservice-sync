@@ -271,8 +271,8 @@ export async function resolveFreshToJiraValues(
       trace.debug(`Jira status, priority and assignee: ${owned.length ? `${owned.join(', ')} from a field mapping, ` : ''}the rest resolved from the Freshworks ticket`, {
         ownedByFieldMapping: owned,
         targetJiraStatus: { value: shownAs(integration, 'status', targetJiraStatus) ?? null, via: statusMapping ? 'field mapping' : explainFreshStatusToJira(rawStatus, integration).via },
-        priority: { value: traceValue(targetJiraPriority) ?? null, via: priorityMapping ? 'field mapping' : explainFreshPriorityToJira(rawPriority, integration).via },
-        assignee: { value: traceValue(targetJiraAssignee) ?? null, via: assigneeMapping ? 'field mapping' : 'Freshworks responder' }
+        priority: { value: shownAs(integration, 'priority', targetJiraPriority) ?? null, via: priorityMapping ? 'field mapping' : explainFreshPriorityToJira(rawPriority, integration).via },
+        assignee: { value: shownAs(integration, 'assignee', targetJiraAssignee) ?? null, via: assigneeMapping ? 'field mapping' : 'Freshworks responder' }
       });
     } catch { /* never throw from tracing */ }
   }

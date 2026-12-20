@@ -480,3 +480,19 @@ test('count and phase after the flush do nothing and never throw', async () => {
   assert.equal(traces.length, 1);
   assert.equal(traces[0].lineCount, 0);
 });
+
+test('addSecretValues redacts registered values in later messages, data, keys and the reason, case-insensitively', async () => {
+  const { traces, sink } = collector();
+  await runTraced(sink, RUN, async session => {
+    session?.info('before: HiddenExample1 is still shown');
+    session?.addSecretValues(['HiddenExample1', { value: 'Opt-Secret', name: 'Opt-Secret' }, 'abc', 42]);
+    session?.info('Freshworks value "HiddenExample1" → no Jira account', { raw: 'x hiddenexample1 y', HiddenExample1: 'as a key', list: ['OPT-SECRET'], short: 'abc' });
+    session?.end('FAILED', 'Transition to "HiddenExample1" is not available');
+  });
+  const [trace] = traces;
+  const lines = linesOf(trace);
+  assert.equal(lines[0].msg, 'before: HiddenExample1 is still shown', 'a line written before the registration is not changed');
+  assert.equal(lines[1].msg, 'Freshworks value "[redacted]" → no Jira account');
+  assert.deepEqual(lines[1].data, { raw: 'x [redacted] y', '[redacted]': 'as a key', list: ['[redacted]'], short: 'abc' });
+  assert.equal(trace.reason, 'Transition to "[redacted]" is not available');
+});

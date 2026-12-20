@@ -300,3 +300,15 @@ test('a candidate is sanitized before it is cut for the message, so a signed par
   const lines = await traced(() => traceTriggerFilters(data, nodes, rule, false, false));
   assert.doesNotMatch(JSON.stringify(lines), /a1b2c3d4a1b2/);
 });
+
+for (const field of ['CUSTOMFIELD_200', 'fields.customfield_200.value', 'customfield_200.value']) {
+  test(`a condition on ${field}, mapped from a credential-named field, redacts its values whatever path and case it uses`, async () => {
+    const mapped = { ...rule, fieldMappings: [{ jiraField: 'customfield_200', freshField: 'cf_temporary_password', direction: 'BIDIRECTIONAL' }] } as unknown as IntegrationRule;
+    const data = issue({ customfield_200: { value: 'HiddenExample1', id: '10001' } });
+    const nodes = [cond(field, 'EQUALS', 'hiddenexample-other')];
+    const matched = matchesTriggerFilters(data, nodes, mapped, false);
+    const lines = await traced(() => traceTriggerFilters(data, nodes, mapped, false, matched));
+    assert.ok(lines.some(line => line.msg.startsWith(`Condition ${field}`)));
+    assert.doesNotMatch(JSON.stringify(lines), /hiddenexample/i);
+  });
+}

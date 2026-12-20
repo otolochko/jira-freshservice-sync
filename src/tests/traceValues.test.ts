@@ -35,14 +35,17 @@ test('describeTextDifference names hashes, the first differing offset and a wind
   assert.equal(describeTextDifference('abc', 'abcd').offset, 3);
 });
 
-test('isSecretFieldName decides by the whole name or its last dotted segment, as the key-based redaction does', () => {
+test('isSecretFieldName decides by the whole name or any dotted segment, as the key-based redaction decides a key', () => {
   for (const name of ['cf_temporary_password', 'custom_fields.cf_temporary_password', 'customFields.cf_api_token', 'password', 'clientSecret']) {
     assert.equal(isSecretFieldName(name), true, name);
   }
   // Only the last segment is a credential name: `token` is one, a name merely ending in `token` is not.
   assert.equal(isSecretFieldName('customFields.token'), true);
   assert.equal(isSecretFieldName('fieldstoken'), false);
-  for (const name of ['summary', 'customfield_10050', 'nextPageToken', 'customFields.nextPageToken', 'hasPassword.count', '', undefined]) {
+  // A path through a credential-named field names it: `custom_fields.cf_temporary_password.value`, `hasPassword.count`.
+  assert.equal(isSecretFieldName('custom_fields.cf_temporary_password.value'), true);
+  assert.equal(isSecretFieldName('hasPassword.count'), true);
+  for (const name of ['summary', 'customfield_10050', 'nextPageToken', 'customFields.nextPageToken', 'fields.customfield_200.value', '', undefined]) {
     assert.equal(isSecretFieldName(name), false, String(name));
   }
 });

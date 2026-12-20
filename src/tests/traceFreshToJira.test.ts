@@ -429,8 +429,10 @@ test('a field with a credential name shows its value as [redacted] in every line
     assert.equal(refused.outcome, 'NO_CHANGE');
     assert.deepEqual(dataOf(lineOf(refused, /^Field update decision: /)).excluded,
       [{ field: 'customfield_200', reason: 'the Jira field does not accept the value ([redacted])' }]);
-    // Only the Activity log entry keeps the reason as the handler records it (Project Pitfalls §48, known remainders).
-    assert.deepEqual(linesOf(refused).filter(line => /hunter2/i.test(JSON.stringify(line))).map(line => line.msg.slice(0, 12)), ['[sync log] U']);
+    // The Activity log entry keeps the reason as the handler records it; its [sync log] line redacts the value read
+    // from the ticket (TraceSession.addSecretValues).
+    assert.deepEqual(linesOf(refused).filter(line => /hunter2/i.test(JSON.stringify(line))).map(line => line.msg.slice(0, 12)), []);
+    assert.match(lineOf(refused, /^\[sync log\] UPDATE_ISSUE SKIPPED/)!.msg, /\[redacted\]/);
   } finally { f.s.db.close(); }
 });
 
@@ -488,6 +490,25 @@ test('a reordered multi-select is listed by the checksum line as the change dete
     assert.ok(lineOf(updated, 'Change detection: customfield_200 changed'), 'the run writes the reordered list');
   } finally { f.s.db.close(); }
 });
+
+for (const jiraField of ['title', 'fields.title', 'priority', 'assignee', 'status']) {
+  test(`a credential-named field mapped into the Jira ${jiraField} leaks into no line of a create or an update`, async () => {
+    const f = scenario({ fieldMappings: [{ jiraField, freshField: 'cf_temporary_password', direction: 'FRESH_TO_JIRA' }] });
+    try {
+      f.s.ticket = { ...f.s.ticket, custom_fields: { cf_temporary_password: 'HiddenExample1' } };
+      const created = await f.traced().catch(() => undefined);
+      f.editTicket({ custom_fields: { cf_temporary_password: 'HiddenExample2' } });
+      const updated = await f.traced().catch(() => undefined);
+      const traces = [created, updated].filter((trace): trace is FinishedTrace => trace !== undefined);
+      assert.ok(traces.length > 0);
+      for (const trace of traces) {
+        const leaks = linesOf(trace).filter(line => /hiddenexample/i.test(JSON.stringify(line))).map(line => line.msg);
+        assert.deepEqual(leaks, [], `${jiraField}: ${trace.outcome}`);
+        assert.doesNotMatch(trace.reason ?? '', /hiddenexample/i);
+      }
+    } finally { f.s.db.close(); }
+  });
+}
 
 test('a traced run writes the same Jira payloads, link rows and sync log messages as an untraced one', async () => {
   const outcomes = [];

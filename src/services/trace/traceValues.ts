@@ -70,13 +70,14 @@ export function traceValue(value: unknown, depth = 0): unknown {
 
 /**
  * Whether a field name (`cf_temporary_password`, `customFields.cf_api_token`) is a credential name as the sanitizer's
- * key-based redaction decides it (`isSecretKey`), by the whole name or its last dotted segment. For decision lines that
+ * key-based redaction decides it (`isSecretKey`), by the whole name or any of its dotted segments. For decision lines that
  * show a field's value under a neutral key or in their text. Never throws.
  */
 export function isSecretFieldName(field: string | undefined): boolean {
   try {
     if (!field) return false;
-    return isSecretKey(field) || isSecretKey(field.slice(field.lastIndexOf('.') + 1));
+    // Any segment of a path: `custom_fields.cf_temporary_password.value` names the secret field in its middle.
+    return isSecretKey(field) || field.split('.').some(segment => segment !== '' && isSecretKey(segment));
   } catch {
     return false;
   }
@@ -97,19 +98,32 @@ export function traceFieldValue(field: string | undefined, value: unknown): unkn
   return traceValue(value);
 }
 
+/** Names of one text field in either product and in a mapping: the Jira summary, its `title` alias, the Freshworks subject. */
+const TITLE_ALIASES = new Set(['summary', 'title', 'subject']);
+
+/**
+ * The field a name refers to, as {@link traceFieldName} compares names: without the `customFields.`, `fields.` or
+ * `custom_fields.` prefix, without a property path (`fields.customfield_200.value`, `status.name`), in lower case
+ * (filters and the case-insensitive field lookup accept `CUSTOMFIELD_200`), and `summary` for `title` and `subject`.
+ */
+function canonicalFieldName(name: string): string {
+  const root = String(name ?? '').trim().replace(/^(?:customFields|fields|custom_fields)\./i, '').split('.')[0].toLowerCase();
+  return TITLE_ALIASES.has(root) ? 'summary' : root;
+}
+
 /**
  * The name that decides whether a decision line redacts a field's value: `field` itself when it is a credential name,
- * else the credential name of a field mapping either side of which names `field` (without `customFields.`, `fields.`
- * or `custom_fields.`), so a Jira field id such as `customfield_10050` mapped from `cf_temporary_password` is redacted
- * too; else `field`. Never throws.
+ * else the credential name of a field mapping either side of which names the same field ({@link canonicalFieldName}:
+ * prefixes, property paths, case and the `title`/`summary`/`subject` aliases do not matter), so a Jira field id such
+ * as `customfield_10050`, or the summary, mapped from `cf_temporary_password` is redacted too; else `field`. Never
+ * throws.
  */
-export function traceFieldName(field: string, mappings: readonly FieldMapping[] = []): string {
+export function traceFieldName(field: string, mappings: readonly FieldMapping[] | undefined = []): string {
   try {
     if (isSecretFieldName(field)) return field;
-    const bare = (name: string) => name.replace(/^(?:customFields|fields|custom_fields)\./, '');
-    const key = bare(field);
-    for (const mapping of mappings) {
-      if (bare(mapping.jiraField) !== key && bare(mapping.freshField) !== key) continue;
+    const key = canonicalFieldName(field);
+    for (const mapping of mappings ?? []) {
+      if (canonicalFieldName(mapping.jiraField) !== key && canonicalFieldName(mapping.freshField) !== key) continue;
       if (isSecretFieldName(mapping.freshField)) return mapping.freshField;
       if (isSecretFieldName(mapping.jiraField)) return mapping.jiraField;
     }

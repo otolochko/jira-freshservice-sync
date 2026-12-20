@@ -106,6 +106,11 @@ function oneLine(text: string, max: number): string {
   return flat.length > max ? `${flat.slice(0, max)}…` : flat;
 }
 
+/** A registered secret value shorter than this is not redacted by value: it would match ordinary words and numbers. */
+export const TRACE_SECRET_VALUE_MIN = 4;
+/** At most this many secret values per session (a record holds a few). */
+const TRACE_SECRET_VALUES_MAX = 200;
+
 /** Tighter caps tried in turn when a line's data does not fit `TRACE_LINE_DATA_MAX` with the default ones. */
 const TIGHTER_CAPS: readonly TraceDataCaps[] = [{ string: 1024, items: 20, keys: 50 }, { string: 256, items: 5, keys: 20 }];
 
@@ -114,14 +119,14 @@ const TIGHTER_CAPS: readonly TraceDataCaps[] = [{ string: 1024, items: 20, keys:
  * tighter caps, so a stored line is always structured JSON (the store re-sanitizes it structurally), never a slice of
  * serialized JSON. Never throws.
  */
-function serializeData(data: unknown): string | undefined {
+function serializeData(data: unknown, redact?: (text: string) => string): string | undefined {
   if (data === undefined) return undefined;
   try {
-    let json = JSON.stringify(sanitizeTraceData(data));
+    let json = JSON.stringify(sanitizeTraceData(data, undefined, redact));
     if (json === undefined) return undefined;
     for (const caps of TIGHTER_CAPS) {
       if (json.length <= TRACE_LINE_DATA_MAX) return json;
-      json = JSON.stringify(sanitizeTraceData(data, caps)) ?? '';
+      json = JSON.stringify(sanitizeTraceData(data, caps, redact)) ?? '';
     }
     if (json.length <= TRACE_LINE_DATA_MAX) return json;
     return JSON.stringify({ _truncated: true, length: json.length });
@@ -159,6 +164,10 @@ export class TraceSession {
   private counters = new Map<string, number>();
   /** Phases of the execution (`phase`): each lasts until the next one or the flush. */
   private phases: Array<{ name: string; start: number }> = [];
+  /** Values of fields with credential names this execution read (`addSecretValues`). */
+  private secretValues = new Set<string>();
+  /** One case-insensitive pattern of {@link secretValues}, longest first; rebuilt when a value is added. */
+  private secretPattern: RegExp | undefined;
 
   constructor(private readonly sink: TraceSink, meta: TraceMeta) {
     this.meta = { ...meta };
@@ -226,6 +235,49 @@ export class TraceSession {
   }
 
   /**
+   * Registers values of fields whose name is a credential name (or that a field mapping fills from one), read from a
+   * record of this execution: every later line, its data, its keys and the reason have each occurrence replaced by
+   * `[redacted]`, case-insensitively (filters compare lower case), wherever a decision line repeats the value under
+   * another name (a Jira system field, an alias, a transition target, a message). Strings and numbers count, also in
+   * lists and in `value`/`name` of option objects; shorter than {@link TRACE_SECRET_VALUE_MIN} characters they do not.
+   * Lines written before the registration are not changed. Never throws.
+   */
+  addSecretValues(value: unknown): void {
+    if (this.closed) return;
+    try {
+      const before = this.secretValues.size;
+      const add = (item: unknown, depth: number): void => {
+        if (this.secretValues.size >= TRACE_SECRET_VALUES_MAX || depth > 3 || item === null || item === undefined) return;
+        if (typeof item === 'string' || typeof item === 'number') {
+          const text = String(item).trim();
+          if (text.length >= TRACE_SECRET_VALUE_MIN && text !== '[redacted]') this.secretValues.add(text);
+          return;
+        }
+        if (Array.isArray(item)) { item.slice(0, 50).forEach(entry => add(entry, depth + 1)); return; }
+        if (typeof item === 'object') {
+          const record = item as Record<string, unknown>;
+          add(record.value, depth + 1);
+          add(record.name, depth + 1);
+        }
+      };
+      add(value, 0);
+      if (this.secretValues.size !== before) {
+        const escaped = [...this.secretValues].sort((a, b) => b.length - a.length).map(text => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
+        this.secretPattern = new RegExp(escaped.join('|'), 'gi');
+      }
+    } catch (error) {
+      warnOnce('secret value registration failed', error);
+    }
+  }
+
+  /** `text` with every registered secret value replaced; the text itself when there is none. */
+  private redactSecrets = (text: string): string => {
+    if (!this.secretPattern) return text;
+    this.secretPattern.lastIndex = 0;
+    return text.replace(this.secretPattern, '[redacted]');
+  };
+
+  /**
    * Adds `n` to a counter of the summary line written at the flush, which always survives the size budget. Keys are
    * dotted, grouped by their first segment in the summary text: `http.jira.2xx`, `remoteWrites`, `fields.written`,
    * `syncLogs.UPDATE_TICKET SUCCESS`.
@@ -278,9 +330,11 @@ export class TraceSession {
   private line(level: TraceLevel, msg: string, data?: unknown): void {
     if (this.closed) return;
     try {
-      const json = serializeData(data);
+      const redact = this.secretPattern ? this.redactSecrets : undefined;
+      const json = serializeData(data, redact);
       if (this.markerSeq === undefined && this.headBytes >= TRACE_HEAD_BUDGET) this.markerSeq = ++this.seq;
-      const text = `{"seq":${++this.seq},"t":${Date.now()},"level":"${level}","msg":${JSON.stringify(oneLine(sanitizeTraceText(oneLine(String(msg), Number.MAX_SAFE_INTEGER)), TRACE_MSG_MAX))}${json === undefined ? '' : `,"data":${json}`}}`;
+      const flat = oneLine(String(msg), Number.MAX_SAFE_INTEGER);
+      const text = `{"seq":${++this.seq},"t":${Date.now()},"level":"${level}","msg":${JSON.stringify(oneLine(sanitizeTraceText(redact ? redact(flat) : flat), TRACE_MSG_MAX))}${json === undefined ? '' : `,"data":${json}`}}`;
       if (level === 'WARN' || level === 'ERROR') this.alerted = true;
       this.push({ text, level });
     } catch (error) {
@@ -357,7 +411,7 @@ export class TraceSession {
         outcome,
         // Flattened (not cut) first: a header name and its value on separate lines must meet before the sanitizer runs,
         // and a cut could leave half a credential unmatched.
-        reason: reason ? oneLine(sanitizeTraceText(oneLine(reason, Number.MAX_SAFE_INTEGER)), 500) : null,
+        reason: reason ? oneLine(sanitizeTraceText(this.redactSecrets(oneLine(reason, Number.MAX_SAFE_INTEGER))), 500) : null,
         failed,
         startedAt: this.startedAt,
         durationMs: Date.now() - this.startedAt,
@@ -379,6 +433,8 @@ export class TraceSession {
       this.records = new Set();
       this.counters = new Map();
       this.phases = [];
+      this.secretValues = new Set();
+      this.secretPattern = undefined;
     }
   }
 

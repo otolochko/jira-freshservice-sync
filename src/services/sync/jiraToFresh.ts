@@ -5,7 +5,7 @@ import { adfToHtml, normalizeDescription, stripCreationMarkersHtml } from '../ji
 import type { FieldMapping, FreshTicket, IntegrationRule, JiraSyncEvent, SyncLink } from '../../types/index.js';
 import { ScheduleDeferredError } from './scheduleHelper.js';
 import { stampRunRuleVersion } from '../../db/logRun.js';
-import { acquireRecordLocks, assertWithinSchedule, cleanupCreationMarker, RecordBusyError, reportDiagnostic, skipSameSiteRecord, traceDetail, traceFieldDifference, traceHandlerStart, traceJiraSource, traceLink, traceRunFailure, writeLinkArtifacts } from './handlerSteps.js';
+import { acquireRecordLocks, assertWithinSchedule, cleanupCreationMarker, RecordBusyError, reportDiagnostic, ruleMappingsForTrace, skipSameSiteRecord, traceDetail, traceFieldDifference, traceHandlerStart, traceJiraSource, traceLink, traceRunFailure, writeLinkArtifacts } from './handlerSteps.js';
 import { buildJiraToFreshCreateInput, freshCreateWorkspace, freshUpdateWritesType, jiraToFreshUpdateSubject, preflightFreshCreatePayload, resolveJiraToFreshValues, startFreshDatesAtLocalMidnight } from './ruleMapping.js';
 import { createWithRecovery, findFreshCreationMarker, needsCreationRecoveryReview, guardPendingCreationTarget, CREATION_RECOVERY_REVIEW_MESSAGE } from './creationRecovery.js';
 import { classifyFreshField } from './fieldMapping.js';
@@ -102,7 +102,7 @@ export async function handleJiraEvent(ctx: SyncHandlerContext, event: JiraSyncEv
     traceReturnedKey(event.issue?.key, issue.key);
   }
   if (!issue.fields) throw new Error(`Jira issue ${issue.key} has no fields`);
-  traceJiraSource(issue, fetchedIssue);
+  traceJiraSource(issue, fetchedIssue, ruleMappingsForTrace(ctx, event.integrationId));
 
   // Check if this is a SUBTASK
   if (issue.fields?.issuetype?.subtask === true && issue.fields?.parent?.key) {
@@ -168,7 +168,7 @@ export async function handleJiraEvent(ctx: SyncHandlerContext, event: JiraSyncEv
     const issueTypeName = issue.fields?.issuetype?.name;
 
     const link = ctx.db.getSyncLinkByJiraKey(jiraConnectionId, jiraKey);
-    traceLink(link);
+    traceLink(link, ruleMappingsForTrace(ctx, link?.integrationId ?? event.integrationId));
     let integration: IntegrationRule | null = null;
 
     if (link) {
@@ -274,7 +274,7 @@ export async function handleJiraEvent(ctx: SyncHandlerContext, event: JiraSyncEv
       issue = await jiraClient.getIssue(issue.key);
       traceReturnedKey(jiraKey, issue.key);
       if (!issue.fields) throw new Error(`Jira issue ${jiraKey} has no fields`);
-      traceJiraSource(issue, true);
+      traceJiraSource(issue, true, ruleMappingsForTrace(ctx, integration.id));
     }
 
     // This run completes a Freshworks creation that was already sent and recovered (JFSHD-98): the issue passed the

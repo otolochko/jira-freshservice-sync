@@ -3,7 +3,7 @@ import { adfToHtml, descriptionToAdf, normalizeDescription, stripCreationMarkers
 import type { EntityFieldSnapshot, FieldMapping, IntegrationRule, FreshSyncEvent, FreshTicket, JiraIssue, SyncLink, TransferredDescriptionImage } from '../../types/index.js';
 import { ScheduleDeferredError } from './scheduleHelper.js';
 import { stampRunRuleVersion } from '../../db/logRun.js';
-import { acquireRecordLocks, assertWithinSchedule, cleanupCreationMarker, RecordBusyError, reportDiagnostic, skipSameSiteRecord, traceFreshSource, traceHandlerStart, traceLink, traceRunFailure, writeLinkArtifacts } from './handlerSteps.js';
+import { acquireRecordLocks, assertWithinSchedule, cleanupCreationMarker, RecordBusyError, reportDiagnostic, ruleMappingsForTrace, skipSameSiteRecord, traceFreshSource, traceHandlerStart, traceLink, traceRunFailure, writeLinkArtifacts } from './handlerSteps.js';
 import { freshRoutingMismatch, matchesFreshNewItem } from './freshRouting.js';
 import { isLabelTagMapping, labelTagsSyncedBack, mergeLabelTags, sameLabelTagSet } from './labelTagMerge.js';
 import { buildFreshToJiraCreateInput, freshToJiraUpdateSummary, resolveFreshToJiraValues, shapeFreshToJiraFields } from './ruleMapping.js';
@@ -155,7 +155,7 @@ export async function handleFreshEvent(ctx: SyncHandlerContext, event: FreshSync
     ticket = await freshClient.getTicket(ticketId);
     fetchedTicket = true;
   }
-  traceFreshSource(ticket, fetchedTicket);
+  traceFreshSource(ticket, fetchedTicket, ruleMappingsForTrace(ctx, event.integrationId));
 
   const existingLink = ctx.db.getSyncLinkByFreshId(freshConnectionId, ticketId);
   const lockKey = existingLink ? `link:${existingLink.id}` : `fresh:${freshConnectionId}:${ticketId}`;
@@ -167,7 +167,7 @@ export async function handleFreshEvent(ctx: SyncHandlerContext, event: FreshSync
   try {
     currentTrace()?.phase('rule');
     const link = ctx.db.getSyncLinkByFreshId(freshConnectionId, ticketId);
-    traceLink(link);
+    traceLink(link, ruleMappingsForTrace(ctx, link?.integrationId ?? event.integrationId));
     let integration: IntegrationRule | null = null;
 
     if (link) {

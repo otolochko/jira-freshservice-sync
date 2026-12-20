@@ -338,6 +338,8 @@ interface WalkState {
   ancestors: Set<object>;
   budget: number;
   caps: TraceDataCaps;
+  /** Replaces the values a session knows to be secret (`TraceSession.addSecretValues`) in every string and key. */
+  redact?: (text: string) => string;
 }
 
 const OMIT = Symbol('omit');
@@ -361,7 +363,7 @@ function walkError(error: Record<string, unknown>, depth: number, state: WalkSta
   const isAxios = Boolean(error.isAxiosError);
   const out: Record<string, unknown> = {
     name: typeof error.name === 'string' ? error.name : (isAxios ? 'AxiosError' : 'Error'),
-    message: capString(typeof error.message === 'string' ? error.message : String(error.message ?? ''), state.caps.string)
+    message: capString(redactText(typeof error.message === 'string' ? error.message : String(error.message ?? ''), state), state.caps.string)
   };
   if (typeof error.code === 'string' || typeof error.code === 'number') out.code = typeof error.code === 'string' ? capString(error.code, 200) : error.code;
   const status = error.status ?? error.statusCode;
@@ -386,7 +388,7 @@ function walkEntries(entries: Iterable<[unknown, unknown]>, depth: number, state
       continue;
     }
     count++;
-    const key = String(rawKey);
+    const key = redactText(String(rawKey), state);
     if (redactsValue(key, value)) {
       out[storedKey(out, key)] = '[redacted]';
       continue;
@@ -412,12 +414,18 @@ function walkArray(items: Iterable<unknown>, length: number, depth: number, stat
   return out;
 }
 
+/** A string with the session's known secret values replaced, when the walk has them. */
+function redactText(text: string, state: WalkState): string {
+  return state.redact ? state.redact(text) : text;
+}
+
 function walk(value: unknown, depth: number, state: WalkState): unknown {
   try {
     if (state.budget <= 0) return '[truncated]';
     switch (typeof value) {
       case 'string': {
-        const text = capString(value, state.caps.string);
+        // Before the cap: a cut could leave part of a known secret that no longer matches it.
+        const text = capString(redactText(value, state), state.caps.string);
         state.budget -= text.length;
         return text;
       }
@@ -463,12 +471,13 @@ function walk(value: unknown, depth: number, state: WalkState): unknown {
  * A JSON-safe deep copy of `value` for a trace line: keys sanitized and credential keys (`isSecretKey`) redacted,
  * credential name/value structures and tuples redacted, every string sanitized by `sanitizeTraceText` and capped,
  * depth (32), arrays and objects capped (`caps`), binary data, streams and multipart bodies replaced by a placeholder,
- * errors reduced to an allowlist and other class instances to `[ClassName]`. Functions and symbols are omitted. Never
+ * errors reduced to an allowlist and other class instances to `[ClassName]`. Functions and symbols are omitted.
+ * `redact` replaces values known to be secret (a session's `addSecretValues`) in every string and key first. Never
  * throws.
  */
-export function sanitizeTraceData(value: unknown, caps: TraceDataCaps = DEFAULT_TRACE_DATA_CAPS): unknown {
+export function sanitizeTraceData(value: unknown, caps: TraceDataCaps = DEFAULT_TRACE_DATA_CAPS, redact?: (text: string) => string): unknown {
   try {
-    const copy = walk(value, 0, { ancestors: new Set(), budget: WALK_BUDGET, caps });
+    const copy = walk(value, 0, { ancestors: new Set(), budget: WALK_BUDGET, caps, redact });
     return copy === OMIT ? undefined : copy;
   } catch {
     return '[unreadable]';
