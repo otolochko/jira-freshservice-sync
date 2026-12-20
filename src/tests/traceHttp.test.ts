@@ -328,3 +328,13 @@ test('a failed download is a WARN line with its classified reason', async () => 
   line(rejected.lines, 'Attachment download failed (fresh): POLICY_REJECTED');
   assert.ok(!rejected.trace.body.includes('sig=abc'));
 });
+
+test('an absolute or unusual request URL has its credential parameters redacted too (fail closed)', async () => {
+  const { http } = jiraClient(() => ({ data: {} }));
+  const { trace } = await traced(async () => {
+    await http.get('https://media.example.invalid/file?token=abs-secret-1&id=7');
+    await http.get('relative/path?accessToken=rel-secret-2');
+  });
+  assert.ok(!trace.body.includes('abs-secret-1') && !trace.body.includes('rel-secret-2'), trace.body);
+  assert.match(trace.body, /id=7/);
+});

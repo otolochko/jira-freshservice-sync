@@ -252,3 +252,19 @@ test('redacts signed parameters wherever they appear, also when the URL does not
   ];
   for (const [input, expected] of cases) assert.equal(sanitizeTraceText(input), expected, input);
 });
+
+test('credential names match in camelCase, snake_case and kebab-case, as keys and as parameters', () => {
+  const out = sanitizeTraceData({
+    clientSecret: 'a1', client_secret: 'a2', 'client-secret': 'a3', accessToken: 'b1', refreshToken: 'b2', idToken: 'b3',
+    signing_secret: 'c1', webhook_url: 'c2', 'api-key': 'c3', 'api-token': 'c4', apiToken: 'c5', 'X-Api-Key': 'c6', privateKey: 'c7',
+    nextPageToken: 'keep-1', key: 'NEF-1', tokenCount: 3
+  }) as Record<string, unknown>;
+  for (const name of ['clientSecret', 'client_secret', 'client-secret', 'accessToken', 'refreshToken', 'idToken', 'signing_secret', 'webhook_url', 'api-key', 'api-token', 'apiToken', 'X-Api-Key', 'privateKey']) {
+    assert.equal(out[name], '[redacted]', name);
+  }
+  assert.equal(out.nextPageToken, 'keep-1');
+  assert.equal(out.key, 'NEF-1', 'a Jira issue key in a body is not a credential');
+  assert.equal(out.tokenCount, 3);
+  assert.equal(sanitizeTraceText('https://h.example/cb?clientSecret=s1&accessToken=s2&api-key=s3&nextPageToken=n1'),
+    'https://h.example/cb?clientSecret=[redacted]&accessToken=[redacted]&api-key=[redacted]&nextPageToken=n1');
+});

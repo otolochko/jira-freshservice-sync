@@ -163,7 +163,11 @@ export class TraceSession {
     if (this.closed) return;
     try {
       for (const [key, value] of Object.entries(patch)) {
-        if (value !== undefined && value !== null && key !== 'kind') (this.meta as unknown as Record<string, unknown>)[key] = value;
+        if (value === undefined || value === null || key === 'kind') continue;
+        // A record the execution moves away from (a re-keyed Jira issue) stays findable by its earlier reference.
+        if (key === 'jiraKey' && this.meta.jiraKey && this.meta.jiraKey !== value) this.addRecord(this.meta.jiraKey);
+        if (key === 'freshId' && this.meta.freshId !== undefined && this.meta.freshId !== value) this.addRecord(this.meta.freshId);
+        (this.meta as unknown as Record<string, unknown>)[key] = value;
       }
     } catch (error) {
       warnOnce('meta update failed', error);

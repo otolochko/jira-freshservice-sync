@@ -344,7 +344,7 @@ test('records: meta keys plus added references, capped', async () => {
     s?.addRecord('');
     s?.setMeta({ freshId: 8 });
   });
-  assert.deepEqual([...traces[0].records].sort(), ['#8', '#9', 'NEF-1', 'NEF-2']);
+  assert.deepEqual([...traces[0].records].sort(), ['#7', '#8', '#9', 'NEF-1', 'NEF-2'], 'the replaced #7 stays findable');
   assert.equal(traces[0].recordsTruncated, false);
 
   await runTraced(sink, { kind: 'POLL' }, async s => {
@@ -399,4 +399,15 @@ test('a throwing sink never fails the execution and is reported once', async (t)
   assert.equal(writeWarnings.length, 1);
   assert.match(String(writeWarnings[0].arguments[0]), /^\[Trace\] trace write failed: disk full$/);
   assert.equal(openTraceSessionCount(), 0);
+});
+
+test('a record the execution moves away from (a re-keyed Jira issue) stays in its record references', async () => {
+  const { traces, sink } = collector();
+  await runTraced(sink, { kind: 'RUN', runId: 'job-rekey', jiraKey: 'OLD-1', freshId: 7 }, async session => {
+    session?.setMeta({ jiraKey: 'NEW-1' });
+    session?.setMeta({ jiraKey: 'NEW-1', freshId: 7 });
+  });
+  const trace = traces[traces.length - 1];
+  assert.equal(trace.jiraKey, 'NEW-1');
+  assert.deepEqual([...trace.records].sort(), ['#7', 'NEW-1', 'OLD-1']);
 });

@@ -4073,8 +4073,9 @@ docs/database.md (the trace file); behaviour: docs/sync-engine.md (Debug traces)
   trace). The watchdog flushes its job as `TIMEOUT` before `terminate()`; the `exit` hook
   (`installTraceExitFlush`) flushes every open session as `INTERRUPTED`, so the drain timeout and the fatal handlers
   keep the trace worth reading.
-- **Rule (what never goes in):** `src/services/trace/traceSanitize.ts` removes credentials by exact key name
-  (`authorization`, `token`, `apiKey`, … — not `nextPageToken`), `Bearer`/`Basic` tokens, URL userinfo and the values
+- **Rule (what never goes in):** `src/services/trace/traceSanitize.ts` removes credentials by whole key name
+  in any spelling (`clientSecret`, `client_secret`, `client-secret`; `authorization`, `token`, `apiKey`, … — not
+  `nextPageToken`), `Bearer`/`Basic` tokens, URL userinfo and the values
   of signed or credential query parameters in **every string**, wherever a `?`, `&`, `;` or `#` (also `&amp;`,
   `&#38;`, `\u0026`) introduces them, so a URL that does not parse, a relative path or a markdown link is redacted too
   (`SIGNATURE_PARAM` in `src/services/http/signedUrl.ts`, shared with inline media matching, plus the trace list);
@@ -4113,7 +4114,7 @@ docs/database.md (the trace file); behaviour: docs/sync-engine.md (Debug traces)
   as two subqueries and the failed propagation names `idx_traces_run` (`INDEXED BY`): without statistics SQLite would
   scan. The size cap is set from the settings right after the open, so no size check evicts against a default. The export pages the list, yields between pages and stops at `TRACE_EXPORT_MAX_TRACES` /
   `TRACE_EXPORT_MAX_RAW_BYTES`. `trace_records` holds a run's records and a polling cycle's discovered and dropped ids,
-  never sweep ids.
+  never sweep ids; a reference the execution moves away from (a re-keyed Jira issue) stays among its records.
 - **Why:** a trace exists to be read after something went wrong, so it must survive the failure (watchdog, exit) and
   must never be the failure. Its content is the tickets' own content and the requests that carried it, so it may not
   leak what the tickets do not: credentials, capability URLs, files. Traces are many (every no-op sweep run) and

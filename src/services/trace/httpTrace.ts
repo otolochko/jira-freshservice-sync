@@ -166,14 +166,12 @@ function pathOf(config: { url?: string; params?: unknown }): string {
   return redactQuery(text ? `${url}${url.includes('?') ? '&' : '?'}${text}` : url);
 }
 
-/** Placeholder origin that lets the sanitizer's URL rules redact the signed parameters of a relative path. */
-const PATH_ORIGIN = 'https://path.invalid';
-
-/** Redacts credential and signature query parameters of a relative path with the sanitizer's own URL rules. */
+/**
+ * Redacts credential and signature parameters and userinfo of a relative or absolute path with the sanitizer's own
+ * rules, which need no parseable URL; fails closed (`[unsanitizable text]`).
+ */
 function redactQuery(path: string): string {
-  if (!path.includes('?') || !path.startsWith('/')) return path;
-  const redacted = sanitizeTraceText(PATH_ORIGIN + path);
-  return redacted.startsWith(PATH_ORIGIN) ? redacted.slice(PATH_ORIGIN.length) : path;
+  return sanitizeTraceText(path);
 }
 
 function urlPath(config: { url?: string }): string {

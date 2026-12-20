@@ -20,15 +20,23 @@ const MAX_STACK = 4096;
  */
 const WALK_BUDGET = 1024 * 1024;
 
-/** Keys whose values are credentials, compared lowercased and exactly (`nextPageToken` is kept). */
-const SECRET_KEYS: ReadonlySet<string> = new Set([
-  'authorization', 'proxy-authorization', 'cookie', 'set-cookie', 'password', 'passwd', 'apitoken', 'api_token',
-  'apikey', 'api_key', 'token', 'access_token', 'refresh_token', 'secret', 'client_secret', 'signingsecret',
-  'webhookurl', 'x-api-key'
+/**
+ * Names whose values are credentials, as object keys and as query parameters, compared after `secretName`: lower
+ * case without `-` and `_`, so `clientSecret`, `client_secret` and `client-secret` are one name. Whole names only:
+ * `nextPageToken` is kept.
+ */
+const SECRET_NAMES: ReadonlySet<string> = new Set([
+  'authorization', 'proxyauthorization', 'cookie', 'setcookie', 'password', 'passwd', 'apitoken', 'apikey', 'xapikey',
+  'token', 'accesstoken', 'refreshtoken', 'idtoken', 'sessiontoken', 'secret', 'clientsecret', 'signingsecret',
+  'privatekey', 'webhookurl'
 ]);
+/** Query parameter names that are credentials only there (`key` is also a Jira issue's key in a body). */
+const SECRET_PARAM_ONLY: ReadonlySet<string> = new Set(['sig', 'key', 'auth', 'credential', 'credentials']);
 
-/** Query parameters that are credentials besides the URL signature parameters (`SIGNATURE_PARAM`). */
-const SECRET_PARAM = /^(?:sig|key|apikey|api_key|access_token|refresh_token|auth|authorization|credential|credentials|x-api-key|password|passwd|secret|client_secret)$/i;
+/** A key or parameter name as `SECRET_NAMES` holds it. */
+function secretName(name: string): string {
+  return name.toLowerCase().replace(/[-_]/g, '');
+}
 /**
  * One query or fragment parameter anywhere in a text, whether or not its URL parses (relative and protocol-relative
  * paths, a URL glued to another, markdown and wiki links): its separator — also as an HTML entity or a JSON escape —,
@@ -44,7 +52,8 @@ function isSecretParam(rawName: string): boolean {
   let name = rawName.replace(/\+/g, ' ');
   try { name = decodeURIComponent(name); } catch { /* keep the raw name */ }
   name = name.replace(/\[\]$/, ''); // array syntax: token[]=…
-  return SIGNATURE_PARAM.test(name) || SECRET_PARAM.test(name);
+  const normalized = secretName(name);
+  return SIGNATURE_PARAM.test(name) || SECRET_NAMES.has(normalized) || SECRET_PARAM_ONLY.has(normalized);
 }
 
 /** Punctuation that ends a sentence rather than a value ("…?token=abc."): kept after the redaction. */
@@ -130,7 +139,7 @@ function walkEntries(entries: Iterable<[unknown, unknown]>, depth: number, state
     }
     count++;
     const key = String(rawKey);
-    if (SECRET_KEYS.has(key.toLowerCase()) && value !== undefined && value !== null) {
+    if (SECRET_NAMES.has(secretName(key)) && value !== undefined && value !== null) {
       out[key] = '[redacted]';
       continue;
     }
