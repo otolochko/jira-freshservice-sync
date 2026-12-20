@@ -28,10 +28,13 @@ export function completeEffect(db: AppDatabase, kind: string, integrationId: str
 
 export function itemFailure(db: AppDatabase, failures: unknown[], error: unknown, action: 'SYNC_COMMENTS' | 'SYNC_ATTACHMENTS' | 'SYNC_SUBTASK', linkId: string, sourceId: unknown): void {
   failures.push(error);
+  const classification = classifySyncError(error);
+  // A rate-limited item is delivered when the whole run is retried after the site's pause: not a failure (Project Pitfalls §20).
+  if (classification.category === 'RATE_LIMIT') return;
   try {
     db.addLog({ id: crypto.randomUUID(), action, status: 'FAILED', triggerSource: 'POLLING',
       message: `Side-effect delivery failed for link ${linkId}, source ${sourceId}`,
-      error: classifySyncError(error).sanitizedMessage });
+      error: classification.sanitizedMessage });
   } catch { /* Preserve the delivery failure even when the local log cannot be written. */ }
 }
 

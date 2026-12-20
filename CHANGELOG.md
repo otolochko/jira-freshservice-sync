@@ -23,6 +23,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ### Fixed
 
 - A message shown while a dialog is open, such as an error when saving a rule in the rule editor, appeared behind the dialog under its blurred backdrop, where it could not be read, dismissed or heard by a screen reader. Messages are now drawn above the topmost open dialog in every dialog of the dashboard.
+- A provider rate limit (HTTP 429) during a sync run is no longer reported as a failure (JFSHD-210). The job was only postponed until the site's pause ended, but the run wrote a FAILED entry in **Activity logs**, lowered **Run success** on the Overview and sent a failure alert to destinations set to notify on every failure. Such a run now writes no FAILED entry and sends no alert; the postponement stays visible on the **Queue** page. A 429 while description images are transferred from Freshworks to Jira also no longer uses up a retry attempt. Other errors are logged and alerted as before. A 429 during polling discovery still fails that polling cycle, and a 429 on an attachment download or a creation-marker lookup is still not recognised as a rate limit (Project Pitfalls §20).
+- **Run success** on the Overview counts a run as failed only when its latest attempt failed, as **Activity logs** do (JFSHD-210). A run that failed once and then succeeded on a retry no longer lowers the figure, and a failed run with entries on several UTC days counts once, on the day of its newest entry, so the number of failed runs on the card matches the Failed list it opens. `failedRuns` of `GET /api/stats/daily` changes the same way.
 
 ### Upgrade Notes
 

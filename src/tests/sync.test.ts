@@ -205,7 +205,7 @@ test('Freshworks issue creation prefers HTML and inline-image follow-up retains 
   assert.equal(updates[0][2], '<p><strong>body</strong> [Image: attached]</p>');
 });
 
-function fixture() {
+function fixture(createStatus = 429) {
   const events: string[] = [];
   const rule: any = { id: 'i', enabled: true, jiraProjectKey: 'P', direction: 'BIDIRECTIONAL', fieldMappings: [] };
   const issue = { id: '1', key: 'P-1', fields: { project: { key: 'P' }, summary: 'test' } };
@@ -216,20 +216,27 @@ function fixture() {
     rekeyMovedJiraIssue: () => null, getSyncLinkByJiraKey: () => link, getIntegration: () => rule, isRecordIgnored: () => false, getAllIntegrations: () => [rule],
     addLog: (entry: any) => events.push(entry.status),
     claimNextJob: () => ({ id: 1, type: 'POLL_SYNC', payload: { direction: 'JIRA_TO_FRESH', jiraKey: issue.key }, attempts: 0, maxAttempts: 3 }),
-    completeJob: () => events.push('COMPLETED'), failJob: () => events.push('RETRY'), postponeJob: () => events.push('RETRY')
+    completeJob: () => events.push('COMPLETED'), failJob: () => events.push('RETRY'),
+    postponeJob: (_id: unknown, _at: unknown, _reason: unknown, kind: string) => events.push(`POSTPONED:${kind}`)
   };
-  const alerts: any = { sendFailureAlert: async () => {} };
+  const alerts: any = { sendFailureAlert: async () => { events.push('ALERT'); } };
   const engine: any = new SyncEngine(db, alerts);
   engine.getClients = () => ({ jiraClient: { getIssue: async () => issue }, freshClient: {
-    createTicket: async () => { const e: any = new Error('rate limited'); e.response = { status: 429 }; throw e; }
+    createTicket: async () => { const e: any = new Error(createStatus === 429 ? 'rate limited' : 'unavailable'); e.response = { status: createStatus }; throw e; }
   } });
   return { events, rule, issue, engine, worker: new QueueWorker(db, engine, alerts), setLink: (value: any) => { link = value; } };
 }
 
 test('transient sync errors reach the queue for retry', async () => {
-  const f = fixture();
+  const f = fixture(503);
   await (f.worker as any).processNext();
-  assert.deepEqual(f.events, ['FAILED', 'RETRY']);
+  assert.deepEqual(f.events, ['FAILED', 'ALERT', 'RETRY']);
+});
+
+test('JFSHD-210 a rate limit inside a run reaches the queue as a deferral, with no FAILED entry or alert', async () => {
+  const f = fixture(429);
+  await (f.worker as any).processNext();
+  assert.deepEqual(f.events, ['POSTPONED:RATE_LIMIT']);
 });
 
 test('linked issues respect disabled integration, direction and explicit scope', async () => {

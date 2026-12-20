@@ -735,8 +735,12 @@ export async function handleJiraEvent(ctx: SyncHandlerContext, event: JiraSyncEv
     );
   } catch (err: any) {
     if (err instanceof ScheduleDeferredError) throw err;
+    const classification = classifySyncError(err);
+    // A rate limit is a deferral, not a failure: the queue worker and historical migration run the record again once
+    // the site's pause ends, so it writes no FAILED entry and sends no alert (Project Pitfalls §20).
+    if (classification.category === 'RATE_LIMIT') throw err;
     // Provider text is shown in the dashboard log and in alerts, so it is sanitized first.
-    const reason = classifySyncError(err).sanitizedMessage;
+    const reason = classification.sanitizedMessage;
     reportDiagnostic(event, 'FAILED', reason);
     ctx.db.addLog({
       id: crypto.randomUUID(),

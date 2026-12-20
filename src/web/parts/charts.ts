@@ -41,7 +41,7 @@ export function chartsPart(api: ApiClient) {
 
     // Run success over the Activity period (chartDays); a run is one processed record.
     get runSuccess(): RunSuccess {
-      const hint = 'A run is one processed record; a run fails if any of its steps failed';
+      const hint = 'A run is one processed record; it fails if a step of its latest attempt failed';
       const days = this.chartRange;
       if (!this.chartDays.length && this.chartsLoading) return { figure: '—', line: 'Loading...', failed: 0, hint };
       if (!this.chartDays.length && this.chartsError) return { figure: '—', line: 'Activity unavailable', failed: 0, hint };

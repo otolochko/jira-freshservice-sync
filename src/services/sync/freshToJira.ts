@@ -289,6 +289,8 @@ export async function handleFreshEvent(ctx: SyncHandlerContext, event: FreshSync
               if (hasMediaSingle(built)) descriptionAdf = built;
               await jiraClient.updateIssue(link.jiraIssueKey, {}, descriptionAdf ?? result.transformedHtml);
             } catch (cause) {
+              // A rate limit stays recognisable, so the run is postponed, not failed (Project Pitfalls §20).
+              if (classifySyncError(cause).category === 'RATE_LIMIT') throw cause;
               throw new Error(`Failed to transfer Freshworks description images for Jira ${link.jiraIssueKey}`, { cause });
             }
             // With media nodes the baseline is what Jira stored, which may differ from what was written.
@@ -610,6 +612,8 @@ export async function handleFreshEvent(ctx: SyncHandlerContext, event: FreshSync
           await jiraClient.updateIssue(jiraKey, {}, storedDescription ?? imgResult.transformedHtml);
           description = imgResult.transformedHtml;
         } catch (cause) {
+          // A rate limit stays recognisable, so the run is postponed, not failed (Project Pitfalls §20).
+          if (classifySyncError(cause).category === 'RATE_LIMIT') throw cause;
           throw new Error(`Failed to transfer Freshworks description images for Jira ${jiraKey}`, { cause });
         }
         if (storedDescription) {
@@ -1094,8 +1098,12 @@ export async function handleFreshEvent(ctx: SyncHandlerContext, event: FreshSync
     );
   } catch (err: any) {
     if (err instanceof ScheduleDeferredError) throw err;
+    const classification = classifySyncError(err);
+    // A rate limit is a deferral, not a failure: the queue worker and historical migration run the record again once
+    // the site's pause ends, so it writes no FAILED entry and sends no alert (Project Pitfalls §20).
+    if (classification.category === 'RATE_LIMIT') throw err;
     // Provider text is shown in the dashboard log and in alerts, so it is sanitized first.
-    const reason = classifySyncError(err).sanitizedMessage;
+    const reason = classification.sanitizedMessage;
     reportDiagnostic(event, 'FAILED', reason);
     ctx.db.addLog({
       id: crypto.randomUUID(),

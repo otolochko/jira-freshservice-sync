@@ -12,11 +12,11 @@ let seq = 0;
 
 /** Inserts a log row with an explicit created_at: noon (UTC) of `date` (`YYYY-MM-DD`). */
 function insert(db: AppDatabase, date: string, over: Record<string, unknown> = {}): void {
-  const row = { status: 'SUCCESS', run_id: `run-${++seq}`, direction: null, jira_key: null, fresh_id: null, ...over };
+  const row = { status: 'SUCCESS', run_id: `run-${++seq}`, attempt: 1, direction: null, jira_key: null, fresh_id: null, ...over };
   (db as any).db.prepare(`
     INSERT INTO sync_logs (id, trigger_source, action, status, message, created_at, run_id, attempt, direction, jira_key, fresh_id)
-    VALUES (?, 'POLLING', 'UPDATE_TICKET', ?, 'm', ?, ?, 1, ?, ?, ?)
-  `).run(`id-${++seq}`, row.status, `${date} 12:00:00`, row.run_id, row.direction, row.jira_key, row.fresh_id);
+    VALUES (?, 'POLLING', 'UPDATE_TICKET', ?, 'm', ?, ?, ?, ?, ?, ?)
+  `).run(`id-${++seq}`, row.status, `${date} 12:00:00`, row.run_id, row.attempt, row.direction, row.jira_key, row.fresh_id);
 }
 
 const today = () => new Date().toISOString().slice(0, 10);
@@ -66,6 +66,42 @@ test('each metric follows its definition', t => {
   assert.deepEqual(day(days, yesterday), {
     date: yesterday, runs: 3, failedRuns: 1, syncedItems: 1, syncs: 3, failedSyncs: 1, jiraToFresh: 2, freshToJira: 0
   });
+});
+
+test('JFSHD-210 a run is failed when its latest attempt is, once, as in the Failed list of Activity logs', t => {
+  const db = new AppDatabase(':memory:');
+  t.after(() => db.close());
+  const now = today();
+  const yesterday = daysBefore(now, 1);
+  // R: failed yesterday, retried today with success. S: succeeded, then failed on a later attempt. T: one attempt with a
+  // failed and a successful step. U: failed once, then only skipped steps on the retry. V: failed yesterday and again on
+  // today's retry. W: one long attempt (a link reconcile) with a failed step five days ago, finished today.
+  insert(db, yesterday, { run_id: 'R', status: 'FAILED', attempt: 1 });
+  insert(db, now, { run_id: 'R', status: 'SUCCESS', attempt: 2 });
+  insert(db, now, { run_id: 'S', status: 'SUCCESS', attempt: 1 });
+  insert(db, now, { run_id: 'S', status: 'FAILED', attempt: 2 });
+  insert(db, now, { run_id: 'T', status: 'FAILED', attempt: 1 });
+  insert(db, now, { run_id: 'T', status: 'SUCCESS', attempt: 1 });
+  insert(db, now, { run_id: 'U', status: 'FAILED', attempt: 1 });
+  insert(db, now, { run_id: 'U', status: 'SKIPPED', attempt: 2 });
+  insert(db, yesterday, { run_id: 'V', status: 'FAILED', attempt: 1 });
+  insert(db, now, { run_id: 'V', status: 'FAILED', attempt: 2 });
+  insert(db, daysBefore(now, 5), { run_id: 'W', status: 'FAILED', attempt: 1 });
+  insert(db, now, { run_id: 'W', status: 'SUCCESS', attempt: 1 });
+
+  const days = db.getDailyStats(3);
+  const on = (date: string) => days.find(entry => entry.date === date);
+  // A run counts as a run on every day it has an entry, but a failed run only on the day of its newest entry.
+  assert.deepEqual([on(yesterday)?.runs, on(yesterday)?.failedRuns], [2, 0]);
+  assert.deepEqual([on(now)?.runs, on(now)?.failedRuns], [6, 4]);
+  // Entry counts are unchanged: every FAILED entry is still one failed sync.
+  assert.equal(on(now)?.failedSyncs, 4);
+  // The card's failed count equals the Failed list it opens for the same UTC days.
+  const from = `${days[0].date} 00:00:00`;
+  const to = `${daysBefore(days[days.length - 1].date, -1)} 00:00:00`;
+  const listed = db.searchLogRuns({ limit: 50, filters: { status: 'FAILED', from, to } }).runs.map(run => run.runId).sort();
+  assert.deepEqual(listed, ['S', 'T', 'V', 'W']);
+  assert.equal(days.reduce((sum, entry) => sum + entry.failedRuns, 0), listed.length);
 });
 
 test('rows outside the window are excluded', t => {
