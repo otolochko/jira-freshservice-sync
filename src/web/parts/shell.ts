@@ -1,7 +1,7 @@
 import type { ApiClient } from '../apiClient.js';
 import type { DashboardRefs } from '../alpine.js';
 import type { App } from '../app.js';
-import { parseHash, serializeHash, TABS } from '../urlState.js';
+import { parseHash, parseTraceHash, serializeHash, TABS } from '../urlState.js';
 
 /**
  * The app shell: navigation, sidebar, theme, session and logout, and init(), which Alpine calls once (no other part
@@ -67,33 +67,37 @@ export function shellPart(api: ApiClient) {
     },
 
     /**
-     * Applies the URL hash to the state: the tab, and for the Audit logs tab its filters, or the Admin changes view with
-     * its filters (an unknown tab or invalid value is ignored). Returns whether the hash named a tab. Reads `location`
-     * when called.
+     * Applies the URL hash to the state: the tab, and for the Audit logs tab its filters, or the Admin changes or Debug
+     * traces view with its filters (an unknown tab or invalid value is ignored). Returns whether the hash named a tab.
+     * Reads `location` when called.
      */
     applyHash(): boolean {
       if (typeof location === 'undefined') return false;
       const { tab, filters, admin } = parseHash(location.hash);
       if (!tab) return false;
       this.tab = tab;
+      const traces = parseTraceHash(location.hash);
       if (tab === 'logs' && admin) {
         this.setAdminAuditFilters(admin);
         this.logView = 'admin';
+      } else if (tab === 'logs' && traces) {
+        this.setTraceFilters(traces);
+        this.logView = 'traces';
       } else if (tab === 'logs') this.setLogFilters(filters);
       return true;
     },
 
     /**
-     * Writes the tab and the Audit logs filters (or the Admin changes view and its filters) to the hash. 'push' (a tab change) adds a history entry,
+     * Writes the tab and the Audit logs filters (or the Admin changes or Debug traces view and its filters) to the hash. 'push' (a tab change) adds a history entry,
      * 'replace' (a filter change, only within the tab the hash names) and 'init' rewrite the current one.
      * Nothing is written when the hash already says the same, so applying a URL never adds an entry.
      */
     syncUrl(mode: 'push' | 'replace' | 'init'): void {
       if (typeof location === 'undefined' || typeof history === 'undefined') return;
       try {
-        const desired = serializeHash(this.tab, this.logFilters, this.logView === 'admin' ? this.adminAuditFilters : null);
+        const desired = serializeHash(this.tab, this.logFilters, this.logView === 'admin' ? this.adminAuditFilters : null, this.logView === 'traces' ? this.traceFilters : null);
         const current = parseHash(location.hash);
-        if (current.tab && serializeHash(current.tab, current.filters, current.admin) === desired) return;
+        if (current.tab && serializeHash(current.tab, current.filters, current.admin, parseTraceHash(location.hash)) === desired) return;
         if (mode === 'push') history.pushState(null, '', desired);
         else if (mode === 'init' || current.tab === this.tab) history.replaceState(null, '', desired);
       } catch (_e) { /* the URL cannot be changed here */ }
@@ -112,7 +116,7 @@ export function shellPart(api: ApiClient) {
         try { localStorage.setItem('syncHub.activeTab', tab); } catch (_e) { /* storage unavailable */ }
         this.syncUrl('push');
         window.scrollTo?.(0, 0);
-        if (tab === 'logs') void (this.logView === 'admin' ? this.fetchAdminAudit() : this.fetchLogs());
+        if (tab === 'logs') void this.loadLogView();
         if (tab === 'connections') void this.fetchConnections();
         // Whether the saved alert destinations can be read changes only with a restart; an open dashboard outlives one.
         if (tab === 'alerts' && !this.notificationBusy) void this.fetchNotificationSettings();
@@ -137,20 +141,19 @@ export function shellPart(api: ApiClient) {
       if (this.tab === 'queue') this.openQueuePage();
       if (this.tab === 'inbox') void this.fetchInbox();
       // The filters apply at once; the search box follows typing after a pause. Only the Audit logs tab loads them,
-      // and not while it shows the Admin changes.
+      // and not while it shows the Admin changes or the Debug traces.
       this.$watch('logSearch', () => this.scheduleLogSearch());
       this.$watch('logQuery', () => {
-        if (this.tab === 'logs' && this.logView !== 'admin') void this.fetchLogs();
+        if (this.tab === 'logs' && this.logShowsRuns) void this.fetchLogs();
         this.syncUrl('replace');
       });
       // Back and forward (and an edited hash) apply the URL to the state; the watchers then find the URL already matching.
-      // No watcher sees the view or the Admin changes filters, so the list the URL shows is loaded here.
+      // No watcher sees the view, the Admin changes filters or the Debug traces filters, so the list the URL shows is loaded here.
       if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
         window.addEventListener('popstate', () => {
-          const view = this.logView;
+          const wasRuns = this.logShowsRuns;
           if (!this.applyHash() || this.tab !== 'logs') return;
-          if (this.logView === 'admin') void this.fetchAdminAudit();
-          else if (view === 'admin') void this.fetchLogs();
+          if (!this.logShowsRuns || !wasRuns) void this.loadLogView();
         });
       }
       this.syncUrl('init');
@@ -184,10 +187,11 @@ export function shellPart(api: ApiClient) {
         this.fetchDailyStats(),
         this.fetchConnections(),
         this.fetchRetentionSettings(),
+        this.fetchTraceRetentionSettings(),
         this.fetchBackupSettings(),
         this.fetchNotificationSettings(),
         this.fetchIntegrations(),
-        this.tab === 'logs' ? (this.logView === 'admin' ? this.fetchAdminAudit() : this.fetchLogs()) : undefined,
+        this.tab === 'logs' ? this.loadLogView() : undefined,
         this.fetchRecentRuns(),
         this.fetchMigrationTasks()
       ]);
@@ -234,7 +238,8 @@ export function shellPart(api: ApiClient) {
         void this.fetchDailyStats({ background: true });
         void this.fetchRecentRuns();
       }
-      if (this.tab === 'logs') void (this.logView === 'admin' ? this.fetchAdminAudit() : this.fetchLogs());
+      // The Debug traces are not refreshed by the poll: only a view change, a filter or the explicit refresh loads them.
+      if (this.tab === 'logs' && this.logView !== 'traces') void this.loadLogView();
       if (this.tab === 'migration' && (returning || this.migrationInProgress)) void this.fetchMigrationTasks();
       if (!returning) return;
       if (this.tab === 'inbox') void this.fetchInbox();
@@ -258,7 +263,7 @@ export function shellPart(api: ApiClient) {
           break;
         case 'inbox': void this.fetchInbox(); break;
         case 'migration': void this.fetchMigrationTasks(); break;
-        case 'logs': void (this.logView === 'admin' ? this.fetchAdminAudit() : this.fetchLogs()); break;
+        case 'logs': void this.loadLogView(); break;
         case 'settings': void this.fetchHealth(); break;
       }
     },

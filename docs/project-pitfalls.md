@@ -4047,3 +4047,96 @@ behaviour: docs/configuration.md §3.15; dashboard: docs/ui-design.md and §19 a
   - Letter case is compared by `toLowerCase` (then NFC), not by full Unicode case folding: `Straße` and `STRASSE` are two
     folder names and two tags.
   - The page's folder and tag filters, like its other filters, are not saved across reloads or in the URL.
+
+## 48. Debug traces observe an execution; they never change it
+
+Debug traces (PR 1 of 3). Routes: docs/api-reference.md (`GET /api/traces`, `GET /api/traces/:id`,
+`GET /api/traces/:id/download`, `GET /api/traces/export`, `GET`/`POST /api/settings/trace-retention`); storage:
+docs/database.md (the trace file); behaviour: docs/sync-engine.md (Debug traces); dashboard: docs/ui-design.md and §19.
+
+- **Rule (observe only):** tracing never changes, delays or fails an execution. Every method of `TraceSession`
+  (`src/services/trace/traceContext.ts`) catches its own errors; call sites use `currentTrace()?.debug|info|warn|error`
+  and build their data only inside `if (trace)`, so nothing is computed outside a session; trace code adds no `await`
+  between existing steps (the polling cycle keeps every `isActive` check and its enqueue or checkpoint write in one
+  synchronous stretch, JFSHD-147) and creates no promise without `.catch`; the flush is synchronous (`gzipSync` and one
+  transaction). The provider interceptors (`installClientInterceptors`, `src/services/trace/httpTrace.ts`) always return
+  the config or response and reject the same error object (classification reads `err.response` and
+  `err.connectionId`), and an unpaced client keeps a synchronous request interceptor, so it dispatches as before.
+- **Rule (one session per execution, its own context):** a session lives in its own `AsyncLocalStorage`, never in
+  `LogRun` (`withLogRun` joins an active run and keeps its direction, so a worker-level log run would drop the
+  handler's). Roots always start a new session with `storage.run`, never `enterWith`: `runTraced` for a queue job
+  execution (`QueueWorker.runJob`) and a polling cycle that passed the due and schedule checks; `ensureTraced` in
+  `SyncEngine.handleJiraEvent`, `handleFreshEvent` and `resyncLink` joins the job's session and is a root for a
+  historical-migration item. Slots and polling timers are armed outside every session. A timer, socket or cached
+  promise created inside an execution keeps its session after the end: an ended session drops writes and releases its
+  buffers, and `ensureTraced` inside an ended session runs untraced (a job the watchdog gave up on writes no orphan
+  trace). The watchdog flushes its job as `TIMEOUT` before `terminate()`; the `exit` hook
+  (`installTraceExitFlush`) flushes every open session as `INTERRUPTED`, so the drain timeout and the fatal handlers
+  keep the trace worth reading.
+- **Rule (what never goes in):** `src/services/trace/traceSanitize.ts` removes credentials by exact key name
+  (`authorization`, `token`, `apiKey`, … — not `nextPageToken`), `Bearer`/`Basic` tokens, URL userinfo and the values
+  of signed or credential query parameters in **every string**, wherever a `?`, `&`, `;` or `#` (also `&amp;`,
+  `&#38;`, `\u0026`) introduces them, so a URL that does not parse, a relative path or a markdown link is redacted too
+  (`SIGNATURE_PARAM` in `src/services/http/signedUrl.ts`, shared with inline media matching, plus the trace list);
+  buffers, streams and `form-data` bodies become placeholders; axios errors keep an allowlist without `config`,
+  request or headers. HTTP lines carry the path and parameters, never `baseURL` or request headers (response bodies still
+  name the gateway's cloud id in their `self` links: an identifier, not a credential); downloads log the host only, never the URL, `Location` or the body; the Jira media lookup logs no URL.
+  Interceptors are installed only on provider client instances, never on the global `axios`: alert webhooks post
+  through it with the secret in the URL path. Fixed reasons only for unreadable rows (§25). Personal data and the
+  pairing and creation markers are kept on purpose: a trace or an exported file is as sensitive as the tickets it
+  shows, readable with the management token only and served with `cache-control: no-store`.
+- **Rule (no trace there):** rule preview (§10), API routes (connection tests, catalogues, manual link, Poll Now,
+  creation-intent resolution) and alerts never run inside a session; never open one there. Code the dashboard bundles
+  (`scheduleHelper.ts`, `fieldMapping.ts`, `ruleOrganization.ts`, `src/types`) never imports `traceContext.ts`
+  (`node:async_hooks` breaks the web build and the image's `web` stage, §26).
+- **Rule (a separate file, never in a backup):** the store (`src/db/traceStore.ts`) is `<db base>.traces.db` next to
+  the main database (`data/sync.traces.db`), mode 0600, opened by `server.ts` after the main database. It is not
+  migrated: a file of another schema version, or a corrupt one, is deleted and created again; any other failure to
+  open it turns tracing off for the process (health shows it; sync is unaffected). Backups copy only the main file, so
+  never move trace tables into it, and never name the file `sync-*.db` (the backup glob).
+- **Rule (retention, size and noise):** traces are kept `traceHours`, the traces of failed executions
+  `max(traceHours, failedTraceDays)` (`trace_retention`, `traceRetention` in `src/db/retention.ts`); above `maxMb` the
+  oldest non-failed traces are evicted first. Failed means `FAILED`, `RETRY`, `TIMEOUT`, `INTERRUPTED`, a `FAILED`
+  sync_logs entry or a failed polling cycle; a failed trace marks the earlier traces of its run failed, never later
+  ones. `DEFERRED` is not failed (§46): the worker's gates, the schedule, `RecordBusyError` and a rate limit inside a
+  run end `DEFERRED`, and identical consecutive deferrals of a run that did nothing (no remote write, no WARN or ERROR) are
+  stored once with `repeat_count`; a deferral after a write keeps its own trace. An execution
+  that ends `NO_CHANGE` or `DEFERRED` without a remote write and without a WARN or ERROR line keeps its INFO lines only
+  (linked sweeps make most runs no-ops), so decisions a no-op must explain are written at INFO. A `SKIPPED` execution
+  keeps its DEBUG lines: the source record it read explains the skip (a live check of a filtered issue showed only the
+  filter text without it).
+- **Rule (bounded reads):** `TraceStore.list` walks one indexed equality (record through `trace_records`, run,
+  rule, failed) or rowid windows, checks the other filters inside the walk and stops at `TRACE_SCAN_BUDGET` with a
+  cursor, as §27 requires of the sync log; a short page with a cursor is not the end. `from` becomes a rowid bound
+  through the flush order (`started_at + duration_ms`), not `started_at` (a long execution flushes after a later
+  short one), and `to` bounds the walk at `to` plus the longest stored execution; the bounds read `MIN`/`MAX(rowid)`
+  as two subqueries and the failed propagation names `idx_traces_run` (`INDEXED BY`): without statistics SQLite would
+  scan. The size cap is set from the settings right after the open, so no size check evicts against a default. The export pages the list, yields between pages and stops at `TRACE_EXPORT_MAX_TRACES` /
+  `TRACE_EXPORT_MAX_RAW_BYTES`. `trace_records` holds a run's records and a polling cycle's discovered and dropped ids,
+  never sweep ids.
+- **Why:** a trace exists to be read after something went wrong, so it must survive the failure (watchdog, exit) and
+  must never be the failure. Its content is the tickets' own content and the requests that carried it, so it may not
+  leak what the tickets do not: credentials, capability URLs, files. Traces are many (every no-op sweep run) and
+  short-lived: in the main database they would enter every backup in plaintext and grow a file that never shrinks.
+- **Check:** `src/tests/traceContext.test.ts` (roots, joins, ended sessions, timers, concurrency, budget, quiet rule,
+  outcomes, exit flush), `src/tests/traceSanitize.test.ts` (keys, URLs in text and HTML, tokens, binaries, errors,
+  caps), `src/tests/traceHttp.test.ts` (lines, bodies, summaries, errors rejected unchanged, streams untouched,
+  multipart, pacing, no global interceptors), `src/tests/traceStore.test.ts` (file, mode, recreate, disabled store,
+  coalescing, propagation, paging and budget, purge and eviction), `src/tests/traceRetention.test.ts`,
+  `src/tests/traceWorker.test.ts` (one trace per execution, deferrals, retry, failure, timeout, no leak into the next
+  job), `src/tests/tracePolling.test.ts` (cycles, drops, outcomes), `src/tests/traceHandlers.test.ts` (handler lines,
+  no-op, validation errors, nothing without a session), `src/tests/apiTraces.test.ts` (routes, export, no credential in
+  a file, retention settings and audit) and `src/tests/dashboardTraces.test.ts`.
+- **Known remainders:**
+  - A provider call shared through an in-flight cache (`MetadataListCache`) is traced in the execution that started
+    it; another execution that awaits it shows no HTTP line for it.
+  - A trace appears when its execution ends: a hung job shows up at its watchdog, and a process killed without an
+    `exit` event (SIGKILL, out of memory) loses the open traces.
+  - Polling skips that run every second (not due, outside the schedule, a site's rate-limit pause, maintenance) and
+    jobs that are never claimed leave no trace; the first-cycle line is shown while a direction has never completed a
+    cycle, not only on the cycle that created its state.
+  - The worker's header shows no `scheduled_by` (a claim does not read it), and the handlers' detail (per-field
+    mapping, filter conditions, transitions, recovery, comment and attachment reasons) follows in later changes.
+  - Successful GETs log their size only; the handlers log the records they read.
+  - After a database restore the trace file stays; an export prints a rule revision only when it is not newer than the
+    trace.

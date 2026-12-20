@@ -4,8 +4,8 @@ export type {
   AdminAuditEntry, AdminAuditPage, AdminAuthMode, DailyStatsDay, DashboardStats, ErrorCategory, FreshResolveField, HealthPollingRow, HealthReport, IgnoredRecord, InboxDetails, InboxGroup, InboxIntent, InboxJob, InboxJobGroup, InboxJobGroupPage, InboxJobGroups, InboxLink, InboxPollingItem,
   InboxRuleItem, InboxSummary, InboxSystemItem, IntegrationRevision, IntegrationRevisionsPage, IntegrationListResponse, IntegrationRule, IntegrationSummary, InvalidIntegration, JiraCreateMetaFieldInfo, JiraCreateMetaResult, JiraTransitionField, JiraTransitionPath, LinkDetails, LinkedSweepConfig, LinkedSweepStatus, LinkPendingItem, LinkRow, LinkRunSummary,
   JqlTestResult, LinkSideState, LinkState, MigrationItemDiagnostic,
-  MigrationTask, PendingWork, PollingCoverage, PollingScan, PollingState, QueueHoldKind, QueueHourlyStats, QueueJob, QueueJobHold, QueueJobWait, QueueListJob, QueueTier, RevisionKind, RuleChange, RuleFolder, RuleOrganization, RulePreviewResult, SyncLog, SyncLogRun, SyncLogStatus, TriggerFiltersConfig,
-  TriggerFiltersListOrScope,
+  MigrationTask, PendingWork, PollingCoverage, PollingScan, PollingState, QueueHoldKind, QueueHourlyStats, QueueJob, QueueJobHold, QueueJobWait, QueueListJob, QueueTier, RevisionKind, RuleChange, RuleFolder, RuleOrganization, RulePreviewResult, SettingSource, SyncLog, SyncLogRun, SyncLogStatus, TriggerFiltersConfig,
+  TraceDetail, TraceKind, TraceLevel, TraceLine, TraceOutcome, TracePage, TraceRetentionConfig, TraceStoreStatus, TraceSummary, TriggerFiltersListOrScope,
 } from '../types/index.js';
 import type { MigrationTask } from '../types/index.js';
 

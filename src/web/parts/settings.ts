@@ -1,12 +1,24 @@
 import type { ApiClient } from '../apiClient.js';
 import type { App } from '../app.js';
-import type { BackupStatus, HealthPollingRow, LinkedSweepStatus, PollingCoverage } from '../dto.js';
+import type { BackupStatus, HealthPollingRow, LinkedSweepStatus, PollingCoverage, SettingSource, TraceRetentionConfig, TraceStoreStatus } from '../dto.js';
 
-/** The Settings tab: maintenance pause, scheduled-sync status, log retention and database backups. */
+/** The trace retention fields: the limits the server accepts, the label of the field and the environment variable behind it. */
+const TRACE_RETENTION_FIELDS = {
+  traceHours: { min: 1, max: 168, label: 'Keep traces for (hours)', env: 'TRACE_RETENTION_HOURS' },
+  failedTraceDays: { min: 1, max: 30, label: 'Keep traces of failed executions for (days)', env: 'TRACE_FAILED_RETENTION_DAYS' },
+  maxMb: { min: 100, max: 102400, label: 'Trace storage limit (MB)', env: 'TRACE_MAX_MB' },
+} as const;
+type TraceRetentionKey = keyof typeof TRACE_RETENTION_FIELDS;
+
+/** The Settings tab: maintenance pause, scheduled-sync status, log and debug trace retention and database backups. */
 export function settingsPart(api: ApiClient) {
   return {
     retentionForm: { logsDays: 30, source: 'default' } as { logsDays: number; source: string },
     isSavingRetention: false,
+    traceRetentionForm: { traceHours: 24, failedTraceDays: 7, maxMb: 1024, sources: { traceHours: 'default', failedTraceDays: 'default', maxMb: 'default' } } as TraceRetentionConfig,
+    /** The trace store as the server reports it; null while unknown or when this process has no trace store. */
+    traceStoreStatus: null as TraceStoreStatus | null,
+    isSavingTraceRetention: false,
     backupState: { config: { enabled: true, intervalHours: 24, keep: 7 }, supported: true, downloadAllowed: false, directory: '', running: false, lastError: null, backups: [] } as BackupStatus,
     backupForm: { enabled: true, intervalHours: 24, keep: 7 },
     isSavingBackup: false,
@@ -83,6 +95,85 @@ export function settingsPart(api: ApiClient) {
       } catch (e) {
         this.notify((e as Error).message, 'error');
       } finally { this.isSavingRetention = false; }
+    },
+
+    /** Where a trace retention value comes from: the dashboard, its environment variable or the default. */
+    traceRetentionSourceText(key: TraceRetentionKey): string {
+      const source: SettingSource = this.traceRetentionForm.sources[key];
+      if (source === 'settings') return 'Set in the dashboard';
+      return source === 'environment' ? 'From the ' + TRACE_RETENTION_FIELDS[key].env + ' environment variable' : 'Default';
+    },
+
+    /** One line about the trace store: off, unknown, or its size, trace count and the last eviction for the size limit. */
+    get traceStoreText(): string {
+      const status = this.traceStoreStatus;
+      if (!status) return 'The trace storage status is not available.';
+      if (!status.enabled) return 'Debug traces are off: the trace file could not be opened. Synchronization is not affected.';
+      const size = status.sizeBytes === null ? 'unknown size' : this.formatBackupSize(status.sizeBytes);
+      const count = status.traceCount === null ? '' : ', ' + status.traceCount + (status.traceCount === 1 ? ' trace' : ' traces');
+      const eviction = status.lastEvictionAt ? '. The oldest traces were last evicted ' + this.formatDate(status.lastEvictionAt) + ' to stay under the limit' : '';
+      return 'Trace storage is on: ' + size + count + eviction + '.';
+    },
+
+    /**
+     * Loads the trace retention values and the store status. With `statusOnly` (the status line's Refresh) only the status
+     * refreshes and the form stays as it is, so an edit in progress is never overwritten.
+     */
+    async fetchTraceRetentionSettings(statusOnly = false): Promise<void> {
+      try {
+        const res = await api.request('/api/settings/trace-retention');
+        if (res.status === 401) return;
+        const data = await res.json();
+        if (!res.ok) return;
+        this.traceStoreStatus = data.status ?? null;
+        if (!statusOnly) this.applyTraceRetention(data);
+      } catch (e) {
+        console.error('Failed to load trace retention settings', e);
+      }
+    },
+
+    /** Takes the three values and their sources of a server answer into the form (a value that is not a number is ignored). */
+    applyTraceRetention(data: Partial<TraceRetentionConfig>): void {
+      const form = this.traceRetentionForm;
+      const sources = { ...form.sources, ...(data.sources || {}) };
+      const number = (value: unknown, current: number) => (typeof value === 'number' && Number.isFinite(value) ? value : current);
+      this.traceRetentionForm = {
+        traceHours: number(data.traceHours, form.traceHours), failedTraceDays: number(data.failedTraceDays, form.failedTraceDays), maxMb: number(data.maxMb, form.maxMb), sources
+      };
+    },
+
+    /** The first value of the form outside the limits the server accepts, as a sentence; '' when all three are valid. */
+    traceRetentionProblem(): string {
+      for (const key of Object.keys(TRACE_RETENTION_FIELDS) as TraceRetentionKey[]) {
+        const field = TRACE_RETENTION_FIELDS[key];
+        const value = Number(this.traceRetentionForm[key]);
+        if (!Number.isInteger(value) || value < field.min || value > field.max) return field.label + ' must be a whole number from ' + field.min + ' to ' + field.max + '.';
+      }
+      return '';
+    },
+
+    async saveTraceRetentionSettings(): Promise<void> {
+      if (this.isSavingTraceRetention) return;
+      const problem = this.traceRetentionProblem();
+      if (problem) {
+        this.notify(problem, 'error');
+        return;
+      }
+      this.isSavingTraceRetention = true;
+      try {
+        const form = this.traceRetentionForm;
+        const res = await api.request('/api/settings/trace-retention', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ traceHours: Number(form.traceHours), failedTraceDays: Number(form.failedTraceDays), maxMb: Number(form.maxMb) })
+        });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.error || 'Failed to save trace retention');
+        this.applyTraceRetention(data);
+        this.notify('Trace retention saved');
+      } catch (e) {
+        this.notify((e as Error).message, 'error');
+      } finally { this.isSavingTraceRetention = false; }
     },
 
     /** Pauses or resumes sync for maintenance (no confirmation: it is undone with one click), then reloads health for the banner. */

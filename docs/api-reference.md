@@ -35,6 +35,8 @@ The **Jira ⟷ Freshworks Sync Hub** exposes a RESTful management API and pollin
   - [POST /api/notifications/discard](#post-apinotificationsdiscard)
   - [GET /api/settings/retention](#get-apisettingsretention)
   - [POST /api/settings/retention](#post-apisettingsretention)
+  - [GET /api/settings/trace-retention](#get-apisettingstrace-retention)
+  - [POST /api/settings/trace-retention](#post-apisettingstrace-retention)
   - [GET /api/settings/maintenance](#get-apisettingsmaintenance)
   - [POST /api/settings/maintenance](#post-apisettingsmaintenance)
   - [GET /api/settings/backup](#get-apisettingsbackup)
@@ -87,6 +89,10 @@ The **Jira ⟷ Freshworks Sync Hub** exposes a RESTful management API and pollin
   - [GET /api/logs](#get-apilogs)
   - [GET /api/logs/runs](#get-apilogsruns)
   - [GET /api/logs/export](#get-apilogsexport)
+  - [GET /api/traces](#get-apitraces)
+  - [GET /api/traces/:id](#get-apitracesid)
+  - [GET /api/traces/:id/download](#get-apitracesiddownload)
+  - [GET /api/traces/export](#get-apitracesexport)
   - [GET /api/audit/admin](#get-apiauditadmin)
   - [POST /api/sync/manual](#post-apisyncmanual)
   - [GET /api/queue](#get-apiqueue)
@@ -241,12 +247,13 @@ Detailed, read-only health evaluation. Requires the management token (Bearer or 
   "rateLimits": [{ "connectionId": "c1", "name": "Freshservice prod", "provider": "fresh", "pausedUntil": "2026-11-05T14:34:00.000Z" }],
   "polling": [{ "integrationId": "abc", "name": "IT desk", "direction": "JIRA_TO_FRESH", "lastCompletedAt": "2026-11-05T14:29:10.000Z", "lastError": null, "nextRunAt": "2026-11-05T14:31:10.000Z", "stale": false, "cursor": "2026-11-05T14:29:10.000Z", "lastScan": "FULL", "coverage": "CURRENT", "activeSweep": { "state": "DONE", "lastAt": "2026-11-05T14:29:10.000Z" }, "closedSweep": { "state": "DONE", "lastAt": "2026-11-05T02:29:10.000Z" } }],
   "backups": { "supported": true, "enabled": true, "lastBackupAt": "2026-11-05T02:00:00.000Z", "lastError": null, "overdue": false },
+  "traceStore": { "enabled": true, "sizeBytes": 18874368, "walBytes": 0, "traceCount": 412, "lastEvictionAt": null },
   "maintenance": { "paused": false, "since": null, "resumedAt": null },
   "inbox": { "total": 2, "counts": { "system": 0, "rules": 0, "polling": 0, "intents": 0, "links": 1, "jobs": 1 }, "unavailable": [] }
 }
 ```
 
-Problems are reported only for enabled integrations that have both connections and are inside their operating schedule (polling does not run outside it), and only for the directions the rule still polls: a polling `lastError`, or no completed cycle for `max(3 x pollingIntervalSeconds, 600)` seconds; FAILED queue jobs; the oldest due PENDING job waiting more than 900 s (jobs of a rate-limited site are parked until its pause ends, so they are not due); and, when backups are enabled, a backup error or no backup for `2 x intervalHours` (or none at all after 30 minutes of uptime). `database.sizeBytes` is the SQLite file size from `page_count x page_size`; `database.walBytes` is the size of the `-wal` file (null for an in-memory database or when it does not exist). Any problem yields `degraded`. `rateLimits` lists the connections held back by a provider rate limit (an HTTP 429, or a Freshworks window whose budget the headers reported as used up), same-site siblings included; a pause alone is not a problem. Each integration row whose stored configuration cannot be parsed is one `rules` problem, whether the rule is enabled or not and also while sync is paused: `Rule "<name>" (<id>) has invalid configuration; polling and sync skip it. Restore the database from a backup to keep its synced pairs, or delete the rule on the Sync rules tab (its pairs are forgotten)`. Saved alert destinations that cannot be read (setting `notification_config` encrypted while `SETTINGS_ENCRYPTION_KEY` is not set, or not valid) are one `alerts` problem, also while sync is paused, with the fixed text of [`GET /api/notifications`](#saved-failure-alert-notifications) (`Alert destinations cannot be read, so no failure alert is sent: …`). Each problem is `{ area, message }` with `area` one of `database`, `queue`, `polling`, `backups`, `rules`, `alerts`; the dashboard uses it to link to the tab where the operator can act (`rules` opens Sync rules, `alerts` opens Notifications).
+`traceStore` (omitted when the server has no trace store) is information only: `enabled: false` means the trace file could not be opened and nothing is traced, and neither that nor the file's size changes `status` or adds a problem. `lastEvictionAt` is when traces were last evicted to stay under the size cap (null since start: never). Problems are reported only for enabled integrations that have both connections and are inside their operating schedule (polling does not run outside it), and only for the directions the rule still polls: a polling `lastError`, or no completed cycle for `max(3 x pollingIntervalSeconds, 600)` seconds; FAILED queue jobs; the oldest due PENDING job waiting more than 900 s (jobs of a rate-limited site are parked until its pause ends, so they are not due); and, when backups are enabled, a backup error or no backup for `2 x intervalHours` (or none at all after 30 minutes of uptime). `database.sizeBytes` is the SQLite file size from `page_count x page_size`; `database.walBytes` is the size of the `-wal` file (null for an in-memory database or when it does not exist). Any problem yields `degraded`. `rateLimits` lists the connections held back by a provider rate limit (an HTTP 429, or a Freshworks window whose budget the headers reported as used up), same-site siblings included; a pause alone is not a problem. Each integration row whose stored configuration cannot be parsed is one `rules` problem, whether the rule is enabled or not and also while sync is paused: `Rule "<name>" (<id>) has invalid configuration; polling and sync skip it. Restore the database from a backup to keep its synced pairs, or delete the rule on the Sync rules tab (its pairs are forgotten)`. Saved alert destinations that cannot be read (setting `notification_config` encrypted while `SETTINGS_ENCRYPTION_KEY` is not set, or not valid) are one `alerts` problem, also while sync is paused, with the fixed text of [`GET /api/notifications`](#saved-failure-alert-notifications) (`Alert destinations cannot be read, so no failure alert is sent: …`). Each problem is `{ area, message }` with `area` one of `database`, `queue`, `polling`, `backups`, `rules`, `alerts`; the dashboard uses it to link to the tab where the operator can act (`rules` opens Sync rules, `alerts` opens Notifications).
 
 `version` is the version in `package.json`. `build` is the `git describe --tags --always --dirty` text the image was built with (build argument `APP_BUILD`; the tag for a release image), or `null` when the build did not set it. The public `GET /api/health` does not return them.
 
@@ -426,6 +433,7 @@ Prometheus text exposition format 0.0.4 (`Content-Type: text/plain; version=0.0.
 | `sync_hub_polling_error` | gauge | `integration_id`, `direction` |
 | `sync_hub_polling_checkpoint_timestamp_seconds` | gauge | `integration_id`, `direction` (Unix time of the checkpoint) |
 | `sync_hub_rate_limit_pause_remaining_seconds` | gauge | `connection_id` (one series per connection, 0 when its site is not paused) |
+| `sync_hub_trace_store_bytes` | gauge | `file` (`main`: the debug trace file; `wal`: its write-ahead log, omitted when unknown). Only while the trace store is open |
 | `sync_hub_backup_last_success_timestamp_seconds` | gauge | none |
 | `sync_hub_queue_job_outcomes_total` | counter | `type`, `outcome` (`completed`, `failed`, `retried`, `deferred`) |
 | `sync_hub_rate_limit_pauses_total` | counter | `connection_id` (an untagged 429 counts on each connection of the integration) |
@@ -1245,6 +1253,29 @@ Saves the log retention in days. It applies at the next hourly cleanup; saving d
 - **Body**: `{ "logsDays": 14 }`. `logsDays` must be an integer from 1 to 365.
 - **Response** (`200 OK`): `{ "success": true, "logsDays": 14, "source": "settings" }`
 - **Validation**: any other body answers `400 { "error": "Invalid request body", "details": ... }`.
+
+---
+
+### GET /api/settings/trace-retention
+
+Returns the effective [debug trace](sync-engine.md#19-debug-traces) retention, where each value comes from, and the state of the trace file.
+
+- **Method**: `GET`
+- **Path**: `/api/settings/trace-retention`
+- **Response** (`200 OK`): `{ "traceHours": 24, "failedTraceDays": 7, "maxMb": 1024, "sources": { "traceHours": "default", "failedTraceDays": "default", "maxMb": "environment" }, "status": { "enabled": true, "sizeBytes": 18874368, "walBytes": 0, "traceCount": 412, "lastEvictionAt": null } }`. Each source is `settings` (saved in the dashboard), `environment` (`TRACE_RETENTION_HOURS`, `TRACE_FAILED_RETENTION_DAYS` or `TRACE_MAX_MB`) or `default`. `status` is the same object as `traceStore` in [`GET /api/health/details`](#get-apihealthdetails), or `null` when the server has no trace store.
+
+---
+
+### POST /api/settings/trace-retention
+
+Saves the debug trace retention. The three values are saved together and a purge with them starts at once (it is not waited for).
+
+- **Method**: `POST`
+- **Path**: `/api/settings/trace-retention`
+- **Body**: `{ "traceHours": 24, "failedTraceDays": 7, "maxMb": 1024 }`. `traceHours` is an integer from 1 to 168, `failedTraceDays` an integer from 1 to 30, `maxMb` an integer from 100 to 102400. Traces of failed executions are kept for the longer of `traceHours` and `failedTraceDays`.
+- **Response** (`200 OK`): `{ "success": true, "traceHours": 24, "failedTraceDays": 7, "maxMb": 1024, "sources": { ... } }`
+- **Validation**: any other body answers `400 { "error": "Invalid request body", "details": ... }`.
+- **Audit**: recorded as `settings.trace_retention.update` (resource type `settings`) with the three values as its summary.
 
 ---
 
@@ -3145,6 +3176,7 @@ A run matches when its status equals `status` and at least one of its entries ma
       "direction": "JIRA_TO_FRESH",
       "integrationId": "7f8b9c1d-2e3a-4b5c-6d7e-8f9a0b1c2d3e",
       "ruleVersion": 4,
+      "traceCount": 2,
       "jiraKey": "ITSM-104",
       "freshId": 2048,
       "message": "Updated Freshworks ticket #2048 from Jira ITSM-104 (fields: status)",
@@ -3168,6 +3200,7 @@ A run matches when its status equals `status` and at least one of its entries ma
 - `message` and `error` come from the entry that best describes the outcome: the last failed entry of a failed run, otherwise the entry about the record itself.
 - `jiraKey`, `freshId` and `action` describe the record; sub-task entries keep their own key inside `entries`. A [link reconcile](#post-apiintegrationsidreconcile-links) run spans many records: it has no `jiraKey` or `freshId`, and each entry keeps its own.
 - `ruleVersion` is the rule [revision](#get-apiintegrationsidrevisions) of the run's newest entry that has one, so the version the latest attempt that resolved the rule used (`status` and `message` likewise come from the latest attempt; an attempt that ended before resolving the rule has none). It is the latest version of the rule when the handler read it (both are read with no `await` between them, so no save falls in between). Each execution reads the rule again, so a retry after a rule change reports the newer version; each entry keeps the version of its own attempt. Absent when no entry has one.
+- `traceCount` is the number of [debug traces](#get-apitraces) kept for the run (0 when none; a run of repeated identical deferrals counts once). It is omitted when the server has no trace store, and one `run_id IN (…)` query on the trace file counts a whole page.
 - `entries` are full log entries (the fields of [GET /api/logs](#get-apilogs)) in the order they were written.
 
 ---
@@ -3186,6 +3219,67 @@ At most 10,000 runs are exported (`LOG_EXPORT_MAX_RUNS`), newest first, with the
 **JSON.** One object written incrementally: `{ "exportedAt": "<ISO>", "filters": { ... }, "runs": [ ... ], "truncated": false }`. `filters` are the normalised filters (`from`/`to` as `YYYY-MM-DD HH:MM:SS` UTC, `to` exclusive); `runs` are the runs of the list, with `integrationName`, `jiraUrl` and `freshUrl`; `truncated` is written last and is `true` when the cap stopped the export with more runs left.
 
 **CSV.** UTF-8 with a byte order mark, CRLF line endings, a header row and one row per log entry (runs newest first, entries in the order they were written); the payload is not included. Columns: `runId,runStatus,attempt,createdAt,integrationId,integrationName,direction,triggerSource,action,status,jiraKey,freshId,jiraUrl,freshUrl,message,error`. A cell is quoted when it contains a comma, a quote or a line break (quotes doubled), and a cell starting with `=`, `+`, `-`, `@`, a tab or a carriage return is prefixed with `'` so a spreadsheet does not run it as a formula.
+
+---
+
+### GET /api/traces
+
+Lists [debug traces](sync-engine.md#19-debug-traces) (summaries only), newest first. One trace is one execution; a run's attempts and deferrals are separate traces with the same `runId`. Reads only and not audited.
+
+- **Method**: `GET`
+- **Path**: `/api/traces`
+- **Query Parameters** (strict: unknown parameters answer `400 { "error": "Invalid trace query" }`; a blank value counts as absent):
+
+| Parameter | Type | Default | Description |
+|---|---|---|---|
+| `limit` | integer | `50` | `1`–`200` |
+| `cursor` | string | none | The previous page's `nextCursor` (digits only) |
+| `kind` | string | none | `RUN` or `POLL` |
+| `integrationId` | string | none | Only traces of this rule |
+| `direction` | string | none | `JIRA_TO_FRESH` or `FRESH_TO_JIRA` |
+| `failed` | string | none | Only `true` is accepted: traces kept for the failed retention |
+| `record` | string | none | A Jira key (exact, as given) or a Freshworks ticket id (`2048` or `#2048`). Matches the records of a run (including a counterpart created during it) and the ids a polling cycle discovered or dropped |
+| `runId` | string | none | Only traces of this run (1-100 characters) |
+| `from`, `to` | string | none | As in [GET /api/logs/runs](#get-apilogsruns), compared with the trace's start; `from >= to` answers `400` |
+
+- **Response** (`200 OK`): `{ "traces": [TraceSummary], "nextCursor": "4211" | null }`. A summary: `id`, `kind`, `runId`, `attempt`, `jobAttempt`, `integrationId`, `integrationName` (null when the rule is gone or unreadable), `direction`, `triggerSource`, `jiraKey`, `freshId`, `ruleVersion`, `outcome`, `reason`, `failed`, `repeatCount`, `lastAt`, `startedAt` (ISO), `durationMs`, `lineCount`, `droppedLines`, `rawBytes`, `storedBytes`, `recordsTruncated`. Without a trace store or with the store off the answer is `{ "traces": [], "nextCursor": null }`.
+- **Paging and the scan budget.** The search walks one indexed filter (record, then `runId`, then rule, then `failed`, otherwise the whole table) and checks the other filters row by row, reading at most 5,000 rows per request. A page can therefore be short, or empty, with a `nextCursor`: continue until it is `null`, as with the [logs](#get-apilogsruns).
+
+---
+
+### GET /api/traces/:id
+
+One trace with its lines.
+
+- **Method**: `GET`
+- **Path**: `/api/traces/:id`
+- **Response** (`200 OK`): `{ "trace": TraceSummary, "lines": [{ "seq": 1, "t": 1767621000000, "level": "INFO", "msg": "...", "data": { } }] }`. `t` is epoch milliseconds, `level` is `DEBUG`, `INFO`, `WARN` or `ERROR`, `data` is optional. A body that cannot be decoded gives `lines: []`.
+- **Errors**: `404 { "error": "Trace not found" }`, also when the trace store is off. Reads only and not audited.
+
+---
+
+### GET /api/traces/:id/download
+
+One trace as a text file, with the rule revision and connection context described under [export](#get-apitracesexport).
+
+- **Method**: `GET`
+- **Path**: `/api/traces/:id/download`
+- **Response headers**: `Content-Type: text/plain; charset=utf-8`, `Content-Disposition: attachment; filename="sync-trace-<first 8 characters of the id>.log"` and `Cache-Control: no-store`.
+- **Errors**: `404 { "error": "Trace not found" }`.
+
+---
+
+### GET /api/traces/export
+
+Downloads every trace that matches the filters as one text file.
+
+- **Method**: `GET`
+- **Path**: `/api/traces/export`
+- **Query Parameters**: the filters of [GET /api/traces](#get-apitraces) (`kind`, `integrationId`, `direction`, `failed`, `record`, `runId`, `from`, `to`); `limit` and `cursor` are not accepted (`400`).
+- **Response headers**: `Content-Type: text/plain; charset=utf-8`, `Content-Disposition: attachment; filename="sync-traces-YYYYMMDDTHHMMSSZ.log"` and `Cache-Control: no-store`.
+- **File**: a header (`# Sync Hub debug traces`, version and build, export time, the filter, the number of traces); the rule revisions the traces used (each once, as JSON, printed only when the revision is not newer than the trace's start, so a restored database never shows a rule that did not exist yet); the rules' connections as non-secret settings (id, name, type, platform, site or domain, `apiGateway`, service account ids; an unreadable one only as its fixed reason); then per trace a `==== TRACE <id> | …` header (kind, rule, direction, record, attempt, start, duration, outcome and reason, repeats) and its lines as `[LEVEL] <time> - [<runId>#<attempt>] message` with the data on a following tab-indented JSON line; and a footer with the count per outcome. Newlines in a message are written as `\n`.
+- **Caps**: at most 5,000 traces and 200 MB of uncompressed lines (`rawBytes`, read from the summaries first); the file then ends with a `# truncated: …` line before the `# end:` footer. The response is streamed in pages of 200 traces.
+- **Errors**: `400` for an invalid query; `404 { "error": "Debug traces are off" }` when the trace store is off. Reads only and not audited.
 
 ---
 
@@ -3666,6 +3760,8 @@ curl -H "Authorization: Bearer $MANAGEMENT_API_TOKEN" -X POST http://localhost:3
 | `POST` | `/api/notifications/discard` | Replace saved alert destinations that cannot be read with none (409 while they can be read) | None | `{ success: true }` |
 | `GET` | `/api/settings/retention` | Fetch effective log retention | None | `{ logsDays, source }` |
 | `POST` | `/api/settings/retention` | Save log retention (1-365 days) | `{ logsDays }` | `{ success: true, logsDays, source: "settings" }` |
+| `GET` | `/api/settings/trace-retention` | Fetch effective debug trace retention and trace file status | None | `{ traceHours, failedTraceDays, maxMb, sources, status }` |
+| `POST` | `/api/settings/trace-retention` | Save debug trace retention (hours 1-168, failed days 1-30, size cap 100-102400 MB) | `{ traceHours, failedTraceDays, maxMb }` | `{ success: true, traceHours, failedTraceDays, maxMb, sources }` |
 | `GET` | `/api/settings/maintenance` | Fetch the maintenance pause | None | `{ paused, since, resumedAt }` |
 | `POST` | `/api/settings/maintenance` | Pause or resume polling, the queue worker and historical migrations | `{ paused }` | `{ success: true, paused, since, resumedAt }` |
 | `GET` | `/api/settings/backup` | Fetch backup config, state and backup list | None | `{ config, supported, downloadAllowed, directory, running, lastError, backups }` |
@@ -3711,6 +3807,10 @@ curl -H "Authorization: Bearer $MANAGEMENT_API_TOKEN" -X POST http://localhost:3
 | `POST` | `/api/sync/manual` | Manual sync trigger | `{ jiraKey?, freshTicketId?, integrationId?, resumeCreationRecovery? }` | `{ success: true, jobId }` |
 | `GET` | `/api/logs/runs` | Audit log grouped by run (one processed record), searchable | Query: `limit`, `offset`, `cursor`, `status`, `q`, `integrationId`, `triggerSource`, `direction`, `from`, `to`, `runId` | `{ runs: [...], nextCursor }` |
 | `GET` | `/api/logs/export` | Download the filtered audit log (streamed) | Query: `format` (`csv`/`json`) and the filters | CSV or JSON file |
+| `GET` | `/api/traces` | Debug trace summaries, newest first | Query: `limit` (1-200, default 50), `cursor`, `kind`, `integrationId`, `direction`, `failed`, `record`, `runId`, `from`, `to` | `{ traces: [...], nextCursor }` |
+| `GET` | `/api/traces/:id` | One debug trace with its lines | None | `{ trace, lines }` |
+| `GET` | `/api/traces/:id/download` | One debug trace as a text file | None | `text/plain` attachment |
+| `GET` | `/api/traces/export` | Debug traces matching the filters as one text file (at most 5,000 traces / 200 MB) | The filters of `GET /api/traces` | `text/plain` attachment |
 | `GET` | `/api/audit/admin` | Admin audit log: authenticated mutation requests, logins and logouts, newest first (never secrets or bodies) | Query: `limit` (1-200, default 50), `cursor`, `action`, `resourceType`, `resourceId`, `actor`, `from`, `to` | `{ entries: [...], nextCursor }` |
 | `GET` | `/api/queue` | List queue jobs by status (default `failed`), filtered by rule, tier and, for `pending`, hold; `pending` jobs carry `wait` | Query: `status`, `limit`, `offset`, `integrationId`, `tier`, `hold` | `{ jobs: [...], total }` |
 | `POST` | `/api/queue/retry-all` | Requeue every `FAILED` job | None | `{ requeued, skipped }` |

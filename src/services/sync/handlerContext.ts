@@ -5,6 +5,7 @@ import type { AlertService } from '../notifications/alertService.js';
 import type { FreshTicket, IntegrationRule, JiraIssue, SyncLog } from '../../types/index.js';
 import type { InlineImageService } from './inlineImageService.js';
 import { classifySyncError } from '../queue/errorClassifier.js';
+import { currentTrace } from '../trace/traceContext.js';
 
 /** What an event handler needs to talk to the two systems of one integration. */
 export interface IntegrationClients {
@@ -39,5 +40,7 @@ export interface SyncHandlerContext {
 
 /** Logs a non-fatal failure that is intentionally not propagated; the message is sanitized. */
 export function warnSwallowed(action: string, target: string, error: unknown): void {
-  console.warn(`[SyncEngine] ${action} failed for ${target}: ${classifySyncError(error).sanitizedMessage}`);
+  const message = `${action} failed for ${target}: ${classifySyncError(error).sanitizedMessage}`;
+  console.warn(`[SyncEngine] ${message}`);
+  currentTrace()?.warn(`Not propagated: ${message}`, error);
 }

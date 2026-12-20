@@ -3,12 +3,15 @@ import type { App } from '../app.js';
 import type { SyncLog, SyncLogRun, SyncLogStatus } from '../dto.js';
 import { encodeQuery, logFilterQuery, NO_LOG_FILTERS, type LogFilters } from '../urlState.js';
 
-/** The views of the Activity logs tab: sync runs by ticket or as a timeline, or the Admin changes (GET /api/audit/admin). */
-export type LogView = 'timeline' | 'tickets' | 'admin';
+/**
+ * The views of the Activity logs tab: sync runs by ticket or as a timeline, the Admin changes (GET /api/audit/admin) or
+ * the Debug traces (GET /api/traces).
+ */
+export type LogView = 'timeline' | 'tickets' | 'admin' | 'traces';
 
 /**
- * The sync view kept in this browser (`syncHub.logView`, only 'timeline' counts). The Admin changes view is never stored:
- * its URL (`#logs?view=admin`) opens it.
+ * The sync view kept in this browser (`syncHub.logView`, only 'timeline' counts). The Admin changes and Debug traces
+ * views are never stored: their URLs (`#logs?view=admin`, `#logs?view=traces`) open them.
  */
 export function savedLogView(): 'timeline' | 'tickets' {
   try { return localStorage.getItem('syncHub.logView') === 'timeline' ? 'timeline' : 'tickets'; } catch (_e) { return 'tickets'; }
@@ -98,6 +101,11 @@ export function logsPart(api: ApiClient) {
       return Boolean(this.logFrom && this.logTo && this.logFrom > this.logTo);
     },
 
+    /** A sync view (by ticket or timeline) is shown: the one that lists runs and has the sync filters, search and export. */
+    get logShowsRuns(): boolean {
+      return this.logView !== 'admin' && this.logView !== 'traces';
+    },
+
     get logFiltersActive(): boolean {
       return Boolean(this.logQuery || this.logSearch.trim());
     },
@@ -164,19 +172,27 @@ export function logsPart(api: ApiClient) {
     },
 
     /**
-     * Switches the view of the Activity logs tab. A sync view is kept in this browser; the Admin changes view only in
-     * the URL, which is rewritten. Switching between sync runs and Admin changes loads the list now shown: neither list
-     * refreshes while the other is shown.
+     * Switches the view of the Activity logs tab. A sync view is kept in this browser; the Admin changes and Debug traces
+     * views only in the URL, which is rewritten. Switching between sync runs, Admin changes and Debug traces loads the
+     * list now shown: none of the lists refreshes while another is shown.
      */
     setLogView(view: LogView): void {
       const previous = this.logView;
       this.logView = view;
-      if (view !== 'admin') {
+      if (view === 'tickets' || view === 'timeline') {
         try { localStorage.setItem('syncHub.logView', view); } catch (_e) { /* storage unavailable */ }
       }
-      if ((previous === 'admin') === (view === 'admin')) return;
+      const list = (name: LogView) => (name === 'admin' || name === 'traces' ? name : 'runs');
+      if (list(previous) === list(view)) return;
       this.syncUrl('replace');
-      if (this.tab === 'logs') void (view === 'admin' ? this.fetchAdminAudit() : this.fetchLogs());
+      if (this.tab === 'logs') void this.loadLogView();
+    },
+
+    /** Loads the list of the view shown: the sync runs, the Admin changes or the Debug traces. */
+    loadLogView(): Promise<void> {
+      if (this.logView === 'admin') return this.fetchAdminAudit();
+      if (this.logView === 'traces') return this.fetchTraces();
+      return this.fetchLogs();
     },
 
     togglePair(pairId: string): void {
@@ -337,9 +353,9 @@ export function logsPart(api: ApiClient) {
       }, LOG_SEARCH_DELAY_MS) as unknown as number;
     },
 
-    /** Sets every filter at once, the search without its pause, and shows the sync runs (leaves the Admin changes view). */
+    /** Sets every filter at once, the search without its pause, and shows the sync runs (leaves the Admin changes and Debug traces views). */
     setLogFilters(filters: LogFilters): void {
-      if (this.logView === 'admin') this.logView = savedLogView();
+      if (!this.logShowsRuns) this.logView = savedLogView();
       clearTimeout(this.logsSearchTimer ?? undefined);
       this.logsSearchTimer = null;
       this.logFilter = filters.status;

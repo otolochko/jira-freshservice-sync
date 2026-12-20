@@ -1,7 +1,7 @@
 import type { AppDatabase } from '../../db/database.js';
 import type { BackupService } from '../../db/backup.js';
 import type { RateLimitPause } from '../queue/rateLimitPause.js';
-import type { HealthProblem, HealthReport, IntegrationRule, LinkedSweepStatus, PollingCoverage, PollingState } from '../../types/index.js';
+import type { HealthProblem, HealthReport, IntegrationRule, LinkedSweepStatus, PollingCoverage, PollingState, TraceStoreStatus } from '../../types/index.js';
 
 export type { HealthProblem, HealthReport };
 import { DEFAULT_LINKED_SWEEP } from '../../db/database.js';
@@ -95,16 +95,28 @@ export function isQueueStale(report: Pick<HealthReport, 'queue' | 'maintenance'>
   return Math.min(age, (nowMs - resumedAtMs(report)) / 1000) > QUEUE_STALE_SECONDS;
 }
 
+/** The debug trace store's status, or undefined when there is no store or it cannot say (never throws). */
+export function traceStoreStatusOf(traceStore: { status(): TraceStoreStatus } | undefined): TraceStoreStatus | undefined {
+  if (!traceStore) return undefined;
+  try {
+    return traceStore.status();
+  } catch {
+    return undefined;
+  }
+}
+
 /**
  * Evaluates the operational health of the service from SQLite, the backup service and the per-site rate limits.
  * Read-only. `error` means the database is unusable (the other sections are then empty); `degraded` means
- * at least one problem was detected.
+ * at least one problem was detected. The debug trace store is reported as information only: a disabled store
+ * never degrades the status.
  */
 export function buildHealthReport(
   db: AppDatabase,
   backupService: BackupService,
   rateLimitPause: RateLimitPause | undefined,
-  nowMs: number = Date.now()
+  nowMs: number = Date.now(),
+  traceStore?: { status(): TraceStoreStatus }
 ): HealthReport {
   const report: HealthReport = {
     status: 'ok', checkedAt: new Date(nowMs).toISOString(), ...appVersion(), uptimeSeconds: process.uptime(), problems: [],
@@ -124,6 +136,8 @@ export function buildHealthReport(
     return report;
   }
   report.database = { ok: true, ...db.getStorageInfo() };
+  const traceStatus = traceStoreStatusOf(traceStore);
+  if (traceStatus) report.traceStore = traceStatus;
   // While paused, polling and the queue wait on purpose: staleness is not a problem then, and counts from the resume after it.
   const maintenance = maintenanceState(db);
   report.maintenance = maintenance;

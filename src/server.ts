@@ -5,7 +5,8 @@ import dotenv from 'dotenv';
 import { fileURLToPath } from 'node:url';
 
 import { AppDatabase } from './db/database.js';
-import { retentionOptions } from './db/retention.js';
+import { retentionOptions, tracePurgeConfig } from './db/retention.js';
+import { TraceStore } from './db/traceStore.js';
 import { maintenanceState } from './db/maintenance.js';
 import { BackupService, BackupInProgressError } from './db/backup.js';
 import { SyncEngine } from './services/sync/syncEngine.js';
@@ -20,6 +21,7 @@ import { safeErrorHandler, safeLoggerOptions } from './services/http/logSafety.j
 import { applySecurityHeaders } from './services/http/securityHeaders.js';
 import { managementTokenDigest } from './services/http/sessionAuth.js';
 import { appVersion } from './services/health/appVersion.js';
+import { flushOpenTracesSync, installTraceExitFlush } from './services/trace/traceContext.js';
 
 dotenv.config({ quiet: true }); // newer dotenv prints a banner that would break JSON logs
 
@@ -84,18 +86,32 @@ async function bootstrap() {
   if (managementToken) {
     db.purgeExpiredSessions(Date.now(), managementTokenDigest(managementToken));
   }
+  // Debug traces (Project Pitfalls §48): their own file next to the database. A store that cannot be opened disables
+  // tracing for this process and never stops the start; open sessions are flushed when the process exits.
+  let traceStore: TraceStore | undefined;
+  try {
+    traceStore = TraceStore.open(DB_PATH);
+  } catch (err) {
+    traceStore = undefined;
+    fastify.log.warn({ err }, 'Debug trace store could not be opened; tracing is off');
+  }
+  // The configured size cap before the first write: the write-triggered size check must never evict against a default.
+  traceStore?.setMaxMb(tracePurgeConfig(db).maxMb);
+  installTraceExitFlush();
+  const traceSink = traceStore?.enabled ? traceStore : undefined;
+  if (traceStore && !traceStore.enabled) fastify.log.warn('Debug trace store could not be opened; tracing is off');
   const alertService = new AlertService(db);
   const backupService = new BackupService(db);
   backupService.cleanupTemp();
   const rateLimitPause = new RateLimitPause();
-  const syncEngine = new SyncEngine(db, alertService, rateLimitPause);
+  const syncEngine = new SyncEngine(db, alertService, rateLimitPause, { traceSink });
   // The persisted maintenance pause, read on every check so a pause or resume applies at once and survives restarts.
   const isPaused = () => maintenanceState(db).paused;
   const maintenance = maintenanceState(db);
   if (maintenance.paused) {
     fastify.log.warn({ since: maintenance.since }, 'Sync is paused for maintenance: polling, the queue worker and historical migrations hold until it is resumed');
   }
-  const queueWorker = new QueueWorker(db, syncEngine, alertService, undefined, { isPaused, concurrency: queueConcurrency() }, rateLimitPause);
+  const queueWorker = new QueueWorker(db, syncEngine, alertService, undefined, { isPaused, concurrency: queueConcurrency(), traceSink }, rateLimitPause);
   const migrationEngine = new MigrationEngine(db, syncEngine, rateLimitPause, { isPaused });
   const pollingService = new PollingService(db, syncEngine, {
     onRepeatedFailure: async (integrationId, direction, error) => {
@@ -103,11 +119,12 @@ async function bootstrap() {
         message: `${direction} discovery failed three consecutive times; checkpoint retained.`,
         entityKey: integrationId, integrationId, triggerSource: 'POLLING', error, permanent: true });
     },
-    isPaused
+    isPaused,
+    traceSink
   }, rateLimitPause);
 
   // Routes
-  await fastify.register(apiRoutes, { prefix: '/api', db, migrationEngine, alertService, syncEngine, backupService, rateLimitPause, queueWorker, pollingService });
+  await fastify.register(apiRoutes, { prefix: '/api', db, migrationEngine, alertService, syncEngine, backupService, rateLimitPause, queueWorker, pollingService, traceStore });
 
   // Static Assets / Session-Gated Dashboard UI
   const publicDir = path.resolve(__dirname, '../public');
@@ -124,6 +141,16 @@ async function bootstrap() {
       }
     } catch (err) {
       fastify.log.error({ err }, 'Retention purge failed');
+    }
+    // Asynchronous (batches that yield); its own failure is only logged.
+    try {
+      void traceStore?.purge(tracePurgeConfig(db))
+        .then(result => {
+          if (result.expired + result.evicted > 0) fastify.log.info({ traces: result }, 'Debug trace purge completed');
+        })
+        .catch(err => fastify.log.error({ err }, 'Debug trace purge failed'));
+    } catch (err) {
+      fastify.log.error({ err }, 'Debug trace purge failed');
     }
   };
   const retentionStartup = setTimeout(runRetention, 60_000).unref();
@@ -158,6 +185,9 @@ async function bootstrap() {
     await Promise.all([queueDrained, migrationEngine.stop()]);
     await backupService.idle(); // closing SQLite during an online backup would break it
     db.close();
+    // A session still open after the drain (a hung job) is written as INTERRUPTED while the store is open.
+    flushOpenTracesSync();
+    traceStore?.close();
   });
   let shuttingDown = false;
   const shutdown = async () => {

@@ -93,6 +93,12 @@ Authorization: Bearer <MANAGEMENT_API_TOKEN>
 
 SIGINT/SIGTERM stops every queue slot from claiming, drains discovery, then waits for all running queue jobs and migration work before closing SQLite. Run one server process per database.
 
+## Debug trace of a cycle
+
+Each rule and direction that passes the due check and the operating schedule writes one `POLL` [debug trace](sync-engine.md#19-debug-traces) when its cycle ends (Activity logs → Debug traces, filter kind `POLL`; the cycle's `outcome` is `FOUND`, `EMPTY`, `PARTIAL`, `FAILED` or `ABANDONED`). It shows what the cycle decided, in order: the trigger (scheduled or Poll Now) and interval, a first-cycle line when the direction has never completed a cycle (older records need Bulk Migration), the window (checkpoint minus the overlap), the Jira JQL with its page tokens or the Freshworks request parameters, the ids found on each page, the Freshworks tickets that were not queued with the reason for each (and the routing attributes that decided it), the enqueue result per id (inserted, already waiting, or raised to a higher tier), the linked sweeps queued or deferred, and the checkpoint written with its `FULL` or `PARTIAL` scan. A rule with no readable clients writes a short `FAILED` trace with its fixed reason.
+
+A cycle that does not start leaves no trace: not due yet, outside the operating schedule, a site's rate-limit pause, the maintenance pause, a disabled rule. The record ids a cycle found or dropped are searchable (`record` filter); sweep ids are not.
+
 ## Maintenance pause
 
 `POST /api/settings/maintenance` with `{ "paused": true }` (Settings → Maintenance pause) stops discovery without touching any rule: no pass starts, and a direction that is reading pages stops when its current page request returns, without queueing that page or completing its cycle. Its checkpoint, `nextRunAt`, `lastError` and sweep timestamps stay as they were, and nothing writes `polling_state` while paused (rules without connections included). Already queued `POLL_SYNC` jobs wait, because the queue worker claims nothing either. After the resume the next pass reads from the retained checkpoint (minus the five-minute overlap), so changes made during the pause are discovered, and linked-record sweeps that fell due run in that pass. Health does not mark polling stale while paused and, after the resume, counts staleness from the resume time. The pause is stored in the database and survives restarts. See [Deployment](deployment.md#maintenance-windows) and [Project Pitfalls §23](project-pitfalls.md).

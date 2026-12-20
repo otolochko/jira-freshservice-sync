@@ -1,4 +1,6 @@
+import type { SettingSource, TraceRetentionConfig } from '../types/index.js';
 import type { AppDatabase } from './database.js';
+import type { TracePurgeConfig } from './traceStore.js';
 
 /** Positive number from env, otherwise the default. */
 export function positiveEnv(name: string, fallback: number): number {
@@ -22,4 +24,45 @@ export function retentionOptions(db: AppDatabase): { completedJobsHours: number;
     failedJobsDays: positiveEnv('RETENTION_FAILED_JOBS_DAYS', 30),
     logsDays: logRetention(db).logsDays
   };
+}
+
+/** Ranges and defaults of the debug trace retention (setting `trace_retention`, Settings → Data retention). */
+export const TRACE_RETENTION_LIMITS = {
+  traceHours: { min: 1, max: 168, fallback: 24, env: 'TRACE_RETENTION_HOURS' },
+  failedTraceDays: { min: 1, max: 30, fallback: 7, env: 'TRACE_FAILED_RETENTION_DAYS' },
+  maxMb: { min: 100, max: 102400, fallback: 1024, env: 'TRACE_MAX_MB' }
+} as const;
+
+/**
+ * Debug trace retention, each value on its own: the dashboard setting when it is an integer in range, then the
+ * environment variable when it is one, then the default. Read on every call.
+ */
+export function traceRetention(db: AppDatabase): TraceRetentionConfig {
+  const stored = db.getSetting<Record<string, unknown>>('trace_retention');
+  const inRange = (value: unknown, min: number, max: number): value is number =>
+    typeof value === 'number' && Number.isInteger(value) && value >= min && value <= max;
+  const resolve = (name: keyof typeof TRACE_RETENTION_LIMITS): { value: number; source: SettingSource } => {
+    const { min, max, fallback, env } = TRACE_RETENTION_LIMITS[name];
+    const fromSetting = stored && typeof stored === 'object' ? stored[name] : undefined;
+    if (inRange(fromSetting, min, max)) return { value: fromSetting, source: 'settings' };
+    const raw = process.env[env]?.trim();
+    const fromEnv = raw ? Number(raw) : NaN;
+    if (inRange(fromEnv, min, max)) return { value: fromEnv, source: 'environment' };
+    return { value: fallback, source: 'default' };
+  };
+  const traceHours = resolve('traceHours');
+  const failedTraceDays = resolve('failedTraceDays');
+  const maxMb = resolve('maxMb');
+  return {
+    traceHours: traceHours.value,
+    failedTraceDays: failedTraceDays.value,
+    maxMb: maxMb.value,
+    sources: { traceHours: traceHours.source, failedTraceDays: failedTraceDays.source, maxMb: maxMb.source }
+  };
+}
+
+/** Argument for `TraceStore.purge`. */
+export function tracePurgeConfig(db: AppDatabase): TracePurgeConfig {
+  const { traceHours, failedTraceDays, maxMb } = traceRetention(db);
+  return { traceHours, failedTraceDays, maxMb };
 }

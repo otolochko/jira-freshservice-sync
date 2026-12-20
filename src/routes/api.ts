@@ -23,7 +23,8 @@ import { adminActor, auditDetails, registerAdminAudit, type AuditIdentity } from
 import { diffRuleSnapshots, type RuleSnapshot } from '../services/config/ruleRevisions.js';
 import { MAX_RULE_TAGS, folderNameProblem, normalizeFolderName, normalizeRuleTag, normalizeRuleTags, organizationChanges, ruleTagProblem,
   type NamedRuleOrganization } from '../services/config/ruleOrganization.js';
-import { logRetention } from '../db/retention.js';
+import { logRetention, traceRetention, tracePurgeConfig } from '../db/retention.js';
+import type { TraceListFilters, TraceStore } from '../db/traceStore.js';
 import { maintenanceState, setMaintenancePaused } from '../db/maintenance.js';
 import { BackupService, BackupInProgressError } from '../db/backup.js';
 import fs from 'node:fs';
@@ -44,6 +45,8 @@ import { linkState } from '../services/sync/linkSnapshots.js';
 import { connectionReader, linkRow, linkSideState } from '../services/sync/linkRow.js';
 import { recordRefResolver } from '../services/sync/logRunUrls.js';
 import { exportLogs } from '../services/http/logExport.js';
+import { exportTraces, integrationNamer, renderTraceFile } from '../services/trace/traceExport.js';
+import { appVersion } from '../services/health/appVersion.js';
 import { previewRule } from '../services/sync/rulePreview.js';
 import { templatePlaceholders } from '../services/sync/textTemplate.js';
 import { buildHealthReport } from '../services/health/healthReport.js';
@@ -380,6 +383,7 @@ const bodySchemas: Record<string, z.ZodTypeAny> = {
     z.object({ type: z.literal('fresh'), name: connectionName, config: z.object({ ...freshConfigFields, apiKey: text }).superRefine(platformMatchesDomain) })
   ]),
   '/settings/retention': z.object({ logsDays: z.number().int().min(1).max(365) }),
+  '/settings/trace-retention': z.object({ traceHours: z.number().int().min(1).max(168), failedTraceDays: z.number().int().min(1).max(30), maxMb: z.number().int().min(100).max(102400) }),
   '/settings/maintenance': z.object({ paused: z.boolean() }).strict(),
   '/settings/backup': z.object({ enabled: z.boolean(), intervalHours: z.number().int().min(1).max(168), keep: z.number().int().min(1).max(90) }),
   '/settings/notifications': z.object({ enabled: z.boolean(), channel: z.enum(['SLACK', 'TEAMS', 'DISCORD', 'GENERIC_WEBHOOK']).default('SLACK'), webhookUrl: z.union([webhookUrl, z.literal('')]).default(''), notifyOnFailure: z.boolean().optional(), notifyOnPermanentFailOnly: z.boolean().optional() }),
@@ -604,6 +608,42 @@ function parseLogBound(value: string, isTo: boolean): string | null {
   return new Date(Math.min(ms, LOG_BOUND_MAX_MS)).toISOString().slice(0, 19).replace('T', ' ');
 }
 
+const traceFilterShape = {
+  kind: blankAsAbsent(z.enum(['RUN', 'POLL']).optional()),
+  integrationId: blankAsAbsent(z.string().min(1).max(200).optional()),
+  direction: blankAsAbsent(z.enum(['JIRA_TO_FRESH', 'FRESH_TO_JIRA']).optional()),
+  failed: blankAsAbsent(z.literal('true').optional()),
+  record: blankAsAbsent(z.string().max(200).optional()),
+  runId: blankAsAbsent(z.string().min(1).max(100).optional()),
+  from: blankAsAbsent(z.string().max(40).optional()),
+  to: blankAsAbsent(z.string().max(40).optional())
+};
+
+/**
+ * Trace search filters of a validated query, or null for an invalid date or a `from` that is not before `to`. The
+ * bounds parse like the log filters, as epoch milliseconds. A record of digits (with or without `#`) is a Freshworks
+ * ticket id and is searched as `#<id>`; anything else (a Jira key) as given.
+ */
+function toTraceFilters(query: { kind?: 'RUN' | 'POLL'; integrationId?: string; direction?: TraceListFilters['direction']; failed?: 'true'; record?: string; runId?: string; from?: string; to?: string }): TraceListFilters | null {
+  const bound = (value: string | undefined, isTo: boolean): number | undefined | null => {
+    if (value === undefined) return undefined;
+    const text = parseLogBound(value, isTo);
+    return text === null ? null : Date.parse(`${text.replace(' ', 'T')}Z`);
+  };
+  const from = bound(query.from, false);
+  const to = bound(query.to, true);
+  if (from === null || to === null) return null;
+  if (from !== undefined && to !== undefined && from >= to) return null;
+  const digits = /^#?(\d+)$/.exec(query.record ?? '');
+  // A Jira key is stored as Jira writes it (upper case), like the Activity logs' exact search (logEntryFilter).
+  const record = query.record === undefined ? undefined : digits ? `#${digits[1].replace(/^0+(?=\d)/, '')}`
+    : /^[A-Za-z][A-Za-z0-9_]*-\d+$/.test(query.record) ? query.record.toUpperCase() : query.record;
+  const filters: TraceListFilters = { kind: query.kind, integrationId: query.integrationId, direction: query.direction,
+    failed: query.failed === 'true' ? true : undefined, record, runId: query.runId, from, to };
+  for (const key of Object.keys(filters) as Array<keyof TraceListFilters>) if (filters[key] === undefined) delete filters[key];
+  return filters;
+}
+
 /** Normalised search filters of a validated query, or null for an invalid date or a `from` that is not before `to`. */
 function toLogFilters(query: { status?: LogRunFilters['status']; q?: string; integrationId?: string; triggerSource?: LogRunFilters['triggerSource']; direction?: LogRunFilters['direction']; from?: string; to?: string }): LogRunFilters | null {
   const from = query.from === undefined ? undefined : parseLogBound(query.from, false);
@@ -617,11 +657,12 @@ function toLogFilters(query: { status?: LogRunFilters['status']; q?: string; int
 
 export async function apiRoutes(
   fastify: FastifyInstance,
-  opts: { db: AppDatabase; migrationEngine: MigrationEngine; alertService: AlertService; syncEngine?: SyncEngine; backupService?: BackupService; rateLimitPause?: RateLimitPause; queueWorker?: QueueWorker; pollingService?: PollingService; now?: () => number }
+  opts: { db: AppDatabase; migrationEngine: MigrationEngine; alertService: AlertService; syncEngine?: SyncEngine; backupService?: BackupService; rateLimitPause?: RateLimitPause; queueWorker?: QueueWorker; pollingService?: PollingService; traceStore?: TraceStore; now?: () => number }
 ) {
   const { db, migrationEngine, alertService } = opts;
   const syncEngine = opts.syncEngine || new SyncEngine(db, alertService, opts.rateLimitPause);
   const backupService = opts.backupService ?? new BackupService(db);
+  const traceStore = opts.traceStore;
   const creationIntents = new CreationIntentService(db, integrationId => syncEngine.getClients(integrationId),
     { withRecordLocks: (keys, work) => syncEngine.withRecordLocks(keys, work), rateLimitPause: opts.rateLimitPause, now: opts.now });
   const manualLinks = new ManualLinkService(db, syncEngine);
@@ -758,7 +799,7 @@ export async function apiRoutes(
   // The Inbox counts come from the same synchronous snapshot as the report (no await in between).
   fastify.get('/health/details', async (req, reply) => {
     const nowMs = now();
-    const report = buildHealthReport(db, backupService, opts.rateLimitPause, nowMs);
+    const report = buildHealthReport(db, backupService, opts.rateLimitPause, nowMs, opts.traceStore);
     if (report.status !== 'error') {
       try {
         report.inbox = inboxSummary(db, report, nowMs, logInboxGroupError(req));
@@ -810,7 +851,7 @@ export async function apiRoutes(
   });
 
   fastify.get('/metrics', async (_req, reply) => {
-    return reply.type(METRICS_CONTENT_TYPE).send(renderMetrics(db, backupService, { rateLimitPause: opts.rateLimitPause, queueWorker: opts.queueWorker }));
+    return reply.type(METRICS_CONTENT_TYPE).send(renderMetrics(db, backupService, { rateLimitPause: opts.rateLimitPause, queueWorker: opts.queueWorker, traceStore: opts.traceStore }));
   });
 
   // --- Dashboard Session Authentication ---
@@ -1146,6 +1187,18 @@ export async function apiRoutes(
     auditDetails(req, { summary: { logsDays } });
     db.setSetting('retention_config', { logsDays });
     return { success: true, logsDays, source: 'settings' };
+  });
+
+  // --- Settings: Debug trace retention (the trace store purges on its own hourly timer too) ---
+  fastify.get('/settings/trace-retention', async () => ({ ...traceRetention(db), status: traceStore ? traceStore.status() : null }));
+
+  fastify.post('/settings/trace-retention', async (req: FastifyRequest) => {
+    const { traceHours, failedTraceDays, maxMb } = req.body as { traceHours: number; failedTraceDays: number; maxMb: number };
+    auditDetails(req, { summary: { traceHours, failedTraceDays, maxMb } });
+    db.setSetting('trace_retention', { traceHours, failedTraceDays, maxMb });
+    // Applies the new limits now; the purge never rejects and is not waited for.
+    void traceStore?.purge(tracePurgeConfig(db)).catch(() => {});
+    return { success: true, ...traceRetention(db) };
   });
 
   // --- Settings: Maintenance pause (polling, the queue worker and historical migrations hold; rules stay as they are) ---
@@ -2268,6 +2321,13 @@ export async function apiRoutes(
     return { logs };
   });
 
+  /** Adds `traceCount` (debug traces kept for the run, 0 when none) to a page of runs; unchanged when tracing is off. */
+  const withTraceCounts = <T extends { runId: string }>(runs: T[]): Array<T & { traceCount?: number }> => {
+    if (!traceStore?.enabled) return runs;
+    const counts = traceStore.countByRunIds(runs.map(run => run.runId));
+    return runs.map(run => ({ ...run, traceCount: counts.get(run.runId) ?? 0 }));
+  };
+
   // One row per processed record, with its entries; the status filter applies to runs, the other filters to entries.
   fastify.get('/logs/runs', async (req: FastifyRequest, reply: FastifyReply) => {
     const query = z.object({
@@ -2282,12 +2342,12 @@ export async function apiRoutes(
     const resolver = recordRefResolver(db);
     if (runId) {
       const run = db.getLogRun(runId);
-      return { runs: run ? [resolver.enrich(run)] : [], nextCursor: null };
+      return { runs: withTraceCounts(run ? [resolver.enrich(run)] : []), nextCursor: null };
     }
     const filters = toLogFilters(query.data);
     if (!filters || (offset !== undefined && cursor !== undefined)) return reply.code(400).send({ error: 'Invalid log query' });
     const result = db.searchLogRuns({ limit, offset, cursor, filters });
-    return { runs: result.runs.map(resolver.enrich), nextCursor: result.nextCursor };
+    return { runs: withTraceCounts(result.runs.map(resolver.enrich)), nextCursor: result.nextCursor };
   });
 
   // Administrative changes through this API, newest first (keyset paging by `cursor`); never purged.
@@ -2321,6 +2381,63 @@ export async function apiRoutes(
     reply.header('content-disposition', `attachment; filename="sync-logs-${stamp}.${format}"`);
     reply.header('cache-control', 'no-store');
     return reply.send(Readable.from(exportLogs(db, format, filters)));
+  });
+
+  // --- Debug traces (Project Pitfalls §48): one trace per execution, kept in their own file; reads only ---
+  const traceFilterEcho = (query: Record<string, unknown>): Record<string, string | number | boolean | undefined> => {
+    const echo: Record<string, string | number | boolean | undefined> = {};
+    for (const key of ['kind', 'integrationId', 'direction', 'failed', 'record', 'runId', 'from', 'to']) {
+      if (typeof query[key] === 'string') echo[key] = query[key] as string;
+    }
+    return echo;
+  };
+
+  fastify.get('/traces', async (req: FastifyRequest, reply: FastifyReply) => {
+    const query = z.object({
+      limit: blankAsAbsent(z.coerce.number().int().min(1).max(200).default(50)),
+      cursor: blankAsAbsent(z.string().regex(/^\d{1,16}$/).optional()),
+      ...traceFilterShape
+    }).strict().safeParse(req.query);
+    if (!query.success) return reply.code(400).send({ error: 'Invalid trace query' });
+    const filters = toTraceFilters(query.data);
+    if (!filters) return reply.code(400).send({ error: 'Invalid trace query' });
+    if (!traceStore?.enabled) return { traces: [], nextCursor: null };
+    const page = traceStore.list(filters, { cursor: query.data.cursor, limit: query.data.limit });
+    const nameOf = integrationNamer(db);
+    return { traces: page.traces.map(trace => ({ ...trace, integrationName: nameOf(trace.integrationId) })), nextCursor: page.nextCursor };
+  });
+
+  // Registered before /traces/:id; the static segment wins either way.
+  fastify.get('/traces/export', async (req: FastifyRequest, reply: FastifyReply) => {
+    const query = z.object({ ...traceFilterShape }).strict().safeParse(req.query);
+    if (!query.success) return reply.code(400).send({ error: 'Invalid trace query' });
+    const filters = toTraceFilters(query.data);
+    if (!filters) return reply.code(400).send({ error: 'Invalid trace query' });
+    if (!traceStore?.enabled) return reply.code(404).send({ error: 'Debug traces are off' });
+    const stamp = new Date().toISOString().replace(/[-:]/g, '').replace(/\.\d+/, '');
+    const { version, build } = appVersion();
+    reply.header('content-type', 'text/plain; charset=utf-8');
+    reply.header('content-disposition', `attachment; filename="sync-traces-${stamp}.log"`);
+    reply.header('cache-control', 'no-store');
+    return reply.send(Readable.from(exportTraces(db, traceStore, filters, { version, build, filter: traceFilterEcho(query.data) })));
+  });
+
+  fastify.get('/traces/:id', async (req: FastifyRequest<{ Params: { id: string } }>, reply: FastifyReply) => {
+    const found = traceStore?.enabled ? traceStore.get(req.params.id) : null;
+    if (!found) return reply.code(404).send({ error: 'Trace not found' });
+    const detail = { trace: { ...found.trace, integrationName: integrationNamer(db)(found.trace.integrationId) }, lines: found.lines };
+    return detail;
+  });
+
+  fastify.get('/traces/:id/download', async (req: FastifyRequest<{ Params: { id: string } }>, reply: FastifyReply) => {
+    const found = traceStore?.enabled ? traceStore.get(req.params.id) : null;
+    if (!found) return reply.code(404).send({ error: 'Trace not found' });
+    const trace = { ...found.trace, integrationName: integrationNamer(db)(found.trace.integrationId) };
+    const { version, build } = appVersion();
+    reply.header('content-type', 'text/plain; charset=utf-8');
+    reply.header('content-disposition', `attachment; filename="sync-trace-${trace.id.slice(0, 8)}.log"`);
+    reply.header('cache-control', 'no-store');
+    return reply.send(renderTraceFile(db, [{ trace, lines: found.lines }], { version, build, filter: { id: trace.id } }));
   });
 
   // --- Manual Sync Trigger ---

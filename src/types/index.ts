@@ -639,6 +639,103 @@ export interface SyncLogRun {
   integrationName?: string | null;
   jiraUrl?: string | null;
   freshUrl?: string | null;
+  /** Added by the API: the debug traces kept for this run (0 when none, or the trace store is off). */
+  traceCount?: number;
+}
+
+/** A debug trace records one execution: a queue job's run of a record (or a migration item), or a polling cycle. */
+export type TraceKind = 'RUN' | 'POLL';
+export type TraceLevel = 'DEBUG' | 'INFO' | 'WARN' | 'ERROR';
+/**
+ * How an execution ended. RUN: SUCCESS, NO_CHANGE, SKIPPED, DEFERRED (schedule, rate limit, busy record, connection:
+ * not a failure), RETRY (a failed attempt that will be retried), FAILED, TIMEOUT (job watchdog), INTERRUPTED (the
+ * process exited with the execution open). POLL: FOUND (records queued), EMPTY, PARTIAL (a partial scan), FAILED,
+ * ABANDONED (the rule or its connections changed during the cycle).
+ */
+export type TraceOutcome = 'SUCCESS' | 'NO_CHANGE' | 'SKIPPED' | 'DEFERRED' | 'RETRY' | 'FAILED' | 'TIMEOUT' | 'INTERRUPTED'
+  | 'FOUND' | 'EMPTY' | 'PARTIAL' | 'ABANDONED';
+
+/** One trace as listed: everything but its lines. Times are ISO strings. */
+export interface TraceSummary {
+  id: string;
+  kind: TraceKind;
+  /** The run (queue job id, migration item run id) the execution belongs to; null for a polling cycle. */
+  runId: string | null;
+  /** The Activity logs attempt the execution wrote its entries under; null when it wrote none. */
+  attempt: number | null;
+  /** The queue job's attempt number at the claim; null outside the queue. */
+  jobAttempt: number | null;
+  integrationId: string | null;
+  /** Added by the API: the rule's current name (null when the rule is gone or unreadable). */
+  integrationName?: string | null;
+  direction: 'JIRA_TO_FRESH' | 'FRESH_TO_JIRA' | null;
+  triggerSource: string | null;
+  jiraKey: string | null;
+  freshId: number | null;
+  ruleVersion: number | null;
+  outcome: TraceOutcome;
+  /** A short fixed or sanitized reason for the outcome. */
+  reason: string | null;
+  /** Kept for the failed retention: the execution failed, or a later execution of its run did. */
+  failed: boolean;
+  /** Identical consecutive deferrals of one run are stored once: how many there were, and when the last one was. */
+  repeatCount: number;
+  lastAt: string | null;
+  startedAt: string;
+  durationMs: number | null;
+  lineCount: number;
+  /** Lines left out: past the size budget, or the DEBUG lines of an execution that changed nothing. */
+  droppedLines: number;
+  rawBytes: number;
+  storedBytes: number;
+  /** A polling cycle saw more record ids than the record search indexes. */
+  recordsTruncated: boolean;
+}
+
+/** One line of a trace. `data` is sanitized JSON (credentials, signed URL parameters and file contents removed). */
+export interface TraceLine {
+  seq: number;
+  /** Milliseconds since the epoch. */
+  t: number;
+  level: TraceLevel;
+  msg: string;
+  data?: unknown;
+}
+
+/** Response of GET /api/traces/:id. */
+export interface TraceDetail {
+  trace: TraceSummary;
+  lines: TraceLine[];
+}
+
+/** Response of GET /api/traces; a short page with a cursor is not the end (bounded scan, like the Activity logs). */
+export interface TracePage {
+  traces: TraceSummary[];
+  nextCursor: string | null;
+}
+
+export type SettingSource = 'settings' | 'environment' | 'default';
+
+/** Debug trace retention (GET/POST /api/settings/trace-retention). */
+export interface TraceRetentionConfig {
+  /** Hours to keep traces (1–168). */
+  traceHours: number;
+  /** Days to keep the traces of failed executions (1–30); never less than `traceHours`. */
+  failedTraceDays: number;
+  /** Size cap of the trace store in MB (100–102400); the oldest traces are evicted above it, failed ones last. */
+  maxMb: number;
+  sources: { traceHours: SettingSource; failedTraceDays: SettingSource; maxMb: SettingSource };
+}
+
+/** The trace store as health and Settings show it. */
+export interface TraceStoreStatus {
+  /** False when the trace file could not be opened: nothing is traced, sync is unaffected. */
+  enabled: boolean;
+  sizeBytes: number | null;
+  walBytes: number | null;
+  traceCount: number | null;
+  /** When traces were last evicted to stay under the size cap (null: never since start). */
+  lastEvictionAt: string | null;
 }
 
 export interface QueueJob {
@@ -1020,6 +1117,8 @@ export interface HealthReport {
   maintenance: MaintenanceState;
   /** Inbox item counts; set only by GET /api/health/details, null when they could not be computed. */
   inbox?: InboxSummary | null;
+  /** The debug trace store; information only, a disabled store is not a problem. Absent when the server has none. */
+  traceStore?: TraceStoreStatus;
 }
 
 /** Groups of the Inbox (GET /api/inbox), in display order. */

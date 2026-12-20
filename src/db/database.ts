@@ -36,6 +36,7 @@ import {
 } from '../types/index.js';
 import { decryptSetting, deriveSettingsKey, encryptSetting, isEncryptedSetting } from './settingsCrypto.js';
 import { currentLogRun } from './logRun.js';
+import { currentTrace } from '../services/trace/traceContext.js';
 import { diffRuleSnapshots, revisionSummary, type RuleSnapshot } from '../services/config/ruleRevisions.js';
 import { jobGroupId } from '../services/health/inboxCause.js';
 import { folderNameKey } from '../services/config/ruleOrganization.js';
@@ -82,6 +83,13 @@ export const QUEUE_PRIORITY = { MANUAL: 10, DISCOVERY: 20, RESYNC: 30, SWEEP: 40
 export type QueuePriority = typeof QUEUE_PRIORITY[keyof typeof QUEUE_PRIORITY];
 /** The tier names, most urgent first. */
 export const QUEUE_TIERS = ['MANUAL', 'DISCOVERY', 'RESYNC', 'SWEEP'] as const satisfies ReadonlyArray<keyof typeof QUEUE_PRIORITY>;
+
+/** What `enqueuePollingEntities` did with one record id: a new job, a waiting job kept, or a waiting job raised to a more urgent tier. */
+export interface EnqueuedPollingEntity {
+  id: string | number;
+  jobId: string;
+  action: 'inserted' | 'coalesced' | 'raised';
+}
 
 /** A job the queue worker is running, as the fair claim weighs it. */
 export interface RunningJob {
@@ -3008,6 +3016,8 @@ export class AppDatabase {
       run?.direction ?? null,
       run?.ruleVersion ?? null
     );
+    // The debug trace of the execution mirrors every entry (Project Pitfalls §48).
+    currentTrace()?.noteSyncLog(log, run);
   }
 
   getLogs(limit = 100, offset = 0, status?: string): SyncLog[] {
@@ -3175,29 +3185,36 @@ export class AppDatabase {
   /**
    * Coalesce waiting jobs; an in-flight record can still acquire one follow-up job. Jobs are queued at `priority`
    * (default DISCOVERY; the linked-record sweep passes SWEEP, operator requeues MANUAL). A waiting job of the same record
-   * is raised to the more urgent of its tier and this one, never lowered.
+   * is raised to the more urgent of its tier and this one, never lowered. Returns what happened to each id, in order:
+   * `inserted` a new job, `coalesced` a waiting job kept as it was, `raised` a waiting job moved to this more urgent tier.
    */
   enqueuePollingEntities(integrationId: string, direction: PollingState['direction'], ids: Array<string | number>,
-    options?: { priority?: QueuePriority }): void {
+    options?: { priority?: QueuePriority }): EnqueuedPollingEntity[] {
     const priority = options?.priority ?? QUEUE_PRIORITY.DISCOVERY;
+    const results: EnqueuedPollingEntity[] = [];
     this.db.transaction(() => {
-      const waiting = this.db.prepare("SELECT 1 FROM queue_jobs WHERE dedup_key = ? AND status = 'PENDING'");
+      const waiting = this.db.prepare("SELECT id FROM queue_jobs WHERE dedup_key = ? AND status = 'PENDING'");
       const raise = this.db.prepare("UPDATE queue_jobs SET priority = ? WHERE dedup_key = ? AND status = 'PENDING' AND priority > ?");
       const insert = this.db.prepare(`INSERT INTO queue_jobs
         (id, type, payload, status, attempts, max_attempts, scheduled_at, dedup_key, priority, integration_id)
         VALUES (?, 'POLL_SYNC', ?, 'PENDING', 0, 5, ?, ?, ?, ?)`);
       for (const entityId of ids) {
         const key = pollJobKey(integrationId, direction, entityId);
-        if (waiting.get(key)) {
-          raise.run(priority, key, priority);
+        const existing = waiting.get(key) as { id: string } | undefined;
+        if (existing) {
+          const raised = raise.run(priority, key, priority).changes > 0;
+          results.push({ id: entityId, jobId: existing.id, action: raised ? 'raised' : 'coalesced' });
           continue;
         }
         const payload = direction === 'JIRA_TO_FRESH'
           ? { integrationId, direction, jiraKey: String(entityId) }
           : { integrationId, direction, freshTicketId: Number(entityId) };
-        insert.run(crypto.randomUUID(), JSON.stringify(payload), new Date().toISOString(), key, priority, integrationId);
+        const jobId = crypto.randomUUID();
+        insert.run(jobId, JSON.stringify(payload), new Date().toISOString(), key, priority, integrationId);
+        results.push({ id: entityId, jobId, action: 'inserted' });
       }
     })();
+    return results;
   }
 
   /**

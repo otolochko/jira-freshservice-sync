@@ -3,13 +3,14 @@ import axios from 'axios';
 import { Agent as HttpAgent } from 'node:http';
 import { Agent as HttpsAgent } from 'node:https';
 import { BlockList, isIP } from 'node:net';
+import { currentTrace } from '../trace/traceContext.js';
 
 const MAX_BYTES = 25 * 1024 * 1024;
 const MAX_REDIRECTS = 5;
 const TIMEOUT_MS = 30_000;
 const TOO_LARGE = `Attachment exceeds size limit (${MAX_BYTES / 1024 / 1024} MB)`;
 export type Address = { address: string; family: 4 | 6 };
-type Response = { status: number; location?: string; encoding?: string; body: Buffer };
+type Response = { status: number; location?: string; encoding?: string; contentType?: string; body: Buffer };
 type Dependencies = {
   resolve: (hostname: string) => Promise<Address[]>;
   request: (url: URL, authorization: string | undefined, address: Address | undefined, remainingMs: number) => Promise<Response>;
@@ -124,8 +125,10 @@ const defaultDependencies: Dependencies = {
       });
       const location = result.headers.location;
       const encoding = result.headers['content-encoding'];
+      const contentType = result.headers['content-type'];
       return { status: result.status, location: typeof location === 'string' ? location : undefined,
-        encoding: typeof encoding === 'string' ? encoding : undefined, body: Buffer.from(result.data) };
+        encoding: typeof encoding === 'string' ? encoding : undefined,
+        contentType: typeof contentType === 'string' ? contentType : undefined, body: Buffer.from(result.data) };
     } catch (err) {
       // axios stops reading at the cap with a plain error; only its message tells it from a transport failure.
       if (err instanceof Error && err.message.startsWith('maxContentLength size of')) throw new Error(TOO_LARGE);
@@ -188,11 +191,40 @@ export function isAttachmentTooLarge(err: unknown): boolean {
     response.data.errors.some((item: any) => item?.code === 'invalid_size'));
 }
 
-/** Download an attachment without disclosing credentials or allowing external DNS rebinding. */
-export async function downloadAttachment(options: {
+type DownloadOptions = {
   url: string; baseUrl: string; authorization: string; provider: 'jira' | 'fresh';
   freshPlatform?: 'freshservice' | 'freshdesk'; allowCredentialed?: boolean; dependencies?: Dependencies;
-}): Promise<Buffer> {
+};
+/** What a traced download reports besides its outcome; never a URL beyond its host, a header or the body. */
+type DownloadProgress = { redirects: number; host: string; contentType?: string };
+
+/**
+ * Download an attachment without disclosing credentials or allowing external DNS rebinding. Inside a debug trace it
+ * records the host, size, content type, redirect hops and the reason of a failure, never the URL, a header or the file.
+ */
+export async function downloadAttachment(options: DownloadOptions): Promise<Buffer> {
+  const trace = currentTrace();
+  if (!trace) return fetchAttachment(options);
+  const progress: DownloadProgress = { redirects: 0, host: '' };
+  try { progress.host = new URL(options.url, options.baseUrl).hostname; } catch { /* an invalid URL is reported below */ }
+  trace.debug(`Attachment download (${options.provider}) from ${progress.host || 'an invalid URL'}`);
+  try {
+    const body = await fetchAttachment(options, progress);
+    trace.info(`Attachment downloaded (${options.provider}): ${body.length} bytes`, {
+      bytes: body.length, contentType: progress.contentType ?? null, redirects: progress.redirects, finalHost: progress.host
+    });
+    return body;
+  } catch (err) {
+    const reason = isAttachmentTooLarge(err) ? 'TOO_LARGE' : isAttachmentPolicyRejection(err) ? 'POLICY_REJECTED' : 'FAILED';
+    // The messages are this module's fixed texts (a provider error is replaced before it gets here).
+    trace.warn(`Attachment download failed (${options.provider}): ${reason}`, {
+      reason, message: err instanceof Error ? err.message : 'error', redirects: progress.redirects, host: progress.host
+    });
+    throw err;
+  }
+}
+
+async function fetchAttachment(options: DownloadOptions, progress?: DownloadProgress): Promise<Buffer> {
   const deps = options.dependencies ?? defaultDependencies;
   const deadline = Date.now() + TIMEOUT_MS;
   let base: URL; let url: URL;
@@ -209,6 +241,7 @@ export async function downloadAttachment(options: {
     if (sameOrigin && !inlineHop && !credentialedPathAllowed(url, raw, options.provider, options.freshPlatform, base)) throw new Error('Attachment URL rejected');
     if (!sameOrigin && (url.protocol !== 'https:' || url.port || !approvedHost(url, options.provider, base))) throw new Error('Attachment host rejected');
     if (!sameOrigin) leftProviderOrigin = true;
+    if (progress) { progress.redirects = redirects; progress.host = url.hostname; }
     let address: Address | undefined;
     if (!sameOrigin || inlineHop) {
       const dnsTime = deadline - Date.now();
@@ -235,6 +268,7 @@ export async function downloadAttachment(options: {
       continue;
     }
     if (response.status !== 200) throw new Error(`Attachment download failed (HTTP ${response.status})`);
+    if (progress) progress.contentType = response.contentType;
     return response.body;
   }
   throw new Error('Attachment redirect rejected');

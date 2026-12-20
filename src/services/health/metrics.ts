@@ -2,7 +2,8 @@ import type { AppDatabase } from '../../db/database.js';
 import type { BackupService } from '../../db/backup.js';
 import type { RateLimitPause } from '../queue/rateLimitPause.js';
 import type { QueueWorker } from '../queue/queueWorker.js';
-import { isPollingExpected, pollsDirection } from './healthReport.js';
+import { isPollingExpected, pollsDirection, traceStoreStatusOf } from './healthReport.js';
+import type { TraceStoreStatus } from '../../types/index.js';
 import { maintenanceState } from '../../db/maintenance.js';
 
 /** Content-Type of the Prometheus text exposition format. */
@@ -33,7 +34,7 @@ class Exposition {
 export function renderMetrics(
   db: AppDatabase,
   backupService: BackupService,
-  deps: { rateLimitPause?: RateLimitPause; queueWorker?: QueueWorker } = {},
+  deps: { rateLimitPause?: RateLimitPause; queueWorker?: QueueWorker; traceStore?: { status(): TraceStoreStatus } } = {},
   nowMs: number = Date.now()
 ): string {
   const out = new Exposition();
@@ -97,6 +98,14 @@ export function renderMetrics(
     const newest = backupService.list()[0];
     if (newest) out.family('sync_hub_backup_last_success_timestamp_seconds', 'gauge', 'Unix time of the newest database backup.',
       [{ value: Date.parse(newest.createdAt) / 1000 }]);
+  }
+
+  // The debug trace file (Project Pitfalls §48), only while the store is open and can say.
+  const traces = traceStoreStatusOf(deps.traceStore);
+  if (traces?.enabled && traces.sizeBytes !== null) {
+    out.family('sync_hub_trace_store_bytes', 'gauge', 'Size of the debug trace store file and of its write-ahead log in bytes.', [
+      { labels: { file: 'main' }, value: traces.sizeBytes },
+      ...(traces.walBytes === null ? [] : [{ labels: { file: 'wal' }, value: traces.walBytes }])]);
   }
 
   if (deps.queueWorker) {

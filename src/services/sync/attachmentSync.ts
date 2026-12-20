@@ -8,6 +8,7 @@ import { deliverSideEffect, recoveryAttachmentFilename, sideEffectKey, throwSide
 import { AmbiguousMediaError, collectAdfMedia, comparableFilename, isTransientError, resolveJiraMediaAttachments } from './inlineMediaEmbedding.js';
 import { isJiraCommentInternal } from './commentSync.js';
 import { classifySyncError } from '../queue/errorClassifier.js';
+import { currentTrace } from '../trace/traceContext.js';
 import { assertAttachmentSize, isAttachmentTooLarge } from '../http/attachmentDownloader.js';
 import { completeEffect, effectIdentity, escapeHtml, itemFailure, requireMarkerlessTargetBot } from './sideEffectHelpers.js';
 
@@ -300,6 +301,7 @@ async function collectInternalCommentAttachments(
           const status = Number(err?.response?.status ?? err?.status);
           if (isTransientError(err) || status === 401 || status === 403) throw err;
           console.warn(`[SyncEngine] Could not resolve Jira internal comment media on ${jiraKey}:`, classifySyncError(err).sanitizedMessage);
+          currentTrace()?.warn(`[SyncEngine] Could not resolve Jira internal comment media on ${jiraKey}: ${classifySyncError(err).sanitizedMessage}`);
         }
       }
 

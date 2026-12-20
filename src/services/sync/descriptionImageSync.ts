@@ -11,6 +11,7 @@ import { recordFreshWrite } from './linkSnapshots.js';
 import { effectIdentity, itemFailure } from './sideEffectHelpers.js';
 import { sideEffectKey, throwSideEffectFailures } from './sideEffectRecovery.js';
 import { warnSwallowed } from './handlerContext.js';
+import { currentTrace } from '../trace/traceContext.js';
 import {
   collectAdfMedia, comparableFilename, descriptionAsWrittenToJira, freshAttachmentUrl, freshUrlAttachmentId, imagesAsPlaceholders, isTransientError, omittedImageKey,
   omittedImagesAsPlaceholders, positiveIntId, resolveJiraMediaAttachments, restoreOmittedImages, restoreTransferredImages, stableImageUrl, unescapeHtml,
@@ -62,6 +63,7 @@ export async function embedKnownFreshImages(
   } catch (err: any) {
     if (isTransientError(err)) throw err;
     console.warn(`[SyncEngine] Could not embed known images for Jira ${jiraKey}: ${classifySyncError(err).sanitizedMessage}`);
+    currentTrace()?.warn(`[SyncEngine] Could not embed known images for Jira ${jiraKey}: ${classifySyncError(err).sanitizedMessage}`);
     return html;
   }
 }
@@ -337,6 +339,7 @@ export async function syncJiraDescriptionImagesToFresh(
   } catch (err: any) {
     if (isTransientError(err)) throw err;
     console.warn(`[SyncEngine] Could not resolve description images of Jira ${jiraKey}: ${classifySyncError(err).sanitizedMessage}`);
+    currentTrace()?.warn(`[SyncEngine] Could not resolve description images of Jira ${jiraKey}: ${classifySyncError(err).sanitizedMessage}`);
     return;
   }
 

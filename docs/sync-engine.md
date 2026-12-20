@@ -34,6 +34,7 @@ This document provides a comprehensive technical reference for the core bidirect
 16. [Operating Schedule & Reconciliation](#16-operating-schedule--reconciliation)
 17. [Manual Link, Unlink & Ignored Records](#17-manual-link-unlink--ignored-records)
 18. [Rule History and Rollback](#18-rule-history-and-rollback)
+19. [Debug Traces](#19-debug-traces)
 
 ---
 
@@ -973,3 +974,61 @@ Every change of a rule is kept as a numbered revision (JFSHD-127; table [`integr
 - **Connections, slug and on/off state stay.** Link identity is scoped by connection ([§1](#connection-scoped-identity)), so a restored snapshot never moves a rule with links to other connections, never drops ignored records, and never switches a rule on or off. The config slug is the rule's identity for declarative apply, so a restore never changes it either. A rule built from the snapshot that equals the current rule (connections, slug and `enabled` aside, compared after that normalisation) is refused, and nothing is saved.
 - **Mapping signatures replay the change.** Before the save, `initializeMappingSignatures` gives links that have no mapping signatures yet the signatures of the rule as stored now (never the restored ones). At its next sync in each direction, a pair whose stored signatures differ from the rule's (field mappings per target, `@status`, `@priority`, `@assignee`, `@labelTagFilter`; `jiraConfigChanged` / `freshConfigChanged`) writes the affected targets even when its source did not change, exactly as after an edit ([Mapping application and partial delivery](#mapping-application-and-partial-delivery)). The writes record their baselines as usual ([Layer 2](#layer-2-sha-256-state-hashing)), so they are not echoed.
 - **Nothing remote is undone.** A rollback writes only the local rule. Records created or updated under the newer configuration, comments and attachments already copied, transitions already made and pairing artifacts stay as they are. Settings without a signature (title and comment header templates, Jira transition fields and paths, comment, attachment and sub-task options, trigger filters, the schedule) apply only to later processing.
+
+---
+
+## 19. Debug Traces
+
+A debug trace is the line-by-line record of one **execution**, kept for a short time so an operator can see why a record was or was not synced without reproducing it. It complements the [Activity logs](ui-design.md#activity-logs) (which hold decisions in a fixed vocabulary, kept for the log retention) and never replaces them. Storage: the separate [trace file](database.md#32-the-trace-file-tracesdb); API: [`GET /api/traces`](api-reference.md#get-apitraces); dashboard: Activity logs → **Debug traces**; retention: [Configuration §2.7](configuration.md#27-debug-trace-retention-trace_retention). See [Project Pitfalls §48](project-pitfalls.md).
+
+### What is one trace
+
+- **A queue job execution** (`kind` `RUN`): one trace per claim, so a job that is deferred, retried and then delivered has one trace per attempt, all with the job id as `run_id`. A historical migration item is one trace per handler call. A resync of one pair is a `RUN` of its job.
+- **A polling cycle** (`kind` `POLL`): one trace per rule and direction that passed the due and operating-schedule check, empty cycles included (a short trace). A cycle skipped before that point (not due, outside the schedule, a site's rate-limit pause, the maintenance pause) leaves no trace. The one exception is a rule with no readable clients, which writes a short `FAILED` trace with its fixed reason.
+- Each execution collects its lines in memory in its own `AsyncLocalStorage` session (`traceContext.ts`), independent of the Activity logs run, and writes once when it ends. Closed sessions drop later writes. A session still open at process exit (the watchdog, the drain timeout, a fatal path) is flushed `INTERRUPTED` by the `exit` hook; the watchdog marks its own job `TIMEOUT` first.
+
+### Outcomes
+
+| Kind | Outcome | Meaning |
+|---|---|---|
+| `RUN` | `SUCCESS` | The handler finished and changed something, or the run ended normally |
+| `RUN` | `NO_CHANGE` | A decision point found nothing to do (checksum no-op, no field changes, suppression) |
+| `RUN` | `SKIPPED` | The handler left the record on purpose (scope, filters, ignored, conflict policy) |
+| `RUN` | `DEFERRED` | Postponed without using an attempt: schedule, rate limit, connection, busy record ([§46](project-pitfalls.md)); not failed |
+| `RUN` | `RETRY` | A transient failure with attempts left; the reason carries the retry arithmetic; failed |
+| `RUN` | `FAILED` | Fatal, exhausted or any other error out of the root; failed |
+| `RUN` | `TIMEOUT` / `INTERRUPTED` | The job watchdog tripped / the process exited with the execution open; failed |
+| `POLL` | `FOUND` / `EMPTY` | The cycle queued records / found nothing |
+| `POLL` | `PARTIAL` | The scan stopped at a page cap and the checkpoint is partial (shown as catching up) |
+| `POLL` | `FAILED` / `ABANDONED` | An error / the rule, its connection or the pause changed during the cycle; failed / not failed |
+
+Handlers set a `NO_CHANGE` or `SKIPPED` hint at their decision points; the root maps the end of the execution (`classifyRunTraceError`): `ScheduleDeferredError`, `RecordBusyError`, a classified `RATE_LIMIT` and the worker's gates give `DEFERRED`.
+
+- **Failed marking.** A trace is `failed` when its outcome is `RETRY`, `FAILED`, `TIMEOUT`, `INTERRUPTED`, or when the execution wrote a `FAILED` Activity log entry. A flush with `failed` and a `run_id` also marks the earlier traces of that run failed (backward only, same transaction), so the attempts that led to a failure keep the longer failed retention. Later traces are never changed.
+- **Deferral coalescing.** A `DEFERRED` trace that did nothing (no remote write, no WARN or ERROR line, not failed), whose run's latest trace is such a `DEFERRED` trace with the same reason, updates that row (`repeat_count`, `last_at`) instead of inserting one: a record waiting on a connection gate re-defers every minute and would otherwise fill the file. Only the run's latest trace coalesces; a rate limit met after a write keeps its own trace.
+- **Quiet rule.** An execution that ends `NO_CHANGE` or `DEFERRED` with no remote write, no alert sent, no `WARN` or `ERROR` and no failure keeps its `INFO` (and above) lines only; the DEBUG lines are replaced by one marker (`N DEBUG lines omitted`). A remote write is a successful non-GET request noticed by the HTTP layer. A `SKIPPED` execution keeps its DEBUG lines, since the source record it read explains the skip.
+
+### Size budget
+
+Per trace: the first 768 KB are kept, then a ring of the last 256 KB, and `WARN` and `ERROR` lines that fall out of the ring are kept from the middle up to a further 256 KB. A marker line says how many lines were dropped (`dropped_lines`). Per line: data over 64 KB becomes a truncated preview; strings are cut at 8 KB, arrays at 100 items, objects at 200 keys, nesting at 32 levels (ADF). A failed HTTP call repeats its sanitized request body in its `WARN` line, so it survives the cap. Bodies are gzip-compressed (level 1) in the file.
+
+### What is traced
+
+Roots and outcome (worker, polling, migration items), the HTTP layer and the handler skeleton exist; more detail follows in later releases.
+
+- **Worker:** job header (id, type, tier, attempt/max, rule, record), each gate that held it, the outcome and the retry arithmetic (attempts, the maximum including the outage bump, the classifier's delay, the backoff), the rate-limit source and parked count, and `linkRecordsReadable`.
+- **Polling cycle:** see [Polling](polling.md#debug-trace-of-a-cycle): trigger, first cycle, window, the JQL or Freshworks parameters, ids per page, discovery drops with their reasons, the enqueue result per id (inserted, coalesced, raised), sweeps and the checkpoint.
+- **Handlers** (`jiraToFresh.ts`, `freshToJira.ts`): the start with the event meta, a dump of the source record after each read, the link (read or saved summary, or "no link"), no-op and suppression hints (checksum no-op, no field changes, FRESH_WINS / JIRA_WINS, stale update, LAST_WINS), the create and update payloads with their results, a `WARN` for every silent `return false`, and local validation errors (`ERROR` with the key and the value) before they throw. Three mirrors add the existing diagnostics to the trace: every Activity log entry as `[sync log] …` (a `FAILED` entry marks the trace failed), every `reportDiagnostic` decision as `[decision] …`, and every swallowed warning (`console.warn('[SyncEngine] …')`, `warnSwallowed`) as `WARN`.
+- **HTTP:** one line before and one after every Jira and Freshworks client call, see [External Integrations](external-integrations.md#6-http-tracing). Attachment downloads log the host only.
+
+### What is never recorded
+
+Credentials and tokens (keys such as `authorization`, `cookie`, `password`, `token`, `apiKey`, `secret`, `webhookUrl`), `Authorization` and other request headers, the `baseURL`, URL userinfo, and the signed parameters of a URL in any string (`sig`, `key`, `access_token`, `credential` and the inline-image signature parameters; `Bearer` or `Basic` tokens of 16 or more characters). File contents are never read: buffers become `[binary N bytes]`, streams `[stream]`, multipart bodies `[multipart]`. Personal data in the records (names, emails, descriptions, comments) and the pairing and creation markers **are** kept, as the trace is meant to show the values; access to the traces needs the management token like every route, and the file is `0600`.
+
+### What is not traced
+
+Rule preview and other API routes (the sessions are never opened there, so `currentTrace()` is empty), connection tests, alert deliveries, and polling cycles skipped by a gate before they start.
+
+### Later detail
+
+Per-field mapping, trigger filters per condition, status transitions, creation recovery branches and the reason codes of comment, attachment and inline-image sync are not traced yet.

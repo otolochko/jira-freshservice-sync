@@ -1,7 +1,8 @@
 // Pure helpers for the dashboard's URL state: the active tab and the Audit logs filters live in `location.hash`
 // as `#<tab>` or `#logs?q=...&status=FAILED&integration=...&source=...&direction=...&from=YYYY-MM-DD&to=YYYY-MM-DD`
 // (only the filters that are set). The Admin changes view of the same tab is `#logs?view=admin&action=...&actor=...
-// &type=...&resource=...&from=...&to=...` with its own filters. Nothing here touches `location`, `history` or the DOM.
+// &type=...&resource=...&from=...&to=...` with its own filters, and the Debug traces view is `#logs?view=traces&runId=...
+// &record=...&integration=...&kind=RUN&direction=...&failed=1&from=...&to=...`. Nothing here touches `location`, `history` or the DOM.
 
 /** Every dashboard tab, in sidebar order. */
 export const TABS = ['dashboard', 'inbox', 'links', 'queue', 'integrations', 'connections', 'migration', 'alerts', 'settings', 'logs'] as const;
@@ -52,6 +53,38 @@ const ADMIN_PARAMS = [
 function validAdmin(name: keyof AdminAuditFilters, value: string): string {
   if (name === 'from' || name === 'to') return isLogDate(value) ? value : '';
   return value.trim().slice(0, MAX_SEARCH);
+}
+
+/** The Debug traces filters ('' and false mean any); `from`/`to` are UTC days; `runId` comes from deep links. */
+export interface TraceFilters {
+  kind: string;
+  integrationId: string;
+  direction: string;
+  failed: boolean;
+  record: string;
+  runId: string;
+  from: string;
+  to: string;
+}
+
+export const NO_TRACE_FILTERS: Readonly<TraceFilters> = { kind: '', integrationId: '', direction: '', failed: false, record: '', runId: '', from: '', to: '' };
+
+/** The hash parameter and the GET /api/traces parameter of each Debug traces filter, in the order the hash writes them. */
+const TRACE_PARAMS = [
+  ['runId', 'runId', 'runId'], ['record', 'record', 'record'], ['integration', 'integrationId', 'integrationId'], ['kind', 'kind', 'kind'],
+  ['direction', 'direction', 'direction'], ['failed', 'failed', 'failed'], ['from', 'from', 'from'], ['to', 'to', 'to'],
+] as const;
+
+/** One Debug traces filter value from the URL: the value when valid, otherwise the default. */
+function validTrace(name: keyof TraceFilters, value: string): string | boolean {
+  switch (name) {
+    case 'kind': return value === 'RUN' || value === 'POLL' ? value : '';
+    case 'direction': return DIRECTIONS.includes(value) ? value : '';
+    case 'integrationId': return /^[A-Za-z0-9_-]{1,100}$/.test(value) ? value : '';
+    case 'failed': return value === '1' || value === 'true';
+    case 'from': case 'to': return isLogDate(value) ? value : '';
+    case 'record': case 'runId': return value.trim().slice(0, MAX_SEARCH);
+  }
 }
 
 /** Encodes name/value pairs like URLSearchParams does (space as +); the dashboard's tests run without that global. */
@@ -113,6 +146,8 @@ export function parseHash(hash: string): { tab: string | null; filters: LogFilte
       }
       return { tab: name, filters, admin };
     }
+    // The Debug traces view has its own filters (`parseTraceHash`); the sync filters stay at their defaults.
+    if (params.get('view') === 'traces') return { tab: name, filters, admin: null };
     for (const [param, key] of PARAMS) {
       const value = params.get(param);
       if (value !== undefined) filters[key] = valid(key, value);
@@ -121,14 +156,36 @@ export function parseHash(hash: string): { tab: string | null; filters: LogFilte
   return { tab: name, filters, admin: null };
 }
 
+/** The Debug traces filters of a hash that names that view (`#logs?view=traces&...`), invalid values dropped; null otherwise. */
+export function parseTraceHash(hash: string): TraceFilters | null {
+  const raw = String(hash || '').replace(/^#/, '');
+  const split = raw.indexOf('?');
+  if (split < 0 || raw.slice(0, split) !== 'logs') return null;
+  const params = decodeQuery(raw.slice(split + 1));
+  if (params.get('view') !== 'traces') return null;
+  const filters: TraceFilters = { ...NO_TRACE_FILTERS };
+  for (const [param, key] of TRACE_PARAMS) {
+    const value = params.get(param);
+    if (value !== undefined) (filters as unknown as Record<string, string | boolean>)[key] = validTrace(key, value);
+  }
+  return filters;
+}
+
 /**
  * The hash of a tab; the Audit logs tab carries its filters that are set, or, with `admin`, `view=admin` and the Admin
- * changes filters that are set instead.
+ * changes filters that are set instead, or, with `traces`, `view=traces` and the Debug traces filters that are set.
  */
-export function serializeHash(tab: string, filters: LogFilters, admin: AdminAuditFilters | null = null): string {
+export function serializeHash(tab: string, filters: LogFilters, admin: AdminAuditFilters | null = null, traces: TraceFilters | null = null): string {
   if (tab !== 'logs') return '#' + tab;
   const pairs: Array<[string, string]> = [];
-  if (admin) {
+  if (traces) {
+    pairs.push(['view', 'traces']);
+    for (const [param, key] of TRACE_PARAMS) {
+      const value = traces[key];
+      if (value === true) pairs.push([param, '1']);
+      else if (typeof value === 'string' && value.trim()) pairs.push([param, value.trim()]);
+    }
+  } else if (admin) {
     pairs.push(['view', 'admin']);
     for (const [param, key] of ADMIN_PARAMS) {
       const value = admin[key].trim();
@@ -164,5 +221,16 @@ export function logFilterQuery(filters: LogFilters): string {
   if (filters.direction) pairs.push(['direction', filters.direction]);
   if (filters.from) pairs.push(['from', filters.from]);
   if (filters.to) pairs.push(['to', filters.to]);
+  return encodeQuery(pairs);
+}
+
+/** Query string of GET /api/traces and /api/traces/export for the Debug traces filters (no limit or cursor); unset ones are left out. */
+export function traceFilterQuery(filters: TraceFilters): string {
+  const pairs: Array<[string, string]> = [];
+  for (const [, key, param] of TRACE_PARAMS) {
+    const value = filters[key];
+    if (value === true) pairs.push([param, 'true']);
+    else if (typeof value === 'string' && value.trim()) pairs.push([param, value.trim()]);
+  }
   return encodeQuery(pairs);
 }

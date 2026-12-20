@@ -170,6 +170,9 @@ docker compose exec jira-freshservice-sync sh
 | `RETENTION_COMPLETED_JOBS_HOURS` | `24` | Hours to retain `COMPLETED` queue jobs |
 | `RETENTION_FAILED_JOBS_DAYS` | `30` | Days to retain `FAILED` queue jobs and resolved `creation_intents` |
 | `RETENTION_LOGS_DAYS` | `30` | Days to retain `sync_logs` (overridden by a log retention value saved in the dashboard) |
+| `TRACE_RETENTION_HOURS` | `24` | Hours to retain debug traces (overridden by the Debug trace retention values saved in the dashboard) |
+| `TRACE_FAILED_RETENTION_DAYS` | `7` | Days to retain the debug traces of failed executions |
+| `TRACE_MAX_MB` | `1024` | Size cap of the debug trace file `sync.traces.db`; the oldest traces are evicted above it |
 
 > [!WARNING]
 > Configure Jira and Freshworks connections and notification credentials through the dashboard or API. The `JIRA_*`, `FRESH_*` and `ALERT_*` environment variables are ignored.

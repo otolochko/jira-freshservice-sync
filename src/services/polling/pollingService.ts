@@ -1,15 +1,16 @@
 import crypto from 'node:crypto';
-import { AppDatabase, ConnectionUnreadableError, QUEUE_PRIORITY } from '../../db/database.js';
+import { AppDatabase, ConnectionUnreadableError, QUEUE_PRIORITY, type EnqueuedPollingEntity } from '../../db/database.js';
 import { dueLinkedSweeps } from './sweepSchedule.js';
 import { SyncEngine } from '../sync/syncEngine.js';
 import type { IntegrationClients } from '../sync/handlerContext.js';
 import { isWithinSchedule } from '../sync/scheduleHelper.js';
-import { matchesFreshNewItem } from '../sync/freshRouting.js';
+import { freshRoutingMismatch, matchesFreshNewItem } from '../sync/freshRouting.js';
 import { isClosedLink } from '../sync/linkSnapshots.js';
 import { classifySyncError } from '../queue/errorClassifier.js';
 import { MAX_RATE_LIMIT_PAUSE_SEC, RateLimitPause, applyRateLimit, rateLimitedConnections } from '../queue/rateLimitPause.js';
 import type { IntegrationRule, PollingState } from '../../types/index.js';
 import { serializeErrorSafely } from '../http/logSafety.js';
+import { runTraced, TraceSession, type TraceSink } from '../trace/traceContext.js';
 
 /** Polling re-reads this much before its checkpoint; link reconcile keeps the same overlap. */
 export const OVERLAP_MS = 5 * 60_000;
@@ -20,6 +21,8 @@ const DEFAULT_DIRECTION_BUDGET_MS = 120_000;
  * connection read is never recorded: JSON.parse can quote stored credentials.
  */
 const CONNECTION_UNREADABLE = 'Jira or Freshworks connection cannot be read';
+/** The outcome reason of a cycle that ended without completing or failing (fixed text). */
+const CYCLE_ABANDONED = 'Cycle abandoned: paused, stopping, or the rule or its connection changed';
 
 type Direction = PollingState['direction'];
 /** The connection a direction discovers records on: Jira for JIRA_TO_FRESH, Freshworks for FRESH_TO_JIRA. */
@@ -30,6 +33,17 @@ export interface PollingServiceOptions {
   onRepeatedFailure?: (integrationId: string, direction: Direction, message: string) => void | Promise<void>;
   /** The maintenance pause: while it returns true no pass starts and a running direction stops at its next page (default: never paused). */
   isPaused?: () => boolean;
+  /** Where the debug trace of each polling cycle goes (Project Pitfalls §48); none: nothing is traced. */
+  traceSink?: TraceSink;
+}
+
+/** Writes what one enqueue call did to the cycle's trace: counts at INFO, the records at DEBUG. */
+function traceEnqueued(trace: TraceSession, results: EnqueuedPollingEntity[]): void {
+  if (!results.length) return;
+  const counts = { inserted: 0, coalesced: 0, raised: 0 };
+  for (const result of results) counts[result.action]++;
+  trace.info(`Queued ${results.length}: ${counts.inserted} new, ${counts.coalesced} already waiting, ${counts.raised} raised to this tier`, counts);
+  trace.debug('Queue jobs', results);
 }
 
 /** Discovers changed records and durably queues IDs before advancing each checkpoint. */
@@ -155,7 +169,17 @@ export class PollingService {
           const state = this.db.getOrCreatePollingState(rule.id, direction, now.toISOString());
           // scan() runs about once a second: rewrite only when the reason changed or the backoff has elapsed.
           if (state.lastError === error && Date.parse(state.nextRunAt) > now.getTime()) continue;
-          this.db.failPollingCycle(rule.id, direction, error, new Date(now.getTime() + 60_000).toISOString());
+          // A short trace of the write, synchronous like the write itself; the reason is fixed text (Project Pitfalls §25).
+          const trace = this.options.traceSink
+            ? new TraceSession(this.options.traceSink, { kind: 'POLL', integrationId: rule.id, direction, triggerSource: 'SCHEDULED' })
+            : undefined;
+          try {
+            trace?.end('FAILED', error);
+            trace?.error(`Polling cannot run: ${error}; the next attempt is in 60 s`);
+            this.db.failPollingCycle(rule.id, direction, error, new Date(now.getTime() + 60_000).toISOString());
+          } finally {
+            trace?.flush();
+          }
         }
         continue;
       }
@@ -175,126 +199,8 @@ export class PollingService {
         /** What stopped a partial Freshdesk scan, for its log entry. */
         let partialLimit: 'page limit' | 'time budget' = 'page limit';
         let taken = false;
-        this.current = { integrationId: rule.id, direction };
-        try {
-        // A save during an earlier await of this pass (the second direction of a BIDIRECTIONAL rule reuses its clients)
-        // may have moved the rule off this connection and deleted this direction's checkpoint: skip before the row is
-        // created again (seeded at the pass start, it would outlive a later first assignment) and before any request.
-        if (!this.isActive(rule, direction, connectionId)) continue;
-        state = this.db.getOrCreatePollingState(rule.id, direction, now.toISOString());
-        if (!isWithinSchedule(rule, now).allowed || (!this.requested.has(streakKey) && Date.parse(state.nextRunAt) > now.getTime())) continue;
-        // Taken: a Poll Now request is used up here, after the schedule, rate-limit and pause checks and before any provider call.
-        // A request made while this cycle runs is added again and makes exactly one more cycle follow, whatever next_run_at
-        // completePollingCycle writes.
-        taken = this.requested.delete(streakKey);
-        const since = new Date(Date.parse(state.cursor) - OVERLAP_MS).toISOString();
-        // Linked pairs are swept in two groups, each on its own interval; resyncChecks sweeps the active group every cycle.
-        const { active: sweepActive, closed: sweepClosed } = dueLinkedSweeps(rule, state, now.getTime());
-          if (direction === 'JIRA_TO_FRESH') {
-            // Relative JQL avoids interpreting a UTC timestamp in the Jira bot's timezone.
-            const minutes = Math.max(1, Math.ceil((Date.now() - Date.parse(since)) / 60_000) + 1);
-            const quote = (value: string) => JSON.stringify(value);
-            const types = `issuetype = ${quote(rule.jiraIssueType)}`;
-            const scope = rule.subtaskSync?.enabled ? `(${types} OR issuetype in subTaskIssueTypes())` : types;
-            const baseJql = `project = ${quote(rule.jiraProjectKey)} AND ${scope} AND updated >= "-${minutes}m"`;
-            let lastKey: string | undefined;
-            const seenKeys = new Set<string>();
-            let token: string | undefined;
-            const tokens = new Set<string>();
-            for (let page = 0; ; page++) {
-              checkBudget();
-              if (page >= 10_000) throw new Error('Jira polling page limit reached; checkpoint retained');
-              const jql = `${baseJql}${lastKey ? ` AND key > ${quote(lastKey)}` : ''} ORDER BY key ASC`;
-              const batch = await clients.jiraClient.searchIssues(jql, 0, PAGE_SIZE, ['updated'], token, false);
-              if (!this.isActive(rule, direction, connectionId)) break;
-              const keys = batch.issues.map((issue) => {
-                if (typeof issue.key !== 'string' || !issue.key) throw new Error('Jira polling record is missing its key');
-                if (seenKeys.has(issue.key)) throw new Error('Jira polling returned a repeated key');
-                seenKeys.add(issue.key);
-                return issue.key;
-              });
-              this.db.enqueuePollingEntities(rule.id, direction, keys);
-              // A short page ends the scan only when Jira does not say that more follow (JFSHD-148): the offset fallback
-              // derives isLast from the total, and its server may return fewer issues than maxResults asks for.
-              if (batch.isLast ?? (!batch.nextPageToken && keys.length < PAGE_SIZE)) break;
-              if (!keys.length) throw new Error('Jira polling returned an empty non-final page');
-              if (batch.nextPageToken) {
-                if (tokens.has(batch.nextPageToken)) throw new Error('Jira polling cursor did not advance');
-                token = batch.nextPageToken;
-                tokens.add(token);
-              } else {
-                lastKey = keys[keys.length - 1];
-              }
-            }
-          } else {
-            let lastUpdatedAt: string | undefined;
-            for (let page = 1; ; page++) {
-              // Freshdesk caps listing at 300 pages. Never checkpoint a truncated scan past the last ticket seen.
-              const isFreshdesk = this.db.getFreshConnectionConfig(clients.freshConnectionId)?.platform === 'freshdesk';
-              const cap = isFreshdesk ? 300 : 10_000;
-              const outOfTime = Date.now() >= deadline;
-              if (page > cap || outOfTime) {
-                // Freshdesk lists by updated_at ascending: later tickets are on later pages, every page read so far is
-                // queued, and OVERLAP_MS re-reads tickets sharing the boundary timestamp. So a scan stopped by the page cap
-                // or by the direction budget (JFSHD-171) checkpoints the last ticket it saw, and only after real progress
-                // over this window. Freshservice documents no such order and fails as before.
-                const lastMs = Date.parse(lastUpdatedAt ?? '');
-                if (isFreshdesk && Number.isFinite(lastMs) && lastMs - OVERLAP_MS > Date.parse(since)) {
-                  partialCursor = new Date(lastMs).toISOString();
-                  partialLimit = outOfTime ? 'time budget' : 'page limit';
-                  break;
-                }
-                checkBudget();
-                throw new Error('Freshworks polling page limit reached; checkpoint retained');
-              }
-              const tickets = await clients.freshClient.getUpdatedTickets(since, page, { workspaceId: rule.freshWorkspaceId });
-              if (!this.isActive(rule, direction, connectionId)) break;
-              for (const ticket of tickets) {
-                if (!Number.isSafeInteger(Number(ticket.id)) || Number(ticket.id) <= 0) throw new Error('Freshworks polling record is missing its ID');
-              }
-              const ids = tickets.filter((ticket) => {
-                // Linked records remain eligible even after leaving the new-item routing scope; unlinked tickets
-                // the operator excluded from re-creation are not queued.
-                const link = this.db.getSyncLinkByFreshId(clients.freshConnectionId, Number(ticket.id));
-                return link?.integrationId === rule.id ||
-                  (!link && matchesFreshNewItem(rule, ticket) && !this.db.isRecordIgnored(rule.id, 'FRESH', String(ticket.id)));
-              }).map((ticket) => Number(ticket.id));
-              this.db.enqueuePollingEntities(rule.id, direction, ids);
-              if (tickets.length) lastUpdatedAt = tickets[tickets.length - 1].updated_at;
-              if (tickets.length < 30) break;
-            }
-          }
-          if (!this.isActive(rule, direction, connectionId)) {
-            // Abandoned without completing (paused, rule disabled, its direction or this side's connection changed): a
-            // request this cycle took is put back, so it runs after the resume; the next scan drops it if the rule no
-            // longer polls this direction.
-            if (taken && !this.stopping) this.requested.add(streakKey);
-            continue;
-          }
-          if ((sweepActive || sweepClosed) && !partialCursor) {
-            const pendingEffects = this.db.getLinkIdsWithSideEffectIntents(rule.id);
-            // A pair whose remote record was not found is left to discovery and manual sync.
-            const links = this.db.getSyncLinksByIntegration(rule.id).filter(link => !link.metadata?.missingRemote &&
-              (isClosedLink(link, pendingEffects.has(link.id), rule.freshClosedStatuses) ? sweepClosed : sweepActive));
-            for (let offset = 0; offset < links.length; offset += 250) {
-              this.db.enqueuePollingEntities(rule.id, direction, links.slice(offset, offset + 250)
-                .map(link => direction === 'JIRA_TO_FRESH' ? link.jiraIssueKey : link.freshTicketId), { priority: QUEUE_PRIORITY.SWEEP });
-            }
-          }
-          // A partial cursor is safe to commit whatever the time: every page up to it is queued.
-          if (!partialCursor) checkBudget();
-          const completedAt = new Date().toISOString();
-          // A partial scan resumes immediately from its cursor and leaves the sweep for when it has caught up.
-          this.db.completePollingCycle(rule.id, direction, partialCursor ?? now.toISOString(), completedAt,
-            partialCursor ? completedAt : new Date(Date.now() + (rule.pollingIntervalSeconds ?? 120) * 1000).toISOString(),
-            sweepActive && !partialCursor, sweepClosed && !partialCursor, partialCursor ? 'PARTIAL' : 'FULL');
-          // Logged once per catch-up: when the previous completed cycle was not partial (a failure in between keeps it).
-          if (partialCursor && state.lastScan !== 'PARTIAL') this.db.addLog({ id: crypto.randomUUID(), integrationId: rule.id,
-            triggerSource: 'POLLING', action: 'RECONCILE', status: 'SKIPPED',
-            message: `${direction} discovery stopped at the Freshdesk ${partialLimit}; checkpoint advanced to ${partialCursor}, ` +
-              'the next cycle continues from there and linked-record checks wait until it has caught up' });
-          this.failureStreaks.delete(streakKey);
-        } catch (error) {
+        /** Records a failed cycle; `trace` is its debug trace (none when it failed before the due check). */
+        const fail = async (error: unknown, trace: TraceSession | undefined): Promise<void> => {
           const classified = classifySyncError(error);
           const fallbackDelay = classified.isFatal ? 300 : 30;
           const rawDelay = classified.retryDelaySec ?? fallbackDelay;
@@ -310,7 +216,12 @@ export class PollingService {
             // current cycle: the save reseeded the checkpoint, so nothing is recorded (no lastError, streak, alert or log).
             if (!this.pollsConnection(rule.id, direction, connectionId)) {
               if (taken && !this.stopping) this.requested.add(streakKey);
-              continue;
+              if (trace) {
+                trace.info(`Cycle abandoned after a failure: the rule was deleted or no longer reads this side from connection ${connectionId}; nothing is recorded`,
+                  { category: classified.category, error: classified.sanitizedMessage });
+                trace.end('ABANDONED', CYCLE_ABANDONED);
+              }
+              return;
             }
             this.db.failPollingCycle(rule.id, direction, classified.sanitizedMessage,
               new Date(Date.now() + delay * 1000).toISOString());
@@ -320,6 +231,11 @@ export class PollingService {
           const previous = this.failureStreaks.get(streakKey);
           const streak = (previous && previous.connectionId === connectionId ? previous.count : 0) + 1;
           this.failureStreaks.set(streakKey, { connectionId, count: streak });
+          if (trace) {
+            trace.error(`Polling cycle failed (${classified.category}); checkpoint retained, next attempt in ${delay} s; ${streak} consecutive failure${streak === 1 ? '' : 's'}`,
+              { category: classified.category, error: classified.sanitizedMessage, delaySec: delay, streak, rateLimitPaused: classified.category === 'RATE_LIMIT' && Boolean(this.rateLimitPause) });
+            trace.end('FAILED', classified.sanitizedMessage);
+          }
           if (streak === 3 && this.options.onRepeatedFailure) {
             try { await this.options.onRepeatedFailure(rule.id, direction, classified.sanitizedMessage); }
             catch (alertError) { console.error('Polling repeated failure alert failed', serializeErrorSafely(alertError)); }
@@ -327,6 +243,198 @@ export class PollingService {
           if (state?.lastError !== classified.sanitizedMessage) this.db.addLog({ id: crypto.randomUUID(), integrationId: rule.id, triggerSource: 'POLLING',
             action: 'RECONCILE', status: 'FAILED', message: `${direction} discovery failed; checkpoint retained`,
             error: classified.sanitizedMessage });
+        };
+        this.current = { integrationId: rule.id, direction };
+        try {
+          try {
+            // A save during an earlier await of this pass (the second direction of a BIDIRECTIONAL rule reuses its clients)
+            // may have moved the rule off this connection and deleted this direction's checkpoint: skip before the row is
+            // created again (seeded at the pass start, it would outlive a later first assignment) and before any request.
+            if (!this.isActive(rule, direction, connectionId)) continue;
+            state = this.db.getOrCreatePollingState(rule.id, direction, now.toISOString());
+            if (!isWithinSchedule(rule, now).allowed || (!this.requested.has(streakKey) && Date.parse(state.nextRunAt) > now.getTime())) continue;
+          } catch (error) {
+            await fail(error, undefined);
+            continue;
+          }
+          const cycleState: PollingState = state;
+          // Taken: a Poll Now request is used up here, after the schedule, rate-limit and pause checks and before any provider call.
+          // A request made while this cycle runs is added again and makes exactly one more cycle follow, whatever next_run_at
+          // completePollingCycle writes.
+          taken = this.requested.delete(streakKey);
+          // A cycle that passed the due check is one debug trace (Project Pitfalls §48). Trace calls are synchronous: no
+          // await comes between an isActive check and the enqueue or checkpoint write that follows it (JFSHD-147).
+          await runTraced(this.options.traceSink, { kind: 'POLL', integrationId: rule.id, direction, triggerSource: taken ? 'POLL_NOW' : 'SCHEDULED' }, async trace => {
+            try {
+              const since = new Date(Date.parse(cycleState.cursor) - OVERLAP_MS).toISOString();
+              // Linked pairs are swept in two groups, each on its own interval; resyncChecks sweeps the active group every cycle.
+              const { active: sweepActive, closed: sweepClosed } = dueLinkedSweeps(rule, cycleState, now.getTime());
+              /** Records queued by discovery in this cycle (not by the linked sweep). */
+              let discovered = 0;
+              if (trace) {
+                trace.info(`Polling cycle of rule "${rule.name ?? rule.id}" ${direction}, ${taken ? 'Poll Now' : 'scheduled'}, interval ${rule.pollingIntervalSeconds ?? 120} s`);
+                if (!cycleState.lastCompletedAt) trace.info(`First cycle: records updated before ${since} are not discovered; use Bulk Migration`);
+                trace.debug(`Window from ${since}: checkpoint ${cycleState.cursor} minus the ${OVERLAP_MS / 60_000} min overlap`, {
+                  cursor: cycleState.cursor, since, overlapMs: OVERLAP_MS, lastCompletedAt: cycleState.lastCompletedAt ?? null,
+                  lastScan: cycleState.lastScan ?? null, nextRunAt: cycleState.nextRunAt, lastError: cycleState.lastError ?? null,
+                  sweepActiveDue: sweepActive, sweepClosedDue: sweepClosed
+                });
+              }
+              if (direction === 'JIRA_TO_FRESH') {
+                // Relative JQL avoids interpreting a UTC timestamp in the Jira bot's timezone.
+                const minutes = Math.max(1, Math.ceil((Date.now() - Date.parse(since)) / 60_000) + 1);
+                const quote = (value: string) => JSON.stringify(value);
+                const types = `issuetype = ${quote(rule.jiraIssueType)}`;
+                const scope = rule.subtaskSync?.enabled ? `(${types} OR issuetype in subTaskIssueTypes())` : types;
+                const baseJql = `project = ${quote(rule.jiraProjectKey)} AND ${scope} AND updated >= "-${minutes}m"`;
+                trace?.info(`JQL: ${baseJql}`, { minutes, subtasks: Boolean(rule.subtaskSync?.enabled), pageSize: PAGE_SIZE });
+                let lastKey: string | undefined;
+                const seenKeys = new Set<string>();
+                let token: string | undefined;
+                const tokens = new Set<string>();
+                for (let page = 0; ; page++) {
+                  checkBudget();
+                  if (page >= 10_000) throw new Error('Jira polling page limit reached; checkpoint retained');
+                  const jql = `${baseJql}${lastKey ? ` AND key > ${quote(lastKey)}` : ''} ORDER BY key ASC`;
+                  const batch = await clients.jiraClient.searchIssues(jql, 0, PAGE_SIZE, ['updated'], token, false);
+                  if (!this.isActive(rule, direction, connectionId)) break;
+                  const keys = batch.issues.map((issue) => {
+                    if (typeof issue.key !== 'string' || !issue.key) throw new Error('Jira polling record is missing its key');
+                    if (seenKeys.has(issue.key)) throw new Error('Jira polling returned a repeated key');
+                    seenKeys.add(issue.key);
+                    return issue.key;
+                  });
+                  if (trace) {
+                    trace.debug(`Page ${page + 1}: ${keys.length} issues`, { jql, pageToken: token ?? null, isLast: batch.isLast ?? null, keys });
+                    for (const key of keys) trace.addRecord(key);
+                  }
+                  const queued = this.db.enqueuePollingEntities(rule.id, direction, keys);
+                  discovered += keys.length;
+                  if (trace) traceEnqueued(trace, queued);
+                  // A short page ends the scan only when Jira does not say that more follow (JFSHD-148): the offset fallback
+                  // derives isLast from the total, and its server may return fewer issues than maxResults asks for.
+                  if (batch.isLast ?? (!batch.nextPageToken && keys.length < PAGE_SIZE)) break;
+                  if (!keys.length) throw new Error('Jira polling returned an empty non-final page');
+                  if (batch.nextPageToken) {
+                    if (tokens.has(batch.nextPageToken)) throw new Error('Jira polling cursor did not advance');
+                    token = batch.nextPageToken;
+                    tokens.add(token);
+                  } else {
+                    lastKey = keys[keys.length - 1];
+                  }
+                }
+              } else {
+                let lastUpdatedAt: string | undefined;
+                trace?.info(`Freshworks listing: updated_since=${since}, ${rule.freshWorkspaceId ? `workspace ${rule.freshWorkspaceId}` : 'primary workspace'}`,
+                  { updatedSince: since, workspaceId: rule.freshWorkspaceId ?? null, perPage: 30 });
+                for (let page = 1; ; page++) {
+                  // Freshdesk caps listing at 300 pages. Never checkpoint a truncated scan past the last ticket seen.
+                  const isFreshdesk = this.db.getFreshConnectionConfig(clients.freshConnectionId)?.platform === 'freshdesk';
+                  const cap = isFreshdesk ? 300 : 10_000;
+                  const outOfTime = Date.now() >= deadline;
+                  if (page > cap || outOfTime) {
+                    // Freshdesk lists by updated_at ascending: later tickets are on later pages, every page read so far is
+                    // queued, and OVERLAP_MS re-reads tickets sharing the boundary timestamp. So a scan stopped by the page cap
+                    // or by the direction budget (JFSHD-171) checkpoints the last ticket it saw, and only after real progress
+                    // over this window. Freshservice documents no such order and fails as before.
+                    const lastMs = Date.parse(lastUpdatedAt ?? '');
+                    if (isFreshdesk && Number.isFinite(lastMs) && lastMs - OVERLAP_MS > Date.parse(since)) {
+                      partialCursor = new Date(lastMs).toISOString();
+                      partialLimit = outOfTime ? 'time budget' : 'page limit';
+                      trace?.info(`Partial scan: stopped at the Freshdesk ${partialLimit} after ${page - 1} pages; the checkpoint advances to ${partialCursor}`);
+                      break;
+                    }
+                    checkBudget();
+                    throw new Error('Freshworks polling page limit reached; checkpoint retained');
+                  }
+                  const tickets = await clients.freshClient.getUpdatedTickets(since, page, { workspaceId: rule.freshWorkspaceId });
+                  if (!this.isActive(rule, direction, connectionId)) break;
+                  for (const ticket of tickets) {
+                    if (!Number.isSafeInteger(Number(ticket.id)) || Number(ticket.id) <= 0) throw new Error('Freshworks polling record is missing its ID');
+                  }
+                  /** Why tickets of this page are not queued; filled only when tracing. */
+                  const drops: Array<Record<string, unknown>> = [];
+                  const ids = tickets.filter((ticket) => {
+                    // Linked records remain eligible even after leaving the new-item routing scope; unlinked tickets
+                    // the operator excluded from re-creation are not queued.
+                    const link = this.db.getSyncLinkByFreshId(clients.freshConnectionId, Number(ticket.id));
+                    const kept = link?.integrationId === rule.id ||
+                      (!link && matchesFreshNewItem(rule, ticket) && !this.db.isRecordIgnored(rule.id, 'FRESH', String(ticket.id)));
+                    if (!kept && trace) {
+                      drops.push({
+                        id: Number(ticket.id),
+                        reason: link ? `linked to another rule (${link.integrationId})`
+                          : (freshRoutingMismatch(rule, ticket) ?? 'ignored record'),
+                        type: ticket.type ?? null, department_id: ticket.department_id ?? null, group_id: ticket.group_id ?? null,
+                        company_id: ticket.company_id ?? null, product_id: ticket.product_id ?? null, workspace_id: ticket.workspace_id ?? null
+                      });
+                    }
+                    return kept;
+                  }).map((ticket) => Number(ticket.id));
+                  if (trace) {
+                    trace.debug(`Page ${page}: ${tickets.length} tickets`, { ids: tickets.map(ticket => Number(ticket.id)) });
+                    for (const ticket of tickets) trace.addRecord(Number(ticket.id));
+                    if (drops.length) trace.info(`Page ${page}: ${drops.length} of ${tickets.length} tickets not queued`, drops);
+                  }
+                  const queued = this.db.enqueuePollingEntities(rule.id, direction, ids);
+                  discovered += ids.length;
+                  if (trace) traceEnqueued(trace, queued);
+                  if (tickets.length) lastUpdatedAt = tickets[tickets.length - 1].updated_at;
+                  if (tickets.length < 30) break;
+                }
+              }
+              if (!this.isActive(rule, direction, connectionId)) {
+                // Abandoned without completing (paused, rule disabled, its direction or this side's connection changed): a
+                // request this cycle took is put back, so it runs after the resume; the next scan drops it if the rule no
+                // longer polls this direction.
+                if (taken && !this.stopping) this.requested.add(streakKey);
+                if (trace) {
+                  trace.info('Cycle abandoned: sync was paused or is stopping, or the rule, its direction or this side\'s connection changed; the checkpoint stays');
+                  trace.end('ABANDONED', CYCLE_ABANDONED);
+                }
+                return;
+              }
+              if ((sweepActive || sweepClosed) && !partialCursor) {
+                const pendingEffects = this.db.getLinkIdsWithSideEffectIntents(rule.id);
+                // A pair whose remote record was not found is left to discovery and manual sync.
+                const links = this.db.getSyncLinksByIntegration(rule.id).filter(link => !link.metadata?.missingRemote &&
+                  (isClosedLink(link, pendingEffects.has(link.id), rule.freshClosedStatuses) ? sweepClosed : sweepActive));
+                const swept = { inserted: 0, coalesced: 0, raised: 0 };
+                for (let offset = 0; offset < links.length; offset += 250) {
+                  const queued = this.db.enqueuePollingEntities(rule.id, direction, links.slice(offset, offset + 250)
+                    .map(link => direction === 'JIRA_TO_FRESH' ? link.jiraIssueKey : link.freshTicketId), { priority: QUEUE_PRIORITY.SWEEP });
+                  if (trace) for (const result of queued) swept[result.action]++;
+                }
+                if (trace) {
+                  trace.info(`Linked sweep (${[sweepActive ? 'active' : '', sweepClosed ? 'closed' : ''].filter(Boolean).join(' and ')} pairs): ${links.length} records queued at SWEEP tier`, {
+                    ...swept, sample: links.slice(0, 20).map(link => direction === 'JIRA_TO_FRESH' ? link.jiraIssueKey : link.freshTicketId)
+                  });
+                }
+              } else if ((sweepActive || sweepClosed) && trace) {
+                trace.info('Linked sweep due but deferred: it runs once the partial scan has caught up');
+              }
+              // A partial cursor is safe to commit whatever the time: every page up to it is queued.
+              if (!partialCursor) checkBudget();
+              const completedAt = new Date().toISOString();
+              // A partial scan resumes immediately from its cursor and leaves the sweep for when it has caught up.
+              const cursor = partialCursor ?? now.toISOString();
+              const nextRunAt = partialCursor ? completedAt : new Date(Date.now() + (rule.pollingIntervalSeconds ?? 120) * 1000).toISOString();
+              this.db.completePollingCycle(rule.id, direction, cursor, completedAt, nextRunAt,
+                sweepActive && !partialCursor, sweepClosed && !partialCursor, partialCursor ? 'PARTIAL' : 'FULL');
+              if (trace) {
+                trace.info(`Checkpoint advanced to ${cursor} (${partialCursor ? 'PARTIAL' : 'FULL'} scan); next run ${nextRunAt}`);
+                trace.end(partialCursor ? 'PARTIAL' : discovered > 0 ? 'FOUND' : 'EMPTY');
+              }
+              // Logged once per catch-up: when the previous completed cycle was not partial (a failure in between keeps it).
+              if (partialCursor && cycleState.lastScan !== 'PARTIAL') this.db.addLog({ id: crypto.randomUUID(), integrationId: rule.id,
+                triggerSource: 'POLLING', action: 'RECONCILE', status: 'SKIPPED',
+                message: `${direction} discovery stopped at the Freshdesk ${partialLimit}; checkpoint advanced to ${partialCursor}, ` +
+                  'the next cycle continues from there and linked-record checks wait until it has caught up' });
+              this.failureStreaks.delete(streakKey);
+            } catch (error) {
+              await fail(error, trace);
+            }
+          });
         } finally {
           this.current = null;
         }

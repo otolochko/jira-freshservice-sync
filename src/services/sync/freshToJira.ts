@@ -3,8 +3,8 @@ import { adfToHtml, descriptionToAdf, normalizeDescription, stripCreationMarkers
 import type { EntityFieldSnapshot, FieldMapping, IntegrationRule, FreshSyncEvent, FreshTicket, JiraIssue, SyncLink, TransferredDescriptionImage } from '../../types/index.js';
 import { ScheduleDeferredError } from './scheduleHelper.js';
 import { stampRunRuleVersion } from '../../db/logRun.js';
-import { acquireRecordLocks, assertWithinSchedule, cleanupCreationMarker, RecordBusyError, reportDiagnostic, skipSameSiteRecord, writeLinkArtifacts } from './handlerSteps.js';
-import { matchesFreshNewItem } from './freshRouting.js';
+import { acquireRecordLocks, assertWithinSchedule, cleanupCreationMarker, RecordBusyError, reportDiagnostic, skipSameSiteRecord, traceFreshSource, traceHandlerStart, traceLink, traceRunFailure, writeLinkArtifacts } from './handlerSteps.js';
+import { freshRoutingMismatch, matchesFreshNewItem } from './freshRouting.js';
 import { isLabelTagMapping, labelTagsSyncedBack, mergeLabelTags, sameLabelTagSet } from './labelTagMerge.js';
 import { buildFreshToJiraCreateInput, freshToJiraUpdateSummary, resolveFreshToJiraValues, shapeFreshToJiraFields } from './ruleMapping.js';
 import { describeSkippedJiraFields, type JiraFieldMetaMap } from './jiraFieldShaping.js';
@@ -20,6 +20,7 @@ import { buildJiraDescriptionAdf, hasMediaSingle, tiedImagesAsPlaceholders } fro
 import { transferredDescriptionImages, type InlineImageMedia } from './inlineImageService.js';
 import { warnSwallowed, type SyncHandlerContext } from './handlerContext.js';
 import { classifySyncError } from '../queue/errorClassifier.js';
+import { currentTrace } from '../trace/traceContext.js';
 
 const isStatusField = (key: string): boolean => /^(?:fields\.)?status(?:\.|$)/.test(key);
 
@@ -75,20 +76,30 @@ export async function handleFreshEvent(ctx: SyncHandlerContext, event: FreshSync
   const { jiraClient, freshClient, jiraConnectionId, freshConnectionId } = clients;
   const jiraConfig = ctx.db.getJiraConnectionConfig(jiraConnectionId)!;
 
-  if (!event.ticket) return false;
+  if (!event.ticket) {
+    currentTrace()?.warn('Nothing to sync: the event carries no Freshworks ticket', { triggerSource: event.triggerSource, integrationId: event.integrationId });
+    return false;
+  }
   let ticket: FreshTicket = event.ticket;
   const ticketId = ticket.id;
-  if (!ticketId) return false;
+  if (!ticketId) {
+    currentTrace()?.warn('Nothing to sync: the Freshworks ticket has no id', { triggerSource: event.triggerSource, integrationId: event.integrationId });
+    return false;
+  }
+  traceHandlerStart(event, 'FRESH_TO_JIRA', { freshId: ticketId });
   // The ticket is read before its lock is taken: see handleJiraEvent (Project Pitfalls §35).
   const readMark = ctx.lockMark();
   const eventLink = ctx.db.getSyncLinkByFreshId(freshConnectionId, ticketId);
   const eventLockKey = eventLink ? `link:${eventLink.id}` : `fresh:${freshConnectionId}:${ticketId}`;
   if (ctx.lockBusySince(eventLockKey, readMark)) throw new RecordBusyError(eventLockKey);
+  let fetchedTicket = false;
   if (event.triggerSource === 'MANUAL' || event.triggerSource === 'MIGRATION' || ticket.subject === undefined ||
       ticket.status === undefined || ticket.priority === undefined ||
       (ticket.description === undefined && ticket.description_text === undefined) || ticket.responder_id === undefined) {
     ticket = await freshClient.getTicket(ticketId);
+    fetchedTicket = true;
   }
+  traceFreshSource(ticket, fetchedTicket);
 
   const existingLink = ctx.db.getSyncLinkByFreshId(freshConnectionId, ticketId);
   const lockKey = existingLink ? `link:${existingLink.id}` : `fresh:${freshConnectionId}:${ticketId}`;
@@ -99,6 +110,7 @@ export async function handleFreshEvent(ctx: SyncHandlerContext, event: FreshSync
   let failedJiraKey: string | undefined;
   try {
     const link = ctx.db.getSyncLinkByFreshId(freshConnectionId, ticketId);
+    traceLink(link);
     let integration: IntegrationRule | null = null;
 
     if (link) {
@@ -133,23 +145,9 @@ export async function handleFreshEvent(ctx: SyncHandlerContext, event: FreshSync
       if (event.integrationId) {
         const rule = ctx.db.getIntegration(event.integrationId);
         if (rule) {
-          if (rule.freshTicketType?.trim() && rule.freshTicketType.trim().toLowerCase() !== String(ticket.type ?? '').trim().toLowerCase()) {
-            reason = `Ticket type '${ticket.type || 'none'}' does not match rule ticket type '${rule.freshTicketType}'`;
-          } else if (rule.freshDepartmentId && rule.freshDepartmentId !== ticket.department_id) {
-            reason = `Ticket department ID '${ticket.department_id || 'none'}' does not match rule department ID '${rule.freshDepartmentId}'`;
-          } else if (rule.freshGroupId && rule.freshGroupId !== ticket.group_id) {
-            reason = `Ticket group ID '${ticket.group_id || 'none'}' does not match rule group ID '${rule.freshGroupId}'`;
-          } else if (rule.freshCompanyId && rule.freshCompanyId !== ticket.company_id) {
-            reason = `Ticket company ID '${ticket.company_id || 'none'}' does not match rule company ID '${rule.freshCompanyId}'`;
-          } else if (rule.freshProductId && rule.freshProductId !== ticket.product_id) {
-            reason = `Ticket product ID '${ticket.product_id || 'none'}' does not match rule product ID '${rule.freshProductId}'`;
-          } else if (rule.freshWorkspaceId && rule.freshWorkspaceId !== ticket.workspace_id) {
-            reason = `Ticket workspace ID '${ticket.workspace_id || 'none'}' does not match rule workspace ID '${rule.freshWorkspaceId}'`;
-          } else if (rule.direction === 'JIRA_TO_FRESH') {
-            reason = `Rule direction is one-way Jira ⟶ Freshworks`;
-          } else if (!rule.enabled) {
-            reason = `Integration rule '${rule.name}' is disabled`;
-          }
+          const mismatch = freshRoutingMismatch(rule, ticket);
+          if (mismatch) reason = mismatch;
+          else if (!rule.enabled) reason = `Integration rule '${rule.name}' is disabled`;
         }
       }
       if (event.triggerSource === 'MIGRATION' || event.triggerSource === 'MANUAL') {
@@ -251,6 +249,7 @@ export async function handleFreshEvent(ctx: SyncHandlerContext, event: FreshSync
 
     // Conflict policies govern field writes; comments and attachments still flow.
     let suppressFieldSync = Boolean(link && integration.conflictResolution === 'JIRA_WINS' && event.triggerSource !== 'MANUAL');
+    if (suppressFieldSync) currentTrace()?.info('Field sync suppressed by the conflict policy JIRA_WINS: Jira is the source of truth for a linked pair', { conflictResolution: integration.conflictResolution, triggerSource: event.triggerSource });
 
     const rawSubject = ticket.subject || '';
     // Retain HTML in snapshots; compare/checksum its normalized supported structure.
@@ -330,7 +329,10 @@ export async function handleFreshEvent(ctx: SyncHandlerContext, event: FreshSync
     const previousFreshUpdate = link?.metadata?.freshSnapshot?.updatedAt;
     let targetJiraIssue: JiraIssue | undefined;
     if (previousFreshUpdate && currentFreshSnapshot.updatedAt &&
-        Date.parse(currentFreshSnapshot.updatedAt) < Date.parse(previousFreshUpdate)) suppressFieldSync = true;
+        Date.parse(currentFreshSnapshot.updatedAt) < Date.parse(previousFreshUpdate)) {
+      suppressFieldSync = true;
+      currentTrace()?.info('Field sync suppressed as a stale update: the ticket is older than the one last synced', { ticketUpdatedAt: currentFreshSnapshot.updatedAt, lastSyncedFreshUpdate: previousFreshUpdate });
+    }
 
     const freshMappingSignatures = mappingSignatures(integration, 'FRESH_TO_JIRA');
     const previousFreshMappings: Record<string, string> | undefined = link?.metadata?.freshMappingSignatures;
@@ -347,6 +349,14 @@ export async function handleFreshEvent(ctx: SyncHandlerContext, event: FreshSync
 
     if (link && link.freshChecksum === currentChecksum && !freshConfigChanged && !pendingJiraFields.length && !event.forceFieldSync && !link.metadata?.pendingPostCreate &&
         !link.metadata?.pendingJiraTransition) {
+      const trace = currentTrace();
+      if (trace) {
+        trace.info('Checksum unchanged: no field sync needed', {
+          storedChecksum: link.freshChecksum, currentChecksum, configChanged: freshConfigChanged, forceFieldSync: Boolean(event.forceFieldSync),
+          pendingJiraFields, pendingPostCreate: link.metadata?.pendingPostCreate, pendingJiraTransition: link.metadata?.pendingJiraTransition
+        });
+        trace.hint('NO_CHANGE', 'Checksum unchanged');
+      }
       if (!previousFreshMappings) {
         link.metadata = { ...link.metadata, freshMappingSignatures, pendingJiraFields };
         ctx.db.saveSyncLink(link);
@@ -425,9 +435,13 @@ export async function handleFreshEvent(ctx: SyncHandlerContext, event: FreshSync
           targetSnapshot.customFields = Object.fromEntries(Object.entries(targetSnapshot.customFields || {}).filter(([key]) =>
             !isStatusField(key)));
         }
-        if (targetIsNewer && fieldsChangedSince(previous, targetSnapshot)) suppressFieldSync = true;
+        if (targetIsNewer && fieldsChangedSince(previous, targetSnapshot)) {
+          suppressFieldSync = true;
+          currentTrace()?.info('Field sync suppressed by LAST_WINS: the Jira issue changed after the last sync and is newer', { freshUpdatedAt: currentFreshSnapshot.updatedAt, jiraUpdatedAt: target.fields?.updated, wasCreationRecovery });
+        }
       } else {
         suppressFieldSync = true;
+        currentTrace()?.info('Field sync suppressed by LAST_WINS: the timestamps cannot be compared', { freshUpdatedAt: currentFreshSnapshot.updatedAt, jiraUpdatedAt: target.fields?.updated });
         ctx.db.addLog({ id: crypto.randomUUID(), integrationId: integration.id, jiraKey: link.jiraIssueKey, freshId: ticketId, triggerSource: event.triggerSource || 'POLLING', action: 'UPDATE_ISSUE', status: 'SKIPPED', message: 'LAST_WINS freshness could not be compared: a timestamp is missing or invalid' });
       }
     }
@@ -522,7 +536,7 @@ export async function handleFreshEvent(ctx: SyncHandlerContext, event: FreshSync
         },
         create: marker => {
           description = `${description}<p>${marker}</p>`;
-          return jiraClient.createIssue({
+          const createInput: Parameters<JiraClient['createIssue']>[0] = {
         projectKey: integration.jiraProjectKey,
         issueType: integration.jiraIssueType,
         summary: createSummary,
@@ -530,7 +544,9 @@ export async function handleFreshEvent(ctx: SyncHandlerContext, event: FreshSync
         priorityName: !priorityMapping && targetJiraPriority && 'name' in targetJiraPriority ? targetJiraPriority.name : undefined,
         assigneeAccountId: mappedAssigneeAccountId,
         customFields: createFields
-          });
+          };
+          currentTrace()?.info('Creating Jira issue', createInput);
+          return jiraClient.createIssue(createInput);
         }
       });
 
@@ -546,6 +562,12 @@ export async function handleFreshEvent(ctx: SyncHandlerContext, event: FreshSync
       const pendingMarkerCleanup = { target: 'JIRA' as const, marker: creationMarker };
 
       const jiraKey = createdIssue.key;
+      const createdTrace = currentTrace();
+      if (createdTrace) {
+        createdTrace.addRecord(jiraKey);
+        createdTrace.setMeta({ jiraKey });
+        createdTrace.info(recoveredCreation ? `Recovered Jira issue ${jiraKey}, created by an earlier attempt` : `Created Jira issue ${jiraKey}`, { key: jiraKey, id: createdIssue.id });
+      }
       const newLinkId = crypto.randomUUID();
 
       const creationDescriptionMapping = systemMapping('description');
@@ -969,7 +991,10 @@ export async function handleFreshEvent(ctx: SyncHandlerContext, event: FreshSync
         let observed: JiraIssue | undefined;
         const previousJiraFields = link.metadata?.jiraSnapshot?.customFields;
         if (updatedFields.length > 0) {
+          const updateTrace = currentTrace();
+          if (updateTrace) updateTrace.info(`Updating Jira issue ${link.jiraIssueKey}`, { fields: validFields, description: descriptionAdf ?? descToUpdate });
           await jiraClient.updateIssue(link.jiraIssueKey, validFields, descriptionAdf ?? descToUpdate);
+          if (updateTrace) updateTrace.info(`Updated Jira issue ${link.jiraIssueKey}`, { fields: updatedFields });
           observed = await readBackJiraIssue(jiraClient, link.jiraIssueKey);
           recordJiraWrite(link, integration, validFields, descriptionAdf ?? descToUpdate, undefined, observed, true);
         }
@@ -1039,6 +1064,7 @@ export async function handleFreshEvent(ctx: SyncHandlerContext, event: FreshSync
         link.lastSyncedAt = new Date().toISOString();
         ctx.db.saveSyncLink(link);
 
+        if (!hasFieldUpdates) currentTrace()?.hint('NO_CHANGE', `No field changes for Jira issue ${link.jiraIssueKey}`);
         ctx.db.addLog({
           id: crypto.randomUUID(),
           integrationId: integration.id,
@@ -1084,6 +1110,7 @@ export async function handleFreshEvent(ctx: SyncHandlerContext, event: FreshSync
         reportDiagnostic(event, resumedTransition ? 'SYNCED' : 'SKIPPED', resumedTransition
           ? `Finished the Jira transition path of ${link.jiraIssueKey}; skipped other field updates: Jira issue is more recent (${integration.conflictResolution})`
           : `Skipped field updates: Jira issue ${link.jiraIssueKey} is more recent (${integration.conflictResolution})`);
+        if (!resumedTransition) currentTrace()?.hint('NO_CHANGE', `Field updates suppressed (${integration.conflictResolution})`);
       }
 
       await ctx.syncFreshResources(ticket, link.jiraIssueKey, link.id, jiraClient, freshClient, integration, event.triggerSource);
@@ -1102,6 +1129,7 @@ export async function handleFreshEvent(ctx: SyncHandlerContext, event: FreshSync
     // A rate limit is a deferral, not a failure: the queue worker and historical migration run the record again once
     // the site's pause ends, so it writes no FAILED entry and sends no alert (Project Pitfalls §20).
     if (classification.category === 'RATE_LIMIT') throw err;
+    traceRunFailure(classification);
     // Provider text is shown in the dashboard log and in alerts, so it is sanitized first.
     const reason = classification.sanitizedMessage;
     reportDiagnostic(event, 'FAILED', reason);

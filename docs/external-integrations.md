@@ -30,6 +30,7 @@ This document outlines the external API integrations used by the Jira ⟷ Freshw
    - [Discord (Incoming Webhook)](#4-discord-discord)
    - [2-Minute Deduplication Rate Limiting](#2-minute-deduplication-rate-limiting)
 5. [Code Reference Map](#5-code-reference-map)
+6. [HTTP Tracing](#6-http-tracing)
 
 ---
 
@@ -661,3 +662,15 @@ The limit counts all files of one note (conversation), including the files alrea
 | Jira Cloud | Configured per site | HTTP 413 as documented; not measured |
 
 Sync Hub treats HTTP 413, and HTTP 400 with an `errors[].code` of `invalid_size`, as "file over a size limit" (`isAttachmentTooLarge`). Its own download cap of 25 MiB is shared by both products and both directions, so a Jira or Freshservice file over 25 MiB is not copied although a Freshservice note would take up to 40 MB. What the sync does with such a file: [Project Pitfalls §44](project-pitfalls.md#44-attachment-size-limits-count-the-files-of-one-note-an-oversized-file-is-skipped-once).
+
+---
+
+## 6. HTTP Tracing
+
+Every call a Jira or Freshworks client makes inside a traced execution is written to its [debug trace](sync-engine.md#19-debug-traces). `installClientInterceptors` ([`httpTrace.ts`](../src/services/trace/httpTrace.ts)) adds one request interceptor and one response/error pair to each client's own axios instance (never to the global `axios`, so alert webhooks are not traced, and connection checks run outside any session). The same pair does the rate-limit pacing, so the order of pacing and tracing cannot differ between clients; a client without pacing keeps a synchronous request interceptor and sends in the same tick as before. Outside a session (rule preview, API routes) nothing is built or written.
+
+- **Request:** `DEBUG HTTP <jira|fresh> → <METHOD> <path>`. The path is `config.url` with its query parameters, never the `baseURL`, and signed parameters in it are redacted. The sanitized body of a non-GET request is in the data; multipart bodies show as `[multipart]` (file names and sizes are logged by the caller, never the contents).
+- **Response:** `DEBUG HTTP <p> ← <status> <METHOD> <path> in N ms`, with `paced N ms` when the request waited for the site's rate limit. A write logs its response body and, on 2xx, counts as a remote write for the [quiet rule](sync-engine.md#outcomes). A GET, and the Jira read POSTs (`search`, `search/jql`, `search/approximate-count`, `jql/match`), log a summary only: size, item count, up to 100 keys or ids, `total` / `isLast` where present. Streams and array buffers are never read. `retry-after` and `x-ratelimit-*` headers appear only on a 429 or a paced request.
+- **Error:** `WARN HTTP <p> ✗ <status or code> <METHOD> <path> in N ms` with the request body kept at request time, the response body (not for streams or array buffers) and the rate-limit headers on a 429 or a paced request. The error itself is rejected unchanged.
+- **Attachment downloads** (`downloadAttachment`) log the host they start from, then the outcome: bytes, content type, redirect count and final host; a failure logs its classified reason (`TOO_LARGE`, `POLICY_REJECTED`, `FAILED`). The full URL, the `Location` header, the credential and the file are never logged. The Jira media-id lookup logs the status and whether an id came back, not the signed `Location`.
+- **Never logged:** request headers (so never `Authorization`), the `baseURL`, URL userinfo, and any credential key or signed URL parameter in a body or message.
