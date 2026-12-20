@@ -4117,15 +4117,21 @@ docs/database.md (the trace file); behaviour: docs/sync-engine.md (Debug traces)
   case-insensitively, before the cap, including HTTP bodies. Credential keys, name/value pairs and tuples are
   classified by their original names, and whole strings are sanitized before registered values are replaced: a
   registered word such as `signature` would otherwise hide the name in `X-Amz-Signature` and expose the signed value.
-  A value shorter than 8 characters is replaced only as a token of its own, and one of digits only only where a whole
-  string or number equals it, so a PIN `1234` hides neither ticket `41234` nor `2026` every date. The source dump
+  A value shorter than 8 characters normally matches a whole token. For digits, the whole string or number must
+  match, so a PIN `1234` leaves ticket `41234` visible. Two cases need the mapping as well as the raw value.
+  The create builders register the entire rendered secret title for exact matching (`TraceSession.addSecretTitle`).
+  Otherwise the HTTP request line can expose a PIN after a prefix or a short value joined to an underscore.
+  A secret mapped to Jira status or assignee is also registered after value mapping. The trace masks a short PIN
+  as a standalone argument delimited by quotes, whitespace or string boundaries, including the unquoted status
+  in an unavailable-transition error. This leaves dates and keys such as `IT-2026` intact. The source dump
   replaces each such field that holds a value as a whole, on a private copy (numbers, short strings and ADF never
-  depend on matching by value); an empty one stays visibly empty. A record's fields are compared with their own
+  depend on matching by value). Empty fields stay empty. Source fields and filter conditions use their own
   product's end of each mapping only (`traceFieldName` with a side): `cf_temporary_password → summary` makes the Jira
   summary secret, not the Freshworks subject. The mappings are those of the event's rule and of the link's owner (also
   a link found by the Jira issue id after a move), because an overlapping rule can skip the record after the dump and
   a skipped run keeps its DEBUG lines. Check: `traceContext.test.ts` (name collisions, numbers, tokens, ADF),
-  `traceJiraToFresh.test.ts` and `traceFreshToJira.test.ts` (overlapping jobs, a changed Jira key, the subject).
+  `traceJiraToFresh.test.ts` and `traceFreshToJira.test.ts` (overlapping jobs, a changed Jira key, subject filters,
+  rendered titles through the HTTP interceptor, assignee resolution and available or unavailable transitions).
   A text is sanitized in full before it is cut (`traceValue`, `traceText`) and a description difference takes its
   windows from both texts sanitized in full (`describeTextDifference`): a window or a cut inside a long credential
   (a signed URL's `X-Amz-Signature`) would leave its name outside, and the stored line is only sanitized afterwards.
@@ -4234,10 +4240,10 @@ docs/database.md (the trace file); behaviour: docs/sync-engine.md (Debug traces)
     list mappings; typical: about 0.5 KB per mapping. Past the budget the middle is dropped with its marker (WARN and
     ERROR lines and the summary stay).
   - Successful GETs log their size only; the handlers log the records they read.
-  - Redaction by value starts when the record is read. It registers up to 200 values per session and examines
-    up to 1,000 ADF nodes through depth 32 for repeated text. A value shorter than 4 characters is redacted by name
-    only (by value it would match ordinary words), and so is a value a value mapping turned into another one; a short
-    number (under 8 digits) inside a longer text (`pin 1234` in a message) is redacted by name only too. A shaping skip reason that names the rejected value (`"x" is not a number`)
+  - Redaction by value starts when the record is read. It registers up to 200 source and mapped values per session
+    plus rendered secret titles, and examines up to 1,000 ADF nodes through depth 32 for repeated text. Outside the
+    title and system field cases above, values under 4 characters, transformed values and numbers under 8 digits
+    inside longer text rely on redaction by field name. A shaping skip reason that names the rejected value (`"x" is not a number`)
     stays in the Activity log entry as the handler records it; the trace redacts it, its `[sync log]` line too.
   - After a database restore the trace file stays; an export prints a rule revision only when it is not newer than the
     trace.

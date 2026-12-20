@@ -538,3 +538,14 @@ test('a short registered value hides only itself: whole numbers and tokens, neve
   });
   assert.equal(line.msg, 'ticket 41234, pin 1234, token [redacted], word zAb3x9z', 'a short number inside a text is redacted by name only');
 });
+
+test('a PIN used as a Jira system field stays hidden without hiding dates or longer identifiers', async () => {
+  const { traces, sink } = collector();
+  await runTraced(sink, RUN, async session => {
+    session?.addSecretValues('2026', 'jiraSystemField');
+    session?.info('Transition of IT-2026 to "2026" on 2026-01-02', { id: 12026, key: 'IT-2026', date: '2026-01-02' });
+  });
+  const [line] = linesOf(traces[0]);
+  assert.equal(line.msg, 'Transition of IT-2026 to "[redacted]" on 2026-01-02');
+  assert.deepEqual(line.data, { id: 12026, key: 'IT-2026', date: '2026-01-02' });
+});

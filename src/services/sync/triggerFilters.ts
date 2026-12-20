@@ -241,7 +241,8 @@ export function traceTriggerFilters(
   filters: TriggerFilterNode[] | TriggerFiltersListOrScope,
   integration: IntegrationRule,
   isLinked: boolean,
-  matched: boolean
+  matched: boolean,
+  side?: 'jira' | 'fresh'
 ): void {
   const trace = currentTrace();
   if (!trace) return;
@@ -268,7 +269,7 @@ export function traceTriggerFilters(
         }
         const unary = node.operator === 'IS_EMPTY' || node.operator === 'IS_NOT_EMPTY';
         // A Jira field id mapped from a field with a credential name (cf_temporary_password ↔ customfield_200) is one too.
-        const name = traceFieldName(node.field, integration.fieldMappings);
+        const name = traceFieldName(node.field, integration.fieldMappings, side);
         const target = traceFieldValue(name, node.target);
         const candidates = traceFieldValue(name, node.candidates);
         trace[level](`Condition ${node.field} ${node.operator}${unary ? '' : ` ${JSON.stringify(target)}`}: ${node.result} (candidates: ${candidates === '[redacted]' ? candidates : candidatesText(node.candidates)})`, {

@@ -268,7 +268,7 @@ export async function handleFreshEvent(ctx: SyncHandlerContext, event: FreshSync
     if (integration.triggerFilters?.freshFilters) {
       const activeFilters = resolveActiveTriggerFilters(integration.triggerFilters.freshFilters, Boolean(link));
       const filtersMatched = activeFilters.length === 0 || matchesTriggerFilters(ticket, activeFilters, integration, Boolean(link));
-      if (activeFilters.length > 0) traceTriggerFilters(ticket, integration.triggerFilters.freshFilters, integration, Boolean(link), filtersMatched);
+      if (activeFilters.length > 0) traceTriggerFilters(ticket, integration.triggerFilters.freshFilters, integration, Boolean(link), filtersMatched, 'fresh');
       if (!filtersMatched) {
         const scope = link ? 'synced' : 'new';
         const filterSummary = describeTriggerFilters(activeFilters);

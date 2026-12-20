@@ -394,6 +394,10 @@ class FieldMappingTrace {
       const hit = detail.steps?.find(step => step.step === 'value mapping' && typeof step.index === 'number');
       // The name that decides redaction: the target's when it is a credential name, else the source's.
       const name = isSecretFieldName(to) ? to : from;
+      // These decision messages interpolate the resolved value, including defaults and value mappings.
+      if (isSecretFieldName(name) && (detail.target === 'system.assignee' || detail.target === 'system.status')) {
+        this.trace.addSecretValues(detail.value, 'jiraSystemField');
+      }
       const value = traceFieldValue(name, detail.value);
       const steps = detail.steps && isSecretFieldName(name) ? detail.steps.map(step => redactStep(name, step)) : detail.steps;
       const msg = `Field ${from} → ${to}: ${outcome}${outcome === 'written' ? ` ${previewValue(isSecretFieldName(name) ? value : detail.value)}` : ''}${hit ? ` (value mapping #${String(hit.index)})` : ''}`;

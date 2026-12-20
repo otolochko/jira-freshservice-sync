@@ -8,7 +8,7 @@ import { isValidDateKey, startOfLocalDay } from './scheduleHelper.js';
 import { explainFreshPriorityToJira, explainFreshStatusToJira, explainJiraPriorityToFresh, explainJiraStatusToFresh, resolveFreshPriorityToJira, resolveFreshStatusToJira, resolveJiraPriorityToFresh, resolveJiraStatusToFresh } from './statusPriorityMapping.js';
 import { renderFreshSubjectOnCreate, renderJiraSummaryOnCreate, stripFreshSubject, stripJiraSummary } from './textTemplate.js';
 import { currentTrace } from '../trace/traceContext.js';
-import { traceFieldName, traceFieldValue, traceValue } from '../trace/traceValues.js';
+import { isSecretFieldName, traceFieldName, traceFieldValue, traceValue } from '../trace/traceValues.js';
 import { resolveFreshAgentToJiraUser, resolveFreshValueToJiraAccount, resolveJiraUserToFreshAgent, resolveJiraUserToFreshAgentStrict } from './userMapping.js';
 
 /**
@@ -189,6 +189,7 @@ export function buildJiraToFreshCreateInput(
   const trace = currentTrace();
   if (trace) {
     try {
+      if (isSecretFieldName(traceFieldName('subject', integration.fieldMappings, 'fresh'))) trace.addSecretTitle(createSubject);
       const subjectFrom = subjectMapping ? 'the subject mapping' : 'the Jira summary';
       const descriptionFrom = descriptionMapping ? 'the description mapping' : rawDescHtml ? 'the Jira description' : 'the fallback text';
       trace.debug(`Freshworks create input: subject from ${subjectFrom}${createSubject !== chosenSubject ? ' with the title template' : ''}, description from ${descriptionFrom}`, {
@@ -346,6 +347,7 @@ export function buildFreshToJiraCreateInput(
   const trace = currentTrace();
   if (trace) {
     try {
+      if (isSecretFieldName(traceFieldName('summary', integration.fieldMappings, 'jira'))) trace.addSecretTitle(createSummary);
       const summaryFrom = createSummaryMapping ? 'the summary mapping' : 'the Freshworks subject';
       const descriptionFrom = createDescriptionMapping ? 'the description mapping' : 'the Freshworks description';
       trace.debug(`Jira create input: summary from ${summaryFrom}${createSummary !== chosenSummary ? ' with the title template' : ''}, description from ${descriptionFrom}`, {

@@ -1,5 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { JiraClient } from '../services/jira/jiraClient.js';
+import type { AxiosInstance } from 'axios';
 import { createSyncScenario } from './helpers/jiraFreshworks.js';
 import { runTraced, type FinishedTrace, type TraceSink } from '../services/trace/traceContext.js';
 import type { FreshSyncEvent, FreshTicket, IntegrationRule, SyncLink, TraceLine } from '../types/index.js';
@@ -559,5 +561,78 @@ test('a credential-named field mapped into the Jira summary hides neither the ti
     assert.equal(dump.custom_fields.cf_temporary_password, '[redacted]');
     assert.equal(dump.custom_fields.cf_empty_secret, null, 'an empty secret field stays visibly empty');
     assert.doesNotMatch(trace.body, /hunter2/i);
+  } finally { f.s.db.close(); }
+});
+
+for (const [secret, template, expected] of [
+  ['718543', '[FS-#{{freshId}}] {{subject}}', '[FS-#99] 718543'],
+  ['Ab3x9', 'FS_{{subject}}', 'FS_Ab3x9']
+]) {
+  test(`the Jira HTTP trace masks the full mapped title with template ${template} without changing the request`, async () => {
+    const f = scenario({
+      fieldMappings: [{ jiraField: 'summary', freshField: 'cf_temporary_password', direction: 'FRESH_TO_JIRA' }],
+      titleTemplates: { jiraSummary: template }
+    });
+    try {
+      // Use the real request interceptor and JSON serializer, then let the scenario simulate the new issue.
+      let sent: string | undefined;
+      const client = (f.jira as unknown as { client: AxiosInstance }).client;
+      client.defaults.adapter = async config => {
+        sent = JSON.parse(config.data).fields.summary;
+        return { config, status: 201, statusText: 'Created', headers: {}, data: { id: '50', key: 'P-50' } };
+      };
+      const create = f.jira.createIssue;
+      f.jira.createIssue = async params => {
+        await JiraClient.prototype.createIssue.call(f.jira, params);
+        return create(params);
+      };
+      f.editTicket({ custom_fields: { cf_temporary_password: secret } });
+      const trace = await f.traced();
+      assert.equal(sent, expected);
+      assert.equal(dataOf(lineOf(trace, 'HTTP jira → POST /rest/api/3/issue')).body.fields.summary, '[redacted]');
+      assert.ok(!trace.body.includes(secret));
+    } finally { f.s.db.close(); }
+  });
+}
+
+for (const jiraField of ['assignee', 'status']) {
+  test(`a numeric secret mapped to ${jiraField} is hidden in decision messages`, async () => {
+    const f = scenario({ fieldMappings: [{ jiraField, freshField: 'cf_temporary_password', direction: 'FRESH_TO_JIRA' }] });
+    try {
+      f.editTicket({ custom_fields: { cf_temporary_password: '718543' } });
+      const trace = await f.traced();
+      assert.ok(lineOf(trace, jiraField === 'status' ? /^Transition of / : /^Freshworks value /));
+      assert.doesNotMatch(linesOf(trace).map(line => line.msg).join('\n'), /718543/);
+      f.editTicket({ custom_fields: { cf_temporary_password: '718544' } });
+      const update = await f.traced();
+      assert.doesNotMatch(linesOf(update).map(line => line.msg).join('\n'), /71854[34]/);
+    } finally { f.s.db.close(); }
+  });
+}
+
+test('a secret mapped to the Jira summary leaves the Freshworks subject filter readable', async () => {
+  const f = scenario({
+    fieldMappings: [{ jiraField: 'summary', freshField: 'cf_temporary_password', direction: 'FRESH_TO_JIRA' }],
+    triggerFilters: { freshFilters: [{ field: 'subject', operator: 'CONTAINS', value: 'IT' }] }
+  });
+  try {
+    f.editTicket({ custom_fields: { cf_temporary_password: 'HiddenExample' } });
+    const trace = await f.traced();
+    const condition = lineOf(trace, /^Condition subject/);
+    assert.deepEqual(dataOf(condition).candidates, ['it incident']);
+    assert.equal(dataOf(condition).target, 'it');
+    assert.equal(dataOf(condition).actual, 'IT incident');
+    assert.doesNotMatch(trace.body, /HiddenExample/);
+  } finally { f.s.db.close(); }
+});
+
+test('an unavailable transition keeps a mapped PIN out of the trace of the failure', async () => {
+  const f = scenario({ fieldMappings: [{ jiraField: 'status', freshField: 'cf_temporary_password', direction: 'FRESH_TO_JIRA' }] });
+  try {
+    f.jira.transitionIssueToStatus = async () => false;
+    f.editTicket({ custom_fields: { cf_temporary_password: '718543' } });
+    const trace = await f.traced();
+    assert.ok(lineOf(trace, /^Initial status .* could not be applied/));
+    assert.doesNotMatch(linesOf(trace).map(line => line.msg).join('\n'), /718543/);
   } finally { f.s.db.close(); }
 });

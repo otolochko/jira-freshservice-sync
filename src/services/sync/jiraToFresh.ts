@@ -291,7 +291,7 @@ export async function handleJiraEvent(ctx: SyncHandlerContext, event: JiraSyncEv
     if (integration.triggerFilters?.jiraFilters) {
       const activeFilters = resolveActiveTriggerFilters(integration.triggerFilters.jiraFilters, Boolean(link));
       const filtersMatched = activeFilters.length === 0 || matchesTriggerFilters(issue, activeFilters, integration, Boolean(link));
-      if (activeFilters.length > 0) traceTriggerFilters(issue, integration.triggerFilters.jiraFilters, integration, Boolean(link), filtersMatched);
+      if (activeFilters.length > 0) traceTriggerFilters(issue, integration.triggerFilters.jiraFilters, integration, Boolean(link), filtersMatched, 'jira');
       if (!filtersMatched) {
         const scope = link ? 'synced' : 'new';
         const filterSummary = describeTriggerFilters(activeFilters);

@@ -192,7 +192,7 @@ export class TraceSession {
   private secretValues = new Set<string>();
   /** One case-insensitive pattern of {@link secretValues}, longest first; rebuilt when a value is added. */
   private secretPattern: RegExp | undefined;
-  /** Short values of digits only, lower case: redacted only where a whole string or number equals one. */
+  /** Short numbers and rendered secret titles match a whole string, including in HTTP bodies. */
   private secretExact = new Set<string>();
 
   constructor(private readonly sink: TraceSink, meta: TraceMeta) {
@@ -261,6 +261,20 @@ export class TraceSession {
   }
 
   /**
+   * Match the complete rendered title in the provider payload. A template can join a short secret to a prefix
+   * without a token boundary. Registering the result keeps unrelated occurrences of the prefix and record id visible.
+   */
+  addSecretTitle(title: string): void {
+    if (this.closed || !title) return;
+    try {
+      const text = sanitizeTraceText(title.trim()).toLowerCase();
+      if (text) this.secretExact.add(text);
+    } catch (error) {
+      warnOnce('secret title registration failed', error);
+    }
+  }
+
+  /**
    * Registers values of fields whose name is a credential name (or that a field mapping fills from one), read from a
    * record of this execution: every later line, its data, its keys and the reason have each occurrence replaced by
    * `[redacted]`, case-insensitively (filters compare lower case), wherever a decision line repeats the value under
@@ -268,9 +282,10 @@ export class TraceSession {
    * lists and in `value`/`name` of option objects; shorter than {@link TRACE_SECRET_VALUE_MIN} characters they do not.
    * A value shorter than {@link TRACE_SECRET_VALUE_SUBSTRING_MIN} matches only as a whole token, and one of digits only
    * only as a whole string or number, so it hides no unrelated word, id or date. Lines written before the
-   * registration are not changed. Never throws.
+   * registration are not changed. A mapped Jira status or assignee can also appear as a standalone argument
+   * in a decision message or transition error. Match that argument without matching parts of dates or ids.
    */
-  addSecretValues(value: unknown): void {
+  addSecretValues(value: unknown, usage?: 'jiraSystemField'): void {
     if (this.closed) return;
     try {
       const before = this.secretValues.size + this.secretExact.size;
@@ -279,8 +294,9 @@ export class TraceSession {
         if (typeof item === 'string' || typeof item === 'number') {
           // Match the representation used after URL and credential sanitization, before truncation.
           const text = sanitizeTraceText(String(item).trim());
-          if (text.length < TRACE_SECRET_VALUE_MIN || text === '[redacted]') return;
-          if (text.length < TRACE_SECRET_VALUE_SUBSTRING_MIN && /^\d+$/.test(text)) this.secretExact.add(text.toLowerCase());
+          if (!text || text === '[redacted]') return;
+          if (!usage && text.length < TRACE_SECRET_VALUE_MIN) return;
+          if (!usage && text.length < TRACE_SECRET_VALUE_SUBSTRING_MIN && /^\d+$/.test(text)) this.secretExact.add(text.toLowerCase());
           else this.secretValues.add(text);
           return;
         }
@@ -298,6 +314,11 @@ export class TraceSession {
       if (this.secretValues.size + this.secretExact.size !== before && this.secretValues.size) {
         const parts = [...this.secretValues].sort((a, b) => b.length - a.length).map(text => {
           const escaped = text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+          // Only mapped system fields register short numbers (or values under four characters) here.
+          // Decisions quote them, while the unavailable-transition error separates its arguments with spaces.
+          if (text.length < TRACE_SECRET_VALUE_MIN || (text.length < TRACE_SECRET_VALUE_SUBSTRING_MIN && /^\d+$/.test(text))) {
+            return `(?<![^"\\s])${escaped}(?![^"\\s])`;
+          }
           // A short value only as a token of its own: not preceded or followed by a letter, digit or underscore.
           return text.length < TRACE_SECRET_VALUE_SUBSTRING_MIN ? `(?<![\\p{L}\\p{N}_])${escaped}(?![\\p{L}\\p{N}_])` : escaped;
         });
