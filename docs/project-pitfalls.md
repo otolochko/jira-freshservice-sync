@@ -4050,7 +4050,7 @@ behaviour: docs/configuration.md §3.15; dashboard: docs/ui-design.md and §19 a
 
 ## 48. Debug traces observe an execution; they never change it
 
-Debug traces (PR 1 of 3). Routes: docs/api-reference.md (`GET /api/traces`, `GET /api/traces/:id`,
+Debug traces (PR 1 and 2 of 3: roots and HTTP, then decision detail). Routes: docs/api-reference.md (`GET /api/traces`, `GET /api/traces/:id`,
 `GET /api/traces/:id/download`, `GET /api/traces/export`, `GET`/`POST /api/settings/trace-retention`); storage:
 docs/database.md (the trace file); behaviour: docs/sync-engine.md (Debug traces); dashboard: docs/ui-design.md and §19.
 
@@ -4103,8 +4103,64 @@ docs/database.md (the trace file); behaviour: docs/sync-engine.md (Debug traces)
   in their `self` links: an identifier, not a credential); downloads log the host only, never the URL, `Location` or
   the body; the Jira media lookup logs no URL. Interceptors are installed only on provider client instances, never on
   the global `axios`: alert webhooks post through it with the secret in the URL path. Fixed reasons only for unreadable
-  rows (§25). Personal data and the pairing and creation markers are kept on purpose: a trace or an exported file is as
+  rows (§25). A decision line shows the value of a field whose name is a credential name as `[redacted]`
+  (`traceFieldValue`, `src/services/trace/traceValues.ts`), as the key-based redaction would: its values sit under neutral
+  keys (`raw`, `value`, `current`, `candidates`) and in its text, where `isSecretKey` cannot see the name; a Jira field id
+  mapped from such a field counts as one (`traceFieldName`, which compares names without `fields.`/`custom_fields.`/
+  `customFields.` prefixes, property paths and case, with `title`, `summary` and `subject` as one field), and so do a
+  summary, description, subject, priority, assignee or status a mapping fills from one and a trigger-filter condition on
+  such a Jira id; write lines redact them with `redactMappedSecretFields`. Names alone miss the places a value is
+  repeated under another name (a Jira system field, a transition target, a message), so the handlers also register
+  the values of those fields with the session when they read the source record and the link snapshots
+  (`TraceSession.addSecretValues`, from `traceJiraSource`, `traceFreshSource` and `traceLink` with the rule's
+  mappings): every later line, its data, its keys and the reason have each occurrence replaced by `[redacted]`,
+  case-insensitively, before the cap, including HTTP bodies. Credential keys, name/value pairs and tuples are
+  classified by their original names, and whole strings are sanitized before registered values are replaced: a
+  registered word such as `signature` would otherwise hide the name in `X-Amz-Signature` and expose the signed value.
+  A value shorter than 8 characters normally matches a whole token. For digits, the whole string or number must
+  match, so a PIN `1234` leaves ticket `41234` visible. Two cases need the mapping as well as the raw value.
+  The create builders register the entire rendered secret title for exact matching (`TraceSession.addSecretTitle`).
+  Otherwise the HTTP request line can expose a PIN after a prefix or a short value joined to an underscore.
+  A secret mapped to Jira status or assignee is also registered after value mapping. The trace masks a short PIN
+  as a standalone argument delimited by quotes, whitespace or string boundaries, including the unquoted status
+  in an unavailable-transition error. This leaves dates and keys such as `IT-2026` intact. The source dump
+  replaces each such field that holds a value as a whole, on a private copy (numbers, short strings and ADF never
+  depend on matching by value). Empty fields stay empty. Source fields and filter conditions use their own
+  product's end of each mapping only (`traceFieldName` with a side): `cf_temporary_password → summary` makes the Jira
+  summary secret, not the Freshworks subject. The mappings are those of the event's rule and of the link's owner (also
+  a link found by the Jira issue id after a move), because an overlapping rule can skip the record after the dump and
+  a skipped run keeps its DEBUG lines. Check: `traceContext.test.ts` (name collisions, numbers, tokens, ADF),
+  `traceJiraToFresh.test.ts` and `traceFreshToJira.test.ts` (overlapping jobs, a changed Jira key, subject filters,
+  rendered titles through the HTTP interceptor, assignee resolution and available or unavailable transitions).
+  A text is sanitized in full before it is cut (`traceValue`, `traceText`) and a description difference takes its
+  windows from both texts sanitized in full (`describeTextDifference`): a window or a cut inside a long credential
+  (a signed URL's `X-Amz-Signature`) would leave its name outside, and the stored line is only sanitized afterwards.
+  Personal data and the pairing and creation markers are kept on purpose: a trace or an exported file is as
   sensitive as the tickets it shows, readable with the management token only and served with `cache-control: no-store`.
+- **Rule (a reason comes from the decision):** a reason written to a trace is produced by the helper that makes the
+  decision, never by a second copy of its logic. Each decision helper has a sibling that returns the detail, and the
+  decision delegates to it: `locateFieldValue` / `extractFieldValue`, `findValueMappingEntry` / `applyValueMapping`,
+  `explain*` / `resolve*` (status, priority, users), `evaluateCondition` / `matchesCondition`,
+  `findAllowedMatch` / `findAllowed`, `snapshotFieldChanges` / `firstFieldChange` / `fieldsChangedSince`,
+  `changedMappingSignatureKeys`, `compareJiraField` / `jiraFieldMatches`. A copy would show a reason the code did not
+  use; a trace object passed through a signature would make rule preview (§10), which shares `ruleMapping.ts` and
+  the helpers, produce or need a trace, so the helpers read `currentTrace()` themselves and preview stays untraced.
+  Trace-only code in a handler (comparisons, hashes, change lists) runs inside a guard that swallows its errors
+  (`traceDetail` in `handlerSteps.ts`, `withTrace` in `freshToJira.ts`), and its arguments are evaluated only with a
+  session (`if (trace)`, never an argument computed ahead of a `currentTrace()?.` call). Values in a decision line go
+  through `traceValue` (`traceFieldValue` when the line knows the field) and texts through `describeTextDifference`
+  (`traceValues.ts`): the source dump already holds the full values. Decisions a no-op must explain are `INFO` (quiet
+  rule below), and only those: a line repeated by every linked no-op sweep that explains nothing is `DEBUG`. Trigger
+  filters: the result line is `INFO`, the condition and group lines `INFO` only when the set did not match (they explain
+  the `SKIPPED` run) and `DEBUG` when it matched. The `Field update decision` line carries, in both directions,
+  `{ baseline, write, unchanged, excluded: [{ field, reason }], added? }`, so a no-op still says why a changed field was
+  left out. A field the Jira edit screen drops stays pending and is sent again by every later run: only a newly dropped
+  one is a `WARN` (a `WARN` keeps every `DEBUG` line), one pending at the start of the run is `INFO`. `fields.written` is
+  counted only after the create or update resolved (a rejected write counts none, a recovered creation none);
+  `fields.unchanged` and `fields.skipped` at the decision. Phase markers are `DEBUG`. The
+  `Summary: …` line is built at the flush from `TraceSession.count` and `phase`, after the size budget and the quiet
+  rule, so it is always the last line and is never dropped; counting is part of the session (a closed one ignores
+  it) and never throws.
 - **Rule (no trace there):** rule preview (§10), API routes (connection tests, catalogues, manual link, Poll Now,
   creation-intent resolution) and alerts never run inside a session; never open one there. Code the dashboard bundles
   (`scheduleHelper.ts`, `fieldMapping.ts`, `ruleOrganization.ts`, `src/types`) never imports `traceContext.ts`
@@ -4146,7 +4202,23 @@ docs/database.md (the trace file); behaviour: docs/sync-engine.md (Debug traces)
   `src/tests/traceWorker.test.ts` (one trace per execution, deferrals, retry, failure, timeout, no leak into the next
   job), `src/tests/tracePolling.test.ts` (cycles, drops, outcomes), `src/tests/traceHandlers.test.ts` (handler lines,
   no-op, validation errors, nothing without a session), `src/tests/apiTraces.test.ts` (routes, export, no credential in
-  a file, retention settings and audit) and `src/tests/dashboardTraces.test.ts`.
+  a file, retention settings and audit) and `src/tests/dashboardTraces.test.ts`. The decision detail (PR 2):
+  `src/tests/traceMapping.test.ts` (per-mapping lines, value-mapping hits and misses, skip reasons, pass summary,
+  post-mappers, status, priority and user `via`, a 100-mapping rule inside the budget, rule preview and its route
+  opening no session; each decision equal to a copy of the earlier code),
+  `src/tests/traceFilters.test.ts` (every condition and group, candidates, scope sets, the evaluation equal to
+  `matchesTriggerFilters` and a `WARN` when it is not, a handler run a filter refuses),
+  `src/tests/traceShaping.test.ts` (Jira field shaping, allowed-value matches, edit and create screen metadata from
+  cache, read or unreadable, the creation marker search), `src/tests/traceTransitions.test.ts` (available, candidate
+  and chosen transitions, required fields, fields not on the screen, no transition, pending path, post-create resume),
+  `src/tests/traceRecovery.test.ts` (creation recovery and side-effect branches, marker scans, review flag, failed side
+  effects), `src/tests/traceJiraToFresh.test.ts` and `src/tests/traceFreshToJira.test.ts` (handler runs end to end:
+  checksum, signatures, LAST_WINS, change detection, the update decision, exclusions, write baselines, the summary and
+  phase order, a traced run equal to an untraced one),
+  `src/tests/traceSnapshotHelpers.test.ts` (the change helpers equal to their earlier logic) and
+  `src/tests/traceValues.test.ts` (compact values, text differences by hash and offset, credential-named fields
+  by name and last segment, never throwing); the end-to-end case of a `cf_temporary_password` mapping and filter in
+  `traceFreshToJira.test.ts` checks that no line of a create and an update holds its value.
 - **Known remainders:**
   - Text redaction is pattern-based: a credential value that itself contains a raw or encoded separator is redacted
     only up to it; a webhook URL with its secret in the path (Slack, Discord) inside ticket content, an unquoted object
@@ -4159,8 +4231,19 @@ docs/database.md (the trace file); behaviour: docs/sync-engine.md (Debug traces)
   - Polling skips that run every second (not due, outside the schedule, a site's rate-limit pause, maintenance) and
     jobs that are never claimed leave no trace; the first-cycle line is shown while a direction has never completed a
     cycle, not only on the cycle that created its state.
-  - The worker's header shows no `scheduled_by` (a claim does not read it), and the handlers' detail (per-field
-    mapping, filter conditions, transitions, recovery, comment and attachment reasons) follows in later changes.
+  - The worker's header shows no `scheduled_by` (a claim does not read it), and the reasons of comment, attachment,
+    inline-image and description-drop sync, the skips of sub-tasks and Freshservice tasks, the lock holder and the
+    record context in exports follow in a later change (JFSHD-213).
+  - A rule with very many mappings whose values are lists with value mappings can make a Freshworks → Jira run
+    approach the head budget (768 KB): the mapping pass may run two or three times in one run, and each pass writes
+    one line per mapping. Measured worst case: about 300 KB per pass with 100
+    list mappings; typical: about 0.5 KB per mapping. Past the budget the middle is dropped with its marker (WARN and
+    ERROR lines and the summary stay).
   - Successful GETs log their size only; the handlers log the records they read.
+  - Redaction by value starts when the record is read. It registers up to 200 source and mapped values per session
+    plus rendered secret titles, and examines up to 1,000 ADF nodes through depth 32 for repeated text. Outside the
+    title and system field cases above, values under 4 characters, transformed values and numbers under 8 digits
+    inside longer text rely on redaction by field name. A shaping skip reason that names the rejected value (`"x" is not a number`)
+    stays in the Activity log entry as the handler records it; the trace redacts it, its `[sync log]` line too.
   - After a database restore the trace file stays; an export prints a rule revision only when it is not newer than the
     trace.

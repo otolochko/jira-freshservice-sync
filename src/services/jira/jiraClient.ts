@@ -41,6 +41,19 @@ function mediaIdFromRedirect(status: number, rawLocation: unknown): string | und
   } catch { return undefined; }
 }
 
+/** The number of fields of screen metadata, for a trace line. */
+function fieldCount(fields: unknown): number {
+  return fields !== null && typeof fields === 'object' ? Object.keys(fields).length : 0;
+}
+
+/** Why a metadata read failed, for a trace line: the HTTP status or the error code, never the URL or the message. */
+function readFailure(error: any): string {
+  const status = error?.response?.status;
+  if (typeof status === 'number') return `HTTP ${status}`;
+  const code = error?.code ?? error?.name;
+  return typeof code === 'string' && code ? code : 'error';
+}
+
 export class JiraClient {
   private client: AxiosInstance;
   private config: JiraConfig;
@@ -225,7 +238,14 @@ export class JiraClient {
         issueIds.add(String(issue.id));
         if (adfToText(issue.fields?.description).includes(marker)) matches.push({ id: issue.id, key: issue.key });
       }
-      if (page.isLast) return matches;
+      if (page.isLast) {
+        const trace = currentTrace();
+        if (trace) {
+          const keys = matches.slice(0, 20).map(match => match.key);
+          trace.info(`Jira creation marker search for ${marker}: ${matches.length} matches ${JSON.stringify(keys)}${matches.length > keys.length ? ' …' : ''} in ${pageNumber + 1} pages`, { marker, matches: matches.length, keys, pages: pageNumber + 1 });
+        }
+        return matches;
+      }
       if (page.nextPageToken) {
         if (seen.has(page.nextPageToken)) throw new Error('Repeated Jira search cursor');
         seen.add(page.nextPageToken);
@@ -298,6 +318,8 @@ export class JiraClient {
   async getEditMeta(issueIdOrKey: string): Promise<Record<string, any>> {
     const cached = this.editMetaCache.get(issueIdOrKey);
     if (cached && Date.now() - cached.timestamp < this.EDIT_META_TTL_MS) {
+      const trace = currentTrace();
+      if (trace) trace.debug(`Jira edit screen metadata of ${issueIdOrKey} from the cache (age ${Math.round((Date.now() - cached.timestamp) / 1000)} s, ${fieldCount(cached.data)} fields)`);
       return cached.data;
     }
 
@@ -314,10 +336,15 @@ export class JiraClient {
         }
       }
       this.editMetaCache.set(issueIdOrKey, { data: fields, timestamp: Date.now() });
+      currentTrace()?.debug(`Jira edit screen metadata of ${issueIdOrKey} read: ${fieldCount(fields)} fields`);
       return fields;
     } catch (error: any) {
       // A rate limit must park the job (Project Pitfalls §20); writing without the schema would send unshaped values.
       if (error?.response?.status === 429) throw error;
+      const trace = currentTrace();
+      if (trace) {
+        trace.warn(`Jira edit screen metadata of ${issueIdOrKey} could not be read (${readFailure(error)}): mapped values are sent without shaping and the edit-screen validation accepts every field`);
+      }
       // If editmeta fails (e.g. permission or older Jira), return empty object so we don't block sync
       return {};
     }
@@ -335,6 +362,7 @@ export class JiraClient {
   ): Promise<{ validFields: Record<string, any>; droppedFields: string[] }> {
     const editMeta = await this.getEditMeta(issueIdOrKey);
     if (!editMeta || Object.keys(editMeta).length === 0) {
+      currentTrace()?.debug(`Edit screen validation of ${issueIdOrKey} skipped: no edit screen metadata`);
       return { validFields: fields, droppedFields: [] };
     }
 
@@ -356,6 +384,11 @@ export class JiraClient {
       }
     }
 
+    const trace = currentTrace();
+    if (trace) {
+      const kept = Object.keys(validFields);
+      trace.debug(`Edit screen validation of ${issueIdOrKey}: kept ${JSON.stringify(kept)}, dropped ${JSON.stringify(droppedFields)}`, { kept, dropped: droppedFields });
+    }
     return { validFields, droppedFields };
   }
 
@@ -381,9 +414,15 @@ export class JiraClient {
   async transitionIssueToStatus(issueIdOrKey: string, targetStatusName: string): Promise<boolean> {
     const transitions = await this.getTransitions(issueIdOrKey);
     const wanted = targetStatusName.toLowerCase();
-    const target =
-      transitions.find((t: any) => t.to?.name?.toLowerCase() === wanted) ??
-      transitions.find((t: any) => t.name?.toLowerCase() === wanted);
+    const byStatus = transitions.find((t: any) => t.to?.name?.toLowerCase() === wanted);
+    const target = byStatus ?? transitions.find((t: any) => t.name?.toLowerCase() === wanted);
+
+    const trace = currentTrace();
+    if (trace) {
+      trace.debug(`Available transitions of ${issueIdOrKey}`, transitions.slice(0, 50).map((t: any) => ({ id: t?.id, name: t?.name, to: t?.to?.name })));
+      if (target) trace.info(`Transition of ${issueIdOrKey} to ${JSON.stringify(targetStatusName)}: chose #${target.id} ${JSON.stringify(String(target.name ?? ''))} (${byStatus !== undefined ? 'by destination status' : 'by transition name'})`);
+      else trace.info(`Transition of ${issueIdOrKey} to ${JSON.stringify(targetStatusName)}: no transition leads there`, { available: transitions.length });
+    }
 
     if (!target) {
       return false;
@@ -663,7 +702,11 @@ export class JiraClient {
   async getCreateFieldMeta(projectKey: string, issueTypeName: string): Promise<Record<string, CreateMetaField> | undefined> {
     const cacheKey = `${projectKey}\u0000${issueTypeName.toLowerCase()}`;
     const cached = this.createMetaCache.get(cacheKey);
-    if (cached && Date.now() - cached.timestamp < this.EDIT_META_TTL_MS) return cached.data;
+    if (cached && Date.now() - cached.timestamp < this.EDIT_META_TTL_MS) {
+      const trace = currentTrace();
+      if (trace) trace.debug(`Jira create screen metadata of ${projectKey}/${issueTypeName} from the cache (age ${Math.round((Date.now() - cached.timestamp) / 1000)} s, ${fieldCount(cached.data)} fields)`);
+      return cached.data;
+    }
     try {
       const issueTypes: any[] = [];
       for (let startAt = 0, page = 0; page < 20; page++) {
@@ -675,13 +718,23 @@ export class JiraClient {
         if (typeof res.data?.total === 'number' && startAt >= res.data.total) break;
       }
       const issueType = issueTypes.find(type => String(type?.name ?? '').toLowerCase() === issueTypeName.toLowerCase());
-      if (!issueType?.id) return undefined;
+      if (!issueType?.id) {
+        const trace = currentTrace();
+        if (trace) {
+          trace.warn(`Jira create screen of ${projectKey}/${issueTypeName}: issue type not found among the ${issueTypes.length} issue types of the project's create screens: mapped values are sent without shaping`,
+            { issueTypes: issueTypes.slice(0, 50).map(type => type?.name) });
+        }
+        return undefined;
+      }
       const fields = Object.fromEntries((await this.getCreateMetaFields(projectKey, String(issueType.id))).map(field => [field.fieldId, field]));
       if (this.createMetaCache.size >= this.EDIT_META_MAX_ENTRIES) this.createMetaCache.delete(this.createMetaCache.keys().next().value!);
       this.createMetaCache.set(cacheKey, { data: fields, timestamp: Date.now() });
+      currentTrace()?.debug(`Jira create screen metadata of ${projectKey}/${issueTypeName} read: ${fieldCount(fields)} fields`);
       return fields;
     } catch (error: any) {
       if (error?.response?.status === 429) throw error;
+      const trace = currentTrace();
+      if (trace) trace.warn(`Jira create screen metadata of ${projectKey}/${issueTypeName} could not be read (${readFailure(error)}): mapped values are sent without shaping`);
       return undefined;
     }
   }

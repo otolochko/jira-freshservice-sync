@@ -4,6 +4,8 @@ import { adfToHtml, descriptionToAdf, normalizeDescription, stripCreationMarkers
 import type { EntityFieldSnapshot, FieldMapping, FreshTicket, IntegrationRule, JiraIssue, LinkState, PendingWork, SyncLink, SyncLinkMetadata } from '../../types/index.js';
 import { classifyFreshField } from './fieldMapping.js';
 import { extractFieldValue, extractFreshCustomFields, extractJiraCustomFields } from './fieldMappers.js';
+import { currentTrace } from '../trace/traceContext.js';
+import { describeTextDifference, isSecretFieldName, traceFieldName, traceFieldValue } from '../trace/traceValues.js';
 
 export function calculateChecksum(data: unknown): string {
   return crypto.createHash('sha256').update(JSON.stringify(data || {})).digest('hex');
@@ -136,18 +138,60 @@ export function mappingSignatures(integration: IntegrationRule, direction: 'JIRA
 }
 
 /**
+ * Keys of the mapping signatures that differ from the ones a link stored: the keys of `current` and `@labelTagFilter`
+ * (a removed label/tag filter leaves no current key, so it is checked by name). Empty when the link stored none.
+ * The handlers' "configuration changed" decision and its trace line both read it.
+ */
+export function changedMappingSignatureKeys(previous: Record<string, string> | undefined, current: Record<string, string>): string[] {
+  if (!previous) return [];
+  return [...new Set([...Object.keys(current), '@labelTagFilter'])].filter(key => previous[key] !== current[key]);
+}
+
+/** One field of a snapshot that differs from the baseline: `baseline` when there is none; a custom field as `customFields.<key>`. */
+export interface SnapshotFieldChange {
+  field: string;
+  previous?: unknown;
+  current?: unknown;
+}
+
+/**
+ * The fields of `current` that differ from the baseline `previous`, in the order {@link fieldsChangedSince} compares
+ * them (descriptions normalized and marker-free, as compared); with `all` false, at most the first. A missing baseline
+ * is one change, `baseline`. Custom fields are compared with `sameCustomValue`: {@link jiraFieldMatches} (order-free
+ * lists, expanded objects) as LAST_WINS and the Jira → Freshworks change detection compare them; a trace line of the
+ * Freshworks → Jira handler passes the JSON equality its change detection uses, so it lists what that run writes.
+ */
+export function snapshotFieldChanges(previous: EntityFieldSnapshot | undefined, current: EntityFieldSnapshot, all = true,
+  sameCustomValue: (previous: unknown, current: unknown) => boolean = jiraFieldMatches): SnapshotFieldChange[] {
+  if (!previous) return [{ field: 'baseline' }];
+  const changes: SnapshotFieldChange[] = [];
+  /** Records a change; true when the caller should stop (only the first is wanted). */
+  const add = (change: SnapshotFieldChange): boolean => { changes.push(change); return !all; };
+  if (previous.summary !== current.summary && add({ field: 'summary', previous: previous.summary, current: current.summary })) return changes;
+  if (previous.status !== undefined && previous.status !== current.status && add({ field: 'status', previous: previous.status, current: current.status })) return changes;
+  if (previous.priority !== undefined && previous.priority !== current.priority && add({ field: 'priority', previous: previous.priority, current: current.priority })) return changes;
+  if ((previous.assignee ?? undefined) !== (current.assignee ?? undefined) && add({ field: 'assignee', previous: previous.assignee, current: current.assignee })) return changes;
+  const previousDescription = normalizeDescription(stripCreationMarkersHtml(previous.description ?? ''));
+  const currentDescription = normalizeDescription(stripCreationMarkersHtml(current.description ?? ''));
+  if (previousDescription !== currentDescription && add({ field: 'description', previous: previousDescription, current: currentDescription })) return changes;
+  for (const [key, value] of Object.entries(current.customFields || {})) {
+    if (!sameCustomValue(previous.customFields?.[key], value) &&
+      add({ field: `customFields.${key}`, previous: previous.customFields?.[key], current: value })) return changes;
+  }
+  return changes;
+}
+
+/** The first field {@link fieldsChangedSince} finds changed, or undefined: the LAST_WINS decision and its trace line. */
+export function firstFieldChange(previous: EntityFieldSnapshot | undefined, current: EntityFieldSnapshot): SnapshotFieldChange | undefined {
+  return snapshotFieldChanges(previous, current, false)[0];
+}
+
+/**
  * LAST_WINS only has a conflict when the target's own fields changed since we last saw them.
  * Its entity timestamp alone also moves on comments, attachments and our own writes.
  */
 export function fieldsChangedSince(previous: EntityFieldSnapshot | undefined, current: EntityFieldSnapshot): boolean {
-  if (!previous) return true;
-  if (previous.summary !== current.summary) return true;
-  if (previous.status !== undefined && previous.status !== current.status) return true;
-  if (previous.priority !== undefined && previous.priority !== current.priority) return true;
-  if ((previous.assignee ?? undefined) !== (current.assignee ?? undefined)) return true;
-  if (normalizeDescription(stripCreationMarkersHtml(previous.description ?? '')) !== normalizeDescription(stripCreationMarkersHtml(current.description ?? ''))) return true;
-  return Object.entries(current.customFields || {}).some(([key, value]) =>
-    !jiraFieldMatches(previous.customFields?.[key], value));
+  return firstFieldChange(previous, current) !== undefined;
 }
 
 /** A Jira field's root for comparing mappings: without `fields.` and sub-path, and `summary` for its `title` alias. */
@@ -192,12 +236,35 @@ export function recordFreshWrite(link: SyncLink, integration: IntegrationRule, p
   const applied: Record<string, any> = { ...payload, custom_fields: payload.customFields || {} };
   if (Object.hasOwn(payload, 'responderId')) applied.responder_id = payload.responderId;
   const snapshot: EntityFieldSnapshot = { ...link.metadata?.freshSnapshot, customFields: { ...link.metadata?.freshSnapshot?.customFields } };
-  const valueFor = (key: string) => returned && Object.hasOwn(returned, key) ? returned[key] : applied[key];
-  if (Object.hasOwn(payload, 'subject')) snapshot.summary = valueFor('subject');
-  if (Object.hasOwn(payload, 'description')) snapshot.description = valueFor('description') ?? '';
-  if (Object.hasOwn(payload, 'status')) snapshot.status = valueFor('status');
-  if (Object.hasOwn(payload, 'priority')) snapshot.priority = valueFor('priority');
-  if (Object.hasOwn(payload, 'responderId') || Object.hasOwn(payload, 'responder_id')) snapshot.assignee = valueFor('responder_id');
+  // Trace only (Project Pitfalls §48): each recorded value with its origin (a credential-named field's as `[redacted]`),
+  // and the mirrors whose old baseline stayed.
+  const trace = currentTrace();
+  const traced = trace ? { fields: {} as Record<string, { value: unknown; from: 'readback' | 'written' }>, mirrorsKept: [] as string[] } : undefined;
+  const note = traced ? (field: string, value: unknown, readback: boolean) => {
+    traced.fields[field] = { value: traceFieldValue(traceFieldName(field, integration.fieldMappings), value), from: readback ? 'readback' : 'written' };
+  } : undefined;
+  const readbackHas = (key: string): boolean => Boolean(returned && Object.hasOwn(returned, key));
+  const valueFor = (key: string) => readbackHas(key) ? returned?.[key] : applied[key];
+  if (Object.hasOwn(payload, 'subject')) {
+    snapshot.summary = valueFor('subject');
+    note?.('summary', snapshot.summary, readbackHas('subject'));
+  }
+  if (Object.hasOwn(payload, 'description')) {
+    snapshot.description = valueFor('description') ?? '';
+    note?.('description', snapshot.description, readbackHas('description'));
+  }
+  if (Object.hasOwn(payload, 'status')) {
+    snapshot.status = valueFor('status');
+    note?.('status', snapshot.status, readbackHas('status'));
+  }
+  if (Object.hasOwn(payload, 'priority')) {
+    snapshot.priority = valueFor('priority');
+    note?.('priority', snapshot.priority, readbackHas('priority'));
+  }
+  if (Object.hasOwn(payload, 'responderId') || Object.hasOwn(payload, 'responder_id')) {
+    snapshot.assignee = valueFor('responder_id');
+    note?.('assignee', snapshot.assignee, readbackHas('responder_id'));
+  }
   const mirrors = refreshMirrors ? mirrorsToRefresh(integration, 'FRESH') : undefined;
   for (const mapping of integration.fieldMappings) {
     const source = mapping.freshField;
@@ -207,15 +274,24 @@ export function recordFreshWrite(link: SyncLink, integration: IntegrationRule, p
       : source === 'description' ? Object.hasOwn(payload, 'description')
       : field.kind === 'custom' ? Object.hasOwn(payload.customFields || {}, root)
       : Object.hasOwn(applied, field.key);
-    if (!written || mirrors?.has(mapping)) continue;
+    if (!written) continue;
+    if (mirrors?.has(mapping)) {
+      traced?.mirrorsKept.push(`${mapping.jiraField} → ${mapping.freshField}`);
+      continue;
+    }
     let value = extractFieldValue(returned, source);
+    const readback = value !== undefined;
     if (value === undefined) value = source === 'title' ? applied.subject : extractFieldValue(applied, source);
-    if (value !== undefined) snapshot.customFields![source] = source === 'description' ? normalizeDescription(value ?? '') : value;
+    if (value !== undefined) {
+      snapshot.customFields![source] = source === 'description' ? normalizeDescription(value ?? '') : value;
+      note?.(source, snapshot.customFields![source], readback);
+    }
   }
   link.metadata = { ...link.metadata, freshSnapshot: snapshot };
   // The last inbound checksum predates this write. A user can revert to that
   // older state before the next poll, so it must not bypass the new baseline.
   link.freshChecksum = undefined;
+  if (traced) trace?.debug('Baseline after the Freshworks write', { fields: traced.fields, mirrorsKept: traced.mirrorsKept, checksumCleared: true });
 }
 
 /** The document with every media node stripped of its attributes, so labels render the same. */
@@ -254,42 +330,56 @@ const isAdfDoc = (value: unknown): boolean =>
 const DATETIME = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})$/;
 const instant = (text: string): number => Date.parse(text.replace(/([+-]\d{2})(\d{2})$/, '$1:$2'));
 
+/** The comparison {@link compareJiraField} applied to a value at its top level. */
+export type JiraFieldMatchRule = 'empty baseline' | 'list (order-free)' | 'object' | 'ADF rendering' | 'account id'
+  | 'object (volatile keys ignored)' | 'same instant' | 'equal' | 'option value or name';
+
 /**
- * Returns true when an observed Jira field value still matches what we wrote (or a stored baseline still matches
- * the current value). Tolerates the ways Jira rewrites a value on save (JFSHD-106, Project Pitfalls §1): expanded
- * option, user and reference objects (extra keys, `self` and avatar links), list order, `null` for an emptied
- * list, the same instant in another offset, and ADF documents that render the same.
+ * Whether an observed Jira field value still matches what we wrote (or a stored baseline still matches the current
+ * value), and the comparison that decided it at the top level. Tolerates the ways Jira rewrites a value on save
+ * (JFSHD-106, Project Pitfalls §1): expanded option, user and reference objects (extra keys, `self` and avatar links),
+ * list order, `null` for an emptied list, the same instant in another offset, and ADF documents that render the same.
  */
-export function jiraFieldMatches(expected: unknown, actual: unknown): boolean {
+export function compareJiraField(expected: unknown, actual: unknown): { match: boolean; rule: JiraFieldMatchRule } {
   // A missing baseline is the empty value: it matches nothing that holds a value (an option, a user, a document).
-  if (expected === undefined || expected === null || expected === '' || (Array.isArray(expected) && expected.length === 0)) return isEmptyFieldValue(actual) || actual === '';
+  if (expected === undefined || expected === null || expected === '' || (Array.isArray(expected) && expected.length === 0)) {
+    return { match: isEmptyFieldValue(actual) || actual === '', rule: 'empty baseline' };
+  }
   if (Array.isArray(expected)) {
-    if (!Array.isArray(actual) || actual.length !== expected.length) return false;
+    if (!Array.isArray(actual) || actual.length !== expected.length) return { match: false, rule: 'list (order-free)' };
     // Order-free: each expected item claims a different actual item.
     const unclaimed = [...actual];
-    return expected.every(item => {
-      const index = unclaimed.findIndex(candidate => jiraFieldMatches(item, candidate));
-      if (index < 0) return false;
-      unclaimed.splice(index, 1);
-      return true;
-    });
+    return {
+      match: expected.every(item => {
+        const index = unclaimed.findIndex(candidate => jiraFieldMatches(item, candidate));
+        if (index < 0) return false;
+        unclaimed.splice(index, 1);
+        return true;
+      }),
+      rule: 'list (order-free)'
+    };
   }
   if (typeof expected === 'object' && expected !== null) {
-    if (actual == null || typeof actual !== 'object' || Array.isArray(actual)) return false;
-    if (isAdfDoc(expected) && isAdfDoc(actual)) return normalizeDescription(adfToHtml(expected)) === normalizeDescription(adfToHtml(actual));
+    if (actual == null || typeof actual !== 'object' || Array.isArray(actual)) return { match: false, rule: 'object' };
+    if (isAdfDoc(expected) && isAdfDoc(actual)) return { match: normalizeDescription(adfToHtml(expected)) === normalizeDescription(adfToHtml(actual)), rule: 'ADF rendering' };
     const record = actual as Record<string, unknown>;
-    if (typeof (expected as any).accountId === 'string') return (expected as any).accountId === record.accountId;
-    return Object.entries(expected).every(([part, value]) => VOLATILE_KEYS.has(part) || jiraFieldMatches(value, record[part]));
+    if (typeof (expected as any).accountId === 'string') return { match: (expected as any).accountId === record.accountId, rule: 'account id' };
+    return { match: Object.entries(expected).every(([part, value]) => VOLATILE_KEYS.has(part) || jiraFieldMatches(value, record[part])), rule: 'object (volatile keys ignored)' };
   }
   if (typeof expected === 'string' && typeof actual === 'string' && DATETIME.test(expected) && DATETIME.test(actual)) {
-    return instant(expected) === instant(actual);
+    return { match: instant(expected) === instant(actual), rule: 'same instant' };
   }
-  if (actual === expected) return true;
+  if (actual === expected) return { match: true, rule: 'equal' };
   if (actual != null && typeof actual === 'object' && !Array.isArray(actual)) {
     const record = actual as Record<string, unknown>;
-    return record.value === expected || record.name === expected;
+    return { match: record.value === expected || record.name === expected, rule: 'option value or name' };
   }
-  return false;
+  return { match: false, rule: 'equal' };
+}
+
+/** True when an observed Jira field value still matches what we wrote; see {@link compareJiraField}. */
+export function jiraFieldMatches(expected: unknown, actual: unknown): boolean {
+  return compareJiraField(expected, actual).match;
 }
 
 /**
@@ -299,34 +389,86 @@ export function jiraFieldMatches(expected: unknown, actual: unknown): boolean {
  */
 export function recordJiraWrite(link: SyncLink, integration: IntegrationRule, fields: Record<string, any>, description?: string | Record<string, any>, status?: string, observed?: JiraIssue, refreshMirrors = false): void {
   const applied: Record<string, any> = { ...fields };
-  if (description !== undefined) applied.description = storedJiraDescription(typeof description === 'string' ? descriptionToAdf(description) : description, observed);
+  const writtenDescription = description === undefined ? undefined : typeof description === 'string' ? descriptionToAdf(description) : description;
+  if (description !== undefined) applied.description = storedJiraDescription(writtenDescription, observed);
   if (status !== undefined) applied.status = { name: status };
+  // Trace only (Project Pitfalls §48): the applied keys that took the observed shape, each recorded value with its
+  // origin (a credential-named field's, or one mapped from it, as `[redacted]`), and the mirrors whose old baseline stayed.
+  const trace = currentTrace();
+  const traced = trace ? { readback: new Set<string>(), fields: {} as Record<string, Record<string, unknown>>, mirrorsKept: [] as string[] } : undefined;
   // Jira often expands objects with IDs or labels. Use the observed shape only
   // when it still matches the write, so a concurrent edit remains detectable.
   for (const [key, expected] of Object.entries(applied)) {
     if (key === 'description' || !observed?.fields || !Object.hasOwn(observed.fields, key)) continue;
     const actual = observed.fields[key];
-    if (jiraFieldMatches(expected, actual)) applied[key] = actual;
+    if (jiraFieldMatches(expected, actual)) {
+      applied[key] = actual;
+      traced?.readback.add(key);
+    }
   }
+  // storedJiraDescription returns the written document itself unless it took the stored one.
+  if (traced && description !== undefined && applied.description !== writtenDescription) traced.readback.add('description');
+  const note = traced ? (field: string, value: unknown, key: string, extra?: Record<string, unknown>) => {
+    traced.fields[field] = { value: traceFieldValue(traceFieldName(field, integration.fieldMappings), value), from: traced.readback.has(key) ? 'readback' : 'written', ...extra };
+  } : undefined;
   const snapshot: EntityFieldSnapshot = { ...link.metadata?.jiraSnapshot, customFields: { ...link.metadata?.jiraSnapshot?.customFields } };
-  if (Object.hasOwn(applied, 'summary')) snapshot.summary = applied.summary;
-  if (Object.hasOwn(applied, 'description')) snapshot.description = adfToHtml(applied.description);
+  if (Object.hasOwn(applied, 'summary')) {
+    snapshot.summary = applied.summary;
+    note?.('summary', snapshot.summary, 'summary');
+  }
+  if (Object.hasOwn(applied, 'description')) {
+    snapshot.description = adfToHtml(applied.description);
+    note?.('description', snapshot.description, 'description', { writtenVsStored: describeStoredDescription(writtenDescription, observed, integration.fieldMappings) });
+  }
   if (Object.hasOwn(applied, 'status')) {
     snapshot.status = applied.status?.name;
     // Known only when the readback shows the written status; until the issue is read again the pair counts as active.
     snapshot.statusCategory = jiraStatusCategory(applied.status);
+    note?.('status', snapshot.status, 'status', { written: status, statusCategory: snapshot.statusCategory ?? 'cleared: known at the next read of the issue' });
   }
-  if (Object.hasOwn(applied, 'priority') && (applied.priority === null || applied.priority?.name !== undefined)) snapshot.priority = applied.priority === null ? '' : applied.priority.name;
-  if (Object.hasOwn(applied, 'assignee')) snapshot.assignee = applied.assignee?.accountId;
+  if (Object.hasOwn(applied, 'priority') && (applied.priority === null || applied.priority?.name !== undefined)) {
+    snapshot.priority = applied.priority === null ? '' : applied.priority.name;
+    note?.('priority', snapshot.priority, 'priority');
+  }
+  if (Object.hasOwn(applied, 'assignee')) {
+    snapshot.assignee = applied.assignee?.accountId;
+    note?.('assignee', snapshot.assignee, 'assignee');
+  }
   const mirrors = refreshMirrors ? mirrorsToRefresh(integration, 'JIRA') : undefined;
   for (const mapping of integration.fieldMappings) {
     const canonical = mapping.jiraField.replace(/^fields\./, '');
     const root = canonical.split('.')[0];
-    if ((!Object.hasOwn(applied, root) && !Object.hasOwn(applied, canonical)) || mirrors?.has(mapping)) continue;
+    if (!Object.hasOwn(applied, root) && !Object.hasOwn(applied, canonical)) continue;
+    if (mirrors?.has(mapping)) {
+      traced?.mirrorsKept.push(`${mapping.jiraField} → ${mapping.freshField}`);
+      continue;
+    }
     const value = extractFieldValue(applied, canonical);
-    if (value !== undefined) snapshot.customFields![mapping.jiraField] = canonical === 'description' ? normalizeDescription(adfToHtml(value)) : value;
+    if (value !== undefined) {
+      snapshot.customFields![mapping.jiraField] = canonical === 'description' ? normalizeDescription(adfToHtml(value)) : value;
+      note?.(mapping.jiraField, snapshot.customFields![mapping.jiraField], traced?.readback.has(canonical) ? canonical : root);
+    }
   }
   link.metadata = { ...link.metadata, jiraSnapshot: snapshot };
   // Keep the checksum shortcut consistent with the newly accepted baseline.
   link.jiraChecksum = undefined;
+  if (traced) trace?.debug('Baseline after the Jira write', { fields: traced.fields, mirrorsKept: traced.mirrorsKept, checksumCleared: true });
+}
+
+/**
+ * Trace only: how the description Jira stored after a write compares with the written one, by hashes and the first
+ * differing offset of their renderings. Never throws.
+ */
+function describeStoredDescription(written: unknown, observed: JiraIssue | undefined, mappings: readonly FieldMapping[]): unknown {
+  try {
+    // A description a field mapping fills from a field with a credential name is shown as no text (Project Pitfalls §48).
+    if (isSecretFieldName(traceFieldName('description', mappings))) return '[redacted]';
+    const stored = observed?.fields?.description;
+    if (!stored || typeof stored !== 'object') return 'no readback';
+    const writtenHtml = adfToHtml(written);
+    const storedHtml = adfToHtml(stored);
+    return writtenHtml === storedHtml ? 'stored equals written' : describeTextDifference(writtenHtml, storedHtml);
+  } catch {
+    return '[unreadable]';
+  }
 }

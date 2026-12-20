@@ -2,7 +2,7 @@ import crypto from 'node:crypto';
 import type { AppDatabase, SameSiteHolder } from '../../db/database.js';
 import type { JiraClient } from '../jira/jiraClient.js';
 import type { FreshClient } from '../freshservice/freshClient.js';
-import type { FreshTicket, IntegrationRule, JiraIssue, SyncEvent, SyncLink } from '../../types/index.js';
+import type { FieldMapping, FreshTicket, IntegrationRule, JiraIssue, SyncEvent, SyncLink } from '../../types/index.js';
 import { adfToText, stripCreationMarkersAdf, stripCreationMarkersHtml } from '../jira/adfHelper.js';
 import { warnSwallowed, type SyncHandlerContext } from './handlerContext.js';
 import { InlineImageService } from './inlineImageService.js';
@@ -10,7 +10,8 @@ import { isWithinSchedule, ScheduleDeferredError } from './scheduleHelper.js';
 import { classifyFreshField } from './fieldMapping.js';
 import { recordFreshWrite, recordJiraWrite } from './linkSnapshots.js';
 import { classifySyncError, type ErrorClassification } from '../queue/errorClassifier.js';
-import { currentTrace } from '../trace/traceContext.js';
+import { currentTrace, type TraceSession } from '../trace/traceContext.js';
+import { describeTextDifference, isSecretFieldName, traceFieldName, traceFieldValue } from '../trace/traceValues.js';
 
 /** Steps that are identical in the Jira → Freshworks and Freshworks → Jira event handlers. */
 
@@ -45,17 +46,70 @@ export function traceHandlerStart(event: SyncEvent, direction: 'JIRA_TO_FRESH' |
   trace.info(`Handling ${label}`, { triggerSource: event.triggerSource, direction });
 }
 
+/** Read both rules lazily: even a skipped overlapping job keeps its source dump. */
+export function ruleMappingsForTrace(ctx: Pick<SyncHandlerContext, 'db'>, ...ids: (string | undefined)[]): () => FieldMapping[] {
+  return () => {
+    const mappings: FieldMapping[] = [];
+    for (const id of new Set(ids)) {
+      if (!id) continue;
+      try {
+        for (const mapping of ctx.db.getIntegration(id)?.fieldMappings ?? []) mappings.push(mapping);
+      } catch { /* an unreadable rule must not hide another rule's mappings */ }
+    }
+    return mappings;
+  };
+}
+
+/** undefined, null, '' or a list of only those: an empty field, shown as it is even under a credential name. */
+const isEmptySecretValue = (value: unknown): boolean =>
+  value === undefined || value === null || value === '' || (Array.isArray(value) && value.every(item => item === undefined || item === null || item === ''));
+
+/**
+ * Registers with the trace the values of a record's fields whose name is a credential name, or that a field mapping of
+ * the run's rule pairs with one (`traceFieldName` on the record's `side`: aliases, prefixes, paths and case aside), so
+ * every later line redacts them wherever it repeats them (`TraceSession.addSecretValues`, Project Pitfalls §48).
+ * `record` is a Jira issue's fields, a Freshworks ticket or a link snapshot of that side; its `custom_fields` /
+ * `customFields` are walked too. With `maskCopy` (a source dump, already a private copy) each such field that holds a
+ * value is also replaced as a whole, so a numeric PIN, a short string or an ADF document never depends on matching by
+ * value; an empty one stays as it is. Snapshots only register their values and are never modified. Never throws.
+ */
+function registerSecretValues(trace: TraceSession, record: Record<string, unknown> | undefined, side: 'jira' | 'fresh',
+  mappings: (() => readonly FieldMapping[] | undefined) | undefined, maskCopy = false): void {
+  try {
+    if (!record || typeof record !== 'object') return;
+    let fieldMappings: readonly FieldMapping[] | undefined;
+    try { fieldMappings = mappings?.(); } catch { fieldMappings = undefined; }
+    const visit = (entries: Record<string, unknown>, prefix: string) => {
+      for (const [key, value] of Object.entries(entries)) {
+        if ((key === 'custom_fields' || key === 'customFields') && value && typeof value === 'object' && !Array.isArray(value)) {
+          const nested = (maskCopy ? { ...value } : value) as Record<string, unknown>;
+          if (maskCopy) entries[key] = nested;
+          visit(nested, `${key}.`);
+          continue;
+        }
+        if (isSecretFieldName(traceFieldName(`${prefix}${key}`, fieldMappings, side))) {
+          trace.addSecretValues(value);
+          // An empty field shows nothing, and that it is empty helps reading the run (as traceFieldValue keeps it).
+          if (maskCopy && !isEmptySecretValue(value)) entries[key] = '[redacted]';
+        }
+      }
+    };
+    visit(record, '');
+  } catch { /* a trace helper never fails the run */ }
+}
+
 /**
  * Dumps the Jira issue a run works from, right after the read: every non-empty field with its Jira name (`names`, when
  * the read expanded it), not the rendered fields, transitions or changelog. `fetched` tells a read from the event's payload.
  */
-export function traceJiraSource(issue: JiraIssue, fetched: boolean): void {
+export function traceJiraSource(issue: JiraIssue, fetched: boolean, mappings?: () => readonly FieldMapping[] | undefined): void {
   const trace = currentTrace();
   if (!trace) return;
   const fields: Record<string, unknown> = {};
   for (const [key, value] of Object.entries(issue.fields ?? {})) {
     if (!TRACE_SKIPPED_ISSUE_KEYS.has(key) && !isEmptyTraceValue(value)) fields[key] = value;
   }
+  registerSecretValues(trace, fields, 'jira', mappings, true);
   const allNames = issue.names;
   let names: Record<string, unknown> | undefined;
   if (allNames && typeof allNames === 'object') {
@@ -68,26 +122,31 @@ export function traceJiraSource(issue: JiraIssue, fetched: boolean): void {
 }
 
 /** Dumps the Freshworks ticket a run works from, right after the read; attachments keep their metadata only. */
-export function traceFreshSource(ticket: FreshTicket, fetched: boolean): void {
+export function traceFreshSource(ticket: FreshTicket, fetched: boolean, mappings?: () => readonly FieldMapping[] | undefined): void {
   const trace = currentTrace();
   if (!trace) return;
   const attachments = Array.isArray(ticket.attachments)
     ? ticket.attachments.map(a => ({ id: a?.id, name: a?.name ?? a?.file_name, size: a?.size, content_type: a?.content_type }))
     : ticket.attachments;
-  trace.debug('Source record as read', { fetched, ticket: { ...ticket, ...(attachments !== undefined ? { attachments } : {}) } });
+  const source = { ...ticket, ...(attachments !== undefined ? { attachments } : {}) };
+  registerSecretValues(trace, source, 'fresh', mappings, true);
+  trace.debug('Source record as read', { fetched, ticket: source });
 }
 
 /**
  * Names the link a run found, small: ids, checksums, the metadata keys present, the `pending*` flags and the snapshot
  * times, never snapshot bodies. A record without a link is a creation. Also records the counterpart in the trace identity.
  */
-export function traceLink(link: SyncLink | null | undefined): void {
+export function traceLink(link: SyncLink | null | undefined, mappings?: () => readonly FieldMapping[] | undefined): void {
   const trace = currentTrace();
   if (!trace) return;
   if (!link) {
     trace.info('No link: the record was never synced');
     return;
   }
+  // The baselines hold the earlier values of the same fields, which change detection and LAST_WINS lines repeat.
+  registerSecretValues(trace, link.metadata?.jiraSnapshot as Record<string, unknown> | undefined, 'jira', mappings);
+  registerSecretValues(trace, link.metadata?.freshSnapshot as Record<string, unknown> | undefined, 'fresh', mappings);
   trace.setMeta({ jiraKey: link.jiraIssueKey, freshId: link.freshTicketId });
   const metadata = (link.metadata ?? {}) as Record<string, unknown>;
   const present = Object.keys(metadata).filter(key => metadata[key] !== undefined);
@@ -107,6 +166,32 @@ export function traceRunFailure(classification: ErrorClassification): void {
     category: classification.category, sanitizedMessage: classification.sanitizedMessage,
     isTransient: classification.isTransient, isFatal: classification.isFatal
   });
+}
+
+/**
+ * Runs trace-only code when the execution has a trace session (Project Pitfalls §48): `build` writes decision lines and
+ * may call pure helpers on stored or remote values (comparisons, renderings), and a throw from it is swallowed, so a
+ * decision line never fails or changes a run. Nothing runs without a session.
+ */
+export function traceDetail(build: (trace: TraceSession) => void): void {
+  const trace = currentTrace();
+  if (!trace) return;
+  try { build(trace); } catch { /* a trace line never fails the run */ }
+}
+
+/**
+ * One field difference as a decision line shows it (LAST_WINS, change detection): compact values, and two texts of a
+ * description by their hashes and first differing offset instead of both bodies. The values of a field whose name, or
+ * the other side of a field mapping in `mappings` that names it, is a credential name show as `[redacted]`
+ * (`traceFieldName`, `traceFieldValue`), a description or summary filled from such a field too. Call only inside a trace
+ * guard.
+ */
+export function traceFieldDifference(field: string, previous: unknown, current: unknown, mappings?: readonly FieldMapping[]): Record<string, unknown> {
+  const name = traceFieldName(field, mappings);
+  if (/(?:^|\.)description$/.test(field) && typeof previous === 'string' && typeof current === 'string' && !isSecretFieldName(name)) {
+    return { field, difference: describeTextDifference(previous, current) };
+  }
+  return { field, previous: traceFieldValue(name, previous), current: traceFieldValue(name, current) };
 }
 
 /** Who holds a record through another connection to the same site, and what to do about it (Project Pitfalls §18). */

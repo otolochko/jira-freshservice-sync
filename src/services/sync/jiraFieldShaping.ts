@@ -9,6 +9,8 @@ import type { IntegrationRule } from '../../types/index.js';
 import { extractIdAndLabel } from './fieldMappers.js';
 import { localTime, startOfLocalDay } from './scheduleHelper.js';
 import { resolveFreshValueToJiraAccount } from './userMapping.js';
+import { currentTrace, type TraceSession } from '../trace/traceContext.js';
+import { isSecretFieldName, traceFieldName, traceFieldValue, traceValue } from '../trace/traceValues.js';
 
 /** Schema and allowed values of one Jira field, as editmeta and createmeta return them. */
 export interface JiraFieldMeta {
@@ -29,8 +31,14 @@ const listOf = (value: unknown): unknown[] => (Array.isArray(value) ? value : [v
 
 const quoted = (value: unknown): string => JSON.stringify(typeof value === 'string' ? value : String(value));
 
-/** Allowed value matching `value` by id (also `Label (ID: x)` from a value mapping), value or name; case-insensitive. */
-function findAllowed(allowed: any[], value: unknown): any | undefined {
+/** How {@link findAllowedMatch} found an allowed value, in its search order. */
+type AllowedMatchBy = 'labelled id' | 'id' | 'value' | 'name';
+
+/**
+ * Allowed value matching `value` by id (also `Label (ID: x)` from a value mapping), value or name; case-insensitive.
+ * Returns the option with the comparison that found it.
+ */
+function findAllowedMatch(allowed: any[], value: unknown): { option: any; by: AllowedMatchBy } | undefined {
   if (value !== null && typeof value === 'object') {
     const record = value as Record<string, unknown>;
     value = record.id ?? record.value ?? record.name;
@@ -39,9 +47,35 @@ function findAllowed(allowed: any[], value: unknown): any | undefined {
   const parsed = extractIdAndLabel(text);
   const same = (candidate: unknown, wanted: string | undefined) =>
     wanted !== undefined && candidate != null && String(candidate).trim().toLowerCase() === wanted.toLowerCase();
-  return (parsed.id && allowed.find(option => same(option?.id, parsed.id)))
-    || allowed.find(option => same(option?.id, text))
-    || allowed.find(option => same(option?.value, parsed.label ?? text) || same(option?.name, parsed.label ?? text));
+  const byLabelledId = parsed.id ? allowed.find(option => same(option?.id, parsed.id)) : undefined;
+  if (byLabelledId) return { option: byLabelledId, by: 'labelled id' };
+  const byId = allowed.find(option => same(option?.id, text));
+  if (byId) return { option: byId, by: 'id' };
+  const byValueOrName = allowed.find(option => same(option?.value, parsed.label ?? text) || same(option?.name, parsed.label ?? text));
+  if (byValueOrName) return { option: byValueOrName, by: same(byValueOrName?.value, parsed.label ?? text) ? 'value' : 'name' };
+  return undefined;
+}
+
+/** Allowed value matching `value` by id (also `Label (ID: x)` from a value mapping), value or name; case-insensitive. */
+function findAllowed(allowed: any[], value: unknown): any | undefined {
+  return findAllowedMatch(allowed, value)?.option;
+}
+
+/** A value as a trace message names it: text quoted, anything else as compact JSON, at most 200 characters. */
+function shown(value: unknown): string {
+  const text = typeof value === 'string' ? JSON.stringify(value) : JSON.stringify(traceValue(value)) ?? String(value);
+  return text.length > 200 ? `${text.slice(0, 200)}…` : text;
+}
+
+/**
+ * The id of an allowed option, for a trace line; null when it has none. Its value and name are left out: the line does
+ * not know its field (shapeJiraFieldValue, shared with rule preview, does not take it), so it cannot tell whether the
+ * field's name is a credential name; the field's own line shows the value. Never throws.
+ */
+function allowedOptionId(option: unknown): unknown {
+  if (option === null || typeof option !== 'object') return null;
+  const id = (option as Record<string, unknown>).id;
+  return id == null ? null : traceValue(id);
 }
 
 /**
@@ -52,8 +86,20 @@ function findAllowed(allowed: any[], value: unknown): any | undefined {
 function reference(meta: JiraFieldMeta, value: unknown, key: 'value' | 'name'): ShapedJiraValue {
   const allowed = Array.isArray(meta.allowedValues) && meta.allowedValues.length ? meta.allowedValues : undefined;
   if (allowed) {
-    const match = findAllowed(allowed.filter(option => option?.disabled !== true), value);
-    if (!match) return { skip: findAllowed(allowed, value) ? `${quoted(value)} is a disabled option` : `${quoted(value)} is not an allowed value` };
+    const found = findAllowedMatch(allowed.filter(option => option?.disabled !== true), value);
+    const match = found?.option;
+    const trace = currentTrace();
+    if (!match) {
+      const disabled = findAllowed(allowed, value);
+      if (trace && disabled) {
+        trace.debug(`Allowed value matches only a disabled option (id ${JSON.stringify(allowedOptionId(disabled))})`, { optionId: allowedOptionId(disabled) });
+      }
+      return { skip: disabled ? `${quoted(value)} is a disabled option` : `${quoted(value)} is not an allowed value` };
+    }
+    if (trace && found) {
+      const optionId = allowedOptionId(match);
+      trace.debug(`Allowed value matched by ${found.by}: option id ${JSON.stringify(optionId)}`, { by: found.by, optionId });
+    }
     return { value: match.id != null ? { id: String(match.id) } : match.value != null ? { value: match.value } : { name: match.name } };
   }
   if (value !== null && typeof value === 'object') return { value };
@@ -210,14 +256,48 @@ export function shapeJiraFields(
 ): { fields: Record<string, any>; skipped: Array<{ field: string; reason: string }> } {
   const shaped: Record<string, any> = {};
   const skipped: Array<{ field: string; reason: string }> = [];
+  const trace = currentTrace();
+  if (trace && !meta) trace.debug(`No Jira screen metadata: ${Object.keys(fields).length} fields sent as mapped`, { fields: Object.keys(fields) });
   for (const [field, value] of Object.entries(fields)) {
     const fieldMeta = meta?.[field];
-    if (!fieldMeta?.schema) { shaped[field] = value; continue; }
+    if (!fieldMeta?.schema) {
+      if (trace && meta) {
+        try {
+          trace.debug(`Jira field ${field}: ${fieldMeta ? 'no schema in the screen metadata' : 'not on the screen metadata'}, sent as mapped`,
+            { field, value: traceFieldValue(traceFieldName(field, integration.fieldMappings), value) });
+        } catch { /* never throw from tracing */ }
+      }
+      shaped[field] = value;
+      continue;
+    }
     const result = shapeJiraFieldValue(fieldMeta, value, integration, dateTimezone);
+    if (trace) traceShapedField(trace, field, fieldMeta, value, result, integration);
     if ('skip' in result) skipped.push({ field, reason: result.skip });
     else shaped[field] = result.value;
   }
   return { fields: shaped, skipped };
+}
+
+/** One DEBUG line of a shaped field: its schema, the mapped value and what is sent, or why it is skipped. Never throws. */
+function traceShapedField(trace: TraceSession, field: string, fieldMeta: JiraFieldMeta, value: unknown, result: ShapedJiraValue, integration: IntegrationRule): void {
+  try {
+    const schema = (fieldMeta.schema ?? {}) as NonNullable<JiraFieldMeta['schema']>;
+    const type = schema.type === 'array' && schema.items ? `array of ${schema.items}` : String(schema.type ?? 'no type');
+    // A field with a credential name, or mapped from one, shows its values as [redacted], also inside a skip reason.
+    const name = traceFieldName(field, integration.fieldMappings);
+    const secret = isSecretFieldName(name);
+    const skip = 'skip' in result && secret && value != null && value !== '' ? result.skip.split(quoted(value)).join('"[redacted]"') : 'skip' in result ? result.skip : undefined;
+    const data = {
+      field,
+      schema: { type: schema.type, items: schema.items, custom: schema.custom, system: schema.system },
+      allowedValues: Array.isArray(fieldMeta.allowedValues) ? fieldMeta.allowedValues.length : 0,
+      value: traceFieldValue(name, value),
+      ...('skip' in result ? { skip } : { shaped: traceFieldValue(name, result.value) })
+    };
+    trace.debug('skip' in result
+      ? `Jira field ${field} (${type}): skipped: ${skip}`
+      : `Jira field ${field} (${type}): ${shown(secret ? data.value : value)} → ${shown(secret ? traceFieldValue(name, result.value) : result.value)}`, data);
+  } catch { /* never throw from tracing */ }
 }
 
 /** The log text naming each skipped field and its reason. */

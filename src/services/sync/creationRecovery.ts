@@ -1,6 +1,8 @@
 import type { FreshTicket, SyncLink } from '../../types/index.js';
 import { AppDatabase } from '../../db/database.js';
 import { FreshClient } from '../freshservice/freshClient.js';
+import { currentTrace, type TraceSession } from '../trace/traceContext.js';
+import { compactResult } from './sideEffectRecovery.js';
 
 type Direction = 'JIRA_TO_FRESH' | 'FRESH_TO_JIRA';
 
@@ -12,6 +14,18 @@ function rememberCreationSnapshot(marker: string, snapshot: unknown): void {
     if (oldest !== undefined) creationSnapshots.delete(oldest);
   }
   creationSnapshots.set(marker, structuredClone(snapshot));
+}
+
+/** A created or found record as a debug trace names it: its key, else its id (never the whole record). */
+function recordRef(value: unknown): string {
+  const ref = compactResult(value);
+  return String(ref?.key ?? ref?.id ?? 'unknown');
+}
+
+/** One listing page of the marker scan: how many tickets it held, how many were read one by one, and which matched. */
+function traceScanPage(trace: TraceSession, page: number, tickets: FreshTicket[], read: number, matchIds: number[]): void {
+  trace.debug(`Freshworks marker scan page ${page}: ${tickets.length} tickets, ${read} read for their description, matches [${matchIds.join(', ')}]`,
+    { page, tickets: tickets.length, read, matches: matchIds, ids: tickets.slice(0, 100).map(ticket => ticket?.id) });
 }
 
 /**
@@ -51,6 +65,17 @@ export async function findFreshCreationMarker(client: Pick<FreshClient, 'getUpda
   const since = new Date(timestamp - 300_000).toISOString();
   const matches: FreshTicket[] = [];
   const seen = new Set<number>();
+  const trace = currentTrace();
+  let pages = 0;
+  let listed = 0;
+  /** The scan's one INFO summary at its return. */
+  const summarize = (found: FreshTicket[]): FreshTicket[] => {
+    if (trace) {
+      const ids = found.map(ticket => ticket?.id);
+      trace.info(`Freshworks marker scan for ${marker}: ${pages} pages, ${listed} tickets, matches [${ids.join(', ')}]`, { marker, pages, tickets: listed, matches: ids });
+    }
+    return found;
+  };
   const checkDeadline = () => {
     if (bounds?.deadline !== undefined && (bounds.now ?? Date.now)() >= bounds.deadline) {
       throw new CreationScanIncompleteError('the Freshworks scan ran out of time');
@@ -61,20 +86,29 @@ export async function findFreshCreationMarker(client: Pick<FreshClient, 'getUpda
     // A bounded (operator) scan lists Freshdesk by creation time, so a ticket updated meanwhile keeps its place and
     // cannot push an unread one onto a page already read; the default scan keeps the polling order.
     const tickets = await client.getUpdatedTickets(since, page, { ...(bounds ? { orderBy: 'created_at' as const } : {}), workspaceId });
+    pages++;
+    listed += tickets.length;
+    let read = 0;
+    const pageMatches: number[] = [];
     for (const candidate of tickets) {
       if (!Number.isSafeInteger(Number(candidate.id))) throw new Error('Invalid Freshworks ticket in creation scan');
       // Listings shift while tickets are updated during paging, so repeats are expected and harmless here.
       if (seen.has(Number(candidate.id))) continue;
       seen.add(Number(candidate.id));
-      if (candidate.description === undefined) checkDeadline();
+      if (candidate.description === undefined) { checkDeadline(); read++; }
       const ticket = candidate.description === undefined ? await client.getTicket(Number(candidate.id)) : candidate;
       if (String(ticket.description ?? ticket.description_text ?? '').includes(marker)) {
         // One match already refuses an operator's reject: stop, so a later bound or provider error cannot discard it.
-        if (bounds) return [ticket];
+        pageMatches.push(Number(ticket.id));
+        if (bounds) {
+          if (trace) traceScanPage(trace, page, tickets, read, pageMatches);
+          return summarize([ticket]);
+        }
         matches.push(ticket);
       }
     }
-    if (tickets.length < 30) return matches;
+    if (trace) traceScanPage(trace, page, tickets, read, pageMatches);
+    if (tickets.length < 30) return summarize(matches);
   }
   if (bounds?.maxPages !== undefined) {
     throw new CreationScanIncompleteError(`more than ${bounds.maxPages} pages of Freshworks tickets changed since the creation attempt`);
@@ -97,13 +131,21 @@ export async function createWithRecovery<T>(options: {
   onRecovered?: (initialSnapshot?: any) => void;
 }): Promise<T> {
   const { db, direction, sourceId, sourceConnectionId, integrationId } = options;
+  const trace = currentTrace();
   let intent = db.getCreationIntent(direction, sourceId, sourceConnectionId);
+  const intentData = (extra?: Record<string, unknown>) => ({ direction, sourceId, marker: intent?.marker, createdAt: intent?.createdAt, ...extra });
   if (intent && intent.integrationId !== integrationId) {
+    trace?.info(`Creation intent of ${direction} ${sourceId} is reserved by rule ${intent.integrationId}: not created`, intentData());
     throw new Error(`Creation for ${direction} ${sourceId} is already reserved by integration ${intent.integrationId}; inspect intent ${intent.marker}`);
   }
   if (!intent || intent.rejected) {
-    if (!intent) intent = db.beginCreationIntent(direction, sourceId, integrationId, sourceConnectionId);
-    else db.setCreationIntentRejected(direction, sourceId, false, sourceConnectionId);
+    if (!intent) {
+      intent = db.beginCreationIntent(direction, sourceId, integrationId, sourceConnectionId);
+      trace?.info(`New creation intent ${intent.marker}: creating`, intentData());
+    } else {
+      db.setCreationIntentRejected(direction, sourceId, false, sourceConnectionId);
+      trace?.info(`Re-using rejected creation intent ${intent.marker} (created ${intent.createdAt}): creating again`, intentData());
+    }
     if (options.initialSnapshot !== undefined) {
       rememberCreationSnapshot(intent.marker, options.initialSnapshot);
       (db as any).setCreationIntentSnapshot?.(direction, sourceId, sourceConnectionId, options.initialSnapshot);
@@ -114,29 +156,48 @@ export async function createWithRecovery<T>(options: {
       const status = err?.response?.status ?? err?.status;
       if ([400, 401, 403, 404, 405, 413, 422, 429].includes(status)) {
         db.setCreationIntentRejected(direction, sourceId, true, sourceConnectionId);
+        trace?.info(`Create answered HTTP ${status}: intent ${intent.marker} marked rejected, a later run may create again`, intentData({ status }));
+      } else {
+        trace?.info(`Create failed without a definite answer (${status ?? err?.code ?? err?.name ?? 'error'}): intent ${intent.marker} stays open, the next run searches for its marker`,
+          intentData({ status, code: err?.code, error: err?.message }));
       }
       throw err;
     }
-    if (!options.valid(result)) throw new Error(`Invalid create response for ${direction} ${sourceId}; reconcile marker ${intent.marker} before retrying`);
+    if (!options.valid(result)) {
+      trace?.info(`Create returned an invalid response (${recordRef(result)}): intent ${intent.marker} stays open, reconcile it before retrying`, intentData({ result: compactResult(result) }));
+      throw new Error(`Invalid create response for ${direction} ${sourceId}; reconcile marker ${intent.marker} before retrying`);
+    }
     db.setCreationIntentResult(direction, sourceId, result, sourceConnectionId);
+    trace?.debug(`Create result stored in intent ${intent.marker}`, intentData({ result: compactResult(result) }));
     return result;
   }
   const savedSnapshot = (intent as any).sourceSnapshot ?? creationSnapshots.get(intent.marker);
   if (intent.remoteResult !== undefined) {
     if (!options.valid(intent.remoteResult)) throw new Error(`Invalid stored creation result for ${direction} ${sourceId}; inspect marker ${intent.marker}`);
+    trace?.info(`Creation already succeeded in an earlier attempt: re-using the stored result ${recordRef(intent.remoteResult)}`, intentData({ result: compactResult(intent.remoteResult) }));
     options.onRecovered?.(savedSnapshot !== undefined ? structuredClone(savedSnapshot) : undefined);
     return intent.remoteResult as T;
   }
+  let matches: T[] | undefined;
   if (options.find) {
-    let matches: T[];
     try { matches = await options.find(intent.marker); }
-    catch (err: any) { throw new Error(`Creation lookup failed for ${direction} ${sourceId}, marker ${intent.marker}: ${err.message}`); }
+    catch (err: any) {
+      trace?.info(`Marker search for ${intent.marker} failed: ${err?.message}`, intentData());
+      throw new Error(`Creation lookup failed for ${direction} ${sourceId}, marker ${intent.marker}: ${err.message}`);
+    }
+    if (trace) {
+      const refs = matches.map(recordRef);
+      trace.info(`Marker search for ${intent.marker} found ${matches.length} records [${refs.join(', ')}]`, intentData({ matches: refs }));
+    }
     if (matches.length === 1 && options.valid(matches[0])) {
       db.setCreationIntentResult(direction, sourceId, matches[0], sourceConnectionId);
+      trace?.info(`Recovered the record created by an earlier attempt: ${recordRef(matches[0])}`, intentData({ result: compactResult(matches[0]) }));
       options.onRecovered?.(savedSnapshot !== undefined ? structuredClone(savedSnapshot) : undefined);
       return matches[0];
     }
   }
+  trace?.info(`Creation outcome unknown for intent ${intent.marker}: ${matches ? `${matches.length} matches` : 'no marker search available'}`,
+    intentData({ matches: matches?.map(recordRef) }));
   throw new Error(`Creation outcome unknown for ${direction} ${sourceId}; inspect provider for marker ${intent.marker} and reconcile before retrying. Search indexing can be delayed.`);
 }
 
@@ -149,6 +210,8 @@ export function needsCreationRecoveryReview(db: AppDatabase, link: SyncLink, fre
   if (direction !== 'FRESH_TO_JIRA') return false;
   const intent = db.getCreationIntent(direction, String(link.freshTicketId), link.freshConnectionId || freshConnectionId);
   if (intent && (intent.sourceSnapshot !== undefined || creationSnapshots.has(intent.marker))) return false;
+  currentTrace()?.warn(`Creation recovery of link ${link.id} needs operator review: the creation snapshot of intent ${intent?.marker ?? 'none'} is unavailable`,
+    { linkId: link.id, marker: intent?.marker, freshTicketId: link.freshTicketId });
   link.metadata = { ...link.metadata, creationRecoveryNeedsReview: true, jiraSnapshot: undefined, freshSnapshot: undefined };
   link.jiraChecksum = undefined;
   link.freshChecksum = undefined;

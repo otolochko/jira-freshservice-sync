@@ -260,15 +260,28 @@ export class SyncEngine {
   // =========================================================================
 
   private async syncJiraResources(issue: JiraIssue, jiraKey: string, freshId: number, linkId: string, jira: JiraClient, fresh: FreshClient, integration: IntegrationRule, triggerSource: SyncLog['triggerSource'] = 'POLLING', options?: JiraResourceSyncOptions): Promise<void> {
+    // Each step starts its trace phase (Project Pitfalls §48); the phase call is synchronous and adds no await.
     await runSideEffects([
-      ...(integration.syncComments || integration.syncInternalNotes ? [() => this.syncJiraCommentsToFresh(jiraKey, freshId, linkId, jira, fresh, integration, triggerSource)] : []),
-      ...(integration.syncAttachments ? [() => this.syncJiraAttachmentsToFresh(jiraKey, freshId, linkId, jira, fresh, integration, triggerSource)] : []),
+      ...(integration.syncComments || integration.syncInternalNotes ? [() => {
+        currentTrace()?.phase('comments');
+        return this.syncJiraCommentsToFresh(jiraKey, freshId, linkId, jira, fresh, integration, triggerSource);
+      }] : []),
+      ...(integration.syncAttachments ? [() => {
+        currentTrace()?.phase('attachments');
+        return this.syncJiraAttachmentsToFresh(jiraKey, freshId, linkId, jira, fresh, integration, triggerSource);
+      }] : []),
       // Sequential after the attachment transfer (runSideEffects awaits each operation), so recorded attachment ids are used.
       ...(options?.allowDescriptionImageSync !== false && integration.syncInlineImages !== false
-        ? [() => embedJiraDescriptionImagesInFresh(this.db, issue, jiraKey, freshId, linkId, jira, fresh, integration, triggerSource, options?.isCreate ?? false)]
+        ? [() => {
+          currentTrace()?.phase('images');
+          return embedJiraDescriptionImagesInFresh(this.db, issue, jiraKey, freshId, linkId, jira, fresh, integration, triggerSource, options?.isCreate ?? false);
+        }]
         : []),
       ...(integration.subtaskSync?.enabled && integration.subtaskSync.direction !== 'FRESH_TO_JIRA'
-        ? [() => this.syncJiraSubtasksToFresh(issue, freshId, linkId, fresh, integration, jira)]
+        ? [() => {
+          currentTrace()?.phase('subtasks');
+          return this.syncJiraSubtasksToFresh(issue, freshId, linkId, fresh, integration, jira);
+        }]
         : [])
     ]);
   }
@@ -276,15 +289,21 @@ export class SyncEngine {
   private async syncFreshResources(ticket: FreshTicket, jiraKey: string, linkId: string, jira: JiraClient, fresh: FreshClient, integration: IntegrationRule, triggerSource: SyncLog['triggerSource'] = 'POLLING'): Promise<void> {
     let conversations: ReturnType<FreshClient['getConversations']> | undefined;
     const listConversations = () => conversations ??= fresh.getConversations(ticket.id);
+    // Each step starts its trace phase (Project Pitfalls §48); the phase call is synchronous and adds no await.
     await runSideEffects([
-      ...(integration.syncComments || integration.syncInternalNotes ? [
-        () => this.syncFreshConversationsToJira(ticket.id, jiraKey, linkId, jira, fresh, integration, triggerSource, listConversations)
-      ] : []),
-      ...(integration.syncAttachments ? [
-        () => this.syncFreshAttachmentsToJira(ticket, jiraKey, linkId, jira, fresh, integration, triggerSource, listConversations)
-      ] : []),
+      ...(integration.syncComments || integration.syncInternalNotes ? [() => {
+        currentTrace()?.phase('comments');
+        return this.syncFreshConversationsToJira(ticket.id, jiraKey, linkId, jira, fresh, integration, triggerSource, listConversations);
+      }] : []),
+      ...(integration.syncAttachments ? [() => {
+        currentTrace()?.phase('attachments');
+        return this.syncFreshAttachmentsToJira(ticket, jiraKey, linkId, jira, fresh, integration, triggerSource, listConversations);
+      }] : []),
       ...(integration.subtaskSync?.enabled && integration.subtaskSync.direction !== 'JIRA_TO_FRESH'
-        ? [() => this.syncFreshTasksToJira(ticket.id, jiraKey, linkId, integration, jira, fresh, triggerSource)]
+        ? [() => {
+          currentTrace()?.phase('subtasks');
+          return this.syncFreshTasksToJira(ticket.id, jiraKey, linkId, integration, jira, fresh, triggerSource);
+        }]
         : [])
     ]);
   }

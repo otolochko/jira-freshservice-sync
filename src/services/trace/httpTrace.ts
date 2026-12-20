@@ -106,6 +106,7 @@ function traceResponse(provider: RateLimitProvider, response: AxiosResponse, sta
   const trace = currentTrace();
   if (!trace) return;
   try {
+    trace.count(`http.${provider}.${statusClass(response.status)}`);
     const config = (response.config ?? {}) as InternalAxiosRequestConfig;
     const state = states.get(config);
     const method = methodOf(config);
@@ -136,6 +137,7 @@ function traceError(provider: RateLimitProvider, error: unknown, states: WeakMap
     const state = config ? states.get(config) : undefined;
     const method = config ? methodOf(config) : '?';
     const status = response?.status ?? (typeof code === 'string' ? code : 'ERROR');
+    trace.count(`http.${provider}.${typeof response?.status === 'number' ? statusClass(response.status) : 'error'}`);
     const data: Record<string, unknown> = {};
     if (state?.body !== undefined) data.requestBody = describeBody(state.body);
     if (response && !(config && isOpaque(config)) && response.data !== undefined && response.data !== '') data.responseBody = response.data;
@@ -143,6 +145,11 @@ function traceError(provider: RateLimitProvider, error: unknown, states: WeakMap
     trace.warn(`HTTP ${provider} ✗ ${status} ${method} ${config ? pathOf(config) : '?'}${durationOf(state)}`,
       Object.keys(data).length ? data : undefined);
   } catch { /* a trace bug never changes an error */ }
+}
+
+/** The summary counter of a response status: 429 by itself (a rate limit), every other one by its class (`2xx`). */
+function statusClass(status: number): string {
+  return status === 429 ? '429' : `${Math.floor(status / 100)}xx`;
 }
 
 function methodOf(config: { method?: string }): string {

@@ -106,6 +106,35 @@ function oneLine(text: string, max: number): string {
   return flat.length > max ? `${flat.slice(0, max)}…` : flat;
 }
 
+/** A registered secret value shorter than this is not redacted by value: it would match ordinary words and numbers. */
+export const TRACE_SECRET_VALUE_MIN = 4;
+/**
+ * A registered value shorter than this matches only as a whole token (not inside a longer word or number), and one of
+ * digits only matches only as a whole value: a PIN `1234` must not hide ticket `41234`, nor `2026` every date.
+ */
+export const TRACE_SECRET_VALUE_SUBSTRING_MIN = 8;
+/** At most this many secret values per session (a record holds a few). */
+const TRACE_SECRET_VALUES_MAX = 200;
+
+/** Jira may repeat rich text as ADF nodes in a request or as plain text in a message. Bound the trace-only walk. */
+function secretAdfText(doc: unknown): string[] {
+  const parts: string[] = [];
+  let remaining = 1000;
+  const visit = (node: unknown, level: number): void => {
+    if (--remaining < 0 || level > 32 || !node || typeof node !== 'object') return;
+    const { text, content } = node as Record<string, unknown>;
+    if (typeof text === 'string') parts.push(text);
+    if (Array.isArray(content)) {
+      for (const child of content) {
+        if (remaining <= 0) break;
+        visit(child, level + 1);
+      }
+    }
+  };
+  visit(doc, 0);
+  return parts.length > 1 ? [parts.join(''), ...parts] : parts;
+}
+
 /** Tighter caps tried in turn when a line's data does not fit `TRACE_LINE_DATA_MAX` with the default ones. */
 const TIGHTER_CAPS: readonly TraceDataCaps[] = [{ string: 1024, items: 20, keys: 50 }, { string: 256, items: 5, keys: 20 }];
 
@@ -114,14 +143,14 @@ const TIGHTER_CAPS: readonly TraceDataCaps[] = [{ string: 1024, items: 20, keys:
  * tighter caps, so a stored line is always structured JSON (the store re-sanitizes it structurally), never a slice of
  * serialized JSON. Never throws.
  */
-function serializeData(data: unknown): string | undefined {
+function serializeData(data: unknown, redact?: (text: string) => string): string | undefined {
   if (data === undefined) return undefined;
   try {
-    let json = JSON.stringify(sanitizeTraceData(data));
+    let json = JSON.stringify(sanitizeTraceData(data, undefined, redact));
     if (json === undefined) return undefined;
     for (const caps of TIGHTER_CAPS) {
       if (json.length <= TRACE_LINE_DATA_MAX) return json;
-      json = JSON.stringify(sanitizeTraceData(data, caps)) ?? '';
+      json = JSON.stringify(sanitizeTraceData(data, caps, redact)) ?? '';
     }
     if (json.length <= TRACE_LINE_DATA_MAX) return json;
     return JSON.stringify({ _truncated: true, length: json.length });
@@ -155,6 +184,16 @@ export class TraceSession {
   private attempt: number | null = null;
   private wroteRemote = false;
   private alerted = false;
+  /** Counters of the final summary line (`count`), in first-use order. */
+  private counters = new Map<string, number>();
+  /** Phases of the execution (`phase`): each lasts until the next one or the flush. */
+  private phases: Array<{ name: string; start: number }> = [];
+  /** Values of fields with credential names this execution read (`addSecretValues`). */
+  private secretValues = new Set<string>();
+  /** One case-insensitive pattern of {@link secretValues}, longest first; rebuilt when a value is added. */
+  private secretPattern: RegExp | undefined;
+  /** Short numbers and rendered secret titles match a whole string, including in HTTP bodies. */
+  private secretExact = new Set<string>();
 
   constructor(private readonly sink: TraceSink, meta: TraceMeta) {
     this.meta = { ...meta };
@@ -216,7 +255,121 @@ export class TraceSession {
 
   /** A write to Jira or Freshworks succeeded: the execution's DEBUG lines are kept whatever its outcome. */
   noteRemoteWrite(): void {
-    if (!this.closed) this.wroteRemote = true;
+    if (this.closed) return;
+    this.wroteRemote = true;
+    this.count('remoteWrites');
+  }
+
+  /**
+   * Match the complete rendered title in the provider payload. A template can join a short secret to a prefix
+   * without a token boundary. Registering the result keeps unrelated occurrences of the prefix and record id visible.
+   */
+  addSecretTitle(title: string): void {
+    if (this.closed || !title) return;
+    try {
+      const text = sanitizeTraceText(title.trim()).toLowerCase();
+      if (text) this.secretExact.add(text);
+    } catch (error) {
+      warnOnce('secret title registration failed', error);
+    }
+  }
+
+  /**
+   * Registers values of fields whose name is a credential name (or that a field mapping fills from one), read from a
+   * record of this execution: every later line, its data, its keys and the reason have each occurrence replaced by
+   * `[redacted]`, case-insensitively (filters compare lower case), wherever a decision line repeats the value under
+   * another name (a Jira system field, an alias, a transition target, a message). Strings and numbers count, also in
+   * lists and in `value`/`name` of option objects; shorter than {@link TRACE_SECRET_VALUE_MIN} characters they do not.
+   * A value shorter than {@link TRACE_SECRET_VALUE_SUBSTRING_MIN} matches only as a whole token, and one of digits only
+   * only as a whole string or number, so it hides no unrelated word, id or date. Lines written before the
+   * registration are not changed. A mapped Jira status or assignee can also appear as a standalone argument
+   * in a decision message or transition error. Match that argument without matching parts of dates or ids.
+   */
+  addSecretValues(value: unknown, usage?: 'jiraSystemField'): void {
+    if (this.closed) return;
+    try {
+      const before = this.secretValues.size + this.secretExact.size;
+      const add = (item: unknown, depth: number): void => {
+        if (this.secretValues.size + this.secretExact.size >= TRACE_SECRET_VALUES_MAX || depth > 3 || item === null || item === undefined) return;
+        if (typeof item === 'string' || typeof item === 'number') {
+          // Match the representation used after URL and credential sanitization, before truncation.
+          const text = sanitizeTraceText(String(item).trim());
+          if (!text || text === '[redacted]') return;
+          if (!usage && text.length < TRACE_SECRET_VALUE_MIN) return;
+          if (!usage && text.length < TRACE_SECRET_VALUE_SUBSTRING_MIN && /^\d+$/.test(text)) this.secretExact.add(text.toLowerCase());
+          else this.secretValues.add(text);
+          return;
+        }
+        if (Array.isArray(item)) { item.slice(0, 50).forEach(entry => add(entry, depth + 1)); return; }
+        if (typeof item === 'object') {
+          const record = item as Record<string, unknown>;
+          if (record.type === 'doc' && Array.isArray(record.content)) {
+            for (const text of secretAdfText(record)) add(text, depth + 1);
+          }
+          add(record.value, depth + 1);
+          add(record.name, depth + 1);
+        }
+      };
+      add(value, 0);
+      if (this.secretValues.size + this.secretExact.size !== before && this.secretValues.size) {
+        const parts = [...this.secretValues].sort((a, b) => b.length - a.length).map(text => {
+          const escaped = text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+          // Only mapped system fields register short numbers (or values under four characters) here.
+          // Decisions quote them, while the unavailable-transition error separates its arguments with spaces.
+          if (text.length < TRACE_SECRET_VALUE_MIN || (text.length < TRACE_SECRET_VALUE_SUBSTRING_MIN && /^\d+$/.test(text))) {
+            return `(?<![^"\\s])${escaped}(?![^"\\s])`;
+          }
+          // A short value only as a token of its own: not preceded or followed by a letter, digit or underscore.
+          return text.length < TRACE_SECRET_VALUE_SUBSTRING_MIN ? `(?<![\\p{L}\\p{N}_])${escaped}(?![\\p{L}\\p{N}_])` : escaped;
+        });
+        this.secretPattern = new RegExp(parts.join('|'), 'giu');
+      }
+    } catch (error) {
+      warnOnce('secret value registration failed', error);
+    }
+  }
+
+  /** Whether a value was registered: only then are lines checked for one. */
+  private get hasSecrets(): boolean {
+    return this.secretPattern !== undefined || this.secretExact.size > 0;
+  }
+
+  /** `text` with every registered secret value replaced; the text itself when there is none. */
+  private redactSecrets = (text: string): string => {
+    if (this.secretExact.size && this.secretExact.has(text.trim().toLowerCase())) return '[redacted]';
+    if (!this.secretPattern) return text;
+    this.secretPattern.lastIndex = 0;
+    return text.replace(this.secretPattern, '[redacted]');
+  };
+
+  /**
+   * Adds `n` to a counter of the summary line written at the flush, which always survives the size budget. Keys are
+   * dotted, grouped by their first segment in the summary text: `http.jira.2xx`, `remoteWrites`, `fields.written`,
+   * `syncLogs.UPDATE_TICKET SUCCESS`.
+   */
+  count(key: string, n = 1): void {
+    if (this.closed) return;
+    try {
+      this.counters.set(key, (this.counters.get(key) ?? 0) + n);
+    } catch (error) {
+      warnOnce('trace count failed', error);
+    }
+  }
+
+  /**
+   * Starts a phase of the execution (read, rule, filters, baseline, mapping, write, link, comments, attachments, images,
+   * subtasks): a DEBUG marker now, and the time spent in each phase (summed when a name repeats) in the summary line.
+   */
+  phase(name: string): void {
+    if (this.closed) return;
+    try {
+      const now = Date.now();
+      const previous = this.phases[this.phases.length - 1];
+      this.phases.push({ name, start: now });
+      this.line('DEBUG', `Phase: ${name}`, { atMs: now - this.startedAt, ...(previous ? { previous: previous.name, previousMs: now - previous.start } : {}) });
+    } catch (error) {
+      warnOnce('trace phase failed', error);
+    }
   }
 
   /**
@@ -231,6 +384,7 @@ export class TraceSession {
       }
       const level: TraceLevel = entry.status === 'FAILED' ? 'ERROR' : 'INFO';
       if (entry.status === 'FAILED') this.failed = true;
+      this.count(`syncLogs.${entry.action} ${entry.status}`);
       const data = entry.error !== undefined || entry.payload !== undefined ? { error: entry.error, payload: entry.payload } : undefined;
       this.line(level, `[sync log] ${entry.action} ${entry.status}: ${entry.message}`, data);
     } catch (error) {
@@ -241,9 +395,11 @@ export class TraceSession {
   private line(level: TraceLevel, msg: string, data?: unknown): void {
     if (this.closed) return;
     try {
-      const json = serializeData(data);
+      const redact = this.hasSecrets ? this.redactSecrets : undefined;
+      const json = serializeData(data, redact);
       if (this.markerSeq === undefined && this.headBytes >= TRACE_HEAD_BUDGET) this.markerSeq = ++this.seq;
-      const text = `{"seq":${++this.seq},"t":${Date.now()},"level":"${level}","msg":${JSON.stringify(oneLine(sanitizeTraceText(oneLine(String(msg), Number.MAX_SAFE_INTEGER)), TRACE_MSG_MAX))}${json === undefined ? '' : `,"data":${json}`}}`;
+      const flat = oneLine(String(msg), Number.MAX_SAFE_INTEGER);
+      const text = `{"seq":${++this.seq},"t":${Date.now()},"level":"${level}","msg":${JSON.stringify(oneLine(this.redactSecrets(sanitizeTraceText(flat)), TRACE_MSG_MAX))}${json === undefined ? '' : `,"data":${json}`}}`;
       if (level === 'WARN' || level === 'ERROR') this.alerted = true;
       this.push({ text, level });
     } catch (error) {
@@ -297,6 +453,10 @@ export class TraceSession {
       if (this.dropped > 0) lines.push(this.marker('WARN', `${this.dropped} lines dropped: the trace exceeded its size budget`, this.markerSeq));
       lines.push(...afterHead);
       if (omitted > 0) lines.push(this.marker('INFO', `${omitted} DEBUG lines omitted: the execution changed nothing`));
+      // Written here, after the budget and the quiet rule, so it is always the last line.
+      let summary: BufferedLine | undefined;
+      try { summary = this.summaryLine(); } catch (error) { warnOnce('trace summary failed', error); }
+      if (summary) lines.push(summary);
       const body = `[${lines.map(l => l.text).join(',')}]`;
       const records = new Set(this.records);
       if (this.meta.jiraKey) records.add(this.meta.jiraKey);
@@ -316,7 +476,7 @@ export class TraceSession {
         outcome,
         // Flattened (not cut) first: a header name and its value on separate lines must meet before the sanitizer runs,
         // and a cut could leave half a credential unmatched.
-        reason: reason ? oneLine(sanitizeTraceText(oneLine(reason, Number.MAX_SAFE_INTEGER)), 500) : null,
+        reason: reason ? oneLine(this.redactSecrets(sanitizeTraceText(oneLine(reason, Number.MAX_SAFE_INTEGER))), 500) : null,
         failed,
         startedAt: this.startedAt,
         durationMs: Date.now() - this.startedAt,
@@ -336,11 +496,47 @@ export class TraceSession {
       this.tail = [];
       this.middle = [];
       this.records = new Set();
+      this.counters = new Map();
+      this.phases = [];
+      this.secretValues = new Set();
+      this.secretPattern = undefined;
+      this.secretExact = new Set();
     }
   }
 
   private marker(level: TraceLevel, msg: string, seq = ++this.seq): BufferedLine {
     return { level, text: `{"seq":${seq},"t":${Date.now()},"level":"${level}","msg":${JSON.stringify(msg)}}` };
+  }
+
+  /**
+   * The INFO summary of the execution from its counters and phases, or undefined when it has neither. Built at the
+   * flush, so neither the size budget nor the quiet rule drops it.
+   */
+  private summaryLine(): BufferedLine | undefined {
+    if (!this.counters.size && !this.phases.length) return undefined;
+    const now = Date.now();
+    const phasesMs: Record<string, number> = {};
+    this.phases.forEach((phase, index) => {
+      const end = this.phases[index + 1]?.start ?? now;
+      phasesMs[phase.name] = (phasesMs[phase.name] ?? 0) + (end - phase.start);
+    });
+    const groups = new Map<string, string[]>();
+    for (const [key, value] of this.counters) {
+      const dot = key.indexOf('.');
+      const group = dot < 0 ? key : key.slice(0, dot);
+      const part = dot < 0 ? '' : key.slice(dot + 1).replace(/\./g, ' ');
+      groups.set(group, [...(groups.get(group) ?? []), part ? `${part} ${value}` : String(value)]);
+    }
+    const parts = [...groups].map(([group, items]) => {
+      if (group === 'http') return `HTTP ${[...this.counters].filter(([key]) => key.startsWith('http.')).reduce((sum, [, value]) => sum + value, 0)} (${items.join(', ')})`;
+      if (group === 'remoteWrites') return `remote writes ${items.join(', ')}`;
+      if (group === 'syncLogs') return `sync logs: ${items.join(', ')}`;
+      return `${group} ${items.join(', ')}`;
+    });
+    const phaseText = Object.entries(phasesMs).map(([name, ms]) => `${name} ${ms}`).join(', ');
+    const msg = `Summary: ${[...parts, `${now - this.startedAt} ms${phaseText ? ` (${phaseText})` : ''}`].join('; ')}`;
+    const json = serializeData({ durationMs: now - this.startedAt, counters: Object.fromEntries(this.counters), ...(this.phases.length ? { phasesMs } : {}) });
+    return { level: 'INFO', text: `{"seq":${++this.seq},"t":${now},"level":"INFO","msg":${JSON.stringify(oneLine(sanitizeTraceText(msg), TRACE_MSG_MAX))}${json === undefined ? '' : `,"data":${json}`}}` };
   }
 }
 
