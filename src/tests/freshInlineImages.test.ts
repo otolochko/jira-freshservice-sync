@@ -997,7 +997,8 @@ for (const platform of platforms) {
       assert.equal(f.conversations.length, 0);
       assert.equal(f.db.getSyncedComment('pair', '10'), undefined);
       assert.equal(skippedLogs(f).length, 0);
-      assert.equal(failedLogs(f), 1);
+      // A rate limit is a deferral: the comment goes with the whole run after the site's pause (JFSHD-210).
+      assert.equal(failedLogs(f), status === 429 ? 0 : 1);
       assert.equal(f.intents(), status === 500 ? 1 : 0);
     });
   }

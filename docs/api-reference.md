@@ -581,7 +581,7 @@ Returns per-day aggregates of the sync log for the last `days` UTC calendar days
 |---|---|---|
 | `date` | string | UTC calendar day, `YYYY-MM-DD` |
 | `runs` | number | Distinct log runs with an entry that day |
-| `failedRuns` | number | Distinct runs with at least one `FAILED` entry that day |
+| `failedRuns` | number | Runs whose latest attempt has a `FAILED` entry (the run status Activity logs show), each counted on the day of its newest entry; a run that succeeded on a retry is not failed on any day |
 | `syncedItems` | number | Distinct records (Jira key, else Freshworks id) with a `SUCCESS` entry that day |
 | `syncs` | number | Entries with `SUCCESS` or `FAILED` status |
 | `failedSyncs` | number | Entries with `FAILED` status |

@@ -95,6 +95,9 @@ export async function handleJiraSubtask(
     }
     return true;
   } catch (err: any) {
+    const classification = classifySyncError(err);
+    // A rate limit is a deferral: the queue runs the subtask again after the site's pause (Project Pitfalls §20).
+    if (classification.category === 'RATE_LIMIT') throw err;
     db.addLog({
       id: crypto.randomUUID(),
       integrationId: integration.id,
@@ -104,7 +107,7 @@ export async function handleJiraSubtask(
       action: 'SYNC_SUBTASK',
       status: 'FAILED',
       message: `Failed to sync subtask ${subtaskKey}`,
-      error: classifySyncError(err).sanitizedMessage
+      error: classification.sanitizedMessage
     });
     throw err;
   }

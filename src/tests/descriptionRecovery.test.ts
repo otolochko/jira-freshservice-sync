@@ -5,7 +5,7 @@ import { SyncEngine } from '../services/sync/syncEngine.js';
 import { saveConnectedIntegration } from './helpers/connections.js';
 import { descriptionToAdf } from '../services/jira/adfHelper.js';
 
-function fixture() {
+function fixture(failure: () => unknown = () => new Error('download failed with secret token')) {
   const intents = new AppDatabase(':memory:');
   const rule: any = { id: 'rule', enabled: true, jiraProjectKey: 'P', jiraIssueType: 'Task', direction: 'BIDIRECTIONAL', conflictResolution: 'LAST_WINS', fieldMappings: [], pairingCommentEnabled: false, syncInlineImages: true };
   const ticket: any = { id: 7, subject: 'subject', description: '<p>body<img src="https://files.invalid/image?secret=token"></p>', status: 2, priority: 2, responder_id: null, updated_at: '2026-01-01T00:00:00Z' };
@@ -28,10 +28,28 @@ function fixture() {
   const fresh: any = { getTicket: async () => structuredClone(ticket) };
   const engine: any = new SyncEngine(db, { sendFailureAlert: async () => {} } as any);
   engine.getClients = () => ({ jiraClient: jira, freshClient: fresh, ...ids });
-  engine.inlineImageService.processFreshHtmlImagesForJira = async () => { transfers++; if (shouldFail) throw new Error('download failed with secret token'); return { downloadedCount: 1, transformedHtml: '<p>body [Image: attached]</p>', transformedText: 'body', omitted: [] }; };
+  engine.inlineImageService.processFreshHtmlImagesForJira = async () => { transfers++; if (shouldFail) throw failure(); return { downloadedCount: 1, transformedHtml: '<p>body [Image: attached]</p>', transformedText: 'body', omitted: [] }; };
   return { intents, rule, ticket, engine, logs, updates, queued, link: () => link, issue: () => issue, posts: () => posts, transfers: () => transfers,
     succeed: () => { shouldFail = false; }, poll: () => engine.handleFreshEvent({ ticket: structuredClone(ticket) }) };
 }
+
+test('JFSHD-210 a rate limit during the description image transfer is rethrown as is: postponed, not failed', async () => {
+  const limited = Object.assign(new Error('Too Many Requests'), { response: { status: 429, headers: { 'retry-after': '30' } } });
+  const f = fixture(() => limited);
+  try {
+    // At creation, and again when the pending description is repaired, the queue worker sees the 429 itself.
+    await assert.rejects(f.poll(), actual => actual === limited);
+    assert.ok(f.link().metadata.pendingJiraDescription);
+    await assert.rejects(f.poll(), actual => actual === limited);
+    assert.deepEqual(f.logs.filter(log => log.status === 'FAILED'), []);
+    f.succeed();
+    await f.poll();
+    assert.equal(f.posts(), 1);
+    assert.equal(f.link().metadata.pendingJiraDescription, undefined);
+  } finally {
+    f.intents.close();
+  }
+});
 
 test('failed creation media remains pending and retries description only despite Jira creation timestamp', async () => {
   const f = fixture();

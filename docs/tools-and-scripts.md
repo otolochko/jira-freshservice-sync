@@ -300,7 +300,7 @@ The dashboard follows the style of Vercel's Geist design system (see [Dashboard 
 | Synced issues | Linked Jira issues and Freshworks tickets | Synced issues |
 | Active rules | Enabled rules among readable rules, including those outside their operating hours | Sync rules |
 | Queue | Pending and running jobs | Queue |
-| Run success | Percentage of runs with no failed steps in the selected UTC period | Activity logs for the same UTC dates, filtered to failures if any occurred |
+| Run success | Percentage of runs in the selected UTC period whose latest attempt has no failed step | Activity logs for the same UTC dates, filtered to failures if any occurred |
 
 If there are no rules, **Set up synchronization** guides you through adding both connections, creating a rule, previewing a record and enabling the rule.
 

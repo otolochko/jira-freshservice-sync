@@ -595,9 +595,11 @@ function summarizeLogRun(runId: string, status: SyncLogStatus, attempts: number,
 }
 
 const LOG_GRADES: Record<number, SyncLogStatus> = { 2: 'FAILED', 1: 'SUCCESS', 0: 'SKIPPED' };
-// attempt * 4 + grade is largest in the latest attempt, so its remainder is that attempt's worst status.
+// attempt * 4 + grade is largest in the latest attempt, so its remainder is that attempt's worst status. The one
+// definition of a run's status: Activity logs and the daily stats (Run success) both use it.
+const LOG_GRADE_EXPR = `MAX(attempt * 4 + CASE status WHEN 'FAILED' THEN 2 WHEN 'SUCCESS' THEN 1 ELSE 0 END)`;
 const LOG_GRADE_SQL = `
-  SELECT MAX(attempt * 4 + CASE status WHEN 'FAILED' THEN 2 WHEN 'SUCCESS' THEN 1 ELSE 0 END) AS grade
+  SELECT ${LOG_GRADE_EXPR} AS grade
   FROM sync_logs WHERE run_id = ?
 `;
 
@@ -3831,20 +3833,35 @@ export class AppDatabase {
    * Per-day aggregates of sync_logs for the last `days` UTC calendar days, oldest first, ending today.
    * Days without log entries are zero-filled. A day is `date(created_at)`; runs are counted by distinct run_id.
    * `syncedItems` counts distinct entities (Jira key, else Freshworks id) with a SUCCESS entry that day.
+   * `failedRuns` counts the runs whose latest attempt has a FAILED entry (the run status Activity logs show:
+   * LOG_GRADE_EXPR over all of the run's entries), each on the day of its newest entry. A run that succeeded on a retry
+   * is not failed, and a failed run with entries on several days is failed once, as in the Failed list of Activity logs.
+   * `runs` still counts a run on every day it has an entry.
    */
   getDailyStats(days: number): DailyStatsDay[] {
     const rows = this.db.prepare(`
-      SELECT date(created_at) AS day,
-        COUNT(DISTINCT run_id) AS runs,
-        COUNT(DISTINCT CASE WHEN status = 'FAILED' THEN run_id END) AS failedRuns,
-        COUNT(DISTINCT CASE WHEN status = 'SUCCESS' THEN COALESCE(jira_key, 'fresh:' || fresh_id) END) AS syncedItems,
-        SUM(status IN ('SUCCESS', 'FAILED')) AS syncs,
-        SUM(status = 'FAILED') AS failedSyncs,
-        COUNT(DISTINCT CASE WHEN direction = 'JIRA_TO_FRESH' THEN run_id END) AS jiraToFresh,
-        COUNT(DISTINCT CASE WHEN direction = 'FRESH_TO_JIRA' THEN run_id END) AS freshToJira
-      FROM sync_logs
-      WHERE created_at >= date('now', ?)
-      GROUP BY day
+      WITH since AS (SELECT date('now', ?) AS day),
+      failed AS (
+        SELECT date(MAX(created_at)) AS day FROM sync_logs
+        WHERE run_id IN (SELECT run_id FROM sync_logs WHERE status = 'FAILED')
+        GROUP BY run_id
+        HAVING ${LOG_GRADE_EXPR} % 4 = 2 AND MAX(created_at) >= (SELECT day FROM since)
+      ),
+      failed_days AS (SELECT day, COUNT(*) AS failedRuns FROM failed GROUP BY day),
+      counts AS (
+        SELECT date(created_at) AS day,
+          COUNT(DISTINCT run_id) AS runs,
+          COUNT(DISTINCT CASE WHEN status = 'SUCCESS' THEN COALESCE(jira_key, 'fresh:' || fresh_id) END) AS syncedItems,
+          SUM(status IN ('SUCCESS', 'FAILED')) AS syncs,
+          SUM(status = 'FAILED') AS failedSyncs,
+          COUNT(DISTINCT CASE WHEN direction = 'JIRA_TO_FRESH' THEN run_id END) AS jiraToFresh,
+          COUNT(DISTINCT CASE WHEN direction = 'FRESH_TO_JIRA' THEN run_id END) AS freshToJira
+        FROM sync_logs
+        WHERE created_at >= (SELECT day FROM since)
+        GROUP BY day
+      )
+      SELECT counts.*, COALESCE(failed_days.failedRuns, 0) AS failedRuns
+      FROM counts LEFT JOIN failed_days USING (day)
     `).all(`-${days - 1} days`) as Array<DailyStatsDay & { day: string }>;
     const byDay = new Map(rows.map(({ day, ...counts }) => [day, counts]));
     const today = (this.db.prepare("SELECT date('now') AS today").get() as { today: string }).today;

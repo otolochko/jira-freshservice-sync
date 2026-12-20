@@ -1917,6 +1917,18 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
 - **Why:** a FAILED job of a closed pair waits a day for the next closed sweep (§12), and a failed push costs attempts,
   log entries and an alert (§13).
 - **Check:** `src/tests/queueRetryPolicy.test.ts`, `src/tests/resyncQueue.test.ts` (`attempts` stays 0).
+- **Rule:** a rate limit inside a run is not a failure in the log or the alerts either. The handlers' catch blocks
+  (`handleJiraEvent`, `handleFreshEvent`), `handleJiraSubtask` and `itemFailure` (comment, attachment, description image
+  and sub-task items) pass on an error that `classifySyncError` puts in `RATE_LIMIT` without a FAILED entry, a FAILED
+  diagnostic or a failure alert, and code that wraps a provider error in its own passes a rate limit on unwrapped (the
+  Freshworks → Jira description image transfer). Every caller runs the record again after the pause: the queue worker
+  postpones the job (kind `RATE_LIMIT`, §46), historical migration retries the item in `withTransientRetry`, and a
+  side-effect aggregate takes the rate limit as its classification (`throwSideEffectFailures`). Any other error is still
+  logged and alerted; one in the same run as a rate limit keeps its item-level FAILED entry, but the run sends no alert
+  until it runs again after the pause.
+- **Why:** before JFSHD-210 every 429 inside a run left a FAILED entry, so Activity logs and the Overview Run success
+  counted a deferred job as failed, and destinations with `notifyOnPermanentFailOnly: false` got an alert for it.
+- **Check:** `src/tests/rateLimitRunOutcome.test.ts`, `src/tests/sync.test.ts`, `src/tests/descriptionRecovery.test.ts` (JFSHD-210).
 - **Rule:** attribution depends on the error. Clients built by `getClients` tag every axios error with
   `err.connectionId`; code that rebuilds a provider error must keep `response`, `connectionId` and only an allowlist of
   rate-limit headers (`retry-after`, `x-ratelimit-reset`; never `location`), as `getAttachmentMediaId` and
@@ -1962,6 +1974,8 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
   (`metadataFailure`, §33); catalogue reads send no page to a paused or held site, but the other metadata requests do
   not wait for a pause or hold already in force, so one sent during it can meet a 429;
   429s swallowed by `getEditMeta`, `createRemoteLink` and `linkRecordsReadable` feed pacing but pause nothing;
+  a 429 during polling discovery still fails the cycle (`lastError`, a FAILED `RECONCILE` entry when the text changes,
+  which Run success counts as a failed run, and the repeated-failure alert after three cycles in a row);
   `creationRecovery.ts` drops `response` from a failed marker lookup, so a 429 there consumes an attempt; address
   aliases split one site into two buckets (§18); pauses live in memory (parked `scheduled_at` survives a restart);
   `retry-after: 0` still means 60 s unless an `X-RateLimit-Reset` (ISO date, or digits: a Unix time when above 10^9,
