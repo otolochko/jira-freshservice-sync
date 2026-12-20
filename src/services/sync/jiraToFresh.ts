@@ -18,7 +18,7 @@ import { freshDescriptionToWrite } from './descriptionImageSync.js';
 import { warnSwallowed, type SyncHandlerContext } from './handlerContext.js';
 import { classifySyncError } from '../queue/errorClassifier.js';
 import { currentTrace } from '../trace/traceContext.js';
-import { traceFieldName, traceFieldValue } from '../trace/traceValues.js';
+import { redactMappedSecretFields, traceFieldName, traceFieldValue } from '../trace/traceValues.js';
 import { isLabelTagMapping, labelTagsSyncedBack, mergeLabelTags, sameLabelTagSet } from './labelTagMerge.js';
 
 /** The link of a Jira issue by its id within a connection, so a moved issue (new key) is still found. */
@@ -518,7 +518,7 @@ export async function handleJiraEvent(ctx: SyncHandlerContext, event: JiraSyncEv
         customFields: mappedCustomFields.custom
           };
           traceDetail(trace => {
-            trace.info('Creating Freshworks ticket', createInput);
+            trace.info('Creating Freshworks ticket', { ...redactMappedSecretFields(createInput, integration.fieldMappings), customFields: redactMappedSecretFields(createInput.customFields, integration.fieldMappings) });
             const { standardFields, customFields, ...topLevel } = createInput;
             sentCreateFields = Object.values(topLevel).filter(value => value !== undefined).length +
               Object.keys(standardFields ?? {}).length + Object.keys(customFields ?? {}).length;
@@ -848,7 +848,8 @@ export async function handleJiraEvent(ctx: SyncHandlerContext, event: JiraSyncEv
         }
         currentTrace()?.phase('write');
         if (hasFieldUpdates) {
-          currentTrace()?.info(`Updating Freshworks ticket #${link.freshTicketId}${bypassMandatory ? ' (bypassing mandatory fields)' : ''}`, updatePayload);
+          currentTrace()?.info(`Updating Freshworks ticket #${link.freshTicketId}${bypassMandatory ? ' (bypassing mandatory fields)' : ''}`,
+            { ...redactMappedSecretFields(updatePayload, integration.fieldMappings), ...(updatePayload.customFields ? { customFields: redactMappedSecretFields(updatePayload.customFields, integration.fieldMappings) } : {}) });
           const updatedTicket = bypassMandatory
             ? await freshClient.updateTicket(link.freshTicketId, updatePayload, { bypassMandatory: true })
             : await freshClient.updateTicket(link.freshTicketId, updatePayload);

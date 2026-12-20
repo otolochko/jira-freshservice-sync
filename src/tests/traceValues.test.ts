@@ -76,3 +76,22 @@ test('traceFieldName and redactMappedSecretFields see a Jira field id mapped fro
   assert.deepEqual(redactMappedSecretFields({ customfield_200: '' }, mappings), { customfield_200: '' });
   assert.equal(redactMappedSecretFields(undefined, mappings), undefined);
 });
+
+test('describeTextDifference cuts its windows out of the sanitized texts: a change inside a long signature leaks none of it', () => {
+  const before = `<p>See https://files.example.invalid/f.png?X-Amz-Signature=${'ab12'.repeat(150)}CD${'ef34'.repeat(150)} for the log</p>`;
+  const after = before.replace('CD', 'XY');
+  const diff = describeTextDifference(before, after);
+  assert.equal(diff.equal, false);
+  assert.equal(diff.note, 'the texts differ only inside redacted values');
+  assert.equal(diff.previous.window, undefined);
+  assert.notEqual(diff.previous.hash, diff.current.hash, 'the hashes still tell the texts apart');
+  assert.doesNotMatch(JSON.stringify(diff), /ab12ab12|ef34ef34/);
+  const edited = describeTextDifference(before, after.replace('for the log', 'for the new log'));
+  assert.ok(edited.previous.window!.includes('X-Amz-Signature=[redacted]') || !edited.previous.window!.includes('ab12'));
+  assert.doesNotMatch(JSON.stringify(edited), /ab12ab12|ef34ef34/);
+});
+
+test('traceValue sanitizes a long text before it cuts it', () => {
+  const value = `${'x'.repeat(TRACE_VALUE_TEXT_MAX - 30)} Authorization: Basic dXNlcm5hbWU6c3VwZXItc2VjcmV0LXBhc3N3b3Jk and more`;
+  assert.doesNotMatch(JSON.stringify(traceValue(value)), /dXNlcm5hbWU6/);
+});

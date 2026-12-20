@@ -278,3 +278,25 @@ test('a linked no-op sweep whose filters match keeps only the filter header', as
     assert.equal(lines.some(line => line.msg.startsWith('Condition ') || line.msg.startsWith('Group ')), false, 'the DEBUG condition lines are dropped');
   } finally { s.db.close(); }
 });
+
+test('a condition on a Jira field id mapped from a field with a credential name shows its values as [redacted]', async () => {
+  const mapped = { ...rule, fieldMappings: [{ jiraField: 'customfield_200', freshField: 'cf_temporary_password', direction: 'BIDIRECTIONAL' }] } as unknown as IntegrationRule;
+  const data = issue({ customfield_200: 'Hunter2-SuperSecret!' });
+  const nodes = [cond('fields.customfield_200', 'EQUALS', 'hunter2-supersecret!x')];
+  const matched = matchesTriggerFilters(data, nodes, mapped, false);
+  assert.equal(matched, false);
+  const lines = await traced(() => traceTriggerFilters(data, nodes, mapped, false, matched));
+  const condition = lines.find(line => line.msg.startsWith('Condition fields.customfield_200'));
+  assert.equal(condition?.level, 'INFO', 'a set that did not match explains the skip at INFO');
+  assert.equal(condition!.msg, 'Condition fields.customfield_200 EQUALS "[redacted]": false (candidates: [redacted])');
+  assert.deepEqual([(condition!.data as any).actual, (condition!.data as any).candidates, (condition!.data as any).target], ['[redacted]', '[redacted]', '[redacted]']);
+  assert.doesNotMatch(JSON.stringify(lines), /hunter2/i);
+});
+
+test('a candidate is sanitized before it is cut for the message, so a signed parameter never loses its name', async () => {
+  const signature = 'a1b2c3d4'.repeat(40);
+  const data = issue({ summary: `${'x'.repeat(80)} https://files.example.invalid/f.png?X-Amz-Signature=${signature}` });
+  const nodes = [cond('summary', 'CONTAINS', 'nothing-like-this')];
+  const lines = await traced(() => traceTriggerFilters(data, nodes, rule, false, false));
+  assert.doesNotMatch(JSON.stringify(lines), /a1b2c3d4a1b2/);
+});

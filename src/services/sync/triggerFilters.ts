@@ -3,7 +3,7 @@ import type { FreshTicket, IntegrationRule, JiraIssue, TriggerFilterCondition, T
 import { adfToText } from '../jira/adfHelper.js';
 import { extractFieldValue, isJiraIssueKeyField } from './fieldMappers.js';
 import { currentTrace } from '../trace/traceContext.js';
-import { traceFieldValue } from '../trace/traceValues.js';
+import { traceFieldName, traceFieldValue, traceText } from '../trace/traceValues.js';
 
 /** True when the node is a condition group (has `match` and a `conditions` array). */
 export function isFilterGroup(node: unknown): node is TriggerFilterGroup {
@@ -218,7 +218,7 @@ const CANDIDATE_TEXT_IN_MESSAGE = 100;
 
 function candidatesText(candidates: string[]): string {
   const shown = candidates.slice(0, CANDIDATES_IN_MESSAGE)
-    .map(c => c.length > CANDIDATE_TEXT_IN_MESSAGE ? `${c.slice(0, CANDIDATE_TEXT_IN_MESSAGE)}…` : c);
+    .map(c => traceText(c, CANDIDATE_TEXT_IN_MESSAGE));
   const more = candidates.length > CANDIDATES_IN_MESSAGE ? `, … ${candidates.length - CANDIDATES_IN_MESSAGE} more` : '';
   return `[${shown.map(c => JSON.stringify(c)).join(',')}${more}]`;
 }
@@ -267,11 +267,13 @@ export function traceTriggerFilters(
           return;
         }
         const unary = node.operator === 'IS_EMPTY' || node.operator === 'IS_NOT_EMPTY';
-        const target = traceFieldValue(node.field, node.target);
-        const candidates = traceFieldValue(node.field, node.candidates);
+        // A Jira field id mapped from a field with a credential name (cf_temporary_password ↔ customfield_200) is one too.
+        const name = traceFieldName(node.field, integration.fieldMappings);
+        const target = traceFieldValue(name, node.target);
+        const candidates = traceFieldValue(name, node.candidates);
         trace[level](`Condition ${node.field} ${node.operator}${unary ? '' : ` ${JSON.stringify(target)}`}: ${node.result} (candidates: ${candidates === '[redacted]' ? candidates : candidatesText(node.candidates)})`, {
           path, field: node.field, operator: node.operator, target,
-          candidates, actual: traceFieldValue(node.field, node.actual), result: node.result
+          candidates, actual: traceFieldValue(name, node.actual), result: node.result
         });
       });
     };

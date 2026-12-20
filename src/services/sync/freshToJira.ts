@@ -21,7 +21,7 @@ import { transferredDescriptionImages, type InlineImageMedia } from './inlineIma
 import { warnSwallowed, type SyncHandlerContext } from './handlerContext.js';
 import { classifySyncError } from '../queue/errorClassifier.js';
 import { currentTrace, type TraceSession } from '../trace/traceContext.js';
-import { describeTextDifference, isSecretFieldName, redactMappedSecretFields, traceFieldName, traceFieldValue, traceValue } from '../trace/traceValues.js';
+import { describeFieldTextDifference, describeTextDifference, isSecretFieldName, redactMappedSecretFields, traceFieldName, traceFieldValue, traceValue } from '../trace/traceValues.js';
 
 const isStatusField = (key: string): boolean => /^(?:fields\.)?status(?:\.|$)/.test(key);
 
@@ -69,13 +69,13 @@ function traceNoJiraTransition(skip: JiraTransitionSkip, freshStatus: unknown, t
 /**
  * A field that differs from the baseline as a trace line shows it: compact values, a description by its difference.
  * The values of a field whose name, or the other side of a field mapping that names it, is a credential name show as
- * `[redacted]` (`traceFieldName`, `traceFieldValue`); a description is never one.
+ * `[redacted]` (`traceFieldName`, `traceFieldValue`), a description filled from such a field too.
  */
 function traceFieldChange(change: SnapshotFieldChange, mappings: readonly FieldMapping[]): Record<string, unknown> {
-  if (change.field === 'description' || change.field.endsWith('.description')) {
+  const name = traceFieldName(change.field, mappings);
+  if ((change.field === 'description' || change.field.endsWith('.description')) && !isSecretFieldName(name)) {
     return { field: change.field, ...describeTextDifference(String(change.previous ?? ''), String(change.current ?? '')) };
   }
-  const name = traceFieldName(change.field, mappings);
   return { field: change.field, previous: traceFieldValue(name, change.previous), current: traceFieldValue(name, change.current) };
 }
 
@@ -436,7 +436,9 @@ export async function handleFreshEvent(ctx: SyncHandlerContext, event: FreshSync
         const previousSnapshot = link.metadata?.freshSnapshot;
         trace.info(link.freshChecksum !== currentChecksum ? 'Checksum changed' : 'Checksum unchanged: the fields are compared again', {
           storedChecksum: link.freshChecksum, currentChecksum,
-          changedFields: previousSnapshot ? snapshotFieldChanges(previousSnapshot, currentFreshSnapshot).map(change => traceFieldChange(change, integration.fieldMappings)) : 'no Freshworks baseline on the link',
+          // Custom fields by JSON equality, as this handler's change detection compares them (a reordered list is a change).
+          changedFields: previousSnapshot ? snapshotFieldChanges(previousSnapshot, currentFreshSnapshot, true, (a, b) => JSON.stringify(a) === JSON.stringify(b))
+            .map(change => traceFieldChange(change, integration.fieldMappings)) : 'no Freshworks baseline on the link',
           configChanged: freshConfigChanged, forceFieldSync: Boolean(event.forceFieldSync), pendingJiraFields,
           pendingPostCreate: link.metadata?.pendingPostCreate, pendingJiraTransition: link.metadata?.pendingJiraTransition
         });
@@ -652,7 +654,7 @@ export async function handleFreshEvent(ctx: SyncHandlerContext, event: FreshSync
         customFields: createFields
           };
           withTrace(trace => {
-            trace.info('Creating Jira issue', { ...createInput, customFields: redactMappedSecretFields(createInput.customFields, integration.fieldMappings) });
+            trace.info('Creating Jira issue', { ...redactMappedSecretFields(createInput, integration.fieldMappings), customFields: redactMappedSecretFields(createInput.customFields, integration.fieldMappings) });
             sentCreateFields = Object.keys(createInput.customFields ?? {}).length +
               [createInput.summary, createInput.description, createInput.priorityName, createInput.assigneeAccountId].filter(value => value !== undefined).length;
           });
@@ -1023,7 +1025,7 @@ export async function handleFreshEvent(ctx: SyncHandlerContext, event: FreshSync
             const detected: Array<[string, FieldChangeReason | undefined, () => Record<string, unknown>]> = [
               ['summary', subjectWhy, () => values(summaryMapping, 'summary')],
               ['description', descWhy, () => descriptionMapping
-                ? { freshField: descriptionMapping.freshField, ...describeTextDifference(String(prevFreshSnapshot.customFields?.[descriptionMapping.freshField] ?? ''), String(currentFreshSnapshot.customFields?.[descriptionMapping.freshField] ?? '')) }
+                ? { freshField: descriptionMapping.freshField, ...describeFieldTextDifference(descriptionMapping.freshField, String(prevFreshSnapshot.customFields?.[descriptionMapping.freshField] ?? ''), String(currentFreshSnapshot.customFields?.[descriptionMapping.freshField] ?? ''), [descriptionMapping]) }
                 : { ...describeTextDifference(normalizeDescription(prevFreshSnapshot.description), descriptionState) }],
               ['status', statusWhy, () => values(statusMapping, 'status')],
               ['priority', priorityWhy, () => values(priorityMapping, 'priority')],
@@ -1252,7 +1254,7 @@ export async function handleFreshEvent(ctx: SyncHandlerContext, event: FreshSync
         const previousJiraFields = link.metadata?.jiraSnapshot?.customFields;
         if (updatedFields.length > 0) {
           const updateTrace = currentTrace();
-          if (updateTrace) updateTrace.info(`Updating Jira issue ${link.jiraIssueKey}`, { fields: redactMappedSecretFields(validFields, integration.fieldMappings), description: descriptionAdf ?? descToUpdate });
+          if (updateTrace) updateTrace.info(`Updating Jira issue ${link.jiraIssueKey}`, redactMappedSecretFields({ fields: redactMappedSecretFields(validFields, integration.fieldMappings), description: descriptionAdf ?? descToUpdate }, integration.fieldMappings));
           await jiraClient.updateIssue(link.jiraIssueKey, validFields, descriptionAdf ?? descToUpdate);
           if (updateTrace) {
             updateTrace.info(`Updated Jira issue ${link.jiraIssueKey}`, { fields: updatedFields });

@@ -1,6 +1,6 @@
 import crypto from 'node:crypto';
 import { adfToText } from '../jira/adfHelper.js';
-import { isSecretKey } from './traceSanitize.js';
+import { isSecretKey, sanitizeTraceText } from './traceSanitize.js';
 import type { FieldMapping } from '../../types/index.js';
 
 /**
@@ -20,8 +20,24 @@ const VOLATILE_KEYS = new Set(['self', 'avatarUrls', 'iconUrl']);
 const isAdfDoc = (value: unknown): value is { type: 'doc'; content: unknown[] } =>
   value !== null && typeof value === 'object' && (value as { type?: unknown }).type === 'doc' && Array.isArray((value as { content?: unknown }).content);
 
+/**
+ * A text cut to {@link TRACE_VALUE_TEXT_MAX} characters, sanitized BEFORE the cut: a cut can separate a credential from
+ * the name or scheme that lets the sanitizer recognise it (`X-Amz-Signature=`, `Basic `), and the stored line is only
+ * sanitized after it.
+ */
 function text(value: string): string {
-  return value.length > TRACE_VALUE_TEXT_MAX ? `${value.slice(0, TRACE_VALUE_TEXT_MAX)}… (${value.length} chars)` : value;
+  const clean = sanitizeTraceText(value);
+  return clean.length > TRACE_VALUE_TEXT_MAX ? `${clean.slice(0, TRACE_VALUE_TEXT_MAX)}… (${clean.length} chars)` : clean;
+}
+
+/** A text as a trace message quotes it: sanitized first, then cut at `max` characters. Never throws. */
+export function traceText(value: string, max: number): string {
+  try {
+    const clean = sanitizeTraceText(String(value));
+    return clean.length > max ? `${clean.slice(0, max)}…` : clean;
+  } catch {
+    return '[unreadable]';
+  }
 }
 
 /**
@@ -131,26 +147,49 @@ export interface TextDifference {
   equal: boolean;
   previous: { hash: string; length: number; window?: string };
   current: { hash: string; length: number; window?: string };
-  /** The first offset at which the texts differ. */
+  /** The first offset at which the sanitized texts differ (the windows are cut there). */
   offset?: number;
+  /** Set when the texts differ only inside values the sanitizer redacts: no window is shown. */
+  note?: string;
 }
 
 /**
  * Two texts (descriptions, already normalized by the caller as the decision compares them) by their hashes and, when
- * they differ, the first differing offset with up to `radius` characters on each side, instead of both bodies.
+ * they differ, the first differing offset with up to `radius` characters on each side, instead of both bodies. The
+ * hashes and lengths are those of the texts as compared; the offset and the windows come from the texts sanitized in
+ * full first, because a window cut out of a long credential (a signed URL's `X-Amz-Signature`) would leave its name
+ * outside the window and the sanitizer would keep the rest. Never throws.
  */
 export function describeTextDifference(previous: string, current: string, radius = 200): TextDifference {
   const a = String(previous ?? '');
   const b = String(current ?? '');
-  if (a === b) return { equal: true, previous: { hash: traceHash(a), length: a.length }, current: { hash: traceHash(b), length: b.length } };
-  let offset = 0;
-  const shorter = Math.min(a.length, b.length);
-  while (offset < shorter && a.charCodeAt(offset) === b.charCodeAt(offset)) offset++;
-  const start = Math.max(0, offset - radius);
-  return {
-    equal: false,
-    offset,
-    previous: { hash: traceHash(a), length: a.length, window: a.slice(start, offset + radius) },
-    current: { hash: traceHash(b), length: b.length, window: b.slice(start, offset + radius) }
-  };
+  const hashes = { previous: { hash: traceHash(a), length: a.length }, current: { hash: traceHash(b), length: b.length } };
+  if (a === b) return { equal: true, ...hashes };
+  try {
+    const cleanA = sanitizeTraceText(a);
+    const cleanB = sanitizeTraceText(b);
+    if (cleanA === cleanB) return { equal: false, ...hashes, note: 'the texts differ only inside redacted values' };
+    let offset = 0;
+    const shorter = Math.min(cleanA.length, cleanB.length);
+    while (offset < shorter && cleanA.charCodeAt(offset) === cleanB.charCodeAt(offset)) offset++;
+    const start = Math.max(0, offset - radius);
+    return {
+      equal: false,
+      offset,
+      previous: { ...hashes.previous, window: cleanA.slice(start, offset + radius) },
+      current: { ...hashes.current, window: cleanB.slice(start, offset + radius) }
+    };
+  } catch {
+    return { equal: false, ...hashes };
+  }
+}
+
+/**
+ * {@link describeTextDifference} for a text field (`summary`, `description`, `subject`) that a field mapping may fill
+ * from a field with a credential name (`cf_temporary_password → description`): then `[redacted]` for both sides
+ * instead of hashes and windows ({@link traceFieldName}). Never throws.
+ */
+export function describeFieldTextDifference(field: string, previous: string, current: string, mappings: readonly FieldMapping[] = []): TextDifference | { redacted: true } {
+  if (isSecretFieldName(traceFieldName(field, mappings))) return { redacted: true };
+  return describeTextDifference(previous, current);
 }

@@ -434,6 +434,61 @@ test('a field with a credential name shows its value as [redacted] in every line
   } finally { f.s.db.close(); }
 });
 
+test('a change inside a long signed URL of the description leaks no part of its signature into the trace', async () => {
+  const f = scenario();
+  try {
+    const url = (middle: string) => `<p>Log: https://files.example.invalid/f.png?X-Amz-Signature=${'ab12'.repeat(150)}${middle}${'ef34'.repeat(150)}&amp;X-Amz-Expires=300</p>`;
+    f.s.ticket = { ...f.s.ticket, description: url('CD') };
+    await f.untraced();
+    f.editTicket({ description: url('XY') });
+    const updated = await f.traced();
+    assert.equal(updated.outcome, 'SUCCESS');
+    assert.ok(lineOf(updated, 'Checksum changed'));
+    assert.ok(lineOf(updated, 'Change detection: description changed'));
+    assert.doesNotMatch(updated.body, /ab12ab12|ef34ef34/);
+  } finally { f.s.db.close(); }
+});
+
+test('a summary and a description filled from fields with credential names show as [redacted] on create and update', async () => {
+  const f = scenario({
+    fieldMappings: [
+      { jiraField: 'summary', freshField: 'cf_temporary_password', direction: 'FRESH_TO_JIRA' },
+      { jiraField: 'description', freshField: 'cf_api_secret', direction: 'FRESH_TO_JIRA' }
+    ]
+  });
+  try {
+    f.s.ticket = { ...f.s.ticket, custom_fields: { cf_temporary_password: 'Hunter2-Summary-Secret', cf_api_secret: 'Hunter2-Description-Secret' } };
+    const created = await f.traced();
+    assert.equal(created.outcome, 'SUCCESS');
+    assert.equal(f.s.issue.fields.summary, 'Hunter2-Summary-Secret', 'the value itself is synced');
+    f.editTicket({ custom_fields: { cf_temporary_password: 'Hunter2-Summary-Changed', cf_api_secret: 'Hunter2-Description-Changed' } });
+    const updated = await f.traced();
+    assert.equal(updated.outcome, 'SUCCESS');
+    for (const trace of [created, updated]) {
+      const leaks = linesOf(trace).filter(line => /hunter2/i.test(JSON.stringify(line))).map(line => line.msg);
+      assert.deepEqual(leaks, [], `trace ${trace.outcome} leaks the secret`);
+    }
+    assert.equal(dataOf(lineOf(created, 'Creating Jira issue')).summary, '[redacted]');
+    assert.equal(dataOf(lineOf(created, 'Creating Jira issue')).description, '[redacted]');
+    assert.equal(dataOf(lineOf(updated, /^Updating Jira issue/)).description, '[redacted]');
+  } finally { f.s.db.close(); }
+});
+
+test('a reordered multi-select is listed by the checksum line as the change detection sees it', async () => {
+  const f = scenario({
+    fieldMappings: [{ jiraField: 'customfield_200', freshField: 'cf_modules', direction: 'BIDIRECTIONAL' }]
+  });
+  try {
+    f.s.ticket = { ...f.s.ticket, custom_fields: { cf_modules: ['a', 'b'] } };
+    await f.untraced();
+    f.editTicket({ custom_fields: { cf_modules: ['b', 'a'] } });
+    const updated = await f.traced();
+    const changed = dataOf(lineOf(updated, 'Checksum changed')).changedFields.map((change: { field: string }) => change.field);
+    assert.deepEqual(changed, ['customFields.cf_modules']);
+    assert.ok(lineOf(updated, 'Change detection: customfield_200 changed'), 'the run writes the reordered list');
+  } finally { f.s.db.close(); }
+});
+
 test('a traced run writes the same Jira payloads, link rows and sync log messages as an untraced one', async () => {
   const outcomes = [];
   for (const traced of [true, false]) {

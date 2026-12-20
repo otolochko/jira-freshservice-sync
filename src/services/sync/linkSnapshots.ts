@@ -5,7 +5,7 @@ import type { EntityFieldSnapshot, FieldMapping, FreshTicket, IntegrationRule, J
 import { classifyFreshField } from './fieldMapping.js';
 import { extractFieldValue, extractFreshCustomFields, extractJiraCustomFields } from './fieldMappers.js';
 import { currentTrace } from '../trace/traceContext.js';
-import { describeTextDifference, traceFieldName, traceFieldValue } from '../trace/traceValues.js';
+import { describeTextDifference, isSecretFieldName, traceFieldName, traceFieldValue } from '../trace/traceValues.js';
 
 export function calculateChecksum(data: unknown): string {
   return crypto.createHash('sha256').update(JSON.stringify(data || {})).digest('hex');
@@ -157,9 +157,12 @@ export interface SnapshotFieldChange {
 /**
  * The fields of `current` that differ from the baseline `previous`, in the order {@link fieldsChangedSince} compares
  * them (descriptions normalized and marker-free, as compared); with `all` false, at most the first. A missing baseline
- * is one change, `baseline`.
+ * is one change, `baseline`. Custom fields are compared with `sameCustomValue`: {@link jiraFieldMatches} (order-free
+ * lists, expanded objects) as LAST_WINS and the Jira → Freshworks change detection compare them; a trace line of the
+ * Freshworks → Jira handler passes the JSON equality its change detection uses, so it lists what that run writes.
  */
-export function snapshotFieldChanges(previous: EntityFieldSnapshot | undefined, current: EntityFieldSnapshot, all = true): SnapshotFieldChange[] {
+export function snapshotFieldChanges(previous: EntityFieldSnapshot | undefined, current: EntityFieldSnapshot, all = true,
+  sameCustomValue: (previous: unknown, current: unknown) => boolean = jiraFieldMatches): SnapshotFieldChange[] {
   if (!previous) return [{ field: 'baseline' }];
   const changes: SnapshotFieldChange[] = [];
   /** Records a change; true when the caller should stop (only the first is wanted). */
@@ -172,7 +175,7 @@ export function snapshotFieldChanges(previous: EntityFieldSnapshot | undefined, 
   const currentDescription = normalizeDescription(stripCreationMarkersHtml(current.description ?? ''));
   if (previousDescription !== currentDescription && add({ field: 'description', previous: previousDescription, current: currentDescription })) return changes;
   for (const [key, value] of Object.entries(current.customFields || {})) {
-    if (!jiraFieldMatches(previous.customFields?.[key], value) &&
+    if (!sameCustomValue(previous.customFields?.[key], value) &&
       add({ field: `customFields.${key}`, previous: previous.customFields?.[key], current: value })) return changes;
   }
   return changes;
@@ -415,7 +418,7 @@ export function recordJiraWrite(link: SyncLink, integration: IntegrationRule, fi
   }
   if (Object.hasOwn(applied, 'description')) {
     snapshot.description = adfToHtml(applied.description);
-    note?.('description', snapshot.description, 'description', { writtenVsStored: describeStoredDescription(writtenDescription, observed) });
+    note?.('description', snapshot.description, 'description', { writtenVsStored: describeStoredDescription(writtenDescription, observed, integration.fieldMappings) });
   }
   if (Object.hasOwn(applied, 'status')) {
     snapshot.status = applied.status?.name;
@@ -456,8 +459,10 @@ export function recordJiraWrite(link: SyncLink, integration: IntegrationRule, fi
  * Trace only: how the description Jira stored after a write compares with the written one, by hashes and the first
  * differing offset of their renderings. Never throws.
  */
-function describeStoredDescription(written: unknown, observed?: JiraIssue): unknown {
+function describeStoredDescription(written: unknown, observed: JiraIssue | undefined, mappings: readonly FieldMapping[]): unknown {
   try {
+    // A description a field mapping fills from a field with a credential name is shown as no text (Project Pitfalls §48).
+    if (isSecretFieldName(traceFieldName('description', mappings))) return '[redacted]';
     const stored = observed?.fields?.description;
     if (!stored || typeof stored !== 'object') return 'no readback';
     const writtenHtml = adfToHtml(written);

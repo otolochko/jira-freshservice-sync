@@ -4106,7 +4106,11 @@ docs/database.md (the trace file); behaviour: docs/sync-engine.md (Debug traces)
   rows (§25). A decision line shows the value of a field whose name is a credential name as `[redacted]`
   (`traceFieldValue`, `src/services/trace/traceValues.ts`), as the key-based redaction would: its values sit under neutral
   keys (`raw`, `value`, `current`, `candidates`) and in its text, where `isSecretKey` cannot see the name; a Jira field id
-  mapped from such a field counts as one (`traceFieldName`), and write lines redact it with `redactMappedSecretFields`.
+  mapped from such a field counts as one (`traceFieldName`), and so do a summary, description or subject a mapping fills
+  from one and a trigger-filter condition on such a Jira id; write lines redact them with `redactMappedSecretFields`.
+  A text is sanitized in full before it is cut (`traceValue`, `traceText`) and a description difference takes its
+  windows from both texts sanitized in full (`describeTextDifference`): a window or a cut inside a long credential
+  (a signed URL's `X-Amz-Signature`) would leave its name outside, and the stored line is only sanitized afterwards.
   Personal data and the pairing and creation markers are kept on purpose: a trace or an exported file is as
   sensitive as the tickets it shows, readable with the management token only and served with `cache-control: no-store`.
 - **Rule (a reason comes from the decision):** a reason written to a trace is produced by the helper that makes the
@@ -4212,8 +4216,9 @@ docs/database.md (the trace file); behaviour: docs/sync-engine.md (Debug traces)
     list mappings; typical: about 0.5 KB per mapping. Past the budget the middle is dropped with its marker (WARN and
     ERROR lines and the summary stay).
   - Successful GETs log their size only; the handlers log the records they read.
-  - A Jira field id mapped from a credential-named Freshworks field is redacted in decision and write lines only: the
-    HTTP body lines and the source dump of a Jira issue are redacted by key and still show its value under the id. A
+  - A Jira field id, summary or description mapped from a credential-named Freshworks field is redacted in decision and
+    write lines only: the HTTP body lines and the source dump of a Jira issue are redacted by key and still show its
+    value under the id or in the summary and description. A
     shaping skip reason that names the rejected value (`"x" is not a number`) is redacted in the shaping and exclusion
     lines, but the Activity log entry (and its `[sync log]` line) keeps it as the handler records it.
   - After a database restore the trace file stays; an export prints a rule revision only when it is not newer than the

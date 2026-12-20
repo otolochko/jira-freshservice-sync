@@ -8,7 +8,7 @@ import { isValidDateKey, startOfLocalDay } from './scheduleHelper.js';
 import { explainFreshPriorityToJira, explainFreshStatusToJira, explainJiraPriorityToFresh, explainJiraStatusToFresh, resolveFreshPriorityToJira, resolveFreshStatusToJira, resolveJiraPriorityToFresh, resolveJiraStatusToFresh } from './statusPriorityMapping.js';
 import { renderFreshSubjectOnCreate, renderJiraSummaryOnCreate, stripFreshSubject, stripJiraSummary } from './textTemplate.js';
 import { currentTrace } from '../trace/traceContext.js';
-import { traceFieldValue, traceValue } from '../trace/traceValues.js';
+import { traceFieldName, traceFieldValue, traceValue } from '../trace/traceValues.js';
 import { resolveFreshAgentToJiraUser, resolveFreshValueToJiraAccount, resolveJiraUserToFreshAgent, resolveJiraUserToFreshAgentStrict } from './userMapping.js';
 
 /**
@@ -18,6 +18,14 @@ import { resolveFreshAgentToJiraUser, resolveFreshValueToJiraAccount, resolveJir
 
 export type JiraToFreshMapped = ReturnType<typeof mapCustomFieldsJiraToFresh>;
 export type FreshToJiraMapped = ReturnType<typeof mapCustomFieldsFreshToJira>;
+
+/**
+ * A value of a text or system field (`subject`, `summary`, `description`, `status`) as a debug-trace line shows it:
+ * `[redacted]` when a field mapping fills it from a field with a credential name (`cf_temporary_password → summary`,
+ * Project Pitfalls §48), else compact. Call only inside a trace guard.
+ */
+const shownAs = (integration: IntegrationRule, field: string, value: unknown): unknown =>
+  traceFieldValue(traceFieldName(field, integration.fieldMappings), value);
 
 /** A resolved value as a debug-trace line names it: owned by a field mapping, or the value and how it was found. */
 const resolvedForTrace = (owned: boolean, value: unknown, via: string): { value: unknown; via: string } =>
@@ -184,9 +192,9 @@ export function buildJiraToFreshCreateInput(
       const subjectFrom = subjectMapping ? 'the subject mapping' : 'the Jira summary';
       const descriptionFrom = descriptionMapping ? 'the description mapping' : rawDescHtml ? 'the Jira description' : 'the fallback text';
       trace.debug(`Freshworks create input: subject from ${subjectFrom}${createSubject !== chosenSubject ? ' with the title template' : ''}, description from ${descriptionFrom}`, {
-        subject: traceValue(chosenSubject),
-        ...(createSubject !== chosenSubject ? { template: { before: traceValue(chosenSubject), after: traceValue(createSubject) } } : {}),
-        descriptionFrom, description: traceValue(description)
+        subject: shownAs(integration, 'subject', chosenSubject),
+        ...(createSubject !== chosenSubject ? { template: { before: shownAs(integration, 'subject', chosenSubject), after: shownAs(integration, 'subject', createSubject) } } : {}),
+        descriptionFrom, description: shownAs(integration, 'description', description)
       });
     } catch { /* never throw from tracing */ }
   }
@@ -202,7 +210,7 @@ export function jiraToFreshUpdateSubject(integration: IntegrationRule, summaryMa
   rawSummary: string, freshTicketId: number): string | undefined {
   const chosen = summaryMapping ? mappedCustomFields.subject : rawSummary;
   const subject = stripJiraSummary(integration, chosen, freshTicketId);
-  if (subject !== chosen) currentTrace()?.debug('Freshworks subject: the Jira summary affix of this pair was stripped', { before: traceValue(chosen), after: traceValue(subject) });
+  if (subject !== chosen) currentTrace()?.debug('Freshworks subject: the Jira summary affix of this pair was stripped', { before: shownAs(integration, 'subject', chosen), after: shownAs(integration, 'subject', subject) });
   return subject;
 }
 
@@ -262,7 +270,7 @@ export async function resolveFreshToJiraValues(
       const owned = [statusMapping && 'status', priorityMapping && 'priority', assigneeMapping && 'assignee'].filter(Boolean);
       trace.debug(`Jira status, priority and assignee: ${owned.length ? `${owned.join(', ')} from a field mapping, ` : ''}the rest resolved from the Freshworks ticket`, {
         ownedByFieldMapping: owned,
-        targetJiraStatus: { value: traceValue(targetJiraStatus) ?? null, via: statusMapping ? 'field mapping' : explainFreshStatusToJira(rawStatus, integration).via },
+        targetJiraStatus: { value: shownAs(integration, 'status', targetJiraStatus) ?? null, via: statusMapping ? 'field mapping' : explainFreshStatusToJira(rawStatus, integration).via },
         priority: { value: traceValue(targetJiraPriority) ?? null, via: priorityMapping ? 'field mapping' : explainFreshPriorityToJira(rawPriority, integration).via },
         assignee: { value: traceValue(targetJiraAssignee) ?? null, via: assigneeMapping ? 'field mapping' : 'Freshworks responder' }
       });
@@ -301,7 +309,7 @@ export function freshToJiraUpdateSummary(integration: IntegrationRule, summaryMa
   rawSubject: string, jiraIssueKey: string): string | undefined {
   const chosen = summaryMapping ? mappedCustomFields.summary : rawSubject;
   const summary = stripFreshSubject(integration, chosen, jiraIssueKey);
-  if (summary !== chosen) currentTrace()?.debug('Jira summary: the Freshworks subject affix of this pair was stripped', { before: traceValue(chosen), after: traceValue(summary) });
+  if (summary !== chosen) currentTrace()?.debug('Jira summary: the Freshworks subject affix of this pair was stripped', { before: shownAs(integration, 'summary', chosen), after: shownAs(integration, 'summary', summary) });
   return summary;
 }
 
@@ -341,9 +349,9 @@ export function buildFreshToJiraCreateInput(
       const summaryFrom = createSummaryMapping ? 'the summary mapping' : 'the Freshworks subject';
       const descriptionFrom = createDescriptionMapping ? 'the description mapping' : 'the Freshworks description';
       trace.debug(`Jira create input: summary from ${summaryFrom}${createSummary !== chosenSummary ? ' with the title template' : ''}, description from ${descriptionFrom}`, {
-        summary: traceValue(chosenSummary),
-        ...(createSummary !== chosenSummary ? { template: { before: traceValue(chosenSummary), after: traceValue(createSummary) } } : {}),
-        descriptionFrom, description: traceValue(description)
+        summary: shownAs(integration, 'summary', chosenSummary),
+        ...(createSummary !== chosenSummary ? { template: { before: shownAs(integration, 'summary', chosenSummary), after: shownAs(integration, 'summary', createSummary) } } : {}),
+        descriptionFrom, description: shownAs(integration, 'description', description)
       });
     } catch { /* never throw from tracing */ }
   }
