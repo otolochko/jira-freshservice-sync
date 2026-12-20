@@ -60,15 +60,21 @@ export function ruleMappingsForTrace(ctx: Pick<SyncHandlerContext, 'db'>, ...ids
   };
 }
 
+/** undefined, null, '' or a list of only those: an empty field, shown as it is even under a credential name. */
+const isEmptySecretValue = (value: unknown): boolean =>
+  value === undefined || value === null || value === '' || (Array.isArray(value) && value.every(item => item === undefined || item === null || item === ''));
+
 /**
  * Registers with the trace the values of a record's fields whose name is a credential name, or that a field mapping of
- * the run's rule pairs with one (`traceFieldName`: aliases, prefixes, paths and case aside), so every later line
- * redacts them wherever it repeats them (`TraceSession.addSecretValues`, Project Pitfalls §48). `record` is a Jira
- * issue's fields, a Freshworks ticket or a link snapshot; its `custom_fields` / `customFields` are walked too.
- * For a source dump, mask the complete field on a private copy too. A numeric PIN, short string or ADF document
- * must not depend on substring matching. Snapshots only register values and are never modified.
+ * the run's rule pairs with one (`traceFieldName` on the record's `side`: aliases, prefixes, paths and case aside), so
+ * every later line redacts them wherever it repeats them (`TraceSession.addSecretValues`, Project Pitfalls §48).
+ * `record` is a Jira issue's fields, a Freshworks ticket or a link snapshot of that side; its `custom_fields` /
+ * `customFields` are walked too. With `maskCopy` (a source dump, already a private copy) each such field that holds a
+ * value is also replaced as a whole, so a numeric PIN, a short string or an ADF document never depends on matching by
+ * value; an empty one stays as it is. Snapshots only register their values and are never modified. Never throws.
  */
-function registerSecretValues(trace: TraceSession, record: Record<string, unknown> | undefined, mappings: (() => readonly FieldMapping[] | undefined) | undefined, maskCopy = false): void {
+function registerSecretValues(trace: TraceSession, record: Record<string, unknown> | undefined, side: 'jira' | 'fresh',
+  mappings: (() => readonly FieldMapping[] | undefined) | undefined, maskCopy = false): void {
   try {
     if (!record || typeof record !== 'object') return;
     let fieldMappings: readonly FieldMapping[] | undefined;
@@ -81,9 +87,10 @@ function registerSecretValues(trace: TraceSession, record: Record<string, unknow
           visit(nested, `${key}.`);
           continue;
         }
-        if (isSecretFieldName(traceFieldName(`${prefix}${key}`, fieldMappings))) {
+        if (isSecretFieldName(traceFieldName(`${prefix}${key}`, fieldMappings, side))) {
           trace.addSecretValues(value);
-          if (maskCopy) entries[key] = '[redacted]';
+          // An empty field shows nothing, and that it is empty helps reading the run (as traceFieldValue keeps it).
+          if (maskCopy && !isEmptySecretValue(value)) entries[key] = '[redacted]';
         }
       }
     };
@@ -102,7 +109,7 @@ export function traceJiraSource(issue: JiraIssue, fetched: boolean, mappings?: (
   for (const [key, value] of Object.entries(issue.fields ?? {})) {
     if (!TRACE_SKIPPED_ISSUE_KEYS.has(key) && !isEmptyTraceValue(value)) fields[key] = value;
   }
-  registerSecretValues(trace, fields, mappings, true);
+  registerSecretValues(trace, fields, 'jira', mappings, true);
   const allNames = issue.names;
   let names: Record<string, unknown> | undefined;
   if (allNames && typeof allNames === 'object') {
@@ -122,7 +129,7 @@ export function traceFreshSource(ticket: FreshTicket, fetched: boolean, mappings
     ? ticket.attachments.map(a => ({ id: a?.id, name: a?.name ?? a?.file_name, size: a?.size, content_type: a?.content_type }))
     : ticket.attachments;
   const source = { ...ticket, ...(attachments !== undefined ? { attachments } : {}) };
-  registerSecretValues(trace, source, mappings, true);
+  registerSecretValues(trace, source, 'fresh', mappings, true);
   trace.debug('Source record as read', { fetched, ticket: source });
 }
 
@@ -138,8 +145,8 @@ export function traceLink(link: SyncLink | null | undefined, mappings?: () => re
     return;
   }
   // The baselines hold the earlier values of the same fields, which change detection and LAST_WINS lines repeat.
-  registerSecretValues(trace, link.metadata?.jiraSnapshot as Record<string, unknown> | undefined, mappings);
-  registerSecretValues(trace, link.metadata?.freshSnapshot as Record<string, unknown> | undefined, mappings);
+  registerSecretValues(trace, link.metadata?.jiraSnapshot as Record<string, unknown> | undefined, 'jira', mappings);
+  registerSecretValues(trace, link.metadata?.freshSnapshot as Record<string, unknown> | undefined, 'fresh', mappings);
   trace.setMeta({ jiraKey: link.jiraIssueKey, freshId: link.freshTicketId });
   const metadata = (link.metadata ?? {}) as Record<string, unknown>;
   const present = Object.keys(metadata).filter(key => metadata[key] !== undefined);

@@ -521,3 +521,20 @@ test('registered numbers and ADF text are redacted in subsequent HTTP bodies', a
   assert.doesNotMatch(traces[0].body, /718543|HiddenExample/);
   assert.match(traces[0].body, /"count":5/);
 });
+
+test('a short registered value hides only itself: whole numbers and tokens, never an id, a size or a date that contains it', async () => {
+  const { traces, sink } = collector();
+  await runTraced(sink, RUN, async session => {
+    session?.addSecretValues([1234, '2026', 'Ab3x9']);
+    session?.info('ticket 41234, pin 1234, token Ab3x9, word zAb3x9z', {
+      freshTicketId: 41234, size: 123456, pin: 1234, pinText: '1234', updated: '2026-01-02T00:00:00.000Z', year: 2026,
+      shortWord: 'x Ab3x9 y', inside: 'zab3x9z'
+    });
+  });
+  const [line] = linesOf(traces[0]);
+  assert.deepEqual(line.data, {
+    freshTicketId: 41234, size: 123456, pin: '[redacted]', pinText: '[redacted]', updated: '2026-01-02T00:00:00.000Z', year: '[redacted]',
+    shortWord: 'x [redacted] y', inside: 'zab3x9z'
+  });
+  assert.equal(line.msg, 'ticket 41234, pin 1234, token [redacted], word zAb3x9z', 'a short number inside a text is redacted by name only');
+});

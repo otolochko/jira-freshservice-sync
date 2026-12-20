@@ -444,7 +444,8 @@ function walk(value: unknown, depth: number, state: WalkState): unknown {
       }
       case 'number':
         state.budget -= 8;
-        return state.redact && state.redact(String(value)) !== String(value) ? '[redacted]' : value;
+        // Only a number that is a registered value as a whole: one that merely contains its digits (an id, a size) stays.
+        return state.redact && state.redact(String(value)) === '[redacted]' ? '[redacted]' : value;
       case 'boolean':
       case 'undefined':
         state.budget -= 8;

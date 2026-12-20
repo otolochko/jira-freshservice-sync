@@ -108,6 +108,11 @@ function oneLine(text: string, max: number): string {
 
 /** A registered secret value shorter than this is not redacted by value: it would match ordinary words and numbers. */
 export const TRACE_SECRET_VALUE_MIN = 4;
+/**
+ * A registered value shorter than this matches only as a whole token (not inside a longer word or number), and one of
+ * digits only matches only as a whole value: a PIN `1234` must not hide ticket `41234`, nor `2026` every date.
+ */
+export const TRACE_SECRET_VALUE_SUBSTRING_MIN = 8;
 /** At most this many secret values per session (a record holds a few). */
 const TRACE_SECRET_VALUES_MAX = 200;
 
@@ -187,6 +192,8 @@ export class TraceSession {
   private secretValues = new Set<string>();
   /** One case-insensitive pattern of {@link secretValues}, longest first; rebuilt when a value is added. */
   private secretPattern: RegExp | undefined;
+  /** Short values of digits only, lower case: redacted only where a whole string or number equals one. */
+  private secretExact = new Set<string>();
 
   constructor(private readonly sink: TraceSink, meta: TraceMeta) {
     this.meta = { ...meta };
@@ -259,18 +266,22 @@ export class TraceSession {
    * `[redacted]`, case-insensitively (filters compare lower case), wherever a decision line repeats the value under
    * another name (a Jira system field, an alias, a transition target, a message). Strings and numbers count, also in
    * lists and in `value`/`name` of option objects; shorter than {@link TRACE_SECRET_VALUE_MIN} characters they do not.
-   * Lines written before the registration are not changed. Never throws.
+   * A value shorter than {@link TRACE_SECRET_VALUE_SUBSTRING_MIN} matches only as a whole token, and one of digits only
+   * only as a whole string or number, so it hides no unrelated word, id or date. Lines written before the
+   * registration are not changed. Never throws.
    */
   addSecretValues(value: unknown): void {
     if (this.closed) return;
     try {
-      const before = this.secretValues.size;
+      const before = this.secretValues.size + this.secretExact.size;
       const add = (item: unknown, depth: number): void => {
-        if (this.secretValues.size >= TRACE_SECRET_VALUES_MAX || depth > 3 || item === null || item === undefined) return;
+        if (this.secretValues.size + this.secretExact.size >= TRACE_SECRET_VALUES_MAX || depth > 3 || item === null || item === undefined) return;
         if (typeof item === 'string' || typeof item === 'number') {
           // Match the representation used after URL and credential sanitization, before truncation.
           const text = sanitizeTraceText(String(item).trim());
-          if (text.length >= TRACE_SECRET_VALUE_MIN && text !== '[redacted]') this.secretValues.add(text);
+          if (text.length < TRACE_SECRET_VALUE_MIN || text === '[redacted]') return;
+          if (text.length < TRACE_SECRET_VALUE_SUBSTRING_MIN && /^\d+$/.test(text)) this.secretExact.add(text.toLowerCase());
+          else this.secretValues.add(text);
           return;
         }
         if (Array.isArray(item)) { item.slice(0, 50).forEach(entry => add(entry, depth + 1)); return; }
@@ -284,17 +295,27 @@ export class TraceSession {
         }
       };
       add(value, 0);
-      if (this.secretValues.size !== before) {
-        const escaped = [...this.secretValues].sort((a, b) => b.length - a.length).map(text => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
-        this.secretPattern = new RegExp(escaped.join('|'), 'gi');
+      if (this.secretValues.size + this.secretExact.size !== before && this.secretValues.size) {
+        const parts = [...this.secretValues].sort((a, b) => b.length - a.length).map(text => {
+          const escaped = text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+          // A short value only as a token of its own: not preceded or followed by a letter, digit or underscore.
+          return text.length < TRACE_SECRET_VALUE_SUBSTRING_MIN ? `(?<![\\p{L}\\p{N}_])${escaped}(?![\\p{L}\\p{N}_])` : escaped;
+        });
+        this.secretPattern = new RegExp(parts.join('|'), 'giu');
       }
     } catch (error) {
       warnOnce('secret value registration failed', error);
     }
   }
 
+  /** Whether a value was registered: only then are lines checked for one. */
+  private get hasSecrets(): boolean {
+    return this.secretPattern !== undefined || this.secretExact.size > 0;
+  }
+
   /** `text` with every registered secret value replaced; the text itself when there is none. */
   private redactSecrets = (text: string): string => {
+    if (this.secretExact.size && this.secretExact.has(text.trim().toLowerCase())) return '[redacted]';
     if (!this.secretPattern) return text;
     this.secretPattern.lastIndex = 0;
     return text.replace(this.secretPattern, '[redacted]');
@@ -353,7 +374,7 @@ export class TraceSession {
   private line(level: TraceLevel, msg: string, data?: unknown): void {
     if (this.closed) return;
     try {
-      const redact = this.secretPattern ? this.redactSecrets : undefined;
+      const redact = this.hasSecrets ? this.redactSecrets : undefined;
       const json = serializeData(data, redact);
       if (this.markerSeq === undefined && this.headBytes >= TRACE_HEAD_BUDGET) this.markerSeq = ++this.seq;
       const flat = oneLine(String(msg), Number.MAX_SAFE_INTEGER);
@@ -458,6 +479,7 @@ export class TraceSession {
       this.phases = [];
       this.secretValues = new Set();
       this.secretPattern = undefined;
+      this.secretExact = new Set();
     }
   }
 

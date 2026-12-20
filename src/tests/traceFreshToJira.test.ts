@@ -545,3 +545,19 @@ test('a skipped Freshworks job masks fields of the link owner without changing t
     assert.equal(ticket.custom_fields.cf_private, 'HiddenOwner');
   } finally { f.s.db.close(); }
 });
+
+test('a credential-named field mapped into the Jira summary hides neither the ticket subject nor an empty secret field', async () => {
+  const f = scenario({ fieldMappings: [{ jiraField: 'summary', freshField: 'cf_temporary_password', direction: 'FRESH_TO_JIRA' }] });
+  try {
+    f.s.ticket = { ...f.s.ticket, subject: 'Printer broken', description: '<p>Help with the printer broken today</p>',
+      custom_fields: { cf_temporary_password: 'Hunter2-pw-value', cf_empty_secret: null } };
+    const trace = await f.traced();
+    assert.equal(f.s.issue.fields.summary, 'Hunter2-pw-value', 'the value itself is synced');
+    const dump = dataOf(lineOf(trace, 'Source record as read')).ticket;
+    assert.equal(dump.subject, 'Printer broken', 'the subject is the Freshworks side, which no mapping fills from the secret');
+    assert.equal(dump.description, '<p>Help with the printer broken today</p>');
+    assert.equal(dump.custom_fields.cf_temporary_password, '[redacted]');
+    assert.equal(dump.custom_fields.cf_empty_secret, null, 'an empty secret field stays visibly empty');
+    assert.doesNotMatch(trace.body, /hunter2/i);
+  } finally { f.s.db.close(); }
+});

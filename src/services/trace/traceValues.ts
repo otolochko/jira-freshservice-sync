@@ -115,15 +115,21 @@ function canonicalFieldName(name: string): string {
  * The name that decides whether a decision line redacts a field's value: `field` itself when it is a credential name,
  * else the credential name of a field mapping either side of which names the same field ({@link canonicalFieldName}:
  * prefixes, property paths, case and the `title`/`summary`/`subject` aliases do not matter), so a Jira field id such
- * as `customfield_10050`, or the summary, mapped from `cf_temporary_password` is redacted too; else `field`. Never
- * throws.
+ * as `customfield_10050`, or the summary, mapped from `cf_temporary_password` is redacted too; else `field`. `side`
+ * names the product the field belongs to when the caller knows it (a record or snapshot of one product): then only
+ * that end of each mapping is compared. Without it either end counts, which may redact more than needed, never less.
+ * Never throws.
  */
-export function traceFieldName(field: string, mappings: readonly FieldMapping[] | undefined = []): string {
+export function traceFieldName(field: string, mappings: readonly FieldMapping[] | undefined = [], side?: 'jira' | 'fresh'): string {
   try {
     if (isSecretFieldName(field)) return field;
     const key = canonicalFieldName(field);
     for (const mapping of mappings ?? []) {
-      if (canonicalFieldName(mapping.jiraField) !== key && canonicalFieldName(mapping.freshField) !== key) continue;
+      // With a side, only that product's end of a mapping names the field: the Freshworks subject is not the Jira summary
+      // a mapping fills from `cf_temporary_password`, although the aliases make both `summary`.
+      const jiraMatches = side !== 'fresh' && canonicalFieldName(mapping.jiraField) === key;
+      const freshMatches = side !== 'jira' && canonicalFieldName(mapping.freshField) === key;
+      if (!jiraMatches && !freshMatches) continue;
       if (isSecretFieldName(mapping.freshField)) return mapping.freshField;
       if (isSecretFieldName(mapping.jiraField)) return mapping.jiraField;
     }
