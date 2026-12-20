@@ -5,9 +5,10 @@ import { classifyFreshField } from './fieldMapping.js';
 import { findPreferredFieldMapping, jiraTargetField, jiraMappedAssignee, jiraMappedPriority, jiraMappedStatus, mapCustomFieldsFreshToJira, mapCustomFieldsJiraToFresh, mappedJiraUsers } from './fieldMappers.js';
 import { shapeJiraFields, type JiraFieldMetaMap } from './jiraFieldShaping.js';
 import { isValidDateKey, startOfLocalDay } from './scheduleHelper.js';
-import { resolveFreshPriorityToJira, resolveFreshStatusToJira, resolveJiraPriorityToFresh, resolveJiraStatusToFresh } from './statusPriorityMapping.js';
+import { explainFreshPriorityToJira, explainFreshStatusToJira, explainJiraPriorityToFresh, explainJiraStatusToFresh, resolveFreshPriorityToJira, resolveFreshStatusToJira, resolveJiraPriorityToFresh, resolveJiraStatusToFresh } from './statusPriorityMapping.js';
 import { renderFreshSubjectOnCreate, renderJiraSummaryOnCreate, stripFreshSubject, stripJiraSummary } from './textTemplate.js';
 import { currentTrace } from '../trace/traceContext.js';
+import { traceFieldValue, traceValue } from '../trace/traceValues.js';
 import { resolveFreshAgentToJiraUser, resolveFreshValueToJiraAccount, resolveJiraUserToFreshAgent, resolveJiraUserToFreshAgentStrict } from './userMapping.js';
 
 /**
@@ -17,6 +18,10 @@ import { resolveFreshAgentToJiraUser, resolveFreshValueToJiraAccount, resolveJir
 
 export type JiraToFreshMapped = ReturnType<typeof mapCustomFieldsJiraToFresh>;
 export type FreshToJiraMapped = ReturnType<typeof mapCustomFieldsFreshToJira>;
+
+/** A resolved value as a debug-trace line names it: owned by a field mapping, or the value and how it was found. */
+const resolvedForTrace = (owned: boolean, value: unknown, via: string): { value: unknown; via: string } =>
+  owned ? { value: null, via: 'field mapping' } : { value: traceValue(value) ?? null, via };
 
 /** Resolves the Freshworks responder, status, priority and custom/standard fields for a Jira issue. */
 export async function resolveJiraToFreshValues(
@@ -38,17 +43,32 @@ export async function resolveJiraToFreshValues(
   }));
 
   // Resolve user / assignee mapping unless an explicit responder mapping owns it.
-  const mappedResponderId = hasExplicitFreshStandardMapping('responder_id')
+  const ownsResponder = hasExplicitFreshStandardMapping('responder_id');
+  const mappedResponderId = ownsResponder
     ? undefined
     : await resolveJiraUserToFreshAgent(issue.fields?.assignee, integration, freshClient);
 
   // Resolve status & priority unless explicit Fresh field mappings own them.
-  const mappedStatus = hasExplicitFreshStandardMapping('status')
+  const ownsStatus = hasExplicitFreshStandardMapping('status');
+  const mappedStatus = ownsStatus
     ? undefined
     : resolveJiraStatusToFresh(rawStatus, integration, isCreate);
-  const mappedPriority = hasExplicitFreshStandardMapping('priority')
+  const ownsPriority = hasExplicitFreshStandardMapping('priority');
+  const mappedPriority = ownsPriority
     ? undefined
     : resolveJiraPriorityToFresh(rawPriority, integration);
+  const trace = currentTrace();
+  if (trace) {
+    try {
+      const owned = [ownsResponder && 'responder_id', ownsStatus && 'status', ownsPriority && 'priority'].filter(Boolean);
+      trace.debug(`Freshworks responder, status and priority: ${owned.length ? `${owned.join(', ')} from a field mapping, ` : ''}the rest resolved from the Jira issue`, {
+        ownedByFieldMapping: owned,
+        responder: resolvedForTrace(ownsResponder, mappedResponderId, 'Jira assignee'),
+        status: resolvedForTrace(ownsStatus, mappedStatus, ownsStatus ? '' : explainJiraStatusToFresh(rawStatus, integration, isCreate).via),
+        priority: resolvedForTrace(ownsPriority, mappedPriority, ownsPriority ? '' : explainJiraPriorityToFresh(rawPriority, integration).via)
+      });
+    } catch { /* never throw from tracing */ }
+  }
 
   // Custom fields mapping; a Jira user in a mapped field becomes its Freshworks agent (JFSHD-106).
   const freshAgents = new Map<string, number | undefined>();
@@ -60,6 +80,7 @@ export async function resolveJiraToFreshValues(
   await startFreshDatesAtLocalMidnight(mappedCustomFields.custom, freshClient, integration.freshWorkspaceId);
   if (isCreate && integration.freshCustomFieldForIssueKey) {
     mappedCustomFields.custom[integration.freshCustomFieldForIssueKey] = jiraKey;
+    currentTrace()?.debug(`Issue key ${jiraKey} → Freshworks field ${integration.freshCustomFieldForIssueKey} (the rule's issue key field)`);
   }
   return { mappedResponderId, mappedStatus, mappedPriority, mappedCustomFields };
 }
@@ -80,9 +101,19 @@ async function clearFreshTextFieldsWithEmptyString(custom: Record<string, any>, 
     types = await freshClient.getTicketFieldTypes(workspaceId);
   } catch (error: any) {
     if (error?.response?.status === 429) throw error;
+    currentTrace()?.warn('Freshworks field types could not be read: empty mapped fields stay null (Freshdesk rejects null in a text field)',
+      { keys: cleared, status: error?.response?.status ?? null });
     return;
   }
-  for (const key of cleared) if (FRESH_TEXT_TYPES.has(types.get(key) ?? '')) custom[key] = '';
+  const trace = currentTrace();
+  const emptied: string[] | undefined = trace ? [] : undefined;
+  for (const key of cleared) {
+    if (FRESH_TEXT_TYPES.has(types.get(key) ?? '')) {
+      custom[key] = '';
+      emptied?.push(key);
+    }
+  }
+  if (trace && emptied?.length) trace.debug(`Empty Freshworks text fields cleared with '' instead of null: ${emptied.join(', ')}`, { keys: emptied });
 }
 
 /**
@@ -96,7 +127,21 @@ export async function startFreshDatesAtLocalMidnight(custom: Record<string, any>
   const dates = Object.keys(custom).filter(key => isValidDateKey(custom[key]));
   if (!zone || !dates.length) return;
   const timed = await freshClient.getTimedDateFields(workspaceId);
-  for (const key of dates) if (timed.has(key)) custom[key] = startOfLocalDay(custom[key], zone).toISOString().replace('.000Z', 'Z');
+  const trace = currentTrace();
+  const moved: Record<string, { from: unknown; to: unknown }> | undefined = trace ? {} : undefined;
+  for (const key of dates) {
+    if (timed.has(key)) {
+      const before = custom[key];
+      custom[key] = startOfLocalDay(custom[key], zone).toISOString().replace('.000Z', 'Z');
+      if (moved) moved[key] = { from: traceFieldValue(key, before), to: traceFieldValue(key, custom[key]) };
+    }
+  }
+  if (trace && moved && Object.keys(moved).length) {
+    try {
+      trace.debug(`Freshworks dates written as the start of the day in ${zone}: ${Object.entries(moved).map(([key, change]) => `${key}: ${String(change.from)} → ${String(change.to)}`).join(', ')}`,
+        { zone, changed: moved });
+    } catch { /* never throw from tracing */ }
+  }
 }
 
 /**
@@ -133,6 +178,18 @@ export function buildJiraToFreshCreateInput(
   const description = descriptionMapping
     ? (mappedCustomFields.description ?? '')
     : (rawDescHtml || `Created from Jira ${jiraKey}`);
+  const trace = currentTrace();
+  if (trace) {
+    try {
+      const subjectFrom = subjectMapping ? 'the subject mapping' : 'the Jira summary';
+      const descriptionFrom = descriptionMapping ? 'the description mapping' : rawDescHtml ? 'the Jira description' : 'the fallback text';
+      trace.debug(`Freshworks create input: subject from ${subjectFrom}${createSubject !== chosenSubject ? ' with the title template' : ''}, description from ${descriptionFrom}`, {
+        subject: traceValue(chosenSubject),
+        ...(createSubject !== chosenSubject ? { template: { before: traceValue(chosenSubject), after: traceValue(createSubject) } } : {}),
+        descriptionFrom, description: traceValue(description)
+      });
+    } catch { /* never throw from tracing */ }
+  }
   return { createSubject, description };
 }
 
@@ -143,7 +200,10 @@ export function buildJiraToFreshCreateInput(
  */
 export function jiraToFreshUpdateSubject(integration: IntegrationRule, summaryMapping: FieldMapping | undefined, mappedCustomFields: JiraToFreshMapped,
   rawSummary: string, freshTicketId: number): string | undefined {
-  return stripJiraSummary(integration, summaryMapping ? mappedCustomFields.subject : rawSummary, freshTicketId);
+  const chosen = summaryMapping ? mappedCustomFields.subject : rawSummary;
+  const subject = stripJiraSummary(integration, chosen, freshTicketId);
+  if (subject !== chosen) currentTrace()?.debug('Freshworks subject: the Jira summary affix of this pair was stripped', { before: traceValue(chosen), after: traceValue(subject) });
+  return subject;
 }
 
 /**
@@ -196,6 +256,18 @@ export async function resolveFreshToJiraValues(
   const mappedAssigneeAccountId = assigneeMapping ? undefined : await resolveFreshAgentToJiraUser(ticket.responder_id, integration);
   const targetJiraAssignee = assigneeMapping ? mappedAssignee(mappedCustomFields.system.assignee, integration) : mappedAssigneeAccountId ? { accountId: mappedAssigneeAccountId } : undefined;
   const targetJiraStatus = statusMapping ? jiraMappedStatus(mappedCustomFields.system.status) : resolveFreshStatusToJira(rawStatus, integration);
+  const trace = currentTrace();
+  if (trace) {
+    try {
+      const owned = [statusMapping && 'status', priorityMapping && 'priority', assigneeMapping && 'assignee'].filter(Boolean);
+      trace.debug(`Jira status, priority and assignee: ${owned.length ? `${owned.join(', ')} from a field mapping, ` : ''}the rest resolved from the Freshworks ticket`, {
+        ownedByFieldMapping: owned,
+        targetJiraStatus: { value: traceValue(targetJiraStatus) ?? null, via: statusMapping ? 'field mapping' : explainFreshStatusToJira(rawStatus, integration).via },
+        priority: { value: traceValue(targetJiraPriority) ?? null, via: priorityMapping ? 'field mapping' : explainFreshPriorityToJira(rawPriority, integration).via },
+        assignee: { value: traceValue(targetJiraAssignee) ?? null, via: assigneeMapping ? 'field mapping' : 'Freshworks responder' }
+      });
+    } catch { /* never throw from tracing */ }
+  }
   return { mappedCustomFields, systemMapping, priorityMapping, assigneeMapping, statusMapping, mappedAssigneeAccountId, targetJiraPriority, targetJiraAssignee, targetJiraStatus };
 }
 
@@ -227,7 +299,10 @@ export function shapeFreshToJiraFields(integration: IntegrationRule, fields: Rec
  */
 export function freshToJiraUpdateSummary(integration: IntegrationRule, summaryMapping: FieldMapping | undefined, mappedCustomFields: FreshToJiraMapped,
   rawSubject: string, jiraIssueKey: string): string | undefined {
-  return stripFreshSubject(integration, summaryMapping ? mappedCustomFields.summary : rawSubject, jiraIssueKey);
+  const chosen = summaryMapping ? mappedCustomFields.summary : rawSubject;
+  const summary = stripFreshSubject(integration, chosen, jiraIssueKey);
+  if (summary !== chosen) currentTrace()?.debug('Jira summary: the Freshworks subject affix of this pair was stripped', { before: traceValue(chosen), after: traceValue(summary) });
+  return summary;
 }
 
 /**
@@ -248,6 +323,7 @@ export function buildFreshToJiraCreateInput(
   const { mappedCustomFields, systemMapping, priorityMapping, assigneeMapping, targetJiraPriority, targetJiraAssignee } = resolved;
   if (integration.jiraCustomFieldForTicketId) {
     mappedCustomFields.custom[integration.jiraCustomFieldForTicketId] = String(ticketId);
+    currentTrace()?.debug(`Ticket id ${ticketId} → Jira field ${integration.jiraCustomFieldForTicketId} (the rule's ticket id field)`);
   }
 
   const createSummaryMapping = findPreferredFieldMapping(integration.fieldMappings, 'FRESH_TO_JIRA', true, m => ['summary', 'title'].includes(m.jiraField.replace(/^fields\./, '')));
@@ -259,6 +335,18 @@ export function buildFreshToJiraCreateInput(
   }
   const createSummary = renderJiraSummaryOnCreate(integration, chosenSummary, ticketId);
   const description = createDescriptionMapping ? (mappedCustomFields.description ?? '') : rawDescription;
+  const trace = currentTrace();
+  if (trace) {
+    try {
+      const summaryFrom = createSummaryMapping ? 'the summary mapping' : 'the Freshworks subject';
+      const descriptionFrom = createDescriptionMapping ? 'the description mapping' : 'the Freshworks description';
+      trace.debug(`Jira create input: summary from ${summaryFrom}${createSummary !== chosenSummary ? ' with the title template' : ''}, description from ${descriptionFrom}`, {
+        summary: traceValue(chosenSummary),
+        ...(createSummary !== chosenSummary ? { template: { before: traceValue(chosenSummary), after: traceValue(createSummary) } } : {}),
+        descriptionFrom, description: traceValue(description)
+      });
+    } catch { /* never throw from tracing */ }
+  }
   const { fields: createFields, skipped: skippedFields } = shapeFreshToJiraFields(integration, mappedCustomFields.custom, createMeta, dateTimezone);
   if (priorityMapping && targetJiraPriority !== undefined) createFields.priority = targetJiraPriority;
   if (assigneeMapping && targetJiraAssignee !== undefined) createFields.assignee = targetJiraAssignee;

@@ -10,9 +10,9 @@ import { buildFreshToJiraCreateInput, freshToJiraUpdateSummary, resolveFreshToJi
 import { describeSkippedJiraFields, type JiraFieldMetaMap } from './jiraFieldShaping.js';
 import { createWithRecovery, needsCreationRecoveryReview, guardPendingCreationTarget, CREATION_RECOVERY_REVIEW_MESSAGE } from './creationRecovery.js';
 import { extractJiraCustomFields, findPreferredFieldMapping, isJiraIssueKeyField, jiraMappedStatus, jiraTargetField, mapCustomFieldsFreshToJira } from './fieldMappers.js';
-import { describeTriggerFilters, matchesTriggerFilters, resolveActiveTriggerFilters } from './triggerFilters.js';
+import { describeTriggerFilters, matchesTriggerFilters, resolveActiveTriggerFilters, traceTriggerFilters } from './triggerFilters.js';
 import type { JiraClient } from '../jira/jiraClient.js';
-import { buildFreshBaseline, calculateChecksum, fieldsChangedSince, jiraFieldMatches, jiraStatusCategory, mappingSignatures, recordJiraWrite, storedJiraDescription } from './linkSnapshots.js';
+import { buildFreshBaseline, calculateChecksum, changedMappingSignatureKeys, firstFieldChange, jiraFieldMatches, jiraStatusCategory, mappingSignatures, recordJiraWrite, snapshotFieldChanges, storedJiraDescription, type SnapshotFieldChange } from './linkSnapshots.js';
 import { applyInitialJiraStatus, jiraTransitionHops, jiraTransitionOptions, transitionJiraIssue } from './jiraTransitions.js';
 import { inlineImageRegistry } from './attachmentSync.js';
 import { jiraHoldsTransferredImages, registryTiedCopy } from './descriptionImageSync.js';
@@ -20,9 +20,64 @@ import { buildJiraDescriptionAdf, hasMediaSingle, tiedImagesAsPlaceholders } fro
 import { transferredDescriptionImages, type InlineImageMedia } from './inlineImageService.js';
 import { warnSwallowed, type SyncHandlerContext } from './handlerContext.js';
 import { classifySyncError } from '../queue/errorClassifier.js';
-import { currentTrace } from '../trace/traceContext.js';
+import { currentTrace, type TraceSession } from '../trace/traceContext.js';
+import { describeTextDifference, isSecretFieldName, redactMappedSecretFields, traceFieldName, traceFieldValue, traceValue } from '../trace/traceValues.js';
 
 const isStatusField = (key: string): boolean => /^(?:fields\.)?status(?:\.|$)/.test(key);
+
+/**
+ * Writes decision lines to the run's debug trace, when there is one (Project Pitfalls §48): `write` runs only inside a
+ * session, so nothing is built without one, and a failure to build a line never reaches the sync.
+ */
+function withTrace(write: (trace: TraceSession) => void): void {
+  const trace = currentTrace();
+  if (!trace) return;
+  try { write(trace); } catch { /* A trace line is never worth failing or changing the run. */ }
+}
+
+/** Why the update writes a field (the change detection of an update with a Freshworks baseline). */
+type FieldChangeReason = 'forced' | 'pending field' | 'mapping changed' | 'value changed' | 'Freshworks status changed since the path stopped';
+
+/** Why an update does not move the Jira status. */
+type JiraTransitionSkip = 'recovery' | 'unchanged' | 'unmapped' | 'attempted';
+
+/**
+ * Why an update does not move the Jira status, or undefined when it does: the update's status decision and the reason
+ * its trace line names.
+ */
+function jiraTransitionSkip(skipRecoveryStatus: boolean, statusChanged: boolean, targetJiraStatus: string | undefined, attemptedStatus: string | undefined): JiraTransitionSkip | undefined {
+  if (skipRecoveryStatus) return 'recovery';
+  if (!statusChanged) return 'unchanged';
+  if (!targetJiraStatus) return 'unmapped';
+  if (targetJiraStatus === attemptedStatus) return 'attempted';
+  return undefined;
+}
+
+/** Writes why an update does not move the Jira status to the debug trace. */
+function traceNoJiraTransition(skip: JiraTransitionSkip, freshStatus: unknown, targetJiraStatus: string | undefined): void {
+  withTrace(trace => {
+    const reasons: Record<JiraTransitionSkip, string> = {
+      recovery: 'creation recovery preserves the Jira status',
+      unchanged: 'the Freshworks status did not change since the last sync',
+      unmapped: `no Jira status is mapped for Freshworks status ${String(freshStatus)}`,
+      attempted: 'already attempted in this run'
+    };
+    trace.info(`No Jira transition: ${reasons[skip]}`, { freshStatus, targetJiraStatus });
+  });
+}
+
+/**
+ * A field that differs from the baseline as a trace line shows it: compact values, a description by its difference.
+ * The values of a field whose name, or the other side of a field mapping that names it, is a credential name show as
+ * `[redacted]` (`traceFieldName`, `traceFieldValue`); a description is never one.
+ */
+function traceFieldChange(change: SnapshotFieldChange, mappings: readonly FieldMapping[]): Record<string, unknown> {
+  if (change.field === 'description' || change.field.endsWith('.description')) {
+    return { field: change.field, ...describeTextDifference(String(change.previous ?? ''), String(change.current ?? '')) };
+  }
+  const name = traceFieldName(change.field, mappings);
+  return { field: change.field, previous: traceFieldValue(name, change.previous), current: traceFieldValue(name, change.current) };
+}
 
 /** Reads the issue back after a write; a failure only means the written value stays the baseline. */
 async function readBackJiraIssue(jiraClient: JiraClient, jiraKey: string): Promise<JiraIssue | undefined> {
@@ -87,6 +142,7 @@ export async function handleFreshEvent(ctx: SyncHandlerContext, event: FreshSync
     return false;
   }
   traceHandlerStart(event, 'FRESH_TO_JIRA', { freshId: ticketId });
+  currentTrace()?.phase('read');
   // The ticket is read before its lock is taken: see handleJiraEvent (Project Pitfalls §35).
   const readMark = ctx.lockMark();
   const eventLink = ctx.db.getSyncLinkByFreshId(freshConnectionId, ticketId);
@@ -109,6 +165,7 @@ export async function handleFreshEvent(ctx: SyncHandlerContext, event: FreshSync
   let failedIntegrationId: string | undefined = event.integrationId;
   let failedJiraKey: string | undefined;
   try {
+    currentTrace()?.phase('rule');
     const link = ctx.db.getSyncLinkByFreshId(freshConnectionId, ticketId);
     traceLink(link);
     let integration: IntegrationRule | null = null;
@@ -208,9 +265,12 @@ export async function handleFreshEvent(ctx: SyncHandlerContext, event: FreshSync
     const completesRecoveredCreation = link?.metadata?.pendingCreationRecovery === 'FRESH_TO_JIRA' && (!reviewRequired || explicitRecoveryResume);
 
     // Early trigger filter evaluation before sync
+    currentTrace()?.phase('filters');
     if (integration.triggerFilters?.freshFilters) {
       const activeFilters = resolveActiveTriggerFilters(integration.triggerFilters.freshFilters, Boolean(link));
-      if (activeFilters.length > 0 && !matchesTriggerFilters(ticket, activeFilters, integration, Boolean(link))) {
+      const filtersMatched = activeFilters.length === 0 || matchesTriggerFilters(ticket, activeFilters, integration, Boolean(link));
+      if (activeFilters.length > 0) traceTriggerFilters(ticket, integration.triggerFilters.freshFilters, integration, Boolean(link), filtersMatched);
+      if (!filtersMatched) {
         const scope = link ? 'synced' : 'new';
         const filterSummary = describeTriggerFilters(activeFilters);
         if (completesRecoveredCreation) {
@@ -247,6 +307,7 @@ export async function handleFreshEvent(ctx: SyncHandlerContext, event: FreshSync
       return false;
     }
 
+    currentTrace()?.phase('baseline');
     // Conflict policies govern field writes; comments and attachments still flow.
     let suppressFieldSync = Boolean(link && integration.conflictResolution === 'JIRA_WINS' && event.triggerSource !== 'MANUAL');
     if (suppressFieldSync) currentTrace()?.info('Field sync suppressed by the conflict policy JIRA_WINS: Jira is the source of truth for a linked pair', { conflictResolution: integration.conflictResolution, triggerSource: event.triggerSource });
@@ -337,15 +398,18 @@ export async function handleFreshEvent(ctx: SyncHandlerContext, event: FreshSync
     const freshMappingSignatures = mappingSignatures(integration, 'FRESH_TO_JIRA');
     const previousFreshMappings: Record<string, string> | undefined = link?.metadata?.freshMappingSignatures;
     const freshMappingChanged = (key: string) => Boolean(previousFreshMappings && previousFreshMappings[key] !== freshMappingSignatures[key]);
-    // A removed label/tag filter leaves no current key, so it is checked by name.
-    const freshConfigChanged = Boolean(previousFreshMappings && [...Object.keys(freshMappingSignatures), '@labelTagFilter'].some(freshMappingChanged));
+    // A removed label/tag filter leaves no current key: changedMappingSignatureKeys checks it by name.
+    const changedFreshMappingKeys = changedMappingSignatureKeys(previousFreshMappings, freshMappingSignatures);
+    const freshConfigChanged = changedFreshMappingKeys.length > 0;
+    if (freshConfigChanged) currentTrace()?.info('Mapping configuration changed since the last sync', { keys: changedFreshMappingKeys });
     const activeJiraTargets = new Set([
       'summary',
       'priority',
       'assignee',
       ...integration.fieldMappings.filter(m => m.direction !== 'JIRA_TO_FRESH' && m.syncOnUpdate !== false).map(m => m.jiraField.replace(/^fields\./, ''))
     ]);
-    const pendingJiraFields: string[] = (link?.metadata?.pendingJiraFields || []).filter((key: string) => activeJiraTargets.has(key));
+    const storedPendingJiraFields: string[] = link?.metadata?.pendingJiraFields || [];
+    const pendingJiraFields: string[] = storedPendingJiraFields.filter((key: string) => activeJiraTargets.has(key));
 
     if (link && link.freshChecksum === currentChecksum && !freshConfigChanged && !pendingJiraFields.length && !event.forceFieldSync && !link.metadata?.pendingPostCreate &&
         !link.metadata?.pendingJiraTransition) {
@@ -353,7 +417,9 @@ export async function handleFreshEvent(ctx: SyncHandlerContext, event: FreshSync
       if (trace) {
         trace.info('Checksum unchanged: no field sync needed', {
           storedChecksum: link.freshChecksum, currentChecksum, configChanged: freshConfigChanged, forceFieldSync: Boolean(event.forceFieldSync),
-          pendingJiraFields, pendingPostCreate: link.metadata?.pendingPostCreate, pendingJiraTransition: link.metadata?.pendingJiraTransition
+          pendingJiraFields, pendingPostCreate: link.metadata?.pendingPostCreate, pendingJiraTransition: link.metadata?.pendingJiraTransition,
+          comparedFields: [...new Set(['subject', 'description', 'status', 'priority', 'responder_id', ...Object.keys(currentFreshSnapshot.customFields || {})])],
+          note: 'the checksum covers these fields only: an edit to any other field is not synced'
         });
         trace.hint('NO_CHANGE', 'Checksum unchanged');
       }
@@ -365,17 +431,32 @@ export async function handleFreshEvent(ctx: SyncHandlerContext, event: FreshSync
       await ctx.syncFreshResources(ticket, link.jiraIssueKey, link.id, jiraClient, freshClient, integration, event.triggerSource);
       return true;
     }
+    if (link) {
+      withTrace(trace => {
+        const previousSnapshot = link.metadata?.freshSnapshot;
+        trace.info(link.freshChecksum !== currentChecksum ? 'Checksum changed' : 'Checksum unchanged: the fields are compared again', {
+          storedChecksum: link.freshChecksum, currentChecksum,
+          changedFields: previousSnapshot ? snapshotFieldChanges(previousSnapshot, currentFreshSnapshot).map(change => traceFieldChange(change, integration.fieldMappings)) : 'no Freshworks baseline on the link',
+          configChanged: freshConfigChanged, forceFieldSync: Boolean(event.forceFieldSync), pendingJiraFields,
+          pendingPostCreate: link.metadata?.pendingPostCreate, pendingJiraTransition: link.metadata?.pendingJiraTransition
+        });
+      });
+    }
 
     // A Jira default status has no predictable name. Only complete changelog evidence
     // authorizes the deferred initial transition; a later status remains an inbound edit.
     let skipRecoveryStatus = false;
     if (link?.metadata?.pendingCreationRecovery === 'FRESH_TO_JIRA' && !explicitRecoveryResume) {
       let history: 'changed' | 'unchanged' | 'unknown' = 'unknown';
+      // What the verdict rests on, for its trace line only.
+      let historyEvidence: Record<string, unknown> | undefined;
       if (typeof jiraClient.getCreationStatusHistory === 'function') {
         const before = await jiraClient.getIssue(link.jiraIssueKey);
         history = await jiraClient.getCreationStatusHistory(link.jiraIssueKey);
+        const changelogVerdict = history;
+        let afterRead: JiraIssue | undefined;
         if (history === 'unchanged') {
-          const after = targetJiraIssue = await jiraClient.getIssue(link.jiraIssueKey);
+          const after = afterRead = targetJiraIssue = await jiraClient.getIssue(link.jiraIssueKey);
           const beforeTime = Date.parse(before.fields?.updated || '');
           const afterTime = Date.parse(after.fields?.updated || '');
           const beforeStatus = before.fields?.status;
@@ -384,8 +465,19 @@ export async function handleFreshEvent(ctx: SyncHandlerContext, event: FreshSync
               (beforeStatus.name !== afterStatus.name || beforeStatus.id !== afterStatus.id)) history = 'changed';
           else if (!Number.isFinite(beforeTime) || beforeTime !== afterTime || !afterStatus?.name) history = 'unknown';
         }
+        withTrace(() => {
+          const statusOf = (issue: JiraIssue | undefined) => issue && { status: issue.fields?.status?.name, statusId: issue.fields?.status?.id, updated: issue.fields?.updated };
+          historyEvidence = { changelog: changelogVerdict, before: statusOf(before), after: statusOf(afterRead) ?? 'not read (the changelog decided)' };
+        });
       }
       skipRecoveryStatus = history !== 'unchanged';
+      withTrace(trace => trace.info(`Creation recovery status history: ${history}`, {
+        hasStatusHistory: typeof jiraClient.getCreationStatusHistory === 'function',
+        ...(historyEvidence ? { evidence: historyEvidence } : {}),
+        meaning: history === 'unchanged' ? 'no status change after creation: the initial status is applied'
+          : history === 'changed' ? 'the status changed after creation: the Jira status is preserved'
+            : 'complete status history is unavailable: the status is skipped and the snapshot takes the Jira status'
+      }));
       if (skipRecoveryStatus) {
         ctx.db.addLog({ id: crypto.randomUUID(), integrationId: integration.id, jiraKey: link.jiraIssueKey,
           freshId: ticketId, triggerSource: event.triggerSource || 'POLLING', action: 'UPDATE_ISSUE', status: 'SKIPPED',
@@ -435,9 +527,19 @@ export async function handleFreshEvent(ctx: SyncHandlerContext, event: FreshSync
           targetSnapshot.customFields = Object.fromEntries(Object.entries(targetSnapshot.customFields || {}).filter(([key]) =>
             !isStatusField(key)));
         }
-        if (targetIsNewer && fieldsChangedSince(previous, targetSnapshot)) {
+        // The first synced field of the issue that changed since the last sync; read only when the issue is newer.
+        const targetChange = targetIsNewer ? firstFieldChange(previous, targetSnapshot) : undefined;
+        if (targetIsNewer && targetChange !== undefined) {
           suppressFieldSync = true;
-          currentTrace()?.info('Field sync suppressed by LAST_WINS: the Jira issue changed after the last sync and is newer', { freshUpdatedAt: currentFreshSnapshot.updatedAt, jiraUpdatedAt: target.fields?.updated, wasCreationRecovery });
+          withTrace(trace => trace.info('Field sync suppressed by LAST_WINS: the Jira issue changed after the last sync and is newer', {
+            freshUpdatedAt: currentFreshSnapshot.updatedAt, jiraUpdatedAt: target.fields?.updated, wasCreationRecovery,
+            sourceTime: new Date(sourceTime).toISOString(), targetTime: new Date(targetTime).toISOString(), firstDifference: traceFieldChange(targetChange, integration.fieldMappings)
+          }));
+        } else {
+          withTrace(trace => trace.info('LAST_WINS: no conflict', {
+            reason: targetIsNewer ? 'the Jira issue is newer but its synced fields did not change since the last sync' : 'the Jira issue is not newer',
+            sourceTime: new Date(sourceTime).toISOString(), targetTime: new Date(targetTime).toISOString(), wasCreationRecovery
+          }));
         }
       } else {
         suppressFieldSync = true;
@@ -447,11 +549,13 @@ export async function handleFreshEvent(ctx: SyncHandlerContext, event: FreshSync
     }
 
     const isCreate = !link;
+    currentTrace()?.phase('mapping');
     const resolved = await resolveFreshToJiraValues(integration, ticket, isCreate);
     const { mappedCustomFields, systemMapping, priorityMapping, assigneeMapping, statusMapping, mappedAssigneeAccountId, targetJiraPriority, targetJiraAssignee, targetJiraStatus } = resolved;
 
     if (!link) {
       // --- CREATE ISSUE IN JIRA ---
+      currentTrace()?.phase('write');
       // The create screen shapes the mapped values (JFSHD-106). Read before the same-site check below: no await may
       // come between that check and the creation intent (Project Pitfalls §18).
       const createMeta = Object.keys(mappedCustomFields.custom).length > 0 || integration.jiraCustomFieldForTicketId
@@ -519,6 +623,8 @@ export async function handleFreshEvent(ctx: SyncHandlerContext, event: FreshSync
       };
 
       let recoveredJiraSnapshot: EntityFieldSnapshot | undefined;
+      // The number of fields the create sent, for the trace summary only.
+      let sentCreateFields: number | undefined;
       const createdIssue = await createWithRecovery({
         db: ctx.db, direction: 'FRESH_TO_JIRA', sourceId: String(ticketId), sourceConnectionId: freshConnectionId, integrationId: integration.id,
         initialSnapshot: buildJiraSnapshot(undefined),
@@ -545,7 +651,11 @@ export async function handleFreshEvent(ctx: SyncHandlerContext, event: FreshSync
         assigneeAccountId: mappedAssigneeAccountId,
         customFields: createFields
           };
-          currentTrace()?.info('Creating Jira issue', createInput);
+          withTrace(trace => {
+            trace.info('Creating Jira issue', { ...createInput, customFields: redactMappedSecretFields(createInput.customFields, integration.fieldMappings) });
+            sentCreateFields = Object.keys(createInput.customFields ?? {}).length +
+              [createInput.summary, createInput.description, createInput.priorityName, createInput.assigneeAccountId].filter(value => value !== undefined).length;
+          });
           return jiraClient.createIssue(createInput);
         }
       });
@@ -567,6 +677,7 @@ export async function handleFreshEvent(ctx: SyncHandlerContext, event: FreshSync
         createdTrace.addRecord(jiraKey);
         createdTrace.setMeta({ jiraKey });
         createdTrace.info(recoveredCreation ? `Recovered Jira issue ${jiraKey}, created by an earlier attempt` : `Created Jira issue ${jiraKey}`, { key: jiraKey, id: createdIssue.id });
+        if (!recoveredCreation && sentCreateFields !== undefined) createdTrace.count('fields.written', sentCreateFields);
       }
       const newLinkId = crypto.randomUUID();
 
@@ -579,6 +690,7 @@ export async function handleFreshEvent(ctx: SyncHandlerContext, event: FreshSync
       acquiredLinkLockKey = newLinkLock;
 
       // Persist the pair before any subsequent remote calls so retries cannot create another issue.
+      currentTrace()?.phase('link');
       ctx.db.saveSyncLink({
         id: newLinkId, integrationId: integration.id, jiraIssueId: createdIssue.id,
         jiraIssueKey: jiraKey, freshTicketId: ticketId, lastSyncedAt: new Date().toISOString(),
@@ -729,6 +841,7 @@ export async function handleFreshEvent(ctx: SyncHandlerContext, event: FreshSync
 
     } else {
       // --- UPDATE ISSUE IN JIRA ---
+      currentTrace()?.phase('write');
       const wasCreationRecovery = Boolean(link.metadata?.pendingCreationRecovery) || explicitRecoveryResume;
       let postCreateAttemptedStatus: string | undefined;
       if (link.metadata?.pendingPostCreate && !explicitRecoveryResume && !skipRecoveryStatus && !(wasCreationRecovery && suppressFieldSync)) {
@@ -737,6 +850,9 @@ export async function handleFreshEvent(ctx: SyncHandlerContext, event: FreshSync
         const createStatusMappingSpec = findPreferredFieldMapping(integration.fieldMappings, 'FRESH_TO_JIRA', true, m => jiraTargetField(m.jiraField) === 'status');
         const createStatusMapping = createStatusMappingSpec ? jiraMappedStatus(mapCustomFieldsFreshToJira(integration, ticket, true).system.status) : targetJiraStatus;
         postCreateAttemptedStatus = createStatusMapping;
+        withTrace(trace => trace.info(createStatusMapping
+          ? `Resuming the initial status after creation: "${createStatusMapping}"`
+          : 'Resuming the initial status after creation: no initial status to apply', { mappedBy: createStatusMappingSpec ? 'field mapping' : 'status mappings' }));
         const resumedStatus = createStatusMapping
           ? await applyInitialJiraStatus(ctx.db, jiraClient, integration, event, link.jiraIssueKey, ticketId, createStatusMapping,
             hops => recordReachedJiraStatus(ctx, jiraClient, integration, link, hops))
@@ -746,6 +862,10 @@ export async function handleFreshEvent(ctx: SyncHandlerContext, event: FreshSync
         const statusMatches = resumedStatus !== undefined && observedStatus !== undefined && observedStatus.toLowerCase() === String(resumedStatus).toLowerCase();
         // The category is known only from a readback showing the status; a category of an earlier status would be wrong.
         const statusCategory = statusMatches ? jiraStatusCategory(observed?.fields?.status) : undefined;
+        withTrace(trace => trace.info(`Initial status after creation: Jira shows "${observedStatus ?? 'unknown'}"`, {
+          applied: resumedStatus, observedStatus, matched: statusMatches,
+          snapshotStatus: statusMatches ? 'the status Jira shows' : 'the status applied (no readback confirmed it)'
+        }));
         const jiraSnapshot = link.metadata.jiraSnapshot
           ? { ...link.metadata.jiraSnapshot, status: statusMatches ? observedStatus : resumedStatus, statusCategory }
           : (resumedStatus !== undefined ? { status: resumedStatus, statusCategory } : undefined);
@@ -763,6 +883,9 @@ export async function handleFreshEvent(ctx: SyncHandlerContext, event: FreshSync
           const result = await transitionJiraIssue(jiraClient, link.jiraIssueKey, status, jiraTransitionOptions(integration, ticketId));
           result.skippedFields.forEach(field => transitionSkipped.add(field));
           result.unmatchedFields.forEach(field => transitionUnmatched.add(field));
+          withTrace(trace => trace.info(`Jira transition to "${status}": ${result.moved ? 'moved' : 'already there'}`, {
+            skippedFields: result.skippedFields, unmatchedFields: result.unmatchedFields
+          }));
           return result.moved;
         } catch (error) {
           const hops = jiraTransitionHops(error);
@@ -781,7 +904,19 @@ export async function handleFreshEvent(ctx: SyncHandlerContext, event: FreshSync
         const reached = link.metadata.jiraSnapshot?.status;
         const currentStatus = reached ? (await readBackJiraIssue(jiraClient, link.jiraIssueKey))?.fields?.status?.name : undefined;
         const movedInJira = Boolean(reached && currentStatus && currentStatus.toLowerCase() !== String(reached).toLowerCase());
+        const pendingTransition = link.metadata.pendingJiraTransition;
+        const tracePath = (decision: 'finish' | 'freshChanged' | 'jiraWins' | 'policy' | 'cleared') => withTrace(trace => trace.info(`Unfinished Jira transition path to "${pendingTransition}"`, {
+          reached, currentStatus, movedInJira, targetJiraStatus, skipRecoveryStatus, alreadyAttempted: postCreateAttemptedStatus,
+          decision: {
+            finish: `finish the path to "${targetJiraStatus}"`,
+            freshChanged: 'Freshworks status changed since the path stopped: weighed by the conflict policy',
+            jiraWins: 'LAST_WINS: the Jira move wins, no transition back',
+            policy: `flag cleared only: ${event.triggerSource === 'MANUAL' ? 'a manual push' : integration.conflictResolution} may still write the Freshworks status`,
+            cleared: 'flag cleared only'
+          }[decision]
+        }));
         if (!skipRecoveryStatus && !movedInJira && targetJiraStatus && targetJiraStatus !== postCreateAttemptedStatus) {
+          tracePath('finish');
           resumedTransition = await moveJiraStatus(targetJiraStatus);
           recordJiraWrite(link, integration, {}, undefined, targetJiraStatus, await readBackJiraIssue(jiraClient, link.jiraIssueKey), true);
           // The status block below must not transition a second time.
@@ -790,19 +925,38 @@ export async function handleFreshEvent(ctx: SyncHandlerContext, event: FreshSync
           if (link.metadata.pendingJiraTransition.toLowerCase() !== targetJiraStatus.toLowerCase()) {
             // The Freshworks status changed after the path stopped: a change of its own, for the conflict policy to weigh.
             freshStatusChangedSincePath = true;
+            tracePath('freshChanged');
           } else if (integration.conflictResolution === 'LAST_WINS' && event.triggerSource !== 'MANUAL') {
             // The ticket still maps to the status the path was writing, so the Jira move came later: under LAST_WINS
             // it wins, even when another, newer Freshworks edit lets this run update Jira. The status block below must
             // not move the issue back; the next Jira -> Freshworks run copies the Jira status. FRESH_WINS and a manual
             // push from Freshworks still write the Freshworks status.
+            tracePath('jiraWins');
             postCreateAttemptedStatus = targetJiraStatus;
+          } else {
+            tracePath('policy');
           }
+        } else {
+          tracePath('cleared');
         }
         link.metadata = { ...link.metadata, pendingJiraTransition: undefined };
         ctx.db.saveSyncLink(link);
       }
       if (!suppressFieldSync) {
         const prevFreshSnapshot = link.metadata?.freshSnapshot;
+        // The fields of the decision line the write does not show, and why, collected only inside a trace session.
+        const decision = currentTrace()
+          ? { unchanged: [] as string[], excluded: [] as Array<{ field: string; reason: string }>, added: [] as Array<{ field: string; reason: string }> }
+          : undefined;
+        const traceExcluded = (field: string, reason: string, data?: Record<string, unknown>) => withTrace(trace => {
+          trace.debug(`Excluded from the update: ${field}`, { reason, ...data });
+          decision?.excluded.push({ field, reason });
+        });
+        withTrace(() => {
+          for (const key of storedPendingJiraFields) {
+            if (!pendingJiraFields.includes(key)) traceExcluded(key, 'pending from an earlier run, but no longer mapped from Freshworks on update');
+          }
+        });
         const fieldsToUpdate: Record<string, any> = {};
         let descToUpdate: string | undefined = undefined;
         let statusUpdated = false;
@@ -814,14 +968,18 @@ export async function handleFreshEvent(ctx: SyncHandlerContext, event: FreshSync
 
         if (!prevFreshSnapshot) {
           // Full sync baseline fallback
+          currentTrace()?.info('No Freshworks baseline on the link: every mapped field is written');
           Object.assign(fieldsToUpdate, mappedCustomFields.custom || {});
           if (summary !== undefined) fieldsToUpdate.summary = summary;
           if (targetJiraPriority !== undefined) fieldsToUpdate.priority = targetJiraPriority;
           if (targetJiraAssignee !== undefined) fieldsToUpdate.assignee = targetJiraAssignee;
           descToUpdate = description;
 
-          if (!skipRecoveryStatus && targetJiraStatus && targetJiraStatus !== postCreateAttemptedStatus) {
+          const transitionSkip = jiraTransitionSkip(skipRecoveryStatus, true, targetJiraStatus, postCreateAttemptedStatus);
+          if (transitionSkip === undefined && targetJiraStatus) {
             statusUpdated = await moveJiraStatus(targetJiraStatus);
+          } else if (transitionSkip !== undefined) {
+            traceNoJiraTransition(transitionSkip, rawStatus, targetJiraStatus);
           }
         } else {
           // Property-by-property comparison (JiraArtifactsComparator pattern)
@@ -830,11 +988,49 @@ export async function handleFreshEvent(ctx: SyncHandlerContext, event: FreshSync
             const previous = Object.hasOwn(prevFreshSnapshot.customFields || {}, key) ? prevFreshSnapshot.customFields![key] : (key === 'subject' || key === 'title' ? prevFreshSnapshot.summary : key === 'description' ? normalizeDescription(prevFreshSnapshot.description) : undefined);
             return JSON.stringify(previous) !== JSON.stringify(currentFreshSnapshot.customFields?.[key]);
           };
-          const subjectChanged = event.forceFieldSync || pendingJiraFields.includes('summary') || (summaryMapping ? mappingSourceChanged(summaryMapping) || freshMappingChanged(summaryMapping.jiraField) : prevFreshSnapshot.summary !== currentFreshSnapshot.summary);
-          const descChanged = event.forceFieldSync || (descriptionMapping ? mappingSourceChanged(descriptionMapping) || freshMappingChanged(descriptionMapping.jiraField) : normalizeDescription(prevFreshSnapshot.description) !== descriptionState);
-          const statusChanged = event.forceFieldSync || freshStatusChangedSincePath || (statusMapping ? mappingSourceChanged(statusMapping) || freshMappingChanged(statusMapping.jiraField) : freshMappingChanged('@status') || prevFreshSnapshot.status !== currentFreshSnapshot.status);
-          const priorityChanged = event.forceFieldSync || pendingJiraFields.includes('priority') || (priorityMapping ? mappingSourceChanged(priorityMapping) || freshMappingChanged(priorityMapping.jiraField) : freshMappingChanged('@priority') || prevFreshSnapshot.priority !== currentFreshSnapshot.priority);
-          const assigneeChanged = event.forceFieldSync || pendingJiraFields.includes('assignee') || (assigneeMapping ? mappingSourceChanged(assigneeMapping) || freshMappingChanged(assigneeMapping.jiraField) : freshMappingChanged('@assignee') || prevFreshSnapshot.assignee !== currentFreshSnapshot.assignee);
+          /**
+           * Why a system field is written, or undefined: forced, a status changed since an unfinished path, a pending
+           * field, then a mapped field's source value and mapping signature, or an unmapped field's value-table signature
+           * (`@status`, …) and snapshot value, in this order.
+           */
+          const changeReason = (check: { pending?: string; sincePath?: boolean; mapping?: FieldMapping; signature?: string; valueChanged: () => boolean }): FieldChangeReason | undefined => {
+            if (event.forceFieldSync) return 'forced';
+            if (check.sincePath) return 'Freshworks status changed since the path stopped';
+            if (check.pending !== undefined && pendingJiraFields.includes(check.pending)) return 'pending field';
+            if (check.mapping) {
+              if (mappingSourceChanged(check.mapping)) return 'value changed';
+              return freshMappingChanged(check.mapping.jiraField) ? 'mapping changed' : undefined;
+            }
+            if (check.signature !== undefined && freshMappingChanged(check.signature)) return 'mapping changed';
+            return check.valueChanged() ? 'value changed' : undefined;
+          };
+          const subjectWhy = changeReason({ pending: 'summary', mapping: summaryMapping, valueChanged: () => prevFreshSnapshot.summary !== currentFreshSnapshot.summary });
+          const descWhy = changeReason({ mapping: descriptionMapping, valueChanged: () => normalizeDescription(prevFreshSnapshot.description) !== descriptionState });
+          const statusWhy = changeReason({ sincePath: freshStatusChangedSincePath, mapping: statusMapping, signature: '@status', valueChanged: () => prevFreshSnapshot.status !== currentFreshSnapshot.status });
+          const priorityWhy = changeReason({ pending: 'priority', mapping: priorityMapping, signature: '@priority', valueChanged: () => prevFreshSnapshot.priority !== currentFreshSnapshot.priority });
+          const assigneeWhy = changeReason({ pending: 'assignee', mapping: assigneeMapping, signature: '@assignee', valueChanged: () => prevFreshSnapshot.assignee !== currentFreshSnapshot.assignee });
+          const subjectChanged = subjectWhy !== undefined;
+          const descChanged = descWhy !== undefined;
+          const statusChanged = statusWhy !== undefined;
+          const priorityChanged = priorityWhy !== undefined;
+          const assigneeChanged = assigneeWhy !== undefined;
+          withTrace(trace => {
+            const values = (mapping: FieldMapping | undefined, field: 'summary' | 'status' | 'priority' | 'assignee') => {
+              if (!mapping) return { previous: traceValue(prevFreshSnapshot[field]), current: traceValue(currentFreshSnapshot[field]) };
+              const name = traceFieldName(mapping.freshField, [mapping]);
+              return { freshField: mapping.freshField, previous: traceFieldValue(name, prevFreshSnapshot.customFields?.[mapping.freshField]), current: traceFieldValue(name, currentFreshSnapshot.customFields?.[mapping.freshField]) };
+            };
+            const detected: Array<[string, FieldChangeReason | undefined, () => Record<string, unknown>]> = [
+              ['summary', subjectWhy, () => values(summaryMapping, 'summary')],
+              ['description', descWhy, () => descriptionMapping
+                ? { freshField: descriptionMapping.freshField, ...describeTextDifference(String(prevFreshSnapshot.customFields?.[descriptionMapping.freshField] ?? ''), String(currentFreshSnapshot.customFields?.[descriptionMapping.freshField] ?? '')) }
+                : { ...describeTextDifference(normalizeDescription(prevFreshSnapshot.description), descriptionState) }],
+              ['status', statusWhy, () => values(statusMapping, 'status')],
+              ['priority', priorityWhy, () => values(priorityMapping, 'priority')],
+              ['assignee', assigneeWhy, () => values(assigneeMapping, 'assignee')]
+            ];
+            for (const [field, why, data] of detected) if (why !== undefined) trace.debug(`Change detection: ${field} changed`, { ...data(), why });
+          });
 
           if (subjectChanged && summary !== undefined) {
             fieldsToUpdate.summary = summary;
@@ -848,23 +1044,51 @@ export async function handleFreshEvent(ctx: SyncHandlerContext, event: FreshSync
           if (assigneeChanged && targetJiraAssignee !== undefined) {
             fieldsToUpdate.assignee = targetJiraAssignee;
           }
-          if (!skipRecoveryStatus && statusChanged && targetJiraStatus && targetJiraStatus !== postCreateAttemptedStatus) {
+          const transitionSkip = jiraTransitionSkip(skipRecoveryStatus, statusChanged, targetJiraStatus, postCreateAttemptedStatus);
+          if (transitionSkip === undefined && targetJiraStatus) {
             statusUpdated = await moveJiraStatus(targetJiraStatus);
+          } else if (transitionSkip !== undefined) {
+            traceNoJiraTransition(transitionSkip, rawStatus, targetJiraStatus);
           }
+          withTrace(() => {
+            const outcomes: Array<[string, FieldChangeReason | undefined, boolean]> = [
+              ['summary', subjectWhy, Object.hasOwn(fieldsToUpdate, 'summary')], ['description', descWhy, descToUpdate !== undefined],
+              ['priority', priorityWhy, Object.hasOwn(fieldsToUpdate, 'priority')], ['assignee', assigneeWhy, Object.hasOwn(fieldsToUpdate, 'assignee')]
+            ];
+            for (const [field, why, written] of outcomes) {
+              if (why === undefined) decision?.unchanged.push(field);
+              else if (!written) traceExcluded(field, 'changed, but no value is mapped for it');
+            }
+          });
 
           // Custom fields diffing
           if (mappedCustomFields.custom && Object.keys(mappedCustomFields.custom).length > 0) {
             for (const [jiraKey, jiraVal] of Object.entries(mappedCustomFields.custom)) {
               const mapping = findPreferredFieldMapping(integration.fieldMappings, 'FRESH_TO_JIRA', false, m => m.jiraField.replace(/^fields\./, '') === jiraKey);
               const freshFieldKey = mapping?.freshField;
-              if (
-                event.forceFieldSync || pendingJiraFields.includes(jiraKey) || (mapping && freshMappingChanged(mapping.jiraField)) || !freshFieldKey ||
-                (mapping && isLabelTagMapping(mapping) && freshMappingChanged('@labelTagFilter')) ||
-                JSON.stringify(prevFreshSnapshot.customFields?.[freshFieldKey]) !==
-                  JSON.stringify(currentFreshSnapshot.customFields?.[freshFieldKey])
-              ) {
+              // Why the field is written, or undefined: the first of these that holds, in this order.
+              const why: FieldChangeReason | 'no Freshworks source field' | undefined =
+                event.forceFieldSync ? 'forced'
+                  : pendingJiraFields.includes(jiraKey) ? 'pending field'
+                    : (mapping && freshMappingChanged(mapping.jiraField)) ? 'mapping changed'
+                      : !freshFieldKey ? 'no Freshworks source field'
+                        : (mapping && isLabelTagMapping(mapping) && freshMappingChanged('@labelTagFilter')) ? 'mapping changed'
+                          : JSON.stringify(prevFreshSnapshot.customFields?.[freshFieldKey]) !==
+                            JSON.stringify(currentFreshSnapshot.customFields?.[freshFieldKey]) ? 'value changed'
+                            : undefined;
+              if (why !== undefined) {
                 fieldsToUpdate[jiraKey] = jiraVal;
               }
+              withTrace(trace => {
+                if (why === undefined) decision?.unchanged.push(jiraKey);
+                else {
+                  const name = traceFieldName(freshFieldKey ?? jiraKey, mapping ? [mapping] : []);
+                  trace.debug(`Change detection: ${jiraKey} changed`, {
+                    freshField: freshFieldKey, previous: traceFieldValue(name, freshFieldKey ? prevFreshSnapshot.customFields?.[freshFieldKey] : undefined),
+                    current: traceFieldValue(name, freshFieldKey ? currentFreshSnapshot.customFields?.[freshFieldKey] : undefined), why, rule: 'JSON equality'
+                  });
+                }
+              });
             }
           }
         }
@@ -888,6 +1112,7 @@ export async function handleFreshEvent(ctx: SyncHandlerContext, event: FreshSync
           labelsAlreadyMatched = sameLabelTagSet(merged, target.fields?.labels);
           if (labelsAlreadyMatched) delete fieldsToUpdate.labels;
           else fieldsToUpdate.labels = merged;
+          if (labelsAlreadyMatched) withTrace(() => traceExcluded('labels', 'merging the tag changes into the Jira labels makes no difference', { labels: traceValue(target.fields?.labels) }));
         }
 
         if (statusUpdated) {
@@ -903,6 +1128,12 @@ export async function handleFreshEvent(ctx: SyncHandlerContext, event: FreshSync
             const issueData = targetJiraIssue ??= await jiraClient.getIssue(link.jiraIssueKey);
             if (!issueData?.fields?.[integration.jiraCustomFieldForTicketId]) {
               fieldsToUpdate[integration.jiraCustomFieldForTicketId] = String(ticketId);
+              const ticketIdField = integration.jiraCustomFieldForTicketId;
+              withTrace(trace => {
+                const reason = 'the Jira issue holds no Freshworks ticket id yet';
+                trace.debug(`Added to the update: ${ticketIdField}`, { reason, value: traceFieldValue(ticketIdField, String(ticketId)) });
+                decision?.added.push({ field: ticketIdField, reason });
+              });
             }
           } catch (error) { warnSwallowed('Reading Jira issue to check the ticket-id custom field', link.jiraIssueKey, error); }
         }
@@ -917,6 +1148,13 @@ export async function handleFreshEvent(ctx: SyncHandlerContext, event: FreshSync
           const shaped = shapeFreshToJiraFields(integration, Object.fromEntries(shapedKeys.map(key => [key, fieldsToUpdate[key]])), editMeta ?? undefined, freshClient.dateTimezone);
           for (const key of shapedKeys) delete fieldsToUpdate[key];
           Object.assign(fieldsToUpdate, shaped.fields);
+          withTrace(() => {
+            // A skip reason names the refused value: withheld for a field with a credential name (or mapped from one).
+            for (const skipped of shaped.skipped) {
+              traceExcluded(skipped.field, isSecretFieldName(traceFieldName(skipped.field, integration.fieldMappings))
+                ? 'the Jira field does not accept the value ([redacted])' : skipped.reason);
+            }
+          });
           logShaping = () => logJiraFieldShaping(ctx, event, integration.id, link!.jiraIssueKey, ticketId, 'UPDATE_ISSUE', shaped.skipped, editMeta, shaped.fields);
         }
 
@@ -926,6 +1164,17 @@ export async function handleFreshEvent(ctx: SyncHandlerContext, event: FreshSync
           : { validFields: {}, droppedFields: [] as string[] };
 
         if (droppedFields.length > 0) {
+          withTrace(trace => {
+            // A dropped field is stored as pending and sent again by every later run: only a newly dropped one is a WARN
+            // (which keeps every DEBUG line of the run), one already pending at the start of the run is INFO.
+            const kept = Object.keys(validFields);
+            const newlyDropped = droppedFields.filter(field => !storedPendingJiraFields.includes(field));
+            const stillDropped = droppedFields.filter(field => storedPendingJiraFields.includes(field));
+            if (newlyDropped.length) trace.warn(`Jira edit screen validation dropped fields not on the screen: [${newlyDropped.join(', ')}]`, { dropped: newlyDropped, kept });
+            if (stillDropped.length) trace.info(`Jira edit screen validation still drops fields pending from an earlier run: [${stillDropped.join(', ')}]`, { dropped: stillDropped, kept });
+            decision?.excluded.push(...newlyDropped.map(field => ({ field, reason: 'not on the Jira edit screen' })),
+              ...stillDropped.map(field => ({ field, reason: 'still not on the Jira edit screen (pending from an earlier run)' })));
+          });
           ctx.db.addLog({
             id: crypto.randomUUID(),
             integrationId: integration.id,
@@ -939,6 +1188,8 @@ export async function handleFreshEvent(ctx: SyncHandlerContext, event: FreshSync
         }
 
         let descReadTarget: JiraIssue | undefined;
+        // For the decision line: a description the change detection chose that this run then finds already in Jira.
+        const descriptionChosen = descToUpdate !== undefined;
         if (descToUpdate !== undefined) {
           const target = descReadTarget = targetJiraIssue ?? await jiraClient.getIssue(link.jiraIssueKey);
           const expected = adfToHtml(descriptionToAdf(descToUpdate));
@@ -988,13 +1239,26 @@ export async function handleFreshEvent(ctx: SyncHandlerContext, event: FreshSync
           }
         }
         const updatedFields = [...Object.keys(validFields), ...(descToUpdate !== undefined ? ['description'] : [])];
+        withTrace(trace => {
+          const unchanged = [...(decision?.unchanged ?? []), ...(descriptionChosen && descToUpdate === undefined ? ['description'] : [])];
+          const excluded = decision?.excluded ?? [];
+          const added = decision?.added ?? [];
+          trace.info(`Field update decision: write [${updatedFields.join(', ')}], unchanged [${unchanged.join(', ')}], excluded [${excluded.map(entry => entry.field).join(', ')}]`,
+            { baseline: Boolean(prevFreshSnapshot), write: updatedFields, unchanged, excluded, ...(added.length ? { added } : {}) });
+          if (unchanged.length) trace.count('fields.unchanged', unchanged.length);
+          if (excluded.length) trace.count('fields.skipped', excluded.length);
+        });
         let observed: JiraIssue | undefined;
         const previousJiraFields = link.metadata?.jiraSnapshot?.customFields;
         if (updatedFields.length > 0) {
           const updateTrace = currentTrace();
-          if (updateTrace) updateTrace.info(`Updating Jira issue ${link.jiraIssueKey}`, { fields: validFields, description: descriptionAdf ?? descToUpdate });
+          if (updateTrace) updateTrace.info(`Updating Jira issue ${link.jiraIssueKey}`, { fields: redactMappedSecretFields(validFields, integration.fieldMappings), description: descriptionAdf ?? descToUpdate });
           await jiraClient.updateIssue(link.jiraIssueKey, validFields, descriptionAdf ?? descToUpdate);
-          if (updateTrace) updateTrace.info(`Updated Jira issue ${link.jiraIssueKey}`, { fields: updatedFields });
+          if (updateTrace) {
+            updateTrace.info(`Updated Jira issue ${link.jiraIssueKey}`, { fields: updatedFields });
+            // Counted once the write resolved: a rejected write reports no written fields.
+            updateTrace.count('fields.written', updatedFields.length);
+          }
           observed = await readBackJiraIssue(jiraClient, link.jiraIssueKey);
           recordJiraWrite(link, integration, validFields, descriptionAdf ?? descToUpdate, undefined, observed, true);
         }
@@ -1047,6 +1311,7 @@ export async function handleFreshEvent(ctx: SyncHandlerContext, event: FreshSync
           }
         }
 
+        currentTrace()?.phase('link');
         link.metadata = {
           ...(link.metadata || {}),
           pendingCreationRecovery: explicitRecoveryResume && droppedFields.length ? link.metadata?.pendingCreationRecovery : undefined,

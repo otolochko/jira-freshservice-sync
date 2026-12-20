@@ -426,3 +426,57 @@ test('a header split over lines in a message or reason is redacted after flatten
   assert.equal(typeof big.data, 'object', 'tighter caps, not a slice of serialized JSON');
   assert.ok(JSON.stringify(big.data).length <= TRACE_LINE_DATA_MAX);
 });
+
+test('the summary line counts, times the phases and always survives the size budget and the quiet rule', async () => {
+  const { traces, sink } = collector();
+  await runTraced(sink, RUN, async session => {
+    session?.phase('read');
+    session?.count('http.jira.2xx', 2);
+    session?.count('http.fresh.4xx');
+    session?.count('fields.written', 3);
+    session?.count('fields.skipped');
+    session?.noteSyncLog({ action: 'UPDATE_TICKET', status: 'SKIPPED', message: 'nothing' });
+    session?.phase('mapping');
+    session?.phase('read');
+    // Far past the head and tail budgets: the summary is still the last line.
+    for (let i = 0; i < 300; i++) session?.debug(`line ${i}`, 'x'.repeat(8000));
+    session?.hint('NO_CHANGE', 'nothing to do');
+  });
+  const [trace] = traces;
+  const lines = linesOf(trace);
+  assert.equal(trace.outcome, 'NO_CHANGE');
+  assert.ok(lines.every(l => l.level !== 'DEBUG'), 'the quiet rule dropped the phase markers and the DEBUG lines');
+  const summary = lines[lines.length - 1];
+  assert.equal(summary.level, 'INFO');
+  assert.match(summary.msg, /^Summary: HTTP 3 \(jira 2xx 2, fresh 4xx 1\); fields written 3, skipped 1; sync logs: UPDATE_TICKET SKIPPED 1; \d+ ms \(read \d+, mapping \d+\)$/);
+  const data = summary.data as { durationMs: number; counters: Record<string, number>; phasesMs: Record<string, number> };
+  assert.deepEqual(data.counters, { 'http.jira.2xx': 2, 'http.fresh.4xx': 1, 'fields.written': 3, 'fields.skipped': 1, 'syncLogs.UPDATE_TICKET SKIPPED': 1 });
+  assert.deepEqual(Object.keys(data.phasesMs), ['read', 'mapping']);
+  assert.ok(data.durationMs >= 0);
+});
+
+test('a phase marker is a DEBUG line naming the previous phase; a remote write is counted; no counters, no summary', async () => {
+  const { traces, sink } = collector();
+  await runTraced(sink, RUN, async session => {
+    session?.phase('read');
+    session?.phase('write');
+    session?.noteRemoteWrite();
+  });
+  await runTraced(sink, RUN, async session => { session?.info('only a line'); });
+  const lines = linesOf(traces[0]);
+  const write = lines.find(l => l.msg === 'Phase: write');
+  assert.equal(write?.level, 'DEBUG');
+  assert.equal((write?.data as { previous: string }).previous, 'read');
+  assert.match(lines[lines.length - 1].msg, /^Summary: remote writes 1; \d+ ms \(read \d+, write \d+\)$/);
+  assert.deepEqual(msgs(traces[1]), ['only a line']);
+});
+
+test('count and phase after the flush do nothing and never throw', async () => {
+  const { traces, sink } = collector();
+  let kept: TraceSession | undefined;
+  await runTraced(sink, RUN, async session => { kept = session; });
+  kept?.count('late');
+  kept?.phase('late');
+  assert.equal(traces.length, 1);
+  assert.equal(traces[0].lineCount, 0);
+});

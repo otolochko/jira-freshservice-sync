@@ -284,9 +284,16 @@ export class FreshClient {
       const res = await this.client.get('/api/v2/agents', { params: { email } });
       const list: any[] = res.data?.agents || (Array.isArray(res.data) ? res.data : []);
       // Never trust the server-side filter: assigning the wrong agent is worse than none.
-      return list.find(a => String(a?.email ?? a?.contact?.email ?? '').trim().toLowerCase() === wanted) ?? null;
+      const agent = list.find(a => String(a?.email ?? a?.contact?.email ?? '').trim().toLowerCase() === wanted) ?? null;
+      currentTrace()?.debug(agent ? `Freshworks agent lookup by e-mail: agent ${String(agent.id)}` : `Freshworks agent lookup by e-mail: no agent matches (${list.length} returned)`,
+        { email, agentId: agent?.id ?? null, returned: list.length });
+      return agent;
     } catch (err: any) {
-      if (err?.response?.status === 400 || isMissingOrForbidden(err)) return null;
+      if (err?.response?.status === 400 || isMissingOrForbidden(err)) {
+        // The HTTP layer already wrote the failed call as WARN.
+        currentTrace()?.info(`Freshworks agent lookup by e-mail answered HTTP ${String(err.response.status)}: treated as no agent`, { email });
+        return null;
+      }
       // Auth, rate-limit, 5xx and network errors must propagate so the queue retries instead of dropping the assignee.
       throw err;
     }

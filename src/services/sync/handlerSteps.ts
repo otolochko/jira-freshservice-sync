@@ -2,7 +2,7 @@ import crypto from 'node:crypto';
 import type { AppDatabase, SameSiteHolder } from '../../db/database.js';
 import type { JiraClient } from '../jira/jiraClient.js';
 import type { FreshClient } from '../freshservice/freshClient.js';
-import type { FreshTicket, IntegrationRule, JiraIssue, SyncEvent, SyncLink } from '../../types/index.js';
+import type { FieldMapping, FreshTicket, IntegrationRule, JiraIssue, SyncEvent, SyncLink } from '../../types/index.js';
 import { adfToText, stripCreationMarkersAdf, stripCreationMarkersHtml } from '../jira/adfHelper.js';
 import { warnSwallowed, type SyncHandlerContext } from './handlerContext.js';
 import { InlineImageService } from './inlineImageService.js';
@@ -10,7 +10,8 @@ import { isWithinSchedule, ScheduleDeferredError } from './scheduleHelper.js';
 import { classifyFreshField } from './fieldMapping.js';
 import { recordFreshWrite, recordJiraWrite } from './linkSnapshots.js';
 import { classifySyncError, type ErrorClassification } from '../queue/errorClassifier.js';
-import { currentTrace } from '../trace/traceContext.js';
+import { currentTrace, type TraceSession } from '../trace/traceContext.js';
+import { describeTextDifference, traceFieldName, traceFieldValue } from '../trace/traceValues.js';
 
 /** Steps that are identical in the Jira → Freshworks and Freshworks → Jira event handlers. */
 
@@ -107,6 +108,31 @@ export function traceRunFailure(classification: ErrorClassification): void {
     category: classification.category, sanitizedMessage: classification.sanitizedMessage,
     isTransient: classification.isTransient, isFatal: classification.isFatal
   });
+}
+
+/**
+ * Runs trace-only code when the execution has a trace session (Project Pitfalls §48): `build` writes decision lines and
+ * may call pure helpers on stored or remote values (comparisons, renderings), and a throw from it is swallowed, so a
+ * decision line never fails or changes a run. Nothing runs without a session.
+ */
+export function traceDetail(build: (trace: TraceSession) => void): void {
+  const trace = currentTrace();
+  if (!trace) return;
+  try { build(trace); } catch { /* a trace line never fails the run */ }
+}
+
+/**
+ * One field difference as a decision line shows it (LAST_WINS, change detection): compact values, and two texts of a
+ * description by their hashes and first differing offset instead of both bodies. The values of a field whose name, or
+ * the other side of a field mapping in `mappings` that names it, is a credential name show as `[redacted]`
+ * (`traceFieldName`, `traceFieldValue`); a description is never one. Call only inside a trace guard.
+ */
+export function traceFieldDifference(field: string, previous: unknown, current: unknown, mappings?: readonly FieldMapping[]): Record<string, unknown> {
+  if (/(?:^|\.)description$/.test(field) && typeof previous === 'string' && typeof current === 'string') {
+    return { field, difference: describeTextDifference(previous, current) };
+  }
+  const name = traceFieldName(field, mappings);
+  return { field, previous: traceFieldValue(name, previous), current: traceFieldValue(name, current) };
 }
 
 /** Who holds a record through another connection to the same site, and what to do about it (Project Pitfalls §18). */

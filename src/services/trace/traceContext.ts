@@ -155,6 +155,10 @@ export class TraceSession {
   private attempt: number | null = null;
   private wroteRemote = false;
   private alerted = false;
+  /** Counters of the final summary line (`count`), in first-use order. */
+  private counters = new Map<string, number>();
+  /** Phases of the execution (`phase`): each lasts until the next one or the flush. */
+  private phases: Array<{ name: string; start: number }> = [];
 
   constructor(private readonly sink: TraceSink, meta: TraceMeta) {
     this.meta = { ...meta };
@@ -216,7 +220,39 @@ export class TraceSession {
 
   /** A write to Jira or Freshworks succeeded: the execution's DEBUG lines are kept whatever its outcome. */
   noteRemoteWrite(): void {
-    if (!this.closed) this.wroteRemote = true;
+    if (this.closed) return;
+    this.wroteRemote = true;
+    this.count('remoteWrites');
+  }
+
+  /**
+   * Adds `n` to a counter of the summary line written at the flush, which always survives the size budget. Keys are
+   * dotted, grouped by their first segment in the summary text: `http.jira.2xx`, `remoteWrites`, `fields.written`,
+   * `syncLogs.UPDATE_TICKET SUCCESS`.
+   */
+  count(key: string, n = 1): void {
+    if (this.closed) return;
+    try {
+      this.counters.set(key, (this.counters.get(key) ?? 0) + n);
+    } catch (error) {
+      warnOnce('trace count failed', error);
+    }
+  }
+
+  /**
+   * Starts a phase of the execution (read, rule, filters, baseline, mapping, write, link, comments, attachments, images,
+   * subtasks): a DEBUG marker now, and the time spent in each phase (summed when a name repeats) in the summary line.
+   */
+  phase(name: string): void {
+    if (this.closed) return;
+    try {
+      const now = Date.now();
+      const previous = this.phases[this.phases.length - 1];
+      this.phases.push({ name, start: now });
+      this.line('DEBUG', `Phase: ${name}`, { atMs: now - this.startedAt, ...(previous ? { previous: previous.name, previousMs: now - previous.start } : {}) });
+    } catch (error) {
+      warnOnce('trace phase failed', error);
+    }
   }
 
   /**
@@ -231,6 +267,7 @@ export class TraceSession {
       }
       const level: TraceLevel = entry.status === 'FAILED' ? 'ERROR' : 'INFO';
       if (entry.status === 'FAILED') this.failed = true;
+      this.count(`syncLogs.${entry.action} ${entry.status}`);
       const data = entry.error !== undefined || entry.payload !== undefined ? { error: entry.error, payload: entry.payload } : undefined;
       this.line(level, `[sync log] ${entry.action} ${entry.status}: ${entry.message}`, data);
     } catch (error) {
@@ -297,6 +334,10 @@ export class TraceSession {
       if (this.dropped > 0) lines.push(this.marker('WARN', `${this.dropped} lines dropped: the trace exceeded its size budget`, this.markerSeq));
       lines.push(...afterHead);
       if (omitted > 0) lines.push(this.marker('INFO', `${omitted} DEBUG lines omitted: the execution changed nothing`));
+      // Written here, after the budget and the quiet rule, so it is always the last line.
+      let summary: BufferedLine | undefined;
+      try { summary = this.summaryLine(); } catch (error) { warnOnce('trace summary failed', error); }
+      if (summary) lines.push(summary);
       const body = `[${lines.map(l => l.text).join(',')}]`;
       const records = new Set(this.records);
       if (this.meta.jiraKey) records.add(this.meta.jiraKey);
@@ -336,11 +377,44 @@ export class TraceSession {
       this.tail = [];
       this.middle = [];
       this.records = new Set();
+      this.counters = new Map();
+      this.phases = [];
     }
   }
 
   private marker(level: TraceLevel, msg: string, seq = ++this.seq): BufferedLine {
     return { level, text: `{"seq":${seq},"t":${Date.now()},"level":"${level}","msg":${JSON.stringify(msg)}}` };
+  }
+
+  /**
+   * The INFO summary of the execution from its counters and phases, or undefined when it has neither. Built at the
+   * flush, so neither the size budget nor the quiet rule drops it.
+   */
+  private summaryLine(): BufferedLine | undefined {
+    if (!this.counters.size && !this.phases.length) return undefined;
+    const now = Date.now();
+    const phasesMs: Record<string, number> = {};
+    this.phases.forEach((phase, index) => {
+      const end = this.phases[index + 1]?.start ?? now;
+      phasesMs[phase.name] = (phasesMs[phase.name] ?? 0) + (end - phase.start);
+    });
+    const groups = new Map<string, string[]>();
+    for (const [key, value] of this.counters) {
+      const dot = key.indexOf('.');
+      const group = dot < 0 ? key : key.slice(0, dot);
+      const part = dot < 0 ? '' : key.slice(dot + 1).replace(/\./g, ' ');
+      groups.set(group, [...(groups.get(group) ?? []), part ? `${part} ${value}` : String(value)]);
+    }
+    const parts = [...groups].map(([group, items]) => {
+      if (group === 'http') return `HTTP ${[...this.counters].filter(([key]) => key.startsWith('http.')).reduce((sum, [, value]) => sum + value, 0)} (${items.join(', ')})`;
+      if (group === 'remoteWrites') return `remote writes ${items.join(', ')}`;
+      if (group === 'syncLogs') return `sync logs: ${items.join(', ')}`;
+      return `${group} ${items.join(', ')}`;
+    });
+    const phaseText = Object.entries(phasesMs).map(([name, ms]) => `${name} ${ms}`).join(', ');
+    const msg = `Summary: ${[...parts, `${now - this.startedAt} ms${phaseText ? ` (${phaseText})` : ''}`].join('; ')}`;
+    const json = serializeData({ durationMs: now - this.startedAt, counters: Object.fromEntries(this.counters), ...(this.phases.length ? { phasesMs } : {}) });
+    return { level: 'INFO', text: `{"seq":${++this.seq},"t":${now},"level":"INFO","msg":${JSON.stringify(oneLine(sanitizeTraceText(msg), TRACE_MSG_MAX))}${json === undefined ? '' : `,"data":${json}`}}` };
   }
 }
 
