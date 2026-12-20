@@ -530,3 +530,18 @@ test('a traced run writes the same Jira payloads, link rows and sync log message
   }
   assert.equal(outcomes[0], outcomes[1]);
 });
+
+test('a skipped Freshworks job masks fields of the link owner without changing the source ticket', async () => {
+  const f = scenario({ fieldMappings: [{ jiraField: 'temporary_password', freshField: 'cf_private', direction: 'FRESH_TO_JIRA' }] });
+  try {
+    await f.untraced();
+    const id = crypto.randomUUID();
+    f.s.db.saveIntegration({ ...f.s.rule, ...f.s.ids, id, slug: 'other', fieldMappings: [] });
+    const ticket = { ...f.s.ticket, custom_fields: { cf_private: 'HiddenOwner' } };
+    const trace = await f.traced({ integrationId: id, ticket });
+    assert.equal(trace.outcome, 'SKIPPED');
+    assert.match(trace.reason!, /already linked/);
+    assert.equal(dataOf(lineOf(trace, 'Source record as read')).ticket.custom_fields.cf_private, '[redacted]');
+    assert.equal(ticket.custom_fields.cf_private, 'HiddenOwner');
+  } finally { f.s.db.close(); }
+});

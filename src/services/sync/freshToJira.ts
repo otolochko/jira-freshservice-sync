@@ -155,9 +155,8 @@ export async function handleFreshEvent(ctx: SyncHandlerContext, event: FreshSync
     ticket = await freshClient.getTicket(ticketId);
     fetchedTicket = true;
   }
-  traceFreshSource(ticket, fetchedTicket, ruleMappingsForTrace(ctx, event.integrationId));
-
   const existingLink = ctx.db.getSyncLinkByFreshId(freshConnectionId, ticketId);
+  traceFreshSource(ticket, fetchedTicket, ruleMappingsForTrace(ctx, event.integrationId, existingLink?.integrationId));
   const lockKey = existingLink ? `link:${existingLink.id}` : `fresh:${freshConnectionId}:${ticketId}`;
   acquireRecordLocks(ctx, [lockKey], readMark);
 

@@ -46,13 +46,17 @@ export function traceHandlerStart(event: SyncEvent, direction: 'JIRA_TO_FRESH' |
   trace.info(`Handling ${label}`, { triggerSource: event.triggerSource, direction });
 }
 
-/**
- * The field mappings of a rule, read lazily for the secret-value registration of a trace (only inside a session);
- * undefined without a rule id or when the rule cannot be read. Never throws.
- */
-export function ruleMappingsForTrace(ctx: { db: { getIntegration(id: string): IntegrationRule | null } }, integrationId: string | undefined): () => readonly FieldMapping[] | undefined {
+/** Read both rules lazily: even a skipped overlapping job keeps its source dump. */
+export function ruleMappingsForTrace(ctx: Pick<SyncHandlerContext, 'db'>, ...ids: (string | undefined)[]): () => FieldMapping[] {
   return () => {
-    try { return integrationId ? ctx.db.getIntegration(integrationId)?.fieldMappings : undefined; } catch { return undefined; }
+    const mappings: FieldMapping[] = [];
+    for (const id of new Set(ids)) {
+      if (!id) continue;
+      try {
+        for (const mapping of ctx.db.getIntegration(id)?.fieldMappings ?? []) mappings.push(mapping);
+      } catch { /* an unreadable rule must not hide another rule's mappings */ }
+    }
+    return mappings;
   };
 }
 
@@ -61,9 +65,10 @@ export function ruleMappingsForTrace(ctx: { db: { getIntegration(id: string): In
  * the run's rule pairs with one (`traceFieldName`: aliases, prefixes, paths and case aside), so every later line
  * redacts them wherever it repeats them (`TraceSession.addSecretValues`, Project Pitfalls §48). `record` is a Jira
  * issue's fields, a Freshworks ticket or a link snapshot; its `custom_fields` / `customFields` are walked too.
- * `mappings` is read lazily, only here, inside the session. Never throws.
+ * For a source dump, mask the complete field on a private copy too. A numeric PIN, short string or ADF document
+ * must not depend on substring matching. Snapshots only register values and are never modified.
  */
-function registerSecretValues(trace: TraceSession, record: Record<string, unknown> | undefined, mappings?: () => readonly FieldMapping[] | undefined): void {
+function registerSecretValues(trace: TraceSession, record: Record<string, unknown> | undefined, mappings: (() => readonly FieldMapping[] | undefined) | undefined, maskCopy = false): void {
   try {
     if (!record || typeof record !== 'object') return;
     let fieldMappings: readonly FieldMapping[] | undefined;
@@ -71,10 +76,15 @@ function registerSecretValues(trace: TraceSession, record: Record<string, unknow
     const visit = (entries: Record<string, unknown>, prefix: string) => {
       for (const [key, value] of Object.entries(entries)) {
         if ((key === 'custom_fields' || key === 'customFields') && value && typeof value === 'object' && !Array.isArray(value)) {
-          visit(value as Record<string, unknown>, `${key}.`);
+          const nested = (maskCopy ? { ...value } : value) as Record<string, unknown>;
+          if (maskCopy) entries[key] = nested;
+          visit(nested, `${key}.`);
           continue;
         }
-        if (isSecretFieldName(traceFieldName(`${prefix}${key}`, fieldMappings))) trace.addSecretValues(value);
+        if (isSecretFieldName(traceFieldName(`${prefix}${key}`, fieldMappings))) {
+          trace.addSecretValues(value);
+          if (maskCopy) entries[key] = '[redacted]';
+        }
       }
     };
     visit(record, '');
@@ -88,11 +98,11 @@ function registerSecretValues(trace: TraceSession, record: Record<string, unknow
 export function traceJiraSource(issue: JiraIssue, fetched: boolean, mappings?: () => readonly FieldMapping[] | undefined): void {
   const trace = currentTrace();
   if (!trace) return;
-  registerSecretValues(trace, issue.fields, mappings);
   const fields: Record<string, unknown> = {};
   for (const [key, value] of Object.entries(issue.fields ?? {})) {
     if (!TRACE_SKIPPED_ISSUE_KEYS.has(key) && !isEmptyTraceValue(value)) fields[key] = value;
   }
+  registerSecretValues(trace, fields, mappings, true);
   const allNames = issue.names;
   let names: Record<string, unknown> | undefined;
   if (allNames && typeof allNames === 'object') {
@@ -108,11 +118,12 @@ export function traceJiraSource(issue: JiraIssue, fetched: boolean, mappings?: (
 export function traceFreshSource(ticket: FreshTicket, fetched: boolean, mappings?: () => readonly FieldMapping[] | undefined): void {
   const trace = currentTrace();
   if (!trace) return;
-  registerSecretValues(trace, ticket as unknown as Record<string, unknown>, mappings);
   const attachments = Array.isArray(ticket.attachments)
     ? ticket.attachments.map(a => ({ id: a?.id, name: a?.name ?? a?.file_name, size: a?.size, content_type: a?.content_type }))
     : ticket.attachments;
-  trace.debug('Source record as read', { fetched, ticket: { ...ticket, ...(attachments !== undefined ? { attachments } : {}) } });
+  const source = { ...ticket, ...(attachments !== undefined ? { attachments } : {}) };
+  registerSecretValues(trace, source, mappings, true);
+  trace.debug('Source record as read', { fetched, ticket: source });
 }
 
 /**

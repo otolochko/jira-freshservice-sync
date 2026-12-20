@@ -111,6 +111,25 @@ export const TRACE_SECRET_VALUE_MIN = 4;
 /** At most this many secret values per session (a record holds a few). */
 const TRACE_SECRET_VALUES_MAX = 200;
 
+/** Jira may repeat rich text as ADF nodes in a request or as plain text in a message. Bound the trace-only walk. */
+function secretAdfText(doc: unknown): string[] {
+  const parts: string[] = [];
+  let remaining = 1000;
+  const visit = (node: unknown, level: number): void => {
+    if (--remaining < 0 || level > 32 || !node || typeof node !== 'object') return;
+    const { text, content } = node as Record<string, unknown>;
+    if (typeof text === 'string') parts.push(text);
+    if (Array.isArray(content)) {
+      for (const child of content) {
+        if (remaining <= 0) break;
+        visit(child, level + 1);
+      }
+    }
+  };
+  visit(doc, 0);
+  return parts.length > 1 ? [parts.join(''), ...parts] : parts;
+}
+
 /** Tighter caps tried in turn when a line's data does not fit `TRACE_LINE_DATA_MAX` with the default ones. */
 const TIGHTER_CAPS: readonly TraceDataCaps[] = [{ string: 1024, items: 20, keys: 50 }, { string: 256, items: 5, keys: 20 }];
 
@@ -249,13 +268,17 @@ export class TraceSession {
       const add = (item: unknown, depth: number): void => {
         if (this.secretValues.size >= TRACE_SECRET_VALUES_MAX || depth > 3 || item === null || item === undefined) return;
         if (typeof item === 'string' || typeof item === 'number') {
-          const text = String(item).trim();
+          // Match the representation used after URL and credential sanitization, before truncation.
+          const text = sanitizeTraceText(String(item).trim());
           if (text.length >= TRACE_SECRET_VALUE_MIN && text !== '[redacted]') this.secretValues.add(text);
           return;
         }
         if (Array.isArray(item)) { item.slice(0, 50).forEach(entry => add(entry, depth + 1)); return; }
         if (typeof item === 'object') {
           const record = item as Record<string, unknown>;
+          if (record.type === 'doc' && Array.isArray(record.content)) {
+            for (const text of secretAdfText(record)) add(text, depth + 1);
+          }
           add(record.value, depth + 1);
           add(record.name, depth + 1);
         }
@@ -334,7 +357,7 @@ export class TraceSession {
       const json = serializeData(data, redact);
       if (this.markerSeq === undefined && this.headBytes >= TRACE_HEAD_BUDGET) this.markerSeq = ++this.seq;
       const flat = oneLine(String(msg), Number.MAX_SAFE_INTEGER);
-      const text = `{"seq":${++this.seq},"t":${Date.now()},"level":"${level}","msg":${JSON.stringify(oneLine(sanitizeTraceText(redact ? redact(flat) : flat), TRACE_MSG_MAX))}${json === undefined ? '' : `,"data":${json}`}}`;
+      const text = `{"seq":${++this.seq},"t":${Date.now()},"level":"${level}","msg":${JSON.stringify(oneLine(this.redactSecrets(sanitizeTraceText(flat)), TRACE_MSG_MAX))}${json === undefined ? '' : `,"data":${json}`}}`;
       if (level === 'WARN' || level === 'ERROR') this.alerted = true;
       this.push({ text, level });
     } catch (error) {
@@ -411,7 +434,7 @@ export class TraceSession {
         outcome,
         // Flattened (not cut) first: a header name and its value on separate lines must meet before the sanitizer runs,
         // and a cut could leave half a credential unmatched.
-        reason: reason ? oneLine(sanitizeTraceText(this.redactSecrets(oneLine(reason, Number.MAX_SAFE_INTEGER))), 500) : null,
+        reason: reason ? oneLine(this.redactSecrets(sanitizeTraceText(oneLine(reason, Number.MAX_SAFE_INTEGER))), 500) : null,
         failed,
         startedAt: this.startedAt,
         durationMs: Date.now() - this.startedAt,

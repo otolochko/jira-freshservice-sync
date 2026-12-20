@@ -102,11 +102,11 @@ export async function handleJiraEvent(ctx: SyncHandlerContext, event: JiraSyncEv
     traceReturnedKey(event.issue?.key, issue.key);
   }
   if (!issue.fields) throw new Error(`Jira issue ${issue.key} has no fields`);
-  traceJiraSource(issue, fetchedIssue, ruleMappingsForTrace(ctx, event.integrationId));
 
   // Check if this is a SUBTASK
   if (issue.fields?.issuetype?.subtask === true && issue.fields?.parent?.key) {
     const parentLink = ctx.db.getSyncLinkByJiraKey(jiraConnectionId, issue.fields.parent.key);
+    traceJiraSource(issue, fetchedIssue, ruleMappingsForTrace(ctx, event.integrationId, parentLink?.integrationId, eventLink?.integrationId));
     const subtaskLock = parentLink ? `link:${parentLink.id}` : `jira:${jiraConnectionId}:${issue.fields.parent.key}`;
     acquireRecordLocks(ctx, [subtaskLock], readMark);
     try {
@@ -117,7 +117,6 @@ export async function handleJiraEvent(ctx: SyncHandlerContext, event: JiraSyncEv
   }
 
   const jiraKey = issue.key;
-  currentTrace()?.phase('rule');
   let existingLink = ctx.db.getSyncLinkByJiraKey(jiraConnectionId, jiraKey);
   if (!existingLink && issue.id) {
     existingLink = findExistingLinkByJiraId(ctx.db, jiraConnectionId, String(issue.id));
@@ -126,6 +125,8 @@ export async function handleJiraEvent(ctx: SyncHandlerContext, event: JiraSyncEv
       currentTrace()?.info(`Link found by the Jira issue id ${issue.id}, not by key ${jiraKey}`, { linkId: found.id, storedKey: found.jiraIssueKey });
     }
   }
+  traceJiraSource(issue, fetchedIssue, ruleMappingsForTrace(ctx, event.integrationId, existingLink?.integrationId));
+  currentTrace()?.phase('rule');
   const lockKey = existingLink ? `link:${existingLink.id}` : `jira:${jiraConnectionId}:${jiraKey}`;
   // An unlinked issue is also locked by its id on its site: moved to another project while its creation is in flight, it
   // is polled under a new key that another rule on this connection, or on another connection to the same site (§18), could

@@ -457,3 +457,38 @@ test('a credential-named Jira field mapped into the Freshworks subject leaks int
     }
   } finally { s.db.close(); }
 });
+
+test('a mapped credential is masked as a whole in the source dump regardless of its Jira representation', async () => {
+  const s = await linkedScenario(mappings => [...mappings, { jiraField: 'customfield_200', freshField: 'cf_temporary_password', direction: 'JIRA_TO_FRESH' }]);
+  try {
+    for (const value of [718543, descriptionToAdf('HiddenExample'), '123']) {
+      const { traces, sink } = collector();
+      s.issue.fields.customfield_200 = value;
+      await run(s, sink);
+      assert.equal(dataOf(lineOf(traces[0], 'Source record as read')).fields.customfield_200, '[redacted]');
+      assert.deepEqual(s.issue.fields.customfield_200, value);
+    }
+  } finally { s.db.close(); }
+});
+
+for (const moved of [false, true]) {
+  test(`a skipped overlapping rule masks both rules' source fields (moved: ${moved})`, async () => {
+    const s = await linkedScenario(mappings => [...mappings, { jiraField: 'customfield_200', freshField: 'cf_temporary_password', direction: 'JIRA_TO_FRESH' }]);
+    try {
+      const id = crypto.randomUUID();
+      s.db.saveIntegration({ ...s.rule, ...s.ids, id, slug: 'other', fieldMappings: [
+        { jiraField: 'customfield_201', freshField: 'cf_api_secret', direction: 'JIRA_TO_FRESH' }
+      ] });
+      if (moved) s.issue.key = 'P-2';
+      Object.assign(s.issue.fields, { customfield_200: 'HiddenOwner', customfield_201: 'HiddenEvent' });
+      const { traces, sink } = collector();
+      await runTraced(sink, { kind: 'RUN', runId: crypto.randomUUID() }, () =>
+        s.engine.handleJiraEvent({ integrationId: id, triggerSource: 'POLLING', issue: { key: s.issue.key } }));
+      assert.equal(traces[0].outcome, 'SKIPPED');
+      assert.match(traces[0].reason!, /already linked/);
+      const fields = dataOf(lineOf(traces[0], 'Source record as read')).fields;
+      assert.deepEqual([fields.customfield_200, fields.customfield_201], ['[redacted]', '[redacted]']);
+      assert.doesNotMatch(traces[0].body, /HiddenOwner|HiddenEvent/);
+    } finally { s.db.close(); }
+  });
+}

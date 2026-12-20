@@ -4114,7 +4114,14 @@ docs/database.md (the trace file); behaviour: docs/sync-engine.md (Debug traces)
   the values of those fields with the session when they read the source record and the link snapshots
   (`TraceSession.addSecretValues`, from `traceJiraSource`, `traceFreshSource` and `traceLink` with the rule's
   mappings): every later line, its data, its keys and the reason have each occurrence replaced by `[redacted]`,
-  case-insensitively, before the cap — HTTP bodies and the Jira source dump included.
+  case-insensitively, before the cap, including HTTP bodies. Match credential keys, name/value pairs and tuples
+  against their original names and sanitize complete strings before replacing registered values. Otherwise a
+  registered word like `signature` hides the name in `X-Amz-Signature` and exposes the signed value.
+  Mask each credential field as a whole on a private copy of the source, including numbers, short strings and ADF.
+  Use the mappings of both the event rule and the link owner, including a link found by Jira issue id after a move.
+  An overlapping rule can skip the record after the dump, and a skipped run keeps its DEBUG lines.
+  Check the collision and numeric/ADF cases in `traceContext.test.ts` and overlapping jobs in
+  `traceJiraToFresh.test.ts` and `traceFreshToJira.test.ts` (including a changed Jira key).
   A text is sanitized in full before it is cut (`traceValue`, `traceText`) and a description difference takes its
   windows from both texts sanitized in full (`describeTextDifference`): a window or a cut inside a long credential
   (a signed URL's `X-Amz-Signature`) would leave its name outside, and the stored line is only sanitized afterwards.
@@ -4223,7 +4230,8 @@ docs/database.md (the trace file); behaviour: docs/sync-engine.md (Debug traces)
     list mappings; typical: about 0.5 KB per mapping. Past the budget the middle is dropped with its marker (WARN and
     ERROR lines and the summary stay).
   - Successful GETs log their size only; the handlers log the records they read.
-  - Redaction by value starts when the record is read: a line written before holds no record value, but a value
+  - Redaction by value starts when the record is read. It registers up to 200 values per session and examines
+    up to 1,000 ADF nodes through depth 32 for repeated text. A value
     shorter than 4 characters is redacted by name only (by value it would match ordinary words), and so is a value a
     value mapping turned into another one. A shaping skip reason that names the rejected value (`"x" is not a number`)
     stays in the Activity log entry as the handler records it; the trace redacts it, its `[sync log]` line too.

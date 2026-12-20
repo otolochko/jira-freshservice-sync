@@ -496,3 +496,28 @@ test('addSecretValues redacts registered values in later messages, data, keys an
   assert.deepEqual(lines[1].data, { raw: 'x [redacted] y', '[redacted]': 'as a key', list: ['[redacted]'], short: 'abc' });
   assert.equal(trace.reason, 'Transition to "[redacted]" is not available');
 });
+
+test('registered values cannot obscure credential names or signed URL parameters before sanitization', async () => {
+  const { traces, sink } = collector();
+  const url = 'https://files.example/a?X-Amz-Signature=HiddenSignedUrl';
+  await runTraced(sink, RUN, async session => {
+    session?.addSecretValues(['signature', 'password', 'cookie']);
+    session?.info(url, { url, password: 'HiddenPassword', pair: { name: 'Cookie', value: 'HiddenHeader' }, tuple: ['Cookie', 'HiddenTuple'] });
+    session?.end('FAILED', url);
+  });
+  assert.equal(linesOf(traces[0]).length, 1);
+  assert.doesNotMatch(traces[0].body, /Hidden/i);
+  assert.doesNotMatch(traces[0].reason!, /Hidden/i);
+});
+
+test('registered numbers and ADF text are redacted in subsequent HTTP bodies', async () => {
+  const { traces, sink } = collector();
+  const doc = { type: 'doc', content: [{ type: 'paragraph', content: [{ type: 'text', text: 'HiddenExample' }] }] };
+  await runTraced(sink, RUN, async session => {
+    session?.addSecretValues(718543);
+    session?.addSecretValues(doc);
+    session?.info('HTTP', { body: { pin: 718543, description: doc, plain: 'HiddenExample', count: 5 } });
+  });
+  assert.doesNotMatch(traces[0].body, /718543|HiddenExample/);
+  assert.match(traces[0].body, /"count":5/);
+});
