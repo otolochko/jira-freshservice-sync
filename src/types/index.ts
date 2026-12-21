@@ -754,6 +754,9 @@ export interface QueueJob {
   /** Set by a claim: the job's dedup key and the integration column (null when the payload has none). */
   dedupKey?: string | null;
   integrationId?: string | null;
+  /** Set by a claim: what last postponed the job (`queue_jobs.scheduled_by`, a `QueueDeferralKind` or RETRY) and its redacted reason; null when none. */
+  scheduledBy?: string | null;
+  deferralReason?: string | null;
 }
 
 /** Name of a queue priority tier (`QUEUE_PRIORITY`); MANUAL is claimed first. */

@@ -166,7 +166,8 @@ export class PollingService {
         const error = unreadable ?? (rule.jiraConnectionId && rule.freshConnectionId
           ? 'Jira or Freshworks connection is unavailable' : 'No Jira/Freshworks connection assigned');
         for (const direction of directions) {
-          const state = this.db.getOrCreatePollingState(rule.id, direction, now.toISOString());
+          let created = false;
+          const state = this.db.getOrCreatePollingState(rule.id, direction, now.toISOString(), () => { created = true; });
           // scan() runs about once a second: rewrite only when the reason changed or the backoff has elapsed.
           if (state.lastError === error && Date.parse(state.nextRunAt) > now.getTime()) continue;
           // A short trace of the write, synchronous like the write itself; the reason is fixed text (Project Pitfalls §25).
@@ -176,6 +177,8 @@ export class PollingService {
           try {
             trace?.end('FAILED', error);
             trace?.error(`Polling cannot run: ${error}; the next attempt is in 60 s`);
+            // The state starts here, so its checkpoint (now) is the lower bound of the first cycle that can run.
+            if (created) trace?.info(`First cycle: polling state created with checkpoint ${state.cursor}; records updated before it are not discovered; use Bulk Migration`);
             this.db.failPollingCycle(rule.id, direction, error, new Date(now.getTime() + 60_000).toISOString());
           } finally {
             trace?.flush();
@@ -273,7 +276,9 @@ export class PollingService {
               let discovered = 0;
               if (trace) {
                 trace.info(`Polling cycle of rule "${rule.name ?? rule.id}" ${direction}, ${taken ? 'Poll Now' : 'scheduled'}, interval ${rule.pollingIntervalSeconds ?? 120} s`);
-                if (!cycleState.lastCompletedAt) trace.info(`First cycle: records updated before ${since} are not discovered; use Bulk Migration`);
+                // The first cycle that runs: none completed, scanned or failed before (a state created while the schedule
+                // was closed waits for this one; one created without a usable connection said it in that write's trace).
+                if (!cycleState.lastCompletedAt && !cycleState.lastScan && !cycleState.lastError) trace.info(`First cycle: records updated before ${since} are not discovered; use Bulk Migration`);
                 trace.debug(`Window from ${since}: checkpoint ${cycleState.cursor} minus the ${OVERLAP_MS / 60_000} min overlap`, {
                   cursor: cycleState.cursor, since, overlapMs: OVERLAP_MS, lastCompletedAt: cycleState.lastCompletedAt ?? null,
                   lastScan: cycleState.lastScan ?? null, nextRunAt: cycleState.nextRunAt, lastError: cycleState.lastError ?? null,

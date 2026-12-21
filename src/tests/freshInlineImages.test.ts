@@ -6,6 +6,8 @@ import { FreshClient } from '../services/freshservice/freshClient.js';
 import { SyncEngine } from '../services/sync/syncEngine.js';
 import { embedFreshInlineImages } from '../services/sync/commentSync.js';
 import { InlineImageService } from '../services/sync/inlineImageService.js';
+import { runTraced, type FinishedTrace } from '../services/trace/traceContext.js';
+import type { TraceLine } from '../types/index.js';
 
 const fresh = { getAttachmentPageUrl: (id: number) => `https://acme.freshservice.com/helpdesk/attachments/${id}` };
 const body = '<strong>[Jira | A]:</strong><br/><p>Hi</p><p><em>[Image: Screenshot 2026-11-05 1.png]</em></p>';
@@ -1128,3 +1130,22 @@ for (const platform of platforms) {
     assert.equal(f.db.isAttachmentSynced('pair', 'a.png', 3, undefined, '900'), false, 'no ledger row claims the file was delivered');
   });
 }
+
+test('a comment edit whose two images Freshworks refuses is counted once in the comment pass, as images placeholder kept', async t => {
+  const f = fixture(t, 'freshservice', 'a.png', { images: [{ name: 'a.png', size: 3 }, { name: 'b.png', size: 3 }] });
+  f.jiraComments[0] = f.plain('first');
+  await f.run();
+  f.jiraComments[0] = f.comment('second');
+  f.setRefuse(request => request.files.length ? 422 : undefined);
+  const traces: FinishedTrace[] = [];
+  await runTraced({ write: trace => { traces.push(trace); } }, { kind: 'RUN', runId: 'r1' }, () => f.run());
+  assert.equal(skippedLogs(f).length, 2, 'one SKIPPED log per refused image');
+  const lines = JSON.parse(traces[0].body) as TraceLine[];
+  const pass = lines.filter(line => line.level === 'INFO' && line.msg.startsWith('Comments (Jira → Freshworks)'));
+  assert.equal(pass.length, 1);
+  assert.match(pass[0].msg, /: 1 images placeholder kept( —|$)/);
+  assert.equal((pass[0].data as any).total, 1);
+  const detail = lines.find(line => line.level === 'DEBUG' && line.msg.startsWith('Jira comment 10: ') && line.msg.includes('placeholder kept'));
+  assert.match(detail!.msg, /"a\.png".*"b\.png".*text placeholder kept/);
+  assert.equal((detail!.data as any).placeholdersKept, 2);
+});

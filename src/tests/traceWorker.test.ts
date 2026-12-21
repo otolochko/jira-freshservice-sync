@@ -6,7 +6,9 @@ import { RateLimitPause } from '../services/queue/rateLimitPause.js';
 import { SyncEngine } from '../services/sync/syncEngine.js';
 import { RecordBusyError } from '../services/sync/handlerSteps.js';
 import { ScheduleDeferredError } from '../services/sync/scheduleHelper.js';
-import { currentTrace, type FinishedTrace, type TraceSink } from '../services/trace/traceContext.js';
+import { withLogRun } from '../db/logRun.js';
+import { classifySyncError } from '../services/queue/errorClassifier.js';
+import { currentTrace, runTraced, type FinishedTrace, type TraceSink } from '../services/trace/traceContext.js';
 import type { IntegrationRule } from '../types/index.js';
 import { saveConnectedIntegration, type ConnectionIds } from './helpers/connections.js';
 
@@ -272,4 +274,156 @@ test('a handler call outside any execution (a migration item) is its own root; d
   await assert.rejects(engine.resyncLink('rule', 'pair', 'run-2'));
   assert.equal(sink.traces[1]!.outcome, 'FAILED');
   assert.equal(sink.traces[1]!.failed, true);
+});
+
+type TraceLine = { level: string; msg: string; data?: any };
+const linesOf = (trace: FinishedTrace): TraceLine[] => JSON.parse(trace.body) as TraceLine[];
+const deferralLine = (trace: FinishedTrace) => linesOf(trace).find(line => line.msg.startsWith('Deferred without using an attempt'))!;
+
+/** What a handler does when it meets the lock of another run: the engine's own check, with its detail. */
+function busyHandler(engine: SyncEngine, key: string, beforeCheck?: () => Promise<void>): Handler {
+  const internals = engine as any;
+  return async () => {
+    const mark = internals.lockMark();
+    await beforeCheck?.();
+    if (internals.lockBusySince(key, mark)) throw new RecordBusyError(key, internals.lockBusyDetail(key, mark) ?? undefined);
+    return true;
+  };
+}
+
+test('a busy deferral names the run and the trace that hold the record', async () => {
+  let handler: Handler = async () => true;
+  const f = fixture({ handler: event => handler(event) });
+  try {
+    const holderSink = new MemorySink();
+    let holderTraceId: string | undefined;
+    // The holder: a run with a run id and its own trace; its lock stays held.
+    await runTraced(holderSink, { kind: 'RUN', runId: 'holder-run' }, async () => {
+      await withLogRun({ runId: 'holder-run' }, async () => {
+        holderTraceId = currentTrace()?.id;
+        assert.equal((f.engine as any).acquireLock('jira:c:P-1'), true);
+      });
+    });
+    assert.ok(holderTraceId);
+    handler = busyHandler(f.engine, 'jira:c:P-1');
+    f.push('job-2');
+    await f.run();
+    const [trace] = f.sink.traces;
+    assert.equal(trace!.outcome, 'DEFERRED');
+    assert.equal(trace!.reason, 'Waiting for another sync of the same record', 'the reason text is unchanged');
+    const line = deferralLine(trace!);
+    assert.ok(line.msg.includes('Sync already in progress for jira:c:P-1; held by run holder-run (trace ' + holderTraceId + '); consecutive wait 1'), line.msg);
+    assert.equal(line.data.busy, 'held');
+    assert.equal(line.data.holderRunId, 'holder-run');
+    assert.equal(line.data.holderTraceId, holderTraceId);
+    assert.equal(line.data.lockKey, 'jira:c:P-1');
+    assert.equal(line.data.consecutiveWaits, 1);
+    assert.equal(typeof line.data.totalWaitMs, 'number');
+  } finally {
+    f.db.close();
+  }
+});
+
+test('a lock held with no run or trace is named as held by another run', async () => {
+  let handler: Handler = async () => true;
+  const f = fixture({ handler: event => handler(event) });
+  try {
+    (f.engine as any).acquireLock('jira:c:P-1');
+    handler = busyHandler(f.engine, 'jira:c:P-1');
+    f.push('job-1');
+    await f.run();
+    const line = deferralLine(f.sink.traces[0]!);
+    assert.ok(line.msg.includes('Sync already in progress for jira:c:P-1; held by another run; consecutive wait 1'), line.msg);
+    assert.equal(line.data.holderRunId, null);
+  } finally {
+    f.db.close();
+  }
+});
+
+test('a record another run released after this run read it says so, with that run', async () => {
+  let handler: Handler = async () => true;
+  const f = fixture({ handler: event => handler(event) });
+  try {
+    const internals = f.engine as any;
+    handler = busyHandler(f.engine, 'jira:c:P-1', async () => {
+      // Another run takes and releases the key while this one reads the record.
+      await withLogRun({ runId: 'writer-run' }, async () => {
+        internals.acquireLock('jira:c:P-1');
+        internals.releaseLock('jira:c:P-1');
+      });
+    });
+    f.push('job-1');
+    await f.run();
+    const [trace] = f.sink.traces;
+    assert.equal(trace!.outcome, 'DEFERRED');
+    const line = deferralLine(trace!);
+    assert.match(line.msg, /; released by run writer-run \(trace [0-9a-f-]+\) after this run read the record; consecutive wait 1/);
+    assert.equal(line.data.busy, 'released');
+    assert.equal(line.data.holderRunId, 'writer-run');
+    assert.equal(internals.activeLocks.size, 0);
+    assert.equal(internals.lockHolders.size, 0, 'a released lock keeps no holder');
+  } finally {
+    f.db.close();
+  }
+});
+
+test('a RecordBusyError without detail keeps its message and writes no holder text', async () => {
+  const error = new RecordBusyError('jira:c:P-1');
+  assert.equal(error.message, 'Sync already in progress for jira:c:P-1');
+  assert.equal(error.describeHolder(), '');
+  const f = fixture({ handler: async () => { throw new RecordBusyError('jira:c:P-1'); } });
+  try {
+    f.push('job-1');
+    await f.run();
+    const line = deferralLine(f.sink.traces[0]!);
+    assert.ok(line.msg.startsWith('Deferred without using an attempt: Sync already in progress for jira:c:P-1; consecutive wait 1'), line.msg);
+    assert.equal(line.data.busy, null);
+  } finally {
+    f.db.close();
+  }
+});
+
+test('an in-run rate limit names the header that set its delay', async () => {
+  const reset = new Date(Date.now() + 90_000).toISOString();
+  const cases: Array<{ headers: Record<string, string>; source: string; text: string }> = [
+    { headers: { 'retry-after': '30' }, source: 'retry-after', text: 'paused 30 s (delay from the retry-after header)' },
+    { headers: { 'x-ratelimit-reset': reset }, source: 'x-ratelimit-reset', text: 'delay from the x-ratelimit-reset header)' },
+    { headers: { 'retry-after': 'soon' }, source: 'default', text: 'paused 60 s (no usable retry header, default delay)' }
+  ];
+  for (const { headers, source, text } of cases) {
+    const limited = Object.assign(new Error('Too Many Requests'), { response: { status: 429, headers } });
+    assert.equal(classifySyncError(limited).retryDelaySource, source);
+    const f = fixture({ handler: async () => { throw limited; } });
+    try {
+      f.push('job-1');
+      await f.run();
+      const line = deferralLine(f.sink.traces[0]!);
+      assert.ok(line.msg.includes(text), line.msg);
+      assert.equal(line.data.delaySource, source);
+    } finally {
+      f.db.close();
+    }
+  }
+  assert.equal(classifySyncError({ response: { status: 503 } }).retryDelaySource, undefined, 'only a rate limit has a source');
+});
+
+test('the job header shows what postponed the job, only when it was postponed', async () => {
+  const f = fixture();
+  try {
+    f.push('job-1');
+    await f.run();
+    assert.ok(!linesOf(f.sink.traces[0]!).find(line => line.msg.startsWith('Job job-1 claimed'))!.msg.includes('scheduled by'));
+
+    f.push('job-2', 'P-2');
+    const claimed = f.db.claimNextJob()!;
+    assert.equal(claimed.scheduledBy, null);
+    f.db.postponeJob(claimed.id, new Date(Date.now() - 1000), 'Waiting for another sync of the same record', 'RECORD_BUSY');
+    await f.run();
+    const header = linesOf(f.sink.traces[1]!).find(line => line.msg.startsWith('Job job-2 claimed'))!;
+    assert.ok(header.msg.endsWith('attempt 1 of 5; scheduled by RECORD_BUSY: Waiting for another sync of the same record'), header.msg);
+    assert.equal(header.data.scheduledBy, 'RECORD_BUSY');
+    assert.equal(header.data.deferralReason, 'Waiting for another sync of the same record');
+  } finally {
+    f.db.close();
+  }
 });

@@ -15,7 +15,7 @@ import type { JiraClient } from '../jira/jiraClient.js';
 import { buildFreshBaseline, calculateChecksum, changedMappingSignatureKeys, firstFieldChange, jiraFieldMatches, jiraStatusCategory, mappingSignatures, recordJiraWrite, snapshotFieldChanges, storedJiraDescription, type SnapshotFieldChange } from './linkSnapshots.js';
 import { applyInitialJiraStatus, jiraTransitionHops, jiraTransitionOptions, transitionJiraIssue } from './jiraTransitions.js';
 import { inlineImageRegistry } from './attachmentSync.js';
-import { jiraHoldsTransferredImages, registryTiedCopy } from './descriptionImageSync.js';
+import { jiraImagesHeldBy, registryTiedCopy } from './descriptionImageSync.js';
 import { buildJiraDescriptionAdf, hasMediaSingle, tiedImagesAsPlaceholders } from './inlineMediaEmbedding.js';
 import { transferredDescriptionImages, type InlineImageMedia } from './inlineImageService.js';
 import { warnSwallowed, type SyncHandlerContext } from './handlerContext.js';
@@ -147,7 +147,7 @@ export async function handleFreshEvent(ctx: SyncHandlerContext, event: FreshSync
   const readMark = ctx.lockMark();
   const eventLink = ctx.db.getSyncLinkByFreshId(freshConnectionId, ticketId);
   const eventLockKey = eventLink ? `link:${eventLink.id}` : `fresh:${freshConnectionId}:${ticketId}`;
-  if (ctx.lockBusySince(eventLockKey, readMark)) throw new RecordBusyError(eventLockKey);
+  if (ctx.lockBusySince(eventLockKey, readMark)) throw new RecordBusyError(eventLockKey, ctx.lockBusyDetail?.(eventLockKey, readMark) ?? undefined);
   let fetchedTicket = false;
   if (event.triggerSource === 'MANUAL' || event.triggerSource === 'MIGRATION' || ticket.subject === undefined ||
       ticket.status === undefined || ticket.priority === undefined ||
@@ -1191,16 +1191,19 @@ export async function handleFreshEvent(ctx: SyncHandlerContext, event: FreshSync
         let descReadTarget: JiraIssue | undefined;
         // For the decision line: a description the change detection chose that this run then finds already in Jira.
         const descriptionChosen = descToUpdate !== undefined;
+        let heldBy: string | null = null;
         if (descToUpdate !== undefined) {
           const target = descReadTarget = targetJiraIssue ?? await jiraClient.getIssue(link.jiraIssueKey);
           const expected = adfToHtml(descriptionToAdf(descToUpdate));
           if (!(integration.syncInlineImages !== false && /<img\b/i.test(descToUpdate)) &&
               normalizeDescription(adfToHtml(target.fields?.description)) === normalizeDescription(expected)) {
             descToUpdate = undefined;
-          } else if (typeof descToUpdate === 'string' && jiraHoldsTransferredImages(ctx.db, link, target, ticket, descToUpdate)) {
+            withTrace(trace => trace.debug('Description not written to Jira: Jira already holds the same description (equal after rendering)'));
+          } else if (typeof descToUpdate === 'string' && (heldBy = jiraImagesHeldBy(ctx.db, link, target, ticket, descToUpdate)) !== null) {
             // Jira already holds each image as its copy: images off would write each <img> as text over its media node
             // (JFSHD-105), images on a Jira image the transfer embedded in Freshworks as `[Image omitted]` (JFSHD-104).
             descToUpdate = undefined;
+            withTrace(trace => trace.debug(`Description not written to Jira (jiraHoldsTransferredImages): ${heldBy}`));
           }
         }
         // Media nodes instead of text placeholders; only for a description that is written anyway.

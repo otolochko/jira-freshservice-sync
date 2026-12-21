@@ -4050,7 +4050,7 @@ behaviour: docs/configuration.md §3.15; dashboard: docs/ui-design.md and §19 a
 
 ## 48. Debug traces observe an execution; they never change it
 
-Debug traces (PR 1 and 2 of 3: roots and HTTP, then decision detail). Routes: docs/api-reference.md (`GET /api/traces`, `GET /api/traces/:id`,
+Debug traces (PR 1, 2 and 3 of 3: roots and HTTP, decision detail, then resource passes, lock holders and the record context). Routes: docs/api-reference.md (`GET /api/traces`, `GET /api/traces/:id`,
 `GET /api/traces/:id/download`, `GET /api/traces/export`, `GET`/`POST /api/settings/trace-retention`); storage:
 docs/database.md (the trace file); behaviour: docs/sync-engine.md (Debug traces); dashboard: docs/ui-design.md and §19.
 
@@ -4142,7 +4142,17 @@ docs/database.md (the trace file); behaviour: docs/sync-engine.md (Debug traces)
   decision delegates to it: `locateFieldValue` / `extractFieldValue`, `findValueMappingEntry` / `applyValueMapping`,
   `explain*` / `resolve*` (status, priority, users), `evaluateCondition` / `matchesCondition`,
   `findAllowedMatch` / `findAllowed`, `snapshotFieldChanges` / `firstFieldChange` / `fieldsChangedSince`,
-  `changedMappingSignatureKeys`, `compareJiraField` / `jiraFieldMatches`. A copy would show a reason the code did not
+  `changedMappingSignatureKeys`, `compareJiraField` / `jiraFieldMatches`. The resource passes (PR 3) follow the same
+  pairs: `jiraCommentSkipReason` / `copiesJiraComment` and `freshConversationSkipReason` / `copiesFreshConversation`
+  (a comment skip reason is `=== null` of the decision), `jiraCommentVisibility` / `isJiraCommentInternal`,
+  `renderCommentHeaderWithSource` / `renderCommentHeader`, `conversationExclusion` (the attachment exclusion of a
+  conversation: one function returning the reason or null), `explainFreshDescriptionToWrite` /
+  `freshDescriptionToWrite`, `jiraImagesHeldBy` / `jiraHoldsTransferredImages`,
+  `transferJiraAttachmentWithOutcome` / `transferJiraAttachmentToFresh`, `findSyncedAttachmentRow` /
+  `isAttachmentSynced` (which ledger row a file was skipped for), the outcome `updateJiraTaskFromFresh` returns,
+  `jiraSubtaskOffReason` (and
+  `jiraSubtaskSettingOffReason`) and `freshTasksOffReason` for the sub-task decisions, and `lockBusyDetail` /
+  `lockBusySince` for the lock holder. A copy would show a reason the code did not
   use; a trace object passed through a signature would make rule preview (§10), which shares `ruleMapping.ts` and
   the helpers, produce or need a trace, so the helpers read `currentTrace()` themselves and preview stays untraced.
   Trace-only code in a handler (comparisons, hashes, change lists) runs inside a guard that swallows its errors
@@ -4161,6 +4171,30 @@ docs/database.md (the trace file); behaviour: docs/sync-engine.md (Debug traces)
   `Summary: …` line is built at the flush from `TraceSession.count` and `phase`, after the size budget and the quiet
   rule, so it is always the last line and is never dropped; counting is part of the session (a closed one ignores
   it) and never throws.
+- **Rule (a pass is one line):** the passes over comments, attachments, inline images, sub-tasks and Freshservice tasks
+  use `TracePass` (`src/services/trace/tracePass.ts`, from `tracePass(label)`, undefined without a session, called
+  with `?.`): every item is counted under a short fixed reason, the pass writes **one `INFO` line** with the counts per
+  reason (`pass.end`), and an item gets a `DEBUG` line only when it was acted on or skipped for a reason worth naming
+  (`INFO` only for a decision a no-op must explain: a deleted target note, a note whose visibility differs, the
+  `oversize:` ledger keys in the pass line's data). A plain "already copied" item has **no line**: a sweep over 50
+  unchanged comments writes one line, not 50. The tally is the caller's own and is never passed into a helper: the
+  helpers return what they decided (`transferJiraAttachmentWithOutcome` returns the outcome, the pass counts it with
+  `traceJiraAttachmentTransfer`), so the code shared with rule preview and migration never needs a pass. A pass
+  whose item fails writes its line before the failures are thrown (an image download or upload failure too; another
+  throw inside the Freshworks → Jira image pass leaves it without its line, the error itself is traced), and a throw while building an
+  item's detail leaves the item counted without a line (`detailOf`, `traceDetail`). Sub-task silent returns of a single-record run
+  are `INFO` `[decision] SKIPPED: <reason>` with the `SKIPPED` hint (the run has no pass).
+- **Rule (the record context is read-only):** the `# context` block of a trace download or export
+  (`src/services/trace/traceRecordContext.ts`, rendered by `renderRecordContext`) only reads. It never claims, retries
+  or changes a job and never calls a provider. A job's holds come from the Queue page's own SQL (`queueHoldColumns` /
+  `queueListRow` in `database.ts`, shared with `listQueueJobs`, read through `listQueueJobsByKeys`) and `explainWait`
+  (§46), never a second definition. A link is shown only through the `linkRow` / `linkSideState` whitelists (§13), so
+  no snapshot field beyond them and no secret reaches the file. An unreadable rule or connection shows its fixed
+  reason (§25). Lookups are by record, link, rule or job id on an index (§27: `idx_queue_dedup`, the primary key, the
+  unique link and ignored-record indexes), every list is capped at `TRACE_CONTEXT_MAX_ITEMS` (20) with a count of the
+  rest, and every string is sanitized one by one, as the export's header and context are. It appears only with a
+  `record` or `runId` filter (and in a single-trace download); a failure to build it gives one fixed line and never
+  fails the download.
 - **Rule (no trace there):** rule preview (§10), API routes (connection tests, catalogues, manual link, Poll Now,
   creation-intent resolution) and alerts never run inside a session; never open one there. Code the dashboard bundles
   (`scheduleHelper.ts`, `fieldMapping.ts`, `ruleOrganization.ts`, `src/types`) never imports `traceContext.ts`
@@ -4215,10 +4249,23 @@ docs/database.md (the trace file); behaviour: docs/sync-engine.md (Debug traces)
   effects), `src/tests/traceJiraToFresh.test.ts` and `src/tests/traceFreshToJira.test.ts` (handler runs end to end:
   checksum, signatures, LAST_WINS, change detection, the update decision, exclusions, write baselines, the summary and
   phase order, a traced run equal to an untraced one),
-  `src/tests/traceSnapshotHelpers.test.ts` (the change helpers equal to their earlier logic) and
+  `src/tests/traceSnapshotHelpers.test.ts` (the change helpers equal to their earlier logic),
   `src/tests/traceValues.test.ts` (compact values, text differences by hash and offset, credential-named fields
   by name and last segment, never throwing); the end-to-end case of a `cf_temporary_password` mapping and filter in
-  `traceFreshToJira.test.ts` checks that no line of a create and an update holds its value.
+  `traceFreshToJira.test.ts` checks that no line of a create and an update holds its value. The resource passes, lock
+  holders and record context (PR 3): `src/tests/traceComments.test.ts` (one pass line per direction, every skip and
+  copy reason, 50 unchanged comments as one line, the missing service account id, deleted and edited target notes, a
+  no-op keeping only its pass line, a failed item counted before the throw, the comment predicates equal to their
+  earlier logic), `src/tests/traceAttachments.test.ts` (attachment, description and inline-image passes: ledger
+  `oversize:` rows and a no-op sweep's one INFO line, internal-comment references and own uploads, the conversation
+  exclusions, policy rejections, the description predicates, `jiraHoldsTransferredImages` equal to its sibling,
+  image placeholders and registry hits, a traced pass equal to an untraced one), `src/tests/traceSubtasks.test.ts` (sub-task and Freshservice task passes, the rule-off lines, the silent
+  returns and pending markers, a traced run equal to an untraced one), `src/tests/traceWorker.test.ts` (`scheduled by` in the header, the busy
+  deferral's holder run and trace or "released after this run read the record", the rate-limit delay source),
+  `src/tests/tracePolling.test.ts` (the first-cycle line only on the first cycle that runs, also for a state an
+  earlier scan created outside the schedule, and in the no-connection trace) and `src/tests/apiTraces.test.ts` (the record context by record, by run and in a single
+  download, a record without a trace, unreadable rule and connection reasons, no context without a filter, the
+  indexed lookups).
 - **Known remainders:**
   - Text redaction is pattern-based: a credential value that itself contains a raw or encoded separator is redacted
     only up to it; a webhook URL with its secret in the path (Slack, Discord) inside ticket content, an unquoted object
@@ -4229,11 +4276,16 @@ docs/database.md (the trace file); behaviour: docs/sync-engine.md (Debug traces)
   - A trace appears when its execution ends: a hung job shows up at its watchdog, and a process killed without an
     `exit` event (SIGKILL, out of memory) loses the open traces.
   - Polling skips that run every second (not due, outside the schedule, a site's rate-limit pause, maintenance) and
-    jobs that are never claimed leave no trace; the first-cycle line is shown while a direction has never completed a
-    cycle, not only on the cycle that created its state.
-  - The worker's header shows no `scheduled_by` (a claim does not read it), and the reasons of comment, attachment,
-    inline-image and description-drop sync, the skips of sub-tasks and Freshservice tasks, the lock holder and the
-    record context in exports follow in a later change (JFSHD-213).
+    jobs that are never claimed leave no trace. A file filtered by that record now explains such a record through its
+    record context (gates, schedule, polling state, queue job with its holds), but the skipped cycle itself still
+    has no trace.
+  - Manual sync jobs carry no dedup key, so the record context does not list them.
+  - The `Images (Freshworks → Jira)` pass label does not tell the images of a description from those of a comment;
+    the line's data names the image by position, provider attachment id and size.
+  - A polling-cycle trace download has no record context (a cycle has no single record or run), and a lock holder is
+    named only while the engine remembers it: a lock taken outside a run or a trace shows `held by another run`.
+  - Freshdesk "no tasks" is not worded by the sub-task code: a rule refuses task options on Freshdesk (§43), so the
+    sub-task passes never run there and no line says why.
   - A rule with very many mappings whose values are lists with value mappings can make a Freshworks → Jira run
     approach the head budget (768 KB): the mapping pass may run two or three times in one run, and each pass writes
     one line per mapping. Measured worst case: about 300 KB per pass with 100

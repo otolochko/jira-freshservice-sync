@@ -5,12 +5,14 @@ import type { FreshClient } from '../freshservice/freshClient.js';
 import type { FreshAttachment, FreshTicket, IntegrationRule, JiraAttachment, SyncLog } from '../../types/index.js';
 import { InlineImageService, type InlineImageRegistry } from './inlineImageService.js';
 import { deliverSideEffect, recoveryAttachmentFilename, sideEffectKey, throwSideEffectFailures } from './sideEffectRecovery.js';
-import { AmbiguousMediaError, collectAdfMedia, comparableFilename, isTransientError, resolveJiraMediaAttachments } from './inlineMediaEmbedding.js';
+import { AmbiguousMediaError, collectAdfMedia, comparableFilename, isTransientError, resolveJiraMediaAttachments, traceErrorText } from './inlineMediaEmbedding.js';
 import { isJiraCommentInternal } from './commentSync.js';
 import { classifySyncError } from '../queue/errorClassifier.js';
 import { currentTrace } from '../trace/traceContext.js';
-import { assertAttachmentSize, isAttachmentTooLarge } from '../http/attachmentDownloader.js';
+import { tracePass, type TracePass } from '../trace/tracePass.js';
+import { assertAttachmentSize, isAttachmentPolicyRejection, isAttachmentTooLarge } from '../http/attachmentDownloader.js';
 import { completeEffect, effectIdentity, escapeHtml, itemFailure, requireMarkerlessTargetBot } from './sideEffectHelpers.js';
+import { traceDetail } from './handlerSteps.js';
 
 /** Attachment transfer in both directions and the inline-image registry. */
 
@@ -35,6 +37,43 @@ function skipOversized(
   db.recordSyncedAttachment(syncLinkId, row.jiraId ?? null, row.freshId ?? null, row.filename, row.size, row.key);
   db.addLog({ id: crypto.randomUUID(), ...log, action: 'SYNC_ATTACHMENTS', status: 'SKIPPED',
     message: `${outcome}: ${classifySyncError(error).sanitizedMessage}` });
+}
+
+/**
+ * Trace only: what the ledger row a pass skipped a file for is. The `oversize:` row of a file skipped for its size on an
+ * earlier run (Project Pitfalls §44) is told apart from a file already copied (counted only), from the row the decision
+ * matched (`findSyncedAttachmentRow`), so a trace says why a file is not delivered on this pass. The `oversize:` keys
+ * are collected for the pass line (INFO, which a no-op sweep keeps, while the per-file DEBUG line is dropped there).
+ */
+function traceLedgerHit(
+  pass: TracePass, row: { fileHash: string | null }, file: { id: string | number; name: string; size: number }, oversizeRows: string[]
+): void {
+  if (row.fileHash?.startsWith('oversize:')) {
+    oversizeRows.push(row.fileHash);
+    pass.item('skipped (over size limit, in ledger)', { msg: `Attachment ${file.id} "${file.name}" not copied: in ledger as ${row.fileHash}`,
+      data: { id: file.id, filename: file.name, size: file.size, ledger: row.fileHash } });
+    return;
+  }
+  // A file already copied is the common case of every sweep: counted, without a line of its own.
+  pass.item('already copied');
+}
+
+/** The pass reason of an item whose delivery failed: a URL the download policy rejected is told apart. */
+const failedReason = (error: unknown) => isAttachmentPolicyRejection(error) ? 'failed (download policy rejected the URL)' : 'failed';
+
+/**
+ * Why a Freshworks conversation's attachments are not copied to Jira, or null when they are: a private or
+ * unknown-visibility note travels only with `syncInternalNotes` (as in comment sync), and a note of the bot account or a
+ * pairing note is never copied. The first reason that applies, in that order.
+ */
+function conversationExclusion(
+  conversation: { private?: boolean; user_id?: number | string | null; body?: string | null; body_text?: string | null },
+  botId: number | string | undefined, integration: IntegrationRule
+): 'private note' | 'bot-authored note' | 'pairing note' | null {
+  if (conversation.private !== false && !integration.syncInternalNotes) return 'private note';
+  if (botId && Number(conversation.user_id) === Number(botId)) return 'bot-authored note';
+  if (InlineImageService.isPairingComment(conversation.body || '') || InlineImageService.isPairingComment(conversation.body_text || '')) return 'pairing note';
+  return null;
 }
 
 async function deliverFreshAttachment(
@@ -84,14 +123,24 @@ export function inlineImageRegistry(
       return db.findSyncedRegularAttachment(syncLinkId, regularKey(key));
     }
   };
+  // Trace only: which key of the registry an image was found by (never the key's hash value beyond its kind).
+  const traceRegistryHit = (key: string, freshId: number | undefined, filename: string, regularUpload: boolean) => {
+    currentTrace()?.debug(`Inline image registry hit: ${filename}`, {
+      by: regularUpload ? 'the content hash of a regular attachment upload' : key.startsWith('inline:id:') ? 'the Freshworks attachment id' : 'the content hash',
+      freshId, filename
+    });
+  };
   return {
     find: (key, freshId) => {
       const filename = db.getSyncedAttachmentName(syncLinkId, key, freshId);
       if (filename) {
         db.completeSideEffectIntent(sideEffectKey(effect(key, freshId)));
+        traceRegistryHit(key, freshId, filename, false);
         return filename;
       }
-      return findRegular(key, freshId)?.file_name;
+      const regular = findRegular(key, freshId);
+      if (regular) traceRegistryHit(key, freshId, regular.file_name, true);
+      return regular?.file_name;
     },
     attachmentId: (key, freshId) =>
       db.getSyncedAttachmentJiraId(syncLinkId, key, freshId) ?? findRegular(key, freshId)?.jira_attachment_id,
@@ -131,17 +180,21 @@ export async function syncFreshAttachmentsToJira(
 ): Promise<void> {
   const conversations = await listConversations();
   const botId = integration.freshConnectionId ? db.getFreshConnectionConfig(integration.freshConnectionId)?.serviceAgentId : undefined;
+  const pass = tracePass('Attachments (Freshworks → Jira)');
+  const oversizeRows: string[] = [];
   const excludedIds = new Set<string>();
   const attachments = new Map((freshTicket.attachments ?? []).map(att => [String(att.id), att]));
   for (const conversation of conversations) {
     // Private or unknown-visibility notes travel only with syncInternalNotes, mirroring comment sync.
-    const excluded = (conversation.private !== false && !integration.syncInternalNotes) ||
-      (botId && Number(conversation.user_id) === Number(botId)) ||
-      InlineImageService.isPairingComment(conversation.body || '') ||
-      InlineImageService.isPairingComment(conversation.body_text || '');
+    const excludedBy = conversationExclusion(conversation, botId, integration);
     for (const att of (conversation.attachments ?? []) as FreshAttachment[]) {
-      if (excluded) excludedIds.add(String(att.id));
-      else attachments.set(String(att.id), att);
+      if (excludedBy) {
+        if (!excludedIds.has(String(att.id))) {
+          pass?.item(`skipped (${excludedBy}${excludedBy === 'private note' ? ', syncInternalNotes off' : ''})`, { msg: `Attachment ${att.id} "${att.name || att.file_name || 'attachment'}" not copied: it belongs to a ${excludedBy}`,
+            data: { id: att.id, filename: att.name || att.file_name, size: att.size, conversationId: conversation.id, reason: excludedBy } });
+        }
+        excludedIds.add(String(att.id));
+      } else attachments.set(String(att.id), att);
     }
   }
   const failures: unknown[] = [];
@@ -152,8 +205,10 @@ export async function syncFreshAttachmentsToJira(
       const fileSize = Number(att.size) || 0;
       const downloadUrl = att.attachment_url || att.content_url || att.url;
 
-      if (db.isAttachmentSynced(syncLinkId, fileName, fileSize, inlineIdKey(att.id), undefined, att.id)) {
+      const ledgerRow = db.findSyncedAttachmentRow(syncLinkId, fileName, fileSize, inlineIdKey(att.id), undefined, att.id);
+      if (ledgerRow) {
         completeEffect(db, FRESH_ATTACHMENT_EFFECT, integration.id, syncLinkId, att.id);
+        if (pass) traceDetail(() => traceLedgerHit(pass, ledgerRow, { id: att.id, name: fileName, size: fileSize }, oversizeRows));
         continue;
       }
 
@@ -196,15 +251,26 @@ export async function syncFreshAttachmentsToJira(
           ? `Linked Freshworks attachment ${att.id} to existing Jira attachment ${jiraAttachmentId} on ${jiraKey}`
           : `Synced Freshworks attachment ${att.id} to Jira ${jiraKey}` });
       completeEffect(db, FRESH_ATTACHMENT_EFFECT, integration.id, syncLinkId, att.id);
+      pass?.item(claimed ? 'linked to an existing Jira attachment' : 'copied', { msg: claimed
+        ? `Attachment ${att.id} "${fileName}" linked to Jira attachment ${jiraAttachmentId}: the inline registry holds the same content hash`
+        : `Attachment ${att.id} "${fileName}" copied to Jira ${jiraKey} as attachment ${jiraAttachmentId}`,
+      data: { id: att.id, filename: fileName, size: fileSize, contentType: att.content_type, jiraAttachmentId, ...(inlineIdentity ? { completesInlineReservation: true } : {}) } });
 
     } catch (error) {
-      if (!isAttachmentTooLarge(error)) { itemFailure(db, failures, error, 'SYNC_ATTACHMENTS', syncLinkId, att.id); continue; }
+      if (!isAttachmentTooLarge(error)) {
+        itemFailure(db, failures, error, 'SYNC_ATTACHMENTS', syncLinkId, att.id);
+        pass?.item(failedReason(error), { level: 'WARN', msg: `Attachment ${att.id} "${att.name || att.file_name || 'attachment'}" not copied: ${traceErrorText(error)}`, data: { id: att.id } });
+        continue;
+      }
       const filename = att.name || att.file_name || 'attachment';
       skipOversized(db, syncLinkId, { key: oversizeKey('fresh', att.id), freshId: att.id, filename, size: Number(att.size) || 0 },
         { integrationId: integration.id, jiraKey, freshId: freshTicket.id, triggerSource },
         `Freshworks attachment ${att.id} "${filename}" not copied to Jira ${jiraKey}`, error);
+      pass?.item('skipped (over size limit)', { msg: `Attachment ${att.id} "${filename}" not copied: over a size limit, recorded as oversize:fresh:${att.id}`,
+        data: { id: att.id, filename, size: Number(att.size) || 0, error: traceErrorText(error) } });
     }
   }
+  pass?.end(oversizeRows.length ? { oversizeInLedger: oversizeRows.slice(0, 20) } : undefined);
   throwSideEffectFailures(failures);
 }
 
@@ -275,8 +341,9 @@ async function collectInternalCommentAttachments(
   attachments: JiraAttachment[],
   jiraKey: string,
   integration: IntegrationRule
-): Promise<{ ids: Set<string>; filenames: Set<string> }> {
+): Promise<{ ids: Set<string>; filenames: Set<string>; unresolved: number }> {
   const comments = await jiraClient.getComments(jiraKey);
+  let unresolved = 0;
   const internalComments = comments.filter((c: any) =>
     c.jsdPublic === false || isJiraCommentInternal(c, integration)
   );
@@ -302,6 +369,7 @@ async function collectInternalCommentAttachments(
           if (isTransientError(err) || status === 401 || status === 403) throw err;
           console.warn(`[SyncEngine] Could not resolve Jira internal comment media on ${jiraKey}:`, classifySyncError(err).sanitizedMessage);
           currentTrace()?.warn(`[SyncEngine] Could not resolve Jira internal comment media on ${jiraKey}: ${classifySyncError(err).sanitizedMessage}`);
+          unresolved++;
         }
       }
 
@@ -336,7 +404,16 @@ async function collectInternalCommentAttachments(
     }
   }
 
-  return { ids, filenames };
+  return { ids, filenames, unresolved };
+}
+
+/**
+ * How a Jira internal comment refers to `att` (`syncOnlyPublicAttachments`): by attachment id or by file name, or null
+ * when it does not. An attachment of an internal comment is never copied, as it would turn public in Freshworks.
+ */
+function internalCommentReference(internal: { ids: Set<string>; filenames: Set<string> }, att: JiraAttachment): 'attachment id' | 'file name' | null {
+  if (internal.ids.has(String(att.id))) return 'attachment id';
+  return att.filename && internal.filenames.has(att.filename) ? 'file name' : null;
 }
 
 export async function syncJiraAttachmentsToFresh(
@@ -351,25 +428,45 @@ export async function syncJiraAttachmentsToFresh(
 ): Promise<void> {
   const issue = await jiraClient.getIssue(jiraKey);
   const attachments = issue.fields?.attachment || [];
-  if (attachments.length === 0) return;
+  const pass = tracePass('Attachments (Jira → Freshworks)');
+  const oversizeRows: string[] = [];
+  if (attachments.length === 0) { pass?.end(); return; }
 
   const internal = integration?.syncOnlyPublicAttachments
     ? await collectInternalCommentAttachments(jiraClient, issue, attachments, jiraKey, integration)
     : null;
+  for (let i = 0; i < (internal?.unresolved ?? 0); i++) pass?.item('internal comment media unresolved');
 
   const failures: unknown[] = [];
   for (const att of attachments) {
     try {
-      if (db.isAttachmentSynced(syncLinkId, att.filename, att.size, undefined, att.id)) { completeEffect(db, 'ATTACHMENT_JIRA_TO_FRESH', integration.id, syncLinkId, att.id); continue; }
-      if (db.hasSideEffectMarker(integration.id, syncLinkId, att.filename)) continue;
-
-      if (internal && (internal.ids.has(String(att.id)) || (att.filename && internal.filenames.has(att.filename)))) {
+      const ledgerRow = db.findSyncedAttachmentRow(syncLinkId, att.filename, att.size, undefined, att.id);
+      if (ledgerRow) {
+        completeEffect(db, 'ATTACHMENT_JIRA_TO_FRESH', integration.id, syncLinkId, att.id);
+        if (pass) traceDetail(() => traceLedgerHit(pass, ledgerRow, { id: att.id, name: att.filename, size: att.size }, oversizeRows));
+        continue;
+      }
+      if (db.hasSideEffectMarker(integration.id, syncLinkId, att.filename)) {
+        pass?.item('skipped (own upload from Freshworks)', { msg: `Attachment ${att.id} "${att.filename}" not copied: a reserved Freshworks to Jira delivery carries its file name as marker`,
+          data: { id: att.id, filename: att.filename } });
         continue;
       }
 
-      await transferJiraAttachmentToFresh(db, jiraClient, freshClient, integration, jiraKey, freshTicketId, syncLinkId, att, triggerSource);
-    } catch (error) { itemFailure(db, failures, error, 'SYNC_ATTACHMENTS', syncLinkId, att.id); }
+      const referencedBy = internal ? internalCommentReference(internal, att) : null;
+      if (referencedBy) {
+        pass?.item('skipped (referenced by an internal comment)', { msg: `Attachment ${att.id} "${att.filename}" not copied: a Jira internal comment names its ${referencedBy} (syncOnlyPublicAttachments)`,
+          data: { id: att.id, filename: att.filename, matchedBy: referencedBy } });
+        continue;
+      }
+
+      const transfer = await transferJiraAttachmentWithOutcome(db, jiraClient, freshClient, integration, jiraKey, freshTicketId, syncLinkId, att, triggerSource);
+      traceJiraAttachmentTransfer(pass, att, freshTicketId, transfer);
+    } catch (error) {
+      itemFailure(db, failures, error, 'SYNC_ATTACHMENTS', syncLinkId, att.id);
+      pass?.item(failedReason(error), { level: 'WARN', msg: `Attachment ${att.id} "${att.filename}" not copied: ${traceErrorText(error)}`, data: { id: att.id } });
+    }
   }
+  pass?.end({ syncOnlyPublicAttachments: Boolean(integration?.syncOnlyPublicAttachments), ...(oversizeRows.length ? { oversizeInLedger: oversizeRows.slice(0, 20) } : {}) });
   throwSideEffectFailures(failures);
 }
 
@@ -391,8 +488,33 @@ export async function transferJiraAttachmentToFresh(
   att: JiraAttachment,
   triggerSource: SyncLog['triggerSource'] = 'POLLING'
 ): Promise<number | null> {
+  return (await transferJiraAttachmentWithOutcome(db, jiraClient, freshClient, integration, jiraKey, freshTicketId, syncLinkId, att, triggerSource)).freshId;
+}
+
+/** What {@link transferJiraAttachmentWithOutcome} did with one file: the passes count it and the trace names it. */
+export type JiraAttachmentTransfer =
+  | { outcome: 'copied'; freshId: number | null }
+  | { outcome: 'oversize in ledger'; freshId: null; ledger: string }
+  | { outcome: 'oversize'; freshId: null; ledger: string; error: unknown };
+
+/**
+ * The decision of {@link transferJiraAttachmentToFresh} with its outcome: copied (with the Freshworks attachment id when
+ * known), skipped because the ledger holds its `oversize:` row from an earlier run, or skipped now for its size (recorded
+ * once by skipOversized). `transferJiraAttachmentToFresh` delegates to it; it writes no trace line itself.
+ */
+export async function transferJiraAttachmentWithOutcome(
+  db: AppDatabase,
+  jiraClient: JiraClient,
+  freshClient: FreshClient,
+  integration: IntegrationRule,
+  jiraKey: string,
+  freshTicketId: number,
+  syncLinkId: string,
+  att: JiraAttachment,
+  triggerSource: SyncLog['triggerSource'] = 'POLLING'
+): Promise<JiraAttachmentTransfer> {
   const oversize = oversizeKey('jira', att.id);
-  if (db.isAttachmentSynced(syncLinkId, att.filename, att.size, oversize)) return null;
+  if (db.isAttachmentSynced(syncLinkId, att.filename, att.size, oversize)) return { outcome: 'oversize in ledger', freshId: null, ledger: oversize };
   let fileBuffer: Buffer | undefined;
   let tooLarge: unknown;
   const identity = effectIdentity('ATTACHMENT_JIRA_TO_FRESH', integration.id, syncLinkId, att.id);
@@ -414,7 +536,7 @@ export async function transferJiraAttachmentToFresh(
     skipOversized(db, syncLinkId, { key: oversize, jiraId: att.id, filename: att.filename, size: att.size },
       { integrationId: integration.id, jiraKey, freshId: freshTicketId, triggerSource },
       `Jira attachment ${att.id} "${att.filename}" not copied to Freshworks #${freshTicketId}`, tooLarge);
-    return null;
+    return { outcome: 'oversize', freshId: null, ledger: oversize, error: tooLarge };
   }
   const noteAttachments: any[] = (result?.conversation ?? result)?.attachments ?? [];
   const named = noteAttachments.filter(item => comparableFilename(String(item?.name ?? '')) === comparableFilename(att.filename));
@@ -424,5 +546,23 @@ export async function transferJiraAttachmentToFresh(
   db.addLog({ id: crypto.randomUUID(), integrationId: integration.id, jiraKey, freshId: freshTicketId,
     action: 'SYNC_ATTACHMENTS', status: 'SUCCESS', triggerSource, message: `Synced Jira attachment ${att.id} to Freshworks #${freshTicketId}` });
   completeEffect(db, 'ATTACHMENT_JIRA_TO_FRESH', integration.id, syncLinkId, att.id);
-  return Number.isSafeInteger(freshAttachmentId) && freshAttachmentId > 0 ? freshAttachmentId : null;
+  return { outcome: 'copied', freshId: Number.isSafeInteger(freshAttachmentId) && freshAttachmentId > 0 ? freshAttachmentId : null };
+}
+
+/**
+ * Counts one transfer on a pass, with its line: copied, or skipped for its size (now, or from the ledger of an earlier
+ * run, Project Pitfalls §44). Trace only; `pass` is the caller's own tally, never handed to the transfer.
+ */
+export function traceJiraAttachmentTransfer(pass: TracePass | undefined, att: JiraAttachment, freshTicketId: number, result: JiraAttachmentTransfer): void {
+  if (!pass) return;
+  const file = { id: att.id, filename: att.filename, size: att.size };
+  if (result.outcome === 'oversize in ledger') {
+    pass.item('skipped (over size limit, in ledger)', { msg: `Attachment ${att.id} "${att.filename}" not copied: in ledger as ${result.ledger}`, data: { ...file, ledger: result.ledger } });
+  } else if (result.outcome === 'oversize') {
+    pass.item('skipped (over size limit)', { msg: `Attachment ${att.id} "${att.filename}" not copied: over a size limit, recorded as ${result.ledger}`,
+      data: { ...file, error: traceErrorText(result.error) } });
+  } else {
+    pass.item('copied', { msg: `Attachment ${att.id} "${att.filename}" copied to Freshworks #${freshTicketId} as a private note`,
+      data: { ...file, mimeType: att.mimeType, freshAttachmentId: result.freshId } });
+  }
 }

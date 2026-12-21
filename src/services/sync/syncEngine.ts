@@ -1,6 +1,6 @@
 import crypto from 'node:crypto';
 import { AppDatabase, connectionSiteKey } from '../../db/database.js';
-import { withLogRun } from '../../db/logRun.js';
+import { currentLogRun, withLogRun } from '../../db/logRun.js';
 import { JiraClient } from '../jira/jiraClient.js';
 import { FreshClient } from '../freshservice/freshClient.js';
 import { AlertService } from '../notifications/alertService.js';
@@ -18,7 +18,7 @@ import { syncFreshConversationsToJira as deliverFreshConversationsToJira, syncJi
 import { syncJiraDescriptionImagesToFresh as embedJiraDescriptionImagesInFresh } from './descriptionImageSync.js';
 import { handleFreshEvent as processFreshEvent } from './freshToJira.js';
 import { handleJiraEvent as processJiraEvent } from './jiraToFresh.js';
-import type { IntegrationClients, JiraResourceSyncOptions, SyncHandlerContext } from './handlerContext.js';
+import type { IntegrationClients, JiraResourceSyncOptions, RecordBusyDetail, SyncHandlerContext } from './handlerContext.js';
 import { syncFreshTasksToJira as mirrorFreshTasksToJira, syncJiraSubtasksToFresh as mirrorJiraSubtasksToFresh } from './subtaskSync.js';
 
 /**
@@ -38,12 +38,17 @@ export const classifyRunTraceError: TraceErrorClassifier = (error) => {
   return { outcome: 'FAILED', reason: classified.sanitizedMessage };
 };
 
+/** The run and debug trace that took a lock; both are optional (a lock taken outside a run or a trace has neither). */
+interface LockHolder { runId?: string; traceId?: string }
+
 export class SyncEngine {
   private db: AppDatabase;
   private alertService: AlertService;
   private activeLocks: Set<string> = new Set();
+  /** Who holds each lock key now (the run and its debug trace, when it has them); read only to explain a busy wait. */
+  private lockHolders = new Map<string, LockHolder>();
   /** When each lock key was last released, so a run can tell that the pair was written while it read the record. */
-  private releasedLocks = new Map<string, { mark: number; at: number }>();
+  private releasedLocks = new Map<string, { mark: number; at: number; holder?: LockHolder }>();
   private lockSequence = 0;
   private inlineImageService: InlineImageService = new InlineImageService();
   // One client per connection, reused while its settings are unchanged so the Jira editmeta cache outlives one event.
@@ -130,14 +135,17 @@ export class SyncEngine {
   private acquireLock(key: string): boolean {
     if (this.activeLocks.has(key)) return false;
     this.activeLocks.add(key);
+    this.lockHolders.set(key, { runId: currentLogRun()?.runId, traceId: currentTrace()?.id });
     return true;
   }
 
   private releaseLock(key: string): void {
     this.activeLocks.delete(key);
+    const holder = this.lockHolders.get(key);
+    this.lockHolders.delete(key);
     // Re-inserted, so the map stays in release order and the oldest entries are pruned from the front.
     this.releasedLocks.delete(key);
-    this.releasedLocks.set(key, { mark: ++this.lockSequence, at: Date.now() });
+    this.releasedLocks.set(key, { mark: ++this.lockSequence, at: Date.now(), holder });
     for (const [oldest, { at }] of this.releasedLocks) {
       if (Date.now() - at <= RELEASED_LOCK_MEMORY_MS) break;
       this.releasedLocks.delete(oldest);
@@ -148,9 +156,23 @@ export class SyncEngine {
     return this.lockSequence;
   }
 
+  /**
+   * Why `key` blocks a run that took `mark` before reading its record: held now, or released after `mark` (with the run
+   * and trace that held it, when known). Null when it does not block.
+   */
+  private lockBusyDetail(key: string, mark: number): RecordBusyDetail | null {
+    if (this.activeLocks.has(key)) {
+      const holder = this.lockHolders.get(key);
+      return { reason: 'held', holderRunId: holder?.runId, holderTraceId: holder?.traceId };
+    }
+    const released = this.releasedLocks.get(key);
+    if (released && released.mark > mark) return { reason: 'released', holderRunId: released.holder?.runId, holderTraceId: released.holder?.traceId };
+    return null;
+  }
+
   /** True while `key` is held, or when it was released after `mark`. */
   private lockBusySince(key: string, mark: number): boolean {
-    return this.activeLocks.has(key) || (this.releasedLocks.get(key)?.mark ?? 0) > mark;
+    return this.lockBusyDetail(key, mark) !== null;
   }
 
   /** The engine capabilities the event handlers use. Calls go through `this`, so instance overrides (tests) still apply. */
@@ -164,6 +186,7 @@ export class SyncEngine {
       releaseLock: key => this.releaseLock(key),
       lockMark: () => this.lockMark(),
       lockBusySince: (key, mark) => this.lockBusySince(key, mark),
+      lockBusyDetail: (key, mark) => this.lockBusyDetail(key, mark),
       syncJiraResources: (...args) => this.syncJiraResources(...args),
       syncFreshResources: (...args) => this.syncFreshResources(...args)
     };
@@ -420,13 +443,13 @@ export class SyncEngine {
     // neither may predate a write of the pair by another run (Project Pitfalls §35).
     const lockKey = `link:${link.id}`;
     const readMark = this.lockMark();
-    if (this.lockBusySince(lockKey, readMark)) throw new RecordBusyError(lockKey);
+    if (this.lockBusySince(lockKey, readMark)) throw new RecordBusyError(lockKey, this.lockBusyDetail(lockKey, readMark) ?? undefined);
     const [issue, ticket] = await Promise.all([
       jiraClient.getIssue(link.jiraIssueKey),
       freshClient.getTicket(link.freshTicketId)
     ]);
     if (!issue || !ticket) return false;
-    if (this.lockBusySince(lockKey, readMark)) throw new RecordBusyError(lockKey);
+    if (this.lockBusySince(lockKey, readMark)) throw new RecordBusyError(lockKey, this.lockBusyDetail(lockKey, readMark) ?? undefined);
 
     const jiraUpdated = Date.parse(issue.fields?.updated || '');
     const freshUpdated = Date.parse(ticket.updated_at || '');

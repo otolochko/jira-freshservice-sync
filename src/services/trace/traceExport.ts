@@ -1,14 +1,20 @@
 import type { AppDatabase, IntegrationRevisionRecord, UnreadableConnection } from '../../db/database.js';
 import type { TraceListFilters, TraceStore } from '../../db/traceStore.js';
-import type { Connection, TraceLine, TraceSummary } from '../../types/index.js';
+import type { Connection, LinkSideState, TraceLine, TraceSummary } from '../../types/index.js';
+import { redactError } from '../http/logSafety.js';
+import {
+  RULE_UNREADABLE_REASON, readRecordContext, traceRecordRefs,
+  type Capped, type ContextJob, type RecordContext, type TraceContextScope, type TraceRecordContextDeps
+} from './traceRecordContext.js';
 import { sanitizeTraceText, sanitizeTraceValue } from './traceSanitize.js';
 
 /**
  * The debug trace file (Project Pitfalls §48): plain text a person reads or attaches to a bug report. The renderers
- * (`renderHeader`, `renderTrace`, `renderConnection`, `renderRuleContext`, `renderFooter`) are pure: they only format
- * what they are given. `traceFileContext` and `exportTraces` read the rules, revisions and connections the traces
- * refer to. Nothing here writes, and the connection lines are an allowlist of non-secret fields (never the config
- * object, never a token, API key or credential e-mail).
+ * (`renderHeader`, `renderTrace`, `renderConnection`, `renderRuleContext`, `renderRecordContext`, `renderFooter`) are
+ * pure: they only format what they are given. `traceFileContext` and `exportTraces` read the rules, revisions and
+ * connections the traces refer to, and `readRecordContext` (traceRecordContext.ts) what the hub holds now about the
+ * records of a file filtered by record or run. Nothing here writes, and the connection lines are an allowlist of
+ * non-secret fields (never the config object, never a token, API key or credential e-mail).
  */
 
 /** Traces one export file contains at most; the footer then says `# truncated`. */
@@ -143,6 +149,102 @@ export function renderRuleContext(entry: RuleContextEntry): string {
   return `${head}# ${JSON.stringify(sanitizeTraceValue(revision.snapshot))}\n`;
 }
 
+/** `… N more <what>` for a capped list, or nothing. */
+function moreLine(indent: string, list: Capped<unknown>, what: string): string {
+  return list.more > 0 ? `#${indent}… ${list.more} more ${what}\n` : '';
+}
+
+/** The whitelisted last synced state of one side of a link (`linkSideState`). */
+function sideState(side: LinkSideState): string {
+  return (['status', 'statusCategory', 'priority', 'assignee', 'updatedAt'] as const)
+    .map(key => `${key}=${oneLine(orDash(side[key]))}`).join(' ');
+}
+
+/** One queue job of the record context, with its hold explanation (`explainWait`) when it is PENDING. */
+function renderContextJob(indent: string, job: ContextJob): string {
+  const { row } = job;
+  const parts = [`#${indent}job ${oneLine(row.id)}`, oneLine(row.type), oneLine(row.status), `tier ${orDash(job.tier)}`,
+    `rule ${oneLine(orDash(row.integrationId))}`, `attempts ${row.attempts}/${row.maxAttempts}${row.retryBudget !== null ? ` (retry budget ${row.retryBudget})` : ''}`,
+    `scheduled ${oneLine(orDash(row.scheduledAt))}${row.scheduledBy ? ` by ${oneLine(row.scheduledBy)}` : ''}`, `updated ${oneLine(orDash(row.updatedAt))}`];
+  if (row.deferralReason) parts.push(`last deferral: ${oneLine(redactError(row.deferralReason) ?? '')}${row.deferredAt ? ` at ${oneLine(row.deferredAt)}` : ''}`);
+  if (row.lastError) parts.push(`last error: ${oneLine(redactError(row.lastError) ?? '')}`);
+  let text = `${parts.join(' | ')}\n`;
+  if (row.status === 'PENDING') {
+    if (!job.wait) return `${text}#${indent}  waits: unknown (the gates could not be read)\n`;
+    const { holds, ready, notBefore, nextWindow } = job.wait;
+    const held = holds.map(hold => `${hold.kind} until ${hold.until ? oneLine(hold.until) : 'its condition ends'}${hold.detail ? ` (${oneLine(hold.detail)})` : ''}`);
+    text += `#${indent}  waits: ${ready ? 'ready (due; waits for a free worker slot and its turn)' : held.length ? held.join('; ') : 'not due yet'}`
+      + ` | not before ${notBefore ? oneLine(notBefore) : 'unknown'}${nextWindow ? ' (the next working window)' : ''}\n`;
+  }
+  return text;
+}
+
+/**
+ * The `# context` block of a file filtered by record or run: per record its links (the `linkRow` whitelist and
+ * `linkSideState` per side), queue jobs with their holds, ignored rows and creation intents; the run's queue job; per
+ * rule its gates and polling state; the maintenance pause. Every text is one sanitized line.
+ */
+export function renderRecordContext(context: RecordContext): string {
+  let text = `# context (read-only; read ${context.readAt}): what the hub holds now about the records of this file\n`;
+  if (context.error) return `${text}# ${oneLine(context.error)}\n`;
+  text += `# maintenance pause: ${context.maintenance.paused ? `on${context.maintenance.since ? ` since ${oneLine(context.maintenance.since)}` : ''} (the worker claims nothing, polling reads nothing)` : 'off'}\n`;
+  for (const record of context.records.items) {
+    text += `# record ${oneLine(record.ref)}\n`;
+    if (!record.provider) { text += '#   not a Jira key or Freshworks ticket id: nothing to look up\n'; continue; }
+    if (!record.links.items.length) text += '#   no link\n';
+    for (const { row, jira, fresh } of record.links.items) {
+      const pending = row.pending.map(item => item.kind === 'SIDE_EFFECT' ? `SIDE_EFFECT ${oneLine(item.effect)} since ${oneLine(orDash(item.since))}`
+        : item.kind === 'CREATION_RECOVERY' ? `CREATION_RECOVERY ${item.direction}` : item.kind === 'MARKER_CLEANUP' ? `MARKER_CLEANUP ${item.target}`
+          : item.kind === 'JIRA_FIELDS' ? `JIRA_FIELDS ${oneLine(item.fields.join(', '))}` : item.kind);
+      text += `#   link ${oneLine(row.id)} | rule ${oneLine(orDash(row.integrationName))} (${oneLine(row.integrationId)}) | ${oneLine(row.jiraIssueKey)} ↔ #${row.freshTicketId}`
+        + ` | state ${row.state} | last synced ${oneLine(orDash(row.lastSyncedAt))} | pending: ${pending.length ? pending.join(', ') : 'none'}`
+        + ` | missing remote: ${row.missingRemote ? `since ${oneLine(orDash(row.missingRemote.since))}: ${oneLine(row.missingRemote.error)}` : 'no'}\n`;
+      text += `#     jira (last synced): ${jira ? sideState(jira) : 'no snapshot'}\n`;
+      text += `#     fresh (last synced): ${fresh ? sideState(fresh) : 'no snapshot'}\n`;
+    }
+    text += moreLine('   ', record.links, 'links');
+    if (!record.jobs.items.length) text += '#   no queue job (polling and resync jobs; manual sync jobs carry no record key and are not listed)\n';
+    for (const job of record.jobs.items) text += renderContextJob('   ', job);
+    text += moreLine('   ', record.jobs, 'queue jobs');
+    for (const row of record.ignored.items) {
+      text += `#   ignored under rule ${oneLine(row.integrationId)} | ${row.provider} ${oneLine(row.recordId)} | connection ${oneLine(row.connectionId)}`
+        + ` | counterpart ${oneLine(orDash(row.counterpart))} | reason ${oneLine(orDash(row.reason))} | since ${oneLine(row.createdAt)}\n`;
+    }
+    text += moreLine('   ', record.ignored, 'ignored rows');
+    for (const intent of record.intents.items) {
+      text += `#   creation intent ${intent.direction} ${oneLine(intent.sourceId)} | rule ${oneLine(intent.integrationId)} | connection ${oneLine(intent.sourceConnectionId)}`
+        + ` | ${intent.state}${intent.marker ? ` | marker ${oneLine(intent.marker)}` : ''} | since ${oneLine(intent.createdAt)}\n`;
+    }
+    text += moreLine('   ', record.intents, 'creation intents');
+    for (const problem of record.problems) text += `#   ${oneLine(problem)}\n`;
+  }
+  text += moreLine('', context.records, 'records');
+  if (context.run) {
+    text += `# run ${oneLine(context.run.runId)}: ${context.run.job ? 'its queue job' : 'no queue job has this id (a migration item, or a job already purged)'}\n`;
+    if (context.run.job) text += renderContextJob('   ', context.run.job);
+  }
+  for (const rule of context.rules.items) {
+    if (rule.state === 'MISSING') { text += `# rule ${oneLine(rule.id)}: no such rule\n`; continue; }
+    const head = `# rule ${oneLine(orDash(rule.name))} (${oneLine(rule.id)})`;
+    if (rule.state === 'UNREADABLE') {
+      text += `${head} | ${rule.enabled ? 'enabled' : 'disabled'} | unreadable: ${RULE_UNREADABLE_REASON}\n`;
+    } else {
+      const schedule = !rule.schedule ? 'unknown' : rule.schedule.allowed ? 'open'
+        : `closed (${oneLine(orDash(rule.schedule.reason))})${rule.schedule.nextAvailable ? `, opens ${oneLine(rule.schedule.nextAvailable)}` : ''}`;
+      const rateLimit = rule.rateLimit ? `until ${oneLine(rule.rateLimit.until)} (${oneLine(rule.rateLimit.connections.join(', '))})` : 'none';
+      text += `${head} | ${rule.enabled ? 'enabled' : 'disabled'} | ${orDash(rule.direction)} | schedule: ${schedule} | rate limit: ${rateLimit}`
+        + ` | connections: ${rule.connection ? oneLine(rule.connection) : 'usable'}\n`;
+    }
+    for (const { direction, state } of rule.polling) {
+      text += state
+        ? `#   polling ${direction} | cursor ${oneLine(state.cursor)} | next run ${oneLine(state.nextRunAt)} | last scan ${oneLine(orDash(state.lastScan))}`
+          + ` | last completed ${oneLine(orDash(state.lastCompletedAt))} | last error: ${state.lastError ? oneLine(redactError(state.lastError) ?? '') : 'none'}\n`
+        : `#   polling ${direction}: no polling state (never polled)\n`;
+    }
+  }
+  return text + moreLine('', context.rules, 'rules');
+}
+
 /** Resolves rule names for a request, once per rule; null when the rule is gone or cannot be read (Pitfalls §25). */
 export function integrationNamer(db: AppDatabase): (integrationId: string | null) => string | null {
   const cache = new Map<string, string | null>();
@@ -199,12 +301,30 @@ export function traceFileContext(db: AppDatabase, traces: readonly TraceSummary[
   return text;
 }
 
-/** A whole file for traces already read: header, context, the traces and the footer. */
+/** The record context block of `scope`, or '' when the scope names no record and no run. */
+function recordContextText(db: AppDatabase, scope: TraceContextScope, deps: TraceRecordContextDeps): string {
+  const context = readRecordContext(db, scope, deps);
+  return context ? renderRecordContext(context) : '';
+}
+
+/**
+ * A whole file for traces already read: header, context, the traces and the footer. With `recordContext`, the
+ * `# context` block of the traces' records and runs follows the rule and connection context.
+ */
 export function renderTraceFile(db: AppDatabase, entries: ReadonlyArray<{ trace: TraceSummary; lines: TraceLine[] }>,
-  info: { version: string; build: string | null; exportedAt?: Date; filter: Record<string, string | number | boolean | undefined> }): string {
+  info: { version: string; build: string | null; exportedAt?: Date; filter: Record<string, string | number | boolean | undefined> },
+  recordContext?: TraceRecordContextDeps): string {
   const outcomes = new Map<string, number>();
+  const traces = entries.map(entry => entry.trace);
   let text = renderHeader({ ...info, exportedAt: info.exportedAt ?? new Date() });
-  text += traceFileContext(db, entries.map(entry => entry.trace));
+  text += traceFileContext(db, traces);
+  if (recordContext) {
+    const runIds = [...new Set(traces.map(trace => trace.runId).filter((id): id is string => id !== null))];
+    text += recordContextText(db, {
+      records: traceRecordRefs(traces), runId: runIds.length === 1 ? runIds[0] : undefined,
+      integrationIds: [...new Set(traces.map(trace => trace.integrationId).filter((id): id is string => id !== null))]
+    }, recordContext);
+  }
   for (const { trace, lines } of entries) {
     text += renderTrace(trace, lines);
     outcomes.set(trace.outcome, (outcomes.get(trace.outcome) ?? 0) + 1);
@@ -216,11 +336,13 @@ export function renderTraceFile(db: AppDatabase, entries: ReadonlyArray<{ trace:
  * Body of GET /api/traces/export as chunks. Pages through `store.list` (200 traces at a time, following `nextCursor`
  * and yielding the event loop between pages) to find the traces, writes the header and rule and connection context,
  * then reads each body with `store.get` so a large export is never held in memory. Stops at `maxTraces` traces or
- * `maxRawBytes` of raw trace body and says so in the footer. Newest trace first, like the list.
+ * `maxRawBytes` of raw trace body and says so in the footer. Newest trace first, like the list. With
+ * `options.recordContext`, an export filtered by `record` or `runId` has the `# context` block of that record (and of
+ * the run's records and queue job) after the rule and connection context, also when no trace matched.
  */
 export async function* exportTraces(db: AppDatabase, store: TraceStore, filters: TraceListFilters,
   info: { version: string; build: string | null; filter: Record<string, string | number | boolean | undefined> },
-  options: { maxTraces?: number; maxRawBytes?: number } = {}): AsyncGenerator<string> {
+  options: { maxTraces?: number; maxRawBytes?: number; recordContext?: TraceRecordContextDeps } = {}): AsyncGenerator<string> {
   const maxTraces = options.maxTraces ?? TRACE_EXPORT_MAX_TRACES;
   const maxRawBytes = options.maxRawBytes ?? TRACE_EXPORT_MAX_RAW_BYTES;
   const namer = integrationNamer(db);
@@ -246,6 +368,15 @@ export async function* exportTraces(db: AppDatabase, store: TraceStore, filters:
   yield renderHeader({ ...info, exportedAt: new Date() });
   const context = traceFileContext(db, found);
   if (context) yield context;
+  if (options.recordContext && (filters.record !== undefined || filters.runId !== undefined)) {
+    const records = [...(filters.record !== undefined ? [filters.record] : []), ...(filters.runId !== undefined ? traceRecordRefs(found) : [])];
+    const block = recordContextText(db, {
+      records, runId: filters.runId,
+      integrationIds: [...new Set([filters.integrationId, ...(filters.runId !== undefined ? found.map(trace => trace.integrationId) : [])]
+        .filter((id): id is string => typeof id === 'string'))]
+    }, options.recordContext);
+    if (block) yield block;
+  }
   const outcomes = new Map<string, number>();
   let written = 0;
   for (const summary of found) {

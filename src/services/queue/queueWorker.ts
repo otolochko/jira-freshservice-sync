@@ -266,9 +266,10 @@ export class QueueWorker {
 
   private async executeJob(job: QueueJob, trace: TraceSession | undefined): Promise<boolean> {
     if (trace) {
-      trace.info(`Job ${job.id} claimed: ${job.type}, tier ${tierName(job.priority)}, attempt ${job.attempts} of ${job.maxAttempts}`, {
+      trace.info(`Job ${job.id} claimed: ${job.type}, tier ${tierName(job.priority)}, attempt ${job.attempts} of ${job.maxAttempts}${job.scheduledBy ? `; scheduled by ${job.scheduledBy}${job.deferralReason ? `: ${job.deferralReason}` : ''}` : ''}`, {
         jobId: job.id, type: job.type, tier: tierName(job.priority), attempt: job.attempts, maxAttempts: job.maxAttempts,
-        dedupKey: job.dedupKey ?? null, scheduledAt: job.scheduledAt ?? null, previousError: job.lastError ?? null, payload: job.payload
+        dedupKey: job.dedupKey ?? null, scheduledAt: job.scheduledAt ?? null, previousError: job.lastError ?? null,
+        ...(job.scheduledBy ? { scheduledBy: job.scheduledBy, deferralReason: job.deferralReason ?? null } : {}), payload: job.payload
       });
     }
     let timedOut = false;
@@ -426,8 +427,9 @@ export class QueueWorker {
           this.db.postponeJob(job.id, new Date(now + delayMs), 'Waiting for another sync of the same record', 'RECORD_BUSY');
           this.countOutcome(job.type, 'deferred');
           if (trace) {
-            trace.info(`Deferred without using an attempt: ${err.message}; consecutive wait ${wait.count}, waiting ${Math.round(delayMs / 1000)} s`,
-              { lockKey: err.lockKey, consecutiveWaits: wait.count, delayMs, totalWaitMs: wait.waitedMs, nextRun: new Date(now + delayMs).toISOString() });
+            const holder = err.describeHolder();
+            trace.info(`Deferred without using an attempt: ${err.message}${holder ? `; ${holder}` : ''}; consecutive wait ${wait.count}, waiting ${Math.round(delayMs / 1000)} s`,
+              { lockKey: err.lockKey, busy: err.reason ?? null, holderRunId: err.holderRunId ?? null, holderTraceId: err.holderTraceId ?? null, consecutiveWaits: wait.count, delayMs, totalWaitMs: wait.waitedMs, nextRun: new Date(now + delayMs).toISOString() });
             trace.end('DEFERRED', 'Waiting for another sync of the same record');
           }
           return true;
@@ -448,8 +450,8 @@ export class QueueWorker {
         this.countOutcome(job.type, 'deferred');
         console.warn(`Queue job ${job.id} postponed ${pauseSec}s after a provider rate limit${connectionIds.length ? ` on connection ${connectionIds.join(', ')}` : ''}`);
         if (trace) {
-          trace.info(`Deferred without using an attempt: provider rate limit, paused ${pauseSec} s`,
-            { connectionIds, pauseSec, classifierDelaySec: classification.retryDelaySec ?? null, until: new Date(until).toISOString(), error: errorMsg });
+          trace.info(`Deferred without using an attempt: provider rate limit, paused ${pauseSec} s${classification.retryDelaySource === 'default' ? ' (no usable retry header, default delay)' : classification.retryDelaySource ? ` (delay from the ${classification.retryDelaySource} header)` : ''}`,
+            { connectionIds, pauseSec, classifierDelaySec: classification.retryDelaySec ?? null, delaySource: classification.retryDelaySource ?? null, until: new Date(until).toISOString(), error: errorMsg });
           trace.end('DEFERRED', 'Provider rate limit');
         }
         return true;
