@@ -669,18 +669,28 @@ export async function handleJiraEvent(ctx: SyncHandlerContext, event: JiraSyncEv
           else noteLeftOut?.('subject', notOnUpdate(summaryMapping));
           if (syncDescription) updatePayload.description = descriptionValue;
           else noteLeftOut?.('description', notOnUpdate(descriptionMapping));
+          // A held status (an unfinished Freshworks -> Jira status write, or a ticket status left unsynced, JFSHD-214) is not
+          // written either: without a baseline no Jira change since the hold can be shown.
           if (!hasStandardMapping('status')) {
-            updatePayload.status = mappedStatus;
-            if (mappedStatus === undefined) statusLeftUnchanged = true;
+            if (jiraStatusHeld) noteLeftOut?.('status', heldStatusReason());
+            else {
+              updatePayload.status = mappedStatus;
+              if (mappedStatus === undefined) statusLeftUnchanged = true;
+            }
           } else noteLeftOut?.('status', ownedByMapping('status'));
           if (!hasStandardMapping('priority')) updatePayload.priority = mappedPriority;
           else noteLeftOut?.('priority', ownedByMapping('priority'));
           if (!hasStandardMapping('responder_id')) updatePayload.responderId = mappedResponderId;
           else noteLeftOut?.('responderId', ownedByMapping('responder_id'));
-          if (mappedCustomFields.custom && Object.keys(mappedCustomFields.custom).length > 0) {
-            updatePayload.customFields = mappedCustomFields.custom;
-          }
-          Object.assign(updatePayload, mappedCustomFields.standard);
+          const notHeld = (entries: Record<string, any>, mappingOf: (key: string) => FieldMapping | undefined) => Object.fromEntries(Object.entries(entries).filter(([key]) => {
+            if (!heldStatusMapping(mappingOf(key))) return true;
+            noteLeftOut?.(key, heldStatusReason());
+            return false;
+          }));
+          const custom = notHeld(mappedCustomFields.custom ?? {}, key =>
+            findPreferredFieldMapping(integration.fieldMappings, 'JIRA_TO_FRESH', false, m => m.freshField === key || m.freshField === `custom_fields.${key}`));
+          if (Object.keys(custom).length > 0) updatePayload.customFields = custom;
+          Object.assign(updatePayload, notHeld(mappedCustomFields.standard ?? {}, findStandardMapping));
         } else {
           // Property-by-property comparison (JiraArtifactsComparator pattern)
           /** The baseline and current values of a mapping's Jira source field, as {@link mappingSourceChanged} compares them. */

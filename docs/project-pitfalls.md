@@ -2664,7 +2664,8 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
   the path), and `FRESH_WINS` writes the Freshworks status.
 - **Rule:** while `pendingJiraTransition` or `pendingPostCreate` is set, or `unsyncedStatus` holds the Jira status (§50), nothing copies the reached (intermediate)
   status to Freshworks: Jira → Freshworks writes the status (Status matrix, or a field mapping from the Jira status to `status` or a custom field) only when it
-  changed since the recorded reached status (a forced run or a mapping change alone does not), and such a real Jira
+  changed since the recorded reached status (a forced run or a mapping change alone does not; a full sync of a link without
+  a Jira baseline does not write it at all, since no change since the hold can be shown), and such a real Jira
   change clears `pendingJiraTransition`, so the resume never sends the copied status back as an echo. A rule that no
   longer syncs Freshworks → Jira drops the flag on its next Jira → Freshworks run. `SyncEngine.resyncLink` (rule
   Resync) then runs Freshworks → Jira like a scheduled check (`RESYNC_CHECKS`: nothing forced, the conflict policy
@@ -4415,7 +4416,8 @@ docs/database.md (the trace file); behaviour: docs/sync-engine.md (Debug traces)
   forced run, a pending field or a status row edit (so the JFSHD-215 replay the other way is not held back by a skip the
   edit itself caused). While that side's baseline status equals it, the other direction treats it like a status held by
   `pendingJiraTransition`: Jira → Freshworks (`jiraStatusHeld`) writes the Jira status only when it really changed since
-  the baseline, never for `forceFieldSync` or a row edit, and Freshworks → Jira moves Jira only on a real change of the
+  the baseline, never for `forceFieldSync` or a row edit (and not at all in a full sync of a link without a Jira baseline),
+  and Freshworks → Jira moves Jira only on a real change of the
   ticket's status. Rule Resync and Resync this pair (forced) keep forcing the other fields but never write a status over
   one left alone on purpose, whichever side they pick. A run that writes the status or finds the pair in step clears it;
   a later real skip replaces it. It is not pending work (`pendingWork`, §12): the pair still counts as active or closed

@@ -1238,3 +1238,82 @@ test('[5] a stale Jira -> Freshworks run (an older read with an earlier status) 
   assert.equal(f.transitions(), transitions);
   assert.equal(f.jira.issue.fields.summary, 'Renamed in Freshworks');
 });
+
+// --- Jira -> Freshworks full sync without a Jira baseline honours the status hold ---
+
+/**
+ * A pair of Jira In Progress and a Closed ticket (5, no row) whose link has no `jiraSnapshot` (a legacy link, or one after a
+ * creation recovery), so the Jira -> Freshworks run is a full sync. `metadata` is added to the link.
+ */
+function noBaselineFixture(t: TestContext, metadata: Partial<NonNullable<SyncLink['metadata']>>, ruleOver: Partial<IntegrationRule> = {}) {
+  const f = handlerFixture(t, { workflow: BLOCKABLE(), start: 'In Progress', ticketStatus: 5, ruleOver });
+  const link = f.stored();
+  link.metadata = { ...link.metadata, jiraSnapshot: undefined, ...metadata };
+  f.db.saveSyncLink(link);
+  assert.equal(f.stored().metadata!.jiraSnapshot, undefined);
+  return f;
+}
+const FRESH_MARKER = { unsyncedStatus: { side: 'FRESH' as const, status: 5 } };
+const writesStatus = (f: { freshWrites: any[] }) => f.freshWrites.some(payload => 'status' in payload);
+const writesOther = (f: { freshWrites: any[] }) => f.freshWrites.some(payload => 'subject' in payload || 'priority' in payload);
+
+test('full sync without a Jira baseline under a FRESH marker writes the other fields, not the status (poll, forced run and Resync)', async t => {
+  const polled = noBaselineFixture(t, FRESH_MARKER);
+  assert.equal(await polled.poll('jira'), true);
+  assert.ok(writesOther(polled), JSON.stringify(polled.freshWrites));
+  assert.equal(writesStatus(polled), false, JSON.stringify(polled.freshWrites));
+  assert.equal(polled.ticket.status, 5);
+  assert.deepEqual(polled.stored().metadata!.unsyncedStatus, { side: 'FRESH', status: 5 }, 'still held');
+
+  const forced = noBaselineFixture(t, FRESH_MARKER);
+  assert.equal(await forced.engine.handleJiraEvent({ issue: { key: 'P-1' }, triggerSource: 'MANUAL', forceFieldSync: true }), true);
+  assert.ok(writesOther(forced));
+  assert.equal(writesStatus(forced), false, JSON.stringify(forced.freshWrites));
+  assert.equal(forced.ticket.status, 5);
+
+  const resync = noBaselineFixture(t, FRESH_MARKER, { conflictResolution: 'JIRA_WINS' });
+  assert.equal(await resync.engine.resyncLink('rule', 'link'), true);
+  assert.ok(writesOther(resync));
+  assert.equal(writesStatus(resync), false, JSON.stringify(resync.freshWrites));
+  assert.equal(resync.ticket.status, 5);
+});
+
+test('full sync without a Jira baseline while a Freshworks -> Jira status write is pending writes no status and no mirror of the Jira status', async t => {
+  const mirror = { fieldMappings: [{ jiraField: 'status', freshField: 'custom_fields.cf_jira_status', direction: 'JIRA_TO_FRESH' }] } as Partial<IntegrationRule>;
+  for (const pending of [{ pendingPostCreate: true }, { pendingJiraTransition: 'Done' }]) {
+    const f = noBaselineFixture(t, pending, mirror);
+    await f.poll('jira');
+    assert.ok(writesOther(f), `${JSON.stringify(pending)}: ${JSON.stringify(f.freshWrites)}`);
+    assert.equal(writesStatus(f), false, `${JSON.stringify(pending)}: ${JSON.stringify(f.freshWrites)}`);
+    assert.equal(f.freshWrites.some(payload => payload.customFields?.cf_jira_status !== undefined), false, `${JSON.stringify(pending)}: the mirror is left out too`);
+    assert.equal(f.ticket.status, 5);
+    assert.equal(f.ticket.custom_fields.cf_jira_status, undefined);
+  }
+});
+
+test('full sync without a Jira baseline under a FRESH marker leaves out a mapping into the Freshworks status, whatever Jira field it reads', async t => {
+  // JIRA_WINS: the Freshworks ticket is the newer side here, which LAST_WINS would not let a poll overwrite.
+  const mapping = { conflictResolution: 'JIRA_WINS', fieldMappings: [{ jiraField: 'customfield_1', freshField: 'status', direction: 'JIRA_TO_FRESH', valueMapping: [{ from: 'Gold', to: '3' }] }] } as Partial<IntegrationRule>;
+  const f = noBaselineFixture(t, FRESH_MARKER, mapping);
+  f.jira.issue.fields.customfield_1 = 'Gold';
+  await f.poll('jira');
+  assert.ok(writesOther(f), JSON.stringify(f.freshWrites));
+  assert.equal(writesStatus(f), false, JSON.stringify(f.freshWrites));
+  assert.equal(f.ticket.status, 5);
+});
+
+test('control: the same link without a hold gets the full sync, status and mirror included', async t => {
+  const plain = noBaselineFixture(t, {});
+  await plain.poll('jira');
+  assert.deepEqual(plain.freshWrites.map(payload => payload.status).filter(value => value !== undefined), [3], 'In Progress -> 3');
+  assert.equal(plain.ticket.status, 3);
+
+  const mirror = noBaselineFixture(t, {}, { fieldMappings: [{ jiraField: 'status', freshField: 'custom_fields.cf_jira_status', direction: 'JIRA_TO_FRESH' }] } as any);
+  await mirror.poll('jira');
+  assert.equal(mirror.ticket.custom_fields.cf_jira_status, 'In Progress');
+
+  const mapped = noBaselineFixture(t, {}, { conflictResolution: 'JIRA_WINS', fieldMappings: [{ jiraField: 'customfield_1', freshField: 'status', direction: 'JIRA_TO_FRESH', valueMapping: [{ from: 'Gold', to: '3' }] }] } as any);
+  mapped.jira.issue.fields.customfield_1 = 'Gold';
+  await mapped.poll('jira');
+  assert.equal(String(mapped.ticket.status), '3', 'the mapping writes the status');
+});
