@@ -3144,6 +3144,19 @@ that the opposite poll reads back, so each needs its own echo and loss guard. Co
     matched by a token replacement; a header in the hash would make a template change look like an edit of every source
     comment and rewrite every copy. A template change edits no existing copy: a copy gets the current header only when
     its source is edited.
+- **Rule (an agent's Freshworks conversation is named by its user):** `freshNoteAuthorWithSource` (`commentSync.ts`)
+  takes `from_email` as the author only for an incoming conversation (or one without `incoming`); for an agent's
+  conversation (`incoming: false`) it resolves `user_id` first (`getUserDisplayName`: agent, then requester or contact)
+  and falls back to `from_email`, then `Freshworks User`.
+  - **Why:** Freshdesk fills `from_email` of every agent conversation, public or private, with the helpdesk mailbox
+    (`support <support@…>`), so every agent's comment in Jira was headed by the mailbox (seen live on 2026-12-21);
+    Freshservice leaves it empty on notes. The header is outside the hash (rule above), so the change rewrites no copy.
+  - **Known remainder:** on Freshservice, `GET /api/v2/agents/<id>` and `/requesters/<id>` answer HTTP 403 unless the
+    connection's agent has an account-level admin role (Account Admin; workspace roles such as IT Agent, IT Supervisor
+    or Workspace Admin are not enough, checked live on 2026-12-21), and the header says `Freshworks User`. The debug
+    trace's header line names the cause (`author`: `fallback (user … is not readable (HTTP 403) …)`).
+  - **Check:** `src/tests/commentFormatting.test.ts` ("an agent's conversation (incoming false) …", "the header trace
+    line names …"), `src/tests/freshClient.test.ts` ("userLookupForbidden …").
 - **Rule (no `[###` in rule text):** title and header templates containing `[###` are rejected (`src/routes/api.ts`).
   - **Why:** `[###jira-sync-hub:…]` starts the pairing, creation and comment markers that pairing detection, marker
     stripping and creation recovery look for (§2, §5); rule text must never imitate one.
@@ -4145,7 +4158,8 @@ docs/database.md (the trace file); behaviour: docs/sync-engine.md (Debug traces)
   `changedMappingSignatureKeys`, `compareJiraField` / `jiraFieldMatches`. The resource passes (PR 3) follow the same
   pairs: `jiraCommentSkipReason` / `copiesJiraComment` and `freshConversationSkipReason` / `copiesFreshConversation`
   (a comment skip reason is `=== null` of the decision), `jiraCommentVisibility` / `isJiraCommentInternal`,
-  `renderCommentHeaderWithSource` / `renderCommentHeader`, `conversationExclusion` (the attachment exclusion of a
+  `renderCommentHeaderWithSource` / `renderCommentHeader`, `freshNoteAuthorWithSource` / `freshNoteAuthor` (where the
+  Freshworks author in a header came from, including a forbidden user lookup), `conversationExclusion` (the attachment exclusion of a
   conversation: one function returning the reason or null), `explainFreshDescriptionToWrite` /
   `freshDescriptionToWrite`, `jiraImagesHeldBy` / `jiraHoldsTransferredImages`,
   `transferJiraAttachmentWithOutcome` / `transferJiraAttachmentToFresh`, `findSyncedAttachmentRow` /

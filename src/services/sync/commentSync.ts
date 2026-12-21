@@ -716,10 +716,11 @@ async function renderJiraCommentBody(
       throw imgErr;
     }
   }
+  const author = await freshNoteAuthorWithSource(conv, freshClient);
   const { header, source: headerSource } = renderCommentHeaderWithSource(integration, 'FRESH_TO_JIRA',
-    { author: await freshNoteAuthor(conv, freshClient), created: conv.created_at, jiraKey, freshId: freshTicketId });
+    { author: author.name, created: conv.created_at, jiraKey, freshId: freshTicketId });
   traceDetail(trace => {
-    trace.debug(`Freshworks conversation ${conv.id}: header from ${headerSource}`, { header, source: headerSource });
+    trace.debug(`Freshworks conversation ${conv.id}: header from ${headerSource}`, { header, source: headerSource, author: author.source() });
     if (!inlineImagesOn && hasImages) trace.debug(`Freshworks conversation ${conv.id}: inline images not embedded: syncInlineImages is off`);
   });
   const bodyAdf = hasHtml ? embedInlineMedia(htmlToAdf(processedHtml), mediaIds) : textToAdf(plainFallback);
@@ -734,16 +735,39 @@ async function renderJiraCommentBody(
   };
 }
 
-/** Author shown in the header of a Freshworks note's Jira copy: from_email, else the user's name, else a generic label. */
+/** Author shown in the header of a Freshworks note's Jira copy. See {@link freshNoteAuthorWithSource}. */
 async function freshNoteAuthor(conv: any, freshClient: FreshClient): Promise<string> {
-  let authorName: string = conv.from_email || '';
-  if (!authorName && conv.user_id != null) {
-    // Private notes carry no from_email; the name is cosmetic, so a failed lookup must not fail delivery.
-    try { authorName = (await freshClient.getUserDisplayName(Number(conv.user_id))) || ''; }
+  return (await freshNoteAuthorWithSource(conv, freshClient)).name;
+}
+
+/**
+ * Author shown in the header of a Freshworks conversation's Jira copy, and (for a debug trace, Project Pitfalls §48)
+ * where it came from. An incoming conversation (a requester's email or reply) names its author in from_email. An
+ * agent's conversation (`incoming: false`) does not: Freshdesk fills from_email with the helpdesk mailbox
+ * (`support <support@…>`) and private notes leave it empty, so the user_id is resolved first and from_email is only the
+ * fallback. A conversation without `incoming` keeps from_email first. The name is cosmetic: a failed lookup never fails
+ * delivery and ends in `Freshworks User`.
+ */
+async function freshNoteAuthorWithSource(conv: any, freshClient: FreshClient): Promise<{ name: string; source: () => string }> {
+  const fromEmail = String(conv.from_email || '');
+  if (fromEmail && conv.incoming !== false) return { name: fromEmail, source: () => 'from_email' };
+  let name = '';
+  let failed = false;
+  if (conv.user_id != null) {
+    try { name = (await freshClient.getUserDisplayName(Number(conv.user_id))) || ''; }
     catch (err: any) {
+      failed = true;
       console.warn(`[SyncEngine] Could not resolve Freshworks user ${conv.user_id}:`, err?.message);
       currentTrace()?.warn(`[SyncEngine] Could not resolve Freshworks user ${conv.user_id}: ${err?.message}`);
     }
   }
-  return authorName || 'Freshworks User';
+  if (name) return { name, source: () => `user ${conv.user_id}` };
+  // Why the user_id named nobody; built only when a trace asks.
+  const why = () => conv.user_id == null ? 'no user_id'
+    : failed ? `the lookup of user ${conv.user_id} failed`
+      : freshClient.userLookupForbidden?.(Number(conv.user_id))
+        ? `user ${conv.user_id} is not readable (HTTP 403): the connection's agent may not read agents or requesters`
+        : `user ${conv.user_id} has no name`;
+  if (fromEmail) return { name: fromEmail, source: () => `from_email (an agent's conversation; ${why()})` };
+  return { name: 'Freshworks User', source: () => `fallback (${why()})` };
 }
