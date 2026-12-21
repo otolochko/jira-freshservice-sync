@@ -725,7 +725,8 @@ export async function handleJiraEvent(ctx: SyncHandlerContext, event: JiraSyncEv
             if (statusChanged) {
               trace.debug('Change detection: status changed', { ...traceFieldDifference('status', prevJiraSnapshot.status, currentJiraSnapshot.status),
                 why: jiraStatusHeld ? 'held status' : forced ? 'forced' : statusReplay.replay ? 'mapping changed' : 'value changed',
-                ...(statusReplay.replay && !forced ? { statusRows: statusReplay.reason, recordedMapping: statusReplay.recorded ?? null, currentMapping: statusReplay.current ?? null } : {}) });
+                // The status rows' comparison only when it is the reason (not for a held status or a forced run).
+                ...(!jiraStatusHeld && !forced && statusReplay.replay ? { statusRows: statusReplay.reason, recordedMapping: statusReplay.recorded ?? null, currentMapping: statusReplay.current ?? null } : {}) });
             } else if (statusReplay.reason === 'same mapping' && !hasStandardMapping('status')) {
               trace.debug(`Status rows changed, but they still map Jira status ${JSON.stringify(prevJiraSnapshot.status)} to Freshworks status ${String(statusReplay.current?.to ?? 'none')}: the status is not sent again`,
                 { recordedMapping: statusReplay.recorded, currentMapping: statusReplay.current });
@@ -745,7 +746,8 @@ export async function handleJiraEvent(ctx: SyncHandlerContext, event: JiraSyncEv
           } else {
             if (statusChanged && !hasStandardMapping('status')) statusLeftUnchanged = true;
             noteLeftOut?.('status', hasStandardMapping('status') ? ownedByMapping('status') : statusChanged ? noStatusRow
-              : jiraStatusHeld && (event.forceFieldSync || jiraMappingChanged('@status')) ? heldStatusReason() : undefined);
+              // Held back only when this run would otherwise have written it: forced, or the rows now map the status differently.
+              : jiraStatusHeld && (event.forceFieldSync || statusReplay.replay) ? heldStatusReason() : undefined);
           }
           if (priorityChanged && !hasStandardMapping('priority') && mappedPriority !== undefined) {
             updatePayload.priority = mappedPriority;
