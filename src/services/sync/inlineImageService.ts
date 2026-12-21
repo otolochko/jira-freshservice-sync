@@ -4,7 +4,8 @@ import { FreshClient } from '../freshservice/freshClient.js';
 import { adfToText, htmlToAdf } from '../jira/adfHelper.js';
 import { DomUtils, parseDocument } from 'htmlparser2';
 import { assertAttachmentSize, isAttachmentPolicyRejection, isAttachmentTooLarge } from '../http/attachmentDownloader.js';
-import { isSignedUrl, omittedImageKey, transferredImagePlaceholder } from './inlineMediaEmbedding.js';
+import { isSignedUrl, omittedImageKey, traceErrorText, transferredImagePlaceholder } from './inlineMediaEmbedding.js';
+import { tracePass } from '../trace/tracePass.js';
 import type { TransferredDescriptionImage } from '../../types/index.js';
 
 /** Remembers which inline images already exist as Jira attachments for one linked pair. */
@@ -181,6 +182,7 @@ export class InlineImageService {
       return { transformedHtml: html, transformedText: adfToText(htmlToAdf(html)).trim(), downloadedCount: 0, media: [], omitted: [], tiedCount: 0 };
     }
 
+    const pass = tracePass('Images (Freshworks → Jira)');
     let transformedHtml = '';
     let lastEnd = 0;
     let downloadedCount = 0;
@@ -204,31 +206,39 @@ export class InlineImageService {
       // Never trust a user-controlled src when a matching attachment has no usable URL.
       const src = metadata ? attachmentUrl(metadata) : image.attribs.src;
       if (metadata && !src) throw new Error('Freshworks inline attachment metadata has no usable URL');
-      if (!src) continue;
+      if (!src) { pass?.item('skipped (no src)', { msg: `Image ${index} of ${images.length}: no src, left as it is` }); continue; }
       if (image.startIndex == null || image.endIndex == null) throw new Error('Inline image location unavailable');
-      const omitImage = () => {
+      // Never the URL: the image is named by its position, its provider attachment id and its size.
+      const imageData = () => ({ index, of: images.length, freshId, dataId, providerMetadata: Boolean(metadata), size: metadata?.size });
+      // `kind` is the short reason counted on the pass, `why` the decision that keeps the placeholder (never a URL).
+      const omitImage = (kind: 'unverified URL' | 'size limit' | 'policy rejection', why: string, error?: unknown) => {
         const copy = options?.tied?.(image.attribs);
         if (copy) tiedCount++;
         else omitted.push(omittedImageKey(image.attribs));
         transformedHtml += `${html.slice(lastEnd, image.startIndex!)}${copy ? transferredImagePlaceholder(copy) : '<em>[Image omitted]</em>'}`;
         lastEnd = image.endIndex! + 1;
+        pass?.item(copy ? 'shown as its Jira copy' : `placeholder kept (${kind})`, { msg: copy
+          ? `Image ${index} of ${images.length} not downloaded (${why}): the registry ties it to the Jira copy "${copy}"`
+          : `Image ${index} of ${images.length} not transferred, "[Image omitted]" kept: ${why}`,
+        data: { ...imageData(), ...(error ? { error: traceErrorText(error) } : {}) } });
       };
       if (!metadata && isFreshApiAttachmentUrl(src)) {
-        if (options?.omitRejected) { omitImage(); continue; }
+        if (options?.omitRejected) { omitImage('unverified URL', 'an unverified Freshworks attachment URL without provider metadata (Project Pitfalls §6)'); continue; }
         throw new Error('Unverified Freshworks attachment URL rejected');
       }
       const idKey = freshId ? `inline:id:${freshId}` : undefined;
       // A verified data-id tolerates expiring provider URLs; other images require a content hash.
       let filename = idKey ? registry?.find(idKey, freshId) : undefined;
       let mediaAttachmentId: string | null = filename && idKey ? registry?.attachmentId?.(idKey, freshId) ?? null : null;
+      if (filename) pass?.item('already in Jira (Freshworks attachment id)');
       if (!filename) {
         // Images without an id whose URLs differ only in the signature share one key, so such a key proves nothing here.
         const identified = Boolean(freshId || image.attribs['data-id'] || !isSignedUrl(src));
-        if (options?.omitRejected && identified && registry?.isOversized?.(omittedImageKey(image.attribs), freshId)) { omitImage(); continue; }
+        if (options?.omitRejected && identified && registry?.isOversized?.(omittedImageKey(image.attribs), freshId)) { omitImage('size limit', 'over a size limit, recorded by an earlier run (oversize ledger row)'); continue; }
         const omitOversized = (err: unknown): boolean => {
           if (!options?.omitRejected || !isAttachmentTooLarge(err)) return false;
           registry?.oversized?.(omittedImageKey(image.attribs), jiraKey, err, freshId);
-          omitImage();
+          omitImage('size limit', 'over a size limit (Sync Hub download cap or a provider refusal, Project Pitfalls §44)', err);
           return true;
         };
         let buffer: Buffer;
@@ -238,13 +248,16 @@ export class InlineImageService {
             ? await freshClient.downloadAttachment(src)
             : await freshClient.downloadAttachment(src, { allowCredentialed: false });
         } catch (err) {
-          if (options?.omitRejected && !metadata && isAttachmentPolicyRejection(err)) { omitImage(); continue; }
+          if (options?.omitRejected && !metadata && isAttachmentPolicyRejection(err)) { omitImage('policy rejection', 'the download policy rejected the URL, nothing was fetched (Project Pitfalls §6)', err); continue; }
           if (omitOversized(err)) continue;
+          pass?.item('failed (download)', { level: 'WARN', msg: `Image ${index} of ${images.length} could not be downloaded: ${traceErrorText(err)}`, data: imageData() });
+          pass?.end();
           throw err;
         }
         const hashKey = `inline:sha:${crypto.createHash('sha256').update(buffer).digest('hex')}`;
         filename = registry?.find(hashKey, freshId);
         if (filename) mediaAttachmentId = registry?.attachmentId?.(hashKey, freshId) ?? null;
+        if (filename) pass?.item('already in Jira (same content)');
         if (!filename) {
           const filenameId = image.attribs['data-id']?.replace(/[^a-zA-Z0-9_-]/g, '_');
           filename = `inline_${filenameId || Date.now()}_${index}.${imageExtension(buffer)}`;
@@ -252,7 +265,12 @@ export class InlineImageService {
           if (registry?.upload) {
             let uploaded: { filename: string; id: string };
             try { uploaded = await registry.upload(hashKey, filename, buffer, jiraKey, jiraClient, freshId); }
-            catch (err) { if (omitOversized(err)) continue; throw err; }
+            catch (err) {
+              if (omitOversized(err)) continue;
+              pass?.item('failed (upload to Jira)', { level: 'WARN', msg: `Image ${index} of ${images.length} could not be uploaded to Jira ${jiraKey}: ${traceErrorText(err)}`, data: imageData() });
+              pass?.end();
+              throw err;
+            }
             filename = uploaded.filename;
             jiraAttachmentId = uploaded.id;
           } else {
@@ -263,6 +281,8 @@ export class InlineImageService {
           registry?.record(hashKey, filename, jiraAttachmentId, buffer.length, freshId);
         }
         if (idKey) registry?.record(idKey, filename, mediaAttachmentId, buffer.length, freshId);
+        pass?.item('transferred', { msg: `Image ${index} of ${images.length} transferred to Jira ${jiraKey} as ${filename}`,
+          data: { ...imageData(), filename, jiraAttachmentId: mediaAttachmentId, bytes: buffer.length } });
       }
       downloadedCount++;
       media.push({ filename, jiraAttachmentId: mediaAttachmentId, key: omittedImageKey(image.attribs) });
@@ -273,6 +293,7 @@ export class InlineImageService {
     }
 
     transformedHtml += html.slice(lastEnd);
+    pass?.end({ images: images.length, omitRejected: Boolean(options?.omitRejected) });
 
     return {
       transformedHtml,

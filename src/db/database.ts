@@ -181,6 +181,54 @@ function holdFilterSql(hold: QueueHoldFilter): string {
   return [LIVE_HOLD_SQL[hold as LiveHold], STORED_HOLD_SQL[hold as StoredHold]].filter(Boolean).map(sql => flagSql(sql!)).join(' OR ');
 }
 
+/** The hold flag columns of a queue row, from the same SQL as the `hold` filter (`LIVE_HOLD_SQL`, `STORED_HOLD_SQL`). */
+function queueHoldColumns(): string {
+  return [
+    ...(Object.keys(LIVE_HOLD_SQL) as LiveHold[]).map(kind => `${flagSql(LIVE_HOLD_SQL[kind])} AS live_${kind}`),
+    ...(Object.keys(STORED_HOLD_SQL) as StoredHold[]).map(kind => `${flagSql(STORED_HOLD_SQL[kind])} AS stored_${kind}`),
+    `${flagSql(READY_SQL)} AS hold_ready`, `${flagSql(SCHEDULE_APPLIES_SQL)} AS schedule_applies`
+  ].map(column => `, ${column}`).join('');
+}
+
+/** The parameters of the hold SQL for a wait state. */
+function queueWaitParams(wait: QueueWaitSql): Record<string, unknown> {
+  return {
+    now: wait.now, paused: wait.paused ? 1 : 0, scheduleRules: JSON.stringify(wait.scheduleRules), scheduleClosed: JSON.stringify(wait.scheduleClosed),
+    rateLimited: JSON.stringify(wait.rateLimited), connectionDown: JSON.stringify(wait.connectionDown), runningKeys: JSON.stringify(wait.runningKeys)
+  };
+}
+
+/** The holds of a row read with {@link queueHoldColumns}. */
+function queueHoldsOf(flags: any): QueueRowHolds {
+  return {
+    live: (Object.keys(LIVE_HOLD_SQL) as LiveHold[]).filter(kind => flags[`live_${kind}`] === 1),
+    stored: (Object.keys(STORED_HOLD_SQL) as StoredHold[]).filter(kind => flags[`stored_${kind}`] === 1),
+    ready: flags.hold_ready === 1,
+    scheduleApplies: flags.schedule_applies === 1
+  };
+}
+
+/** The columns of a queue list row (never more of the payload than its entity label and record). */
+const QUEUE_LIST_COLUMNS = `id, type, status, attempts, max_attempts, last_error, scheduled_at, created_at, updated_at, payload,
+        priority, integration_id, retry_budget, scheduled_by, deferral_reason, deferred_at`;
+
+/** A queue list row from its columns; only a short entity label and the record are derived from the payload. */
+function queueListRow(row: any, holds?: QueueRowHolds): QueueListRow {
+  let payload: any = {};
+  try { payload = JSON.parse(row.payload) ?? {}; } catch { /* label falls back to the type */ }
+  const entity = [payload.jiraKey ?? (payload.freshTicketId != null ? `#${payload.freshTicketId}` : undefined),
+    payload.integrationId, payload.direction].filter(part => typeof part === 'string' || typeof part === 'number').join(' ');
+  return { id: row.id, type: row.type, status: row.status, attempts: row.attempts, maxAttempts: row.max_attempts,
+    lastError: row.last_error, scheduledAt: row.scheduled_at, createdAt: row.created_at, updatedAt: row.updated_at, entity,
+    // The record the job is about, for display URLs; the API route returns only the integrationId (error hints).
+    // A corrupt payload falls back to the column, which the hold flags read too.
+    integrationId: typeof payload.integrationId === 'string' ? payload.integrationId : (row.integration_id ?? undefined),
+    jiraKey: typeof payload.jiraKey === 'string' ? payload.jiraKey : undefined,
+    freshTicketId: Number.isSafeInteger(Number(payload.freshTicketId)) && Number(payload.freshTicketId) > 0 ? Number(payload.freshTicketId) : undefined,
+    priority: row.priority, retryBudget: row.retry_budget ?? null, scheduledBy: row.scheduled_by ?? null, deferralReason: row.deferral_reason ?? null, deferredAt: row.deferred_at ?? null,
+    ...(holds ? { holds } : {}) };
+}
+
 /** A PENDING job's holds as read by listQueueJobs. */
 export interface QueueRowHolds {
   live: LiveHold[];
@@ -2891,21 +2939,31 @@ export class AppDatabase {
       .get(syncLinkId, freshAttachmentId, jiraAttachmentId));
   }
 
-  isAttachmentSynced(syncLinkId: string, _fileName: string, _fileSize: number, fileHash?: string, jiraAttachmentId?: string, freshAttachmentId?: number): boolean {
+  isAttachmentSynced(syncLinkId: string, fileName: string, fileSize: number, fileHash?: string, jiraAttachmentId?: string, freshAttachmentId?: number): boolean {
+    return this.findSyncedAttachmentRow(syncLinkId, fileName, fileSize, fileHash, jiraAttachmentId, freshAttachmentId) !== null;
+  }
+
+  /**
+   * The ledger row {@link isAttachmentSynced} decides on, or null: the first match by Jira attachment id, Freshworks
+   * attachment id, then file hash. Its `fileHash` tells a file copied from one skipped for its size (`oversize:…`).
+   */
+  findSyncedAttachmentRow(syncLinkId: string, _fileName: string, _fileSize: number, fileHash?: string, jiraAttachmentId?: string, freshAttachmentId?: number):
+    { jiraAttachmentId: string | null; freshAttachmentId: number | null; fileHash: string | null } | null {
+    const pick = (row: any) => row ? { jiraAttachmentId: row.jira_attachment_id ?? null, freshAttachmentId: row.fresh_attachment_id ?? null, fileHash: row.file_hash ?? null } : null;
     if (jiraAttachmentId) {
-      const row = this.db.prepare('SELECT id FROM synced_attachments WHERE sync_link_id = ? AND jira_attachment_id = ?').get(syncLinkId, jiraAttachmentId);
-      if (row) return true;
+      const row = this.db.prepare('SELECT jira_attachment_id, fresh_attachment_id, file_hash FROM synced_attachments WHERE sync_link_id = ? AND jira_attachment_id = ?').get(syncLinkId, jiraAttachmentId);
+      if (row) return pick(row);
     }
     if (freshAttachmentId) {
-      const row = this.db.prepare('SELECT id FROM synced_attachments WHERE sync_link_id = ? AND fresh_attachment_id = ?').get(syncLinkId, freshAttachmentId);
-      if (row) return true;
+      const row = this.db.prepare('SELECT jira_attachment_id, fresh_attachment_id, file_hash FROM synced_attachments WHERE sync_link_id = ? AND fresh_attachment_id = ?').get(syncLinkId, freshAttachmentId);
+      if (row) return pick(row);
     }
     if (fileHash) {
-      const row = this.db.prepare('SELECT id FROM synced_attachments WHERE sync_link_id = ? AND file_hash = ?').get(syncLinkId, fileHash);
-      if (row) return true;
+      const row = this.db.prepare('SELECT jira_attachment_id, fresh_attachment_id, file_hash FROM synced_attachments WHERE sync_link_id = ? AND file_hash = ?').get(syncLinkId, fileHash);
+      if (row) return pick(row);
     }
     // Names and sizes can coincide for different content; they are not identities.
-    return false;
+    return null;
   }
 
   /** Bind one unclaimed inline upload to a provider attachment, within the same link. */
@@ -3157,9 +3215,11 @@ export class AppDatabase {
   }
 
   /** Seed before discovery so failed first runs retain their original lower bound. */
-  getOrCreatePollingState(integrationId: string, direction: PollingState['direction'], now: string): PollingState {
-    this.db.prepare(`INSERT OR IGNORE INTO polling_state (integration_id, direction, cursor, next_run_at)
+  getOrCreatePollingState(integrationId: string, direction: PollingState['direction'], now: string, onCreated?: () => void): PollingState {
+    const inserted = this.db.prepare(`INSERT OR IGNORE INTO polling_state (integration_id, direction, cursor, next_run_at)
       VALUES (?, ?, ?, ?)`).run(integrationId, direction, now, now);
+    // Trace only: tells the caller that this call created the row.
+    if (inserted.changes > 0) onCreated?.();
     return this.getPollingStates().find(state => state.integrationId === integrationId && state.direction === direction)!;
   }
 
@@ -3312,28 +3372,11 @@ export class AppDatabase {
     if (filters.integrationId !== undefined) where.push('integration_id = @integrationId');
     if (filters.priority !== undefined) where.push('priority = @priority');
     if (filters.hold) where.push(`(${holdFilterSql(filters.hold)})`);
-    const liveKinds = Object.keys(LIVE_HOLD_SQL) as LiveHold[];
-    const storedKinds = Object.keys(STORED_HOLD_SQL) as StoredHold[];
-    const holdsOf = (flags: any): QueueRowHolds => ({
-      live: liveKinds.filter(kind => flags[`live_${kind}`] === 1),
-      stored: storedKinds.filter(kind => flags[`stored_${kind}`] === 1),
-      ready: flags.hold_ready === 1,
-      scheduleApplies: flags.schedule_applies === 1
-    });
-    const holdColumns = wait ? [
-      ...liveKinds.map(kind => `${flagSql(LIVE_HOLD_SQL[kind])} AS live_${kind}`),
-      ...storedKinds.map(kind => `${flagSql(STORED_HOLD_SQL[kind])} AS stored_${kind}`),
-      `${flagSql(READY_SQL)} AS hold_ready`, `${flagSql(SCHEDULE_APPLIES_SQL)} AS schedule_applies`
-    ].map(column => `, ${column}`).join('') : '';
+    const holdColumns = wait ? queueHoldColumns() : '';
     const params: Record<string, unknown> = {
-      status, limit, offset, integrationId: filters.integrationId, priority: filters.priority,
-      ...(wait ? {
-        now: wait.now, paused: wait.paused ? 1 : 0, scheduleRules: JSON.stringify(wait.scheduleRules), scheduleClosed: JSON.stringify(wait.scheduleClosed),
-        rateLimited: JSON.stringify(wait.rateLimited), connectionDown: JSON.stringify(wait.connectionDown), runningKeys: JSON.stringify(wait.runningKeys)
-      } : {})
+      status, limit, offset, integrationId: filters.integrationId, priority: filters.priority, ...(wait ? queueWaitParams(wait) : {})
     };
-    const rows = this.db.prepare(`SELECT id, type, status, attempts, max_attempts, last_error, scheduled_at, created_at, updated_at, payload,
-        priority, integration_id, retry_budget, scheduled_by, deferral_reason, deferred_at
+    const rows = this.db.prepare(`SELECT ${QUEUE_LIST_COLUMNS}
       FROM queue_jobs WHERE ${where.join(' AND ')} ORDER BY updated_at DESC, id LIMIT @limit OFFSET @offset`).all(params) as any[];
     const total = (this.db.prepare(`SELECT COUNT(*) AS count FROM queue_jobs WHERE ${where.join(' AND ')}`).get(params) as any).count as number;
     // The holds of the page's rows only (the sort would otherwise compute them for every match), with the same parameters
@@ -3343,21 +3386,7 @@ export class AppDatabase {
       for (const flags of this.db.prepare(`SELECT id${holdColumns} FROM queue_jobs WHERE id IN (SELECT value FROM json_each(@ids))`)
         .all({ ...params, ids: JSON.stringify(rows.map(row => row.id)) }) as any[]) flagsById.set(flags.id, flags);
     }
-    const jobs = rows.map((row): QueueListRow => {
-      let payload: any = {};
-      try { payload = JSON.parse(row.payload) ?? {}; } catch { /* label falls back to the type */ }
-      const entity = [payload.jiraKey ?? (payload.freshTicketId != null ? `#${payload.freshTicketId}` : undefined),
-        payload.integrationId, payload.direction].filter(part => typeof part === 'string' || typeof part === 'number').join(' ');
-      return { id: row.id, type: row.type, status: row.status, attempts: row.attempts, maxAttempts: row.max_attempts,
-        lastError: row.last_error, scheduledAt: row.scheduled_at, createdAt: row.created_at, updatedAt: row.updated_at, entity,
-        // The record the job is about, for display URLs; the API route returns only the integrationId (error hints).
-        // A corrupt payload falls back to the column, which the hold flags read too.
-        integrationId: typeof payload.integrationId === 'string' ? payload.integrationId : (row.integration_id ?? undefined),
-        jiraKey: typeof payload.jiraKey === 'string' ? payload.jiraKey : undefined,
-        freshTicketId: Number.isSafeInteger(Number(payload.freshTicketId)) && Number(payload.freshTicketId) > 0 ? Number(payload.freshTicketId) : undefined,
-        priority: row.priority, retryBudget: row.retry_budget ?? null, scheduledBy: row.scheduled_by ?? null, deferralReason: row.deferral_reason ?? null, deferredAt: row.deferred_at ?? null,
-        ...(wait ? { holds: holdsOf(flagsById.get(row.id) ?? {}) } : {}) };
-    });
+    const jobs = rows.map(row => queueListRow(row, wait ? queueHoldsOf(flagsById.get(row.id) ?? {}) : undefined));
     return { jobs, total };
   }
 
@@ -3562,7 +3591,9 @@ export class AppDatabase {
           updatedAt: row.updated_at,
           priority: row.priority,
           dedupKey: row.dedup_key ?? null,
-          integrationId: row.integration_id ?? null
+          integrationId: row.integration_id ?? null,
+          scheduledBy: row.scheduled_by ?? null,
+          deferralReason: row.deferral_reason ?? null
         } as QueueJob;
       }
     })();
@@ -4059,5 +4090,43 @@ export class AppDatabase {
 
   close(): void {
     this.db.close();
+  }
+
+  // --- Debug trace file context (JFSHD-213, Project Pitfalls §48): read-only lookups by record, link or job id (§27) ---
+
+  /**
+   * The queue jobs with one of `match.dedupKeys` (`idx_queue_dedup`) or `match.ids` (primary key), newest update first:
+   * at most `limit`, and how many match. Never the payload. With `wait`, each row carries its holds from the same SQL as
+   * listQueueJobs and its `hold` filter (`LIVE_HOLD_SQL`, `STORED_HOLD_SQL`, `READY_SQL`, `SCHEDULE_APPLIES_SQL`); they
+   * mean something for PENDING rows only. Reads only.
+   */
+  listQueueJobsByKeys(match: { dedupKeys: string[]; ids: string[] }, limit: number, wait?: QueueWaitSql): { jobs: QueueListRow[]; total: number } {
+    const params: Record<string, unknown> = {
+      keys: JSON.stringify(match.dedupKeys), ids: JSON.stringify(match.ids), limit, ...(wait ? queueWaitParams(wait) : {})
+    };
+    const matched = `SELECT rowid FROM queue_jobs WHERE dedup_key IN (SELECT value FROM json_each(@keys))
+      UNION SELECT rowid FROM queue_jobs WHERE id IN (SELECT value FROM json_each(@ids))`;
+    const rows = this.db.prepare(`SELECT ${QUEUE_LIST_COLUMNS}
+      FROM queue_jobs WHERE rowid IN (${matched}) ORDER BY updated_at DESC, id LIMIT @limit`).all(params) as any[];
+    const total = (this.db.prepare(`SELECT COUNT(*) AS count FROM (${matched})`).get(params) as { count: number }).count;
+    // The holds of the returned rows only, as listQueueJobs does, in the same synchronous call.
+    const flagsById = new Map<string, any>();
+    if (wait && rows.length) {
+      for (const flags of this.db.prepare(`SELECT id${queueHoldColumns()} FROM queue_jobs WHERE id IN (SELECT value FROM json_each(@rowIds))`)
+        .all({ ...params, rowIds: JSON.stringify(rows.map(row => row.id)) }) as any[]) flagsById.set(flags.id, flags);
+    }
+    const jobs = rows.map(row => queueListRow(row, wait ? queueHoldsOf(flagsById.get(row.id) ?? {}) : undefined));
+    return { jobs, total };
+  }
+
+  /** The ignored_records row of one record under one rule (its unique index); null when the record is not ignored there. */
+  getIgnoredRecord(integrationId: string, provider: IgnoredRecord['provider'], recordId: string): IgnoredRecord | null {
+    const row = this.db.prepare('SELECT * FROM ignored_records WHERE integration_id = ? AND provider = ? AND record_id = ?')
+      .get(integrationId, provider, recordId) as any;
+    return row ? {
+      id: row.id, integrationId: row.integration_id, provider: row.provider, connectionId: row.connection_id, recordId: row.record_id,
+      jiraIssueId: row.jira_issue_id ?? undefined, counterpart: row.counterpart ?? undefined, reason: row.reason ?? undefined,
+      createdAt: `${String(row.created_at).replace(' ', 'T')}Z`
+    } : null;
   }
 }

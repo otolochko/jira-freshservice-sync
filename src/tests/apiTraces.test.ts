@@ -4,7 +4,8 @@ import crypto from 'node:crypto';
 import Fastify from 'fastify';
 import type Database from 'better-sqlite3';
 import { apiRoutes } from '../routes/api.js';
-import { AppDatabase } from '../db/database.js';
+import { AppDatabase, pollJobKey, resyncJobKey } from '../db/database.js';
+import { setMaintenancePaused } from '../db/maintenance.js';
 import { TraceStore } from '../db/traceStore.js';
 import type { MigrationEngine } from '../services/migration/migrationEngine.js';
 import { AlertService } from '../services/notifications/alertService.js';
@@ -377,4 +378,177 @@ test('the download and the export sanitize the rule snapshot and old trace bodie
     for (const secret of ['SNAPSHOT-SECRET-1', 'BODY-SECRET-2', 'dXNlcjpwYXNz']) assert.ok(!text.includes(secret), `${name} holds ${secret}`);
   }
   assert.ok(download.includes('token=[redacted]'), 'the redaction is visible where the value was');
+});
+
+/** The `# context` block of a file: from its first line up to the first trace (or the footer). */
+function contextBlock(text: string): string {
+  const start = text.indexOf('# context ');
+  if (start < 0) return '';
+  const end = [text.indexOf('==== TRACE ', start), text.indexOf('# end: ', start)].filter(index => index >= 0);
+  return text.slice(start, Math.min(...end));
+}
+
+const JOB_SECRET = 'Bearer abcdefghijklmnopJOBSECRET token=JOB-TOKEN-SECRET';
+
+/** Rule r1 (enabled, SD) with a link SD-1 ↔ #55, a waiting job, polling state, an open creation intent; rule r2 ignores SD-1. */
+function seedRecord(f: Awaited<ReturnType<typeof fixture>>) {
+  const ids = saveConnectedIntegration(f.db, { ...RULE, enabled: true });
+  saveConnectedIntegration(f.db, { ...RULE, id: 'r2', name: 'Second rule', direction: 'JIRA_TO_FRESH' }, ids);
+  f.db.saveSyncLink({
+    id: 'link-1', integrationId: 'r1', jiraIssueId: '10001', jiraIssueKey: 'SD-1', freshTicketId: 55, lastSyncedAt: '',
+    metadata: {
+      jiraSnapshot: { status: 'In Progress', statusCategory: 'indeterminate', priority: 'High', assignee: 'acc-1', updatedAt: '2026-12-20T09:00:00.000Z', summary: 'SNAPSHOT-SUMMARY-TEXT' },
+      freshSnapshot: { status: 2, priority: 3, description: 'SNAPSHOT-DESCRIPTION-TEXT' },
+      pendingJiraTransition: { status: 'Done' }
+    } as any
+  });
+  const future = new Date(Date.now() + 2 * H).toISOString();
+  f.raw.prepare(`INSERT INTO queue_jobs (id, type, payload, status, attempts, max_attempts, last_error, scheduled_at, dedup_key, priority, integration_id, scheduled_by)
+    VALUES ('job-poll', 'POLL_SYNC', ?, 'PENDING', 1, 5, ?, ?, ?, 20, 'r1', 'RETRY')`)
+    .run(JSON.stringify({ integrationId: 'r1', direction: 'JIRA_TO_FRESH', jiraKey: 'SD-1' }), `Jira said no: ${JOB_SECRET}`, future, pollJobKey('r1', 'JIRA_TO_FRESH', 'SD-1'));
+  f.raw.prepare(`INSERT INTO queue_jobs (id, type, payload, status, attempts, max_attempts, last_error, dedup_key, priority, integration_id)
+    VALUES ('job-resync', 'RESYNC_LINK', ?, 'FAILED', 5, 5, 'gave up', ?, 30, 'r1')`)
+    .run(JSON.stringify({ integrationId: 'r1', linkId: 'link-1', jiraKey: 'SD-1', freshTicketId: 55 }), resyncJobKey('r1', 'link-1'));
+  // Another record's job is not listed.
+  f.raw.prepare(`INSERT INTO queue_jobs (id, type, payload, status, dedup_key, priority, integration_id) VALUES ('job-other', 'POLL_SYNC', '{}', 'PENDING', ?, 20, 'r1')`)
+    .run(pollJobKey('r1', 'JIRA_TO_FRESH', 'SD-2'));
+  f.raw.prepare(`INSERT INTO polling_state (integration_id, direction, cursor, next_run_at, last_completed_at, last_error, last_scan)
+    VALUES ('r1', 'JIRA_TO_FRESH', '2026-12-20T08:00:00.000Z', '2026-12-20T08:05:00.000Z', '2026-12-20T07:59:00.000Z', ?, 'PARTIAL')`)
+    .run('Search failed: https://test.atlassian.net/rest?token=POLL-SECRET');
+  f.raw.prepare(`INSERT INTO ignored_records (id, integration_id, provider, connection_id, record_id, counterpart, reason) VALUES ('ign-1', 'r2', 'JIRA', ?, 'SD-1', '#55', 'duplicate')`)
+    .run(ids.jiraConnectionId);
+  f.raw.prepare(`INSERT INTO creation_intents (direction, source_connection_id, source_id, integration_id, marker, source_snapshot)
+    VALUES ('JIRA_TO_FRESH', ?, 'SD-1', 'r1', '[###jira-sync-hub:intent-marker-1]', ?)`).run(ids.jiraConnectionId, JSON.stringify({ description: 'INTENT-SNAPSHOT-TEXT' }));
+  setMaintenancePaused(f.db, true);
+  return ids;
+}
+
+const NEVER_IN_CONTEXT = [TEST_JIRA_CONFIG.apiToken, TEST_FRESH_CONFIG.apiKey, TEST_JIRA_CONFIG.email, 'JOBSECRET', 'JOB-TOKEN-SECRET', 'POLL-SECRET',
+  'SNAPSHOT-SUMMARY-TEXT', 'SNAPSHOT-DESCRIPTION-TEXT', 'INTENT-SNAPSHOT-TEXT'];
+
+test('an export filtered by record has the record context: link, jobs with holds, rules, gates, polling, ignored rows, intents', async t => {
+  const f = await fixture(t);
+  const ids = seedRecord(f);
+  f.store!.write(trace({ runId: 'job-poll', integrationId: 'r1', direction: 'JIRA_TO_FRESH', jiraKey: 'SD-1', freshId: 55, records: ['SD-1', '#55'] }));
+  const text = (await f.get('/traces/export?record=sd-1')).body;
+  const block = contextBlock(text);
+  assert.ok(block, text);
+  // After the rule and connection context, before the traces.
+  assert.ok(text.indexOf('# connection ') < text.indexOf('# context ') && text.indexOf('# context ') < text.indexOf('==== TRACE '));
+  const lines = block.split('\n');
+  assert.match(lines[0], /^# context \(read-only; read \d{4}-\d\d-\d\dT[^)]+\): what the hub holds now about the records of this file$/);
+  assert.match(block, /^# maintenance pause: on since \S+ \(the worker claims nothing, polling reads nothing\)$/m);
+  assert.ok(lines.includes('# record SD-1'), block);
+  assert.ok(block.includes('#   link link-1 | rule Trace rule (r1) | SD-1 ↔ #55 | state RECOVERY_PENDING | last synced '), block);
+  assert.ok(block.includes('| pending: JIRA_TRANSITION | missing remote: no\n'), block);
+  assert.ok(lines.includes('#     jira (last synced): status=In Progress statusCategory=indeterminate priority=High assignee=acc-1 updatedAt=2026-12-20T09:00:00.000Z'), block);
+  assert.ok(lines.includes('#     fresh (last synced): status=2 statusCategory=- priority=3 assignee=- updatedAt=-'), block);
+  // The waiting job with the Queue page's explanation: maintenance (no known end) and its retry backoff.
+  const job = lines.find(line => line.startsWith('#   job job-poll '))!;
+  assert.ok(job, block);
+  assert.match(job, /\| POLL_SYNC \| PENDING \| tier DISCOVERY \| rule r1 \| attempts 1\/5 \| scheduled \S+ by RETRY \| updated .* \| last error: Jira said no: \[credentials\] token=\[redacted\]$/);
+  const waits = lines[lines.indexOf(job) + 1];
+  assert.match(waits, /^# {5}waits: MAINTENANCE until its condition ends; RETRY until \S+ \| not before unknown$/);
+  assert.ok(lines.some(line => line.startsWith('#   job job-resync | RESYNC_LINK | FAILED | tier RESYNC | rule r1 | attempts 5/5 ') && line.endsWith('| last error: gave up')), block);
+  assert.ok(!block.includes('job-other'));
+  assert.ok(lines.includes(`#   ignored under rule r2 | JIRA SD-1 | connection ${ids.jiraConnectionId} | counterpart #55 | reason duplicate | since ${lines.find(line => line.startsWith('#   ignored'))!.split('since ')[1]}`));
+  assert.match(block, new RegExp(`^# {3}creation intent JIRA_TO_FRESH SD-1 \\| rule r1 \\| connection ${ids.jiraConnectionId} \\| OPEN \\| marker \\[###jira-sync-hub:intent-marker-1\\] \\| since \\S+Z$`, 'm'));
+  // The rules of the record, with their gates and polling state.
+  assert.ok(lines.includes('# rule Trace rule (r1) | enabled | BIDIRECTIONAL | schedule: open | rate limit: none | connections: usable'), block);
+  assert.ok(lines.includes('#   polling JIRA_TO_FRESH | cursor 2026-12-20T08:00:00.000Z | next run 2026-12-20T08:05:00.000Z | last scan PARTIAL | last completed 2026-12-20T07:59:00.000Z | last error: Search failed: [URL]'), block);
+  assert.ok(lines.includes('#   polling FRESH_TO_JIRA: no polling state (never polled)'), block);
+  assert.ok(lines.includes('# rule Second rule (r2) | disabled | JIRA_TO_FRESH | schedule: open | rate limit: none | connections: usable'), block);
+  for (const secret of NEVER_IN_CONTEXT) assert.ok(!text.includes(secret), secret);
+  // GET routes stay read-only: nothing was claimed or changed.
+  const jobs = f.raw.prepare("SELECT id, status, attempts FROM queue_jobs ORDER BY id").all();
+  assert.deepEqual(jobs, [{ id: 'job-other', status: 'PENDING', attempts: 0 }, { id: 'job-poll', status: 'PENDING', attempts: 1 }, { id: 'job-resync', status: 'FAILED', attempts: 5 }]);
+});
+
+test('a record without a trace still gets its context; a Freshworks reference finds the link by ticket', async t => {
+  const f = await fixture(t);
+  seedRecord(f);
+  const text = (await f.get('/traces/export?record=%2355')).body;
+  assert.ok(text.endsWith('# end: 0 traces; outcomes: none\n'));
+  const block = contextBlock(text);
+  assert.ok(block.includes('# record #55\n'), block);
+  assert.ok(block.includes('#   link link-1 | rule Trace rule (r1) | SD-1 ↔ #55 '), block);
+  // Its own polling job would be keyed by the ticket: none; the link's resync job is found.
+  assert.ok(block.includes('#   job job-resync | RESYNC_LINK | FAILED'), block);
+  assert.ok(!block.includes('job-poll'));
+  const unknown = contextBlock((await f.get('/traces/export?record=SD-404')).body);
+  assert.ok(unknown.includes('# record SD-404\n#   no link\n#   no queue job (polling and resync jobs; manual sync jobs carry no record key and are not listed)\n'), unknown);
+  // The rules that could discover it are shown with their gates and polling.
+  assert.ok(unknown.includes('# rule Trace rule (r1) | enabled'), unknown);
+  const odd = contextBlock((await f.get('/traces/export?record=not%20a%20record')).body);
+  assert.ok(odd.includes('# record not a record\n#   not a Jira key or Freshworks ticket id: nothing to look up\n'), odd);
+});
+
+test('an export filtered by runId has the run\'s queue job and the context of its records', async t => {
+  const f = await fixture(t);
+  seedRecord(f);
+  f.store!.write(trace({ runId: 'job-poll', integrationId: 'r1', jiraKey: 'SD-1', freshId: 55, records: ['SD-1', '#55'] }));
+  const block = contextBlock((await f.get('/traces/export?runId=job-poll')).body);
+  assert.ok(block.includes('# record SD-1\n'), block);
+  assert.ok(block.includes('# record #55\n'), block);
+  assert.match(block, /^# run job-poll: its queue job\n# {3}job job-poll \| POLL_SYNC \| PENDING /m);
+  const none = contextBlock((await f.get('/traces/export?runId=migration-run-1')).body);
+  assert.ok(none.includes('# run migration-run-1: no queue job has this id (a migration item, or a job already purged)\n'), none);
+  assert.ok(!none.includes('# record '));
+});
+
+test('a single-trace download has the context of its records and its run', async t => {
+  const f = await fixture(t);
+  seedRecord(f);
+  const item = trace({ runId: 'job-poll', integrationId: 'r1', direction: 'JIRA_TO_FRESH', jiraKey: 'SD-1', freshId: 55, records: ['SD-1', '#55'] });
+  f.store!.write(item);
+  const text = (await f.get(`/traces/${item.id}/download`)).body;
+  const block = contextBlock(text);
+  assert.ok(block.includes('# record SD-1\n') && block.includes('# record #55\n'), block);
+  assert.ok(block.includes('# run job-poll: its queue job\n'), block);
+  assert.ok(block.includes('# rule Trace rule (r1) | enabled'), block);
+  for (const secret of NEVER_IN_CONTEXT) assert.ok(!text.includes(secret), secret);
+  // A trace without records or run (a polling cycle) has no record context.
+  const cycle = trace({ kind: 'POLL', integrationId: 'r1' });
+  f.store!.write(cycle);
+  assert.equal(contextBlock((await f.get(`/traces/${cycle.id}/download`)).body), '');
+});
+
+test('an unreadable rule and an unreadable connection give their fixed reasons in the record context', async t => {
+  const f = await fixture(t);
+  const ids = seedRecord(f);
+  f.raw.prepare("UPDATE integrations SET field_mappings = '[RULE-ROW-SECRET-TEXT' WHERE id = 'r2'").run();
+  f.raw.prepare('UPDATE connections SET config = ? WHERE id = ?').run('enc:v1:not-readable-secret-text', ids.freshConnectionId);
+  const text = (await f.get('/traces/export?record=SD-1')).body;
+  const block = contextBlock(text);
+  assert.ok(block.includes('# rule Second rule (r2) | disabled | unreadable: its stored configuration cannot be parsed (polling and sync skip it)\n'), block);
+  const rule = block.split('\n').find(line => line.startsWith('# rule Trace rule (r1)'))!;
+  assert.match(rule, /\| connections: Freshworks connection ".*" \(.*\) cannot be read: /);
+  // The link of the readable rule and the ignored row of the unreadable one are still listed.
+  assert.ok(block.includes('#   link link-1 '));
+  assert.ok(block.includes('#   ignored under rule r2 '));
+  for (const secret of ['RULE-ROW-SECRET-TEXT', 'not-readable-secret-text']) assert.ok(!text.includes(secret), secret);
+});
+
+test('an export without a record or runId filter has no record context', async t => {
+  const f = await fixture(t);
+  seedRecord(f);
+  f.store!.write(trace({ runId: 'job-poll', integrationId: 'r1', jiraKey: 'SD-1', freshId: 55, records: ['SD-1', '#55'] }));
+  for (const query of ['', '?integrationId=r1', '?kind=RUN']) {
+    const text = (await f.get(`/traces/export${query}`)).body;
+    assert.ok(text.includes('==== TRACE '), query);
+    assert.equal(contextBlock(text), '', query);
+  }
+});
+
+test('the record context reads jobs through the dedup key and primary key indexes', async t => {
+  const f = await fixture(t);
+  const plan = f.raw.prepare(`EXPLAIN QUERY PLAN SELECT rowid FROM queue_jobs WHERE dedup_key IN (SELECT value FROM json_each(?))
+    UNION SELECT rowid FROM queue_jobs WHERE id IN (SELECT value FROM json_each(?))`).all('[]', '[]') as Array<{ detail: string }>;
+  const details = plan.map(row => row.detail).join('\n');
+  assert.match(details, /idx_queue_dedup/);
+  assert.match(details, /sqlite_autoindex_queue_jobs_1|PRIMARY KEY/);
+  assert.doesNotMatch(details, /SCAN queue_jobs/);
+  const ignored = (f.raw.prepare('EXPLAIN QUERY PLAN SELECT * FROM ignored_records WHERE integration_id = ? AND provider = ? AND record_id = ?').all('r', 'JIRA', 'x') as Array<{ detail: string }>)
+    .map(row => row.detail).join('\n');
+  assert.match(ignored, /USING INDEX/);
 });

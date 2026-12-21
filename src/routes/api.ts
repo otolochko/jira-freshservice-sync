@@ -46,6 +46,7 @@ import { connectionReader, linkRow, linkSideState } from '../services/sync/linkR
 import { recordRefResolver } from '../services/sync/logRunUrls.js';
 import { exportLogs } from '../services/http/logExport.js';
 import { exportTraces, integrationNamer, renderTraceFile } from '../services/trace/traceExport.js';
+import type { TraceRecordContextDeps } from '../services/trace/traceRecordContext.js';
 import { appVersion } from '../services/health/appVersion.js';
 import { previewRule } from '../services/sync/rulePreview.js';
 import { templatePlaceholders } from '../services/sync/textTemplate.js';
@@ -2392,6 +2393,11 @@ export async function apiRoutes(
     return echo;
   };
 
+  // The record context of a download or export reads the gates as GET /api/queue does; it never claims or changes a job.
+  const traceRecordContextDeps = (): TraceRecordContextDeps => ({
+    syncEngine, rateLimitPause: opts.rateLimitPause, runningKeys: opts.queueWorker?.runningDedupKeys(), now: now()
+  });
+
   fastify.get('/traces', async (req: FastifyRequest, reply: FastifyReply) => {
     const query = z.object({
       limit: blankAsAbsent(z.coerce.number().int().min(1).max(200).default(50)),
@@ -2419,7 +2425,7 @@ export async function apiRoutes(
     reply.header('content-type', 'text/plain; charset=utf-8');
     reply.header('content-disposition', `attachment; filename="sync-traces-${stamp}.log"`);
     reply.header('cache-control', 'no-store');
-    return reply.send(Readable.from(exportTraces(db, traceStore, filters, { version, build, filter: traceFilterEcho(query.data) })));
+    return reply.send(Readable.from(exportTraces(db, traceStore, filters, { version, build, filter: traceFilterEcho(query.data) }, { recordContext: traceRecordContextDeps() })));
   });
 
   fastify.get('/traces/:id', async (req: FastifyRequest<{ Params: { id: string } }>, reply: FastifyReply) => {
@@ -2437,7 +2443,7 @@ export async function apiRoutes(
     reply.header('content-type', 'text/plain; charset=utf-8');
     reply.header('content-disposition', `attachment; filename="sync-trace-${trace.id.slice(0, 8)}.log"`);
     reply.header('cache-control', 'no-store');
-    return reply.send(renderTraceFile(db, [{ trace, lines: found.lines }], { version, build, filter: { id: trace.id } }));
+    return reply.send(renderTraceFile(db, [{ trace, lines: found.lines }], { version, build, filter: { id: trace.id } }, traceRecordContextDeps()));
   });
 
   // --- Manual Sync Trigger ---

@@ -12,6 +12,8 @@ import { collectAdfMedia, comparableFilename, embedInlineMedia, resolveInlineMed
 import { renderTemplate } from './textTemplate.js';
 import { assertAttachmentSize, isAttachmentTooLarge } from '../http/attachmentDownloader.js';
 import { currentTrace } from '../trace/traceContext.js';
+import { tracePass, type TracePass } from '../trace/tracePass.js';
+import { traceDetail } from './handlerSteps.js';
 
 /** Comment and note delivery: Jira comments to Freshworks notes, Freshworks conversations to Jira comments. */
 
@@ -48,6 +50,7 @@ export async function syncJiraCommentsToFresh(
   const comments = await jiraClient.getComments(jiraKey);
   const jiraConfig = integration.jiraConnectionId ? db.getJiraConnectionConfig(integration.jiraConnectionId) : null;
   const failures: unknown[] = [];
+  const pass = tracePass('Comments (Jira → Freshworks)');
   const attachmentMediaIds = new Map<string, Promise<string | undefined>>();
   // A comment delivered as text only is appended once more, so its images are uploaded to the note one by one.
   const queue = [...comments];
@@ -58,28 +61,41 @@ export async function syncJiraCommentsToFresh(
       // synced-row check follows the bot and pairing filters.
       const syncedRow = db.getSyncedComment(syncLinkId, comment.id);
       if (syncedRow) completeEffect(db, 'COMMENT_JIRA_TO_FRESH', integration.id, syncLinkId, comment.id);
-      if (!copiesJiraComment(comment, jiraConfig?.serviceAccountId, integration)) continue;
+      const skip = jiraCommentSkipReason(comment, jiraConfig?.serviceAccountId, integration);
+      if (skip !== null) {
+        pass?.item(`skipped (${skip})`, detailOf(() => ({ msg: `Jira comment ${comment.id} not copied: ${jiraSkipExplanation(skip, comment, integration)}`, data: { reason: skip } })));
+        continue;
+      }
 
       const isInternal = isJiraCommentInternal(comment, integration);
-      const header = renderCommentHeader(integration, 'JIRA_TO_FRESH',
+      const { header, source: headerSource } = renderCommentHeaderWithSource(integration, 'JIRA_TO_FRESH',
         { author: comment.author?.displayName || 'Jira User', created: comment.created, jiraKey, freshId: freshTicketId });
       const marker = InlineImageService.createCommentMarker('JIRA', integration.id, syncLinkId, comment.id);
       const noteBody = renderFreshNoteBody(comment, header, marker, integration);
 
       const contentHash = jiraCommentHash(comment);
       const media = collectAdfMedia(comment.body);
-      const inlineAllowed = integration.syncInlineImages !== false && (!isInternal || !integration.syncOnlyPublicAttachments);
+      const inlineBlocked = inlineImagesBlockedReason(integration, isInternal);
+      const inlineAllowed = inlineBlocked === null;
       const unchanged = syncedRow?.contentHash === contentHash;
-      if (syncedRow && unchanged && (!media.length || !inlineAllowed || syncedRow.inlineMediaComplete === true)) continue;
+      if (syncedRow && unchanged && (!media.length || !inlineAllowed || syncedRow.inlineMediaComplete === true)) { pass?.item('already copied'); continue; }
       // Seen without a copy (a manual link's existing comment): never delivered, so neither edits nor visibility apply.
-      if (syncedRow && syncedRow.freshNoteId == null) continue;
+      if (syncedRow && syncedRow.freshNoteId == null) {
+        pass?.item('seen without a copy', detailOf(() => ({ msg: `Jira comment ${comment.id}: seen without a copy (a manual link's existing comment); nothing to edit` })));
+        continue;
+      }
       if (syncedRow && isInternal && syncedRow.targetPrivate !== true) {
         db.updateSyncedCommentHash(syncedRow.id, contentHash);
         db.addLog({ id: crypto.randomUUID(), integrationId: integration.id, jiraKey, freshId: freshTicketId,
           action: 'SYNC_COMMENTS', status: 'SKIPPED', triggerSource,
           message: `Jira comment ${comment.id}: visibility tightened (or unknown for older rows); edit not propagated to a possibly public copy` });
+        pass?.item('visibility tightened', detailOf(() => ({ msg: `Jira comment ${comment.id}: internal now, but its Freshworks copy ${syncedRow.targetPrivate === false ? 'is public' : 'has unknown visibility'}; edit not propagated` })));
         continue;
       }
+      traceDetail(trace => {
+        trace.debug(`Jira comment ${comment.id}: header from ${headerSource}`, { header, source: headerSource });
+        if (media.length && inlineBlocked !== null) trace.debug(`Jira comment ${comment.id}: inline images not embedded: ${inlineBlocked}`, { images: media.length });
+      });
 
       let conversations: any[] = [];
       const attachments: any[] = [];
@@ -147,24 +163,40 @@ export async function syncJiraCommentsToFresh(
         db.addLog({ id: crypto.randomUUID(), integrationId: integration.id, jiraKey, freshId: freshTicketId,
           action: 'SYNC_COMMENTS', status: 'SKIPPED', triggerSource,
           message: `Freshworks note ${noteId} for Jira comment ${comment.id} no longer exists; edit not propagated` });
+        // The hash is recorded, so this is written once per deletion: a no-op explains it.
+        pass?.item('target note deleted', detailOf(() => ({ level: 'INFO', msg: `Jira comment ${comment.id}: Freshworks note ${noteId} no longer exists; not recreated, edit not propagated` })));
       };
       let note: any;
       if (syncedRow) {
         if (!conversations.length) conversations = await freshClient.getConversations(freshTicketId);
         note = conversations.find(item => Number(item.id) === syncedRow.freshNoteId);
-        if (!note) continue; // Never recreate a deleted target comment.
+        if (!note) {
+          // Never recreate a deleted target comment. The hash is not updated here, so the next sweep finds it again: DEBUG.
+          pass?.item('target note deleted', detailOf(() => ({ msg: `Jira comment ${comment.id}: Freshworks note ${syncedRow.freshNoteId} not found on the ticket; not recreated` })));
+          continue;
+        }
         if (attachments.length && note.private !== targetPrivate) {
           // Only files that were sent with the note can be on it; a row for an image never sent would keep it from being copied at all.
           if (syncedRow.inlineMediaComplete === false) remember(note, missing);
           db.setSyncedCommentInlineMediaComplete(syncedRow.id, true);
           completeEffect(db, 'COMMENT_JIRA_TO_FRESH', integration.id, syncLinkId, comment.id);
+          // Recorded as complete, so this is written once: a no-op explains it.
+          pass?.item('note visibility differs, images not embedded', detailOf(() => ({ level: 'INFO',
+            msg: `Jira comment ${comment.id}: Freshworks note ${note.id} is ${note.private === true ? 'private' : note.private === false ? 'public' : 'of unknown visibility'}, expected ${targetPrivate ? 'private' : 'public'}; images not embedded`,
+            data: { images: attachments.length } })));
           continue;
         }
         // Recovery must not overwrite a later destination edit. Legacy rows receive the same guard. A note this run just
         // delivered as text only has no such edit, whatever Freshworks changed in its markup.
         if (unchanged && !textFirst.has(String(comment.id)) && !equivalentFreshNoteBodies(note.body, noteBody)) {
           const alreadyEmbedded = renderFreshNoteBodyWithMedia(comment, header, marker, integration, mediaAttachments, destinations, freshClient);
-          if (equivalentFreshNoteBodies(note.body, alreadyEmbedded)) db.setSyncedCommentInlineMediaComplete(syncedRow.id, true);
+          if (equivalentFreshNoteBodies(note.body, alreadyEmbedded)) {
+            db.setSyncedCommentInlineMediaComplete(syncedRow.id, true);
+            pass?.item('images already embedded', detailOf(() => ({ msg: `Jira comment ${comment.id}: Freshworks note ${note.id} already carries the images; marked complete` })));
+          } else {
+            // Repeated by every sweep while the images are incomplete: DEBUG. Images can stay out of the note without a log (§44).
+            pass?.item('target note edited', detailOf(() => ({ msg: `Jira comment ${comment.id}: Freshworks note ${note.id} was edited after delivery; recovery does not overwrite it, so images not on it stay out (no SKIPPED log)` })));
+          }
           continue;
         }
         // Own note uploads can recover a crash before attachment rows were committed. Only the
@@ -242,6 +274,7 @@ export async function syncJiraCommentsToFresh(
               db.addLog({ id: crypto.randomUUID(), integrationId: integration.id, jiraKey, freshId: freshTicketId,
                 action: 'SYNC_COMMENTS', status: 'SKIPPED', triggerSource,
                 message: `Jira comment ${comment.id}: ${rejected}; text placeholder kept` });
+              pass?.item('images placeholder kept', detailOf(() => ({ msg: `Jira comment ${comment.id}: ${rejected}; text placeholder kept (SKIPPED logged)` })));
               continue;
             }
             const target = Array.isArray(uploaded?.attachments) && typeof uploaded.private === 'boolean' ? uploaded : await current();
@@ -293,6 +326,7 @@ export async function syncJiraCommentsToFresh(
         if (missing.length && (textOnly || (!files.length && Array.isArray(note?.attachments) && !note.attachments.length))) {
           textFirst.add(String(comment.id));
           queue.push(comment);
+          pass?.item('delivered text first, images follow', detailOf(() => ({ msg: `Jira comment ${comment.id}: copied to Freshworks note ${note?.id} as text; ${missing.length} image(s) follow one by one`, data: { textOnly } })));
           continue;
         }
         const pendingRow = db.getSyncedComment(syncLinkId, comment.id);
@@ -320,9 +354,18 @@ export async function syncJiraCommentsToFresh(
       db.addLog({ id: crypto.randomUUID(), integrationId: integration.id, jiraKey, freshId: freshTicketId,
         action: 'SYNC_COMMENTS', status: 'SUCCESS', triggerSource,
         message: `Synced Jira comment ${comment.id} to Freshworks #${freshTicketId} (${attachments.length} attachments)` });
+      const outcome = !syncedRow ? 'copied' : textFirst.has(String(comment.id)) ? 'images delivered after text' : unchanged ? 'images completed' : 'edit propagated';
+      pass?.item(outcome, detailOf(() => ({ msg: `Jira comment ${comment.id}: ${outcome} (Freshworks note ${note?.id})`,
+        data: { noteId: note?.id, internal: isInternal, visibilityBasis: jiraCommentVisibility(comment, integration).basis, images: attachments.length,
+          ...(syncedRow && !textFirst.has(String(comment.id)) ? { previousHash: syncedRow.contentHash, hash: contentHash } : {}) } })));
 
-    } catch (error) { itemFailure(db, failures, error, 'SYNC_COMMENTS', syncLinkId, comment.id); }
+    } catch (error) {
+      itemFailure(db, failures, error, 'SYNC_COMMENTS', syncLinkId, comment.id);
+      pass?.item('failed', detailOf(() => ({ msg: `Jira comment ${comment.id}: delivery failed: ${(error as Error)?.message}` })));
+    }
   }
+  pass?.end({ serviceAccountId: jiraConfig?.serviceAccountId ? 'configured' : 'not configured' },
+    jiraConfig?.serviceAccountId ? undefined : 'no service account id is configured: own copies are recognised only by their markers (the usual cause of a copy-back)');
   throwSideEffectFailures(failures);
 }
 
@@ -341,12 +384,17 @@ export async function syncFreshConversationsToJira(
   const conversations = await listConversations();
   const freshConfig = integration.freshConnectionId ? db.getFreshConnectionConfig(integration.freshConnectionId) : null;
   const failures: unknown[] = [];
+  const pass = tracePass('Comments (Freshworks → Jira)');
   for (const conv of conversations) {
     try {
       // As in the other direction, the synced-row check follows the bot and pairing filters.
       const syncedRow = db.getSyncedComment(syncLinkId, undefined, conv.id);
       if (syncedRow) completeEffect(db, 'COMMENT_FRESH_TO_JIRA', integration.id, syncLinkId, conv.id);
-      if (!copiesFreshConversation(conv, freshConfig?.serviceAgentId, integration)) continue;
+      const skip = freshConversationSkipReason(conv, freshConfig?.serviceAgentId, integration);
+      if (skip !== null) {
+        pass?.item(`skipped (${skip})`, detailOf(() => ({ msg: `Freshworks conversation ${conv.id} not copied: ${freshSkipExplanation(skip, conv)}`, data: { reason: skip } })));
+        continue;
+      }
 
       const bodyText = freshNoteText(conv);
       const isPrivate = conv.private !== false;
@@ -356,15 +404,20 @@ export async function syncFreshConversationsToJira(
 
       if (syncedRow) {
         // Edits only: the hash basis is the plain text stored at creation. Deletes and visibility changes are not propagated.
-        if (newHash === syncedRow.contentHash) continue;
+        if (newHash === syncedRow.contentHash) { pass?.item('already copied'); continue; }
         // Seen without a copy (a manual link's existing note, or a delivery whose Jira id was not returned): nothing to edit.
-        if (!syncedRow.jiraCommentId) { db.updateSyncedCommentHash(syncedRow.id, newHash); continue; }
+        if (!syncedRow.jiraCommentId) {
+          db.updateSyncedCommentHash(syncedRow.id, newHash);
+          pass?.item('seen without a copy', detailOf(() => ({ msg: `Freshworks conversation ${conv.id}: seen without a copy (a manual link's existing note, or no Jira id returned); hash recorded, nothing to edit` })));
+          continue;
+        }
         // A copy created public (or of unknown visibility) must not receive text from a source that is now internal.
         if (isPrivate && syncedRow.targetPrivate !== true) {
           db.updateSyncedCommentHash(syncedRow.id, newHash);
           db.addLog({ id: crypto.randomUUID(), integrationId: integration.id, jiraKey, freshId: freshTicketId,
             action: 'SYNC_COMMENTS', status: 'SKIPPED', triggerSource,
             message: `Freshworks note ${conv.id}: visibility tightened (or unknown for older rows); edit not propagated to a possibly public copy` });
+          pass?.item('visibility tightened', detailOf(() => ({ msg: `Freshworks conversation ${conv.id}: private now, but its Jira copy ${syncedRow.targetPrivate === false ? 'is public' : 'has unknown visibility'}; edit not propagated` })));
           continue;
         }
         const updated = await renderJiraCommentBody(db, inlineImageService, conv, bodyText, marker, jiraKey, freshTicketId, syncLinkId, jiraClient, freshClient, integration, triggerSource);
@@ -376,12 +429,16 @@ export async function syncFreshConversationsToJira(
           db.addLog({ id: crypto.randomUUID(), integrationId: integration.id, jiraKey, freshId: freshTicketId,
             action: 'SYNC_COMMENTS', status: 'SKIPPED', triggerSource,
             message: `Jira comment ${syncedRow.jiraCommentId} for Freshworks note ${conv.id} no longer exists; edit not propagated` });
+          // The hash is recorded, so this is written once per deletion: a no-op explains it.
+          pass?.item('target comment deleted', detailOf(() => ({ level: 'INFO', msg: `Freshworks conversation ${conv.id}: Jira comment ${syncedRow.jiraCommentId} no longer exists; not recreated, edit not propagated` })));
           continue;
         }
         db.updateSyncedCommentHash(syncedRow.id, newHash);
         db.addLog({ id: crypto.randomUUID(), integrationId: integration.id, jiraKey, freshId: freshTicketId,
           action: 'SYNC_COMMENTS', status: 'SUCCESS', triggerSource,
           message: `Updated Jira comment ${syncedRow.jiraCommentId} after source edit of Freshworks note ${conv.id}` });
+        pass?.item('edit propagated', detailOf(() => ({ msg: `Freshworks conversation ${conv.id}: edit propagated to Jira comment ${syncedRow.jiraCommentId}`,
+          data: { previousHash: syncedRow.contentHash, hash: newHash, private: isPrivate } })));
         continue;
       }
 
@@ -398,29 +455,77 @@ export async function syncFreshConversationsToJira(
         action: 'SYNC_COMMENTS', status: 'SUCCESS', triggerSource,
         message: `Synced Freshworks conversation ${conv.id} to Jira ${jiraKey}` });
       completeEffect(db, 'COMMENT_FRESH_TO_JIRA', integration.id, syncLinkId, conv.id);
-    } catch (error) { itemFailure(db, failures, error, 'SYNC_COMMENTS', syncLinkId, conv.id); }
+      pass?.item('copied', detailOf(() => ({ msg: `Freshworks conversation ${conv.id}: copied to Jira comment ${createdComment?.id ?? '(id not returned)'}`, data: { private: isPrivate } })));
+    } catch (error) {
+      itemFailure(db, failures, error, 'SYNC_COMMENTS', syncLinkId, conv.id);
+      pass?.item('failed', detailOf(() => ({ msg: `Freshworks conversation ${conv.id}: delivery failed: ${(error as Error)?.message}` })));
+    }
   }
+  pass?.end({ serviceAgentId: freshConfig?.serviceAgentId ? 'configured' : 'not configured' },
+    freshConfig?.serviceAgentId ? undefined : 'no service agent id is configured: own copies are recognised only by their markers (the usual cause of a copy-back)');
   throwSideEffectFailures(failures);
 }
 
+/** Why a pass leaves a comment alone; the pass names it in its trace and the predicates below are `=== null` of it. */
+type CommentSkipReason = 'bot author' | 'pairing or effect marker' | 'visibility: comments off' | 'visibility: internal notes off';
+
 /**
- * Whether the Jira -> Freshworks pass copies this comment: not written by the service account, without a pairing or
- * bridged-item marker (they survive polling even without bot IDs), and of a visibility the rule syncs.
+ * Why the Jira -> Freshworks pass does not copy this comment, or null when it does: written by the service account,
+ * with a pairing or bridged-item marker (they survive polling even without bot IDs), or of a visibility the rule does
+ * not sync. Writes no trace line: rule preview shares it.
  */
+function jiraCommentSkipReason(comment: any, serviceAccountId: string | undefined, integration: IntegrationRule): CommentSkipReason | null {
+  if (serviceAccountId && comment.author?.accountId === serviceAccountId) return 'bot author';
+  if (InlineImageService.isPairingComment(adfToText(comment.body))) return 'pairing or effect marker';
+  if (isJiraCommentInternal(comment, integration)) return integration.syncInternalNotes ? null : 'visibility: internal notes off';
+  return integration.syncComments ? null : 'visibility: comments off';
+}
+
+/** Whether the Jira -> Freshworks pass copies this comment. */
 function copiesJiraComment(comment: any, serviceAccountId: string | undefined, integration: IntegrationRule): boolean {
-  if (serviceAccountId && comment.author?.accountId === serviceAccountId) return false;
-  if (InlineImageService.isPairingComment(adfToText(comment.body))) return false;
-  return isJiraCommentInternal(comment, integration) ? Boolean(integration.syncInternalNotes) : Boolean(integration.syncComments);
+  return jiraCommentSkipReason(comment, serviceAccountId, integration) === null;
 }
 
 /**
- * Whether the Freshworks -> Jira pass copies this conversation: not written by the service agent, without a pairing
- * comment or anti-loop token, and of a visibility the rule syncs.
+ * Why the Freshworks -> Jira pass does not copy this conversation, or null when it does: written by the service agent,
+ * with a pairing comment or anti-loop token, or of a visibility the rule does not sync. Writes no trace line.
  */
+function freshConversationSkipReason(conv: any, serviceAgentId: number | undefined, integration: IntegrationRule): CommentSkipReason | null {
+  if (serviceAgentId && Number(conv.user_id) === Number(serviceAgentId)) return 'bot author';
+  if (InlineImageService.isPairingComment(freshNoteText(conv)) || InlineImageService.isPairingComment(conv.body || conv.body_text || '')) return 'pairing or effect marker';
+  if (conv.private !== false) return integration.syncInternalNotes ? null : 'visibility: internal notes off';
+  return integration.syncComments ? null : 'visibility: comments off';
+}
+
+/** Whether the Freshworks -> Jira pass copies this conversation. */
 function copiesFreshConversation(conv: any, serviceAgentId: number | undefined, integration: IntegrationRule): boolean {
-  if (serviceAgentId && Number(conv.user_id) === Number(serviceAgentId)) return false;
-  if (InlineImageService.isPairingComment(freshNoteText(conv)) || InlineImageService.isPairingComment(conv.body || conv.body_text || '')) return false;
-  return conv.private !== false ? Boolean(integration.syncInternalNotes) : Boolean(integration.syncComments);
+  return freshConversationSkipReason(conv, serviceAgentId, integration) === null;
+}
+
+/** Trace-only: the skip reason with the facts behind it (account id, visibility basis, setting). Call inside {@link detailOf}. */
+function jiraSkipExplanation(reason: CommentSkipReason, comment: any, integration: IntegrationRule): string {
+  if (reason === 'bot author') return `${reason} (author accountId ${comment.author?.accountId} = service account)`;
+  if (reason === 'pairing or effect marker') return `${reason} (the text carries a Sync Hub marker: a copy made by the sync)`;
+  const { internal, basis } = jiraCommentVisibility(comment, integration);
+  return `${reason} (${internal ? 'internal' : 'public'} comment: ${basis}; ${internal ? 'syncInternalNotes' : 'syncComments'} is off)`;
+}
+
+/** Trace-only: the skip reason of a Freshworks conversation with the facts behind it. Call inside {@link detailOf}. */
+function freshSkipExplanation(reason: CommentSkipReason, conv: any): string {
+  if (reason === 'bot author') return `${reason} (user_id ${conv.user_id} = service agent)`;
+  if (reason === 'pairing or effect marker') return `${reason} (the text carries a Sync Hub marker: a copy made by the sync)`;
+  return `${reason} (${conv.private !== false ? 'private note; syncInternalNotes' : 'public conversation; syncComments'} is off)`;
+}
+
+/** The detail of one trace line for {@link TracePass.item}; a throw while building it leaves the item counted without a line. */
+function detailOf(build: () => NonNullable<Parameters<TracePass['item']>[1]>): NonNullable<Parameters<TracePass['item']>[1]> | undefined {
+  try { return build(); } catch { return undefined; }
+}
+
+/** Why a comment's images are not embedded in the copy, or null when they are: images off, or internal with public-only attachments. */
+function inlineImagesBlockedReason(integration: IntegrationRule, isInternal: boolean): string | null {
+  if (integration.syncInlineImages === false) return 'syncInlineImages is off';
+  return isInternal && integration.syncOnlyPublicAttachments ? 'internal comment and syncOnlyPublicAttachments is on' : null;
 }
 
 /** Header templates used when the rule sets none; they reproduce the headers written before JFSHD-110. */
@@ -441,11 +546,19 @@ function renderCommentHeader(
   integration: IntegrationRule, direction: 'JIRA_TO_FRESH' | 'FRESH_TO_JIRA',
   values: { author: string; created: unknown; jiraKey?: string; freshId?: number }
 ): string | null {
+  return renderCommentHeaderWithSource(integration, direction, values).header;
+}
+
+/** {@link renderCommentHeader} with where the template came from, for the passes' trace lines (rule preview stays untraced). */
+function renderCommentHeaderWithSource(
+  integration: IntegrationRule, direction: 'JIRA_TO_FRESH' | 'FRESH_TO_JIRA',
+  values: { author: string; created: unknown; jiraKey?: string; freshId?: number }
+): { header: string | null; source: 'rule template' | 'default template' | 'none (commentHeaderTemplates is false)' } {
   const configured = direction === 'JIRA_TO_FRESH' ? integration.commentHeaderTemplates?.freshNote : integration.commentHeaderTemplates?.jiraComment;
-  if (configured === false) return null;
+  if (configured === false) return { header: null, source: 'none (commentHeaderTemplates is false)' };
   const header = renderTemplate(configured ?? DEFAULT_COMMENT_HEADERS[direction],
     { author: values.author, timestamp: headerTimestamp(values.created), jiraKey: values.jiraKey, freshId: values.freshId }).trim();
-  return header || null;
+  return { header: header || null, source: configured === undefined ? 'default template' : 'rule template' };
 }
 
 /**
@@ -472,11 +585,19 @@ export async function newestCommentHeader(
 
 /** Whether a Jira comment becomes a private Freshworks note. A restriction or explicit flag always wins; unflagged comments follow the rule. */
 export function isJiraCommentInternal(comment: any, integration: IntegrationRule): boolean {
-  if (comment.visibility) return true;
+  return jiraCommentVisibility(comment, integration).internal;
+}
+
+/** {@link isJiraCommentInternal} with the basis of the answer (constant text), for the passes' trace lines. */
+function jiraCommentVisibility(comment: any, integration: IntegrationRule): { internal: boolean; basis: string } {
+  if (comment.visibility) return { internal: true, basis: 'visibility restriction' };
   const flag = comment.properties?.find((p: any) => p.key === 'sd.public.comment');
-  if (!flag) return integration.jiraUnflaggedCommentVisibility !== 'PUBLIC';
+  if (!flag) {
+    const internal = integration.jiraUnflaggedCommentVisibility !== 'PUBLIC';
+    return { internal, basis: internal ? 'no sd.public.comment flag, jiraUnflaggedCommentVisibility is not PUBLIC' : 'no sd.public.comment flag, jiraUnflaggedCommentVisibility is PUBLIC' };
+  }
   // A flag without an explicit internal=false must never turn an internal comment into a public note.
-  return flag.value?.internal !== false;
+  return flag.value?.internal !== false ? { internal: true, basis: 'sd.public.comment flag (internal)' } : { internal: false, basis: 'sd.public.comment flag (internal=false)' };
 }
 
 
@@ -574,7 +695,9 @@ async function renderJiraCommentBody(
   let processedHtml = (conv.body || '').replace(/<img\b[^>]*>/gi, '[Image omitted]');
   const plainFallback = bodyText.replace(/<img\b[^>]*>/gi, '[Image omitted]');
   let mediaIds = new Map<string, string>();
-  if (integration.syncInlineImages !== false && /<img\b/i.test(rawBody)) {
+  const hasImages = /<img\b/i.test(rawBody);
+  const inlineImagesOn = integration.syncInlineImages !== false;
+  if (inlineImagesOn && hasImages) {
     try {
       const imgResult = await inlineImageService.processFreshHtmlImagesForJira(
         rawBody, jiraKey, jiraClient, freshClient, inlineImageRegistry(db, syncLinkId, integration.id, { freshId: freshTicketId, triggerSource }), conv.attachments, { omitRejected: true }
@@ -588,8 +711,12 @@ async function renderJiraCommentBody(
       throw imgErr;
     }
   }
-  const header = renderCommentHeader(integration, 'FRESH_TO_JIRA',
+  const { header, source: headerSource } = renderCommentHeaderWithSource(integration, 'FRESH_TO_JIRA',
     { author: await freshNoteAuthor(conv, freshClient), created: conv.created_at, jiraKey, freshId: freshTicketId });
+  traceDetail(trace => {
+    trace.debug(`Freshworks conversation ${conv.id}: header from ${headerSource}`, { header, source: headerSource });
+    if (!inlineImagesOn && hasImages) trace.debug(`Freshworks conversation ${conv.id}: inline images not embedded: syncInlineImages is off`);
+  });
   const bodyAdf = hasHtml ? embedInlineMedia(htmlToAdf(processedHtml), mediaIds) : textToAdf(plainFallback);
   return {
     type: 'doc',

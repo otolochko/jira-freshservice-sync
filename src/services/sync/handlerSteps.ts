@@ -4,7 +4,7 @@ import type { JiraClient } from '../jira/jiraClient.js';
 import type { FreshClient } from '../freshservice/freshClient.js';
 import type { FieldMapping, FreshTicket, IntegrationRule, JiraIssue, SyncEvent, SyncLink } from '../../types/index.js';
 import { adfToText, stripCreationMarkersAdf, stripCreationMarkersHtml } from '../jira/adfHelper.js';
-import { warnSwallowed, type SyncHandlerContext } from './handlerContext.js';
+import { warnSwallowed, type RecordBusyDetail, type SyncHandlerContext } from './handlerContext.js';
 import { InlineImageService } from './inlineImageService.js';
 import { isWithinSchedule, ScheduleDeferredError } from './scheduleHelper.js';
 import { classifyFreshField } from './fieldMapping.js';
@@ -242,12 +242,28 @@ export function skipSameSiteRecord(db: AppDatabase, event: SyncEvent, integratio
 /**
  * Another run holds the record's lock, or released it after this run read the record from the provider (so the copy may
  * predate that run's writes). Thrown only before a handler has written anything; the queue worker postpones the job
- * without consuming an attempt. The message keeps the prefix historical migration retries on.
+ * without consuming an attempt. The message keeps the prefix historical migration retries on; the holder detail is for
+ * debug traces only.
  */
 export class RecordBusyError extends Error {
-  constructor(readonly lockKey: string) {
+  readonly reason?: RecordBusyDetail['reason'];
+  readonly holderRunId?: string;
+  readonly holderTraceId?: string;
+
+  constructor(readonly lockKey: string, detail?: RecordBusyDetail) {
     super(`Sync already in progress for ${lockKey}`);
     this.name = 'RecordBusyError';
+    this.reason = detail?.reason;
+    this.holderRunId = detail?.holderRunId;
+    this.holderTraceId = detail?.holderTraceId;
+  }
+
+  /** The holder text of a debug trace line, or '' when the engine gave no detail. */
+  describeHolder(): string {
+    const who = this.holderRunId ? `run ${this.holderRunId}${this.holderTraceId ? ` (trace ${this.holderTraceId})` : ''}` : this.holderTraceId ? `trace ${this.holderTraceId}` : '';
+    if (this.reason === 'held') return who ? `held by ${who}` : 'held by another run';
+    if (this.reason === 'released') return `released by ${who || 'another run'} after this run read the record`;
+    return '';
   }
 }
 
@@ -256,9 +272,9 @@ export class RecordBusyError extends Error {
  * the source record was read: a key released since then means another run wrote the pair meanwhile, and a key held now
  * means one is writing it. Either throws RecordBusyError, so the job is re-run with a fresh read.
  */
-export function acquireRecordLocks(ctx: Pick<SyncHandlerContext, 'acquireLock' | 'lockBusySince'>, keys: string[], readMark: number): void {
+export function acquireRecordLocks(ctx: Pick<SyncHandlerContext, 'acquireLock' | 'lockBusySince' | 'lockBusyDetail'>, keys: string[], readMark: number): void {
   const busy = keys.find(key => ctx.lockBusySince(key, readMark));
-  if (busy) throw new RecordBusyError(busy);
+  if (busy) throw new RecordBusyError(busy, ctx.lockBusyDetail?.(busy, readMark) ?? undefined);
   // No await since the check, so every key is free.
   for (const key of keys) ctx.acquireLock(key);
 }

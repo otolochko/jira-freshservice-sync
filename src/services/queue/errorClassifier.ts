@@ -11,6 +11,8 @@ export interface ErrorClassification {
   isFatal: boolean;
   statusCode?: number;
   retryDelaySec?: number;
+  /** A rate limit only: the header that set `retryDelaySec`, or `default` when none gave a usable delay (shown in debug traces). */
+  retryDelaySource?: 'retry-after' | 'x-ratelimit-reset' | 'default';
   category: ErrorCategory;
   sanitizedMessage: string;
 }
@@ -101,6 +103,7 @@ export function classifySyncError(error: unknown): ErrorClassification {
     // Retry-After first; Jira Cloud also sends X-RateLimit-Reset (ISO 8601) with a 429. A reset given as digits is a
     // Unix time in seconds when it is that large (a gateway may send one), otherwise a delay.
     let retryDelaySec = 60;
+    let retryDelaySource: NonNullable<ErrorClassification['retryDelaySource']> = 'default';
     for (const [name, header] of [['retry-after', err.response?.headers?.['retry-after']], ['x-ratelimit-reset', err.response?.headers?.['x-ratelimit-reset']]]) {
       if (!header) continue;
       const value = String(header).trim();
@@ -109,6 +112,7 @@ export function classifySyncError(error: unknown): ErrorClassification {
           : Number(value);
       if (!Number.isNaN(parsed) && parsed > 0) {
         retryDelaySec = Math.min(MAX_RATE_LIMIT_PAUSE_SEC, parsed);
+        retryDelaySource = name === 'retry-after' ? 'retry-after' : 'x-ratelimit-reset';
         break;
       }
     }
@@ -117,6 +121,7 @@ export function classifySyncError(error: unknown): ErrorClassification {
       isFatal: false,
       statusCode: 429,
       retryDelaySec,
+      retryDelaySource,
       category: 'RATE_LIMIT',
       sanitizedMessage: `HTTP 429 Rate Limit Exceeded: ${detailMessage || 'Too Many Requests'}. Retrying in ${retryDelaySec}s.`
     };

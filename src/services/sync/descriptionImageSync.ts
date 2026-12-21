@@ -6,15 +6,16 @@ import type { FreshTicket, IntegrationRule, JiraIssue, SyncLink, SyncLog } from 
 import { adfToHtml, isLossyImageRendering, normalizeDescription } from '../jira/adfHelper.js';
 import { classifySyncError } from '../queue/errorClassifier.js';
 import { embedFreshInlineImages } from './commentSync.js';
-import { transferJiraAttachmentToFresh } from './attachmentSync.js';
+import { traceJiraAttachmentTransfer, transferJiraAttachmentWithOutcome } from './attachmentSync.js';
 import { recordFreshWrite } from './linkSnapshots.js';
 import { effectIdentity, itemFailure } from './sideEffectHelpers.js';
 import { sideEffectKey, throwSideEffectFailures } from './sideEffectRecovery.js';
 import { warnSwallowed } from './handlerContext.js';
 import { currentTrace } from '../trace/traceContext.js';
+import { tracePass } from '../trace/tracePass.js';
 import {
   collectAdfMedia, comparableFilename, descriptionAsWrittenToJira, freshAttachmentUrl, freshUrlAttachmentId, imagesAsPlaceholders, isTransientError, omittedImageKey,
-  omittedImagesAsPlaceholders, positiveIntId, resolveJiraMediaAttachments, restoreOmittedImages, restoreTransferredImages, stableImageUrl, unescapeHtml,
+  omittedImagesAsPlaceholders, positiveIntId, resolveJiraMediaAttachments, restoreOmittedImages, restoreTransferredImages, stableImageUrl, traceErrorText, unescapeHtml,
   type ImageAltLookup
 } from './inlineMediaEmbedding.js';
 import { findPreferredFieldMapping } from './fieldMappers.js';
@@ -231,15 +232,28 @@ function sameAsFreshworks(fresh: string, altLookup: ImageAltLookup): (jira: stri
 export function jiraHoldsTransferredImages(
   db: AppDatabase, link: SyncLink, issue: JiraIssue, ticket: Pick<FreshTicket, 'attachments'>, html: string
 ): boolean {
-  if (!/<img\b/i.test(html)) return false;
+  return jiraImagesHeldBy(db, link, issue, ticket, html) !== null;
+}
+
+/**
+ * The decision of {@link jiraHoldsTransferredImages} with its reason: which comparison found Jira holding the
+ * description, or null when it does not (and for `html` without an `<img>`). `jiraHoldsTransferredImages` delegates to it.
+ */
+export function jiraImagesHeldBy(
+  db: AppDatabase, link: SyncLink, issue: JiraIssue, ticket: Pick<FreshTicket, 'attachments'>, html: string
+): string | null {
+  if (!/<img\b/i.test(html)) return null;
   const altLookup: ImageAltLookup = { transferred: transferredImageLabels(db, link, issue, ticket).label, transferredOnly: true };
   const omitted = link.metadata?.omittedDescriptionImages;
   const jira = adfToHtml(issue.fields?.description);
   // Jira's `[Image omitted]` placeholders become the Freshworks tags again, as in freshDescriptionToWrite (whatever marks
   // are around them). That leaves an image the comparison as written cannot carry, so for a block the transfer split
   // around a tied image the omitted Freshworks images become the placeholders instead.
-  if (sameAsFreshworks(html, altLookup)(restoreOmittedImages(jira, html, omitted))) return true;
-  return Boolean(omitted?.length) && sameAsFreshworks(omittedImagesAsPlaceholders(html, omitted), altLookup)(jira);
+  if (sameAsFreshworks(html, altLookup)(restoreOmittedImages(jira, html, omitted))) return 'Jira holds each image as its copy or as "[Image omitted]"';
+  if (Boolean(omitted?.length) && sameAsFreshworks(omittedImagesAsPlaceholders(html, omitted), altLookup)(jira)) {
+    return 'Jira holds the description once the omitted Freshworks images are "[Image omitted]" placeholders (a block split around a tied image)';
+  }
+  return null;
 }
 
 /**
@@ -250,12 +264,27 @@ export function jiraHoldsTransferredImages(
  * transferred to Jira equals its Jira copy (with `syncInlineImages` off too, and also when the transfer split the block
  * of text the image sat in, next to an `[Image omitted]` image too), our own unmarked `[Image: X]` text for a
  * Freshworks image is no change (JFSHD-100), and images whose Freshworks attachment is known are embedded before a
- * second comparison. Reads only; anything still unembedded follows with syncJiraDescriptionImagesToFresh.
+ * second comparison. Reads only; anything still unembedded follows with syncJiraDescriptionImagesToFresh. A description
+ * it holds back is explained in the trace (which predicate fired); it delegates to {@link explainFreshDescriptionToWrite}.
  */
 export async function freshDescriptionToWrite(
   db: AppDatabase, issue: JiraIssue, jiraKey: string, link: SyncLink, jiraClient: JiraClient, freshClient: FreshClient,
   integration: IntegrationRule, proposed: any, target: FreshTicket
 ): Promise<any> {
+  const { html, reason } = await explainFreshDescriptionToWrite(db, issue, jiraKey, link, jiraClient, freshClient, integration, proposed, target);
+  if (html === undefined && reason) currentTrace()?.debug(`Description not written to Freshworks: ${reason}`);
+  return html;
+}
+
+/**
+ * The decision of {@link freshDescriptionToWrite} with its reason: `html` is the description to write, or undefined when
+ * Freshworks already holds it, and then `reason` names the predicate that fired (`sameAsFresh`, `sameWithOmitted`,
+ * `isLossyImageRendering`, or `sameAsFresh` again after the known images were embedded); null when it is written.
+ */
+export async function explainFreshDescriptionToWrite(
+  db: AppDatabase, issue: JiraIssue, jiraKey: string, link: SyncLink, jiraClient: JiraClient, freshClient: FreshClient,
+  integration: IntegrationRule, proposed: any, target: FreshTicket
+): Promise<{ html: any; reason: string | null }> {
   const targetDescription = target.description ?? target.description_text ?? '';
   const imagesSync = integration.syncInlineImages !== false && typeof proposed === 'string';
   const { label: transferred, freshId, attachmentId, copy } = transferredImageLabels(db, link, issue, target);
@@ -297,11 +326,17 @@ export async function freshDescriptionToWrite(
   // also compared with the omitted Freshworks images as those placeholders (as in jiraHoldsTransferredImages).
   const sameWithOmitted = () => Boolean(omitted?.length) && typeof proposed === 'string' &&
     sameAsFreshworks(omittedImagesAsPlaceholders(targetDescription, omitted), altLookup)(proposed);
-  if (sameAsFresh(text) || sameWithOmitted() || isLossyImageRendering(String(omittedRestored ?? ''), targetDescription)) return undefined;
-  if (!imagesSync) return description;
+  if (sameAsFresh(text)) return { html: undefined, reason: 'sameAsFresh: equal to the Freshworks description, images compared as [Image: X] placeholders (a Jira image is its Freshworks copy)' };
+  if (sameWithOmitted()) return { html: undefined, reason: 'sameWithOmitted: equal once the images omitted on the way to Jira are "[Image omitted]" placeholders' };
+  if (isLossyImageRendering(String(omittedRestored ?? ''), targetDescription)) {
+    return { html: undefined, reason: 'isLossyImageRendering: our own "[Image: X]" text for an image Freshworks still holds is no Jira change (Project Pitfalls §3)' };
+  }
+  if (!imagesSync) return { html: description, reason: null };
   // Images whose Freshworks attachment is already known are embedded now; the rest follow with the attachment transfer.
   description = await embedKnownFreshImages(db, issue, jiraKey, link.id, jiraClient, freshClient, integration, description);
-  return sameAsFresh(description) ? undefined : description;
+  return sameAsFresh(description)
+    ? { html: undefined, reason: 'sameAsFresh: equal to the Freshworks description once the images with a known Freshworks attachment are embedded' }
+    : { html: description, reason: null };
 }
 
 /**
@@ -344,13 +379,18 @@ export async function syncJiraDescriptionImagesToFresh(
   }
 
   const known = db.getSyncedFreshAttachmentIds(syncLinkId);
+  const pass = tracePass('Images (Jira description → Freshworks)');
   const failures: unknown[] = [];
   const freshAttachments: Array<{ id: number; name: string }> = [];
   let conversations: any[] | undefined;
   for (const att of resolved.attachments) {
-    if (![...resolved.filenames].some(([label, filename]) => filename === att.filename && labels.has(label))) continue;
+    if (![...resolved.filenames].some(([label, filename]) => filename === att.filename && labels.has(label))) {
+      pass?.item('no placeholder in the Freshworks description', { msg: `Image "${att.filename}" (Jira attachment ${att.id}) left alone: the Freshworks description has no [Image: X] placeholder for it` });
+      continue;
+    }
     try {
       let freshId = known.get(String(att.id)) ?? null;
+      if (freshId != null) pass?.item('already copied', { msg: `Image "${att.filename}" (Jira attachment ${att.id}): registry has Freshworks attachment ${freshId}, no transfer`, data: { jiraAttachmentId: att.id, freshId } });
       if (freshId == null) {
         const identity = effectIdentity('ATTACHMENT_JIRA_TO_FRESH', integration.id, syncLinkId, att.id);
         const pendingIntent = db.getSideEffectIntent?.(sideEffectKey(identity));
@@ -364,18 +404,28 @@ export async function syncJiraDescriptionImagesToFresh(
           const match = named.length === 1 ? named[0] : own.length === 1 ? own[0] : undefined;
           if (match) {
             const matchedId = Number(match.id);
-            if (Number.isSafeInteger(matchedId) && matchedId > 0) freshId = matchedId;
+            if (Number.isSafeInteger(matchedId) && matchedId > 0) {
+              freshId = matchedId;
+              pass?.item('found by marker', { msg: `Image "${att.filename}" (Jira attachment ${att.id}): found as Freshworks attachment ${matchedId} in the note carrying its marker, no transfer`, data: { jiraAttachmentId: att.id, freshId: matchedId } });
+            }
           }
         }
         if (freshId == null) {
-          freshId = await transferJiraAttachmentToFresh(db, jiraClient, freshClient, integration, jiraKey, freshTicketId, syncLinkId, att, triggerSource);
+          const transfer = await transferJiraAttachmentWithOutcome(db, jiraClient, freshClient, integration, jiraKey, freshTicketId, syncLinkId, att, triggerSource);
+          traceJiraAttachmentTransfer(pass, att, freshTicketId, transfer);
+          freshId = transfer.freshId;
         }
       }
       if (freshId != null && Number.isSafeInteger(freshId) && freshId > 0) freshAttachments.push({ id: freshId, name: att.filename });
-    } catch (error) { itemFailure(db, failures, error, 'SYNC_ATTACHMENTS', syncLinkId, att.id); }
+      else currentTrace()?.debug(`Image "${att.filename}" (Jira attachment ${att.id}): placeholder kept, no Freshworks attachment id (over a size limit, or the note listing carried no attachment)`, { jiraAttachmentId: att.id });
+    } catch (error) {
+      itemFailure(db, failures, error, 'SYNC_ATTACHMENTS', syncLinkId, att.id);
+      pass?.item('failed', { level: 'WARN', msg: `Image "${att.filename}" (Jira attachment ${att.id}) not transferred: ${traceErrorText(error)}`, data: { jiraAttachmentId: att.id } });
+    }
   }
 
   const embedded = embedFreshInlineImages(html, freshAttachments, resolved.filenames, freshClient);
+  pass?.end({ placeholders: labels.size, embedded: embedded ? [...html.matchAll(PLACEHOLDER)].length - [...embedded.matchAll(PLACEHOLDER)].length : 0 });
   if (embedded) {
     const count = [...html.matchAll(PLACEHOLDER)].length - [...embedded.matchAll(PLACEHOLDER)].length;
     let stored;

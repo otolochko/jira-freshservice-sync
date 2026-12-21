@@ -28,6 +28,11 @@ export function isTransientError(err: any): boolean {
   return category === 'RATE_LIMIT' || category === 'UPSTREAM_OUTAGE' || category === 'NETWORK_ERROR' || status === 429 || status >= 500;
 }
 
+/** The sanitized message of an error for a trace line, or undefined: trace code never throws. */
+export function traceErrorText(err: unknown): string | undefined {
+  try { return classifySyncError(err).sanitizedMessage; } catch { return undefined; }
+}
+
 /** Maps each transferred image filename to its Jira Media Services UUID; images without one keep the text placeholder. */
 export async function resolveInlineMediaIds(
   media: Array<{ filename: string; jiraAttachmentId: string | null }>, jiraClient: Pick<JiraClient, 'getAttachmentMediaId'>
@@ -38,6 +43,8 @@ export async function resolveInlineMediaIds(
     try {
       const uuid = await jiraClient.getAttachmentMediaId(item.jiraAttachmentId);
       if (uuid) ids.set(item.filename, uuid);
+      else currentTrace()?.debug(`Image ${item.filename}: Jira returned no media id for attachment ${item.jiraAttachmentId}, its [Image: X] placeholder stays text`,
+        { filename: item.filename, jiraAttachmentId: item.jiraAttachmentId });
     } catch (err: any) {
       if (isTransientError(err)) throw err;
       console.warn(`[SyncEngine] Could not resolve Jira media id for inline image ${item.filename}:`, classifySyncError(err).sanitizedMessage);
@@ -183,6 +190,12 @@ export async function buildJiraDescriptionAdf(
       if (matches.length === 1) existing.push({ filename: label, jiraAttachmentId: String(matches[0].id) });
     }
     for (const [filename, id] of await resolveInlineMediaIds(existing, jiraClient)) ids.set(filename, id);
+    // A label no image of the current Jira description stands behind is user text: it stays a placeholder (§4).
+    const trace = currentTrace();
+    if (trace) {
+      const kept = pending.filter(label => !ids.has(label));
+      if (kept.length) trace.debug(`Description placeholders kept as text: ${kept.length}`, { labels: kept, reason: 'no media id: not uploaded by this run, not shown by the current Jira description (Project Pitfalls §4), or Jira returned none' });
+    }
   }
   return embedInlineMedia(doc, ids);
 }

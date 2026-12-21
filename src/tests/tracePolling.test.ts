@@ -189,6 +189,57 @@ test('a rule without clients writes a short FAILED trace only when its state is 
     assert.equal(sink.traces[0]!.kind, 'POLL');
     assert.equal(sink.traces[0]!.outcome, 'FAILED');
     assert.equal(sink.traces[0]!.reason, 'No Jira/Freshworks connection assigned');
+    const lines = JSON.parse(sink.traces[0]!.body) as Array<{ msg: string }>;
+    assert.ok(lines.some(line => /^First cycle: polling state created with checkpoint .+; records updated before it are not discovered/.test(line.msg)),
+      'the trace of the write that created the state names its checkpoint as the first lower bound');
+  } finally {
+    db.close();
+  }
+});
+
+test('the first-cycle line is written on the first cycle that runs, not on a later cycle after a failed first one', async () => {
+  const f = fixture('JIRA_TO_FRESH');
+  try {
+    const search = f.clients.jiraClient.searchIssues;
+    f.clients.jiraClient.searchIssues = async () => { throw Object.assign(new Error('Service Unavailable'), { response: { status: 503 } }); };
+    await f.polling.runOnce();
+    assert.equal(f.sink.traces.length, 1);
+    assert.ok(linesOf(f.sink.traces[0]!).some(line => line.msg.startsWith('First cycle: records updated before ')), 'the first cycle');
+    assert.equal(f.db.getPollingStates()[0]!.lastCompletedAt, undefined, 'it never completed');
+
+    f.clients.jiraClient.searchIssues = search;
+    f.polling.requestPoll('rule', ['JIRA_TO_FRESH']);
+    await f.polling.runOnce();
+    assert.equal(f.sink.traces.length, 2);
+    assert.equal(f.sink.traces[1]!.outcome, 'EMPTY');
+    assert.ok(!linesOf(f.sink.traces[1]!).some(line => line.msg.startsWith('First cycle')), 'an earlier cycle ran (and failed)');
+    assert.ok(f.db.getPollingStates()[0]!.lastCompletedAt, 'this cycle completed');
+  } finally {
+    f.db.close();
+  }
+});
+
+test('a state created on an earlier scan that did not run a cycle (schedule closed) still gets the first-cycle line on the first cycle', async () => {
+  const f = fixture('JIRA_TO_FRESH');
+  try {
+    // What a scan outside the operating schedule leaves: the row, created before the schedule check, and no cycle.
+    f.db.getOrCreatePollingState('rule', 'JIRA_TO_FRESH', new Date().toISOString());
+    await f.polling.runOnce();
+    assert.equal(f.sink.traces.length, 1);
+    assert.ok(linesOf(f.sink.traces[0]!).some(line => line.msg.startsWith('First cycle: records updated before ')));
+  } finally {
+    f.db.close();
+  }
+});
+
+test('getOrCreatePollingState reports only the call that inserted the row', () => {
+  const { db } = fixture('JIRA_TO_FRESH');
+  try {
+    let created = 0;
+    const first = db.getOrCreatePollingState('rule', 'JIRA_TO_FRESH', '2026-01-01T00:00:00.000Z', () => { created++; });
+    const second = db.getOrCreatePollingState('rule', 'JIRA_TO_FRESH', '2026-02-01T00:00:00.000Z', () => { created++; });
+    assert.equal(created, 1);
+    assert.deepEqual(second, first, 'the second call returns the stored row unchanged');
   } finally {
     db.close();
   }

@@ -91,7 +91,7 @@ export async function handleJiraEvent(ctx: SyncHandlerContext, event: JiraSyncEv
   const readMark = ctx.lockMark();
   const eventLink = ctx.db.getSyncLinkByJiraKey(jiraConnectionId, issue.key);
   const eventLockKey = eventLink ? `link:${eventLink.id}` : `jira:${jiraConnectionId}:${issue.key}`;
-  if (ctx.lockBusySince(eventLockKey, readMark)) throw new RecordBusyError(eventLockKey);
+  if (ctx.lockBusySince(eventLockKey, readMark)) throw new RecordBusyError(eventLockKey, ctx.lockBusyDetail?.(eventLockKey, readMark) ?? undefined);
   let fetchedIssue = false;
   if (event.triggerSource === 'MANUAL' || !issue.fields ||
       issue.fields.summary === undefined || issue.fields.status === undefined ||
