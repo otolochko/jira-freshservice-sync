@@ -367,6 +367,7 @@ export async function handleJiraEvent(ctx: SyncHandlerContext, event: JiraSyncEv
     };
 
     const rawSummary = issue.fields?.summary || '';
+    const rawStatusName = issue.fields?.status?.name || '';
     // Pending-creation detection needs the raw content; everything sent to Freshworks must be marker-free.
     const unstrippedDescHtml = adfToHtml(issue.fields?.description);
     const rawDescHtml = stripCreationMarkersHtml(unstrippedDescHtml);
@@ -375,8 +376,10 @@ export async function handleJiraEvent(ctx: SyncHandlerContext, event: JiraSyncEv
 
     const previousJiraUpdate = link?.metadata?.jiraSnapshot?.updatedAt;
     let targetFreshTicket: FreshTicket | undefined;
-    if (previousJiraUpdate && currentJiraSnapshot.updatedAt &&
-        Date.parse(currentJiraSnapshot.updatedAt) < Date.parse(previousJiraUpdate)) {
+    // A stale read (older than the baseline, e.g. a migration page): its status is not the issue's current one.
+    const staleUpdate = Boolean(previousJiraUpdate && currentJiraSnapshot.updatedAt &&
+      Date.parse(currentJiraSnapshot.updatedAt) < Date.parse(previousJiraUpdate));
+    if (staleUpdate) {
       suppressFieldSync = true;
       currentTrace()?.info('Field sync suppressed as a stale update: the issue is older than the one last synced', { issueUpdatedAt: currentJiraSnapshot.updatedAt, lastSyncedJiraUpdate: previousJiraUpdate });
     }
@@ -626,10 +629,22 @@ export async function handleJiraEvent(ctx: SyncHandlerContext, event: JiraSyncEv
         // status), the baseline holds a status the sync reached on the way: only a real Jira change since then is copied,
         // never that status itself (a forced run or a mapping change would revert the ticket). Not for a Jira -> Freshworks rule
         // or an explicit creation-recovery resume, which hands the pair to Jira.
-        const jiraStatusHeld = !explicitRecoveryResume && integration.direction !== 'JIRA_TO_FRESH' && Boolean(link.metadata?.pendingJiraTransition || link.metadata?.pendingPostCreate);
-        /** A field mapping that copies the Jira status (to the Freshworks status or a custom field) while it is held. */
-        const heldStatusMapping = (mapping: FieldMapping | undefined): boolean =>
-          jiraStatusHeld && Boolean(mapping && /^(?:fields\.)?status(?:\.|$)/.test(mapping.jiraField));
+        // A Freshworks status a Freshworks -> Jira run deliberately left unsynced (JFSHD-214) is held the same way while the
+        // ticket still has it: a forced run or a status row edit does not write the Jira status over it.
+        const unsynced = link.metadata?.unsyncedStatus;
+        const pendingHeld = !explicitRecoveryResume && integration.direction !== 'JIRA_TO_FRESH' &&
+          Boolean(link.metadata?.pendingJiraTransition || link.metadata?.pendingPostCreate);
+        const freshStatusKept = !explicitRecoveryResume && integration.direction !== 'JIRA_TO_FRESH' && unsynced?.side === 'FRESH'
+          && link.metadata?.freshSnapshot?.status !== undefined && String(link.metadata.freshSnapshot.status) === String(unsynced.status);
+        const jiraStatusHeld = pendingHeld || freshStatusKept;
+        /**
+         * A field mapping held back like the status: while a Freshworks -> Jira status write is unfinished, one that copies the
+         * Jira status (to the Freshworks status or a custom field); while the ticket keeps a status left unsynced, one that
+         * writes the Freshworks status, whatever Jira field it reads (a mirror of the Jira status in a custom field is not held).
+         */
+        const heldStatusMapping = (mapping: FieldMapping | undefined): boolean => Boolean(mapping) && (
+          (pendingHeld && /^(?:fields\.)?status(?:\.|$)/.test(mapping!.jiraField)) ||
+          (freshStatusKept && classifyFreshField(mapping!.freshField).kind === 'standard' && classifyFreshField(mapping!.freshField).key === 'status'));
         // Trace only (Project Pitfalls §48): the fields this run leaves unchanged or out of the update, and why. Without a
         // session it stays undefined, and the optional calls below evaluate nothing.
         const fieldDecision = currentTrace() ? { unchanged: [] as string[], excluded: [] as Array<{ field: string; reason: string }>, added: [] as Array<{ field: string; reason: string }> } : undefined;
@@ -640,7 +655,13 @@ export async function handleJiraEvent(ctx: SyncHandlerContext, event: JiraSyncEv
         } : undefined;
         const notOnUpdate = (mapping: FieldMapping | undefined) => mapping?.direction === 'FRESH_TO_JIRA' ? 'its field mapping is Freshworks → Jira only' : 'its field mapping does not sync on update';
         const ownedByMapping = (field: string) => `an explicit standard field mapping owns ${field}`;
-        const heldStatusReason = () => `the Jira status is held while a Freshworks → Jira status write is unfinished (${link.metadata?.pendingJiraTransition ? 'pendingJiraTransition: a transition path stopped part way' : 'pendingPostCreate: the initial status of a creation'})`;
+        const heldStatusReason = () => link.metadata?.pendingJiraTransition || link.metadata?.pendingPostCreate
+          ? `the Jira status is held while a Freshworks → Jira status write is unfinished (${link.metadata?.pendingJiraTransition ? 'pendingJiraTransition: a transition path stopped part way' : 'pendingPostCreate: the initial status of a creation'})`
+          : `the Jira status is held: the ticket keeps Freshworks status ${String(unsynced?.status)}, which a Freshworks → Jira run left unsynced (unsyncedStatus)`;
+        // A Jira status the rule's status rows do not cover is left alone on the Freshworks side (JFSHD-214): set when this
+        // run would have written the status, logged once after the link is saved so a retried run does not repeat it.
+        let statusLeftUnchanged = false;
+        const noStatusRow = `no Jira → Freshworks status row for Jira status ${JSON.stringify(rawStatusName)}`;
 
         if (!prevJiraSnapshot) {
           // No baseline snapshot: full sync
@@ -648,8 +669,10 @@ export async function handleJiraEvent(ctx: SyncHandlerContext, event: JiraSyncEv
           else noteLeftOut?.('subject', notOnUpdate(summaryMapping));
           if (syncDescription) updatePayload.description = descriptionValue;
           else noteLeftOut?.('description', notOnUpdate(descriptionMapping));
-          if (!hasStandardMapping('status')) updatePayload.status = mappedStatus;
-          else noteLeftOut?.('status', ownedByMapping('status'));
+          if (!hasStandardMapping('status')) {
+            updatePayload.status = mappedStatus;
+            if (mappedStatus === undefined) statusLeftUnchanged = true;
+          } else noteLeftOut?.('status', ownedByMapping('status'));
           if (!hasStandardMapping('priority')) updatePayload.priority = mappedPriority;
           else noteLeftOut?.('priority', ownedByMapping('priority'));
           if (!hasStandardMapping('responder_id')) updatePayload.responderId = mappedResponderId;
@@ -720,7 +743,8 @@ export async function handleJiraEvent(ctx: SyncHandlerContext, event: JiraSyncEv
           if (statusChanged && !hasStandardMapping('status') && mappedStatus !== undefined) {
             updatePayload.status = mappedStatus;
           } else {
-            noteLeftOut?.('status', hasStandardMapping('status') ? ownedByMapping('status') : statusChanged ? 'no mapped value'
+            if (statusChanged && !hasStandardMapping('status')) statusLeftUnchanged = true;
+            noteLeftOut?.('status', hasStandardMapping('status') ? ownedByMapping('status') : statusChanged ? noStatusRow
               : jiraStatusHeld && (event.forceFieldSync || jiraMappingChanged('@status')) ? heldStatusReason() : undefined);
           }
           if (priorityChanged && !hasStandardMapping('priority') && mappedPriority !== undefined) {
@@ -904,6 +928,11 @@ export async function handleJiraEvent(ctx: SyncHandlerContext, event: JiraSyncEv
           // (copied above), so Freshworks -> Jira no longer finishes the path; a Jira -> Freshworks rule never would.
           pendingJiraTransition: integration.direction === 'JIRA_TO_FRESH' || (prevJiraSnapshot && prevJiraSnapshot.status !== currentJiraSnapshot.status)
             ? undefined : link.metadata?.pendingJiraTransition,
+          // The Jira status this run left unsynced is kept from forced writes the other way; a status written clears it. Only a
+          // skip of a real Jira status change (or a full sync) records it: a skip that a forced run or a row edit caused does not.
+          unsyncedStatus: statusLeftUnchanged && (!prevJiraSnapshot || prevJiraSnapshot.status !== currentJiraSnapshot.status) ? { side: 'JIRA', status: rawStatusName }
+            // A marker of the Freshworks side is dropped on a rule that no longer syncs Freshworks -> Jira: nothing would clear it.
+            : updatedFields.includes('status') || (integration.direction === 'JIRA_TO_FRESH' && unsynced?.side === 'FRESH') ? undefined : link.metadata?.unsyncedStatus,
           jiraMappingSignatures,
           jiraSnapshot: currentJiraSnapshot
         };
@@ -912,6 +941,13 @@ export async function handleJiraEvent(ctx: SyncHandlerContext, event: JiraSyncEv
         ctx.db.saveSyncLink(link);
 
         if (!hasFieldUpdates) currentTrace()?.hint('NO_CHANGE', `No field changes for Freshworks ticket #${link.freshTicketId}`);
+        // First, so it is the headline of the run in Activity logs (JFSHD-214).
+        if (statusLeftUnchanged) {
+          currentTrace()?.info(`Freshworks status left unchanged: ${noStatusRow}`, { jiraStatus: rawStatusName });
+          ctx.db.addLog({ id: crypto.randomUUID(), integrationId: integration.id, jiraKey, freshId: link.freshTicketId,
+            triggerSource: event.triggerSource || 'POLLING', action: 'UPDATE_TICKET', status: 'SKIPPED',
+            message: `Freshworks status of #${link.freshTicketId} left unchanged: Jira status ${JSON.stringify(rawStatusName)} of ${jiraKey} has no Jira → Freshworks row in the status matrix` });
+        }
         ctx.db.addLog({
           id: crypto.randomUUID(),
           integrationId: integration.id,
@@ -935,6 +971,13 @@ export async function handleJiraEvent(ctx: SyncHandlerContext, event: JiraSyncEv
       } else if (suppressFieldSync) {
         if (link.metadata?.pendingCreationRecovery === 'JIRA_TO_FRESH') {
           link.metadata = { ...link.metadata, pendingCreationRecovery: undefined };
+          ctx.db.saveSyncLink(link);
+        }
+        // A Jira status left unsynced (JFSHD-214) that the issue no longer has, or a Freshworks-side marker on a rule that no
+        // longer syncs Freshworks -> Jira, is dropped: a suppressed run does not move the baseline the hold compares.
+        const marker = link.metadata?.unsyncedStatus;
+        if ((marker?.side === 'JIRA' && !staleUpdate && String(marker.status) !== rawStatusName) || (marker?.side === 'FRESH' && integration.direction === 'JIRA_TO_FRESH')) {
+          link.metadata = { ...link.metadata, unsyncedStatus: undefined };
           ctx.db.saveSyncLink(link);
         }
         reportDiagnostic(event, 'SKIPPED', `Skipped field updates: Freshworks ticket #${link.freshTicketId} is more recent (${integration.conflictResolution})`);

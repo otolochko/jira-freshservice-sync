@@ -13,7 +13,10 @@ export interface RuleTemplate {
   rule: Partial<IntegrationRule>;
 }
 
-/** No Closed row: not every Jira workflow has one, and Freshworks 5 already falls back to Done. Auto-map adds it when the project has it. */
+/**
+ * No Closed row: not every Jira workflow has one. Freshworks 5 then falls back to Done only when a Jira issue is created;
+ * an update leaves the Jira status of a ticket moved to 5 unchanged (JFSHD-214). Auto-map adds the row when the project has it.
+ */
 const statusMappings = () => [
   { jiraStatus: 'To Do', freshStatus: '2', isCreationDefault: true },
   { jiraStatus: 'In Progress', freshStatus: '3' },

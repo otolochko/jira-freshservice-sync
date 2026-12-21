@@ -1127,6 +1127,7 @@ export interface SyncLinkMetadata {
   creationRecoveryNeedsReview?: true; // Recovered Jira issue needs an operator to select a field sync source
   pendingPostCreate?: boolean; // Initial Jira status transition has not run yet
   pendingJiraTransition?: string; // A Jira transition path stopped part way: the status it was moving to; the next Freshworks -> Jira run finishes it into the mapped status
+  unsyncedStatus?: { side: 'JIRA' | 'FRESH'; status: string | number }; // A status a run deliberately did not carry to the other side (no row, no transition); the other direction does not write over it while the side holds it
   pendingJiraDescription?: { expectedHash: string }; // Jira issue created without its inline images
   omittedDescriptionImages?: string[]; // Freshworks description images written to Jira as "[Image omitted]", in order
   transferredDescriptionImages?: Array<[string, string, string?]>; // [omittedImageKey, Jira filename, Jira attachment id] of the description images transferred to Jira (no id in entries recorded before JFSHD-105)

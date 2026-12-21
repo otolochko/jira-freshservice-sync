@@ -383,6 +383,13 @@ export interface SyncLinkMetadata {
    * run finishes it into the status the ticket maps to then.
    */
   pendingJiraTransition?: string;
+  /**
+   * A status of one side that a run deliberately did not carry to the other side (no status row for it, or no Jira
+   * transition into its mapping; JFSHD-214). While that side still holds it, a forced write from the other side (rule
+   * Resync, Resync this pair) and a status row edit leave it, as a status held by pendingJiraTransition; a real status
+   * change still syncs. Cleared once a run writes the status or finds both sides in step.
+   */
+  unsyncedStatus?: { side: 'JIRA' | 'FRESH'; status: string | number };
   /** The Jira issue was created without its inline images; the hash is the description it was created with. */
   pendingJiraDescription?: { expectedHash: string };
   /** Keys (`omittedImageKey`) of the Freshworks description images left out of the Jira description as `[Image omitted]`, in order. */

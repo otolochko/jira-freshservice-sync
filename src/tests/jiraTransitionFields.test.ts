@@ -280,7 +280,9 @@ function handlerFixture(t: TestContext, overrides: Partial<IntegrationRule> = {}
   t.after(() => db.close());
   const ids = saveConnectedIntegration(db, { id: 'rule', name: 'Transitions', enabled: true, jiraProjectKey: 'P', jiraIssueType: 'Task',
     direction: 'BIDIRECTIONAL', conflictResolution: 'LAST_WINS', fieldMappings: [],
-    statusMappings: [{ jiraStatus: 'To Do', freshStatus: 2 }, { jiraStatus: 'In Progress', freshStatus: 3 }, { jiraStatus: 'Done', freshStatus: 5 }],
+    // Review has a Jira -> Freshworks row: with status rows, a Jira status without one is left alone (JFSHD-214).
+    statusMappings: [{ jiraStatus: 'To Do', freshStatus: 2 }, { jiraStatus: 'In Progress', freshStatus: 3 }, { jiraStatus: 'Done', freshStatus: 5 },
+      { jiraStatus: 'Review', freshStatus: 3, direction: 'JIRA_TO_FRESH' }],
     priorityMappings: [{ jiraPriority: 'Low', freshPriority: 1 }],
     userSync: { autoMapByEmail: false, userMappings: [] }, syncComments: false, syncAttachments: false,
     syncInternalNotes: false, syncInlineImages: false, pairingCommentEnabled: false, jiraTransitionPaths: DONE_PATH, ...overrides } as any);
@@ -625,7 +627,9 @@ test('a creation whose path is unavailable part way logs the reached status and 
   f.jira.client.getTransitions = async () => f.jira.issue.fields.status.name === 'To Do' ? [{ id: '11', name: 'Start', to: to('In Progress') }] : [];
   assert.equal(await f.poll('fresh'), true);
   assert.equal(f.stored().metadata!.jiraSnapshot!.status, 'In Progress');
-  const log = f.db.getLogs(50).find((entry: any) => entry.status === 'FAILED');
+  // The creation succeeded: the status the workflow does not allow is a SKIPPED entry, not a failure (JFSHD-214).
+  assert.equal(f.db.getLogs(50).some((entry: any) => entry.status === 'FAILED'), false);
+  const log = f.db.getLogs(50).find((entry: any) => entry.status === 'SKIPPED' && /^Initial status transition/.test(entry.message));
   assert.equal(log?.message, 'Initial status transition to "Done" is not available in the Jira workflow for P-1; status stopped at "In Progress"');
 });
 

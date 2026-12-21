@@ -269,4 +269,4 @@ Procedure, run from the repository root:
 Notes:
 - `synced_comments` and `synced_attachments` are not cleared by this procedure. After links are deleted they can reference missing `sync_links` rows; remove them only if a fully clean dedup state is needed.
 - `sqlite3 .recover` is not available in the system build (`no such table: sqlite_dbpage`). For a damaged database use `.dump` into a new file, load it in a single transaction without the trailing `ROLLBACK`, then run `PRAGMA integrity_check` before swapping the file in.
-- Failed `POLL_SYNC` jobs that repeat on every cycle (for example `No Jira transition to status Resolved for <ticket>`) come back after deletion. Fix the workflow or the status mapping for that ticket, or remove the ticket on the remote side.
+- Failed `POLL_SYNC` jobs that repeat on every cycle (for example a sub-task transition, `No Jira transition to status Resolved for <ticket>`) come back after deletion. A status of a ticket's own Jira issue that the workflow cannot reach is a `SKIPPED` entry, not a failed job. Fix the workflow or the status mapping for that ticket, or remove the ticket on the remote side.

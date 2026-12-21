@@ -18,7 +18,7 @@ const VALUES = [
   'inboxGroupCategory', 'inboxGroupDirection', 'inboxGroupError', 'inboxGroupId', 'inboxGroupJobsOffset', 'inboxGroupJobsPageSize', 'inboxGroupLoading', 'inboxGroupPage', 'inboxGroupRecord', 'inboxGroupRecordApplied', 'inboxGroupRecordError', 'inboxGroupRule', 'inboxGroupSeq', 'inboxGroupsOffset', 'inboxGroupsPageSize', 'inboxJobsView', 'inboxLoading', 'inboxResolve', 'inboxSeq', 'integrationSummary', 'integrations', 'integrationsLoaded', 'invalidIntegrations', 'isAutoMapping',
   'isCreatingBackup', 'isDryRunning', 'isLoadingIssueTypes', 'isLoadingPriorities', 'isLoadingProjects', 'isLoadingSchema',
   'isLoadingStatuses', 'isManualSyncing', 'isMigrating', 'isReconciling', 'isSavingBackup', 'isSavingRetention', 'isSavingTraceRetention', 'isSavingWizard',
-  'jiraAssignableUsers', 'jiraAssignableUsersTruncated', 'jiraCreateMeta', 'jiraCreateMetaKey', 'jiraCreateMetaSeq', 'jiraFields', 'jiraIssueTypes', 'jiraPriorities', 'jiraProjects', 'jiraProjectsTruncated', 'jiraStatuses',
+  'jiraAssignableUsers', 'jiraAssignableUsersTruncated', 'jiraCreateMeta', 'jiraCreateMetaKey', 'jiraCreateMetaSeq', 'jiraFields', 'jiraIssueTypeStatuses', 'jiraIssueTypeStatusesKey', 'jiraIssueTypes', 'jiraPriorities', 'jiraProjects', 'jiraProjectsTruncated', 'jiraStatuses',
   'jqlTest', 'jqlTestLoading', 'jqlTestSeq', 'linkDetails', 'linkDetailsError',
   'linkDetailsLoading', 'linkDetailsSeq', 'linkForm', 'linkFormOpen',
   'linkLastPush', 'linkPushSeq', 'linkPushes', 'linksAttention', 'linksError', 'linksIntegrationId', 'linksLoading',
@@ -94,7 +94,7 @@ const GETTERS = [
   'notificationWebhookPlaceholder', 'overviewRules', 'paletteGroups', 'paletteItems', 'pollingIntervalOptions', 'previewBidirectional', 'queueFiltersActive', 'queueRangeLabel', 'reconcileBlocked', 'ruleFiltersActive', 'ruleFolderTabs', 'ruleTagChoices', 'runSuccess', 'schedulePreview', 'schedulePreviewShown', 'scheduleTimeZoneError', 'selectedFreshIdField', 'selectedRuleFolder', 'syncLinksFigure', 'timeZoneToggleLabel', 'topologyCanZoomIn', 'topologyCanZoomOut', 'topologyCanvasStyle', 'topologyDependentRules', 'topologyLayout', 'topologyNodeSummary', 'topologyRows', 'topologyRuleDetails', 'topologySelectedNode', 'topologySelectedNodeTitle', 'topologySelectedRule', 'topologySelectionStatus', 'topologySizerStyle', 'topologySummary', 'topologyZoomLabel', 'traceFiltersActive', 'traceIntegrationMissing', 'traceStoreText', 'tracesEmptyText', 'tracesOlderLabel', 'tracesRangeInvalid', 'tracesSummary', 'visibleChartCards',
   'wizardCreateMeta', 'wizardFreshClosedStatusOptions', 'wizardFreshCompanyOptions', 'wizardFreshDepartmentOptions', 'wizardFreshGroupOptions', 'wizardFreshName', 'wizardFreshPlatform',
   'wizardFreshPrimaryWorkspaceLabel', 'wizardFreshProductOptions',
-  'wizardFreshTicketTypeOptions', 'wizardFreshTicketTypeUnavailable', 'wizardFreshWorkspaceOptions', 'wizardJqlMatchText', 'wizardJqlTest', 'wizardJqlTestBlocked', 'wizardRuleTemplates', 'wizardSlugError', 'wizardWarnings',
+  'wizardFreshTicketTypeOptions', 'wizardFreshTicketTypeUnavailable', 'wizardFreshWorkspaceOptions', 'wizardJiraIssueTypeStatuses', 'wizardJqlMatchText', 'wizardJqlTest', 'wizardJqlTestBlocked', 'wizardRuleTemplates', 'wizardSlugError', 'wizardWarnings',
 ];
 const ACCESSORS = ['activeSweepChoice'];
 

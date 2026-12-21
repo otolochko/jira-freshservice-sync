@@ -699,26 +699,124 @@ test('markup: the preview offers the source choice only for a two-way rule, save
 
 // --- Freshworks statuses without a Freshworks -> Jira row ------------------------------------------
 
-test('statuses without a Freshworks -> Jira row outside 2-5 are warned about, in catalogue order', () => {
-  const catalogue = (...ids: number[]) => ids.map(id => ({ id, name: ({ 6: 'Waiting on Customer', 7: 'Waiting on Third Party' } as Record<number, string>)[id] || 'S' + id }));
+test('statuses without a Freshworks -> Jira row are warned about, in catalogue order: all of them once a row exists, else only those outside 2-5', () => {
+  const catalogue = (...ids: number[]) => ids.map(id => ({ id, name: ({ 5: 'Closed', 6: 'Waiting on Customer', 7: 'Waiting on Third Party' } as Record<number, string>)[id] || 'S' + id }));
   const run = (rule: Record<string, unknown>, statuses: unknown[]) =>
     plain(collectWizardWarnings({ statusMappings: [], ...rule }, [], null, statuses)).filter((w: { message: string }) => w.message.startsWith('Freshworks statuses without a row'));
   const rows = (...r: Array<[number, string | undefined]>) => r.map(([freshStatus, direction]) => ({ jiraStatus: 'J' + freshStatus, freshStatus: String(freshStatus), ...(direction ? { direction } : {}) }));
   const all = catalogue(2, 3, 4, 5, 6, 7);
+  // With a Freshworks -> Jira row the engine has no fallback for the other statuses of an update: 2-5 are listed too, and the
+  // message says it is an update (a linked ticket moving into them); a creation from a ticket in 2-5 still gets the fallback.
   const found = run({ direction: 'BIDIRECTIONAL', statusMappings: rows([2, undefined], [3, undefined], [4, undefined]) }, all);
-  assert.deepEqual(found, [{ stage: 'statuses', message: 'Freshworks statuses without a row leave the Jira status unchanged: Waiting on Customer (6), Waiting on Third Party (7)' }]);
-  assert.match(run({ direction: 'FRESH_TO_JIRA', statusMappings: rows([6, 'JIRA_TO_FRESH']) }, all)[0].message, /Customer \(6\), Waiting on Third Party \(7\)$/, 'a Jira -> Freshworks row does not cover it');
+  assert.deepEqual(found, [{ stage: 'statuses', message: 'Freshworks statuses without a row leave the Jira status unchanged when a linked ticket moves into them: Closed (5), Waiting on Customer (6), Waiting on Third Party (7)'
+    + ' (a Jira issue created from a ticket in 2–5 still gets To Do, In Progress or Done)' }]);
+  assert.match(run({ direction: 'FRESH_TO_JIRA', statusMappings: rows([2, 'FRESH_TO_JIRA'], [3, 'BIDIRECTIONAL']) }, all)[0].message, /: S4 \(4\), Closed \(5\), Waiting on Customer \(6\)/);
+  // Without one (no rows, or only Jira -> Freshworks rows) only the codes outside 2-5 are listed.
+  for (const statusMappings of [[], rows([2, 'JIRA_TO_FRESH'], [6, 'JIRA_TO_FRESH'])]) {
+    assert.equal(run({ direction: 'FRESH_TO_JIRA', statusMappings }, all)[0].message, 'Freshworks statuses without a row leave the Jira status unchanged: Waiting on Customer (6), Waiting on Third Party (7)');
+  }
+  // A row still being filled in is no row.
+  assert.match(run({ direction: 'BIDIRECTIONAL', statusMappings: [{ jiraStatus: '', freshStatus: '2' }, { jiraStatus: 'Done', freshStatus: '' }] }, all)[0].message, /: Waiting on Customer \(6\), Waiting on Third Party \(7\)$/);
   for (const direction of ['BIDIRECTIONAL', 'FRESH_TO_JIRA', undefined]) {
-    assert.match(run({ direction: 'BIDIRECTIONAL', statusMappings: rows([6, direction]) }, all)[0].message, /: Waiting on Third Party \(7\)$/);
+    assert.match(run({ direction: 'BIDIRECTIONAL', statusMappings: rows([6, direction]) }, all)[0].message,
+      /^Freshworks statuses without a row leave the Jira status unchanged when a linked ticket moves into them: S2 \(2\), S3 \(3\), S4 \(4\), Closed \(5\), Waiting on Third Party \(7\) \(a Jira issue created from a ticket in 2–5 still gets To Do, In Progress or Done\)$/);
   }
   assert.deepEqual(run({ direction: 'JIRA_TO_FRESH' }, all), []);
   assert.deepEqual(run({ direction: 'BIDIRECTIONAL' }, []), []);
   assert.deepEqual(run({ direction: 'BIDIRECTIONAL' }, catalogue(2, 3, 4, 5)), []);
+  assert.deepEqual(run({ direction: 'BIDIRECTIONAL', statusMappings: rows([2, undefined]) }, catalogue(2, 3, 4, 5)).length, 1, 'with a row, 2-5 count');
   assert.deepEqual(run({ direction: 'BIDIRECTIONAL', fieldMappings: [{ jiraField: 'status', freshField: 'status', direction: 'BIDIRECTIONAL' }] }, all), []);
   assert.deepEqual(run({ direction: 'BIDIRECTIONAL', fieldMappings: [{ jiraField: 'status', freshField: 'cf_state', direction: 'JIRA_TO_FRESH' }] }, all).length, 1, 'a Jira -> Freshworks mapping does not own it');
   assert.deepEqual(run({ direction: 'BIDIRECTIONAL', fieldMappings: [{ jiraField: 'status', freshField: 'status', direction: 'JIRA_TO_FRESH' }] }, all), [], 'the status pair owns it in any direction');
   assert.deepEqual(run({ direction: 'BIDIRECTIONAL', fieldMappings: [{ jiraField: 'status.name', freshField: 'cf_state', direction: 'FRESH_TO_JIRA' }] }, all), [], 'a Freshworks -> Jira mapping into the status owns it');
   assert.deepEqual(plain(collectWizardWarnings({ direction: 'BIDIRECTIONAL', statusMappings: [] }, [], null)).filter((w: { message: string }) => w.message.startsWith('Freshworks statuses')), [], 'the argument is optional');
+});
+
+test('the statuses warning names the creation fallback only when a code 2-5 is listed (JFSHD-214)', () => {
+  const SUFFIX = ' (a Jira issue created from a ticket in 2–5 still gets To Do, In Progress or Done)';
+  const catalogue = (...ids: number[]) => ids.map(id => ({ id, name: 'S' + id }));
+  const run = (statusMappings: unknown[], statuses: unknown[], direction = 'BIDIRECTIONAL') =>
+    plain(collectWizardWarnings({ direction, statusMappings }, [], null, statuses)).filter((w: { message: string }) => w.message.startsWith('Freshworks statuses without a row'));
+  const row = (freshStatus: number, extra: Record<string, unknown> = {}) => ({ jiraStatus: 'J' + freshStatus, freshStatus: String(freshStatus), ...extra });
+
+  // With Freshworks -> Jira rows: a listed 2-5 adds the suffix; only 6+ listed does not.
+  assert.equal(run([row(2)], catalogue(2, 3, 6))[0].message, 'Freshworks statuses without a row leave the Jira status unchanged when a linked ticket moves into them: S3 (3), S6 (6)' + SUFFIX);
+  assert.equal(run([row(2)], catalogue(2, 3))[0].message, 'Freshworks statuses without a row leave the Jira status unchanged when a linked ticket moves into them: S3 (3)' + SUFFIX);
+  assert.equal(run([row(2), row(3), row(4), row(5)], catalogue(2, 3, 4, 5, 6, 7))[0].message,
+    'Freshworks statuses without a row leave the Jira status unchanged when a linked ticket moves into them: S6 (6), S7 (7)');
+  assert.equal(run([row(2, { direction: 'FRESH_TO_JIRA' })], catalogue(2, 6))[0].message,
+    'Freshworks statuses without a row leave the Jira status unchanged when a linked ticket moves into them: S6 (6)');
+  // Without Freshworks -> Jira rows the fallback covers 2-5, so they are never listed and the message is the earlier one.
+  for (const statusMappings of [[], [row(6, { direction: 'JIRA_TO_FRESH' })]]) {
+    assert.equal(run(statusMappings, catalogue(2, 3, 4, 5, 6))[0].message, 'Freshworks statuses without a row leave the Jira status unchanged: S6 (6)');
+  }
+});
+
+test('Jira statuses without a Jira -> Freshworks row are warned about once the rule has such a row (JFSHD-214)', () => {
+  const run = (rule: Record<string, unknown>, jiraStatuses: string[] = ['To Do', 'Blocked', 'In Review', 'Done']) =>
+    plain(collectWizardWarnings({ direction: 'BIDIRECTIONAL', statusMappings: [], ...rule }, [], null, [], [], '', jiraStatuses)).filter((w: { message: string }) => w.message.startsWith('Jira statuses without a row'));
+  const row = (jiraStatus: string, extra: Record<string, unknown> = {}) => ({ jiraStatus, freshStatus: '2', ...extra });
+  const rows = [row('To Do', { isCreationDefault: true }), row('Done', { freshStatus: '4' })];
+  assert.deepEqual(run({ statusMappings: rows }), [{ stage: 'statuses',
+    message: 'Jira statuses without a row leave the Freshworks status unchanged when a linked issue moves into them: Blocked, In Review (new tickets still get the creation default or a status by keyword)' }]);
+  assert.equal(run({ direction: 'JIRA_TO_FRESH', statusMappings: rows }).length, 1);
+  assert.equal(run({ statusMappings: [row('To Do', { direction: 'JIRA_TO_FRESH' })] }).length, 1, 'a Jira -> Freshworks row counts');
+  assert.match(run({ statusMappings: [row('To Do', { direction: 'BIDIRECTIONAL' })] })[0].message, /: Blocked, In Review, Done \(/);
+  // Names compare case-insensitively and trimmed.
+  assert.match(run({ statusMappings: [row('  to do '), row('DONE'), row('blocked')] })[0].message, /: In Review \(/);
+  assert.deepEqual(run({ statusMappings: [row('To Do'), row('Blocked'), row('In Review'), row('Done')] }), [], 'all covered');
+  // No warning without a usable row, for a Freshworks -> Jira rule, when a mapping owns the status or while the statuses are unknown.
+  assert.deepEqual(run({ statusMappings: [] }), []);
+  assert.deepEqual(run({ statusMappings: [row('To Do', { direction: 'FRESH_TO_JIRA' })] }), [], 'only a Freshworks -> Jira row');
+  assert.deepEqual(run({ statusMappings: [{ jiraStatus: '', freshStatus: '2' }, { jiraStatus: 'Done', freshStatus: '' }] }), [], 'blank rows are ignored');
+  assert.deepEqual(run({ direction: 'FRESH_TO_JIRA', statusMappings: rows }), []);
+  assert.deepEqual(run({ statusMappings: rows }, []), []);
+  assert.deepEqual(run({ statusMappings: rows, fieldMappings: [{ jiraField: 'status', freshField: 'status', direction: 'FRESH_TO_JIRA' }] }), [], 'the status pair owns it in any direction');
+  assert.deepEqual(run({ statusMappings: rows, fieldMappings: [{ jiraField: 'cf_x', freshField: 'status', direction: 'JIRA_TO_FRESH' }] }), [], 'a mapping into the Freshworks status owns it');
+  assert.equal(run({ statusMappings: rows, fieldMappings: [{ jiraField: 'status', freshField: 'cf_state', direction: 'JIRA_TO_FRESH' }] }).length, 1, 'a custom field does not');
+  assert.deepEqual(plain(collectWizardWarnings({ direction: 'BIDIRECTIONAL', statusMappings: rows }, [], null)).filter((w: { message: string }) => w.message.startsWith('Jira statuses')), [], 'the argument is optional');
+});
+
+test('the editor uses the statuses of the rule issue type, for its own connection and project only (JFSHD-214)', async () => {
+  const d = dashboard();
+  d.answers['/api/jira/project/'] = { data: { fields: [], issueTypes: [{ id: '10', name: 'Task', subtask: false }, { id: '11', name: 'Bug', subtask: false }],
+    statuses: [{ name: 'Task', statuses: [{ id: '1', name: 'To Do' }, { id: '2', name: 'Blocked' }, { id: '3', name: 'Done' }] },
+      { name: 'Bug', statuses: [{ id: '1', name: 'To Do' }, { id: '4', name: 'Reopened' }, { id: '3', name: 'Done' }] }] } };
+  d.app.openWizardEdit({ ...savedRule(), statusMappings: [{ jiraStatus: 'To Do', freshStatus: 2, isCreationDefault: true }, { jiraStatus: 'Done', freshStatus: 4 }] });
+  await flush();
+  const uncovered = () => plain(d.app.wizardWarnings.filter((w: { message: string }) => w.message.startsWith('Jira statuses without a row')).map((w: { message: string }) => w.message.replace(/ \(new tickets.*$/, '').replace(/^.*: /, '')));
+  assert.deepEqual(uncovered(), ['Blocked']);
+  // Another issue type of the project: its own statuses.
+  d.app.wizardForm.jiraIssueType = 'bug';
+  assert.deepEqual(uncovered(), ['Reopened']);
+  d.app.wizardForm.jiraIssueType = 'Epic';
+  assert.deepEqual(uncovered(), [], 'an issue type the project does not list is unknown');
+  // Another project or connection: the statuses loaded for this one are not used.
+  d.app.wizardForm.jiraIssueType = 'Task';
+  d.app.wizardForm.jiraProjectKey = 'OPS';
+  assert.deepEqual(uncovered(), []);
+  d.app.wizardForm.jiraProjectKey = 'sd';
+  assert.deepEqual(uncovered(), ['Blocked'], 'the project key compares like the load does');
+  d.app.wizardForm.jiraConnectionId = 'j2';
+  assert.deepEqual(uncovered(), []);
+  d.app.wizardForm.jiraConnectionId = 'j1';
+  assert.deepEqual(uncovered(), ['Blocked']);
+  d.app.onWizardJiraConnectionChange();
+  assert.deepEqual(plain(d.app.jiraIssueTypeStatuses), {});
+  assert.equal(d.app.jiraIssueTypeStatusesKey, '');
+  assert.deepEqual(uncovered(), []);
+
+  // A late answer for the project the form moved away from is dropped.
+  const e = dashboard();
+  e.held['/api/jira/project/'] = [];
+  e.answers['/api/jira/project/'] = { data: { fields: [], issueTypes: [], statuses: [{ name: 'Task', statuses: [{ id: '2', name: 'Late' }] }] } };
+  e.app.openWizardEdit({ ...savedRule(), statusMappings: [{ jiraStatus: 'To Do', freshStatus: 2 }] });
+  await flush();
+  e.app.wizardForm.jiraProjectKey = 'OPS';
+  e.held['/api/jira/project/'].forEach(release => release());
+  await flush();
+  assert.deepEqual(plain(e.app.jiraIssueTypeStatuses), {});
+  assert.deepEqual(plain(e.app.wizardJiraIssueTypeStatuses), []);
 });
 
 // --- Custom field suggestions and the fallback field list per platform ------------------------------

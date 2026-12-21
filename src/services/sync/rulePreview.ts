@@ -194,6 +194,10 @@ async function previewJiraToFresh(db: AppDatabase, clients: IntegrationClients, 
   if (syncSummary) payload.set('subject', jiraToFreshUpdateSubject(integration, summaryMapping, mappedCustomFields, rawSummary, link.freshTicketId));
   if (syncDescription) payload.set('description', descriptionMapping ? mappedCustomFields.description : rawDescHtml);
   if (!hasStandardMapping('status')) payload.set('status', mappedStatus);
+  // The status rows' decision (statusPriorityMapping.ts, JFSHD-214): a Jira status without its own row is left alone.
+  if (!hasStandardMapping('status') && mappedStatus === undefined) {
+    result.reasons.push(`Not written: status (Jira status ${JSON.stringify(fields.status?.name || '')} has no Jira → Freshworks row in the status matrix; the Freshworks status stays as it is)`);
+  }
   if (!hasStandardMapping('priority')) payload.set('priority', mappedPriority);
   if (!hasStandardMapping('responder_id')) payload.set('responder_id', mappedResponderId);
   for (const [key, value] of Object.entries(mappedCustomFields.custom ?? {})) payload.set(`custom_fields.${key}`, value);
@@ -349,6 +353,9 @@ async function previewFreshToJira(db: AppDatabase, clients: IntegrationClients, 
     const current = tf.status?.name;
     result.fields.push({ field: 'status', current, proposed: targetJiraStatus,
       changes: String(current ?? '').toLowerCase() !== targetJiraStatus.toLowerCase() });
+  } else if (!resolved.statusMapping) {
+    // The status rows' decision (statusPriorityMapping.ts, JFSHD-214): a code without its own row leaves Jira alone.
+    result.reasons.push(`Not written: status (Freshworks status ${String(ticket.status)} has no Freshworks → Jira row in the status matrix; the Jira status stays as it is)`);
   }
   if (targetJiraPriority !== undefined) {
     const proposed = jiraPriorityLabel(targetJiraPriority);
