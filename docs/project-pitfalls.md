@@ -1008,7 +1008,10 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
   - **Check:** the ticket type test of `src/tests/rulePreview.test.ts` covers both platforms, linked and new.
 - **Known remainder:** for a Freshworks ticket the preview shows only the target Jira status. It does not show which
   transition would be used, the `jiraTransitionFields` it would send, a `jiraTransitionPaths` walk, or whether the
-  workflow can reach the status at all (that needs the issue's transitions, §30).
+  workflow can reach the status at all (that needs the issue's transitions, §30). A status without a row is not shown
+  as a status row: the preview gives `Not written: status (Jira status "<name>" has no Jira → Freshworks row in the
+  status matrix; the Freshworks status stays as it is)`, or for a ticket `(Freshworks status <code> has no Freshworks →
+  Jira row …; the Jira status stays as it is)`, from the same `ruleMapping.ts` decision the handlers use (JFSHD-214).
 - **Known remainders (draft):** only the draft's own Freshworks routing (ticket type,
   department, group, company, product, workspace, `matchesFreshNewItem`) is checked: another enabled rule that matches the same new ticket and may
   take it first is not modelled. The save's checks that are not about mapping (the connection-move 409s and whether a
@@ -1064,6 +1067,9 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
 - **Known remainder:** a `FAILED` job of a closed pair is retried automatically only by the next closed-group sweep.
   For a `FRESH_TO_JIRA`-only rule the Jira category is known only after a handler read the issue (for example the
   readback after a status transition); without that the pair stays active, which is the safe side.
+- **Known remainder (JFSHD-214):** a pair whose statuses diverge on purpose (a ticket Closed without a Freshworks →
+  Jira row while the Jira issue is still In Progress) is not closed, because `isClosedLink` needs Jira done, so it stays
+  in the active sweep group (§50). Those sweeps compare checksums and write nothing; the cost is one read per active sweep.
 - **Known remainder:** pending work recorded only in the link metadata (the `pendingWork` kinds other than
   `NEEDS_REVIEW`: `CREATION_RECOVERY`, `POST_CREATE`, `JIRA_TRANSITION`, `JIRA_DESCRIPTION`, `MARKER_CLEANUP`,
   `JIRA_FIELDS`) has
@@ -2550,8 +2556,10 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
   Denied:` (the prefix `isAuthErrorMessage` reads), `HTTP 429 Rate Limit Exceeded:`), the editmeta skip message of
   `freshToJira.ts` (`Editmeta validation: dropped N field(s) …`) and the two transition messages of
   `jiraTransitions.ts`: the error `No Jira transition to status <status> for <key>` (stored as is, possibly followed by
-  ` (stopped at "<status>" after N transition(s))`) and the `FAILED` log entry `Initial status transition to "<status>"
-  is not available in the Jira workflow for <key>; …`. Both give `JIRA_TRANSITION_UNAVAILABLE`, which opens the Status
+  ` (stopped at "<status>" after N transition(s))`; since JFSHD-214 an update of a ticket's issue stores it in a `SKIPPED` entry, not as a
+  failed job's error, §30; sub-task transitions still fail the run with it) and the `SKIPPED` log entry `Initial status transition to "<status>"
+  is not available in the Jira workflow for <key>; …` (`FAILED` before JFSHD-214). The hint matches the text, not the
+  level, so all of these give `JIRA_TRANSITION_UNAVAILABLE`. The status-skip entry is written before the run's summary entry, so it is the run headline in Activity logs and the hint shows on the run (on a creation's as before), which opens the Status
   matrix and focuses **Jira transition paths**; its fixed wording says that paths and transition fields apply to the
   Jira issues of Freshworks tickets, not to sub-tasks. Changing one of these templates must update `errorHints.ts` and
   the contract tests in the same change.
@@ -2624,12 +2632,26 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
   transition, 400, 5xx, network, 429) is the original error object with `jiraTransitionHops` attached; never wrap it,
   so a 429 keeps its response and connection tag (§20). Before it propagates, `freshToJira.ts` records the reached
   status as the Jira baseline (readback for the category; when the readback fails, the last hop's status with the
-  category cleared, §12), saves the link and, on an update, sets `pendingJiraTransition`. The Freshworks snapshot is
-  not advanced. On a creation the link keeps `pendingPostCreate` and the post-create resume continues from the reached
+  category cleared, §12), saves the link and, on an update, sets `pendingJiraTransition` (except for the unavailable
+  error, next rule). The Freshworks snapshot is not advanced (except for that error on an update). On a creation the link keeps `pendingPostCreate` and the post-create resume continues from the reached
   status.
 - **Why:** without that record the next Jira → Freshworks poll would see the intermediate status as a Jira edit and
   write it to Freshworks (a resolved ticket back to Pending), and a conflict policy could then block finishing the
   chain.
+- **Rule (unavailable transition, JFSHD-214):** a `JiraTransitionUnavailableError` on an **update** (the status block
+  or the `pendingJiraTransition` resume) never fails the job: retrying cannot make the workflow offer a transition. The
+  other fields are written, the Freshworks baseline advances, and one `SKIPPED` entry starts with the error text
+  (`No Jira transition to status <status> for <key>`, plus ` (stopped at …)` for a path) and adds `; the Jira status
+  stays "<current>" (Freshworks ticket #<id> status <code>)`. The entry is written after the link save and before the
+  run's summary entry, so a run that fails later does not log it and the entry is the run headline in Activity logs.
+  The rule covers the Jira issue of a ticket; sub-task transitions (`subtaskSync.ts`) still fail the run (§29). A path that stopped part way with no further transition records the reached status as the
+  Jira baseline like a completed move (readback for the category, `refreshMirrors`, so one-way Jira status mirrors get it once) and does not set `pendingJiraTransition`; it records `unsyncedStatus` instead (§50; a creation or post-create resume whose initial status the workflow refuses records it too), which now gives Resync the protection `pendingJiraTransition` gave (before JFSHD-214 a Resync of such a pair ran Freshworks → Jira); any other error after a hop (400,
+  5xx, network, 429) keeps the rule above (flag set, the error fails or defers the run). On a **creation** the entry
+  `Initial status transition to "<status>" is not available in the Jira workflow for <key>; …` is `SKIPPED`, not
+  `FAILED`: the creation succeeded, so the run counts as a success in Activity logs and Run success (§29: the hint
+  `JIRA_TRANSITION_UNAVAILABLE` matches both texts, so it shows on the `SKIPPED` update entry too).
+- **Why:** the error used to throw before the other fields were written and the job was retried to no end, so one status
+  the workflow cannot reach lost every other change of the ticket.
 - **Rule:** `pendingJiraTransition` is finished at the start of the next Freshworks → Jira run of the pair, next to the
   post-create resume: before the conflict policy (`JIRA_WINS`, a newer Jira edit under `LAST_WINS`) and despite an
   unchanged checksum, into the status the ticket maps to now (a ticket moved meanwhile wins); the status block of the
@@ -2640,9 +2662,10 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
   issue back even when a newer, unrelated Freshworks edit lets it update Jira (the later Jira move wins); a ticket
   status changed since counts as a Freshworks status change (the Freshworks snapshot still holds the status from before
   the path), and `FRESH_WINS` writes the Freshworks status.
-- **Rule:** while `pendingJiraTransition` or `pendingPostCreate` is set, nothing copies the reached (intermediate)
+- **Rule:** while `pendingJiraTransition` or `pendingPostCreate` is set, or `unsyncedStatus` holds the Jira status (§50), nothing copies the reached (intermediate)
   status to Freshworks: Jira → Freshworks writes the status (Status matrix, or a field mapping from the Jira status to `status` or a custom field) only when it
-  changed since the recorded reached status (a forced run or a mapping change alone does not), and such a real Jira
+  changed since the recorded reached status (a forced run or a mapping change alone does not; a full sync of a link without
+  a Jira baseline does not write it at all, since no change since the hold can be shown), and such a real Jira
   change clears `pendingJiraTransition`, so the resume never sends the copied status back as an echo. A rule that no
   longer syncs Freshworks → Jira drops the flag on its next Jira → Freshworks run. `SyncEngine.resyncLink` (rule
   Resync) then runs Freshworks → Jira like a scheduled check (`RESYNC_CHECKS`: nothing forced, the conflict policy
@@ -2676,7 +2699,8 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
   user moving the issue meanwhile (copied once, never resumed over); creation paths with the category of the finished
   status; the one-time copy of a transition-written mapped field and no echo
   after it; the update log), `src/tests/jiraClient.test.ts` (`expand` and the transition body),
-  `src/tests/dashboardErrorHints.test.ts` (the hint and its pinned templates).
+  `src/tests/dashboardErrorHints.test.ts` (the hint and its pinned templates), and for the unavailable transition of an
+  update and the `SKIPPED` creation entry `src/tests/unmappedStatusSkip.test.ts` (update cases), `src/tests/jiraTransitionFields.test.ts` and `src/tests/postCreateResume.test.ts`.
 
 ## 31. One-way mappings claim only their own field pair
 
@@ -2807,12 +2831,23 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
     creation-default exemption of the row check applies.
   - **Freshworks statuses without a row** (`resolveFreshStatusToJira` in `statusPriorityMapping.ts`, called by
     `resolveFreshToJiraValues` in `ruleMapping.ts` only when `systemMapping('status')` finds no mapping): one warning
-    that lists the statuses of the Freshworks connection whose code is outside 2–5 and has no row with
-    `Number(freshStatus)` equal to it in a direction other than Jira → Freshworks. Such a ticket status leaves the Jira
-    status unchanged; 2–5 have the engine's fallback and are never listed. It is not shown for a Jira → Freshworks
-    rule, when a field mapping owns the Jira status (one into it that is not Jira → Freshworks, or the pair status ⟷
-    status in any direction), or while the connection's statuses are not loaded. A fallback added to the engine for
-    another code (Freshdesk's built-in 6 and 7, for example) must narrow this check in the same change.
+    that lists the statuses of the Freshworks connection that have no row with `Number(freshStatus)` equal to it in a
+    direction other than Jira → Freshworks. Since JFSHD-214 an update leaves such a ticket status unchanged once the rule
+    has any Freshworks → Jira row (`hasStatusRowsFor`), so then 2–5 are listed too; without such rows only codes outside
+    2–5 are listed, because the engine's To Do / In Progress / Done fallback still covers 2–5. It is not shown for a
+    Jira → Freshworks rule, when a field mapping owns the Jira status (one into it that is not Jira → Freshworks, or the
+    pair status ⟷ status in any direction), or while the connection's statuses are not loaded. A fallback added to the
+    engine for another code (Freshdesk's built-in 6 and 7, for example) must narrow this check in the same change.
+  - **Jira statuses without a row** (`resolveJiraStatusToFresh`, `resolveJiraToFreshValues` in `ruleMapping.ts`, JFSHD-214):
+    one warning that lists the Jira statuses of the rule's issue type that have no row usable Jira → Freshworks (the
+    message says a linked issue moving into them leaves the Freshworks status unchanged; new tickets still get the
+    creation default or a keyword status). It is shown only when the rule has Jira → Freshworks status rows, is not
+    Freshworks → Jira only, no field mapping owns the Freshworks status (as for the creation-status note), and the
+    issue type's statuses are loaded. A rule without such rows keeps the keyword guess and gets no warning. The two
+    status-without-a-row warnings and the runtime rule (`hasStatusRowsFor` in `statusPriorityMapping.ts`, §50) change together.
+    The Freshworks warning reads "… leave the Jira status unchanged when a linked ticket moves into them: …" when the
+    rule has Freshworks → Jira rows, and adds " (a Jira issue created from a ticket in 2–5 still gets To Do, In Progress or
+    Done)" when 2–5 are listed, because only an update leaves 2–5 alone.
   - **Dates without a time zone** (`shapeDate`, `startFreshDatesAtLocalMidnight`, JFSHD-206, §9): one warning that lists the
     mappings that run (not against the rule direction) between a Jira field of schema `date` and a Freshservice date field with `date_only: false`,
     while the Freshworks connection has no `dateTimezone`. Freshworks system fields that hold a time (`due_by`) are not
@@ -4336,8 +4371,10 @@ docs/database.md (the trace file); behaviour: docs/sync-engine.md (Debug traces)
   got the other side's status.
 - **Check:** an unrelated edit re-sends nothing; a changed row re-sends to the pairs whose recorded status it remaps, in
   that direction only; a row added for a status that had none re-sends once, in the direction that reads it, only when the row maps the
-  status to something else than the keyword guess (Jira → Freshworks) or the `2`–`5` fallback (Freshworks → Jira) gave
-  (for example a custom code `6`+ that had no Jira status), otherwise nothing is re-sent; a status
+  status (JFSHD-214: in a direction with rows a status without a row is recorded as none, `to: null`, so any row added
+  for it re-sends once; only in a direction without rows, where the keyword guess (Jira → Freshworks) or the `2`–`5`
+  fallback (Freshworks → Jira) was recorded, the row re-sends only when it maps the status to something else than that
+  guess or fallback, for example a custom code `6`+ that had no Jira status, otherwise nothing is re-sent); a status
   the other direction wrote carries the mapping of the time it was written. A link saved by an earlier version has no
   recorded mapping and keeps the old rule (any edit re-sends its status) until it is recorded. The first save of a rule
   after the upgrade records it for all its links with no pending replay: `SyncEngine.initializeMappingSignatures`, which
@@ -4349,6 +4386,75 @@ docs/database.md (the trace file); behaviour: docs/sync-engine.md (Debug traces)
   `src/tests/traceFreshToJira.test.ts` (the pinned replay of a changed row).
 - **Known remainders:**
   - A pair whose statuses already differ gets one side's status re-sent when an edit remaps that side's recorded status
-    (for example a status the other direction wrote by a keyword guess).
+    (for example a status a creation wrote by a keyword guess; since JFSHD-214 an update of a rule with status rows guesses nothing, §50).
   - Forced writes (rule Resync, Resync this pair) overwrite as before.
   - `@priority` and `@assignee` keep the old replay of every pair (follow-up JFSHD-216).
+
+## 50. With status rows, an update leaves a status without its own row alone
+
+- **Rule:** `hasStatusRowsFor(rule, direction)` (`statusPriorityMapping.ts`) is true when the rule has any status row
+  whose direction is not the opposite one. When it is true, an **update** in that direction leaves a status without its
+  own row unchanged: no Freshworks status write (Jira → Freshworks, no keyword guess) and no Jira transition
+  (Freshworks → Jira, no To Do / In Progress / Done fallback). The other fields still sync. A direction without rows
+  keeps the guess or fallback. A **creation** is unchanged: creation default, row, keyword guess (Jira → Freshworks);
+  row, then the `2`–`5` fallback (Freshworks → Jira), also in the post-create resume and in an explicit
+  creation-recovery resume of a creation whose initial status is pending. There is no "ignored statuses" list.
+- **Rule:** one `SKIPPED` entry per change says why: `Freshworks status of #<id> left unchanged: Jira status "<name>" of
+  <key> has no Jira → Freshworks row in the status matrix` and `Jira status of <key> left unchanged: Freshworks status
+  <code> of ticket #<id> has no Freshworks → Jira row in the status matrix`. It is written after the link save and
+  before the run's summary entry, so it is the run headline in Activity logs. It reports the status rows' decision only:
+  a rule without rows, or a field mapping that owns the status, writes none, and a run whose post-create resume already
+  applied the creation status writes none. The baseline takes the new status, so sweeps neither retry nor log again.
+- **Rule:** the rule preview and the editor use the same decision (`ruleMapping.ts`, §10; the warnings of §32): the
+  preview says `Not written: status (… has no … row …; the … status stays as it is)`.
+- **Why:** with a matrix the operator chose which statuses sync. The guess and the fallback wrote statuses nobody
+  mapped (Freshworks Closed moved Jira to Done with the default rows; a custom Jira status became Open), and under
+  JFSHD-215 a status the matrix never mapped could not be told from one it did.
+- **Rule (`unsyncedStatus`, JFSHD-214):** a status of one side that a run deliberately did not carry to the other side
+  (no row, or no Jira transition) is recorded in `SyncLinkMetadata.unsyncedStatus { side, status }`. It is set only when
+  the skip comes from a real status change of that side, a resumed path or a full sync without baseline, never from a
+  forced run, a pending field or a status row edit (so the JFSHD-215 replay the other way is not held back by a skip the
+  edit itself caused). While that side's baseline status equals it, the other direction treats it like a status held by
+  `pendingJiraTransition`: Jira → Freshworks (`jiraStatusHeld`) writes the Jira status only when it really changed since
+  the baseline, never for `forceFieldSync` or a row edit (and not at all in a full sync of a link without a Jira baseline),
+  and Freshworks → Jira moves Jira only on a real change of the
+  ticket's status. Rule Resync and Resync this pair (forced) keep forcing the other fields but never write a status over
+  one left alone on purpose, whichever side they pick. A run that writes the status or finds the pair in step clears it;
+  a later real skip replaces it. It is not pending work (`pendingWork`, §12): the pair still counts as active or closed
+  by its statuses. A real status change on the other side still overwrites (a change, not a forced write).
+  - **Scope.** The Freshworks → Jira hold needs a rule that syncs Jira → Freshworks; a marker of a side the rule no
+    longer syncs from is dropped on the next run of the other direction. Freshworks → Jira holds and records markers
+    only for a Jira status the status rows decide; a field mapping into the Jira status keeps its own change detection.
+    In Jira → Freshworks, `pendingJiraTransition` and `pendingPostCreate` hold every mapping that copies the Jira status
+    (the Freshworks status or a custom-field mirror), as before; a `FRESH` marker holds the default status write and any
+    mapping into the Freshworks standard `status`, whatever Jira field it reads, but not a custom-field mirror of the
+    Jira status. A suppressed run (`JIRA_WINS`, `FRESH_WINS`, or a `LAST_WINS` conflict) drops a marker whose side's
+    current status differs from it, unless the read is stale (a record older than the baseline, for example a migration
+    page), which never drops a marker. Both directions decide whether a skip is a real change by the status values (the
+    ticket's or the issue's status changed since the baseline, or a resumed path), so a forced run or a row edit that
+    comes with a real change still records the marker.
+  - **Suppressed resume.** A Freshworks → Jira run whose field sync is suppressed and whose `pendingJiraTransition`
+    resume is skipped records the marker and moves the Freshworks baseline status (and its `statusMapping`) to the
+    ticket status, so the hold engages and the next run neither tries nor logs the same change again. A post-create
+    resume refused in a suppressed run does the same, and so does a `pendingJiraTransition` resume whose ticket moved
+    meanwhile to a code the rows leave alone (the baseline status moves only in a suppressed run).
+  - **Refused initial status.** A creation, or a post-create resume, whose initial status the workflow refuses records
+    `{ side: 'FRESH', status: <the ticket status> }` (not for a status owned by a field mapping). A creation from a code the rows leave alone with no `2`–`5` fallback (a
+    custom `6`, for example) records it too.
+  - **Entry order.** The Freshworks → Jira status-skip entry is written before the field-shaping entries, so it stays the
+    run headline.
+- **Why:** a forced run picks a side (`LAST_WINS` the newer record), and our own field write after a skip, or the hops of
+  a path that stopped, makes Jira the newer side, so without the marker a Resync wrote the Jira status's mapping over a
+  Closed or Resolved ticket.
+- **Check:** `src/tests/unmappedStatusSkip.test.ts` (forced runs and Resync with the marker, cleared by a write or a
+  step, not set by a forced run or a row edit).
+- **Interplay with §49:** a status without a row is recorded with `statusMapping.to: null`, so a row added for it later
+  re-sends it once, in the direction that reads it.
+- **Check:** `src/tests/unmappedStatusSkip.test.ts`, `src/tests/statusMatrixReplay.test.ts`,
+  `src/tests/dashboardWizardDraft.test.ts` (the editor warnings).
+- **Known remainders:**
+  - A pair whose statuses diverge on purpose (a ticket Closed without a row, Jira In Progress) is not closed and stays
+    in the active sweep (§12); those sweeps write nothing.
+  - The rule preview (§10) still shows a status that a forced sync would not write while the marker holds it; this is
+    deliberately not mirrored (§10).
+  - Sub-task transitions (`subtaskSync.ts`) still fail the run with `No Jira transition to status …` (§29).

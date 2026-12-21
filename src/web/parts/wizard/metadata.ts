@@ -63,6 +63,12 @@ export function toFreshAgentOptions(list: unknown): FreshAgentOption[] {
     .filter(a => Number.isSafeInteger(a.id) && a.id > 0 && !seen.has(a.id) && seen.add(a.id));
 }
 
+/** What the issue type statuses of the project details belong to: the Jira connection and project ('' while one is missing). */
+export function projectStatusesKey(connectionId: string | null | undefined, projectKey: string | null | undefined): string {
+  const project = (projectKey || '').trim().toUpperCase();
+  return connectionId && project ? connectionId + '\n' + project : '';
+}
+
 /** Jira and Freshworks metadata of the rule editor: projects, issue types, statuses, priorities and fields. */
 export function wizardMetadataPart(api: ApiClient) {
   return {
@@ -72,6 +78,9 @@ export function wizardMetadataPart(api: ApiClient) {
     jiraIssueTypes: [] as JiraIssueType[],
     globalJiraIssueTypes: [] as JiraIssueType[],
     jiraStatuses: [] as JiraStatus[],
+    // Status names per issue type (lowercased name) of the project details, for the projectStatusesKey they were loaded for.
+    jiraIssueTypeStatuses: {} as Record<string, string[]>,
+    jiraIssueTypeStatusesKey: '',
     globalJiraStatuses: [] as JiraStatus[],
     jiraPriorities: [] as JiraPriority[],
     isLoadingProjects: false,
@@ -332,6 +341,15 @@ export function wizardMetadataPart(api: ApiClient) {
             });
             this.jiraStatuses = Array.from(sMap.values());
           }
+          // The statuses of each issue type (the raw project statuses answer), for the warnings about Jira statuses without a row.
+          const byType: Record<string, string[]> = {};
+          if (Array.isArray(data.statuses)) {
+            data.statuses.forEach((it: { name?: string; statuses?: Array<RawJiraStatus | null> }) => {
+              if (it?.name && Array.isArray(it.statuses)) byType[it.name.trim().toLowerCase()] = it.statuses.flatMap(s => s?.name ? [s.name] : []);
+            });
+          }
+          this.jiraIssueTypeStatuses = byType;
+          this.jiraIssueTypeStatusesKey = Object.keys(byType).length > 0 ? projectStatusesKey(connectionId, key) : '';
           this.jiraAssignableUsers = toJiraUserOptions(data.assignableUsers);
           this.jiraAssignableUsersTruncated = data.assignableUsersTruncated === true;
           if (Array.isArray(data.priorities) && data.priorities.length > 0) {

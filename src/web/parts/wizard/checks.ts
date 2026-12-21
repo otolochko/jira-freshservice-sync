@@ -2,6 +2,7 @@ import type { ApiClient } from '../../apiClient.js';
 import type { App } from '../../app.js';
 import type { JiraCreateMetaFieldInfo, JiraCreateMetaResult, JqlTestResult } from '../../dto.js';
 import { collectWizardWarnings, type WizardStage, type WizardWarning } from '../../wizardWarnings.js';
+import { projectStatusesKey } from './metadata.js';
 import type { WizardForm } from './types.js';
 
 /** The Jira create screen a form needs: connection, project and issue type ('' while one of them is missing). */
@@ -63,6 +64,16 @@ export function wizardChecksPart(api: ApiClient) {
       return key && key === this.jiraCreateMetaKey ? this.jiraCreateMeta : null;
     },
 
+    /**
+     * The status names of the form's Jira issue type (case-insensitive) while the project details belong to its connection and
+     * project; otherwise [] (unknown).
+     */
+    get wizardJiraIssueTypeStatuses(): string[] {
+      const key = projectStatusesKey(this.wizardForm.jiraConnectionId, this.wizardForm.jiraProjectKey);
+      if (!key || key !== this.jiraIssueTypeStatusesKey) return [];
+      return this.jiraIssueTypeStatuses[(this.wizardForm.jiraIssueType || '').trim().toLowerCase()] ?? [];
+    },
+
     /** The non-blocking warnings of the form, by stage; the create screen counts only while it belongs to the form. */
     get wizardWarnings(): WizardWarning[] {
       const createMeta = this.wizardCreateMeta;
@@ -70,7 +81,7 @@ export function wizardChecksPart(api: ApiClient) {
       const form = this.wizardForm.userSync ? { ...this.wizardForm, userSync: this.userSyncPayload() } : this.wizardForm;
       const connection = this.connectionById(form.freshConnectionId);
       const timedFields = connection?.config && !connection.config.dateTimezone ? this.freshFields.filter(f => f.timed).map(f => f.id) : [];
-      return collectWizardWarnings(form, this.jiraFields, createMeta, this.freshStatuses, timedFields, this.wizardFreshPlatform);
+      return collectWizardWarnings(form, this.jiraFields, createMeta, this.freshStatuses, timedFields, this.wizardFreshPlatform, this.wizardJiraIssueTypeStatuses);
     },
 
     /** The warnings of one editor stage, in the order `wizardWarnings` lists them. */

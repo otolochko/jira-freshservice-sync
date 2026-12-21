@@ -399,7 +399,8 @@ test('resolveJiraToFreshValues and resolveFreshToJiraValues say which standard f
   const back = await traced(() => resolveFreshToJiraValues(integration, ticket, false));
   const fresh = find(back.trace, /^Jira status, priority and assignee/);
   assert.equal(fresh?.msg, 'Jira status, priority and assignee: assignee from a field mapping, the rest resolved from the Freshworks ticket');
-  assert.deepEqual(dataOf(fresh).targetJiraStatus, { value: null, via: 'default switch' });
+  // The rule has Freshworks -> Jira status rows, none for 7: the Jira status is left alone (JFSHD-214).
+  assert.deepEqual(dataOf(fresh).targetJiraStatus, { value: null, via: 'no status row' });
   assert.deepEqual(dataOf(fresh).priority, { value: { name: 'Low' }, via: 'fallback' });
 });
 

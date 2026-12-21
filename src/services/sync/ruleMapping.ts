@@ -264,14 +264,14 @@ export async function resolveFreshToJiraValues(
   const targetJiraPriority = priorityMapping ? jiraMappedPriority(mappedCustomFields.system.priority) : { name: resolveFreshPriorityToJira(rawPriority, integration) };
   const mappedAssigneeAccountId = assigneeMapping ? undefined : await resolveFreshAgentToJiraUser(ticket.responder_id, integration);
   const targetJiraAssignee = assigneeMapping ? mappedAssignee(mappedCustomFields.system.assignee, integration) : mappedAssigneeAccountId ? { accountId: mappedAssigneeAccountId } : undefined;
-  const targetJiraStatus = statusMapping ? jiraMappedStatus(mappedCustomFields.system.status) : resolveFreshStatusToJira(rawStatus, integration);
+  const targetJiraStatus = statusMapping ? jiraMappedStatus(mappedCustomFields.system.status) : resolveFreshStatusToJira(rawStatus, integration, isCreate);
   const trace = currentTrace();
   if (trace) {
     try {
       const owned = [statusMapping && 'status', priorityMapping && 'priority', assigneeMapping && 'assignee'].filter(Boolean);
       trace.debug(`Jira status, priority and assignee: ${owned.length ? `${owned.join(', ')} from a field mapping, ` : ''}the rest resolved from the Freshworks ticket`, {
         ownedByFieldMapping: owned,
-        targetJiraStatus: { value: shownAs(integration, 'status', targetJiraStatus) ?? null, via: statusMapping ? 'field mapping' : explainFreshStatusToJira(rawStatus, integration).via },
+        targetJiraStatus: { value: shownAs(integration, 'status', targetJiraStatus) ?? null, via: statusMapping ? 'field mapping' : explainFreshStatusToJira(rawStatus, integration, isCreate).via },
         priority: { value: shownAs(integration, 'priority', targetJiraPriority) ?? null, via: priorityMapping ? 'field mapping' : explainFreshPriorityToJira(rawPriority, integration).via },
         assignee: { value: shownAs(integration, 'assignee', targetJiraAssignee) ?? null, via: assigneeMapping ? 'field mapping' : 'Freshworks responder' }
       });

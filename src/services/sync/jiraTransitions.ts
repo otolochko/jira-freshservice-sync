@@ -241,8 +241,9 @@ export async function ensureJiraStatus(client: JiraClient, issueKey: string, sta
 }
 
 /**
- * Applies the initial status of a freshly created issue. An unavailable transition is logged and
- * not retried; other errors propagate. Returns the status the Jira snapshot may claim.
+ * Applies the initial status of a freshly created issue. An unavailable transition is logged as SKIPPED (the creation
+ * succeeded and the issue keeps the status the workflow allows, JFSHD-214) and not retried; other errors propagate.
+ * Returns the status the Jira snapshot may claim.
  * `onPartialChain` runs before any other error propagates after a configured path made a transition,
  * so the caller can record the status reached.
  */
@@ -259,7 +260,7 @@ export async function applyInitialJiraStatus(db: AppDatabase, client: JiraClient
     }
     currentTrace()?.info(`Initial status "${status}" could not be applied: ${err.message}; the issue keeps "${err.currentStatus}"`, { hops: err.jiraTransitionHops });
     db.addLog({ id: crypto.randomUUID(), integrationId: integration.id, jiraKey: issueKey, freshId: ticketId,
-      triggerSource: event.triggerSource || 'POLLING', action: 'UPDATE_ISSUE', status: 'FAILED',
+      triggerSource: event.triggerSource || 'POLLING', action: 'UPDATE_ISSUE', status: 'SKIPPED',
       message: `Initial status transition to "${status}" is not available in the Jira workflow for ${issueKey}; ` +
         (err.jiraTransitionHops?.length ? `status stopped at "${err.currentStatus}"` : 'status left unchanged') });
     return err.currentStatus;

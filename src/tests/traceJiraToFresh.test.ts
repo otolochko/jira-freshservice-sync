@@ -279,8 +279,9 @@ test('a held Jira status that changed is traced as held, without the status rows
   const s = await linkedScenario();
   const { traces, sink } = collector();
   try {
-    // The rows now map the recorded Open differently, and the issue moved: the hold, not the rows, decides.
-    s.db.saveIntegration({ ...s.rule, ...s.ids, statusMappings: [{ jiraStatus: 'Open', freshStatus: 3 }] });
+    // The rows now map the recorded Open differently, and the issue moved: the hold, not the rows, decides. Review has a row,
+    // so the status is written and the run keeps its DEBUG lines (with rows, a status without one is left alone, JFSHD-214).
+    s.db.saveIntegration({ ...s.rule, ...s.ids, statusMappings: [{ jiraStatus: 'Open', freshStatus: 3 }, { jiraStatus: 'Review', freshStatus: 4 }] });
     const link = s.db.getSyncLinkByJiraKey(s.ids.jiraConnectionId, 'P-1')!;
     s.db.saveSyncLink({ ...link, metadata: { ...link.metadata, pendingJiraTransition: 'Done' } });
     s.issue.fields.status = { name: 'Review' };

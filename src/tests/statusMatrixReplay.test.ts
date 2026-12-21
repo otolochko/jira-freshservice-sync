@@ -36,25 +36,31 @@ test('statusMappingOf: the Jira side gives the update mapping (rows case-insensi
   assert.deepEqual(statusMappingOf('JIRA', 'In Progress', rule), { of: 'In Progress', to: 3 });
   assert.deepEqual(statusMappingOf('JIRA', 'in progress', rule), { of: 'in progress', to: 3 }, 'a row matches without regard to case');
   assert.deepEqual(statusMappingOf('JIRA', 'To Do', rule), { of: 'To Do', to: 2 });
-  // No row: the keyword heuristic, then the fallback 2.
-  assert.deepEqual(statusMappingOf('JIRA', 'In Review', rule), { of: 'In Review', to: 3 });
-  assert.deepEqual(statusMappingOf('JIRA', 'Resolved', rule), { of: 'Resolved', to: 4 });
-  assert.deepEqual(statusMappingOf('JIRA', 'Blocked', rule), { of: 'Blocked', to: 2 });
+  // No row in a rule with Jira -> Freshworks rows: no mapping, the status is left alone (JFSHD-214).
+  assert.deepEqual(statusMappingOf('JIRA', 'In Review', rule), { of: 'In Review', to: null });
+  assert.deepEqual(statusMappingOf('JIRA', 'Blocked', rule), { of: 'Blocked', to: null });
+  // No row in a rule without Jira -> Freshworks rows: the keyword heuristic, then the fallback 2 (JFSHD-214 keeps the guess there).
+  const noRows = ruleWith([]);
+  assert.deepEqual(statusMappingOf('JIRA', 'In Review', noRows), { of: 'In Review', to: 3 });
+  assert.deepEqual(statusMappingOf('JIRA', 'Resolved', noRows), { of: 'Resolved', to: 4 });
+  assert.deepEqual(statusMappingOf('JIRA', 'Blocked', noRows), { of: 'Blocked', to: 2 });
   // A creation default row of another status is for creations only: an update of a status without a row never takes it.
   const withDefault = ruleWith([{ jiraStatus: 'Backlog', freshStatus: 9, isCreationDefault: true }, { jiraStatus: 'Done', freshStatus: 4 }]);
-  assert.deepEqual(statusMappingOf('JIRA', 'Waiting', withDefault), { of: 'Waiting', to: 2 });
+  assert.deepEqual(statusMappingOf('JIRA', 'Waiting', withDefault), { of: 'Waiting', to: null }, 'with rows and no row of its own: none (JFSHD-214; before it was the guess 2)');
   assert.deepEqual(statusMappingOf('JIRA', 'Backlog', withDefault), { of: 'Backlog', to: 9 }, 'its own row still maps its own status');
-  // A row of the other direction is no mapping here.
+  // A row of the other direction is no mapping here, and no Jira -> Freshworks rows keep the guess (JFSHD-214).
   const oneWay = ruleWith([{ jiraStatus: 'Waiting', freshStatus: 6, direction: 'FRESH_TO_JIRA' }]);
   assert.deepEqual(statusMappingOf('JIRA', 'Waiting', oneWay), { of: 'Waiting', to: 2 });
   assert.equal(statusMappingOf('JIRA', undefined, rule), undefined);
 });
 
-test('statusMappingOf: the Freshworks side gives the row or the 2-5 fallback, and null for a code with neither', () => {
+test('statusMappingOf: the Freshworks side gives the row, the 2-5 fallback only without rows, and null otherwise', () => {
   const rule = ruleWith(DEFAULT_ROWS);
   assert.deepEqual(statusMappingOf('FRESH', 3, rule), { of: 3, to: 'In Progress' });
   assert.deepEqual(statusMappingOf('FRESH', '4', rule), { of: '4', to: 'Done' }, 'a code kept as text matches a numeric row');
-  assert.deepEqual(statusMappingOf('FRESH', 5, rule), { of: 5, to: 'Done' }, 'Closed falls back to Done');
+  // Closed (5) has no row here: with Freshworks -> Jira rows no status (JFSHD-214), without them the 2-5 fallback.
+  assert.deepEqual(statusMappingOf('FRESH', 5, rule), { of: 5, to: null });
+  assert.deepEqual(statusMappingOf('FRESH', 5, ruleWith([])), { of: 5, to: 'Done' }, 'Closed falls back to Done in a rule without Freshworks -> Jira rows');
   assert.deepEqual(statusMappingOf('FRESH', 7, rule), { of: 7, to: null });
   assert.deepEqual(statusMappingOf('FRESH', 7, ruleWith([...DEFAULT_ROWS, { jiraStatus: 'Waiting', freshStatus: 7 }])), { of: 7, to: 'Waiting' });
   // A row of the other direction is no mapping here.
@@ -109,7 +115,7 @@ test('the baseline builders record the status mapping, outside the checksum and 
   assert.equal(jiraA.checksum, jiraB.checksum, 'a status matrix edit changes no checksum of a record');
   const freshA = buildFreshBaseline(freshTicket(5), a);
   const freshB = buildFreshBaseline(freshTicket(5), ruleWith([{ jiraStatus: 'Closed', freshStatus: 5 }]));
-  assert.deepEqual(freshA.snapshot.statusMapping, { of: 5, to: 'Done' });
+  assert.deepEqual(freshA.snapshot.statusMapping, { of: 5, to: null }, 'Closed has no row in the default matrix (JFSHD-214: no fallback next to rows)');
   assert.deepEqual(freshB.snapshot.statusMapping, { of: 5, to: 'Closed' });
   assert.equal(freshA.checksum, freshB.checksum);
   // The matrix has its own signature; the baselines only differ in what they recorded.
@@ -155,9 +161,9 @@ const ORDERS: Order[] = ['JIRA_FIRST', 'FRESH_FIRST'];
  * The offline scenario with the default matrix, a Jira whose transitions move the issue, and a record of every
  * transition and every Freshworks update, so a test can tell a status write from none.
  */
-function harness(startJiraStatus = 'To Do') {
+function harness(startJiraStatus = 'To Do', rows: StatusMappingItem[] = DEFAULT_ROWS) {
   const s = createSyncScenario('freshservice', 'Incident');
-  s.db.saveIntegration({ ...s.rule, ...s.ids, statusMappings: structuredClone(DEFAULT_ROWS) });
+  s.db.saveIntegration({ ...s.rule, ...s.ids, statusMappings: structuredClone(rows) });
   const jira = s.engine.getClients(s.rule.id)!.jiraClient;
   const transitions: string[] = [];
   const puts: Record<string, unknown>[] = [];
@@ -211,9 +217,15 @@ type Harness = ReturnType<typeof harness>;
 const NOTHING = { transitions: [], freshStatuses: [] };
 const rowsWith = (...extra: StatusMappingItem[]) => [...structuredClone(DEFAULT_ROWS), ...extra];
 
-/** Freshworks Closed (5) and Jira Done, reached through the real handlers: the ticket is closed, and Freshworks → Jira falls back to Done. */
+/**
+ * A Freshworks -> Jira row Done <- 5 next to the bidirectional Done <-> 4: Closed reaches Done through its own row, since a
+ * rule with Freshworks -> Jira rows no longer falls back for a code without one on an update (JFSHD-214). Jira Done still maps to 4.
+ */
+const CLOSED_ROW: StatusMappingItem = { jiraStatus: 'Done', freshStatus: 5, direction: 'FRESH_TO_JIRA' };
+
+/** Freshworks Closed (5) and Jira Done, reached through the real handlers: the ticket is closed, and Freshworks → Jira maps it to Done by CLOSED_ROW. */
 async function closedPair(): Promise<Harness> {
-  const h = harness('To Do');
+  const h = harness('To Do', rowsWith(CLOSED_ROW));
   await h.create();
   assert.equal(h.s.ticket.status, 2);
   h.setFresh(5);
@@ -239,8 +251,8 @@ async function divergedPair(): Promise<Harness> {
 }
 
 /** A consistent pair: Jira In Progress, Freshworks 3. */
-async function inProgressPair(): Promise<Harness> {
-  const h = harness('To Do');
+async function inProgressPair(rows: StatusMappingItem[] = DEFAULT_ROWS): Promise<Harness> {
+  const h = harness('To Do', rows);
   await h.create();
   h.setJira('In Progress');
   await h.fromJira();
@@ -259,8 +271,8 @@ async function assertSettled(h: Harness, order: Order, what: string): Promise<vo
 
 test('an unrelated matrix edit keeps a Freshworks Closed ticket Closed next to a Done Jira issue (many-to-one, the reported bug)', async () => {
   const edits: Array<[string, () => StatusMappingItem[]]> = [
-    ['an appended row Backlog <-> 2', () => rowsWith({ jiraStatus: 'Backlog', freshStatus: 2 })],
-    ['a moved creation default', () => [{ jiraStatus: 'To Do', freshStatus: 2 }, { jiraStatus: 'In Progress', freshStatus: 3, isCreationDefault: true }, { jiraStatus: 'Done', freshStatus: 4 }]]
+    ['an appended row Backlog <-> 2', () => rowsWith(CLOSED_ROW, { jiraStatus: 'Backlog', freshStatus: 2 })],
+    ['a moved creation default', () => [{ jiraStatus: 'To Do', freshStatus: 2 }, { jiraStatus: 'In Progress', freshStatus: 3, isCreationDefault: true }, { jiraStatus: 'Done', freshStatus: 4 }, CLOSED_ROW]]
   ];
   for (const [name, rows] of edits) for (const order of ORDERS) {
     const h = await closedPair();
@@ -318,21 +330,24 @@ test('a row added for a status that had none re-sends only in its direction: Jir
   }
 });
 
-test('a status the other direction wrote is not replayed back after an unrelated edit (Jira Blocked has no row)', async () => {
+test('a status the other direction wrote is not replayed back after an unrelated edit (Jira Blocked -> ticket 3, many-to-one with In Progress)', async () => {
+  // JFSHD-214: a Jira status without a row is no longer guessed, so Blocked gets a Jira -> Freshworks row onto 3, the code
+  // Freshworks -> Jira maps to In Progress. A replayed 3 would move the issue out of Blocked: that is what this guards.
+  const BLOCKED_ROW: StatusMappingItem = { jiraStatus: 'Blocked', freshStatus: 3, direction: 'JIRA_TO_FRESH' };
   for (const order of ORDERS) {
-    const h = await inProgressPair();
+    const h = await inProgressPair(rowsWith(BLOCKED_ROW));
     try {
       h.setJira('Blocked');
       await h.fromJira();
-      assert.deepEqual(h.statusWrites().freshStatuses, [2], 'the keyword guess for Blocked is written to Freshworks');
+      assert.deepEqual(h.statusWrites().freshStatuses, [3], 'the row for Blocked is written to Freshworks');
       await h.fromFresh();
-      assert.deepEqual(h.state(), { jira: 'Blocked', fresh: 2 });
+      assert.deepEqual(h.state(), { jira: 'Blocked', fresh: 3 });
       h.clear();
 
-      h.edit({ statusMappings: rowsWith({ jiraStatus: 'Backlog', freshStatus: 2 }) });
+      h.edit({ statusMappings: rowsWith(BLOCKED_ROW, { jiraStatus: 'Backlog', freshStatus: 2 }) });
       await h.round(order);
       assert.deepEqual(h.statusWrites(), NOTHING, `${order}: no transition of the issue out of Blocked`);
-      assert.deepEqual(h.state(), { jira: 'Blocked', fresh: 2 }, order);
+      assert.deepEqual(h.state(), { jira: 'Blocked', fresh: 3 }, order);
       await assertSettled(h, order, order);
     } finally { h.s.db.close(); }
   }
@@ -498,7 +513,7 @@ test('the upgrade window: the API\'s initializeMappingSignatures records the map
       assert.deepEqual(h.link().metadata?.jiraSnapshot?.statusMapping, { of: 'Done', to: 4 });
       assert.deepEqual(h.link().metadata?.freshSnapshot?.statusMapping, { of: 5, to: 'Done' });
 
-      h.edit({ statusMappings: rowsWith({ jiraStatus: 'Backlog', freshStatus: 2 }) });
+      h.edit({ statusMappings: rowsWith(CLOSED_ROW, { jiraStatus: 'Backlog', freshStatus: 2 }) });
       await h.round(order);
       assert.deepEqual(h.statusWrites(), NOTHING, order);
       assert.deepEqual(h.state(), { jira: 'Done', fresh: 5 }, order);

@@ -66,7 +66,8 @@ test('missing Jira transition does not fail creation and does not claim the unap
     assert.equal(f.comments.length, 1);
     assert.equal(f.notes.length, 1);
     assert.equal(f.link().metadata.pendingPostCreate, undefined);
-    assert.ok(f.logs.some(l => l.status === 'FAILED' && /status transition/.test(l.message) && l.jiraKey === 'P-1' && l.freshId === 7));
+    assert.ok(f.logs.some(l => l.status === 'SKIPPED' && /status transition/.test(l.message) && l.jiraKey === 'P-1' && l.freshId === 7));
+    assert.equal(f.logs.some(l => l.status === 'FAILED'), false, 'a status the workflow does not allow is no failure (JFSHD-214)');
     assert.equal(f.link().metadata.jiraSnapshot.status, 'Open');
     await f.poll();
     assert.equal(f.attempts(), 1);

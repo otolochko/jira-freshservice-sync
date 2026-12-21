@@ -6,8 +6,13 @@
 // - required create fields: buildFreshToJiraCreateInput (src/services/sync/ruleMapping.ts), the create call of
 //   freshToJira.ts and JiraClient.createIssue;
 // - status and priority rows: src/services/sync/statusPriorityMapping.ts, where the first matching row wins;
-// - Freshworks -> Jira status: resolveFreshStatusToJira (statusPriorityMapping.ts) has a fallback only for codes 2-5, and is
-//   used only when no field mapping owns the Jira status (systemMapping in ruleMapping.ts);
+// - Freshworks -> Jira status: resolveFreshStatusToJira (statusPriorityMapping.ts) has a fallback only for codes 2-5 and, on an
+//   update of a linked pair, only for a rule without a status row usable Freshworks -> Jira (hasStatusRowsFor, JFSHD-214: with
+//   such a row a status without its own row leaves the Jira status unchanged, 2-5 included); it is used only when no field
+//   mapping owns the Jira status (systemMapping in ruleMapping.ts);
+// - Jira -> Freshworks status: resolveJiraStatusToFresh (statusPriorityMapping.ts) likewise, on an update, leaves the Freshworks
+//   status unchanged for a Jira status without its own row when the rule has a row usable Jira -> Freshworks; a creation keeps
+//   the creation default, the row or the keyword guess;
 // - dates: shapeDate (jiraFieldShaping.ts) and startFreshDatesAtLocalMidnight (ruleMapping.ts) use the time zone of the
 //   Freshworks connection, UTC without one;
 // - the labels <-> tags filter: isLabelTagMapping (src/services/sync/labelTagMerge.ts), the only mappings it applies to;
@@ -165,15 +170,17 @@ function unusedRows(
 /**
  * The warnings for a rule: Jira field types a Freshworks -> Jira mapping writes only in part, required Jira create fields a
  * Freshworks -> Jira create leaves empty (only when the create screen is known), status and priority rows that are never
- * used, the status of new Freshworks tickets, Freshworks statuses that never reach Jira, a labels <-> tags filter without a
- * mapping to apply to, and option values without the numeric id Freshworks uses for the field (`freshIdField`). `jiraFields` is the field catalogue with schema (a field without one
+ * used, the status of new Freshworks tickets, Freshworks statuses that leave the Jira status unchanged (outside 2-5, or any
+ * without a row once the rule has a Freshworks -> Jira row) and Jira statuses that leave the Freshworks status unchanged (once the rule
+ * has a Jira -> Freshworks row), a labels <-> tags filter without a mapping to apply to, and option values without the numeric id Freshworks uses for the field (`freshIdField`). `jiraFields` is the field catalogue with schema (a field without one
  * is skipped); `createMeta` the create screen of the rule's issue type, or null while unknown; `freshStatuses` the statuses of the
- * Freshworks connection, empty while they are not loaded (then no status is reported as uncovered); `zonelessDates` the
+ * Freshworks connection, empty while they are not loaded (then no status is reported as uncovered); `jiraStatuses` the names of the
+ * statuses of the rule's Jira issue type, empty while unknown (then no Jira status is reported as uncovered); `zonelessDates` the
  * Freshservice date fields that hold a time, only for a connection without a time zone of dates. `freshPlatform` ('freshservice' or 'freshdesk', anything
  * else is unknown) is the product of the Freshworks connection: it adds the warnings for a standard ticket field in a mapping or a
  * resolve / close row that the product lacks, and for `workspace_id` written by a Freshservice update.
  */
-export function collectWizardWarnings(rule: WarningRule, jiraFields: WarningJiraField[], createMeta: JiraCreateMetaFieldInfo[] | null, freshStatuses: Array<{ id: number; name: string }> = [], zonelessDates: string[] = [], freshPlatform: string = ''): WizardWarning[] {
+export function collectWizardWarnings(rule: WarningRule, jiraFields: WarningJiraField[], createMeta: JiraCreateMetaFieldInfo[] | null, freshStatuses: Array<{ id: number; name: string }> = [], zonelessDates: string[] = [], freshPlatform: string = '', jiraStatuses: string[] = []): WizardWarning[] {
   const warnings: WizardWarning[] = [];
   const direction = rule.direction;
   const fieldMappings = rule.fieldMappings || [];
@@ -244,14 +251,34 @@ export function collectWizardWarnings(rule: WarningRule, jiraFields: WarningJira
     }
   }
 
-  // d2. Freshworks statuses outside 2-5 without a Freshworks -> Jira row leave the Jira status unchanged, unless a mapping owns it.
+  // Status rows the save keeps (a row still being filled in is rejected), by the direction they are usable in (hasStatusRowsFor).
+  const keptRows = statusRows.filter(r => !blank(r.jiraStatus) && !blank(r.freshStatus));
+  const freshToJiraRows = keptRows.filter(r => r.direction !== 'JIRA_TO_FRESH');
+  const jiraToFreshRows = keptRows.filter(r => r.direction !== 'FRESH_TO_JIRA');
+
+  // d2. On an update, a Freshworks status without a Freshworks -> Jira row leaves the Jira status unchanged, unless a mapping owns it.
+  // Without any such row only the codes outside 2-5 do (the fallback covers 2-5); with one, every status without its own row.
   const jiraStatusOwned = fieldMappings.some(m => jiraTarget(m.jiraField) === 'status'
     && (m.direction !== 'JIRA_TO_FRESH' || freshStandard(m.freshField) === 'status'));
   if (direction !== 'JIRA_TO_FRESH' && !jiraStatusOwned) {
-    const uncovered = freshStatuses.filter(s => !(s.id >= 2 && s.id <= 5)
-      && !statusRows.some(r => Number(r.freshStatus) === s.id && r.direction !== 'JIRA_TO_FRESH'));
+    const uncovered = freshStatuses.filter(s => (freshToJiraRows.length > 0 || !(s.id >= 2 && s.id <= 5))
+      && !freshToJiraRows.some(r => Number(r.freshStatus) === s.id));
     if (uncovered.length > 0) {
-      warnings.push({ stage: 'statuses', message: `Freshworks statuses without a row leave the Jira status unchanged: ${uncovered.map(s => `${s.name} (${s.id})`).join(', ')}` });
+      // Only an update leaves 2-5 alone: a Jira issue created from such a ticket still gets the fallback (isCreation).
+      const fallbackOnCreate = uncovered.some(s => s.id >= 2 && s.id <= 5);
+      warnings.push({ stage: 'statuses', message: `Freshworks statuses without a row leave the Jira status unchanged${freshToJiraRows.length > 0 ? ' when a linked ticket moves into them' : ''}: ${uncovered.map(s => `${s.name} (${s.id})`).join(', ')}`
+        + (fallbackOnCreate ? ' (a Jira issue created from a ticket in 2–5 still gets To Do, In Progress or Done)' : '') });
+    }
+  }
+
+  // d3. On an update, a Jira status without a Jira -> Freshworks row leaves the Freshworks status unchanged once the rule has such
+  // a row, unless a mapping owns the Freshworks status. A creation still gets the default or a status by keyword.
+  if (direction !== 'FRESH_TO_JIRA' && !freshStatusOwned && jiraToFreshRows.length > 0) {
+    const named = (value: unknown) => String(value ?? '').trim().toLowerCase();
+    const covered = new Set(jiraToFreshRows.map(r => named(r.jiraStatus)));
+    const uncovered = jiraStatuses.filter(name => !covered.has(named(name)));
+    if (uncovered.length > 0) {
+      warnings.push({ stage: 'statuses', message: `Jira statuses without a row leave the Freshworks status unchanged when a linked issue moves into them: ${uncovered.join(', ')} (new tickets still get the creation default or a status by keyword)` });
     }
   }
 

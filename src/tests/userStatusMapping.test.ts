@@ -42,7 +42,9 @@ test('Jira→Fresh status: built-in heuristic is progress/doing/review→3, done
 test('Fresh→Jira status: mapping match, JIRA_TO_FRESH mapping ignored, mapping wins over defaults', () => {
   const r = rule({ statusMappings: [{ jiraStatus: 'Waiting', freshStatus: '3' }, { jiraStatus: 'Reopened', freshStatus: 2, direction: 'JIRA_TO_FRESH' }] });
   assert.equal(resolveFreshStatusToJira(3, r), 'Waiting');
-  assert.equal(resolveFreshStatusToJira(2, r), 'To Do');
+  // With Freshworks -> Jira rows, an update leaves a code without its own row alone; a creation still falls back (JFSHD-214).
+  assert.equal(resolveFreshStatusToJira(2, r), undefined);
+  assert.equal(resolveFreshStatusToJira(2, r, true), 'To Do');
 });
 
 test('Fresh→Jira status: built-in 2→To Do, 3→In Progress, 4/5→Done, unknown→undefined', () => {

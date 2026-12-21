@@ -192,7 +192,7 @@ test('a stopped path traces where it stopped; the thrown error and its hops are 
   assert.deepEqual(stop?.data, { hops: ['In Progress'] });
 });
 
-test('applyInitialJiraStatus traces an unavailable transition and still writes the FAILED log', async () => {
+test('applyInitialJiraStatus traces an unavailable transition and writes a SKIPPED log entry', async () => {
   const jira = fakeJira({ 'To Do': [{ id: '22', name: 'Stop', to: to('To Do') }] }, 'To Do');
   const logs: any[] = [];
   const db: any = { addLog: (entry: any) => { logs.push(entry); } };
@@ -200,7 +200,7 @@ test('applyInitialJiraStatus traces an unavailable transition and still writes t
   const { trace, result } = await traced(() => applyInitialJiraStatus(db, jira.client, rule, { triggerSource: 'POLLING' } as any, 'P-1', 7, 'Done'));
   assert.equal(result, 'To Do');
   assert.equal(logs.length, 1);
-  assert.equal(logs[0].status, 'FAILED');
+  assert.equal(logs[0].status, 'SKIPPED');
   const line = find(trace, 'Initial status "Done" could not be applied: No Jira transition to status Done for P-1; the issue keeps "To Do"');
   assert.equal(line?.level, 'INFO');
 });

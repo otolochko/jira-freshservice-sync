@@ -396,6 +396,8 @@ export function wizardEditorPart(api: ApiClient) {
       this.jiraIssueTypes = [];
       this.globalJiraIssueTypes = [];
       this.jiraStatuses = [];
+      this.jiraIssueTypeStatuses = {};
+      this.jiraIssueTypeStatusesKey = '';
       this.globalJiraStatuses = [];
       this.jiraPriorities = [];
       this.jiraFields = [];
@@ -437,6 +439,8 @@ export function wizardEditorPart(api: ApiClient) {
       this.jiraIssueTypes = [];
       this.globalJiraIssueTypes = [];
       this.jiraStatuses = [];
+      this.jiraIssueTypeStatuses = {};
+      this.jiraIssueTypeStatusesKey = '';
       this.globalJiraStatuses = [];
       this.jiraPriorities = [];
       this.jiraFields = [];
