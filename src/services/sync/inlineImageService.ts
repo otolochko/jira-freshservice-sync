@@ -257,7 +257,8 @@ export class InlineImageService {
         const hashKey = `inline:sha:${crypto.createHash('sha256').update(buffer).digest('hex')}`;
         filename = registry?.find(hashKey, freshId);
         if (filename) mediaAttachmentId = registry?.attachmentId?.(hashKey, freshId) ?? null;
-        if (filename) pass?.item('already in Jira (same content)');
+        if (filename) pass?.item('already in Jira (same content)', { msg: `Image ${index} of ${images.length} already in Jira ${jiraKey} as ${filename} (same content)`,
+          data: { ...imageData(), filename, jiraAttachmentId: mediaAttachmentId } });
         if (!filename) {
           const filenameId = image.attribs['data-id']?.replace(/[^a-zA-Z0-9_-]/g, '_');
           filename = `inline_${filenameId || Date.now()}_${index}.${imageExtension(buffer)}`;
@@ -279,10 +280,10 @@ export class InlineImageService {
           }
           mediaAttachmentId = jiraAttachmentId;
           registry?.record(hashKey, filename, jiraAttachmentId, buffer.length, freshId);
+          pass?.item('transferred', { msg: `Image ${index} of ${images.length} transferred to Jira ${jiraKey} as ${filename}`,
+            data: { ...imageData(), filename, jiraAttachmentId: mediaAttachmentId, bytes: buffer.length } });
         }
         if (idKey) registry?.record(idKey, filename, mediaAttachmentId, buffer.length, freshId);
-        pass?.item('transferred', { msg: `Image ${index} of ${images.length} transferred to Jira ${jiraKey} as ${filename}`,
-          data: { ...imageData(), filename, jiraAttachmentId: mediaAttachmentId, bytes: buffer.length } });
       }
       downloadedCount++;
       media.push({ filename, jiraAttachmentId: mediaAttachmentId, key: omittedImageKey(image.attribs) });

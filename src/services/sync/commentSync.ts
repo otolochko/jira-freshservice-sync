@@ -167,6 +167,8 @@ export async function syncJiraCommentsToFresh(
         pass?.item('target note deleted', detailOf(() => ({ level: 'INFO', msg: `Jira comment ${comment.id}: Freshworks note ${noteId} no longer exists; not recreated, edit not propagated` })));
       };
       let note: any;
+      // Inline images refused for this comment: the comment is counted once, under 'images placeholder kept'.
+      const placeholdersKept: string[] = [];
       if (syncedRow) {
         if (!conversations.length) conversations = await freshClient.getConversations(freshTicketId);
         note = conversations.find(item => Number(item.id) === syncedRow.freshNoteId);
@@ -274,7 +276,7 @@ export async function syncJiraCommentsToFresh(
               db.addLog({ id: crypto.randomUUID(), integrationId: integration.id, jiraKey, freshId: freshTicketId,
                 action: 'SYNC_COMMENTS', status: 'SKIPPED', triggerSource,
                 message: `Jira comment ${comment.id}: ${rejected}; text placeholder kept` });
-              pass?.item('images placeholder kept', detailOf(() => ({ msg: `Jira comment ${comment.id}: ${rejected}; text placeholder kept (SKIPPED logged)` })));
+              if (pass) placeholdersKept.push(rejected);
               continue;
             }
             const target = Array.isArray(uploaded?.attachments) && typeof uploaded.private === 'boolean' ? uploaded : await current();
@@ -354,9 +356,12 @@ export async function syncJiraCommentsToFresh(
       db.addLog({ id: crypto.randomUUID(), integrationId: integration.id, jiraKey, freshId: freshTicketId,
         action: 'SYNC_COMMENTS', status: 'SUCCESS', triggerSource,
         message: `Synced Jira comment ${comment.id} to Freshworks #${freshTicketId} (${attachments.length} attachments)` });
-      const outcome = !syncedRow ? 'copied' : textFirst.has(String(comment.id)) ? 'images delivered after text' : unchanged ? 'images completed' : 'edit propagated';
-      pass?.item(outcome, detailOf(() => ({ msg: `Jira comment ${comment.id}: ${outcome} (Freshworks note ${note?.id})`,
+      const outcome = placeholdersKept.length ? 'images placeholder kept' : !syncedRow ? 'copied'
+        : textFirst.has(String(comment.id)) ? 'images delivered after text' : unchanged ? 'images completed' : 'edit propagated';
+      pass?.item(outcome, detailOf(() => ({ msg: `Jira comment ${comment.id}: ${placeholdersKept.length
+        ? `${placeholdersKept.join('; ')}; text placeholder kept (SKIPPED logged)` : outcome} (Freshworks note ${note?.id})`,
         data: { noteId: note?.id, internal: isInternal, visibilityBasis: jiraCommentVisibility(comment, integration).basis, images: attachments.length,
+          ...(placeholdersKept.length ? { placeholdersKept: placeholdersKept.length } : {}),
           ...(syncedRow && !textFirst.has(String(comment.id)) ? { previousHash: syncedRow.contentHash, hash: contentHash } : {}) } })));
 
     } catch (error) {

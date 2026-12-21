@@ -280,6 +280,27 @@ test('an image is transferred once and found by its Freshworks attachment id aft
   assert.deepEqual(untraced, result2);
 });
 
+test('an image found by its content hash is counted once, as already in Jira, with no transferred line', async t => {
+  const s = imageFixture(t);
+  const html = (name: string) => `<p><img src="https://files.example.invalid/${name}.png"></p>`;
+  await s.service.processFreshHtmlImagesForJira(html('a'), 'PROJ-1', s.jira, s.fresh, s.registry(), []);
+  assert.equal(s.uploads.length, 1);
+
+  // Another image without a Freshworks attachment id and with the same bytes: downloaded, matched by hash, not uploaded again.
+  const { traces, sink } = collector();
+  const result = await runTraced(sink, { kind: 'RUN', runId: 'r2' }, () => s.service.processFreshHtmlImagesForJira(html('b'), 'PROJ-1', s.jira, s.fresh, s.registry(), []));
+  assert.equal(s.uploads.length, 1, 'no second upload');
+  assert.equal(result.media.length, 1);
+  const lines = linesOf(traces[0]);
+  assert.equal(lines.some(line => line.msg.includes('transferred to Jira')), false);
+  const hit = lines.find(line => line.msg.startsWith('Image 1 of 1 already in Jira PROJ-1 as '));
+  assert.equal(hit?.level, 'DEBUG');
+  const pass = infoLines(traces[0], 'Images (Freshworks → Jira)');
+  assert.equal(pass.length, 1);
+  assert.match(pass[0].msg, /: 1 already in Jira \(same content\)$/);
+  assert.equal((pass[0].data as any).total, 1);
+});
+
 test('a Freshworks description Jira already holds is not written, and the trace says so', async () => {
   const s = createSyncScenario('freshservice', 'Incident');
   try {
