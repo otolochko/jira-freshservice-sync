@@ -260,6 +260,39 @@ test('a held Jira status is excluded from a forced update with the cause of the 
   } finally { s.db.close(); }
 });
 
+test('a held Jira status is not reported as held back by a status row edit that keeps its mapping (JFSHD-215)', async () => {
+  const s = await linkedScenario();
+  const { traces, sink } = collector();
+  try {
+    // Open was recorded as the keyword guess 2; the new rows map it to 2 as well, so the edit re-sends nothing to hold back.
+    s.db.saveIntegration({ ...s.rule, ...s.ids, statusMappings: [{ jiraStatus: 'Open', freshStatus: 2 }, { jiraStatus: 'Done', freshStatus: 4 }] });
+    const link = s.db.getSyncLinkByJiraKey(s.ids.jiraConnectionId, 'P-1')!;
+    s.db.saveSyncLink({ ...link, metadata: { ...link.metadata, pendingJiraTransition: 'Done' } });
+    await run(s, sink);
+    const trace = traces[0];
+    assert.equal(lineOf(trace, 'Excluded from the update: status'), undefined);
+    assert.ok(dataOf(lineOf(trace, /^Field update decision: /)).unchanged.includes('status'));
+  } finally { s.db.close(); }
+});
+
+test('a held Jira status that changed is traced as held, without the status rows comparison (JFSHD-215)', async () => {
+  const s = await linkedScenario();
+  const { traces, sink } = collector();
+  try {
+    // The rows now map the recorded Open differently, and the issue moved: the hold, not the rows, decides.
+    s.db.saveIntegration({ ...s.rule, ...s.ids, statusMappings: [{ jiraStatus: 'Open', freshStatus: 3 }] });
+    const link = s.db.getSyncLinkByJiraKey(s.ids.jiraConnectionId, 'P-1')!;
+    s.db.saveSyncLink({ ...link, metadata: { ...link.metadata, pendingJiraTransition: 'Done' } });
+    s.issue.fields.status = { name: 'Review' };
+    s.issue.fields.updated = '2026-01-02T00:00:00.000Z';
+    await run(s, sink);
+    const status = dataOf(lineOf(traces[0], 'Change detection: status changed'));
+    assert.equal(status.why, 'held status');
+    assert.equal(status.statusRows, undefined);
+    assert.equal(status.recordedMapping, undefined);
+  } finally { s.db.close(); }
+});
+
 test('an explicit standard status mapping excludes the default status field with its reason', async () => {
   const s = await linkedScenario(mappings => [...mappings, { jiraField: 'priority', freshField: 'status', direction: 'JIRA_TO_FRESH', valueMapping: [{ from: 'Medium', to: '3' }] }]);
   const { traces, sink } = collector();
