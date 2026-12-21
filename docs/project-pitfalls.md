@@ -4313,3 +4313,42 @@ docs/database.md (the trace file); behaviour: docs/sync-engine.md (Debug traces)
     stays in the Activity log entry as the handler records it; the trace redacts it, its `[sync log]` line too.
   - After a database restore the trace file stays; an export prints a rule revision only when it is not newer than the
     trace.
+
+## 49. A status matrix edit re-sends only the pairs whose own mapping changed
+
+- **Rule:** every recorded baseline status carries `statusMapping: { of, to }` (`EntityFieldSnapshot`,
+  `src/types/index.ts`): what the status rows mapped `of` to when it was recorded, in the direction that reads that side
+  (Jira snapshot: Jira status → Freshworks code on an update, never the creation default; Freshworks snapshot: code →
+  Jira status), `to: null` for none. `buildJiraBaseline`, `buildFreshBaseline`, `recordJiraWrite` / `recordFreshWrite`
+  (when they record a status) and the creation, recovery and post-create snapshots of the handlers record it; a new
+  writer of a baseline status must too. It is in no checksum or change comparison (like `statusCategory`). The `@status`
+  signature still opens the unchanged-checksum gate, but `statusMatrixReplay` (`src/services/sync/linkSnapshots.ts`)
+  counts it as a status change only when the rows now map the baseline's recorded status to something else.
+  `recordJiraWrite` / `recordFreshWrite` keep the recorded mapping when the status they write equals the recorded one,
+  so a no-op write does not cancel the other direction's pending replay; only a status the write changed takes the
+  current rows' mapping. A forced write (`RESYNC_LINK`: rule Resync and Resync this pair, `resyncLink` sets
+  `forceFieldSync`) still writes the status; Manual sync and the Push of Synced issues (`POST /api/sync/manual`) do
+  not force it and write it only when the status or its mapping changed.
+- **Why:** `@status` is the checksum of the whole matrix, so after any edit (a row, its direction, its order, the
+  creation default flag) every linked pair re-sent its status in each direction. With the default matrix a ticket
+  Closed (`5`) whose Jira issue had moved to Done by the `2`–`5` fallback got Done → `4` written back (Closed became
+  Resolved), and a pair whose statuses differ on purpose (a Freshworks custom status without a row, a creation default)
+  got the other side's status.
+- **Check:** an unrelated edit re-sends nothing; a changed row re-sends to the pairs whose recorded status it remaps, in
+  that direction only; a row added for a status that had none re-sends once, in the direction that reads it, only when the row maps the
+  status to something else than the keyword guess (Jira → Freshworks) or the `2`–`5` fallback (Freshworks → Jira) gave
+  (for example a custom code `6`+ that had no Jira status), otherwise nothing is re-sent; a status
+  the other direction wrote carries the mapping of the time it was written. A link saved by an earlier version has no
+  recorded mapping and keeps the old rule (any edit re-sends its status) until it is recorded. The first save of a rule
+  after the upgrade records it for all its links with no pending replay: `SyncEngine.initializeMappingSignatures`, which
+  the API runs with the stored rule before every rule save and declarative apply, records `statusMapping` for a
+  baseline status that has none, for each direction whose stored `@status` signature equals the stored rule's. The next
+  run of a pair in a direction records it too (the unchanged-checksum branch of each handler backfills it, also an
+  outdated one). Only a link whose status replay was already pending keeps the old rule. Recording the mapping re-sends nothing.
+- **Check (tests):** `src/tests/statusMatrixReplay.test.ts`, `src/tests/traceJiraToFresh.test.ts` and
+  `src/tests/traceFreshToJira.test.ts` (the pinned replay of a changed row).
+- **Known remainders:**
+  - A pair whose statuses already differ gets one side's status re-sent when an edit remaps that side's recorded status
+    (for example a status the other direction wrote by a keyword guess).
+  - Forced writes (rule Resync, Resync this pair) overwrite as before.
+  - `@priority` and `@assignee` keep the old replay of every pair (follow-up JFSHD-216).
