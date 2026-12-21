@@ -98,6 +98,38 @@ test('Freshworks note author: from_email wins, otherwise the user_id is resolved
   finally { console.warn = warn; }
 });
 
+test('an agent\'s conversation (incoming false) is named by its user, not by the helpdesk mailbox in from_email', async t => {
+  const mailbox = 'support <support@acme.freshdesk.com>';
+  const urls: number[] = [];
+  const extra = { getUserDisplayName: async (id: number) => { urls.push(id); return id === 5 ? 'Ada Agent' : null; } };
+  // Freshdesk agent notes, public and private, carry the mailbox (checked live on 2026-12-21).
+  assert.equal(authorOf(await freshToJira(t, { body: '<p>x</p>', incoming: false, from_email: mailbox, user_id: 5 }, rule, extra)), '[Freshworks | Ada Agent]:');
+  assert.equal(authorOf(await freshToJira(t, { body: '<p>x</p>', incoming: false, private: true, from_email: mailbox, user_id: 5 }, rule, extra)), '[Freshworks | Ada Agent]:');
+  // No name for the user: the mailbox is still better than nothing.
+  assert.equal(authorOf(await freshToJira(t, { body: '<p>x</p>', incoming: false, from_email: mailbox, user_id: 6 }, rule, extra)), `[Freshworks | ${mailbox}]:`);
+  // A requester's email names its author in from_email; no lookup.
+  urls.length = 0;
+  assert.equal(authorOf(await freshToJira(t, { body: '<p>x</p>', incoming: true, from_email: 'customer@x.test', user_id: 5 }, rule, extra)), '[Freshworks | customer@x.test]:');
+  assert.deepEqual(urls, []);
+});
+
+test('the header trace line names where the Freshworks author came from, and a forbidden user lookup', async t => {
+  const { runTraced } = await import('../services/trace/traceContext.js');
+  const traced = async (conv: any, extra: any) => {
+    const traces: any[] = [];
+    await runTraced({ write: trace => { traces.push(trace); } }, { kind: 'RUN', runId: 'r' }, async session => { await freshToJira(t, conv, rule, extra); session?.end('SUCCESS'); });
+    const line = (JSON.parse(traces[0].body) as any[]).find(item => item.msg.includes(': header from '));
+    return line.data.author as string;
+  };
+  const forbidden = { getUserDisplayName: async () => null, userLookupForbidden: () => true };
+  assert.equal(await traced({ id: 1, body: '<p>x</p>', incoming: false, from_email: null, user_id: 7 }, forbidden),
+    'fallback (user 7 is not readable (HTTP 403): the connection\'s agent may not read agents or requesters)');
+  assert.equal(await traced({ id: 1, body: '<p>x</p>', incoming: false, from_email: 'support <s@x.test>', user_id: 7 }, { getUserDisplayName: async () => null, userLookupForbidden: () => false }),
+    'from_email (an agent\'s conversation; user 7 has no name)');
+  assert.equal(await traced({ id: 1, body: '<p>x</p>', incoming: false, user_id: 5 }, { getUserDisplayName: async () => 'Ada' }), 'user 5');
+  assert.equal(await traced({ id: 1, body: '<p>x</p>', from_email: 'a@b.c' }, {}), 'from_email');
+});
+
 /** Comment header templates (JFSHD-110): rendered with the source's author and time and the pair's ids, escaped, or left out. */
 async function jiraToFreshNote(t: any, config: any, comment: any = {}) {
   const { engine } = engineFixture(t);

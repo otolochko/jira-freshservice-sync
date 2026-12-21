@@ -565,6 +565,23 @@ test('getUserDisplayName uses the agent, falls back to the requester on 404 and 
   assert.deepEqual(urls.slice(0, 3), ['/api/v2/agents/1', '/api/v2/agents/2', '/api/v2/requesters/2']);
 });
 
+test('userLookupForbidden tells a user the connection may not read (HTTP 403) from a missing or named one', async () => {
+  const fresh = createClient();
+  const status = (code: number) => Object.assign(new Error(String(code)), { response: { status: code } });
+  (fresh as any).client = { get: async (url: string) => {
+    if (url === '/api/v2/agents/1') return { data: { agent: { first_name: 'Ada' } } };
+    if (url.endsWith('/2')) throw status(403);
+    throw status(404);
+  } };
+  assert.equal(fresh.userLookupForbidden(1), false, 'nothing looked up yet');
+  assert.equal(await fresh.getUserDisplayName(1), 'Ada');
+  assert.equal(await fresh.getUserDisplayName(2), null);
+  assert.equal(await fresh.getUserDisplayName(3), null);
+  assert.equal(fresh.userLookupForbidden(1), false);
+  assert.equal(fresh.userLookupForbidden(2), true);
+  assert.equal(fresh.userLookupForbidden(3), false);
+});
+
 test('getUserDisplayName propagates unexpected errors without caching them', async () => {
   const fresh = createClient();
   let calls = 0;

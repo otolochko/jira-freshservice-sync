@@ -87,7 +87,7 @@ export class FreshClient {
   private client: AxiosInstance;
   private config: FreshConfig;
   private baseUrl: string;
-  private userNames = new Map<number, { name: string | null; timestamp: number }>();
+  private userNames = new Map<number, { name: string | null; forbidden: boolean; timestamp: number }>();
   private metadataLists = new MetadataListCache();
   /** Set when the client is paced (`SyncEngine` clients); catalogue reads stop at a paused site. */
   private readonly rateLimit?: ClientRateLimit;
@@ -513,8 +513,9 @@ export class FreshClient {
   }
 
   /**
-   * Display name of an agent, else of a requester/contact (private notes carry only a user_id).
-   * Missing or forbidden users resolve to null; misses are cached too. Other errors propagate and are not cached.
+   * Display name of an agent, else of a requester/contact (private notes and agents' conversations name their author
+   * only by user_id). Missing or forbidden users resolve to null; misses are cached too, and
+   * {@link userLookupForbidden} tells a forbidden one apart. Other errors propagate and are not cached.
    */
   async getUserDisplayName(userId: number): Promise<string | null> {
     const now = Date.now();
@@ -524,6 +525,7 @@ export class FreshClient {
     const endpoints: Array<[string, string]> = this.config.platform === 'freshdesk'
       ? [['agents', 'agent'], ['contacts', 'contact']] : [['agents', 'agent'], ['requesters', 'requester']];
     let name: string | null = null;
+    let forbidden = false;
     for (const [path, key] of endpoints) {
       try {
         const res = await this.client.get(`/api/v2/${path}/${userId}`);
@@ -534,6 +536,7 @@ export class FreshClient {
         break;
       } catch (err: any) {
         if (!isMissingOrForbidden(err)) throw err;
+        if (err?.response?.status === 403) forbidden = true;
       }
     }
     const stamp = Date.now();
@@ -545,8 +548,17 @@ export class FreshClient {
         this.userNames.delete(this.userNames.keys().next().value!);
       }
     }
-    this.userNames.set(userId, { name, timestamp: stamp });
+    this.userNames.set(userId, { name, forbidden: !name && forbidden, timestamp: stamp });
     return name;
+  }
+
+  /**
+   * Whether the last {@link getUserDisplayName} of this user found no name because an endpoint answered HTTP 403: the
+   * connection's agent may not read agents or requesters (on Freshservice that takes an account-level admin role).
+   * Read only to explain a header in a debug trace (Project Pitfalls §48).
+   */
+  userLookupForbidden(userId: number): boolean {
+    return this.userNames.get(userId)?.forbidden === true;
   }
 
   /**
