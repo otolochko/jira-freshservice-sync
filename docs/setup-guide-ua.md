@@ -235,6 +235,8 @@ Go to **Connections** → **Freshworks** → **Add**.
 | **Service Agent ID** | Numeric bot agent ID used as requester for tickets created from Jira when no requester is mapped | Automatically detected when saved |
 | **Time zone of dates** | Time zone in the profiles of the agents who pick dates ([details](configuration.md#time-zone-of-dates)). Set it when a rule maps dates; empty is UTC | `Europe/Copenhagen` |
 
+> On Freshservice, the API agent needs an account-level admin role to read agents and requesters. Without it, comments copied to Jira are headed `Freshworks User` instead of the author's name; everything else syncs as usual, and the debug trace names the refused lookup (HTTP 403). To leave the name out instead, remove `{{author}}` from the rule's comment header template ([details](configuration.md#comment-headers-commentheadertemplates)). Freshdesk needs no extra role.
+
 You can also create a connection through the API.
 
 ```bash
