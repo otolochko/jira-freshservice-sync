@@ -12,7 +12,7 @@ import { RecordBusyError } from './handlerSteps.js';
 import { ScheduleDeferredError } from './scheduleHelper.js';
 import { classifySyncError } from '../queue/errorClassifier.js';
 import { currentTrace, ensureTraced, type TraceErrorClassifier, type TraceMeta, type TraceSink } from '../trace/traceContext.js';
-import { mappingSignatures } from './linkSnapshots.js';
+import { mappingSignatures, withStatusMapping } from './linkSnapshots.js';
 import { syncFreshAttachmentsToJira as transferFreshAttachmentsToJira, syncJiraAttachmentsToFresh as transferJiraAttachmentsToFresh } from './attachmentSync.js';
 import { syncFreshConversationsToJira as deliverFreshConversationsToJira, syncJiraCommentsToFresh as deliverJiraCommentsToFresh } from './commentSync.js';
 import { syncJiraDescriptionImagesToFresh as embedJiraDescriptionImagesInFresh } from './descriptionImageSync.js';
@@ -217,15 +217,28 @@ export class SyncEngine {
     }
   }
 
-  /** Capture legacy link mapping baselines before changing a rule. */
+  /**
+   * Capture legacy link mapping baselines before changing a rule. Also records the status mapping (JFSHD-215) of a baseline
+   * status that has none, when the link's `@status` signature of that direction is the stored rule's: the mapping depends
+   * only on the status and the stored rows, so it is what the next run with unchanged rows would record, and an edit saved
+   * right after an upgrade re-sends only the pairs whose own mapping it changes. A link whose signature differs (a status
+   * replay already pending) keeps the earlier rule (Project Pitfalls §49).
+   */
   public initializeMappingSignatures(integrationId: string): void {
     const integration = this.db.getIntegration(integrationId);
     if (!integration) return;
+    const stored = { jira: mappingSignatures(integration, 'JIRA_TO_FRESH'), fresh: mappingSignatures(integration, 'FRESH_TO_JIRA') };
     for (const link of this.db.getSyncLinksByIntegration(integrationId)) {
-      if (link.metadata?.jiraMappingSignatures && link.metadata?.freshMappingSignatures) continue;
-      link.metadata = { ...link.metadata,
-        jiraMappingSignatures: link.metadata?.jiraMappingSignatures ?? mappingSignatures(integration, 'JIRA_TO_FRESH'),
-        freshMappingSignatures: link.metadata?.freshMappingSignatures ?? mappingSignatures(integration, 'FRESH_TO_JIRA') };
+      const metadata = link.metadata ?? {};
+      const jiraMappingSignatures = metadata.jiraMappingSignatures ?? stored.jira;
+      const freshMappingSignatures = metadata.freshMappingSignatures ?? stored.fresh;
+      const jiraSnapshot = metadata.jiraSnapshot && jiraMappingSignatures['@status'] === stored.jira['@status']
+        ? withStatusMapping('JIRA', metadata.jiraSnapshot, integration) : metadata.jiraSnapshot;
+      const freshSnapshot = metadata.freshSnapshot && freshMappingSignatures['@status'] === stored.fresh['@status']
+        ? withStatusMapping('FRESH', metadata.freshSnapshot, integration) : metadata.freshSnapshot;
+      if (metadata.jiraMappingSignatures && metadata.freshMappingSignatures && jiraSnapshot === metadata.jiraSnapshot && freshSnapshot === metadata.freshSnapshot) continue;
+      link.metadata = { ...metadata, jiraMappingSignatures, freshMappingSignatures,
+        ...(jiraSnapshot ? { jiraSnapshot } : {}), ...(freshSnapshot ? { freshSnapshot } : {}) };
       this.db.saveSyncLink(link);
     }
   }
