@@ -455,7 +455,8 @@ export class FreshClient {
     // 2. A Freshdesk company: "company_id:12345". The Freshservice listing refuses `department_id` (HTTP 400), so a
     // department is a filter expression there (below).
     const isDesk = this.config.platform === 'freshdesk';
-    if (isDesk && /^department_id:\d+$/.test(q)) throw Object.assign(new Error(FRESHDESK_NO_DEPARTMENT_QUERY), { status: 400 });
+    // Refused anywhere in a query, except inside a quoted value.
+    if (isDesk && /\bdepartment_id:/.test(q.replace(/'[^']*'/g, ''))) throw Object.assign(new Error(FRESHDESK_NO_DEPARTMENT_QUERY), { status: 400 });
     const companyId = isDesk ? q.match(/^company_id:(\d+)$/)?.[1] : undefined;
     if (companyId !== undefined) {
       if (Number(companyId) === 0) throw new Error('Invalid company ID in migration filter');

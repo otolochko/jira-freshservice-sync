@@ -69,8 +69,8 @@ Later changes closed thirteen more entries:
   the files of one note, not of the ticket: 40 MB on Freshservice, 25 MB on the tested Freshdesk account, answered
   with HTTP 400 `invalid_size` (HTTP 413 from about 100 MB on Freshdesk). The own download cap of 25 MiB is unchanged,
   so a Freshservice file of 25-40 MB is still not copied. See Project Pitfalls §44.
-- **F9** (`department_id:N` as a migration query on Freshdesk): refused with 400 before any request, typed or from a rule
-  stored with a department, and no task is created (JFSHD-196). See Project Pitfalls §43.
+- **F9** (`department_id:N` as a migration query on Freshdesk): refused with 400 before any request, alone or in a longer
+  expression, typed or from a rule stored with a department, and no task is created (JFSHD-196). See Project Pitfalls §43.
 - **F10** (`bypass_mandatory` and `resolution_notes` are Freshservice-only): the rule editor hides the bypass checkbox
   for a Freshdesk connection, a save from it sends the bypass off there, and the resolve-field placeholder suggests
   `cf_resolution` instead of `resolution_notes` (JFSHD-202). A Freshservice-only name typed into a resolve row of a

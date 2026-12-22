@@ -2817,7 +2817,7 @@ Simulates a migration query against Jira or Freshworks to preview the matched it
     ]
   }
   ```
-- **400 Bad Request**: Missing `integrationId` or `direction`, or a refused query (an invalid one, more than 300 matches on Freshdesk, or `department_id:N` there, which has no departments).
+- **400 Bad Request**: Missing `integrationId` or `direction`, or a refused query (an invalid one, more than 300 matches on Freshdesk, or a query with `department_id` there, which has no departments).
 - **404 Not Found**: Unknown integration rule.
 - **500 Internal Server Error**: API failure.
 

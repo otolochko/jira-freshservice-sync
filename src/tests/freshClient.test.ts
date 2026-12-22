@@ -217,14 +217,21 @@ test('a department query is a filter expression on Freshservice, whose ticket li
 
 test('a department query is refused on Freshdesk before any request, as a fatal validation error (JFSHD-196)', async () => {
   const { client, requests } = recordingClient('freshdesk');
-  for (const query of ['department_id:42', ' department_id:0 ']) {
+  for (const query of ['department_id:42', ' department_id:0 ', '"department_id:42"', '(department_id:42)', 'department_id:42 AND status:2', "tag:'vip' OR (status:2 AND department_id:42)"]) {
     await assert.rejects(client.filterTickets(query), (err: any) => {
-      assert.match(err.message, /^Freshdesk has no departments/);
+      assert.match(err.message, /^Freshdesk has no departments/, query);
       const classified = classifySyncError(err);
       return classified.category === 'VALIDATION' && classified.isFatal;
     });
   }
   assert.deepEqual(requests, []);
+});
+
+test('a Freshdesk query that only mentions department_id in a value or in a custom field name is sent (JFSHD-196)', async () => {
+  const { client, requests } = recordingClient('freshdesk', () => ({ data: { results: [], total: 0 } }));
+  const queries = ["tag:'department_id:42'", 'cf_department_id:42'];
+  for (const query of queries) await client.filterTickets(query);
+  assert.deepEqual(requests.map(request => request.params.query), queries.map(query => `"${query}"`));
 });
 
 test('a company query lists the tickets of that company on Freshdesk, 100 per page; Freshservice treats it as a filter expression', async () => {

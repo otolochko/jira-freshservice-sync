@@ -3779,10 +3779,10 @@ The 2026-12-14 audit of the differences is docs/freshdesk-parity-audit.md.
   types include it, in the catalogue's spelling, because Freshdesk types are the account's own.
 - **Rule (client):** `FreshClient.createTask`, `updateTask` and `getTasks` throw status 400 on Freshdesk before any
   request, and the client never adds a rule's workspace to a request there (`workspaceParam`, §45; a field mapping
-  into `workspace_id` is still sent, see the known remainders below). `filterTickets` refuses `department_id:N` there in
-  the same way (JFSHD-196), so a dry run or a start of a migration answers 400 and creates no task. This is the only
-  runtime guard: the engine, manual link, link reconcile and polling have no platform check of their own, and none should
-  be added beside it.
+  into `workspace_id` is still sent, see the known remainders below). `filterTickets` refuses a query with `department_id`
+  there in the same way, alone or in a longer expression (JFSHD-196), so a dry run or a start of a migration answers 400
+  and creates no task. This is the only runtime guard: the engine, manual link, link reconcile and polling have no
+  platform check of their own, and none should be added beside it.
 - **Rule (connection):** the create and update schemas of a Freshworks connection (`platformMatchesDomain` in
   `api.ts`) accept a `*.freshdesk.com` domain only with platform `freshdesk` and a `*.freshservice.com` domain only
   with `freshservice`. An omitted platform is `freshservice`, so it is refused for a Freshdesk domain. Stored
