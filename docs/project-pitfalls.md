@@ -618,11 +618,9 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
     until the direction is switched back); the source record deleted while the recovery is pending; a follow-up
     that keeps failing permanently (for example Jira answers 400); an *unlinked* started creation whose source
     leaves the `newItems` scope between the lost POST and the retry (filtered before `createWithRecovery`, so
-    the intent stays unresolved and the created record unlinked); the "awaiting ... creation recovery" throw
-    runs before the schedule check, so an opposite-side job fails after hours instead of being deferred; a
-    follow-up that clears the flag through conflict suppression writes no log entry. The rule preview
-    (`rulePreview.ts`) does not model creation recovery at all (neither this bypass nor the "awaiting" throw),
-    so for a pending pair it can report a filter `SKIP` for a run that writes.
+    the intent stays unresolved and the created record unlinked); a follow-up that clears the flag through conflict
+    suppression writes no log entry. The rule preview (`rulePreview.ts`) does not model creation recovery at all (neither
+    this bypass nor the "awaiting" throw), so for a pending pair it can report a filter `SKIP` for a run that writes.
 
 ## 6. SSRF and unverified inline image URLs
 
@@ -3363,6 +3361,16 @@ monitoring and Poll Now. Configuration: docs/configuration.md §3.12; evaluation
   - **Why:** a second copy drifts on exactly the cases that are hard to see (DST days, overnight windows before a
     non-working day, holidays in another zone than the browser's), and the preview then says Active while the server
     defers, or the reverse.
+- **Rule (the schedule comes before the recovery errors, JFSHD-207):** both handlers call `assertWithinSchedule` before
+  they throw "awaiting … recovery" for a linked pair whose other direction has to finish first (`pendingCreationRecovery`,
+  `pendingJiraDescription`). A new error of that kind goes after the schedule check too.
+  - **Why:** the recovery that would clear the flag waits for the schedule as well, so outside it the job can only fail. A
+    job still queued or retrying when the window closed (polling queues none outside it) took the retry path, ended
+    `FAILED` after about eight minutes and raised failure alerts, although nothing was wrong. A manual push and a
+    historical migration bypass the schedule and still meet these errors; an explicit resume (`resumeCreationRecovery`)
+    bypasses both.
+  - **Check:** `src/tests/recoveryFollowupFilters.test.ts` (the three flags with a closed schedule: deferred with
+    `scheduled_by` `SCHEDULE`, no attempt, alert or `FAILED` entry; a manual push still throws; a resume still completes).
 - **Rule (local wall clock, the instant's own day):** the day, the holiday (`YYYY-MM-DD`) and the time of day are read
   in the rule's zone (`localTime` through `Intl.DateTimeFormat`, no extra dependency). The day of the instant decides:
   an overnight window stops at midnight before a non-working day or holiday, and its after-midnight part runs on a
@@ -4080,10 +4088,7 @@ real error and the earliest time the worker may claim it. Before, a deferral wro
   - A disabled rule's job shows no schedule hold: the handler skips it before the schedule, so it completes without
     syncing when claimed, after the connection and rate-limit gates. Other skips the handler makes before the schedule
     (a direction, project or issue type the rule does not sync, an ignored record, a record linked under another rule)
-    still show the schedule hold, and the job completes when it is claimed. A linked pair that waits for the other
-    direction's creation or description recovery throws its "awaiting … recovery" error before the schedule check too,
-    so it takes the retry path (and can end `FAILED`) while the Queue shows the schedule hold; that order is the
-    handler's, not this page's (JFSHD-207).
+    still show the schedule hold, and the job completes when it is claimed.
   - A connection whose stored configuration parses but cannot build a client (a hand-edited row without `baseUrl` or
     `domain`, or an invalid `cloudId`) shows no `CONNECTION` hold: `ruleConnectionProblem` names only missing and
     unreadable connections, and the worker sends any other client error down the retry path, so it shows as the job's
