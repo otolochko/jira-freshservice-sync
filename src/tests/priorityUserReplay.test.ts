@@ -494,6 +494,40 @@ test('r4: mappings recorded under rows that were rolled back before this side ra
   }
 });
 
+test('r5: a value that changed while a field mapping drove the Jira field does not keep the mapping recorded for the earlier value', async () => {
+  const HIGH: PriorityMappingItem = { jiraPriority: 'High', freshPriority: 3 };
+  const HIGHEST: PriorityMappingItem = { jiraPriority: 'Highest', freshPriority: 4 };
+  const users = (...userMappings: UserSyncConfig['userMappings']): UserSyncConfig => ({ autoMapByEmail: false, userMappings, fallbackJiraAccountId: 'acc-B' });
+  const cases = [
+    { what: 'rows for the new values, an unrelated edit', rows: [HIGH, HIGHEST], userMappings: [userA(), userB()],
+      edit: { priorityMappings: [HIGH, HIGHEST, LOWEST], userSync: users(userA(), userB(), { jiraAccountId: 'acc-Z', freshUserId: 77 }) } },
+    { what: 'no rows for the new values, then rows equal to the guess and the fallback user', rows: [HIGH], userMappings: [userA()],
+      edit: { priorityMappings: [HIGH, HIGHEST], userSync: users(userA(), userB()) } }
+  ];
+  for (const { what, rows, userMappings, edit } of cases) for (const order of ORDERS) {
+    const h = await pair({ priority: 'High', assignee: 'acc-A', rows, userSync: users(...userMappings) });
+    try {
+      // Severity and owner drive the Jira fields, so a change of the ticket's own priority and agent is not sent.
+      h.edit({ fieldMappings: [
+        { jiraField: 'priority', freshField: 'custom_fields.sev', direction: 'FRESH_TO_JIRA' },
+        { jiraField: 'assignee', freshField: 'custom_fields.owner', direction: 'FRESH_TO_JIRA' }
+      ] as IntegrationRule['fieldMappings'] });
+      await h.round(order);
+      h.s.ticket = { ...h.s.ticket, priority: 4 };
+      h.setResponder(99);
+      h.clear();
+      await h.fromFresh();
+      assert.deepEqual(h.writes(), NOTHING, `${what}: the ticket's own values are not sent`);
+      assert.deepEqual(recorded(h).fresh, [{ of: 4, to: 'Highest' }, { of: 99, to: 'acc-B' }], what);
+
+      h.edit({ fieldMappings: [], ...edit });
+      await h.round(order);
+      assert.deepEqual(h.writes(), NOTHING, `${what}, ${order}`);
+      assert.deepEqual(h.state(), { priority: ['High', 4], assignee: ['acc-A', 99] }, `${what}, ${order}`);
+    } finally { h.s.db.close(); }
+  }
+});
+
 // --- Links saved before the mappings were recorded ---
 
 /** Removes both recorded mappings from both stored snapshots, as an earlier version saved them. */
