@@ -392,6 +392,113 @@ test('dashboard smoke without a token (ALLOW_INSECURE_LOCAL) over the seeded dat
     await expectClosed(wizard, 'new rule editor');
   });
 
+  await smoke.step(t, 'the rule editor warning summary: by keyboard and mouse it leads to the row or control at fault, also on a phone', async () => {
+    const wizard = d.dialog('wizard-dialog');
+    const stages = wizard.getByRole('button', { name: /^\d+\.\s/ });
+    const counter = wizard.locator('[popovertarget="wizard-warnings"]');
+    const summary = wizard.getByRole('dialog', { name: 'Warnings' });
+    const row = wizard.locator('#wizard-status-row-2');
+    const name = wizard.locator('input').first();
+
+    const count = async () => Number(/^(\d+) warnings?$/.exec((await counter.innerText()).trim())?.[1] ?? 0);
+    const goTo = (text: string | RegExp) => summary.getByRole('button').filter({ hasText: text });
+    /** The stage is shown, the summary is closed and the element has the focus, with a ring, inside the viewport. */
+    async function arrived(stage: string, id: string): Promise<void> {
+      await wizard.locator('[aria-current="step"]').filter({ hasText: stage }).waitFor();
+      await summary.waitFor({ state: 'hidden' });
+      await until(() => page.locator(`#${id}`).evaluate(el => el === el.ownerDocument.activeElement), `the focus on #${id}`);
+      assert.ok(await page.locator(`#${id}`).evaluate(el => el.matches(':focus-visible')), `#${id} shows its focus ring`);
+      const box = (await page.locator(`#${id}`).boundingBox())!;
+      const viewport = page.viewportSize()!;
+      assert.ok(box.y >= 0 && box.y + box.height <= viewport.height, `#${id} is inside the viewport: ${JSON.stringify(box)}`);
+    }
+
+    await d.gotoTab('Sync rules');
+    await main.locator('ul[aria-label="Integration rules"] > li').filter({ hasText: 'Service desk incidents' })
+      .getByRole('button', { name: exactName('Edit') }).click();
+    await expectOpen(wizard, 'rule editor');
+    await smoke.settle();
+    await name.fill('Summary smoke');
+
+    // A second "To Do" row in the status matrix is never used.
+    await stages.filter({ hasText: 'Status matrix' }).click();
+    const before = await count();
+    await wizard.getByRole('button', { name: exactName('Add Row') }).filter({ visible: true }).first().click();
+    await row.locator('select').first().selectOption('To Do');
+    await until(async () => (await count()) === before + 1, 'one warning more');
+    await stages.filter({ hasText: 'General' }).click();
+
+    // Keyboard: Enter opens the summary; Esc closes only it and returns to its button.
+    await counter.focus();
+    await page.keyboard.press('Enter');
+    await summary.waitFor();
+    await page.keyboard.press('Escape');
+    await summary.waitFor({ state: 'hidden' });
+    assert.ok(await wizard.isVisible(), 'the editor stays open');
+    assert.equal(await d.confirm.isVisible(), false, 'Esc on the summary does not close the edited rule');
+    assert.ok(await counter.evaluate(el => el === el.ownerDocument.activeElement), 'the focus is back on the counter');
+    // Enter, Tab and Enter: the first warning is the duplicated row.
+    await page.keyboard.press('Enter');
+    await summary.waitFor();
+    await page.keyboard.press('Tab');
+    assert.match(await page.locator(':focus').innerText(), /Status row 3 \(To Do ⟷ 2\)/);
+    await page.keyboard.press('Enter');
+    await arrived('Status matrix', 'wizard-status-row-2');
+
+    // The labels filter sits in a section of the Features stage that is collapsed; a mouse click opens it.
+    await stages.filter({ hasText: 'Features' }).click();
+    const formatting = wizard.locator('details').filter({ has: page.locator('#wizard-label-tag-filter-mode') });
+    await formatting.locator('summary').click();
+    await wizard.locator('#wizard-label-tag-filter-mode').selectOption('DENY');
+    await formatting.locator('summary').click();
+    assert.equal(await formatting.getAttribute('open'), null, 'the section is collapsed');
+    await stages.filter({ hasText: 'General' }).click();
+    await counter.click();
+    await goTo('Labels ⟷ tags filter').click();
+    await arrived('Features', 'wizard-label-tag-filter-mode');
+    assert.notEqual(await formatting.getAttribute('open'), null, 'the section was opened');
+
+    // A mouse click also leads to a row, with a visible ring.
+    await stages.filter({ hasText: 'General' }).click();
+    await counter.click();
+    await goTo('Status row 3').click();
+    await arrived('Status matrix', 'wizard-status-row-2');
+    await stages.filter({ hasText: 'General' }).click();
+    assert.equal(await name.inputValue(), 'Summary smoke', 'the unsaved name is kept');
+
+    try {
+      await page.setViewportSize({ width: 390, height: 844 });
+      await smoke.settle();
+      const save = (await wizard.getByRole('button', { name: /^Save/ }).boundingBox())!;
+      const editor = (await wizard.locator(':scope > div').first().boundingBox())!;
+      assert.ok(save.x + save.width <= editor.x + editor.width, `Save is inside the editor: ${JSON.stringify([save, editor])}`);
+      await counter.click();
+      await summary.waitFor();
+      await smoke.settle();
+      const box = (await summary.boundingBox())!;
+      assert.ok(box.x >= 0 && box.y >= 0 && box.x + box.width <= 390 && box.y + box.height <= 844, `the summary fits: ${JSON.stringify(box)}`);
+      assert.ok(await d.onTop(summary), 'the summary is above the editor');
+      await goTo('Status row 3').click();
+      await arrived('Status matrix', 'wizard-status-row-2');
+    } finally {
+      await page.setViewportSize({ width: 1280, height: 900 });
+    }
+
+    const withDuplicate = await count();
+    await row.getByRole('button', { name: 'Remove status mapping row' }).click();
+    await until(async () => (await count()) === withDuplicate - 1, 'one warning less');
+    await counter.click();
+    await summary.waitFor();
+    assert.equal(await goTo('Status row 3').count(), 0, 'the removed row is no longer listed');
+    await page.keyboard.press('Escape');
+    await summary.waitFor({ state: 'hidden' });
+
+    await wizard.getByRole('button', { name: 'Close wizard' }).click();
+    await expectOpen(d.confirm, 'Discard unsaved changes question');
+    await d.confirm.getByRole('button', { name: exactName('Discard changes') }).click();
+    await expectClosed(wizard, 'edited rule editor');
+  });
+
   await smoke.step(t, 'Sync rules map: lines, selection, shared nodes, keyboard, zoom, table, filters shared with the list, and no request of its own', async () => {
     const view = main.getByRole('radiogroup', { name: 'Sync rules view' });
     const map = main.locator('section[aria-labelledby="topology-heading"]');

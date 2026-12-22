@@ -2834,7 +2834,7 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
 
 - **Rule:** the rule editor's pre-save warnings come from one pure function, `collectWizardWarnings`
   (`src/web/wizardWarnings.ts`, JFSHD-120), shown at the top of the Features, Statuses, Priorities and Fields stages and
-  counted in the footer. They only inform: Save is never blocked or confirmed. Each check restates a runtime rule, so a change to
+  in the summary behind the footer's counter (JFSHD-174). They only inform: Save is never blocked or confirmed. Each check restates a runtime rule, so a change to
   that rule updates the module in the same change:
   - **Field types** (§9, `shapeJiraFieldValue` in `jiraFieldShaping.ts`): a mapping that writes Freshworks → Jira (rule
     and mapping not Jira → Freshworks only, not off on both create and update) into a Jira field the engine writes only in
@@ -2917,6 +2917,19 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
     product lacks (`urgency` or `department_id` on Freshdesk, `product_id` on Freshservice) gets only this warning, not
     the option-row ones above. Nothing is shown while the connection's platform is unknown. The module imports
     `classifyFreshField` instead of copying it.
+- **Rule (a warning names its element):** the summary has no checks or texts of its own: `collectWizardWarnings` returns
+  `subject`, `summary` and `focusId` next to the full `message`, from the same row index. `focusId` is an `id` in
+  `public/index.html` inside the warning's stage that can take the focus: a control, or a row or group with
+  `tabindex="-1"` (`wizard-status-row-N`, `wizard-priority-row-N`, `wizard-field-row-N`, `wizard-resolve-field-N`,
+  `wizard-label-tag-filter-mode`, `wizard-status-mappings`, `wizard-field-mappings`). A new warning sets all three, and a
+  row whose markup moves keeps its id. `openWizardWarning` closes the popover before it focuses, because closing gives
+  the focus back to the counter, and never loads, edits or saves.
+  It focuses in an animation frame after `$nextTick`: Alpine's `x-show` opens the stage in one, and on a busy machine
+  `$nextTick` alone ran first, so the focus was lost on an element still hidden.
+  - **Why:** the ids are positions, so a warning kept from before a row was removed or moved would lead to another row; the
+    list is computed again from the form on every change instead of being stored.
+  - **Check:** `src/tests/dashboardWarningSummary.test.ts` (every kind of warning, its id in the markup of its stage, rows
+    removed and swapped), and the summary step of `src/tests/browser/dashboardSmoke.test.ts` (keyboard, mouse, 390 px).
 - **Rule (form field names are not ticket keys):** the Freshworks form field catalogue names some built-in fields
   differently from the ticket (`group` → `group_id`, `department`, `agent`, `requester`, `ticket_type`, `company`,
   `product`). The editor turns them into ticket keys with `freshTicketKey` (`src/web/parts/wizard/catalogues.ts`) for
