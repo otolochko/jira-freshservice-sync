@@ -4998,7 +4998,7 @@
             <div class="flex items-center justify-between gap-4">
               <div>
                 <h3 class="text-xs font-semibold  text-slate-400">Fields on resolve / close</h3>
-                <p class="text-[11px] text-slate-500" x-text="'Sent to ' + wizardFreshName + ' together with the status when a Jira change moves the ticket to Resolved or Closed. Fixed text; {{jiraKey}} inserts the issue key. A field that already has a value is left alone.'"></p>
+                <p class="text-[11px] text-slate-500" x-text="'Sent to ' + wizardFreshName + ' when a Jira change moves the ticket to Resolved or Closed, and with later updates from Jira while it stays there. Fixed text; {{jiraKey}} inserts the issue key. A field that already has a value is left alone.'"></p>
               </div>
               <button 
                 @click="addFreshResolveFieldRow()"
@@ -5045,7 +5045,7 @@
               <input type="checkbox" x-model="wizardForm.freshBypassMandatoryOnResolve" class="mt-0.5 rounded bg-slate-900 border-slate-700 text-blue-600 focus:ring-0">
               <div>
                 <span class="block text-xs font-semibold text-fg">Bypass mandatory fields</span>
-                <span class="block text-[11px] text-slate-400 mt-0.5">Freshservice only; requires an admin API key. Skips mandatory fields and business rules on the update that resolves or closes the ticket.</span>
+                <span class="block text-[11px] text-slate-400 mt-0.5">Freshservice only; requires an admin API key. Skips mandatory fields and business rules on the update that resolves or closes the ticket and on later updates from Jira while it stays there.</span>
               </div>
             </label>
           </div>

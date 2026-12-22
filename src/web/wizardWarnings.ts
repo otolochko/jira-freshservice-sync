@@ -393,7 +393,7 @@ export function collectWizardWarnings(rule: WarningRule, jiraFields: WarningJira
   if (direction !== 'FRESH_TO_JIRA') {
     for (const row of rule.freshResolveFields || []) {
       if (!keyMissingOnProduct(row.field, freshPlatform)) continue;
-      warnings.push({ stage: 'statuses', message: `Fields on resolve / close: ${String(row.field).trim()} is not a ${product} ticket field (only ${other} has it), so ${product} refuses the update that resolves or closes the ticket (HTTP 400). Use a custom field${freshPlatform === 'freshdesk' ? ' such as cf_resolution' : ''}.` });
+      warnings.push({ stage: 'statuses', message: `Fields on resolve / close: ${String(row.field).trim()} is not a ${product} ticket field (only ${other} has it), so ${product} refuses the update that resolves or closes the ticket and later updates of it (HTTP 400). Use a custom field${freshPlatform === 'freshdesk' ? ' such as cf_resolution' : ''}.` });
     }
   }
   return warnings;

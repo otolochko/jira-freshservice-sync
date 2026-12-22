@@ -2597,9 +2597,9 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
   part of a rule would skip the editor's validation and overwrite fields another tab changed.
 - **Known remainders:** the stored text does not say which provider answered a 401/403 (the error's `connectionId` is
   not persisted), so outside polling items (whose polled side is known) the hint names both and its button opens the
-  Jira connection; it does not say whether the rejected Freshworks update resolved or closed the ticket, so the resolve
-  hint starts with "If this happened when the ticket was resolved or closed" and may show for a mandatory field on
-  another update. The Freshworks `missing_field` and gateway 401 bodies are inferred, not taken from a live account
+  Jira connection; it does not say whether the ticket of the rejected Freshworks update is, or was being, resolved or closed (§51), so the
+  resolve hint starts with "If the ticket is Resolved or Closed, or this update moved it there" and may show for a
+  mandatory field of an open ticket. The Freshworks `missing_field` and gateway 401 bodies are inferred, not taken from a live account
   (verify with `npm run test:live:sandbox`). The dashboard's recent activity and health problems
   show no hints. A sub-task transition that is not available fails with the same `No Jira transition to status …`
   text, so the transition hint shows for it too; its wording therefore says that paths do not apply to sub-tasks.
@@ -4458,3 +4458,35 @@ docs/database.md (the trace file); behaviour: docs/sync-engine.md (Debug traces)
   - The rule preview (§10) still shows a status that a forced sync would not write while the marker holds it; this is
     deliberately not mirrored (§10).
   - Sub-task transitions (`subtaskSync.ts`) still fail the run with `No Jira transition to status …` (§29).
+
+## 51. Freshservice checks its business rules on every update of a resolved or closed ticket
+
+- **Rule:** the rule's resolve settings (`freshResolveFields`, `freshBypassMandatoryOnResolve`) apply to a Jira →
+  Freshworks field update that leaves the ticket Resolved (4) or Closed (5), decided by `leavesFreshTicketClosed`
+  (`freshResolveFields.ts`): the update sets that status, or it sets none and the ticket is there now. An update that sets
+  another status reopens the ticket and gets neither. Do not test only the status in the payload.
+- **Rule:** the ticket's status comes from a read of the ticket, never from the link's baseline, which is behind while a
+  Freshworks change is not synced yet. The ticket is read for this only when the rule has one of the settings, the update
+  sets no status and the run has not read it (`targetFreshTicket`).
+- **Rule:** the settings only accompany an update that already writes something. A run with nothing to write stays without
+  a write, so a sweep never fills the note of a closed ticket on its own.
+- **Rule:** only `4` and `5` count, as on the closing update; a custom code in `freshClosedStatuses` only places the pair
+  in a sweep group (§12).
+- **Why:** checked on the Freshservice sandbox on 2026-12-21 (JFSHD-218) with a business rule that requires a resolution
+  note in `4` and `5`: `{ subject }` for such a ticket without a note is answered 400 `business_rules`, the same request
+  with `resolution_notes` or with `bypass_mandatory=true` is accepted, and once the ticket holds a note `{ subject }` alone
+  is accepted. `GET /tickets/:id` returns `resolution_notes` (`null` when empty), so an agent's text is seen and kept.
+  Before, every Jira edit after the ticket was closed, and Resync of a pair whose closed ticket is held (§50), failed.
+- **Known remainders:**
+  - Best-effort ticket writes outside the field update send neither setting: the images embedded in a description
+    (`descriptionImageSync.ts`), the creation marker cleanup and the ID and link fields (`handlerSteps.ts`), and the Jira
+    key a Freshworks → Jira run writes into the ticket (`freshToJira.ts`). For a closed ticket that lacks the required
+    field they are refused and logged as a warning, never as a failed job. Once the ticket holds the field, the Jira key
+    is written by a later run; the marker cleanup (a 400 is final) and the link field (written once, when the pair is
+    linked) are not tried again.
+  - A field mapping wins over the fixed text also when its value is empty: a forced run (Resync) that maps an empty Jira
+    field into the required field sends it empty, and Freshservice refuses the update. The closing update always did so.
+  - The rule preview (§10) lists no resolve fields, for a closing update either.
+- **Check:** `src/tests/freshResolveFields.test.ts` (4 and 5, with and without resolve fields and bypass, Freshdesk, a
+  reopening update, nothing to write, a label merge that changes nothing, only the issue key field) and `src/tests/unmappedStatusSkip.test.ts` (Resync of a held Closed ticket against a
+  fake that enforces the business rule).

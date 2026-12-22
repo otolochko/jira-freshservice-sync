@@ -125,7 +125,7 @@ export interface SubtaskSyncConfig {
   direction?: SyncDirection;
 }
 
-/** A Freshworks field and the fixed text written to it when a ticket is resolved or closed. */
+/** A Freshworks field and the fixed text written to it when a ticket is resolved or closed, or updated while it is. */
 export interface FreshResolveField {
   /** Freshworks field name, classified like a field-mapping target (`resolution_notes`, `custom_fields.x`). */
   field: string;
@@ -237,8 +237,8 @@ export interface IntegrationRule {
   jiraCustomFieldForTicketId?: string; // e.g. customfield_10185
   freshCustomFieldForIssueKey?: string; // e.g. thirdparty_ticket_id
 
-  // Jira -> Freshworks updates that move a ticket to Resolved (4) or Closed (5)
-  freshResolveFields?: FreshResolveField[]; // Sent with that status; never overwrites a value already in the ticket
+  // Jira -> Freshworks updates that move a ticket to Resolved (4) or Closed (5), or change one that stays there
+  freshResolveFields?: FreshResolveField[]; // Sent with that update; never overwrites a value already in the ticket
   freshBypassMandatoryOnResolve?: boolean; // Freshservice only: send bypass_mandatory=true (admin API key)
 
   // Freshworks -> Jira status transitions

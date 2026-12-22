@@ -4,9 +4,9 @@ import { AppDatabase } from '../db/database.js';
 import { SyncEngine } from '../services/sync/syncEngine.js';
 import { FreshClient } from '../services/freshservice/freshClient.js';
 import { saveConnectedIntegration } from './helpers/connections.js';
-import { addFreshResolveFields, closesFreshTicket } from '../services/sync/freshResolveFields.js';
+import { addFreshResolveFields, closesFreshTicket, leavesFreshTicketClosed } from '../services/sync/freshResolveFields.js';
 
-/** Fields a rule adds when Jira moves a ticket to Resolved/Closed: helper, Jira→Fresh handler and client. */
+/** Fields a rule adds when Jira moves a ticket to Resolved/Closed or updates one that is there: helper, Jira→Fresh handler and client. */
 
 // ---- helper ----
 
@@ -18,6 +18,19 @@ test('closesFreshTicket is true only for status 4 or 5, also as a string or labe
   assert.equal(closesFreshTicket({ status: 2 }), false);
   assert.equal(closesFreshTicket({ status: 3 }), false);
   assert.equal(closesFreshTicket({}), false);
+});
+
+test('leavesFreshTicketClosed: the status of the update decides, without a read; an update without one takes the status of the ticket (JFSHD-218)', async () => {
+  let reads = 0;
+  const ticketIn = (status: unknown) => async () => { reads++; return { status } as any; };
+  assert.equal(await leavesFreshTicketClosed({ status: 4 }, ticketIn(2)), true);
+  assert.equal(await leavesFreshTicketClosed({ status: 3 }, ticketIn(4)), false, 'the update reopens the ticket');
+  assert.equal(reads, 0);
+  assert.equal(await leavesFreshTicketClosed({}, ticketIn(4)), true);
+  assert.equal(await leavesFreshTicketClosed({}, ticketIn(5)), true);
+  assert.equal(await leavesFreshTicketClosed({}, ticketIn(2)), false);
+  assert.equal(await leavesFreshTicketClosed({}, ticketIn(6)), false);
+  assert.equal(reads, 4);
 });
 
 test('addFreshResolveFields substitutes {{jiraKey}} everywhere and returns the added names', () => {
@@ -91,9 +104,9 @@ function fixture(t: TestContext, over: any = {}, ticketOver: any = {}, timedDate
   };
   const engine: any = new SyncEngine(db, { sendFailureAlert: async () => {} } as any);
   engine.getClients = () => ({ jiraClient: jira, freshClient: fresh, ...ids });
-  const run = (status: string) => engine.handleJiraEvent({ triggerSource: 'POLLING', issue: { id: '1', key: 'P-1', fields: { project: { key: 'P' }, issuetype: { name: 'Task' }, summary: 'subject',
-    description: null, assignee: null, status: { name: status }, priority: { name: 'Medium' } } } });
-  return { calls, run, timedDateReads, getTicketCalls: () => getTicketCalls };
+  const run = (status: string, fields: any = {}) => engine.handleJiraEvent({ triggerSource: 'POLLING', issue: { id: '1', key: 'P-1', fields: { project: { key: 'P' }, issuetype: { name: 'Task' }, summary: 'subject',
+    description: null, assignee: null, status: { name: status }, priority: { name: 'Medium' }, ...fields } } });
+  return { calls, run, timedDateReads, getTicketCalls: () => getTicketCalls, engine, jira, ids };
 }
 
 const resolveFields = [{ field: 'resolution_notes', value: 'Resolved from Jira {{jiraKey}}' }];
@@ -150,6 +163,87 @@ test('handler: the bypass switch adds { bypassMandatory: true } only to the clos
   const off = fixture(t, { freshBypassMandatoryOnResolve: false, freshResolveFields: resolveFields });
   await off.run('Done');
   assert.equal(off.calls[0].args.length, 2);
+});
+
+// ---- handler: an update of a ticket that already is Resolved or Closed (JFSHD-218) ----
+
+/** A Jira edit that changes the summary and leaves the status (`Open`, as in the baseline) alone. */
+const renamed = { summary: 'renamed' };
+
+for (const status of [4, 5]) {
+  test(`handler: an update of other fields of a ticket in ${status} sends the resolve field the ticket lacks, with one read`, async t => {
+    const f = fixture(t, { freshResolveFields: resolveFields }, { status });
+    await f.run('Open', renamed);
+    assert.deepEqual(f.calls.map(c => c.payload), [{ subject: 'renamed', resolution_notes: 'Resolved from Jira P-1' }]);
+    assert.equal(f.calls[0].args.length, 2, 'no bypass unless the rule has it');
+    assert.equal(f.getTicketCalls(), 1);
+  });
+
+  test(`handler: an update of a ticket in ${status} keeps the resolution notes it has`, async t => {
+    const f = fixture(t, { freshResolveFields: resolveFields }, { status, resolution_notes: 'agent text' });
+    await f.run('Open', renamed);
+    assert.deepEqual(f.calls.map(c => c.payload), [{ subject: 'renamed' }]);
+  });
+
+  test(`handler: an update of a ticket in ${status} bypasses mandatory fields when the rule does, also without resolve fields`, async t => {
+    const f = fixture(t, { freshBypassMandatoryOnResolve: true }, { status });
+    await f.run('Open', renamed);
+    assert.deepEqual(f.calls.map(c => c.payload), [{ subject: 'renamed' }]);
+    assert.deepEqual(f.calls[0].args[2], { bypassMandatory: true });
+  });
+}
+
+test('handler: an update of a ticket that is not Resolved or Closed stays as it is, also in a custom closed status', async t => {
+  for (const status of [2, 6]) {
+    const f = fixture(t, { freshResolveFields: resolveFields, freshBypassMandatoryOnResolve: true, freshClosedStatuses: [6] }, { status });
+    await f.run('Open', renamed);
+    assert.deepEqual(f.calls.map(c => c.payload), [{ subject: 'renamed' }], String(status));
+    assert.equal(f.calls[0].args.length, 2, String(status));
+  }
+});
+
+test('handler: an update that reopens a resolved ticket adds nothing and reads nothing', async t => {
+  const f = fixture(t, { freshResolveFields: resolveFields, freshBypassMandatoryOnResolve: true }, { status: 4 });
+  await f.run('Working', renamed);
+  assert.deepEqual(f.calls.map(c => c.payload), [{ subject: 'renamed', status: 3 }]);
+  assert.equal(f.calls[0].args.length, 2);
+  assert.equal(f.getTicketCalls(), 0);
+});
+
+test('handler: a run with nothing to write sends no resolve field on its own and reads nothing', async t => {
+  const f = fixture(t, { freshResolveFields: resolveFields, freshBypassMandatoryOnResolve: true }, { status: 4 });
+  await f.run('Open');
+  assert.deepEqual(f.calls, []);
+  assert.equal(f.getTicketCalls(), 0);
+});
+
+test('handler: a label edit whose merge leaves the tags of a closed ticket as they are sends nothing', async t => {
+  const f = fixture(t, { freshResolveFields: resolveFields, fieldMappings: [{ jiraField: 'labels', freshField: 'tags', direction: 'BIDIRECTIONAL' }] }, { status: 5, tags: ['vip'] });
+  await f.run('Open', { labels: ['vip'] });
+  assert.deepEqual(f.calls, []);
+});
+
+test('handler: the issue key field as the only write to a closed ticket gets the resolve field too', async t => {
+  const f = fixture(t, { freshResolveFields: resolveFields, freshCustomFieldForIssueKey: 'cf_key' }, { status: 5, custom_fields: {} });
+  await f.run('Open');
+  assert.deepEqual(f.calls.map(c => c.payload), [{ customFields: { cf_key: 'P-1' }, resolution_notes: 'Resolved from Jira P-1' }]);
+});
+
+test('handler: a rule without resolve fields or bypass updates a resolved ticket as before, with no extra read', async t => {
+  const f = fixture(t, {}, { status: 4 });
+  await f.run('Open', renamed);
+  assert.deepEqual(f.calls.map(c => c.payload), [{ subject: 'renamed' }]);
+  assert.equal(f.calls[0].args.length, 2);
+  assert.equal(f.getTicketCalls(), 0);
+});
+
+test('handler on Freshdesk: an update of a closed ticket sends the custom resolve field, and a stored bypass is not sent', async t => {
+  const f = fixture(t, { freshResolveFields: [{ field: 'cf_resolution', value: 'Done in {{jiraKey}}' }], freshBypassMandatoryOnResolve: true });
+  const { client, puts } = clientWith('freshdesk');
+  (client as any).client.get = async () => ({ data: { id: 1, subject: 'subject', description: '<p>body</p>', status: 5, priority: 2, responder_id: null, custom_fields: { cf_resolution: null } } });
+  f.engine.getClients = () => ({ jiraClient: f.jira, freshClient: client, ...f.ids });
+  await f.run('Open', renamed);
+  assert.deepEqual(puts, [['/api/v2/tickets/1', { subject: 'renamed', custom_fields: { cf_resolution: 'Done in P-1' } }]]);
 });
 
 // ---- client ----

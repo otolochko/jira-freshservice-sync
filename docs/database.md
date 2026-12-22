@@ -83,7 +83,7 @@ erDiagram
         INTEGER technical_signatures_enabled "Flag: 1 adds technical signatures to new synced comments"
         TEXT jira_unflagged_comment_visibility "INTERNAL | PUBLIC for unflagged Jira comments"
         TEXT fresh_resolve_fields "JSON array of FreshResolveField"
-        INTEGER fresh_bypass_mandatory_on_resolve "Flag: 1 sends bypass_mandatory=true on resolve"
+        INTEGER fresh_bypass_mandatory_on_resolve "Flag: 1 sends bypass_mandatory=true on resolve and on later updates while closed"
         TEXT jira_transition_fields "JSON array of JiraTransitionField"
         TEXT jira_transition_paths "JSON array of JiraTransitionPath"
         TEXT fresh_closed_statuses "JSON array of custom closed Freshworks codes"
@@ -388,7 +388,7 @@ Databases created before the removal of the cosmetic rule group label keep an un
 | `trigger_filters` | `TEXT` | `NULL` | `'{"jiraFilters":[],"freshFilters":[]}'` | JSON serialized [`TriggerFiltersConfig`](../src/types/index.ts) evaluating criteria before triggering sync. |
 | `jira_custom_field_for_ticket_id` | `TEXT` | `NULL` | `NULL` | Jira custom field key storing the Freshworks Ticket ID (e.g. `'customfield_10185'`). |
 | `fresh_custom_field_for_issue_key`| `TEXT` | `NULL` | `NULL` | Freshworks custom field key storing the Jira Issue Key (e.g. `'thirdparty_ticket_id'`). |
-| `fresh_resolve_fields` | `TEXT` | `NULL` | `'[]'` | JSON array of [`FreshResolveField`](../src/types/index.ts): fields sent with status 4/5 on a Jira → Freshworks update. |
+| `fresh_resolve_fields` | `TEXT` | `NULL` | `'[]'` | JSON array of [`FreshResolveField`](../src/types/index.ts): fields sent with a Jira → Freshworks update that sets status 4/5 or changes a ticket that stays in 4/5. |
 | `fresh_bypass_mandatory_on_resolve` | `INTEGER` | `NOT NULL` | `0` | Boolean flag (`1`/`0`) sending `bypass_mandatory=true` on that update (Freshservice only). |
 | `jira_transition_fields` | `TEXT` | `NULL` (added via `ensureColumn`) | `'[]'` | JSON array of [`JiraTransitionField`](../src/types/index.ts): fields sent with the Jira transition into a status on Freshworks → Jira updates and creations. `NULL` or empty reads as `[]`. |
 | `jira_transition_paths` | `TEXT` | `NULL` (added via `ensureColumn`) | `'[]'` | JSON array of [`JiraTransitionPath`](../src/types/index.ts): intermediate statuses walked when the workflow has no direct transition. `NULL` or empty reads as `[]`. |
@@ -1050,8 +1050,8 @@ export interface IntegrationRule {
   jiraCustomFieldForTicketId?: string; // e.g. customfield_10185
   freshCustomFieldForIssueKey?: string; // e.g. thirdparty_ticket_id
 
-  // Jira -> Freshworks updates that move a ticket to Resolved (4) or Closed (5)
-  freshResolveFields?: FreshResolveField[]; // Sent with that status; never overwrites a value already in the ticket
+  // Jira -> Freshworks updates that move a ticket to Resolved (4) or Closed (5), or change one that stays there
+  freshResolveFields?: FreshResolveField[]; // Sent with that update; never overwrites a value already in the ticket
   freshBypassMandatoryOnResolve?: boolean; // Freshservice only: send bypass_mandatory=true (admin API key)
 
   // Freshworks -> Jira status transitions

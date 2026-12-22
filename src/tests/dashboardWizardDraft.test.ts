@@ -1057,7 +1057,7 @@ test('a resolve / close field the product lacks is warned about under the status
     plain(collectWizardWarnings({ direction, statusMappings: [{ jiraStatus: 'To Do', freshStatus: '2', isCreationDefault: true }], freshResolveFields: [{ field, value: 'Done' }] }, [], null, [], [], platform))
       .filter((w: { message: string }) => w.message.startsWith('Fields on resolve'));
   assert.deepEqual(run('freshdesk', 'resolution_notes'), [{ stage: 'statuses', message: 'Fields on resolve / close: resolution_notes is not a Freshdesk ticket field (only Freshservice has it), '
-    + 'so Freshdesk refuses the update that resolves or closes the ticket (HTTP 400). Use a custom field such as cf_resolution.' }]);
+    + 'so Freshdesk refuses the update that resolves or closes the ticket and later updates of it (HTTP 400). Use a custom field such as cf_resolution.' }]);
   assert.equal(run('freshdesk', 'category').length, 1);
   assert.deepEqual(run('freshdesk', 'cf_resolution'), []);
   assert.deepEqual(run('freshdesk', 'custom_fields.resolution_notes'), []);
@@ -1066,7 +1066,7 @@ test('a resolve / close field the product lacks is warned about under the status
   assert.deepEqual(run('freshservice', 'resolution_notes'), []);
   assert.deepEqual(run('', 'resolution_notes'), []);
   assert.equal(run('freshservice', 'company_id')[0].message,
-    'Fields on resolve / close: company_id is not a Freshservice ticket field (only Freshdesk has it), so Freshservice refuses the update that resolves or closes the ticket (HTTP 400). Use a custom field.');
+    'Fields on resolve / close: company_id is not a Freshservice ticket field (only Freshdesk has it), so Freshservice refuses the update that resolves or closes the ticket and later updates of it (HTTP 400). Use a custom field.');
 });
 
 test('the dashboard passes the platform of the selected Freshworks connection to the field warnings (JFSHD-201)', () => {

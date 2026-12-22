@@ -76,7 +76,7 @@ export function errorHint(text: string | null | undefined, ctx: ErrorHintContext
     const bypass = ctx.fresh?.config?.platform === 'freshservice' && !!ctx.rule && ctx.rule.freshBypassMandatoryOnResolve !== true;
     return {
       code: 'FRESH_RESOLVE_REQUIRED',
-      text: 'If this happened when the ticket was resolved or closed, Freshworks requires these fields at that point: add them under Status matrix → Fields on resolve / close.'
+      text: 'If the ticket is Resolved or Closed, or this update moved it there, Freshworks requires these fields: add them under Status matrix → Fields on resolve / close.'
         + (bypass ? ' On Freshservice, Bypass mandatory fields there skips them instead (it needs an admin API key).' : ''),
       action: { label: 'Edit resolve fields', kind: 'rule', stage: 'statuses', focusId: RESOLVE_FIELDS_ID }
     };

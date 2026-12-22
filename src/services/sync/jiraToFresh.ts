@@ -9,7 +9,7 @@ import { acquireRecordLocks, assertWithinSchedule, cleanupCreationMarker, Record
 import { buildJiraToFreshCreateInput, freshCreateWorkspace, freshUpdateWritesType, jiraToFreshUpdateSubject, preflightFreshCreatePayload, resolveJiraToFreshValues, startFreshDatesAtLocalMidnight } from './ruleMapping.js';
 import { createWithRecovery, findFreshCreationMarker, needsCreationRecoveryReview, guardPendingCreationTarget, CREATION_RECOVERY_REVIEW_MESSAGE } from './creationRecovery.js';
 import { classifyFreshField } from './fieldMapping.js';
-import { addFreshResolveFields, closesFreshTicket } from './freshResolveFields.js';
+import { addFreshResolveFields, leavesFreshTicketClosed } from './freshResolveFields.js';
 import { extractFreshCustomFields, findPreferredFieldMapping } from './fieldMappers.js';
 import { describeTriggerFilters, matchesTriggerFilters, resolveActiveTriggerFilters, traceTriggerFilters } from './triggerFilters.js';
 import { buildJiraBaseline, changedMappingSignatureKeys, compareJiraField, firstFieldChange, hasCurrentStatusMapping, jiraFieldMatches, mappingSignatures, recordFreshWrite, snapshotFieldChanges, statusMappingOf, statusMatrixReplay } from './linkSnapshots.js';
@@ -866,14 +866,17 @@ export async function handleJiraEvent(ctx: SyncHandlerContext, event: JiraSyncEv
             fieldDecision?.added.push({ field: keyField, reason: `the Freshworks field for the Jira issue key does not hold ${jiraKey}` });
           }
         }
-        // A status that resolves or closes the ticket can require more fields on the Freshworks side.
+        // A ticket that is Resolved or Closed after the update can require more fields on the Freshworks side, whatever the
+        // update writes (JFSHD-218). An update with nothing to write stays empty.
         let bypassMandatory = false;
-        if (closesFreshTicket(updatePayload)) {
+        const hasResolveSettings = Boolean(integration.freshResolveFields?.length) || integration.freshBypassMandatoryOnResolve === true;
+        if (hasResolveSettings && Object.keys(updatePayload).length > 0 &&
+          await leavesFreshTicketClosed(updatePayload, async () => targetFreshTicket ??= await freshClient.getTicket(link.freshTicketId))) {
           if (integration.freshResolveFields?.length) {
-            const target = targetFreshTicket ?? await freshClient.getTicket(link.freshTicketId);
-            targetFreshTicket = target;
+            const target = targetFreshTicket ??= await freshClient.getTicket(link.freshTicketId);
+            const reason = `a resolve field: ${updatePayload.status === undefined ? 'the ticket is Resolved or Closed' : 'the update closes the ticket'}`;
             const resolveFieldsAdded = addFreshResolveFields(updatePayload, integration.freshResolveFields, target, jiraKey);
-            fieldDecision?.added.push(...resolveFieldsAdded.map(field => ({ field, reason: 'a resolve field: the update closes the ticket' })));
+            fieldDecision?.added.push(...resolveFieldsAdded.map(field => ({ field, reason })));
             await startFreshDatesAtLocalMidnight(updatePayload.customFields ?? {}, freshClient, integration.freshWorkspaceId);
           }
           bypassMandatory = integration.freshBypassMandatoryOnResolve === true;
