@@ -424,8 +424,10 @@ test('the initial dashboard has no warnings and no JQL result; warnings never bl
 // --- The warning rules (src/web/wizardWarnings.ts) -------------------------------------------------
 
 const { collectWizardWarnings } = loadWebModule('src/web/wizardWarnings.ts');
+/** A warning's stage and text; what the summary shows of it is covered in dashboardWarningSummary. */
+const brief = (warnings: Array<{ stage: string; message: string }>) => plain(warnings.map(({ stage, message }) => ({ stage, message })));
 const warn = (rule: Record<string, unknown>, jiraFields: unknown[] = [], createMeta: unknown[] | null = null): Array<{ stage: string; message: string }> =>
-  plain(collectWizardWarnings({ statusMappings: [{ jiraStatus: 'To Do', freshStatus: '2', isCreationDefault: true }], ...rule }, jiraFields, createMeta));
+  brief(collectWizardWarnings({ statusMappings: [{ jiraStatus: 'To Do', freshStatus: '2', isCreationDefault: true }], ...rule }, jiraFields, createMeta));
 
 test('field types: only cascading selects, and user pickers of a rule without user mappings, are warned about when Freshworks writes them', () => {
   const fields = [
@@ -647,7 +649,11 @@ test('markup: Preview draft in the editor footer, the JQL input above the trigge
     assert.ok(html.indexOf(`stageWarnings('${stage}').length`) - stageAt < 200, `${stage}: at the top of the stage`);
     assert.ok(all.some(t => t.name === 'template' && t.attrs['x-for'] === `(w, i) in stageWarnings('${stage}')`), `${stage}: lists its own warnings`);
   }
-  assert.ok(all.some(t => t.attrs['x-text'] === "wizardWarnings.length === 1 ? '1 warning' : wizardWarnings.length + ' warnings'" && t.inDialog === 'wizard-dialog'));
+  const counter = all.filter(t => t.attrs.popovertarget === 'wizard-warnings');
+  assert.equal(counter.length, 1);
+  assert.equal(counter[0].name, 'button');
+  assert.equal(counter[0].inDialog, 'wizard-dialog');
+  assert.ok(all.some(t => t.attrs['x-text'] === "wizardWarnings.length === 0 ? 'No warnings' : (wizardWarnings.length === 1 ? '1 warning' : wizardWarnings.length + ' warnings')" && t.inDialog === 'wizard-dialog'));
 
   // The preview is a top-level dialog after the editor's, so it opens above it and Esc closes only it.
   const previewDialog = all.find(t => t.name === 'dialog' && t.attrs.id === 'preview-dialog')!;
@@ -702,7 +708,7 @@ test('markup: the preview offers the source choice only for a two-way rule, save
 test('statuses without a Freshworks -> Jira row are warned about, in catalogue order: all of them once a row exists, else only those outside 2-5', () => {
   const catalogue = (...ids: number[]) => ids.map(id => ({ id, name: ({ 5: 'Closed', 6: 'Waiting on Customer', 7: 'Waiting on Third Party' } as Record<number, string>)[id] || 'S' + id }));
   const run = (rule: Record<string, unknown>, statuses: unknown[]) =>
-    plain(collectWizardWarnings({ statusMappings: [], ...rule }, [], null, statuses)).filter((w: { message: string }) => w.message.startsWith('Freshworks statuses without a row'));
+    brief(collectWizardWarnings({ statusMappings: [], ...rule }, [], null, statuses)).filter((w: { message: string }) => w.message.startsWith('Freshworks statuses without a row'));
   const rows = (...r: Array<[number, string | undefined]>) => r.map(([freshStatus, direction]) => ({ jiraStatus: 'J' + freshStatus, freshStatus: String(freshStatus), ...(direction ? { direction } : {}) }));
   const all = catalogue(2, 3, 4, 5, 6, 7);
   // With a Freshworks -> Jira row the engine has no fallback for the other statuses of an update: 2-5 are listed too, and the
@@ -754,7 +760,7 @@ test('the statuses warning names the creation fallback only when a code 2-5 is l
 
 test('Jira statuses without a Jira -> Freshworks row are warned about once the rule has such a row (JFSHD-214)', () => {
   const run = (rule: Record<string, unknown>, jiraStatuses: string[] = ['To Do', 'Blocked', 'In Review', 'Done']) =>
-    plain(collectWizardWarnings({ direction: 'BIDIRECTIONAL', statusMappings: [], ...rule }, [], null, [], [], '', jiraStatuses)).filter((w: { message: string }) => w.message.startsWith('Jira statuses without a row'));
+    brief(collectWizardWarnings({ direction: 'BIDIRECTIONAL', statusMappings: [], ...rule }, [], null, [], [], '', jiraStatuses)).filter((w: { message: string }) => w.message.startsWith('Jira statuses without a row'));
   const row = (jiraStatus: string, extra: Record<string, unknown> = {}) => ({ jiraStatus, freshStatus: '2', ...extra });
   const rows = [row('To Do', { isCreationDefault: true }), row('Done', { freshStatus: '4' })];
   assert.deepEqual(run({ statusMappings: rows }), [{ stage: 'statuses',
@@ -992,7 +998,7 @@ test('a Jira date mapped to a Freshservice date with a time is warned about only
 
 test('a standard ticket field only the other Freshworks product has is warned about in a mapping (JFSHD-201)', () => {
   const run = (platform: string | undefined, freshField: string, extra: Record<string, unknown> = {}, rule: Record<string, unknown> = {}) =>
-    plain(collectWizardWarnings({ direction: 'BIDIRECTIONAL', statusMappings: [],
+    brief(collectWizardWarnings({ direction: 'BIDIRECTIONAL', statusMappings: [],
       fieldMappings: [{ jiraField: 'customfield_1', freshField, direction: 'BIDIRECTIONAL', ...extra }], ...rule }, [], null, [], [], platform))
       .filter((w: { message: string }) => / is not a Fresh(desk|service) ticket field/.test(w.message));
   const writes = 'Freshdesk refuses every create or update that sends it (HTTP 400), so the whole write fails. Map a custom field (custom_fields.<name>) instead, or remove the mapping.';
@@ -1037,7 +1043,7 @@ test('a standard ticket field only the other Freshworks product has is warned ab
 
 test('workspace_id is warned about on a Freshservice mapping that writes on update (JFSHD-201)', () => {
   const run = (freshField: string, extra: Record<string, unknown> = {}, direction = 'BIDIRECTIONAL', platform = 'freshservice') =>
-    plain(collectWizardWarnings({ direction, statusMappings: [], fieldMappings: [{ jiraField: 'customfield_1', freshField, direction: 'JIRA_TO_FRESH', ...extra }] }, [], null, [], [], platform))
+    brief(collectWizardWarnings({ direction, statusMappings: [], fieldMappings: [{ jiraField: 'customfield_1', freshField, direction: 'JIRA_TO_FRESH', ...extra }] }, [], null, [], [], platform))
       .filter((w: { message: string }) => w.message.startsWith('workspace_id is set only'));
   assert.deepEqual(run('workspace_id'), [{ stage: 'fields', message: 'workspace_id is set only when a ticket is created: Freshservice refuses an update that changes the workspace '
     + '(HTTP 400; a ticket changes workspace only by a move), so the whole update fails whenever the mapped value differs from the ticket\'s workspace. Turn off "Sync on update" for this mapping.' }]);
@@ -1054,7 +1060,7 @@ test('workspace_id is warned about on a Freshservice mapping that writes on upda
 
 test('a resolve / close field the product lacks is warned about under the status matrix (JFSHD-201)', () => {
   const run = (platform: string, field: string, direction = 'BIDIRECTIONAL') =>
-    plain(collectWizardWarnings({ direction, statusMappings: [{ jiraStatus: 'To Do', freshStatus: '2', isCreationDefault: true }], freshResolveFields: [{ field, value: 'Done' }] }, [], null, [], [], platform))
+    brief(collectWizardWarnings({ direction, statusMappings: [{ jiraStatus: 'To Do', freshStatus: '2', isCreationDefault: true }], freshResolveFields: [{ field, value: 'Done' }] }, [], null, [], [], platform))
       .filter((w: { message: string }) => w.message.startsWith('Fields on resolve'));
   assert.deepEqual(run('freshdesk', 'resolution_notes'), [{ stage: 'statuses', message: 'Fields on resolve / close: resolution_notes is not a Freshdesk ticket field (only Freshservice has it), '
     + 'so Freshdesk refuses the update that resolves or closes the ticket and later updates of it (HTTP 400). Use a custom field such as cf_resolution.' }]);

@@ -147,6 +147,23 @@ dialog:modal,
   }
 }
 
+/* Warnings summary of the rule editor: like the health popover, above its button in the footer */
+#wizard-warnings {
+  color: inherit;
+  padding: 0;
+  width: min(26rem, calc(100vw - 1.5rem));
+  max-height: min(28rem, 70vh);
+  overflow-y: auto;
+}
+@supports (position-area: block-start) {
+  #wizard-warnings {
+    inset: auto;
+    position-area: block-start span-inline-start;
+    position-try-fallbacks: flip-inline, flip-block, flip-block flip-inline;
+    margin: 0.5rem;
+  }
+}
+
 /* Bordered surfaces and header */
 .glass-card {
   background: rgb(var(--card));

@@ -18,6 +18,19 @@ function jqlTestKey(form: WizardForm): string {
   return [form.jiraConnectionId || '', (form.jiraProjectKey || '').trim(), (form.jiraIssueType || '').trim(), String(form.filterJiraJql ?? '').trim()].join('\n');
 }
 
+/** The editor stages in order, titled as their tabs. */
+const STAGE_TITLES: Record<WizardStage, string> = {
+  general: '1. General & direction', features: '2. Features & subtasks', filters: '3. Trigger filters',
+  statuses: '4. Status matrix', priorities: '5. Priority matrix', fields: '6. Field mappings'
+};
+
+/** The warnings of one stage in the summary of the editor's footer. */
+export interface WizardWarningGroup {
+  stage: WizardStage;
+  title: string;
+  warnings: WizardWarning[];
+}
+
 /** Read-only checks of the rule editor: the Jira JQL filter test, the issue type's create screen and the pre-save warnings. */
 export function wizardChecksPart(api: ApiClient) {
   return {
@@ -87,6 +100,33 @@ export function wizardChecksPart(api: ApiClient) {
     /** The warnings of one editor stage, in the order `wizardWarnings` lists them. */
     stageWarnings(stage: WizardStage): WizardWarning[] {
       return this.wizardWarnings.filter(w => w.stage === stage);
+    },
+
+    /** The warnings grouped by stage, in the order of the stages, for the summary in the footer; a stage without any is left out. */
+    get wizardWarningGroups(): WizardWarningGroup[] {
+      const warnings = this.wizardWarnings;
+      return (Object.keys(STAGE_TITLES) as WizardStage[])
+        .map(stage => ({ stage, title: STAGE_TITLES[stage], warnings: warnings.filter(w => w.stage === stage) }))
+        .filter(group => group.warnings.length > 0);
+    },
+
+    /**
+     * Goes from the summary to where a warning can be fixed: closes the summary, shows the stage, opens the collapsed
+     * section around the element and focuses it, with a visible ring also after a mouse click. Changes only the shown
+     * stage: nothing is loaded, edited or saved.
+     */
+    openWizardWarning(warning: WizardWarning): void {
+      // Closing returns the focus to the button first, so it must come before the element is focused.
+      document.getElementById('wizard-warnings')?.hidePopover();
+      this.wizardTab = warning.stage;
+      // x-show opens the stage in an animation frame, which can come after $nextTick; a hidden element takes no focus.
+      void this.$nextTick(() => requestAnimationFrame(() => {
+        const element = document.getElementById(warning.focusId);
+        for (let details = element?.closest('details'); details; details = details.parentElement?.closest('details')) details.open = true;
+        element?.scrollIntoView({ block: 'center' });
+        const options: FocusOptions & { focusVisible: boolean } = { preventScroll: true, focusVisible: true };
+        element?.focus(options);
+      }));
     },
 
     /** The Test JQL answer while the connection, project, issue type and JQL are those it was sent for; otherwise null. */
