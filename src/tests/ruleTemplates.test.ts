@@ -144,7 +144,27 @@ test('getCreateMetaFields reads fields or values and stops on an empty page', as
     { values: [] }
   ];
   (jira as any).client = { get: async (_url: string, options: any) => { calls.push(options.params.startAt); return { data: responses[calls.length - 1] }; } };
-  const fields = await jira.getCreateMetaFields('P', '1');
+  const { items: fields, truncated } = await jira.getCreateMetaFields('P', '1');
   assert.deepEqual(calls, [0, 1, 2]);
   assert.deepEqual(fields.map(field => [field.fieldId, field.required]), [['a', true], ['b', false]]);
+  assert.equal(truncated, false);
+});
+
+test('getCreateMetaFields says the fields are cut only when the page cap stops the read', async () => {
+  const read = async (page: (n: number) => Record<string, unknown>) => {
+    const jira = new JiraClient({ baseUrl: 'https://example.invalid', email: 'x', apiToken: 'x' });
+    let calls = 0;
+    (jira as any).client = { get: async () => {
+      calls++;
+      return { data: { values: Array.from({ length: 200 }, (_, i) => ({ fieldId: `f${calls}_${i}` })), ...page(calls) } };
+    } };
+    const { items, truncated } = await jira.getCreateMetaFields('P', '1');
+    return [calls, items.length, truncated];
+  };
+  // Full pages that never say they are the last: the cap stops after 20 requests.
+  assert.deepEqual(await read(() => ({})), [20, 4000, true]);
+  assert.deepEqual(await read(n => ({ isLast: n === 3 })), [3, 600, false]);
+  assert.deepEqual(await read(n => ({ isLast: n === 20 })), [20, 4000, false], 'the last page is the last one the cap allows');
+  assert.deepEqual(await read(() => ({ total: 400 })), [2, 400, false]);
+  assert.deepEqual(await read(() => ({ total: 4000 })), [20, 4000, false]);
 });

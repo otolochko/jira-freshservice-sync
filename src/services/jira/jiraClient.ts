@@ -726,7 +726,7 @@ export class JiraClient {
         }
         return undefined;
       }
-      const fields = Object.fromEntries((await this.getCreateMetaFields(projectKey, String(issueType.id))).map(field => [field.fieldId, field]));
+      const fields = Object.fromEntries((await this.getCreateMetaFields(projectKey, String(issueType.id))).items.map(field => [field.fieldId, field]));
       if (this.createMetaCache.size >= this.EDIT_META_MAX_ENTRIES) this.createMetaCache.delete(this.createMetaCache.keys().next().value!);
       this.createMetaCache.set(cacheKey, { data: fields, timestamp: Date.now() });
       currentTrace()?.debug(`Jira create screen metadata of ${projectKey}/${issueTypeName} read: ${fieldCount(fields)} fields`);
@@ -741,12 +741,12 @@ export class JiraClient {
 
   /**
    * Fields offered on the create screen of one issue type, with schema and allowed option values.
-   * Pages through `startAt`/`maxResults` until `isLast`, an empty page, or a page cap.
+   * Pages through `startAt`/`maxResults` until `isLast`, an empty page, `total`, or a page cap (then `truncated`).
    */
-  async getCreateMetaFields(projectKey: string, issueTypeId: string): Promise<CreateMetaField[]> {
+  async getCreateMetaFields(projectKey: string, issueTypeId: string): Promise<MetadataList<CreateMetaField>> {
     const MAX_PAGES = 20;
     const PAGE_SIZE = 200;
-    const result: CreateMetaField[] = [];
+    const items: CreateMetaField[] = [];
     let startAt = 0;
     for (let page = 0; page < MAX_PAGES; page++) {
       const res = await this.client.get(
@@ -754,12 +754,12 @@ export class JiraClient {
         { params: { startAt, maxResults: PAGE_SIZE } }
       );
       const data = res.data || {};
-      const items: any[] = Array.isArray(data.fields) ? data.fields : Array.isArray(data.values) ? data.values : [];
-      if (items.length === 0) break;
-      for (const item of items) {
+      const values: any[] = Array.isArray(data.fields) ? data.fields : Array.isArray(data.values) ? data.values : [];
+      if (values.length === 0) return { items, truncated: false };
+      for (const item of values) {
         const fieldId = item?.fieldId ?? item?.key;
         if (!fieldId) continue;
-        result.push({
+        items.push({
           fieldId: String(fieldId),
           name: String(item.name ?? fieldId),
           required: Boolean(item.required),
@@ -768,10 +768,10 @@ export class JiraClient {
           allowedValues: Array.isArray(item.allowedValues) ? item.allowedValues : undefined
         });
       }
-      if (data.isLast === true) break;
-      startAt += items.length;
-      if (typeof data.total === 'number' && startAt >= data.total) break;
+      if (data.isLast === true) return { items, truncated: false };
+      startAt += values.length;
+      if (typeof data.total === 'number' && startAt >= data.total) return { items, truncated: false };
     }
-    return result;
+    return { items, truncated: true };
   }
 }

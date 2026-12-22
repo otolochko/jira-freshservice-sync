@@ -8,7 +8,7 @@ import { dashboardHtml as html, loadSyncApp, loadWebModule, plain } from './help
 // the summary and where it leads, the groups by stage, and openWizardWarning, which only shows and focuses. The warning
 // texts themselves are covered in dashboardWizardDraft, the popover in a real browser in browser/dashboardSmoke.
 
-type Warning = { stage: string; message: string; subject: string; summary: string; focusId: string };
+type Warning = { stage: string; check: string; message: string; subject: string; summary: string; focusId: string };
 type Group = { stage: string; title: string; warnings: Warning[] };
 
 // --- What each warning says and where it leads ------------------------------------------------------
@@ -24,8 +24,8 @@ interface Case {
   zonelessDates?: string[];
   platform?: string;
   jiraStatuses?: string[];
-  /** The warnings the case raises, in order: a part of the message and the id of the element it leads to. */
-  expected: Array<[RegExp, string]>;
+  /** The warnings the case raises, in order: a part of the message, the id of the element it leads to and the check that found it. */
+  expected: Array<[RegExp, string, string]>;
 }
 
 const defaultRow = { jiraStatus: 'To Do', freshStatus: '2', isCreationDefault: true };
@@ -41,39 +41,39 @@ const customerRow = (row: object) => fieldsRule({ freshField: 'cf_team' },
 
 /** A mapping into the numeric Freshworks field `freshField` with these option rows, at row 1. */
 const numeric = (name: string, mapping: object, message: RegExp, direction = 'BIDIRECTIONAL'): Case => ({
-  name, rule: fieldsRule({ freshField: 'urgency', ...mapping }, { direction }), jiraFields: team, expected: [[message, 'wizard-field-row-1']] });
+  name, rule: fieldsRule({ freshField: 'urgency', ...mapping }, { direction }), jiraFields: team, expected: [[message, 'wizard-field-row-1', 'form']] });
 
 const CASES: Case[] = [
   { name: 'cascading select', rule: fieldsRule({ freshField: 'cf_team' }),
-    jiraFields: [{ id: 'customfield_1', name: 'Team', schema: { type: 'option-with-child' } }], expected: [[/cascading select/, 'wizard-field-row-1']] },
+    jiraFields: [{ id: 'customfield_1', name: 'Team', schema: { type: 'option-with-child' } }], expected: [[/cascading select/, 'wizard-field-row-1', 'fieldTypes']] },
   { name: 'user picker without user mappings', rule: fieldsRule({ freshField: 'cf_owner' }),
-    jiraFields: [{ id: 'customfield_1', name: 'Owner', schema: { type: 'user' } }], expected: [[/user picker/, 'wizard-field-row-1']] },
+    jiraFields: [{ id: 'customfield_1', name: 'Owner', schema: { type: 'user' } }], expected: [[/user picker/, 'wizard-field-row-1', 'fieldTypes']] },
   { name: 'required create field without a row', rule: fieldsRule({ freshField: 'cf_team' }), createMeta: customer,
-    expected: [[/Jira requires "Customer"/, 'wizard-field-mappings']] },
+    expected: [[/Jira requires "Customer"/, 'wizard-field-mappings', 'requiredFields']] },
   { name: 'required create field with a Jira -> Freshworks row', rule: customerRow({ direction: 'JIRA_TO_FRESH' }), createMeta: customer,
-    expected: [[/Jira requires "Customer"/, 'wizard-field-row-1']] },
+    expected: [[/Jira requires "Customer"/, 'wizard-field-row-1', 'requiredFields']] },
   { name: 'required create field with a row off on create', rule: customerRow({ direction: 'BIDIRECTIONAL', syncOnCreate: false }), createMeta: customer,
-    expected: [[/Jira requires "Customer"/, 'wizard-field-row-1']] },
+    expected: [[/Jira requires "Customer"/, 'wizard-field-row-1', 'requiredFields']] },
   { name: 'parent of a sub-task type', rule: fieldsRule({ freshField: 'cf_team' }, { jiraIssueType: 'Sub-task' }),
-    createMeta: [{ fieldId: 'parent', name: 'Parent', required: true, hasDefaultValue: false }], expected: [[/requires a parent/, 'wizard-field-mappings']] },
+    createMeta: [{ fieldId: 'parent', name: 'Parent', required: true, hasDefaultValue: false }], expected: [[/requires a parent/, 'wizard-field-mappings', 'requiredFields']] },
   { name: 'duplicated status row', rule: { direction: 'BIDIRECTIONAL', statusMappings: [defaultRow, { jiraStatus: 'To Do', freshStatus: '2' }] },
-    expected: [[/Status row 2 .* is never used/, 'wizard-status-row-1']] },
+    expected: [[/Status row 2 .* is never used/, 'wizard-status-row-1', 'form']] },
   { name: 'duplicated priority row', rule: { direction: 'BIDIRECTIONAL', statusMappings: [defaultRow],
     priorityMappings: [{ jiraPriority: 'High', freshPriority: '3' }, { jiraPriority: 'High', freshPriority: '3' }] },
-    expected: [[/Priority row 2 .* is never used/, 'wizard-priority-row-1']] },
-  { name: 'no creation default', rule: { direction: 'BIDIRECTIONAL', statusMappings: [] }, expected: [[/No status row is the default/, 'wizard-status-mappings']] },
+    expected: [[/Priority row 2 .* is never used/, 'wizard-priority-row-1', 'form']] },
+  { name: 'no creation default', rule: { direction: 'BIDIRECTIONAL', statusMappings: [] }, expected: [[/No status row is the default/, 'wizard-status-mappings', 'form']] },
   { name: 'two creation defaults', rule: { direction: 'BIDIRECTIONAL', statusMappings: [defaultRow, { jiraStatus: 'Doing', freshStatus: '3' },
-    { jiraStatus: 'Done', freshStatus: '4', isCreationDefault: true }] }, expected: [[/2 status rows are marked/, 'wizard-status-row-2']] },
+    { jiraStatus: 'Done', freshStatus: '4', isCreationDefault: true }] }, expected: [[/2 status rows are marked/, 'wizard-status-row-2', 'form']] },
   { name: 'Freshworks statuses without a row', rule: { direction: 'BIDIRECTIONAL', statusMappings: [defaultRow] },
-    freshStatuses: [{ id: 2, name: 'Open' }, { id: 6, name: 'Waiting' }], expected: [[/^Freshworks statuses without a row/, 'wizard-status-mappings']] },
+    freshStatuses: [{ id: 2, name: 'Open' }, { id: 6, name: 'Waiting' }], expected: [[/^Freshworks statuses without a row/, 'wizard-status-mappings', 'freshStatuses']] },
   { name: 'Jira statuses without a row', rule: { direction: 'BIDIRECTIONAL', statusMappings: [defaultRow] }, jiraStatuses: ['To Do', 'Blocked'],
-    expected: [[/^Jira statuses without a row/, 'wizard-status-mappings']] },
+    expected: [[/^Jira statuses without a row/, 'wizard-status-mappings', 'jiraStatuses']] },
   { name: 'label filter without a mapping', rule: { direction: 'BIDIRECTIONAL', statusMappings: [defaultRow], labelTagFilter: { mode: 'DENY', patterns: ['x'] } },
-    expected: [[/tags filter has no effect/, 'wizard-label-tag-filter-mode']] },
+    expected: [[/tags filter has no effect/, 'wizard-label-tag-filter-mode', 'form']] },
   { name: 'dates without a time zone', rule: fieldsRule({ freshField: 'x' }, { fieldMappings: [summaryMapping,
     { jiraField: 'duedate', freshField: 'due', direction: 'BIDIRECTIONAL' }, { jiraField: 'customfield_2', freshField: 'planned_end', direction: 'BIDIRECTIONAL' }] }),
     jiraFields: [{ id: 'duedate', name: 'Due date', schema: { type: 'date' } }, { id: 'customfield_2', name: 'End', schema: { type: 'date' } }],
-    zonelessDates: ['due', 'planned_end'], expected: [[/time zone of dates/, 'wizard-field-row-1']] },
+    zonelessDates: ['due', 'planned_end'], expected: [[/time zone of dates/, 'wizard-field-row-1', 'dates']] },
   numeric('empty default or fallback', { valueMapping: [{ from: 'P1', to: 'High (ID: 3)' }], emptyFallback: '' }, /empty default or fallback/),
   numeric('fallback read as another option row', { valueMapping: [{ from: '1', to: '3' }, { from: '2', to: 'Medium (ID: 2)' }, { from: '3', to: 'Low (ID: 1)' }],
     emptyFallback: 'High (ID: 3)' }, /is read as the Jira value of the option row/),
@@ -87,25 +87,26 @@ const CASES: Case[] = [
   numeric('option row without an id, to Freshworks', { valueMapping: [{ from: 'P1', to: 'High' }] }, /so those values fail the sync/),
   numeric('option row without an id, to Jira', { valueMapping: [{ from: 'P1', to: 'High' }] }, /so those rows never match/, 'FRESH_TO_JIRA'),
   { name: 'field the product lacks, written', rule: fieldsRule({ freshField: 'category' }), platform: 'freshdesk',
-    expected: [[/is not a Freshdesk ticket field .*refuses every create or update/, 'wizard-field-row-1']] },
+    expected: [[/is not a Freshdesk ticket field .*refuses every create or update/, 'wizard-field-row-1', 'product']] },
   { name: 'field the product lacks, only read', rule: fieldsRule({ freshField: 'company_id', direction: 'FRESH_TO_JIRA' }), platform: 'freshservice',
-    expected: [[/never reads a value/, 'wizard-field-row-1']] },
+    expected: [[/never reads a value/, 'wizard-field-row-1', 'product']] },
   { name: 'workspace_id on update', rule: fieldsRule({ freshField: 'workspace_id', direction: 'JIRA_TO_FRESH' }), platform: 'freshservice',
-    expected: [[/set only when a ticket is created/, 'wizard-field-row-1']] },
+    expected: [[/set only when a ticket is created/, 'wizard-field-row-1', 'product']] },
   { name: 'resolve field the product lacks', rule: { direction: 'BIDIRECTIONAL', statusMappings: [defaultRow],
     freshResolveFields: [{ field: 'cf_resolution', value: 'Done' }, { field: 'resolution_notes', value: 'Done' }] }, platform: 'freshdesk',
-    expected: [[/^Fields on resolve \/ close: resolution_notes/, 'wizard-resolve-field-1']] },
+    expected: [[/^Fields on resolve \/ close: resolution_notes/, 'wizard-resolve-field-1', 'product']] },
 ];
 
 const warningsOf = (c: Case): Warning[] => plain(collectWizardWarnings(c.rule, c.jiraFields ?? [], c.createMeta ?? null, c.freshStatuses ?? [],
   c.zonelessDates ?? [], c.platform ?? '', c.jiraStatuses ?? []));
 
-test('every kind of warning says what it is about in a few words and names the element it leads to', () => {
+test('every kind of warning says what it is about in a few words, names the element it leads to and the check that found it', () => {
   for (const c of CASES) {
     const warnings = warningsOf(c);
     assert.deepEqual(warnings.map(w => w.focusId), c.expected.map(([, id]) => id), c.name);
     warnings.forEach((w, i) => {
       assert.match(w.message, c.expected[i][0], c.name);
+      assert.equal(w.check, c.expected[i][2], c.name);
       assert.ok(w.subject.trim(), `${c.name}: a subject`);
       assert.ok(w.summary.trim(), `${c.name}: a summary`);
       assert.ok(w.summary.length <= 80, `${c.name}: a summary of ${w.summary.length} characters`);
@@ -173,7 +174,7 @@ function metadata(url: string, createFields: unknown[]): unknown {
       { id: 'customfield_1', name: 'Team', custom: true, schema: { type: 'option-with-child' } }],
     issueTypes: [{ id: '10', name: 'Task', subtask: false }] };
   }
-  if (url.startsWith('/api/jira/createmeta')) return { issueTypeId: '10', fields: createFields };
+  if (url.startsWith('/api/jira/createmeta')) return { issueTypeId: '10', fields: createFields, truncated: false };
   if (url.startsWith('/api/jira/')) return { projects: [], issueTypes: [], statuses: [], priorities: [] };
   if (url.startsWith('/api/fresh/metadata')) return { fields: [], departments: [], groups: [], statuses: [] };
   if (url.startsWith('/api/integrations/templates')) return { templates: [] };

@@ -2930,6 +2930,24 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
     list is computed again from the form on every change instead of being stored.
   - **Check:** `src/tests/dashboardWarningSummary.test.ts` (every kind of warning, its id in the markup of its stage, rows
     removed and swapped), and the summary step of `src/tests/browser/dashboardSmoke.test.ts` (keyboard, mouse, 390 px).
+- **Rule (a check that did not run is not a pass):** every warning carries the `check` that found it, and
+  `applicableWizardChecks` in the same module names the checks that apply to a rule, by the predicates
+  `collectWizardWarnings` uses itself (`runs`, `typedTarget`, `ownsFreshStatus`, `ownsJiraStatus`, `usableStatusRows`),
+  never by a copy (JFSHD-182). `wizardChecks` (`parts/wizard/checks.ts`) gives each one a state, and only "every check
+  that applies passed" is shown as a pass. An empty list from a provider (no create screen fields, no ticket fields, no
+  statuses of the issue type) is unavailable, not passed: Freshworks field reads answer 403 with an empty list, and Jira
+  can return a create screen without fields to a user who may not create issues. A new check gets an id, a title, its
+  condition in `applicableWizardChecks` and what it needs in `wizardCheckBlocker`. `wizardWarnings` leaves out the
+  warnings of a check that has not run for the form as it is, because `jiraFields` of the project before stays in memory
+  for the pickers.
+- **Rule (metadata answers belong to their parameters):** the project details, the create screen and the Freshworks lists
+  are requested only through `requestWizardMetadata`, which records the outcome in `wizardRequests` under the connection,
+  project, issue type or workspace it was sent for. An answer counts while the form still asks for that key, whichever
+  request brought it; only the latest request records a failure or ends `loading`. A failure after a success keeps the
+  lists. Code that empties these lists sets the request back to `IDLE_REQUEST` in the same place, or the check would
+  read an empty list as "returned nothing". `retryWizardRequest` sends one request, never while it runs or before
+  `retryAt`, and never touches the form.
+  - **Check:** `src/tests/dashboardWizardChecks.test.ts`, and the retry step of `src/tests/browser/dashboardSmoke.test.ts`.
 - **Rule (form field names are not ticket keys):** the Freshworks form field catalogue names some built-in fields
   differently from the ticket (`group` → `group_id`, `department`, `agent`, `requester`, `ticket_type`, `company`,
   `product`). The editor turns them into ticket keys with `freshTicketKey` (`src/web/parts/wizard/catalogues.ts`) for
@@ -2969,8 +2987,8 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
   → Jira create or update with HTTP 400; a wrong one teaches operators to ignore the list or to "fix" a correct
   many-to-one status matrix.
 - **Known remainders:** priority always counts as filled on create, although a Jira → Freshworks only priority mapping
-  (or one off on create) takes it over and the create then sends none. The create screen is loaded only when the Jira
-  connection, project and issue type are known; while it cannot be loaded the required-field check is skipped.
+  (or one off on create) takes it over and the create then sends none. Agents, groups and
+  priorities that could not be read are no check: no warning depends on them.
 - **Check:** `src/tests/dashboardWizardDraft.test.ts` (unit cases for each check, including several Jira statuses for
   one code not warning; the create screen loaded once per key, late answers dropped; warnings never block or confirm the
   save). Re-read the module against `fieldMappers.ts`, `ruleMapping.ts`, `freshToJira.ts` and
@@ -3003,7 +3021,8 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
   cache. A Freshworks 403/404 gives an empty list, cached like any answer; a Jira error other than the first-page
   404/405 fallback fails the read, which is not cached.
 - **Rule:** a failed metadata request answers 500 through `metadataFailure` (`src/routes/api.ts`), which on a provider
-  rate limit also pauses the connection's site and parks its jobs (`applyRateLimit`), like the sync. The shared client's
+  rate limit adds `retryAfterSec` (the rest of the site's pause, also when `SiteRateLimitedError` stopped the read before a
+  request; the editor's Retry waits for it, §32) and also pauses the connection's site and parks its jobs (`applyRateLimit`), like the sync. The shared client's
   429 ends a Freshworks budget hold (§20), so answering without the pause would let the worker and polling call the
   exhausted site at once.
 - **Rule:** a catalogue read checks its site before every page (`assertSiteNotRateLimited`) and stops with an error when
@@ -3019,8 +3038,9 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
   per load, shared with the sync's budget for that site) and fills the **User mappings** pickers (JFSHD-117), with the
   editor's note when `truncated` names it; `getAssignableUsers` still reads one page of 100 (`ASSIGNABLE_USERS_PAGE`):
   `GET /api/jira/project/:key/details` answers `assignableUsersTruncated: true` when that page was full and the editor
-  notes it, and any other account id can be typed; `getCreateMetaFields` still stops silently after 20 pages of 200
-  fields.
+  notes it, and any other account id can be typed. `getCreateMetaFields` stops after 20 pages of 200 fields and says so
+  (`truncated` in `GET /api/jira/createmeta`, shown as a check done in part, §32); auto-map and the sync's own read of the
+  create screen use the first 20 pages without a note.
 - **Check:** `src/tests/freshClient.test.ts` and `src/tests/jiraClient.test.ts` (paging parameters, caps and
   `truncated`, `Link` paging below 100 per page, the Data Center fallback only on the first page, TTL from the end of
   the read, a slow read shared, failures not cached, no page to a paused site),

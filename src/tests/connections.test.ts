@@ -1086,7 +1086,7 @@ test('auto-map reads the field catalogue of the Freshservice workspace it is giv
   const jiraConnectionId = addJiraConnection(f.db);
   const freshConnectionId = addFreshConnection(f.db);
   t.mock.method(JiraClient.prototype, 'getProjectFieldsAndStatuses', async () => ({ issueTypes: [{ id: '1', name: 'Incident' }], statuses: [], priorities: [] }));
-  t.mock.method(JiraClient.prototype, 'getCreateMetaFields', async () => []);
+  t.mock.method(JiraClient.prototype, 'getCreateMetaFields', async () => ({ items: [], truncated: false }));
   const fields = t.mock.method(FreshClient.prototype, 'getTicketFields', async () => []);
   const base = { jiraConnectionId, freshConnectionId, jiraProjectKey: 'P', jiraIssueType: 'Incident', direction: 'BIDIRECTIONAL' };
   assert.equal((await f.call('POST', '/api/integrations/auto-map', { ...base, freshWorkspaceId: 3 })).statusCode, 200);
@@ -1411,6 +1411,68 @@ test('a rate limit on a metadata route pauses the connection site like a sync re
   const failed = await f.call('GET', `/api/jira/statuses?connectionId=${ids.jiraConnectionId}`);
   assert.equal(failed.statusCode, 500);
   assert.equal(pause.remainingMs(ids.jiraConnectionId), 0, 'other failures pause nothing');
+  assert.equal('retryAfterSec' in failed.json(), false);
+});
+
+test('a metadata route says in retryAfterSec when a rate limited site can be asked again (JFSHD-182)', async t => {
+  const pause = new RateLimitPause();
+  const f = await fixture(t, { rateLimitPause: pause });
+  let status = 429;
+  const refuse = async function (this: any): Promise<never> {
+    throw Object.assign(new Error('Refused'), { response: { status, headers: status === 429 ? { 'retry-after': '30' } : {} }, connectionId: this.connectionId });
+  };
+  const empty = async () => ({ items: [], truncated: false });
+  t.mock.method(JiraClient.prototype, 'getProjectFieldsAndStatuses', async () => ({ statuses: [], issueTypes: [{ id: '1', name: 'Task' }] }));
+  t.mock.method(JiraClient.prototype, 'getAssignableUsers', refuse);
+  t.mock.method(JiraClient.prototype, 'getCreateMetaFields', refuse);
+  t.mock.method(FreshClient.prototype, 'getTicketFields', refuse);
+  for (const method of ['getAgents', 'getDepartments', 'getGroups', 'getWorkspaces'] as const) t.mock.method(FreshClient.prototype, method, empty);
+  const urls = (ids: { jiraConnectionId: string; freshConnectionId: string }) => [
+    [`/api/jira/createmeta?connectionId=${ids.jiraConnectionId}&projectKey=P&issueType=Task`, ids.jiraConnectionId],
+    [`/api/jira/project/P/details?connectionId=${ids.jiraConnectionId}`, ids.jiraConnectionId],
+    [`/api/fresh/metadata?connectionId=${ids.freshConnectionId}`, ids.freshConnectionId],
+  ];
+  /** A pair of connections to sites of their own, so that one pause says nothing about the next request. */
+  const pair = (n: number) => ({ jiraConnectionId: addJiraConnection(f.db, { config: { baseUrl: `https://site${n}.atlassian.net` } }),
+    freshConnectionId: addFreshConnection(f.db, { config: { domain: `site${n}.freshservice.com` } }) });
+
+  for (let n = 0; n < 3; n++) {
+    const [url, connectionId] = urls(pair(n))[n];
+    const res = await f.call('GET', url);
+    assert.equal(res.statusCode, 500, url);
+    assert.ok(res.json().error, url);
+    assert.ok(res.json().retryAfterSec > 25 && res.json().retryAfterSec <= 30, `${url}: ${res.json().retryAfterSec}`);
+    assert.ok(pause.remainingMs(connectionId) > 25_000, url);
+  }
+
+  status = 403;
+  for (const [url, connectionId] of urls(pair(3))) {
+    const res = await f.call('GET', url);
+    assert.equal(res.statusCode, 500, url);
+    assert.deepEqual(Object.keys(res.json()), ['error'], url);
+    // Nor does it when the site is limited for another reason: the refusal does not end with the pause.
+    pause.pause(connectionId, 60);
+    assert.deepEqual(Object.keys((await f.call('GET', url)).json()), ['error'], url);
+  }
+});
+
+test('a Freshworks catalogue read stopped by an already limited site says when to ask again (JFSHD-182)', async t => {
+  const pause = new RateLimitPause();
+  const f = await fixture(t, { rateLimitPause: pause });
+  const ids = addConnections(f.db);
+  t.mock.method(FreshClient.prototype, 'getTicketFields', async () => []);
+  const catalogues = (['getAgents', 'getDepartments', 'getGroups', 'getWorkspaces'] as const)
+    .map(method => t.mock.method(FreshClient.prototype, method, async () => ({ items: [], truncated: false })));
+  const url = `/api/fresh/metadata?connectionId=${ids.freshConnectionId}`;
+  // A first read puts the connection into the bucket of its site, as any request before the limit does.
+  assert.equal((await f.call('GET', url)).statusCode, 200);
+  pause.pause(ids.freshConnectionId, 45);
+  // The catalogues are now read by the real client, which sends no page to a limited site.
+  for (const catalogue of catalogues) catalogue.mock.restore();
+  const res = await f.call('GET', url);
+  assert.equal(res.statusCode, 500);
+  assert.match(res.json().error, /rate limited; the list was not read completely/);
+  assert.ok(res.json().retryAfterSec > 40 && res.json().retryAfterSec <= 45, String(res.json().retryAfterSec));
 });
 
 // ---------------------------------------------------------------------------------------------

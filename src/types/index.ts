@@ -1055,6 +1055,8 @@ export interface JiraCreateMetaFieldInfo {
 export interface JiraCreateMetaResult {
   issueTypeId: string;
   fields: JiraCreateMetaFieldInfo[];
+  /** The page cap stopped the read, so fields may be missing. */
+  truncated: boolean;
 }
 
 /** One detected problem; `area` tells the dashboard where the operator can act on it. */

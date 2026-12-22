@@ -1531,10 +1531,11 @@ Returns the fields of the create screen of one issue type in one project, so the
 
 #### Responses
 
-- **200 OK**: `hasDefaultValue` is Jira's own flag (Jira fills the field when a create leaves it out). Raw `allowedValues` are not returned; `options` lists their labels (each option's `value`, else its `name`, trimmed, once, disabled options left out) for the rule editor's value mapping pickers, and is absent for a field without allowed values.
+- **200 OK**: `hasDefaultValue` is Jira's own flag (Jira fills the field when a create leaves it out). Raw `allowedValues` are not returned; `options` lists their labels (each option's `value`, else its `name`, trimmed, once, disabled options left out) for the rule editor's value mapping pickers, and is absent for a field without allowed values. `truncated` is `true` when the read stopped after 20 pages of fields while more were indicated, so fields may be missing.
   ```json
   {
     "issueTypeId": "10004",
+    "truncated": false,
     "fields": [
       { "fieldId": "summary", "name": "Summary", "required": true, "hasDefaultValue": false, "schema": { "type": "string", "system": "summary" } },
       { "fieldId": "reporter", "name": "Reporter", "required": true, "hasDefaultValue": true, "schema": { "type": "user", "system": "reporter" } },
@@ -1544,7 +1545,7 @@ Returns the fields of the create screen of one issue type in one project, so the
   ```
 - **400 Bad Request**: `connectionId` missing or not a Jira connection; `{ "error": "projectKey and issueType query parameters are required" }`; `{ "error": "Issue type \"Bug\" is not available in project ITSM" }`.
 - **409 Conflict**: the connection's configuration cannot be read (see above).
-- **500 Internal Server Error**: Jira API request failure (sanitized text).
+- **500 Internal Server Error**: Jira API request failure (sanitized text). Like every Jira and Freshworks metadata route (`/api/jira/*`, `/api/fresh/metadata`), it adds `retryAfterSec` when the site is rate limited: the whole seconds until its pause ends, `{ "error": "HTTP 429 Rate Limit Exceeded: …", "retryAfterSec": 30 }`.
 
 #### Example cURL
 
@@ -3772,7 +3773,7 @@ curl -H "Authorization: Bearer $MANAGEMENT_API_TOKEN" -X POST http://localhost:3
 | `GET` | `/api/backups/:name/download` | Download a backup (needs `SETTINGS_ENCRYPTION_KEY`) | None | SQLite file |
 | `GET` | `/api/jira/projects` | List browsable Jira projects (up to 100 pages) | Query: `connectionId` | `{ projects: [...], truncated }` |
 | `GET` | `/api/jira/project/:key/details` | Get project issue types, statuses, fields, assignable users | Query: `connectionId` | `{ project, statuses, fields, assignableUsers }` |
-| `GET` | `/api/jira/createmeta` | Fields of an issue type's create screen (required, Jira default) | Query: `connectionId`, `projectKey`, `issueType` | `{ issueTypeId, fields: [...] }` |
+| `GET` | `/api/jira/createmeta` | Fields of an issue type's create screen (required, Jira default) | Query: `connectionId`, `projectKey`, `issueType` | `{ issueTypeId, truncated, fields: [...] }` |
 | `POST` | `/api/jira/jql/test` | Count and sample the issues a JQL filter matches in the project and issue type (read-only; invalid JQL is `valid: false`) | `{ connectionId, jql, projectKey?, issueType? }` | `{ valid, jql, count, sampleKeys, error }` |
 | `GET` | `/api/jira/issuetypes` | List Jira issue types | Query: `connectionId` | `{ issueTypes: [...] }` |
 | `GET` | `/api/jira/statuses` | List Jira statuses | Query: `connectionId` | `{ statuses: [...] }` |

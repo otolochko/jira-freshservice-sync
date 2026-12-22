@@ -33,6 +33,9 @@ export class MetadataListCache {
   }
 }
 
+/** A catalogue read was stopped because its site is paused or held for its rate limit. */
+export class SiteRateLimitedError extends Error {}
+
 /**
  * Stops a catalogue read before it sends a page to a site that is paused or held for its rate limit (by a 429 of this
  * read, a parallel one, or the sync). Pacing never waits out a pause, so without this a read would keep paging into an
@@ -40,6 +43,6 @@ export class MetadataListCache {
  */
 export function assertSiteNotRateLimited(rateLimit: ClientRateLimit | undefined, provider: 'Jira' | 'Freshworks'): void {
   if (rateLimit && rateLimit.rateLimits.remainingMs(rateLimit.connectionId) > 0) {
-    throw new Error(`The ${provider} site is rate limited; the list was not read completely. Try again later.`);
+    throw new SiteRateLimitedError(`The ${provider} site is rate limited; the list was not read completely. Try again later.`);
   }
 }

@@ -53,6 +53,7 @@ import { templatePlaceholders } from '../services/sync/textTemplate.js';
 import { buildHealthReport } from '../services/health/healthReport.js';
 import { inboxDetails, inboxDetailsWithJobGroups, inboxJobGroupPage, inboxSummary, type InboxErrorHandler } from '../services/health/inbox.js';
 import { redactError, redactMarkers, serializeErrorSafely } from '../services/http/logSafety.js';
+import { SiteRateLimitedError } from '../services/http/metadataList.js';
 import { METRICS_CONTENT_TYPE, renderMetrics } from '../services/health/metrics.js';
 import { applyRateLimit, rateLimitedConnections, type RateLimitPause } from '../services/queue/rateLimitPause.js';
 import type { QueueWorker } from '../services/queue/queueWorker.js';
@@ -1388,13 +1389,15 @@ export async function apiRoutes(
   /**
    * A failed metadata request answers 500. A provider rate limit also pauses the connection's site and parks its jobs,
    * as a sync request would: the route shares the sync's paced client, whose 429 ends a Freshworks budget hold (§20, §33).
+   * `retryAfterSec` then says when the site can be asked again, also when the read stopped because it was already limited.
    */
   const metadataFailure = (reply: FastifyReply, err: unknown, connectionId: string) => {
     const classified = classifySyncError(err);
     if (classified.category === 'RATE_LIMIT' && opts.rateLimitPause) {
       applyRateLimit(opts.rateLimitPause, db, rateLimitedConnections(err, [connectionId]), classified.retryDelaySec ?? 60);
     }
-    return reply.code(500).send({ error: classified.sanitizedMessage });
+    const waitMs = classified.category === 'RATE_LIMIT' || err instanceof SiteRateLimitedError ? opts.rateLimitPause?.remainingMs(connectionId) ?? 0 : 0;
+    return reply.code(500).send({ error: classified.sanitizedMessage, ...(waitMs > 0 ? { retryAfterSec: Math.ceil(waitMs / 1000) } : {}) });
   };
 
   fastify.get('/jira/projects', async (req, reply) => {
@@ -1482,8 +1485,8 @@ export async function apiRoutes(
     try {
       const issueType = projectIssueType(await client.getProjectFieldsAndStatuses(projectKey), issueTypeName);
       if (!issueType) return reply.code(400).send({ error: `Issue type "${issueTypeName}" is not available in project ${projectKey}` });
-      const fields = await client.getCreateMetaFields(projectKey, String(issueType.id));
-      const result: JiraCreateMetaResult = { issueTypeId: String(issueType.id), fields: fields.map(({ allowedValues, ...field }) => {
+      const { items, truncated } = await client.getCreateMetaFields(projectKey, String(issueType.id));
+      const result: JiraCreateMetaResult = { issueTypeId: String(issueType.id), truncated, fields: items.map(({ allowedValues, ...field }) => {
         const options = allowedValueLabels(allowedValues);
         return options.length ? { ...field, options } : field;
       }) };
@@ -1578,7 +1581,7 @@ export async function apiRoutes(
         jiraClient.getCreateMetaFields(body.jiraProjectKey, String(issueType.id)),
         freshClient.getTicketFields(body.freshWorkspaceId)
       ]);
-      const fields = suggestFieldMappings(createMeta, freshFields, body.direction);
+      const fields = suggestFieldMappings(createMeta.items, freshFields, body.direction);
       const statuses = suggestStatusMappings(collectProjectStatuses(meta), freshStatusChoices(freshFields));
       return {
         fieldMappings: fields.mappings,
