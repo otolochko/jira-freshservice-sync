@@ -10,9 +10,10 @@ import { buildFreshToJiraCreateInput, freshToJiraUpdateSummary, resolveFreshToJi
 import { describeSkippedJiraFields, type JiraFieldMetaMap } from './jiraFieldShaping.js';
 import { createWithRecovery, needsCreationRecoveryReview, guardPendingCreationTarget, CREATION_RECOVERY_REVIEW_MESSAGE } from './creationRecovery.js';
 import { extractJiraCustomFields, findPreferredFieldMapping, isJiraIssueKeyField, jiraMappedStatus, jiraTargetField, mapCustomFieldsFreshToJira } from './fieldMappers.js';
+import { isJiraStatusField } from './fieldMapping.js';
 import { describeTriggerFilters, matchesTriggerFilters, resolveActiveTriggerFilters, traceTriggerFilters } from './triggerFilters.js';
 import type { JiraClient } from '../jira/jiraClient.js';
-import { buildFreshBaseline, calculateChecksum, changedMappingSignatureKeys, firstFieldChange, hasCurrentStatusMapping, jiraFieldMatches, jiraStatusCategory, mappingSignatures, recordJiraWrite, snapshotFieldChanges, statusMappingOf, statusMatrixReplay, storedJiraDescription, withStatusMapping, type SnapshotFieldChange } from './linkSnapshots.js';
+import { buildFreshBaseline, buildJiraBaseline, calculateChecksum, changedMappingSignatureKeys, completeJiraBaseline, firstFieldChange, hasCurrentStatusMapping, jiraFieldMatches, jiraStatusCategory, mappingSignatures, recordJiraWrite, snapshotFieldChanges, statusMappingOf, statusMatrixReplay, storedJiraDescription, withStatusMapping, type SnapshotFieldChange } from './linkSnapshots.js';
 import { applyInitialJiraStatus, JiraTransitionUnavailableError, jiraTransitionHops, jiraTransitionOptions, transitionJiraIssue } from './jiraTransitions.js';
 import { hasStatusRowsFor, resolveFreshStatusToJira } from './statusPriorityMapping.js';
 import { inlineImageRegistry } from './attachmentSync.js';
@@ -23,8 +24,6 @@ import { warnSwallowed, type SyncHandlerContext } from './handlerContext.js';
 import { classifySyncError } from '../queue/errorClassifier.js';
 import { currentTrace, type TraceSession } from '../trace/traceContext.js';
 import { describeFieldTextDifference, describeTextDifference, isSecretFieldName, redactMappedSecretFields, traceFieldName, traceFieldValue, traceValue } from '../trace/traceValues.js';
-
-const isStatusField = (key: string): boolean => /^(?:fields\.)?status(?:\.|$)/.test(key);
 
 /**
  * Writes decision lines to the run's debug trace, when there is one (Project Pitfalls §48): `write` runs only inside a
@@ -324,6 +323,18 @@ export async function handleFreshEvent(ctx: SyncHandlerContext, event: FreshSync
     const rawStatus = ticket.status;
     const { snapshot: currentFreshSnapshot, checksum: currentChecksum } = buildFreshBaseline(ticket, integration);
 
+    // An unfinished creation whose readback failed: its Jira baseline is completed before anything below writes or compares
+    // it, or the next Jira -> Freshworks run takes what Jira gave the issue for a change (JFSHD-217).
+    const createdBaseline = link?.metadata?.jiraSnapshot;
+    if (link && createdBaseline && createdBaseline.status === undefined && !explicitRecoveryResume && !link.metadata?.pendingCreationRecovery &&
+        (link.metadata?.pendingPostCreate || link.metadata?.pendingJiraDescription)) {
+      const issue = await readBackJiraIssue(jiraClient, link.jiraIssueKey);
+      if (issue) {
+        link.metadata = { ...link.metadata, jiraSnapshot: completeJiraBaseline(createdBaseline, buildJiraBaseline(issue, integration).snapshot) };
+        ctx.db.saveSyncLink(link);
+      }
+    }
+
     // Retry only the incomplete creation description. Do not let the timestamp
     // of our own Jira creation suppress the retry, or overwrite a later edit.
     if (link?.metadata?.pendingJiraDescription && !explicitRecoveryResume) {
@@ -506,7 +517,7 @@ export async function handleFreshEvent(ctx: SyncHandlerContext, event: FreshSync
           const customFields = { ...snapshot.customFields };
           const observed = extractJiraCustomFields(target.fields, integration.fieldMappings, target.key);
           for (const [key, value] of Object.entries(observed)) {
-            if (isStatusField(key)) customFields[key] = value;
+            if (isJiraStatusField(key)) customFields[key] = value;
           }
           link.metadata = { ...link.metadata, jiraSnapshot: { ...snapshot, status: target.fields.status.name, statusCategory: jiraStatusCategory(target.fields.status),
             statusMapping: statusMappingOf('JIRA', target.fields.status.name, integration), customFields } };
@@ -539,7 +550,7 @@ export async function handleFreshEvent(ctx: SyncHandlerContext, event: FreshSync
           // including a new assignee or mapped custom field, retain conflict protection.
           targetSnapshot.status = previous.status;
           targetSnapshot.customFields = Object.fromEntries(Object.entries(targetSnapshot.customFields || {}).filter(([key]) =>
-            !isStatusField(key)));
+            !isJiraStatusField(key)));
         }
         // The first synced field of the issue that changed since the last sync; read only when the issue is newer.
         const targetChange = targetIsNewer ? firstFieldChange(previous, targetSnapshot) : undefined;
@@ -620,7 +631,8 @@ export async function handleFreshEvent(ctx: SyncHandlerContext, event: FreshSync
           ...createFields,
           summary: createSummary,
           description: resolvedDescription,
-          ...(resolvedStatus !== undefined ? { status: { name: resolvedStatus } } : {}),
+          // The whole observed status, so a mapping that reads its id or category has a baseline too.
+          ...(resolvedStatus !== undefined ? { status: fields?.status?.name === resolvedStatus ? fields.status : { name: resolvedStatus } } : {}),
           ...(resolvedPriority !== undefined ? { priority: { name: resolvedPriority } } : {}),
           ...(resolvedAssignee !== undefined ? { assignee: { accountId: resolvedAssignee } } : targetJiraAssignee !== undefined ? { assignee: targetJiraAssignee } : {})
         };
@@ -734,6 +746,16 @@ export async function handleFreshEvent(ctx: SyncHandlerContext, event: FreshSync
         }
       });
 
+      // The issue as Jira created it (its default status, priority and assignee) is the Jira baseline until the steps below,
+      // which can fail, are done: without it a Jira -> Freshworks run before the retry takes those values for a Jira change
+      // and writes them over the ticket's (JFSHD-217, Project Pitfalls §30).
+      let createdReadBack: JiraIssue | undefined;
+      if (!recoveredCreation && (targetJiraStatus || pendingDescription)) {
+        createdReadBack = await readBackJiraIssue(jiraClient, jiraKey);
+        const saved = createdReadBack && ctx.db.getSyncLinkByFreshId(freshConnectionId, ticketId);
+        if (saved) ctx.db.saveSyncLink({ ...saved, metadata: { ...saved.metadata, jiraSnapshot: buildJiraSnapshot(undefined, createdReadBack, jiraKey) } });
+      }
+
       // Linking steps: issue key field, remote link, Jira link field and pairing comment/note (JFSHD-108).
       await writeLinkArtifacts(ctx.db, jiraClient, freshClient, {
         integration, linkId: newLinkId, jiraKey, freshTicketId: ticketId, jiraBaseUrl: jiraConfig.baseUrl, remoteLinkStatus: rawStatus,
@@ -790,7 +812,7 @@ export async function handleFreshEvent(ctx: SyncHandlerContext, event: FreshSync
             jiraMappingSignatures: mappingSignatures(integration, 'JIRA_TO_FRESH'),
             freshSnapshot: currentFreshSnapshot,
             pendingPostCreate: targetJiraStatus ? true : undefined,
-            jiraSnapshot: buildJiraSnapshot(undefined, descReadBack, jiraKey),
+            jiraSnapshot: buildJiraSnapshot(undefined, createdReadBack ?? descReadBack, jiraKey),
             pendingJiraDescription: undefined,
             omittedDescriptionImages,
             transferredDescriptionImages: transferredImages
@@ -800,14 +822,14 @@ export async function handleFreshEvent(ctx: SyncHandlerContext, event: FreshSync
 
       // Last post-create step: everything above is idempotent or non-fatal, so a retry only redoes this.
       let snapshotStatus = targetJiraStatus;
-      let finalReadBack: JiraIssue | undefined = descReadBack;
+      let finalReadBack: JiraIssue | undefined = createdReadBack ?? descReadBack;
       if (!recoveredCreation && targetJiraStatus) {
         snapshotStatus = await applyInitialJiraStatus(ctx.db, jiraClient, integration, event, jiraKey, ticketId, targetJiraStatus, async hops => {
           // The saved link keeps pendingPostCreate, so the retry continues from the status reached.
           const saved = ctx.db.getSyncLinkByFreshId(freshConnectionId, ticketId);
           if (saved) await recordReachedJiraStatus(ctx, jiraClient, integration, saved, hops);
         });
-        finalReadBack = await readBackJiraIssue(jiraClient, jiraKey);
+        finalReadBack = await readBackJiraIssue(jiraClient, jiraKey) ?? createdReadBack;
       } else if (!recoveredCreation && !finalReadBack) {
         finalReadBack = await readBackJiraIssue(jiraClient, jiraKey);
       }
@@ -887,16 +909,13 @@ export async function handleFreshEvent(ctx: SyncHandlerContext, event: FreshSync
         const observed = await readBackJiraIssue(jiraClient, link.jiraIssueKey);
         const observedStatus = observed?.fields?.status?.name;
         const statusMatches = resumedStatus !== undefined && observedStatus !== undefined && observedStatus.toLowerCase() === String(resumedStatus).toLowerCase();
-        // The category is known only from a readback showing the status; a category of an earlier status would be wrong.
-        const statusCategory = statusMatches ? jiraStatusCategory(observed?.fields?.status) : undefined;
         withTrace(trace => trace.info(`Initial status after creation: Jira shows "${observedStatus ?? 'unknown'}"`, {
           applied: resumedStatus, observedStatus, matched: statusMatches,
           snapshotStatus: statusMatches ? 'the status Jira shows' : 'the status applied (no readback confirmed it)'
         }));
-        const resumedSnapshot = link.metadata.jiraSnapshot
-          ? { ...link.metadata.jiraSnapshot, status: statusMatches ? observedStatus : resumedStatus, statusCategory }
-          : (resumedStatus !== undefined ? { status: resumedStatus, statusCategory } : undefined);
-        const jiraSnapshot = resumedSnapshot && withStatusMapping('JIRA', resumedSnapshot, integration);
+        // Recorded like any status write, field mappings that read the Jira status included, so the next Jira -> Freshworks run
+        // does not copy it back to the ticket (JFSHD-217).
+        if (resumedStatus !== undefined) recordJiraWrite(link, integration, {}, undefined, statusMatches ? observedStatus : String(resumedStatus), observed, true);
         // As on a creation: an initial status the workflow refused leaves the ticket status unsynced on purpose (JFSHD-214).
         const initialRefused = !createStatusMappingSpec && createStatusMapping !== undefined &&
           String(resumedStatus ?? '').toLowerCase() !== createStatusMapping.toLowerCase();
@@ -904,7 +923,7 @@ export async function handleFreshEvent(ctx: SyncHandlerContext, event: FreshSync
         // policy suppresses the rest of this run.
         const refusedFreshSnapshot = initialRefused && link.metadata.freshSnapshot
           ? withStatusMapping('FRESH', { ...link.metadata.freshSnapshot, status: rawStatus }, integration) : undefined;
-        link.metadata = { ...link.metadata, pendingPostCreate: undefined, ...(jiraSnapshot ? { jiraSnapshot } : {}),
+        link.metadata = { ...link.metadata, pendingPostCreate: undefined,
           ...(initialRefused ? { unsyncedStatus: { side: 'FRESH' as const, status: rawStatus as number } } : {}),
           ...(refusedFreshSnapshot ? { freshSnapshot: refusedFreshSnapshot } : {}) };
         ctx.db.saveSyncLink(link);

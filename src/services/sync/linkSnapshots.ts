@@ -2,7 +2,7 @@
 import crypto from 'node:crypto';
 import { adfToHtml, descriptionToAdf, normalizeDescription, stripCreationMarkersHtml } from '../jira/adfHelper.js';
 import type { EntityFieldSnapshot, FieldMapping, FreshTicket, IntegrationRule, JiraIssue, LinkState, PendingWork, StatusMappingRecord, SyncLink, SyncLinkMetadata } from '../../types/index.js';
-import { classifyFreshField } from './fieldMapping.js';
+import { classifyFreshField, isJiraStatusField } from './fieldMapping.js';
 import { extractFieldValue, extractFreshCustomFields, extractJiraCustomFields } from './fieldMappers.js';
 import { explainFreshStatusToJira, explainJiraStatusToFresh } from './statusPriorityMapping.js';
 import { currentTrace } from '../trace/traceContext.js';
@@ -92,6 +92,19 @@ export function buildJiraBaseline(issue: JiraIssue, integration: IntegrationRule
     customFields: jiraCustomFields
   });
   return { snapshot, checksum };
+}
+
+/**
+ * A Jira baseline without a status (the readback of its creation failed, or an earlier version saved the link) completed
+ * with what the issue has now: its status, with the mapped fields that read it, and a priority or assignee the creation did
+ * not write. A missing baseline is no Jira change (JFSHD-217, Project Pitfalls §30).
+ */
+export function completeJiraBaseline(stored: EntityFieldSnapshot, current: EntityFieldSnapshot): EntityFieldSnapshot {
+  return {
+    ...stored, status: current.status, statusCategory: current.statusCategory, statusMapping: current.statusMapping,
+    priority: stored.priority ?? current.priority, assignee: stored.assignee ?? current.assignee,
+    customFields: { ...stored.customFields, ...Object.fromEntries(Object.entries(current.customFields ?? {}).filter(([key]) => isJiraStatusField(key))) }
+  };
 }
 
 /**

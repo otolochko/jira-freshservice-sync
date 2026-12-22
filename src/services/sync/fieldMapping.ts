@@ -21,3 +21,6 @@ export function classifyFreshField(field: string): { kind: 'standard' | 'custom'
   const key = standardFields[trimmed.toLowerCase()];
   return key ? { kind: 'standard', key } : { kind: 'custom', key: trimmed };
 }
+
+/** Whether a Jira field key (of a field mapping or a snapshot) reads the issue status: `status`, `status.name`, `fields.status`. */
+export const isJiraStatusField = (key: string): boolean => /^(?:fields\.)?status(?:\.|$)/.test(key);

@@ -2673,6 +2673,27 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
 - **Why:** the first hop makes Jira the newer side, so a `LAST_WINS` resync or a forced Jira push would otherwise revert
   the ticket to the intermediate status and lose the Freshworks change the chain was writing. It is in `pendingWork` (the pair stays in the active sweep group, §12), `linkPendingText`, and
   `linkPushOptions` hides the push from Jira while it is set (§13).
+- **Rule (creation baseline, JFSHD-217):** a Freshworks → Jira creation reads the new issue back right after its first link
+  save, before any step that can fail (description images, the initial transition), and records what Jira gave it (default
+  status, priority, default assignee, mapped status fields) as the Jira baseline through `buildJiraSnapshot`. The read is
+  made only when such a step follows (an initial status to apply or description images). A new step that can end the
+  creation run early must come after it, and a later save of the same run must keep that baseline: also when its own
+  readback failed, and instead of a later readback that may already hold a Jira user's change.
+- **Rule:** a baseline without a status (that readback failed, or an earlier version saved the link) is no Jira change.
+  `completeJiraBaseline` fills it with what the issue has now (the status with its mapped fields, and a priority or assignee
+  the creation did not write), and nothing of that is copied: in Jira → Freshworks while the status is held
+  (`pendingPostCreate`, or `unsyncedStatus` of the Freshworks side, §50), in Freshworks → Jira before the description repair
+  and the post-create resume.
+- **Rule:** a real Jira move during the hold is copied once and then clears `pendingPostCreate` too, but only when a
+  status was written to the ticket: a move without a status row leaves the initial status to the resume, as when no
+  Jira → Freshworks run came in between.
+- **Rule:** the post-create resume records the status it applied with `recordJiraWrite` (with `refreshMirrors`), like any
+  other transition, so field mappings that read the Jira status get their baseline too.
+- **Why:** the first link save had no status, priority or assignee, so a Jira → Freshworks run before the retry took the
+  workflow's default status for a Jira change: a ticket created as Closed became Open, and the retry then moved the issue
+  to To Do. A default assignee was assigned to the ticket the same way. A copied move whose code maps back to another Jira
+  status (In Review → `3` → In Progress) was undone by the resume, and a resume that left the mapped status fields behind
+  let the next run write Done → `4` over a Closed ticket.
 - **Rule:** the three new rule settings are not part of `mappingSignatures`, so editing them re-sends nothing.
   `freshClosedStatuses` changes only the closed sweep classification (§12), never `closesFreshTicket` or the resolve
   fields. External import (`POST /api/integrations/import/external`) saves `jiraTransitionFields`,
@@ -2681,6 +2702,17 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
 - **Known remainders:**
   - A crash between two steps of a path, before the reached status is recorded, leaves no record: the next Jira →
     Freshworks poll may copy the intermediate status to Freshworks once, and the chain is not marked pending.
+  - An initial transition that Jira applied but whose answer was lost (a timeout) looks like a Jira user's move: a Jira →
+    Freshworks run before the retry copies its mapping once (Closed becomes Resolved with a `Done` ⟷ `4` row).
+  - A post-create resume that runs before a Jira user's move was copied applies the initial status over that move.
+  - A Jira user's move made before a missing baseline was completed (the creation's readback failed) becomes that baseline:
+    it is not copied, and a pending initial status is applied over it.
+  - A creation whose description images failed and whose ticket has a code without a Jira status (`6`) ends without the
+    `unsyncedStatus` marker of §50, so a forced Resync choosing Jira writes over that code.
+  - On a rule without status rows, a ticket in such a code has neither a pending status nor that marker: when the
+    creation's only readback fails, the next Jira → Freshworks run still writes Jira's default status over the code.
+  - Only the account of a default assignee and the name of a default priority are recorded. A field mapping that reads
+    another property of them (`assignee.displayName`), or any of them after a failed readback, copies it to the ticket once.
   - Fields skipped or not allowed on a creation's initial transition are not logged; only the update path names them
     in its `UPDATE_ISSUE` entry.
   - The rule preview shows only the target status (§10), and the transition error hint also matches sub-task errors
@@ -2698,7 +2730,10 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
   Jira → Freshworks; a Jira
   user moving the issue meanwhile (copied once, never resumed over); creation paths with the category of the finished
   status; the one-time copy of a transition-written mapped field and no echo
-  after it; the update log), `src/tests/jiraClient.test.ts` (`expand` and the transition body),
+  after it; the update log), `src/tests/pendingInitialStatus.test.ts` (a failed initial transition: both orders of the
+  Jira → Freshworks run and the retry, a failed first or last readback, a real Jira move, default assignee and priority,
+  field-mapped statuses, description images),
+  `src/tests/jiraClient.test.ts` (`expand` and the transition body),
   `src/tests/dashboardErrorHints.test.ts` (the hint and its pinned templates), and for the unavailable transition of an
   update and the `SKIPPED` creation entry `src/tests/unmappedStatusSkip.test.ts` (update cases), `src/tests/jiraTransitionFields.test.ts` and `src/tests/postCreateResume.test.ts`.
 
