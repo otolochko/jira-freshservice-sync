@@ -104,8 +104,9 @@ test('GET /api/traces filters, normalises the record and pages by cursor', async
   assert.deepEqual(await idsFor('record=sd-2'), [c.id], 'a Jira key is upper-cased like the Activity logs search');
   assert.deepEqual(await idsFor('record=%2399'), []);
   assert.deepEqual(await idsFor('record=&kind=&failed='), [c.id, b.id, a.id]);
-  const day = new Date().toISOString().slice(0, 10);
-  assert.deepEqual(await idsFor(`from=${day}&to=${day}`), [c.id, b.id, a.id]);
+  // The traces start an hour ago, which is yesterday just after midnight UTC.
+  const dayOf = (item: typeof a) => new Date(item.startedAt).toISOString().slice(0, 10);
+  assert.deepEqual(await idsFor(`from=${dayOf(a)}&to=${dayOf(c)}`), [c.id, b.id, a.id]);
   assert.deepEqual(await idsFor('to=2001-01-01'), []);
 
   const first = (await f.get('/traces?limit=2')).json() as TracePage;
