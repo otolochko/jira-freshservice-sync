@@ -59,7 +59,7 @@ All files are in [`docs/`](docs/). They are large (`api-reference.md` and `proje
 |---|---|---|
 | System design, data flow, module map | `architecture.md` | |
 | Sync handlers, anti-loop, conflict policy, identity | `sync-engine.md` §1–3, §13 | 1, 2, 35, 42 |
-| Field, status, priority and user mapping; trigger filters | `sync-engine.md` §4–8, `configuration.md` §3 | 9, 11, 21, 31, 45, 49, 50 |
+| Field, status, priority and user mapping; trigger filters | `sync-engine.md` §4–8, `configuration.md` §3 | 9, 11, 21, 31, 45, 49, 50, 51 |
 | Jira transitions, templates, labels ⟷ tags | `configuration.md` §3.5, §3.13 | 30, 36 |
 | Comments, attachments, inline images, sub-tasks | `sync-engine.md` §9–12 | 1–4, 6, 43, 44 |
 | Record creation, recovery, creation intents | `database.md` §3.11, `api-reference.md` (Resolving uncertain remote creations) | 5, 7, 14, 28, 45 |

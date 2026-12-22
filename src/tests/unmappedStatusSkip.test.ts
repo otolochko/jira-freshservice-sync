@@ -895,6 +895,39 @@ test('Resync after a skipped Closed ticket: Jira is chosen (newer), the other fi
   assert.deepEqual(entries(f, 'FAILED'), []);
 });
 
+test('Resync of a held Closed ticket passes a business rule that requires a resolution note on every update (JFSHD-218)', async t => {
+  const run = async (ruleOver: Partial<IntegrationRule>) => {
+    const f = await closedWithSkip(t, ruleOver);
+    const update = f.fresh.updateTicket;
+    // Freshservice checks the ticket as the update leaves it, whatever the update writes (checked on the sandbox).
+    f.fresh.updateTicket = async (id: number, payload: any, options?: { bypassMandatory?: boolean }) => {
+      const after = { ...f.ticket, ...payload };
+      if ([4, 5].includes(after.status) && !after.resolution_notes && !options?.bypassMandatory) {
+        throw Object.assign(new Error('Request failed with status code 400'), { response: { status: 400, data: { description: 'Validation failed',
+          errors: [{ field: 'business_rules', message: 'Business Rules Violated - Resolution Note is required', code: 'invalid_value' }] } } });
+      }
+      return update(id, payload);
+    };
+    return f;
+  };
+  const refused = await run({});
+  await assert.rejects(refused.engine.resyncLink('rule', 'link'), /status code 400/, 'control: without resolve settings the update is refused');
+
+  const settings: Array<[Partial<IntegrationRule>, string | undefined]> = [
+    [{ freshResolveFields: [{ field: 'resolution_notes', value: 'Note for {{jiraKey}}' }] }, 'Note for P-1'],
+    [{ freshBypassMandatoryOnResolve: true }, undefined]
+  ];
+  for (const [ruleOver, note] of settings) {
+    const f = await run(ruleOver);
+    assert.equal(await f.engine.resyncLink('rule', 'link'), true);
+    assert.equal(f.ticket.status, 5);
+    assert.equal(f.ticket.resolution_notes, note);
+    assert.ok(f.freshWrites.length >= 1 && f.freshWrites.every(payload => !('status' in payload)), JSON.stringify(f.freshWrites));
+    assert.deepEqual(f.stored().metadata!.unsyncedStatus, { side: 'FRESH', status: 5 }, 'still held');
+    assert.deepEqual(entries(f, 'FAILED'), []);
+  }
+});
+
 test('Resync after a transition path stopped part way (ticket 4, Done unreachable): the ticket stays 4', async t => {
   const f = handlerFixture(t, { workflow: NO_DONE(), paths: DONE_PATH });
   f.editFresh({ status: 4, subject: 'Renamed in Freshworks' });

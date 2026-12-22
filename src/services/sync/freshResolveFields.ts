@@ -1,4 +1,4 @@
-/** Fields a rule adds to the Freshworks update that resolves or closes a ticket. */
+/** Fields a rule adds to the Freshworks update that resolves or closes a ticket, or that changes one that already is. */
 import { normalizeFreshPayload } from '../freshservice/freshPayload.js';
 import type { FreshResolveField, FreshTicket } from '../../types/index.js';
 import { classifyFreshField } from './fieldMapping.js';
@@ -18,7 +18,16 @@ export function closesFreshTicket(update: { status?: unknown }): boolean {
 }
 
 /**
- * Adds the rule's resolve/close fields to an update that closes the ticket.
+ * True when the ticket is Resolved (4) or Closed (5) once the update is written: the update sets that status, or it sets
+ * none and the ticket has it. Freshservice checks its business rules on every update of such a ticket, not only on the
+ * one that closes it (JFSHD-218). `readTicket` is called only when the update sets no status.
+ */
+export async function leavesFreshTicketClosed(update: { status?: unknown }, readTicket: () => Promise<Pick<FreshTicket, 'status'>>): Promise<boolean> {
+  return closesFreshTicket(update.status === undefined ? await readTicket() : update);
+}
+
+/**
+ * Adds the rule's resolve/close fields to an update that leaves the ticket closed (see {@link leavesFreshTicketClosed}).
  * A field the update already sets, or that already has a value in the ticket, is left alone,
  * so a field mapping and an agent's own text both win over the fixed value.
  * Returns the configured names of the fields it added.
