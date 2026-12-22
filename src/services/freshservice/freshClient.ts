@@ -15,6 +15,7 @@ const METADATA_PAGE_SIZE = 100;
 const METADATA_MAX_PAGES = 50;
 
 const FRESHDESK_NO_WORKSPACES = 'Freshdesk has no workspaces; clear the Freshservice workspace of this rule';
+const FRESHDESK_NO_DEPARTMENT_QUERY = 'Freshdesk has no departments; remove department_id from the migration query, and clear the Freshworks department if this rule has one';
 const FRESHDESK_NO_TASKS = 'Freshdesk has no ticket tasks; turn off sub-task sync for this rule';
 
 /** 403/404 mean no permission or the feature is absent on this platform; anything else is a real failure. */
@@ -451,25 +452,27 @@ export class FreshClient {
       return { tickets, pageSize };
     }
 
-    // 2. Department-based query: e.g. "department_id:12345"; on Freshdesk also a company: "company_id:12345"
+    // 2. A Freshdesk company: "company_id:12345". The Freshservice listing refuses `department_id` (HTTP 400), so a
+    // department is a filter expression there (below).
     const isDesk = this.config.platform === 'freshdesk';
-    const scopeMatch = q.match(isDesk ? /^(department|company)_id:(\d+)$/ : /^(department)_id:(\d+)$/);
-    if (scopeMatch) {
-      const [, scope, id] = scopeMatch;
-      if (Number(id) === 0) throw new Error(`Invalid ${scope} ID in migration filter`);
-      if (isDesk && page > 300) {
+    // Refused anywhere in a query, except inside a quoted value.
+    if (isDesk && /\bdepartment_id:/.test(q.replace(/'[^']*'/g, ''))) throw Object.assign(new Error(FRESHDESK_NO_DEPARTMENT_QUERY), { status: 400 });
+    const companyId = isDesk ? q.match(/^company_id:(\d+)$/)?.[1] : undefined;
+    if (companyId !== undefined) {
+      if (Number(companyId) === 0) throw new Error('Invalid company ID in migration filter');
+      if (page > 300) {
         throw new Error('Freshdesk ticket listing page limit reached; narrow the migration scope');
       }
-      const pageSize = scope === 'company' ? 100 : 30;
+      const pageSize = 100;
       const res = await this.client.get('/api/v2/tickets', {
-        params: { [`${scope}_id`]: id, page, per_page: pageSize, updated_since: historicalSince, ...this.workspaceParam(workspaceId) }
+        params: { company_id: companyId, page, per_page: pageSize, updated_since: historicalSince }
       });
       const tickets = Array.isArray(res.data) ? res.data : res.data?.tickets;
       if (!Array.isArray(tickets)) throw new Error('Invalid Freshworks ticket listing response');
       return { tickets, pageSize };
     }
 
-    // 3. Custom query expression: e.g. "status:2" or "created_at:>'2024-01-01'"
+    // 3. Custom query expression: e.g. "status:2", "created_at:>'2024-01-01'" or, on Freshservice, "department_id:12345"
     if (isDesk && page > 10) throw new Error('Freshdesk filter page limit reached; narrow the migration query');
     const unquoted = q.startsWith('"') && q.endsWith('"') ? q.slice(1, -1) : q;
     // The filter endpoint refused a `workspace_id` URL parameter (HTTP 400) on an account with one workspace and took it on

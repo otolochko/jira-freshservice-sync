@@ -2481,10 +2481,11 @@
             <input 
               type="text" 
               x-model="migrationForm.query"
-              :placeholder="migrationForm.direction === 'JIRA_TO_FRESH' ? 'project = SD AND created >= -30d ORDER BY created ASC' : 'updated_since=2024-01-01T00:00:00Z'"
+              :placeholder="migrationForm.direction === 'JIRA_TO_FRESH' ? 'project = SD AND created >= -30d ORDER BY created ASC' : &quot;created_at:>'2024-01-01'&quot;"
               class="w-full bg-slate-900 border border-slate-700/80 rounded-md px-4 py-2 text-sm text-fg font-mono placeholder-slate-500 focus:border-blue-500 transition-colors">
           </div>
           <p class="text-[11px] text-slate-500 mt-1">Leave blank to process all tickets in the selected scope</p>
+          <p x-show="migrationReadsFreshdesk" class="text-[11px] text-slate-500 mt-1">Freshdesk limits: without a query, or with only company_id:N, a run reads the newest 30,000 tickets and fails if there are more; any other query can match at most 300. For more, run one query per created_at range.</p>
         </div>
 
         <!-- Controls: Dry Run & Execute -->

@@ -2817,7 +2817,7 @@ Simulates a migration query against Jira or Freshworks to preview the matched it
     ]
   }
   ```
-- **400 Bad Request**: Missing `integrationId` or `direction`.
+- **400 Bad Request**: Missing `integrationId` or `direction`, or a refused query (an invalid one, more than 300 matches on Freshdesk, or a query with `department_id` there, which has no departments).
 - **404 Not Found**: Unknown integration rule.
 - **500 Internal Server Error**: API failure.
 
@@ -2882,7 +2882,7 @@ Starts an asynchronous bulk historical migration task. The task runs in the back
     }
   }
   ```
-- **400 Bad Request**: Missing mandatory parameters.
+- **400 Bad Request**: Missing mandatory parameters, a rule that cannot run this migration (disabled, a missing connection, another direction), or a query the dry run refuses (above). No task is created.
 - **409 Conflict**: A migration or a [link reconcile](#post-apiintegrationsidreconcile-links) of the rule is already running, or sync is paused for maintenance (`Sync is paused for maintenance; resume it before starting a migration`). A task that is already running when the pause starts stays `RUNNING` and waits before its next page or item until the resume (an item whose sync had begun finishes first); it can still be cancelled.
 - **500 Internal Server Error**: Upstream failure or integration not found.
 

@@ -3779,8 +3779,10 @@ The 2026-12-14 audit of the differences is docs/freshdesk-parity-audit.md.
   types include it, in the catalogue's spelling, because Freshdesk types are the account's own.
 - **Rule (client):** `FreshClient.createTask`, `updateTask` and `getTasks` throw status 400 on Freshdesk before any
   request, and the client never adds a rule's workspace to a request there (`workspaceParam`, §45; a field mapping
-  into `workspace_id` is still sent, see the known remainders below). This is the only runtime guard: the engine, manual link, link reconcile and polling have no platform check
-  of their own, and none should be added beside it.
+  into `workspace_id` is still sent, see the known remainders below). `filterTickets` refuses a query with `department_id`
+  there in the same way, alone or in a longer expression (JFSHD-196), so a dry run or a start of a migration answers 400
+  and creates no task. This is the only runtime guard: the engine, manual link, link reconcile and polling have no
+  platform check of their own, and none should be added beside it.
 - **Rule (connection):** the create and update schemas of a Freshworks connection (`platformMatchesDomain` in
   `api.ts`) accept a `*.freshdesk.com` domain only with platform `freshdesk` and a `*.freshservice.com` domain only
   with `freshservice`. An omitted platform is `freshservice`, so it is refused for a Freshdesk domain. Stored
@@ -3815,7 +3817,8 @@ The 2026-12-14 audit of the differences is docs/freshdesk-parity-audit.md.
   sign.
 - **Check:** `src/tests/connections.test.ts` (rule options per platform and direction, the workspace included; platform against domain on
   create and update; custom hosts), `src/tests/integrationTransfer.test.ts` (apply and its dry run),
-  `src/tests/freshClient.test.ts` (no request is made; the error is a fatal `VALIDATION`, not `NOT_FOUND`) and
+  `src/tests/freshClient.test.ts` (no request is made; the error is a fatal `VALIDATION`, not `NOT_FOUND`),
+  `src/tests/migrationEngine.test.ts` (a department query on Freshdesk: 400, no task) and
   `src/tests/dashboardFreshRouting.test.ts` (payload and markup); `src/tests/ruleTemplates.test.ts` and
   `src/tests/dashboardRuleTemplates.test.ts` (templates per product); `src/tests/dashboardWizardDraft.test.ts` (the editor
   warnings for fields the product lacks, and that the dashboard passes the connection's platform).
@@ -3943,8 +3946,15 @@ no Jira issue, with no error and no log entry (docs/freshdesk-parity-audit.md, F
   so the workspace goes inside the query instead, which worked on both: `"(<query>) AND workspace_id:N"`,
   and an unknown workspace there is HTTP 400. Without either the filter lists the primary workspace only.
   `filterTickets` removes the surrounding quotes of the operator's query first and wraps it in parentheses, so a query
-  with `OR` keeps its meaning (checked live with `priority:1 OR priority:2`). The default listing and the
-  `department_id` listing take `workspace_id=N` as a URL parameter.
+  with `OR` keeps its meaning (checked live with `priority:1 OR priority:2`). The default listing takes `workspace_id=N`
+  as a URL parameter.
+- **Rule (a department is a filter query, JFSHD-196):** never send `department_id` to `GET /tickets`: it answers HTTP 400
+  `invalid_field`, so until JFSHD-196 the default migration and dry run of every rule with a department failed.
+  `filterTickets` sends `department_id:N` to `/tickets/filter` instead, with the workspace inside the query like any other
+  expression. Checked live on 2026-12-22: the query, also with `AND workspace_id:N`, returned exactly the tickets of the
+  department that the full listing showed, each with its `department_id`, and a `total`. The provider reference does not
+  list `department_id` among the filter fields, so `ticketsInMigrationScope` still checks each ticket; if the provider
+  drops the field, the request fails with HTTP 400 and the migration with it, never with a wider scope.
 - **Rule (one workspace everywhere):** every read and write of one rule must use the same workspace, or the pieces
   disagree and the failure is silent. Discovery, the Freshworks pass of reconcile, the migration listing and both
   creation-marker scans list it (`getUpdatedTickets` with `workspaceId`, `filterTickets` with `workspaceId`); a new
@@ -4021,8 +4031,14 @@ no Jira issue, with no error and no log entry (docs/freshdesk-parity-audit.md, F
   - A Jira-to-Freshservice field mapping into `workspace_id` is also sent on update, unless its `syncOnUpdate` is off,
     when its Jira source changes or a sync is forced. A value other than the ticket's workspace answers HTTP 400 (`Use
     the Move action instead`, seen for a plain `PUT`), and that pair's update fails. Make such a mapping create-only.
-  - The default migration of a Freshservice rule with a department fails with HTTP 400 whether or not it has a workspace
-    (JFSHD-196; docs/migration.md has the query to enter until it is fixed).
+  - `/tickets/filter` reads a search index that lags: for about 10 seconds after a ticket was created its answers with and
+    without that ticket alternated (seen live on 2026-12-22, a dry run counted it and the run right after it read an empty
+    page and ended `COMPLETED` with 0 items). Tickets already indexed were in every answer. A migration can miss a ticket
+    created seconds before it; discovery finds that one, because it reads the listing. A live check that creates its own
+    ticket waits until several answers in a row have it.
+  - Whether `/tickets/filter` returns tickets created more than 30 days ago is not checked live: the sandbox has none. The
+    provider reference names no such limit for it, and the listing needs `updated_since` to include them. This holds for a
+    department query as for every typed one; compare the dry-run total with the count in Freshservice before a large run.
 - **Check:** `src/tests/freshClient.test.ts` (the parameter on every listing, `AND workspace_id:N` inside a query with
   and without quotes, never `0`, nothing on Freshdesk, the cache per workspace, `getWorkspaces`),
   `src/tests/polling.test.ts` (discovery), `src/tests/migrationEngine.test.ts` (listing and dry run),

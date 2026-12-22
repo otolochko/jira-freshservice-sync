@@ -39,6 +39,12 @@ export function migrationPart(api: ApiClient) {
       query: ''
     } as { integrationId: string; direction: string; query: string },
 
+    /** Whether the form reads tickets from Freshdesk, whose listing and search stop at a cap (docs/migration.md): the form then names the caps. */
+    get migrationReadsFreshdesk(): boolean {
+      const rule = this.integrations.find(i => i.id === this.migrationForm.integrationId);
+      return this.migrationForm.direction === 'FRESH_TO_JIRA' && this.connectionById(rule?.freshConnectionId)?.config?.platform === 'freshdesk';
+    },
+
     /** The "Reconcile links after a restore" card: no rule is chosen until the operator picks one; `since` is optional. */
     reconcileForm: {
       integrationId: '',

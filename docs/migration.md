@@ -53,7 +53,7 @@ A migration runs for one integration and uses that integration's Jira and Freshw
    - The migration task runs in the background detached from the HTTP request thread.
    - Items are processed page by page:
      - **Jira to Freshworks**: Uses cursor-based `nextPageToken` pagination on Jira Cloud (`/rest/api/3/search/jql`) and falls back automatically to offset pagination (`startAt`, `pageSize = 25`) on Jira Data Center/Server.
-     - **Freshworks to Jira**: Iterates through pages of 100 tickets for the unfiltered listing and for a company (Freshdesk), and of 30 for a department or custom query. Completeness is checked against the number of tickets the API returned (before local department or company filtering), so tickets dropped by that scope do not cause an "incomplete result set" failure. Standard, department and company listings set `updated_since=1970-01-01T00:00:00Z` to include older tickets; department and company scope is also checked on each returned ticket. Custom expressions use Freshservice `/api/v2/tickets/filter` or Freshdesk `/api/v2/search/tickets`. On Freshservice a rule with a workspace (`freshWorkspaceId`) lists that workspace only: the standard and department listings add `workspace_id=<id>` as a URL parameter, and a custom expression becomes `"(<query>) AND workspace_id:<id>"` (the filter endpoint refused the URL parameter on an account with one workspace, Project Pitfalls §45; quotes around the query are removed first). The dry run lists the same way. A rule without a workspace lists the primary workspace.
+     - **Freshworks to Jira**: Iterates through pages of 100 tickets for the unfiltered listing and for a company (Freshdesk), and of 30 for a department (Freshservice) or custom query. Completeness is checked against the number of tickets the API returned (before local department or company filtering), so tickets dropped by that scope do not cause an "incomplete result set" failure. Standard and company listings set `updated_since=1970-01-01T00:00:00Z` to include older tickets; department and company scope is also checked on each returned ticket. A department and custom expressions use Freshservice `/api/v2/tickets/filter`, custom expressions on Freshdesk `/api/v2/search/tickets`. On Freshservice a rule with a workspace (`freshWorkspaceId`) lists that workspace only: the standard listing adds `workspace_id=<id>` as a URL parameter, and a department or custom expression becomes `"(<query>) AND workspace_id:<id>"` (the filter endpoint refused the URL parameter on an account with one workspace, Project Pitfalls §45; quotes around the query are removed first). The dry run lists the same way. A rule without a workspace lists the primary workspace.
    - Includes a courtesy rate-limiting pause (`500ms`) between batch iterations to avoid hitting remote API rate limits.
    - Operating schedule constraints (`ScheduleDeferredError`) are bypassed for migration, treating it as an intentional admin batch action.
 
@@ -97,9 +97,9 @@ A migration runs for one integration and uses that integration's Jira and Freshw
      - Default query: `project = "{jiraProjectKey}" AND issuetype = "{jiraIssueType}" ORDER BY created ASC`
      - Custom JQL can be supplied to filter by creation date ranges, labels, components, or specific statuses.
    - **`FRESH_TO_JIRA`**:
-     - Default query: `department_id:{freshDepartmentId}`. **Known defect (JFSHD-196):** Freshservice rejects this parameter on its ticket listing with HTTP 400 (checked live 2026-12-16), so the dry run and the migration of a rule with a department fail, also when `department_id:123` is typed as the query. Until it is fixed, enter the query in parentheses, `(department_id:123)`: it goes to `/api/v2/tickets/filter`, which accepts it.
+     - Default query on Freshservice: `department_id:{freshDepartmentId}` for a rule with a department, sent to `/api/v2/tickets/filter` like a typed query (30 per page, with a total); without one, every ticket of the workspace. The ticket listing refuses `department_id` with HTTP 400, and the filter endpoint accepts it although the provider reference does not list it. The filter endpoint takes no `updated_since`, and whether it returns tickets created more than 30 days ago is not checked live, so compare the dry-run total with the count in Freshservice before a large run ([Project Pitfalls §45](project-pitfalls.md)). Freshdesk has no departments: a query with `department_id` on a Freshdesk connection, alone or in a longer expression, typed or from a rule stored with a department, is refused with 400 before any request, and no task is created.
      - On Freshdesk: `company_id:{freshCompanyId}` for a rule with a company, which lists only the tickets of that company (100 per page, at most 300 pages; also when typed as the query). Freshdesk has no listing parameter for a product, group or ticket type: such a rule reads every ticket in its listing, and tickets outside the rule are reported as skipped.
-     - Custom expressions use the selected platform's filter endpoint. A Freshservice rule with a workspace combines the query with `AND workspace_id:<id>` (see item 2). Invalid queries and unsupported endpoints fail without falling back to an unfiltered listing. A string such as `updated_since=...` is not parsed as a listing parameter. Freshdesk filtered searches are limited to 300 results; narrow the query if it exceeds this limit. The unfiltered listing reads 100 tickets per page on both products. On Freshdesk it is limited to 300 pages (30,000 tickets) and fails if another page would be required. Freshservice has no such limit, but its API reference advises against page numbers over 500 (50,000 tickets). Provider visibility, archive and indexing restrictions still apply. A Freshservice account with workspaces needs one rule, and so one migration, per workspace: a rule without a workspace migrates the primary workspace only, and the default migration of a rule with a workspace never sends `workspace_id=0`. Changing a rule's workspace backfills nothing; run a migration for the new workspace to bring in its older tickets ([Project Pitfalls §45](project-pitfalls.md)).
+     - Custom expressions use the selected platform's filter endpoint. A Freshservice rule with a workspace combines the query with `AND workspace_id:<id>` (see item 2). Invalid queries and unsupported endpoints fail without falling back to an unfiltered listing. A string such as `updated_since=...` is not parsed as a listing parameter. Freshdesk filtered searches are limited to 300 results; narrow the query if it exceeds this limit. The unfiltered listing reads 100 tickets per page on both products. On Freshdesk it is limited to 300 pages (30,000 tickets, newest first) and fails if another page would be required: the task ends `FAILED` after the newest 30,000 tickets, and the older ones need runs with a `created_at` range that matches at most 300 tickets each. The migration form names both limits for a rule on a Freshdesk connection. Continuing past them from a cursor belongs to resumable migrations (JFSHD-164). Freshservice has no such limit, but its API reference advises against page numbers over 500 (50,000 tickets). Provider visibility, archive and indexing restrictions still apply. A Freshservice account with workspaces needs one rule, and so one migration, per workspace: a rule without a workspace migrates the primary workspace only, and the default migration of a rule with a workspace never sends `workspace_id=0`. Changing a rule's workspace backfills nothing; run a migration for the new workspace to bring in its older tickets ([Project Pitfalls §45](project-pitfalls.md)).
 
 ---
 
@@ -147,7 +147,7 @@ Executes a read-only query against the target platform to calculate the total ma
 
 Each preview item has `alreadySynced`: `true` when a sync link already exists for the record (connection-scoped lookup, read-only). The dashboard shows it as "Already Linked" or "Ready to Sync". An unknown integration returns `404`.
 
-For Freshworks tickets without a definitive total from the API, the dry run counts at most 100 pages; if the cap is hit it returns the count so far with `"totalCapped": true` (shown with a `+` in the dashboard: `10000+` for the unfiltered and the company listing, which read 100 tickets per page, and `3000+` for a department listing, which reads 30).
+For Freshworks tickets without a definitive total from the API, the dry run counts at most 100 pages; if the cap is hit it returns the count so far with `"totalCapped": true` (shown with a `+` in the dashboard: `10000+` for the unfiltered and the company listing, which read 100 tickets per page). A department or custom query returns a total.
 
 ### 2.2. Start Migration Task
 Initializes and launches a background migration job.
@@ -159,7 +159,7 @@ Initializes and launches a background migration job.
   {
     "integrationId": "d1645e22-cce7-44f2-95db-8fbbcfc656da",
     "direction": "FRESH_TO_JIRA",
-    "query": "(department_id:52000095855)"
+    "query": "department_id:52000095855"
   }
   ```
 * **Response `(200 OK)`**:
@@ -170,7 +170,7 @@ Initializes and launches a background migration job.
       "id": "e7b0bcbb-9d7a-4ec2-9e85-3b9944a9582d",
       "integrationId": "d1645e22-cce7-44f2-95db-8fbbcfc656da",
       "direction": "FRESH_TO_JIRA",
-      "query": "(department_id:52000095855)",
+      "query": "department_id:52000095855",
       "totalItems": 85,
       "processedItems": 0,
       "successItems": 0,
@@ -196,7 +196,7 @@ Retrieves up to the 50 most recent migration tasks and their current progress st
         "id": "e7b0bcbb-9d7a-4ec2-9e85-3b9944a9582d",
         "integrationId": "d1645e22-cce7-44f2-95db-8fbbcfc656da",
         "direction": "FRESH_TO_JIRA",
-        "query": "(department_id:52000095855)",
+        "query": "department_id:52000095855",
         "totalItems": 85,
         "processedItems": 85,
         "successItems": 83,

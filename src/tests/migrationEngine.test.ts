@@ -223,6 +223,48 @@ test('the requests of a migration of a workspace carry it as a URL parameter, or
   ]);
 });
 
+test('the default migration of a Freshservice rule with a department reads it through the filter endpoint, page by page (JFSHD-196)', async () => {
+  const requests: Array<{ url: string; params: any }> = [];
+  const fresh = new FreshClient({ platform: 'freshservice', domain: 'example.freshservice.com', apiKey: 'k' });
+  // As the live account answers: the listing refuses department_id, the filter endpoint pages by 30 with a total.
+  (fresh as any).client = { get: async (url: string, { params }: any) => {
+    requests.push({ url, params });
+    if (url !== '/api/v2/tickets/filter') throw http(400);
+    const length = params.page === 1 ? 30 : params.page === 2 ? 5 : 0;
+    return { data: { total: 35, tickets: Array.from({ length }, (_, i) => ({ id: (params.page - 1) * 30 + i + 1, department_id: 5 })) } };
+  } };
+  const handled: number[] = [];
+  const f = fixture({
+    integration: { id: 'selected', name: 'rule', freshDepartmentId: 5 },
+    filterTickets: (filter, page, workspaceId) => fresh.filterTickets(filter, page, workspaceId),
+    handleFreshEvent: async event => { handled.push(event.ticket.id); }
+  });
+  const dry = await f.migration.dryRun({ integrationId: 'selected', direction: 'FRESH_TO_JIRA' });
+  assert.equal(dry.total, 35);
+  assert.equal(dry.preview.length, 10);
+  const task = await f.run('FRESH_TO_JIRA');
+  assert.equal(task.status, 'COMPLETED');
+  assert.equal(task.totalItems, 35);
+  assert.deepEqual(handled, Array.from({ length: 35 }, (_, i) => i + 1));
+  assert.deepEqual([...new Set(requests.map(request => request.params.query))], ['"department_id:5"']);
+});
+
+test('a department query on a Freshdesk connection is refused with 400 before a request or a task, typed or from an old rule (JFSHD-196)', async () => {
+  let requests = 0;
+  const desk = new FreshClient({ platform: 'freshdesk', domain: 'example.freshdesk.com', apiKey: 'k' });
+  (desk as any).client = { get: async () => { requests++; return { data: [] }; } };
+  for (const [integration, query] of [
+    [{ id: 'selected', name: 'rule' }, 'department_id:5'], [{ id: 'selected', name: 'rule', freshDepartmentId: 5 }, undefined]
+  ] as const) {
+    const f = fixture({ integration, filterTickets: (filter, page, workspaceId) => desk.filterTickets(filter, page, workspaceId) });
+    const refused = (err: any) => err instanceof MigrationError && err.statusCode === 400 && /Freshdesk has no departments/.test(err.message);
+    await assert.rejects(f.migration.dryRun({ integrationId: 'selected', direction: 'FRESH_TO_JIRA', query }), refused);
+    await assert.rejects(f.migration.startMigration({ integrationId: 'selected', direction: 'FRESH_TO_JIRA', query }), refused);
+    assert.equal(f.getTask(), undefined);
+  }
+  assert.equal(requests, 0);
+});
+
 test('a company listing without company_id fails the migration instead of migrating every ticket', async () => {
   const f = fixture({ integration: { id: 'selected', name: 'rule', freshCompanyId: 5 }, filterTickets: async () => ({ tickets: [{ id: 1 }], pageSize: 100 }) });
   const task = await f.run('FRESH_TO_JIRA');
