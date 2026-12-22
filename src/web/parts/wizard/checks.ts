@@ -291,7 +291,11 @@ export function wizardChecksPart(api: ApiClient) {
       const partial = checks.filter(c => c.state === 'partial').length;
       return [count ? plural(count, 'warning') : 'No warnings', ...(skipped ? [plural(skipped, 'check') + ' not run'] : []),
         ...(partial ? [plural(partial, 'check') + ' done in part'] : []),
-        ...(checks.some(c => c.state === 'running') || this.wizardSkippedChecks.some(s => s.retrying) ? ['checking…'] : [])].join(' · ');
+        ...(checks.some(c => c.state === 'running') ? ['checking…'] : [])].join(' · ');
+    },
+    /** Not part of the counter's text: a longer text can wrap the footer and move the summary away from the pointer on Retry. */
+    get wizardRetrying(): boolean {
+      return this.wizardSkippedChecks.some(s => s.retrying);
     },
 
     /** How the summary stands: something to act on, checks not finished, or every check that applies ran without a warning. */

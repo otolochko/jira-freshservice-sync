@@ -3732,7 +3732,7 @@
     class="m-auto p-4 bg-transparent border-0 outline-none max-w-7xl w-full">
     
     <div 
-      class="bg-slate-900 border border-slate-700/80 rounded-lg max-w-7xl w-full shadow-2xl overflow-hidden flex flex-col max-h-[90vh]">
+      class="bg-slate-900 border border-slate-700/80 rounded-lg max-w-7xl w-full shadow-2xl overflow-x-hidden overflow-y-auto custom-scroll flex flex-col max-h-[90vh]">
       
       <!-- Wizard Modal Header -->
       <div class="p-6 border-b border-slate-800 flex items-center justify-between bg-slate-900/90">
@@ -5659,7 +5659,7 @@
             title="Warnings do not block saving"
             :class="wizardSummaryTone === 'problems' ? 'text-amber-300' : 'text-slate-400'"
             class="px-3 py-2 text-xs font-medium rounded-md hover:bg-slate-800 transition-colors cursor-pointer flex items-center gap-1.5 text-left">
-            <i :class="wizardSummaryTone === 'problems' ? 'icon-triangle-alert' : (wizardSummaryTone === 'passed' ? 'icon-check' : 'icon-circle-dashed')" aria-hidden="true"></i>
+            <i :class="wizardRetrying ? 'icon-loader-circle animate-spin' : (wizardSummaryTone === 'problems' ? 'icon-triangle-alert' : (wizardSummaryTone === 'passed' ? 'icon-check' : 'icon-circle-dashed'))" aria-hidden="true"></i>
             <span x-text="wizardSummaryText"></span>
           </button>
           <!-- Warnings of every stage and the state of each check (native top layer, light dismiss; Esc closes it and returns to the button) -->
@@ -5707,7 +5707,7 @@
                     </li>
                   </template>
                 </ul>
-                <p class="sr-only" role="status" x-text="wizardSummaryText"></p>
+                <p class="sr-only" role="status" x-text="wizardRetrying ? 'Checking again…' : wizardSummaryText"></p>
               </section>
             </div>
           </div>

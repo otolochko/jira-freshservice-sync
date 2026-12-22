@@ -2946,7 +2946,9 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
   request brought it; only the latest request records a failure or ends `loading`. A failure after a success keeps the
   lists. Code that empties these lists sets the request back to `IDLE_REQUEST` in the same place, or the check would
   read an empty list as "returned nothing". `retryWizardRequest` sends one request, never while it runs or before
-  `retryAt`, and never touches the form.
+  `retryAt`, and never touches the form; project details that arrive also load the create screen that waited for them.
+  The counter's text stays the same while a Retry runs (`wizardRetrying` turns its icon into a spinner): a longer text
+  can wrap the footer, and the summary then moves away under the second click of a double click, which edits the form.
   - **Check:** `src/tests/dashboardWizardChecks.test.ts`, and the retry step of `src/tests/browser/dashboardSmoke.test.ts`.
 - **Rule (form field names are not ticket keys):** the Freshworks form field catalogue names some built-in fields
   differently from the ticket (`group` → `group_id`, `department`, `agent`, `requester`, `ticket_type`, `company`,

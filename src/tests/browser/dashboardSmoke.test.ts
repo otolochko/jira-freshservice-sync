@@ -550,11 +550,19 @@ test('dashboard smoke without a token (ALLOW_INSECURE_LOCAL) over the seeded dat
         assert.ok(await summary.isVisible(), 'the summary stays open');
 
         // A double click sends one request; the summary stays open and the button keeps the focus.
+        // At this width the footer has no room for a longer counter: it would wrap and move the summary away from the pointer.
+        await page.setViewportSize({ width: 920, height: 900 });
+        await smoke.settle();
+        if (!(await summary.isVisible())) await counter.click();
+        await summary.waitFor();
+        const place = await summary.boundingBox();
         delete refused['/api/fresh/metadata'];
         held = new Promise<void>(resolve => { answer = resolve; });
         await retryFresh.dblclick();
         await until(async () => (await retryFresh.getAttribute('aria-disabled')) === 'true', 'the Retry running');
-        assert.match(await counter.innerText(), /· checking…$/);
+        assert.deepEqual(await summary.boundingBox(), place, 'the summary does not move');
+        assert.match(await counter.innerText(), /· 3 checks not run$/);
+        assert.equal(await summary.getByRole('status').textContent(), 'Checking again…');
         assert.ok(await summary.isVisible(), 'the summary stays open while the list is asked for');
         assert.ok(await retryFresh.evaluate(el => el === el.ownerDocument.activeElement), 'the focus stays on Retry');
         answer();
@@ -581,6 +589,15 @@ test('dashboard smoke without a token (ALLOW_INSECURE_LOCAL) over the seeded dat
         assert.ok(await d.onTop(retryFields), 'Retry can be reached');
         await page.keyboard.press('Escape');
         await summary.waitFor({ state: 'hidden' });
+
+        // The header, the stages and the footer are taller than this screen: the editor scrolls to Save.
+        await page.setViewportSize({ width: 320, height: 640 });
+        await smoke.settle();
+        const panel = (await wizard.locator(':scope > div').first().boundingBox())!;
+        await wizard.getByRole('button', { name: /^4\. Status matrix/ }).hover(); // waits until no toast covers it
+        await page.mouse.wheel(0, 1000);
+        const save = wizard.getByRole('button', { name: exactName('Save Integration Rule') });
+        await until(async () => { const b = (await save.boundingBox())!; return b.y + b.height <= panel.y + panel.height; }, 'Save inside the editor');
 
         // Asking for the lists again edited nothing: the editor closes without a question.
         await wizard.getByRole('button', { name: 'Close wizard' }).click();

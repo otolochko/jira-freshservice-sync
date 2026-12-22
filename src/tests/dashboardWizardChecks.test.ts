@@ -322,6 +322,7 @@ test('Retry sends only its own request, once, and then shows the warnings of the
     d.app.wizardTab = 'statuses';
     const form = plain(d.app.wizardForm);
     const [before] = skipped(d);
+    const text = d.app.wizardSummaryText;
     const sent = d.sent.length;
 
     d.hold(url);
@@ -330,7 +331,8 @@ test('Retry sends only its own request, once, and then shows the warnings of the
     await flush();
     assert.deepEqual(d.sent.slice(sent), [`GET ${url}`], `${request}: one request`);
     assert.deepEqual(skipped(d), [{ ...before, retrying: true }], `${request}: the entry stays while it is asked again`);
-    assert.match(d.app.wizardSummaryText, / · checking…$/);
+    assert.equal(d.app.wizardSummaryText, text, `${request}: the counter keeps its width`);
+    assert.equal(d.app.wizardRetrying, true, request);
 
     d.held[url][0]({ body: lists });
     await first;
@@ -338,6 +340,7 @@ test('Retry sends only its own request, once, and then shows the warnings of the
     await flush();
     assert.deepEqual(d.sent.slice(sent), [`GET ${url}`, ...then], request);
     assert.deepEqual(skipped(d), [], request);
+    assert.equal(d.app.wizardRetrying, false, request);
     assert.deepEqual(warned(d), found, request);
     assert.deepEqual(found.map(id => check(d, id).state), found.map(() => 'problems'), request);
     assert.equal(d.app.wizardSummaryTone, 'problems');
@@ -647,7 +650,8 @@ test('markup: the counter shows the summary text and tone, and each failed reque
   for (const [wizardSummaryTone, colour, glyph] of [['problems', 'text-amber-300', 'icon-triangle-alert'], ['incomplete', 'text-slate-400', 'icon-circle-dashed'],
     ['passed', 'text-slate-400', 'icon-check']]) {
     assert.equal(evaluate(counter.attrs[':class'], { wizardSummaryTone }), colour, wizardSummaryTone);
-    assert.equal(evaluate(icon.attrs[':class'], { wizardSummaryTone }), glyph, wizardSummaryTone);
+    assert.equal(evaluate(icon.attrs[':class'], { wizardSummaryTone, wizardRetrying: false }), glyph, wizardSummaryTone);
+    assert.equal(evaluate(icon.attrs[':class'], { wizardSummaryTone, wizardRetrying: true }), 'icon-loader-circle animate-spin', wizardSummaryTone);
   }
 
   const inSummary = all.filter(t => t.parents.some(p => p.attrs.id === 'wizard-warnings'));
@@ -666,7 +670,8 @@ test('markup: the counter shows the summary text and tone, and each failed reque
 
   const status = inSummary.filter(t => t.attrs.role === 'status');
   assert.equal(status.length, 1);
-  assert.equal(status[0].attrs['x-text'], 'wizardSummaryText');
+  const announced = (wizardRetrying: boolean) => evaluate(status[0].attrs['x-text'], { wizardSummaryText: 'No warnings', wizardRetrying });
+  assert.deepEqual([announced(false), announced(true)], ['No warnings', 'Checking again…']);
   assert.equal(inSummary.filter(t => t.attrs['x-for'] === 'c in wizardChecks').length, 1);
   assert.equal(all.find(t => t.attrs.id === 'wizard-warnings')!.attrs.tabindex, '-1', 'it can take the focus after a Retry');
 });
