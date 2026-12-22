@@ -72,6 +72,17 @@ export async function resolveJiraUserToFreshAgent(
   return userSync?.fallbackFreshUserId;
 }
 
+/**
+ * The Freshworks agent the rule alone gives a Jira account: its user mapping by account id, else the fallback agent, or
+ * none with `autoMapByEmail`, which only a lookup can tell (JFSHD-216, Project Pitfalls §49).
+ */
+export function explainJiraAccountToFreshAgent(accountId: string, integration: IntegrationRule): { value: number | undefined; via: string } {
+  const mappings = integration.userSync?.userMappings ?? [];
+  const index = mappings.findIndex(m => m.jiraAccountId === accountId);
+  return index >= 0 ? { value: mappings[index].freshUserId, via: `user mapping #${index + 1}` }
+    : { value: integration.userSync?.autoMapByEmail ? undefined : integration.userSync?.fallbackFreshUserId, via: 'no user mapping' };
+}
+
 /** A Jira Cloud account id (`557058:<uuid>`, `712020:<uuid>` or a 24-digit hex legacy id). */
 const ACCOUNT_ID = /^(?:\d+:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|[0-9a-f]{24})$/i;
 

@@ -5,14 +5,14 @@ import { JiraClient } from '../jira/jiraClient.js';
 import { FreshClient } from '../freshservice/freshClient.js';
 import { AlertService } from '../notifications/alertService.js';
 import type { RateLimitPause } from '../queue/rateLimitPause.js';
-import { FreshConfig, FreshSyncEvent, FreshTicket, IntegrationRule, JiraConfig, JiraIssue, JiraSyncEvent, SyncLink, SyncLog } from '../../types/index.js';
+import { EntityFieldSnapshot, FreshConfig, FreshSyncEvent, FreshTicket, IntegrationRule, JiraConfig, JiraIssue, JiraSyncEvent, SyncLink, SyncLog } from '../../types/index.js';
 import { InlineImageService } from './inlineImageService.js';
 import { runSideEffects } from './sideEffectRecovery.js';
 import { RecordBusyError } from './handlerSteps.js';
 import { ScheduleDeferredError } from './scheduleHelper.js';
 import { classifySyncError } from '../queue/errorClassifier.js';
 import { currentTrace, ensureTraced, type TraceErrorClassifier, type TraceMeta, type TraceSink } from '../trace/traceContext.js';
-import { mappingSignatures, withStatusMapping } from './linkSnapshots.js';
+import { mappingSignatures, withValueMappings } from './linkSnapshots.js';
 import { syncFreshAttachmentsToJira as transferFreshAttachmentsToJira, syncJiraAttachmentsToFresh as transferJiraAttachmentsToFresh } from './attachmentSync.js';
 import { syncFreshConversationsToJira as deliverFreshConversationsToJira, syncJiraCommentsToFresh as deliverJiraCommentsToFresh } from './commentSync.js';
 import { syncJiraDescriptionImagesToFresh as embedJiraDescriptionImagesInFresh } from './descriptionImageSync.js';
@@ -218,11 +218,11 @@ export class SyncEngine {
   }
 
   /**
-   * Capture legacy link mapping baselines before changing a rule. Also records the status mapping (JFSHD-215) of a baseline
-   * status that has none, when the link's `@status` signature of that direction is the stored rule's: the mapping depends
-   * only on the status and the stored rows, so it is what the next run with unchanged rows would record, and an edit saved
-   * right after an upgrade re-sends only the pairs whose own mapping it changes. A link whose signature differs (a status
-   * replay already pending) keeps the earlier rule (Project Pitfalls §49).
+   * Capture legacy link mapping baselines before changing a rule. Also records the mapping of a baseline status (JFSHD-215),
+   * priority and assignee (JFSHD-216) that has none, when the link's signature of that field and direction is the stored
+   * rule's: the mapping depends only on the value and the stored rows, so it is what the next run with unchanged rows would
+   * record, and an edit saved right after an upgrade re-sends only the pairs whose own mapping it changes. A link whose
+   * signature differs (a replay already pending) keeps the earlier rule (Project Pitfalls §49).
    */
   public initializeMappingSignatures(integrationId: string): void {
     const integration = this.db.getIntegration(integrationId);
@@ -232,10 +232,12 @@ export class SyncEngine {
       const metadata = link.metadata ?? {};
       const jiraMappingSignatures = metadata.jiraMappingSignatures ?? stored.jira;
       const freshMappingSignatures = metadata.freshMappingSignatures ?? stored.fresh;
-      const jiraSnapshot = metadata.jiraSnapshot && jiraMappingSignatures['@status'] === stored.jira['@status']
-        ? withStatusMapping('JIRA', metadata.jiraSnapshot, integration) : metadata.jiraSnapshot;
-      const freshSnapshot = metadata.freshSnapshot && freshMappingSignatures['@status'] === stored.fresh['@status']
-        ? withStatusMapping('FRESH', metadata.freshSnapshot, integration) : metadata.freshSnapshot;
+      const recorded = (side: 'JIRA' | 'FRESH', snapshot: EntityFieldSnapshot | undefined, linked: Record<string, string>, current: Record<string, string>) => {
+        if (!snapshot) return snapshot;
+        return withValueMappings(side, snapshot, integration, (['status', 'priority', 'assignee'] as const).filter(field => linked[`@${field}`] === current[`@${field}`]));
+      };
+      const jiraSnapshot = recorded('JIRA', metadata.jiraSnapshot, jiraMappingSignatures, stored.jira);
+      const freshSnapshot = recorded('FRESH', metadata.freshSnapshot, freshMappingSignatures, stored.fresh);
       if (metadata.jiraMappingSignatures && metadata.freshMappingSignatures && jiraSnapshot === metadata.jiraSnapshot && freshSnapshot === metadata.freshSnapshot) continue;
       link.metadata = { ...metadata, jiraMappingSignatures, freshMappingSignatures,
         ...(jiraSnapshot ? { jiraSnapshot } : {}), ...(freshSnapshot ? { freshSnapshot } : {}) };

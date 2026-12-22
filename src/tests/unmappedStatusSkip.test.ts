@@ -578,7 +578,7 @@ test('preview of a linked pair: an unmapped status is a reason, not a status row
 
 // --- 10. JFSHD-215 with JFSHD-214: deleting a row ---
 
-test('deleting the row of the pairs\' status re-runs J->F with no mapping: no Freshworks status write, one SKIPPED entry', async () => {
+test('deleting the row of the pairs\' status writes no status and no SKIPPED entry in either direction (JFSHD-216)', async () => {
   const h = await linkedPair();
   try {
     h.setJira('In Progress');
@@ -587,34 +587,16 @@ test('deleting the row of the pairs\' status re-runs J->F with no mapping: no Fr
     assert.deepEqual([h.s.issue.fields.status?.name, h.s.ticket.status], ['In Progress', 3]);
     assert.deepEqual(h.link().metadata?.jiraSnapshot?.statusMapping, { of: 'In Progress', to: 3 });
     h.clear();
-    const before = h.logs().length;
 
+    // The row was bidirectional: neither direction has a mapping now. The status did not change, so there is no skip to report.
     h.edit({ statusMappings: [DEFAULT_ROWS[0], DEFAULT_ROWS[2]] });
-    await h.fromJira();
-    assert.deepEqual(h.statusWrites(), { transitions: [], freshStatuses: [] }, 'no Freshworks status write');
-    assert.equal(h.s.ticket.status, 3, 'the ticket keeps 3');
-    const entries = skipped(h, 'UPDATE_TICKET');
-    assert.equal(entries.length, 1);
-    assert.equal(entries[0].message, 'Freshworks status of #42 left unchanged: Jira status "In Progress" of P-1 has no Jira → Freshworks row in the status matrix');
-    assert.deepEqual(failed(h), []);
-    assert.deepEqual(h.link().metadata?.jiraSnapshot?.statusMapping, { of: 'In Progress', to: null }, 'the baseline records that there is no mapping now');
-
-    // The skip is not repeated by the next runs of either direction.
-    const afterFirst = h.logs().length;
-    assert.ok(afterFirst >= before);
-    await h.fromJira();
-    assert.equal(skipped(h, 'UPDATE_TICKET').length, 1, 'J->F: one entry only');
+    for (let round = 0; round < 2; round++) { await h.fromJira(); await h.fromFresh(); }
     assert.deepEqual(h.statusWrites(), { transitions: [], freshStatuses: [] });
-
-    // The row was bidirectional: the other direction maps code 3 to nothing now, too. It moves no Jira status, logs its own entry once.
-    await h.fromFresh();
-    await h.fromFresh();
-    const fromFresh = skipped(h, 'UPDATE_ISSUE');
-    assert.equal(fromFresh.length, 1);
-    assert.equal(fromFresh[0].message, 'Jira status of P-1 left unchanged: Freshworks status 3 of ticket #42 has no Freshworks → Jira row in the status matrix');
-    assert.deepEqual(h.statusWrites(), { transitions: [], freshStatuses: [] });
-    assert.equal(h.s.issue.fields.status?.name, 'In Progress');
+    assert.deepEqual([h.s.issue.fields.status?.name, h.s.ticket.status], ['In Progress', 3]);
+    assert.deepEqual([...skipped(h, 'UPDATE_TICKET'), ...skipped(h, 'UPDATE_ISSUE')].filter(entry => /left unchanged/.test(entry.message)), []);
     assert.deepEqual(failed(h), []);
+    assert.deepEqual(h.link().metadata?.jiraSnapshot?.statusMapping, { of: 'In Progress', to: 3 }, 'the baseline keeps what the status was last sent with');
+    assert.deepEqual(h.link().metadata?.freshSnapshot?.statusMapping, { of: 3, to: 'In Progress' });
   } finally { h.s.db.close(); }
 });
 

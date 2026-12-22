@@ -318,7 +318,7 @@ export interface LinkedSweepConfig {
   closedIntervalMinutes: number;
 }
 
-/** A recorded baseline status and what the status rows mapped it to then; see {@link EntityFieldSnapshot.statusMapping}. */
+/** A recorded baseline value and what the rule mapped it to then; see {@link EntityFieldSnapshot.statusMapping} and `priorityMapping`. */
 export interface StatusMappingRecord {
   of: string | number;
   to: string | number | null;
@@ -331,13 +331,19 @@ export interface EntityFieldSnapshot {
   /** Jira only: key of the status category (`new`, `indeterminate`, `done`) last read with `status`; unset when not read. */
   statusCategory?: string;
   /**
-   * What the rule's status rows mapped `status` to when it was recorded (JFSHD-215): `of` is that status, `to` the value an
+   * What the rule mapped `status` to when it was last sent or changed (JFSHD-215): `of` is that status, `to` the value an
    * update in the direction that reads this side would send for it (a Freshworks code for a Jira status, a Jira status for
-   * a code), null for none. A status matrix edit re-sends the status only when the rows now map `of` to something else.
+   * a code), null for none. A status matrix edit re-sends the status only when a row now maps `of` to something else.
    * Not part of any checksum or change comparison.
    */
   statusMapping?: StatusMappingRecord;
   priority?: string | number;
+  /**
+   * As `statusMapping`, for `priority` and `assignee` (JFSHD-216): the target of the priority row or the user mapping, else
+   * the built-in guess or the fallback user. Unset for no value.
+   */
+  priorityMapping?: StatusMappingRecord;
+  assigneeMapping?: StatusMappingRecord;
   /** Jira account ID or Freshworks responder ID; Freshworks reports an unassigned ticket as null. */
   assignee?: string | number | null;
   customFields?: Record<string, any>;

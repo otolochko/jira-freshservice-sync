@@ -13,7 +13,7 @@ import { extractJiraCustomFields, findPreferredFieldMapping, isJiraIssueKeyField
 import { isJiraStatusField } from './fieldMapping.js';
 import { describeTriggerFilters, matchesTriggerFilters, resolveActiveTriggerFilters, traceTriggerFilters } from './triggerFilters.js';
 import type { JiraClient } from '../jira/jiraClient.js';
-import { buildFreshBaseline, buildJiraBaseline, calculateChecksum, changedMappingSignatureKeys, completeJiraBaseline, firstFieldChange, hasCurrentStatusMapping, jiraFieldMatches, jiraStatusCategory, mappingSignatures, recordJiraWrite, snapshotFieldChanges, statusMappingOf, statusMatrixReplay, storedJiraDescription, withStatusMapping, type SnapshotFieldChange } from './linkSnapshots.js';
+import { buildFreshBaseline, buildJiraBaseline, calculateChecksum, changedMappingSignatureKeys, completeJiraBaseline, firstFieldChange, jiraFieldMatches, jiraStatusCategory, keepValueMapping, mappingSignatures, recordJiraWrite, snapshotFieldChanges, storedJiraDescription, valueMappingReplay, withValueMappings, type SnapshotFieldChange } from './linkSnapshots.js';
 import { applyInitialJiraStatus, JiraTransitionUnavailableError, jiraTransitionHops, jiraTransitionOptions, transitionJiraIssue } from './jiraTransitions.js';
 import { hasStatusRowsFor, resolveFreshStatusToJira } from './statusPriorityMapping.js';
 import { inlineImageRegistry } from './attachmentSync.js';
@@ -439,14 +439,14 @@ export async function handleFreshEvent(ctx: SyncHandlerContext, event: FreshSync
         });
         trace.hint('NO_CHANGE', 'Checksum unchanged');
       }
-      // A link saved before the status mapping was recorded gets it here (JFSHD-215): the status rows are the ones of the last
-      // sync here, so this records nothing a later edit of them should be compared with.
+      // A link saved before the status, priority and assignee mappings were recorded gets them here (JFSHD-215, JFSHD-216): the
+      // rows are the ones of the last sync here, so this records nothing a later edit of them should be compared with.
       const recordedSnapshot = link.metadata?.freshSnapshot;
-      const mappingOutdated = recordedSnapshot !== undefined && !hasCurrentStatusMapping('FRESH', recordedSnapshot, integration);
-      if (!previousFreshMappings || mappingOutdated) {
+      const mappedSnapshot = recordedSnapshot && withValueMappings('FRESH', recordedSnapshot, integration);
+      if (!previousFreshMappings || mappedSnapshot !== recordedSnapshot) {
         link.metadata = { ...link.metadata,
           ...(!previousFreshMappings ? { freshMappingSignatures, pendingJiraFields } : {}),
-          ...(mappingOutdated ? { freshSnapshot: { ...recordedSnapshot, statusMapping: statusMappingOf('FRESH', recordedSnapshot.status, integration) } } : {}) };
+          ...(mappedSnapshot ? { freshSnapshot: mappedSnapshot } : {}) };
         ctx.db.saveSyncLink(link);
       }
       reportDiagnostic(event, 'SYNCED', `Already in sync (linked to Jira ${link.jiraIssueKey}, checksum unchanged)`);
@@ -519,8 +519,8 @@ export async function handleFreshEvent(ctx: SyncHandlerContext, event: FreshSync
           for (const [key, value] of Object.entries(observed)) {
             if (isJiraStatusField(key)) customFields[key] = value;
           }
-          link.metadata = { ...link.metadata, jiraSnapshot: { ...snapshot, status: target.fields.status.name, statusCategory: jiraStatusCategory(target.fields.status),
-            statusMapping: statusMappingOf('JIRA', target.fields.status.name, integration), customFields } };
+          link.metadata = { ...link.metadata, jiraSnapshot: withValueMappings('JIRA', { ...snapshot, status: target.fields.status.name,
+            statusCategory: jiraStatusCategory(target.fields.status), customFields }, integration, ['status']) };
         }
       }
     }
@@ -642,15 +642,14 @@ export async function handleFreshEvent(ctx: SyncHandlerContext, event: FreshSync
             if (jiraFieldMatches(expected, fields[key])) appliedCustom[key] = fields[key];
           }
         }
-        return {
+        return withValueMappings('JIRA', {
           summary: createSummary,
           description: stripCreationMarkersHtml(adfToHtml(resolvedDescription)),
           status: resolvedStatus,
-          statusMapping: statusMappingOf('JIRA', resolvedStatus, integration),
           priority: resolvedPriority,
           assignee: resolvedAssignee,
           customFields: extractJiraCustomFields(appliedCustom, integration.fieldMappings, readBack?.key ?? issueKey)
-        };
+        }, integration);
       };
 
       let recoveredJiraSnapshot: EntityFieldSnapshot | undefined;
@@ -922,7 +921,7 @@ export async function handleFreshEvent(ctx: SyncHandlerContext, event: FreshSync
         // The baseline takes the ticket status the marker names, so the Jira -> Freshworks hold engages also when a conflict
         // policy suppresses the rest of this run.
         const refusedFreshSnapshot = initialRefused && link.metadata.freshSnapshot
-          ? withStatusMapping('FRESH', { ...link.metadata.freshSnapshot, status: rawStatus }, integration) : undefined;
+          ? withValueMappings('FRESH', { ...link.metadata.freshSnapshot, status: rawStatus }, integration, ['status']) : undefined;
         link.metadata = { ...link.metadata, pendingPostCreate: undefined,
           ...(initialRefused ? { unsyncedStatus: { side: 'FRESH' as const, status: rawStatus as number } } : {}),
           ...(refusedFreshSnapshot ? { freshSnapshot: refusedFreshSnapshot } : {}) };
@@ -1106,11 +1105,10 @@ export async function handleFreshEvent(ctx: SyncHandlerContext, event: FreshSync
           };
           /**
            * Why a system field is written, or undefined: forced, a status changed since an unfinished path, a pending
-           * field, then a mapped field's source value and mapping signature, or an unmapped field's value-table signature
-           * (`@priority`, `@assignee`; for the status only when the rows map the recorded status differently, JFSHD-215) and
-           * snapshot value, in this order.
+           * field, then a mapped field's source value and mapping signature, or an unmapped field's rows (only when they map
+           * the recorded value differently, JFSHD-215 and JFSHD-216) and snapshot value, in this order.
            */
-          const changeReason = (check: { pending?: string; sincePath?: boolean; mapping?: FieldMapping; signatureChanged?: boolean; valueChanged: () => boolean }): FieldChangeReason | undefined => {
+          const changeReason = (check: { pending?: string; sincePath?: boolean; mapping?: FieldMapping; replay?: boolean; valueChanged: () => boolean }): FieldChangeReason | undefined => {
             if (event.forceFieldSync) return 'forced';
             if (check.sincePath) return 'Freshworks status changed since the path stopped';
             if (check.pending !== undefined && pendingJiraFields.includes(check.pending)) return 'pending field';
@@ -1118,30 +1116,38 @@ export async function handleFreshEvent(ctx: SyncHandlerContext, event: FreshSync
               if (mappingSourceChanged(check.mapping)) return 'value changed';
               return freshMappingChanged(check.mapping.jiraField) ? 'mapping changed' : undefined;
             }
-            if (check.signatureChanged) return 'mapping changed';
+            if (check.replay) return 'mapping changed';
             return check.valueChanged() ? 'value changed' : undefined;
           };
           const subjectWhy = changeReason({ pending: 'summary', mapping: summaryMapping, valueChanged: () => prevFreshSnapshot.summary !== currentFreshSnapshot.summary });
           const descWhy = changeReason({ mapping: descriptionMapping, valueChanged: () => normalizeDescription(prevFreshSnapshot.description) !== descriptionState });
-          // A status matrix edit re-sends the status only when the rows now map the recorded Freshworks status differently (JFSHD-215).
-          const statusReplay = statusMatrixReplay('FRESH', prevFreshSnapshot, integration, freshMappingChanged('@status'));
+          // An edit of the status rows, the priority rows or the user mappings re-sends a value only when a row now maps the
+          // recorded Freshworks value to something else than it was last sent with (JFSHD-215, JFSHD-216).
+          const statusReplay = valueMappingReplay('status', 'FRESH', prevFreshSnapshot, integration, freshMappingChanged('@status'));
           const statusWhy = jiraStatusKept
             // Held: only a real change of the ticket's status (not a forced run, a pending field or a row edit) moves it.
             ? (freshStatusChangedSincePath ? 'Freshworks status changed since the path stopped' : prevFreshSnapshot.status !== currentFreshSnapshot.status ? 'value changed' : undefined)
-            : changeReason({ sincePath: freshStatusChangedSincePath, mapping: statusMapping, signatureChanged: statusReplay.replay, valueChanged: () => prevFreshSnapshot.status !== currentFreshSnapshot.status });
-          const priorityWhy = changeReason({ pending: 'priority', mapping: priorityMapping, signatureChanged: freshMappingChanged('@priority'), valueChanged: () => prevFreshSnapshot.priority !== currentFreshSnapshot.priority });
-          const assigneeWhy = changeReason({ pending: 'assignee', mapping: assigneeMapping, signatureChanged: freshMappingChanged('@assignee'), valueChanged: () => prevFreshSnapshot.assignee !== currentFreshSnapshot.assignee });
+            : changeReason({ sincePath: freshStatusChangedSincePath, mapping: statusMapping, replay: statusReplay.replay, valueChanged: () => prevFreshSnapshot.status !== currentFreshSnapshot.status });
+          const priorityReplay = valueMappingReplay('priority', 'FRESH', prevFreshSnapshot, integration, freshMappingChanged('@priority'));
+          const assigneeReplay = valueMappingReplay('assignee', 'FRESH', prevFreshSnapshot, integration, freshMappingChanged('@assignee'));
+          const priorityWhy = changeReason({ pending: 'priority', mapping: priorityMapping, replay: priorityReplay.replay, valueChanged: () => prevFreshSnapshot.priority !== currentFreshSnapshot.priority });
+          const assigneeWhy = changeReason({ pending: 'assignee', mapping: assigneeMapping, replay: assigneeReplay.replay, valueChanged: () => prevFreshSnapshot.assignee !== currentFreshSnapshot.assignee });
           const subjectChanged = subjectWhy !== undefined;
           const descChanged = descWhy !== undefined;
           const statusChanged = statusWhy !== undefined;
           const priorityChanged = priorityWhy !== undefined;
           const assigneeChanged = assigneeWhy !== undefined;
+          // A status without a row next to other rows is not sent, also in a forced run; a resume of this run may have sent one.
+          if ((!statusChanged || targetJiraStatus === undefined) && postCreateAttemptedStatus === undefined) keepValueMapping('status', 'FRESH', prevFreshSnapshot, currentFreshSnapshot, integration);
+          if (!priorityChanged) keepValueMapping('priority', 'FRESH', prevFreshSnapshot, currentFreshSnapshot, integration);
+          if (!assigneeChanged) keepValueMapping('assignee', 'FRESH', prevFreshSnapshot, currentFreshSnapshot, integration);
           withTrace(trace => {
             const values = (mapping: FieldMapping | undefined, field: 'summary' | 'status' | 'priority' | 'assignee') => {
               if (!mapping) return { previous: traceValue(prevFreshSnapshot[field]), current: traceValue(currentFreshSnapshot[field]) };
               const name = traceFieldName(mapping.freshField, [mapping]);
               return { freshField: mapping.freshField, previous: traceFieldValue(name, prevFreshSnapshot.customFields?.[mapping.freshField]), current: traceFieldValue(name, currentFreshSnapshot.customFields?.[mapping.freshField]) };
             };
+            const replayRows = (decision: typeof priorityReplay) => ({ rows: decision.reason, recordedMapping: decision.recorded ?? null, currentMapping: decision.current ?? null });
             const detected: Array<[string, FieldChangeReason | undefined, () => Record<string, unknown>]> = [
               ['summary', subjectWhy, () => values(summaryMapping, 'summary')],
               ['description', descWhy, () => descriptionMapping
@@ -1149,13 +1155,19 @@ export async function handleFreshEvent(ctx: SyncHandlerContext, event: FreshSync
                 : { ...describeTextDifference(normalizeDescription(prevFreshSnapshot.description), descriptionState) }],
               ['status', statusWhy, () => ({ ...values(statusMapping, 'status'),
                 ...(statusWhy === 'mapping changed' && !statusMapping ? { statusRows: statusReplay.reason, recordedMapping: statusReplay.recorded ?? null, currentMapping: statusReplay.current ?? null } : {}) })],
-              ['priority', priorityWhy, () => values(priorityMapping, 'priority')],
-              ['assignee', assigneeWhy, () => values(assigneeMapping, 'assignee')]
+              ['priority', priorityWhy, () => ({ ...values(priorityMapping, 'priority'), ...(priorityWhy === 'mapping changed' && !priorityMapping ? replayRows(priorityReplay) : {}) })],
+              ['assignee', assigneeWhy, () => ({ ...values(assigneeMapping, 'assignee'), ...(assigneeWhy === 'mapping changed' && !assigneeMapping ? replayRows(assigneeReplay) : {}) })]
             ];
             for (const [field, why, data] of detected) if (why !== undefined) trace.debug(`Change detection: ${field} changed`, { ...data(), why });
-            if (statusWhy === undefined && !statusMapping && statusReplay.reason === 'same mapping') {
-              trace.debug(`Status rows changed, but they still map Freshworks status ${String(prevFreshSnapshot.status)} to Jira status ${JSON.stringify(statusReplay.current?.to ?? null)}: the status is not sent again`,
+            if (statusWhy === undefined && !statusMapping && (statusReplay.reason === 'same mapping' || statusReplay.reason === 'no row')) {
+              trace.debug(`Status rows changed, but ${statusReplay.reason === 'no row' ? `none maps Freshworks status ${String(prevFreshSnapshot.status)} now`
+                : `they still map Freshworks status ${String(prevFreshSnapshot.status)} to Jira status ${JSON.stringify(statusReplay.current?.to)}`}: the status is not sent again`,
                 { recordedMapping: statusReplay.recorded, currentMapping: statusReplay.current });
+            }
+            for (const [field, why, mapping, decision] of [['priority', priorityWhy, priorityMapping, priorityReplay], ['assignee', assigneeWhy, assigneeMapping, assigneeReplay]] as const) {
+              if (why === undefined && !mapping && decision.reason !== 'rows unchanged') {
+                trace.debug(`The ${field} mappings changed, but no ${field === 'assignee' ? 'user mapping' : 'row'} maps the recorded Freshworks ${field} differently: the ${field} is not sent again`, replayRows(decision));
+              }
             }
           });
 
@@ -1428,7 +1440,7 @@ export async function handleFreshEvent(ctx: SyncHandlerContext, event: FreshSync
             if (!skipRecoveryStatus && Object.keys(currentSnapshot.customFields || {}).length === 0) {
               currentSnapshot.customFields = extractJiraCustomFields(fields, integration.fieldMappings, snapshotSource?.key ?? link.jiraIssueKey);
             }
-            link.metadata = { ...link.metadata, jiraSnapshot: withStatusMapping('JIRA', currentSnapshot, integration) };
+            link.metadata = { ...link.metadata, jiraSnapshot: withValueMappings('JIRA', currentSnapshot, integration) };
           }
         }
         if (statusUpdated || resumedTransition) updatedFields.push('status');
@@ -1513,7 +1525,7 @@ export async function handleFreshEvent(ctx: SyncHandlerContext, event: FreshSync
         if (nextMarker !== marker) {
           const freshSnapshot = link.metadata?.freshSnapshot;
           link.metadata = { ...link.metadata, unsyncedStatus: nextMarker,
-            ...(recordSkip && freshSnapshot ? { freshSnapshot: withStatusMapping('FRESH', { ...freshSnapshot, status: rawStatus }, integration) } : {}) };
+            ...(recordSkip && freshSnapshot ? { freshSnapshot: withValueMappings('FRESH', { ...freshSnapshot, status: rawStatus }, integration, ['status']) } : {}) };
           ctx.db.saveSyncLink(link);
         }
         if (resumedTransition) {

@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import { createSyncScenario } from './helpers/jiraFreshworks.js';
 import { runTraced, type FinishedTrace, type TraceSink } from '../services/trace/traceContext.js';
 import {
-  buildFreshBaseline, buildJiraBaseline, mappingSignatures, recordFreshWrite, recordJiraWrite, snapshotFieldChanges, statusMappingOf, statusMatrixReplay
+  buildFreshBaseline, buildJiraBaseline, mappingSignatures, recordFreshWrite, recordJiraWrite, snapshotFieldChanges, valueMappingReplay, withValueMappings
 } from '../services/sync/linkSnapshots.js';
 import type { EntityFieldSnapshot, FreshTicket, IntegrationRule, JiraIssue, StatusMappingItem, SyncLink, TraceLine } from '../types/index.js';
 
@@ -15,6 +15,12 @@ import type { EntityFieldSnapshot, FreshTicket, IntegrationRule, JiraIssue, Stat
  */
 
 // --- Units ---
+
+/** The mapping a baseline with this status records. */
+const statusMappingOf = (side: 'JIRA' | 'FRESH', status: string | number | undefined, rule: IntegrationRule) =>
+  withValueMappings(side, { status }, rule).statusMapping;
+const statusMatrixReplay = (side: 'JIRA' | 'FRESH', baseline: EntityFieldSnapshot | undefined, rule: IntegrationRule, signatureChanged: boolean) =>
+  valueMappingReplay('status', side, baseline, rule, signatureChanged);
 
 const DEFAULT_ROWS: StatusMappingItem[] = [
   { jiraStatus: 'To Do', freshStatus: 2, isCreationDefault: true },
@@ -76,10 +82,10 @@ test('statusMatrixReplay: replays only for a changed signature and a recorded ma
   assert.deepEqual(statusMatrixReplay('JIRA', recorded, rule, false), { replay: false, reason: 'rows unchanged' });
   assert.deepEqual(statusMatrixReplay('JIRA', undefined, rule, false), { replay: false, reason: 'rows unchanged' });
 
-  // No mapping recorded for the status: the earlier rule, any edit replays.
+  // No mapping recorded for the status: the earlier rule, any edit replays a status that a row maps.
   assert.equal(statusMatrixReplay('JIRA', { status: 'In Progress' }, rule, true).replay, true);
   assert.equal(statusMatrixReplay('JIRA', { status: 'In Progress' }, rule, true).reason, 'no recorded mapping');
-  assert.deepEqual(statusMatrixReplay('JIRA', undefined, rule, true), { replay: true, reason: 'no recorded mapping', recorded: undefined });
+  assert.deepEqual([statusMatrixReplay('JIRA', { status: 'Waiting' }, rule, true).replay, statusMatrixReplay('JIRA', undefined, rule, true).replay], [false, false], 'nor a status without a row, nor none');
   // A mapping recorded for another status than the baseline's is no mapping of it.
   const stale = statusMatrixReplay('JIRA', { status: 'Done', statusMapping: { of: 'In Progress', to: 3 } }, rule, true);
   assert.deepEqual([stale.replay, stale.reason], [true, 'no recorded mapping']);
@@ -89,8 +95,16 @@ test('statusMatrixReplay: replays only for a changed signature and a recorded ma
   assert.deepEqual(same, { replay: false, reason: 'same mapping', recorded: { of: 'In Progress', to: 3 }, current: { of: 'In Progress', to: 3 } });
   // A code kept as text and a number are the same status.
   assert.equal(statusMatrixReplay('FRESH', { status: 3, statusMapping: { of: '3', to: 'In Progress' } }, rule, true).reason, 'same mapping');
-  // No mapping then and none now (a code without a row or a fallback) is the same mapping.
-  assert.equal(statusMatrixReplay('FRESH', { status: 7, statusMapping: { of: 7, to: null } }, rule, true).reason, 'same mapping');
+  // The case of a status name is no difference, as for the row lookup and the transitions.
+  assert.equal(statusMatrixReplay('FRESH', { status: 3, statusMapping: { of: 3, to: 'in progress' } }, rule, true).reason, 'same mapping');
+
+  // A status without a row now is never sent again: none before, a removed row, or a guess in a direction without rows.
+  assert.deepEqual(statusMatrixReplay('FRESH', { status: 7, statusMapping: { of: 7, to: null } }, rule, true),
+    { replay: false, reason: 'no row', recorded: { of: 7, to: null }, current: { of: 7, to: null } });
+  assert.deepEqual(statusMatrixReplay('JIRA', recorded, ruleWith([DEFAULT_ROWS[0]]), true),
+    { replay: false, reason: 'no row', recorded: { of: 'In Progress', to: 3 }, current: { of: 'In Progress', to: null } });
+  assert.deepEqual(statusMatrixReplay('JIRA', { status: 'Blocked', statusMapping: { of: 'Blocked', to: 3 } }, ruleWith([]), true),
+    { replay: false, reason: 'no row', recorded: { of: 'Blocked', to: 3 }, current: { of: 'Blocked', to: 2 } });
 
   // The rows map it to something else.
   const edited = ruleWith([{ jiraStatus: 'In Progress', freshStatus: 6 }]);
@@ -428,6 +442,155 @@ test('a no-op write does not cancel the replay of the other direction: both orde
       assert.ok(h.statusWrites().freshStatuses.every(status => status === 6), `${order}: a Freshworks status write is the 6 the ticket has`);
       await assertSettled(h, order, order);
       assert.deepEqual(h.state(), { jira: 'Waiting', fresh: 6 }, order);
+    } finally { h.s.db.close(); }
+  }
+});
+
+// --- Two edits with a run of the pair between them (JFSHD-216) ---
+
+/** Applies each edit with one round after it, and asserts the status writes of each round and that it settles. */
+async function assertEdits(build: () => Promise<Harness>, steps: Array<{ rows: StatusMappingItem[]; transitions?: string[]; freshStatuses?: number[] }>, what: string): Promise<void> {
+  for (const order of ORDERS) {
+    const h = await build();
+    try {
+      for (const [index, { rows, transitions = [], freshStatuses = [] }] of steps.entries()) {
+        h.clear();
+        h.edit({ statusMappings: structuredClone(rows) });
+        await h.round(order);
+        assert.deepEqual(h.statusWrites(), { transitions, freshStatuses }, `${what}, ${order}, edit ${index + 1}`);
+        await assertSettled(h, order, `${what}, ${order}, edit ${index + 1}`);
+      }
+      assert.deepEqual(h.s.db.getLogs(500).filter(entry => /left unchanged/.test(entry.message)), [], `${what}, ${order}: an edit that writes nothing logs no status entry`);
+    } finally { h.s.db.close(); }
+  }
+}
+
+test('rows removed and restored later (a rollback) do not overwrite statuses that differ on purpose', async () => {
+  // Jira Done maps to 4 and the ticket is Closed (5); code 5 maps to Done. The settling run takes the unchanged-checksum branch.
+  await assertEdits(closedPair, [{ rows: [DEFAULT_ROWS[0], DEFAULT_ROWS[1]] }, { rows: rowsWith(CLOSED_ROW) }], 'the rows of Done');
+  await assertEdits(closedPair, [{ rows: [] }, { rows: rowsWith(CLOSED_ROW) }], 'all rows');
+
+  // The other direction: Jira Blocked (3) next to a ticket in 3, which maps to In Progress.
+  const blocked: StatusMappingItem = { jiraStatus: 'Blocked', freshStatus: 3, direction: 'JIRA_TO_FRESH' };
+  await assertEdits(async () => {
+    const h = await inProgressPair(rowsWith(blocked));
+    h.setJira('Blocked');
+    await h.fromJira();
+    await h.fromFresh();
+    assert.deepEqual(h.state(), { jira: 'Blocked', fresh: 3 });
+    return h;
+  }, [{ rows: [DEFAULT_ROWS[0], DEFAULT_ROWS[2]] }, { rows: rowsWith(blocked) }], 'the rows of 3');
+});
+
+test('a row added after its status lost the earlier one is sent only when it gives another status', async () => {
+  const without = [DEFAULT_ROWS[0], DEFAULT_ROWS[2]];
+  await assertEdits(inProgressPair, [{ rows: without }, { rows: [...without, { jiraStatus: 'In Progress', freshStatus: 6 }], freshStatuses: [6] }], 'In Progress 3, no row, 6');
+  await assertEdits(inProgressPair, [{ rows: without }, { rows: [...without, { jiraStatus: 'In Progress', freshStatus: 3 }] }], 'In Progress 3, no row, 3');
+});
+
+test('removing every row does not send the keyword guess or the 2-5 fallback to existing pairs', async () => {
+  // Without rows, Blocked would be guessed as 2 and code 3 would fall back to In Progress.
+  const rows: StatusMappingItem[] = [DEFAULT_ROWS[0], { jiraStatus: 'Blocked', freshStatus: 3 }];
+  const build = async () => {
+    const h = harness('To Do', rows);
+    await h.create();
+    h.setJira('Blocked');
+    await h.fromJira();
+    await h.fromFresh();
+    assert.deepEqual(h.state(), { jira: 'Blocked', fresh: 3 });
+    return h;
+  };
+  await assertEdits(build, [{ rows: [] }, { rows }], 'all rows removed and restored');
+});
+
+test('a Resync without rows sends the guess or the fallback, and later rows are compared with that', async () => {
+  const resync = { triggerSource: 'MANUAL' as const, forceFieldSync: true };
+  for (const order of ORDERS) {
+    // Jira -> Freshworks: Blocked (6) is guessed as 2 without rows; the restored row sends 6 again.
+    const rows: StatusMappingItem[] = [DEFAULT_ROWS[0], { jiraStatus: 'Blocked', freshStatus: 6 }, DEFAULT_ROWS[2]];
+    const h = harness('To Do', rows);
+    try {
+      await h.create();
+      h.setJira('Blocked');
+      await h.fromJira();
+      await h.fromFresh();
+      h.edit({ statusMappings: [] });
+      await h.round(order);
+      assert.deepEqual(h.state(), { jira: 'Blocked', fresh: 6 }, order);
+      await h.s.engine.handleJiraEvent({ integrationId: h.s.rule.id, issue: h.s.issue, ...resync });
+      assert.deepEqual(h.state(), { jira: 'Blocked', fresh: 2 }, `${order}: the Resync writes the guess`);
+      h.clear();
+      h.edit({ statusMappings: rows });
+      await h.round(order);
+      assert.deepEqual(h.statusWrites(), { transitions: [], freshStatuses: [6] }, order);
+      await assertSettled(h, order, order);
+    } finally { h.s.db.close(); }
+  }
+
+  // Freshworks -> Jira: 5 falls back to Done without rows. A row 5 -> Done added later is what was sent, a row 5 -> In Review is not.
+  for (const [jiraStatusOfRow, transitions] of [['Done', []], ['In Review', ['In Review']]] as const) {
+    const h = harness('To Do', [DEFAULT_ROWS[0]]);
+    try {
+      h.edit({ direction: 'FRESH_TO_JIRA' });
+      h.openTicket(2);
+      await h.fromFresh();
+      h.setFresh(5);
+      await h.fromFresh();
+      h.edit({ statusMappings: [] });
+      await h.fromFresh();
+      await h.s.engine.handleFreshEvent({ integrationId: h.s.rule.id, ticket: { id: 42 }, ...resync });
+      assert.deepEqual(h.state(), { jira: 'Done', fresh: 5 }, 'the Resync writes the fallback');
+      h.setJira('Blocked'); // On purpose, in Jira: the rule does not sync it.
+      h.setFresh(5); // Touched, so the ticket is the newer side.
+      h.clear();
+      h.edit({ statusMappings: [DEFAULT_ROWS[0], { jiraStatus: jiraStatusOfRow, freshStatus: 5 }] });
+      await h.fromFresh();
+      assert.deepEqual(h.statusWrites(), { transitions: [...transitions], freshStatuses: [] }, `row 5 -> ${jiraStatusOfRow}`);
+    } finally { h.s.db.close(); }
+  }
+});
+
+test('a resumed creation status sent without a row is what a restored row is compared with', async () => {
+  const closed: StatusMappingItem = { jiraStatus: 'Closed', freshStatus: 5 };
+  for (const order of ORDERS) {
+    const h = harness('To Do', rowsWith(closed));
+    try {
+      h.openTicket(5);
+      h.failTransitions(1);
+      await assert.rejects(h.fromFresh(), /Jira unavailable/);
+      h.edit({ statusMappings: DEFAULT_ROWS });
+      await h.fromFresh();
+      assert.deepEqual(h.state(), { jira: 'Done', fresh: 5 }, 'the retry applies the creation fallback');
+      await h.fromJira();
+      h.clear();
+      h.edit({ statusMappings: rowsWith(closed) });
+      await h.round(order);
+      assert.deepEqual(h.transitions, ['Closed'], order);
+      await assertSettled(h, order, order);
+    } finally { h.s.db.close(); }
+  }
+});
+
+test('a mapping recorded under rows that were rolled back before this side ran does not let a later unrelated edit move the status', async () => {
+  const before = rowsWith({ jiraStatus: 'In Review', freshStatus: 3, direction: 'JIRA_TO_FRESH' });
+  const interim: StatusMappingItem[] = [DEFAULT_ROWS[0], { jiraStatus: 'In Progress', freshStatus: 3, direction: 'JIRA_TO_FRESH' }, DEFAULT_ROWS[2], { jiraStatus: 'In Review', freshStatus: 3 }];
+  for (const order of ORDERS) {
+    const h = harness('To Do', before);
+    try {
+      await h.create();
+      await h.fromFresh();
+      h.edit({ statusMappings: interim });
+      h.setJira('In Review');
+      await h.fromJira();
+      assert.deepEqual(h.link().metadata?.freshSnapshot?.statusMapping, { of: 3, to: 'In Review' }, 'the write records the rows of the moment');
+      h.clear();
+      h.edit({ statusMappings: before });
+      await h.round(order);
+      assert.deepEqual(h.link().metadata?.freshSnapshot?.statusMapping, { of: 3, to: 'In Progress' });
+      h.edit({ statusMappings: [...before, { jiraStatus: 'Blocked', freshStatus: 7 }] });
+      await h.round(order);
+      assert.deepEqual(h.statusWrites(), NOTHING, order);
+      assert.deepEqual(h.state(), { jira: 'In Review', fresh: 3 }, order);
     } finally { h.s.db.close(); }
   }
 });
