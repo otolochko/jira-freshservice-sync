@@ -39,6 +39,33 @@ interface RawFreshAgent {
   contact?: { name?: unknown; email?: unknown } | null;
 }
 
+/** The parts of GET /api/jira/project/:key/details the loader reads. */
+export interface JiraProjectAnswer {
+  fields?: Array<{ id: string; name?: string; custom?: boolean; schema?: JiraFieldSchema }>;
+  issueTypes?: JiraIssueType[];
+  project?: { issueTypes?: JiraIssueType[] };
+  /** The project's issue types, each with its statuses. */
+  statuses?: Array<JiraIssueType & { statuses?: Array<RawJiraStatus | null> }>;
+  projectStatuses?: JiraStatus[];
+  priorities?: Array<{ id: string | number; name: string }>;
+  assignableUsers?: unknown;
+  assignableUsersTruncated?: unknown;
+}
+
+/** The parts of GET /api/fresh/metadata the loader reads. */
+export interface FreshMetadataAnswer {
+  fields?: RawFreshField[];
+  fieldOptions?: Record<string, unknown>;
+  statuses?: Array<{ id?: unknown; name?: unknown } | null>;
+  workspaces?: Array<{ id?: unknown; name?: unknown; primary?: unknown } | null>;
+  agents?: unknown;
+  departments?: unknown;
+  groups?: unknown;
+  companies?: unknown;
+  products?: unknown;
+  truncated?: unknown;
+}
+
 const textOf = (value: unknown): string => (typeof value === 'string' ? value.trim() : '');
 
 /** Assignable users with an account id, each once, in the order Jira listed them. */
@@ -107,6 +134,7 @@ export function wizardMetadataPart(api: ApiClient) {
     // Agents of the Freshworks connection; cut at the page cap when freshListsTruncated holds 'agents'.
     freshAgents: [] as FreshAgentOption[],
     isLoadingSchema: false,
+    schemaLoadSeq: 0,
 
     filteredJiraProjects(search: string): JiraProject[] {
       const q = (search || '').toLowerCase().trim();
@@ -302,12 +330,13 @@ export function wizardMetadataPart(api: ApiClient) {
       const connectionId = this.wizardForm.jiraConnectionId;
       if (!projectKey || !connectionId) return;
       const key = projectKey.trim().toUpperCase();
+      // The project was switched while the lists before it loaded: the switch loads its own.
+      if (key !== (this.wizardForm.jiraProjectKey || '').trim().toUpperCase()) return;
       this.isLoadingIssueTypes = true;
       try {
-        const res = await api.request(`/api/jira/project/${encodeURIComponent(key)}/details?connectionId=${encodeURIComponent(connectionId)}`);
-        // A late answer for another connection or project (switched while it loaded) is dropped.
-        if (res.ok && connectionId === this.wizardForm.jiraConnectionId && key === (this.wizardForm.jiraProjectKey || '').trim().toUpperCase()) {
-          const data = await res.json();
+        // Null also for a late answer for another connection or project.
+        const data = await this.requestWizardMetadata('project', `/api/jira/project/${encodeURIComponent(key)}/details?connectionId=${encodeURIComponent(connectionId)}`);
+        if (data) {
           if (Array.isArray(data.fields)) {
             this.jiraFields = data.fields.map((f: { id: string; name?: string; custom?: boolean; schema?: JiraFieldSchema }) => ({
               id: f.id,
@@ -367,84 +396,84 @@ export function wizardMetadataPart(api: ApiClient) {
       }
     },
 
+    /** Loads the Freshworks lists of the form's connection and workspace: ticket fields and statuses, routing lists and agents. */
+    async loadFreshMetadata(): Promise<void> {
+      // The fields and groups are those of the rule's workspace, so an answer for another one is dropped as well.
+      const workspaceId = this.wizardForm.freshWorkspaceId || '';
+      const data = await this.requestWizardMetadata('fresh', '/api/fresh/metadata?connectionId=' + encodeURIComponent(this.wizardForm.freshConnectionId || '')
+        + (workspaceId ? '&workspaceId=' + encodeURIComponent(workspaceId) : ''));
+      if (!data) return;
+      try {
+        if (Array.isArray(data.fields)) {
+          const fieldOptions: Record<string, unknown> = data.fieldOptions && typeof data.fieldOptions === 'object' ? data.fieldOptions : {};
+          this.freshFields = data.fields.map((f: RawFreshField) => {
+            const options = f.name && Array.isArray(fieldOptions[f.name])
+              ? (fieldOptions[f.name] as unknown[]).filter((o): o is string => typeof o === 'string') : [];
+            return {
+              id: f.name ? freshTicketKey(f.name, f.custom === true) : String(f.id),
+              name: f.label || f.name || String(f.id),
+              type: f.type || 'text',
+              custom: f.custom === true,
+              ...(f.type === 'custom_date' && f.date_only === false ? { timed: true } : {}),
+              ...(options.length ? { options } : {})
+            };
+          });
+          // Rules saved before the picker offered ticket keys hold the form field name, which Freshworks rejects.
+          const renamed = new Set<string>();
+          // Closing the field settings keeps their copy of the row, which can belong to another rule: only open ones count.
+          // A closed editor keeps its form too, and has nothing to save.
+          if (this.wizardOpen) for (const row of [...(this.wizardForm.fieldMappings || []), this.fieldSettingsModalOpen ? this.selectedFieldMapping : null]) {
+            const field = row && (data.fields as RawFreshField[]).find(f => f.name === row.freshField);
+            const key = field?.name ? freshTicketKey(field.name, field.custom === true) : '';
+            if (!row || !key || key === row.freshField) continue;
+            renamed.add(row.freshField + ' → ' + key);
+            row.freshField = key;
+          }
+          if (renamed.size) this.notify('Field mapping keys corrected: ' + [...renamed].join(', ') + '. Check their option rows and save the rule.', 'info', 20000);
+        }
+        this.freshAgents = toFreshAgentOptions(data.agents);
+        const fields: Array<RawFreshField | null> = Array.isArray(data.fields) ? data.fields : [];
+        const typeField = fields.find(f => f?.name === 'ticket_type')
+          ?? (this.wizardFreshPlatform === 'freshdesk' ? fields.find(f => f?.name === 'type') : undefined);
+        const typeNames = Array.isArray(typeField?.choices)
+          ? typeField.choices.map(c => String(typeof c === 'string' ? c : (c?.value ?? c?.label ?? c?.name ?? '')).trim()).filter(Boolean)
+          : [];
+        this.freshTicketTypes = [...new Set(typeNames)];
+        const toIdNameList = (list: unknown): IdName[] => Array.isArray(list)
+          ? list.map((x: { id?: unknown; name?: unknown } | null) => ({ id: Number(x?.id), name: String(x?.name || ('ID ' + x?.id)) }))
+              .filter(x => Number.isInteger(x.id) && x.id > 0)
+          : [];
+        this.freshDepartments = toIdNameList(data.departments);
+        this.freshGroups = toIdNameList(data.groups);
+        this.freshCompanies = toIdNameList(data.companies);
+        this.freshProducts = toIdNameList(data.products);
+        const primaryId = Array.isArray(data.workspaces) ? Number(data.workspaces.find((w: { primary?: unknown } | null) => w?.primary === true)?.id) : NaN;
+        this.freshWorkspaces = toIdNameList(data.workspaces).map(w => ({ ...w, primary: w.id === primaryId }));
+        // Field settings opened before the groups arrived get their ids now, as those opened later do.
+        if (this.fieldSettingsModalOpen && this.selectedFieldMapping) completeFreshIds(this.selectedFieldMapping, this.valueMappingOptions('fresh'));
+        this.freshListsTruncated = Array.isArray(data.truncated) ? data.truncated.filter((x: unknown): x is string => typeof x === 'string') : [];
+        this.freshStatuses = (Array.isArray(data.statuses) ? data.statuses : [])
+          .map((x: { id?: unknown; name?: unknown } | null) => ({ id: Number(x?.id), name: String(x?.name || ('Status ' + x?.id)) }))
+          .filter((x: FreshStatus) => Number.isInteger(x.id) && x.id > 0);
+      } catch (e) {
+        console.warn('Could not load Freshworks metadata', e);
+      }
+    },
+
     async loadSchemaMetadata(projectKey?: string): Promise<void> {
+      const seq = ++this.schemaLoadSeq;
       this.isLoadingSchema = true;
       try {
         // 1. Freshworks fields
-        const freshConnectionId = this.wizardForm.freshConnectionId;
-        // The fields and groups are those of the rule's workspace, so an answer for another one is dropped as well.
-        const workspaceId = this.wizardForm.freshWorkspaceId || '';
-        if (freshConnectionId) {
-          try {
-            const res = await api.request('/api/fresh/metadata?connectionId=' + encodeURIComponent(freshConnectionId)
-              + (workspaceId ? '&workspaceId=' + encodeURIComponent(workspaceId) : ''));
-            if (res.ok) {
-              const data = await res.json();
-              if (freshConnectionId === this.wizardForm.freshConnectionId && workspaceId === (this.wizardForm.freshWorkspaceId || '')) {
-                if (Array.isArray(data.fields)) {
-                  const fieldOptions: Record<string, unknown> = data.fieldOptions && typeof data.fieldOptions === 'object' ? data.fieldOptions : {};
-                  this.freshFields = data.fields.map((f: RawFreshField) => {
-                    const options = f.name && Array.isArray(fieldOptions[f.name])
-                      ? (fieldOptions[f.name] as unknown[]).filter((o): o is string => typeof o === 'string') : [];
-                    return {
-                      id: f.name ? freshTicketKey(f.name, f.custom === true) : String(f.id),
-                      name: f.label || f.name || String(f.id),
-                      type: f.type || 'text',
-                      custom: f.custom === true,
-                      ...(f.type === 'custom_date' && f.date_only === false ? { timed: true } : {}),
-                      ...(options.length ? { options } : {})
-                    };
-                  });
-                  // Rules saved before the picker offered ticket keys hold the form field name, which Freshworks rejects.
-                  const renamed = new Set<string>();
-                  // Closing the field settings keeps their copy of the row, which can belong to another rule: only open ones count.
-                  // A closed editor keeps its form too, and has nothing to save.
-                  if (this.wizardOpen) for (const row of [...(this.wizardForm.fieldMappings || []), this.fieldSettingsModalOpen ? this.selectedFieldMapping : null]) {
-                    const field = row && (data.fields as RawFreshField[]).find(f => f.name === row.freshField);
-                    const key = field?.name ? freshTicketKey(field.name, field.custom === true) : '';
-                    if (!row || !key || key === row.freshField) continue;
-                    renamed.add(row.freshField + ' → ' + key);
-                    row.freshField = key;
-                  }
-                  if (renamed.size) this.notify('Field mapping keys corrected: ' + [...renamed].join(', ') + '. Check their option rows and save the rule.', 'info', 20000);
-                }
-                this.freshAgents = toFreshAgentOptions(data.agents);
-                const fields: Array<RawFreshField | null> = Array.isArray(data.fields) ? data.fields : [];
-                const typeField = fields.find(f => f?.name === 'ticket_type')
-                  ?? (this.wizardFreshPlatform === 'freshdesk' ? fields.find(f => f?.name === 'type') : undefined);
-                const typeNames = Array.isArray(typeField?.choices)
-                  ? typeField.choices.map(c => String(typeof c === 'string' ? c : (c?.value ?? c?.label ?? c?.name ?? '')).trim()).filter(Boolean)
-                  : [];
-                this.freshTicketTypes = [...new Set(typeNames)];
-                const toIdNameList = (list: unknown): IdName[] => Array.isArray(list)
-                  ? list.map((x: { id?: unknown; name?: unknown } | null) => ({ id: Number(x?.id), name: String(x?.name || ('ID ' + x?.id)) }))
-                      .filter(x => Number.isInteger(x.id) && x.id > 0)
-                  : [];
-                this.freshDepartments = toIdNameList(data.departments);
-                this.freshGroups = toIdNameList(data.groups);
-                this.freshCompanies = toIdNameList(data.companies);
-                this.freshProducts = toIdNameList(data.products);
-                const primaryId = Array.isArray(data.workspaces) ? Number(data.workspaces.find((w: { primary?: unknown } | null) => w?.primary === true)?.id) : NaN;
-                this.freshWorkspaces = toIdNameList(data.workspaces).map(w => ({ ...w, primary: w.id === primaryId }));
-                // Field settings opened before the groups arrived get their ids now, as those opened later do.
-                if (this.fieldSettingsModalOpen && this.selectedFieldMapping) completeFreshIds(this.selectedFieldMapping, this.valueMappingOptions('fresh'));
-                this.freshListsTruncated = Array.isArray(data.truncated) ? data.truncated.filter((x: unknown): x is string => typeof x === 'string') : [];
-                this.freshStatuses = (Array.isArray(data.statuses) ? data.statuses : [])
-                  .map((x: { id?: unknown; name?: unknown } | null) => ({ id: Number(x?.id), name: String(x?.name || ('Status ' + x?.id)) }))
-                  .filter((x: FreshStatus) => Number.isInteger(x.id) && x.id > 0);
-              }
-            }
-          } catch (e) {
-            console.warn('Could not load Freshworks metadata', e);
-          }
-        }
+        if (this.wizardForm.freshConnectionId) await this.loadFreshMetadata();
         // 2. Jira fields & project issue types
         const key = projectKey || this.wizardForm.jiraProjectKey;
         if (key && this.wizardForm.jiraConnectionId) {
           await this.loadJiraProjectDetails(key);
         }
       } finally {
-        this.isLoadingSchema = false;
+        // An older load can end while the one of the rule opened after it still runs.
+        if (seq === this.schemaLoadSeq) this.isLoadingSchema = false;
       }
     },
   } satisfies ThisType<App>;

@@ -24,8 +24,16 @@ import type { JiraCreateMetaFieldInfo } from './dto.js';
 
 export type WizardStage = 'general' | 'features' | 'filters' | 'statuses' | 'priorities' | 'fields';
 
+/**
+ * The checks behind the warnings, in the order the summary lists them. `form` needs only the form and `product` the chosen
+ * Freshworks connection; the others need lists loaded from Jira or Freshworks, so they can be impossible to run.
+ */
+export type WizardCheckId = 'form' | 'product' | 'requiredFields' | 'fieldTypes' | 'jiraStatuses' | 'freshStatuses' | 'dates';
+
 export interface WizardWarning {
   stage: WizardStage;
+  /** The check that found it. */
+  check: WizardCheckId;
   /** The full text, listed at the top of its stage. */
   message: string;
   /** The field, mapping or row it is about, for the summary in the footer. */
@@ -141,6 +149,52 @@ function keyMissingOnProduct(field: string | undefined, platform: string): strin
   return kind === 'standard' && missing.includes(key) ? key : null;
 }
 
+type WarningFieldMapping = NonNullable<WarningRule['fieldMappings']>[number];
+
+/** Whether a mapping ever runs: on for create or update, and not against the rule direction. */
+const runs = (m: WarningFieldMapping, direction: string | undefined): boolean => (m.syncOnCreate !== false || m.syncOnUpdate !== false)
+  && !(direction === 'FRESH_TO_JIRA' && m.direction === 'JIRA_TO_FRESH') && !(direction === 'JIRA_TO_FRESH' && m.direction === 'FRESH_TO_JIRA');
+
+/** The Jira field a mapping writes Freshworks -> Jira by its field type, for a rule that syncs that way; '' for a target the engine writes by its own rules. */
+function typedTarget(m: WarningFieldMapping): string {
+  if (m.direction === 'JIRA_TO_FRESH' || (m.syncOnCreate === false && m.syncOnUpdate === false)) return '';
+  const target = jiraTarget(m.jiraField);
+  return SHAPED_TARGETS.includes(target) || ['key', 'issuekey'].includes(target.toLowerCase()) ? '' : target;
+}
+
+/**
+ * A mapping owns the Freshworks status (resolveJiraToFreshValues, findPreferredFieldMapping: one into it that is not
+ * Freshworks -> Jira, or the pair status <-> status in any direction): it sets the status, the status rows are not used then.
+ */
+const ownsFreshStatus = (mappings: WarningFieldMapping[]): boolean => mappings.some(m => freshStandard(m.freshField) === 'status'
+  && (m.direction !== 'FRESH_TO_JIRA' || jiraTarget(m.jiraField) === 'status'));
+/** The same for the Jira status. */
+const ownsJiraStatus = (mappings: WarningFieldMapping[]): boolean => mappings.some(m => jiraTarget(m.jiraField) === 'status'
+  && (m.direction !== 'JIRA_TO_FRESH' || freshStandard(m.freshField) === 'status'));
+
+/** The status rows the save keeps (a row still being filled in is rejected) that are usable in a direction (hasStatusRowsFor). */
+const usableStatusRows = (rule: WarningRule, direction: 'JIRA_TO_FRESH' | 'FRESH_TO_JIRA') => (rule.statusMappings || [])
+  .filter(r => !blank(r.jiraStatus) && !blank(r.freshStatus) && r.direction !== (direction === 'JIRA_TO_FRESH' ? 'FRESH_TO_JIRA' : 'JIRA_TO_FRESH'));
+
+/**
+ * The checks of `collectWizardWarnings` that apply to a rule, by the conditions the function itself uses. `zoneless` is true
+ * for a Freshservice connection without a time zone of dates.
+ */
+export function applicableWizardChecks(rule: WarningRule, zoneless: boolean): WizardCheckId[] {
+  const { direction } = rule;
+  const mappings = rule.fieldMappings || [];
+  const applies: Record<WizardCheckId, boolean> = {
+    form: true,
+    product: mappings.some(m => runs(m, direction)) || (direction !== 'FRESH_TO_JIRA' && (rule.freshResolveFields || []).some(row => !blank(row.field))),
+    requiredFields: direction !== 'JIRA_TO_FRESH',
+    fieldTypes: direction !== 'JIRA_TO_FRESH' && mappings.some(typedTarget),
+    jiraStatuses: direction !== 'FRESH_TO_JIRA' && !ownsFreshStatus(mappings) && usableStatusRows(rule, 'JIRA_TO_FRESH').length > 0,
+    freshStatuses: direction !== 'JIRA_TO_FRESH' && !ownsJiraStatus(mappings),
+    dates: zoneless && mappings.some(m => runs(m, direction))
+  };
+  return (Object.keys(applies) as WizardCheckId[]).filter(id => applies[id]);
+}
+
 /**
  * Status or priority rows that can never be used. A row's Jira -> Freshworks use is shadowed by an earlier row usable
  * Jira -> Freshworks with the same Jira name (case-insensitive); its Freshworks -> Jira use by an earlier row usable
@@ -174,7 +228,7 @@ function unusedRows(
     ];
     const title = label.charAt(0).toUpperCase() + label.slice(1);
     const subject = `${title} row ${index + 1} (${name} ⟷ ${row.fresh})`;
-    warnings.push({ stage, subject, summary: 'Never used: an earlier row matches first', focusId: `wizard-${label}-row-${index}`,
+    warnings.push({ stage, check: 'form', subject, summary: 'Never used: an earlier row matches first', focusId: `wizard-${label}-row-${index}`,
       message: `${subject} is never used: ${reasons.join(' and ')}. The first matching row wins.` });
   });
   return warnings;
@@ -208,16 +262,15 @@ export function collectWizardWarnings(rule: WarningRule, jiraFields: WarningJira
     // a. Field types Freshworks -> Jira writes only in part.
     const hasUserMappings = (rule.userSync?.userMappings || []).length > 0;
     for (const [index, mapping] of fieldMappings.entries()) {
-      if (mapping.direction === 'JIRA_TO_FRESH' || (mapping.syncOnCreate === false && mapping.syncOnUpdate === false)) continue;
-      const target = jiraTarget(mapping.jiraField);
-      if (!target || SHAPED_TARGETS.includes(target) || ['key', 'issuekey'].includes(target.toLowerCase())) continue;
+      const target = typedTarget(mapping);
+      if (!target) continue;
       const field = jiraFields.find(f => f.id === target);
       const created = createMeta?.find(f => f.fieldId === target);
       const kind = partlyWrittenKind(field?.schema ?? created?.schema, hasUserMappings);
       if (!kind) continue;
       const name = field?.name || created?.name || target;
       const source = mapping.freshField || 'the Freshworks field';
-      warnings.push({ ...mappingRow(mapping, index), summary: kind === 'cascading select' ? 'Only the parent option is written to Jira' : 'No user mappings, so most values are not written to Jira',
+      warnings.push({ ...mappingRow(mapping, index), check: 'fieldTypes', summary: kind === 'cascading select' ? 'Only the parent option is written to Jira' : 'No user mappings, so most values are not written to Jira',
         message: kind === 'cascading select'
         ? `"${name}" (${target}) is a Jira cascading select field. Freshworks → Jira writes only the parent option from ${source}; the child option is never set.`
         : `"${name}" (${target}) is a Jira user picker field. Freshworks → Jira resolves the value of ${source} only through the rule's user mappings (Freshworks agent id or e-mail) or as a Jira account id, and this rule has no user mappings, so any other value is not written (the field is skipped with a log entry).` });
@@ -239,22 +292,19 @@ export function collectWizardWarnings(rule: WarningRule, jiraFields: WarningJira
       for (const field of createMeta) {
         if (!field.required || field.hasDefaultValue || filled.has(field.fieldId)) continue;
         if (field.fieldId === 'parent') {
-          warnings.push({ stage: 'fields', subject: `Issue type ${rule.jiraIssueType || ''}`.trim(), summary: 'Jira requires a parent, so every create from Freshworks fails', focusId: FIELD_GROUP_ID,
+          warnings.push({ stage: 'fields', check: 'requiredFields', subject: `Issue type ${rule.jiraIssueType || ''}`.trim(), summary: 'Jira requires a parent, so every create from Freshworks fails', focusId: FIELD_GROUP_ID,
             message: `Jira requires a parent to create ${rule.jiraIssueType ? 'a ' + rule.jiraIssueType : 'an issue'}, a sub-task type, but an issue created from Freshworks never has one, so every Freshworks → Jira create fails. Choose an issue type that is not a sub-task.` });
           continue;
         }
         // A row for the field that does not write it on create (its direction, or On create off) is where to fix it.
         const row = fieldMappings.findIndex(m => jiraTarget(m.jiraField) === field.fieldId);
-        warnings.push({ stage: 'fields', subject: `${field.name} (${field.fieldId})`, summary: 'Required by Jira, but left empty on create', focusId: row < 0 ? FIELD_GROUP_ID : `wizard-field-row-${row}`,
+        warnings.push({ stage: 'fields', check: 'requiredFields', subject: `${field.name} (${field.fieldId})`, summary: 'Required by Jira, but left empty on create', focusId: row < 0 ? FIELD_GROUP_ID : `wizard-field-row-${row}`,
           message: `Jira requires "${field.name}" (${field.fieldId}) to create ${rule.jiraIssueType ? 'a ' + rule.jiraIssueType : 'an issue'}, but an issue created from Freshworks leaves it empty, so that create fails. Map a Freshworks field to it (Freshworks → Jira); a default value on create can be set in the field settings.` });
       }
     }
   }
 
-  // A mapping that owns the Freshworks status (resolveJiraToFreshValues, findPreferredFieldMapping: one into it that is not
-  // Freshworks -> Jira, or the pair status <-> status in any direction) sets it on create; the status rows are not used then.
-  const freshStatusOwned = fieldMappings.some(m => freshStandard(m.freshField) === 'status'
-    && (m.direction !== 'FRESH_TO_JIRA' || jiraTarget(m.jiraField) === 'status'));
+  const freshStatusOwned = ownsFreshStatus(fieldMappings);
 
   // c. Status and priority rows that are never used.
   const usedOnCreate = direction === 'FRESH_TO_JIRA' || freshStatusOwned ? -1 : statusRows.findIndex(r => r.isCreationDefault && r.direction !== 'FRESH_TO_JIRA');
@@ -267,33 +317,29 @@ export function collectWizardWarnings(rule: WarningRule, jiraFields: WarningJira
   if (direction !== 'FRESH_TO_JIRA' && rule.statusMappings && !freshStatusOwned) {
     const defaults = statusRows.filter(r => r.isCreationDefault && r.direction !== 'FRESH_TO_JIRA');
     if (defaults.length === 0) {
-      warnings.push({ stage: 'statuses', subject: 'Default for new Freshworks tickets', summary: 'No status row is the default', focusId: STATUS_GROUP_ID,
+      warnings.push({ stage: 'statuses', check: 'form', subject: 'Default for new Freshworks tickets', summary: 'No status row is the default', focusId: STATUS_GROUP_ID,
         message: 'No status row is the default for new Freshworks tickets: a ticket created from Jira gets the status of the first Jira → Freshworks row for the issue\'s Jira status, otherwise one by keyword (progress, doing or review: 3; done, resolved or closed: 4; anything else: 2).' });
     } else if (defaults.length > 1) {
       const first = defaults[0];
       const extra = statusRows.indexOf(defaults[1]);
-      warnings.push({ stage: 'statuses', subject: `Status row ${extra + 1} (${defaults[1].jiraStatus} ⟷ ${defaults[1].freshStatus})`,
+      warnings.push({ stage: 'statuses', check: 'form', subject: `Status row ${extra + 1} (${defaults[1].jiraStatus} ⟷ ${defaults[1].freshStatus})`,
         summary: `Marked as the default, but row ${statusRows.indexOf(first) + 1} is used`, focusId: `wizard-status-row-${extra}`,
         message: `${defaults.length} status rows are marked as the default for new Freshworks tickets; only the first (row ${statusRows.indexOf(first) + 1}, ${first.jiraStatus} ⟷ ${first.freshStatus}) is used.` });
     }
   }
 
-  // Status rows the save keeps (a row still being filled in is rejected), by the direction they are usable in (hasStatusRowsFor).
-  const keptRows = statusRows.filter(r => !blank(r.jiraStatus) && !blank(r.freshStatus));
-  const freshToJiraRows = keptRows.filter(r => r.direction !== 'JIRA_TO_FRESH');
-  const jiraToFreshRows = keptRows.filter(r => r.direction !== 'FRESH_TO_JIRA');
+  const freshToJiraRows = usableStatusRows(rule, 'FRESH_TO_JIRA');
+  const jiraToFreshRows = usableStatusRows(rule, 'JIRA_TO_FRESH');
 
   // d2. On an update, a Freshworks status without a Freshworks -> Jira row leaves the Jira status unchanged, unless a mapping owns it.
   // Without any such row only the codes outside 2-5 do (the fallback covers 2-5); with one, every status without its own row.
-  const jiraStatusOwned = fieldMappings.some(m => jiraTarget(m.jiraField) === 'status'
-    && (m.direction !== 'JIRA_TO_FRESH' || freshStandard(m.freshField) === 'status'));
-  if (direction !== 'JIRA_TO_FRESH' && !jiraStatusOwned) {
+  if (direction !== 'JIRA_TO_FRESH' && !ownsJiraStatus(fieldMappings)) {
     const uncovered = freshStatuses.filter(s => (freshToJiraRows.length > 0 || !(s.id >= 2 && s.id <= 5))
       && !freshToJiraRows.some(r => Number(r.freshStatus) === s.id));
     if (uncovered.length > 0) {
       // Only an update leaves 2-5 alone: a Jira issue created from such a ticket still gets the fallback (isCreation).
       const fallbackOnCreate = uncovered.some(s => s.id >= 2 && s.id <= 5);
-      warnings.push({ stage: 'statuses', subject: `Freshworks statuses without a row (${uncovered.length})`, summary: 'Leave the Jira status unchanged', focusId: STATUS_GROUP_ID,
+      warnings.push({ stage: 'statuses', check: 'freshStatuses', subject: `Freshworks statuses without a row (${uncovered.length})`, summary: 'Leave the Jira status unchanged', focusId: STATUS_GROUP_ID,
         message: `Freshworks statuses without a row leave the Jira status unchanged${freshToJiraRows.length > 0 ? ' when a linked ticket moves into them' : ''}: ${uncovered.map(s => `${s.name} (${s.id})`).join(', ')}`
         + (fallbackOnCreate ? ' (a Jira issue created from a ticket in 2–5 still gets To Do, In Progress or Done)' : '') });
     }
@@ -306,7 +352,7 @@ export function collectWizardWarnings(rule: WarningRule, jiraFields: WarningJira
     const covered = new Set(jiraToFreshRows.map(r => named(r.jiraStatus)));
     const uncovered = jiraStatuses.filter(name => !covered.has(named(name)));
     if (uncovered.length > 0) {
-      warnings.push({ stage: 'statuses', subject: `Jira statuses without a row (${uncovered.length})`, summary: 'Leave the Freshworks status unchanged', focusId: STATUS_GROUP_ID,
+      warnings.push({ stage: 'statuses', check: 'jiraStatuses', subject: `Jira statuses without a row (${uncovered.length})`, summary: 'Leave the Freshworks status unchanged', focusId: STATUS_GROUP_ID,
         message: `Jira statuses without a row leave the Freshworks status unchanged when a linked issue moves into them: ${uncovered.join(', ')} (new tickets still get the creation default or a status by keyword)` });
     }
   }
@@ -314,18 +360,16 @@ export function collectWizardWarnings(rule: WarningRule, jiraFields: WarningJira
   // e. A labels <-> tags filter applies only to a mapping between Jira labels and Freshworks tags.
   const filterMode = rule.labelTagFilter?.mode;
   if ((filterMode === 'ALLOW' || filterMode === 'DENY') && !fieldMappings.some(isLabelTagMapping)) {
-    warnings.push({ stage: 'features', subject: 'Labels ⟷ tags filter', summary: 'No effect: labels are not mapped to tags', focusId: 'wizard-label-tag-filter-mode',
+    warnings.push({ stage: 'features', check: 'form', subject: 'Labels ⟷ tags filter', summary: 'No effect: labels are not mapped to tags', focusId: 'wizard-label-tag-filter-mode',
       message: 'The labels ⟷ tags filter has no effect: the rule has no field mapping between Jira labels and Freshworks tags. Add one under Field mappings, or turn the filter off.' });
   }
 
   // e2. Without a time zone on the connection the day of a Freshservice date that holds a time is the UTC day.
-  // A mapping against the rule direction never runs.
-  const shifted = fieldMappings.filter(m => (m.syncOnCreate !== false || m.syncOnUpdate !== false)
-    && !(direction === 'FRESH_TO_JIRA' && m.direction === 'JIRA_TO_FRESH') && !(direction === 'JIRA_TO_FRESH' && m.direction === 'FRESH_TO_JIRA')
+  const shifted = fieldMappings.filter(m => runs(m, direction)
     && zonelessDates.includes(String(m.freshField ?? '').trim().replace(/^custom_fields\./i, ''))
     && (jiraFields.find(f => f.id === jiraTarget(m.jiraField))?.schema ?? createMeta?.find(f => f.fieldId === jiraTarget(m.jiraField))?.schema)?.type === 'date');
   if (shifted.length > 0) {
-    warnings.push({ ...mappingRow(shifted[0], fieldMappings.indexOf(shifted[0])), subject: shifted.map(m => m.freshField).join(', '), summary: 'The day can shift: the connection has no time zone of dates',
+    warnings.push({ ...mappingRow(shifted[0], fieldMappings.indexOf(shifted[0])), check: 'dates', subject: shifted.map(m => m.freshField).join(', '), summary: 'The day can shift: the connection has no time zone of dates',
       message: `${shifted.map(m => m.freshField).join(', ')}: Freshservice stores a picked day as midnight in the agent's time zone, and the Freshworks connection has no time zone of dates, so the day can shift by one between Freshservice and Jira. Set "Time zone of dates" on the connection.` });
   }
 
@@ -342,7 +386,7 @@ export function collectWizardWarnings(rule: WarningRule, jiraFields: WarningJira
     const jiraName = jiraField?.name || mapping.jiraField || 'the Jira field';
     const rows = (mapping.valueMapping || []).filter(row => !blank(row.from) || !blank(row.to));
     const noun = FRESH_ID_FIELDS[idField];
-    const at = mappingRow(mapping, index);
+    const at = { ...mappingRow(mapping, index), check: 'form' as const };
     // What Freshworks -> Jira does with a number no row maps (jiraMappedStatus, jiraMappedPriority, shapeJiraFieldValue).
     const unmapped = target === 'status' ? 'Jira has no status with that number, so the status change fails'
       : target === 'priority' ? 'Jira reads the number as the id of one of its own priorities, which can be a different one'
@@ -401,12 +445,11 @@ export function collectWizardWarnings(rule: WarningRule, jiraFields: WarningJira
   const other = freshPlatform === 'freshdesk' ? 'Freshservice' : 'Freshdesk';
   for (const [index, mapping] of fieldMappings.entries()) {
     const key = keyMissingOnProduct(mapping.freshField, freshPlatform);
-    if (!key || (mapping.syncOnCreate === false && mapping.syncOnUpdate === false)
-      || (direction === 'FRESH_TO_JIRA' && mapping.direction === 'JIRA_TO_FRESH') || (direction === 'JIRA_TO_FRESH' && mapping.direction === 'FRESH_TO_JIRA')) continue;
+    if (!key || !runs(mapping, direction)) continue;
     const name = String(mapping.freshField).trim();
     const writes = direction !== 'FRESH_TO_JIRA' && mapping.direction !== 'FRESH_TO_JIRA';
     const lack = `${name} is not a ${product} ticket field (only ${other} has it)`;
-    warnings.push({ ...mappingRow(mapping, index), summary: `${product} has no such ticket field`, message: writes
+    warnings.push({ ...mappingRow(mapping, index), check: 'product', summary: `${product} has no such ticket field`, message: writes
       ? `${lack}. ${product} refuses every create or update that sends it (HTTP 400), so the whole write fails. Map a custom field (custom_fields.<name>) instead, or remove the mapping.`
       : `${lack}, so this ${product} → Jira mapping never reads a value.` });
   }
@@ -417,7 +460,7 @@ export function collectWizardWarnings(rule: WarningRule, jiraFields: WarningJira
       const { kind, key } = classifyFreshField(String(mapping.freshField ?? ''));
       if (kind !== 'standard' || key !== 'workspace_id') continue;
       if (direction === 'FRESH_TO_JIRA' || mapping.direction === 'FRESH_TO_JIRA' || mapping.syncOnUpdate === false) continue;
-      warnings.push({ ...mappingRow(mapping, index), summary: 'Freshservice refuses a workspace change on update', message: `${String(mapping.freshField).trim()} is set only when a ticket is created: Freshservice refuses an update that changes the workspace (HTTP 400; a ticket changes workspace only by a move), so the whole update fails whenever the mapped value differs from the ticket's workspace. Turn off "Sync on update" for this mapping.` });
+      warnings.push({ ...mappingRow(mapping, index), check: 'product', summary: 'Freshservice refuses a workspace change on update', message: `${String(mapping.freshField).trim()} is set only when a ticket is created: Freshservice refuses an update that changes the workspace (HTTP 400; a ticket changes workspace only by a move), so the whole update fails whenever the mapped value differs from the ticket's workspace. Turn off "Sync on update" for this mapping.` });
     }
   }
 
@@ -425,7 +468,7 @@ export function collectWizardWarnings(rule: WarningRule, jiraFields: WarningJira
   if (direction !== 'FRESH_TO_JIRA') {
     for (const [index, row] of (rule.freshResolveFields || []).entries()) {
       if (!keyMissingOnProduct(row.field, freshPlatform)) continue;
-      warnings.push({ stage: 'statuses', subject: `Fields on resolve / close: ${String(row.field).trim()}`, summary: `${product} has no such ticket field`, focusId: `wizard-resolve-field-${index}`,
+      warnings.push({ stage: 'statuses', check: 'product', subject: `Fields on resolve / close: ${String(row.field).trim()}`, summary: `${product} has no such ticket field`, focusId: `wizard-resolve-field-${index}`,
         message: `Fields on resolve / close: ${String(row.field).trim()} is not a ${product} ticket field (only ${other} has it), so ${product} refuses the update that resolves or closes the ticket and later updates of it (HTTP 400). Use a custom field${freshPlatform === 'freshdesk' ? ' such as cf_resolution' : ''}.` });
     }
   }

@@ -242,7 +242,7 @@ test('value mapping options: the Jira create screen of the form and the Freshwor
   app.selectedFieldMapping = { jiraField: 'fields.customfield_1', freshField: 'custom_fields.cf_tier', direction: 'BIDIRECTIONAL', valueMapping: [] };
 
   assert.deepEqual(plain(app.valueMappingOptions('jira')), [], 'a create screen loaded for another form is not used');
-  app.jiraCreateMetaKey = 'j\nSD\nTask';
+  app.wizardRequests.createMeta = { ...app.wizardRequests.createMeta, key: 'j\nSD\nTask', outcome: 'done' };
   assert.deepEqual(plain(app.valueMappingOptions('jira')), ['Gold', 'Silver', 'Bronze']);
   assert.deepEqual(plain(app.valueMappingOptions('fresh')), ['gold', 'Platinum', 'Silver plus']);
 
@@ -371,7 +371,7 @@ test('field settings closed before the fields load are left alone: another rule 
 test('group option rows: names get the id of the one group they name, and every value needs a row', () => {
   const { app } = dashboard();
   Object.assign(app.wizardForm, { jiraConnectionId: 'j', jiraProjectKey: 'SD', jiraIssueType: 'Task' });
-  app.jiraCreateMetaKey = 'j\nSD\nTask';
+  app.wizardRequests.createMeta = { ...app.wizardRequests.createMeta, key: 'j\nSD\nTask', outcome: 'done' };
   app.jiraCreateMeta = [{ fieldId: 'customfield_1', name: 'Team', required: false, hasDefaultValue: false, options: ['support team a', 'Support Team B', 'Shared'] }];
   app.freshGroups = freshMetadata.groups;
   const row = { jiraField: 'customfield_1', freshField: 'group_id', direction: 'BIDIRECTIONAL', valueMapping: [
@@ -532,6 +532,7 @@ test('the warnings count user pairs as the save sends them: a blank row is no ma
   const { app } = dashboard();
   app.openWizardEdit({ ...savedRule(), userSync: { autoMapByEmail: false, userMappings: [] } });
   app.jiraFields = [{ id: 'customfield_9', name: 'Approver', schema: { type: 'user', custom: 'com.atlassian.jira.plugin.system.customfieldtypes:userpicker' } }];
+  app.wizardRequests.project = { ...app.wizardRequests.project, key: app.wizardRequestKey('project'), outcome: 'done' };
   app.wizardForm.fieldMappings = [{ jiraField: 'customfield_9', freshField: 'cf_approver', direction: 'FRESH_TO_JIRA' }];
   const userWarnings = () => app.wizardWarnings.filter((w: { message: string }) => /user/i.test(w.message)).length;
   const before = userWarnings();

@@ -375,7 +375,8 @@ test('the editor loads the create screen once per connection, project and issue 
   d.app.wizardForm.jiraConnectionId = 'j2';
   d.app.onWizardJiraConnectionChange();
   assert.equal(d.app.jiraCreateMeta, null);
-  assert.equal(d.app.jiraCreateMetaKey, '');
+  assert.equal(d.app.wizardRequests.createMeta.key, '');
+  assert.equal(d.app.wizardRequests.createMeta.outcome, '');
 });
 
 test('choosing another project loads the create screen only for an issue type that project has', async () => {
@@ -391,15 +392,21 @@ test('choosing another project loads the create screen only for an issue type th
     ['/api/jira/createmeta?connectionId=j1&projectKey=OPS&issueType=Task']);
 });
 
-test('a create screen that cannot be loaded only skips its warnings', async () => {
+test('a create screen that cannot be loaded lists its check as not run and is asked for again', async () => {
   const d = dashboard();
   d.answers['/api/jira/createmeta'] = { ok: false, status: 400, data: { error: 'Issue type "Task" is not available in project SD' } };
   d.app.openWizardEdit(savedRule());
   await flush();
   assert.equal(d.app.jiraCreateMeta, null);
-  assert.equal(d.app.jiraCreateMetaKey, '', 'tried again on the next load');
+  assert.equal(d.app.wizardRequests.createMeta.outcome, 'failed');
+  assert.deepEqual(plain(d.app.wizardSkippedChecks.filter((s: { request: string }) => s.request === 'createMeta')),
+    [{ titles: 'Required Jira fields', text: 'Not checked', reason: 'Issue type "Task" is not available in project SD', request: 'createMeta', retrying: false }]);
+  assert.match(d.app.wizardSummaryText, /not run/);
   assert.deepEqual(plain(d.app.wizardWarnings.filter((w: { stage: string }) => w.stage === 'fields')), []);
   assert.deepEqual(d.notified, []);
+  await d.app.loadSchemaMetadata('SD');
+  await flush();
+  assert.equal(d.requests.filter(r => r.url.startsWith('/api/jira/createmeta')).length, 2);
 });
 
 test('the initial dashboard has no warnings and no JQL result; warnings never block or confirm the save', async () => {
@@ -653,7 +660,7 @@ test('markup: Preview draft in the editor footer, the JQL input above the trigge
   assert.equal(counter.length, 1);
   assert.equal(counter[0].name, 'button');
   assert.equal(counter[0].inDialog, 'wizard-dialog');
-  assert.ok(all.some(t => t.attrs['x-text'] === "wizardWarnings.length === 0 ? 'No warnings' : (wizardWarnings.length === 1 ? '1 warning' : wizardWarnings.length + ' warnings')" && t.inDialog === 'wizard-dialog'));
+  assert.ok(all.some(t => t.attrs['x-text'] === 'wizardSummaryText' && t.inDialog === 'wizard-dialog'));
 
   // The preview is a top-level dialog after the editor's, so it opens above it and Esc closes only it.
   const previewDialog = all.find(t => t.name === 'dialog' && t.attrs.id === 'preview-dialog')!;
@@ -988,7 +995,8 @@ test('a Jira date mapped to a Freshservice date with a time is warned about only
   app.connections = [{ id: 'f1', type: 'fresh', name: 'Fresh', usedBy: [], config: { platform: 'freshservice', domain: 'a.freshservice.com' } }];
   app.jiraFields = jira;
   app.freshFields = [{ id: 'due', name: 'Due', type: 'custom_date', timed: true }];
-  app.wizardForm.freshConnectionId = 'f1';
+  Object.assign(app.wizardForm, { jiraConnectionId: 'j1', jiraProjectKey: 'SD', freshConnectionId: 'f1' });
+  for (const id of ['project', 'fresh']) app.wizardRequests[id] = { ...app.wizardRequests[id], key: app.wizardRequestKey(id), outcome: 'done' };
   app.wizardForm.fieldMappings = [{ jiraField: 'duedate', freshField: 'due', direction: 'BIDIRECTIONAL' }];
   const shown = () => app.wizardWarnings.filter((w: { message: string }) => w.message.includes('time zone of dates')).length;
   assert.equal(shown(), 1);

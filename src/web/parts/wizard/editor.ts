@@ -2,6 +2,7 @@ import type { ApiClient } from '../../apiClient.js';
 import type { App } from '../../app.js';
 import type { IntegrationRule } from '../../dto.js';
 import { plural } from '../confirm.js';
+import { IDLE_REQUEST } from './checks.js';
 import { effectiveWorkingDays } from '../../../services/sync/scheduleHelper.js';
 import type { AutoMapResult, AutoMapSkip, FilterScopeName, FilterSide, JiraIssueType, PriorityRow, RuleTemplate, StatusRow } from './types.js';
 
@@ -415,10 +416,9 @@ export function wizardEditorPart(api: ApiClient) {
       this.freshAgents = [];
       this.autoMapSkipped = [];
       this.isAutoMapping = false;
-      // A late create screen or JQL test answer of the rule opened before is dropped.
       this.jiraCreateMeta = null;
-      this.jiraCreateMetaKey = '';
-      this.jiraCreateMetaSeq++;
+      this.wizardRequests = { project: IDLE_REQUEST, createMeta: IDLE_REQUEST, fresh: IDLE_REQUEST };
+      // A late JQL test answer of the rule opened before is dropped.
       this.jqlTest = null;
       this.jqlTestLoading = false;
       this.jqlTestSeq++;
@@ -447,8 +447,7 @@ export function wizardEditorPart(api: ApiClient) {
       this.jiraAssignableUsers = [];
       this.jiraAssignableUsersTruncated = false;
       this.jiraCreateMeta = null;
-      this.jiraCreateMetaKey = '';
-      this.jiraCreateMetaSeq++;
+      this.wizardRequests.project = this.wizardRequests.createMeta = IDLE_REQUEST;
       // Projects belong to one Jira site; assigning a first connection to a legacy rule keeps its project.
       if (previous) {
         this.wizardForm.jiraProjectKey = '';
@@ -471,6 +470,7 @@ export function wizardEditorPart(api: ApiClient) {
       this.freshListsTruncated = [];
       this.freshStatuses = [];
       this.freshAgents = [];
+      this.wizardRequests.fresh = IDLE_REQUEST;
       // Types, departments, groups, companies, products and workspaces belong to one instance; assigning a first connection to a legacy rule keeps them.
       if (previous) {
         this.wizardForm.freshTicketType = '';
@@ -489,6 +489,7 @@ export function wizardEditorPart(api: ApiClient) {
       this.freshTicketTypes = [];
       this.freshGroups = [];
       this.freshStatuses = [];
+      this.wizardRequests.fresh = IDLE_REQUEST;
       // The groups' truncated note belonged to the old workspace; the other lists are the account's and keep theirs.
       this.freshListsTruncated = this.freshListsTruncated.filter((list: string) => list !== 'groups');
       this.wizardForm.freshGroupId = '';

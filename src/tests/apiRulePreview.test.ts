@@ -429,6 +429,7 @@ test('GET /api/jira/createmeta returns the create fields of the issue type with 
     assert.ok(res.json().fields.every((field: any) => !('allowedValues' in field)), 'allowed values are dropped');
     // Only their labels are kept, for the value mapping pickers: enabled ones, each once (JFSHD-117).
     assert.deepEqual(res.json().fields.map((field: any) => field.options), [undefined, undefined, ['Kyiv', 'Odesa']]);
+    assert.equal(res.json().truncated, false);
 
     const unknown = await get('projectKey=TEST&issueType=Epic');
     assert.equal(unknown.statusCode, 400);
@@ -457,6 +458,21 @@ test('GET /api/jira/createmeta returns the create fields of the issue type with 
     const otherType = await f.call('GET', `/api/jira/createmeta?connectionId=${ids.freshConnectionId}&projectKey=TEST&issueType=Task`);
     assert.equal(otherType.statusCode, 400);
     assert.equal(otherType.json().error, 'connectionId does not refer to a Jira connection');
+  } finally {
+    await f.close();
+  }
+});
+
+test('GET /api/jira/createmeta says when the page cap cut the fields', async t => {
+  const f = await createFixture();
+  try {
+    const ids = addConnections(f.db);
+    t.mock.method(JiraClient.prototype, 'getProjectFieldsAndStatuses', async () => ({ issueTypes: [{ id: '10001', name: 'Task' }] }));
+    t.mock.method(JiraClient.prototype, 'getCreateMetaFields', async () => ({ truncated: true,
+      items: [{ fieldId: 'summary', name: 'Summary', required: true, hasDefaultValue: false }] }));
+    const res = await f.call('GET', `/api/jira/createmeta?connectionId=${ids.jiraConnectionId}&projectKey=TEST&issueType=Task`);
+    assert.equal(res.statusCode, 200);
+    assert.deepEqual(res.json(), { issueTypeId: '10001', truncated: true, fields: [{ fieldId: 'summary', name: 'Summary', required: true, hasDefaultValue: false }] });
   } finally {
     await f.close();
   }

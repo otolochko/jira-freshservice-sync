@@ -3732,7 +3732,7 @@
     class="m-auto p-4 bg-transparent border-0 outline-none max-w-7xl w-full">
     
     <div 
-      class="bg-slate-900 border border-slate-700/80 rounded-lg max-w-7xl w-full shadow-2xl overflow-hidden flex flex-col max-h-[90vh]">
+      class="bg-slate-900 border border-slate-700/80 rounded-lg max-w-7xl w-full shadow-2xl overflow-x-hidden overflow-y-auto custom-scroll flex flex-col max-h-[90vh]">
       
       <!-- Wizard Modal Header -->
       <div class="p-6 border-b border-slate-800 flex items-center justify-between bg-slate-900/90">
@@ -5657,17 +5657,17 @@
         <div class="flex flex-wrap items-center justify-end gap-2">
           <button type="button" popovertarget="wizard-warnings" aria-controls="wizard-warnings" aria-haspopup="dialog"
             title="Warnings do not block saving"
-            :class="wizardWarnings.length ? 'text-amber-300' : 'text-slate-400'"
-            class="px-3 py-2 text-xs font-medium rounded-md hover:bg-slate-800 transition-colors cursor-pointer flex items-center gap-1.5 whitespace-nowrap">
-            <i :class="wizardWarnings.length ? 'icon-triangle-alert' : 'icon-check'" aria-hidden="true"></i>
-            <span x-text="wizardWarnings.length === 0 ? 'No warnings' : (wizardWarnings.length === 1 ? '1 warning' : wizardWarnings.length + ' warnings')"></span>
+            :class="wizardSummaryTone === 'problems' ? 'text-amber-300' : 'text-slate-400'"
+            class="px-3 py-2 text-xs font-medium rounded-md hover:bg-slate-800 transition-colors cursor-pointer flex items-center gap-1.5 text-left">
+            <i :class="wizardRetrying ? 'icon-loader-circle animate-spin' : (wizardSummaryTone === 'problems' ? 'icon-triangle-alert' : (wizardSummaryTone === 'passed' ? 'icon-check' : 'icon-circle-dashed'))" aria-hidden="true"></i>
+            <span x-text="wizardSummaryText"></span>
           </button>
-          <!-- Warnings of every stage (native top layer, light dismiss; Esc closes it and returns to the button) -->
-          <div id="wizard-warnings" popover="auto" role="dialog" aria-labelledby="wizard-warnings-title" class="glass-card rounded-lg shadow-lg text-fg custom-scroll">
+          <!-- Warnings of every stage and the state of each check (native top layer, light dismiss; Esc closes it and returns to the button) -->
+          <div id="wizard-warnings" popover="auto" tabindex="-1" role="dialog" aria-labelledby="wizard-warnings-title" class="glass-card rounded-lg shadow-lg text-fg custom-scroll">
             <div class="px-4 py-3 space-y-3">
               <div>
-                <h3 id="wizard-warnings-title" class="text-sm font-semibold text-fg">Warnings</h3>
-                <p class="text-[11px] text-slate-400 mt-0.5" x-text="wizardWarnings.length ? 'They do not block saving. Choose one to go to it.' : 'None for this rule'"></p>
+                <h3 id="wizard-warnings-title" class="text-sm font-semibold text-fg">Warnings and checks</h3>
+                <p class="text-[11px] text-slate-400 mt-0.5" x-text="wizardWarnings.length ? 'Warnings do not block saving. Choose one to go to it.' : (wizardSummaryTone === 'passed' ? 'Every check of this rule passed.' : 'No warnings so far, but not every check has run.')"></p>
               </div>
               <template x-for="group in wizardWarningGroups" :key="group.stage">
                 <section>
@@ -5684,6 +5684,31 @@
                   </ul>
                 </section>
               </template>
+              <section class="space-y-2">
+                <h4 class="text-[11px] font-medium text-slate-400">Checks</h4>
+                <!-- One entry per failed request: its checks, the reason and one Retry -->
+                <template x-for="s in wizardSkippedChecks" :key="s.titles">
+                  <div class="flex items-start gap-2 text-[11px]">
+                    <i class="icon-triangle-alert text-amber-400 mt-0.5" aria-hidden="true"></i>
+                    <div class="flex-1 min-w-0">
+                      <p class="text-xs font-medium text-fg" x-text="s.text + ': ' + s.titles"></p>
+                      <p class="text-slate-400 break-words" x-text="s.reason"></p>
+                    </div>
+                    <button type="button" x-show="s.request" @click="retryWizardRequest(s.request)" :aria-disabled="s.retrying" :aria-label="'Retry: ' + s.titles"
+                      class="shrink-0 px-2 py-1 text-[11px] font-medium text-blue-400 rounded-md hover:bg-slate-800 transition-colors cursor-pointer flex items-center gap-1"><i x-show="s.retrying" class="icon-loader-circle animate-spin" aria-hidden="true"></i>Retry</button>
+                  </div>
+                </template>
+                <ul class="space-y-1">
+                  <template x-for="c in wizardChecks" :key="c.id">
+                    <li x-show="c.state !== 'unavailable' && c.state !== 'partial'" class="flex items-start gap-2 text-[11px]">
+                      <i :class="c.state === 'passed' ? 'icon-check text-emerald-400' : (c.state === 'problems' ? 'icon-triangle-alert text-amber-400' : (c.state === 'running' ? 'icon-loader-circle animate-spin text-blue-400' : 'icon-circle-dashed text-slate-400'))" class="mt-0.5" aria-hidden="true"></i>
+                      <span class="flex-1 min-w-0 text-fg" x-text="c.title"></span>
+                      <span class="max-w-[60%] text-slate-400 text-right" x-text="c.text"></span>
+                    </li>
+                  </template>
+                </ul>
+                <p class="sr-only" role="status" x-text="wizardRetrying ? 'Checking again…' : wizardSummaryText"></p>
+              </section>
             </div>
           </div>
           <button type="button"

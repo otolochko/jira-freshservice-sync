@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import type { Locator } from 'playwright-core';
+import type { Locator, Route } from 'playwright-core';
 import { seedSmokeDatabase, stubProviderMetadata } from './smokeFixtures.js';
 import { exactName, expectClosed, expectOpen, ServerProcess, SmokePage } from './smokeHarness.js';
 
@@ -396,11 +396,12 @@ test('dashboard smoke without a token (ALLOW_INSECURE_LOCAL) over the seeded dat
     const wizard = d.dialog('wizard-dialog');
     const stages = wizard.getByRole('button', { name: /^\d+\.\s/ });
     const counter = wizard.locator('[popovertarget="wizard-warnings"]');
-    const summary = wizard.getByRole('dialog', { name: 'Warnings' });
+    const summary = wizard.getByRole('dialog', { name: 'Warnings and checks' });
     const row = wizard.locator('#wizard-status-row-2');
     const name = wizard.locator('input').first();
 
-    const count = async () => Number(/^(\d+) warnings?$/.exec((await counter.innerText()).trim())?.[1] ?? 0);
+    // The warnings lead the counter's text; the checks not run or running can follow.
+    const count = async () => Number(/^(\d+) warnings?\b/.exec((await counter.innerText()).trim())?.[1] ?? 0);
     const goTo = (text: string | RegExp) => summary.getByRole('button').filter({ hasText: text });
     /** The stage is shown, the summary is closed and the element has the focus, with a ring, inside the viewport. */
     async function arrived(stage: string, id: string): Promise<void> {
@@ -497,6 +498,117 @@ test('dashboard smoke without a token (ALLOW_INSECURE_LOCAL) over the seeded dat
     await expectOpen(d.confirm, 'Discard unsaved changes question');
     await d.confirm.getByRole('button', { name: exactName('Discard changes') }).click();
     await expectClosed(wizard, 'edited rule editor');
+  });
+
+  await smoke.step(t, 'the rule editor lists the checks that could not run, and Retry asks for one list again without leaving the summary', async () => {
+    const wizard = d.dialog('wizard-dialog');
+    const counter = wizard.locator('[popovertarget="wizard-warnings"]');
+    const summary = wizard.getByRole('dialog', { name: 'Warnings and checks' });
+    const retryFresh = summary.getByRole('button', { name: 'Retry: Freshworks statuses without a row, Dates without a time zone' });
+    const retryFields = summary.getByRole('button', { name: 'Retry: Required Jira fields' });
+    const focusInSummary = () => summary.evaluate(el => el.contains(el.ownerDocument.activeElement));
+
+    // The Freshworks lists are refused and the create screen is rate limited; every other request is answered as before.
+    const refused: Record<string, object> = {
+      '/api/fresh/metadata': { error: 'HTTP 403 Authentication/Permission Denied: You are not authorized to perform this action.' },
+      '/api/jira/createmeta': { error: 'HTTP 429 Rate Limit Exceeded: Too Many Requests.', retryAfterSec: 60 },
+    };
+    const sent: Record<string, number> = { '/api/fresh/metadata': 0, '/api/jira/createmeta': 0 };
+    let answer = () => {};
+    let held: Promise<void> | null = null;
+    const overridden = (url: URL) => url.pathname in sent;
+    const override = async (route: Route) => {
+      const { pathname } = new URL(route.request().url());
+      sent[pathname]++;
+      if (refused[pathname]) return route.fulfill({ status: 500, contentType: 'application/json', body: JSON.stringify(refused[pathname]) });
+      await held;
+      return route.fallback();
+    };
+    await smoke.context.route(overridden, override);
+    try {
+      await smoke.expecting(Object.keys(sent).map(path => ({ method: 'GET', path: new RegExp(`^${path}$`), status: 500 })), async () => {
+        await d.gotoTab('Sync rules');
+        await main.locator('ul[aria-label="Integration rules"] > li').filter({ hasText: 'Service desk incidents' })
+          .getByRole('button', { name: exactName('Edit') }).click();
+        await expectOpen(wizard, 'rule editor');
+        await smoke.settle();
+        assert.match(await counter.innerText(), /· 3 checks not run$/);
+        await counter.click();
+        await summary.waitFor();
+        const text = await summary.innerText();
+        assert.match(text, /Not checked: Freshworks statuses without a row, Dates without a time zone\s+HTTP 403 Authentication\/Permission Denied/);
+        assert.match(text, /Not checked: Required Jira fields\s+Jira limits requests \(HTTP 429\)\. Try again after /);
+
+        // Before the end of the rate limit Retry sends nothing and says why.
+        const before = { ...sent };
+        await retryFields.click();
+        const toast = page.getByRole('alert').filter({ hasText: 'Jira limits requests (HTTP 429)' });
+        await toast.waitFor();
+        await smoke.settle();
+        assert.ok(await d.onTop(toast), 'the toast is not hidden by the summary or the editor');
+        assert.deepEqual(sent, before, 'nothing is sent');
+        assert.ok(await summary.isVisible(), 'the summary stays open');
+
+        // A double click sends one request; the summary stays open and the button keeps the focus.
+        // At this width the footer has no room for a longer counter: it would wrap and move the summary away from the pointer.
+        await page.setViewportSize({ width: 920, height: 900 });
+        await smoke.settle();
+        if (!(await summary.isVisible())) await counter.click();
+        await summary.waitFor();
+        const place = await summary.boundingBox();
+        delete refused['/api/fresh/metadata'];
+        held = new Promise<void>(resolve => { answer = resolve; });
+        await retryFresh.dblclick();
+        await until(async () => (await retryFresh.getAttribute('aria-disabled')) === 'true', 'the Retry running');
+        assert.deepEqual(await summary.boundingBox(), place, 'the summary does not move');
+        assert.match(await counter.innerText(), /· 3 checks not run$/);
+        assert.equal(await summary.getByRole('status').textContent(), 'Checking again…');
+        assert.ok(await summary.isVisible(), 'the summary stays open while the list is asked for');
+        assert.ok(await retryFresh.evaluate(el => el === el.ownerDocument.activeElement), 'the focus stays on Retry');
+        answer();
+        await retryFresh.waitFor({ state: 'detached' });
+        await smoke.settle();
+        assert.equal(sent['/api/fresh/metadata'], before['/api/fresh/metadata'] + 1, 'one request');
+        assert.ok(await summary.isVisible(), 'the summary stays open');
+        await until(focusInSummary, 'the focus inside the summary');
+        assert.match(await counter.innerText(), /· 1 check not run$/);
+
+        await page.setViewportSize({ width: 390, height: 844 });
+        await smoke.settle();
+        if (!(await summary.isVisible())) await counter.click();
+        await summary.waitFor();
+        await smoke.settle();
+        const box = (await summary.boundingBox())!;
+        assert.ok(box.x >= 0 && box.y >= 0 && box.x + box.width <= 390 && box.y + box.height <= 844, `the summary fits: ${JSON.stringify(box)}`);
+        const footer = (await counter.boundingBox())!;
+        assert.ok(footer.x >= 0 && footer.x + footer.width <= 390, `the counter fits: ${JSON.stringify(footer)}`);
+        for (const [what, locator] of [['the summary', summary], ['the editor', wizard]] as const) {
+          assert.ok(await locator.evaluate(el => el.scrollWidth <= el.clientWidth), `${what} does not scroll sideways`);
+        }
+        await retryFields.scrollIntoViewIfNeeded();
+        assert.ok(await d.onTop(retryFields), 'Retry can be reached');
+        await page.keyboard.press('Escape');
+        await summary.waitFor({ state: 'hidden' });
+
+        // The header, the stages and the footer are taller than this screen: the editor scrolls to Save.
+        await page.setViewportSize({ width: 320, height: 640 });
+        await smoke.settle();
+        const panel = (await wizard.locator(':scope > div').first().boundingBox())!;
+        await wizard.getByRole('button', { name: /^4\. Status matrix/ }).hover(); // waits until no toast covers it
+        await page.mouse.wheel(0, 1000);
+        const save = wizard.getByRole('button', { name: exactName('Save Integration Rule') });
+        await until(async () => { const b = (await save.boundingBox())!; return b.y + b.height <= panel.y + panel.height; }, 'Save inside the editor');
+
+        // Asking for the lists again edited nothing: the editor closes without a question.
+        await wizard.getByRole('button', { name: 'Close wizard' }).click();
+        await expectClosed(wizard, 'unchanged rule editor');
+        assert.equal(await d.confirm.isVisible(), false);
+      });
+    } finally {
+      answer();
+      await smoke.context.unroute(overridden, override);
+      await page.setViewportSize({ width: 1280, height: 900 });
+    }
   });
 
   await smoke.step(t, 'Sync rules map: lines, selection, shared nodes, keyboard, zoom, table, filters shared with the list, and no request of its own', async () => {

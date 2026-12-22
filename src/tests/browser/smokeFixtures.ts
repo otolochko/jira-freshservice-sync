@@ -11,7 +11,7 @@ const JIRA_STATUSES = [
 ];
 const JIRA_PRIORITIES = [{ id: '2', name: 'High' }, { id: '3', name: 'Medium' }, { id: '4', name: 'Low' }];
 const JIRA_ISSUE_TYPES = [{ id: '10001', name: 'Task' }, { id: '10002', name: 'Bug' }, { id: '10003', name: 'Sub-task', subtask: true }];
-const CREATE_META: JiraCreateMetaResult = { issueTypeId: '10001', fields: [
+const CREATE_META: JiraCreateMetaResult = { issueTypeId: '10001', truncated: false, fields: [
   { fieldId: 'summary', name: 'Summary', required: true, hasDefaultValue: false, schema: { type: 'string' } },
   { fieldId: 'customfield_10010', name: 'Category', required: false, hasDefaultValue: false, schema: { type: 'option' }, options: ['Hardware', 'Software'] },
 ] };
@@ -50,7 +50,7 @@ export async function stubProviderMetadata(context: BrowserContext): Promise<voi
         { id: 'description', name: 'Description', schema: { type: 'string', system: 'description' } },
         { id: 'customfield_10010', name: 'Category', custom: true, schema: { type: 'option', custom: 'com.atlassian.jira.plugin.system.customfieldtypes:select' } },
       ],
-      issueTypes: JIRA_ISSUE_TYPES, projectStatuses: JIRA_STATUSES, priorities: JIRA_PRIORITIES,
+      issueTypes: JIRA_ISSUE_TYPES, statuses: JIRA_ISSUE_TYPES.map(type => ({ name: type.name, statuses: JIRA_STATUSES })), projectStatuses: JIRA_STATUSES, priorities: JIRA_PRIORITIES,
       assignableUsers: [{ accountId: 'smoke-user-1', displayName: 'Smoke Agent', emailAddress: 'agent@smoke.invalid' }],
       assignableUsersTruncated: false,
     }],
