@@ -4,7 +4,8 @@ import { adfToHtml, descriptionToAdf, normalizeDescription, stripCreationMarkers
 import type { EntityFieldSnapshot, FieldMapping, FreshTicket, IntegrationRule, JiraIssue, LinkState, PendingWork, StatusMappingRecord, SyncLink, SyncLinkMetadata } from '../../types/index.js';
 import { classifyFreshField, isJiraStatusField } from './fieldMapping.js';
 import { extractFieldValue, extractFreshCustomFields, extractJiraCustomFields } from './fieldMappers.js';
-import { explainFreshStatusToJira, explainJiraStatusToFresh } from './statusPriorityMapping.js';
+import { explainFreshPriorityToJira, explainFreshStatusToJira, explainJiraPriorityToFresh, explainJiraStatusToFresh } from './statusPriorityMapping.js';
+import { explainFreshAgentToJiraUser, explainJiraAccountToFreshAgent } from './userMapping.js';
 import { currentTrace } from '../trace/traceContext.js';
 import { describeTextDifference, isSecretFieldName, traceFieldName, traceFieldValue } from '../trace/traceValues.js';
 
@@ -72,7 +73,7 @@ export function buildJiraBaseline(issue: JiraIssue, integration: IntegrationRule
   const rawStatus = issue.fields?.status?.name || '';
   const rawPriority = issue.fields?.priority?.name || '';
   const jiraCustomFields = extractJiraCustomFields(issue.fields, integration.fieldMappings, issue.key);
-  const snapshot: EntityFieldSnapshot = {
+  const snapshot = withValueMappings('JIRA', {
     summary: rawSummary,
     description: rawDescHtml,
     status: rawStatus,
@@ -82,7 +83,7 @@ export function buildJiraBaseline(issue: JiraIssue, integration: IntegrationRule
     assignee: issue.fields?.assignee?.accountId,
     customFields: jiraCustomFields,
     updatedAt: issue.fields?.updated
-  };
+  }, integration);
   const checksum = calculateChecksum({
     summary: rawSummary,
     desc: normalizeDescription(rawDescHtml),
@@ -103,6 +104,9 @@ export function completeJiraBaseline(stored: EntityFieldSnapshot, current: Entit
   return {
     ...stored, status: current.status, statusCategory: current.statusCategory, statusMapping: current.statusMapping,
     priority: stored.priority ?? current.priority, assignee: stored.assignee ?? current.assignee,
+    // The mapping goes with the value it was recorded for (JFSHD-216).
+    priorityMapping: (stored.priority === undefined ? current : stored).priorityMapping,
+    assigneeMapping: (stored.assignee ?? undefined) === undefined ? current.assigneeMapping : stored.assigneeMapping,
     customFields: { ...stored.customFields, ...Object.fromEntries(Object.entries(current.customFields ?? {}).filter(([key]) => isJiraStatusField(key))) }
   };
 }
@@ -115,7 +119,7 @@ export function buildFreshBaseline(ticket: FreshTicket, integration: Integration
   const rawSubject = ticket.subject || '';
   const rawDescription = stripCreationMarkersHtml(ticket.description ?? ticket.description_text ?? '');
   const freshCustoms = extractFreshCustomFields(ticket, integration.fieldMappings);
-  const snapshot: EntityFieldSnapshot = {
+  const snapshot = withValueMappings('FRESH', {
     summary: rawSubject,
     description: rawDescription,
     status: ticket.status,
@@ -124,7 +128,7 @@ export function buildFreshBaseline(ticket: FreshTicket, integration: Integration
     assignee: ticket.responder_id,
     customFields: freshCustoms,
     updatedAt: ticket.updated_at
-  };
+  }, integration);
   const checksum = calculateChecksum({
     subject: rawSubject,
     desc: normalizeDescription(rawDescription),
@@ -197,11 +201,17 @@ export function hasCurrentStatusMapping(side: 'JIRA' | 'FRESH', snapshot: Entity
   return Boolean(recorded && current && String(recorded.of) === String(current.of) && recorded.to === current.to);
 }
 
-/** How the status rows map a baseline's status now and when it was recorded, for {@link statusMatrixReplay} and its trace line. */
-export interface StatusReplayDecision {
+/**
+ * How the rule maps a baseline value now and when it was recorded, for {@link statusMatrixReplay},
+ * {@link valueMappingReplay} and their trace lines.
+ */
+export interface MappingReplayDecision {
   replay: boolean;
-  /** Why: no signature change, the rows map the status as before or to something else, or no mapping recorded for it. */
-  reason: 'rows unchanged' | 'same mapping' | 'mapping changed' | 'no recorded mapping';
+  /**
+   * Why: no signature change, the rows map the value as before or to something else, no mapping recorded for it, or
+   * (priority and assignee only) no row for it now.
+   */
+  reason: 'rows unchanged' | 'same mapping' | 'mapping changed' | 'no recorded mapping' | 'no row';
   recorded?: StatusMappingRecord;
   current?: StatusMappingRecord;
 }
@@ -212,7 +222,7 @@ export interface StatusReplayDecision {
  * it was recorded. A baseline without a mapping recorded for its status (a link saved by an earlier version) keeps the
  * earlier rule: any edit of the rows re-sends it.
  */
-export function statusMatrixReplay(side: 'JIRA' | 'FRESH', baseline: EntityFieldSnapshot | undefined, integration: IntegrationRule, signatureChanged: boolean): StatusReplayDecision {
+export function statusMatrixReplay(side: 'JIRA' | 'FRESH', baseline: EntityFieldSnapshot | undefined, integration: IntegrationRule, signatureChanged: boolean): MappingReplayDecision {
   if (!signatureChanged) return { replay: false, reason: 'rows unchanged' };
   const recorded = baseline?.statusMapping;
   if (!baseline || baseline.status === undefined || !recorded || String(recorded.of) !== String(baseline.status)) {
@@ -220,6 +230,67 @@ export function statusMatrixReplay(side: 'JIRA' | 'FRESH', baseline: EntityField
   }
   const current = statusMappingOf(side, baseline.status, integration);
   return recorded.to === (current?.to ?? null)
+    ? { replay: false, reason: 'same mapping', recorded, current }
+    : { replay: true, reason: 'mapping changed', recorded, current };
+}
+
+/** The fields besides the status whose baseline value records its mapping (JFSHD-216), and the snapshot key that holds it. */
+type ValueMappedField = 'priority' | 'assignee';
+const VALUE_MAPPING_KEYS = { priority: 'priorityMapping', assignee: 'assigneeMapping' } as const;
+
+/**
+ * What the rule maps a baseline priority or assignee to in the direction that reads `side`, and whether a priority row or
+ * a user mapping decides it (`byRow`), not the built-in guess or the fallback user. Undefined for no value.
+ */
+function valueMappingOf(field: ValueMappedField, side: 'JIRA' | 'FRESH', value: string | number | null | undefined, integration: IntegrationRule): { record: StatusMappingRecord; byRow: boolean } | undefined {
+  if (value === undefined || value === null) return undefined;
+  const resolved = field === 'priority'
+    ? (side === 'JIRA' ? explainJiraPriorityToFresh(String(value), integration) : explainFreshPriorityToJira(Number(value), integration))
+    : (side === 'JIRA' ? explainJiraAccountToFreshAgent(String(value), integration) : explainFreshAgentToJiraUser(Number(value), integration));
+  return { record: { of: value, to: resolved.value ?? null }, byRow: /^(?:priority|user) mapping #/.test(resolved.via) };
+}
+
+/**
+ * The snapshot with the mappings of its priority and assignee recorded (JFSHD-216), the same object when nothing changes.
+ * As for the status, a mapping recorded earlier for the same value is kept, so a later edit is still compared with it.
+ */
+export function withValueMappings(side: 'JIRA' | 'FRESH', snapshot: EntityFieldSnapshot, integration: IntegrationRule,
+  fields: readonly ValueMappedField[] = ['priority', 'assignee']): EntityFieldSnapshot {
+  let result = snapshot;
+  for (const field of fields) {
+    const recorded = snapshot[VALUE_MAPPING_KEYS[field]];
+    const value = snapshot[field] ?? undefined;
+    if (recorded ? String(recorded.of) === String(value) : value === undefined) continue;
+    result = { ...result, [VALUE_MAPPING_KEYS[field]]: valueMappingOf(field, side, value, integration)?.record };
+  }
+  return result;
+}
+
+/**
+ * Keeps the mapping recorded for a priority or assignee this run does not send: the new baseline `current` still says what
+ * the value was last sent with. With the mapping of now, a row removed and restored later (a rollback) would look changed
+ * and overwrite values that differ on purpose, and a new row equal to the guess would never be sent.
+ */
+export function keepValueMapping(field: ValueMappedField, previous: EntityFieldSnapshot, current: EntityFieldSnapshot): void {
+  const key = VALUE_MAPPING_KEYS[field];
+  if (previous[key]) current[key] = previous[key];
+}
+
+/**
+ * Whether an edit of the priority rows or the user mappings re-sends a pair's priority or assignee in the direction that
+ * reads `side` (JFSHD-216, Project Pitfalls §49): only when a row now maps the baseline's value to something else than the
+ * value was last sent with. A value without a row is never re-sent: the built-in guess, an e-mail match or the
+ * fallback user would overwrite values nobody mapped. A row for a value without a recorded mapping (a link saved by an
+ * earlier version) re-sends it, as any edit did before.
+ */
+export function valueMappingReplay(field: ValueMappedField, side: 'JIRA' | 'FRESH', baseline: EntityFieldSnapshot | undefined, integration: IntegrationRule, signatureChanged: boolean): MappingReplayDecision {
+  if (!signatureChanged) return { replay: false, reason: 'rows unchanged' };
+  const recorded = baseline?.[VALUE_MAPPING_KEYS[field]];
+  const mapping = valueMappingOf(field, side, baseline?.[field], integration);
+  const current = mapping?.record;
+  if (!mapping?.byRow) return { replay: false, reason: 'no row', recorded, current };
+  if (!recorded || String(recorded.of) !== String(mapping.record.of)) return { replay: true, reason: 'no recorded mapping', recorded, current };
+  return recorded.to === mapping.record.to
     ? { replay: false, reason: 'same mapping', recorded, current }
     : { replay: true, reason: 'mapping changed', recorded, current };
 }
@@ -313,6 +384,8 @@ export function recordFreshWrite(link: SyncLink, integration: IntegrationRule, p
   const applied: Record<string, any> = { ...payload, custom_fields: payload.customFields || {} };
   if (Object.hasOwn(payload, 'responderId')) applied.responder_id = payload.responderId;
   const snapshot: EntityFieldSnapshot = { ...link.metadata?.freshSnapshot, customFields: { ...link.metadata?.freshSnapshot?.customFields } };
+  // Only the fields this write carries: another one may still wait for a replay (JFSHD-216).
+  const mapped: ValueMappedField[] = [];
   // Trace only (Project Pitfalls §48): each recorded value with its origin (a credential-named field's as `[redacted]`),
   // and the mirrors whose old baseline stayed.
   const trace = currentTrace();
@@ -339,10 +412,12 @@ export function recordFreshWrite(link: SyncLink, integration: IntegrationRule, p
   }
   if (Object.hasOwn(payload, 'priority')) {
     snapshot.priority = valueFor('priority');
+    mapped.push('priority');
     note?.('priority', snapshot.priority, readbackHas('priority'));
   }
   if (Object.hasOwn(payload, 'responderId') || Object.hasOwn(payload, 'responder_id')) {
     snapshot.assignee = valueFor('responder_id');
+    mapped.push('assignee');
     note?.('assignee', snapshot.assignee, readbackHas('responder_id'));
   }
   const mirrors = refreshMirrors ? mirrorsToRefresh(integration, 'FRESH') : undefined;
@@ -367,7 +442,7 @@ export function recordFreshWrite(link: SyncLink, integration: IntegrationRule, p
       note?.(source, snapshot.customFields![source], readback);
     }
   }
-  link.metadata = { ...link.metadata, freshSnapshot: snapshot };
+  link.metadata = { ...link.metadata, freshSnapshot: withValueMappings('FRESH', snapshot, integration, mapped) };
   // The last inbound checksum predates this write. A user can revert to that
   // older state before the next poll, so it must not bypass the new baseline.
   link.freshChecksum = undefined;
@@ -492,6 +567,8 @@ export function recordJiraWrite(link: SyncLink, integration: IntegrationRule, fi
     traced.fields[field] = { value: traceFieldValue(traceFieldName(field, integration.fieldMappings), value), from: traced.readback.has(key) ? 'readback' : 'written', ...extra };
   } : undefined;
   const snapshot: EntityFieldSnapshot = { ...link.metadata?.jiraSnapshot, customFields: { ...link.metadata?.jiraSnapshot?.customFields } };
+  // As in recordFreshWrite: only the fields this write carries.
+  const mapped: ValueMappedField[] = [];
   if (Object.hasOwn(applied, 'summary')) {
     snapshot.summary = applied.summary;
     note?.('summary', snapshot.summary, 'summary');
@@ -510,10 +587,12 @@ export function recordJiraWrite(link: SyncLink, integration: IntegrationRule, fi
   }
   if (Object.hasOwn(applied, 'priority') && (applied.priority === null || applied.priority?.name !== undefined)) {
     snapshot.priority = applied.priority === null ? '' : applied.priority.name;
+    mapped.push('priority');
     note?.('priority', snapshot.priority, 'priority');
   }
   if (Object.hasOwn(applied, 'assignee')) {
     snapshot.assignee = applied.assignee?.accountId;
+    mapped.push('assignee');
     note?.('assignee', snapshot.assignee, 'assignee');
   }
   const mirrors = refreshMirrors ? mirrorsToRefresh(integration, 'JIRA') : undefined;
@@ -531,7 +610,7 @@ export function recordJiraWrite(link: SyncLink, integration: IntegrationRule, fi
       note?.(mapping.jiraField, snapshot.customFields![mapping.jiraField], traced?.readback.has(canonical) ? canonical : root);
     }
   }
-  link.metadata = { ...link.metadata, jiraSnapshot: snapshot };
+  link.metadata = { ...link.metadata, jiraSnapshot: withValueMappings('JIRA', snapshot, integration, mapped) };
   // Keep the checksum shortcut consistent with the newly accepted baseline.
   link.jiraChecksum = undefined;
   if (traced) trace?.debug('Baseline after the Jira write', { fields: traced.fields, mirrorsKept: traced.mirrorsKept, checksumCleared: true });

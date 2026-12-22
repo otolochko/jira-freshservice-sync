@@ -436,7 +436,7 @@ Maintains the authoritative bidirectional 1:1 mapping between a Jira issue and a
 | `jira_checksum` | `TEXT` | `NULL` | `NULL` | SHA-256 hash of last synced Jira issue payload for echo suppression. |
 | `fresh_checksum` | `TEXT` | `NULL` | `NULL` | SHA-256 hash of last synced Freshworks ticket payload for echo suppression. |
 | `last_synced_at` | `DATETIME` | `NULL` | `CURRENT_TIMESTAMP` | Timestamp when fields were last synchronized. |
-| `metadata` | `TEXT` | `NULL` | `NULL` | JSON `SyncLinkMetadata`: `jiraSnapshot`, `freshSnapshot`, mapping signatures and pending-recovery flags (including `pendingMarkerCleanup`, the target whose description still carries a creation marker); snapshots drive field diffs and stale-event checks. A snapshot's `statusMapping` (`{ of, to }`) records what the status rows mapped its `status` to when it was recorded; it is in no checksum. |
+| `metadata` | `TEXT` | `NULL` | `NULL` | JSON `SyncLinkMetadata`: `jiraSnapshot`, `freshSnapshot`, mapping signatures and pending-recovery flags (including `pendingMarkerCleanup`, the target whose description still carries a creation marker); snapshots drive field diffs and stale-event checks. A snapshot's `statusMapping` (`{ of, to }`) records what the status rows mapped its `status` to when it was recorded; `priorityMapping` and `assigneeMapping` record the same for `priority` and `assignee` (the row or user mapping target, else the built-in guess or fallback user). They are in no checksum. |
 
 ---
 
@@ -1123,6 +1123,7 @@ export interface SyncLinkMetadata {
   jiraMappingSignatures?: Record<string, string>; // Mapping configuration last applied per target field
   freshMappingSignatures?: Record<string, string>;
   // Each snapshot's `statusMapping?: { of, to }`: what the status rows mapped its status to when it was recorded (Pitfalls §49)
+  // `priorityMapping?` and `assigneeMapping?` `{ of, to }`: the same for its priority and assignee
   pendingCreationRecovery?: 'JIRA_TO_FRESH' | 'FRESH_TO_JIRA'; // Remote creation with an unconfirmed outcome
   creationRecoveryNeedsReview?: true; // Recovered Jira issue needs an operator to select a field sync source
   pendingPostCreate?: boolean; // Initial Jira status transition has not run yet; also cleared once a Jira move made meanwhile was copied to the ticket

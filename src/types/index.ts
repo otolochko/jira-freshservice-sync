@@ -318,7 +318,7 @@ export interface LinkedSweepConfig {
   closedIntervalMinutes: number;
 }
 
-/** A recorded baseline status and what the status rows mapped it to then; see {@link EntityFieldSnapshot.statusMapping}. */
+/** A recorded baseline value and what the rule mapped it to then; see {@link EntityFieldSnapshot.statusMapping} and `priorityMapping`. */
 export interface StatusMappingRecord {
   of: string | number;
   to: string | number | null;
@@ -338,6 +338,12 @@ export interface EntityFieldSnapshot {
    */
   statusMapping?: StatusMappingRecord;
   priority?: string | number;
+  /**
+   * As `statusMapping`, for `priority` and `assignee` (JFSHD-216): what the priority rows or the user mappings (else the
+   * built-in guess or the fallback user) mapped the value to when it was last sent or changed. Unset for no value.
+   */
+  priorityMapping?: StatusMappingRecord;
+  assigneeMapping?: StatusMappingRecord;
   /** Jira account ID or Freshworks responder ID; Freshworks reports an unassigned ticket as null. */
   assignee?: string | number | null;
   customFields?: Record<string, any>;

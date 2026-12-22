@@ -568,6 +568,7 @@ Modeled by [`PriorityMappingItem`](../src/types/index.ts).
 - **Freshworks Priority Codes**: `1` (Low), `2` (Medium), `3` (High), `4` (Urgent).
 - Maps textual Jira priorities (e.g., `Highest`, `High`, `Medium`, `Low`, `Lowest`) to numeric Freshworks priorities.
 - `direction` per row works as for status mappings: `BIDIRECTIONAL` (also when unset), `JIRA_TO_FRESH` or `FRESH_TO_JIRA`. Without a row for the direction, Jira → Freshworks falls back to keywords (urgent/highest/blocker → `4`, high/critical → `3`, low/trivial → `1`, else `2`) and Freshworks → Jira to Low / Medium / High / Highest (Medium for other codes).
+- **Editing the rows** re-sends the priority of an existing pair only where a row now maps the pair's recorded priority to something else, in the direction that reads that side. A priority without a row, for example after its row is removed, is not re-sent; use the rule's **Resync** to apply the built-in guess to existing pairs ([Project Pitfalls §49](project-pitfalls.md#49-a-status-matrix-edit-re-sends-only-the-pairs-whose-own-mapping-changed)). A field mapping that owns the priority follows its own change detection.
 
 ```json
 [
@@ -600,6 +601,7 @@ export interface UserSyncConfig {
 
 In the wizard these are edited in Stage 2 under **User mappings** ([4](#4-setup-wizard-dashboard-ui)).
 4. **Unassigning is not propagated**: if the source record has no assignee and no fallback is configured, the target's assignee is left unchanged; it is never cleared.
+5. **Editing `userSync`** re-sends the assignee of an existing pair only where a user mapping (matched by account or agent id) now gives the pair's recorded assignee a different user, in the direction that reads that side. Changing a fallback user or `autoMapByEmail`, or removing a mapping, does not reassign existing pairs: it applies when the assignee itself changes, or through the rule's **Resync** ([Project Pitfalls §49](project-pitfalls.md#49-a-status-matrix-edit-re-sends-only-the-pairs-whose-own-mapping-changed)). A field mapping that owns the assignee follows its own change detection.
 
 ```json
 {
