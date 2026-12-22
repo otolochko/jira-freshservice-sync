@@ -40,7 +40,7 @@ function isKnownProviderValidationError(err: unknown): boolean {
   if (classifySyncError(err).category === 'VALIDATION') return true;
   const msg = (err as any)?.message;
   if (typeof msg !== 'string') return false;
-  return /Freshdesk .*?(?:300 ticket limit|page limit)|Invalid (?:department|company) ID in migration filter/i.test(msg);
+  return /Freshdesk .*?(?:300 ticket limit|page limit)|Invalid company ID in migration filter/i.test(msg);
 }
 
 /** The default Freshworks query of a rule: its department or company; the other routing fields have no listing parameter and are checked per ticket. */
@@ -49,7 +49,7 @@ function defaultFreshFilter(integration: IntegrationRule): string {
   return integration.freshCompanyId ? `company_id:${integration.freshCompanyId}` : '';
 }
 
-/** Department and company listing parameters are not consistently supported; enforce this scope locally. */
+/** Checks a department or company scope on each ticket too: Freshservice accepts `department_id` in a query but does not document it. */
 function ticketsInMigrationScope(filter: string, tickets: FreshTicket[]): FreshTicket[] {
   const match = filter.trim().match(/^(department|company)_id:(\d+)$/);
   if (!match) return tickets;

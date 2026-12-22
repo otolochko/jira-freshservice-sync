@@ -237,13 +237,15 @@ test('Freshworks dry run counts all pages while keeping preview small', async ()
   assert.deepEqual(pages, [1, 2]);
 });
 
-test('Freshservice historical dry run and migration both request old tickets', async () => {
+test('Freshservice historical dry run and migration both request old tickets, or every ticket of the department', async () => {
   for (const department of [undefined, 42]) {
     const client = new FreshClient({ domain: 'example.invalid', apiKey: 'test', platform: 'freshservice' });
     const requests: any[] = [];
-    (client as any).client = { get: async (_url: string, options: any) => {
-      requests.push(options.params);
-      return { data: { tickets: options.params.updated_since === '1970-01-01T00:00:00Z' ? [{ id: 1, department_id: 42, created_at: '2010-01-01' }] : [] } };
+    (client as any).client = { get: async (url: string, options: any) => {
+      requests.push({ url, ...options.params });
+      const old = [{ id: 1, department_id: 42, created_at: '2010-01-01' }];
+      if (url === '/api/v2/tickets/filter') return { data: { tickets: options.params.page === 1 ? old : [], total: 1 } };
+      return { data: { tickets: options.params.updated_since === '1970-01-01T00:00:00Z' ? old : [] } };
     } };
     let task: any;
     const db = { getIntegration: () => ({ id: 'selected', freshDepartmentId: department }), getSyncLinkByFreshId: () => undefined,
@@ -257,8 +259,11 @@ test('Freshservice historical dry run and migration both request old tickets', a
     await Promise.all((migration as any).activeTasks.values());
     assert.equal(task.status, 'COMPLETED');
     assert.equal(events[0].ticket.id, 1);
-    assert.ok(requests.every(r => r.updated_since === '1970-01-01T00:00:00Z'));
-    assert.ok(requests.every(r => r.department_id === (department ? String(department) : undefined)));
+    // The listing refuses department_id, so a department goes to the filter endpoint, which takes no updated_since (JFSHD-196).
+    const expected = department ? { url: '/api/v2/tickets/filter', query: '"department_id:42"', page: 1 }
+      : { url: '/api/v2/tickets', page: 1, per_page: 100, updated_since: '1970-01-01T00:00:00Z' };
+    assert.ok(requests.length >= 2);
+    for (const request of requests) assert.deepEqual(request, expected);
   }
 });
 

@@ -50,7 +50,8 @@ A second change closed five more entries:
 - **F3** (rule templates): the 'Service request' template is offered only for a Freshservice connection, and on a
   Freshdesk connection a template sets its ticket type only when the connection has that type.
 - **F5** (Freshdesk historical migration), partly: the unfiltered listing reads 100 tickets per page, which raises the
-  ceiling from 9,000 to 30,000 tickets. The 300-result limit of a custom query and the missing cursor are unchanged.
+  ceiling from 9,000 to 30,000 tickets. The 300-result limit of a custom query and the missing cursor are unchanged; the
+  migration form names both limits for a Freshdesk rule since JFSHD-196, and a cursor is left to JFSHD-164.
 - **F14** (Freshdesk statuses 6 and 7): the engine's fallback is unchanged, because a default for them would change
   what existing rules do. The rule editor now lists the connection's statuses outside 2-5 that have no Freshworks to
   Jira row as a warning on the Statuses stage.
@@ -60,7 +61,7 @@ A second change closed five more entries:
   carries the Freshdesk application type and icon, and the fallback field list leaves out the Freshservice-only fields
   on a Freshdesk connection. Example texts and placeholders that name Freshservice are unchanged.
 
-Later changes closed ten more entries:
+Later changes closed thirteen more entries:
 
 - **F7** and **F20** (attachment size limits, JFSHD-192): a file over a size limit is skipped once, with one `SKIPPED`
   entry and a ledger row, instead of failing on every pass, and a new Jira comment with an inline image over a limit
@@ -68,6 +69,8 @@ Later changes closed ten more entries:
   the files of one note, not of the ticket: 40 MB on Freshservice, 25 MB on the tested Freshdesk account, answered
   with HTTP 400 `invalid_size` (HTTP 413 from about 100 MB on Freshdesk). The own download cap of 25 MiB is unchanged,
   so a Freshservice file of 25-40 MB is still not copied. See Project Pitfalls §44.
+- **F9** (`department_id:N` as a migration query on Freshdesk): refused with 400 before any request, typed or from a rule
+  stored with a department, and no task is created (JFSHD-196). See Project Pitfalls §43.
 - **F10** (`bypass_mandatory` and `resolution_notes` are Freshservice-only): the rule editor hides the bypass checkbox
   for a Freshdesk connection, a save from it sends the bypass off there, and the resolve-field placeholder suggests
   `cf_resolution` instead of `resolution_notes` (JFSHD-202). A Freshservice-only name typed into a resolve row of a
@@ -97,12 +100,17 @@ Later changes closed ten more entries:
   requests after real progress now completes as a partial scan with the checkpoint at the last ticket read, like the
   300-page cap, and the Settings card shows it as catching up. Still open: the 429 case on the listing sublimit and
   Freshservice, which has no partial cursor. See Project Pitfalls §8.
+- **F30** (department-scoped migration on Freshservice): `department_id:N` now goes to `/api/v2/tickets/filter`, which
+  accepts it, instead of the listing, which answers it with HTTP 400 (JFSHD-196; both checked live, 2026-12-16 and
+  2026-12-22). See Project Pitfalls §45.
 - **F40** (raw catalogue names in the field-mapping picker): the picker offers the ticket keys (`group_id`,
   `product_id`) and corrects a rule saved with the form field names when it is opened. The values had the same kind of
   defect, which the audit did not list: the editor saved option names where Freshworks takes a number. Groups and
   departments, and later `status`, `priority`, `urgency`, `impact`, `source` and `product_id` (JFSHD-198), are offered
   with their id or code, and the editor warns about option rows, default values and fallback values without one. See
   Project Pitfalls §32.
+- **F43** (example query of the migration form): the example is `created_at:>'2024-01-01'`, which the filter endpoints of
+  both products take, and the form adds the Freshdesk limits for a Freshdesk rule (JFSHD-196).
 
 Live checks on a Freshservice account on 2026-12-16 (JFSHD-193; `main` at `e3b9680`) answered five entries. The
 results are in the Project Pitfalls sections named here:
@@ -123,9 +131,8 @@ results are in the Project Pitfalls sections named here:
 - **F39** (`/api/v2/agents/me`): it answers 200 with the agent's id for an administrator's key and for the sync agent's
   key.
 
-The same session answered the open question of **F30**, which stays open as a defect (JFSHD-196): Freshservice rejects
-`department_id` on the ticket listing with HTTP 400 (`invalid_field`), so the default migration of a rule with a
-department fails.
+The same session answered the open question of **F30**: Freshservice rejects `department_id` on the ticket listing with
+HTTP 400 (`invalid_field`), so the default migration of a rule with a department failed until JFSHD-196 (above).
 
 ## Method and limits
 
@@ -184,7 +191,7 @@ are `path:line` from the audit data. "Provider fact check" names how the provide
 | F6 | Creation-marker scan reads every candidate ticket separately on Freshdesk | Medium | Confirmed | No | Open |
 | F7 | Total attachment size per ticket is 20 MB on Freshdesk and is not handled | Medium | Confirmed | No | Fixed |
 | F8 | Freshdesk discovery orders by `updated_at`, so a ticket changed during a scan can be skipped | Medium | Partly | Partly | Open |
-| F9 | A `department_id:N` migration filter is not refused on a Freshdesk connection | Low | Partly | No | Open |
+| F9 | A `department_id:N` migration filter is not refused on a Freshdesk connection | Low | Partly | No | Fixed |
 | F10 | `bypass_mandatory` is Freshservice-only and `resolution_notes` is a Freshservice-only resolve field | Low | Partly | Partly | Fixed |
 | F11 | Top-level field classification is not platform-aware | Low | Partly | Partly | Partly fixed |
 | F12 | No company or product routing for new Freshdesk tickets | Low | Confirmed | Partly | Fixed |
@@ -628,7 +635,7 @@ are `path:line` from the audit data. "Provider fact check" names how the provide
 | F27 | Linked pairs whose Freshdesk ticket is archived are untested and may break | Medium | Partly | No | Open |
 | F28 | Large catch-up windows can loop on both platforms; the partial cursor needs Freshdesk Enterprise | Medium | Confirmed | Partly | Partly fixed |
 | F29 | Migration, reconcile, manual link and rule preview have no test on a Freshdesk connection | Medium | Confirmed | Yes | Open |
-| F30 | Department-scoped migration on Freshservice relies on an undocumented list parameter | Medium | Confirmed | No | Open |
+| F30 | Department-scoped migration on Freshservice relies on an undocumented list parameter | Medium | Confirmed | No | Fixed |
 | F31 | Rate-limit pacing was checked live only on Freshdesk | Low | Confirmed | Yes | Partly verified |
 | F32 | The author-name lookup for Freshdesk notes has no test | Low | Confirmed | No | Open |
 | F33 | The attachment host allowlist comes from one tenant per platform | Low | Unverifiable | Yes | Open |
@@ -897,7 +904,7 @@ are `path:line` from the audit data. "Provider fact check" names how the provide
 |---|---|---|---|---|---|
 | F41 | Freshservice names, branding and field fallbacks are shown to Freshdesk operators | Low | Confirmed | No | Partly fixed |
 | F42 | Constants and docs call platform-neutral comment behaviour Freshdesk-specific | Low | Confirmed | No | Open |
-| F43 | The migration filter hint is one example for both products | Low | Confirmed | No | Open |
+| F43 | The migration filter hint is one example for both products | Low | Confirmed | No | Fixed |
 
 #### Low-severity entries in this subsection
 

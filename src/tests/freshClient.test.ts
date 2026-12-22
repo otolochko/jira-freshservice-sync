@@ -205,21 +205,26 @@ test('findAgentByEmail returns null on 400/403 and rethrows other errors', async
   await assert.rejects(() => fresh.findAgentByEmail('user@example.com'));
 });
 
-test('historical migration listing includes an explicit lower bound with or without department', async () => {
-  for (const platform of ['freshservice', 'freshdesk'] as const) {
-    const client = createClient(platform);
-    const requests: any[] = [];
-    (client as any).client = { get: async (url: string, options: any) => {
-      requests.push({ url, ...options.params });
-      return { data: platform === 'freshdesk' ? [{ id: 1 }] : { tickets: [{ id: 1 }] } };
-    } };
-    for (const query of ['', 'department_id:42']) {
-      assert.deepEqual((await client.filterTickets(query)).tickets, [{ id: 1 }]);
-    }
-    assert.equal(requests[0].updated_since, '1970-01-01T00:00:00Z');
-    assert.equal(requests[1].updated_since, requests[0].updated_since);
-    assert.equal(requests[1].department_id, '42');
+test('a department query is a filter expression on Freshservice, whose ticket listing refuses department_id (JFSHD-196)', async () => {
+  const { client, requests } = recordingClient('freshservice', () => ({ data: { tickets: [{ id: 1, department_id: 42 }], total: 31 } }));
+  assert.deepEqual(await client.filterTickets('department_id:42', 2), { tickets: [{ id: 1, department_id: 42 }], total: 31, pageSize: 30 });
+  await client.filterTickets('department_id:42', 1, 3);
+  assert.deepEqual(requests, [
+    { url: '/api/v2/tickets/filter', params: { query: '"department_id:42"', page: 2 } },
+    { url: '/api/v2/tickets/filter', params: { query: '"(department_id:42) AND workspace_id:3"', page: 1 } }
+  ]);
+});
+
+test('a department query is refused on Freshdesk before any request, as a fatal validation error (JFSHD-196)', async () => {
+  const { client, requests } = recordingClient('freshdesk');
+  for (const query of ['department_id:42', ' department_id:0 ']) {
+    await assert.rejects(client.filterTickets(query), (err: any) => {
+      assert.match(err.message, /^Freshdesk has no departments/);
+      const classified = classifySyncError(err);
+      return classified.category === 'VALIDATION' && classified.isFatal;
+    });
   }
+  assert.deepEqual(requests, []);
 });
 
 test('a company query lists the tickets of that company on Freshdesk, 100 per page; Freshservice treats it as a filter expression', async () => {
@@ -245,9 +250,8 @@ test('unfiltered historical listing asks both products for 100 per page and repo
     (client as any).client = { get: async (_url: string, options: any) => { requests.push(options.params); return { data: { tickets: [{ id: 1 }] } }; } };
     assert.deepEqual(await client.filterTickets(''), { tickets: [{ id: 1 }], pageSize: 100 });
     assert.equal(requests[0].per_page, 100);
-    // The department branch keeps 30 on both products.
-    assert.equal((await client.filterTickets('department_id:7')).pageSize, 30);
-    assert.equal(requests[1].per_page, 30);
+    // Freshservice otherwise leaves out older tickets, and Freshdesk those created over 30 days ago.
+    assert.equal(requests[0].updated_since, '1970-01-01T00:00:00Z');
   }
 });
 
@@ -954,11 +958,9 @@ test('getUpdatedTickets and filterTickets validate responses and pass platform p
   (desk as any).client = { get: async () => ({ data: { unexpected: true } }) };
   await assert.rejects(desk.getUpdatedTickets('2026-01-01T00:00:00Z'), /Invalid Freshworks ticket listing response/);
 
-  await assert.rejects(fresh.filterTickets('department_id:0'), /Invalid department ID/);
-  await assert.rejects(desk.filterTickets('department_id:42', 301), /page limit/);
   (fresh as any).client = { get: async () => ({ data: {} }) };
   await assert.rejects(fresh.filterTickets(''), /Invalid Freshworks ticket listing response/);
-  await assert.rejects(fresh.filterTickets('department_id:5'), /Invalid Freshworks ticket listing response/);
+  await assert.rejects(fresh.filterTickets('department_id:5'), /Invalid Freshworks filtered ticket response/);
   await assert.rejects(fresh.filterTickets('"status:2"'), /Invalid Freshworks filtered ticket response/);
 
   (fresh as any).client = {
@@ -1337,12 +1339,6 @@ test('the fallback ticket field catalogue gets the workspace too, and Freshdesk 
   const desk = recordingClient('freshdesk', missing('/api/v2/ticket_fields'));
   await desk.client.getTicketFields(3);
   assert.deepEqual(desk.requests, [{ url: '/api/v2/ticket_fields', params: {} }, { url: '/api/v2/ticket_form_fields', params: {} }]);
-});
-
-test('the department listing of a migration also carries the workspace on Freshservice', async () => {
-  const service = recordingClient('freshservice', () => ({ data: { tickets: [] } }));
-  await service.client.filterTickets('department_id:7', 1, 3);
-  assert.deepEqual(service.requests[0]!.params, { department_id: '7', page: 1, per_page: 30, updated_since: '1970-01-01T00:00:00Z', workspace_id: 3 });
 });
 
 test('ticket fields and groups of a workspace are requested with workspace_id and cached apart from the primary workspace', async () => {

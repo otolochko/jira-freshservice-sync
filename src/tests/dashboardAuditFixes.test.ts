@@ -150,6 +150,22 @@ test('fetchIntegrations resets stale migrationForm.integrationId when deleted', 
   assert.equal(app.migrationForm.integrationId, '');
 });
 
+test('the migration form names the Freshdesk limits only when it reads a Freshdesk rule (JFSHD-196)', () => {
+  const { app } = dashboard();
+  app.connections = [{ id: 'desk', config: { platform: 'freshdesk' } }, { id: 'service', config: { platform: 'freshservice' } }];
+  app.integrations = [{ id: 'd', freshConnectionId: 'desk' }, { id: 's', freshConnectionId: 'service' }, { id: 'none' }];
+  const shown = (integrationId: string, direction: string) => {
+    Object.assign(app.migrationForm, { integrationId, direction });
+    return app.migrationReadsFreshdesk;
+  };
+  assert.equal(shown('d', 'FRESH_TO_JIRA'), true);
+  assert.equal(shown('d', 'JIRA_TO_FRESH'), false);
+  for (const id of ['s', 'none', '']) assert.equal(shown(id, 'FRESH_TO_JIRA'), false, id);
+  assert.match(html, /x-show="migrationReadsFreshdesk"[^>]*>Freshdesk limits: [^<]*30,000[^<]*300\./);
+  // The example must be a query the filter endpoint takes: it answers HTTP 400 to `updated_since=...`.
+  assert.ok(!html.includes('updated_since='));
+});
+
 test('saveWizardIntegration validates jiraIssueType and surfaces Zod field/formErrors details', async () => {
   const { app, context, notices } = dashboard();
   app.openWizardNew();
