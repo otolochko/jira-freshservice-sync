@@ -78,7 +78,6 @@ export function buildJiraBaseline(issue: JiraIssue, integration: IntegrationRule
     description: rawDescHtml,
     status: rawStatus,
     statusCategory: jiraStatusCategory(issue.fields?.status),
-    statusMapping: statusMappingOf('JIRA', rawStatus, integration),
     priority: rawPriority,
     assignee: issue.fields?.assignee?.accountId,
     customFields: jiraCustomFields,
@@ -123,7 +122,6 @@ export function buildFreshBaseline(ticket: FreshTicket, integration: Integration
     summary: rawSubject,
     description: rawDescription,
     status: ticket.status,
-    statusMapping: statusMappingOf('FRESH', ticket.status, integration),
     priority: ticket.priority,
     assignee: ticket.responder_id,
     customFields: freshCustoms,
@@ -168,94 +166,43 @@ export function changedMappingSignatureKeys(previous: Record<string, string> | u
 }
 
 /**
- * What the rule's status rows map a recorded baseline status to on an update (JFSHD-215), in the direction that reads
- * `side`: a Jira status to a Freshworks code (`JIRA`), a Freshworks code to a Jira status (`FRESH`); `to` is null for
- * none. Undefined for no status. Every writer of a baseline status records it with the status (Project Pitfalls §49).
- */
-export function statusMappingOf(side: 'JIRA' | 'FRESH', status: string | number | undefined, integration: IntegrationRule): StatusMappingRecord | undefined {
-  if (status === undefined || status === null) return undefined;
-  const to = side === 'JIRA'
-    ? explainJiraStatusToFresh(String(status), integration, false).value
-    : explainFreshStatusToJira(Number(status), integration).value;
-  return { of: status, to: to ?? null };
-}
-
-/**
- * The snapshot with the status mapping of its status recorded, unless it already holds the one of that status: a
- * mapping recorded earlier for the same status is kept, so a later matrix edit is still compared with it.
- */
-export function withStatusMapping(side: 'JIRA' | 'FRESH', snapshot: EntityFieldSnapshot, integration: IntegrationRule): EntityFieldSnapshot {
-  if (snapshot.status === undefined || sameRecordedStatus(snapshot)) return snapshot;
-  return { ...snapshot, statusMapping: statusMappingOf(side, snapshot.status, integration) };
-}
-
-/** Whether the snapshot holds a status mapping recorded for its current status. */
-const sameRecordedStatus = (snapshot: EntityFieldSnapshot): boolean =>
-  Boolean(snapshot.statusMapping && snapshot.status !== undefined && String(snapshot.statusMapping.of) === String(snapshot.status));
-
-/** Whether a baseline already holds the status mapping the current status rows give for its status. */
-export function hasCurrentStatusMapping(side: 'JIRA' | 'FRESH', snapshot: EntityFieldSnapshot | undefined, integration: IntegrationRule): boolean {
-  if (!snapshot || snapshot.status === undefined) return true;
-  const recorded = snapshot.statusMapping;
-  const current = statusMappingOf(side, snapshot.status, integration);
-  return Boolean(recorded && current && String(recorded.of) === String(current.of) && recorded.to === current.to);
-}
-
-/**
- * How the rule maps a baseline value now and when it was recorded, for {@link statusMatrixReplay},
- * {@link valueMappingReplay} and their trace lines.
+ * How the rule maps a baseline value now and what it was last sent with, for {@link valueMappingReplay} and its trace lines.
  */
 export interface MappingReplayDecision {
   replay: boolean;
-  /**
-   * Why: no signature change, the rows map the value as before or to something else, no mapping recorded for it, or
-   * (priority and assignee only) no row for it now.
-   */
-  reason: 'rows unchanged' | 'same mapping' | 'mapping changed' | 'no recorded mapping' | 'no row';
+  /** Why: no signature change, no row for the value now, no mapping recorded for it, or its row gives the same or another value. */
+  reason: 'rows unchanged' | 'no row' | 'no recorded mapping' | 'same mapping' | 'mapping changed';
   recorded?: StatusMappingRecord;
   current?: StatusMappingRecord;
 }
 
-/**
- * Whether a status matrix edit re-sends a pair's status in the direction that reads `side` (JFSHD-215, Project Pitfalls
- * §49): only when the `@status` signature changed and the rows now map the baseline's status to something else than when
- * it was recorded. A baseline without a mapping recorded for its status (a link saved by an earlier version) keeps the
- * earlier rule: any edit of the rows re-sends it.
- */
-export function statusMatrixReplay(side: 'JIRA' | 'FRESH', baseline: EntityFieldSnapshot | undefined, integration: IntegrationRule, signatureChanged: boolean): MappingReplayDecision {
-  if (!signatureChanged) return { replay: false, reason: 'rows unchanged' };
-  const recorded = baseline?.statusMapping;
-  if (!baseline || baseline.status === undefined || !recorded || String(recorded.of) !== String(baseline.status)) {
-    return { replay: true, reason: 'no recorded mapping', recorded };
-  }
-  const current = statusMappingOf(side, baseline.status, integration);
-  return recorded.to === (current?.to ?? null)
-    ? { replay: false, reason: 'same mapping', recorded, current }
-    : { replay: true, reason: 'mapping changed', recorded, current };
-}
-
-/** The fields besides the status whose baseline value records its mapping (JFSHD-216), and the snapshot key that holds it. */
-type ValueMappedField = 'priority' | 'assignee';
-const VALUE_MAPPING_KEYS = { priority: 'priorityMapping', assignee: 'assigneeMapping' } as const;
+/** The fields whose baseline value records its mapping (JFSHD-215, JFSHD-216), and the snapshot key that holds it. */
+type ValueMappedField = 'status' | 'priority' | 'assignee';
+const VALUE_MAPPING_KEYS = { status: 'statusMapping', priority: 'priorityMapping', assignee: 'assigneeMapping' } as const;
+const VALUE_MAPPED_FIELDS = Object.keys(VALUE_MAPPING_KEYS) as ValueMappedField[];
 
 /**
- * What the rule maps a baseline priority or assignee to in the direction that reads `side`, and whether a priority row or
- * a user mapping decides it (`byRow`), not the built-in guess or the fallback user. Undefined for no value.
+ * What the rule maps a baseline value to on an update, in the direction that reads `side` (a Jira status to a Freshworks
+ * code for `JIRA`, a code to a Jira status for `FRESH`), and whether a status row, a priority row or a user mapping decides
+ * it (`byRow`), not a built-in guess, a fallback or nothing (`to` is null). Undefined for no value.
  */
 function valueMappingOf(field: ValueMappedField, side: 'JIRA' | 'FRESH', value: string | number | null | undefined, integration: IntegrationRule): { record: StatusMappingRecord; byRow: boolean } | undefined {
   if (value === undefined || value === null) return undefined;
-  const resolved = field === 'priority'
-    ? (side === 'JIRA' ? explainJiraPriorityToFresh(String(value), integration) : explainFreshPriorityToJira(Number(value), integration))
-    : (side === 'JIRA' ? explainJiraAccountToFreshAgent(String(value), integration) : explainFreshAgentToJiraUser(Number(value), integration));
-  return { record: { of: value, to: resolved.value ?? null }, byRow: /^(?:priority|user) mapping #/.test(resolved.via) };
+  const resolved = side === 'JIRA'
+    ? (field === 'status' ? explainJiraStatusToFresh(String(value), integration, false)
+      : field === 'priority' ? explainJiraPriorityToFresh(String(value), integration) : explainJiraAccountToFreshAgent(String(value), integration))
+    : (field === 'status' ? explainFreshStatusToJira(Number(value), integration)
+      : field === 'priority' ? explainFreshPriorityToJira(Number(value), integration) : explainFreshAgentToJiraUser(Number(value), integration));
+  return { record: { of: value, to: resolved.value ?? null }, byRow: /^(?:status|priority|user) mapping #/.test(resolved.via) };
 }
 
 /**
- * The snapshot with the mappings of its priority and assignee recorded (JFSHD-216), the same object when nothing changes.
- * As for the status, a mapping recorded earlier for the same value is kept, so a later edit is still compared with it.
+ * The snapshot with the mappings of its status, priority and assignee recorded, the same object when nothing changes. Every
+ * writer of a baseline value records them (Project Pitfalls §49). A mapping recorded earlier for the same value is kept, so
+ * a later edit is still compared with what the value was last sent with.
  */
 export function withValueMappings(side: 'JIRA' | 'FRESH', snapshot: EntityFieldSnapshot, integration: IntegrationRule,
-  fields: readonly ValueMappedField[] = ['priority', 'assignee']): EntityFieldSnapshot {
+  fields: readonly ValueMappedField[] = VALUE_MAPPED_FIELDS): EntityFieldSnapshot {
   let result = snapshot;
   for (const field of fields) {
     const recorded = snapshot[VALUE_MAPPING_KEYS[field]];
@@ -267,20 +214,27 @@ export function withValueMappings(side: 'JIRA' | 'FRESH', snapshot: EntityFieldS
 }
 
 /**
- * Keeps the mapping recorded for a priority or assignee this run does not send: the new baseline `current` still says what
- * the value was last sent with. With the mapping of now, a row removed and restored later (a rollback) would look changed
- * and overwrite values that differ on purpose, and a new row equal to the guess would never be sent.
+ * For a value this run does not send and no row maps now: the new baseline `current` keeps the mapping recorded for it, so it
+ * still says what the value was last sent with. With the mapping of now, a row removed and restored later (a rollback) would
+ * look changed and overwrite values that differ on purpose, and a new row equal to the guess would never be sent. A value
+ * that a row maps takes the row's mapping: an older one (recorded by a write of the other direction before the rows were
+ * rolled back) would let a later edit of any other row send it.
  */
-export function keepValueMapping(field: ValueMappedField, previous: EntityFieldSnapshot, current: EntityFieldSnapshot): void {
-  const key = VALUE_MAPPING_KEYS[field];
-  if (previous[key]) current[key] = previous[key];
+export function keepValueMapping(field: ValueMappedField, side: 'JIRA' | 'FRESH', previous: EntityFieldSnapshot, current: EntityFieldSnapshot, integration: IntegrationRule): void {
+  const recorded = previous[VALUE_MAPPING_KEYS[field]];
+  if (!recorded || String(recorded.of) !== String(current[field]) || valueMappingOf(field, side, current[field], integration)?.byRow) return;
+  current[VALUE_MAPPING_KEYS[field]] = recorded;
 }
 
+/** Whether two mapping targets are the same: names without regard to case, as the rows and the Jira transitions read them. */
+const sameTarget = (a: StatusMappingRecord['to'], b: StatusMappingRecord['to']): boolean =>
+  typeof a === 'string' && typeof b === 'string' ? a.toLowerCase() === b.toLowerCase() : a === b;
+
 /**
- * Whether an edit of the priority rows or the user mappings re-sends a pair's priority or assignee in the direction that
- * reads `side` (JFSHD-216, Project Pitfalls §49): only when a row now maps the baseline's value to something else than the
- * value was last sent with. A value without a row is never re-sent: the built-in guess, an e-mail match or the
- * fallback user would overwrite values nobody mapped. A row for a value without a recorded mapping (a link saved by an
+ * Whether an edit of the status rows, the priority rows or the user mappings (`signatureChanged`) re-sends a pair's value in
+ * the direction that reads `side` (JFSHD-215, JFSHD-216, Project Pitfalls §49): only when a row now maps the baseline's value
+ * to something else than the value was last sent with. A value without a row is never re-sent: the built-in guess, an e-mail
+ * match or a fallback would overwrite values nobody mapped. A row for a value without a recorded mapping (a link saved by an
  * earlier version) re-sends it, as any edit did before.
  */
 export function valueMappingReplay(field: ValueMappedField, side: 'JIRA' | 'FRESH', baseline: EntityFieldSnapshot | undefined, integration: IntegrationRule, signatureChanged: boolean): MappingReplayDecision {
@@ -290,7 +244,7 @@ export function valueMappingReplay(field: ValueMappedField, side: 'JIRA' | 'FRES
   const current = mapping?.record;
   if (!mapping?.byRow) return { replay: false, reason: 'no row', recorded, current };
   if (!recorded || String(recorded.of) !== String(mapping.record.of)) return { replay: true, reason: 'no recorded mapping', recorded, current };
-  return recorded.to === mapping.record.to
+  return sameTarget(recorded.to, mapping.record.to)
     ? { replay: false, reason: 'same mapping', recorded, current }
     : { replay: true, reason: 'mapping changed', recorded, current };
 }
@@ -384,7 +338,8 @@ export function recordFreshWrite(link: SyncLink, integration: IntegrationRule, p
   const applied: Record<string, any> = { ...payload, custom_fields: payload.customFields || {} };
   if (Object.hasOwn(payload, 'responderId')) applied.responder_id = payload.responderId;
   const snapshot: EntityFieldSnapshot = { ...link.metadata?.freshSnapshot, customFields: { ...link.metadata?.freshSnapshot?.customFields } };
-  // Only the fields this write carries: another one may still wait for a replay (JFSHD-216).
+  // Only the fields this write carries: another one may still wait for a replay. A value written as it already was keeps the
+  // mapping recorded for it, so a no-op write does not cancel a replay of the other direction (JFSHD-215, JFSHD-216).
   const mapped: ValueMappedField[] = [];
   // Trace only (Project Pitfalls §48): each recorded value with its origin (a credential-named field's as `[redacted]`),
   // and the mirrors whose old baseline stayed.
@@ -405,9 +360,7 @@ export function recordFreshWrite(link: SyncLink, integration: IntegrationRule, p
   }
   if (Object.hasOwn(payload, 'status')) {
     snapshot.status = valueFor('status');
-    // A status written as it already was keeps the mapping recorded for it, so a no-op write does not cancel a replay of
-    // the other direction; only a status the write changed takes the rows' mapping now (JFSHD-215).
-    if (!sameRecordedStatus(snapshot)) snapshot.statusMapping = statusMappingOf('FRESH', snapshot.status, integration);
+    mapped.push('status');
     note?.('status', snapshot.status, readbackHas('status'));
   }
   if (Object.hasOwn(payload, 'priority')) {
@@ -579,8 +532,7 @@ export function recordJiraWrite(link: SyncLink, integration: IntegrationRule, fi
   }
   if (Object.hasOwn(applied, 'status')) {
     snapshot.status = applied.status?.name;
-    // As in recordFreshWrite: a status written as it already was keeps its recorded mapping (JFSHD-215).
-    if (!sameRecordedStatus(snapshot)) snapshot.statusMapping = statusMappingOf('JIRA', snapshot.status, integration);
+    mapped.push('status');
     // Known only when the readback shows the written status; until the issue is read again the pair counts as active.
     snapshot.statusCategory = jiraStatusCategory(applied.status);
     note?.('status', snapshot.status, 'status', { written: status, statusCategory: snapshot.statusCategory ?? 'cleared: known at the next read of the issue' });

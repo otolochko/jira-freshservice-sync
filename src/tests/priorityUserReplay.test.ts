@@ -471,6 +471,29 @@ test('r3: with auto-mapping by e-mail, a user mapping to the fallback agent is s
   }, [{ edit: { userSync: { autoMapByEmail: true, userMappings: [userA(5)], fallbackFreshUserId: 5 } }, fresh: [{ responder_id: 5 }] }], 'mapped to the fallback agent');
 });
 
+test('r4: mappings recorded under rows that were rolled back before this side ran do not let a later unrelated edit send the values', async () => {
+  const toFresh = 'JIRA_TO_FRESH' as const;
+  const before: PriorityMappingItem[] = [{ jiraPriority: 'Medium', freshPriority: 2 }, { jiraPriority: 'High', freshPriority: 3 }, { jiraPriority: 'Critical', freshPriority: 3, direction: toFresh }];
+  const interim: PriorityMappingItem[] = [{ jiraPriority: 'Medium', freshPriority: 2 }, { jiraPriority: 'High', freshPriority: 3, direction: toFresh }, { jiraPriority: 'Critical', freshPriority: 3 }];
+  for (const order of ORDERS) {
+    const h = await pair({ priority: 'Medium', rows: before });
+    try {
+      h.edit({ priorityMappings: interim });
+      h.s.issue.fields.priority = { name: 'Critical' };
+      h.s.issue.fields.updated = '2026-03-01T00:00:00.000Z';
+      await h.fromJira();
+      assert.deepEqual(h.link().metadata?.freshSnapshot?.priorityMapping, { of: 3, to: 'Critical' }, 'the write records the rows of the moment');
+      h.clear();
+      h.edit({ priorityMappings: before });
+      await h.round(order);
+      h.edit({ priorityMappings: [...before, { jiraPriority: 'Low', freshPriority: 1 }] });
+      await h.round(order);
+      assert.deepEqual(h.writes(), NOTHING, order);
+      assert.deepEqual(h.state().priority, ['Critical', 3], order);
+    } finally { h.s.db.close(); }
+  }
+});
+
 // --- Links saved before the mappings were recorded ---
 
 /** Removes both recorded mappings from both stored snapshots, as an earlier version saved them. */

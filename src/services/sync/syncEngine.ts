@@ -12,7 +12,7 @@ import { RecordBusyError } from './handlerSteps.js';
 import { ScheduleDeferredError } from './scheduleHelper.js';
 import { classifySyncError } from '../queue/errorClassifier.js';
 import { currentTrace, ensureTraced, type TraceErrorClassifier, type TraceMeta, type TraceSink } from '../trace/traceContext.js';
-import { mappingSignatures, withStatusMapping, withValueMappings } from './linkSnapshots.js';
+import { mappingSignatures, withValueMappings } from './linkSnapshots.js';
 import { syncFreshAttachmentsToJira as transferFreshAttachmentsToJira, syncJiraAttachmentsToFresh as transferJiraAttachmentsToFresh } from './attachmentSync.js';
 import { syncFreshConversationsToJira as deliverFreshConversationsToJira, syncJiraCommentsToFresh as deliverJiraCommentsToFresh } from './commentSync.js';
 import { syncJiraDescriptionImagesToFresh as embedJiraDescriptionImagesInFresh } from './descriptionImageSync.js';
@@ -234,8 +234,7 @@ export class SyncEngine {
       const freshMappingSignatures = metadata.freshMappingSignatures ?? stored.fresh;
       const recorded = (side: 'JIRA' | 'FRESH', snapshot: EntityFieldSnapshot | undefined, linked: Record<string, string>, current: Record<string, string>) => {
         if (!snapshot) return snapshot;
-        const withStatus = linked['@status'] === current['@status'] ? withStatusMapping(side, snapshot, integration) : snapshot;
-        return withValueMappings(side, withStatus, integration, (['priority', 'assignee'] as const).filter(field => linked[`@${field}`] === current[`@${field}`]));
+        return withValueMappings(side, snapshot, integration, (['status', 'priority', 'assignee'] as const).filter(field => linked[`@${field}`] === current[`@${field}`]));
       };
       const jiraSnapshot = recorded('JIRA', metadata.jiraSnapshot, jiraMappingSignatures, stored.jira);
       const freshSnapshot = recorded('FRESH', metadata.freshSnapshot, freshMappingSignatures, stored.fresh);

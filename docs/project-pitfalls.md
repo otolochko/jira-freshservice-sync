@@ -4386,58 +4386,59 @@ docs/database.md (the trace file); behaviour: docs/sync-engine.md (Debug traces)
 
 ## 49. A status matrix edit re-sends only the pairs whose own mapping changed
 
-- **Rule:** every recorded baseline status carries `statusMapping: { of, to }` (`EntityFieldSnapshot`,
-  `src/types/index.ts`): what the status rows mapped `of` to when it was recorded, in the direction that reads that side
-  (Jira snapshot: Jira status → Freshworks code on an update, never the creation default; Freshworks snapshot: code →
-  Jira status), `to: null` for none. `buildJiraBaseline`, `buildFreshBaseline`, `recordJiraWrite` / `recordFreshWrite`
-  (when they record a status) and the creation, recovery and post-create snapshots of the handlers record it; a new
-  writer of a baseline status must too. It is in no checksum or change comparison (like `statusCategory`). The `@status`
-  signature still opens the unchanged-checksum gate, but `statusMatrixReplay` (`src/services/sync/linkSnapshots.ts`)
-  counts it as a status change only when the rows now map the baseline's recorded status to something else.
-  `recordJiraWrite` / `recordFreshWrite` keep the recorded mapping when the status they write equals the recorded one,
-  so a no-op write does not cancel the other direction's pending replay; only a status the write changed takes the
-  current rows' mapping. A forced write (`RESYNC_LINK`: rule Resync and Resync this pair, `resyncLink` sets
-  `forceFieldSync`) still writes the status; Manual sync and the Push of Synced issues (`POST /api/sync/manual`) do
-  not force it and write it only when the status or its mapping changed.
-- **Rule (priority and assignee, JFSHD-216):** every recorded baseline priority and assignee carries `priorityMapping`
-  and `assigneeMapping` `{ of, to }`, in the direction that reads that side: `to` is the target of the priority row or
-  user mapping, else the built-in priority guess or the fallback user (`null` for none, and for a Jira user without a
-  user mapping while `autoMapByEmail` is on, because only a lookup knows the agent). A field with no value records
-  nothing, and neither is in a checksum or change comparison. An edit of the priority rows or `userSync` (the
-  `@priority` / `@assignee` signature) re-sends the value of a pair only in the direction where a **row** (priority row
-  or user mapping) now maps the recorded value to something else (`valueMappingReplay`, `linkSnapshots.ts`). A value
-  without a row is never re-sent by an edit: the guess, an e-mail match (`autoMapByEmail`, or a mapping's `jiraEmail`
-  with another account id) and the fallback user apply only on creation, when the value itself changes and on forced
-  runs or pending fields. A field mapping that owns the target keeps its own signature logic.
-- **Rule (what stays recorded):** the mapping changes only with the value or when the value is sent. A run that sends
-  neither (`keepValueMapping` in both handlers) keeps the recorded one, although it stores a new baseline.
-  `recordJiraWrite` / `recordFreshWrite` follow the status rule above for the fields the write carries; a new writer of
-  a baseline priority or assignee must record the mapping too (`withValueMappings`).
-- **Why (priority and assignee):** as with `@status`, any edit re-sent both values of every linked pair, so values that
-  differ on purpose got the other side's. Re-sending a value without a row would do the same: with a row `P1` ⟷ `3`
-  changed to `P1` ⟷ `4`, a Freshworks → Jira run finds no row for the recorded `3` and would write the guess `High` over
-  `P1` first, and a changed fallback agent would take tickets from agents who have no Jira user. If a run that sends
-  nothing recorded the guess, a row removed and restored later (a rollback) would look changed and overwrite such values,
-  and a new row equal to the guess would never be sent.
-- **Upgrade (priority and assignee):** the same two places record a missing mapping (`initializeMappingSignatures` per
-  field, only where that field's signature equals the stored rule's). Until it is recorded, any edit re-sends the value
-  if a row maps it.
-- **Check (priority and assignee):** `src/tests/priorityUserReplay.test.ts`.
+- **Rule (what is recorded):** every baseline status, priority and assignee carries what the rule mapped it to when it was
+  last sent or changed: `statusMapping`, `priorityMapping` and `assigneeMapping` `{ of, to }` (`EntityFieldSnapshot`,
+  `src/types/index.ts`), in the direction that reads that side (a Jira value → its Freshworks value, a Freshworks value →
+  its Jira value). `to` is the target of the status row, priority row or user mapping, else what an update would use
+  without one: the keyword guess, the fallback, or `null` for none (never the status creation default; also `null` for a
+  Jira user without a user mapping while `autoMapByEmail` is on, because only a lookup knows the agent). A field without a
+  value records nothing. The mappings are in no checksum or change comparison (like `statusCategory`).
+- **Rule (what an edit re-sends):** an edit of the status rows, the priority rows or `userSync` (the `@status`,
+  `@priority` and `@assignee` signatures) still opens the unchanged-checksum gate, but it re-sends a value only in the
+  direction where a **row** (status row, priority row or user mapping) now maps the recorded value to something else
+  (`valueMappingReplay`, `src/services/sync/linkSnapshots.ts`). A value without a row is never re-sent by an edit: the
+  guess, a fallback and an e-mail match (`autoMapByEmail`, or a mapping's `jiraEmail` with another account id) apply only
+  on creation, when the value itself changes and on forced runs or pending fields. Removing a status row therefore writes
+  no status and no `SKIPPED` entry (§50): the status did not change. A field mapping that owns the target keeps its own
+  signature logic. A forced write (`RESYNC_LINK`: rule Resync and Resync this pair, `resyncLink` sets `forceFieldSync`)
+  still writes the values; Manual sync and the Push of Synced issues (`POST /api/sync/manual`) do not force them.
+- **Rule (what stays recorded):** while no row maps a value, its recorded mapping changes only with the value or when the
+  value is sent (a Resync in a direction without rows sends the guess or fallback). A run that does not send it
+  (`keepValueMapping` in both handlers) keeps the recorded one, although it stores a new baseline, and the
+  unchanged-checksum branch only records a missing one. A value that a row maps takes the row's mapping in every run that
+  compares the fields: the other direction may have recorded it with rows that were rolled back before this side ran, and
+  a later edit of any other row would then send it. `recordJiraWrite` / `recordFreshWrite` keep it when the value they
+  write equals the recorded one, so a no-op write does not cancel the other direction's pending replay. Every writer of a
+  baseline status, priority or assignee records the mapping (`withValueMappings`).
+- **Why:** any edit used to re-send the values of every linked pair in both directions, in queue order. A ticket Closed (5)
+  next to a Done issue became Resolved (4), and pairs whose values differ on purpose got the other side's. Re-sending a
+  value without a row would do the same: with a row `P1` ⟷ `3` changed to `P1` ⟷ `4`, a Freshworks → Jira run finds no row
+  for the recorded `3` and would write the guess `High` over `P1` first, and a changed fallback agent would take tickets
+  from agents who have no Jira user. If a run that sends nothing recorded the mapping of now, a row removed and restored
+  later (a rollback) would look changed and overwrite such values, and a new row equal to the guess would never be sent.
+- **Upgrade:** a link saved by an earlier version gets the missing mappings from its next run with an unchanged checksum, or
+  from `initializeMappingSignatures` before the next save of its rule (per field, only where that field's signature equals
+  the stored rule's: a differing one means a replay is already pending). Until then any edit re-sends the value if a row
+  maps it.
+- **Check:** `src/tests/statusMatrixReplay.test.ts` (status), `src/tests/priorityUserReplay.test.ts` (priority and
+  assignee).
 - **Known remainders:**
   - A pair whose statuses already differ gets one side's status re-sent when an edit remaps that side's recorded status
     (for example a status a creation wrote by a keyword guess; since JFSHD-214 an update of a rule with status rows guesses nothing, §50).
   - Forced writes (rule Resync, Resync this pair) overwrite as before.
   - A user matched only by e-mail counts as having no row: adding a user mapping that names the same agent re-sends the
     assignee once, and editing the agent of a mapping that matches only by its `jiraEmail` re-sends nothing.
-  - Removing a priority row or user mapping, or changing a fallback user or `autoMapByEmail`, reaches an existing pair
-    only through a real change of the value or a Resync.
-  - When one edit remaps both sides of a pair whose priorities or assignees differ, the direction that runs first
-    decides.
-  - The rows' mapping is recorded also while a field mapping owns the priority or assignee. Removing that field mapping
+  - Removing a row or user mapping, or changing a fallback user or `autoMapByEmail`, reaches an existing pair only through
+    a real change of the value or a Resync.
+  - When one edit remaps both sides of a pair whose values differ, the direction that runs first decides.
+  - A row edited while its status is held (`unsyncedStatus`, §50) counts as sent, although the hold kept it from being
+    written. If the edit is rolled back and the hold ends without a status change (the rule made one-way), the restored row
+    is sent over the status the hold kept.
+  - The rows' mapping is recorded also while a field mapping owns the status, priority or assignee. Removing that field mapping
     applies the rows to an existing pair only through a real change or a Resync, unless the same edit also changes the
     target of its value's row.
   - On a link without a recorded mapping (saved by an earlier version, with an edit still pending), a write of the same
-    value by one direction records the current mapping and so ends the other direction's pending replay, as for statuses.
+    value by one direction records the current mapping and so ends the other direction's pending replay.
 
 ## 50. With status rows, an update leaves a status without its own row alone
 
@@ -4448,7 +4449,7 @@ docs/database.md (the trace file); behaviour: docs/sync-engine.md (Debug traces)
   keeps the guess or fallback. A **creation** is unchanged: creation default, row, keyword guess (Jira → Freshworks);
   row, then the `2`–`5` fallback (Freshworks → Jira), also in the post-create resume and in an explicit
   creation-recovery resume of a creation whose initial status is pending. There is no "ignored statuses" list.
-- **Rule:** one `SKIPPED` entry per change says why: `Freshworks status of #<id> left unchanged: Jira status "<name>" of
+- **Rule:** one `SKIPPED` entry per status change (not per edit of the rows) says why: `Freshworks status of #<id> left unchanged: Jira status "<name>" of
   <key> has no Jira → Freshworks row in the status matrix` and `Jira status of <key> left unchanged: Freshworks status
   <code> of ticket #<id> has no Freshworks → Jira row in the status matrix`. It is written after the link save and
   before the run's summary entry, so it is the run headline in Activity logs. It reports the status rows' decision only:
@@ -4497,8 +4498,9 @@ docs/database.md (the trace file); behaviour: docs/sync-engine.md (Debug traces)
   Closed or Resolved ticket.
 - **Check:** `src/tests/unmappedStatusSkip.test.ts` (forced runs and Resync with the marker, cleared by a write or a
   step, not set by a forced run or a row edit).
-- **Interplay with §49:** a status without a row is recorded with `statusMapping.to: null`, so a row added for it later
-  re-sends it once, in the direction that reads it.
+- **Interplay with §49:** a status that changed while it had no row is recorded with `statusMapping.to: null`, so a row
+  added for it later re-sends it once, in the direction that reads it. A status whose row is removed keeps what it was last
+  sent with: the removal writes no `SKIPPED` entry, and a row added later re-sends it only when it gives another status.
 - **Check:** `src/tests/unmappedStatusSkip.test.ts`, `src/tests/statusMatrixReplay.test.ts`,
   `src/tests/dashboardWizardDraft.test.ts` (the editor warnings).
 - **Known remainders:**

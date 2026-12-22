@@ -12,7 +12,7 @@ import { classifyFreshField, isJiraStatusField } from './fieldMapping.js';
 import { addFreshResolveFields, leavesFreshTicketClosed } from './freshResolveFields.js';
 import { extractFreshCustomFields, findPreferredFieldMapping } from './fieldMappers.js';
 import { describeTriggerFilters, matchesTriggerFilters, resolveActiveTriggerFilters, traceTriggerFilters } from './triggerFilters.js';
-import { buildJiraBaseline, changedMappingSignatureKeys, compareJiraField, completeJiraBaseline, firstFieldChange, hasCurrentStatusMapping, jiraFieldMatches, keepValueMapping, mappingSignatures, recordFreshWrite, snapshotFieldChanges, statusMappingOf, statusMatrixReplay, valueMappingReplay, withValueMappings, type MappingReplayDecision } from './linkSnapshots.js';
+import { buildJiraBaseline, changedMappingSignatureKeys, compareJiraField, completeJiraBaseline, firstFieldChange, jiraFieldMatches, keepValueMapping, mappingSignatures, recordFreshWrite, snapshotFieldChanges, valueMappingReplay, withValueMappings, type MappingReplayDecision } from './linkSnapshots.js';
 import { handleJiraSubtask } from './subtaskSync.js';
 import { freshDescriptionToWrite } from './descriptionImageSync.js';
 import { warnSwallowed, type SyncHandlerContext } from './handlerContext.js';
@@ -407,16 +407,13 @@ export async function handleJiraEvent(ctx: SyncHandlerContext, event: JiraSyncEv
       // this records nothing a later edit of them should be compared with.
       const recordedSnapshot = link.metadata?.jiraSnapshot;
       const categoryOutdated = recordedSnapshot !== undefined && recordedSnapshot.statusCategory !== currentJiraSnapshot.statusCategory;
-      const mappingOutdated = recordedSnapshot !== undefined && !hasCurrentStatusMapping('JIRA', recordedSnapshot, integration);
       const mappedSnapshot = recordedSnapshot && withValueMappings('JIRA', recordedSnapshot, integration);
-      const snapshotOutdated = categoryOutdated || mappingOutdated || mappedSnapshot !== recordedSnapshot;
+      const snapshotOutdated = categoryOutdated || mappedSnapshot !== recordedSnapshot;
       if (!previousJiraMappings || snapshotOutdated) {
         link.metadata = {
           ...link.metadata,
           jiraMappingSignatures: previousJiraMappings ?? jiraMappingSignatures,
-          ...(snapshotOutdated ? { jiraSnapshot: { ...mappedSnapshot,
-            ...(categoryOutdated ? { statusCategory: currentJiraSnapshot.statusCategory } : {}),
-            ...(mappingOutdated ? { statusMapping: statusMappingOf('JIRA', recordedSnapshot.status, integration) } : {}) } } : {})
+          ...(snapshotOutdated ? { jiraSnapshot: { ...mappedSnapshot, ...(categoryOutdated ? { statusCategory: currentJiraSnapshot.statusCategory } : {}) } } : {})
         };
         ctx.db.saveSyncLink(link);
       }
@@ -575,7 +572,6 @@ export async function handleJiraEvent(ctx: SyncHandlerContext, event: JiraSyncEv
             summary: createdTicket.subject,
             description: createdTicket.description ?? `${description}<p>${creationMarker}</p>`,
             status: createdTicket.status,
-            statusMapping: statusMappingOf('FRESH', createdTicket.status, integration),
             priority: createdTicket.priority,
             assignee: createdTicket.responder_id,
             customFields: extractFreshCustomFields(createdTicket, integration.fieldMappings)
@@ -712,18 +708,20 @@ export async function handleJiraEvent(ctx: SyncHandlerContext, event: JiraSyncEv
           };
           const summaryChanged = event.forceFieldSync || (summaryMapping ? mappingSourceChanged(summaryMapping) || jiraMappingChanged(summaryMapping.freshField) : prevJiraSnapshot.summary !== currentJiraSnapshot.summary);
           const descChanged = event.forceFieldSync || (descriptionMapping ? mappingSourceChanged(descriptionMapping) || jiraMappingChanged(descriptionMapping.freshField) : normalizeDescription(prevJiraSnapshot.description) !== descriptionState);
-          // A status matrix edit re-sends the status only when the rows now map the recorded Jira status differently (JFSHD-215).
-          const statusReplay = statusMatrixReplay('JIRA', prevJiraSnapshot, integration, jiraMappingChanged('@status'));
+          // An edit of the status rows, the priority rows or the user mappings re-sends a value only when a row now maps the
+          // recorded Jira value to something else than it was last sent with (JFSHD-215, JFSHD-216).
+          const statusReplay = valueMappingReplay('status', 'JIRA', prevJiraSnapshot, integration, jiraMappingChanged('@status'));
           const statusChanged = jiraStatusHeld
             ? prevJiraSnapshot.status !== currentJiraSnapshot.status
             : event.forceFieldSync || statusReplay.replay || prevJiraSnapshot.status !== currentJiraSnapshot.status;
-          // Likewise an edit of the priority rows or the user mappings, only when a row maps the recorded value (JFSHD-216).
           const priorityReplay = valueMappingReplay('priority', 'JIRA', prevJiraSnapshot, integration, jiraMappingChanged('@priority'));
           const assigneeReplay = valueMappingReplay('assignee', 'JIRA', prevJiraSnapshot, integration, jiraMappingChanged('@assignee'));
           const priorityChanged = event.forceFieldSync || priorityReplay.replay || prevJiraSnapshot.priority !== currentJiraSnapshot.priority;
           const assigneeChanged = event.forceFieldSync || assigneeReplay.replay || prevJiraSnapshot.assignee !== currentJiraSnapshot.assignee;
-          if (!priorityChanged) keepValueMapping('priority', prevJiraSnapshot, currentJiraSnapshot);
-          if (!assigneeChanged) keepValueMapping('assignee', prevJiraSnapshot, currentJiraSnapshot);
+          // A status without a row next to other rows is not sent, also in a forced run.
+          if (!statusChanged || mappedStatus === undefined) keepValueMapping('status', 'JIRA', prevJiraSnapshot, currentJiraSnapshot, integration);
+          if (!priorityChanged) keepValueMapping('priority', 'JIRA', prevJiraSnapshot, currentJiraSnapshot, integration);
+          if (!assigneeChanged) keepValueMapping('assignee', 'JIRA', prevJiraSnapshot, currentJiraSnapshot, integration);
           // Why each field tested changed, read from the same flags and closures as the decision, in its order.
           traceDetail(trace => {
             const forced = Boolean(event.forceFieldSync);
@@ -757,8 +755,9 @@ export async function handleJiraEvent(ctx: SyncHandlerContext, event: JiraSyncEv
                 why: jiraStatusHeld ? 'held status' : forced ? 'forced' : statusReplay.replay ? 'mapping changed' : 'value changed',
                 // The status rows' comparison only when it is the reason (not for a held status or a forced run).
                 ...(!jiraStatusHeld && !forced && statusReplay.replay ? { statusRows: statusReplay.reason, recordedMapping: statusReplay.recorded ?? null, currentMapping: statusReplay.current ?? null } : {}) });
-            } else if (statusReplay.reason === 'same mapping' && !hasStandardMapping('status')) {
-              trace.debug(`Status rows changed, but they still map Jira status ${JSON.stringify(prevJiraSnapshot.status)} to Freshworks status ${String(statusReplay.current?.to ?? 'none')}: the status is not sent again`,
+            } else if ((statusReplay.reason === 'same mapping' || statusReplay.reason === 'no row') && !hasStandardMapping('status')) {
+              trace.debug(`Status rows changed, but ${statusReplay.reason === 'no row' ? `none maps Jira status ${JSON.stringify(prevJiraSnapshot.status)} now`
+                : `they still map Jira status ${JSON.stringify(prevJiraSnapshot.status)} to Freshworks status ${String(statusReplay.current?.to)}`}: the status is not sent again`,
                 { recordedMapping: statusReplay.recorded, currentMapping: statusReplay.current });
             }
             traceValueField('priority', 'priority', priorityChanged, priorityReplay);
