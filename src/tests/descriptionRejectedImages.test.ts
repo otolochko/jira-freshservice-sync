@@ -263,9 +263,9 @@ for (const platform of ['freshservice', 'freshdesk'] as const) {
 
     assert.equal(await f.pollFresh(), true);
     assert.equal(f.jiraHtml(), `<p>Hello</p><p>${OMITTED}</p>`);
-    // The interrupted creation left no Jira status baseline, so the first Jira poll sends the status once; never the description.
+    // The interrupted creation recorded the status Jira gave the issue (JFSHD-217), so the first Jira poll sends nothing.
     assert.equal(await f.pollJira(), true);
-    assert.deepEqual(f.freshUpdates, [{ status: 2 }]);
+    assert.deepEqual(f.freshUpdates, []);
     await f.assertNoEcho(description);
 
     f.editJiraDescription(html => html.replace('Hello', 'Hello, edited in Jira'));
