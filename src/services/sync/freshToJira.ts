@@ -250,10 +250,12 @@ export async function handleFreshEvent(ctx: SyncHandlerContext, event: FreshSync
       return false;
     }
     if (explicitRecoveryResume) event = { ...event, forceFieldSync: true };
-    if (!explicitRecoveryResume && link?.metadata?.pendingCreationRecovery === 'JIRA_TO_FRESH') throw new Error(`Link ${link.id} is awaiting Jira creation recovery`);
 
-    // Operating schedule check (weekends & business hours)
+    // Operating schedule check (weekends & business hours); before the recovery error, because the other direction's
+    // recovery waits for the schedule too (JFSHD-207)
     assertWithinSchedule(integration, event.triggerSource);
+
+    if (!explicitRecoveryResume && link?.metadata?.pendingCreationRecovery === 'JIRA_TO_FRESH') throw new Error(`Link ${link.id} is awaiting Jira creation recovery`);
 
     // Retry a creation-marker cleanup that failed earlier; before the checksum early return and the
     // conflict policies, which would otherwise skip it. Never fails the sync.

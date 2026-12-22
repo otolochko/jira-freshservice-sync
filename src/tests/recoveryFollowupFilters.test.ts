@@ -251,6 +251,59 @@ test('the opposite direction of a pending pair still throws "awaiting" before th
   }
 });
 
+/** Closes the rule's schedule: its daily half hour starts two hours from now (UTC). */
+function closeSchedule(w: World) {
+  const hour = String((new Date().getUTCHours() + 2) % 24).padStart(2, '0');
+  w.db.saveIntegration({ ...w.db.getIntegration('rule')!, workingOnWeekends: true, workingHoursFrom: `${hour}:00`, workingHoursTo: `${hour}:30` });
+}
+
+/** The three pending flags a handler refuses to run over, each with the direction that waits for the other side. */
+const waitingSides: Array<{ flag: string; source: Side; run: (w: World, type: 'POLL_SYNC' | 'MANUAL_SYNC') => ReturnType<World['fromJira']>; pend: (w: World) => Promise<void>; error: RegExp }> = [
+  { flag: "pendingCreationRecovery 'FRESH_TO_JIRA'", source: 'fresh', run: (w, type) => w.fromJira(type), pend: async w => w.recoverCreation(), error: /awaiting Freshworks creation recovery/ },
+  { flag: "pendingCreationRecovery 'JIRA_TO_FRESH'", source: 'jira', run: (w, type) => w.fromFresh(type), pend: async w => w.recoverCreation(), error: /awaiting Jira creation recovery/ },
+  { flag: 'pendingJiraDescription', source: 'fresh', run: (w, type) => w.fromJira(type), error: /awaiting Jira description image recovery/, pend: async w => {
+    await w.recoverCreation();
+    await w.drain();
+    const pair = w.link()!;
+    w.db.saveSyncLink({ ...pair, metadata: { ...pair.metadata, pendingJiraDescription: { expectedHash: 'hash' } } });
+  } }
+];
+
+for (const side of waitingSides) {
+  test(`JFSHD-207 a poll of a pair with ${side.flag} waits for the operating schedule without an attempt or an alert`, async t => {
+    const w = world(t, side.source);
+    await side.pend(w);
+    w.holdFollowUp();
+    closeSchedule(w);
+    const alerts = w.alerts.length;
+    const failures = () => w.logs('').filter(entry => entry.status === 'FAILED').length;
+    const failed = failures();
+
+    const job = await side.run(w, 'POLL_SYNC');
+    const { scheduled_by: scheduledBy } = (w.db as any).db.prepare('SELECT scheduled_by FROM queue_jobs WHERE id = ?').get(job.id);
+    assert.deepEqual([job.status, job.attempts, scheduledBy, job.lastError], ['PENDING', 0, 'SCHEDULE', null]);
+    assert.ok(Date.parse(job.scheduledAt!) > Date.now(), 'the next working window');
+    assert.equal(w.alerts.length, alerts, 'no alert');
+    assert.equal(failures(), failed, 'no FAILED log entry');
+
+    // A manual push bypasses the schedule and still meets the recovery it has to wait for.
+    const manual = await side.run(w, 'MANUAL_SYNC');
+    assert.equal(manual.attempts, 1);
+    assert.match(String(manual.lastError), side.error);
+  });
+}
+
+test('JFSHD-207 an explicit resume of a pair in review still completes outside the operating schedule', async t => {
+  const w = world(t, 'fresh');
+  const pair = await reviewPair(w);
+  await w.drain();
+  closeSchedule(w);
+  const job = await w.fromFresh('MANUAL_SYNC', { resumeCreationRecovery: true, linkId: pair.id });
+  assert.equal(job.status, 'COMPLETED');
+  assert.equal(w.link()!.metadata?.creationRecoveryNeedsReview, undefined);
+  assert.equal(w.link()!.metadata?.pendingCreationRecovery, undefined);
+});
+
 test('filters still apply to an ordinary linked pair without a pending recovery', async t => {
   for (const source of ['fresh', 'jira'] as const) {
     const w = world(t, source, { triggerFilters: { freshFilters, jiraFilters }, filterJiraJql: 'labels = freshservice-integration' });
