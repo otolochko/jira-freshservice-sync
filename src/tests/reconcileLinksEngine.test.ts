@@ -198,3 +198,20 @@ test('the Freshworks pass lists the workspace of the rule (JFSHD-190)', async (t
     await migration.stop();
   }
 });
+
+test('an empty Jira page with a token and no isLast ends the reconcile as incomplete (JFSHD-188)', async (t) => {
+  const x = restoreScenario(t);
+  await linkThenLoseIt(x);
+  const { jiraClient: jira } = x.s.engine.getClients(x.rule.id)!;
+  delete (jira as any).searchIssues; // the real client reads the response
+  (jira as any).client = { post: async () => ({ data: { issues: [], nextPageToken: 'second' } }) };
+
+  const migration = new MigrationEngine(x.s.db, x.s.engine);
+  const started = migration.startReconcile(x.rule.id, { since: new Date(Date.now() - 60 * 60_000).toISOString() });
+  await Promise.all((migration as any).activeTasks.values());
+  const task = x.s.db.getMigrationTask(started.id)!;
+  assert.equal(task.status, 'FAILED', JSON.stringify(task));
+  assert.match(task.errors!.at(-1)!, /an empty page was not the last/);
+  assert.deepEqual(x.writes, []);
+  await migration.stop();
+});

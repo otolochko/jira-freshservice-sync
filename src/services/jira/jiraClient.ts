@@ -511,6 +511,7 @@ export class JiraClient {
    * Searches Jira issues matching JQL query.
    * Primary: Jira Cloud POST /rest/api/3/search/jql (with nextPageToken cursor).
    * Fallback: Jira Data Center / Server POST /rest/api/3/search (offset-based).
+   * Without `isLast`, a Cloud page that carries a token is not the last, even when it is empty.
    */
   async searchIssues(
     jql: string,
@@ -534,7 +535,7 @@ export class JiraClient {
       if (!Array.isArray(res.data?.issues)) throw new Error('Invalid Jira search response: missing issues array');
       const issues = res.data.issues;
       const token = res.data.nextPageToken;
-      const isLast = res.data.isLast ?? (!token || issues.length === 0);
+      const isLast = res.data.isLast ?? !token;
       if (res.data.isLast === false && !token) {
         throw new Error('Invalid Jira search response: non-final page is missing nextPageToken');
       }
