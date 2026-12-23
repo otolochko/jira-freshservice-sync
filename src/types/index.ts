@@ -963,8 +963,8 @@ export interface IntegrationListResponse {
 }
 
 /**
- * How the last completed discovery cycle of a direction read its window: `FULL` read all of it; `PARTIAL` (Freshdesk only)
- * stopped at the 300-page limit or the direction time budget and advanced the checkpoint only to the last ticket it saw.
+ * How the last completed discovery cycle of a direction read its window: `FULL` read all of it; `PARTIAL` (Freshworks
+ * only) stopped at a page, time or rate limit and left the checkpoint at the exact point it had read up to.
  */
 export type PollingScan = 'FULL' | 'PARTIAL';
 
@@ -1117,8 +1117,8 @@ export interface HealthPollingRow {
   nextRunAt: string | null;
   stale: boolean;
   /**
-   * The checkpoint: changes before it were discovered and queued; the next cycle reads from it minus the five-minute overlap.
-   * Before the first completed cycle it is where discovery starts; null without a checkpoint row.
+   * The checkpoint: changes before it were discovered and queued; the next cycle reads from it minus the five-minute overlap,
+   * or exactly from it when `lastScan` is `PARTIAL`. Before the first completed cycle it is where discovery starts; null without a checkpoint row.
    */
   cursor: string | null;
   /** How the last completed cycle read its window; null before the first one (or for one completed before this was recorded). */

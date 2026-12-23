@@ -1009,7 +1009,7 @@ A debug trace is the line-by-line record of one **execution**, kept for a short 
 | `RUN` | `FAILED` | Fatal, exhausted or any other error out of the root; failed |
 | `RUN` | `TIMEOUT` / `INTERRUPTED` | The job watchdog tripped / the process exited with the execution open; failed |
 | `POLL` | `FOUND` / `EMPTY` | The cycle queued records / found nothing |
-| `POLL` | `PARTIAL` | The scan stopped at a page cap and the checkpoint is partial (shown as catching up) |
+| `POLL` | `PARTIAL` | The scan stopped at a page, time or rate limit and the checkpoint is partial (shown as catching up) |
 | `POLL` | `FAILED` / `ABANDONED` | An error / the rule, its connection or the pause changed during the cycle; failed / not failed |
 
 Handlers set a `NO_CHANGE` or `SKIPPED` hint at their decision points; the root maps the end of the execution (`classifyRunTraceError`): `ScheduleDeferredError`, `RecordBusyError`, a classified `RATE_LIMIT` and the worker's gates give `DEFERRED`.

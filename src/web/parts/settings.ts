@@ -50,7 +50,7 @@ export function settingsPart(api: ApiClient) {
     pollingScanText(row: HealthPollingRow): string {
       if (!row.lastCompletedAt) return 'No completed cycle yet';
       const scan = row.lastScan === 'FULL' ? 'full scan'
-        : row.lastScan === 'PARTIAL' ? 'partial scan: stopped at the Freshdesk page or time limit; the next cycle continues from the checkpoint'
+        : row.lastScan === 'PARTIAL' ? 'partial scan: stopped at a Freshworks page, time or rate limit; the next cycle continues from the checkpoint'
           : 'scan result not recorded yet';
       return 'Last cycle completed ' + this.formatDate(row.lastCompletedAt) + ' · ' + scan;
     },

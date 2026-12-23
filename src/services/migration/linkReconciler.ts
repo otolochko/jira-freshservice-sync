@@ -214,7 +214,7 @@ export class LinkReconciler {
     const { freshClient, freshConnectionId } = this.clients;
     const isFreshdesk = this.db.getFreshConnectionConfig(freshConnectionId)?.platform === 'freshdesk';
     const cap = isFreshdesk ? MAX_FRESHDESK_PAGES : MAX_FRESH_PAGES;
-    // Only the Freshdesk listing is ordered by updated_at (as polling's partial cursor): on Freshservice an unread page
+    // Without `orderBy` only the Freshdesk listing is ordered by updated_at: on Freshservice an unread page
     // can hold an earlier update, so a rerun starts from the window start again.
     let reached: string | undefined;
     const incomplete = () => {

@@ -6,15 +6,17 @@ import type { IntegrationClients } from '../sync/handlerContext.js';
 import { isWithinSchedule } from '../sync/scheduleHelper.js';
 import { freshRoutingMismatch, matchesFreshNewItem } from '../sync/freshRouting.js';
 import { isClosedLink } from '../sync/linkSnapshots.js';
-import { classifySyncError } from '../queue/errorClassifier.js';
+import { classifySyncError, type ErrorClassification } from '../queue/errorClassifier.js';
 import { MAX_RATE_LIMIT_PAUSE_SEC, RateLimitPause, applyRateLimit, rateLimitedConnections } from '../queue/rateLimitPause.js';
-import type { IntegrationRule, PollingState } from '../../types/index.js';
+import type { FreshTicket, IntegrationRule, PollingState } from '../../types/index.js';
 import { serializeErrorSafely } from '../http/logSafety.js';
 import { runTraced, TraceSession, type TraceSink } from '../trace/traceContext.js';
 
 /** Polling re-reads this much before its checkpoint; link reconcile keeps the same overlap. */
 export const OVERLAP_MS = 5 * 60_000;
 const PAGE_SIZE = 50;
+/** Tickets per Freshworks listing page, the most both products allow: the listing has a per-minute request limit of its own. */
+const FRESH_PAGE_SIZE = 100;
 const DEFAULT_DIRECTION_BUDGET_MS = 120_000;
 /**
  * Recorded when building a rule's clients fails with another error than ConnectionUnreadableError. The error text of a
@@ -35,6 +37,12 @@ export interface PollingServiceOptions {
   isPaused?: () => boolean;
   /** Where the debug trace of each polling cycle goes (Project Pitfalls §48); none: nothing is traced. */
   traceSink?: TraceSink;
+}
+
+/** Whether Freshservice refused `order_by`, which its reference does not name for tickets. */
+function orderRefused(error: unknown): boolean {
+  const response = (error as { response?: { status?: number; data?: { errors?: unknown } } } | null)?.response;
+  return response?.status === 400 && Array.isArray(response.data?.errors) && response.data.errors.some(item => item?.field === 'order_by');
 }
 
 /** Writes what one enqueue call did to the cycle's trace: counts at INFO, the records at DEBUG. */
@@ -199,12 +207,13 @@ export class PollingService {
           if (Date.now() >= deadline) throw new Error('Polling direction time budget exceeded; checkpoint retained');
         };
         let partialCursor: string | undefined;
-        /** What stopped a partial Freshdesk scan, for its log entry. */
-        let partialLimit: 'page limit' | 'time budget' = 'page limit';
+        /** What stopped a partial Freshworks scan, for its log entry. */
+        let partialLimit: 'page limit' | 'time budget' | 'rate limit' = 'page limit';
+        /** Seconds a partial scan waits before it goes on: the rate limit that stopped it. */
+        let resumeDelaySec = 0;
         let taken = false;
-        /** Records a failed cycle; `trace` is its debug trace (none when it failed before the due check). */
-        const fail = async (error: unknown, trace: TraceSession | undefined): Promise<void> => {
-          const classified = classifySyncError(error);
+        /** The seconds to wait after a failed provider call; a rate limit also pauses its site. */
+        const holdAfter = (error: unknown, classified: ErrorClassification): number => {
           const fallbackDelay = classified.isFatal ? 300 : 30;
           const rawDelay = classified.retryDelaySec ?? fallbackDelay;
           const maxDelay = classified.category === 'RATE_LIMIT' ? MAX_RATE_LIMIT_PAUSE_SEC : 86_400;
@@ -214,6 +223,12 @@ export class PollingService {
           if (classified.category === 'RATE_LIMIT' && this.rateLimitPause) {
             applyRateLimit(this.rateLimitPause, this.db, rateLimitedConnections(error, [connectionId]), delay);
           }
+          return delay;
+        };
+        /** Records a failed cycle; `trace` is its debug trace (none when it failed before the due check). */
+        const fail = async (error: unknown, trace: TraceSession | undefined): Promise<void> => {
+          const classified = classifySyncError(error);
+          const delay = holdAfter(error, classified);
           try {
             // A late failure of a deleted rule, or of a connection the rule no longer polls on this side, belongs to no
             // current cycle: the save reseeded the checkpoint, so nothing is recorded (no lastError, streak, alert or log).
@@ -269,7 +284,9 @@ export class PollingService {
           // await comes between an isActive check and the enqueue or checkpoint write that follows it (JFSHD-147).
           await runTraced(this.options.traceSink, { kind: 'POLL', integrationId: rule.id, direction, triggerSource: taken ? 'POLL_NOW' : 'SCHEDULED' }, async trace => {
             try {
-              const since = new Date(Date.parse(cycleState.cursor) - OVERLAP_MS).toISOString();
+              // A partial scan leaves the exact point it had read up to, already older than the overlap.
+              const overlapMs = cycleState.lastScan === 'PARTIAL' ? 0 : OVERLAP_MS;
+              const since = new Date(Date.parse(cycleState.cursor) - overlapMs).toISOString();
               // Linked pairs are swept in two groups, each on its own interval; resyncChecks sweeps the active group every cycle.
               const { active: sweepActive, closed: sweepClosed } = dueLinkedSweeps(rule, cycleState, now.getTime());
               /** Records queued by discovery in this cycle (not by the linked sweep). */
@@ -279,8 +296,8 @@ export class PollingService {
                 // The first cycle that runs: none completed, scanned or failed before (a state created while the schedule
                 // was closed waits for this one; one created without a usable connection said it in that write's trace).
                 if (!cycleState.lastCompletedAt && !cycleState.lastScan && !cycleState.lastError) trace.info(`First cycle: records updated before ${since} are not discovered; use Bulk Migration`);
-                trace.debug(`Window from ${since}: checkpoint ${cycleState.cursor} minus the ${OVERLAP_MS / 60_000} min overlap`, {
-                  cursor: cycleState.cursor, since, overlapMs: OVERLAP_MS, lastCompletedAt: cycleState.lastCompletedAt ?? null,
+                trace.debug(`Window from ${since}: checkpoint ${cycleState.cursor} minus the ${overlapMs / 60_000} min overlap`, {
+                  cursor: cycleState.cursor, since, overlapMs, lastCompletedAt: cycleState.lastCompletedAt ?? null,
                   lastScan: cycleState.lastScan ?? null, nextRunAt: cycleState.nextRunAt, lastError: cycleState.lastError ?? null,
                   sweepActiveDue: sweepActive, sweepClosedDue: sweepClosed
                 });
@@ -329,30 +346,53 @@ export class PollingService {
                   }
                 }
               } else {
-                let lastUpdatedAt: string | undefined;
+                // The scan goes by `updated_at`, not by page number: after a full page it asks again from the last ticket it
+                // read, so a ticket updated meanwhile (it moves to the end) cannot shift an unread one onto a page already
+                // read. Every change before `from` is queued, which is where a scan that has to stop leaves the checkpoint.
+                let from = since;
+                let offsetPage = 1;
+                let byUpdate = true;
+                // `from` stays older than the window of the next cycle, which reads the latest changes again.
+                const settledBefore = now.getTime() - OVERLAP_MS;
+                const isFreshdesk = this.db.getFreshConnectionConfig(clients.freshConnectionId)?.platform === 'freshdesk';
+                const cap = isFreshdesk ? 300 : 10_000;
+                const listFromStart = (reason: string) => {
+                  trace?.info(`${reason}: the window is read again by page number`);
+                  byUpdate = false;
+                  from = since;
+                  offsetPage = 1;
+                };
+                /** Ends the scan as partial at `from`; false when it made no progress, so there is nothing to keep. */
+                const stopAt = (limit: typeof partialLimit, pagesRead: number): boolean => {
+                  if (from === since) return false;
+                  partialCursor = from;
+                  partialLimit = limit;
+                  trace?.info(`Partial scan: stopped at the Freshworks ${limit} after ${pagesRead} pages; every change before ${from} is queued`);
+                  return true;
+                };
                 trace?.info(`Freshworks listing: updated_since=${since}, ${rule.freshWorkspaceId ? `workspace ${rule.freshWorkspaceId}` : 'primary workspace'}`,
-                  { updatedSince: since, workspaceId: rule.freshWorkspaceId ?? null, perPage: 30 });
+                  { updatedSince: since, workspaceId: rule.freshWorkspaceId ?? null, perPage: FRESH_PAGE_SIZE });
                 for (let page = 1; ; page++) {
-                  // Freshdesk caps listing at 300 pages. Never checkpoint a truncated scan past the last ticket seen.
-                  const isFreshdesk = this.db.getFreshConnectionConfig(clients.freshConnectionId)?.platform === 'freshdesk';
-                  const cap = isFreshdesk ? 300 : 10_000;
                   const outOfTime = Date.now() >= deadline;
-                  if (page > cap || outOfTime) {
-                    // Freshdesk lists by updated_at ascending: later tickets are on later pages, every page read so far is
-                    // queued, and OVERLAP_MS re-reads tickets sharing the boundary timestamp. So a scan stopped by the page cap
-                    // or by the direction budget (JFSHD-171) checkpoints the last ticket it saw, and only after real progress
-                    // over this window. Freshservice documents no such order and fails as before.
-                    const lastMs = Date.parse(lastUpdatedAt ?? '');
-                    if (isFreshdesk && Number.isFinite(lastMs) && lastMs - OVERLAP_MS > Date.parse(since)) {
-                      partialCursor = new Date(lastMs).toISOString();
-                      partialLimit = outOfTime ? 'time budget' : 'page limit';
-                      trace?.info(`Partial scan: stopped at the Freshdesk ${partialLimit} after ${page - 1} pages; the checkpoint advances to ${partialCursor}`);
-                      break;
-                    }
+                  if (offsetPage > cap || outOfTime) {
+                    if (stopAt(outOfTime ? 'time budget' : 'page limit', page - 1)) break;
                     checkBudget();
                     throw new Error('Freshworks polling page limit reached; checkpoint retained');
                   }
-                  const tickets = await clients.freshClient.getUpdatedTickets(since, page, { workspaceId: rule.freshWorkspaceId });
+                  let tickets: FreshTicket[];
+                  try {
+                    tickets = await clients.freshClient.getUpdatedTickets(from, offsetPage,
+                      { orderBy: byUpdate ? 'updated_at' : undefined, perPage: FRESH_PAGE_SIZE, workspaceId: rule.freshWorkspaceId });
+                  } catch (error) {
+                    if (byUpdate && orderRefused(error)) {
+                      listFromStart('Freshworks refused order_by=updated_at');
+                      continue;
+                    }
+                    const classified = classifySyncError(error);
+                    if (classified.category !== 'RATE_LIMIT' || !stopAt('rate limit', page - 1)) throw error;
+                    resumeDelaySec = holdAfter(error, classified);
+                    break;
+                  }
                   if (!this.isActive(rule, direction, connectionId)) break;
                   for (const ticket of tickets) {
                     if (!Number.isSafeInteger(Number(ticket.id)) || Number(ticket.id) <= 0) throw new Error('Freshworks polling record is missing its ID');
@@ -377,15 +417,28 @@ export class PollingService {
                     return kept;
                   }).map((ticket) => Number(ticket.id));
                   if (trace) {
-                    trace.debug(`Page ${page}: ${tickets.length} tickets`, { ids: tickets.map(ticket => Number(ticket.id)) });
+                    trace.debug(`Page ${page}: ${tickets.length} tickets`, { updatedSince: from, offsetPage, ids: tickets.map(ticket => Number(ticket.id)) });
                     for (const ticket of tickets) trace.addRecord(Number(ticket.id));
                     if (drops.length) trace.info(`Page ${page}: ${drops.length} of ${tickets.length} tickets not queued`, drops);
                   }
                   const queued = this.db.enqueuePollingEntities(rule.id, direction, ids);
                   discovered += ids.length;
                   if (trace) traceEnqueued(trace, queued);
-                  if (tickets.length) lastUpdatedAt = tickets[tickets.length - 1].updated_at;
-                  if (tickets.length < 30) break;
+                  if (tickets.length < FRESH_PAGE_SIZE) break;
+                  // A ticket updated just now may be listed at its old place, so only settled ones show how far the scan is.
+                  const settled = tickets.map(ticket => Date.parse(ticket.updated_at ?? '')).filter(at => at < settledBefore);
+                  if (byUpdate && settled.some((at, index) => index > 0 && at < settled[index - 1])) {
+                    listFromStart('Freshworks did not list by updated_at');
+                    continue;
+                  }
+                  // One second back: tickets updated in the same second may be on the next page.
+                  const next = byUpdate && settled.length ? settled[settled.length - 1] - 1000 : NaN;
+                  if (next > Date.parse(from)) {
+                    from = new Date(next).toISOString();
+                    offsetPage = 1;
+                  } else {
+                    offsetPage++;
+                  }
                 }
               }
               if (!this.isActive(rule, direction, connectionId)) {
@@ -421,19 +474,21 @@ export class PollingService {
               // A partial cursor is safe to commit whatever the time: every page up to it is queued.
               if (!partialCursor) checkBudget();
               const completedAt = new Date().toISOString();
-              // A partial scan resumes immediately from its cursor and leaves the sweep for when it has caught up.
+              // A partial scan goes on from its cursor at once, or when the rate limit that stopped it ends, and leaves the
+              // sweep for when it has caught up.
               const cursor = partialCursor ?? now.toISOString();
-              const nextRunAt = partialCursor ? completedAt : new Date(Date.now() + (rule.pollingIntervalSeconds ?? 120) * 1000).toISOString();
+              const delaySec = partialCursor ? resumeDelaySec : rule.pollingIntervalSeconds ?? 120;
+              const nextRunAt = new Date(Date.parse(completedAt) + delaySec * 1000).toISOString();
               this.db.completePollingCycle(rule.id, direction, cursor, completedAt, nextRunAt,
                 sweepActive && !partialCursor, sweepClosed && !partialCursor, partialCursor ? 'PARTIAL' : 'FULL');
               if (trace) {
-                trace.info(`Checkpoint advanced to ${cursor} (${partialCursor ? 'PARTIAL' : 'FULL'} scan); next run ${nextRunAt}`);
+                trace.info(`Checkpoint set to ${cursor} (${partialCursor ? 'PARTIAL' : 'FULL'} scan); next run ${nextRunAt}`);
                 trace.end(partialCursor ? 'PARTIAL' : discovered > 0 ? 'FOUND' : 'EMPTY');
               }
               // Logged once per catch-up: when the previous completed cycle was not partial (a failure in between keeps it).
               if (partialCursor && cycleState.lastScan !== 'PARTIAL') this.db.addLog({ id: crypto.randomUUID(), integrationId: rule.id,
                 triggerSource: 'POLLING', action: 'RECONCILE', status: 'SKIPPED',
-                message: `${direction} discovery stopped at the Freshdesk ${partialLimit}; checkpoint advanced to ${partialCursor}, ` +
+                message: `${direction} discovery stopped at the Freshworks ${partialLimit}; checkpoint set to ${partialCursor}, ` +
                   'the next cycle continues from there and linked-record checks wait until it has caught up' });
               this.failureStreaks.delete(streakKey);
             } catch (error) {

@@ -64,7 +64,7 @@ test('a Jira cycle traces its JQL, the ids of each page, the enqueue results and
     const jobs = lines.find(line => line.msg === 'Queue jobs')?.data as Array<{ id: string; action: string; jobId: string }>;
     assert.deepEqual(jobs.map(job => [job.id, job.action]), [['P-1', 'inserted'], ['P-2', 'raised'], ['P-3', 'coalesced']]);
     assert.ok(jobs.every(job => typeof job.jobId === 'string' && job.jobId));
-    assert.ok(lines.some(line => line.msg.startsWith('Checkpoint advanced to ') && line.msg.includes('(FULL scan)')));
+    assert.ok(lines.some(line => line.msg.startsWith('Checkpoint set to ') && line.msg.includes('(FULL scan)')));
   } finally {
     f.db.close();
   }
