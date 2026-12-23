@@ -54,6 +54,10 @@ function readFailure(error: any): string {
   return typeof code === 'string' && code ? code : 'error';
 }
 
+/** How long the provider may be silent in one request of the connection diagnostics, and the largest answer it takes. */
+const DIAGNOSTIC_TIMEOUT_MS = 10_000;
+const DIAGNOSTIC_MAX_BYTES = 5 * 1024 * 1024;
+
 /** Queries one `POST /rest/api/3/jql/match` takes: Jira Cloud answers more with HTTP 400 `Too many JQL queries` (seen 2026-12-23). */
 export const JQL_MATCH_MAX = 10;
 
@@ -111,6 +115,25 @@ export class JiraClient {
     const cloudId = res.data?.cloudId;
     if (typeof cloudId !== 'string' || !CLOUD_ID.test(cloudId)) throw new Error('The site did not return a valid cloud ID');
     return cloudId;
+  }
+
+  /**
+   * One GET for the connection diagnostics (JFSHD-187), through the paced client. No catch, fallback or cache: the
+   * catalogue methods turn 403/404 into an empty list or swallow a failure, which would hide what the diagnostics must show.
+   */
+  async diagnosticRead(path: string, params?: Record<string, unknown>, signal?: AbortSignal): Promise<unknown> {
+    const res = await this.client.get(path, { params, signal, timeout: DIAGNOSTIC_TIMEOUT_MS, maxContentLength: DIAGNOSTIC_MAX_BYTES });
+    return res.data;
+  }
+
+  /**
+   * One issue of a search, for the connection diagnostics (`legacy`: the Data Center endpoint). This POST only reads:
+   * it selects issues and changes nothing.
+   */
+  async diagnosticSearch(jql: string, signal?: AbortSignal, legacy = false): Promise<unknown> {
+    const res = await this.client.post(legacy ? '/rest/api/3/search' : '/rest/api/3/search/jql', { jql, maxResults: 1, fields: ['id'] },
+      { signal, timeout: DIAGNOSTIC_TIMEOUT_MS, maxContentLength: DIAGNOSTIC_MAX_BYTES });
+    return res.data;
   }
 
   async testConnection(): Promise<{ success: boolean; user?: any; error?: string; status?: number }> {

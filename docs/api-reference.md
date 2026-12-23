@@ -27,6 +27,7 @@ The **Jira ⟷ Freshworks Sync Hub** exposes a RESTful management API and pollin
   - [PUT /api/connections/:id](#put-apiconnectionsid)
   - [DELETE /api/connections/:id](#delete-apiconnectionsid)
   - [POST /api/connections/:id/test](#post-apiconnectionsidtest)
+  - [POST /api/connections/:id/diagnostics](#post-apiconnectionsiddiagnostics)
 - [Settings & Notifications](#settings--notifications)
   - [Saved Failure Alert Notifications](#saved-failure-alert-notifications)
   - [GET /api/settings/notifications](#get-apisettingsnotifications)
@@ -948,6 +949,77 @@ Re-tests the stored credentials of a connection against the provider. Nothing is
 
 ```bash
 curl -H "Authorization: Bearer $MANAGEMENT_API_TOKEN" -X POST http://localhost:3000/api/connections/3c2f0a38-6b1d-4a8e-9a57-0f0b2d6c9e11/test
+```
+
+---
+
+### POST /api/connections/:id/diagnostics
+
+Checks what a connection can do with the reads the sync makes, one row per step. Strictly read-only: nothing is written to Jira or Freshworks, no job, log or link is created, nothing is stored and the request is not audited (the one local effect is that of any HTTP 429, the pause of its site). The one `POST` it sends to a provider is Jira's issue search, which only reads ([Project Pitfalls §52](project-pitfalls.md)).
+
+- **Method**: `POST`
+- **Path**: `/api/connections/:id/diagnostics`
+- **Request Body** (optional; at most one of the two members):
+
+| Field | Type | Description |
+| :--- | :--- | :--- |
+| `integrationId` | string | A rule that uses this connection. Its project and issue type (Jira) or workspace (Freshservice; ignored on Freshdesk) scope the checks |
+| `projectKey` | string | Jira connections only: a project key (`^[A-Za-z][A-Za-z0-9_]*$`) |
+
+#### Responses
+
+- **200 OK**, also when checks failed, because each failure is a row:
+
+```json
+{
+  "connectionId": "3c2f0a38-6b1d-4a8e-9a57-0f0b2d6c9e11",
+  "connectionUpdatedAt": "2026-12-23T09:00:00.000Z",
+  "provider": "jira",
+  "apiGateway": false,
+  "context": { "integrationId": null, "integrationName": null, "projectKey": "PROJ", "issueType": null, "workspaceId": null },
+  "startedAt": "2026-12-23T10:00:00.000Z",
+  "finishedAt": "2026-12-23T10:00:02.000Z",
+  "requests": 8,
+  "pausedUntil": null,
+  "checks": [
+    { "id": "auth", "title": "Sign in", "kind": "read", "status": "CONFIRMED", "httpStatus": null,
+      "explanation": "Jira accepted the credentials.", "nextAction": null, "durationMs": 210, "checkedAt": "2026-12-23T10:00:00.210Z" },
+    { "id": "fields", "title": "Field catalogue", "kind": "read", "status": "DENIED", "httpStatus": 403,
+      "explanation": "Access was refused (HTTP 403).", "nextAction": "Give the account access to Jira on this site, then check again",
+      "durationMs": 180, "checkedAt": "2026-12-23T10:00:01.400Z" }
+  ]
+}
+```
+
+`provider` is `jira`, `freshservice` or `freshdesk`. `connectionUpdatedAt` is the connection's `updatedAt` at the time of the run, so a result of an earlier configuration can be dropped. `durationMs` and `checkedAt` are null for a row that sent no request (write rows, the issue type, what a product lacks, skipped steps). Every text is fixed by Sync Hub: no provider text, record content, ticket id or credential is returned.
+
+| `status` | Meaning |
+| :--- | :--- |
+| `CONFIRMED` | The provider answered the read with data the sync can read |
+| `DENIED` | HTTP 401 or 403 (a suspended Freshworks account, 403 `account_suspended`, is named as such), or Jira's 404 for a project (it does not exist, or the account may not browse it). A write row: Jira reports that the permission is missing |
+| `UNSUPPORTED` | The product lacks the operation, the plan lacks the feature (403 `require_feature`), or the site has no such endpoint (404, 405, 410, 501) |
+| `TEMPORARY` | HTTP 429, 408 or 5xx, a timeout or a network error: nothing is known about access |
+| `UNEXPECTED` | Any other answer, or one in a shape the sync cannot read (for example a login page with HTTP 200) |
+| `UNCONFIRMED` | A read cannot prove it: an empty list (the account may see nothing), Freshworks write rights, or Jira write permissions of a scoped token |
+| `NOT_RUN` | Not checked, for the reason in `explanation` |
+
+**Steps**, in this order, one after another:
+
+- **Jira**: `auth`, `project` (with a project) or `projects`, `issueType` (with a rule), `search`, `statuses`, `fields`, `priorities`, `createScreen` (with a rule), `assignableUsers`, `permissions`, then the write rows `write.createIssues`, `write.editIssues`, `write.assignIssues`, `write.transitions`, `write.comments`, `write.attachments`, `write.links`, read from `permissions`. Without a project, `statuses`, `assignableUsers` and `permissions` are `NOT_RUN`.
+- **Freshworks**: `auth`, `tickets`, `conversations` (of the ticket `tickets` listed), `ticketFilter`, `ticketFields`, `agents`, `groups`, `departments`, `workspaces`, `companies`, then `write.tickets`, `write.notes`, `write.tasks`, which are never tried.
+
+**Limits**: at most 14 requests per run, no new request 60 seconds after the start, 10 seconds without data and 5 MiB per request, a request still in flight after those 60 seconds is ended (`TEMPORARY`), one run per connection at a time. After a 401 of the sign-in (a Jira connection without the API gateway, or any Freshworks one), or a temporary failure of the sign-in, the later reads are `NOT_RUN`. On the gateway a 401 does not stop the run, because it also means a missing token scope. A 429 pauses the site as for a sync request, sets `pausedUntil` and ends the run's requests; while a site is paused, a run sends none.
+
+- **400 Bad Request**: an invalid body; `projectKey` for a Freshworks connection (`projectKey applies to Jira connections only`); a rule that uses another connection (`The rule does not use this Jira connection` / `… Freshworks connection`).
+- **404 Not Found**: `{ "error": "Connection not found" }` or `{ "error": "Integration not found" }`
+- **409 Conflict**: the stored configuration of the connection cannot be read (the same `error` as [`/test`](#post-apiconnectionsidtest), before any request); `Integration <id> has invalid configuration`; `Diagnostics of this connection are already running`.
+
+#### Example cURL
+
+```bash
+curl -H "Authorization: Bearer $MANAGEMENT_API_TOKEN" -H 'Content-Type: application/json' \
+  -X POST http://localhost:3000/api/connections/3c2f0a38-6b1d-4a8e-9a57-0f0b2d6c9e11/diagnostics \
+  -d '{ "projectKey": "PROJ" }'
 ```
 
 ---
@@ -3406,7 +3478,7 @@ Downloads every trace that matches the filters as one text file.
 
 The admin audit log: who changed what through the management API or the dashboard, newest first. It is separate from the sync log above (`sync_logs`, the Activity logs): one row per administrative request, in `admin_audit_logs` ([Database](database.md#316-admin_audit_logs)), never purged by retention.
 
-**What is recorded.** Every authenticated mutation request (`POST`, `PUT`, `DELETE`) when it is answered, refused ones included: `outcome` is the HTTP status, so a `400` or `409` is listed next to the successes. A successful [login](#post-apilogin) and a [logout](#post-apilogout) that revoked a session are recorded too. Not recorded: `GET` requests, a failed login, requests the authentication hook refused (`401`, a cookie request without a same-origin `Origin` answered `403`, the `429` lockout), requests that match no route, and the read-only `POST` routes: `/api/connections/:id/test`, `/api/notifications/test`, `/api/notifications/:id/test`, `/api/jira/jql/test`, `/api/integrations/auto-map`, `/api/integrations/:id/preview`, `/api/integrations/preview-draft`, `/api/integrations/routing-check`, `/api/integrations/apply/dry-run` and `/api/migration/dry-run`. One `onResponse` hook writes the row; a failure to write it is logged and never changes the response.
+**What is recorded.** Every authenticated mutation request (`POST`, `PUT`, `DELETE`) when it is answered, refused ones included: `outcome` is the HTTP status, so a `400` or `409` is listed next to the successes. A successful [login](#post-apilogin) and a [logout](#post-apilogout) that revoked a session are recorded too. Not recorded: `GET` requests, a failed login, requests the authentication hook refused (`401`, a cookie request without a same-origin `Origin` answered `403`, the `429` lockout), requests that match no route, and the read-only `POST` routes: `/api/connections/:id/test`, `/api/connections/:id/diagnostics`, `/api/notifications/test`, `/api/notifications/:id/test`, `/api/jira/jql/test`, `/api/integrations/auto-map`, `/api/integrations/:id/preview`, `/api/integrations/preview-draft`, `/api/integrations/routing-check`, `/api/integrations/apply/dry-run` and `/api/migration/dry-run`. One `onResponse` hook writes the row; a failure to write it is logged and never changes the response.
 
 **Actor.** `session:<first 8 hex characters of the session's token hash>` for a dashboard session (the hash SQLite stores, never any part of the cookie; one value per login), `management-token` for a bearer request (every bearer client shares the one token), or `insecure-local` (`ALLOW_INSECURE_LOCAL=true`). Rule [revisions](#get-apiintegrationsidrevisions) record the same string. `ipAddress` is the client address as the server saw it (`req.ip`, which follows `TRUST_PROXY`): informative, not proof.
 
@@ -3867,6 +3939,7 @@ curl -H "Authorization: Bearer $MANAGEMENT_API_TOKEN" -X POST http://localhost:3
 | `PUT` | `/api/connections/:id` | Update a connection (blank secret keeps the stored one); replace the whole configuration of one that cannot be read (secret required) | `{ name?, config, confirmSiteChange? }` | `{ success: true, connection, user? \| agent? }` |
 | `DELETE` | `/api/connections/:id` | Delete a connection (409 while an integration uses it) | None | `{ success: true }` |
 | `POST` | `/api/connections/:id/test` | Re-test stored credentials (409 when they cannot be read) | None | `{ success: true, user? \| agent? }` |
+| `POST` | `/api/connections/:id/diagnostics` | Read-only checks of what a connection can do | `{ integrationId? \| projectKey? }` | `{ provider, context, pausedUntil, checks, … }` |
 | `GET` | `/api/notifications` | List all saved failure alert destinations (masked URLs) | None | `{ notifications: [...] }`, or `{ notifications: [], unreadable: true, error }` while they cannot be read |
 | `GET` | `/api/notifications/:id` | Fetch one saved destination (masked URL) | None | Safe record |
 | `POST` | `/api/notifications` | Create a saved destination | `{ name, enabled, channel, flags }` plus `webhookUrl` or Opsgenie `apiKey` and optional `opsgenieRegion`, `integrationIds`, `includeSystemAlerts`, and `signingSecret` (generic webhook) | Safe record (201) |

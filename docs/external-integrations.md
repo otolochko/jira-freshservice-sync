@@ -89,6 +89,8 @@ Authentication uses HTTP Basic Auth with an Atlassian account email address and 
 | **Attachments** | `POST` | `/rest/api/3/issue/{key}/attachments` | [`addAttachment()`](../src/services/jira/jiraClient.ts) | Uploads binary attachment via multipart form-data |
 | **Attachments** | `GET` | Content URL | [`downloadAttachment()`](../src/services/jira/jiraClient.ts) | Downloads binary attachment payload as an `ArrayBuffer` |
 
+The connection diagnostics (`diagnosticRead()`, `diagnosticSearch()`; [`POST /api/connections/:id/diagnostics`](api-reference.md#post-apiconnectionsiddiagnostics)) read `myself`, `project`, `project/search`, `search/jql`, `project/{key}/statuses`, `field`, `priority`, `createmeta`, `user/assignable/search` and `GET /rest/api/3/mypermissions?projectKey=…&permissions=…`, one request each, ended after 10 seconds without data, at the 60-second deadline of the run or at 5 MiB.
+
 ---
 
 ### Issue CRUD & State Transitions
@@ -256,6 +258,8 @@ Freshworks uses HTTP Basic Authentication where the **API Key** serves as the us
 | **Tasks** | `POST` | `/api/v2/tickets/{id}/tasks` | [`createTask()`](../src/services/freshservice/freshClient.ts) | Creates a child task inside a ticket (Freshservice only; refused before the request on Freshdesk) |
 | **Tasks** | `PUT` | `/api/v2/tickets/{id}/tasks/{taskId}` | [`updateTask()`](../src/services/freshservice/freshClient.ts) | Updates task status or title (Freshservice only) |
 | **Tasks** | `GET` | `/api/v2/tickets/{id}/tasks` | [`getTasks()`](../src/services/freshservice/freshClient.ts) | Retrieves all child tasks linked to a ticket (Freshservice only) |
+
+The connection diagnostics (`diagnosticRead()`) read `agents/me`, one ticket, its conversations, the ticket filter or search with `status:2`, the ticket fields and one entry of each catalogue, one request each, ended after 10 seconds without data, at the 60-second deadline of the run or at 5 MiB.
 
 ---
 

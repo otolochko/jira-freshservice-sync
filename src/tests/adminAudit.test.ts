@@ -69,7 +69,7 @@ test('every non-GET route is either audited or listed as read-only, and both lis
     assert.deepEqual(unlisted, [], 'add the route to AUDITED_ROUTES or READ_ONLY_POSTS in src/services/http/adminAudit.ts');
     const stale = [...Object.keys(AUDITED_ROUTES), ...READ_ONLY_POSTS].filter(route => !mutations.includes(route));
     assert.deepEqual(stale, []);
-    assert.deepEqual([...READ_ONLY_POSTS].sort(), ['POST /connections/:id/test', 'POST /integrations/:id/preview', 'POST /integrations/apply/dry-run',
+    assert.deepEqual([...READ_ONLY_POSTS].sort(), ['POST /connections/:id/diagnostics', 'POST /connections/:id/test', 'POST /integrations/:id/preview', 'POST /integrations/apply/dry-run',
       'POST /integrations/auto-map', 'POST /integrations/preview-draft', 'POST /integrations/routing-check', 'POST /jira/jql/test', 'POST /migration/dry-run', 'POST /notifications/:id/test', 'POST /notifications/test']);
   } finally { await f.close(); }
 });

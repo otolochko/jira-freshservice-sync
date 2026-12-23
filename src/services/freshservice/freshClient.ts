@@ -9,6 +9,9 @@ import { currentTrace } from '../trace/traceContext.js';
 import { assertSiteNotRateLimited, MetadataListCache, type MetadataList } from '../http/metadataList.js';
 
 const MAX_CONVERSATION_PAGES = 100;
+/** How long the provider may be silent in one request of the connection diagnostics, and the largest answer it takes. */
+const DIAGNOSTIC_TIMEOUT_MS = 10_000;
+const DIAGNOSTIC_MAX_BYTES = 5 * 1024 * 1024;
 /** Freshworks list endpoints accept at most 100 per page. */
 const METADATA_PAGE_SIZE = 100;
 /** Catalogues stop at 5,000 entries and say so (`truncated`, Project Pitfalls §33). */
@@ -167,6 +170,15 @@ export class FreshClient {
       return data.errors.map((e: any) => e.message || e).join(', ');
     }
     return err.message || 'Unknown network error';
+  }
+
+  /**
+   * One GET for the connection diagnostics (JFSHD-187), through the paced client. No catch, fallback or cache: the
+   * catalogue methods turn 403/404 into an empty list or swallow a failure, which would hide what the diagnostics must show.
+   */
+  async diagnosticRead(path: string, params?: Record<string, unknown>, signal?: AbortSignal): Promise<unknown> {
+    const res = await this.client.get(path, { params, signal, timeout: DIAGNOSTIC_TIMEOUT_MS, maxContentLength: DIAGNOSTIC_MAX_BYTES });
+    return res.data;
   }
 
   async testConnection(): Promise<{ success: boolean; data?: any; agent?: any; error?: string }> {

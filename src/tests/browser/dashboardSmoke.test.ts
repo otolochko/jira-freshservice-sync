@@ -781,6 +781,75 @@ test('dashboard smoke without a token (ALLOW_INSECURE_LOCAL) over the seeded dat
     }
   });
 
+  await smoke.step(t, 'Connections: Check access opens without a request, runs from the keyboard and fits 390 px', async () => {
+    // The server would ask Jira, so the browser answers, for the configuration the row shows.
+    const listed = await (await fetch(smoke.base + '/api/connections')).json() as { connections: Array<{ id: string; updatedAt: string }> };
+    const jira = listed.connections.find(c => c.id === 'jira-1')!;
+    const at = new Date().toISOString();
+    const step = (id: string, title: string, kind: 'read' | 'write', status: string, nextAction: string | null) => ({
+      id, title, kind, status, httpStatus: null, explanation: `${title}: answer-of-the-step-without-a-place-to-break-the-line-${id}`,
+      nextAction, durationMs: kind === 'read' ? 1400 : null, checkedAt: kind === 'read' ? at : null });
+    const sent: unknown[] = [];
+    const answer = (url: URL) => url.pathname === '/api/connections/jira-1/diagnostics';
+    const override = async (route: Route) => {
+      sent.push(route.request().postDataJSON());
+      await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({
+        connectionId: 'jira-1', connectionUpdatedAt: jira.updatedAt, provider: 'jira', apiGateway: false,
+        context: { integrationId: 'rule-1', integrationName: 'Service desk incidents', projectKey: 'SD', issueType: 'Task', workspaceId: null },
+        startedAt: at, finishedAt: at, requests: 2, pausedUntil: at,
+        checks: [step('auth', 'Sign-in', 'read', 'CONFIRMED', null), step('project', 'Project SD', 'read', 'DENIED', 'Give the account access to the project'),
+          step('write.comments', 'Add comments', 'write', 'UNCONFIRMED', null)] }) });
+    };
+    await smoke.context.route(answer, override);
+    try {
+      await d.gotoTab('Connections', 'Smoke Freshservice');
+      const card = main.getByRole('listitem').filter({ has: page.getByRole('heading', { name: exactName('Smoke Jira') }) });
+      const toggle = card.getByRole('button', { name: 'Check access of connection Smoke Jira' });
+      const submit = card.getByRole('button', { name: exactName('Run checks') });
+      await toggle.focus();
+      await page.keyboard.press('Enter');
+      await card.getByText('Only reads. Nothing is created or changed in Jira.').waitFor();
+      assert.equal(await toggle.getAttribute('aria-expanded'), 'true');
+      assert.equal(await card.getByLabel('Check for').inputValue(), 'rule:rule-1');
+      assert.equal(sent.length, 0, 'opening sends nothing');
+
+      // Edit and Delete, the scope, then Run checks.
+      for (let i = 0; i < 4; i++) await page.keyboard.press('Tab');
+      assert.ok(await submit.evaluate(el => el === el.ownerDocument.activeElement), 'Run checks is reached by keyboard');
+      await smoke.userAction([], async () => {
+        await page.keyboard.press('Enter');
+        await card.getByRole('status').getByText('1 confirmed, 1 access denied, 1 not confirmed').waitFor();
+      });
+      assert.deepEqual([...sent], [{ integrationId: 'rule-1' }]);
+      assert.ok(await submit.evaluate(el => el === el.ownerDocument.activeElement), 'the focus stays on Run checks');
+      await card.getByRole('status').getByText(/The site is rate limited until .*; the remaining checks did not run/).waitFor();
+      const reads = card.getByRole('list', { name: 'Reads' }).getByRole('listitem');
+      const writes = card.getByRole('list', { name: 'Write rights' }).getByRole('listitem');
+      assert.equal(await reads.count(), 2);
+      assert.equal(await writes.count(), 1);
+      await reads.nth(1).getByText('Access denied').waitFor();
+      await reads.nth(1).getByText('Give the account access to the project').waitFor();
+      await reads.nth(1).getByText(/^1\.4 s · /).waitFor();
+      await writes.first().getByText('Not confirmed').waitFor();
+      await card.getByText('Nothing was written to test these').waitFor();
+
+      await page.setViewportSize({ width: 390, height: 844 });
+      try {
+        await smoke.settle();
+        const overflow = await page.locator('html').evaluate(el => el.scrollWidth - el.clientWidth);
+        assert.ok(overflow <= 0, `the page scrolls sideways by ${overflow}px at 390 px`);
+        const inCard = await card.evaluate(el => Math.max(...[el, ...Array.from(el.querySelectorAll('div, li, form'))].map(node => node.scrollWidth - node.clientWidth)));
+        assert.ok(inCard <= 1, `the connection card overflows by ${inCard}px at 390 px`);
+      } finally {
+        await page.setViewportSize({ width: 1280, height: 900 });
+      }
+      await toggle.click();
+      await submit.waitFor({ state: 'hidden' });
+    } finally {
+      await smoke.context.unroute(answer, override);
+    }
+  });
+
   await smoke.step(t, 'Sync rules map: lines, selection, shared nodes, keyboard, zoom, table, filters shared with the list, and no request of its own', async () => {
     const view = main.getByRole('radiogroup', { name: 'Sync rules view' });
     const map = main.locator('section[aria-labelledby="topology-heading"]');

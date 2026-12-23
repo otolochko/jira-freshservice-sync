@@ -50,6 +50,7 @@ import type { TraceRecordContextDeps } from '../services/trace/traceRecordContex
 import { appVersion } from '../services/health/appVersion.js';
 import { previewRule } from '../services/sync/rulePreview.js';
 import { checkRouting, RoutingCheckError } from '../services/sync/routingCheck.js';
+import { ConnectionDiagnosticsError, diagnoseConnection, type ConnectionDiagnosticsInput } from '../services/health/connectionDiagnostics.js';
 import { templatePlaceholders } from '../services/sync/textTemplate.js';
 import { buildHealthReport } from '../services/health/healthReport.js';
 import { inboxDetails, inboxDetailsWithJobGroups, inboxJobGroupPage, inboxSummary, type InboxErrorHandler } from '../services/health/inbox.js';
@@ -381,6 +382,8 @@ const previewTargetSchema = z.object({ jiraKey: text.regex(/^[A-Z][A-Z0-9_]*-\d+
 const onePreviewTarget = (value: z.infer<typeof previewTargetSchema>) => (value.jiraKey !== undefined) !== (value.freshTicketId !== undefined);
 
 const bodySchemas: Record<string, z.ZodTypeAny> = {
+  '/connections/:id/diagnostics': z.object({ integrationId: text.optional(), projectKey: text.regex(/^[A-Za-z][A-Za-z0-9_]*$/).optional() }).strict()
+    .refine(value => !(value.integrationId && value.projectKey), 'Provide at most one of integrationId or projectKey').optional(),
   '/connections': z.discriminatedUnion('type', [
     z.object({ type: z.literal('jira'), name: connectionName, config: z.object({ ...jiraConfigFields, apiToken: text }) }),
     z.object({ type: z.literal('fresh'), name: connectionName, config: z.object({ ...freshConfigFields, apiKey: text }).superRefine(platformMatchesDomain) })
@@ -1134,6 +1137,17 @@ export async function apiRoutes(
     const verified = await verifyConnection(existing.type, existing.config, req.log);
     if (!verified.ok) return reply.code(400).send({ error: verified.error });
     return { success: true, user: verified.user, agent: verified.agent };
+  });
+
+  // Read-only checks of what the connection can do (JFSHD-187); a failed check is a row of the 200 answer.
+  fastify.post<{ Params: { id: string } }>('/connections/:id/diagnostics', async (req, reply) => {
+    try {
+      return await diagnoseConnection({ db, syncEngine, rateLimitPause: opts.rateLimitPause, now }, req.params.id,
+        (req.body ?? {}) as ConnectionDiagnosticsInput);
+    } catch (error) {
+      if (error instanceof ConnectionDiagnosticsError) return reply.code(error.statusCode).send({ error: error.message });
+      throw error;
+    }
   });
 
   // --- Settings: Alert Notifications (Slack / Teams / Discord / Opsgenie / Webhook) ---
