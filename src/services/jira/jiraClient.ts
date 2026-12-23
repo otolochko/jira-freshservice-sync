@@ -54,6 +54,9 @@ function readFailure(error: any): string {
   return typeof code === 'string' && code ? code : 'error';
 }
 
+/** Queries one `POST /rest/api/3/jql/match` takes: Jira Cloud answers more with HTTP 400 `Too many JQL queries` (seen 2026-12-23). */
+export const JQL_MATCH_MAX = 10;
+
 export class JiraClient {
   private client: AxiosInstance;
   private config: JiraConfig;
@@ -476,14 +479,24 @@ export class JiraClient {
   /** Evaluate the configured JQL on Jira, without approximating its syntax locally. */
   async matchesIssueJql(issueIdOrKey: string, jql: string): Promise<boolean> {
     const issue = await this.getIssue(issueIdOrKey);
-    const issueId = Number(issue.id);
+    const [matched] = await this.matchIssueJqls(issue.id, [jql]);
+    if (matched instanceof Error) throw matched;
+    return matched;
+  }
+
+  /**
+   * Evaluates up to {@link JQL_MATCH_MAX} queries on one issue, given by its id, in one request. Answers in the order of
+   * `jqls`: whether the issue matches, or the error of that query alone.
+   */
+  async matchIssueJqls(id: string | number | undefined, jqls: string[]): Promise<Array<boolean | Error>> {
+    const issueId = Number(id);
     if (!Number.isSafeInteger(issueId) || issueId <= 0) throw new Error('Invalid Jira issue ID');
-    const res = await this.client.post('/rest/api/3/jql/match', { issueIds: [issueId], jqls: [jql] });
-    const match = res.data.matches?.[0];
-    if (!match || match.errors?.length) {
-      throw new Error(`JQL evaluation failed: ${match?.errors?.join(', ') || 'missing result'}`);
-    }
-    return (match.matchedIssues || []).some((id: number | string) => String(id) === String(issueId));
+    const res = await this.client.post('/rest/api/3/jql/match', { issueIds: [issueId], jqls });
+    return jqls.map((_jql, index) => {
+      const match = res.data.matches?.[index];
+      if (!match || match.errors?.length) return new Error(`JQL evaluation failed: ${match?.errors?.join(', ') || 'missing result'}`);
+      return (match.matchedIssues || []).some((matchedId: number | string) => String(matchedId) === String(issueId));
+    });
   }
 
   /**

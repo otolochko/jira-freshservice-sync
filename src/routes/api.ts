@@ -2095,7 +2095,7 @@ export async function apiRoutes(
       return await checkRouting({ db, syncEngine, rateLimitPause: opts.rateLimitPause, now: new Date(now()) },
         { ...target, ...(rule && { draft: { rule, saved: Boolean(existing) } }) });
     } catch (error) {
-      if (error instanceof RoutingCheckError) return reply.code(error.statusCode).send({ error: error.message });
+      if (error instanceof RoutingCheckError) return reply.code(error.statusCode).send({ error: error.message, ...(error.pausedUntil && { pausedUntil: error.pausedUntil }) });
       throw error;
     }
   });

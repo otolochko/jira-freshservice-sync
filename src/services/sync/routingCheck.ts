@@ -3,11 +3,11 @@ import { maintenanceState } from '../../db/maintenance.js';
 import type { FreshTicket, IntegrationRule, JiraIssue, RoutingCheckResult, RoutingCheckRule, RoutingCheckStep, RoutingHolder, RoutingOutcome, SyncLink } from '../../types/index.js';
 import type { FreshClient } from '../freshservice/freshClient.js';
 import { adfToHtml } from '../jira/adfHelper.js';
-import type { JiraClient } from '../jira/jiraClient.js';
+import { JQL_MATCH_MAX, type JiraClient } from '../jira/jiraClient.js';
 import { classifySyncError } from '../queue/errorClassifier.js';
 import { rateLimitedConnectionIds, ruleConnectionProblem } from '../queue/queueGates.js';
-import type { RateLimitPause } from '../queue/rateLimitPause.js';
-import { guardPendingCreationTarget } from './creationRecovery.js';
+import { applyRateLimit, rateLimitedConnections, type RateLimitPause } from '../queue/rateLimitPause.js';
+import { awaitsCreationRecoveryReview, guardPendingCreationTarget } from './creationRecovery.js';
 import { freshRoutingMismatch } from './freshRouting.js';
 import { sameSiteSkipReason } from './handlerSteps.js';
 import { jiraRoutingMismatch } from './jiraRouting.js';
@@ -18,7 +18,7 @@ import { explainTriggerFilters, matchesTriggerFilters, resolveActiveTriggerFilte
 
 /** A routing check that cannot start: the record or its connection cannot be used. */
 export class RoutingCheckError extends Error {
-  constructor(readonly statusCode: 400 | 404 | 409 | 500, message: string) {
+  constructor(readonly statusCode: 400 | 404 | 409 | 500, message: string, /** End of the site's rate-limit pause (ISO). */ readonly pausedUntil?: string) {
     super(message);
     this.name = 'RoutingCheckError';
   }
@@ -46,14 +46,33 @@ type Reading =
 
 const OUTCOME_ORDER: RoutingOutcome[] = ['LINKED', 'CREATING', 'MATCH', 'HELD', 'EXCLUDED', 'UNKNOWN', 'NO_MATCH'];
 
+/** Refuses to ask a site that is paused or held for its rate limit: pacing never waits that out (Project Pitfalls §20). */
+function assertNotPaused(pause: RateLimitPause | undefined, connectionId: string, product: 'Jira' | 'Freshworks'): void {
+  if (!pause || pause.remainingMs(connectionId) === 0) return;
+  const until = new Date(pause.until(connectionId)).toISOString();
+  throw new RoutingCheckError(409, `The ${product} site is rate limited until ${until}, so it was not asked; check again after that`, until);
+}
+
+/** The sanitized text of a provider error. A 429 also pauses the site and parks its jobs, as for a sync request (Project Pitfalls §20). */
+function providerFailure({ db, rateLimitPause }: RoutingCheckDeps, connectionId: string, error: unknown): string {
+  if (error instanceof RoutingCheckError) return error.message;
+  const classified = classifySyncError(error);
+  if (classified.category === 'RATE_LIMIT' && rateLimitPause) {
+    applyRateLimit(rateLimitPause, db, rateLimitedConnections(error, [connectionId]), classified.retryDelaySec ?? 60);
+  }
+  return classified.sanitizedMessage;
+}
+
 /** Reads the record through one connection; throws a RoutingCheckError with a sanitized text. */
-async function readRecord({ db, syncEngine }: RoutingCheckDeps, connectionId: string, jiraKey: string | undefined, freshTicketId: number | undefined): Promise<Reading> {
+async function readRecord(deps: RoutingCheckDeps, connectionId: string, jiraKey: string | undefined, freshTicketId: number | undefined): Promise<Reading> {
+  const { db, syncEngine, rateLimitPause } = deps;
   const notFound = jiraKey ? `Jira issue ${jiraKey} not found` : `Freshworks ticket ${freshTicketId} not found`;
   try {
     if (jiraKey) {
       const config = db.getJiraConnectionConfig(connectionId);
       if (!config) throw new RoutingCheckError(400, 'connectionId does not refer to a Jira connection');
       const client = syncEngine.jiraClientFor(connectionId, config);
+      assertNotPaused(rateLimitPause, connectionId, 'Jira');
       const issue = await client.getIssue(jiraKey);
       if (!issue?.fields) throw new RoutingCheckError(500, `Jira issue ${jiraKey} has no fields`);
       return { provider: 'JIRA', id: issue.key ?? jiraKey, issueId: issue.id ? String(issue.id) : undefined, title: issue.fields.summary || '', data: { ...issue, fields: issue.fields }, client };
@@ -61,6 +80,7 @@ async function readRecord({ db, syncEngine }: RoutingCheckDeps, connectionId: st
     const config = db.getFreshConnectionConfig(connectionId);
     if (!config) throw new RoutingCheckError(400, 'connectionId does not refer to a Freshworks connection');
     const client = syncEngine.freshClientFor(connectionId, config);
+    assertNotPaused(rateLimitPause, connectionId, 'Freshworks');
     const ticket = await client.getTicket(freshTicketId!);
     if (Number(ticket?.id) !== freshTicketId || ticket.deleted === true) throw new RoutingCheckError(404, notFound);
     return { provider: 'FRESH', id: String(ticket.id), title: ticket.subject || '', data: ticket, client };
@@ -68,7 +88,7 @@ async function readRecord({ db, syncEngine }: RoutingCheckDeps, connectionId: st
     if (error instanceof RoutingCheckError) throw error;
     if (error instanceof ConnectionUnreadableError) throw new RoutingCheckError(409, error.message);
     if (error?.response?.status === 404) throw new RoutingCheckError(404, notFound);
-    throw new RoutingCheckError(500, classifySyncError(error).sanitizedMessage);
+    throw new RoutingCheckError(500, providerFailure(deps, connectionId, error));
   }
 }
 
@@ -88,7 +108,8 @@ const jiraScope = (rule: IntegrationRule): string => `project ${rule.jiraProject
 
 /**
  * Checks one record against every rule on its site, and optionally against an unsaved draft (JFSHD-168). Strictly
- * read-only: no database write, no lock, no job and no remote write (`jql/match` is a query). Each decision is the
+ * read-only: no lock, no job, no log and no remote write (`jql/match` is a query); the one local effect is that of any
+ * HTTP 429, the pause of its site. A paused site is not asked. Each decision is the
  * handlers' own function (Project Pitfalls §10); a rule is checked with the record as its own connection returns it, so
  * an access problem of one connection leaves the other rules' results alone.
  */
@@ -171,7 +192,7 @@ export async function checkRouting(deps: RoutingCheckDeps, input: RoutingCheckIn
   /** Freshservice only: polling of a rule without a workspace lists the primary one (Project Pitfalls §45). */
   const discoveryStep = async (rule: IntegrationRule, reading: Reading): Promise<RoutingCheckStep | null> => {
     if (reading.provider !== 'FRESH' || rule.freshWorkspaceId || !reading.data.workspace_id) return null;
-    const workspaces = await reading.client.getWorkspaces().catch(() => null);
+    const workspaces = await reading.client.getWorkspaces().catch((error: unknown) => { providerFailure(deps, sourceIdOf(rule), error); return null; });
     const primary = workspaces?.items.find(workspace => workspace?.primary === true);
     // The conditions match all the same, so this open question does not hide an overlap (see the outcome).
     if (!primary) {
@@ -183,11 +204,17 @@ export async function checkRouting(deps: RoutingCheckDeps, input: RoutingCheckIn
       text: `The rule names no workspace, so polling lists only the primary one (${primary.name ?? primary.id}); this ticket is in workspace ${reading.data.workspace_id}. Only a manual sync would take it` };
   };
 
-  const checkSteps = async (rule: IntegrationRule, reading: Reading, linked: boolean): Promise<RoutingCheckStep[]> => {
+  /** Every check of a rule but its JQL, which is asked for all rules of a connection together (`jql`: still to ask). */
+  const checkSteps = async (rule: IntegrationRule, reading: Reading, ownLink: SyncLink | null): Promise<{ steps: RoutingCheckStep[]; jql?: string }> => {
     const steps: RoutingCheckStep[] = [];
+    const linked = Boolean(ownLink);
+    // The handlers' completesRecoveredCreation: the record passed the filters when its creation was sent (JFSHD-98).
+    const completesCreation = ownLink?.metadata?.pendingCreationRecovery === intentDirection && !awaitsCreationRecoveryReview(db, ownLink, ownLink.freshConnectionId ?? '');
+    const notApplied = (check: 'FILTERS' | 'JQL', what: string) => steps.push({ check, result: 'NOT_RUN',
+      text: `${what} not applied: the next run completes the creation of this pair, whatever the record looks like now` });
     const { data } = reading;
     if (reading.provider === 'JIRA' && reading.data.fields.issuetype?.subtask === true && reading.data.fields.parent?.key) {
-      return [{ check: 'ROUTING', result: 'FAILED', text: `Sub-tasks follow the pair of their parent and are never routed on their own; check ${reading.data.fields.parent.key} instead` }];
+      return { steps: [{ check: 'ROUTING', result: 'FAILED', text: `Sub-tasks follow the pair of their parent and are never routed on their own; check ${reading.data.fields.parent.key} instead` }] };
     }
     if (linked) {
       const against = rule.direction === (isJira ? 'FRESH_TO_JIRA' : 'JIRA_TO_FRESH');
@@ -202,7 +229,8 @@ export async function checkRouting(deps: RoutingCheckDeps, input: RoutingCheckIn
       if (discovery) steps.push(discovery);
     }
     const active = resolveActiveTriggerFilters(rule.triggerFilters?.[isJira ? 'jiraFilters' : 'freshFilters'], linked);
-    if (active.length > 0) {
+    if (active.length > 0 && completesCreation) notApplied('FILTERS', 'Trigger filters');
+    else if (active.length > 0) {
       const matched = matchesTriggerFilters(data, active, rule, linked);
       steps.push({ check: 'FILTERS', result: matched ? 'PASSED' : 'FAILED',
         text: `${matched ? 'Matches' : 'Does not match'} the trigger filters for ${linked ? 'synced' : 'new'} records`,
@@ -210,21 +238,43 @@ export async function checkRouting(deps: RoutingCheckDeps, input: RoutingCheckIn
     }
     if (reading.provider === 'JIRA' && rule.filterJiraJql) {
       const jql = rule.filterJiraJql;
-      if (steps.some(step => step.result === 'FAILED')) {
+      if (completesCreation) notApplied('JQL', 'JQL filter');
+      else if (steps.some(step => step.result === 'FAILED')) {
         steps.push({ check: 'JQL', result: 'NOT_RUN', text: `Not checked, the record is already rejected: ${jql}` });
-      } else {
-        try {
-          const matched = await reading.client.matchesIssueJql(reading.id, jql);
-          steps.push({ check: 'JQL', result: matched ? 'PASSED' : 'FAILED', text: matched ? `Matches the JQL filter: ${jql}`
-            // Seen live (2026-12-23): Jira Cloud answers jql/match for an unknown field or a syntax error with no match and no error.
-            : `Does not match the JQL filter, or the JQL is not valid (Jira answers both alike; the rule editor's JQL test tells them apart): ${jql}` });
-        } catch (error) {
-          steps.push({ check: 'JQL', result: 'UNKNOWN', text: `The JQL filter could not be checked: ${classifySyncError(error).sanitizedMessage}` });
-        }
-      }
+      } else return { steps, jql };
     }
-    return steps;
+    return { steps };
   };
+
+  /** The answers of one connection's JQL filters, each query once and as few requests as Jira allows; an error is the text of a failure. */
+  const askJql = async (connectionId: string, jqls: string[]): Promise<Map<string, boolean | string>> => {
+    const answers = new Map<string, boolean | string>();
+    const reading = await readingOf(connectionId);
+    if (reading instanceof RoutingCheckError || reading.provider !== 'JIRA') return answers;
+    const ask = async (batch: string[]): Promise<void> => {
+      try {
+        assertNotPaused(rateLimitPause, connectionId, 'Jira');
+        const matched = await reading.client.matchIssueJqls(reading.issueId, batch);
+        batch.forEach((jql, index) => {
+          const answer = matched[index];
+          answers.set(jql, answer instanceof Error ? classifySyncError(answer).sanitizedMessage : answer);
+        });
+      } catch (error: any) {
+        // Jira refused the request as a whole: asked one by one, a bad query of one rule leaves the others' answers alone.
+        if (error?.response?.status === 400 && batch.length > 1) for (const jql of batch) await ask([jql]);
+        else for (const jql of batch) answers.set(jql, providerFailure(deps, connectionId, error));
+      }
+    };
+    const distinct = [...new Set(jqls)];
+    for (let start = 0; start < distinct.length; start += JQL_MATCH_MAX) await ask(distinct.slice(start, start + JQL_MATCH_MAX));
+    return answers;
+  };
+
+  const jqlStep = (jql: string, answer: boolean | string | undefined): RoutingCheckStep => typeof answer !== 'boolean'
+    ? { check: 'JQL', result: 'UNKNOWN', text: `The JQL filter could not be checked: ${answer}` }
+    : { check: 'JQL', result: answer ? 'PASSED' : 'FAILED', text: answer ? `Matches the JQL filter: ${jql}`
+      // Seen live (2026-12-23): Jira Cloud answers jql/match for an unknown field or a syntax error with no match and no error.
+      : `Does not match the JQL filter, or the JQL is not valid (Jira answers both alike; the rule editor's JQL test tells them apart): ${jql}` };
 
   const blockersOf = (rule: IntegrationRule): string[] => {
     const connectionProblem = ruleConnectionProblem({ getClients: () => rule.jiraConnectionId && rule.freshConnectionId
@@ -240,19 +290,23 @@ export async function checkRouting(deps: RoutingCheckDeps, input: RoutingCheckIn
   /** What is not settled about a rule's own pair; null when nothing is. */
   const pairNote = (connectionId: string, link: SyncLink): string | null => {
     if (unknownSites.has(connectionId)) return `Connection '${connectionRef(connectionId).name}' cannot be read, so it counts as the same site; the pair may belong to a record of another site`;
-    if (link.metadata?.creationRecoveryNeedsReview) return 'The creation of this pair was recovered and waits for operator review; its fields sync only after a manual resume';
+    if (awaitsCreationRecoveryReview(db, link, link.freshConnectionId ?? '')) return 'The creation of this pair was recovered and waits for operator review; its fields sync only after a manual resume';
     return link.metadata?.pendingCreationRecovery ? 'The creation of this pair is not complete yet; the rule finishes it first' : null;
   };
 
-  const checkRule = async (rule: IntegrationRule): Promise<RoutingCheckRule> => {
+  const startRule = async (rule: IntegrationRule) => {
     const connectionId = sourceIdOf(rule);
     const reading = await readingOf(connectionId);
+    const link = linkOf(connectionId);
+    const checks: { steps: RoutingCheckStep[]; jql?: string } = reading instanceof RoutingCheckError
+      ? { steps: [{ check: 'READ', result: 'UNKNOWN', text: `Connection '${connectionRef(connectionId).name}' cannot read this record: ${reading.message}` }] }
+      : await checkSteps(rule, reading, link?.integrationId === rule.id ? link : null);
+    return { rule, connectionId, reading, ...checks };
+  };
+
+  /** The row of a rule. Runs after every provider call and without an await, so all rows see the same links and intents. */
+  const finishRule = ({ rule, connectionId, reading, steps }: Awaited<ReturnType<typeof startRule>>): RoutingCheckRule => {
     const isDraft = rule === draft?.rule;
-    const linked = linkOf(connectionId)?.integrationId === rule.id;
-    const steps: RoutingCheckStep[] = reading instanceof RoutingCheckError
-      ? [{ check: 'READ', result: 'UNKNOWN', text: `Connection '${connectionRef(connectionId).name}' cannot read this record: ${reading.message}` }]
-      : await checkSteps(rule, reading, linked);
-    // Read after the provider calls, so a pair linked meanwhile shows.
     const link = linkOf(connectionId);
     const hold = reading instanceof RoutingCheckError || link?.integrationId === rule.id ? null : holdOf(rule, connectionId, reading, link);
     const outcome: RoutingOutcome = link?.integrationId === rule.id ? 'LINKED'
@@ -284,14 +338,24 @@ export async function checkRouting(deps: RoutingCheckDeps, input: RoutingCheckIn
   });
 
   /** A rule whose stored configuration cannot be parsed: its connections are plain columns, so it is known to be on this site. */
-  const invalidRows = siteIds.flatMap(connectionId => db.getIntegrationsUsingConnection(connectionId).flatMap(({ id }): RoutingCheckRule[] => {
+  const invalidRows = () => siteIds.flatMap(connectionId => db.getIntegrationsUsingConnection(connectionId).flatMap(({ id }): RoutingCheckRule[] => {
     const row = invalid.find(rule => rule.id === id && rule.id !== draft?.rule.id);
     return row ? [{ integrationId: id, name: row.name, draft: false, enabled: row.enabled, direction: null, connection: connectionRef(connectionId), target: null,
       ...uncheckedOutcome(connectionId, id),
       steps: [{ check: 'READ', result: 'UNKNOWN', text: 'The stored configuration of this rule cannot be read' }], blockers: [] }] : [];
   }));
 
-  const results = [...await Promise.all(relevant.map(rule => checkRule(rule).catch(() => uncheckedRule(rule)))), ...invalidRows].sort((a, b) =>
+  const started = await Promise.all(relevant.map(rule => startRule(rule).catch(() => null)));
+  for (const connectionId of siteIds) {
+    const asking = started.filter(item => item !== null).filter(item => item.connectionId === connectionId && item.jql !== undefined);
+    if (!asking.length) continue;
+    const answers = await askJql(connectionId, asking.map(item => item.jql!));
+    for (const item of asking) item.steps.push(jqlStep(item.jql!, answers.get(item.jql!)));
+  }
+  const checked = started.map((item, index) => {
+    try { return item ? finishRule(item) : uncheckedRule(relevant[index]); } catch { return uncheckedRule(relevant[index]); }
+  });
+  const results = [...checked, ...invalidRows()].sort((a, b) =>
     OUTCOME_ORDER.indexOf(a.outcome) - OUTCOME_ORDER.indexOf(b.outcome) || Number(b.enabled) - Number(a.enabled) ||
     a.name.localeCompare(b.name) || String(a.integrationId).localeCompare(String(b.integrationId)));
 

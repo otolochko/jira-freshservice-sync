@@ -61,7 +61,7 @@ async function fixture(t: TestContext) {
 
   // Clients by connection, read-only: any method outside the reads is a write, recorded and thrown.
   const reads: { jira: Reads; fresh: Reads } = {
-    jira: { getIssue: async () => structuredClone(issue), matchesIssueJql: async () => true },
+    jira: { getIssue: async () => structuredClone(issue), matchIssueJqls: async (_id: string, jqls: string[]) => jqls.map(() => true) },
     fresh: { getTicket: async () => structuredClone(ticket), getWorkspaces: async () => ({ items: [], truncated: false }) }
   };
   const writes: string[] = [];
@@ -220,6 +220,14 @@ test('a record that cannot be read ends the check: 404, 409 or 500', async t => 
   f.reads.fresh.getTicket = async () => ({ ...ticket, deleted: true });
   await answer(fresh, 404, 'Freshworks ticket 42 not found');
   assert.deepEqual(allRows(f.db), before);
+
+  f.rateLimitPause.pause(ids.jiraConnectionId, 600);
+  const calls = f.asked.length;
+  const paused = await f.post(jira);
+  assert.equal(paused.statusCode, 409, paused.body);
+  assert.match(paused.json().error, /^The Jira site is rate limited until /);
+  assert.ok(Date.parse(paused.json().pausedUntil) > Date.now());
+  assert.equal(f.asked.length, calls, 'a paused site is not asked');
 
   (f.db as any).db.prepare("UPDATE connections SET config = 'SECRET-TOKEN-123' WHERE id = ?").run(ids.jiraConnectionId);
   const asked = f.asked.length;

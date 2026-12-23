@@ -1060,6 +1060,14 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
   mirrored, so the save's link-identity logic has one home; save first, then preview. A rule with links cannot
   move an assigned connection anyway (409), so the legacy case only arises when a rule gets its first connections.
 
+- **Rule (requests of the routing check):** the record is read once per connection, and the JQL of all rules on a
+  connection goes to `matchIssueJqls` in batches of `JQL_MATCH_MAX` (10; Jira Cloud answers 50 with HTTP 400 `Too many
+  JQL queries`). A site paused or held for its rate limit is not asked, and a 429 goes through `applyRateLimit` (§20).
+  Never call `matchesIssueJql` per rule: it reads the issue again each time and spends the limit the sync needs.
+  - **Check:** `src/tests/routingCheck.test.ts` (30 JQL rules: one read, three requests; a pause and each kind of 429).
+- **Rule (recovered creations in the routing check):** `awaitsCreationRecoveryReview` is the read-only half of
+  `needsCreationRecoveryReview`; the check uses it to leave out the filters where `completesRecoveredCreation` does.
+  - **Check:** `src/tests/recoveryFollowupFilters.test.ts` (the check, then the real follow-up run).
 - **Known remainder (invalid JQL):** Jira Cloud answers `POST /rest/api/3/jql/match` for an unknown field, a syntax error
   or an unknown project with HTTP 200, no match and an empty `errors` list (seen on 2026-12-23). `matchesIssueJql`
   therefore reads a JQL that is not valid as "does not match", and a rule with one skips every issue. The routing check

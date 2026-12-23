@@ -53,7 +53,7 @@ function setup(t: TestContext) {
     issue: jiraIssue(),
     ticket: freshTicket()
   };
-  const defaultJira: Reads = { getIssue: async () => structuredClone(reads.issue), matchesIssueJql: async () => true };
+  const defaultJira: Reads = { getIssue: async () => structuredClone(reads.issue), matchIssueJqls: async (_id: string, jqls: string[]) => jqls.map(() => true) };
   const defaultFresh: Reads = { getTicket: async () => structuredClone(reads.ticket), getWorkspaces: async () => ({ items: [], truncated: false }) };
   const client = (connectionId: string, methods: Reads): any => new Proxy({}, {
     get: (_target, prop) => {
@@ -238,10 +238,8 @@ test('routing check redacts the values of a field mapped to a credential-named f
 
 test('routing check asks Jira for the JQL filter only when the other checks pass; an error leaves only its rule unknown', async t => {
   const s = setup(t);
-  s.reads.jira[JIRA] = { matchesIssueJql: async (_key: string, jql: string) => {
-    if (jql === 'boom') throw new Error('JQL evaluation failed: bad field');
-    return jql === 'yes';
-  } };
+  s.reads.jira[JIRA] = { matchIssueJqls: async (_id: string, jqls: string[]) => jqls.map(jql =>
+    jql === 'boom' ? new Error('JQL evaluation failed: bad field') : jql === 'yes') };
   s.save('match', { filterJiraJql: 'yes' });
   s.save('no-match', { filterJiraJql: 'nope' });
   s.save('error', { filterJiraJql: 'boom' });
@@ -259,9 +257,91 @@ test('routing check asks Jira for the JQL filter only when the other checks pass
   assert.match(jql('error').text, /^The JQL filter could not be checked: .*bad field/);
   assert.deepEqual(jql('rejected'), { check: 'JQL', result: 'NOT_RUN', text: 'Not checked, the record is already rejected: never-routing' });
   assert.deepEqual(jql('filtered'), { check: 'JQL', result: 'NOT_RUN', text: 'Not checked, the record is already rejected: never-filtered' });
-  assert.deepEqual(s.calls.filter(call => call.includes('matchesIssueJql')).sort(),
-    ['boom', 'nope', 'yes'].map(query => `${JIRA} matchesIssueJql P-1 ${query}`));
+  const [asked, ...more] = s.calls.filter(call => call.includes('matchIssueJqls'));
+  assert.deepEqual([asked.split(' ')[2], asked.split(' ')[3].split(',').sort(), more], ['10', ['boom', 'nope', 'yes'], []], 'one request, by the issue id');
   assert.equal(result.overlap, false);
+});
+
+test('many JQL rules share one read of the issue and as few JQL requests as Jira allows', async t => {
+  const s = setup(t);
+  for (let i = 0; i < 30; i++) s.save(`r${i}`, { filterJiraJql: `labels = l${i % 25}` });
+  const batches: number[] = [];
+  s.reads.jira[JIRA] = { matchIssueJqls: async (_id: string, jqls: string[]) => {
+    batches.push(jqls.length);
+    return jqls.map(jql => jql !== 'labels = l3');
+  } };
+  const result = await s.check({ jiraKey: 'P-1' });
+  assert.equal(s.calls.filter(call => call.includes('getIssue')).length, 1);
+  assert.deepEqual(batches, [10, 10, 5], 'each query once, ten at a time');
+  assert.deepEqual(result.rules.filter(rule => rule.outcome === 'NO_MATCH').map(rule => rule.integrationId).sort(), ['r28', 'r3'], 'each rule gets the answer of its own query');
+  assert.equal(result.rules.filter(rule => rule.outcome === 'MATCH').length, 28);
+});
+
+test('a JQL request Jira refuses as a whole is asked query by query, so one rule does not hide the others', async t => {
+  const s = setup(t);
+  s.save('good', { filterJiraJql: 'good' });
+  s.save('bad', { filterJiraJql: 'bad' });
+  s.reads.jira[JIRA] = { matchIssueJqls: async (_id: string, jqls: string[]) => {
+    if (jqls.includes('bad')) throw httpError(400);
+    return jqls.map(() => true);
+  } };
+  assert.deepEqual(verdict(await s.check({ jiraKey: 'P-1' })), [['good', 'MATCH', true], ['bad', 'UNKNOWN', true]]);
+});
+
+test('a site that is rate limited is not asked, and a 429 of the check pauses it and parks its jobs', async t => {
+  await t.test('paused before the check', async t => {
+    for (const input of [{ jiraKey: 'P-1' }, { freshTicketId: 42 }]) {
+      const s = setup(t);
+      s.save('rule');
+      s.rateLimitPause.pause(input.jiraKey ? JIRA : FRESH, 60);
+      await assert.rejects(s.check(input), (error: any) => error.statusCode === 409 && Date.parse(error.pausedUntil) > Date.now()
+        && /^The (Jira|Freshworks) site is rate limited until .+, so it was not asked/.test(error.message));
+      assert.deepEqual(s.calls, []);
+    }
+  });
+
+  const limited = () => Object.assign(new Error('HTTP 429'), { response: { status: 429, headers: { 'retry-after': '120' } } });
+  const queued = (s: ReturnType<typeof setup>) => {
+    s.db.pushQueueJob({ id: 'job', type: 'POLL_SYNC', payload: { integrationId: 'r0', direction: 'JIRA_TO_FRESH', jiraKey: 'P-9' }, maxAttempts: 5 });
+    return () => (s.db as any).db.prepare("SELECT status, attempts, scheduled_by FROM queue_jobs WHERE id = 'job'").get();
+  };
+
+  await t.test('a 429 while the record is read', async t => {
+    const s = setup(t);
+    s.save('r0');
+    const job = queued(s);
+    s.reads.jira[JIRA] = { getIssue: async () => { throw limited(); } };
+    await assert.rejects(s.check({ jiraKey: 'P-1' }), (error: any) => error.statusCode === 500 && /429/.test(error.message));
+    assert.ok(s.rateLimitPause.remainingMs(JIRA) > 100_000, 'paused for Retry-After');
+    assert.deepEqual({ ...job() }, { status: 'PENDING', attempts: 0, scheduled_by: 'RATE_LIMIT' });
+  });
+
+  await t.test('a 429 of a JQL request stops the later ones; rules without JQL keep their result', async t => {
+    const s = setup(t);
+    for (let i = 0; i < 25; i++) s.save(`r${i}`, { filterJiraJql: `labels = l${i}` });
+    s.save('plain');
+    const job = queued(s);
+    let requests = 0;
+    s.reads.jira[JIRA] = { matchIssueJqls: async () => { requests++; throw limited(); } };
+    const result = await s.check({ jiraKey: 'P-1' });
+    assert.equal(requests, 1);
+    assert.equal(rowOf(result, 'plain').outcome, 'MATCH');
+    assert.equal(result.rules.filter(rule => rule.outcome === 'UNKNOWN').length, 25);
+    assert.deepEqual(rowOf(result, 'plain').blockers, ["The provider rate limit pauses connection 'Jira A'"], 'the new pause shows');
+    assert.ok(result.rules.some(rule => /site is rate limited until/.test(stepOf(rule, 'JQL')?.text ?? '')));
+    assert.equal(job().scheduled_by, 'RATE_LIMIT');
+    assert.equal(s.rateLimitPause.remainingMs(FRESH), 0, 'only the site that answered 429');
+  });
+
+  await t.test('a 429 of the workspace list', async t => {
+    const s = setup(t);
+    s.save('rule');
+    s.reads.ticket = freshTicket({ workspace_id: 3 });
+    s.reads.fresh[FRESH] = { getWorkspaces: async () => { throw limited(); } };
+    const result = await s.check({ freshTicketId: 42 });
+    assert.equal(stepOf(rowOf(result, 'rule'), 'DISCOVERY')!.result, 'UNKNOWN');
+    assert.ok(s.rateLimitPause.remainingMs(FRESH) > 0);
+  });
 });
 
 test('a linked record belongs to its rule; another matching rule is held and names it', async t => {
@@ -654,7 +734,7 @@ test('the check and a manual sync of the real handlers agree on whether a counte
     await t.test(name, async t => {
       const s = createSyncScenario('freshdesk', 'Question');
       t.after(() => s.db.close());
-      s.engine.getClients('rule')!.jiraClient.matchesIssueJql = async (_key, jql) => jql === 'matches';
+      s.engine.getClients('rule')!.jiraClient.matchIssueJqls = async (_id, jqls) => jqls.map(jql => jql === 'matches');
       if (side === 'fresh') s.ticket = structuredClone(scenarioTicket);
       arrange?.(s, over => s.db.saveIntegration({ ...s.rule, ...s.ids, ...over }));
 

@@ -1042,7 +1042,8 @@ export interface RoutingFilterLine {
 /**
  * One check of a rule in a routing check. READ: the record through the rule's own connection; ROUTING: direction, project
  * and type, or the Freshworks scope; DISCOVERY: whether automatic polling lists the record; FILTERS: trigger filters;
- * JQL: the rule's JQL. NOT_RUN: left out because an earlier check rejected the record.
+ * JQL: the rule's JQL. NOT_RUN: left out because an earlier check rejected the record, or because the next run completes the
+ * pair's creation without it.
  */
 export interface RoutingCheckStep {
   check: 'READ' | 'ROUTING' | 'DISCOVERY' | 'FILTERS' | 'JQL';

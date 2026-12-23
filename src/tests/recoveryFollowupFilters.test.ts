@@ -3,6 +3,7 @@ import type { TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import { AppDatabase } from '../db/database.js';
+import { checkRouting } from '../services/sync/routingCheck.js';
 import { SyncEngine } from '../services/sync/syncEngine.js';
 import { QueueWorker } from '../services/queue/queueWorker.js';
 import { adfToText, descriptionToAdf } from '../services/jira/adfHelper.js';
@@ -210,6 +211,49 @@ const scenarios: Array<{ name: string; source: Side; over: Record<string, unknow
   { name: 'JIRA_TO_FRESH with filterJiraJql', source: 'jira', over: { filterJiraJql: 'labels = freshservice-integration' },
     leave: w => { w.state.jqlMatch = false; }, enter: w => { w.state.jqlMatch = true; }, bypassLog: 'JQL filter not applied' }
 ];
+
+/** The routing check of the source record (JFSHD-168) with the world's clients; it must not ask for JQL a recovery ignores. */
+async function routingRow(w: World, source: Side) {
+  const { jiraClient, freshClient } = w.engine.getClients('rule');
+  const result = await checkRouting({ db: w.db, syncEngine: { jiraClientFor: () => jiraClient, freshClientFor: () => freshClient, clientsForConnections: () => w.engine.getClients('rule') } },
+    source === 'jira' ? { connectionId: w.ids.jiraConnectionId, jiraKey: 'P-1' } : { connectionId: w.ids.freshConnectionId, freshTicketId: 7 });
+  return result.rules[0];
+}
+
+for (const s of scenarios) {
+  test(`${s.name}: the routing check says the filter is not applied, as the follow-up does`, async t => {
+    const w = world(t, s.source, s.over);
+    await w.recoverCreation();
+    s.leave(w);
+    const before = JSON.stringify(w.link());
+    const row = await routingRow(w, s.source);
+    assert.equal(row.outcome, 'LINKED');
+    assert.equal(row.hold, 'The creation of this pair is not complete yet; the rule finishes it first');
+    assert.deepEqual(row.steps.map(step => step.result), ['PASSED', 'NOT_RUN'], JSON.stringify(row.steps));
+    assert.match(row.steps[1].text, /^(Trigger filters|JQL filter) not applied: the next run completes the creation of this pair/);
+    assert.equal(JSON.stringify(w.link()), before, 'the check does not touch the pair');
+    await w.drain();
+    assert.equal(w.logs(s.bypassLog).length, 1, 'the handler did not apply it either');
+  });
+}
+
+test('a pair in review keeps its filters in the routing check, also before a run has marked it', async t => {
+  const w = world(t, 'fresh', { triggerFilters: { freshFilters } });
+  await w.recoverCreation();
+  w.leaveScope();
+  const pair = w.link()!;
+  w.db.saveSyncLink({ ...pair, metadata: { ...pair.metadata, creationRecoveryNeedsReview: true } });
+  const marked = await routingRow(w, 'fresh');
+  assert.deepEqual(marked.steps.map(step => [step.check, step.result]), [['ROUTING', 'PASSED'], ['FILTERS', 'FAILED']]);
+  assert.match(marked.hold!, /waits for operator review/);
+
+  // Without its creation snapshot the next run puts the pair in review; the check says so and leaves the mark to the run.
+  w.db.saveSyncLink(pair);
+  (w.db as any).db.prepare('DELETE FROM creation_intents').run();
+  const unmarked = await routingRow(w, 'fresh');
+  assert.deepEqual([unmarked.steps[1].result, unmarked.hold], [marked.steps[1].result, marked.hold]);
+  assert.equal(w.link()!.metadata?.creationRecoveryNeedsReview, undefined);
+});
 
 for (const s of scenarios) {
   test(`${s.name}: the follow-up completes the recovered creation although the source no longer matches`, async t => {

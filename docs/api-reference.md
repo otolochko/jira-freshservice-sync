@@ -2223,7 +2223,7 @@ curl -H "Authorization: Bearer $MANAGEMENT_API_TOKEN" -X POST http://localhost:3
 
 ### POST /api/integrations/routing-check
 
-Checks one Jira issue or Freshworks ticket against every rule on its site, optionally with the rule editor's unsaved rule. Read-only: no database write, lock, job, log entry or remote write (the JQL check posts to Jira's `jql/match`, which is a query). It also answers while sync is paused for maintenance. The decisions and their order are in [Sync Engine](sync-engine.md#routing-check-one-record-every-rule).
+Checks one Jira issue or Freshworks ticket against every rule on its site, optionally with the rule editor's unsaved rule. Read-only: no lock, new job, log entry or remote write (the JQL check posts to Jira's `jql/match`, which is a query). Its one local effect is that of any provider HTTP 429: the site is paused and its waiting jobs are parked. It also answers while sync is paused for maintenance. The decisions and their order are in [Sync Engine](sync-engine.md#routing-check-one-record-every-rule).
 
 - **Request body**:
   - `connectionId` (string, required): the connection the record is read through, a Jira connection for `jiraKey` and a Freshworks connection for `freshTicketId`.
@@ -2315,7 +2315,7 @@ Checks one Jira issue or Freshworks ticket against every rule on its site, optio
 | `FILTERS` | The trigger filters for new or synced records; absent when the rule has none for that scope. |
 | `JQL` | The rule's JQL filter (Jira issues only). `FAILED` also covers a JQL that is not valid: Jira answers `jql/match` for one without a match and without an error. [`POST /api/jira/jql/test`](#post-apijirajqltest) tells them apart. |
 
-`steps[].result` is `PASSED`, `FAILED`, `UNKNOWN` or `NOT_RUN` (the JQL of a record an earlier step rejected). `steps[].filters`, on a `FILTERS` step, lists the filter tree in order: `kind` (`CONDITION` or `GROUP`), `depth` (0 at the top level), `text`, `result` (boolean) and, for a condition, `values`, the record's values as compared (trimmed, lower case), shortened (`[redacted]` for a field with a credential name).
+`steps[].result` is `PASSED`, `FAILED`, `UNKNOWN` or `NOT_RUN` (the JQL of a record an earlier step rejected, or the filters and JQL of a pair whose recovered creation the next run completes without them). `steps[].filters`, on a `FILTERS` step, lists the filter tree in order: `kind` (`CONDITION` or `GROUP`), `depth` (0 at the top level), `text`, `result` (boolean) and, for a condition, `values`, the record's values as compared (trimmed, lower case), shortened (`[redacted]` for a field with a credential name).
 
 - **Errors** (`{ "error": "..." }`):
   - `400` `Invalid request body` with `details` (fields of `rule` carry the `rule.` prefix): no `connectionId`, both or neither record key.
@@ -2323,6 +2323,7 @@ Checks one Jira issue or Freshworks ticket against every rule on its site, optio
   - `401` without a management token or session.
   - `404` `Jira issue <key> not found` or `Freshworks ticket <id> not found` (a deleted ticket counts as not found).
   - `409` `connectionId` [cannot be read](#get-apiconnections) (the fixed `… cannot be read: …` text).
+  - `409` with `pausedUntil` (ISO timestamp): the site of `connectionId` is paused for its rate limit and was not asked.
   - `500` provider failure (sanitized) while reading the record through `connectionId`.
 
 A failure that concerns one rule only (its own connection cannot read the record, the JQL cannot be evaluated, its stored configuration is damaged) is part of the `200` answer.

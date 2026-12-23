@@ -76,6 +76,20 @@ test('JQL matching uses Jira evaluation and surfaces invalid queries', async () 
   await assert.rejects(jira.matchesIssueJql('TEST-1', 'broken'), /invalid JQL/);
 });
 
+test('several JQL queries are evaluated on one issue in one request; the error of one query is its own', async () => {
+  const jira = client();
+  const bodies: any[] = [];
+  (jira as any).client = { post: async (_url: string, body: any) => {
+    bodies.push(body);
+    return { data: { matches: [{ matchedIssues: [42], errors: [] }, { matchedIssues: [], errors: ['bad field'] }, { matchedIssues: [] }] } };
+  } };
+  const [first, second, third, fourth] = await jira.matchIssueJqls('42', ['a', 'b', 'c', 'd']);
+  assert.deepEqual([first, third], [true, false]);
+  assert.match((second as Error).message, /bad field/);
+  assert.match((fourth as Error).message, /missing result/);
+  assert.deepEqual(bodies, [{ issueIds: [42], jqls: ['a', 'b', 'c', 'd'] }]);
+});
+
 test('comments include visibility properties and all pages', async () => {
   const jira = client();
   (jira as any).client = { get: async (_url: string, options: any) => {
