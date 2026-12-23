@@ -1696,8 +1696,8 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
   page shown while the switch is off never keeps the data of the dashboard's first load. `init()` registers one `visibilitychange` listener, only when
   `document.addEventListener` is a function (the test stubs have none): when the tab is shown again (not
   `loggingOut`, not `redirecting`) it calls `fetchStats` and `fetchHealth` and `refreshPage(true)`, which with the
-  switch on also reloads the Inbox, the Queue page (through `queueTick`, so a load in flight is not doubled) and the
-  migration list; it starts no timer. A new page refresh goes into `refreshPage` (and, if it has its own timer, checks
+  switch on also reloads the Inbox, the Queue page (through `queueTick`, so a load in flight is not doubled), the
+  connections and the migration list; it starts no timer. A new page refresh goes into `refreshPage` (and, if it has its own timer, checks
   `autoRefresh` there), never into a new `setInterval` or a watcher on the switch.
 - **Why:** an operator who switches the refresh off must still see the maintenance banner, the Inbox badge and an
   engine that stopped answering (§22, §23); the page loaders are the expensive part (§27: a text search scans up to
@@ -4699,3 +4699,36 @@ docs/database.md (the trace file); behaviour: docs/sync-engine.md (Debug traces)
 - **Check:** `src/tests/freshResolveFields.test.ts` (4 and 5, with and without resolve fields and bypass, Freshdesk, a
   reopening update, nothing to write, a label merge that changes nothing, only the issue key field) and `src/tests/unmappedStatusSkip.test.ts` (Resync of a held Closed ticket against a
   fake that enforces the business rule).
+
+## 52. Connection diagnostics report only what a read proved
+
+- **Rule:** `connectionDiagnostics.ts` (JFSHD-187) asks through `diagnosticRead` / `diagnosticSearch`, never through the
+  catalogue methods, and uses a fallback route only where the sync has one and only for 404 (and 405 for Jira's project
+  list and search). A 401, 403, 429 or timeout is the step's result, never hidden behind another route.
+- **Rule:** an empty list is `UNCONFIRMED`, not success: the provider answers it both when there is nothing and when the
+  account may see nothing. The one exception is the conversations of a listed ticket and the matches of the ticket filter.
+- **Rule:** nothing is written, so a write right is `CONFIRMED` only where Jira's `mypermissions` reports it to a site
+  URL connection. Freshworks has no read that shows write rights, and the scopes of a scoped Jira token cannot be read:
+  both stay `UNCONFIRMED`.
+- **Rule:** the Atlassian API gateway also answers 401 for a scope the token lacks, so on it a 401 of the sign-in does not
+  stop the run and the text names the scope.
+- **Rule:** every text of a result is a constant of the module (with at most the project key, issue type, workspace id,
+  permission name and HTTP status). Provider text, `classifySyncError`'s message, records and ids never enter a result.
+- **Rule:** a list is asked for as the sync asks: `tickets` with `updated_since` (the plain listing shows recent tickets
+  only), `assignableUsers` with the sync's page, because Jira cuts the page of users before it drops those who cannot be
+  assigned, so a page of one is often empty for a healthy account.
+- **Rule:** a 403 is not always a missing role: `require_feature` is the plan and `account_suspended` the whole account.
+- **Rule:** the client's timeout only limits how long the provider is silent, so a run carries an abort signal that ends
+  the request in flight at its deadline.
+- **Rule:** the server goes on with a run whose panel was closed or changed, so the dashboard keeps **Run checks** blocked
+  until that run is answered; a result or an error is shown only for the `updatedAt` and scope it was asked for.
+- **Rule:** a 429 goes through `applyRateLimit` once and ends the run's requests; a paused site is not asked at all (§20).
+- **Why:** the ordinary client methods turn 403/404 into an empty list or swallow the failure (`listAllPages`,
+  `getAssignableUsers`, `getTicketFields`, `testConnection`), so a result built on them would report access that is not
+  there.
+- **Known remainders:**
+  - A read proves the read only. A workflow, an issue security level, a Freshservice business rule or a field rule can
+    still refuse one write.
+  - Jira answers 404 both for a project that does not exist and for one the account may not browse.
+  - The one-run-at-a-time guard is per process (one server process per database).
+- **Check:** `src/tests/connectionDiagnostics.test.ts` and `src/tests/apiConnectionDiagnostics.test.ts`.

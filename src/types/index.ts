@@ -1107,6 +1107,56 @@ export interface RoutingCheckResult {
   rules: RoutingCheckRule[];
 }
 
+/**
+ * What one step of the connection diagnostics proved (JFSHD-187):
+ * - `CONFIRMED`: the provider answered the read the sync makes, with usable data;
+ * - `DENIED`: HTTP 401 or 403, or Jira's 404 for a project the account cannot see;
+ * - `UNSUPPORTED`: the product, or this site, has no such operation;
+ * - `TEMPORARY`: a rate limit, a timeout, a network error or HTTP 5xx, so nothing is known about access;
+ * - `UNEXPECTED`: any other answer, or one whose shape the sync cannot read;
+ * - `UNCONFIRMED`: a read cannot prove it (write rights above all, or an empty catalogue that can mean a missing right);
+ * - `NOT_RUN`: not checked, for the reason in `explanation`.
+ */
+export type DiagnosticStatus = 'CONFIRMED' | 'DENIED' | 'UNSUPPORTED' | 'TEMPORARY' | 'UNEXPECTED' | 'UNCONFIRMED' | 'NOT_RUN';
+
+/** One step of the connection diagnostics. Every text is fixed by Sync Hub: never provider text, a record or a credential. */
+export interface DiagnosticCheck {
+  /** Stable id, e.g. `auth`, `project`, `search`, `ticketFields`, `write.comments`. */
+  id: string;
+  title: string;
+  /** What the capability is: a read the step made, or a write only listed (never tried). */
+  kind: 'read' | 'write';
+  status: DiagnosticStatus;
+  /** HTTP status of the answer that decided the step; null without one (no request, a network error or a success). */
+  httpStatus: number | null;
+  explanation: string;
+  /** What the operator can do next; null when nothing is needed. */
+  nextAction: string | null;
+  /** How long the step's requests took, pacing included; null when it sent none. */
+  durationMs: number | null;
+  /** When the step ended (ISO); null when it sent no request. */
+  checkedAt: string | null;
+}
+
+/** Result of POST /api/connections/:id/diagnostics: read-only checks of one connection, in the order they ran. */
+export interface ConnectionDiagnostics {
+  connectionId: string;
+  /** `updatedAt` of the connection the checks used: a result of an earlier configuration is not shown. */
+  connectionUpdatedAt: string;
+  provider: 'jira' | 'freshservice' | 'freshdesk';
+  /** Jira only: requests went through the Atlassian API gateway (scoped token). */
+  apiGateway: boolean;
+  /** What the checks were scoped to; null members were not given. */
+  context: { integrationId: string | null; integrationName: string | null; projectKey: string | null; issueType: string | null; workspaceId: number | null };
+  startedAt: string;
+  finishedAt: string;
+  /** Requests sent, never above the limit of one run. */
+  requests: number;
+  /** End of the site's rate-limit pause (ISO) when it stopped the run; null otherwise. */
+  pausedUntil: string | null;
+  checks: DiagnosticCheck[];
+}
+
 /** Result of POST /api/jira/jql/test: whether Jira accepts the JQL and what it matches (count is approximate on Cloud). */
 export interface JqlTestResult {
   valid: boolean;

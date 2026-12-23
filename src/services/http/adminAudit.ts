@@ -80,6 +80,7 @@ export const AUDITED_ROUTES: Readonly<Record<string, AuditedRoute>> = {
 /** POST routes that change nothing stored (tests, dry runs, previews, suggestions): never audited. */
 export const READ_ONLY_POSTS: ReadonlySet<string> = new Set([
   'POST /connections/:id/test',
+  'POST /connections/:id/diagnostics',
   'POST /notifications/test',
   'POST /notifications/:id/test',
   'POST /jira/jql/test',

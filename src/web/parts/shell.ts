@@ -245,6 +245,7 @@ export function shellPart(api: ApiClient) {
       if (!returning) return;
       if (this.tab === 'inbox') void this.fetchInbox();
       if (this.tab === 'queue') this.queueTick();
+      if (this.tab === 'connections') void this.fetchConnections();
     },
 
     /** Explicit refresh is independent of polling and never reloads an editable settings form. */

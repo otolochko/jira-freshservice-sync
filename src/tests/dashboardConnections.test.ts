@@ -274,7 +274,8 @@ const readableFresh = {
 };
 
 const cardStart = html.indexOf('<template x-for="c in connectionsOf(section.type)" :key="c.id">');
-const card = html.slice(html.indexOf('>', cardStart) + 1, html.indexOf('</template>', cardStart));
+// The card up to its Check access panel, which dashboardConnectionDiagnostics.test.ts covers.
+const card = html.slice(html.indexOf('>', cardStart) + 1, html.indexOf('<!-- Check access', cardStart));
 
 /**
  * One connection card as Alpine renders it: every x-show, x-text and bound attribute is evaluated (Alpine evaluates
@@ -351,6 +352,7 @@ test('a readable connection card keeps its site, account, bot ID, Test and Edit 
     titles: ['Requests go through api.atlassian.com, cloud ID cloud-1'],
     buttons: [
       { click: 'testConnectionById(c)', label: 'Test connection Jira B', disabled: false, text: 'Test' },
+      { click: 'toggleDiagnostics(c)', label: 'Check access of connection Jira B', disabled: false, text: 'Check access' },
       { click: 'openConnectionModal(c.type, c)', label: 'Edit connection Jira B', disabled: false, text: 'Edit' },
       deleteButton('Jira B'),
     ],
@@ -360,6 +362,7 @@ test('a readable connection card keeps its site, account, bot ID, Test and Edit 
     titles: [],
     buttons: [
       { click: 'testConnectionById(c)', label: 'Test connection Fresh B', disabled: false, text: 'Test' },
+      { click: 'toggleDiagnostics(c)', label: 'Check access of connection Fresh B', disabled: false, text: 'Check access' },
       { click: 'openConnectionModal(c.type, c)', label: 'Edit connection Fresh B', disabled: false, text: 'Edit' },
       deleteButton('Fresh B'),
     ],

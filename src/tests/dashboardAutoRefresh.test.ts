@@ -169,6 +169,8 @@ test('showing the browser tab again refreshes the stats, health and the page sho
     dashboard: ['/api/integrations', '/api/logs/runs?limit=5', '/api/stats/daily?days=14'],
     logs: ['/api/logs/runs?limit=200'],
     inbox: ['/api/inbox'],
+    // A connection changed in another tab: its row, and the access checks shown with it (JFSHD-187).
+    connections: ['/api/connections'],
     // Returning loads the migration list once even when no migration runs.
     migration: ['/api/migration/tasks'],
     queue: [

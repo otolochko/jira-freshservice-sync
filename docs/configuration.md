@@ -111,6 +111,18 @@ Each connection is stored in the `connections` table as `{ id, type: 'jira' | 'f
 
 Deleting a connection that an integration references is refused with `409`. Changing the connections of an integration that already has links is refused with `409`; see [Integration rules](#3-integration-rules-configuration-model).
 
+**Check access.** **Test** proves only the credentials. **Check access** on a readable connection row lists what the connection can do ([`POST /api/connections/:id/diagnostics`](api-reference.md#post-apiconnectionsiddiagnostics)). Opening the panel sends nothing; **Run checks** only reads, so nothing is created or changed in Jira or Freshworks. **Check for** sets the scope: *Connection only*, one of the rules that use the connection (its project and issue type, or its workspace; the default is the first such rule) or, for Jira, *A project…* with a project key. Each step shows its status, an explanation, the next action when there is one, how long it took and when:
+
+- **Confirmed**: the provider answered the read with data the sync can read.
+- **Access denied**: the account is not allowed (HTTP 401 or 403, a Jira project it cannot see, or a write permission Jira reports as missing).
+- **Not supported**: the product, the plan or the site has no such operation.
+- **Temporary error**: a rate limit, timeout, network error or server error, so nothing is known about access.
+- **Unexpected answer**: an answer the sync cannot read.
+- **Not confirmed**: a read cannot prove it, for example an empty list.
+- **Not checked**: the step did not run, for the reason shown. After a rate limit the run stops and the panel says until when the site is paused.
+
+Write rights are mostly **Not confirmed**, because nothing is written to test them: Freshworks has no read that shows them and a scoped Jira token does not tell its scopes. Only Jira on the site URL reports its write permissions. A result is not stored, and it disappears when the connection changes.
+
 Records are identified by connection plus key: `ABC-1` on two Jira connections are different issues, and ticket `#5` in Freshservice and in Freshdesk are different tickets. See [Sync Engine](sync-engine.md#connection-scoped-identity).
 
 Linking is 1:1 per site: a record linked, or being created, through one connection counts as linked for every other connection to the same site (Jira `baseUrl`; Freshworks domain and platform). A rule on a second connection to that site skips such a record instead of creating a duplicate, whatever its target account, so each record has one counterpart per site. To switch credentials (for example to a service account), edit the existing connection instead of adding a second one to the same site ([Project Pitfalls §18](project-pitfalls.md)).
