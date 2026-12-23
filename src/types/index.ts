@@ -1029,6 +1029,84 @@ export interface RulePreviewResult {
   notPreviewed: string[];
 }
 
+/** One line of a rule's trigger filters as a routing check evaluated them, in tree order; `depth` 0 is the top level. */
+export interface RoutingFilterLine {
+  kind: 'CONDITION' | 'GROUP';
+  depth: number;
+  text: string;
+  result: boolean;
+  /** The record's values a condition compared, shortened; `[redacted]` for a field with a credential name. */
+  values?: string;
+}
+
+/**
+ * One check of a rule in a routing check. READ: the record through the rule's own connection; ROUTING: direction, project
+ * and type, or the Freshworks scope; DISCOVERY: whether automatic polling lists the record; FILTERS: trigger filters;
+ * JQL: the rule's JQL. NOT_RUN: left out because an earlier check rejected the record, or because the next run completes the
+ * pair's creation without it.
+ */
+export interface RoutingCheckStep {
+  check: 'READ' | 'ROUTING' | 'DISCOVERY' | 'FILTERS' | 'JQL';
+  result: 'PASSED' | 'FAILED' | 'UNKNOWN' | 'NOT_RUN';
+  text: string;
+  filters?: RoutingFilterLine[];
+}
+
+/**
+ * What a rule means for the checked record. LINKED: the record's pair belongs to it; CREATING: it matches and
+ * its own creation of the counterpart is unfinished; MATCH: it would create the counterpart; HELD: it matches, but the record is linked or being
+ * created elsewhere; EXCLUDED: it matches, but the record was unlinked without re-creation; UNKNOWN: a check could not be
+ * made; NO_MATCH: its conditions reject the record. Never says whether the rule can run now (`enabled`, `blockers`).
+ */
+export type RoutingOutcome = 'LINKED' | 'CREATING' | 'MATCH' | 'HELD' | 'EXCLUDED' | 'UNKNOWN' | 'NO_MATCH';
+
+export interface RoutingCheckRule {
+  /** Null for the draft of a rule that is not saved yet. */
+  integrationId: string | null;
+  name: string;
+  /** The rule editor's unsaved rule; it stands in for the saved one with its id. */
+  draft: boolean;
+  enabled: boolean;
+  /** Null when the stored configuration cannot be read. */
+  direction: IntegrationRule['direction'] | null;
+  /** The connection the rule reads the record through. */
+  connection: { id: string; name: string };
+  /** Where the rule creates the counterpart; null when its configuration cannot be read. */
+  target: string | null;
+  outcome: RoutingOutcome;
+  steps: RoutingCheckStep[];
+  /** Why the rule creates no (second) counterpart (HELD, EXCLUDED, CREATING; shown for a NO_MATCH too), or what is not settled about a LINKED pair. */
+  hold: string | null;
+  /** Why the rule's jobs would not run now, whatever its conditions say; a disabled rule is `enabled: false` instead. */
+  blockers: string[];
+}
+
+/** A pair or an unfinished creation of the checked record, on any connection to its site. */
+export interface RoutingHolder {
+  kind: 'LINK' | 'CREATION';
+  integrationId: string;
+  integrationName: string;
+  connection: { id: string; name: string };
+  /** The other record (`#12` or an issue key); null while the outcome of a creation is unknown. */
+  counterpart: string | null;
+  /** The connection cannot be read, so it counts as the same site; the entry may be another site's record. */
+  siteUnknown?: true;
+}
+
+/**
+ * Result of POST /api/integrations/routing-check: every rule on the record's site against one record, read-only. The
+ * rules are ordered by outcome and name, never by the rule list, and no winner of an overlap is named (none exists).
+ */
+export interface RoutingCheckResult {
+  record: { system: 'jira' | 'fresh'; id: string; requestedId: string; title: string; connection: { id: string; name: string } };
+  holders: RoutingHolder[];
+  /** Two or more enabled rules would create the counterpart: whichever job runs first links the record. */
+  overlap: boolean;
+  /** Sync is paused for maintenance, so no rule runs now. */
+  maintenancePaused: boolean;
+  rules: RoutingCheckRule[];
+}
+
 /** Result of POST /api/jira/jql/test: whether Jira accepts the JQL and what it matches (count is approximate on Cloud). */
 export interface JqlTestResult {
   valid: boolean;

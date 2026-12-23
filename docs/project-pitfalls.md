@@ -1035,6 +1035,12 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
   a Freshservice update, which the preview lists in `errors`, and leaves out an equal one (`changes: false`). A check
   that the handler or the client makes on a mapped value belongs in such a shared function, not inline.
   - **Check:** the ticket type test of `src/tests/rulePreview.test.ts` covers both platforms, linked and new.
+- **Rule (JFSHD-168):** the routing check (`src/services/sync/routingCheck.ts`) calls the handlers' decisions:
+  `jiraRoutingMismatch`, `freshRoutingMismatch`, `resolveActiveTriggerFilters` / `matchesTriggerFilters`,
+  `matchesIssueJql`, `sameSiteSkipReason`, `isRecordIgnored` and `guardPendingCreationTarget`. A new reason for which a
+  handler skips a record is added to the check in the same change, as a function both call where it is a decision.
+  - **Why:** a check that says "matches" for a record the sync skips sends the operator looking in the wrong place.
+  - **Check:** the parity test in `src/tests/routingCheck.test.ts`.
 - **Known remainder:** for a Freshworks ticket the preview shows only the target Jira status. It does not show which
   transition would be used, the `jiraTransitionFields` it would send, a `jiraTransitionPaths` walk, or whether the
   workflow can reach the status at all (that needs the issue's transitions, §30). A status without a row is not shown
@@ -1043,7 +1049,9 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
   Jira row …; the Jira status stays as it is)`, from the same `ruleMapping.ts` decision the handlers use (JFSHD-214).
 - **Known remainders (draft):** only the draft's own Freshworks routing (ticket type,
   department, group, company, product, workspace, `matchesFreshNewItem`) is checked: another enabled rule that matches the same new ticket and may
-  take it first is not modelled. The save's checks that are not about mapping (the connection-move 409s and whether a
+  take it first is not part of the preview; the routing check (`POST /api/integrations/routing-check`) shows those rules.
+  The single-rule preview also still finds a Jira issue's link by its key only, while the routing check finds a moved
+  issue by its id too. The save's checks that are not about mapping (the connection-move 409s and whether a
   Freshservice connection can create the ticket type) are not run.
   An edited draft sees the rule's records as they are stored now, not as its save would leave them: when the draft
   changes a connection, the save deletes that provider's ignored records and assigns the new connection ids to links and
@@ -1052,12 +1060,29 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
   mirrored, so the save's link-identity logic has one home; save first, then preview. A rule with links cannot
   move an assigned connection anyway (409), so the legacy case only arises when a rule gets its first connections.
 
+- **Rule (requests of the routing check):** the record is read once per connection, and the JQL of all rules on a
+  connection goes to `matchIssueJqls` in batches of `JQL_MATCH_MAX` (10; Jira Cloud answers 50 with HTTP 400 `Too many
+  JQL queries`). A site paused or held for its rate limit is not asked, and a 429 goes through `applyRateLimit` (§20).
+  Never call `matchesIssueJql` per rule: it reads the issue again each time and spends the limit the sync needs.
+  - **Check:** `src/tests/routingCheck.test.ts` (30 JQL rules: one read, three requests; a pause and each kind of 429).
+- **Rule (recovered creations in the routing check):** `awaitsCreationRecoveryReview` is the read-only half of
+  `needsCreationRecoveryReview`; the check uses it to leave out the filters where `completesRecoveredCreation` does.
+  - **Check:** `src/tests/recoveryFollowupFilters.test.ts` (the check, then the real follow-up run).
+- **Known remainder (invalid JQL):** Jira Cloud answers `POST /rest/api/3/jql/match` for an unknown field, a syntax error
+  or an unknown project with HTTP 200, no match and an empty `errors` list (seen on 2026-12-23). `matchesIssueJql`
+  therefore reads a JQL that is not valid as "does not match", and a rule with one skips every issue. The routing check
+  names both causes in its text; only the JQL test of the rule editor (`POST /api/jira/jql/test`) tells them apart.
+- **Known remainders (routing check):** readiness of a draft (schedule, rate limit, connections) uses the draft's
+  values, while stored links, intents and ignored records are read as they are now, as in the preview. A creation of
+  the opposite direction that was never linked shows as a rule's `hold` text, not in `holders`.
+
 ## 11. Trigger filters are a tree, not a list
 
 - **Rule:** a trigger filter scope (`all` / `newItems` / `synced`, or the legacy array) holds conditions *and*
   `{ match: 'ALL' | 'ANY', conditions }` groups. Read it only through `src/services/sync/triggerFilters.ts`:
   `matchesTriggerFilters` to evaluate, `extractFilterConditions` to list the fields involved (it flattens groups),
-  `describeTriggerFilters` to show it. Never iterate a scope array and treat each entry as a condition.
+  `describeTriggerFilters` to show it, `explainTriggerFilters` to show each condition's and group's result for one
+  record (it redacts credential fields). Never iterate a scope array and treat each entry as a condition.
 - **Rule:** the nesting depth the API accepts (`src/routes/api.ts`, two group levels) must equal what the
   dashboard wizard can edit; otherwise a rule saved through the API or an import cannot be edited in the UI.
 - **Why:** code written for flat lists (field lists for Jira searches, live-test fixtures, preview text) silently
@@ -1497,6 +1522,10 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
   `syncintent` marker in the created record protects it, through `guardPendingCreationTarget` in the handlers (a
   `FAILED` job, not a skip), and the rule preview, which does not call `guardPendingCreationTarget`, shows `CREATE`
   for it. This predates the same-site guard.
+- **Rule (routing check, JFSHD-168):** the relevant rules are those whose connection on the record's side is the given
+  one or one of `sameSiteConnectionIds`. A rule on a sibling that cannot be read stays listed as `UNKNOWN`, never
+  dropped, and holders are collected over the same connections. A link through a connection whose site is
+  unknown is marked `siteUnknown`: it blocks a second counterpart, but may be the pair of another site's record.
 - **Check:** `src/tests/connections.test.ts` (a linked issue, also under a moved key, and a linked ticket; open,
   resolved and rejected sibling intents; concurrent creations through two same-site connections, in both directions; the rule's own
   recovery, while another rule's intent on the same connection does not exempt; a record a sibling's resolved
@@ -1924,7 +1953,7 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
 - **Known remainders (map):** (1) Freshworks targets show workspace, group, department, company and product ids, not names: names need a provider
   metadata call and the map makes none. (2) On narrow screens the map scrolls sideways; the list and the table are the
   alternative. (3) Overlaps between rules are not shown: a shared node is not a conflict (each rule has its own
-  filters); confirmed overlaps would need the overlap work of JFSHD-168. (4) Escape after selecting by a click on a
+  filters); the routing check (JFSHD-168) shows the overlapping rules of one record, and the map draws none. (4) Escape after selecting by a click on a
   line works only while the focus is inside the map (the line is not focusable); **Close** always works.
   (5) A site or connection frame is one contiguous box and chips are ordered by Jira project, so when the rules of two
   Freshworks connections alternate in chip order (many projects that each sync to both, with distinct targets) the
@@ -3797,6 +3826,8 @@ ticket satisfies for more than one rule). Behaviour: docs/sync-engine.md §2; li
   on every export → apply round trip. `getIntegrationsUsingConnection` (a connection's `usedBy`, the 409 of its
   delete) uses the same order. Tests that create rules one after another must pin `created_at` when they
   assert this order (docs/testing-playbook.md, rule 4).
+- **Rule (routing check):** the routing check shows overlaps for one record. It never names a winner and orders the
+  rules by outcome, enabled state and name, never by the list order.
 - **Why:** JFSHD-167 asked whether rule order needed a tiebreak because tests assumed one. The handlers' `find` made
   the list order look like a precedence between rules; it is not one.
 - **Known remainder:** the Jira poller queues a changed issue for every rule of its project, so a rule that lost the
@@ -4090,6 +4121,10 @@ no Jira issue, with no error and no log entry (docs/freshdesk-parity-audit.md, F
   - Whether `/tickets/filter` returns tickets created more than 30 days ago is not checked live: the sandbox has none. The
     provider reference names no such limit for it, and the listing needs `updated_since` to include them. This holds for a
     department query as for every typed one; compare the dry-run total with the count in Freshservice before a large run.
+- **Rule (routing check, JFSHD-168):** a ticket outside the primary workspace passes the routing of a rule without a
+  workspace, but polling never lists it. The check reports that as a failed `DISCOVERY` step, so the rule is not shown
+  as matching. When the workspaces cannot be listed (`getWorkspaces` also answers an empty list on 403 and 404), the step is
+  `UNKNOWN` and the rule still counts as matching, so an open question never hides an overlap.
 - **Check:** `src/tests/freshClient.test.ts` (the parameter on every listing, `AND workspace_id:N` inside a query with
   and without quotes, never `0`, nothing on Freshdesk, the cache per workspace, `getWorkspaces`),
   `src/tests/polling.test.ts` (discovery), `src/tests/migrationEngine.test.ts` (listing and dry run),

@@ -424,7 +424,7 @@ test('declining a confirmation sends no change and leaves local state alone', as
 });
 
 const WATCHED = ['connectionModalOpen', 'fieldSettingsModalOpen', 'importModalOpen', 'logQuery', 'logSearch', 'migrationDetailsModalOpen', 'previewModalOpen',
-  'sidebarCollapsed', 'tab', 'wizardOpen'];
+  'routingModalOpen', 'sidebarCollapsed', 'tab', 'wizardOpen'];
 
 test('init() only reads, starts one 4-second poll (plus the Queue page refresh on that tab) and registers each watcher once, for every saved tab', async () => {
   for (const tab of ['dashboard', 'inbox', 'links', 'queue', 'integrations', 'connections', 'migration', 'alerts', 'settings', 'logs']) {

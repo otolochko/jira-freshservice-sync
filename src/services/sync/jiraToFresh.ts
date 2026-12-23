@@ -13,6 +13,7 @@ import { addFreshResolveFields, leavesFreshTicketClosed } from './freshResolveFi
 import { extractFreshCustomFields, findPreferredFieldMapping } from './fieldMappers.js';
 import { describeTriggerFilters, matchesTriggerFilters, resolveActiveTriggerFilters, traceTriggerFilters } from './triggerFilters.js';
 import { buildJiraBaseline, changedMappingSignatureKeys, compareJiraField, completeJiraBaseline, firstFieldChange, jiraFieldMatches, keepValueMapping, mappingSignatures, recordFreshWrite, snapshotFieldChanges, valueMappingReplay, withValueMappings, type MappingReplayDecision } from './linkSnapshots.js';
+import { jiraRoutingMismatch } from './jiraRouting.js';
 import { handleJiraSubtask } from './subtaskSync.js';
 import { freshDescriptionToWrite } from './descriptionImageSync.js';
 import { warnSwallowed, type SyncHandlerContext } from './handlerContext.js';
@@ -194,11 +195,8 @@ export async function handleJiraEvent(ctx: SyncHandlerContext, event: JiraSyncEv
       integration = ctx.db.getIntegration(link.integrationId);
     } else {
       const integrations = ctx.db.getAllIntegrations().filter(i => i.enabled && (!event.integrationId || i.id === event.integrationId));
-      integration = integrations.find(i =>
-        i.jiraProjectKey.toUpperCase() === projectKey?.toUpperCase() &&
-        (!i.jiraIssueType || i.jiraIssueType.toLowerCase() === issueTypeName?.toLowerCase()) &&
-        i.direction !== 'FRESH_TO_JIRA'
-      ) || null;
+      const unlinked = issue;
+      integration = integrations.find(i => jiraRoutingMismatch(i, unlinked) === null) || null;
     }
     // The revision the run uses, read with no await after the rule (a save cannot come between the two reads).
     if (integration) stampRunRuleVersion(ctx.db, integration.id);
@@ -208,15 +206,9 @@ export async function handleJiraEvent(ctx: SyncHandlerContext, event: JiraSyncEv
       if (event.integrationId) {
         const rule = ctx.db.getIntegration(event.integrationId);
         if (rule) {
-          if (rule.jiraProjectKey.toUpperCase() !== projectKey?.toUpperCase()) {
-            reason = `Project '${projectKey}' does not match rule project '${rule.jiraProjectKey}'`;
-          } else if (rule.jiraIssueType && rule.jiraIssueType.toLowerCase() !== issueTypeName?.toLowerCase()) {
-            reason = `Issue type '${issueTypeName}' does not match rule configured type '${rule.jiraIssueType}'`;
-          } else if (rule.direction === 'FRESH_TO_JIRA') {
-            reason = `Rule direction is one-way Freshworks ⟶ Jira`;
-          } else if (!rule.enabled) {
-            reason = `Integration rule '${rule.name}' is disabled`;
-          }
+          const mismatch = jiraRoutingMismatch(rule, issue);
+          if (mismatch) reason = mismatch;
+          else if (!rule.enabled) reason = `Integration rule '${rule.name}' is disabled`;
         }
       }
       if (event.triggerSource === 'MIGRATION' || event.triggerSource === 'MANUAL') {

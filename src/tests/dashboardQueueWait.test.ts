@@ -99,7 +99,7 @@ test('hold buttons: labels by kind and fix, navigation only, nothing is sent, no
   app.openQueueHold(hold('SCHEDULE'), j);
   assert.equal(app.tab, 'integrations', 'a hold without a button does nothing');
 
-  for (const open of ['wizardOpen', 'connectionModalOpen', 'fieldSettingsModalOpen', 'importModalOpen', 'previewModalOpen', 'migrationDetailsModalOpen']) {
+  for (const open of ['wizardOpen', 'connectionModalOpen', 'fieldSettingsModalOpen', 'importModalOpen', 'previewModalOpen', 'routingModalOpen', 'migrationDetailsModalOpen']) {
     app.tab = 'queue';
     opened.length = 0;
     app[open] = true;

@@ -203,13 +203,20 @@ export async function createWithRecovery<T>(options: {
 
 export const CREATION_RECOVERY_REVIEW_MESSAGE = 'Creation recovery requires operator review because the original creation snapshot is unavailable. Inspect both records, then POST /api/sync/manual with the selected source and resumeCreationRecovery set to true. A resume from Jira copies the status, priority, assignee and mapped fields of the new Jira issue to the ticket.';
 
-/** Persist quarantine for recovered legacy creations whose original write is unknowable. */
-export function needsCreationRecoveryReview(db: AppDatabase, link: SyncLink, freshConnectionId: string): boolean {
+/** Whether a pair's recovered creation waits for operator review; only reads, unlike {@link needsCreationRecoveryReview}. */
+export function awaitsCreationRecoveryReview(db: AppDatabase, link: SyncLink, freshConnectionId: string): boolean {
   if (link.metadata?.creationRecoveryNeedsReview) return true;
   const direction = link.metadata?.pendingCreationRecovery;
   if (direction !== 'FRESH_TO_JIRA') return false;
   const intent = db.getCreationIntent(direction, String(link.freshTicketId), link.freshConnectionId || freshConnectionId);
-  if (intent && (intent.sourceSnapshot !== undefined || creationSnapshots.has(intent.marker))) return false;
+  return !(intent && (intent.sourceSnapshot !== undefined || creationSnapshots.has(intent.marker)));
+}
+
+/** Persist quarantine for recovered legacy creations whose original write is unknowable. */
+export function needsCreationRecoveryReview(db: AppDatabase, link: SyncLink, freshConnectionId: string): boolean {
+  if (link.metadata?.creationRecoveryNeedsReview) return true;
+  if (!awaitsCreationRecoveryReview(db, link, freshConnectionId)) return false;
+  const intent = db.getCreationIntent('FRESH_TO_JIRA', String(link.freshTicketId), link.freshConnectionId || freshConnectionId);
   currentTrace()?.warn(`Creation recovery of link ${link.id} needs operator review: the creation snapshot of intent ${intent?.marker ?? 'none'} is unavailable`,
     { linkId: link.id, marker: intent?.marker, freshTicketId: link.freshTicketId });
   link.metadata = { ...link.metadata, creationRecoveryNeedsReview: true, jiraSnapshot: undefined, freshSnapshot: undefined };

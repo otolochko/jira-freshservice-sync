@@ -63,7 +63,7 @@ All files are in [`docs/`](docs/). They are large (`api-reference.md` and `proje
 | Jira transitions, templates, labels ⟷ tags | `configuration.md` §3.5, §3.13 | 30, 36 |
 | Comments, attachments, inline images, sub-tasks | `sync-engine.md` §9–12 | 1–4, 6, 43, 44 |
 | Record creation, recovery, creation intents | `database.md` §3.11, `api-reference.md` (Resolving uncertain remote creations) | 5, 7, 14, 28, 45 |
-| Rule preview | `sync-engine.md` (Rule preview) | 10 |
+| Rule preview, routing check | `sync-engine.md` (Rule preview, Routing check) | 10, 42 |
 | Manual link, unlink, pushes, resync of one pair | `sync-engine.md` §17 | 13, 17 |
 | Polling, checkpoints, linked sweeps, Poll Now | `polling.md` | 8, 12, 24, 45 |
 | Queue: concurrency, priorities, retries, rate limits | `architecture.md` (Queue and error handling) | 20, 35, 46 |
@@ -120,7 +120,7 @@ Invariants that are easy to break. Each is one line; the details are in the docs
 - **Credentials:** Jira and Freshworks credentials live in the SQLite `connections` table and alert destinations in the `notification_config` setting, both encrypted when `SETTINGS_ENCRYPTION_KEY` is set; `SETTINGS_ENCRYPTION_KEY_PREVIOUS` re-encrypts them with the new key at startup, all-or-nothing (§39). `JIRA_*`, `FRESH_*` and `ALERT_*` environment variables are not read. Alert destination secrets (webhook URLs, API keys, signing secrets) are never returned (§34).
 - **Unreadable rows:** a connection, rule or alert configuration that cannot be read or parsed never stops the other rules. It stays listed and repairable, and messages carry a fixed reason, never the stored text (§25).
 - **Identity:** each rule uses one Jira and one Freshworks connection, and link identity is connection-scoped. 1:1 linking across connections to the same site is enforced in code (`findSameSiteHolder`), not by the unique constraints (§18). Jobs carry no connection: a rule's move away from a connection drops that side's queued jobs and checkpoint, and discovery drops a page read from a connection the rule no longer polls (§8).
-- **Overlapping rules:** no rule takes precedence. The first job that creates a record links it to its rule, and the other rules skip it; the rule list order (`created_at DESC, rowid`) is display order only (§42).
+- **Overlapping rules:** no rule takes precedence. The first job that creates a record links it to its rule, and the other rules skip it; the rule list order (`created_at DESC, rowid`) is display order only; the routing check shows overlaps for one record, is read-only and never names a winner (§42).
 - **Delivery model:** there are no inbound webhook routes. Automatic sync is outbound polling → SQLite queue → worker, and a checkpoint advance means durable enqueue, not completed delivery; a partial scan is recorded (`last_scan`) and shown as catching up, and a deferred sweep never gets a timestamp (§8).
 - **One server process per database.**
 - **Gates and Inbox groups:** the maintenance pause, a disabled rule, the operating schedule, a site's rate-limit pause and an unreadable connection hold work. Poll Now, the Inbox and error hints never add a way around them (§22–24, §29). Inbox failed-job groups (`GET /api/inbox?view=groups`, `GET /api/inbox/job-groups/:id`) are built only on request, never in `GET /api/health/details`; they hold exactly the standalone jobs `counts.jobs` counts, a cause is the redacted error with record ids replaced, never a bucket of different texts, and the view adds no action beyond per-job Retry and Dismiss (§22).

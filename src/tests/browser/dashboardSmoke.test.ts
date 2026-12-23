@@ -611,6 +611,130 @@ test('dashboard smoke without a token (ALLOW_INSECURE_LOCAL) over the seeded dat
     }
   });
 
+  await smoke.step(t, 'the record check shows an overlap, opens a rule at its filters and checks the unsaved draft, also at 390 px', async () => {
+    const wizard = d.dialog('wizard-dialog');
+    const check = d.dialog('routing-dialog');
+    const path = '/api/integrations/routing-check';
+    // The server would read the record from Jira, so the browser answers: two enabled rules match it.
+    const sent: Array<Record<string, any>> = [];
+    const row = (integrationId: string, name: string, draft: boolean) => ({
+      integrationId, name, draft, enabled: true, direction: 'BIDIRECTIONAL', connection: { id: 'jira-1', name: 'Smoke Jira' },
+      target: 'Smoke Freshservice: type Incident', outcome: 'MATCH', hold: null, blockers: ['Sync is paused'],
+      steps: [{ check: 'ROUTING', result: 'PASSED', text: 'Matches project SD, type Task' },
+        { check: 'FILTERS', result: 'PASSED', text: 'Matches the trigger filters for new records', filters: [
+          { kind: 'GROUP', depth: 0, text: 'Any of', result: true },
+          { kind: 'CONDITION', depth: 1, text: 'labels CONTAINS "escalated-to-the-service-desk-by-a-very-long-label"', result: true,
+            values: '["escalated-to-the-service-desk-by-a-very-long-label"]' }] }],
+    });
+    const answer = (url: URL) => url.pathname === path;
+    const override = async (route: Route) => {
+      const body = route.request().postDataJSON();
+      sent.push(body);
+      await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({
+        record: { system: 'jira', id: 'SD-5', requestedId: 'SD-5', title: 'Printer on the third floor', connection: { id: 'jira-1', name: 'Smoke Jira' } },
+        holders: [], overlap: true, maintenancePaused: true,
+        rules: [row('rule-1', 'Service desk incidents', Boolean(body.rule)), row('rule-3', 'Platform operations', false),
+          { ...row('other', 'Retired rule', false), enabled: false }, { ...row('kept', 'Unlinked rule', false), outcome: 'EXCLUDED', hold: 'Unlinked with re-creation suppressed' }] }) });
+    };
+    const run = async (connectionId = 'jira-1') => {
+      await check.getByLabel('Connection').selectOption(connectionId);
+      await check.getByLabel('Jira issue key').fill('SD-5');
+      await smoke.userAction([/^POST \/api\/integrations\/routing-check$/], async () => {
+        await check.getByRole('button', { name: exactName('Check') }).click();
+        await check.getByText('2 enabled rules match this record: Service desk incidents, Platform operations.').waitFor();
+      });
+      for (const name of ['Service desk incidents', 'Platform operations']) await check.getByRole('heading', { name }).waitFor();
+    };
+    const fits = async () => {
+      const box = (await check.locator('form').boundingBox())!;
+      assert.ok(box.x >= 0 && box.x + box.width <= 390, 'the record check fits the screen');
+      const overflow = await check.evaluate(el => Math.max(...[el, ...Array.from(el.querySelectorAll('div'))].map(node => node.scrollWidth - node.clientWidth)));
+      assert.ok(overflow <= 1, `the record check scrolls sideways by ${overflow}px at 390 px`);
+    };
+    await smoke.context.route(answer, override);
+    try {
+      await d.gotoTab('Sync rules', 'Hardware requests');
+      await d.button('Check a record').click();
+      await expectOpen(check, 'record check');
+      await run();
+      assert.deepEqual([...sent], [{ connectionId: 'jira-1', jiraKey: 'SD-5' }]);
+      const rowNamed = (name: string) => check.getByRole('listitem').filter({ has: page.getByRole('heading', { name }) });
+      const disabledMarks = (name: string) => rowNamed(name).getByText('Disabled', { exact: true }).filter({ visible: true }).count();
+      assert.equal(await disabledMarks('Retired rule'), 1, 'a disabled rule is marked, once');
+      assert.equal(await disabledMarks('Platform operations'), 0);
+      assert.ok(await rowNamed('Unlinked rule').getByText('Unlinked with re-creation suppressed').isVisible(), 'the hold reason shows');
+      assert.ok(await rowNamed('Platform operations').getByText('Not running now: Sync is paused').isVisible(), 'the blockers show');
+      assert.ok(await check.getByText('1 disabled rule also matches and would add an overlap when enabled: Retired rule.').isVisible());
+
+      await page.setViewportSize({ width: 390, height: 844 });
+      try {
+        await fits();
+      } finally {
+        await page.setViewportSize({ width: 1280, height: 900 });
+      }
+
+      await check.getByRole('button', { name: 'Open filters of rule Service desk incidents' }).click();
+      await expectClosed(check, 'record check after Open filters');
+      await expectOpen(wizard, 'rule editor from the record check');
+      await wizard.locator('[aria-current="step"]').filter({ hasText: 'Trigger filters' }).waitFor();
+      await smoke.settle();
+
+      // The draft entry: the check opens above the editor and sends the form with the record; its row goes back.
+      await wizard.getByRole('button', { name: exactName('Check overlaps') }).click();
+      await expectOpen(check, 'record check of the draft');
+      await check.getByRole('heading', { name: 'Check a record: unsaved draft and other rules' }).waitFor();
+      await run();
+      assert.equal(sent.length, 2);
+      assert.equal(sent[1].rule.id, 'rule-1');
+      await check.getByText('Draft', { exact: true }).filter({ visible: true }).waitFor();
+
+      // The draft row, then Esc above the editor: each closes only the check.
+      await check.getByRole('button', { name: 'Open filters of rule Service desk incidents' }).click();
+      await expectClosed(check, 'record check after the draft row');
+      await expectOpen(wizard, 'editor after the draft row');
+      await wizard.getByRole('button', { name: exactName('Check overlaps') }).click();
+      await expectOpen(check, 'record check of the draft');
+      await page.keyboard.press('Escape');
+      await expectClosed(check, 'record check after Esc');
+      await expectOpen(wizard, 'editor after Esc');
+
+      // With unsaved changes another rule asks first, above the check; a no leaves both, a yes opens that rule.
+      const name = wizard.locator('input[x-model="wizardForm.name"]');
+      await wizard.getByRole('button', { name: /General/ }).click();
+      await name.fill('Edited, not saved');
+      await wizard.getByRole('button', { name: exactName('Check overlaps') }).click();
+      await expectOpen(check, 'record check of the edited draft');
+      await run();
+      assert.equal(sent.at(-1)!.rule.name, 'Edited, not saved');
+      const other = check.getByRole('button', { name: 'Open filters of rule Platform operations' });
+      await other.click();
+      await expectOpen(d.confirm, 'Discard unsaved changes question');
+      assert.ok(await d.onTop(d.confirm.getByRole('button', { name: exactName('Keep editing') })), 'the question is above the check');
+      await d.decline('Cancel', 'Keep editing');
+      await expectOpen(check, 'record check after Keep editing');
+      assert.equal(await name.inputValue(), 'Edited, not saved');
+      await other.click();
+      await expectOpen(d.confirm, 'Discard unsaved changes question');
+      await d.confirm.getByRole('button', { name: exactName('Discard changes') }).click();
+      await expectClosed(check, 'record check after Discard changes');
+      await expectOpen(wizard, 'editor of the other rule');
+      assert.equal(await name.inputValue(), 'Platform operations');
+      await wizard.locator('[aria-current="step"]').filter({ hasText: 'Trigger filters' }).waitFor();
+      await smoke.settle();
+      await wizard.getByRole('button', { name: exactName('Check overlaps') }).click();
+      await expectOpen(check, 'record check above the other rule');
+      // That rule reads Jira through the second connection, the only Jira one a draft of it offers.
+      assert.equal(await check.getByLabel('Connection').locator('option[value="jira-1"]').count(), 0);
+      await run('jira-2');
+      await check.getByRole('button', { name: 'Close record check' }).click();
+      await expectClosed(check, 'record check closed');
+      await wizard.getByRole('button', { name: 'Close wizard' }).click();
+      await expectClosed(wizard, 'unchanged rule editor');
+    } finally {
+      await smoke.context.unroute(answer, override);
+    }
+  });
+
   await smoke.step(t, 'Sync rules map: lines, selection, shared nodes, keyboard, zoom, table, filters shared with the list, and no request of its own', async () => {
     const view = main.getByRole('radiogroup', { name: 'Sync rules view' });
     const map = main.locator('section[aria-labelledby="topology-heading"]');

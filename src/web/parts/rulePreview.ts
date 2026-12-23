@@ -37,21 +37,26 @@ export function rulePreviewPart(api: ApiClient) {
     },
 
     /**
-     * Opens the preview above the rule editor for the form as Save would send it (`wizardPayload()`), without changing
-     * the form. Like the save, it first needs the project key, the issue type and a valid schedule time zone, and it also
-     * needs both connections.
+     * Whether the rule editor's form can be checked as a draft: like the save, it needs the project key, the issue type
+     * and a valid schedule time zone, and it also needs both connections. Otherwise a toast, ending with `action` when
+     * a connection is missing, and the General stage.
      */
-    openDraftPreview(): void {
+    wizardDraftReady(action: string): boolean {
       const form = this.wizardForm;
       const problem = !form.jiraProjectKey?.trim() ? 'Please specify Jira Project Key'
         : !form.jiraIssueType?.trim() ? 'Please specify Jira Issue Type'
-          : !form.jiraConnectionId || !form.freshConnectionId ? 'Select a Jira connection and a Freshworks connection to preview the rule.'
+          : !form.jiraConnectionId || !form.freshConnectionId ? 'Select a Jira connection and a Freshworks connection to ' + action + '.'
             : this.scheduleTimeZoneError;
       if (problem) {
         this.notify(problem, 'error');
         this.wizardTab = 'general';
-        return;
       }
+      return !problem;
+    },
+
+    /** Opens the preview above the rule editor for the form as Save would send it (`wizardPayload()`), without changing the form. */
+    openDraftPreview(): void {
+      if (!this.wizardDraftReady('preview the rule')) return;
       const draft = this.wizardPayload();
       this.previewIntegration = null;
       this.previewDraft = draft;

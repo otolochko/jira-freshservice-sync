@@ -49,6 +49,7 @@ import { exportTraces, integrationNamer, renderTraceFile } from '../services/tra
 import type { TraceRecordContextDeps } from '../services/trace/traceRecordContext.js';
 import { appVersion } from '../services/health/appVersion.js';
 import { previewRule } from '../services/sync/rulePreview.js';
+import { checkRouting, RoutingCheckError } from '../services/sync/routingCheck.js';
 import { templatePlaceholders } from '../services/sync/textTemplate.js';
 import { buildHealthReport } from '../services/health/healthReport.js';
 import { inboxDetails, inboxDetailsWithJobGroups, inboxJobGroupPage, inboxSummary, type InboxErrorHandler } from '../services/health/inbox.js';
@@ -406,6 +407,8 @@ const bodySchemas: Record<string, z.ZodTypeAny> = {
     .refine(value => Boolean(value.jiraKey) !== Boolean(value.freshTicketId), 'Provide exactly one entity identifier'),
   '/integrations/:id/preview': previewTargetSchema.refine(onePreviewTarget, 'Provide exactly one of jiraKey or freshTicketId'),
   '/integrations/preview-draft': previewTargetSchema.extend({ rule: integrationSchema })
+    .refine(onePreviewTarget, 'Provide exactly one of jiraKey or freshTicketId'),
+  '/integrations/routing-check': previewTargetSchema.extend({ connectionId: text, rule: integrationSchema.optional() })
     .refine(onePreviewTarget, 'Provide exactly one of jiraKey or freshTicketId'),
   '/jira/jql/test': z.object({ connectionId: text, jql: text, projectKey: optionalText, issueType: optionalText }),
   '/integrations/:id/creation-intents/resolve': z.discriminatedUnion('direction', [
@@ -2078,6 +2081,23 @@ export async function apiRoutes(
     const { jiraConnectionId, freshConnectionId } = rule;
     return sendRulePreview(reply, rule, target, () => syncEngine.clientsForConnections(jiraConnectionId, freshConnectionId),
       noConnections, existing?.id ?? null);
+  });
+
+  // One record against every rule on its site, and the wizard's unsaved rule when the body carries one (normalised as
+  // above): read-only, like the previews. A rule that cannot be checked is a row of the answer, never an error.
+  fastify.post('/integrations/routing-check', async (req: FastifyRequest, reply: FastifyReply) => {
+    const { rule: draft, ...target } = req.body as { connectionId: string; jiraKey?: string; freshTicketId?: number; rule?: Parameters<typeof buildIntegrationRule>[0] };
+    const existing = draft?.id ? db.getIntegration(draft.id) : null;
+    const rule = draft && buildIntegrationRule(draft, existing);
+    const typeError = rule && connectionTypeError(db, rule);
+    if (typeError) return reply.code(400).send({ error: typeError });
+    try {
+      return await checkRouting({ db, syncEngine, rateLimitPause: opts.rateLimitPause, now: new Date(now()) },
+        { ...target, ...(rule && { draft: { rule, saved: Boolean(existing) } }) });
+    } catch (error) {
+      if (error instanceof RoutingCheckError) return reply.code(error.statusCode).send({ error: error.message, ...(error.pausedUntil && { pausedUntil: error.pausedUntil }) });
+      throw error;
+    }
   });
 
   fastify.get('/integrations/:id/creation-intents', async (req: FastifyRequest<{ Params: { id: string } }>, reply: FastifyReply) => {

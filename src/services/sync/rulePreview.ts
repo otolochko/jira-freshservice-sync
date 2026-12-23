@@ -5,6 +5,7 @@ import { freshDescriptionToWrite, jiraHoldsTransferredImages } from './descripti
 import type { IntegrationClients } from './handlerContext.js';
 import { newestCommentHeader } from './commentSync.js';
 import { matchesFreshNewItem } from './freshRouting.js';
+import { jiraRoutingMismatch } from './jiraRouting.js';
 import { classifyFreshField } from './fieldMapping.js';
 import { extractFieldValue, findPreferredFieldMapping } from './fieldMappers.js';
 import { isLabelTagMapping, mergeLabelTags, sameLabelTagSet } from './labelTagMerge.js';
@@ -99,14 +100,8 @@ async function previewJiraToFresh(db: AppDatabase, clients: IntegrationClients, 
     return skip(`Issue ${jiraKey} is already linked under another integration (${link.integrationId})`);
   }
   if (!link) {
-    const projectKey = issue.fields.project?.key;
-    const issueType = issue.fields.issuetype?.name;
-    if (integration.jiraProjectKey.toUpperCase() !== projectKey?.toUpperCase()) {
-      return skip(`Project '${projectKey ?? 'unknown'}' does not match rule project '${integration.jiraProjectKey}'`);
-    }
-    if (integration.jiraIssueType && integration.jiraIssueType.toLowerCase() !== issueType?.toLowerCase()) {
-      return skip(`Issue type '${issueType ?? 'unknown'}' does not match rule configured type '${integration.jiraIssueType}'`);
-    }
+    const mismatch = jiraRoutingMismatch(integration, issue);
+    if (mismatch) return skip(mismatch);
     // Same check as the handler: an unlinked record excluded from re-creation, a moved issue matched by its id.
     if (db.isRecordIgnored(integration.id, 'JIRA', issue.key ?? jiraKey, issue.id ? String(issue.id) : undefined)) {
       return skip(`Jira issue ${issue.key ?? jiraKey} was unlinked with re-creation suppressed for this rule`);
