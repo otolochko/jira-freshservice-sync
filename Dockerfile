@@ -1,7 +1,7 @@
 # Keep in sync with .nvmrc (22.23.5). Tag pinned; no digest pinned (not verified).
 # Each build stage copies only its own inputs, so an edit reruns only the stages that read it:
 # package*.json -> deps (and everything); src/web -> css, web; public/** -> css;
-# src/types, src/services/sync/scheduleHelper.ts -> web, server; other server code and tsconfig*.json -> server;
+# src/types and the shared src/services files named in the web stage -> web, server; other server code and tsconfig*.json -> server;
 # src/tests, docs -> nothing.
 FROM node:22.23.5-alpine AS deps
 
@@ -27,13 +27,13 @@ COPY src/web ./src/web
 RUN npm run build:css && chmod -R a+rX ./public
 
 # Browser bundles: src/web, the shared API types it imports (src/types), the operating schedule check the rule
-# editor's preview shares with the server (scheduleHelper.ts, which imports only src/types) and the Freshworks field
-# classification its warnings share with it (fieldMapping.ts, which imports nothing), and the rule folder and tag
-# normalization the Sync rules page shares with it (ruleOrganization.ts, which imports only src/types).
+# editor's preview shares with the server (scheduleHelper.ts), the field mapping and visibility rules its warnings and
+# data visibility report share with it (fieldMapping.ts, contentVisibility.ts), and the rule folder and tag
+# normalization the Sync rules page shares with it (ruleOrganization.ts). Each of them imports only src/types.
 FROM deps AS web
 COPY scripts/build-web.mjs ./scripts/
 COPY src/types ./src/types
-COPY src/services/sync/scheduleHelper.ts src/services/sync/fieldMapping.ts ./src/services/sync/
+COPY src/services/sync/scheduleHelper.ts src/services/sync/fieldMapping.ts src/services/sync/contentVisibility.ts ./src/services/sync/
 COPY src/services/config/ruleOrganization.ts ./src/services/config/
 COPY src/web ./src/web
 RUN npm run build:web

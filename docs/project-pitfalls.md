@@ -2485,7 +2485,8 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
   `server` each start from `deps`. `css` copies `tailwind.config.cjs`, `public` and `src/web` (the Tailwind `content`
   paths); `web` copies `scripts/build-web.mjs`, `src/types`, `src/services/sync/scheduleHelper.ts` (the operating
   schedule check the rule editor's preview imports, §37), `src/services/sync/fieldMapping.ts` (the field
-  classification the editor's warnings import, §43), `src/services/config/ruleOrganization.ts` (the folder and tag
+  classification the editor's warnings import, §43), `src/services/sync/contentVisibility.ts` (the visibility rules the
+  data visibility report imports, §4), `src/services/config/ruleOrganization.ts` (the folder and tag
   normalization the Sync rules page imports, §47) and `src/web`; `server` copies the tsconfigs and the src
   entries `tsconfig.build.json` compiles, one by one: `src/server.ts`, `src/types`, `src/db`, `src/routes`,
   `src/services`, `src/cli` (so a `src/web` or test edit never reruns `tsc`). The runtime image copies `node_modules` first and
@@ -4438,7 +4439,7 @@ docs/database.md (the trace file); behaviour: docs/sync-engine.md (Debug traces)
   fails the download.
 - **Rule (no trace there):** rule preview (§10), API routes (connection tests, catalogues, manual link, Poll Now,
   creation-intent resolution) and alerts never run inside a session; never open one there. Code the dashboard bundles
-  (`scheduleHelper.ts`, `fieldMapping.ts`, `ruleOrganization.ts`, `src/types`) never imports `traceContext.ts`
+  (`scheduleHelper.ts`, `fieldMapping.ts`, `contentVisibility.ts`, `ruleOrganization.ts`, `src/types`) never imports `traceContext.ts`
   (`node:async_hooks` breaks the web build and the image's `web` stage, §26).
 - **Rule (a separate file, never in a backup):** the store (`src/db/traceStore.ts`) is `<db base>.traces.db` next to
   the main database (`data/sync.traces.db`), mode 0600, opened by `server.ts` after the main database. It is not
