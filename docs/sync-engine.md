@@ -560,7 +560,7 @@ On an empty field only `NOT_EQUALS`, `NOT_CONTAINS` and `IS_EMPTY` pass; `CONTAI
 
 ## 9. Comment & Note Sync
 
-Comment synchronization maintains conversation continuity while respecting privacy boundaries ([`syncJiraCommentsToFresh`](../src/services/sync/commentSync.ts) and [`syncFreshConversationsToJira`](../src/services/sync/commentSync.ts)).
+Comment synchronization maintains conversation continuity while respecting privacy boundaries ([`syncJiraCommentsToFresh`](../src/services/sync/commentSync.ts) and [`syncFreshConversationsToJira`](../src/services/sync/commentSync.ts)). Which side of the public/internal line a comment is on, and which rule options hold it, its images or its files back, is decided in [`contentVisibility.ts`](../src/services/sync/contentVisibility.ts), shared with the attachment pass and the rule editor's data visibility report.
 
 ```mermaid
 sequenceDiagram

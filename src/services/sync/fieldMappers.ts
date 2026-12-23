@@ -1,10 +1,13 @@
 /** Field extraction and Jira/Freshworks custom-field mapping helpers. */
 import { adfToHtml, adfToText, normalizeDescription, stripCreationMarkersHtml } from '../jira/adfHelper.js';
 import type { FieldMapping, FreshTicket, IntegrationRule, JiraIssueFields, ValueMapping } from '../../types/index.js';
-import { classifyFreshField } from './fieldMapping.js';
+import { classifyFreshField, findPreferredFieldMapping, jiraTargetField } from './fieldMapping.js';
 import { filterLabelTags, isLabelTagMapping } from './labelTagMerge.js';
 import { currentTrace, type TraceSession } from '../trace/traceContext.js';
 import { isSecretFieldName, traceFieldValue, traceValue } from '../trace/traceValues.js';
+
+/** Kept in fieldMapping.ts, which the browser bundle can include. */
+export { findPreferredFieldMapping, jiraTargetField };
 
 /** Splits a value-mapping entry such as `Gold (ID: 10257)` into its label and id. */
 export function extractIdAndLabel(str: string): { id?: string; label?: string } {
@@ -183,48 +186,6 @@ export function locateFieldValue(data: any, fieldKey: string): { value: any; pat
 
 export function extractFieldValue(data: any, fieldKey: string): any {
   return locateFieldValue(data, fieldKey).value;
-}
-
-/**
- * The mapping that owns a field in `direction`: an active one of that direction (or bidirectional), else one whose
- * create/update switch is off (it still owns the field, so the handler's default sync stays off), else a mapping of
- * the opposite direction that pairs the same fields the handlers sync by default (a one-way `summary -> subject`
- * keeps the other direction from writing that pair). An opposite mapping into another field (Jira status mirrored
- * into a Freshworks custom field) owns nothing here.
- */
-export function findPreferredFieldMapping(
-  mappings: FieldMapping[],
-  direction: 'JIRA_TO_FRESH' | 'FRESH_TO_JIRA',
-  isCreate: boolean,
-  predicate: (m: FieldMapping) => boolean
-): FieldMapping | undefined {
-  const opposite = direction === 'JIRA_TO_FRESH' ? 'FRESH_TO_JIRA' : 'JIRA_TO_FRESH';
-  const candidates = mappings.filter(predicate);
-  return candidates.find(m => m.direction !== opposite && (isCreate ? m.syncOnCreate !== false : m.syncOnUpdate !== false))
-    ?? candidates.find(m => m.direction !== opposite)
-    ?? candidates.find(isDefaultFieldPair);
-}
-
-/**
- * The Jira field a mapping names: without `fields.`, and a property of the status, priority or assignee (`status.name`,
- * `assignee.accountId`) as that field, since Jira writes none of those properties on its own (Project Pitfalls §31).
- */
-export function jiraTargetField(jiraField: string): string {
-  const canonical = jiraField.replace(/^fields\./, '');
-  const root = canonical.split('.')[0];
-  return root === 'status' || root === 'priority' || root === 'assignee' ? root : canonical;
-}
-
-/** True when a mapping pairs a Jira field with the Freshworks field the handlers sync it with when no mapping exists. */
-function isDefaultFieldPair(mapping: FieldMapping): boolean {
-  const jira = jiraTargetField(mapping.jiraField);
-  const fresh = mapping.freshField.trim();
-  if (jira === 'summary' || jira === 'title') return fresh === 'subject' || fresh === 'title';
-  if (jira === 'description') return fresh === 'description';
-  const classified = classifyFreshField(fresh);
-  if (classified.kind !== 'standard') return false;
-  if (jira === 'status' || jira === 'priority') return classified.key === jira;
-  return jira === 'assignee' && classified.key === 'responder_id';
 }
 
 /** True when a mapping's Jira field is the issue key ("key" or Jira's /field id "issuekey", optionally prefixed with "fields."). */

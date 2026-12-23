@@ -7,6 +7,7 @@ import { InlineImageService, type InlineImageRegistry } from './inlineImageServi
 import { deliverSideEffect, recoveryAttachmentFilename, sideEffectKey, throwSideEffectFailures } from './sideEffectRecovery.js';
 import { AmbiguousMediaError, collectAdfMedia, comparableFilename, isTransientError, resolveJiraMediaAttachments, traceErrorText } from './inlineMediaEmbedding.js';
 import { isJiraCommentInternal } from './commentSync.js';
+import { freshConversationFilesBlocked } from './contentVisibility.js';
 import { classifySyncError } from '../queue/errorClassifier.js';
 import { currentTrace } from '../trace/traceContext.js';
 import { tracePass, type TracePass } from '../trace/tracePass.js';
@@ -70,7 +71,7 @@ function conversationExclusion(
   conversation: { private?: boolean; user_id?: number | string | null; body?: string | null; body_text?: string | null },
   botId: number | string | undefined, integration: IntegrationRule
 ): 'private note' | 'bot-authored note' | 'pairing note' | null {
-  if (conversation.private !== false && !integration.syncInternalNotes) return 'private note';
+  if (freshConversationFilesBlocked(conversation, integration)) return 'private note';
   if (botId && Number(conversation.user_id) === Number(botId)) return 'bot-authored note';
   if (InlineImageService.isPairingComment(conversation.body || '') || InlineImageService.isPairingComment(conversation.body_text || '')) return 'pairing note';
   return null;

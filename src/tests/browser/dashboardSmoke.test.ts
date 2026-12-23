@@ -611,6 +611,52 @@ test('dashboard smoke without a token (ALLOW_INSECURE_LOCAL) over the seeded dat
     }
   });
 
+  await smoke.step(t, 'data visibility: opened from the rule row, it follows the draft and leads by keyboard to a setting, also at 390 px', async () => {
+    const wizard = d.dialog('wizard-dialog');
+    const report = wizard.locator('#wizard-data-visibility');
+    const cell = report.locator('tr[data-row="privateNote"] td[data-side="jiraToFresh"]');
+    const focused = (selector: string) => until(() => wizard.locator(selector).evaluate(el => el === el.ownerDocument.activeElement), `the focus on ${selector}`);
+
+    await d.gotoTab('Sync rules', 'Hardware requests');
+    await main.locator('ul[aria-label="Integration rules"] > li').filter({ hasText: 'Service desk incidents' })
+      .getByRole('button', { name: 'Data visibility of Service desk incidents' }).click();
+    await expectOpen(wizard, 'rule editor on the report');
+    await report.getByText('Shows the rule as saved.').waitFor();
+    await focused('#wizard-data-visibility-summary');
+    await cell.getByText('Not copied', { exact: true }).waitFor();
+
+    const link = cell.getByRole('button', { name: 'Go to the setting Internal comments & private notes' });
+    await link.focus();
+    await page.keyboard.press('Enter');
+    await focused('#wizard-sync-internal-notes');
+    await page.keyboard.press('Space');
+    await cell.getByText('Copied', { exact: true }).waitFor();
+    await report.getByText('Shows the unsaved draft.').waitFor();
+
+    await page.setViewportSize({ width: 390, height: 844 });
+    try {
+      await smoke.settle();
+      await cell.scrollIntoViewIfNeeded();
+      // Stacked cells name their direction, and nothing from the report up to the editor scrolls sideways.
+      await cell.getByText('Jira → Freshservice').waitFor();
+      const overflow = await report.evaluate(el => {
+        const boxes = [el, ...Array.from(el.querySelectorAll('table, td, th'))];
+        for (let node = el.parentElement; node; node = node.parentElement) boxes.push(node);
+        return Math.max(...boxes.map(node => node.clientWidth ? node.scrollWidth - node.clientWidth : 0));
+      });
+      assert.ok(overflow <= 1, `the report scrolls sideways by ${overflow}px at 390 px`);
+      const box = (await cell.boundingBox())!;
+      assert.ok(box.x >= 0 && box.x + box.width <= 390, `the cell fits the screen: ${JSON.stringify(box)}`);
+    } finally {
+      await page.setViewportSize({ width: 1280, height: 900 });
+    }
+
+    await wizard.getByRole('button', { name: 'Close wizard' }).click();
+    await expectOpen(d.confirm, 'Discard unsaved changes question');
+    await d.confirm.getByRole('button', { name: exactName('Discard changes') }).click();
+    await expectClosed(wizard, 'rule editor');
+  });
+
   await smoke.step(t, 'the record check shows an overlap, opens a rule at its filters and checks the unsaved draft, also at 390 px', async () => {
     const wizard = d.dialog('wizard-dialog');
     const check = d.dialog('routing-dialog');

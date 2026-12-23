@@ -2022,6 +2022,13 @@
                   <i class="icon-eye text-xs"></i>
                   <span>Preview</span>
                 </button>
+                <button type="button"
+                  @click="openRuleVisibility(item)"
+                  class="px-3 py-1.5 bg-card hover:bg-slate-800 text-fg text-xs font-medium rounded-lg transition-colors cursor-pointer flex items-center gap-1.5 border border-slate-700"
+                  title="What this rule may copy in each direction, and who can read the copy" :aria-label="'Data visibility of ' + (item.name || item.jiraProjectKey)">
+                  <i class="icon-list-checks text-xs" aria-hidden="true"></i>
+                  <span>Data visibility</span>
+                </button>
                 <button 
                   @click="exportIntegrations(item)"
                   class="px-3 py-1.5 bg-card hover:bg-slate-800 text-fg text-xs font-medium rounded-lg transition-colors cursor-pointer flex items-center gap-1.5 border border-slate-700"
@@ -4133,8 +4140,8 @@
             </h3>
           <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
             <div>
-              <label class="block text-xs font-medium text-slate-300 mb-1.5">Sync direction</label>
-              <select 
+              <label for="wizard-direction" class="block text-xs font-medium text-slate-300 mb-1.5">Sync direction</label>
+              <select id="wizard-direction"
                 x-model="wizardForm.direction"
                 class="w-full bg-slate-950 border border-slate-700/80 rounded-md px-3.5 py-2 text-sm text-fg focus:border-blue-500 transition-colors">
                 <option value="BIDIRECTIONAL" x-text="'Bidirectional (Jira ⟷ ' + wizardFreshName + ')'"></option>
@@ -4143,8 +4150,8 @@
               </select>
             </div>
             <div>
-              <label class="block text-xs font-medium text-slate-300 mb-1.5">Conflict resolution strategy</label>
-              <select 
+              <label for="wizard-conflict-resolution" class="block text-xs font-medium text-slate-300 mb-1.5">Conflict resolution strategy</label>
+              <select id="wizard-conflict-resolution"
                 x-model="wizardForm.conflictResolution"
                 class="w-full bg-slate-950 border border-slate-700/80 rounded-md px-3.5 py-2 text-sm text-fg focus:border-blue-500 transition-colors">
                 <option value="LAST_WINS">Last modified wins (timestamp comparison)</option>
@@ -4324,10 +4331,63 @@
               </template>
             </ul>
           </div>
+
+          <!-- Data visibility report (JFSHD-184): what the options below let cross, computed only while it is open -->
+          <details id="wizard-data-visibility" :open="wizardVisibilityOpen" @toggle="wizardVisibilityOpen = $event.target.open" class="glass-card rounded-lg border border-slate-800">
+            <summary id="wizard-data-visibility-summary" class="cursor-pointer px-4 py-3">
+              <span class="text-xs font-semibold text-fg">Data visibility</span>
+              <span class="block text-[11px] text-slate-400 mt-0.5">What this rule may copy in each direction, and who can normally read the copy.</span>
+            </summary>
+            <div class="px-4 pb-4 pt-4 border-t border-slate-800 space-y-3">
+              <p class="text-[11px] text-slate-400" x-text="wizardVisibilitySource"></p>
+              <!-- Below sm the cells stack, each with its direction named, so the page never scrolls sideways -->
+              <table class="block sm:table w-full text-left text-[11px] border-collapse break-words">
+                <caption class="sr-only">What may be copied in each direction, by content</caption>
+                <thead class="hidden sm:table-header-group">
+                  <tr class="text-slate-400 border-b border-slate-800">
+                    <th scope="col" class="py-1.5 pr-3 font-medium w-1/5">Content</th>
+                    <th scope="col" class="py-1.5 pr-3 font-medium w-2/5" x-text="'Jira → ' + wizardFreshName"></th>
+                    <th scope="col" class="py-1.5 font-medium w-2/5" x-text="wizardFreshName + ' → Jira'"></th>
+                  </tr>
+                </thead>
+                <template x-for="section in wizardVisibilityGroups" :key="section.group">
+                  <tbody class="block sm:table-row-group">
+                    <tr class="block sm:table-row">
+                      <th scope="rowgroup" colspan="3" class="block sm:table-cell pt-4 pb-1 text-xs font-semibold text-fg border-b border-slate-800" x-text="section.group"></th>
+                    </tr>
+                    <template x-for="row in section.rows" :key="row.id">
+                      <tr :data-row="row.id" class="block sm:table-row py-2 sm:py-0 border-b border-slate-800/60">
+                        <th scope="row" class="block sm:table-cell align-top sm:py-2 sm:pr-3 text-xs font-medium text-slate-200" x-text="row.label"></th>
+                        <template x-for="cell in row.cells" :key="cell.key">
+                          <td :data-side="cell.key" class="block sm:table-cell align-top pt-2 sm:py-2 sm:pr-3 space-y-1">
+                            <span class="block sm:hidden font-medium text-slate-500" x-text="cell.direction"></span>
+                            <span class="status-label" :class="cell.stateClass" x-text="cell.stateLabel"></span>
+                            <p class="text-slate-300" x-text="cell.detail"></p>
+                            <p x-show="cell.audience" class="text-slate-400" x-text="'Who can read it: ' + cell.audience"></p>
+                            <div x-show="cell.settings.length" class="flex flex-wrap gap-1">
+                              <template x-for="setting in cell.settings" :key="setting.id">
+                                <button type="button" @click="goToVisibilitySetting(setting.id)" :aria-label="'Go to the setting ' + setting.label" x-text="setting.label"
+                                  class="px-2 py-0.5 rounded-md border border-slate-700 bg-card hover:bg-slate-800 text-slate-300 cursor-pointer"></button>
+                              </template>
+                            </div>
+                          </td>
+                        </template>
+                      </tr>
+                    </template>
+                  </tbody>
+                </template>
+              </table>
+              <ul class="list-disc pl-4 space-y-1 text-[11px] text-slate-500">
+                <template x-for="limit in wizardVisibilityLimits" :key="limit">
+                  <li x-text="limit"></li>
+                </template>
+              </ul>
+            </div>
+          </details>
           <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
             <!-- Comments sync -->
             <label class="glass-card rounded-md p-4 flex items-start gap-3 cursor-pointer border border-slate-800 hover:border-slate-700 transition-colors">
-              <input type="checkbox" x-model="wizardForm.syncComments" class="mt-0.5 rounded bg-slate-900 border-slate-700 text-blue-600 focus:ring-0">
+              <input id="wizard-sync-comments" type="checkbox" x-model="wizardForm.syncComments" class="mt-0.5 rounded bg-slate-900 border-slate-700 text-blue-600 focus:ring-0">
               <div>
                 <span class="block text-xs font-semibold text-fg">Sync comments & notes</span>
                 <span class="block text-[11px] text-slate-400 mt-0.5">Public comments and replies in both directions. Internal comments and private notes are set under Advanced.</span>
@@ -4353,7 +4413,7 @@
 
             <!-- Attachments sync -->
             <label class="glass-card rounded-md p-4 flex items-start gap-3 cursor-pointer border border-slate-800 hover:border-slate-700 transition-colors">
-              <input type="checkbox" x-model="wizardForm.syncAttachments" class="mt-0.5 rounded bg-slate-900 border-slate-700 text-blue-600 focus:ring-0">
+              <input id="wizard-sync-attachments" type="checkbox" x-model="wizardForm.syncAttachments" class="mt-0.5 rounded bg-slate-900 border-slate-700 text-blue-600 focus:ring-0">
               <div>
                 <span class="block text-xs font-semibold text-fg">Sync attachments</span>
                 <span class="block text-[11px] text-slate-400 mt-0.5" x-text="'Mirror files, screenshots, and logs between Jira and ' + wizardFreshName + '.'"></span>
@@ -4608,28 +4668,28 @@
             <div class="px-4 pb-4 pt-4 border-t border-slate-800 space-y-4">
               <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <label class="rounded-md p-3 flex items-start gap-3 cursor-pointer bg-slate-950 border border-slate-800 hover:border-slate-700 transition-colors">
-                  <input type="checkbox" x-model="wizardForm.syncInternalNotes" class="mt-0.5 rounded bg-slate-900 border-slate-700 text-blue-600 focus:ring-0">
+                  <input id="wizard-sync-internal-notes" type="checkbox" x-model="wizardForm.syncInternalNotes" class="mt-0.5 rounded bg-slate-900 border-slate-700 text-blue-600 focus:ring-0">
                   <span>
                     <span class="block text-xs font-semibold text-fg">Sync internal comments &amp; private notes</span>
                     <span class="block text-[11px] text-slate-400 mt-0.5">Internal Jira comments ⟷ private notes, kept internal on the other side. Attachments of private notes travel only with this on.</span>
                   </span>
                 </label>
                 <label class="rounded-md p-3 flex items-start gap-3 cursor-pointer bg-slate-950 border border-slate-800 hover:border-slate-700 transition-colors">
-                  <input type="checkbox" x-model="wizardForm.syncInlineImages" class="mt-0.5 rounded bg-slate-900 border-slate-700 text-blue-600 focus:ring-0">
+                  <input id="wizard-sync-inline-images" type="checkbox" x-model="wizardForm.syncInlineImages" class="mt-0.5 rounded bg-slate-900 border-slate-700 text-blue-600 focus:ring-0">
                   <span>
                     <span class="block text-xs font-semibold text-fg">Sync inline images</span>
                     <span class="block text-[11px] text-slate-400 mt-0.5">Transfer images embedded in descriptions and comments. Off: a text placeholder stands where each image was.</span>
                   </span>
                 </label>
                 <label class="rounded-md p-3 flex items-start gap-3 cursor-pointer bg-slate-950 border border-slate-800 hover:border-slate-700 transition-colors">
-                  <input type="checkbox" x-model="wizardForm.syncOnlyPublicAttachments" class="mt-0.5 rounded bg-slate-900 border-slate-700 text-blue-600 focus:ring-0">
+                  <input id="wizard-only-public-attachments" type="checkbox" x-model="wizardForm.syncOnlyPublicAttachments" class="mt-0.5 rounded bg-slate-900 border-slate-700 text-blue-600 focus:ring-0">
                   <span>
                     <span class="block text-xs font-semibold text-fg">Only public attachments</span>
                     <span class="block text-[11px] text-slate-400 mt-0.5" x-text="'Jira → ' + wizardFreshName + ': skip files and inline images that belong to internal Jira comments.'"></span>
                   </span>
                 </label>
                 <label class="rounded-md p-3 flex items-start gap-3 cursor-pointer bg-slate-950 border border-slate-800 hover:border-slate-700 transition-colors">
-                  <input type="checkbox" x-model="wizardForm.pairingCommentEnabled" class="mt-0.5 rounded bg-slate-900 border-slate-700 text-blue-600 focus:ring-0">
+                  <input id="wizard-pairing-comment" type="checkbox" x-model="wizardForm.pairingCommentEnabled" class="mt-0.5 rounded bg-slate-900 border-slate-700 text-blue-600 focus:ring-0">
                   <span>
                     <span class="block text-xs font-semibold text-fg">Pairing comment &amp; note</span>
                     <span class="block text-[11px] text-slate-400 mt-0.5">When a pair is created or linked, post an internal Jira comment and a private note naming the other record.</span>

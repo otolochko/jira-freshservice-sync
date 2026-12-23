@@ -10,6 +10,7 @@ import { completeEffect, effectIdentity, escapeHtml, itemFailure, requireMarkerl
 import { inlineImageRegistry } from './attachmentSync.js';
 import { collectAdfMedia, comparableFilename, embedInlineMedia, resolveInlineMediaIds, resolveJiraMediaAttachments, unescapeHtml } from './inlineMediaEmbedding.js';
 import { renderTemplate } from './textTemplate.js';
+import { commentVisibilityBlock, isFreshConversationPrivate, jiraCommentImagesBlock, jiraCommentVisibility, type CommentVisibilityBlock } from './contentVisibility.js';
 import { assertAttachmentSize, isAttachmentTooLarge } from '../http/attachmentDownloader.js';
 import { currentTrace } from '../trace/traceContext.js';
 import { tracePass, type TracePass } from '../trace/tracePass.js';
@@ -75,7 +76,7 @@ export async function syncJiraCommentsToFresh(
 
       const contentHash = jiraCommentHash(comment);
       const media = collectAdfMedia(comment.body);
-      const inlineBlocked = inlineImagesBlockedReason(integration, isInternal);
+      const inlineBlocked = jiraCommentImagesBlock(integration, isInternal);
       const inlineAllowed = inlineBlocked === null;
       const unchanged = syncedRow?.contentHash === contentHash;
       if (syncedRow && unchanged && (!media.length || !inlineAllowed || syncedRow.inlineMediaComplete === true)) { pass?.item('already copied'); continue; }
@@ -402,7 +403,7 @@ export async function syncFreshConversationsToJira(
       }
 
       const bodyText = freshNoteText(conv);
-      const isPrivate = conv.private !== false;
+      const isPrivate = isFreshConversationPrivate(conv);
 
       const marker = InlineImageService.createCommentMarker('FRESH', integration.id, syncLinkId, conv.id);
       const newHash = freshNoteHash(conv);
@@ -472,7 +473,7 @@ export async function syncFreshConversationsToJira(
 }
 
 /** Why a pass leaves a comment alone; the pass names it in its trace and the predicates below are `=== null` of it. */
-type CommentSkipReason = 'bot author' | 'pairing or effect marker' | 'visibility: comments off' | 'visibility: internal notes off';
+type CommentSkipReason = 'bot author' | 'pairing or effect marker' | CommentVisibilityBlock;
 
 /**
  * Why the Jira -> Freshworks pass does not copy this comment, or null when it does: written by the service account,
@@ -482,8 +483,7 @@ type CommentSkipReason = 'bot author' | 'pairing or effect marker' | 'visibility
 function jiraCommentSkipReason(comment: any, serviceAccountId: string | undefined, integration: IntegrationRule): CommentSkipReason | null {
   if (serviceAccountId && comment.author?.accountId === serviceAccountId) return 'bot author';
   if (InlineImageService.isPairingComment(adfToText(comment.body))) return 'pairing or effect marker';
-  if (isJiraCommentInternal(comment, integration)) return integration.syncInternalNotes ? null : 'visibility: internal notes off';
-  return integration.syncComments ? null : 'visibility: comments off';
+  return commentVisibilityBlock(isJiraCommentInternal(comment, integration), integration);
 }
 
 /** Whether the Jira -> Freshworks pass copies this comment. */
@@ -498,8 +498,7 @@ function copiesJiraComment(comment: any, serviceAccountId: string | undefined, i
 function freshConversationSkipReason(conv: any, serviceAgentId: number | undefined, integration: IntegrationRule): CommentSkipReason | null {
   if (serviceAgentId && Number(conv.user_id) === Number(serviceAgentId)) return 'bot author';
   if (InlineImageService.isPairingComment(freshNoteText(conv)) || InlineImageService.isPairingComment(conv.body || conv.body_text || '')) return 'pairing or effect marker';
-  if (conv.private !== false) return integration.syncInternalNotes ? null : 'visibility: internal notes off';
-  return integration.syncComments ? null : 'visibility: comments off';
+  return commentVisibilityBlock(isFreshConversationPrivate(conv), integration);
 }
 
 /** Whether the Freshworks -> Jira pass copies this conversation. */
@@ -519,18 +518,12 @@ function jiraSkipExplanation(reason: CommentSkipReason, comment: any, integratio
 function freshSkipExplanation(reason: CommentSkipReason, conv: any): string {
   if (reason === 'bot author') return `${reason} (user_id ${conv.user_id} = service agent)`;
   if (reason === 'pairing or effect marker') return `${reason} (the text carries a Sync Hub marker: a copy made by the sync)`;
-  return `${reason} (${conv.private !== false ? 'private note; syncInternalNotes' : 'public conversation; syncComments'} is off)`;
+  return `${reason} (${isFreshConversationPrivate(conv) ? 'private note; syncInternalNotes' : 'public conversation; syncComments'} is off)`;
 }
 
 /** The detail of one trace line for {@link TracePass.item}; a throw while building it leaves the item counted without a line. */
 function detailOf(build: () => NonNullable<Parameters<TracePass['item']>[1]>): NonNullable<Parameters<TracePass['item']>[1]> | undefined {
   try { return build(); } catch { return undefined; }
-}
-
-/** Why a comment's images are not embedded in the copy, or null when they are: images off, or internal with public-only attachments. */
-function inlineImagesBlockedReason(integration: IntegrationRule, isInternal: boolean): string | null {
-  if (integration.syncInlineImages === false) return 'syncInlineImages is off';
-  return isInternal && integration.syncOnlyPublicAttachments ? 'internal comment and syncOnlyPublicAttachments is on' : null;
 }
 
 /** Header templates used when the rule sets none; they reproduce the headers written before JFSHD-110. */
@@ -592,19 +585,6 @@ export async function newestCommentHeader(
 export function isJiraCommentInternal(comment: any, integration: IntegrationRule): boolean {
   return jiraCommentVisibility(comment, integration).internal;
 }
-
-/** {@link isJiraCommentInternal} with the basis of the answer (constant text), for the passes' trace lines. */
-function jiraCommentVisibility(comment: any, integration: IntegrationRule): { internal: boolean; basis: string } {
-  if (comment.visibility) return { internal: true, basis: 'visibility restriction' };
-  const flag = comment.properties?.find((p: any) => p.key === 'sd.public.comment');
-  if (!flag) {
-    const internal = integration.jiraUnflaggedCommentVisibility !== 'PUBLIC';
-    return { internal, basis: internal ? 'no sd.public.comment flag, jiraUnflaggedCommentVisibility is not PUBLIC' : 'no sd.public.comment flag, jiraUnflaggedCommentVisibility is PUBLIC' };
-  }
-  // A flag without an explicit internal=false must never turn an internal comment into a public note.
-  return flag.value?.internal !== false ? { internal: true, basis: 'sd.public.comment flag (internal)' } : { internal: false, basis: 'sd.public.comment flag (internal=false)' };
-}
-
 
 /**
  * Replaces `[Image: label]` placeholders of images attached to the note itself with `<img>` tags

@@ -551,6 +551,30 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
   - **Check:** verify in `attachmentVisibility.test.ts` that a role-restricted comment's attachment
     is withheld under `jiraUnflaggedCommentVisibility: 'PUBLIC'` and that a Cloud ADF media UUID in
     an internal comment resolves to and excludes the underlying attachment.
+- **Embedded media of any type travels with its comment.** Jira holds a file of a comment or description as a `media`
+  node whether or not it is an image. Under `syncInlineImages` the comment pass sends all of them with the comment's note
+  (a public comment: with its public note), and the description pass uploads them in a private note, both also with
+  `syncAttachments` off. `syncAttachments` and the attachment pass are not the only way a file crosses.
+- **`syncOnlyPublicAttachments` holds back only a file it can tie to an internal comment.** `collectAdfMedia` reads `media`
+  nodes only, so a file an internal comment holds as `mediaInline`, or as a `media` node that matches no attachment (no
+  `alt`, an unresolved media UUID), is copied as a private note like any file of the issue. The same holds for a file the
+  description embeds too.
+- **Several active rows into the Freshworks `description` split it.** `mapCustomFieldsJiraToFresh` lets the last row
+  overwrite the text, while `jiraDescriptionDoc` takes the embedded files from the first
+  (`findPreferredFieldMapping`). Nothing refuses such a rule; the data visibility report names both fields.
+- **The data visibility report asks the engine's rules; it does not restate them.** `src/web/dataVisibility.ts` takes
+  the visibility of a comment, its switch and the image and file holds from `src/services/sync/contentVisibility.ts` and
+  the description from `findPreferredFieldMapping`. A restricted or unflagged comment has no file or image row of its own,
+  so those rows say on which side it counts, and a cell whose source can still cross in some case is never "Not copied". A
+  new option or rule that changes who sees a copy, or whether it is
+  written, changes `contentVisibility.ts` (or `fieldMapping.ts`) and the report in the same change.
+  - **Why:** an administrator enables a rule on the strength of the report; a copy of the rules would drift from what a
+    sync does, and a wrong "not copied" or "private" hides a disclosure.
+  - **Known remainders:** portal settings, project permissions and issue security are not read; size limits, trigger
+    filters and the filters on sync-account messages are not shown.
+  - **Check:** `src/tests/dataVisibility.test.ts` (parity with the real passes for every combination of the options and
+    every kind of comment, and with the mappers for competing description rows) and
+    `src/tests/dashboardDataVisibility.test.ts`.
 
 ## 5. Creation snapshots and recovery
 

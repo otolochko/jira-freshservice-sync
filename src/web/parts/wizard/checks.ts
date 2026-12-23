@@ -317,18 +317,22 @@ export function wizardChecksPart(api: ApiClient) {
         .filter(group => group.warnings.length > 0);
     },
 
-    /**
-     * Goes from the summary to where a warning can be fixed: closes the summary, shows the stage, opens the collapsed
-     * section around the element and focuses it, with a visible ring also after a mouse click. Changes only the shown
-     * stage: nothing is loaded, edited or saved.
-     */
+    /** Goes from the summary to where a warning can be fixed: closes the summary, then `focusWizardControl`. */
     openWizardWarning(warning: WizardWarning): void {
       // Closing returns the focus to the button first, so it must come before the element is focused.
       document.getElementById('wizard-warnings')?.hidePopover();
-      this.wizardTab = warning.stage;
+      this.focusWizardControl(warning.stage, warning.focusId);
+    },
+
+    /**
+     * Shows a stage of the editor, opens the collapsed section around the element and focuses it, with a visible ring
+     * also after a mouse click. Changes only the shown stage: nothing is loaded, edited or saved.
+     */
+    focusWizardControl(stage: WizardStage, focusId: string): void {
+      this.wizardTab = stage;
       // x-show opens the stage in an animation frame, which can come after $nextTick; a hidden element takes no focus.
       void this.$nextTick(() => requestAnimationFrame(() => {
-        const element = document.getElementById(warning.focusId);
+        const element = document.getElementById(focusId);
         for (let details = element?.closest('details'); details; details = details.parentElement?.closest('details')) details.open = true;
         element?.scrollIntoView({ block: 'center' });
         const options: FocusOptions & { focusVisible: boolean } = { preventScroll: true, focusVisible: true };
