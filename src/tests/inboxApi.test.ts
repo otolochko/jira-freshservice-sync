@@ -3,12 +3,14 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
+import { inspect } from 'node:util';
 import Fastify from 'fastify';
 import { AppDatabase, pollJobKey } from '../db/database.js';
 import { apiRoutes } from '../routes/api.js';
 import type { MigrationEngine } from '../services/migration/migrationEngine.js';
 import { AlertService } from '../services/notifications/alertService.js';
-import type { SyncEngine } from '../services/sync/syncEngine.js';
+import { QueueWorker } from '../services/queue/queueWorker.js';
+import { SyncEngine } from '../services/sync/syncEngine.js';
 import { STUCK_AFTER_MS } from '../services/health/inbox.js';
 import { jobGroupId } from '../services/health/inboxCause.js';
 import type { IntegrationRule, SyncLinkMetadata } from '../types/index.js';
@@ -197,6 +199,66 @@ test('encrypted credentials without the key: health, inbox and links answer 200 
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });
 
+test('a connection stored without baseUrl or domain: queue, logs, links, inbox and health answer 200 with null URLs (JFSHD-208)', async () => {
+  const f = await fixture({ encryptionKey: 'k' });
+  try {
+    seedRule(f.db);
+    addLink(f.db, 'review', 'SD-1', 1, { creationRecoveryNeedsReview: true });
+    f.db.beginCreationIntent('JIRA_TO_FRESH', 'SD-5', 'r1', 'jira-1');
+    f.db.beginCreationIntent('FRESH_TO_JIRA', '105', 'r1', 'fresh-1');
+    raw(f.db).prepare('UPDATE creation_intents SET created_at = ?').run(OLD);
+    for (const id of ['pending', 'failed']) {
+      f.db.pushQueueJob({ id, type: 'POLL_SYNC', payload: { integrationId: 'r1', direction: 'JIRA_TO_FRESH', jiraKey: `SD-${id}`, freshTicketId: 9 }, maxAttempts: 5 });
+    }
+    f.db.failJob('failed', 'boom');
+    f.db.addLog({ id: 'log', integrationId: 'r1', jiraKey: 'SD-1', freshId: 1, triggerSource: 'POLLING', action: 'UPDATE_TICKET', status: 'SUCCESS', message: 'ok' });
+
+    /** Every record URL the pages show, by page. */
+    const urls = async () => {
+      const read = async (url: string) => {
+        const res = await f.get(url);
+        assert.equal(res.statusCode, 200, `${url}: ${res.body}`);
+        assert.doesNotMatch(res.body, /SECRET/, url);
+        return res.json();
+      };
+      await read('/api/health/details');
+      const pair = (row: any) => [row.jiraUrl, row.freshUrl];
+      const inbox = (await read('/api/inbox')).items;
+      return {
+        pending: (await read('/api/queue?status=PENDING')).jobs.map(pair),
+        failed: (await read('/api/queue?status=FAILED')).jobs.map(pair),
+        logs: (await read('/api/logs/runs')).runs.map(pair),
+        links: (await read('/api/links')).links.map(pair),
+        details: [pair((await read('/api/links/review/details')).link)],
+        inboxLinks: inbox.links.map(pair),
+        inboxJobs: inbox.jobs.map(pair),
+        intents: Object.fromEntries(inbox.intents.map((intent: any) => [intent.direction, intent.sourceUrl]))
+      };
+    };
+    const store = (id: string, config: string) => raw(f.db).prepare('UPDATE connections SET config = ? WHERE id = ?').run(config, id);
+    const valid = Object.fromEntries(['jira-1', 'fresh-1'].map(id => [id, raw(f.db).prepare('SELECT config FROM connections WHERE id = ?').get(id).config]));
+
+    const before = await urls();
+    for (const [page, rows] of Object.entries(before)) assert.ok(rows.length !== 0 && !JSON.stringify(rows).includes('null'), `${page} has its URLs: ${JSON.stringify(rows)}`);
+
+    for (const config of ['{}', '{"email":"a","apiToken":"SECRET-TOKEN-123","apiKey":"SECRET-KEY-123"}']) {
+      // The page keeps the URLs of the side that can be read.
+      store('jira-1', config);
+      const noJira = await urls();
+      store('jira-1', valid['jira-1']);
+      store('fresh-1', config);
+      const noFresh = await urls();
+      store('fresh-1', valid['fresh-1']);
+      for (const page of ['pending', 'failed', 'logs', 'links', 'details', 'inboxLinks', 'inboxJobs'] as const) {
+        assert.deepEqual(noJira[page], before[page].map(([, fresh]: string[]) => [null, fresh]), page);
+        assert.deepEqual(noFresh[page], before[page].map(([jira]: string[]) => [jira, null]), page);
+      }
+      assert.deepEqual(noJira.intents, { ...before.intents, JIRA_TO_FRESH: null });
+      assert.deepEqual(noFresh.intents, { ...before.intents, FRESH_TO_JIRA: null });
+    }
+  } finally { await f.close(); }
+});
+
 test('a corrupt rule row is an Inbox rules item; GET /api/inbox and /api/health/details still answer 200 (JFSHD-140)', async () => {
   const f = await fixture({ encryptionKey: 'k' });
   try {
@@ -213,6 +275,35 @@ test('a corrupt rule row is an Inbox rules item; GET /api/inbox and /api/health/
     assert.deepEqual(health.json().inbox, { total: inbox.json().total, counts: inbox.json().counts, unavailable: inbox.json().unavailable });
     assert.deepEqual(health.json().inbox.unavailable, []);
     for (const res of [inbox, health]) assert.doesNotMatch(res.body, /SECRET/);
+  } finally { await f.close(); }
+});
+
+test('a job of a rule whose row cannot be parsed fails with a fixed text, never the stored one (JFSHD-209)', async t => {
+  const f = await fixture({ encryptionKey: 'k' });
+  const logged: string[] = [];
+  for (const level of ['error', 'warn'] as const) t.mock.method(console, level, (...args: unknown[]) => { logged.push(inspect(args)); });
+  try {
+    seedRule(f.db);
+    raw(f.db).prepare('UPDATE integrations SET field_mappings = ? WHERE id = ?').run('{"x":SECRET-FIELD', 'r1');
+    const alerts: unknown[] = [];
+    const alertService = { sendFailureAlert: async (alert: unknown) => { alerts.push(alert); return true; } } as unknown as AlertService;
+    const worker = new QueueWorker(f.db, new SyncEngine(f.db, alertService), alertService);
+    f.db.pushQueueJob({ id: 'job', type: 'POLL_SYNC', payload: { integrationId: 'r1', direction: 'JIRA_TO_FRESH', jiraKey: 'SD-1' }, maxAttempts: 2 });
+
+    // It still retries, then fails with an alert (Project Pitfalls §25).
+    for (const [attempts, status] of [[1, 'PENDING'], [2, 'FAILED']] as const) {
+      raw(f.db).prepare("UPDATE queue_jobs SET scheduled_at = '2000-01-01T00:00:00.000Z'").run();
+      assert.equal(await (worker as any).processNext(), true);
+      assert.deepEqual({ ...raw(f.db).prepare("SELECT status, attempts, last_error FROM queue_jobs WHERE id = 'job'").get() },
+        { status, attempts, last_error: 'Integration r1 has invalid configuration' });
+      const queue = await f.get(`/api/queue?status=${status}`);
+      assert.equal(queue.json().jobs[0].lastError, 'Integration r1 has invalid configuration');
+      const inbox = await f.get('/api/inbox');
+      assert.equal(inbox.json().items.jobs.length, status === 'FAILED' ? 1 : 0);
+      for (const res of [queue, inbox]) assert.doesNotMatch(res.body, /SECRET/);
+    }
+    assert.equal(alerts.length, 1);
+    assert.doesNotMatch(JSON.stringify(alerts) + logged.join('\n'), /SECRET/);
   } finally { await f.close(); }
 });
 

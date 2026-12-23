@@ -307,8 +307,8 @@ test('a rule whose connection cannot be read is recorded and skipped; later rule
 });
 
 test('a rule whose clients cannot be built for another reason gets a fixed text; the other rule is still polled (JFSHD-139)', async () => {
-  // Valid JSON without a baseUrl: the connection can be read, but building its client throws a TypeError.
-  const f = unreadableConnectionFixture('{"email":"a","apiToken":"SECRET-TOKEN-123"}');
+  // An invalid cloudId: the connection can be read, but building its client throws.
+  const f = unreadableConnectionFixture('{"baseUrl":"https://bad.example.invalid","email":"a","apiToken":"SECRET-TOKEN-123","cloudId":"SECRET/CLOUD"}');
   const messages: string[] = []; const original = console.error;
   console.error = (...args: any[]) => { messages.push(args.map(arg => typeof arg === 'string' ? arg : inspect(arg, { depth: null })).join(' ')); };
   try {

@@ -2252,10 +2252,14 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
   `SETTINGS_ENCRYPTION_KEY is required to read stored credentials; start the service with the key they were saved with,
   or replace its configuration on the Connections tab` (an `enc:v1:` row while no key is set) or `its stored
   configuration is not valid; replace its configuration on the Connections tab, or restore the database from a backup`
-  (any other decrypt or parse failure). The caught error is discarded. Never put the message of a decrypt or parse of
+  (any other decrypt or parse failure, and a configuration that parses but lacks a required field, JFSHD-208: `baseUrl`,
+  `email` and `apiToken` of a Jira connection, `domain` and `apiKey` of a Freshworks one must be non-empty strings, so a
+  reader may use them without a check; `REQUIRED_CONFIG_FIELDS`). The caught error is discarded. Never put the message of a decrypt or parse of
   stored content into a message, `cause`, log, `last_error`, alert or API answer: V8 quotes the input in a `JSON.parse`
   error (`Unexpected token 'S', ..."apiToken":SECRET-TOK"... is not valid JSON`), credentials included, and `redactError`
-  does not catch that form.
+  does not catch that form. A rule row follows the same rule (JFSHD-209): `getIntegration` throws the fixed `Integration
+  <id> has invalid configuration` when the row cannot be parsed, so that is the `last_error`, alert and trace text of its
+  jobs.
 - **Rule:** building a rule's clients is isolated per rule. Polling wraps `getClients` for each rule: a
   `ConnectionUnreadableError` gives its message, and any other error the fixed `Jira or Freshworks connection cannot be
   read`, to the no-clients branch, which records it as `lastError` on each direction of that rule with the 60 s backoff
@@ -2335,6 +2339,11 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
   (rule list, export, manual sync, links and delete with a corrupt row), `src/tests/dashboardPollNow.test.ts` (the
   invalid rows and their Delete), `src/tests/dashboardLinkStatus.test.ts`
   (health area `rules` opens Sync rules), `src/tests/dashboardInbox.test.ts` (the invalid branch of the rules group).
+  JFSHD-208: `src/tests/connections.test.ts` (each required field missing, blank or not a string; the list, the 409 of the
+  test and the replacement of such a connection), `src/tests/inboxApi.test.ts` (the Queue, Activity logs, Synced issues,
+  the Inbox and health answer 200, with null URLs for the unreadable side only), `src/tests/queueConnectionDeferral.test.ts`
+  (deferred like text that does not parse). JFSHD-209: `src/tests/inboxApi.test.ts` (a job of an invalid rule retries and
+  fails with the fixed text, with nothing stored in `last_error`, the alert, the console, the Queue or the Inbox).
   JFSHD-142: `src/tests/connections.test.ts` (the list with unreadable rows in place and no `config`, the test 409; the
   replacement: the secret and type 400s and the confirmation 409 before any provider call, verification with the
   submitted secret only, the scoped-token cloud ID, and the concurrent repair, deletion and new records during
@@ -2368,14 +2377,16 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
   can be read or the rule is deleted; only its polling health problems and Inbox items show it, and those only while the
   rule is enabled and inside its operating hours. Routes that name an invalid rule row itself still fail:
   `GET /api/integrations/:id`, `/:id/export`, `/:id/links`, `/:id/poll`, `/:id/preview`, `/:id/creation-intents`, a
-  draft preview with its id and a save over it answer the generic 500, with the parse error in the server log only, and a creation-intent resolution
+  draft preview with its id and a save over it answer the generic 500, with the fixed `Integration <id> has invalid configuration` in the server log only, and a creation-intent resolution
   answers 502 with its fixed text. `POST /api/integrations/:id/resync` and an external import over its id answer 400, and
-  a migration dry run or start 500, with the parse error in the body, which can quote part of the stored rule (rules
-  hold no credentials). Most test fixtures register the routes without `safeErrorHandler`, so there these 500 bodies
+  a migration dry run or start 500, with the same fixed text in the body. Most test fixtures register the routes without `safeErrorHandler`, so there these 500 bodies
   carry the message (Fastify's default). Only `DELETE /api/integrations/:id` works: it parses the row only for the snapshot of
   its `DELETE` revision and tolerates a failure there (that revision, like the upgrade's baseline of such a row, has no snapshot, never the stored text), and
   `GET /api/integrations/:id/revisions` lists its history; a rollback over it answers 409 with a fixed text (§40).
-  Jobs of an invalid rule retry and then fail with an alert. Deleting an invalid rule forgets its pairs (§18);
+  Jobs of an invalid rule retry and then fail with an alert; one that failed before JFSHD-209 keeps the parse text in its
+  `last_error` until it runs again or is removed. A damaged `sync_links.metadata` or `creation_intents` snapshot still
+  throws the parser's own message, which reaches the `last_error` and alert of the job that reads it.
+  Deleting an invalid rule forgets its pairs (§18);
   restoring the database from a backup keeps them. `GET /api/integrations/export` leaves invalid rows out without a note
   in the file. Failing closed can over-block: a record whose key or ticket id matches a link or intent on an unreadable
   connection to a different site is `SKIPPED` until that connection can be read and the record is synced again, and its
@@ -4105,10 +4116,9 @@ real error and the earliest time the worker may claim it. Before, a deferral wro
     syncing when claimed, after the connection and rate-limit gates. Other skips the handler makes before the schedule
     (a direction, project or issue type the rule does not sync, an ignored record, a record linked under another rule)
     still show the schedule hold, and the job completes when it is claimed.
-  - A connection whose stored configuration parses but cannot build a client (a hand-edited row without `baseUrl` or
-    `domain`, or an invalid `cloudId`) shows no `CONNECTION` hold: `ruleConnectionProblem` names only missing and
-    unreadable connections, and the worker sends any other client error down the retry path, so it shows as the job's
-    last error after its first attempt (JFSHD-208).
+  - A connection that can be read (§25) but cannot build a client (a hand-edited row with an invalid `cloudId`) shows no
+    `CONNECTION` hold: `ruleConnectionProblem` names only missing and unreadable connections, and the worker sends any
+    other client error down the retry path, so it shows as the job's last error after its first attempt.
   - A job whose payload cannot be parsed is explained from its `integration_id` column; the claim fails it
     (`Corrupt job payload`).
   - `ready` means due with no hold; with two or more slots the background cap (§35) can keep a ready `RESYNC` or
