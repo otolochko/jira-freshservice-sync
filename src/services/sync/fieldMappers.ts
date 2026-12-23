@@ -1,13 +1,13 @@
 /** Field extraction and Jira/Freshworks custom-field mapping helpers. */
 import { adfToHtml, adfToText, normalizeDescription, stripCreationMarkersHtml } from '../jira/adfHelper.js';
 import type { FieldMapping, FreshTicket, IntegrationRule, JiraIssueFields, ValueMapping } from '../../types/index.js';
-import { classifyFreshField, findPreferredFieldMapping, jiraTargetField } from './fieldMapping.js';
+import { classifyFreshField, findPreferredFieldMapping, freshTargetField, jiraTargetField } from './fieldMapping.js';
 import { filterLabelTags, isLabelTagMapping } from './labelTagMerge.js';
 import { currentTrace, type TraceSession } from '../trace/traceContext.js';
 import { isSecretFieldName, traceFieldValue, traceValue } from '../trace/traceValues.js';
 
 /** Kept in fieldMapping.ts, which the browser bundle can include. */
-export { findPreferredFieldMapping, jiraTargetField };
+export { findPreferredFieldMapping, freshTargetField, jiraTargetField };
 
 /** Splits a value-mapping entry such as `Gold (ID: 10257)` into its label and id. */
 export function extractIdAndLabel(str: string): { id?: string; label?: string } {
@@ -392,7 +392,8 @@ class FieldMappingTrace {
 /**
  * Jira fields shaped for Freshworks. `freshAgents` holds the Freshworks agent of each Jira account id the mapped
  * fields hold (`undefined` when none matches); a Jira user becomes that agent id, and a field whose user has none
- * is left out and named in `skipped` (JFSHD-106).
+ * is left out and named in `skipped` (JFSHD-106). With several active mappings into one Freshworks field the first owns it
+ * (JFSHD-220), as in {@link mapCustomFieldsFreshToJira}.
  */
 export function mapCustomFieldsJiraToFresh(
   integration: IntegrationRule,
@@ -402,6 +403,10 @@ export function mapCustomFieldsJiraToFresh(
   freshAgents: Map<string, number | undefined> = new Map()
 ): { subject?: string; description?: string; standard: Record<string, any>; custom: Record<string, any>; skipped: Array<{ field: string; jiraField: string; reason: string }> } {
   const res: { subject?: string; description?: string; standard: Record<string, any>; custom: Record<string, any>; skipped: Array<{ field: string; jiraField: string; reason: string }> } = { standard: {}, custom: {}, skipped: [] };
+  // The first active mapping into a Freshworks field writes it, the one findPreferredFieldMapping gives the handlers for its
+  // change detection and jiraDescriptionDoc for its files; a later one into the same field is ignored, also when the first has
+  // no value to write.
+  const written = new Set<string>();
   const fieldTrace = FieldMappingTrace.open(`Jira → Freshworks (${isCreate ? 'create' : 'update'})`);
 
   for (const [position, mapping] of integration.fieldMappings.entries()) {
@@ -417,6 +422,12 @@ export function mapCustomFieldsJiraToFresh(
       fieldTrace?.skip(position, mapping, mapping.jiraField, mapping.freshField, 'update switch off', 'skipped: update switch off');
       continue;
     }
+    const target = freshTargetField(mapping.freshField);
+    if (written.has(target)) {
+      fieldTrace?.skip(position, mapping, mapping.jiraField, mapping.freshField, 'earlier mapping', `skipped: an earlier mapping writes ${target}`);
+      continue;
+    }
+    written.add(target);
 
     const located = locateFieldValue(jiraFields, mapping.jiraField);
     let val = located.value;
@@ -499,15 +510,12 @@ export function mapCustomFieldsJiraToFresh(
       if (steps && lookups) fieldTrace?.valueMapping(steps, lookups, isList, val);
     }
 
-    if (mapping.freshField === 'subject' || mapping.freshField === 'title') res.subject = val;
-    else if (mapping.freshField === 'description') res.description = val;
+    if (target === 'subject' || target === 'description') res[target] = val;
     else if (val !== undefined) {
       res[freshTarget.kind][freshTarget.key] = val;
     }
     fieldTrace?.field(position, mapping, mapping.jiraField, mapping.freshField, {
-      source: located.path, raw: located.value, read, record: jiraFields, steps, value: val,
-      target: mapping.freshField === 'subject' || mapping.freshField === 'title' ? 'subject'
-        : mapping.freshField === 'description' ? 'description' : `${freshTarget.kind}.${freshTarget.key}`
+      source: located.path, raw: located.value, read, record: jiraFields, steps, value: val, target
     });
   }
 

@@ -24,6 +24,17 @@ export function classifyFreshField(field: string): { kind: 'standard' | 'custom'
   return key ? { kind: 'standard', key } : { kind: 'custom', key: trimmed };
 }
 
+/**
+ * The Freshworks field a mapping names, the same string for every spelling of it (`title` and `subject`, `cf_x` and
+ * `custom_fields.cf_x`): `subject`, `description`, `standard.<key>` or `custom.<key>`. The counterpart of {@link jiraTargetField}.
+ */
+export function freshTargetField(freshField: string): string {
+  if (freshField === 'subject' || freshField === 'title') return 'subject';
+  if (freshField === 'description') return 'description';
+  const { kind, key } = classifyFreshField(freshField);
+  return `${kind}.${key}`;
+}
+
 /** Whether a Jira field key (of a field mapping or a snapshot) reads the issue status: `status`, `status.name`, `fields.status`. */
 export const isJiraStatusField = (key: string): boolean => /^(?:fields\.)?status(?:\.|$)/.test(key);
 

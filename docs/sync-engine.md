@@ -264,6 +264,8 @@ export interface FieldMapping {
 }
 ```
 
+When several active mappings write one field, the first one wins, in either direction: it gives the value and the change detection, and Jira → Freshworks also the files embedded in a description. A later row is not used, also while the first has no value to write ([Project Pitfalls §31](project-pitfalls.md#31-one-way-mappings-claim-only-their-own-field-pair)).
+
 ### Value Conversion
 
 Conversion follows field-specific logic and `valueMapping`; the former `transformType` property was removed. Behavior is:

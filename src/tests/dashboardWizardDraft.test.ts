@@ -535,6 +535,44 @@ test('required create fields: warned only when a Freshworks -> Jira create leave
   assert.deepEqual(named({ direction: 'JIRA_TO_FRESH' }), []);
 });
 
+test('field rows: a later row into a Freshworks field that an earlier row fills on create or on update is warned about (JFSHD-220)', () => {
+  const at = (jiraField: string, freshField: string, over: object = {}) => ({ jiraField, freshField, direction: 'JIRA_TO_FRESH', ...over });
+  const of = (fieldMappings: object[], direction = 'BIDIRECTIONAL') =>
+    warn({ direction, fieldMappings }).filter(w => w.message.startsWith('Field mapping row')).map(w => `${w.stage}: ${w.message}`);
+  const first = at('description', 'description');
+  const second = at('customfield_9', 'description');
+  const turnOff = (switches: string) => `If you do not need it, turn off its ${switches} rather than remove a row: without a row, Freshworks can start to write its Jira field.`;
+  const adviceFor = (when: string) => turnOff(when === ' on updates' ? '"Sync on update"' : when ? '"Sync on create"' : '"Sync on create" and "Sync on update"');
+  const message = (when: string, field = 'description', rows = 'row 1 (description ⟷ description) already fills', advice = adviceFor(when)) =>
+    `fields: Field mapping row 2 (customfield_9 ⟷ ${field}) is not used Jira → Freshworks${when}: ${rows} ${field}, and the first row wins. ${advice}`;
+
+  assert.deepEqual(of([first, second]), [message('')]);
+  assert.deepEqual(of([first, { ...second, direction: 'BIDIRECTIONAL' }], 'JIRA_TO_FRESH'), [message('', undefined, undefined, 'Remove one of the rows.')]);
+  assert.deepEqual(of([{ ...first, syncOnUpdate: false }, second]), [message(' when a ticket is created')]);
+  assert.deepEqual(of([{ ...first, syncOnCreate: false }, second]), [message(' on updates')]);
+  assert.deepEqual(of([first, { ...second, syncOnCreate: false }]), [message('', undefined, undefined, turnOff('"Sync on update"'))]);
+  assert.deepEqual(of([first, { ...second, direction: 'BIDIRECTIONAL' }]),
+    [message('', undefined, undefined, 'It still runs Freshworks → Jira, so it can stay as it is. Changing its direction sends the ticket\'s value to Jira.')]);
+  assert.deepEqual(of([at('summary', 'subject'), at('customfield_9', 'title')]),
+    [message('', 'title', 'row 1 (summary ⟷ subject) already fills')]);
+  assert.deepEqual(of([at('customfield_1', 'cf_x'), at('customfield_9', 'custom_fields.cf_x')]),
+    [message('', 'custom_fields.cf_x', 'row 1 (customfield_1 ⟷ cf_x) already fills')]);
+  assert.match(of([{ ...first, syncOnUpdate: false }, at('customfield_1', 'description', { syncOnCreate: false }), second])[0],
+    /^fields: Field mapping row 3 .*: row 1 \(description ⟷ description\) and row 2 \(customfield_1 ⟷ description\) already fills description/);
+
+  for (const [name, rows] of [
+    ['the first row is off', [{ ...first, syncOnCreate: false, syncOnUpdate: false }, second]],
+    ['the second row is off', [first, { ...second, syncOnCreate: false, syncOnUpdate: false }]],
+    ['each row has its own event', [{ ...first, syncOnUpdate: false }, { ...second, syncOnCreate: false }]],
+    ['the first row is Freshworks -> Jira', [{ ...first, direction: 'FRESH_TO_JIRA' }, second]],
+    ['both rows are Freshworks -> Jira', [{ ...first, direction: 'FRESH_TO_JIRA' }, { ...second, direction: 'FRESH_TO_JIRA' }]],
+    ['blank rows', [at('', 'description'), second, at('customfield_1', ''), at('', '')]],
+    ['different fields', [first, at('customfield_9', 'cf_note')]],
+    ['a custom field named like a standard one', [at('priority', 'status'), at('customfield_9', 'custom_fields.status')]]
+  ] as Array<[string, object[]]>) assert.deepEqual(of(rows), [], name);
+  assert.deepEqual(of([{ ...first, direction: 'BIDIRECTIONAL' }, { ...second, direction: 'BIDIRECTIONAL' }], 'FRESH_TO_JIRA'), [], 'a Freshworks -> Jira rule');
+});
+
 test('status and priority rows: only rows shadowed in every direction they take part in are warned about', () => {
   const statuses = (rows: unknown[], direction = 'BIDIRECTIONAL') => warn({ direction, statusMappings: rows }).filter(w => w.stage === 'statuses').map(w => w.message);
   // Several Jira statuses for one Freshworks code (what auto-map emits) is intended.

@@ -420,7 +420,10 @@ test('each description cell names the field whose text the engine writes, on cre
   for (const [name, fieldMappings] of [...MAPPINGS, ...COMPETING]) {
     const rule = { ...RULE, fieldMappings };
     for (const conflictResolution of ['LAST_WINS', 'JIRA_WINS', 'FRESH_WINS'] as const) {
-      const row = rowOf(rowsOf({ ...rule, conflictResolution }, { platform: 'freshservice' }), 'description');
+      const rows = rowsOf({ ...rule, conflictResolution }, { platform: 'freshservice' });
+      // The first row gives the text and the files (JFSHD-220), so no cell reports a split between rows.
+      assert.doesNotMatch(JSON.stringify(rows), /several mapping rows/i, name);
+      const row = rowOf(rows, 'description');
       const jiraSource = (isCreate: boolean): string | undefined => {
         const owner = findPreferredFieldMapping(fieldMappings, 'JIRA_TO_FRESH', isCreate, m => m.freshField === 'description');
         if (!owner) return 'the Jira description';
@@ -450,6 +453,24 @@ test('a description copied into another field under its plain-text name or anoth
   }
   const mirrored = rowOf(rowsOf({ ...RULE, fieldMappings: [map('description', 'description', { direction: 'FRESH_TO_JIRA' }), map('Description', 'cf_note', { direction: 'JIRA_TO_FRESH' })] }), 'description').jiraToFresh;
   assert.match(mirrored.detail, /copies the Jira description into cf_note\./);
+});
+
+test('a row that an earlier row shadows on create and on update copies the description nowhere, and the report says so', () => {
+  const kept = map('description', 'description', { direction: 'FRESH_TO_JIRA' });
+  const cellOf = (...fieldMappings: FieldMapping[]) => rowOf(rowsOf({ ...RULE, fieldMappings: [kept, ...fieldMappings] }), 'description').jiraToFresh;
+  const copy = map('description', 'cf_note', { direction: 'JIRA_TO_FRESH' });
+  assert.equal(cellOf(copy).state, 'ALLOWED');
+  const shadowed = cellOf(map('customfield_1', 'custom_fields.cf_note', { direction: 'JIRA_TO_FRESH' }), copy);
+  assert.equal(shadowed.state, 'OFF');
+  assert.doesNotMatch(shadowed.detail, /cf_note/);
+  assert.match(cellOf(map('customfield_1', 'cf_note', { direction: 'JIRA_TO_FRESH', ...CREATE_ONLY }), copy).detail, /copies the Jira description into cf_note\./);
+
+  // The other direction, with another spelling of the Jira field.
+  const back = (...fieldMappings: FieldMapping[]) => rowOf(rowsOf({ ...RULE, fieldMappings: [map('description', 'description', { direction: 'JIRA_TO_FRESH' }), ...fieldMappings] }), 'description').freshToJira;
+  const into = map('customfield_5', 'description', { direction: 'FRESH_TO_JIRA' });
+  assert.equal(back(into).state, 'ALLOWED');
+  assert.equal(back(map('fields.customfield_5', 'cf_note', { direction: 'FRESH_TO_JIRA' }), into).state, 'OFF');
+  assert.match(back(map('customfield_5', 'cf_note', { direction: 'FRESH_TO_JIRA', ...UPDATE_ONLY }), into).detail, /copies the Freshworks description into customfield_5\./);
 });
 
 test('the embedded files of the ticket description are those of the field the engine takes them from', () => {

@@ -18,7 +18,7 @@
 // - the labels <-> tags filter: isLabelTagMapping (src/services/sync/labelTagMerge.ts), the only mappings it applies to;
 // - the product of a field: classifyFreshField (src/services/sync/fieldMapping.ts) sends a standard name top-level whatever
 //   the product, and the provider refuses one its product lacks (Project Pitfalls §43).
-import { classifyFreshField } from '../services/sync/fieldMapping.js';
+import { classifyFreshField, freshTargetField } from '../services/sync/fieldMapping.js';
 import { FRESHDESK_ONLY_FIELD_IDS, FRESHSERVICE_ONLY_FIELD_IDS } from './parts/wizard/catalogues.js';
 import type { JiraCreateMetaFieldInfo } from './dto.js';
 
@@ -312,6 +312,30 @@ export function collectWizardWarnings(rule: WarningRule, jiraFields: WarningJira
     direction, usedOnCreate, 'status', 'statuses'));
   warnings.push(...unusedRows((rule.priorityMappings || []).map(r => ({ jira: String(r.jiraPriority ?? ''), fresh: r.freshPriority, direction: r.direction })),
     direction, -1, 'priority', 'priorities'));
+
+  // c2. Field mapping rows an earlier row into the same Freshworks field shadows: the first active one gives the value, its change
+  // detection and its files (mapCustomFieldsJiraToFresh, findPreferredFieldMapping), on create and on update separately.
+  if (direction !== 'FRESH_TO_JIRA') {
+    const writes = (m: WarningFieldMapping, event: 'syncOnCreate' | 'syncOnUpdate'): boolean =>
+      !blank(m.jiraField) && !blank(m.freshField) && m.direction !== 'FRESH_TO_JIRA' && m[event] !== false;
+    for (const [index, mapping] of fieldMappings.entries()) {
+      const events = (['syncOnCreate', 'syncOnUpdate'] as const).filter(event => writes(mapping, event)).map(event => ({ event,
+        owner: fieldMappings.findIndex(m => writes(m, event) && freshTargetField(String(m.freshField)) === freshTargetField(String(mapping.freshField))) }));
+      const shadowed = events.filter(({ owner }) => owner < index);
+      if (shadowed.length === 0) continue;
+      const when = shadowed.length === events.length ? '' : shadowed[0].event === 'syncOnCreate' ? ' when a ticket is created' : ' on updates';
+      const owners = [...new Set(shadowed.map(({ owner }) => owner))].map(owner => `row ${owner + 1} (${mappingRow(fieldMappings[owner], owner).subject})`).join(' and ');
+      const at = mappingRow(mapping, index);
+      // What to do with it without changing what Freshworks -> Jira writes (Project Pitfalls §31): a one-way row of a default pair
+      // claims that direction, also while it is off, and an edited two-way row sends the ticket's value to Jira again.
+      const switches = shadowed.map(({ event }) => event === 'syncOnCreate' ? '"Sync on create"' : '"Sync on update"').join(' and ');
+      const advice = direction === 'JIRA_TO_FRESH' ? 'Remove one of the rows.'
+        : mapping.direction === 'JIRA_TO_FRESH' ? `If you do not need it, turn off its ${switches} rather than remove a row: without a row, Freshworks can start to write its Jira field.`
+          : 'It still runs Freshworks → Jira, so it can stay as it is. Changing its direction sends the ticket\'s value to Jira.';
+      warnings.push({ ...at, check: 'form', summary: `Not used Jira → Freshworks${when}: an earlier row fills the field`,
+        message: `Field mapping row ${index + 1} (${at.subject}) is not used Jira → Freshworks${when}: ${owners} already fills ${String(mapping.freshField).trim()}, and the first row wins. ${advice}` });
+    }
+  }
 
   // d. The status of a Freshworks ticket created from Jira (a rule without status rows at all is saved with the default matrix).
   if (direction !== 'FRESH_TO_JIRA' && rule.statusMappings && !freshStatusOwned) {
