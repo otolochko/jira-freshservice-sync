@@ -137,7 +137,7 @@ test('deleting an integration with corrupt status mappings removes the row', asy
   const f = await fixture();
   t.after(() => f.close());
   corruptStatusMappings(f.db, 'a');
-  assert.throws(() => f.db.getIntegration('a'), SyntaxError);
+  assert.throws(() => f.db.getIntegration('a'), /^Error: Integration a has invalid configuration$/);
 
   const res = await f.del('a');
 
@@ -153,7 +153,13 @@ test('integrationExists checks for a row without parsing its status mappings', t
 
   assert.equal(db.integrationExists('a'), true);
   corruptStatusMappings(db, 'a');
-  assert.throws(() => db.getIntegration('a'), SyntaxError);
+  // A fixed text without a cause: the parser's own message quotes the stored text (JFSHD-209).
+  assert.throws(() => db.getIntegration('a'), (error: Error) => {
+    assert.equal(error.message, 'Integration a has invalid configuration');
+    assert.equal(error.cause, undefined);
+    assert.doesNotMatch(error.stack ?? '', /not json/);
+    return true;
+  });
   assert.equal(db.integrationExists('a'), true);
   assert.equal(db.integrationExists('missing'), false);
 });

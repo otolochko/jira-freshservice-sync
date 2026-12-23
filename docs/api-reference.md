@@ -703,7 +703,7 @@ Lists connections, oldest first.
 
 `usedBy` lists the integrations (`id`, `name`) that reference the connection, in the order of the rule list (newest first). `config` carries only the non-secret fields.
 
-A connection whose stored configuration cannot be read (encrypted while `SETTINGS_ENCRYPTION_KEY` is not set, or it does not decrypt or parse) does not fail the list: it is listed in its place, also with `?type=`, without `config` and with `unreadable: true` and the reason as `error`:
+A connection whose stored configuration cannot be read (encrypted while `SETTINGS_ENCRYPTION_KEY` is not set, or it does not decrypt or parse, or lacks a required field: `baseUrl`, `email` or `apiToken` of a Jira connection, `domain` or `apiKey` of a Freshworks one) does not fail the list: it is listed in its place, also with `?type=`, without `config` and with `unreadable: true` and the reason as `error`:
 
 ```json
 {
@@ -720,7 +720,7 @@ A connection whose stored configuration cannot be read (encrypted while `SETTING
 }
 ```
 
-`error` is a fixed text built from the row, never the stored value. For a configuration that does not decrypt or parse it ends `cannot be read: its stored configuration is not valid; replace its configuration on the Connections tab, or restore the database from a backup` (`Freshworks connection …` for a Freshworks connection). Such a connection cannot be tested ([`409`](#post-apiconnectionsidtest)); its configuration can be replaced with [`PUT /api/connections/:id`](#put-apiconnectionsid), or it can be deleted ([Project Pitfalls §25](project-pitfalls.md)).
+`error` is a fixed text built from the row, never the stored value. For a configuration that does not decrypt or parse, or lacks a required field, it ends `cannot be read: its stored configuration is not valid; replace its configuration on the Connections tab, or restore the database from a backup` (`Freshworks connection …` for a Freshworks connection). Such a connection cannot be tested ([`409`](#post-apiconnectionsidtest)); its configuration can be replaced with [`PUT /api/connections/:id`](#put-apiconnectionsid), or it can be deleted ([Project Pitfalls §25](project-pitfalls.md)).
 
 #### Example cURL
 
@@ -2097,7 +2097,7 @@ Queues a reconciliation of every existing link of the selected integration and r
 
 Each job fetches both records and applies the same authority rules as before: `JIRA_WINS` selects Jira; `FRESH_WINS` selects Freshworks. `LAST_WINS` selects the record with the later valid update timestamp (Jira on ties); invalid timestamps are skipped. A failed fetch is retried by the queue; a record that is not found fails the job and flags the pair as missing a remote record. Disabled rules, direction, and filters still apply. A link retired after queuing is skipped. To resync one pair, use [`POST /api/integrations/:id/links/:linkId/resync`](#post-apiintegrationsidlinkslinkidresync).
 
-Unknown integration or an integration without Jira and Freshworks connections return `400` with `{ "error": "..." }`. So do a connection of the rule that cannot be read (its fixed `… cannot be read: …` text) and a rule row whose configuration cannot be parsed (the parse error, which can quote part of the stored rule; [Project Pitfalls §25](project-pitfalls.md)). See [Sync Engine](sync-engine.md#16-operating-schedule--reconciliation) for details.
+Unknown integration or an integration without Jira and Freshworks connections return `400` with `{ "error": "..." }`. So do a connection of the rule that cannot be read (its fixed `… cannot be read: …` text) and a rule row whose configuration cannot be parsed (the fixed `Integration <id> has invalid configuration`, never the parse error; [Project Pitfalls §25](project-pitfalls.md)). See [Sync Engine](sync-engine.md#16-operating-schedule--reconciliation) for details.
 
 ```bash
 curl -H "Authorization: Bearer $MANAGEMENT_API_TOKEN" -X POST http://localhost:3000/api/integrations/7f8b9c1d-2e3a-4b5c-6d7e-8f9a0b1c2d3e/resync

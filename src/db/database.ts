@@ -418,8 +418,8 @@ export class RuleFolderNotFoundError extends Error {
 
 /**
  * A stored connection whose configuration cannot be read: encrypted while SETTINGS_ENCRYPTION_KEY is not set, or not
- * valid. The message is built from the row only (type, name, id and a next step), never from the decrypt or parse
- * error: JSON.parse quotes the stored text, credentials included.
+ * valid (it does not parse, or lacks a required field). The message is built from the row only (type, name, id and a
+ * next step), never from the decrypt or parse error: JSON.parse quotes the stored text, credentials included.
  */
 export class ConnectionUnreadableError extends Error {
   constructor(readonly connectionId: string, readonly connectionType: Connection['type'], connectionName: string,
@@ -430,6 +430,18 @@ export class ConnectionUnreadableError extends Error {
     this.name = 'ConnectionUnreadableError';
   }
 }
+
+/**
+ * The configuration fields every connection of a type has (the API requires them): readers use them as strings without a
+ * check. `platform` is not one of them: readers only compare it, so none fails without it.
+ */
+const REQUIRED_CONFIG_FIELDS = { jira: ['baseUrl', 'email', 'apiToken'], fresh: ['domain', 'apiKey'] } as const satisfies Record<Connection['type'], readonly string[]>;
+
+/**
+ * The error of a rule row whose stored configuration cannot be parsed. Like ConnectionUnreadableError, the text is built
+ * from the row's id and the parse error is dropped: it quotes the stored text, and the queue stores it as `last_error`.
+ */
+const invalidIntegrationError = (id: string) => new Error(`Integration ${id} has invalid configuration`);
 
 /** A connection whose configuration cannot be read, as GET /api/connections lists it: its row columns and the fixed error. */
 export interface UnreadableConnection {
@@ -1291,11 +1303,15 @@ export class AppDatabase {
   private connectionFromRow(row: any): Connection {
     const stored = row.config as string;
     if (isEncryptedSetting(stored) && !this.settingsKey) throw new ConnectionUnreadableError(row.id, row.type, row.name, 'KEY_MISSING');
-    let config: unknown;
+    let config: any;
     try {
       config = JSON.parse(isEncryptedSetting(stored) ? decryptSetting(stored, this.settingsKey!) : stored);
     } catch {
       // The caught error is discarded: JSON.parse quotes the stored text, credentials included.
+      throw new ConnectionUnreadableError(row.id, row.type, row.name, 'DAMAGED');
+    }
+    const required: readonly string[] = REQUIRED_CONFIG_FIELDS[row.type as Connection['type']];
+    if (!required.every(field => typeof config?.[field] === 'string' && config[field].trim())) {
       throw new ConnectionUnreadableError(row.id, row.type, row.name, 'DAMAGED');
     }
     return { id: row.id, name: row.name, type: row.type, config, createdAt: row.created_at, updatedAt: row.updated_at } as Connection;
@@ -1625,7 +1641,7 @@ export class AppDatabase {
    */
   getAllIntegrations(onInvalid?: (id: string, error: Error) => void): IntegrationRule[] {
     const { rules, invalid } = this.listIntegrations();
-    for (const row of invalid) onInvalid?.(row.id, new Error(`Integration ${row.id} has invalid configuration`));
+    for (const row of invalid) onInvalid?.(row.id, invalidIntegrationError(row.id));
     return rules;
   }
 
@@ -1639,10 +1655,15 @@ export class AppDatabase {
     return Boolean(this.db.prepare('SELECT 1 FROM integrations WHERE id = ?').get(id));
   }
 
+  /** The rule with this id, or null; throws a fixed text when its stored configuration cannot be parsed. */
   getIntegration(id: string): IntegrationRule | null {
     const r = this.db.prepare('SELECT * FROM integrations WHERE id = ?').get(id) as any;
     if (!r) return null;
-    return this.mapIntegrationRow(r);
+    try {
+      return this.mapIntegrationRow(r);
+    } catch {
+      throw invalidIntegrationError(id);
+    }
   }
 
   private mapIntegrationRow(r: any): IntegrationRule {

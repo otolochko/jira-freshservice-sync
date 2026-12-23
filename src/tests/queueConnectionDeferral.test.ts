@@ -108,28 +108,31 @@ test('a job of a deleted integration is not postponed: it consumes attempts and 
   } finally { f.db.close(); }
 });
 
-test('a job of a rule whose connection cannot be read is postponed 60 s without an attempt', async () => {
-  const f = fixture();
-  try {
-    const ids = addConnections(f.db);
-    f.db.saveIntegration({ ...rule, ...ids });
-    (f.db as any).db.prepare("UPDATE connections SET config = 'SECRET-TOKEN-123' WHERE id = ?").run(ids.jiraConnectionId);
-    f.db.pushQueueJob({ id: 'poll', type: 'POLL_SYNC', payload: { integrationId: 'rule', direction: 'JIRA_TO_FRESH', jiraKey: 'P-1' }, maxAttempts: 5 });
-    assert.equal(await run(f.worker), true);
-    const row = queueRow(f.db, 'poll');
-    assert.equal(row.status, 'PENDING');
-    assert.equal(row.attempts, 0);
-    assert.match(row.deferral_reason, /^Jira connection ".*" \(.*\) cannot be read/);
-    assert.equal(row.scheduled_by, 'CONNECTION');
-    assert.equal(row.last_error, null, 'a deferral is not an error');
-    for (const text of [row.deferral_reason, row.last_error ?? '']) assert.doesNotMatch(text, /SECRET/);
-    const delaySec = (Date.parse(row.scheduled_at) - Date.now()) / 1000;
-    assert.ok(delaySec > 55 && delaySec <= 60, `expected ~60 s, got ${delaySec}`);
-    assert.equal(f.handled.length, 0);
-    assert.equal(f.alertsSent.length, 0);
-    assert.equal((f.db as any).db.prepare("SELECT COUNT(*) AS n FROM sync_logs WHERE status = 'FAILED'").get().n, 0);
-  } finally { f.db.close(); }
-});
+// Text that does not parse, and valid JSON without the required baseUrl (JFSHD-208).
+for (const config of ['SECRET-TOKEN-123', '{"email":"a","apiToken":"SECRET-TOKEN-123"}']) {
+  test(`a job of a rule whose connection cannot be read is postponed 60 s without an attempt (${config})`, async () => {
+    const f = fixture();
+    try {
+      const ids = addConnections(f.db);
+      f.db.saveIntegration({ ...rule, ...ids });
+      (f.db as any).db.prepare('UPDATE connections SET config = ? WHERE id = ?').run(config, ids.jiraConnectionId);
+      f.db.pushQueueJob({ id: 'poll', type: 'POLL_SYNC', payload: { integrationId: 'rule', direction: 'JIRA_TO_FRESH', jiraKey: 'P-1' }, maxAttempts: 5 });
+      assert.equal(await run(f.worker), true);
+      const row = queueRow(f.db, 'poll');
+      assert.equal(row.status, 'PENDING');
+      assert.equal(row.attempts, 0);
+      assert.match(row.deferral_reason, /^Jira connection ".*" \(.*\) cannot be read/);
+      assert.equal(row.scheduled_by, 'CONNECTION');
+      assert.equal(row.last_error, null, 'a deferral is not an error');
+      for (const text of [row.deferral_reason, row.last_error ?? '']) assert.doesNotMatch(text, /SECRET/);
+      const delaySec = (Date.parse(row.scheduled_at) - Date.now()) / 1000;
+      assert.ok(delaySec > 55 && delaySec <= 60, `expected ~60 s, got ${delaySec}`);
+      assert.equal(f.handled.length, 0);
+      assert.equal(f.alertsSent.length, 0);
+      assert.equal((f.db as any).db.prepare("SELECT COUNT(*) AS n FROM sync_logs WHERE status = 'FAILED'").get().n, 0);
+    } finally { f.db.close(); }
+  });
+}
 
 test('after a connection deferral the worker goes straight on: a healthy rule\'s background job runs in the same burst', async () => {
   const f = fixture();
@@ -156,8 +159,9 @@ test('a getClients failure other than an unreadable connection takes the normal 
   try {
     const ids = addConnections(f.db);
     f.db.saveIntegration({ ...rule, ...ids });
-    // Valid JSON without a baseUrl: the client cannot be built (a TypeError), but the connection can be read.
-    (f.db as any).db.prepare('UPDATE connections SET config = ? WHERE id = ?').run('{"email":"a","apiToken":"SECRET-TOKEN-123"}', ids.jiraConnectionId);
+    // An invalid cloudId: the client cannot be built, but the connection can be read.
+    (f.db as any).db.prepare('UPDATE connections SET config = ? WHERE id = ?')
+      .run('{"baseUrl":"https://test.atlassian.net","email":"a","apiToken":"SECRET-TOKEN-123","cloudId":"SECRET/CLOUD"}', ids.jiraConnectionId);
     f.db.pushQueueJob({ id: 'poll', type: 'POLL_SYNC', payload: { integrationId: 'rule', direction: 'JIRA_TO_FRESH', jiraKey: 'P-1' }, maxAttempts: 5 });
     assert.equal(await run(f.worker), true);
     const row = queueRow(f.db, 'poll');

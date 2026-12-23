@@ -1555,6 +1555,64 @@ test('connection reads throw a fixed message that never quotes the stored text',
   assert.equal(connectionReader(db)(id), null);
 });
 
+test('a configuration that parses but lacks a required field is as unreadable as one that does not (JFSHD-208)', t => {
+  const db = new AppDatabase(':memory:');
+  t.after(() => db.close());
+  const jira = addJiraConnection(db, { name: 'Jira' });
+  const fresh = addFreshConnection(db, { name: 'Fresh' });
+  const { baseUrl, email, apiToken } = TEST_JIRA_CONFIG;
+  const { platform, domain, apiKey } = TEST_FRESH_CONFIG;
+  const cases: Array<[string, unknown]> = [
+    ...[null, 'SECRET-TEXT', 7, [], {}].flatMap((config): Array<[string, unknown]> => [[jira, config], [fresh, config]]),
+    [jira, { email, apiToken }], [jira, { baseUrl, apiToken }], [jira, { baseUrl, email }],
+    [jira, { baseUrl: { x: 'SECRET-FIELD' }, email, apiToken }], [jira, { baseUrl: '', email, apiToken }], [jira, { baseUrl: '  ', email, apiToken }],
+    [fresh, { platform, apiKey }], [fresh, { platform, domain }], [fresh, { platform, domain: 5, apiKey }], [fresh, { platform, domain: '', apiKey }]
+  ];
+  for (const [id, config] of cases) {
+    storeRawConfig(db, id, JSON.stringify(config));
+    const [type, name] = id === jira ? ['jira', 'Jira'] as const : ['fresh', 'Fresh'] as const;
+    assert.throws(() => db.getConnection(id), (error: unknown) => {
+      assert.ok(error instanceof ConnectionUnreadableError, JSON.stringify(config));
+      assert.equal(error.message, unreadableError(type, name, id, 'DAMAGED'));
+      return true;
+    }, JSON.stringify(config));
+  }
+  // The optional fields may be absent, and so may the platform, which readers only compare.
+  storeRawConfig(db, jira, JSON.stringify({ baseUrl, email, apiToken }));
+  storeRawConfig(db, fresh, JSON.stringify({ domain, apiKey }));
+  assert.deepEqual(db.getJiraConnectionConfig(jira), { baseUrl, email, apiToken });
+  assert.deepEqual(db.getFreshConnectionConfig(fresh), { domain, apiKey });
+});
+
+test('a connection stored without its site is listed as unreadable and can be replaced (JFSHD-208)', async t => {
+  const f = await fixture(t);
+  const logged = captureConsole(t);
+  const providers = stubProviders(t);
+  const jira = addJiraConnection(f.db, { name: 'Jira' });
+  const fresh = addFreshConnection(f.db, { name: 'Fresh' });
+  storeRawConfig(f.db, jira, '{"email":"a","apiToken":"SECRET-OLD"}');
+  storeRawConfig(f.db, fresh, '{}');
+
+  const list = await f.call('GET', '/api/connections');
+  assert.equal(list.statusCode, 200, list.body);
+  assert.deepEqual(list.json().connections.map((c: any) => [c.id, c.unreadable, c.error, c.config]), [
+    [jira, true, unreadableError('jira', 'Jira', jira, 'DAMAGED'), undefined],
+    [fresh, true, unreadableError('fresh', 'Fresh', fresh, 'DAMAGED'), undefined]
+  ]);
+  for (const id of [jira, fresh]) assert.equal((await f.call('POST', `/api/connections/${id}/test`)).statusCode, 409);
+
+  // Nothing stored is reused: without the secret the replacement is refused before any provider call.
+  const blank = await f.call('PUT', `/api/connections/${jira}`, { config: { baseUrl: TEST_JIRA_CONFIG.baseUrl, email: TEST_JIRA_CONFIG.email, apiToken: '' } });
+  assert.equal(blank.statusCode, 400, blank.body);
+  assert.deepEqual([...providers.jiraTokens(), ...providers.freshKeys()], []);
+  for (const [id, config] of [[jira, { ...TEST_JIRA_CONFIG, apiToken: 'NEW-TOKEN' }], [fresh, { ...TEST_FRESH_CONFIG, apiKey: 'NEW-KEY' }]] as const) {
+    const replaced = await f.call('PUT', `/api/connections/${id}`, { config });
+    assert.equal(replaced.statusCode, 200, replaced.body);
+    assert.deepEqual(f.db.getConnection(id)!.config, config);
+  }
+  assert.doesNotMatch(list.body + blank.body + logged(), /SECRET/);
+});
+
 test('listConnections returns an unreadable connection with its row columns and error instead of throwing', t => {
   const db = new AppDatabase(':memory:');
   t.after(() => db.close());
