@@ -195,5 +195,5 @@ This file is loaded into every agent session, so it holds only what an agent wou
 
 - Behaviour details (status codes, response shapes, defaults, limits, per-file descriptions) belong in `docs/`, not here.
 - A feature that adds an invariant adds one line to Hard Rules and, when it opens a new area, one row to Where to Read. Everything else goes to the docs.
-- Do not copy what the code or docs already count or list (route counts, table lists, file trees).
+- Do not copy what the code or docs already count or list (route counts, table lists, full file trees). The Repository Map is the one exception: keep it to folders and the files an agent should open first.
 - Keep it under 200 lines. When it grows past that, move text to `docs/` instead of dropping rules.
