@@ -399,7 +399,7 @@ Stored as boolean integer columns in SQLite:
 | :--- | :--- | :--- | :--- |
 | `syncComments` | `sync_comments` | `1` (true) | Synchronize public replies and user comments bidirectionally. |
 | `syncAttachments` | `sync_attachments` | `1` (true) | Mirror files, attachments, and logs between systems. |
-| `syncOnlyPublicAttachments`| `sync_only_public_attachments`| `0` (false) | When enabled, only public attachments are synced; internal files are skipped. |
+| `syncOnlyPublicAttachments`| `sync_only_public_attachments`| `0` (false) | When enabled, only public attachments are synced; internal files are skipped. While an internal comment has a file that matches no attachment, only files embedded in a public comment or the description are synced. |
 | `syncInternalNotes` | `sync_internal_notes` | `1` (true) | Map Jira internal comments (`jsdPublic: false`) to Freshservice private notes. |
 | `syncInlineImages` | `sync_inline_images` | `1` (true) | Extract inline images from Jira ADF / Freshworks HTML and embed reciprocally. |
 | `pairingCommentEnabled` | `pairing_comment_enabled` | `1` (true) | Automatically post a pairing confirmation comment/note containing the reciprocal ticket link and anti-loop token upon initial creation. |

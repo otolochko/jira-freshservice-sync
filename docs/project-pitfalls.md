@@ -555,10 +555,30 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
   node whether or not it is an image. Under `syncInlineImages` the comment pass sends all of them with the comment's note
   (a public comment: with its public note), and the description pass uploads them in a private note, both also with
   `syncAttachments` off. `syncAttachments` and the attachment pass are not the only way a file crosses.
-- **`syncOnlyPublicAttachments` holds back only a file it can tie to an internal comment.** `collectAdfMedia` reads `media`
-  nodes only, so a file an internal comment holds as `mediaInline`, or as a `media` node that matches no attachment (no
-  `alt`, an unresolved media UUID), is copied as a private note like any file of the issue. The same holds for a file the
-  description embeds too.
+- **An unmatched file of an internal comment holds back the other files (`syncOnlyPublicAttachments`).** The check reads
+  the `media` and `mediaInline` nodes of internal comments (`collectAdfMedia(doc, true)`; the comment and description
+  passes still read `media` only, so a public note does not start carrying new files). When a node matches no attachment
+  of the issue (no ID or `alt` match, and no attachment has its media UUID), only files that a public comment, the Jira
+  description or the field mapped into the ticket description embeds (a node matched to exactly one attachment) are copied.
+  Every other file gets one `SKIPPED` Activity log entry (`hasLogMessage`) and no ledger row, so a later pass copies it once it
+  is embedded publicly or the node is gone. An external image has no ID: its URL and `alt` are read like text, so one that
+  names an attachment holds that file back, and it never counts as unmatched.
+  - **Why:** the unmatched node can stand for any file of the issue, and a copy cannot be taken back. A file name typed in
+    a public comment releases nothing, because a requester can type it.
+  - **Known remainders (accepted):** unrelated files are held back too. The node of a deleted attachment stays in the
+    comment and triggers this. A file that the description or a public comment embeds still crosses through those passes,
+    even when an internal comment refers to it. Jira leaves a comment the connection's account may not read (restricted to a
+    role it lacks) out of the list, while its file stays in the attachments of the issue, so that file is copied; the data
+    visibility report states this condition.
+  - **Check:** `attachmentVisibility.test.ts`, the parity test in `dataVisibility.test.ts` and the pass counts in
+    `traceAttachments.test.ts`. Seen on a live Jira Cloud (2026-12-23): `mediaInline` comes without `alt`, with the media
+    UUID of the attachment.
+- **The media UUID of a node decides before its `alt`** in this check. The `alt` can be the name of another file, because a
+  user can edit it. The attachment the `alt` names counts only when it has the node's UUID, or when no attachment has it and
+  Jira gives no UUID for the named one; an internal comment's `alt` always holds the named file back as well. A lookup that
+  Jira refuses with a definite 4xx (404, for example) leaves only that attachment without a UUID; 401, 403, 408, 429, 5xx and
+  network errors fail the pass. `resolveJiraMediaAttachments`, which the comment and description passes use, still takes the
+  `alt` first.
 - **Several active rows into the Freshworks `description` split it.** `mapCustomFieldsJiraToFresh` lets the last row
   overwrite the text, while `jiraDescriptionDoc` takes the embedded files from the first
   (`findPreferredFieldMapping`). Nothing refuses such a rule; the data visibility report names both fields.

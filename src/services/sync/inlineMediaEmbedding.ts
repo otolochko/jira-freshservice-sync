@@ -100,11 +100,15 @@ export function hasMediaSingle(doc: any): boolean {
   return Array.isArray(doc?.content) && doc.content.some((node: any) => node?.type === 'mediaSingle');
 }
 
-/** The attributes of every media node of an ADF document, in document order. */
-export function collectAdfMedia(doc: any): any[] {
+/**
+ * The attributes of every media node of an ADF document, in document order. A file placed inside a line of text is a
+ * `mediaInline` node: only the `syncOnlyPublicAttachments` check asks for those too (`withInline`), because the comment
+ * and description passes transfer every node returned here (Project Pitfalls §4).
+ */
+export function collectAdfMedia(doc: any, withInline = false): any[] {
   const media: any[] = [];
   const visit = (node: any): void => {
-    if (node?.type === 'media') media.push(node.attrs || {});
+    if (node?.type === 'media' || (withInline && node?.type === 'mediaInline')) media.push(node.attrs || {});
     for (const child of Array.isArray(node?.content) ? node.content : []) visit(child);
   };
   visit(doc);

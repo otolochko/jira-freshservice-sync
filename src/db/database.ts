@@ -3099,6 +3099,11 @@ export class AppDatabase {
     currentTrace()?.noteSyncLog(log, run);
   }
 
+  /** Whether an entry with exactly this message exists for the issue: for a skip that is logged once, not on every pass. */
+  hasLogMessage(integrationId: string, jiraKey: string, message: string): boolean {
+    return Boolean(this.db.prepare('SELECT 1 FROM sync_logs WHERE jira_key = ? AND integration_id = ? AND message = ? LIMIT 1').get(jiraKey, integrationId, message));
+  }
+
   getLogs(limit = 100, offset = 0, status?: string): SyncLog[] {
     let query = 'SELECT * FROM sync_logs';
     const params: any[] = [];

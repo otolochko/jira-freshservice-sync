@@ -186,7 +186,7 @@ test('Jira → Freshworks: the images of every kind of comment travel as their r
       const writes = carrying(await toFresh(h, options, [jiraComment('c1', kind, 'see', media('101', 'picture.png'))], [jiraFile('101', 'picture.png')]), 'picture.png');
       if (cell.state === 'OFF') { assert.deepEqual(writes, [], label); continue; }
       assertNamesKinds(cell, options, rowId === 'privateImage', label);
-      if (cell.state === 'DEPENDS') { assertUntied(cell, writes, label); continue; }
+      if (cell.state === 'DEPENDS') { assertHeldBack(cell, writes, label); continue; }
       assert.equal(cell.state, 'ALLOWED', label);
       assert.equal(writes.length, 1, label);
       assert.match(cell.detail, writes[0].private ? /private note/ : /public note/, label);
@@ -195,23 +195,48 @@ test('Jira → Freshworks: the images of every kind of comment travel as their r
   }
 });
 
-/** A file or image of an internal comment under "only public": held back when tied to the comment, as in the samples here. */
-function assertUntied(cell: Cell, writes: Write[], label: string): void {
+/** A file or image of an internal comment under "only public": held back, unless it is also embedded publicly. */
+function assertHeldBack(cell: Cell, writes: Write[], label: string): void {
   assert.deepEqual(writes, [], label);
-  assert.match(cell.detail, /cannot be tied to the comment counts as a file of the issue|Any other file counts as a file of the issue/, label);
+  assert.match(cell.detail, /(A file|An image) is held back if the Jira account of the connection can read the comment; then only one that a public comment or the description embeds too can still cross\./, label);
   assert.match(cell.audience, /^Agents who can open the ticket/, label);
 }
 
-test('a file of an internal comment that the engine cannot tie to it crosses under "only public", as its rows say', async t => {
+test('a file behind an unmatched node of an internal comment crosses only when embedded publicly too, as its rows say', async t => {
   const h = harness(t);
-  const options = { syncOnlyPublicAttachments: true, syncAttachments: true, syncInternalNotes: true };
-  const rows = rowsOf({ ...RULE, ...options });
-  for (const rowId of ['privateFile', 'privateImage']) assert.equal(rowOf(rows, rowId).jiraToFresh.state, 'DEPENDS', rowId);
-  const inline = { type: 'paragraph', content: [{ type: 'mediaInline', attrs: { id: '101', type: 'file' } }] };
-  const unresolved = { type: 'mediaGroup', content: [{ type: 'media', attrs: { id: '5b1c0f0e-uuid', type: 'file' } }] };
-  for (const [name, node] of [['mediaInline', inline], ['media without a match', unresolved]] as const) {
-    const writes = carrying(await toFresh(h, options, [jiraComment('c1', 'internal', 'see', node)], [jiraFile('101', 'secret.pdf')]), 'secret.pdf');
-    assert.deepEqual(writes.map(write => write.private), [true], name);
+  const unmatched = { id: '5b1c0f0e-9d0a-4c57-8a43-6f1f6f0f2b11', type: 'file' };
+  const nodes = [
+    ['media', { type: 'mediaGroup', content: [{ type: 'media', attrs: unmatched }] }],
+    ['mediaInline', { type: 'paragraph', content: [{ type: 'mediaInline', attrs: unmatched }] }],
+  ] as const;
+  let checked = 0;
+  for (const options of COMBINATIONS) {
+    const rows = rowsOf({ ...RULE, ...options });
+    for (const [rowId, file, block] of [['privateFile', 'report.pdf', 'mediaGroup'], ['privateImage', 'picture.png', 'mediaSingle']] as const) {
+      if (rowOf(rows, rowId).jiraToFresh.state !== 'DEPENDS') continue;
+      checked++;
+      const record = rowOf(rows, 'recordFile').jiraToFresh;
+      assert.equal(record.state, 'DEPENDS', describeOptions(options));
+      assert.match(record.detail, /While an internal comment embeds a file that matches no attachment/, describeOptions(options));
+      for (const [type, node] of nodes) {
+        const label = `${type} in ${rowId}: ${describeOptions(options)}`;
+        const comments = [jiraComment('c1', 'internal', 'see', node)];
+        const files = [jiraFile('101', file)];
+        assert.deepEqual(carrying(await toFresh(h, options, comments, files), file), [], label);
+        const shown = [...comments, jiraComment('c2', 'flaggedPublic', 'shown', media('101', file, block))];
+        assert.notDeepEqual(carrying(await toFresh(h, options, shown, files), file), [], label);
+      }
+      // The recordFile row: the same loose file, without the unmatched node.
+      const plainComment = [jiraComment('c1', 'internal', 'see')];
+      const loose = carrying(await toFresh(h, options, plainComment, [jiraFile('101', file)]), file);
+      assert.deepEqual(loose.map(write => write.private), [true], `${rowId} without the node: ${describeOptions(options)}`);
+    }
+  }
+  assert.ok(checked > 0);
+  // Another field that fills the ticket description is public as well, and the rows have to name it.
+  const mapped = rowsOf({ ...RULE, syncOnlyPublicAttachments: true, fieldMappings: [{ jiraField: 'customfield_1', freshField: 'description', direction: 'JIRA_TO_FRESH' }] });
+  for (const rowId of ['recordFile', 'privateFile', 'privateImage']) {
+    assert.match(rowOf(mapped, rowId).jiraToFresh.detail, /a public comment, the Jira description or a field that fills the ticket description/, rowId);
   }
 });
 
@@ -255,8 +280,9 @@ test('Jira → Freshworks: the files of every kind of comment travel as their ro
       const comments = [jiraComment('c1', kind, 'see', attachedFile('101', 'report.pdf'))];
       const writes = carrying(await toFresh(h, options, comments, [jiraFile('101', 'report.pdf')]), 'report.pdf');
       if (cell.state !== 'OFF') assertNamesKinds(cell, options, rowId === 'privateFile', label);
-      if (rowId === 'privateFile' && cell.state === 'DEPENDS') { assertUntied(cell, writes, label); continue; }
+      if (rowId === 'privateFile' && cell.state === 'DEPENDS') { assertHeldBack(cell, writes, label); continue; }
       assertFileCell(cell, writes, label);
+      if (rowId === 'publicFile' && options.syncAttachments && options.syncOnlyPublicAttachments) assert.match(cell.detail, /unless an internal comment (holds it back as in the row above|refers to the same file)/, label);
       // A file in a public note reaches the requester, and the row has to say so.
       if (cell.state !== 'OFF') assert.equal(/In the public note/.test(cell.audience), writes[0].private === false, label);
       if (cell.state !== 'DEPENDS') continue;
