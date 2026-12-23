@@ -772,16 +772,38 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
 ## 8. Truncated scans must not advance the checkpoint past what was seen
 
 - **Never checkpoint a capped or truncated scan past the last record actually seen:** when a listing
-  hits a page cap (Freshdesk: 300 pages), either advance only to the last seen ordering key
-  (`updated_at`, ascending, minus the overlap window) and only if that is real progress, or keep the
-  checkpoint and fail. Checkpointing to "now" silently drops every record on the unread pages. On Freshdesk the
-  partial cursor is also taken when the direction budget runs out after real progress (JFSHD-171), and the final
-  budget check before completing is skipped for a partial cursor, because every page up to it is queued.
+  stops early, either advance only to the last seen ordering key (`updated_at`, ascending) and only if
+  that is real progress, or keep the checkpoint and fail. Checkpointing to "now" silently drops every record on the
+  unread pages. A Freshworks scan of either product that stops at its page cap, the direction budget or an HTTP 429
+  after progress advances to the point read up to (JFSHD-171, JFSHD-195), and the final budget check before
+  completing is skipped for a partial cursor, because every page up to it is queued. A Jira scan still fails.
   - **Why:** a retained checkpoint alone makes the window grow forever; a "now" checkpoint loses data.
-  - **Check:** `src/services/polling/pollingService.ts` Freshworks loop; the partial cursor is set
-    only when `lastUpdatedAt - OVERLAP_MS > since`, and the sweep is skipped for that cycle.
-- **A partial scan is recorded and shown, never as a plain completed cycle (JFSHD-171):** a cycle that stops at the
-  Freshdesk page cap or the direction budget completes with `scan = 'PARTIAL'`, which `completePollingCycle` writes to
+  - **Check:** `src/services/polling/pollingService.ts` Freshworks loop; `stopAt` sets the partial cursor only when
+    `from` moved past `since`, and the sweep is skipped for that cycle.
+- **Freshworks discovery walks `updated_at`, not page numbers (JFSHD-195):**
+  - **Rule:** both products are listed by `order_by=updated_at&order_type=asc`, 100 per page. After a full page the
+    next request asks `updated_since` = one second before the last *settled* ticket (updated more than `OVERLAP_MS`
+    before the pass start), page 1; page numbers only when a page gives no progress. The cycle after a `PARTIAL` one
+    starts exactly at the checkpoint, without the overlap, so any progress of a second or more counts. A refused
+    `order_by` (HTTP 400 naming the field) or a page out of order reads the window again by page number, and that
+    cycle cannot end as partial: Freshservice in its default order; Freshdesk always gets `order_by=updated_at`, so a
+    refusal there fails the cycle. The first partial scan after a full one can set the checkpoint up to five minutes
+    earlier than it was (it started from the overlap); do not refuse that, or a burst larger than one cycle never ends.
+  - **Why:** by page number, a ticket updated during the scan moves to the end and shifts an unread one onto a page
+    already read. A ticket updated during a request could be listed at its old place with its new time, so it is no
+    proof of progress. 30 per page met the listing's own per-minute limit on a large backlog and restarted from the
+    same checkpoint each time. The Freshservice reference documents only creation time as the order and does not name
+    `order_by`; its API validates it against a list that contains `updated_at`. Checked live on 2026-12-23 on a
+    Freshservice sandbox: order correct in all three workspaces, `updated_since` includes a ticket updated in that
+    same second, and the order without `order_by` is creation time. Freshdesk was not checked live (suspended
+    sandbox).
+  - **Known remainder:** a group of tickets updated in the same second that is larger than one cycle can read makes no
+    progress and fails every cycle (Bulk Migration); inside it pages are still read by number, so the old shift is
+    possible there. A listing that accepted `order_by` but ignored it is noticed only when two settled tickets of one
+    full page are out of order. A Freshdesk catch-up that was partial at the upgrade continues once without the overlap.
+  - **Check:** `src/tests/polling.test.ts` and `src/tests/freshClient.test.ts` (tests named (JFSHD-195)).
+- **A partial scan is recorded and shown, never as a plain completed cycle (JFSHD-171):** a cycle that stops at a
+  Freshworks page cap, the direction budget or a rate limit completes with `scan = 'PARTIAL'`, which `completePollingCycle` writes to
   `polling_state.last_scan` in the same update as the cursor; a full cycle writes `'FULL'`, and `failPollingCycle`
   never touches it, so it always describes the last completed cycle. Health derives `coverage` from it
   (`pollingCoverageOf`: `CATCHING_UP` for `PARTIAL`, after `FAILED`, `OVERDUE` and `RATE_LIMITED`, before `CURRENT`),
@@ -790,12 +812,12 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
   `GET /api/stats/daily` and the Overview runs chart, but neither as a sync nor as a failed run). A scan without progress still throws and keeps the previous checkpoint with a
   `lastError`. Never show "last poll" alone as proof that a direction is current, and never write a sweep timestamp for
   a check that was not queued.
-  - **Why:** after a long downtime Freshdesk returns only part of the changes per cycle; a fresh completion time next
+  - **Why:** after a long downtime a cycle reads only part of the changes per cycle; a fresh completion time next
     to an old checkpoint hid that, and a deferred sweep with a fresh time claimed a check that never ran.
   - **Known remainders:** a row completed before the upgrade shows "scan result not recorded yet" until its next
     completed cycle (`last_scan` is NULL). The budget partial path applies only when the budget has run out before a page
     request: a scan whose last, short page returns after the deadline still fails at the final budget check and keeps
-    the checkpoint, and its retry usually stops between pages and completes as partial. On Freshservice and Jira a scan that runs out of its 120 s budget still
+    the checkpoint, and its retry usually stops between pages and completes as partial. A Jira scan that runs out of its 120 s budget still
     fails and keeps the checkpoint (oversized windows need Bulk Migration). The Settings card lists no row for a rule
     whose stored configuration cannot be parsed (it is a `rules` health problem and Inbox item instead). A sweep
     timestamp is the time the pairs were queued, not the time their checks completed.
@@ -1987,7 +2009,7 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
   (`metadataFailure`, §33); catalogue reads send no page to a paused or held site, but the other metadata requests do
   not wait for a pause or hold already in force, so one sent during it can meet a 429;
   429s swallowed by `getEditMeta`, `createRemoteLink` and `linkRecordsReadable` feed pacing but pause nothing;
-  a 429 during polling discovery still fails the cycle (`lastError`, a FAILED `RECONCILE` entry when the text changes,
+  a 429 during polling discovery still fails the cycle when the scan made no progress, and always for Jira (`lastError`, a FAILED `RECONCILE` entry when the text changes,
   which Run success counts as a failed run, and the repeated-failure alert after three cycles in a row);
   `creationRecovery.ts` drops `response` from a failed marker lookup, so a 429 there consumes an attempt; address
   aliases split one site into two buckets (§18); pauses live in memory (parked `scheduled_at` survives a restart);
@@ -2509,9 +2531,10 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
   lists by `updated_at`, so a ticket updated during the scan moves to the end and shifts every later ticket up one
   place, and one of them lands on a page already read. By creation time an update moves nothing, a new ticket is
   appended, and a ticket that newly matches `updated_since` only repeats one already read (de-duplicated). The default
-  scan and the polling request never ask for this order; their only option is the rule's workspace (§45).
-- **Rule:** on Freshservice only a match counts. Its ticket listing documents no `order_by` (the client never sends
-  one there) and covers one workspace, the rule's `freshWorkspaceId` or, without one, the primary workspace (§45), while
+  scan never asks for this order; its only option is the rule's workspace (§45). Polling asks for `updated_at` and 100
+  per page, and goes by update time instead of page numbers (§8).
+- **Rule:** on Freshservice only a match counts. The scan sends no `order_by` there (the
+  reference names none; only polling does, §8), and the listing covers one workspace, the rule's `freshWorkspaceId` or, without one, the primary workspace (§45), while
   a rule may create tickets in another workspace (`workspace_id` is a mappable field, and the operator's scan does not
   read the mapping). A Freshservice scan without a match therefore answers `searchIncomplete` ("Sync Hub reads one
   Freshservice workspace at a time, so a scan without a match is not proof that no ticket has the marker"), so every
@@ -2562,7 +2585,7 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
   the lock held during the search, a different or reopened `createdAt`, the conditional update, removed `FAILED` and
   kept `PENDING` jobs, the `RECONCILE` entry), `src/tests/creationRecovery.test.ts` (bounded scan errors and
   `created_at` ordering, the unchanged default, `created_at` reset on reopen), `src/tests/freshClient.test.ts` (the
-  ordering parameter on Freshdesk only, unchanged polling params), `src/tests/dashboardInbox.test.ts`,
+  ordering parameter per product, what polling asks for), `src/tests/dashboardInbox.test.ts`,
   `src/tests/dashboardWriteSafety.test.ts` (confirmations, sequence checks, the second confirmation).
 
 ## 29. Error hints read stored classifier text; they never fix anything

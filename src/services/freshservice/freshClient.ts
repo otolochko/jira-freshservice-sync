@@ -414,15 +414,18 @@ export class FreshClient {
   }
 
   /**
-   * Incremental discovery; never falls back to an unfiltered listing on errors. Freshdesk lists by `updated_at`, or by
-   * creation time with `orderBy: 'created_at'` (an operator's marker scan: an update then does not move a ticket
-   * between pages). Freshservice documents no `order_by` for tickets, so it always gets its default order; it lists the
-   * workspace `workspaceId`, or the primary one without it.
+   * Tickets updated since `updatedSince`, oldest first; never falls back to an unfiltered listing on errors. Freshdesk
+   * lists by `updated_at`, or by creation time with `orderBy: 'created_at'` (an operator's marker scan: an update then
+   * does not move a ticket between pages). Freshservice documents creation time as its only order; it also takes
+   * `order_by=updated_at`, sent only when a caller asks for it because the reference does not name it (polling, which
+   * handles a refusal, Project Pitfalls §8). It lists the workspace `workspaceId`, or the primary one without it.
    */
-  async getUpdatedTickets(updatedSince: string, page = 1, options: { orderBy?: 'created_at'; workspaceId?: number } = {}): Promise<FreshTicket[]> {
-    const order = this.config.platform === 'freshdesk' ? { order_by: options.orderBy ?? 'updated_at' } : {};
+  async getUpdatedTickets(updatedSince: string, page = 1,
+    options: { orderBy?: 'created_at' | 'updated_at'; perPage?: number; workspaceId?: number } = {}): Promise<FreshTicket[]> {
+    const order = this.config.platform === 'freshdesk' ? { order_by: options.orderBy ?? 'updated_at' }
+      : options.orderBy === 'updated_at' ? { order_by: options.orderBy } : {};
     const res = await this.client.get('/api/v2/tickets', {
-      params: { updated_since: updatedSince, page, per_page: 30, order_type: 'asc', ...order, ...this.workspaceParam(options.workspaceId) }
+      params: { updated_since: updatedSince, page, per_page: options.perPage ?? 30, order_type: 'asc', ...order, ...this.workspaceParam(options.workspaceId) }
     });
     const tickets = Array.isArray(res.data) ? res.data : res.data?.tickets;
     if (!Array.isArray(tickets)) throw new Error('Invalid Freshworks ticket listing response');

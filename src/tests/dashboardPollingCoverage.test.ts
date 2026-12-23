@@ -81,7 +81,7 @@ test('the last cycle line tells a full scan, a partial scan, an unrecorded scan 
   const date = app.formatDate(NOW);
   assert.equal(app.pollingScanText(polled('JIRA_TO_FRESH')), 'Last cycle completed ' + date + ' · full scan');
   assert.equal(app.pollingScanText(polled('FRESH_TO_JIRA', { lastScan: 'PARTIAL' })),
-    'Last cycle completed ' + date + ' · partial scan: stopped at the Freshdesk page or time limit; the next cycle continues from the checkpoint');
+    'Last cycle completed ' + date + ' · partial scan: stopped at a Freshworks page, time or rate limit; the next cycle continues from the checkpoint');
   assert.equal(app.pollingScanText(polled('FRESH_TO_JIRA', { lastScan: null })), 'Last cycle completed ' + date + ' · scan result not recorded yet');
   assert.equal(app.pollingScanText(polled('FRESH_TO_JIRA', { lastCompletedAt: null, lastScan: null })), 'No completed cycle yet');
 });
@@ -124,7 +124,7 @@ test('markup: the card intro explains discovery, the queue write before the chec
   assert.ok(intro.includes('Discovery finds changed records and writes them to the queue, and only then moves the checkpoint'));
   assert.ok(intro.includes('delivery to the other side happens later, when the queue worker runs those jobs (see Queue)'));
   assert.ok(intro.includes('First activation checks the last five minutes; use Bulk migration for older unlinked tickets.'));
-  assert.ok(intro.includes('A partial scan (Freshdesk page or time limit) moves the checkpoint only to the last ticket it read and continues at once; linked-pair checks wait until it has caught up.'));
+  assert.ok(intro.includes('A partial scan (a Freshworks page, time or rate limit) moves the checkpoint only to the last ticket it read and continues at once, or when the rate limit ends; linked-pair checks wait until it has caught up.'));
 });
 
 test('markup: the empty text shows only once a readable health report holds no polling row; an error report says the status cannot be read', () => {

@@ -925,7 +925,7 @@ test('updateTicket handles bypass_mandatory per platform, field mapping, and res
   assert.equal(deskCalls[0].config, undefined);
 });
 
-test('getUpdatedTickets lists Freshdesk by creation time only when asked to, and never sends order_by to Freshservice', async () => {
+test('getUpdatedTickets lists Freshdesk by creation time only when asked to, and sends Freshservice only the order_by polling asks for (JFSHD-195)', async () => {
   for (const platform of ['freshservice', 'freshdesk'] as const) {
     const client = createClient(platform);
     const params: any[] = [];
@@ -933,11 +933,13 @@ test('getUpdatedTickets lists Freshdesk by creation time only when asked to, and
     await client.getUpdatedTickets('2026-01-01T00:00:00Z', 3, { orderBy: 'created_at' });
     await client.getUpdatedTickets('2026-01-01T00:00:00Z', 3);
     await client.getUpdatedTickets('2026-01-01T00:00:00Z', 3, {});
+    await client.getUpdatedTickets('2026-01-01T00:00:00Z', 3, { orderBy: 'updated_at', perPage: 100 });
     const polling = { updated_since: '2026-01-01T00:00:00Z', page: 3, per_page: 30, order_type: 'asc', ...(platform === 'freshdesk' ? { order_by: 'updated_at' } : {}) };
     assert.deepEqual(params, [
       { updated_since: '2026-01-01T00:00:00Z', page: 3, per_page: 30, order_type: 'asc', ...(platform === 'freshdesk' ? { order_by: 'created_at' } : {}) },
       polling,
       polling,
+      { ...polling, per_page: 100, order_by: 'updated_at' },
     ], platform);
   }
 });
