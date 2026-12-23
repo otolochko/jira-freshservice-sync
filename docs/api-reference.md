@@ -67,6 +67,7 @@ The **Jira ⟷ Freshworks Sync Hub** exposes a RESTful management API and pollin
   - [POST /api/integrations/:id/poll](#post-apiintegrationsidpoll)
   - [POST /api/integrations/:id/preview](#post-apiintegrationsidpreview)
   - [POST /api/integrations/preview-draft](#post-apiintegrationspreview-draft)
+  - [POST /api/integrations/routing-check](#post-apiintegrationsrouting-check)
   - [GET /api/integrations/:id/creation-intents](#resolving-uncertain-remote-creations)
   - [POST /api/integrations/:id/creation-intents/resolve](#resolving-uncertain-remote-creations)
   - [POST /api/integrations/:id/creation-intents/reject](#post-apiintegrationsidcreation-intentsreject)
@@ -1297,7 +1298,7 @@ Pauses or resumes sync for maintenance. Rules keep their `enabled` flag. The sta
 - **Held:** polling starts no pass (a running direction stops at its next page without completing, so its checkpoint stays), the queue worker claims no job (waiting jobs use no attempt) and historical migrations wait before their next page or item. These background loops write nothing to Jira or Freshworks until the resume, except work that was already running when the pause started: a queue job finishes, and so does a migration item whose sync had begun (fields, comments, attachments, sub-tasks).
 - **Queued:** manual pushes, resyncs, retries, `POST /api/sync/manual`, creation-intent resolutions and rejections and the initial sync of a manual link are accepted; their jobs wait in the queue until the resume. A rejection's marker search still reads the target provider inside the request.
 - **Refused with 409:** `POST /api/migration/start` (a dry run is allowed), Poll Now (`POST /api/integrations/:id/poll`) and a manual link with pairing artifacts (`POST /api/integrations/:id/links` with `pairingArtifacts` true, the default), whose ID fields, remote link and pairing comment and note would be written to Jira and Freshworks inside the request. A manual link with `pairingArtifacts: false` only reads both records and is accepted.
-- **Not held:** read-only requests (connection tests, metadata including the Jira create screen, JQL tests, rule previews of saved rules and of drafts, dry runs, the record reads of a manual link without artifacts or of retiring a pair) still call the providers.
+- **Not held:** read-only requests (connection tests, metadata including the Jira create screen, JQL tests, rule previews of saved rules and of drafts, routing checks, dry runs, the record reads of a manual link without artifacts or of retiring a pair) still call the providers.
 
 - **Method**: `POST`
 - **Path**: `/api/settings/maintenance`
@@ -2216,6 +2217,120 @@ The same read-only dry run as [`POST /api/integrations/:id/preview`](#post-apiin
 curl -H "Authorization: Bearer $MANAGEMENT_API_TOKEN" -X POST http://localhost:3000/api/integrations/preview-draft \
   -H "Content-Type: application/json" \
   -d '{ "rule": { "jiraProjectKey": "ITSM", "jiraIssueType": "Incident", "jiraConnectionId": "'"$JIRA_CONNECTION_ID"'", "freshConnectionId": "'"$FRESH_CONNECTION_ID"'" }, "freshTicketId": 4521 }'
+```
+
+---
+
+### POST /api/integrations/routing-check
+
+Checks one Jira issue or Freshworks ticket against every rule on its site, optionally with the rule editor's unsaved rule. Read-only: no database write, lock, job, log entry or remote write (the JQL check posts to Jira's `jql/match`, which is a query). It also answers while sync is paused for maintenance. The decisions and their order are in [Sync Engine](sync-engine.md#routing-check-one-record-every-rule).
+
+- **Request body**:
+  - `connectionId` (string, required): the connection the record is read through, a Jira connection for `jiraKey` and a Freshworks connection for `freshTicketId`.
+  - Exactly one of `jiraKey` (string) or `freshTicketId` (string or number).
+  - `rule` (object, optional): an unsaved rule, the body of [`POST /api/integrations`](#post-apiintegrations), validated and normalised as [`preview-draft`](#post-apiintegrationspreview-draft) does. With the `id` of a saved rule it stands in for that rule. It must use `connectionId`, or another connection to the same site, on the record's side.
+
+```json
+{ "connectionId": "8d1f...", "jiraKey": "ITSM-304" }
+```
+
+- **200 OK**:
+
+```json
+{
+  "record": { "system": "jira", "id": "ITSM-304", "requestedId": "ITSM-304", "title": "VPN gateway packet drops in US-East", "connection": { "id": "8d1f...", "name": "Jira Cloud" } },
+  "holders": [],
+  "overlap": false,
+  "maintenancePaused": false,
+  "rules": [
+    {
+      "integrationId": "7f8b9c1d-2e3a-4b5c-6d7e-8f9a0b1c2d3e",
+      "name": "ITSM incidents",
+      "draft": false,
+      "enabled": true,
+      "direction": "BIDIRECTIONAL",
+      "connection": { "id": "8d1f...", "name": "Jira Cloud" },
+      "target": "Freshservice: type Incident, group 27000012345",
+      "outcome": "MATCH",
+      "steps": [
+        { "check": "ROUTING", "result": "PASSED", "text": "Matches project ITSM, type Incident" },
+        {
+          "check": "FILTERS",
+          "result": "PASSED",
+          "text": "Matches the trigger filters for new records",
+          "filters": [
+            { "kind": "CONDITION", "depth": 0, "text": "priority EQUALS \"High\"", "result": true, "values": "[\"high\",\"2\"]" }
+          ]
+        },
+        { "check": "JQL", "result": "PASSED", "text": "Matches the JQL filter: labels = vpn" }
+      ],
+      "hold": null,
+      "blockers": []
+    }
+  ]
+}
+```
+
+| Field | Description |
+|---|---|
+| `record.system` | `jira` or `fresh`. |
+| `record.id` / `record.requestedId` | The id the provider returned (a moved Jira issue has its current key) and the one that was asked for. |
+| `record.title` | The issue summary or ticket subject, `""` when empty. |
+| `record.connection` | `{ id, name }` of `connectionId`. |
+| `holders` | Every link and unfinished creation of the record on its site, whatever connection it went through. |
+| `holders[].kind` | `LINK` (a synced pair) or `CREATION` (a creation intent of the record's direction that is not rejected and has no link). |
+| `holders[].integrationId`, `integrationName`, `connection` | The owning rule (the name is the id when the rule is gone) and the connection `{ id, name }` it went through. |
+| `holders[].counterpart` | The other record (`#12` or an issue key); `null` while the outcome of a creation is unknown. |
+| `holders[].siteUnknown` | `true` when that connection cannot be read, so it only counts as the same site and the entry may be another site's record; otherwise absent. |
+| `overlap` | Two or more enabled rules have `outcome` `MATCH`: whichever job runs first links the record. |
+| `maintenancePaused` | Sync is paused for maintenance, so no rule runs now. |
+| `rules` | Every rule whose connection on the record's side is `connectionId` or another connection to the same site, ordered by `outcome` (the order of the outcome table), then enabled first, then name. Empty when there is none. |
+| `rules[].integrationId` | `null` for a draft that is not saved yet. |
+| `rules[].name`, `draft`, `enabled` | `draft` marks the `rule` of the request. |
+| `rules[].direction` | `null` when the stored configuration cannot be read. |
+| `rules[].connection` | `{ id, name }` of the connection the rule reads the record through. |
+| `rules[].target` | Where the rule creates the counterpart, as text (`<connection name>: <project and type, or the Freshworks values the rule sets>`); `null` when the rule cannot be checked. |
+| `rules[].outcome` | See the table below. |
+| `rules[].steps` | The checks made, each `{ check, result, text, filters? }`. |
+| `rules[].hold` | Why the rule creates no (second) counterpart (also shown with `NO_MATCH` when both apply), or for `LINKED` what is not settled about the pair (its creation is not complete or waits for review, or its connection cannot be read, so it may be another site's record); otherwise `null`. |
+| `rules[].blockers` | Why the rule's jobs would not run now: a missing or unreadable connection, outside the operating schedule, a provider rate limit. A disabled rule is `enabled: false`, not a blocker. |
+
+| `outcome` | Meaning |
+|---|---|
+| `LINKED` | The record's pair belongs to this rule. |
+| `CREATING` | The record matches, and this rule started the creation of the counterpart and has not finished it. |
+| `MATCH` | The rule would create the counterpart. |
+| `HELD` | The record matches, but it is linked or being created elsewhere (see `hold`). |
+| `EXCLUDED` | The record matches, but it was unlinked with re-creation suppressed for this rule. |
+| `UNKNOWN` | A check could not be made. |
+| `NO_MATCH` | A check rejects the record. |
+
+`LINKED` is reported whatever the checks say; otherwise a failed check gives `NO_MATCH`, then an unknown one `UNKNOWN`. No outcome says whether the rule can run now (`enabled`, `blockers`, `maintenancePaused`).
+
+| `steps[].check` | Meaning |
+|---|---|
+| `READ` | Present only as `UNKNOWN`: the rule's connection cannot read the record, or the rule cannot be checked or its stored configuration cannot be read. |
+| `ROUTING` | Direction with the Jira project and issue type, or the Freshworks ticket type, department, group, company, product and workspace; for a linked rule, the direction only. A Jira sub-task fails here and has no other step. |
+| `DISCOVERY` | Freshservice, a rule without a workspace. `FAILED`: the ticket is outside the primary workspace, so polling does not list it. `UNKNOWN`: the workspaces could not be listed; the only unknown check that leaves the outcome alone, because the conditions match and an overlap must stay visible. |
+| `FILTERS` | The trigger filters for new or synced records; absent when the rule has none for that scope. |
+| `JQL` | The rule's JQL filter (Jira issues only). `FAILED` also covers a JQL that is not valid: Jira answers `jql/match` for one without a match and without an error. [`POST /api/jira/jql/test`](#post-apijirajqltest) tells them apart. |
+
+`steps[].result` is `PASSED`, `FAILED`, `UNKNOWN` or `NOT_RUN` (the JQL of a record an earlier step rejected). `steps[].filters`, on a `FILTERS` step, lists the filter tree in order: `kind` (`CONDITION` or `GROUP`), `depth` (0 at the top level), `text`, `result` (boolean) and, for a condition, `values`, the record's values as compared (trimmed, lower case), shortened (`[redacted]` for a field with a credential name).
+
+- **Errors** (`{ "error": "..." }`):
+  - `400` `Invalid request body` with `details` (fields of `rule` carry the `rule.` prefix): no `connectionId`, both or neither record key.
+  - `400` `connectionId does not refer to a Jira connection` (or `... a Freshworks connection`); `jiraConnectionId does not refer to a Jira connection` (or `freshConnectionId ...`) for the draft; `The draft does not use this Jira connection or another one to the same site` (or `Freshworks`).
+  - `401` without a management token or session.
+  - `404` `Jira issue <key> not found` or `Freshworks ticket <id> not found` (a deleted ticket counts as not found).
+  - `409` `connectionId` [cannot be read](#get-apiconnections) (the fixed `… cannot be read: …` text).
+  - `500` provider failure (sanitized) while reading the record through `connectionId`.
+
+A failure that concerns one rule only (its own connection cannot read the record, the JQL cannot be evaluated, its stored configuration is damaged) is part of the `200` answer.
+
+```bash
+curl -H "Authorization: Bearer $MANAGEMENT_API_TOKEN" -X POST http://localhost:3000/api/integrations/routing-check \
+  -H "Content-Type: application/json" \
+  -d '{ "connectionId": "'"$JIRA_CONNECTION_ID"'", "jiraKey": "ITSM-304" }'
 ```
 
 ---
@@ -3290,7 +3405,7 @@ Downloads every trace that matches the filters as one text file.
 
 The admin audit log: who changed what through the management API or the dashboard, newest first. It is separate from the sync log above (`sync_logs`, the Activity logs): one row per administrative request, in `admin_audit_logs` ([Database](database.md#316-admin_audit_logs)), never purged by retention.
 
-**What is recorded.** Every authenticated mutation request (`POST`, `PUT`, `DELETE`) when it is answered, refused ones included: `outcome` is the HTTP status, so a `400` or `409` is listed next to the successes. A successful [login](#post-apilogin) and a [logout](#post-apilogout) that revoked a session are recorded too. Not recorded: `GET` requests, a failed login, requests the authentication hook refused (`401`, a cookie request without a same-origin `Origin` answered `403`, the `429` lockout), requests that match no route, and the read-only `POST` routes: `/api/connections/:id/test`, `/api/notifications/test`, `/api/notifications/:id/test`, `/api/jira/jql/test`, `/api/integrations/auto-map`, `/api/integrations/:id/preview`, `/api/integrations/preview-draft`, `/api/integrations/apply/dry-run` and `/api/migration/dry-run`. One `onResponse` hook writes the row; a failure to write it is logged and never changes the response.
+**What is recorded.** Every authenticated mutation request (`POST`, `PUT`, `DELETE`) when it is answered, refused ones included: `outcome` is the HTTP status, so a `400` or `409` is listed next to the successes. A successful [login](#post-apilogin) and a [logout](#post-apilogout) that revoked a session are recorded too. Not recorded: `GET` requests, a failed login, requests the authentication hook refused (`401`, a cookie request without a same-origin `Origin` answered `403`, the `429` lockout), requests that match no route, and the read-only `POST` routes: `/api/connections/:id/test`, `/api/notifications/test`, `/api/notifications/:id/test`, `/api/jira/jql/test`, `/api/integrations/auto-map`, `/api/integrations/:id/preview`, `/api/integrations/preview-draft`, `/api/integrations/routing-check`, `/api/integrations/apply/dry-run` and `/api/migration/dry-run`. One `onResponse` hook writes the row; a failure to write it is logged and never changes the response.
 
 **Actor.** `session:<first 8 hex characters of the session's token hash>` for a dashboard session (the hash SQLite stores, never any part of the cookie; one value per login), `management-token` for a bearer request (every bearer client shares the one token), or `insecure-local` (`ALLOW_INSECURE_LOCAL=true`). Rule [revisions](#get-apiintegrationsidrevisions) record the same string. `ipAddress` is the client address as the server saw it (`req.ip`, which follows `TRUST_PROXY`): informative, not proof.
 
@@ -3795,6 +3910,7 @@ curl -H "Authorization: Bearer $MANAGEMENT_API_TOKEN" -X POST http://localhost:3
 | `POST` | `/api/integrations/:id/poll` | Poll Now: poll the rule on the scheduler's next look (`202`; `409` paused, disabled, no connections or one that cannot be read, outside hours or rate limited; `503` polling not running) | None | `{ success: true, coalesced, running, directions }` |
 | `POST` | `/api/integrations/:id/preview` | Read-only rule dry-run on one Jira issue or Freshworks ticket (409 when a connection cannot be read) | `{ jiraKey }` or `{ freshTicketId }` | `{ integrationId, direction, source, action, reasons, target?, fields, errors, notPreviewed }` |
 | `POST` | `/api/integrations/preview-draft` | The same dry-run on an unsaved rule (normalised like a save, never saved) | `{ rule, jiraKey }` or `{ rule, freshTicketId }` | Same as `/:id/preview`; `integrationId` null for a rule not saved yet |
+| `POST` | `/api/integrations/routing-check` | Read-only check of one record against every rule on its site, optionally with an unsaved rule | `{ connectionId, jiraKey \| freshTicketId, rule? }` | `{ record, holders, overlap, maintenancePaused, rules }` |
 | `DELETE` | `/api/integrations/:id` | Delete integration rule (404 if unknown); its revision history is kept, with a `DELETE` revision | None | `{ success: true, jobsRemoved }` |
 | `GET` | `/api/integrations/:id/revisions` | Revision history of a rule, newest first, with the changes against the previous revision (also for a deleted rule) | Query: `limit` (1-100, default 20), `before` | `{ integrationId, currentVersion, revisions: [...], nextBefore }` |
 | `POST` | `/api/integrations/:id/revisions/:version/rollback` | Restore a revision's configuration as a new `ROLLBACK` revision, keeping the current connections, slug and on/off state; writes nothing to Jira or Freshworks | `{ changeNote? }` | `{ success: true, integration, version }` |

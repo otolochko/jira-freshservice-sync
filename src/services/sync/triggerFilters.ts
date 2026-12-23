@@ -1,5 +1,5 @@
 /** Trigger filter resolution and evaluation helpers. */
-import type { FreshTicket, IntegrationRule, JiraIssue, TriggerFilterCondition, TriggerFilterGroup, TriggerFilterNode, TriggerFiltersListOrScope } from '../../types/index.js';
+import type { FreshTicket, IntegrationRule, JiraIssue, RoutingFilterLine, TriggerFilterCondition, TriggerFilterGroup, TriggerFilterNode, TriggerFiltersListOrScope } from '../../types/index.js';
 import { adfToText } from '../jira/adfHelper.js';
 import { extractFieldValue, isJiraIssueKeyField } from './fieldMappers.js';
 import { currentTrace } from '../trace/traceContext.js';
@@ -221,6 +221,33 @@ function candidatesText(candidates: string[]): string {
     .map(c => traceText(c, CANDIDATE_TEXT_IN_MESSAGE));
   const more = candidates.length > CANDIDATES_IN_MESSAGE ? `, … ${candidates.length - CANDIDATES_IN_MESSAGE} more` : '';
   return `[${shown.map(c => JSON.stringify(c)).join(',')}${more}]`;
+}
+
+/**
+ * The filter tree as lines with each condition's and group's result, for the routing check: the evaluation is
+ * {@link evaluateTriggerFilterNodes}, the texts are the rule's own. The record's values of a field with a credential
+ * name, or mapped to one, show as `[redacted]`, as in the debug trace.
+ */
+export function explainTriggerFilters(
+  data: Partial<JiraIssue> | Partial<FreshTicket>,
+  nodes: TriggerFilterNode[],
+  integration: IntegrationRule,
+  side: 'jira' | 'fresh'
+): RoutingFilterLine[] {
+  const lines: RoutingFilterLine[] = [];
+  const walk = (list: TriggerFilterNode[], evaluated: TriggerFilterNodeEvaluation[], depth: number): void => list.forEach((node, index) => {
+    const evaluation = evaluated[index];
+    if (isFilterGroup(node) && evaluation.kind === 'group') {
+      lines.push({ kind: 'GROUP', depth, text: evaluation.match === 'ANY' ? 'Any of' : 'All of', result: evaluation.result });
+      walk(node.conditions, evaluation.children, depth + 1);
+    } else if (evaluation.kind === 'condition') {
+      const shown = traceFieldValue(traceFieldName(evaluation.field, integration.fieldMappings, side), evaluation.candidates);
+      lines.push({ kind: 'CONDITION', depth, text: describeTriggerFilters([node]), result: evaluation.result,
+        values: shown === '[redacted]' ? shown : candidatesText(evaluation.candidates) });
+    }
+  });
+  walk(nodes, evaluateTriggerFilterNodes(data, nodes, integration), 0);
+  return lines;
 }
 
 /** Counts the conditions of a group, nested ones included. */

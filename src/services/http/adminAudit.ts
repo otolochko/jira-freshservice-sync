@@ -86,6 +86,7 @@ export const READ_ONLY_POSTS: ReadonlySet<string> = new Set([
   'POST /integrations/auto-map',
   'POST /integrations/:id/preview',
   'POST /integrations/preview-draft',
+  'POST /integrations/routing-check',
   'POST /integrations/apply/dry-run',
   'POST /migration/dry-run'
 ]);
