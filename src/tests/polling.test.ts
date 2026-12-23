@@ -707,6 +707,28 @@ test('an empty Cloud page that Jira does not mark as the last keeps the checkpoi
   } finally { f.db.close(); }
 });
 
+test('an empty Cloud page with a token and no isLast keeps the checkpoint (JFSHD-188)', async () => {
+  const f = fixture();
+  f.rule.direction = 'JIRA_TO_FRESH'; f.db.saveIntegration(f.rule);
+  const before = new Date(Date.now() - 60 * 60_000).toISOString();
+  f.db.getOrCreatePollingState(f.rule.id, f.rule.direction, before);
+  const { jira, tokens } = cloudJira([
+    { keys: ['P-1'], nextPageToken: 'second' },
+    { keys: [], nextPageToken: 'third' },
+    { keys: ['P-2'] }
+  ]);
+  f.clients.jiraClient = jira as any;
+  try {
+    await f.polling.runOnce();
+    assert.deepEqual(tokens, [undefined, 'second'], 'the scan stops at the empty page');
+    assert.deepEqual(queue(f.db).map(row => row.payload.jiraKey), ['P-1']);
+    const state = f.db.getPollingStates()[0];
+    assert.equal(state.cursor, before);
+    assert.equal(state.lastCompletedAt, undefined);
+    assert.match(state.lastError!, /empty non-final page/);
+  } finally { f.db.close(); }
+});
+
 test('a Freshworks listing that fails on a later page keeps the checkpoint and the first page; the retry adds only what is missing (JFSHD-153)', async () => {
   const f = fixture();
   f.rule.direction = 'FRESH_TO_JIRA'; f.db.saveIntegration(f.rule);

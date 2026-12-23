@@ -579,6 +579,33 @@ test('findCreationMarker validates marker, filters matches, paginates with curso
   });
 });
 
+test('searchIssues reads a Cloud page without isLast as the last only when it carries no token, empty or not (JFSHD-188)', async () => {
+  const jira = client();
+  const isLast = async (data: Record<string, unknown>) => {
+    (jira as any).client = { post: async () => ({ data }) };
+    return (await jira.searchIssues('project = P', 0, 50, ['summary'], undefined, false)).isLast;
+  };
+  assert.equal(await isLast({ issues: [], nextPageToken: 't' }), false);
+  assert.equal(await isLast({ issues: [] }), true);
+  assert.equal(await isLast({ issues: [], nextPageToken: 't', isLast: true }), true);
+});
+
+test('findCreationMarker reads on past an empty Cloud page with a token and no isLast (JFSHD-188)', async () => {
+  const marker = `syncintent${'a1b2c3d4'.repeat(4)}`;
+  const jira = client();
+  const tokens: Array<string | undefined> = [];
+  (jira as any).client = {
+    post: async (_url: string, body: any) => {
+      tokens.push(body.nextPageToken);
+      if (!body.nextPageToken) return { data: { issues: [], nextPageToken: 'cursor-2' } };
+      const description = { type: 'doc', version: 1, content: [{ type: 'paragraph', content: [{ type: 'text', text: `created [${marker}]` }] }] };
+      return { data: { isLast: true, issues: [{ id: '2', key: 'P-2', fields: { description } }] } };
+    }
+  };
+  assert.deepEqual(await jira.findCreationMarker(marker), [{ id: '2', key: 'P-2' }]);
+  assert.deepEqual(tokens, [undefined, 'cursor-2']);
+});
+
 test('searchIssues handles Cloud cursor pagination, countTotal fallback, legacy 404/405 fallback, and malformed payloads', async t => {
   await t.test('Cloud cursor pagination uses countIssues on first page and falls back to issues.length if count fails', async () => {
     const jira = client();

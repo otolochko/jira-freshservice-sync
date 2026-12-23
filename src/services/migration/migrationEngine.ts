@@ -488,7 +488,7 @@ export class MigrationEngine {
           }
 
           if (!batch.issues || batch.issues.length === 0) {
-            if (batch.isLast === false || Boolean(batch.nextPageToken)) {
+            if (batch.isLast === false) {
               throw new Error('Jira search returned an empty non-final page');
             }
             if (batch.isLast === true) {

@@ -776,6 +776,34 @@ test('Jira migration fails with real JiraClient when Cloud search returns a non-
   assert.match(task.errors.at(-1), /non-final page is missing nextPageToken|incomplete result set/i);
 });
 
+test('Jira migration fails with real JiraClient on an empty Cloud page with a token and no isLast, not on one marked as the last (JFSHD-188)', async () => {
+  let answer: Record<string, unknown> = { issues: [], nextPageToken: 'third' };
+  const realJira = new JiraClient({ baseUrl: 'https://jira.example.invalid', email: 'bot@example.com', apiToken: 'tok' });
+  const tokens: Array<string | undefined> = [];
+  (realJira as any).client = {
+    post: async (url: string, body: any) => {
+      if (url === '/rest/api/3/search/approximate-count') return { data: { count: 2 } };
+      assert.equal(url, '/rest/api/3/search/jql');
+      tokens.push(body.nextPageToken);
+      return { data: body.nextPageToken
+        ? answer
+        : { issues: [{ id: '1', key: 'T-1', fields: { summary: 'One' } }], nextPageToken: 'second' } };
+    }
+  };
+
+  const f = fixture({
+    clients: { jiraClient: realJira, freshClient: {} }
+  });
+  const task = await f.run('JIRA_TO_FRESH');
+  assert.equal(task.status, 'FAILED');
+  assert.deepEqual(tokens.slice(-2), [undefined, 'second'], 'the run stops at the empty second page');
+  assert.match(task.errors.at(-1), /empty non-final page/);
+
+  // A page that Jira marks as the last ends the run, as in polling, whatever token it carries.
+  answer = { issues: [], nextPageToken: 'third', isLast: true };
+  assert.equal((await f.run('JIRA_TO_FRESH')).status, 'COMPLETED');
+});
+
 test('Jira migration on the offset fallback reads every page of a server that returns fewer issues than asked, and fails when the total is never reached (JFSHD-153)', async () => {
   /** The legacy search of a server that returns one issue per page whatever maxResults asks for, and reports `total`. */
   const offsetJira = (keys: string[], total: number) => {

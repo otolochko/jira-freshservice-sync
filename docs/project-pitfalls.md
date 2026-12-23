@@ -821,6 +821,15 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
     empty page that is not the last, a Freshworks listing and a queue write that fail on a later page).
     `src/tests/migrationEngine.test.ts` (a migration on the offset fallback with one issue per page).
     `linkReconciler.ts` (`jiraPass`) follows the same rule.
+- **A Cloud page without `isLast` is the last only when it carries no token, empty or not (JFSHD-188):**
+  `JiraClient.searchIssues` reads it as `isLast ?? !token`, and an explicit `isLast` wins. The response has one meaning
+  for polling, historical migration, link reconcile and `findCreationMarker`: the first three fail or end incomplete on
+  an empty non-final page, and the marker search reads on with the token.
+  - **Why:** reading an empty page with a token as the last one advanced the polling checkpoint past unread pages, and
+    made the marker search report no matches. Known: Jira Cloud sent `isLast` on every response we checked live on
+    2026-12-23 (a first page, the last page, an empty result), so this is a fail-closed rule, not an observed loss.
+  - **Check:** `searchIssues` in `src/services/jira/jiraClient.ts`; the JFSHD-188 tests in `jiraClient.test.ts`,
+    `polling.test.ts`, `migrationEngine.test.ts` and `reconcileLinksEngine.test.ts`.
 - **A page and a checkpoint belong to the connection they were read from (JFSHD-147):** `isActive` in
   `pollingService.ts`, checked after every provider await, also requires that the rule still reads the direction's
   source side from the connection the cycle polls; the enqueue and `completePollingCycle` follow it with no `await`
