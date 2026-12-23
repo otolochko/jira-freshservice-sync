@@ -104,6 +104,7 @@ export function wizardEditorPart(api: ApiClient) {
       this.freshClosedStatusInput = '';
       this.holidayDateInput = '';
       this.wizardChangeNote = '';
+      this.wizardVisibilityOpen = false;
       this.loadWizardOrganization(null);
       this.scheduleClock = Date.now();
       this.appliedTemplateId = '';
@@ -352,6 +353,7 @@ export function wizardEditorPart(api: ApiClient) {
       this.freshClosedStatusInput = '';
       this.holidayDateInput = '';
       this.wizardChangeNote = '';
+      this.wizardVisibilityOpen = false;
       this.loadWizardOrganization(item.id);
       this.scheduleClock = Date.now();
       this.appliedTemplateId = '';

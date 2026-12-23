@@ -551,6 +551,30 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
   - **Check:** verify in `attachmentVisibility.test.ts` that a role-restricted comment's attachment
     is withheld under `jiraUnflaggedCommentVisibility: 'PUBLIC'` and that a Cloud ADF media UUID in
     an internal comment resolves to and excludes the underlying attachment.
+- **Embedded media of any type travels with its comment.** Jira holds a file of a comment or description as a `media`
+  node whether or not it is an image. Under `syncInlineImages` the comment pass sends all of them with the comment's note
+  (a public comment: with its public note), and the description pass uploads them in a private note, both also with
+  `syncAttachments` off. `syncAttachments` and the attachment pass are not the only way a file crosses.
+- **`syncOnlyPublicAttachments` holds back only a file it can tie to an internal comment.** `collectAdfMedia` reads `media`
+  nodes only, so a file an internal comment holds as `mediaInline`, or as a `media` node that matches no attachment (no
+  `alt`, an unresolved media UUID), is copied as a private note like any file of the issue. The same holds for a file the
+  description embeds too.
+- **Several active rows into the Freshworks `description` split it.** `mapCustomFieldsJiraToFresh` lets the last row
+  overwrite the text, while `jiraDescriptionDoc` takes the embedded files from the first
+  (`findPreferredFieldMapping`). Nothing refuses such a rule; the data visibility report names both fields.
+- **The data visibility report asks the engine's rules; it does not restate them.** `src/web/dataVisibility.ts` takes
+  the visibility of a comment, its switch and the image and file holds from `src/services/sync/contentVisibility.ts` and
+  the description from `findPreferredFieldMapping`. A restricted or unflagged comment has no file or image row of its own,
+  so those rows say on which side it counts, and a cell whose source can still cross in some case is never "Not copied". A
+  new option or rule that changes who sees a copy, or whether it is
+  written, changes `contentVisibility.ts` (or `fieldMapping.ts`) and the report in the same change.
+  - **Why:** an administrator enables a rule on the strength of the report; a copy of the rules would drift from what a
+    sync does, and a wrong "not copied" or "private" hides a disclosure.
+  - **Known remainders:** portal settings, project permissions and issue security are not read; size limits, trigger
+    filters and the filters on sync-account messages are not shown.
+  - **Check:** `src/tests/dataVisibility.test.ts` (parity with the real passes for every combination of the options and
+    every kind of comment, and with the mappers for competing description rows) and
+    `src/tests/dashboardDataVisibility.test.ts`.
 
 ## 5. Creation snapshots and recovery
 
@@ -2461,7 +2485,8 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
   `server` each start from `deps`. `css` copies `tailwind.config.cjs`, `public` and `src/web` (the Tailwind `content`
   paths); `web` copies `scripts/build-web.mjs`, `src/types`, `src/services/sync/scheduleHelper.ts` (the operating
   schedule check the rule editor's preview imports, §37), `src/services/sync/fieldMapping.ts` (the field
-  classification the editor's warnings import, §43), `src/services/config/ruleOrganization.ts` (the folder and tag
+  classification the editor's warnings import, §43), `src/services/sync/contentVisibility.ts` (the visibility rules the
+  data visibility report imports, §4), `src/services/config/ruleOrganization.ts` (the folder and tag
   normalization the Sync rules page imports, §47) and `src/web`; `server` copies the tsconfigs and the src
   entries `tsconfig.build.json` compiles, one by one: `src/server.ts`, `src/types`, `src/db`, `src/routes`,
   `src/services`, `src/cli` (so a `src/web` or test edit never reruns `tsc`). The runtime image copies `node_modules` first and
@@ -4414,7 +4439,7 @@ docs/database.md (the trace file); behaviour: docs/sync-engine.md (Debug traces)
   fails the download.
 - **Rule (no trace there):** rule preview (§10), API routes (connection tests, catalogues, manual link, Poll Now,
   creation-intent resolution) and alerts never run inside a session; never open one there. Code the dashboard bundles
-  (`scheduleHelper.ts`, `fieldMapping.ts`, `ruleOrganization.ts`, `src/types`) never imports `traceContext.ts`
+  (`scheduleHelper.ts`, `fieldMapping.ts`, `contentVisibility.ts`, `ruleOrganization.ts`, `src/types`) never imports `traceContext.ts`
   (`node:async_hooks` breaks the web build and the image's `web` stage, §26).
 - **Rule (a separate file, never in a backup):** the store (`src/db/traceStore.ts`) is `<db base>.traces.db` next to
   the main database (`data/sync.traces.db`), mode 0600, opened by `server.ts` after the main database. It is not
