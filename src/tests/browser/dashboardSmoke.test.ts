@@ -195,12 +195,13 @@ test('dashboard smoke without a token (ALLOW_INSECURE_LOCAL) over the seeded dat
     await expectClosed(manual, 'Manual sync');
   });
 
-  await smoke.step(t, 'the rule, connection, import, history, preview and migration dialogs open and close', async () => {
+  await smoke.step(t, 'the rule, connection, import, history, preview, settings check and migration dialogs open and close', async () => {
     const rules = () => main.locator('ul[aria-label="Integration rules"] > li');
     const cases: Array<[tab: string, opener: () => Locator, id: string, close: string]> = [
       ['Sync rules', () => main.getByRole('button', { name: 'Import configuration' }), 'import-dialog', 'Close dialog'],
       ['Sync rules', () => rules().first().getByRole('button', { name: /^History of / }), 'rule-history-dialog', 'Close history'],
       ['Sync rules', () => rules().first().getByRole('button', { name: /^Preview / }), 'preview-dialog', 'Close preview'],
+      ['Sync rules', () => rules().first().getByRole('button', { name: /^Check settings of / }), 'metadata-check-dialog', 'Close settings check'],
       ['Connections', () => main.getByRole('button', { name: /^Edit connection / }).first(), 'connection-dialog', 'Close dialog'],
       ['Connections', () => main.getByRole('button', { name: 'Add Jira connection' }), 'connection-dialog', 'Close dialog'],
       ['Bulk migration', () => main.getByRole('button', { name: exactName('Details') }).first(), 'migration-details-dialog', 'Close dialog'],
@@ -316,6 +317,67 @@ test('dashboard smoke without a token (ALLOW_INSECURE_LOCAL) over the seeded dat
     await d.decline('Escape');
     await d.button('Retire pair').click();
     await d.decline('Cancel');
+  });
+
+  await smoke.step(t, 'Settings to review: the Inbox row, the dialog, the editor at a finding stage, Check now, also at 390 px', async () => {
+    await d.gotoTab('Inbox');
+    const section = main.locator('section[aria-labelledby="inbox-metadata-heading"]');
+    await section.getByText('Status row 2 (Done ⟷ 5)').waitFor();
+    await section.getByText('Not checked completely: Jira field options, Freshworks agents').waitFor();
+    await section.locator('summary').filter({ hasText: '1 more' }).click();
+    await section.getByText('Remove the condition').waitFor();
+
+    const dialog = d.dialog('metadata-check-dialog');
+    const before = smoke.requests.length;
+    await section.getByRole('button', { name: 'Check settings of Service desk incidents' }).click();
+    await expectOpen(dialog, 'settings check');
+    await dialog.getByText(/^Last read .+; its findings are from then$/).filter({ visible: true }).waitFor();
+    assert.equal(await dialog.getByText('Check access on the Connections page shows what the account may read').filter({ visible: true }).count(), 1);
+    assert.deepEqual(smoke.requests.slice(before).filter(r => r.path.includes('metadata-check')).map(r => `${r.method} ${r.path}`),
+      ['GET /api/integrations/rule-1/metadata-check'], 'opening only reads');
+
+    for (const width of [1280, 390]) {
+      await page.setViewportSize({ width, height: 844 });
+      const overflow = await dialog.evaluate(el => Math.max(...[el, ...el.querySelectorAll('div, ul, li')].map(node => node.scrollWidth - node.clientWidth)));
+      assert.ok(overflow <= 1, `the settings check scrolls sideways by ${overflow}px at ${width} px`);
+      const inPage = await section.evaluate(el => el.scrollWidth - el.clientWidth);
+      assert.ok(inPage <= 1, `the Inbox section overflows by ${inPage}px at ${width} px`);
+    }
+    await page.setViewportSize({ width: 1280, height: 900 });
+    await page.keyboard.press('Escape');
+    await expectClosed(dialog, 'settings check (Escape)');
+
+    // A finding opens the rule editor at its stage; the untouched rule closes without a question.
+    const wizard = d.dialog('wizard-dialog');
+    await section.getByRole('button', { name: 'Check settings of Service desk incidents' }).click();
+    await dialog.getByRole('button', { name: /^Open status matrix for / }).click();
+    await expectClosed(dialog, 'settings check');
+    await expectOpen(wizard, 'rule editor');
+    await wizard.locator('button[aria-current="step"]').filter({ hasText: 'Status matrix' }).waitFor();
+    await smoke.settle();
+    await wizard.getByRole('button', { name: 'Close wizard' }).click();
+    await expectClosed(wizard, 'rule editor');
+
+    await section.getByRole('button', { name: 'Edit rule Service desk incidents' }).click();
+    await expectOpen(wizard, 'rule editor from the Inbox');
+    await wizard.locator('button[aria-current="step"]').filter({ hasText: 'Status matrix' }).waitFor();
+    await smoke.settle();
+    await wizard.getByRole('button', { name: 'Close wizard' }).click();
+    await expectClosed(wizard, 'rule editor');
+
+    // The real server runs the check against the .invalid hosts: nothing answers, so the stored findings stay.
+    await section.getByRole('button', { name: 'Check settings of Service desk incidents' }).click();
+    await expectOpen(dialog, 'settings check');
+    const run = dialog.getByRole('button', { name: exactName('Check now') });
+    await run.focus();
+    const writes = await smoke.userAction([/^POST \/api\/integrations\/rule-1\/metadata-check$/], async () => {
+      await page.keyboard.press('Enter');
+      await dialog.getByText('The provider did not answer in time, or the network failed.').filter({ visible: true }).first().waitFor({ timeout: 60_000 });
+    });
+    assert.equal(writes.length, 1);
+    assert.ok(await run.evaluate(el => el === el.ownerDocument.activeElement), 'the focus stays on Check now');
+    await dialog.getByRole('button', { name: exactName('Close') }).click();
+    await expectClosed(dialog, 'settings check');
   });
 
   await smoke.step(t, 'Inbox: failed jobs by cause, one group opened and closed, then back to the list', async () => {

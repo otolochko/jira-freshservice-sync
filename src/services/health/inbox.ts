@@ -10,6 +10,7 @@ import { linkState } from '../sync/linkSnapshots.js';
 import { connectionReader, freshTicketUrl, jiraIssueUrl, linkRow } from '../sync/linkRow.js';
 import { isPollingMonitored, isQueueStale } from './healthReport.js';
 import { jobCause } from './inboxCause.js';
+import { metadataItems } from './metadataCheck.js';
 
 /**
  * Side-effect reservations and unresolved creation intents younger than this are still in flight: the job watchdog
@@ -21,7 +22,7 @@ export const INBOX_ITEM_LIMIT = 100;
 /** At most this many of the newest FAILED jobs are listed under one intent or pair. */
 export const INBOX_OWNER_JOB_LIMIT = 3;
 
-const GROUPS: InboxGroup[] = ['system', 'rules', 'polling', 'intents', 'links', 'jobs'];
+const GROUPS: InboxGroup[] = ['system', 'rules', 'metadata', 'polling', 'intents', 'links', 'jobs'];
 const KEY_MISSING_MESSAGE = 'SETTINGS_ENCRYPTION_KEY is not set: stored credentials are not encrypted at rest and backups cannot be ' +
   'downloaded from the dashboard. Set the key and restart the service; stored credentials are encrypted at startup.';
 
@@ -153,8 +154,8 @@ function jobGroupsOf(db: AppDatabase, taken: string[], names: RuleNames, query: 
  */
 function collect(db: AppDatabase, report: HealthReport, nowMs: number, onError: InboxErrorHandler | undefined, rows: boolean):
   { details: InboxDetails; taken: string[]; names: RuleNames; job: (job: FailedJobRow, owner: LinkState | null) => InboxJob } {
-  const counts: Record<InboxGroup, number> = { system: 0, rules: 0, polling: 0, intents: 0, links: 0, jobs: 0 };
-  const items: InboxDetails['items'] = { system: [], rules: [], polling: [], intents: [], links: [], jobs: [] };
+  const counts: Record<InboxGroup, number> = { system: 0, rules: 0, metadata: 0, polling: 0, intents: 0, links: 0, jobs: 0 };
+  const items: InboxDetails['items'] = { system: [], rules: [], metadata: [], polling: [], intents: [], links: [], jobs: [] };
   const unavailable: InboxGroup[] = [];
   const guard = (group: InboxGroup, evaluate: () => number) => {
     try {
@@ -248,6 +249,12 @@ function collect(db: AppDatabase, report: HealthReport, nowMs: number, onError: 
     }
     items.rules.sort((a, b) => a.integrationName.localeCompare(b.integrationName));
     return items.rules.length;
+  });
+
+  // The stored result of the last metadata check; the Inbox never asks a provider.
+  guard('metadata', () => {
+    items.metadata = metadataItems(db, ruleList);
+    return items.metadata.length;
   });
 
   guard('polling', () => {

@@ -1187,9 +1187,54 @@ export interface JiraCreateMetaResult {
   truncated: boolean;
 }
 
+/** A provider list a rule's settings are compared with by the metadata check (JFSHD-161, Project Pitfalls §53). */
+export type MetadataCatalogue = 'jiraProject' | 'jiraStatuses' | 'jiraFields' | 'jiraOptions' | 'jiraPriorities' | 'jiraUsers'
+  | 'freshFields' | 'freshAgents' | 'freshGroups' | 'freshDepartments' | 'freshCompanies' | 'freshWorkspaces';
+
+/** A rule setting that names something Jira or Freshworks no longer has. */
+export interface MetadataFinding {
+  catalogue: MetadataCatalogue;
+  /** The setting, as the rule editor numbers it: `Status row 3 (Waiting ⟷ 6)`. */
+  setting: string;
+  message: string;
+  /** What ends the finding. */
+  action: string;
+  /** The rule editor stage that holds the setting. */
+  stage: 'general' | 'features' | 'filters' | 'statuses' | 'priorities' | 'fields';
+}
+
+/** How one catalogue was read; only the catalogues the rule uses are listed. */
+export interface MetadataCatalogueState {
+  catalogue: MetadataCatalogue;
+  title: string;
+  /** `PARTIAL`: read, but some settings could not be confirmed (`reason`). `NOT_CHECKED`: not read, which proves nothing. */
+  status: 'CHECKED' | 'PARTIAL' | 'NOT_CHECKED';
+  reason: string | null;
+  /** When the catalogue was last read (ISO 8601 UTC): before this check when `NOT_CHECKED`, and its findings are as old. Null when never. */
+  readAt: string | null;
+}
+
+/** The stored result of one metadata check of a rule. */
+export interface MetadataCheck {
+  checkedAt: string;
+  /** Provider requests the check sent. */
+  requests: number;
+  catalogues: MetadataCatalogueState[];
+  findings: MetadataFinding[];
+}
+
+/** Response of GET and POST /api/integrations/:id/metadata-check. */
+export interface MetadataCheckResponse {
+  /** Null when the rule was never checked. */
+  check: MetadataCheck | null;
+  /** False when the rule or one of its connections changed after `check`: health and the Inbox then ignore it. */
+  current: boolean;
+  running: boolean;
+}
+
 /** One detected problem; `area` tells the dashboard where the operator can act on it. */
 export interface HealthProblem {
-  area: 'database' | 'queue' | 'polling' | 'backups' | 'rules' | 'alerts';
+  area: 'database' | 'queue' | 'polling' | 'backups' | 'rules' | 'alerts' | 'metadata';
   message: string;
 }
 
@@ -1281,7 +1326,7 @@ export interface HealthReport {
 }
 
 /** Groups of the Inbox (GET /api/inbox), in display order. */
-export type InboxGroup = 'system' | 'rules' | 'polling' | 'intents' | 'links' | 'jobs';
+export type InboxGroup = 'system' | 'rules' | 'metadata' | 'polling' | 'intents' | 'links' | 'jobs';
 
 /** Item counts of the Inbox. `total` is their sum (the sidebar badge); a group in `unavailable` could not be evaluated and counts 0. */
 export interface InboxSummary {
@@ -1389,6 +1434,16 @@ export interface InboxRuleItem {
   invalid?: true;
 }
 
+/** An enabled rule whose last metadata check found settings that Jira or Freshworks no longer has (JFSHD-161). */
+export interface InboxMetadataItem {
+  integrationId: string;
+  integrationName: string;
+  checkedAt: string;
+  findings: MetadataFinding[];
+  /** The catalogues that could not be read, or only in part. */
+  incomplete: MetadataCatalogueState[];
+}
+
 /** A polling direction that failed or has not completed for too long while it is expected to run. */
 export interface InboxPollingItem {
   integrationId: string;
@@ -1435,6 +1490,7 @@ export interface InboxDetails extends InboxSummary {
   items: {
     system: InboxSystemItem[];
     rules: InboxRuleItem[];
+    metadata: InboxMetadataItem[];
     polling: InboxPollingItem[];
     intents: InboxIntent[];
     links: InboxLink[];

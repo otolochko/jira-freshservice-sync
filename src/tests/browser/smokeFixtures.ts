@@ -1,7 +1,7 @@
 import type { BrowserContext } from 'playwright-core';
 import { AppDatabase } from '../../db/database.js';
 import { setMaintenancePaused } from '../../db/maintenance.js';
-import type { IntegrationRule, JiraCreateMetaResult } from '../../types/index.js';
+import type { IntegrationRule, JiraCreateMetaResult, MetadataCheck } from '../../types/index.js';
 import { addFreshConnection, addJiraConnection } from '../helpers/connections.js';
 
 const JIRA_STATUSES = [
@@ -65,6 +65,32 @@ export async function stubProviderMetadata(context: BrowserContext): Promise<voi
   });
 }
 
+const CHECKED_AT = new Date(Date.now() - 3_600_000).toISOString();
+const METADATA_CHECK: MetadataCheck = {
+  checkedAt: CHECKED_AT,
+  requests: 14,
+  catalogues: [
+    { catalogue: 'jiraStatuses', title: 'Jira statuses', status: 'CHECKED', reason: null, readAt: CHECKED_AT },
+    { catalogue: 'jiraOptions', title: 'Jira field options', status: 'PARTIAL', readAt: CHECKED_AT,
+      reason: 'Not on the create screen of Task, so the options were not checked: customfield_10010_with_a_very_long_identifier_without_spaces.' },
+    { catalogue: 'freshFields', title: 'Freshworks ticket fields', status: 'CHECKED', reason: null, readAt: CHECKED_AT },
+    { catalogue: 'freshAgents', title: 'Freshworks agents', status: 'NOT_CHECKED', reason: 'Access was refused (HTTP 403).',
+      readAt: new Date(Date.now() - 2 * 86_400_000).toISOString() },
+  ],
+  findings: [
+    { catalogue: 'jiraStatuses', setting: 'Status row 2 (Done \u27f7 5)', stage: 'statuses',
+      message: 'Jira project SD has no status "Done" for the issue type Task.', action: 'Choose another Jira status' },
+    { catalogue: 'jiraStatuses', setting: 'Priority row 1 (High \u27f7 3)', stage: 'priorities', message: 'Jira has no priority "High".', action: 'Choose another priority' },
+    { catalogue: 'jiraOptions', setting: 'Field mapping 1 (customfield_10010 \u27f7 category)', stage: 'fields',
+      message: 'Jira has no field customfield_10010.', action: 'Choose another field or remove the row' },
+    { catalogue: 'freshFields', setting: 'Freshworks group', stage: 'general', message: 'Freshworks has no group with the ID 123456789012.', action: 'Choose another group' },
+    { catalogue: 'freshAgents', setting: 'Fallback Freshworks agent', stage: 'features',
+      message: 'The agent with the ID 7 is deactivated.', action: 'Choose an active agent' },
+    { catalogue: 'freshFields', setting: 'Filter on the ticket field cf_very_long_custom_field_name_without_any_spaces_at_all', stage: 'filters',
+      message: 'Freshworks has no ticket field cf_very_long_custom_field_name_without_any_spaces_at_all.', action: 'Remove the condition' },
+  ],
+};
+
 /**
  * The database of the dashboard smoke suite: enough rows that every tab, dialog and wizard stage has something to show.
  * Credentials point at `.invalid` hosts and sync is paused for maintenance, so the server never polls or contacts a
@@ -124,6 +150,10 @@ export function seedSmokeDatabase(dbPath: string, encryptionKey: string): void {
 
     db.createNotification({ name: 'Smoke webhook', enabled: true, channel: 'GENERIC_WEBHOOK', webhookUrl: 'https://hooks.smoke.invalid/alert',
       notifyOnFailure: true, notifyOnPermanentFailOnly: false });
+    // The stored settings check of rule-1 (an Inbox item and a health problem): six findings, so the Inbox row folds one,
+    // and every catalogue state. Stored after the last rule and connection change, so it counts as current.
+    const basis = db.metadataBasis('rule-1')!;
+    db.saveMetadataCheck('rule-1', basis, METADATA_CHECK, '2999-01-01T00:00:00.000Z');
     setMaintenancePaused(db, true);
   } finally {
     db.close();

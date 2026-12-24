@@ -96,8 +96,8 @@ export function healthPart(api: ApiClient) {
       return { db, dbWarn: !d.ok, dbTitle, lastPoll, pollWarn: h.problems.some((p) => p.area === 'polling'), pause, paused: limits.length > 0, pauseTitle,
         backup, backupWarn: !!(b.enabled && b.supported && (b.overdue || b.lastError)) };
     },
-    healthAreaTab(area: string): string { return ({ queue: 'queue', polling: 'settings', backups: 'settings', rules: 'integrations', alerts: 'alerts' } as Record<string, string>)[area] || ''; },
-    healthAreaLabel(area: string): string { return ({ queue: 'Queue', polling: 'Settings', backups: 'Settings', rules: 'Sync rules', alerts: 'Notifications' } as Record<string, string>)[area] || ''; },
+    healthAreaTab(area: string): string { return ({ queue: 'queue', polling: 'settings', backups: 'settings', rules: 'integrations', alerts: 'alerts', metadata: 'inbox' } as Record<string, string>)[area] || ''; },
+    healthAreaLabel(area: string): string { return ({ queue: 'Queue', polling: 'Settings', backups: 'Settings', rules: 'Sync rules', alerts: 'Notifications', metadata: 'Inbox' } as Record<string, string>)[area] || ''; },
     openHealthArea(area: string): void {
       const target = this.healthAreaTab(area);
       // A queue problem is about failed jobs when there are any, otherwise about pending jobs waiting too long.

@@ -51,6 +51,7 @@ import { appVersion } from '../services/health/appVersion.js';
 import { previewRule } from '../services/sync/rulePreview.js';
 import { checkRouting, RoutingCheckError } from '../services/sync/routingCheck.js';
 import { ConnectionDiagnosticsError, diagnoseConnection, type ConnectionDiagnosticsInput } from '../services/health/connectionDiagnostics.js';
+import { MetadataCheckError, MetadataCheckService } from '../services/health/metadataCheckService.js';
 import { templatePlaceholders } from '../services/sync/textTemplate.js';
 import { buildHealthReport } from '../services/health/healthReport.js';
 import { inboxDetails, inboxDetailsWithJobGroups, inboxJobGroupPage, inboxSummary, type InboxErrorHandler } from '../services/health/inbox.js';
@@ -665,7 +666,7 @@ function toLogFilters(query: { status?: LogRunFilters['status']; q?: string; int
 
 export async function apiRoutes(
   fastify: FastifyInstance,
-  opts: { db: AppDatabase; migrationEngine: MigrationEngine; alertService: AlertService; syncEngine?: SyncEngine; backupService?: BackupService; rateLimitPause?: RateLimitPause; queueWorker?: QueueWorker; pollingService?: PollingService; traceStore?: TraceStore; now?: () => number }
+  opts: { db: AppDatabase; migrationEngine: MigrationEngine; alertService: AlertService; syncEngine?: SyncEngine; backupService?: BackupService; rateLimitPause?: RateLimitPause; queueWorker?: QueueWorker; pollingService?: PollingService; traceStore?: TraceStore; metadataChecks?: MetadataCheckService; now?: () => number }
 ) {
   const { db, migrationEngine, alertService } = opts;
   const syncEngine = opts.syncEngine || new SyncEngine(db, alertService, opts.rateLimitPause);
@@ -674,6 +675,7 @@ export async function apiRoutes(
   const creationIntents = new CreationIntentService(db, integrationId => syncEngine.getClients(integrationId),
     { withRecordLocks: (keys, work) => syncEngine.withRecordLocks(keys, work), rateLimitPause: opts.rateLimitPause, now: opts.now });
   const manualLinks = new ManualLinkService(db, syncEngine);
+  const metadataChecks = opts.metadataChecks ?? new MetadataCheckService({ db, syncEngine, rateLimitPause: opts.rateLimitPause, now: opts.now });
   const managementToken = process.env.MANAGEMENT_API_TOKEN?.trim();
   const now = opts.now ?? Date.now;
   type AuthMode = AdminAuthMode;
@@ -2038,6 +2040,22 @@ export async function apiRoutes(
     }
     const { coalesced, running } = polling.requestPoll(rule.id, directions);
     return reply.code(202).send({ success: true, coalesced, running, directions });
+  });
+
+  // The last comparison of the rule's settings with the Jira and Freshworks metadata (JFSHD-161); no provider call.
+  fastify.get('/integrations/:id/metadata-check', async (req: FastifyRequest<{ Params: { id: string } }>, reply: FastifyReply) => {
+    if (db.metadataBasis(req.params.id) === null) return reply.code(404).send({ error: 'Integration not found' });
+    return metadataChecks.view(req.params.id);
+  });
+
+  // Runs it now. It only reads Jira and Freshworks and stores its result; a catalogue that cannot be read is part of the 200 answer.
+  fastify.post('/integrations/:id/metadata-check', async (req: FastifyRequest<{ Params: { id: string } }>, reply: FastifyReply) => {
+    try {
+      return await metadataChecks.check(req.params.id);
+    } catch (error) {
+      if (error instanceof MetadataCheckError) return reply.code(error.statusCode).send({ error: error.message });
+      throw error;
+    }
   });
 
   /**

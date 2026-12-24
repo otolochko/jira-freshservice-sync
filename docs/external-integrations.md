@@ -91,6 +91,8 @@ Authentication uses HTTP Basic Auth with an Atlassian account email address and 
 
 The connection diagnostics (`diagnosticRead()`, `diagnosticSearch()`; [`POST /api/connections/:id/diagnostics`](api-reference.md#post-apiconnectionsiddiagnostics)) read `myself`, `project`, `project/search`, `search/jql`, `project/{key}/statuses`, `field`, `priority`, `createmeta`, `user/assignable/search` and `GET /rest/api/3/mypermissions?projectKey=…&permissions=…`, one request each, ended after 10 seconds without data, at the 60-second deadline of the run or at 5 MiB.
 
+The settings check ([`POST /api/integrations/:id/metadata-check`](api-reference.md#post-apiintegrationsidmetadata-check)) also reads through `diagnosticRead()`: `myself`, the rule's project and its statuses, `field`, the create screen fields, `priority` and `user/bulk`, only those the rule needs after `myself`.
+
 ---
 
 ### Issue CRUD & State Transitions
@@ -260,6 +262,8 @@ Freshworks uses HTTP Basic Authentication where the **API Key** serves as the us
 | **Tasks** | `GET` | `/api/v2/tickets/{id}/tasks` | [`getTasks()`](../src/services/freshservice/freshClient.ts) | Retrieves all child tasks linked to a ticket (Freshservice only) |
 
 The connection diagnostics (`diagnosticRead()`) read `agents/me`, one ticket, its conversations, the ticket filter or search with `status:2`, the ticket fields and one entry of each catalogue, one request each, ended after 10 seconds without data, at the 60-second deadline of the run or at 5 MiB.
+
+The settings check reads through the same method: the ticket form fields (the other path on a 404) and, as the rule needs them, the pages of `agents`, `groups`, `companies` (Freshdesk), `departments` and `workspaces` (Freshservice).
 
 ---
 

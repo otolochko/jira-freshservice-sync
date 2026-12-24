@@ -827,6 +827,53 @@
             </ul>
           </section>
 
+          <!-- Rules whose last settings check found something Jira or Freshworks no longer has -->
+          <section x-show="inbox.counts.metadata > 0 || inbox.unavailable.includes('metadata')" aria-labelledby="inbox-metadata-heading" class="glass-card rounded-lg border border-slate-800">
+            <div class="px-5 py-3 border-b border-slate-800/80 flex items-baseline justify-between gap-3">
+              <h2 id="inbox-metadata-heading" class="text-base font-semibold text-fg">Settings to review</h2>
+              <span class="text-slate-400 tabular-nums" x-text="inbox.counts.metadata"></span>
+            </div>
+            <p x-show="inbox.unavailable.includes('metadata')" class="px-5 py-3 text-rose-300">Could not be checked; see the server log</p>
+            <ul class="divide-y divide-slate-800/60">
+              <template x-for="item in inbox.items.metadata" :key="item.integrationId">
+                <li class="px-5 py-3 flex flex-wrap items-start justify-between gap-x-4 gap-y-2">
+                  <div class="min-w-0 grow basis-64 space-y-2">
+                    <div class="space-y-1">
+                      <p class="status-label status-skipped break-words" x-text="item.integrationName"></p>
+                      <p class="text-slate-400" x-text="'Checked ' + healthAgo(item.checkedAt)"></p>
+                    </div>
+                    <ul class="space-y-2">
+                      <template x-for="(finding, i) in inboxMetadataFirst(item)" :key="i">
+                        <li class="break-words">
+                          <p class="font-medium text-slate-200" x-text="finding.setting"></p>
+                          <p class="text-slate-300" x-text="finding.message"></p>
+                          <p class="text-slate-400" x-text="finding.action"></p>
+                        </li>
+                      </template>
+                    </ul>
+                    <details x-show="inboxMetadataRest(item).length" class="text-slate-300">
+                      <summary class="cursor-pointer" x-text="inboxMetadataRest(item).length + ' more'"></summary>
+                      <ul class="mt-2 space-y-2">
+                        <template x-for="(finding, i) in inboxMetadataRest(item)" :key="i">
+                          <li class="break-words">
+                            <p class="font-medium text-slate-200" x-text="finding.setting"></p>
+                            <p class="text-slate-300" x-text="finding.message"></p>
+                            <p class="text-slate-400" x-text="finding.action"></p>
+                          </li>
+                        </template>
+                      </ul>
+                    </details>
+                    <p x-show="item.incomplete.length" class="text-slate-400 break-words" x-text="inboxMetadataIncomplete(item)"></p>
+                  </div>
+                  <div class="flex items-center gap-2">
+                    <button type="button" @click="openInboxMetadataCheck(item.integrationId)" aria-haspopup="dialog" :aria-label="'Check settings of ' + item.integrationName" class="px-3 py-1.5 rounded-md border border-slate-700/80 text-slate-300 hover:bg-slate-800/40 transition-colors cursor-pointer">Check settings</button>
+                    <button type="button" @click="openMetadataStage(item.integrationId, item.findings[0].stage)" :aria-label="'Edit rule ' + item.integrationName" class="px-3 py-1.5 rounded-md border border-slate-700/80 text-slate-300 hover:bg-slate-800/40 transition-colors cursor-pointer">Edit rule</button>
+                  </div>
+                </li>
+              </template>
+            </ul>
+          </section>
+
           <!-- Polling directions that failed or have not completed for too long -->
           <section x-show="inbox.counts.polling > 0 || inbox.unavailable.includes('polling')" aria-labelledby="inbox-polling-heading" class="glass-card rounded-lg border border-slate-800">
             <div class="px-5 py-3 border-b border-slate-800/80 flex items-baseline justify-between gap-3">
@@ -2049,6 +2096,13 @@
                   :aria-label="'History of ' + (item.name || item.jiraProjectKey)">
                   <i class="icon-history text-xs" aria-hidden="true"></i>
                   <span>History</span>
+                </button>
+                <button type="button"
+                  @click="openMetadataCheck(item)" aria-haspopup="dialog"
+                  class="px-3 py-1.5 bg-card hover:bg-slate-800 text-fg text-xs font-medium rounded-lg transition-colors cursor-pointer flex items-center gap-1.5 border border-slate-700"
+                  title="Whether the statuses, fields, options and users this rule names still exist in Jira and Freshworks" :aria-label="'Check settings of ' + (item.name || item.jiraProjectKey)">
+                  <i class="icon-clipboard-check text-xs" aria-hidden="true"></i>
+                  <span>Check settings</span>
                 </button>
                 <button type="button"
                   @click="openWizardDuplicate(item)"
@@ -7038,6 +7092,96 @@
         </div>
       </div>
 
+    </div>
+  </dialog>
+
+  <!-- ======================================================= -->
+  <!-- MODAL: CHECK SETTINGS OF A RULE                           -->
+  <!-- ======================================================= -->
+  <!-- Top-level, opened with showModal() from a rule row or the Inbox; opening it only reads the stored result. -->
+  <dialog
+    id="metadata-check-dialog"
+    x-ref="metadataCheckDialog"
+    @close="onMetadataCheckClosed()"
+    @click.self="closeMetadataCheck()"
+    aria-labelledby="metadata-check-title"
+    class="m-auto p-4 bg-transparent border-0 outline-none max-w-3xl w-full">
+    <div class="bg-slate-900 border border-slate-700/80 rounded-lg max-w-3xl w-full shadow-2xl overflow-hidden flex flex-col max-h-[90vh]">
+      <div class="p-5 border-b border-slate-800 flex items-center justify-between gap-3 bg-slate-950/60">
+        <div class="min-w-0">
+          <h3 id="metadata-check-title" class="font-semibold text-sm text-fg break-words" x-text="'Check settings: ' + ((metadataCheckRule && metadataCheckRule.name) || '')">Check settings</h3>
+          <p class="text-xs text-slate-400 mt-0.5">Compares what this rule names with what Jira and Freshworks have. It only reads them and changes nothing there.</p>
+        </div>
+        <button type="button" @click="closeMetadataCheck()" class="text-slate-400 hover:text-fg transition-colors cursor-pointer p-1" aria-label="Close settings check">
+          <i class="icon-x text-lg" aria-hidden="true"></i>
+        </button>
+      </div>
+
+      <div class="p-5 overflow-y-auto flex-1 flex flex-col gap-4 custom-scrollbar text-xs" aria-live="polite">
+        <p x-show="metadataCheckLoading && !metadataCheckView" role="status" class="text-slate-500">Loading the last check…</p>
+        <p x-show="metadataCheckError" role="alert" class="text-rose-400 break-words" x-text="metadataCheckError"></p>
+        <p x-show="metadataCheckRunError" role="alert" class="text-rose-400 break-words" x-text="metadataCheckRunError"></p>
+        <p x-show="metadataCheckView && !metadataCheckResult" class="text-slate-300">Not checked yet. Enabled rules are checked about once a day.</p>
+
+        <template x-if="metadataCheckResult">
+          <div class="space-y-4">
+            <div class="space-y-2">
+              <p class="text-slate-400" x-text="'Checked ' + formatDate(metadataCheckResult.checkedAt) + ' (' + healthAgo(metadataCheckResult.checkedAt) + ')'"></p>
+              <p x-show="!metadataCheckView.current" class="rounded-md border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-amber-200">The rule or a connection changed after this check</p>
+            </div>
+
+            <section aria-labelledby="metadata-findings-heading" class="space-y-2">
+              <h4 id="metadata-findings-heading" class="text-sm font-semibold text-fg">Findings</h4>
+              <p x-show="!metadataCheckResult.findings.length" class="text-slate-300" x-text="metadataNoFindingsText(metadataCheckResult)"></p>
+              <ul class="space-y-2">
+                <template x-for="(finding, i) in metadataCheckResult.findings" :key="i">
+                  <li class="rounded-md border border-slate-800 bg-slate-950/40 p-3 flex flex-wrap items-center justify-between gap-x-4 gap-y-2">
+                    <div class="min-w-0 grow basis-64 space-y-0.5 break-words">
+                      <p class="font-medium text-slate-200" x-text="finding.setting"></p>
+                      <p class="text-slate-300" x-text="finding.message"></p>
+                      <p class="text-slate-400" x-text="finding.action"></p>
+                    </div>
+                    <button type="button" @click="openMetadataStage(metadataCheckRule.id, finding.stage)" :aria-label="metadataStageButton(finding) + ' for ' + finding.setting"
+                      class="px-3 py-1.5 bg-card hover:bg-slate-800 text-fg text-xs font-medium rounded-lg transition-colors cursor-pointer border border-slate-700" x-text="metadataStageButton(finding)"></button>
+                  </li>
+                </template>
+              </ul>
+            </section>
+
+            <section aria-labelledby="metadata-lists-heading" class="space-y-2">
+              <h4 id="metadata-lists-heading" class="text-sm font-semibold text-fg">Lists read</h4>
+              <ul class="divide-y divide-slate-800/60 rounded-md border border-slate-800">
+                <template x-for="state in metadataCheckResult.catalogues" :key="state.catalogue">
+                  <li class="px-3 py-2 space-y-1 break-words">
+                    <div class="flex flex-wrap items-center justify-between gap-x-3 gap-y-1">
+                      <span class="text-slate-200" x-text="state.title"></span>
+                      <span class="status-label" :class="state.status === 'CHECKED' ? 'status-success' : 'status-skipped'" x-text="metadataStateLabel(state)"></span>
+                    </div>
+                    <p x-show="state.reason" class="text-slate-400" x-text="state.reason"></p>
+                    <p x-show="metadataAccessRefused(state)" class="text-slate-400">Check access on the Connections page shows what the account may read</p>
+                    <p x-show="metadataLastReadText(state)" class="text-slate-400" x-text="metadataLastReadText(state)"></p>
+                  </li>
+                </template>
+              </ul>
+            </section>
+          </div>
+        </template>
+      </div>
+
+      <div class="p-4 border-t border-slate-800 bg-slate-950/80 flex flex-col sm:flex-row sm:items-center sm:gap-3">
+        <p role="status" class="flex-1 min-w-0 text-xs text-slate-400" :class="metadataCheckStatusText ? 'mb-3 sm:mb-0' : ''" x-text="metadataCheckStatusText"></p>
+        <div class="flex justify-end gap-3 shrink-0">
+          <button type="button" @click="closeMetadataCheck()"
+            class="px-4 py-2 bg-card hover:bg-slate-800 text-fg text-xs font-medium rounded-md transition-colors cursor-pointer border border-slate-700">
+            Close
+          </button>
+          <button type="button" @click="runMetadataCheck()" :aria-disabled="metadataCheckRunBlocked ? 'true' : 'false'" :class="metadataCheckRunBlocked ? 'opacity-50 cursor-not-allowed' : 'cursor-pointer'"
+            class="px-4 py-2 bg-fg hover:bg-fg/90 text-canvas text-xs font-medium rounded-md transition-colors flex items-center gap-1.5">
+            <i class="text-xs" :class="metadataCheckRunning ? 'icon-loader-circle animate-spin' : 'icon-refresh-cw'" aria-hidden="true"></i>
+            <span>Check now</span>
+          </button>
+        </div>
+      </div>
     </div>
   </dialog>
 

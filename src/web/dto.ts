@@ -1,9 +1,9 @@
 // Shapes of the API responses the dashboard reads. Types the server shares live in src/types/index.ts (no
 // imports, safe for browser code); import them with `import type` only.
 export type {
-  AdminAuditEntry, AdminAuditPage, AdminAuthMode, ConnectionDiagnostics, DailyStatsDay, DiagnosticCheck, DiagnosticStatus, DashboardStats, ErrorCategory, FreshResolveField, HealthPollingRow, HealthReport, IgnoredRecord, InboxDetails, InboxGroup, InboxIntent, InboxJob, InboxJobGroup, InboxJobGroupPage, InboxJobGroups, InboxLink, InboxPollingItem,
+  AdminAuditEntry, AdminAuditPage, AdminAuthMode, ConnectionDiagnostics, DailyStatsDay, DiagnosticCheck, DiagnosticStatus, DashboardStats, ErrorCategory, FreshResolveField, HealthPollingRow, HealthReport, IgnoredRecord, InboxDetails, InboxGroup, InboxIntent, InboxJob, InboxJobGroup, InboxJobGroupPage, InboxJobGroups, InboxLink, InboxMetadataItem, InboxPollingItem,
   InboxRuleItem, InboxSummary, InboxSystemItem, IntegrationRevision, IntegrationRevisionsPage, IntegrationListResponse, IntegrationRule, IntegrationSummary, InvalidIntegration, JiraCreateMetaFieldInfo, JiraCreateMetaResult, JiraTransitionField, JiraTransitionPath, LinkDetails, LinkedSweepConfig, LinkedSweepStatus, LinkPendingItem, LinkRow, LinkRunSummary,
-  JqlTestResult, LinkSideState, LinkState, MigrationItemDiagnostic,
+  JqlTestResult, LinkSideState, LinkState, MetadataCatalogueState, MetadataCheck, MetadataCheckResponse, MetadataFinding, MigrationItemDiagnostic,
   MigrationTask, PendingWork, PollingCoverage, PollingScan, PollingState, QueueHoldKind, QueueHourlyStats, QueueJob, QueueJobHold, QueueJobWait, QueueListJob, QueueTier, RevisionKind, RuleChange, RuleFolder, RuleOrganization, RoutingCheckResult, RoutingCheckRule, RoutingCheckStep, RoutingHolder, RoutingOutcome, RulePreviewResult, SettingSource, SyncLog, SyncLogRun, SyncLogStatus, TriggerFiltersConfig,
   TraceDetail, TraceKind, TraceLevel, TraceLine, TraceOutcome, TracePage, TraceRetentionConfig, TraceStoreStatus, TraceSummary, TriggerFiltersListOrScope,
 } from '../types/index.js';

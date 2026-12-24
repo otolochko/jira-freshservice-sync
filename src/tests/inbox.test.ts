@@ -80,8 +80,8 @@ function assertCountedOnce(details: InboxDetails, failed: number) {
 test('an empty database with an encryption key has nothing in the inbox', () => {
   const db = setup();
   const { summary, details } = evaluate(db);
-  assert.deepEqual(summary, { total: 0, counts: { system: 0, rules: 0, polling: 0, intents: 0, links: 0, jobs: 0 }, unavailable: [] });
-  assert.deepEqual(details.items, { system: [], rules: [], polling: [], intents: [], links: [], jobs: [] });
+  assert.deepEqual(summary, { total: 0, counts: { system: 0, rules: 0, metadata: 0, polling: 0, intents: 0, links: 0, jobs: 0 }, unavailable: [] });
+  assert.deepEqual(details.items, { system: [], rules: [], metadata: [], polling: [], intents: [], links: [], jobs: [] });
   assert.equal(details.checkedAt, iso(0));
   db.close();
 });
@@ -318,7 +318,7 @@ test('a failed job counts once: under its pair or intent, otherwise as a standal
   addJob(db, { id: 'pending', status: 'PENDING', key: pollJobKey('r1', 'JIRA_TO_FRESH', 'SD-1'), payload: {} });
 
   const { report, summary, details } = evaluate(db);
-  assert.deepEqual(details.counts, { system: 0, rules: 0, polling: 0, intents: 1, links: 1, jobs: 2 });
+  assert.deepEqual(details.counts, { system: 0, rules: 0, metadata: 0, polling: 0, intents: 1, links: 1, jobs: 2 });
   assert.deepEqual(summary.counts, details.counts);
   assert.equal(details.items.links[0]!.failedJobs, 2);
   assert.deepEqual(details.items.links[0]!.jobs.map(job => job.id), ['resync', 'poll']);
@@ -412,7 +412,7 @@ test('a group that cannot be evaluated is reported unavailable and its jobs coun
   const summary = inboxSummary(db, report, NOW);
   assert.deepEqual(details.unavailable, ['intents']);
   assert.deepEqual(summary.unavailable, ['intents']);
-  assert.deepEqual(details.counts, { system: 0, rules: 0, polling: 0, intents: 0, links: 1, jobs: 1 });
+  assert.deepEqual(details.counts, { system: 0, rules: 0, metadata: 0, polling: 0, intents: 0, links: 1, jobs: 1 });
   assert.deepEqual(details.items.jobs.map(job => job.id), ['search']);
   assert.deepEqual(errors.map(([group]) => group), ['intents']);
   assert.ok(!JSON.stringify(details).includes('SECRET-INTERNAL-ERROR'));
@@ -592,7 +592,7 @@ test('job groups hold exactly the standalone jobs: a pair or creation that owns 
   failedPoll(db, 'intent-job', 40, FIELD_A, { direction: 'JIRA_TO_FRESH', jiraKey: 'SD-2' });
 
   let { report, details } = grouped(db);
-  assert.deepEqual(details.counts, { system: 0, rules: 0, polling: 0, intents: 1, links: 1, jobs: 0 });
+  assert.deepEqual(details.counts, { system: 0, rules: 0, metadata: 0, polling: 0, intents: 1, links: 1, jobs: 0 });
   assert.deepEqual([details.items.links[0]!.failedJobs, details.items.intents[0]!.failedJobs], [1, 1]);
   assert.deepEqual(details.jobGroups, { total: 0, jobs: 0, limit: 50, offset: 0, items: [] });
   const sharedId = jobGroupId('x', 'r1', 'JIRA_TO_FRESH', FIELD_A);
@@ -606,7 +606,7 @@ test('job groups hold exactly the standalone jobs: a pair or creation that owns 
   const summary = inboxSummary(db, report, NOW);
   assert.deepEqual([details.counts, details.total, details.unavailable], [inbox.counts, inbox.total, inbox.unavailable]);
   assert.deepEqual([summary.counts, summary.total], [inbox.counts, inbox.total]);
-  assert.deepEqual(details.counts, { system: 0, rules: 0, polling: 0, intents: 1, links: 1, jobs: 1 });
+  assert.deepEqual(details.counts, { system: 0, rules: 0, metadata: 0, polling: 0, intents: 1, links: 1, jobs: 1 });
   assert.equal(groupItems(details).reduce((sum, group) => sum + group.jobs, 0), details.counts.jobs);
   assert.deepEqual(groupItems(details).map(group => [group.id, group.jobs, group.records]), [[sharedId, 1, 1]]);
   assert.deepEqual(groupPage(db, sharedId).jobs.map(job => job.id), ['free-job']);
@@ -823,7 +823,7 @@ test('job groups: when the links group is unavailable its pairs\' failed jobs ar
   const details = inboxDetailsWithJobGroups(db, report, NOW, FIRST_PAGE, group => errors.push(group));
   assert.deepEqual(details.unavailable, ['links']);
   assert.deepEqual(errors, ['links']);
-  assert.deepEqual(details.counts, { system: 0, rules: 0, polling: 0, intents: 0, links: 0, jobs: 2 });
+  assert.deepEqual(details.counts, { system: 0, rules: 0, metadata: 0, polling: 0, intents: 0, links: 0, jobs: 2 });
   assert.equal(details.jobGroups!.jobs, details.counts.jobs);
   assert.deepEqual(groupItems(details).map(group => group.jobs), [2]);
   const page = inboxJobGroupPage(db, report, NOW, groupItems(details)[0]!.id, { limit: 50, offset: 0 });

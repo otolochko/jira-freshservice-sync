@@ -605,7 +605,7 @@ test('Search opens the palette from the sidebar (and its rail) and the mobile he
 
 test('every dialog closes on a backdrop click; Manual sync keeps the backdrop and Esc from closing it during its request', () => {
   const dialogs = tags().filter(t => t.name === 'dialog');
-  assert.equal(dialogs.length, 13);
+  assert.equal(dialogs.length, 14);
   // The .self modifier: only a click on the dialog itself (its backdrop), never one inside the panel, runs the handler.
   for (const dialog of dialogs) {
     assert.match(dialog.attrs['@click.self'] ?? '', /\S/, dialog.attrs['x-ref']);

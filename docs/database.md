@@ -38,6 +38,7 @@ erDiagram
     sync_links ||--o{ side_effect_intents : "link-scoped effects (logical, no FK)"
     rule_folders ||--o{ integrations : "organizes (logical, no FK; organization only)"
     integrations ||--o{ ignored_records : "records excluded from re-creation"
+    integrations ||--o| rule_metadata_checks : "last settings check"
     integrations ||--o{ integration_revisions : "configuration history (logical, no FK; kept after delete)"
 
     settings {
@@ -258,6 +259,13 @@ erDiagram
         TEXT name_key UK "Lower-case name: unique without regard to letter case"
         DATETIME created_at "Creation timestamp"
         DATETIME updated_at "Rename timestamp"
+    }
+
+    rule_metadata_checks {
+        TEXT integration_id PK "References integrations(id) ON DELETE CASCADE"
+        TEXT basis "What the check was made for"
+        TEXT result "JSON MetadataCheck"
+        TEXT next_check_at "ISO 8601 UTC"
     }
 
     sessions {
@@ -765,6 +773,19 @@ Indexes: `idx_traces_started(started_at)`, `idx_traces_run(run_id)`, `idx_traces
 #### Retention and size
 
 [Settings](configuration.md#27-debug-trace-retention-trace_retention) decide: normal traces expire after `traceHours`, failed ones after `max(traceHours, failedTraceDays × 24h)`. The purge runs hourly with the main retention (`runRetention` in `server.ts`) and right after the setting is saved, in batches of 500 that yield between transactions, then evicts over the size cap (`maxMb`; oldest non-failed first, then oldest failed, until under 90%; also checked every 200 writes), runs `incremental_vacuum` in steps when more than a quarter of the file is free, and truncates the WAL. `trace_records` rows go with their trace. Unlike `sync_logs`, traces have no other purge: the main database's retention does not touch this file.
+
+---
+
+### 3.19 `rule_metadata_checks`
+
+The stored result of the last settings check of each rule ([`GET /api/integrations/:id/metadata-check`](api-reference.md#get-apiintegrationsidmetadata-check), JFSHD-161, [Project Pitfalls §53](project-pitfalls.md#53-a-settings-check-reports-only-what-a-catalogue-proved)). Health and the Inbox read it. It is a cache: its rows can be deleted, and the server checks those rules again. Created with `CREATE TABLE IF NOT EXISTS` (no schema version bump).
+
+| Column | Type | Constraints | Default | Description |
+| :--- | :--- | :--- | :--- | :--- |
+| `integration_id` | `TEXT` | `PRIMARY KEY`, `FOREIGN KEY REFERENCES integrations(id) ON DELETE CASCADE` | *None* | The rule. |
+| `basis` | `TEXT` | `NOT NULL` | *None* | What the check was made for: the version of the check, the rule's latest revision, and both connection ids with their `updated_at`. A row whose basis differs from the current one is not current. |
+| `result` | `TEXT` | `NOT NULL` | *None* | JSON `MetadataCheck`: time, request count, catalogue states and findings. A row that cannot be parsed is ignored. |
+| `next_check_at` | `TEXT` | `NOT NULL` | *None* | ISO 8601 UTC time the automatic check is due again while the basis holds. |
 
 ---
 
