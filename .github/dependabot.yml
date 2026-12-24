@@ -12,6 +12,9 @@ updates:
       # Types follow the Node LTS line pinned in .nvmrc and the Dockerfile.
       - dependency-name: "@types/node"
         update-types: [version-update:semver-major]
+      # typescript-eslint supports TypeScript below 6.1 only; remove this once it accepts 7.
+      - dependency-name: typescript
+        versions: [">=7"]
   - package-ecosystem: github-actions
     directory: /
     schedule:
