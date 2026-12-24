@@ -5,8 +5,7 @@
 //   conversation per row;
 // - the description: findPreferredFieldMapping (src/services/sync/fieldMapping.ts), as the handlers and
 //   jiraDescriptionDoc use it, and the conflict policy of an update (suppressFieldSync in both handlers). With several
-//   active rows into the Freshworks description its text is that of the last (mapCustomFieldsJiraToFresh), while the
-//   embedded files are those of the first.
+//   active rows into one description the first gives the text and the embedded files.
 // The rest is what the passes always do: the file pass puts a Jira file into a private note (addAttachmentAsNote), but a file
 // embedded in a copied comment, of any type, goes with the comment's own note under the inline images option
 // (collectAdfMedia); a Freshworks file becomes an issue attachment, and the pairing message is written on both sides as
@@ -14,7 +13,7 @@
 // Who can read a copy is worded as what the products normally do: portal settings, project permissions and issue security
 // are not read, so nothing here is a promise about access (Project Pitfalls §4).
 import { commentVisibilityBlock, freshConversationFilesBlocked, isFreshConversationPrivate, jiraCommentImagesBlock, jiraCommentVisibility } from '../services/sync/contentVisibility.js';
-import { findPreferredFieldMapping, jiraTargetField } from '../services/sync/fieldMapping.js';
+import { findPreferredFieldMapping, freshTargetField, jiraTargetField } from '../services/sync/fieldMapping.js';
 import type { FieldMapping, IntegrationRule } from '../types/index.js';
 import type { WizardStage } from './wizardWarnings.js';
 
@@ -325,24 +324,25 @@ function describeDescription(mappings: FieldMapping[], direction: 'JIRA_TO_FRESH
   const isActive = (m: FieldMapping, isCreate: boolean): boolean => m.direction !== opposite && (isCreate ? m.syncOnCreate : m.syncOnUpdate) !== false;
   const [onCreate, onUpdate] = [true, false].map(isCreate => {
     const owner = findPreferredFieldMapping(complete, direction, isCreate, intoDescription);
-    const writers = complete.filter(m => intoDescription(m) && isActive(m, isCreate));
-    // mapCustomFieldsJiraToFresh lets a later row overwrite the text; mapCustomFieldsFreshToJira keeps the first.
-    return { sent: !owner || isActive(owner, isCreate), text: nameOf(toFresh ? writers.at(-1) : writers[0]), media: nameOf(owner) };
+    return { sent: !owner || isActive(owner, isCreate), from: nameOf(owner) };
   });
-  const elsewhere = [...new Set(complete.filter(m => (isActive(m, true) || isActive(m, false)) && readsDescription(m) && !intoDescription(m))
+  const targetOf = (m: FieldMapping): string => toFresh ? freshTargetField(m.freshField) : jiraTargetField(m.jiraField);
+  /** Whether a row writes its field on this event: the first active one into a field does. */
+  const writes = (m: FieldMapping, isCreate: boolean): boolean => isActive(m, isCreate)
+    && findPreferredFieldMapping(complete, direction, isCreate, other => targetOf(other) === targetOf(m)) === m;
+  const elsewhere = [...new Set(complete.filter(m => (writes(m, true) || writes(m, false)) && readsDescription(m) && !intoDescription(m))
     .map(m => toFresh ? m.freshField : m.jiraField))].join(', ');
   const also = elsewhere ? ` A field mapping copies the ${source} description into ${elsewhere}.` : '';
   if (!onCreate.sent && !onUpdate.sent) return { sent: false, elsewhere, byPolicy: false, mediaFrom: '', detail: `The field mapping keeps the ${target} description out of this direction.${also}` };
   const written = [onCreate, onUpdate].filter(event => event.sent);
-  const mediaFrom = [...new Set(written.map(event => event.media))].join(' and ');
-  const split = written.some(event => event.text !== event.media) ? ` Several mapping rows fill it: the last one gives the text, the first one (${mediaFrom}) the embedded files.` : '';
+  const mediaFrom = [...new Set(written.map(event => event.from))].join(' and ');
   const byPolicy = onUpdate.sent && sourceLoses;
   const manualOnly = `only by a manual sync, because ${target} wins conflicts`;
-  const later = onUpdate.text === onCreate.text ? '' : ` from ${onUpdate.text}`;
+  const later = onUpdate.from === onCreate.from ? '' : ` from ${onUpdate.from}`;
   const when = !onUpdate.sent ? 'when the record is created, not on later changes.'
     : !onCreate.sent ? `${byPolicy ? manualOnly : 'when an existing pair changes'}, not when the record is created.`
       : byPolicy ? `when the record is created. Later changes are sent${later} ${manualOnly}.` : `when the record is created and${later} on later changes.`;
-  return { sent: true, elsewhere, byPolicy, mediaFrom, detail: `Filled from ${(onCreate.sent ? onCreate : onUpdate).text} ${when}${split}${also}` };
+  return { sent: true, elsewhere, byPolicy, mediaFrom, detail: `Filled from ${(onCreate.sent ? onCreate : onUpdate).from} ${when}${also}` };
 }
 
 /** What the report cannot show, listed under it. */

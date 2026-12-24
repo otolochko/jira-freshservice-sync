@@ -276,6 +276,26 @@ test('a mapping whose source or target field name is a credential name shows eve
   assert.equal(find(fromFresh.trace, /^Field cf_temporary_password/)!.msg, 'Field cf_temporary_password → customfield_200: written "[redacted]"');
 });
 
+test('Jira -> Freshworks: a later mapping into the same Freshworks field is skipped and named, in any spelling', async () => {
+  const integration = rule({ fieldMappings: [
+    { jiraField: 'summary', freshField: 'subject', direction: 'JIRA_TO_FRESH' },
+    { jiraField: 'customfield_1', freshField: 'title', direction: 'JIRA_TO_FRESH' },
+    { jiraField: 'customfield_2', freshField: 'cf_x', direction: 'JIRA_TO_FRESH' },
+    { jiraField: 'customfield_3', freshField: 'custom_fields.cf_x', direction: 'JIRA_TO_FRESH' }
+  ] });
+  const fields: any = { summary: 'S', customfield_1: 'T', customfield_2: 'A', customfield_3: 'B' };
+  const outside = mapCustomFieldsJiraToFresh(integration, fields, false);
+  const { result, trace } = await traced(() => mapCustomFieldsJiraToFresh(integration, fields, false));
+  assert.deepEqual(result, outside);
+  assert.deepEqual(linesOf(trace).filter(line => line.msg.startsWith('Field ')).map(line => line.msg), [
+    'Field summary → subject: written "S"',
+    'Field customfield_1 → title: skipped: an earlier mapping writes subject',
+    'Field customfield_2 → cf_x: written "A"',
+    'Field customfield_3 → custom_fields.cf_x: skipped: an earlier mapping writes custom.cf_x'
+  ]);
+  assert.deepEqual(dataOf(find(trace, /^Mapped fields Jira → Freshworks/)).skipped, { 'earlier mapping': 2 });
+});
+
 test('Freshworks -> Jira: a later mapping into the same Jira field, the issue key and the update switch are skipped and named', async () => {
   const fieldMappings: FieldMapping[] = [
     { jiraField: 'status', freshField: 'cf_state', direction: 'FRESH_TO_JIRA', valueMapping: [{ from: 'Done', to: 'closed' }] },

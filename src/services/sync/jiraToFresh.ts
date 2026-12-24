@@ -10,7 +10,7 @@ import { buildJiraToFreshCreateInput, freshCreateWorkspace, freshUpdateWritesTyp
 import { createWithRecovery, findFreshCreationMarker, needsCreationRecoveryReview, guardPendingCreationTarget, CREATION_RECOVERY_REVIEW_MESSAGE } from './creationRecovery.js';
 import { classifyFreshField, isJiraStatusField } from './fieldMapping.js';
 import { addFreshResolveFields, leavesFreshTicketClosed } from './freshResolveFields.js';
-import { extractFreshCustomFields, findPreferredFieldMapping } from './fieldMappers.js';
+import { extractFreshCustomFields, findPreferredFieldMapping, freshTargetField } from './fieldMappers.js';
 import { describeTriggerFilters, matchesTriggerFilters, resolveActiveTriggerFilters, traceTriggerFilters } from './triggerFilters.js';
 import { buildJiraBaseline, changedMappingSignatureKeys, compareJiraField, completeJiraBaseline, firstFieldChange, jiraFieldMatches, keepValueMapping, mappingSignatures, recordFreshWrite, snapshotFieldChanges, valueMappingReplay, withValueMappings, type MappingReplayDecision } from './linkSnapshots.js';
 import { jiraRoutingMismatch } from './jiraRouting.js';
@@ -684,7 +684,7 @@ export async function handleJiraEvent(ctx: SyncHandlerContext, event: JiraSyncEv
             return false;
           }));
           const custom = notHeld(mappedCustomFields.custom ?? {}, key =>
-            findPreferredFieldMapping(integration.fieldMappings, 'JIRA_TO_FRESH', false, m => m.freshField === key || m.freshField === `custom_fields.${key}`));
+            findPreferredFieldMapping(integration.fieldMappings, 'JIRA_TO_FRESH', false, m => freshTargetField(m.freshField) === `custom.${key}`));
           if (Object.keys(custom).length > 0) updatePayload.customFields = custom;
           Object.assign(updatePayload, notHeld(mappedCustomFields.standard ?? {}, findStandardMapping));
         } else {
@@ -782,7 +782,7 @@ export async function handleJiraEvent(ctx: SyncHandlerContext, event: JiraSyncEv
           if (mappedCustomFields.custom && Object.keys(mappedCustomFields.custom).length > 0) {
             const changedCustoms: Record<string, any> = {};
             for (const [freshKey, freshVal] of Object.entries(mappedCustomFields.custom)) {
-              const mapping = findPreferredFieldMapping(integration.fieldMappings, 'JIRA_TO_FRESH', false, m => m.freshField === freshKey || m.freshField === `custom_fields.${freshKey}`);
+              const mapping = findPreferredFieldMapping(integration.fieldMappings, 'JIRA_TO_FRESH', false, m => freshTargetField(m.freshField) === `custom.${freshKey}`);
               const jiraFieldKey = mapping?.jiraField;
               if (
                 (!heldStatusMapping(mapping) && (event.forceFieldSync || (mapping && jiraMappingChanged(mapping.freshField)) || !jiraFieldKey)) ||

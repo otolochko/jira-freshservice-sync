@@ -56,6 +56,8 @@ const CASES: Case[] = [
     expected: [[/Jira requires "Customer"/, 'wizard-field-row-1', 'requiredFields']] },
   { name: 'parent of a sub-task type', rule: fieldsRule({ freshField: 'cf_team' }, { jiraIssueType: 'Sub-task' }),
     createMeta: [{ fieldId: 'parent', name: 'Parent', required: true, hasDefaultValue: false }], expected: [[/requires a parent/, 'wizard-field-mappings', 'requiredFields']] },
+  { name: 'second field row into one Freshworks field', rule: fieldsRule({ freshField: 'title', direction: 'JIRA_TO_FRESH' }),
+    expected: [[/Field mapping row 2 .* is not used Jira → Freshworks/, 'wizard-field-row-1', 'form']] },
   { name: 'duplicated status row', rule: { direction: 'BIDIRECTIONAL', statusMappings: [defaultRow, { jiraStatus: 'To Do', freshStatus: '2' }] },
     expected: [[/Status row 2 .* is never used/, 'wizard-status-row-1', 'form']] },
   { name: 'duplicated priority row', rule: { direction: 'BIDIRECTIONAL', statusMappings: [defaultRow],

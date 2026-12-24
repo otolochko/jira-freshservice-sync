@@ -2,12 +2,21 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { AppDatabase } from '../db/database.js';
 import { SyncEngine } from '../services/sync/syncEngine.js';
-import { applyValueMapping, extractJiraCustomFields, mapCustomFieldsFreshToJira, mapCustomFieldsJiraToFresh } from '../services/sync/fieldMappers.js';
+import { applyValueMapping, extractJiraCustomFields, freshTargetField, mapCustomFieldsFreshToJira, mapCustomFieldsJiraToFresh } from '../services/sync/fieldMappers.js';
 import { addConnections } from './helpers/connections.js';
 
 const rule = (fieldMappings: any[]) => ({ fieldMappings } as any);
 const map = (fieldMappings: any[], fields: any, key?: string) =>
   mapCustomFieldsJiraToFresh(rule(fieldMappings), fields, true, key);
+
+test('freshTargetField gives every spelling of a Freshworks field one name', () => {
+  for (const [freshField, target] of [
+    ['subject', 'subject'], ['title', 'subject'], ['description', 'description'],
+    ['status', 'standard.status'], ['Status', 'standard.status'], [' status ', 'standard.status'],
+    ['group_id', 'standard.group_id'], ['groupId', 'standard.group_id'], ['responderId', 'standard.responder_id'],
+    ['cf_x', 'custom.cf_x'], ['custom_fields.cf_x', 'custom.cf_x'], ['custom_fields.status', 'custom.status']
+  ]) assert.equal(freshTargetField(freshField), target, freshField);
+});
 
 test('array custom fields are unwrapped per element', () => {
   const m = [{ jiraField: 'customfield_1', freshField: 'cf_a', direction: 'JIRA_TO_FRESH' }];

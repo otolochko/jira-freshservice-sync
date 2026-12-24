@@ -279,6 +279,7 @@ function mirrorFixture(t: import('node:test').TestContext, fieldMappings: Partia
     } } });
   const total = () => writes.jira.length + writes.transitions.length + writes.fresh.length;
   return { jira, fresh, writes, hooks, clock, total,
+    editRule: (rows: Partial<FieldMapping>[]) => db.saveIntegration({ ...integration, fieldMappings: rows as FieldMapping[] }),
     fromJira: () => engine.handleJiraEvent({ integrationId: 'r', issue: structuredClone(jira) }),
     fromFresh: () => engine.handleFreshEvent({ integrationId: 'r', ticket: structuredClone(fresh) }) };
 }
@@ -521,4 +522,50 @@ test('the Freshworks ticket id written by a Freshworks -> Jira update reaches a 
   const settled = f.total();
   await f.fromFresh(); await f.fromJira();
   assert.equal(f.total(), settled);
+});
+
+test('dropping a Jira -> Freshworks row that an earlier one shadows: what the rule editor advises leaves the Jira field alone (JFSHD-220)', async t => {
+  const used = { jiraField: 'customfield_9', freshField: 'subject', direction: J2F };
+  const oneWay = { jiraField: 'summary', freshField: 'subject', direction: J2F };
+  const twoWay = { ...oneWay, direction: 'BIDIRECTIONAL' as const };
+  /** The Jira summary after the rule edit, then after an agent edited the ticket subject. */
+  const summaries = async (before: Partial<FieldMapping>[], after: Partial<FieldMapping>[]) => {
+    const f = mirrorFixture(t, before, { jira: { summary: 'Jira', customfield_9: 'Initial' } });
+    f.editRule(after);
+    await f.fromFresh(); await f.fromJira(); await f.fromFresh();
+    const edited = f.jira.fields.summary;
+    Object.assign(f.fresh, { subject: 'Agent', updated_at: f.clock() });
+    await f.fromFresh();
+    return [edited, f.jira.fields.summary];
+  };
+  assert.deepEqual(await summaries([used, oneWay], [used, oneWay]), ['Jira', 'Jira'], 'the unused one-way row keeps Freshworks out');
+  assert.deepEqual(await summaries([used, oneWay], [used, { ...oneWay, syncOnCreate: false, syncOnUpdate: false }]), ['Jira', 'Jira'], 'and still does while it is off');
+  assert.deepEqual(await summaries([used, oneWay], [used]), ['Jira', 'Agent'], 'removed, it opens that direction');
+  assert.deepEqual(await summaries([used, twoWay], [used, twoWay]), ['Jira', 'Agent'], 'an unused two-way row still runs Freshworks -> Jira');
+  assert.deepEqual(await summaries([used, twoWay], [used, { ...twoWay, direction: F2J }]), ['Initial', 'Agent'], 'a changed direction sends the value of the ticket');
+});
+
+test('dropping a shadowed Jira -> Freshworks row can write the used value over an agent\'s edit, as the rule editor warns (JFSHD-220)', async t => {
+  const used = { jiraField: 'customfield_9', freshField: 'subject', direction: J2F };
+  const unused = { jiraField: 'summary', freshField: 'subject', direction: J2F };
+  const off = { syncOnCreate: false, syncOnUpdate: false };
+  /** The ticket subject an agent edited, after the rule edit and a sync without any change in Jira. */
+  const subject = async (after: Partial<FieldMapping>[], over: Partial<IntegrationRule> = {}, before: Partial<FieldMapping>[] = [used, unused]) => {
+    const f = mirrorFixture(t, before, { jira: { summary: 'Jira', customfield_9: 'Initial' }, rule: over });
+    Object.assign(f.fresh, { subject: 'Agent', updated_at: f.clock() });
+    await f.fromFresh(); await f.fromJira();
+    assert.equal(f.fresh.subject, 'Agent', 'the edit itself is left alone');
+    f.editRule(after);
+    await f.fromFresh(); await f.fromJira();
+    return f.fresh.subject;
+  };
+  assert.equal(await subject([used, unused]), 'Agent', 'the same rows send nothing');
+  assert.equal(await subject([used, { ...unused, ...off }]), 'Initial', 'turned off');
+  assert.equal(await subject([used], { direction: J2F, conflictResolution: 'JIRA_WINS' }), 'Initial', 'removed');
+  assert.equal(await subject([unused], { direction: J2F, conflictResolution: 'JIRA_WINS' }), 'Jira', 'the used one removed');
+  assert.equal(await subject([used, { ...unused, ...off }], { conflictResolution: 'FRESH_WINS' }), 'Agent', 'Freshworks wins');
+  assert.equal(await subject([used, { ...unused, syncOnUpdate: false, syncOnCreate: false }], {}, [used, { ...unused, syncOnUpdate: false }]), 'Agent', 'a create-only row');
+  assert.equal(await subject([used, { ...unused, direction: F2J }], {}, [used, { ...unused, direction: 'BIDIRECTIONAL' as const }]), 'Initial', 'a two-way row set to Freshworks -> Jira');
+  const title = { ...unused, freshField: 'title' };
+  assert.equal(await subject([used, { ...title, ...off }], {}, [used, title]), 'Agent', 'another spelling is another signature');
 });

@@ -585,9 +585,6 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
   lasting 403 would fail it for nothing. A file held only by its UUID or by an unmatched node still needs the lookups on
   every pass. `resolveJiraMediaAttachments`, which the comment and description passes use, still takes the
   `alt` first.
-- **Several active rows into the Freshworks `description` split it.** `mapCustomFieldsJiraToFresh` lets the last row
-  overwrite the text, while `jiraDescriptionDoc` takes the embedded files from the first
-  (`findPreferredFieldMapping`). Nothing refuses such a rule; the data visibility report names both fields.
 - **The data visibility report asks the engine's rules; it does not restate them.** `src/web/dataVisibility.ts` takes
   the visibility of a comment, its switch and the image and file holds from `src/services/sync/contentVisibility.ts` and
   the description from `findPreferredFieldMapping`. A restricted or unflagged comment has no file or image row of its own,
@@ -2884,6 +2881,24 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
   and assignee, and in the other direction for subject, description, status, priority and responder mirrors into Jira
   custom fields. A same-pair one-way mapping (`summary` → `subject`, Jira → Freshworks only) still means "do not write
   this pair the other way", which the tests below keep.
+- **Rule (the first row owns a Freshworks field, JFSHD-220):** when several active mappings of a direction write one
+  Freshworks field, `mapCustomFieldsJiraToFresh` takes the value of the first, also when it has no value to write or its
+  Jira user has no agent, as `mapCustomFieldsFreshToJira` does for a Jira field. That is the row
+  `findPreferredFieldMapping` gives the change detection and `jiraDescriptionDoc` the embedded files. A row is active by
+  its direction and its `syncOnCreate`/`syncOnUpdate`, so create and update can have different owners.
+  `freshTargetField` (`fieldMapping.ts`) is the one name of a Freshworks field (`subject` and `title`, `cf_x` and
+  `custom_fields.cf_x`; `custom_fields.status` is not `status`); the mapper, the handler's custom-field lookups and the
+  rule editor warning use it.
+- **Why:** the last row gave the value while the first decided when it was sent, so an edit of the last row's Jira field
+  was never sent, and a description could take its text from one field and its embedded files from another.
+- **Known remainder:** mapping signatures are kept per spelling. When a row that was already in the rule under another
+  spelling of the field (`title` next to `subject`) becomes the owner, or an unused row spelled differently from the owner is
+  removed, existing pairs are not re-sent; the next change of the owner's Jira field does it (seen live 2026-12-23). A
+  Resync does it only when it runs from Jira (`resyncLink`: a Jira → Freshworks rule, `JIRA_WINS`, or `LAST_WINS` with the
+  newer issue). From Freshworks it copies the ticket's old text into the Jira field of a bidirectional first row, so never
+  recommend it for this.
+- **Check:** `src/tests/competingFieldRows.test.ts` (both row orders, create-only and update-only rows, embedded files,
+  an upgraded pair, rule preview), `src/tests/traceMapping.test.ts` (the skip line).
 - **Rule (mirrors catch up, JFSHD-144):** the handlers' own field writes record their baseline with `refreshMirrors`
   (`recordFreshWrite` after the Jira → Freshworks field update; `recordJiraWrite` after the Freshworks → Jira status
   transition, the finished transition chain and the field update). `mirrorsToRefresh` (`linkSnapshots.ts`) then leaves
@@ -2975,6 +2990,17 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
     mapping that owns the assignee (`findPreferredFieldMapping`: one into it that is not Jira → Freshworks, even off on
     create, or the pair assignee ⟷ `responder_id` in any direction, which replaces the user mappings), and
     `issueLinking.jiraCustomFieldForFreshLink` does not count (nothing writes it).
+  - **Field rows into one Freshworks field** (`mapCustomFieldsJiraToFresh`, the first active row wins, §31, JFSHD-220): a
+    Jira → Freshworks row is reported when an earlier active row writes the same `freshTargetField`, on create and on
+    update separately (the message names the event when only one is affected). It is shown for a rule that is not
+    Freshworks → Jira only, at the row that is not used. Any of the rows can decide what
+    Freshworks → Jira writes, a used one too: a one-way row of a default pair (`summary` → `subject`) claims it, and a row
+    that is off still owns its field (§31). So in a rule that syncs both ways the message never advises removing a row: an
+    unused one-way row is turned off, and an unused two-way row can stay, because it still runs Freshworks → Jira and a
+    changed direction is a mapping edit that re-sends both ways. Dropping a row that syncs on update and is spelled like
+    the used one changes `mappingSignatures`, so the pair gets the used value again, over an agent's edit too (unless
+    Freshworks wins the conflict), and the message says so. Check: the last two tests of `oneWayMappingClaims.test.ts`.
+    Freshworks → Jira rows into one Jira field follow the same runtime rule and are not reported.
   - **Status and priority rows** (`statusPriorityMapping.ts`, the first matching row wins): a row is reported only when
     every direction it takes part in that the rule syncs is shadowed by an earlier row (same Jira name for Jira →
     Freshworks, same `Number(code)` for Freshworks → Jira). Several Jira names for one Freshworks code is intended
