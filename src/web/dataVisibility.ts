@@ -133,12 +133,24 @@ export function buildDataVisibility(rule: VisibilityRule, context: VisibilityCon
   };
 
   /**
+   * What "only public" does with a file an internal comment refers to (collectInternalCommentAttachments). The comment and
+   * description passes send what a public comment or the description embeds, whoever else refers to it, and the file pass lets
+   * the same file go when the internal comment's own node matches no attachment. Jira leaves a comment the account may not read
+   * out of its list, while the file stays in the list of the issue.
+   */
+  const heldBack = (what: 'A file' | 'An image'): string =>
+    `${what} is held back if the Jira account of the connection can read the comment; then only one that ${publicPlaces()} embeds too can still cross.`;
+  const publicPlaces = (): string => jiraDescription.sent && jiraDescription.mediaFrom !== 'the Jira description'
+    ? 'a public comment, the Jira description or a field that fills the ticket description' : 'a public comment or the description';
+  const elsewherePublic = 'Agents who can open the ticket. Who sees a public comment or the description is in their own rows.';
+
+  /**
    * An image that is not embedded in the copy. The state says whether the picture can cross at all: a Jira image is always an
    * attachment of the issue too, and Freshworks lists some images as files, so the file passes can still carry it.
    */
   const jiraImageOff = (why: string, setting: VisibilitySetting, internal = false): VisibilityCell => !rule.syncAttachments ? off(why, setting)
     : internal && onlyPublic
-      ? cell('DEPENDS', `${why} An image that cannot be tied to the comment counts as a file of the issue and is still copied as a private note.`, freshAgents, setting, 'syncAttachments', 'syncOnlyPublicAttachments')
+      ? cell('DEPENDS', `${why} ${heldBack('An image')}`, elsewherePublic, setting, 'syncAttachments', 'syncOnlyPublicAttachments')
       : cell('ALLOWED', `${why} The file itself is still copied as a private note, because syncing attachments is on.`, freshAgents, setting, 'syncAttachments');
   const freshImageOff = (why: string, setting: VisibilitySetting, filesTravel: boolean): VisibilityCell => filesTravel
     ? cell('DEPENDS', `${why} An image that ${fresh} also lists as a file is still added to the issue, because syncing attachments is on.`, jiraFile(''), setting, 'syncAttachments')
@@ -225,14 +237,14 @@ export function buildDataVisibility(rule: VisibilityRule, context: VisibilityCon
         const audience = linkedFromDescription ? 'Agents who can open the ticket. The requester does not see the note, but sees a link in the description; whether it opens for them is not confirmed.' : freshAgents;
         const settings: VisibilitySetting[] = linkedFromDescription ? ['syncInlineImages'] : [];
         return !onlyPublic ? cell('ALLOWED', `Copied as a private note.${linked}`, audience, 'syncAttachments', 'syncOnlyPublicAttachments', ...settings)
-          : cell('DEPENDS', `Copied as a private note, unless an internal comment refers to the file by its id, its name or as an image. A file no comment refers to is copied.${linked}${countsAs(true)}`,
+          : cell('DEPENDS', `Copied as a private note, unless an internal comment names the file or embeds it. While an internal comment embeds a file that matches no attachment of the issue (a deleted one, for example), only files that ${publicPlaces()} embeds are copied.${linked}${countsAs(true)}`,
             audience, 'syncAttachments', 'syncOnlyPublicAttachments', 'jiraUnflaggedCommentVisibility', ...settings);
       }),
       freshToJira: inDirection('FRESH_TO_JIRA', () => !rule.syncAttachments ? filesOff()
         : cell('ALLOWED', 'Files attached to the ticket itself are added to the issue.', jiraFile(''), 'syncAttachments')) },
     { id: 'publicFile', group: 'Files', label: 'Files of public comments',
       jiraToFresh: inDirection('JIRA_TO_FRESH', () => ofComments(false, embeddedInNote(JIRA_PUBLIC)
-        ? cell('ALLOWED', `A file embedded in the comment is sent with its public note, also when syncing attachments is off.${rule.syncAttachments ? ` Any other file is copied as a private note${onlyPublic ? ', unless an internal comment refers to it' : ''}.` : ''}`,
+        ? cell('ALLOWED', `A file embedded in the comment is sent with its public note, also when syncing attachments is off.${rule.syncAttachments ? ` Any other file is copied as a private note${onlyPublic ? ', unless an internal comment holds it back as in the row above' : ''}.` : ''}`,
           `In the public note: agents, and ${requester}.${rule.syncAttachments ? ' In a private note: agents only.' : ''}`, 'syncInlineImages', 'syncComments', 'syncAttachments')
         : !rule.syncAttachments ? filesOff()
           : !onlyPublic ? jiraFileCell(`Copied as a private note${alsoWithout(false)}.`)
@@ -245,9 +257,7 @@ export function buildDataVisibility(rule: VisibilityRule, context: VisibilityCon
           freshAgents, 'syncInlineImages', 'syncInternalNotes', 'syncAttachments', 'syncOnlyPublicAttachments')
         : !rule.syncAttachments ? filesOff()
           : !onlyPublic ? jiraFileCell(`Copied as a private note${alsoWithout(true)}.`)
-            // collectInternalCommentAttachments: a file it cannot tie to the comment is not held back.
-            : cell('DEPENDS', `Held back when the file can be tied to the internal comment by its id, its name or as an image. Any other file counts as a file of the issue and is copied as a private note${linkedFromDescription ? ', and so is one the description embeds too' : ''}.`,
-              freshAgents, 'syncOnlyPublicAttachments', 'syncAttachments'))),
+            : cell('DEPENDS', heldBack('A file'), elsewherePublic, 'syncOnlyPublicAttachments', 'syncAttachments'))),
       freshToJira: inDirection('FRESH_TO_JIRA', () => !rule.syncAttachments ? filesOff()
         : freshConversationFilesBlocked(FRESH_PRIVATE, rule) ? off('Files of private notes are held back while private notes are not copied.', 'syncInternalNotes')
           : cell('ALLOWED', 'Added to the issue as ordinary attachments.', jiraFile(', although the note was private'), 'syncAttachments', 'syncInternalNotes')) },

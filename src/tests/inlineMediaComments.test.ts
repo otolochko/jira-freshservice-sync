@@ -290,3 +290,16 @@ test('only a size problem is omitted: another download failure still fails the n
   assert.equal(f.jiraComments.length, 0);
   assert.equal(skipped(f).length, 0);
 });
+
+test('a file inside a line of a public Jira comment does not go out with its public note (JFSHD-219)', async t => {
+  const f = fixture(t, async () => UUID_A);
+  const attached = { id: '55', filename: 'inline.pdf', size: 5, content: 'https://jira.invalid/55' };
+  f.jira.getIssue = async () => ({ fields: { attachment: [attached] } });
+  f.jira.downloadAttachment = async () => { assert.fail('the comment pass reads media nodes only'); };
+  f.jiraComments.push({ id: 'c1', author: { accountId: 'human', displayName: 'Human' }, properties: [{ key: 'sd.public.comment', value: { internal: false } }],
+    body: { type: 'doc', version: 1, content: [{ type: 'paragraph', content: [{ type: 'text', text: 'see ' }, { type: 'mediaInline', attrs: { type: 'file', id: UUID_A } }] }] } });
+  const notes: any[] = [];
+  f.fresh.addNote = async (_id: number, _body: string, isPrivate: boolean, files: any[]) => { notes.push([isPrivate, files]); return { id: 88 }; };
+  await f.engine.syncJiraCommentsToFresh('P-1', 1, 'pair', f.jira, f.fresh, f.rule);
+  assert.deepEqual(notes, [[false, []]]);
+});

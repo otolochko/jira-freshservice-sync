@@ -123,6 +123,20 @@ test('Jira internal-comment media and own uploads are counted with their reason'
   assert.deepEqual(s.calls.addAttachmentAsNote, ['public.png']);
 });
 
+test('files held for an unmatched internal comment file are counted with their reason', async t => {
+  const s = fixture(t, { syncOnlyPublicAttachments: true });
+  s.issueAttachments.push(jiraAtt('20', 'first.png'), jiraAtt('21', 'second.png'));
+  const node = { type: 'media', attrs: { type: 'file', id: '0bbbcebc-9722-4bc3-921c-01a166201dda' } };
+  s.jira.getComments = async () => [{ id: 'c1', jsdPublic: false, body: { type: 'doc', version: 1, content: [{ type: 'mediaSingle', content: [node] }] } }];
+  const { traces, sink } = collector();
+  await runTraced(sink, { kind: 'RUN', runId: 'r1' }, () => syncJiraAttachmentsToFresh(s.db, 'PROJ-1', 42, 'link-1', s.jira, s.fresh, s.rule));
+  const pass = infoLines(traces[0], 'Attachments (Jira → Freshworks)');
+  assert.equal(pass.length, 1);
+  assert.match(pass[0].msg, /2 skipped \(an internal comment embeds an unmatched file\), 1 internal comment media unresolved/);
+  assert.ok(linesOf(traces[0]).some(line => /Jira attachment 20 "first\.png" not copied.*internal comment c1 of PROJ-1/.test(line.msg)));
+  assert.deepEqual(s.calls.addAttachmentAsNote, []);
+});
+
 test('Freshworks attachment exclusions name the conversation reason: private, bot-authored and pairing notes', async t => {
   const s = fixture(t);
   const file = (id: number, name: string, extra: Record<string, unknown> = {}) => ({ id, name, size: 5, attachment_url: `https://files.example.invalid/${id}?token=SECRET-TOKEN`, ...extra });

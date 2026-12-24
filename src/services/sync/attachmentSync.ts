@@ -5,9 +5,10 @@ import type { FreshClient } from '../freshservice/freshClient.js';
 import type { FreshAttachment, FreshTicket, IntegrationRule, JiraAttachment, SyncLog } from '../../types/index.js';
 import { InlineImageService, type InlineImageRegistry } from './inlineImageService.js';
 import { deliverSideEffect, recoveryAttachmentFilename, sideEffectKey, throwSideEffectFailures } from './sideEffectRecovery.js';
-import { AmbiguousMediaError, collectAdfMedia, comparableFilename, isTransientError, resolveJiraMediaAttachments, traceErrorText } from './inlineMediaEmbedding.js';
+import { AmbiguousMediaError, collectAdfMedia, comparableFilename, resolveJiraMediaAttachments, traceErrorText } from './inlineMediaEmbedding.js';
 import { isJiraCommentInternal } from './commentSync.js';
 import { freshConversationFilesBlocked } from './contentVisibility.js';
+import { jiraDescriptionDoc } from './descriptionImageSync.js';
 import { classifySyncError } from '../queue/errorClassifier.js';
 import { currentTrace } from '../trace/traceContext.js';
 import { tracePass, type TracePass } from '../trace/tracePass.js';
@@ -290,8 +291,12 @@ function collectCommentText(body: unknown): string {
       for (const item of node) visit(item);
       return;
     }
-    // ADF media nodes are resolved separately so unresolved UUIDs never false-match attachment IDs.
-    if (node.type === 'media') return;
+    // ADF media nodes are resolved separately so unresolved UUIDs never false-match attachment IDs. An external one has no
+    // id: its URL and its alt text can still name an attachment.
+    if (node.type === 'media') {
+      if (node.attrs?.type !== 'external') return;
+      if (typeof node.attrs.alt === 'string') parts.push('\n', node.attrs.alt, '\n');
+    }
     if (node.type === 'hardBreak') { parts.push('\n'); return; }
     if (typeof node.text === 'string') parts.push(node.text);
     if (Array.isArray(node.marks)) {
@@ -335,65 +340,86 @@ function containsExactFilename(text: string, filename: string): boolean {
   return decoded !== text && pattern.test(decoded);
 }
 
-/** Identifies attachment IDs and filenames referenced by Jira internal comments. */
+/** What the comments of a Jira issue mean for its files under `syncOnlyPublicAttachments`. */
+interface InternalCommentFiles {
+  /** The files internal comments refer to, by attachment id and by file name. */
+  ids: Set<string>;
+  filenames: Set<string>;
+  /** The ids of the internal comments that embed a file matching no attachment of the issue, one per such file. */
+  unresolved: string[];
+  /** Attachment ids that public comments and the descriptions embed; read only when something is `unresolved`. */
+  publicIds: Set<string>;
+}
+
+/**
+ * Finds the attachments Jira internal comments refer to, and what is public when one of their files stays unknown.
+ * `pending` are the files the pass can still copy: once names and text hold all of them back, no media id is looked up.
+ */
 async function collectInternalCommentAttachments(
   jiraClient: JiraClient,
   issue: Awaited<ReturnType<JiraClient['getIssue']>>,
   attachments: JiraAttachment[],
+  pending: JiraAttachment[],
   jiraKey: string,
   integration: IntegrationRule
-): Promise<{ ids: Set<string>; filenames: Set<string>; unresolved: number }> {
+): Promise<InternalCommentFiles> {
   const comments = await jiraClient.getComments(jiraKey);
-  let unresolved = 0;
-  const internalComments = comments.filter((c: any) =>
-    c.jsdPublic === false || isJiraCommentInternal(c, integration)
-  );
+  const isInternal = (c: any) => c.jsdPublic === false || isJiraCommentInternal(c, integration);
 
-  const ids = new Set<string>();
-  const filenames = new Set<string>();
-  const attachmentMediaIds = new Map<string, Promise<string | undefined>>();
-  const mediaClient: Pick<JiraClient, 'getAttachmentMediaId'> = typeof jiraClient.getAttachmentMediaId === 'function'
-    ? jiraClient
-    : { getAttachmentMediaId: async () => undefined };
-
-  for (const c of internalComments) {
-    for (const attrs of collectAdfMedia(c.body)) {
+  const found: InternalCommentFiles = { ids: new Set(), filenames: new Set(), unresolved: [], publicIds: new Set() };
+  const { ids, filenames } = found;
+  const mediaIds = new Map<string, Promise<string | undefined>>();
+  const mediaClient: Pick<JiraClient, 'getAttachmentMediaId'> = {
+    // A definite refusal (404, for example) concerns this attachment only, so the others are still compared. Any other error
+    // is thrown: with an unknown media id a file can cross that a later pass would hold back.
+    getAttachmentMediaId: async id => {
       try {
-        const resolved = await resolveJiraMediaAttachments(mediaClient, issue, [attrs], attachmentMediaIds);
-        for (const att of resolved.attachments) {
-          if (att.id != null) ids.add(String(att.id));
-          if (att.filename) filenames.add(att.filename);
-        }
+        return await jiraClient.getAttachmentMediaId?.(id);
       } catch (err: any) {
-        if (!(err instanceof AmbiguousMediaError)) {
-          const status = Number(err?.response?.status ?? err?.status);
-          if (isTransientError(err) || status === 401 || status === 403) throw err;
-          console.warn(`[SyncEngine] Could not resolve Jira internal comment media on ${jiraKey}:`, classifySyncError(err).sanitizedMessage);
-          currentTrace()?.warn(`[SyncEngine] Could not resolve Jira internal comment media on ${jiraKey}: ${classifySyncError(err).sanitizedMessage}`);
-          unresolved++;
-        }
-      }
-
-      const mediaFilename = typeof attrs.alt === 'string' && attrs.alt
-        ? attrs.alt
-        : typeof attrs.__fileName === 'string' && attrs.__fileName
-          ? attrs.__fileName
-          : undefined;
-      if (mediaFilename) {
-        filenames.add(mediaFilename);
-        for (const att of attachments) {
-          if (att.filename === mediaFilename && att.id != null) ids.add(String(att.id));
-        }
-      }
-      if (attrs.id != null) {
-        for (const att of attachments) {
-          if (String(att.id) === String(attrs.id)) {
-            ids.add(String(att.id));
-            if (att.filename) filenames.add(att.filename);
-          }
-        }
+        const status = Number(err?.response?.status ?? err?.status);
+        if (!(status >= 400 && status < 500) || [401, 403, 408, 429].includes(status)) throw err;
+        console.warn(`[SyncEngine] Could not resolve Jira comment media on ${jiraKey}:`, classifySyncError(err).sanitizedMessage);
+        currentTrace()?.warn(`[SyncEngine] Could not resolve Jira comment media on ${jiraKey}: ${classifySyncError(err).sanitizedMessage}`);
+        return undefined;
       }
     }
+  };
+  const mediaIdOf = (att: JiraAttachment): Promise<string | undefined> => {
+    const id = String(att.id);
+    if (!mediaIds.has(id)) mediaIds.set(id, mediaClient.getAttachmentMediaId(id));
+    return mediaIds.get(id)!;
+  };
+  const lookup = async (attrs: any): Promise<JiraAttachment | undefined> => {
+    try {
+      return (await resolveJiraMediaAttachments(mediaClient, issue, [attrs], mediaIds)).attachments[0];
+    } catch (err) {
+      if (err instanceof AmbiguousMediaError) return undefined;
+      throw err;
+    }
+  };
+  /**
+   * The one attachment a media node stands for, else undefined. Its alt text can be the name of another file (a user can
+   * edit it), so the media id decides, and the name only when no attachment has that id and the named one's is unknown.
+   */
+  const resolve = async (attrs: any): Promise<JiraAttachment | undefined> => {
+    const named = attrs.alt ? await lookup(attrs) : undefined;
+    const namedId = named && await mediaIdOf(named);
+    if (namedId && namedId === String(attrs.id).toLowerCase()) return named;
+    return await lookup({ ...attrs, alt: undefined }) ?? (namedId ? undefined : named);
+  };
+  /** The files a document embeds. An external image is none; its URL is matched with the text of the comment. */
+  const embeddedFiles = (doc: any) => collectAdfMedia(doc, true).filter(attrs => attrs.type !== 'external');
+
+  const namedBy = (attrs: any) => attachments.filter(att => att.filename && att.filename === (attrs.alt || attrs.__fileName));
+  const hold = (att: JiraAttachment) => {
+    if (att.id != null) ids.add(String(att.id));
+    if (att.filename) filenames.add(att.filename);
+  };
+
+  // First what needs no request: the names of the embedded files and the text of the comments.
+  const internalComments = comments.filter(isInternal);
+  for (const c of internalComments) {
+    embeddedFiles(c.body).flatMap(namedBy).forEach(hold);
 
     const commentText = collectCommentText(c.body);
     if (commentText) {
@@ -404,8 +430,27 @@ async function collectInternalCommentAttachments(
       }
     }
   }
+  if (pending.every(att => internalCommentReference(found, att))) return found;
 
-  return { ids, filenames, unresolved };
+  for (const c of internalComments) {
+    for (const attrs of embeddedFiles(c.body)) {
+      const resolved = await resolve(attrs);
+      if (resolved) hold(resolved);
+      // A file of the node's name counts as a match only while its media id is unknown: a known one is another file's.
+      else if (!(await Promise.all(namedBy(attrs).map(mediaIdOf))).includes(undefined)) found.unresolved.push(String(c.id));
+    }
+  }
+
+  if (found.unresolved.length) {
+    // Only an embedded file counts as public: a file name in the text can be typed by a requester (Project Pitfalls §4). A
+    // field mapped into the ticket description is as public as the Jira description.
+    const publicDocs = [issue.fields?.description, jiraDescriptionDoc(issue, integration, true), jiraDescriptionDoc(issue, integration), ...comments.filter((c: any) => !isInternal(c)).map((c: any) => c.body)];
+    for (const attrs of publicDocs.flatMap(embeddedFiles)) {
+      const att = await resolve(attrs);
+      if (att) found.publicIds.add(String(att.id));
+    }
+  }
+  return found;
 }
 
 /**
@@ -433,10 +478,12 @@ export async function syncJiraAttachmentsToFresh(
   const oversizeRows: string[] = [];
   if (attachments.length === 0) { pass?.end(); return; }
 
-  const internal = integration?.syncOnlyPublicAttachments
-    ? await collectInternalCommentAttachments(jiraClient, issue, attachments, jiraKey, integration)
+  // The comments are read only for a file without a ledger row; a file with one is never copied again.
+  const pending = attachments.filter(att => !db.findSyncedAttachmentRow(syncLinkId, att.filename, att.size, undefined, att.id));
+  const internal = integration?.syncOnlyPublicAttachments && pending.length
+    ? await collectInternalCommentAttachments(jiraClient, issue, attachments, pending, jiraKey, integration)
     : null;
-  for (let i = 0; i < (internal?.unresolved ?? 0); i++) pass?.item('internal comment media unresolved');
+  internal?.unresolved.forEach(() => pass?.item('internal comment media unresolved'));
 
   const failures: unknown[] = [];
   for (const att of attachments) {
@@ -457,6 +504,17 @@ export async function syncJiraAttachmentsToFresh(
       if (referencedBy) {
         pass?.item('skipped (referenced by an internal comment)', { msg: `Attachment ${att.id} "${att.filename}" not copied: a Jira internal comment names its ${referencedBy} (syncOnlyPublicAttachments)`,
           data: { id: att.id, filename: att.filename, matchedBy: referencedBy } });
+        continue;
+      }
+      // Any file of the issue can be the one an internal comment embeds without a match, unless it is embedded publicly.
+      if (internal?.unresolved.length && !internal.publicIds.has(String(att.id))) {
+        const message = `Jira attachment ${att.id} "${att.filename}" not copied to Freshworks #${freshTicketId}: "Only public attachments" is on, internal comment ${internal.unresolved[0]} of ${jiraKey} embeds a file that matches no attachment, and neither a public comment nor the description embeds this one`;
+        // No ledger row, so the file is copied once it is embedded publicly; the entry is written once, not on every pass.
+        if (!db.hasLogMessage(integration.id, jiraKey, message)) {
+          db.addLog({ id: crypto.randomUUID(), integrationId: integration.id, jiraKey, freshId: freshTicketId, triggerSource,
+            action: 'SYNC_ATTACHMENTS', status: 'SKIPPED', message });
+        }
+        pass?.item('skipped (an internal comment embeds an unmatched file)', { msg: message, data: { id: att.id, filename: att.filename } });
         continue;
       }
 

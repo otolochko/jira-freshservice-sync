@@ -2003,7 +2003,7 @@ Creates a new integration rule or updates an existing rule (upsert). This is not
 | `conflictResolution` | string | No | `"LAST_WINS"` | `"LAST_WINS"`, `"JIRA_WINS"`, or `"FRESH_WINS"` |
 | `syncComments` | boolean | No | `true` | Synchronize comments and public notes |
 | `syncAttachments` | boolean | No | `true` | Synchronize file attachments |
-| `syncOnlyPublicAttachments` | boolean | No | `false` | When true, ignore attachments in internal comments |
+| `syncOnlyPublicAttachments` | boolean | No | `false` | When true, ignore attachments in internal comments. While an internal comment has a file that matches no attachment, only files embedded in a public comment or the description are copied |
 | `syncInternalNotes` | boolean | No | `true` | Bidirectional sync between Jira internal comments and Freshworks private notes |
 | `syncInlineImages` | boolean | No | `true` | Detect and sync inline image attachments |
 | `jiraCustomFieldForTicketId` | string | No | `null` | Jira custom field ID storing Freshworks ticket ID |
