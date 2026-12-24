@@ -556,3 +556,35 @@ test('a media id lookup that fails without a definite refusal fails the pass', a
     assert.deepEqual(f.uploadedFiles, []);
   }
 });
+
+test('comment media is looked up only while a file can still be copied, so a refused lookup does not fail a settled pair', async t => {
+  const f = createFixture(t);
+  f.issueAttachments.push(att('101', 'internal.pdf'), att('102', 'public.pdf'));
+  f.mediaIdMap.set('101', UUID);
+  f.comments.push({ id: 'c1', ...INTERNAL_FLAG, body: mediaParagraph({ type: 'file', id: UUID, alt: 'internal.pdf' }) });
+  await f.run();
+  assert.deepEqual([uploadedNames(f), f.mediaLookups], [['public.pdf'], ['101']]);
+
+  // The internal file never gets a ledger row; its name alone holds it back.
+  const resolveMedia = f.jiraClient.getAttachmentMediaId;
+  f.jiraClient.getAttachmentMediaId = async () => { throw Object.assign(new Error('Forbidden'), { response: { status: 403, headers: {} } }); };
+  await f.run();
+  assert.deepEqual(uploadedNames(f), ['public.pdf']);
+
+  // A new file can be the one the comment embeds, so now the lookup decides, and its refusal fails the pass.
+  f.issueAttachments.push(att('103', 'new.pdf'));
+  await assert.rejects(f.run(), /Forbidden/);
+  assert.deepEqual(uploadedNames(f), ['public.pdf']);
+  f.jiraClient.getAttachmentMediaId = resolveMedia;
+  await f.run();
+  assert.deepEqual(uploadedNames(f), ['public.pdf', 'new.pdf']);
+});
+
+test('the comments are not read once every file of the issue is copied', async t => {
+  const f = createFixture(t);
+  f.issueAttachments.push(att('101', 'first.pdf'), att('102', 'second.pdf'));
+  await f.run();
+  f.jiraClient.getComments = async () => { throw new Error('comments were read'); };
+  await f.run();
+  assert.deepEqual(uploadedNames(f), ['first.pdf', 'second.pdf']);
+});

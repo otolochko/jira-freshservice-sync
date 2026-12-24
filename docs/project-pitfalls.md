@@ -569,7 +569,10 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
     comment and triggers this. A file that the description or a public comment embeds still crosses through those passes,
     even when an internal comment refers to it. Jira leaves a comment the connection's account may not read (restricted to a
     role it lacks) out of the list, while its file stays in the attachments of the issue, so that file is copied; the data
-    visibility report states this condition.
+    visibility report states this condition. When Jira gives no media UUID for both the file the `alt` names and the file
+    the node really shows, the `alt` counts, so the second file is not held and not logged. After a refusal it crosses only
+    if Jira stops refusing in between, because its download address is the refused one; an answer without a recognizable
+    UUID (not seen on Jira Cloud) does not stop it.
   - **Check:** `attachmentVisibility.test.ts`, the parity test in `dataVisibility.test.ts` and the pass counts in
     `traceAttachments.test.ts`. Seen on a live Jira Cloud (2026-12-23): `mediaInline` comes without `alt`, with the media
     UUID of the attachment.
@@ -577,7 +580,10 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
   user can edit it. The attachment the `alt` names counts only when it has the node's UUID, or when no attachment has it and
   Jira gives no UUID for the named one; an internal comment's `alt` always holds the named file back as well. A lookup that
   Jira refuses with a definite 4xx (404, for example) leaves only that attachment without a UUID; 401, 403, 408, 429, 5xx and
-  network errors fail the pass. `resolveJiraMediaAttachments`, which the comment and description passes use, still takes the
+  network errors fail the pass. The check looks up UUIDs only while a file without a ledger row is not held back by its name
+  or by comment text: a held file never gets a ledger row, so without this every pass of a settled pair would ask Jira, and a
+  lasting 403 would fail it for nothing. A file held only by its UUID or by an unmatched node still needs the lookups on
+  every pass. `resolveJiraMediaAttachments`, which the comment and description passes use, still takes the
   `alt` first.
 - **Several active rows into the Freshworks `description` split it.** `mapCustomFieldsJiraToFresh` lets the last row
   overwrite the text, while `jiraDescriptionDoc` takes the embedded files from the first
