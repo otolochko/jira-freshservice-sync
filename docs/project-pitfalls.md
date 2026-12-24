@@ -1573,6 +1573,14 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
   one or one of `sameSiteConnectionIds`. A rule on a sibling that cannot be read stays listed as `UNKNOWN`, never
   dropped, and holders are collected over the same connections. A link through a connection whose site is
   unknown is marked `siteUnknown`: it blocks a second counterpart, but may be the pair of another site's record.
+- **Rule (dependencies, JFSHD-178):** `AppDatabase.getConnectionDependencies` lists under `rules` only the rules that
+  reference the connection's id; connections to the same site are a separate list (`sameSite`), because a change of one
+  connection's credentials does not touch the rules of another. A pair is counted by its rule, once, never per direction
+  or per side, and jobs by `queue_jobs.integration_id`, the column the Queue page filters by, so a number and the list it
+  opens agree. The list a page loaded can be old: a refusal to delete or to move a connection carries `usedBy` read with
+  the refusal, and the dashboard explains the refusal with that list, never with its own. Check:
+  `src/tests/connections.test.ts` (counts equal to the filtered lists, equal names on other sites, a rule created
+  meanwhile), `src/tests/dashboardConnectionDependencies.test.ts`.
 - **Check:** `src/tests/connections.test.ts` (a linked issue, also under a moved key, and a linked ticket; open,
   resolved and rejected sibling intents; concurrent creations through two same-site connections, in both directions; the rule's own
   recovery, while another rule's intent on the same connection does not exempt; a record a sibling's resolved
@@ -2392,6 +2400,11 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
   `The rule cannot be saved enabled: <message>`. The dashboard lists the connection with `Configuration cannot be read`
   and the message, hides Test, offers `Replace configuration` (the dialog requires the secret) and Delete, and the wizard
   shows it as a disabled option that is never preselected.
+- **Rule (JFSHD-178):** the dependencies of such a connection (`GET /api/connections/:id/dependencies`) are read from plain
+  columns, so its rules, pairs and jobs stay exact, also for a rule whose own row cannot be parsed (`unreadable: true`).
+  What needs the configuration, the other connections to its site, is `null`, never an empty list, and the dashboard says
+  that it is not known. No number is shown before an answer or after a failed first load. `ruleSummaryOf`, which reads a
+  missing summary as zero, is not used for this.
 - **Rule:** the saved alert destinations (setting `notification_config`) are read the same way. `AppDatabase.getNotifications`
   throws `NotificationsUnreadableError` (`Alert destinations cannot be read, so no failure alert is sent: ` followed by the
   key or the not-valid next step, both naming Discard on the Notifications tab) and writes nothing when the value is `enc:v1:`

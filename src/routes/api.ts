@@ -68,7 +68,7 @@ import { IntegrationRule, Connection, JiraConfig, FreshConfig, NotificationConfi
   type TitleTemplates, type CommentHeaderTemplates, type LabelTagFilter, type JiraCreateMetaResult,
   type JqlTestResult, type RulePreviewResult, type AdminAuthMode, type IntegrationRevision, type IntegrationRevisionsPage,
   type AdminAuditPage, type IntegrationApplyItem, type IntegrationApplyResponse, type QueueListJob, type RuleOrganization,
-  type ExportedRuleOrganization, type IntegrationListResponse } from '../types/index.js';
+  type ExportedRuleOrganization, type IntegrationListResponse, type ConnectionDependencies } from '../types/index.js';
 
 /** Failed-authentication limiter: at most this many failures per client IP per window. */
 const AUTH_FAILURE_LIMIT = 20;
@@ -991,6 +991,14 @@ export async function apiRoutes(
     return { connections: db.listConnections(query.data.type).map(entry => 'unreadable' in entry ? unreadableConnection(entry) : safeConnection(entry)) };
   });
 
+  // What depends on a connection, for the operator to look at before changing it. Local data only: no provider is called.
+  fastify.get<{ Params: { id: string } }>('/connections/:id/dependencies', async (req, reply) => {
+    const dependencies = db.getConnectionDependencies(req.params.id);
+    if (!dependencies) return reply.code(404).send({ error: 'Connection not found' });
+    const response: ConnectionDependencies = { connectionId: req.params.id, generatedAt: new Date().toISOString(), ...dependencies };
+    return response;
+  });
+
   /** Audit summary of a connection write: name, type and site, and whether the secret was set, replaced or kept. Never the email or the secret. */
   const connectionAudit = (type: Connection['type'], name: string | undefined, config: { baseUrl?: string; domain?: string }, secret: 'set' | 'replaced' | 'kept') =>
     ({ name, type, site: type === 'jira' ? config.baseUrl : config.domain, [type === 'jira' ? 'apiToken' : 'apiKey']: secret });
@@ -1009,11 +1017,13 @@ export async function apiRoutes(
     return reply.code(201).send({ success: true, connection: safeConnection(db.getConnection(connection.id)!), user: verified.user, agent: verified.agent });
   });
 
-  const unreadableSiteConflictBody = {
+  /** The 409 bodies of a site change name the rules that use the connection now: a list loaded earlier may be older. */
+  const unreadableSiteConflictBody = (id: string) => ({
     error: 'This connection has synchronized records, and its stored configuration cannot be read, so the new site cannot be compared with the old one. ' +
       'Confirm only if it is the site those records were synchronized with.',
-    requiresConfirmation: true
-  };
+    requiresConfirmation: true,
+    usedBy: db.getIntegrationsUsingConnection(id)
+  });
   /**
    * PUT /connections/:id of a connection whose configuration cannot be read: the body replaces it whole. Nothing stored
    * is reused, so the secret is required, and a connection with synchronized records needs `confirmSiteChange`, because
@@ -1030,7 +1040,7 @@ export async function apiRoutes(
       const message = `Enter the API ${type === 'jira' ? 'token' : 'key'}: the stored configuration of this connection cannot be read`;
       return reply.code(400).send({ error: 'Invalid request body', details: { formErrors: [], fieldErrors: { config: [message] }, fields: { [`config.${secretField}`]: [message] } } });
     }
-    if (confirmSiteChange !== true && db.connectionHasSyncData(unreadable.connectionId)) return reply.code(409).send(unreadableSiteConflictBody);
+    if (confirmSiteChange !== true && db.connectionHasSyncData(unreadable.connectionId)) return reply.code(409).send(unreadableSiteConflictBody(unreadable.connectionId));
     let replacement: JiraConfig | FreshConfig = config;
     if (type === 'jira') {
       const { serviceAccountId, ...rest } = config;
@@ -1042,7 +1052,7 @@ export async function apiRoutes(
     if (!verified.ok) return reply.code(400).send({ error: verified.error });
     const result = db.replaceUnreadableConnection({ id: unreadable.connectionId, name, config: verified.config, confirmSiteChange });
     if (result.status === 'notFound') return reply.code(404).send({ error: 'Connection not found' });
-    if (result.status === 'siteChangeRequiresConfirmation') return reply.code(409).send(unreadableSiteConflictBody);
+    if (result.status === 'siteChangeRequiresConfirmation') return reply.code(409).send(unreadableSiteConflictBody(unreadable.connectionId));
     if (result.status === 'concurrentModification') {
       return reply.code(409).send({ error: 'Connection was modified concurrently; retry the update' });
     }
@@ -1073,15 +1083,16 @@ export async function apiRoutes(
         : 'Re-enter the API key when changing the domain or platform';
       return reply.code(400).send({ error: 'Invalid request body', details: { formErrors: [], fieldErrors: { config: [message] }, fields: { [`config.${secretField}`]: [message] } } });
     }
-    const siteChangeConflictBody = {
+    const siteChangeConflictBody = () => ({
       error: 'This connection already has synchronized records; pointing it at a different site would pair them with unrelated records. Confirm the site change only if it is the same site under a new address.',
-      requiresConfirmation: true
-    };
+      requiresConfirmation: true,
+      usedBy: db.getIntegrationsUsingConnection(existing.id)
+    });
     // Existing links resolve the same keys/ids on whatever site the connection points at, so moving a connection
     // that has synchronized records to another site needs an explicit confirmation.
     if (connectionSiteKey(existing.type, config) !== connectionSiteKey(existing.type, existing.config)
       && confirmSiteChange !== true && db.connectionHasSyncData(existing.id)) {
-      return reply.code(409).send(siteChangeConflictBody);
+      return reply.code(409).send(siteChangeConflictBody());
     }
     let merged: JiraConfig | FreshConfig;
     if (existing.type === 'jira') {
@@ -1110,7 +1121,7 @@ export async function apiRoutes(
       confirmSiteChange
     });
     if (result.status === 'notFound') return reply.code(404).send({ error: 'Connection not found' });
-    if (result.status === 'siteChangeRequiresConfirmation') return reply.code(409).send(siteChangeConflictBody);
+    if (result.status === 'siteChangeRequiresConfirmation') return reply.code(409).send(siteChangeConflictBody());
     if (result.status === 'concurrentModification') {
       return reply.code(409).send({ error: 'Connection was modified concurrently; retry the update' });
     }

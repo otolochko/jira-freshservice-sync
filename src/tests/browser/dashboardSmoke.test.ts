@@ -912,6 +912,51 @@ test('dashboard smoke without a token (ALLOW_INSECURE_LOCAL) over the seeded dat
     }
   });
 
+  await smoke.step(t, 'Connections: "Used by" lists the rules and their work, fits 390 px, leads to the Queue and only reads', async () => {
+    const writes = smoke.writes.length;
+    await d.gotoTab('Connections', 'Smoke Freshservice');
+    const card = main.getByRole('listitem').filter({ has: page.getByRole('heading', { name: exactName('Smoke Jira') }) });
+    const toggle = card.locator('button[aria-controls="connection-dependencies-jira-1"]');
+    const panel = card.getByRole('group', { name: 'Rules and work of connection Smoke Jira' });
+    await toggle.focus();
+    await page.keyboard.press('Enter');
+    const summary = '2 rules, 3 synced pairs; queue: 1 pending, 0 processing, 1 failed';
+    await panel.getByRole('status').getByText(summary).waitFor();
+    assert.equal(await toggle.getAttribute('aria-expanded'), 'true');
+    const rules = panel.getByRole('list', { name: 'Rules that use this connection' }).getByRole('listitem');
+    const first = rules.filter({ hasText: 'Service desk incidents' });
+    await first.getByRole('button', { name: exactName('3 synced pairs') }).waitFor();
+
+    await page.setViewportSize({ width: 390, height: 844 });
+    try {
+      await smoke.settle();
+      const overflow = await page.locator('html').evaluate(el => el.scrollWidth - el.clientWidth);
+      assert.ok(overflow <= 0, `the page scrolls sideways by ${overflow}px at 390 px`);
+      const inCard = await card.evaluate(el => Math.max(...[el, ...Array.from(el.querySelectorAll('div, li, form'))].map(node => node.scrollWidth - node.clientWidth)));
+      assert.ok(inCard <= 1, `the connection card overflows by ${inCard}px at 390 px`);
+    } finally {
+      await page.setViewportSize({ width: 1280, height: 900 });
+    }
+
+    // The pending link, so the Queue page keeps its default status for the later steps.
+    await first.getByRole('button', { name: exactName('1 pending') }).click();
+    await main.locator('h1').filter({ hasText: exactName('Queue') }).waitFor();
+    await main.locator('#queue-page tbody tr').filter({ hasText: 'SD-5' }).first().waitFor();
+    assert.equal(await main.getByRole('combobox', { name: 'Rule', exact: true }).inputValue(), 'rule-1');
+
+    await d.gotoTab('Connections', 'Smoke Freshservice');
+    await card.getByRole('button', { name: 'Edit connection Smoke Jira' }).click();
+    const dialog = d.dialog('connection-dialog');
+    await expectOpen(dialog, 'connection dialog');
+    await dialog.getByRole('button', { name: exactName('Rules and work this change affects') }).click();
+    await dialog.getByRole('status').getByText(summary).waitFor();
+    await dialog.getByRole('button', { name: 'Close dialog' }).click();
+    await expectClosed(dialog, 'connection dialog');
+    await toggle.click();
+    await panel.waitFor({ state: 'hidden' });
+    assert.equal(smoke.writes.length, writes, 'nothing was written');
+  });
+
   await smoke.step(t, 'Sync rules map: lines, selection, shared nodes, keyboard, zoom, table, filters shared with the list, and no request of its own', async () => {
     const view = main.getByRole('radiogroup', { name: 'Sync rules view' });
     const map = main.locator('section[aria-labelledby="topology-heading"]');

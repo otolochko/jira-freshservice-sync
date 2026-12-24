@@ -24,6 +24,8 @@ import {
   PollingScan,
   LinkedSweepConfig,
   ResyncLinkJobPayload,
+  ConnectionDependencies,
+  ConnectionDependencyRule,
   IntegrationSummary,
   InvalidIntegration,
   RuleFolder,
@@ -1496,6 +1498,40 @@ export class AppDatabase {
   getIntegrationsUsingConnection(id: string): Array<{ id: string; name: string }> {
     return this.db.prepare('SELECT id, name FROM integrations WHERE jira_connection_id = ? OR fresh_connection_id = ? ORDER BY created_at DESC, rowid')
       .all(id, id) as Array<{ id: string; name: string }>;
+  }
+
+  /**
+   * The rules that use a connection with their pairs and queue jobs, and the other connections to its site; null when it
+   * does not exist. Counts come from plain columns, so they are exact also for a connection or rule that cannot be read;
+   * `sameSite` is null for a connection whose own site cannot be read.
+   */
+  getConnectionDependencies(id: string): Pick<ConnectionDependencies, 'rules' | 'sameSite'> | null {
+    let sameSite: ConnectionDependencies['sameSite'] = null;
+    try {
+      if (!this.getConnection(id)) return null;
+      const { ids, unknown } = this.sameSiteConnections(id);
+      sameSite = ids.map(other => ({ id: other, name: this.connectionNameOf(other) ?? other, siteUnknown: unknown.has(other), usedBy: this.getIntegrationsUsingConnection(other) }));
+    } catch (error) {
+      if (!(error instanceof ConnectionUnreadableError)) throw error;
+    }
+    const rows = this.db.prepare('SELECT * FROM integrations WHERE jira_connection_id = ? OR fresh_connection_id = ? ORDER BY created_at DESC, rowid').all(id, id) as any[];
+    const ruleIds = JSON.stringify(rows.map(row => row.id));
+    const links = new Map((this.db.prepare(`SELECT integration_id AS id, COUNT(*) AS n FROM sync_links
+      WHERE integration_id IN (SELECT value FROM json_each(?)) GROUP BY 1`).all(ruleIds) as Array<{ id: string; n: number }>).map(row => [row.id, row.n]));
+    // The column the Queue page filters by, so each number is the total of the list it opens.
+    const jobs = new Map((this.db.prepare(`SELECT integration_id AS id, status, COUNT(*) AS n FROM queue_jobs
+      WHERE status IN ('PENDING', 'PROCESSING', 'FAILED') AND integration_id IN (SELECT value FROM json_each(?)) GROUP BY 1, 2`)
+      .all(ruleIds) as Array<{ id: string; status: string; n: number }>).map(row => [row.id + ' ' + row.status, row.n]));
+    const count = (ruleId: string, status: string) => jobs.get(ruleId + ' ' + status) ?? 0;
+    const rules = rows.map((row): ConnectionDependencyRule => {
+      let unreadable = false;
+      try { this.mapIntegrationRow(row); } catch { unreadable = true; }
+      return {
+        id: row.id, name: row.name, enabled: Boolean(row.enabled), direction: row.direction, ...(unreadable ? { unreadable: true as const } : {}), links: links.get(row.id) ?? 0,
+        jobs: { pending: count(row.id, 'PENDING'), processing: count(row.id, 'PROCESSING'), failed: count(row.id, 'FAILED') }
+      };
+    });
+    return { rules, sameSite };
   }
 
   /** Id, name and type of every connection; reads no credentials, so nothing is decrypted (health, metrics). */

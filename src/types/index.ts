@@ -916,6 +916,33 @@ export interface IntegrationSummary {
   currentVersion: number | null;
 }
 
+/** A rule that uses a connection, with its local work (JFSHD-178). */
+export interface ConnectionDependencyRule {
+  id: string;
+  name: string;
+  enabled: boolean;
+  direction: SyncDirection;
+  /** Set when the rule's stored configuration cannot be parsed; the other fields are plain columns. */
+  unreadable?: true;
+  /** Synced pairs of the rule: one per pair, whatever its directions. */
+  links: number;
+  /** Queue jobs of the rule by status, as the Queue page lists them for it. */
+  jobs: { pending: number; processing: number; failed: number };
+}
+
+/** What depends on a connection (GET /api/connections/:id/dependencies), read from local data only. */
+export interface ConnectionDependencies {
+  connectionId: string;
+  generatedAt: string;
+  /** The rules that reference this connection's id, in the order of the rule list. */
+  rules: ConnectionDependencyRule[];
+  /**
+   * Other connections to the same site; their rules do not depend on this connection. `siteUnknown`: the configuration
+   * of that one cannot be read, so it only counts as the same site. Null when this connection's own site cannot be read.
+   */
+  sameSite: Array<{ id: string; name: string; siteUnknown: boolean; usedBy: Array<{ id: string; name: string }> }> | null;
+}
+
 /** An integration row whose stored configuration cannot be parsed. */
 export interface InvalidIntegration {
   id: string;

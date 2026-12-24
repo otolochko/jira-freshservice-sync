@@ -63,7 +63,8 @@ const ruleBody = (over: Record<string, unknown> = {}) => ({ id: 'rule', name: 'R
 const busyConnectionError = 'The connections of an integration cannot be changed while a sync job or historical migration for it is running; try again when it finishes';
 const siteChangeConflict = {
   error: 'This connection already has synchronized records; pointing it at a different site would pair them with unrelated records. Confirm the site change only if it is the same site under a new address.',
-  requiresConfirmation: true
+  requiresConfirmation: true,
+  usedBy: [{ id: 'rule', name: 'rule' }]
 };
 
 /** Stored connection configs that cannot be read: text V8's JSON.parse would quote, and a value encrypted while no key is set. */
@@ -81,7 +82,8 @@ const unreadableError = (type: 'jira' | 'fresh', name: string, id: string, reaso
 const unreadableSiteConflict = {
   error: 'This connection has synchronized records, and its stored configuration cannot be read, so the new site cannot be compared with the old one. ' +
     'Confirm only if it is the site those records were synchronized with.',
-  requiresConfirmation: true
+  requiresConfirmation: true,
+  usedBy: [{ id: 'rule', name: 'rule' }]
 };
 
 /** Records what console.error and console.warn are given during the test, errors with their stack. */
@@ -823,6 +825,117 @@ test('deleting a connection in use returns 409 naming the integrations', async t
   f.db.deleteIntegration('one');
   f.db.deleteIntegration('two');
   assert.equal((await f.call('DELETE', `/api/connections/${ids.jiraConnectionId}`)).statusCode, 200);
+});
+
+/** Queue jobs of a rule in both directions: `statuses` holds the final status of each. */
+function addJobs(db: AppDatabase, integrationId: string, statuses: string[]) {
+  statuses.forEach((status, i) => {
+    const id = `${integrationId}-${status}-${i}`;
+    const record = i % 2 ? { direction: 'FRESH_TO_JIRA', freshTicketId: 100 + i } : { direction: 'JIRA_TO_FRESH', jiraKey: `ABC-${100 + i}` };
+    db.pushQueueJob({ id, type: 'POLL_SYNC', payload: { integrationId, ...record }, maxAttempts: 5 });
+    (db as any).db.prepare('UPDATE queue_jobs SET status = ? WHERE id = ?').run(status, id);
+  });
+}
+const addPairs = (db: AppDatabase, integrationId: string, from: number, count: number) => {
+  for (let n = from; n < from + count; n++) db.saveSyncLink({ id: `link-${n}`, integrationId, jiraIssueId: String(n), jiraIssueKey: `ABC-${n}`, freshTicketId: n, lastSyncedAt: '' });
+};
+
+test('connection dependencies: an enabled and a disabled rule with their pairs and jobs, each counted once and as the opened lists count them (JFSHD-178)', async t => {
+  const f = await fixture(t);
+  const ids = addConnections(f.db);
+  const other = { jiraConnectionId: addJiraConnection(f.db, { name: 'Other', config: { baseUrl: 'https://other.atlassian.net' } }), freshConnectionId: ids.freshConnectionId };
+  f.db.saveIntegration(baseRule('on', ids));
+  f.db.saveIntegration({ ...baseRule('off', ids), enabled: false, direction: 'JIRA_TO_FRESH' });
+  f.db.saveIntegration(baseRule('elsewhere', other));
+  addPairs(f.db, 'on', 1, 3);
+  addPairs(f.db, 'off', 10, 2);
+  addPairs(f.db, 'elsewhere', 20, 1);
+  addJobs(f.db, 'on', ['PENDING', 'PENDING', 'PROCESSING', 'FAILED', 'COMPLETED']);
+  addJobs(f.db, 'off', ['FAILED', 'FAILED']);
+  addJobs(f.db, 'elsewhere', ['PENDING']);
+
+  const changes = () => ((f.db as any).db.prepare('SELECT total_changes() AS n').get() as { n: number }).n;
+  const before = changes();
+  const res = await f.call('GET', `/api/connections/${ids.jiraConnectionId}/dependencies`);
+  assert.equal(res.statusCode, 200, res.body);
+  assert.equal(changes(), before, 'reading writes nothing');
+  const { generatedAt, ...body } = res.json();
+  assert.ok(Math.abs(Date.now() - Date.parse(generatedAt)) < 60_000);
+  const on = { id: 'on', name: 'on', enabled: true, direction: 'BIDIRECTIONAL', links: 3, jobs: { pending: 2, processing: 1, failed: 1 } };
+  const off = { id: 'off', name: 'off', enabled: false, direction: 'JIRA_TO_FRESH', links: 2, jobs: { pending: 0, processing: 0, failed: 2 } };
+  assert.deepEqual(body, { connectionId: ids.jiraConnectionId, rules: [on, off], sameSite: [] });
+  for (const rule of body.rules) {
+    assert.equal(f.db.listSyncLinks({ integrationId: rule.id, limit: 1, offset: 0 }).total, rule.links);
+    for (const status of ['pending', 'processing', 'failed'] as const) {
+      assert.equal(f.db.listQueueJobs(status.toUpperCase(), 1, 0, { integrationId: rule.id }).total, rule.jobs[status], `${rule.id} ${status}`);
+    }
+  }
+  const fresh = (await f.call('GET', `/api/connections/${ids.freshConnectionId}/dependencies`)).json();
+  assert.deepEqual(fresh.rules.map((rule: any) => rule.id).sort(), ['elsewhere', 'off', 'on']);
+  assert.equal((await f.call('GET', '/api/connections/missing/dependencies')).statusCode, 404);
+});
+
+test('connection dependencies: direct ones by id apart from other connections to the same site; equal names on other sites are not listed (JFSHD-178)', async t => {
+  const f = await fixture(t);
+  const freshConnectionId = addFreshConnection(f.db);
+  const main = addJiraConnection(f.db, { name: 'Prod', config: { baseUrl: 'https://a.atlassian.net' } });
+  const sibling = addJiraConnection(f.db, { name: 'Prod', config: { baseUrl: 'https://A.atlassian.net/' } });
+  addJiraConnection(f.db, { name: 'Prod', config: { baseUrl: 'https://b.atlassian.net' } });
+  const damaged = addJiraConnection(f.db, { name: 'Damaged' });
+  f.db.saveIntegration({ ...baseRule('sibling-rule', { jiraConnectionId: sibling, freshConnectionId }), name: 'Same name' });
+  addPairs(f.db, 'sibling-rule', 1, 2);
+  storeRawConfig(f.db, damaged, DAMAGED);
+
+  const empty = (await f.call('GET', `/api/connections/${main}/dependencies`)).json();
+  assert.deepEqual(empty.rules, [], 'a rule of a sibling connection is no direct dependency');
+  assert.deepEqual(empty.sameSite, [
+    { id: sibling, name: 'Prod', siteUnknown: false, usedBy: [{ id: 'sibling-rule', name: 'Same name' }] },
+    { id: damaged, name: 'Damaged', siteUnknown: true, usedBy: [] }
+  ]);
+});
+
+test('connection dependencies of what cannot be read: exact counts from plain columns, an unknown site as null, no stored text (JFSHD-178)', async t => {
+  const f = await fixture(t);
+  const ids = addConnections(f.db);
+  addJiraConnection(f.db, { name: 'Same site' });
+  f.db.saveIntegration(baseRule('good', ids));
+  f.db.saveIntegration(baseRule('broken', ids));
+  addPairs(f.db, 'broken', 1, 2);
+  addJobs(f.db, 'broken', ['PENDING']);
+  (f.db as any).db.prepare("UPDATE integrations SET field_mappings = '{\"x\":SECRET-FIELD' WHERE id = 'broken'").run();
+  for (const stored of [DAMAGED, KEY_MISSING]) {
+    storeRawConfig(f.db, ids.jiraConnectionId, stored);
+    const res = await f.call('GET', `/api/connections/${ids.jiraConnectionId}/dependencies`);
+    assert.equal(res.statusCode, 200, res.body);
+    assert.doesNotMatch(res.body, /SECRET|enc:v1/);
+    assert.equal(res.json().sameSite, null, 'not an empty list');
+    assert.deepEqual(res.json().rules, [
+      { id: 'good', name: 'good', enabled: true, direction: 'BIDIRECTIONAL', links: 0, jobs: { pending: 0, processing: 0, failed: 0 } },
+      { id: 'broken', name: 'broken', enabled: true, direction: 'BIDIRECTIONAL', unreadable: true, links: 2, jobs: { pending: 1, processing: 0, failed: 0 } }
+    ]);
+  }
+});
+
+test('a rule created after the dependencies were read is named by the refusal of a delete and of a site change (JFSHD-178)', async t => {
+  const f = await fixture(t);
+  const ids = addConnections(f.db);
+  const url = `/api/connections/${ids.jiraConnectionId}`;
+  assert.deepEqual((await f.call('GET', `${url}/dependencies`)).json().rules, []);
+  // The rule and its first pair appear while the new credentials are tested, after the first check of the site change.
+  const verify = t.mock.method(JiraClient.prototype, 'testConnection', async () => {
+    f.db.saveIntegration({ ...baseRule('late', ids), name: 'Late rule' });
+    addPairs(f.db, 'late', 1, 1);
+    return { success: true, user: { accountId: 'jira-bot-1' } };
+  });
+  const config = { baseUrl: 'https://moved.atlassian.net', email: TEST_JIRA_CONFIG.email, apiToken: 'NEW-TOKEN' };
+  const moved = await f.call('PUT', url, { config });
+  assert.equal(verify.mock.callCount(), 1);
+  assert.equal(moved.statusCode, 409, moved.body);
+  assert.deepEqual(moved.json(), { ...siteChangeConflict, usedBy: [{ id: 'late', name: 'Late rule' }] });
+  const removed = await f.call('DELETE', url);
+  assert.equal(removed.statusCode, 409);
+  assert.deepEqual(removed.json(), { error: 'Connection is used by integrations: Late rule', usedBy: [{ id: 'late', name: 'Late rule' }] });
+  assert.equal(f.db.getJiraConnectionConfig(ids.jiraConnectionId)!.baseUrl, TEST_JIRA_CONFIG.baseUrl);
 });
 
 test('integration connections are validated: type, existence, enabled requirement and links', async t => {

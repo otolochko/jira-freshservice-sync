@@ -95,7 +95,7 @@ async function saveWith(app: any, context: any, first: { ok: boolean; status: nu
   return { requests, confirms, asked };
 }
 
-const siteChange = { ok: false, status: 409, data: { error: 'The site changes', requiresConfirmation: true } };
+const siteChange = { ok: false, status: 409, data: { error: 'The site changes', requiresConfirmation: true, usedBy: [{ id: 'i1', name: 'Service desk' }] } };
 
 test('saving a connection retries a site change only after the user confirms the 409', async () => {
   const { app, context, messages } = dashboard();
@@ -321,6 +321,9 @@ function renderCard(c: Record<string, any>) {
   return { texts, titles, buttons: buttons.map(b => ({ ...b, text: b.text.join(' ') })) };
 }
 
+/** The "Used by" button: named by its text, so it has no aria-label. */
+const usedByButton = (text: string) => ({ click: 'toggleDependencies(c.id)', label: 'undefined', disabled: false, text });
+const usedByTitle = (name: string) => 'Rules, synced pairs and queue jobs of connection ' + name;
 const deleteButton = (name: string) => ({ click: 'deleteConnection(c)', label: 'Delete connection ' + name, disabled: false, text: 'Delete' });
 
 test('a connection card without configuration shows the fixed reason, hides Test and offers Replace configuration (JFSHD-142)', () => {
@@ -328,17 +331,19 @@ test('a connection card without configuration shows the fixed reason, hides Test
   assert.equal(card.includes('x-html'), false, 'the card renders text only');
 
   assert.deepEqual(renderCard(unreadableJira), {
-    texts: ['Jira A', 'Configuration cannot be read', unreadableJira.error, 'Not used by any integration'],
-    titles: [],
+    texts: ['Jira A', 'Configuration cannot be read', unreadableJira.error],
+    titles: [usedByTitle('Jira A')],
     buttons: [
+      usedByButton('Not used by any integration'),
       { click: 'openConnectionModal(c.type, c)', label: 'Replace the configuration of connection Jira A', disabled: false, text: 'Replace configuration' },
       deleteButton('Jira A'),
     ],
   });
   assert.deepEqual(renderCard(unreadableFresh), {
-    texts: ['Fresh A', 'Configuration cannot be read', unreadableFresh.error, 'Used by', '2', 'integrations', ':', 'Service desk, HR'],
-    titles: [],
+    texts: ['Fresh A', 'Configuration cannot be read', unreadableFresh.error],
+    titles: [usedByTitle('Fresh A')],
     buttons: [
+      usedByButton('Used by 2 integrations : Service desk, HR'),
       { click: 'openConnectionModal(c.type, c)', label: 'Replace the configuration of connection Fresh A', disabled: false, text: 'Replace configuration' },
       deleteButton('Fresh A'),
     ],
@@ -348,9 +353,10 @@ test('a connection card without configuration shows the fixed reason, hides Test
 
 test('a readable connection card keeps its site, account, bot ID, Test and Edit (JFSHD-142)', () => {
   assert.deepEqual(renderCard(readableJira), {
-    texts: ['Jira B', 'Scoped token', 'https://acme.atlassian.net', 'Account:', 'bot@acme.test', 'Bot ID:', '557058:abc', 'Used by', '1', 'integration', ':', 'Service desk'],
-    titles: ['Requests go through api.atlassian.com, cloud ID cloud-1'],
+    texts: ['Jira B', 'Scoped token', 'https://acme.atlassian.net', 'Account:', 'bot@acme.test', 'Bot ID:', '557058:abc'],
+    titles: ['Requests go through api.atlassian.com, cloud ID cloud-1', usedByTitle('Jira B')],
     buttons: [
+      usedByButton('Used by 1 integration : Service desk'),
       { click: 'testConnectionById(c)', label: 'Test connection Jira B', disabled: false, text: 'Test' },
       { click: 'toggleDiagnostics(c)', label: 'Check access of connection Jira B', disabled: false, text: 'Check access' },
       { click: 'openConnectionModal(c.type, c)', label: 'Edit connection Jira B', disabled: false, text: 'Edit' },
@@ -358,9 +364,10 @@ test('a readable connection card keeps its site, account, bot ID, Test and Edit 
     ],
   });
   assert.deepEqual(renderCard(readableFresh), {
-    texts: ['Fresh B', 'Freshdesk', 'acme.freshdesk.com', 'Bot ID:', '42', 'Dates in:', 'UTC', 'Not used by any integration'],
-    titles: [],
+    texts: ['Fresh B', 'Freshdesk', 'acme.freshdesk.com', 'Bot ID:', '42', 'Dates in:', 'UTC'],
+    titles: [usedByTitle('Fresh B')],
     buttons: [
+      usedByButton('Not used by any integration'),
       { click: 'testConnectionById(c)', label: 'Test connection Fresh B', disabled: false, text: 'Test' },
       { click: 'toggleDiagnostics(c)', label: 'Check access of connection Fresh B', disabled: false, text: 'Check access' },
       { click: 'openConnectionModal(c.type, c)', label: 'Edit connection Fresh B', disabled: false, text: 'Edit' },
@@ -465,6 +472,7 @@ const unreadableSiteConflict = {
   ok: false, status: 409, data: {
     error: 'This connection has synchronized records, and its stored configuration cannot be read, so the new site cannot be compared with the old one. Confirm only if it is the site those records were synchronized with.',
     requiresConfirmation: true,
+    usedBy: [{ id: 'i1', name: 'Service desk' }, { id: 'i2', name: 'HR' }],
   },
 };
 
@@ -520,7 +528,9 @@ test('a 409 on a replacement asks to replace the configuration and resends with 
 test('declining the replacement confirmation sends nothing more and keeps the dialog open (JFSHD-142)', async () => {
   const { app, context, messages } = dashboard();
   openReplacement(app, unreadableJira);
-  const { requests, asked } = await saveWith(app, context, unreadableSiteConflict, false);
+  // No rule uses this row, so the answer names none.
+  const answer = { ...unreadableSiteConflict, data: { ...unreadableSiteConflict.data, usedBy: [] } };
+  const { requests, asked } = await saveWith(app, context, answer, false);
   assert.deepEqual(asked.map(r => [r.title, r.confirmLabel]), [['Replace connection configuration', 'Replace configuration']]);
   assert.equal(requests.length, 1);
   assert.equal('confirmSiteChange' in requests[0].body, false);
