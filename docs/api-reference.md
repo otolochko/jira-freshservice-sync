@@ -26,6 +26,7 @@ The **Jira ⟷ Freshworks Sync Hub** exposes a RESTful management API and pollin
   - [POST /api/connections](#post-apiconnections)
   - [PUT /api/connections/:id](#put-apiconnectionsid)
   - [DELETE /api/connections/:id](#delete-apiconnectionsid)
+  - [GET /api/connections/:id/dependencies](#get-apiconnectionsiddependencies)
   - [POST /api/connections/:id/test](#post-apiconnectionsidtest)
   - [POST /api/connections/:id/diagnostics](#post-apiconnectionsiddiagnostics)
 - [Settings & Notifications](#settings--notifications)
@@ -882,12 +883,15 @@ Updates a connection and re-tests the merged credentials before saving. A blank 
   }
   ```
 - **404 Not Found**: `{ "error": "Connection not found" }`, also returned when the connection was deleted while its credentials were being verified (it is never re-created).
-- **409 Conflict**: `{ "error": "This connection already has synchronized records; ...", "requiresConfirmation": true }` when the site changes (Jira `baseUrl`, compared case-insensitively and ignoring trailing slashes; Freshworks `domain` or `platform`; `email` is not part of it) while the connection has sync links or non-rejected creation intents, and `confirmSiteChange` is not `true`. The check runs after the secret check and before any provider call. Resend the request with `confirmSiteChange: true` only if it is the same site under a new address, since existing links would otherwise pair with unrelated records. Credential-only edits (name, email, secret, `serviceAccountId` / `serviceAgentId`) are never affected.
+- **409 Conflict**: `{ "error": "This connection already has synchronized records; ...", "requiresConfirmation": true, "usedBy": [{ "id": "…", "name": "…" }] }` (`usedBy`: the rules that use the connection at that moment) when the site changes (Jira `baseUrl`, compared case-insensitively and ignoring trailing slashes; Freshworks `domain` or `platform`; `email` is not part of it) while the connection has sync links or non-rejected creation intents, and `confirmSiteChange` is not `true`. The check runs after the secret check and before any provider call. Resend the request with `confirmSiteChange: true` only if it is the same site under a new address, since existing links would otherwise pair with unrelated records. Credential-only edits (name, email, secret, `serviceAccountId` / `serviceAgentId`) are never affected.
 - **409 Conflict** (replacing a configuration that cannot be read): when the connection has sync links or non-rejected creation intents and `confirmSiteChange` is not `true`, checked before any provider call and again in the transaction (records gained meanwhile):
   ```json
   {
     "error": "This connection has synchronized records, and its stored configuration cannot be read, so the new site cannot be compared with the old one. Confirm only if it is the site those records were synchronized with.",
-    "requiresConfirmation": true
+    "requiresConfirmation": true,
+    "usedBy": [
+      { "id": "7f8b9c1d-2e3a-4b5c-6d7e-8f9a0b1c2d3e", "name": "ITSM Incidents ⟷ Freshservice" }
+    ]
   }
   ```
   `{ "error": "Connection was modified concurrently; retry the update" }` when the connection can be read by the time the transaction runs (another replacement got there first); nothing is written.
@@ -930,6 +934,46 @@ Deletes a connection that no integration references.
 
 ```bash
 curl -H "Authorization: Bearer $MANAGEMENT_API_TOKEN" -X DELETE http://localhost:3000/api/connections/9d4e7b52-1c3a-4f60-8e2b-5a6c7d8e9f01
+```
+
+---
+
+### GET /api/connections/:id/dependencies
+
+What depends on a connection, to look at before its credentials are rotated or its configuration is changed (**Used by** on the Connections tab). Reads local data only: no provider is called and nothing is changed.
+
+- **Method**: `GET`
+- **Path**: `/api/connections/:id/dependencies`
+- **Request Body**: None
+
+#### Responses
+
+- **200 OK**, also for a connection that cannot be read:
+  ```json
+  {
+    "connectionId": "3c2f0a38-6b1d-4a8e-9a57-0f0b2d6c9e11",
+    "generatedAt": "2026-12-24T10:00:00.000Z",
+    "rules": [
+      { "id": "7f8b9c1d-2e3a-4b5c-6d7e-8f9a0b1c2d3e", "name": "ITSM Incidents ⟷ Freshservice", "enabled": true, "direction": "BIDIRECTIONAL",
+        "links": 14, "jobs": { "pending": 3, "processing": 0, "failed": 1 } }
+    ],
+    "sameSite": [
+      { "id": "5b7e2c90-4d1f-4a3b-8c6e-2f9a1b0d7e44", "name": "Old Jira", "siteUnknown": true, "usedBy": [] }
+    ]
+  }
+  ```
+- **404 Not Found**: `{ "error": "Connection not found" }`
+
+`rules` are the rules that reference this connection's id, enabled or not, in the order of the rule list. `links` counts synced pairs, one per pair whatever its directions. `jobs` counts the rule's queue jobs as `GET /api/queue?status=…&integrationId=…` lists them; completed jobs are history and are left out. A rule whose configuration cannot be parsed has `unreadable: true` and exact counts.
+
+`sameSite` lists the other connections of the same type to the same site ([Project Pitfalls §18](project-pitfalls.md)) with the rules that use them; those rules do not depend on this connection. `siteUnknown: true` marks one whose configuration cannot be read, so it only counts as the same site. `sameSite` is `null`, not an empty list, when this connection's own configuration cannot be read.
+
+A connection can need `confirmSiteChange` ([`PUT`](#put-apiconnectionsid)) with no pairs here: non-rejected creation intents count as synchronized records too.
+
+#### Example cURL
+
+```bash
+curl -H "Authorization: Bearer $MANAGEMENT_API_TOKEN" http://localhost:3000/api/connections/3c2f0a38-6b1d-4a8e-9a57-0f0b2d6c9e11/dependencies
 ```
 
 ---
@@ -4005,6 +4049,7 @@ curl -H "Authorization: Bearer $MANAGEMENT_API_TOKEN" -X POST http://localhost:3
 | `POST` | `/api/connections` | Test credentials and save a connection | `{ type, name, config }` | `{ success: true, connection, user? \| agent? }` (201) |
 | `PUT` | `/api/connections/:id` | Update a connection (blank secret keeps the stored one); replace the whole configuration of one that cannot be read (secret required) | `{ name?, config, confirmSiteChange? }` | `{ success: true, connection, user? \| agent? }` |
 | `DELETE` | `/api/connections/:id` | Delete a connection (409 while an integration uses it) | None | `{ success: true }` |
+| `GET` | `/api/connections/:id/dependencies` | The rules that use a connection with their pairs and queue jobs, and the other connections to its site | None | `{ connectionId, generatedAt, rules, sameSite }` |
 | `POST` | `/api/connections/:id/test` | Re-test stored credentials (409 when they cannot be read) | None | `{ success: true, user? \| agent? }` |
 | `POST` | `/api/connections/:id/diagnostics` | Read-only checks of what a connection can do | `{ integrationId? \| projectKey? }` | `{ provider, context, pausedUntil, checks, … }` |
 | `GET` | `/api/notifications` | List all saved failure alert destinations (masked URLs) | None | `{ notifications: [...] }`, or `{ notifications: [], unreadable: true, error }` while they cannot be read |

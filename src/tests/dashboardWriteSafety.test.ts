@@ -376,7 +376,7 @@ test('declining a confirmation sends no change and leaves local state alone', as
   Object.assign(site.app.connectionForm, { id: 'c1', name: 'Jira', baseUrl: 'https://acme.atlassian.net', email: 'a@b.c' });
   site.context.apiRequest = async (url: string, init: { method: string; body: string }) => {
     site.requests.push({ method: init.method, url, body: JSON.parse(init.body) });
-    return { ok: false, status: 409, json: async () => ({ error: 'The site changes', requiresConfirmation: true }) };
+    return { ok: false, status: 409, json: async () => ({ error: 'The site changes', requiresConfirmation: true, usedBy: [{ id: 'i1', name: 'Service desk' }] }) };
   };
   await site.app.saveConnection();
   assert.equal(site.confirms.length, 1);
@@ -388,7 +388,7 @@ test('declining a confirmation sends no change and leaves local state alone', as
   quiet(replace.app);
   replace.context.apiRequest = async (url: string, init: { method: string; body: string }) => {
     replace.requests.push({ method: init.method, url, body: JSON.parse(init.body) });
-    return { ok: false, status: 409, json: async () => ({ error: 'The configuration cannot be compared', requiresConfirmation: true }) };
+    return { ok: false, status: 409, json: async () => ({ error: 'The configuration cannot be compared', requiresConfirmation: true, usedBy: [] }) };
   };
   await scenarios['saveConnection replace unreadable'](replace.app);
   assert.equal(replace.confirms.length, 1);
