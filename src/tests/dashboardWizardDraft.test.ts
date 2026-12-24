@@ -541,18 +541,21 @@ test('field rows: a later row into a Freshworks field that an earlier row fills 
     warn({ direction, fieldMappings }).filter(w => w.message.startsWith('Field mapping row')).map(w => `${w.stage}: ${w.message}`);
   const first = at('description', 'description');
   const second = at('customfield_9', 'description');
-  const turnOff = (switches: string) => `If you do not need it, turn off its ${switches} rather than remove a row: without a row, Freshworks can start to write its Jira field.`;
+  const resend = ' The next sync can then write the value of the row still in use to linked tickets again, also over an agent\'s edit.';
+  const turnOff = (switches: string) => `If you do not need it, turn off its ${switches} rather than remove a row: without a row, Freshworks can start to write its Jira field.${resend}`;
   const adviceFor = (when: string) => turnOff(when === ' on updates' ? '"Sync on update"' : when ? '"Sync on create"' : '"Sync on create" and "Sync on update"');
   const message = (when: string, field = 'description', rows = 'row 1 (description ⟷ description) already fills', advice = adviceFor(when)) =>
     `fields: Field mapping row 2 (customfield_9 ⟷ ${field}) is not used Jira → Freshworks${when}: ${rows} ${field}, and the first row wins. ${advice}`;
 
   assert.deepEqual(of([first, second]), [message('')]);
-  assert.deepEqual(of([first, { ...second, direction: 'BIDIRECTIONAL' }], 'JIRA_TO_FRESH'), [message('', undefined, undefined, 'Remove one of the rows.')]);
+  assert.deepEqual(of([first, { ...second, direction: 'BIDIRECTIONAL' }], 'JIRA_TO_FRESH'), [message('', undefined, undefined, `Remove one of the rows.${resend}`)]);
   assert.deepEqual(of([{ ...first, syncOnUpdate: false }, second]), [message(' when a ticket is created')]);
   assert.deepEqual(of([{ ...first, syncOnCreate: false }, second]), [message(' on updates')]);
   assert.deepEqual(of([first, { ...second, syncOnCreate: false }]), [message('', undefined, undefined, turnOff('"Sync on update"'))]);
   assert.deepEqual(of([first, { ...second, direction: 'BIDIRECTIONAL' }]),
-    [message('', undefined, undefined, 'It still runs Freshworks → Jira, so it can stay as it is. Changing its direction sends the ticket\'s value to Jira.')]);
+    [message('', undefined, undefined, 'It still runs Freshworks → Jira, so it can stay as it is. Changing its direction makes the next sync send the values of linked pairs again, both ways, also over an agent\'s edit.')]);
+  assert.deepEqual(of([first, { ...second, syncOnUpdate: false }]),
+    [message('', undefined, undefined, 'If you do not need it, turn off its "Sync on create" rather than remove a row: without a row, Freshworks can start to write its Jira field.')], 'a create-only row re-sends nothing');
   assert.deepEqual(of([at('summary', 'subject'), at('customfield_9', 'title')]),
     [message('', 'title', 'row 1 (summary ⟷ subject) already fills')]);
   assert.deepEqual(of([at('customfield_1', 'cf_x'), at('customfield_9', 'custom_fields.cf_x')]),

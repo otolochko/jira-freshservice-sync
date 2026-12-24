@@ -327,11 +327,13 @@ export function collectWizardWarnings(rule: WarningRule, jiraFields: WarningJira
       const owners = [...new Set(shadowed.map(({ owner }) => owner))].map(owner => `row ${owner + 1} (${mappingRow(fieldMappings[owner], owner).subject})`).join(' and ');
       const at = mappingRow(mapping, index);
       // What to do with it without changing what Freshworks -> Jira writes (Project Pitfalls §31): a one-way row of a default pair
-      // claims that direction, also while it is off, and an edited two-way row sends the ticket's value to Jira again.
+      // claims that direction, also while it is off, and an edited two-way row sends the ticket's value to Jira again. Dropping a
+      // row that syncs on update and is spelled like the used one changes the field's mapping signature: pairs get the value again.
       const switches = shadowed.map(({ event }) => event === 'syncOnCreate' ? '"Sync on create"' : '"Sync on update"').join(' and ');
-      const advice = direction === 'JIRA_TO_FRESH' ? 'Remove one of the rows.'
-        : mapping.direction === 'JIRA_TO_FRESH' ? `If you do not need it, turn off its ${switches} rather than remove a row: without a row, Freshworks can start to write its Jira field.`
-          : 'It still runs Freshworks → Jira, so it can stay as it is. Changing its direction sends the ticket\'s value to Jira.';
+      const resend = mapping.syncOnUpdate === false ? '' : ' The next sync can then write the value of the row still in use to linked tickets again, also over an agent\'s edit.';
+      const advice = direction === 'JIRA_TO_FRESH' ? `Remove one of the rows.${resend}`
+        : mapping.direction === 'JIRA_TO_FRESH' ? `If you do not need it, turn off its ${switches} rather than remove a row: without a row, Freshworks can start to write its Jira field.${resend}`
+          : 'It still runs Freshworks → Jira, so it can stay as it is. Changing its direction makes the next sync send the values of linked pairs again, both ways, also over an agent\'s edit.';
       warnings.push({ ...at, check: 'form', summary: `Not used Jira → Freshworks${when}: an earlier row fills the field`,
         message: `Field mapping row ${index + 1} (${at.subject}) is not used Jira → Freshworks${when}: ${owners} already fills ${String(mapping.freshField).trim()}, and the first row wins. ${advice}` });
     }

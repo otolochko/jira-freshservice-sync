@@ -2997,9 +2997,10 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
     Freshworks → Jira writes, a used one too: a one-way row of a default pair (`summary` → `subject`) claims it, and a row
     that is off still owns its field (§31). So in a rule that syncs both ways the message never advises removing a row: an
     unused one-way row is turned off, and an unused two-way row can stay, because it still runs Freshworks → Jira and a
-    changed direction is a mapping edit that sends the ticket's value to Jira. Check: the last test of
-    `oneWayMappingClaims.test.ts`. Freshworks → Jira rows into one Jira field follow the same
-    runtime rule and are not reported.
+    changed direction is a mapping edit that re-sends both ways. Dropping a row that syncs on update and is spelled like
+    the used one changes `mappingSignatures`, so the pair gets the used value again, over an agent's edit too (unless
+    Freshworks wins the conflict), and the message says so. Check: the last two tests of `oneWayMappingClaims.test.ts`.
+    Freshworks → Jira rows into one Jira field follow the same runtime rule and are not reported.
   - **Status and priority rows** (`statusPriorityMapping.ts`, the first matching row wins): a row is reported only when
     every direction it takes part in that the rule syncs is shadowed by an earlier row (same Jira name for Jira →
     Freshworks, same `Number(code)` for Freshworks → Jira). Several Jira names for one Freshworks code is intended
