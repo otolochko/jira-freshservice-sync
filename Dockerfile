@@ -3,7 +3,7 @@
 # package*.json -> deps (and everything); src/web -> css, web; public/** -> css;
 # src/types and the shared src/services files named in the web stage -> web, server; other server code and tsconfig*.json -> server;
 # src/tests, docs -> nothing.
-FROM node:22.23.5-alpine AS deps
+FROM node:22.24.0-alpine AS deps
 
 WORKDIR /app
 
@@ -50,7 +50,7 @@ COPY src/cli ./src/cli
 RUN npx tsc -p tsconfig.build.json
 
 # Production runtime image
-FROM node:22.23.5-alpine AS runner
+FROM node:22.24.0-alpine AS runner
 
 WORKDIR /app
 ENV NODE_ENV=production
