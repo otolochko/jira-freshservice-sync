@@ -9,6 +9,7 @@ import { dueLinkedSweeps } from '../polling/sweepSchedule.js';
 import { isWithinSchedule } from '../sync/scheduleHelper.js';
 import { maintenanceState } from '../../db/maintenance.js';
 import { appVersion } from './appVersion.js';
+import { metadataItems } from './metadataCheck.js';
 
 /** Polling counts as stale after this many polling intervals without a completed cycle... */
 export const POLLING_STALE_INTERVALS = 3;
@@ -167,6 +168,10 @@ export function buildHealthReport(
   for (const row of invalid) {
     report.problems.push({ area: 'rules', message: `Rule "${row.name}" (${row.id}) has invalid configuration; polling and sync skip it. ` +
       'Restore the database from a backup to keep its synced pairs, or delete the rule on the Sync rules tab (its pairs are forgotten)' });
+  }
+  // Also while paused: a removed field or a deactivated agent stays so until the rule is changed.
+  for (const { integrationName, findings } of metadataItems(db, rules)) {
+    report.problems.push({ area: 'metadata', message: `Rule "${integrationName}": ${findings.length} ${findings.length === 1 ? 'setting names' : 'settings name'} something Jira or Freshworks no longer has` });
   }
   // The checkpoint rows of parsed rules, then every direction an enabled rule with both connections polls that has no row yet
   // (the poller has not reached it: paused, rate limited, or its row was deleted by a connection move), so a direction

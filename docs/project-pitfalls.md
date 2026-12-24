@@ -4784,3 +4784,85 @@ docs/database.md (the trace file); behaviour: docs/sync-engine.md (Debug traces)
   - Jira answers 404 both for a project that does not exist and for one the account may not browse.
   - The one-run-at-a-time guard is per process (one server process per database).
 - **Check:** `src/tests/connectionDiagnostics.test.ts` and `src/tests/apiConnectionDiagnostics.test.ts`.
+
+## 53. A settings check reports only what a catalogue proved
+
+- **Rule:** the settings check (`metadataCheck.ts`, `metadataCheckService.ts`, JFSHD-161; "metadata check" in code)
+  reports a finding only against a catalogue that was read. A failed, empty, cut or unexpected read is the state of that
+  catalogue (`NOT_CHECKED` or `PARTIAL` with a fixed reason), never a finding. The one failed read that is a finding is a
+  404 for the rule's Jira project after the sign-in was accepted.
+- **Rule:** the check reads `myself` first. Jira can answer a request with rejected credentials as an anonymous one (404
+  for the project, a field list without custom fields), so when that read fails, no Jira catalogue is read. The one
+  exception is a 401 on the Atlassian API gateway, which answers it also for a scope the token lacks: the other reads go
+  on.
+- **Rule:** the check reads through `diagnosticRead`, never through the catalogue methods: they turn a 403 or 404 into an
+  empty list, so a result built on them would report missing entries that are only hidden.
+- **Rule:** a short page is not the end. A Freshworks list is read until every wanted id was seen, until a page brings
+  nothing new, or to the page limit (20 pages of 100); past the limit the missing ids stay unconfirmed. Create screen
+  fields are read up to 5 pages.
+- **Rule:** a finding of a catalogue that was not read this time stays, with the time of its last read, and only while the
+  basis is the same.
+- **Rule:** the basis (`METADATA_BASIS_SQL`) is the version of the check, the rule's revision and both connections as last
+  saved. A result with another basis is ignored by health and the Inbox, and the rule is due at once. A change of what
+  the check compares raises the leading number of the basis.
+- **Rule:** health and the Inbox never call a provider. They read the stored row (`metadataItems`), for enabled rules
+  with a current result only.
+- **Rule:** the server timer checks at most one rule per minute, the one due the longest among those polling is expected
+  for (enabled, both connections, inside the operating schedule), whose sites are not rate limited, and not while sync is
+  paused. A rule is due again 24 hours after a check, or 1 hour after one that a rate limit, outage or missing answer
+  left incomplete. **Check now** (`POST`) ignores the schedule, the pause and the on/off state.
+- **Rule:** a check sends at most 60 requests, one after another, and none after 120 seconds. A 429 goes through
+  `applyRateLimit` and ends the reads of that site only; so does an outage or a missing answer. Another failure without
+  an HTTP status, such as an answer over the 5 MB of `diagnosticRead`, leaves only its own list `NOT_CHECKED` and is not
+  temporary (`gotNoAnswer`, shared with the connection diagnostics). A paused site is not asked (§20). Two checks never
+  read one connection at the same time (**Check now** answers 409).
+- **Rule:** `RuleSettings` collects the settings as the engine uses them, in the directions the rule syncs: the first
+  status or priority row of a name or code per direction, the first active field row into a field, the option row that
+  `findValueMappingEntry` picks, the first user row of an agent (Freshworks → Jira) or of a Jira user (Jira →
+  Freshworks), and nothing a field mapping replaces (status rows, priority rows, the fallback user). A change of these
+  rules in the engine changes this module in the same change.
+- **Rule:** a value the engine writes must be usable (`shapeJiraFieldValue` for Jira options, a priority of the
+  project's scheme, an active user or agent, a status of the issue type's workflow); a value it only reads must merely
+  exist. A disabled option or a user who left is no finding there.
+  - **Why:** old records still hold it. The row `Retired → low` maps them, and removing it on the advice of a finding
+    would send the raw text to a Freshworks dropdown; removing the row of a person who left would unassign their tickets.
+- **Rule:** the priorities of a project come from `allowedValues` of the create screen, not from `priority/search` with a
+  `projectId`: that one needs the scope `manage:jira-configuration`, so a scoped API token gets a 401 (seen 2026-12-24).
+- **Rule:** the Jira status of a creation-default row is checked only when the row also moves issues, and the advice is then
+  to keep the row: without it new tickets get another Freshworks status.
+- **Rule:** a new rule option that names provider metadata must be added to `RuleSettings`.
+- **Rule:** there is no dismiss, so the operator must be able to end every finding by editing the rule, and `action`
+  says how. A finding also ends at the next check after the provider side is fixed. Do not add a finding for a setting
+  the editor cannot change or for a state that is not drift (an id field whose option row never held an id).
+- **Why:** an operator acts on a finding, for example removes a mapping row. A finding made from a hidden or cut list
+  would make them break a working rule. A stored result keeps health and the Inbox free of provider calls (§22). What was
+  probed on a sandbox (2026-12-24) or read in the provider's API reference:
+  - Jira `/user/bulk` answers `null` in the place of an unknown account.
+  - Freshservice ignores `page` on `ticket_form_fields` and returns all fields.
+  - Freshservice `GET /agents` lists deactivated agents with `active: false` by default (API reference).
+  - On Freshdesk `contact.active` only means that the e-mail address was verified (API reference), so only
+    `deactivated: true` counts.
+  - A Freshworks agent without the right to view agents gets 403 for agents and groups: `NOT_CHECKED`, not missing.
+- **Known remainders:**
+  - Whether a transition is reachable from an issue's current status is not checked: it needs an issue.
+  - A status row that holds a transition name instead of a status is reported, although the engine accepts it.
+  - Default values, `emptyFallback`, filter values and JQL are not checked. A JQL that fails shows as a polling error.
+  - Of a transition field (`jiraTransitionFields`) and a field on resolve or close (`freshResolveFields`) only the field is
+    checked, not the value it writes: an option removed there gives no finding.
+  - Priorities are compared with the project only when the create screen has the priority field; otherwise only with the
+    site, and the list is `PARTIAL`.
+  - A list over 5 MB is never read, so the Jira fields of a very large site stay `NOT_CHECKED`.
+  - A newly required Jira field is not reported.
+  - Jira field options are checked only for fields on the create screen.
+  - Only Jira custom fields are checked as fields.
+  - A missing entry can also mean that the account lost access to it.
+  - Freshdesk could not be checked live (the sandbox account is suspended).
+  - Entries past the page limit of a list (more than 2,000) stay unconfirmed.
+  - The request and time limits are shared by both sites, and Jira is read first.
+  - A status that only another issue type's workflow has is reported for a row that moves issues, although a linked issue
+    whose type was changed could use it.
+  - With a mapping into `workspace_id`, group option rows are not checked: only the rule's own workspace is read.
+  - `connections.updated_at` holds whole seconds, so a connection saved twice within a second, with a check ending in
+    between, keeps that result until the next check.
+- **Check:** `src/tests/metadataCheck.test.ts`, `src/tests/apiMetadataCheck.test.ts` and
+  `src/tests/dashboardMetadataCheck.test.ts`.

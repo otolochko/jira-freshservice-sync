@@ -15,9 +15,10 @@ import { RateLimitPause } from './services/queue/rateLimitPause.js';
 import { MigrationEngine } from './services/migration/migrationEngine.js';
 import { AlertService } from './services/notifications/alertService.js';
 import { PollingService } from './services/polling/pollingService.js';
+import { MetadataCheckService } from './services/health/metadataCheckService.js';
 import { apiRoutes } from './routes/api.js';
 import { registerDashboardRoutes } from './routes/dashboard.js';
-import { safeErrorHandler, safeLoggerOptions } from './services/http/logSafety.js';
+import { safeErrorHandler, safeLoggerOptions, serializeErrorSafely } from './services/http/logSafety.js';
 import { applySecurityHeaders } from './services/http/securityHeaders.js';
 import { managementTokenDigest } from './services/http/sessionAuth.js';
 import { appVersion } from './services/health/appVersion.js';
@@ -123,8 +124,10 @@ async function bootstrap() {
     traceSink
   }, rateLimitPause);
 
+  const metadataChecks = new MetadataCheckService({ db, syncEngine, rateLimitPause, isPaused });
+
   // Routes
-  await fastify.register(apiRoutes, { prefix: '/api', db, migrationEngine, alertService, syncEngine, backupService, rateLimitPause, queueWorker, pollingService, traceStore });
+  await fastify.register(apiRoutes, { prefix: '/api', db, migrationEngine, alertService, syncEngine, backupService, rateLimitPause, queueWorker, pollingService, traceStore, metadataChecks });
 
   // Static Assets / Session-Gated Dashboard UI
   const publicDir = path.resolve(__dirname, '../public');
@@ -172,17 +175,23 @@ async function bootstrap() {
   const backupStartup = setTimeout(() => void runScheduledBackup(), 120_000).unref();
   const backupTimer = setInterval(() => void runScheduledBackup(), 600_000).unref();
 
+  // One due rule per minute, about once a day each (Project Pitfalls §53).
+  const metadataTimer = setInterval(() => {
+    metadataChecks.runDue().catch(err => fastify.log.error({ err: serializeErrorSafely(err) }, 'Settings check of a rule failed'));
+  }, 60_000).unref();
+
   // Stop accepting requests before draining background work and closing SQLite.
   fastify.addHook('onClose', async () => {
     clearTimeout(retentionStartup);
     clearInterval(retentionTimer);
     clearTimeout(backupStartup);
     clearInterval(backupTimer);
+    clearInterval(metadataTimer);
     // Every queue slot stops claiming at once (the stop's synchronous part), so no job starts unpaced or eats the drain.
     const queueDrained = queueWorker.stop();
     rateLimitPause.stop(); // requests still in flight are no longer paced, so the drain is not held up
     await pollingService.stop();
-    await Promise.all([queueDrained, migrationEngine.stop()]);
+    await Promise.all([queueDrained, migrationEngine.stop(), metadataChecks.stop()]);
     await backupService.idle(); // closing SQLite during an online backup would break it
     db.close();
     // A session still open after the drain (a hung job) is written as INTERRUPTED while the store is open.

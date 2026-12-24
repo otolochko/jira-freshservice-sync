@@ -76,8 +76,8 @@ test('GET /api/inbox requires authentication, accepts no query outside the group
     assert.equal(ok.statusCode, 200);
     assert.equal(ok.headers['cache-control'], 'no-store');
     assert.deepEqual(ok.json(), {
-      total: 0, counts: { system: 0, rules: 0, polling: 0, intents: 0, links: 0, jobs: 0 }, unavailable: [], checkedAt: new Date(NOW).toISOString(),
-      items: { system: [], rules: [], polling: [], intents: [], links: [], jobs: [] }
+      total: 0, counts: { system: 0, rules: 0, metadata: 0, polling: 0, intents: 0, links: 0, jobs: 0 }, unavailable: [], checkedAt: new Date(NOW).toISOString(),
+      items: { system: [], rules: [], metadata: [], polling: [], intents: [], links: [], jobs: [] }
     });
     for (const query of ['?limit=5', '?x=', '?summary=1']) {
       const res = await f.get(`/api/inbox${query}`);
@@ -105,7 +105,7 @@ test('/api/health/details embeds the inbox counts without changing its status or
     assert.equal(health.status, 'ok');
     assert.deepEqual(health.problems, []);
     assert.deepEqual(health.inbox, { total: inbox.total, counts: inbox.counts, unavailable: inbox.unavailable });
-    assert.deepEqual(health.inbox.counts, { system: 1, rules: 1, polling: 0, intents: 0, links: 1, jobs: 0 });
+    assert.deepEqual(health.inbox.counts, { system: 1, rules: 1, metadata: 0, polling: 0, intents: 0, links: 1, jobs: 0 });
     assert.equal(health.inbox.total, 3);
   } finally { await f.close(); }
 });
@@ -144,13 +144,15 @@ test('GET /api/inbox and /api/health/details are read-only and never return meta
     assert.equal(snapshot(), before, 'read-only');
     assert.equal(details.statusCode, 200);
     const body = details.json();
-    assert.deepEqual(body.counts, { system: 0, rules: 0, polling: 1, intents: 1, links: 2, jobs: 1 });
+    assert.deepEqual(body.counts, { system: 0, rules: 0, metadata: 0, polling: 1, intents: 1, links: 2, jobs: 1 });
     assert.deepEqual(body.items.links.map((link: any) => [link.id, link.state]), [['missing', 'MISSING_REMOTE'], ['review', 'NEEDS_REVIEW']]);
     assert.deepEqual(body.items.links[0].pending.map((item: any) => item.kind), ['SIDE_EFFECT']);
     assert.equal(body.items.links[0].jiraUrl, 'https://test.atlassian.net/browse/SD-2');
     assert.equal(body.items.jobs[0].lastError, 'failed [URL] [credentials] token=[redacted]');
     assert.equal(body.items.polling[0].lastError, 'boom at [URL]');
-    for (const text of [details.body, health.body]) {
+    // The Inbox group of the metadata checks has the same name as a pair's stored metadata; its empty count and list are not one.
+    const unnamed = (text: string) => text.replace(/"metadata":(0|\[\])/g, '');
+    for (const text of [details.body, health.body].map(unnamed)) {
       for (const leaked of ['SNAPSHOT-DESCRIPTION-TEXT', 'MARKER-STRING-VALUE', 'EXPECTED-HASH-VALUE', 'CHECKSUM-VALUE', 'SOURCE-SNAPSHOT-TEXT',
         'REMOTE-RESULT-TEXT', 'PAYLOAD-ONLY-TOKEN', 'abc123', 'tok.en', 'secret-token', 'metadata', 'jiraSnapshot', 'payload', 'Snapshot', 'remoteResult']) {
         assert.ok(!text.includes(leaked), leaked);
@@ -162,7 +164,7 @@ test('GET /api/inbox and /api/health/details are read-only and never return meta
     const cause = 'failed [URL] [credentials] token=[redacted]';
     assert.deepEqual(grouped.json().jobGroups.items.map((group: any) => [group.cause, group.category, group.jobs, group.records]), [[cause, 'UNKNOWN', 1, 1]]);
     assert.deepEqual([page.json().group.id, page.json().group.cause, page.json().total, page.json().jobs.map((job: any) => [job.id, job.lastError])], [groupId, cause, 1, [['j1', cause]]]);
-    for (const text of [grouped.body, page.body]) {
+    for (const text of [grouped.body, page.body].map(unnamed)) {
       for (const leaked of ['PAYLOAD-ONLY-TOKEN', 'https://x.example.com', 'secret-token', 'abc123', 'SNAPSHOT-DESCRIPTION-TEXT', 'MARKER-STRING-VALUE', 'EXPECTED-HASH-VALUE',
         'CHECKSUM-VALUE', 'SOURCE-SNAPSHOT-TEXT', 'REMOTE-RESULT-TEXT', 'tok.en', 'metadata', 'jiraSnapshot', 'payload', 'Snapshot', 'remoteResult']) {
         assert.ok(!text.includes(leaked), leaked);
@@ -186,7 +188,7 @@ test('encrypted credentials without the key: health, inbox and links answer 200 
     try {
       const health = await f.get('/api/health/details');
       assert.equal(health.statusCode, 200);
-      assert.deepEqual(health.json().inbox.counts, { system: 1, rules: 0, polling: 0, intents: 1, links: 1, jobs: 0 });
+      assert.deepEqual(health.json().inbox.counts, { system: 1, rules: 0, metadata: 0, polling: 0, intents: 1, links: 1, jobs: 0 });
       const inbox = await f.get('/api/inbox');
       assert.equal(inbox.statusCode, 200);
       assert.equal(inbox.json().items.system[0].kind, 'ENCRYPTION_KEY_MISSING');

@@ -32,6 +32,7 @@ import {
   RuleChange,
   AdminAuditEntry,
   AdminAuthMode,
+  MetadataCheck,
   QueueDeferralKind
 } from '../types/index.js';
 import { decryptSetting, deriveSettingsKey, encryptSetting, isEncryptedSetting } from './settingsCrypto.js';
@@ -89,6 +90,22 @@ export interface EnqueuedPollingEntity {
   id: string | number;
   jobId: string;
   action: 'inserted' | 'coalesced' | 'raised';
+}
+
+/**
+ * What a metadata check of a rule (`integrations i`) is made for: the version of the check itself (raise the leading
+ * number when the check compares something else), the rule version and both connections as they were last saved.
+ */
+const METADATA_BASIS_SQL = `('1|' || COALESCE((SELECT MAX(r.version) FROM integration_revisions r WHERE r.integration_id = i.id), 0)
+  || '|' || COALESCE((SELECT x.id || ' ' || x.updated_at FROM connections x WHERE x.id = i.jira_connection_id), '')
+  || '|' || COALESCE((SELECT x.id || ' ' || x.updated_at FROM connections x WHERE x.id = i.fresh_connection_id), ''))`;
+
+/** A stored metadata check; `current` is false when the rule or one of its connections changed after it. */
+export interface StoredMetadataCheck {
+  check: MetadataCheck;
+  current: boolean;
+  /** ISO 8601 UTC. */
+  nextCheckAt: string;
 }
 
 /** A job the queue worker is running, as the fair claim weighs it. */
@@ -1164,6 +1181,13 @@ export class AppDatabase {
         expires_at INTEGER NOT NULL
       );
       CREATE INDEX IF NOT EXISTS idx_sessions_expires_at ON sessions(expires_at);
+      -- Last metadata check of a rule (JFSHD-161). basis: what it was made for (METADATA_BASIS_SQL).
+      CREATE TABLE IF NOT EXISTS rule_metadata_checks (
+        integration_id TEXT PRIMARY KEY REFERENCES integrations(id) ON DELETE CASCADE,
+        basis TEXT NOT NULL,
+        result TEXT NOT NULL,
+        next_check_at TEXT NOT NULL
+      );
       -- Records an operator unlinked and asked not to be re-created by the rule (manual unlink).
       CREATE TABLE IF NOT EXISTS ignored_records (
         id TEXT PRIMARY KEY,
@@ -2132,6 +2156,37 @@ export class AppDatabase {
   currentRuleVersions(): Map<string, number> {
     const rows = this.db.prepare('SELECT integration_id, MAX(version) AS version FROM integration_revisions GROUP BY integration_id').all() as Array<{ integration_id: string; version: number }>;
     return new Map(rows.map(row => [row.integration_id, row.version]));
+  }
+
+  // --- Metadata checks ---
+  /** What a metadata check of the rule made now would be made for; null when the rule does not exist. */
+  metadataBasis(integrationId: string): string | null {
+    const row = this.db.prepare(`SELECT ${METADATA_BASIS_SQL} AS basis FROM integrations i WHERE i.id = ?`).get(integrationId) as { basis: string } | undefined;
+    return row?.basis ?? null;
+  }
+
+  /** The stored metadata checks by rule id; one whose stored result cannot be parsed is left out, so the rule is checked again. */
+  listMetadataChecks(): Map<string, StoredMetadataCheck> {
+    const rows = this.db.prepare(`SELECT c.integration_id, c.basis, c.result, c.next_check_at, ${METADATA_BASIS_SQL} AS current_basis
+      FROM rule_metadata_checks c JOIN integrations i ON i.id = c.integration_id`).all() as Array<Record<string, string>>;
+    return new Map(rows.flatMap((row): Array<[string, StoredMetadataCheck]> => {
+      try {
+        return [[row.integration_id, { check: JSON.parse(row.result), current: row.basis === row.current_basis, nextCheckAt: row.next_check_at }]];
+      } catch {
+        return [];
+      }
+    }));
+  }
+
+  /** Stores the result of a metadata check, unless the rule is gone or it or a connection changed since `basis` was read. */
+  saveMetadataCheck(integrationId: string, basis: string, check: MetadataCheck, nextCheckAt: string): boolean {
+    return this.db.transaction(() => {
+      if (this.metadataBasis(integrationId) !== basis) return false;
+      this.db.prepare(`INSERT INTO rule_metadata_checks (integration_id, basis, result, next_check_at) VALUES (?, ?, ?, ?)
+        ON CONFLICT(integration_id) DO UPDATE SET basis = excluded.basis, result = excluded.result, next_check_at = excluded.next_check_at`)
+        .run(integrationId, basis, JSON.stringify(check), nextCheckAt);
+      return true;
+    }).immediate();
   }
 
   // --- Admin audit ---

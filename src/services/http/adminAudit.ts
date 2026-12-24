@@ -57,6 +57,7 @@ export const AUDITED_ROUTES: Readonly<Record<string, AuditedRoute>> = {
   'DELETE /rule-folders/:id': { action: 'rule_folder.delete', resourceType: 'rule_folder' },
   'POST /integrations/:id/resync': { action: 'integration.resync', resourceType: 'integration' },
   'POST /integrations/:id/poll': { action: 'integration.poll', resourceType: 'integration' },
+  'POST /integrations/:id/metadata-check': { action: 'integration.metadata_check', resourceType: 'integration' },
   'POST /integrations/:id/creation-intents/resolve': { action: 'creation_intent.resolve', resourceType: 'integration' },
   'POST /integrations/:id/creation-intents/reject': { action: 'creation_intent.reject', resourceType: 'integration' },
   'POST /integrations/:id/links': { action: 'link.create', resourceType: 'integration' },

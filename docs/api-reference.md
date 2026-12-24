@@ -66,6 +66,8 @@ The **Jira ⟷ Freshworks Sync Hub** exposes a RESTful management API and pollin
   - [POST /api/integrations](#post-apiintegrations)
   - [POST /api/integrations/:id/resync](#post-apiintegrationsidresync)
   - [POST /api/integrations/:id/poll](#post-apiintegrationsidpoll)
+  - [GET /api/integrations/:id/metadata-check](#get-apiintegrationsidmetadata-check)
+  - [POST /api/integrations/:id/metadata-check](#post-apiintegrationsidmetadata-check)
   - [POST /api/integrations/:id/preview](#post-apiintegrationsidpreview)
   - [POST /api/integrations/preview-draft](#post-apiintegrationspreview-draft)
   - [POST /api/integrations/routing-check](#post-apiintegrationsrouting-check)
@@ -251,15 +253,15 @@ Detailed, read-only health evaluation. Requires the management token (Bearer or 
   "backups": { "supported": true, "enabled": true, "lastBackupAt": "2026-11-05T02:00:00.000Z", "lastError": null, "overdue": false },
   "traceStore": { "enabled": true, "sizeBytes": 18874368, "walBytes": 0, "traceCount": 412, "lastEvictionAt": null },
   "maintenance": { "paused": false, "since": null, "resumedAt": null },
-  "inbox": { "total": 2, "counts": { "system": 0, "rules": 0, "polling": 0, "intents": 0, "links": 1, "jobs": 1 }, "unavailable": [] }
+  "inbox": { "total": 2, "counts": { "system": 0, "rules": 0, "metadata": 0, "polling": 0, "intents": 0, "links": 1, "jobs": 1 }, "unavailable": [] }
 }
 ```
 
-`traceStore` (omitted when the server has no trace store) is information only: `enabled: false` means the trace file could not be opened and nothing is traced, and neither that nor the file's size changes `status` or adds a problem. `lastEvictionAt` is when traces were last evicted to stay under the size cap (null since start: never). Problems are reported only for enabled integrations that have both connections and are inside their operating schedule (polling does not run outside it), and only for the directions the rule still polls: a polling `lastError`, or no completed cycle for `max(3 x pollingIntervalSeconds, 600)` seconds; FAILED queue jobs; the oldest due PENDING job waiting more than 900 s (jobs of a rate-limited site are parked until its pause ends, so they are not due); and, when backups are enabled, a backup error or no backup for `2 x intervalHours` (or none at all after 30 minutes of uptime). `database.sizeBytes` is the SQLite file size from `page_count x page_size`; `database.walBytes` is the size of the `-wal` file (null for an in-memory database or when it does not exist). Any problem yields `degraded`. `rateLimits` lists the connections held back by a provider rate limit (an HTTP 429, or a Freshworks window whose budget the headers reported as used up), same-site siblings included; a pause alone is not a problem. Each integration row whose stored configuration cannot be parsed is one `rules` problem, whether the rule is enabled or not and also while sync is paused: `Rule "<name>" (<id>) has invalid configuration; polling and sync skip it. Restore the database from a backup to keep its synced pairs, or delete the rule on the Sync rules tab (its pairs are forgotten)`. Saved alert destinations that cannot be read (setting `notification_config` encrypted while `SETTINGS_ENCRYPTION_KEY` is not set, or not valid) are one `alerts` problem, also while sync is paused, with the fixed text of [`GET /api/notifications`](#saved-failure-alert-notifications) (`Alert destinations cannot be read, so no failure alert is sent: …`). Each problem is `{ area, message }` with `area` one of `database`, `queue`, `polling`, `backups`, `rules`, `alerts`; the dashboard uses it to link to the tab where the operator can act (`rules` opens Sync rules, `alerts` opens Notifications).
+`traceStore` (omitted when the server has no trace store) is information only: `enabled: false` means the trace file could not be opened and nothing is traced, and neither that nor the file's size changes `status` or adds a problem. `lastEvictionAt` is when traces were last evicted to stay under the size cap (null since start: never). Polling problems are reported only for enabled integrations that have both connections and are inside their operating schedule (polling does not run outside it), and only for the directions the rule still polls: a polling `lastError`, or no completed cycle for `max(3 x pollingIntervalSeconds, 600)` seconds. Other problems are: FAILED queue jobs; the oldest due PENDING job waiting more than 900 s (jobs of a rate-limited site are parked until its pause ends, so they are not due); and, when backups are enabled, a backup error or no backup for `2 x intervalHours` (or none at all after 30 minutes of uptime). An enabled rule whose current [settings check](#get-apiintegrationsidmetadata-check) has findings is one problem with area `metadata` (for example `Rule "IT desk": 2 settings name something Jira or Freshworks no longer has`), also outside the operating schedule and while sync is paused; the dashboard links it to the Inbox, and no provider is called for it. `database.sizeBytes` is the SQLite file size from `page_count x page_size`; `database.walBytes` is the size of the `-wal` file (null for an in-memory database or when it does not exist). Any problem yields `degraded`. `rateLimits` lists the connections held back by a provider rate limit (an HTTP 429, or a Freshworks window whose budget the headers reported as used up), same-site siblings included; a pause alone is not a problem. Each integration row whose stored configuration cannot be parsed is one `rules` problem, whether the rule is enabled or not and also while sync is paused: `Rule "<name>" (<id>) has invalid configuration; polling and sync skip it. Restore the database from a backup to keep its synced pairs, or delete the rule on the Sync rules tab (its pairs are forgotten)`. Saved alert destinations that cannot be read (setting `notification_config` encrypted while `SETTINGS_ENCRYPTION_KEY` is not set, or not valid) are one `alerts` problem, also while sync is paused, with the fixed text of [`GET /api/notifications`](#saved-failure-alert-notifications) (`Alert destinations cannot be read, so no failure alert is sent: …`). Each problem is `{ area, message }` with `area` one of `database`, `queue`, `polling`, `backups`, `rules`, `alerts`; the dashboard uses it to link to the tab where the operator can act (`rules` opens Sync rules, `alerts` opens Notifications).
 
 `version` is the version in `package.json`. `build` is the `git describe --tags --always --dirty` text the image was built with (build argument `APP_BUILD`; the tag for a release image), or `null` when the build did not set it. The public `GET /api/health` does not return them.
 
-`maintenance` is the [maintenance pause](#get-apisettingsmaintenance) (`{ paused: false, since: null, resumedAt: null }` in a `503` answer). While paused, polling and the queue wait on purpose: the `polling` rows keep their data with `stale: false` and raise no problem (not even a recorded `lastError`), and the oldest due job raises none however long it waits; `queue.oldestDueAgeSeconds` stays the raw age, and FAILED jobs, backups, the alert destinations and the database are still checked. The pause itself is not a problem, so it alone leaves `status` at `ok`. After a resume, polling staleness counts from `resumedAt` when that is later than `lastCompletedAt`, and the oldest due job counts as waiting at most since `resumedAt`, so the backlog has the usual 900 s to drain.
+`maintenance` is the [maintenance pause](#get-apisettingsmaintenance) (`{ paused: false, since: null, resumedAt: null }` in a `503` answer). While paused, polling and the queue wait on purpose: the `polling` rows keep their data with `stale: false` and raise no problem (not even a recorded `lastError`), and the oldest due job raises none however long it waits; `queue.oldestDueAgeSeconds` stays the raw age, and FAILED jobs, backups, the alert destinations, the stored settings checks and the database are still checked. The pause itself is not a problem, so it alone leaves `status` at `ok`. After a resume, polling staleness counts from `resumedAt` when that is later than `lastCompletedAt`, and the oldest due job counts as waiting at most since `resumedAt`, so the backlog has the usual 900 s to drain.
 
 A rule switched from bidirectional to one-way keeps the `polling_state` row of the dropped direction: `polling` still lists it, with `stale: false` and the `lastError` it last recorded, but it raises no problem, and `GET /api/metrics` does not export it. The row keeps the direction's checkpoint, so switching the rule back to bidirectional continues from it.
 
@@ -283,12 +285,13 @@ Everything failing or blocked that needs an operator decision, across all integr
 ```json
 {
   "total": 3,
-  "counts": { "system": 1, "rules": 0, "polling": 0, "intents": 0, "links": 1, "jobs": 1 },
+  "counts": { "system": 1, "rules": 0, "metadata": 0, "polling": 0, "intents": 0, "links": 1, "jobs": 1 },
   "unavailable": [],
   "checkedAt": "2026-11-05T14:30:00.000Z",
   "items": {
     "system": [{ "kind": "BACKUP_OVERDUE", "severity": "warning", "message": "Database backups are overdue" }],
     "rules": [],
+    "metadata": [],
     "polling": [],
     "intents": [],
     "links": [{
@@ -315,6 +318,7 @@ Everything failing or blocked that needs an operator decision, across all integr
 |---|---|---|
 | `system` | service problem | `ENCRYPTION_KEY_MISSING` (warning): `SETTINGS_ENCRYPTION_KEY` is not set. `ALERTS_UNREADABLE` (error): the saved alert destinations cannot be read, so no failure alert is sent (the `alerts` problem of `GET /api/health/details`, with the same message; also while sync is paused). `BACKUP_FAILED` (error) and `BACKUP_OVERDUE` (warning): the backup problems of `GET /api/health/details`, when backups are supported and enabled. `QUEUE_STALE` (warning): the oldest due `PENDING` job has waited more than 900 s (the same check as the health problem: never while sync is paused for maintenance, and counted from the resume after it). |
 | `rules` | rule | The rule has no Jira or no Freshworks connection (`missing`: `jira`, `fresh`) and is enabled, or has `PENDING`/`PROCESSING` jobs (`waitingJobs`) that the worker postpones until both connections are assigned. A disabled rule without jobs is a draft and is not listed. An integration row whose stored configuration cannot be parsed is always listed, enabled or not, with `invalid: true` and `missing: []`; polling and sync skip it, and its `waitingJobs` are not postponed. |
+| `metadata` | rule | The rule is enabled and its current [settings check](#get-apiintegrationsidmetadata-check) has findings. It is read from the stored result; the Inbox asks no provider. |
 | `polling` | rule and direction | Polling is expected (sync is not paused for maintenance, the rule is enabled, has both connections, is inside its operating schedule and still polls this direction) and the direction's last cycle failed (`lastError`) or none completed within `max(3 x pollingIntervalSeconds, 600)` seconds (`stale`); one item when both apply. `connectionId` is the polled side: the Jira connection for `JIRA_TO_FRESH`, the Freshworks connection for `FRESH_TO_JIRA`. |
 | `intents` | unresolved creation intent | A create request was sent and its outcome is unknown (no recorded result, not rejected), and the intent is older than 15 minutes or the `POLL_SYNC` job of its source has failed. A younger intent is a creation in flight. The operator resolves it with the record that carries its marker or, when no record does, rejects it so the next sync creates the record again. |
 | `links` | pair | The pair is `NEEDS_REVIEW` or `MISSING_REMOTE` (at any age), or a comment, attachment or task delivery reserved for it by its own rule (`side_effect_intents`) is older than 15 minutes. |
@@ -326,7 +330,7 @@ Fifteen minutes is the job watchdog (`DEFAULT_JOB_TIMEOUT_MS`): no running job h
 
 **Not listed:** pending work recorded only in the link metadata (a pending creation recovery, post-create step, Jira description repair or marker cleanup, fields Jira rejected): it has no timestamp, so stuck cannot be told from in flight; the sweep retries it and the Synced issues "Needs attention" filter (`GET /api/links?attention=1`) shows it. Also not listed: rate-limit pauses (they end on their own), resolved creation intents that were never linked, failed historical migrations, alert delivery failures, ignored records, and records skipped because another rule on the same site holds them.
 
-**Fields.** `items.system`: `{ kind, severity, message }`. `items.rules`: `{ integrationId, integrationName, enabled, missing, waitingJobs }`, plus `invalid: true` only for a row whose configuration cannot be parsed. `items.polling`: `{ integrationId, integrationName, direction, connectionId, connectionName, lastError, lastCompletedAt, stale }`. `items.intents`: `{ integrationId, integrationName (null when the rule is gone), ruleEnabled (false when the rule is gone or its row cannot be parsed), ruleDirection, direction, sourceId, sourceUrl, marker, createdAt (ISO), failedJobs, jobs }`; resolve one with [`POST /api/integrations/:id/creation-intents/resolve`](#resolving-uncertain-remote-creations) or reject it with [`POST /api/integrations/:id/creation-intents/reject`](#post-apiintegrationsidcreation-intentsreject) (send its `marker` and `createdAt`). `items.links`: the row of [`GET /api/links`](#get-apilinks) (the same whitelist) plus `failedJobs` and `jobs`; unlike that list, `integrationName` is filled in for a rule whose row cannot be parsed. A job is `{ id, type, attempts, maxAttempts, lastError, updatedAt (SQLite UTC text, YYYY-MM-DD HH:MM:SS), integrationId, integrationName (null when the rule is gone), direction, jiraKey, freshTicketId, jiraUrl, freshUrl, retryable, note }`; the entity ids are read from the payload on the server and the payload is never returned. `jiraUrl` and `freshUrl` are the browser URLs of `jiraKey` and `freshTicketId` through the rule's connections, built as in [`GET /api/queue`](#get-apiqueue). Every stored error (backup, polling, missing record, job) is redacted as in `GET /api/queue`. A record URL is null when the connection is missing or its credentials cannot be read (encrypted rows without the key), and for a job of a rule whose configuration cannot be parsed.
+**Fields.** `items.system`: `{ kind, severity, message }`. `items.rules`: `{ integrationId, integrationName, enabled, missing, waitingJobs }`, plus `invalid: true` only for a row whose configuration cannot be parsed. `items.metadata`: `{ integrationId, integrationName, checkedAt, findings, incomplete }`, where `findings` are those of the [settings check](#get-apiintegrationsidmetadata-check) and `incomplete` its lists whose status is not `CHECKED`; every such rule is listed, sorted by name. `items.polling`: `{ integrationId, integrationName, direction, connectionId, connectionName, lastError, lastCompletedAt, stale }`. `items.intents`: `{ integrationId, integrationName (null when the rule is gone), ruleEnabled (false when the rule is gone or its row cannot be parsed), ruleDirection, direction, sourceId, sourceUrl, marker, createdAt (ISO), failedJobs, jobs }`; resolve one with [`POST /api/integrations/:id/creation-intents/resolve`](#resolving-uncertain-remote-creations) or reject it with [`POST /api/integrations/:id/creation-intents/reject`](#post-apiintegrationsidcreation-intentsreject) (send its `marker` and `createdAt`). `items.links`: the row of [`GET /api/links`](#get-apilinks) (the same whitelist) plus `failedJobs` and `jobs`; unlike that list, `integrationName` is filled in for a rule whose row cannot be parsed. A job is `{ id, type, attempts, maxAttempts, lastError, updatedAt (SQLite UTC text, YYYY-MM-DD HH:MM:SS), integrationId, integrationName (null when the rule is gone), direction, jiraKey, freshTicketId, jiraUrl, freshUrl, retryable, note }`; the entity ids are read from the payload on the server and the payload is never returned. `jiraUrl` and `freshUrl` are the browser URLs of `jiraKey` and `freshTicketId` through the rule's connections, built as in [`GET /api/queue`](#get-apiqueue). Every stored error (backup, polling, missing record, job) is redacted as in `GET /api/queue`. A record URL is null when the connection is missing or its credentials cannot be read (encrypted rows without the key), and for a job of a rule whose configuration cannot be parsed.
 
 **`retryable`** is true only for a `POLL_SYNC` job of an existing rule whose pair is neither `NEEDS_REVIEW` nor `MISSING_REMOTE`; the dashboard offers Retry only then. Otherwise `note` says why: "A manual push is not replayed from the Inbox; push the pair again from its row" (`MANUAL_SYNC`), "A resync is not replayed from the Inbox; the next sweep or a new resync runs the pair again" (`RESYNC_LINK`), "Only scheduled sync jobs can be retried here" (another type), "The rule of this job no longer exists", "The rule of this job has invalid configuration; restore or delete the rule first" (its row cannot be parsed; the job's `integrationName` is still filled in), "Resume the pair instead; a retry fails while it needs review", "Push, retire or unlink the pair instead; a retry fails while a record is missing". [`POST /api/queue/:id/retry`](#post-apiqueueidretry) itself does not check this flag.
 
@@ -1370,7 +1374,7 @@ Pauses or resumes sync for maintenance. Rules keep their `enabled` flag. The sta
 - **Held:** polling starts no pass (a running direction stops at its next page without completing, so its checkpoint stays), the queue worker claims no job (waiting jobs use no attempt) and historical migrations wait before their next page or item. These background loops write nothing to Jira or Freshworks until the resume, except work that was already running when the pause started: a queue job finishes, and so does a migration item whose sync had begun (fields, comments, attachments, sub-tasks).
 - **Queued:** manual pushes, resyncs, retries, `POST /api/sync/manual`, creation-intent resolutions and rejections and the initial sync of a manual link are accepted; their jobs wait in the queue until the resume. A rejection's marker search still reads the target provider inside the request.
 - **Refused with 409:** `POST /api/migration/start` (a dry run is allowed), Poll Now (`POST /api/integrations/:id/poll`) and a manual link with pairing artifacts (`POST /api/integrations/:id/links` with `pairingArtifacts` true, the default), whose ID fields, remote link and pairing comment and note would be written to Jira and Freshworks inside the request. A manual link with `pairingArtifacts: false` only reads both records and is accepted.
-- **Not held:** read-only requests (connection tests, metadata including the Jira create screen, JQL tests, rule previews of saved rules and of drafts, routing checks, dry runs, the record reads of a manual link without artifacts or of retiring a pair) still call the providers.
+- **Not held:** read-only requests (a settings check asked with `POST /api/integrations/:id/metadata-check`, connection tests, metadata including the Jira create screen, JQL tests, rule previews of saved rules and of drafts, routing checks, dry runs, the record reads of a manual link without artifacts or of retiring a pair) still call the providers.
 
 - **Method**: `POST`
 - **Path**: `/api/settings/maintenance`
@@ -2208,6 +2212,69 @@ The checks run in this order. When only one of two directions is rate limited th
 
 ```bash
 curl -H "Authorization: Bearer $MANAGEMENT_API_TOKEN" -X POST http://localhost:3000/api/integrations/7f8b9c1d-2e3a-4b5c-6d7e-8f9a0b1c2d3e/poll
+```
+
+---
+
+### GET /api/integrations/:id/metadata-check
+
+The stored result of the last settings check of a rule: the comparison of its settings with the current Jira and Freshworks metadata ([Project Pitfalls §53](project-pitfalls.md#53-a-settings-check-reports-only-what-a-catalogue-proved)). The dashboard shows it in the **Check settings** dialog. The route makes no provider call.
+
+- **200 OK**:
+
+```json
+{
+  "check": {
+    "checkedAt": "2026-12-24T09:15:00.000Z",
+    "requests": 9,
+    "catalogues": [
+      { "catalogue": "jiraProject", "title": "Jira project and issue types", "status": "CHECKED", "reason": null, "readAt": "2026-12-24T09:15:00.000Z" },
+      { "catalogue": "jiraStatuses", "title": "Jira workflow statuses", "status": "CHECKED", "reason": null, "readAt": "2026-12-24T09:15:00.000Z" },
+      { "catalogue": "freshAgents", "title": "Freshworks agents", "status": "NOT_CHECKED", "reason": "Access was refused (HTTP 403).", "readAt": null }
+    ],
+    "findings": [
+      { "catalogue": "jiraStatuses", "setting": "Status row 3 (Waiting ⟷ 6)", "message": "Project ITSM has no status \"Waiting\".",
+        "action": "Choose a status of the project, or remove the setting", "stage": "statuses" }
+    ]
+  },
+  "current": true,
+  "running": false
+}
+```
+
+- `check` is `null` when the rule was never checked.
+- `current` is `false` when the rule or one of its connections changed after `check` (and when `check` is `null`). Health and the Inbox then ignore the result.
+- `running` is `true` while a check of the rule runs.
+- `requests` is the number of provider requests the check sent (at most 60).
+- `catalogues` lists only the lists the rule uses. `status` is `CHECKED`, `PARTIAL` (read, but some settings could not be confirmed, see `reason`) or `NOT_CHECKED` (not read, which proves nothing). `readAt` is when the list was last read; for a `NOT_CHECKED` list it is the time of an earlier read whose findings are kept, or `null`.
+- `findings` are settings that name something Jira or Freshworks no longer has. `stage` is the rule editor stage that holds the setting: `general`, `features`, `filters`, `statuses`, `priorities` or `fields`.
+
+| Status | When | Body |
+|---|---|---|
+| `404` | Unknown integration | `{ "error": "Integration not found" }` |
+
+---
+
+### POST /api/integrations/:id/metadata-check
+
+**Check now**: runs the settings check of one rule and stores its result. It only reads Jira and Freshworks. It runs also for a disabled rule, outside the operating schedule and while sync is paused for maintenance. It is recorded in the admin audit log as `integration.metadata_check`.
+
+- **Request body**: None.
+- **200 OK**: the same shape as the `GET` route. A list that could not be read (401, 403, 429, timeout and so on) is part of this answer, not an error status. A rate-limited site is not asked, and its lists are `NOT_CHECKED`.
+
+| Status | When | Body |
+|---|---|---|
+| `404` | Unknown integration | `{ "error": "Integration not found" }` |
+| `409` | A check of this rule is already running | `{ "error": "A settings check of this rule is already running" }` |
+| `409` | A check of another rule reads the same connection | `{ "error": "A settings check of another rule reads the same connection; try again when it has ended" }` |
+| `409` | The rule or a connection changed during the check; nothing is stored | `{ "error": "The rule or a connection changed during the check; run it again" }` |
+| `409` | The rule has no Jira or no Freshworks connection | `{ "error": "The rule needs a Jira and a Freshworks connection" }` |
+| `409` | The rule or a connection cannot be read | The fixed reason, never the stored text |
+
+The server also checks rules on its own: every minute at most one rule that is due, enabled, connected, inside its operating schedule and not rate limited, and none while sync is paused. A rule is due when it was never checked, when it or a connection changed, 24 hours after its last check, or 1 hour after a check that a rate limit, outage or missing answer left incomplete.
+
+```bash
+curl -H "Authorization: Bearer $MANAGEMENT_API_TOKEN" -X POST http://localhost:3000/api/integrations/7f8b9c1d-2e3a-4b5c-6d7e-8f9a0b1c2d3e/metadata-check
 ```
 
 ---
@@ -3482,7 +3549,7 @@ The admin audit log: who changed what through the management API or the dashboar
 
 **Actor.** `session:<first 8 hex characters of the session's token hash>` for a dashboard session (the hash SQLite stores, never any part of the cookie; one value per login), `management-token` for a bearer request (every bearer client shares the one token), or `insecure-local` (`ALLOW_INSECURE_LOCAL=true`). Rule [revisions](#get-apiintegrationsidrevisions) record the same string. `ipAddress` is the client address as the server saw it (`req.ip`, which follows `TRUST_PROXY`): informative, not proof.
 
-**Action and resource.** Each mutation route has a stable dotted action (the table `AUDITED_ROUTES` in [`src/services/http/adminAudit.ts`](../src/services/http/adminAudit.ts)): `session.login`, `session.logout`, `connection.create` / `.update` / `.delete`, `settings.notifications.update`, `settings.retention.update`, `settings.maintenance.update`, `settings.backup.update`, `backup.create`, `notification.create` / `.update` / `.delete` / `.discard`, `integration.save`, `integration.delete`, `integration.rollback`, `integration.import`, `integration.import_external`, `integration.apply`, `integration.organize`, `rule_folder.create` / `.rename` / `.delete`, `integration.resync`, `integration.poll`, `creation_intent.resolve` / `.reject`, `link.create`, `link.unlink`, `link.resync`, `link.retire`, `link.reconcile`, `ignored_record.delete`, `migration.start` / `.cancel` / `.delete` / `.clear`, `sync.manual`, `queue.retry`, `queue.retry_all`, `queue.dismiss`, `queue.dismiss_failed`. `resourceType` is `session`, `connection`, `settings`, `backup`, `notification`, `integration` (also for the link, creation-intent and ignored-record routes and a manual sync, with the rule's id), `rule_folder`, `migration` or `queue_job`. `resourceId` is the `:id` of the path; a create sets the id it generated (connection, notification, migration task, backup name, the rule of a save), an import or an apply sets none.
+**Action and resource.** Each mutation route has a stable dotted action (the table `AUDITED_ROUTES` in [`src/services/http/adminAudit.ts`](../src/services/http/adminAudit.ts)): `session.login`, `session.logout`, `connection.create` / `.update` / `.delete`, `settings.notifications.update`, `settings.retention.update`, `settings.maintenance.update`, `settings.backup.update`, `backup.create`, `notification.create` / `.update` / `.delete` / `.discard`, `integration.save`, `integration.delete`, `integration.rollback`, `integration.import`, `integration.import_external`, `integration.apply`, `integration.organize`, `rule_folder.create` / `.rename` / `.delete`, `integration.resync`, `integration.poll`, `integration.metadata_check`, `creation_intent.resolve` / `.reject`, `link.create`, `link.unlink`, `link.resync`, `link.retire`, `link.reconcile`, `ignored_record.delete`, `migration.start` / `.cancel` / `.delete` / `.clear`, `sync.manual`, `queue.retry`, `queue.retry_all`, `queue.dismiss`, `queue.dismiss_failed`. `resourceType` is `session`, `connection`, `settings`, `backup`, `notification`, `integration` (also for the link, creation-intent and ignored-record routes and a manual sync, with the rule's id), `rule_folder`, `migration` or `queue_job`. `resourceId` is the `:id` of the path; a create sets the id it generated (connection, notification, migration task, backup name, the rule of a save), an import or an apply sets none.
 
 **Summary.** `summary` holds allowlisted details, never the request body and never a secret: the other path parameters (`linkId`, `recordId`, `version`), and per route for example a connection's `name`, `type`, `site` (Jira `baseUrl` or Freshworks `domain`) and `apiToken` / `apiKey` as `set`, `replaced` or `kept`; a notification's `name`, `channel`, `enabled`, `integrationIds`, `includeSystemAlerts` and `webhookUrl`, `apiKey`, `signingSecret` as `set`, `replaced`, `kept` or `cleared`, taken from what the write stored compared with the destination before (so a secret the channel ignores or drops is never `set` or `kept`, and a refused write reports none), also for the first destination written by `POST /api/settings/notifications`; a rule save's `name`, `revision` (the version it recorded), `kind` and `changed` (labels of the changed settings), or `unchanged: true` with the current version; a rule save's `organizationChanged` (`Folder`, `Rule tags`) when its `organization` field changed them; an organize request's `changed` (labels) or `unchanged: true`; a folder's `name`, `previousName` (rename) and `rulesMoved` (delete); a rollback's `restoredVersion`; an import's `count` and `integrationIds`; an apply's `count`, `create`, `update` and `unchanged`, with `integrationIds` (the rules it saved) or `refused` (the slugs of the rules it refused); the setting values of retention, maintenance and backup settings; a manual sync's `jobId`, `jiraKey` and `freshTicketId`; a link reconcile's `taskId` and `since` (the window start). A summary can carry details set before the handler refused the request. `null` when there are none.
 
@@ -3982,6 +4049,8 @@ curl -H "Authorization: Bearer $MANAGEMENT_API_TOKEN" -X POST http://localhost:3
 | `POST` | `/api/integrations` | Create/update integration rule; records a revision when the rule changes (`409` when it would enable a rule whose link reconcile is running) | `Partial<IntegrationRule>` and optional `changeNote` | `{ success: true, integration }` |
 | `POST` | `/api/integrations/:id/resync` | Queue a `RESYNC_LINK` job (`RESYNC` tier) per linked record (`202`) | None | `{ success: true, total, queued, alreadyQueued }` |
 | `POST` | `/api/integrations/:id/poll` | Poll Now: poll the rule on the scheduler's next look (`202`; `409` paused, disabled, no connections or one that cannot be read, outside hours or rate limited; `503` polling not running) | None | `{ success: true, coalesced, running, directions }` |
+| `GET` | `/api/integrations/:id/metadata-check` | The stored result of the rule's settings check; no provider call | None | `{ check, current, running }` |
+| `POST` | `/api/integrations/:id/metadata-check` | Check now: compare the rule with the provider metadata, read-only (`404`; `409` already running, connection in use by another check, changed meanwhile, no connections or unreadable) | None | `{ check, current, running }` |
 | `POST` | `/api/integrations/:id/preview` | Read-only rule dry-run on one Jira issue or Freshworks ticket (409 when a connection cannot be read) | `{ jiraKey }` or `{ freshTicketId }` | `{ integrationId, direction, source, action, reasons, target?, fields, errors, notPreviewed }` |
 | `POST` | `/api/integrations/preview-draft` | The same dry-run on an unsaved rule (normalised like a save, never saved) | `{ rule, jiraKey }` or `{ rule, freshTicketId }` | Same as `/:id/preview`; `integrationId` null for a rule not saved yet |
 | `POST` | `/api/integrations/routing-check` | Read-only check of one record against every rule on its site, optionally with an unsaved rule | `{ connectionId, jiraKey \| freshTicketId, rule? }` | `{ record, holders, overlap, maintenancePaused, rules }` |

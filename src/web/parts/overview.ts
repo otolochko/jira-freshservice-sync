@@ -4,7 +4,7 @@ import { isWithinSchedule } from '../../services/sync/scheduleHelper.js';
 import { plural } from './confirm.js';
 
 const attentionLabels: Record<InboxGroup, string> = {
-  system: 'service issue', rules: 'blocked rule', polling: 'polling issue',
+  system: 'service issue', rules: 'blocked rule', metadata: 'outdated rule', polling: 'polling issue',
   intents: 'uncertain creation', links: 'affected pair', jobs: 'failed job'
 };
 
