@@ -65,6 +65,8 @@ export function queuePart(api: ApiClient) {
     openQueuePage(): void {
       this.queueRule = this.queueOpenRule;
       this.queueOpenRule = '';
+      // The rule can be newer than the loaded list, and the filter would call it "Deleted rule".
+      if (this.queueRule) void this.fetchIntegrations();
       this.queueTier = '';
       this.queueHold = '';
       this.queueOffset = 0;

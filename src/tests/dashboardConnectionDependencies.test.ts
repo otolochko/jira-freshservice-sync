@@ -211,6 +211,24 @@ test('an answer updates the Used by line and the counts behind the rule state; a
   assert.equal(d.app.dependencyRuleState(rules()[0]), 'Failed jobs', 'the state agrees with the count beside it');
 });
 
+test('a queue link of a rule created after the page was loaded names it in the rule filter', async () => {
+  const d = dashboard();
+  const created = { id: 'r7', name: 'Created meanwhile', enabled: true, direction: 'BIDIRECTIONAL' };
+  d.context.apiRequest = async (url: string) => {
+    d.requests.push({ url, method: 'GET' });
+    return answer(url === '/api/integrations' ? { integrations: [created], summary: {}, invalid: [] } : { jobs: [], total: 0, hours: [] });
+  };
+  const label = () => d.app.queueRuleOptions().find((option: { id: string }) => option.id === 'r7')?.name;
+  d.app.openQueueForRule('r7', 'PENDING');
+  d.app.openQueuePage();
+  await flush();
+  assert.equal(label(), 'Created meanwhile', 'not "Deleted rule"');
+  d.requests.length = 0;
+  d.app.openQueuePage();
+  await flush();
+  assert.equal(d.requests.some(r => r.url === '/api/integrations'), false, 'a plain visit needs no rule list');
+});
+
 test('a re-read connection list reloads what is open and closes the rows of deleted connections', async () => {
   const d = dashboard([connection(), connection({ id: 'c-2' }), connection({ id: 'c-3' })]);
   d.app.tab = 'connections';
