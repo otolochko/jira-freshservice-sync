@@ -25,7 +25,7 @@ export async function answerFrom(world: World, path: string, params: Record<stri
 export const hang: Answer = (_params, _path, signal) => new Promise((_resolve, reject) => {
   // Neither a pending promise nor the timer of AbortSignal.timeout keeps the process alive.
   const alive = setTimeout(() => {}, 5000);
-  signal!.addEventListener('abort', () => { clearTimeout(alive); reject(new Error('aborted')); }, { once: true });
+  signal!.addEventListener('abort', () => { clearTimeout(alive); reject(Object.assign(new Error('canceled'), { code: 'ERR_CANCELED' })); }, { once: true });
 });
 
 export function jiraWorld(): World {
@@ -34,9 +34,11 @@ export function jiraWorld(): World {
     [PROJECT]: { key: 'PROJ', issueTypes: [{ id: '1', name: 'Task' }, { id: '2', name: 'Bug' }, { id: '3', name: 'Sub-task' }] },
     [`${PROJECT}/statuses`]: [{ name: 'Task', statuses: [{ name: 'Open' }, { name: 'Done' }] }, { name: 'Bug', statuses: [{ name: 'Triage' }] }],
     '/rest/api/3/field': [{ id: 'summary' }, { id: 'customfield_100' }],
-    [CREATE_SCREEN]: { total: 1, fields: [{ fieldId: 'customfield_100', name: 'Severity', schema: { type: 'option' },
-      allowedValues: [{ id: '1', value: 'Low' }, { id: '2', value: 'Retired', disabled: true }] }] },
-    '/rest/api/3/priority': [{ id: '3', name: 'High' }],
+    [CREATE_SCREEN]: { total: 2, fields: [{ fieldId: 'customfield_100', name: 'Severity', schema: { type: 'option' },
+      allowedValues: [{ id: '1', value: 'Low' }, { id: '2', value: 'Retired', disabled: true }] },
+    { fieldId: 'priority', name: 'Priority', schema: { type: 'priority' }, allowedValues: [{ id: '3', name: 'High' }] }] },
+    // The priorities of the site; the create screen has those of the project.
+    '/rest/api/3/priority': [{ id: '3', name: 'High' }, { id: '5', name: 'Trivial' }],
     '/rest/api/3/user/bulk': { values: [{ accountId: 'u1', active: true }] }
   };
 }

@@ -9,6 +9,7 @@ import { classifyFreshField, findPreferredFieldMapping, freshTargetField, jiraTa
 import { shapeJiraFieldValue, type JiraFieldMeta } from '../sync/jiraFieldShaping.js';
 import { extractFilterConditions } from '../sync/triggerFilters.js';
 import { resolveFreshValueToJiraAccount } from '../sync/userMapping.js';
+import { gotNoAnswer } from './connectionDiagnostics.js';
 
 /**
  * Compares a saved rule with the current Jira and Freshworks metadata (JFSHD-161, Project Pitfalls §53): read-only, only
@@ -71,7 +72,10 @@ function notRead(error: unknown): NotRead {
   if (status !== null && [404, 405, 410, 501].includes(status)) return new NotRead(`The site has no such operation (HTTP ${status}).`, false, status);
   if (status !== null && (status >= 500 || status === 408)) return new NotRead(`The provider answered with a temporary error (HTTP ${status}).`, true, status);
   if (status !== null) return new NotRead(`Unexpected answer (HTTP ${status}).`, false, status);
-  return new NotRead('The provider did not answer in time, or the network failed.', true);
+  if (gotNoAnswer(error)) return new NotRead('The provider did not answer in time, or the network failed.', true);
+  // The size limit of diagnosticRead; axios tells it only by the text of its error.
+  if (error instanceof Error && error.message.startsWith('maxContentLength size of')) return new NotRead('The answer is too large for a check, so this list was not read.');
+  return new NotRead('The request failed with an unexpected error.');
 }
 
 /** The requests of one check: both sites share the limit and the deadline. */
@@ -160,7 +164,7 @@ class RuleSettings {
   readonly statuses: Array<Setting & { moves: boolean }> = [];
   readonly jiraFields: Setting[] = [];
   readonly jiraOptions: Array<Setting & { field: string; written: boolean }> = [];
-  readonly priorities: Setting[] = [];
+  readonly priorities: Array<Setting & { written: boolean }> = [];
   readonly jiraUsers: Setting[] = [];
   readonly freshFields: Setting[] = [];
   readonly freshStatuses: Setting<number>[] = [];
@@ -256,7 +260,7 @@ class RuleSettings {
       const read = reads[index] && !rows.some((other, at) => at < index && reads[at] && lower(other.jiraPriority) === lower(row.jiraPriority));
       const written = writes[index] && !rows.some((other, at) => at < index && writes[at] && Number(other.freshPriority) === Number(row.freshPriority));
       if ((read || written) && !blank(row.jiraPriority)) {
-        this.priorities.push({ value: row.jiraPriority, setting: `Priority row ${index + 1} (${row.jiraPriority} ⟷ ${row.freshPriority})`, stage: 'priorities' });
+        this.priorities.push({ value: row.jiraPriority, setting: `Priority row ${index + 1} (${row.jiraPriority} ⟷ ${row.freshPriority})`, stage: 'priorities', written });
       }
     });
   }
@@ -334,7 +338,7 @@ class RuleSettings {
       if (written || property === 'name') this.statuses.push({ value: jiraMappedStatus(value) ?? value, ...at, moves: written });
     } else if (field === 'priority') {
       const priority = jiraMappedPriority(value);
-      if (priority && (written || property === 'name' || property === 'id')) this.priorities.push({ value: 'id' in priority ? priority.id : priority.name, ...at });
+      if (priority && (written || property === 'name' || property === 'id')) this.priorities.push({ value: 'id' in priority ? priority.id : priority.name, ...at, written });
     } else if (field === 'assignee') {
       const accountId = resolveFreshValueToJiraAccount(value, this.rule) ?? jiraMappedAssignee(value)?.accountId;
       if (written && accountId) this.jiraUsers.push({ value: accountId, ...at });
@@ -474,10 +478,15 @@ async function compareJira(site: Site, rule: IntegrationRule, settings: RuleSett
       `Jira shows no field ${field.value}: it was deleted, or no project the account can browse uses it.`, 'Choose another Jira field, or remove the setting')) };
   });
 
-  await examine('jiraOptions', settings.jiraOptions.length > 0, async () => {
+  let screen: ReturnType<typeof readCreateScreen> | undefined;
+  const createScreen = (): ReturnType<typeof readCreateScreen> => {
     const type = typesOrStop().find(item => lower(item.name) === lower(rule.jiraIssueType));
     if (!type) throw new NotRead(`Project ${key} has no issue type ${quoted(rule.jiraIssueType)}.`);
-    const { fields, complete } = await readCreateScreen(site, `/rest/api/3/issue/createmeta/${encodeURIComponent(key)}/issuetypes/${encodeURIComponent(String(type.id))}`);
+    return screen ??= readCreateScreen(site, `/rest/api/3/issue/createmeta/${encodeURIComponent(key)}/issuetypes/${encodeURIComponent(String(type.id))}`);
+  };
+
+  await examine('jiraOptions', settings.jiraOptions.length > 0, async () => {
+    const { fields, complete } = await createScreen();
     const open = new Set<string>();
     const found = settings.jiraOptions.flatMap(option => {
       const meta = fields.get(option.field.toLowerCase());
@@ -494,9 +503,21 @@ async function compareJira(site: Site, rule: IntegrationRule, settings: RuleSett
   await examine('jiraPriorities', settings.priorities.length > 0, async () => {
     const list = recordsOf(await site.read('/rest/api/3/priority'));
     if (!list.length) throw new NotRead(EMPTY);
-    const known = new Set([...names(list), ...names(list, 'id')]);
-    return { findings: settings.priorities.filter(priority => !known.has(lower(priority.value))).map(priority =>
-      finding('jiraPriorities', priority, `Jira has no priority ${quoted(priority.value)}.`, 'Choose another priority, or remove the row')) };
+    const known = (priorities: Array<Record<string, unknown>>) => new Set([...names(priorities), ...names(priorities, 'id')]);
+    const onSite = known(list);
+    const written = settings.priorities.some(priority => priority.written && onSite.has(lower(priority.value)));
+    // The priority scheme of the project limits what can be written; the site list ignores it. The create screen shows it
+    // with the rights the sync has, while /priority/search needs a scope that a scoped API token may lack.
+    const offered = written ? (await createScreen()).fields.get('priority')?.allowedValues : undefined;
+    const inProject = offered?.length ? known(recordsOf(offered)) : null;
+    return {
+      findings: settings.priorities.flatMap(priority => {
+        const problem = !onSite.has(lower(priority.value)) ? `Jira has no priority ${quoted(priority.value)}.`
+          : priority.written && inProject && !inProject.has(lower(priority.value)) ? `Project ${key} does not offer the priority ${quoted(priority.value)} for ${rule.jiraIssueType}.` : null;
+        return problem ? [finding('jiraPriorities', priority, problem, 'Choose another priority, or remove the row')] : [];
+      }),
+      partial: written && !inProject ? `No priorities were found on the create screen of ${rule.jiraIssueType}, so whether project ${key} offers them was not checked.` : null
+    };
   });
 
   await examine('jiraUsers', settings.jiraUsers.length > 0, async () => {

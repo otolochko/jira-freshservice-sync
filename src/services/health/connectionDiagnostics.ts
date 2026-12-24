@@ -69,6 +69,9 @@ const AFTER_PAUSE = 'Check again after the pause ends';
 const NO_WRITE_READ = 'Freshworks has no read that shows the write rights of an agent.';
 /** No answer arrived: these codes, besides those classifySyncError calls a network error. ERR_CANCELED is the run's own deadline. */
 const NO_ANSWER = new Set(['EHOSTUNREACH', 'ENETUNREACH', 'EHOSTDOWN', 'ENETDOWN', 'ERR_CANCELED']);
+/** Whether a request without an HTTP status failed because no answer arrived, which passes on its own. */
+export const gotNoAnswer = (error: unknown): boolean =>
+  classifySyncError(error).category === 'NETWORK_ERROR' || NO_ANSWER.has(String((error as { code?: unknown } | null)?.code));
 /** Connections whose run is in progress. */
 const running = new Set<string>();
 
@@ -220,7 +223,7 @@ class DiagnosticRun {
     if (httpStatus !== null && (httpStatus >= 500 || httpStatus === 408)) {
       return verdict('TEMPORARY', `The provider answered with a temporary error (HTTP ${httpStatus}).`, CHECK_LATER);
     }
-    if (httpStatus === null && (classified.category === 'NETWORK_ERROR' || NO_ANSWER.has(String((error as { code?: unknown } | null)?.code)))) {
+    if (httpStatus === null && gotNoAnswer(error)) {
       return verdict('TEMPORARY', 'The provider did not answer in time, or the network failed.', CHECK_LATER);
     }
     return verdict('UNEXPECTED', httpStatus === null ? 'The request failed with an unexpected error.' : `Unexpected answer (HTTP ${httpStatus}).`,

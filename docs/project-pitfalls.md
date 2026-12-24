@@ -4812,18 +4812,22 @@ docs/database.md (the trace file); behaviour: docs/sync-engine.md (Debug traces)
   paused. A rule is due again 24 hours after a check, or 1 hour after one that a rate limit, outage or missing answer
   left incomplete. **Check now** (`POST`) ignores the schedule, the pause and the on/off state.
 - **Rule:** a check sends at most 60 requests, one after another, and none after 120 seconds. A 429 goes through
-  `applyRateLimit` and ends the reads of that site only; so does an outage or a missing answer. A paused site is not
-  asked (§20). Two checks never read one connection at the same time (**Check now** answers 409).
+  `applyRateLimit` and ends the reads of that site only; so does an outage or a missing answer. Another failure without
+  an HTTP status, such as an answer over the 5 MB of `diagnosticRead`, leaves only its own list `NOT_CHECKED` and is not
+  temporary (`gotNoAnswer`, shared with the connection diagnostics). A paused site is not asked (§20). Two checks never
+  read one connection at the same time (**Check now** answers 409).
 - **Rule:** `RuleSettings` collects the settings as the engine uses them, in the directions the rule syncs: the first
   status or priority row of a name or code per direction, the first active field row into a field, the option row that
   `findValueMappingEntry` picks, the first user row of an agent (Freshworks → Jira) or of a Jira user (Jira →
   Freshworks), and nothing a field mapping replaces (status rows, priority rows, the fallback user). A change of these
   rules in the engine changes this module in the same change.
-- **Rule:** a value the engine writes must be usable (`shapeJiraFieldValue` for Jira options, an active user or agent, a
-  status of the issue type's workflow); a value it only reads must merely exist. A disabled option or a user who left is
-  no finding there.
+- **Rule:** a value the engine writes must be usable (`shapeJiraFieldValue` for Jira options, a priority of the
+  project's scheme, an active user or agent, a status of the issue type's workflow); a value it only reads must merely
+  exist. A disabled option or a user who left is no finding there.
   - **Why:** old records still hold it. The row `Retired → low` maps them, and removing it on the advice of a finding
     would send the raw text to a Freshworks dropdown; removing the row of a person who left would unassign their tickets.
+- **Rule:** the priorities of a project come from `allowedValues` of the create screen, not from `priority/search` with a
+  `projectId`: that one needs the scope `manage:jira-configuration`, so a scoped API token gets a 401 (seen 2026-12-24).
 - **Rule:** the Jira status of a creation-default row is checked only when the row also moves issues, and the advice is then
   to keep the row: without it new tickets get another Freshworks status.
 - **Rule:** a new rule option that names provider metadata must be added to `RuleSettings`.
@@ -4843,6 +4847,11 @@ docs/database.md (the trace file); behaviour: docs/sync-engine.md (Debug traces)
   - Whether a transition is reachable from an issue's current status is not checked: it needs an issue.
   - A status row that holds a transition name instead of a status is reported, although the engine accepts it.
   - Default values, `emptyFallback`, filter values and JQL are not checked. A JQL that fails shows as a polling error.
+  - Of a transition field (`jiraTransitionFields`) and a field on resolve or close (`freshResolveFields`) only the field is
+    checked, not the value it writes: an option removed there gives no finding.
+  - Priorities are compared with the project only when the create screen has the priority field; otherwise only with the
+    site, and the list is `PARTIAL`.
+  - A list over 5 MB is never read, so the Jira fields of a very large site stay `NOT_CHECKED`.
   - A newly required Jira field is not reported.
   - Jira field options are checked only for fields on the create screen.
   - Only Jira custom fields are checked as fields.

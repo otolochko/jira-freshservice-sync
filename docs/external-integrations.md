@@ -91,7 +91,7 @@ Authentication uses HTTP Basic Auth with an Atlassian account email address and 
 
 The connection diagnostics (`diagnosticRead()`, `diagnosticSearch()`; [`POST /api/connections/:id/diagnostics`](api-reference.md#post-apiconnectionsiddiagnostics)) read `myself`, `project`, `project/search`, `search/jql`, `project/{key}/statuses`, `field`, `priority`, `createmeta`, `user/assignable/search` and `GET /rest/api/3/mypermissions?projectKey=…&permissions=…`, one request each, ended after 10 seconds without data, at the 60-second deadline of the run or at 5 MiB.
 
-The settings check ([`POST /api/integrations/:id/metadata-check`](api-reference.md#post-apiintegrationsidmetadata-check)) also reads through `diagnosticRead()`: `myself`, the rule's project and its statuses, `field`, the create screen fields, `priority` and `user/bulk`, only those the rule needs after `myself`.
+The settings check ([`POST /api/integrations/:id/metadata-check`](api-reference.md#post-apiintegrationsidmetadata-check)) also reads through `diagnosticRead()`: `myself`, the rule's project and its statuses, `field`, the create screen fields (options, and the priorities the project offers), `priority` and `user/bulk`, only those the rule needs after `myself`.
 
 ---
 

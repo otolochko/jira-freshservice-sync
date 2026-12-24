@@ -1,8 +1,11 @@
 import test, { type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
+import http from 'node:http';
+import type { AddressInfo } from 'node:net';
 import { AppDatabase } from '../db/database.js';
 import { BackupService } from '../db/backup.js';
 import { RateLimitPause } from '../services/queue/rateLimitPause.js';
+import { JiraClient } from '../services/jira/jiraClient.js';
 import { buildHealthReport } from '../services/health/healthReport.js';
 import { inboxDetails } from '../services/health/inbox.js';
 import { compareRuleMetadata, MAX_PAGES, MAX_REQUESTS, metadataItems, type MetadataCheckDeps, type MetadataComparison } from '../services/health/metadataCheck.js';
@@ -140,6 +143,13 @@ const CASES: Case[] = [
       ['freshFields', 'fields', 'Field row 3 (summary ⟷ urgency), option "a" ⟷ "High (ID: 3)"']] },
   { name: 'a priority is gone', rule: { priorityMappings: [{ jiraPriority: 'Blocker', freshPriority: 4 }] },
     expected: [['jiraPriorities', 'priorities', 'Priority row 1 (Blocker ⟷ 4)']] },
+  { name: 'a written priority left the scheme of the project but not the site; an option only reads it',
+    rule: { priorityMappings: [{ jiraPriority: 'High', freshPriority: 3 }, { jiraPriority: 'Trivial', freshPriority: 1 }],
+      fieldMappings: [{ jiraField: 'priority', freshField: 'custom_fields.cf_severity', direction: 'JIRA_TO_FRESH', valueMapping: [option('Trivial', 'low')] }] },
+    expected: [['jiraPriorities', 'priorities', 'Priority row 2 (Trivial ⟷ 1)']] },
+  { name: 'a written priority option left the scheme of the project',
+    rule: { fieldMappings: [{ jiraField: 'priority', freshField: 'custom_fields.cf_severity', direction: 'FRESH_TO_JIRA', valueMapping: [option('5', 'low'), option('3', 'urgent')] }] },
+    expected: [['jiraPriorities', 'fields', 'Field row 1 (priority ⟷ custom_fields.cf_severity), option "5" ⟷ "low"']] },
   { name: 'a Jira user is deactivated or unknown', rule: { userSync: users(['u1', 7], ['u2', 8], ['u3', 9]), direction: 'FRESH_TO_JIRA' },
     change: jira => { jira['/rest/api/3/user/bulk'] = { values: [{ accountId: 'u1', active: true }, { accountId: 'u2', active: false }, null] }; },
     expected: [['jiraUsers', 'features', 'User mapping 2 (u2 ⟷ 8)'], ['jiraUsers', 'features', 'User mapping 3 (u3 ⟷ 9)']] },
@@ -298,6 +308,7 @@ const UNUSED_OR_READ: Array<{ name: string; rule: Partial<IntegrationRule>; plat
     { jiraField: 'summary', freshField: 'cf_note', direction: 'JIRA_TO_FRESH' }, { jiraField: 'customfield_999', freshField: 'custom_fields.cf_note', direction: 'JIRA_TO_FRESH' }] } },
   { name: 'a status row behind another row for the same Jira status', rule: { direction: 'JIRA_TO_FRESH', statusMappings: [{ jiraStatus: 'Open', freshStatus: 2 }, { jiraStatus: 'open', freshStatus: 9 }] } },
   { name: 'a priority row behind another row for the same code', rule: { direction: 'FRESH_TO_JIRA', priorityMappings: [{ jiraPriority: 'High', freshPriority: 3 }, { jiraPriority: 'Gone', freshPriority: 3 }] } },
+  { name: 'a priority outside the scheme of the project that is only read', rule: { direction: 'JIRA_TO_FRESH', priorityMappings: [{ jiraPriority: 'Trivial', freshPriority: 1 }] } },
   { name: 'an assignee option that is the e-mail of a mapped user', rule: { userSync: { autoMapByEmail: false, userMappings: [{ jiraAccountId: 'u1', freshUserId: 7, freshEmail: 'a@example.invalid' }] },
     fieldMappings: [{ jiraField: 'assignee', freshField: 'cf_severity', direction: 'FRESH_TO_JIRA', valueMapping: [option('a@example.invalid', 'low')] }] } },
   { name: 'a built-in ticket attribute written with custom_fields.', rule: { triggerFilters: { freshFilters: [{ field: 'custom_fields.due_by', operator: 'IS_EMPTY', value: '' }] } } },
@@ -434,6 +445,52 @@ test('an outage ends the reads of its site only, without pausing it', async t =>
   assert.deepEqual([states(result).jiraPriorities, states(result).jiraUsers, states(result).freshAgents, result.temporary], ['NOT_CHECKED', 'NOT_CHECKED', 'CHECKED', true]);
 });
 
+test('an answer over the size limit skips only its own list, and is not tried again within the hour', async t => {
+  const f = fixture(t);
+  const server = http.createServer((request, response) => {
+    const path = request.url!.split('?')[0]!;
+    response.writeHead(200, { 'Content-Type': 'application/json' });
+    response.end(JSON.stringify(path === '/rest/api/3/field' ? [{ id: 'x'.repeat(6 * 1024 * 1024) }] : f.jira[path]));
+  });
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => { server.closeAllConnections(); server.close(); });
+  // The real client: the limit and the text of its error are those of axios.
+  const jira = new JiraClient({ baseUrl: `http://127.0.0.1:${(server.address() as AddressInfo).port}`, email: 'e', apiToken: 't' });
+  const result = await f.compare(usedEverywhere, { syncEngine: { ...f.deps.syncEngine, jiraClientFor: () => jira } });
+  assert.deepEqual(result.catalogues.filter(state => state.status !== 'CHECKED').map(state => [state.catalogue, state.reason]),
+    [['jiraFields', 'The answer is too large for a check, so this list was not read.']]);
+  assert.deepEqual([result.findings, result.temporary], [[], false]);
+});
+
+test('a failure without an HTTP status: only a missing answer ends the reads of the site and is temporary', async t => {
+  for (const [code, temporary] of [['ECONNRESET', true], ['ECONNABORTED', true], ['EHOSTUNREACH', true], ['CERT_HAS_EXPIRED', false], [undefined, false]] as const) {
+    const f = fixture(t);
+    f.jira['/rest/api/3/field'] = Object.assign(new Error('SECRET-PROVIDER-TEXT'), { code });
+    const result = await f.compare(usedEverywhere);
+    assert.deepEqual([states(result).jiraFields, states(result).jiraUsers, result.temporary], ['NOT_CHECKED', temporary ? 'NOT_CHECKED' : 'CHECKED', temporary], code);
+    assert.match(stateOf(result, 'jiraFields').reason!, temporary ? /did not answer in time/ : /unexpected error/, code);
+  }
+});
+
+test('written priorities need the create screen: without the field only the site is compared, unread nothing is', async t => {
+  const f = fixture(t);
+  const rule: Partial<IntegrationRule> = { priorityMappings: [{ jiraPriority: 'Trivial', freshPriority: 1 }, { jiraPriority: 'Gone', freshPriority: 2 }] };
+  f.jira[CREATE_SCREEN] = { total: 1, fields: [{ fieldId: 'summary', schema: { type: 'string' } }] };
+  const open = await f.compare(rule);
+  assert.deepEqual(found(open), [['jiraPriorities', 'priorities', 'Priority row 2 (Gone ⟷ 2)']]);
+  assert.equal(stateOf(open, 'jiraPriorities').status, 'PARTIAL');
+  assert.match(stateOf(open, 'jiraPriorities').reason!, /create screen of Task/);
+  f.jira[CREATE_SCREEN] = httpError(403);
+  const unread = await f.compare(rule);
+  assert.deepEqual([unread.findings, stateOf(unread, 'jiraPriorities').status], [[], 'NOT_CHECKED']);
+});
+
+test('options and priorities share one read of the create screen', async t => {
+  const f = fixture(t);
+  await f.compare(usedEverywhere);
+  assert.equal(f.paths('jira').filter(path => path === CREATE_SCREEN).length, 1);
+});
+
 test('reasons never carry the provider text', async t => {
   for (const failure of [401, 403, 404, 418, 429, 500, null]) {
     const f = fixture(t);
@@ -490,6 +547,7 @@ test('a failed read keeps the earlier findings and their time; a complete read w
   }
   assert.equal(inbox(f).items[0]!.incomplete[0]!.catalogue, 'jiraPriorities');
   f.jira['/rest/api/3/priority'] = [{ id: '4', name: 'Blocker' }];
+  f.jira[CREATE_SCREEN] = { total: 1, fields: [{ fieldId: 'priority', allowedValues: [{ id: '4', name: 'Blocker' }] }] };
   f.advance(1000);
   const { check } = await service.check('rule-1');
   assert.deepEqual(check!.findings, []);
