@@ -3933,7 +3933,7 @@
     class="m-auto p-4 bg-transparent border-0 outline-none max-w-7xl w-full">
     
     <div 
-      class="bg-slate-900 border border-slate-700/80 rounded-lg max-w-7xl w-full shadow-2xl overflow-x-hidden overflow-y-auto custom-scroll flex flex-col max-h-[90vh]">
+      class="relative bg-slate-900 border border-slate-700/80 rounded-lg max-w-7xl w-full shadow-2xl overflow-x-hidden overflow-y-auto custom-scroll flex flex-col max-h-[90vh]">
       
       <!-- Wizard Modal Header -->
       <div class="p-6 border-b border-slate-800 flex items-center justify-between bg-slate-900/90">
@@ -3991,7 +3991,7 @@
       </div>
 
       <!-- Modal Body Content -->
-      <div class="p-6 overflow-y-auto flex-1 space-y-6">
+      <div class="relative p-6 overflow-y-auto flex-1 space-y-6">
         
         <!-- STEP 1: General & Direction -->
         <div x-show="wizardTab === 'general'" class="space-y-4">
@@ -5083,6 +5083,33 @@
           </div>
         </div>
 
+        <!-- STEPS 4-6: the table or the diagram of the shown stage -->
+        <div x-show="wizardMappingStage" x-cloak class="flex justify-end !mt-0">
+          <div role="radiogroup" aria-label="Mapping view" class="flex items-center bg-slate-900 p-1 rounded-md border border-slate-800 text-xs font-medium">
+            <button
+              type="button"
+              role="radio"
+              :aria-checked="wizardMappingView === 'table' ? 'true' : 'false'"
+              @click="wizardMappingView = 'table'"
+              :class="wizardMappingView === 'table' ? 'bg-slate-800 text-fg' : 'text-slate-400 hover:text-fg'"
+              class="px-3 py-1.5 rounded-lg transition-colors cursor-pointer">
+              Table
+            </button>
+            <button
+              type="button"
+              role="radio"
+              :aria-checked="wizardMappingView === 'diagram' ? 'true' : 'false'"
+              @click="wizardMappingView = 'diagram'"
+              :class="wizardMappingView === 'diagram' ? 'bg-slate-800 text-fg' : 'text-slate-400 hover:text-fg'"
+              class="px-3 py-1.5 rounded-lg transition-colors cursor-pointer">
+              Diagram
+            </button>
+          </div>
+        </div>
+
+        <!-- Start of the table view of steps 4-6 -->
+        <div x-show="wizardMappingStage && wizardMappingView === 'table'" class="!mt-3">
+
         <!-- STEP 4: Status Matrix -->
         <div x-show="wizardTab === 'statuses'" class="space-y-4">
           <div x-show="stageWarnings('statuses').length" x-cloak role="status" class="rounded-md border border-amber-500/30 bg-amber-500/10 px-4 py-3 text-xs text-amber-200">
@@ -5887,6 +5914,126 @@
 
               </div>
             </template>
+          </div>
+        </div>
+        </div>
+        <!-- End of the table view of steps 4-6 -->
+
+        <!-- The diagram view of steps 4-6 (JFSHD-183): it shows the draft and changes nothing -->
+        <div x-show="wizardMappingStage && wizardMappingView === 'diagram'" x-cloak class="!mt-3 space-y-3">
+          <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
+            <div>
+              <h3 class="text-xs font-semibold text-slate-400" x-text="wizardDiagramTitle"></h3>
+              <p class="text-[11px] text-slate-500" x-text="wizardMappingStage === 'fields' ? 'Pick a field on either side to see what the sync makes of it. Nothing is saved or sent.' : 'Pick a value on either side to see what the sync makes of it. Nothing is saved or sent.'"></p>
+              <p id="wizard-diagram-hidden-settings" x-show="wizardMappingStage === 'statuses'" class="text-[11px] text-slate-500">This stage has more settings in the Table view: Fields on resolve / close, Custom statuses counted as closed, Jira transition fields and Jira transition paths.</p>
+            </div>
+            <div class="flex items-center gap-2 text-xs font-medium self-start sm:self-auto">
+              <span id="wizard-diagram-event-label" class="text-slate-400">Show for</span>
+              <div role="radiogroup" aria-labelledby="wizard-diagram-event-label" class="flex items-center bg-slate-900 p-1 rounded-md border border-slate-800">
+                <button
+                  type="button"
+                  role="radio"
+                  :aria-checked="wizardDiagramEvent === 'update' ? 'true' : 'false'"
+                  @click="wizardDiagramEvent = 'update'"
+                  :class="wizardDiagramEvent === 'update' ? 'bg-slate-800 text-fg' : 'text-slate-400 hover:text-fg'"
+                  class="px-3 py-1.5 rounded-lg transition-colors cursor-pointer">
+                  On update
+                </button>
+                <button
+                  type="button"
+                  role="radio"
+                  :aria-checked="wizardDiagramEvent === 'create' ? 'true' : 'false'"
+                  @click="wizardDiagramEvent = 'create'"
+                  :class="wizardDiagramEvent === 'create' ? 'bg-slate-800 text-fg' : 'text-slate-400 hover:text-fg'"
+                  class="px-3 py-1.5 rounded-lg transition-colors cursor-pointer">
+                  On create
+                </button>
+              </div>
+            </div>
+          </div>
+
+          <ul class="flex flex-wrap items-center gap-x-4 gap-y-1 text-[11px] text-slate-400">
+            <li class="flex items-center gap-2">
+              <svg aria-hidden="true" class="h-3 w-8" viewBox="0 0 32 12"><g class="topology-edge"><path class="topology-edge-line" d="M 0 6 H 24"></path><path class="topology-edge-arrow" d="M 31 6 L 23 2 L 23 10 Z"></path></g></svg>
+              <span>Used</span>
+            </li>
+            <li class="flex items-center gap-2">
+              <svg aria-hidden="true" class="h-3 w-8" viewBox="0 0 32 12"><g class="topology-edge"><path class="topology-edge-line" d="M 0 6 H 23"></path><path class="topology-edge-arrow is-unused" d="M 31 6 L 23 2 L 23 10 Z"></path></g></svg>
+              <span>Allowed by the row, but not used</span>
+            </li>
+            <li class="flex items-center gap-2">
+              <svg aria-hidden="true" class="h-3 w-8" viewBox="0 0 32 12"><g class="topology-edge is-implied"><path class="topology-edge-line" d="M 0 6 H 24"></path><path class="topology-edge-arrow" d="M 31 6 L 23 2 L 23 10 Z"></path></g></svg>
+              <span>No row: built-in rule or default</span>
+            </li>
+          </ul>
+
+          <div class="grid grid-cols-1 gap-4 items-start lg:grid-cols-[auto_minmax(0,1fr)]">
+            <div class="min-w-0">
+              <div class="relative overflow-x-auto custom-scroll rounded-md border border-slate-800" role="group"
+                :aria-label="wizardDiagramTitle + '. Use the arrow keys to move between the connected boxes'" @keydown="onDiagramKey($event)" @focusin="onDiagramFocus($event)">
+                <div class="flex justify-between px-2 pt-2 text-xs font-semibold text-slate-400" :style="{ width: wizardDiagram.width + 'px' }">
+                  <span class="flex w-[232px] items-center gap-2 px-3">
+                    <i class="fa-brands fa-jira text-blue-400" aria-hidden="true"></i>
+                    <span>Jira</span>
+                  </span>
+                  <span class="flex w-[232px] items-center gap-2 px-3">
+                    <i class="icon-ticket text-orange-400" aria-hidden="true"></i>
+                    <span x-text="wizardFreshName"></span>
+                  </span>
+                </div>
+                <div class="relative" :style="{ width: wizardDiagram.width + 'px', height: wizardDiagram.height + 'px' }">
+                  <svg x-ref="mappingDiagramEdges" aria-hidden="true" class="topology-edges absolute inset-0" :width="wizardDiagram.width" :height="wizardDiagram.height"
+                    :view-box.camel="'0 0 ' + wizardDiagram.width + ' ' + wizardDiagram.height" x-effect="drawWizardDiagram()"></svg>
+                  <template x-for="node in wizardDiagram.nodes" :key="node.id">
+                    <div class="absolute" :style="topologyBoxStyle(node)">
+                      <button type="button" :id="diagramDomId(node.id)" :tabindex="node.tabStop ? 0 : -1" @click="selectDiagramNode(node.id, $event)"
+                        :aria-pressed="node.selected ? 'true' : 'false'" :aria-label="node.ariaLabel" :class="diagramNodeClass(node)"
+                        class="flex h-full w-full flex-col justify-center px-3 rounded-md border bg-card text-xs text-left cursor-pointer">
+                        <span class="truncate" :class="node.dimmed ? 'text-slate-400' : 'text-fg'" :title="node.label" x-text="node.label"></span>
+                        <span x-show="node.detail" class="truncate text-[11px] text-slate-400" :title="node.detail" x-text="node.detail"></span>
+                      </button>
+                    </div>
+                  </template>
+                </div>
+              </div>
+              <p class="sr-only" role="status" x-text="wizardDiagram.status"></p>
+            </div>
+
+            <!-- Beside the diagram it stays in view while a long column scrolls, with a scroll of its own when it is long too -->
+            <div x-ref="mappingDiagramDetails" class="relative min-w-0 space-y-3 lg:sticky lg:top-0 lg:max-h-[calc(90vh-18rem)] lg:overflow-y-auto custom-scroll">
+              <div role="region" aria-label="Selection details" class="flex flex-col gap-3 rounded-md border border-slate-800 p-3 text-xs">
+                <p x-show="!wizardDiagram.details.title" class="text-slate-400" x-text="(wizardMappingStage === 'fields' ? 'Select a field' : 'Select a value') + ' to see its mapping on create and on update.'"></p>
+                <h4 x-show="wizardDiagram.details.title" class="font-semibold text-fg break-words" x-text="wizardDiagram.details.title"></h4>
+                <p x-show="wizardDiagram.details.merge" class="flex gap-2 rounded-md border border-slate-700 bg-slate-950 px-3 py-2 text-slate-300">
+                  <i class="icon-info mt-0.5 shrink-0" aria-hidden="true"></i>
+                  <span class="min-w-0 break-words" x-text="wizardDiagram.details.merge"></span>
+                </p>
+                <template x-for="(section, s) in wizardDiagram.details.sections" :key="'diagram-section-' + s">
+                  <div class="space-y-1.5">
+                    <h5 class="font-medium text-slate-300 break-words" x-text="section.title"></h5>
+                    <p x-show="section.note" class="text-slate-400" x-text="section.note"></p>
+                    <template x-for="(group, g) in section.groups" :key="'diagram-group-' + g">
+                      <div class="space-y-1">
+                        <p class="text-[11px] text-slate-500" x-text="group.label"></p>
+                        <ul class="space-y-1.5">
+                          <template x-for="(item, n) in group.items" :key="'diagram-item-' + n">
+                            <li class="break-words">
+                              <span class="block" :class="item.used ? 'text-fg' : 'text-slate-400'" x-text="item.value"></span>
+                              <span x-show="item.how" class="block text-[11px] text-slate-400" x-text="item.how"></span>
+                              <button type="button" x-show="item.row" @click="openDiagramRow(item.row)" :aria-label="diagramRowLabel(item.row)"
+                                class="text-[11px] text-blue-400 hover:text-blue-300 underline underline-offset-2 cursor-pointer" x-text="item.row ? item.row.label : ''"></button>
+                            </li>
+                          </template>
+                        </ul>
+                      </div>
+                    </template>
+                  </div>
+                </template>
+              </div>
+              <template x-for="(note, i) in wizardDiagramNotes" :key="'diagram-note-' + i">
+                <p class="text-[11px] text-slate-500" x-text="note"></p>
+              </template>
+            </div>
           </div>
         </div>
 

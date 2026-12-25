@@ -1805,7 +1805,7 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
   sideways, although the table scrolled in its own box; the hidden words of **Check a record** and the captions of
   **History** gave the whole dialog an empty scroll range below its end.
 - **Check:** `src/tests/browser/dashboardSmoke.test.ts` (the **Failed** view at 1280, 768 and 390 px, the record check),
-  `src/tests/dashboardBindings.test.ts` (the scrolling body of every dialog but the rule editor).
+  `src/tests/dashboardBindings.test.ts` (the scrolling body of every dialog).
 - **Rule:** the rule editor closes only through `requestCloseWizard(after?)`: the backdrop, the X button, Cancel,
   "Open connections" (which switches tab in `after`) and Esc (`@cancel.prevent`). Only a successful save sets
   `wizardOpen` false directly (and clears `wizardBaseline`). The baseline is `wizardSnapshot()`, taken at the end of
@@ -2138,7 +2138,7 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
 ## 21. Jira's issue key has two field ids
 
 - **Rule:** every check for "this mapping's Jira field is the issue key" goes through `isJiraIssueKeyField`
-  (`src/services/sync/fieldMappers.ts`), which accepts `key` and `issuekey`, with or without a `fields.` prefix. The
+  (`src/services/sync/fieldMapping.ts`, re-exported by `fieldMappers.ts`), which accepts `key` and `issuekey`, with or without a `fields.` prefix. The
   value comes from `issue.key`, never from `issue.fields`. The key is read-only in Jira, so Freshworks to Jira
   skips it. The custom/snapshot record stays keyed by the mapping's own `jiraField`. Trigger filters
   (`matchesCondition` in `src/services/sync/triggerFilters.ts`) read the key the same way.
@@ -2547,7 +2547,8 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
   `server` each start from `deps`. `css` copies `tailwind.config.cjs`, `public` and `src/web` (the Tailwind `content`
   paths); `web` copies `scripts/build-web.mjs`, `src/types`, `src/services/sync/scheduleHelper.ts` (the operating
   schedule check the rule editor's preview imports, §37), `src/services/sync/fieldMapping.ts` (the field
-  classification the editor's warnings import, §43), `src/services/sync/contentVisibility.ts` (the visibility rules the
+  classification the editor's warnings import, §43), `src/services/sync/statusPriorityRules.ts` (the status and priority
+  decisions the mapping diagram imports, §55), `src/services/sync/contentVisibility.ts` (the visibility rules the
   data visibility report imports, §4), `src/services/config/ruleOrganization.ts` (the folder and tag
   normalization the Sync rules page imports, §47), `src/services/queue/errorCategory.ts` (the error category of the
   diagnostic summary, §54) and `src/web`; `server` copies the tsconfigs and the src
@@ -3009,8 +3010,8 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
 ## 32. Rule editor warnings mirror runtime rules
 
 - **Rule:** the rule editor's pre-save warnings come from one pure function, `collectWizardWarnings`
-  (`src/web/wizardWarnings.ts`, JFSHD-120), shown at the top of the Features, Statuses, Priorities and Fields stages and
-  in the summary behind the footer's counter (JFSHD-174). They only inform: Save is never blocked or confirmed. Each check restates a runtime rule, so a change to
+  (`src/web/wizardWarnings.ts`, JFSHD-120), shown at the top of the Features, Statuses, Priorities and Fields stages
+  (the last three in their Table view, §55) and in the summary behind the footer's counter (JFSHD-174). They only inform: Save is never blocked or confirmed. Each check restates a runtime rule, so a change to
   that rule updates the module in the same change:
   - **Field types** (§9, `shapeJiraFieldValue` in `jiraFieldShaping.ts`): a mapping that writes Freshworks → Jira (rule
     and mapping not Jira → Freshworks only, not off on both create and update) into a Jira field the engine writes only in
@@ -3041,7 +3042,7 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
     the used one changes `mappingSignatures`, so the pair gets the used value again, over an agent's edit too (unless
     Freshworks wins the conflict), and the message says so. Check: the last two tests of `oneWayMappingClaims.test.ts`.
     Freshworks → Jira rows into one Jira field follow the same runtime rule and are not reported.
-  - **Status and priority rows** (`statusPriorityMapping.ts`, the first matching row wins): a row is reported only when
+  - **Status and priority rows** (`statusPriorityRules.ts`, the first matching row wins): a row is reported only when
     every direction it takes part in that the rule syncs is shadowed by an earlier row (same Jira name for Jira →
     Freshworks, same `Number(code)` for Freshworks → Jira). Several Jira names for one Freshworks code is intended
     (auto-map emits it) and must not warn; the creation default row is never shadowed Jira → Freshworks.
@@ -3055,7 +3056,7 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
     `resolveFreshToJiraValues` in `ruleMapping.ts` only when `systemMapping('status')` finds no mapping): one warning
     that lists the statuses of the Freshworks connection that have no row with `Number(freshStatus)` equal to it in a
     direction other than Jira → Freshworks. Since JFSHD-214 an update leaves such a ticket status unchanged once the rule
-    has any Freshworks → Jira row (`hasStatusRowsFor`), so then 2–5 are listed too; without such rows only codes outside
+    has any Freshworks → Jira row (`hasStatusRowsFor`, `statusPriorityRules.ts`), so then 2–5 are listed too; without such rows only codes outside
     2–5 are listed, because the engine's To Do / In Progress / Done fallback still covers 2–5. It is not shown for a
     Jira → Freshworks rule, when a field mapping owns the Jira status (one into it that is not Jira → Freshworks, or the
     pair status ⟷ status in any direction), or while the connection's statuses are not loaded. A fallback added to the
@@ -3066,7 +3067,7 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
     creation default or a keyword status). It is shown only when the rule has Jira → Freshworks status rows, is not
     Freshworks → Jira only, no field mapping owns the Freshworks status (as for the creation-status note), and the
     issue type's statuses are loaded. A rule without such rows keeps the keyword guess and gets no warning. The two
-    status-without-a-row warnings and the runtime rule (`hasStatusRowsFor` in `statusPriorityMapping.ts`, §50) change together.
+    status-without-a-row warnings and the runtime rule (`hasStatusRowsFor` in `statusPriorityRules.ts`, §50) change together.
     The Freshworks warning reads "… leave the Jira status unchanged when a linked ticket moves into them: …" when the
     rule has Freshworks → Jira rows, and adds " (a Jira issue created from a ticket in 2–5 still gets To Do, In Progress or
     Done)" when 2–5 are listed, because only an update leaves 2–5 alone.
@@ -3180,8 +3181,8 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
   priorities that could not be read are no check: no warning depends on them.
 - **Check:** `src/tests/dashboardWizardDraft.test.ts` (unit cases for each check, including several Jira statuses for
   one code not warning; the create screen loaded once per key, late answers dropped; warnings never block or confirm the
-  save). Re-read the module against `fieldMappers.ts`, `ruleMapping.ts`, `freshToJira.ts` and
-  `statusPriorityMapping.ts` whenever one of them changes.
+  save). Re-read the module against `fieldMappers.ts`, `ruleMapping.ts`, `freshToJira.ts`,
+  `statusPriorityMapping.ts` and `statusPriorityRules.ts` whenever one of them changes.
 
 ## 33. Metadata catalogues are paged, capped and say when they are cut
 
@@ -4531,7 +4532,7 @@ docs/database.md (the trace file); behaviour: docs/sync-engine.md (Debug traces)
   fails the download.
 - **Rule (no trace there):** rule preview (§10), API routes (connection tests, catalogues, manual link, Poll Now,
   creation-intent resolution) and alerts never run inside a session; never open one there. Code the dashboard bundles
-  (`scheduleHelper.ts`, `fieldMapping.ts`, `contentVisibility.ts`, `ruleOrganization.ts`, `src/types`) never imports `traceContext.ts`
+  (`scheduleHelper.ts`, `fieldMapping.ts`, `statusPriorityRules.ts`, `contentVisibility.ts`, `ruleOrganization.ts`, `src/types`) never imports `traceContext.ts`
   (`node:async_hooks` breaks the web build and the image's `web` stage, §26).
 - **Rule (a separate file, never in a backup):** the store (`src/db/traceStore.ts`) is `<db base>.traces.db` next to
   the main database (`data/sync.traces.db`), mode 0600, opened by `server.ts` after the main database. It is not
@@ -4692,7 +4693,7 @@ docs/database.md (the trace file); behaviour: docs/sync-engine.md (Debug traces)
 
 ## 50. With status rows, an update leaves a status without its own row alone
 
-- **Rule:** `hasStatusRowsFor(rule, direction)` (`statusPriorityMapping.ts`) is true when the rule has any status row
+- **Rule:** `hasStatusRowsFor(rule, direction)` (`statusPriorityRules.ts`, re-exported by `statusPriorityMapping.ts`) is true when the rule has any status row
   whose direction is not the opposite one. When it is true, an **update** in that direction leaves a status without its
   own row unchanged: no Freshworks status write (Jira → Freshworks, no keyword guess) and no Jira transition
   (Freshworks → Jira, no To Do / In Progress / Done fallback). The other fields still sync. A direction without rows
@@ -4938,3 +4939,38 @@ docs/database.md (the trace file); behaviour: docs/sync-engine.md (Debug traces)
     (`linkReconciler.ts`), while `errorCategoryOf` and `errorHint` read the start of the text (§29).
   - An Inbox **By cause** group row has no button; the jobs it lists have one.
 - **Check:** `src/tests/dashboardDiagnosticSummary.test.ts` and `src/tests/browser/dashboardSmoke.test.ts`.
+
+## 55. The mapping diagram asks the engine's own decisions
+
+- **Rule:** the Table / Diagram view of the rule editor's status, priority and field mapping stages
+  (`src/web/mappingDiagram.ts`, JFSHD-183; part `src/web/parts/wizard/diagram.ts`) computes no mapping of its own. It
+  calls the `explain…` functions of `statusPriorityRules.ts` for statuses and priorities and
+  `findPreferredFieldMapping` (`fieldMapping.ts`) for field rows. A new reason for which the sync does not use a row is
+  added there, or to the diagram, in the same change.
+  - **Why:** a picture that disagrees with the engine is worse than the table alone.
+- **Rule:** `statusPriorityRules.ts` and `fieldMapping.ts` import only types and never `traceContext.ts` (Node-only):
+  the browser bundle includes them, and the `Dockerfile` web stage copies them (§26).
+- **Rule:** row numbers are those of the form, although rows that are not filled in are left out.
+- **Rule:** a filled arrowhead means the sync uses the row in that direction for the chosen event (create or update). A
+  hollow one means the row allows the direction but is not used (an earlier row comes first, the default for new tickets
+  wins, "Sync on create" or "Sync on update" is off, a field mapping owns the value). No arrowhead means the row or the
+  rule does not sync that way. A dashed line has no row: a built-in rule or the default for new tickets joins the two.
+- **Rule:** several values that become one are allowed and never worded or coloured as an error (§32).
+- **Rule:** the view reads the form only: no request, no save and no change of the form, so the editor stays without
+  unsaved changes. The `wizardDiagram` getter keeps the last diagram under the JSON of its inputs, because every binding
+  reads it; a new input goes into that object, or a change of it draws nothing.
+- **Why:** one selection read the getter about 20 times, and a build that looked the owner up per row and pair took
+  seconds with a hundred field rows.
+- **Rule:** the diagram replaces the whole Table view of its stage. The Status matrix stage holds more than the matrix
+  there (`Fields on resolve / close` and the sections after it), so the diagram names those sections; a new section of
+  the stage is added to that text (`wizard-diagram-hidden-settings`).
+- **Why:** settings that vanish without a word look as if the rule does not have them.
+- **Rule:** for statuses and priorities the lines without a row appear only for the selected value, so the diagram stays
+  readable; the built-in pairs of the field diagram are always drawn. Selecting never moves a node.
+- **Check:** `src/tests/mappingDiagram.test.ts` (parity with `ruleMapping.ts`, the field mappers and `previewRule`),
+  `src/tests/dashboardMappingDiagram.test.ts` and `src/tests/browser/dashboardSmoke.test.ts`.
+- **Known remainders:** the diagram shows the rows. It does not show the option values inside a field row (only their
+  number), a cross-reference field that on create replaces the value of a row into the same field
+  (`freshCustomFieldForIssueKey`, `jiraCustomFieldForTicketId`), the platform checks (ticket type on Freshservice, a
+  field the product lacks: the warnings and the preview show those), conflict policy, filters, held statuses
+  (`unsyncedStatus`, `pendingJiraTransition`) or whether Jira offers the transition (§30).

@@ -807,6 +807,62 @@ test('dashboard smoke without a token (ALLOW_INSECURE_LOCAL) over the seeded dat
     await expectClosed(wizard, 'rule editor');
   });
 
+  await smoke.step(t, 'mapping diagram: drawn from the status matrix, read by keyboard, leads to its row, also at 390 px', async () => {
+    const wizard = d.dialog('wizard-dialog');
+    const viewport = wizard.getByRole('group', { name: /^Status mapping diagram/ });
+    const details = wizard.getByRole('region', { name: 'Selection details' });
+    const node = viewport.getByRole('button', { name: /^Jira status Done/ });
+    const show = async (view: 'Table' | 'Diagram') => wizard.getByRole('radiogroup', { name: 'Mapping view' }).getByRole('radio', { name: view }).click();
+
+    await d.gotoTab('Sync rules', 'Hardware requests');
+    await main.locator('ul[aria-label="Integration rules"] > li').filter({ hasText: 'Service desk incidents' })
+      .getByRole('button', { name: exactName('Edit') }).click();
+    await expectOpen(wizard, 'rule editor');
+    await smoke.settle();
+    await wizard.locator('button').filter({ hasText: 'Status matrix' }).first().click();
+    await show('Diagram');
+    await until(async () => (await viewport.locator('svg path').count()) > 0, 'the lines of the diagram');
+
+    // Tab reaches the one node that is a tab stop; an arrow and Enter select the next one.
+    await wizard.getByRole('radio', { name: 'On create' }).focus();
+    await page.keyboard.press('Tab');
+    await page.keyboard.press('ArrowDown');
+    assert.ok(await node.evaluate(el => el === el.ownerDocument.activeElement), 'the arrow moved the focus to Done');
+    await page.keyboard.press('Enter');
+    assert.equal(await node.getAttribute('aria-pressed'), 'true');
+    await details.getByRole('heading', { name: 'Jira status Done' }).waitFor();
+    await details.getByText('Closed (5)').first().waitFor();
+
+    const link = details.getByRole('button', { name: 'Go to status row 2 in the table' }).first();
+    await link.focus();
+    await page.keyboard.press('Enter');
+    await until(() => wizard.locator('#wizard-status-row-1').evaluate(el => el === el.ownerDocument.activeElement), 'the focus on the row');
+
+    await page.setViewportSize({ width: 390, height: 844 });
+    try {
+      await show('Diagram');
+      await smoke.settle();
+      await details.getByRole('heading', { name: 'Jira status Done' }).waitFor();
+      // Only the box of the diagram scrolls sideways: nothing around it does.
+      assert.ok(await viewport.evaluate(el => el.scrollWidth > el.clientWidth), 'the diagram scrolls in its own box');
+      const overflow = await viewport.evaluate(el => {
+        const boxes = [];
+        for (let box = el.parentElement; box; box = box.parentElement) boxes.push(box);
+        return Math.max(...boxes.map(box => box.clientWidth ? box.scrollWidth - box.clientWidth : 0));
+      });
+      assert.ok(overflow <= 1, `the editor scrolls sideways by ${overflow}px at 390 px`);
+      // The hidden status line under the diagram must not give the dialog a scroll range of its own.
+      const below = await wizard.evaluate(el => el.scrollHeight - el.clientHeight);
+      assert.ok(below <= 1, `the dialog itself scrolls by ${below}px`);
+    } finally {
+      await page.setViewportSize({ width: 1280, height: 900 });
+    }
+
+    // Nothing was changed, so the editor closes without a question.
+    await wizard.getByRole('button', { name: 'Close wizard' }).click();
+    await expectClosed(wizard, 'rule editor');
+  });
+
   await smoke.step(t, 'the record check shows an overlap, opens a rule at its filters and checks the unsaved draft, also at 390 px', async () => {
     const wizard = d.dialog('wizard-dialog');
     const check = d.dialog('routing-dialog');

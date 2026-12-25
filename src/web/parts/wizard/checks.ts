@@ -326,10 +326,12 @@ export function wizardChecksPart(api: ApiClient) {
 
     /**
      * Shows a stage of the editor, opens the collapsed section around the element and focuses it, with a visible ring
-     * also after a mouse click. Changes only the shown stage: nothing is loaded, edited or saved.
+     * also after a mouse click. A stage with a diagram is shown as its table, where the controls are. Changes only what is
+     * shown: nothing is loaded, edited or saved.
      */
     focusWizardControl(stage: WizardStage, focusId: string): void {
       this.wizardTab = stage;
+      if (this.wizardMappingStage) this.wizardMappingView = 'table';
       // x-show opens the stage in an animation frame, which can come after $nextTick; a hidden element takes no focus.
       void this.$nextTick(() => requestAnimationFrame(() => {
         const element = document.getElementById(focusId);

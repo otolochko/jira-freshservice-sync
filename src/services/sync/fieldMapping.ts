@@ -68,6 +68,12 @@ export function jiraTargetField(jiraField: string): string {
   return root === 'status' || root === 'priority' || root === 'assignee' ? root : canonical;
 }
 
+/** True when a mapping's Jira field is the issue key ("key" or Jira's /field id "issuekey", optionally prefixed with "fields."). */
+export function isJiraIssueKeyField(jiraField: string): boolean {
+  const canonical = jiraField.replace(/^fields\./, '').toLowerCase();
+  return canonical === 'key' || canonical === 'issuekey';
+}
+
 /** True when a mapping pairs a Jira field with the Freshworks field the handlers sync it with when no mapping exists. */
 function isDefaultFieldPair(mapping: FieldMapping): boolean {
   const jira = jiraTargetField(mapping.jiraField);

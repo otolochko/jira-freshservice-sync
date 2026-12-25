@@ -1,13 +1,13 @@
 /** Field extraction and Jira/Freshworks custom-field mapping helpers. */
 import { adfToHtml, adfToText, normalizeDescription, stripCreationMarkersHtml } from '../jira/adfHelper.js';
 import type { FieldMapping, FreshTicket, IntegrationRule, JiraIssueFields, ValueMapping } from '../../types/index.js';
-import { classifyFreshField, findPreferredFieldMapping, freshTargetField, jiraTargetField } from './fieldMapping.js';
+import { classifyFreshField, findPreferredFieldMapping, freshTargetField, isJiraIssueKeyField, jiraTargetField } from './fieldMapping.js';
 import { filterLabelTags, isLabelTagMapping } from './labelTagMerge.js';
 import { currentTrace, type TraceSession } from '../trace/traceContext.js';
 import { isSecretFieldName, traceFieldValue, traceValue } from '../trace/traceValues.js';
 
 /** Kept in fieldMapping.ts, which the browser bundle can include. */
-export { findPreferredFieldMapping, freshTargetField, jiraTargetField };
+export { findPreferredFieldMapping, freshTargetField, isJiraIssueKeyField, jiraTargetField };
 
 /** Splits a value-mapping entry such as `Gold (ID: 10257)` into its label and id. */
 export function extractIdAndLabel(str: string): { id?: string; label?: string } {
@@ -186,12 +186,6 @@ export function locateFieldValue(data: any, fieldKey: string): { value: any; pat
 
 export function extractFieldValue(data: any, fieldKey: string): any {
   return locateFieldValue(data, fieldKey).value;
-}
-
-/** True when a mapping's Jira field is the issue key ("key" or Jira's /field id "issuekey", optionally prefixed with "fields."). */
-export function isJiraIssueKeyField(jiraField: string): boolean {
-  const canonical = jiraField.replace(/^fields\./, '').toLowerCase();
-  return canonical === 'key' || canonical === 'issuekey';
 }
 
 export function extractJiraCustomFields(fields: JiraIssueFields | undefined, mappings: FieldMapping[], issueKey?: string): Record<string, any> {

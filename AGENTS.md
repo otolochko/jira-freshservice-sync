@@ -53,13 +53,13 @@ Start with `src/services/sync/jiraToFresh.ts` and `freshToJira.ts` (the heart of
 
 ## Where to Read
 
-All files are in [`docs/`](docs/). They are large (`api-reference.md` and `project-pitfalls.md` are over 200 KB each): search for the heading you need and read that section, never the whole file. Routes in `api-reference.md` are `### METHOD /api/...` headings; Pitfalls sections are `## N. Title`.
+All files are in [`docs/`](docs/). They are large (`api-reference.md` and `project-pitfalls.md` are over 200 KB each): search for the heading you need and read that section, never the whole file. Routes in `api-reference.md` are `### METHOD /api/...` headings; Pitfalls sections are `## N. Title`. Write repository documentation in English.
 
 | Area you change | Docs | Pitfalls § |
 |---|---|---|
 | System design, data flow, module map | `architecture.md` | |
 | Sync handlers, anti-loop, conflict policy, identity | `sync-engine.md` §1–3, §13 | 1, 2, 35, 42 |
-| Field, status, priority and user mapping; trigger filters | `sync-engine.md` §4–8, `configuration.md` §3 | 9, 11, 21, 31, 45, 49, 50, 51 |
+| Field, status, priority and user mapping; trigger filters | `sync-engine.md` §4–8, `configuration.md` §3 | 9, 11, 21, 31, 45, 49, 50, 51, 55 |
 | Jira transitions, templates, labels ⟷ tags | `configuration.md` §3.5, §3.13 | 30, 36 |
 | Comments, attachments, inline images, sub-tasks | `sync-engine.md` §9–12 | 1–4, 6, 43, 44 |
 | Record creation, recovery, creation intents | `database.md` §3.11, `api-reference.md` (Resolving uncertain remote creations) | 5, 7, 14, 28, 45 |
@@ -78,14 +78,12 @@ All files are in [`docs/`](docs/). They are large (`api-reference.md` and `proje
 | Schema, retention, backups, restore | `database.md`, `deployment.md` §7, `sync-engine.md` §17 | 15 |
 | Historical migration, configuration import and export | `migration.md` | 41, 45 |
 | Jira and Freshworks API calls, ADF | `external-integrations.md` | 16, 21, 33, 45 |
-| Dashboard code and markup | `ui-design.md`, `tools-and-scripts.md` §4, `configuration.md` §4 | 19, 32, 33 |
+| Dashboard code and markup | `ui-design.md`, `tools-and-scripts.md` §4, `configuration.md` §4 | 19, 32, 33, 55 |
 | Docker, environment variables, operations | `deployment.md`, `configuration.md` §1 | 26 |
 | Tests and the live sandbox | `testing-playbook.md`, `testing.md`, `live-testing.md` | |
 | Operator setup, local run | `setup-guide-ua.md`, `local-testing-ngrok.md` | |
 | Debug traces: collection, store, retention, export | `sync-engine.md` (Debug traces), `database.md` (trace file), `api-reference.md` (`/api/traces`), `configuration.md` (trace retention) | 48 |
 | Releases and hotfixes | `release.md` | |
-
-Write repository documentation in English.
 
 ---
 
@@ -132,6 +130,7 @@ Invariants that are easy to break. Each is one line; the details are in the docs
 - **Rate limits are per site:** HTTP 429 pauses only the site it came from, and header-based pacing waits but never fails a request (§20).
 - **Mapping:** `ruleMapping.ts` is the one mapping core for both handlers and rule preview; preview never re-implements it (§10). An edit of the status rows, priority rows or user mappings re-sends a pair's value only when a row now maps the value recorded in its baseline to something else than it was last sent with (`statusMapping`, `priorityMapping`, `assigneeMapping`), and every writer of a baseline value records its mapping (§49). With status rows for a direction, an update leaves a status without its own row unchanged, and a Jira transition the workflow does not offer for the issue of a ticket is one `SKIPPED` entry, never a failed job (sub-task transitions still fail the run) (§30, §50).
 - **Topology map:** the Sync rules Map view draws what the tab already holds (rules, their summary, connections, health); opening or using it makes no request and adds no timer, and a rule's state text everywhere comes from `ruleStateOf` (§19).
+- **Mapping diagram:** the rule editor's diagram takes every status, priority and field-row decision from `statusPriorityRules.ts` and `findPreferredFieldMapping`, never from its own copy; it reads the form only, with no request, save or form change (§55).
 - **Platform fit:** Freshdesk has no ticket tasks, departments or workspaces, and Freshservice tickets have no company or product: an enabled rule with an option its product lacks is refused, a rule's Freshdesk company only matches incoming tickets and is never sent, the Freshworks client never calls the task endpoints there, and a connection's platform must match its `*.freshdesk.com` / `*.freshservice.com` domain (§43).
 - **Freshservice workspace:** a rule reads one Freshservice workspace (`freshWorkspaceId`); unset is the primary one, and `workspace_id=0` is never sent because an account with one workspace answers it with an empty list (§45).
 - **Manual link and unlink:** a manual link copies nothing by default; unlink makes no remote call and, with `suppressRediscovery`, adds both records to `ignored_records`; lifting an ignored record (Synced issues → Ignored records, `DELETE …/ignored-records/:recordId`) removes that one row by its id and syncs nothing and writes nothing to Jira or Freshworks (§17).

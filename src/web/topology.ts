@@ -326,16 +326,16 @@ function layoutColumn(sites: SiteDraft[], side: TopologySide, x: number, wish: (
   return { sites: outSites, connections: outConnections, endpoints: outEndpoints };
 }
 
-const num = (n: number) => String(Math.round(n * 10) / 10);
+export const num = (n: number) => String(Math.round(n * 10) / 10);
 
 /** Cubic Bezier (the `C` part only, no `M`) from (x1, y1) to (x2, y2) with horizontal tangents at both ends. */
-function curve(x1: number, y1: number, x2: number, y2: number): string {
+export function curve(x1: number, y1: number, x2: number, y2: number): string {
   const h = (x2 - x1) / 2;
   return `C ${num(x1 + h)} ${num(y1)}, ${num(x2 - h)} ${num(y2)}, ${num(x2)} ${num(y2)}`;
 }
 
 /** A closed triangle whose tip is exactly (x, y), pointing right or left. */
-function arrowhead(x: number, y: number, pointsRight: boolean): string {
+export function arrowhead(x: number, y: number, pointsRight: boolean): string {
   const a = TOPOLOGY_METRICS.arrow;
   const back = pointsRight ? x - a : x + a;
   return `M ${num(x)} ${num(y)} L ${num(back)} ${num(y - a / 2)} L ${num(back)} ${num(y + a / 2)} Z`;
