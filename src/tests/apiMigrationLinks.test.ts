@@ -600,7 +600,7 @@ test('a cancelled migration keeps its rule busy until the item in flight finishe
     assert.equal(f.db.deleteMigrationTask(taskId), 'RUNNING');
     const removeTask = await f.call('DELETE', `/api/migration/tasks/${taskId}`);
     assert.equal(removeTask.statusCode, 409);
-    assert.equal(removeTask.json().error, 'Cannot delete a running or cancelling migration task; cancel it first or wait for it to stop');
+    assert.equal(removeTask.json().error, 'Cannot delete a migration task that has not stopped; cancel it first or wait for it to stop');
     assert.deepEqual((await f.call('POST', '/api/migration/clear')).json(), { success: true, cleared: 0 });
     assert.equal((await f.call('POST', '/api/migration/start', { integrationId: 'rule-1', direction: 'JIRA_TO_FRESH' })).statusCode, 409);
     assert.equal(f.db.hasRunningMigration('rule-1'), true);

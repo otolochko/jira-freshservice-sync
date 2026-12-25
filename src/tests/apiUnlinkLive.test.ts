@@ -332,8 +332,9 @@ test('historical migration over ignored records creates nothing in either direct
       assert.equal(done.processedItems, 1, direction);
       assert.equal(done.successItems, 0, direction);
       assert.equal(done.failedItems, 0, direction);
-      assert.deepEqual(done.diagnostics?.map(diag => diag.status), ['SKIPPED'], direction);
-      assert.match(done.diagnostics![0].reason, /unlinked with re-creation suppressed/, direction);
+      const items = f.db.listMigrationItems(task.id, { limit: 10 });
+      assert.deepEqual(items.map(item => item.status), ['SKIPPED'], direction);
+      assert.match(items[0].reason!, /unlinked with re-creation suppressed/, direction);
     }
 
     assert.deepEqual(f.created, { tickets: [42], issues: [] });

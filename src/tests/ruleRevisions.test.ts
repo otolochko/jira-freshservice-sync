@@ -289,7 +289,7 @@ test('retention never purges rule revisions or admin audit entries', () => {
     db.addAdminAudit({ actor: 'management-token', authMode: 'bearer', action: 'integration.save', outcome: 200 });
     raw(db).exec("UPDATE integration_revisions SET created_at = '2000-01-01 00:00:00'; UPDATE admin_audit_logs SET created_at = '2000-01-01 00:00:00'");
     const result = db.purgeExpired({ completedJobsHours: 1, failedJobsDays: 1, logsDays: 1 });
-    assert.deepEqual(result, { completedJobs: 0, failedJobs: 0, logs: 0, creationIntents: 0 });
+    assert.deepEqual(result, { completedJobs: 0, failedJobs: 0, logs: 0, creationIntents: 0, migrationItems: 0 });
     assert.equal(revisionRows(db).length, 1);
     assert.equal((raw(db).prepare('SELECT COUNT(*) AS n FROM admin_audit_logs').get() as any).n, 1);
   } finally { db.close(); }

@@ -229,7 +229,7 @@ export function shellPart(api: ApiClient) {
 
     /**
      * Reloads the page shown while Auto-refresh is on: on each tick, and at once when the browser tab is shown again
-     * (`returning`). On a tick Bulk migration reloads only while a migration is queued, running or cancelling, and the
+     * (`returning`). On a tick Bulk migration reloads only while a migration is queued, running, pausing or cancelling, and the
      * Inbox and the Queue page are left to the health refresh and their own 10-second tick.
      */
     refreshPage(returning: boolean): void {

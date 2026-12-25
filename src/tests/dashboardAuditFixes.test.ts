@@ -161,7 +161,8 @@ test('the migration form names the Freshdesk limits only when it reads a Freshde
   assert.equal(shown('d', 'FRESH_TO_JIRA'), true);
   assert.equal(shown('d', 'JIRA_TO_FRESH'), false);
   for (const id of ['s', 'none', '']) assert.equal(shown(id, 'FRESH_TO_JIRA'), false, id);
-  assert.match(html, /x-show="migrationReadsFreshdesk"[^>]*>Freshdesk limits: [^<]*30,000[^<]*300\./);
+  assert.ok(html.includes('class="text-[11px] text-slate-500 mt-1">Freshdesk limits: a query other than company_id:N can match at most 300 tickets; for more, run one query per created_at range.</p>'));
+  assert.match(html, /x-show="migrationReadsFreshdesk"[^>]*>Freshdesk limits: /);
   // The example must be a query the filter endpoint takes: it answers HTTP 400 to `updated_since=...`.
   assert.ok(!html.includes('updated_since='));
 });

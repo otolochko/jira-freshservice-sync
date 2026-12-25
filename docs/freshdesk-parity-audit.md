@@ -50,8 +50,8 @@ A second change closed five more entries:
 - **F3** (rule templates): the 'Service request' template is offered only for a Freshservice connection, and on a
   Freshdesk connection a template sets its ticket type only when the connection has that type.
 - **F5** (Freshdesk historical migration), partly: the unfiltered listing reads 100 tickets per page, which raises the
-  ceiling from 9,000 to 30,000 tickets. The 300-result limit of a custom query and the missing cursor are unchanged; the
-  migration form names both limits for a Freshdesk rule since JFSHD-196, and a cursor is left to JFSHD-164.
+  ceiling from 9,000 to 30,000 tickets. JFSHD-164 removed that ceiling for migrations, which read tickets by update
+  time. Only the 300-result limit of a custom query remains; the migration form names it for a Freshdesk rule.
 - **F14** (Freshdesk statuses 6 and 7): the engine's fallback is unchanged, because a default for them would change
   what existing rules do. The rule editor now lists the connection's statuses outside 2-5 that have no Freshworks to
   Jira row as a warning on the Statuses stage.

@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { AppDatabase } from '../db/database.js';
+import type { MigrationTask } from '../types/index.js';
 
 const OPTS = { completedJobsHours: 24, failedJobsDays: 30, logsDays: 30 };
 const ago = (ms: number) => new Date(Date.now() - ms).toISOString().slice(0, 19).replace('T', ' ');
@@ -43,7 +44,7 @@ test('pending and processing jobs are never purged', () => {
   addJob(db, 'p', 'PENDING', ago(400 * D));
   addJob(db, 'q', 'PROCESSING', ago(400 * D));
   const res = db.purgeExpired(OPTS);
-  assert.deepEqual(res, { completedJobs: 0, failedJobs: 0, logs: 0, creationIntents: 0 });
+  assert.deepEqual(res, { completedJobs: 0, failedJobs: 0, logs: 0, creationIntents: 0, migrationItems: 0 });
   assert.deepEqual(ids(db, 'queue_jobs'), ['p', 'q']);
   db.close();
 });
@@ -145,4 +146,30 @@ test('creation intent retention requires a link on the source connection in both
     { direction: 'FRESH_TO_JIRA', source_connection_id: 'fA', source_id: '105' },
     { direction: 'JIRA_TO_FRESH', source_connection_id: 'jA', source_id: 'ENG-5' },
   ]);
+});
+
+test('the items of an old finished migration are purged; a paused or recent one keeps them and every task row stays', t => {
+  const db = new AppDatabase(':memory:');
+  t.after(() => db.close());
+  raw(db).prepare("INSERT INTO integrations (id,name,jira_project_key,jira_issue_type,direction,field_mappings) VALUES ('rule','rule','TEST','Task','BIDIRECTIONAL','[]')").run();
+  const tasks: Array<[string, string, string]> = [
+    ['completed', 'COMPLETED', ago(31 * D)], ['failed', 'FAILED', ago(31 * D)], ['cancelled', 'CANCELLED', ago(31 * D)],
+    ['paused', 'PAUSED', ago(400 * D)], ['running', 'RUNNING', ago(400 * D)], ['recent', 'COMPLETED', ago(29 * D)]
+  ];
+  for (const [id, status, updatedAt] of tasks) {
+    db.createMigrationTask({ id, integrationId: 'rule', direction: 'JIRA_TO_FRESH', totalItems: 2, processedItems: 0, successItems: 0, failedItems: 0,
+      status: 'RUNNING', createdAt: '', updatedAt: '' }, 'site');
+    db.addMigrationItems(id, ['TEST-1', 'TEST-2']);
+    db.finishMigrationItem(id, 'TEST-1', { status: 'FAILED', reason: 'boom' });
+    db.updateMigrationProgress(id, { status: status as MigrationTask['status'] });
+    raw(db).prepare('UPDATE migration_tasks SET updated_at = ? WHERE id = ?').run(updatedAt, id);
+  }
+  const rows = () => raw(db).prepare('SELECT * FROM migration_tasks ORDER BY id').all();
+  const before = rows();
+  assert.deepEqual(db.purgeExpired(OPTS), { completedJobs: 0, failedJobs: 0, logs: 0, creationIntents: 0, migrationItems: 6 });
+  assert.deepEqual(raw(db).prepare('SELECT task_id, COUNT(*) AS n FROM migration_items GROUP BY task_id ORDER BY task_id').all(),
+    [{ task_id: 'paused', n: 2 }, { task_id: 'recent', n: 2 }, { task_id: 'running', n: 2 }]);
+  assert.deepEqual(rows(), before);
+  const completed = db.getMigrationTask('completed')!;
+  assert.deepEqual([completed.processedItems, completed.failedItems, completed.retryableItems], [1, 1, 0]);
 });

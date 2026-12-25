@@ -87,6 +87,11 @@ The **Jira ⟷ Freshworks Sync Hub** exposes a RESTful management API and pollin
   - [POST /api/migration/dry-run](#post-apimigrationdry-run)
   - [POST /api/migration/start](#post-apimigrationstart)
   - [GET /api/migration/tasks](#get-apimigrationtasks)
+  - [GET /api/migration/tasks/:id/items](#get-apimigrationtasksiditems)
+  - [GET /api/migration/tasks/:id/export](#get-apimigrationtasksidexport)
+  - [POST /api/migration/pause/:id](#post-apimigrationpauseid)
+  - [POST /api/migration/resume/:id](#post-apimigrationresumeid)
+  - [POST /api/migration/retry-failed/:id](#post-apimigrationretry-failedid)
   - [POST /api/migration/cancel/:id](#post-apimigrationcancelid)
   - [DELETE /api/migration/tasks/:id](#delete-apimigrationtasksid)
   - [POST /api/migration/clear](#post-apimigrationclear)
@@ -1368,7 +1373,7 @@ Returns the effective number of days sync log entries are kept and where the val
 
 ### POST /api/settings/retention
 
-Saves the log retention in days. It applies at the next hourly cleanup; saving does not purge anything.
+Saves the log retention in days, for `sync_logs` rows and the item lists of finished migrations. It applies at the next hourly cleanup; saving does not purge anything.
 
 - **Method**: `POST`
 - **Path**: `/api/settings/retention`
@@ -1417,7 +1422,7 @@ Pauses or resumes sync for maintenance. Rules keep their `enabled` flag. The sta
 
 - **Held:** polling starts no pass (a running direction stops at its next page without completing, so its checkpoint stays), the queue worker claims no job (waiting jobs use no attempt) and historical migrations wait before their next page or item. These background loops write nothing to Jira or Freshworks until the resume, except work that was already running when the pause started: a queue job finishes, and so does a migration item whose sync had begun (fields, comments, attachments, sub-tasks).
 - **Queued:** manual pushes, resyncs, retries, `POST /api/sync/manual`, creation-intent resolutions and rejections and the initial sync of a manual link are accepted; their jobs wait in the queue until the resume. A rejection's marker search still reads the target provider inside the request.
-- **Refused with 409:** `POST /api/migration/start` (a dry run is allowed), Poll Now (`POST /api/integrations/:id/poll`) and a manual link with pairing artifacts (`POST /api/integrations/:id/links` with `pairingArtifacts` true, the default), whose ID fields, remote link and pairing comment and note would be written to Jira and Freshworks inside the request. A manual link with `pairingArtifacts: false` only reads both records and is accepted.
+- **Refused with 409:** `POST /api/migration/start` (a dry run is allowed), `POST /api/migration/resume/:id`, `POST /api/migration/retry-failed/:id`, Poll Now (`POST /api/integrations/:id/poll`) and a manual link with pairing artifacts (`POST /api/integrations/:id/links` with `pairingArtifacts` true, the default), whose ID fields, remote link and pairing comment and note would be written to Jira and Freshworks inside the request. A manual link with `pairingArtifacts: false` only reads both records and is accepted.
 - **Not held:** read-only requests (a settings check asked with `POST /api/integrations/:id/metadata-check`, connection tests, metadata including the Jira create screen, JQL tests, rule previews of saved rules and of drafts, routing checks, dry runs, the record reads of a manual link without artifacts or of retiring a pair) still call the providers.
 
 - **Method**: `POST`
@@ -2544,7 +2549,7 @@ The rule's history is kept: the deletion records a `DELETE` [revision](#get-apii
 
 **404 Not Found**: `{ "error": "Integration not found" }` when no integration has this ID.
 
-**409 Conflict**: `{ "error": "Integration has a sync job or migration in progress; cancel the migration and wait for it to stop, or retry shortly" }` when a `PROCESSING` queue job or a `RUNNING` or `CANCELLING` migration task belongs to it. Nothing is deleted.
+**409 Conflict**: `{ "error": "Integration has a sync job or migration in progress; cancel the migration and wait for it to stop, or retry shortly" }` when a `PROCESSING` queue job or a `RUNNING`, `PAUSING` or `CANCELLING` migration task belongs to it. Nothing is deleted.
 
 #### Example cURL
 
@@ -3137,7 +3142,7 @@ curl -H "Authorization: Bearer $MANAGEMENT_API_TOKEN" -X POST http://localhost:3
 
 ### POST /api/migration/start
 
-Starts an asynchronous bulk historical migration task. The task runs in the background and processes items batch-by-batch with state tracking in SQLite.
+Starts an asynchronous bulk historical migration task. The task runs in the background: it first lists every matching record into SQLite, then syncs them one by one ([Migration](migration.md#1-historical-migration-engine-migrationenginets)).
 
 - **Method**: `POST`
 - **Path**: `/api/migration/start`
@@ -3176,13 +3181,14 @@ Starts an asynchronous bulk historical migration task. The task runs in the back
       "failedItems": 0,
       "status": "RUNNING",
       "errors": [],
+      "diagnostics": [],
       "createdAt": "2026-11-05T14:45:00.000Z",
       "updatedAt": "2026-11-05T14:45:00.000Z"
     }
   }
   ```
 - **400 Bad Request**: Missing mandatory parameters, a rule that cannot run this migration (disabled, a missing connection, another direction), or a query the dry run refuses (above). No task is created.
-- **409 Conflict**: A migration or a [link reconcile](#post-apiintegrationsidreconcile-links) of the rule is already running, or sync is paused for maintenance (`Sync is paused for maintenance; resume it before starting a migration`). A task that is already running when the pause starts stays `RUNNING` and waits before its next page or item until the resume (an item whose sync had begun finishes first); it can still be cancelled.
+- **409 Conflict**: A migration or a [link reconcile](#post-apiintegrationsidreconcile-links) of the rule is already running, or sync is paused for maintenance (`Sync is paused for maintenance; resume it before starting a migration`). A task that is already running when the pause starts stays `RUNNING` and waits before its next listing page or item until the resume (an item whose sync had begun finishes first); it can still be cancelled.
 - **500 Internal Server Error**: Upstream failure or integration not found.
 
 #### Example cURL
@@ -3200,7 +3206,7 @@ curl -H "Authorization: Bearer $MANAGEMENT_API_TOKEN" -X POST http://localhost:3
 
 ### GET /api/migration/tasks
 
-Returns recent migration tasks (up to 50, ordered newest first) with live progress counters. The list also holds the tasks of [link reconcile](#post-apiintegrationsidreconcile-links), told apart by `kind`.
+Returns the newest 50 migration tasks and every older one that is not finished (a `PAUSED` one waits to be resumed), newest first, with live progress counters. The list also holds the tasks of [link reconcile](#post-apiintegrationsidreconcile-links), told apart by `kind`.
 
 - **Method**: `GET`
 - **Path**: `/api/migration/tasks`
@@ -3226,26 +3232,11 @@ Returns recent migration tasks (up to 50, ordered newest first) with live progre
       "errors": [
         "ITSM-210: Unable to resolve requester email 'unknown@external.org'"
       ],
-      "diagnostics": [
-        {
-          "itemKey": "ITSM-209",
-          "status": "SYNCED",
-          "reason": "Created Freshworks ticket #1052 from Jira ITSM-209",
-          "timestamp": "2026-11-05T14:46:10.000Z"
-        },
-        {
-          "itemKey": "ITSM-210",
-          "status": "FAILED",
-          "reason": "Unable to resolve requester email 'unknown@external.org'",
-          "timestamp": "2026-11-05T14:47:00.000Z"
-        },
-        {
-          "itemKey": "ITSM-211",
-          "status": "SKIPPED",
-          "reason": "Issue type '[System] Change' does not match rule configured type 'Task'",
-          "timestamp": "2026-11-05T14:47:30.000Z"
-        }
-      ],
+      "diagnostics": [],
+      "itemsStored": true,
+      "listed": true,
+      "resumable": false,
+      "retryableItems": 1,
       "createdAt": "2026-11-05T14:45:00.000Z",
       "updatedAt": "2026-11-05T14:48:22.000Z"
     }
@@ -3255,15 +3246,27 @@ Returns recent migration tasks (up to 50, ordered newest first) with live progre
 
 `kind` is `MIGRATION` for a historical migration (also every task stored before the field existed) or `RECONCILE` for a link reconcile. On a `RECONCILE` task, `direction` is the rule's direction (`BIDIRECTIONAL` included, used only there), `query` is the window start (ISO 8601), `successItems` counts the linked pairs and `failedItems` the records that need review; the outcome of each record is in `diagnostics` and in the Activity logs.
 
+| Field | Description |
+|---|---|
+| `totalItems` | For a migration, an estimate until `listed`, then the exact number of records on the list |
+| `diagnostics` | The last 100 records of a link reconcile or of a migration made before the item list existed; `[]` otherwise |
+| `itemsStored` | The task keeps an [item list](#get-apimigrationtasksiditems) (`false` for a reconcile and for older tasks) |
+| `listed` | Every record has been listed; syncing starts only then |
+| `pauseReason` | Present only while `PAUSED`: `OPERATOR` or `RESTART` |
+| `resumable` | [Resume](#post-apimigrationresumeid) accepts the task: `PAUSED`, or `FAILED` with records left to list or sync |
+| `retryableItems` | Failed records of a `COMPLETED` task that [retry-failed](#post-apimigrationretry-failedid) syncs again, otherwise 0 |
+
 #### Task Status Values
 
 | Status | Description |
 |---|---|
 | `QUEUED` | Not written by the current server (tasks start as `RUNNING`); only the column default. A stored `QUEUED` task cannot be cancelled (404) but can be deleted |
-| `RUNNING` | Batch processing currently active |
+| `RUNNING` | Listing or syncing records |
+| `PAUSING` | Asked to pause while an item's sync or a listing request was running: no further provider call starts, and the task turns `PAUSED` when that operation ends (`COMPLETED` if it was the last record). Counts as running, like `CANCELLING` |
+| `PAUSED` | Stopped, waiting to be resumed. A restart, crash or shutdown leaves a running migration `PAUSED` (`pauseReason: "RESTART"`); it is never resumed by itself. A `PAUSED` task does not count as running and survives Clear Finished |
 | `CANCELLING` | Cancelled while an item's sync (a reconcile's read or link) was running: no further provider call starts, and the task turns `CANCELLED` when that operation ends. Until then the task counts as running: its rule cannot be deleted, change connections or (a reconcile) be enabled, no other task of the rule starts, and the task cannot be deleted, cancelled again (404) or cleared. A restart turns a stored `CANCELLING` task `CANCELLED` |
-| `COMPLETED` | All items processed |
-| `FAILED` | Unrecoverable error halted execution |
+| `COMPLETED` | Every record has an outcome, failures included |
+| `FAILED` | An unrecoverable error stopped the run, for example a listing that did not reach its end. It can be resumed while records are left to list or sync |
 | `CANCELLED` | Task explicitly aborted by administrator; written when the operation running at the cancel has ended |
 
 #### Example cURL
@@ -3274,9 +3277,100 @@ curl -H "Authorization: Bearer $MANAGEMENT_API_TOKEN" -X GET http://localhost:30
 
 ---
 
+### GET /api/migration/tasks/:id/items
+
+One page of the records of a migration, in processing order, with their outcomes.
+
+- **Method**: `GET`
+- **Path**: `/api/migration/tasks/:id/items`
+- **Query Parameters**: `status` (`PENDING`, `SYNCED`, `SKIPPED` or `FAILED`), `q` (up to 200 characters; matches the record or its reason, ignoring case), `limit` (1 to 500, default 100), `after` (the `nextAfter` of the previous page). Other parameters are refused.
+#### Response (200 OK)
+
+```json
+{
+  "items": [
+    { "id": 12, "itemKey": "ITSM-210", "status": "FAILED", "reason": "Unable to resolve requester email 'unknown@external.org'", "timestamp": "2026-11-05T14:47:00.000Z" }
+  ],
+  "nextAfter": null
+}
+```
+
+`itemKey` is the Jira key, or `#` and the ticket id. A `PENDING` item has `reason: null` and `timestamp: null`. `nextAfter` is `null` on the last page. A task without an item list, or whose list [retention](database.md#retention) removed, answers an empty page.
+
+- **400 Bad Request**: `Invalid migration items query`.
+- **404 Not Found**: `Migration task not found`.
+
+---
+
+### GET /api/migration/tasks/:id/export
+
+All records of a migration as CSV, the `PENDING` ones included.
+
+- **Method**: `GET`
+- **Path**: `/api/migration/tasks/:id/export`
+#### Response (200 OK)
+
+`Content-Type: text/csv; charset=utf-8`, `Content-Disposition: attachment; filename="migration-<id>.csv"`, `Cache-Control: no-store`. A UTF-8 byte order mark, then the columns `record,status,reason,finishedAt,recordUrl`, one row per record in processing order. A value that a spreadsheet would read as a formula gets a leading quote.
+
+- **404 Not Found**: `Migration task not found`.
+- **409 Conflict**: `This task keeps no item list to export` (a link reconcile or a task made before the list existed).
+
+---
+
+### POST /api/migration/pause/:id
+
+Asks a running migration to pause. The provider operation in flight finishes; the task is `PAUSING` until then and `PAUSED` after.
+
+- **Method**: `POST`
+- **Path**: `/api/migration/pause/:id`
+- **Request Body**: None
+#### Response (200 OK)
+
+```json
+{
+  "success": true
+}
+```
+
+- **404 Not Found**: `Migration task is not running` (also when it is already pausing or cancelling).
+- **409 Conflict**: `A link reconcile cannot be paused; cancel it instead`.
+
+---
+
+### POST /api/migration/resume/:id
+
+Continues a `PAUSED` migration, or a `FAILED` one with records left to list or sync, on the rule as it is stored now. Records with an outcome are not touched. An unfinished listing runs again.
+
+- **Method**: `POST`
+- **Path**: `/api/migration/resume/:id`
+- **Request Body**: None
+#### Response (202 Accepted)
+
+`{ "success": true, "task": { … } }`, the task now `RUNNING`, shaped as in [`GET /api/migration/tasks`](#get-apimigrationtasks).
+
+- **404 Not Found**: `Migration task not found` or `Integration rule not found`.
+- **400 Bad Request**: the rule is disabled, a connection is missing, or the rule's direction does not allow the task's direction.
+- **409 Conflict**: `This migration cannot be resumed; start a new one`; `A link reconcile cannot be resumed; start it again`; another migration or reconcile of the rule is running; sync is paused for maintenance; `The rule's stored configuration cannot be read`; a connection cannot be read; or `The rule reads Jira from another site now; start a new migration` (or Freshworks).
+- **503 Service Unavailable**: `Migration engine is shutting down`.
+
+---
+
+### POST /api/migration/retry-failed/:id
+
+Syncs the failed records of a `COMPLETED` migration again, in the same task. They go back to `PENDING` and the counters go back with them.
+
+- **Method**: `POST`
+- **Path**: `/api/migration/retry-failed/:id`
+- **Request Body**: None
+#### Response (202 Accepted)
+
+As [resume](#post-apimigrationresumeid), with the same refusals. A task without failed records (or not `COMPLETED`) answers 409 `This migration has no failed records to retry`.
+
+---
+
 ### POST /api/migration/cancel/:id
 
-Signals cancellation to an active bulk migration task, or to a [link reconcile](#post-apiintegrationsidreconcile-links) task. No further provider call starts; the provider operation already running (an item's sync, a reconcile's read or link) finishes. The task turns `CANCELLING` at once (only from `RUNNING`, never over a final status) and `CANCELLED` when that operation ends; meanwhile its rule stays guarded as while it runs (see [Task Status Values](#task-status-values)).
+Signals cancellation to an active bulk migration task, or to a [link reconcile](#post-apiintegrationsidreconcile-links) task. No further provider call starts; the provider operation already running (an item's sync, a reconcile's read or link) finishes. The task turns `CANCELLING` at once (only from `RUNNING` or `PAUSING`, never over a final status) and `CANCELLED` when that operation ends; meanwhile its rule stays guarded as while it runs (see [Task Status Values](#task-status-values)).
 
 - **Method**: `POST`
 - **Path**: `/api/migration/cancel/:id`
@@ -3293,7 +3387,7 @@ Signals cancellation to an active bulk migration task, or to a [link reconcile](
 }
 ```
 
-**404 Not Found**: `{ "error": "Migration task is not running" }` when this server process is not running the task: unknown, already finished, already `CANCELLING`, or a stored `QUEUED` row.
+**404 Not Found**: `{ "error": "Migration task is not running" }` when this server process is not running the task: unknown, already finished, `PAUSED`, already `CANCELLING`, or a stored `QUEUED` row.
 
 #### Example cURL
 
@@ -3305,7 +3399,7 @@ curl -H "Authorization: Bearer $MANAGEMENT_API_TOKEN" -X POST http://localhost:3
 
 ### DELETE /api/migration/tasks/:id
 
-Deletes an individual migration task record from SQLite execution history. Any task that is not `RUNNING` or `CANCELLING` can be deleted (`QUEUED` included); cancel a running task and wait for it to turn `CANCELLED` first. Also accessible via `POST /api/migration/tasks/:id/delete`.
+Deletes an individual migration task and its item list from SQLite execution history. Any task that is not `RUNNING`, `PAUSING` or `CANCELLING` can be deleted (`PAUSED` and `QUEUED` included); cancel a running task and wait for it to turn `CANCELLED` first. Also accessible via `POST /api/migration/tasks/:id/delete`.
 
 - **Method**: `DELETE` or `POST`
 - **Path**: `/api/migration/tasks/:id` (or `/api/migration/tasks/:id/delete`)
@@ -3321,7 +3415,7 @@ Deletes an individual migration task record from SQLite execution history. Any t
 ```
 
 - **404 Not Found**: Migration task not found.
-- **409 Conflict**: `{ "error": "Cannot delete a running or cancelling migration task; cancel it first or wait for it to stop" }` when the task is `RUNNING` or `CANCELLING`.
+- **409 Conflict**: `{ "error": "Cannot delete a migration task that has not stopped; cancel it first or wait for it to stop" }` when the task is `RUNNING`, `PAUSING` or `CANCELLING`.
 
 #### Example cURL
 
@@ -3333,7 +3427,7 @@ curl -H "Authorization: Bearer $MANAGEMENT_API_TOKEN" -X DELETE http://localhost
 
 ### POST /api/migration/clear
 
-Bulk clears all historical migration tasks whose status is `COMPLETED`, `FAILED`, or `CANCELLED`. Tasks currently `RUNNING`, `CANCELLING` or `QUEUED` are preserved.
+Bulk clears all historical migration tasks whose status is `COMPLETED`, `FAILED`, or `CANCELLED`. Tasks currently `RUNNING`, `PAUSING`, `PAUSED`, `CANCELLING` or `QUEUED` are preserved.
 
 - **Method**: `POST`
 - **Path**: `/api/migration/clear`
@@ -3593,7 +3687,7 @@ The admin audit log: who changed what through the management API or the dashboar
 
 **Actor.** `session:<first 8 hex characters of the session's token hash>` for a dashboard session (the hash SQLite stores, never any part of the cookie; one value per login), `management-token` for a bearer request (every bearer client shares the one token), or `insecure-local` (`ALLOW_INSECURE_LOCAL=true`). Rule [revisions](#get-apiintegrationsidrevisions) record the same string. `ipAddress` is the client address as the server saw it (`req.ip`, which follows `TRUST_PROXY`): informative, not proof.
 
-**Action and resource.** Each mutation route has a stable dotted action (the table `AUDITED_ROUTES` in [`src/services/http/adminAudit.ts`](../src/services/http/adminAudit.ts)): `session.login`, `session.logout`, `connection.create` / `.update` / `.delete`, `settings.notifications.update`, `settings.retention.update`, `settings.maintenance.update`, `settings.backup.update`, `backup.create`, `notification.create` / `.update` / `.delete` / `.discard`, `integration.save`, `integration.delete`, `integration.rollback`, `integration.import`, `integration.import_external`, `integration.apply`, `integration.organize`, `rule_folder.create` / `.rename` / `.delete`, `integration.resync`, `integration.poll`, `integration.metadata_check`, `creation_intent.resolve` / `.reject`, `link.create`, `link.unlink`, `link.resync`, `link.retire`, `link.reconcile`, `ignored_record.delete`, `migration.start` / `.cancel` / `.delete` / `.clear`, `sync.manual`, `queue.retry`, `queue.retry_all`, `queue.dismiss`, `queue.dismiss_failed`. `resourceType` is `session`, `connection`, `settings`, `backup`, `notification`, `integration` (also for the link, creation-intent and ignored-record routes and a manual sync, with the rule's id), `rule_folder`, `migration` or `queue_job`. `resourceId` is the `:id` of the path; a create sets the id it generated (connection, notification, migration task, backup name, the rule of a save), an import or an apply sets none.
+**Action and resource.** Each mutation route has a stable dotted action (the table `AUDITED_ROUTES` in [`src/services/http/adminAudit.ts`](../src/services/http/adminAudit.ts)): `session.login`, `session.logout`, `connection.create` / `.update` / `.delete`, `settings.notifications.update`, `settings.retention.update`, `settings.maintenance.update`, `settings.backup.update`, `backup.create`, `notification.create` / `.update` / `.delete` / `.discard`, `integration.save`, `integration.delete`, `integration.rollback`, `integration.import`, `integration.import_external`, `integration.apply`, `integration.organize`, `rule_folder.create` / `.rename` / `.delete`, `integration.resync`, `integration.poll`, `integration.metadata_check`, `creation_intent.resolve` / `.reject`, `link.create`, `link.unlink`, `link.resync`, `link.retire`, `link.reconcile`, `ignored_record.delete`, `migration.start` / `.pause` / `.resume` / `.retry_failed` / `.cancel` / `.delete` / `.clear`, `sync.manual`, `queue.retry`, `queue.retry_all`, `queue.dismiss`, `queue.dismiss_failed`. `resourceType` is `session`, `connection`, `settings`, `backup`, `notification`, `integration` (also for the link, creation-intent and ignored-record routes and a manual sync, with the rule's id), `rule_folder`, `migration` or `queue_job`. `resourceId` is the `:id` of the path; a create sets the id it generated (connection, notification, migration task, backup name, the rule of a save), an import or an apply sets none.
 
 **Summary.** `summary` holds allowlisted details, never the request body and never a secret: the other path parameters (`linkId`, `recordId`, `version`), and per route for example a connection's `name`, `type`, `site` (Jira `baseUrl` or Freshworks `domain`) and `apiToken` / `apiKey` as `set`, `replaced` or `kept`; a notification's `name`, `channel`, `enabled`, `integrationIds`, `includeSystemAlerts` and `webhookUrl`, `apiKey`, `signingSecret` as `set`, `replaced`, `kept` or `cleared`, taken from what the write stored compared with the destination before (so a secret the channel ignores or drops is never `set` or `kept`, and a refused write reports none), also for the first destination written by `POST /api/settings/notifications`; a rule save's `name`, `revision` (the version it recorded), `kind` and `changed` (labels of the changed settings), or `unchanged: true` with the current version; a rule save's `organizationChanged` (`Folder`, `Rule tags`) when its `organization` field changed them; an organize request's `changed` (labels) or `unchanged: true`; a folder's `name`, `previousName` (rename) and `rulesMoved` (delete); a rollback's `restoredVersion`; an import's `count` and `integrationIds`; an apply's `count`, `create`, `update` and `unchanged`, with `integrationIds` (the rules it saved) or `refused` (the slugs of the rules it refused); the setting values of retention, maintenance and backup settings; a manual sync's `jobId`, `jiraKey` and `freshTicketId`; a link reconcile's `taskId` and `since` (the window start). A summary can carry details set before the handler refused the request. `null` when there are none.
 
@@ -4106,6 +4200,11 @@ curl -H "Authorization: Bearer $MANAGEMENT_API_TOKEN" -X POST http://localhost:3
 | `POST` | `/api/migration/dry-run` | Preview migration query results | `{ integrationId, direction, query? }` | `{ total, preview: [...] }` |
 | `POST` | `/api/migration/start` | Start background bulk migration (409 while sync is paused for maintenance) | `{ integrationId, direction, query? }` | `{ success: true, task }` |
 | `GET` | `/api/migration/tasks` | Get migration and link reconcile tasks (`kind`) and progress | None | `{ tasks: [...] }` |
+| `GET` | `/api/migration/tasks/:id/items` | One page of a migration's records and outcomes | `?status&q&limit&after` | `{ items, nextAfter }` |
+| `GET` | `/api/migration/tasks/:id/export` | All records of a migration as CSV | None | `text/csv` |
+| `POST` | `/api/migration/pause/:id` | Pause a running migration (404 if not running) | None | `{ success: true }` |
+| `POST` | `/api/migration/resume/:id` | Resume a paused or failed migration | None | `202 { success: true, task }` |
+| `POST` | `/api/migration/retry-failed/:id` | Sync a completed migration's failed records again | None | `202 { success: true, task }` |
 | `POST` | `/api/migration/cancel/:id` | Cancel active migration or link reconcile (404 if not running) | None | `{ success: true }` |
 | `DELETE` | `/api/migration/tasks/:id` | Delete migration task record | None | `{ success: true }` |
 | `POST` | `/api/migration/tasks/:id/delete` | Delete migration task record (DELETE alias) | None | `{ success: true }` |

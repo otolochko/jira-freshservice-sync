@@ -11,29 +11,19 @@ The Historical Migration Engine is designed for bulk backfilling and historical 
 ### Architectural Overview
 
 ```
-                      +-----------------------------+
-                      |       Client / Admin        |
-                      +--------------+--------------+
-                                     |
-               POST /dry-run         | POST /start
-                                     v
-                       +-------------+-------------+
-                       |      MigrationEngine      |
-                       +------+--------------+-----+
-                              |              |
-             Estimate & Count |              | Background Batch Loop
-                              v              v
-                     +--------+--+      +----+------------------+
-                     | Jira / FS |      | SyncEngine            |
-                     | Search    |      | - handleJiraEvent()   |
-                     +-----------+      | - handleFreshEvent()  |
-                                        +----+------------------+
-                                             |
-                                             v
-                                  +----------+---------+
-                                  | AppDatabase        |
-                                  | (migration_tasks)  |
-                                  +--------------------+
+   Client / Admin
+        |  POST /dry-run, /start, /pause, /resume, /retry-failed, /cancel
+        v
+   MigrationEngine
+        |
+        |  1. List every matching record          Jira / Freshworks listing
+        |     (migrationListing.ts)       <------ (keys and ids only)
+        v
+   migration_items (SQLite): one row per record, with its outcome
+        |
+        |  2. Sync the PENDING rows one by one
+        v
+   SyncEngine: handleJiraEvent() / handleFreshEvent()  (reads each record itself)
 ```
 
 ### Connections
@@ -48,49 +38,55 @@ A migration runs for one integration and uses that integration's Jira and Freshw
    - Returns a slice of the first 10 matching records for user inspection.
    - Uses Jira Cloud `/rest/api/3/search/jql` with `/rest/api/3/search/approximate-count` when a count is absent. Cloud totals may be estimates; dry-run previews do not evaluate every sync-handler filter or predict exact creates/updates.
 
-2. **Asynchronous Background Processing & Cursor Pagination**:
-   - When a migration starts, the engine records a task in SQLite with status `RUNNING`.
-   - The migration task runs in the background detached from the HTTP request thread.
-   - Items are processed page by page:
-     - **Jira to Freshworks**: Uses cursor-based `nextPageToken` pagination on Jira Cloud (`/rest/api/3/search/jql`) and falls back automatically to offset pagination (`startAt`, `pageSize = 25`) on Jira Data Center/Server.
-     - **Freshworks to Jira**: Iterates through pages of 100 tickets for the unfiltered listing and for a company (Freshdesk), and of 30 for a department (Freshservice) or custom query. Completeness is checked against the number of tickets the API returned (before local department or company filtering), so tickets dropped by that scope do not cause an "incomplete result set" failure. Standard and company listings set `updated_since=1970-01-01T00:00:00Z` to include older tickets; department and company scope is also checked on each returned ticket. A department and custom expressions use Freshservice `/api/v2/tickets/filter`, custom expressions on Freshdesk `/api/v2/search/tickets`. On Freshservice a rule with a workspace (`freshWorkspaceId`) lists that workspace only: the standard listing adds `workspace_id=<id>` as a URL parameter, and a department or custom expression becomes `"(<query>) AND workspace_id:<id>"` (the filter endpoint refused the URL parameter on an account with one workspace, Project Pitfalls §45; quotes around the query are removed first). The dry run lists the same way. A rule without a workspace lists the primary workspace.
-   - Includes a courtesy rate-limiting pause (`500ms`) between batch iterations to avoid hitting remote API rate limits.
+2. **Background Processing: List First, Then Sync**:
+   - When a migration starts, the engine records a task in SQLite with status `RUNNING` and runs it in the background, detached from the HTTP request.
+   - The run first **lists** every matching record into the table `migration_items` ([`migrationListing.ts`](../src/services/migration/migrationListing.ts)). Nothing is synced until the listing ends: a sync updates its records, which moves them between the pages of a listing that is still being read. A record listed twice stays on the list once.
+     - **Jira to Freshworks**: cursor `nextPageToken` pagination on Jira Cloud (`/rest/api/3/search/jql`), offset pagination (`startAt`) on Jira Data Center/Server, 100 issues per page.
+     - **Freshworks to Jira**: on Freshdesk, a migration without a query or with only `company_id:N` is listed by update time, oldest first: after a full page of 100 the next request asks `updated_since` one second before the last ticket read, so page numbers do not limit it. More tickets of one second than a page holds are read by page number, at least twice and until a whole pass brings no ticket that is new to the listing; so are the tickets updated in the last minutes. Everything else is listed by page number: the whole listing of a Freshservice workspace (100 per page), a department on Freshservice and custom queries (30 per page). A department or company scope is also checked on each returned ticket. A department and custom expressions use Freshservice `/api/v2/tickets/filter`, custom expressions on Freshdesk `/api/v2/search/tickets`. On Freshservice a rule with a workspace (`freshWorkspaceId`) lists that workspace only: the unfiltered listing adds `workspace_id=<id>` as a URL parameter, and a department or custom expression becomes `"(<query>) AND workspace_id:<id>"` (the filter endpoint refused the URL parameter on an account with one workspace, [Project Pitfalls §45](project-pitfalls.md); quotes around the query are removed first). The dry run uses the same queries. A rule without a workspace lists the primary workspace.
+     - A listing that does not reach its end (a short or repeated page, a page limit, a provider error after the retries) fails the task before anything is synced.
+   - The run then syncs the listed records one by one, in the order they were listed. The sync handler reads each record itself, as a queue job does, so the age of the listing does not matter.
+   - The listing pauses 500 ms between two pages.
    - Operating schedule constraints (`ScheduleDeferredError`) are bypassed for migration, treating it as an intentional admin batch action.
 
 3. **Progress, Metrics Tracking & Audit Logging**:
-   - Tracks metrics in real-time in the `migration_tasks` table:
-     - `total_items`: Total number of items estimated during start/dry-run (dynamically updated if processing exceeds estimate).
-     - `processed_items`: Total items processed so far.
-     - `success_items`: Count of handlers reporting a successful sync (may include auxiliary work with unchanged fields).
-     - `failed_items`: Count of items that raised errors.
-     - `status`: Current state (`QUEUED`, `RUNNING`, `CANCELLING`, `COMPLETED`, `FAILED`, `CANCELLED`). `CANCELLING` is a cancelled task whose item sync in flight has not ended yet.
-     - `errors`: Rolling log of the last 50 failure errors (`[key]: [message]`).
-   - If the item count cannot be obtained at start, the migration still runs: `totalItems` stays 0, the first entry of `errors` is `Item count unavailable: <message>`, and the start log says the count is unavailable.
-   - Synchronizes execution events into the `sync_logs` table (Activity logs tab) upon task startup, completion, or unexpected batch failure for end-to-end auditability.
+   - The `migration_tasks` row tracks:
+     - `total_items`: the dry run's estimate until the listing ends, then the exact number of records on the list.
+     - `processed_items`: records that have an outcome.
+     - `success_items`: records whose handler reports a successful sync (may include auxiliary work with unchanged fields).
+     - `failed_items`: records that raised errors.
+     - `status`: `RUNNING`, `PAUSING`, `PAUSED`, `CANCELLING`, `COMPLETED`, `FAILED` or `CANCELLED` (`QUEUED` is only the column default). `PAUSING` and `CANCELLING` are tasks that were asked to stop while a provider operation is still running.
+     - `errors`: the last 50 errors (`<record>: <message>`).
+   - An item's outcome and the task counters are written in one transaction.
+   - If the item count cannot be obtained at start, the migration still runs: `totalItems` stays 0 until the listing ends, the first entry of `errors` is `Item count unavailable: <message>`, and the start log says the count is unavailable.
+   - The `sync_logs` table (Activity logs tab) records the start, a resume or retry, and the end of a run.
 
-4. **Fault Tolerance & Per-Item Error Handling**:
-   - An individual item failure does not terminate the batch migration.
-   - Item syncs and page fetches are retried up to 2 more times on transient errors (gateway outages, network errors, or `Sync already in progress` lock contention), waiting the classifier delay capped at 60 s (5 s for lock contention); cancelling the task stops further retries. For Freshworks → Jira items, lock contention also covers a ticket that a queue job wrote while the item read it (`RecordBusyError`, same message prefix); Jira → Freshworks items use the issue objects of the search page, which can be minutes old, and are not checked against writes made since ([Project Pitfalls §35](project-pitfalls.md)). The queue worker runs up to `QUEUE_CONCURRENCY` jobs (default 3) next to the migration, so items meet contention more often than with one queue job at a time; an item that still meets it after the two retries fails and is listed in the task errors (sync it again with a manual sync, or let polling pick it up when it changes). HTTP 429 is handled differently: it pauses the site of the connection it came from (both connections of the integration for an untagged item error), shared with the queue worker and polling (`Retry-After`, capped at 15 minutes); migration waits it out and retries without consuming an attempt, and a pause set by the queue or polling likewise holds migration before its next call to that connection (page fetches wait only for the connection they call, item syncs for both). The wait is sliced into 1 s sleeps, so cancelling or shutting down is not delayed by it. Other errors (e.g. 400/404) are not retried, and these retries are separate from the queue retry policy. Errors are caught per issue/ticket, recorded with item identifiers (e.g. `DEMO-123: Request timeout`), and appended to the task error list.
-   - Skipped entities count toward `processed_items` but not `success_items` or `failed_items`; skipped count can be derived as `processedItems - successItems - failedItems`.
-   - The task status transitions to `COMPLETED` once all pages are processed, even if individual item failures occurred. A listing/page failure marks the overall task `FAILED`.
-   - Shutdown cancels further items and waits for current operations. A crash/restart marks interrupted `RUNNING` tasks `FAILED` (start a new migration to continue) and `CANCELLING` tasks `CANCELLED`. There is no persisted pagination checkpoint resume.
+4. **Fault Tolerance, Restarts & Per-Item Error Handling**:
+   - A failed record does not stop the migration. It is `FAILED` on the item list with its reason, and the run goes on. The task ends `COMPLETED` when every record has an outcome.
+   - Item syncs and listing pages are retried up to 2 more times on transient errors (gateway outages, network errors, or `Sync already in progress` lock contention), waiting the classifier delay capped at 60 s (5 s for lock contention); a pause or cancel stops further retries. Lock contention also covers a record that a queue job wrote while the item read it (`RecordBusyError`, same message prefix). The queue worker runs up to `QUEUE_CONCURRENCY` jobs (default 3) next to the migration, so items meet contention more often than with one queue job at a time; an item that still meets it after the two retries fails, and [retry-failed](#26-retry-failed-records) syncs it again.
+   - HTTP 429 is handled differently: it pauses the site of the connection it came from (both connections of the integration for an untagged item error), shared with the queue worker and polling (`Retry-After`, capped at 15 minutes). The migration waits it out and retries without using an attempt, and a pause set by the queue or polling holds the migration before its next call to that connection (listing pages wait only for the connection they call, item syncs for both). The wait is sliced into 1 s sleeps, so pausing, cancelling or shutting down is not delayed by it. Other errors (e.g. 400/404) are not retried, and these retries are separate from the queue retry policy.
+   - Skipped records count toward `processed_items` but not `success_items` or `failed_items`; the skipped count is `processedItems - successItems - failedItems`.
+   - A listing error marks the task `FAILED`. It can be [resumed](#25-resume-a-migration): the listing starts again, and records already on the list stay. A `FAILED` task with records left to sync can be resumed too.
+   - **Restart, crash and shutdown:** a graceful shutdown pauses running migrations (and waits for the item in flight), and a restart or crash leaves them `PAUSED` with `pauseReason: "RESTART"`. The server never resumes one by itself. A task from a version without an item list is marked `FAILED` (start a new migration), as is a [link reconcile](api-reference.md#post-apiintegrationsidreconcile-links); a `CANCELLING` task becomes `CANCELLED`.
+   - A crash between a remote write and the local outcome leaves the item `PENDING`. The resume syncs it again, and the handler finds the link, or the creation intent and its marker, so no second record is created. Jira's search needs some seconds to show a new issue, so a resume right after the crash can fail that one record with `Creation outcome unknown`; [retry-failed](#26-retry-failed-records) after the migration ended finds it.
+   - A rule that is disabled while its migration runs turns the remaining records into `SKIPPED`. Pause or cancel the migration first.
 
-5. **Item Execution Diagnostics & Skip Reason Transparency**:
-   - Each item inspected during migration records structured item diagnostics (`MigrationItemDiagnostic`: `{ itemKey, status, reason, timestamp }`) stored in `migration_tasks.diagnostics`.
-   - Explains exactly why any item was skipped:
+5. **Item List & Skip Reasons**:
+   - Every record is a row of `migration_items` with its status (`PENDING`, `SYNCED`, `SKIPPED`, `FAILED`), reason and time. Read it with [`GET /api/migration/tasks/:id/items`](#28-list-the-records-of-a-migration) or download it as [CSV](#29-export-the-records-as-csv).
+   - The reason says why a record was skipped:
      - Issue type mismatch: e.g. `Issue type '[System] Change' does not match rule configured type 'Task'`
      - Trigger filter mismatch: e.g. `Did not match trigger filter (new): Labels contains "freshservice-integration"`
      - Checksum unchanged: e.g. `Already in sync (linked to Freshworks #123, checksum unchanged)`
      - Linked or being created through another connection to the same site: e.g. `Not creating a duplicate: Jira issue ABC-1 is already linked to Freshworks ticket #5 by integration 'Old rule' (…) …` (the dry run's `alreadySynced` count does not include these; see [Project Pitfalls §18](project-pitfalls.md))
      - Unmapped department, group, company, product or workspace, or a disabled rule: e.g. `Ticket department ID '12' does not match rule department ID '99'`
      - Direction mismatch: e.g. `Rule direction is one-way Jira ⟶ Freshworks`
-   - In the Web Dashboard:
-     - Clicking on any breakdown badge (`X ok`, `X skip`, `X err`) or KPI tile opens the Migration Details Modal pre-filtered to that status.
-     - Full item search, filter tabs (`All`, `Synced`, `Skipped`, `Failed`), and one-click JSON clipboard export are available.
+   - The `diagnostics` field of a task is filled only for link reconciles and for migrations made before the item list existed (the last 100 records).
+   - The item list of a finished migration is deleted after the [log retention](configuration.md#24-data-retention-retention_config) period. The task and its counters stay.
 
-6. **Task Cancellation & History Management**:
-   - Running tasks can be aborted dynamically via the cancellation API or engine method. A cancel makes no further provider call, but the item whose sync already began finishes it with all its writes: the task is `CANCELLING` until then and `CANCELLED` after (JFSHD-152). A `CANCELLING` task still counts as running: its rule cannot be deleted or change connections, no other migration or reconcile of the rule starts, and the task cannot be deleted or cleared.
-   - Cancel and wait for the task to turn `CANCELLED` before individually deleting task history. Finished tasks can be individually deleted (`DELETE /api/migration/tasks/:id`) or bulk-cleared (`POST /api/migration/clear`) directly from the UI or REST API.
+6. **Pause, Cancel & History Management**:
+   - **Pause** (`PAUSED`, resumable) and **cancel** (`CANCELLED`, final) both make no further provider call, but an item whose sync already began finishes it with all its writes: the task is `PAUSING` or `CANCELLING` until then (JFSHD-152). A record whose sync was not completed stays `PENDING`. A pause that arrives with the last record ends the task `COMPLETED`.
+   - A `PAUSING` or `CANCELLING` task still counts as running: its rule cannot be deleted or change connections, no other migration or reconcile of the rule starts, and the task cannot be deleted or cleared. A `PAUSED` task does not count as running.
+   - **Retry failed** syncs the failed records of a `COMPLETED` migration again, in the same task; its counters go back.
+   - Finished tasks can be deleted one by one (`DELETE /api/migration/tasks/:id`, also a `PAUSED` one) or in bulk (`POST /api/migration/clear`, which keeps `PAUSED` tasks).
 
 7. **Direction & Custom Querying**:
    - **`JIRA_TO_FRESH`**:
@@ -98,8 +94,8 @@ A migration runs for one integration and uses that integration's Jira and Freshw
      - Custom JQL can be supplied to filter by creation date ranges, labels, components, or specific statuses.
    - **`FRESH_TO_JIRA`**:
      - Default query on Freshservice: `department_id:{freshDepartmentId}` for a rule with a department, sent to `/api/v2/tickets/filter` like a typed query (30 per page, with a total); without one, every ticket of the workspace. The ticket listing refuses `department_id` with HTTP 400, and the filter endpoint accepts it although the provider reference does not list it. The filter endpoint takes no `updated_since`, and whether it returns tickets created more than 30 days ago is not checked live, so compare the dry-run total with the count in Freshservice before a large run ([Project Pitfalls §45](project-pitfalls.md)). Freshdesk has no departments: a query with `department_id` on a Freshdesk connection, alone or in a longer expression, typed or from a rule stored with a department, is refused with 400 before any request, and no task is created.
-     - On Freshdesk: `company_id:{freshCompanyId}` for a rule with a company, which lists only the tickets of that company (100 per page, at most 300 pages; also when typed as the query). Freshdesk has no listing parameter for a product, group or ticket type: such a rule reads every ticket in its listing, and tickets outside the rule are reported as skipped.
-     - Custom expressions use the selected platform's filter endpoint. A Freshservice rule with a workspace combines the query with `AND workspace_id:<id>` (see item 2). Invalid queries and unsupported endpoints fail without falling back to an unfiltered listing. A string such as `updated_since=...` is not parsed as a listing parameter. Freshdesk filtered searches are limited to 300 results; narrow the query if it exceeds this limit. The unfiltered listing reads 100 tickets per page on both products. On Freshdesk it is limited to 300 pages (30,000 tickets, newest first) and fails if another page would be required: the task ends `FAILED` after the newest 30,000 tickets, and the older ones need runs with a `created_at` range that matches at most 300 tickets each. The migration form names both limits for a rule on a Freshdesk connection. Continuing past them from a cursor belongs to resumable migrations (JFSHD-164). Freshservice has no such limit, but its API reference advises against page numbers over 500 (50,000 tickets). Provider visibility, archive and indexing restrictions still apply. A Freshservice account with workspaces needs one rule, and so one migration, per workspace: a rule without a workspace migrates the primary workspace only, and the default migration of a rule with a workspace never sends `workspace_id=0`. Changing a rule's workspace backfills nothing; run a migration for the new workspace to bring in its older tickets ([Project Pitfalls §45](project-pitfalls.md)).
+     - On Freshdesk: `company_id:{freshCompanyId}` for a rule with a company, which lists only the tickets of that company (100 per page; also when typed as the query). Freshdesk has no listing parameter for a product, group or ticket type: such a rule reads every ticket in its listing, and tickets outside the rule are reported as skipped.
+     - Custom expressions use the selected platform's filter endpoint. A Freshservice rule with a workspace combines the query with `AND workspace_id:<id>` (see item 2). Invalid queries and unsupported endpoints fail without falling back to an unfiltered listing. A string such as `updated_since=...` is not parsed as a listing parameter. On Freshdesk a query other than `company_id:N` can match at most 300 tickets; for more, run one migration per `created_at` range. A migration without a query or with `company_id:N` has no such limit on Freshdesk: it reads tickets by update time, oldest first, and fails only if more than 30,000 tickets share one update time (or were updated within the last five minutes). Its dry run still counts at most 100 pages (`10000+`). Freshservice has no ticket limit either, but its API reference advises against page numbers over 500 (50,000 tickets). Provider visibility, archive and indexing restrictions still apply. A Freshservice account with workspaces needs one rule, and so one migration, per workspace: a rule without a workspace migrates the primary workspace only, and the default migration of a rule with a workspace never sends `workspace_id=0`. Changing a rule's workspace backfills nothing; run a migration for the new workspace to bring in its older tickets ([Project Pitfalls §45](project-pitfalls.md)).
 
 ---
 
@@ -177,6 +173,7 @@ Initializes and launches a background migration job.
       "failedItems": 0,
       "status": "RUNNING",
       "errors": [],
+      "diagnostics": [],
       "createdAt": "2026-11-05T12:00:00.000Z",
       "updatedAt": "2026-11-05T12:00:00.000Z"
     }
@@ -184,7 +181,7 @@ Initializes and launches a background migration job.
   ```
 
 ### 2.3. List Migration Tasks
-Retrieves up to the 50 most recent migration tasks and their current progress status. Each task has `kind`: `MIGRATION`, or `RECONCILE` for a [link reconcile after a restore](api-reference.md#post-apiintegrationsidreconcile-links), which shares this list, the cancel and the delete routes.
+Retrieves the 50 most recent migration tasks, and every older one that is not finished, with their current progress status. Each task has `kind`: `MIGRATION`, or `RECONCILE` for a [link reconcile after a restore](api-reference.md#post-apiintegrationsidreconcile-links), which shares this list, the cancel and the delete routes.
 
 * **Method**: `GET`
 * **Path**: `/api/migration/tasks`
@@ -195,6 +192,7 @@ Retrieves up to the 50 most recent migration tasks and their current progress st
       {
         "id": "e7b0bcbb-9d7a-4ec2-9e85-3b9944a9582d",
         "integrationId": "d1645e22-cce7-44f2-95db-8fbbcfc656da",
+        "kind": "MIGRATION",
         "direction": "FRESH_TO_JIRA",
         "query": "department_id:52000095855",
         "totalItems": 85,
@@ -206,6 +204,11 @@ Retrieves up to the 50 most recent migration tasks and their current progress st
           "#132400: User ID 999999 not found in Jira",
           "#132451: Invalid attachment format"
         ],
+        "diagnostics": [],
+        "itemsStored": true,
+        "listed": true,
+        "resumable": false,
+        "retryableItems": 2,
         "createdAt": "2026-11-05T12:00:00.000Z",
         "updatedAt": "2026-11-05T12:04:15.000Z"
       }
@@ -213,8 +216,57 @@ Retrieves up to the 50 most recent migration tasks and their current progress st
   }
   ```
 
-### 2.4. Cancel Migration Task
-Stops an in-progress background migration task: no further provider call starts, and the task is `CANCELLING` until the item sync in flight ends, then `CANCELLED`. A task that is not running in this process (also one already `CANCELLING`) answers 404 (`Migration task is not running`).
+| Field | Meaning |
+|---|---|
+| `itemsStored` | The task keeps an item list ([2.8](#28-list-the-records-of-a-migration)). `false` for link reconciles and for tasks made before the list existed. |
+| `listed` | Every record has been listed; `totalItems` is then exact. |
+| `pauseReason` | Only while `PAUSED`: `OPERATOR` (pause request) or `RESTART` (restart, crash or shutdown). |
+| `resumable` | [Resume](#25-resume-a-migration) accepts the task: `PAUSED`, or `FAILED` with records left to list or sync. |
+| `retryableItems` | Failed records of a `COMPLETED` task that [retry-failed](#26-retry-failed-records) syncs again; otherwise 0. |
+
+### 2.4. Pause Migration Task
+Asks a running migration to stop after the provider operation in flight. The task is `PAUSING` until then, and `PAUSED` after.
+
+* **Method**: `POST`
+* **Path**: `/api/migration/pause/:id`
+* **Response `(200 OK)`**:
+  ```json
+  {
+    "success": true
+  }
+  ```
+* **404**: `Migration task is not running` (this server process does not run it, or it is already pausing or cancelling). **409**: `A link reconcile cannot be paused; cancel it instead`.
+
+### 2.5. Resume a Migration
+Continues a `PAUSED` task, or a `FAILED` one with records left to list or sync, on the rule as it is stored now. Records that already have an outcome are not touched. The query of the task stays. If the listing was not finished, it runs again (with the rule's current default query when the task has none).
+
+* **Method**: `POST`
+* **Path**: `/api/migration/resume/:id`
+* **Response `(202 Accepted)`**:
+  ```json
+  {
+    "success": true,
+    "task": { "id": "e7b0bcbb-9d7a-4ec2-9e85-3b9944a9582d", "status": "RUNNING" }
+  }
+  ```
+  `task` is the full task object of [2.3](#23-list-migration-tasks).
+* **404**: `Migration task not found` or `Integration rule not found`.
+* **400**: the rule is disabled, a connection is missing, or the rule's direction does not allow the task's direction.
+* **409**: the task cannot be resumed (`This migration cannot be resumed; start a new one`), it is a link reconcile, another migration or reconcile of the rule runs, sync is paused for maintenance, the rule's stored configuration or a connection cannot be read, or the rule reads its source from another site now (`The rule reads Jira from another site now; start a new migration`, or the same for Freshworks).
+* **503**: the server is shutting down.
+
+### 2.6. Retry Failed Records
+Syncs the failed records of a `COMPLETED` migration again, in the same task. They go back to `PENDING` and the counters go back with them.
+
+* **Method**: `POST`
+* **Path**: `/api/migration/retry-failed/:id`
+* **Response `(202 Accepted)`**: as [resume](#25-resume-a-migration).
+* **Refusals**: as [resume](#25-resume-a-migration); a task without failed records answers 409 `This migration has no failed records to retry`.
+
+### 2.7. Cancel, Delete and Clear
+
+#### Cancel Migration Task
+Stops an in-progress or pausing migration for good: no further provider call starts, and the task is `CANCELLING` until the item sync in flight ends, then `CANCELLED`. A task that is not running in this process (also one already `CANCELLING` or `PAUSED`) answers 404 (`Migration task is not running`). To give up a `PAUSED` task, delete it.
 
 * **Method**: `POST`
 * **Path**: `/api/migration/cancel/:id`
@@ -225,8 +277,8 @@ Stops an in-progress background migration task: no further provider call starts,
   }
   ```
 
-### 2.5. Delete Migration Task
-Deletes a migration task history record from SQLite. Any task that is not `RUNNING` or `CANCELLING` can be deleted; those are refused with 409 (`Cannot delete a running or cancelling migration task; cancel it first or wait for it to stop`), so cancel it and wait for it to turn `CANCELLED` first.
+#### Delete Migration Task
+Deletes a migration task and its item list from SQLite. Any task that is not `RUNNING`, `PAUSING` or `CANCELLING` can be deleted; those are refused with 409 (`Cannot delete a migration task that has not stopped; cancel it first or wait for it to stop`), so cancel it and wait for it to turn `CANCELLED` first.
 
 * **Method**: `DELETE` or `POST`
 * **Path**: `/api/migration/tasks/:id` (or `/api/migration/tasks/:id/delete`)
@@ -237,8 +289,8 @@ Deletes a migration task history record from SQLite. Any task that is not `RUNNI
   }
   ```
 
-### 2.6. Clear Finished Migration Tasks
-Bulk deletes all migration tasks whose status is `COMPLETED`, `FAILED`, or `CANCELLED`.
+#### Clear Finished Migration Tasks
+Bulk deletes all migration tasks whose status is `COMPLETED`, `FAILED`, or `CANCELLED`. `PAUSED` tasks stay.
 
 * **Method**: `POST`
 * **Path**: `/api/migration/clear`
@@ -249,6 +301,32 @@ Bulk deletes all migration tasks whose status is `COMPLETED`, `FAILED`, or `CANC
     "cleared": 4
   }
   ```
+
+### 2.8. List the Records of a Migration
+One page of the item list, in processing order.
+
+* **Method**: `GET`
+* **Path**: `/api/migration/tasks/:id/items`
+* **Query**: `status` (`PENDING`, `SYNCED`, `SKIPPED`, `FAILED`), `q` (up to 200 characters; matches the record or its reason, ignoring case), `limit` (1 to 500, default 100), `after` (the `nextAfter` of the previous page).
+* **Response `(200 OK)`**:
+  ```json
+  {
+    "items": [
+      { "id": 12, "itemKey": "#132400", "status": "FAILED", "reason": "User ID 999999 not found in Jira", "timestamp": "2026-11-05T12:01:10.000Z" }
+    ],
+    "nextAfter": null
+  }
+  ```
+  `itemKey` is the Jira key, or `#` and the ticket id. A `PENDING` item has `reason: null` and `timestamp: null`. A task without an item list, or whose list retention removed, answers an empty page.
+* **400**: `Invalid migration items query`. **404**: `Migration task not found`.
+
+### 2.9. Export the Records as CSV
+Every record of the migration, also the `PENDING` ones.
+
+* **Method**: `GET`
+* **Path**: `/api/migration/tasks/:id/export`
+* **Response `(200 OK)`**: `text/csv` attachment `migration-<id>.csv` with a UTF-8 byte order mark and the columns `record,status,reason,finishedAt,recordUrl`.
+* **404**: `Migration task not found`. **409**: `This task keeps no item list to export`.
 
 ---
 

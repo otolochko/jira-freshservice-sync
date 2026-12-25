@@ -169,7 +169,7 @@ docker compose exec jira-freshservice-sync sh
 | `TRUST_PROXY` | — | Reverse proxy IP/CIDR list (comma-separated) or `true` when reachable only through a proxy, so failed-auth throttling sees real client IPs from `X-Forwarded-For` and HTTPS `Secure` cookies / `Origin` checks honor `X-Forwarded-Proto` |
 | `RETENTION_COMPLETED_JOBS_HOURS` | `24` | Hours to retain `COMPLETED` queue jobs |
 | `RETENTION_FAILED_JOBS_DAYS` | `30` | Days to retain `FAILED` queue jobs and resolved `creation_intents` |
-| `RETENTION_LOGS_DAYS` | `30` | Days to retain `sync_logs` (overridden by a log retention value saved in the dashboard) |
+| `RETENTION_LOGS_DAYS` | `30` | Days to retain `sync_logs` and the item lists of finished migrations (overridden by a log retention value saved in the dashboard) |
 | `TRACE_RETENTION_HOURS` | `24` | Hours to retain debug traces (overridden by the Debug trace retention values saved in the dashboard) |
 | `TRACE_FAILED_RETENTION_DAYS` | `7` | Days to retain the debug traces of failed executions |
 | `TRACE_MAX_MB` | `1024` | Size cap of the debug trace file `sync.traces.db`; the oldest traces are evicted above it |

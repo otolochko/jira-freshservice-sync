@@ -932,6 +932,34 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
     direction changed or the rule disabled during it: nothing queued, the checkpoint kept, the window read again
     once the rule polls that direction).
 
+- **A historical migration lists everything before it syncs anything (JFSHD-164):**
+  - **Rule:** `runBackgroundMigration` first puts the key of every matching record into `migration_items`
+    (`migrationListing.ts`), and only after `listed_at` is set syncs them one by one, each read fresh by the handler
+    (`issue: { key }`, `ticket: { id }`). The item list is the only checkpoint: a resume takes the `PENDING` rows and
+    never a stored page token or page number. A listing that does not reach its end fails the task, and a resume lists
+    again (`INSERT OR IGNORE`). A Freshdesk listing without a query or with only `company_id:N` walks `updated_since`
+    like polling (JFSHD-195), which also lifts the 30,000 ticket limit of page numbers. Within one update second it
+    needs page numbers, where an edit moves the other tickets one place up: such a group is read at least twice and
+    until a whole pass brings no ticket new to the listing (one created since the start does not count). The tickets of
+    the last five minutes, measured at each request, are read the same way and never walked ticket by ticket.
+  - **Why:** a sync updates its records and moved them between the pages that were still to be read, a page token or
+    number is worth nothing after a pause or a restart, and the objects of a search page could be minutes old. Keyset
+    listing is safe only because nothing is synced during it. A listing that counted every update as news, or that moved
+    on with each ticket that settled, never ended on an account with an update every two seconds.
+  - **Known remainders:** a rule disabled during a run turns the remaining records into `SKIPPED`. More than 30,000
+    Freshdesk tickets updated within one second (or within the last five minutes) fail the
+    listing. A connection moved in place to another site during a run is not noticed by that run (a resume checks the
+    site). Listings by page number (Freshservice, Jira Data Center) can still miss a record that leaves the result
+    while it is listed. A resume within seconds of a crash can fail the record whose Jira issue was just created
+    (`Creation outcome unknown`, the search index lags, §7); retry-failed finds it. The Freshdesk listing was not
+    checked live (suspended sandbox).
+  - **Checked live on 2026-12-25 (Jira Cloud, Freshservice):** a page token of another JQL and an invalid one answer
+    HTTP 400 `The provided next page token is invalid or expired`; both Freshservice listings (plain and filter) come
+    newest first by creation time, so a later page number names other tickets once new ones exist. A process killed
+    right after a remote create, in either direction, left one record per source record after the resume.
+  - **Check:** `src/tests/migrationListing.test.ts`, `src/tests/migrationResume.test.ts`,
+    `src/tests/apiMigrationItems.test.ts`, `src/tests/migrationEngine.test.ts`.
+
 ## 9. Freshworks → Jira field values are shaped by the Jira field schema
 
 - **Rule:** `mapCustomFieldsFreshToJira` (`src/services/sync/fieldMappers.ts`) returns the Freshworks values after
@@ -1356,6 +1384,8 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
   reported per record (`Reconcile: …`), never guessed: a token on one side only, an ID field someone typed or a pair
   unlinked later must not become a link.
 - **Rule:** after a restore, never reject an uncertain creation without finding its record first (§28).
+- **Rule:** after a restore, do not resume a restored migration (running ones come back `PAUSED`) or retry its failed
+  records before link reconcile has run for every rule: it would sync records whose links the snapshot lacks.
 - **Why:** the snapshot lacks every `sync_links` row and creation intent created after it, and its `polling_state`
   checkpoints are older. Polling then re-discovers records that were already synchronized (their links are gone) and
   creates a second Jira issue or Freshworks ticket for each; nothing in the database tells them apart, and the
@@ -1404,15 +1434,19 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
   - A creation intent is resolved with the proven counterpart just before the link, and reopened when the link fails;
     a restart during that link leaves it resolved, so a later creation recovers that pair instead of creating a record.
   - A rule whose stored configuration cannot be read is not considered as a possible owner of a field-only pair.
-- **Rule:** a cancelled migration task (historical migration or link reconcile) stays guarded until its provider
-  operation in flight has ended. `cancelMigration` only stops further calls (it drops the task from `runningTasks`) and
-  marks the row `CANCELLING`, only over `RUNNING` (`markMigrationCancelling`, never over a final status); the run writes
-  the final `CANCELLED` itself when that operation ends (`runBackgroundMigration`'s end, the `.catch` of `startMigration`,
+- **Rule:** a cancelled or pausing migration task (historical migration or link reconcile) stays guarded until its
+  provider operation in flight has ended. `cancelMigration` only stops further calls (it drops the task from `runningTasks`) and
+  marks the row `CANCELLING`, over `RUNNING` or `PAUSING` (`markMigrationStopping`, never over a final status);
+  `pauseMigration` does the same with `PAUSING` (historical migrations only, over `RUNNING`). The run writes `CANCELLED`
+  or `PAUSED` itself when that operation ends (`runBackgroundMigration`'s end, the `.catch` of `launch`,
   `LinkReconciler.run`'s final save or the catch of `startReconcile`). Every check that asks whether a task runs
-  (`integrationIsBusy`, `hasRunningMigration`, `hasRunningReconcile`, `deleteMigrationTask`) counts `CANCELLING` like
-  `RUNNING`, so deleting the rule, changing its connections, enabling it after a reconcile, a new migration or
-  reconcile of it and deleting the task stay refused; Clear Finished keeps it; a second cancel answers 404. Startup turns
-  a stored `CANCELLING` row `CANCELLED` (the operation ended with the process), as it turns `RUNNING` into `FAILED`.
+  (`integrationIsBusy`, `hasRunningMigration`, `deleteMigrationTask`) counts `PAUSING` and `CANCELLING`
+  like `RUNNING` (`hasRunningReconcile` only needs `CANCELLING`: a reconcile cannot be paused), so deleting the rule, changing its connections, enabling it after a reconcile, a new migration or
+  reconcile of it and deleting the task stay refused; Clear Finished keeps it; a second cancel answers 404. A `PAUSED` task does not count as
+  running. Startup turns a stored `CANCELLING` row `CANCELLED` (the operation ended with the process), a `PAUSING` one
+  and a `RUNNING` historical migration with an item list `PAUSED` (never resumed by itself: the restart may be a crash
+  the migration caused), and a `RUNNING` reconcile or older migration `FAILED`. A shutdown pauses migrations and cancels
+  reconciles.
 - **Why:** until JFSHD-152 a cancel wrote `CANCELLED` at once, while the item's sync (or the reconcile's read or link)
   was still writing: the rule could then be enabled with the reconcile's last link still being made, deleted or moved to
   other connections under a migration item that was creating records and links scoped to the old connections. A new
@@ -1422,8 +1456,8 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
   connection change refused through the routes, task delete 409, second cancel 404, start 409, then `CANCELLED`, no
   provider call after the cancel and everything accepted), `src/tests/apiReconcileLinks.test.ts` (enabling refused until
   the read in flight ends; a cancel after the final save leaves `COMPLETED`), `src/tests/queueMigration.test.ts` (restart
-  recovery, `markMigrationCancelling` only over `RUNNING`). A new exit path of a run must write a final status, or the
-  rule stays busy until a restart.
+  recovery, `markMigrationStopping`), `src/tests/migrationResume.test.ts` (pause, resume, restart). A new exit path of a run must write a status other than
+  `RUNNING`, `PAUSING` or `CANCELLING`, or the rule stays busy until a restart.
 
 ## 16. Jira scoped tokens and service accounts go through the API gateway
 
@@ -1699,6 +1733,11 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
   `x-html`, and binds a handler that is a bare member reference (`$refs.dialog.close`) to the scope: call it.
 - **Why:** the standard build needed `'unsafe-eval'`. The CSP build rejects such an expression only at runtime, with a
   console error, and the control is dead while every test that runs the code in a VM still passes.
+- **Rule:** a boolean attribute bound to a map entry that may be missing is written `:disabled="!!busy[task.id]"`, never
+  `:disabled="busy[task.id]"` (JFSHD-164).
+  - **Why:** Alpine turns the `undefined` of an expression that contains a dot into `''`, and an empty string sets a
+    boolean attribute: every button was disabled in Chrome while the unit tests passed.
+  - **Check:** the action test in `src/tests/dashboardReconcileLinks.test.ts` asserts that the value is `false`, not falsy.
 - **Check:** `src/tests/dashboardCspExpressions.test.ts` (every directive of `index.html` through the installed
   package's parser, every name against the scope it runs in, the names the evaluator refuses, DOM writes, bare method
   references a handler returns, a component member that hides an enclosing one, the registered components, a
@@ -1730,7 +1769,7 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
   recent activity, Activity logs, the Bulk migration), the Inbox reload on the health tick and
   `queueTick`. It never gates `fetchStats` (the engine state) or `fetchHealth` (the Inbox badge, the health widget, the
   maintenance banner, the rule rows' poll times, the Settings polling card: its `polling` rows are health rows, JFSHD-171, so it rides the ungated 16-second health refresh and also loads on entering the Settings tab, on Refresh and when the browser tab is shown again). Bulk migration reloads on a tick only while `migrationInProgress`
-  (a task `QUEUED`, `RUNNING` or `CANCELLING` in the list, or in the open details dialog); entering its tab, a return to the browser
+  (a task `QUEUED`, `RUNNING`, `PAUSING` or `CANCELLING` in the list, or in the open details dialog); entering its tab, a return to the browser
   tab and its own actions load it. Entering the Overview or Settings tab loads it once whatever the switch says, so a
   page shown while the switch is off never keeps the data of the dashboard's first load. `init()` registers one `visibilitychange` listener, only when
   `document.addEventListener` is a function (the test stubs have none): when the tab is shown again (not
@@ -1960,17 +1999,17 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
   or Closed) while the saved value stayed unchanged, so a save after touching the row could store the wrong status.
 - **Check:** `src/tests/dashboardBindings.test.ts` (every select with `x-for` options has `:selected`); in the browser,
   open a rule with saved statuses on the Status and Priority matrix and compare each shown option with the rule.
-- **Rule:** the Bulk migration task actions follow the server, not the status names of the type. Cancel shows only for
-  a `RUNNING` task; Delete (in the list and the details dialog) shows for every status but `RUNNING` and `CANCELLING`
-  (`isMigrationTaskActive`); Clear Finished shows while `hasFinishedMigrationTasks`, which counts only `COMPLETED`,
-  `FAILED` and `CANCELLED`. A `CANCELLING` task keeps the list polling (`migrationInProgress`), has an amber badge and a
-  note in the details dialog that the current item finishes first. No code writes `QUEUED`:
-  the engine creates every task (migration and reconcile) as `RUNNING`, and `QUEUED` is only the column default.
-- **Why:** `POST /api/migration/cancel/:id` cancels only a task this process runs (404 otherwise, also for a
-  `CANCELLING` one), the delete routes refuse `RUNNING` and `CANCELLING` (409, §15) and `POST /api/migration/clear`
-  removes only those three statuses. Before JFSHD-166 the
-  markup compared with `'PENDING'`, a status migration tasks never have; offering Cancel for a stored `QUEUED` row
-  would have left it with an action that always fails and none that works.
+- **Rule:** the Bulk migration task actions follow the server, not the status names of the type. Cancel shows for a
+  `RUNNING` or `PAUSING` task; Pause only for a `RUNNING` historical migration; Resume and Retry follow the task's
+  `resumable` and `retryableItems` (Clear Finished names how many of the tasks it removes could still go on); Delete (in the list and the details dialog) shows for every status but `RUNNING`,
+  `PAUSING` and `CANCELLING` (`isMigrationTaskActive`); Clear Finished shows while `hasFinishedMigrationTasks`, which
+  counts only `COMPLETED`, `FAILED` and `CANCELLED`. A `PAUSING` or `CANCELLING` task keeps the list polling
+  (`migrationInProgress`). No code writes `QUEUED`: the engine creates every task (migration and reconcile) as
+  `RUNNING`, and `QUEUED` is only the column default.
+- **Why:** pause and cancel act only on a task this process runs (404 otherwise), the delete routes refuse `RUNNING`,
+  `PAUSING` and `CANCELLING` (409, §15) and `POST /api/migration/clear` removes only the three finished statuses.
+  Before JFSHD-166 the markup compared with `'PENDING'`, a status migration tasks never have; offering Cancel for a
+  stored `QUEUED` row would have left it with an action that always fails and none that works.
 - **Check:** `src/tests/dashboardReconcileLinks.test.ts` (the Cancel, Delete and Clear Finished `x-show` per status and
   kind, the `CANCELLING` note), `src/tests/dashboardAutoRefresh.test.ts` (polling while a task is `CANCELLING`).
 - **Rule:** the Sync rules map and the List / Map switch make no request and add no timer or `$watch`: they read
@@ -2281,9 +2320,9 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
   `completePollingCycle` (§8: the checkpoint never moves past what was queued). Nothing writes `polling_state` while
   paused; in particular the no-clients branch (also for a connection that cannot be read) does not call
   `failPollingCycle`. Keep `PollingService.stop()` for shutdown only (it sets `stopping`, which `start()` must clear).
-- **Rule:** historical migration refuses a start with 409 while paused (also when the pause began while the start
-  counted the items); a dry run only reads and stays allowed. A running task waits in `waitForRateLimit` before each
-  page fetch and each item sync, in 1 s slices so cancellation and shutdown are noticed; it stays `RUNNING`, so
+- **Rule:** historical migration refuses a start, resume or retry with 409 while paused (also when the pause began while
+  the start counted the items); a dry run only reads and stays allowed. A running task waits in `waitForRateLimit` before each
+  listing page and each item sync, in 1 s slices so cancellation and shutdown are noticed; it stays `RUNNING`, so
   connection changes of its rule still return 409. An item whose sync already began finishes it with all its writes,
   like a running queue job; `queue.processing` does not count it. Link reconcile (§15) is the exception: it reads
   Jira and Freshworks and writes only local links, so it starts and runs while paused (`ignoreMaintenancePause`; it
@@ -2316,9 +2355,9 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
   it is read on every check, so no in-memory copy can disagree with the route.
 - **Known remainders:** a provider request already in flight when the pause starts completes, and a polling failure it
   causes is recorded as usual; a migration item whose sync had begun finishes, and nothing shows it (`processedItems` changes only
-  after the item's whole sync; after a cancel the task stays `CANCELLING` until that item's sync has ended, so only
-  `CANCELLED` shows that it stopped writing, §15), so a window that allows no write at all needs migrations cancelled
-  well before it; a manual link that passed the check just before the pause
+  after the item's whole sync; after a pause or cancel the task stays `PAUSING` or `CANCELLING` until that item's sync has
+  ended, so only `PAUSED` or `CANCELLED` shows that it stopped writing, §15), so a window that allows no write at all
+  needs migrations paused or cancelled well before it; a manual link that passed the check just before the pause
   began still writes its artifacts; unresolved creation intents and side-effect reservations whose retry job waits behind
   the pause count in the Inbox once they are 15 minutes old (§22), because they really are unresolved.
 - **Check:** `src/tests/maintenancePause.test.ts` (setting semantics and invalid rows, routes, the manual link 409 and
@@ -3376,8 +3415,8 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
     `last_error` (the Queue page shows it as a `RECORD_BUSY` hold, §46), so the real error and the first-auth-rejection
     alert check survive the wait.
   - Historical migration items run next to the slots and meet `RecordBusyError` more often; an item retries it twice,
-    5 s apart, and then fails. Jira → Freshworks migration items use the issue objects of a search page, which can be
-    minutes old (before JFSHD-124 too; the read guard does not cover them), and a moved issue whose new key is not
+    5 s apart, and then fails (retry-failed syncs it again). A migration item carries only the record key or id, so
+    its handler reads the record behind the same guard as a queue job (JFSHD-164). A moved issue whose new key is not
     linked has no pre-read key to compare (the id lock still serializes its creations).
   - API operations that refuse while a record is locked or `PROCESSING` (manual link, unlink, retire, creation-intent
     reject, connection changes, rule delete) answer 409 more often while several jobs run.
@@ -3714,7 +3753,7 @@ storage: docs/database.md (Encryption at Rest).
   a key or stored text (§25).
 - **Rule (no command, no rotation under a running server):** do not add a CLI command or a route that rotates. A second
   process on the database breaks "one server process per database" (the `AppDatabase` constructor returns `PROCESSING`
-  jobs to `PENDING` and fails running migrations), and a running server keeps the key it derived at its start: after a
+  jobs to `PENDING` and pauses or fails running migrations), and a running server keeps the key it derived at its start: after a
   rotation behind its back it could decrypt none of the rotated values and would write new ones with the old key.
 - **Why:** JFSHD-130: a start with a changed `SETTINGS_ENCRYPTION_KEY` was refused, so the only way to a new key was the
   lost-key procedure, which enters every credential again. The `enc:v1:<iv>:<tag>:<ciphertext>` format carries no key
@@ -4730,8 +4769,7 @@ docs/database.md (the trace file); behaviour: docs/sync-engine.md (Debug traces)
     (the Freshworks status or a custom-field mirror), as before; a `FRESH` marker holds the default status write and any
     mapping into the Freshworks standard `status`, whatever Jira field it reads, but not a custom-field mirror of the
     Jira status. A suppressed run (`JIRA_WINS`, `FRESH_WINS`, or a `LAST_WINS` conflict) drops a marker whose side's
-    current status differs from it, unless the read is stale (a record older than the baseline, for example a migration
-    page), which never drops a marker. Both directions decide whether a skip is a real change by the status values (the
+    current status differs from it, unless the read is stale (a record older than the baseline), which never drops a marker. Both directions decide whether a skip is a real change by the status values (the
     ticket's or the issue's status changed since the baseline, or a resumed path), so a forced run or a row edit that
     comes with a real change still records the marker.
   - **Suppressed resume.** A Freshworks → Jira run whose field sync is suppressed and whose `pendingJiraTransition`

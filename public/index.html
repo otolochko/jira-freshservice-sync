@@ -2637,7 +2637,7 @@
     <div x-show="tab === 'migration'" x-cloak class="space-y-6" aria-labelledby="migration-heading">
       
       <div>
-        <p class="text-xs text-slate-400">Sync records that existed before the integration was deployed; preview matches with a dry run first</p>
+        <p class="text-xs text-slate-400">Sync records that existed before the integration was deployed; preview matches with a dry run first. A run can be paused and resumed, also after a restart</p>
       </div>
 
       <!-- Migration Launcher Card -->
@@ -2683,7 +2683,7 @@
               class="w-full bg-slate-900 border border-slate-700/80 rounded-md px-4 py-2 text-sm text-fg font-mono placeholder-slate-500 focus:border-blue-500 transition-colors">
           </div>
           <p class="text-[11px] text-slate-500 mt-1">Leave blank to process all tickets in the selected scope</p>
-          <p x-show="migrationReadsFreshdesk" class="text-[11px] text-slate-500 mt-1">Freshdesk limits: without a query, or with only company_id:N, a run reads the newest 30,000 tickets and fails if there are more; any other query can match at most 300. For more, run one query per created_at range.</p>
+          <p x-show="migrationReadsFreshdesk" class="text-[11px] text-slate-500 mt-1">Freshdesk limits: a query other than company_id:N can match at most 300 tickets; for more, run one query per created_at range.</p>
         </div>
 
         <!-- Controls: Dry Run & Execute -->
@@ -2851,13 +2851,14 @@
                   </td>
                   <td class="py-3 px-4">
                     <div class="flex items-center gap-2.5">
-                      <div class="w-24 bg-slate-800 rounded-full h-2 overflow-hidden border border-slate-700/50">
+                      <span x-show="migrationListing(task)" class="text-slate-300 text-[11px] whitespace-nowrap">Listing records…</span>
+                      <div x-show="!migrationListing(task)" class="w-24 bg-slate-800 rounded-full h-2 overflow-hidden border border-slate-700/50">
                         <div 
                           class="h-2 rounded-full transition-[width] duration-300"
                           :class="task.status === 'FAILED' ? 'bg-rose-500' : 'bg-blue-500'" 
                           :style="{ width: migrationProgress(task) + '%' }"></div>
                       </div>
-                      <span class="text-slate-400 font-mono text-[11px]" x-text="task.processedItems + ' / ' + task.totalItems"></span>
+                      <span class="text-slate-400 font-mono text-[11px]" x-text="task.processedItems + ' / ' + migrationTotal(task)"></span>
                     </div>
                   </td>
                   <td class="py-3 px-4 font-mono text-[11px]">
@@ -2914,17 +2915,18 @@
                       :class="{
                         'bg-emerald-500/10 text-emerald-400 border border-emerald-500/20': task.status === 'COMPLETED',
                         'bg-blue-500/10 text-blue-400 border border-blue-500/20': task.status === 'RUNNING',
-                        'bg-amber-500/10 text-amber-400 border border-amber-500/20': task.status === 'CANCELLING',
+                        'bg-amber-500/10 text-amber-400 border border-amber-500/20': task.status === 'PAUSING' || task.status === 'CANCELLING',
                         'bg-rose-500/10 text-rose-400 border border-rose-500/20': task.status === 'FAILED',
-                        'bg-slate-700 text-slate-300': task.status === 'CANCELLED'
+                        'bg-slate-700 text-slate-300': task.status === 'PAUSED' || task.status === 'CANCELLED'
                       }">
                       <i x-show="task.status === 'FAILED'" class="icon-triangle-alert text-[11px]"></i>
                       <span x-text="task.status"></span>
                     </span>
+                    <span x-show="task.pauseReason === 'RESTART'" class="block mt-1 text-[11px] text-slate-400">by a server restart</span>
                   </td>
                   <td class="py-3 px-4 text-slate-400 font-mono text-[11px] whitespace-nowrap" x-text="queueDate(task.createdAt) || '-'"></td>
                   <td class="py-3 px-4 text-right">
-                    <div class="flex items-center justify-end gap-1.5">
+                    <div class="flex flex-wrap items-center justify-end gap-1.5">
                       <!-- Inspect details button -->
                       <button 
                         @click="openMigrationDetails(task)"
@@ -2934,11 +2936,41 @@
                         <span>Details</span>
                       </button>
 
+                      <!-- Pause, resume and retry of a historical migration (JFSHD-164) -->
+                      <button
+                        type="button"
+                        x-show="task.status === 'RUNNING' && task.kind !== 'RECONCILE'"
+                        @click="pauseMigration(task.id)"
+                        :disabled="!!migrationBusyTasks[task.id]"
+                        aria-label="Pause migration"
+                        title="Pause migration"
+                        class="px-2 py-1 bg-card hover:bg-slate-800 text-fg rounded-lg text-[11px] border border-slate-700 cursor-pointer transition-colors disabled:opacity-50 disabled:cursor-not-allowed">
+                        <i class="icon-pause text-xs" aria-hidden="true"></i>
+                      </button>
+                      <button
+                        type="button"
+                        x-show="task.resumable"
+                        @click="resumeMigration(task.id)"
+                        :disabled="!!migrationBusyTasks[task.id]"
+                        aria-label="Resume migration"
+                        title="Resume migration"
+                        class="px-2 py-1 bg-card hover:bg-slate-800 text-fg rounded-lg text-[11px] border border-slate-700 cursor-pointer transition-colors disabled:opacity-50 disabled:cursor-not-allowed">
+                        <i class="icon-play text-xs" aria-hidden="true"></i>
+                      </button>
+                      <button
+                        type="button"
+                        x-show="task.retryableItems > 0"
+                        @click="retryFailedMigration(task.id)"
+                        :disabled="!!migrationBusyTasks[task.id]"
+                        class="px-2.5 py-1 bg-card hover:bg-slate-800 text-fg rounded-lg text-[11px] font-medium border border-slate-700 whitespace-nowrap cursor-pointer transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
+                        x-text="'Retry ' + task.retryableItems + ' failed'"></button>
+
                       <!-- Cancel button -->
                       <button 
-                        x-show="task.status === 'RUNNING'"
+                        x-show="task.status === 'RUNNING' || task.status === 'PAUSING'"
                         @click="cancelMigration(task.id)"
-                        class="px-2.5 py-1 bg-card hover:bg-rose-500/10 text-rose-400 rounded-lg text-[11px] font-medium border border-slate-700 cursor-pointer transition-colors">
+                        :disabled="!!migrationBusyTasks[task.id]"
+                        class="px-2.5 py-1 bg-card hover:bg-rose-500/10 text-rose-400 rounded-lg text-[11px] font-medium border border-slate-700 cursor-pointer transition-colors disabled:opacity-50 disabled:cursor-not-allowed">
                         Cancel
                       </button>
 
@@ -3170,7 +3202,7 @@
             x-model="retentionForm.logsDays"
             class="w-full bg-slate-900 border border-slate-700/80 rounded-md px-3.5 py-2 text-sm text-fg focus:border-blue-500 transition-colors">
         </div>
-        <p class="text-xs text-slate-400">Older entries are deleted by the hourly cleanup. Lowering the value permanently deletes older entries at the next cleanup.</p>
+        <p class="text-xs text-slate-400">Older entries, and the record lists of older finished migrations, are deleted by the hourly cleanup. Lowering the value permanently deletes them at the next cleanup.</p>
         <p class="text-xs text-slate-400" x-text="retentionForm.source === 'settings' ? 'Set in the dashboard' : retentionForm.source === 'environment' ? 'From the RETENTION_LOGS_DAYS environment variable' : 'Default'"></p>
         <div class="pt-3 border-t border-slate-800 flex justify-end">
           <button
@@ -6998,9 +7030,9 @@
             <span class="px-2.5 py-0.5 rounded-full text-[11px] font-semibold" :class="{
               'bg-emerald-500/10 text-emerald-400 border border-emerald-500/20': migrationTask.status === 'COMPLETED',
               'bg-blue-500/10 text-blue-400 border border-blue-500/20': migrationTask.status === 'RUNNING',
-              'bg-amber-500/10 text-amber-400 border border-amber-500/20': migrationTask.status === 'CANCELLING',
+              'bg-amber-500/10 text-amber-400 border border-amber-500/20': migrationTask.status === 'PAUSING' || migrationTask.status === 'CANCELLING',
               'bg-rose-500/10 text-rose-400 border border-rose-500/20': migrationTask.status === 'FAILED',
-              'bg-slate-700 text-slate-300': migrationTask.status === 'CANCELLED'
+              'bg-slate-700 text-slate-300': migrationTask.status === 'PAUSED' || migrationTask.status === 'CANCELLED'
             }" x-text="migrationTask.status"></span>
             
             <span class="px-2 py-0.5 rounded text-[11px] font-semibold"
@@ -7077,23 +7109,23 @@
 
         <!-- KPI Metrics Counters -->
         <div class="grid grid-cols-2 sm:grid-cols-5 gap-3">
-          <div @click="migrationDiagnosticTab = 'ALL'" class="bg-slate-800/50 hover:bg-slate-800 border border-slate-700/60 hover:border-slate-500 rounded-md p-3 text-center cursor-pointer transition-colors" title="Click to view all items">
+          <div @click="showMigrationItems('ALL')" class="bg-slate-800/50 hover:bg-slate-800 border border-slate-700/60 hover:border-slate-500 rounded-md p-3 text-center cursor-pointer transition-colors" title="Click to view all items">
             <span class="text-[11px] font-semibold text-slate-400 block mb-1">Total scope</span>
-            <span class="text-base font-semibold font-mono text-fg" x-text="migrationTask.totalItems || 0"></span>
+            <span class="text-base font-semibold font-mono text-fg" x-text="migrationTotal(migrationTask)"></span>
           </div>
-          <div @click="migrationDiagnosticTab = 'ALL'" class="bg-slate-800/50 hover:bg-slate-800 border border-slate-700/60 hover:border-slate-500 rounded-md p-3 text-center cursor-pointer transition-colors" title="Click to view all processed items">
+          <div @click="showMigrationItems('ALL')" class="bg-slate-800/50 hover:bg-slate-800 border border-slate-700/60 hover:border-slate-500 rounded-md p-3 text-center cursor-pointer transition-colors" title="Click to view all processed items">
             <span class="text-[11px] font-semibold text-slate-400 block mb-1">Processed</span>
             <span class="text-base font-semibold font-mono text-fg" x-text="migrationTask.processedItems || 0"></span>
           </div>
-          <div @click="migrationDiagnosticTab = 'SYNCED'" class="bg-emerald-500/10 hover:bg-emerald-500/20 border border-emerald-500/20 hover:border-emerald-500/40 rounded-md p-3 text-center cursor-pointer transition-colors" :title="migrationTask.kind === 'RECONCILE' ? 'Click to view linked pairs' : 'Click to view synced items'">
+          <div @click="showMigrationItems('SYNCED')" class="bg-emerald-500/10 hover:bg-emerald-500/20 border border-emerald-500/20 hover:border-emerald-500/40 rounded-md p-3 text-center cursor-pointer transition-colors" :title="migrationTask.kind === 'RECONCILE' ? 'Click to view linked pairs' : 'Click to view synced items'">
             <span class="text-[11px] font-semibold text-emerald-400 block mb-1" x-text="migrationTask.kind === 'RECONCILE' ? 'Linked' : 'Synced OK'"></span>
             <span class="text-base font-semibold font-mono text-emerald-400" x-text="migrationTask.successItems || 0"></span>
           </div>
-          <div @click="migrationDiagnosticTab = 'SKIPPED'" class="bg-amber-500/10 hover:bg-amber-500/20 border border-amber-500/20 hover:border-amber-500/40 rounded-md p-3 text-center cursor-pointer transition-colors" title="Click to view skipped items & exact reasons">
+          <div @click="showMigrationItems('SKIPPED')" class="bg-amber-500/10 hover:bg-amber-500/20 border border-amber-500/20 hover:border-amber-500/40 rounded-md p-3 text-center cursor-pointer transition-colors" title="Click to view skipped items & exact reasons">
             <span class="text-[11px] font-semibold text-amber-400 block mb-1">Skipped</span>
             <span class="text-base font-semibold font-mono text-amber-400" x-text="migrationSkippedItems(migrationTask)"></span>
           </div>
-          <div @click="migrationDiagnosticTab = 'FAILED'" class="border rounded-md p-3 text-center cursor-pointer transition-colors" :class="(migrationTask.failedItems > 0 || migrationTaskErrors.length > 0) ? 'bg-rose-500/10 hover:bg-rose-500/20 border-rose-500/30 hover:border-rose-500/50' : 'bg-slate-800/50 hover:bg-slate-800 border-slate-700/60 hover:border-slate-500'" title="Click to view failed items">
+          <div @click="showMigrationItems('FAILED')" class="border rounded-md p-3 text-center cursor-pointer transition-colors" :class="(migrationTask.failedItems > 0 || migrationTaskErrors.length > 0) ? 'bg-rose-500/10 hover:bg-rose-500/20 border-rose-500/30 hover:border-rose-500/50' : 'bg-slate-800/50 hover:bg-slate-800 border-slate-700/60 hover:border-slate-500'" title="Click to view failed items">
             <span class="text-[11px] font-semibold block mb-1" :class="(migrationTask.failedItems > 0 || migrationTaskErrors.length > 0) ? 'text-rose-400' : 'text-slate-400'" x-text="migrationTask.kind !== 'RECONCILE' ? 'Failed' : migrationTask.failedItems || !migrationTaskErrors.length ? 'Need review' : 'Errors'"></span>
             <span class="text-base font-semibold font-mono" :class="(migrationTask.failedItems > 0 || migrationTaskErrors.length > 0) ? 'text-rose-400' : 'text-slate-400'" x-text="migrationTask.failedItems || migrationTaskErrors.length"></span>
           </div>
@@ -7111,7 +7143,16 @@
               </template>
             </div>
 
-            <!-- Actions: Copy diagnostics JSON -->
+            <!-- Actions: the CSV of the item list, or the diagnostics as JSON for a task without one -->
+            <template x-if="migrationTask.itemsStored">
+              <button
+                type="button"
+                @click="exportMigrationItems()"
+                :disabled="migrationExporting"
+                class="text-xs text-slate-300 hover:text-fg cursor-pointer flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-slate-800 border border-slate-700 hover:bg-slate-700 transition-colors self-start sm:self-auto disabled:opacity-50 disabled:cursor-not-allowed">
+                <i :class="migrationExporting ? 'icon-loader-circle animate-spin' : 'icon-download'" aria-hidden="true"></i> Export CSV
+              </button>
+            </template>
             <template x-if="migrationTaskDiagnostics.length > 0">
               <button
                 @click="copyMigrationDiagnostics()"
@@ -7121,49 +7162,61 @@
             </template>
           </div>
 
-          <template x-if="migrationTaskDiagnostics.length > 0">
+          <template x-if="migrationTask.itemsStored || migrationTaskDiagnostics.length > 0">
             <div class="space-y-3">
               <!-- Filter Tabs & Search Bar -->
-              <div class="flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-2">
-                <div class="flex items-center gap-1 bg-slate-950 p-1 rounded-md border border-slate-800 text-xs">
+              <div class="flex flex-col sm:flex-row sm:flex-wrap items-stretch sm:items-center justify-between gap-2">
+                <div class="flex flex-wrap items-center gap-1 bg-slate-950 p-1 rounded-md border border-slate-800 text-xs">
                   <button 
-                    @click="migrationDiagnosticTab = 'ALL'"
+                    @click="showMigrationItems('ALL')"
                     :class="migrationDiagnosticTab === 'ALL' ? 'bg-slate-800 text-fg shadow-sm' : 'text-slate-400 hover:text-slate-200'"
                     class="px-2.5 py-1 rounded-lg font-medium transition-colors cursor-pointer flex items-center gap-1.5">
                     <span>All</span>
-                    <span class="text-[11px] font-mono px-1.5 py-0.2 rounded bg-slate-900 border border-slate-700" x-text="selectedMigrationTask.diagnostics.length"></span>
+                    <span class="text-[11px] font-mono px-1.5 py-0.2 rounded bg-slate-900 border border-slate-700" x-text="migrationTabCount('ALL')"></span>
                   </button>
                   <button 
-                    @click="migrationDiagnosticTab = 'SYNCED'"
+                    @click="showMigrationItems('SYNCED')"
                     :class="migrationDiagnosticTab === 'SYNCED' ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/30' : 'text-slate-400 hover:text-slate-200'"
                     class="px-2.5 py-1 rounded-lg font-medium transition-colors cursor-pointer flex items-center gap-1.5">
                     <i class="icon-check text-[11px] text-emerald-400"></i>
                     <span x-text="selectedMigrationTask.kind === 'RECONCILE' ? 'Linked' : 'Synced'"></span>
-                    <span class="text-[11px] font-mono px-1.5 py-0.2 rounded bg-slate-900 border border-slate-700 text-emerald-400" x-text="migrationDiagnosticCount('SYNCED')"></span>
+                    <span class="text-[11px] font-mono px-1.5 py-0.2 rounded bg-slate-900 border border-slate-700 text-emerald-400" x-text="migrationTabCount('SYNCED')"></span>
                   </button>
                   <button 
-                    @click="migrationDiagnosticTab = 'SKIPPED'"
+                    @click="showMigrationItems('SKIPPED')"
                     :class="migrationDiagnosticTab === 'SKIPPED' ? 'bg-amber-500/20 text-amber-300 border border-amber-500/30' : 'text-slate-400 hover:text-slate-200'"
                     class="px-2.5 py-1 rounded-lg font-medium transition-colors cursor-pointer flex items-center gap-1.5">
                     <i class="icon-skip-forward text-[11px] text-amber-400"></i>
                     <span>Skipped</span>
-                    <span class="text-[11px] font-mono px-1.5 py-0.2 rounded bg-slate-900 border border-slate-700 text-amber-400" x-text="migrationDiagnosticCount('SKIPPED')"></span>
+                    <span class="text-[11px] font-mono px-1.5 py-0.2 rounded bg-slate-900 border border-slate-700 text-amber-400" x-text="migrationTabCount('SKIPPED')"></span>
                   </button>
                   <button 
-                    @click="migrationDiagnosticTab = 'FAILED'"
+                    @click="showMigrationItems('FAILED')"
                     :class="migrationDiagnosticTab === 'FAILED' ? 'bg-rose-500/20 text-rose-300 border border-rose-500/30' : 'text-slate-400 hover:text-slate-200'"
                     class="px-2.5 py-1 rounded-lg font-medium transition-colors cursor-pointer flex items-center gap-1.5">
                     <i class="icon-triangle-alert text-[11px] text-rose-400"></i>
                     <span x-text="selectedMigrationTask.kind === 'RECONCILE' ? 'Need review' : 'Failed'"></span>
-                    <span class="text-[11px] font-mono px-1.5 py-0.2 rounded bg-slate-900 border border-slate-700 text-rose-400" x-text="migrationDiagnosticCount('FAILED')"></span>
+                    <span class="text-[11px] font-mono px-1.5 py-0.2 rounded bg-slate-900 border border-slate-700 text-rose-400" x-text="migrationTabCount('FAILED')"></span>
+                  </button>
+                  <button
+                    type="button"
+                    x-show="migrationTask.itemsStored && (migrationItemsLeft(migrationTask) > 0 || migrationDiagnosticTab === 'PENDING')"
+                    @click="showMigrationItems('PENDING')"
+                    :class="migrationDiagnosticTab === 'PENDING' ? 'bg-slate-800 text-fg shadow-sm' : 'text-slate-400 hover:text-slate-200'"
+                    class="px-2.5 py-1 rounded-lg font-medium transition-colors cursor-pointer flex items-center gap-1.5">
+                    <span>Not synced yet</span>
+                    <span class="text-[11px] font-mono px-1.5 py-0.2 rounded bg-slate-900 border border-slate-700" x-text="migrationTabCount('PENDING')"></span>
                   </button>
                 </div>
 
-                <div class="relative flex-1 sm:max-w-xs">
+                <div class="relative flex-1 sm:min-w-[12rem] sm:max-w-xs">
                   <i class="icon-search absolute left-3 top-2.5 text-slate-500 text-xs"></i>
                   <input 
                     type="text" 
                     x-model="migrationDiagnosticSearch"
+                    @input="searchMigrationItems()"
+                    maxlength="200"
+                    aria-label="Search key or reason"
                     placeholder="Search key or reason..."
                     class="w-full bg-slate-950 border border-slate-800 rounded-md pl-8 pr-3 py-1.5 text-xs text-fg font-mono placeholder-slate-600 focus:border-blue-500 focus:outline-none transition-colors">
                 </div>
@@ -7171,9 +7224,10 @@
 
               <!-- Diagnostics Items List -->
               <div class="max-h-72 overflow-y-auto space-y-2 pr-1">
-                <template x-for="(item, idx) in filteredMigrationDiagnostics()" :key="idx">
+                <template x-for="(item, idx) in shownMigrationItems()" :key="idx">
                   <div class="border rounded-md p-3 flex flex-col gap-1.5 transition-colors"
                     :class="{
+                      'bg-slate-800/30 border-slate-700/60': item.status === 'PENDING',
                       'bg-emerald-500/5 border-emerald-500/20 hover:border-emerald-500/40': item.status === 'SYNCED',
                       'bg-amber-500/5 border-amber-500/20 hover:border-amber-500/40': item.status === 'SKIPPED',
                       'bg-rose-500/5 border-rose-500/20 hover:border-rose-500/40': item.status === 'FAILED'
@@ -7183,22 +7237,24 @@
                         <span class="font-mono font-semibold text-xs text-fg select-all" x-text="item.itemKey"></span>
                         <span class="px-2 py-0.5 rounded-full text-[11px] font-semibold  border"
                           :class="{
+                            'bg-slate-800 text-slate-300 border-slate-700': item.status === 'PENDING',
                             'bg-emerald-500/10 text-emerald-400 border-emerald-500/30': item.status === 'SYNCED',
                             'bg-amber-500/10 text-amber-400 border-amber-500/30': item.status === 'SKIPPED',
                             'bg-rose-500/10 text-rose-400 border-rose-500/30': item.status === 'FAILED'
                           }">
                           <i :class="{
+                            'icon-clock mr-1': item.status === 'PENDING',
                             'icon-check mr-1': item.status === 'SYNCED',
                             'icon-skip-forward mr-1': item.status === 'SKIPPED',
                             'icon-triangle-alert mr-1': item.status === 'FAILED'
                           }"></i>
-                          <span x-text="selectedMigrationTask.kind === 'RECONCILE' ? ({ SYNCED: 'Linked', SKIPPED: 'Skipped', FAILED: 'Needs review' })[item.status] || item.status : item.status"></span>
+                          <span x-text="migrationItemLabel(item.status)"></span>
                         </span>
                       </div>
                       <span class="font-mono text-[11px] text-slate-500" x-text="formatDate(item.timestamp)"></span>
                     </div>
 
-                    <div class="text-xs font-mono break-all select-all flex items-start gap-1.5"
+                    <div x-show="item.reason" class="text-xs font-mono break-all select-all flex items-start gap-1.5"
                       :class="{
                         'text-emerald-300': item.status === 'SYNCED',
                         'text-amber-300': item.status === 'SKIPPED',
@@ -7210,16 +7266,23 @@
                   </div>
                 </template>
 
-                <template x-if="filteredMigrationDiagnostics().length === 0">
-                  <div class="bg-slate-950/60 border border-slate-800 rounded-md p-4 text-center text-xs text-slate-500">
-                    No items match the current tab or search criteria.
-                  </div>
-                </template>
+                <div x-show="migrationItemsNotice" role="status" class="bg-slate-950/60 border border-slate-800 rounded-md p-4 text-center text-xs text-slate-400" x-text="migrationItemsNotice"></div>
+
+                <div x-show="migrationItemsNextAfter !== null" class="flex justify-center">
+                  <button
+                    type="button"
+                    @click="fetchMigrationItems('more')"
+                    :aria-disabled="migrationItemsLoading ? 'true' : 'false'"
+                    :class="migrationItemsLoading ? 'opacity-50 cursor-not-allowed' : 'cursor-pointer'"
+                    class="px-3 py-1.5 bg-card hover:bg-slate-800 text-fg text-xs font-medium rounded-md border border-slate-700 transition-colors">
+                    Load more
+                  </button>
+                </div>
               </div>
             </div>
           </template>
 
-          <template x-if="migrationTaskDiagnostics.length === 0">
+          <template x-if="!migrationTask.itemsStored && migrationTaskDiagnostics.length === 0">
             <div class="bg-slate-800/30 border border-slate-700/50 rounded-md p-3.5 text-xs text-slate-400 flex items-center gap-2.5">
               <i class="icon-info text-slate-400"></i>
               <span>No per-item diagnostics recorded for this task (legacy task or zero items processed yet).</span>

@@ -27,7 +27,7 @@ export interface TraceDetailState {
 const pad = (n: number, width = 2) => String(n).padStart(width, '0');
 
 /** Saves a response body as a file through a temporary link (the dashboard's download pattern). */
-async function saveAsFile(res: Response, filename: string): Promise<void> {
+export async function saveAsFile(res: Response, filename: string): Promise<void> {
   const url = URL.createObjectURL(await res.blob());
   const a = document.createElement('a');
   a.href = url;

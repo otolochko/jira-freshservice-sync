@@ -1,21 +1,25 @@
 import crypto from 'node:crypto';
-import { AppDatabase, ConnectionUnreadableError } from '../../db/database.js';
+import { AppDatabase, ConnectionUnreadableError, connectionSiteKey } from '../../db/database.js';
 import { withLogRun } from '../../db/logRun.js';
 import { SyncEngine } from '../sync/syncEngine.js';
+import type { IntegrationClients } from '../sync/handlerContext.js';
 import { ManualLinkError, ManualLinkService } from '../sync/manualLinkService.js';
-import { extractFilterConditions } from '../sync/triggerFilters.js';
 import { OVERLAP_MS } from '../polling/pollingService.js';
-import { classifySyncError, sanitizeProviderDetail } from '../queue/errorClassifier.js';
+import { classifySyncError } from '../queue/errorClassifier.js';
+import { serializeErrorSafely } from '../http/logSafety.js';
 import { RateLimitPause, applyRateLimit, rateLimitedConnections } from '../queue/rateLimitPause.js';
 import { LinkReconciler } from './linkReconciler.js';
-import { FreshTicket, IntegrationRule, MigrationTask, MigrationItemDiagnostic } from '../../types/index.js';
+import { defaultFreshFilter, listFreshTicketIds, listJiraIssueKeys, ticketsInMigrationScope } from './migrationListing.js';
+import type { IntegrationRule, MigrationItemDiagnostic, MigrationPauseReason, MigrationTask } from '../../types/index.js';
 
 /** Same page cap as the Freshworks creation-marker scan. */
 const MAX_DRY_RUN_PAGES = 100;
-/** Same page cap as PollingService for Jira discovery. */
-const MAX_JIRA_MIGRATION_PAGES = 10_000;
 /** Longest single sleep while waiting out a rate limit or retry, so cancellation is noticed promptly. */
 const PAUSE_SLICE_MS = 1000;
+/** Rate limit courtesy pause between two pages of a listing. */
+const PAGE_PAUSE_MS = 500;
+/** Errors a task row keeps; the item list has the outcome of every record. */
+const MAX_TASK_ERRORS = 50;
 
 export type MigrationErrorStatus = 400 | 404 | 409 | 503;
 
@@ -43,34 +47,16 @@ function isKnownProviderValidationError(err: unknown): boolean {
   return /Freshdesk .*?(?:300 ticket limit|page limit)|Invalid company ID in migration filter/i.test(msg);
 }
 
-/** The default Freshworks query of a rule: its department or company; the other routing fields have no listing parameter and are checked per ticket. */
-function defaultFreshFilter(integration: IntegrationRule): string {
-  if (integration.freshDepartmentId) return `department_id:${integration.freshDepartmentId}`;
-  return integration.freshCompanyId ? `company_id:${integration.freshCompanyId}` : '';
-}
-
-/** Checks a department or company scope on each ticket too: Freshservice accepts `department_id` in a query but does not document it. */
-function ticketsInMigrationScope(filter: string, tickets: FreshTicket[]): FreshTicket[] {
-  const match = filter.trim().match(/^(department|company)_id:(\d+)$/);
-  if (!match) return tickets;
-  const key = `${match[1]}_id`;
-  const scopeId = Number(match[2]);
-  return tickets.filter(ticket => {
-    if (!Object.hasOwn(ticket, key)) throw new Error(`Cannot verify migration ${match[1]} scope: ticket has no ${key}`);
-    return Number(ticket[key]) === scopeId;
-  });
-}
-
 /** Options of the migration engine. */
 export interface MigrationEngineOptions {
   /** The maintenance pause: while it returns true no migration starts and running ones wait before their next call (default: never paused). */
   isPaused?: () => boolean;
 }
 
-/** Refusal of a start while sync is paused for maintenance. */
+/** Refusal of a start, resume or retry while sync is paused for maintenance. */
 export const MAINTENANCE_START_ERROR = 'Sync is paused for maintenance; resume it before starting a migration';
 
-/** Refusal of a link reconcile whose rule's stored configuration cannot be parsed (never the parse text, Project Pitfalls §25). */
+/** Refusal of a link reconcile or a resume whose rule's stored configuration cannot be parsed (never the parse text, Project Pitfalls §25). */
 export const RECONCILE_RULE_UNREADABLE = "The rule's stored configuration cannot be read";
 
 export class MigrationEngine {
@@ -82,7 +68,7 @@ export class MigrationEngine {
   private stopping = false;
   /** Overridable so tests do not really wait between transient retries. */
   protected sleep = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms));
-  /** Overridable clock (epoch ms) of the link reconcile window. */
+  /** Overridable clock (epoch ms) of the link reconcile window and the Freshdesk listing. */
   protected now = () => Date.now();
   /** Stateless; link reconcile links the pairs it proves through it. */
   private readonly manualLinks: ManualLinkService;
@@ -183,7 +169,7 @@ export class MigrationEngine {
     direction: 'JIRA_TO_FRESH' | 'FRESH_TO_JIRA';
     query?: string;
   }): Promise<MigrationTask> {
-    const { integration } = this.validateMigrationRequest(params, { requireEnabled: true });
+    this.validateMigrationRequest(params, { requireEnabled: true });
     // A dry run stays allowed while paused: it only reads.
     if (this.isPaused()) throw new MigrationError(409, MAINTENANCE_START_ERROR);
 
@@ -209,7 +195,8 @@ export class MigrationEngine {
         console.warn('Dry run count failed during startMigration:', sanitized);
       }
 
-      if (this.stopping) throw new MigrationError(503, 'Migration engine is shutting down');
+      // Again after the count: the rule may have been changed or deleted meanwhile, and nothing below awaits.
+      const { integration } = this.validateMigrationRequest(params, { requireEnabled: true });
       if (this.isPaused()) throw new MigrationError(409, MAINTENANCE_START_ERROR);
       if (typeof this.db.hasRunningMigration === 'function' && this.db.hasRunningMigration(params.integrationId)) {
         throw new MigrationError(409, 'A migration is already running for this integration');
@@ -231,54 +218,95 @@ export class MigrationEngine {
         updatedAt: new Date().toISOString()
       };
 
-      this.db.createMigrationTask(task);
-      this.runningTasks.add(taskId);
-
-      if (typeof this.db.addLog === 'function') {
-        this.db.addLog({
-          id: crypto.randomUUID(),
-          integrationId: task.integrationId,
-          triggerSource: 'MIGRATION',
-          action: 'RECONCILE',
-          status: 'SUCCESS',
-          message: `Historical migration started (${task.direction}) for rule "${integration.name}": ${countError ? 'item count unavailable' : `~${totalItems} items estimated`}`
-        });
-      }
-
-      // Run migration in the background
-      const active = this.runBackgroundMigration(task).catch(err => {
-        if (err instanceof MigrationCancelledError || !this.runningTasks.has(taskId)) {
-          this.db.updateMigrationProgress(taskId, { status: 'CANCELLED' });
-          return;
-        }
-        const sanitized = classifySyncError(err).sanitizedMessage;
-        this.db.updateMigrationProgress(taskId, {
-          status: 'FAILED',
-          errors: [sanitized]
-        });
-        if (typeof this.db.addLog === 'function') {
-          this.db.addLog({
-            id: crypto.randomUUID(),
-            integrationId: task.integrationId,
-            triggerSource: 'MIGRATION',
-            action: 'RECONCILE',
-            status: 'FAILED',
-            message: `Historical migration failed: ${sanitized}`,
-            error: sanitized
-          });
-        }
-      }).finally(() => {
-        this.runningTasks.delete(taskId);
-        this.activeTasks.delete(taskId);
-        this.activeIntegrations.delete(task.integrationId);
-      });
-      this.activeTasks.set(taskId, active);
-
+      this.db.createMigrationTask(task, this.sourceSite(integration, params.direction));
+      this.logTask(task, 'SUCCESS', `Historical migration started (${task.direction}) for rule "${integration.name}": ${countError ? 'item count unavailable' : `~${totalItems} items estimated`}`);
+      this.launch(task);
       return task;
     } catch (err) {
       this.activeIntegrations.delete(params.integrationId);
       throw err;
     }
+  }
+
+  /**
+   * Continues a stopped historical migration in the background, on the rule as it is stored now (JFSHD-164): a PAUSED or
+   * FAILED one with the records it had not synced yet, or with `retryFailed` a COMPLETED one with the records that failed.
+   * Records that already have an outcome are not touched. Every check and the change to RUNNING run with no await between
+   * them, like a start's.
+   * @throws MigrationError 503 shutting down; 404 task or rule missing; 400 rule disabled, connections missing or direction
+   * not synced; 409 anything else that does not allow it now.
+   */
+  resumeMigration(taskId: string, options: { retryFailed?: boolean } = {}): MigrationTask {
+    if (this.stopping) throw new MigrationError(503, 'Migration engine is shutting down');
+    const retryFailed = options.retryFailed === true;
+    const task = this.db.getMigrationTask(taskId);
+    if (!task) throw new MigrationError(404, 'Migration task not found');
+    if (task.kind === 'RECONCILE' || task.direction === 'BIDIRECTIONAL') throw new MigrationError(409, 'A link reconcile cannot be resumed; start it again');
+    if (!(retryFailed ? task.retryableItems : task.resumable)) {
+      throw new MigrationError(409, retryFailed ? 'This migration has no failed records to retry' : 'This migration cannot be resumed; start a new one');
+    }
+    try {
+      this.db.getIntegration(task.integrationId);
+    } catch {
+      throw new MigrationError(409, RECONCILE_RULE_UNREADABLE);
+    }
+    let integration: IntegrationRule;
+    try {
+      ({ integration } = this.validateMigrationRequest({ integrationId: task.integrationId, direction: task.direction }, { requireEnabled: true }));
+    } catch (error) {
+      if (error instanceof ConnectionUnreadableError) throw new MigrationError(409, error.message);
+      throw error;
+    }
+    if (this.isPaused()) throw new MigrationError(409, MAINTENANCE_START_ERROR);
+    if (this.activeIntegrations.has(task.integrationId) || this.db.hasRunningMigration(task.integrationId)) {
+      throw new MigrationError(409, 'A migration is already running for this integration');
+    }
+    // The keys on the item list name other records on another site.
+    if (this.sourceSite(integration, task.direction) !== this.db.getMigrationSourceSite(taskId)) {
+      throw new MigrationError(409, `The rule reads ${task.direction === 'JIRA_TO_FRESH' ? 'Jira' : 'Freshworks'} from another site now; start a new migration`);
+    }
+    const left = this.db.reopenMigrationTask(taskId, retryFailed)!;
+    this.activeIntegrations.add(task.integrationId);
+    const items = `${left} item${left === 1 ? '' : 's'}`;
+    this.logTask(task, 'SUCCESS', `Historical migration ${retryFailed ? `retries ${items} that failed` : `resumed${task.listed ? ` with ${items} left` : ''}`}` +
+      ` (${task.direction}) for rule "${integration.name}"`);
+    const reopened = this.db.getMigrationTask(taskId)!;
+    this.launch(reopened);
+    return reopened;
+  }
+
+  /** The site a migration reads its records from, as `connectionSiteKey` names it (a configuration without an address: its connection). */
+  private sourceSite(rule: IntegrationRule, direction: MigrationTask['direction']): string {
+    if (direction === 'JIRA_TO_FRESH') {
+      const id = rule.jiraConnectionId ?? '';
+      const config = this.db.getJiraConnectionConfig(id);
+      return config?.baseUrl ? connectionSiteKey('jira', config) : id;
+    }
+    const id = rule.freshConnectionId ?? '';
+    const config = this.db.getFreshConnectionConfig(id);
+    return config?.domain ? connectionSiteKey('fresh', config) : id;
+  }
+
+  private logTask(task: MigrationTask, status: 'SUCCESS' | 'SKIPPED' | 'FAILED', message: string, error?: string): void {
+    this.db.addLog({ id: crypto.randomUUID(), integrationId: task.integrationId, triggerSource: 'MIGRATION', action: 'RECONCILE', status, message, ...(error ? { error } : {}) });
+  }
+
+  /** Runs a RUNNING task in the background. The caller has put its rule into `activeIntegrations`; the end of the run takes it out. */
+  private launch(task: MigrationTask): void {
+    this.runningTasks.add(task.id);
+    const active = this.runBackgroundMigration(task).catch(err => {
+      // Only a failing database gets here. The status is still written when it can be, or the rule stays busy until a restart.
+      const reason = classifySyncError(err).sanitizedMessage;
+      this.db.updateMigrationProgress(task.id, { status: 'FAILED', errors: [reason] });
+      this.logTask(task, 'FAILED', `Historical migration failed: ${reason}`, reason);
+    }).catch(err => {
+      console.error('Migration could not record its failure', serializeErrorSafely(err));
+    }).finally(() => {
+      this.runningTasks.delete(task.id);
+      this.activeTasks.delete(task.id);
+      this.activeIntegrations.delete(task.integrationId);
+    });
+    this.activeTasks.set(task.id, active);
   }
 
   /**
@@ -444,345 +472,138 @@ export class MigrationEngine {
     }
   }
 
+  /**
+   * One run of a historical migration: lists its records unless an earlier run finished that, then syncs those without an
+   * outcome, and writes the task's next status. Every record is listed before the first one is synced, because a sync
+   * updates its records and so moves them between the pages of a listing that is still being read.
+   */
   private async runBackgroundMigration(task: MigrationTask): Promise<void> {
-    const clients = this.syncEngine.getClients(task.integrationId)!;
-    const bothConnections = [clients.jiraConnectionId, clients.freshConnectionId]; // an item sync calls both
-    const integration = this.db.getIntegration(task.integrationId)!;
-
-    let processed = 0;
-    let fetched = 0; // tickets returned by the API, before local scope filtering
-    let success = 0;
-    let failed = 0;
-    const errors: string[] = [...(task.errors ?? [])];
-    const diagnostics: MigrationItemDiagnostic[] = [];
+    const errors = [...(task.errors ?? [])];
     let fatalError: string | undefined;
-
+    let ruleName = '';
     try {
-      if (task.direction === 'JIRA_TO_FRESH') {
-        const jql = task.query || `project = ${JSON.stringify(integration.jiraProjectKey)} AND issuetype = ${JSON.stringify(integration.jiraIssueType)} ORDER BY created ASC`;
-        let startAt = 0;
-        const pageSize = 25;
-        const fields = [...new Set([
-          'summary', 'description', 'status', 'priority', 'assignee', 'labels',
-          'attachment', 'project', 'issuetype', 'updated',
-          ...(integration.subtaskSync?.enabled ? ['subtasks'] : []),
-          ...(integration.fieldMappings || []).map(mapping => mapping.jiraField.replace(/^fields\./, '').split('.')[0]),
-          ...extractFilterConditions(integration.triggerFilters?.jiraFilters).map(filter => filter.field.replace(/^fields\./, '').split('.')[0])
-        ])];
-
-        let nextPageToken: string | undefined = undefined;
-        const seenTokens = new Set<string>();
-        let expectedTotal: number | undefined = undefined;
-        let completedWithIsLast = false;
-
-        for (let page = 0; this.runningTasks.has(task.id); page++) {
-          if (page >= MAX_JIRA_MIGRATION_PAGES) {
-            throw new Error('Jira migration page limit reached');
-          }
-          const usedNextPageToken = Boolean(nextPageToken);
-          const batch = await this.withTransientRetry(task.id, [clients.jiraConnectionId], () => clients.jiraClient.searchIssues(jql, startAt, pageSize, fields, nextPageToken, false));
-          if (!usedNextPageToken && typeof batch.total === 'number' && Number.isFinite(batch.total)) {
-            expectedTotal = batch.total;
-          } else if (expectedTotal === undefined && typeof batch.total === 'number' && Number.isFinite(batch.total)) {
-            expectedTotal = batch.total;
-          }
-
-          if (!batch.issues || batch.issues.length === 0) {
-            if (batch.isLast === false) {
-              throw new Error('Jira search returned an empty non-final page');
-            }
-            if (batch.isLast === true) {
-              completedWithIsLast = true;
-              break;
-            }
-            if (this.runningTasks.has(task.id) && expectedTotal !== undefined && processed < expectedTotal) {
-              throw new Error(`Jira search returned an incomplete result set (${processed} of ${expectedTotal})`);
-            }
-            break;
-          }
-
-          for (const issue of batch.issues) {
-            if (!this.runningTasks.has(task.id)) break;
-            processed++;
-
-            let itemDiag: MigrationItemDiagnostic | null = null;
-            const runId = crypto.randomUUID(); // retries of this item share one log run
-            try {
-              const synced = await this.withTransientRetry(task.id, bothConnections, () => {
-                itemDiag = null; // a retry must not inherit the previous attempt's diagnostic
-                return this.syncEngine.handleJiraEvent({
-                  triggerSource: 'MIGRATION',
-                  integrationId: task.integrationId,
-                  runId,
-                  issue,
-                  onDiagnostic: (diag: { itemKey?: string; status: 'SYNCED' | 'SKIPPED' | 'FAILED'; reason: string; timestamp?: string }) => {
-                    itemDiag = {
-                      itemKey: diag.itemKey || issue.key,
-                      status: diag.status,
-                      reason: diag.status === 'FAILED' ? sanitizeProviderDetail(diag.reason) : diag.reason,
-                      timestamp: diag.timestamp || new Date().toISOString()
-                    };
-                  }
-                });
-              });
-              if (synced !== false) {
-                success++;
-                if (!itemDiag) {
-                  itemDiag = {
-                    itemKey: issue.key,
-                    status: 'SYNCED',
-                    reason: 'Synchronized successfully',
-                    timestamp: new Date().toISOString()
-                  };
-                }
-              } else if (!itemDiag) {
-                itemDiag = {
-                  itemKey: issue.key,
-                  status: 'SKIPPED',
-                  reason: 'Skipped by filter or rule conditions',
-                  timestamp: new Date().toISOString()
-                };
-              }
-            } catch (err: any) {
-              if (err instanceof MigrationCancelledError || !this.runningTasks.has(task.id)) {
-                processed--;
-                break;
-              }
-              const sanitized = classifySyncError(err).sanitizedMessage;
-              failed++;
-              errors.push(`${issue.key}: ${sanitized}`);
-              if (errors.length > 50) errors.shift();
-              if (!itemDiag) {
-                itemDiag = {
-                  itemKey: issue.key,
-                  status: 'FAILED',
-                  reason: sanitized,
-                  timestamp: new Date().toISOString()
-                };
-              }
-            }
-
-            if (itemDiag) {
-              diagnostics.push(itemDiag);
-              if (diagnostics.length > 100) diagnostics.shift();
-            }
-
-            this.db.updateMigrationProgress(task.id, {
-              processedItems: processed,
-              successItems: success,
-              failedItems: failed,
-              totalItems: Math.max(task.totalItems, processed),
-              errors: errors.slice(-50),
-              diagnostics: diagnostics.slice(-100)
-            });
-          }
-
-          if (!this.runningTasks.has(task.id)) break;
-
-          if (batch.nextPageToken) {
-            if (!batch.isLast) {
-              if (seenTokens.has(batch.nextPageToken)) {
-                throw new Error('Jira migration pagination cursor did not advance');
-              }
-              seenTokens.add(batch.nextPageToken);
-              nextPageToken = batch.nextPageToken;
-            } else {
-              completedWithIsLast = true;
-              break;
-            }
-          } else {
-            startAt += batch.issues.length;
-            if (batch.isLast) {
-              completedWithIsLast = true;
-              break;
-            }
-            if (batch.isLast === false && (batch.total === undefined || startAt >= batch.total)) {
-              throw new Error('Jira search returned an incomplete result set (non-final page without nextPageToken)');
-            }
-            if (batch.total !== undefined && startAt >= batch.total) break;
-            if (batch.total === undefined && batch.isLast !== false && batch.issues.length < pageSize) break;
-          }
-
-          // Rate limit courtesy pause
-          if (!await this.sleepForTask(task.id, 500)) break;
-        }
-
-        if (this.runningTasks.has(task.id) && !completedWithIsLast && expectedTotal !== undefined && processed < expectedTotal) {
-          throw new Error(`Jira search returned an incomplete result set (${processed} of ${expectedTotal})`);
-        }
-      } else {
-        let page = 1;
-        const filter = task.query || defaultFreshFilter(integration);
-
-        while (this.runningTasks.has(task.id)) {
-          const res = await this.withTransientRetry(task.id, [clients.freshConnectionId], () => clients.freshClient.filterTickets(filter, page, integration.freshWorkspaceId));
-          if (!res.tickets || res.tickets.length === 0) {
-            if (res.total !== undefined && fetched < res.total) {
-              throw new Error(`Freshworks filter returned an incomplete result set (${fetched} of ${res.total})`);
-            }
-            break;
-          }
-
-          fetched += res.tickets.length;
-          for (const ticket of ticketsInMigrationScope(filter, res.tickets)) {
-            if (!this.runningTasks.has(task.id)) break;
-            processed++;
-
-            let itemDiag: MigrationItemDiagnostic | null = null;
-            const runId = crypto.randomUUID(); // retries of this item share one log run
-            try {
-              const synced = await this.withTransientRetry(task.id, bothConnections, () => {
-                itemDiag = null; // a retry must not inherit the previous attempt's diagnostic
-                return this.syncEngine.handleFreshEvent({
-                  triggerSource: 'MIGRATION',
-                  integrationId: task.integrationId,
-                  runId,
-                  ticket,
-                  onDiagnostic: (diag: { itemKey?: string; status: 'SYNCED' | 'SKIPPED' | 'FAILED'; reason: string; timestamp?: string }) => {
-                    itemDiag = {
-                      itemKey: diag.itemKey || `#${ticket.id}`,
-                      status: diag.status,
-                      reason: diag.status === 'FAILED' ? sanitizeProviderDetail(diag.reason) : diag.reason,
-                      timestamp: diag.timestamp || new Date().toISOString()
-                    };
-                  }
-                });
-              });
-              if (synced !== false) {
-                success++;
-                if (!itemDiag) {
-                  itemDiag = {
-                    itemKey: `#${ticket.id}`,
-                    status: 'SYNCED',
-                    reason: 'Synchronized successfully',
-                    timestamp: new Date().toISOString()
-                  };
-                }
-              } else if (!itemDiag) {
-                itemDiag = {
-                  itemKey: `#${ticket.id}`,
-                  status: 'SKIPPED',
-                  reason: 'Skipped by filter or rule conditions',
-                  timestamp: new Date().toISOString()
-                };
-              }
-            } catch (err: any) {
-              if (err instanceof MigrationCancelledError || !this.runningTasks.has(task.id)) {
-                processed--;
-                break;
-              }
-              const sanitized = classifySyncError(err).sanitizedMessage;
-              failed++;
-              errors.push(`#${ticket.id}: ${sanitized}`);
-              if (errors.length > 50) errors.shift();
-              if (!itemDiag) {
-                itemDiag = {
-                  itemKey: `#${ticket.id}`,
-                  status: 'FAILED',
-                  reason: sanitized,
-                  timestamp: new Date().toISOString()
-                };
-              }
-            }
-
-            if (itemDiag) {
-              diagnostics.push(itemDiag);
-              if (diagnostics.length > 100) diagnostics.shift();
-            }
-
-            this.db.updateMigrationProgress(task.id, {
-              processedItems: processed,
-              successItems: success,
-              failedItems: failed,
-              totalItems: Math.max(task.totalItems, processed),
-              errors: errors.slice(-50),
-              diagnostics: diagnostics.slice(-100)
-            });
-          }
-
-          if (!this.runningTasks.has(task.id)) break;
-
-          page++;
-          if (res.total !== undefined && fetched >= res.total) break;
-          if (res.tickets.length < (res.pageSize ?? 30)) {
-            if (res.total !== undefined && fetched < res.total) {
-              throw new Error(`Freshworks filter returned an incomplete result set (${fetched} of ${res.total})`);
-            }
-            break;
-          }
-          if (!await this.sleepForTask(task.id, 500)) break;
-        }
-      }
+      const integration = this.db.getIntegration(task.integrationId)!;
+      const clients = this.syncEngine.getClients(task.integrationId)!;
+      ruleName = integration.name;
+      if (!task.listed) await this.listItems(task, integration, clients);
+      await this.syncItems(task, clients, errors);
     } catch (err: any) {
       if (!(err instanceof MigrationCancelledError) && this.runningTasks.has(task.id)) {
         fatalError = classifySyncError(err).sanitizedMessage;
+        errors.push(fatalError);
       }
     }
 
-    const status = fatalError
-      ? 'FAILED'
-      : (this.runningTasks.has(task.id) ? 'COMPLETED' : 'CANCELLED');
     this.runningTasks.delete(task.id);
+    const stored = this.db.getMigrationTask(task.id);
+    // A pause that came with the last record has nothing left to resume.
+    const unfinished = !stored?.listed || this.db.nextMigrationItem(task.id) !== null;
+    const status = fatalError ? 'FAILED' : stored?.status === 'CANCELLING' ? 'CANCELLED' : stored?.status === 'PAUSING' && unfinished ? 'PAUSED' : 'COMPLETED';
+    this.db.updateMigrationProgress(task.id, { status, errors: errors.slice(-MAX_TASK_ERRORS) });
 
-    let finalErrors = errors.slice(-50);
     if (fatalError) {
-      if (processed === 0 && errors.length === (task.errors?.length ?? 0)) {
-        finalErrors = [fatalError];
-      } else {
-        finalErrors = [...errors, fatalError].slice(-50);
-      }
+      this.logTask(task, 'FAILED', `Historical migration failed: ${fatalError}`, fatalError);
+      return;
     }
+    const { processedItems = 0, successItems = 0, failedItems = 0 } = stored ?? {};
+    this.logTask(task, status !== 'COMPLETED' ? 'SKIPPED' : failedItems > 0 && successItems === 0 ? 'FAILED' : 'SUCCESS',
+      `Historical migration ${status.toLowerCase()} for rule "${ruleName}": ${processedItems} processed, ${successItems} synced, ${failedItems} failed (${task.direction})`);
+  }
 
-    this.db.updateMigrationProgress(task.id, {
-      status,
-      processedItems: processed,
-      successItems: success,
-      failedItems: failed,
-      errors: finalErrors,
-      diagnostics: diagnostics.slice(-100)
-    });
+  /** Puts every record the migration's query matches on its item list. An unfinished listing throws and is read again by a resume. */
+  private async listItems(task: MigrationTask, integration: IntegrationRule, clients: IntegrationClients): Promise<void> {
+    const fromJira = task.direction === 'JIRA_TO_FRESH';
+    let calls = 0;
+    const call = async <T>(run: () => Promise<T>): Promise<T> => {
+      if (calls++ > 0 && !await this.sleepForTask(task.id, PAGE_PAUSE_MS)) throw new MigrationCancelledError();
+      return this.withTransientRetry(task.id, [fromJira ? clients.jiraConnectionId : clients.freshConnectionId], run);
+    };
+    const pages = fromJira
+      ? listJiraIssueKeys(clients.jiraClient, task.query ||
+        `project = ${JSON.stringify(integration.jiraProjectKey)} AND issuetype = ${JSON.stringify(integration.jiraIssueType)} ORDER BY created ASC`, call)
+      : listFreshTicketIds(clients.freshClient, task.query || defaultFreshFilter(integration), {
+        isFreshdesk: this.db.getFreshConnectionConfig(clients.freshConnectionId)?.platform === 'freshdesk',
+        workspaceId: integration.freshWorkspaceId, now: () => this.now()
+      }, call);
+    for await (const keys of pages) this.db.addMigrationItems(task.id, keys);
+    if (!this.runningTasks.has(task.id)) throw new MigrationCancelledError();
+    this.db.completeMigrationListing(task.id);
+  }
 
-    if (typeof this.db.addLog === 'function') {
-      if (fatalError) {
-        this.db.addLog({
-          id: crypto.randomUUID(),
-          integrationId: task.integrationId,
-          triggerSource: 'MIGRATION',
-          action: 'RECONCILE',
-          status: 'FAILED',
-          message: `Historical migration failed: ${fatalError}`,
-          error: fatalError
-        });
-      } else {
-        this.db.addLog({
-          id: crypto.randomUUID(),
-          integrationId: task.integrationId,
-          triggerSource: 'MIGRATION',
-          action: 'RECONCILE',
-          status: status === 'CANCELLED' ? 'SKIPPED' : (failed > 0 ? (success > 0 ? 'SUCCESS' : 'FAILED') : 'SUCCESS'),
-          message: `Historical migration ${status.toLowerCase()} for rule "${integration.name}": ${processed} processed, ${success} synced, ${failed} failed (${task.direction})`
-        });
+  /** Syncs the records without an outcome one after another, until none is left or the task is asked to stop. */
+  private async syncItems(task: MigrationTask, clients: IntegrationClients, errors: string[]): Promise<void> {
+    while (this.runningTasks.has(task.id)) {
+      const key = this.db.nextMigrationItem(task.id);
+      if (key === null) return;
+      const { label, ...outcome } = await this.syncItem(task, clients, key);
+      this.db.finishMigrationItem(task.id, key, outcome);
+      if (outcome.status === 'FAILED') {
+        errors.push(`${label}: ${outcome.reason}`);
+        this.db.updateMigrationProgress(task.id, { errors: errors.slice(-MAX_TASK_ERRORS) });
       }
     }
   }
 
-  /** Stop accepting migrations, cancel further items, and drain current API operations. */
+  /**
+   * Syncs one record and returns its outcome. The handler reads the record itself, like a queue job, so the listing's age
+   * does not matter. Throws MigrationCancelledError when the task was asked to stop before the sync got through: the record
+   * keeps no outcome. A record synced just before a crash has none either; syncing it again finds its link, or its creation
+   * intent and marker (Project Pitfalls §5, §7), and creates nothing twice.
+   */
+  private async syncItem(task: MigrationTask, clients: IntegrationClients, key: string): Promise<{ label: string; status: MigrationItemDiagnostic['status']; reason: string }> {
+    const fromJira = task.direction === 'JIRA_TO_FRESH';
+    const label = fromJira ? key : `#${key}`;
+    const runId = crypto.randomUUID(); // retries of this item share one log run
+    let reported: { status: MigrationItemDiagnostic['status']; reason: string } | undefined;
+    const event = { triggerSource: 'MIGRATION' as const, integrationId: task.integrationId, runId,
+      onDiagnostic: (diagnostic: { status: MigrationItemDiagnostic['status']; reason: string }) => { reported = diagnostic; } };
+    try {
+      const synced = await this.withTransientRetry(task.id, [clients.jiraConnectionId, clients.freshConnectionId], () => {
+        reported = undefined; // a retry must not inherit the previous attempt's diagnostic
+        return fromJira ? this.syncEngine.handleJiraEvent({ ...event, issue: { key } }) : this.syncEngine.handleFreshEvent({ ...event, ticket: { id: Number(key) } });
+      });
+      const fallback = synced !== false ? 'Synchronized successfully' : 'Skipped by filter or rule conditions';
+      return { label, status: synced !== false ? 'SYNCED' : 'SKIPPED', reason: reported?.reason ?? fallback };
+    } catch (err: any) {
+      if (err instanceof MigrationCancelledError || !this.runningTasks.has(task.id)) throw new MigrationCancelledError();
+      return { label, status: 'FAILED', reason: classifySyncError(err).sanitizedMessage };
+    }
+  }
+
+  /**
+   * Stop accepting migrations and drain current API operations. A historical migration pauses, so an operator can resume it
+   * after the restart; a link reconcile is cancelled.
+   */
   async stop(): Promise<void> {
     this.stopping = true;
-    for (const taskId of [...this.runningTasks]) this.cancelMigration(taskId);
+    for (const taskId of [...this.runningTasks]) {
+      if (this.db.getMigrationTask(taskId)?.kind === 'RECONCILE') this.cancelMigration(taskId);
+      else this.stopTask(taskId, 'PAUSING', 'RESTART');
+    }
     await Promise.all(this.activeTasks.values());
   }
 
   /**
-   * Cancels a task this process runs: no further provider call is made, and the row turns CANCELLING (only over RUNNING,
-   * never over a final status). The provider operation in flight still completes, so the rule stays busy until the run
-   * itself writes the final status (CANCELLED) when it ends. Returns false when the task is not running here (also when
-   * it is already CANCELLING).
+   * Cancels a task this process runs: no further provider call is made, and the row turns CANCELLING (over RUNNING or
+   * PAUSING, never over a final status). The provider operation in flight still completes, so the rule stays busy until
+   * the run itself writes the final status (CANCELLED) when it ends. Returns false when the task is not running here (also
+   * when it is already CANCELLING).
    */
   cancelMigration(taskId: string): boolean {
-    if (!this.runningTasks.has(taskId)) return false;
+    return this.stopTask(taskId, 'CANCELLING');
+  }
+
+  /**
+   * Pauses a historical migration this process runs, like a cancel, but the run ends it as PAUSED, which
+   * {@link resumeMigration} goes on from. Returns false when it is not running here, or is a link reconcile.
+   */
+  pauseMigration(taskId: string): boolean {
+    return this.db.getMigrationTask(taskId)?.kind !== 'RECONCILE' && this.stopTask(taskId, 'PAUSING', 'OPERATOR');
+  }
+
+  private stopTask(taskId: string, status: 'PAUSING' | 'CANCELLING', pauseReason?: MigrationPauseReason): boolean {
+    if (!this.activeTasks.has(taskId) || !this.db.markMigrationStopping(taskId, status, pauseReason)) return false;
     this.runningTasks.delete(taskId);
-    this.db.markMigrationCancelling(taskId);
     return true;
   }
 }

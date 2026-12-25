@@ -3,7 +3,7 @@
 export type {
   AdminAuditEntry, AdminAuditPage, AdminAuthMode, ConnectionDependencies, ConnectionDependencyRule, ConnectionDiagnostics, DailyStatsDay, DiagnosticCheck, DiagnosticStatus, DashboardStats, ErrorCategory, FreshResolveField, HealthPollingRow, HealthReport, IgnoredRecord, InboxDetails, InboxGroup, InboxIntent, InboxJob, InboxJobGroup, InboxJobGroupPage, InboxJobGroups, InboxLink, InboxMetadataItem, InboxPollingItem,
   InboxRuleItem, InboxSummary, InboxSystemItem, IntegrationRevision, IntegrationRevisionsPage, IntegrationListResponse, IntegrationRule, IntegrationSummary, InvalidIntegration, JiraCreateMetaFieldInfo, JiraCreateMetaResult, JiraTransitionField, JiraTransitionPath, LinkDetails, LinkedSweepConfig, LinkedSweepStatus, LinkPendingItem, LinkRow, LinkRunSummary,
-  JqlTestResult, LinkSideState, LinkState, MetadataCatalogue, MetadataCatalogueState, MetadataCheck, MetadataCheckResponse, MetadataFinding, MigrationItemDiagnostic,
+  JqlTestResult, LinkSideState, LinkState, MetadataCatalogue, MetadataCatalogueState, MetadataCheck, MetadataCheckResponse, MetadataFinding, MigrationItem, MigrationItemDiagnostic, MigrationItemsPage,
   MigrationTask, PendingWork, PollingCoverage, PollingScan, PollingState, QueueHoldKind, QueueHourlyStats, QueueJob, QueueJobHold, QueueJobWait, QueueListJob, QueueTier, RevisionKind, RuleChange, RuleFolder, RuleOrganization, RoutingCheckResult, RoutingCheckRule, RoutingCheckStep, RoutingHolder, RoutingOutcome, RulePreviewResult, SettingSource, SyncLog, SyncLogRun, SyncLogStatus, TriggerFiltersConfig,
   TraceDetail, TraceKind, TraceLevel, TraceLine, TraceOutcome, TracePage, TraceRetentionConfig, TraceStoreStatus, TraceSummary, TriggerFiltersListOrScope,
 } from '../types/index.js';

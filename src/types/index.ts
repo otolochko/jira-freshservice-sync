@@ -890,6 +890,24 @@ export interface MigrationItemDiagnostic {
   timestamp: string;
 }
 
+/** A record on a historical migration's item list (JFSHD-164); PENDING until it has an outcome. `id` orders and pages the list. */
+export interface MigrationItem {
+  id: number;
+  itemKey: string;
+  status: 'PENDING' | MigrationItemDiagnostic['status'];
+  reason: string | null;
+  timestamp: string | null;
+}
+
+/** Answer of GET /api/migration/tasks/:id/items: one page in processing order; `nextAfter` is null on the last one. */
+export interface MigrationItemsPage {
+  items: MigrationItem[];
+  nextAfter: number | null;
+}
+
+/** Why a migration is PAUSED: an operator paused it, or the server stopped or crashed while it ran. */
+export type MigrationPauseReason = 'OPERATOR' | 'RESTART';
+
 export interface MigrationTask {
   id: string;
   integrationId: string;
@@ -899,14 +917,28 @@ export interface MigrationTask {
   direction: 'JIRA_TO_FRESH' | 'FRESH_TO_JIRA' | 'BIDIRECTIONAL';
   /** A migration's JQL or Freshworks filter; a reconcile task's window start (ISO). */
   query?: string;
+  /** An estimate until the records are `listed`, then their exact number. */
   totalItems: number;
   processedItems: number;
   successItems: number;
   failedItems: number;
-  /** CANCELLING: cancelled, while its current provider operation still runs; the run then writes CANCELLED. */
-  status: 'QUEUED' | 'RUNNING' | 'CANCELLING' | 'COMPLETED' | 'FAILED' | 'CANCELLED';
+  /**
+   * PAUSING and CANCELLING: asked to stop, while the current provider operation still runs; the run then writes PAUSED
+   * (resumable) or CANCELLED (final).
+   */
+  status: 'QUEUED' | 'RUNNING' | 'PAUSING' | 'PAUSED' | 'CANCELLING' | 'COMPLETED' | 'FAILED' | 'CANCELLED';
   errors?: string[];
+  /** The last 100 records of a link reconcile or of a migration made before the item list (`itemsStored` false); else empty. */
   diagnostics?: MigrationItemDiagnostic[];
+  /** Whether the task keeps an item list (GET /api/migration/tasks/:id/items); retention empties it, the counters stay. */
+  itemsStored?: boolean;
+  /** Whether every record to migrate has been listed; syncing starts only then. */
+  listed?: boolean;
+  pauseReason?: MigrationPauseReason;
+  /** Whether POST /api/migration/resume/:id can go on with it. */
+  resumable?: boolean;
+  /** Failed records of a completed migration that POST /api/migration/retry-failed/:id syncs again. */
+  retryableItems?: number;
   createdAt: string;
   updatedAt: string;
 }

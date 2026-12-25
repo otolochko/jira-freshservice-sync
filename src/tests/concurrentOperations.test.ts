@@ -356,9 +356,11 @@ test('a discovery job that meets a migration item creating the same record waits
   await creating.begun;
 
   p.db.enqueuePollingEntities(RULE_ID, 'JIRA_TO_FRESH', ['P-1']);
+  // The migration item has read its issue itself by now.
+  const readsBefore = remote.calls.getIssue;
   assert.equal(await p.slot(), true);
   assert.deepEqual(p.jobs().map(job => [job.status, job.attempts, job.lastError, job.deferralReason]), [['PENDING', 0, null, 'Waiting for another sync of the same record']]);
-  assert.equal(remote.calls.getIssue, 0, 'the waiting job read nothing');
+  assert.equal(remote.calls.getIssue, readsBefore, 'the waiting job read nothing');
 
   creating.release();
   const task = await migration.done();
@@ -562,7 +564,7 @@ for (const side of ['jira', 'fresh'] as const) {
   }
 }
 
-test('the process dies while a migration item is being created: the task is FAILED after the restart and a second migration links the stored record', LIMIT, async t => {
+test('the process dies while a migration item is being created: the task is PAUSED after the restart and its resume links the stored record', LIMIT, async t => {
   const remote = sites();
   const file = tempFile(t);
   const before = boot(t, remote, file);
@@ -575,10 +577,14 @@ test('the process dies while a migration item is being created: the task is FAIL
 
   const after = boot(t, remote, file);
   after.migration.sleep = async () => {};
-  assert.equal(after.db.getMigrationTask(first.id)!.status, 'FAILED');
+  const interrupted = after.db.getMigrationTask(first.id)!;
+  assert.deepEqual([interrupted.status, interrupted.pauseReason, interrupted.processedItems, interrupted.resumable], ['PAUSED', 'RESTART', 0, true]);
   assert.deepEqual(after.links(), []);
-  const second = await (await migrate(after)).done();
-  assert.deepEqual([second.status, second.processedItems, second.successItems, second.failedItems, second.errors], ['COMPLETED', 1, 1, 0, []]);
+  after.migration.resumeMigration(first.id);
+  await Promise.all(after.migration.activeTasks.values());
+  const resumed = after.db.getMigrationTask(first.id)!;
+  assert.deepEqual([resumed.status, resumed.processedItems, resumed.successItems, resumed.failedItems, resumed.errors], ['COMPLETED', 1, 1, 0, []]);
+  assert.equal(after.db.getAllMigrationTasks().length, 1);
   await settle(after);
   assert.equal(remote.calls.createTicket, 1, 'no second create');
   assert.deepEqual(after.links().map(link => [link.jiraIssueKey, link.freshTicketId, link.metadata?.pendingCreationRecovery, linkState(link)]),

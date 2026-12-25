@@ -36,6 +36,7 @@ import { AlertService } from '../services/notifications/alertService.js';
 import { SyncEngine } from '../services/sync/syncEngine.js';
 import { CreationIntentService, CreationIntentResolutionError } from '../services/sync/creationIntentService.js';
 import { ManualLinkError, ManualLinkService } from '../services/sync/manualLinkService.js';
+import { exportMigrationItems } from '../services/migration/migrationExport.js';
 import { importExternalConfig, externalConfigWarnings } from '../services/migration/externalConfigImporter.js';
 import { duplicateSlug, exportIntegrations, parseIntegrationExport, type ExportedIntegration } from '../services/migration/integrationTransfer.js';
 import { RULE_TEMPLATES } from '../services/setup/ruleTemplates.js';
@@ -66,7 +67,7 @@ import type { IntegrationClients } from '../services/sync/handlerContext.js';
 import { isWithinSchedule, isValidTimeZone, isValidDateKey, canonicalTimeZoneCase, MAX_HOLIDAY_DATES } from '../services/sync/scheduleHelper.js';
 import { IntegrationRule, Connection, JiraConfig, FreshConfig, NotificationConfig, AlertNotification, type LinkDetails,
   type TitleTemplates, type CommentHeaderTemplates, type LabelTagFilter, type JiraCreateMetaResult,
-  type JqlTestResult, type RulePreviewResult, type AdminAuthMode, type IntegrationRevision, type IntegrationRevisionsPage,
+  type JqlTestResult, type RulePreviewResult, type AdminAuthMode, type IntegrationRevision, type IntegrationRevisionsPage, type MigrationItemsPage,
   type AdminAuditPage, type IntegrationApplyItem, type IntegrationApplyResponse, type QueueListJob, type RuleOrganization,
   type ExportedRuleOrganization, type IntegrationListResponse, type ConnectionDependencies } from '../types/index.js';
 
@@ -2363,10 +2364,55 @@ export async function apiRoutes(
     return { success: true };
   });
 
+  fastify.post('/migration/pause/:id', async (req: FastifyRequest<{ Params: { id: string } }>, reply: FastifyReply) => {
+    if (db.getMigrationTask(req.params.id)?.kind === 'RECONCILE') return reply.code(409).send({ error: 'A link reconcile cannot be paused; cancel it instead' });
+    if (!migrationEngine.pauseMigration(req.params.id)) return reply.code(404).send({ error: 'Migration task is not running' });
+    return { success: true };
+  });
+
+  /** Goes on with a stopped migration (JFSHD-164): the records left, or the failed ones of a completed migration. */
+  const continueMigration = (retryFailed: boolean) => async (req: FastifyRequest<{ Params: { id: string } }>, reply: FastifyReply) => {
+    try {
+      return reply.code(202).send({ success: true, task: migrationEngine.resumeMigration(req.params.id, { retryFailed }) });
+    } catch (err) {
+      if (err instanceof MigrationError) return reply.code(err.statusCode).send({ error: err.message });
+      throw err;
+    }
+  };
+  fastify.post('/migration/resume/:id', continueMigration(false));
+  fastify.post('/migration/retry-failed/:id', continueMigration(true));
+
+  // The records of a migration with their outcomes, in processing order.
+  fastify.get('/migration/tasks/:id/items', async (req: FastifyRequest<{ Params: { id: string } }>, reply: FastifyReply) => {
+    const query = z.object({
+      limit: blankAsAbsent(z.coerce.number().int().min(1).max(500).default(100)),
+      after: blankAsAbsent(z.coerce.number().int().min(0).optional()),
+      status: blankAsAbsent(z.enum(['PENDING', 'SYNCED', 'SKIPPED', 'FAILED']).optional()),
+      q: blankAsAbsent(z.string().trim().max(200).optional())
+    }).strict().safeParse(req.query);
+    if (!query.success) return reply.code(400).send({ error: 'Invalid migration items query' });
+    if (!db.getMigrationTask(req.params.id)) return reply.code(404).send({ error: 'Migration task not found' });
+    const { limit, after, status, q } = query.data;
+    const rows = db.listMigrationItems(req.params.id, { limit: limit + 1, after, status, query: q });
+    const items = rows.slice(0, limit);
+    const page: MigrationItemsPage = { items, nextAfter: rows.length > limit ? items[items.length - 1].id : null };
+    return page;
+  });
+
+  fastify.get('/migration/tasks/:id/export', async (req: FastifyRequest<{ Params: { id: string } }>, reply: FastifyReply) => {
+    const task = db.getMigrationTask(req.params.id);
+    if (!task) return reply.code(404).send({ error: 'Migration task not found' });
+    if (!task.itemsStored) return reply.code(409).send({ error: 'This task keeps no item list to export' });
+    reply.header('content-type', 'text/csv; charset=utf-8');
+    reply.header('content-disposition', `attachment; filename="migration-${task.id}.csv"`);
+    reply.header('cache-control', 'no-store');
+    return reply.send(Readable.from(exportMigrationItems(db, task)));
+  });
+
   const removeMigrationTask = async (req: FastifyRequest<{ Params: { id: string } }>, reply: FastifyReply) => {
     const result = db.deleteMigrationTask(req.params.id);
     if (result === 'NOT_FOUND') return reply.code(404).send({ error: 'Migration task not found' });
-    if (result === 'RUNNING') return reply.code(409).send({ error: 'Cannot delete a running or cancelling migration task; cancel it first or wait for it to stop' });
+    if (result === 'RUNNING') return reply.code(409).send({ error: 'Cannot delete a migration task that has not stopped; cancel it first or wait for it to stop' });
     return { success: true };
   };
 

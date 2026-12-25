@@ -364,24 +364,16 @@ test('a pause stops a running direction at its next page without completing the 
 // --- Historical migration ---
 
 function migrationFixture(opts: { searchIssues?: (call: number) => void; onSlice?: (count: number) => void } = {}) {
-  let task: any;
   let searches = 0;
   let slices = 0;
   const state = { paused: false, handled: 0, statuses: [] as string[] };
-  const db = {
-    addLog: () => {},
-    parkQueueJobsForConnections: () => 0,
-    getIntegration: () => ({ id: 'selected', name: 'rule', jiraProjectKey: 'TEST', jiraIssueType: 'Task' }),
-    getSyncLinkByJiraKey: () => null,
-    getSyncLinkByFreshId: () => null,
-    createMigrationTask: (value: any) => { task = { ...value }; },
-    updateMigrationProgress: (_id: string, update: any) => { Object.assign(task, update); },
-    markMigrationCancelling: () => { if (task.status !== 'RUNNING') return false; task.status = 'CANCELLING'; return true; },
-    hasRunningMigration: () => false
-  };
+  const db = new AppDatabase(':memory:');
+  const ids = addConnections(db);
+  db.saveIntegration(rule({ id: 'selected', jiraProjectKey: 'TEST', ...ids }));
+  const getTask = () => db.getAllMigrationTasks()[0];
   const engine = {
     getClients: () => ({
-      jiraConnectionId: 'jira-conn', freshConnectionId: 'fresh-conn',
+      ...ids,
       jiraClient: { searchIssues: async (_jql: string, start: number) => {
         opts.searchIssues?.(++searches);
         return { total: 1, issues: start === 0 ? [{ key: 'T-1' }] : [], isLast: true };
@@ -394,15 +386,15 @@ function migrationFixture(opts: { searchIssues?: (call: number) => void; onSlice
       return true;
     }
   };
-  const migration = new MigrationEngine(db as any, engine as any, new RateLimitPause(), { isPaused: () => state.paused });
+  const migration = new MigrationEngine(db, engine as any, new RateLimitPause(), { isPaused: () => state.paused });
   (migration as any).sleep = async (ms: number) => {
     if (ms !== 1000) return; // the 500 ms page throttle
-    state.statuses.push(task?.status);
+    state.statuses.push(getTask()!.status);
     opts.onSlice?.(++slices);
   };
   const start = () => migration.startMigration({ integrationId: 'selected', direction: 'JIRA_TO_FRESH' });
   const settle = () => Promise.all((migration as any).activeTasks.values());
-  return { migration, state, start, settle, getTask: () => task, searches: () => searches, slices: () => slices };
+  return { migration, state, start, settle, getTask, searches: () => searches, slices: () => slices };
 }
 
 test('starting a migration while paused returns 409 and calls nothing; a dry run stays allowed', async () => {
@@ -426,7 +418,7 @@ test('a running migration waits while paused before its next call, stays RUNNING
   });
   await f.start();
   await f.settle();
-  const task = f.getTask();
+  const task = f.getTask()!;
   assert.equal(f.slices(), 3, 'waited in 1 s slices');
   assert.deepEqual(f.state.statuses, ['RUNNING', 'RUNNING', 'RUNNING']);
   assert.equal(f.state.handled, 1);
@@ -437,11 +429,11 @@ test('a running migration waits while paused before its next call, stays RUNNING
 test('cancelling a migration that waits for the resume ends it as CANCELLED without syncing or failing items', async () => {
   const f = migrationFixture({
     searchIssues: call => { if (call === 2) f.state.paused = true; },
-    onSlice: count => { if (count === 3) f.migration.cancelMigration(f.getTask().id); }
+    onSlice: count => { if (count === 3) f.migration.cancelMigration(f.getTask()!.id); }
   });
   await f.start();
   await f.settle();
-  const task = f.getTask();
+  const task = f.getTask()!;
   assert.equal(task.status, 'CANCELLED');
   assert.ok(f.slices() <= 4);
   assert.equal(f.state.handled, 0);
