@@ -74,6 +74,9 @@ const DIAGNOSTIC_MAX_BYTES = 5 * 1024 * 1024;
 /** Queries one `POST /rest/api/3/jql/match` takes: Jira Cloud answers more with HTTP 400 `Too many JQL queries` (seen 2026-12-23). */
 export const JQL_MATCH_MAX = 10;
 
+/** Fields an update sends also when the edit screen metadata does not list them. */
+export const ALWAYS_EDITABLE_FIELDS = ['summary', 'description', 'priority', 'assignee', 'labels', 'issuetype', 'project'];
+
 export class JiraClient {
   private client: AxiosInstance;
   private config: JiraConfig;
@@ -411,7 +414,7 @@ export class JiraClient {
 
     for (const [key, val] of Object.entries(fields)) {
       // Standard built-in fields are always permitted or handled natively
-      if (['summary', 'description', 'priority', 'assignee', 'labels', 'issuetype', 'project'].includes(key)) {
+      if (ALWAYS_EDITABLE_FIELDS.includes(key)) {
         validFields[key] = val;
         continue;
       }

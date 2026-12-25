@@ -13,7 +13,7 @@ import { extractJiraCustomFields, findPreferredFieldMapping, isJiraIssueKeyField
 import { isJiraStatusField } from './fieldMapping.js';
 import { describeTriggerFilters, matchesTriggerFilters, resolveActiveTriggerFilters, traceTriggerFilters } from './triggerFilters.js';
 import type { JiraClient } from '../jira/jiraClient.js';
-import { buildFreshBaseline, buildJiraBaseline, calculateChecksum, changedMappingSignatureKeys, completeJiraBaseline, firstFieldChange, jiraFieldMatches, jiraStatusCategory, keepValueMapping, mappingSignatures, recordJiraWrite, snapshotFieldChanges, storedJiraDescription, valueMappingReplay, withValueMappings, type SnapshotFieldChange } from './linkSnapshots.js';
+import { buildFreshBaseline, buildJiraBaseline, calculateChecksum, changedMappingSignatureKeys, completeJiraBaseline, firstFieldChange, jiraFieldMatches, jiraStatusCategory, jiraTargetSnapshot, keepValueMapping, mappingSignatures, recordJiraWrite, snapshotFieldChanges, storedJiraDescription, valueMappingReplay, withValueMappings, type SnapshotFieldChange } from './linkSnapshots.js';
 import { applyInitialJiraStatus, JiraTransitionUnavailableError, jiraTransitionHops, jiraTransitionOptions, transitionJiraIssue } from './jiraTransitions.js';
 import { hasStatusRowsFor, resolveFreshStatusToJira } from './statusPriorityMapping.js';
 import { inlineImageRegistry } from './attachmentSync.js';
@@ -534,19 +534,8 @@ export async function handleFreshEvent(ctx: SyncHandlerContext, event: FreshSync
       if (Number.isFinite(sourceTime) && Number.isFinite(targetTime)) {
         const wasCreationRecovery = link.metadata?.pendingCreationRecovery === 'FRESH_TO_JIRA';
         const targetIsNewer = wasCreationRecovery ? targetTime >= sourceTime : targetTime > sourceTime;
-        const targetPriority = target.fields?.priority?.name || '';
-        const prevPriority = link.metadata?.jiraSnapshot?.priority;
-        const normalizedTargetPriority = prevPriority !== undefined && String(target.fields?.priority?.id ?? '') === String(prevPriority)
-          ? String(prevPriority)
-          : targetPriority;
         const previous = link.metadata?.jiraSnapshot;
-        const targetSnapshot: EntityFieldSnapshot = {
-          summary: target.fields?.summary || '', description: adfToHtml(target.fields?.description),
-          status: target.fields?.status?.name || '', priority: normalizedTargetPriority,
-          assignee: target.fields?.assignee?.accountId,
-          // Only fields this direction maps: a Jira -> Freshworks only mapping may keep an older baseline (JFSHD-144).
-          customFields: extractJiraCustomFields(target.fields, integration.fieldMappings.filter(m => m.direction !== 'JIRA_TO_FRESH'), target.key)
-        };
+        const targetSnapshot = jiraTargetSnapshot(target, integration, previous);
         if (wasCreationRecovery && previous) {
           // Only status has independent creation-history evidence. Other changes,
           // including a new assignee or mapped custom field, retain conflict protection.

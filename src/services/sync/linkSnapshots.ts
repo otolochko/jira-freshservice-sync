@@ -64,6 +64,38 @@ export function linkState(link: SyncLink, hasPendingEffect = false, closedStatus
 }
 
 /**
+ * The synced fields of a linked ticket as the LAST_WINS check of a Jira -> Freshworks run compares them with the link's
+ * Freshworks baseline. Shared by the handler and the rule preview (Project Pitfalls §10).
+ */
+export function freshTargetSnapshot(target: FreshTicket, integration: IntegrationRule): EntityFieldSnapshot {
+  return {
+    summary: target.subject || '', description: target.description ?? target.description_text ?? '',
+    status: target.status, priority: target.priority, assignee: target.responder_id,
+    // Only fields this direction maps: a Freshworks -> Jira only mapping may keep an older baseline (JFSHD-144).
+    customFields: extractFreshCustomFields(target, integration.fieldMappings.filter(m => m.direction !== 'FRESH_TO_JIRA'))
+  };
+}
+
+/**
+ * The synced fields of a linked issue as the LAST_WINS check of a Freshworks -> Jira run compares them with `previous`,
+ * the link's Jira baseline, which may hold the priority by its id. Shared by the handler and the rule preview.
+ */
+export function jiraTargetSnapshot(target: JiraIssue, integration: IntegrationRule, previous: EntityFieldSnapshot | undefined): EntityFieldSnapshot {
+  const targetPriority = target.fields?.priority?.name || '';
+  const prevPriority = previous?.priority;
+  const normalizedTargetPriority = prevPriority !== undefined && String(target.fields?.priority?.id ?? '') === String(prevPriority)
+    ? String(prevPriority)
+    : targetPriority;
+  return {
+    summary: target.fields?.summary || '', description: adfToHtml(target.fields?.description),
+    status: target.fields?.status?.name || '', priority: normalizedTargetPriority,
+    assignee: target.fields?.assignee?.accountId,
+    // Only fields this direction maps: a Jira -> Freshworks only mapping may keep an older baseline (JFSHD-144).
+    customFields: extractJiraCustomFields(target.fields, integration.fieldMappings.filter(m => m.direction !== 'JIRA_TO_FRESH'), target.key)
+  };
+}
+
+/**
  * The field snapshot and the checksum the Jira -> Freshworks handler keeps for an issue as the link's Jira baseline.
  * The checksum covers the marker-free, normalized description; the assignee falls back to the e-mail address.
  */

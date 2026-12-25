@@ -71,6 +71,8 @@ The **Jira ⟷ Freshworks Sync Hub** exposes a RESTful management API and pollin
   - [POST /api/integrations/:id/metadata-check](#post-apiintegrationsidmetadata-check)
   - [POST /api/integrations/:id/preview](#post-apiintegrationsidpreview)
   - [POST /api/integrations/preview-draft](#post-apiintegrationspreview-draft)
+  - [POST /api/integrations/preview-bulk/records](#post-apiintegrationspreview-bulkrecords)
+  - [POST /api/integrations/preview-bulk](#post-apiintegrationspreview-bulk)
   - [POST /api/integrations/routing-check](#post-apiintegrationsrouting-check)
   - [GET /api/integrations/:id/creation-intents](#resolving-uncertain-remote-creations)
   - [POST /api/integrations/:id/creation-intents/resolve](#resolving-uncertain-remote-creations)
@@ -2354,7 +2356,9 @@ Rule dry-run: computes what the rule would do to one Jira issue or Freshworks ti
     { "field": "priority", "current": 3, "proposed": 3, "changes": false }
   ],
   "errors": [],
-  "notPreviewed": ["comments", "attachments", "inline images", "subtasks"]
+  "notPreviewed": ["comments", "attachments", "inline images", "subtasks"],
+  "missingMappings": [],
+  "conflict": null
 }
 ```
 
@@ -2364,9 +2368,11 @@ Rule dry-run: computes what the rule would do to one Jira issue or Freshworks ti
 | `action` | `CREATE` (no link yet), `UPDATE` (linked) or `SKIP` (see `reasons`: trigger filter or JQL not matched, out of rule scope, linked under another rule, unlinked with re-creation suppressed ([ignored records](#get-apiintegrationsidignored-records)), conflict policy blocks the write). |
 | `reasons` | Why the action was chosen, plus notes such as a disabled rule. |
 | `target` | The linked record, when one exists. |
-| `fields` | Proposed value per field. `current` is omitted for `CREATE`; `changes` marks fields that differ from the target. The subject or summary is rendered with the rule's `titleTemplates` on `CREATE` and shown without this pair's creation affix on `UPDATE`. The `tags` / `labels` row of a labels ⟷ tags mapping shows the merged list of a full sync: the target plus the managed source items, nothing removed (`changes: false` when it holds the same items as the target, in any order). When the rule syncs comments in the record's direction, a `comment header` row (`{ "field": "comment header", "proposed": "[Jira | Ada Lovelace]:", "changes": true }`, no `current`) shows the header the copy of the record's newest copyable comment would get, `(no header)` when the rule writes none; it is absent when no comment would be copied. |
+| `fields` | Proposed value per field. `current` is omitted for `CREATE`; `changes` marks fields that differ from the target. The subject or summary is rendered with the rule's `titleTemplates` on `CREATE` and shown without this pair's creation affix on `UPDATE`. The `tags` / `labels` row of a labels ⟷ tags mapping shows the merged list of a full sync: the target plus the managed source items, nothing removed (`changes: false` when it holds the same items as the target, in any order). When the rule syncs comments in the record's direction, a `comment header` row (`{ "field": "comment header", "proposed": "[Jira | Ada Lovelace]:", "changes": true }`, no `current`) shows the header the copy of the record's newest copyable comment would get, `(no header)` when the rule writes none; it is absent when no comment would be copied. For a linked pair the rows also hold what the sync adds outside the field mappings: the issue key field, the resolve fields of a ticket that ends up closed and, with `"onSource": true`, the link field it fills on the source record (`Jira <field>` or `Freshworks custom_fields.<field>`). |
 | `errors` | Validation failures the real create or update would hit (for example an empty subject). |
 | `notPreviewed` | Parts of the sync that are not simulated. |
+| `missingMappings` | `{ field, value, effect }`: a source value the rule's own tables do not cover. A status or priority with rows for the direction and no matching row, or unknown to the built-in table; an assignee for whom no user mapping or e-mail match was found, also when the fallback user takes the record; a value without a `valueMapping` entry (`sent as it is`); a value that shaping leaves out (`not written: <reason>`). Always an array. |
+| `conflict` | `{ field, policy, keeps }` or `null`: a synced field of a linked pair's target differs from its last synced value and the preview changes something. `field` is the first such field, `policy` the rule's conflict resolution, `keeps` is `SOURCE` or `TARGET`: the side an automatic sync keeps. `null` without a stored baseline. A mapped field that has no baseline yet counts only when `LAST_WINS` keeps a newer target, as in the sync. |
 
 For `UPDATE`, `proposed` is a full sync. A normal poll writes only the fields whose source changed since the last sync.
 
@@ -2406,6 +2412,66 @@ curl -H "Authorization: Bearer $MANAGEMENT_API_TOKEN" -X POST http://localhost:3
   -H "Content-Type: application/json" \
   -d '{ "rule": { "jiraProjectKey": "ITSM", "jiraIssueType": "Incident", "jiraConnectionId": "'"$JIRA_CONNECTION_ID"'", "freshConnectionId": "'"$FRESH_CONNECTION_ID"'" }, "freshTicketId": 4521 }'
 ```
+
+---
+
+### POST /api/integrations/preview-bulk/records
+
+Which records a bulk preview runs on ([Sync Engine](sync-engine.md#bulk-preview-many-records)). Read-only; it also answers while sync is paused for maintenance.
+
+- **Request body**:
+  - Exactly one of `integrationId` (string, a saved rule) or `rule` (object, a draft as in [`preview-draft`](#post-apiintegrationspreview-draft)).
+  - `direction` (required): `JIRA_TO_FRESH` or `FRESH_TO_JIRA`.
+  - `source` (required): `LINKED` (the rule's pairs, newest synced first) or `QUERY` (a search on the source side).
+  - `query` (string, only with `QUERY`): JQL or a Freshworks filter. Without it, the rule's own scope.
+  - `limit` (integer 1 to 200, default 50).
+- **200 OK**: `id` is a Jira key or a Freshworks ticket id as a string; a `LINKED` record has no `title`. `total` counts all records of the source, also those past the limit (for Jira it is an estimate); `null` when the listing gives none. `complete` is `true` only when the listing reached its end within the limit, so that `records` are all there are.
+
+```json
+{ "records": [{ "id": "ITSM-304", "title": "VPN gateway packet drops in US-East" }], "total": 1240, "complete": false }
+```
+
+- **Errors**: `404`, `400` and `409` as for the previews above (`query is only used with the QUERY source` is one of the validation messages). `400` with the sanitized text for a query that the provider or the Freshworks client refuses, and `"field": "query"` when it is the `query` of the request. `429` `{ "error": "The Jira site is rate limited until <time>; try again after that", "pausedUntil": "<time>" }` while the source site is rate limited. `500` any other provider failure (sanitized).
+
+---
+
+### POST /api/integrations/preview-bulk
+
+Previews up to 10 records, in order, one after another. Read-only.
+
+- **Request body**: `integrationId` or `rule`, and `direction`, as above; `records` (array of 1 to 10): Jira keys for `JIRA_TO_FRESH`, positive Freshworks ticket ids (string or number) for `FRESH_TO_JIRA`.
+- **200 OK**:
+
+```json
+{
+  "rows": [
+    {
+      "id": "ITSM-304",
+      "title": "VPN gateway packet drops in US-East",
+      "action": "UPDATE",
+      "target": "4521",
+      "changes": [{ "field": "subject", "current": "VPN gateway drops", "proposed": "VPN gateway packet drops in US-East" }],
+      "valuesShortened": false,
+      "conflict": null,
+      "missingMappings": [],
+      "reasons": ["Shows a full sync. A normal poll writes only the fields whose source changed since the last sync."],
+      "errors": [],
+      "requests": { "jira": 1, "fresh": 2 }
+    }
+  ],
+  "stopped": null
+}
+```
+
+| Field | Description |
+|---|---|
+| `action` | `CREATE`, `UPDATE`, `NO_CHANGE` (linked, a full sync writes nothing), `SKIP` or `ERROR` (this record could not be previewed; `errors` says why, the other records go on). |
+| `changes` | Only the fields that change, as text; `current` is absent without a target value. A value over 500 characters is cut, ends in `…` and sets `valuesShortened`. |
+| `conflict`, `missingMappings` | As in the [single preview](#post-apiintegrationsidpreview). |
+| `requests` | Estimated HTTP requests of a full sync of this record for its fields and link artifacts; zeros for `ERROR`. Not counted: comments, attachments, inline images and sub-tasks; metadata that the clients cache and all records of a rule share (ticket field definitions, date fields, the Jira create screen); retries and further pages; the further hops of a transition path, a status the workflow offers no transition into, and a transition into the status the issue already has; unfinished steps of an earlier run other than the marker cleanup. |
+| `stopped` | `null`, or `{ reason, pausedUntil }` when a rate limit of either site ended the batch. `rows` holds the records before it; the record that met the limit has no row. |
+
+- **Errors**: `404`, `400`, `409` as for the previews above. A provider failure of one record is its `ERROR` row, never the status of the request.
 
 ---
 
@@ -3683,7 +3749,7 @@ Downloads every trace that matches the filters as one text file.
 
 The admin audit log: who changed what through the management API or the dashboard, newest first. It is separate from the sync log above (`sync_logs`, the Activity logs): one row per administrative request, in `admin_audit_logs` ([Database](database.md#316-admin_audit_logs)), never purged by retention.
 
-**What is recorded.** Every authenticated mutation request (`POST`, `PUT`, `DELETE`) when it is answered, refused ones included: `outcome` is the HTTP status, so a `400` or `409` is listed next to the successes. A successful [login](#post-apilogin) and a [logout](#post-apilogout) that revoked a session are recorded too. Not recorded: `GET` requests, a failed login, requests the authentication hook refused (`401`, a cookie request without a same-origin `Origin` answered `403`, the `429` lockout), requests that match no route, and the read-only `POST` routes: `/api/connections/:id/test`, `/api/connections/:id/diagnostics`, `/api/notifications/test`, `/api/notifications/:id/test`, `/api/jira/jql/test`, `/api/integrations/auto-map`, `/api/integrations/:id/preview`, `/api/integrations/preview-draft`, `/api/integrations/routing-check`, `/api/integrations/apply/dry-run` and `/api/migration/dry-run`. One `onResponse` hook writes the row; a failure to write it is logged and never changes the response.
+**What is recorded.** Every authenticated mutation request (`POST`, `PUT`, `DELETE`) when it is answered, refused ones included: `outcome` is the HTTP status, so a `400` or `409` is listed next to the successes. A successful [login](#post-apilogin) and a [logout](#post-apilogout) that revoked a session are recorded too. Not recorded: `GET` requests, a failed login, requests the authentication hook refused (`401`, a cookie request without a same-origin `Origin` answered `403`, the `429` lockout), requests that match no route, and the read-only `POST` routes: `/api/connections/:id/test`, `/api/connections/:id/diagnostics`, `/api/notifications/test`, `/api/notifications/:id/test`, `/api/jira/jql/test`, `/api/integrations/auto-map`, `/api/integrations/:id/preview`, `/api/integrations/preview-draft`, `/api/integrations/preview-bulk/records`, `/api/integrations/preview-bulk`, `/api/integrations/routing-check`, `/api/integrations/apply/dry-run` and `/api/migration/dry-run`. One `onResponse` hook writes the row; a failure to write it is logged and never changes the response.
 
 **Actor.** `session:<first 8 hex characters of the session's token hash>` for a dashboard session (the hash SQLite stores, never any part of the cookie; one value per login), `management-token` for a bearer request (every bearer client shares the one token), or `insecure-local` (`ALLOW_INSECURE_LOCAL=true`). Rule [revisions](#get-apiintegrationsidrevisions) record the same string. `ipAddress` is the client address as the server saw it (`req.ip`, which follows `TRUST_PROXY`): informative, not proof.
 
@@ -4192,6 +4258,8 @@ curl -H "Authorization: Bearer $MANAGEMENT_API_TOKEN" -X POST http://localhost:3
 | `POST` | `/api/integrations/:id/metadata-check` | Check now: compare the rule with the provider metadata, read-only (`404`; `409` already running, connection in use by another check, changed meanwhile, no connections or unreadable) | None | `{ check, current, running }` |
 | `POST` | `/api/integrations/:id/preview` | Read-only rule dry-run on one Jira issue or Freshworks ticket (409 when a connection cannot be read) | `{ jiraKey }` or `{ freshTicketId }` | `{ integrationId, direction, source, action, reasons, target?, fields, errors, notPreviewed }` |
 | `POST` | `/api/integrations/preview-draft` | The same dry-run on an unsaved rule (normalised like a save, never saved) | `{ rule, jiraKey }` or `{ rule, freshTicketId }` | Same as `/:id/preview`; `integrationId` null for a rule not saved yet |
+| `POST` | `/api/integrations/preview-bulk/records` | The records a bulk preview runs on, read-only | `{ integrationId or rule, direction, source, query?, limit? }` | `{ records, total, complete }` |
+| `POST` | `/api/integrations/preview-bulk` | Preview up to 10 records, read-only | `{ integrationId or rule, direction, records }` | `{ rows, stopped }` |
 | `POST` | `/api/integrations/routing-check` | Read-only check of one record against every rule on its site, optionally with an unsaved rule | `{ connectionId, jiraKey \| freshTicketId, rule? }` | `{ record, holders, overlap, maintenancePaused, rules }` |
 | `DELETE` | `/api/integrations/:id` | Delete integration rule (404 if unknown); its revision history is kept, with a `DELETE` revision | None | `{ success: true, jobsRemoved }` |
 | `GET` | `/api/integrations/:id/revisions` | Revision history of a rule, newest first, with the changes against the previous revision (also for a deleted rule) | Query: `limit` (1-100, default 20), `before` | `{ integrationId, currentVersion, revisions: [...], nextBefore }` |

@@ -1077,6 +1077,8 @@ export interface RulePreviewField {
   current?: unknown;
   proposed: unknown;
   changes: boolean;
+  /** Written on the source record, not on the target: the other record's id or key in the rule's link field. */
+  onSource?: true;
 }
 
 /**
@@ -1093,6 +1095,59 @@ export interface RulePreviewResult {
   fields: RulePreviewField[];
   errors: string[];
   notPreviewed: string[];
+  /** Source values the rule's own tables do not cover, with what the sync does with each (JFSHD-157). */
+  missingMappings: PreviewMissingMapping[];
+  /** A linked pair edited on the target side since the last sync; null when there is no such edit or no change. */
+  conflict: PreviewConflict | null;
+}
+
+/** A source value a rule's status rows, priority rows, user mappings or value mapping do not cover. */
+export interface PreviewMissingMapping {
+  field: string;
+  value: string;
+  effect: string;
+}
+
+/** A target-side edit that competes with what a sync would write, and which side the conflict policy keeps. */
+export interface PreviewConflict {
+  /** The first synced field of the target that changed since the last sync. */
+  field: string;
+  policy: IntegrationRule['conflictResolution'];
+  keeps: 'SOURCE' | 'TARGET';
+}
+
+/** Result of POST /api/integrations/preview-bulk/records: which records a bulk preview runs on (JFSHD-157). */
+export interface BulkPreviewRecords {
+  /** `id` is a Jira key, or a Freshworks ticket id as a string. */
+  records: Array<{ id: string; title?: string }>;
+  /** All records of the source, also those past the limit; null when the listing gave no total. */
+  total: number | null;
+  /** The listing reached its end within the limit: `records` are all there are. */
+  complete: boolean;
+}
+
+/** One record of a bulk preview (JFSHD-157). NO_CHANGE: a linked pair whose full sync would write nothing. */
+export interface BulkPreviewRow {
+  id: string;
+  title: string;
+  action: 'CREATE' | 'UPDATE' | 'NO_CHANGE' | 'SKIP' | 'ERROR';
+  target: string | null;
+  /** Only the fields that change. */
+  changes: Array<{ field: string; current?: string; proposed: string }>;
+  /** A value was longer than BULK_VALUE_MAX and was cut, ending in '…'. */
+  valuesShortened: boolean;
+  conflict: PreviewConflict | null;
+  missingMappings: PreviewMissingMapping[];
+  reasons: string[];
+  errors: string[];
+  /** Estimated HTTP requests of a full sync of this record (see estimateSyncRequests); zeros for ERROR. */
+  requests: { jira: number; fresh: number };
+}
+
+/** Result of POST /api/integrations/preview-bulk: the rows so far; `stopped` when a site's rate limit ended the batch. */
+export interface BulkPreviewResponse {
+  rows: BulkPreviewRow[];
+  stopped: null | { reason: string; pausedUntil: string };
 }
 
 /** One line of a rule's trigger filters as a routing check evaluated them, in tree order; `depth` 0 is the top level. */

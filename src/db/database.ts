@@ -2516,6 +2516,19 @@ export class AppDatabase {
     return rows.map(row => this.syncLinkFromRow(row));
   }
 
+  /**
+   * The most recently synced pairs of a rule on two connections, at most `limit`, with the number of all of them (bulk
+   * preview, JFSHD-157). A draft with another connection has none: its site has other records under the same ids.
+   */
+  listNewestSyncLinks(integrationId: string, jiraConnectionId: string, freshConnectionId: string, limit: number): { links: SyncLink[]; total: number } {
+    const where = 'integration_id = ? AND jira_connection_id = ? AND fresh_connection_id = ?';
+    const scope = [integrationId, jiraConnectionId, freshConnectionId];
+    const rows = this.db.prepare(`SELECT * FROM sync_links WHERE ${where} ORDER BY last_synced_at IS NULL, last_synced_at DESC, id LIMIT ?`)
+      .all(...scope, limit) as any[];
+    const { n } = this.db.prepare(`SELECT COUNT(*) AS n FROM sync_links WHERE ${where}`).get(...scope) as { n: number };
+    return { links: rows.map(row => this.syncLinkFromRow(row)), total: n };
+  }
+
   getSyncLinkById(integrationId: string, linkId: string): SyncLink | null {
     const row = this.db.prepare('SELECT * FROM sync_links WHERE integration_id = ? AND id = ?').get(integrationId, linkId) as any;
     return row ? this.syncLinkFromRow(row) : null;

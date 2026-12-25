@@ -52,7 +52,8 @@ const syncsDirection = (rule: IntegrationRule, direction: MigrationTask['directi
 /** Errors of the provider or the connection, not of one record; a 403 can be either. */
 const isProviderFailure = ({ category }: ErrorClassification): boolean => ['AUTH', 'UPSTREAM_OUTAGE', 'NETWORK_ERROR'].includes(category);
 
-function isKnownProviderValidationError(err: unknown): boolean {
+/** Whether a listing failed because of its query, by the provider's answer or the Freshworks client's own refusal. */
+export function isKnownProviderValidationError(err: unknown): boolean {
   if (classifySyncError(err).category === 'VALIDATION') return true;
   const msg = (err as any)?.message;
   if (typeof msg !== 'string') return false;

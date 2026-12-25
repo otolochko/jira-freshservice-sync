@@ -6783,12 +6783,13 @@
     @close="previewModalOpen = false"
     @click.self="previewModalOpen = false"
     aria-labelledby="preview-modal-title"
-    class="m-auto p-4 bg-transparent border-0 outline-none max-w-3xl w-full">
-    <div class="bg-slate-900 border border-slate-700/80 rounded-lg max-w-3xl w-full shadow-2xl overflow-hidden flex flex-col max-h-[90vh]">
+    class="m-auto p-4 bg-transparent border-0 outline-none w-full"
+    :class="previewMode === 'many' ? 'max-w-5xl' : 'max-w-3xl'">
+    <div class="bg-slate-900 border border-slate-700/80 rounded-lg w-full shadow-2xl overflow-hidden flex flex-col max-h-[90vh]">
       <div class="p-5 border-b border-slate-800 flex items-center justify-between bg-slate-950/60">
         <div>
           <h3 id="preview-modal-title" class="font-semibold text-sm text-fg" x-text="previewDraft ? 'Rule preview: unsaved draft' : 'Rule preview'">Rule preview</h3>
-          <p class="text-xs text-slate-400 mt-0.5" x-text="previewDraft ? 'Shows what the rule as edited in the editor, not saved yet, would send for one record. Nothing is saved or written.' : 'Shows what this rule would send for one record. Nothing is written.'">Shows what this rule would send for one record. Nothing is written.</p>
+          <p class="text-xs text-slate-400 mt-0.5" x-text="previewDraft ? 'Shows what the rule as edited in the editor, not saved yet, would send for ' + (previewMode === 'many' ? 'many records' : 'one record') + '. Nothing is saved or written.' : 'Shows what this rule would send for ' + (previewMode === 'many' ? 'many records' : 'one record') + '. Nothing is written.'">Shows what this rule would send for one record. Nothing is written.</p>
         </div>
         <button @click="previewModalOpen = false" class="text-slate-400 hover:text-fg transition-colors cursor-pointer p-1" aria-label="Close preview">
           <i class="icon-x text-lg"></i>
@@ -6796,7 +6797,12 @@
       </div>
 
       <div class="relative p-5 overflow-y-auto flex-1 space-y-4 custom-scrollbar">
-        <form @submit.prevent="runPreview()" class="flex flex-wrap items-end gap-3">
+        <div role="radiogroup" aria-label="Preview mode" class="inline-flex items-center bg-slate-900 p-1 rounded-md border border-slate-800 text-xs font-medium">
+          <button type="button" role="radio" :aria-checked="previewMode === 'one' ? 'true' : 'false'" @click="setPreviewMode('one')" :class="previewMode === 'one' ? 'bg-slate-800 text-fg' : 'text-slate-400 hover:text-fg'" class="px-3 py-1.5 rounded-lg transition-colors cursor-pointer">One record</button>
+          <button type="button" role="radio" :aria-checked="previewMode === 'many' ? 'true' : 'false'" @click="setPreviewMode('many')" :class="previewMode === 'many' ? 'bg-slate-800 text-fg' : 'text-slate-400 hover:text-fg'" class="px-3 py-1.5 rounded-lg transition-colors cursor-pointer">Many records</button>
+        </div>
+
+        <form x-show="previewMode === 'one'" @submit.prevent="runPreview()" class="flex flex-wrap items-end gap-3">
           <div x-show="previewBidirectional">
             <label for="preview-source" class="block text-xs font-medium text-slate-300 mb-1.5">Source</label>
             <select id="preview-source" x-model="previewSource" class="px-3 py-1.5 bg-slate-950 border border-slate-800 rounded-md text-sm text-fg">
@@ -6817,7 +6823,7 @@
           </button>
         </form>
 
-        <div aria-live="polite">
+        <div x-show="previewMode === 'one'" aria-live="polite">
           <template x-if="previewResult">
             <div class="space-y-4">
               <div class="flex flex-wrap items-center gap-2">
@@ -6877,6 +6883,213 @@
               <p x-show="previewResult.notPreviewed.length" class="text-[11px] text-slate-500" x-text="'Not previewed: ' + previewResult.notPreviewed.join(', ')"></p>
             </div>
           </template>
+        </div>
+
+        <div x-show="previewMode === 'many'" x-cloak class="space-y-4">
+          <form @submit.prevent="runBulkPreview()" class="flex flex-wrap items-end gap-3">
+            <div x-show="previewBidirectional">
+              <label for="bulk-preview-source" class="block text-xs font-medium text-slate-300 mb-1.5">Source</label>
+              <select id="bulk-preview-source" x-model="previewSource" class="px-3 py-1.5 bg-slate-950 border border-slate-800 rounded-md text-sm text-fg">
+                <option value="jira">Jira issue</option>
+                <option value="fresh">Freshworks ticket</option>
+              </select>
+            </div>
+            <div>
+              <label for="bulk-preview-records" class="block text-xs font-medium text-slate-300 mb-1.5">Records</label>
+              <select id="bulk-preview-records" x-model="bulkSource" class="max-w-full px-3 py-1.5 bg-slate-950 border border-slate-800 rounded-md text-sm text-fg">
+                <template x-if="bulkHasPairs">
+                  <option value="LINKED" :selected="bulkSource === 'LINKED'">Linked pairs of this rule</option>
+                </template>
+                <option value="QUERY" :selected="bulkSource === 'QUERY'">Records matching a query</option>
+              </select>
+            </div>
+            <div>
+              <label for="bulk-preview-limit" class="block text-xs font-medium text-slate-300 mb-1.5">At most</label>
+              <select id="bulk-preview-limit" x-model.number="bulkLimit" class="px-3 py-1.5 bg-slate-950 border border-slate-800 rounded-md text-sm text-fg">
+                <option value="25">25</option>
+                <option value="50">50</option>
+                <option value="100">100</option>
+                <option value="200">200</option>
+              </select>
+            </div>
+            <div x-show="bulkSource === 'QUERY'" class="w-full">
+              <label for="bulk-preview-query" class="block text-xs font-medium text-slate-300 mb-1.5" x-text="previewSource === 'jira' ? 'JQL query' : 'Freshworks filter expression'"></label>
+              <input id="bulk-preview-query" type="text" x-model="bulkQuery" autocomplete="off"
+                :placeholder="previewSource === 'jira' ? 'project = SD AND created >= -30d ORDER BY created ASC' : &quot;created_at:>'2024-01-01'&quot;"
+                :aria-invalid="bulkQueryError ? 'true' : 'false'" aria-describedby="bulk-preview-query-hint bulk-preview-query-error"
+                class="w-full px-3 py-1.5 bg-slate-950 border border-slate-800 rounded-md text-sm text-fg font-mono">
+              <p id="bulk-preview-query-hint" class="text-[11px] text-slate-500 mt-1">Leave blank for every record in the rule's scope</p>
+              <p id="bulk-preview-query-error" x-show="bulkQueryError" role="alert" class="text-xs text-rose-400 mt-1 break-words" x-text="bulkQueryError"></p>
+            </div>
+            <button type="submit" :disabled="bulkRunning"
+              class="px-4 py-2 bg-fg hover:bg-fg/90 disabled:opacity-40 text-canvas text-xs font-medium rounded-md transition-colors cursor-pointer flex items-center gap-2">
+              <i :class="bulkRunning ? 'icon-loader-circle animate-spin' : 'icon-play'" aria-hidden="true"></i>
+              <span x-text="bulkRunning ? 'Running...' : 'Run'"></span>
+            </button>
+            <button type="button" x-show="bulkRunning" @click="stopBulkPreview()" :disabled="bulkStopping"
+              class="px-3 py-2 bg-card hover:bg-slate-800 disabled:opacity-40 text-fg text-xs font-medium rounded-md transition-colors cursor-pointer border border-slate-700">Stop</button>
+          </form>
+
+          <div class="space-y-2">
+            <p aria-live="polite" class="text-xs text-slate-400 tabular-nums" x-text="bulkProgress"></p>
+            <div x-show="bulkStopped" role="alert" class="p-3 rounded-md bg-amber-500/10 border border-amber-500/30 text-xs text-amber-400 break-words" x-text="bulkStopped"></div>
+            <button type="button" x-show="bulkCanContinue" @click="continueBulkPreview()"
+              class="px-3 py-1.5 bg-card hover:bg-slate-800 text-fg text-xs font-medium rounded-md transition-colors cursor-pointer border border-slate-700">Continue</button>
+            <p aria-live="polite" class="text-xs font-medium text-slate-200 break-words" x-text="bulkCoverageText"></p>
+          </div>
+
+          <div x-show="bulkRows.length" class="space-y-4">
+            <div class="grid grid-cols-3 lg:grid-cols-6 gap-2" role="group" aria-label="Summary, filters the records">
+              <template x-for="tile in bulkTileList" :key="tile.id">
+                <button type="button" @click="toggleBulkFilter(tile.id)" :aria-pressed="bulkFilter === tile.id ? 'true' : 'false'"
+                  :class="bulkFilter === tile.id ? 'bg-slate-800 border-slate-600' : 'bg-slate-950/60 border-slate-800 hover:bg-slate-800/40'"
+                  class="rounded-md border p-3 text-left transition-colors cursor-pointer">
+                  <span class="block text-lg font-semibold text-fg tabular-nums" x-text="tile.count"></span>
+                  <span class="block text-[11px] text-slate-400" x-text="tile.label"></span>
+                </button>
+              </template>
+            </div>
+
+            <div x-show="bulkEstimateLines.length" class="space-y-1">
+              <h4 class="text-xs font-semibold text-fg">Estimated requests</h4>
+              <template x-for="(line, i) in bulkEstimateLines" :key="'e' + i">
+                <p class="text-xs text-slate-300" x-text="line"></p>
+              </template>
+              <p class="text-[11px] text-slate-500">An estimate for a full sync. Comments, attachments, images, sub-tasks and retries add more.</p>
+            </div>
+
+            <div x-show="bulkMissing.length" class="space-y-1.5">
+              <h4 class="text-xs font-semibold text-fg">Missing mappings</h4>
+              <div class="overflow-x-auto rounded-md border border-slate-800 bg-slate-900/60 max-h-60 custom-scrollbar" tabindex="0" role="region" aria-label="Missing mappings">
+                <table class="w-full text-left text-xs border-collapse">
+                  <caption class="sr-only">Source values without a mapping, with what the sync does and the number of records</caption>
+                  <thead>
+                    <tr class="bg-slate-900 text-slate-400 border-b border-slate-800">
+                      <th scope="col" class="py-2.5 px-4 font-medium">Field</th>
+                      <th scope="col" class="py-2.5 px-4 font-medium">Source value</th>
+                      <th scope="col" class="py-2.5 px-4 font-medium">What the sync does</th>
+                      <th scope="col" class="py-2.5 px-4 font-medium text-right">Records</th>
+                    </tr>
+                  </thead>
+                  <tbody class="divide-y divide-slate-800/60 text-[11px]">
+                    <template x-for="item in bulkMissing" :key="item.key">
+                      <tr>
+                        <th scope="row" class="py-2 px-4 text-slate-200 font-medium font-mono align-top" x-text="item.field"></th>
+                        <td class="py-2 px-4 text-slate-200 font-mono align-top break-words min-w-[8rem]" x-text="item.value"></td>
+                        <td class="py-2 px-4 text-slate-400 align-top min-w-[10rem]" x-text="item.effect"></td>
+                        <td class="py-2 px-4 text-slate-200 align-top text-right tabular-nums" x-text="item.records"></td>
+                      </tr>
+                    </template>
+                  </tbody>
+                </table>
+              </div>
+            </div>
+
+            <div x-show="bulkChanges.length" class="space-y-1.5">
+              <h4 class="text-xs font-semibold text-fg">Field changes</h4>
+              <div class="overflow-x-auto rounded-md border border-slate-800 bg-slate-900/60 max-h-60 custom-scrollbar" tabindex="0" role="region" aria-label="Field changes">
+                <table class="w-full text-left text-xs border-collapse">
+                  <caption class="sr-only">Fields and the number of records that change each</caption>
+                  <thead>
+                    <tr class="bg-slate-900 text-slate-400 border-b border-slate-800">
+                      <th scope="col" class="py-2.5 px-4 font-medium">Field</th>
+                      <th scope="col" class="py-2.5 px-4 font-medium text-right">Records that change it</th>
+                    </tr>
+                  </thead>
+                  <tbody class="divide-y divide-slate-800/60 text-[11px]">
+                    <template x-for="item in bulkChanges" :key="item.field">
+                      <tr>
+                        <th scope="row" class="py-2 px-4 text-slate-200 font-medium font-mono" x-text="item.field"></th>
+                        <td class="py-2 px-4 text-slate-200 text-right tabular-nums" x-text="item.records"></td>
+                      </tr>
+                    </template>
+                  </tbody>
+                </table>
+              </div>
+            </div>
+
+            <div class="space-y-1.5">
+              <div class="flex flex-wrap items-center justify-between gap-2">
+                <h4 class="text-xs font-semibold text-fg">Records</h4>
+                <button type="button" @click="exportBulkCsv()"
+                  class="px-3 py-1.5 bg-card hover:bg-slate-800 text-fg text-xs font-medium rounded-md transition-colors cursor-pointer border border-slate-700">
+                  <i class="icon-download mr-1" aria-hidden="true"></i>Export CSV
+                </button>
+              </div>
+              <p x-show="!bulkVisibleRows.length" class="text-xs text-slate-400">No previewed record is in this group.</p>
+              <ul class="space-y-2" aria-label="Previewed records">
+                <template x-for="row in bulkVisibleRows" :key="row.id">
+                  <li class="rounded-md border border-slate-800 bg-slate-950/40">
+                    <button type="button" @click="toggleBulkRow(row.id)" :aria-expanded="bulkIsOpen(row.id) ? 'true' : 'false'" class="w-full p-3 text-left cursor-pointer flex items-start gap-2">
+                      <i class="mt-0.5 shrink-0 text-slate-400" :class="bulkIsOpen(row.id) ? 'icon-chevron-down' : 'icon-chevron-right'" aria-hidden="true"></i>
+                      <span class="min-w-0 flex-1 space-y-1">
+                        <span class="flex flex-wrap items-center gap-2">
+                          <span class="text-xs font-mono text-blue-400" x-text="row.id"></span>
+                          <span class="text-xs text-slate-200 min-w-0 break-words" x-text="row.title"></span>
+                          <span class="px-2.5 py-0.5 rounded-full text-[11px] font-semibold" :class="bulkActionClass(row.action)" x-text="bulkActionLabel(row.action)"></span>
+                          <span x-show="row.target" class="text-xs text-slate-400">Target: <span class="font-mono text-slate-200" x-text="row.target"></span></span>
+                          <span class="text-xs text-slate-400" x-text="bulkChangedCount(row)"></span>
+                        </span>
+                        <span x-show="row.conflict" class="block text-xs text-amber-400 break-words" x-text="bulkConflict(row)"></span>
+                      </span>
+                    </button>
+                    <template x-if="bulkIsOpen(row.id)">
+                      <div class="px-3 pb-3 space-y-2">
+                        <div x-show="row.changes.length" class="overflow-x-auto rounded-md border border-slate-800 bg-slate-900/60 custom-scrollbar" tabindex="0" role="region" :aria-label="'Field changes of ' + row.id">
+                          <table class="w-full text-left text-xs border-collapse">
+                            <caption class="sr-only">Changed fields: current and proposed values</caption>
+                            <thead>
+                              <tr class="bg-slate-900 text-slate-400 border-b border-slate-800">
+                                <th scope="col" class="py-2 px-4 font-medium">Field</th>
+                                <th scope="col" class="py-2 px-4 font-medium">Current</th>
+                                <th scope="col" class="py-2 px-4 font-medium">Proposed</th>
+                              </tr>
+                            </thead>
+                            <tbody class="divide-y divide-slate-800/60 font-mono text-[11px]">
+                              <template x-for="change in row.changes" :key="change.field">
+                                <tr>
+                                  <th scope="row" class="py-2 px-4 text-slate-200 font-medium align-top" x-text="change.field"></th>
+                                  <td class="py-2 px-4 text-slate-400 align-top break-all min-w-[8rem]" :title="previewFull(change.current)" x-text="previewValue(change.current)"></td>
+                                  <td class="py-2 px-4 text-slate-200 align-top break-all min-w-[8rem]" :title="previewFull(change.proposed)" x-text="previewValue(change.proposed)"></td>
+                                </tr>
+                              </template>
+                            </tbody>
+                          </table>
+                        </div>
+                        <p x-show="row.valuesShortened" class="text-[11px] text-slate-500">Long values are cut and end in “…”.</p>
+                        <ul x-show="bulkRowReasons(row).length" class="list-disc pl-5 space-y-1 text-xs text-slate-300 break-words">
+                          <template x-for="(reason, i) in bulkRowReasons(row)" :key="'r' + i">
+                            <li x-text="reason"></li>
+                          </template>
+                        </ul>
+                        <div x-show="row.errors.length" class="p-3 rounded-md bg-rose-500/10 border border-rose-500/30">
+                          <p class="text-xs font-semibold text-rose-400 mb-1" x-text="row.action === 'ERROR' ? 'The preview of this record failed:' : 'The real sync would fail with:'"></p>
+                          <ul class="list-disc pl-5 space-y-1 text-xs text-rose-300 break-words">
+                            <template x-for="(err, i) in row.errors" :key="'e' + i">
+                              <li x-text="err"></li>
+                            </template>
+                          </ul>
+                        </div>
+                        <div x-show="row.missingMappings.length">
+                          <p class="text-xs font-semibold text-slate-200 mb-1">Missing mappings</p>
+                          <ul class="list-disc pl-5 space-y-1 text-xs text-slate-300 break-words">
+                            <template x-for="(item, i) in row.missingMappings" :key="'m' + i">
+                              <li x-text="item.field + ': ' + item.value + ' (' + item.effect + ')'"></li>
+                            </template>
+                          </ul>
+                        </div>
+                      </div>
+                    </template>
+                  </li>
+                </template>
+              </ul>
+            </div>
+
+            <div class="space-y-1 text-[11px] text-slate-500">
+              <p>Shows a full sync. A normal poll writes only the fields whose source changed since the last sync.</p>
+              <p>Not previewed: comments, attachments, inline images, subtasks</p>
+            </div>
+          </div>
         </div>
       </div>
     </div>

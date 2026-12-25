@@ -70,7 +70,7 @@ test('every non-GET route is either audited or listed as read-only, and both lis
     const stale = [...Object.keys(AUDITED_ROUTES), ...READ_ONLY_POSTS].filter(route => !mutations.includes(route));
     assert.deepEqual(stale, []);
     assert.deepEqual([...READ_ONLY_POSTS].sort(), ['POST /connections/:id/diagnostics', 'POST /connections/:id/test', 'POST /integrations/:id/preview', 'POST /integrations/apply/dry-run',
-      'POST /integrations/auto-map', 'POST /integrations/preview-draft', 'POST /integrations/routing-check', 'POST /jira/jql/test', 'POST /migration/dry-run', 'POST /notifications/:id/test', 'POST /notifications/test']);
+      'POST /integrations/auto-map', 'POST /integrations/preview-bulk', 'POST /integrations/preview-bulk/records', 'POST /integrations/preview-draft', 'POST /integrations/routing-check', 'POST /jira/jql/test', 'POST /migration/dry-run', 'POST /notifications/:id/test', 'POST /notifications/test']);
   } finally { await f.close(); }
 });
 

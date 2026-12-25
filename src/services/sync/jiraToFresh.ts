@@ -12,7 +12,7 @@ import { classifyFreshField, isJiraStatusField } from './fieldMapping.js';
 import { addFreshResolveFields, leavesFreshTicketClosed } from './freshResolveFields.js';
 import { extractFreshCustomFields, findPreferredFieldMapping, freshTargetField } from './fieldMappers.js';
 import { describeTriggerFilters, matchesTriggerFilters, resolveActiveTriggerFilters, traceTriggerFilters } from './triggerFilters.js';
-import { buildJiraBaseline, changedMappingSignatureKeys, compareJiraField, completeJiraBaseline, firstFieldChange, jiraFieldMatches, keepValueMapping, mappingSignatures, recordFreshWrite, snapshotFieldChanges, valueMappingReplay, withValueMappings, type MappingReplayDecision } from './linkSnapshots.js';
+import { buildJiraBaseline, changedMappingSignatureKeys, compareJiraField, completeJiraBaseline, firstFieldChange, freshTargetSnapshot, jiraFieldMatches, keepValueMapping, mappingSignatures, recordFreshWrite, snapshotFieldChanges, valueMappingReplay, withValueMappings, type MappingReplayDecision } from './linkSnapshots.js';
 import { jiraRoutingMismatch } from './jiraRouting.js';
 import { handleJiraSubtask } from './subtaskSync.js';
 import { freshDescriptionToWrite } from './descriptionImageSync.js';
@@ -439,11 +439,7 @@ export async function handleJiraEvent(ctx: SyncHandlerContext, event: JiraSyncEv
       const sourceTime = Date.parse(currentJiraSnapshot.updatedAt || '');
       const targetTime = Date.parse(target.updated_at || '');
       if (Number.isFinite(sourceTime) && Number.isFinite(targetTime)) {
-        const targetChange = targetTime > sourceTime ? firstFieldChange(link.metadata?.freshSnapshot, {
-          summary: target.subject || '', description: target.description ?? target.description_text ?? '',
-          status: target.status, priority: target.priority, assignee: target.responder_id,
-          // Only fields this direction maps: a Freshworks -> Jira only mapping may keep an older baseline (JFSHD-144).
-          customFields: extractFreshCustomFields(target, integration.fieldMappings.filter(m => m.direction !== 'FRESH_TO_JIRA')) }) : undefined;
+        const targetChange = targetTime > sourceTime ? firstFieldChange(link.metadata?.freshSnapshot, freshTargetSnapshot(target, integration)) : undefined;
         if (targetChange !== undefined) {
           suppressFieldSync = true;
           traceDetail(trace => trace.info('Field sync suppressed by LAST_WINS: the Freshworks ticket changed after the last sync and is newer', {

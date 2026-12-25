@@ -448,9 +448,10 @@ export class FreshClient {
 
   /**
    * `pageSize` is the per-page count requested, so a caller can tell a short (last) page from a full one. With
-   * `workspaceId` (Freshservice only) the listing and any query cover that workspace.
+   * `workspaceId` (Freshservice only) the listing and any query cover that workspace. `sample`: the caller reads only the
+   * first records, so a Freshdesk search that matches more than its 300 readable tickets is not refused.
    */
-  async filterTickets(filterQuery?: string, page = 1, workspaceId?: number): Promise<{ tickets: FreshTicket[]; total?: number; pageSize: number }> {
+  async filterTickets(filterQuery?: string, page = 1, workspaceId?: number, sample = false): Promise<{ tickets: FreshTicket[]; total?: number; pageSize: number }> {
     const q = (filterQuery || '').trim();
     const historicalSince = '1970-01-01T00:00:00Z';
 
@@ -504,7 +505,7 @@ export class FreshClient {
     if (!Array.isArray(tickets) || !Number.isSafeInteger(total) || total < 0) {
       throw new Error('Invalid Freshworks filtered ticket response');
     }
-    if (isDesk && total > 300) throw new Error('Freshdesk filter exceeds the 300 ticket limit; narrow the migration query');
+    if (isDesk && total > 300 && !sample) throw new Error('Freshdesk filter exceeds the 300 ticket limit; narrow the migration query');
     return { tickets, total, pageSize: 30 };
   }
 
