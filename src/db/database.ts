@@ -4029,8 +4029,9 @@ export class AppDatabase {
   /**
    * Puts a stopped migration back to RUNNING: a resume of a task that can go on, or with `retryFailed` a completed one whose
    * failed records lose their outcome. The errors of what is done again are dropped: those of the failed records, or of a
-   * listing that failed. Returns how many records are left (0 when they are still to be listed), or null, changing nothing,
-   * when the task is not in that state.
+   * listing that failed, and else the one that ended a FAILED run. The records of an unfinished listing go too: some may
+   * not match the query any more. Returns how many records are left (0 when they are still to be listed), or null,
+   * changing nothing, when the task is not in that state.
    */
   reopenMigrationTask(taskId: string, retryFailed: boolean): number | null {
     return this.db.transaction(() => {
@@ -4040,7 +4041,8 @@ export class AppDatabase {
         const { changes } = this.db.prepare("UPDATE migration_items SET status = 'PENDING', reason = NULL, finished_at = NULL WHERE task_id = ? AND status = 'FAILED'").run(taskId);
         this.db.prepare("UPDATE migration_tasks SET processed_items = processed_items - ?, failed_items = failed_items - ? WHERE id = ?").run(changes, changes, taskId);
       }
-      this.db.prepare("UPDATE migration_tasks SET status = 'RUNNING', pause_reason = NULL, errors = CASE WHEN ? THEN '[]' ELSE errors END, updated_at = CURRENT_TIMESTAMP WHERE id = ?")
+      if (!task.listed) this.db.prepare('DELETE FROM migration_items WHERE task_id = ?').run(taskId);
+      this.db.prepare("UPDATE migration_tasks SET status = 'RUNNING', pause_reason = NULL, errors = CASE WHEN ? THEN '[]' WHEN status = 'FAILED' THEN json_remove(errors, '$[#-1]') ELSE errors END, updated_at = CURRENT_TIMESTAMP WHERE id = ?")
         .run(retryFailed || !task.listed ? 1 : 0, taskId);
       return (this.db.prepare("SELECT COUNT(*) AS n FROM migration_items WHERE task_id = ? AND status = 'PENDING'").get(taskId) as { n: number }).n;
     })();

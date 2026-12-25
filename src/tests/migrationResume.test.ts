@@ -23,7 +23,8 @@ import { TEST_FRESH_CONFIG, TEST_JIRA_CONFIG, addFreshConnection, addJiraConnect
 const LIMIT = { timeout: 30_000 };
 const RULE_ID = 'rule';
 const HTTP_400 = 'HTTP 400 Field Validation Error: HTTP 400';
-const http400 = () => Object.assign(new Error('HTTP 400'), { response: { status: 400, headers: {} } });
+const httpError = (status: number) => Object.assign(new Error(`HTTP ${status}`), { response: { status, headers: {} } });
+const http400 = () => httpError(400);
 const CANNOT_RESUME = 'This migration cannot be resumed; start a new one';
 const NO_FAILED = 'This migration has no failed records to retry';
 const RUNNING_ELSEWHERE = 'A migration is already running for this integration';
@@ -98,7 +99,7 @@ function world(t: TestContext, options: { keys?: string[]; pageSize?: number; pa
   /** The JQL of each listing call. */
   const jqls: string[] = [];
   const handled: string[] = [];
-  /** By record: what its sync does; without an entry it succeeds. */
+  /** By record: what its sync does (`false` skips it); without an entry it succeeds. */
   const behaviour: Record<string, () => Promise<unknown>> = {};
   /** By listing request (0 is the first), run before it answers. */
   const onListing: Array<(() => Promise<void> | void) | undefined> = [];
@@ -126,8 +127,7 @@ function world(t: TestContext, options: { keys?: string[]; pageSize?: number; pa
   const sync = async (key: string) => {
     handled.push(key);
     events.push(`sync ${key}`);
-    await behaviour[key]?.();
-    return true;
+    return (await behaviour[key]?.()) !== false;
   };
   const engine = {
     getClients: (integrationId: string) => {
@@ -424,7 +424,91 @@ test('a listing that fails leaves a FAILED migration that syncs nothing; the res
   assert.deepEqual(w.jqls, [query, query, query, query], 'two pages before the failure and two after the resume');
 });
 
-test('a run that fails after the listing resumes with the records left and keeps its errors', LIMIT, async t => {
+test('a listing that failed is read anew: a record that no longer matches the query is not synced', LIMIT, async t => {
+  const keys = ['P-1', 'P-2', 'P-3', 'P-4'];
+  const w = world(t, { keys, pageSize: 2 });
+  w.onListing[1] = () => { throw http400(); };
+  const id = await w.run();
+  assert.deepEqual(items(w.db, id), ['P-1 PENDING', 'P-2 PENDING']);
+  keys.splice(0, 2);
+  w.migration.resumeMigration(id);
+  assert.deepEqual(items(w.db, id), []);
+  await w.done();
+  assert.deepEqual(items(w.db, id), ['P-3 SYNCED', 'P-4 SYNCED']);
+  assert.deepEqual([w.handled, w.db.getMigrationTask(id)!.totalItems], [['P-3', 'P-4'], 2]);
+});
+
+test('rejected credentials stop the run at once, and the resume starts with the record it stopped at', LIMIT, async t => {
+  const w = world(t);
+  w.behaviour['P-2'] = async () => { throw httpError(401); };
+  const id = await w.run();
+  const stopped = 'Stopped at P-2, which is not synced yet: HTTP 401 Authentication/Permission Denied: HTTP 401';
+  assert.deepEqual(row(w.db, id), { status: 'FAILED', listed: true, total: 4, processed: 1, success: 1, failed: 0,
+    pauseReason: undefined, resumable: true, retryable: 0, errors: [stopped] });
+  assert.deepEqual(items(w.db, id), ['P-1 SYNCED', 'P-2 PENDING', 'P-3 PENDING', 'P-4 PENDING']);
+  assert.deepEqual(logs(w.db).at(-1), { status: 'FAILED', message: `Historical migration failed: ${stopped}` });
+
+  delete w.behaviour['P-2'];
+  w.migration.resumeMigration(id);
+  await w.done();
+  assert.deepEqual(w.handled, ['P-1', 'P-2', 'P-2', 'P-3', 'P-4']);
+  assert.deepEqual(row(w.db, id), { status: 'COMPLETED', listed: true, total: 4, processed: 4, success: 4, failed: 0,
+    pauseReason: undefined, resumable: false, retryable: 0, errors: [] });
+});
+
+for (const status of [403, 503]) {
+  test(`HTTP ${status} for three records in a row stops the run, whatever is skipped between them; a resume always gets further`, LIMIT, async t => {
+    const w = world(t, { keys: Array.from({ length: 9 }, (_, i) => `P-${i + 1}`) });
+    const down = async () => { throw httpError(status); };
+    // Two failures, a success and a failure of the record itself start the count again.
+    Object.assign(w.behaviour, { 'P-1': down, 'P-3': down, 'P-4': async () => { throw http400(); },
+      'P-5': down, 'P-6': down, 'P-7': async () => false, 'P-8': down });
+    const id = await w.run();
+    assert.deepEqual(items(w.db, id), ['P-1 FAILED', 'P-2 SYNCED', 'P-3 FAILED', 'P-4 FAILED', 'P-5 FAILED', 'P-6 FAILED', 'P-7 SKIPPED', 'P-8 PENDING', 'P-9 PENDING']);
+    const task = w.db.getMigrationTask(id)!;
+    assert.deepEqual([task.status, task.resumable, task.failedItems], ['FAILED', true, 5]);
+    assert.match(task.errors!.at(-1)!, new RegExp(`^Stopped at P-8, which is not synced yet: HTTP ${status} `));
+
+    // The record it stopped at keeps failing: it is an outcome now, and the rest is synced.
+    w.migration.resumeMigration(id);
+    await w.done();
+    assert.deepEqual(items(w.db, id).slice(7), ['P-8 FAILED', 'P-9 SYNCED']);
+    assert.deepEqual([w.db.getMigrationTask(id)!.status, w.db.getMigrationTask(id)!.retryableItems], ['COMPLETED', 6]);
+  });
+}
+
+test('an outage counts also when the next attempt only says that a creation outcome is unknown', LIMIT, async t => {
+  const w = world(t);
+  for (const key of ['P-1', 'P-2', 'P-3']) {
+    let attempts = 0;
+    w.behaviour[key] = async () => { throw attempts++ ? new Error(`Creation lookup failed for JIRA_TO_FRESH ${key}`) : httpError(503); };
+  }
+  const id = await w.run();
+  assert.deepEqual(items(w.db, id), ['P-1 FAILED', 'P-2 FAILED', 'P-3 PENDING', 'P-4 PENDING']);
+  assert.equal(w.db.getMigrationTask(id)!.errors!.at(-1), 'Stopped at P-3, which is not synced yet: HTTP 503 Upstream Service Outage / Gateway Timeout: HTTP 503');
+});
+
+for (const [change, refusal] of [
+  [{ enabled: false }, 'Integration rule is disabled'],
+  [{ direction: 'FRESH_TO_JIRA' }, 'Integration direction (FRESH_TO_JIRA) does not permit JIRA_TO_FRESH']
+] as const) test(`a rule changed to ${JSON.stringify(change)} during a run pauses it instead of skipping the records left`, LIMIT, async t => {
+  const w = world(t);
+  w.behaviour['P-2'] = async () => { w.db.saveIntegration(rule({ ...w.ids, ...change })); return false; };
+  const id = await w.run();
+  assert.deepEqual(row(w.db, id), { status: 'PAUSED', listed: true, total: 4, processed: 1, success: 1, failed: 0,
+    pauseReason: 'RULE_CHANGED', resumable: true, retryable: 0, errors: [] });
+  assert.deepEqual(items(w.db, id), ['P-1 SYNCED', 'P-2 PENDING', 'P-3 PENDING', 'P-4 PENDING']);
+  assert.throws(() => w.migration.resumeMigration(id), refused(400, refusal));
+
+  delete w.behaviour['P-2'];
+  w.db.saveIntegration(rule(w.ids));
+  w.migration.resumeMigration(id);
+  await w.done();
+  assert.deepEqual(items(w.db, id), ['P-1 SYNCED', 'P-2 SYNCED', 'P-3 SYNCED', 'P-4 SYNCED']);
+  assert.equal(w.db.getMigrationTask(id)!.status, 'COMPLETED');
+});
+
+test('a run that fails after the listing resumes with the records left and drops the error that ended it', LIMIT, async t => {
   const w = world(t, { keys: ['P-1', 'P-2'] });
   const finish = t.mock.method(w.db, 'finishMigrationItem', () => { throw new Error('disk full'); });
   const id = await w.run();
@@ -434,7 +518,7 @@ test('a run that fails after the listing resumes with the records left and keeps
   w.migration.resumeMigration(id);
   await w.done();
   assert.deepEqual(row(w.db, id), { status: 'COMPLETED', listed: true, total: 2, processed: 2, success: 2, failed: 0,
-    pauseReason: undefined, resumable: false, retryable: 0, errors: ['disk full'] });
+    pauseReason: undefined, resumable: false, retryable: 0, errors: [] });
   assert.deepEqual(w.listed, [undefined]);
   assert.deepEqual(w.handled, ['P-1', 'P-1', 'P-2'], 'the record without an outcome is synced again');
 });

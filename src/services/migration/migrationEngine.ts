@@ -5,7 +5,7 @@ import { SyncEngine } from '../sync/syncEngine.js';
 import type { IntegrationClients } from '../sync/handlerContext.js';
 import { ManualLinkError, ManualLinkService } from '../sync/manualLinkService.js';
 import { OVERLAP_MS } from '../polling/pollingService.js';
-import { classifySyncError } from '../queue/errorClassifier.js';
+import { classifySyncError, type ErrorClassification } from '../queue/errorClassifier.js';
 import { serializeErrorSafely } from '../http/logSafety.js';
 import { RateLimitPause, applyRateLimit, rateLimitedConnections } from '../queue/rateLimitPause.js';
 import { LinkReconciler } from './linkReconciler.js';
@@ -20,6 +20,8 @@ const PAUSE_SLICE_MS = 1000;
 const PAGE_PAUSE_MS = 500;
 /** Errors a task row keeps; the item list has the outcome of every record. */
 const MAX_TASK_ERRORS = 50;
+/** A run stops at this many records in a row that failed because a provider refused or did not answer. */
+const MAX_PROVIDER_FAILURES = 3;
 
 export type MigrationErrorStatus = 400 | 404 | 409 | 503;
 
@@ -39,6 +41,16 @@ export class MigrationCancelledError extends Error {
     this.name = 'MigrationCancelledError';
   }
 }
+
+/** Ends a run with the records left still to sync; its message is the task's error as it is. */
+class MigrationStoppedError extends Error {}
+
+/** Whether a rule syncs a direction at all. */
+const syncsDirection = (rule: IntegrationRule, direction: MigrationTask['direction']): boolean =>
+  !rule.direction || rule.direction === 'BIDIRECTIONAL' || rule.direction === direction;
+
+/** Errors of the provider or the connection, not of one record; a 403 can be either. */
+const isProviderFailure = ({ category }: ErrorClassification): boolean => ['AUTH', 'UPSTREAM_OUTAGE', 'NETWORK_ERROR'].includes(category);
 
 function isKnownProviderValidationError(err: unknown): boolean {
   if (classifySyncError(err).category === 'VALIDATION') return true;
@@ -100,7 +112,7 @@ export class MigrationEngine {
     }
     const clients = this.syncEngine.getClients(params.integrationId);
     if (!clients) throw new MigrationError(400, 'Jira or Freshworks connection is missing');
-    if (integration.direction && integration.direction !== 'BIDIRECTIONAL' && integration.direction !== params.direction) {
+    if (!syncsDirection(integration, params.direction)) {
       throw new MigrationError(400, `Integration direction (${integration.direction}) does not permit ${params.direction}`);
     }
     return { integration, clients };
@@ -489,7 +501,7 @@ export class MigrationEngine {
       await this.syncItems(task, clients, errors);
     } catch (err: any) {
       if (!(err instanceof MigrationCancelledError) && this.runningTasks.has(task.id)) {
-        fatalError = classifySyncError(err).sanitizedMessage;
+        fatalError = err instanceof MigrationStoppedError ? err.message : classifySyncError(err).sanitizedMessage;
         errors.push(fatalError);
       }
     }
@@ -530,12 +542,31 @@ export class MigrationEngine {
     this.db.completeMigrationListing(task.id);
   }
 
-  /** Syncs the records without an outcome one after another, until none is left or the task is asked to stop. */
+  /**
+   * Syncs the records without an outcome one after another, until none is left or the task is asked to stop. What would
+   * fail or skip every record left stops the run instead, and the record at hand keeps no outcome, so a resume starts
+   * with it: a rule that was disabled or no longer syncs this direction pauses the task; rejected credentials (401), or a
+   * refusal or outage of a provider for several records in a row, throw. The records that failed before in that row stay
+   * FAILED, so a resume always gets further.
+   */
   private async syncItems(task: MigrationTask, clients: IntegrationClients, errors: string[]): Promise<void> {
+    let providerFailures = 0;
     while (this.runningTasks.has(task.id)) {
       const key = this.db.nextMigrationItem(task.id);
       if (key === null) return;
-      const { label, ...outcome } = await this.syncItem(task, clients, key);
+      const { label, failure, ...outcome } = await this.syncItem(task, clients, key);
+      const rule = outcome.status !== 'SYNCED' && this.db.getIntegration(task.integrationId);
+      if (rule && (!rule.enabled || !syncsDirection(rule, task.direction))) {
+        this.stopTask(task.id, 'PAUSING', 'RULE_CHANGED');
+        return;
+      }
+      if (failure && isProviderFailure(failure)) {
+        providerFailures++;
+        // Freshservice answers a rejected key with 403, which can also mean one record.
+        if (failure.statusCode === 401 || providerFailures >= MAX_PROVIDER_FAILURES) throw new MigrationStoppedError(`Stopped at ${label}, which is not synced yet: ${failure.sanitizedMessage}`);
+      } else if (outcome.status !== 'SKIPPED') {
+        providerFailures = 0; // a skip may not have asked the failing side
+      }
       this.db.finishMigrationItem(task.id, key, outcome);
       if (outcome.status === 'FAILED') {
         errors.push(`${label}: ${outcome.reason}`);
@@ -545,28 +576,39 @@ export class MigrationEngine {
   }
 
   /**
-   * Syncs one record and returns its outcome. The handler reads the record itself, like a queue job, so the listing's age
-   * does not matter. Throws MigrationCancelledError when the task was asked to stop before the sync got through: the record
-   * keeps no outcome. A record synced just before a crash has none either; syncing it again finds its link, or its creation
-   * intent and marker (Project Pitfalls §5, §7), and creates nothing twice.
+   * Syncs one record and returns its outcome. `failure` classifies the error of a FAILED one, or a provider failure of an
+   * earlier attempt: after a create without an answer, the next attempt only says that the outcome is unknown. The
+   * handler reads the record itself, like a queue job, and checks the rule's filters, not the migration's query. Throws
+   * MigrationCancelledError when the task was asked to stop before the sync got through: the record keeps no outcome. A
+   * record synced just before a crash has none either; syncing it again finds its link, or its creation intent and marker
+   * (Project Pitfalls §5, §7), and creates nothing twice.
    */
-  private async syncItem(task: MigrationTask, clients: IntegrationClients, key: string): Promise<{ label: string; status: MigrationItemDiagnostic['status']; reason: string }> {
+  private async syncItem(task: MigrationTask, clients: IntegrationClients, key: string):
+    Promise<{ label: string; status: MigrationItemDiagnostic['status']; reason: string; failure?: ErrorClassification }> {
     const fromJira = task.direction === 'JIRA_TO_FRESH';
     const label = fromJira ? key : `#${key}`;
     const runId = crypto.randomUUID(); // retries of this item share one log run
     let reported: { status: MigrationItemDiagnostic['status']; reason: string } | undefined;
+    let providerFailure: ErrorClassification | undefined;
     const event = { triggerSource: 'MIGRATION' as const, integrationId: task.integrationId, runId,
       onDiagnostic: (diagnostic: { status: MigrationItemDiagnostic['status']; reason: string }) => { reported = diagnostic; } };
     try {
-      const synced = await this.withTransientRetry(task.id, [clients.jiraConnectionId, clients.freshConnectionId], () => {
+      const synced = await this.withTransientRetry(task.id, [clients.jiraConnectionId, clients.freshConnectionId], async () => {
         reported = undefined; // a retry must not inherit the previous attempt's diagnostic
-        return fromJira ? this.syncEngine.handleJiraEvent({ ...event, issue: { key } }) : this.syncEngine.handleFreshEvent({ ...event, ticket: { id: Number(key) } });
+        try {
+          return await (fromJira ? this.syncEngine.handleJiraEvent({ ...event, issue: { key } }) : this.syncEngine.handleFreshEvent({ ...event, ticket: { id: Number(key) } }));
+        } catch (err) {
+          const failure = classifySyncError(err);
+          if (isProviderFailure(failure)) providerFailure = failure;
+          throw err;
+        }
       });
       const fallback = synced !== false ? 'Synchronized successfully' : 'Skipped by filter or rule conditions';
       return { label, status: synced !== false ? 'SYNCED' : 'SKIPPED', reason: reported?.reason ?? fallback };
     } catch (err: any) {
       if (err instanceof MigrationCancelledError || !this.runningTasks.has(task.id)) throw new MigrationCancelledError();
-      return { label, status: 'FAILED', reason: classifySyncError(err).sanitizedMessage };
+      const failure = classifySyncError(err);
+      return { label, status: 'FAILED', reason: failure.sanitizedMessage, failure: providerFailure ?? failure };
     }
   }
 

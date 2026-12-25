@@ -936,8 +936,9 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
   - **Rule:** `runBackgroundMigration` first puts the key of every matching record into `migration_items`
     (`migrationListing.ts`), and only after `listed_at` is set syncs them one by one, each read fresh by the handler
     (`issue: { key }`, `ticket: { id }`). The item list is the only checkpoint: a resume takes the `PENDING` rows and
-    never a stored page token or page number. A listing that does not reach its end fails the task, and a resume lists
-    again (`INSERT OR IGNORE`). A Freshdesk listing without a query or with only `company_id:N` walks `updated_since`
+    never a stored page token or page number. A listing that does not reach its end fails the task, and a resume
+    empties the list and lists again (a record listed before may not match the query any more). A Freshdesk listing
+    without a query or with only `company_id:N` walks `updated_since`
     like polling (JFSHD-195), which also lifts the 30,000 ticket limit of page numbers. Within one update second, and
     in the last five minutes, it needs page numbers. An update or a deletion moves the other tickets up, so such a group
     is read to its end and then **back to page 1**: what slips up is on a page still to be read. What was updated
@@ -949,7 +950,16 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
     listing is safe only because nothing is synced during it. Reading a group forwards until a pass
     brings nothing new proves nothing: a ticket can slip up in every pass. Repeating a pass for every update, or moving
     on with every ticket that settles, never ended on a busy account.
-  - **Known remainders:** a rule disabled during a run turns the remaining records into `SKIPPED`. More than 30,000
+  - **Rule (what fails every record stops the run):** with the list read ahead, no listing page fails any more when a
+    token expires or a provider goes down. `syncItems` therefore stops the task as `FAILED` at a 401, and at the third
+    record in a row that ends in `AUTH`, `UPSTREAM_OUTAGE` or `NETWORK_ERROR` (Freshservice answers a rejected key with
+    403, which can also mean one record), and pauses it (`RULE_CHANGED`) when the rule was disabled or changed
+    direction. Any attempt of the record counts, not only the last: after a create without an answer, the next attempt
+    ends in `Creation lookup failed` or `Creation outcome unknown`, which names no provider error. The record at hand
+    keeps no outcome. The ones that failed before it in that row stay `FAILED`: a resume that began with them again
+    could stop at the same records forever.
+  - **Known remainders:** the query is not evaluated again after the listing, so a resume can sync a record that stopped
+    matching it (the dashboard asks first). More than 30,000
     Freshdesk tickets updated within one second (or within the last five minutes) fail the
     listing. A connection moved in place to another site during a run is not noticed by that run (a resume checks the
     site). Listings by page number (Freshservice, Jira Data Center) can still miss a record that leaves the result
@@ -1481,6 +1491,14 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
   *previous* bot posted no longer match the bot filter; with `technicalSignaturesEnabled: false` nothing else
   marks them, so check a markerless integration after the switch. Switch by editing the existing connection: a
   second connection to the same site is a separate link identity, guarded only by the same-site check (§18).
+- **Rule (rejected credentials on the site address):** Jira Cloud answers them like an anonymous request: HTTP 404 for an
+  issue and HTTP 200 with no issues and `isLast: true` for a search; only `myself` and the gateway answer 401. The
+  header `X-Seraph-LoginReason: AUTHENTICATED_FAILED` is on every such answer and on none to an accepted token, so
+  `JiraClient` turns it into a 401 (`rejectAnonymousAnswer`), except for a write that Jira accepted (a site can let
+  anonymous users create issues): refused, it would be made again. A new Jira client must do the same.
+  - **Why:** an expired token looked like "nothing changed": polling moved its checkpoint past changes it never saw, a
+    migration completed with no records, and a 404 marked a pair as missing its record (§14).
+  - **Checked live on 2026-12-26** with an accepted and a rejected token, on the site address and on the gateway.
 - **Check:** `src/tests/jiraClient.test.ts`, `src/tests/attachmentDownloader.test.ts` and
   `src/tests/connections.test.ts` (gateway cases); live: create the connection with a service account, then run
   the attachment, inline-media and comment checks of `npm run test:live`.

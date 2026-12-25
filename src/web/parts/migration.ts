@@ -1,7 +1,7 @@
 import type { ApiClient } from '../apiClient.js';
 import type { App } from '../app.js';
 import type { MigrationItem, MigrationItemDiagnostic, MigrationItemsPage, MigrationTask, ReconcileResponse } from '../dto.js';
-import { plural } from './confirm.js';
+import { plural, type ConfirmRequest } from './confirm.js';
 import type { TimeZoneMode } from './format.js';
 import { saveAsFile } from './traces.js';
 
@@ -24,6 +24,24 @@ function sinceInstant(value: string, zone: TimeZoneMode): string | null {
   const [year, month, day, hour, minute, second] = match.slice(1, 7).map(part => Number(part || 0));
   const time = zone === 'utc' ? Date.UTC(year, month - 1, day, hour, minute, second) : new Date(year, month - 1, day, hour, minute, second).getTime();
   return Number.isFinite(time) ? new Date(time).toISOString() : null;
+}
+
+/**
+ * The question before the listed records of a migration with a typed query are synced later on: they are not checked
+ * against that query again. Null when there is nothing to ask.
+ */
+function listedRecordsQuestion(task: MigrationTask | undefined, title: string, confirmLabel: string): ConfirmRequest | null {
+  if (!task?.query || !task.listed) return null;
+  return {
+    title,
+    message: 'Sync the records this migration listed earlier?',
+    details: [
+      'Query: ' + task.query,
+      'A record that no longer matches the query is synced too; only the filters of the rule are checked again',
+      'To migrate what the query matches now, start a new migration'
+    ],
+    confirmLabel
+  };
 }
 
 /** The Bulk migration tab: dry runs, migration jobs, link reconciles after a restore, their details and history. */
@@ -518,10 +536,14 @@ export function migrationPart(api: ApiClient) {
     },
 
     async resumeMigration(id: string): Promise<void> {
+      const question = listedRecordsQuestion(this.migrationTasks.find(t => t.id === id), 'Resume migration', 'Resume');
+      if (question && !await this.askConfirm(question)) return;
       await this.migrationTaskAction(id, 'resume', 'Migration resumed', 'Failed to resume the migration');
     },
 
     async retryFailedMigration(id: string): Promise<void> {
+      const question = listedRecordsQuestion(this.migrationTasks.find(t => t.id === id), 'Retry failed records', 'Retry');
+      if (question && !await this.askConfirm(question)) return;
       await this.migrationTaskAction(id, 'retry-failed', 'Retrying the failed records', 'Failed to retry the failed records');
     },
 

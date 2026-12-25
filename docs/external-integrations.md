@@ -44,6 +44,7 @@ Authentication uses HTTP Basic Auth with an Atlassian account email address and 
 
 - **Header Format**: `Authorization: Basic base64(email:apiToken)`
 - **Scoped tokens / service accounts**: when the connection has a `cloudId`, every call goes to `https://api.atlassian.com/ex/jira/{cloudId}` instead of the site URL (same Basic header). The cloud ID is read once, when the connection is saved, with an anonymous `GET https://<site>.atlassian.net/_edge/tenant_info` (HTTPS `*.atlassian.net` only, no redirects, 10 s timeout). Attachment `content` URLs then come back in gateway form, and the downloader sends the credential only to paths under this connection's `/ex/jira/{cloudId}/`. See [Configuration](configuration.md#service-accounts-and-scoped-api-tokens).
+- **Rejected credentials**: on the site URL, Jira Cloud answers them like an anonymous request (404 for an issue, 200 with an empty result for a search) with the header `X-Seraph-LoginReason: AUTHENTICATED_FAILED`. The client turns such an answer into HTTP 401 ([Project Pitfalls §16](project-pitfalls.md)).
 - **Timeout**: 30,000 ms
 - **Base Client Construction**:
   ```typescript

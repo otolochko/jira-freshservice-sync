@@ -905,8 +905,11 @@ export interface MigrationItemsPage {
   nextAfter: number | null;
 }
 
-/** Why a migration is PAUSED: an operator paused it, or the server stopped or crashed while it ran. */
-export type MigrationPauseReason = 'OPERATOR' | 'RESTART';
+/**
+ * Why a migration is PAUSED: an operator paused it, the server stopped or crashed while it ran, or its rule was disabled or
+ * no longer syncs its direction.
+ */
+export type MigrationPauseReason = 'OPERATOR' | 'RESTART' | 'RULE_CHANGED';
 
 export interface MigrationTask {
   id: string;

@@ -3252,7 +3252,7 @@ Returns the newest 50 migration tasks and every older one that is not finished (
 | `diagnostics` | The last 100 records of a link reconcile or of a migration made before the item list existed; `[]` otherwise |
 | `itemsStored` | The task keeps an [item list](#get-apimigrationtasksiditems) (`false` for a reconcile and for older tasks) |
 | `listed` | Every record has been listed; syncing starts only then |
-| `pauseReason` | Present only while `PAUSED`: `OPERATOR` or `RESTART` |
+| `pauseReason` | Present only while `PAUSED`: `OPERATOR`, `RESTART` or `RULE_CHANGED` |
 | `resumable` | [Resume](#post-apimigrationresumeid) accepts the task: `PAUSED`, or `FAILED` with records left to list or sync |
 | `retryableItems` | Failed records of a `COMPLETED` task that [retry-failed](#post-apimigrationretry-failedid) syncs again, otherwise 0 |
 
@@ -3263,7 +3263,7 @@ Returns the newest 50 migration tasks and every older one that is not finished (
 | `QUEUED` | Not written by the current server (tasks start as `RUNNING`); only the column default. A stored `QUEUED` task cannot be cancelled (404) but can be deleted |
 | `RUNNING` | Listing or syncing records |
 | `PAUSING` | Asked to pause while an item's sync or a listing request was running: no further provider call starts, and the task turns `PAUSED` when that operation ends (`COMPLETED` if it was the last record). Counts as running, like `CANCELLING` |
-| `PAUSED` | Stopped, waiting to be resumed. A restart, crash or shutdown leaves a running migration `PAUSED` (`pauseReason: "RESTART"`); it is never resumed by itself. A `PAUSED` task does not count as running and survives Clear Finished |
+| `PAUSED` | Stopped, waiting to be resumed. A restart, crash or shutdown leaves a running migration `PAUSED` (`pauseReason: "RESTART"`), and disabling its rule or changing the rule's direction pauses it (`"RULE_CHANGED"`); it is never resumed by itself. A `PAUSED` task does not count as running and survives Clear Finished |
 | `CANCELLING` | Cancelled while an item's sync (a reconcile's read or link) was running: no further provider call starts, and the task turns `CANCELLED` when that operation ends. Until then the task counts as running: its rule cannot be deleted, change connections or (a reconcile) be enabled, no other task of the rule starts, and the task cannot be deleted, cancelled again (404) or cleared. A restart turns a stored `CANCELLING` task `CANCELLED` |
 | `COMPLETED` | Every record has an outcome, failures included |
 | `FAILED` | An unrecoverable error stopped the run, for example a listing that did not reach its end. It can be resumed while records are left to list or sync |
@@ -3339,7 +3339,7 @@ Asks a running migration to pause. The provider operation in flight finishes; th
 
 ### POST /api/migration/resume/:id
 
-Continues a `PAUSED` migration, or a `FAILED` one with records left to list or sync, on the rule as it is stored now. Records with an outcome are not touched. An unfinished listing runs again.
+Continues a `PAUSED` migration, or a `FAILED` one with records left to list or sync, on the rule as it is stored now. Records with an outcome are not touched. An unfinished listing runs again, from an empty list; a finished one is not checked against the migration's query again.
 
 - **Method**: `POST`
 - **Path**: `/api/migration/resume/:id`

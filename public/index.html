@@ -2923,6 +2923,7 @@
                       <span x-text="task.status"></span>
                     </span>
                     <span x-show="task.pauseReason === 'RESTART'" class="block mt-1 text-[11px] text-slate-400">by a server restart</span>
+                    <span x-show="task.pauseReason === 'RULE_CHANGED'" class="block mt-1 text-[11px] text-slate-400">its rule was disabled or changed direction</span>
                   </td>
                   <td class="py-3 px-4 text-slate-400 font-mono text-[11px] whitespace-nowrap" x-text="queueDate(task.createdAt) || '-'"></td>
                   <td class="py-3 px-4 text-right">

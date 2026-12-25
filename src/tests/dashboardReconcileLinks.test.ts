@@ -512,6 +512,8 @@ test('the history offers Pause, Resume, Retry and Cancel as the server allows th
     [...head, '30 / 250', ...counts, 'PAUSED', start, 'Details']);
   assert.deepEqual(text({ ...stored, status: 'PAUSED', pauseReason: 'RESTART', resumable: true }),
     [...head, '30 / 250', ...counts, 'PAUSED', 'by a server restart', start, 'Details']);
+  assert.deepEqual(text({ ...stored, status: 'PAUSED', pauseReason: 'RULE_CHANGED', resumable: true }),
+    [...head, '30 / 250', ...counts, 'PAUSED', 'its rule was disabled or changed direction', start, 'Details']);
   assert.deepEqual(text({ ...stored, status: 'FAILED', resumable: true }), [...head, '30 / 250', ...counts, 'FAILED', start, 'Details']);
   assert.deepEqual(text({ ...stored, status: 'COMPLETED', retryableItems: 4 }), [...head, '30 / 250', ...counts, 'COMPLETED', start, 'Details', 'Retry 4 failed']);
   assert.deepEqual(text({ ...stored, status: 'CANCELLING' }), [...head, '30 / 250', ...counts, 'CANCELLING', start, 'Details']);
@@ -587,6 +589,29 @@ test('pause, resume and retry send their request, disable the task buttons until
     }
   }
   assert.deepEqual(d.confirms, [], 'no action asks first');
+});
+
+test('resume and retry ask first when a typed query listed the records, because it is not evaluated again', async () => {
+  const d = held();
+  const { app, pending, confirms } = d;
+  const query = 'project = P AND status = Open';
+  app.migrationTasks = [{ ...stored, id: 't1', query }, { ...stored, id: 't2', query, listed: false }, { ...stored, id: 't3', query: undefined }];
+  for (const [method, title, label] of [['resumeMigration', 'Resume migration', 'Resume'], ['retryFailedMigration', 'Retry failed records', 'Retry']] as const) {
+    d.answer.value = false;
+    await app[method]('t1');
+    assert.equal(pending.length, 0, 'a refusal sends nothing');
+    const { details, ...question } = plain(confirms.pop()) as any;
+    assert.deepEqual(question, { title, message: 'Sync the records this migration listed earlier?', confirmLabel: label });
+    assert.deepEqual(details[0], 'Query: ' + query);
+    assert.match(details[1], /no longer matches the query is synced too/);
+    for (const id of ['t2', 't3']) {
+      const run = app[method](id);
+      assert.deepEqual(confirms, [], 'nothing listed by a typed query');
+      await pending.shift()!.answer({ success: true }, 202);
+      await pending.shift()!.answer({ tasks: app.migrationTasks });
+      await run;
+    }
+  }
 });
 
 test('the dialog of a task with an item list loads each tab from the server, with the counts of the task counters', async () => {

@@ -240,7 +240,7 @@ erDiagram
         TEXT diagnostics "JSON array of MigrationItemDiagnostic"
         TEXT listed_at "When the item list was complete"
         TEXT source_site "Site the source records are read from"
-        TEXT pause_reason "OPERATOR | RESTART"
+        TEXT pause_reason "OPERATOR | RESTART | RULE_CHANGED"
         DATETIME created_at "Creation timestamp"
         DATETIME updated_at "Progress update timestamp"
     }
@@ -594,7 +594,7 @@ Tracks asynchronous bulk migration tasks importing historical tickets between Ji
 | `diagnostics` | `TEXT` | `NULL` | `'[]'` | JSON array of `MigrationItemDiagnostic` ({ itemKey, status, reason, timestamp }), filled only for link reconciles and migrations made before `migration_items` existed. |
 | `listed_at` | `TEXT` | `NULL` (added via `ensureColumn`) | `NULL` | ISO time when the item list was complete. |
 | `source_site` | `TEXT` | `NULL` (added via `ensureColumn`) | `NULL` | The site (`connectionSiteKey`) a historical migration reads its records from; `NULL` for reconciles and older tasks. A resume is refused when the rule reads another site. |
-| `pause_reason` | `TEXT` | `NULL` (added via `ensureColumn`) | `NULL` | `'OPERATOR'` or `'RESTART'`; read only while `PAUSED`. |
+| `pause_reason` | `TEXT` | `NULL` (added via `ensureColumn`) | `NULL` | `'OPERATOR'`, `'RESTART'` or `'RULE_CHANGED'`; read only while `PAUSED`. |
 | `created_at` | `DATETIME` | `NULL` | `CURRENT_TIMESTAMP` | Migration initiation timestamp. |
 | `updated_at` | `DATETIME` | `NULL` | `CURRENT_TIMESTAMP` | Progress update timestamp. |
 
@@ -1279,7 +1279,7 @@ export interface MigrationTask {
   diagnostics?: MigrationItemDiagnostic[];
   itemsStored?: boolean;
   listed?: boolean;
-  pauseReason?: 'OPERATOR' | 'RESTART';
+  pauseReason?: 'OPERATOR' | 'RESTART' | 'RULE_CHANGED';
   resumable?: boolean;
   retryableItems?: number;
   createdAt: string;

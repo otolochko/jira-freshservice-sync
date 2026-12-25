@@ -1,10 +1,10 @@
-import axios, { AxiosInstance } from 'axios';
+import axios, { AxiosError, AxiosInstance, type AxiosResponseTransformer } from 'axios';
 import FormData from 'form-data';
 import { JiraConfig, JiraIssue } from '../../types/index.js';
 import { adfToText, descriptionToAdf, textToAdf } from './adfHelper.js';
 import { downloadAttachment } from '../http/attachmentDownloader.js';
 import type { ClientRateLimit } from '../queue/rateLimitPause.js';
-import { installClientInterceptors } from '../trace/httpTrace.js';
+import { installClientInterceptors, JIRA_READ_POST } from '../trace/httpTrace.js';
 import { currentTrace } from '../trace/traceContext.js';
 import { assertSiteNotRateLimited, MetadataListCache, type MetadataList } from '../http/metadataList.js';
 
@@ -54,6 +54,19 @@ function readFailure(error: any): string {
   return typeof code === 'string' && code ? code : 'error';
 }
 
+/**
+ * Jira answers a request with rejected credentials on the site address like an anonymous one: 404 for an issue, HTTP 200
+ * with no results for a search. Only this header tells, so such an answer becomes the 401 it is (Project Pitfalls §16).
+ * A write that Jira accepted, on a site open to anonymous users, stays accepted: as refused it would be made again.
+ */
+const rejectAnonymousAnswer: AxiosResponseTransformer = function (data, headers, status) {
+  if (headers.get('x-seraph-loginreason') !== 'AUTHENTICATED_FAILED') return data;
+  if (status && status < 300 && this.method !== 'get' && !JIRA_READ_POST.test(this.url ?? '')) return data;
+  data?.destroy?.(); // a streamed answer is not read
+  const response = { status: 401, statusText: 'Unauthorized', headers, config: this, data: { errorMessages: ['Jira rejected the credentials of the connection'] } };
+  throw new AxiosError('Request failed with status code 401', AxiosError.ERR_BAD_REQUEST, this, undefined, response);
+};
+
 /** How long the provider may be silent in one request of the connection diagnostics, and the largest answer it takes. */
 const DIAGNOSTIC_TIMEOUT_MS = 10_000;
 const DIAGNOSTIC_MAX_BYTES = 5 * 1024 * 1024;
@@ -91,6 +104,7 @@ export class JiraClient {
         Accept: 'application/json',
         'Content-Type': 'application/json'
       },
+      transformResponse: [...[axios.defaults.transformResponse ?? []].flat(), rejectAnonymousAnswer],
       timeout: 30000
     });
     this.connectionId = rateLimit?.connectionId;

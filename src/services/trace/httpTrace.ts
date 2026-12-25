@@ -28,7 +28,7 @@ interface RequestState {
 }
 
 /** Jira searches, POSTed to but only read: their responses are summarized (count and keys), never logged in full. */
-const JIRA_READ_POST = /^\/rest\/api\/(?:3\/search(?:\/jql|\/approximate-count)?|2\/search|3\/jql\/match)$/;
+export const JIRA_READ_POST = /^\/rest\/api\/(?:3\/search(?:\/jql|\/approximate-count)?|2\/search|3\/jql\/match)$/;
 /** Issue keys listed in the summary of one search page. */
 const SUMMARY_KEYS_MAX = 100;
 

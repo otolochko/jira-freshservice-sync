@@ -9,6 +9,37 @@ import { RateLimitPause } from '../services/queue/rateLimitPause.js';
 
 function client() { return new JiraClient({ baseUrl: 'https://example.invalid', email: 'test', apiToken: 'test' }); }
 
+test('an anonymous answer to rejected credentials is a 401, also as an empty search or a missing issue', async () => {
+  const pause = new RateLimitPause();
+  const jira = new JiraClient({ baseUrl: 'https://example.invalid', email: 'test', apiToken: 'expired' }, { connectionId: 'jira-1', rateLimits: pause });
+  let headers: Record<string, string> = { 'X-Seraph-LoginReason': 'AUTHENTICATED_FAILED' };
+  const adapter = (jira as any).client.defaults.adapter = async (config: any) => {
+    const missing = config.url.includes('/issue/');
+    const response = { data: missing ? '{"errorMessages":["Issue does not exist or you do not have permission to see it."]}' : '{"issues":[],"isLast":true}',
+      status: missing ? 404 : 200, statusText: '', headers, config };
+    if (missing) throw new axios.AxiosError('Request failed with status code 404', 'ERR_BAD_REQUEST', config, undefined, response);
+    return response;
+  };
+  for (const call of [() => jira.searchIssues('project = P', 0, 100, ['updated'], undefined, false), () => jira.getIssue('P-1')]) {
+    await assert.rejects(call(), (error: any) => {
+      const { category, statusCode, sanitizedMessage } = classifySyncError(error);
+      assert.deepEqual([category, statusCode, sanitizedMessage, error.connectionId],
+        ['AUTH', 401, 'HTTP 401 Authentication/Permission Denied: Jira rejected the credentials of the connection', 'jira-1']);
+      return true;
+    });
+  }
+  // A site open to anonymous users can accept a write: it is made, so it is not refused afterwards.
+  (jira as any).client.defaults.adapter = async (config: any) => ({ data: '{"id":"1","key":"P-1"}', status: 201, statusText: '', headers, config });
+  assert.equal((await (jira as any).client.post('/rest/api/3/issue', {})).data.key, 'P-1');
+  await assert.rejects((jira as any).client.get('/rest/api/3/myself'), (error: any) => error.response.status === 401);
+  (jira as any).client.defaults.adapter = adapter;
+  // Data Center sends the header with every answer.
+  headers = { 'X-Seraph-LoginReason': 'OK' };
+  assert.deepEqual((await jira.searchIssues('project = P', 0, 100, ['updated'], undefined, false)).issues, []);
+  await assert.rejects(jira.getIssue('P-1'), (error: any) => classifySyncError(error).category === 'NOT_FOUND');
+  pause.stop?.();
+});
+
 test('Cloud attachment media lookup uses a fixed tenant endpoint without following or reading signed URLs', async () => {
   const jira = client();
   const uuid = '12345678-1234-1234-1234-123456789abc';
