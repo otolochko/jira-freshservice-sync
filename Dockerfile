@@ -1,4 +1,4 @@
-# Keep in sync with .nvmrc (22.23.5). Tag pinned; no digest pinned (not verified).
+# Keep in sync with .nvmrc (22.24.0). Tag pinned; no digest pinned (not verified).
 # Each build stage copies only its own inputs, so an edit reruns only the stages that read it:
 # package*.json -> deps (and everything); src/web -> css, web; public/** -> css;
 # src/types and the shared src/services files named in the web stage -> web, server; other server code and tsconfig*.json -> server;

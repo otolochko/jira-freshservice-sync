@@ -42,7 +42,7 @@ The service regularly reads changed records through the APIs and places their ID
 
 | Component | Requirement |
 |---|---|
-| **Node.js** | v22 LTS (the exact version in `.nvmrc` is 22.23.5) |
+| **Node.js** | v22 LTS (the exact version in `.nvmrc` is 22.24.0) |
 | **npm** | Included with Node.js |
 | **System libraries** | `python3`, `make` and `g++` for compiling `better-sqlite3` |
 | **Docker** (optional) | Docker Engine 20+ and Docker Compose v2+ |

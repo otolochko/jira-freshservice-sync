@@ -273,7 +273,7 @@ Configure through the web dashboard or REST API:
 
 ### Prerequisites
 
-- **Node.js**: 22.x LTS (exact version: 22.23.5)
+- **Node.js**: 22.x LTS (exact version: 22.24.0)
 - **npm**: 10.x or later
 - **Git**: For version control
 - **Docker**: For containerized development (optional)
