@@ -6,6 +6,7 @@ import { InlineImageService } from '../services/sync/inlineImageService.js';
 import {
   freshConversationTexts, freshIssueKeyClaim, freshPairingTokens, jiraPairingTokens, jiraTicketIdClaim, parsePairingText
 } from '../services/sync/pairingEvidence.js';
+import { freshdeskConversation } from './helpers/freshResponses.js';
 
 /** JFSHD-134: the pairing evidence parser reads exactly what postPairingArtifacts writes, and nothing a user can write. */
 
@@ -50,6 +51,22 @@ test('a pairing comment and note round-trip through ADF, the note HTML and body_
     { body_text: freshHtml.replace(/<br\/>/g, '\n\n') }
   ]) {
     assert.deepEqual(freshPairingTokens([{ id: 1, private: true, user_id: FRESH_BOT, ...conv }], FRESH_BOT), expected, JSON.stringify(conv));
+  }
+});
+
+test('a pairing note is recognised in the div Freshdesk returns it in, with a linked URL and with a div per line (JFSHD-191)', async () => {
+  const { freshHtml } = await writtenArtifacts('rule-1', LINK, 'P-1', 42);
+  const url = 'https://acme.atlassian.net/browse/P-1';
+  const note = freshdeskConversation(freshHtml, { id: 1, user_id: FRESH_BOT });
+  assert.equal(note.body, `<div>Paired with P-1 - ${url}<br><br>[###jira-sync-hub:rule-1|${LINK}]</div>`);
+  // Only the outer div is documented; the linked URL and the div per line are assumed variants.
+  const linked = note.body.replace(url, `<a href="${url}" rel="noreferrer">${url}</a>`);
+  const blocks = `<div><div>Paired with P-1 - ${url}</div><div>[###jira-sync-hub:rule-1|${LINK}]</div></div>`;
+  const oneLine = note.body_text.replace(/\n+/g, ' ');
+  for (const over of [{}, { body_text: oneLine }, { body_text: note.body_text.replace(/\n+/g, '') }, { body: linked }, { body: linked, body_text: null }, { body: blocks, body_text: null },
+    { body: blocks, body_text: oneLine }]) {
+    assert.deepEqual(freshPairingTokens([{ ...note, ...over }], FRESH_BOT),
+      { tokens: [{ ruleId: 'rule-1', linkId: LINK, partner: 'P-1' }], unparsed: false }, JSON.stringify(over));
   }
 });
 

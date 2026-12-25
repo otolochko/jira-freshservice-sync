@@ -1,9 +1,13 @@
 import assert from 'node:assert/strict';
-import { test } from 'node:test';
+import { test, type TestContext } from 'node:test';
+import type { FreshTicket, MigrationTask } from '../types/index.js';
+import { descriptionToAdf } from '../services/jira/adfHelper.js';
 import { FreshClient } from '../services/freshservice/freshClient.js';
 import { JiraClient } from '../services/jira/jiraClient.js';
 import { MigrationCancelledError, MigrationEngine, MigrationError } from '../services/migration/migrationEngine.js';
 import { RateLimitPause } from '../services/queue/rateLimitPause.js';
+import { freshdeskListed, freshdeskTicket } from './helpers/freshResponses.js';
+import { createSyncScenario } from './helpers/jiraFreshworks.js';
 
 const http = (status: number) => ({ response: { status, headers: {} }, message: `HTTP ${status}` });
 
@@ -835,4 +839,175 @@ test('Jira migration on the offset fallback reads every page of a server that re
   assert.deepEqual(short.synced, ['T-1', 'T-2', 'T-3']);
   assert.deepEqual([short.task.status, short.task.processedItems, short.task.successItems], ['FAILED', 3, 3]);
   assert.match(short.task.errors.at(-1), /empty non-final page/i);
+});
+
+const ALL_TICKETS = { page: 1, per_page: 100, updated_since: '1970-01-01T00:00:00Z' };
+const ONE_TICKET = { include: 'conversations' };
+
+/**
+ * A real database, sync engine and FreshClient on a Freshdesk connection (JFSHD-191): only the HTTP client of FreshClient
+ * is replaced, and every request is recorded, because some client methods swallow a 404.
+ */
+function freshdeskMigration(t: TestContext, tickets: FreshTicket[] = [], search?: unknown) {
+  const s = createSyncScenario('freshdesk', 'Question');
+  const migration = new MigrationEngine(s.db, s.engine);
+  (migration as any).sleep = async () => {};
+  t.after(async () => {
+    await migration.stop();
+    s.db.close();
+  });
+
+  const requests: Array<[string, string, unknown?]> = [];
+  const unexpected = (method: string, url: string): never => {
+    throw Object.assign(new Error(`unexpected ${method} ${url}`), { response: { status: 404 } });
+  };
+  const { post, put } = (s.fresh as any).client;
+  Object.assign(s.fresh, { client: {
+    get: async (url: string, options?: { params?: unknown }) => {
+      requests.push(['GET', url, options?.params]);
+      if (url === '/api/v2/tickets' && tickets.length) return { data: structuredClone(tickets.map(freshdeskListed)) };
+      if (url === '/api/v2/search/tickets' && search) return { data: structuredClone(search) };
+      const ticket = [...tickets, s.ticket].find(one => one && url === `/api/v2/tickets/${one.id}`);
+      return ticket ? { data: structuredClone(ticket) } : unexpected('GET', url);
+    },
+    post: async (url: string, body: unknown) => {
+      requests.push(['POST', url]);
+      return post(url, body);
+    },
+    put: async (url: string, body: unknown) => {
+      requests.push(['PUT', url, structuredClone(body)]);
+      return s.ticket ? put(url, body) : unexpected('PUT', url);
+    }
+  } });
+
+  // The scenario knows one Jira issue (P-50); here every created issue has its own id and key.
+  const jira = s.engine.getClients(s.rule.id)!.jiraClient;
+  const issues = new Map<string, any>();
+  jira.createIssue = async params => {
+    const id = String(51 + issues.size);
+    const key = `P-${id}`;
+    issues.set(key, { id, key, fields: {
+      project: { key: 'P' }, issuetype: { name: 'Task' }, summary: params.summary, description: descriptionToAdf(params.description ?? ''),
+      status: { name: 'Open' }, priority: { name: 'Medium' }, assignee: null, ...params.customFields, updated: '2026-01-01T00:00:01.000Z'
+    } });
+    s.jiraCreates.push(structuredClone(params));
+    return { id, key };
+  };
+  jira.getIssue = async key => structuredClone(issues.get(key) ?? assert.fail(`unexpected Jira issue read ${key}`));
+  jira.getCreateFieldMeta = async () => ({ customfield_100: { name: 'Category', schema: { type: 'string' } } }) as any;
+
+  const run = async (direction: 'JIRA_TO_FRESH' | 'FRESH_TO_JIRA', query?: string) => {
+    const started = await migration.startMigration({ integrationId: s.rule.id, direction, query });
+    await Promise.all((migration as any).activeTasks.values());
+    return s.db.getMigrationTask(started.id)!;
+  };
+  const link = (ticketId: number) => {
+    const found = s.db.getSyncLinkByFreshId(s.ids.freshConnectionId, ticketId);
+    return found && { id: found.id, jiraIssueKey: found.jiraIssueKey, freshTicketId: found.freshTicketId };
+  };
+  const outcome = (task: MigrationTask) => ({ status: task.status, total: task.totalItems, processed: task.processedItems,
+    success: task.successItems, failed: task.failedItems, errors: task.errors, items: task.diagnostics!.map(item => `${item.itemKey} ${item.status}`) });
+  return { s, migration, requests, run, link, outcome };
+}
+
+const listedTickets = () => [
+  freshdeskTicket({ id: 101, subject: 'Login fails', description: '<div>Cannot log in</div>', description_text: 'Cannot log in', custom_fields: { cf_category: 'Software' } }),
+  freshdeskTicket({ id: 102, type: 'Problem', subject: 'Out of scope' }),
+  freshdeskTicket({ id: 103, subject: 'Printer', description: '<div>Printer is down</div>', description_text: 'Printer is down', custom_fields: { cf_category: 'Software' } })
+];
+
+test('a Freshdesk default migration reads each listed ticket in full and creates issues only for the rule ticket type (JFSHD-191)', async t => {
+  const f = freshdeskMigration(t, listedTickets());
+
+  const task = await f.run('FRESH_TO_JIRA');
+
+  // A skipped item counts as processed, neither as synced nor as failed.
+  assert.deepEqual(f.outcome(task), { status: 'COMPLETED', total: 3, processed: 3, success: 2, failed: 0, errors: [],
+    items: ['#101 SYNCED', '#102 SKIPPED', '#103 SYNCED'] });
+  assert.match(task.diagnostics![1].reason, /Ticket type 'Problem'/);
+  // The listing has no description, so it can only come from the read of the ticket.
+  assert.deepEqual(f.s.jiraCreates.map(create => [create.summary, create.description!.split('<p>')[0], create.customFields]), [
+    ['Login fails', '<div>Cannot log in</div>', { customfield_100: 'Software' }],
+    ['Printer', '<div>Printer is down</div>', { customfield_100: 'Software' }]
+  ]);
+  assert.equal(f.link(101)?.jiraIssueKey, 'P-51');
+  assert.equal(f.link(102), null);
+  assert.equal(f.link(103)?.jiraIssueKey, 'P-52');
+  // The count before the start and the run itself list the tickets; no workspace and no other endpoint.
+  assert.deepEqual(f.requests, [
+    ['GET', '/api/v2/tickets', ALL_TICKETS],
+    ['GET', '/api/v2/tickets', ALL_TICKETS],
+    ['GET', '/api/v2/tickets/101', ONE_TICKET],
+    ['GET', '/api/v2/tickets/102', ONE_TICKET],
+    ['GET', '/api/v2/tickets/103', ONE_TICKET]
+  ]);
+});
+
+test('running a Freshdesk migration again creates no second issue and the dry run marks the linked tickets (JFSHD-191)', async t => {
+  const f = freshdeskMigration(t, listedTickets());
+  await f.run('FRESH_TO_JIRA');
+  const links = [f.link(101), f.link(102), f.link(103)];
+
+  const dry = await f.migration.dryRun({ integrationId: f.s.rule.id, direction: 'FRESH_TO_JIRA' });
+  assert.deepEqual(dry.preview.map(item => [item.id, item.alreadySynced]), [[101, true], [102, false], [103, true]]);
+  const task = await f.run('FRESH_TO_JIRA');
+
+  assert.deepEqual(f.outcome(task), { status: 'COMPLETED', total: 3, processed: 3, success: 2, failed: 0, errors: [],
+    items: ['#101 SYNCED', '#102 SKIPPED', '#103 SYNCED'] });
+  assert.equal(f.s.jiraCreates.length, 2);
+  assert.deepEqual([f.link(101), f.link(102), f.link(103)], links);
+});
+
+test('a Freshdesk typed migration query reads the search answer under results (JFSHD-191)', async t => {
+  const ticket = freshdeskTicket({ id: 101, subject: 'Login fails' });
+  const f = freshdeskMigration(t, [ticket], { results: [freshdeskListed(ticket)], total: 1 });
+
+  const task = await f.run('FRESH_TO_JIRA', 'status:2');
+
+  assert.deepEqual(f.outcome(task), { status: 'COMPLETED', total: 1, processed: 1, success: 1, failed: 0, errors: [], items: ['#101 SYNCED'] });
+  assert.deepEqual(f.s.jiraCreates.map(create => create.summary), ['Login fails']);
+  assert.equal(f.link(101)?.jiraIssueKey, 'P-51');
+  const search = ['GET', '/api/v2/search/tickets', { query: '"status:2"', page: 1 }];
+  assert.deepEqual(f.requests, [search, search, ['GET', '/api/v2/tickets/101', ONE_TICKET]]);
+});
+
+test('a Freshdesk migration fails on a search answer in the Freshservice shape and creates nothing (JFSHD-191)', async t => {
+  const ticket = freshdeskTicket({ id: 101 });
+  const f = freshdeskMigration(t, [ticket], { tickets: [freshdeskListed(ticket)], total: 1 });
+  const warn = t.mock.method(console, 'warn', () => {});
+
+  const task = await f.run('FRESH_TO_JIRA', 'status:2');
+
+  assert.equal(task.status, 'FAILED');
+  assert.deepEqual(task.errors, ['Invalid Freshworks filtered ticket response']);
+  // The count before the start fails the same way; it is reported, and the run then fails for good.
+  assert.deepEqual(warn.mock.calls.map(call => call.arguments), [['Dry run count failed during startMigration:', 'Invalid Freshworks filtered ticket response']]);
+  assert.equal(f.s.jiraCreates.length, 0);
+  assert.equal(f.link(101), null);
+  assert.deepEqual(f.requests.map(([, url]) => url), ['/api/v2/search/tickets', '/api/v2/search/tickets']);
+});
+
+test('a Jira to Freshdesk migration creates one Freshdesk ticket without Freshservice fields and a second run none (JFSHD-191)', async t => {
+  const f = freshdeskMigration(t);
+  const jira = f.s.engine.getClients(f.s.rule.id)!.jiraClient;
+  jira.getIssue = async () => structuredClone(f.s.issue);
+  jira.searchIssues = async () => ({ total: 1, isLast: true, issues: [structuredClone(f.s.issue)] }) as any;
+
+  const task = await f.run('JIRA_TO_FRESH');
+  const done = { status: 'COMPLETED', total: 1, processed: 1, success: 1, failed: 0, errors: [], items: ['P-1 SYNCED'] };
+  assert.deepEqual(f.outcome(task), done);
+  assert.equal(f.s.posts.length, 1);
+  const post = f.s.posts[0];
+  assert.deepEqual([post.type, post.group_id, post.custom_fields], ['Question', 23, { cf_category: 'Hardware' }]);
+  assert.deepEqual(['category', 'workspace_id', 'department_id', 'company_id'].filter(key => key in post), []);
+  assert.equal(f.link(42)?.jiraIssueKey, 'P-1');
+
+  assert.deepEqual(f.outcome(await f.run('JIRA_TO_FRESH')), done);
+  assert.equal(f.s.posts.length, 1);
+  // The bare answers are read, with the description as Freshdesk stores it: the creation marker is found on the ticket and removed. The second run requests nothing.
+  assert.deepEqual(f.requests, [
+    ['POST', '/api/v2/tickets'],
+    ['GET', '/api/v2/tickets/42', ONE_TICKET],
+    ['PUT', '/api/v2/tickets/42', { description: '<div>Jira body</div>' }]
+  ]);
 });

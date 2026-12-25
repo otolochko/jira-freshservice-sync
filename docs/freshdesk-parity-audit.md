@@ -61,7 +61,7 @@ A second change closed five more entries:
   carries the Freshdesk application type and icon, and the fallback field list leaves out the Freshservice-only fields
   on a Freshdesk connection. Example texts and placeholders that name Freshservice are unchanged.
 
-Later changes closed fourteen more entries:
+Later changes closed sixteen more entries:
 
 - **F7** and **F20** (attachment size limits, JFSHD-192): a file over a size limit is skipped once, with one `SKIPPED`
   entry and a ledger row, instead of failing on every pass, and a new Jira comment with an inline image over a limit
@@ -104,9 +104,19 @@ Later changes closed fourteen more entries:
   scan (JFSHD-171, Freshdesk), and since JFSHD-195 a scan of either product does so at the budget, the page limit or
   a 429, with 100 tickets per request. Left: tickets updated in the same second that one cycle cannot read. See
   Project Pitfalls §8.
+- **F29** (suites without a Freshdesk connection): manual link, link reconcile, rule preview and the item flow of a
+  historical migration also run on a Freshdesk connection, through the real client and answers in the Freshdesk form
+  (`src/tests/helpers/freshResponses.ts`: bare records and arrays, note HTML in a `div`, listings without a description;
+  JFSHD-191). `apiManualLink`, `apiRulePreview` and `creationRecovery` stay neutral (the two routes have no platform
+  branch; of the recovery only the operator's reject is covered on Freshdesk, in `creationIntentApi`), and `taskSync`
+  does not apply, because Freshdesk has no tasks (F1). Left: the form of a pairing note comes from the API reference,
+  not from a live account, and the live runner has no migration, reconcile, manual link or preview scenario. See
+  Project Pitfalls §15.
 - **F30** (department-scoped migration on Freshservice): `department_id:N` now goes to `/api/v2/tickets/filter`, which
   accepts it, instead of the listing, which answers it with HTTP 400 (JFSHD-196; both checked live, 2026-12-16 and
   2026-12-22). See Project Pitfalls §45.
+- **F32** (author name of a Freshdesk note): `getUserDisplayName` has a Freshdesk test: the name or e-mail in
+  `agent.contact`, the contact after a 404 and the cache (JFSHD-191). [Sync Engine §9](sync-engine.md) names the contact endpoint.
 - **F40** (raw catalogue names in the field-mapping picker): the picker offers the ticket keys (`group_id`,
   `product_id`) and corrects a rule saved with the form field names when it is opened. The values had the same kind of
   defect, which the audit did not list: the editor saved option names where Freshworks takes a number. Groups and
@@ -638,10 +648,10 @@ are `path:line` from the audit data. "Provider fact check" names how the provide
 | F26 | Inline display of Jira images through the attachment page URL is live-verified only on Freshdesk | Medium | Confirmed | Yes | Verified |
 | F27 | Linked pairs whose Freshdesk ticket is archived are untested and may break | Medium | Partly | No | Open |
 | F28 | Large catch-up windows can loop on both platforms; the partial cursor needs Freshdesk Enterprise | Medium | Confirmed | Partly | Fixed |
-| F29 | Migration, reconcile, manual link and rule preview have no test on a Freshdesk connection | Medium | Confirmed | Yes | Open |
+| F29 | Migration, reconcile, manual link and rule preview have no test on a Freshdesk connection | Medium | Confirmed | Yes | Fixed |
 | F30 | Department-scoped migration on Freshservice relies on an undocumented list parameter | Medium | Confirmed | No | Fixed |
 | F31 | Rate-limit pacing was checked live only on Freshdesk | Low | Confirmed | Yes | Partly verified |
-| F32 | The author-name lookup for Freshdesk notes has no test | Low | Confirmed | No | Open |
+| F32 | The author-name lookup for Freshdesk notes has no test | Low | Confirmed | No | Fixed |
 | F33 | The attachment host allowlist comes from one tenant per platform | Low | Unverifiable | Yes | Open |
 | F34 | Conversation kinds (source, incoming) are not filtered | Low | Confirmed | No | Open |
 | F35 | Note-body equivalence after an interrupted embed models only the Freshdesk serialiser | Low | Confirmed | No | Open |

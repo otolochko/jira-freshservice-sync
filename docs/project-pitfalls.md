@@ -1371,7 +1371,8 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
   `src/tests/pairingEvidence.test.ts` (the template round trip through ADF, the note HTML and `body_text`, author and
   privacy filters, copies and attachment notes never tokens), `src/tests/apiReconcileLinks.test.ts` (the route
   contract, the `saveRule` guard, every outcome, no remote write), `src/tests/reconcileLinksEngine.test.ts` (a
-  reconciled pair creates nothing once the rule is enabled; without the reconcile it does).
+  reconciled pair creates nothing once the rule is enabled; without the reconcile it does; both on Freshservice and on
+  Freshdesk, through the real client and the stored form of each product's notes).
 - **Known remainders:**
   - Pairs without two-sided evidence are not linked, and enabling the rule creates a counterpart for them (reported
     when examined): the pairing comment turned off (`pairingCommentEnabled: false`) without cross-reference fields; a
@@ -1395,8 +1396,9 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
     whose mirror marker was edited counts as unmirrored and is duplicated.
   - The Freshservice listing covers one workspace, the rule's (the primary one without a workspace), as polling does; a
     ticket elsewhere is reached only from its Jira issue (§45).
-  - The pairing template is verified against what the code writes, not on a live account. If a provider returns the
-    text differently, the records are unrecognised (needs review), never linked.
+  - The pairing template is verified against what the code writes and against the note HTML the Freshdesk reference
+    shows (the body in a `div`, JFSHD-191), not on a live account. If a provider returns the text differently, the
+    records are unrecognised (needs review), never linked.
   - With technical signatures off, a bot-copied comment or attachment note carries no copy marker, so a token-like
     text in it that does not match the template makes its record need review (fail closed).
   - A creation intent is resolved with the proven counterpart just before the link, and reopened when the link fails;

@@ -5,23 +5,27 @@ import { QUEUE_PRIORITY } from '../db/database.js';
 import { MigrationEngine } from '../services/migration/migrationEngine.js';
 import { ManualLinkService } from '../services/sync/manualLinkService.js';
 import { descriptionToAdf, textToAdf } from '../services/jira/adfHelper.js';
-import type { FreshTicket, IntegrationRule, MigrationTask } from '../types/index.js';
+import type { FreshConfig, FreshTicket, IntegrationRule, MigrationTask } from '../types/index.js';
+import { freshAnswer, freshdeskConversation, freshdeskListed, freshdeskTicket } from './helpers/freshResponses.js';
 import { createSyncScenario } from './helpers/jiraFreshworks.js';
 
 /**
  * JFSHD-134 "done when": a pair whose link was lost in a restore is reconciled from the evidence its first link left on
  * both records; enabling the rule afterwards runs both handlers, polling and the sweep without creating or copying
- * anything. The control shows the same harness creates a duplicate when the link is not reconciled.
+ * anything. The control shows the same harness creates a duplicate when the link is not reconciled. Both products run through
+ * the real FreshClient, each with its own response envelopes, ticket fields and stored note HTML (JFSHD-191).
  */
 
 const raw = (db: unknown) => (db as { db: { prepare(sql: string): { get(...a: unknown[]): any; all(...a: unknown[]): any[]; run(...a: unknown[]): any } } }).db;
 const JIRA_BOT = 'jira-bot';
 const FRESH_BOT = 77;
 const HUMAN = { accountId: 'human', displayName: 'Human' };
+const PLATFORMS = ['freshservice', 'freshdesk'] as const;
 
 /** createSyncScenario with comments, notes and listings on both sides; every provider write and create is recorded. */
-function restoreScenario(t: TestContext) {
-  const s = createSyncScenario('freshservice', 'Incident');
+function restoreScenario(t: TestContext, platform: FreshConfig['platform'] = 'freshservice') {
+  const desk = platform === 'freshdesk';
+  const s = createSyncScenario(platform, desk ? 'Question' : 'Incident');
   t.after(() => s.db.close());
   const rule: IntegrationRule = {
     ...s.rule, syncComments: true, syncInternalNotes: true, syncAttachments: true, syncInlineImages: false, pairingCommentEnabled: true,
@@ -58,13 +62,15 @@ function restoreScenario(t: TestContext) {
     return { total: 1, isLast: true, issues: [{ id: issue.id, key: issue.key, fields: Object.fromEntries(fields.map(field => [field, structuredClone(issue.fields[field])])) }] };
   };
 
-  s.ticket = {
+  const attachments = [{ id: 3001, name: 'log.txt', size: 50, attachment_url: 'https://fresh.example.invalid/att/3001' }];
+  s.ticket = desk ? freshdeskTicket({ custom_fields: { cf_category: 'Hardware' }, attachments, updated_at: tick() }) : {
     id: 42, type: 'Incident', group_id: 23, subject: 'Fresh subject', description: '<div>Fresh body</div>', description_text: 'Fresh body',
     status: 2, priority: 2, responder_id: null, category: 'Hardware', workspace_id: 4, custom_fields: {},
-    attachments: [{ id: 3001, name: 'log.txt', size: 50, attachment_url: 'https://fresh.example.invalid/att/3001' }], updated_at: tick()
+    attachments, updated_at: tick()
   } as unknown as FreshTicket;
-  const conversations: any[] = [{ id: 5001, body: '<div>Public reply</div>', body_text: 'Public reply', private: false, incoming: true, user_id: 9, attachments: [] }];
-  const readback = () => ({ data: { ticket: structuredClone(s.ticket) } });
+  const conversations: any[] = [desk ? freshdeskConversation('Public reply', { id: 5001, private: false, incoming: true, user_id: 9, from_email: 'rita@example.com' })
+    : { id: 5001, body: '<div>Public reply</div>', body_text: 'Public reply', private: false, incoming: true, user_id: 9, attachments: [] }];
+  const readback = () => freshAnswer(platform, 'ticket', s.ticket);
   const listings: string[] = [];
   const listingParams: Array<Record<string, unknown> | undefined> = [];
   Object.assign(fresh, { client: {
@@ -72,10 +78,10 @@ function restoreScenario(t: TestContext) {
       if (url === '/api/v2/tickets') {
         listings.push(String(options?.params?.updated_since));
         listingParams.push(options?.params);
-        return { data: Number(options?.params?.page) === 1 ? [structuredClone(s.ticket)] : [] };
+        return freshAnswer(platform, 'tickets', Number(options?.params?.page) === 1 ? [desk ? freshdeskListed(s.ticket) : s.ticket] : []);
       }
       if (url === '/api/v2/tickets/' + s.ticket.id) return readback();
-      if (url === '/api/v2/tickets/' + s.ticket.id + '/conversations') return { data: { conversations: structuredClone(conversations) } };
+      if (url === '/api/v2/tickets/' + s.ticket.id + '/conversations') return freshAnswer(platform, 'conversations', conversations);
       throw Object.assign(new Error('unexpected GET ' + url), { response: { status: 404 } });
     },
     put: async (url: string, body: any) => {
@@ -86,19 +92,21 @@ function restoreScenario(t: TestContext) {
       s.ticket.updated_at = tick();
       return readback();
     },
-    post: async (url: string) => { writes.push('fresh.post ' + url); throw new Error('unexpected POST ' + url); }
+    post: async (url: string, note: { body: string; private: boolean }) => {
+      if (url !== '/api/v2/tickets/' + s.ticket.id + '/notes') { writes.push('fresh.post ' + url); throw new Error('unexpected POST ' + url); }
+      writes.push('fresh.addNote');
+      const conv = desk ? freshdeskConversation(note.body, { id: ++ids, private: note.private, user_id: FRESH_BOT })
+        : { id: ++ids, body: note.body, body_text: note.body.replace(/<br\/>/g, '\n').replace(/<[^>]+>/g, ''), private: note.private, incoming: false, user_id: FRESH_BOT, attachments: [] };
+      conversations.push(conv);
+      return freshAnswer(platform, 'conversation', conv);
+    }
   } });
-  fresh.addNote = async (_id, body, isPrivate = true) => {
-    writes.push('fresh.addNote');
-    const conv = { id: ++ids, body, body_text: body.replace(/<br\/>/g, '\n').replace(/<[^>]+>/g, ''), private: isPrivate, incoming: false, user_id: FRESH_BOT, attachments: [] };
-    conversations.push(conv);
-    return structuredClone(conv);
-  };
   fresh.addAttachmentAsNote = async (_id, filename) => { writes.push('fresh.addAttachmentAsNote ' + filename); return { id: ++ids }; };
   fresh.updateNote = async id => { writes.push('fresh.updateNote ' + id); return conversations.find(c => c.id === id); };
   fresh.downloadAttachment = async url => { writes.push('fresh.download ' + url); return Buffer.from(url); };
   fresh.getUserDisplayName = async () => 'Agent';
-  fresh.getTasks = async () => [];
+  // Freshdesk has no tasks: a task read there keeps the client's own refusal.
+  if (!desk) fresh.getTasks = async () => [];
 
   const worker = new QueueWorker(s.db, s.engine, { sendFailureAlert: async () => true } as any);
   const setEnabled = (enabled: boolean) => s.db.saveIntegration({ ...rule, ...s.ids, enabled });
@@ -131,42 +139,47 @@ async function linkThenLoseIt(x: ReturnType<typeof restoreScenario>) {
   x.writes.length = 0;
 }
 
-test('done when: a pair lost in a restore is reconciled, and enabling the rule then creates and copies nothing', async (t) => {
-  const x = restoreScenario(t);
-  await linkThenLoseIt(x);
+for (const platform of PLATFORMS) {
+  test(`done when (${platform}): a pair lost in a restore is reconciled, and enabling the rule then creates and copies nothing`, async (t) => {
+    const x = restoreScenario(t, platform);
+    await linkThenLoseIt(x);
 
-  const migration = new MigrationEngine(x.s.db, x.s.engine);
-  const started = migration.startReconcile(x.rule.id, { since: new Date(Date.now() - 60 * 60_000).toISOString(), actor: 'bearer' });
-  await Promise.all((migration as any).activeTasks.values());
-  const task = x.s.db.getMigrationTask(started.id) as MigrationTask;
-  assert.deepEqual([task.status, task.successItems, task.failedItems], ['COMPLETED', 1, 0], JSON.stringify(task));
-  assert.deepEqual(x.writes, [], 'the reconcile wrote nothing remote');
-  assert.equal(x.searches.length, 1);
-  assert.equal(x.listings.length, 1);
-  const links = x.s.db.getSyncLinksByIntegration(x.rule.id);
-  assert.deepEqual(links.map(link => [link.jiraIssueKey, link.freshTicketId]), [['P-1', 42]]);
+    const migration = new MigrationEngine(x.s.db, x.s.engine);
+    const started = migration.startReconcile(x.rule.id, { since: new Date(Date.now() - 60 * 60_000).toISOString(), actor: 'bearer' });
+    await Promise.all((migration as any).activeTasks.values());
+    const task = x.s.db.getMigrationTask(started.id) as MigrationTask;
+    assert.deepEqual([task.status, task.successItems, task.failedItems], ['COMPLETED', 1, 0], JSON.stringify(task));
+    assert.deepEqual(x.writes, [], 'the reconcile wrote nothing remote');
+    assert.equal(x.searches.length, 1);
+    assert.equal(x.listings.length, 1);
+    const links = x.s.db.getSyncLinksByIntegration(x.rule.id);
+    assert.deepEqual(links.map(link => [link.jiraIssueKey, link.freshTicketId]), [['P-1', 42]]);
+    // The stored note was recognised: a note in an unknown form would leave the pair to its fields or to a review.
+    const linkLog = raw(x.s.db).prepare("SELECT payload FROM sync_logs WHERE action = 'LINK'").get();
+    assert.equal(JSON.parse(linkLog.payload).evidence, 'pairingToken');
 
-  await x.enableAndPoll();
-  assert.deepEqual(x.s.jiraCreates, [], 'no Jira issue was created');
-  assert.deepEqual(x.writes, [], 'no ticket was created and nothing was copied');
-  const failures = raw(x.s.db).prepare("SELECT status, message FROM sync_logs WHERE status NOT IN ('SUCCESS', 'SKIPPED')").all();
-  assert.deepEqual(failures, []);
-  assert.deepEqual(raw(x.s.db).prepare("SELECT type, last_error FROM queue_jobs WHERE status = 'FAILED'").all(), []);
-  assert.equal(x.jiraComments.length, 2);
-  assert.equal(x.conversations.length, 2);
-  await migration.stop();
-});
+    await x.enableAndPoll();
+    assert.deepEqual(x.s.jiraCreates, [], 'no Jira issue was created');
+    assert.deepEqual(x.writes, [], 'no ticket was created and nothing was copied');
+    const failures = raw(x.s.db).prepare("SELECT status, message FROM sync_logs WHERE status NOT IN ('SUCCESS', 'SKIPPED')").all();
+    assert.deepEqual(failures, []);
+    assert.deepEqual(raw(x.s.db).prepare("SELECT type, last_error FROM queue_jobs WHERE status = 'FAILED'").all(), []);
+    assert.equal(x.jiraComments.length, 2);
+    assert.equal(x.conversations.length, 2);
+    await migration.stop();
+  });
 
-test('control: without the reconcile, enabling the rule after the restore creates a counterpart', async (t) => {
-  const x = restoreScenario(t);
-  await linkThenLoseIt(x);
-  x.setEnabled(true);
-  await x.s.engine.handleJiraEvent({ triggerSource: 'POLLING', integrationId: x.rule.id, issue: { key: x.issue.key } }).catch(() => undefined);
-  assert.ok(x.writes.includes('fresh.post /api/v2/tickets'), x.writes.join('\n'));
-  x.writes.length = 0;
-  await x.s.engine.handleFreshEvent({ triggerSource: 'POLLING', integrationId: x.rule.id, ticket: { id: x.s.ticket.id } }).catch(() => undefined);
-  assert.equal(x.s.jiraCreates.length, 1, 'the ticket got a second Jira issue');
-});
+  test(`control (${platform}): without the reconcile, enabling the rule after the restore creates a counterpart`, async (t) => {
+    const x = restoreScenario(t, platform);
+    await linkThenLoseIt(x);
+    x.setEnabled(true);
+    await x.s.engine.handleJiraEvent({ triggerSource: 'POLLING', integrationId: x.rule.id, issue: { key: x.issue.key } }).catch(() => undefined);
+    assert.ok(x.writes.includes('fresh.post /api/v2/tickets'), x.writes.join('\n'));
+    x.writes.length = 0;
+    await x.s.engine.handleFreshEvent({ triggerSource: 'POLLING', integrationId: x.rule.id, ticket: { id: x.s.ticket.id } }).catch(() => undefined);
+    assert.equal(x.s.jiraCreates.length, 1, 'the ticket got a second Jira issue');
+  });
+}
 
 test('a Jira -> Freshworks rule is reconciled from the Jira listing alone and writes nothing', async (t) => {
   const x = restoreScenario(t);
@@ -197,6 +210,25 @@ test('the Freshworks pass lists the workspace of the rule (JFSHD-190)', async (t
     assert.deepEqual(x.writes, []);
     await migration.stop();
   }
+});
+
+test('the Freshworks pass of a Freshdesk rule proves a pair from a listing without descriptions, by its pairing note alone (JFSHD-191)', async (t) => {
+  const x = restoreScenario(t, 'freshdesk');
+  await linkThenLoseIt(x);
+  // The issue is out of the Jira listing, and the rule no longer names the cross-reference fields.
+  const { jiraClient: jira } = x.s.engine.getClients(x.rule.id)!;
+  jira.searchIssues = async () => ({ total: 0, isLast: true, issues: [] });
+  x.s.db.saveIntegration({ ...x.rule, ...x.s.ids, enabled: false, jiraCustomFieldForTicketId: undefined, freshCustomFieldForIssueKey: undefined });
+  const since = new Date(Date.now() - 60 * 60_000).toISOString();
+  const migration = new MigrationEngine(x.s.db, x.s.engine);
+  const started = migration.startReconcile(x.rule.id, { since });
+  await Promise.all((migration as any).activeTasks.values());
+  const task = x.s.db.getMigrationTask(started.id)!;
+  assert.deepEqual([task.status, task.successItems, task.failedItems], ['COMPLETED', 1, 0], JSON.stringify(task));
+  assert.deepEqual(task.diagnostics!.map(diag => [diag.itemKey, diag.reason]), [['P-1 ↔ #42', 'Linked by pairing token']]);
+  assert.deepEqual(x.listingParams, [{ updated_since: since, page: 1, per_page: 30, order_type: 'asc', order_by: 'updated_at' }]);
+  assert.deepEqual(x.writes, []);
+  await migration.stop();
 });
 
 test('an empty Jira page with a token and no isLast ends the reconcile as incomplete (JFSHD-188)', async (t) => {

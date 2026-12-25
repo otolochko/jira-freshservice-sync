@@ -576,6 +576,30 @@ test('getUserDisplayName uses the agent, falls back to the requester on 404 and 
   assert.deepEqual(urls.slice(0, 3), ['/api/v2/agents/1', '/api/v2/agents/2', '/api/v2/requesters/2']);
 });
 
+test('getUserDisplayName on Freshdesk reads agent.contact.name, falls back to the contact on 404 and caches every result (JFSHD-191)', async () => {
+  const desk = createClient('freshdesk', 'company.freshdesk.com');
+  const urls: string[] = [];
+  // Freshdesk answers with the bare record: an agent holds its name and e-mail in `contact`, a contact at the top level.
+  const users: Record<string, unknown> = {
+    '/api/v2/agents/1': { id: 1, type: 'support_agent', contact: { name: ' Ada Agent ', email: 'ada@x.test' } },
+    '/api/v2/agents/2': { id: 2, type: 'support_agent', contact: { name: null, email: 'mail-only@x.test' } },
+    '/api/v2/contacts/3': { id: 3, name: 'Rita Requester', email: 'rita@x.test' },
+    '/api/v2/contacts/4': { id: 4, name: '', email: 'only@x.test' }
+  };
+  (desk as any).client = { get: async (url: string) => {
+    urls.push(url);
+    if (!(url in users)) throw Object.assign(new Error('nf'), { response: { status: 404 } });
+    return { data: users[url] };
+  } };
+  for (const [id, name] of [[1, 'Ada Agent'], [2, 'mail-only@x.test'], [3, 'Rita Requester'], [4, 'only@x.test'], [5, null]] as const) {
+    assert.equal(await desk.getUserDisplayName(id), name, `user ${id}`);
+  }
+  const requested = ['/api/v2/agents/1', '/api/v2/agents/2', '/api/v2/agents/3', '/api/v2/contacts/3', '/api/v2/agents/4', '/api/v2/contacts/4', '/api/v2/agents/5', '/api/v2/contacts/5'];
+  assert.deepEqual(urls, requested, 'the contact is read only when there is no such agent');
+  for (const id of [1, 2, 3, 4, 5]) await desk.getUserDisplayName(id);
+  assert.deepEqual(urls, requested, 'every result is cached, a missing user too');
+});
+
 test('userLookupForbidden tells a user the connection may not read (HTTP 403) from a missing or named one', async () => {
   const fresh = createClient();
   const status = (code: number) => Object.assign(new Error(String(code)), { response: { status: code } });
@@ -921,7 +945,8 @@ test('updateTicket handles bypass_mandatory per platform, field mapping, and res
       return { data: { id: 20 } };
     }
   };
-  await desk.updateTicket(20, { status: 5 }, { bypassMandatory: true });
+  // Freshdesk answers with the bare ticket; the sync stores it as the pair's baseline.
+  assert.deepEqual(await desk.updateTicket(20, { status: 5 }, { bypassMandatory: true }), { id: 20 });
   assert.equal(deskCalls[0].config, undefined);
 });
 

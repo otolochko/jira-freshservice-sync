@@ -4,12 +4,14 @@ import { QueueWorker } from '../services/queue/queueWorker.js';
 import { QUEUE_PRIORITY } from '../db/database.js';
 import { ManualLinkError, ManualLinkService, type ManualLinkRequest } from '../services/sync/manualLinkService.js';
 import { descriptionToAdf, textToAdf } from '../services/jira/adfHelper.js';
-import type { FieldMapping, FreshTicket, IntegrationRule } from '../types/index.js';
+import type { FieldMapping, FreshConfig, FreshTicket, IntegrationRule } from '../types/index.js';
+import { freshAnswer, freshdeskConversation, freshdeskHtml, freshdeskTicket } from './helpers/freshResponses.js';
 import { createSyncScenario } from './helpers/jiraFreshworks.js';
 
 /**
  * JFSHD-108 engine checks: a manual link of two existing records (initial direction NONE) is a no-op for every later
- * poll and sweep, whatever the conflict policy; only content added after the link travels, exactly once.
+ * poll and sweep, whatever the conflict policy; only content added after the link travels, exactly once. Both products run
+ * through the real FreshClient, each with its own response envelopes, ticket fields and stored note HTML (JFSHD-191).
  */
 
 type Policy = IntegrationRule['conflictResolution'];
@@ -20,8 +22,11 @@ const FRESH_BOT = 77;
 const HUMAN = { accountId: 'human', displayName: 'Human' };
 const publicFlag = [{ key: 'sd.public.comment', value: { internal: false } }];
 const internalFlag = [{ key: 'sd.public.comment', value: { internal: true } }];
+const PLATFORMS = ['freshservice', 'freshdesk'] as const;
 
 interface Options {
+  /** The product of the Freshworks connection (default freshservice). */
+  platform?: FreshConfig['platform'];
   policy?: Policy;
   rule?: Partial<IntegrationRule>;
   /** Freshworks stores a written description in its own serialization (a wrapping div). */
@@ -32,7 +37,9 @@ interface Options {
 
 /** createSyncScenario with comments, conversations and attachments on both sides, and a log of every provider write. */
 function manualLinkScenario(t: TestContext, options: Options = {}) {
-  const s = createSyncScenario('freshservice', 'Incident');
+  const platform = options.platform ?? 'freshservice';
+  const desk = platform === 'freshdesk';
+  const s = createSyncScenario(platform, desk ? 'Question' : 'Incident');
   t.after(() => s.db.close());
   const rule: IntegrationRule = {
     ...s.rule, conflictResolution: options.policy ?? 'LAST_WINS',
@@ -92,28 +99,35 @@ function manualLinkScenario(t: TestContext, options: Options = {}) {
   };
   jira.updateComment = async (_key, id) => { writes.push('jira.updateComment ' + id); return { id }; };
   jira.addAttachment = async (_key, filename) => { uploads.push('jira.addAttachment ' + filename); return [{ id: String(++jiraIds), filename }]; };
-  jira.createRemoteLink = async () => { writes.push('jira.createRemoteLink'); return {}; };
+  const remoteLinks: unknown[] = [];
+  jira.createRemoteLink = async (_key, url, _title, _summary, branding) => { writes.push('jira.createRemoteLink'); remoteLinks.push([url, branding?.applicationType]); return {}; };
   jira.downloadAttachment = async url => { downloads.push(url); return Buffer.from('jira:' + url); };
   jira.getAttachmentMediaId = async () => undefined;
 
   // Freshworks: a ticket with differing fields, a ticket attachment and two human conversations (one with a file).
-  s.ticket = {
+  const attachments = [{ id: 3001, name: 'log.txt', size: 50, attachment_url: 'https://fresh.example.invalid/att/3001' }];
+  s.ticket = desk ? freshdeskTicket({ status: 3, priority: 3, custom_fields: { cf_category: 'Software' }, attachments, updated_at: tick() }) : {
     id: 42, type: 'Incident', group_id: 23, subject: 'Fresh subject', description: '<div>Fresh body</div>', description_text: 'Fresh body',
     status: 3, priority: 3, responder_id: null, category: 'Software', workspace_id: 2, custom_fields: {},
-    attachments: [{ id: 3001, name: 'log.txt', size: 50, attachment_url: 'https://fresh.example.invalid/att/3001' }],
+    attachments,
     updated_at: tick()
   } as unknown as FreshTicket;
-  const conversations: any[] = [
-    { id: 5001, body: '<div>Public reply</div>', body_text: 'Public reply', private: false, incoming: true, user_id: 9,
-      attachments: [{ id: 3002, name: 'screen.png', size: 70, attachment_url: 'https://fresh.example.invalid/att/3002' }] },
+  /** The ticket's value of the field customfield_100 is mapped to: Freshdesk has no top-level category. */
+  const ticketCategory = () => desk ? s.ticket.custom_fields?.cf_category : s.ticket.category;
+  const replyFiles = [{ id: 3002, name: 'screen.png', size: 70, attachment_url: 'https://fresh.example.invalid/att/3002' }];
+  const conversations: any[] = desk ? [
+    freshdeskConversation('Public reply', { id: 5001, private: false, incoming: true, user_id: 9, from_email: 'rita@example.com', attachments: replyFiles }),
+    freshdeskConversation('Private note', { id: 5002, user_id: 9 })
+  ] : [
+    { id: 5001, body: '<div>Public reply</div>', body_text: 'Public reply', private: false, incoming: true, user_id: 9, attachments: replyFiles },
     { id: 5002, body: '<div>Private note</div>', body_text: 'Private note', private: true, incoming: false, user_id: 9, attachments: [] }
   ];
   let freshIds = 8000;
-  const readback = () => ({ data: { ticket: structuredClone(s.ticket) } });
+  const readback = () => freshAnswer(platform, 'ticket', s.ticket);
   Object.assign(fresh, { client: {
     get: async (url: string) => {
       if (url === '/api/v2/tickets/' + s.ticket.id) return readback();
-      if (url === '/api/v2/tickets/' + s.ticket.id + '/conversations') return { data: { conversations: structuredClone(conversations) } };
+      if (url === '/api/v2/tickets/' + s.ticket.id + '/conversations') return freshAnswer(platform, 'conversations', conversations);
       throw Object.assign(new Error('unexpected GET ' + url), { response: { status: 404 } });
     },
     put: async (url: string, body: any) => {
@@ -122,28 +136,33 @@ function manualLinkScenario(t: TestContext, options: Options = {}) {
       const { custom_fields: customFields, ...rest } = body;
       Object.assign(s.ticket, rest);
       if (customFields) s.ticket.custom_fields = { ...s.ticket.custom_fields, ...customFields };
-      if (rest.description !== undefined && options.freshRewritesDescription) s.ticket.description = '<div>' + rest.description + '</div>';
+      if (rest.description !== undefined && desk) s.ticket.description = freshdeskHtml(rest.description);
+      if (rest.description !== undefined && options.freshRewritesDescription) s.ticket.description = '<div>' + s.ticket.description + '</div>';
       s.ticket.updated_at = tick();
       return readback();
     },
-    post: async (url: string) => { throw new Error('unexpected POST ' + url); }
+    post: async (url: string, body: { body: string; private: boolean }) => {
+      if (url !== '/api/v2/tickets/' + s.ticket.id + '/notes') throw new Error('unexpected POST ' + url);
+      writes.push('fresh.addNote');
+      return freshAnswer(platform, 'conversation', note(body.body, body.private));
+    }
   } });
   const note = (body: string, isPrivate: boolean, files: Array<{ filename: string }> = []) => {
-    const conv = { id: ++freshIds, body, body_text: body.replace(/<[^>]+>/g, ' ').trim(), private: isPrivate, incoming: false, user_id: FRESH_BOT,
+    const over = { id: ++freshIds, private: isPrivate, user_id: FRESH_BOT,
       attachments: files.map(file => ({ id: ++freshIds, name: file.filename, size: 1, attachment_url: 'https://fresh.example.invalid/att/' + freshIds })) };
+    const conv = desk ? freshdeskConversation(body, over) : { body, body_text: body.replace(/<[^>]+>/g, ' ').trim(), incoming: false, ...over };
     conversations.push(conv);
     return structuredClone(conv);
-  };
-  fresh.addNote = async (_id, body, isPrivate = true, files = []) => {
-    (files.length ? uploads : writes).push('fresh.addNote');
-    return note(body, isPrivate, files);
   };
   fresh.addAttachmentAsNote = async (_id, filename, _buffer, body) => { uploads.push('fresh.addAttachmentAsNote ' + filename); return note(body ?? '', true, [{ filename }]); };
   fresh.updateNote = async (id, _body, files = []) => { (files.length ? uploads : writes).push('fresh.updateNote ' + id); return conversations.find(c => c.id === id); };
   fresh.downloadAttachment = async url => { downloads.push(url); return Buffer.from('fresh:' + url); };
   fresh.getUserDisplayName = async () => 'Agent';
-  fresh.getTasks = async () => [];
-  fresh.createTask = async () => { writes.push('fresh.createTask'); return {}; };
+  // Freshdesk has no tasks: a task call there keeps the client's own refusal.
+  if (!desk) {
+    fresh.getTasks = async () => [];
+    fresh.createTask = async () => { writes.push('fresh.createTask'); return {}; };
+  }
 
   const service = new ManualLinkService(s.db, s.engine);
   const alerts = { sendFailureAlert: async () => true };
@@ -164,7 +183,7 @@ function manualLinkScenario(t: TestContext, options: Options = {}) {
     .filter(row => !/already in sync/i.test(row.message ?? ''));
   const failedJobs = () => raw(s.db).prepare("SELECT type, last_error FROM queue_jobs WHERE status = 'FAILED'").all();
   const skipped = () => raw(s.db).prepare("SELECT message FROM sync_logs WHERE status = 'SKIPPED'").all() as Array<{ message: string }>;
-  return { s, rule, jira, fresh, issue, jiraComments, conversations, writes, uploads, downloads, tick, service, link, runQueue,
+  return { s, rule, jira, fresh, issue, ticketCategory, jiraComments, conversations, writes, remoteLinks, uploads, downloads, tick, service, link, runQueue,
     pollJira, pollFresh, sweep, reset, failures, failedJobs, skipped };
 }
 
@@ -187,31 +206,35 @@ function assertNoTraffic(x: Scenario, label: string) {
   assert.deepEqual(x.failedJobs(), [], label + ': failed queue jobs');
 }
 
-for (const policy of ['LAST_WINS', 'JIRA_WINS', 'FRESH_WINS'] as const) {
-  test(policy + ': a NONE manual link of differing records is silent for two poll rounds and a sweep', async (t) => {
-    const x = manualLinkScenario(t, { policy });
-    const result = await x.link();
-    assert.deepEqual(result.seeded, { comments: 2, notes: 2, jiraAttachments: 1, freshAttachments: 2, tasks: 0 });
-    assert.deepEqual(result.warnings, []);
-    assert.equal(result.jobId, undefined);
-    // The linking artifacts are the only writes: ID fields, remote link, pairing comment and note.
-    assert.equal(x.issue.fields.customfield_300, '42');
-    assert.equal(x.s.ticket.custom_fields?.cf_jira_key, 'P-1');
-    assert.equal(x.writes.filter(w => w === 'jira.addComment' || w === 'fresh.addNote' || w === 'jira.createRemoteLink').length, 3);
-    assert.deepEqual(x.uploads, []);
-    x.reset();
+for (const platform of PLATFORMS) {
+  for (const policy of ['LAST_WINS', 'JIRA_WINS', 'FRESH_WINS'] as const) {
+    test(platform + ', ' + policy + ': a NONE manual link of differing records is silent for two poll rounds and a sweep', async (t) => {
+      const x = manualLinkScenario(t, { platform, policy });
+      const result = await x.link();
+      assert.deepEqual(result.seeded, { comments: 2, notes: 2, jiraAttachments: 1, freshAttachments: 2, tasks: 0 });
+      assert.deepEqual(result.warnings, []);
+      assert.equal(result.jobId, undefined);
+      // The linking artifacts are the only writes: ID fields, remote link, pairing comment and note.
+      assert.equal(x.issue.fields.customfield_300, '42');
+      assert.equal(x.s.ticket.custom_fields?.cf_jira_key, 'P-1');
+      assert.equal(x.writes.filter(w => w === 'jira.addComment' || w === 'fresh.addNote' || w === 'jira.createRemoteLink').length, 3);
+      assert.deepEqual(x.remoteLinks, [platform === 'freshdesk' ? ['https://fresh.example.invalid/a/tickets/42', 'com.freshworks.freshdesk']
+        : ['https://fresh.example.invalid/helpdesk/tickets/42', 'com.freshworks.freshservice']]);
+      assert.deepEqual(x.uploads, []);
+      x.reset();
 
-    await quietRounds(x);
-    assertNoTraffic(x, policy);
-    // Both records keep their own values.
-    assert.equal(x.issue.fields.summary, 'Jira subject');
-    assert.equal(x.issue.fields.customfield_100, 'Hardware');
-    assert.equal(x.s.ticket.subject, 'Fresh subject');
-    assert.equal((x.s.ticket as any).category, 'Software');
-    assert.equal(x.s.ticket.priority, 3);
-    assert.equal(x.jiraComments.length, 3, 'only the pairing comment was added');
-    assert.equal(x.conversations.length, 3, 'only the pairing note was added');
-  });
+      await quietRounds(x);
+      assertNoTraffic(x, policy);
+      // Both records keep their own values.
+      assert.equal(x.issue.fields.summary, 'Jira subject');
+      assert.equal(x.issue.fields.customfield_100, 'Hardware');
+      assert.equal(x.s.ticket.subject, 'Fresh subject');
+      assert.equal(x.ticketCategory(), 'Software');
+      assert.equal(x.s.ticket.priority, 3);
+      assert.equal(x.jiraComments.length, 3, 'only the pairing comment was added');
+      assert.equal(x.conversations.length, 3, 'only the pairing note was added');
+    });
+  }
 }
 
 test('a NONE manual link stores both baselines, the mapping signatures, the seeds and a LINK log entry', async (t) => {
@@ -251,29 +274,34 @@ test('control: a link stored without the seeds copies the existing comments and 
   assert.ok(x.uploads.length >= 3, x.uploads.join('\n'));
 });
 
-test('a comment and a conversation added after a manual link are each delivered exactly once', async (t) => {
-  const x = manualLinkScenario(t);
-  await x.link();
-  await quietRounds(x);
-  x.reset();
+for (const platform of PLATFORMS) {
+  test(platform + ': a comment and a conversation added after a manual link are each delivered exactly once', async (t) => {
+    const x = manualLinkScenario(t, { platform });
+    await x.link();
+    await quietRounds(x);
+    x.reset();
 
-  x.jiraComments.push({ id: '1003', body: textToAdf('New Jira comment'), author: HUMAN, properties: publicFlag });
-  x.issue.fields.updated = x.tick();
-  await x.pollJira();
-  assert.deepEqual(x.writes, ['fresh.addNote']);
-  assert.match(x.conversations.at(-1).body, /New Jira comment/);
-  assert.equal(x.conversations.at(-1).private, false);
+    x.jiraComments.push({ id: '1003', body: textToAdf('New Jira comment'), author: HUMAN, properties: publicFlag });
+    x.issue.fields.updated = x.tick();
+    await x.pollJira();
+    assert.deepEqual(x.writes, ['fresh.addNote']);
+    assert.match(x.conversations.at(-1).body, /New Jira comment/);
+    assert.equal(x.conversations.at(-1).private, false);
+    const copy = raw(x.s.db).prepare("SELECT fresh_note_id FROM synced_comments WHERE jira_comment_id = '1003'").get() as { fresh_note_id: number };
+    assert.equal(copy.fresh_note_id, x.conversations.at(-1).id, 'the id in the answer to the note');
 
-  x.conversations.push({ id: 5003, body: '<div>New Fresh reply</div>', body_text: 'New Fresh reply', private: false, incoming: true, user_id: 9, attachments: [] });
-  x.s.ticket.updated_at = x.tick();
-  await x.pollFresh();
-  assert.deepEqual(x.writes, ['fresh.addNote', 'jira.addComment']);
-  assert.match(JSON.stringify(x.jiraComments.at(-1).body), /New Fresh reply/);
+    x.conversations.push(platform === 'freshdesk' ? freshdeskConversation('New Fresh reply', { id: 5003, private: false, incoming: true, user_id: 9, from_email: 'rita@example.com' })
+      : { id: 5003, body: '<div>New Fresh reply</div>', body_text: 'New Fresh reply', private: false, incoming: true, user_id: 9, attachments: [] });
+    x.s.ticket.updated_at = x.tick();
+    await x.pollFresh();
+    assert.deepEqual(x.writes, ['fresh.addNote', 'jira.addComment']);
+    assert.match(JSON.stringify(x.jiraComments.at(-1).body), /New Fresh reply/);
 
-  x.reset();
-  await quietRounds(x);
-  assertNoTraffic(x, 'after delivery');
-});
+    x.reset();
+    await quietRounds(x);
+    assertNoTraffic(x, 'after delivery');
+  });
+}
 
 test('editing a seeded comment or note writes nothing and logs no skip or warning', async (t) => {
   const x = manualLinkScenario(t);
@@ -298,52 +326,54 @@ test('editing a seeded comment or note writes nothing and logs no skip or warnin
   assert.equal(warn.mock.callCount(), 0, warn.mock.calls.map(call => call.arguments.join(' ')).join('\n'));
 });
 
-for (const [direction, rewrite] of [
-  ['JIRA_TO_FRESH', { freshRewritesDescription: false }], ['JIRA_TO_FRESH', { freshRewritesDescription: true }],
-  ['FRESH_TO_JIRA', { jiraRewritesDescription: false }], ['FRESH_TO_JIRA', { jiraRewritesDescription: true }]
-] as const) {
-  test(direction + ' initial sync (' + JSON.stringify(rewrite) + ') pushes once and the reverse poll stays silent', async (t) => {
-    const x = manualLinkScenario(t, { ...rewrite, rule: { pairingCommentEnabled: false, issueLinking: { syncRemoteLinks: false },
-      jiraCustomFieldForTicketId: undefined, freshCustomFieldForIssueKey: undefined } });
-    const result = await x.link({ initialDirection: direction });
-    assert.ok(result.jobId);
-    const job = raw(x.s.db).prepare('SELECT type, payload, priority FROM queue_jobs WHERE id = ?').get(result.jobId) as any;
-    assert.equal(job.type, 'RESYNC_LINK');
-    assert.equal(JSON.parse(job.payload).direction, direction);
-    assert.equal(x.writes.length, 0, 'nothing is written before the job runs');
+for (const platform of PLATFORMS) {
+  for (const [direction, rewrite] of [
+    ['JIRA_TO_FRESH', { freshRewritesDescription: false }], ['JIRA_TO_FRESH', { freshRewritesDescription: true }],
+    ['FRESH_TO_JIRA', { jiraRewritesDescription: false }], ['FRESH_TO_JIRA', { jiraRewritesDescription: true }]
+  ] as const) {
+    test(platform + ', ' + direction + ' initial sync (' + JSON.stringify(rewrite) + ') pushes once and the reverse poll stays silent', async (t) => {
+      const x = manualLinkScenario(t, { platform, ...rewrite, rule: { pairingCommentEnabled: false, issueLinking: { syncRemoteLinks: false },
+        jiraCustomFieldForTicketId: undefined, freshCustomFieldForIssueKey: undefined } });
+      const result = await x.link({ initialDirection: direction });
+      assert.ok(result.jobId);
+      const job = raw(x.s.db).prepare('SELECT type, payload, priority FROM queue_jobs WHERE id = ?').get(result.jobId) as any;
+      assert.equal(job.type, 'RESYNC_LINK');
+      assert.equal(JSON.parse(job.payload).direction, direction);
+      assert.equal(x.writes.length, 0, 'nothing is written before the job runs');
 
-    assert.equal(await x.runQueue(), 1);
-    assert.equal(x.s.db.getQueueJob(result.jobId)?.status, 'COMPLETED');
-    if (direction === 'JIRA_TO_FRESH') {
-      assert.equal(x.writes.length, 1, x.writes.join('\n'));
-      assert.match(x.writes[0], /^fresh\.updateTicket /);
-      assert.equal(x.s.ticket.subject, 'Jira subject');
-      assert.equal((x.s.ticket as any).category, 'Hardware');
-      assert.match(String(x.s.ticket.description), /Jira body/);
-    } else {
-      assert.deepEqual(x.writes.map(w => w.split(' ')[0]), ['jira.transition', 'jira.updateIssue'], x.writes.join('\n'));
-      assert.equal(x.issue.fields.status?.name, 'In Progress');
-      assert.equal(x.issue.fields.summary, 'Fresh subject');
-      assert.equal(x.issue.fields.customfield_100, 'Software');
-      assert.match(JSON.stringify(x.issue.fields.description), /Fresh body/);
-    }
-    assert.deepEqual(x.uploads, [], 'existing attachments are seeded, not transferred');
-    x.reset();
+      assert.equal(await x.runQueue(), 1);
+      assert.equal(x.s.db.getQueueJob(result.jobId)?.status, 'COMPLETED');
+      if (direction === 'JIRA_TO_FRESH') {
+        assert.equal(x.writes.length, 1, x.writes.join('\n'));
+        assert.match(x.writes[0], /^fresh\.updateTicket /);
+        assert.equal(x.s.ticket.subject, 'Jira subject');
+        assert.equal(x.ticketCategory(), 'Hardware');
+        assert.match(String(x.s.ticket.description), /Jira body/);
+      } else {
+        assert.deepEqual(x.writes.map(w => w.split(' ')[0]), ['jira.transition', 'jira.updateIssue'], x.writes.join('\n'));
+        assert.equal(x.issue.fields.status?.name, 'In Progress');
+        assert.equal(x.issue.fields.summary, 'Fresh subject');
+        assert.equal(x.issue.fields.customfield_100, 'Software');
+        assert.match(JSON.stringify(x.issue.fields.description), /Fresh body/);
+      }
+      assert.deepEqual(x.uploads, [], 'existing attachments are seeded, not transferred');
+      x.reset();
 
-    await quietRounds(x);
-    assertNoTraffic(x, direction + ' reverse');
-  });
+      await quietRounds(x);
+      assertNoTraffic(x, direction + ' reverse');
+    });
+  }
 }
 
 test('artifact writes to mapped ID fields do not echo on the next polls', async (t) => {
-  const mappings: FieldMapping[] = [
-    { jiraField: 'customfield_100', freshField: 'category', direction: 'BIDIRECTIONAL' },
+  const mappings = (category: string): FieldMapping[] => [
+    { jiraField: 'customfield_100', freshField: category, direction: 'BIDIRECTIONAL' },
     { jiraField: 'customfield_300', freshField: 'custom_fields.cf_ticket_ref', direction: 'JIRA_TO_FRESH' },
     { jiraField: 'customfield_301', freshField: 'cf_jira_key', direction: 'FRESH_TO_JIRA' }
   ];
-  for (const policy of ['LAST_WINS', 'JIRA_WINS', 'FRESH_WINS'] as const) {
-    await t.test(policy, async (st) => {
-      const x = manualLinkScenario(st, { policy, rule: { fieldMappings: mappings } });
+  for (const [platform, policy] of PLATFORMS.flatMap(product => (['LAST_WINS', 'JIRA_WINS', 'FRESH_WINS'] as const).map(value => [product, value] as const))) {
+    await t.test(platform + ', ' + policy, async (st) => {
+      const x = manualLinkScenario(st, { platform, policy, rule: { fieldMappings: mappings(platform === 'freshdesk' ? 'cf_category' : 'category') } });
       await x.link();
       assert.equal(x.issue.fields.customfield_300, '42');
       assert.equal(x.s.ticket.custom_fields?.cf_jira_key, 'P-1');
