@@ -838,6 +838,10 @@ export interface QueueListJob {
   entity: string;
   /** The rule named in the payload; absent when it names none. */
   integrationId?: string;
+  /** The direction and record named in the payload; null when it names none. */
+  direction: string | null;
+  jiraKey: string | null;
+  freshTicketId: number | null;
   /** null when the rule no longer exists. */
   rule: { name: string; enabled: boolean; unreadable: boolean } | null;
   tier: QueueTier | null;

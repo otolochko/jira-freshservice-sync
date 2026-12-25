@@ -2595,6 +2595,7 @@ export async function apiRoutes(
           attempts: row.attempts, maxAttempts: row.maxAttempts, retryBudget: row.retryBudget, lastError: redactError(row.lastError),
           scheduledAt: row.scheduledAt, createdAt: row.createdAt, updatedAt: row.updatedAt, entity: row.entity,
           integrationId: row.integrationId,
+          direction: row.direction ?? null, jiraKey: row.jiraKey ?? null, freshTicketId: row.freshTicketId ?? null,
           rule: row.integrationId ? ruleInfo.get(row.integrationId) ?? null : null,
           tier: QUEUE_TIERS.find(name => QUEUE_PRIORITY[name] === row.priority) ?? null,
           lastDeferral: row.deferralReason && row.deferredAt ? { reason: redactError(row.deferralReason) ?? '', at: row.deferredAt } : null,

@@ -2195,7 +2195,7 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
   required fields with the same HTTP code are two groups, and a text without a known template groups only with an
   identical text (no catch-all "unknown" group). A job without error text is a group of its own (`cause: null`). The
   category is read from the template prefix of the stored text by `errorCategoryOf`
-  (`src/services/queue/errorClassifier.ts`); thrown messages without an HTTP status are `UNKNOWN`, as the classifier
+  (`src/services/queue/errorCategory.ts`); thrown messages without an HTTP status are `UNKNOWN`, as the classifier
   made them. The group id is a SHA-256 over rule, direction, category and cause, so it stays the same while they do.
   An identifier pattern must not backtrack quadratically on a long word (the email pattern starts only where a run of
   its characters starts).
@@ -2523,7 +2523,8 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
   schedule check the rule editor's preview imports, §37), `src/services/sync/fieldMapping.ts` (the field
   classification the editor's warnings import, §43), `src/services/sync/contentVisibility.ts` (the visibility rules the
   data visibility report imports, §4), `src/services/config/ruleOrganization.ts` (the folder and tag
-  normalization the Sync rules page imports, §47) and `src/web`; `server` copies the tsconfigs and the src
+  normalization the Sync rules page imports, §47), `src/services/queue/errorCategory.ts` (the error category of the
+  diagnostic summary, §54) and `src/web`; `server` copies the tsconfigs and the src
   entries `tsconfig.build.json` compiles, one by one: `src/server.ts`, `src/types`, `src/db`, `src/routes`,
   `src/services`, `src/cli` (so a `src/web` or test edit never reruns `tsc`). The runtime image copies `node_modules` first and
   `dist` last. When a build step gains an input (a new Tailwind `content` path, a file `build-web.mjs` reads, a folder
@@ -2696,7 +2697,7 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
   the contract tests in the same change.
 - **Rule:** the Inbox's failed-job groups (§22, JFSHD-172) run `errorHint` on a group's cause, which keeps the template
   text the hints match: changing a classifier template, the missing-transition message of `jiraTransitions.ts` or the
-  `RecordBusyError` message must update `errorCategoryOf` (`errorClassifier.ts`) and `jobCause` (`inboxCause.ts`) and
+  `RecordBusyError` message must update `errorCategoryOf` (`errorCategory.ts`) and `jobCause` (`inboxCause.ts`) and
   `src/tests/inboxCause.test.ts` in the same change.
 - **Rule:** a hint is fixed wording; it never repeats provider text (field names, messages, URLs), which the stored
   error may still carry (`GET /api/logs/runs` does not redact URLs, §27), and it never shows a stored configuration
@@ -4879,3 +4880,36 @@ docs/database.md (the trace file); behaviour: docs/sync-engine.md (Debug traces)
     between, keeps that result until the next check.
 - **Check:** `src/tests/metadataCheck.test.ts`, `src/tests/apiMetadataCheck.test.ts` and
   `src/tests/dashboardMetadataCheck.test.ts`.
+
+## 54. The diagnostic summary is built from an allowlist
+
+- **Rule:** the summary (`src/web/diagnosticSummary.ts`, JFSHD-181; dialog in `src/web/parts/diagnosticSummary.ts`) is
+  built from what is allowed, never by cleaning a stored text. A line holds a fixed word, a whole number, a UTC time, a
+  version of a known shape, the error category, the fixed wording of the error hint or a random alias. The branded type
+  `Safe` marks these values, so the compiler refuses a stored string as a line.
+  - **Why:** an operator hands this text to someone who must not see names, keys, field values or configuration. A regex
+    cannot know every secret in free text.
+- **Rule:** a new line goes through a helper (`known`, `count`, `utc`, `version`, the alias function; `word` for a
+  literal of the module), never through a cast of a stored value. A new enum value is added to its table (the compiler
+  asks for it). A value that is missing reads `not recorded`, an unlisted word `not recognized`.
+- **Rule:** the hint is safe only because `errorHint` is fixed wording (§29): a hint that quoted the error would leak
+  here. It is called without the rule and its connections, because their settings change its wording (a scoped token,
+  Bypass mandatory fields), so it can differ from the hint on the page.
+- **Rule:** a time is printed only from SQLite or ISO text: `new Date()` also reads `SD-4521`, as the year 4521.
+- **Rule:** aliases (`rule-xxxxx`, `run-xxxxx`, `issue-xxxxx`, `ticket-xxxxx`) are random, not hashes: record keys are
+  few enough to try them all against a hash. They have letters only, so an alias is not read as a ticket id. A record is
+  scoped by the site of the rule's connection, so two connections to one site give one name. Aliases are never stored.
+- **Rule:** the text is a snapshot: what is copied is what is shown, also when the page refreshes behind the dialog.
+  Building, showing and copying it make no request.
+- **Rule:** the category comes from `src/services/queue/errorCategory.ts`, because browser code must not import
+  `errorClassifier.ts` (it reaches the database module). The `Dockerfile` web stage copies each shared file (§26).
+- **Why:** a debug trace (§48) is the opposite tool. It holds full content (keys, field values, comments) for someone
+  trusted; the summary is for someone who must not see it.
+- **Known remainders:**
+  - A reload starts new aliases, so summaries copied before and after it cannot be matched. A record summarized before
+    the rules are loaded, or under a rule that is gone or unreadable, has a name of its own.
+  - A failed run of **Reconcile links** reads `UNKNOWN` without a hint: its text starts with the record
+    (`linkReconciler.ts`), while `errorCategoryOf` and `errorHint` read the start of the text (§29).
+  - An Inbox **By cause** group row has no button; the jobs it lists have one.
+  - On plain HTTP the browser has no clipboard: the dialog selects the text for a manual copy.
+- **Check:** `src/tests/dashboardDiagnosticSummary.test.ts` and `src/tests/browser/dashboardSmoke.test.ts`.

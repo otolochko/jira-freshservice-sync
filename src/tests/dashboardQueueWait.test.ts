@@ -109,9 +109,11 @@ test('hold buttons: labels by kind and fix, navigation only, nothing is sent, no
     assert.deepEqual(opened, [], open);
     app[open] = false;
   }
-  app.$refs = { confirmDialog: { open: true } };
-  app.openQueueHold(hold('MAINTENANCE', { until: null, fix: 'SETTINGS' }), j);
-  assert.equal(app.tab, 'queue', 'the confirmation dialog');
+  for (const dialog of ['confirmDialog', 'diagnosticDialog']) {
+    app.$refs = { [dialog]: { open: true } };
+    app.openQueueHold(hold('MAINTENANCE', { until: null, fix: 'SETTINGS' }), j);
+    assert.equal(app.tab, 'queue', dialog);
+  }
   assert.deepEqual(requests, []);
 });
 

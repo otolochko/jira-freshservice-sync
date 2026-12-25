@@ -9,6 +9,11 @@ const pad = (n: number) => String(n).padStart(2, '0');
 /** SQLite `CURRENT_TIMESTAMP` text: UTC without a zone, which `new Date()` would read as browser time. */
 const SQLITE_TIMESTAMP = /^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d(?:\.\d+)?$/;
 
+/** The time of a stored timestamp (SQLite text or ISO); an invalid date for any other text. */
+export function timestampDate(text: string): Date {
+  return new Date(SQLITE_TIMESTAMP.test(text) ? text.replace(' ', 'T') + 'Z' : text);
+}
+
 /** Minutes after midnight of an `HH:MM` value (00:00–23:59), or null. */
 function clockMinutes(value: string | null | undefined): number | null {
   const match = /^(\d{1,2}):(\d\d)$/.exec(String(value ?? '').trim());
@@ -45,7 +50,7 @@ export function formatPart() {
     /** A date in the chosen zone; SQLite timestamps (`YYYY-MM-DD HH:MM:SS`, no zone) are UTC, not browser time. */
     formatDate(dateStr: string | null | undefined): string {
       if (!dateStr) return '';
-      const d = new Date(SQLITE_TIMESTAMP.test(dateStr) ? dateStr.replace(' ', 'T') + 'Z' : dateStr);
+      const d = timestampDate(dateStr);
       if (this.timeZone === 'utc') return d.toLocaleString(undefined, { timeZone: 'UTC' }) + ' UTC';
       return d.toLocaleString();
     },

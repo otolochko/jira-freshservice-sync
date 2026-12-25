@@ -365,7 +365,7 @@ test('without the rule or the connection a hint opens their tab; without an acti
 });
 
 test('a hint does nothing while the wizard or another dialog is open', () => {
-  for (const open of ['wizardOpen', 'connectionModalOpen', 'fieldSettingsModalOpen', 'importModalOpen', 'previewModalOpen', 'routingModalOpen', 'migrationDetailsModalOpen', 'ruleHistory', 'confirm']) {
+  for (const open of ['wizardOpen', 'connectionModalOpen', 'fieldSettingsModalOpen', 'importModalOpen', 'previewModalOpen', 'routingModalOpen', 'migrationDetailsModalOpen', 'ruleHistory', 'diagnostic', 'confirm']) {
     const { app, focused, requests } = dashboard();
     const opened: unknown[] = [];
     app.openWizardEdit = (r: unknown) => opened.push(r);
@@ -374,6 +374,7 @@ test('a hint does nothing while the wizard or another dialog is open', () => {
     app.connections = [jira(), fresh()];
     if (open === 'confirm') app.$refs = { confirmDialog: { open: true } };
     else if (open === 'ruleHistory') app.$refs = { ruleHistoryDialog: { open: true } };
+    else if (open === 'diagnostic') app.$refs = { diagnosticDialog: { open: true } };
     else app[open] = true;
     app.tab = 'inbox';
     app.wizardTab = 'features';
