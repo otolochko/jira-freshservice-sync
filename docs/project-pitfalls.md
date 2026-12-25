@@ -2637,7 +2637,8 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
   decisions the mapping diagram imports, §55), `src/services/sync/contentVisibility.ts` (the visibility rules the
   data visibility report imports, §4), `src/services/config/ruleOrganization.ts` (the folder and tag
   normalization the Sync rules page imports, §47), `src/services/queue/errorCategory.ts` (the error category of the
-  diagnostic summary, §54) and `src/web`; `server` copies the tsconfigs and the src
+  diagnostic summary, §54), `src/services/http/csv.ts` (the CSV cell of the bulk rule preview's export, §10) and
+  `src/web`; `server` copies the tsconfigs and the src
   entries `tsconfig.build.json` compiles, one by one: `src/server.ts`, `src/types`, `src/db`, `src/routes`,
   `src/services`, `src/cli` (so a `src/web` or test edit never reruns `tsc`). The runtime image copies `node_modules` first and
   `dist` last. When a build step gains an input (a new Tailwind `content` path, a file `build-web.mjs` reads, a folder

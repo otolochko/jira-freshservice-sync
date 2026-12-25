@@ -413,6 +413,11 @@ test('an update the handler would fail is a row with its changes and that error'
   assert.deepEqual([row.action, row.changes.map(change => [change.field, change.proposed]), row.errors, row.missingMappings], ['UPDATE',
     [['subject', 'Summary of P-1'], ['status', 'Open']], ["Freshworks field 'status' requires a positive integer ID or code"],
     [{ field: 'status', value: 'Open', effect: 'sent as it is' }]]);
+
+  // The client checks a resolve field for the agent as `responder_id`.
+  const resolve = fixture(t, { statusMappings: [{ jiraStatus: 'Open', freshStatus: 4 }], freshResolveFields: [{ field: 'responder_id', value: 'Ann Smith' }] });
+  resolve.link();
+  assert.deepEqual((await resolve.row()).errors, ["Freshworks field 'responder_id' requires a positive integer ID or code"]);
 });
 
 test('the ticket type of a field mapping is no missing mapping on Freshservice, which never gets it', async t => {
@@ -427,6 +432,18 @@ test('a field that is not on the Jira edit screen is not written and says so', a
   const row = await f.row('FRESH_TO_JIRA');
   assert.deepEqual([row.action, row.changes, row.missingMappings], ['NO_CHANGE', [],
     [{ field: 'customfield_1', value: '5', effect: 'not written: not on the Jira edit screen' }]]);
+
+  // Nothing is lost when both sides are empty or equal.
+  for (const value of [null, 'same']) {
+    const equal = fixture(t, { conflictResolution: 'FRESH_WINS', statusMappings: [{ jiraStatus: 'Open', freshStatus: 2 }],
+      fieldMappings: [{ jiraField: 'customfield_2', freshField: 'custom_fields.cf_note', direction: 'FRESH_TO_JIRA' }] },
+    { getEditMeta: async () => ({ summary: {} }), getIssue: async () => jiraIssue('P-1', { customfield_2: value }) },
+    { getTicket: async () => freshTicket(5, { subject: 'Summary of P-1', custom_fields: { cf_note: value } }) });
+    equal.link();
+    const kept = await equal.row('FRESH_TO_JIRA');
+    assert.deepEqual([kept.action, kept.missingMappings], ['NO_CHANGE', []], String(value));
+    assert.ok(kept.reasons.includes('Not written: customfield_2 (not on the Jira edit screen)'));
+  }
 });
 
 test('a linked issue that moved to another key is found by its id', async t => {

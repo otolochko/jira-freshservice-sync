@@ -148,13 +148,17 @@ async function readPreviewFieldMeta(jiraClient: JiraClient, read: (client: JiraC
   return meta && Object.keys(meta).length ? meta : undefined;
 }
 
+/** The screen has the last word on a value without a value mapping entry. */
+function dropSentAsIs(result: RulePreviewResult, field: string): void {
+  result.missingMappings = result.missingMappings.filter(miss => !(miss.field === field && miss.effect === SENT_AS_IS));
+}
+
 /** The fields a sync would leave out, and those it would send unshaped because no screen metadata could be read. */
 function pushShapingNotes(result: RulePreviewResult, skipped: Array<{ field: string; reason: string }>, meta: JiraFieldMetaMap | undefined, sent: Record<string, any>,
   source: Record<string, unknown>): void {
   for (const entry of skipped) {
     result.reasons.push(`Not written: ${entry.field} (${entry.reason})`);
-    // The screen has the last word on a value without a value mapping entry.
-    result.missingMappings = result.missingMappings.filter(miss => !(miss.field === entry.field && miss.effect === SENT_AS_IS));
+    dropSentAsIs(result, entry.field);
     result.missingMappings.push({ field: entry.field, value: valueText(source[entry.field]), effect: `not written: ${entry.reason}` });
   }
   const unshaped = Object.keys(sent).filter(key => key.startsWith('customfield_'));
@@ -205,7 +209,8 @@ function finishFreshUpdate(result: RulePreviewResult, integration: IntegrationRu
       result.fields.push({ field: custom ? `custom_fields.${key}` : key, current: custom ? target.custom_fields?.[key] : target[key],
         proposed: custom ? update.customFields[key] : update[key === 'responder_id' ? 'responderId' : key], changes: true });
     }
-    normalizeFreshPayload(update);
+    // The client writes `responderId` as `responder_id` before its check.
+    normalizeFreshPayload({ ...update, responder_id: update.responderId ?? update.responder_id });
   } catch (error) {
     result.errors.push(messageOf(error));
   }
@@ -583,8 +588,12 @@ async function previewFreshToJira(db: AppDatabase, clients: IntegrationClients, 
     const shaped = shapeFreshToJiraFields(integration, unshaped, editMeta, freshClient.dateTimezone);
     for (const [key, value] of Object.entries(shaped.fields)) {
       if (editMeta && !editMeta[key] && !ALWAYS_EDITABLE_FIELDS.includes(key)) {
-        // validateFieldsAgainstEditMeta drops it from the write.
-        shaped.skipped.push({ field: key, reason: 'not on the Jira edit screen' });
+        // validateFieldsAgainstEditMeta drops it from the write; a value Jira already holds is not a missing one.
+        const reason = 'not on the Jira edit screen';
+        if (jiraFieldMatches(value, tf[key])) {
+          dropSentAsIs(result, key);
+          result.reasons.push(`Not written: ${key} (${reason})`);
+        } else shaped.skipped.push({ field: key, reason });
         continue;
       }
       const changes = key === idField && !Object.hasOwn(mappedCustomFields.custom ?? {}, key) ? true

@@ -232,6 +232,8 @@ function addTicketUpdate({ jira, fresh }: SyncRequests, rule: IntegrationRule, r
   needsTarget ||= readsKey || (resolves && writes && (status === undefined || (Boolean(rule.freshResolveFields?.length) && closesFreshTicket({ status }))));
 
   if (needsTarget && !targetRead) fresh.push('target read');
+  // An error of the payload stops the run after this read.
+  if (result.errors.length > 0) return;
   if (writes) fresh.push('update ticket');
   const idField = rule.jiraCustomFieldForTicketId;
   if (idField && !facts.issue?.fields?.[idField]) jira.push('ticket id field');
@@ -288,8 +290,8 @@ export function estimateSyncRequests(rule: IntegrationRule, result: RulePreviewR
   if (toFresh && facts.issue?.fields) {
     for (let i = agentLookups(rule, facts.issue.fields); i > 0; i--) requests.fresh.push('agent lookup by e-mail');
   }
-  // A mapping or payload error stops the run before it writes.
-  if (held || result.errors.length > 0) return requests;
+  // A mapping or payload error stops the run before it writes; an update can have read the ticket by then.
+  if (held || (result.errors.length > 0 && !(toFresh && result.action === 'UPDATE' && result.fields.length > 0))) return requests;
 
   if (result.action === 'CREATE') {
     if (toFresh) addTicketCreate(requests, rule);

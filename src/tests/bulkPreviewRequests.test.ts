@@ -107,6 +107,8 @@ interface Case {
   remote?: Partial<Remote>;
   /** Saves the pair before both runs. */
   linked?: boolean | { metadata: SyncLinkMetadata };
+  /** The run ends with this error, which the preview lists. */
+  fails?: string;
 }
 
 /** Previews one record, runs the polling handler on it and asserts that both providers got the estimated number of requests. */
@@ -130,8 +132,11 @@ async function assertEstimate(t: TestContext, direction: 'JIRA_TO_FRESH' | 'FRES
   const estimate = estimateSyncRequests(integration, result, { ...records, freshPlatform: 'freshservice' });
 
   const run = engineFor(db, remote);
-  if (toFresh) await run.engine.handleJiraEvent({ triggerSource: 'POLLING', integrationId: 'i', issue: { key: 'P-1' } });
-  else await run.engine.handleFreshEvent({ triggerSource: 'POLLING', integrationId: 'i', ticket: { id: 42 } });
+  const handled = toFresh ? run.engine.handleJiraEvent({ triggerSource: 'POLLING', integrationId: 'i', issue: { key: 'P-1' } })
+    : run.engine.handleFreshEvent({ triggerSource: 'POLLING', integrationId: 'i', ticket: { id: 42 } });
+  if (options.fails) await assert.rejects(handled, { message: options.fails });
+  else await handled;
+  assert.deepEqual(result.errors, options.fails ? [options.fails] : []);
 
   assert.deepEqual({ jira: estimate.jira.length, fresh: estimate.fresh.length }, { jira: run.calls.jira.length, fresh: run.calls.fresh.length },
     `estimated ${JSON.stringify(estimate, null, 1)}\nsent ${JSON.stringify(run.calls, null, 1)}`);
@@ -285,6 +290,17 @@ test('J->F update with tags that stay, a ticket type and a resolve field', async
     remote: { issue: issue({ labels: ['vpn'], customfield_9: 'Incident' }), ticket: ticket({ tags: ['vpn'] }) }
   });
   assert.deepEqual(estimate, { jira: ['source read'], fresh: ['target read', 'update ticket'] });
+});
+
+test('J->F update that fails on its payload has read the ticket only when the rule needs it', async t => {
+  const fails = "Freshworks field 'group_id' requires a positive integer ID or code";
+  const group = { jiraField: 'customfield_9', freshField: 'group_id', direction: 'JIRA_TO_FRESH' } as const;
+  const remote = { issue: issue({ customfield_9: 'Network' }) };
+  const reads = await assertEstimate(t, 'JIRA_TO_FRESH', { linked: true, fails, remote, rule: { conflictResolution: 'JIRA_WINS', fieldMappings: [group] } });
+  assert.deepEqual(reads.estimate, { jira: ['source read'], fresh: ['target read'] });
+  const noDescription = { jiraField: 'description', freshField: 'description', direction: 'FRESH_TO_JIRA' } as const;
+  const none = await assertEstimate(t, 'JIRA_TO_FRESH', { linked: true, fails, remote, rule: { conflictResolution: 'JIRA_WINS', fieldMappings: [group, noDescription] } });
+  assert.deepEqual(none.estimate, { jira: ['source read'], fresh: [] });
 });
 
 test('F->J update with tags merged into labels and the ticket id field', async t => {
