@@ -1573,6 +1573,14 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
   one or one of `sameSiteConnectionIds`. A rule on a sibling that cannot be read stays listed as `UNKNOWN`, never
   dropped, and holders are collected over the same connections. A link through a connection whose site is
   unknown is marked `siteUnknown`: it blocks a second counterpart, but may be the pair of another site's record.
+- **Rule (dependencies, JFSHD-178):** `AppDatabase.getConnectionDependencies` lists under `rules` only the rules that
+  reference the connection's id; connections to the same site are a separate list (`sameSite`), because a change of one
+  connection's credentials does not touch the rules of another. A pair is counted by its rule, once, never per direction
+  or per side, and jobs by `queue_jobs.integration_id`, the column the Queue page filters by, so a number and the list it
+  opens agree. The list a page loaded can be old: a refusal to delete or to move a connection carries `usedBy` read with
+  the refusal, and the dashboard explains the refusal with that list, never with its own. Check:
+  `src/tests/connections.test.ts` (counts equal to the filtered lists, equal names on other sites, a rule created
+  meanwhile), `src/tests/dashboardConnectionDependencies.test.ts`.
 - **Check:** `src/tests/connections.test.ts` (a linked issue, also under a moved key, and a linked ticket; open,
   resolved and rejected sibling intents; concurrent creations through two same-site connections, in both directions; the rule's own
   recovery, while another rule's intent on the same connection does not exempt; a record a sibling's resolved
@@ -1772,6 +1780,24 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
   the region must be inside the dialog.
 - **Check:** `src/tests/browser/dashboardSmoke.test.ts` (an error toast of the open rule editor is the element at its
   own centre, not covered by the editor's backdrop).
+- **Rule:** a copy button goes through `copyToClipboard` (`src/web/parts/toasts.ts`), and code that shows its own
+  result through `writeClipboard` (`src/web/clipboard.ts`), never through `navigator.clipboard` directly. The field it
+  copies from on plain HTTP is added inside the topmost modal dialog.
+- **Why:** a browser gives `navigator.clipboard` only to a secure context, which a dashboard opened as
+  `http://<host>:3000` is not (`localhost` is, so it works on a developer's machine). There the buttons threw a
+  `TypeError` without a word to the operator. Outside an open modal dialog everything is inert, so a field in `<body>`
+  cannot be selected. A clipboard that exists and refuses is reported, not worked around.
+- **Check:** `src/tests/dashboardClipboard.test.ts`, `src/tests/browser/dashboardSmoke.test.ts` (a copy in the
+  migration details without `navigator.clipboard`).
+- **Rule:** a scroll box (`overflow-x-auto`, `overflow-y-auto`) is `relative` when it holds `sr-only` or other
+  absolutely positioned content beyond its first screen: a hidden header right of the first column, a hidden word or
+  table caption down a dialog's body. A positioned element between the two (a `sticky` header) does the same.
+- **Why:** `sr-only` is `position: absolute`, and a scroll box clips only what is positioned inside it. The hidden
+  "Actions" header of the Queue's **Failed** view stayed at the table's full width and made the whole page scroll
+  sideways, although the table scrolled in its own box; the hidden words of **Check a record** and the captions of
+  **History** gave the whole dialog an empty scroll range below its end.
+- **Check:** `src/tests/browser/dashboardSmoke.test.ts` (the **Failed** view at 1280, 768 and 390 px, the record check),
+  `src/tests/dashboardBindings.test.ts` (the scrolling body of every dialog but the rule editor).
 - **Rule:** the rule editor closes only through `requestCloseWizard(after?)`: the backdrop, the X button, Cancel,
   "Open connections" (which switches tab in `after`) and Esc (`@cancel.prevent`). Only a successful save sets
   `wizardOpen` false directly (and clears `wizardBaseline`). The baseline is `wizardSnapshot()`, taken at the end of
@@ -2187,7 +2213,7 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
   required fields with the same HTTP code are two groups, and a text without a known template groups only with an
   identical text (no catch-all "unknown" group). A job without error text is a group of its own (`cause: null`). The
   category is read from the template prefix of the stored text by `errorCategoryOf`
-  (`src/services/queue/errorClassifier.ts`); thrown messages without an HTTP status are `UNKNOWN`, as the classifier
+  (`src/services/queue/errorCategory.ts`); thrown messages without an HTTP status are `UNKNOWN`, as the classifier
   made them. The group id is a SHA-256 over rule, direction, category and cause, so it stays the same while they do.
   An identifier pattern must not backtrack quadratically on a long word (the email pattern starts only where a run of
   its characters starts).
@@ -2392,6 +2418,11 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
   `The rule cannot be saved enabled: <message>`. The dashboard lists the connection with `Configuration cannot be read`
   and the message, hides Test, offers `Replace configuration` (the dialog requires the secret) and Delete, and the wizard
   shows it as a disabled option that is never preselected.
+- **Rule (JFSHD-178):** the dependencies of such a connection (`GET /api/connections/:id/dependencies`) are read from plain
+  columns, so its rules, pairs and jobs stay exact, also for a rule whose own row cannot be parsed (`unreadable: true`).
+  What needs the configuration, the other connections to its site, is `null`, never an empty list, and the dashboard says
+  that it is not known. No number is shown before an answer or after a failed first load. `ruleSummaryOf`, which reads a
+  missing summary as zero, is not used for this.
 - **Rule:** the saved alert destinations (setting `notification_config`) are read the same way. `AppDatabase.getNotifications`
   throws `NotificationsUnreadableError` (`Alert destinations cannot be read, so no failure alert is sent: ` followed by the
   key or the not-valid next step, both naming Discard on the Notifications tab) and writes nothing when the value is `enc:v1:`
@@ -2510,7 +2541,8 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
   schedule check the rule editor's preview imports, §37), `src/services/sync/fieldMapping.ts` (the field
   classification the editor's warnings import, §43), `src/services/sync/contentVisibility.ts` (the visibility rules the
   data visibility report imports, §4), `src/services/config/ruleOrganization.ts` (the folder and tag
-  normalization the Sync rules page imports, §47) and `src/web`; `server` copies the tsconfigs and the src
+  normalization the Sync rules page imports, §47), `src/services/queue/errorCategory.ts` (the error category of the
+  diagnostic summary, §54) and `src/web`; `server` copies the tsconfigs and the src
   entries `tsconfig.build.json` compiles, one by one: `src/server.ts`, `src/types`, `src/db`, `src/routes`,
   `src/services`, `src/cli` (so a `src/web` or test edit never reruns `tsc`). The runtime image copies `node_modules` first and
   `dist` last. When a build step gains an input (a new Tailwind `content` path, a file `build-web.mjs` reads, a folder
@@ -2683,7 +2715,7 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
   the contract tests in the same change.
 - **Rule:** the Inbox's failed-job groups (§22, JFSHD-172) run `errorHint` on a group's cause, which keeps the template
   text the hints match: changing a classifier template, the missing-transition message of `jiraTransitions.ts` or the
-  `RecordBusyError` message must update `errorCategoryOf` (`errorClassifier.ts`) and `jobCause` (`inboxCause.ts`) and
+  `RecordBusyError` message must update `errorCategoryOf` (`errorCategory.ts`) and `jobCause` (`inboxCause.ts`) and
   `src/tests/inboxCause.test.ts` in the same change.
 - **Rule:** a hint is fixed wording; it never repeats provider text (field names, messages, URLs), which the stored
   error may still carry (`GET /api/logs/runs` does not redact URLs, §27), and it never shows a stored configuration
@@ -4866,3 +4898,35 @@ docs/database.md (the trace file); behaviour: docs/sync-engine.md (Debug traces)
     between, keeps that result until the next check.
 - **Check:** `src/tests/metadataCheck.test.ts`, `src/tests/apiMetadataCheck.test.ts` and
   `src/tests/dashboardMetadataCheck.test.ts`.
+
+## 54. The diagnostic summary is built from an allowlist
+
+- **Rule:** the summary (`src/web/diagnosticSummary.ts`, JFSHD-181; dialog in `src/web/parts/diagnosticSummary.ts`) is
+  built from what is allowed, never by cleaning a stored text. A line holds a fixed word, a whole number, a UTC time, a
+  version of a known shape, the error category, the fixed wording of the error hint or a random alias. The branded type
+  `Safe` marks these values, so the compiler refuses a stored string as a line.
+  - **Why:** an operator hands this text to someone who must not see names, keys, field values or configuration. A regex
+    cannot know every secret in free text.
+- **Rule:** a new line goes through a helper (`known`, `count`, `utc`, `version`, the alias function; `word` for a
+  literal of the module), never through a cast of a stored value. A new enum value is added to its table (the compiler
+  asks for it). A value that is missing reads `not recorded`, an unlisted word `not recognized`.
+- **Rule:** the hint is safe only because `errorHint` is fixed wording (§29): a hint that quoted the error would leak
+  here. It is called without the rule and its connections, because their settings change its wording (a scoped token,
+  Bypass mandatory fields), so it can differ from the hint on the page.
+- **Rule:** a time is printed only from SQLite or ISO text: `new Date()` also reads `SD-4521`, as the year 4521.
+- **Rule:** aliases (`rule-xxxxx`, `run-xxxxx`, `issue-xxxxx`, `ticket-xxxxx`) are random, not hashes: record keys are
+  few enough to try them all against a hash. They have letters only, so an alias is not read as a ticket id. A record is
+  scoped by the site of the rule's connection, so two connections to one site give one name. Aliases are never stored.
+- **Rule:** the text is a snapshot: what is copied is what is shown, also when the page refreshes behind the dialog.
+  Building, showing and copying it make no request.
+- **Rule:** the category comes from `src/services/queue/errorCategory.ts`, because browser code must not import
+  `errorClassifier.ts` (it reaches the database module). The `Dockerfile` web stage copies each shared file (§26).
+- **Why:** a debug trace (§48) is the opposite tool. It holds full content (keys, field values, comments) for someone
+  trusted; the summary is for someone who must not see it.
+- **Known remainders:**
+  - A reload starts new aliases, so summaries copied before and after it cannot be matched. A record summarized before
+    the rules are loaded, or under a rule that is gone or unreadable, has a name of its own.
+  - A failed run of **Reconcile links** reads `UNKNOWN` without a hint: its text starts with the record
+    (`linkReconciler.ts`), while `errorCategoryOf` and `errorHint` read the start of the text (§29).
+  - An Inbox **By cause** group row has no button; the jobs it lists have one.
+- **Check:** `src/tests/dashboardDiagnosticSummary.test.ts` and `src/tests/browser/dashboardSmoke.test.ts`.

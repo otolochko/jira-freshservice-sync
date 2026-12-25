@@ -253,7 +253,7 @@ export function migrationPart(api: ApiClient) {
 
     /** Copies the per-item diagnostics of the task in the details dialog as indented JSON. */
     copyMigrationDiagnostics(): void {
-      this.copyToClipboard(JSON.stringify(this.migrationTaskDiagnostics, null, 2), 'Item diagnostics copied!');
+      void this.copyToClipboard(JSON.stringify(this.migrationTaskDiagnostics, null, 2), 'Item diagnostics copied!');
     },
 
     async deleteMigrationTask(id: string): Promise<void> {

@@ -21,6 +21,8 @@ export function queuePart(api: ApiClient) {
     queueOffset: 0,
     /** Filters of the list, sent to the server: a rule id, a tier name and (Pending only) a hold kind; '' is no filter. */
     queueRule: '',
+    /** A rule filter for the next entry into the page (openQueueForRule): openQueuePage resets the filters, then takes it. */
+    queueOpenRule: '',
     queueTier: '',
     queueHold: '',
     queueLoading: false,
@@ -52,9 +54,19 @@ export function queuePart(api: ApiClient) {
       return value ? this.formatDate(String(value)) : '';
     },
 
-    /** Entering the Queue page starts from the first page of the selected status, without filters, and refreshes it every 10 s. */
+    /** Opens the Queue page from another tab on one rule's jobs of a status. */
+    openQueueForRule(id: string, status: string): void {
+      this.queueOpenRule = id;
+      this.queueStatus = status;
+      this.tab = 'queue';
+    },
+
+    /** Entering the Queue page starts from the first page of the selected status, without filters (but openQueueForRule's rule), and refreshes it every 10 s. */
     openQueuePage(): void {
-      this.queueRule = '';
+      this.queueRule = this.queueOpenRule;
+      this.queueOpenRule = '';
+      // The rule can be newer than the loaded list, and the filter would call it "Deleted rule".
+      if (this.queueRule) void this.fetchIntegrations();
       this.queueTier = '';
       this.queueHold = '';
       this.queueOffset = 0;
@@ -137,7 +149,7 @@ export function queuePart(api: ApiClient) {
     },
 
     /** The job's attempt limit: its retry budget once it has retried (12 for outages and authentication errors), else maxAttempts. */
-    queueAttemptLimit(job: QueueListJob): number {
+    queueAttemptLimit(job: Pick<QueueListJob, 'maxAttempts' | 'retryBudget'>): number {
       return job.retryBudget || job.maxAttempts;
     },
 
@@ -205,7 +217,7 @@ export function queuePart(api: ApiClient) {
     /** True while a dialog is open: the hold buttons then do nothing (as `openErrorHint`). */
     queueOverlayOpen(): boolean {
       return Boolean(this.wizardOpen || this.connectionModalOpen || this.fieldSettingsModalOpen || this.importModalOpen
-        || this.previewModalOpen || this.routingModalOpen || this.migrationDetailsModalOpen || this.$refs?.ruleHistoryDialog?.open || this.$refs?.metadataCheckDialog?.open || this.$refs?.confirmDialog?.open);
+        || this.previewModalOpen || this.routingModalOpen || this.migrationDetailsModalOpen || this.$refs?.ruleHistoryDialog?.open || this.$refs?.metadataCheckDialog?.open || this.$refs?.diagnosticDialog?.open || this.$refs?.confirmDialog?.open);
     },
 
     /**

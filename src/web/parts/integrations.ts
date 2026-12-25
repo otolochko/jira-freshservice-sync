@@ -264,7 +264,7 @@ export function integrationsPart(api: ApiClient) {
     },
 
     getIntegrationName(id: string | null | undefined): string {
-      const match = this.integrations.find(i => i.id === id);
+      const match = this.integrations.find(i => i.id === id) || this.invalidIntegrations.find(i => i.id === id);
       return match ? match.name : (id ? id.substring(0, 8) : 'Unknown');
     },
 

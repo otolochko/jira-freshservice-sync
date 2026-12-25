@@ -142,6 +142,23 @@ test('dashboard smoke without a token (ALLOW_INSECURE_LOCAL) over the seeded dat
     await row.getByText('Not known').waitFor();
   });
 
+  await smoke.step(t, 'the failed jobs of the Queue scroll inside their table, not the page, and show the attempt limit used', async () => {
+    const statuses = main.getByRole('group', { name: 'Job status' });
+    try {
+      for (const width of [1280, 768, 390]) {
+        await page.setViewportSize({ width, height: 900 });
+        if (width === 1280) await statuses.getByRole('button', { name: /^Failed/ }).click();
+        const row = main.locator('#queue-page tbody tr').filter({ hasText: 'SD-4' });
+        await row.getByText('12/12', { exact: true }).waitFor();
+        const overflow = await page.locator('html').evaluate(html => html.scrollWidth - html.clientWidth);
+        assert.equal(overflow, 0, `the page does not scroll sideways at ${width} px`);
+      }
+    } finally {
+      await page.setViewportSize({ width: 1280, height: 900 });
+      await statuses.getByRole('button', { name: /^Pending/ }).click();
+    }
+  });
+
   await smoke.step(t, 'every tab opens from the collapsed rail', async () => {
     await d.sidebar.getByRole('button', { name: 'Collapse sidebar' }).click();
     await d.sidebar.getByRole('button', { name: 'Expand sidebar' }).waitFor();
@@ -392,6 +409,77 @@ test('dashboard smoke without a token (ALLOW_INSECURE_LOCAL) over the seeded dat
     await jobs.getByRole('button', { name: exactName('Show jobs') }).waitFor();
     await jobs.getByRole('button', { name: exactName('List') }).click();
     await jobs.getByText('SD-4', { exact: true }).filter({ visible: true }).first().waitFor();
+    await jobs.getByText('Attempts 12/12', { exact: true }).filter({ visible: true }).waitFor();
+  });
+
+  await smoke.step(t, 'a copy button inside a dialog works without navigator.clipboard, as on plain HTTP', async () => {
+    const dialog = d.dialog('migration-details-dialog');
+    await smoke.context.grantPermissions(['clipboard-read', 'clipboard-write'], { origin: smoke.base });
+    try {
+      await d.gotoTab('Bulk migration');
+      await main.getByRole('button', { name: exactName('Details') }).first().click();
+      await expectOpen(dialog, 'migration details');
+      await page.evaluate(`Object.defineProperty(navigator, 'clipboard', { value: undefined, configurable: true })`);
+      const copy = dialog.getByRole('button', { name: 'Copy Query' });
+      const toast = dialog.getByRole('status').filter({ hasText: 'Query copied!' });
+      try {
+        await copy.click();
+        await toast.waitFor();
+      } finally {
+        await page.evaluate('delete navigator.clipboard');
+      }
+      assert.equal(await page.evaluate('navigator.clipboard.readText()'), 'project = SD');
+      assert.ok(await copy.evaluate(el => el === el.ownerDocument.activeElement), 'the button keeps the focus');
+      // The next dialog has a status of its own.
+      await toast.getByRole('button', { name: 'Dismiss' }).click();
+      await toast.waitFor({ state: 'detached' });
+      await dialog.getByRole('button', { name: 'Close dialog' }).first().click();
+      await expectClosed(dialog, 'migration details');
+    } finally {
+      await smoke.context.clearPermissions();
+      await d.gotoTab('Inbox');
+    }
+  });
+
+  await smoke.step(t, 'Inbox: the diagnostic summary of a failed job is copied as shown, or selected when the clipboard refuses or by hand', async () => {
+    const jobs = main.locator('section[aria-labelledby="inbox-jobs-heading"]');
+    const dialog = d.dialog('diagnostic-dialog');
+    await smoke.context.grantPermissions(['clipboard-read', 'clipboard-write'], { origin: smoke.base });
+    try {
+      await jobs.getByRole('button', { name: exactName('Copy diagnostic summary') }).click();
+      await expectOpen(dialog, 'diagnostic summary');
+      const text = dialog.getByRole('textbox', { name: 'Diagnostic summary text' });
+      await until(async () => (await text.inputValue()).includes('Sync Hub diagnostic summary'), 'the summary');
+      const shown = await text.inputValue();
+      assert.doesNotMatch(shown, /smoke|SD-\d|Service desk|from Freshservice|\.invalid/i, 'no seeded name, record key or error text');
+      assert.ok(await text.evaluate(el => el === el.ownerDocument.activeElement), 'the text has the focus');
+
+      const copy = dialog.getByRole('button', { name: exactName('Copy') });
+      await copy.click();
+      await dialog.getByRole('status').filter({ hasText: 'Copied' }).waitFor();
+      assert.equal(await page.evaluate('navigator.clipboard.readText()'), shown);
+
+      await page.evaluate(`navigator.clipboard.writeText = () => Promise.reject(new Error('refused'))`);
+      try {
+        await copy.click();
+        await dialog.getByRole('alert').filter({ hasText: 'The browser did not allow copying' }).waitFor();
+        assert.deepEqual(await text.evaluate((el: any) => [el === el.ownerDocument.activeElement, el.selectionStart, el.selectionEnd]),
+          [true, 0, shown.length], 'the whole text is selected');
+      } finally {
+        await page.evaluate('delete navigator.clipboard.writeText');
+      }
+      // Selecting by hand: a drag that starts in the text and ends on the backdrop is not a backdrop click.
+      const box = (await text.boundingBox())!;
+      await page.mouse.move(box.x + 20, box.y + 20);
+      await page.mouse.down();
+      await page.mouse.move(box.x + box.width + 150, box.y + box.height - 20, { steps: 4 });
+      await page.mouse.up();
+      await expectOpen(dialog, 'diagnostic summary after a drag out of its text');
+      await page.mouse.click(4, 4);
+      await expectClosed(dialog, 'diagnostic summary (backdrop)');
+    } finally {
+      await smoke.context.clearPermissions();
+    }
   });
 
   await smoke.step(t, 'the rule editor: every stage of an existing and a new rule, field settings, and questions and errors above it', async () => {
@@ -758,6 +846,7 @@ test('dashboard smoke without a token (ALLOW_INSECURE_LOCAL) over the seeded dat
       assert.ok(box.x >= 0 && box.x + box.width <= 390, 'the record check fits the screen');
       const overflow = await check.evaluate(el => Math.max(...[el, ...Array.from(el.querySelectorAll('div'))].map(node => node.scrollWidth - node.clientWidth)));
       assert.ok(overflow <= 1, `the record check scrolls sideways by ${overflow}px at 390 px`);
+      assert.equal(await check.evaluate(el => el.scrollHeight - el.clientHeight), 0, 'only the body of the record check scrolls, not the dialog');
     };
     await smoke.context.route(answer, override);
     try {
@@ -910,6 +999,51 @@ test('dashboard smoke without a token (ALLOW_INSECURE_LOCAL) over the seeded dat
     } finally {
       await smoke.context.unroute(answer, override);
     }
+  });
+
+  await smoke.step(t, 'Connections: "Used by" lists the rules and their work, fits 390 px, leads to the Queue and only reads', async () => {
+    const writes = smoke.writes.length;
+    await d.gotoTab('Connections', 'Smoke Freshservice');
+    const card = main.getByRole('listitem').filter({ has: page.getByRole('heading', { name: exactName('Smoke Jira') }) });
+    const toggle = card.locator('button[aria-controls="connection-dependencies-jira-1"]');
+    const panel = card.getByRole('group', { name: 'Rules and work of connection Smoke Jira' });
+    await toggle.focus();
+    await page.keyboard.press('Enter');
+    const summary = '2 rules, 3 synced pairs; queue: 1 pending, 0 processing, 1 failed';
+    await panel.getByRole('status').getByText(summary).waitFor();
+    assert.equal(await toggle.getAttribute('aria-expanded'), 'true');
+    const rules = panel.getByRole('list', { name: 'Rules that use this connection' }).getByRole('listitem');
+    const first = rules.filter({ hasText: 'Service desk incidents' });
+    await first.getByRole('button', { name: exactName('3 synced pairs') }).waitFor();
+
+    await page.setViewportSize({ width: 390, height: 844 });
+    try {
+      await smoke.settle();
+      const overflow = await page.locator('html').evaluate(el => el.scrollWidth - el.clientWidth);
+      assert.ok(overflow <= 0, `the page scrolls sideways by ${overflow}px at 390 px`);
+      const inCard = await card.evaluate(el => Math.max(...[el, ...Array.from(el.querySelectorAll('div, li, form'))].map(node => node.scrollWidth - node.clientWidth)));
+      assert.ok(inCard <= 1, `the connection card overflows by ${inCard}px at 390 px`);
+    } finally {
+      await page.setViewportSize({ width: 1280, height: 900 });
+    }
+
+    // The pending link, so the Queue page keeps its default status for the later steps.
+    await first.getByRole('button', { name: exactName('1 pending') }).click();
+    await main.locator('h1').filter({ hasText: exactName('Queue') }).waitFor();
+    await main.locator('#queue-page tbody tr').filter({ hasText: 'SD-5' }).first().waitFor();
+    assert.equal(await main.getByRole('combobox', { name: 'Rule', exact: true }).inputValue(), 'rule-1');
+
+    await d.gotoTab('Connections', 'Smoke Freshservice');
+    await card.getByRole('button', { name: 'Edit connection Smoke Jira' }).click();
+    const dialog = d.dialog('connection-dialog');
+    await expectOpen(dialog, 'connection dialog');
+    await dialog.getByRole('button', { name: exactName('Rules and work this change affects') }).click();
+    await dialog.getByRole('status').getByText(summary).waitFor();
+    await dialog.getByRole('button', { name: 'Close dialog' }).click();
+    await expectClosed(dialog, 'connection dialog');
+    await toggle.click();
+    await panel.waitFor({ state: 'hidden' });
+    assert.equal(smoke.writes.length, writes, 'nothing was written');
   });
 
   await smoke.step(t, 'Sync rules map: lines, selection, shared nodes, keyboard, zoom, table, filters shared with the list, and no request of its own', async () => {

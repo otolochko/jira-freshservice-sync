@@ -22,6 +22,9 @@ export interface ConnectionForm {
   dateTimezone: string;
 }
 
+/** Whether two `usedBy` lists name the same rules (both come in the order of the rule list). */
+const sameRules = (a: PublicConnection['usedBy'], b: PublicConnection['usedBy']) => a.map(r => r.id).join() === b.map(r => r.id).join();
+
 /** The Connections tab: named Jira and Freshworks connections, the connection dialog, tests and deletion. */
 export function connectionsPart(api: ApiClient) {
   return {
@@ -75,6 +78,7 @@ export function connectionsPart(api: ApiClient) {
         this.connectionsError = false;
         // The Sync rules Connection filter lists only these connections: one that is gone has no option to show.
         if (this.ruleConnectionFilter && !this.connectionById(this.ruleConnectionFilter)) this.ruleConnectionFilter = '';
+        this.refreshDependencies();
       } catch (e) {
         this.connectionsError = true;
         console.error('Failed to load connections', e);
@@ -87,6 +91,7 @@ export function connectionsPart(api: ApiClient) {
       const cfg: NonNullable<PublicConnection['config']> = connection?.config || {};
       this.connectionFormError = '';
       this.connectionFieldErrors = {};
+      this.connectionFormDependenciesOpen = false;
       // Secrets are never prefilled; a blank secret keeps the stored one on edit (none can be kept when it cannot be read).
       this.connectionForm = {
         id: connection?.id || null,
@@ -130,12 +135,20 @@ export function connectionsPart(api: ApiClient) {
         // The site of a connection with synchronized records changes only after an explicit confirmation; so does the
         // replacement of one that cannot be read, whose old site cannot be compared with the new one.
         if (res.status === 409 && data.requiresConfirmation) {
-          const rules = (this.connectionById(form.id)?.usedBy || []).map(r => r.name);
+          // The answer names the rules that use the connection now; the loaded list can be older.
+          const usedBy = data.usedBy as PublicConnection['usedBy'];
+          const known = this.connectionById(form.id)?.usedBy;
+          const changed = known !== undefined && !sameRules(known, usedBy);
+          if (form.id && changed) {
+            this.setConnectionUsedBy(form.id, usedBy);
+            this.refreshDependencies();
+          }
           if (!await this.askConfirm({
             title: form.unreadable ? 'Replace connection configuration' : 'Change connection site',
             message: data.error + (form.unreadable ? '\n\nReplace the configuration anyway?' : '\n\nChange the site anyway?'),
             details: [
-              ...(rules.length ? ['Rules using this connection: ' + rules.join(', ')] : []),
+              ...(usedBy.length ? ['Rules using this connection: ' + usedBy.map(r => r.name).join(', ')] : []),
+              ...(changed ? ['These rules changed after this page was loaded'] : []),
               'Synced pairs of this connection then resolve the same ' + (form.type === 'jira' ? 'Jira issue keys' : 'Freshworks ticket IDs') +
                 (form.unreadable ? ' on the site entered here' : ' on the new site')
             ],
@@ -207,6 +220,14 @@ export function connectionsPart(api: ApiClient) {
       try {
         const res = await api.request('/api/connections/' + encodeURIComponent(c.id), { method: 'DELETE' });
         const data = await res.json().catch(() => ({}));
+        if (res.status === 409 && data.usedBy) {
+          // The refusal names the rules that use the connection now: show them with their work, in place of an older list.
+          const changed = !sameRules(c.usedBy || [], data.usedBy);
+          this.setConnectionUsedBy(c.id, data.usedBy);
+          this.dependencyOpen[c.id] = true;
+          void this.loadDependencies(c.id);
+          throw new Error(data.error + (changed ? '. These rules changed after this page was loaded; the list is updated' : ''));
+        }
         if (!res.ok) throw new Error(data.error || 'Failed to delete connection');
         this.notify('Connection removed');
         await this.fetchConnections();

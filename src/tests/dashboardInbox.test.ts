@@ -782,15 +782,15 @@ test('the rules group names a rule whose configuration cannot be read and sends 
 
   for (const enabled of [true, false]) {
     assert.deepEqual(render({ integrationId: 'bad', integrationName: 'Bad', enabled, missing: [], waitingJobs: 2, invalid: true }), {
-      texts: ['Bad', 'Configuration cannot be read · polling and sync skip it', 'Open sync rules'],
+      texts: ['Bad', 'Configuration cannot be read · polling and sync skip it', 'Copy diagnostic summary', 'Open sync rules'],
       status: ['status-failed'],
-      clicks: ['openInboxRule(rule.integrationId)'],
+      clicks: ["openDiagnostic('rule', rule)", 'openInboxRule(rule.integrationId)'],
     }, 'enabled: ' + enabled);
   }
   assert.deepEqual(render({ integrationId: 'i1', integrationName: 'Rule', enabled: true, missing: ['jira'], waitingJobs: 1 }), {
-    texts: ['Rule', 'No Jira connection', '· Enabled: nothing is polled', '· 1 queued job waits for a connection', 'Edit rule'],
+    texts: ['Rule', 'No Jira connection', '· Enabled: nothing is polled', '· 1 queued job waits for a connection', 'Copy diagnostic summary', 'Edit rule'],
     status: ['status-failed'],
-    clicks: ['openInboxRule(rule.integrationId)'],
+    clicks: ["openDiagnostic('rule', rule)", 'openInboxRule(rule.integrationId)'],
   });
   assert.deepEqual(render({ integrationId: 'i2', integrationName: 'Draft', enabled: false, missing: ['jira', 'fresh'], waitingJobs: 2 }).status, ['status-skipped']);
 
@@ -842,14 +842,15 @@ test('an unreadable alert destinations item in the Service group opens the Notif
 
   const message = 'Alert destinations cannot be read, so no failure alert is sent: SETTINGS_ENCRYPTION_KEY is required to read stored credentials; start the service with the key they were saved with, or discard them on the Notifications tab';
   const alerts = { kind: 'ALERTS_UNREADABLE', severity: 'error', message };
-  assert.deepEqual(render(alerts), { texts: [message], status: ['status-failed'], buttons: [{ text: 'Open notifications', click: "openInboxTab('alerts')" }] });
+  const summary = { text: 'Copy diagnostic summary', click: "openDiagnostic('system', item)" };
+  assert.deepEqual(render(alerts), { texts: [message], status: ['status-failed'], buttons: [summary, { text: 'Open notifications', click: "openInboxTab('alerts')" }] });
   // The other Service items keep their own actions and never offer the Notifications tab.
-  assert.deepEqual(render({ kind: 'QUEUE_STALE', severity: 'warning', message: 'Waiting' }).buttons.map(b => b.text), ['Open queue']);
-  assert.deepEqual(render({ kind: 'BACKUP_FAILED', severity: 'error', message: 'Failed' }).buttons.map(b => b.text), ['Back up now', 'Backup settings']);
-  assert.deepEqual(render({ kind: 'ENCRYPTION_KEY_MISSING', severity: 'warning', message: 'No key' }).buttons, []);
+  assert.deepEqual(render({ kind: 'QUEUE_STALE', severity: 'warning', message: 'Waiting' }).buttons.map(b => b.text), [summary.text, 'Open queue']);
+  assert.deepEqual(render({ kind: 'BACKUP_FAILED', severity: 'error', message: 'Failed' }).buttons.map(b => b.text), [summary.text, 'Back up now', 'Backup settings']);
+  assert.deepEqual(render({ kind: 'ENCRYPTION_KEY_MISSING', severity: 'warning', message: 'No key' }).buttons, [summary]);
 
   d.app.tab = 'inbox';
-  run(render(alerts).buttons[0].click, alerts);
+  run(render(alerts).buttons[1].click, alerts);
   assert.equal(d.app.tab, 'alerts');
 });
 
@@ -878,7 +879,7 @@ const cause = (over: Record<string, unknown> = {}) => ({
 });
 const jobGroups = (items: unknown[], over: Record<string, unknown> = {}) => ({ total: items.length, jobs: 344, limit: 50, offset: 0, items, ...over });
 const failedJob = (id: string, over: Record<string, unknown> = {}) => ({
-  id, type: 'SYNC_ISSUE', attempts: 3, maxAttempts: 3, lastError: 'boom', updatedAt: '2026-11-30 09:00:00', integrationId: 'i1', integrationName: 'Rule',
+  id, type: 'SYNC_ISSUE', attempts: 3, maxAttempts: 3, retryBudget: null, lastError: 'boom', updatedAt: '2026-11-30 09:00:00', integrationId: 'i1', integrationName: 'Rule',
   direction: 'JIRA_TO_FRESH', jiraKey: 'SD-1', freshTicketId: null, jiraUrl: null, freshUrl: null, retryable: true, note: null, ...over,
 });
 const groupPage = (over: Record<string, unknown> = {}) => ({
@@ -893,6 +894,14 @@ function groupsDashboard(reply: (url: string) => unknown, view: 'list' | 'groups
   d.app.tab = 'inbox';
   return { ...d, urls };
 }
+
+test('attempts are shown against the limit the retries used: 12 for an outage, never "12/5"', () => {
+  const { app } = dashboard();
+  assert.equal(app.queueAttemptLimit(failedJob('outage', { attempts: 12, maxAttempts: 5, retryBudget: 12 })), 12);
+  assert.equal(app.queueAttemptLimit(failedJob('first', { attempts: 1, maxAttempts: 5 })), 5);
+  assert.equal(html.split(`x-text="'Attempts ' + job.attempts + '/' + queueAttemptLimit(job)"`).length - 1, 3, 'creations, pairs and standalone jobs');
+  assert.doesNotMatch(html, /job\.maxAttempts/);
+});
 
 test('the Failed jobs view is read from and written to syncHub.inboxJobsView; only "groups" selects the groups', async () => {
   for (const [stored, expected] of [[null, 'list'], ['', 'list'], ['list', 'list'], ['Groups', 'list'], ['groups', 'groups']] as const) {

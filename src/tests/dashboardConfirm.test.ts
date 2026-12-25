@@ -363,13 +363,16 @@ test('connections: the site change names the rules using it; deleting names the 
   d.app.fetchConnections = async () => {};
   const asked: any[] = [];
   d.app.askConfirm = async (request: unknown) => { asked.push(request); return false; };
-  d.app.connections = [connection];
+  d.app.connections = [{ ...connection }];
   d.app.openConnectionModal('jira', connection);
-  d.context.apiRequest = async () => ({ ok: false, status: 409, json: async () => ({ error: 'The site changes', requiresConfirmation: true }) });
+  d.context.apiRequest = async () => ({ ok: false, status: 409, json: async () => ({
+    error: 'The site changes', requiresConfirmation: true, usedBy: [{ id: 'i1', name: 'Service desk' }, { id: 'i3', name: 'Facilities' }],
+  }) });
   await d.app.saveConnection();
   assert.deepEqual(plain(asked.map(r => [r.title, r.message, r.confirmLabel, r.tone, r.details])), [[
     'Change connection site', 'The site changes\n\nChange the site anyway?', 'Change site', 'danger',
-    ['Rules using this connection: Service desk, HR', 'Synced pairs of this connection then resolve the same Jira issue keys on the new site'],
+    ['Rules using this connection: Service desk, Facilities', 'These rules changed after this page was loaded',
+      'Synced pairs of this connection then resolve the same Jira issue keys on the new site'],
   ]]);
   assert.equal(d.app.connectionFormError, 'The site changes');
 

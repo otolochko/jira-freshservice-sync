@@ -724,6 +724,7 @@
                 <tr x-show="expandedRuns[run.runId]" class="bg-slate-950/40">
                   <td colspan="7" class="px-4 pt-1 pb-3">
                     <div class="ml-1.5 pl-4 border-l-2 border-slate-700 space-y-1.5 font-sans text-[11px]">
+                      <p x-show="run.status === 'FAILED'"><button type="button" @click="openDiagnostic('run', run)" aria-haspopup="dialog" class="text-[11px] text-slate-400 hover:text-fg underline decoration-slate-600 underline-offset-2 cursor-pointer">Copy diagnostic summary</button></p>
                       <template x-for="log in run.entries" :key="log.id">
                         <div class="flex items-start gap-3">
                           <span class="text-slate-500 font-mono whitespace-nowrap" x-text="formatDate(log.createdAt)"></span>
@@ -795,7 +796,10 @@
             <ul class="divide-y divide-slate-800/60">
               <template x-for="item in inbox.items.system" :key="item.kind">
                 <li class="px-5 py-3 flex flex-wrap items-center justify-between gap-x-4 gap-y-2">
-                  <p class="status-label min-w-0" :class="item.severity === 'error' ? 'status-failed' : 'status-skipped'" x-text="item.message"></p>
+                  <div class="min-w-0 space-y-1">
+                    <p class="status-label" :class="item.severity === 'error' ? 'status-failed' : 'status-skipped'" x-text="item.message"></p>
+                    <p><button type="button" @click="openDiagnostic('system', item)" aria-haspopup="dialog" class="text-[11px] text-slate-400 hover:text-fg underline decoration-slate-600 underline-offset-2 cursor-pointer">Copy diagnostic summary</button></p>
+                  </div>
                   <div x-show="item.kind === 'BACKUP_FAILED' || item.kind === 'BACKUP_OVERDUE'" class="flex items-center gap-2">
                     <button type="button" @click="createBackup()" :disabled="isCreatingBackup" class="px-3 py-1.5 rounded-md border border-slate-700/80 text-slate-300 hover:bg-slate-800/40 transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed">Back up now</button>
                     <button type="button" @click="openInboxTab('settings')" class="px-3 py-1.5 rounded-md border border-slate-700/80 text-slate-300 hover:bg-slate-800/40 transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed">Backup settings</button>
@@ -820,6 +824,7 @@
                   <div class="min-w-0 space-y-1">
                     <p class="status-label" :class="rule.invalid || rule.enabled ? 'status-failed' : 'status-skipped'" x-text="rule.integrationName"></p>
                     <p class="text-slate-400"><span x-text="rule.invalid ? 'Configuration cannot be read · polling and sync skip it' : (rule.missing.length > 1 ? 'No connections' : (rule.missing[0] === 'jira' ? 'No Jira connection' : 'No Freshworks connection'))"></span><span x-show="rule.enabled && !rule.invalid"> · Enabled: nothing is polled</span><span x-show="rule.waitingJobs && !rule.invalid" x-text="' · ' + rule.waitingJobs + (rule.waitingJobs === 1 ? ' queued job waits' : ' queued jobs wait') + ' for a connection'"></span></p>
+                    <p><button type="button" @click="openDiagnostic('rule', rule)" aria-haspopup="dialog" class="text-[11px] text-slate-400 hover:text-fg underline decoration-slate-600 underline-offset-2 cursor-pointer">Copy diagnostic summary</button></p>
                   </div>
                   <button type="button" @click="openInboxRule(rule.integrationId)" class="px-3 py-1.5 rounded-md border border-slate-700/80 text-slate-300 hover:bg-slate-800/40 transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed" x-text="rule.invalid ? 'Open sync rules' : 'Edit rule'"></button>
                 </li>
@@ -864,6 +869,7 @@
                       </ul>
                     </details>
                     <p x-show="item.incomplete.length" class="text-slate-400 break-words" x-text="inboxMetadataIncomplete(item)"></p>
+                    <p><button type="button" @click="openDiagnostic('metadata', item)" aria-haspopup="dialog" class="text-[11px] text-slate-400 hover:text-fg underline decoration-slate-600 underline-offset-2 cursor-pointer">Copy diagnostic summary</button></p>
                   </div>
                   <div class="flex items-center gap-2">
                     <button type="button" @click="openInboxMetadataCheck(item.integrationId)" aria-haspopup="dialog" :aria-label="'Check settings of ' + item.integrationName" class="px-3 py-1.5 rounded-md border border-slate-700/80 text-slate-300 hover:bg-slate-800/40 transition-colors cursor-pointer">Check settings</button>
@@ -895,6 +901,7 @@
                       <p class="text-slate-400 break-words"><i class="icon-info mr-1" aria-hidden="true"></i><span x-text="hint.text"></span><button type="button" x-show="hint.action" @click="openErrorHint(hint, item.integrationId)" class="ml-2 font-medium text-slate-300 hover:text-fg underline decoration-slate-600 underline-offset-2 cursor-pointer" x-text="hint.action ? hint.action.label : ''"></button></p>
                     </template>
                     <p x-show="item.stale" class="text-slate-400" x-text="item.lastCompletedAt ? 'No completed check since ' + formatDate(item.lastCompletedAt) : 'No check has completed yet'"></p>
+                    <p><button type="button" @click="openDiagnostic('polling', item)" aria-haspopup="dialog" class="text-[11px] text-slate-400 hover:text-fg underline decoration-slate-600 underline-offset-2 cursor-pointer">Copy diagnostic summary</button></p>
                   </div>
                   <div class="flex items-center gap-2">
                     <button type="button" @click="openInboxConnection(item.connectionId)" class="px-3 py-1.5 rounded-md border border-slate-700/80 text-slate-300 hover:bg-slate-800/40 transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed">Edit connection</button>
@@ -932,6 +939,7 @@
                   </div>
                   <p class="text-slate-400" x-text="intent.direction === 'JIRA_TO_FRESH' ? 'Look for the marker in the description of the Freshworks tickets created since then' : 'Find it in Jira with JQL: description ~ &quot;' + intent.marker + '&quot;'"></p>
                   <p x-show="!intent.ruleEnabled || (intent.ruleDirection !== 'BIDIRECTIONAL' && intent.ruleDirection !== intent.direction)" class="text-slate-400">Resolving records the target but queues nothing: the rule is disabled or does not sync this direction</p>
+                  <p><button type="button" @click="openDiagnostic('intent', intent)" aria-haspopup="dialog" class="text-[11px] text-slate-400 hover:text-fg underline decoration-slate-600 underline-offset-2 cursor-pointer">Copy diagnostic summary</button></p>
                   <form @submit.prevent="resolveInboxIntent(intent)" class="flex flex-col gap-1.5">
                     <label :for="'inbox-resolve-' + intent.marker" class="font-medium text-slate-300" x-text="intent.direction === 'JIRA_TO_FRESH' ? 'Freshworks ticket ID that contains the marker' : 'Jira issue key that contains the marker'"></label>
                     <div class="flex flex-wrap items-center gap-2">
@@ -958,7 +966,7 @@
                             <p class="flex flex-wrap items-baseline gap-x-3 gap-y-0.5">
                               <span class="status-label status-failed font-mono text-[11px]" x-text="job.jiraKey || (job.freshTicketId ? '#' + job.freshTicketId : job.id)"></span>
                               <span class="font-mono text-[11px] text-slate-400" x-text="job.type"></span>
-                              <span class="text-slate-400 tabular-nums" x-text="'Attempts ' + job.attempts + '/' + job.maxAttempts"></span>
+                              <span class="text-slate-400 tabular-nums" x-text="'Attempts ' + job.attempts + '/' + queueAttemptLimit(job)"></span>
                               <span class="text-slate-400 tabular-nums" x-text="queueDate(job.updatedAt)"></span>
                             </p>
                             <details x-show="job.lastError" class="text-slate-300">
@@ -969,6 +977,7 @@
                               <p class="text-slate-400 break-words"><i class="icon-info mr-1" aria-hidden="true"></i><span x-text="hint.text"></span><button type="button" x-show="hint.action" @click="openErrorHint(hint, job.integrationId)" class="ml-2 font-medium text-slate-300 hover:text-fg underline decoration-slate-600 underline-offset-2 cursor-pointer" x-text="hint.action ? hint.action.label : ''"></button></p>
                             </template>
                             <p x-show="job.note" class="text-slate-500" x-text="job.note"></p>
+                            <p><button type="button" @click="openDiagnostic('job', job)" aria-haspopup="dialog" class="text-[11px] text-slate-400 hover:text-fg underline decoration-slate-600 underline-offset-2 cursor-pointer">Copy diagnostic summary</button></p>
                           </div>
                           <div class="flex items-center gap-2">
                             <button x-show="job.retryable" type="button" @click="queueJobAction('retry', job.id)" :disabled="failedJobsBusy" class="px-3 py-1.5 rounded-md border border-slate-700/80 text-slate-300 hover:bg-slate-800/40 transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed">Retry search</button>
@@ -1013,6 +1022,7 @@
                       <p class="text-slate-500 break-words" x-text="link.missingRemote.error"></p>
                     </div>
                   </template>
+                  <p><button type="button" @click="openDiagnostic('link', link)" aria-haspopup="dialog" class="text-[11px] text-slate-400 hover:text-fg underline decoration-slate-600 underline-offset-2 cursor-pointer">Copy diagnostic summary</button></p>
                   <div class="flex flex-wrap items-center gap-2 pt-1">
                     <template x-for="side in ['jira', 'fresh']" :key="side">
                       <button type="button" x-show="linkPushOptions(link)[side]" @click="pushLink(link, side)" :aria-disabled="linkPushBusy(link.id) ? 'true' : 'false'" :class="linkPushBusy(link.id) ? 'opacity-50 cursor-not-allowed' : 'cursor-pointer'" class="px-3 py-1.5 rounded-md border border-slate-700/80 text-slate-300 hover:bg-slate-800/40 transition-colors">
@@ -1045,7 +1055,7 @@
                             <p class="flex flex-wrap items-baseline gap-x-3 gap-y-0.5">
                               <span class="status-label status-failed font-mono text-[11px]" x-text="job.jiraKey || (job.freshTicketId ? '#' + job.freshTicketId : job.id)"></span>
                               <span class="font-mono text-[11px] text-slate-400" x-text="job.type"></span>
-                              <span class="text-slate-400 tabular-nums" x-text="'Attempts ' + job.attempts + '/' + job.maxAttempts"></span>
+                              <span class="text-slate-400 tabular-nums" x-text="'Attempts ' + job.attempts + '/' + queueAttemptLimit(job)"></span>
                               <span class="text-slate-400 tabular-nums" x-text="queueDate(job.updatedAt)"></span>
                             </p>
                             <details x-show="job.lastError" class="text-slate-300">
@@ -1056,6 +1066,7 @@
                               <p class="text-slate-400 break-words"><i class="icon-info mr-1" aria-hidden="true"></i><span x-text="hint.text"></span><button type="button" x-show="hint.action" @click="openErrorHint(hint, job.integrationId)" class="ml-2 font-medium text-slate-300 hover:text-fg underline decoration-slate-600 underline-offset-2 cursor-pointer" x-text="hint.action ? hint.action.label : ''"></button></p>
                             </template>
                             <p x-show="job.note" class="text-slate-500" x-text="job.note"></p>
+                            <p><button type="button" @click="openDiagnostic('job', job)" aria-haspopup="dialog" class="text-[11px] text-slate-400 hover:text-fg underline decoration-slate-600 underline-offset-2 cursor-pointer">Copy diagnostic summary</button></p>
                           </div>
                           <div class="flex items-center gap-2">
                             <button x-show="job.retryable" type="button" @click="queueJobAction('retry', job.id)" :disabled="failedJobsBusy" class="px-3 py-1.5 rounded-md border border-slate-700/80 text-slate-300 hover:bg-slate-800/40 transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed">Retry</button>
@@ -1189,7 +1200,7 @@
                       <a x-show="!!inboxJobUrl(job)" :href="inboxJobUrl(job)" target="_blank" rel="noopener noreferrer" class="status-label status-failed font-mono text-[11px] underline decoration-slate-600 underline-offset-2" x-text="inboxJobLabel(job)"></a>
                       <span x-show="job.integrationId" class="text-slate-400" x-text="job.integrationName || 'Rule no longer exists'"></span>
                       <span class="font-mono text-[11px] text-slate-400" x-text="job.type"></span>
-                      <span class="text-slate-400 tabular-nums" x-text="'Attempts ' + job.attempts + '/' + job.maxAttempts"></span>
+                      <span class="text-slate-400 tabular-nums" x-text="'Attempts ' + job.attempts + '/' + queueAttemptLimit(job)"></span>
                       <span class="text-slate-400 tabular-nums" x-text="queueDate(job.updatedAt)"></span>
                     </p>
                     <details x-show="job.lastError" class="text-slate-300">
@@ -1200,6 +1211,7 @@
                       <p class="text-slate-400 break-words"><i class="icon-info mr-1" aria-hidden="true"></i><span x-text="hint.text"></span><button type="button" x-show="hint.action" @click="openErrorHint(hint, job.integrationId)" class="ml-2 font-medium text-slate-300 hover:text-fg underline decoration-slate-600 underline-offset-2 cursor-pointer" x-text="hint.action ? hint.action.label : ''"></button></p>
                     </template>
                     <p x-show="job.note" class="text-slate-500" x-text="job.note"></p>
+                    <p><button type="button" @click="openDiagnostic('job', job)" aria-haspopup="dialog" class="text-[11px] text-slate-400 hover:text-fg underline decoration-slate-600 underline-offset-2 cursor-pointer">Copy diagnostic summary</button></p>
                   </div>
                   <div class="flex items-center gap-2">
                     <button type="button" x-show="job.jiraKey || job.freshTicketId" @click="openInboxJobLogs(job)" class="px-3 py-1.5 rounded-md border border-slate-700/80 text-slate-300 hover:bg-slate-800/40 transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed">Log</button>
@@ -1685,7 +1697,7 @@
             <span><i class="icon-triangle-alert mr-2" aria-hidden="true"></i>The queue could not be loaded.</span>
             <button type="button" @click="fetchQueue()" class="font-medium underline hover:text-rose-200 cursor-pointer">Retry</button>
           </div>
-          <div x-show="!queueError" class="overflow-x-auto custom-scrollbar rounded-md border border-slate-800" tabindex="0" role="region" aria-label="Queue jobs" :aria-busy="queueLoading ? 'true' : 'false'">
+          <div x-show="!queueError" class="relative overflow-x-auto custom-scrollbar rounded-md border border-slate-800" tabindex="0" role="region" aria-label="Queue jobs" :aria-busy="queueLoading ? 'true' : 'false'">
             <table class="w-full text-left text-xs border-collapse transition-opacity" :class="queueLoading ? 'opacity-50' : ''">
               <thead>
                 <tr class="text-slate-400 border-b border-slate-800">
@@ -1739,6 +1751,7 @@
                         <template x-for="hint in errorHintsFor(job.lastError, job.integrationId)" :key="hint.code">
                           <p class="text-slate-400 text-[11px] mt-0.5 break-words"><i class="icon-info mr-1" aria-hidden="true"></i><span x-text="hint.text"></span><button type="button" x-show="hint.action" @click="openErrorHint(hint, job.integrationId)" class="ml-2 font-medium text-slate-300 hover:text-fg underline decoration-slate-600 underline-offset-2 cursor-pointer" x-text="hint.action ? hint.action.label : ''"></button></p>
                         </template>
+                        <p x-show="job.lastError || job.status === 'FAILED'" class="mt-0.5"><button type="button" @click="openDiagnostic('job', job)" aria-haspopup="dialog" class="text-[11px] text-slate-400 hover:text-fg underline decoration-slate-600 underline-offset-2 cursor-pointer">Copy diagnostic summary</button></p>
                       </div>
                     </td>
                     <td x-show="queueStatus === 'FAILED'" class="py-2 px-4 text-right whitespace-nowrap">
@@ -2465,10 +2478,12 @@
                       <span>Bot ID: <b class="text-slate-200 font-mono font-medium" x-text="(c.type === 'jira' ? connectionConfig(c).serviceAccountId : connectionConfig(c).serviceAgentId) || 'Not set'"></b></span>
                       <span x-show="c.type === 'fresh'">Dates in: <b class="text-slate-200 font-medium" x-text="connectionConfig(c).dateTimezone || 'UTC'"></b></span>
                     </p>
-                    <p class="text-xs text-slate-400">
+                    <button type="button" @click="toggleDependencies(c.id)" :aria-expanded="dependencyOpen[c.id] ? 'true' : 'false'" :aria-controls="'connection-dependencies-' + c.id"
+                      :title="'Rules, synced pairs and queue jobs of connection ' + c.name" class="flex max-w-full items-baseline gap-1.5 text-left text-xs text-slate-400 hover:text-fg cursor-pointer">
+                      <i class="icon-chevron-right text-[11px] transition-transform" :class="dependencyOpen[c.id] ? 'rotate-90' : ''" aria-hidden="true"></i>
                       <span x-show="!c.usedBy || c.usedBy.length === 0">Not used by any integration</span>
-                      <span x-show="c.usedBy &amp;&amp; c.usedBy.length > 0">Used by <b class="text-slate-200" x-text="c.usedBy.length"></b> <span x-text="c.usedBy.length === 1 ? 'integration' : 'integrations'"></span>: <span class="text-slate-300" x-text="connectionUsedByNames(c)"></span></span>
-                    </p>
+                      <span x-show="c.usedBy &amp;&amp; c.usedBy.length > 0" class="min-w-0 break-words">Used by <b class="text-slate-200" x-text="c.usedBy.length"></b> <span x-text="c.usedBy.length === 1 ? 'integration' : 'integrations'"></span>: <span class="text-slate-300" x-text="connectionUsedByNames(c)"></span></span>
+                    </button>
                   </div>
                   <div class="flex items-center gap-2 shrink-0 flex-wrap">
                     <button type="button" x-show="!c.unreadable" @click="testConnectionById(c)" :disabled="connectionBusyId === c.id"
@@ -2558,6 +2573,53 @@
                           </ul>
                         </div>
                       </template>
+                    </div>
+                  </template>
+                </div>
+                <!-- Dependencies (JFSHD-178): the rules that use this connection and their work, from local data. Opening it changes nothing. -->
+                <div :id="'connection-dependencies-' + c.id" x-show="dependencyOpen[c.id]" x-cloak role="group" :aria-label="'Rules and work of connection ' + c.name">
+                  <template x-if="dependencyOpen[c.id]">
+                    <div class="mt-3 border-t border-slate-800 pt-3 space-y-3 text-xs">
+                      <div class="flex flex-wrap items-start justify-between gap-x-3 gap-y-2">
+                        <div role="status" class="min-w-0 space-y-1">
+                          <p x-show="dependenciesSummary(c.id)" class="font-medium text-fg break-words" x-text="dependenciesSummary(c.id)"></p>
+                          <p class="text-slate-400" x-text="dependenciesTimeText(c.id)"></p>
+                        </div>
+                        <button type="button" @click="loadDependencies(c.id)" :aria-label="'Refresh the rules and work of connection ' + c.name"
+                          class="px-3 py-1.5 bg-card hover:bg-slate-800 text-fg font-medium rounded-lg transition-colors cursor-pointer flex items-center gap-1.5 border border-slate-700">
+                          <i class="icon-refresh-cw" :class="dependenciesOf(c.id).loading ? 'animate-spin' : ''" aria-hidden="true"></i>
+                          <span>Refresh</span>
+                        </button>
+                      </div>
+                      <p x-show="dependenciesOf(c.id).error" role="alert" class="rounded-md border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-rose-300 break-words" x-text="dependenciesOf(c.id).error"></p>
+                      <ul x-show="dependencyRules(c.id).length" class="divide-y divide-slate-800" aria-label="Rules that use this connection">
+                        <template x-for="rule in dependencyRules(c.id)" :key="rule.id">
+                          <li class="py-2 space-y-1">
+                            <div class="flex flex-wrap items-center gap-x-3 gap-y-0.5">
+                              <button type="button" @click="openDependencyRule(c.id, rule)" class="min-w-0 text-left break-words text-slate-200 font-medium underline decoration-slate-600 underline-offset-2 hover:text-fg cursor-pointer"
+                                :title="'Show ' + (rule.name || 'this rule') + ' on Sync rules'" x-text="rule.name || 'Unnamed integration'"></button>
+                              <span class="text-slate-400" x-text="dependencyRuleState(rule) + ' · ' + directionLabel(rule.direction)"></span>
+                            </div>
+                            <div class="flex flex-wrap items-center gap-x-3 gap-y-0.5 text-slate-400">
+                              <button type="button" @click="openLinksForRule(rule.id)" class="text-slate-200 font-medium underline decoration-slate-600 underline-offset-2 hover:text-fg cursor-pointer" :title="'Show the synced pairs of ' + (rule.name || 'this rule')"
+                                x-text="rule.links + (rule.links === 1 ? ' synced pair' : ' synced pairs')"></button>
+                              <span>Queue:</span>
+                              <template x-for="jobs in dependencyJobs(rule)" :key="jobs.status">
+                                <button type="button" @click="openQueueForRule(rule.id, jobs.status)" class="text-slate-200 font-medium underline decoration-slate-600 underline-offset-2 hover:text-fg cursor-pointer" :title="'Show these queue jobs of ' + (rule.name || 'this rule')" x-text="jobs.text"></button>
+                              </template>
+                            </div>
+                          </li>
+                        </template>
+                      </ul>
+                      <div x-show="dependenciesOf(c.id).data" class="space-y-1">
+                        <h4 class="font-semibold text-slate-400">Other connections to the same site</h4>
+                        <p class="text-slate-400" x-text="dependencySiteNote(c.id)"></p>
+                        <ul x-show="dependencySiblings(c.id).length" class="space-y-1" aria-label="Other connections to the same site">
+                          <template x-for="sibling in dependencySiblings(c.id)" :key="sibling.id">
+                            <li class="text-slate-400 break-words"><b class="text-slate-200 font-medium" x-text="sibling.name"></b>: <span x-text="dependencySiblingText(sibling)"></span></li>
+                          </template>
+                        </ul>
+                      </div>
                     </div>
                   </template>
                 </div>
@@ -3463,6 +3525,7 @@
                                 <button type="button" @click="openRunTraces(traced.runId)" title="Open the debug traces of this run (read-only)" class="text-slate-400 hover:text-fg underline decoration-slate-600 underline-offset-2 cursor-pointer" x-text="itemTraceLabel(item, traced)"></button>
                               </template>
                             </p>
+                            <p x-show="item.run.status === 'FAILED'"><button type="button" @click="openDiagnostic('run', item.run)" aria-haspopup="dialog" class="text-[11px] text-slate-400 hover:text-fg underline decoration-slate-600 underline-offset-2 cursor-pointer">Copy diagnostic summary</button></p>
                             <template x-for="log in itemEntries(item)" :key="log.id">
                               <div class="flex items-start gap-3">
                                 <span class="text-slate-500 font-mono whitespace-nowrap" x-text="formatDate(log.createdAt)"></span>
@@ -3546,6 +3609,7 @@
                 <tr x-show="expandedRuns[run.runId]" class="bg-slate-950/40">
                   <td colspan="7" class="px-4 pt-1 pb-3">
                     <div class="ml-1.5 pl-4 border-l-2 border-slate-700 space-y-1.5 font-sans text-[11px]">
+                      <p x-show="run.status === 'FAILED'"><button type="button" @click="openDiagnostic('run', run)" aria-haspopup="dialog" class="text-[11px] text-slate-400 hover:text-fg underline decoration-slate-600 underline-offset-2 cursor-pointer">Copy diagnostic summary</button></p>
                       <template x-for="log in run.entries" :key="log.id">
                         <div class="flex items-start gap-3">
                           <span class="text-slate-500 font-mono whitespace-nowrap" x-text="formatDate(log.createdAt)"></span>
@@ -5962,6 +6026,32 @@
           The stored configuration of this connection cannot be read. Enter all of it again, the secret included; it is tested before it replaces the stored one.
           If the service only lacks the SETTINGS_ENCRYPTION_KEY it was saved with, start it with that key instead.
         </p>
+        <!-- What the change affects (JFSHD-178): the numbers of the connection row without its links, which would drop the form -->
+        <div x-show="connectionForm.id" class="rounded-md border border-slate-800 px-3 py-2 text-xs">
+          <button type="button" @click="toggleFormDependencies()" :aria-expanded="connectionFormDependenciesOpen ? 'true' : 'false'" aria-controls="connection-form-dependencies"
+            class="flex items-baseline gap-1.5 text-left font-medium text-slate-300 hover:text-fg cursor-pointer">
+            <i class="icon-chevron-right text-[11px] transition-transform" :class="connectionFormDependenciesOpen ? 'rotate-90' : ''" aria-hidden="true"></i>
+            <span>Rules and work this change affects</span>
+          </button>
+          <div id="connection-form-dependencies" x-show="connectionFormDependenciesOpen" x-cloak class="mt-2 space-y-2">
+            <div class="flex flex-wrap items-start justify-between gap-x-3 gap-y-1">
+              <div role="status" class="min-w-0 space-y-1">
+                <p x-show="dependenciesSummary(connectionForm.id)" class="font-medium text-fg break-words" x-text="dependenciesSummary(connectionForm.id)"></p>
+                <p class="text-slate-400" x-text="dependenciesTimeText(connectionForm.id)"></p>
+              </div>
+              <button type="button" @click="loadDependencies(connectionForm.id)" class="font-medium text-slate-300 underline hover:text-fg cursor-pointer">Refresh</button>
+            </div>
+            <p x-show="dependenciesOf(connectionForm.id).error" role="alert" class="text-rose-300 break-words" x-text="dependenciesOf(connectionForm.id).error"></p>
+            <ul x-show="dependencyRules(connectionForm.id).length" class="divide-y divide-slate-800" aria-label="Rules that use this connection">
+              <template x-for="rule in dependencyRules(connectionForm.id)" :key="rule.id">
+                <li class="py-1.5 break-words">
+                  <p><b class="text-slate-200 font-medium" x-text="rule.name || 'Unnamed integration'"></b> <span class="text-slate-400" x-text="dependencyRuleState(rule) + ' · ' + directionLabel(rule.direction)"></span></p>
+                  <p class="text-slate-400" x-text="dependencyWorkText(rule)"></p>
+                </li>
+              </template>
+            </ul>
+          </div>
+        </div>
         <div>
           <label for="connection-name" class="block text-xs font-medium text-slate-300 mb-1.5">Connection name</label>
           <input
@@ -6525,7 +6615,7 @@
         </button>
       </div>
 
-      <div class="p-5 overflow-y-auto flex-1 space-y-4 custom-scrollbar">
+      <div class="relative p-5 overflow-y-auto flex-1 space-y-4 custom-scrollbar">
         <form @submit.prevent="runPreview()" class="flex flex-wrap items-end gap-3">
           <div x-show="previewBidirectional">
             <label for="preview-source" class="block text-xs font-medium text-slate-300 mb-1.5">Source</label>
@@ -6633,7 +6723,7 @@
         </button>
       </div>
 
-      <div class="p-5 overflow-y-auto flex-1 space-y-4 custom-scrollbar">
+      <div class="relative p-5 overflow-y-auto flex-1 space-y-4 custom-scrollbar">
         <form @submit.prevent="runRoutingCheck()" class="flex flex-wrap items-end gap-3">
           <div class="flex-1 min-w-[12rem]">
             <label for="routing-connection" class="block text-xs font-medium text-slate-300 mb-1.5">Connection</label>
@@ -7185,6 +7275,43 @@
     </div>
   </dialog>
 
+  <!-- Diagnostic summary of a failed run, a queue job or an Inbox item: the text shown is the text copied; nothing is sent -->
+  <dialog
+    id="diagnostic-dialog"
+    x-ref="diagnosticDialog"
+    @close="onDiagnosticClosed()"
+    @mousedown="diagnosticBackdropPress = $event.target === $el"
+    @click.self="diagnosticBackdropPress &amp;&amp; closeDiagnostic()"
+    aria-labelledby="diagnostic-title"
+    aria-describedby="diagnostic-about"
+    class="m-auto p-4 bg-transparent border-0 outline-none max-w-2xl w-full">
+    <div class="bg-slate-900 border border-slate-700/80 rounded-lg w-full shadow-2xl overflow-hidden flex flex-col max-h-[90vh]">
+      <div class="p-5 border-b border-slate-800 flex items-center justify-between gap-3 bg-slate-950/60">
+        <div class="min-w-0">
+          <h3 id="diagnostic-title" class="font-semibold text-sm text-fg">Diagnostic summary</h3>
+          <p id="diagnostic-about" class="text-xs text-slate-400 mt-0.5">Copy puts exactly this text on the clipboard. Nothing is sent.</p>
+        </div>
+        <button type="button" @click="closeDiagnostic()" class="text-slate-400 hover:text-fg transition-colors cursor-pointer p-1" aria-label="Close diagnostic summary">
+          <i class="icon-x text-lg" aria-hidden="true"></i>
+        </button>
+      </div>
+
+      <div class="p-5 overflow-y-auto flex-1 custom-scrollbar">
+        <textarea x-ref="diagnosticPreview" readonly autofocus rows="18" aria-label="Diagnostic summary text" :value="diagnosticText"
+          class="block w-full bg-slate-950/60 border border-slate-700/80 rounded-md px-3 py-2 text-sm font-mono text-slate-200 focus:border-blue-500 transition-colors"></textarea>
+      </div>
+
+      <div class="p-4 border-t border-slate-800 bg-slate-950/80 flex flex-col sm:flex-row sm:items-center gap-3 text-xs">
+        <p x-show="diagnosticCopy === 'copied'" role="status" class="flex-1 min-w-0 text-slate-300">Copied</p>
+        <p x-show="diagnosticCopy === 'blocked'" role="alert" class="flex-1 min-w-0 text-rose-400">The browser did not allow copying. The text is selected: press Ctrl+C, or ⌘C on a Mac.</p>
+        <div class="flex justify-end gap-2 shrink-0 sm:ml-auto">
+          <button type="button" @click="closeDiagnostic()" class="px-4 py-2 bg-card hover:bg-slate-800 text-fg text-xs font-medium rounded-md transition-colors cursor-pointer border border-slate-700">Close</button>
+          <button type="button" @click="copyDiagnostic()" class="px-4 py-2 bg-fg hover:bg-fg/90 text-canvas text-xs font-medium rounded-md transition-colors cursor-pointer">Copy</button>
+        </div>
+      </div>
+    </div>
+  </dialog>
+
   <!-- ======================================================= -->
   <!-- MODAL: RULE HISTORY (REVISIONS, CHANGES, RESTORE)         -->
   <!-- ======================================================= -->
@@ -7208,7 +7335,7 @@
         </button>
       </div>
 
-      <div class="p-5 overflow-y-auto flex-1 space-y-3 custom-scrollbar" aria-live="polite">
+      <div class="relative p-5 overflow-y-auto flex-1 space-y-3 custom-scrollbar" aria-live="polite">
         <p x-show="ruleHistoryLoading && !ruleHistoryRevisions.length" role="status" class="text-xs text-slate-500">Loading the history…</p>
         <p x-show="ruleHistoryError" role="alert" class="text-xs text-rose-400" x-text="ruleHistoryError"></p>
         <p x-show="!ruleHistoryLoading && !ruleHistoryError && !ruleHistoryRevisions.length" class="text-xs text-slate-500">No versions recorded for this rule yet</p>

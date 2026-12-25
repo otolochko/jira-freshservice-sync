@@ -24,6 +24,8 @@ import {
   PollingScan,
   LinkedSweepConfig,
   ResyncLinkJobPayload,
+  ConnectionDependencies,
+  ConnectionDependencyRule,
   IntegrationSummary,
   InvalidIntegration,
   RuleFolder,
@@ -237,11 +239,12 @@ function queueListRow(row: any, holds?: QueueRowHolds): QueueListRow {
     payload.integrationId, payload.direction].filter(part => typeof part === 'string' || typeof part === 'number').join(' ');
   return { id: row.id, type: row.type, status: row.status, attempts: row.attempts, maxAttempts: row.max_attempts,
     lastError: row.last_error, scheduledAt: row.scheduled_at, createdAt: row.created_at, updatedAt: row.updated_at, entity,
-    // The record the job is about, for display URLs; the API route returns only the integrationId (error hints).
+    // The rule, record and direction the job is about, for display URLs, error hints and the diagnostic summary.
     // A corrupt payload falls back to the column, which the hold flags read too.
     integrationId: typeof payload.integrationId === 'string' ? payload.integrationId : (row.integration_id ?? undefined),
     jiraKey: typeof payload.jiraKey === 'string' ? payload.jiraKey : undefined,
     freshTicketId: Number.isSafeInteger(Number(payload.freshTicketId)) && Number(payload.freshTicketId) > 0 ? Number(payload.freshTicketId) : undefined,
+    direction: typeof payload.direction === 'string' ? payload.direction : undefined,
     priority: row.priority, retryBudget: row.retry_budget ?? null, scheduledBy: row.scheduled_by ?? null, deferralReason: row.deferral_reason ?? null, deferredAt: row.deferred_at ?? null,
     ...(holds ? { holds } : {}) };
 }
@@ -269,6 +272,7 @@ export interface QueueListRow {
   integrationId?: string;
   jiraKey?: string;
   freshTicketId?: number;
+  direction?: string;
   priority: number;
   /** The attempt limit of the job's retries so far (`retry_budget`: 12 for outages and authentication errors); null before its first retry. */
   retryBudget: number | null;
@@ -299,7 +303,7 @@ const FLAGGED_LINK_SQL = `instr(metadata, '"missingRemote"') > 0 OR instr(metada
 /** A queue payload as JSON text; a corrupt payload reads as an empty object. */
 const JOB_PAYLOAD_SQL = `CASE WHEN json_valid(payload) THEN payload ELSE '{}' END`;
 /** Columns of a FailedJobRow, read from a subquery that exposes the payload as `p`. */
-const FAILED_JOB_COLUMNS = `id, type, attempts, max_attempts, last_error, updated_at, dedup_key,
+const FAILED_JOB_COLUMNS = `id, type, attempts, max_attempts, retry_budget, last_error, updated_at, dedup_key,
   json_extract(p, '$.integrationId') AS integration_id, json_extract(p, '$.direction') AS direction,
   COALESCE(json_extract(p, '$.jiraKey'), json_extract(p, '$.issue.key')) AS jira_key,
   COALESCE(json_extract(p, '$.freshTicketId'), json_extract(p, '$.ticket.id')) AS fresh_ticket_id`;
@@ -310,6 +314,8 @@ export interface FailedJobRow {
   type: string;
   attempts: number;
   maxAttempts: number;
+  /** As in QueueListRow. */
+  retryBudget: number | null;
   lastError: string | null;
   updatedAt: string;
   dedupKey: string | null;
@@ -341,7 +347,7 @@ const STANDALONE_FAILED_SQL = `SELECT *, inbox_job_group(id, json_extract(p, '$.
 function failedJobFromRow(row: any): FailedJobRow {
   const freshTicketId = Number(row.fresh_ticket_id);
   return {
-    id: row.id, type: row.type, attempts: row.attempts, maxAttempts: row.max_attempts, lastError: row.last_error,
+    id: row.id, type: row.type, attempts: row.attempts, maxAttempts: row.max_attempts, retryBudget: row.retry_budget ?? null, lastError: row.last_error,
     updatedAt: row.updated_at, dedupKey: row.dedup_key,
     integrationId: typeof row.integration_id === 'string' ? row.integration_id : null,
     direction: typeof row.direction === 'string' ? row.direction : null,
@@ -1496,6 +1502,40 @@ export class AppDatabase {
   getIntegrationsUsingConnection(id: string): Array<{ id: string; name: string }> {
     return this.db.prepare('SELECT id, name FROM integrations WHERE jira_connection_id = ? OR fresh_connection_id = ? ORDER BY created_at DESC, rowid')
       .all(id, id) as Array<{ id: string; name: string }>;
+  }
+
+  /**
+   * The rules that use a connection with their pairs and queue jobs, and the other connections to its site; null when it
+   * does not exist. Counts come from plain columns, so they are exact also for a connection or rule that cannot be read;
+   * `sameSite` is null for a connection whose own site cannot be read.
+   */
+  getConnectionDependencies(id: string): Pick<ConnectionDependencies, 'rules' | 'sameSite'> | null {
+    let sameSite: ConnectionDependencies['sameSite'] = null;
+    try {
+      if (!this.getConnection(id)) return null;
+      const { ids, unknown } = this.sameSiteConnections(id);
+      sameSite = ids.map(other => ({ id: other, name: this.connectionNameOf(other) ?? other, siteUnknown: unknown.has(other), usedBy: this.getIntegrationsUsingConnection(other) }));
+    } catch (error) {
+      if (!(error instanceof ConnectionUnreadableError)) throw error;
+    }
+    const rows = this.db.prepare('SELECT * FROM integrations WHERE jira_connection_id = ? OR fresh_connection_id = ? ORDER BY created_at DESC, rowid').all(id, id) as any[];
+    const ruleIds = JSON.stringify(rows.map(row => row.id));
+    const links = new Map((this.db.prepare(`SELECT integration_id AS id, COUNT(*) AS n FROM sync_links
+      WHERE integration_id IN (SELECT value FROM json_each(?)) GROUP BY 1`).all(ruleIds) as Array<{ id: string; n: number }>).map(row => [row.id, row.n]));
+    // The column the Queue page filters by, so each number is the total of the list it opens.
+    const jobs = new Map((this.db.prepare(`SELECT integration_id AS id, status, COUNT(*) AS n FROM queue_jobs
+      WHERE status IN ('PENDING', 'PROCESSING', 'FAILED') AND integration_id IN (SELECT value FROM json_each(?)) GROUP BY 1, 2`)
+      .all(ruleIds) as Array<{ id: string; status: string; n: number }>).map(row => [row.id + ' ' + row.status, row.n]));
+    const count = (ruleId: string, status: string) => jobs.get(ruleId + ' ' + status) ?? 0;
+    const rules = rows.map((row): ConnectionDependencyRule => {
+      let unreadable = false;
+      try { this.mapIntegrationRow(row); } catch { unreadable = true; }
+      return {
+        id: row.id, name: row.name, enabled: Boolean(row.enabled), direction: row.direction, ...(unreadable ? { unreadable: true as const } : {}), links: links.get(row.id) ?? 0,
+        jobs: { pending: count(row.id, 'PENDING'), processing: count(row.id, 'PROCESSING'), failed: count(row.id, 'FAILED') }
+      };
+    });
+    return { rules, sameSite };
   }
 
   /** Id, name and type of every connection; reads no credentials, so nothing is decrypted (health, metrics). */

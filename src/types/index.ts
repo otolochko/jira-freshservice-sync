@@ -838,6 +838,10 @@ export interface QueueListJob {
   entity: string;
   /** The rule named in the payload; absent when it names none. */
   integrationId?: string;
+  /** The direction and record named in the payload; null when it names none. */
+  direction: string | null;
+  jiraKey: string | null;
+  freshTicketId: number | null;
   /** null when the rule no longer exists. */
   rule: { name: string; enabled: boolean; unreadable: boolean } | null;
   tier: QueueTier | null;
@@ -914,6 +918,33 @@ export interface IntegrationSummary {
   failedJobs: number;
   /** The rule's latest revision (`integration_revisions.version`), null when it has none. Never on the rule itself. */
   currentVersion: number | null;
+}
+
+/** A rule that uses a connection, with its local work (JFSHD-178). */
+export interface ConnectionDependencyRule {
+  id: string;
+  name: string;
+  enabled: boolean;
+  direction: SyncDirection;
+  /** Set when the rule's stored configuration cannot be parsed; the other fields are plain columns. */
+  unreadable?: true;
+  /** Synced pairs of the rule: one per pair, whatever its directions. */
+  links: number;
+  /** Queue jobs of the rule by status, as the Queue page lists them for it. */
+  jobs: { pending: number; processing: number; failed: number };
+}
+
+/** What depends on a connection (GET /api/connections/:id/dependencies), read from local data only. */
+export interface ConnectionDependencies {
+  connectionId: string;
+  generatedAt: string;
+  /** The rules that reference this connection's id, in the order of the rule list. */
+  rules: ConnectionDependencyRule[];
+  /**
+   * Other connections to the same site; their rules do not depend on this connection. `siteUnknown`: the configuration
+   * of that one cannot be read, so it only counts as the same site. Null when this connection's own site cannot be read.
+   */
+  sameSite: Array<{ id: string; name: string; siteUnknown: boolean; usedBy: Array<{ id: string; name: string }> }> | null;
 }
 
 /** An integration row whose stored configuration cannot be parsed. */
@@ -1341,6 +1372,8 @@ export interface InboxJob {
   type: string;
   attempts: number;
   maxAttempts: number;
+  /** The attempt limit of its retries (12 for outages and authentication errors), null when it never retried; it replaces maxAttempts once set. */
+  retryBudget: number | null;
   /** Redacted. */
   lastError: string | null;
   /** SQLite UTC text (`YYYY-MM-DD HH:MM:SS`). */

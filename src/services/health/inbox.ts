@@ -197,7 +197,7 @@ function collect(db: AppDatabase, report: HealthReport, nowMs: number, onError: 
     const invalidRule = job.integrationId ? invalidById.get(job.integrationId) : undefined;
     const note = retryNote(job, Boolean(rule), Boolean(invalidRule), owner);
     return {
-      id: job.id, type: job.type, attempts: job.attempts, maxAttempts: job.maxAttempts, lastError: redactError(job.lastError),
+      id: job.id, type: job.type, attempts: job.attempts, maxAttempts: job.maxAttempts, retryBudget: job.retryBudget, lastError: redactError(job.lastError),
       updatedAt: job.updatedAt, integrationId: job.integrationId, integrationName: rule?.name ?? invalidRule?.name ?? null, direction: job.direction,
       jiraKey: job.jiraKey, freshTicketId: job.freshTicketId,
       // A rule whose configuration cannot be parsed has no connections here: no URL.
