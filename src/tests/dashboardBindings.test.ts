@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import vm from 'node:vm';
-import { Parser } from 'htmlparser2';
+import { Parser, parseDocument } from 'htmlparser2';
 import { dashboardHtml as html, loadSyncApp, loadWebModule } from './helpers/dashboardHarness.js';
 
 /** A new searchable dropdown object (`x-data="searchSelect"`), from the shipped source. */
@@ -386,4 +386,26 @@ test('the Field mappings stage tab shows the stage and loads the field lists of 
   app.wizardForm.jiraProjectKey = 'SD';
   await app.openWizardFieldsStage();
   assert.deepEqual([app.wizardTab, loads], ['fields', ['SD']]);
+});
+
+test('hidden text in the scrolling body of a dialog is clipped by that body', () => {
+  // sr-only is position: absolute: without a positioned ancestor up to the body it gives the whole dialog a scroll range.
+  type Node = { name?: string; attribs?: Record<string, string>; parent?: Node | null; children?: Node[] };
+  const has = (node: Node, ...names: string[]) => (node.attribs?.class ?? '').split(/\s+/).some(name => names.includes(name));
+  const escaped: string[] = [];
+  let hidden = 0;
+  const visit = (node: Node, dialog: string) => {
+    if (node.name === 'dialog') dialog = node.attribs!.id;
+    // The rule editor's stages keep their few hidden texts within its first screen.
+    if (dialog && dialog !== 'wizard-dialog' && has(node, 'sr-only')) {
+      hidden++;
+      for (let up = node.parent; up && up.name !== 'dialog' && !has(up, 'relative', 'absolute', 'fixed', 'sticky'); up = up.parent) {
+        if (has(up, 'overflow-y-auto', 'overflow-auto')) escaped.push(`${dialog}: ${up.attribs!.class}`);
+      }
+    }
+    for (const child of node.children ?? []) visit(child, dialog);
+  };
+  visit(parseDocument(html) as unknown as Node, '');
+  assert.ok(hidden >= 4, `found ${hidden} hidden texts`);
+  assert.deepEqual(escaped, []);
 });

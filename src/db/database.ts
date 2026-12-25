@@ -303,7 +303,7 @@ const FLAGGED_LINK_SQL = `instr(metadata, '"missingRemote"') > 0 OR instr(metada
 /** A queue payload as JSON text; a corrupt payload reads as an empty object. */
 const JOB_PAYLOAD_SQL = `CASE WHEN json_valid(payload) THEN payload ELSE '{}' END`;
 /** Columns of a FailedJobRow, read from a subquery that exposes the payload as `p`. */
-const FAILED_JOB_COLUMNS = `id, type, attempts, max_attempts, last_error, updated_at, dedup_key,
+const FAILED_JOB_COLUMNS = `id, type, attempts, max_attempts, retry_budget, last_error, updated_at, dedup_key,
   json_extract(p, '$.integrationId') AS integration_id, json_extract(p, '$.direction') AS direction,
   COALESCE(json_extract(p, '$.jiraKey'), json_extract(p, '$.issue.key')) AS jira_key,
   COALESCE(json_extract(p, '$.freshTicketId'), json_extract(p, '$.ticket.id')) AS fresh_ticket_id`;
@@ -314,6 +314,8 @@ export interface FailedJobRow {
   type: string;
   attempts: number;
   maxAttempts: number;
+  /** As in QueueListRow. */
+  retryBudget: number | null;
   lastError: string | null;
   updatedAt: string;
   dedupKey: string | null;
@@ -345,7 +347,7 @@ const STANDALONE_FAILED_SQL = `SELECT *, inbox_job_group(id, json_extract(p, '$.
 function failedJobFromRow(row: any): FailedJobRow {
   const freshTicketId = Number(row.fresh_ticket_id);
   return {
-    id: row.id, type: row.type, attempts: row.attempts, maxAttempts: row.max_attempts, lastError: row.last_error,
+    id: row.id, type: row.type, attempts: row.attempts, maxAttempts: row.max_attempts, retryBudget: row.retry_budget ?? null, lastError: row.last_error,
     updatedAt: row.updated_at, dedupKey: row.dedup_key,
     integrationId: typeof row.integration_id === 'string' ? row.integration_id : null,
     direction: typeof row.direction === 'string' ? row.direction : null,

@@ -149,7 +149,7 @@ export function queuePart(api: ApiClient) {
     },
 
     /** The job's attempt limit: its retry budget once it has retried (12 for outages and authentication errors), else maxAttempts. */
-    queueAttemptLimit(job: QueueListJob): number {
+    queueAttemptLimit(job: Pick<QueueListJob, 'maxAttempts' | 'retryBudget'>): number {
       return job.retryBudget || job.maxAttempts;
     },
 

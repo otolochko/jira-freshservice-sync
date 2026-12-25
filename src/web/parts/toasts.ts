@@ -1,4 +1,5 @@
 import type { App } from '../app.js';
+import { writeClipboard } from '../clipboard.js';
 import type { Toast } from '../dto.js';
 
 /** Toast notifications and copying to the clipboard. */
@@ -50,13 +51,11 @@ export function toastsPart() {
       place();
     },
 
-    copyToClipboard(text: unknown, message = 'Copied to clipboard!'): void {
+    async copyToClipboard(text: unknown, message = 'Copied to clipboard!'): Promise<void> {
       if (!text) return;
-      navigator.clipboard.writeText(String(text)).then(() => {
-        this.notify(message);
-      }).catch(() => {
-        this.notify('Failed to copy to clipboard', 'error');
-      });
+      // The toast region is kept inside the topmost modal dialog.
+      if (await writeClipboard(String(text), this.$refs?.toastRegion?.parentNode)) this.notify(message);
+      else this.notify('Failed to copy to clipboard', 'error');
     },
   } satisfies ThisType<App>;
 }

@@ -966,7 +966,7 @@
                             <p class="flex flex-wrap items-baseline gap-x-3 gap-y-0.5">
                               <span class="status-label status-failed font-mono text-[11px]" x-text="job.jiraKey || (job.freshTicketId ? '#' + job.freshTicketId : job.id)"></span>
                               <span class="font-mono text-[11px] text-slate-400" x-text="job.type"></span>
-                              <span class="text-slate-400 tabular-nums" x-text="'Attempts ' + job.attempts + '/' + job.maxAttempts"></span>
+                              <span class="text-slate-400 tabular-nums" x-text="'Attempts ' + job.attempts + '/' + queueAttemptLimit(job)"></span>
                               <span class="text-slate-400 tabular-nums" x-text="queueDate(job.updatedAt)"></span>
                             </p>
                             <details x-show="job.lastError" class="text-slate-300">
@@ -1055,7 +1055,7 @@
                             <p class="flex flex-wrap items-baseline gap-x-3 gap-y-0.5">
                               <span class="status-label status-failed font-mono text-[11px]" x-text="job.jiraKey || (job.freshTicketId ? '#' + job.freshTicketId : job.id)"></span>
                               <span class="font-mono text-[11px] text-slate-400" x-text="job.type"></span>
-                              <span class="text-slate-400 tabular-nums" x-text="'Attempts ' + job.attempts + '/' + job.maxAttempts"></span>
+                              <span class="text-slate-400 tabular-nums" x-text="'Attempts ' + job.attempts + '/' + queueAttemptLimit(job)"></span>
                               <span class="text-slate-400 tabular-nums" x-text="queueDate(job.updatedAt)"></span>
                             </p>
                             <details x-show="job.lastError" class="text-slate-300">
@@ -1200,7 +1200,7 @@
                       <a x-show="!!inboxJobUrl(job)" :href="inboxJobUrl(job)" target="_blank" rel="noopener noreferrer" class="status-label status-failed font-mono text-[11px] underline decoration-slate-600 underline-offset-2" x-text="inboxJobLabel(job)"></a>
                       <span x-show="job.integrationId" class="text-slate-400" x-text="job.integrationName || 'Rule no longer exists'"></span>
                       <span class="font-mono text-[11px] text-slate-400" x-text="job.type"></span>
-                      <span class="text-slate-400 tabular-nums" x-text="'Attempts ' + job.attempts + '/' + job.maxAttempts"></span>
+                      <span class="text-slate-400 tabular-nums" x-text="'Attempts ' + job.attempts + '/' + queueAttemptLimit(job)"></span>
                       <span class="text-slate-400 tabular-nums" x-text="queueDate(job.updatedAt)"></span>
                     </p>
                     <details x-show="job.lastError" class="text-slate-300">
@@ -1697,7 +1697,7 @@
             <span><i class="icon-triangle-alert mr-2" aria-hidden="true"></i>The queue could not be loaded.</span>
             <button type="button" @click="fetchQueue()" class="font-medium underline hover:text-rose-200 cursor-pointer">Retry</button>
           </div>
-          <div x-show="!queueError" class="overflow-x-auto custom-scrollbar rounded-md border border-slate-800" tabindex="0" role="region" aria-label="Queue jobs" :aria-busy="queueLoading ? 'true' : 'false'">
+          <div x-show="!queueError" class="relative overflow-x-auto custom-scrollbar rounded-md border border-slate-800" tabindex="0" role="region" aria-label="Queue jobs" :aria-busy="queueLoading ? 'true' : 'false'">
             <table class="w-full text-left text-xs border-collapse transition-opacity" :class="queueLoading ? 'opacity-50' : ''">
               <thead>
                 <tr class="text-slate-400 border-b border-slate-800">
@@ -6615,7 +6615,7 @@
         </button>
       </div>
 
-      <div class="p-5 overflow-y-auto flex-1 space-y-4 custom-scrollbar">
+      <div class="relative p-5 overflow-y-auto flex-1 space-y-4 custom-scrollbar">
         <form @submit.prevent="runPreview()" class="flex flex-wrap items-end gap-3">
           <div x-show="previewBidirectional">
             <label for="preview-source" class="block text-xs font-medium text-slate-300 mb-1.5">Source</label>
@@ -6723,7 +6723,7 @@
         </button>
       </div>
 
-      <div class="p-5 overflow-y-auto flex-1 space-y-4 custom-scrollbar">
+      <div class="relative p-5 overflow-y-auto flex-1 space-y-4 custom-scrollbar">
         <form @submit.prevent="runRoutingCheck()" class="flex flex-wrap items-end gap-3">
           <div class="flex-1 min-w-[12rem]">
             <label for="routing-connection" class="block text-xs font-medium text-slate-300 mb-1.5">Connection</label>
@@ -7335,7 +7335,7 @@
         </button>
       </div>
 
-      <div class="p-5 overflow-y-auto flex-1 space-y-3 custom-scrollbar" aria-live="polite">
+      <div class="relative p-5 overflow-y-auto flex-1 space-y-3 custom-scrollbar" aria-live="polite">
         <p x-show="ruleHistoryLoading && !ruleHistoryRevisions.length" role="status" class="text-xs text-slate-500">Loading the history…</p>
         <p x-show="ruleHistoryError" role="alert" class="text-xs text-rose-400" x-text="ruleHistoryError"></p>
         <p x-show="!ruleHistoryLoading && !ruleHistoryError && !ruleHistoryRevisions.length" class="text-xs text-slate-500">No versions recorded for this rule yet</p>

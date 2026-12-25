@@ -403,7 +403,7 @@ test('GET /api/inbox/job-groups/:groupId answers one page of a group, filtered b
     assert.deepEqual(ok.json().group, groups.find((group: any) => group.id === jira));
     assert.deepEqual(ok.json().jobs.map((job: any) => job.id).sort(), ['sd10', 'sd9']);
     assert.deepEqual(Object.keys(ok.json().jobs[0]).sort(), ['attempts', 'direction', 'freshTicketId', 'freshUrl', 'id', 'integrationId', 'integrationName', 'jiraKey',
-      'jiraUrl', 'lastError', 'maxAttempts', 'note', 'retryable', 'type', 'updatedAt']);
+      'jiraUrl', 'lastError', 'maxAttempts', 'note', 'retryBudget', 'retryable', 'type', 'updatedAt']);
 
     const ids = async (url: string) => (await f.get(url)).json().jobs.map((job: any) => job.id);
     // Jira keys match case-insensitively and exactly; ticket ids with or without '#'.

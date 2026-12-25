@@ -1780,6 +1780,24 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
   the region must be inside the dialog.
 - **Check:** `src/tests/browser/dashboardSmoke.test.ts` (an error toast of the open rule editor is the element at its
   own centre, not covered by the editor's backdrop).
+- **Rule:** a copy button goes through `copyToClipboard` (`src/web/parts/toasts.ts`), and code that shows its own
+  result through `writeClipboard` (`src/web/clipboard.ts`), never through `navigator.clipboard` directly. The field it
+  copies from on plain HTTP is added inside the topmost modal dialog.
+- **Why:** a browser gives `navigator.clipboard` only to a secure context, which a dashboard opened as
+  `http://<host>:3000` is not (`localhost` is, so it works on a developer's machine). There the buttons threw a
+  `TypeError` without a word to the operator. Outside an open modal dialog everything is inert, so a field in `<body>`
+  cannot be selected. A clipboard that exists and refuses is reported, not worked around.
+- **Check:** `src/tests/dashboardClipboard.test.ts`, `src/tests/browser/dashboardSmoke.test.ts` (a copy in the
+  migration details without `navigator.clipboard`).
+- **Rule:** a scroll box (`overflow-x-auto`, `overflow-y-auto`) is `relative` when it holds `sr-only` or other
+  absolutely positioned content beyond its first screen: a hidden header right of the first column, a hidden word or
+  table caption down a dialog's body. A positioned element between the two (a `sticky` header) does the same.
+- **Why:** `sr-only` is `position: absolute`, and a scroll box clips only what is positioned inside it. The hidden
+  "Actions" header of the Queue's **Failed** view stayed at the table's full width and made the whole page scroll
+  sideways, although the table scrolled in its own box; the hidden words of **Check a record** and the captions of
+  **History** gave the whole dialog an empty scroll range below its end.
+- **Check:** `src/tests/browser/dashboardSmoke.test.ts` (the **Failed** view at 1280, 768 and 390 px, the record check),
+  `src/tests/dashboardBindings.test.ts` (the scrolling body of every dialog but the rule editor).
 - **Rule:** the rule editor closes only through `requestCloseWizard(after?)`: the backdrop, the X button, Cancel,
   "Open connections" (which switches tab in `after`) and Esc (`@cancel.prevent`). Only a successful save sets
   `wizardOpen` false directly (and clears `wizardBaseline`). The baseline is `wizardSnapshot()`, taken at the end of
@@ -4911,5 +4929,4 @@ docs/database.md (the trace file); behaviour: docs/sync-engine.md (Debug traces)
   - A failed run of **Reconcile links** reads `UNKNOWN` without a hint: its text starts with the record
     (`linkReconciler.ts`), while `errorCategoryOf` and `errorHint` read the start of the text (§29).
   - An Inbox **By cause** group row has no button; the jobs it lists have one.
-  - On plain HTTP the browser has no clipboard: the dialog selects the text for a manual copy.
 - **Check:** `src/tests/dashboardDiagnosticSummary.test.ts` and `src/tests/browser/dashboardSmoke.test.ts`.

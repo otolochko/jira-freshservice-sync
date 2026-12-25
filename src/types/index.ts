@@ -1372,6 +1372,8 @@ export interface InboxJob {
   type: string;
   attempts: number;
   maxAttempts: number;
+  /** The attempt limit of its retries (12 for outages and authentication errors), null when it never retried; it replaces maxAttempts once set. */
+  retryBudget: number | null;
   /** Redacted. */
   lastError: string | null;
   /** SQLite UTC text (`YYYY-MM-DD HH:MM:SS`). */
