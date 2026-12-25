@@ -782,15 +782,15 @@ test('the rules group names a rule whose configuration cannot be read and sends 
 
   for (const enabled of [true, false]) {
     assert.deepEqual(render({ integrationId: 'bad', integrationName: 'Bad', enabled, missing: [], waitingJobs: 2, invalid: true }), {
-      texts: ['Bad', 'Configuration cannot be read · polling and sync skip it', 'Open sync rules'],
+      texts: ['Bad', 'Configuration cannot be read · polling and sync skip it', 'Copy diagnostic summary', 'Open sync rules'],
       status: ['status-failed'],
-      clicks: ['openInboxRule(rule.integrationId)'],
+      clicks: ["openDiagnostic('rule', rule)", 'openInboxRule(rule.integrationId)'],
     }, 'enabled: ' + enabled);
   }
   assert.deepEqual(render({ integrationId: 'i1', integrationName: 'Rule', enabled: true, missing: ['jira'], waitingJobs: 1 }), {
-    texts: ['Rule', 'No Jira connection', '· Enabled: nothing is polled', '· 1 queued job waits for a connection', 'Edit rule'],
+    texts: ['Rule', 'No Jira connection', '· Enabled: nothing is polled', '· 1 queued job waits for a connection', 'Copy diagnostic summary', 'Edit rule'],
     status: ['status-failed'],
-    clicks: ['openInboxRule(rule.integrationId)'],
+    clicks: ["openDiagnostic('rule', rule)", 'openInboxRule(rule.integrationId)'],
   });
   assert.deepEqual(render({ integrationId: 'i2', integrationName: 'Draft', enabled: false, missing: ['jira', 'fresh'], waitingJobs: 2 }).status, ['status-skipped']);
 
@@ -842,14 +842,15 @@ test('an unreadable alert destinations item in the Service group opens the Notif
 
   const message = 'Alert destinations cannot be read, so no failure alert is sent: SETTINGS_ENCRYPTION_KEY is required to read stored credentials; start the service with the key they were saved with, or discard them on the Notifications tab';
   const alerts = { kind: 'ALERTS_UNREADABLE', severity: 'error', message };
-  assert.deepEqual(render(alerts), { texts: [message], status: ['status-failed'], buttons: [{ text: 'Open notifications', click: "openInboxTab('alerts')" }] });
+  const summary = { text: 'Copy diagnostic summary', click: "openDiagnostic('system', item)" };
+  assert.deepEqual(render(alerts), { texts: [message], status: ['status-failed'], buttons: [summary, { text: 'Open notifications', click: "openInboxTab('alerts')" }] });
   // The other Service items keep their own actions and never offer the Notifications tab.
-  assert.deepEqual(render({ kind: 'QUEUE_STALE', severity: 'warning', message: 'Waiting' }).buttons.map(b => b.text), ['Open queue']);
-  assert.deepEqual(render({ kind: 'BACKUP_FAILED', severity: 'error', message: 'Failed' }).buttons.map(b => b.text), ['Back up now', 'Backup settings']);
-  assert.deepEqual(render({ kind: 'ENCRYPTION_KEY_MISSING', severity: 'warning', message: 'No key' }).buttons, []);
+  assert.deepEqual(render({ kind: 'QUEUE_STALE', severity: 'warning', message: 'Waiting' }).buttons.map(b => b.text), [summary.text, 'Open queue']);
+  assert.deepEqual(render({ kind: 'BACKUP_FAILED', severity: 'error', message: 'Failed' }).buttons.map(b => b.text), [summary.text, 'Back up now', 'Backup settings']);
+  assert.deepEqual(render({ kind: 'ENCRYPTION_KEY_MISSING', severity: 'warning', message: 'No key' }).buttons, [summary]);
 
   d.app.tab = 'inbox';
-  run(render(alerts).buttons[0].click, alerts);
+  run(render(alerts).buttons[1].click, alerts);
   assert.equal(d.app.tab, 'alerts');
 });
 

@@ -239,11 +239,12 @@ function queueListRow(row: any, holds?: QueueRowHolds): QueueListRow {
     payload.integrationId, payload.direction].filter(part => typeof part === 'string' || typeof part === 'number').join(' ');
   return { id: row.id, type: row.type, status: row.status, attempts: row.attempts, maxAttempts: row.max_attempts,
     lastError: row.last_error, scheduledAt: row.scheduled_at, createdAt: row.created_at, updatedAt: row.updated_at, entity,
-    // The record the job is about, for display URLs; the API route returns only the integrationId (error hints).
+    // The rule, record and direction the job is about, for display URLs, error hints and the diagnostic summary.
     // A corrupt payload falls back to the column, which the hold flags read too.
     integrationId: typeof payload.integrationId === 'string' ? payload.integrationId : (row.integration_id ?? undefined),
     jiraKey: typeof payload.jiraKey === 'string' ? payload.jiraKey : undefined,
     freshTicketId: Number.isSafeInteger(Number(payload.freshTicketId)) && Number(payload.freshTicketId) > 0 ? Number(payload.freshTicketId) : undefined,
+    direction: typeof payload.direction === 'string' ? payload.direction : undefined,
     priority: row.priority, retryBudget: row.retry_budget ?? null, scheduledBy: row.scheduled_by ?? null, deferralReason: row.deferral_reason ?? null, deferredAt: row.deferred_at ?? null,
     ...(holds ? { holds } : {}) };
 }
@@ -271,6 +272,7 @@ export interface QueueListRow {
   integrationId?: string;
   jiraKey?: string;
   freshTicketId?: number;
+  direction?: string;
   priority: number;
   /** The attempt limit of the job's retries so far (`retry_budget`: 12 for outages and authentication errors); null before its first retry. */
   retryBudget: number | null;

@@ -140,10 +140,11 @@ test('other keys, key repeat, IME composition, Shift and Alt are ignored and kee
 });
 
 test('the palette is refused while another dialog is open, after a login redirect and while logging out', () => {
-  for (const blocker of ['wizardOpen', 'connectionModalOpen', 'fieldSettingsModalOpen', 'importModalOpen', 'previewModalOpen', 'routingModalOpen', 'migrationDetailsModalOpen', 'ruleHistory', 'ruleFolder', 'ruleOrganize', 'confirm', 'loggingOut']) {
+  for (const blocker of ['wizardOpen', 'connectionModalOpen', 'fieldSettingsModalOpen', 'importModalOpen', 'previewModalOpen', 'routingModalOpen', 'migrationDetailsModalOpen', 'ruleHistory', 'diagnostic', 'ruleFolder', 'ruleOrganize', 'confirm', 'loggingOut']) {
     const { app, palette, confirm, popover } = dashboard();
     if (blocker === 'confirm') confirm.open = true;
     else if (blocker === 'ruleHistory') app.$refs.ruleHistoryDialog = { open: true };
+    else if (blocker === 'diagnostic') app.$refs.diagnosticDialog = { open: true };
     else if (blocker === 'ruleFolder') app.$refs.ruleFolderDialog = { open: true };
     else if (blocker === 'ruleOrganize') app.$refs.ruleOrganizeDialog = { open: true };
     else app[blocker] = true;
@@ -605,7 +606,7 @@ test('Search opens the palette from the sidebar (and its rail) and the mobile he
 
 test('every dialog closes on a backdrop click; Manual sync keeps the backdrop and Esc from closing it during its request', () => {
   const dialogs = tags().filter(t => t.name === 'dialog');
-  assert.equal(dialogs.length, 14);
+  assert.equal(dialogs.length, 15);
   // The .self modifier: only a click on the dialog itself (its backdrop), never one inside the panel, runs the handler.
   for (const dialog of dialogs) {
     assert.match(dialog.attrs['@click.self'] ?? '', /\S/, dialog.attrs['x-ref']);

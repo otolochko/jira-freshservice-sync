@@ -331,12 +331,20 @@ test('GET /api/queue jobs carry record URLs', async t => {
   f.db.saveIntegration(rule('r1', { jiraConnectionId: 'jira-1', freshConnectionId: 'fresh-1' }));
   f.db.pushQueueJob({ id: 'j1', type: 'RESYNC_LINK', payload: { integrationId: 'r1', linkId: 'l', jiraKey: 'SD-5', freshTicketId: 42 }, maxAttempts: 1 });
   f.db.pushQueueJob({ id: 'j2', type: 'MANUAL_SYNC', payload: { jiraKey: 'SD-6' }, maxAttempts: 1 });
+  f.db.pushQueueJob({ id: 'j3', type: 'MANUAL_SYNC', payload: { integrationId: 'r1' }, maxAttempts: 1 });
+  f.db.pushQueueJob({ id: 'j4', type: 'POLL_SYNC', payload: { integrationId: 'r1', direction: 'FRESH_TO_JIRA', freshTicketId: 7 }, maxAttempts: 1 });
   const { jobs } = (await f.get('/api/queue?status=PENDING')).json();
   const by = Object.fromEntries(jobs.map((job: any) => [job.id, job]));
   assert.equal(by.j1.jiraUrl, 'https://test.atlassian.net/browse/SD-5');
   assert.match(by.j1.freshUrl, /42/);
   assert.deepEqual([by.j2.jiraUrl, by.j2.freshUrl], [null, null]);
-  // The rule id is returned (the Queue page's error hints open it); the payload and its record ids are not.
+  // The rule id is returned (the Queue page's error hints open it), with the direction and record ids the payload names
+  // (the diagnostic summary); the payload itself is not.
   assert.equal(by.j1.integrationId, 'r1');
-  assert.ok(!('integrationId' in by.j2) && !('jiraKey' in by.j1) && !('payload' in by.j1));
+  assert.ok(!('integrationId' in by.j2) && !('payload' in by.j1) && !('linkId' in by.j1));
+  const record = (id: string) => [by[id].direction, by[id].jiraKey, by[id].freshTicketId];
+  assert.deepEqual(record('j1'), [null, 'SD-5', 42]);
+  assert.deepEqual(record('j2'), [null, 'SD-6', null]);
+  assert.deepEqual(record('j3'), [null, null, null]);
+  assert.deepEqual(record('j4'), ['FRESH_TO_JIRA', null, 7]);
 });

@@ -394,6 +394,47 @@ test('dashboard smoke without a token (ALLOW_INSECURE_LOCAL) over the seeded dat
     await jobs.getByText('SD-4', { exact: true }).filter({ visible: true }).first().waitFor();
   });
 
+  await smoke.step(t, 'Inbox: the diagnostic summary of a failed job is copied as shown, or selected when the clipboard refuses or by hand', async () => {
+    const jobs = main.locator('section[aria-labelledby="inbox-jobs-heading"]');
+    const dialog = d.dialog('diagnostic-dialog');
+    await smoke.context.grantPermissions(['clipboard-read', 'clipboard-write'], { origin: smoke.base });
+    try {
+      await jobs.getByRole('button', { name: exactName('Copy diagnostic summary') }).click();
+      await expectOpen(dialog, 'diagnostic summary');
+      const text = dialog.getByRole('textbox', { name: 'Diagnostic summary text' });
+      await until(async () => (await text.inputValue()).includes('Sync Hub diagnostic summary'), 'the summary');
+      const shown = await text.inputValue();
+      assert.doesNotMatch(shown, /smoke|SD-\d|Service desk|from Freshservice|\.invalid/i, 'no seeded name, record key or error text');
+      assert.ok(await text.evaluate(el => el === el.ownerDocument.activeElement), 'the text has the focus');
+
+      const copy = dialog.getByRole('button', { name: exactName('Copy') });
+      await copy.click();
+      await dialog.getByRole('status').filter({ hasText: 'Copied' }).waitFor();
+      assert.equal(await page.evaluate('navigator.clipboard.readText()'), shown);
+
+      await page.evaluate(`navigator.clipboard.writeText = () => Promise.reject(new Error('refused'))`);
+      try {
+        await copy.click();
+        await dialog.getByRole('alert').filter({ hasText: 'The browser did not allow copying' }).waitFor();
+        assert.deepEqual(await text.evaluate((el: any) => [el === el.ownerDocument.activeElement, el.selectionStart, el.selectionEnd]),
+          [true, 0, shown.length], 'the whole text is selected');
+      } finally {
+        await page.evaluate('delete navigator.clipboard.writeText');
+      }
+      // Selecting by hand: a drag that starts in the text and ends on the backdrop is not a backdrop click.
+      const box = (await text.boundingBox())!;
+      await page.mouse.move(box.x + 20, box.y + 20);
+      await page.mouse.down();
+      await page.mouse.move(box.x + box.width + 150, box.y + box.height - 20, { steps: 4 });
+      await page.mouse.up();
+      await expectOpen(dialog, 'diagnostic summary after a drag out of its text');
+      await page.mouse.click(4, 4);
+      await expectClosed(dialog, 'diagnostic summary (backdrop)');
+    } finally {
+      await smoke.context.clearPermissions();
+    }
+  });
+
   await smoke.step(t, 'the rule editor: every stage of an existing and a new rule, field settings, and questions and errors above it', async () => {
     const wizard = d.dialog('wizard-dialog');
     const stages = wizard.getByRole('button', { name: /^\d+\.\s/ });

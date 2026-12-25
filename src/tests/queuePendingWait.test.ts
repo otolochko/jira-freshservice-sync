@@ -432,6 +432,7 @@ test('JFSHD-175 a job whose payload cannot be parsed is explained from its rule 
     const listed = await f.pending();
     const wk = listed.byId.get('bad-wk')!;
     assert.deepEqual([wk.integrationId, wk.rule], ['wk', { name: 'Rule wk', enabled: true, unreadable: false }]);
+    assert.deepEqual([wk.direction, wk.jiraKey, wk.freshTicketId], [null, null, null]);
     assert.deepEqual(waitOf(wk).holds.map(h => [h.kind, h.until]), [['SCHEDULE', '2026-12-21T00:00:00.000Z']]);
     assert.match(waitOf(wk).holds[0]!.detail!, /^Weekend execution disabled/);
     assert.equal(waitOf(wk).notBefore, '2026-12-21T00:00:00.000Z', 'a known end, not "not known"');
@@ -574,8 +575,9 @@ test('JFSHD-175 the listing returns names and states, never the payload, redacts
     const listed = await f.pending();
     for (const job of listed.jobs) {
       assert.equal('payload' in job, false, job.id);
-      assert.equal('jiraKey' in job, false, job.id);
-      assert.equal('freshTicketId' in job, false, job.id);
+      // The record the payload names (each inserted job's key is its id), for the diagnostic summary.
+      assert.deepEqual([job.direction, job.jiraKey, job.freshTicketId],
+        [job.type === 'MANUAL_SYNC' ? null : 'JIRA_TO_FRESH', job.id, null], job.id);
     }
     assert.doesNotMatch(JSON.stringify(listed.jobs), /SECRET|secret\.example|acme\.atlassian|abc123/);
     const job = (id: string) => listed.byId.get(id)!;

@@ -357,5 +357,5 @@ test('the rule row has Check settings, and the Inbox section follows the blocked
   const inside = all.filter(t => t.inside.includes('inbox-metadata-heading'));
   assert.ok(inside.some(t => t.attrs['x-show'] === "inbox.unavailable.includes('metadata')"));
   assert.deepEqual(inside.filter(t => t.name === 'button').map(t => t.attrs['@click']),
-    ['openInboxMetadataCheck(item.integrationId)', 'openMetadataStage(item.integrationId, item.findings[0].stage)']);
+    ["openDiagnostic('metadata', item)", 'openInboxMetadataCheck(item.integrationId)', 'openMetadataStage(item.integrationId, item.findings[0].stage)']);
 });
