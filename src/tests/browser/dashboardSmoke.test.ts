@@ -142,6 +142,23 @@ test('dashboard smoke without a token (ALLOW_INSECURE_LOCAL) over the seeded dat
     await row.getByText('Not known').waitFor();
   });
 
+  await smoke.step(t, 'the failed jobs of the Queue scroll inside their table, not the page, and show the attempt limit used', async () => {
+    const statuses = main.getByRole('group', { name: 'Job status' });
+    try {
+      for (const width of [1280, 768, 390]) {
+        await page.setViewportSize({ width, height: 900 });
+        if (width === 1280) await statuses.getByRole('button', { name: /^Failed/ }).click();
+        const row = main.locator('#queue-page tbody tr').filter({ hasText: 'SD-4' });
+        await row.getByText('12/12', { exact: true }).waitFor();
+        const overflow = await page.locator('html').evaluate(html => html.scrollWidth - html.clientWidth);
+        assert.equal(overflow, 0, `the page does not scroll sideways at ${width} px`);
+      }
+    } finally {
+      await page.setViewportSize({ width: 1280, height: 900 });
+      await statuses.getByRole('button', { name: /^Pending/ }).click();
+    }
+  });
+
   await smoke.step(t, 'every tab opens from the collapsed rail', async () => {
     await d.sidebar.getByRole('button', { name: 'Collapse sidebar' }).click();
     await d.sidebar.getByRole('button', { name: 'Expand sidebar' }).waitFor();
@@ -392,6 +409,36 @@ test('dashboard smoke without a token (ALLOW_INSECURE_LOCAL) over the seeded dat
     await jobs.getByRole('button', { name: exactName('Show jobs') }).waitFor();
     await jobs.getByRole('button', { name: exactName('List') }).click();
     await jobs.getByText('SD-4', { exact: true }).filter({ visible: true }).first().waitFor();
+    await jobs.getByText('Attempts 12/12', { exact: true }).filter({ visible: true }).waitFor();
+  });
+
+  await smoke.step(t, 'a copy button inside a dialog works without navigator.clipboard, as on plain HTTP', async () => {
+    const dialog = d.dialog('migration-details-dialog');
+    await smoke.context.grantPermissions(['clipboard-read', 'clipboard-write'], { origin: smoke.base });
+    try {
+      await d.gotoTab('Bulk migration');
+      await main.getByRole('button', { name: exactName('Details') }).first().click();
+      await expectOpen(dialog, 'migration details');
+      await page.evaluate(`Object.defineProperty(navigator, 'clipboard', { value: undefined, configurable: true })`);
+      const copy = dialog.getByRole('button', { name: 'Copy Query' });
+      const toast = dialog.getByRole('status').filter({ hasText: 'Query copied!' });
+      try {
+        await copy.click();
+        await toast.waitFor();
+      } finally {
+        await page.evaluate('delete navigator.clipboard');
+      }
+      assert.equal(await page.evaluate('navigator.clipboard.readText()'), 'project = SD');
+      assert.ok(await copy.evaluate(el => el === el.ownerDocument.activeElement), 'the button keeps the focus');
+      // The next dialog has a status of its own.
+      await toast.getByRole('button', { name: 'Dismiss' }).click();
+      await toast.waitFor({ state: 'detached' });
+      await dialog.getByRole('button', { name: 'Close dialog' }).first().click();
+      await expectClosed(dialog, 'migration details');
+    } finally {
+      await smoke.context.clearPermissions();
+      await d.gotoTab('Inbox');
+    }
   });
 
   await smoke.step(t, 'Inbox: the diagnostic summary of a failed job is copied as shown, or selected when the clipboard refuses or by hand', async () => {
@@ -799,6 +846,7 @@ test('dashboard smoke without a token (ALLOW_INSECURE_LOCAL) over the seeded dat
       assert.ok(box.x >= 0 && box.x + box.width <= 390, 'the record check fits the screen');
       const overflow = await check.evaluate(el => Math.max(...[el, ...Array.from(el.querySelectorAll('div'))].map(node => node.scrollWidth - node.clientWidth)));
       assert.ok(overflow <= 1, `the record check scrolls sideways by ${overflow}px at 390 px`);
+      assert.equal(await check.evaluate(el => el.scrollHeight - el.clientHeight), 0, 'only the body of the record check scrolls, not the dialog');
     };
     await smoke.context.route(answer, override);
     try {

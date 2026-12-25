@@ -879,7 +879,7 @@ const cause = (over: Record<string, unknown> = {}) => ({
 });
 const jobGroups = (items: unknown[], over: Record<string, unknown> = {}) => ({ total: items.length, jobs: 344, limit: 50, offset: 0, items, ...over });
 const failedJob = (id: string, over: Record<string, unknown> = {}) => ({
-  id, type: 'SYNC_ISSUE', attempts: 3, maxAttempts: 3, lastError: 'boom', updatedAt: '2026-11-30 09:00:00', integrationId: 'i1', integrationName: 'Rule',
+  id, type: 'SYNC_ISSUE', attempts: 3, maxAttempts: 3, retryBudget: null, lastError: 'boom', updatedAt: '2026-11-30 09:00:00', integrationId: 'i1', integrationName: 'Rule',
   direction: 'JIRA_TO_FRESH', jiraKey: 'SD-1', freshTicketId: null, jiraUrl: null, freshUrl: null, retryable: true, note: null, ...over,
 });
 const groupPage = (over: Record<string, unknown> = {}) => ({
@@ -894,6 +894,14 @@ function groupsDashboard(reply: (url: string) => unknown, view: 'list' | 'groups
   d.app.tab = 'inbox';
   return { ...d, urls };
 }
+
+test('attempts are shown against the limit the retries used: 12 for an outage, never "12/5"', () => {
+  const { app } = dashboard();
+  assert.equal(app.queueAttemptLimit(failedJob('outage', { attempts: 12, maxAttempts: 5, retryBudget: 12 })), 12);
+  assert.equal(app.queueAttemptLimit(failedJob('first', { attempts: 1, maxAttempts: 5 })), 5);
+  assert.equal(html.split(`x-text="'Attempts ' + job.attempts + '/' + queueAttemptLimit(job)"`).length - 1, 3, 'creations, pairs and standalone jobs');
+  assert.doesNotMatch(html, /job\.maxAttempts/);
+});
 
 test('the Failed jobs view is read from and written to syncHub.inboxJobsView; only "groups" selects the groups', async () => {
   for (const [stored, expected] of [[null, 'list'], ['', 'list'], ['list', 'list'], ['Groups', 'list'], ['groups', 'groups']] as const) {

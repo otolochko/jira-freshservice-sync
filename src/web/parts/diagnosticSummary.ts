@@ -1,4 +1,5 @@
 import type { App } from '../app.js';
+import { writeClipboard } from '../clipboard.js';
 import { createAliases, diagnosticSummary, type DiagnosticItems } from '../diagnosticSummary.js';
 import { connectionSite } from '../topology.js';
 
@@ -38,14 +39,10 @@ export function diagnosticSummaryPart() {
       if (dialog && !dialog.open) dialog.showModal();
     },
 
-    /** Copies the shown text. When the browser refuses, or has no clipboard (plain HTTP), selects it for a manual copy. */
+    /** Copies the shown text. When the browser refuses, selects it for a manual copy. */
     async copyDiagnostic(): Promise<void> {
       const text = this.diagnosticText;
-      let copied = false;
-      try {
-        await navigator.clipboard.writeText(text);
-        copied = true;
-      } catch (_e) { /* the dialog says so */ }
+      const copied = await writeClipboard(text, this.$refs?.diagnosticDialog);
       // Closed, or opened for another item meanwhile.
       if (this.diagnosticText !== text) return;
       this.diagnosticCopy = copied ? 'copied' : 'blocked';

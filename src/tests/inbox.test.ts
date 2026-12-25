@@ -329,6 +329,29 @@ test('a failed job counts once: under its pair or intent, otherwise as a standal
   db.close();
 });
 
+test('a failed job carries the attempt limit of its retries: in the list, under a pair and in a group of one cause', () => {
+  const db = setup();
+  addLink(db, 'review', 'SD-1', 1, { creationRecoveryNeedsReview: true });
+  const fail = (id: string, jiraKey: string, retryBudget?: number) => {
+    db.pushQueueJob({ id, type: 'POLL_SYNC', payload: { integrationId: 'r1', direction: 'JIRA_TO_FRESH', jiraKey }, maxAttempts: 5 });
+    raw(db).prepare('UPDATE queue_jobs SET dedup_key = ? WHERE id = ?').run(pollJobKey('r1', 'JIRA_TO_FRESH', jiraKey), id);
+    // As the worker does: every retry stores its limit, and the last failure keeps it.
+    if (retryBudget) db.failJob(id, 'HTTP 503', 30, retryBudget);
+    db.failJob(id, 'HTTP 503');
+  };
+  fail('pair-outage', 'SD-1', 12);
+  fail('alone-outage', 'SD-2', 12);
+  fail('alone-first', 'SD-3');
+  const report = buildHealthReport(db, new BackupService(db), undefined, NOW);
+  const details = inboxDetailsWithJobGroups(db, report, NOW, FIRST_PAGE);
+  const limits = (jobs: Array<{ id: string; maxAttempts: number; retryBudget: number | null }>) =>
+    Object.fromEntries(jobs.map(job => [job.id, [job.maxAttempts, job.retryBudget]]));
+  assert.deepEqual(limits(inboxDetails(db, report, NOW).items.jobs), { 'alone-outage': [5, 12], 'alone-first': [5, null] });
+  assert.deepEqual(limits(details.items.links[0]!.jobs), { 'pair-outage': [5, 12] });
+  assert.deepEqual(limits(groupPage(db, groupItems(details)[0]!.id).jobs), { 'alone-outage': [5, 12], 'alone-first': [5, null] });
+  db.close();
+});
+
 test('retry is offered only for scheduled sync jobs of an existing rule whose pair is not in review or missing', () => {
   const db = setup();
   const poll = (id: string, direction: 'JIRA_TO_FRESH' | 'FRESH_TO_JIRA', entity: string | number, integrationId = 'r1') =>

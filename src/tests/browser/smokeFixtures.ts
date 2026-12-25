@@ -127,10 +127,10 @@ export function seedSmokeDatabase(dbPath: string, encryptionKey: string): void {
         action: 'UPDATE_TICKET', status, message: `Smoke log entry ${n}`, error: status === 'FAILED' ? 'HTTP 500 from Freshservice' : undefined });
     }
 
-    // One waiting job and one that used up its attempts (an Inbox item).
+    // One waiting job and one that used up the 12 attempts of an outage (an Inbox item).
     db.enqueuePollingEntities('rule-1', 'JIRA_TO_FRESH', ['SD-4', 'SD-5']);
     (db as unknown as { db: { prepare(sql: string): { run(): unknown } } }).db
-      .prepare(`UPDATE queue_jobs SET status = 'FAILED', attempts = 5, last_error = 'HTTP 500 from Freshservice'
+      .prepare(`UPDATE queue_jobs SET status = 'FAILED', attempts = 12, retry_budget = 12, last_error = 'HTTP 500 from Freshservice'
         WHERE json_extract(payload, '$.jiraKey') = 'SD-4'`).run();
 
     // An unlinked pair of rule-1 (both sides ignored) and the same ticket number ignored under rule-3.
