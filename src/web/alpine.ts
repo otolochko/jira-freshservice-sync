@@ -19,6 +19,8 @@ export interface DashboardRefs {
   ruleFolderDialog: HTMLDialogElement;
   ruleOrganizeDialog: HTMLDialogElement;
   topologyEdges: SVGSVGElement;
+  mappingDiagramEdges: SVGSVGElement;
+  mappingDiagramDetails: HTMLElement;
   rulesViewList: HTMLButtonElement;
   topologyDetails: HTMLElement;
   toastRegion: HTMLElement;

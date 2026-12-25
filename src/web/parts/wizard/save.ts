@@ -217,7 +217,8 @@ export function wizardSavePart(api: ApiClient) {
 
     /**
      * The message of a rejected save or draft preview: the server's error plus the details of a 400 by field (a draft
-     * preview names them under `rule.`, which is left out). Opens the stage the message names.
+     * preview names them under `rule.`, which is left out). Opens the stage the message names, as its table: the message
+     * names a row of it.
      */
     wizardRequestError(err: WizardRequestError, fallback: string): string {
       const details: string[] = [];
@@ -238,6 +239,7 @@ export function wizardSavePart(api: ApiClient) {
       }
       const baseMessage = err.error || fallback;
       const fullMessage = details.length ? `${baseMessage} (${details.join('; ')})` : baseMessage;
+      if (/(status|priority|field)Mappings|freshResolveFields|jiraTransitionFields|jiraTransitionPaths|freshClosedStatuses/.test(fullMessage)) this.wizardMappingView = 'table';
       if (/connection|slug|jiraProjectKey|jiraIssueType|freshDepartmentId|freshGroupId|freshCompanyId|freshProductId|freshWorkspaceId|tickets have no company or product|scheduleTimezone|workingDays|holidayDates|workingHours|organization|folder/i.test(fullMessage)) this.wizardTab = 'general';
       else if (/statusMappings|freshResolveFields|jiraTransitionFields|jiraTransitionPaths|freshClosedStatuses/.test(fullMessage)) this.wizardTab = 'statuses';
       else if (/priorityMappings/.test(fullMessage)) this.wizardTab = 'priorities';

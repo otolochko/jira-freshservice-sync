@@ -105,6 +105,10 @@ export function wizardEditorPart(api: ApiClient) {
       this.holidayDateInput = '';
       this.wizardChangeNote = '';
       this.wizardVisibilityOpen = false;
+      this.wizardMappingView = 'table';
+      this.wizardDiagramEvent = 'update';
+      this.wizardDiagramSelectedId = '';
+      this.wizardDiagramFocusId = '';
       this.loadWizardOrganization(null);
       this.scheduleClock = Date.now();
       this.appliedTemplateId = '';
@@ -354,6 +358,10 @@ export function wizardEditorPart(api: ApiClient) {
       this.holidayDateInput = '';
       this.wizardChangeNote = '';
       this.wizardVisibilityOpen = false;
+      this.wizardMappingView = 'table';
+      this.wizardDiagramEvent = 'update';
+      this.wizardDiagramSelectedId = '';
+      this.wizardDiagramFocusId = '';
       this.loadWizardOrganization(item.id);
       this.scheduleClock = Date.now();
       this.appliedTemplateId = '';

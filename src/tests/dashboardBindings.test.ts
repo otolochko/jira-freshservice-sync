@@ -396,8 +396,7 @@ test('hidden text in the scrolling body of a dialog is clipped by that body', ()
   let hidden = 0;
   const visit = (node: Node, dialog: string) => {
     if (node.name === 'dialog') dialog = node.attribs!.id;
-    // The rule editor's stages keep their few hidden texts within its first screen.
-    if (dialog && dialog !== 'wizard-dialog' && has(node, 'sr-only')) {
+    if (dialog && has(node, 'sr-only')) {
       hidden++;
       for (let up = node.parent; up && up.name !== 'dialog' && !has(up, 'relative', 'absolute', 'fixed', 'sticky'); up = up.parent) {
         if (has(up, 'overflow-y-auto', 'overflow-auto')) escaped.push(`${dialog}: ${up.attribs!.class}`);

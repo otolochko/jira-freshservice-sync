@@ -213,6 +213,9 @@ html.light {
 .topology-edge.is-selected { --edge: rgb(var(--fg)); }
 .topology-edge.is-selected .topology-edge-line { stroke-width: 2.5px; }
 .topology-edge.is-dimmed { opacity: 0.25; }
+/* Mapping diagram of the rule editor (src/web/mappingDiagram.ts): a dashed line has no row, a hollow arrowhead a row that is not used */
+.topology-edge.is-implied .topology-edge-line { stroke-dasharray: 4 4; }
+.topology-edge-arrow.is-unused { fill: rgb(var(--card)); stroke: var(--edge); stroke-width: 1.5px; }
 
 /* Run and log status: a coloured dot and a sentence-case label, no filled pill */
 .status-label { display: inline-flex; align-items: center; gap: 6px; color: rgb(var(--fg)); font-weight: 500; }

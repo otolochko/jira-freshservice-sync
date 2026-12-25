@@ -340,7 +340,7 @@ A field mapping is a labels ⟷ tags mapping when its `jiraField` is `labels` or
 
 ## 5. Status Mapping
 
-Status mapping is handled by [`resolveJiraStatusToFresh`](../src/services/sync/statusPriorityMapping.ts) and [`resolveFreshStatusToJira`](../src/services/sync/statusPriorityMapping.ts).
+Status mapping is handled by [`resolveJiraStatusToFresh`](../src/services/sync/statusPriorityMapping.ts) and [`resolveFreshStatusToJira`](../src/services/sync/statusPriorityMapping.ts). The decisions themselves, for statuses and priorities, are in [`statusPriorityRules.ts`](../src/services/sync/statusPriorityRules.ts), which the rule editor's mapping diagram also runs ([Project Pitfalls §55](project-pitfalls.md#55-the-mapping-diagram-asks-the-engines-own-decisions)).
 
 ```typescript
 export interface StatusMappingItem {
