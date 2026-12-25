@@ -243,6 +243,7 @@ export function wizardSavePart(api: ApiClient) {
       if (/connection|slug|jiraProjectKey|jiraIssueType|freshDepartmentId|freshGroupId|freshCompanyId|freshProductId|freshWorkspaceId|tickets have no company or product|scheduleTimezone|workingDays|holidayDates|workingHours|organization|folder/i.test(fullMessage)) this.wizardTab = 'general';
       else if (/statusMappings|freshResolveFields|jiraTransitionFields|jiraTransitionPaths|freshClosedStatuses/.test(fullMessage)) this.wizardTab = 'statuses';
       else if (/priorityMappings/.test(fullMessage)) this.wizardTab = 'priorities';
+      else if (/fieldMappings/.test(fullMessage)) this.wizardTab = 'fields';
       else if (/userSync|issueLinking|subtaskSync|jiraCustomFieldForTicketId|freshCustomFieldForIssueKey|titleTemplates|commentHeaderTemplates|labelTagFilter/.test(fullMessage)) this.wizardTab = 'features';
       return fullMessage;
     },

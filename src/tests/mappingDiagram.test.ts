@@ -678,6 +678,26 @@ test('a field keeps the name of the loaded list in every spelling a row can use'
   assert.equal(label('summary', 'custom_fields.status', 'fields:fresh:custom.status'), 'custom_fields.status');
 });
 
+test('a row that is not used still connects its two values: the line, the box and the details agree', () => {
+  // No built-in rule leads to code 6, so the second row is its only link.
+  const rows = [row('In Progress', 3), row('In Progress', 6), row('Done', 5)];
+  const diagram = build(valueInput({ name: '', kind: 'statuses', rows, direction: 'JIRA_TO_FRESH' }, 'update', true, 'statuses:fresh:6'));
+  assert.deepEqual(linesOf(diagram, 1), [['On create and update', 'In Progress', 'not used: row 1 comes first', 'Row 2', false]]);
+  const line = diagram.edges.find(edge => edge.jiraId === 'statuses:jira:in progress' && edge.freshId === 'statuses:fresh:6')!;
+  assert.deepEqual([line.toFresh, line.dimmed, line.selected], ['unused', false, false]);
+  assert.equal(nodeOf(diagram, 'statuses:jira:in progress').dimmed, false);
+  assert.ok(['statuses:jira:done', 'statuses:fresh:3', 'statuses:fresh:5'].every(id => nodeOf(diagram, id).dimmed), 'the values without a line to it');
+});
+
+test('only option rows with a value count as translating', () => {
+  const how = (...valueMapping: Array<{ from: string; to: string }>) =>
+    itemsOf(build(fieldInput({ name: '', rows: [mapping('customfield_1', 'cf_a', { valueMapping })] }, 'update', 'fields:jira:customfield_1')), 'update')[0].how;
+  assert.equal(how({ from: '', to: '' }, { from: ' ', to: '' }), '');
+  assert.equal(how({ from: 'A', to: 'B' }, { from: '', to: '' }), '1 option row translates the value');
+  // An option mapped to nothing does change the value: it empties the field.
+  assert.equal(how({ from: 'A', to: 'B' }, { from: 'C', to: '' }), '2 option rows translate the value');
+});
+
 test('the text for screen readers names the selection and the result of the chosen event', () => {
   const rows = [row('To Do', 2, { isCreationDefault: true }), row('In Review', 3)];
   const status = (event: Event, direction?: SyncDirection) => build(valueInput({ name: '', kind: 'statuses', rows, direction }, event, true, 'statuses:jira:in review')).status;

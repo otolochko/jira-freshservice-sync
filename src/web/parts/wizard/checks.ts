@@ -331,7 +331,7 @@ export function wizardChecksPart(api: ApiClient) {
      */
     focusWizardControl(stage: WizardStage, focusId: string): void {
       this.wizardTab = stage;
-      this.wizardMappingView = 'table';
+      if (this.wizardMappingStage) this.wizardMappingView = 'table';
       // x-show opens the stage in an animation frame, which can come after $nextTick; a hidden element takes no focus.
       void this.$nextTick(() => requestAnimationFrame(() => {
         const element = document.getElementById(focusId);

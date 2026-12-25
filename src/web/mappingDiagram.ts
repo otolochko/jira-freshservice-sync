@@ -295,7 +295,7 @@ function fieldExtras(mapping: FieldMapping, direction: Direction, event: Diagram
   // The node is the whole field, which is what Freshworks -> Jira writes; Jira -> Freshworks copies only the property.
   const property = direction === 'JIRA_TO_FRESH' && jiraField !== jiraTargetField(jiraField) ? `reads ${jiraField}` : '';
   const empty = event === 'create' ? mapping.defaultValueOnCreate ?? mapping.emptyFallback : mapping.emptyFallback;
-  const options = mapping.valueMapping?.length ?? 0;
+  const options = (mapping.valueMapping ?? []).filter(option => filled(option.from) || filled(option.to)).length;
   return [property, filled(empty) ? `an empty value becomes "${empty}"` : '', options ? `${options} option ${options === 1 ? 'row translates' : 'rows translate'} the value` : ''].filter(Boolean).join('; ');
 }
 
@@ -511,7 +511,8 @@ export function buildMappingDiagram(input: DiagramInput): MappingDiagram {
     };
   });
 
-  const lit = new Set([selectedId, ...edges.filter(edge => edge.selected).flatMap(edge => [edge.jiraId, edge.freshId])]);
+  // A row that is not used is a line too, and the details name it.
+  const lit = new Set([selectedId, ...edges.filter(edge => !edge.dimmed).flatMap(edge => [edge.jiraId, edge.freshId])]);
   const tabStop = [input.focusId, selectedId].find(id => id && boxes.has(id)) ?? board.nodes[0]?.id;
   const nodes = board.nodes.map((node): DiagramNode => {
     const detail = [node.detail, node.mapped ? '' : 'no row'].filter(Boolean).join(' · ');

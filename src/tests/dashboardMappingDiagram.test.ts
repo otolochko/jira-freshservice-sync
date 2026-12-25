@@ -212,8 +212,12 @@ test('a row button shows the row in the table and focuses it, the draft kept', a
 
 test('a warning, a refused save and opening another rule show the table again', async () => {
   const d = await openDiagram();
+  // A stage without a diagram leaves the choice alone: the user comes back to the diagram.
+  d.app.focusWizardControl('features', 'wizard-label-tag-filter-mode');
+  assert.deepEqual([d.app.wizardTab, d.app.wizardMappingView], ['features', 'diagram']);
   d.app.focusWizardControl('priorities', 'wizard-priority-row-0');
   assert.equal(d.app.wizardMappingView, 'table');
+  d.app.wizardTab = 'statuses';
 
   d.app.wizardMappingView = 'diagram';
   await d.app.saveWizardIntegration();
@@ -225,7 +229,8 @@ test('a warning, a refused save and opening another rule show the table again', 
   d.app.wizardRequestError({ error: 'Jira issue SD-999 was not found' }, 'Preview failed');
   assert.deepEqual([d.app.wizardTab, d.app.wizardMappingView], ['statuses', 'diagram']);
   d.app.wizardRequestError({ error: 'Invalid request body', details: { fields: { 'rule.fieldMappings.0.jiraField': ['Required'] } } }, 'Preview failed');
-  assert.equal(d.app.wizardMappingView, 'table');
+  assert.deepEqual([d.app.wizardTab, d.app.wizardMappingView], ['fields', 'table']);
+  d.app.wizardTab = 'statuses';
 
   d.app.wizardMappingView = 'diagram';
   d.app.wizardDiagramEvent = 'create';
