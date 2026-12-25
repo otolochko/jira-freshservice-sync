@@ -1082,6 +1082,12 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
   a Freshservice update, which the preview lists in `errors`, and leaves out an equal one (`changes: false`). A check
   that the handler or the client makes on a mapped value belongs in such a shared function, not inline.
   - **Check:** the ticket type test of `src/tests/rulePreview.test.ts` covers both platforms, linked and new.
+- **Rule (unset routing fields):** a stored rule reads as `null` for a department or group it does not set, a draft as
+  `undefined`, and the preview lists every value but `undefined`. A create row taken from the rule itself therefore
+  turns `null` into `undefined`, as `createTicket` leaves such a field out.
+  - **Why:** the preview of a create listed `department_id` and `group_id` as changes without a value for every saved
+    rule without them, on both products.
+  - **Check:** the test of the fields a rule does not set in `src/tests/rulePreview.test.ts`.
 - **Rule (JFSHD-168):** the routing check (`src/services/sync/routingCheck.ts`) calls the handlers' decisions:
   `jiraRoutingMismatch`, `freshRoutingMismatch`, `resolveActiveTriggerFilters` / `matchesTriggerFilters`,
   `matchesIssueJql`, `sameSiteSkipReason`, `isRecordIgnored` and `guardPendingCreationTarget`. A new reason for which a
