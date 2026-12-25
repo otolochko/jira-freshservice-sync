@@ -35,7 +35,7 @@ Before installing and deploying the sync hub, ensure your host environment satis
 
 | Requirement | Supported Version | Notes |
 | :--- | :--- | :--- |
-| **Node.js** | `>= 22.0.0 LTS` | `.nvmrc` pins `22.23.5`; Docker uses the exact `node:22.23.5-alpine` tag |
+| **Node.js** | `>= 22.0.0 LTS` | `.nvmrc` pins `22.24.0`; Docker uses the exact `node:22.24.0-alpine` tag |
 | **npm** | `>= 10.x` | Bundled with Node.js 22 |
 | **Native Build Tools** *(Local build only)* | `python3`, `make`, `g++` | Required by `better-sqlite3` to compile native C++ Node-API bindings on Linux/macOS |
 | **Docker** *(Container deployment)* | `>= 24.0.0` | With Docker Compose v2 (`docker compose`) |
@@ -158,11 +158,11 @@ In production mode (`NODE_ENV=production`), Fastify disables pretty-printing and
 The included `Dockerfile` uses a multi-stage Alpine build to minimize image size, harden security, and isolate build-time dependencies:
 
 ```dockerfile
-# Keep in sync with .nvmrc (22.23.5). Tag pinned; no digest pinned (not verified).
+# Keep in sync with .nvmrc (22.24.0). Tag pinned; no digest pinned (not verified).
 # Each build stage copies only its own inputs, so an edit reruns only the stages that read it:
 # package*.json -> deps (and everything); src/web -> css, web; public/** -> css;
 # src/types -> web, server; other server code and tsconfig*.json -> server; src/tests, docs -> nothing.
-FROM node:22.23.5-alpine AS deps
+FROM node:22.24.0-alpine AS deps
 
 WORKDIR /app
 
@@ -204,7 +204,7 @@ COPY src/cli ./src/cli
 RUN npx tsc -p tsconfig.build.json
 
 # Production runtime image
-FROM node:22.23.5-alpine AS runner
+FROM node:22.24.0-alpine AS runner
 
 WORKDIR /app
 ENV NODE_ENV=production
@@ -244,7 +244,7 @@ CMD ["node", "dist/server.js"]
 #### Key Highlights of the Container Architecture:
 - **Zero Native Build Tools in Runner**: `python3`, `make`, and `g++` are completely stripped from the final runtime image, drastically reducing the CVE attack surface.
 - **Non-Root Execution**: Runs under the unprivileged `node` user (UID 1000).
-- **Pinned Base Image**: Both `FROM node:…` lines (`deps` and `runner`; the other stages build on `deps`) use `node:22.23.5-alpine`, matching `.nvmrc`. Only the tag is pinned; no digest is pinned. Bump the tag and `.nvmrc` together.
+- **Pinned Base Image**: Both `FROM node:…` lines (`deps` and `runner`; the other stages build on `deps`) use `node:22.24.0-alpine`, matching `.nvmrc`. Only the tag is pinned; no digest is pinned. Bump the tag and `.nvmrc` together.
 - **Layer Caching**: Each build stage copies only its own inputs, so a rebuild reruns only the stages an edit touches: a server change recompiles only `dist`, a dashboard change in `src/web` rebuilds only the CSS and the browser bundles, a test or docs change rebuilds nothing, `npm ci` reruns only when `package.json` or `package-lock.json` changes, and the 70 MB `node_modules` layer is reused while the installed packages stay the same. The generated `public/tailwind.css` and `public/assets` are docker-ignored for the same reason. Nothing needs BuildKit: the legacy builder builds the same image, only sequentially. When a build gains an input (for example a new Tailwind `content` path or a new top-level folder under `src` for the server), add it to that stage's `COPY` lines ([Project Pitfalls §26](project-pitfalls.md)).
 - **Health Check**: The runner stage defines a `HEALTHCHECK` (busybox `wget` against `http://127.0.0.1:${PORT}/api/health`; every 30s, 5s timeout, 20s start period, 3 retries). `docker compose ps` shows `healthy`/`unhealthy`.
 - **Embedded Static Dashboard**: Front-end assets from `public/` are served directly by Fastify (`@fastify/static`), requiring no separate Nginx reverse proxy for static files.
