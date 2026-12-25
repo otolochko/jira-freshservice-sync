@@ -177,7 +177,14 @@ interface NodeDraft { id: string; side: DiagramSide; key: string; label: string;
 /** The nodes in the order they were added: those of the rows first, so the lines cross little. */
 class Board {
   readonly nodes: NodeDraft[] = [];
-  constructor(private readonly input: DiagramInput) {}
+  /** The names of the loaded lists by node key, so a field is found in every spelling a row can use (`cf_x`, `custom_fields.cf_x`). */
+  private readonly names: Record<DiagramSide, Map<string, string>>;
+
+  constructor(private readonly input: DiagramInput) {
+    const named = (side: DiagramSide, keyOf: (field: string) => string) =>
+      new Map([...input[side]].reverse().map(value => [(input.kind === 'fields' ? keyOf(value.key) : value.key).toLowerCase(), value.label]));
+    this.names = { jira: named('jira', jiraOwnerKey), fresh: named('fresh', freshTargetField) };
+  }
 
   add(side: DiagramSide, key: string, name: string, mapped = false): string {
     const { kind } = this.input;
@@ -187,11 +194,10 @@ class Board {
       known.mapped ||= mapped;
       return id;
     }
-    const list = this.input[side];
-    const entry = list.find(value => value.key.toLowerCase() === (kind === 'fields' ? name : key).toLowerCase());
-    const missing = kind !== 'fields' && list.length > 0 && !entry && !(side === 'fresh' && this.input.freshDefaults);
+    const label = this.names[side].get(key.toLowerCase());
+    const missing = kind !== 'fields' && this.names[side].size > 0 && label === undefined && !(side === 'fresh' && this.input.freshDefaults);
     const code = kind === 'fields' ? name : side === 'fresh' ? key : '';
-    this.nodes.push({ id, side, key, label: entry?.label ?? (side === 'fresh' && kind !== 'fields' ? `${kind === 'statuses' ? 'Status' : 'Priority'} ${key}` : name), detail: [code, missing ? 'not in the loaded list' : ''].filter(Boolean).join(' · '), mapped, unknown: missing && !mapped });
+    this.nodes.push({ id, side, key, label: label ?? (side === 'fresh' && kind !== 'fields' ? `${kind === 'statuses' ? 'Status' : 'Priority'} ${key}` : name), detail: [code, missing ? 'not in the loaded list' : ''].filter(Boolean).join(' · '), mapped, unknown: missing && !mapped });
     return id;
   }
 

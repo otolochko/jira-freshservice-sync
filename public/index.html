@@ -5925,6 +5925,7 @@
             <div>
               <h3 class="text-xs font-semibold text-slate-400" x-text="wizardDiagramTitle"></h3>
               <p class="text-[11px] text-slate-500" x-text="wizardMappingStage === 'fields' ? 'Pick a field on either side to see what the sync makes of it. Nothing is saved or sent.' : 'Pick a value on either side to see what the sync makes of it. Nothing is saved or sent.'"></p>
+              <p id="wizard-diagram-hidden-settings" x-show="wizardMappingStage === 'statuses'" class="text-[11px] text-slate-500">This stage has more settings in the Table view: Fields on resolve / close, Custom statuses counted as closed, Jira transition fields and Jira transition paths.</p>
             </div>
             <div class="flex items-center gap-2 text-xs font-medium self-start sm:self-auto">
               <span id="wizard-diagram-event-label" class="text-slate-400">Show for</span>

@@ -4961,6 +4961,10 @@ docs/database.md (the trace file); behaviour: docs/sync-engine.md (Debug traces)
   reads it; a new input goes into that object, or a change of it draws nothing.
 - **Why:** one selection read the getter about 20 times, and a build that looked the owner up per row and pair took
   seconds with a hundred field rows.
+- **Rule:** the diagram replaces the whole Table view of its stage. The Status matrix stage holds more than the matrix
+  there (`Fields on resolve / close` and the sections after it), so the diagram names those sections; a new section of
+  the stage is added to that text (`wizard-diagram-hidden-settings`).
+- **Why:** settings that vanish without a word look as if the rule does not have them.
 - **Rule:** for statuses and priorities the lines without a row appear only for the selected value, so the diagram stays
   readable; the built-in pairs of the field diagram are always drawn. Selecting never moves a node.
 - **Check:** `src/tests/mappingDiagram.test.ts` (parity with `ruleMapping.ts`, the field mappers and `previewRule`),

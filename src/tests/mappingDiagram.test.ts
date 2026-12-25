@@ -664,6 +664,20 @@ test('details of a field: competing rows, default pairs, defaults for an empty v
   assert.ok(of('fields:jira:status', 0).some((line: unknown[]) => line[2] === 'reads status.statusCategory.name' && line[3] === 'Row 4'));
 });
 
+test('a field keeps the name of the loaded list in every spelling a row can use', () => {
+  const label = (jiraField: string, freshField: string, id: string) => nodeOf(build({ ...fieldInput({ name: '', rows: [mapping(jiraField, freshField)] }, 'update'),
+    jira: [{ key: 'customfield_7', label: 'Site' }, { key: 'issuekey', label: 'Key' }, { key: 'summary', label: 'Summary' }],
+    fresh: [{ key: 'cf_site', label: 'Office' }, { key: 'subject', label: 'Subject' }, { key: 'group_id', label: 'Group' }, { key: 'status', label: 'Status' }] }), id).label;
+  for (const spelling of ['cf_site', 'custom_fields.cf_site']) assert.equal(label('customfield_7', spelling, 'fields:fresh:custom.cf_site'), 'Office', spelling);
+  assert.equal(label('fields.customfield_7', 'cf_site', 'fields:jira:customfield_7'), 'Site');
+  for (const spelling of ['key', 'issuekey', 'fields.issuekey']) assert.equal(label(spelling, 'cf_site', 'fields:jira:key'), 'Key', spelling);
+  assert.equal(label('title', 'title', 'fields:jira:summary'), 'Summary');
+  assert.equal(label('title', 'title', 'fields:fresh:subject'), 'Subject');
+  assert.equal(label('summary', 'groupid', 'fields:fresh:standard.group_id'), 'Group');
+  // A custom field called status is not the ticket status.
+  assert.equal(label('summary', 'custom_fields.status', 'fields:fresh:custom.status'), 'custom_fields.status');
+});
+
 test('the text for screen readers names the selection and the result of the chosen event', () => {
   const rows = [row('To Do', 2, { isCreationDefault: true }), row('In Review', 3)];
   const status = (event: Event, direction?: SyncDirection) => build(valueInput({ name: '', kind: 'statuses', rows, direction }, event, true, 'statuses:jira:in review')).status;

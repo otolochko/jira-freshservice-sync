@@ -287,3 +287,15 @@ test('the markup has one view switch and one diagram block without a form bindin
   assert.ok(start > 0 && block.includes('x-ref="mappingDiagramEdges"'));
   assert.doesNotMatch(block, /x-model|<input|<select|<textarea/);
 });
+
+test('the diagram of the statuses names the settings of the stage it hides', () => {
+  const stage = dashboardHtml.slice(dashboardHtml.indexOf(`<div x-show="wizardTab === 'statuses'"`), dashboardHtml.indexOf(`<div x-show="wizardTab === 'priorities'"`));
+  const headings = [...stage.matchAll(/<h3[^>]*>([^<]+)<\/h3>/g)].map(match => match[1].replace(/ \(.*\)$/, '').trim());
+  assert.equal(headings.shift(), 'Status mapping matrix', 'the part the diagram shows');
+  assert.ok(headings.length >= 4, headings.join(', '));
+  const hint = /<p id="wizard-diagram-hidden-settings" x-show="wizardMappingStage === 'statuses'"[^>]*>([^<]+)<\/p>/.exec(dashboardHtml)?.[1] ?? '';
+  for (const heading of headings) assert.ok(hint.includes(heading), `"${heading}" is named in: ${hint}`);
+  // The only settings of the other two stages are the rows, which the diagram shows.
+  const later = dashboardHtml.slice(dashboardHtml.indexOf(`<div x-show="wizardTab === 'priorities'"`), dashboardHtml.indexOf('<!-- End of the table view of steps 4-6 -->'));
+  assert.equal(later.match(/<h3/g)?.length, 2);
+});
