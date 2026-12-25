@@ -85,12 +85,12 @@ test('more tickets of one second than a page holds are read by page numbers, the
     { id: 254, at: group + 60_000 }, { id: 255, at: group + 61_000 }];
   const { client, requests } = freshdesk(rows);
   assert.deepEqual(unique(await list(client)), upTo(255));
-  // The second pass over the group brings nothing new, so the listing ends.
-  const pass = [1, 2, 3].map(page => [iso(group - 1000), page]);
-  assert.deepEqual(asked(requests), [[EPOCH, 1], ...pass, ...pass]);
+  // The group is read to its end and back to page 1; then only what was updated since the end was read is asked for.
+  const pages = [1, 2, 3, 2, 1].map(page => [iso(group - 1000), page]);
+  assert.deepEqual(asked(requests), [[EPOCH, 1], ...pages, [iso(group + 30_000), 1]]);
 });
 
-test('a ticket updated between the pages of one second moves the others one place up; the next pass reads the one that slipped', async () => {
+test('a ticket updated between the pages of one second moves the others one place up; the way back reads the one that slipped', async () => {
   const group = BASE + 100_000;
   for (const after of [5, 500]) {
     const rows: Row[] = [...Array.from({ length: 250 }, (_, i) => ({ id: i + 1, at: group })),
@@ -119,29 +119,47 @@ test('a ticket updated just now but still listed at its old place does not move 
   rows[99].updatedAt = NOW - 10_000; // the last ticket of the first page
   const { client, requests } = freshdesk(rows);
   assert.deepEqual(unique(await list(client)), upTo(250));
-  // The second page ends settled, so the listing moves on from there once a second pass brought nothing new.
-  assert.deepEqual(asked(requests), [[EPOCH, 1], [EPOCH, 2], [EPOCH, 1], [EPOCH, 2], [iso(BASE + 198_000), 1]]);
+  // The second page ends settled, so the listing moves on from there after the way back; then the short end once more.
+  assert.deepEqual(asked(requests), [[EPOCH, 1], [EPOCH, 2], [EPOCH, 1], [iso(BASE + 198_000), 1]]);
 });
 
 test('a full page of tickets all updated just now gives no point to move to, so the next page is asked for', async () => {
   const rows = Array.from({ length: 150 }, (_, i) => ({ id: i + 1, at: NOW - 30_000 + i }));
   const { client, requests } = freshdesk(rows);
   assert.deepEqual(unique(await list(client)), upTo(150));
-  assert.deepEqual(asked(requests), [[EPOCH, 1], [EPOCH, 2], [EPOCH, 1], [EPOCH, 2]]);
+  assert.deepEqual(asked(requests), [[EPOCH, 1], [EPOCH, 2], [EPOCH, 1], [iso(NOW - 61_000 + 149), 1], [iso(NOW - 61_000 + 149), 2], [iso(NOW - 61_000 + 149), 1]]);
 });
 
-test('an account where tickets are updated and created all the time still ends its listing', async () => {
-  const rows: Row[] = [...oneASecond(300), ...Array.from({ length: 150 }, (_, i) => ({ id: i + 301, at: NOW - 200_000 + i * 1000 }))];
+test('an account where tickets are updated and created all the time still ends its listing, with every ticket', async () => {
+  // Eight updates and one new ticket a second, two seconds a request: the clock moves on with every request.
+  const rows: Row[] = [...oneASecond(300), ...Array.from({ length: 1500 }, (_, i) => ({ id: i + 301, at: NOW - 300_000 + i * 200 }))];
   const { client, requests, before, update } = freshdesk(rows);
-  for (let request = 1; request < 200; request++) {
+  let clock = NOW;
+  let updated = 0;
+  for (let request = 1; request < 400; request++) {
     before.set(request, () => {
-      rows.push({ id: 1000 + request, at: NOW + request * 1000, createdAt: NOW + request * 1000 });
-      update(request, NOW + request * 1000);
+      for (let i = 0; i < 18; i++) {
+        const at = clock + i * 110;
+        if (i % 9 === 0) rows.push({ id: 10_000 + updated, at, createdAt: at });
+        else update(1 + (updated * 7) % 1800, at);
+        updated++;
+      }
+      clock += 2000;
     });
   }
+  const ids = new Set(await collect(listFreshTicketIds(client, '', { isFreshdesk: true, now: () => clock }, direct)));
+  assert.deepEqual(upTo(1800).filter(id => !ids.has(id)), []);
+  assert.ok(requests.length < 80, `${requests.length} requests`);
+});
+
+test('a bulk action over a group while it is read hides none of its tickets', async () => {
+  const group = BASE + 100_000;
+  const { client, before, update } = freshdesk(Array.from({ length: 550 }, (_, i) => ({ id: i + 1, at: group })));
+  // One update between two pages, then a hundred between two pages of the next reading: both move ticket 201 up.
+  before.set(4, () => update(1, NOW));
+  before.set(7, () => { for (let id = 2; id <= 101; id++) update(id, NOW + id); });
   const ids = new Set(await list(client));
-  assert.deepEqual(upTo(450).filter(id => !ids.has(id)), []);
-  assert.ok(requests.length < 15, `${requests.length} requests`);
+  assert.deepEqual(upTo(550).filter(id => !ids.has(id)), []);
 });
 
 test('a company migration asks Freshdesk for that company only and checks each ticket', async () => {

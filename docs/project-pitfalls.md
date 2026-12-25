@@ -938,21 +938,28 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
     (`issue: { key }`, `ticket: { id }`). The item list is the only checkpoint: a resume takes the `PENDING` rows and
     never a stored page token or page number. A listing that does not reach its end fails the task, and a resume lists
     again (`INSERT OR IGNORE`). A Freshdesk listing without a query or with only `company_id:N` walks `updated_since`
-    like polling (JFSHD-195), which also lifts the 30,000 ticket limit of page numbers. Within one update second it
-    needs page numbers, where an edit moves the other tickets one place up: such a group is read at least twice and
-    until a whole pass brings no ticket new to the listing (one created since the start does not count). The tickets of
-    the last five minutes, measured at each request, are read the same way and never walked ticket by ticket.
+    like polling (JFSHD-195), which also lifts the 30,000 ticket limit of page numbers. Within one update second, and
+    in the last five minutes, it needs page numbers. An update or a deletion moves the other tickets up, so such a group
+    is read to its end and then **back to page 1**: what slips up is on a page still to be read. What was updated
+    meanwhile is the next window, from 30 seconds before the newest time read, because an updated ticket can stay at its
+    old place for a moment. The listing ends when one page holds the whole window, or when a window is no shorter than
+    the one before and brings no ticket new to the listing (one created since the start does not count).
   - **Why:** a sync updates its records and moved them between the pages that were still to be read, a page token or
     number is worth nothing after a pause or a restart, and the objects of a search page could be minutes old. Keyset
-    listing is safe only because nothing is synced during it. A listing that counted every update as news, or that moved
-    on with each ticket that settled, never ended on an account with an update every two seconds.
+    listing is safe only because nothing is synced during it. Reading a group forwards until a pass
+    brings nothing new proves nothing: a ticket can slip up in every pass. Repeating a pass for every update, or moving
+    on with every ticket that settles, never ended on a busy account.
   - **Known remainders:** a rule disabled during a run turns the remaining records into `SKIPPED`. More than 30,000
     Freshdesk tickets updated within one second (or within the last five minutes) fail the
     listing. A connection moved in place to another site during a run is not noticed by that run (a resume checks the
     site). Listings by page number (Freshservice, Jira Data Center) can still miss a record that leaves the result
     while it is listed. A resume within seconds of a crash can fail the record whose Jira issue was just created
     (`Creation outcome unknown`, the search index lags, §7); retry-failed finds it. The Freshdesk listing was not
-    checked live (suspended sandbox).
+    checked live (suspended sandbox). It relies on Freshdesk keeping the order of tickets with the same update time from
+    one page to the next, and on a host clock less than five minutes ahead (else it can fail with `did not list the
+    tickets by update time` or skip tickets). It can still miss a ticket that is updated while it runs, when Freshdesk
+    answers from replicas with different lag or when the same tickets are updated many times a second; polling of the
+    enabled rule finds such a ticket by that update.
   - **Checked live on 2026-12-25 (Jira Cloud, Freshservice):** a page token of another JQL and an invalid one answer
     HTTP 400 `The provided next page token is invalid or expired`; both Freshservice listings (plain and filter) come
     newest first by creation time, so a later page number names other tickets once new ones exist. A process killed

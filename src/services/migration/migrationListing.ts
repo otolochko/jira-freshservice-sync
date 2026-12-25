@@ -10,6 +10,8 @@ const JIRA_PAGE_SIZE = 100;
 const MAX_FRESHDESK_PAGES = 300;
 const FRESHDESK_PAGE_SIZE = 100;
 const HISTORICAL_SINCE = '1970-01-01T00:00:00Z';
+/** How long an updated ticket may still be listed at its old place, for the windows that end a Freshdesk listing. */
+const LISTING_LAG_MS = 30_000;
 
 /** The default Freshworks query of a rule: its department or company; the other routing fields have no listing parameter and are checked per ticket. */
 export function defaultFreshFilter(integration: IntegrationRule): string {
@@ -109,56 +111,62 @@ async function* freshTicketsByPage(client: FreshClient, filter: string, workspac
 /**
  * Every Freshdesk ticket (of one company), oldest update first. Page numbers end at 300 (30,000 tickets), so after a full
  * page the next request asks for the tickets updated since the last one it read, one second back, as polling does (Project
- * Pitfalls §8); page numbers only within a group that gives no progress. A ticket updated meanwhile moves to the end and
- * is listed again; inside such a group it also moves the others one place up, so the group is read at least twice and
- * until a whole pass brings no ticket that is new to the listing. A ticket created since the start does not count: on a
- * busy account there is always one more. Safe only because nothing is synced until the listing ends: a sync updates its
- * ticket, and that would move whole pages.
+ * Pitfalls §8). A group that gives no progress (one update time, or the last minutes) is read by page numbers up to its
+ * end and then back to page 1: an update or a deletion only moves the other tickets up, so on the way back none can slip
+ * to a page that was already read. The tickets updated meanwhile are at the end of the listing; they are the next, much
+ * shorter window, until one answer holds all that is left or the window gets no shorter and brings nothing new.
+ *
+ * Safe only because nothing is synced until the listing ends: a sync updates its ticket.
  */
 async function* freshdeskTicketsByUpdate(client: FreshClient, filter: string, companyId: number | undefined, now: () => number, call: ListingCall): AsyncGenerator<string[]> {
   const startedAt = now();
   const listed = new Set<string>();
   let since = HISTORICAL_SINCE;
-  let page = 1;
-  let pass = 1; // over the tickets since `since`
-  let passHadNew = false;
-  for (;;) {
-    if (page > MAX_FRESHDESK_PAGES) {
-      throw new Error(`Freshdesk listing page limit reached: more than 30,000 tickets were updated at ${since}; narrow the migration with a created_at query`);
-    }
-    const [from, number] = [since, page];
-    const tickets = await call(() => client.getUpdatedTickets(from, number, { orderBy: 'updated_at', perPage: FRESHDESK_PAGE_SIZE, companyId }));
+  let hadNew: boolean; // in this window, not counting tickets created since the start
+  const read = async (page: number) => {
+    const from = since;
+    const tickets = await call(() => client.getUpdatedTickets(from, page, { orderBy: 'updated_at', perPage: FRESHDESK_PAGE_SIZE, companyId }));
     const inScope = ticketsInMigrationScope(filter, tickets);
     const ids = ticketIds(inScope);
-    yield ids;
     ids.forEach((id, index) => {
-      if (!listed.has(id) && !(Date.parse(inScope[index].created_at ?? '') >= startedAt)) passHadNew = true;
+      if (!listed.has(id) && !(Date.parse(inScope[index].created_at ?? '') >= startedAt)) hadNew = true;
       listed.add(id);
     });
-    const last = tickets.length < FRESHDESK_PAGE_SIZE;
-    // A ticket updated just now may be listed at its old place, so only settled ones show how far the listing is. A page
-    // that ends with an unsettled one is where the updates of the last minutes begin: they are read to their end by page
-    // numbers, because moving on ticket by ticket would never catch up with a busy account.
-    const settledBefore = now() - OVERLAP_MS;
-    const times = tickets.map(ticket => Date.parse(ticket.updated_at ?? ''));
-    const settled = times.filter(at => at < settledBefore);
-    if (!last && settled.some((at, index) => index > 0 && at < settled[index - 1])) throw new Error('Freshdesk did not list the tickets by update time');
-    const end = times[times.length - 1];
-    const next = end < settledBefore ? end - 1000 : NaN;
-    if (!last && !(next > Date.parse(since))) {
-      page++;
-      continue;
+    return { ids, times: tickets.map(ticket => Date.parse(ticket.updated_at ?? '')) };
+  };
+
+  let tailPages = 0; // pages of the last window that reached the end of the listing; 0 before the first one
+  for (;;) {
+    hadNew = false;
+    let newest = Date.parse(since);
+    let end = NaN;
+    let last = false;
+    let page = 0;
+    while (!last && !(end - 1000 > Date.parse(since))) {
+      if (++page > MAX_FRESHDESK_PAGES) {
+        throw new Error(`Freshdesk listing page limit reached: more than 30,000 tickets were updated at ${since}; narrow the migration with a created_at query`);
+      }
+      const { ids, times } = await read(page);
+      yield ids;
+      last = times.length < FRESHDESK_PAGE_SIZE;
+      for (const at of times) if (at > newest) newest = at;
+      if (last || tailPages) continue;
+      // A ticket updated just now may be listed at its old place, so only settled ones show how far the listing is.
+      const settledBefore = now() - OVERLAP_MS;
+      const settled = times.filter(at => at < settledBefore);
+      if (settled.some((at, index) => index > 0 && at < settled[index - 1])) throw new Error('Freshdesk did not list the tickets by update time');
+      const lastTime = times[times.length - 1];
+      if (lastTime < settledBefore) end = lastTime;
     }
-    if (page > 1 && (pass === 1 || passHadNew)) {
-      page = 1;
-      pass++;
-      passHadNew = false;
-      continue;
+    for (let back = page - 1; back > 0; back--) yield (await read(back)).ids;
+
+    if (last) {
+      if (page === 1) return;
+      // Many tickets of one time, or updates faster than they can be read: the window does not get shorter.
+      if (tailPages && page >= tailPages && !hadNew) return;
+      tailPages = page;
+      end = Math.max(newest - LISTING_LAG_MS, Date.parse(since) + 1000);
     }
-    if (last) return;
-    since = new Date(next).toISOString();
-    page = 1;
-    pass = 1;
-    passHadNew = false;
+    since = new Date(end - 1000).toISOString();
   }
 }
