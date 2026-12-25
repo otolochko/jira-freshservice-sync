@@ -152,9 +152,10 @@ async function previewJiraToFresh(db: AppDatabase, clients: IntegrationClients, 
     } catch (error) {
       result.errors.push(messageOf(error));
     }
+    // A stored rule holds null for a department or group it does not set; createTicket sends neither.
     const proposed = new Map<string, unknown>([
       ['subject', subject], ['description', description], ['status', mappedStatus], ['priority', mappedPriority],
-      ['responder_id', mappedResponderId], ['department_id', integration.freshDepartmentId], ['group_id', integration.freshGroupId],
+      ['responder_id', mappedResponderId], ['department_id', integration.freshDepartmentId ?? undefined], ['group_id', integration.freshGroupId ?? undefined],
       ['product_id', integration.freshProductId], ['workspace_id', integration.freshWorkspaceId],
       ['type', freshCreateTicketType(freshPlatform, integration.freshTicketType, mappedCustomFields.standard.type)]
     ]);

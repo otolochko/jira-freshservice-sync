@@ -2,7 +2,9 @@ import test, { type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import { AppDatabase } from '../db/database.js';
 import { previewRule } from '../services/sync/rulePreview.js';
+import { FreshClient } from '../services/freshservice/freshClient.js';
 import { addFreshConnection, addJiraConnection, saveConnectedIntegration } from './helpers/connections.js';
+import { freshdeskConversation, freshdeskTicket } from './helpers/freshResponses.js';
 import type { IntegrationRule } from '../types/index.js';
 
 /** Read-only rule preview: mapping output, scope/filter skips, link diffs, and proof that nothing is written. */
@@ -79,6 +81,12 @@ test('J->F create maps summary, status, priority and custom fields without writi
   assert.equal(field(result, 'custom_fields.cf_site').proposed, 'Kyiv');
   assert.equal(field(result, 'custom_fields.cf_jira_key').proposed, 'P-1');
   assert.ok(result.fields.every(x => x.changes && x.current === undefined));
+});
+
+test('J->F create lists no department, group, product or workspace the rule does not set', async t => {
+  const result = await fixture(t).run({ jiraKey: 'P-1' });
+  assert.equal(result.action, 'CREATE');
+  assert.deepEqual(result.fields.map(row => row.field), ['subject', 'description', 'status', 'priority']);
 });
 
 test('J->F create proposes the product of the rule and never its company, which Freshdesk takes from the requester (JFSHD-199)', async t => {
@@ -493,4 +501,138 @@ test('the preview reads and writes dates in the time zone of the Freshworks conn
   };
   assert.deepEqual((await rows('Europe/Copenhagen')).map(row => [row.proposed, row.changes]), [['2026-12-17', false], ['2026-12-16T23:00:00Z', false]]);
   assert.deepEqual((await rows()).map(row => [row.proposed, row.changes]), [['2026-12-16', true], ['2026-12-17', true]]);
+});
+
+/** The real FreshClient on a Freshdesk connection; only its HTTP client is replaced, so URLs, parameters and bare answers are read for real. */
+function freshdeskFixture(t: TestContext, ruleOver: Partial<IntegrationRule> = {},
+  remote: { issue?: any; ticket?: any; conversations?: any[]; agents?: Record<number, object>; contacts?: Record<number, object> } = {}) {
+  const db = new AppDatabase(':memory:');
+  t.after(() => db.close());
+  const config = { platform: 'freshdesk', domain: 'test.freshdesk.com' } as const;
+  const ids = saveConnectedIntegration(db, rule(ruleOver), { jiraConnectionId: addJiraConnection(db), freshConnectionId: addFreshConnection(db, { config }) });
+  const integration = db.getIntegration('i')!;
+  const jiraClient = readOnlyClient({ getIssue: async () => remote.issue ?? jiraIssue(), getCreateFieldMeta: async () => undefined, getEditMeta: async () => ({}) });
+  const freshClient = new FreshClient({ ...config, apiKey: 'k', serviceAgentId: 77 });
+  const requests: Array<{ url: string; params: unknown }> = [];
+  const writes: string[] = [];
+  const answers = new Map<string, unknown>();
+  if (remote.ticket) {
+    answers.set(`/api/v2/tickets/${remote.ticket.id}`, remote.ticket);
+    answers.set(`/api/v2/tickets/${remote.ticket.id}/conversations`, remote.conversations ?? []);
+  }
+  for (const [path, records] of [['agents', remote.agents], ['contacts', remote.contacts]] as const) {
+    for (const [id, record] of Object.entries(records ?? {})) answers.set(`/api/v2/${path}/${id}`, record);
+  }
+  const write = (method: string) => async (url: string) => { writes.push(`${method} ${url}`); throw new Error(`Preview attempted a write: ${method} ${url}`); };
+  Object.assign(freshClient, { client: {
+    get: async (url: string, options?: { params?: unknown }) => {
+      requests.push({ url, params: options?.params });
+      if (!answers.has(url)) throw Object.assign(new Error('unexpected GET ' + url), { response: { status: 404 } });
+      return { data: structuredClone(answers.get(url)) };
+    },
+    post: write('POST'), put: write('PUT')
+  } });
+  const clients = { jiraClient, freshClient, ...ids };
+  const link = () => db.saveSyncLink({ id: 'l1', integrationId: 'i', jiraIssueId: '1', jiraIssueKey: 'P-1', freshTicketId: 5, ...ids } as any);
+  const run = async (input: { jiraKey?: string; freshTicketId?: number }) => {
+    const before = counts(db);
+    const result = await previewRule(db, clients, integration, input);
+    assert.deepEqual(counts(db), before, 'preview must not change any table');
+    assert.deepEqual(writes, [], 'preview must not write to Freshdesk');
+    return result;
+  };
+  return { run, link, requests };
+}
+
+const TICKET_READ = { url: '/api/v2/tickets/5', params: { include: 'conversations' } };
+
+test('F->J create maps a bare Freshdesk ticket answer to a Jira issue (JFSHD-191)', async t => {
+  const f = freshdeskFixture(t, {
+    freshTicketType: 'Question', freshCompanyId: 8, jiraCustomFieldForTicketId: 'customfield_20',
+    fieldMappings: [{ jiraField: 'customfield_1', freshField: 'cf_site', direction: 'FRESH_TO_JIRA' }]
+  }, { ticket: freshdeskTicket({ id: 5, subject: 'VPN down', description: '<div>cannot connect</div>', status: 3, priority: 3, company_id: 8, custom_fields: { cf_site: 'Kyiv' } }) });
+  const result = await f.run({ freshTicketId: 5 });
+  assert.equal(result.action, 'CREATE');
+  assert.deepEqual(result.source, { system: 'fresh', id: '5', title: 'VPN down' });
+  assert.deepEqual(result.errors, []);
+  assert.deepEqual(['summary', 'description', 'status', 'priority', 'customfield_1', 'customfield_20'].map(name => field(result, name)?.proposed),
+    ['VPN down', '<div>cannot connect</div>', 'In Progress', 'High', 'Kyiv', '5']);
+  assert.deepEqual(f.requests, [TICKET_READ]);
+});
+
+test('F->J: a Freshdesk ticket of no company or another type is outside the rule scope, and a linked one is not (JFSHD-191)', async t => {
+  const scope = { freshTicketType: 'Question', freshCompanyId: 8 };
+  // Freshdesk returns company_id on every ticket, as null without a company.
+  for (const over of [{ company_id: null }, { company_id: 8, type: 'Problem' }]) {
+    const f = freshdeskFixture(t, scope, { ticket: freshdeskTicket({ id: 5, ...over }) });
+    const result = await f.run({ freshTicketId: 5 });
+    assert.equal(result.action, 'SKIP', JSON.stringify(over));
+    assert.deepEqual(result.reasons, ['Ticket #5 is outside the rule scope (ticket type, department, group, company, product or workspace does not match)']);
+    assert.deepEqual(result.fields, []);
+    assert.deepEqual(f.requests, [TICKET_READ]);
+  }
+  const linked = freshdeskFixture(t, scope, { ticket: freshdeskTicket({ id: 5, company_id: null }) });
+  linked.link();
+  const result = await linked.run({ freshTicketId: 5 });
+  assert.equal(result.action, 'UPDATE');
+  assert.deepEqual(result.target, { id: 'P-1' });
+  assert.deepEqual(linked.requests, [TICKET_READ]);
+});
+
+test('F->J comment header names a Freshdesk agent or contact and passes over the pairing note (JFSHD-191)', async t => {
+  const ticket = freshdeskTicket({ id: 5 });
+  // Freshdesk fills from_email of an agent's note with the helpdesk mailbox, so the author comes from user_id.
+  const note = (id: number, userId: number, createdAt: string, html = '<p>looking into it</p>') => freshdeskConversation(html,
+    { id, user_id: userId, incoming: false, private: true, from_email: 'support <support@test.freshdesk.com>', created_at: createdAt });
+  const human = note(1, 601, '2026-01-01T10:00:00Z');
+  const agents = {
+    601: { id: 601, contact: { name: 'Ada Agent', email: 'ada@example.com' } },
+    603: { id: 603, contact: { name: 'Paula Pairer', email: 'paula@example.com' } }
+  };
+  const pairing = note(2, 603, '2026-01-01T11:00:00Z',
+    'Paired with P-1 - https://test.atlassian.net/browse/P-1<br/><br/>[###jira-sync-hub:i|11111111-2222-4333-8444-555555555555]');
+  const reads = [TICKET_READ, { url: '/api/v2/tickets/5/conversations', params: { page: 1, per_page: 30 } }];
+  const cases = [
+    { conversations: [human], header: '[Freshworks | Ada Agent]:', users: ['/api/v2/agents/601'] },
+    { conversations: [note(3, 602, '2026-01-01T10:00:00Z')], header: '[Freshworks | Rita Requester]:', users: ['/api/v2/agents/602', '/api/v2/contacts/602'] },
+    { conversations: [human, pairing], header: '[Freshworks | Ada Agent]:', users: ['/api/v2/agents/601'] }
+  ];
+  for (const { conversations, header, users } of cases) {
+    const f = freshdeskFixture(t, { syncInternalNotes: true },
+      { ticket, conversations, agents, contacts: { 602: { id: 602, name: 'Rita Requester', email: 'rita@example.com' } } });
+    const result = await f.run({ freshTicketId: 5 });
+    assert.deepEqual(result.errors, []);
+    assert.equal(field(result, 'comment header')?.proposed, header);
+    assert.deepEqual(f.requests, [...reads, ...users.map(url => ({ url, params: undefined }))]);
+  }
+});
+
+test('J->F linked diffs against a Freshdesk ticket, whose <div> paragraph is no description change (JFSHD-191)', async t => {
+  const f = freshdeskFixture(t, { fieldMappings: [{ jiraField: 'customfield_1', freshField: 'cf_site', direction: 'JIRA_TO_FRESH' }] }, {
+    issue: jiraIssue({ customfield_1: 'Kyiv', description: { type: 'doc', version: 1, content: [{ type: 'paragraph', content: [{ type: 'text', text: 'cannot connect' }] }] } }),
+    ticket: freshdeskTicket({ id: 5, subject: 'Old subject', description: '<div>cannot connect</div>', status: 3, priority: 3, custom_fields: { cf_site: 'Kyiv' } })
+  });
+  f.link();
+  const result = await f.run({ jiraKey: 'P-1' });
+  assert.equal(result.action, 'UPDATE');
+  assert.deepEqual(result.target, { id: '5' });
+  assert.deepEqual(result.errors, []);
+  assert.deepEqual(field(result, 'subject'), { field: 'subject', current: 'Old subject', proposed: 'Printer broken', changes: true });
+  assert.deepEqual(field(result, 'description'), { field: 'description', current: '<div>cannot connect</div>', proposed: '<p>cannot connect</p>', changes: false });
+  assert.deepEqual(field(result, 'custom_fields.cf_site'), { field: 'custom_fields.cf_site', current: 'Kyiv', proposed: 'Kyiv', changes: false });
+  assert.deepEqual(['status', 'priority'].map(name => field(result, name)?.changes), [false, false]);
+  assert.deepEqual(f.requests, [TICKET_READ]);
+});
+
+test('J->F create on Freshdesk proposes type, product and group, no Freshservice field, and asks Freshdesk nothing (JFSHD-191)', async t => {
+  const f = freshdeskFixture(t, {
+    freshTicketType: 'Question', freshProductId: 6, freshGroupId: 23,
+    fieldMappings: [{ jiraField: 'customfield_1', freshField: 'cf_site', direction: 'JIRA_TO_FRESH' }]
+  }, { issue: jiraIssue({ customfield_1: 'Kyiv' }) });
+  const result = await f.run({ jiraKey: 'P-1' });
+  assert.equal(result.action, 'CREATE');
+  assert.deepEqual(result.errors, []);
+  assert.deepEqual(['type', 'product_id', 'group_id', 'custom_fields.cf_site'].map(name => field(result, name)?.proposed), ['Question', 6, 23, 'Kyiv']);
+  assert.deepEqual(result.fields.filter(x => ['department_id', 'workspace_id', 'company_id', 'category'].includes(x.field)), []);
+  assert.deepEqual(f.requests, []);
 });

@@ -5,6 +5,7 @@ import type { JiraClient } from '../../services/jira/jiraClient.js';
 import { descriptionToAdf } from '../../services/jira/adfHelper.js';
 import type { FieldMapping, FreshConfig, FreshTicket, IntegrationRule, JiraIssue, JiraIssueFields } from '../../types/index.js';
 import { addFreshConnection, addJiraConnection, saveConnectedIntegration } from './connections.js';
+import { freshdeskHtml } from './freshResponses.js';
 
 /** Offline provider boundary with real database, sync engine, and Freshworks payload client. */
 export function createSyncScenario(platform: FreshConfig['platform'], ticketType: string) {
@@ -65,11 +66,14 @@ export function createSyncScenario(platform: FreshConfig['platform'], ticketType
     const saved = structuredClone(ticket);
     return { data: platform === 'freshservice' ? { ticket: saved } : saved };
   };
+  /** Freshdesk stores a written description in its own markup. */
+  const stored = (body: Partial<FreshTicket>) => platform === 'freshdesk' && typeof body.description === 'string'
+    ? { ...body, description: freshdeskHtml(body.description) } : body;
   const transport = {
     post: async (url: string, body: Partial<FreshTicket>) => {
       assert.equal(url, '/api/v2/tickets');
       posts.push(structuredClone(body));
-      ticket = { ...body, id: 42, type: platform === 'freshservice' ? 'Incident' : body.type, updated_at: '2026-01-01T00:00:01.000Z' };
+      ticket = { ...stored(body), id: 42, type: platform === 'freshservice' ? 'Incident' : body.type, updated_at: '2026-01-01T00:00:01.000Z' };
       return readback();
     },
     get: async (url: string, options: { params: { include: string } }) => {
@@ -79,7 +83,7 @@ export function createSyncScenario(platform: FreshConfig['platform'], ticketType
     },
     put: async (url: string, body: Partial<FreshTicket>) => {
       assert.equal(url, `/api/v2/tickets/${ticket.id}`);
-      Object.assign(ticket, body);
+      Object.assign(ticket, stored(body));
       return readback();
     }
   };

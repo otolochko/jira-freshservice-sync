@@ -60,7 +60,7 @@ test('Freshdesk reads configurable ticket types from its ticket fields endpoint'
     const paths: string[] = [];
     Object.assign(s.fresh, { client: { get: async (path: string) => {
       paths.push(path);
-      return { data: [{ name: 'type', label: 'Type', field_type: 'default_type', choices: ['Question', 'Custom request'] }] };
+      return { data: [{ name: 'type', label: 'Type', type: 'default_type', choices: ['Question', 'Custom request'] }] };
     } } });
     const fields = await s.fresh.getTicketFields();
     assert.deepEqual(paths, ['/api/v2/ticket_fields']);
