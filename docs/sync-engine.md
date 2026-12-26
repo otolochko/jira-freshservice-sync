@@ -758,6 +758,23 @@ Tasks exist only in Freshservice. [`FreshClient`](../src/services/freshservice/f
 
 **Draft preview.** `POST /api/integrations/preview-draft` runs the same `previewRule` on a rule that is not saved: the rule editor's **Preview draft** sends the body its Save would send. The route normalises it with `buildIntegrationRule`, the same function `POST /api/integrations` uses, and builds the clients with `SyncEngine.clientsForConnections` (the cached, paced clients `getClients` returns for a saved rule), but writes nothing: no save, no mapping baselines, no connection-move checks. A draft with the `id` of a saved rule is that rule, so its links (UPDATE), ignored records and creation intents apply and the result carries its `integrationId`; a draft without one gets a random id, so every existing link belongs to another rule (SKIP) and `integrationId` is null. An edited draft sees the rule's records as they are stored now, not as its save would leave them after a connection change. Not modelled: another rule that matches the same new record; the [routing check](#routing-check-one-record-every-rule) shows that ([Project Pitfalls §10](project-pitfalls.md#10-rule-preview-must-not-re-implement-mapping)).
 
+### Bulk preview (many records)
+
+The preview dialog's **Many records** mode runs the same preview on up to 200 records and sums it up (`src/services/sync/bulkPreview.ts`). The server keeps no job state: the dashboard asks for the records once (`POST /api/integrations/preview-bulk/records`) and previews them 5 at a time (`POST /api/integrations/preview-bulk`), one request after another, so **Stop** and a rate limit need nothing to cancel on the server. Both routes are read-only like the single preview and take a saved rule or an unsaved draft.
+
+**Which records.**
+
+- **Linked pairs of this rule**: the rule's pairs from the database, the most recently synced first, with the exact total and no provider request. A draft of a new rule has none.
+- **Records matching a query**: a JQL search or a Freshworks filter on the source side. Without a query it is the rule's own scope: the project and issue type, newest first, or the rule's department or company. A Jira total is Jira's estimate. A Freshworks listing without a total is exact when it ended, else unknown. A listing reads at most 10 pages. A Freshdesk query that matches more than 300 tickets can be sampled, although a migration refuses it.
+
+**A row** says what a full sync would do: `CREATE`, `UPDATE`, `NO_CHANGE` (a linked pair whose full sync would leave every value as it is; a number and the same number as text are equal), `SKIP` or `ERROR` (the record could not be previewed; it never ends the batch). It lists only the fields that change, with values cut at 500 characters. It has no `comment header` row, which would cost a comment listing per record.
+
+- **Missing mappings**: source values the rule's status rows, priority rows, user mappings or value mapping do not cover, with what the sync does with each.
+- **Conflicts**: a linked pair whose target holds a synced field that differs from its last synced value while the preview still changes something, with the side the [conflict policy](#13-conflict-resolution) keeps.
+- **Estimated requests**: the HTTP requests a full sync of the record sends for its fields and link artifacts (`estimateSyncRequests`). The dashboard adds them up and, when the previewed records are only a part of a known total, applies the same rate to all of them. `ERROR` rows have no estimate and are left out. Comments, attachments, inline images, sub-tasks and retries add more.
+
+**Sampling.** The dialog always says which part it previewed, for example `Previewed 50 of 1,240 records: the most recently synced pairs.` It says `the newest records` only for a Jira search without a typed query; for a typed query and for Freshworks the order is the provider's. A rate limit stops the run with the rows so far, and **Continue** asks for the rest. **Export CSV** builds the file in the browser from the rows: one line per changed field, the request counts on the first line of each record, and the coverage sentence on every line.
+
 ## Routing check (one record, every rule)
 
 `POST /api/integrations/routing-check` ([API Reference](api-reference.md#post-apiintegrationsrouting-check)) answers which rules would take one Jira issue or Freshworks ticket, and why the others do not. The dashboard opens it with **Check a record** on the Sync rules page and with **Check overlaps** in the rule editor, which adds the unsaved rule. `checkRouting` (`src/services/sync/routingCheck.ts`) is read-only: no lock, new job, log entry or remote write. It maps no fields; that is the [rule preview](#rule-preview-dry-run).

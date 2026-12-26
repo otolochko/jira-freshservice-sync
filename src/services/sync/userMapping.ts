@@ -22,6 +22,18 @@ function traceJiraUser(trace: TraceSession, what: string, jiraUser: JiraUser, va
   } catch { /* never throw from tracing */ }
 }
 
+/** The user mapping row of a Jira user, by account id or e-mail. */
+export function jiraUserMapping(jiraUser: JiraUser, integration: IntegrationRule) {
+  return integration.userSync?.userMappings?.find(
+    m => m.jiraAccountId === jiraUser.accountId || (m.jiraEmail && m.jiraEmail.toLowerCase() === jiraUser.emailAddress?.toLowerCase())
+  );
+}
+
+/** True when resolving a Jira user asks Freshworks for the agent by e-mail, which costs one request (JFSHD-157). */
+export function looksUpAgentByEmail(jiraUser: JiraUser, integration: IntegrationRule): boolean {
+  return Boolean(!jiraUserMapping(jiraUser, integration) && integration.userSync?.autoMapByEmail && jiraUser.emailAddress);
+}
+
 /**
  * A Jira user that no user mapping matched: auto-mapping by e-mail found no agent or could not run, then the fallback.
  * Jira Cloud hides most users' e-mail addresses, which silently leaves such a user without an agent: said at INFO.
@@ -50,18 +62,14 @@ export async function resolveJiraUserToFreshAgent(
   }
 
   const userSync = integration.userSync;
-  if (userSync?.userMappings && userSync.userMappings.length > 0) {
-    const match = userSync.userMappings.find(
-      m => m.jiraAccountId === jiraUser.accountId || (m.jiraEmail && m.jiraEmail.toLowerCase() === jiraUser.emailAddress?.toLowerCase())
-    );
-    if (match) {
-      if (trace) traceJiraUser(trace, 'Jira assignee', jiraUser, match.freshUserId, jiraUserMappingVia(userSync.userMappings, match, jiraUser));
-      return match.freshUserId;
-    }
+  const match = jiraUserMapping(jiraUser, integration);
+  if (match) {
+    if (trace) traceJiraUser(trace, 'Jira assignee', jiraUser, match.freshUserId, jiraUserMappingVia(userSync?.userMappings ?? [], match, jiraUser));
+    return match.freshUserId;
   }
 
-  if (userSync?.autoMapByEmail && jiraUser.emailAddress) {
-    const matched = await freshClient.findAgentByEmail(jiraUser.emailAddress);
+  if (looksUpAgentByEmail(jiraUser, integration)) {
+    const matched = await freshClient.findAgentByEmail(jiraUser.emailAddress!);
     if (matched?.id) {
       if (trace) traceJiraUser(trace, 'Jira assignee', jiraUser, matched.id, `auto-map by e-mail: agent ${String(matched.id)}`);
       return matched.id;
@@ -147,15 +155,13 @@ export async function resolveJiraUserToFreshAgentStrict(
 ): Promise<number | null | undefined> {
   if (!jiraUser) return null;
   const trace = currentTrace();
-  const match = integration.userSync?.userMappings?.find(
-    m => m.jiraAccountId === jiraUser.accountId || (m.jiraEmail && m.jiraEmail.toLowerCase() === jiraUser.emailAddress?.toLowerCase())
-  );
+  const match = jiraUserMapping(jiraUser, integration);
   if (match) {
     if (trace) traceJiraUser(trace, 'Jira user in a mapped field', jiraUser, match.freshUserId, jiraUserMappingVia(integration.userSync?.userMappings ?? [], match, jiraUser));
     return match.freshUserId;
   }
-  if (integration.userSync?.autoMapByEmail && jiraUser.emailAddress) {
-    const matched = await freshClient.findAgentByEmail(jiraUser.emailAddress);
+  if (looksUpAgentByEmail(jiraUser, integration)) {
+    const matched = await freshClient.findAgentByEmail(jiraUser.emailAddress!);
     if (matched?.id) {
       if (trace) traceJiraUser(trace, 'Jira user in a mapped field', jiraUser, matched.id, `auto-map by e-mail: agent ${String(matched.id)}`);
       return matched.id;

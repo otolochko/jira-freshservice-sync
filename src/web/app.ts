@@ -28,6 +28,7 @@ import { alertsPart } from './parts/alerts.js';
 import { settingsPart } from './parts/settings.js';
 import { integrationsPart } from './parts/integrations.js';
 import { rulePreviewPart } from './parts/rulePreview.js';
+import { bulkPreviewPart } from './parts/bulkPreview.js';
 import { routingCheckPart } from './parts/routingCheck.js';
 import { ruleHistoryPart } from './parts/ruleHistory.js';
 import { metadataCheckPart } from './parts/metadataCheck.js';
@@ -74,6 +75,7 @@ type AlertsPart = ReturnType<typeof alertsPart>;
 type SettingsPart = ReturnType<typeof settingsPart>;
 type IntegrationsPart = ReturnType<typeof integrationsPart>;
 type RulePreviewPart = ReturnType<typeof rulePreviewPart>;
+type BulkPreviewPart = ReturnType<typeof bulkPreviewPart>;
 type RoutingCheckPart = ReturnType<typeof routingCheckPart>;
 type RuleHistoryPart = ReturnType<typeof ruleHistoryPart>;
 type MetadataCheckPart = ReturnType<typeof metadataCheckPart>;
@@ -94,9 +96,9 @@ type WizardVisibilityPart = ReturnType<typeof wizardVisibilityPart>;
 type WizardDiagramPart = ReturnType<typeof wizardDiagramPart>;
 
 /** The dashboard object the markup binds to (`x-data="syncApp()"`): every part plus the Alpine magics. */
-export interface App extends ShellPart, ToastsPart, ConfirmPart, FormatPart, HealthPart, StatsPart, ChartsPart, OverviewPart, TopologyPart, LogsPart, AdminAuditPart, TracesPart, QueuePart, InboxPart, ErrorHintsPart, DiagnosticSummaryPart, LinksPart, PalettePart, ManualLinkPart, IgnoredRecordsPart, ConnectionsPart, ConnectionDiagnosticsPart, ConnectionDependenciesPart, AlertsPart, SettingsPart, IntegrationsPart, RulePreviewPart, RoutingCheckPart, RuleHistoryPart, MetadataCheckPart, RuleOrganizationPart, ImportExportPart, MigrationPart, WizardStatePart, WizardOptionsPart, WizardFiltersPart, WizardMappingsPart, WizardEditorPart, WizardMetadataPart, WizardSavePart, WizardChecksPart, WizardUsersPart, WizardSchedulePart, WizardVisibilityPart, WizardDiagramPart, AlpineMagics<App> {}
+export interface App extends ShellPart, ToastsPart, ConfirmPart, FormatPart, HealthPart, StatsPart, ChartsPart, OverviewPart, TopologyPart, LogsPart, AdminAuditPart, TracesPart, QueuePart, InboxPart, ErrorHintsPart, DiagnosticSummaryPart, LinksPart, PalettePart, ManualLinkPart, IgnoredRecordsPart, ConnectionsPart, ConnectionDiagnosticsPart, ConnectionDependenciesPart, AlertsPart, SettingsPart, IntegrationsPart, RulePreviewPart, BulkPreviewPart, RoutingCheckPart, RuleHistoryPart, MetadataCheckPart, RuleOrganizationPart, ImportExportPart, MigrationPart, WizardStatePart, WizardOptionsPart, WizardFiltersPart, WizardMappingsPart, WizardEditorPart, WizardMetadataPart, WizardSavePart, WizardChecksPart, WizardUsersPart, WizardSchedulePart, WizardVisibilityPart, WizardDiagramPart, AlpineMagics<App> {}
 
 /** Creates the dashboard object. Alpine calls it without arguments; the tests pass their own client. */
 export function syncApp(api: ApiClient = createApiClient()): App {
-  return compose<App>(shellPart(api), toastsPart(), confirmPart(), formatPart(), healthPart(api), statsPart(api), chartsPart(api), overviewPart(), topologyPart(), logsPart(api), adminAuditPart(api), tracesPart(api), queuePart(api), inboxPart(api), errorHintsPart(), diagnosticSummaryPart(), linksPart(api), palettePart(api), manualLinkPart(api), ignoredRecordsPart(api), connectionsPart(api), connectionDiagnosticsPart(api), connectionDependenciesPart(api), alertsPart(api), settingsPart(api), integrationsPart(api), rulePreviewPart(api), routingCheckPart(api), ruleHistoryPart(api), metadataCheckPart(api), ruleOrganizationPart(api), importExportPart(api), migrationPart(api), wizardStatePart(), wizardOptionsPart(), wizardFiltersPart(), wizardMappingsPart(), wizardEditorPart(api), wizardMetadataPart(api), wizardSavePart(api), wizardChecksPart(api), wizardUsersPart(), wizardSchedulePart(), wizardVisibilityPart(), wizardDiagramPart());
+  return compose<App>(shellPart(api), toastsPart(), confirmPart(), formatPart(), healthPart(api), statsPart(api), chartsPart(api), overviewPart(), topologyPart(), logsPart(api), adminAuditPart(api), tracesPart(api), queuePart(api), inboxPart(api), errorHintsPart(), diagnosticSummaryPart(), linksPart(api), palettePart(api), manualLinkPart(api), ignoredRecordsPart(api), connectionsPart(api), connectionDiagnosticsPart(api), connectionDependenciesPart(api), alertsPart(api), settingsPart(api), integrationsPart(api), rulePreviewPart(api), bulkPreviewPart(api), routingCheckPart(api), ruleHistoryPart(api), metadataCheckPart(api), ruleOrganizationPart(api), importExportPart(api), migrationPart(api), wizardStatePart(), wizardOptionsPart(), wizardFiltersPart(), wizardMappingsPart(), wizardEditorPart(api), wizardMetadataPart(api), wizardSavePart(api), wizardChecksPart(api), wizardUsersPart(), wizardSchedulePart(), wizardVisibilityPart(), wizardDiagramPart());
 }

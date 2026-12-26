@@ -90,7 +90,7 @@ export async function resolveJiraToFreshValues(
     mappedCustomFields.custom[integration.freshCustomFieldForIssueKey] = jiraKey;
     currentTrace()?.debug(`Issue key ${jiraKey} → Freshworks field ${integration.freshCustomFieldForIssueKey} (the rule's issue key field)`);
   }
-  return { mappedResponderId, mappedStatus, mappedPriority, mappedCustomFields };
+  return { mappedResponderId, mappedStatus, mappedPriority, mappedCustomFields, freshAgents };
 }
 
 /** Freshworks field types whose value is text: Freshdesk clears them with '' and rejects null (HTTP 400). */

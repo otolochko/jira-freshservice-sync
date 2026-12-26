@@ -4,7 +4,8 @@ import type { IntegrationRule, RulePreviewResult } from '../dto.js';
 
 /**
  * The rule preview dialog: a read-only dry run of one rule for one Jira issue or Freshworks ticket, either a saved rule
- * or the rule editor's unsaved draft (the save body, POST /api/integrations/preview-draft).
+ * or the rule editor's unsaved draft (the save body, POST /api/integrations/preview-draft). Its Many records mode is
+ * bulkPreview.ts.
  */
 export function rulePreviewPart(api: ApiClient) {
   return {
@@ -33,6 +34,7 @@ export function rulePreviewPart(api: ApiClient) {
       this.previewSource = item.direction === 'FRESH_TO_JIRA' ? 'fresh' : 'jira';
       this.previewInput = '';
       this.previewResult = null;
+      this.resetBulkPreview();
       this.previewModalOpen = true;
     },
 
@@ -65,6 +67,7 @@ export function rulePreviewPart(api: ApiClient) {
       this.previewResult = null;
       this.previewSeq++;
       this.previewLoading = false;
+      this.resetBulkPreview();
       this.previewModalOpen = true;
     },
 

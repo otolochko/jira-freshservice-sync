@@ -244,6 +244,63 @@ test('dashboard smoke without a token (ALLOW_INSECURE_LOCAL) over the seeded dat
     await page.locator('#health-popover').waitFor({ state: 'hidden' });
   });
 
+  await smoke.step(t, 'Many records of the rule preview: a stubbed run shows its rows, also at 390 px', async () => {
+    const answer = (url: URL) => url.pathname.startsWith('/api/integrations/preview-bulk');
+    const long = 'a-very-long-value-without-any-space-that-must-wrap-inside-the-table-cell-of-the-preview';
+    const override = async (route: Route) => {
+      const body = route.request().url().endsWith('/records')
+        ? { records: Array.from({ length: 25 }, (_, i) => ({ id: 'SD-' + (i + 1) })), total: 1240, complete: false }
+        : { stopped: null, rows: (route.request().postDataJSON().records as string[]).map(id => ({ id, title: 'Printer on the third floor ' + long, action: 'UPDATE', target: '101',
+          changes: [{ field: 'subject', current: long, proposed: long }], valuesShortened: false,
+          conflict: { field: 'subject', policy: 'LAST_WINS', keeps: 'TARGET' },
+          missingMappings: [{ field: 'status', value: long, effect: 'left unchanged' }], reasons: [], errors: [], requests: { jira: 2, fresh: 3 } })) };
+      await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(body) });
+    };
+    const dialog = d.dialog('preview-dialog');
+    await smoke.context.route(answer, override);
+    try {
+      await d.gotoTab('Sync rules', 'Hardware requests');
+      await main.locator('ul[aria-label="Integration rules"] > li').first().getByRole('button', { name: /^Preview / }).click();
+      await expectOpen(dialog, 'preview');
+      await dialog.getByRole('radio', { name: 'Many records' }).click();
+      assert.equal(await dialog.getByLabel('Records', { exact: true }).inputValue(), 'LINKED');
+      assert.equal(await dialog.getByLabel('At most').inputValue(), '50');
+      await dialog.getByLabel('Records', { exact: true }).selectOption('QUERY');
+      await dialog.getByLabel('JQL query').waitFor();
+      await dialog.getByLabel('Records', { exact: true }).selectOption('LINKED');
+      await dialog.getByLabel('JQL query').waitFor({ state: 'hidden' });
+      await dialog.getByLabel('At most').selectOption('25');
+      await smoke.userAction([], async () => {
+        await dialog.getByRole('button', { name: exactName('Run') }).click();
+        await dialog.getByText('Previewed 25 of 1,240 records: the most recently synced pairs.').waitFor();
+      });
+      await dialog.getByText('About 2,480 Jira and 3,720 Freshworks for all 1,240 at the same rate.').waitFor();
+      const row = dialog.getByRole('button', { name: /SD-1 / });
+      assert.equal(await row.getAttribute('aria-expanded'), 'false');
+      await row.click();
+      assert.equal(await row.getAttribute('aria-expanded'), 'true');
+      await dialog.getByRole('region', { name: 'Field changes of SD-1' }).waitFor();
+      const tile = dialog.getByRole('button', { name: /Conflicts/ });
+      await tile.click();
+      assert.equal(await tile.getAttribute('aria-pressed'), 'true');
+
+      for (const width of [1280, 390]) {
+        await page.setViewportSize({ width, height: 844 });
+        // Wide tables scroll in their own region; nothing else scrolls sideways.
+        const overflow = await dialog.evaluate(el => Math.max(el.scrollWidth - el.clientWidth,
+          ...Array.from(el.querySelectorAll('div:not([role="region"]), ul, li, form')).map((node: any) => node.clientWidth ? node.scrollWidth - node.clientWidth : 0)));
+        assert.ok(overflow <= 1, `the preview scrolls sideways by ${overflow}px at ${width} px`);
+      }
+      await page.setViewportSize({ width: 1280, height: 900 });
+      await dialog.getByRole('button', { name: 'Close preview' }).click();
+      await expectClosed(dialog, 'preview');
+
+    } finally {
+      await page.setViewportSize({ width: 1280, height: 900 });
+      await smoke.context.unroute(answer, override);
+    }
+  });
+
   await smoke.step(t, 'Synced issues: search, the link form, and unlink, resync and push questions answered no send nothing', async () => {
     await d.gotoTab('Synced issues', 'SD-1');
     const rows = (key: string) => main.locator('tr').filter({ hasText: key }).filter({ visible: true });

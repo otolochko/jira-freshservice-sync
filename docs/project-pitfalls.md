@@ -1133,6 +1133,39 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
   - **Why:** the preview of a create listed `department_id` and `group_id` as changes without a value for every saved
     rule without them, on both products.
   - **Check:** the test of the fields a rule does not set in `src/tests/rulePreview.test.ts`.
+- **Rule (JFSHD-157):** the bulk preview (`src/services/sync/bulkPreview.ts`) adds no mapping of its own: every row is a
+  `previewRule` result. The conflict decision compares the target snapshots the LAST_WINS blocks of the handlers build
+  (`freshTargetSnapshot`, `jiraTargetSnapshot` in `linkSnapshots.ts`), so change them there. The dashboard only counts
+  and prints what the rows say (`src/web/bulkPreviewSummary.ts`), and never claims more records than it previewed: an
+  `ERROR` row was not previewed, and "all" needs a listing that reached its end (`complete`), not a short page (§8).
+  - **Why:** an operator decides from the sums whether to enable or migrate a rule.
+  - **Check:** `src/tests/bulkPreview.test.ts`, `src/tests/bulkPreviewSummary.test.ts`.
+- **Rule (writes outside the mapped fields):** what a handler adds to an update without a mapping (the issue key, the
+  ticket id, resolve fields) is a field row of the preview too; a row of the source record has `onSource`.
+  - **Why:** a pair that only got such a field was shown as "no change", also for every pair of a rule whose link field
+    was just configured.
+  - **Check:** the test of link and resolve fields in `src/tests/bulkPreview.test.ts`.
+- **Rule (what counts as a change):** the ticket's value is compared with what the client sends (`freshFieldMatches`: ids
+  and codes through `normalizeFreshPayload`, then without regard to number or text, list order and the form of an empty
+  value). A status an earlier run holds (`unsyncedStatus`, an unfinished path, §30 and §50) is no change either; the
+  handlers and the preview ask `statusHold.ts`, so a new kind of hold goes there.
+  - **Why:** `"2"` against `2` or an empty text against `null` made every synced pair a "would update", and a held status
+    promised a move that no sync makes.
+  - **Check:** the test of types and empty forms in `src/tests/bulkPreview.test.ts`, the held status test in
+    `src/tests/bulkPreviewRequests.test.ts`.
+- **Rule (request estimate):** `estimateSyncRequests` is a model of the handlers' provider requests, not a count of
+  them. A change to the provider requests of a handler must change it in the same change.
+  - **Why:** the estimate is what the operator compares with the providers' rate limits.
+  - **Check:** `src/tests/bulkPreviewRequests.test.ts` runs the real handlers against a counting provider.
+- **Known remainders (bulk preview):** every row is a full sync, not what the next poll writes. The linked sample is the
+  most recently synced pairs, and two samples can differ in their counts. The estimate leaves out comments, attachments,
+  images, sub-tasks and retries. Another rule may take a new record first (§42). Without rows, a value that the last
+  branch of the built-in table stands for is not a missing mapping: Freshworks priority 2, a Jira priority named Medium
+  or Normal, a Jira status of the "To Do" category or without a category. An assignee whose own agent is also the
+  fallback agent, found by e-mail, is listed as unmatched. A create row does not list the link fields written after it, nor
+  the status and priority 2 that the client sends when no mapping gives one. The initial Jira status of an unfinished
+  creation (`pendingPostCreate`) is written with the creation's fallback, which the preview of the pair does not show.
+  A date in a resolve field is shown without the start of day in the connection's time zone that the handler adds.
 - **Rule (JFSHD-168):** the routing check (`src/services/sync/routingCheck.ts`) calls the handlers' decisions:
   `jiraRoutingMismatch`, `freshRoutingMismatch`, `resolveActiveTriggerFilters` / `matchesTriggerFilters`,
   `matchesIssueJql`, `sameSiteSkipReason`, `isRecordIgnored` and `guardPendingCreationTarget`. A new reason for which a
@@ -1148,8 +1181,7 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
 - **Known remainders (draft):** only the draft's own Freshworks routing (ticket type,
   department, group, company, product, workspace, `matchesFreshNewItem`) is checked: another enabled rule that matches the same new ticket and may
   take it first is not part of the preview; the routing check (`POST /api/integrations/routing-check`) shows those rules.
-  The single-rule preview also still finds a Jira issue's link by its key only, while the routing check finds a moved
-  issue by its id too. The save's checks that are not about mapping (the connection-move 409s and whether a
+  The save's checks that are not about mapping (the connection-move 409s and whether a
   Freshservice connection can create the ticket type) are not run.
   An edited draft sees the rule's records as they are stored now, not as its save would leave them: when the draft
   changes a connection, the save deletes that provider's ignored records and assigns the new connection ids to links and
@@ -2615,7 +2647,8 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
   decisions the mapping diagram imports, §55), `src/services/sync/contentVisibility.ts` (the visibility rules the
   data visibility report imports, §4), `src/services/config/ruleOrganization.ts` (the folder and tag
   normalization the Sync rules page imports, §47), `src/services/queue/errorCategory.ts` (the error category of the
-  diagnostic summary, §54) and `src/web`; `server` copies the tsconfigs and the src
+  diagnostic summary, §54), `src/services/http/csv.ts` (the CSV cell of the bulk rule preview's export, §10) and
+  `src/web`; `server` copies the tsconfigs and the src
   entries `tsconfig.build.json` compiles, one by one: `src/server.ts`, `src/types`, `src/db`, `src/routes`,
   `src/services`, `src/cli` (so a `src/web` or test edit never reruns `tsc`). The runtime image copies `node_modules` first and
   `dist` last. When a build step gains an input (a new Tailwind `content` path, a file `build-web.mjs` reads, a folder
@@ -4851,7 +4884,6 @@ docs/database.md (the trace file); behaviour: docs/sync-engine.md (Debug traces)
     linked) are not tried again.
   - A field mapping wins over the fixed text also when its value is empty: a forced run (Resync) that maps an empty Jira
     field into the required field sends it empty, and Freshservice refuses the update. The closing update always did so.
-  - The rule preview (§10) lists no resolve fields, for a closing update either.
 - **Check:** `src/tests/freshResolveFields.test.ts` (4 and 5, with and without resolve fields and bypass, Freshdesk, a
   reopening update, nothing to write, a label merge that changes nothing, only the issue key field) and `src/tests/unmappedStatusSkip.test.ts` (Resync of a held Closed ticket against a
   fake that enforces the business rule).

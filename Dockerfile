@@ -31,13 +31,15 @@ RUN npm run build:css && chmod -R a+rX ./public
 # data visibility report share with it (fieldMapping.ts, contentVisibility.ts), the status and priority rules its
 # mapping diagram shares with it (statusPriorityRules.ts), and the rule folder and tag
 # normalization the Sync rules page shares with it (ruleOrganization.ts), and the error category the diagnostic summary
-# shares with it (errorCategory.ts). Each of them imports only src/types.
+# shares with it (errorCategory.ts), and the CSV cell of the bulk rule preview's export (csv.ts). Each of them imports
+# only src/types.
 FROM deps AS web
 COPY scripts/build-web.mjs ./scripts/
 COPY src/types ./src/types
 COPY src/services/sync/scheduleHelper.ts src/services/sync/fieldMapping.ts src/services/sync/contentVisibility.ts src/services/sync/statusPriorityRules.ts ./src/services/sync/
 COPY src/services/config/ruleOrganization.ts ./src/services/config/
 COPY src/services/queue/errorCategory.ts ./src/services/queue/
+COPY src/services/http/csv.ts ./src/services/http/
 COPY src/web ./src/web
 RUN npm run build:web
 

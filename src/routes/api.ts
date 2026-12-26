@@ -31,7 +31,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { ASSIGNABLE_USERS_PAGE, JiraClient } from '../services/jira/jiraClient.js';
 import { FreshClient, assertFreshRuleOptionsSupported, assertFreshTicketTypeCanCreate } from '../services/freshservice/freshClient.js';
-import { MigrationEngine, MigrationError } from '../services/migration/migrationEngine.js';
+import { isKnownProviderValidationError, MigrationEngine, MigrationError } from '../services/migration/migrationEngine.js';
 import { AlertService } from '../services/notifications/alertService.js';
 import { SyncEngine } from '../services/sync/syncEngine.js';
 import { CreationIntentService, CreationIntentResolutionError } from '../services/sync/creationIntentService.js';
@@ -49,7 +49,8 @@ import { exportLogs } from '../services/http/logExport.js';
 import { exportTraces, integrationNamer, renderTraceFile } from '../services/trace/traceExport.js';
 import type { TraceRecordContextDeps } from '../services/trace/traceRecordContext.js';
 import { appVersion } from '../services/health/appVersion.js';
-import { previewRule } from '../services/sync/rulePreview.js';
+import { PreviewTargetMissingError, previewRule } from '../services/sync/rulePreview.js';
+import { listPreviewRecords, previewRecords, PreviewPausedError, type BulkRecordsRequest } from '../services/sync/bulkPreview.js';
 import { checkRouting, RoutingCheckError } from '../services/sync/routingCheck.js';
 import { ConnectionDiagnosticsError, diagnoseConnection, type ConnectionDiagnosticsInput } from '../services/health/connectionDiagnostics.js';
 import { MetadataCheckError, MetadataCheckService } from '../services/health/metadataCheckService.js';
@@ -382,6 +383,9 @@ const connectionUpdateSchemas = {
 /** The one record a rule preview runs on (saved rule or draft). */
 const previewTargetSchema = z.object({ jiraKey: text.regex(/^[A-Z][A-Z0-9_]*-\d+$/i).optional(), freshTicketId: positiveId.optional() });
 const onePreviewTarget = (value: z.infer<typeof previewTargetSchema>) => (value.jiraKey !== undefined) !== (value.freshTicketId !== undefined);
+const previewDirection = z.enum(['JIRA_TO_FRESH', 'FRESH_TO_JIRA']);
+const oneBulkRule = (value: { integrationId?: string; rule?: unknown }) => (value.integrationId !== undefined) !== (value.rule !== undefined);
+const ONE_BULK_RULE = 'Provide exactly one of integrationId or rule';
 
 const bodySchemas: Record<string, z.ZodTypeAny> = {
   '/connections/:id/diagnostics': z.object({ integrationId: text.optional(), projectKey: text.regex(/^[A-Za-z][A-Za-z0-9_]*$/).optional() }).strict()
@@ -413,6 +417,18 @@ const bodySchemas: Record<string, z.ZodTypeAny> = {
   '/integrations/:id/preview': previewTargetSchema.refine(onePreviewTarget, 'Provide exactly one of jiraKey or freshTicketId'),
   '/integrations/preview-draft': previewTargetSchema.extend({ rule: integrationSchema })
     .refine(onePreviewTarget, 'Provide exactly one of jiraKey or freshTicketId'),
+  '/integrations/preview-bulk/records': z.object({
+    integrationId: text.optional(), rule: integrationSchema.optional(), direction: previewDirection,
+    source: z.enum(['LINKED', 'QUERY']), query: optionalText, limit: z.number().int().min(1).max(200).default(50)
+  }).refine(oneBulkRule, ONE_BULK_RULE).refine(value => value.source === 'QUERY' || !value.query, 'query is only used with the QUERY source'),
+  '/integrations/preview-bulk': z.object({
+    integrationId: text.optional(), rule: integrationSchema.optional(), direction: previewDirection,
+    records: z.array(z.union([z.number().int().positive().transform(String), text])).min(1).max(10)
+  }).refine(oneBulkRule, ONE_BULK_RULE).superRefine((value, ctx) => {
+    const pattern = value.direction === 'JIRA_TO_FRESH' ? /^[A-Z][A-Z0-9_]*-\d+$/i : /^[1-9]\d*$/;
+    const message = value.direction === 'JIRA_TO_FRESH' ? 'records must be Jira issue keys' : 'records must be Freshworks ticket ids';
+    if (value.records.some(record => !pattern.test(record))) ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['records'], message });
+  }),
   '/integrations/routing-check': previewTargetSchema.extend({ connectionId: text, rule: integrationSchema.optional() })
     .refine(onePreviewTarget, 'Provide exactly one of jiraKey or freshTicketId'),
   '/jira/jql/test': z.object({ connectionId: text, jql: text, projectKey: optionalText, issueType: optionalText }),
@@ -457,6 +473,9 @@ function normalizeCommentHeaderTemplates(value: CommentHeaderTemplates | null): 
 /** Rule settings that a request may remove with null (absent keeps the stored value). */
 type NullableRuleSettings = { titleTemplates?: TitleTemplates | null; commentHeaderTemplates?: CommentHeaderTemplates | null; labelTagFilter?: LabelTagFilter | null;
   scheduleTimezone?: string | null; workingDays?: number[] | null; holidayDates?: string[] | null; slug?: string | null };
+
+/** What both bulk preview routes take: a saved rule's id or a draft, and the direction. */
+type BulkPreviewBody = { integrationId?: string; rule?: Parameters<typeof buildIntegrationRule>[0]; direction: 'JIRA_TO_FRESH' | 'FRESH_TO_JIRA' };
 
 /** Applies POST /integrations defaults for absent optional fields, preserving values from an existing rule. */
 function buildIntegrationRule(body: Omit<Partial<IntegrationRule>, keyof NullableRuleSettings> & NullableRuleSettings & Pick<IntegrationRule, 'jiraProjectKey' | 'jiraIssueType'>,
@@ -2096,6 +2115,7 @@ export async function apiRoutes(
       const result: RulePreviewResult = { ...await previewRule(db, clients, rule, body), integrationId };
       return result;
     } catch (err: any) {
+      if (err instanceof PreviewTargetMissingError) return reply.code(404).send({ error: err.message });
       if (err?.response?.status === 404) {
         return reply.code(404).send({ error: body.jiraKey ? `Jira issue ${body.jiraKey} not found` : `Freshworks ticket ${body.freshTicketId} not found` });
       }
@@ -2125,6 +2145,65 @@ export async function apiRoutes(
     const { jiraConnectionId, freshConnectionId } = rule;
     return sendRulePreview(reply, rule, target, () => syncEngine.clientsForConnections(jiraConnectionId, freshConnectionId),
       noConnections, existing?.id ?? null);
+  });
+
+  /**
+   * The rule and clients of a bulk preview, saved (`integrationId`) or a draft normalised as in preview-draft. Replies as
+   * the single preview does and returns undefined when the preview cannot run.
+   */
+  const bulkPreviewTarget = (reply: FastifyReply, body: BulkPreviewBody): { rule: IntegrationRule; clients: IntegrationClients } | undefined => {
+    let rule: IntegrationRule;
+    let resolveClients: () => IntegrationClients | null;
+    let noClients = 'Integration has no Jira and Freshworks connections assigned';
+    if (body.rule) {
+      rule = buildIntegrationRule(body.rule, body.rule.id ? db.getIntegration(body.rule.id) : null);
+      noClients = 'Select a Jira and a Freshworks connection to preview the rule';
+      const { jiraConnectionId, freshConnectionId } = rule;
+      if (!jiraConnectionId || !freshConnectionId) return void reply.code(400).send({ error: noClients });
+      const typeError = connectionTypeError(db, rule);
+      if (typeError) return void reply.code(400).send({ error: typeError });
+      resolveClients = () => syncEngine.clientsForConnections(jiraConnectionId, freshConnectionId);
+    } else {
+      const saved = db.getIntegration(body.integrationId!);
+      if (!saved) return void reply.code(404).send({ error: 'Integration not found' });
+      rule = saved;
+      resolveClients = () => syncEngine.getClients(saved.id);
+    }
+    let clients: IntegrationClients | null;
+    try {
+      clients = resolveClients();
+    } catch (error) {
+      if (error instanceof ConnectionUnreadableError) return void reply.code(409).send({ error: error.message });
+      throw error;
+    }
+    if (!clients) return void reply.code(400).send({ error: noClients });
+    if (rule.direction !== 'BIDIRECTIONAL' && rule.direction !== body.direction) {
+      return void reply.code(400).send({ error: 'Integration does not permit the requested sync direction' });
+    }
+    return { rule, clients };
+  };
+
+  // Bulk preview (JFSHD-157): read-only, like the previews above. The dashboard asks for the records once and previews
+  // them in small batches, so the server keeps no job state.
+  fastify.post('/integrations/preview-bulk/records', async (req: FastifyRequest, reply: FastifyReply) => {
+    const body = req.body as BulkPreviewBody & Omit<BulkRecordsRequest, 'direction'>;
+    const target = bulkPreviewTarget(reply, body);
+    if (!target) return reply;
+    try {
+      return await listPreviewRecords({ db, rateLimitPause: opts.rateLimitPause }, target.clients, target.rule, body);
+    } catch (error) {
+      if (error instanceof PreviewPausedError) return reply.code(429).send({ error: error.message, pausedUntil: error.stopped.pausedUntil });
+      const { sanitizedMessage } = classifySyncError(error);
+      if (!isKnownProviderValidationError(error)) return reply.code(500).send({ error: sanitizedMessage });
+      return reply.code(400).send({ error: sanitizedMessage, ...(body.query && { field: 'query' }) });
+    }
+  });
+
+  fastify.post('/integrations/preview-bulk', async (req: FastifyRequest, reply: FastifyReply) => {
+    const body = req.body as BulkPreviewBody & { records: string[] };
+    const target = bulkPreviewTarget(reply, body);
+    if (!target) return reply;
+    return previewRecords({ db, rateLimitPause: opts.rateLimitPause }, target.clients, target.rule, body.direction, body.records);
   });
 
   // One record against every rule on its site, and the wizard's unsaved rule when the body carries one (normalised as

@@ -142,6 +142,17 @@ function selectTransition(candidates: any[], rows: JiraTransitionField[], issueF
 }
 
 /**
+ * The configured path and transition fields of a destination status. `configured` false: the move is one transition list
+ * and one transition, without an issue read first (also what the bulk preview's request estimate asks, JFSHD-157).
+ */
+export function transitionSetup(status: string, options?: JiraTransitionOptions) {
+  const path = options?.paths?.find(entry => sameName(entry.jiraStatus, status));
+  const via = path?.via ?? [];
+  const rows = (options?.fields ?? []).filter(row => sameName(row.jiraStatus, status) || via.some(name => sameName(row.jiraStatus, name)));
+  return { path, via, rows, configured: Boolean(path) || rows.length > 0 };
+}
+
+/**
  * Moves the issue into `status`. Without configured transition fields or a path for the status, this is the
  * original behaviour: the first transition whose destination (else whose name) matches. With them, the screen
  * fields of the rule are sent, and when no transition leads to the status directly, the rule's intermediate
@@ -149,11 +160,9 @@ function selectTransition(candidates: any[], rows: JiraTransitionField[], issueF
  * An error after a transition was made carries `jiraTransitionHops` (see {@link jiraTransitionHops}).
  */
 export async function transitionJiraIssue(client: JiraClient, issueKey: string, status: string, options?: JiraTransitionOptions): Promise<JiraTransitionResult> {
-  const path = options?.paths?.find(entry => sameName(entry.jiraStatus, status));
-  const via = path?.via ?? [];
-  const rows = (options?.fields ?? []).filter(row => sameName(row.jiraStatus, status) || via.some(name => sameName(row.jiraStatus, name)));
+  const { via, rows, configured } = transitionSetup(status, options);
   const trace = currentTrace();
-  if (!path && !rows.length) {
+  if (!configured) {
     trace?.debug(`Transition of ${issueKey} to "${status}": no transition fields or path configured for it, the first transition leading there is used`);
     if (await client.transitionIssueToStatus(issueKey, status)) return { moved: true, skippedFields: [], unmatchedFields: [] };
     const issue = await client.getIssue(issueKey);

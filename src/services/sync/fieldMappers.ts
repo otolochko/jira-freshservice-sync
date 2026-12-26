@@ -618,3 +618,47 @@ export function mapCustomFieldsFreshToJira(
   fieldTrace?.summary();
   return res;
 }
+
+/**
+ * The source values that a field mapping's own value mapping has no entry for, which the mapping passes send as they are
+ * (rule preview, JFSHD-157). The mappings are selected as in {@link mapCustomFieldsJiraToFresh} and
+ * {@link mapCustomFieldsFreshToJira}: direction, switches, and the first mapping into a target. Each value is read by the
+ * pass itself, run on that mapping alone without its value mapping and fallbacks, so an empty source gives nothing.
+ */
+export function findUnmappedValues(integration: IntegrationRule, record: JiraIssueFields | FreshTicket, direction: 'JIRA_TO_FRESH' | 'FRESH_TO_JIRA',
+  isCreate: boolean, issueKey?: string, freshAgents?: Map<string, number | undefined>): Array<{ field: string; value: unknown }> {
+  const toFresh = direction === 'JIRA_TO_FRESH';
+  const written = new Set<string>();
+  const unmapped: Array<{ field: string; value: unknown }> = [];
+  for (const mapping of integration.fieldMappings) {
+    if (mapping.direction === (toFresh ? 'FRESH_TO_JIRA' : 'JIRA_TO_FRESH')) continue;
+    if (!toFresh && isJiraIssueKeyField(mapping.jiraField)) continue;
+    if ((isCreate ? mapping.syncOnCreate : mapping.syncOnUpdate) === false) continue;
+    const jiraTarget = jiraTargetField(mapping.jiraField);
+    const target = toFresh ? freshTargetField(mapping.freshField) : jiraTarget === 'title' ? 'summary' : jiraTarget;
+    if (written.has(target)) continue;
+    written.add(target);
+    if (!mapping.valueMapping?.length) continue;
+
+    const alone = { ...integration, fieldMappings: [{ ...mapping, valueMapping: undefined, defaultValueOnCreate: undefined, emptyFallback: undefined }] };
+    let field: string;
+    let value: unknown;
+    if (toFresh) {
+      const mapped = mapCustomFieldsJiraToFresh(alone, record as JiraIssueFields, isCreate, issueKey, freshAgents);
+      const { kind, key } = classifyFreshField(mapping.freshField);
+      const system = target === 'subject' || target === 'description';
+      field = system ? target : kind === 'custom' ? `custom_fields.${key}` : key;
+      value = system ? mapped[target] : mapped[kind][key];
+    } else {
+      const mapped = mapCustomFieldsFreshToJira(alone, record as FreshTicket, isCreate);
+      field = target;
+      value = target === 'summary' || target === 'description' ? mapped[target]
+        : ['priority', 'assignee', 'status'].includes(target) ? mapped.system[target] : mapped.custom[target];
+    }
+    for (const item of Array.isArray(value) ? value : [value]) {
+      if (item === undefined || item === null || item === '') continue;
+      if (!findValueMappingEntry(item, mapping.valueMapping, direction)) unmapped.push({ field, value: item });
+    }
+  }
+  return unmapped;
+}
