@@ -6,14 +6,15 @@ import type { IntegrationClients } from './handlerContext.js';
 import { newestCommentHeader } from './commentSync.js';
 import { matchesFreshNewItem } from './freshRouting.js';
 import { jiraRoutingMismatch } from './jiraRouting.js';
-import { classifyFreshField } from './fieldMapping.js';
+import { classifyFreshField, freshTargetField } from './fieldMapping.js';
 import { extractFieldValue, findPreferredFieldMapping, findUnmappedValues } from './fieldMappers.js';
 import { isLabelTagMapping, mergeLabelTags, sameLabelTagSet } from './labelTagMerge.js';
-import { firstFieldChange, freshTargetSnapshot, jiraFieldMatches, jiraStatusCategory, jiraTargetSnapshot } from './linkSnapshots.js';
+import { buildJiraBaseline, firstFieldChange, freshTargetSnapshot, jiraFieldMatches, jiraStatusCategory, jiraTargetSnapshot } from './linkSnapshots.js';
 import { explainFreshPriorityToJira, explainFreshStatusToJira, explainJiraPriorityToFresh, explainJiraStatusToFresh, hasStatusRowsFor } from './statusPriorityMapping.js';
 import { classifySyncError } from '../queue/errorClassifier.js';
 import { addFreshResolveFields, closesFreshTicket } from './freshResolveFields.js';
 import { findExistingLinkByJiraId } from './jiraToFresh.js';
+import { holdsStatusMapping, jiraBaselineUnderHold, jiraStatusHold, jiraStatusLeftUnsynced } from './statusHold.js';
 import { explainFreshAgentToJiraUser, jiraUserMapping } from './userMapping.js';
 import { freshCreateTicketType } from '../freshservice/freshClient.js';
 import { normalizeFreshPayload } from '../freshservice/freshPayload.js';
@@ -26,7 +27,6 @@ import { sameSiteSkipReason } from './handlerSteps.js';
 const NOT_PREVIEWED = ['comments', 'attachments', 'inline images', 'subtasks'];
 const FULL_SYNC_NOTE = 'Shows a full sync. A normal poll writes only the fields whose source changed since the last sync.';
 
-const same = (a: unknown, b: unknown): boolean => JSON.stringify(a ?? null) === JSON.stringify(b ?? null);
 const messageOf = (error: unknown): string => error instanceof Error ? error.message : String(error);
 const valueText = (value: unknown): string => typeof value === 'string' ? value : JSON.stringify(value) ?? '';
 
@@ -52,6 +52,34 @@ export interface PreviewOptions {
   records?: PreviewRecords;
   /** Throw a rate limit that would otherwise be listed in `errors`, so that a batch can stop (Project Pitfalls §20). */
   throwRateLimits?: boolean;
+}
+
+/** The record on the other side of a pair is gone; the error names it, not the previewed record. */
+export class PreviewTargetMissingError extends Error {}
+
+async function readTarget<T>(name: string, read: Promise<T>): Promise<T> {
+  try {
+    return await read;
+  } catch (error) {
+    if ((error as { response?: { status?: number } })?.response?.status !== 404) throw error;
+    throw new PreviewTargetMissingError(`Linked ${name} not found`);
+  }
+}
+
+const isScalar = (value: unknown): boolean => ['string', 'number', 'boolean'].includes(typeof value);
+
+/**
+ * Whether the ticket already holds a value as the client would send it: `Support (ID: 123)` as the number, an empty text
+ * as no value. Freshworks can return a number for a text and the other way round, and Freshservice stores a date as that
+ * day's midnight UTC (Project Pitfalls §9).
+ */
+function freshFieldMatches(field: string, value: unknown, current: unknown): boolean {
+  let sent = value;
+  try {
+    sent = normalizeFreshPayload({ [field]: value })[field];
+  } catch { /* finishFreshUpdate lists the error */ }
+  if (typeof sent === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(sent) && jiraFieldMatches(`${sent}T00:00:00Z`, current)) return true;
+  return jiraFieldMatches(sent, current) || (isScalar(sent) && isScalar(current) && String(sent) === String(current));
 }
 
 function addError(result: RulePreviewResult, error: unknown, options: PreviewOptions): void {
@@ -216,6 +244,31 @@ function finishFreshUpdate(result: RulePreviewResult, integration: IntegrationRu
   }
 }
 
+/**
+ * Takes the fields out of an update that the handler keeps although the sync is a full one: the Jira status, and the
+ * mappings held with it, while an earlier run holds the pair's status and the Jira value has not changed since.
+ */
+function dropHeldStatus(result: RulePreviewResult, integration: IntegrationRule, link: SyncLink, issue: JiraIssue, payload: Map<string, unknown>): void {
+  const hold = jiraStatusHold(link, integration);
+  if (!hold.pendingHeld && !hold.freshStatusKept) return;
+  const { snapshot } = buildJiraBaseline(issue, integration);
+  const baseline = jiraBaselineUnderHold(hold, link.metadata?.jiraSnapshot, snapshot);
+  for (const [field, value] of payload) {
+    if (value === undefined) continue;
+    const custom = field.startsWith('custom_fields.');
+    const mapping = custom
+      ? findPreferredFieldMapping(integration.fieldMappings, 'JIRA_TO_FRESH', false, m => freshTargetField(m.freshField) === `custom.${field.slice('custom_fields.'.length)}`)
+      : freshStandardMapping(integration, field);
+    const held = mapping ? holdsStatusMapping(hold, mapping) : field === 'status';
+    const changed = baseline && (mapping ? !jiraFieldMatches(baseline.customFields?.[mapping.jiraField], snapshot.customFields?.[mapping.jiraField]) : baseline.status !== snapshot.status);
+    if (!held || changed) continue;
+    payload.delete(field);
+    result.missingMappings = result.missingMappings.filter(miss => miss.field !== field);
+    result.reasons.push(`Not written: ${field} (held: ${hold.freshStatusKept ? `an earlier sync left Freshworks status ${String(link.metadata?.unsyncedStatus?.status)} as it is`
+      : 'an earlier status change in Jira is not finished'}; only a change of the Jira value is sent)`);
+  }
+}
+
 async function previewJiraToFresh(db: AppDatabase, clients: IntegrationClients, integration: IntegrationRule, jiraKey: string,
   options: PreviewOptions): Promise<RulePreviewResult> {
   const { jiraClient, freshClient, jiraConnectionId, freshConnectionId } = clients;
@@ -344,7 +397,7 @@ async function previewJiraToFresh(db: AppDatabase, clients: IntegrationClients, 
   if (integration.conflictResolution === 'FRESH_WINS') {
     result.reasons.push('Conflict policy FRESH_WINS: automatic (polling) field writes from Jira are blocked for linked records; a manual sync still writes them');
   }
-  const target: FreshTicket = records.ticket = await freshClient.getTicket(link.freshTicketId);
+  const target: FreshTicket = records.ticket = await readTarget(`Freshworks ticket ${link.freshTicketId}`, freshClient.getTicket(link.freshTicketId));
   const summaryMapping = findPreferredFieldMapping(integration.fieldMappings, 'JIRA_TO_FRESH', false, m => m.freshField === 'subject' || m.freshField === 'title');
   const descriptionMapping = findPreferredFieldMapping(integration.fieldMappings, 'JIRA_TO_FRESH', false, m => m.freshField === 'description');
   const syncSummary = !summaryMapping || (summaryMapping.direction !== 'FRESH_TO_JIRA' && summaryMapping.syncOnUpdate !== false);
@@ -362,6 +415,7 @@ async function previewJiraToFresh(db: AppDatabase, clients: IntegrationClients, 
   if (!hasStandardMapping('responder_id')) payload.set('responder_id', mappedResponderId);
   for (const [key, value] of Object.entries(mappedCustomFields.custom ?? {})) payload.set(`custom_fields.${key}`, value);
   for (const [key, value] of Object.entries(mappedCustomFields.standard ?? {})) payload.set(key, value);
+  dropHeldStatus(result, integration, link, issue, payload);
   // Labels -> tags: the merge the handler writes, so tags that never came from Jira stay (JFSHD-110).
   const tagsMapping = freshStandardMapping(integration, 'tags');
   const mergesTags = payload.get('tags') !== undefined && tagsMapping !== undefined && isLabelTagMapping(tagsMapping);
@@ -384,7 +438,7 @@ async function previewJiraToFresh(db: AppDatabase, clients: IntegrationClients, 
     } else if (field === 'type') {
       // The handler's check: on Freshservice a differing type fails the update and an equal one is not written.
       current = target.type;
-      changes = !same(current, value);
+      changes = !freshFieldMatches(field, value, current);
       try {
         if (!await freshUpdateWritesType(freshPlatform, value, async () => target)) changes = false;
       } catch (error) {
@@ -392,7 +446,7 @@ async function previewJiraToFresh(db: AppDatabase, clients: IntegrationClients, 
       }
     } else {
       current = field.startsWith('custom_fields.') ? target.custom_fields?.[field.slice('custom_fields.'.length)] : target[field];
-      changes = !same(current, value);
+      changes = !freshFieldMatches(field, value, current);
     }
     result.fields.push({ field, current, proposed: value, changes });
   }
@@ -526,7 +580,7 @@ async function previewFreshToJira(db: AppDatabase, clients: IntegrationClients, 
   if (integration.conflictResolution === 'JIRA_WINS') {
     result.reasons.push('Conflict policy JIRA_WINS: automatic (polling) field writes from Freshworks are blocked for linked records; a manual sync still writes them');
   }
-  const target: JiraIssue = records.issue = await jiraClient.getIssue(link.jiraIssueKey);
+  const target: JiraIssue = records.issue = await readTarget(`Jira issue ${link.jiraIssueKey}`, jiraClient.getIssue(link.jiraIssueKey));
   const tf = target.fields ?? {};
   const summaryMapping = findPreferredFieldMapping(integration.fieldMappings, 'FRESH_TO_JIRA', false, m => ['summary', 'title'].includes(m.jiraField.replace(/^fields\./, '')));
   const descriptionMapping = resolved.systemMapping('description');
@@ -545,7 +599,13 @@ async function previewFreshToJira(db: AppDatabase, clients: IntegrationClients, 
       changes: normalizeDescription(currentHtml) !== normalizeDescription(expected) &&
         !(typeof description === 'string' && jiraHoldsTransferredImages(db, link, target, ticket, description)) });
   }
-  if (targetJiraStatus) {
+  const freshBaseline = link.metadata?.freshSnapshot;
+  // The unfinished initial status of a creation is written before the handler asks about the hold.
+  const held = !resolved.statusMapping && !link.metadata?.pendingPostCreate && jiraStatusLeftUnsynced(link, integration)
+    && (!freshBaseline || freshBaseline.status === ticket.status);
+  if (targetJiraStatus && held) {
+    result.reasons.push(`Not written: status (held: an earlier sync left Jira status ${JSON.stringify(link.metadata?.unsyncedStatus?.status)} as it is; only a change of the ticket's status moves the issue)`);
+  } else if (targetJiraStatus) {
     const current = tf.status?.name;
     result.fields.push({ field: 'status', current, proposed: targetJiraStatus,
       changes: String(current ?? '').toLowerCase() !== targetJiraStatus.toLowerCase() });

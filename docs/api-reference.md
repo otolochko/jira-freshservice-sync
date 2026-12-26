@@ -2376,7 +2376,7 @@ Rule dry-run: computes what the rule would do to one Jira issue or Freshworks ti
 
 For `UPDATE`, `proposed` is a full sync. A normal poll writes only the fields whose source changed since the last sync.
 
-- **Errors** (`{ "error": "..." }`): `404` unknown integration or source record not found; `400` both or neither key, a key that does not fit the rule's direction, a Jira key from another project, or missing connections; `409` a connection of the rule [cannot be read](#get-apiconnections) (the fixed `Jira connection "<name>" (<id>) cannot be read: …` text, never the stored value; [Project Pitfalls §25](project-pitfalls.md)); `500` provider failure (sanitized).
+- **Errors** (`{ "error": "..." }`): `404` unknown integration, source record not found, or its linked record gone (`Linked Freshworks ticket 4521 not found`); `400` both or neither key, a key that does not fit the rule's direction, a Jira key from another project, or missing connections; `409` a connection of the rule [cannot be read](#get-apiconnections) (the fixed `Jira connection "<name>" (<id>) cannot be read: …` text, never the stored value; [Project Pitfalls §25](project-pitfalls.md)); `500` provider failure (sanitized).
 
 ```bash
 curl -H "Authorization: Bearer $MANAGEMENT_API_TOKEN" -X POST http://localhost:3000/api/integrations/7f8b9c1d-2e3a-4b5c-6d7e-8f9a0b1c2d3e/preview \
@@ -2425,7 +2425,7 @@ Which records a bulk preview runs on ([Sync Engine](sync-engine.md#bulk-preview-
   - `source` (required): `LINKED` (the rule's pairs, newest synced first) or `QUERY` (a search on the source side).
   - `query` (string, only with `QUERY`): JQL or a Freshworks filter. Without it, the rule's own scope.
   - `limit` (integer 1 to 200, default 50).
-- **200 OK**: `id` is a Jira key or a Freshworks ticket id as a string; a `LINKED` record has no `title`. `total` counts all records of the source, also those past the limit (for Jira it is an estimate); `null` when the listing gives none. `complete` is `true` only when the listing reached its end within the limit, so that `records` are all there are.
+- **200 OK**: `id` is a Jira key or a Freshworks ticket id as a string; a `LINKED` record has no `title`. `total` counts all records of the source, also those past the limit (for Jira it is an estimate); `null` when the listing gives none, or when its total also counts tickets outside the rule's department or company and the listing did not end. `complete` is `true` only when the listing reached its end within the limit, so that `records` are all there are.
 
 ```json
 { "records": [{ "id": "ITSM-304", "title": "VPN gateway packet drops in US-East" }], "total": 1240, "complete": false }
@@ -2465,8 +2465,8 @@ Previews up to 10 records, in order, one after another. Read-only.
 
 | Field | Description |
 |---|---|
-| `action` | `CREATE`, `UPDATE`, `NO_CHANGE` (linked, a full sync writes nothing), `SKIP` or `ERROR` (this record could not be previewed; `errors` says why, the other records go on). |
-| `changes` | Only the fields that change, as text; `current` is absent without a target value. A value over 500 characters is cut, ends in `…` and sets `valuesShortened`. |
+| `action` | `CREATE`, `UPDATE`, `NO_CHANGE` (linked, a full sync would leave every value as it is), `SKIP` or `ERROR` (this record could not be previewed; `errors` says why, the other records go on). |
+| `changes` | Only the fields that change, as text; `null` is an empty value, and `current` is absent without a target value. A value over 500 characters is cut, ends in `…` and sets `valuesShortened`. |
 | `conflict`, `missingMappings` | As in the [single preview](#post-apiintegrationsidpreview). |
 | `requests` | Estimated HTTP requests of a full sync of this record for its fields and link artifacts; zeros for `ERROR`. Not counted: comments, attachments, inline images and sub-tasks; metadata that the clients cache and all records of a rule share (ticket field definitions, date fields, the Jira create screen); retries and further pages; the further hops of a transition path, a status the workflow offers no transition into, and a transition into the status the issue already has; unfinished steps of an earlier run other than the marker cleanup. |
 | `stopped` | `null`, or `{ reason, pausedUntil }` when a rate limit of either site ended the batch. `rows` holds the records before it; the record that met the limit has no row. |

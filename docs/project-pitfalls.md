@@ -1145,6 +1145,14 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
   - **Why:** a pair that only got such a field was shown as "no change", also for every pair of a rule whose link field
     was just configured.
   - **Check:** the test of link and resolve fields in `src/tests/bulkPreview.test.ts`.
+- **Rule (what counts as a change):** the ticket's value is compared with what the client sends (`freshFieldMatches`: ids
+  and codes through `normalizeFreshPayload`, then without regard to number or text, list order and the form of an empty
+  value). A status an earlier run holds (`unsyncedStatus`, an unfinished path, §30 and §50) is no change either; the
+  handlers and the preview ask `statusHold.ts`, so a new kind of hold goes there.
+  - **Why:** `"2"` against `2` or an empty text against `null` made every synced pair a "would update", and a held status
+    promised a move that no sync makes.
+  - **Check:** the test of types and empty forms in `src/tests/bulkPreview.test.ts`, the held status test in
+    `src/tests/bulkPreviewRequests.test.ts`.
 - **Rule (request estimate):** `estimateSyncRequests` is a model of the handlers' provider requests, not a count of
   them. A change to the provider requests of a handler must change it in the same change.
   - **Why:** the estimate is what the operator compares with the providers' rate limits.
@@ -1154,7 +1162,9 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
   images, sub-tasks and retries. Another rule may take a new record first (§42). Without rows, a value that the last
   branch of the built-in table stands for is not a missing mapping: Freshworks priority 2, a Jira priority named Medium
   or Normal, a Jira status of the "To Do" category or without a category. An assignee whose own agent is also the
-  fallback agent, found by e-mail, is listed as unmatched. A create row does not list the link fields written after it.
+  fallback agent, found by e-mail, is listed as unmatched. A create row does not list the link fields written after it, nor
+  the status and priority 2 that the client sends when no mapping gives one. The initial Jira status of an unfinished
+  creation (`pendingPostCreate`) is written with the creation's fallback, which the preview of the pair does not show.
   A date in a resolve field is shown without the start of day in the connection's time zone that the handler adds.
 - **Rule (JFSHD-168):** the routing check (`src/services/sync/routingCheck.ts`) calls the handlers' decisions:
   `jiraRoutingMismatch`, `freshRoutingMismatch`, `resolveActiveTriggerFilters` / `matchesTriggerFilters`,

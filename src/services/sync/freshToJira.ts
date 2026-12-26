@@ -11,6 +11,7 @@ import { describeSkippedJiraFields, type JiraFieldMetaMap } from './jiraFieldSha
 import { createWithRecovery, needsCreationRecoveryReview, guardPendingCreationTarget, CREATION_RECOVERY_REVIEW_MESSAGE } from './creationRecovery.js';
 import { extractJiraCustomFields, findPreferredFieldMapping, isJiraIssueKeyField, jiraMappedStatus, jiraTargetField, mapCustomFieldsFreshToJira } from './fieldMappers.js';
 import { isJiraStatusField } from './fieldMapping.js';
+import { jiraStatusLeftUnsynced } from './statusHold.js';
 import { describeTriggerFilters, matchesTriggerFilters, resolveActiveTriggerFilters, traceTriggerFilters } from './triggerFilters.js';
 import type { JiraClient } from '../jira/jiraClient.js';
 import { buildFreshBaseline, buildJiraBaseline, calculateChecksum, changedMappingSignatureKeys, completeJiraBaseline, firstFieldChange, jiraFieldMatches, jiraStatusCategory, jiraTargetSnapshot, keepValueMapping, mappingSignatures, recordJiraWrite, snapshotFieldChanges, storedJiraDescription, valueMappingReplay, withValueMappings, type SnapshotFieldChange } from './linkSnapshots.js';
@@ -937,10 +938,7 @@ export async function handleFreshEvent(ctx: SyncHandlerContext, event: FreshSync
       // A Jira status a Jira -> Freshworks run deliberately left unsynced (JFSHD-214) is held while the issue still has it:
       // a forced run or a status row edit does not move it; a real change of the ticket's status still does.
       const unsynced = link.metadata?.unsyncedStatus;
-      // Only for a rule that syncs Jira -> Freshworks (as jiraStatusHeld there) and a Jira status the rows decide (no field
-      // mapping owns it, which has its own change detection).
-      const jiraStatusKept = !explicitRecoveryResume && integration.direction !== 'FRESH_TO_JIRA' && !statusMapping && unsynced?.side === 'JIRA'
-        && link.metadata?.jiraSnapshot?.status !== undefined && String(link.metadata.jiraSnapshot.status) === String(unsynced.status);
+      const jiraStatusKept = !explicitRecoveryResume && !statusMapping && jiraStatusLeftUnsynced(link, integration);
       // A marker of a side this rule no longer syncs from is dropped: nothing would clear it.
       const dropMarker = integration.direction === 'FRESH_TO_JIRA' && unsynced?.side === 'JIRA';
       if (jiraStatusKept) withTrace(trace => trace.info(`Jira status held: the issue keeps "${String(unsynced?.status)}", which a Jira → Freshworks run left unsynced; only a change of the ticket's status moves it`, { unsyncedStatus: unsynced }));

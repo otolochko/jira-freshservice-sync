@@ -8,11 +8,12 @@ import { stampRunRuleVersion } from '../../db/logRun.js';
 import { acquireRecordLocks, assertWithinSchedule, cleanupCreationMarker, RecordBusyError, reportDiagnostic, ruleMappingsForTrace, skipSameSiteRecord, traceDetail, traceFieldDifference, traceHandlerStart, traceJiraSource, traceLink, traceRunFailure, writeLinkArtifacts } from './handlerSteps.js';
 import { buildJiraToFreshCreateInput, freshCreateWorkspace, freshUpdateWritesType, jiraToFreshUpdateSubject, preflightFreshCreatePayload, resolveJiraToFreshValues, startFreshDatesAtLocalMidnight } from './ruleMapping.js';
 import { createWithRecovery, findFreshCreationMarker, needsCreationRecoveryReview, guardPendingCreationTarget, CREATION_RECOVERY_REVIEW_MESSAGE } from './creationRecovery.js';
-import { classifyFreshField, isJiraStatusField } from './fieldMapping.js';
+import { classifyFreshField } from './fieldMapping.js';
+import { holdsStatusMapping, jiraBaselineUnderHold, jiraStatusHold } from './statusHold.js';
 import { addFreshResolveFields, leavesFreshTicketClosed } from './freshResolveFields.js';
 import { extractFreshCustomFields, findPreferredFieldMapping, freshTargetField } from './fieldMappers.js';
 import { describeTriggerFilters, matchesTriggerFilters, resolveActiveTriggerFilters, traceTriggerFilters } from './triggerFilters.js';
-import { buildJiraBaseline, changedMappingSignatureKeys, compareJiraField, completeJiraBaseline, firstFieldChange, freshTargetSnapshot, jiraFieldMatches, keepValueMapping, mappingSignatures, recordFreshWrite, snapshotFieldChanges, valueMappingReplay, withValueMappings, type MappingReplayDecision } from './linkSnapshots.js';
+import { buildJiraBaseline, changedMappingSignatureKeys, compareJiraField, firstFieldChange, freshTargetSnapshot, jiraFieldMatches, keepValueMapping, mappingSignatures, recordFreshWrite, snapshotFieldChanges, valueMappingReplay, withValueMappings, type MappingReplayDecision } from './linkSnapshots.js';
 import { jiraRoutingMismatch } from './jiraRouting.js';
 import { handleJiraSubtask } from './subtaskSync.js';
 import { freshDescriptionToWrite } from './descriptionImageSync.js';
@@ -619,24 +620,10 @@ export async function handleJiraEvent(ctx: SyncHandlerContext, event: JiraSyncEv
         // A Freshworks status a Freshworks -> Jira run deliberately left unsynced (JFSHD-214) is held the same way while the
         // ticket still has it: a forced run or a status row edit does not write the Jira status over it.
         const unsynced = link.metadata?.unsyncedStatus;
-        const pendingHeld = !explicitRecoveryResume && integration.direction !== 'JIRA_TO_FRESH' &&
-          Boolean(link.metadata?.pendingJiraTransition || link.metadata?.pendingPostCreate);
-        const freshStatusKept = !explicitRecoveryResume && integration.direction !== 'JIRA_TO_FRESH' && unsynced?.side === 'FRESH'
-          && link.metadata?.freshSnapshot?.status !== undefined && String(link.metadata.freshSnapshot.status) === String(unsynced.status);
-        const jiraStatusHeld = pendingHeld || freshStatusKept;
-        // A held baseline without a status shows no Jira change since the hold: what the issue has now becomes the baseline,
-        // uncopied (JFSHD-217).
-        const storedJiraSnapshot = link.metadata?.jiraSnapshot;
-        const prevJiraSnapshot = jiraStatusHeld && storedJiraSnapshot && storedJiraSnapshot.status === undefined
-          ? completeJiraBaseline(storedJiraSnapshot, currentJiraSnapshot) : storedJiraSnapshot;
-        /**
-         * A field mapping held back like the status: while a Freshworks -> Jira status write is unfinished, one that copies the
-         * Jira status (to the Freshworks status or a custom field); while the ticket keeps a status left unsynced, one that
-         * writes the Freshworks status, whatever Jira field it reads (a mirror of the Jira status in a custom field is not held).
-         */
-        const heldStatusMapping = (mapping: FieldMapping | undefined): boolean => Boolean(mapping) && (
-          (pendingHeld && isJiraStatusField(mapping!.jiraField)) ||
-          (freshStatusKept && classifyFreshField(mapping!.freshField).kind === 'standard' && classifyFreshField(mapping!.freshField).key === 'status'));
+        const statusHold = explicitRecoveryResume ? { pendingHeld: false, freshStatusKept: false } : jiraStatusHold(link, integration);
+        const jiraStatusHeld = statusHold.pendingHeld || statusHold.freshStatusKept;
+        const prevJiraSnapshot = jiraBaselineUnderHold(statusHold, link.metadata?.jiraSnapshot, currentJiraSnapshot);
+        const heldStatusMapping = (mapping: FieldMapping | undefined): boolean => holdsStatusMapping(statusHold, mapping);
         // Trace only (Project Pitfalls §48): the fields this run leaves unchanged or out of the update, and why. Without a
         // session it stays undefined, and the optional calls below evaluate nothing.
         const fieldDecision = currentTrace() ? { unchanged: [] as string[], excluded: [] as Array<{ field: string; reason: string }>, added: [] as Array<{ field: string; reason: string }> } : undefined;

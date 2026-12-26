@@ -160,6 +160,20 @@ test('POST /api/integrations/:id/preview maps a provider 404 to 404 and other fa
   }
 });
 
+test('POST /api/integrations/:id/preview names the linked record when that one is gone', async t => {
+  const f = await createFixture();
+  try {
+    mockClients(t, f, { jira: { getIssue: async () => { throw Object.assign(new Error('nope'), { response: { status: 404 } }); } },
+      fresh: { getTicket: async () => ({ id: 7, subject: 'Ticket', status: 2, priority: 2 }) } });
+    const ids = saveConnectedIntegration(f.db, baseRule('rule-1'));
+    f.db.saveSyncLink({ id: 'l1', integrationId: 'rule-1', jiraIssueId: '9', jiraIssueKey: 'TEST-9', freshTicketId: 7, lastSyncedAt: '', ...ids });
+    const missing = await f.call('POST', '/api/integrations/rule-1/preview', { freshTicketId: 7 });
+    assert.deepEqual([missing.statusCode, missing.json()], [404, { error: 'Linked Jira issue TEST-9 not found' }]);
+  } finally {
+    await f.close();
+  }
+});
+
 // --- JFSHD-120: draft preview, JQL test, create metadata ---
 
 /** A client whose reads come from `reads`; any other method is a write and throws (as in rulePreview.test.ts). */

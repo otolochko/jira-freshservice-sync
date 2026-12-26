@@ -19,7 +19,7 @@ import { firstFieldChange, freshTargetSnapshot, jiraTargetSnapshot } from './lin
 import { freshStandardMapping, previewRule, type PreviewRecords } from './rulePreview.js';
 import { looksUpAgentByEmail } from './userMapping.js';
 
-/** Pages one Jira listing asks for at most: the limit needs few, the rest are for empty pages that are not the last. */
+/** Pages one listing asks for at most: the limit needs few, the rest are for empty Jira pages that are not the last and for tickets outside the scope. */
 const LISTING_PAGES = 10;
 
 /** A longer value of a row is cut to this many characters and ends in '…'. */
@@ -100,17 +100,20 @@ async function listFreshRecords(clients: IntegrationClients, integration: Integr
   const found = new Map<string, { id: string; title?: string }>();
   let total: number | null = null;
   let ended = false;
-  for (let page = 1; !ended && found.size < limit; page++) {
+  let outside = false; // a ticket of another department or company: the endpoint's total counts such ones too
+  for (let page = 1; !ended && found.size < limit && page <= LISTING_PAGES; page++) {
     const listing = await clients.freshClient.filterTickets(filter, page, integration.freshWorkspaceId, true);
     const known = read.size;
     for (const ticket of listing.tickets) read.add(ticket.id);
-    for (const ticket of ticketsInMigrationScope(filter, listing.tickets)) found.set(String(ticket.id), { id: String(ticket.id), title: ticket.subject });
+    const inScope = ticketsInMigrationScope(filter, listing.tickets);
+    outside ||= inScope.length < listing.tickets.length;
+    for (const ticket of inScope) found.set(String(ticket.id), { id: String(ticket.id), title: ticket.subject });
     total = listing.total ?? total;
     ended = total === null ? listing.tickets.length < listing.pageSize : read.size >= total;
     if (read.size === known) break;
   }
   // Without the endpoint's total, only a listing that ended says how many there are.
-  total ??= ended ? found.size : null;
+  if (outside || total === null) total = ended ? found.size : null;
   return { records: [...found.values()].slice(0, limit), total, complete: ended && found.size <= limit };
 }
 
@@ -307,8 +310,9 @@ async function previewRow(deps: BulkPreviewDeps, clients: IntegrationClients, in
   const result = await previewRule(deps.db, clients, integration, direction === 'JIRA_TO_FRESH' ? { jiraKey: id } : { freshTicketId: id },
     { commentHeader: false, records, throwRateLimits: true });
   let valuesShortened = false;
-  const text = (value: unknown): string => {
-    const full = value === undefined || value === null ? '-' : typeof value === 'string' ? value : JSON.stringify(value);
+  const text = (value: unknown): string | null => {
+    if (value === undefined || value === null) return null;
+    const full = typeof value === 'string' ? value : JSON.stringify(value);
     if (full.length <= BULK_VALUE_MAX) return full;
     valuesShortened = true;
     return `${full.slice(0, BULK_VALUE_MAX)}…`;

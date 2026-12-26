@@ -49,7 +49,7 @@ import { exportLogs } from '../services/http/logExport.js';
 import { exportTraces, integrationNamer, renderTraceFile } from '../services/trace/traceExport.js';
 import type { TraceRecordContextDeps } from '../services/trace/traceRecordContext.js';
 import { appVersion } from '../services/health/appVersion.js';
-import { previewRule } from '../services/sync/rulePreview.js';
+import { PreviewTargetMissingError, previewRule } from '../services/sync/rulePreview.js';
 import { listPreviewRecords, previewRecords, PreviewPausedError, type BulkRecordsRequest } from '../services/sync/bulkPreview.js';
 import { checkRouting, RoutingCheckError } from '../services/sync/routingCheck.js';
 import { ConnectionDiagnosticsError, diagnoseConnection, type ConnectionDiagnosticsInput } from '../services/health/connectionDiagnostics.js';
@@ -2115,6 +2115,7 @@ export async function apiRoutes(
       const result: RulePreviewResult = { ...await previewRule(db, clients, rule, body), integrationId };
       return result;
     } catch (err: any) {
+      if (err instanceof PreviewTargetMissingError) return reply.code(404).send({ error: err.message });
       if (err?.response?.status === 404) {
         return reply.code(404).send({ error: body.jiraKey ? `Jira issue ${body.jiraKey} not found` : `Freshworks ticket ${body.freshTicketId} not found` });
       }

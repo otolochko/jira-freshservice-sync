@@ -190,8 +190,18 @@ test('a Freshworks filter uses the rule\'s department, its total, and drops tick
     calls.push(args);
     return { tickets: [freshTicket(1, { department_id: 9 }), freshTicket(2, { department_id: 8 })], total: 2, pageSize: 30 };
   } });
-  assert.deepEqual(await f.list({ direction: 'FRESH_TO_JIRA' }), { records: [{ id: '1', title: 'Ticket 1' }], total: 2, complete: true });
+  assert.deepEqual(await f.list({ direction: 'FRESH_TO_JIRA' }), { records: [{ id: '1', title: 'Ticket 1' }], total: 1, complete: true }, 'the total of the endpoint counts the ticket outside too');
   assert.deepEqual(calls, [['department_id:9', 1, undefined, true]]);
+});
+
+test('a Freshworks listing whose tickets are all outside the scope stops after a few pages and says it is not whole', async t => {
+  let pages = 0;
+  const f = fixture(t, { freshDepartmentId: 9 }, {}, { filterTickets: async (_query: string, page: number) => {
+    pages++;
+    return { tickets: Array.from({ length: 30 }, (_, i) => freshTicket(page * 30 + i, { department_id: 8 })), total: 30_000, pageSize: 30 };
+  } });
+  assert.deepEqual(await f.list({ direction: 'FRESH_TO_JIRA', limit: 200 }), { records: [], total: null, complete: false });
+  assert.equal(pages, 10);
 });
 
 test('a listing that keeps returning the same page ends', async t => {
@@ -527,6 +537,15 @@ test('one bad record is a row and does not end the batch', async t => {
   assert.match(rows[2].errors[0], /^HTTP 500/);
   const fresh = fixture(t, {}, {}, { getTicket: async () => { throw Object.assign(new Error('gone'), { response: { status: 404 } }); } });
   assert.deepEqual((await fresh.preview('FRESH_TO_JIRA', ['8'])).rows[0].errors, ['Freshworks ticket 8 not found']);
+
+  // The record of the row exists; its linked one is gone.
+  const gone = async () => { throw Object.assign(new Error('HTTP 404'), { response: { status: 404 } }); };
+  const noTicket = fixture(t, {}, {}, { getTicket: gone });
+  noTicket.link();
+  assert.deepEqual((await noTicket.row()).errors, ['Linked Freshworks ticket 5 not found']);
+  const noIssue = fixture(t, {}, { getIssue: gone });
+  noIssue.link();
+  assert.deepEqual((await noIssue.row('FRESH_TO_JIRA')).errors, ['Linked Jira issue P-1 not found']);
 });
 
 test('a 429 in the middle keeps the rows so far, pauses the site and does not report the record', async t => {
@@ -562,4 +581,25 @@ test('a site that is paused already is not asked', async t => {
     reason: 'The Freshworks site is rate limited until 2026-05-01T10:00:30.000Z; try again after that',
     pausedUntil: '2026-05-01T10:00:30.000Z'
   } });
+});
+
+test('a synced pair is no change when the ticket holds a value in another type or an empty one in another form', async t => {
+  const mapping = (jiraField: string, freshField: string, to?: string) =>
+    ({ jiraField, freshField, direction: 'JIRA_TO_FRESH', ...(to === undefined ? {} : { valueMapping: [{ from: 'x', to }] }) });
+  const f = (issue: Record<string, unknown>, ticket: Record<string, unknown>) => {
+    const pair = fixture(t, {
+      statusMappings: [{ jiraStatus: 'Open', freshStatus: '2' }], priorityMappings: [{ jiraPriority: 'Medium', freshPriority: '2' }],
+      fieldMappings: [mapping('customfield_1', 'group_id', 'Support (ID: 123)'), mapping('customfield_2', 'custom_fields.cf_floor'),
+        mapping('customfield_3', 'custom_fields.cf_note'), mapping('customfield_4', 'custom_fields.cf_sites'), mapping('customfield_5', 'custom_fields.cf_day')]
+    } as any, { getIssue: async () => jiraIssue('P-1', { customfield_1: 'x', customfield_2: '5', customfield_3: null, customfield_4: ['a', 'b'], customfield_5: '2026-12-17', ...issue }) },
+    { dateTimezone: undefined, getTicket: async () => freshTicket(5, { subject: 'Summary of P-1', group_id: 123, custom_fields: { cf_floor: 5, cf_note: '', cf_sites: ['b', 'a'], cf_day: '2026-12-17T00:00:00Z' }, ...ticket }) });
+    pair.link();
+    return pair.row();
+  };
+  const same = await f({}, {});
+  assert.deepEqual([same.action, same.changes], ['NO_CHANGE', []]);
+  // The values themselves still count, and an emptied field is an empty value, not a dash.
+  assert.deepEqual((await f({ customfield_5: '2026-12-18' }, {})).changes.map(change => change.field), ['custom_fields.cf_day']);
+  const changed = await f({ customfield_2: null }, { group_id: 124 });
+  assert.deepEqual(changed.changes, [{ field: 'custom_fields.cf_floor', current: '5', proposed: null }, { field: 'group_id', current: '124', proposed: 'Support (ID: 123)' }]);
 });

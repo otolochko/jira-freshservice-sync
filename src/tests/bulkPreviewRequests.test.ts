@@ -109,6 +109,8 @@ interface Case {
   linked?: boolean | { metadata: SyncLinkMetadata };
   /** The run ends with this error, which the preview lists. */
   fails?: string;
+  /** Runs the handler as a forced full sync (Resync). */
+  forced?: boolean;
 }
 
 /** Previews one record, runs the polling handler on it and asserts that both providers got the estimated number of requests. */
@@ -132,8 +134,8 @@ async function assertEstimate(t: TestContext, direction: 'JIRA_TO_FRESH' | 'FRES
   const estimate = estimateSyncRequests(integration, result, { ...records, freshPlatform: 'freshservice' });
 
   const run = engineFor(db, remote);
-  const handled = toFresh ? run.engine.handleJiraEvent({ triggerSource: 'POLLING', integrationId: 'i', issue: { key: 'P-1' } })
-    : run.engine.handleFreshEvent({ triggerSource: 'POLLING', integrationId: 'i', ticket: { id: 42 } });
+  const handled = toFresh ? run.engine.handleJiraEvent({ triggerSource: 'POLLING', forceFieldSync: options.forced, integrationId: 'i', issue: { key: 'P-1' } })
+    : run.engine.handleFreshEvent({ triggerSource: 'POLLING', forceFieldSync: options.forced, integrationId: 'i', ticket: { id: 42 } });
   if (options.fails) await assert.rejects(handled, { message: options.fails });
   else await handled;
   assert.deepEqual(result.errors, options.fails ? [options.fails] : []);
@@ -301,6 +303,54 @@ test('J->F update that fails on its payload has read the ticket only when the ru
   const noDescription = { jiraField: 'description', freshField: 'description', direction: 'FRESH_TO_JIRA' } as const;
   const none = await assertEstimate(t, 'JIRA_TO_FRESH', { linked: true, fails, remote, rule: { conflictResolution: 'JIRA_WINS', fieldMappings: [group, noDescription] } });
   assert.deepEqual(none.estimate, { jira: ['source read'], fresh: [] });
+});
+
+/** A pair whose creation did not finish its initial Jira status, and whose issue was then moved to a status without a row. */
+function fixtureWithPendingCreation(t: TestContext, rows: Partial<IntegrationRule>) {
+  const db = new AppDatabase(':memory:');
+  t.after(() => db.close());
+  const ids = saveConnectedIntegration(db, rule(rows), { jiraConnectionId: addJiraConnection(db), freshConnectionId: addFreshConnection(db) });
+  const snapshot = { summary: 'Fresh subject', description: '', priority: 2 };
+  db.saveSyncLink({ id: 'l1', integrationId: 'i', jiraIssueId: '10', jiraIssueKey: 'P-1', freshTicketId: 42, lastSyncedAt: OLDER, ...ids,
+    metadata: { pendingPostCreate: true, unsyncedStatus: { side: 'JIRA', status: 'Blocked' }, jiraSnapshot: { ...snapshot, status: 'Blocked' }, freshSnapshot: { ...snapshot, status: 3 } } });
+  const remote: Remote = { issue: issue({ status: { name: 'Blocked' } }), ticket: ticket({ status: 3 }), transitions: [transition('31', 'In Progress')], jqlMatches: true, agents: [] };
+  return {
+    preview: () => previewRule(db, engineFor(db, remote).clients, db.getIntegration('i')!, { freshTicketId: 42 }, { commentHeader: false }),
+    run: async () => {
+      const { engine, calls } = engineFor(db, remote);
+      await engine.handleFreshEvent({ triggerSource: 'POLLING', integrationId: 'i', ticket: { id: 42 } });
+      return calls.jira;
+    }
+  };
+}
+
+// JFSHD-214: a status an earlier run left unsynced on purpose is not written over, also by a forced full sync.
+test('a held status is no change and costs no transition, unless the source status moved since', async t => {
+  const rows = { statusMappings: [{ jiraStatus: 'Open', freshStatus: 2 }, { jiraStatus: 'In Progress', freshStatus: 3 }] };
+  const snapshot = { summary: 'Before', description: '', priority: 2 };
+  const toFresh = async (jiraStatus: string) => assertEstimate(t, 'JIRA_TO_FRESH', {
+    forced: true, rule: { ...rows, conflictResolution: 'JIRA_WINS' }, remote: { ticket: ticket({ status: 4 }) },
+    linked: { metadata: { unsyncedStatus: { side: 'FRESH', status: 4 }, freshSnapshot: { ...snapshot, status: 4 }, jiraSnapshot: { ...snapshot, status: jiraStatus } } }
+  });
+  const kept = await toFresh('Open');
+  assert.equal(kept.result.fields.find(field => field.field === 'status'), undefined);
+  assert.ok(kept.result.reasons.includes('Not written: status (held: an earlier sync left Freshworks status 4 as it is; only a change of the Jira value is sent)'));
+  assert.equal((await toFresh('Done')).result.fields.find(field => field.field === 'status')?.changes, true);
+
+  const toJira = async (freshStatus: number) => assertEstimate(t, 'FRESH_TO_JIRA', {
+    forced: true, rule: { ...rows, conflictResolution: 'FRESH_WINS' }, remote: { ticket: ticket({ status: 3 }), transitions: [transition('31', 'In Progress')] },
+    linked: { metadata: { unsyncedStatus: { side: 'JIRA', status: 'Open' }, jiraSnapshot: { ...snapshot, status: 'Open' }, freshSnapshot: { ...snapshot, status: freshStatus } } }
+  });
+  const held = await toJira(3);
+  assert.equal(held.result.fields.find(field => field.field === 'status'), undefined);
+  assert.ok(held.result.reasons.includes('Not written: status (held: an earlier sync left Jira status "Open" as it is; only a change of the ticket\'s status moves the issue)'));
+  assert.ok(!held.estimate.jira.some(request => request.startsWith('transition')));
+  assert.ok((await toJira(2)).estimate.jira.includes('transition'));
+
+  // The unfinished initial status of a creation is written whatever the hold says.
+  const pending = fixtureWithPendingCreation(t, rows);
+  assert.equal((await pending.preview()).fields.find(field => field.field === 'status')?.changes, true);
+  assert.ok((await pending.run()).some(call => call.startsWith('post') && call.endsWith('/transitions')));
 });
 
 test('F->J update with tags merged into labels and the ticket id field', async t => {

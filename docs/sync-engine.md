@@ -765,9 +765,9 @@ The preview dialog's **Many records** mode runs the same preview on up to 200 re
 **Which records.**
 
 - **Linked pairs of this rule**: the rule's pairs from the database, the most recently synced first, with the exact total and no provider request. A draft of a new rule has none.
-- **Records matching a query**: a JQL search or a Freshworks filter on the source side. Without a query it is the rule's own scope: the project and issue type, newest first, or the rule's department or company. A Jira total is Jira's estimate. A Freshworks listing without a total is exact when it ended, else unknown. A Freshdesk query that matches more than 300 tickets can be sampled, although a migration refuses it.
+- **Records matching a query**: a JQL search or a Freshworks filter on the source side. Without a query it is the rule's own scope: the project and issue type, newest first, or the rule's department or company. A Jira total is Jira's estimate. A Freshworks listing without a total is exact when it ended, else unknown. A listing reads at most 10 pages. A Freshdesk query that matches more than 300 tickets can be sampled, although a migration refuses it.
 
-**A row** says what a full sync would do: `CREATE`, `UPDATE`, `NO_CHANGE` (a linked pair whose full sync would write nothing), `SKIP` or `ERROR` (the record could not be previewed; it never ends the batch). It lists only the fields that change, with values cut at 500 characters. It has no `comment header` row, which would cost a comment listing per record.
+**A row** says what a full sync would do: `CREATE`, `UPDATE`, `NO_CHANGE` (a linked pair whose full sync would leave every value as it is; a number and the same number as text are equal), `SKIP` or `ERROR` (the record could not be previewed; it never ends the batch). It lists only the fields that change, with values cut at 500 characters. It has no `comment header` row, which would cost a comment listing per record.
 
 - **Missing mappings**: source values the rule's status rows, priority rows, user mappings or value mapping do not cover, with what the sync does with each.
 - **Conflicts**: a linked pair whose target holds a synced field that differs from its last synced value while the preview still changes something, with the side the [conflict policy](#13-conflict-resolution) keeps.

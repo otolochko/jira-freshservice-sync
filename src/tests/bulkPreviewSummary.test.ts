@@ -130,7 +130,7 @@ test('the CSV has one line per changed field, request counts once per record, qu
     row('SD-1', {
       title: 'Printer, "3rd" floor', target: '101', valuesShortened: true,
       conflict: { field: 'subject', policy: 'JIRA_WINS', keeps: 'SOURCE' },
-      changes: [{ field: 'subject', current: 'Old', proposed: '=HYPERLINK("http://x")' }, { field: 'priority', proposed: '3' }],
+      changes: [{ field: 'subject', current: 'Old', proposed: '=HYPERLINK("http://x")' }, { field: 'priority', proposed: '3' }, { field: 'cf_note', current: null, proposed: null }],
       missingMappings: [{ field: 'status', value: 'Waiting', effect: 'left unchanged' }, { field: 'cf_site', value: 'Lviv', effect: 'sent as it is' }],
       reasons: [summary.FULL_SYNC_NOTE, 'Rule is disabled; automatic sync will not run'],
     }),
@@ -144,6 +144,7 @@ test('the CSV has one line per changed field, request counts once per record, qu
     '\uFEFFrecord,title,action,target,field,current,proposed,valuesShortened,conflict,missingMappings,reasons,errors,jiraRequests,freshRequests,coverage',
     `SD-1,"Printer, ""3rd"" floor",UPDATE,101,subject,Old,"'=HYPERLINK(""http://x"")",yes,${conflict},${missing},Rule is disabled; automatic sync will not run,,2,3,${coverage}`,
     `SD-1,"Printer, ""3rd"" floor",UPDATE,101,priority,,3,yes,${conflict},${missing},Rule is disabled; automatic sync will not run,,,,${coverage}`,
+    `SD-1,"Printer, ""3rd"" floor",UPDATE,101,cf_note,,,yes,${conflict},${missing},Rule is disabled; automatic sync will not run,,,,${coverage}`,
     `SD-2,"Line\nbreak",ERROR,,,,,no,,,,Jira issue SD-2 not found,0,0,${coverage}`,
     '',
   ]);

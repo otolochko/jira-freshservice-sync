@@ -1132,8 +1132,8 @@ export interface BulkPreviewRow {
   title: string;
   action: 'CREATE' | 'UPDATE' | 'NO_CHANGE' | 'SKIP' | 'ERROR';
   target: string | null;
-  /** Only the fields that change. */
-  changes: Array<{ field: string; current?: string; proposed: string }>;
+  /** Only the fields that change; null is an empty value, a missing `current` one that was not read. */
+  changes: Array<{ field: string; current?: string | null; proposed: string | null }>;
   /** A value was longer than BULK_VALUE_MAX and was cut, ending in '…'. */
   valuesShortened: boolean;
   conflict: PreviewConflict | null;
