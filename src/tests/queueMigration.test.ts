@@ -7,7 +7,8 @@ import { AppDatabase } from '../db/database.js';
 import { QueueWorker } from '../services/queue/queueWorker.js';
 import { MigrationEngine } from '../services/migration/migrationEngine.js';
 import { FreshClient } from '../services/freshservice/freshClient.js';
-import type { MigrationTask } from '../types/index.js';
+import type { IntegrationRule, MigrationTask } from '../types/index.js';
+import { saveConnectedIntegration } from './helpers/connections.js';
 
 function deferred() {
   let resolve!: () => void;
@@ -101,18 +102,18 @@ test('restart ends a CANCELLING migration task as CANCELLED and a RUNNING one as
   } finally { db.close(); rmSync(directory, { recursive: true, force: true }); }
 });
 
-test('only a RUNNING migration task turns CANCELLING; a final status is never overwritten (JFSHD-152)', () => {
+test('only a RUNNING or PAUSING migration task turns CANCELLING; a final status is never overwritten (JFSHD-152)', () => {
   const db = new AppDatabase(':memory:');
   try {
     db.saveIntegration({ id: 'rule', name: 'Rule', enabled: false, jiraProjectKey: 'TEST', jiraIssueType: 'Task', direction: 'BIDIRECTIONAL',
       conflictResolution: 'LAST_WINS', fieldMappings: [], createdAt: '', updatedAt: '' } as any);
-    const statuses: MigrationTask['status'][] = ['RUNNING', 'CANCELLING', 'COMPLETED', 'FAILED', 'CANCELLED', 'QUEUED'];
+    const statuses: MigrationTask['status'][] = ['RUNNING', 'PAUSING', 'CANCELLING', 'COMPLETED', 'FAILED', 'CANCELLED', 'QUEUED'];
     for (const status of statuses) db.createMigrationTask({ id: status, integrationId: 'rule', direction: 'JIRA_TO_FRESH', totalItems: 0,
       processedItems: 0, successItems: 0, failedItems: 0, status, createdAt: '', updatedAt: '' });
-    assert.deepEqual(statuses.map(id => db.markMigrationCancelling(id)), [true, false, false, false, false, false]);
-    assert.deepEqual(statuses.map(id => db.getMigrationTask(id)!.status), ['CANCELLING', 'CANCELLING', 'COMPLETED', 'FAILED', 'CANCELLED', 'QUEUED']);
-    assert.deepEqual(statuses.map(id => db.deleteMigrationTask(id)), ['RUNNING', 'RUNNING', 'DELETED', 'DELETED', 'DELETED', 'DELETED']);
-    assert.equal(db.markMigrationCancelling('missing'), false);
+    assert.deepEqual(statuses.map(id => db.markMigrationStopping(id, 'CANCELLING')), [true, true, false, false, false, false, false]);
+    assert.deepEqual(statuses.map(id => db.getMigrationTask(id)!.status), ['CANCELLING', 'CANCELLING', 'CANCELLING', 'COMPLETED', 'FAILED', 'CANCELLED', 'QUEUED']);
+    assert.deepEqual(statuses.map(id => db.deleteMigrationTask(id)), ['RUNNING', 'RUNNING', 'RUNNING', 'DELETED', 'DELETED', 'DELETED', 'DELETED']);
+    assert.equal(db.markMigrationStopping('missing', 'CANCELLING'), false);
   } finally { db.close(); }
 });
 
@@ -124,21 +125,24 @@ test('failed sync logs are included in dashboard counts', () => {
   } finally { db.close(); }
 });
 
+/** A real database whose rule `selected` has both connections; the provider clients and the sync handlers are fakes. */
+function migrationDb(rule: Partial<IntegrationRule> = {}) {
+  const db = new AppDatabase(':memory:');
+  const ids = saveConnectedIntegration(db, { id: 'selected', name: 'Selected', enabled: true, jiraProjectKey: 'TEST', jiraIssueType: 'Task',
+    direction: 'BIDIRECTIONAL', conflictResolution: 'LAST_WINS', fieldMappings: [], createdAt: '', updatedAt: '', ...rule } as IntegrationRule);
+  /** Every record of a task with its outcome, without the times. */
+  const items = (taskId: string) => db.listMigrationItems(taskId, { limit: 100 }).map(({ itemKey, status, reason }) => ({ itemKey, status, reason }));
+  return { db, ids, items };
+}
+
 function migrationFixture(handleJiraEvent: (event: any) => Promise<void | boolean>) {
-  let task: any;
-  const updates: any[] = [];
-  const db = {
-    getIntegration: () => ({ id: 'selected', jiraProjectKey: 'TEST', jiraIssueType: 'Task' }),
-    createMigrationTask: (value: any) => { task = { ...value }; },
-    updateMigrationProgress: (_id: string, update: any) => { Object.assign(task, update); updates.push(update); },
-    markMigrationCancelling: () => { if (task.status !== 'RUNNING') return false; task.status = 'CANCELLING'; return true; }
-  };
+  const { db, ids, items } = migrationDb();
   const engine = {
-    getClients: () => ({ jiraClient: { searchIssues: async () => ({ total: 2, issues: [{ key: 'TEST-1' }, { key: 'TEST-2' }] }) } }),
+    getClients: () => ({ ...ids, jiraClient: { searchIssues: async () => ({ total: 2, issues: [{ key: 'TEST-1' }, { key: 'TEST-2' }] }) } }),
     handleJiraEvent
   };
-  const migration = new MigrationEngine(db as any, engine as any);
-  return { migration, getTask: () => task, updates };
+  const migration = new MigrationEngine(db, engine as any);
+  return { db, migration, items };
 }
 
 test('migration preserves selected integration and cancellation while draining', async () => {
@@ -146,21 +150,24 @@ test('migration preserves selected integration and cancellation while draining',
   const release = deferred();
   const events: any[] = [];
   const fixture = migrationFixture(async event => { events.push(event); entered.resolve(); await release.promise; });
-  const task = await fixture.migration.startMigration({ integrationId: 'selected', direction: 'JIRA_TO_FRESH' });
-  await entered.promise;
-  fixture.migration.cancelMigration(task.id);
-  assert.equal(fixture.getTask().status, 'CANCELLING', 'the item in flight keeps the task from its final status');
-  let stopped = false;
-  const stopping = fixture.migration.stop().then(() => { stopped = true; });
-  await Promise.resolve();
-  assert.equal(stopped, false);
-  release.resolve();
-  await stopping;
-  assert.equal(events.length, 1);
-  assert.equal(events[0].integrationId, 'selected');
-  assert.equal(fixture.getTask().status, 'CANCELLED');
-  assert.equal(fixture.getTask().processedItems, 1);
-  await assert.rejects(fixture.migration.startMigration({ integrationId: 'selected', direction: 'JIRA_TO_FRESH' }), /shutting down/);
+  try {
+    const { id } = await fixture.migration.startMigration({ integrationId: 'selected', direction: 'JIRA_TO_FRESH' });
+    const task = () => fixture.db.getMigrationTask(id)!;
+    await entered.promise;
+    fixture.migration.cancelMigration(id);
+    assert.equal(task().status, 'CANCELLING', 'the item in flight keeps the task from its final status');
+    let stopped = false;
+    const stopping = fixture.migration.stop().then(() => { stopped = true; });
+    await Promise.resolve();
+    assert.equal(stopped, false);
+    release.resolve();
+    await stopping;
+    assert.equal(events.length, 1);
+    assert.equal(events[0].integrationId, 'selected');
+    assert.equal(task().status, 'CANCELLED');
+    assert.equal(task().processedItems, 1);
+    await assert.rejects(fixture.migration.startMigration({ integrationId: 'selected', direction: 'JIRA_TO_FRESH' }), /shutting down/);
+  } finally { release.resolve(); fixture.db.close(); }
 });
 
 test('Freshworks listing propagates upstream errors instead of ending migration', async () => {
@@ -172,21 +179,18 @@ test('Freshworks listing propagates upstream errors instead of ending migration'
 
 
 test('upstream listing failure marks migration failed rather than completed', async () => {
-  let task: any;
-  const db = {
-    getIntegration: () => ({ id: 'selected', freshDepartmentId: 1 }),
-    createMigrationTask: (value: any) => { task = { ...value }; },
-    updateMigrationProgress: (_id: string, update: any) => { Object.assign(task, update); },
-    markMigrationCancelling: () => { if (task.status !== 'RUNNING') return false; task.status = 'CANCELLING'; return true; }
-  };
-  const engine = { getClients: () => ({ freshClient: { filterTickets: async () => { throw new Error('upstream unavailable'); } } }) };
-  const migration = new MigrationEngine(db as any, engine as any);
-  await migration.startMigration({ integrationId: 'selected', direction: 'FRESH_TO_JIRA' });
-  await Promise.all((migration as any).activeTasks.values());
-  assert.equal(task.status, 'FAILED');
-  assert.deepEqual(task.errors, ['upstream unavailable']);
-  migration.cancelMigration(task.id);
-  assert.equal(task.status, 'FAILED');
+  const { db, ids } = migrationDb({ freshDepartmentId: 1 });
+  try {
+    const engine = { getClients: () => ({ ...ids, freshClient: { filterTickets: async () => { throw new Error('upstream unavailable'); } } }) };
+    const migration = new MigrationEngine(db, engine as any);
+    const { id } = await migration.startMigration({ integrationId: 'selected', direction: 'FRESH_TO_JIRA' });
+    await Promise.all((migration as any).activeTasks.values());
+    assert.equal(db.getMigrationTask(id)!.status, 'FAILED');
+    // The count before the start fails first and is reported too.
+    assert.deepEqual(db.getMigrationTask(id)!.errors, ['Item count unavailable: upstream unavailable', 'upstream unavailable']);
+    migration.cancelMigration(id);
+    assert.equal(db.getMigrationTask(id)!.status, 'FAILED');
+  } finally { db.close(); }
 });
 
 test('worker drains backlog without the idle polling delay between jobs', async () => {
@@ -205,23 +209,6 @@ test('worker drains backlog without the idle polling delay between jobs', async 
     await Promise.race([processed.promise, new Promise((_, reject) => { timeout = setTimeout(() => reject(new Error('backlog waited for idle interval')), 500); })]);
     assert.equal(calls, 2);
   } finally { clearTimeout(timeout); await worker.stop(); db.close(); }
-});
-
-test('migration requests mapped Jira fields and updated timestamps', async () => {
-  const requests: string[][] = [];
-  const fixture = migrationFixture(async () => {});
-  const migration = fixture.migration;
-  (migration as any).db.getIntegration = () => ({ id: 'selected', jiraProjectKey: 'TEST', jiraIssueType: 'Task',
-    fieldMappings: [{ jiraField: 'fields.customfield_12345.value' }], triggerFilters: { jiraFilters: [{ field: 'customfield_98765' }] } });
-  (migration as any).syncEngine.getClients = () => ({ jiraClient: { searchIssues: async (_jql: string, _start: number, _size: number, fields: string[]) => {
-    requests.push(fields);
-    return { total: 1, issues: [{ key: 'TEST-1' }] };
-  } } });
-  await migration.startMigration({ integrationId: 'selected', direction: 'JIRA_TO_FRESH' });
-  await Promise.all((migration as any).activeTasks.values());
-  assert.ok(requests[1].includes('customfield_12345'));
-  assert.ok(requests[1].includes('customfield_98765'));
-  assert.ok(requests[1].includes('updated'));
 });
 
 test('Freshworks dry run counts all pages while keeping preview small', async () => {
@@ -247,54 +234,55 @@ test('Freshservice historical dry run and migration both request old tickets, or
       if (url === '/api/v2/tickets/filter') return { data: { tickets: options.params.page === 1 ? old : [], total: 1 } };
       return { data: { tickets: options.params.updated_since === '1970-01-01T00:00:00Z' ? old : [] } };
     } };
-    let task: any;
-    const db = { getIntegration: () => ({ id: 'selected', freshDepartmentId: department }), getSyncLinkByFreshId: () => undefined,
-      createMigrationTask: (value: any) => { task = { ...value }; },
-      updateMigrationProgress: (_id: string, update: any) => Object.assign(task, update) };
+    const { db, ids } = migrationDb({ freshDepartmentId: department });
     const events: any[] = [];
-    const engine = { getClients: () => ({ freshClient: client }), handleFreshEvent: async (event: any) => { events.push(event); } };
-    const migration = new MigrationEngine(db as any, engine as any);
+    const engine = { getClients: () => ({ ...ids, freshClient: client }), handleFreshEvent: async (event: any) => { events.push(event); } };
+    const migration = new MigrationEngine(db, engine as any);
     assert.equal((await migration.dryRun({ integrationId: 'selected', direction: 'FRESH_TO_JIRA' })).total, 1);
-    await migration.startMigration({ integrationId: 'selected', direction: 'FRESH_TO_JIRA' });
+    const { id } = await migration.startMigration({ integrationId: 'selected', direction: 'FRESH_TO_JIRA' });
     await Promise.all((migration as any).activeTasks.values());
-    assert.equal(task.status, 'COMPLETED');
+    assert.equal(db.getMigrationTask(id)!.status, 'COMPLETED');
     assert.equal(events[0].ticket.id, 1);
     // The listing refuses department_id, so a department goes to the filter endpoint, which takes no updated_since (JFSHD-196).
     const expected = department ? { url: '/api/v2/tickets/filter', query: '"department_id:42"', page: 1 }
       : { url: '/api/v2/tickets', page: 1, per_page: 100, updated_since: '1970-01-01T00:00:00Z' };
     assert.ok(requests.length >= 2);
     for (const request of requests) assert.deepEqual(request, expected);
+    db.close();
   }
 });
 
 test('incomplete Freshworks filtered pages fail migration instead of reporting completion', async () => {
-  let task: any;
-  const db = { getIntegration: () => ({ id: 'selected' }), getSyncLinkByFreshId: () => undefined, createMigrationTask: (value: any) => { task = { ...value }; },
-    updateMigrationProgress: (_id: string, update: any) => Object.assign(task, update) };
-  const engine = { getClients: () => ({ freshClient: { filterTickets: async () => ({ tickets: [{ id: 1 }], total: 2 }) } }),
-    handleFreshEvent: async () => true };
-  const migration = new MigrationEngine(db as any, engine as any);
-  await migration.startMigration({ integrationId: 'selected', direction: 'FRESH_TO_JIRA', query: 'status:2' });
-  await Promise.all((migration as any).activeTasks.values());
-  assert.equal(task.status, 'FAILED');
-  assert.match(task.errors[0], /incomplete result set/);
+  const { db, ids } = migrationDb();
+  try {
+    const engine = { getClients: () => ({ ...ids, freshClient: { filterTickets: async () => ({ tickets: [{ id: 1 }], total: 2 }) } }),
+      handleFreshEvent: async () => true };
+    const migration = new MigrationEngine(db, engine as any);
+    (migration as any).sleep = async () => {};
+    const { id } = await migration.startMigration({ integrationId: 'selected', direction: 'FRESH_TO_JIRA', query: 'status:2' });
+    await Promise.all((migration as any).activeTasks.values());
+    const task = db.getMigrationTask(id)!;
+    assert.equal(task.status, 'FAILED');
+    assert.match(task.errors![0], /incomplete result set/);
+  } finally { db.close(); }
 });
 
 test('migration enforces department scope on every raw page even if the provider ignores it', async () => {
-  let task: any;
-  const db = { getIntegration: () => ({ id: 'selected' }), getSyncLinkByFreshId: () => undefined, createMigrationTask: (value: any) => { task = { ...value }; },
-    updateMigrationProgress: (_id: string, update: any) => Object.assign(task, update) };
-  const engine = { getClients: () => ({ freshClient: { filterTickets: async (_filter: string, page: number) => ({
-    tickets: page === 1 ? Array.from({ length: 30 }, (_, id) => ({ id: id + 1, department_id: 7 })) : [{ id: 31, department_id: 42 }]
-  }) } }), handleFreshEvent: async (event: any) => { seen.push(event.ticket.id); return true; } };
-  const seen: number[] = [];
-  const migration = new MigrationEngine(db as any, engine as any);
-  const params = { integrationId: 'selected', direction: 'FRESH_TO_JIRA' as const, query: 'department_id:42' };
-  assert.equal((await migration.dryRun(params)).total, 1);
-  await migration.startMigration(params);
-  await Promise.all((migration as any).activeTasks.values());
-  assert.equal(task.status, 'COMPLETED');
-  assert.deepEqual(seen, [31]);
+  const { db, ids } = migrationDb();
+  try {
+    const seen: number[] = [];
+    const engine = { getClients: () => ({ ...ids, freshClient: { filterTickets: async (_filter: string, page: number) => ({
+      tickets: page === 1 ? Array.from({ length: 30 }, (_, id) => ({ id: id + 1, department_id: 7 })) : [{ id: 31, department_id: 42 }]
+    }) } }), handleFreshEvent: async (event: any) => { seen.push(event.ticket.id); return true; } };
+    const migration = new MigrationEngine(db, engine as any);
+    (migration as any).sleep = async () => {};
+    const params = { integrationId: 'selected', direction: 'FRESH_TO_JIRA' as const, query: 'department_id:42' };
+    assert.equal((await migration.dryRun(params)).total, 1);
+    const { id } = await migration.startMigration(params);
+    await Promise.all((migration as any).activeTasks.values());
+    assert.equal(db.getMigrationTask(id)!.status, 'COMPLETED');
+    assert.deepEqual(seen, [31]);
+  } finally { db.close(); }
 });
 
 test('Freshworks conversation listing traverses pages and supports Freshdesk arrays', async () => {
@@ -327,13 +315,17 @@ test('attachment identity does not confuse files sharing a name and size', () =>
 
 test('migration records skipped entities as processed without counting success', async () => {
   const fixture = migrationFixture(async () => false);
-  await fixture.migration.startMigration({ integrationId: 'selected', direction: 'JIRA_TO_FRESH' });
-  await Promise.all((fixture.migration as any).activeTasks.values());
-  const task = fixture.getTask();
-  assert.equal(task.status, 'COMPLETED');
-  assert.equal(task.processedItems, 2);
-  assert.equal(task.successItems, 0);
-  assert.equal(task.failedItems, 0);
+  try {
+    const { id } = await fixture.migration.startMigration({ integrationId: 'selected', direction: 'JIRA_TO_FRESH' });
+    await Promise.all((fixture.migration as any).activeTasks.values());
+    const task = fixture.db.getMigrationTask(id)!;
+    assert.equal(task.status, 'COMPLETED');
+    assert.equal(task.processedItems, 2);
+    assert.equal(task.successItems, 0);
+    assert.equal(task.failedItems, 0);
+    const skipped = { status: 'SKIPPED', reason: 'Skipped by filter or rule conditions' };
+    assert.deepEqual(fixture.items(id), [{ itemKey: 'TEST-1', ...skipped }, { itemKey: 'TEST-2', ...skipped }]);
+  } finally { fixture.db.close(); }
 });
 
 test('migration task deletion and clear operations in database', () => {
@@ -397,112 +389,79 @@ test('migration task deletion and clear operations in database', () => {
     assert.equal(db.getAllMigrationTasks().length, 2);
     assert.equal(db.getMigrationTask('task-1'), null);
 
-    // Clear completed/failed/cancelled tasks (task-2 is FAILED, task-3 is RUNNING)
+    db.createMigrationTask({ id: 'task-4', integrationId: 'rule', direction: 'JIRA_TO_FRESH', status: 'PAUSED', totalItems: 2, processedItems: 0,
+      successItems: 0, failedItems: 0, errors: [], createdAt: new Date().toISOString(), updatedAt: new Date().toISOString() });
+    db.addMigrationItems('task-4', ['TEST-1', 'TEST-2']);
+
+    // Clear completed/failed/cancelled tasks (task-2 is FAILED, task-3 is RUNNING, task-4 waits to be resumed)
     const cleared = db.clearMigrationTasks();
     assert.equal(cleared, 1);
-    assert.equal(db.getAllMigrationTasks().length, 1);
-    assert.equal(db.getAllMigrationTasks()[0].id, 'task-3');
+    assert.deepEqual(db.getAllMigrationTasks().map(task => task.id).sort(), ['task-3', 'task-4']);
+    assert.deepEqual(db.listMigrationItems('task-4', { limit: 10 }).map(item => item.itemKey), ['TEST-1', 'TEST-2']);
   } finally { db.close(); }
 });
 
 test('migration engine handles cursor pagination with nextPageToken', async () => {
   const pagesRequested: any[] = [];
-  const db = {
-    getIntegration: () => ({ id: 'selected', jiraProjectKey: 'TEST', jiraIssueType: 'Task' }),
-    createMigrationTask: () => {},
-    updateMigrationProgress: () => {}
-  };
-  const jiraClientMock = {
-    searchIssues: async (_jql: string, _start: number, _size: number, _fields: string[], nextPageToken?: string) => {
-      pagesRequested.push(nextPageToken);
-      if (!nextPageToken) {
-        return { total: 4, issues: [{ key: 'TEST-1' }, { key: 'TEST-2' }], nextPageToken: 'token-page-2', isLast: false };
-      } else {
-        return { total: 4, issues: [{ key: 'TEST-3' }, { key: 'TEST-4' }], isLast: true };
+  const { db, ids } = migrationDb();
+  try {
+    const jiraClientMock = {
+      searchIssues: async (_jql: string, _start: number, _size: number, _fields: string[], nextPageToken?: string) => {
+        pagesRequested.push(nextPageToken);
+        if (!nextPageToken) {
+          return { total: 4, issues: [{ key: 'TEST-1' }, { key: 'TEST-2' }], nextPageToken: 'token-page-2', isLast: false };
+        } else {
+          return { total: 4, issues: [{ key: 'TEST-3' }, { key: 'TEST-4' }], isLast: true };
+        }
       }
-    }
-  };
-  const processedIssues: string[] = [];
-  const engine = {
-    getClients: () => ({ jiraClient: jiraClientMock }),
-    handleJiraEvent: async (ev: any) => { processedIssues.push(ev.issue.key); return true; }
-  };
-  const migration = new MigrationEngine(db as any, engine as any);
-  await migration.startMigration({ integrationId: 'selected', direction: 'JIRA_TO_FRESH' });
-  await Promise.all((migration as any).activeTasks.values());
+    };
+    const processedIssues: string[] = [];
+    const engine = {
+      getClients: () => ({ ...ids, jiraClient: jiraClientMock }),
+      handleJiraEvent: async (ev: any) => { processedIssues.push(ev.issue.key); return true; }
+    };
+    const migration = new MigrationEngine(db, engine as any);
+    (migration as any).sleep = async () => {};
+    await migration.startMigration({ integrationId: 'selected', direction: 'JIRA_TO_FRESH' });
+    await Promise.all((migration as any).activeTasks.values());
 
-  assert.deepEqual(pagesRequested, [undefined, undefined, 'token-page-2']);
-  assert.deepEqual(processedIssues, ['TEST-1', 'TEST-2', 'TEST-3', 'TEST-4']);
+    assert.deepEqual(pagesRequested, [undefined, undefined, 'token-page-2']);
+    assert.deepEqual(processedIssues, ['TEST-1', 'TEST-2', 'TEST-3', 'TEST-4']);
+  } finally { db.close(); }
 });
 
 test('migration captures per-item diagnostics with exact skip reasons', async () => {
-  const db = new AppDatabase(':memory:');
+  const { db, ids, items } = migrationDb({ jiraProjectKey: 'ISM', direction: 'JIRA_TO_FRESH' });
   try {
-    const rule = {
-      id: 'rule-diag',
-      name: 'Diagnostic Test Rule',
-      enabled: true,
-      jiraProjectKey: 'ISM',
-      jiraIssueType: 'Task',
-      direction: 'JIRA_TO_FRESH' as const,
-      fieldMappings: []
-    };
-    db.saveIntegration(rule as any);
-
-    let capturedDiagnostics: any[] = [];
-    const dbMock = {
-      getIntegration: (id: string) => db.getIntegration(id),
-      getAllIntegrations: () => db.getAllIntegrations(),
-      createMigrationTask: (task: any) => db.createMigrationTask(task),
-      updateMigrationProgress: (id: string, updates: any) => {
-        if (updates.diagnostics) capturedDiagnostics = updates.diagnostics;
-        db.updateMigrationProgress(id, updates);
-      },
-      addLog: () => {}
-    };
-
-    const issues = [
-      { key: 'ISM-1', fields: { project: { key: 'ISM' }, issuetype: { name: 'Task' }, summary: 'Task 1' } },
-      { key: 'ISM-13', fields: { project: { key: 'ISM' }, issuetype: { name: '[System] Change' }, summary: 'Change 13' } }
-    ];
-
+    const types: Record<string, string> = { 'ISM-1': 'Task', 'ISM-13': '[System] Change' };
     const jiraClientMock = {
-      searchIssues: async () => ({ total: 2, issues, isLast: true })
+      searchIssues: async () => ({ total: 2, issues: [{ key: 'ISM-1' }, { key: 'ISM-13' }], isLast: true })
     };
-
     const syncEngineMock = {
-      getClients: () => ({ jiraClient: jiraClientMock }),
+      getClients: () => ({ ...ids, jiraClient: jiraClientMock }),
+      // Like the handler, it gets only the key and finds out the type itself.
       handleJiraEvent: async (ev: any) => {
-        if (ev.issue.fields.issuetype.name !== 'Task') {
-          const reason = `Issue type '${ev.issue.fields.issuetype.name}' does not match rule configured type 'Task'`;
-          if (typeof ev.onDiagnostic === 'function') {
-            ev.onDiagnostic({ itemKey: ev.issue.key, status: 'SKIPPED', reason });
-          }
+        const type = types[ev.issue.key];
+        if (type !== 'Task') {
+          ev.onDiagnostic({ itemKey: ev.issue.key, status: 'SKIPPED', reason: `Issue type '${type}' does not match rule configured type 'Task'` });
           return false;
         }
-        if (typeof ev.onDiagnostic === 'function') {
-          ev.onDiagnostic({ itemKey: ev.issue.key, status: 'SYNCED', reason: 'Created Freshworks ticket from Jira ISM-1' });
-        }
+        ev.onDiagnostic({ itemKey: ev.issue.key, status: 'SYNCED', reason: 'Created Freshworks ticket from Jira ISM-1' });
         return true;
       }
     };
 
-    const migration = new MigrationEngine(dbMock as any, syncEngineMock as any);
-    const task = await migration.startMigration({ integrationId: 'rule-diag', direction: 'JIRA_TO_FRESH' });
+    const migration = new MigrationEngine(db, syncEngineMock as any);
+    const task = await migration.startMigration({ integrationId: 'selected', direction: 'JIRA_TO_FRESH' });
     await Promise.all((migration as any).activeTasks.values());
 
-    assert.equal(capturedDiagnostics.length, 2);
-    assert.equal(capturedDiagnostics[0].itemKey, 'ISM-1');
-    assert.equal(capturedDiagnostics[0].status, 'SYNCED');
-
-    assert.equal(capturedDiagnostics[1].itemKey, 'ISM-13');
-    assert.equal(capturedDiagnostics[1].status, 'SKIPPED');
-    assert.match(capturedDiagnostics[1].reason, /\[System\] Change/);
-
-    const savedTask = db.getMigrationTask(task.id);
-    assert.ok(savedTask?.diagnostics);
-    assert.equal(savedTask.diagnostics.length, 2);
-    assert.equal(savedTask.diagnostics[1].itemKey, 'ISM-13');
+    assert.deepEqual(items(task.id), [
+      { itemKey: 'ISM-1', status: 'SYNCED', reason: 'Created Freshworks ticket from Jira ISM-1' },
+      { itemKey: 'ISM-13', status: 'SKIPPED', reason: "Issue type '[System] Change' does not match rule configured type 'Task'" }
+    ]);
+    const savedTask = db.getMigrationTask(task.id)!;
+    assert.deepEqual([savedTask.status, savedTask.processedItems, savedTask.successItems, savedTask.failedItems, savedTask.diagnostics],
+      ['COMPLETED', 2, 1, 0, []]);
   } finally {
     db.close();
   }

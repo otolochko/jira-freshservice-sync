@@ -1,31 +1,43 @@
 import assert from 'node:assert/strict';
 import { test, type TestContext } from 'node:test';
-import type { FreshTicket, MigrationTask } from '../types/index.js';
+import type { FreshTicket, IntegrationRule, MigrationTask } from '../types/index.js';
+import { AppDatabase } from '../db/database.js';
 import { descriptionToAdf } from '../services/jira/adfHelper.js';
 import { FreshClient } from '../services/freshservice/freshClient.js';
 import { JiraClient } from '../services/jira/jiraClient.js';
 import { MigrationCancelledError, MigrationEngine, MigrationError } from '../services/migration/migrationEngine.js';
 import { RateLimitPause } from '../services/queue/rateLimitPause.js';
+import { addFreshConnection, addJiraConnection } from './helpers/connections.js';
 import { freshdeskListed, freshdeskTicket } from './helpers/freshResponses.js';
 import { createSyncScenario } from './helpers/jiraFreshworks.js';
 
 const http = (status: number) => ({ response: { status, headers: {} }, message: `HTTP ${status}` });
+/** How a task and its item list name `http(400)`. */
+const HTTP_400 = 'HTTP 400 Field Validation Error: HTTP 400';
 
+const BASE_RULE: IntegrationRule = {
+  id: 'selected', name: 'rule', enabled: true, jiraProjectKey: 'TEST', jiraIssueType: 'Task', direction: 'BIDIRECTIONAL', conflictResolution: 'LAST_WINS',
+  fieldMappings: [], createdAt: '', updatedAt: ''
+} as unknown as IntegrationRule;
+
+/** A real database with the rule `selected`; only the provider clients and the sync handlers are fakes. */
 function fixture(opts: {
+  /** Fields of the rule over BASE_RULE; `null` saves no rule. */
   integration?: any;
+  platform?: 'freshdesk';
   clients?: any;
   issues?: any[];
   tickets?: any[];
   total?: number;
-  hasRunningMigration?: boolean | ((integrationId: string) => boolean);
+  hasRunningMigration?: boolean;
   handleJiraEvent?: (event: any) => Promise<void | boolean>;
   handleFreshEvent?: (event: any) => Promise<void | boolean>;
   searchIssues?: (jql: string, start: number, size: number, fields: string[], nextPageToken?: string) => Promise<any>;
   filterTickets?: (filter: string, page: number, workspaceId?: number) => Promise<any>;
+  getUpdatedTickets?: (since: string, page: number, options: unknown) => Promise<any[]>;
   onSleep?: (ms: number) => void;
   linked?: Array<string | number>;
 } = {}) {
-  let task: any;
   const jqls: string[] = [];
   const requestedFields: string[][] = [];
   const delays: number[] = [];
@@ -33,52 +45,62 @@ function fixture(opts: {
   const pause = new RateLimitPause(() => clock.now);
   const logs: any[] = [];
   const parked: Array<{ ids: string[]; at: Date }> = [];
-  const db = {
-    addLog: (entry: any) => { logs.push(entry); },
-    parkQueueJobsForConnections: (ids: string[], at: Date) => { parked.push({ ids, at }); return 0; },
-    getIntegration: () => opts.integration === undefined
-      ? { id: 'selected', name: 'rule', jiraProjectKey: 'TEST', jiraIssueType: 'Task' }
-      : opts.integration,
-    getSyncLinkByJiraKey: (_connectionId: string, key: string) => (opts.linked?.includes(key) ? { id: 'link' } : null),
-    getSyncLinkByFreshId: (_connectionId: string, id: number) => (opts.linked?.includes(id) ? { id: 'link' } : null),
-    createMigrationTask: (value: any) => { task = { ...value }; },
-    updateMigrationProgress: (_id: string, update: any) => { Object.assign(task, update); },
-    markMigrationCancelling: () => { if (task.status !== 'RUNNING') return false; task.status = 'CANCELLING'; return true; },
-    hasRunningMigration: (integrationId: string) => typeof opts.hasRunningMigration === 'function'
-      ? opts.hasRunningMigration(integrationId)
-      : Boolean(opts.hasRunningMigration)
-  };
+  const db = new AppDatabase(':memory:');
+  addJiraConnection(db, { id: 'jira-conn' });
+  addFreshConnection(db, { id: 'fresh-conn', config: opts.platform ? { platform: opts.platform, domain: 'test.freshdesk.com' } : {} });
+  if (opts.integration !== null) {
+    db.saveIntegration({ ...BASE_RULE, ...opts.integration, jiraConnectionId: 'jira-conn', freshConnectionId: 'fresh-conn' });
+  }
+  (opts.linked ?? []).forEach((record, index) => db.saveSyncLink({ id: `link-${index}`, integrationId: 'selected', jiraIssueId: String(index),
+    jiraIssueKey: typeof record === 'string' ? record : `L-${index}`, freshTicketId: typeof record === 'number' ? record : 900 + index, lastSyncedAt: '' }));
+  if (opts.hasRunningMigration) db.createMigrationTask({ id: 'other', integrationId: 'selected', direction: 'JIRA_TO_FRESH', totalItems: 0,
+    processedItems: 0, successItems: 0, failedItems: 0, status: 'RUNNING', createdAt: '', updatedAt: '' });
+  const addLog = db.addLog.bind(db);
+  db.addLog = entry => { logs.push(entry); addLog(entry); };
+  const park = db.parkQueueJobsForConnections.bind(db);
+  db.parkQueueJobsForConnections = (ids, at) => { parked.push({ ids, at }); return park(ids, at); };
+  let taskId: string | undefined;
+  const create = db.createMigrationTask.bind(db);
+  db.createMigrationTask = (task, sourceSite) => { taskId = task.id; create(task, sourceSite); };
+
   const issues = opts.issues || [];
   const tickets = opts.tickets || [];
+  const connections = { jiraConnectionId: 'jira-conn', freshConnectionId: 'fresh-conn' };
   const engine = {
     getClients: () => opts.clients === undefined ? ({
-      jiraConnectionId: 'jira-conn', freshConnectionId: 'fresh-conn',
+      ...connections,
       jiraClient: { searchIssues: async (jql: string, start: number, size: number, fields: string[], nextPageToken?: string) => {
         jqls.push(jql);
         requestedFields.push(fields);
         if (opts.searchIssues) return opts.searchIssues(jql, start, size, fields, nextPageToken);
         return { total: issues.length, issues: start === 0 ? issues : [], isLast: true };
       } },
-      freshClient: { filterTickets: async (filter: string, page: number, workspaceId?: number) => {
-        if (opts.filterTickets) return opts.filterTickets(filter, page, workspaceId);
-        return { total: opts.total, tickets: page === 1 ? tickets : [] };
-      } }
-    }) : opts.clients,
+      freshClient: {
+        filterTickets: async (filter: string, page: number, workspaceId?: number) => {
+          if (opts.filterTickets) return opts.filterTickets(filter, page, workspaceId);
+          return { total: opts.total, tickets: page === 1 ? tickets : [] };
+        },
+        getUpdatedTickets: async (since: string, page: number, options: unknown) => opts.getUpdatedTickets!(since, page, options)
+      }
+    }) : opts.clients && { ...connections, ...opts.clients },
     handleJiraEvent: opts.handleJiraEvent || (async () => true),
     handleFreshEvent: opts.handleFreshEvent || (async () => true)
   };
-  const migration = new MigrationEngine(db as any, engine as any, pause);
+  const migration = new MigrationEngine(db, engine as any, pause);
   (migration as any).sleep = async (ms: number) => {
     delays.push(ms);
     clock.now += ms;
     opts.onSleep?.(ms);
   };
+  const getTask = () => (taskId ? db.getMigrationTask(taskId)! : undefined);
+  /** The item list of the last task, without the times. */
+  const items = () => db.listMigrationItems(taskId!, { limit: 1000 }).map(({ itemKey, status, reason }) => ({ itemKey, status, reason }));
   const run = async (direction: 'JIRA_TO_FRESH' | 'FRESH_TO_JIRA', query?: string) => {
     await migration.startMigration({ integrationId: 'selected', direction, query });
     await Promise.all((migration as any).activeTasks.values());
-    return task;
+    return getTask() as MigrationTask & { errors: string[] };
   };
-  return { run, jqls, requestedFields, delays, pause, logs, parked, migration, getTask: () => task };
+  return { db, run, items, jqls, requestedFields, delays, pause, logs, parked, migration, getTask };
 }
 
 test('default JQL quotes project and issue type safely', async () => {
@@ -109,7 +131,8 @@ test('item hitting a 429 once is retried and counted as success with one wait', 
   assert.equal(task.failedItems, 0);
   assert.equal(f.delays.length, 60); // waited out the 60 s pause in 1 s slices
   assert.ok(f.delays.every(ms => ms === 1000));
-  assert.equal(task.diagnostics.at(-1).status, 'SYNCED');
+  // The retry did not inherit the diagnostic of the refused attempt.
+  assert.deepEqual(f.items(), [{ itemKey: 'T-1', status: 'SYNCED', reason: 'Synchronized successfully' }]);
 });
 
 test('item failing every attempt with 503 is retried twice and counted failed once; 400 is not retried', async () => {
@@ -176,21 +199,32 @@ test('scope-filtered tickets do not trigger an incomplete result set error', asy
 
 test('the default migration of a Freshdesk rule reads only its company, checked locally too; a typed query replaces it', async () => {
   const filters: string[] = [];
+  const listings: unknown[] = [];
+  const handled: unknown[] = [];
+  const tickets = [{ id: 1, company_id: 5 }, { id: 2, company_id: null }, { id: 3, company_id: 6 }];
   const f = fixture({
-    integration: { id: 'selected', name: 'rule', freshCompanyId: 5, freshProductId: 6 },
+    platform: 'freshdesk',
+    integration: { freshCompanyId: 5, freshProductId: 6 },
     filterTickets: async (filter, page) => {
       filters.push(filter);
-      return { tickets: page === 1 ? [{ id: 1, company_id: 5 }, { id: 2, company_id: null }, { id: 3, company_id: 6 }] : [], pageSize: 100 };
-    }
+      return { tickets: page === 1 ? tickets : [], pageSize: 100 };
+    },
+    getUpdatedTickets: async (since, page, options) => { listings.push([since, page, options]); return tickets; },
+    handleFreshEvent: async event => { handled.push(event.ticket); }
   });
   const task = await f.run('FRESH_TO_JIRA');
   assert.equal(task.status, 'COMPLETED');
   assert.equal(task.processedItems, 1);
   assert.equal(task.totalItems, 1);
-  assert.deepEqual([...new Set(filters)], ['company_id:5']);
+  assert.deepEqual(handled, [{ id: 1 }]);
+  // The count before the start asks the filter; the list itself is read by update time, for the company only.
+  assert.deepEqual(filters, ['company_id:5']);
+  assert.deepEqual(listings, [['1970-01-01T00:00:00Z', 1, { orderBy: 'updated_at', perPage: 100, companyId: 5 }]]);
   filters.length = 0;
+  listings.length = 0;
   await f.run('FRESH_TO_JIRA', 'status:2');
-  assert.deepEqual([...new Set(filters)], ['status:2']);
+  assert.deepEqual(filters, ['status:2', 'status:2']);
+  assert.deepEqual(listings, []);
 });
 
 test('a dry run and a run list the workspace of the rule, for the default listing and for a typed query (JFSHD-190)', async () => {
@@ -264,19 +298,26 @@ test('a department query on a Freshdesk connection is refused with 400 before a 
     const refused = (err: any) => err instanceof MigrationError && err.statusCode === 400 && /Freshdesk has no departments/.test(err.message);
     await assert.rejects(f.migration.dryRun({ integrationId: 'selected', direction: 'FRESH_TO_JIRA', query }), refused);
     await assert.rejects(f.migration.startMigration({ integrationId: 'selected', direction: 'FRESH_TO_JIRA', query }), refused);
-    assert.equal(f.getTask(), undefined);
+    assert.deepEqual(f.db.getAllMigrationTasks(), []);
   }
   assert.equal(requests, 0);
 });
 
 test('a company listing without company_id fails the migration instead of migrating every ticket', async () => {
-  const f = fixture({ integration: { id: 'selected', name: 'rule', freshCompanyId: 5 }, filterTickets: async () => ({ tickets: [{ id: 1 }], pageSize: 100 }) });
-  const task = await f.run('FRESH_TO_JIRA');
-  assert.equal(task.status, 'FAILED');
-  assert.equal(task.processedItems, 0);
+  const unscoped = [{ id: 1 }];
+  const reason = 'Cannot verify migration company scope: ticket has no company_id';
+  for (const platform of [undefined, 'freshdesk'] as const) {
+    const f = fixture({ platform, integration: { freshCompanyId: 5 }, filterTickets: async () => ({ tickets: unscoped, pageSize: 100 }),
+      getUpdatedTickets: async () => unscoped });
+    const task = await f.run('FRESH_TO_JIRA');
+    assert.equal(task.status, 'FAILED', platform);
+    assert.equal(task.processedItems, 0, platform);
+    assert.deepEqual(task.errors, [`Item count unavailable: ${reason}`, reason], platform);
+    assert.deepEqual(f.items(), [], platform);
+  }
 });
 
-test('persisted errors and diagnostics stay bounded to the most recent entries', async () => {
+test('the errors of a task stay bounded to the most recent 50, while the item list keeps every record', async () => {
   const issues = Array.from({ length: 130 }, (_, i) => ({ key: `T-${i + 1}` }));
   const f = fixture({
     issues,
@@ -284,11 +325,11 @@ test('persisted errors and diagnostics stay bounded to the most recent entries',
   });
   const task = await f.run('JIRA_TO_FRESH');
   assert.equal(task.processedItems, 130);
-  assert.equal(task.diagnostics.length, 100);
-  assert.equal(task.diagnostics[0].itemKey, 'T-31');
-  assert.equal(task.diagnostics.at(-1).itemKey, 'T-130');
-  assert.equal(task.errors.length, 50);
-  assert.ok(task.errors[0].startsWith('T-81:'));
+  assert.deepEqual(f.items(), issues.map(({ key }, i) => i < 20
+    ? { itemKey: key, status: 'SYNCED', reason: 'Synchronized successfully' }
+    : { itemKey: key, status: 'FAILED', reason: HTTP_400 }));
+  assert.deepEqual(task.diagnostics, []);
+  assert.deepEqual(task.errors, Array.from({ length: 50 }, (_, i) => `T-${i + 81}: ${HTTP_400}`));
 });
 
 test('repeated 429s never consume a transient attempt or fail the item', async () => {
@@ -360,14 +401,14 @@ test('cancelling during a pause ends the migration cleanly without counting fail
   });
   await f.migration.startMigration({ integrationId: 'selected', direction: 'JIRA_TO_FRESH' }).then(t => { migrationId = t.id; });
   await Promise.all((f.migration as any).activeTasks.values());
-  const task = f.getTask();
+  const task = f.getTask()!;
   assert.equal(task.status, 'CANCELLED');
   assert.equal(calls, 1);
   assert.ok(f.delays.length <= 4);
   assert.equal(task.failedItems, 0);
   assert.equal(task.processedItems, 0);
-  assert.deepEqual(task.errors, []);
-  assert.deepEqual(task.diagnostics, []);
+  assert.deepEqual(task!.errors, []);
+  assert.deepEqual(f.items(), [{ itemKey: 'T-1', status: 'PENDING', reason: null }]); // no outcome: the sync never got through
   assert.ok(!f.logs.some(l => l.status === 'FAILED'));
 });
 
@@ -383,15 +424,13 @@ test('cancelling during a transient 503 retry ends promptly and preserves prior 
   });
   await f.migration.startMigration({ integrationId: 'selected', direction: 'JIRA_TO_FRESH' }).then(t => { migrationId = t.id; });
   await Promise.all((f.migration as any).activeTasks.values());
-  const task = f.getTask();
+  const task = f.getTask()!;
   assert.equal(task.status, 'CANCELLED');
   assert.equal(f.delays.length, 2); // stopped after 2s instead of sleeping 30s * 2
   assert.equal(task.processedItems, 1);
   assert.equal(task.failedItems, 1);
-  assert.equal(task.errors.length, 1);
-  assert.match(task.errors[0], /^T-1: HTTP 400/);
-  assert.equal(task.diagnostics.length, 1);
-  assert.equal(task.diagnostics[0].itemKey, 'T-1');
+  assert.deepEqual(task.errors, [`T-1: ${HTTP_400}`]);
+  assert.deepEqual(f.items(), [{ itemKey: 'T-1', status: 'FAILED', reason: HTTP_400 }, { itemKey: 'T-2', status: 'PENDING', reason: null }]);
   assert.ok(!f.logs.some(l => l.status === 'FAILED'));
 });
 
@@ -408,7 +447,7 @@ test('cancelling during a page-fetch retry preserves CANCELLED cleanly without o
   });
   await f.migration.startMigration({ integrationId: 'selected', direction: 'JIRA_TO_FRESH' }).then(t => { migrationId = t.id; });
   await Promise.all((f.migration as any).activeTasks.values());
-  const task = f.getTask();
+  const task = f.getTask()!;
   assert.equal(task.status, 'CANCELLED');
   assert.deepEqual(task.errors, ['Item count unavailable: count boom']);
   assert.ok(!f.logs.some(l => l.status === 'FAILED'));
@@ -511,29 +550,26 @@ test('a failed start-up count is recorded in errors and the log, and the migrati
   assert.doesNotMatch(started.message, /~0 items/);
 });
 
-test('migration requests subtasks field only when subtaskSync is enabled and sleeps 500ms via this.sleep between Jira pages', async () => {
-  let call = 0;
-  const withSubtasks = fixture({
-    integration: { id: 'selected', name: 'rule', jiraProjectKey: 'TEST', jiraIssueType: 'Task', subtaskSync: { enabled: true } },
-    searchIssues: async (_jql, _start, _size, _fields, nextPageToken) => {
-      call++;
-      if (call === 1) return { total: 2, issues: [{ key: 'T-1' }], isLast: true }; // dry-run
-      if (!nextPageToken) return { total: 2, issues: [{ key: 'T-1' }], nextPageToken: 'p2', isLast: false };
-      return { total: 1, issues: [{ key: 'T-2' }], isLast: true };
-    }
+test('the listing asks for nothing but the update time, pauses between its pages, and the handler gets only the key or the id', async () => {
+  const events: unknown[] = [];
+  const jira = fixture({
+    integration: { subtaskSync: { enabled: true }, fieldMappings: [{ jiraField: 'fields.customfield_12345.value', freshField: 'category', direction: 'BIDIRECTIONAL' }],
+      triggerFilters: { jiraFilters: [{ field: 'customfield_98765', operator: 'equals', value: 'x' }] } },
+    searchIssues: async (_jql, _start, _size, _fields, nextPageToken) => nextPageToken
+      ? { total: 1, issues: [{ key: 'T-2', fields: { summary: 'two' } }], isLast: true }
+      : { total: 2, issues: [{ key: 'T-1', fields: { summary: 'one' } }], nextPageToken: 'p2', isLast: false },
+    handleJiraEvent: async event => { events.push(event.issue); }
   });
-  const task = await withSubtasks.run('JIRA_TO_FRESH');
-  assert.equal(task.status, 'COMPLETED');
-  assert.equal(task.processedItems, 2);
-  assert.ok(withSubtasks.requestedFields[1].includes('subtasks'));
-  assert.ok(withSubtasks.delays.includes(500));
+  assert.equal((await jira.run('JIRA_TO_FRESH')).status, 'COMPLETED');
+  // The first request is the count before the start.
+  assert.deepEqual(jira.requestedFields.slice(1), [['updated'], ['updated']]);
+  assert.deepEqual(jira.delays, [500]);
+  assert.deepEqual(events, [{ key: 'T-1' }, { key: 'T-2' }]);
 
-  const withoutSubtasks = fixture({
-    integration: { id: 'selected', name: 'rule', jiraProjectKey: 'TEST', jiraIssueType: 'Task', subtaskSync: { enabled: false } },
-    issues: [{ key: 'T-1' }]
-  });
-  await withoutSubtasks.run('JIRA_TO_FRESH');
-  assert.ok(!withoutSubtasks.requestedFields[1].includes('subtasks'));
+  events.length = 0;
+  const fresh = fixture({ tickets: [{ id: 1, subject: 'one' }, { id: 2, subject: 'two' }], total: 2, handleFreshEvent: async event => { events.push(event.ticket); } });
+  assert.equal((await fresh.run('FRESH_TO_JIRA')).status, 'COMPLETED');
+  assert.deepEqual(events, [{ id: 1 }, { id: 2 }]);
 });
 
 test('Jira migration fails on repeated nextPageToken, empty non-final page, page cap, and incomplete totals, while allowing filter-skipped items', async () => {
@@ -548,7 +584,7 @@ test('Jira migration fails on repeated nextPageToken, empty non-final page, page
   });
   const repeatedTask = await repeatedToken.run('JIRA_TO_FRESH');
   assert.equal(repeatedTask.status, 'FAILED');
-  assert.match(repeatedTask.errors.at(-1), /cursor did not advance/i);
+  assert.match(repeatedTask.errors.at(-1)!, /cursor did not advance/i);
 
   // 2. Empty non-final page
   let emptyCall = 0;
@@ -574,7 +610,7 @@ test('Jira migration fails on repeated nextPageToken, empty non-final page, page
   });
   const cappedTask = await capped.run('JIRA_TO_FRESH');
   assert.equal(cappedTask.status, 'FAILED');
-  assert.match(cappedTask.errors.at(-1), /page limit/i);
+  assert.match(cappedTask.errors.at(-1)!, /page limit/i);
 
   // 4. Incomplete scan when processed < batch.total (offset search without isLast: true)
   let incompleteCall = 0;
@@ -588,7 +624,7 @@ test('Jira migration fails on repeated nextPageToken, empty non-final page, page
   });
   const incompleteTask = await incomplete.run('JIRA_TO_FRESH');
   assert.equal(incompleteTask.status, 'FAILED');
-  assert.match(incompleteTask.errors.at(-1), /incomplete result set \(2 of 5\)/i);
+  assert.match(incompleteTask.errors.at(-1)!, /incomplete result set \(2 of 5\)/i);
 
   // 5. Filter-skipped items count toward processedItems so processed === total passes cleanly
   const skipped = fixture({
@@ -649,7 +685,8 @@ test('MigrationEngine sanitizes errors across tasks, diagnostics, sync_logs, and
   });
   const task = await f.run('JIRA_TO_FRESH');
   assert.equal(task.status, 'COMPLETED');
-  const serialized = JSON.stringify({ task, warnings });
+  const items = f.items();
+  const serialized = JSON.stringify({ task, items, warnings });
   assert.ok(!serialized.includes('super-secret-jwt-token'));
   assert.ok(!serialized.includes('YWRtaW46cGFzc3dvcmQ='));
   assert.ok(!serialized.includes('secretFile.ts'));
@@ -658,8 +695,8 @@ test('MigrationEngine sanitizes errors across tasks, diagnostics, sync_logs, and
   assert.match(task.errors[0], /Bearer \[REDACTED\]/);
   assert.match(task.errors[1], /token=\[REDACTED\]/);
   assert.match(task.errors[2], /Basic \[REDACTED\]/);
-  assert.match(task.diagnostics[0].reason, /token=\[REDACTED\]/);
-  assert.match(task.diagnostics[1].reason, /Basic \[REDACTED\]/);
+  assert.match(items[0].reason!, /token=\[REDACTED\]/);
+  assert.match(items[1].reason!, /Basic \[REDACTED\]/);
 
   // Top-level listing failure must not write raw err.stack to sync_logs.error
   const fatal = fixture({
@@ -740,7 +777,7 @@ test('MigrationEngine throws typed MigrationError codes for missing rules, missi
   );
   release();
   await Promise.all((concurrent.migration as any).activeTasks.values());
-  assert.equal(task.id, concurrent.getTask().id);
+  assert.equal(task.id, concurrent.getTask()!.id);
 
   // Stopping -> 503
   await concurrent.migration.stop();
@@ -777,7 +814,7 @@ test('Jira migration fails with real JiraClient when Cloud search returns a non-
   const task = await f.run('JIRA_TO_FRESH');
   assert.equal(task.status, 'FAILED');
   assert.ok(call >= 2);
-  assert.match(task.errors.at(-1), /non-final page is missing nextPageToken|incomplete result set/i);
+  assert.match(task.errors.at(-1)!, /non-final page is missing nextPageToken|incomplete result set/i);
 });
 
 test('Jira migration fails with real JiraClient on an empty Cloud page with a token and no isLast, not on one marked as the last (JFSHD-188)', async () => {
@@ -801,7 +838,7 @@ test('Jira migration fails with real JiraClient on an empty Cloud page with a to
   const task = await f.run('JIRA_TO_FRESH');
   assert.equal(task.status, 'FAILED');
   assert.deepEqual(tokens.slice(-2), [undefined, 'second'], 'the run stops at the empty second page');
-  assert.match(task.errors.at(-1), /empty non-final page/);
+  assert.match(task.errors.at(-1)!, /empty non-final page/);
 
   // A page that Jira marks as the last ends the run, as in polling, whatever token it carries.
   answer = { issues: [], nextPageToken: 'third', isLast: true };
@@ -825,7 +862,7 @@ test('Jira migration on the offset fallback reads every page of a server that re
     const { jira, offsets } = offsetJira(keys, total);
     const synced: string[] = [];
     const f = fixture({ clients: { jiraClient: jira, freshClient: {} }, handleJiraEvent: async event => { synced.push(event.issue.key); return true; } });
-    return { task: await f.run('JIRA_TO_FRESH'), synced, offsets };
+    return { task: await f.run('JIRA_TO_FRESH'), items: f.items(), synced, offsets };
   };
 
   const complete = await run(['T-1', 'T-2', 'T-3'], 3);
@@ -834,14 +871,18 @@ test('Jira migration on the offset fallback reads every page of a server that re
   // The estimate before the run reads offset 0 once; the run then advances by what each page returned.
   assert.deepEqual(complete.offsets.slice(-3), [0, 1, 2]);
 
-  // The server counts an issue its listing never returns: the items read are kept, and the task does not report completion.
+  // The server counts an issue its listing never returns: nothing is synced from a part of the list, which stays for a resume.
   const short = await run(['T-1', 'T-2', 'T-3'], 4);
-  assert.deepEqual(short.synced, ['T-1', 'T-2', 'T-3']);
-  assert.deepEqual([short.task.status, short.task.processedItems, short.task.successItems], ['FAILED', 3, 3]);
-  assert.match(short.task.errors.at(-1), /empty non-final page/i);
+  assert.deepEqual(short.synced, []);
+  assert.deepEqual([short.task.status, short.task.processedItems, short.task.successItems, short.task.listed, short.task.resumable],
+    ['FAILED', 0, 0, false, true]);
+  assert.deepEqual(short.items.map(item => `${item.itemKey} ${item.status}`), ['T-1 PENDING', 'T-2 PENDING', 'T-3 PENDING']);
+  assert.match(short.task.errors.at(-1)!, /empty non-final page/i);
 });
 
 const ALL_TICKETS = { page: 1, per_page: 100, updated_since: '1970-01-01T00:00:00Z' };
+/** The listing of the run itself, by update time. */
+const BY_UPDATE = { updated_since: '1970-01-01T00:00:00Z', page: 1, per_page: 100, order_type: 'asc', order_by: 'updated_at' };
 const ONE_TICKET = { include: 'conversations' };
 
 /**
@@ -906,8 +947,9 @@ function freshdeskMigration(t: TestContext, tickets: FreshTicket[] = [], search?
     return found && { id: found.id, jiraIssueKey: found.jiraIssueKey, freshTicketId: found.freshTicketId };
   };
   const outcome = (task: MigrationTask) => ({ status: task.status, total: task.totalItems, processed: task.processedItems,
-    success: task.successItems, failed: task.failedItems, errors: task.errors, items: task.diagnostics!.map(item => `${item.itemKey} ${item.status}`) });
-  return { s, migration, requests, run, link, outcome };
+    success: task.successItems, failed: task.failedItems, errors: task.errors, items: items(task).map(item => `${item.itemKey} ${item.status}`) });
+  const items = (task: MigrationTask) => s.db.listMigrationItems(task.id, { limit: 100 });
+  return { s, migration, requests, run, link, outcome, items };
 }
 
 const listedTickets = () => [
@@ -924,7 +966,7 @@ test('a Freshdesk default migration reads each listed ticket in full and creates
   // A skipped item counts as processed, neither as synced nor as failed.
   assert.deepEqual(f.outcome(task), { status: 'COMPLETED', total: 3, processed: 3, success: 2, failed: 0, errors: [],
     items: ['#101 SYNCED', '#102 SKIPPED', '#103 SYNCED'] });
-  assert.match(task.diagnostics![1].reason, /Ticket type 'Problem'/);
+  assert.match(f.items(task)[1].reason!, /Ticket type 'Problem'/);
   // The listing has no description, so it can only come from the read of the ticket.
   assert.deepEqual(f.s.jiraCreates.map(create => [create.summary, create.description!.split('<p>')[0], create.customFields]), [
     ['Login fails', '<div>Cannot log in</div>', { customfield_100: 'Software' }],
@@ -936,7 +978,7 @@ test('a Freshdesk default migration reads each listed ticket in full and creates
   // The count before the start and the run itself list the tickets; no workspace and no other endpoint.
   assert.deepEqual(f.requests, [
     ['GET', '/api/v2/tickets', ALL_TICKETS],
-    ['GET', '/api/v2/tickets', ALL_TICKETS],
+    ['GET', '/api/v2/tickets', BY_UPDATE],
     ['GET', '/api/v2/tickets/101', ONE_TICKET],
     ['GET', '/api/v2/tickets/102', ONE_TICKET],
     ['GET', '/api/v2/tickets/103', ONE_TICKET]
@@ -979,8 +1021,8 @@ test('a Freshdesk migration fails on a search answer in the Freshservice shape a
   const task = await f.run('FRESH_TO_JIRA', 'status:2');
 
   assert.equal(task.status, 'FAILED');
-  assert.deepEqual(task.errors, ['Invalid Freshworks filtered ticket response']);
   // The count before the start fails the same way; it is reported, and the run then fails for good.
+  assert.deepEqual(task.errors, ['Item count unavailable: Invalid Freshworks filtered ticket response', 'Invalid Freshworks filtered ticket response']);
   assert.deepEqual(warn.mock.calls.map(call => call.arguments), [['Dry run count failed during startMigration:', 'Invalid Freshworks filtered ticket response']]);
   assert.equal(f.s.jiraCreates.length, 0);
   assert.equal(f.link(101), null);

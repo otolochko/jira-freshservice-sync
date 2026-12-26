@@ -28,7 +28,7 @@ Runtime infrastructure parameters are loaded at process startup using `dotenv` i
 | `TRUST_PROXY` | String | Unset | Set only behind a reverse proxy or tunnel: the proxy's IP/CIDR as seen by the service (comma-separated), or `true` if the port is reachable only through the proxy. Makes the failed-login limiter use the real client address from `X-Forwarded-For` and lets HTTPS `Secure` cookies and `Origin` checks honor `X-Forwarded-Proto` / `X-Forwarded-Host`. |
 | `RETENTION_COMPLETED_JOBS_HOURS` | Number | `24` | Age after which COMPLETED queue jobs are purged. Invalid or non-positive values use the default. |
 | `RETENTION_FAILED_JOBS_DAYS` | Number | `30` | Age after which FAILED queue jobs are purged. |
-| `RETENTION_LOGS_DAYS` | Number | `30` | Age after which `sync_logs` rows are purged. A value saved in the dashboard (`retention_config`) takes precedence. |
+| `RETENTION_LOGS_DAYS` | Number | `30` | Age after which `sync_logs` rows and the item lists of finished migrations are purged. A value saved in the dashboard (`retention_config`) takes precedence. |
 | `TRACE_RETENTION_HOURS` | Number | `24` | Hours to keep [debug traces](sync-engine.md#19-debug-traces), 1-168. A value saved in the dashboard (`trace_retention`) takes precedence; an out-of-range value is ignored. |
 | `TRACE_FAILED_RETENTION_DAYS` | Number | `7` | Days to keep the traces of failed executions, 1-30 (never shorter than `TRACE_RETENTION_HOURS`). Same precedence. |
 | `TRACE_MAX_MB` | Number | `1024` | Size cap of the trace file in MB, 100-102400. Same precedence. |
@@ -248,7 +248,7 @@ Alerts come from the queue worker (fatal errors, exhausted jobs, and one alert o
 
 ### 2.4 Data Retention (`retention_config`)
 
-`{ "logsDays": 14 }`, saved from Settings → Data retention or `POST /api/settings/retention`. Not a secret and never encrypted.
+`{ "logsDays": 14 }`, saved from Settings → Data retention or `POST /api/settings/retention`. Not a secret and never encrypted. It applies to the Activity logs and to the item lists of finished historical migrations (`COMPLETED`, `FAILED`, `CANCELLED`); the migration tasks and their counters stay, and `PAUSED` tasks keep their lists.
 
 - `logsDays` is an integer from 1 to 365. The effective value is the saved setting, then `RETENTION_LOGS_DAYS`, then 30.
 - It applies at the next hourly purge, no restart needed. Lowering it permanently deletes older `sync_logs` rows at that purge.
@@ -290,7 +290,7 @@ Create via `POST /api/notifications` (edit via `PUT /api/notifications/:id`):
 
 `{ "paused": true, "since": "2026-11-05T14:00:00.000Z", "resumedAt": null }`, set from Settings → Maintenance pause (or the **Resume sync** button of the dashboard banner) or `POST /api/settings/maintenance` with `{ "paused": true }` or `{ "paused": false }`. Not a secret and never encrypted.
 
-- While paused, polling starts no pass, the queue worker claims no job and historical migrations wait before their next page or item (an item already being synced finishes, like the running queue jobs); starting a migration returns 409 (a dry run is allowed). Rules keep their `enabled` flag. A [link reconcile](api-reference.md#post-apiintegrationsidreconcile-links) after a restore starts and runs while paused: it writes nothing to Jira or Freshworks.
+- While paused, polling starts no pass, the queue worker claims no job and historical migrations wait before their next listing page or item (an item already being synced finishes, like the running queue jobs); starting, resuming or retrying a migration returns 409 (a dry run is allowed). Rules keep their `enabled` flag. A [link reconcile](api-reference.md#post-apiintegrationsidreconcile-links) after a restore starts and runs while paused: it writes nothing to Jira or Freshworks.
 - Manual pushes, resyncs, retries, manual sync, creation-intent resolutions and rejections and the initial sync of a manual link are accepted and wait in the queue. Waiting jobs use no attempts, and polling checkpoints do not move, so the first cycle after the resume catches up the paused window. Poll Now (`POST /api/integrations/:id/poll`) is refused with 409 instead, and so is a manual link with pairing artifacts (the default), whose artifacts are written to Jira and Freshworks inside the request; a link without them is accepted.
 - `since` is when the current pause began; `resumedAt` is when the last pause ended (health counts polling and queue waits from it after a resume).
 - Read on every check: a pause or resume applies at once and survives restarts. A missing or invalid row means not paused.

@@ -10,7 +10,8 @@ process.env.TZ = 'Asia/Kolkata';
 
 // Reconcile links after a restore on the Bulk migration tab (JFSHD-134, src/web/parts/migration.ts): the card, its
 // confirmation and request, and how reconcile tasks read in the task list, the details dialog and the delete question.
-// The request itself is also pinned in dashboardWriteSafety.
+// Below them, resumable migrations (JFSHD-164): pause, resume and retry, and the record list of a task in the dialog.
+// The requests themselves are also pinned in dashboardWriteSafety.
 
 type Answer = { ok?: boolean; status?: number; data?: unknown };
 
@@ -303,7 +304,7 @@ test('the details dialog of a reconcile task words its counts as linked / need r
   app.selectedMigrationTask = { ...reconcileTask, status: 'FAILED' };
 
   // The review KPI counts records only; task errors alone read as errors.
-  const kpi = find((a, el) => el.name === 'div' && a['@click'] === "migrationDiagnosticTab = 'FAILED'");
+  const kpi = find((a, el) => el.name === 'div' && a['@click'] === "showMigrationItems('FAILED')");
   assert.deepEqual(visibleText(context, kpi), ['Need review', '2']);
   app.selectedMigrationTask = { ...reconcileTask, status: 'FAILED', failedItems: 0, errors: ['Freshworks listing failed: HTTP 500', 'Freshworks listing incomplete'] };
   assert.deepEqual(visibleText(context, kpi), ['Errors', '2']);
@@ -337,7 +338,7 @@ test('the task list and the details dialog read progress, skipped counts, diagno
   assert.deepEqual(counter('Click to view all items'), ['Total scope', '0']);
   assert.deepEqual(counter('Click to view all processed items'), ['Processed', '0']);
   assert.deepEqual(counter('Click to view skipped items & exact reasons'), ['Skipped', '0']);
-  assert.deepEqual(visibleText(context, find((a, el) => el.name === 'div' && a['@click'] === "migrationDiagnosticTab = 'FAILED'")), ['Failed', '0']);
+  assert.deepEqual(visibleText(context, find((a, el) => el.name === 'div' && a['@click'] === "showMigrationItems('FAILED')")), ['Failed', '0']);
 
   // The progress bar: processed of total, capped at 100; with no total, full once any item ran.
   const bar = find(a => a[':style'] === "{ width: migrationProgress(task) + '%' }");
@@ -375,10 +376,11 @@ test('the task list and the details dialog read progress, skipped counts, diagno
   assert.deepEqual(visibleText(context, errors), [], 'the filter text is not trimmed');
 });
 
-test('the task actions follow the server: Cancel only for a running task, Delete for every stopped one, Clear Finished for what the clear removes', () => {
-  // The server cancels only a task this process runs (404 otherwise, also for a CANCELLING one), deletes every task but a
-  // RUNNING or CANCELLING one (409) and clears COMPLETED, FAILED and CANCELLED. No code writes QUEUED (tasks start
-  // RUNNING); a stored QUEUED row can only be deleted (JFSHD-166). A CANCELLING task offers neither (JFSHD-152).
+test('the task actions follow the server: Cancel for a running or pausing task, Delete for every stopped one, Clear Finished for what the clear removes', () => {
+  // The server cancels only a task this process runs, RUNNING or PAUSING (404 otherwise, also for a CANCELLING one), deletes
+  // every task but a RUNNING, PAUSING or CANCELLING one (409) and clears COMPLETED, FAILED and CANCELLED, never PAUSED. No
+  // code writes QUEUED (tasks start RUNNING); a stored QUEUED row can only be deleted (JFSHD-166). A CANCELLING task offers
+  // neither (JFSHD-152).
   const { app, context } = dashboard();
   app.integrations = [rule];
   const cancel = find(a => a['@click'] === 'cancelMigration(task.id)');
@@ -389,6 +391,8 @@ test('the task actions follow the server: Cancel only for a running task, Delete
 
   const expected: Record<string, { cancel: boolean; deletable: boolean; finished: boolean }> = {
     RUNNING: { cancel: true, deletable: false, finished: false },
+    PAUSING: { cancel: true, deletable: false, finished: false },
+    PAUSED: { cancel: false, deletable: true, finished: false },
     CANCELLING: { cancel: false, deletable: false, finished: false },
     QUEUED: { cancel: false, deletable: true, finished: false },
     COMPLETED: { cancel: false, deletable: true, finished: true },
@@ -444,4 +448,445 @@ test('a reconcile task never loads into the migration form, and deleting it says
   assert.deepEqual(d.requests.map(r => r.method + ' ' + r.url), ['DELETE /api/migration/tasks/' + reconcileTask.id, 'GET /api/migration/tasks']);
   assert.deepEqual(d.notices, [{ text: 'Reconcile task removed from history', type: 'success' }]);
   assert.equal(d.app.migrationDetailsModalOpen, false);
+});
+
+// --- Resumable migrations (JFSHD-164) -----------------------------------------------------------------------------
+
+/** A historical migration with an item list, as GET /api/migration/tasks returns it. */
+const stored = {
+  id: 'run-0001-aaaa-bbbb', integrationId: 'i1', kind: 'MIGRATION', direction: 'JIRA_TO_FRESH', query: 'project = SD',
+  status: 'RUNNING', totalItems: 250, processedItems: 30, successItems: 20, failedItems: 4, errors: [], diagnostics: [],
+  itemsStored: true, listed: true, resumable: false, retryableItems: 0, createdAt, updatedAt: createdAt,
+};
+
+const item = (id: number, status = 'SYNCED', reason: string | null = 'Synced') =>
+  ({ id, itemKey: 'SD-' + id, status, reason, timestamp: status === 'PENDING' ? null : '2026-12-01T10:00:00.000Z' });
+
+/** Lets every settled answer reach the dashboard. */
+const settle = () => new Promise<void>(resolve => setImmediate(resolve));
+
+const itemsUrl = (query = '', id = stored.id) => '/api/migration/tasks/' + id + '/items?limit=100' + query;
+
+/** A dashboard whose record list answers come from `page`, one call per request. */
+function withItems(page: (url: string) => Answer = () => ({ data: { items: [item(1)], nextAfter: null } })) {
+  const d = dashboard();
+  d.respond.value = page;
+  d.app.integrations = [rule];
+  return d;
+}
+
+/** A dashboard whose requests stay open until the test answers them, oldest first or by position. */
+function held() {
+  const d = dashboard();
+  d.app.integrations = [rule];
+  const pending: Array<{ url: string; answer: (data: unknown, status?: number) => Promise<void> }> = [];
+  d.context.apiRequest = (url: string) => new Promise(resolve => pending.push({
+    url,
+    answer: async (data: unknown, status = 200) => {
+      resolve({ ok: status < 300, status, json: async () => data });
+      await settle();
+    },
+  }));
+  return { ...d, pending };
+}
+
+const dialogNode = () => find(a => a.id === 'migration-details-dialog');
+const notice = () => find(a => a['x-text'] === 'migrationItemsNotice');
+const loadMore = () => find(a => a['@click'] === "fetchMigrationItems('more')");
+/** The row around "Load more", shown while there is a next page. */
+const loadMoreRow = () => find(a => a['x-show'] === 'migrationItemsNextAfter !== null');
+const keys = (app: any) => plain(app.shownMigrationItems().map((i: { itemKey: string }) => i.itemKey));
+
+test('the history offers Pause, Resume, Retry and Cancel as the server allows them, and words a paused or listing task', () => {
+  const { app, context } = dashboard();
+  app.integrations = [rule];
+  const rows = find(a => a['x-for'] === 'task in migrationTasks');
+  const text = (task: object) => { app.migrationTasks = [task]; return visibleText(context, rows); };
+  const start = app.queueDate(createdAt);
+  const head = ['Service desk', 'run-0001-aaaa', 'Jira ⟶ Freshworks', 'project = SD'];
+  const counts = ['20 ok', '•', '6 skip', '•', '4 err'];
+
+  assert.deepEqual(text(stored), [...head, '30 / 250', ...counts, 'RUNNING', start, 'Details', 'Cancel']);
+  assert.deepEqual(text({ ...stored, status: 'PAUSING' }), [...head, '30 / 250', ...counts, 'PAUSING', start, 'Details', 'Cancel']);
+  assert.deepEqual(text({ ...stored, status: 'PAUSED', pauseReason: 'OPERATOR', resumable: true }),
+    [...head, '30 / 250', ...counts, 'PAUSED', start, 'Details']);
+  assert.deepEqual(text({ ...stored, status: 'PAUSED', pauseReason: 'RESTART', resumable: true }),
+    [...head, '30 / 250', ...counts, 'PAUSED', 'by a server restart', start, 'Details']);
+  assert.deepEqual(text({ ...stored, status: 'PAUSED', pauseReason: 'RULE_CHANGED', resumable: true }),
+    [...head, '30 / 250', ...counts, 'PAUSED', 'its rule was disabled or changed direction', start, 'Details']);
+  assert.deepEqual(text({ ...stored, status: 'FAILED', resumable: true }), [...head, '30 / 250', ...counts, 'FAILED', start, 'Details']);
+  assert.deepEqual(text({ ...stored, status: 'COMPLETED', retryableItems: 4 }), [...head, '30 / 250', ...counts, 'COMPLETED', start, 'Details', 'Retry 4 failed']);
+  assert.deepEqual(text({ ...stored, status: 'CANCELLING' }), [...head, '30 / 250', ...counts, 'CANCELLING', start, 'Details']);
+
+  // While the records are still listed there is no progress to draw, and the total is an estimate.
+  const listing = { ...stored, listed: false, processedItems: 0, successItems: 0, failedItems: 0 };
+  assert.deepEqual(text(listing), [...head, 'Listing records…', '0 / ~250', '0 ok', '•', '0 skip', '•', '0 err', 'RUNNING', start, 'Details', 'Cancel']);
+  const bar = find(a => a['x-show'] === '!migrationListing(task)');
+  assert.equal(evaluate(context, bar.attribs!['x-show'], { task: listing }), false);
+  assert.equal(evaluate(context, bar.attribs!['x-show'], { task: stored }), true);
+  assert.ok(!text({ ...listing, status: 'PAUSED', resumable: true }).includes('Listing records…'), 'only a running task is listing');
+  // A task made before the item list has an exact total and no listing phase.
+  const legacy = text({ ...listing, itemsStored: false });
+  assert.ok(legacy.includes('0 / 250') && !legacy.includes('Listing records…'), legacy.join(' | '));
+  // A link reconcile is cancelled, never paused.
+  assert.deepEqual(text(reconcileTask).slice(-2), [app.queueDate(createdAt), 'Details']);
+  assert.deepEqual(text({ ...reconcileTask, status: 'RUNNING' }).slice(-2), ['Details', 'Cancel']);
+
+  // Pause and Resume are icon buttons named for assistive technology.
+  const pause = find(a => a['@click'] === 'pauseMigration(task.id)');
+  const resume = find(a => a['@click'] === 'resumeMigration(task.id)');
+  assert.deepEqual([pause.attribs!['aria-label'], resume.attribs!['aria-label']], ['Pause migration', 'Resume migration']);
+  const offered = (task: object) => [pause, resume].map(button => Boolean(evaluate(context, button.attribs!['x-show'], { task })));
+  assert.deepEqual(offered(stored), [true, false]);
+  assert.deepEqual(offered(reconcileTask), [false, false]);
+  assert.deepEqual(offered({ ...reconcileTask, status: 'RUNNING' }), [false, false]);
+  for (const status of ['PAUSING', 'CANCELLING', 'COMPLETED', 'CANCELLED']) assert.deepEqual(offered({ ...stored, status }), [false, false], status);
+  for (const status of ['PAUSED', 'FAILED']) assert.deepEqual(offered({ ...stored, status, resumable: true }), [false, true], status);
+
+  // PAUSING looks like CANCELLING, PAUSED like CANCELLED, in the list and in the dialog.
+  const badges = [find(a => a['@click'] === 'openMigrationDetails(task)' && ':class' in a && a.class.includes('rounded-full')), find(a => a['x-text'] === 'migrationTask.status')];
+  for (const [status, expected] of [['PAUSING', 'bg-amber-500/10 text-amber-400 border border-amber-500/20'], ['PAUSED', 'bg-slate-700 text-slate-300']]) {
+    app.selectedMigrationTask = { ...stored, status };
+    for (const badge of badges) {
+      const classes = evaluate(context, badge.attribs![':class'], { task: { status } }) as Record<string, boolean>;
+      assert.deepEqual(Object.keys(classes).filter(name => classes[name]), [expected], status);
+    }
+  }
+});
+
+test('pause, resume and retry send their request, disable the task buttons until the list is reloaded and show a refusal as the server words it', async () => {
+  const d = held();
+  const { app, context, pending, notices } = d;
+  const buttons = ['pauseMigration(task.id)', 'resumeMigration(task.id)', 'retryFailedMigration(task.id)', 'cancelMigration(task.id)']
+    .map(click => find(a => a['@click'] === click));
+  // The value itself: Alpine disables a button for an `undefined` one too, when the expression has a dot.
+  const disabled = (id: string) => buttons.map(button => evaluate(context, button.attribs![':disabled'], { task: { id } }));
+  const actions = [
+    ['pauseMigration', 'pause', 'Migration pause requested', 'Failed to pause the migration'],
+    ['resumeMigration', 'resume', 'Migration resumed', 'Failed to resume the migration'],
+    ['retryFailedMigration', 'retry-failed', 'Retrying the failed records', 'Failed to retry the failed records'],
+    ['cancelMigration', 'cancel', 'Migration job cancellation requested', 'Failed to cancel migration job'],
+  ] as const;
+  for (const [method, path, done, failed] of actions) {
+    for (const [status, data, toast] of [
+      [202, { success: true }, { text: done, type: 'success' }],
+      [409, { error: 'A migration is already running for this integration' }, { text: 'A migration is already running for this integration', type: 'error' }],
+      [502, {}, { text: failed, type: 'error' }],
+    ] as const) {
+      const run = app[method]('t1');
+      assert.deepEqual(disabled('t1'), [true, true, true, true], method);
+      assert.deepEqual(disabled('t2'), [false, false, false, false], 'another task stays usable');
+      void app[method]('t1');
+      assert.equal(pending.length, 1, 'a second click sends nothing');
+      assert.equal(pending[0].url, '/api/migration/' + path + '/t1');
+      await pending.shift()!.answer(data, status);
+      assert.deepEqual(notices.at(-1), toast);
+      assert.deepEqual(disabled('t1'), [true, true, true, true], 'until the list shows the outcome');
+      assert.equal(pending[0].url, '/api/migration/tasks', 'every action reloads the list');
+      await pending.shift()!.answer({ tasks: [] });
+      await run;
+      assert.deepEqual(disabled('t1'), [false, false, false, false]);
+    }
+  }
+  assert.deepEqual(d.confirms, [], 'no action asks first');
+});
+
+test('resume and retry ask first when a typed query listed the records, because it is not evaluated again', async () => {
+  const d = held();
+  const { app, pending, confirms } = d;
+  const query = 'project = P AND status = Open';
+  app.migrationTasks = [{ ...stored, id: 't1', query }, { ...stored, id: 't2', query, listed: false }, { ...stored, id: 't3', query: undefined }];
+  for (const [method, title, label] of [['resumeMigration', 'Resume migration', 'Resume'], ['retryFailedMigration', 'Retry failed records', 'Retry']] as const) {
+    d.answer.value = false;
+    await app[method]('t1');
+    assert.equal(pending.length, 0, 'a refusal sends nothing');
+    const { details, ...question } = plain(confirms.pop()) as any;
+    assert.deepEqual(question, { title, message: 'Sync the records this migration listed earlier?', confirmLabel: label });
+    assert.deepEqual(details[0], 'Query: ' + query);
+    assert.match(details[1], /no longer matches the query is synced too/);
+    for (const id of ['t2', 't3']) {
+      const run = app[method](id);
+      assert.deepEqual(confirms, [], 'nothing listed by a typed query');
+      await pending.shift()!.answer({ success: true }, 202);
+      await pending.shift()!.answer({ tasks: app.migrationTasks });
+      await run;
+    }
+  }
+});
+
+test('the dialog of a task with an item list loads each tab from the server, with the counts of the task counters', async () => {
+  const pages: Record<string, unknown> = {
+    [itemsUrl()]: { items: [item(1), item(2, 'SKIPPED', 'Not in scope'), item(3, 'FAILED', 'HTTP 500'), item(4, 'PENDING', null)], nextAfter: null },
+    [itemsUrl('&status=PENDING')]: { items: [item(4, 'PENDING', null)], nextAfter: null },
+    [itemsUrl('&status=FAILED')]: { items: [item(3, 'FAILED', 'HTTP 500')], nextAfter: null },
+  };
+  const d = withItems(url => ({ data: pages[url] ?? { items: [], nextAfter: null } }));
+  const { app, context } = d;
+  app.openMigrationDetails(stored);
+  await settle();
+  const shown = visibleText(context, dialogNode());
+  const from = shown.indexOf('Item execution diagnostics');
+  const at = app.formatDate('2026-12-01T10:00:00.000Z');
+  assert.deepEqual(shown.slice(from, shown.indexOf('Error logs & diagnostics')), ['Item execution diagnostics', 'Export CSV',
+    'All', '250', 'Synced', '20', 'Skipped', '6', 'Failed', '4', 'Not synced yet', '220',
+    'SD-1', 'SYNCED', at, 'Synced', 'SD-2', 'SKIPPED', at, 'Not in scope', 'SD-3', 'FAILED', at, 'HTTP 500', 'SD-4', 'NOT SYNCED YET', '']);
+  assert.ok(!shown.some(text => /Copy Diagnostics|recorded$|legacy task/.test(text)), shown.join(' | '));
+  assert.deepEqual(visibleText(context, find((a, el) => el.name === 'div' && a.title === 'Click to view all items')), ['Total scope', '250']);
+
+  for (const click of ["showMigrationItems('PENDING')", "showMigrationItems('FAILED')"]) {
+    for (const node of findAll(dialogNode(), el => el.attribs?.['@click'] === click)) evaluate(context, node.attribs!['@click']);
+  }
+  await settle();
+  assert.deepEqual(d.requests.map(r => r.url), [itemsUrl(), itemsUrl('&status=PENDING'), itemsUrl('&status=FAILED'), itemsUrl('&status=FAILED')], 'the tab and, for Failed, the counter card');
+  assert.deepEqual(keys(app), ['SD-3']);
+
+  // Nothing is left: the tab goes away. A count of a task still listing is an estimate.
+  const pendingTab = find(a => a['@click'] === "showMigrationItems('PENDING')");
+  app.showMigrationItems('ALL');
+  app.selectedMigrationTask = { ...stored, processedItems: 250 };
+  assert.equal(evaluate(context, pendingTab.attribs!['x-show']), false);
+  app.selectedMigrationTask = { ...stored, listed: false, processedItems: 0 };
+  assert.deepEqual(['ALL', 'PENDING'].map(tab => app.migrationTabCount(tab)), ['~250', '~250']);
+  assert.deepEqual(visibleText(context, find((a, el) => el.name === 'div' && a.title === 'Click to view all items')), ['Total scope', '~250']);
+});
+
+test('the search box asks the server after a pause, and Load more appends the next page', async () => {
+  const d = withItems(url => ({ data: url.includes('after=') ? { items: [item(101)], nextAfter: null } : { items: [item(1)], nextAfter: 100 } }));
+  const { app, context } = d;
+  const timers: Array<{ run: () => void; ms: number; cleared: boolean }> = [];
+  context.setTimeout = (run: () => void, ms: number) => timers.push({ run, ms, cleared: false });
+  context.clearTimeout = (id?: number) => { if (id) timers[id - 1].cleared = true; };
+
+  app.openMigrationDetails(stored, 'SKIPPED');
+  await settle();
+  assert.equal(evaluate(context, loadMoreRow().attribs!['x-show']), true);
+  assert.deepEqual(visibleText(context, loadMore()), ['Load more']);
+  assert.equal(find(a => a['x-model'] === 'migrationDiagnosticSearch').attribs!['@input'], 'searchMigrationItems()');
+
+  app.migrationDiagnosticSearch = ' HTTP ';
+  app.searchMigrationItems();
+  app.migrationDiagnosticSearch = ' HTTP 500 & more ';
+  app.searchMigrationItems();
+  assert.deepEqual(timers.map(t => [t.ms, t.cleared]), [[300, true], [300, false]]);
+  assert.equal(evaluate(context, loadMoreRow().attribs!['x-show']), false, 'the cursor belongs to the earlier text');
+  assert.equal(d.requests.length, 1, 'nothing before the pause');
+  timers[1].run();
+  await settle();
+  assert.equal(d.requests[1].url, itemsUrl('&status=SKIPPED&q=HTTP%20500%20%26%20more'));
+  assert.deepEqual(keys(app), ['SD-1']);
+
+  await app.fetchMigrationItems('more');
+  assert.equal(d.requests[2].url, itemsUrl('&status=SKIPPED&q=HTTP%20500%20%26%20more&after=100'));
+  assert.deepEqual(keys(app), ['SD-1', 'SD-101']);
+  assert.equal(evaluate(context, loadMoreRow().attribs!['x-show']), false, 'the last page');
+  await app.fetchMigrationItems('more');
+  assert.equal(d.requests.length, 3, 'nothing left to load');
+});
+
+test('a late record list answer is dropped after another tab, search, task or a closed dialog', async () => {
+  const other = { ...stored, id: 'run-0002-aaaa-bbbb' };
+  const changes: Record<string, (app: any) => void> = {
+    tab: app => app.showMigrationItems('FAILED'),
+    search: app => { app.migrationDiagnosticSearch = 'SD-9'; app.searchMigrationItems(); },
+    task: app => app.openMigrationDetails(other),
+    'closed dialog': app => { app.migrationDetailsModalOpen = false; },
+  };
+  for (const [name, change] of Object.entries(changes)) {
+    const { app, pending } = held();
+    app.openMigrationDetails(stored);
+    change(app);
+    await pending[0].answer({ items: [item(1)], nextAfter: 100 });
+    assert.deepEqual([keys(app), app.migrationItemsNextAfter], [[], null], name);
+
+    // So is a late "Load more", which would append to the new list.
+    app.openMigrationDetails(stored);
+    await pending.at(-1)!.answer({ items: [item(2)], nextAfter: 100 });
+    void app.fetchMigrationItems('more');
+    const late = pending.at(-1)!;
+    change(app);
+    await late.answer({ items: [item(3)], nextAfter: null });
+    assert.ok(!keys(app).includes('SD-3'), name);
+  }
+});
+
+test('the poll reloads the first page of a running task and leaves loaded pages alone', async () => {
+  let task: Record<string, unknown> = stored;
+  let first = [item(1, 'PENDING', null)];
+  const d = withItems(url => ({
+    data: url === '/api/migration/tasks' ? { tasks: [task] } : url.includes('after=') ? { items: [item(101)], nextAfter: null } : { items: first, nextAfter: 100 },
+  }));
+  const { app } = d;
+  const itemRequests = () => d.requests.filter(r => r.url.includes('/items?')).length;
+  const poll = async () => { await app.fetchMigrationTasks(); await settle(); };
+
+  app.openMigrationDetails(stored);
+  await settle();
+  first = [item(1)];
+  task = { ...stored, processedItems: 31 };
+  await poll();
+  assert.equal(itemRequests(), 2);
+  assert.deepEqual(plain(app.shownMigrationItems().map((i: { status: string }) => i.status)), ['SYNCED']);
+  assert.equal(app.migrationTask.processedItems, 31);
+
+  await app.fetchMigrationItems('more');
+  await poll();
+  assert.equal(itemRequests(), 3, 'more pages are loaded: only the counters are refreshed');
+  assert.deepEqual(keys(app), ['SD-1', 'SD-101']);
+
+  // A tab starts over. The run ending is news once; after that nothing changes.
+  app.showMigrationItems('ALL');
+  await settle();
+  task = { ...stored, status: 'COMPLETED' };
+  await poll();
+  await poll();
+  assert.equal(itemRequests(), 5);
+  app.migrationDetailsModalOpen = false;
+  task = stored;
+  await poll();
+  assert.equal(itemRequests(), 5, 'a closed dialog');
+});
+
+test('the end of a run replaces the record list also after Load more and while a reload is on its way', async () => {
+  const done = { ...stored, status: 'COMPLETED' };
+  const { app, pending } = held();
+  const ends = async () => { const run = app.fetchMigrationTasks(); await pending.pop()!.answer({ tasks: [done] }); await run; };
+  app.openMigrationDetails(stored);
+  await pending.shift()!.answer({ items: [item(1)], nextAfter: 100 });
+  void app.fetchMigrationItems('more');
+  await pending.shift()!.answer({ items: [item(101, 'PENDING', null)], nextAfter: null });
+  await ends();
+  assert.deepEqual(pending.map(request => request.url), [itemsUrl()]);
+  await pending.shift()!.answer({ items: [item(1), item(101)], nextAfter: null });
+  assert.deepEqual(plain(app.shownMigrationItems().map((i: { status: string }) => i.status)), ['SYNCED', 'SYNCED']);
+
+  app.openMigrationDetails(stored);
+  await pending.shift()!.answer({ items: [item(1, 'PENDING', null)], nextAfter: null });
+  void app.fetchMigrationItems('refresh');
+  const late = pending.shift()!;
+  await ends();
+  await pending.shift()!.answer({ items: [item(1)], nextAfter: null });
+  await late.answer({ items: [item(1, 'PENDING', null)], nextAfter: null });
+  assert.deepEqual(plain(app.shownMigrationItems().map((i: { status: string }) => i.status)), ['SYNCED']);
+});
+
+test('a background reload keeps the list while it waits and when it fails', async () => {
+  const { app, context, pending, notices } = held();
+  app.openMigrationDetails(stored);
+  await pending.shift()!.answer({ items: [item(1)], nextAfter: null });
+  void app.fetchMigrationItems('refresh');
+  void app.fetchMigrationItems('refresh');
+  assert.equal(pending.length, 1, 'one at a time');
+  assert.deepEqual(keys(app), ['SD-1']);
+  assert.deepEqual(visibleText(context, notice()), []);
+  await pending.shift()!.answer({ error: 'Database is busy' }, 500);
+  assert.deepEqual(keys(app), ['SD-1']);
+  assert.deepEqual(visibleText(context, notice()), []);
+  assert.deepEqual(notices, []);
+});
+
+test('the record list says when it loads, finds nothing, fails or was removed by retention', async () => {
+  const { app, context, pending } = held();
+  const none = ['No items match the current tab or search criteria.'];
+  const removed = ['The record list was removed by log retention; the counters stay.'];
+  const open = async (task: object, tab = 'ALL', items: unknown[] = []) => {
+    app.openMigrationDetails(task, tab);
+    assert.deepEqual(visibleText(context, notice()), ['Loading records…']);
+    await pending.shift()!.answer({ items, nextAfter: null });
+    return visibleText(context, notice());
+  };
+  const completed = { ...stored, status: 'COMPLETED', processedItems: 250, successItems: 250, failedItems: 0 };
+  assert.deepEqual(await open(completed), removed);
+  assert.deepEqual(await open(completed, 'SYNCED'), removed);
+  assert.deepEqual(await open(completed, 'FAILED'), none, 'the counters say there are none');
+  assert.deepEqual(await open({ ...completed, status: 'CANCELLED', processedItems: 0, successItems: 0 }), removed);
+  assert.deepEqual(await open({ ...completed, totalItems: 0, processedItems: 0, successItems: 0 }), none, 'nothing matched the query');
+  // A listing that failed or was cancelled before it stored a page has no records to remove.
+  assert.deepEqual(await open({ ...completed, status: 'FAILED', listed: false, processedItems: 0, successItems: 0 }), none);
+  assert.deepEqual(await open(stored), none, 'retention leaves a task that runs');
+  assert.deepEqual(await open({ ...stored, status: 'PAUSED' }), none);
+  assert.deepEqual(await open(completed, 'ALL', [item(1)]), []);
+
+  app.openMigrationDetails(completed);
+  await pending.shift()!.answer({ items: [], nextAfter: null });
+  app.migrationDiagnosticSearch = 'SD-9';
+  assert.deepEqual(visibleText(context, notice()), none, 'a search that finds nothing is not retention');
+
+  app.openMigrationDetails(stored);
+  await pending.shift()!.answer({ error: 'Invalid migration items query' }, 400);
+  assert.deepEqual(visibleText(context, notice()), ['Invalid migration items query']);
+  app.showMigrationItems('ALL');
+  await pending.shift()!.answer({}, 502);
+  assert.deepEqual(visibleText(context, notice()), ['Failed to load the records']);
+
+  // A failed "Load more" keeps what is shown and can be tried again.
+  app.showMigrationItems('ALL');
+  await pending.shift()!.answer({ items: [item(1)], nextAfter: 100 });
+  void app.fetchMigrationItems('more');
+  assert.equal(evaluate(context, loadMore().attribs![':aria-disabled']), 'true');
+  await pending.shift()!.answer({ error: 'Database is busy' }, 500);
+  assert.deepEqual([keys(app), visibleText(context, notice()), app.migrationItemsNextAfter], [['SD-1'], ['Database is busy'], 100]);
+  assert.equal(evaluate(context, loadMore().attribs![':aria-disabled']), 'false');
+});
+
+test('a task without an item list keeps its diagnostics, filtered in place, and asks the server for nothing', async () => {
+  const d = withItems();
+  const { app, context } = d;
+  app.openMigrationDetails(migrationTask);
+  app.migrationDiagnosticSearch = 'sd-1';
+  app.searchMigrationItems();
+  app.showMigrationItems('SYNCED');
+  await settle();
+  assert.deepEqual(d.requests, []);
+  assert.deepEqual(keys(app), ['SD-1']);
+  const shown = visibleText(context, dialogNode());
+  assert.ok(shown.includes('Copy Diagnostics') && shown.includes('1 recorded'), shown.join(' | '));
+  assert.ok(!shown.includes('Export CSV') && !shown.includes('Load more') && !shown.includes('Not synced yet'), shown.join(' | '));
+  app.showMigrationItems('FAILED');
+  assert.deepEqual(visibleText(context, notice()), ['No items match the current tab or search criteria.']);
+});
+
+test('Export CSV downloads every record of the task and shows why it cannot', async () => {
+  const d = withItems();
+  const { app, context, notices } = d;
+  const downloads: Array<{ href: string; download: string }> = [];
+  context.URL = { createObjectURL: () => 'blob:csv', revokeObjectURL: () => {} };
+  context.document.createElement = () => {
+    const link = { href: '', download: '', click: () => { downloads.push({ href: link.href, download: link.download }); }, remove: () => {} };
+    return link;
+  };
+  context.document.body = { appendChild: () => {} };
+  app.openMigrationDetails(stored);
+  await settle();
+  const button = find(a => a['@click'] === 'exportMigrationItems()');
+  let answer: { ok: boolean; body: unknown } = { ok: true, body: null };
+  const urls: string[] = [];
+  context.apiRequest = async (url: string) => {
+    urls.push(url);
+    assert.equal(evaluate(context, button.attribs![':disabled']), true);
+    return { ok: answer.ok, json: async () => answer.body, blob: async () => ({}) };
+  };
+  await app.exportMigrationItems();
+  assert.deepEqual(urls, ['/api/migration/tasks/' + stored.id + '/export']);
+  assert.deepEqual(downloads, [{ href: 'blob:csv', download: 'migration-' + stored.id + '.csv' }]);
+  assert.equal(evaluate(context, button.attribs![':disabled']), false);
+
+  answer = { ok: false, body: { error: 'This task keeps no item list to export' } };
+  await app.exportMigrationItems();
+  assert.deepEqual(notices.at(-1), { text: 'This task keeps no item list to export', type: 'error' });
+  assert.equal(downloads.length, 1);
+});
+
+test('deleting a paused task says it cannot go on afterwards, with its total still an estimate', async () => {
+  const d = dashboard();
+  d.answer.value = false;
+  d.app.integrations = [rule];
+  d.app.migrationTasks = [{ ...stored, status: 'PAUSED', listed: false, resumable: true, processedItems: 0, successItems: 0, failedItems: 0 }];
+  await d.app.deleteMigrationTask(stored.id);
+  assert.deepEqual(plain(d.confirms[0].details), [
+    'Service desk · Jira → Freshworks · Paused',
+    '~250 items: 0 succeeded, 0 failed',
+    'Only the history entry is removed; the synced pairs and the records the migration created stay',
+    'It can no longer be resumed or retried',
+  ]);
+  assert.ok(html.includes('>Sync records that existed before the integration was deployed; preview matches with a dry run first. A run can be paused and resumed, also after a restart</p>'));
 });

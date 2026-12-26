@@ -12,7 +12,7 @@ The synchronization engine employs an embedded **SQLite 3** relational database 
 
 * **File Storage**: Defaults to `./data/sync.db`. The parent directory is created recursively on startup if missing ([`src/db/database.ts`](../src/db/database.ts)).
 * **Write-Ahead Logging (WAL)**: Enabled on connection via `PRAGMA journal_mode = WAL;` ([`src/db/database.ts`](../src/db/database.ts)). WAL provides concurrent reads during active writes, significantly reduces disk I/O bottlenecks, and guarantees ACID compliance.
-* **Foreign Key Constraints**: Enabled on connection via `PRAGMA foreign_keys = ON;` ([`src/db/database.ts`](../src/db/database.ts)). Enforces referential integrity with cascading deletions (`ON DELETE CASCADE`) across child entities. `queue_jobs` (payload `integrationId`), `creation_intents` and `side_effect_intents` have no foreign key to `integrations`, so `deleteIntegration` removes their `PENDING`/`FAILED` jobs and intents explicitly in one transaction (it also deletes the rule's `ignored_records` explicitly, although they cascade, so the cleanup does not depend on the foreign-key pragma) (and refuses while a job is `PROCESSING` or a migration task `RUNNING` or `CANCELLING`). `integration_revisions` has no foreign key either, on purpose: the rule's history is kept, with a `DELETE` revision on top. `countWorkByIntegration` (the `summary` of `GET /api/integrations`) counts the same `PENDING`/`FAILED` jobs per payload `integrationId`, next to the links per rule, with one grouped query per table.
+* **Foreign Key Constraints**: Enabled on connection via `PRAGMA foreign_keys = ON;` ([`src/db/database.ts`](../src/db/database.ts)). Enforces referential integrity with cascading deletions (`ON DELETE CASCADE`) across child entities. `queue_jobs` (payload `integrationId`), `creation_intents` and `side_effect_intents` have no foreign key to `integrations`, so `deleteIntegration` removes their `PENDING`/`FAILED` jobs and intents explicitly in one transaction (it also deletes the rule's `ignored_records` explicitly, although they cascade, so the cleanup does not depend on the foreign-key pragma) (and refuses while a job is `PROCESSING` or a migration task `RUNNING`, `PAUSING` or `CANCELLING`). `integration_revisions` has no foreign key either, on purpose: the rule's history is kept, with a `DELETE` revision on top. `countWorkByIntegration` (the `summary` of `GET /api/integrations`) counts the same `PENDING`/`FAILED` jobs per payload `integrationId`, next to the links per rule, with one grouped query per table.
 * **Concurrency & Job Locking**: Uses atomic SQLite transactions (`db.transaction(...)`) for queue job reservation and status updates. The worker claims jobs by priority tier and shares claims fairly among integrations within the highest eligible tier (see Claiming under [`queue_jobs`](#38-queue_jobs)).
 * **Debug trace file**: Debug traces are not stored in this database. They go to a second SQLite file next to it, `<db base>.traces.db` (`./data/sync.traces.db` by default), see [§3.18](#318-the-trace-file-tracesdb).
 * **JSON Serialization**: Complex relational properties (mappings, trigger filters, user mappings, payloads) are stored as UTF-8 `TEXT` JSON columns and mapped into strongly typed TypeScript structures on hydration.
@@ -29,6 +29,7 @@ erDiagram
     integrations ||--o{ polling_state : "discovery checkpoints"
     integrations ||--o{ sync_links : "defines pairing for"
     integrations ||--o{ migration_tasks : "target of batch"
+    migration_tasks ||--o{ migration_items : "records to sync"
     sync_links ||--o{ synced_tasks : "has subtasks"
     sync_links ||--o{ synced_comments : "tracks synced notes"
     sync_links ||--o{ synced_attachments : "tracks synced files"
@@ -234,11 +235,23 @@ erDiagram
         INTEGER processed_items "Number of items processed"
         INTEGER success_items "Number of successful item migrations"
         INTEGER failed_items "Number of failed item migrations"
-        TEXT status "QUEUED | RUNNING | CANCELLING | COMPLETED | FAILED | CANCELLED"
+        TEXT status "QUEUED | RUNNING | PAUSING | PAUSED | CANCELLING | COMPLETED | FAILED | CANCELLED"
         TEXT errors "JSON array of error detail strings"
         TEXT diagnostics "JSON array of MigrationItemDiagnostic"
+        TEXT listed_at "When the item list was complete"
+        TEXT source_site "Site the source records are read from"
+        TEXT pause_reason "OPERATOR | RESTART | RULE_CHANGED"
         DATETIME created_at "Creation timestamp"
         DATETIME updated_at "Progress update timestamp"
+    }
+
+    migration_items {
+        INTEGER id PK "Processing order"
+        TEXT task_id FK "References migration_tasks(id)"
+        TEXT item_key "Jira key or ticket id"
+        TEXT status "PENDING | SYNCED | SKIPPED | FAILED"
+        TEXT reason "Why"
+        TEXT finished_at "Outcome time"
     }
 
     ignored_records {
@@ -572,15 +585,33 @@ Tracks asynchronous bulk migration tasks importing historical tickets between Ji
 | `kind` | `TEXT` | `NULL` (added via `ensureColumn`) | `'MIGRATION'` | `'MIGRATION'` (a historical migration; also every row from before the column) or `'RECONCILE'` (a link reconcile, `MigrationEngine.startReconcile`). Read as `'MIGRATION'` when missing. |
 | `direction` | `TEXT` | `NOT NULL` | *None* | Migration direction: `'JIRA_TO_FRESH'` or `'FRESH_TO_JIRA'`. A `RECONCILE` task records its rule's direction, `'BIDIRECTIONAL'` included. |
 | `query` | `TEXT` | `NULL` | `NULL` | Filter query expression (JQL or Freshworks query); for a `RECONCILE` task the window start (ISO 8601). |
-| `total_items` | `INTEGER` | `NULL` | `0` | Total number of candidate items discovered. |
+| `total_items` | `INTEGER` | `NULL` | `0` | Total number of candidate items. For a historical migration an estimate until `listed_at` is set, then the number of its `migration_items`. |
 | `processed_items`| `INTEGER` | `NULL` | `0` | Total number of items processed. |
 | `success_items` | `INTEGER` | `NULL` | `0` | Total number of successfully migrated items (for `RECONCILE`, the linked pairs). |
 | `failed_items` | `INTEGER` | `NULL` | `0` | Total number of failed item migrations (for `RECONCILE`, the records that need review or failed). |
-| `status` | `TEXT` | `NOT NULL` | `'QUEUED'` | Migration status: `'QUEUED'`, `'RUNNING'`, `'CANCELLING'`, `'COMPLETED'`, `'FAILED'`, `'CANCELLED'`. `CANCELLING` (written by `markMigrationCancelling`, only over `RUNNING`) is a cancelled task whose provider operation in flight has not ended; the run writes `CANCELLED` when it ends. `integrationIsBusy`, `hasRunningMigration`, `hasRunningReconcile` and `deleteMigrationTask` treat it like `RUNNING`; `clearMigrationTasks` removes only `COMPLETED`, `FAILED` and `CANCELLED`. |
+| `status` | `TEXT` | `NOT NULL` | `'QUEUED'` | Migration status: `'QUEUED'`, `'RUNNING'`, `'PAUSING'`, `'PAUSED'`, `'CANCELLING'`, `'COMPLETED'`, `'FAILED'`, `'CANCELLED'`. `PAUSING` and `CANCELLING` (written by `markMigrationStopping`: `PAUSING` only over `RUNNING`, `CANCELLING` also over `PAUSING`) are tasks asked to stop whose provider operation in flight has not ended; the run writes `PAUSED` or `CANCELLED` when it ends. `integrationIsBusy`, `hasRunningMigration` and `deleteMigrationTask` treat both like `RUNNING`; `clearMigrationTasks` removes only `COMPLETED`, `FAILED` and `CANCELLED`. |
 | `errors` | `TEXT` | `NULL` | `NULL` | JSON error array; creation/reading methods normalize missing values to `[]`. |
-| `diagnostics` | `TEXT` | `NULL` | `'[]'` | JSON array of `MigrationItemDiagnostic` ({ itemKey, status, reason, timestamp }), populated by `MigrationEngine` with exact sync/skip/failure reasons. |
+| `diagnostics` | `TEXT` | `NULL` | `'[]'` | JSON array of `MigrationItemDiagnostic` ({ itemKey, status, reason, timestamp }), filled only for link reconciles and migrations made before `migration_items` existed. |
+| `listed_at` | `TEXT` | `NULL` (added via `ensureColumn`) | `NULL` | ISO time when the item list was complete. |
+| `source_site` | `TEXT` | `NULL` (added via `ensureColumn`) | `NULL` | The site (`connectionSiteKey`) a historical migration reads its records from; `NULL` for reconciles and older tasks. A resume is refused when the rule reads another site. |
+| `pause_reason` | `TEXT` | `NULL` (added via `ensureColumn`) | `NULL` | `'OPERATOR'`, `'RESTART'` or `'RULE_CHANGED'`; read only while `PAUSED`. |
 | `created_at` | `DATETIME` | `NULL` | `CURRENT_TIMESTAMP` | Migration initiation timestamp. |
 | `updated_at` | `DATETIME` | `NULL` | `CURRENT_TIMESTAMP` | Progress update timestamp. |
+
+A task is *resumable* (computed, not stored) when it has a `source_site` and is `PAUSED`, or `FAILED` with no `listed_at` or with a `PENDING` item.
+
+#### `migration_items`
+
+The records of a historical migration, in the order they are synced, each with its outcome. A resume goes on from the `PENDING` ones. `finishMigrationItem` writes an outcome and the task counters in one transaction.
+
+| Column | Type | Constraints | Description |
+| :--- | :--- | :--- | :--- |
+| `id` | `INTEGER` | `PRIMARY KEY` | Processing order and page cursor. |
+| `task_id` | `TEXT` | `NOT NULL`, `REFERENCES migration_tasks(id) ON DELETE CASCADE` | The task. |
+| `item_key` | `TEXT` | `NOT NULL`, `UNIQUE (task_id, item_key)` | Jira key, or the Freshworks ticket id. |
+| `status` | `TEXT` | `NOT NULL DEFAULT 'PENDING'`, `CHECK` | `PENDING`, `SYNCED`, `SKIPPED` or `FAILED`. |
+| `reason` | `TEXT` | `NULL` | Why it was synced, skipped or failed. |
+| `finished_at` | `TEXT` | `NULL` | ISO time of the outcome. |
 
 ---
 
@@ -818,6 +849,7 @@ The following database indexes are explicitly defined in [`AppDatabase.initSchem
 | `idx_queue_status_updated` | `queue_jobs` | `(status, updated_at)` | Serves the retention purge of COMPLETED/FAILED jobs. |
 | `idx_queue_status_sched` | `queue_jobs` | `(status, scheduled_at)` | Crucial composite index used by [`claimNextJob()`](../src/db/database.ts) to retrieve pending jobs eligible for execution (`status = 'PENDING' AND scheduled_at <= ?`). |
 | `idx_migrations_created` | `migration_tasks` | `(created_at DESC)` | Optimizes listing and status monitoring for bulk migration tasks. |
+| `idx_migration_items_status` | `migration_items` | `(task_id, status, id)` | Finds a task's next `PENDING` record, its failed records and filtered pages. |
 | `idx_sessions_expires_at` | `sessions` | `(expires_at)` | Speeds up periodic cleanup of expired dashboard sessions. |
 | `rule_folders.name_key` (automatic) | `rule_folders` | `(name_key)` | The `UNIQUE` constraint: at most one folder per name without regard to letter case; serves `findRuleFolderByName` and the name order of `listRuleFolders`. |
 | `idx_integrations_slug` | `integrations` | `(slug) WHERE slug IS NOT NULL` | Partial `UNIQUE` index: at most one rule per config slug (rules without one are not indexed); serves `findIntegrationBySlug`. |
@@ -1240,10 +1272,16 @@ export interface MigrationTask {
   processedItems: number;
   successItems: number;
   failedItems: number;
-  /** CANCELLING: cancelled, while its current provider operation still runs; the run then writes CANCELLED. */
-  status: 'QUEUED' | 'RUNNING' | 'CANCELLING' | 'COMPLETED' | 'FAILED' | 'CANCELLED';
+  /** PAUSING and CANCELLING: asked to stop while the current provider operation still runs. */
+  status: 'QUEUED' | 'RUNNING' | 'PAUSING' | 'PAUSED' | 'CANCELLING' | 'COMPLETED' | 'FAILED' | 'CANCELLED';
   errors?: string[];
+  /** Link reconciles and migrations made before the item list only. */
   diagnostics?: MigrationItemDiagnostic[];
+  itemsStored?: boolean;
+  listed?: boolean;
+  pauseReason?: 'OPERATOR' | 'RESTART' | 'RULE_CHANGED';
+  resumable?: boolean;
+  retryableItems?: number;
   createdAt: string;
   updatedAt: string;
 }
@@ -1253,7 +1291,7 @@ export interface MigrationTask {
 
 ## Retention
 
-`AppDatabase.purgeExpired()` runs about one minute after startup and then hourly from `src/server.ts`. It deletes COMPLETED `queue_jobs` older than `RETENTION_COMPLETED_JOBS_HOURS` (24), FAILED jobs older than `RETENTION_FAILED_JOBS_DAYS` (30) and `sync_logs` older than the log retention (the dashboard setting `retention_config` when saved, otherwise `RETENTION_LOGS_DAYS`, default 30), in batches of 5000 rows, then truncates the WAL. Alongside it, `AppDatabase.purgeExpiredSessions()` removes expired `sessions` rows and any rows bound to a previous `MANAGEMENT_API_TOKEN` (also run once at startup). PENDING and PROCESSING jobs are never purged. Age is compared directly on `updated_at` / `created_at` (every writer uses `CURRENT_TIMESTAMP`, the same text format as the cutoff) so the `idx_logs_created_at` and `idx_queue_status_updated` indexes are used. Resolved `creation_intents` (stored `remote_result`) whose source has a `sync_links` row are purged once older than the failed-job window; unresolved and rejected intents are never purged. `integration_revisions` and `admin_audit_logs` are never purged: retention does not touch them, and deleting a rule keeps its revisions. Dashboard failed-job and log counters only reflect rows still retained.
+`AppDatabase.purgeExpired()` runs about one minute after startup and then hourly from `src/server.ts`. It deletes COMPLETED `queue_jobs` older than `RETENTION_COMPLETED_JOBS_HOURS` (24), FAILED jobs older than `RETENTION_FAILED_JOBS_DAYS` (30) and `sync_logs` older than the log retention (the dashboard setting `retention_config` when saved, otherwise `RETENTION_LOGS_DAYS`, default 30), in batches of 5000 rows, then truncates the WAL. Alongside it, `AppDatabase.purgeExpiredSessions()` removes expired `sessions` rows and any rows bound to a previous `MANAGEMENT_API_TOKEN` (also run once at startup). PENDING and PROCESSING jobs are never purged. Age is compared directly on `updated_at` / `created_at` (every writer uses `CURRENT_TIMESTAMP`, the same text format as the cutoff) so the `idx_logs_created_at` and `idx_queue_status_updated` indexes are used. Resolved `creation_intents` (stored `remote_result`) whose source has a `sync_links` row are purged once older than the failed-job window; unresolved and rejected intents are never purged. `migration_items` of `COMPLETED`, `FAILED` and `CANCELLED` tasks are deleted once the task's `updated_at` is older than the log retention; the task row and its counters stay, and a `PAUSED` task keeps its list. After that a `FAILED` task whose listing was complete can no longer be resumed, and a `COMPLETED` task has no failed records to retry. `integration_revisions` and `admin_audit_logs` are never purged: retention does not touch them, and deleting a rule keeps its revisions. Dashboard failed-job and log counters only reflect rows still retained.
 
 ## 6. Schema Migrations & Evolution
 
@@ -1312,6 +1350,9 @@ ensureColumn('integrations', 'holiday_dates', 'TEXT');
 ensureColumn('integrations', 'resync_checks', 'INTEGER NOT NULL DEFAULT 0');
 ensureColumn('migration_tasks', 'diagnostics', "TEXT DEFAULT '[]'");
 ensureColumn('migration_tasks', 'kind', "TEXT DEFAULT 'MIGRATION'");
+ensureColumn('migration_tasks', 'listed_at', 'TEXT');
+ensureColumn('migration_tasks', 'source_site', 'TEXT');
+ensureColumn('migration_tasks', 'pause_reason', 'TEXT');
 ensureColumn('integrations', 'polling_interval_seconds', 'INTEGER NOT NULL DEFAULT 120');
 ensureColumn('integrations', 'linked_sweep', 'TEXT');
 ensureColumn('integrations', 'jira_connection_id', 'TEXT');
@@ -1376,7 +1417,7 @@ Data reading methods (such as [`mapIntegrationRow()`](../src/db/database.ts)) pr
 
 ### 4. Startup Data Normalization & Recovery
 
-After schema initialization, the constructor normalizes legacy conflict values (`JIRA_MASTER` → `JIRA_WINS`, `FRESH_MASTER` → `FRESH_WINS`), returns all interrupted `PROCESSING` queue jobs to `PENDING`, and marks interrupted `RUNNING` migrations `FAILED` with `Migration interrupted by server restart; start a new migration to resume.`, and interrupted link reconcile tasks `FAILED` with `Link reconcile interrupted by server restart; run it again before enabling the rule` (a historical migration needs the rule enabled, a reconcile runs on the still disabled rule); a `CANCELLING` task of either kind becomes `CANCELLED` (its last operation ended with the process, and the operator had asked to cancel). The schema step before it maps queue priorities written by older builds to the current tiers and backfills `queue_jobs.integration_id` (see [`queue_jobs`](#38-queue_jobs)). Migration progress is retained, but pagination is not automatically resumed.
+After schema initialization, the constructor normalizes legacy conflict values (`JIRA_MASTER` → `JIRA_WINS`, `FRESH_MASTER` → `FRESH_WINS`), returns all interrupted `PROCESSING` queue jobs to `PENDING`, turns `PAUSING` migrations and `RUNNING` ones with an item list into `PAUSED` (`pause_reason` `RESTART` for the running ones; the operator resumes them), marks `RUNNING` migrations without an item list (from an older version) `FAILED` with `Migration interrupted by server restart; start a new migration to resume.`, and interrupted link reconcile tasks `FAILED` with `Link reconcile interrupted by server restart; run it again before enabling the rule` (a historical migration needs the rule enabled, a reconcile runs on the still disabled rule); a `CANCELLING` task of either kind becomes `CANCELLED` (its last operation ended with the process, and the operator had asked to cancel). The schema step before it maps queue priorities written by older builds to the current tiers and backfills `queue_jobs.integration_id` (see [`queue_jobs`](#38-queue_jobs)). Migration progress is retained, but pagination is not automatically resumed.
 
 `creation_intents` records a unique marker and source identity before each remote create. A stored `remote_result` allows a restart to reuse the returned target; a missing result means the POST may have succeeded. Definitive HTTP 400, 401, 403, 404, 405, 413, 422 and 429 responses (and local pre-flight errors with such a `status`) mark the intent `rejected` and permit a later retry; timeouts, connection errors and server errors remain uncertain. Recovery accepts a uniquely matched marker, but an empty, incomplete, failed, or ambiguous lookup never authorizes another create. Operators can inspect uncertain intents through the management API and either resolve one with its target or reject it ([`POST /api/integrations/:id/creation-intents/reject`](api-reference.md#post-apiintegrationsidcreation-intentsreject)): `rejectCreationIntent()` sets `rejected = 1` in one transaction only while the intent still has the expected marker and `created_at` (sent as `createdAt`), no `remote_result` and `rejected = 0` and no job of its source record is `PROCESSING`, deletes the `FAILED` jobs of that source record in the integration (`PENDING` ones stay), queues the source when the rule syncs that direction and writes a `RECONCILE` log entry. A retry reopens a rejected intent (`rejected = 0`) with the same marker and resets its `created_at` to `CURRENT_TIMESTAMP`, so the Inbox in-flight window and the Freshworks marker scan start from the new attempt. Markers are added to the target description only until the link is saved: the link records `pendingMarkerCleanup`, and the sync removes the marker from the target (a Freshworks description PUT or a Jira ADF PUT that keeps all formatting) at the end of the create and, if that failed, on the next run of either handler. Description normalization ignores markers, so this write does not change checksums, snapshots, conflict decisions or what is synced back, and outbound descriptions never carry a marker. Links created before this behavior keep their marker (no backfill).
 

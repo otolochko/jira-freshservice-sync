@@ -7,6 +7,7 @@ import { classifySyncError } from '../services/queue/errorClassifier.js';
 import { MAX_RATE_LIMIT_PAUSE_SEC, RateLimitPause } from '../services/queue/rateLimitPause.js';
 import { QueueWorker } from '../services/queue/queueWorker.js';
 import { SyncEngine } from '../services/sync/syncEngine.js';
+import { JiraClient } from '../services/jira/jiraClient.js';
 import { BackupService } from '../db/backup.js';
 import { buildHealthReport } from '../services/health/healthReport.js';
 import { inboxDetails } from '../services/health/inbox.js';
@@ -38,6 +39,17 @@ test('invalid cursor is isolated from healthy rules', async () => {
   await new PollingService(f.db as any, f.engine as any).runOnce();
   assert.deepEqual(f.completed, ['B']);
   assert.equal(f.logs.length, 1);
+});
+
+test('an empty search answered to rejected Jira credentials keeps the checkpoint and is an error', async () => {
+  const f = fixture(['A']);
+  const jira = new JiraClient({ baseUrl: 'https://example.invalid', email: 'test', apiToken: 'expired' });
+  (jira as any).client.defaults.adapter = async (config: any) => ({ data: '{"issues":[],"isLast":true}', status: 200, statusText: 'OK',
+    headers: { 'x-seraph-loginreason': 'AUTHENTICATED_FAILED' }, config });
+  f.client.searchIssues = jira.searchIssues.bind(jira);
+  await new PollingService(f.db as any, f.engine as any).runOnce();
+  assert.deepEqual(f.completed, []);
+  assert.match(f.states.get('A')!.lastError!, /HTTP 401 .*rejected the credentials/);
 });
 
 test('invalid integration callback logs only its ID', async () => {

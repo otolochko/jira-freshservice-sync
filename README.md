@@ -198,7 +198,7 @@ All synchronization state, configuration, and history are stored in a **SQLite d
 | Table | Purpose |
 |---|---|
 | `queue_jobs` | Background job queue with retry state and timestamps |
-| `migration_tasks` | Bulk historical backfill progress tracking |
+| `migration_tasks`, `migration_items` | Bulk historical backfill progress and per-record outcomes |
 | `polling_state` | Durable checkpoints for incremental discovery |
 </details>
 
@@ -562,7 +562,7 @@ The service provides a comprehensive REST API for configuration, monitoring, and
 | **Creation Intents** | `GET /api/integrations/:id/creation-intents`, `POST /api/integrations/:id/creation-intents/resolve`, `POST /api/integrations/:id/creation-intents/reject` | Resolve uncertain creations, or reject one so the next sync creates the record again |
 | **Manual Sync** | `POST /api/sync/manual`, `POST /api/integrations/:id/resync` | Trigger immediate sync or queue link resync |
 | **Queue** | `GET /api/queue`, `GET /api/queue/jobs/:id`, `POST /api/queue/retry-all`, `POST /api/queue/:id/retry` | Inspect and retry failed jobs |
-| **Migration** | `POST /api/migration/dry-run`, `POST /api/migration/start`, `GET /api/migration/tasks`, `POST /api/migration/cancel/:id` | Bulk historical backfill |
+| **Migration** | `POST /api/migration/dry-run`, `POST /api/migration/start`, `GET /api/migration/tasks`, `GET /api/migration/tasks/:id/items`, `GET /api/migration/tasks/:id/export`, `POST /api/migration/pause/:id`, `POST /api/migration/resume/:id`, `POST /api/migration/retry-failed/:id`, `POST /api/migration/cancel/:id` | Bulk historical backfill |
 | **Polling** | `GET /api/polling/status`, `POST /api/integrations/:id/poll` | Discovery checkpoints and errors; Poll Now for one rule |
 | **Notifications** | `GET/POST /api/notifications`, `GET/PUT/DELETE /api/notifications/:id`, `POST /api/notifications/:id/test`, `POST /api/notifications/discard` | Failure alert destination management; discard of saved destinations that cannot be read |
 | **Audit** | `GET /api/logs`, `GET /api/logs/runs` | View sync operation history and grouped runs |
@@ -633,12 +633,12 @@ GET /api/migration/tasks
 
 **Migration Features:**
 - Dry-run mode for preview
-- Page-by-page batch processing
-- Progress tracking and error handling
-- Task cancellation support
+- Lists every matching record first, then syncs them one by one
+- Per-record outcomes, progress and CSV export
+- Pause, resume (also after a restart), retry of failed records and cancellation
 - External configuration import
 
-**Note:** Historical migrations do not automatically resume pagination checkpoints if interrupted.
+**Note:** A restart leaves a running migration paused; resume it from the dashboard or `POST /api/migration/resume/:id`.
 
 ---
 
@@ -729,10 +729,10 @@ POST /api/queue/:id/retry
 - **Jira REST API**: Uses v3; legacy search fallback is not a general Data Center REST v2 adapter
 - **Polling Only**: No inbound webhooks; sync is outbound polling-based
 - **Single Process**: Run one server process per database
-- **Checkpoint Recovery**: Historical migrations do not automatically resume pagination checkpoints
+- **Migration after a restart**: A historical migration is left paused and is never resumed automatically
 - **Schedule Checks**: Operating schedules (hours, working days, holidays) use the rule's IANA time zone, UTC when unset; rules run every day by default
 - **Schedule Bypass**: Manual sync and migration operations bypass schedule checks
-- **Retention**: Default cleanup of COMPLETED jobs (24h), FAILED jobs (30d), sync_logs (30d)
+- **Retention**: Default cleanup of COMPLETED jobs (24h), FAILED jobs (30d), sync_logs and finished migrations' record lists (30d)
 - **Data Center**: Set `ALLOW_CUSTOM_PROVIDER_HOSTS=true` for Jira Data Center
 
 ---

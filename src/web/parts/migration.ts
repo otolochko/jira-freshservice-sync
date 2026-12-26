@@ -1,11 +1,18 @@
 import type { ApiClient } from '../apiClient.js';
 import type { App } from '../app.js';
-import type { MigrationItemDiagnostic, MigrationTask, ReconcileResponse } from '../dto.js';
-import { plural } from './confirm.js';
+import type { MigrationItem, MigrationItemDiagnostic, MigrationItemsPage, MigrationTask, ReconcileResponse } from '../dto.js';
+import { plural, type ConfirmRequest } from './confirm.js';
 import type { TimeZoneMode } from './format.js';
+import { saveAsFile } from './traces.js';
 
-/** GET /api/migration/tasks lists only the newest 50 tasks (`getAllMigrationTasks`); a clear removes every finished one. */
+/** GET /api/migration/tasks lists only the newest 50 tasks and older unfinished ones (`getAllMigrationTasks`); a clear removes every finished one. */
 const MIGRATION_TASK_LIST_LIMIT = 50;
+
+/** Records of one page of a task's record list. */
+const MIGRATION_ITEMS_PAGE = 100;
+
+/** A tab of the record list in the details dialog. */
+type MigrationItemsTab = 'ALL' | MigrationItem['status'];
 
 /**
  * The ISO instant of a `datetime-local` value (`YYYY-MM-DDTHH:MM[:SS]`), read in the zone the dashboard shows dates in
@@ -19,6 +26,24 @@ function sinceInstant(value: string, zone: TimeZoneMode): string | null {
   return Number.isFinite(time) ? new Date(time).toISOString() : null;
 }
 
+/**
+ * The question before the listed records of a migration with a typed query are synced later on: they are not checked
+ * against that query again. Null when there is nothing to ask.
+ */
+function listedRecordsQuestion(task: MigrationTask | undefined, title: string, confirmLabel: string): ConfirmRequest | null {
+  if (!task?.query || !task.listed) return null;
+  return {
+    title,
+    message: 'Sync the records this migration listed earlier?',
+    details: [
+      'Query: ' + task.query,
+      'A record that no longer matches the query is synced too; only the filters of the rule are checked again',
+      'To migrate what the query matches now, start a new migration'
+    ],
+    confirmLabel
+  };
+}
+
 /** The Bulk migration tab: dry runs, migration jobs, link reconciles after a restore, their details and history. */
 export function migrationPart(api: ApiClient) {
   return {
@@ -28,6 +53,20 @@ export function migrationPart(api: ApiClient) {
     migrationErrorSearch: '',
     migrationDiagnosticTab: 'ALL',
     migrationDiagnosticSearch: '',
+    // The record list of a task with `itemsStored`, loaded page by page; its tab and search are the two fields above.
+    migrationItems: [] as MigrationItem[],
+    migrationItemsNextAfter: null as number | null,
+    migrationItemsLoading: false,
+    migrationItemsRefreshing: false,
+    /** Whether "Load more" added pages: the poll then leaves the list alone. */
+    migrationItemsExtended: false,
+    migrationItemsError: '',
+    // Bumped by every open, tab, search and request, so a late answer of an earlier one is dropped.
+    migrationItemsSeq: 0,
+    migrationItemsTimer: null as number | null,
+    migrationExporting: false,
+    /** The tasks whose pause, resume, retry or cancel request runs, by id. */
+    migrationBusyTasks: {} as Record<string, boolean>,
     dryRunResult: null as ({ total: number } & Record<string, unknown>) | null,
     isDryRunning: false,
     isMigrating: false,
@@ -59,7 +98,7 @@ export function migrationPart(api: ApiClient) {
     },
 
     /**
-     * Whether a migration is queued, running or cancelling, in the list or in the open details dialog; only then does the
+     * Whether a migration is queued, running, pausing or cancelling, in the list or in the open details dialog; only then does the
      * 4-second poll reload the list (entering the tab, a return to the browser tab and the actions load it too).
      */
     get migrationInProgress(): boolean {
@@ -68,11 +107,11 @@ export function migrationPart(api: ApiClient) {
     },
 
     /**
-     * Whether a task has not stopped yet: RUNNING, or CANCELLING while its current item finishes (JFSHD-152). The server
-     * refuses to delete either (409), so Delete is hidden for both; Cancel stays RUNNING-only.
+     * Whether a task has not stopped yet: RUNNING, or PAUSING or CANCELLING while its current item finishes (JFSHD-152).
+     * The server refuses to delete any of them (409), so Delete is hidden for all three.
      */
     isMigrationTaskActive(task: Partial<MigrationTask> | null): boolean {
-      return task?.status === 'RUNNING' || task?.status === 'CANCELLING';
+      return task?.status === 'RUNNING' || task?.status === 'PAUSING' || task?.status === 'CANCELLING';
     },
 
     /** The task of the details dialog, or an empty object before one is chosen, so the markup reads its members plainly. */
@@ -98,6 +137,21 @@ export function migrationPart(api: ApiClient) {
     /** The items of a task neither succeeded nor failed, never below 0; a missing count reads as 0. */
     migrationSkippedItems(task: Partial<MigrationTask>): number {
       return Math.max(0, (task.processedItems || 0) - (task.successItems || 0) - (task.failedItems || 0));
+    },
+
+    /** The records of a task in scope, as `~N` while they are still being listed (until then the total is the source's estimate). */
+    migrationTotal(task: Partial<MigrationTask>): string {
+      return (task.itemsStored && !task.listed ? '~' : '') + (task.totalItems || 0);
+    },
+
+    /** Whether a run is still listing its records, so that there is no progress to draw yet. */
+    migrationListing(task: MigrationTask): boolean {
+      return Boolean(task.itemsStored) && !task.listed && task.status === 'RUNNING';
+    },
+
+    /** The records of a task that have no outcome yet. */
+    migrationItemsLeft(task: Partial<MigrationTask>): number {
+      return Math.max(0, (task.totalItems || 0) - (task.processedItems || 0));
     },
 
     /** The progress bar width of a task in percent: processed of total, capped at 100; with no total, 100 once any item ran. */
@@ -208,9 +262,14 @@ export function migrationPart(api: ApiClient) {
         if (!res.ok) return;
         const data = await res.json();
         this.migrationTasks = data.tasks || [];
-        if (this.selectedMigrationTask) {
-          const updated = this.migrationTasks.find(t => t.id === this.selectedMigrationTask!.id);
-          if (updated) this.selectedMigrationTask = updated;
+        const previous = this.selectedMigrationTask;
+        const updated = previous && this.migrationTasks.find(t => t.id === previous.id);
+        if (updated) {
+          this.selectedMigrationTask = updated;
+          // While the run goes on, and once when it stops, the record list in the open dialog has news. The last one is
+          // read in any case: nothing would replace an extended list, or an answer still on its way, later.
+          if (this.migrationDetailsModalOpen && this.isMigrationTaskActive(updated)) void this.fetchMigrationItems('refresh');
+          else if (this.migrationDetailsModalOpen && this.isMigrationTaskActive(previous)) void this.fetchMigrationItems('first');
         }
       } catch (e) {
         console.error('Failed to load migration tasks', e);
@@ -223,6 +282,131 @@ export function migrationPart(api: ApiClient) {
       this.migrationDiagnosticSearch = '';
       this.migrationErrorSearch = '';
       this.migrationDetailsModalOpen = true;
+      this.showMigrationItems(defaultTab);
+    },
+
+    /** Switches the record list to a tab; with `itemsStored` it loads that tab's first page from the server. */
+    showMigrationItems(tab: string): void {
+      this.migrationDiagnosticTab = tab;
+      clearTimeout(this.migrationItemsTimer ?? undefined);
+      this.migrationItemsSeq++;
+      this.migrationItems = [];
+      this.migrationItemsNextAfter = null;
+      this.migrationItemsLoading = false;
+      this.migrationItemsExtended = false;
+      this.migrationItemsError = '';
+      void this.fetchMigrationItems('first');
+    },
+
+    /** The search box of the record list: the server searches, once the typing pauses. A task without an item list filters in place. */
+    searchMigrationItems(): void {
+      if (!this.selectedMigrationTask?.itemsStored) return;
+      clearTimeout(this.migrationItemsTimer ?? undefined);
+      // The answer for the earlier text is dropped at once, and "Load more" waits for the new list.
+      this.migrationItemsSeq++;
+      this.migrationItemsNextAfter = null;
+      this.migrationItemsExtended = false;
+      this.migrationItemsLoading = true;
+      this.migrationItemsTimer = setTimeout(() => {
+        this.migrationItemsTimer = null;
+        void this.fetchMigrationItems('first');
+      }, 300);
+    },
+
+    /**
+     * Loads the record list of the task in the details dialog for its tab and search: the `first` page, one `more`, or a
+     * `refresh` of the first page by the poll, which keeps the shown list until the answer, reports no failure and does
+     * nothing once more pages are loaded.
+     */
+    async fetchMigrationItems(mode: 'first' | 'more' | 'refresh'): Promise<void> {
+      const task = this.selectedMigrationTask;
+      if (!task?.itemsStored) return;
+      if (mode === 'refresh' && (this.migrationItemsLoading || this.migrationItemsRefreshing || this.migrationItemsExtended)) return;
+      if (mode === 'more' && (this.migrationItemsLoading || this.migrationItemsNextAfter === null)) return;
+      const seq = ++this.migrationItemsSeq;
+      const current = () => seq === this.migrationItemsSeq && this.migrationDetailsModalOpen && this.selectedMigrationTask?.id === task.id;
+      if (mode === 'refresh') this.migrationItemsRefreshing = true;
+      else {
+        this.migrationItemsLoading = true;
+        this.migrationItemsError = '';
+      }
+      const search = this.migrationDiagnosticSearch.trim();
+      const url = '/api/migration/tasks/' + encodeURIComponent(task.id) + '/items?limit=' + MIGRATION_ITEMS_PAGE
+        + (this.migrationDiagnosticTab === 'ALL' ? '' : '&status=' + this.migrationDiagnosticTab)
+        + (search ? '&q=' + encodeURIComponent(search) : '')
+        + (mode === 'more' ? '&after=' + this.migrationItemsNextAfter : '');
+      try {
+        const res = await api.request(url);
+        const data: MigrationItemsPage & { error?: string } = await res.json().catch(() => ({}));
+        if (!current()) return;
+        if (!res.ok) throw new Error(data.error || 'Failed to load the records');
+        this.migrationItems = mode === 'more' ? this.migrationItems.concat(data.items) : data.items;
+        this.migrationItemsNextAfter = data.nextAfter;
+        this.migrationItemsExtended = mode === 'more';
+        this.migrationItemsError = '';
+      } catch (e) {
+        if (!current() || mode === 'refresh') return;
+        if (mode === 'first') this.migrationItems = [];
+        this.migrationItemsError = (e as Error).message;
+      } finally {
+        if (mode === 'refresh') this.migrationItemsRefreshing = false;
+        else if (seq === this.migrationItemsSeq) this.migrationItemsLoading = false;
+      }
+    },
+
+    /** The records the details dialog lists: the loaded pages of the item list, else the filtered diagnostics. */
+    shownMigrationItems(): Array<MigrationItem | MigrationItemDiagnostic> {
+      return this.migrationTask.itemsStored ? this.migrationItems : this.filteredMigrationDiagnostics();
+    },
+
+    /** The count on a tab of the record list: from the task's counters with an item list, else of the diagnostics. */
+    migrationTabCount(tab: MigrationItemsTab): number | string {
+      const task = this.migrationTask;
+      if (!task.itemsStored) return tab === 'ALL' ? this.migrationTaskDiagnostics.length : this.migrationDiagnosticCount(tab as MigrationItemDiagnostic['status']);
+      if (tab === 'ALL') return this.migrationTotal(task);
+      if (tab === 'SYNCED') return task.successItems || 0;
+      if (tab === 'SKIPPED') return this.migrationSkippedItems(task);
+      if (tab === 'FAILED') return task.failedItems || 0;
+      return (task.listed ? '' : '~') + this.migrationItemsLeft(task);
+    },
+
+    /** The badge text of a listed record; a reconcile task words its outcomes as links. */
+    migrationItemLabel(status: MigrationItem['status']): string {
+      if (status === 'PENDING') return 'NOT SYNCED YET';
+      return this.migrationTask.kind === 'RECONCILE' ? { SYNCED: 'Linked', SKIPPED: 'Skipped', FAILED: 'Needs review' }[status] : status;
+    },
+
+    /** What the record list says instead of records, or under them after a failed "Load more"; '' otherwise. */
+    get migrationItemsNotice(): string {
+      const task = this.migrationTask;
+      const none = 'No items match the current tab or search criteria.';
+      if (!task.itemsStored) return this.filteredMigrationDiagnostics().length ? '' : none;
+      if (this.migrationItemsError) return this.migrationItemsError;
+      if (this.migrationItems.length) return '';
+      if (this.migrationItemsLoading) return 'Loading records…';
+      // Retention removes the records of a finished task only: an empty answer where the counters say there are some.
+      const tab = this.migrationDiagnosticTab;
+      const counted = tab === 'ALL' ? (task.listed ? task.totalItems : task.processedItems)
+        : tab === 'PENDING' ? task.listed && this.migrationItemsLeft(task)
+          : tab === 'SYNCED' ? task.successItems : tab === 'SKIPPED' ? this.migrationSkippedItems(task) : task.failedItems;
+      const finished = task.status === 'COMPLETED' || task.status === 'FAILED' || task.status === 'CANCELLED';
+      return finished && counted && !this.migrationDiagnosticSearch.trim() ? 'The record list was removed by log retention; the counters stay.' : none;
+    },
+
+    /** Downloads every record of the task in the details dialog, also those not synced yet, as CSV. */
+    async exportMigrationItems(): Promise<void> {
+      const id = this.selectedMigrationTask?.id;
+      if (!id || this.migrationExporting) return;
+      this.migrationExporting = true;
+      try {
+        const res = await api.request('/api/migration/tasks/' + encodeURIComponent(id) + '/export');
+        if (!res.ok) throw new Error((await res.json().catch(() => ({}))).error || 'Export failed');
+        await saveAsFile(res, 'migration-' + id + '.csv');
+      } catch (e) {
+        this.notify((e as Error).message, 'error');
+      } finally {
+        this.migrationExporting = false;
+      }
     },
 
     filteredMigrationDiagnostics(): MigrationItemDiagnostic[] {
@@ -268,10 +452,11 @@ export function migrationPart(api: ApiClient) {
           ...(task ? [
             this.getIntegrationName(task.integrationId) + ' · ' + this.directionLabel(task.direction) + ' · ' + this.statusLabel(task.status),
             reconcile ? plural(task.totalItems, 'record') + ' examined: ' + task.successItems + ' linked, ' + task.failedItems + ' need review'
-              : plural(task.totalItems, 'item') + ': ' + task.successItems + ' succeeded, ' + task.failedItems + ' failed'
+              : (task.itemsStored && !task.listed ? '~' : '') + plural(task.totalItems, 'item') + ': ' + task.successItems + ' succeeded, ' + task.failedItems + ' failed'
           ] : []),
           reconcile ? 'Only the history entry is removed; the links it made and its Activity log entries stay'
-            : 'Only the history entry is removed; the synced pairs and the records the migration created stay'
+            : 'Only the history entry is removed; the synced pairs and the records the migration created stay',
+          ...(task?.resumable || task?.retryableItems ? ['It can no longer be resumed or retried'] : [])
         ],
         confirmLabel: 'Delete task',
         tone: 'danger'
@@ -290,15 +475,17 @@ export function migrationPart(api: ApiClient) {
     },
 
     async clearMigrationHistory(): Promise<void> {
-      const finished = this.migrationTasks.filter(t => t.status === 'COMPLETED' || t.status === 'FAILED' || t.status === 'CANCELLED').length;
+      const removed = this.migrationTasks.filter(t => t.status === 'COMPLETED' || t.status === 'FAILED' || t.status === 'CANCELLED');
+      const unfinished = removed.filter(t => t.resumable || t.retryableItems).length;
       // A full list can leave out older finished tasks, which the clear removes as well.
       const atLeast = this.migrationTasks.length >= MIGRATION_TASK_LIST_LIMIT ? 'at least ' : '';
       if (!await this.askConfirm({
         title: 'Clear migration history',
         message: 'Clear all finished, failed and cancelled migration tasks?',
         details: [
-          'Removed: ' + atLeast + plural(finished, 'migration task') + ' (completed, failed or cancelled)',
-          'Kept: queued, running and cancelling tasks, the synced pairs and the records the migrations created'
+          'Removed: ' + atLeast + plural(removed.length, 'migration task') + ' (completed, failed or cancelled)',
+          ...(unfinished ? [unfinished + ' of them can still be resumed or retried, but not after this'] : []),
+          'Kept: queued, running, paused and cancelling tasks, the synced pairs and the records the migrations created'
         ],
         confirmLabel: 'Clear history',
         tone: 'danger'
@@ -325,15 +512,43 @@ export function migrationPart(api: ApiClient) {
       window.scrollTo({ top: 0, behavior: 'smooth' });
     },
 
-    async cancelMigration(id: string): Promise<void> {
+    /**
+     * One action of a task in the history: a refusal shows the server's text, and the list reloads either way. The task's
+     * buttons are disabled until then.
+     */
+    async migrationTaskAction(id: string, action: 'pause' | 'resume' | 'retry-failed' | 'cancel', done: string, failed: string): Promise<void> {
+      if (this.migrationBusyTasks[id]) return;
+      this.migrationBusyTasks[id] = true;
       try {
-        const res = await api.request('/api/migration/cancel/' + id, { method: 'POST' });
-        if (!res.ok) throw new Error('Failed to cancel migration job');
-        this.notify('Migration job cancellation requested');
+        const res = await api.request('/api/migration/' + action + '/' + encodeURIComponent(id), { method: 'POST' });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) throw new Error(data.error || failed);
+        this.notify(done);
       } catch (e) {
         this.notify((e as Error).message, 'error');
       }
       await this.fetchMigrationTasks();
+      delete this.migrationBusyTasks[id];
+    },
+
+    async pauseMigration(id: string): Promise<void> {
+      await this.migrationTaskAction(id, 'pause', 'Migration pause requested', 'Failed to pause the migration');
+    },
+
+    async resumeMigration(id: string): Promise<void> {
+      const question = listedRecordsQuestion(this.migrationTasks.find(t => t.id === id), 'Resume migration', 'Resume');
+      if (question && !await this.askConfirm(question)) return;
+      await this.migrationTaskAction(id, 'resume', 'Migration resumed', 'Failed to resume the migration');
+    },
+
+    async retryFailedMigration(id: string): Promise<void> {
+      const question = listedRecordsQuestion(this.migrationTasks.find(t => t.id === id), 'Retry failed records', 'Retry');
+      if (question && !await this.askConfirm(question)) return;
+      await this.migrationTaskAction(id, 'retry-failed', 'Retrying the failed records', 'Failed to retry the failed records');
+    },
+
+    async cancelMigration(id: string): Promise<void> {
+      await this.migrationTaskAction(id, 'cancel', 'Migration job cancellation requested', 'Failed to cancel migration job');
     },
   } satisfies ThisType<App>;
 }

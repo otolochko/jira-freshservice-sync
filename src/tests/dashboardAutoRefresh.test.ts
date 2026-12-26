@@ -259,20 +259,20 @@ test('without document.addEventListener init still starts the one poll and regis
 
 // --- Bulk migration ---------------------------------------------------------------
 
-test('Bulk migration reloads on the poll only while a migration is queued, running or cancelling, in the list or in the open details', async () => {
+test('Bulk migration reloads on the poll only while a migration is queued, running, pausing or cancelling, in the list or in the open details', async () => {
   const d = dashboard({ savedTab: 'migration' });
   await d.app.init();
   await flush();
   const migrationRequests = () => d.urls().filter(url => url === '/api/migration/tasks').length;
 
-  d.app.migrationTasks = [{ id: 'a', status: 'COMPLETED' }, { id: 'b', status: 'FAILED' }, { id: 'c', status: 'CANCELLED' }];
+  d.app.migrationTasks = [{ id: 'a', status: 'COMPLETED' }, { id: 'b', status: 'FAILED' }, { id: 'c', status: 'CANCELLED' }, { id: 'd', status: 'PAUSED' }];
   assert.equal(d.app.migrationInProgress, false);
   d.reset();
   for (let tick = 0; tick < 4; tick++) d.poll();
   await flush();
   assert.equal(migrationRequests(), 0, 'finished tasks only: no reload');
 
-  for (const status of ['RUNNING', 'QUEUED', 'CANCELLING']) {
+  for (const status of ['RUNNING', 'PAUSING', 'QUEUED', 'CANCELLING']) {
     d.server.tasks = [{ id: 'r', status }];
     d.app.migrationTasks = [{ id: 'r', status }, { id: 'a', status: 'COMPLETED' }];
     assert.equal(d.app.migrationInProgress, true, status);

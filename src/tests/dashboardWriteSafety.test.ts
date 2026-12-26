@@ -192,6 +192,9 @@ const scenarios: Record<string, (app: any) => Promise<unknown> | unknown> = {
   deleteMigrationTask: app => app.deleteMigrationTask('t1'),
   clearMigrationHistory: app => app.clearMigrationHistory(),
   cancelMigration: app => app.cancelMigration('t1'),
+  pauseMigration: app => app.pauseMigration('t1'),
+  resumeMigration: app => app.resumeMigration('t1'),
+  retryFailedMigration: app => app.retryFailedMigration('t 1'),
   // Reconcile links after a restore (JFSHD-134): a disabled rule, a confirmation, then an empty body or the window start.
   startReconcile: app => { app.integrations = [{ ...rule, enabled: false }]; app.reconcileForm.integrationId = 'i1'; return app.startReconcile(); },
   'startReconcile since': app => {
@@ -311,6 +314,9 @@ const EXPECTED: Record<string, { confirms: number; requests: Array<[string, stri
   deleteMigrationTask: { confirms: 1, requests: [['DELETE', '/api/migration/tasks/t1']] },
   clearMigrationHistory: { confirms: 1, requests: [['POST', '/api/migration/clear']] },
   cancelMigration: { confirms: 0, requests: [['POST', '/api/migration/cancel/t1']] },
+  pauseMigration: { confirms: 0, requests: [['POST', '/api/migration/pause/t1']] },
+  resumeMigration: { confirms: 0, requests: [['POST', '/api/migration/resume/t1']] },
+  retryFailedMigration: { confirms: 0, requests: [['POST', '/api/migration/retry-failed/t%201']] },
   startReconcile: { confirms: 1, requests: [['POST', '/api/integrations/i1/reconcile-links', {}]] },
   'startReconcile since': { confirms: 1, requests: [['POST', '/api/integrations/i%201/reconcile-links', { since: '2026-12-01T09:30:00.000Z' }]] },
   'triggerManualSync ticket': { confirms: 0, requests: [['POST', '/api/sync/manual', { freshTicketId: 105, integrationId: 'i1' }]] },
@@ -466,6 +472,10 @@ test('a second click while a request runs sends nothing more', async () => {
     pollIntegrationNow: scenarios.pollIntegrationNow,
     restoreRevision: scenarios.restoreRevision,
     startReconcile: scenarios.startReconcile,
+    cancelMigration: scenarios.cancelMigration,
+    pauseMigration: scenarios.pauseMigration,
+    resumeMigration: scenarios.resumeMigration,
+    retryFailedMigration: scenarios.retryFailedMigration,
   };
   for (const [name, run] of Object.entries(guarded)) {
     const d = dashboard({ pending: true });

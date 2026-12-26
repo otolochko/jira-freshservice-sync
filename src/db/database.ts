@@ -16,6 +16,9 @@ import {
   JiraConfig,
   FreshConfig,
   Connection,
+  MigrationItem,
+  MigrationItemDiagnostic,
+  MigrationPauseReason,
   MigrationTask,
   SyncedTask,
   NotificationConfig,
@@ -68,6 +71,21 @@ const ROTATION_DECRYPT_ERROR = 'Stored credentials could not be decrypted; check
 const PREVIOUS_KEY_ALONE_ERROR = 'SETTINGS_ENCRYPTION_KEY_PREVIOUS is set without SETTINGS_ENCRYPTION_KEY; set the new key in SETTINGS_ENCRYPTION_KEY, or remove both';
 
 type CreationDirection = 'JIRA_TO_FRESH' | 'FRESH_TO_JIRA';
+
+/** Migration tasks that have not stopped: PAUSING and CANCELLING still finish the provider operation in flight. */
+const ACTIVE_MIGRATION_SQL = "('RUNNING', 'PAUSING', 'CANCELLING')";
+/** Finished tasks: `Clear Finished` deletes them and retention purges their items. A PAUSED one waits to be resumed. */
+const FINISHED_MIGRATION_SQL = "('COMPLETED', 'FAILED', 'CANCELLED')";
+/**
+ * Whether a task can go on (JFSHD-164): paused, or failed with records still to list or sync. Only a historical migration
+ * records the site it reads, and only since it keeps an item list.
+ */
+const RESUMABLE_MIGRATION_SQL = `(t.source_site IS NOT NULL AND (t.status = 'PAUSED' OR (t.status = 'FAILED' AND (t.listed_at IS NULL
+  OR EXISTS (SELECT 1 FROM migration_items WHERE task_id = t.id AND status = 'PENDING')))))`;
+/** How a migrated record is named to people: the Jira key, or `#` and the ticket id. */
+const MIGRATION_ITEM_LABEL_SQL = "CASE t.direction WHEN 'FRESH_TO_JIRA' THEN '#' || i.item_key ELSE i.item_key END";
+const MIGRATION_TASK_SQL = `SELECT t.*, ${RESUMABLE_MIGRATION_SQL} AS resumable,
+  (SELECT COUNT(*) FROM migration_items WHERE task_id = t.id AND status = 'FAILED') AS retryable FROM migration_tasks t`;
 
 /** Dedup key of the POLL_SYNC job of one record: the Jira key for JIRA_TO_FRESH, the numeric ticket id for FRESH_TO_JIRA. */
 export const pollJobKey = (integrationId: string, direction: string, entityId: string | number): string =>
@@ -784,7 +802,10 @@ export class AppDatabase {
         WHERE status = 'PROCESSING' AND attempts >= COALESCE(retry_budget, max_attempts)`).run();
       this.db.prepare("UPDATE queue_jobs SET status = 'PENDING', updated_at = CURRENT_TIMESTAMP WHERE status = 'PROCESSING'").run();
     })();
-    // A link reconcile is run again on the still disabled rule; a historical migration needs the rule enabled.
+    // A historical migration keeps its item list, so an operator can resume it (never by itself: the restart may be a crash
+    // it caused). One without a list (an older version) and a link reconcile have to be started again.
+    this.db.prepare(`UPDATE migration_tasks SET status = 'PAUSED', pause_reason = CASE status WHEN 'RUNNING' THEN 'RESTART' ELSE pause_reason END,
+      updated_at = CURRENT_TIMESTAMP WHERE status = 'PAUSING' OR (status = 'RUNNING' AND kind = 'MIGRATION' AND source_site IS NOT NULL)`).run();
     this.db.prepare(`UPDATE migration_tasks SET status = 'FAILED', errors = CASE kind WHEN 'RECONCILE' THEN ? ELSE ? END,
       updated_at = CURRENT_TIMESTAMP WHERE status = 'RUNNING'`)
       .run(JSON.stringify(['Link reconcile interrupted by server restart; run it again before enabling the rule']),
@@ -1119,6 +1140,10 @@ export class AppDatabase {
     ensureColumn('integrations', 'resync_checks', 'INTEGER NOT NULL DEFAULT 0');
     ensureColumn('migration_tasks', 'diagnostics', "TEXT DEFAULT '[]'");
     ensureColumn('migration_tasks', 'kind', "TEXT DEFAULT 'MIGRATION'");
+    // Resumable migrations (JFSHD-164): when the item list was complete, the site it was read from, and who paused the task.
+    ensureColumn('migration_tasks', 'listed_at', 'TEXT');
+    ensureColumn('migration_tasks', 'source_site', 'TEXT');
+    ensureColumn('migration_tasks', 'pause_reason', 'TEXT');
     ensureColumn('integrations', 'polling_interval_seconds', 'INTEGER NOT NULL DEFAULT 120');
     ensureColumn('integrations', 'linked_sweep', 'TEXT');
     ensureColumn('integrations', 'jira_connection_id', 'TEXT');
@@ -1207,6 +1232,17 @@ export class AppDatabase {
         created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
         UNIQUE (integration_id, provider, record_id)
       );
+      -- The records of a historical migration in the order they are synced (id), each with its outcome: what a resume goes on from.
+      CREATE TABLE IF NOT EXISTS migration_items (
+        id INTEGER PRIMARY KEY,
+        task_id TEXT NOT NULL REFERENCES migration_tasks(id) ON DELETE CASCADE,
+        item_key TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'PENDING' CHECK (status IN ('PENDING', 'SYNCED', 'SKIPPED', 'FAILED')),
+        reason TEXT,
+        finished_at TEXT,
+        UNIQUE (task_id, item_key)
+      );
+      CREATE INDEX IF NOT EXISTS idx_migration_items_status ON migration_items(task_id, status, id);
       -- Rule history (schema v3). No foreign key to integrations: the history outlives a deleted rule.
       CREATE TABLE IF NOT EXISTS integration_revisions (
         id TEXT PRIMARY KEY,
@@ -1924,13 +1960,13 @@ export class AppDatabase {
   }
 
   /**
-   * Whether a queue job of the integration is PROCESSING or one of its migration tasks is RUNNING or CANCELLING (a
-   * cancelled task's current provider operation still runs until the task writes its final status).
+   * Whether a queue job of the integration is PROCESSING or one of its migration tasks is RUNNING, PAUSING or CANCELLING
+   * (the provider operation in flight of a paused or cancelled task still runs until the task writes its next status).
    */
   integrationIsBusy(integrationId: string): boolean {
     const owned = `json_extract(CASE WHEN json_valid(payload) THEN payload ELSE '{}' END, '$.integrationId') = ?`;
     return Boolean(this.db.prepare(`SELECT 1 FROM queue_jobs WHERE status = 'PROCESSING' AND ${owned} LIMIT 1`).get(integrationId)
-      || this.db.prepare(`SELECT 1 FROM migration_tasks WHERE integration_id = ? AND status IN ('RUNNING', 'CANCELLING') LIMIT 1`).get(integrationId));
+      || this.db.prepare(`SELECT 1 FROM migration_tasks WHERE integration_id = ? AND status IN ${ACTIVE_MIGRATION_SQL} LIMIT 1`).get(integrationId));
   }
 
   private upsertIntegration(rule: IntegrationRule): void {
@@ -3826,12 +3862,13 @@ export class AppDatabase {
   }
 
   // --- Migration Tasks ---
-  createMigrationTask(task: MigrationTask): void {
+  /** @param sourceSite The site a historical migration reads its records from (`connectionSiteKey`): their keys mean nothing on another one. */
+  createMigrationTask(task: MigrationTask, sourceSite?: string): void {
     this.db.prepare(`
       INSERT INTO migration_tasks (
         id, integration_id, kind, direction, query, total_items, processed_items,
-        success_items, failed_items, status, errors, diagnostics, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
+        success_items, failed_items, status, errors, diagnostics, source_site, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
     `).run(
       task.id,
       task.integrationId,
@@ -3844,7 +3881,8 @@ export class AppDatabase {
       task.failedItems || 0,
       task.status,
       task.errors ? JSON.stringify(task.errors) : '[]',
-      task.diagnostics ? JSON.stringify(task.diagnostics) : '[]'
+      task.diagnostics ? JSON.stringify(task.diagnostics) : '[]',
+      sourceSite ?? null
     );
   }
 
@@ -3896,9 +3934,7 @@ export class AppDatabase {
     this.db.prepare(`UPDATE migration_tasks SET ${fields.join(', ')} WHERE id = ?`).run(...params);
   }
 
-  getMigrationTask(id: string): MigrationTask | null {
-    const r = this.db.prepare('SELECT * FROM migration_tasks WHERE id = ?').get(id) as any;
-    if (!r) return null;
+  private migrationTaskFromRow(r: any): MigrationTask {
     return {
       id: r.id,
       integrationId: r.integration_id,
@@ -3912,34 +3948,35 @@ export class AppDatabase {
       status: r.status,
       errors: r.errors ? JSON.parse(r.errors) : [],
       diagnostics: r.diagnostics ? JSON.parse(r.diagnostics) : [],
+      itemsStored: r.source_site !== null,
+      listed: r.listed_at !== null,
+      pauseReason: r.status === 'PAUSED' ? r.pause_reason ?? undefined : undefined,
+      resumable: r.resumable === 1,
+      retryableItems: r.status === 'COMPLETED' ? r.retryable : 0,
       createdAt: r.created_at,
       updatedAt: r.updated_at
     };
   }
 
-  getAllMigrationTasks(): MigrationTask[] {
-    const rows = this.db.prepare('SELECT * FROM migration_tasks ORDER BY created_at DESC LIMIT 50').all() as any[];
-    return rows.map(r => ({
-      id: r.id,
-      integrationId: r.integration_id,
-      kind: r.kind ?? 'MIGRATION',
-      direction: r.direction,
-      query: r.query,
-      totalItems: r.total_items,
-      processedItems: r.processed_items,
-      successItems: r.success_items,
-      failedItems: r.failed_items,
-      status: r.status,
-      errors: r.errors ? JSON.parse(r.errors) : [],
-      diagnostics: r.diagnostics ? JSON.parse(r.diagnostics) : [],
-      createdAt: r.created_at,
-      updatedAt: r.updated_at
-    }));
+  getMigrationTask(id: string): MigrationTask | null {
+    const row = this.db.prepare(`${MIGRATION_TASK_SQL} WHERE t.id = ?`).get(id);
+    return row ? this.migrationTaskFromRow(row) : null;
   }
 
-  /** Whether a migration task (either kind) of the integration is RUNNING or CANCELLING, that is, not stopped yet. */
+  /** The newest 50 tasks and every older one that is not finished: a PAUSED migration waits for the operator (JFSHD-164). */
+  getAllMigrationTasks(): MigrationTask[] {
+    return this.db.prepare(`${MIGRATION_TASK_SQL} WHERE t.status NOT IN ${FINISHED_MIGRATION_SQL}
+      OR t.id IN (SELECT id FROM migration_tasks ORDER BY created_at DESC LIMIT 50) ORDER BY t.created_at DESC`).all().map(row => this.migrationTaskFromRow(row));
+  }
+
+  /** The site a historical migration reads its records from; null for a task of an older version or a link reconcile. */
+  getMigrationSourceSite(id: string): string | null {
+    return (this.db.prepare('SELECT source_site FROM migration_tasks WHERE id = ?').get(id) as { source_site: string | null } | undefined)?.source_site ?? null;
+  }
+
+  /** Whether a migration task (either kind) of the integration is RUNNING, PAUSING or CANCELLING, that is, not stopped yet. */
   hasRunningMigration(integrationId: string): boolean {
-    return Boolean(this.db.prepare("SELECT 1 FROM migration_tasks WHERE integration_id = ? AND status IN ('RUNNING', 'CANCELLING') LIMIT 1").get(integrationId));
+    return Boolean(this.db.prepare(`SELECT 1 FROM migration_tasks WHERE integration_id = ? AND status IN ${ACTIVE_MIGRATION_SQL} LIMIT 1`).get(integrationId));
   }
 
   /**
@@ -3951,11 +3988,82 @@ export class AppDatabase {
   }
 
   /**
-   * Marks a RUNNING migration task CANCELLING, never a task with a final status; the run writes CANCELLED when its current
-   * operation ends. Returns whether the row changed.
+   * Marks a task that is asked to stop: PAUSING (with its reason) only over RUNNING, CANCELLING also over PAUSING, never
+   * over a status the run already ended with. The run writes PAUSED or CANCELLED when its current operation ends. Returns
+   * whether the row changed.
    */
-  markMigrationCancelling(id: string): boolean {
-    return this.db.prepare("UPDATE migration_tasks SET status = 'CANCELLING', updated_at = CURRENT_TIMESTAMP WHERE id = ? AND status = 'RUNNING'").run(id).changes > 0;
+  markMigrationStopping(id: string, status: 'PAUSING' | 'CANCELLING', pauseReason?: MigrationPauseReason): boolean {
+    return this.db.prepare(`UPDATE migration_tasks SET status = ?, pause_reason = ?, updated_at = CURRENT_TIMESTAMP
+      WHERE id = ? AND status IN ${status === 'PAUSING' ? "('RUNNING')" : "('RUNNING', 'PAUSING')"}`).run(status, pauseReason ?? null, id).changes > 0;
+  }
+
+  /** Adds listed records to a migration's item list, in order; one that is already on it stays as it is. */
+  addMigrationItems(taskId: string, keys: string[]): void {
+    const insert = this.db.prepare('INSERT OR IGNORE INTO migration_items (task_id, item_key) VALUES (?, ?)');
+    this.db.transaction(() => { for (const key of keys) insert.run(taskId, key); })();
+  }
+
+  /** Marks a migration's item list as complete; from then on its length is the task's exact total. */
+  completeMigrationListing(taskId: string): void {
+    this.db.prepare(`UPDATE migration_tasks SET listed_at = ?, total_items = (SELECT COUNT(*) FROM migration_items WHERE task_id = migration_tasks.id),
+      updated_at = CURRENT_TIMESTAMP WHERE id = ?`).run(new Date().toISOString(), taskId);
+  }
+
+  /** The key of the next record of a migration that has no outcome yet, or null when none is left. */
+  nextMigrationItem(taskId: string): string | null {
+    const row = this.db.prepare("SELECT item_key FROM migration_items WHERE task_id = ? AND status = 'PENDING' ORDER BY id LIMIT 1").get(taskId);
+    return (row as { item_key: string } | undefined)?.item_key ?? null;
+  }
+
+  /** Records the outcome of one record and counts it on the task, together, so the counters always match the item list. */
+  finishMigrationItem(taskId: string, key: string, outcome: { status: MigrationItemDiagnostic['status']; reason: string }): void {
+    this.db.transaction(() => {
+      const { changes } = this.db.prepare("UPDATE migration_items SET status = ?, reason = ?, finished_at = ? WHERE task_id = ? AND item_key = ? AND status = 'PENDING'")
+        .run(outcome.status, outcome.reason, new Date().toISOString(), taskId, key);
+      if (!changes) return;
+      this.db.prepare(`UPDATE migration_tasks SET processed_items = processed_items + 1, success_items = success_items + ?, failed_items = failed_items + ?,
+        updated_at = CURRENT_TIMESTAMP WHERE id = ?`).run(outcome.status === 'SYNCED' ? 1 : 0, outcome.status === 'FAILED' ? 1 : 0, taskId);
+    })();
+  }
+
+  /**
+   * Puts a stopped migration back to RUNNING: a resume of a task that can go on, or with `retryFailed` a completed one whose
+   * failed records lose their outcome. The errors of what is done again are dropped: those of the failed records, or of a
+   * listing that failed, and else the one that ended a FAILED run. The records of an unfinished listing go too: some may
+   * not match the query any more. Returns how many records are left (0 when they are still to be listed), or null,
+   * changing nothing, when the task is not in that state.
+   */
+  reopenMigrationTask(taskId: string, retryFailed: boolean): number | null {
+    return this.db.transaction(() => {
+      const task = this.getMigrationTask(taskId);
+      if (!task || !(retryFailed ? task.retryableItems : task.resumable)) return null;
+      if (retryFailed) {
+        const { changes } = this.db.prepare("UPDATE migration_items SET status = 'PENDING', reason = NULL, finished_at = NULL WHERE task_id = ? AND status = 'FAILED'").run(taskId);
+        this.db.prepare("UPDATE migration_tasks SET processed_items = processed_items - ?, failed_items = failed_items - ? WHERE id = ?").run(changes, changes, taskId);
+      }
+      if (!task.listed) this.db.prepare('DELETE FROM migration_items WHERE task_id = ?').run(taskId);
+      this.db.prepare("UPDATE migration_tasks SET status = 'RUNNING', pause_reason = NULL, errors = CASE WHEN ? THEN '[]' WHEN status = 'FAILED' THEN json_remove(errors, '$[#-1]') ELSE errors END, updated_at = CURRENT_TIMESTAMP WHERE id = ?")
+        .run(retryFailed || !task.listed ? 1 : 0, taskId);
+      return (this.db.prepare("SELECT COUNT(*) AS n FROM migration_items WHERE task_id = ? AND status = 'PENDING'").get(taskId) as { n: number }).n;
+    })();
+  }
+
+  /**
+   * One page of a migration's item list in processing order, at most `limit` items after the item `after`. `query` matches
+   * the record or its reason, ignoring case.
+   */
+  listMigrationItems(taskId: string, options: { limit: number; after?: number; status?: MigrationItem['status']; query?: string }): MigrationItem[] {
+    const clauses = ['i.task_id = ?', 'i.id > ?'];
+    const params: Array<string | number> = [taskId, options.after ?? 0];
+    if (options.status) { clauses.push('i.status = ?'); params.push(options.status); }
+    if (options.query) {
+      const like = `%${escapeLike(options.query)}%`;
+      clauses.push(`(${MIGRATION_ITEM_LABEL_SQL} LIKE ? ESCAPE '\\' OR i.reason LIKE ? ESCAPE '\\')`);
+      params.push(like, like);
+    }
+    return this.db.prepare(`SELECT i.id, ${MIGRATION_ITEM_LABEL_SQL} AS itemKey, i.status, i.reason, i.finished_at AS timestamp
+      FROM migration_items i JOIN migration_tasks t ON t.id = i.task_id WHERE ${clauses.join(' AND ')} ORDER BY i.id LIMIT ?`)
+      .all(...params, options.limit) as MigrationItem[];
   }
 
   /**
@@ -3982,19 +4090,19 @@ export class AppDatabase {
     return new Set(rows.map(row => `${String(row.jira_key).toUpperCase()}|${Number(row.fresh_id)}`));
   }
 
-  /** Deletes a migration task row unless it is RUNNING or CANCELLING (both answer 'RUNNING': the task has not stopped). */
+  /** Deletes a migration task with its items unless it is RUNNING, PAUSING or CANCELLING (all answer 'RUNNING': the task has not stopped). */
   deleteMigrationTask(id: string): 'NOT_FOUND' | 'RUNNING' | 'DELETED' {
     return this.db.transaction(() => {
-      const row = this.db.prepare('SELECT status FROM migration_tasks WHERE id = ?').get(id) as { status: string } | undefined;
+      const row = this.db.prepare(`SELECT status IN ${ACTIVE_MIGRATION_SQL} AS active FROM migration_tasks WHERE id = ?`).get(id) as { active: number } | undefined;
       if (!row) return 'NOT_FOUND';
-      if (row.status === 'RUNNING' || row.status === 'CANCELLING') return 'RUNNING';
+      if (row.active) return 'RUNNING';
       this.db.prepare('DELETE FROM migration_tasks WHERE id = ?').run(id);
       return 'DELETED';
     })();
   }
 
   clearMigrationTasks(): number {
-    const res = this.db.prepare("DELETE FROM migration_tasks WHERE status IN ('COMPLETED', 'FAILED', 'CANCELLED')").run();
+    const res = this.db.prepare(`DELETE FROM migration_tasks WHERE status IN ${FINISHED_MIGRATION_SQL}`).run();
     return res.changes;
   }
 
@@ -4129,7 +4237,7 @@ export class AppDatabase {
    * An intent is purged only once resolved (`remote_result` stored) and its source is linked; unresolved
    * and rejected intents are operator/retry state and stay.
    */
-  purgeExpired(options: { completedJobsHours: number; failedJobsDays: number; logsDays: number }, now: Date = new Date()): { completedJobs: number; failedJobs: number; logs: number; creationIntents: number } {
+  purgeExpired(options: { completedJobsHours: number; failedJobsDays: number; logsDays: number }, now: Date = new Date()): { completedJobs: number; failedJobs: number; logs: number; creationIntents: number; migrationItems: number } {
     const BATCH = 5000;
     const cutoff = (ms: number) => new Date(now.getTime() - ms).toISOString().slice(0, 19).replace('T', ' ');
     const purge = (table: string, column: string, where: string, cutoffValue: string): number => {
@@ -4149,9 +4257,12 @@ export class AppDatabase {
       creationIntents: purge('creation_intents', 'created_at', `remote_result IS NOT NULL AND (
         (direction = 'JIRA_TO_FRESH' AND EXISTS (SELECT 1 FROM sync_links WHERE sync_links.jira_connection_id = creation_intents.source_connection_id AND sync_links.jira_issue_key = creation_intents.source_id))
         OR (direction = 'FRESH_TO_JIRA' AND EXISTS (SELECT 1 FROM sync_links WHERE sync_links.fresh_connection_id = creation_intents.source_connection_id AND sync_links.fresh_ticket_id = CAST(creation_intents.source_id AS INTEGER)))
-      ) AND `, cutoff(options.failedJobsDays * 86400_000))
+      ) AND `, cutoff(options.failedJobsDays * 86400_000)),
+      // The items of a finished migration are its per-record log; the task row with its counters stays.
+      migrationItems: purge('migration_items', `(SELECT updated_at FROM migration_tasks WHERE id = migration_items.task_id AND status IN ${FINISHED_MIGRATION_SQL})`, '',
+        cutoff(options.logsDays * 86400_000))
     };
-    if (result.completedJobs + result.failedJobs + result.logs + result.creationIntents > 0 && this.db.name !== ':memory:') {
+    if (result.completedJobs + result.failedJobs + result.logs + result.creationIntents + result.migrationItems > 0 && this.db.name !== ':memory:') {
       this.db.pragma('wal_checkpoint(TRUNCATE)');
     }
     return result;

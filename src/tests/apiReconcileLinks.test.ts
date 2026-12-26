@@ -1111,9 +1111,9 @@ test('a cancel that arrives after the reconcile wrote its final status leaves th
       }
     });
     const task = await f.run();
-    assert.deepEqual(cancels, [true]);
+    assert.deepEqual(cancels, [false]);
     assert.equal(task.status, 'COMPLETED');
-    assert.equal(f.db.markMigrationCancelling(task.id), false);
+    assert.equal(f.db.markMigrationStopping(task.id, 'CANCELLING'), false);
     assert.equal(f.db.getMigrationTask(task.id)!.status, 'COMPLETED');
   } finally {
     await f.close();
