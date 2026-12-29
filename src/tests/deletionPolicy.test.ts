@@ -494,6 +494,20 @@ test('the policy follows the sync direction', async t => {
   });
 });
 
+test('project access that comes back while the job runs closes nothing', async t => {
+  const w = world(t, CLOSE);
+  await w.deleted('jira');
+  w.state.canBrowse = false;
+  await w.wait(DELAY + 1);
+  w.hooks.getTicket = [async act => { await new Promise(resolve => setImmediate(resolve)); w.state.jiraGone = false; w.state.canBrowse = true; return act(); }];
+  await w.sweep();
+  assert.equal(w.writes.length, 0);
+  assert.equal(w.mark()!.policy, 'PENDING');
+  await w.sweep();
+  assert.equal(w.writes.length, 0);
+  assert.equal(w.mark()!.policy, 'FOUND');
+});
+
 test('a hidden project ends the policy of no rule, also not of one that never acts on a deleted issue', async t => {
   const w = world(t, { ...CLOSE, direction: 'FRESH_TO_JIRA' });
   w.db.saveSyncLink({ id: 'link', integrationId: 'rule', jiraIssueId: '1001', jiraIssueKey: 'P-1', freshTicketId: 7, lastSyncedAt: '' } as any);

@@ -383,6 +383,7 @@ export async function syncJiraCommentsToFresh(
       return gone.length <= deletions ? { deleted: gone, unclear: [] } : { deleted: [], unclear: gone };
     },
     copyText: async id => { const note = (await freshClient.getConversations(freshTicketId)).find(item => String(item.id) === id); return note && String(note.body || note.body_text || ''); },
+    copyDeleted: async id => !(await freshClient.getConversations(freshTicketId)).some(item => String(item.id) === id),
     replace: (id, marker) => freshClient.updateNote(Number(id), `${DELETED_COMMENT_TEXT}${marker === null ? '' : `<br/><br/>${escapeHtml(marker)}`}`)
   });
   pass?.end({ serviceAccountId: jiraConfig?.serviceAccountId ? 'configured' : 'not configured' },
@@ -491,6 +492,7 @@ export async function syncFreshConversationsToJira(
       return { deleted: ids.filter(id => !again.has(id)), unclear: [] };
     },
     copyText: async id => { const comment = await jiraClient.getComment(jiraKey, id); return comment ? adfToText(comment.body) : undefined; },
+    copyDeleted: async () => await jiraClient.countDeletedComments(jiraKey) > db.countForgottenComments(syncLinkId, 'JIRA'),
     replace: (id, marker) => jiraClient.updateComment(jiraKey, id, textToAdf(marker === null ? DELETED_COMMENT_TEXT : `${DELETED_COMMENT_TEXT}\n\n${marker}`))
   });
   pass?.end({ serviceAgentId: freshConfig?.serviceAgentId ? 'configured' : 'not configured' },
@@ -512,6 +514,8 @@ async function markDeletedComments(options: {
   findDeleted: (sourceIds: string[]) => Promise<{ deleted: string[]; unclear: string[] }>;
   /** The text of a copy; undefined when it was not found. */
   copyText: (copyId: string) => Promise<string | undefined>;
+  /** Whether a copy that was not found was deleted; false when it may only be hidden from the account. */
+  copyDeleted: (copyId: string) => Promise<boolean>;
   /** `marker` is null on a rule without technical signatures. */
   replace: (copyId: string, marker: string | null) => Promise<unknown>;
 }): Promise<void> {
@@ -537,24 +541,34 @@ async function markDeletedComments(options: {
     }
     if (!found.deleted.includes(row.sourceId)) { pass?.item('missing from the list, but it exists'); continue; }
     try {
+      let copyGone = false;
       if (!row.known) {
         const text = await options.copyText(row.copyId);
-        if (!text?.includes(InlineImageService.createCommentMarker(source, integration.id, syncLinkId, row.sourceId))) {
-          // The copy was deleted and this is the original, or nothing tells (it was not even listed). Never written, and not looked at again from either
+        copyGone = text === undefined;
+        if (text !== undefined && !text.includes(InlineImageService.createCommentMarker(source, integration.id, syncLinkId, row.sourceId))) {
+          // The copy was deleted and this is the original, or nothing tells. Never written, and not looked at again from either
           // side: naming the other side would be a guess that later overwrites an original.
           db.markCommentSourceUnknown(row.id);
           pass?.item('deleted, but not known as the original', detailOf(() => ({ msg: `${original} was deleted; nothing shows that ${copy} is its copy, so it is left as it is` })));
           continue;
         }
       }
-      let copyGone = false;
-      try {
-        // Not the marker of a copy: a comment that becomes visible again is delivered anew, not taken for this text.
-        await options.replace(row.copyId, integration.technicalSignaturesEnabled === false ? null
-          : InlineImageService.createSideEffectMarker('COMMENT_DELETED', integration.id, syncLinkId, row.sourceId));
-      } catch (error: any) {
-        if (error?.response?.status !== 404) throw error;
-        copyGone = true;
+      if (!copyGone) {
+        try {
+          // Not the marker of a copy: a comment that becomes visible again is delivered anew, not taken for this text.
+          await options.replace(row.copyId, integration.technicalSignaturesEnabled === false ? null
+            : InlineImageService.createSideEffectMarker('COMMENT_DELETED', integration.id, syncLinkId, row.sourceId));
+        } catch (error: any) {
+          if (error?.response?.status !== 404) throw error;
+          copyGone = true;
+        }
+      }
+      if (copyGone && !await options.copyDeleted(row.copyId)) {
+        // Settled now, it would keep the text of the deleted comment for good.
+        const message = `${original} was deleted, but its copy, ${copy}, is not visible to the sync account; the next pass tries again`;
+        if (!db.hasLogMessage(integration.id, options.jiraKey, message)) log('SKIPPED', message);
+        pass?.item('deleted, copy hidden', detailOf(() => ({ msg: message })));
+        continue;
       }
       db.forgetDeletedComment(syncLinkId, row, source);
       if (!copyGone) log('SUCCESS', `${original} was deleted; its copy, ${copy}, now says so`);

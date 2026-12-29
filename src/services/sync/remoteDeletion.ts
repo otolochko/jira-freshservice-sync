@@ -97,6 +97,11 @@ export async function applyDeletionPolicy(ctx: SyncHandlerContext, integrationId
     // Jira answers 404 for an issue the account may not see, too. Losing the whole project (its permissions changed, or it was
     // removed) must not close every ticket of the rule.
     const hidden = !issue && !await clients.jiraClient.canBrowseProject(link.jiraIssueKey.replace(/-\d+$/, ''));
+    if (!issue && !hidden && await readRecord(clients.jiraClient.getIssue(link.jiraIssueKey))) {
+      // The access came back between the two answers. The policy stays PENDING: the next check reads both records again.
+      currentTrace()?.info('Deletion policy not applied: the Jira issue can be read again');
+      return;
+    }
 
     // The rule as it is now: one switched off or changed while the records were read is not applied as it was.
     const rule = activeRule();

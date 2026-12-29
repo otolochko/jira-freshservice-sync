@@ -5215,7 +5215,9 @@ docs/database.md (the trace file); behaviour: docs/sync-engine.md (Debug traces)
 - **Rule:** before it acts on a missing Jira issue, the job asks `mypermissions` whether the account can still browse the
   project. If not, nothing is written and the policy waits. Jira gives the same 404 for a deleted and a hidden issue, and a
   permission change or a removed project would otherwise close every ticket of the rule in one sweep. The question comes
-  before "both records are gone" and before the direction check, or a hidden issue would end the policy for good.
+  before "both records are gone" and before the direction check, or a hidden issue would end the policy for good. A yes is
+  followed by one more read of the issue: the delay is long over by then, and with the access just restored the first 404 is
+  old.
 - **Rule:** the rule is read again after the provider reads and decides then: an operator who switches it off, or changes the
   policy, while the job reads must not see the record closed.
 - **Rule:** a `REMOTE_DELETION` job never clears the mark. It completes whatever made the 404, so with a lasting 404 of a file
@@ -5248,7 +5250,8 @@ docs/database.md (the trace file); behaviour: docs/sync-engine.md (Debug traces)
 - **Rule:** only a copy is ever written. The two ids of a row look alike when the *copy* was deleted, and writing the wrong
   side would overwrite a person's comment. `synced_comments.source` names the side the comment was written on; a row from
   before that column needs our comment marker of the deleted original in the copy, read before the write: a copy missing from
-  one listing is not known to be gone. Never conclude it from "neither our author
+  one listing is not known to be gone. The same holds for a copy that answers 404 in Jira: it can be hidden, and a row
+  settled then would keep the text of the deleted note for good. Never conclude the side from "neither our author
   nor our marker": a copy written without markers under an earlier sync account looks like that, too. And a missing marker
   proves nothing about the other side: the row becomes `UNKNOWN`, never the opposite source, which would later overwrite the
   original when its copy is deleted.
@@ -5261,6 +5264,7 @@ docs/database.md (the trace file); behaviour: docs/sync-engine.md (Debug traces)
     project can be browsed. The note says "was deleted, or the sync account can no longer see it".
   - On an issue where another comment was deleted that the ledger does not count (a copy of ours, one never copied, one of a
     visibility the rule no longer syncs, or one whose row is `UNKNOWN`), a hidden comment can still be taken for deleted. It is copied again when it becomes visible.
+  - On such an issue a hidden copy can likewise be taken for deleted; it then keeps the text of the deleted note.
   - A rule with both linked-record checks off has no sweep, so a policy left `PENDING` waits for the next 404 of the pair.
   - A connection pointed at another Freshworks account with the confirmed site change makes its tickets answer 404, and the
     policy believes it. The confirmation warns that the pairs would name unrelated records.

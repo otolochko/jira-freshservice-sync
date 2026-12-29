@@ -32,7 +32,7 @@ function fixture(t: TestContext, over: Record<string, unknown> = {}) {
       const made = { id: `j${++seq}`, body, author: { accountId: 'jira-bot' }, properties: [{ key: 'sd.public.comment', value: { internal } }] };
       state.comments.push(made); writes.push({ add: made.id }); return made;
     },
-    updateComment: async (_key: string, id: string, body: any) => { if (state.jiraError) throw state.jiraError; find(state.comments, id).body = body; writes.push({ jira: id, text: adfToText(body) }); }
+    updateComment: async (_key: string, id: string, body: any) => { if (state.jiraError) throw state.jiraError; if (state.hidden.has(id)) throw httpError(404); find(state.comments, id).body = body; writes.push({ jira: id, text: adfToText(body) }); }
   };
   const fresh: any = {
     getConversations: async () => structuredClone(listed(state.conversations)),
@@ -263,6 +263,25 @@ test('without technical signatures the copy gets no marker, and an old row is le
   f.deleteNote(20);
   await f.toJira(); await f.toJira();
   assert.equal(f.writes.length, 1);
+});
+
+test('a Jira copy that is hidden when its original is deleted says so once it is visible again', async t => {
+  for (const known of [true, false]) {
+    await t.test(known ? 'side recorded' : 'row from before the upgrade', async t => {
+      const f = fixture(t);
+      const { comment } = await copied(f, true);
+      if (!known) (f.db as any).db.exec('UPDATE synced_comments SET source = NULL');
+      f.state.hidden.add(comment);
+      f.deleteNote(20);
+      await f.toJira(); await f.toJira();
+      assert.equal(f.writes.length, 0);
+      assert.deepEqual(f.logs().map(log => log.status), ['SKIPPED'], 'one entry for all passes');
+      f.state.hidden.clear();
+      await f.toJira(); await f.toJira(); await f.toFresh();
+      assert.deepEqual(f.writes.map(write => write.jira), [comment]);
+      assert.match(f.writes[0].text, /^\[Original comment deleted\]/);
+    });
+  }
 });
 
 test('a settled comment takes its unfinished deliveries along, and only its own', async t => {
