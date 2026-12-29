@@ -1,6 +1,7 @@
 // Types of the rule editor (wizard). The form keeps values the way its inputs hold them: ids as strings,
 // '' for unset, and editor-only fields (`isCustom`, `isFreshCustom`, `_auto`, `reason`) on mapping rows, stripped on save.
 import type { FreshResolveField, JiraTransitionField, JiraTransitionPath, LinkedSweepConfig } from '../../dto.js';
+import type { RemoteDeletePolicy } from '../../../types/index.js';
 import type { JiraFieldSchema } from '../../wizardWarnings.js';
 
 /** An id/name pair of a picker (fields, departments, groups, companies, products, workspaces, issue types). */
@@ -147,6 +148,10 @@ export interface WizardForm {
   jiraTransitionFields: JiraTransitionField[];
   jiraTransitionPaths: JiraTransitionPath[];
   freshClosedStatuses: number[];
+  onRemoteDelete?: RemoteDeletePolicy;
+  /** The targets of CLOSE_COUNTERPART as typed ('' for none); the save sends the status code as a number. */
+  remoteDeleteClose: { jiraStatus: string; freshStatus: string; addNote: boolean };
+  onCommentDelete?: 'IGNORE' | 'MARK_DELETED';
   triggerFilters?: EditorTriggerFilters;
   /** Jira issues sync to Freshworks only when they match this JQL as well; '' or missing: no JQL filter. */
   filterJiraJql?: string;

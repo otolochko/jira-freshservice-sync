@@ -662,6 +662,45 @@ export class JiraClient {
     return res.data;
   }
 
+  /** One comment; null on a 404, which Jira gives for a deleted comment and for one the account may not see. */
+  async getComment(issueIdOrKey: string, commentId: string): Promise<any | null> {
+    try {
+      return (await this.client.get(`/rest/api/3/issue/${encodeURIComponent(issueIdOrKey)}/comment/${encodeURIComponent(commentId)}`)).data;
+    } catch (err: any) {
+      if (err.response?.status === 404) return null;
+      throw err;
+    }
+  }
+
+  /**
+   * How many comments were deleted from the issue, from its history: Jira records each deletion as a change of the field
+   * `comment` to nothing, and nothing when one is created, edited or hidden (creation and edit checked live 2026-12-29).
+   */
+  async countDeletedComments(issueIdOrKey: string): Promise<number> {
+    let deleted = 0;
+    for (let startAt = 0; ;) {
+      const { data } = await this.client.get(`/rest/api/3/issue/${encodeURIComponent(issueIdOrKey)}/changelog`, { params: { startAt, maxResults: 100 } });
+      if (!Array.isArray(data?.values)) throw new Error('Invalid Jira changelog response');
+      for (const history of data.values) {
+        // hasOwn: every object has an inherited `toString`.
+        for (const item of history.items ?? []) if (item.fieldId === 'comment' && !(Object.hasOwn(item, 'toString') && item.toString)) deleted++;
+      }
+      startAt += data.values.length;
+      if (data.isLast !== false || !data.values.length) return deleted;
+    }
+  }
+
+  /** Whether the account may browse the project; false also when Jira shows it no such project (404). */
+  async canBrowseProject(projectKey: string): Promise<boolean> {
+    try {
+      const res = await this.client.get('/rest/api/3/mypermissions', { params: { projectKey, permissions: 'BROWSE_PROJECTS' } });
+      return res.data?.permissions?.BROWSE_PROJECTS?.havePermission === true;
+    } catch (err: any) {
+      if (err.response?.status === 404) return false;
+      throw err;
+    }
+  }
+
   /** Replaces the body of an existing comment; visibility properties are left untouched. */
   async updateComment(issueIdOrKey: string, commentId: string, body: object): Promise<any> {
     const res = await this.client.put(

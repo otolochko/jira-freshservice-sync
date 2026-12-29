@@ -35,6 +35,7 @@ This document provides a comprehensive technical reference for the core bidirect
 17. [Manual Link, Unlink & Ignored Records](#17-manual-link-unlink--ignored-records)
 18. [Rule History and Rollback](#18-rule-history-and-rollback)
 19. [Debug Traces](#19-debug-traces)
+20. [Deleted Records and Comments](#20-deleted-records-and-comments)
 
 ---
 
@@ -625,7 +626,7 @@ A manual link records the comments and conversations that exist at link time as 
 - A source comment that already has a `synced_comments` row is re-checked on every pass, after the bot-author and pairing/marker filters (our own target copies therefore never count as source edits) and after the `syncComments` / `syncInternalNotes` gating.
 - The stored `content_hash` (md5 of the plain text: `adfToText` for Jira comments, the derived body text for Freshworks notes) is compared with the current one. When it differs, the target is re-rendered with the same code as creation (header from the current template, formatting, marker) and overwritten: Freshworks via `PUT /api/v2/conversations/{id}`, Jira via `PUT /rest/api/3/issue/{key}/comment/{id}`. Attachments are not re-sent on edit: a Jira comment edit uploads only images that were not delivered before (see the inline image paragraph above), and public-note images reuse the inline image registry, so uploads are not duplicated. The hash is then updated and a `SYNC_COMMENTS` success is logged.
 - Formatting-only edits (same text) are not detected. Local edits made on the target copy are overwritten by the next source edit.
-- Deletions are never propagated. If the target copy is gone (404) the new hash is recorded, a `SKIPPED` entry is logged and nothing is recreated. Rows without the counterpart id (older rows) are skipped with a console warning.
+- A deleted source comment is not an edit: its copy stays as it is, unless the rule has `onCommentDelete: MARK_DELETED` ([§20](#deleted-comments-and-notes)). If the target copy is gone (404) the new hash is recorded, a `SKIPPED` entry is logged and nothing is recreated. Rows without the counterpart id (older rows) are skipped with a console warning.
 - Visibility changes on edit are not propagated; visibility is decided when the copy is created. The visibility of the copy is stored in `synced_comments.target_private`. If the source is now internal/private but the copy is public or its visibility is unknown (`NULL`, older rows), the edit is not propagated: the new hash is recorded and one `SKIPPED` entry is logged, so internal text never overwrites a possibly public copy. A public source edit still reaches a private copy.
 
 ### Unflagged Jira comment visibility (`jiraUnflaggedCommentVisibility`):
@@ -852,6 +853,7 @@ Manual synchronization bypasses the master/freshness policy and fetches the curr
 | **Inline Images & Pairing** | [`src/services/sync/inlineImageService.ts`](../src/services/sync/inlineImageService.ts) | [`InlineImageService`](../src/services/sync/inlineImageService.ts), [`processFreshHtmlImagesForJira`](../src/services/sync/inlineImageService.ts), [`isPairingComment`](../src/services/sync/inlineImageService.ts) |
 | **Manual Link / Unlink** | [`src/services/sync/manualLinkService.ts`](../src/services/sync/manualLinkService.ts) | [`ManualLinkService`](../src/services/sync/manualLinkService.ts), [`insertManualSyncLink`](../src/db/database.ts), [`unlinkSyncLink`](../src/db/database.ts), [`writeLinkArtifacts`](../src/services/sync/handlerSteps.ts) |
 | **Bulk Link** | [`src/services/sync/bulkLink.ts`](../src/services/sync/bulkLink.ts) | [`bulkLinkPairs`](../src/services/sync/bulkLink.ts), [`ManualLinkService`](../src/services/sync/manualLinkService.ts) |
+| **Deletions** | [`src/services/sync/remoteDeletion.ts`](../src/services/sync/remoteDeletion.ts) | [`applyDeletionPolicy`](../src/services/sync/remoteDeletion.ts), [`markDeletedComments`](../src/services/sync/commentSync.ts) |
 | **Database Persistence** | [`src/db/database.ts`](../src/db/database.ts) | [`AppDatabase`](../src/db/database.ts), [`saveSyncLink`](../src/db/database.ts), [`recordSyncedComment`](../src/db/database.ts) |
 | **ADF Conversion** | [`src/services/jira/adfHelper.ts`](../src/services/jira/adfHelper.ts) | [`adfToHtml`](../src/services/jira/adfHelper.ts), [`adfToText`](../src/services/jira/adfHelper.ts), [`textToAdf`](../src/services/jira/adfHelper.ts) |
 | **Alert Notifications** | [`src/services/notifications/alertService.ts`](../src/services/notifications/alertService.ts) | [`AlertService`](../src/services/notifications/alertService.ts), [`sendFailureAlert`](../src/services/notifications/alertService.ts) |
@@ -1051,7 +1053,7 @@ A debug trace is the line-by-line record of one **execution**, kept for a short 
 
 ### What is one trace
 
-- **A queue job execution** (`kind` `RUN`): one trace per claim, so a job that is deferred, retried and then delivered has one trace per attempt, all with the job id as `run_id`. A historical migration item is one trace per handler call. A resync of one pair is a `RUN` of its job.
+- **A queue job execution** (`kind` `RUN`): one trace per claim, so a job that is deferred, retried and then delivered has one trace per attempt, all with the job id as `run_id`. A historical migration item is one trace per handler call. A resync of one pair is a `RUN` of its job, and so is a [deletion policy](#20-deleted-records-and-comments) job (trigger source `DELETION`).
 - **A polling cycle** (`kind` `POLL`): one trace per rule and direction that passed the due and operating-schedule check, empty cycles included (a short trace). A cycle skipped before that point (not due, outside the schedule, a site's rate-limit pause, the maintenance pause or a window) leaves no trace. The one exception is a rule with no readable clients, which writes a short `FAILED` trace with its fixed reason.
 - Each execution collects its lines in memory in its own `AsyncLocalStorage` session (`traceContext.ts`), independent of the Activity logs run, and writes once when it ends. Closed sessions drop later writes. A session still open at process exit (the watchdog, the drain timeout, a fatal path) is flushed `INTERRUPTED` by the `exit` hook; the watchdog marks its own job `TIMEOUT` first.
 
@@ -1152,7 +1154,7 @@ DEBUG  Jira comment 10002 not copied: bot author (author accountId sa-1 = servic
 A download or export about a record or a run also says what the hub holds **now** about that record, so a record with no trace (never claimed, held by a gate, not due yet, ignored) is explained too. The block is a run of `# context …` comment lines after the rule and connection context and before the first trace:
 
 - **When:** [`GET /api/traces/export`](api-reference.md#get-apitracesexport) with a `record` or `runId` filter (also when no trace matched; a `runId` adds the records of the traces found), and [`GET /api/traces/:id/download`](api-reference.md#get-apitracesiddownload) for the trace's own Jira key, ticket id and run id. An export without either filter, and a trace without a record or run (a polling cycle), has none.
-- **Per record** (a Jira key or `#ticket id`; any other text is shown as "nothing to look up"): its links (rule, the pair, state, last synced, pending work (side effects, creation recovery, marker cleanup, Jira fields), a remote record found missing) with the last synced status, status category, priority, assignee and update time of each side; its queue jobs (the record's polling job under every rule and the resync jobs of its links) with type, status, tier, rule, attempts, scheduled time and `scheduled by`, the last deferral and the last error, and for a `PENDING` job a `waits:` line with every hold at once and the time it ends, from the same SQL and explanation as the Queue page's **Waiting for** column ([Project Pitfalls §46](project-pitfalls.md)); ignored-record rows; creation intents (`OPEN` with its marker, `RESOLVED`, `REJECTED`).
+- **Per record** (a Jira key or `#ticket id`; any other text is shown as "nothing to look up"): its links (rule, the pair, state, last synced, pending work (side effects, creation recovery, marker cleanup, Jira fields), a remote record found missing) with the last synced status, status category, priority, assignee and update time of each side; its queue jobs (the record's polling job under every rule and the resync and deletion policy jobs of its links) with type, status, tier, rule, attempts, scheduled time and `scheduled by`, the last deferral and the last error, and for a `PENDING` job a `waits:` line with every hold at once and the time it ends, from the same SQL and explanation as the Queue page's **Waiting for** column ([Project Pitfalls §46](project-pitfalls.md)); ignored-record rows; creation intents (`OPEN` with its marker, `RESOLVED`, `REJECTED`).
 - **Per run:** the queue job with that id (none for a migration item, or a job already purged by retention).
 - **Per rule** (the rules of the links, jobs, ignored rows, intents and traces, and the rules that could discover the record: those polling the record's Jira project or Freshworks): enabled or disabled, direction, the operating schedule (`open`, or `closed` with the reason and when it opens), the rate-limit pause of its connections, the connection gate (`usable` or its fixed reason), and per direction the polling state (cursor, next run, last scan, last completed, last error). The maintenance pause is stated once at the top, followed by one `maintenance window in effect` line per window in effect, with what it holds, its end and its reason.
 - **Read-only:** it reads SQLite and memory only, never a provider, and never claims, retries or changes a job. Every lookup is by record, link, rule or job id on an index. Each list shows at most 20 items and then `… N more <what>`. A rule that cannot be parsed is listed with the fixed reason `its stored configuration cannot be parsed (polling and sync skip it)` and a connection that cannot be read with its fixed reason, never the stored text ([Pitfalls §25](project-pitfalls.md)). If the whole read fails the block is one line, `the record context could not be read`.
@@ -1165,3 +1167,64 @@ Credentials and tokens (keys such as `authorization`, `cookie`, `password`, `tok
 ### What is not traced
 
 Rule preview and other API routes (the sessions are never opened there, so `currentTrace()` is empty), connection tests, alert deliveries, and polling cycles skipped by a gate before they start. A skipped polling cycle and a job that is never claimed still leave no trace of their own: the [record context](#record-context-in-a-downloaded-file) of a file filtered by that record is where their gate, schedule and polling state show.
+
+---
+
+## 20. Deleted Records and Comments
+
+What a rule does when a record of a pair, or a comment that was copied, is deleted (JFSHD-114, [Project Pitfalls §56](project-pitfalls.md#56-a-deletion-is-acted-on-once-after-a-second-look)). The settings, `onRemoteDelete` and `onCommentDelete`, are in [Configuration §3.16](configuration.md#316-deleted-records-and-comments). Code: [`remoteDeletion.ts`](../src/services/sync/remoteDeletion.ts) for records, `markDeletedComments` in [`commentSync.ts`](../src/services/sync/commentSync.ts) for comments.
+
+### Marking a pair
+
+A job of a pair that gets a 404 marks the pair as missing a record (`metadata.missingRemote`), with one Activity log entry and one alert. Sweeps then leave the pair out ([Polling](polling.md#linked-record-checks)). The mark is cleared when a job of the pair other than its deletion policy job completes and both records can be read. This happens with every `onRemoteDelete`.
+
+Freshworks still answers for a ticket in the trash, with `deleted: true`. The Freshworks → Jira run of a linked ticket treats that answer as a 404, so the pair is marked and nothing is copied from the trashed ticket. A rule that syncs only Jira → Freshworks has no such run from polling, so a trashed ticket does not mark its pair this way.
+
+### The deletion policy job
+
+With `ADD_INTERNAL_NOTE` or `CLOSE_COUNTERPART`, the 404 also sets the mark's `policy` to `PENDING` and queues one `REMOTE_DELETION` job: `SWEEP` tier, due 15 minutes later, at most one waiting per pair. The time is also kept in the mark (`notBefore`), so a job of the pair that was already queued does not act earlier: it queues itself again for that time. The job takes the pair's lock and reads both records from their own endpoints. A record is gone when that read answers 404, or, for a ticket, `deleted: true`. A 404 of anything else (a file, a sub-resource) therefore never starts an action: the job reads both records, writes nothing and sets `policy` to `FOUND`. The mark itself is cleared as on a rule without a policy, by the next other job of the pair that completes while both records can be read. Until then each linked-record sweep queues this job for the pair, so a deletion that happens later is noticed: it sets `PENDING` again and waits its own 15 minutes.
+
+| What the job finds | What it does | `policy` |
+|---|---|---|
+| Both records exist | Nothing | `FOUND`; the sweeps keep checking the pair |
+| `FOUND` before, and a record is missing now | Nothing yet; queues the job again, due in 15 minutes | `PENDING` |
+| The pair needs review, or the issue is gone and the account cannot browse its project (checked before the rows below) | Nothing; one `SKIPPED` entry | stays `PENDING` |
+| Both are gone | Nothing; one `SKIPPED` entry | `DONE` |
+| One is gone, and the rule does not sync from that side | Nothing; one `SKIPPED` entry | `DONE` |
+| One is gone | Applies the policy to the other record | `DONE` |
+| The rule is off, or was switched off while the job read the records | Nothing | stays `PENDING` |
+| Another error (401, 403, 5xx, timeout) | Retried like any job; a 429 defers it without an attempt | stays `PENDING` |
+
+- **Direction.** A deletion travels like any other change. A deleted Jira issue acts on the ticket only when the rule syncs Jira → Freshworks, and a deleted ticket acts on the issue only when it syncs Freshworks → Jira.
+- **Jira visibility.** Jira also answers 404 for an issue the account may not see. Before the job treats an issue as gone, it checks that the account can still browse the project ([`GET /rest/api/3/mypermissions`](external-integrations.md#jira-api-endpoint-reference)), so a lost project permission closes nothing. An issue hidden by issue security, or moved to a project the account cannot browse, still counts as deleted.
+- **Once per mark.** A `DONE` mark is never acted on again. While the policy is `PENDING`, each linked-record sweep queues the job again (so does a later 404 of the pair). On a rule with both linked-record checks switched off only such a 404 does, for example a push from the deleted record's side. A record that comes back clears the mark; deleting it again is a new deletion, with a new note.
+- **Pairs marked earlier.** A pair marked while the rule only marked pairs is left alone until a job meets the 404 again, for example a push of the pair.
+- **Gates.** The job obeys the operating schedule, the maintenance pause and windows, rate limits and the connection gate. A `FAILED` job of this type has no Retry in the Inbox; it is listed with its pair.
+- **The link stays.** The pair is still listed as missing a record in the Inbox and on Synced issues until an operator unlinks it (or retires it, when both records are gone).
+
+### The internal note
+
+The note is a private note in Freshworks, or an internal comment in Jira. A Jira project without service desk features has no internal comments, so everyone who sees the issue there can read it. The text names only the deleted record and says that this one is no longer synchronized, for example `Jira issue ITSM-4 was deleted, or the sync account can no longer see it. This ticket is no longer synchronized.` or `Freshservice ticket #12 was deleted (it is in the trash). This issue is no longer synchronized.`
+
+The note carries a technical marker, and it is delivered through a `side_effect_intents` reservation ([Recovery](#recovery-for-comments-attachments-and-child-tasks)), so a lost answer does not post it twice. When an attempt got no clear answer and no note is found afterwards, one `SKIPPED` entry says that it may be missing, and the policy goes on without it. A rule without technical signatures writes no marker and needs the bot account of the target configured; without it the job fails.
+
+### Closing the counterpart
+
+- **Ticket of a deleted issue:** moved to `remoteDeleteClose.freshStatus`. When that status is `4` or `5`, the update carries the rule's [fields on resolve / close](configuration.md#351-resolve-and-close-fields-freshresolvefields-freshbypassmandatoryonresolve) and the mandatory-field bypass.
+- **Issue of a deleted ticket:** moved to `remoteDeleteClose.jiraStatus` with the rule's transition fields and paths. A transition the workflow does not offer is one `SKIPPED` entry and is not repeated.
+- **Already closed:** the record stays as it is. A ticket counts as closed in `4`, `5`, one of the rule's `freshClosedStatuses` or the target status; an issue in a status of the Done category.
+- **Note:** with `remoteDeleteClose.addNote` the note is written first.
+- **Baseline:** the status the record then has goes into its baseline, with every other field the close changed (a resolution, an assignee set by the workflow), so its next poll writes nothing to the deleted record. Another edit that could not be delivered meanwhile stays an edit and is sent if the deleted record comes back; the changes of the close are not. When the answer to the close was lost, the retry can no longer tell those other fields from an edit, so the next poll can fail and alert.
+
+### Deleted comments and notes
+
+With `onCommentDelete: MARK_DELETED`, a comment pass lists all comments of the source record. A comment that was copied and is missing from the list is looked up again. If it was really deleted, the text of the copy becomes `[Original comment deleted]`, followed by a technical marker when signatures are on.
+
+- The author header goes with the text. The visibility of the copy does not change, and files and images that were already copied stay.
+- Each copy is written once. Deleting a copy never touches the original.
+- A copy of a visibility the rule no longer syncs is left alone.
+- **Jira.** A comment the sync account may not see is missing from the list and answers 404 exactly like a deleted one, for example after the account lost a role. Only the history of the issue tells them apart: Jira records each deletion there. So the missing comments that answer 404 are marked only when the history holds at least as many deletions as there are such comments, not counting deletions already handled. Otherwise all their copies are left as they are, with one `SKIPPED` entry per comment (none for a row saved before the ledger recorded the side), and the next pass looks again.
+- **Freshworks.** The conversations are listed a second time; there is no read of one conversation.
+- A copy that was marked is not used again: if the comment shows up again after all, it is copied as a new one.
+- The ledger records on which side a copied comment was written (`synced_comments.source`). A row saved before that is marked only when the copy carries our technical marker of the deleted comment, so on a rule without technical signatures only comments copied after the upgrade are covered. Without the marker the row is settled as `UNKNOWN` and never acted on. Comments that were deleted before the setting was chosen are marked, too, when the pair is synced next.
+- Jira moves the issue's `updated` time when a comment is deleted (checked live on Jira Cloud, 2026-12-29), so the next poll notices it. This was not checked for Freshworks; the linked-record sweep notices a deleted note at the latest.

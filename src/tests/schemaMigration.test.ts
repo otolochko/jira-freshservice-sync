@@ -159,6 +159,35 @@ test('unflagged comment visibility column is added to an old database and persis
   });
 });
 
+test('the deletion settings and synced_comments.source are added to an old database and read as absent (JFSHD-114)', () => {
+  withTempDb(file => {
+    const initial = new AppDatabase(file);
+    initial.saveIntegration({ id: 'i', name: 'I', enabled: true, jiraProjectKey: 'P', jiraIssueType: 'Task', direction: 'BIDIRECTIONAL', conflictResolution: 'LAST_WINS', fieldMappings: [] } as any);
+    initial.saveSyncLink({ id: 'l', integrationId: 'i', jiraIssueId: '1', jiraIssueKey: 'P-1', freshTicketId: 1 } as any);
+    initial.recordSyncedComment('l', 'c1', 5, 'h', true, 'JIRA');
+    initial.close();
+    const raw = new Database(file);
+    for (const column of ['on_remote_delete', 'remote_delete_close', 'on_comment_delete']) raw.exec(`ALTER TABLE integrations DROP COLUMN ${column}`);
+    raw.exec('ALTER TABLE synced_comments DROP COLUMN source');
+    raw.close();
+    const migrated = new AppDatabase(file);
+    const legacy = migrated.getIntegration('i')!;
+    assert.deepEqual([legacy.onRemoteDelete, legacy.remoteDeleteClose, legacy.onCommentDelete], [undefined, undefined, undefined]);
+    assert.equal(migrated.getSyncedComment('l', 'c1')!.source, null);
+    assert.equal(migrated.saveIntegration(legacy), null, 'saving the upgraded rule unchanged records no revision');
+    const settings = { onRemoteDelete: 'CLOSE_COUNTERPART' as const, remoteDeleteClose: { jiraStatus: 'Done', freshStatus: 5, addNote: true }, onCommentDelete: 'MARK_DELETED' as const };
+    migrated.saveIntegration({ ...legacy, ...settings });
+    migrated.recordSyncedComment('l', 'c2', 6, 'h', false, 'FRESH');
+    migrated.close();
+    const reopened = new AppDatabase(file);
+    try {
+      const rule = reopened.getIntegration('i')!;
+      assert.deepEqual([rule.onRemoteDelete, rule.remoteDeleteClose, rule.onCommentDelete], Object.values(settings));
+      assert.equal(reopened.getSyncedComment('l', 'c2')!.source, 'FRESH');
+    } finally { reopened.close(); }
+  });
+});
+
 test('synced_comments.target_private is added to an old database and stays NULL for old rows', () => {
   withTempDb(file => {
     const initial = new AppDatabase(file);

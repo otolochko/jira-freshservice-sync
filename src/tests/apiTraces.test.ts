@@ -4,7 +4,7 @@ import crypto from 'node:crypto';
 import Fastify from 'fastify';
 import type Database from 'better-sqlite3';
 import { apiRoutes } from '../routes/api.js';
-import { AppDatabase, pollJobKey, resyncJobKey } from '../db/database.js';
+import { AppDatabase, deletionJobKey, pollJobKey, resyncJobKey } from '../db/database.js';
 import { setMaintenancePaused } from '../db/maintenance.js';
 import { TraceStore } from '../db/traceStore.js';
 import type { MigrationEngine } from '../services/migration/migrationEngine.js';
@@ -410,6 +410,9 @@ function seedRecord(f: Awaited<ReturnType<typeof fixture>>) {
   f.raw.prepare(`INSERT INTO queue_jobs (id, type, payload, status, attempts, max_attempts, last_error, dedup_key, priority, integration_id)
     VALUES ('job-resync', 'RESYNC_LINK', ?, 'FAILED', 5, 5, 'gave up', ?, 30, 'r1')`)
     .run(JSON.stringify({ integrationId: 'r1', linkId: 'link-1', jiraKey: 'SD-1', freshTicketId: 55 }), resyncJobKey('r1', 'link-1'));
+  f.raw.prepare(`INSERT INTO queue_jobs (id, type, payload, status, attempts, max_attempts, dedup_key, priority, integration_id)
+    VALUES ('job-policy', 'REMOTE_DELETION', ?, 'COMPLETED', 1, 5, ?, 40, 'r1')`)
+    .run(JSON.stringify({ integrationId: 'r1', linkId: 'link-1', jiraKey: 'SD-1', freshTicketId: 55 }), deletionJobKey('r1', 'link-1'));
   // Another record's job is not listed.
   f.raw.prepare(`INSERT INTO queue_jobs (id, type, payload, status, dedup_key, priority, integration_id) VALUES ('job-other', 'POLL_SYNC', '{}', 'PENDING', ?, 20, 'r1')`)
     .run(pollJobKey('r1', 'JIRA_TO_FRESH', 'SD-2'));
@@ -451,6 +454,7 @@ test('an export filtered by record has the record context: link, jobs with holds
   const waits = lines[lines.indexOf(job) + 1];
   assert.match(waits, /^# {5}waits: MAINTENANCE until its condition ends \(Sync is paused for maintenance\); RETRY until \S+ \| not before unknown$/);
   assert.ok(lines.some(line => line.startsWith('#   job job-resync | RESYNC_LINK | FAILED | tier RESYNC | rule r1 | attempts 5/5 ') && line.endsWith('| last error: gave up')), block);
+  assert.ok(block.includes('#   job job-policy | REMOTE_DELETION | COMPLETED | tier SWEEP | rule r1'), block);
   assert.ok(!block.includes('job-other'));
   assert.ok(lines.includes(`#   ignored under rule r2 | JIRA SD-1 | connection ${ids.jiraConnectionId} | counterpart #55 | reason duplicate | since ${lines.find(line => line.startsWith('#   ignored'))!.split('since ')[1]}`));
   assert.match(block, new RegExp(`^# {3}creation intent JIRA_TO_FRESH SD-1 \\| rule r1 \\| connection ${ids.jiraConnectionId} \\| OPEN \\| marker \\[###jira-sync-hub:intent-marker-1\\] \\| since \\S+Z$`, 'm'));
@@ -462,7 +466,7 @@ test('an export filtered by record has the record context: link, jobs with holds
   for (const secret of NEVER_IN_CONTEXT) assert.ok(!text.includes(secret), secret);
   // GET routes stay read-only: nothing was claimed or changed.
   const jobs = f.raw.prepare("SELECT id, status, attempts FROM queue_jobs ORDER BY id").all();
-  assert.deepEqual(jobs, [{ id: 'job-other', status: 'PENDING', attempts: 0 }, { id: 'job-poll', status: 'PENDING', attempts: 1 }, { id: 'job-resync', status: 'FAILED', attempts: 5 }]);
+  assert.deepEqual(jobs, [{ id: 'job-other', status: 'PENDING', attempts: 0 }, { id: 'job-policy', status: 'COMPLETED', attempts: 1 }, { id: 'job-poll', status: 'PENDING', attempts: 1 }, { id: 'job-resync', status: 'FAILED', attempts: 5 }]);
 });
 
 test('a record without a trace still gets its context; a Freshworks reference finds the link by ticket', async t => {

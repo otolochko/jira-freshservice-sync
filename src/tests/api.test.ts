@@ -181,6 +181,64 @@ test('jiraUnflaggedCommentVisibility defaults to INTERNAL, round-trips, is prese
   } finally { await f.close(); }
 });
 
+test('the deletion settings default to absent, round-trip, are preserved when omitted and cleared by their defaults (JFSHD-114)', async () => {
+  const f = await fixture();
+  try {
+    const post = (payload: any) => f.app.inject({ method: 'POST', url: '/api/integrations', headers: admin, payload });
+    const base = { id: 'delete-rule', jiraProjectKey: 'TEST', jiraIssueType: 'Task', ...addConnections(f.db) };
+    const settings = () => {
+      const { onRemoteDelete, remoteDeleteClose, onCommentDelete } = f.db.getIntegration(base.id)!;
+      return [onRemoteDelete, remoteDeleteClose, onCommentDelete];
+    };
+    assert.equal((await post(base)).statusCode, 200);
+    assert.deepEqual(settings(), [undefined, undefined, undefined]);
+    // A rule saved before these settings and saved again with the defaults the editor shows is not changed.
+    assert.equal((await post({ ...base, onRemoteDelete: 'MARK_MISSING', onCommentDelete: 'IGNORE', remoteDeleteClose: { jiraStatus: 'Done' } })).statusCode, 200);
+    assert.deepEqual(settings(), [undefined, undefined, undefined]);
+    assert.equal(f.db.currentRuleVersion(base.id), 1);
+
+    const remoteDeleteClose = { jiraStatus: 'Done', freshStatus: 5, addNote: true };
+    const saved = await post({ ...base, onRemoteDelete: 'CLOSE_COUNTERPART', remoteDeleteClose: { ...remoteDeleteClose, freshStatus: '5' }, onCommentDelete: 'MARK_DELETED' });
+    assert.equal(saved.statusCode, 200, saved.body);
+    assert.deepEqual(settings(), ['CLOSE_COUNTERPART', remoteDeleteClose, 'MARK_DELETED']);
+    assert.equal((await post(base)).statusCode, 200);
+    assert.deepEqual(settings(), ['CLOSE_COUNTERPART', remoteDeleteClose, 'MARK_DELETED']);
+    assert.equal((await post({ ...base, remoteDeleteClose: { ...remoteDeleteClose, addNote: false } })).statusCode, 200);
+    assert.deepEqual(settings()[1], { jiraStatus: 'Done', freshStatus: 5 });
+
+    assert.equal((await post({ ...base, onRemoteDelete: 'ADD_INTERNAL_NOTE' })).statusCode, 200);
+    assert.deepEqual(settings(), ['ADD_INTERNAL_NOTE', undefined, 'MARK_DELETED']);
+    assert.equal((await post({ ...base, onRemoteDelete: 'MARK_MISSING', onCommentDelete: 'IGNORE' })).statusCode, 200);
+    assert.deepEqual(settings(), [undefined, undefined, undefined]);
+  } finally { await f.close(); }
+});
+
+test('the deletion settings reject unknown values and a close without the status of a side the rule can close (JFSHD-114)', async () => {
+  const f = await fixture();
+  try {
+    const connections = addConnections(f.db);
+    const post = (payload: any) => f.app.inject({ method: 'POST', url: '/api/integrations', headers: admin, payload: { jiraProjectKey: 'TEST', jiraIssueType: 'Task', ...connections, ...payload } });
+    for (const body of [{ onRemoteDelete: 'DELETE' }, { onCommentDelete: 'DELETE' }, { onRemoteDelete: 'CLOSE_COUNTERPART', remoteDeleteClose: { jiraStatus: ' ', freshStatus: 5 } },
+      { onRemoteDelete: 'CLOSE_COUNTERPART', remoteDeleteClose: { jiraStatus: 'Done', freshStatus: 0 } }]) {
+      assert.equal((await post(body)).statusCode, 400, JSON.stringify(body));
+    }
+    const close = (direction: string, remoteDeleteClose?: object, enabled = true) => post({ direction, enabled, onRemoteDelete: 'CLOSE_COUNTERPART', remoteDeleteClose });
+    for (const [direction, remoteDeleteClose, error] of [
+      ['BIDIRECTIONAL', { jiraStatus: 'Done' }, /Freshworks status/], ['BIDIRECTIONAL', { freshStatus: 5 }, /Jira status/],
+      ['JIRA_TO_FRESH', { jiraStatus: 'Done' }, /Freshworks status/], ['FRESH_TO_JIRA', { freshStatus: 5 }, /Jira status/], ['BIDIRECTIONAL', undefined, /status/]
+    ] as const) {
+      for (const enabled of [true, false]) {
+        const response = await close(direction, remoteDeleteClose, enabled);
+        assert.equal(response.statusCode, 400, `${direction} ${JSON.stringify(remoteDeleteClose)} ${enabled}`);
+        assert.match(response.json().error, error);
+      }
+    }
+    assert.equal(f.db.getAllIntegrations().length, 0);
+    assert.equal((await close('JIRA_TO_FRESH', { freshStatus: 5 })).statusCode, 200);
+    assert.equal((await close('FRESH_TO_JIRA', { jiraStatus: 'Done' })).statusCode, 200);
+  } finally { await f.close(); }
+});
+
 test('freshResolveFields and freshBypassMandatoryOnResolve are stored, returned and preserved when omitted', async () => {
   const f = await fixture();
   try {

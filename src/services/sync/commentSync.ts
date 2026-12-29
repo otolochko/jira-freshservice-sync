@@ -1,5 +1,5 @@
 import crypto from 'node:crypto';
-import type { AppDatabase } from '../../db/database.js';
+import type { AppDatabase, CommentSource } from '../../db/database.js';
 import type { JiraClient } from '../jira/jiraClient.js';
 import type { FreshClient } from '../freshservice/freshClient.js';
 import { adfToHtml, adfToText, htmlToAdf, textToAdf } from '../jira/adfHelper.js';
@@ -22,6 +22,8 @@ import { traceDetail } from './handlerSteps.js';
 const FRESH_NOTE_UPLOAD_RELEASE_MS = 5 * 60_000;
 /** Statuses with which Freshworks definitively rejects a note with files; an image it rejects stays a text placeholder. */
 const FRESH_NOTE_UPLOAD_REJECTIONS = [400, 413, 422];
+/** What the copy of a deleted comment says (`onCommentDelete`). */
+const DELETED_COMMENT_TEXT = '[Original comment deleted]';
 
 /** Content hash of a Jira comment as kept in `synced_comments`: MD5 of its plain text. */
 export function jiraCommentHash(comment: { body?: unknown }): string {
@@ -324,7 +326,7 @@ export async function syncJiraCommentsToFresh(
         if (!note?.attachments && attachments.length) note = (await freshClient.getConversations(freshTicketId)).find(item => Number(item.id) === Number(note.id)) ?? note;
         if (attachments.length && !note?.id) throw new Error('Delivered Freshworks comment has no recoverable note identity');
         // Store the target identity before the follow-up edit. NULL/false completion is replayable.
-        db.recordSyncedComment(syncLinkId, comment.id, note?.id ? Number(note.id) : null, contentHash, isInternal);
+        db.recordSyncedComment(syncLinkId, comment.id, note?.id ? Number(note.id) : null, contentHash, isInternal, 'JIRA');
         // Also a text-only note recovered after a crash: this run sent no files and the note lists none. NULL stays.
         if (missing.length && (textOnly || (!files.length && Array.isArray(note?.attachments) && !note.attachments.length))) {
           textFirst.add(String(comment.id));
@@ -370,6 +372,19 @@ export async function syncJiraCommentsToFresh(
       pass?.item('failed', detailOf(() => ({ msg: `Jira comment ${comment.id}: delivery failed: ${(error as Error)?.message}` })));
     }
   }
+  await markDeletedComments({ db, integration, syncLinkId, source: 'JIRA', listed: comments, jiraKey, freshTicketId, triggerSource, failures, pass,
+    findDeleted: async ids => {
+      // Jira answers 404 for a comment the account may not see, too; only the history of the issue tells a deletion. One that
+      // was settled before counts no more, and with fewer deletions than comments left nobody knows which one is hidden.
+      const deletions = await jiraClient.countDeletedComments(jiraKey) - db.countForgottenComments(syncLinkId, 'JIRA');
+      if (deletions <= 0) return { deleted: [], unclear: ids };
+      const gone: string[] = [];
+      for (const id of ids) if (await jiraClient.getComment(jiraKey, id) === null) gone.push(id);
+      return gone.length <= deletions ? { deleted: gone, unclear: [] } : { deleted: [], unclear: gone };
+    },
+    copyText: async id => { const note = (await freshClient.getConversations(freshTicketId)).find(item => String(item.id) === id); return note && String(note.body || note.body_text || ''); },
+    replace: (id, marker) => freshClient.updateNote(Number(id), `${DELETED_COMMENT_TEXT}${marker === null ? '' : `<br/><br/>${escapeHtml(marker)}`}`)
+  });
   pass?.end({ serviceAccountId: jiraConfig?.serviceAccountId ? 'configured' : 'not configured' },
     jiraConfig?.serviceAccountId ? undefined : 'no service account id is configured: own copies are recognised only by their markers (the usual cause of a copy-back)');
   throwSideEffectFailures(failures);
@@ -409,7 +424,8 @@ export async function syncFreshConversationsToJira(
       const newHash = freshNoteHash(conv);
 
       if (syncedRow) {
-        // Edits only: the hash basis is the plain text stored at creation. Deletes and visibility changes are not propagated.
+        // Edits only: the hash basis is the plain text stored at creation. Visibility changes are not propagated; a deleted
+        // note is handled after this loop (markDeletedComments).
         if (newHash === syncedRow.contentHash) { pass?.item('already copied'); continue; }
         // Seen without a copy (a manual link's existing note, or a delivery whose Jira id was not returned): nothing to edit.
         if (!syncedRow.jiraCommentId) {
@@ -456,7 +472,7 @@ export async function syncFreshConversationsToJira(
         prepare: async () => { requireMarkerlessTargetBot(db, integration, 'JIRA'); },
         create: () => jiraClient.addComment(jiraKey, formattedComment, isPrivate)
       });
-      db.recordSyncedComment(syncLinkId, createdComment?.id || null, conv.id, newHash, isPrivate);
+      db.recordSyncedComment(syncLinkId, createdComment?.id || null, conv.id, newHash, isPrivate, 'FRESH');
       db.addLog({ id: crypto.randomUUID(), integrationId: integration.id, jiraKey, freshId: freshTicketId,
         action: 'SYNC_COMMENTS', status: 'SUCCESS', triggerSource,
         message: `Synced Freshworks conversation ${conv.id} to Jira ${jiraKey}` });
@@ -467,9 +483,87 @@ export async function syncFreshConversationsToJira(
       pass?.item('failed', detailOf(() => ({ msg: `Freshworks conversation ${conv.id}: delivery failed: ${(error as Error)?.message}` })));
     }
   }
+  await markDeletedComments({ db, integration, syncLinkId, source: 'FRESH', listed: conversations, jiraKey, freshTicketId, triggerSource, failures, pass,
+    findDeleted: async ids => {
+      // Freshworks has no read of one conversation. The list is read again: a note deleted while its pages were read moves
+      // another one across a page boundary, out of the first list.
+      const again = new Set((await freshClient.getConversations(freshTicketId)).map(item => String(item.id)));
+      return { deleted: ids.filter(id => !again.has(id)), unclear: [] };
+    },
+    copyText: async id => { const comment = await jiraClient.getComment(jiraKey, id); return comment ? adfToText(comment.body) : undefined; },
+    replace: (id, marker) => jiraClient.updateComment(jiraKey, id, textToAdf(marker === null ? DELETED_COMMENT_TEXT : `${DELETED_COMMENT_TEXT}\n\n${marker}`))
+  });
   pass?.end({ serviceAgentId: freshConfig?.serviceAgentId ? 'configured' : 'not configured' },
     freshConfig?.serviceAgentId ? undefined : 'no service agent id is configured: own copies are recognised only by their markers (the usual cause of a copy-back)');
   throwSideEffectFailures(failures);
+}
+
+/**
+ * With `onCommentDelete: MARK_DELETED`, replaces the text of each copy whose original was deleted (Project Pitfalls §56).
+ * `listed` is every comment of the source record; `findDeleted` takes a second look at the ones that are missing from it.
+ * Only a copy is written, never an original: the ledger names the side a comment was written on, and a row from before it
+ * did needs our marker of that original in the copy. The copy keeps its visibility and its files, and is written once: the
+ * row then forgets the original.
+ */
+async function markDeletedComments(options: {
+  db: AppDatabase; integration: IntegrationRule; syncLinkId: string; source: CommentSource; listed: Array<{ id?: unknown }>;
+  jiraKey: string; freshTicketId: number; triggerSource: SyncLog['triggerSource']; failures: unknown[]; pass: TracePass | undefined;
+  /** Of the missing comments, the ones that were deleted, and the ones that may only be hidden from the account. */
+  findDeleted: (sourceIds: string[]) => Promise<{ deleted: string[]; unclear: string[] }>;
+  /** The text of a copy; undefined when it was not found. */
+  copyText: (copyId: string) => Promise<string | undefined>;
+  /** `marker` is null on a rule without technical signatures. */
+  replace: (copyId: string, marker: string | null) => Promise<unknown>;
+}): Promise<void> {
+  const { db, integration, syncLinkId, source, pass, failures } = options;
+  if (integration.onCommentDelete !== 'MARK_DELETED') return;
+  const listed = new Set(options.listed.map(item => String(item.id)));
+  // Like an edit: not while the rule leaves comments of this visibility alone.
+  const missing = db.listCommentCopies(syncLinkId, source).filter(row => !listed.has(row.sourceId) &&
+    (row.targetPrivate === null || commentVisibilityBlock(row.targetPrivate, integration) === null));
+  if (!missing.length) return;
+  const log = (status: 'SUCCESS' | 'SKIPPED', message: string) => db.addLog({ id: crypto.randomUUID(), integrationId: integration.id,
+    jiraKey: options.jiraKey, freshId: options.freshTicketId, action: 'SYNC_COMMENTS', status, triggerSource: options.triggerSource, message });
+  let found: Awaited<ReturnType<typeof options.findDeleted>>;
+  try { found = await options.findDeleted(missing.map(row => row.sourceId)); }
+  catch (error) { return itemFailure(db, failures, error, 'SYNC_COMMENTS', syncLinkId, missing[0].sourceId); }
+  for (const row of missing) {
+    const [original, copy] = source === 'JIRA' ? [`Jira comment ${row.sourceId}`, `Freshworks note ${row.copyId}`] : [`Freshworks note ${row.sourceId}`, `Jira comment ${row.copyId}`];
+    if (found.unclear.includes(row.sourceId)) {
+      const message = `${original} is no longer visible to the sync account, but its deletion is not certain; its copy, ${copy}, is left as it is`;
+      if (row.known && !db.hasLogMessage(integration.id, options.jiraKey, message)) log('SKIPPED', message);
+      pass?.item('hidden or deleted, copy left', detailOf(() => ({ msg: message })));
+      continue;
+    }
+    if (!found.deleted.includes(row.sourceId)) { pass?.item('missing from the list, but it exists'); continue; }
+    try {
+      if (!row.known) {
+        const text = await options.copyText(row.copyId);
+        if (!text?.includes(InlineImageService.createCommentMarker(source, integration.id, syncLinkId, row.sourceId))) {
+          // The copy was deleted and this is the original, or nothing tells (it was not even listed). Never written, and not looked at again from either
+          // side: naming the other side would be a guess that later overwrites an original.
+          db.markCommentSourceUnknown(row.id);
+          pass?.item('deleted, but not known as the original', detailOf(() => ({ msg: `${original} was deleted; nothing shows that ${copy} is its copy, so it is left as it is` })));
+          continue;
+        }
+      }
+      let copyGone = false;
+      try {
+        // Not the marker of a copy: a comment that becomes visible again is delivered anew, not taken for this text.
+        await options.replace(row.copyId, integration.technicalSignaturesEnabled === false ? null
+          : InlineImageService.createSideEffectMarker('COMMENT_DELETED', integration.id, syncLinkId, row.sourceId));
+      } catch (error: any) {
+        if (error?.response?.status !== 404) throw error;
+        copyGone = true;
+      }
+      db.forgetDeletedComment(syncLinkId, row, source);
+      if (!copyGone) log('SUCCESS', `${original} was deleted; its copy, ${copy}, now says so`);
+      pass?.item(copyGone ? 'deleted on both sides' : 'deleted, copy marked', detailOf(() => ({ msg: `${original} was deleted; ${copy} ${copyGone ? 'no longer exists either' : `now says "${DELETED_COMMENT_TEXT}"`}` })));
+    } catch (error) {
+      itemFailure(db, failures, error, 'SYNC_COMMENTS', syncLinkId, row.sourceId);
+      pass?.item('failed', detailOf(() => ({ msg: `${original} was deleted, but ${copy} could not be marked: ${(error as Error)?.message}` })));
+    }
+  }
 }
 
 /** Why a pass leaves a comment alone; the pass names it in its trace and the predicates below are `=== null` of it. */

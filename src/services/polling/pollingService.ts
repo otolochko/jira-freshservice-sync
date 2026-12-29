@@ -6,6 +6,7 @@ import type { IntegrationClients } from '../sync/handlerContext.js';
 import { isWithinSchedule } from '../sync/scheduleHelper.js';
 import { freshRoutingMismatch, matchesFreshNewItem } from '../sync/freshRouting.js';
 import { isClosedLink } from '../sync/linkSnapshots.js';
+import { hasDeletionPolicy } from '../sync/remoteDeletion.js';
 import { classifySyncError, type ErrorClassification } from '../queue/errorClassifier.js';
 import { MAX_RATE_LIMIT_PAUSE_SEC, RateLimitPause, applyRateLimit, rateLimitedConnections } from '../queue/rateLimitPause.js';
 import type { FreshTicket, IntegrationRule, PollingState } from '../../types/index.js';
@@ -465,9 +466,15 @@ export class PollingService {
               }
               if ((sweepActive || sweepClosed) && !partialCursor) {
                 const pendingEffects = this.db.getLinkIdsWithSideEffectIntents(rule.id);
+                const allLinks = this.db.getSyncLinksByIntegration(rule.id);
                 // A pair whose remote record was not found is left to discovery and manual sync.
-                const links = this.db.getSyncLinksByIntegration(rule.id).filter(link => !link.metadata?.missingRemote &&
+                const links = allLinks.filter(link => !link.metadata?.missingRemote &&
                   (isClosedLink(link, pendingEffects.has(link.id), rule.freshClosedStatuses) ? sweepClosed : sweepActive));
+                // Only its deletion policy is: one that did not finish (the rule was off, the job failed), and one that found both
+                // records, since no other job of the sweep would notice a later deletion.
+                if (hasDeletionPolicy(rule)) {
+                  for (const link of allLinks) if (['PENDING', 'FOUND'].includes(link.metadata?.missingRemote?.policy ?? '')) this.db.enqueueRemoteDeletion(link, now);
+                }
                 const swept = { inserted: 0, coalesced: 0, raised: 0 };
                 for (let offset = 0; offset < links.length; offset += 250) {
                   const queued = this.db.enqueuePollingEntities(rule.id, direction, links.slice(offset, offset + 250)

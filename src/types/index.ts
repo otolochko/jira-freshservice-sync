@@ -192,6 +192,18 @@ export interface TriggerFiltersConfig {
   freshFilters?: TriggerFiltersListOrScope;
 }
 
+export type RemoteDeletePolicy = 'MARK_MISSING' | 'ADD_INTERNAL_NOTE' | 'CLOSE_COUNTERPART';
+
+/** Where CLOSE_COUNTERPART moves the survivor; the status is required for each side the rule can close. */
+export interface RemoteDeleteClose {
+  /** Jira status for the issue of a deleted ticket. */
+  jiraStatus?: string;
+  /** Freshworks status code for the ticket of a deleted issue. */
+  freshStatus?: number;
+  /** Add the internal note of ADD_INTERNAL_NOTE before closing. */
+  addNote?: boolean;
+}
+
 export interface IntegrationRule {
   id: string;
   name: string;
@@ -247,6 +259,17 @@ export interface IntegrationRule {
 
   /** Custom Freshworks status codes the linked sweep counts as closed, besides Resolved (4) and Closed (5). */
   freshClosedStatuses?: number[];
+
+  /**
+   * What happens to the surviving record when the other one of a pair was deleted, in a direction the rule syncs
+   * (JFSHD-114). MARK_MISSING (default): the pair is only marked and left out of sweeps. ADD_INTERNAL_NOTE: one
+   * internal note as well. CLOSE_COUNTERPART: the survivor is moved to the status of `remoteDeleteClose` as well.
+   */
+  onRemoteDelete?: RemoteDeletePolicy;
+  /** Settings of CLOSE_COUNTERPART. */
+  remoteDeleteClose?: RemoteDeleteClose;
+  /** What happens to the copy of a comment or note that was deleted. IGNORE (default): it stays. MARK_DELETED: its text becomes a placeholder. */
+  onCommentDelete?: 'IGNORE' | 'MARK_DELETED';
 
   /** Titles of records this rule creates; absent means the source title is copied unchanged. */
   titleTemplates?: TitleTemplates;
@@ -410,7 +433,19 @@ export interface SyncLinkMetadata {
   /** The creation marker is still in the description of this target and is removed on the next run. */
   pendingMarkerCleanup?: { target: 'JIRA' | 'FRESH'; marker: string };
   /** A provider answered 404 for this pair; periodic sweeps skip it until a job completes while both records can be read again. */
-  missingRemote?: { since: string; error: string };
+  missingRemote?: MissingRemote;
+}
+
+/**
+ * The "record not found" mark of a pair. `policy`: the rule's `onRemoteDelete` still has to run on this deletion (PENDING),
+ * found both records after all and keeps watching the pair (FOUND), or ran (DONE, never again for the same mark); absent
+ * for a mark set while the rule only marks pairs. `notBefore`: when a PENDING policy may act, whichever job runs it.
+ */
+export interface MissingRemote {
+  since: string;
+  error: string;
+  policy?: 'PENDING' | 'FOUND' | 'DONE';
+  notBefore?: string;
 }
 
 /** One unfinished step recorded in link metadata; carries no markers or hashes. */
@@ -766,7 +801,7 @@ export interface TraceStoreStatus {
 
 export interface QueueJob {
   id: string;
-  type: 'POLL_SYNC' | 'MANUAL_SYNC' | 'RESYNC_LINK';
+  type: 'POLL_SYNC' | 'MANUAL_SYNC' | 'RESYNC_LINK' | 'REMOTE_DELETION';
   payload: any;
   status: 'PENDING' | 'PROCESSING' | 'COMPLETED' | 'FAILED';
   attempts: number;
@@ -864,6 +899,9 @@ export interface ResyncLinkJobPayload {
   freshTicketId: number;
   direction?: 'JIRA_TO_FRESH' | 'FRESH_TO_JIRA';
 }
+
+/** Payload of a REMOTE_DELETION job: checks a pair marked as missing a record again and applies the rule's `onRemoteDelete`. */
+export type RemoteDeletionJobPayload = Omit<ResyncLinkJobPayload, 'direction'>;
 
 /**
  * A record an operator unlinked and asked not to be re-created by its rule. Scoped to one integration;

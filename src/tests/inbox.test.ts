@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { AppDatabase, pollJobKey, resyncJobKey } from '../db/database.js';
+import { AppDatabase, deletionJobKey, pollJobKey, resyncJobKey } from '../db/database.js';
 import { BackupService } from '../db/backup.js';
 import { setMaintenancePaused } from '../db/maintenance.js';
 import { buildHealthReport } from '../services/health/healthReport.js';
@@ -309,6 +309,7 @@ test('a failed job counts once: under its pair or intent, otherwise as a standal
   addLink(db, 'missing', 'SD-1', 1, { missingRemote: { since: iso(-10), error: 'HTTP 404' } });
   addJob(db, { id: 'poll', key: pollJobKey('r1', 'JIRA_TO_FRESH', 'SD-1'), payload: { integrationId: 'r1', direction: 'JIRA_TO_FRESH', jiraKey: 'SD-1' }, ageSec: 30 });
   addJob(db, { id: 'resync', type: 'RESYNC_LINK', key: resyncJobKey('r1', 'missing'), payload: { integrationId: 'r1', linkId: 'missing', jiraKey: 'SD-1', freshTicketId: 1 }, ageSec: 20 });
+  addJob(db, { id: 'policy', type: 'REMOTE_DELETION', key: deletionJobKey('r1', 'missing'), payload: { integrationId: 'r1', linkId: 'missing', jiraKey: 'SD-1', freshTicketId: 1 }, ageSec: 15 });
   // A manual push has no dedup key, so it is a standalone job even when it names the pair.
   addJob(db, { id: 'manual', type: 'MANUAL_SYNC', payload: { integrationId: 'r1', jiraKey: 'SD-1' }, ageSec: 10 });
   addIntent(db, 'JIRA_TO_FRESH', 'SD-2', 60);
@@ -320,11 +321,11 @@ test('a failed job counts once: under its pair or intent, otherwise as a standal
   const { report, summary, details } = evaluate(db);
   assert.deepEqual(details.counts, { system: 0, rules: 0, metadata: 0, polling: 0, intents: 1, links: 1, jobs: 2 });
   assert.deepEqual(summary.counts, details.counts);
-  assert.equal(details.items.links[0]!.failedJobs, 2);
-  assert.deepEqual(details.items.links[0]!.jobs.map(job => job.id), ['resync', 'poll']);
+  assert.equal(details.items.links[0]!.failedJobs, 3);
+  assert.deepEqual(details.items.links[0]!.jobs.map(job => job.id), ['policy', 'resync', 'poll']);
   assert.deepEqual(details.items.intents[0]!.jobs.map(job => job.id), ['search']);
   assert.deepEqual(details.items.jobs.map(job => job.id), ['manual', 'active-job']);
-  assert.equal(report.queue.failed, 5);
+  assert.equal(report.queue.failed, 6);
   assertCountedOnce(details, report.queue.failed);
   db.close();
 });
@@ -362,6 +363,7 @@ test('retry is offered only for scheduled sync jobs of an existing rule whose pa
   addLink(db, 'missing', 'SD-2', 2, { missingRemote: { since: iso(-10), error: 'HTTP 404' } });
   poll('missing-job', 'FRESH_TO_JIRA', 2);
   addJob(db, { id: 'resync-job', type: 'RESYNC_LINK', key: resyncJobKey('r1', 'missing'), payload: { integrationId: 'r1', linkId: 'missing' } });
+  addJob(db, { id: 'policy-job', type: 'REMOTE_DELETION', key: deletionJobKey('r1', 'missing'), payload: { integrationId: 'r1', linkId: 'missing' } });
   addJob(db, { id: 'manual-job', type: 'MANUAL_SYNC', payload: { integrationId: 'r1', freshTicketId: 2 } });
   addLink(db, 'reserved', 'SD-3', 3);
   reserve(db, 'k', 'reserved', STUCK_SEC + 1);
@@ -379,6 +381,7 @@ test('retry is offered only for scheduled sync jobs of an existing rule whose pa
     'review-job': [false, 'Resume the pair instead; a retry fails while it needs review'],
     'missing-job': [false, 'Push, retire or unlink the pair instead; a retry fails while a record is missing'],
     'resync-job': [false, 'A resync is not replayed from the Inbox; the next sweep or a new resync runs the pair again'],
+    'policy-job': [false, 'The deletion policy is not replayed from the Inbox; the next linked check runs it again, or retry the job on the Queue page'],
     'manual-job': [false, 'A manual push is not replayed from the Inbox; push the pair again from its row'],
     'reserved-job': [true, null],
     'intent-job': [true, null],
@@ -456,6 +459,10 @@ test('the dedup key helpers match the keys the queue writes', () => {
   raw(db).prepare('DELETE FROM queue_jobs').run();
   db.enqueueLinkSync('r1', link, 'JIRA_TO_FRESH');
   assert.deepEqual(keys(), [resyncJobKey('r1', 'l1')]);
+  raw(db).prepare('DELETE FROM queue_jobs').run();
+  db.enqueueRemoteDeletion(link, new Date());
+  db.enqueueRemoteDeletion(link, new Date());
+  assert.deepEqual(keys(), [deletionJobKey('r1', 'l1')], 'one waiting job per pair');
   db.close();
 });
 

@@ -57,6 +57,7 @@ const richRules = [
     jiraTransitionFields: [{ jiraStatus: 'Completed', field: 'resolution', value: 'As Design' }],
     jiraTransitionPaths: [{ jiraStatus: 'Done', via: ['In Progress', 'In Review'] }],
     freshClosedStatuses: [6, 9000],
+    onRemoteDelete: 'CLOSE_COUNTERPART', remoteDeleteClose: { jiraStatus: 'Closed', freshStatus: 5, addNote: true }, onCommentDelete: 'MARK_DELETED',
     titleTemplates: { freshSubject: '[{{jiraKey}}] {{summary}}', jiraSummary: '[FS-#{{freshId}}] {{subject}}' },
     commentHeaderTemplates: { freshNote: '{{author}} ({{timestamp}}):', jiraComment: false },
     labelTagFilter: { mode: 'ALLOW', patterns: ['sync-*'] }
@@ -90,7 +91,7 @@ test('export then import into a fresh database round-trips rules as new disabled
     assert.deepEqual(exported.freshResolveFields, richRules[0].freshResolveFields);
     assert.equal(exported.freshBypassMandatoryOnResolve, true);
     assert.equal(exported.freshWorkspaceId, 3);
-    for (const key of ['jiraTransitionFields', 'jiraTransitionPaths', 'freshClosedStatuses', 'titleTemplates', 'commentHeaderTemplates', 'labelTagFilter'] as const) assert.deepEqual(exported[key], richRules[0][key], key);
+    for (const key of ['jiraTransitionFields', 'jiraTransitionPaths', 'freshClosedStatuses', 'titleTemplates', 'commentHeaderTemplates', 'labelTagFilter', 'onRemoteDelete', 'remoteDeleteClose', 'onCommentDelete'] as const) assert.deepEqual(exported[key], richRules[0][key], key);
     assert.deepEqual(Object.keys(file).slice(0, 3), ['format', 'version', 'exportedAt']);
     const imported = await importPost(b, file);
     assert.equal(imported.statusCode, 200, imported.body);
@@ -104,7 +105,7 @@ test('export then import into a fresh database round-trips rules as new disabled
         assert.deepEqual(copy.freshResolveFields, richRules[0].freshResolveFields);
         assert.equal(copy.freshBypassMandatoryOnResolve, true);
         assert.equal(copy.freshWorkspaceId, 3);
-        for (const key of ['jiraTransitionFields', 'jiraTransitionPaths', 'freshClosedStatuses', 'titleTemplates', 'commentHeaderTemplates', 'labelTagFilter'] as const) assert.deepEqual(copy[key], richRules[0][key], key);
+        for (const key of ['jiraTransitionFields', 'jiraTransitionPaths', 'freshClosedStatuses', 'titleTemplates', 'commentHeaderTemplates', 'labelTagFilter', 'onRemoteDelete', 'remoteDeleteClose', 'onCommentDelete'] as const) assert.deepEqual(copy[key], richRules[0][key], key);
       }
       assert.equal(copy.enabled, false);
       // Connections belong to an instance: an imported rule starts unassigned.

@@ -160,6 +160,8 @@ export async function handleFreshEvent(ctx: SyncHandlerContext, event: FreshSync
     fetchedTicket = true;
   }
   const existingLink = ctx.db.getSyncLinkByFreshId(freshConnectionId, ticketId);
+  // Freshworks still answers for a ticket in the trash. The pair has lost it like one that answers 404 (Project Pitfalls §14).
+  if (existingLink && ticket.deleted === true) throw Object.assign(new Error(`Freshworks ticket #${ticketId} is in the trash`), { status: 404 });
   traceFreshSource(ticket, fetchedTicket, ruleMappingsForTrace(ctx, event.integrationId, existingLink?.integrationId));
   const lockKey = existingLink ? `link:${existingLink.id}` : `fresh:${freshConnectionId}:${ticketId}`;
   acquireRecordLocks(ctx, [lockKey], readMark);

@@ -1,5 +1,6 @@
 import type { ApiClient } from '../../apiClient.js';
 import type { App } from '../../app.js';
+import type { RemoteDeleteClose } from '../../../types/index.js';
 import { normalizeRuleTags } from '../../../services/config/ruleOrganization.js';
 import { schedulePayload } from './schedule.js';
 import type { WizardForm } from './types.js';
@@ -11,7 +12,8 @@ const WIZARD_SECTIONS: Array<[label: string, keys: string[]]> = [
     'workingOnWeekends', 'workingHoursFrom', 'workingHoursTo', 'scheduleTimezone', 'workingDays', 'holidayDates', 'organization']],
   ['Features & subtasks', ['syncComments', 'syncInternalNotes', 'syncAttachments', 'syncInlineImages', 'syncOnlyPublicAttachments',
     'pairingCommentEnabled', 'technicalSignaturesEnabled', 'jiraUnflaggedCommentVisibility', 'jiraCustomFieldForTicketId',
-    'freshCustomFieldForIssueKey', 'issueLinking', 'userSync', 'subtaskSync', 'titleTemplates', 'commentHeaderTemplates', 'labelTagFilter']],
+    'freshCustomFieldForIssueKey', 'issueLinking', 'userSync', 'subtaskSync', 'titleTemplates', 'commentHeaderTemplates', 'labelTagFilter',
+    'onRemoteDelete', 'remoteDeleteClose', 'onCommentDelete']],
   ['Trigger filters', ['triggerFilters', 'filterJiraJql']],
   ['Status matrix', ['statusMappings', 'freshResolveFields', 'freshBypassMandatoryOnResolve', 'jiraTransitionFields', 'jiraTransitionPaths',
     'freshClosedStatuses']],
@@ -97,6 +99,17 @@ function labelTagFilterPayload(filter: WizardForm['labelTagFilter']): { mode: 'A
   return { mode: filter.mode, patterns };
 }
 
+/** The targets of CLOSE_COUNTERPART as the save sends them: only those of a side the direction can close, the code as a number. */
+function remoteDeleteClosePayload(form: WizardForm): RemoteDeleteClose {
+  const jiraStatus = String(form.remoteDeleteClose?.jiraStatus ?? '').trim();
+  const freshStatus = String(form.remoteDeleteClose?.freshStatus ?? '');
+  return {
+    ...(jiraStatus && form.direction !== 'JIRA_TO_FRESH' ? { jiraStatus } : {}),
+    ...(freshStatus && form.direction !== 'FRESH_TO_JIRA' ? { freshStatus: Number(freshStatus) } : {}),
+    addNote: !!form.remoteDeleteClose?.addNote
+  };
+}
+
 /** The error body of a rejected save or draft preview (400 `Invalid request body` carries the details). */
 interface WizardRequestError {
   error?: string;
@@ -111,7 +124,7 @@ export function wizardSavePart(api: ApiClient) {
      * direction left out, trigger filters trimmed, unset connections null, the config slug trimmed (null when blank,
      * which removes it), empty resolve-field, transition-field and transition-path rows dropped (a partly filled row is
      * sent, so the server names what is missing), blank intermediate statuses removed, the closed status codes as
-     * sorted, distinct numbers, `userSync` cleaned up by `userSyncPayload`, the title templates, comment headers and
+     * sorted, distinct numbers, `remoteDeleteClose` sent only with CLOSE_COUNTERPART, `userSync` cleaned up by `userSyncPayload`, the title templates, comment headers and
      * labels <-> tags filter normalised (null when unset, since an absent key keeps the stored value), and the operating
      * schedule as `schedulePayload` sends it (working days with `workingOnWeekends` derived from them). On a Freshdesk
      * connection, which has no ticket tasks, departments or workspaces, sub-task sync and the bypass of mandatory fields on resolve are sent off and the department and workspace unset; on
@@ -139,6 +152,7 @@ export function wizardSavePart(api: ApiClient) {
           .filter(row => filled(row.jiraStatus) || (row.via || []).some(filled))
           .map(row => ({ ...row, via: (row.via || []).filter(filled) })),
         freshClosedStatuses: [...new Set((this.wizardForm.freshClosedStatuses || []).map(Number))].sort((a, b) => a - b),
+        remoteDeleteClose: this.wizardForm.onRemoteDelete === 'CLOSE_COUNTERPART' ? remoteDeleteClosePayload(this.wizardForm) : undefined,
         ...(this.wizardForm.userSync ? { userSync: this.userSyncPayload() } : {}),
         ...(this.wizardForm.titleTemplates ? { titleTemplates: titleTemplatesPayload(this.wizardForm.titleTemplates) } : {}),
         ...(this.wizardForm.commentHeaderTemplates ? { commentHeaderTemplates: commentHeadersPayload(this.wizardForm.commentHeaderTemplates) } : {}),
@@ -244,7 +258,7 @@ export function wizardSavePart(api: ApiClient) {
       else if (/statusMappings|freshResolveFields|jiraTransitionFields|jiraTransitionPaths|freshClosedStatuses/.test(fullMessage)) this.wizardTab = 'statuses';
       else if (/priorityMappings/.test(fullMessage)) this.wizardTab = 'priorities';
       else if (/fieldMappings/.test(fullMessage)) this.wizardTab = 'fields';
-      else if (/userSync|issueLinking|subtaskSync|jiraCustomFieldForTicketId|freshCustomFieldForIssueKey|titleTemplates|commentHeaderTemplates|labelTagFilter/.test(fullMessage)) this.wizardTab = 'features';
+      else if (/userSync|issueLinking|subtaskSync|jiraCustomFieldForTicketId|freshCustomFieldForIssueKey|titleTemplates|commentHeaderTemplates|labelTagFilter|onRemoteDelete|remoteDeleteClose|onCommentDelete|Closing the other record needs/.test(fullMessage)) this.wizardTab = 'features';
       return fullMessage;
     },
 
@@ -276,6 +290,17 @@ export function wizardSavePart(api: ApiClient) {
         this.notify(filterProblem, 'error');
         this.wizardTab = 'filters';
         return;
+      }
+
+      if (this.wizardForm.onRemoteDelete === 'CLOSE_COUNTERPART') {
+        const { direction, remoteDeleteClose: close } = this.wizardForm;
+        const problem = direction !== 'FRESH_TO_JIRA' && !close?.freshStatus ? 'Choose the Freshworks status for the ticket of a deleted Jira issue'
+          : direction !== 'JIRA_TO_FRESH' && !close?.jiraStatus?.trim() ? 'Choose the Jira status for the issue of a deleted ticket' : '';
+        if (problem) {
+          this.notify(problem, 'error');
+          this.wizardTab = 'features';
+          return;
+        }
       }
 
       // The editor is closed below only if it still shows this form when the answer arrives.

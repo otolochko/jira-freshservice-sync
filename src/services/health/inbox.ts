@@ -1,4 +1,4 @@
-import { pollJobKey, resyncJobKey } from '../../db/database.js';
+import { deletionJobKey, pollJobKey, resyncJobKey } from '../../db/database.js';
 import type { AppDatabase, FailedJobGroupRow, FailedJobRow } from '../../db/database.js';
 import type {
   ErrorCategory, HealthReport, InboxDetails, InboxGroup, InboxJob, InboxJobGroup, InboxJobGroupPage, InboxJobGroups, InboxPollingItem, InboxSummary,
@@ -60,6 +60,7 @@ const sqliteTime = (ms: number): string => new Date(ms).toISOString().slice(0, 1
 function retryNote(job: FailedJobRow, ruleExists: boolean, invalidRule: boolean, owner: LinkState | null): string | null {
   if (job.type === 'MANUAL_SYNC') return 'A manual push is not replayed from the Inbox; push the pair again from its row';
   if (job.type === 'RESYNC_LINK') return 'A resync is not replayed from the Inbox; the next sweep or a new resync runs the pair again';
+  if (job.type === 'REMOTE_DELETION') return 'The deletion policy is not replayed from the Inbox; the next linked check runs it again, or retry the job on the Queue page';
   if (job.type !== 'POLL_SYNC') return 'Only scheduled sync jobs can be retried here';
   if (!ruleExists) return invalidRule ? 'The rule of this job has invalid configuration; restore or delete the rule first' : 'The rule of this job no longer exists';
   if (owner === 'NEEDS_REVIEW') return 'Resume the pair instead; a retry fails while it needs review';
@@ -285,7 +286,7 @@ function collect(db: AppDatabase, report: HealthReport, nowMs: number, onError: 
     const owners = [...counted.values()].map(link => ({ link, keys: [
       pollJobKey(link.integrationId, 'JIRA_TO_FRESH', link.jiraIssueKey),
       pollJobKey(link.integrationId, 'FRESH_TO_JIRA', link.freshTicketId),
-      resyncJobKey(link.integrationId, link.id)
+      resyncJobKey(link.integrationId, link.id), deletionJobKey(link.integrationId, link.id)
     ] }));
     const failed = db.countFailedJobsByDedupKey(owners.flatMap(owner => owner.keys));
     const given = assign(owners);

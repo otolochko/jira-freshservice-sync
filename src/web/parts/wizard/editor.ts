@@ -40,6 +40,9 @@ export function wizardEditorPart(api: ApiClient) {
         jiraTransitionFields: [],
         jiraTransitionPaths: [],
         freshClosedStatuses: [],
+        onRemoteDelete: 'MARK_MISSING',
+        remoteDeleteClose: { jiraStatus: '', freshStatus: '', addNote: false },
+        onCommentDelete: 'IGNORE',
         syncInternalNotes: true,
         syncAttachments: true,
         syncInlineImages: true,
@@ -326,6 +329,10 @@ export function wizardEditorPart(api: ApiClient) {
       if (!this.wizardForm.jiraTransitionFields) this.wizardForm.jiraTransitionFields = [];
       this.wizardForm.jiraTransitionPaths = (this.wizardForm.jiraTransitionPaths || []).map(row => ({ ...row, via: Array.isArray(row.via) ? row.via : [] }));
       if (!this.wizardForm.freshClosedStatuses) this.wizardForm.freshClosedStatuses = [];
+      if (!this.wizardForm.onRemoteDelete) this.wizardForm.onRemoteDelete = 'MARK_MISSING';
+      const close = item.remoteDeleteClose;
+      this.wizardForm.remoteDeleteClose = { jiraStatus: close?.jiraStatus || '', freshStatus: String(close?.freshStatus || ''), addNote: !!close?.addNote };
+      if (!this.wizardForm.onCommentDelete) this.wizardForm.onCommentDelete = 'IGNORE';
       delete this.wizardForm.group;
       if (this.wizardForm.workingOnWeekends === undefined) this.wizardForm.workingOnWeekends = true;
       // The schedule controls (JFSHD-112): '' is UTC; a rule without workingDays shows the days workingOnWeekends gives it.

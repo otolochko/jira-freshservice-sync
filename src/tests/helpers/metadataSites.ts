@@ -89,5 +89,6 @@ export const usedEverywhere: Partial<IntegrationRule> = {
   priorityMappings: [{ jiraPriority: 'High', freshPriority: 3 }],
   userSync: { autoMapByEmail: false, userMappings: [{ jiraAccountId: 'u1', freshUserId: 7 }] },
   fieldMappings: [{ jiraField: 'customfield_100', freshField: 'custom_fields.cf_severity', direction: 'BIDIRECTIONAL', valueMapping: [{ from: 'Low', to: 'low' }] }],
+  onRemoteDelete: 'CLOSE_COUNTERPART', remoteDeleteClose: { jiraStatus: 'Done', freshStatus: 5 },
   freshClosedStatuses: [5], freshGroupId: 11, freshDepartmentId: 12, freshWorkspaceId: 13
 };

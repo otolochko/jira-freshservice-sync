@@ -130,6 +130,53 @@ test('comments include visibility properties and all pages', async () => {
   assert.deepEqual((await jira.getComments('TEST-1')).map(c => c.id), ['1', '2']);
 });
 
+test('one comment and the right to browse a project: a 404 is an answer, every other failure is thrown', async () => {
+  const jira = client();
+  let answer: { status: number; data?: unknown; headers?: Record<string, string> } = { status: 200 };
+  const seen: Array<[string, unknown]> = [];
+  (jira as any).client.defaults.adapter = async (config: any) => {
+    seen.push([config.url, config.params]);
+    const response = { data: JSON.stringify(answer.data ?? {}), status: answer.status, statusText: '', headers: answer.headers ?? {}, config };
+    if (answer.status >= 400) throw new axios.AxiosError(`Request failed with status code ${answer.status}`, 'ERR_BAD_REQUEST', config, undefined, response as any);
+    return response;
+  };
+  answer = { status: 200, data: { id: '10' } };
+  assert.equal((await jira.getComment('P-1', '10')).id, '10');
+  answer = { status: 200, data: { permissions: { BROWSE_PROJECTS: { havePermission: true } } } };
+  assert.equal(await jira.canBrowseProject('P'), true);
+  assert.deepEqual(seen, [['/rest/api/3/issue/P-1/comment/10', undefined], ['/rest/api/3/mypermissions', { projectKey: 'P', permissions: 'BROWSE_PROJECTS' }]]);
+  for (const permissions of [{ BROWSE_PROJECTS: { havePermission: false } }, {}]) {
+    answer = { status: 200, data: { permissions } };
+    assert.equal(await jira.canBrowseProject('P'), false);
+  }
+  answer = { status: 404 };
+  assert.equal(await jira.getComment('P-1', '10'), null);
+  assert.equal(await jira.canBrowseProject('P'), false);
+  // Rejected credentials are answered with a 404 as well, and are no deletion.
+  for (const [failure, status] of [[{ status: 404, headers: { 'X-Seraph-LoginReason': 'AUTHENTICATED_FAILED' } }, 401], [{ status: 403 }, 403], [{ status: 503 }, 503]] as const) {
+    answer = failure;
+    for (const call of [() => jira.getComment('P-1', '10'), () => jira.canBrowseProject('P')]) {
+      await assert.rejects(call(), (error: any) => (error.response?.status ?? error.status) === status, String(status));
+    }
+  }
+});
+
+test('deleted comments are counted over every page of the issue history; edits and other changes are not', async () => {
+  const jira = client();
+  const item = (fieldId: string, toString?: string | null) => ({ field: fieldId, fieldId, from: null, fromString: 'text', to: null, ...(toString === undefined ? {} : { toString }) });
+  const pages = [[{ items: [item('comment', null), item('status', null)] }, { items: [item('comment')] }], [{ items: [item('comment', 'still there')] }, {}, { items: [item('comment', null)] }]];
+  const offsets: number[] = [];
+  (jira as any).client = { get: async (url: string, options: any) => {
+    assert.equal(url, '/rest/api/3/issue/P-1/changelog');
+    offsets.push(options.params.startAt);
+    return { data: { values: pages[offsets.length - 1], isLast: offsets.length === pages.length } };
+  } };
+  assert.equal(await jira.countDeletedComments('P-1'), 3);
+  assert.deepEqual(offsets, [0, 2]);
+  (jira as any).client = { get: async () => ({ data: {} }) };
+  await assert.rejects(jira.countDeletedComments('P-1'), /Invalid Jira changelog response/);
+});
+
 test('creation status history checks all pages before accepting an unchanged status', async () => {
   const jira = client();
   const offsets: number[] = [];
