@@ -436,6 +436,25 @@ Imports external configuration directly into integration rules (saved disabled).
   ```
   `warnings` is always an array. A non-empty `triggers.right.configuration.query` is not imported (the hub does not evaluate Freshworks query strings, and importing it silently would widen the rule's scope), so it is reported here; recreate it as Freshworks trigger filters before enabling the rule.
 
+### Linking the existing pairs when moving from another tool
+
+The records the previous tool already paired have to be linked before their rule runs, or the sync creates a second copy of each one that changes. The order is:
+
+1. Import or create the rule and leave it off.
+2. Finish its status, priority, user and field mappings. A mapping changed after linking is applied to the linked pairs ([Project Pitfalls §49](project-pitfalls.md)).
+3. Link the pairs from a CSV file with **Link pairs from CSV** on the Synced issues page. Sync Hub checks every row first and links the ready ones after a confirmation; nothing is written to Jira or Freshworks, and existing comments, notes and attachments are not copied ([Sync Engine §17](sync-engine.md#bulk-link-from-a-csv)).
+4. Turn the rule on.
+
+The file is UTF-8 CSV with a header that names the columns `jira_key` and `fresh_ticket_id`, separated by a comma or a semicolon; other columns are ignored. It holds at most 1,000 rows and 1 MB, so a longer list is split into several files. Excel makes dates of the keys of a project named like a month (`MAR-2025`); import that column as text.
+
+```csv
+jira_key,fresh_ticket_id
+ITSM-104,2048
+ITSM-105,2050
+```
+
+The check proves that both records exist and can be linked, not that they belong together, and there is no bulk undo: pairs are unlinked one by one. It does not check the rule's Freshworks routing, JQL filter or trigger filters: a linked record that does not match a filter is skipped by later syncs.
+
 ### Sync Hub export/import
 
 Rules can also be moved between Sync Hub instances in the product's own format (`GET /api/integrations/export`, `GET /api/integrations/:id/export`, `POST /api/integrations/import`; see the [API Reference](api-reference.md)). The file is `{ "format": "jira-fresh-sync-hub/integrations", "version": 1, "exportedAt", "integrations": [...] }`. Ids, timestamps and connection IDs are not exported (connections are instance-specific); each rule's slug and the names of its connections are, for [declarative apply](#declarative-apply-config-as-code), and so is its `organization` (`{ folder, tags }`, the folder by name; [Configuration §3.15](configuration.md#315-folders-and-rule-tags)), which is organization of the Sync rules page only and not a rule setting. Imported rules always get new ids, no connections, and are saved disabled (`enabled: false`), the same policy as the external importer; assign a Jira and a Freshworks connection and enable each one after review. Import keeps the slugs and refuses a slug that a stored rule already has. It sets each rule's folder and tags from `organization`, creating a folder that no folder of that name (without regard to letter case) matches; a file without `organization` (an older export) imports the rules with no folder and no tags. The whole file is validated first, so an invalid item imports nothing.

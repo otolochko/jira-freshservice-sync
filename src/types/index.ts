@@ -1150,6 +1150,52 @@ export interface BulkPreviewResponse {
   stopped: null | { reason: string; pausedUntil: string };
 }
 
+/** What a bulk link (JFSHD-185) found or did for one pair. READY comes only from the check, LINKED only from the link. */
+export type PairLinkStatus =
+  /** Can be linked. */
+  | 'READY'
+  /** Linked by this request. */
+  | 'LINKED'
+  /** This rule already links these two records with each other. */
+  | 'ALREADY_LINKED'
+  /** One of the records is linked with another one, by another rule, or through another connection to the same site. */
+  | 'CONFLICT'
+  /** One of the records is ignored by the rule: it was unlinked with re-creation suppressed. */
+  | 'IGNORED'
+  /** An unfinished creation names one of the records. */
+  | 'CREATING'
+  /** Sub-task sync would mirror existing children, which needs its own confirmation. */
+  | 'SUBTASKS'
+  /** The Jira issue is a sub-task, or not of the rule's project and issue type. */
+  | 'OUT_OF_SCOPE'
+  | 'NOT_FOUND'
+  | 'NO_ACCESS'
+  /** Being synchronized right now, or the rule changed during the read. */
+  | 'BUSY'
+  | 'FAILED';
+
+/** One pair of a bulk link, as it was asked for. `reason` is Sync Hub's own text, never a provider's. */
+export interface PairLinkRow {
+  jiraKey: string;
+  freshTicketId: number;
+  status: PairLinkStatus;
+  reason: string;
+  /** The issue the key names, once it is known: two keys of one moved issue share it. */
+  jiraIssueId?: string;
+  jiraUrl: string | null;
+  freshUrl: string | null;
+}
+
+/** Result of POST /api/integrations/:id/links/bulk and its check (JFSHD-185). */
+export interface PairLinkResponse {
+  /** The rule's connections and sites the pairs were read from; a link request names the one its pairs were checked under. */
+  basis: string;
+  /** One row per pair; fewer when `stopped`: a pair without a row was not processed. */
+  rows: PairLinkRow[];
+  /** Why the request ended early. With `pausedUntil` a site is rate limited until then; without it an operator has to act first. */
+  stopped: null | { reason: string; pausedUntil?: string };
+}
+
 /** One line of a rule's trigger filters as a routing check evaluated them, in tree order; `depth` 0 is the top level. */
 export interface RoutingFilterLine {
   kind: 'CONDITION' | 'GROUP';

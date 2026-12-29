@@ -270,6 +270,46 @@ test('POST /links refuses records that are already linked, also under another Ji
   }
 });
 
+test('POST /links reports a linked issue that moved to another project as linked, not as outside the rule', async t => {
+  const f = await createFixture(t);
+  try {
+    f.db.saveSyncLink({ id: 'moved', integrationId: 'rule-1', jiraIssueId: '101', jiraIssueKey: 'TEST-1', freshTicketId: 42, lastSyncedAt: '' });
+    f.state.issue = async () => ({ ...makeIssue({ project: { key: 'OTHER' } }), key: 'OTHER-9' });
+    assert.equal((await assertRefused(f, pair, 409, /already linked/)).existingLinkId, 'moved');
+  } finally {
+    await f.close();
+  }
+});
+
+test('POST /links stores no pair for a rule or a connection that changed while its records were read (JFSHD-185)', async t => {
+  const f = await createFixture(t);
+  try {
+    const rule = f.db.getIntegration('rule-1')!;
+    const jira = f.db.getConnection(f.ids.jiraConnectionId)!;
+    const fresh = f.db.getConnection(f.ids.freshConnectionId)!;
+    const elsewhere = addJiraConnection(f.db, { config: { baseUrl: 'https://other.atlassian.net' } });
+    // The records come from the connections the request started with; the same key and id name others anywhere else.
+    for (const change of [
+      () => f.db.saveIntegration({ ...rule, jiraConnectionId: elsewhere }),
+      () => f.db.updateConnection({ ...jira, config: { ...jira.config, baseUrl: 'https://other.atlassian.net' } } as typeof jira),
+      () => f.db.updateConnection({ ...fresh, config: { ...fresh.config, domain: 'other.freshservice.com' } } as typeof fresh),
+      () => f.db.saveIntegration({ ...rule, jiraProjectKey: 'OTHER' })
+    ]) {
+      f.state.comments = async () => { change(); return [jiraComment]; };
+      assert.equal((await assertRefused(f, pair, 409, /changed while the records were read/)).busy, true);
+      f.db.saveIntegration(rule);
+      f.db.updateConnection(jira);
+      f.db.updateConnection(fresh);
+    }
+
+    // New credentials of the same sites name the same records.
+    f.state.comments = async () => { f.db.updateConnection({ ...jira, config: { ...jira.config, apiToken: 'rotated' } } as typeof jira); return [jiraComment]; };
+    assert.equal((await f.link(pair)).statusCode, 201);
+  } finally {
+    await f.close();
+  }
+});
+
 test('POST /links refuses while a record lock is held or a job of the pair is processing', async t => {
   const f = await createFixture(t);
   try {

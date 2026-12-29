@@ -55,17 +55,17 @@ function stoppedUntil(sites: string[], until: number): Stopped {
   return { reason: `The ${subject} rate limited until ${pausedUntil}; try again after that`, pausedUntil };
 }
 
-const siteName = (clients: IntegrationClients, connectionId: string): string => connectionId === clients.jiraConnectionId ? 'Jira' : 'Freshworks';
+export const siteName = (clients: IntegrationClients, connectionId: string): string => connectionId === clients.jiraConnectionId ? 'Jira' : 'Freshworks';
 
 /** The pause of the first of `connectionIds` whose site is paused, or null. */
-function pausedSite(deps: BulkPreviewDeps, clients: IntegrationClients, connectionIds: string[]): Stopped | null {
+export function pausedSite(deps: BulkPreviewDeps, clients: IntegrationClients, connectionIds: string[]): Stopped | null {
   const pause = deps.rateLimitPause;
   const paused = pause && connectionIds.find(id => pause.remainingMs(id) > 0);
   return paused ? stoppedUntil([siteName(clients, paused)], pause.until(paused)) : null;
 }
 
 /** Pauses the site a rate limit came from, as the sync does, and says until when; null for any other error. */
-function rateLimitStop(deps: BulkPreviewDeps, clients: IntegrationClients, connectionIds: string[], error: unknown): Stopped | null {
+export function rateLimitStop(deps: BulkPreviewDeps, clients: IntegrationClients, connectionIds: string[], error: unknown): Stopped | null {
   const classified = classifySyncError(error);
   if (classified.category !== 'RATE_LIMIT') return null;
   const limited = rateLimitedConnections(error, connectionIds);

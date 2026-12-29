@@ -195,6 +195,38 @@ test('a Jira -> Freshworks rule is reconciled from the Jira listing alone and wr
   await migration.stop();
 });
 
+for (const [when, read] of [['before', 1], ['while', 2]] as const) {
+  test(`a pair proven on one site is not linked when its connection is pointed at another site ${when} it is linked (JFSHD-185)`, async (t) => {
+    const x = restoreScenario(t);
+    await linkThenLoseIt(x);
+    // The other site answers with a record of the same key and id, so only the rule's connections tell them apart.
+    const clients = x.s.engine.getClients(x.rule.id)!;
+    t.mock.method(x.s.engine, 'getClients', () => clients);
+    const connection = x.s.db.getConnection(x.s.ids.jiraConnectionId)!;
+    const { client } = clients.freshClient as unknown as { client: { get: (url: string, options?: unknown) => Promise<unknown> } };
+    const get = client.get;
+    let reads = 0;
+    // The conversations are read once for the proof and once for the link.
+    client.get = async (url, options) => {
+      const answer = await get(url, options);
+      if (url.endsWith('/conversations') && ++reads === read) {
+        x.s.db.updateConnection({ ...connection, config: { ...connection.config, baseUrl: 'https://other.example.invalid' } } as typeof connection);
+      }
+      return answer;
+    };
+    const migration = new MigrationEngine(x.s.db, x.s.engine);
+    (migration as any).sleepForTask = async () => true; // the wait before a busy link is tried again
+    const started = migration.startReconcile(x.rule.id, { since: new Date(Date.now() - 60 * 60_000).toISOString() });
+    await Promise.all((migration as any).activeTasks.values());
+    const task = x.s.db.getMigrationTask(started.id)!;
+    assert.equal(reads, read, 'the pair was proven');
+    assert.deepEqual([task.status, task.successItems, task.failedItems], ['COMPLETED', 0, 1], JSON.stringify(task));
+    assert.match(task.diagnostics![0].reason, /The connections of the rule changed since this pair was found/);
+    assert.deepEqual(x.s.db.getSyncLinksByIntegration(x.rule.id), []);
+    await migration.stop();
+  });
+}
+
 test('the Freshworks pass lists the workspace of the rule (JFSHD-190)', async (t) => {
   for (const workspaceId of [4, undefined]) {
     const x = restoreScenario(t);

@@ -36,6 +36,7 @@ import { AlertService } from '../services/notifications/alertService.js';
 import { SyncEngine } from '../services/sync/syncEngine.js';
 import { CreationIntentService, CreationIntentResolutionError } from '../services/sync/creationIntentService.js';
 import { ManualLinkError, ManualLinkService } from '../services/sync/manualLinkService.js';
+import { bulkLinkPairs, PAIRS_PER_REQUEST, type PairRequest } from '../services/sync/bulkLink.js';
 import { exportMigrationItems } from '../services/migration/migrationExport.js';
 import { importExternalConfig, externalConfigWarnings } from '../services/migration/externalConfigImporter.js';
 import { duplicateSlug, exportIntegrations, parseIntegrationExport, type ExportedIntegration } from '../services/migration/integrationTransfer.js';
@@ -387,6 +388,11 @@ const previewDirection = z.enum(['JIRA_TO_FRESH', 'FRESH_TO_JIRA']);
 const oneBulkRule = (value: { integrationId?: string; rule?: unknown }) => (value.integrationId !== undefined) !== (value.rule !== undefined);
 const ONE_BULK_RULE = 'Provide exactly one of integrationId or rule';
 
+/** The pairs of one bulk link request (JFSHD-185). They are processed at the same time, so a record appears once. */
+const linkPairsSchema = z.array(z.object({ jiraKey: text.toUpperCase().regex(/^[A-Z][A-Z0-9_]*-[1-9]\d*$/), freshTicketId: positiveId }).strict())
+  .min(1).max(PAIRS_PER_REQUEST)
+  .refine(pairs => new Set(pairs.map(pair => pair.jiraKey)).size === pairs.length && new Set(pairs.map(pair => pair.freshTicketId)).size === pairs.length,
+    'Each Jira issue and each ticket may appear once');
 const bodySchemas: Record<string, z.ZodTypeAny> = {
   '/connections/:id/diagnostics': z.object({ integrationId: text.optional(), projectKey: text.regex(/^[A-Za-z][A-Za-z0-9_]*$/).optional() }).strict()
     .refine(value => !(value.integrationId && value.projectKey), 'Provide at most one of integrationId or projectKey').optional(),
@@ -449,6 +455,8 @@ const bodySchemas: Record<string, z.ZodTypeAny> = {
     pairingArtifacts: z.boolean().default(true),
     allowSubtaskMirroring: z.boolean().default(false)
   }).strict(),
+  '/integrations/:id/links/bulk/check': z.object({ pairs: linkPairsSchema }).strict(),
+  '/integrations/:id/links/bulk': z.object({ pairs: linkPairsSchema, basis: text }).strict(),
   '/integrations/:id/links/:linkId/unlink': z.object({ jiraKey: text, freshTicketId: positiveId, suppressRediscovery: z.boolean() }).strict(),
   '/integrations/:id/links/:linkId/resync': z.object({ direction: z.enum(['JIRA_TO_FRESH', 'FRESH_TO_JIRA']).optional() }).strict().optional(),
   '/integrations/:id/reconcile-links': z.object({ since: z.iso.datetime({ offset: true }).optional() }).strict().optional()
@@ -2904,6 +2912,29 @@ export async function apiRoutes(
       return sendManualLinkError(reply, error);
     }
   });
+
+  // Bulk link of existing pairs from the operator's list (JFSHD-185). The dashboard reads the file and sends its pairs a
+  // few at a time: first the check, which stores nothing, then the ready ones. Neither writes to Jira or Freshworks, so
+  // both work while sync is paused for maintenance.
+  const bulkLink = async (req: FastifyRequest<{ Params: { id: string } }>, reply: FastifyReply, link?: { basis: string; actor?: string }) => {
+    const { pairs } = req.body as { pairs: PairRequest[] };
+    try {
+      const result = await bulkLinkPairs({ db, manualLinks, rateLimitPause: opts.rateLimitPause }, req.params.id, pairs, link);
+      if (link) {
+        // Counts only: neither the pairs nor anything else of the operator's file.
+        const counts: Record<string, number> = {};
+        for (const { status } of result.rows) counts[status] = (counts[status] ?? 0) + 1;
+        auditDetails(req, { summary: { pairs: pairs.length, ...counts, unprocessed: pairs.length - result.rows.length } });
+      }
+      return result;
+    } catch (error) {
+      if (error instanceof ConnectionUnreadableError) return reply.code(409).send({ error: error.message });
+      return sendManualLinkError(reply, error);
+    }
+  };
+  fastify.post('/integrations/:id/links/bulk/check', async (req: FastifyRequest<{ Params: { id: string } }>, reply: FastifyReply) => bulkLink(req, reply));
+  fastify.post('/integrations/:id/links/bulk', async (req: FastifyRequest<{ Params: { id: string } }>, reply: FastifyReply) =>
+    bulkLink(req, reply, { basis: (req.body as { basis: string }).basis, actor: requestAuthMode.get(req) }));
 
   // Unlink a live pair; both provider records stay as they are.
   fastify.post('/integrations/:id/links/:linkId/unlink', async (req: FastifyRequest<{ Params: { id: string; linkId: string } }>, reply: FastifyReply) => {

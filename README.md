@@ -35,6 +35,7 @@ In modern IT operations, teams often rely on **Jira** for software development a
 | 🔄 **Bidirectional Sync** | Real-time two-way synchronization with conflict resolution strategies |
 | 🛡️ **Anti-Loop Protection** | 4-layer defense (bot filtering, SHA-256 hashing, mutex locks, pairing signatures) prevents infinite sync loops |
 | 🔗 **Comprehensive Mapping** | Field, status, priority, and user mappings with lifecycle control |
+| 📥 **Link Existing Pairs** | Moving from another sync tool: link the pairs from a CSV file, checked row by row, with nothing written to Jira or Freshworks |
 | 📎 **Full Record Sync** | Issues, comments, attachments, inline images, and subtasks stay in sync |
 | 📊 **Enterprise Features** | Scheduled polling, bulk migration, multi-channel alerts, and REST API |
 | 🏠 **Self-Hosted** | Complete data ownership, no per-user fees, no vendor lock-in |
@@ -344,6 +345,7 @@ src/
 │   │   ├── creationIntentService.ts   # Operator resolution and rejection of uncertain creations
 │   │   ├── creationRecovery.ts        # Persist-before-POST with marker recovery
 │   │   ├── manualLinkService.ts       # Manual link of an existing pair, unlink
+│   │   ├── bulkLink.ts                # Check and link of many existing pairs from a CSV
 │   │   ├── sideEffectRecovery.ts      # Durable reservations for comment/attachment/task writes
 │   │   ├── fieldMapping.ts            # Standard vs custom field classification
 │   │   ├── fieldMappers.ts            # Field extraction, value mappings, custom-field mappers
@@ -558,7 +560,7 @@ The service provides a comprehensive REST API for configuration, monitoring, and
 | **Connections** | `GET/POST /api/connections`, `PUT/DELETE /api/connections/:id`, `GET /api/connections/:id/dependencies`, `POST /api/connections/:id/test` | Named Jira/Freshworks connections |
 | **Settings & Backups** | `GET/POST /api/settings/notifications`, `GET/POST /api/settings/retention`, `GET/POST /api/settings/maintenance`, `GET/POST /api/settings/backup`, `POST /api/backups`, `GET /api/backups/:name/download` | Notification compatibility settings, log retention, the maintenance pause, and SQLite backups |
 | **Integrations** | `GET/POST /api/integrations`, `GET/DELETE /api/integrations/:id`, `GET /api/integrations/export`, `GET /api/integrations/:id/export`, `POST /api/integrations/import`, `POST /api/integrations/apply`, `POST /api/integrations/apply/dry-run`, `POST /api/integrations/import/external`, `PUT /api/integrations/:id/organization`, `POST /api/rule-folders`, `PUT/DELETE /api/rule-folders/:id` | Integration rule upsert, folders and tags of the Sync rules page, deletion, export, import, and declarative apply by slug (config as code; the `sync-hub` CLI wraps it, see [Tools & Scripts](docs/tools-and-scripts.md#5-sync-hub-cli)) |
-| **Sync Links** | `GET /api/links`, `GET /api/links/:id/details`, `GET/POST /api/integrations/:id/links`, `DELETE /api/integrations/:id/links/:linkId`, `POST /api/integrations/:id/links/:linkId/unlink`, `GET /api/integrations/:id/ignored-records`, `DELETE /api/integrations/:id/ignored-records/:recordId` | List and inspect pairs (last synced state and recent syncs), link existing records, unlink or retire record pairings; ignored records |
+| **Sync Links** | `GET /api/links`, `GET /api/links/:id/details`, `GET/POST /api/integrations/:id/links`, `POST /api/integrations/:id/links/bulk/check`, `POST /api/integrations/:id/links/bulk`, `DELETE /api/integrations/:id/links/:linkId`, `POST /api/integrations/:id/links/:linkId/unlink`, `GET /api/integrations/:id/ignored-records`, `DELETE /api/integrations/:id/ignored-records/:recordId` | List and inspect pairs (last synced state and recent syncs), link existing records (one, or many from a CSV file), unlink or retire record pairings; ignored records |
 | **Creation Intents** | `GET /api/integrations/:id/creation-intents`, `POST /api/integrations/:id/creation-intents/resolve`, `POST /api/integrations/:id/creation-intents/reject` | Resolve uncertain creations, or reject one so the next sync creates the record again |
 | **Manual Sync** | `POST /api/sync/manual`, `POST /api/integrations/:id/resync` | Trigger immediate sync or queue link resync |
 | **Queue** | `GET /api/queue`, `GET /api/queue/jobs/:id`, `POST /api/queue/retry-all`, `POST /api/queue/:id/retry` | Inspect and retry failed jobs |

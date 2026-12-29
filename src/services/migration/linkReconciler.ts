@@ -25,7 +25,7 @@ export interface LinkReconcileContext {
   clients: IntegrationClients;
   /** The RUNNING task row; `query` is the window start (ISO). */
   task: MigrationTask;
-  manualLinks: Pick<ManualLinkService, 'link'>;
+  manualLinks: Pick<ManualLinkService, 'basis' | 'link'>;
   /** Runs one provider call with the task's transient retry: it waits for the site's rate-limit pause, not the maintenance pause. */
   retry<T>(connectionIds: string[], run: () => Promise<T>): Promise<T>;
   /** False once the task was cancelled or the engine stops. */
@@ -80,6 +80,8 @@ export class LinkReconciler {
   private readonly db: AppDatabase;
   private readonly rule: IntegrationRule;
   private readonly clients: IntegrationClients;
+  /** The sites every pair is proven on: `clients` keep reading them when a connection is pointed elsewhere during the run. */
+  private readonly basis: string;
   private readonly windowStart: string;
   private readonly windowStartMs: number;
   private readonly jiraBotId: string | undefined;
@@ -110,6 +112,7 @@ export class LinkReconciler {
     this.db = db;
     this.rule = rule;
     this.clients = clients;
+    this.basis = ctx.manualLinks.basis(rule.id);
     this.windowStart = task.query!;
     this.windowStartMs = Date.parse(this.windowStart);
     this.jiraBotId = db.getJiraConnectionConfig(clients.jiraConnectionId)?.serviceAccountId?.trim() || undefined;
@@ -464,7 +467,7 @@ export class LinkReconciler {
     try {
       result = await this.ctx.retry([jiraConnectionId, freshConnectionId], () => this.ctx.manualLinks.link(this.rule.id,
         { jiraKey: jira.key, freshTicketId: fresh.id, initialDirection: 'NONE', pairingArtifacts: false, allowSubtaskMirroring: true }, this.ctx.actor,
-        { skipScopeCheck: true, logDetails: { reconcileTaskId: this.ctx.task.id, evidence, ...(resolvedIntent.length ? { resolvedIntent } : {}) } })
+        { skipScopeCheck: true, basis: this.basis, logDetails: { reconcileTaskId: this.ctx.task.id, evidence, ...(resolvedIntent.length ? { resolvedIntent } : {}) } })
         // The provider error behind a failed read, so the retry classifies it (a 429 pauses only its site).
         .catch((error: unknown) => { throw error instanceof ManualLinkError && error.cause !== undefined ? error.cause : error; }));
     } catch (error) {

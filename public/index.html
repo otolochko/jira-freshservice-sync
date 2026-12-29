@@ -1251,9 +1251,14 @@
           <p class="text-xs text-slate-400 tabular-nums" x-show="linksView === 'pairs' &amp;&amp; !linksError" x-text="linksTotal.toLocaleString() + (linksTotal === 1 ? ' pair' : ' pairs')"></p>
           <p class="text-xs text-slate-400 tabular-nums" x-show="linksView === 'ignored'" x-cloak x-text="ignoredCountText()"></p>
         </div>
-        <button type="button" @click="linkFormOpen ? closeLinkForm() : openLinkForm()" :aria-expanded="linkFormOpen ? 'true' : 'false'" aria-controls="link-form" class="self-start sm:self-auto px-3 py-2 rounded-md bg-fg text-canvas text-xs font-medium hover:bg-fg/90 cursor-pointer">
-          <i class="icon-link mr-1" aria-hidden="true"></i>Link existing pair
-        </button>
+        <div class="flex flex-wrap items-center gap-2 self-start sm:self-auto">
+          <button type="button" @click="openCsvLink()" class="px-3 py-2 rounded-md bg-card hover:bg-slate-800 border border-slate-700 text-fg text-xs font-medium transition-colors cursor-pointer">
+            <i class="icon-upload mr-1" aria-hidden="true"></i>Link pairs from CSV
+          </button>
+          <button type="button" @click="linkFormOpen ? closeLinkForm() : openLinkForm()" :aria-expanded="linkFormOpen ? 'true' : 'false'" aria-controls="link-form" class="px-3 py-2 rounded-md bg-fg text-canvas text-xs font-medium hover:bg-fg/90 cursor-pointer">
+            <i class="icon-link mr-1" aria-hidden="true"></i>Link existing pair
+          </button>
+        </div>
       </div>
 
       <div class="bg-slate-900 border border-slate-700/80 rounded-lg w-full overflow-hidden flex flex-col">
@@ -7731,6 +7736,140 @@
         <div class="flex justify-end gap-2 shrink-0 sm:ml-auto">
           <button type="button" @click="closeDiagnostic()" class="px-4 py-2 bg-card hover:bg-slate-800 text-fg text-xs font-medium rounded-md transition-colors cursor-pointer border border-slate-700">Close</button>
           <button type="button" @click="copyDiagnostic()" class="px-4 py-2 bg-fg hover:bg-fg/90 text-canvas text-xs font-medium rounded-md transition-colors cursor-pointer">Copy</button>
+        </div>
+      </div>
+    </div>
+  </dialog>
+
+  <!-- ======================================================= -->
+  <!-- MODAL: LINK PAIRS FROM CSV (JFSHD-185)                    -->
+  <!-- ======================================================= -->
+  <dialog
+    id="csv-link-dialog"
+    x-ref="csvLinkDialog"
+    @close="onCsvLinkClosed()"
+    @cancel.prevent="$event.cancelable && requestCloseCsvLink()"
+    @click.self="requestCloseCsvLink()"
+    aria-labelledby="csv-link-title"
+    class="m-auto p-4 bg-transparent border-0 outline-none max-w-5xl w-full">
+    <div class="bg-slate-900 border border-slate-700/80 rounded-lg w-full shadow-2xl overflow-hidden flex flex-col max-h-[90vh]">
+      <div class="p-5 border-b border-slate-800 flex items-center justify-between gap-3 bg-slate-950/60">
+        <div class="min-w-0">
+          <h3 id="csv-link-title" class="font-semibold text-sm text-fg">Link pairs from CSV</h3>
+          <p class="text-xs text-slate-400 mt-0.5">Links Jira issues with the Freshworks tickets they already belong to. Nothing is written to Jira or Freshworks.</p>
+        </div>
+        <button type="button" @click="requestCloseCsvLink()" class="text-slate-400 hover:text-fg transition-colors cursor-pointer p-1" aria-label="Close CSV linking">
+          <i class="icon-x text-lg" aria-hidden="true"></i>
+        </button>
+      </div>
+
+      <div class="relative p-5 overflow-y-auto flex-1 space-y-4 custom-scrollbar">
+        <p class="text-xs text-slate-400">Existing comments, notes and attachments count as already synced, and differences between two records stay as they are. Later changes sync by the rule, so finish its mappings before you link.</p>
+
+        <div class="grid gap-3 sm:grid-cols-2">
+          <div class="min-w-0">
+            <label for="csv-link-rule" class="block text-xs font-medium text-slate-300 mb-1.5">Integration rule</label>
+            <select id="csv-link-rule" x-model="csvLink.integrationId" @change="selectCsvLinkRule()" :disabled="!!csvLink.running" class="w-full px-3 py-1.5 bg-slate-950 border border-slate-800 rounded-md text-sm text-fg">
+              <option value="">Select a rule</option>
+              <template x-for="item in linkFormRules" :key="item.id">
+                <option :value="item.id" :selected="item.id === csvLink.integrationId" x-text="(item.name || 'Unnamed integration') + ' (' + item.jiraProjectKey + ')' + (item.enabled ? '' : ', disabled')"></option>
+              </template>
+            </select>
+            <p x-show="!linkFormRules.length" class="text-xs text-slate-400 mt-1">No integration rule has both a Jira and a Freshworks connection</p>
+          </div>
+          <div class="min-w-0">
+            <label for="csv-link-file" class="block text-xs font-medium text-slate-300 mb-1.5">CSV file</label>
+            <input id="csv-link-file" type="file" accept=".csv,text/csv" @change="loadCsvLinkFile($event)" :disabled="!!csvLink.running" aria-describedby="csv-link-file-name csv-link-file-hint csv-link-file-error"
+              class="block w-full text-xs text-transparent cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed file:mr-3 file:px-3 file:py-2 file:rounded-md file:border file:border-solid file:border-slate-700 file:bg-card file:text-fg file:text-xs file:font-medium file:cursor-pointer hover:file:bg-slate-800">
+            <!-- The control's own "No file chosen" is transparent: its value is cleared after each choice, so that the same file can be chosen again. -->
+            <p id="csv-link-file-name" x-show="csvLink.fileName" class="text-xs text-slate-300 mt-1 break-all" x-text="'File: ' + csvLink.fileName"></p>
+            <p id="csv-link-file-hint" class="text-[11px] text-slate-500 mt-1">Columns jira_key and fresh_ticket_id, at most 1,000 rows and 1 MB. The file is read in this browser; only its pairs are sent.</p>
+            <p id="csv-link-file-error" x-show="csvLink.fileError" role="alert" class="text-xs text-rose-400 mt-1 break-words" x-text="csvLink.fileError"></p>
+            <button type="button" @click="downloadCsvLinkTemplate()" class="mt-2 px-3 py-2 bg-card hover:bg-slate-800 disabled:opacity-40 disabled:cursor-not-allowed text-fg text-xs font-medium rounded-md transition-colors cursor-pointer border border-slate-700">
+              <i class="icon-download mr-1" aria-hidden="true"></i>Download template
+            </button>
+          </div>
+        </div>
+
+        <div x-show="csvLinkRule && csvLinkRule.enabled" class="p-3 rounded-md bg-amber-500/10 border border-amber-500/30 text-xs text-amber-400">This rule is on. A record that changes before its row is linked can get a new copy on the other side. Turn the rule off, link the pairs, then turn it on again.</div>
+
+        <div class="flex flex-wrap items-center gap-2">
+          <button type="button" x-show="csvLinkUnchecked" @click="runCsvLink('check')" :disabled="!csvLinkRule || !!csvLink.running"
+            class="px-4 py-2 bg-fg hover:bg-fg/90 disabled:opacity-40 disabled:cursor-not-allowed text-canvas text-xs font-medium rounded-md transition-colors cursor-pointer"
+            x-text="'Check ' + csvLinkUnchecked + (csvLinkUnchecked === 1 ? ' row' : ' rows')"></button>
+          <button type="button" x-show="!csvLinkUnchecked && csvLinkReady" @click="confirmCsvLink()" :disabled="!csvLinkRule || !!csvLink.running"
+            class="px-4 py-2 bg-fg hover:bg-fg/90 disabled:opacity-40 disabled:cursor-not-allowed text-canvas text-xs font-medium rounded-md transition-colors cursor-pointer"
+            x-text="'Link ' + csvLinkReady + (csvLinkReady === 1 ? ' pair' : ' pairs')"></button>
+          <button type="button" x-show="!csvLink.running && !csvLinkUnchecked && csvLinkRetry" @click="recheckCsvLink()" :disabled="!csvLinkRule"
+            class="px-3 py-2 bg-card hover:bg-slate-800 disabled:opacity-40 disabled:cursor-not-allowed text-fg text-xs font-medium rounded-md transition-colors cursor-pointer border border-slate-700"
+            x-text="'Check ' + csvLinkRetry + (csvLinkRetry === 1 ? ' row again' : ' rows again')"></button>
+          <button type="button" x-show="csvLink.running" @click="stopCsvLink()" :disabled="!!csvLink.stopping"
+            class="px-3 py-2 bg-card hover:bg-slate-800 disabled:opacity-40 disabled:cursor-not-allowed text-fg text-xs font-medium rounded-md transition-colors cursor-pointer border border-slate-700">Stop</button>
+          <button type="button" x-show="csvLink.rows.length" @click="downloadCsvLinkReport()"
+            class="px-3 py-2 bg-card hover:bg-slate-800 disabled:opacity-40 disabled:cursor-not-allowed text-fg text-xs font-medium rounded-md transition-colors cursor-pointer border border-slate-700">
+            <i class="icon-download mr-1" aria-hidden="true"></i>Download report
+          </button>
+          <button type="button" @click="requestCloseCsvLink()" class="ml-auto px-3 py-2 bg-card hover:bg-slate-800 disabled:opacity-40 disabled:cursor-not-allowed text-fg text-xs font-medium rounded-md transition-colors cursor-pointer border border-slate-700">Close</button>
+        </div>
+
+        <div class="space-y-2">
+          <p aria-live="polite" class="text-xs text-slate-400 tabular-nums" x-text="csvLinkStatus"></p>
+          <div x-show="csvLink.message" role="alert" class="p-3 rounded-md bg-amber-500/10 border border-amber-500/30 text-xs text-amber-400 break-words" x-text="'Stopped: ' + csvLink.message"></div>
+        </div>
+
+        <div x-show="csvLink.rows.length" class="space-y-3">
+          <div class="grid grid-cols-3 lg:grid-cols-6 gap-2" role="group" aria-label="Summary, filters the rows">
+            <template x-for="tile in csvLinkTileList" :key="tile.id">
+              <button type="button" @click="toggleCsvLinkFilter(tile.id)" :aria-pressed="csvLink.filter === tile.id ? 'true' : 'false'"
+                :class="csvLink.filter === tile.id ? 'bg-slate-800 border-slate-600' : 'bg-slate-950/60 border-slate-800 hover:bg-slate-800/40'"
+                class="rounded-md border p-3 text-left transition-colors cursor-pointer">
+                <span class="block text-lg font-semibold text-fg tabular-nums" x-text="tile.count"></span>
+                <span class="block text-[11px] text-slate-400" x-text="tile.label"></span>
+              </button>
+            </template>
+          </div>
+
+          <div class="relative overflow-auto max-h-96 rounded-md border border-slate-800 bg-slate-900/60 custom-scrollbar" tabindex="0" role="region" aria-label="Rows of the file">
+            <table class="w-full text-left text-xs border-collapse">
+              <caption class="sr-only">Rows of the file with what happens to each pair</caption>
+              <thead>
+                <tr class="text-slate-400">
+                  <th scope="col" class="sticky top-0 bg-slate-900 py-2.5 px-3 font-medium border-b border-slate-800">Row</th>
+                  <th scope="col" class="sticky top-0 bg-slate-900 py-2.5 px-3 font-medium border-b border-slate-800">Jira issue</th>
+                  <th scope="col" class="sticky top-0 bg-slate-900 py-2.5 px-3 font-medium border-b border-slate-800">Ticket</th>
+                  <th scope="col" class="sticky top-0 bg-slate-900 py-2.5 px-3 font-medium border-b border-slate-800">Result</th>
+                  <th scope="col" class="sticky top-0 bg-slate-900 py-2.5 px-3 font-medium border-b border-slate-800">Details</th>
+                </tr>
+              </thead>
+              <tbody class="divide-y divide-slate-800/60 text-[11px]">
+                <template x-for="row in csvLinkVisibleRows" :key="row.row">
+                  <tr>
+                    <th scope="row" class="py-2 px-3 text-slate-400 font-normal tabular-nums align-top" x-text="row.row"></th>
+                    <td class="py-2 px-3 font-mono align-top break-all min-w-[6rem]">
+                      <template x-if="row.jiraUrl">
+                        <a :href="row.jiraUrl" target="_blank" rel="noopener noreferrer" class="text-blue-400 hover:underline" x-text="row.jiraKey"></a>
+                      </template>
+                      <span x-show="!row.jiraUrl" class="text-slate-200" x-text="row.jiraKey"></span>
+                    </td>
+                    <td class="py-2 px-3 font-mono align-top break-all min-w-[5rem]">
+                      <template x-if="row.freshUrl">
+                        <a :href="row.freshUrl" target="_blank" rel="noopener noreferrer" class="text-blue-400 hover:underline" x-text="row.freshTicketId"></a>
+                      </template>
+                      <span x-show="!row.freshUrl" class="text-slate-200" x-text="row.freshTicketId"></span>
+                    </td>
+                    <td class="py-2 px-3 align-top whitespace-nowrap">
+                      <span class="status-label" :class="csvLinkOutcomeClass(row.outcome)" x-text="csvLinkOutcomeLabel(row.outcome)"></span>
+                    </td>
+                    <td class="py-2 px-3 text-slate-300 align-top break-words min-w-[12rem]" x-text="row.reason"></td>
+                  </tr>
+                </template>
+              </tbody>
+            </table>
+          </div>
+
+          <button type="button" x-show="csvLinkHidden" @click="showMoreCsvLinkRows()"
+            class="px-3 py-2 bg-card hover:bg-slate-800 disabled:opacity-40 disabled:cursor-not-allowed text-fg text-xs font-medium rounded-md transition-colors cursor-pointer border border-slate-700"
+            x-text="'Show 100 more (' + csvLinkHidden + ' hidden)'"></button>
         </div>
       </div>
     </div>

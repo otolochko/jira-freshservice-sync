@@ -29,7 +29,7 @@ export function errorHintsPart() {
     openErrorHint(hint: ErrorHint | null | undefined, integrationId?: string | null): void {
       const action = hint?.action;
       if (!action) return;
-      if (this.wizardOpen || this.connectionModalOpen || this.fieldSettingsModalOpen || this.importModalOpen
+      if (this.wizardOpen || this.connectionModalOpen || this.fieldSettingsModalOpen || this.importModalOpen || this.csvLinkOpen
         || this.previewModalOpen || this.routingModalOpen || this.migrationDetailsModalOpen || this.$refs?.ruleHistoryDialog?.open || this.$refs?.metadataCheckDialog?.open || this.$refs?.diagnosticDialog?.open || this.$refs?.confirmDialog?.open) return;
       const rule = integrationId ? this.integrations.find(r => r.id === integrationId) : undefined;
       if (action.kind === 'rule') {
