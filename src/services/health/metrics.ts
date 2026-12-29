@@ -4,7 +4,7 @@ import type { RateLimitPause } from '../queue/rateLimitPause.js';
 import type { QueueWorker } from '../queue/queueWorker.js';
 import { isPollingExpected, pollsDirection, queueWaitOf, traceStoreStatusOf } from './healthReport.js';
 import type { TraceStoreStatus } from '../../types/index.js';
-import { maintenanceEnds, readMaintenance } from '../../db/maintenance.js';
+import { maintenanceEnds, readMaintenance, windowState } from '../../db/maintenance.js';
 
 /** Content-Type of the Prometheus text exposition format. */
 export const METRICS_CONTENT_TYPE = 'text/plain; version=0.0.4; charset=utf-8';
@@ -49,6 +49,8 @@ export function renderMetrics(
       [{ value: maintenance.holdsAll ? 1 : 0 }]);
     out.family('sync_hub_maintenance_resumed_timestamp_seconds', 'gauge', 'Unix time the last maintenance pause or window ended, 0 before the first one.',
       [{ value: Number.isFinite(latest) ? latest / 1000 : 0 }]);
+    out.family('sync_hub_maintenance_windows_awaiting_resume', 'gauge', 'Maintenance windows past their planned end that hold sync until an operator resumes it.',
+      [{ value: maintenance.windows.filter(window => windowState(window, nowMs) === 'AWAITING_RESUME').length }]);
     const storage = db.getStorageInfo();
     out.family('sync_hub_database_size_bytes', 'gauge', 'Size of the SQLite main file and of its write-ahead log in bytes.', [
       { labels: { file: 'main' }, value: storage.sizeBytes },

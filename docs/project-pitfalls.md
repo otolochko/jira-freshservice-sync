@@ -2473,7 +2473,9 @@ one never ends the other.
   `end` being the last end of a pause or window that held **that** rule (`maintenanceEnds`), so the backlog has the usual
   window to drain. That is why ended windows stay in the table; one cancelled before its start held nothing and never counts.
   Maintenance is not a `HealthProblem` (any problem makes the report `degraded` and needs an Inbox item) and not an Inbox item (it would
-  count in the badge), also not a window that waits for an operator to resume it: the dashboard banner and the status label show it.
+  count in the badge), also not a window that waits for an operator to resume it: the dashboard banner and the status label show it,
+  and `sync_hub_maintenance_windows_awaiting_resume` lets monitoring alert on a forgotten one, because no other suggested
+  alert shows it.
   `sync_hub_maintenance_paused` is 1 only while every rule is held, and `sync_hub_integration_active` is 0 for each held rule;
   the polling gauges stay raw, and so does the queue age after the end, so
   `sync_hub_maintenance_resumed_timestamp_seconds` (the last end of any pause or window, 0 before the first) lets alert rules count from it

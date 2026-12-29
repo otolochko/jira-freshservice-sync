@@ -447,6 +447,7 @@ Prometheus text exposition format 0.0.4 (`Content-Type: text/plain; version=0.0.
 | `sync_hub_up` | gauge | none |
 | `sync_hub_maintenance_paused` | gauge | none (1 while every rule is held: the maintenance pause, or a window without a connection; a window of one connection leaves it 0) |
 | `sync_hub_maintenance_resumed_timestamp_seconds` | gauge | none (Unix time the last maintenance pause or window ended, of any connection; 0 before the first one) |
+| `sync_hub_maintenance_windows_awaiting_resume` | gauge | none (windows with a manual end, of every rule or of one connection, that are past their planned end and hold sync until an operator resumes it) |
 | `sync_hub_database_size_bytes` | gauge | `file` (`main`: allocated pages of the SQLite file; `wal`: write-ahead log, omitted for an in-memory database or when the file does not exist) |
 | `sync_hub_queue_jobs` | gauge | `status`, `type` |
 | `sync_hub_queue_oldest_due_job_age_seconds` | gauge | none (while maintenance holds only some rules, their jobs do not count) |
@@ -927,7 +928,7 @@ curl -H "Authorization: Bearer $MANAGEMENT_API_TOKEN" -X PUT http://localhost:30
 
 ### DELETE /api/connections/:id
 
-Deletes a connection that no integration references.
+Deletes a connection that no integration references, and with it the maintenance windows of that connection.
 
 - **Method**: `DELETE`
 - **Path**: `/api/connections/:id`

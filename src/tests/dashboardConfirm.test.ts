@@ -411,5 +411,5 @@ test('connections: the site change names the rules using it; deleting names the 
   assert.deepEqual([used.request.title, used.request.confirmLabel, used.request.tone], ['Delete connection', 'Delete connection', 'danger']);
   assert.deepEqual(used.request.details, ['Used by: Service desk, HR', 'The server refuses to delete it until these rules use another connection']);
   const unused = await ask(() => {}, app => app.deleteConnection({ ...connection, usedBy: [] }));
-  assert.deepEqual(unused.request.details, ['No integration rule uses it', 'Deleted: its stored credentials']);
+  assert.deepEqual(unused.request.details, ['No integration rule uses it', 'Deleted: its stored credentials and any maintenance windows planned for it']);
 });

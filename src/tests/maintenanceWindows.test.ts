@@ -852,6 +852,30 @@ test('metrics: paused only when every rule is held, held rules inactive, and the
   assert.deepEqual([stale, health(), metrics(NOW + 60 * MIN).resumed], [2300, 2300, seconds(NOW + 12 * MIN)]);
 });
 
+test('metrics: the windows past their planned end that wait for an operator are counted, of one connection too', t => {
+  const db = world(t);
+  const waiting = (now: number) => /^sync_hub_maintenance_windows_awaiting_resume (\S+)$/m.exec(renderMetrics(db, new BackupService(db), {}, now))?.[1];
+  assert.equal(waiting(NOW), '0');
+  addWindow(db, 'auto', 'jira-a', NOW, NOW + HOUR);
+  addWindow(db, 'one', 'jira-a', NOW, NOW + HOUR, 'MANUAL');
+  addWindow(db, 'all', null, NOW, NOW + 2 * HOUR, 'MANUAL');
+  assert.deepEqual([NOW - 1, NOW, NOW + HOUR - 1, NOW + HOUR, NOW + 2 * HOUR].map(waiting), ['0', '0', '0', '1', '2']);
+  setMaintenancePaused(db, true, new Date(NOW));
+  assert.equal(waiting(NOW + HOUR), '1', 'the manual pause hides none');
+  db.closeMaintenanceWindow('one', iso(NOW + HOUR));
+  assert.equal(waiting(NOW + HOUR + 1), '0', 'resumed by an operator');
+});
+
+test('deleting a connection deletes its windows and no other, as the dialog says', t => {
+  const db = world(t);
+  addWindow(db, 'one', 'jira-a', NOW + HOUR, NOW + 2 * HOUR);
+  addWindow(db, 'other', 'jira-b', NOW + HOUR, NOW + 2 * HOUR);
+  addWindow(db, 'all', null, NOW + HOUR, NOW + 2 * HOUR);
+  db.deleteIntegration('a');
+  assert.deepEqual(db.deleteConnection('jira-a'), { status: 'removed' });
+  assert.deepEqual(db.listOpenMaintenanceWindows(iso(NOW)).map(window => window.id).sort(), ['all', 'other']);
+});
+
 // --- Queue listing ---
 
 test('the Queue page explains a window hold with its end, and its MAINTENANCE filter agrees', async t => {
