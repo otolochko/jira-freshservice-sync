@@ -414,6 +414,7 @@ test('linking is offered only when every row is checked, and asks with what it w
       'Existing comments, notes and attachments count as already synced and are not copied',
       'Differences between the two records stay as they are; later changes sync by the rule',
       'Sync Hub checked that the records exist, not that they belong together. There is no bulk undo: pairs are unlinked one by one',
+      "The rule's JQL and trigger filters were not checked: later changes of a record that does not match them can be skipped",
       '1 other row is left out',
     ],
     confirmLabel: 'Link 2 pairs',
@@ -427,7 +428,7 @@ test('linking is offered only when every row is checked, and asks with what it w
   await on.app.confirmCsvLink();
   assert.equal(on.asked[0].title, 'Link 1 pair');
   assert.equal(on.asked[0].message, 'Sync Hub links 1 Jira issue with its Freshworks ticket under the rule "Service desk". Nothing is written to Jira or Freshworks.');
-  assert.deepEqual(on.asked[0].details.slice(5), ['This rule is on: a record that changes before its row is linked can get a new copy on the other side']);
+  assert.deepEqual(on.asked[0].details.slice(6), ['This rule is on: a record that changes before its row is linked can get a new copy on the other side']);
 });
 
 test('a confirmed link sends the ready pairs with the basis, ten per request', async () => {
@@ -437,7 +438,7 @@ test('a confirmed link sends the ready pairs with the basis, ten per request', a
   const before = d.sent.length;
   await d.app.confirmCsvLink();
   assert.equal(d.asked.length, 1);
-  assert.deepEqual(d.asked[0].details.slice(5), ['2 other rows are left out']);
+  assert.deepEqual(d.asked[0].details.slice(6), ['2 other rows are left out']);
   assert.deepEqual(plain(d.sent.slice(before).map(r => [r.url, r.body.basis, r.body.pairs.length])),
     [['/api/integrations/r1/links/bulk', 'b1', 10], ['/api/integrations/r1/links/bulk', 'b1', 1]]);
   assert.deepEqual(tally(d.app), { LINKED: 11, INVALID: 1, NOT_FOUND: 1 });

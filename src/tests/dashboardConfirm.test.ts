@@ -368,6 +368,7 @@ test('linking pairs from a CSV file names the connections, what is left alone, t
     'Existing comments, notes and attachments count as already synced and are not copied',
     'Differences between the two records stay as they are; later changes sync by the rule',
     'Sync Hub checked that the records exist, not that they belong together. There is no bulk undo: pairs are unlinked one by one',
+    "The rule's JQL and trigger filters were not checked: later changes of a record that does not match them can be skipped",
     '2 other rows are left out',
     'This rule is on: a record that changes before its row is linked can get a new copy on the other side',
   ]);
