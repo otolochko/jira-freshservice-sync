@@ -181,7 +181,7 @@ export function queuePart(api: ApiClient) {
 
     queueHoldLabel(hold: QueueJobHold): string {
       const labels: Record<QueueHoldKind, string> = {
-        MAINTENANCE: 'Maintenance pause', SCHEDULE: 'Operating schedule', RATE_LIMIT: 'Provider rate limit', CONNECTION: 'Connection unavailable',
+        MAINTENANCE: 'Maintenance', SCHEDULE: 'Operating schedule', RATE_LIMIT: 'Provider rate limit', CONNECTION: 'Connection unavailable',
         RECORD_BUSY: 'Record busy', RETRY: 'Retry after an error', DELAY: 'Scheduled for later'
       };
       return labels[hold.kind];
@@ -196,7 +196,10 @@ export function queuePart(api: ApiClient) {
     queueHoldText(hold: QueueJobHold, job: QueueListJob): string {
       const until = this.queueDate(hold.until);
       switch (hold.kind) {
-        case 'MAINTENANCE': return 'Waits until sync is resumed in Settings';
+        case 'MAINTENANCE': {
+          const resumed = 'Waits until sync is resumed in Settings';
+          return hold.detail ? hold.detail + (hold.until ? '. Ends ' + until : '. ' + resumed) : resumed;
+        }
         case 'SCHEDULE': return hold.detail || "Postponed by the rule's operating schedule until " + until;
         case 'RATE_LIMIT': return hold.detail ? 'Paused for ' + hold.detail + ' until ' + until : "Parked until its site's rate-limit pause ends at " + until;
         case 'CONNECTION': return hold.detail ? hold.detail + '. Checked again every minute' : 'Checks its connections again at ' + until;
@@ -221,7 +224,7 @@ export function queuePart(api: ApiClient) {
     },
 
     /**
-     * The button of a hold: Settings (maintenance pause), the rule editor (the Sync rules tab when the rule is not
+     * The button of a hold: Settings (maintenance), the rule editor (the Sync rules tab when the rule is not
      * loaded) or Connections. Navigation only; no request is sent and nothing is saved.
      */
     openQueueHold(hold: QueueJobHold, job: QueueListJob): void {
@@ -350,7 +353,9 @@ export function queuePart(api: ApiClient) {
         const res = await api.request(id ? '/api/queue/' + encodeURIComponent(id) + '/retry' : '/api/queue/retry-all', { method: 'POST' });
         const data = await res.json();
         if (!res.ok) throw new Error(data.error || 'Retry failed');
-        this.notify(`Requeued ${data.requeued}, skipped ${data.skipped} (already pending)`, 'success');
+        this.notify(`Requeued ${data.requeued}, skipped ${data.skipped} (already pending)`
+          + (data.maintenance ? '. ' + this.heldNote(data.maintenance) : data.held ? '. ' + plural(data.held, 'job') + (data.held === 1 ? ' waits' : ' wait') + ' for maintenance' : ''),
+          data.maintenance || data.held ? 'info' : 'success');
         await this.fetchStats();
       } catch (e) {
         this.notify((e as Error).message, 'error');

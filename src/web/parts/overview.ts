@@ -35,7 +35,7 @@ function ruleStatus(app: App, rule: IntegrationRule): [string, number] {
   if (app.integrationSummary[rule.id]?.failedJobs) return ['Failed jobs', 0];
   const health = app.health;
   if (!health || !app.engineOnline || health.status === 'error') return ['Unknown', 2];
-  if (app.maintenancePaused) return ['Maintenance', 2];
+  if (app.ruleHeld(rule.id)) return ['Maintenance', 2];
   const now = new Date(health.checkedAt || Date.now());
   if (!isWithinSchedule(rule, now).allowed) return ['Outside schedule', 2];
   const directions = rule.direction === 'BIDIRECTIONAL' ? ['JIRA_TO_FRESH', 'FRESH_TO_JIRA'] : [rule.direction];

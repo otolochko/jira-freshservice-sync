@@ -253,7 +253,8 @@ test('POST /api/integrations/:id/poll: auth, 503, 404, every 409 with its fields
     assert.equal((await f.poll('missing')).statusCode, 404, 'an unknown rule is 404 also while paused');
     const paused = await f.poll('both');
     assert.equal(paused.statusCode, 409);
-    assert.deepEqual(paused.json(), { error: 'Sync is paused for maintenance; resume it before polling' });
+    assert.deepEqual(paused.json(), { error: 'Sync is paused for maintenance; resume it before polling',
+      maintenance: { detail: 'Sync is paused for maintenance', until: null } });
     setMaintenancePaused(f.db, false);
 
     f.db.saveIntegration(rule({ id: 'off', enabled: false }));

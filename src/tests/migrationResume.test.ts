@@ -5,13 +5,15 @@ import os from 'node:os';
 import path from 'node:path';
 import { AppDatabase, connectionSiteKey } from '../db/database.js';
 import { adfToText, descriptionToAdf } from '../services/jira/adfHelper.js';
-import { MAINTENANCE_START_ERROR, MigrationEngine, MigrationError } from '../services/migration/migrationEngine.js';
+import { MigrationEngine, MigrationError } from '../services/migration/migrationEngine.js';
 import { QueueWorker } from '../services/queue/queueWorker.js';
 import { RateLimitPause } from '../services/queue/rateLimitPause.js';
 import { linkState } from '../services/sync/linkSnapshots.js';
 import { SyncEngine } from '../services/sync/syncEngine.js';
 import type { Connection, IntegrationRule, MigrationTask } from '../types/index.js';
 import { TEST_FRESH_CONFIG, TEST_JIRA_CONFIG, addFreshConnection, addJiraConnection, saveConnectedIntegration } from './helpers/connections.js';
+
+const MAINTENANCE_START_ERROR = 'Sync is paused for maintenance; resume it before starting a migration';
 
 /**
  * JFSHD-164: a historical migration lists its records, syncs them one by one, and can be paused, stopped by a restart,

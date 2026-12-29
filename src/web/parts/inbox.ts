@@ -487,7 +487,9 @@ export function inboxPart(api: ApiClient) {
         });
         const data = await res.json().catch(() => ({}));
         if (!res.ok) { update({ busy: false, error: data.error || 'Resolve failed (HTTP ' + res.status + ')' }); return; }
-        this.notify(data.queued ? 'Resolved: the queued sync links the pair' : 'Resolved; nothing was queued because the rule is disabled or does not sync this direction', data.queued ? 'success' : 'info');
+        const held = data.queued && data.maintenance ? '. ' + this.heldNote(data.maintenance) : '';
+        this.notify(data.queued ? 'Resolved: the queued sync links the pair' + held : 'Resolved; nothing was queued because the rule is disabled or does not sync this direction',
+          data.queued && !held ? 'success' : 'info');
         const { [marker]: _resolved, ...rest } = this.inboxResolve;
         this.inboxResolve = rest;
         await this.fetchInbox();
@@ -540,7 +542,9 @@ export function inboxPart(api: ApiClient) {
           const res = await api.request(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
           const data: RejectIntentResponse = await res.json().catch(() => ({}));
           if (res.ok) {
-            this.notify(data.queued ? 'Rejected: the queued sync creates the record again' : 'Rejected; nothing was queued because the rule is disabled or does not sync this direction', data.queued ? 'success' : 'info');
+            const held = data.queued && data.maintenance ? '. ' + this.heldNote(data.maintenance) : '';
+            this.notify(data.queued ? 'Rejected: the queued sync creates the record again' + held : 'Rejected; nothing was queued because the rule is disabled or does not sync this direction',
+              data.queued && !held ? 'success' : 'info');
             const { [marker]: _rejected, ...rest } = this.inboxResolve;
             this.inboxResolve = rest;
             await this.fetchInbox();

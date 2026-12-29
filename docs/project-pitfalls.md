@@ -2412,22 +2412,38 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
   rule), `src/tests/dashboardInbox.test.ts` (also the view switch, filters, paging and clamps, the drill-down and its
   refresh, the record search, the Activity logs jump and the markup), `src/tests/dashboardWriteSafety.test.ts`.
 
-## 23. The maintenance pause holds work; it never fails or advances it
+## 23. Maintenance holds work; it never fails or advances it
 
-- **Rule:** the global maintenance pause (setting `maintenance_paused`, `src/db/maintenance.ts`, `POST /api/settings/maintenance`)
-  is checked by each background loop before it starts work, through the `isPaused` option the server wires to
-  `maintenanceState(db).paused`. The queue worker checks it at the top of `processNext`, in every slot, **before**
-  `claimNextJob`: no claim, no attempt, no `postponeJob`, no outcome counted, no deferral recorded; jobs that are already
+Maintenance is the manual pause (setting `maintenance_paused`, `POST /api/settings/maintenance`) and the planned one-time
+windows (table `maintenance_windows`, JFSHD-186, `/api/settings/maintenance/windows`). They are stored apart, and ending
+one never ends the other.
+
+- **Rule (one gate):** `readMaintenance` in `src/db/maintenance.ts` is the only place that decides what is held: every rule
+  under the pause or a window without a connection, else each rule that uses the window's connection **on either side**, so
+  both directions wait (a sync reads and writes both records). Polling, the queue worker, migrations, Poll Now, manual
+  link, the automatic settings check, health, the Inbox, metrics, the Queue page, the routing check and the trace context
+  all ask it. The dashboard gets the held rules from the server (`maintenanceWindows[].rules`) and never matches
+  connections itself.
+- **Rule (nothing starts or ends a window):** a window is a row and the clock: it holds from `starts_at` (included) to
+  `ends_at` (excluded), a `MANUAL` one until an operator closes it (`closed_at`). There is no timer, no "started" flag and
+  no in-memory copy, so a restart in the middle of a window or after it gives the same answer. Do not add a job that
+  activates windows.
+- **Rule:** each background loop asks before it starts work: `isPaused()` for every rule, `isPaused(integrationId)` for
+  one, and the worker's `heldRules()`. The queue worker asks at the top of `processNext`, in every slot, **before**
+  `claimNextJob`; the jobs of the rules a window holds are left out of the claim (`ClaimFairness.held`), whole integrations at
+  a time, so a held `MANUAL` job never blocks another rule's lower tier: no claim, no attempt, no `postponeJob`, no outcome counted, no deferral recorded; jobs that are already
   running finish normally (one may be in the middle of a creation, §5/§7). Never pause by `QueueWorker.stop()`/`start()`
   (the stop waits for every running job, up to the watchdog; a start re-arms only idle slots while a slot still
   finishing a job re-arms itself, §35; a start after a watchdog trip is a no-op) or by
   `parkQueueJobsForConnections` (it rewrites `scheduled_at` and breaks the queue order).
-- **Rule:** polling checks the pause at the top of `scan`, before each rule and each direction, and in `isActive`. A
+- **Rule:** polling checks maintenance at the top of `scan`, before each rule (before its clients are built) and each direction, and in `isActive`. A
   direction that is reading pages stops when its current page request returns, without queueing that page and without
-  `completePollingCycle` (§8: the checkpoint never moves past what was queued). Nothing writes `polling_state` while
-  paused; in particular the no-clients branch (also for a connection that cannot be read) does not call
+  `completePollingCycle` (§8: the checkpoint never moves past what was queued). A dropped page abandons the whole cycle
+  (`dropped`), whatever a later look at the clock says: a window can end between two looks, and a cycle completed then would
+  move the checkpoint past the page nobody queued. Nothing writes the `polling_state` of a rule while
+  it is held; in particular the no-clients branch (also for a connection that cannot be read) does not call
   `failPollingCycle`. Keep `PollingService.stop()` for shutdown only (it sets `stopping`, which `start()` must clear).
-- **Rule:** historical migration refuses a start, resume or retry with 409 while paused (also when the pause began while
+- **Rule:** historical migration refuses a start, resume or retry with 409 while its rule is held (also when that began while
   the start counted the items); a dry run only reads and stays allowed. A running task waits in `waitForRateLimit` before each
   listing page and each item sync, in 1 s slices so cancellation and shutdown are noticed; it stays `RUNNING`, so
   connection changes of its rule still return 409. An item whose sync already began finishes it with all its writes,
@@ -2436,38 +2452,61 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
   still waits for a site's rate-limit pause).
 - **Rule:** manual pushes, resyncs, retries, `POST /api/sync/manual`, creation-intent resolutions and rejections and
   the initial sync of a manual link are accepted while paused; their jobs wait in the queue and run after the resume against the state
-  then (normal queue semantics, §13). Rules keep `enabled`.
+  then (normal queue semantics, §13). Rules keep `enabled`. The answer says that the job waits: `maintenance` (`detail`, `until`),
+  absent when nothing holds the rule; a new route that queues work adds `waitsFor`. `POST /api/queue/retry-all` spans rules, so it
+  counts the waiting jobs instead (`held`).
 - **Rule:** a route that writes to Jira or Freshworks inside the request, not through the queue, must refuse while
-  paused, because no loop can hold it. The only one is the manual link with pairing artifacts
+  its rule is held, because no loop can hold it. The only one is the manual link with pairing artifacts
   (`POST /api/integrations/:id/links`, `pairingArtifacts` defaults to true: ID fields, remote link, pairing comment and
   note): 409 after the 404 of an unknown rule and before any provider call. Without artifacts the link only reads, stores
   the pair and queues its initial sync, which waits, so it stays accepted. The creation-intent resolution and rejection only read
   (the reject's marker search) and queue. A new route that writes inline needs the same check, and the docs must not promise more than the loops hold.
 - **Rule:** health, the Inbox and metrics must not report the pause's own waiting as problems, and must agree.
-  `buildHealthReport` reads the setting once into `report.maintenance`; polling directions are not monitored while
-  paused (rows keep their data, `stale: false`), and `isQueueStale(report, nowMs)` is the one predicate for the
-  waiting-queue problem and the Inbox `QUEUE_STALE` item. The Inbox reads the pause from the same report, never from
-  the database again (§22). After a resume, polling staleness counts from `max(lastCompletedAt, resumedAt)` and the
-  queue wait from `min(age, now - resumedAt)`, so the backlog has the usual window to drain. The pause is not a
-  `HealthProblem` (any problem makes the report `degraded` and needs an Inbox item) and not an Inbox item (it would
-  count in the badge): the dashboard banner and the status label show it. `sync_hub_maintenance_paused` is 1 and
-  `sync_hub_integration_active` 0 while paused; the raw queue-age and polling gauges stay raw, also after the resume, so
-  `sync_hub_maintenance_resumed_timestamp_seconds` (0 before the first resume) lets alert rules count from the resume
+  `buildHealthReport` reads the gate once: `report.maintenance` is the pause, `report.maintenanceWindows` the windows in
+  effect; the directions of a held rule are not monitored (rows keep their data, `stale: false`, coverage `PAUSED`), and
+  `report.queue.overdueSeconds` (`queueWaitOf`, null when no job has waited too long) is the one answer for the waiting-queue
+  problem and the Inbox `QUEUE_STALE` item, and the number both print: the oldest due job may be one that has only just been
+  released, while another rule's is the stuck one. The
+  Inbox reads both from the same report, never from the database again (§22). While only some rules are held, their due jobs
+  count neither in `overdueSeconds` nor in `oldestDueAgeSeconds`: a window of one connection must not look like a stuck queue, or hide
+  one. Afterwards polling staleness counts from `max(lastCompletedAt, end)` and the queue wait from `min(age, now - end)`,
+  `end` being the last end of a pause or window that held **that** rule (`maintenanceEnds`), so the backlog has the usual
+  window to drain. That is why ended windows stay in the table; one cancelled before its start held nothing and never counts.
+  Maintenance is not a `HealthProblem` (any problem makes the report `degraded` and needs an Inbox item) and not an Inbox item (it would
+  count in the badge), also not a window that waits for an operator to resume it: the dashboard banner and the status label show it,
+  and `sync_hub_maintenance_windows_awaiting_resume` lets monitoring alert on a forgotten one, because no other suggested
+  alert shows it.
+  `sync_hub_maintenance_paused` is 1 only while every rule is held, and `sync_hub_integration_active` is 0 for each held rule;
+  the polling gauges stay raw, and so does the queue age after the end, so
+  `sync_hub_maintenance_resumed_timestamp_seconds` (the last end of any pause or window, 0 before the first) lets alert rules count from it
   as health does (`unless on() (time() - sync_hub_maintenance_resumed_timestamp_seconds < 900)`, docs/deployment.md; 900 s is
   the queue grace, health's polling grace is max(3 × interval, 600 s)).
 - **Why:** a pause that consumed attempts or failed jobs would send alerts and leave closed pairs' work for the daily
   sweep (§12, §20); a pause that advanced a checkpoint would lose the changes made during it (§8); a pause that raised
   problems would turn health `degraded` and fill the Inbox badge for a state the operator chose.
-- **Rule:** the pause is persisted, so a restart while paused stays paused (the server logs a warning at startup), and
-  it is read on every check, so no in-memory copy can disagree with the route.
+- **Rule:** the pause and the windows are persisted, so a restart while held stays held (the server logs a warning at startup), and
+  they are read on every check, so no in-memory copy can disagree with the routes.
+- **Rule (a window's times):** the operator writes local times of an IANA zone; the server stores instants (`localInstants` in
+  `scheduleHelper.ts`, §37). A time the clock skips is refused, and one that occurs twice is refused until the request names
+  its UTC offset: never pick one silently, an hour of writes into a system under maintenance is the difference. The editor
+  sends the offset of an unchanged time, so an edit never moves it. An instant past the year 9999 is refused: bounds are compared
+  as text, and `+010000-…` sorts before every other. The preview and the save run the same `planOf`.
+- **Rule (facts stay):** once a window has started, its start and what it holds cannot change (409); its end, zone, mode
+  and reason can. Moving the start or the connection would rewrite what health and metrics count from.
+- **Known remainders of windows:** a window of a connection does not cover another connection to the same site; the preview
+  names those (`sameSite`), and their rules go on calling a site that may be down. A rule moved to another connection during
+  a window is released at once, and until its first cycle and claim its old waits can show as overdue for some seconds. A
+  restored older snapshot brings its windows back: a `MANUAL` one that was closed after the snapshot holds again until it is
+  ended (the banner shows it).
 - **Known remainders:** a provider request already in flight when the pause starts completes, and a polling failure it
   causes is recorded as usual; a migration item whose sync had begun finishes, and nothing shows it (`processedItems` changes only
   after the item's whole sync; after a pause or cancel the task stays `PAUSING` or `CANCELLING` until that item's sync has
-  ended, so only `PAUSED` or `CANCELLED` shows that it stopped writing, §15), so a window that allows no write at all
+  ended, so only `PAUSED` or `CANCELLED` shows that it stopped writing, §15), so a maintenance that allows no write at all
   needs migrations paused or cancelled well before it; a manual link that passed the check just before the pause
   began still writes its artifacts; unresolved creation intents and side-effect reservations whose retry job waits behind
   the pause count in the Inbox once they are 15 minutes old (§22), because they really are unresolved.
-- **Check:** `src/tests/maintenancePause.test.ts` (setting semantics and invalid rows, routes, the manual link 409 and
+- **Check:** `src/tests/maintenanceWindows.test.ts` (bounds, scope, overlaps, daylight saving, routes, worker with busy slots, polling with a page in
+  flight, migration, restart, health, Inbox, metrics, Queue), `src/tests/dashboardMaintenanceWindows.test.ts`, `src/tests/maintenancePause.test.ts` (setting semantics and invalid rows, routes, the manual link 409 and
   the link without artifacts, worker, polling, migration, health with the post-resume grace, Inbox, metrics with the
   resume timestamp), `src/tests/serverLifecycle.test.ts` (persists across a restart, the started worker claims nothing
   until the resume, and the server's polling and migration engine hold too), `src/tests/dashboardHealth.test.ts`
@@ -2480,12 +2519,12 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
   can run for minutes, and a `scan()` rejection outside the timer's `catch` is an unhandled rejection, which is the
   fatal shutdown path of `src/server.ts`.
 - **Rule:** a request makes its direction due whatever `nextRunAt` says, and nothing more. The operating hours, the site's
-  rate limit (§20) and the maintenance pause (§23) are checked first; the request is consumed only when the direction is
+  rate limit (§20) and maintenance (§23) are checked first; the request is consumed only when the direction is
   taken, after those checks and before the first provider call, and put back when that cycle is abandoned without
   `completePollingCycle` or `failPollingCycle` (a pause that starts, a rule disabled, redirected or moved to another connection during it (§8); the next
   scan drops the key again if the rule no longer polls the direction, and `stop()` is not undone). Otherwise the
   operator's request is lost while `next_run_at` is unchanged. The route refuses up front what the scan would otherwise
-  hold silently: 409 while paused, for a disabled rule, without clients, when a connection of the rule cannot be read
+  hold silently: 409 while the rule is held for maintenance (`maintenance` says by what and until when), for a disabled rule, without clients, when a connection of the rule cannot be read
   (the `ConnectionUnreadableError` message, §25), outside the operating schedule (`reason`,
   `nextAvailable`) and when every polled site is rate limited (`pausedUntil`); 503 when polling is not running.
 - **Why:** discovery outside the hours only queues `POLL_SYNC` jobs that `assertWithinSchedule` defers anyway; a call to a
@@ -3736,6 +3775,10 @@ monitoring and Poll Now. Configuration: docs/configuration.md §3.12; evaluation
   working day that follows one. `workingDays`, when set, replaces `workingOnWeekends`.
   - **Why:** evaluating the window against "the day it started" would need a second calendar rule for every overnight
     case; one predicate per instant is what both the deferral and its confirmation can share.
+- **Rule (a typed local time):** `localInstants` gives every instant a local date and time can mean: none in the hour the
+  clock skips, two in the one that repeats, with their UTC offsets. A feature that stores a moment an operator typed uses it
+  and asks when there are two (maintenance windows, §23); `wallInstants`, which silently takes the end of a gap, is for
+  the recurring schedule only.
 - **Rule (`nextAvailable` is confirmed, positive and terminating):** `findNextAvailable` tries only the instants where
   allowed time can begin (local midnight and the window start of each working, non-holiday day, mapped to instants by
   `wallInstants`: a time in a DST gap becomes the end of the gap, a repeated time gives both occurrences; plus the
@@ -3773,7 +3816,7 @@ monitoring and Poll Now. Configuration: docs/configuration.md §3.12; evaluation
     zone is corrected or cleared. Node 22 lists `Europe/Kiev` in `Intl.supportedValuesOf('timeZone')` but
     accepts `Europe/Kyiv` and `UTC`, which that list leaves out; validation therefore uses `Intl.DateTimeFormat`, not
     the list.
-  - Health staleness counts from the direction's last completed cycle (or the maintenance resume), not from the moment
+  - Health staleness counts from the direction's last completed cycle (or the end of the rule's last maintenance), not from the moment
     the schedule opened. Right after the schedule opens (each morning, after a weekend or a holiday) a direction whose
     last cycle is older than `max(3 × pollingIntervalSeconds, 600)` seconds is reported stale until its first cycle
     completes, usually seconds later. The expression of the Prometheus polling-stalled alert in docs/deployment.md is
@@ -4443,7 +4486,7 @@ real error and the earliest time the worker may claim it. Before, a deferral wro
 - **Rule:** the holds come from `LIVE_HOLD_SQL`, `STORED_HOLD_SQL` and `READY_SQL` in `src/db/database.ts`: one
   definition for the per-row flags and for the `hold` filter of `GET /api/queue`, so a filter and a row never disagree.
   The live gates are read once per listing through the worker's own predicates: `queueGates.ts` (a rule's connection
-  problem, the rate-limited connections), `isWithinSchedule` (§37), `maintenanceState` (§23) and
+  problem, the rate-limited connections), `isWithinSchedule` (§37), `readMaintenance` (§23) and
   `QueueWorker.runningDedupKeys()`. Do not write a second copy of a gate for the explanation. A deferral writes
   `deferral_reason`, `deferred_at` and `scheduled_by` (a kind: `SCHEDULE`, `RATE_LIMIT`, `CONNECTION`, `RECORD_BUSY`;
   `RETRY` for a failed attempt's delay) and gives back the attempt; `last_error` holds real errors only (a failed
@@ -5020,9 +5063,9 @@ docs/database.md (the trace file); behaviour: docs/sync-engine.md (Debug traces)
 - **Rule:** health and the Inbox never call a provider. They read the stored row (`metadataItems`), for enabled rules
   with a current result only.
 - **Rule:** the server timer checks at most one rule per minute, the one due the longest among those polling is expected
-  for (enabled, both connections, inside the operating schedule), whose sites are not rate limited, and not while sync is
-  paused. A rule is due again 24 hours after a check, or 1 hour after one that a rate limit, outage or missing answer
-  left incomplete. **Check now** (`POST`) ignores the schedule, the pause and the on/off state.
+  for (enabled, both connections, inside the operating schedule), whose sites are not rate limited and which maintenance
+  does not hold (§23). A rule is due again 24 hours after a check, or 1 hour after one that a rate limit, outage or missing answer
+  left incomplete. **Check now** (`POST`) ignores the schedule, maintenance and the on/off state.
 - **Rule:** a check sends at most 60 requests, one after another, and none after 120 seconds. A 429 goes through
   `applyRateLimit` and ends the reads of that site only; so does an outage or a missing answer. Another failure without
   an HTTP status, such as an answer over the 5 MB of `diagnosticRead`, leaves only its own list `NOT_CHECKED` and is not

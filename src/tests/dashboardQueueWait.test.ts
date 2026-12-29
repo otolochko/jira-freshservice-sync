@@ -45,7 +45,7 @@ test('labels, dots and texts of every hold kind', () => {
   const until = at(app, '2026-12-18T12:30:00.000Z');
   assert.ok(until.length > 0);
   const cases: Array<[any, string, string, string]> = [
-    [hold('MAINTENANCE', { until: null, fix: 'SETTINGS' }), 'Maintenance pause', 'bg-amber-400', 'Waits until sync is resumed in Settings'],
+    [hold('MAINTENANCE', { until: null, fix: 'SETTINGS' }), 'Maintenance', 'bg-amber-400', 'Waits until sync is resumed in Settings'],
     [hold('SCHEDULE', { detail: 'Outside working hours; opens Monday 09:00 (Europe/Kyiv)' }), 'Operating schedule', 'bg-amber-400', 'Outside working hours; opens Monday 09:00 (Europe/Kyiv)'],
     [hold('SCHEDULE'), 'Operating schedule', 'bg-amber-400', "Postponed by the rule's operating schedule until " + until],
     [hold('RATE_LIMIT', { detail: 'Acme Jira' }), 'Provider rate limit', 'bg-amber-400', 'Paused for Acme Jira until ' + until],
@@ -325,7 +325,7 @@ test('the filter row has named selects with the documented values, and Waiting f
   assert.ok(selects[2].attrs.includes(`x-show="queueStatus === 'PENDING'"`));
   assert.deepEqual(selects[1].options, [['', 'All priorities'], ['MANUAL', 'Manual'], ['DISCOVERY', 'Discovery'], ['RESYNC', 'Resync'], ['SWEEP', 'Sweep']]);
   assert.deepEqual(selects[2].options, [
-    ['', 'Any reason'], ['READY', 'Ready for a worker'], ['MAINTENANCE', 'Maintenance pause'], ['SCHEDULE', 'Operating schedule'], ['RATE_LIMIT', 'Provider rate limit'],
+    ['', 'Any reason'], ['READY', 'Ready for a worker'], ['MAINTENANCE', 'Maintenance'], ['SCHEDULE', 'Operating schedule'], ['RATE_LIMIT', 'Provider rate limit'],
     ['CONNECTION', 'Connection'], ['RECORD_BUSY', 'Record busy'], ['RETRY', 'Retry after an error'], ['DELAY', 'Scheduled for later'],
   ]);
   assert.ok(page.includes('x-show="queueFiltersActive"') && page.includes('@click="clearQueueFilters()"') && page.includes('>Clear filters<'));

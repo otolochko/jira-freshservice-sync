@@ -565,8 +565,10 @@ export function linksPart(api: ApiClient) {
         });
         if (seq !== this.linkPushSeq) return;
         if (!res.ok) throw new Error((await res.json().catch(() => ({}))).error || 'Failed to enqueue manual sync');
-        const { jobId } = await res.json();
+        const { jobId, maintenance } = await res.json();
         if (seq !== this.linkPushSeq) return;
+        // A job held for maintenance does not finish within the minute it would be tracked.
+        if (maintenance) { finish({ tone: 'pending', text: 'Queued. ' + this.heldNote(maintenance) }); return; }
         const tracked = await this.trackLinkJob(jobId, seq);
         if (!tracked) return;
         const { job, run } = tracked;
@@ -647,6 +649,7 @@ export function linksPart(api: ApiClient) {
         const data = await res.json().catch(() => ({}));
         if (seq !== this.linkPushSeq) return;
         if (!res.ok) throw new Error(data.error || 'Resync failed (HTTP ' + res.status + ')');
+        if (data.maintenance) { finish({ tone: 'pending', text: 'Queued. ' + this.heldNote(data.maintenance) }); return; }
         const tracked = await this.trackLinkJob(data.jobId, seq);
         if (!tracked) return;
         finish(this.linkPushOutcome(tracked.job, tracked.run, link));

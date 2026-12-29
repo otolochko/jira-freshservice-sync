@@ -449,7 +449,7 @@ test('an export filtered by record has the record context: link, jobs with holds
   assert.ok(job, block);
   assert.match(job, /\| POLL_SYNC \| PENDING \| tier DISCOVERY \| rule r1 \| attempts 1\/5 \| scheduled \S+ by RETRY \| updated .* \| last error: Jira said no: \[credentials\] token=\[redacted\]$/);
   const waits = lines[lines.indexOf(job) + 1];
-  assert.match(waits, /^# {5}waits: MAINTENANCE until its condition ends; RETRY until \S+ \| not before unknown$/);
+  assert.match(waits, /^# {5}waits: MAINTENANCE until its condition ends \(Sync is paused for maintenance\); RETRY until \S+ \| not before unknown$/);
   assert.ok(lines.some(line => line.startsWith('#   job job-resync | RESYNC_LINK | FAILED | tier RESYNC | rule r1 | attempts 5/5 ') && line.endsWith('| last error: gave up')), block);
   assert.ok(!block.includes('job-other'));
   assert.ok(lines.includes(`#   ignored under rule r2 | JIRA SD-1 | connection ${ids.jiraConnectionId} | counterpart #55 | reason duplicate | since ${lines.find(line => line.startsWith('#   ignored'))!.split('since ')[1]}`));

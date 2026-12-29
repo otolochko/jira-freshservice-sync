@@ -1,5 +1,5 @@
 import { connectionSiteKey, ConnectionUnreadableError, type AppDatabase } from '../../db/database.js';
-import { maintenanceState } from '../../db/maintenance.js';
+import { covers, describeWindow, readMaintenance } from '../../db/maintenance.js';
 import type { FreshTicket, IntegrationRule, JiraIssue, RoutingCheckResult, RoutingCheckRule, RoutingCheckStep, RoutingHolder, RoutingOutcome, SyncLink } from '../../types/index.js';
 import type { FreshClient } from '../freshservice/freshClient.js';
 import { adfToHtml } from '../jira/adfHelper.js';
@@ -276,11 +276,14 @@ export async function checkRouting(deps: RoutingCheckDeps, input: RoutingCheckIn
       // Seen live (2026-12-23): Jira Cloud answers jql/match for an unknown field or a syntax error with no match and no error.
       : `Does not match the JQL filter, or the JQL is not valid (Jira answers both alike; the rule editor's JQL test tells them apart): ${jql}` };
 
+  const maintenance = readMaintenance(db, now.getTime());
   const blockersOf = (rule: IntegrationRule): string[] => {
     const connectionProblem = ruleConnectionProblem({ getClients: () => rule.jiraConnectionId && rule.freshConnectionId
       ? syncEngine.clientsForConnections(rule.jiraConnectionId, rule.freshConnectionId) : null }, rule);
     const schedule = isWithinSchedule(rule, now);
     return [
+      // The windows of its connections, also while every rule is held: that is one note of the whole answer (`maintenance`), and may end first.
+      ...maintenance.windows.filter(window => window.connectionId !== null && covers(window, rule)).map(window => describeWindow(window, now.getTime())),
       connectionProblem,
       schedule.allowed ? null : schedule.reason || 'Outside schedule',
       ...(rateLimitPause ? rateLimitedConnectionIds(rateLimitPause, rule).map(id => `The provider rate limit pauses connection '${connectionRef(id).name}'`) : [])
@@ -376,7 +379,8 @@ export async function checkRouting(deps: RoutingCheckDeps, input: RoutingCheckIn
     record: { system: isJira ? 'jira' : 'fresh', id: own.id, requestedId, title: own.title, connection: connectionRef(input.connectionId) },
     holders,
     overlap: results.filter(rule => rule.enabled && rule.outcome === 'MATCH').length > 1,
-    maintenancePaused: maintenanceState(db).paused,
+    maintenancePaused: maintenance.holdsAll,
+    maintenance: maintenance.holdsAll ? maintenance.holdOf(null) : null,
     rules: results
   };
 }

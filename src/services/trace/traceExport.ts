@@ -182,12 +182,13 @@ function renderContextJob(indent: string, job: ContextJob): string {
 /**
  * The `# context` block of a file filtered by record or run: per record its links (the `linkRow` whitelist and
  * `linkSideState` per side), queue jobs with their holds, ignored rows and creation intents; the run's queue job; per
- * rule its gates and polling state; the maintenance pause. Every text is one sanitized line.
+ * rule its gates and polling state; the maintenance pause and windows. Every text is one sanitized line.
  */
 export function renderRecordContext(context: RecordContext): string {
   let text = `# context (read-only; read ${context.readAt}): what the hub holds now about the records of this file\n`;
   if (context.error) return `${text}# ${oneLine(context.error)}\n`;
   text += `# maintenance pause: ${context.maintenance.paused ? `on${context.maintenance.since ? ` since ${oneLine(context.maintenance.since)}` : ''} (the worker claims nothing, polling reads nothing)` : 'off'}\n`;
+  for (const window of context.maintenance.windows) text += `# maintenance window in effect: ${oneLine(window)}\n`;
   for (const record of context.records.items) {
     text += `# record ${oneLine(record.ref)}\n`;
     if (!record.provider) { text += '#   not a Jira key or Freshworks ticket id: nothing to look up\n'; continue; }

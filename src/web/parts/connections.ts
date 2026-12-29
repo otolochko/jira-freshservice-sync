@@ -211,7 +211,7 @@ export function connectionsPart(api: ApiClient) {
         message: 'Delete the connection "' + c.name + '"?',
         details: rules.length
           ? ['Used by: ' + rules.join(', '), 'The server refuses to delete it until these rules use another connection']
-          : ['No integration rule uses it', 'Deleted: its stored credentials'],
+          : ['No integration rule uses it', 'Deleted: its stored credentials and any maintenance windows planned for it'],
         confirmLabel: 'Delete connection',
         tone: 'danger'
       })) return;

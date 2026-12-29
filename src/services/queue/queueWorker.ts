@@ -43,8 +43,10 @@ export type JobOutcome = 'completed' | 'failed' | 'retried' | 'deferred';
 export interface QueueWorkerOptions {
   jobTimeoutMs?: number;
   terminate?: () => void;
-  /** The maintenance pause: while it returns true no job is claimed (default: never paused). */
+  /** Maintenance of every rule: while it returns true no job is claimed (default: never paused). */
   isPaused?: () => boolean;
+  /** The rules a maintenance window holds: their jobs are not claimed, the others' are (default: none). */
+  heldRules?: () => string[];
   /** Jobs run at once, each in its own slot (1–10; default 1, the server passes `QUEUE_CONCURRENCY`). */
   concurrency?: number;
   /** Where the debug trace of each job execution goes (Project Pitfalls §48); none: nothing is traced. */
@@ -112,6 +114,7 @@ export class QueueWorker {
   private readonly jobTimeoutMs: number;
   private readonly terminate: () => void;
   private readonly isPaused: () => boolean;
+  private readonly heldRules: () => string[];
   private readonly outcomes = new Map<string, number>();
   private readonly traceSink: TraceSink | undefined;
   private watchdogStopped: Promise<void>;
@@ -134,6 +137,7 @@ export class QueueWorker {
     if (!Number.isFinite(this.jobTimeoutMs) || this.jobTimeoutMs <= 0) throw new RangeError('jobTimeoutMs must be positive and finite');
     this.terminate = options.terminate ?? (() => process.exit(1));
     this.isPaused = options.isPaused ?? (() => false);
+    this.heldRules = options.heldRules ?? (() => []);
     this.traceSink = options.traceSink;
     this.concurrency = options.concurrency ?? 1;
     if (!Number.isInteger(this.concurrency) || this.concurrency < MIN_QUEUE_CONCURRENCY || this.concurrency > MAX_QUEUE_CONCURRENCY) {
@@ -205,14 +209,16 @@ export class QueueWorker {
   }
 
   /**
-   * The worker's side of a fair claim: its running jobs, its round-robin history, and at most N - 1 background jobs at
-   * once, so with two or more slots a manual or discovery job always finds a slot free of sweeps and bulk resyncs.
+   * The worker's side of a fair claim: its running jobs, its round-robin history, the rules held for maintenance, and at
+   * most N - 1 background jobs at once, so with two or more slots a manual or discovery job always finds a slot free of
+   * sweeps and bulk resyncs.
    */
   private claimFairness(): ClaimFairness {
     return {
       running: [...this.running.values()],
       lastClaimed: this.lastClaimed,
-      maxBackground: this.concurrency > 1 ? this.concurrency - 1 : undefined
+      maxBackground: this.concurrency > 1 ? this.concurrency - 1 : undefined,
+      held: this.heldRules()
     };
   }
 
@@ -240,7 +246,7 @@ export class QueueWorker {
 
   /** Claims one job and runs it; false when nothing was claimed (or the job was abandoned to the watchdog). */
   private async processNext(): Promise<boolean> {
-    // The maintenance pause holds jobs before the claim: no attempt is used and no outcome counted; a running job finishes.
+    // Maintenance holds jobs before the claim (of some rules only: claimFairness): no attempt is used and no outcome counted; a running job finishes.
     if (this.isPaused()) return false;
     const job = this.db.claimNextJob(this.claimFairness());
     if (!job) return false;

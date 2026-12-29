@@ -1,6 +1,7 @@
 import type { ApiClient } from '../apiClient.js';
 import type { App } from '../app.js';
 import type { BackupStatus, HealthPollingRow, LinkedSweepStatus, PollingCoverage, SettingSource, TraceRetentionConfig, TraceStoreStatus } from '../dto.js';
+import { plural } from './confirm.js';
 
 /** The trace retention fields: the limits the server accepts, the label of the field and the environment variable behind it. */
 const TRACE_RETENTION_FIELDS = {
@@ -10,7 +11,7 @@ const TRACE_RETENTION_FIELDS = {
 } as const;
 type TraceRetentionKey = keyof typeof TRACE_RETENTION_FIELDS;
 
-/** The Settings tab: maintenance pause, scheduled-sync status, log and debug trace retention and database backups. */
+/** The Settings tab: maintenance pause (the windows are maintenanceWindows.ts), scheduled-sync status, log and debug trace retention and database backups. */
 export function settingsPart(api: ApiClient) {
   return {
     retentionForm: { logsDays: 30, source: 'default' } as { logsDays: number; source: string },
@@ -188,8 +189,11 @@ export function settingsPart(api: ApiClient) {
         });
         const data = await res.json();
         if (!res.ok) throw new Error(data.error || (paused ? 'Failed to pause sync' : 'Failed to resume sync'));
-        this.notify(paused ? 'Sync paused for maintenance' : 'Sync resumed');
         await this.fetchHealth();
+        // From the windows alone: a health report that could not be read again still shows the pause.
+        if (!paused && this.maintenanceWindowsInEffect.some(item => item.connection === null)) this.notify('The pause is lifted; a maintenance window still holds sync', 'info');
+        else if (!paused && this.maintenanceHeldRuleCount) this.notify('The pause is lifted; maintenance windows still hold ' + plural(this.maintenanceHeldRuleCount, 'rule'), 'info');
+        else this.notify(paused ? 'Sync paused for maintenance' : 'Sync resumed');
         if (this.tab === 'inbox') void this.fetchInbox();
       } catch (e) {
         this.notify((e as Error).message, 'error');

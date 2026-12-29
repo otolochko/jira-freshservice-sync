@@ -74,6 +74,12 @@
         <span class="mt-1 w-2 h-2 rounded-full shrink-0 bg-amber-400" aria-hidden="true"></span>
         <span x-text="'Sync is paused for maintenance' + (maintenanceSince ? ' since ' + maintenanceSince : '') + '. Resume it from the banner or the Settings tab.'"></span>
       </p>
+      <template x-for="item in maintenanceWindowsInEffect" :key="item.id">
+        <p class="flex items-start gap-2.5 text-xs text-fg">
+          <span class="mt-1 w-2 h-2 rounded-full shrink-0 bg-amber-400" aria-hidden="true"></span>
+          <span class="min-w-0 break-words" x-text="windowTitle(item) + '. ' + windowEndText(item) + '.'"></span>
+        </p>
+      </template>
         <dl x-show="health" class="space-y-2 text-xs">
           <div class="flex justify-between gap-2" :title="healthMetrics.dbTitle"><dt class="text-slate-500">Database</dt>
             <dd class="tabular-nums" :class="healthMetrics.dbWarn ? 'text-rose-400' : 'text-slate-400'" x-text="healthMetrics.db"></dd></div>
@@ -166,7 +172,7 @@
           class="relative flex items-center gap-2.5 h-6 w-full text-xs font-medium whitespace-nowrap rounded-md cursor-pointer transition-colors hover:text-fg focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-400"
           :class="[engineOnline ? 'text-slate-400' : 'text-rose-400', sidebarCollapsed ? 'justify-center' : 'px-1.5']">
           <span class="relative flex w-2 h-2 shrink-0" aria-hidden="true">
-            <span x-show="healthState === 'ok' && !maintenancePaused" class="absolute inset-0 rounded-full bg-emerald-400 opacity-60 motion-safe:animate-ping"></span>
+            <span x-show="healthState === 'ok' && !maintenanceActive" class="absolute inset-0 rounded-full bg-emerald-400 opacity-60 motion-safe:animate-ping"></span>
             <span class="relative w-2 h-2 rounded-full" :class="healthDotClass"></span>
           </span>
           <span :class="sidebarCollapsed ? 'sr-only' : ''" x-text="healthLabel"></span>
@@ -228,7 +234,7 @@
         <button type="button" popovertarget="health-popover" aria-controls="health-popover" :title="healthLabel"
           class="flex items-center justify-center min-w-9 h-9 gap-2 text-xs font-medium whitespace-nowrap rounded-md cursor-pointer transition-colors hover:text-fg focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-400" :class="engineOnline ? 'text-slate-400' : 'text-rose-400'">
           <span class="relative flex w-2 h-2" aria-hidden="true">
-            <span x-show="healthState === 'ok' && !maintenancePaused" class="absolute inset-0 rounded-full bg-emerald-400 opacity-60 motion-safe:animate-ping"></span>
+            <span x-show="healthState === 'ok' && !maintenanceActive" class="absolute inset-0 rounded-full bg-emerald-400 opacity-60 motion-safe:animate-ping"></span>
             <span class="relative w-2 h-2 rounded-full" :class="healthDotClass"></span>
           </span>
           <span class="sr-only sm:not-sr-only" x-text="healthLabel"></span>
@@ -292,6 +298,16 @@
       <span><i class="icon-circle-pause mr-2" aria-hidden="true"></i><span x-text="'Sync is paused for maintenance' + (maintenanceSince ? ' since ' + maintenanceSince : '') + '. Polling, the queue worker and historical migrations wait; manual pushes are queued and run after the resume.'"></span></span>
       <button type="button" @click="setMaintenancePaused(false)" :disabled="maintenanceBusy" class="shrink-0 px-4 py-2 rounded-lg bg-amber-500 hover:bg-amber-400 text-black text-xs font-medium cursor-pointer disabled:opacity-50" x-text="maintenanceBusy ? 'Resuming…' : 'Resume sync'"></button>
     </div>
+    <!-- Maintenance windows in effect, one strip each -->
+    <template x-for="item in maintenanceWindowsInEffect" :key="item.id">
+      <div role="status" class="mb-6 flex flex-col sm:flex-row sm:items-center justify-between gap-3 rounded-md border border-amber-500/30 bg-amber-500/10 px-4 py-3 text-sm text-amber-200">
+        <div class="min-w-0 break-words space-y-1">
+          <p><i class="icon-circle-pause mr-2" aria-hidden="true"></i><span class="font-semibold" x-text="windowTitle(item)"></span><span x-text="': ' + item.reason"></span></p>
+          <p class="text-xs" x-text="(item.state === 'AWAITING_RESUME' ? 'Planned until ' : 'Until ') + item.endText + '. ' + windowEndText(item) + '. ' + windowWaitingText(item) + '.'"></p>
+        </div>
+        <button type="button" @click="endWindow(item)" :disabled="!!maintenanceWindowEnding" class="shrink-0 px-4 py-2 rounded-lg bg-amber-500 hover:bg-amber-400 text-black text-xs font-medium cursor-pointer disabled:opacity-50" x-text="windowEndLabel(item)"></button>
+      </div>
+    </template>
 
     <!-- Shared page heading and live-view controls -->
     <header x-cloak class="mb-5 flex flex-wrap items-center justify-between gap-3">
@@ -323,6 +339,8 @@
           <h2 id="manual-sync-title" class="font-semibold text-base text-fg">Manual sync</h2>
           <p class="mt-1 text-xs text-slate-400">Sync one record from the selected source. This bypasses the rule’s schedule and conflict policy.</p>
           <p x-show="maintenancePaused" class="mt-2 text-xs text-amber-400">The job will wait in the queue until maintenance ends.</p>
+          <p x-show="!maintenancePaused && (syncHeld || ruleHeld(manualSyncIntegrationId))" class="mt-2 text-xs text-amber-400"
+            x-text="manualSyncIntegrationId ? 'A maintenance window holds this rule: the job will wait in the queue until it ends.' : 'A maintenance window holds every rule: the job will wait in the queue until it ends.'"></p>
         </div>
         <fieldset :disabled="isManualSyncing" class="min-w-0 space-y-4">
           <label class="block text-xs font-medium text-slate-300">Sync rule
@@ -1687,7 +1705,7 @@
           <select x-show="queueStatus === 'PENDING'" x-model="queueHold" @change="onQueueFilterChange()" aria-label="Waiting for" class="bg-slate-900 border border-slate-700/80 rounded-md px-2.5 py-1.5 text-xs text-fg focus:border-blue-500 transition-colors">
             <option value="">Any reason</option>
             <option value="READY">Ready for a worker</option>
-            <option value="MAINTENANCE">Maintenance pause</option>
+            <option value="MAINTENANCE">Maintenance</option>
             <option value="SCHEDULE">Operating schedule</option>
             <option value="RATE_LIMIT">Provider rate limit</option>
             <option value="CONNECTION">Connection</option>
@@ -2927,6 +2945,7 @@
                       <i x-show="task.status === 'FAILED'" class="icon-triangle-alert text-[11px]"></i>
                       <span x-text="task.status"></span>
                     </span>
+                    <span x-show="migrationWaitText(task)" class="block mt-1 max-w-[240px] break-words text-[11px] text-amber-400" x-text="migrationWaitText(task)"></span>
                     <span x-show="task.pauseReason === 'RESTART'" class="block mt-1 text-[11px] text-slate-400">by a server restart</span>
                     <span x-show="task.pauseReason === 'RULE_CHANGED'" class="block mt-1 text-[11px] text-slate-400">its rule was disabled or changed direction</span>
                   </td>
@@ -3153,7 +3172,7 @@
     <!-- ========================================== -->
     <div x-show="tab === 'settings'" x-cloak class="max-w-4xl space-y-6" aria-labelledby="settings-heading">
       <div>
-        <p class="text-xs text-slate-400">Maintenance pause, scheduled sync status, data retention and database backups</p>
+        <p class="text-xs text-slate-400">Maintenance pause and maintenance windows, scheduled sync status, data retention and database backups</p>
       </div>
 
       <!-- Maintenance pause -->
@@ -3163,12 +3182,145 @@
         </h2>
         <p class="text-xs text-slate-400">Holds polling, the queue worker and historical migrations without disabling any rule, for example while Jira or Freshworks is under maintenance. Manual pushes, resyncs and retries are still accepted and wait in the queue until you resume. Nothing is lost and no retry attempts are used: a job that is running finishes, and polling catches up from its checkpoints after the resume.</p>
         <div class="pt-3 border-t border-slate-800 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-          <p class="text-xs" :class="maintenancePaused ? 'text-amber-400' : 'text-slate-400'"
-            x-text="maintenancePaused ? 'Paused' + (maintenanceSince ? ' since ' + maintenanceSince : '') : health ? 'Sync is running' : ''"></p>
+          <p class="text-xs" :class="maintenanceActive ? 'text-amber-400' : 'text-slate-400'" x-text="maintenancePauseStatus"></p>
           <button type="button" @click="setMaintenancePaused(!maintenancePaused)" :disabled="maintenanceBusy"
             class="shrink-0 px-5 py-2 bg-fg hover:bg-fg/90 text-canvas text-xs font-medium rounded-md transition-colors cursor-pointer disabled:opacity-50"
             x-text="maintenanceBusy ? 'Saving…' : maintenancePaused ? 'Resume sync' : 'Pause sync'"></button>
         </div>
+      </div>
+
+      <!-- Maintenance windows -->
+      <div class="glass-card rounded-lg p-6 border border-slate-800 space-y-4">
+        <h2 id="maintenance-windows-title" class="text-base font-semibold text-fg flex items-center gap-2">
+          <i class="icon-clock text-slate-400" aria-hidden="true"></i><span>Maintenance windows</span>
+        </h2>
+        <p class="text-xs text-slate-400">A window holds sync once, between a start and an end you choose, for every rule or for the rules that use one connection, on either side. It holds what the maintenance pause holds, apart from the pause: ending a window never lifts the pause, another window or a rate limit.</p>
+        <p x-show="maintenanceWindowsError" role="alert" class="text-xs text-rose-400" x-text="maintenanceWindowsError"></p>
+        <p x-show="maintenanceWindowsLoaded && maintenanceWindowList.length === 0" class="text-xs text-slate-400">No maintenance window is planned.</p>
+        <ul x-show="maintenanceWindowList.length > 0" aria-labelledby="maintenance-windows-title" class="space-y-3">
+          <template x-for="item in maintenanceWindowList" :key="item.id">
+            <li class="rounded-md bg-slate-900/50 border border-slate-800 p-3 text-xs space-y-1 break-words">
+              <p class="flex items-center gap-2 flex-wrap">
+                <span class="px-2 py-0.5 rounded-full text-[11px] font-medium border" :class="windowStateTone(item)" x-text="windowStateLabel(item)"></span>
+                <span class="min-w-0 break-words font-semibold text-slate-200" x-text="windowTitle(item)"></span>
+              </p>
+              <p class="text-slate-200" x-text="item.reason"></p>
+              <p class="text-slate-400" x-text="windowTimeText(item)"></p>
+              <p class="text-slate-400" x-text="windowEndText(item)"></p>
+              <p class="text-slate-400" x-text="windowRulesText(item.rules, !item.connection)"></p>
+              <div class="flex flex-wrap gap-2 pt-1">
+                <button type="button" @click="openWindowForm(item)" :aria-label="'Edit: ' + windowTitle(item) + ', ' + item.startText"
+                  class="px-3 py-1.5 rounded-md border border-slate-700 text-fg text-xs font-medium hover:bg-slate-800 cursor-pointer">Edit</button>
+                <button type="button" @click="endWindow(item)" :disabled="!!maintenanceWindowEnding"
+                  class="px-3 py-1.5 rounded-md border border-slate-700 text-fg text-xs font-medium hover:bg-slate-800 cursor-pointer disabled:opacity-50"
+                  x-text="item.state === 'UPCOMING' ? 'Cancel' : windowEndLabel(item)"></button>
+              </div>
+            </li>
+          </template>
+        </ul>
+        <button type="button" id="maintenance-window-plan" x-show="!maintenanceWindowForm.open" @click="openWindowForm()"
+          class="px-5 py-2 bg-fg hover:bg-fg/90 text-canvas text-xs font-medium rounded-md transition-colors cursor-pointer">Plan a window</button>
+
+        <form x-show="maintenanceWindowForm.open" x-cloak @submit.prevent="checkWindow()" aria-labelledby="maintenance-window-form-title" class="pt-3 border-t border-slate-800 space-y-4">
+          <h3 id="maintenance-window-form-title" class="text-sm font-semibold text-fg" x-text="maintenanceWindowForm.id ? 'Change the window' : 'Plan a window'"></h3>
+          <!-- Open while a check runs (a change drops its answer), so the focus stays; closed while the checked form is saved. -->
+          <fieldset :disabled="maintenanceWindowForm.busy && !!maintenanceWindowForm.preview" class="min-w-0 grid grid-cols-1 sm:grid-cols-2 gap-4">
+            <div class="sm:col-span-2">
+              <label for="maintenance-window-connection" class="block text-xs font-medium text-slate-300 mb-1.5">Applies to</label>
+              <select id="maintenance-window-connection" x-model="maintenanceWindowForm.connectionId" @change="windowFieldChanged('connectionId')" :disabled="maintenanceWindowForm.started"
+                class="w-full bg-slate-900 border border-slate-700/80 rounded-md px-3.5 py-2 text-sm text-fg focus:border-blue-500 disabled:opacity-60">
+                <option value="">Every rule</option>
+                <template x-for="item in windowConnectionOptions" :key="item.id">
+                  <option :value="item.id" :selected="item.id === maintenanceWindowForm.connectionId" x-text="item.label"></option>
+                </template>
+              </select>
+            </div>
+            <div class="min-w-0">
+              <label for="maintenance-window-start" class="block text-xs font-medium text-slate-300 mb-1.5">Start</label>
+              <input id="maintenance-window-start" type="datetime-local" required x-model="maintenanceWindowForm.start" @input="windowFieldChanged('start')" :disabled="maintenanceWindowForm.started"
+                :aria-invalid="maintenanceWindowForm.errorField === 'start' ? 'true' : 'false'" :aria-describedby="maintenanceWindowForm.errorField === 'start' ? 'maintenance-window-start-error' : null"
+                class="w-full bg-slate-900 border border-slate-700/80 rounded-md px-3.5 py-2 text-sm text-fg focus:border-blue-500 disabled:opacity-60">
+              <template x-if="maintenanceWindowForm.errorField === 'start'">
+                <div class="mt-1.5 space-y-2">
+                  <p id="maintenance-window-start-error" role="alert" class="text-xs text-rose-400" x-text="maintenanceWindowForm.error"></p>
+                  <div x-show="maintenanceWindowForm.choices.length > 0" class="flex flex-wrap gap-2">
+                    <template x-for="choice in maintenanceWindowForm.choices" :key="choice.offset">
+                      <button type="button" @click="chooseWindowOffset(choice.offset)" class="px-3 py-1.5 rounded-md border border-slate-700 text-fg text-xs font-medium hover:bg-slate-800 cursor-pointer" x-text="'UTC' + choice.offset"></button>
+                    </template>
+                  </div>
+                </div>
+              </template>
+            </div>
+            <div class="min-w-0">
+              <label for="maintenance-window-end" class="block text-xs font-medium text-slate-300 mb-1.5">End</label>
+              <input id="maintenance-window-end" type="datetime-local" required x-model="maintenanceWindowForm.end" @input="windowFieldChanged('end')"
+                :aria-invalid="maintenanceWindowForm.errorField === 'end' ? 'true' : 'false'" :aria-describedby="maintenanceWindowForm.errorField === 'end' ? 'maintenance-window-end-error' : null"
+                class="w-full bg-slate-900 border border-slate-700/80 rounded-md px-3.5 py-2 text-sm text-fg focus:border-blue-500">
+              <template x-if="maintenanceWindowForm.errorField === 'end'">
+                <div class="mt-1.5 space-y-2">
+                  <p id="maintenance-window-end-error" role="alert" class="text-xs text-rose-400" x-text="maintenanceWindowForm.error"></p>
+                  <div x-show="maintenanceWindowForm.choices.length > 0" class="flex flex-wrap gap-2">
+                    <template x-for="choice in maintenanceWindowForm.choices" :key="choice.offset">
+                      <button type="button" @click="chooseWindowOffset(choice.offset)" class="px-3 py-1.5 rounded-md border border-slate-700 text-fg text-xs font-medium hover:bg-slate-800 cursor-pointer" x-text="'UTC' + choice.offset"></button>
+                    </template>
+                  </div>
+                </div>
+              </template>
+            </div>
+            <div class="min-w-0">
+              <label for="maintenance-window-timezone" class="block text-xs font-medium text-slate-300 mb-1.5">Time zone</label>
+              <input id="maintenance-window-timezone" type="text" required list="maintenance-window-zones" autocomplete="off" spellcheck="false"
+                x-model="maintenanceWindowForm.timezone" @input="windowFieldChanged('timezone')"
+                :aria-invalid="maintenanceWindowForm.errorField === 'timezone' ? 'true' : 'false'" :aria-describedby="maintenanceWindowForm.errorField === 'timezone' ? 'maintenance-window-timezone-error' : null"
+                class="w-full bg-slate-900 border border-slate-700/80 rounded-md px-3.5 py-2 text-sm text-fg focus:border-blue-500">
+              <datalist id="maintenance-window-zones">
+                <template x-for="zone in scheduleTimeZones" :key="zone">
+                  <option :value="zone"></option>
+                </template>
+              </datalist>
+              <template x-if="maintenanceWindowForm.errorField === 'timezone'">
+                <p id="maintenance-window-timezone-error" role="alert" class="mt-1.5 text-xs text-rose-400" x-text="maintenanceWindowForm.error"></p>
+              </template>
+            </div>
+            <div class="min-w-0">
+              <label for="maintenance-window-resume" class="block text-xs font-medium text-slate-300 mb-1.5">When it ends</label>
+              <select id="maintenance-window-resume" x-model="maintenanceWindowForm.resumeMode" @change="windowFieldChanged('resumeMode')"
+                class="w-full bg-slate-900 border border-slate-700/80 rounded-md px-3.5 py-2 text-sm text-fg focus:border-blue-500">
+                <option value="AUTO">Resume sync automatically</option>
+                <option value="MANUAL">Wait for me to resume sync</option>
+              </select>
+            </div>
+            <div class="sm:col-span-2">
+              <label for="maintenance-window-reason" class="block text-xs font-medium text-slate-300 mb-1.5">Reason</label>
+              <input id="maintenance-window-reason" type="text" required maxlength="200" x-model="maintenanceWindowForm.reason" @input="windowFieldChanged('reason')"
+                :aria-invalid="maintenanceWindowForm.errorField === 'reason' ? 'true' : 'false'" :aria-describedby="maintenanceWindowForm.errorField === 'reason' ? 'maintenance-window-reason-error' : null"
+                class="w-full bg-slate-900 border border-slate-700/80 rounded-md px-3.5 py-2 text-sm text-fg focus:border-blue-500">
+              <template x-if="maintenanceWindowForm.errorField === 'reason'">
+                <p id="maintenance-window-reason-error" role="alert" class="mt-1.5 text-xs text-rose-400" x-text="maintenanceWindowForm.error"></p>
+              </template>
+            </div>
+          </fieldset>
+
+          <p x-show="maintenanceWindowForm.error && !maintenanceWindowForm.errorField" role="alert" class="text-xs text-rose-400 break-words" x-text="maintenanceWindowForm.error"></p>
+
+          <div x-show="maintenanceWindowForm.preview" role="status" class="rounded-md bg-slate-900/50 border border-slate-800 p-3 text-xs space-y-1 break-words text-slate-400">
+            <p><span class="text-slate-300">Starts: </span><span x-text="windowPreview.starts"></span></p>
+            <p><span class="text-slate-300">Ends: </span><span x-text="windowPreview.ends"></span></p>
+            <p><span class="text-slate-300">Duration: </span><span x-text="windowPreview.duration"></span></p>
+            <p x-text="windowPreview.rules"></p>
+            <p x-show="windowPreview.sameSite" class="text-amber-400" x-text="windowPreview.sameSite"></p>
+          </div>
+
+          <div class="flex flex-wrap justify-end gap-2">
+            <button type="button" @click="closeWindowForm()" :disabled="maintenanceWindowForm.busy && !!maintenanceWindowForm.preview"
+              class="px-4 py-2 text-slate-300 text-xs hover:text-fg cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed">Close</button>
+            <button type="submit"
+              class="px-5 py-2 rounded-md border border-slate-700 text-fg text-xs font-medium hover:bg-slate-800 cursor-pointer">Check</button>
+            <button type="button" id="maintenance-window-save" @click="saveWindow()" :disabled="!maintenanceWindowForm.preview || maintenanceWindowForm.busy"
+              class="px-5 py-2 bg-fg hover:bg-fg/90 text-canvas text-xs font-medium rounded-md cursor-pointer disabled:opacity-50"
+              x-text="maintenanceWindowForm.id ? 'Save changes' : 'Plan window'"></button>
+          </div>
+        </form>
       </div>
 
       <!-- Automatic polling status -->
@@ -7278,6 +7430,8 @@
 
       <!-- Content -->
       <div class="p-6 overflow-y-auto space-y-5">
+
+        <p x-show="migrationWaitText(migrationTask)" role="status" class="rounded-md border border-amber-500/30 bg-amber-500/10 px-3.5 py-2.5 text-xs text-amber-200 break-words" x-text="migrationWaitText(migrationTask)"></p>
 
         <!-- Bento Grid: Rule, Query, Metrics -->
         <div class="grid grid-cols-1 md:grid-cols-2 gap-4">

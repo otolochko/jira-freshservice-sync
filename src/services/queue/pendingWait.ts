@@ -1,5 +1,5 @@
-import type { AppDatabase, QueueListRow, QueueWaitSql } from '../../db/database.js';
-import { maintenanceState } from '../../db/maintenance.js';
+import type { AppDatabase, QueueListRow, QueueWaitSql, RuleConnections } from '../../db/database.js';
+import { readMaintenance, type Maintenance } from '../../db/maintenance.js';
 import type { IntegrationRule, QueueJobHold, QueueJobWait } from '../../types/index.js';
 import { isWithinSchedule } from '../sync/scheduleHelper.js';
 import type { SyncEngine } from '../sync/syncEngine.js';
@@ -20,14 +20,16 @@ interface RuleGates {
 export interface QueueWaitContext {
   /** Epoch ms. */
   now: number;
-  paused: boolean;
+  maintenance: Maintenance;
+  /** The rules maintenance holds, also those that cannot be read. */
+  maintenanceRules: Map<string, RuleConnections>;
   rules: Map<string, RuleGates>;
   /** Dedup keys of the jobs the worker runs now. */
   runningKeys: string[];
 }
 
 /**
- * Reads the queue worker's gates once (Project Pitfalls §46): the maintenance pause, and per readable rule its operating
+ * Reads the queue worker's gates once (Project Pitfalls §46): maintenance (the pause and the windows), and per readable rule its operating
  * schedule (`isWithinSchedule`, enabled rules only: the handler skips a disabled rule's job before the schedule), its
  * sites' rate-limit pauses and its connections, through the same predicates as the worker (queueGates.ts). Reads SQLite
  * and memory only, never a provider.
@@ -63,7 +65,9 @@ export function queueWaitContext(deps: {
       ? { until: Math.max(...held.map(id => pause.until(id))), connections: held.map(id => names.get(id) ?? id) } : null;
     rules.set(rule.id, { rule, schedule, rateLimit, connection });
   }
-  return { now, paused: maintenanceState(db).paused, rules, runningKeys: deps.runningKeys ?? [] };
+  const maintenance = readMaintenance(db, now);
+  const held = maintenance.holdsAll || maintenance.windows.length ? db.listRuleConnections().filter(maintenance.holds) : [];
+  return { now, maintenance, maintenanceRules: new Map(held.map(rule => [rule.id, rule])), rules, runningKeys: deps.runningKeys ?? [] };
 }
 
 /** The context as the parameters of listQueueJobs' hold SQL. */
@@ -71,7 +75,8 @@ export function queueWaitSql(context: QueueWaitContext): QueueWaitSql {
   const ids = (has: (gates: RuleGates) => boolean) => [...context.rules].filter(([, gates]) => has(gates)).map(([id]) => id);
   return {
     now: new Date(context.now).toISOString(),
-    paused: context.paused,
+    paused: context.maintenance.holdsAll,
+    maintenanceRules: [...context.maintenanceRules.keys()],
     scheduleRules: ids(gates => gates.rule.enabled),
     scheduleClosed: ids(gates => gates.schedule !== null),
     rateLimited: ids(gates => gates.rateLimit !== null),
@@ -88,8 +93,8 @@ function timeOf(value: string): number {
 /**
  * Explains a PENDING row listed with `queueWaitSql(context)`. Which holds apply comes from the row's SQL flags, the same
  * SQL as the `hold` filter; this adds when each ends: a stored hold at `scheduled_at`, a live one when its gate does. The
- * maintenance pause, an unusable connection and a running job of the same record have no known end, and leave `notBefore`
- * null. Otherwise `notBefore` is the latest end, moved to the rule's next working window when the schedule applies and is
+ * maintenance pause, a window an operator has to end, an unusable connection and a running job of the same record have no
+ * known end, and leave `notBefore` null. Otherwise `notBefore` is the latest end, moved to the rule's next working window when the schedule applies and is
  * closed then. It is the earliest the worker may claim the job, never a promised start.
  */
 export function explainWait(row: QueueListRow, context: QueueWaitContext): QueueJobWait {
@@ -105,7 +110,11 @@ export function explainWait(row: QueueListRow, context: QueueWaitContext): Queue
   };
 
   const holds: QueueJobHold[] = [];
-  if (live.has('MAINTENANCE')) holds.push({ kind: 'MAINTENANCE', until: null, fix: 'SETTINGS' });
+  if (live.has('MAINTENANCE')) {
+    // A job whose rule is gone is held by the maintenance of every rule only.
+    const hold = context.maintenance.holdOf(context.maintenanceRules.get(row.integrationId ?? '') ?? null);
+    holds.push({ kind: 'MAINTENANCE', until: hold?.until ?? null, ...(hold ? { detail: hold.detail } : {}), fix: 'SETTINGS' });
+  }
   if (live.has('CONNECTION')) {
     const connection = gates?.connection;
     holds.push({ kind: 'CONNECTION', until: null, ...(connection ? { detail: connection.reason, fix: connection.fix } : {}) });

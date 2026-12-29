@@ -137,7 +137,7 @@ test('dashboard smoke without a token (ALLOW_INSECURE_LOCAL) over the seeded dat
   await smoke.step(t, 'the Queue row of the waiting job says that the maintenance pause holds it', async () => {
     await d.gotoTab('Queue', 'SD-5');
     const row = main.locator('#queue-page tbody tr').filter({ hasText: 'SD-5' });
-    await row.getByText('Maintenance pause').filter({ visible: true }).first().waitFor();
+    await row.getByText('Maintenance', { exact: true }).filter({ visible: true }).first().waitFor();
     await row.getByText('Waits until sync is resumed in Settings').waitFor();
     await row.getByText('Not known').waitFor();
   });
@@ -609,6 +609,71 @@ test('dashboard smoke without a token (ALLOW_INSECURE_LOCAL) over the seeded dat
     } finally {
       await smoke.context.clearPermissions();
     }
+  });
+
+  await smoke.step(t, 'Settings: a maintenance window is planned through Check, listed and cancelled; one in effect has a banner that ends it', async () => {
+    await d.gotoTab('Settings');
+    const card = main.locator('div.glass-card').filter({ has: page.locator('#maintenance-windows-title') });
+    const none = card.getByText('No maintenance window is planned.');
+    const item = (reason: string) => card.getByRole('listitem').filter({ hasText: reason });
+    const check = [/^POST \/api\/settings\/maintenance\/windows\/preview$/];
+    const create = [/^POST \/api\/settings\/maintenance\/windows$/];
+    const end = [/^POST \/api\/settings\/maintenance\/windows\/[^/]+\/end$/];
+    /** Fills the form for a window in UTC and checks it. */
+    async function checked(start: Date, finish: Date, reason: string): Promise<void> {
+      await card.getByRole('button', { name: exactName('Plan a window') }).click();
+      await card.getByLabel('Time zone').fill('UTC');
+      await card.getByLabel('Start', { exact: true }).fill(start.toISOString().slice(0, 16));
+      await card.getByLabel('End', { exact: true }).fill(finish.toISOString().slice(0, 16));
+      await card.getByLabel('Reason').fill(reason);
+      assert.ok(await card.getByRole('button', { name: exactName('Plan window') }).isDisabled(), 'nothing is saved unchecked');
+      await smoke.userAction(check, async () => {
+        await card.getByRole('button', { name: exactName('Check') }).click();
+        await card.getByText('2 h 30 min').waitFor();
+      });
+    }
+    async function planned(): Promise<void> {
+      await smoke.userAction(create, async () => {
+        await card.getByRole('button', { name: exactName('Plan window') }).click();
+        await card.getByRole('button', { name: exactName('Plan a window') }).waitFor();
+      });
+    }
+
+    await none.waitFor();
+    const tomorrow = Date.now() + 86_400_000;
+    await checked(new Date(tomorrow), new Date(tomorrow + 150 * 60_000), 'Smoke upgrade');
+    await planned();
+    await item('Smoke upgrade').getByText('Planned', { exact: true }).waitFor();
+    await item('Smoke upgrade').getByRole('button', { name: exactName('Cancel') }).click();
+    await expectOpen(d.confirm, 'the cancel question');
+    await smoke.userAction(end, async () => {
+      await d.confirm.getByRole('button', { name: exactName('Cancel window') }).click();
+      await none.waitFor();
+    });
+
+    const now = Date.now();
+    await checked(new Date(now), new Date(now + 150 * 60_000), 'Smoke maintenance in effect');
+    await planned();
+    const banner = main.getByRole('status').filter({ hasText: 'Smoke maintenance in effect' }).filter({ hasText: 'Ends by itself' });
+    await banner.waitFor();
+    await item('Smoke maintenance in effect').getByText('In effect', { exact: true }).waitFor();
+    try {
+      await page.setViewportSize({ width: 390, height: 844 });
+      await item('Smoke maintenance in effect').getByRole('button', { name: /^Edit/ }).click();
+      await card.getByRole('button', { name: exactName('Save changes') }).waitFor();
+      assert.ok(await card.getByLabel('Start', { exact: true }).isDisabled(), 'a started window keeps its start');
+      assert.equal(await page.locator('html').evaluate(html => html.scrollWidth - html.clientWidth), 0, 'the page does not scroll sideways at 390 px');
+      await card.getByRole('button', { name: exactName('Close') }).click();
+    } finally {
+      await page.setViewportSize({ width: 1280, height: 900 });
+    }
+    await banner.getByRole('button', { name: exactName('End now') }).click();
+    await expectOpen(d.confirm, 'the end question');
+    await smoke.userAction(end, async () => {
+      await d.confirm.getByRole('button', { name: exactName('End now') }).click();
+      await none.waitFor();
+      await banner.waitFor({ state: 'detached' });
+    });
   });
 
   await smoke.step(t, 'the rule editor: every stage of an existing and a new rule, field settings, and questions and errors above it', async () => {

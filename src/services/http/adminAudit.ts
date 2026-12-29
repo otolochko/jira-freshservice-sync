@@ -39,6 +39,9 @@ export const AUDITED_ROUTES: Readonly<Record<string, AuditedRoute>> = {
   'POST /settings/retention': { action: 'settings.retention.update', resourceType: 'settings' },
   'POST /settings/trace-retention': { action: 'settings.trace_retention.update', resourceType: 'settings' },
   'POST /settings/maintenance': { action: 'settings.maintenance.update', resourceType: 'settings' },
+  'POST /settings/maintenance/windows': { action: 'maintenance_window.create', resourceType: 'maintenance_window' },
+  'PUT /settings/maintenance/windows/:id': { action: 'maintenance_window.update', resourceType: 'maintenance_window' },
+  'POST /settings/maintenance/windows/:id/end': { action: 'maintenance_window.end', resourceType: 'maintenance_window' },
   'POST /settings/backup': { action: 'settings.backup.update', resourceType: 'settings' },
   'POST /backups': { action: 'backup.create', resourceType: 'backup' },
   'POST /notifications/discard': { action: 'notification.discard', resourceType: 'notification' },
@@ -86,6 +89,7 @@ export const AUDITED_ROUTES: Readonly<Record<string, AuditedRoute>> = {
 export const READ_ONLY_POSTS: ReadonlySet<string> = new Set([
   'POST /connections/:id/test',
   'POST /connections/:id/diagnostics',
+  'POST /settings/maintenance/windows/preview',
   'POST /notifications/test',
   'POST /notifications/:id/test',
   'POST /jira/jql/test',

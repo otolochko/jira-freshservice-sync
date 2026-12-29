@@ -41,6 +41,11 @@ The **Jira ⟷ Freshworks Sync Hub** exposes a RESTful management API and pollin
   - [POST /api/settings/trace-retention](#post-apisettingstrace-retention)
   - [GET /api/settings/maintenance](#get-apisettingsmaintenance)
   - [POST /api/settings/maintenance](#post-apisettingsmaintenance)
+  - [GET /api/settings/maintenance/windows](#get-apisettingsmaintenancewindows)
+  - [POST /api/settings/maintenance/windows/preview](#post-apisettingsmaintenancewindowspreview)
+  - [POST /api/settings/maintenance/windows](#post-apisettingsmaintenancewindows)
+  - [PUT /api/settings/maintenance/windows/:id](#put-apisettingsmaintenancewindowsid)
+  - [POST /api/settings/maintenance/windows/:id/end](#post-apisettingsmaintenancewindowsidend)
   - [GET /api/settings/backup](#get-apisettingsbackup)
   - [POST /api/settings/backup](#post-apisettingsbackup)
   - [POST /api/backups](#post-apibackups)
@@ -257,21 +262,24 @@ Detailed, read-only health evaluation. Requires the management token (Bearer or 
   "uptimeSeconds": 12485.4,
   "problems": [{ "area": "queue", "message": "1 failed queue job needs attention" }],
   "database": { "ok": true, "sizeBytes": 50331648, "walBytes": 4120032 },
-  "queue": { "pending": 3, "processing": 0, "failed": 1, "oldestDueAgeSeconds": 4 },
+  "queue": { "pending": 3, "processing": 0, "failed": 1, "oldestDueAgeSeconds": 4, "overdueSeconds": null },
   "rateLimits": [{ "connectionId": "c1", "name": "Freshservice prod", "provider": "fresh", "pausedUntil": "2026-11-05T14:34:00.000Z" }],
   "polling": [{ "integrationId": "abc", "name": "IT desk", "direction": "JIRA_TO_FRESH", "lastCompletedAt": "2026-11-05T14:29:10.000Z", "lastError": null, "nextRunAt": "2026-11-05T14:31:10.000Z", "stale": false, "cursor": "2026-11-05T14:29:10.000Z", "lastScan": "FULL", "coverage": "CURRENT", "activeSweep": { "state": "DONE", "lastAt": "2026-11-05T14:29:10.000Z" }, "closedSweep": { "state": "DONE", "lastAt": "2026-11-05T02:29:10.000Z" } }],
   "backups": { "supported": true, "enabled": true, "lastBackupAt": "2026-11-05T02:00:00.000Z", "lastError": null, "overdue": false },
   "traceStore": { "enabled": true, "sizeBytes": 18874368, "walBytes": 0, "traceCount": 412, "lastEvictionAt": null },
   "maintenance": { "paused": false, "since": null, "resumedAt": null },
+  "maintenanceWindows": [],
   "inbox": { "total": 2, "counts": { "system": 0, "rules": 0, "metadata": 0, "polling": 0, "intents": 0, "links": 1, "jobs": 1 }, "unavailable": [] }
 }
 ```
 
-`traceStore` (omitted when the server has no trace store) is information only: `enabled: false` means the trace file could not be opened and nothing is traced, and neither that nor the file's size changes `status` or adds a problem. `lastEvictionAt` is when traces were last evicted to stay under the size cap (null since start: never). Polling problems are reported only for enabled integrations that have both connections and are inside their operating schedule (polling does not run outside it), and only for the directions the rule still polls: a polling `lastError`, or no completed cycle for `max(3 x pollingIntervalSeconds, 600)` seconds. Other problems are: FAILED queue jobs; the oldest due PENDING job waiting more than 900 s (jobs of a rate-limited site are parked until its pause ends, so they are not due); and, when backups are enabled, a backup error or no backup for `2 x intervalHours` (or none at all after 30 minutes of uptime). An enabled rule whose current [settings check](#get-apiintegrationsidmetadata-check) has findings is one problem with area `metadata` (for example `Rule "IT desk": 2 settings name something Jira or Freshworks no longer has`), also outside the operating schedule and while sync is paused; the dashboard links it to the Inbox, and no provider is called for it. `database.sizeBytes` is the SQLite file size from `page_count x page_size`; `database.walBytes` is the size of the `-wal` file (null for an in-memory database or when it does not exist). Any problem yields `degraded`. `rateLimits` lists the connections held back by a provider rate limit (an HTTP 429, or a Freshworks window whose budget the headers reported as used up), same-site siblings included; a pause alone is not a problem. Each integration row whose stored configuration cannot be parsed is one `rules` problem, whether the rule is enabled or not and also while sync is paused: `Rule "<name>" (<id>) has invalid configuration; polling and sync skip it. Restore the database from a backup to keep its synced pairs, or delete the rule on the Sync rules tab (its pairs are forgotten)`. Saved alert destinations that cannot be read (setting `notification_config` encrypted while `SETTINGS_ENCRYPTION_KEY` is not set, or not valid) are one `alerts` problem, also while sync is paused, with the fixed text of [`GET /api/notifications`](#saved-failure-alert-notifications) (`Alert destinations cannot be read, so no failure alert is sent: …`). Each problem is `{ area, message }` with `area` one of `database`, `queue`, `polling`, `backups`, `rules`, `alerts`; the dashboard uses it to link to the tab where the operator can act (`rules` opens Sync rules, `alerts` opens Notifications).
+`traceStore` (omitted when the server has no trace store) is information only: `enabled: false` means the trace file could not be opened and nothing is traced, and neither that nor the file's size changes `status` or adds a problem. `lastEvictionAt` is when traces were last evicted to stay under the size cap (null since start: never). Polling problems are reported only for enabled integrations that have both connections and are inside their operating schedule (polling does not run outside it), and only for the directions the rule still polls: a polling `lastError`, or no completed cycle for `max(3 x pollingIntervalSeconds, 600)` seconds. Other problems are: FAILED queue jobs; a due PENDING job that nothing holds waiting more than 900 s (`queue.overdueSeconds`; jobs of a rate-limited site are parked until its pause ends, so they are not due); and, when backups are enabled, a backup error or no backup for `2 x intervalHours` (or none at all after 30 minutes of uptime). An enabled rule whose current [settings check](#get-apiintegrationsidmetadata-check) has findings is one problem with area `metadata` (for example `Rule "IT desk": 2 settings name something Jira or Freshworks no longer has`), also outside the operating schedule and while sync is paused; the dashboard links it to the Inbox, and no provider is called for it. `database.sizeBytes` is the SQLite file size from `page_count x page_size`; `database.walBytes` is the size of the `-wal` file (null for an in-memory database or when it does not exist). Any problem yields `degraded`. `rateLimits` lists the connections held back by a provider rate limit (an HTTP 429, or a Freshworks window whose budget the headers reported as used up), same-site siblings included; a pause alone is not a problem. Each integration row whose stored configuration cannot be parsed is one `rules` problem, whether the rule is enabled or not and also while sync is paused: `Rule "<name>" (<id>) has invalid configuration; polling and sync skip it. Restore the database from a backup to keep its synced pairs, or delete the rule on the Sync rules tab (its pairs are forgotten)`. Saved alert destinations that cannot be read (setting `notification_config` encrypted while `SETTINGS_ENCRYPTION_KEY` is not set, or not valid) are one `alerts` problem, also while sync is paused, with the fixed text of [`GET /api/notifications`](#saved-failure-alert-notifications) (`Alert destinations cannot be read, so no failure alert is sent: …`). Each problem is `{ area, message }` with `area` one of `database`, `queue`, `polling`, `backups`, `rules`, `alerts`; the dashboard uses it to link to the tab where the operator can act (`rules` opens Sync rules, `alerts` opens Notifications).
 
 `version` is the version in `package.json`. `build` is the `git describe --tags --always --dirty` text the image was built with (build argument `APP_BUILD`; the tag for a release image), or `null` when the build did not set it. The public `GET /api/health` does not return them.
 
-`maintenance` is the [maintenance pause](#get-apisettingsmaintenance) (`{ paused: false, since: null, resumedAt: null }` in a `503` answer). While paused, polling and the queue wait on purpose: the `polling` rows keep their data with `stale: false` and raise no problem (not even a recorded `lastError`), and the oldest due job raises none however long it waits; `queue.oldestDueAgeSeconds` stays the raw age, and FAILED jobs, backups, the alert destinations, the stored settings checks and the database are still checked. The pause itself is not a problem, so it alone leaves `status` at `ok`. After a resume, polling staleness counts from `resumedAt` when that is later than `lastCompletedAt`, and the oldest due job counts as waiting at most since `resumedAt`, so the backlog has the usual 900 s to drain.
+`maintenance` is the manual [maintenance pause](#get-apisettingsmaintenance) only (`{ paused: false, since: null, resumedAt: null }` in a `503` answer). `maintenanceWindows` lists the [maintenance windows](#get-apisettingsmaintenancewindows) in effect (state `ACTIVE` or `AWAITING_RESUME`, never an upcoming one; `[]` in a `503` answer), each shaped as there with `rules`, the rules it holds. Held by the pause or a window, polling and the queue wait on purpose: the `polling` rows of a held rule keep their data with `stale: false`, `coverage` `PAUSED` and raise no problem (not even a recorded `lastError`). FAILED jobs, backups, the alert destinations, the stored settings checks and the database are still checked. Neither the pause nor a window is a problem, so they alone leave `status` at `ok`.
+
+`queue.oldestDueAgeSeconds` is the longest a due `PENDING` job has waited. While only some rules are held, their jobs do not count; while every rule is held (the pause, or a window without a connection), it is the raw age over all jobs. `queue.overdueSeconds` is the longest wait of a due job that no maintenance holds and that has waited too long: more than 900 s, and more than 900 s since the end of its rule's last maintenance. It is `null` when there is none, also while every rule is held. The queue problem and its message use this number, not `oldestDueAgeSeconds`. After a pause or window, polling staleness and the queue wait of a rule count from the end of the last one that held it (when that is later), so the backlog has the usual time to drain.
 
 A rule switched from bidirectional to one-way keeps the `polling_state` row of the dropped direction: `polling` still lists it, with `stale: false` and the `lastError` it last recorded, but it raises no problem, and `GET /api/metrics` does not export it. The row keeps the direction's checkpoint, so switching the rule back to bidirectional continues from it.
 
@@ -279,7 +287,7 @@ A rule switched from bidirectional to one-way keeps the `polling_state` row of t
 
 - `cursor`: the checkpoint. Changes before it were discovered and queued (the checkpoint moves only after the queue write); the next cycle reads from it minus the five-minute overlap, or exactly from it when `lastScan` is `PARTIAL`. Before the first completed cycle it is where discovery starts.
 - `lastScan`: `FULL` or `PARTIAL` for the last completed cycle, `null` before the first one or for a cycle completed before this was recorded. A failed cycle does not change it.
-- `coverage`, the first match of: `OFF` (the rule is disabled, a connection is missing or the rule does not poll the direction), `PAUSED` (maintenance pause), `OUTSIDE_SCHEDULE` (outside the operating hours), `FAILED` (`lastError`), `OVERDUE` (`stale`), `RATE_LIMITED` (the connection the direction reads, Jira for `JIRA_TO_FRESH` and Freshworks for `FRESH_TO_JIRA`, is paused by a rate limit, same-site siblings included), `INITIAL` (no cycle completed yet), `CATCHING_UP` (`lastScan` is `PARTIAL`), `CURRENT` (also a completed cycle with no recorded `lastScan`).
+- `coverage`, the first match of: `OFF` (the rule is disabled, a connection is missing or the rule does not poll the direction), `PAUSED` (held by the maintenance pause or a maintenance window), `OUTSIDE_SCHEDULE` (outside the operating hours), `FAILED` (`lastError`), `OVERDUE` (`stale`), `RATE_LIMITED` (the connection the direction reads, Jira for `JIRA_TO_FRESH` and Freshworks for `FRESH_TO_JIRA`, is paused by a rate limit, same-site siblings included), `INITIAL` (no cycle completed yet), `CATCHING_UP` (`lastScan` is `PARTIAL`), `CURRENT` (also a completed cycle with no recorded `lastScan`).
 - `activeSweep` and `closedSweep`: `{ state, lastAt }` of the linked-pair check groups. `state` is `OFF` (the group is switched off in `linkedSweep`), `DEFERRED` (coverage is not `OFF`, the last cycle was partial or failed, and the group is due), `DONE` (`lastAt` is set) or `NEVER`. `lastAt` is the last time the poller queued the group's pairs, not when the checks finished; a deferred group keeps its previous `lastAt`.
 
 Health monitors polling (problems and `stale`) exactly when `coverage` is not `OFF`, `PAUSED` or `OUTSIDE_SCHEDULE`. `CATCHING_UP` is neither a problem nor an Inbox item: it advances on its own, and a scan that makes no progress fails with a `lastError`, which is both.
@@ -326,10 +334,10 @@ Everything failing or blocked that needs an operator decision, across all integr
 
 | Group | One item per | Listed when |
 |---|---|---|
-| `system` | service problem | `ENCRYPTION_KEY_MISSING` (warning): `SETTINGS_ENCRYPTION_KEY` is not set. `ALERTS_UNREADABLE` (error): the saved alert destinations cannot be read, so no failure alert is sent (the `alerts` problem of `GET /api/health/details`, with the same message; also while sync is paused). `BACKUP_FAILED` (error) and `BACKUP_OVERDUE` (warning): the backup problems of `GET /api/health/details`, when backups are supported and enabled. `QUEUE_STALE` (warning): the oldest due `PENDING` job has waited more than 900 s (the same check as the health problem: never while sync is paused for maintenance, and counted from the resume after it). |
+| `system` | service problem | `ENCRYPTION_KEY_MISSING` (warning): `SETTINGS_ENCRYPTION_KEY` is not set. `ALERTS_UNREADABLE` (error): the saved alert destinations cannot be read, so no failure alert is sent (the `alerts` problem of `GET /api/health/details`, with the same message; also while sync is paused). `BACKUP_FAILED` (error) and `BACKUP_OVERDUE` (warning): the backup problems of `GET /api/health/details`, when backups are supported and enabled. `QUEUE_STALE` (warning): a due `PENDING` job has waited more than 900 s (`queue.overdueSeconds` of `GET /api/health/details` is not `null`, and the message prints that number: jobs that maintenance holds do not count, and after a pause or window the wait counts from its end). |
 | `rules` | rule | The rule has no Jira or no Freshworks connection (`missing`: `jira`, `fresh`) and is enabled, or has `PENDING`/`PROCESSING` jobs (`waitingJobs`) that the worker postpones until both connections are assigned. A disabled rule without jobs is a draft and is not listed. An integration row whose stored configuration cannot be parsed is always listed, enabled or not, with `invalid: true` and `missing: []`; polling and sync skip it, and its `waitingJobs` are not postponed. |
 | `metadata` | rule | The rule is enabled and its current [settings check](#get-apiintegrationsidmetadata-check) has findings. It is read from the stored result; the Inbox asks no provider. |
-| `polling` | rule and direction | Polling is expected (sync is not paused for maintenance, the rule is enabled, has both connections, is inside its operating schedule and still polls this direction) and the direction's last cycle failed (`lastError`) or none completed within `max(3 x pollingIntervalSeconds, 600)` seconds (`stale`); one item when both apply. `connectionId` is the polled side: the Jira connection for `JIRA_TO_FRESH`, the Freshworks connection for `FRESH_TO_JIRA`. |
+| `polling` | rule and direction | Polling is expected (maintenance does not hold the rule, the rule is enabled, has both connections, is inside its operating schedule and still polls this direction) and the direction's last cycle failed (`lastError`) or none completed within `max(3 x pollingIntervalSeconds, 600)` seconds (`stale`); one item when both apply. `connectionId` is the polled side: the Jira connection for `JIRA_TO_FRESH`, the Freshworks connection for `FRESH_TO_JIRA`. |
 | `intents` | unresolved creation intent | A create request was sent and its outcome is unknown (no recorded result, not rejected), and the intent is older than 15 minutes or the `POLL_SYNC` job of its source has failed. A younger intent is a creation in flight. The operator resolves it with the record that carries its marker or, when no record does, rejects it so the next sync creates the record again. |
 | `links` | pair | The pair is `NEEDS_REVIEW` or `MISSING_REMOTE` (at any age), or a comment, attachment or task delivery reserved for it by its own rule (`side_effect_intents`) is older than 15 minutes. |
 | `jobs` | `FAILED` job | The `FAILED` job belongs to no listed intent or pair. |
@@ -437,14 +445,15 @@ Prometheus text exposition format 0.0.4 (`Content-Type: text/plain; version=0.0.
 | Metric | Type | Labels |
 |---|---|---|
 | `sync_hub_up` | gauge | none |
-| `sync_hub_maintenance_paused` | gauge | none (1 while sync is paused for maintenance) |
-| `sync_hub_maintenance_resumed_timestamp_seconds` | gauge | none (Unix time of the last resume after a maintenance pause, 0 before the first resume) |
+| `sync_hub_maintenance_paused` | gauge | none (1 while every rule is held: the maintenance pause, or a window without a connection; a window of one connection leaves it 0) |
+| `sync_hub_maintenance_resumed_timestamp_seconds` | gauge | none (Unix time the last maintenance pause or window ended, of any connection; 0 before the first one) |
+| `sync_hub_maintenance_windows_awaiting_resume` | gauge | none (windows with a manual end, of every rule or of one connection, that are past their planned end and hold sync until an operator resumes it) |
 | `sync_hub_database_size_bytes` | gauge | `file` (`main`: allocated pages of the SQLite file; `wal`: write-ahead log, omitted for an in-memory database or when the file does not exist) |
 | `sync_hub_queue_jobs` | gauge | `status`, `type` |
-| `sync_hub_queue_oldest_due_job_age_seconds` | gauge | none |
+| `sync_hub_queue_oldest_due_job_age_seconds` | gauge | none (while maintenance holds only some rules, their jobs do not count) |
 | `sync_hub_integrations` | gauge | `enabled` |
 | `sync_hub_integration_info` | gauge | `integration_id`, `name` |
-| `sync_hub_integration_active` | gauge | `integration_id` (1 when enabled, both connections assigned, inside the operating schedule and sync is not paused for maintenance) |
+| `sync_hub_integration_active` | gauge | `integration_id` (1 when enabled, both connections assigned, inside the operating schedule and not held for maintenance) |
 | `sync_hub_sync_links` | gauge | none |
 | `sync_hub_polling_last_success_timestamp_seconds` | gauge | `integration_id`, `direction` |
 | `sync_hub_polling_error` | gauge | `integration_id`, `direction` |
@@ -459,9 +468,9 @@ Prometheus text exposition format 0.0.4 (`Content-Type: text/plain; version=0.0.
 
 `sync_hub_polling_last_success_timestamp_seconds`, `sync_hub_polling_error` and `sync_hub_polling_checkpoint_timestamp_seconds` have one series per direction that a parsed integration polls (both for a bidirectional rule, one for a one-way rule), the same directions `GET /api/health/details` checks. `time()` minus the checkpoint gauge is the discovery lag: during a catch-up after a partial scan the last success is fresh while the checkpoint stays behind. A direction dropped from a rule is no longer exported, and neither are the polling states of a row that cannot be parsed. The series are exported whether or not the integration is enabled, has connections or is inside its schedule; join `sync_hub_integration_active` for that, as the [suggested alerts](deployment.md#monitoring) do.
 
-`failed` means a job moved to FAILED, `retried` means it was rescheduled and consumed an attempt, `deferred` means it was postponed without consuming one (429 pause of its connection, schedule deferral, missing connections, a connection that cannot be read, or another run holding the same record or pair: `RecordBusyError`). A deferral records its reason and kind on the job (`lastDeferral` in [`GET /api/queue`](#get-apiqueue)) and never overwrites `last_error`. A maintenance pause counts no outcome: the worker claims no job while it lasts.
+`failed` means a job moved to FAILED, `retried` means it was rescheduled and consumed an attempt, `deferred` means it was postponed without consuming one (429 pause of its connection, schedule deferral, missing connections, a connection that cannot be read, or another run holding the same record or pair: `RecordBusyError`). A deferral records its reason and kind on the job (`lastDeferral` in [`GET /api/queue`](#get-apiqueue)) and never overwrites `last_error`. Maintenance counts no outcome: the worker claims no held job while it lasts.
 
-`sync_hub_queue_oldest_due_job_age_seconds` and the `sync_hub_polling_*` gauges stay raw during a maintenance pause and after it: unlike `GET /api/health/details`, they do not count from the resume. Silence alerts built on them with `unless on() sync_hub_maintenance_paused == 1` while paused and with `unless on() (time() - sync_hub_maintenance_resumed_timestamp_seconds < 900)` for the 15 minutes after a resume that health gives the backlog (see [Deployment](deployment.md#monitoring)).
+The `sync_hub_polling_*` gauges and `sync_hub_queue_oldest_due_job_age_seconds` do not count from the end of a maintenance, unlike `GET /api/health/details`: the queue age is the raw wait of the jobs it covers (all jobs while every rule is held). Silence alerts built on them with `unless on() sync_hub_maintenance_paused == 1` while everything is held, with a join on `sync_hub_integration_active == 1` for the rules a window holds, and with `unless on() (time() - sync_hub_maintenance_resumed_timestamp_seconds < 900)` for the 15 minutes after an end that health gives the backlog (see [Deployment](deployment.md#monitoring)).
 
 ```text
 # HELP sync_hub_up Whether the SQLite database answers queries (1) or not (0).
@@ -919,7 +928,7 @@ curl -H "Authorization: Bearer $MANAGEMENT_API_TOKEN" -X PUT http://localhost:30
 
 ### DELETE /api/connections/:id
 
-Deletes a connection that no integration references.
+Deletes a connection that no integration references, and with it the maintenance windows of that connection.
 
 - **Method**: `DELETE`
 - **Path**: `/api/connections/:id`
@@ -1424,6 +1433,7 @@ Returns the maintenance pause (setting `maintenance_paused`, [`maintenance.ts`](
 
 Pauses or resumes sync for maintenance. Rules keep their `enabled` flag. The state is stored in SQLite, so a restart keeps it (the server logs a warning at startup while paused).
 
+- **Windows:** planned [maintenance windows](#get-apisettingsmaintenancewindows) hold the same things for every rule or one connection; the pause and the windows are separate, and ending one never lifts the other.
 - **Held:** polling starts no pass (a running direction stops at its next page without completing, so its checkpoint stays), the queue worker claims no job (waiting jobs use no attempt) and historical migrations wait before their next page or item. These background loops write nothing to Jira or Freshworks until the resume, except work that was already running when the pause started: a queue job finishes, and so does a migration item whose sync had begun (fields, comments, attachments, sub-tasks).
 - **Queued:** manual pushes, resyncs, retries, `POST /api/sync/manual`, creation-intent resolutions and rejections and the initial sync of a manual link are accepted; their jobs wait in the queue until the resume. A rejection's marker search still reads the target provider inside the request.
 - **Refused with 409:** `POST /api/migration/start` (a dry run is allowed), `POST /api/migration/resume/:id`, `POST /api/migration/retry-failed/:id`, Poll Now (`POST /api/integrations/:id/poll`) and a manual link with pairing artifacts (`POST /api/integrations/:id/links` with `pairingArtifacts` true, the default), whose ID fields, remote link and pairing comment and note would be written to Jira and Freshworks inside the request. A manual link with `pairingArtifacts: false` only reads both records and is accepted, and so are the [bulk link](#post-apiintegrationsidlinksbulk) and its check, which write nothing to either provider.
@@ -1439,6 +1449,140 @@ Pauses or resumes sync for maintenance. Rules keep their `enabled` flag. The sta
 curl -H "Authorization: Bearer $MANAGEMENT_API_TOKEN" -H "Content-Type: application/json" \
   -X POST http://localhost:3000/api/settings/maintenance -d '{"paused": true}'
 ```
+
+---
+
+### GET /api/settings/maintenance/windows
+
+Lists the planned one-time maintenance windows that have not ended: upcoming and in effect, by start ([`maintenance.ts`](../src/db/maintenance.ts), [`maintenanceWindowService.ts`](../src/services/maintenance/maintenanceWindowService.ts)). Ended and cancelled windows are not listed. See [Configuration](configuration.md#26-maintenance-pause-maintenance_paused) for what a window holds.
+
+- **Method**: `GET`
+- **Path**: `/api/settings/maintenance/windows`
+- **Response** (`200 OK`):
+
+```json
+{
+  "windows": [{
+    "id": "5b0e2c1a-9d4f-4a3e-8c6b-2f1d0e9a7b64",
+    "connection": { "id": "8d1f...", "name": "Jira Cloud", "type": "jira" },
+    "startsAt": "2027-01-09T20:00:00.000Z",
+    "endsAt": "2027-01-09T23:00:00.000Z",
+    "timezone": "Europe/Kyiv",
+    "startText": "Saturday 2027-01-09 22:00 Europe/Kyiv (UTC+02:00)",
+    "endText": "Sunday 2027-01-10 01:00 Europe/Kyiv (UTC+02:00)",
+    "resumeMode": "AUTO",
+    "reason": "Jira upgrade",
+    "state": "UPCOMING",
+    "endsSoon": false,
+    "rules": [{ "id": "7f8b9c1d-2e3a-4b5c-6d7e-8f9a0b1c2d3e", "name": "ITSM incidents", "enabled": true }]
+  }]
+}
+```
+
+`connection` is `null` for a window of every rule. `state` is `UPCOMING` (before `startsAt`), `ACTIVE` (from `startsAt`, included, to `endsAt`, excluded) or `AWAITING_RESUME` (a `MANUAL` window past its end that still holds). `endsSoon` is true for an `ACTIVE` window with at most 15 minutes left. `rules` are the rules it holds, or will hold, as the rules use the connection now; disabled ones are included.
+
+---
+
+### POST /api/settings/maintenance/windows/preview
+
+Checks a window without storing it: the instants of its bounds and the rules it would hold. Read-only, never audited.
+
+- **Method**: `POST`
+- **Path**: `/api/settings/maintenance/windows/preview`
+- **Body**: the [body of a new window](#post-apisettingsmaintenancewindows), plus optional `id`, the window being edited, which is then checked as an [update](#put-apisettingsmaintenancewindowsid).
+- **Response** (`200 OK`):
+
+```json
+{
+  "startsAt": "2027-01-09T20:00:00.000Z",
+  "endsAt": "2027-01-09T23:00:00.000Z",
+  "timezone": "Europe/Kyiv",
+  "startText": "Saturday 2027-01-09 22:00 Europe/Kyiv (UTC+02:00)",
+  "endText": "Sunday 2027-01-10 01:00 Europe/Kyiv (UTC+02:00)",
+  "durationMinutes": 180,
+  "rules": [{ "id": "7f8b9c1d-2e3a-4b5c-6d7e-8f9a0b1c2d3e", "name": "ITSM incidents", "enabled": true }],
+  "sameSite": [{ "id": "9a2c...", "name": "Jira Cloud (service account)" }]
+}
+```
+
+`sameSite` lists the other connections to the same site that have an enabled rule the window does not hold: those rules go on calling the site. A connection that cannot be read is not listed. It is `[]` for a window of every rule.
+
+- **Errors**: those of [creating](#post-apisettingsmaintenancewindows) and, with `id`, of [updating](#put-apisettingsmaintenancewindowsid).
+
+---
+
+### POST /api/settings/maintenance/windows
+
+Plans a window.
+
+- **Method**: `POST`
+- **Path**: `/api/settings/maintenance/windows`
+- **Body** (no other field):
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `connectionId` | string \| null | Yes | The connection whose rules wait, or `null` for every rule |
+| `start` | string | Yes (optional on an update) | Local time of `timezone`, `YYYY-MM-DDTHH:mm`. At most ten minutes in the past, which starts the window at once |
+| `startOffset` | string | No | UTC offset such as `+02:00`; needed for a time that occurs twice |
+| `end` | string | Yes | Local time of `timezone`, after the start and in the future |
+| `endOffset` | string | No | As `startOffset` |
+| `timezone` | string | Yes | IANA time zone name, such as `Europe/Kyiv` or `UTC` |
+| `resumeMode` | `AUTO` \| `MANUAL` | Yes | `AUTO` ends by itself at its end; `MANUAL` keeps holding until an operator ends it |
+| `reason` | string | Yes | 1–200 characters. Shown on the dashboard and in the API answers that say what holds a job |
+
+```bash
+curl -H "Authorization: Bearer $MANAGEMENT_API_TOKEN" -H "Content-Type: application/json" \
+  -X POST http://localhost:3000/api/settings/maintenance/windows \
+  -d '{ "connectionId": null, "start": "2027-01-09T22:00", "end": "2027-01-10T01:00", "timezone": "Europe/Kyiv", "resumeMode": "AUTO", "reason": "Jira upgrade" }'
+```
+
+- **Response** (`201 Created`): `{ "success": true, "window": { … } }`, the window as in the [list](#get-apisettingsmaintenancewindows).
+- **400**: an invalid body (`{ "error": "Invalid request body", "details": ... }`), or `{ "error", "field"?: "start" | "end", "choices"? }`:
+
+| `error` | When |
+|---|---|
+| `Connection not found` | `connectionId` names no connection |
+| `The start is required` | A new window without `start` |
+| `The <start\|end> is not a valid date and time` | Not a real date and time, or one whose instant falls after the year 9999 |
+| `The <start\|end> does not exist in <zone>: the clock goes forward over it` | A local time the clock skips |
+| `The <start\|end> occurs twice in <zone>, because the clock goes back; choose the UTC offset` | A repeated local time without its offset; `choices` is `[{ "offset": "+03:00", "at": "<ISO>" }, { "offset": "+02:00", "at": "<ISO>" }]` |
+| `The <start\|end> has no UTC offset <offset> in <zone>` | An offset the zone does not have then; `choices` lists the valid ones |
+| `The start is more than ten minutes in the past` | |
+| `The end must be after the start` | |
+| `The end is in the past` | |
+
+- **Audit**: `maintenance_window.create` (resource type `maintenance_window`, the new id), with `connectionId`, `startsAt`, `endsAt`, `timezone` and `resumeMode`; never the reason.
+
+---
+
+### PUT /api/settings/maintenance/windows/:id
+
+Changes a window that has not ended. The body is that of [a new window](#post-apisettingsmaintenancewindows); `start` may be left out, which keeps it. Once a window has started, only its end, time zone, resume mode and reason can change. A `MANUAL` window past its planned end (`AWAITING_RESUME`) can change its reason or time zone, or nothing, while it keeps that end; another end in the past, or a switch to `AUTO` with a past end, is refused (`400 The end is in the past`).
+
+- **Method**: `PUT`
+- **Path**: `/api/settings/maintenance/windows/:id`
+- **Response** (`200 OK`): `{ "success": true, "window": { … } }`
+- **Errors**: the `400` answers of a new window; `404 { "error": "Maintenance window not found" }`; `409 { "error": "The maintenance window has already ended" }`; `409 { "error": "The maintenance window has started: only its end, time zone, resume mode and reason can still be changed" }` for another start or `connectionId` of a started window.
+- **Audit**: `maintenance_window.update`, with the values of a create and `changed`, the names of the changed fields.
+
+---
+
+### POST /api/settings/maintenance/windows/:id/end
+
+Cancels a window that has not started, or ends one in effect now (also a `MANUAL` one past its end). It never lifts the manual pause, another window or a site's rate-limit pause; afterwards the rules' own operating schedules apply.
+
+- **Method**: `POST`
+- **Path**: `/api/settings/maintenance/windows/:id/end`
+- **Body**: none
+- **Response** (`200 OK`): `{ "success": true, "result": "CANCELLED" }` (it had not started) or `"ENDED"`.
+- **Errors**: `404 Maintenance window not found`; `409 The maintenance window has already ended`.
+- **Audit**: `maintenance_window.end`, with the values of a create and `result`.
+
+---
+
+### The `maintenance` field of accepted requests
+
+A request that is accepted while the maintenance pause or a window holds its rule carries `"maintenance": { "detail": "…", "until": "<ISO>" | null }`: its job waits in the queue. `detail` says what holds it, with the window's reason; `until` is when that ends by itself, or `null` when an operator has to end it. The field is absent when nothing holds the rule. It is added by [`POST /api/sync/manual`](#post-apisyncmanual), [`…/resync`](#post-apiintegrationsidresync), [`…/links`](#post-apiintegrationsidlinks) (with a `jobId`), [`…/links/:linkId/resync`](#post-apiintegrationsidlinkslinkidresync), creation-intent [resolve](#resolving-uncertain-remote-creations) and [reject](#post-apiintegrationsidcreation-intentsreject) (with `queued: true`), [`POST /api/queue/:id/retry`](#post-apiqueueidretry) and [`GET /api/migration/tasks`](#get-apimigrationtasks); the `409` of [Poll Now](#post-apiintegrationsidpoll) has it too. [`POST /api/queue/retry-all`](#post-apiqueueretry-all) has no `maintenance` field: it counts the requeued jobs that wait in `held`.
 
 ---
 
@@ -2223,6 +2367,8 @@ Queues a reconciliation of every existing link of the selected integration and r
 { "success": true, "total": 10, "queued": 8, "alreadyQueued": 2 }
 ```
 
+While maintenance holds the rule the answer also has [`maintenance`](#the-maintenance-field-of-accepted-requests).
+
 `total` is the number of links; `alreadyQueued` counts links that already have a waiting `RESYNC_LINK` job. Links flagged as missing a remote record are included. Progress is visible in the queue (`GET /api/queue`) and in the per-record audit log runs; a summary entry (`RESYNC_CHECKS` / `RECONCILE`) records how many jobs were queued. Failed jobs can be requeued with the queue retry endpoints.
 
 Each job fetches both records and applies the same authority rules as before: `JIRA_WINS` selects Jira; `FRESH_WINS` selects Freshworks. `LAST_WINS` selects the record with the later valid update timestamp (Jira on ties); invalid timestamps are skipped. A failed fetch is retried by the queue; a record that is not found fails the job and flags the pair as missing a remote record. Disabled rules, direction, and filters still apply. A link retired after queuing is skipped. To resync one pair, use [`POST /api/integrations/:id/links/:linkId/resync`](#post-apiintegrationsidlinkslinkidresync).
@@ -2246,7 +2392,7 @@ Poll Now: asks the polling scheduler to run discovery for the rule's directions 
 { "success": true, "coalesced": false, "running": false, "directions": ["JIRA_TO_FRESH", "FRESH_TO_JIRA"] }
 ```
 
-`running` is `true` when a cycle of the rule is running right now: exactly one more cycle per direction follows it, however often the request is repeated. `coalesced` is `true` then and also when a request of the rule is pending but not taken yet (held by a rate limit or the operating hours, or the pass is busy with other rules); that request still runs once. Every gate of scheduled polling still applies; a direction whose site becomes rate limited, or a pause that starts, holds the request until it lifts, also when the pause stops a cycle that had already taken the request (it is put back).
+`running` is `true` when a cycle of the rule is running right now: exactly one more cycle per direction follows it, however often the request is repeated. `coalesced` is `true` then and also when a request of the rule is pending but not taken yet (held by a rate limit or the operating hours, or the pass is busy with other rules); that request still runs once. Every gate of scheduled polling still applies; a direction whose site becomes rate limited, or maintenance that starts, holds the request until it lifts, also when it stops a cycle that had already taken the request (it is put back).
 
 **Known remainder:** the rate-limit gate is the in-memory pause of the site. After a restart it is empty, while the `nextRunAt` that the 429 wrote survives and a request skips it, so Poll Now can call a site that is still inside a 429 window from before the restart ([Project Pitfalls §24](project-pitfalls.md)).
 
@@ -2254,7 +2400,7 @@ Poll Now: asks the polling scheduler to run discovery for the rule's directions 
 |---|---|---|
 | `503` | The server has no polling service, it is not started yet, or it is shutting down | `{ "error": "Polling is not running" }` |
 | `404` | Unknown integration | `{ "error": "Integration not found" }` |
-| `409` | Sync is paused for maintenance | `{ "error": "Sync is paused for maintenance; resume it before polling" }` |
+| `409` | The maintenance pause, or a [maintenance window](#get-apisettingsmaintenancewindows) holds the rule | `{ "error": "…", "maintenance": { "detail": "…", "until": "<ISO>" \| null } }`. `error` is `Sync is paused for maintenance; resume it before polling` for the pause; for a window it is `<detail>. End the window or wait for its end before polling` |
 | `409` | The rule is disabled | `{ "error": "The integration rule is disabled; enable it before polling" }` |
 | `409` | A connection of the rule cannot be read (encrypted while `SETTINGS_ENCRYPTION_KEY` is not set, or not valid) | `{ "error": "Jira connection \"<name>\" (<id>) cannot be read: …" }` (or `Freshworks connection …`; never the stored text) |
 | `409` | The rule has no usable Jira and Freshworks connections | `{ "error": "Jira and Freshworks connections are required for polling" }` |
@@ -2498,6 +2644,7 @@ Checks one Jira issue or Freshworks ticket against every rule on its site, optio
   "holders": [],
   "overlap": false,
   "maintenancePaused": false,
+  "maintenance": null,
   "rules": [
     {
       "integrationId": "7f8b9c1d-2e3a-4b5c-6d7e-8f9a0b1c2d3e",
@@ -2539,7 +2686,8 @@ Checks one Jira issue or Freshworks ticket against every rule on its site, optio
 | `holders[].counterpart` | The other record (`#12` or an issue key); `null` while the outcome of a creation is unknown. |
 | `holders[].siteUnknown` | `true` when that connection cannot be read, so it only counts as the same site and the entry may be another site's record; otherwise absent. |
 | `overlap` | Two or more enabled rules have `outcome` `MATCH`: whichever job runs first links the record. |
-| `maintenancePaused` | Sync is paused for maintenance, so no rule runs now. |
+| `maintenancePaused` | Every rule is held (the maintenance pause, or a window without a connection), so no rule runs now. A rule held by a window of one connection says so in its `blockers`. |
+| `maintenance` | `{ detail, until }`, as in [the `maintenance` field of accepted requests](#the-maintenance-field-of-accepted-requests), only while maintenance holds every rule (`maintenancePaused` is then `true`); otherwise `null`. |
 | `rules` | Every rule whose connection on the record's side is `connectionId` or another connection to the same site, ordered by `outcome` (the order of the outcome table), then enabled first, then name. Empty when there is none. |
 | `rules[].integrationId` | `null` for a draft that is not saved yet. |
 | `rules[].name`, `draft`, `enabled` | `draft` marks the `rule` of the request. |
@@ -2549,7 +2697,7 @@ Checks one Jira issue or Freshworks ticket against every rule on its site, optio
 | `rules[].outcome` | See the table below. |
 | `rules[].steps` | The checks made, each `{ check, result, text, filters? }`. |
 | `rules[].hold` | Why the rule creates no (second) counterpart (also shown with `NO_MATCH` when both apply), or for `LINKED` what is not settled about the pair (its creation is not complete or waits for review, or its connection cannot be read, so it may be another site's record); otherwise `null`. |
-| `rules[].blockers` | Why the rule's jobs would not run now: a missing or unreadable connection, outside the operating schedule, a provider rate limit. A disabled rule is `enabled: false`, not a blocker. |
+| `rules[].blockers` | Why the rule's jobs would not run now: a missing or unreadable connection, outside the operating schedule, a provider rate limit, or a maintenance window of one connection that holds the rule. A disabled rule is `enabled: false`, not a blocker. |
 
 | `outcome` | Meaning |
 |---|---|
@@ -3256,7 +3404,7 @@ Starts an asynchronous bulk historical migration task. The task runs in the back
   }
   ```
 - **400 Bad Request**: Missing mandatory parameters, a rule that cannot run this migration (disabled, a missing connection, another direction), or a query the dry run refuses (above). No task is created.
-- **409 Conflict**: A migration or a [link reconcile](#post-apiintegrationsidreconcile-links) of the rule is already running, or sync is paused for maintenance (`Sync is paused for maintenance; resume it before starting a migration`). A task that is already running when the pause starts stays `RUNNING` and waits before its next listing page or item until the resume (an item whose sync had begun finishes first); it can still be cancelled.
+- **409 Conflict**: A migration or a [link reconcile](#post-apiintegrationsidreconcile-links) of the rule is already running, or maintenance holds the rule (`Sync is paused for maintenance; resume it before starting a migration`, or for a window `<detail>. End the window or wait for its end before starting a migration`, `<detail>` as in [`maintenance`](#the-maintenance-field-of-accepted-requests)). A task that is already running when the pause or a window starts stays `RUNNING` and waits before its next listing page or item until it ends (an item whose sync had begun finishes first); it can still be cancelled.
 - **500 Internal Server Error**: Upstream failure or integration not found.
 
 #### Example cURL
@@ -3323,6 +3471,8 @@ Returns the newest 50 migration tasks and every older one that is not finished (
 | `pauseReason` | Present only while `PAUSED`: `OPERATOR`, `RESTART` or `RULE_CHANGED` |
 | `resumable` | [Resume](#post-apimigrationresumeid) accepts the task: `PAUSED`, or `FAILED` with records left to list or sync |
 | `retryableItems` | Failed records of a `COMPLETED` task that [retry-failed](#post-apimigrationretry-failedid) syncs again, otherwise 0 |
+
+A `RUNNING` historical migration that waits for maintenance also carries [`maintenance`](#the-maintenance-field-of-accepted-requests) (`{ detail, until }`); the field is absent otherwise, and never on a `RECONCILE` task.
 
 #### Task Status Values
 
@@ -3418,7 +3568,7 @@ Continues a `PAUSED` migration, or a `FAILED` one with records left to list or s
 
 - **404 Not Found**: `Migration task not found` or `Integration rule not found`.
 - **400 Bad Request**: the rule is disabled, a connection is missing, or the rule's direction does not allow the task's direction.
-- **409 Conflict**: `This migration cannot be resumed; start a new one`; `A link reconcile cannot be resumed; start it again`; another migration or reconcile of the rule is running; sync is paused for maintenance; `The rule's stored configuration cannot be read`; a connection cannot be read; or `The rule reads Jira from another site now; start a new migration` (or Freshworks).
+- **409 Conflict**: `This migration cannot be resumed; start a new one`; `A link reconcile cannot be resumed; start it again`; another migration or reconcile of the rule is running; maintenance holds the rule (the texts of [start](#post-apimigrationstart)); `The rule's stored configuration cannot be read`; a connection cannot be read; or `The rule reads Jira from another site now; start a new migration` (or Freshworks).
 - **503 Service Unavailable**: `Migration engine is shutting down`.
 
 ---
@@ -3741,7 +3891,7 @@ Downloads every trace that matches the filters as one text file.
 - **Query Parameters**: the filters of [GET /api/traces](#get-apitraces) (`kind`, `integrationId`, `direction`, `failed`, `record`, `runId`, `from`, `to`); `limit` and `cursor` are not accepted (`400`).
 - **Response headers**: `Content-Type: text/plain; charset=utf-8`, `Content-Disposition: attachment; filename="sync-traces-YYYYMMDDTHHMMSSZ.log"` and `Cache-Control: no-store`.
 - **File**: a header (`# Sync Hub debug traces`, version and build, export time, the filter, the number of traces); the rule revisions the traces used (each once, as JSON, printed only when the revision is not newer than the trace's start, so a restored database never shows a rule that did not exist yet); the rules' connections as non-secret settings (id, name, type, platform, site or domain, `apiGateway`, service account ids; an unreadable one only as its fixed reason); then per trace a `==== TRACE <id> | …` header (kind, rule, direction, record, attempt, start, duration, outcome and reason, repeats) and its lines as `[LEVEL] <time> - [<runId>#<attempt>] message` with the data on a following tab-indented JSON line; and a footer with the count per outcome. Newlines in a message are written as `\n`.
-- **Record context**: only with a `record` or `runId` filter (also when no trace matched), a `# context (read-only; read <time>)` block between the rule and connection context and the first trace: what the hub holds now about the records of the file. Per record (the `record` filter, and with `runId` the Jira key and ticket id of the traces found): its links with the last synced state of each side, its queue jobs (polling and resync jobs; manual sync jobs carry no record key and are not listed) with a `waits:` line for a pending job from the Queue page's hold SQL, ignored-record rows and creation intents; for the `runId`, its queue job; per rule, the enabled state, operating schedule, rate-limit pause, connection gate and polling state per direction; and the maintenance pause. It reads SQLite and memory only (no provider call), never claims or changes a job, uses index lookups, lists at most 20 of each kind (`… N more …`), shows an unreadable rule or connection by its fixed reason only, and sanitizes every string. Without either filter the file has no such block. Reads only and not audited, like the rest of the route. See [Debug Traces](sync-engine.md#record-context-in-a-downloaded-file).
+- **Record context**: only with a `record` or `runId` filter (also when no trace matched), a `# context (read-only; read <time>)` block between the rule and connection context and the first trace: what the hub holds now about the records of the file. Per record (the `record` filter, and with `runId` the Jira key and ticket id of the traces found): its links with the last synced state of each side, its queue jobs (polling and resync jobs; manual sync jobs carry no record key and are not listed) with a `waits:` line for a pending job from the Queue page's hold SQL, ignored-record rows and creation intents; for the `runId`, its queue job; per rule, the enabled state, operating schedule, rate-limit pause, connection gate and polling state per direction; and the maintenance pause and windows in effect. It reads SQLite and memory only (no provider call), never claims or changes a job, uses index lookups, lists at most 20 of each kind (`… N more …`), shows an unreadable rule or connection by its fixed reason only, and sanitizes every string. Without either filter the file has no such block. Reads only and not audited, like the rest of the route. See [Debug Traces](sync-engine.md#record-context-in-a-downloaded-file).
 - **Caps**: at most 5,000 traces and 200 MB of uncompressed lines (`rawBytes`, read from the summaries first); the file then ends with a `# truncated: …` line before the `# end:` footer. The response is streamed in pages of 200 traces.
 - **Errors**: `400` for an invalid query; `404 { "error": "Debug traces are off" }` when the trace store is off. Reads only and not audited.
 
@@ -3751,13 +3901,13 @@ Downloads every trace that matches the filters as one text file.
 
 The admin audit log: who changed what through the management API or the dashboard, newest first. It is separate from the sync log above (`sync_logs`, the Activity logs): one row per administrative request, in `admin_audit_logs` ([Database](database.md#316-admin_audit_logs)), never purged by retention.
 
-**What is recorded.** Every authenticated mutation request (`POST`, `PUT`, `DELETE`) when it is answered, refused ones included: `outcome` is the HTTP status, so a `400` or `409` is listed next to the successes. A successful [login](#post-apilogin) and a [logout](#post-apilogout) that revoked a session are recorded too. Not recorded: `GET` requests, a failed login, requests the authentication hook refused (`401`, a cookie request without a same-origin `Origin` answered `403`, the `429` lockout), requests that match no route, and the read-only `POST` routes: `/api/connections/:id/test`, `/api/connections/:id/diagnostics`, `/api/notifications/test`, `/api/notifications/:id/test`, `/api/jira/jql/test`, `/api/integrations/auto-map`, `/api/integrations/:id/preview`, `/api/integrations/preview-draft`, `/api/integrations/preview-bulk/records`, `/api/integrations/preview-bulk`, `/api/integrations/routing-check`, `/api/integrations/:id/links/bulk/check`, `/api/integrations/apply/dry-run` and `/api/migration/dry-run`. One `onResponse` hook writes the row; a failure to write it is logged and never changes the response.
+**What is recorded.** Every authenticated mutation request (`POST`, `PUT`, `DELETE`) when it is answered, refused ones included: `outcome` is the HTTP status, so a `400` or `409` is listed next to the successes. A successful [login](#post-apilogin) and a [logout](#post-apilogout) that revoked a session are recorded too. Not recorded: `GET` requests, a failed login, requests the authentication hook refused (`401`, a cookie request without a same-origin `Origin` answered `403`, the `429` lockout), requests that match no route, and the read-only `POST` routes: `/api/connections/:id/test`, `/api/connections/:id/diagnostics`, `/api/settings/maintenance/windows/preview`, `/api/notifications/test`, `/api/notifications/:id/test`, `/api/jira/jql/test`, `/api/integrations/auto-map`, `/api/integrations/:id/preview`, `/api/integrations/preview-draft`, `/api/integrations/preview-bulk/records`, `/api/integrations/preview-bulk`, `/api/integrations/routing-check`, `/api/integrations/:id/links/bulk/check`, `/api/integrations/apply/dry-run` and `/api/migration/dry-run`. One `onResponse` hook writes the row; a failure to write it is logged and never changes the response.
 
 **Actor.** `session:<first 8 hex characters of the session's token hash>` for a dashboard session (the hash SQLite stores, never any part of the cookie; one value per login), `management-token` for a bearer request (every bearer client shares the one token), or `insecure-local` (`ALLOW_INSECURE_LOCAL=true`). Rule [revisions](#get-apiintegrationsidrevisions) record the same string. `ipAddress` is the client address as the server saw it (`req.ip`, which follows `TRUST_PROXY`): informative, not proof.
 
-**Action and resource.** Each mutation route has a stable dotted action (the table `AUDITED_ROUTES` in [`src/services/http/adminAudit.ts`](../src/services/http/adminAudit.ts)): `session.login`, `session.logout`, `connection.create` / `.update` / `.delete`, `settings.notifications.update`, `settings.retention.update`, `settings.maintenance.update`, `settings.backup.update`, `backup.create`, `notification.create` / `.update` / `.delete` / `.discard`, `integration.save`, `integration.delete`, `integration.rollback`, `integration.import`, `integration.import_external`, `integration.apply`, `integration.organize`, `rule_folder.create` / `.rename` / `.delete`, `integration.resync`, `integration.poll`, `integration.metadata_check`, `creation_intent.resolve` / `.reject`, `link.create`, `link.bulk_create`, `link.unlink`, `link.resync`, `link.retire`, `link.reconcile`, `ignored_record.delete`, `migration.start` / `.pause` / `.resume` / `.retry_failed` / `.cancel` / `.delete` / `.clear`, `sync.manual`, `queue.retry`, `queue.retry_all`, `queue.dismiss`, `queue.dismiss_failed`. `resourceType` is `session`, `connection`, `settings`, `backup`, `notification`, `integration` (also for the link, creation-intent and ignored-record routes and a manual sync, with the rule's id), `rule_folder`, `migration` or `queue_job`. `resourceId` is the `:id` of the path; a create sets the id it generated (connection, notification, migration task, backup name, the rule of a save), an import or an apply sets none.
+**Action and resource.** Each mutation route has a stable dotted action (the table `AUDITED_ROUTES` in [`src/services/http/adminAudit.ts`](../src/services/http/adminAudit.ts)): `session.login`, `session.logout`, `connection.create` / `.update` / `.delete`, `settings.notifications.update`, `settings.retention.update`, `settings.maintenance.update`, `maintenance_window.create` / `.update` / `.end`, `settings.backup.update`, `backup.create`, `notification.create` / `.update` / `.delete` / `.discard`, `integration.save`, `integration.delete`, `integration.rollback`, `integration.import`, `integration.import_external`, `integration.apply`, `integration.organize`, `rule_folder.create` / `.rename` / `.delete`, `integration.resync`, `integration.poll`, `integration.metadata_check`, `creation_intent.resolve` / `.reject`, `link.create`, `link.bulk_create`, `link.unlink`, `link.resync`, `link.retire`, `link.reconcile`, `ignored_record.delete`, `migration.start` / `.pause` / `.resume` / `.retry_failed` / `.cancel` / `.delete` / `.clear`, `sync.manual`, `queue.retry`, `queue.retry_all`, `queue.dismiss`, `queue.dismiss_failed`. `resourceType` is `session`, `connection`, `settings`, `backup`, `notification`, `integration` (also for the link, creation-intent and ignored-record routes and a manual sync, with the rule's id), `rule_folder`, `migration`, `queue_job` or `maintenance_window`. `resourceId` is the `:id` of the path; a create sets the id it generated (connection, notification, migration task, backup name, the rule of a save), an import or an apply sets none.
 
-**Summary.** `summary` holds allowlisted details, never the request body and never a secret: the other path parameters (`linkId`, `recordId`, `version`), and per route for example a connection's `name`, `type`, `site` (Jira `baseUrl` or Freshworks `domain`) and `apiToken` / `apiKey` as `set`, `replaced` or `kept`; a notification's `name`, `channel`, `enabled`, `integrationIds`, `includeSystemAlerts` and `webhookUrl`, `apiKey`, `signingSecret` as `set`, `replaced`, `kept` or `cleared`, taken from what the write stored compared with the destination before (so a secret the channel ignores or drops is never `set` or `kept`, and a refused write reports none), also for the first destination written by `POST /api/settings/notifications`; a rule save's `name`, `revision` (the version it recorded), `kind` and `changed` (labels of the changed settings), or `unchanged: true` with the current version; a rule save's `organizationChanged` (`Folder`, `Rule tags`) when its `organization` field changed them; an organize request's `changed` (labels) or `unchanged: true`; a folder's `name`, `previousName` (rename) and `rulesMoved` (delete); a rollback's `restoredVersion`; an import's `count` and `integrationIds`; an apply's `count`, `create`, `update` and `unchanged`, with `integrationIds` (the rules it saved) or `refused` (the slugs of the rules it refused); the setting values of retention, maintenance and backup settings; a manual sync's `jobId`, `jiraKey` and `freshTicketId`; a bulk link's `pairs`, its row count per status and `unprocessed`; a link reconcile's `taskId` and `since` (the window start). A summary can carry details set before the handler refused the request. `null` when there are none.
+**Summary.** `summary` holds allowlisted details, never the request body and never a secret: the other path parameters (`linkId`, `recordId`, `version`), and per route for example a connection's `name`, `type`, `site` (Jira `baseUrl` or Freshworks `domain`) and `apiToken` / `apiKey` as `set`, `replaced` or `kept`; a notification's `name`, `channel`, `enabled`, `integrationIds`, `includeSystemAlerts` and `webhookUrl`, `apiKey`, `signingSecret` as `set`, `replaced`, `kept` or `cleared`, taken from what the write stored compared with the destination before (so a secret the channel ignores or drops is never `set` or `kept`, and a refused write reports none), also for the first destination written by `POST /api/settings/notifications`; a rule save's `name`, `revision` (the version it recorded), `kind` and `changed` (labels of the changed settings), or `unchanged: true` with the current version; a rule save's `organizationChanged` (`Folder`, `Rule tags`) when its `organization` field changed them; an organize request's `changed` (labels) or `unchanged: true`; a folder's `name`, `previousName` (rename) and `rulesMoved` (delete); a rollback's `restoredVersion`; an import's `count` and `integrationIds`; an apply's `count`, `create`, `update` and `unchanged`, with `integrationIds` (the rules it saved) or `refused` (the slugs of the rules it refused); the setting values of retention, maintenance and backup settings; a maintenance window's `connectionId`, `startsAt`, `endsAt`, `timezone` and `resumeMode`, with `changed` on an update and `result` on an end (never its reason); a manual sync's `jobId`, `jiraKey` and `freshTicketId`; a bulk link's `pairs`, its row count per status and `unprocessed`; a link reconcile's `taskId` and `since` (the window start). A summary can carry details set before the handler refused the request. `null` when there are none.
 
 - **Method**: `GET`
 - **Path**: `/api/audit/admin`
@@ -3865,6 +4015,7 @@ or:
     "jobId": "a1b2c3d4-e5f6-7a8b-9c0d-1e2f3a4b5c6d"
   }
   ```
+  While maintenance holds the rule the answer also has [`maintenance`](#the-maintenance-field-of-accepted-requests).
 - **400 Bad Request**:
   ```json
   {
@@ -3888,13 +4039,13 @@ Lists queue jobs. Query: `status` (`failed` default, `pending`, `processing`, `c
 - `rule` is `{ name, enabled, unreadable }`, or `null` when the job names no rule or the rule is gone. `tier` is the claim tier (`MANUAL`, `DISCOVERY`, `RESYNC`, `SWEEP`), `null` for a stored priority outside the four.
 - `retryBudget` is the attempt limit of the job's retries so far (`retry_budget`: 12 for gateway outages, network errors and authentication errors, otherwise `maxAttempts`), or `null` before its first retry; the Queue page and the Inbox show attempts against it once set.
 - `lastDeferral` is `{ reason (redacted), at (ISO) }` of the last time the job was postponed without consuming an attempt, or `null`. It is kept after the job runs again.
-- `wait` is `{ holds, ready, notBefore, nextWindow }`. `holds` lists everything that holds the job now, so two holds can show at once: `{ kind, until, detail?, fix? }` with `until` an ISO time or `null` (no known end: it ends when someone acts or the condition clears), `detail` a short fixed text (the schedule reason, connection names, or the connection problem) and `fix` the dashboard area that resolves it (`SETTINGS`, `RULE` or `CONNECTIONS`; it only names existing UI). `ready` is true when the job is due and has no hold: it waits for a free worker slot and its turn (the priority tier, rule fairness, and at most `QUEUE_CONCURRENCY - 1` background jobs at once), so a ready job can wait while a slot is idle. `notBefore` is the earliest time the worker may claim the job, never a promised start: it is `null` when any hold has no end, otherwise the latest of `scheduledAt` and every hold end, moved to the rule's next working window (`nextWindow: true`) when the schedule applies to the job and is closed at that instant. For a ready job it is `scheduledAt`, in the past. It does not account for a gate met later (a new `429`, a busy record).
+- `wait` is `{ holds, ready, notBefore, nextWindow }`. `holds` lists everything that holds the job now, so two holds can show at once: `{ kind, until, detail?, fix? }` with `until` an ISO time or `null` (no known end: it ends when someone acts or the condition clears), `detail` a short text (what holds it for maintenance, with the reason an operator typed; the schedule reason; connection names; or the connection problem) and `fix` the dashboard area that resolves it (`SETTINGS`, `RULE` or `CONNECTIONS`; it only names existing UI). `ready` is true when the job is due and has no hold: it waits for a free worker slot and its turn (the priority tier, rule fairness, and at most `QUEUE_CONCURRENCY - 1` background jobs at once), so a ready job can wait while a slot is idle. `notBefore` is the earliest time the worker may claim the job, never a promised start: it is `null` when any hold has no end, otherwise the latest of `scheduledAt` and every hold end, moved to the rule's next working window (`nextWindow: true`) when the schedule applies to the job and is closed at that instant. For a ready job it is `scheduledAt`, in the past. It does not account for a gate met later (a new `429`, a busy record).
 
 **Holds.** The live ones are read from the worker's own gates once per listing, the stored ones from the job row; the `hold` filter and `wait.holds` use one SQL definition, so they agree. `READY` is due (`scheduledAt` not in the future) with no live hold.
 
 | Kind | Applies to | Ends |
 | :--- | :--- | :--- |
-| `MAINTENANCE` | every job, while the [maintenance pause](#get-apisettingsmaintenance) is on | `until` null, `fix` `SETTINGS` |
+| `MAINTENANCE` | every job while the [maintenance pause](#get-apisettingsmaintenance) or a window without a connection holds; the jobs of the rules that use the connection of a [window](#get-apisettingsmaintenancewindows) | `detail` what holds it, with the window's reason; `until` the end of a gapless chain of windows that all end by themselves, `null` under the pause or when a window of the chain waits for an operator; `fix` `SETTINGS` |
 | `CONNECTION` | live: a sync job of a rule with no assigned Jira or Freshworks connection or an unavailable or unreadable one; stored: its 60 s postponement | live: `until` null, `detail` the fixed reason, `fix` `RULE` (none assigned) or `CONNECTIONS`; stored: `scheduledAt` |
 | `RATE_LIMIT` | live: a sync job of a rule whose Jira or Freshworks site is paused by a `429`; stored: a job parked or postponed for one | the later of the pause end and, when stored, `scheduledAt`; `detail` names the connections when live |
 | `RECORD_BUSY` | live: the job's `dedup_key` belongs to a running job (`MANUAL_SYNC` has none); stored: its postponement | live: `until` null; stored: `scheduledAt` |
@@ -3906,11 +4057,11 @@ The connection and rate-limit gates hold every sync job type; none of this adds 
 
 ### POST /api/queue/retry-all
 
-Requeues every `FAILED` job: status `PENDING`, `attempts = 0`, `scheduledAt = now`, `lastError` kept. A failed job whose dedup key (polling jobs are keyed by integration, direction and entity) already has a `PENDING` job is left unchanged and counted as skipped. Returns `{ "requeued": N, "skipped": M }`.
+Requeues every `FAILED` job: status `PENDING`, `attempts = 0`, `scheduledAt = now`, `lastError` kept. A failed job whose dedup key (polling jobs are keyed by integration, direction and entity) already has a `PENDING` job is left unchanged and counted as skipped. Returns `{ "requeued": N, "skipped": M }`. When some of the requeued jobs wait for maintenance the answer also has `"held": <n>`, their number; the field is absent when none does.
 
 ### POST /api/queue/:id/retry
 
-Same as above for a single job. Returns `{ "requeued", "skipped" }`, 404 if the job does not exist, 409 if it is not `FAILED`.
+Same as above for a single job. Returns `{ "requeued", "skipped" }`, 404 if the job does not exist, 409 if it is not `FAILED`. While maintenance holds the job's rule the answer also has [`maintenance`](#the-maintenance-field-of-accepted-requests).
 
 ### DELETE /api/queue/failed
 
@@ -4031,11 +4182,11 @@ With a direction, the job is a `RESYNC_LINK` job in the `MANUAL` queue tier whos
     "warnings": []
   }
   ```
-  `artifacts` says whether the artifact steps ran. `jobId` is present only with a direction. A failed artifact step does not undo the link; it is listed in `warnings` (sanitized provider error).
+  `artifacts` says whether the artifact steps ran. `jobId` is present only with a direction, and with it, while maintenance holds the rule, [`maintenance`](#the-maintenance-field-of-accepted-requests). A failed artifact step does not undo the link; it is listed in `warnings` (sanitized provider error).
 - **400**: invalid body; rule without both connections; a direction on a disabled rule or one the rule does not sync; a Jira sub-task; an issue from another project or of another issue type.
 - **404**: unknown integration; Jira issue or Freshworks ticket not found (including a deleted ticket or a response for another id). For the issue the text is `Jira issue ITSM-104 not found, or hidden from the connection's account`, because Jira answers 404 for both.
 - **409** (nothing is written), `error` plus, where shown, extra top-level fields:
-  - sync is [paused for maintenance](#post-apisettingsmaintenance) and `pairingArtifacts` is `true` (the default), checked after the body and the rule and before either record is read: `{ "error": "Sync is paused for maintenance; resume it, or link without pairing artifacts (they are written to Jira and Freshworks at once)" }`. With `pairingArtifacts: false` the link is accepted while paused (it writes nothing to either provider); its initial sync job waits in the queue until the resume;
+  - the maintenance pause or a [maintenance window](#get-apisettingsmaintenancewindows) holds the rule and `pairingArtifacts` is `true` (the default), checked after the body and the rule and before either record is read: `{ "error": "Sync is paused for maintenance; resume it, or link without pairing artifacts (they are written to Jira and Freshworks at once)" }` for the pause, `{ "error": "<detail>. Wait for its end, or link without pairing artifacts (they are written to Jira and Freshworks at once)" }` for a window. With `pairingArtifacts: false` the link is accepted (it writes nothing to either provider); its initial sync job waits in the queue until the maintenance ends;
   - already linked: `{ "error": "Jira issue ITSM-104 is already linked", "existingLinkId": "…" }` (or the Freshworks ticket);
   - linked or being created through another connection to the same site (Jira `baseUrl`; Freshworks domain and platform): `{ "error": "Jira issue ITSM-104 is already linked to Freshworks ticket #2048 by integration 'Old rule' (…) through connection 'Old Jira' (…), which points at the same Jira site; to move the pair, unlink it there and link it manually in this integration", "integrationId": "…", "existingLinkId": "…" }`, or `"intent": { "direction", "sourceId" }` instead of `existingLinkId` for an open creation intent there ([Project Pitfalls §18](project-pitfalls.md)). A same-type connection whose configuration cannot be read counts as the same site (`…, whose configuration cannot be read, so it counts as the same Jira site …; make connection '<name>' readable again first (start the service with the SETTINGS_ENCRYPTION_KEY it was saved with, replace its configuration on the Connections tab, or restore the database from a backup)`), and there a resolved creation intent that names either record also answers `409` with `intent`; the transaction repeats that check, also for a creation of this very pair into such a connection (`A creation from JIRA_TO_FRESH ITSM-104 has a counterpart that was never linked, and a connection it used cannot be read; make that connection readable again first (…)`);
   - a creation intent: `{ "error": "…", "intent": { "direction", "sourceId" } }` for an open intent of either record, or a resolved intent of another source whose result is one of these records (resolve or reject it first);
@@ -4198,6 +4349,7 @@ When a resync job of the pair is already waiting, its id is returned with `queue
   ```json
   { "success": true, "jobId": "0b6c1c8e-6f0a-4f5e-9d3e-2b1f3c4d5e6f", "queued": true }
   ```
+  While maintenance holds the rule the answer also has [`maintenance`](#the-maintenance-field-of-accepted-requests).
 - **400**: invalid body (unknown keys or another `direction` value); the rule is disabled or has no Jira and Freshworks connections assigned; the rule does not sync the requested direction.
 - **404**: `{ "error": "Integration not found" }` or `{ "error": "Sync link not found" }` (also for a link of another rule).
 - **409**: a connection of the rule cannot be read (its fixed `… cannot be read: …` text, [Project Pitfalls §25](project-pitfalls.md)); the pair is in creation recovery review (resume it with [`POST /api/sync/manual`](#post-apisyncmanual) and `resumeCreationRecovery`), its creation is still being recovered, or a record of it was reported missing; a Jira description image repair is pending and the direction is not `FRESH_TO_JIRA` (that direction finishes it); a Jira status is still being written and the direction is `JIRA_TO_FRESH` (on a `JIRA_TO_FRESH` rule also without a direction, until the next scheduled Jira → Freshworks sync of the pair clears it); every waiting resync job of the pair carries the other direction. These are the link state gates of the dashboard's push buttons ([Project Pitfalls §13](project-pitfalls.md)). The dashboard's **Resync this pair** button (the expanded Synced issues row and the Inbox) sends this request without a body and is hidden in the states refused without a direction.
@@ -4307,7 +4459,7 @@ curl -H "Authorization: Bearer $MANAGEMENT_API_TOKEN" -X POST http://localhost:3
 | Method | Endpoint | Description | Request Body | Response (Success) |
 |---|---|---|---|---|
 | `GET` | `/api/health` | Healthcheck with database probe (status, uptime, timestamp; 503 when the database fails) | None | `{ status, uptime, timestamp }` |
-| `GET` | `/api/health/details` | Authenticated health evaluation (503 when the database is down) | None | `{ status, problems, queue, polling, backups, maintenance, inbox, ... }` |
+| `GET` | `/api/health/details` | Authenticated health evaluation (503 when the database is down) | None | `{ status, problems, queue, polling, backups, maintenance, maintenanceWindows, inbox, ... }` |
 | `GET` | `/api/inbox` | Failed and blocked work across all integrations, grouped and counted (read-only); query `view`, `integrationId`, `direction`, `category`, `limit`, `offset`, all but `view` only with `view=groups`, adds the failed jobs grouped by cause | None | `{ total, counts, unavailable, checkedAt, items, jobGroups? }` |
 | `GET` | `/api/inbox/job-groups/:groupId` | The failed jobs of one Inbox group, newest first (read-only); query `limit`, `offset`, `record` | None | `{ checkedAt, group, total, limit, offset, jobs }` |
 | `GET` | `/api/metrics` | Authenticated Prometheus metrics | None | Prometheus text format |
@@ -4338,6 +4490,11 @@ curl -H "Authorization: Bearer $MANAGEMENT_API_TOKEN" -X POST http://localhost:3
 | `POST` | `/api/settings/trace-retention` | Save debug trace retention (hours 1-168, failed days 1-30, size cap 100-102400 MB) | `{ traceHours, failedTraceDays, maxMb }` | `{ success: true, traceHours, failedTraceDays, maxMb, sources }` |
 | `GET` | `/api/settings/maintenance` | Fetch the maintenance pause | None | `{ paused, since, resumedAt }` |
 | `POST` | `/api/settings/maintenance` | Pause or resume polling, the queue worker and historical migrations | `{ paused }` | `{ success: true, paused, since, resumedAt }` |
+| `GET` | `/api/settings/maintenance/windows` | Maintenance windows that have not ended | None | `{ windows }` |
+| `POST` | `/api/settings/maintenance/windows/preview` | Read-only check of a window: its bounds and the rules it would hold | Window body, `id?` | `{ startsAt, endsAt, timezone, startText, endText, durationMinutes, rules, sameSite }` |
+| `POST` | `/api/settings/maintenance/windows` | Plan a maintenance window (`201`) | `{ connectionId, start, startOffset?, end, endOffset?, timezone, resumeMode, reason }` | `{ success: true, window }` |
+| `PUT` | `/api/settings/maintenance/windows/:id` | Change a window that has not ended | Window body, `start?` | `{ success: true, window }` |
+| `POST` | `/api/settings/maintenance/windows/:id/end` | Cancel or end a window | None | `{ success: true, result }` |
 | `GET` | `/api/settings/backup` | Fetch backup config, state and backup list | None | `{ config, supported, downloadAllowed, directory, running, lastError, backups }` |
 | `POST` | `/api/settings/backup` | Save backup config | `{ enabled, intervalHours, keep }` | Same as `GET` |
 | `POST` | `/api/backups` | Create a backup now | `{}` | `{ backup: { name, size, createdAt } }` (201) |
@@ -4376,7 +4533,7 @@ curl -H "Authorization: Bearer $MANAGEMENT_API_TOKEN" -X POST http://localhost:3
 | `POST` | `/api/integrations/:id/revisions/:version/rollback` | Restore a revision's configuration as a new `ROLLBACK` revision, keeping the current connections, slug and on/off state; writes nothing to Jira or Freshworks | `{ changeNote? }` | `{ success: true, integration, version }` |
 | `POST` | `/api/integrations/import/external` | Import external config JSON | Configuration JSON object | `{ success: true, count, integrations, warnings }` |
 | `POST` | `/api/migration/dry-run` | Preview migration query results | `{ integrationId, direction, query? }` | `{ total, preview: [...] }` |
-| `POST` | `/api/migration/start` | Start background bulk migration (409 while sync is paused for maintenance) | `{ integrationId, direction, query? }` | `{ success: true, task }` |
+| `POST` | `/api/migration/start` | Start background bulk migration (409 while maintenance holds the rule) | `{ integrationId, direction, query? }` | `{ success: true, task }` |
 | `GET` | `/api/migration/tasks` | Get migration and link reconcile tasks (`kind`) and progress | None | `{ tasks: [...] }` |
 | `GET` | `/api/migration/tasks/:id/items` | One page of a migration's records and outcomes | `?status&q&limit&after` | `{ items, nextAfter }` |
 | `GET` | `/api/migration/tasks/:id/export` | All records of a migration as CSV | None | `text/csv` |
@@ -4397,7 +4554,7 @@ curl -H "Authorization: Bearer $MANAGEMENT_API_TOKEN" -X POST http://localhost:3
 | `GET` | `/api/traces/export` | Debug traces matching the filters as one text file (at most 5,000 traces / 200 MB) | The filters of `GET /api/traces` | `text/plain` attachment |
 | `GET` | `/api/audit/admin` | Admin audit log: authenticated mutation requests, logins and logouts, newest first (never secrets or bodies) | Query: `limit` (1-200, default 50), `cursor`, `action`, `resourceType`, `resourceId`, `actor`, `from`, `to` | `{ entries: [...], nextCursor }` |
 | `GET` | `/api/queue` | List queue jobs by status (default `failed`), filtered by rule, tier and, for `pending`, hold; `pending` jobs carry `wait` | Query: `status`, `limit`, `offset`, `integrationId`, `tier`, `hold` | `{ jobs: [...], total }` |
-| `POST` | `/api/queue/retry-all` | Requeue every `FAILED` job | None | `{ requeued, skipped }` |
+| `POST` | `/api/queue/retry-all` | Requeue every `FAILED` job | None | `{ requeued, skipped, held? }` |
 | `POST` | `/api/queue/:id/retry` | Requeue one `FAILED` job | None | `{ requeued, skipped }` |
 | `DELETE` | `/api/queue/failed` | Dismiss (delete) every `FAILED` job | None | `{ deleted }` |
 | `DELETE` | `/api/queue/:id` | Dismiss one `FAILED` job | None | `{ deleted: 1 }` |
@@ -4406,7 +4563,7 @@ curl -H "Authorization: Bearer $MANAGEMENT_API_TOKEN" -X POST http://localhost:3
 | `GET` | `/api/links/:id/details` | One pair's last synced state (whitelisted snapshot fields) and its five newest runs, read-only | None (any query or a blank id: 400; unknown: 404; id over 100 characters: 414) | `{ link, jira, fresh, runs, moreRuns }` |
 | `GET` | `/api/integrations/:id/links` | Look up a sync link by entity | Query: `jiraKey` or `freshTicketId` | `{ link }` |
 | `DELETE` | `/api/integrations/:id/links/:linkId` | Retire a link whose provider records are both gone | None | `{ success: true, removed: true, pendingJobsRemoved }` |
-| `POST` | `/api/integrations/:id/links` | Link an existing Jira issue with an existing Freshworks ticket (`201`; `409` with pairing artifacts while sync is paused for maintenance) | `{ jiraKey, freshTicketId, initialDirection?, pairingArtifacts?, allowSubtaskMirroring? }` | `{ link, seeded, artifacts, jobId?, warnings }` |
+| `POST` | `/api/integrations/:id/links` | Link an existing Jira issue with an existing Freshworks ticket (`201`; `409` with pairing artifacts while maintenance holds the rule) | `{ jiraKey, freshTicketId, initialDirection?, pairingArtifacts?, allowSubtaskMirroring? }` | `{ link, seeded, artifacts, jobId?, warnings }` |
 | `POST` | `/api/integrations/:id/links/bulk/check` | Check 1 to 10 pairs before a bulk link, read-only | `{ pairs }` | `{ basis, rows, stopped }` |
 | `POST` | `/api/integrations/:id/links/bulk` | Link 1 to 10 checked pairs; no remote writes (`409` `changed` when the rule's connections differ from `basis`) | `{ basis, pairs }` | `{ basis, rows, stopped }` |
 | `POST` | `/api/integrations/:id/links/:linkId/unlink` | Unlink a live pair; no remote writes | `{ jiraKey, freshTicketId, suppressRediscovery }` | `{ success: true, removed: true, suppressRediscovery, ...counts }` |
@@ -4438,7 +4595,7 @@ For a Freshworks source, send:
 { "direction": "FRESH_TO_JIRA", "sourceId": "456", "jiraKey": "PROJ-123" }
 ```
 
-The remote description must contain the exact persisted marker. A Jira target must also belong to the configured project and issue type. A target already paired with a different source is rejected, and so is a source or target already paired through another connection to the same site (`409` `The source or target is already paired through another connection to the same site`). Successful resolution stores the verified result and queues the original source for recovery (in the `MANUAL` queue tier) if the rule is enabled and permits that direction. The response is `{ "success": true, "queued": true }`; `queued` is false for disabled or incompatible rules. Queue schedule restrictions still apply. No remote create is performed by this endpoint.
+The remote description must contain the exact persisted marker. A Jira target must also belong to the configured project and issue type. A target already paired with a different source is rejected, and so is a source or target already paired through another connection to the same site (`409` `The source or target is already paired through another connection to the same site`). Successful resolution stores the verified result and queues the original source for recovery (in the `MANUAL` queue tier) if the rule is enabled and permits that direction. The response is `{ "success": true, "queued": true }`; `queued` is false for disabled or incompatible rules. Queue schedule restrictions still apply. No remote create is performed by this endpoint. A queued answer also has [`maintenance`](#the-maintenance-field-of-accepted-requests) while maintenance holds the rule.
 
 Errors are `400` for invalid input or missing connection configuration, `404` for a missing integration/intent, `409` for a marker, project, or pairing conflict, and `502` when recovery cannot be completed. A `502` does not authorize repeating a create: inspect the intent and retry verification. Only an explicit [reject](#post-apiintegrationsidcreation-intentsreject) lets the sync create the record again.
 
@@ -4482,7 +4639,7 @@ Any other field, value or shape answers `400 { "error": "Invalid request body", 
 
 The queued sync creates the record again with the **same marker** and without a marker lookup, the way a creation is retried after a definitive provider rejection; the intent's `createdAt` restarts with that attempt. A record that lost its marker (edited description) or that the provider search does not return yet (indexing delay, a ticket outside the scan window, an issue the connection cannot browse) is therefore created a second time. A rejected intent no longer holds the record in the same-site check ([Project Pitfalls §18](project-pitfalls.md)): it is released for this rule's own retry, and an intent of another rule on the same connection still makes that rule's creation fail rather than create. Nothing is queued while the rule is disabled or does not sync this direction; the next sync that runs the record in that direction creates it.
 
-Not held by the [maintenance pause](#post-apisettingsmaintenance): the request only reads the target provider and writes SQLite, and the queued job waits until the resume. Queue schedule restrictions apply to the job.
+Not held by the [maintenance pause](#post-apisettingsmaintenance) or a window: the request only reads the target provider and writes SQLite, and the queued job waits until the maintenance ends (a queued answer then also has [`maintenance`](#the-maintenance-field-of-accepted-requests)). Queue schedule restrictions apply to the job.
 
 - **Response** (`200 OK`):
 

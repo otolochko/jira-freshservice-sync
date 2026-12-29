@@ -17,8 +17,8 @@ export class MetadataCheckError extends Error {
 }
 
 export interface MetadataCheckServiceDeps extends MetadataCheckDeps {
-  /** The maintenance pause: while it returns true no automatic check starts (default: never paused). */
-  isPaused?: () => boolean;
+  /** Whether maintenance holds the rule, or without an id every rule: no automatic check starts then (default: never). */
+  isPaused?: (integrationId?: string) => boolean;
 }
 
 /**
@@ -65,7 +65,8 @@ export class MetadataCheckService {
 
   /**
    * Checks the rule that is due the longest: polling is expected to run for it (enabled, both connections, inside its
-   * operating schedule), neither site is rate limited, and it was never checked, changed since, or its next check is due.
+   * operating schedule), neither site is rate limited, no maintenance holds it, and it was never checked, changed since, or
+   * its next check is due.
    * One rule at a time, so a restart or an upgrade never asks for every rule at once. Returns the rule it checked.
    */
   async runDue(): Promise<string | null> {
@@ -74,7 +75,7 @@ export class MetadataCheckService {
     const checks = this.deps.db.listMetadataChecks();
     const limited = (id: string | null | undefined) => Boolean(id && this.deps.rateLimitPause && this.deps.rateLimitPause.remainingMs(id) > 0);
     const due = this.deps.db.listIntegrations().rules.filter(rule => isPollingExpected(rule, nowMs) && !limited(rule.jiraConnectionId) && !limited(rule.freshConnectionId)
-      && !this.failedLately(rule.id, nowMs)).flatMap(rule => {
+      && !this.failedLately(rule.id, nowMs) && !this.deps.isPaused?.(rule.id)).flatMap(rule => {
       const stored = checks.get(rule.id);
       const dueAt = stored?.current ? Date.parse(stored.nextCheckAt) : 0;
       return dueAt <= nowMs ? [{ id: rule.id, dueAt }] : [];

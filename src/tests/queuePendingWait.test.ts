@@ -147,7 +147,7 @@ test('JFSHD-175 a maintenance pause and an HTTP 429 at once list both holds, wit
     for (const id of ['poll', 'manual']) {
       assert.deepEqual(waitOf(both.byId.get(id)!), {
         holds: [
-          { kind: 'MAINTENANCE', until: null, fix: 'SETTINGS' },
+          { kind: 'MAINTENANCE', until: null, detail: 'Sync is paused for maintenance', fix: 'SETTINGS' },
           { kind: 'RATE_LIMIT', until: iso(pauseEnd), detail: 'Jira a' }
         ],
         ready: false, notBefore: null, nextWindow: false
@@ -175,7 +175,7 @@ test('JFSHD-175 a maintenance pause and an HTTP 429 at once list both holds, wit
     const paused = await f.pending();
     for (const id of ['poll', 'manual']) {
       assert.deepEqual(waitOf(paused.byId.get(id)!), {
-        holds: [{ kind: 'MAINTENANCE', until: null, fix: 'SETTINGS' }], ready: false, notBefore: null, nextWindow: false
+        holds: [{ kind: 'MAINTENANCE', until: null, detail: 'Sync is paused for maintenance', fix: 'SETTINGS' }], ready: false, notBefore: null, nextWindow: false
       }, id);
     }
     assert.deepEqual((await f.pending('&hold=RATE_LIMIT')).ids, []);

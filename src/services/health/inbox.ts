@@ -8,7 +8,7 @@ import { redactError } from '../http/logSafety.js';
 import { DEFAULT_JOB_TIMEOUT_MS } from '../queue/queueWorker.js';
 import { linkState } from '../sync/linkSnapshots.js';
 import { connectionReader, freshTicketUrl, jiraIssueUrl, linkRow } from '../sync/linkRow.js';
-import { isPollingMonitored, isQueueStale } from './healthReport.js';
+import { isPollingMonitored } from './healthReport.js';
 import { jobCause } from './inboxCause.js';
 import { metadataItems } from './metadataCheck.js';
 
@@ -227,8 +227,8 @@ function collect(db: AppDatabase, report: HealthReport, nowMs: number, onError: 
       items.system.push({ kind: 'BACKUP_FAILED', severity: 'error', message: `Database backup failed: ${redactError(backups.lastError)}` });
     }
     if (backups.overdue) items.system.push({ kind: 'BACKUP_OVERDUE', severity: 'warning', message: 'Database backups are overdue' });
-    if (isQueueStale(report, nowMs)) {
-      items.system.push({ kind: 'QUEUE_STALE', severity: 'warning', message: `The oldest due queue job has been waiting ${queue.oldestDueAgeSeconds}s` });
+    if (queue.overdueSeconds !== null) {
+      items.system.push({ kind: 'QUEUE_STALE', severity: 'warning', message: `The oldest due queue job has been waiting ${queue.overdueSeconds}s` });
     }
     return items.system.length;
   });
@@ -261,8 +261,8 @@ function collect(db: AppDatabase, report: HealthReport, nowMs: number, onError: 
     const names = new Map(rows ? db.getConnectionSummaries().map(summary => [summary.id, summary.name]) : []);
     items.polling = report.polling.flatMap((entry): InboxPollingItem[] => {
       const rule = rules.get(entry.integrationId);
-      // Paused for maintenance, polling waits on purpose (the same report snapshot as health).
-      if (!rule || report.maintenance.paused || !isPollingMonitored(rule, entry.direction, nowMs) || !(entry.lastError || entry.stale)) return [];
+      // Held for maintenance, polling waits on purpose (the same report snapshot as health).
+      if (!rule || entry.coverage === 'PAUSED' || !isPollingMonitored(rule, entry.direction, nowMs) || !(entry.lastError || entry.stale)) return [];
       const direction = entry.direction as InboxPollingItem['direction'];
       // The polled side; both connections are assigned while polling is monitored.
       const connectionId = (direction === 'JIRA_TO_FRESH' ? rule.jiraConnectionId : rule.freshConnectionId)!;

@@ -1,5 +1,5 @@
 import { QUEUE_PRIORITY, QUEUE_TIERS, pollJobKey, resyncJobKey, type AppDatabase, type QueueListRow } from '../../db/database.js';
-import { maintenanceState } from '../../db/maintenance.js';
+import { describeWindow, readMaintenance } from '../../db/maintenance.js';
 import type { IgnoredRecord, IntegrationRule, LinkRow, LinkSideState, PollingState, QueueJobWait, SyncLink, TraceSummary } from '../../types/index.js';
 import { explainWait, queueWaitContext, queueWaitSql, type QueueWaitContext } from '../queue/pendingWait.js';
 import type { RateLimitPause } from '../queue/rateLimitPause.js';
@@ -96,7 +96,8 @@ export interface ContextRule {
 
 export interface RecordContext {
   readAt: string;
-  maintenance: { paused: boolean; since: string | null };
+  /** The manual pause and, in words, the maintenance windows in effect. */
+  maintenance: { paused: boolean; since: string | null; windows: string[] };
   records: Capped<ContextRecord>;
   /** The queue job of a run id (a queue job id); null when no job has it (a migration item, or a purged job). */
   run: { runId: string; job: ContextJob | null } | null;
@@ -145,12 +146,12 @@ export function readRecordContext(db: AppDatabase, scope: TraceContextScope, dep
   if (scope.records.length === 0 && !scope.runId) return null;
   const now = deps.now ?? Date.now();
   const base: RecordContext = {
-    readAt: new Date(now).toISOString(), maintenance: { paused: false, since: null },
+    readAt: new Date(now).toISOString(), maintenance: { paused: false, since: null, windows: [] },
     records: { items: [], more: 0 }, run: null, rules: { items: [], more: 0 }
   };
   try {
-    const maintenance = maintenanceState(db);
-    base.maintenance = { paused: maintenance.paused, since: maintenance.since };
+    const { pause, windows } = readMaintenance(db, now);
+    base.maintenance = { paused: pause.paused, since: pause.since, windows: windows.map(window => describeWindow(window, now)) };
     const { rules, invalid } = db.listIntegrations();
     const readable = new Map(rules.map(rule => [rule.id, rule]));
     const unreadable = new Map(invalid.map(rule => [rule.id, rule]));

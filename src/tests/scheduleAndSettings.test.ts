@@ -6,7 +6,7 @@ import path from 'node:path';
 import assert from 'node:assert/strict';
 import Database from 'better-sqlite3';
 import { isWithinSchedule, ScheduleDeferredError, isValidTimeZone, isValidDateKey, effectiveWorkingDays, effectiveTimeZone,
-  MAX_HOLIDAY_DATES, startOfLocalDay, type ScheduleRule } from '../services/sync/scheduleHelper.js';
+  MAX_HOLIDAY_DATES, startOfLocalDay, localInstants, utcOffset, type ScheduleRule } from '../services/sync/scheduleHelper.js';
 import { assertWithinSchedule } from '../services/sync/handlerSteps.js';
 import { AppDatabase } from '../db/database.js';
 import { apiRoutes } from '../routes/api.js';
@@ -882,4 +882,37 @@ test('startOfLocalDay is local midnight, also when daylight saving time moves or
   assert.equal(start('2026-03-29', 'Europe/Copenhagen'), '2026-03-28T23:00:00.000Z');
   // Cairo skips midnight on 2026-04-24: the day starts at 01:00 local time.
   assert.equal(start('2026-04-24', 'Africa/Cairo'), '2026-04-23T22:00:00.000Z');
+});
+
+// --- JFSHD-186: local times of a planned maintenance window ---
+
+const readings = (value: string, zone: string) => localInstants(value, zone)?.map(({ at, offset }) => [at.toISOString(), offset]) ?? null;
+
+test('JFSHD-186 localInstants: one instant normally, two in the repeated hour, none in the skipped one', () => {
+  assert.deepEqual(readings('2027-01-15T09:30', 'Europe/Kyiv'), [['2027-01-15T07:30:00.000Z', '+02:00']]);
+  // The clock goes from 03:00 to 04:00 on 2027-03-28.
+  assert.deepEqual(readings('2027-03-28T02:59', 'Europe/Kyiv'), [['2027-03-28T00:59:00.000Z', '+02:00']]);
+  assert.deepEqual(readings('2027-03-28T03:00', 'Europe/Kyiv'), []);
+  assert.deepEqual(readings('2027-03-28T03:30', 'Europe/Kyiv'), []);
+  assert.deepEqual(readings('2027-03-28T04:00', 'Europe/Kyiv'), [['2027-03-28T01:00:00.000Z', '+03:00']]);
+  // It goes back from 04:00 to 03:00 on 2027-10-31; the earlier reading comes first.
+  assert.deepEqual(readings('2027-10-31T03:00', 'Europe/Kyiv'), [['2027-10-31T00:00:00.000Z', '+03:00'], ['2027-10-31T01:00:00.000Z', '+02:00']]);
+  assert.deepEqual(readings('2027-10-31T03:30', 'Europe/Kyiv'), [['2027-10-31T00:30:00.000Z', '+03:00'], ['2027-10-31T01:30:00.000Z', '+02:00']]);
+  assert.deepEqual(readings('2027-10-31T04:00', 'Europe/Kyiv'), [['2027-10-31T02:00:00.000Z', '+02:00']]);
+  // Lord Howe changes by half an hour (02:00 -> 01:30 on 2027-04-04).
+  assert.deepEqual(readings('2027-04-04T01:45', 'Australia/Lord_Howe'), [['2027-04-03T14:45:00.000Z', '+11:00'], ['2027-04-03T15:15:00.000Z', '+10:30']]);
+});
+
+test('JFSHD-186 localInstants and utcOffset: impossible texts, UTC and offsets of 30 and 45 minutes', () => {
+  for (const value of ['2027-02-29T10:00', '2027-02-30T10:00', '2027-13-01T10:00', '2027-01-15T24:00', '2027-01-15T10:60',
+    '2027-01-15 10:00', '2027-01-15T10:00:00', '2027-01-15T10:00Z', '']) {
+    assert.equal(localInstants(value, 'UTC'), null, value);
+  }
+  assert.deepEqual(readings('2028-02-29T10:00', 'UTC'), [['2028-02-29T10:00:00.000Z', '+00:00']]);
+  assert.deepEqual(readings('2027-01-15T10:00', 'Asia/Kolkata'), [['2027-01-15T04:30:00.000Z', '+05:30']]);
+  assert.deepEqual(readings('2027-01-15T10:00', 'Asia/Kathmandu'), [['2027-01-15T04:15:00.000Z', '+05:45']]);
+  assert.deepEqual(readings('2027-01-15T10:00', 'America/St_Johns'), [['2027-01-15T13:30:00.000Z', '-03:30']]);
+  const summer = new Date('2027-07-01T00:00:00Z');
+  assert.deepEqual(['UTC', 'Europe/Kyiv', 'America/St_Johns', 'Asia/Kathmandu', 'America/Santiago'].map(zone => utcOffset(summer, zone)),
+    ['+00:00', '+03:00', '-02:30', '+05:45', '-04:00']);
 });
