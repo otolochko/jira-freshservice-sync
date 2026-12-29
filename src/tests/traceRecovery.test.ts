@@ -175,11 +175,11 @@ test('the marker scan traces each page and one summary at its return', async () 
   const read: number[] = [];
   const client: any = {
     getUpdatedTickets: async (_since: string, page: number) => page === 1 ? page1 : page2,
-    getTicket: async (id: number) => { read.push(id); return ticket(id, id === 101 ? MARKER : 'none'); }
+    getTicket: async (id: number) => { read.push(id); return id === 101 ? ticket(id, MARKER) : page1[id - 1]; }
   };
   const { trace, result } = await traced(() => findFreshCreationMarker(client, MARKER, new Date().toISOString()));
   assert.deepEqual(result!.map(t => t.id), [4, 101]);
-  assert.deepEqual(read, [101]);
+  assert.deepEqual(read, [4, 101]);
   const first = find(trace, 'Freshworks marker scan page 1: 30 tickets, 0 read for their description, matches [4]');
   assert.equal(first?.level, 'DEBUG');
   assert.equal((first?.data as any).ids.length, 30);
@@ -198,6 +198,11 @@ test('a bounded scan stops at its first match, the page ids in a line are capped
   const page = find(bounded.trace, /^Freshworks marker scan page 1:/);
   assert.equal((page?.data as any).ids.length, 100);
   assert.ok(find(bounded.trace, `Freshworks marker scan for ${MARKER}: 1 pages, 150 tickets, matches [121]`));
+
+  const clean = await traced(() => findFreshCreationMarker({ getUpdatedTickets: async () => [ticket(1, 'a'), ticket(2, 'longer')],
+    getTicket: async (id: number) => ticket(id, 'longer') } as any, MARKER, new Date().toISOString()));
+  assert.deepEqual(clean.result, []);
+  assert.ok(find(clean.trace, 'Freshworks marker scan: 1 tickets read to check that the listing gives whole descriptions, matches []'));
 
   const empty = await traced(() => findFreshCreationMarker({ getUpdatedTickets: async () => [], getTicket: async () => assert.fail('none') } as any, MARKER, new Date().toISOString()));
   assert.deepEqual(empty.result, []);

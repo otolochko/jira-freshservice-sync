@@ -506,13 +506,13 @@ test('getConversations stops with an error when every page is full', async () =>
   assert.equal(calls, 100);
 });
 
-test('getTicket requests tags for Freshservice only', async () => {
-  for (const [platform, include] of [['freshservice', 'conversations,tags'], ['freshdesk', 'conversations']] as const) {
+test('getTicket requests tags for Freshservice only, and no conversations (JFSHD-197)', async () => {
+  for (const [platform, params] of [['freshservice', { include: 'tags' }], ['freshdesk', {}]] as const) {
     const fresh = createClient(platform);
     const requests: any[] = [];
     (fresh as any).client = { get: async (url: string, config: any) => { requests.push({ url, params: config?.params }); return { data: { ticket: { id: 7, tags: ['escalate'] } } }; } };
     const ticket = await fresh.getTicket(7);
-    assert.deepEqual(requests, [{ url: '/api/v2/tickets/7', params: { include } }]);
+    assert.deepEqual(requests, [{ url: '/api/v2/tickets/7', params }]);
     assert.deepEqual(ticket.tags, ['escalate']);
   }
 });
@@ -966,6 +966,16 @@ test('getUpdatedTickets lists Freshdesk by creation time only when asked to, and
       polling,
       { ...polling, per_page: 100, order_by: 'updated_at' },
     ], platform);
+  }
+});
+
+test('getUpdatedTickets asks for descriptions only on Freshdesk and only when a caller reads them (JFSHD-197)', async () => {
+  for (const platform of ['freshservice', 'freshdesk'] as const) {
+    const client = createClient(platform);
+    const includes: unknown[] = [];
+    (client as any).client = { get: async (_url: string, cfg: any) => { includes.push('include' in cfg.params ? cfg.params.include : 'not sent'); return { data: { tickets: [] } }; } };
+    for (const includeDescription of [true, false, undefined]) await client.getUpdatedTickets('2026-01-01T00:00:00Z', 1, { includeDescription });
+    assert.deepEqual(includes, [platform === 'freshdesk' ? 'description' : 'not sent', 'not sent', 'not sent'], platform);
   }
 });
 

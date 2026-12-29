@@ -2796,8 +2796,28 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
   lists by `updated_at`, so a ticket updated during the scan moves to the end and shifts every later ticket up one
   place, and one of them lands on a page already read. By creation time an update moves nothing, a new ticket is
   appended, and a ticket that newly matches `updated_since` only repeats one already read (de-duplicated). The default
-  scan never asks for this order; its only option is the rule's workspace (§45). Polling asks for `updated_at` and 100
-  per page, and goes by update time instead of page numbers (§8).
+  scan never asks for this order; it passes only the rule's workspace (§45) and `includeDescription` (next rule).
+  Polling asks for `updated_at` and 100 per page, and goes by update time instead of page numbers (§8).
+- **Rule:** the scan gets the descriptions with the listing (JFSHD-197). Freshservice lists them; Freshdesk only with
+  `include=description` (`includeDescription`), for two more API credits per page. A ticket listed without a description
+  is still read by itself: a row that does not show its description is no proof that the ticket lacks the marker. Polling
+  and link reconcile do not read descriptions from the listing and do not ask for them.
+  - **Why:** without the `include` the scan sent one more request per ticket on Freshdesk (31 for a page of 30), so an
+    operator's search ran out of its 20 s and a recovery could pause the site for its rate limit.
+  - **Not checked live:** the sandbox accounts were suspended on 2026-12-29. The Freshdesk reference states neither
+    whether a listing cuts a long description nor which fields a row lacks; the next two rules guard against both.
+- **Rule:** a scan that ends without a match checks that the listing does not cut descriptions. The marker is at the end
+  of the description, so a cut would hide it, and the clean scan would let an operator's reject create a duplicate. No
+  limit is guessed: a listing that cuts anything cuts the longest description, so the tickets are read by themselves,
+  longest listed description first, until one is no longer than its row. That is one read when nothing is cut. The check
+  comes last, never between the pages: its read can fail, and a failed read must not discard a marker the listing shows.
+  - **Left:** the check compares lengths in characters of the HTML. It can miss a cut that is made by bytes or by the
+    length of the text, that appends its own suffix, or that falls exactly on the length of a whole ticket, and a cut
+    ticket it reads first can be shortened between the listing and that read.
+- **Rule:** a match of the recovery scan (without bounds) is read by itself and returned whole. It becomes the stored
+  result of the creation and the pair's baseline, and a mapped field that the listing row lacks would then look like a
+  change on the Freshworks side: LAST_WINS would keep the ticket and drop the first Jira change. The operator's scan
+  returns the row, because it only names the ticket.
 - **Rule:** on Freshservice only a match counts. The scan sends no `order_by` there (the
   reference names none; only polling does, §8), and the listing covers one workspace, the rule's `freshWorkspaceId` or, without one, the primary workspace (§45), while
   a rule may create tickets in another workspace (`workspace_id` is a mappable field, and the operator's scan does not
@@ -2849,8 +2869,9 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
   incomplete-search reason with and without `markerSearchedManually`, Freshservice counting only a match, the 429 pause, lock and `PROCESSING` refusals,
   the lock held during the search, a different or reopened `createdAt`, the conditional update, removed `FAILED` and
   kept `PENDING` jobs, the `RECONCILE` entry), `src/tests/creationRecovery.test.ts` (bounded scan errors and
-  `created_at` ordering, the unchanged default, `created_at` reset on reopen), `src/tests/freshClient.test.ts` (the
-  ordering parameter per product, what polling asks for), `src/tests/dashboardInbox.test.ts`,
+  `created_at` ordering, the unchanged default, one request per page and one checking read on both products, a cut
+  description, a listed marker before any such read, a whole recovered ticket, `created_at` reset on reopen),
+  `src/tests/freshClient.test.ts` (the ordering and `include` parameters per product, what polling asks for), `src/tests/dashboardInbox.test.ts`,
   `src/tests/dashboardWriteSafety.test.ts` (confirmations, sequence checks, the second confirmation).
 
 ## 29. Error hints read stored classifier text; they never fix anything
@@ -5022,6 +5043,8 @@ docs/database.md (the trace file); behaviour: docs/sync-engine.md (Debug traces)
 - **Rule:** the Jira status of a creation-default row is checked only when the row also moves issues, and the advice is then
   to keep the row: without it new tickets get another Freshworks status.
 - **Rule:** a new rule option that names provider metadata must be added to `RuleSettings`.
+- **Rule:** `getTicket` does not request `conversations` (JFSHD-197), so a hand-typed filter or field row on that key, or
+  on a path into it such as `conversations.0.body_text`, reads nothing and is a finding. Other keys with a dot are not checked.
 - **Rule:** there is no dismiss, so the operator must be able to end every finding by editing the rule, and `action`
   says how. A finding also ends at the next check after the provider side is fixed. Do not add a finding for a setting
   the editor cannot change or for a state that is not drift (an id field whose option row never held an id).

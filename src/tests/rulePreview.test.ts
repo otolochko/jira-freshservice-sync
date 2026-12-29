@@ -544,7 +544,7 @@ function freshdeskFixture(t: TestContext, ruleOver: Partial<IntegrationRule> = {
   return { run, link, requests };
 }
 
-const TICKET_READ = { url: '/api/v2/tickets/5', params: { include: 'conversations' } };
+const TICKET_READ = { url: '/api/v2/tickets/5', params: {} };
 
 test('F->J create maps a bare Freshdesk ticket answer to a Jira issue (JFSHD-191)', async t => {
   const f = freshdeskFixture(t, {

@@ -10,6 +10,7 @@ import { CreationScanIncompleteError, createWithRecovery, findFreshCreationMarke
 import { SyncEngine } from '../services/sync/syncEngine.js';
 import { descriptionToAdf } from '../services/jira/adfHelper.js';
 import { saveConnectedIntegration } from './helpers/connections.js';
+import { freshAnswer, freshdeskListed, freshdeskTicket } from './helpers/freshResponses.js';
 
 for (const direction of ['JIRA_TO_FRESH', 'FRESH_TO_JIRA'] as const) {
   test(`${direction}: engine does not create a duplicate when target is polled first`, async () => {
@@ -180,7 +181,7 @@ test('Freshworks scan without bounds still allows 100 pages; bounds stop it with
     (err: Error) => err instanceof CreationScanIncompleteError && /more than 3 pages/.test(err.message));
   assert.equal(calls, 3);
   // A bounded scan lists by creation time, so a ticket updated during the scan keeps its place.
-  assert.deepEqual(args.map(call => [call[1], call[2]]), [[1, { orderBy: 'created_at', workspaceId: undefined }], [2, { orderBy: 'created_at', workspaceId: undefined }], [3, { orderBy: 'created_at', workspaceId: undefined }]]);
+  assert.deepEqual(args.map(call => [call[1], call[2]]), [1, 2, 3].map(page => [page, { orderBy: 'created_at', workspaceId: undefined, includeDescription: true }]));
 
   // The deadline is checked before every provider call, hydration included.
   let clock = 1_000;
@@ -213,16 +214,90 @@ test('Freshworks scan without bounds still allows 100 pages; bounds stop it with
     [{ id: 7, description: `<p>${marker}</p>` }]);
 });
 
+test('Freshworks scan reads the descriptions with the listing on both products and returns a recovered ticket whole (JFSHD-197)', async () => {
+  const marker = `syncintent${'e'.repeat(32)}`;
+  for (const platform of ['freshdesk', 'freshservice'] as const) {
+    const tickets = Array.from({ length: 35 }, (_, i) => freshdeskTicket({ id: i + 1, ...(i === 32 ? { description: `<div>Fresh body</div><p>${marker}</p>` } : {}) }));
+    const client = new FreshClient({ domain: `https://it.${platform}.com`, apiKey: 'key', platform } as any);
+    const requests: Array<{ url: string; params: any }> = [];
+    (client as any).client = { get: async (url: string, { params }: { params: any }) => {
+      requests.push({ url, params });
+      if (url !== '/api/v2/tickets') return freshAnswer(platform, 'ticket', tickets.find(ticket => url === `/api/v2/tickets/${ticket.id}`));
+      // A Freshservice listing always holds the description; its reference names no such `include` value.
+      const described = platform === 'freshservice' || params.include === 'description';
+      return freshAnswer(platform, 'tickets', tickets.slice((params.page - 1) * params.per_page, params.page * params.per_page)
+        .map(ticket => ({ ...freshdeskListed(ticket), ...(described ? { description: ticket.description, description_text: ticket.description_text } : {}) })));
+    } };
+    for (const bounds of [undefined, { maxPages: 10 }]) {
+      requests.length = 0;
+      const found = await findFreshCreationMarker(client, marker, new Date().toISOString(), bounds);
+      assert.deepEqual(found.map(ticket => ticket.id), [33], platform);
+      // The recovery stores the match as the created record and builds the baseline from it, so a listing row will not do.
+      if (!bounds) assert.deepEqual(found, [tickets[32]], platform);
+      const listing = platform === 'freshdesk' ? 'description' : undefined;
+      const single = platform === 'freshdesk' ? undefined : 'tags';
+      assert.deepEqual(requests.map(({ url, params }) => [url, params.page, params.include]), [
+        ['/api/v2/tickets', 1, listing], ['/api/v2/tickets', 2, listing], ...(bounds ? [] : [['/api/v2/tickets/33', undefined, single]])
+      ], platform);
+      // Without a match, one read of the ticket with the longest description shows that the listing cuts none.
+      requests.length = 0;
+      assert.deepEqual(await findFreshCreationMarker(client, `syncintent${'0'.repeat(32)}`, new Date().toISOString(), bounds), [], platform);
+      assert.deepEqual(requests.map(({ url }) => url), ['/api/v2/tickets', '/api/v2/tickets', '/api/v2/tickets/33'], platform);
+    }
+  }
+});
+
+test('Freshworks scan finds a marker at the end of a description that the listing cuts (JFSHD-197)', async () => {
+  const marker = `syncintent${'f'.repeat(32)}`;
+  const text = (length: number) => 'x'.repeat(length);
+  // The cut tickets 2, 3 and 4 are on the first page, so the check covers the whole scan and not its last page.
+  const cut: Record<number, string> = { 2: text(400), 3: `${text(250)}<p>${marker}</p>`, 4: `${text(260)}<p>${marker}</p>` };
+  const pages = [Array.from({ length: 30 }, (_, i) => ({ id: i + 1, description: cut[i + 1] ?? text(10) })),
+    [{ id: 31, description: text(50) }, { id: 32, description: text(40) }]];
+  let reads: number[] = [];
+  const client: any = {
+    getUpdatedTickets: async (_since: string, page: number) => pages[page - 1].map(ticket => ({ ...ticket, description: ticket.description.slice(0, 200) })),
+    getTicket: async (id: number) => { reads.push(id); return pages.flat().find(ticket => ticket.id === id); }
+  };
+  const scan = async (sought: string, bounds?: { maxPages: number }) => {
+    reads = [];
+    return (await findFreshCreationMarker(client, sought, new Date().toISOString(), bounds)).map(ticket => ticket.id);
+  };
+  // The recovery accepts only a unique match, so it gets every ticket with the marker; one is enough to refuse a reject.
+  assert.deepEqual(await scan(marker), [3, 4]);
+  assert.deepEqual(reads, [2, 3, 4, 31]);
+  assert.deepEqual(await scan(marker, { maxPages: 10 }), [3]);
+  assert.deepEqual(reads, [2, 3]);
+  // The cut tickets are read, longest row first, until ticket 31 is whole; the shorter ones are whole as well.
+  for (const bounds of [undefined, { maxPages: 10 }]) {
+    assert.deepEqual(await scan(`syncintent${'0'.repeat(32)}`, bounds), []);
+    assert.deepEqual(reads, [2, 3, 4, 31]);
+  }
+  // The check obeys the deadline: a scan that cannot finish it is incomplete, never clean.
+  await assert.rejects(findFreshCreationMarker(client, marker, new Date().toISOString(), { deadline: 2, now: (() => { let calls = 0; return () => calls++; })() }),
+    CreationScanIncompleteError);
+});
+
+test('a bounded Freshworks scan returns a listed marker without reading any other ticket first (JFSHD-197)', async () => {
+  const marker = `syncintent${'9'.repeat(32)}`;
+  // Longer descriptions without the marker, before it on the same page and on the page before.
+  const pages = [Array.from({ length: 30 }, (_, i) => ({ id: i + 1, description: 'x'.repeat(500) })),
+    [{ id: 31, description: 'x'.repeat(900) }, { id: 32, description: `<p>${marker}</p>` }]];
+  const client: any = { getUpdatedTickets: async (_since: string, page: number) => pages[page - 1],
+    getTicket: async () => { throw Object.assign(new Error('deleted meanwhile'), { response: { status: 404 } }); } };
+  assert.deepEqual(await findFreshCreationMarker(client, marker, new Date().toISOString(), { maxPages: 10 }), [pages[1][1]]);
+});
+
 test('Freshworks scan lists the workspace it is given, bounded or not, and none without one (JFSHD-190)', async () => {
   const marker = `syncintent${'d'.repeat(32)}`;
   const options: unknown[] = [];
   const client: any = { getUpdatedTickets: async (_since: string, _page: number, listing: unknown) => { options.push(listing); return [{ id: 5, description: `<p>${marker}</p>` }]; },
-    getTicket: async () => { throw new Error('unexpected hydration'); } };
+    getTicket: async (id: number) => ({ id, description: `<p>${marker}</p>` }) };
   const createdAt = new Date().toISOString();
   await findFreshCreationMarker(client, marker, createdAt, undefined, 3);
   await findFreshCreationMarker(client, marker, createdAt, { maxPages: 2 }, 3);
   await findFreshCreationMarker(client, marker, createdAt);
-  assert.deepEqual(options, [{ workspaceId: 3 }, { orderBy: 'created_at', workspaceId: 3 }, { workspaceId: undefined }]);
+  assert.deepEqual(options, [{ workspaceId: 3 }, { orderBy: 'created_at', workspaceId: 3 }, { workspaceId: undefined }].map(listing => ({ ...listing, includeDescription: true })));
 });
 
 test('reopening a rejected creation intent restarts its creation time and keeps its marker', async () => {

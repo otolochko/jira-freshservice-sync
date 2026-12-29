@@ -61,8 +61,13 @@ A second change closed five more entries:
   carries the Freshdesk application type and icon, and the fallback field list leaves out the Freshservice-only fields
   on a Freshdesk connection. Example texts and placeholders that name Freshservice are unchanged.
 
-Later changes closed sixteen more entries:
+Later changes closed seventeen more entries:
 
+- **F6** (creation-marker scan on Freshdesk): the scan asks the Freshdesk listing for `include=description`, so a page of
+  30 tickets is one request on both products, plus usually one ticket read per scan (the match, or a check that the
+  listing does not cut descriptions; JFSHD-197). `getTicket` no longer asks for `conversations` on either product; the
+  matrix and the table of handled differences describe the audit date. Checked against the API reference only: the
+  sandbox accounts were suspended on 2026-12-29. See Project Pitfalls §28.
 - **F7** and **F20** (attachment size limits, JFSHD-192): a file over a size limit is skipped once, with one `SKIPPED`
   entry and a ledger row, instead of failing on every pass, and a new Jira comment with an inline image over a limit
   is delivered as text first and the images follow one by one. A live check on 2026-12-17 found that the limit counts
@@ -108,10 +113,10 @@ Later changes closed sixteen more entries:
   historical migration also run on a Freshdesk connection, through the real client and answers in the Freshdesk form
   (`src/tests/helpers/freshResponses.ts`: bare records and arrays, note HTML in a `div`, listings without a description;
   JFSHD-191). `apiManualLink`, `apiRulePreview` and `creationRecovery` stay neutral (the two routes have no platform
-  branch; of the recovery only the operator's reject is covered on Freshdesk, in `creationIntentApi`), and `taskSync`
-  does not apply, because Freshdesk has no tasks (F1). Left: the form of a pairing note comes from the API reference,
-  not from a live account, and the live runner has no migration, reconcile, manual link or preview scenario. See
-  Project Pitfalls §15.
+  branch; of the recovery only the operator's reject, in `creationIntentApi`, and since JFSHD-197 the marker scan are
+  covered on Freshdesk), and `taskSync` does not apply, because Freshdesk has no tasks (F1). Left: the form of a pairing
+  note comes from the API reference, not from a live account, and the live runner has no migration, reconcile, manual
+  link or preview scenario. See Project Pitfalls §15.
 - **F30** (department-scoped migration on Freshservice): `department_id:N` now goes to `/api/v2/tickets/filter`, which
   accepts it, instead of the listing, which answers it with HTTP 400 (JFSHD-196; both checked live, 2026-12-16 and
   2026-12-22). See Project Pitfalls §45.
@@ -202,7 +207,7 @@ are `path:line` from the audit data. "Provider fact check" names how the provide
 | F3 | Rule templates carry Freshservice ticket types and are not platform-aware | Medium | Confirmed | No | Fixed |
 | F4 | A Freshworks connection's `platform` is never checked against its domain | Medium | Confirmed | No | Fixed |
 | F5 | Freshdesk historical migration stops at 9,000 tickets, or at 300 results with a query | Medium | Confirmed | Yes | Partly fixed |
-| F6 | Creation-marker scan reads every candidate ticket separately on Freshdesk | Medium | Confirmed | No | Open |
+| F6 | Creation-marker scan reads every candidate ticket separately on Freshdesk | Medium | Confirmed | No | Fixed |
 | F7 | Total attachment size per ticket is 20 MB on Freshdesk and is not handled | Medium | Confirmed | No | Fixed |
 | F8 | Freshdesk discovery orders by `updated_at`, so a ticket changed during a scan can be skipped | Medium | Partly | Partly | Fixed |
 | F9 | A `department_id:N` migration filter is not refused on a Freshdesk connection | Low | Partly | No | Fixed |
