@@ -2,9 +2,9 @@ import type { AppDatabase } from '../../db/database.js';
 import type { BackupService } from '../../db/backup.js';
 import type { RateLimitPause } from '../queue/rateLimitPause.js';
 import type { QueueWorker } from '../queue/queueWorker.js';
-import { isPollingExpected, pollsDirection, traceStoreStatusOf } from './healthReport.js';
+import { isPollingExpected, pollsDirection, queueWaitOf, traceStoreStatusOf } from './healthReport.js';
 import type { TraceStoreStatus } from '../../types/index.js';
-import { maintenanceState } from '../../db/maintenance.js';
+import { maintenanceEnds, readMaintenance } from '../../db/maintenance.js';
 
 /** Content-Type of the Prometheus text exposition format. */
 export const METRICS_CONTENT_TYPE = 'text/plain; version=0.0.4; charset=utf-8';
@@ -43,20 +43,20 @@ export function renderMetrics(
   out.family('sync_hub_up', 'gauge', 'Whether the SQLite database answers queries (1) or not (0).', [{ value: up }]);
 
   if (up) {
-    const maintenance = maintenanceState(db);
-    const maintenancePaused = maintenance.paused;
-    out.family('sync_hub_maintenance_paused', 'gauge', 'Whether sync is paused for maintenance (1): polling, the queue worker and historical migrations hold.',
-      [{ value: maintenancePaused ? 1 : 0 }]);
-    out.family('sync_hub_maintenance_resumed_timestamp_seconds', 'gauge', 'Unix time of the last resume after a maintenance pause, 0 when never resumed.',
-      [{ value: maintenance.resumedAt ? Date.parse(maintenance.resumedAt) / 1000 : 0 }]);
+    const maintenance = readMaintenance(db, nowMs);
+    const { latest } = maintenanceEnds(db, nowMs);
+    out.family('sync_hub_maintenance_paused', 'gauge', 'Whether all sync is held for maintenance (1), by the pause or a window of every rule: polling, the queue worker and historical migrations hold.',
+      [{ value: maintenance.holdsAll ? 1 : 0 }]);
+    out.family('sync_hub_maintenance_resumed_timestamp_seconds', 'gauge', 'Unix time the last maintenance pause or window ended, 0 before the first one.',
+      [{ value: Number.isFinite(latest) ? latest / 1000 : 0 }]);
     const storage = db.getStorageInfo();
     out.family('sync_hub_database_size_bytes', 'gauge', 'Size of the SQLite main file and of its write-ahead log in bytes.', [
       { labels: { file: 'main' }, value: storage.sizeBytes },
       ...(storage.walBytes === null ? [] : [{ labels: { file: 'wal' }, value: storage.walBytes }])]);
     out.family('sync_hub_queue_jobs', 'gauge', 'Queue jobs by status and type.',
       db.getQueueJobGroups().map(g => ({ labels: { status: g.status, type: g.type }, value: g.count })));
-    out.family('sync_hub_queue_oldest_due_job_age_seconds', 'gauge', 'Age of the oldest due PENDING queue job, 0 when none.',
-      [{ value: db.getOldestDueJobAgeSeconds(nowMs) ?? 0 }]);
+    out.family('sync_hub_queue_oldest_due_job_age_seconds', 'gauge', 'Age of the oldest due PENDING queue job, 0 when none. While maintenance holds only some rules, their jobs do not count.',
+      [{ value: queueWaitOf(db, maintenance, nowMs).oldestDueAgeSeconds ?? 0 }]);
 
     const integrations = db.getAllIntegrations();
     const enabled = integrations.filter(rule => rule.enabled).length;
@@ -64,8 +64,8 @@ export function renderMetrics(
       { labels: { enabled: 'true' }, value: enabled }, { labels: { enabled: 'false' }, value: integrations.length - enabled }]);
     out.family('sync_hub_integration_info', 'gauge', 'Integration id to name mapping, always 1.',
       integrations.map(rule => ({ labels: { integration_id: rule.id, name: rule.name ?? rule.id }, value: 1 })));
-    out.family('sync_hub_integration_active', 'gauge', 'Whether polling is expected to run now (1): enabled, both connections assigned, inside the operating schedule and not paused for maintenance.',
-      integrations.map(rule => ({ labels: { integration_id: rule.id }, value: !maintenancePaused && isPollingExpected(rule, nowMs) ? 1 : 0 })));
+    out.family('sync_hub_integration_active', 'gauge', 'Whether polling is expected to run now (1): enabled, both connections assigned, inside the operating schedule and not held for maintenance.',
+      integrations.map(rule => ({ labels: { integration_id: rule.id }, value: !maintenance.holds(rule) && isPollingExpected(rule, nowMs) ? 1 : 0 })));
     out.family('sync_hub_sync_links', 'gauge', 'Linked Jira/Freshworks record pairs.', [{ value: db.getStats().syncLinksCount }]);
     if (deps.rateLimitPause) {
       const pause = deps.rateLimitPause;

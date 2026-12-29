@@ -26,6 +26,7 @@ import {
   PollingState,
   PollingScan,
   LinkedSweepConfig,
+  MaintenanceResumeMode,
   ResyncLinkJobPayload,
   ConnectionDependencies,
   ConnectionDependencyRule,
@@ -128,6 +129,35 @@ export interface StoredMetadataCheck {
   nextCheckAt: string;
 }
 
+/** A row of `maintenance_windows` with its connection's name and type (null for a window of every rule). Instants are ISO 8601 UTC. */
+export interface StoredMaintenanceWindow {
+  id: string;
+  connectionId: string | null;
+  connectionName: string | null;
+  connectionType: Connection['type'] | null;
+  startsAt: string;
+  endsAt: string;
+  timezone: string;
+  resumeMode: MaintenanceResumeMode;
+  reason: string;
+  closedAt: string | null;
+}
+
+const MAINTENANCE_WINDOW_SQL = `SELECT w.id, w.connection_id AS connectionId, c.name AS connectionName, c.type AS connectionType, w.starts_at AS startsAt,
+  w.ends_at AS endsAt, w.timezone, w.resume_mode AS resumeMode, w.reason, w.closed_at AS closedAt
+  FROM maintenance_windows w LEFT JOIN connections c ON c.id = w.connection_id`;
+
+/** The connections a rule names, whether or not its configuration can be read. */
+export interface RuleConnections {
+  id: string;
+  name: string;
+  enabled: boolean;
+  jiraConnectionId: string | null;
+  freshConnectionId: string | null;
+}
+
+const RULE_CONNECTIONS_SQL = 'SELECT id, name, enabled, jira_connection_id AS jiraConnectionId, fresh_connection_id AS freshConnectionId FROM integrations';
+
 /** A job the queue worker is running, as the fair claim weighs it. */
 export interface RunningJob {
   integrationId: string | null;
@@ -138,12 +168,14 @@ export interface RunningJob {
 /**
  * What the queue worker passes to `claimNextJob` for a fair claim: its running jobs (their records' follow-ups wait, and
  * an integration with fewer running jobs goes first), when it last claimed a job of each integration (`''` for none),
- * and how many background jobs (RESYNC and SWEEP) may run at once.
+ * how many background jobs (RESYNC and SWEEP) may run at once, and the integrations whose jobs a maintenance window holds:
+ * they stay PENDING as they are, with their attempts and their place in the queue.
  */
 export interface ClaimFairness {
   running: RunningJob[];
   lastClaimed: ReadonlyMap<string, number>;
   maxBackground?: number;
+  held?: readonly string[];
 }
 
 /** The job types the worker runs as sync jobs: the connection and rate-limit gates apply to them (queueGates.ts). */
@@ -154,12 +186,15 @@ export const RATE_LIMIT_DEFERRAL_REASON = 'Waiting for the provider rate limit o
 
 /**
  * The gate state a listing of PENDING jobs is explained with (built by pendingWait.ts): rule ids are those of readable
- * rules, `runningKeys` the dedup keys of the jobs the worker runs.
+ * rules (`maintenanceRules` also of the others), `runningKeys` the dedup keys of the jobs the worker runs.
  */
 export interface QueueWaitSql {
   /** ISO 8601 UTC. */
   now: string;
+  /** Every job is held for maintenance (the manual pause or a window of every rule). */
   paused: boolean;
+  /** The rules maintenance holds. */
+  maintenanceRules: string[];
   /** Enabled rules: the operating schedule applies to their POLL_SYNC jobs. */
   scheduleRules: string[];
   /** Of those, the rules outside their operating schedule now. */
@@ -185,13 +220,13 @@ const flagSql = (condition: string) => `IFNULL((${condition}), 0)`;
 const SCHEDULED_JOB_SQL = `(type = 'POLL_SYNC' OR scheduled_by = 'SCHEDULE')`;
 /**
  * The single definition of what holds a PENDING job, used for both its explanation and the `hold` filter, so the two
- * cannot disagree. Live holds mirror the worker's gates in claim order: the maintenance pause before the claim, then the
+ * cannot disagree. Live holds mirror the worker's gates in claim order: maintenance before the claim, then the
  * connection and rate-limit gates of a sync job, then in the handler the schedule (scheduled jobs of an enabled rule
  * only: a disabled rule's job is skipped before it). A running job with the same dedup key keeps the job unclaimed.
  * Stored holds are the cause of a `scheduled_at` still ahead.
  */
 const LIVE_HOLD_SQL: Record<LiveHold, string> = {
-  MAINTENANCE: '@paused = 1',
+  MAINTENANCE: '@paused = 1 OR integration_id IN (SELECT value FROM json_each(@maintenanceRules))',
   SCHEDULE: `${SCHEDULED_JOB_SQL} AND integration_id IN (SELECT value FROM json_each(@scheduleClosed))`,
   RATE_LIMIT: `${SYNC_JOB_SQL} AND integration_id IN (SELECT value FROM json_each(@rateLimited))`,
   CONNECTION: `${SYNC_JOB_SQL} AND integration_id IN (SELECT value FROM json_each(@connectionDown))`,
@@ -230,7 +265,7 @@ function queueHoldColumns(): string {
 /** The parameters of the hold SQL for a wait state. */
 function queueWaitParams(wait: QueueWaitSql): Record<string, unknown> {
   return {
-    now: wait.now, paused: wait.paused ? 1 : 0, scheduleRules: JSON.stringify(wait.scheduleRules), scheduleClosed: JSON.stringify(wait.scheduleClosed),
+    now: wait.now, paused: wait.paused ? 1 : 0, maintenanceRules: JSON.stringify(wait.maintenanceRules), scheduleRules: JSON.stringify(wait.scheduleRules), scheduleClosed: JSON.stringify(wait.scheduleClosed),
     rateLimited: JSON.stringify(wait.rateLimited), connectionDown: JSON.stringify(wait.connectionDown), runningKeys: JSON.stringify(wait.runningKeys)
   };
 }
@@ -1282,6 +1317,21 @@ export class AppDatabase {
         created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
         updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
       );
+      -- Planned one-time maintenance windows (JFSHD-186); the manual pause is the setting maintenance_paused. Instants are
+      -- ISO 8601 UTC, all in the format of toISOString(), so they compare as text. connection_id NULL: every rule.
+      CREATE TABLE IF NOT EXISTS maintenance_windows (
+        id TEXT PRIMARY KEY,
+        connection_id TEXT REFERENCES connections(id) ON DELETE CASCADE,
+        starts_at TEXT NOT NULL,
+        ends_at TEXT NOT NULL,
+        timezone TEXT NOT NULL,
+        resume_mode TEXT NOT NULL CHECK (resume_mode IN ('AUTO', 'MANUAL')),
+        reason TEXT NOT NULL,
+        -- When an operator ended or cancelled it; NULL while none did.
+        closed_at TEXT,
+        created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+        updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
+      );
     `);
     // polling_state is created just above, so its later columns are added here.
     ensureColumn('polling_state', 'last_closed_reconciled_at', 'TEXT');
@@ -1572,6 +1622,50 @@ export class AppDatabase {
       };
     });
     return { rules, sameSite };
+  }
+
+  // --- Maintenance windows ---
+  /** The windows that have not ended at `now` (ISO 8601 UTC), by start: upcoming, in effect, or waiting for an operator to resume. */
+  listOpenMaintenanceWindows(now: string): StoredMaintenanceWindow[] {
+    return this.db.prepare(`${MAINTENANCE_WINDOW_SQL} WHERE w.closed_at IS NULL AND (w.resume_mode = 'MANUAL' OR w.ends_at > ?)
+      ORDER BY w.starts_at, w.rowid`).all(now) as StoredMaintenanceWindow[];
+  }
+
+  getMaintenanceWindow(id: string): StoredMaintenanceWindow | null {
+    return (this.db.prepare(`${MAINTENANCE_WINDOW_SQL} WHERE w.id = ?`).get(id) as StoredMaintenanceWindow | undefined) ?? null;
+  }
+
+  /** Stores a window: a new one, or the changed plan of a stored one (its `closedAt` stays). */
+  saveMaintenanceWindow(window: Pick<StoredMaintenanceWindow, 'id' | 'connectionId' | 'startsAt' | 'endsAt' | 'timezone' | 'resumeMode' | 'reason'>): void {
+    this.db.prepare(`
+      INSERT INTO maintenance_windows (id, connection_id, starts_at, ends_at, timezone, resume_mode, reason)
+      VALUES (@id, @connectionId, @startsAt, @endsAt, @timezone, @resumeMode, @reason)
+      ON CONFLICT(id) DO UPDATE SET connection_id = excluded.connection_id, starts_at = excluded.starts_at, ends_at = excluded.ends_at,
+        timezone = excluded.timezone, resume_mode = excluded.resume_mode, reason = excluded.reason, updated_at = CURRENT_TIMESTAMP
+    `).run(window);
+  }
+
+  /** Ends a window at `at` (ISO 8601 UTC); before its start that cancels it. */
+  closeMaintenanceWindow(id: string, at: string): void {
+    this.db.prepare('UPDATE maintenance_windows SET closed_at = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ? AND closed_at IS NULL').run(at, id);
+  }
+
+  /** The latest end of the windows that held something and have ended by `now`, per connection (null: windows of every rule). */
+  lastMaintenanceWindowEnds(now: string): Array<{ connectionId: string | null; endedAt: string }> {
+    return this.db.prepare(`SELECT connection_id AS connectionId, MAX(COALESCE(closed_at, ends_at)) AS endedAt FROM maintenance_windows
+      WHERE (closed_at > starts_at OR (closed_at IS NULL AND resume_mode = 'AUTO' AND ends_at <= ?)) GROUP BY connection_id`)
+      .all(now) as Array<{ connectionId: string | null; endedAt: string }>;
+  }
+
+  /** The connections of every rule in the order of the rule list, from plain columns, so also of a rule that cannot be read. */
+  listRuleConnections(): RuleConnections[] {
+    return (this.db.prepare(`${RULE_CONNECTIONS_SQL} ORDER BY created_at DESC, rowid`).all() as any[]).map(row => ({ ...row, enabled: Boolean(row.enabled) }));
+  }
+
+  /** The connections of one rule; null when it does not exist. */
+  getRuleConnections(id: string): RuleConnections | null {
+    const row = this.db.prepare(`${RULE_CONNECTIONS_SQL} WHERE id = ?`).get(id) as any;
+    return row ? { ...row, enabled: Boolean(row.enabled) } : null;
   }
 
   /** Id, name and type of every connection; reads no credentials, so nothing is decrypted (health, metrics). */
@@ -3524,10 +3618,10 @@ export class AppDatabase {
 
   // --- Queue ---
   /** Read queue progress without loading or exposing its payload. */
-  getQueueJob(id: string): { id: string; type: string; status: string; attempts: number; maxAttempts: number; lastError: string | null; scheduledAt: string; createdAt: string; updatedAt: string } | null {
-    const row = this.db.prepare('SELECT id, type, status, attempts, max_attempts, last_error, scheduled_at, created_at, updated_at FROM queue_jobs WHERE id = ?').get(id) as any;
+  getQueueJob(id: string): { id: string; type: string; status: string; attempts: number; maxAttempts: number; lastError: string | null; scheduledAt: string; createdAt: string; updatedAt: string; integrationId: string | null } | null {
+    const row = this.db.prepare('SELECT id, type, status, attempts, max_attempts, last_error, scheduled_at, created_at, updated_at, integration_id FROM queue_jobs WHERE id = ?').get(id) as any;
     return row ? { id: row.id, type: row.type, status: row.status, attempts: row.attempts, maxAttempts: row.max_attempts,
-      lastError: row.last_error, scheduledAt: row.scheduled_at, createdAt: row.created_at, updatedAt: row.updated_at } : null;
+      lastError: row.last_error, scheduledAt: row.scheduled_at, createdAt: row.created_at, updatedAt: row.updated_at, integrationId: row.integration_id ?? null } : null;
   }
 
   /**
@@ -3660,13 +3754,16 @@ export class AppDatabase {
     return new Map(rows.map(row => [row.integration_id, row.n]));
   }
 
-  /** Requeue FAILED jobs (all or the given ids). A job whose dedup key already has a PENDING job is left untouched and counted as skipped. */
-  retryFailedJobs(ids?: string[]): { requeued: number; skipped: number } {
+  /**
+   * Requeue FAILED jobs (all or the given ids). A job whose dedup key already has a PENDING job is left untouched and counted
+   * as skipped. `requeuedRules` counts the requeued jobs per integration (null: none).
+   */
+  retryFailedJobs(ids?: string[], requeuedRules?: Map<string | null, number>): { requeued: number; skipped: number } {
     return this.db.transaction(() => {
       const failed = (ids
-        ? ids.map(id => this.db.prepare("SELECT id, dedup_key FROM queue_jobs WHERE status = 'FAILED' AND id = ?").get(id))
-        : this.db.prepare("SELECT id, dedup_key FROM queue_jobs WHERE status = 'FAILED' ORDER BY updated_at").all()
-      ).filter(Boolean) as Array<{ id: string; dedup_key: string | null }>;
+        ? ids.map(id => this.db.prepare("SELECT id, dedup_key, integration_id FROM queue_jobs WHERE status = 'FAILED' AND id = ?").get(id))
+        : this.db.prepare("SELECT id, dedup_key, integration_id FROM queue_jobs WHERE status = 'FAILED' ORDER BY updated_at").all()
+      ).filter(Boolean) as Array<{ id: string; dedup_key: string | null; integration_id: string | null }>;
       const waiting = this.db.prepare("SELECT 1 FROM queue_jobs WHERE dedup_key = ? AND status = 'PENDING'");
       const requeue = this.db.prepare("UPDATE queue_jobs SET status = 'PENDING', attempts = 0, retry_budget = NULL, scheduled_at = ?, scheduled_by = NULL, updated_at = CURRENT_TIMESTAMP WHERE id = ?");
       let requeued = 0, skipped = 0;
@@ -3674,6 +3771,7 @@ export class AppDatabase {
         if (job.dedup_key && waiting.get(job.dedup_key)) { skipped++; continue; }
         requeue.run(new Date().toISOString(), job.id);
         requeued++;
+        requeuedRules?.set(job.integration_id, (requeuedRules.get(job.integration_id) ?? 0) + 1);
       }
       return { requeued, skipped };
     })();
@@ -3713,8 +3811,8 @@ export class AppDatabase {
   /**
    * Claims the next due PENDING job and marks it PROCESSING (one attempt). Without `fairness` (direct callers): the most
    * urgent tier first, then the oldest job (`scheduled_at`, then insertion order). With `fairness` (the queue worker):
-   * jobs whose dedup key a running job holds are skipped (that record's follow-up waits instead of contending for its
-   * lock), background tiers (RESYNC, SWEEP) are skipped while `maxBackground` of them run, and within the most urgent
+   * jobs of an integration held for maintenance are skipped, and so are jobs whose dedup key a running job holds (that
+   * record's follow-up waits instead of contending for its lock), background tiers (RESYNC, SWEEP) are skipped while `maxBackground` of them run, and within the most urgent
    * tier left each integration offers its oldest job; the integration with the fewest running jobs wins, then the one
    * claimed least recently, then the oldest job. A corrupt payload is failed in place so it cannot block later jobs.
    */
@@ -3771,6 +3869,29 @@ export class AppDatabase {
     return job;
   }
 
+  /** The priorities that have PENDING jobs, most urgent first (a skip scan of idx_queue_claim). */
+  private pendingTiers(): number[] {
+    return (this.db.prepare(`
+      WITH RECURSIVE t(p) AS (
+        SELECT (SELECT MIN(priority) FROM queue_jobs WHERE status = 'PENDING')
+        UNION ALL
+        SELECT (SELECT MIN(priority) FROM queue_jobs WHERE status = 'PENDING' AND priority > t.p) FROM t WHERE t.p IS NOT NULL
+      ) SELECT p FROM t WHERE p IS NOT NULL
+    `).all() as Array<{ p: number }>).map(row => row.p);
+  }
+
+  /** The integrations with PENDING jobs of a tier (a skip scan of idx_queue_fair), and null for jobs of none. */
+  private pendingIntegrations(tier: number): Array<string | null> {
+    return [null, ...(this.db.prepare(`
+      WITH RECURSIVE g(id) AS (
+        SELECT (SELECT MIN(integration_id) FROM queue_jobs WHERE status = 'PENDING' AND priority = @tier)
+        UNION ALL
+        SELECT (SELECT MIN(integration_id) FROM queue_jobs WHERE status = 'PENDING' AND priority = @tier AND integration_id > g.id)
+          FROM g WHERE g.id IS NOT NULL
+      ) SELECT id FROM g WHERE id IS NOT NULL
+    `).all({ tier }) as Array<{ id: string }>).map(row => row.id)];
+  }
+
   /**
    * The job a fair claim takes, read with index probes only (a claim runs on the event loop, and a sweep or bulk resync
    * can queue tens of thousands of rows): the tiers and each tier's integrations are walked with MIN() skip scans over
@@ -3779,32 +3900,18 @@ export class AppDatabase {
   private fairClaimCandidate(now: string, fairness: ClaimFairness): any {
     const runningKeys = JSON.stringify(fairness.running.map(job => job.dedupKey).filter((key): key is string => Boolean(key)));
     const runningBackground = fairness.running.filter(job => job.priority >= QUEUE_PRIORITY.RESYNC).length;
-    const tiers = (this.db.prepare(`
-      WITH RECURSIVE t(p) AS (
-        SELECT (SELECT MIN(priority) FROM queue_jobs WHERE status = 'PENDING')
-        UNION ALL
-        SELECT (SELECT MIN(priority) FROM queue_jobs WHERE status = 'PENDING' AND priority > t.p) FROM t WHERE t.p IS NOT NULL
-      ) SELECT p FROM t WHERE p IS NOT NULL
-    `).all() as Array<{ p: number }>).map(row => row.p);
-    const groupsOf = this.db.prepare(`
-      WITH RECURSIVE g(id) AS (
-        SELECT (SELECT MIN(integration_id) FROM queue_jobs WHERE status = 'PENDING' AND priority = @tier)
-        UNION ALL
-        SELECT (SELECT MIN(integration_id) FROM queue_jobs WHERE status = 'PENDING' AND priority = @tier AND integration_id > g.id)
-          FROM g WHERE g.id IS NOT NULL
-      ) SELECT id FROM g WHERE id IS NOT NULL
-    `);
     const headOf = this.db.prepare(`
       SELECT rowid AS claim_rowid, * FROM queue_jobs
       WHERE status = 'PENDING' AND priority = @tier AND integration_id IS @group AND scheduled_at <= @now
         AND (dedup_key IS NULL OR dedup_key NOT IN (SELECT value FROM json_each(@runningKeys)))
       ORDER BY scheduled_at ASC, rowid ASC LIMIT 1
     `);
+    const held = new Set(fairness.held);
     const runningOf = (group: string | null) => fairness.running.filter(job => (job.integrationId ?? null) === group).length;
-    for (const tier of tiers) {
+    for (const tier of this.pendingTiers()) {
       // Tiers ascend, so every later tier is background too.
       if (fairness.maxBackground !== undefined && tier >= QUEUE_PRIORITY.RESYNC && runningBackground >= fairness.maxBackground) break;
-      const groups: Array<string | null> = [null, ...(groupsOf.all({ tier }) as Array<{ id: string }>).map(row => row.id)];
+      const groups = this.pendingIntegrations(tier).filter(id => id === null || !held.has(id));
       const heads = groups
         .map(group => headOf.get({ tier, group, now, runningKeys }) as any)
         .filter(Boolean)
@@ -4212,14 +4319,24 @@ export class AppDatabase {
     return this.db.prepare('SELECT status, type, COUNT(*) AS count FROM queue_jobs GROUP BY status, type ORDER BY status, type').all() as Array<{ status: string; type: string; count: number }>;
   }
 
-  /** Age in whole seconds of the oldest PENDING job that is already due, or null when none is. */
-  getOldestDueJobAgeSeconds(nowMs: number = Date.now()): number | null {
-    const row = this.db.prepare("SELECT MIN(scheduled_at) AS at FROM queue_jobs WHERE status = 'PENDING' AND scheduled_at <= ?")
-      .get(new Date(nowMs).toISOString()) as { at: string | null };
-    if (!row?.at) return null;
-    // Rows written by SQLite defaults use "YYYY-MM-DD HH:MM:SS" (UTC) instead of ISO.
-    const ms = Date.parse(row.at.includes('T') ? row.at : `${row.at.replace(' ', 'T')}Z`);
-    return Number.isFinite(ms) ? Math.max(0, Math.floor((nowMs - ms) / 1000)) : null;
+  /**
+   * Per integration (null: none) the age in whole seconds of its oldest PENDING job that is already due; [] when none is.
+   * Index probes only, like a claim: health and metrics ask on the event loop.
+   */
+  getOldestDueJobAges(nowMs: number = Date.now()): Array<{ integrationId: string | null; ageSeconds: number }> {
+    const oldest = this.db.prepare(`SELECT MIN(scheduled_at) AS at FROM queue_jobs
+      WHERE status = 'PENDING' AND priority = @tier AND integration_id IS @integrationId AND scheduled_at <= @now`);
+    const now = new Date(nowMs).toISOString();
+    const ages = new Map<string | null, number>();
+    for (const tier of this.pendingTiers()) {
+      for (const integrationId of this.pendingIntegrations(tier)) {
+        const { at } = oldest.get({ tier, integrationId, now }) as { at: string | null };
+        // Rows written by SQLite defaults use "YYYY-MM-DD HH:MM:SS" (UTC) instead of ISO.
+        const ms = at ? Date.parse(at.includes('T') ? at : `${at.replace(' ', 'T')}Z`) : NaN;
+        if (Number.isFinite(ms)) ages.set(integrationId, Math.max(ages.get(integrationId) ?? 0, Math.floor((nowMs - ms) / 1000)));
+      }
+    }
+    return [...ages].map(([integrationId, ageSeconds]) => ({ integrationId, ageSeconds }));
   }
 
   getStats(): DashboardStats {

@@ -55,11 +55,12 @@ export function healthPart(api: ApiClient) {
     },
     get healthLabel(): string {
       const n = this.health ? this.health.problems.length : 0;
-      return ({ offline: 'Engine unreachable', checking: 'Checking…', ok: this.maintenancePaused ? 'Paused for maintenance' : 'All systems normal',
+      return ({ offline: 'Engine unreachable', checking: 'Checking…', ok: this.syncHeld ? 'Paused for maintenance' : this.maintenanceActive
+        ? 'Maintenance: ' + this.maintenanceHeldRuleCount + (this.maintenanceHeldRuleCount === 1 ? ' rule waits' : ' rules wait') : 'All systems normal',
         degraded: n === 1 ? '1 issue' : n + ' issues', error: 'Database not responding' } as Record<string, string>)[this.healthState] || 'Checking…';
     },
     get healthDotClass(): string {
-      return ({ offline: 'bg-rose-400', checking: 'bg-slate-500', ok: this.maintenancePaused ? 'bg-amber-400' : 'bg-emerald-400',
+      return ({ offline: 'bg-rose-400', checking: 'bg-slate-500', ok: this.maintenanceActive ? 'bg-amber-400' : 'bg-emerald-400',
         degraded: 'bg-amber-400', error: 'bg-rose-400' } as Record<string, string>)[this.healthState] || 'bg-slate-500';
     },
     /** The running build ("v2.0.0", "v2.0.0-14-g4dfea75"), '' until the first health answer. */

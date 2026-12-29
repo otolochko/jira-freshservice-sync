@@ -7,7 +7,7 @@ export type { HealthProblem, HealthReport };
 import { DEFAULT_LINKED_SWEEP } from '../../db/database.js';
 import { dueLinkedSweeps } from '../polling/sweepSchedule.js';
 import { isWithinSchedule } from '../sync/scheduleHelper.js';
-import { maintenanceState } from '../../db/maintenance.js';
+import { maintenanceEnds, maintenanceWindows, readMaintenance, type Maintenance } from '../../db/maintenance.js';
 import { appVersion } from './appVersion.js';
 import { metadataItems } from './metadataCheck.js';
 
@@ -80,20 +80,25 @@ export function linkedSweepStatusOf(rule: IntegrationRule, state: PollingState |
   };
 }
 
-/** Unix ms of the last resume from a maintenance pause, -Infinity when unknown. */
-function resumedAtMs(report: Pick<HealthReport, 'maintenance'>): number {
-  const ms = report.maintenance.resumedAt ? Date.parse(report.maintenance.resumedAt) : NaN;
-  return Number.isFinite(ms) ? ms : -Infinity;
-}
-
 /**
- * Whether the oldest due queue job has waited too long: never while paused for maintenance, and after a resume its wait
- * counts from the resume. The health problem and the Inbox QUEUE_STALE item both use this on the same report.
+ * The wait of the due queue jobs. `oldestDueAgeSeconds` leaves out the jobs of rules that maintenance holds, unless it holds
+ * every rule: a window of one connection must not hide, or look like, a stuck queue of the others. `overdueSeconds` is the
+ * longest wait of a job that nothing holds and that has waited too long, null when none has. What is too long counts from the
+ * end of its rule's last maintenance, so a backlog has the usual time to drain.
  */
-export function isQueueStale(report: Pick<HealthReport, 'queue' | 'maintenance'>, nowMs: number): boolean {
-  const age = report.queue.oldestDueAgeSeconds;
-  if (age === null || report.maintenance.paused) return false;
-  return Math.min(age, (nowMs - resumedAtMs(report)) / 1000) > QUEUE_STALE_SECONDS;
+export function queueWaitOf(db: AppDatabase, maintenance: Maintenance, nowMs: number): { oldestDueAgeSeconds: number | null; overdueSeconds: number | null } {
+  const due = db.getOldestDueJobAges(nowMs);
+  if (!due.length) return { oldestDueAgeSeconds: null, overdueSeconds: null };
+  const rules = new Map(db.listRuleConnections().map(rule => [rule.id, rule]));
+  const ends = maintenanceEnds(db, nowMs);
+  const ages = due.map(({ integrationId, ageSeconds }) => ({ ageSeconds, rule: (integrationId && rules.get(integrationId)) || null }))
+    .filter(({ rule }) => maintenance.holdsAll || !maintenance.holds(rule));
+  const overdue = maintenance.holdsAll ? [] : ages
+    .filter(({ ageSeconds, rule }) => Math.min(ageSeconds, (nowMs - ends.of(rule)) / 1000) > QUEUE_STALE_SECONDS);
+  return {
+    oldestDueAgeSeconds: ages.length ? Math.max(...ages.map(({ ageSeconds }) => ageSeconds)) : null,
+    overdueSeconds: overdue.length ? Math.max(...overdue.map(({ ageSeconds }) => ageSeconds)) : null
+  };
 }
 
 /** The debug trace store's status, or undefined when there is no store or it cannot say (never throws). */
@@ -122,11 +127,12 @@ export function buildHealthReport(
   const report: HealthReport = {
     status: 'ok', checkedAt: new Date(nowMs).toISOString(), ...appVersion(), uptimeSeconds: process.uptime(), problems: [],
     database: { ok: true, sizeBytes: null, walBytes: null },
-    queue: { pending: 0, processing: 0, failed: 0, oldestDueAgeSeconds: null },
+    queue: { pending: 0, processing: 0, failed: 0, oldestDueAgeSeconds: null, overdueSeconds: null },
     rateLimits: [],
     polling: [],
     backups: { supported: backupService.supported, enabled: false, lastBackupAt: null, lastError: null, overdue: false },
-    maintenance: { paused: false, since: null, resumedAt: null }
+    maintenance: { paused: false, since: null, resumedAt: null },
+    maintenanceWindows: []
   };
   try {
     db.ping();
@@ -139,15 +145,17 @@ export function buildHealthReport(
   report.database = { ok: true, ...db.getStorageInfo() };
   const traceStatus = traceStoreStatusOf(traceStore);
   if (traceStatus) report.traceStore = traceStatus;
-  // While paused, polling and the queue wait on purpose: staleness is not a problem then, and counts from the resume after it.
-  const maintenance = maintenanceState(db);
-  report.maintenance = maintenance;
+  // Held for maintenance, polling and the queue wait on purpose: staleness is not a problem then, and counts from its end after it.
+  const maintenance = readMaintenance(db, nowMs);
+  const ends = maintenanceEnds(db, nowMs);
+  report.maintenance = maintenance.pause;
+  report.maintenanceWindows = maintenanceWindows(db, nowMs, true);
 
   const groups = db.getQueueJobGroups();
   const countOf = (status: string) => groups.filter(g => g.status === status).reduce((sum, g) => sum + g.count, 0);
   report.queue = {
     pending: countOf('PENDING'), processing: countOf('PROCESSING'), failed: countOf('FAILED'),
-    oldestDueAgeSeconds: db.getOldestDueJobAgeSeconds(nowMs)
+    ...queueWaitOf(db, maintenance, nowMs)
   };
   const paused = new Set(rateLimitPause?.pausedConnectionIds(nowMs) ?? []);
   if (rateLimitPause && paused.size) {
@@ -158,8 +166,8 @@ export function buildHealthReport(
   if (report.queue.failed > 0) {
     report.problems.push({ area: 'queue', message: `${report.queue.failed} failed queue ${report.queue.failed === 1 ? 'job needs' : 'jobs need'} attention` });
   }
-  if (isQueueStale(report, nowMs)) {
-    report.problems.push({ area: 'queue', message: `The oldest due queue job has been waiting ${report.queue.oldestDueAgeSeconds}s` });
+  if (report.queue.overdueSeconds !== null) {
+    report.problems.push({ area: 'queue', message: `The oldest due queue job has been waiting ${report.queue.overdueSeconds}s` });
   }
 
   const { rules, invalid } = db.listIntegrations();
@@ -189,12 +197,13 @@ export function buildHealthReport(
     }
   }
   for (const { rule, direction, state } of directions) {
-    const monitored = !maintenance.paused && isPollingMonitored(rule, direction, nowMs);
+    const held = maintenance.holds(rule);
+    const monitored = !held && isPollingMonitored(rule, direction, nowMs);
     const staleAfterSec = Math.max(POLLING_STALE_INTERVALS * (rule.pollingIntervalSeconds ?? DEFAULT_POLLING_INTERVAL_SECONDS), POLLING_STALE_MIN_SECONDS);
     const completedMs = state?.lastCompletedAt ? Date.parse(state.lastCompletedAt) : NaN;
-    const stale = monitored && Number.isFinite(completedMs) && nowMs - Math.max(completedMs, resumedAtMs(report)) > staleAfterSec * 1000;
+    const stale = monitored && Number.isFinite(completedMs) && nowMs - Math.max(completedMs, ends.of(rule)) > staleAfterSec * 1000;
     const source = direction === 'JIRA_TO_FRESH' ? rule.jiraConnectionId : rule.freshConnectionId;
-    const coverage = pollingCoverageOf(rule, direction, state, { paused: maintenance.paused, stale,
+    const coverage = pollingCoverageOf(rule, direction, state, { paused: held, stale,
       rateLimited: Boolean(source && paused.has(source)), nowMs });
     report.polling.push({ integrationId: rule.id, name: rule.name ?? rule.id, direction,
       lastCompletedAt: state?.lastCompletedAt ?? null, lastError: state?.lastError ?? null, nextRunAt: state?.nextRunAt ?? null, stale,

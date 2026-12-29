@@ -184,13 +184,38 @@ export function startOfLocalDay(dateKey: string, zone: string): Date {
  * one normally, two in a repeated hour (fall back), and the end of the gap when daylight saving skips it (spring forward).
  */
 function wallInstants(wall: number, zone: string): number[] {
-  if (zone === 'UTC') return [wall];
+  const found = exactWallInstants(wall, zone);
+  if (found.length) return found;
+  // In a gap: `wall - after` reads before the transition, `wall - before` after it; the gap ends at the transition.
   const before = offsetAt(wall - DAY_MS, zone);
   const after = offsetAt(wall + DAY_MS, zone);
-  const found = [...new Set([wall - before, wall - after])].filter(t => t + offsetAt(t, zone) === wall);
-  if (found.length) return found.sort((a, b) => a - b);
-  // In a gap: `wall - after` reads before the transition, `wall - before` after it; the gap ends at the transition.
   return [clockChangeBetween(Math.min(wall - after, wall - before), Math.max(wall - after, wall - before), zone) ?? wall - after];
+}
+
+/** The instants at which the wall clock in `zone` shows exactly `wall`: none when daylight saving skips it, two in a repeated hour. */
+function exactWallInstants(wall: number, zone: string): number[] {
+  if (zone === 'UTC') return [wall];
+  const candidates = new Set([wall - offsetAt(wall - DAY_MS, zone), wall - offsetAt(wall + DAY_MS, zone)]);
+  return [...candidates].filter(t => t + offsetAt(t, zone) === wall).sort((a, b) => a - b);
+}
+
+/** One reading of a local time: the instant and the UTC offset in force then (`+02:00`). */
+export interface LocalInstant { at: Date; offset: string }
+
+/**
+ * What a local date and time (`YYYY-MM-DDTHH:mm`) in `zone` can mean, in order: one instant normally, two in the hour
+ * that repeats when the clock goes back, none in the one it skips. Null for a text that is no real date and time.
+ */
+export function localInstants(value: string, zone: string): LocalInstant[] | null {
+  const parts = /^(\d{4}-\d{2}-\d{2})T([01]\d|2[0-3]):([0-5]\d)$/.exec(value);
+  if (!parts || !isValidDateKey(parts[1])) return null;
+  return exactWallInstants(Date.parse(`${value}:00Z`), zone).map(t => ({ at: new Date(t), offset: utcOffset(new Date(t), zone) }));
+}
+
+/** The UTC offset of the wall clock in `zone` at an instant: `+02:00`, `-03:30`, `+00:00`. */
+export function utcOffset(at: Date, zone: string): string {
+  const minutes = Math.round(offsetAt(at.getTime(), zone) / 60_000);
+  return `${minutes < 0 ? '-' : '+'}${pad(Math.floor(Math.abs(minutes) / 60))}:${pad(Math.abs(minutes) % 60)}`;
 }
 
 /**

@@ -11,7 +11,7 @@ import { apiRoutes } from '../routes/api.js';
 import { buildHealthReport } from '../services/health/healthReport.js';
 import { inboxDetails, inboxSummary } from '../services/health/inbox.js';
 import { renderMetrics } from '../services/health/metrics.js';
-import { MAINTENANCE_START_ERROR, MigrationEngine, MigrationError } from '../services/migration/migrationEngine.js';
+import { MigrationEngine, MigrationError } from '../services/migration/migrationEngine.js';
 import { AlertService } from '../services/notifications/alertService.js';
 import { PollingService } from '../services/polling/pollingService.js';
 import { QueueWorker } from '../services/queue/queueWorker.js';
@@ -19,6 +19,8 @@ import { RateLimitPause } from '../services/queue/rateLimitPause.js';
 import { SyncEngine } from '../services/sync/syncEngine.js';
 import type { IntegrationRule } from '../types/index.js';
 import { addConnections } from './helpers/connections.js';
+
+const MAINTENANCE_START_ERROR = 'Sync is paused for maintenance; resume it before starting a migration';
 
 const NOW = Date.parse('2030-01-01T12:00:00.000Z');
 const iso = (offsetSec: number) => new Date(NOW + offsetSec * 1000).toISOString();

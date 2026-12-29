@@ -64,7 +64,8 @@ const flush = async () => { for (let i = 0; i < 20; i++) await new Promise(resol
 const PAGE_REQUESTS: Record<string, (url: string) => boolean> = {
   dashboard: url => url === '/api/integrations' || url.startsWith('/api/stats/daily') || url === '/api/logs/runs?limit=5',
   logs: url => url.startsWith('/api/logs/runs?limit=200'),
-  // Settings renders the health report and rides the shared health refresh: no requests of its own on a tick.
+  // Settings renders the health report and loads its maintenance windows beside the shared health refresh.
+  settings: url => url === '/api/settings/maintenance/windows',
   migration: url => url === '/api/migration/tasks',
   inbox: url => url === '/api/inbox',
   queue: url => url.startsWith('/api/queue?') || url === '/api/stats/queue-hourly',
@@ -118,6 +119,7 @@ test('with auto-refresh on each page reloads on the poll as before, the Inbox on
     dashboard: ['/api/integrations', '/api/stats/daily?days=14', '/api/logs/runs?limit=5'],
     logs: ['/api/logs/runs?limit=200'],
     inbox: ['/api/inbox'],
+    settings: ['/api/settings/maintenance/windows'],
   };
   for (const tab of ['dashboard', 'inbox', 'links', 'queue', 'integrations', 'connections', 'alerts', 'settings', 'logs']) {
     const d = dashboard({ savedTab: tab });
@@ -171,6 +173,8 @@ test('showing the browser tab again refreshes the stats, health and the page sho
     inbox: ['/api/inbox'],
     // A connection changed in another tab: its row, and the access checks shown with it (JFSHD-187).
     connections: ['/api/connections'],
+    // A window whose start or end passed meanwhile, or that another operator changed (JFSHD-186).
+    settings: ['/api/settings/maintenance/windows'],
     // Returning loads the migration list once even when no migration runs.
     migration: ['/api/migration/tasks'],
     queue: [
@@ -331,7 +335,7 @@ test('with auto-refresh off, entering the Dashboard or Settings tab still loads 
     if (tab === 'dashboard') {
       assert.ok(loaded.includes('/api/logs/runs?limit=5'), 'recent activity');
       assert.ok(loaded.some(url => url.startsWith('/api/stats/daily')), 'daily charts');
-    } else assert.deepEqual(d.urls(), ['/api/health/details'], 'Settings loads the health report it shows, once');
+    } else assert.deepEqual(d.urls(), ['/api/health/details', '/api/settings/maintenance/windows'], 'Settings loads the health report and the windows it shows, once');
     d.reset();
     d.poll();
     await flush();
@@ -382,7 +386,7 @@ test('one shared switch controls live pages and explicit refresh loads the curre
     queue: ['fetchQueue', 'fetchQueueHours'],
     migration: ['fetchMigrationTasks'],
     logs: ['fetchLogs'],
-    settings: ['fetchHealth'],
+    settings: ['fetchHealth', 'fetchMaintenanceWindows'],
   };
   const shared = dashboardHtml.slice(dashboardHtml.indexOf('<!-- Shared page heading'), dashboardHtml.indexOf('<!-- TAB 1:'));
   assert.equal([...dashboardHtml.matchAll(/setAutoRefresh\(/g)].length, 1);

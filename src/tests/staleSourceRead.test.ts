@@ -582,7 +582,7 @@ test('migration: a RecordBusyError from the handler is retried after five second
   const internals = migration as unknown as {
     runningTasks: Set<string>;
     sleep: (ms: number) => Promise<void>;
-    withTransientRetry: <T>(taskId: string, connectionIds: string[], run: () => Promise<T>) => Promise<T>;
+    withTransientRetry: <T>(task: { id: string; integrationId: string }, connectionIds: string[], run: () => Promise<T>) => Promise<T>;
   };
   internals.runningTasks.add('task');
   const delays: number[] = [];
@@ -592,7 +592,7 @@ test('migration: a RecordBusyError from the handler is retried after five second
     if (delays.length === 1) { g.release(); await holder; }
   };
   let attempts = 0;
-  const synced = await internals.withTransientRetry('task', [f.ids.jiraConnectionId, f.ids.freshConnectionId], () => {
+  const synced = await internals.withTransientRetry({ id: 'task', integrationId: 'rule' }, [f.ids.jiraConnectionId, f.ids.freshConnectionId], () => {
     attempts++;
     return f.engine.handleFreshEvent({ triggerSource: 'MIGRATION', integrationId: 'i', ticket: { id: 1 } as FreshTicket });
   });
@@ -613,13 +613,13 @@ test('migration: a pair that stays busy fails the item with RecordBusyError afte
   const internals = migration as unknown as {
     runningTasks: Set<string>;
     sleep: (ms: number) => Promise<void>;
-    withTransientRetry: <T>(taskId: string, connectionIds: string[], run: () => Promise<T>) => Promise<T>;
+    withTransientRetry: <T>(task: { id: string; integrationId: string }, connectionIds: string[], run: () => Promise<T>) => Promise<T>;
   };
   internals.runningTasks.add('task');
   let slept = 0;
   internals.sleep = async ms => { slept += ms; };
   let attempts = 0;
-  await assert.rejects(internals.withTransientRetry('task', [], () => {
+  await assert.rejects(internals.withTransientRetry({ id: 'task', integrationId: 'rule' }, [], () => {
     attempts++;
     return f.engine.handleFreshEvent({ triggerSource: 'MIGRATION', integrationId: 'i', ticket: { id: 1 } as FreshTicket });
   }), busy('link:pair'));

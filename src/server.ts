@@ -7,7 +7,7 @@ import { fileURLToPath } from 'node:url';
 import { AppDatabase } from './db/database.js';
 import { retentionOptions, tracePurgeConfig } from './db/retention.js';
 import { TraceStore } from './db/traceStore.js';
-import { maintenanceState } from './db/maintenance.js';
+import { heldRuleIds, isHeldForMaintenance, readMaintenance } from './db/maintenance.js';
 import { BackupService, BackupInProgressError } from './db/backup.js';
 import { SyncEngine } from './services/sync/syncEngine.js';
 import { QueueWorker, queueConcurrency } from './services/queue/queueWorker.js';
@@ -106,13 +106,16 @@ async function bootstrap() {
   backupService.cleanupTemp();
   const rateLimitPause = new RateLimitPause();
   const syncEngine = new SyncEngine(db, alertService, rateLimitPause, { traceSink });
-  // The persisted maintenance pause, read on every check so a pause or resume applies at once and survives restarts.
-  const isPaused = () => maintenanceState(db).paused;
-  const maintenance = maintenanceState(db);
-  if (maintenance.paused) {
-    fastify.log.warn({ since: maintenance.since }, 'Sync is paused for maintenance: polling, the queue worker and historical migrations hold until it is resumed');
+  // The stored maintenance pause and windows, read on every check so a change or a window's bound applies at once and survives restarts.
+  const isPaused = (integrationId?: string) => isHeldForMaintenance(db, integrationId);
+  const maintenance = readMaintenance(db);
+  if (maintenance.pause.paused) {
+    fastify.log.warn({ since: maintenance.pause.since }, 'Sync is paused for maintenance: polling, the queue worker and historical migrations hold until it is resumed');
   }
-  const queueWorker = new QueueWorker(db, syncEngine, alertService, undefined, { isPaused, concurrency: queueConcurrency(), traceSink }, rateLimitPause);
+  for (const { id, connectionId, startsAt, endsAt, resumeMode } of maintenance.windows) {
+    fastify.log.warn({ window: { id, connectionId, startsAt, endsAt, resumeMode } }, 'A maintenance window is in effect: polling, the queue worker and historical migrations of its rules hold until it ends');
+  }
+  const queueWorker = new QueueWorker(db, syncEngine, alertService, undefined, { isPaused, heldRules: () => heldRuleIds(db), concurrency: queueConcurrency(), traceSink }, rateLimitPause);
   const migrationEngine = new MigrationEngine(db, syncEngine, rateLimitPause, { isPaused });
   const pollingService = new PollingService(db, syncEngine, {
     onRepeatedFailure: async (integrationId, direction, error) => {

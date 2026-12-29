@@ -91,6 +91,6 @@ test('markup: the maintenance banner opens <main> on every tab, and the green pi
   assert.equal(main.indexOf('<div'), main.indexOf('<div x-show="maintenancePaused"'), 'first element of <main>');
   const pings = html.match(/<span x-show="[^"]*" class="absolute inset-0 rounded-full bg-emerald-400 opacity-60 motion-safe:animate-ping">/g) ?? [];
   assert.equal(pings.length, 2);
-  for (const ping of pings) assert.ok(ping.includes(`x-show="healthState === 'ok' && !maintenancePaused"`), ping);
+  for (const ping of pings) assert.ok(ping.includes(`x-show="healthState === 'ok' && !maintenanceActive"`), ping);
   assert.match(html, /@click="setMaintenancePaused\(!maintenancePaused\)" :disabled="maintenanceBusy"/, 'the Settings card toggles');
 });

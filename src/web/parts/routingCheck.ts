@@ -199,7 +199,7 @@ export function routingCheckPart(api: ApiClient) {
       const { system, id, requestedId } = result.record;
       // A key typed in lower case is the same key, not a moved issue.
       if (system === 'jira' && id.toUpperCase() !== requestedId.toUpperCase()) notes.push('Jira returned ' + requestedId + ' as ' + id + ': the issue was moved.');
-      if (result.maintenancePaused) notes.push('Sync is paused for maintenance; no rule runs now.');
+      if (result.maintenancePaused) notes.push((result.maintenance ? result.maintenance.detail : 'Sync is paused for maintenance') + '; no rule runs now.');
       return notes;
     },
 

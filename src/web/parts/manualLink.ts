@@ -158,6 +158,10 @@ export function manualLinkPart(api: ApiClient) {
         this.linkPushFinished(id, label, { tone: 'success', text: 'Linked; nothing was copied' });
         return;
       }
+      if (data.maintenance) {
+        this.linkPushFinished(id, label, { tone: 'pending', text: 'Queued. ' + this.heldNote(data.maintenance) });
+        return;
+      }
       this.linkPushes = { ...this.linkPushes, [id]: { busy: true, tone: '', text: '' } };
       this.linkLastPush = { label, tone: 'pending', text: 'Linked; the initial sync is queued' };
       void this.fetchLinks();

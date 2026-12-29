@@ -3,11 +3,14 @@
 export type {
   AdminAuditEntry, AdminAuditPage, AdminAuthMode, BulkPreviewRecords, BulkPreviewRow, ConnectionDependencies, ConnectionDependencyRule, ConnectionDiagnostics, DailyStatsDay, DiagnosticCheck, DiagnosticStatus, DashboardStats, ErrorCategory, FreshResolveField, HealthPollingRow, HealthReport, IgnoredRecord, InboxDetails, InboxGroup, InboxIntent, InboxJob, InboxJobGroup, InboxJobGroupPage, InboxJobGroups, InboxLink, InboxMetadataItem, InboxPollingItem,
   InboxRuleItem, InboxSummary, InboxSystemItem, IntegrationRevision, IntegrationRevisionsPage, IntegrationListResponse, IntegrationRule, IntegrationSummary, InvalidIntegration, JiraCreateMetaFieldInfo, JiraCreateMetaResult, JiraTransitionField, JiraTransitionPath, LinkDetails, LinkedSweepConfig, LinkedSweepStatus, LinkPendingItem, LinkRow, LinkRunSummary,
-  JqlTestResult, LinkSideState, LinkState, MetadataCatalogue, MetadataCatalogueState, MetadataCheck, MetadataCheckResponse, MetadataFinding, MigrationItem, MigrationItemDiagnostic, MigrationItemsPage,
-  MigrationTask, PendingWork, PollingCoverage, PollingScan, PollingState, QueueHoldKind, QueueHourlyStats, QueueJob, QueueJobHold, QueueJobWait, QueueListJob, QueueTier, RevisionKind, RuleChange, RuleFolder, RuleOrganization, RoutingCheckResult, RoutingCheckRule, RoutingCheckStep, RoutingHolder, RoutingOutcome, PairLinkResponse, PairLinkRow, PairLinkStatus, PreviewConflict, RulePreviewResult, SettingSource, SyncLog, SyncLogRun, SyncLogStatus, TriggerFiltersConfig,
+  JqlTestResult, LinkSideState, LinkState, MaintenanceHold, MaintenanceResumeMode, MaintenanceWindow, MaintenanceWindowPreview, MaintenanceWindowRequest, MaintenanceWindowsResponse, MaintenanceWindowTimeError, MetadataCatalogue, MetadataCatalogueState, MetadataCheck, MetadataCheckResponse, MetadataFinding, MigrationItem, MigrationItemDiagnostic, MigrationItemsPage,
+  PendingWork, PollingCoverage, PollingScan, PollingState, QueueHoldKind, QueueHourlyStats, QueueJob, QueueJobHold, QueueJobWait, QueueListJob, QueueTier, RevisionKind, RuleChange, RuleFolder, RuleOrganization, RoutingCheckResult, RoutingCheckRule, RoutingCheckStep, RoutingHolder, RoutingOutcome, PairLinkResponse, PairLinkRow, PairLinkStatus, PreviewConflict, RulePreviewResult, SettingSource, SyncLog, SyncLogRun, SyncLogStatus, TriggerFiltersConfig,
   TraceDetail, TraceKind, TraceLevel, TraceLine, TraceOutcome, TracePage, TraceRetentionConfig, TraceStoreStatus, TraceSummary, TriggerFiltersListOrScope,
 } from '../types/index.js';
-import type { MigrationTask } from '../types/index.js';
+import type { MaintenanceHold, MigrationTask as StoredMigrationTask } from '../types/index.js';
+
+/** A task of GET /api/migration/tasks; a running one that waits for maintenance says what holds it. */
+export type MigrationTask = StoredMigrationTask & { maintenance?: MaintenanceHold };
 
 /** One toast of the notification stack. */
 export interface Toast {
@@ -33,6 +36,8 @@ export interface LinkResponse {
   subtasks?: number;
   tasks?: number;
   error?: string;
+  /** The queued initial sync waits for maintenance. */
+  maintenance?: MaintenanceHold;
 }
 
 /** Response of POST /api/integrations/:id/reconcile-links: 202 with the RUNNING reconcile task, or a refusal (JFSHD-134). */
@@ -55,6 +60,8 @@ export interface RejectIntentResponse {
   searchIncomplete?: boolean;
   pausedUntil?: string;
   error?: string;
+  /** The queued sync waits for maintenance. */
+  maintenance?: MaintenanceHold;
 }
 
 /**

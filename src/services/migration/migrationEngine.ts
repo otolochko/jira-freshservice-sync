@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import { AppDatabase, ConnectionUnreadableError, connectionSiteKey } from '../../db/database.js';
 import { withLogRun } from '../../db/logRun.js';
+import { maintenanceRefusal } from '../../db/maintenance.js';
 import { SyncEngine } from '../sync/syncEngine.js';
 import type { IntegrationClients } from '../sync/handlerContext.js';
 import { ManualLinkError, ManualLinkService } from '../sync/manualLinkService.js';
@@ -62,12 +63,9 @@ export function isKnownProviderValidationError(err: unknown): boolean {
 
 /** Options of the migration engine. */
 export interface MigrationEngineOptions {
-  /** The maintenance pause: while it returns true no migration starts and running ones wait before their next call (default: never paused). */
-  isPaused?: () => boolean;
+  /** Whether maintenance holds the rule: then no migration of it starts and a running one waits before its next call (default: never). */
+  isPaused?: (integrationId: string) => boolean;
 }
-
-/** Refusal of a start, resume or retry while sync is paused for maintenance. */
-export const MAINTENANCE_START_ERROR = 'Sync is paused for maintenance; resume it before starting a migration';
 
 /** Refusal of a link reconcile or a resume whose rule's stored configuration cannot be parsed (never the parse text, Project Pitfalls §25). */
 export const RECONCILE_RULE_UNREADABLE = "The rule's stored configuration cannot be read";
@@ -87,11 +85,11 @@ export class MigrationEngine {
   private readonly manualLinks: ManualLinkService;
 
   private rateLimitPause: RateLimitPause;
-  private readonly isPaused: () => boolean;
+  private readonly isPaused: (integrationId: string) => boolean;
 
   /**
    * @param rateLimitPause Per-site 429 pause shared with the queue worker and polling.
-   * @param options.isPaused The maintenance pause shared with the queue worker and polling.
+   * @param options.isPaused The maintenance check shared with the queue worker and polling.
    */
   constructor(db: AppDatabase, syncEngine: SyncEngine, rateLimitPause: RateLimitPause = new RateLimitPause(), options: MigrationEngineOptions = {}) {
     this.db = db;
@@ -99,6 +97,11 @@ export class MigrationEngine {
     this.rateLimitPause = rateLimitPause;
     this.isPaused = options.isPaused ?? (() => false);
     this.manualLinks = new ManualLinkService(db, syncEngine);
+  }
+
+  /** Refuses a start, resume or retry of a rule that maintenance holds. */
+  private refuseWhilePaused(integrationId: string): void {
+    if (this.isPaused(integrationId)) throw new MigrationError(409, maintenanceRefusal(this.db, integrationId, 'starting a migration'));
   }
 
   private validateMigrationRequest(params: {
@@ -184,7 +187,7 @@ export class MigrationEngine {
   }): Promise<MigrationTask> {
     this.validateMigrationRequest(params, { requireEnabled: true });
     // A dry run stays allowed while paused: it only reads.
-    if (this.isPaused()) throw new MigrationError(409, MAINTENANCE_START_ERROR);
+    this.refuseWhilePaused(params.integrationId);
 
     const hasRunningInDb = typeof this.db.hasRunningMigration === 'function' && this.db.hasRunningMigration(params.integrationId);
     if (this.activeIntegrations.has(params.integrationId) || hasRunningInDb) {
@@ -210,7 +213,7 @@ export class MigrationEngine {
 
       // Again after the count: the rule may have been changed or deleted meanwhile, and nothing below awaits.
       const { integration } = this.validateMigrationRequest(params, { requireEnabled: true });
-      if (this.isPaused()) throw new MigrationError(409, MAINTENANCE_START_ERROR);
+      this.refuseWhilePaused(params.integrationId);
       if (typeof this.db.hasRunningMigration === 'function' && this.db.hasRunningMigration(params.integrationId)) {
         throw new MigrationError(409, 'A migration is already running for this integration');
       }
@@ -270,7 +273,7 @@ export class MigrationEngine {
       if (error instanceof ConnectionUnreadableError) throw new MigrationError(409, error.message);
       throw error;
     }
-    if (this.isPaused()) throw new MigrationError(409, MAINTENANCE_START_ERROR);
+    this.refuseWhilePaused(task.integrationId);
     if (this.activeIntegrations.has(task.integrationId) || this.db.hasRunningMigration(task.integrationId)) {
       throw new MigrationError(409, 'A migration is already running for this integration');
     }
@@ -399,7 +402,7 @@ export class MigrationEngine {
         await new LinkReconciler({
           db: this.db, rule, clients, task, manualLinks: this.manualLinks, actor: options.actor, now: () => this.now(),
           isRunning: () => this.runningTasks.has(task.id),
-          retry: (connectionIds, run) => this.withTransientRetry(task.id, connectionIds, run, { ignoreMaintenancePause: true })
+          retry: (connectionIds, run) => this.withTransientRetry(task, connectionIds, run, { ignoreMaintenancePause: true })
         }).run();
       } catch (err) {
         if (err instanceof MigrationCancelledError || !this.runningTasks.has(task.id)) {
@@ -435,12 +438,12 @@ export class MigrationEngine {
   }
 
   /**
-   * Waits out the rate-limit pause of the given connections, and the maintenance pause unless `ignoreMaintenancePause`,
-   * in short slices so cancellation is noticed promptly. The task stays RUNNING while it waits. Returns false if the task
-   * was cancelled while waiting.
+   * Waits out the rate-limit pause of the given connections, and the maintenance of the task's rule unless
+   * `ignoreMaintenancePause`, in short slices so cancellation is noticed promptly. The task stays RUNNING while it waits.
+   * Returns false if the task was cancelled while waiting.
    */
-  private async waitForRateLimit(taskId: string, connectionIds: string[], ignoreMaintenancePause = false): Promise<boolean> {
-    const remainingMs = () => !ignoreMaintenancePause && this.isPaused()
+  private async waitForRateLimit({ id: taskId, integrationId }: MigrationTask, connectionIds: string[], ignoreMaintenancePause = false): Promise<boolean> {
+    const remainingMs = () => !ignoreMaintenancePause && this.isPaused(integrationId)
       ? PAUSE_SLICE_MS : Math.max(0, ...connectionIds.map(id => this.rateLimitPause.remainingMs(id)));
     for (let remaining = remainingMs(); remaining > 0; remaining = remainingMs()) {
       if (!this.runningTasks.has(taskId)) return false;
@@ -451,16 +454,17 @@ export class MigrationEngine {
 
   /**
    * Runs a remote call, retrying up to twice on transient failures unless the task is cancelled. Before each call it waits
-   * while the site is rate limited or, unless `ignoreMaintenancePause` (link reconcile), sync is paused for maintenance.
+   * while the site is rate limited or, unless `ignoreMaintenancePause` (link reconcile), maintenance holds the rule.
    * A rate limit (429) pauses the site of the connection it came from (all of `connectionIds` when the error is
    * untagged), parks that site's queue jobs, and retries without using an attempt. Lock contention (a record being
    * synchronized, also a manual link refused as `busy`) is retried after 5 seconds.
    * @param connectionIds The connections `run` calls.
    */
-  private async withTransientRetry<T>(taskId: string, connectionIds: string[], run: () => Promise<T>,
+  private async withTransientRetry<T>(task: MigrationTask, connectionIds: string[], run: () => Promise<T>,
     options: { ignoreMaintenancePause?: boolean } = {}): Promise<T> {
+    const taskId = task.id;
     for (let attempt = 0; ;) {
-      if (!await this.waitForRateLimit(taskId, connectionIds, options.ignoreMaintenancePause)) throw new MigrationCancelledError();
+      if (!await this.waitForRateLimit(task, connectionIds, options.ignoreMaintenancePause)) throw new MigrationCancelledError();
       try {
         return await run();
       } catch (err: any) {
@@ -529,7 +533,7 @@ export class MigrationEngine {
     let calls = 0;
     const call = async <T>(run: () => Promise<T>): Promise<T> => {
       if (calls++ > 0 && !await this.sleepForTask(task.id, PAGE_PAUSE_MS)) throw new MigrationCancelledError();
-      return this.withTransientRetry(task.id, [fromJira ? clients.jiraConnectionId : clients.freshConnectionId], run);
+      return this.withTransientRetry(task, [fromJira ? clients.jiraConnectionId : clients.freshConnectionId], run);
     };
     const pages = fromJira
       ? listJiraIssueKeys(clients.jiraClient, task.query ||
@@ -594,7 +598,7 @@ export class MigrationEngine {
     const event = { triggerSource: 'MIGRATION' as const, integrationId: task.integrationId, runId,
       onDiagnostic: (diagnostic: { status: MigrationItemDiagnostic['status']; reason: string }) => { reported = diagnostic; } };
     try {
-      const synced = await this.withTransientRetry(task.id, [clients.jiraConnectionId, clients.freshConnectionId], async () => {
+      const synced = await this.withTransientRetry(task, [clients.jiraConnectionId, clients.freshConnectionId], async () => {
         reported = undefined; // a retry must not inherit the previous attempt's diagnostic
         try {
           return await (fromJira ? this.syncEngine.handleJiraEvent({ ...event, issue: { key } }) : this.syncEngine.handleFreshEvent({ ...event, ticket: { id: Number(key) } }));

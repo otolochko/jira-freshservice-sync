@@ -182,6 +182,7 @@ All synchronization state, configuration, and history are stored in a **SQLite d
 | Table | Purpose |
 |---|---|
 | `settings` | Application configuration (notifications, retention, maintenance pause) |
+| `maintenance_windows` | Planned maintenance windows |
 | `connections` | Named Jira and Freshworks connections (credentials, optionally encrypted); each integration picks one of each |
 | `integrations` | Integration definitions with field mappings and trigger filters |
 | `sync_links` | Record pairing metadata (Jira issue ↔ Freshworks ticket/incident) |
@@ -266,6 +267,7 @@ Configure through the web dashboard or REST API:
 - **Inline Images**: Extract and transfer inline images between platforms
 - **Notifications**: Slack, Teams, Discord, Opsgenie / Jira Service Management Operations, or webhook endpoints with deduplication (2-min window, 10/10min cap per destination)
 - **Maintenance Pause**: Hold polling, the queue worker and historical migrations without disabling any rule (Settings tab or `POST /api/settings/maintenance`); nothing is lost and no retry attempts are used
+- **Maintenance Windows**: Plan the same hold ahead for every rule or one connection, with an automatic end or a manual resume (Settings tab or `/api/settings/maintenance/windows`)
 - **Debug Traces**: A line-by-line trace of every queue job execution, migration item and polling cycle (Activity logs → Debug traces), downloadable as text, kept in a separate file for 24 hours by default (7 days for failed executions); credentials and file contents are never recorded
 
 ---
@@ -328,7 +330,7 @@ src/
 │   ├── database.ts                    # SQLite abstraction, schema, migrations, retention
 │   ├── logRun.ts                      # Execution context that groups sync log entries by run
 │   ├── retention.ts                   # Effective log retention calculation
-│   ├── maintenance.ts                 # Global maintenance pause setting
+│   ├── maintenance.ts                 # Maintenance pause and the gate for the pause and windows
 │   └── settingsCrypto.ts              # AES-256-GCM encryption at rest for credentials
 ├── routes/
 │   └── api.ts                         # Management REST API (85 routes under /api)
@@ -367,6 +369,8 @@ src/
 │   ├── freshservice/
 │   │   ├── freshClient.ts             # Freshworks REST API v2 client
 │   │   └── freshPayload.ts            # Normalizes option IDs to JSON numbers
+│   ├── maintenance/
+│   │   └── maintenanceWindowService.ts # Checks and stores planned maintenance windows
 │   ├── http/
 │   │   ├── attachmentDownloader.ts    # SSRF-safe attachment downloads
 │   │   ├── logSafety.ts               # Safe error serialization and redaction
@@ -558,7 +562,7 @@ The service provides a comprehensive REST API for configuration, monitoring, and
 | **Auth** | `POST /api/login`, `POST /api/logout`, `GET /api/session` | Dashboard session login, logout, and active auth mode |
 | **Health & Observability** | `GET /api/health`, `GET /api/health/details`, `GET /api/inbox`, `GET /api/inbox/job-groups/:groupId`, `GET /api/metrics` | Public health check, detailed operational diagnostics, the Inbox of failed and blocked work (with its failed jobs grouped by cause and one group's jobs), and Prometheus text metrics |
 | **Connections** | `GET/POST /api/connections`, `PUT/DELETE /api/connections/:id`, `GET /api/connections/:id/dependencies`, `POST /api/connections/:id/test` | Named Jira/Freshworks connections |
-| **Settings & Backups** | `GET/POST /api/settings/notifications`, `GET/POST /api/settings/retention`, `GET/POST /api/settings/maintenance`, `GET/POST /api/settings/backup`, `POST /api/backups`, `GET /api/backups/:name/download` | Notification compatibility settings, log retention, the maintenance pause, and SQLite backups |
+| **Settings & Backups** | `GET/POST /api/settings/notifications`, `GET/POST /api/settings/retention`, `GET/POST /api/settings/maintenance`, `GET/POST /api/settings/maintenance/windows`, `POST /api/settings/maintenance/windows/preview`, `PUT /api/settings/maintenance/windows/:id`, `POST /api/settings/maintenance/windows/:id/end`, `GET/POST /api/settings/backup`, `POST /api/backups`, `GET /api/backups/:name/download` | Notification compatibility settings, log retention, the maintenance pause and windows, and SQLite backups |
 | **Integrations** | `GET/POST /api/integrations`, `GET/DELETE /api/integrations/:id`, `GET /api/integrations/export`, `GET /api/integrations/:id/export`, `POST /api/integrations/import`, `POST /api/integrations/apply`, `POST /api/integrations/apply/dry-run`, `POST /api/integrations/import/external`, `PUT /api/integrations/:id/organization`, `POST /api/rule-folders`, `PUT/DELETE /api/rule-folders/:id` | Integration rule upsert, folders and tags of the Sync rules page, deletion, export, import, and declarative apply by slug (config as code; the `sync-hub` CLI wraps it, see [Tools & Scripts](docs/tools-and-scripts.md#5-sync-hub-cli)) |
 | **Sync Links** | `GET /api/links`, `GET /api/links/:id/details`, `GET/POST /api/integrations/:id/links`, `POST /api/integrations/:id/links/bulk/check`, `POST /api/integrations/:id/links/bulk`, `DELETE /api/integrations/:id/links/:linkId`, `POST /api/integrations/:id/links/:linkId/unlink`, `GET /api/integrations/:id/ignored-records`, `DELETE /api/integrations/:id/ignored-records/:recordId` | List and inspect pairs (last synced state and recent syncs), link existing records (one, or many from a CSV file), unlink or retire record pairings; ignored records |
 | **Creation Intents** | `GET /api/integrations/:id/creation-intents`, `POST /api/integrations/:id/creation-intents/resolve`, `POST /api/integrations/:id/creation-intents/reject` | Resolve uncertain creations, or reject one so the next sync creates the record again |
@@ -662,7 +666,7 @@ GET /api/polling/status
 # Resync linked records
 POST /api/integrations/:id/resync
 
-# Poll one rule now (respects operating hours, rate limits and the maintenance pause)
+# Poll one rule now (respects operating hours, rate limits, the maintenance pause and windows)
 POST /api/integrations/:id/poll
 ```
 

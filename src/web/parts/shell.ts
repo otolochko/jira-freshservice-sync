@@ -135,7 +135,10 @@ export function shellPart(api: ApiClient) {
           void this.fetchDailyStats({ background: true });
           void this.fetchRecentRuns();
         }
-        if (tab === 'settings') void this.fetchHealth();
+        if (tab === 'settings') {
+          void this.fetchHealth();
+          void this.fetchMaintenanceWindows();
+        }
       });
       if (this.tab === 'links') void this.fetchLinks();
       if (this.tab === 'queue') this.openQueuePage();
@@ -186,6 +189,7 @@ export function shellPart(api: ApiClient) {
         this.fetchSession(),
         this.fetchStats(),
         this.fetchHealth(),
+        this.fetchMaintenanceWindows(),
         this.fetchDailyStats(),
         this.fetchConnections(),
         this.fetchRetentionSettings(),
@@ -224,6 +228,7 @@ export function shellPart(api: ApiClient) {
       if (++this.healthTick % 4 === 0) {
         void this.fetchHealth();
         if (this.tab === 'inbox' && this.autoRefresh) void this.fetchInbox();
+        if (this.tab === 'settings' && this.autoRefresh) void this.fetchMaintenanceWindows();
       }
       this.refreshPage(false);
     },
@@ -247,6 +252,7 @@ export function shellPart(api: ApiClient) {
       if (this.tab === 'inbox') void this.fetchInbox();
       if (this.tab === 'queue') this.queueTick();
       if (this.tab === 'connections') void this.fetchConnections();
+      if (this.tab === 'settings') void this.fetchMaintenanceWindows();
     },
 
     /** Explicit refresh is independent of polling and never reloads an editable settings form. */
@@ -267,7 +273,10 @@ export function shellPart(api: ApiClient) {
         case 'inbox': void this.fetchInbox(); break;
         case 'migration': void this.fetchMigrationTasks(); break;
         case 'logs': void this.loadLogView(); break;
-        case 'settings': void this.fetchHealth(); break;
+        case 'settings':
+          void this.fetchHealth();
+          void this.fetchMaintenanceWindows();
+          break;
       }
     },
 

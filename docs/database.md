@@ -40,6 +40,7 @@ erDiagram
     rule_folders ||--o{ integrations : "organizes (logical, no FK; organization only)"
     integrations ||--o{ ignored_records : "records excluded from re-creation"
     integrations ||--o| rule_metadata_checks : "last settings check"
+    connections ||--o{ maintenance_windows : "planned windows"
     integrations ||--o{ integration_revisions : "configuration history (logical, no FK; kept after delete)"
 
     settings {
@@ -281,6 +282,19 @@ erDiagram
         TEXT next_check_at "ISO 8601 UTC"
     }
 
+    maintenance_windows {
+        TEXT id PK "Window UUID"
+        TEXT connection_id FK "NULL: every rule"
+        TEXT starts_at "ISO 8601 UTC"
+        TEXT ends_at "ISO 8601 UTC"
+        TEXT timezone "IANA time zone"
+        TEXT resume_mode "AUTO | MANUAL"
+        TEXT reason "Operator text"
+        TEXT closed_at "When an operator ended it"
+        DATETIME created_at "Creation timestamp"
+        DATETIME updated_at "Last modification timestamp"
+    }
+
     sessions {
         TEXT token_hash PK "SHA-256 hex digest of the session cookie token"
         TEXT token_digest "SHA-256 digest binding the session to MANAGEMENT_API_TOKEN"
@@ -337,7 +351,7 @@ Key-value storage for alert settings and other application-level configuration. 
 
 3. **`backup_config`**: `{ "enabled": boolean, "intervalHours": 1-168, "keep": 1-90 }` (defaults `true`, 24, 7), never encrypted. Controls the scheduled online backups written to `backups/` next to the database file; see [Deployment](deployment.md#database-backups).
 
-4. **`maintenance_paused`**: `{ "paused": boolean, "since": ISO string | null, "resumedAt": ISO string | null }`, never encrypted, written by `POST /api/settings/maintenance` ([`src/db/maintenance.ts`](../src/db/maintenance.ts)). While `paused`, polling, the queue worker and historical migrations hold; the queue worker, polling and migration read it on every check, so it survives restarts. A missing or invalid row reads as not paused. See [Configuration](configuration.md#26-maintenance-pause-maintenance_paused).
+4. **`maintenance_paused`**: `{ "paused": boolean, "since": ISO string | null, "resumedAt": ISO string | null }`, never encrypted, written by `POST /api/settings/maintenance` ([`src/db/maintenance.ts`](../src/db/maintenance.ts)). Planned windows are stored apart, in [`maintenance_windows`](#320-maintenance_windows). While `paused`, polling, the queue worker and historical migrations hold; the queue worker, polling and migration read it on every check, so it survives restarts. A missing or invalid row reads as not paused. See [Configuration](configuration.md#26-maintenance-pause-maintenance_paused).
 
 5. **`trace_retention`**: `{ "traceHours": 1-168, "failedTraceDays": 1-30, "maxMb": 100-102400 }` (defaults 24, 7, 1024), never encrypted, written by `POST /api/settings/trace-retention`. A value that is not an integer in range is ignored and the environment variable, then the default, applies; see [Configuration](configuration.md#27-debug-trace-retention-trace_retention).
 
@@ -817,6 +831,24 @@ The stored result of the last settings check of each rule ([`GET /api/integratio
 | `basis` | `TEXT` | `NOT NULL` | *None* | What the check was made for: the version of the check, the rule's latest revision, and both connection ids with their `updated_at`. A row whose basis differs from the current one is not current. |
 | `result` | `TEXT` | `NOT NULL` | *None* | JSON `MetadataCheck`: time, request count, catalogue states and findings. A row that cannot be parsed is ignored. |
 | `next_check_at` | `TEXT` | `NOT NULL` | *None* | ISO 8601 UTC time the automatic check is due again while the basis holds. |
+
+---
+
+### 3.20 `maintenance_windows`
+
+Planned one-time maintenance windows ([API](api-reference.md#get-apisettingsmaintenancewindows), JFSHD-186). The manual pause is not here but the setting `maintenance_paused`. Created with `CREATE TABLE IF NOT EXISTS` (no schema version bump). Instants are ISO 8601 UTC in the format of `toISOString()`, so they compare as text. Ended and cancelled windows are kept: health counts waits from their end, and nothing purges them. Deleting a connection deletes its windows.
+
+| Column | Type | Constraints | Default | Description |
+| :--- | :--- | :--- | :--- | :--- |
+| `id` | `TEXT` | `PRIMARY KEY` | *None* | Window UUID. |
+| `connection_id` | `TEXT` | `REFERENCES connections(id) ON DELETE CASCADE` | `NULL` | The connection whose rules wait; `NULL` for every rule. |
+| `starts_at` | `TEXT` | `NOT NULL` | *None* | It holds from here (included). |
+| `ends_at` | `TEXT` | `NOT NULL` | *None* | The end (excluded); for `MANUAL` the planned one. |
+| `timezone` | `TEXT` | `NOT NULL` | *None* | IANA time zone it was planned in. |
+| `resume_mode` | `TEXT` | `NOT NULL`, `CHECK` | *None* | `AUTO` or `MANUAL`. |
+| `reason` | `TEXT` | `NOT NULL` | *None* | Operator text, 1 to 200 characters. |
+| `closed_at` | `TEXT` | `NULL` | *None* | When an operator ended or cancelled it. |
+| `created_at`, `updated_at` | `DATETIME` | | `CURRENT_TIMESTAMP` | Creation and last change. |
 
 ---
 

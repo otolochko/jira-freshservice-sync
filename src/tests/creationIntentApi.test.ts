@@ -72,9 +72,11 @@ test('Fresh recovery validates a marker before persisting the result and queuing
     assert.equal(f.db.claimNextJob(), null);
     description = `<p>${intent.marker}</p>`;
     f.db.setCreationIntentRejected('JIRA_TO_FRESH', 'P-1', true, f.ids.jiraConnectionId);
+    setMaintenancePaused(f.db, true);
     const result = await f.app.inject(request);
     assert.equal(result.statusCode, 200);
     assert.equal(result.json().queued, true);
+    assert.deepEqual(result.json().maintenance, { detail: 'Sync is paused for maintenance', until: null }, 'the queued job waits');
     assert.equal(f.db.getCreationIntent('JIRA_TO_FRESH', 'P-1', f.ids.jiraConnectionId)!.remoteResult.id, 42);
     assert.equal(f.db.getCreationIntent('JIRA_TO_FRESH', 'P-1', f.ids.jiraConnectionId)!.rejected, false);
     assert.deepEqual(f.db.claimNextJob()!.payload, { integrationId: 'rule', direction: 'JIRA_TO_FRESH', jiraKey: 'P-1' });
@@ -701,7 +703,8 @@ test('reject marks the intent rejected, removes its failed jobs, queues the sour
 
     const res = await f.app.inject(rejectRequest(rejectBody(intent)));
     assert.equal(res.statusCode, 200);
-    assert.deepEqual(res.json(), { success: true, queued: true, markerSearch: 'none-found', failedJobsRemoved: 2 });
+    assert.deepEqual(res.json(), { success: true, queued: true, markerSearch: 'none-found', failedJobsRemoved: 2,
+      maintenance: { detail: 'Sync is paused for maintenance', until: null } });
     const stored = f.db.getCreationIntent('JIRA_TO_FRESH', 'P-1', f.ids.jiraConnectionId)!;
     assert.equal(stored.rejected, true);
     assert.equal(stored.remoteResult, undefined);

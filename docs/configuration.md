@@ -294,6 +294,21 @@ Create via `POST /api/notifications` (edit via `PUT /api/notifications/:id`):
 - Manual pushes, resyncs, retries, manual sync, creation-intent resolutions and rejections and the initial sync of a manual link are accepted and wait in the queue. Waiting jobs use no attempts, and polling checkpoints do not move, so the first cycle after the resume catches up the paused window. Poll Now (`POST /api/integrations/:id/poll`) is refused with 409 instead, and so is a manual link with pairing artifacts (the default), whose artifacts are written to Jira and Freshworks inside the request; a link without them is accepted.
 - `since` is when the current pause began; `resumedAt` is when the last pause ended (health counts polling and queue waits from it after a resume).
 - Read on every check: a pause or resume applies at once and survives restarts. A missing or invalid row means not paused.
+
+**Planned maintenance windows** (table [`maintenance_windows`](database.md#320-maintenance_windows)) are planned in Settings → Maintenance windows or with the [API](api-reference.md#post-apisettingsmaintenancewindows). They are separate from the pause: ending a window never lifts the pause, another window or a site's rate-limit pause, after which the rules' own operating schedules apply.
+
+| Field | Meaning |
+|---|---|
+| Applies to | Every rule, or one connection. A connection window holds every rule that uses it on either side, in both directions; other rules go on. Another connection to the same site is not covered: its rules go on calling that site (the preview names them) |
+| Start, end | Local date and time of the time zone. It holds from the start (included) to the end (excluded). The start cannot be more than ten minutes in the past (a start within them holds sync at once), the end must be after the start and in the future |
+| Time zone | IANA name, such as `Europe/Kyiv` or `UTC` |
+| Resume mode | `AUTO`: ends by itself. `MANUAL`: the end is the planned one, and sync stays held until an operator ends the window |
+| Reason | Required, 1 to 200 characters |
+
+- **Clock changes.** A local time that the clock skips when it goes forward is refused. A time that occurs twice when it goes back needs its UTC offset (`startOffset`, `endOffset`); the dashboard offers both.
+- **After the start** only the end, time zone, resume mode and reason can change.
+- A window has no timer: its state comes from the stored row and the clock, so a restart changes nothing.
+- A window holds what the pause holds, with the same exceptions, for its rules: the worker does not claim their jobs, polling skips them without writing `polling_state`, their running migrations wait, and Poll Now, a migration start, resume or retry and a manual link with pairing artifacts are refused with 409. Work already running finishes.
 - See [Deployment](deployment.md#maintenance-windows) for a maintenance-window procedure and [Project Pitfalls §23](project-pitfalls.md).
 
 ### 2.7 Debug Trace Retention (`trace_retention`)
@@ -750,9 +765,9 @@ See [Scheduled Synchronization](polling.md) for automatic discovery, checkpoints
 
 `POST /api/integrations/:id/resync` explicitly scans existing links using the conflict policy to choose a source. It returns immediately with `{ total, queued, alreadyQueued }` after queuing one `RESYNC_LINK` job per link in the `RESYNC` queue tier (after manual and discovery work, before linked-record sweeps). See [Sync Engine](sync-engine.md#16-operating-schedule--reconciliation).
 
-`POST /api/integrations/:id/poll` (the **Poll now** button of a rule row) runs the rule's next discovery cycle now instead of after `pollingIntervalSeconds`. Unlike manual sync it does not bypass the operating window: outside it the request returns 409 with the next window, and so it does for a disabled rule, missing connections or one that cannot be read, a rate-limited site or the maintenance pause. See [Scheduled Synchronization](polling.md#poll-now).
+`POST /api/integrations/:id/poll` (the **Poll now** button of a rule row) runs the rule's next discovery cycle now instead of after `pollingIntervalSeconds`. Unlike manual sync it does not bypass the operating window: outside it the request returns 409 with the next window, and so it does for a disabled rule, missing connections or one that cannot be read, a rate-limited site, the maintenance pause or a maintenance window that holds the rule. See [Scheduled Synchronization](polling.md#poll-now).
 
-**Check settings.** A rule can go out of date without an edit: a status, field, option, user, agent or group it names is removed or deactivated in Jira or Freshworks. **Check settings** on a rule in **Sync rules** shows the result of the last comparison and the lists it read; **Check now** runs it again ([`POST /api/integrations/:id/metadata-check`](api-reference.md#post-apiintegrationsidmetadata-check)). The server also checks each enabled rule about once a day, one rule per minute. The check only reads. A list that could not be read is shown as not checked and proves nothing. An enabled rule with findings appears in the Inbox under **Settings to review**, turns health to `degraded`, and the Overview calls it an outdated rule. Sync goes on as before. To end a finding, edit the rule, or fix the cause in Jira or Freshworks; there is no dismiss. Not everything is compared, for example default values, filter values, JQL and newly required Jira fields ([Project Pitfalls §53](project-pitfalls.md#53-a-settings-check-reports-only-what-a-catalogue-proved)).
+**Check settings.** A rule can go out of date without an edit: a status, field, option, user, agent or group it names is removed or deactivated in Jira or Freshworks. **Check settings** on a rule in **Sync rules** shows the result of the last comparison and the lists it read; **Check now** runs it again ([`POST /api/integrations/:id/metadata-check`](api-reference.md#post-apiintegrationsidmetadata-check)). The server also checks each enabled rule about once a day, one rule per minute; a rule that maintenance holds is not checked until it ends. The check only reads. A list that could not be read is shown as not checked and proves nothing. An enabled rule with findings appears in the Inbox under **Settings to review**, turns health to `degraded`, and the Overview calls it an outdated rule. Sync goes on as before. To end a finding, edit the rule, or fix the cause in Jira or Freshworks; there is no dismiss. Not everything is compared, for example default values, filter values, JQL and newly required Jira fields ([Project Pitfalls §53](project-pitfalls.md#53-a-settings-check-reports-only-what-a-catalogue-proved)).
 
 ### 3.13 Title Templates, Comment Headers and Labels ⟷ Tags
 

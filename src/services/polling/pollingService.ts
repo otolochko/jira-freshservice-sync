@@ -33,8 +33,11 @@ const sourceConnectionOf = (rule: IntegrationRule, direction: Direction) =>
 export interface PollingServiceOptions {
   directionBudgetMs?: number;
   onRepeatedFailure?: (integrationId: string, direction: Direction, message: string) => void | Promise<void>;
-  /** The maintenance pause: while it returns true no pass starts and a running direction stops at its next page (default: never paused). */
-  isPaused?: () => boolean;
+  /**
+   * Whether maintenance holds the rule, or without an id every rule: then the rule is not polled (no pass starts), and a
+   * running direction stops at its next page (default: never).
+   */
+  isPaused?: (integrationId?: string) => boolean;
   /** Where the debug trace of each polling cycle goes (Project Pitfalls §48); none: nothing is traced. */
   traceSink?: TraceSink;
 }
@@ -66,7 +69,7 @@ export class PollingService {
   private current: { integrationId: string; direction: Direction } | null = null;
 
   private readonly directionBudgetMs: number;
-  private readonly isPaused: () => boolean;
+  private readonly isPaused: (integrationId?: string) => boolean;
   /** Consecutive failed cycles per `rule:direction`, counted for the connection that failed: a move starts a new streak. */
   private readonly failureStreaks = new Map<string, { connectionId: string; count: number }>();
   private readonly invalidIntegrations = new Set<string>();
@@ -104,7 +107,7 @@ export class PollingService {
 
   /**
    * Poll Now: makes the given directions of the rule due on the scheduler's next look at them (the running pass, or the
-   * next one within about a second), whatever their next run time. Operating hours, rate limits and the maintenance pause
+   * next one within about a second), whatever their next run time. Operating hours, rate limits and maintenance
    * still hold a request until they allow the direction; it is consumed only when the direction is actually polled, and
    * put back when that cycle is abandoned without completing or failing. `running` is true when a cycle of the rule is
    * running right now (exactly one more follows it, however often this is called); `coalesced` is true then and also
@@ -138,7 +141,7 @@ export class PollingService {
   }
 
   private async scan(now: Date): Promise<void> {
-    // While paused for maintenance nothing is polled and no polling state is written (checkpoints stay where they are).
+    // Held for maintenance, nothing is polled and no polling state is written (checkpoints stay where they are).
     if (this.isPaused()) return;
     const rules = this.db.getAllIntegrations((id) => {
       if (!this.invalidIntegrations.has(id)) {
@@ -160,7 +163,7 @@ export class PollingService {
       // by the next pass.
       let rule: IntegrationRule | null;
       try { rule = this.db.getIntegration(listed.id); } catch { continue; }
-      if (!rule?.enabled) continue;
+      if (!rule?.enabled || this.isPaused(rule.id)) continue;
       const directions = directionsOf(rule);
       let clients: IntegrationClients | null = null;
       let unreadable: string | null = null;
@@ -195,7 +198,7 @@ export class PollingService {
         continue;
       }
       for (const direction of directions) {
-        if (this.stopping || this.isPaused()) return;
+        if (this.stopping || this.isPaused(rule.id)) break;
         // Discovery calls one provider per direction; while its site is rate limited the direction is skipped
         // without touching its state or checkpoint, and other directions and integrations carry on.
         const connectionId = direction === 'JIRA_TO_FRESH' ? clients.jiraConnectionId : clients.freshConnectionId;
@@ -207,6 +210,8 @@ export class PollingService {
           if (Date.now() >= deadline) throw new Error('Polling direction time budget exceeded; checkpoint retained');
         };
         let partialCursor: string | undefined;
+        /** A page was dropped: the cycle stays abandoned, also when what held it (a maintenance window) has just ended. */
+        let dropped = false;
         /** What stopped a partial Freshworks scan, for its log entry. */
         let partialLimit: 'page limit' | 'time budget' | 'rate limit' = 'page limit';
         /** Seconds a partial scan waits before it goes on: the rate limit that stopped it. */
@@ -319,7 +324,10 @@ export class PollingService {
                   if (page >= 10_000) throw new Error('Jira polling page limit reached; checkpoint retained');
                   const jql = `${baseJql}${lastKey ? ` AND key > ${quote(lastKey)}` : ''} ORDER BY key ASC`;
                   const batch = await clients.jiraClient.searchIssues(jql, 0, PAGE_SIZE, ['updated'], token, false);
-                  if (!this.isActive(rule, direction, connectionId)) break;
+                  if (!this.isActive(rule, direction, connectionId)) {
+                    dropped = true;
+                    break;
+                  }
                   const keys = batch.issues.map((issue) => {
                     if (typeof issue.key !== 'string' || !issue.key) throw new Error('Jira polling record is missing its key');
                     if (seenKeys.has(issue.key)) throw new Error('Jira polling returned a repeated key');
@@ -393,7 +401,10 @@ export class PollingService {
                     resumeDelaySec = holdAfter(error, classified);
                     break;
                   }
-                  if (!this.isActive(rule, direction, connectionId)) break;
+                  if (!this.isActive(rule, direction, connectionId)) {
+                    dropped = true;
+                    break;
+                  }
                   for (const ticket of tickets) {
                     if (!Number.isSafeInteger(Number(ticket.id)) || Number(ticket.id) <= 0) throw new Error('Freshworks polling record is missing its ID');
                   }
@@ -441,7 +452,7 @@ export class PollingService {
                   }
                 }
               }
-              if (!this.isActive(rule, direction, connectionId)) {
+              if (dropped || !this.isActive(rule, direction, connectionId)) {
                 // Abandoned without completing (paused, rule disabled, its direction or this side's connection changed): a
                 // request this cycle took is put back, so it runs after the resume; the next scan drops it if the rule no
                 // longer polls this direction.
@@ -503,7 +514,7 @@ export class PollingService {
   }
 
   /**
-   * Whether a cycle may still queue what it read and write its checkpoint: not stopping or paused, and the rule is
+   * Whether a cycle may still queue what it read and write its checkpoint: not stopping or held for maintenance, and the rule is
    * enabled, polls `direction` and still reads that side from `connectionId`. Jobs carry only the rule and the record
    * key or id, and the worker resolves the rule's current connection, so a page read from a connection the rule left
    * would sync records with the same keys on the new one (JFSHD-147). The caller queues and completes synchronously
@@ -511,7 +522,7 @@ export class PollingService {
    */
   private isActive(rule: IntegrationRule, direction: Direction, connectionId: string): boolean {
     const current = this.db.getIntegration(rule.id);
-    return !this.stopping && !this.isPaused() && Boolean(current?.enabled) &&
+    return !this.stopping && !this.isPaused(rule.id) && Boolean(current?.enabled) &&
       (current?.direction === 'BIDIRECTIONAL' || current?.direction === direction) &&
       sourceConnectionOf(current!, direction) === (connectionId || null);
   }

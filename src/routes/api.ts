@@ -25,7 +25,8 @@ import { MAX_RULE_TAGS, folderNameProblem, normalizeFolderName, normalizeRuleTag
   type NamedRuleOrganization } from '../services/config/ruleOrganization.js';
 import { logRetention, traceRetention, tracePurgeConfig } from '../db/retention.js';
 import type { TraceListFilters, TraceStore } from '../db/traceStore.js';
-import { maintenanceState, setMaintenancePaused } from '../db/maintenance.js';
+import { maintenanceHoldOf, maintenanceRefusal, maintenanceState, maintenanceWindows, readMaintenance, setMaintenancePaused } from '../db/maintenance.js';
+import { MaintenanceWindowError, createMaintenanceWindow, endMaintenanceWindow, previewMaintenanceWindow, updateMaintenanceWindow } from '../services/maintenance/maintenanceWindowService.js';
 import { BackupService, BackupInProgressError } from '../db/backup.js';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -71,7 +72,8 @@ import { IntegrationRule, Connection, JiraConfig, FreshConfig, NotificationConfi
   type TitleTemplates, type CommentHeaderTemplates, type LabelTagFilter, type JiraCreateMetaResult,
   type JqlTestResult, type RulePreviewResult, type AdminAuthMode, type IntegrationRevision, type IntegrationRevisionsPage, type MigrationItemsPage,
   type AdminAuditPage, type IntegrationApplyItem, type IntegrationApplyResponse, type QueueListJob, type RuleOrganization,
-  type ExportedRuleOrganization, type IntegrationListResponse, type ConnectionDependencies } from '../types/index.js';
+  type ExportedRuleOrganization, type IntegrationListResponse, type ConnectionDependencies,
+  type MaintenanceHold, type MaintenanceWindow, type MaintenanceWindowRequest, type MaintenanceWindowsResponse } from '../types/index.js';
 
 /** Failed-authentication limiter: at most this many failures per client IP per window. */
 const AUTH_FAILURE_LIMIT = 20;
@@ -393,6 +395,13 @@ const linkPairsSchema = z.array(z.object({ jiraKey: text.toUpperCase().regex(/^[
   .min(1).max(PAIRS_PER_REQUEST)
   .refine(pairs => new Set(pairs.map(pair => pair.jiraKey)).size === pairs.length && new Set(pairs.map(pair => pair.freshTicketId)).size === pairs.length,
     'Each Jira issue and each ticket may appear once');
+/** A planned maintenance window (JFSHD-186); which local times exist, and which occur twice, is checked against the time zone by the service. */
+const utcOffsetSchema = z.string().regex(/^[+-]\d{2}:\d{2}$/, 'must be a UTC offset such as +02:00').optional();
+const maintenanceWindowSchema = z.object({
+  connectionId: text.nullable(), start: text.optional(), startOffset: utcOffsetSchema, end: text, endOffset: utcOffsetSchema,
+  timezone: z.string().trim().refine(isValidTimeZone, 'timezone must be an IANA time zone name such as Europe/Kyiv or UTC').transform(canonicalTimeZoneCase),
+  resumeMode: z.enum(['AUTO', 'MANUAL']), reason: text.max(200)
+}).strict();
 const bodySchemas: Record<string, z.ZodTypeAny> = {
   '/connections/:id/diagnostics': z.object({ integrationId: text.optional(), projectKey: text.regex(/^[A-Za-z][A-Za-z0-9_]*$/).optional() }).strict()
     .refine(value => !(value.integrationId && value.projectKey), 'Provide at most one of integrationId or projectKey').optional(),
@@ -403,6 +412,9 @@ const bodySchemas: Record<string, z.ZodTypeAny> = {
   '/settings/retention': z.object({ logsDays: z.number().int().min(1).max(365) }),
   '/settings/trace-retention': z.object({ traceHours: z.number().int().min(1).max(168), failedTraceDays: z.number().int().min(1).max(30), maxMb: z.number().int().min(100).max(102400) }),
   '/settings/maintenance': z.object({ paused: z.boolean() }).strict(),
+  '/settings/maintenance/windows': maintenanceWindowSchema,
+  '/settings/maintenance/windows/:id': maintenanceWindowSchema,
+  '/settings/maintenance/windows/preview': maintenanceWindowSchema.extend({ id: text.optional() }),
   '/settings/backup': z.object({ enabled: z.boolean(), intervalHours: z.number().int().min(1).max(168), keep: z.number().int().min(1).max(90) }),
   '/settings/notifications': z.object({ enabled: z.boolean(), channel: z.enum(['SLACK', 'TEAMS', 'DISCORD', 'GENERIC_WEBHOOK']).default('SLACK'), webhookUrl: z.union([webhookUrl, z.literal('')]).default(''), notifyOnFailure: z.boolean().optional(), notifyOnPermanentFailOnly: z.boolean().optional() }),
   '/notifications': notificationSchema,
@@ -1272,6 +1284,62 @@ export async function apiRoutes(
     return { success: true, ...state };
   });
 
+  // Planned one-time windows (JFSHD-186), apart from the manual pause: ending one never lifts the pause, another window or a rate limit.
+  const windowAudit = ({ connection, startsAt, endsAt, timezone, resumeMode }: MaintenanceWindow) => ({ connectionId: connection?.id ?? null, startsAt, endsAt, timezone, resumeMode });
+  const sendWindowError = (reply: FastifyReply, error: unknown) => {
+    if (error instanceof MaintenanceWindowError) return reply.code(error.statusCode).send({ error: error.message, ...error.details });
+    throw error;
+  };
+
+  fastify.get('/settings/maintenance/windows', async (): Promise<MaintenanceWindowsResponse> => ({ windows: maintenanceWindows(db, now()) }));
+
+  // The bounds with their UTC offset and the rules it would hold (a read-only POST, never audited).
+  fastify.post('/settings/maintenance/windows/preview', async (req: FastifyRequest, reply: FastifyReply) => {
+    const { id, ...request } = req.body as MaintenanceWindowRequest & { id?: string };
+    try {
+      return previewMaintenanceWindow(db, request, now(), id);
+    } catch (error) {
+      return sendWindowError(reply, error);
+    }
+  });
+
+  fastify.post('/settings/maintenance/windows', async (req: FastifyRequest, reply: FastifyReply) => {
+    try {
+      const window = createMaintenanceWindow(db, req.body as MaintenanceWindowRequest, now());
+      auditDetails(req, { resourceId: window.id, summary: windowAudit(window) });
+      return reply.code(201).send({ success: true, window });
+    } catch (error) {
+      return sendWindowError(reply, error);
+    }
+  });
+
+  fastify.put('/settings/maintenance/windows/:id', async (req: FastifyRequest<{ Params: { id: string } }>, reply: FastifyReply) => {
+    try {
+      const { window, changed } = updateMaintenanceWindow(db, req.params.id, req.body as MaintenanceWindowRequest, now());
+      auditDetails(req, { summary: { ...windowAudit(window), changed } });
+      return { success: true, window };
+    } catch (error) {
+      return sendWindowError(reply, error);
+    }
+  });
+
+  // Cancels an upcoming window, or resumes sync from one in effect.
+  fastify.post('/settings/maintenance/windows/:id/end', async (req: FastifyRequest<{ Params: { id: string } }>, reply: FastifyReply) => {
+    try {
+      const { window, result } = endMaintenanceWindow(db, req.params.id, now());
+      auditDetails(req, { summary: { ...windowAudit(window), result } });
+      return { success: true, result };
+    } catch (error) {
+      return sendWindowError(reply, error);
+    }
+  });
+
+  /** `maintenance` of an answer to an accepted request: what holds the job it queued; nothing when the job can run. */
+  const waitsFor = (integrationId: string | null | undefined): { maintenance?: MaintenanceHold } => {
+    const hold = integrationId ? maintenanceHoldOf(db, integrationId, now()) : null;
+    return hold ? { maintenance: hold } : {};
+  };
+
   // --- Database backups ---
   const backupStatus = () => ({
     config: backupService.getConfig(),
@@ -2037,7 +2105,7 @@ export async function apiRoutes(
   fastify.post('/integrations/:id/resync', async (req: FastifyRequest<{ Params: { id: string } }>, reply: FastifyReply) => {
     try {
       const result = syncEngine.enqueueResync(req.params.id);
-      return reply.code(202).send({ success: true, ...result });
+      return reply.code(202).send({ success: true, ...result, ...waitsFor(req.params.id) });
     } catch (err: any) {
       return reply.code(400).send({ error: err.message });
     }
@@ -2050,7 +2118,8 @@ export async function apiRoutes(
     if (!polling?.accepting) return reply.code(503).send({ error: 'Polling is not running' });
     const rule = db.getIntegration(req.params.id);
     if (!rule) return reply.code(404).send({ error: 'Integration not found' });
-    if (maintenanceState(db).paused) return reply.code(409).send({ error: 'Sync is paused for maintenance; resume it before polling' });
+    const maintenance = maintenanceHoldOf(db, rule.id, now());
+    if (maintenance) return reply.code(409).send({ error: maintenanceRefusal(db, rule.id, 'polling', now()), maintenance });
     if (!rule.enabled) return reply.code(409).send({ error: 'The integration rule is disabled; enable it before polling' });
     let clients: IntegrationClients | null;
     try {
@@ -2243,7 +2312,7 @@ export async function apiRoutes(
   fastify.post('/integrations/:id/creation-intents/resolve', async (req: FastifyRequest<{ Params: { id: string } }>, reply: FastifyReply) => {
     try {
       const result = await creationIntents.resolve(req.params.id, req.body as Parameters<CreationIntentService['resolve']>[1]);
-      return { success: true, ...result };
+      return { success: true, ...result, ...(result.queued && waitsFor(req.params.id)) };
     } catch (error) {
       if (error instanceof CreationIntentResolutionError) return reply.code(error.statusCode).send({ error: error.message });
       return reply.code(502).send({ error: 'Recovery could not be completed; inspect the creation intent before retrying' });
@@ -2255,7 +2324,7 @@ export async function apiRoutes(
   fastify.post('/integrations/:id/creation-intents/reject', async (req: FastifyRequest<{ Params: { id: string } }>, reply: FastifyReply) => {
     try {
       const result = await creationIntents.reject(req.params.id, req.body as Parameters<CreationIntentService['reject']>[1], { actor: requestAuthMode.get(req) });
-      return { success: true, ...result };
+      return { success: true, ...result, ...(result.queued && waitsFor(req.params.id)) };
     } catch (error) {
       if (error instanceof CreationIntentResolutionError) return reply.code(error.statusCode).send({ error: error.message, ...error.details });
       return reply.code(502).send({ error: 'The creation intent could not be rejected; inspect it before retrying' });
@@ -2443,7 +2512,8 @@ export async function apiRoutes(
   });
 
   fastify.get('/migration/tasks', async () => {
-    return { tasks: db.getAllMigrationTasks() };
+    // A link reconcile does not wait for maintenance.
+    return { tasks: db.getAllMigrationTasks().map(task => task.status === 'RUNNING' && task.kind !== 'RECONCILE' ? { ...task, ...waitsFor(task.integrationId) } : task) };
   });
 
   fastify.post('/migration/cancel/:id', async (req: FastifyRequest<{ Params: { id: string } }>, reply: FastifyReply) => {
@@ -2690,7 +2760,7 @@ export async function apiRoutes(
       maxAttempts: 3
     });
 
-    return { success: true, jobId };
+    return { success: true, jobId, ...waitsFor(body.integrationId) };
   });
 
   fastify.get('/queue', async (req: FastifyRequest, reply: FastifyReply) => {
@@ -2740,13 +2810,20 @@ export async function apiRoutes(
     };
   });
 
-  fastify.post('/queue/retry-all', async () => db.retryFailedJobs());
+  // `held`: how many of the requeued jobs wait for maintenance; absent when none does.
+  fastify.post('/queue/retry-all', async () => {
+    const rules = new Map<string | null, number>();
+    const result = db.retryFailedJobs(undefined, rules);
+    const maintenance = readMaintenance(db, now());
+    const held = [...rules].reduce((sum, [id, count]) => sum + (maintenance.holds(id === null ? null : db.getRuleConnections(id)) ? count : 0), 0);
+    return { ...result, ...(held && { held }) };
+  });
 
   fastify.post('/queue/:id/retry', async (req: FastifyRequest<{ Params: { id: string } }>, reply: FastifyReply) => {
     const job = db.getQueueJob(req.params.id);
     if (!job) return reply.code(404).send({ error: 'Queue job not found' });
     if (job.status !== 'FAILED') return reply.code(409).send({ error: 'Only FAILED jobs can be retried' });
-    return db.retryFailedJobs([job.id]);
+    return { ...db.retryFailedJobs([job.id]), ...waitsFor(job.integrationId) };
   });
 
   fastify.delete('/queue/failed', async (req: FastifyRequest) => {
@@ -2899,15 +2976,17 @@ export async function apiRoutes(
     const request = req.body as Parameters<ManualLinkService['link']>[1];
     // The pairing artifacts are written to Jira and Freshworks inside this request, not through the queue, so the
     // maintenance pause cannot hold them: refuse them instead. Without artifacts a link writes nothing remote.
-    if (request.pairingArtifacts !== false && maintenanceState(db).paused) {
+    const maintenance = request.pairingArtifacts !== false ? maintenanceHoldOf(db, req.params.id, now()) : null;
+    if (maintenance) {
       if (!db.integrationExists(req.params.id)) return reply.code(404).send({ error: 'Integration not found' });
-      return reply.code(409).send({ error: 'Sync is paused for maintenance; resume it, or link without pairing artifacts (they are written to Jira and Freshworks at once)' });
+      const orLink = 'or link without pairing artifacts (they are written to Jira and Freshworks at once)';
+      return reply.code(409).send({ error: maintenanceState(db).paused ? `Sync is paused for maintenance; resume it, ${orLink}` : `${maintenance.detail}. Wait for its end, ${orLink}` });
     }
     try {
       // The sub-task and task counts are for link reconcile; this route answers as before.
       const { subtasks: _subtasks, tasks: _tasks, ...result } = await manualLinks.link(req.params.id, request, requestAuthMode.get(req));
       auditDetails(req, { summary: { linkId: result.link?.id, jiraKey: request.jiraKey, freshTicketId: request.freshTicketId } });
-      return reply.code(201).send(result);
+      return reply.code(201).send({ ...result, ...(result.jobId && waitsFor(req.params.id)) });
     } catch (error) {
       return sendManualLinkError(reply, error);
     }
@@ -2990,7 +3069,7 @@ export async function apiRoutes(
     }
     const queued = db.enqueueLinkResync(rule.id, link, direction);
     if (!queued) return reply.code(409).send({ error: 'A resync of this pair in the other direction is already queued' });
-    return reply.code(202).send({ success: true, ...queued });
+    return reply.code(202).send({ success: true, ...queued, ...waitsFor(rule.id) });
   });
 
   fastify.get('/integrations/:id/ignored-records', async (req: FastifyRequest<{ Params: { id: string } }>, reply: FastifyReply) => {

@@ -144,6 +144,11 @@ export function migrationPart(api: ApiClient) {
       return (task.itemsStored && !task.listed ? '~' : '') + (task.totalItems || 0);
     },
 
+    /** Why a running migration makes no progress: it waits for maintenance; '' otherwise. */
+    migrationWaitText(task: Partial<MigrationTask>): string {
+      return task.status === 'RUNNING' && task.maintenance ? 'Waits for maintenance: ' + task.maintenance.detail : '';
+    },
+
     /** Whether a run is still listing its records, so that there is no progress to draw yet. */
     migrationListing(task: MigrationTask): boolean {
       return Boolean(task.itemsStored) && !task.listed && task.status === 'RUNNING';

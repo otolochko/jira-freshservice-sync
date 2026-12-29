@@ -792,8 +792,8 @@ export type QueueTier = 'MANUAL' | 'DISCOVERY' | 'RESYNC' | 'SWEEP';
 export type QueueDeferralKind = 'SCHEDULE' | 'RATE_LIMIT' | 'CONNECTION' | 'RECORD_BUSY';
 
 /**
- * What holds a PENDING job now (GET /api/queue `wait.holds` and its `hold` filter): the maintenance pause, the rule's
- * operating schedule, its site's rate-limit pause, an unusable connection, its record in another run, the wait for a retry
+ * What holds a PENDING job now (GET /api/queue `wait.holds` and its `hold` filter): the maintenance pause or a window that
+ * holds its rule, the rule's operating schedule, its site's rate-limit pause, an unusable connection, its record in another run, the wait for a retry
  * after a real error, or a later `scheduled_at` with no recorded cause (DELAY).
  */
 export type QueueHoldKind = 'MAINTENANCE' | 'SCHEDULE' | 'RATE_LIMIT' | 'CONNECTION' | 'RECORD_BUSY' | 'RETRY' | 'DELAY';
@@ -803,7 +803,7 @@ export interface QueueJobHold {
   kind: QueueHoldKind;
   /** When the hold ends at the earliest (ISO 8601 UTC); null when that is not known: it ends when its condition does. */
   until: string | null;
-  /** Server wording: the schedule reason, the connection's fixed reason or the rate-limited connections. */
+  /** Server wording: the maintenance window, the schedule reason, the connection's fixed reason or the rate-limited connections. */
   detail?: string;
   /** For a hold with no known end: where an operator ends it (Settings, the rule, or Connections). */
   fix?: 'SETTINGS' | 'RULE' | 'CONNECTIONS';
@@ -1269,8 +1269,9 @@ export interface RoutingCheckResult {
   holders: RoutingHolder[];
   /** Two or more enabled rules would create the counterpart: whichever job runs first links the record. */
   overlap: boolean;
-  /** Sync is paused for maintenance, so no rule runs now. */
+  /** Every rule is held for maintenance (the pause or a window of every rule), so no rule runs now; `maintenance` says by what. */
   maintenancePaused: boolean;
+  maintenance: MaintenanceHold | null;
   rules: RoutingCheckRule[];
 }
 
@@ -1424,11 +1425,92 @@ export interface MaintenanceState {
   resumedAt: string | null;
 }
 
+/** How a maintenance window ends: by itself at its end, or only when an operator resumes sync (its end is then the planned one). */
+export type MaintenanceResumeMode = 'AUTO' | 'MANUAL';
+
+/** `UPCOMING` before the start; `ACTIVE` from the start until the end; `AWAITING_RESUME` a MANUAL window past its end that nobody has resumed: it still holds sync. */
+export type MaintenanceWindowState = 'UPCOMING' | 'ACTIVE' | 'AWAITING_RESUME';
+
+/**
+ * A planned one-time maintenance window that has not ended (JFSHD-186). It holds sync from `startsAt` (included) to
+ * `endsAt` (excluded), of every rule or of the rules that use its connection on either side, apart from the manual pause.
+ */
+export interface MaintenanceWindow {
+  id: string;
+  /** The connection it is for; null for every rule. */
+  connection: { id: string; name: string; type: Connection['type'] } | null;
+  /** ISO 8601 UTC. */
+  startsAt: string;
+  endsAt: string;
+  /** The IANA time zone it was planned in. */
+  timezone: string;
+  /** The start and end on the clock of `timezone`, with the UTC offset: `Tuesday 2026-12-29 22:00 Europe/Kyiv (UTC+02:00)`. */
+  startText: string;
+  endText: string;
+  resumeMode: MaintenanceResumeMode;
+  reason: string;
+  state: MaintenanceWindowState;
+  /** ACTIVE with at most 15 minutes left. */
+  endsSoon: boolean;
+  /** The rules it holds: those that use the connection now. */
+  rules: MaintenanceRule[];
+}
+
+/** A rule a maintenance window holds; a disabled one does not run anyway. */
+export interface MaintenanceRule {
+  id: string;
+  name: string;
+  enabled: boolean;
+}
+
+/** Response of GET /api/settings/maintenance/windows: the windows that have not ended, by start. */
+export interface MaintenanceWindowsResponse {
+  windows: MaintenanceWindow[];
+}
+
+/**
+ * Body of the maintenance window routes. `start` and `end` are local times of `timezone` (`YYYY-MM-DDTHH:mm`); in the
+ * hour that repeats when the clock goes back `startOffset` / `endOffset` (`+02:00`) says which one is meant. An edit may
+ * leave `start` out, which keeps it.
+ */
+export interface MaintenanceWindowRequest {
+  connectionId: string | null;
+  start?: string;
+  startOffset?: string;
+  end: string;
+  endOffset?: string;
+  timezone: string;
+  resumeMode: MaintenanceResumeMode;
+  reason: string;
+}
+
+/** Response of POST /api/settings/maintenance/windows/preview: what the request would store and hold. */
+export interface MaintenanceWindowPreview extends Pick<MaintenanceWindow, 'startsAt' | 'endsAt' | 'timezone' | 'startText' | 'endText' | 'rules'> {
+  durationMinutes: number;
+  /** Other connections to the same site with rules the window does not hold: they go on calling that site. */
+  sameSite: Array<{ id: string; name: string }>;
+}
+
+/** A refused window time; `choices` lists the two instants of a local time that occurs twice. */
+export interface MaintenanceWindowTimeError {
+  error: string;
+  field: 'start' | 'end';
+  choices?: Array<{ offset: string; at: string }>;
+}
+
+/** What holds a rule's sync for maintenance now: the manual pause or a window. */
+export interface MaintenanceHold {
+  /** What holds it, in words, with the window's reason. */
+  detail: string;
+  /** When it ends by itself (ISO 8601 UTC); null when an operator has to end it. */
+  until: string | null;
+}
+
 /**
  * Where discovery of one rule direction stands (`pollingCoverageOf`), first match wins: `OFF` not polled (rule disabled,
- * direction not polled by the rule, a connection not assigned); `PAUSED` maintenance pause; `OUTSIDE_SCHEDULE` outside
- * the rule's operating hours; `FAILED` the last cycle failed and kept its checkpoint; `OVERDUE` no cycle completed for
- * too long (`stale`); `RATE_LIMITED` the site the direction reads is paused by a rate limit; `INITIAL` no cycle completed
+ * direction not polled by the rule, a connection not assigned); `PAUSED` held by the maintenance pause or a maintenance
+ * window; `OUTSIDE_SCHEDULE` outside the rule's operating hours; `FAILED` the last cycle failed and kept its checkpoint;
+ * `OVERDUE` no cycle completed for too long (`stale`); `RATE_LIMITED` the site the direction reads is paused by a rate limit; `INITIAL` no cycle completed
  * yet; `CATCHING_UP` the last completed cycle was partial and the next one continues from its checkpoint; `CURRENT` the
  * last completed cycle read its whole window.
  */
@@ -1479,13 +1561,20 @@ export interface HealthReport {
   uptimeSeconds: number;
   problems: HealthProblem[];
   database: { ok: boolean; sizeBytes: number | null; walBytes: number | null };
-  queue: { pending: number; processing: number; failed: number; oldestDueAgeSeconds: number | null };
+  /**
+   * `oldestDueAgeSeconds`: the longest a due PENDING job has waited; while only some rules are held for maintenance their
+   * jobs do not count. `overdueSeconds`: the longest wait among the jobs that nothing holds and that have waited too long,
+   * also since the end of their rule's last maintenance; null when none has.
+   */
+  queue: { pending: number; processing: number; failed: number; oldestDueAgeSeconds: number | null; overdueSeconds: number | null };
   /** Connections held back by a provider rate limit, same-site siblings included; [] when none. */
   rateLimits: RateLimitedConnection[];
   polling: HealthPollingRow[];
   backups: { supported: boolean; enabled: boolean; lastBackupAt: string | null; lastError: string | null; overdue: boolean };
-  /** The maintenance pause; while paused, polling staleness and waiting queue jobs are not reported as problems. */
+  /** The manual maintenance pause; while paused, polling staleness and waiting queue jobs are not reported as problems. */
   maintenance: MaintenanceState;
+  /** The maintenance windows in effect now (never an upcoming one); the rules they hold are treated like under the pause. */
+  maintenanceWindows: MaintenanceWindow[];
   /** Inbox item counts; set only by GET /api/health/details, null when they could not be computed. */
   inbox?: InboxSummary | null;
   /** The debug trace store; information only, a disabled store is not a problem. Absent when the server has none. */

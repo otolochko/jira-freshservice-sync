@@ -178,7 +178,8 @@ export function integrationsPart(api: ApiClient) {
         const res = await api.request('/api/integrations/' + id + '/resync', { method: 'POST' });
         const data = await res.json();
         if (!res.ok) throw new Error(data.error || 'Resync failed');
-        this.notify(`Resync queued: ${data.queued} linked records` + (data.alreadyQueued > 0 ? ` (${data.alreadyQueued} already queued)` : ''), 'success');
+        this.notify(`Resync queued: ${data.queued} linked records` + (data.alreadyQueued > 0 ? ` (${data.alreadyQueued} already queued)` : '')
+          + (data.maintenance ? '. ' + this.heldNote(data.maintenance) : ''), data.maintenance ? 'info' : 'success');
         await this.fetchStats();
       } catch (e) {
         this.notify((e as Error).message, 'error');
@@ -188,6 +189,8 @@ export function integrationsPart(api: ApiClient) {
     /** Why Poll Now is not offered for the rule (the button's title), '' when it is. The server checks the same and more. */
     pollNowBlocked(item: IntegrationRule): string {
       if (this.maintenancePaused) return 'Sync is paused for maintenance; resume it to poll';
+      const held = this.ruleWindows(item.id);
+      if (held.length) return held.map(window => this.windowBlockText(window)).join('; ');
       if (!item.enabled) return 'The rule is disabled; enable it to poll';
       if (!item.jiraConnectionId || !item.freshConnectionId) return 'Assign a Jira connection and a Freshworks connection (Edit) to poll';
       return '';
@@ -243,7 +246,7 @@ export function integrationsPart(api: ApiClient) {
       const errors = active ? rows.filter(p => p.lastError).map(p => this.directionLabel(p.direction) + ': ' + p.lastError) : [];
       let next = '—';
       if (health && active) {
-        if (this.maintenancePaused) next = 'paused';
+        if (this.ruleHeld(item.id)) next = 'paused';
         else {
           const runs = directions.map(direction => {
             const run = Date.parse(rows.find(p => p.direction === direction)?.nextRunAt ?? '') || 0;
@@ -297,8 +300,10 @@ export function integrationsPart(api: ApiClient) {
             : { jiraKey: key, ...integrationPart })
         });
         if (!res.ok) throw new Error((await res.json().catch(() => ({}))).error || 'Failed to enqueue manual sync');
+        const { maintenance } = await res.json().catch(() => ({}));
         this.$refs?.manualSyncDialog?.close();
-        this.notify('Manual sync job queued successfully!');
+        if (maintenance) this.notify('Manual sync job queued. ' + this.heldNote(maintenance), 'info');
+        else this.notify('Manual sync job queued successfully!');
         this.manualSyncKey = '';
         setTimeout(() => {
           void this.fetchLogs();

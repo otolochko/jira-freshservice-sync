@@ -9,8 +9,9 @@ import crypto from 'node:crypto';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { AppDatabase } from '../db/database.js';
 import { setMaintenancePaused } from '../db/maintenance.js';
-import { MAINTENANCE_START_ERROR } from '../services/migration/migrationEngine.js';
 import { addFreshConnection, addJiraConnection } from './helpers/connections.js';
+
+const MAINTENANCE_START_ERROR = 'Sync is paused for maintenance; resume it before starting a migration';
 
 /**
  * Starts the real server entry point as a child process. The child runs in an empty temp
@@ -590,6 +591,59 @@ test('the server wires the maintenance pause into polling and historical migrati
     });
     assert.equal(start.status, 409);
     assert.deepEqual(await start.json(), { error: MAINTENANCE_START_ERROR });
+  } finally {
+    await server.dispose();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('a stored maintenance window in effect for one connection holds only its rules in the real server, until /end', TIMEOUT, async () => {
+  const token = randomToken();
+  const auth = { authorization: `Bearer ${token}` };
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'sync-window-'));
+  const dbPath = path.join(dir, 'sync.db');
+  const db = new AppDatabase(dbPath);
+  // Reserved, never resolving hosts (RFC 2606): the free rule's polling and job fail there.
+  const now = new Date().toISOString();
+  for (const id of ['held', 'free']) {
+    db.saveIntegration({
+      id, name: `Rule ${id}`, enabled: true, direction: 'BIDIRECTIONAL', conflictResolution: 'LAST_WINS',
+      jiraProjectKey: 'P', jiraIssueType: 'Task', statusMappings: [], priorityMappings: [],
+      userSync: { autoMapByEmail: false, userMappings: [] }, fieldMappings: [], issueLinking: { syncRemoteLinks: false }, subtaskSync: { enabled: false },
+      syncComments: true, syncInternalNotes: true, syncAttachments: true, syncInlineImages: false,
+      jiraConnectionId: addJiraConnection(db, { id: `jira-${id}`, config: { baseUrl: `https://jira-${id}.invalid` } }),
+      freshConnectionId: addFreshConnection(db, { id: `fresh-${id}`, config: { domain: `fresh-${id}.invalid` } }),
+      createdAt: now, updatedAt: now
+    });
+  }
+  db.saveMaintenanceWindow({ id: 'window', connectionId: 'jira-held', startsAt: new Date(Date.now() - 60_000).toISOString(),
+    endsAt: new Date(Date.now() + 3_600_000).toISOString(), timezone: 'UTC', resumeMode: 'AUTO', reason: 'Upgrade' });
+  // The held job is the older one of the two, so an ungated worker would take it first.
+  for (const id of ['held', 'free']) db.pushQueueJob({ id: `job-${id}`, type: 'MANUAL_SYNC', payload: { integrationId: id, jiraKey: 'P-1' }, maxAttempts: 3 });
+  db.close();
+  const server = await ServerProcess.start({ MANAGEMENT_API_TOKEN: token, DB_PATH: dbPath });
+  try {
+    await server.waitUntilListening();
+    assert.match(server.output, /A maintenance window is in effect/);
+    assert.doesNotMatch(server.output, /Sync is paused for maintenance/);
+    const get = async <T>(url: string) => await (await fetch(server.url(url), { headers: auth })).json() as T;
+    const attempts = async (id: string) => (await get<{ job: { attempts: number } }>(`/api/queue/jobs/job-${id}`)).job.attempts;
+    const until = async (done: () => Promise<boolean>, what: string) => {
+      const deadline = Date.now() + 10_000;
+      while (!await done()) {
+        assert.ok(Date.now() < deadline, what);
+        await new Promise(resolve => setTimeout(resolve, 200));
+      }
+    };
+    await until(async () => await attempts('free') > 0, 'the worker claims the free rule\'s job');
+    await new Promise(resolve => setTimeout(resolve, 2500)); // the worker ticks every 2 s
+    assert.equal(await attempts('held'), 0);
+    const { states } = await get<{ states: Array<{ integrationId: string }> }>('/api/polling/status');
+    assert.deepEqual([...new Set(states.map(state => state.integrationId))], ['free']);
+
+    const ended = await fetch(server.url('/api/settings/maintenance/windows/window/end'), { method: 'POST', headers: auth });
+    assert.deepEqual(await ended.json(), { success: true, result: 'ENDED' });
+    await until(async () => await attempts('held') > 0, 'the worker claims the job after the window ended');
   } finally {
     await server.dispose();
     fs.rmSync(dir, { recursive: true, force: true });

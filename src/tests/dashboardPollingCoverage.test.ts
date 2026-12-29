@@ -263,12 +263,12 @@ test('Settings loads the health report it shows: entering the tab and Refresh re
   d.app.tab = 'settings';
   d.watchers.tab('settings', 'dashboard');
   await flush();
-  assert.deepEqual(d.requests, ['/api/health/details']);
+  assert.deepEqual(d.requests, ['/api/health/details', '/api/settings/maintenance/windows']);
 
   d.requests.length = 0;
   d.app.refreshCurrentPage();
   await flush();
-  assert.deepEqual(d.requests, ['/api/health/details']);
+  assert.deepEqual(d.requests, ['/api/health/details', '/api/settings/maintenance/windows']);
   assert.ok(!d.requests.includes('/api/polling/status'), 'the polling status route is left to API clients');
 });
 
