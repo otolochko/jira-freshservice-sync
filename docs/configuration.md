@@ -865,6 +865,7 @@ Two settings say what the rule does about deletions (JFSHD-114); how they work i
 - **Required statuses** (`400`): `freshStatus` unless the rule is `FRESH_TO_JIRA`, and `jiraStatus` unless it is `JIRA_TO_FRESH`, also for a disabled rule.
 - **`onCommentDelete`:** `IGNORE` (default) keeps the copy of a deleted comment or note. `MARK_DELETED` replaces its text with `[Original comment deleted]`. A Jira comment that is only hidden from the sync account keeps its copy.
 - **Linked-record checks:** a policy that could not run yet (the rule was off, the Jira project could not be browsed, the job failed) is tried again by the [linked-record checks](polling.md#linked-record-checks), so leave at least one of them on.
+- **Stopping a policy:** save the rule with `MARK_MISSING` to cancel the policies that still wait. Switching the rule off only holds them: they run after it is on again.
 
 The defaults are stored and returned as absent. In `POST /api/integrations` an omitted key keeps the stored value, and a `remoteDeleteClose` that is sent replaces the stored one as a whole; send the default to reset a setting. An export carries the settings. An imported rule arrives disabled, and enabling it runs the check of the statuses. Columns: `on_remote_delete`, `remote_delete_close` (JSON), `on_comment_delete`.
 

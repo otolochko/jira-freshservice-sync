@@ -17,8 +17,8 @@ function fixture(t: TestContext, over: Record<string, unknown> = {}) {
     fieldMappings: [], syncComments: true, syncInternalNotes: true, syncInlineImages: false, onCommentDelete: 'MARK_DELETED', ...over };
   Object.assign(rule, saveConnectedIntegration(db, rule));
   db.saveSyncLink({ id: 'pair', integrationId: 'i', jiraIssueId: '1', jiraIssueKey: 'P-1', freshTicketId: 1 } as any);
-  /** `deletions`: the comment deletions in the history of the issue. `hidden`: comments the sync account may not see. */
-  const state = { comments: [] as any[], conversations: [] as any[], hiddenFromList: new Set<string>(), hidden: new Set<string>(), deletions: 0, jiraError: null as any, freshError: null as any };
+  /** `deletions`: the comment deletions in the history of the issue, `oldDeletions` the ones of 2020. `hidden`: comments the sync account may not see. */
+  const state = { comments: [] as any[], conversations: [] as any[], hiddenFromList: new Set<string>(), hidden: new Set<string>(), deletions: 0, oldDeletions: 0, jiraError: null as any, freshError: null as any };
   /** Every accepted remote write, in order. */
   const writes: any[] = [];
   const listed = (items: any[]) => items.filter(item => !state.hiddenFromList.has(String(item.id)) && !state.hidden.has(String(item.id)));
@@ -27,7 +27,7 @@ function fixture(t: TestContext, over: Record<string, unknown> = {}) {
   const jira: any = {
     getComments: async () => structuredClone(listed(state.comments)),
     getComment: async (_key: string, id: string) => { if (state.jiraError) throw state.jiraError; return structuredClone(state.comments.find(item => item.id === id && !state.hidden.has(id)) ?? null); },
-    countDeletedComments: async () => state.deletions,
+    countDeletedComments: async (_key: string, since: Date) => state.deletions + (since.getTime() < Date.parse('2021-01-01') ? state.oldDeletions : 0),
     addComment: async (_key: string, body: any, internal: boolean) => {
       const made = { id: `j${++seq}`, body, author: { accountId: 'jira-bot' }, properties: [{ key: 'sd.public.comment', value: { internal } }] };
       state.comments.push(made); writes.push({ add: made.id }); return made;
@@ -192,6 +192,19 @@ test('a comment the account may no longer see keeps its copy, with one entry; a 
   f.state.hidden.add('1');
   await f.toFresh();
   assert.equal(f.writes.length, 1);
+});
+
+test('a deletion from before the pair had comments does not stand for a hidden one, on either side of the copy', async t => {
+  const f = fixture(t);
+  const { comment } = await copied(f, true);
+  f.state.oldDeletions = 5;
+  f.state.hidden.add('10'); f.state.hidden.add(comment);
+  f.deleteNote(20);
+  await f.toFresh(); await f.toJira(); await f.toFresh();
+  assert.equal(f.writes.length, 0);
+  f.state.hidden.clear();
+  await f.toFresh(); await f.toJira();
+  assert.deepEqual(f.writes.map(write => write.jira), [comment], 'only the copy of the deleted note');
 });
 
 test('a row from before the upgrade is marked only when the copy carries our marker of that comment', async t => {

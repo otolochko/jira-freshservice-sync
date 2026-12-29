@@ -1954,10 +1954,22 @@ export class AppDatabase {
       const existed = this.integrationExists(rule.id);
       this.dropIgnoredRecordsOfMovedConnections(rule);
       this.dropWorkOfMovedConnections(rule);
+      this.dropWaitingDeletionPolicies(rule);
       this.upsertIntegration(rule);
       this.backfillLegacyConnectionIds(rule);
       return this.recordRevision(rule.id, revision?.kind ?? (existed ? 'UPDATE' : 'CREATE'), revision ?? { actor: 'system' });
     })();
+  }
+
+  /**
+   * When a rule goes back to only marking pairs, the deletion policies that still wait are cancelled: left PENDING, they
+   * would act on old deletions, without a new delay, once a policy is chosen again. A rule that is only switched off keeps them.
+   */
+  private dropWaitingDeletionPolicies(rule: IntegrationRule): void {
+    if (rule.onRemoteDelete && rule.onRemoteDelete !== 'MARK_MISSING') return;
+    if (!this.db.prepare('SELECT 1 FROM integrations WHERE id = ? AND on_remote_delete IS NOT NULL').get(rule.id)) return;
+    this.db.prepare(`UPDATE sync_links SET metadata = json_remove(metadata, '$.missingRemote.policy', '$.missingRemote.notBefore')
+      WHERE integration_id = ? AND CASE WHEN json_valid(metadata) THEN metadata ->> '$.missingRemote.policy' END IN ('PENDING', 'FOUND')`).run(rule.id);
   }
 
   /** The rule as a revision stores it. */
@@ -3240,6 +3252,12 @@ export class AppDatabase {
         OR (kind = 'COMMENT_INLINE_JIRA_TO_FRESH' AND @kind = 'COMMENT_JIRA_TO_FRESH' AND substr(source_id, 1, length(@id) + 1) = @id || ':'))`)
         .run({ link: syncLinkId, id: row.sourceId, kind: source === 'JIRA' ? 'COMMENT_JIRA_TO_FRESH' : 'COMMENT_FRESH_TO_JIRA' });
     })();
+  }
+
+  /** When the first comment of the pair was recorded; null without one. No recorded comment was deleted before. */
+  commentLedgerStart(syncLinkId: string): Date | null {
+    const { at } = this.db.prepare('SELECT MIN(created_at) AS at FROM synced_comments WHERE sync_link_id = ?').get(syncLinkId) as { at: string | null };
+    return at ? new Date(`${at.replace(' ', 'T')}Z`) : null;
   }
 
   /** How many deleted originals of `source` the ledger has already settled (`forgetDeletedComment`). */

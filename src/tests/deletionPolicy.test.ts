@@ -257,6 +257,40 @@ test('CLOSE_COUNTERPART with a note writes the note before the status', async t 
   assert.deepEqual(w.writes.map(write => write.fresh), ['note', 'update']);
 });
 
+test('a closed record that the note reopens is closed again, and nothing the automation did counts as an edit', async t => {
+  const both = { ...CLOSE, remoteDeleteClose: { ...CLOSE.remoteDeleteClose, addNote: true } };
+  await t.test('ticket', async t => {
+    const w = world(t, both);
+    await w.deleted('jira');
+    w.ticket.status = 4;
+    w.hooks.addNote = [act => { const made = act(); w.ticket.status = 2; w.ticket.responder_id = 42; return made; }];
+    await w.wait(DELAY + 1);
+    assert.deepEqual(w.writes.map(write => write.fresh), ['note', 'update']);
+    assert.equal(w.ticket.status, 5);
+    assert.equal(w.logs('%is already closed%').length, 0);
+    await w.quiet('fresh');
+  });
+  await t.test('issue', async t => {
+    const w = world(t, both);
+    await w.deleted('fresh');
+    w.issue.fields.status = { name: 'Done', statusCategory: { key: 'done' } };
+    w.hooks.addComment = [act => { const made = act(); w.issue.fields.status = { name: 'Open', statusCategory: { key: 'new' } }; return made; }];
+    await w.wait(DELAY + 1);
+    assert.deepEqual(w.writes.map(write => write.jira), ['comment', 'transition']);
+    assert.equal(w.issue.fields.status.name, 'Done');
+    await w.quiet('jira');
+  });
+  await t.test('a note that changes nothing leaves it closed', async t => {
+    const w = world(t, both);
+    await w.deleted('jira');
+    w.ticket.status = 4;
+    await w.wait(DELAY + 1);
+    assert.deepEqual(w.writes.map(write => write.fresh), ['note']);
+    assert.equal(w.logs('Freshworks #7 is already closed%').length, 1);
+    await w.quiet('fresh');
+  });
+});
+
 test('CLOSE_COUNTERPART leaves a record that is already closed, and its later poll does not reach the deleted one', async t => {
   await t.test('ticket Resolved', async t => {
     const w = world(t, CLOSE);
@@ -551,6 +585,68 @@ test('a rule switched off meanwhile keeps the policy pending; the first sweep af
   await w.sweep();
   assert.equal(w.writes.length, 1);
   assert.equal(w.mark()!.policy, 'DONE');
+});
+
+test('going back to only marking pairs cancels the policies that wait: chosen again, a policy leaves the old deletions alone', async t => {
+  const again = async (w: ReturnType<typeof world>) => {
+    assert.ok(w.mark());
+    assert.deepEqual([w.mark()!.policy, w.mark()!.notBefore], [undefined, undefined]);
+    await w.sweep();
+    w.save(CLOSE);
+    await w.wait(DELAY + 1); await w.sweep(); await w.sweep();
+    assert.equal(w.writes.length, 0);
+    // Only a job that meets the 404 again starts it, with its own delay.
+    assert.equal(await w.fromJira(), 'FAILED');
+    await w.wait(DELAY - 1);
+    assert.equal(w.writes.length, 0);
+    await w.wait(2);
+    assert.equal(w.writes.length, 1);
+  };
+  for (const enabled of [true, false]) {
+    await t.test(enabled ? 'waiting' : 'waiting, and switched off in the same save', async t => {
+      const w = world(t, CLOSE);
+      await w.deleted('jira');
+      w.save({ onRemoteDelete: 'MARK_MISSING', remoteDeleteClose: undefined, enabled });
+      if (!enabled) { assert.equal(w.mark()!.policy, undefined); w.save({ enabled: true }); }
+      await again(w);
+    });
+  }
+  await t.test('watched after a false 404', async t => {
+    const w = world(t, CLOSE);
+    await w.pair();
+    w.hooks.getConversations = [() => { throw httpError(404); }];
+    await w.fromFresh();
+    await w.wait(DELAY + 1);
+    assert.equal(w.mark()!.policy, 'FOUND');
+    w.save({ onRemoteDelete: undefined, remoteDeleteClose: undefined });
+    w.state.jiraGone = true;
+    await again(w);
+  });
+  for (const gone of [true, false]) {
+    await t.test(`saved while the job reads the records (${gone ? 'one missing' : 'both there'})`, async t => {
+      const w = world(t, CLOSE);
+      await w.pair();
+      w.hooks.getConversations = [() => { throw httpError(404); }];
+      await w.fromFresh();
+      await w.wait(DELAY + 1);
+      w.state.jiraGone = gone;
+      w.hooks.getTicket = [act => { w.save({ onRemoteDelete: undefined, remoteDeleteClose: undefined }); return act(); }];
+      await w.sweep();
+      w.state.jiraGone = true;
+      await again(w);
+    });
+  }
+  await t.test('a policy that ran stays done', async t => {
+    const w = world(t, NOTE);
+    await w.deleted('jira');
+    await w.wait(DELAY + 1);
+    w.save({ onRemoteDelete: undefined });
+    w.save(NOTE);
+    assert.equal(await w.fromJira(), 'FAILED');
+    await w.wait(DELAY + 1);
+    assert.equal(w.deletionJobs().length, 1, 'it does not start again');
+    assert.equal(w.writes.length, 1);
+  });
 });
 
 test('a rule switched off or changed while the records are read is applied as it is then', async t => {

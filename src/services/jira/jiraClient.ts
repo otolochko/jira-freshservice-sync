@@ -673,15 +673,16 @@ export class JiraClient {
   }
 
   /**
-   * How many comments were deleted from the issue, from its history: Jira records each deletion as a change of the field
+   * How many comments were deleted from the issue since `since`, by its history: Jira records each deletion as a change of the field
    * `comment` to nothing, and nothing when one is created, edited or hidden (creation and edit checked live 2026-12-29).
    */
-  async countDeletedComments(issueIdOrKey: string): Promise<number> {
+  async countDeletedComments(issueIdOrKey: string, since: Date): Promise<number> {
     let deleted = 0;
     for (let startAt = 0; ;) {
       const { data } = await this.client.get(`/rest/api/3/issue/${encodeURIComponent(issueIdOrKey)}/changelog`, { params: { startAt, maxResults: 100 } });
       if (!Array.isArray(data?.values)) throw new Error('Invalid Jira changelog response');
       for (const history of data.values) {
+        if (!(Date.parse(history.created) >= since.getTime())) continue;
         // hasOwn: every object has an inherited `toString`.
         for (const item of history.items ?? []) if (item.fieldId === 'comment' && !(Object.hasOwn(item, 'toString') && item.toString)) deleted++;
       }

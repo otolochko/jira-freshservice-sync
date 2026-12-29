@@ -376,7 +376,7 @@ export async function syncJiraCommentsToFresh(
     findDeleted: async ids => {
       // Jira answers 404 for a comment the account may not see, too; only the history of the issue tells a deletion. One that
       // was settled before counts no more, and with fewer deletions than comments left nobody knows which one is hidden.
-      const deletions = await jiraClient.countDeletedComments(jiraKey) - db.countForgottenComments(syncLinkId, 'JIRA');
+      const deletions = await unsettledJiraDeletions(db, jiraClient, jiraKey, syncLinkId);
       if (deletions <= 0) return { deleted: [], unclear: ids };
       const gone: string[] = [];
       for (const id of ids) if (await jiraClient.getComment(jiraKey, id) === null) gone.push(id);
@@ -492,12 +492,20 @@ export async function syncFreshConversationsToJira(
       return { deleted: ids.filter(id => !again.has(id)), unclear: [] };
     },
     copyText: async id => { const comment = await jiraClient.getComment(jiraKey, id); return comment ? adfToText(comment.body) : undefined; },
-    copyDeleted: async () => await jiraClient.countDeletedComments(jiraKey) > db.countForgottenComments(syncLinkId, 'JIRA'),
+    copyDeleted: async () => await unsettledJiraDeletions(db, jiraClient, jiraKey, syncLinkId) > 0,
     replace: (id, marker) => jiraClient.updateComment(jiraKey, id, textToAdf(marker === null ? DELETED_COMMENT_TEXT : `${DELETED_COMMENT_TEXT}\n\n${marker}`))
   });
   pass?.end({ serviceAgentId: freshConfig?.serviceAgentId ? 'configured' : 'not configured' },
     freshConfig?.serviceAgentId ? undefined : 'no service agent id is configured: own copies are recognised only by their markers (the usual cause of a copy-back)');
   throwSideEffectFailures(failures);
+}
+
+/**
+ * How many comments were deleted from the Jira issue that the ledger of the pair has not settled. Only since its first
+ * comment was recorded: an older deletion is none of a recorded comment, and would stand for one that is only hidden.
+ */
+async function unsettledJiraDeletions(db: AppDatabase, jiraClient: JiraClient, jiraKey: string, syncLinkId: string): Promise<number> {
+  return await jiraClient.countDeletedComments(jiraKey, db.commentLedgerStart(syncLinkId) ?? new Date(0)) - db.countForgottenComments(syncLinkId, 'JIRA');
 }
 
 /**

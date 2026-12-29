@@ -161,20 +161,23 @@ test('one comment and the right to browse a project: a 404 is an answer, every o
   }
 });
 
-test('deleted comments are counted over every page of the issue history; edits and other changes are not', async () => {
+test('deleted comments are counted over every page of the issue history; edits, other changes and older deletions are not', async () => {
   const jira = client();
   const item = (fieldId: string, toString?: string | null) => ({ field: fieldId, fieldId, from: null, fromString: 'text', to: null, ...(toString === undefined ? {} : { toString }) });
-  const pages = [[{ items: [item('comment', null), item('status', null)] }, { items: [item('comment')] }], [{ items: [item('comment', 'still there')] }, {}, { items: [item('comment', null)] }]];
+  // Jira writes the offset without a colon.
+  const at = (time: string, ...items: unknown[]) => ({ created: `2026-12-29T${time}.120+0100`, items });
+  const pages = [[at('10:59:59', item('comment', null)), at('11:00:00', item('comment', null), item('status', null)), at('11:00:01', item('comment'))],
+    [at('11:00:02', item('comment', 'still there')), { created: '2026-12-29T11:00:03.000+0100' }, at('11:00:04', item('comment', null))]];
   const offsets: number[] = [];
   (jira as any).client = { get: async (url: string, options: any) => {
     assert.equal(url, '/rest/api/3/issue/P-1/changelog');
     offsets.push(options.params.startAt);
     return { data: { values: pages[offsets.length - 1], isLast: offsets.length === pages.length } };
   } };
-  assert.equal(await jira.countDeletedComments('P-1'), 3);
-  assert.deepEqual(offsets, [0, 2]);
+  assert.equal(await jira.countDeletedComments('P-1', new Date('2026-12-29T10:00:00.000Z')), 3);
+  assert.deepEqual(offsets, [0, 3]);
   (jira as any).client = { get: async () => ({ data: {} }) };
-  await assert.rejects(jira.countDeletedComments('P-1'), /Invalid Jira changelog response/);
+  await assert.rejects(jira.countDeletedComments('P-1', new Date(0)), /Invalid Jira changelog response/);
 });
 
 test('creation status history checks all pages before accepting an unchanged status', async () => {

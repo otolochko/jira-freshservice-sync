@@ -5226,7 +5226,10 @@ docs/database.md (the trace file); behaviour: docs/sync-engine.md (Debug traces)
   false 404 would never be noticed. A record missing then gets its own delay (`PENDING`), not an action at once.
 - **Rule:** the policy runs once per mark. `missingRemote.policy` is `PENDING` from the 404 and `DONE` after the policy ran
   or decided not to; a cleared mark takes it away. A pair marked without a policy has none, so choosing a policy never acts
-  on old deletions by itself; the next job that meets the 404 (a push, for example) starts it. The job's own 404 does not
+  on old deletions by itself; the next job that meets the 404 (a push, for example) starts it. For the same reason a
+  save that takes the rule back to `MARK_MISSING` cancels what is still `PENDING` or `FOUND`
+  (`dropWaitingDeletionPolicies`): an operator does that to stop the closing, and a policy chosen months later would act on
+  those pairs at once. A rule that is only switched off keeps them. The job's own 404 does not
   queue it again (that would repeat every 15 minutes); the linked sweep queues what is still `PENDING`.
 - **Rule:** the policy follows the sync direction, like any other change: a deleted record acts only on a side the rule
   writes to from there.
@@ -5236,6 +5239,8 @@ docs/database.md (the trace file); behaviour: docs/sync-engine.md (Debug traces)
   read the deleted record (`LAST_WINS`), fail and alert, so the checksum is set when nothing else differs from the baseline.
   When something does, it is an edit that never reached the deleted record: a baseline that took it in would lose it if that
   record comes back.
+- **Rule:** after the note the survivor is read again before its status is judged. A note can reopen a closed ticket through a
+  helpdesk automation; judged by the read from before, it would be logged as already closed and stay open.
 - **Rule:** the note goes through `deliverSideEffect`, before the status, and its reservation is completed only when the
   policy is `DONE`: a rule without technical signatures has no marker to find it by. A reservation without an answer and
   without a note to find does not hold the policy up: it is logged as maybe missing, never posted again. A cleared mark
@@ -5246,7 +5251,9 @@ docs/database.md (the trace file); behaviour: docs/sync-engine.md (Debug traces)
 - **Rule:** a Jira 404 alone is no deletion of a comment. An account that lost a role sees every comment restricted to it
   disappear, on every issue. `countDeletedComments` reads the deletions from the issue's history, where a hidden comment
   leaves nothing; minus the ones already settled (`countForgottenComments`) there must be one for each missing comment, or
-  none is marked. The history holds the old text as wiki markup, so an entry cannot be tied to one comment.
+  none is marked. Only deletions since the first comment of the pair was recorded count (`commentLedgerStart`). The start is
+  one per pair, like the settled count: with a start per comment the subtraction would take away deletions that were not
+  counted. The history holds the old text as wiki markup, so an entry cannot be tied to one comment.
 - **Rule:** only a copy is ever written. The two ids of a row look alike when the *copy* was deleted, and writing the wrong
   side would overwrite a person's comment. `synced_comments.source` names the side the comment was written on; a row from
   before that column needs our comment marker of the deleted original in the copy, read before the write: a copy missing from
@@ -5262,8 +5269,9 @@ docs/database.md (the trace file); behaviour: docs/sync-engine.md (Debug traces)
 - **Known remainders:**
   - An issue hidden by issue security, or moved to a project the account cannot browse, counts as deleted while the old
     project can be browsed. The note says "was deleted, or the sync account can no longer see it".
-  - On an issue where another comment was deleted that the ledger does not count (a copy of ours, one never copied, one of a
-    visibility the rule no longer syncs, or one whose row is `UNKNOWN`), a hidden comment can still be taken for deleted. It is copied again when it becomes visible.
+  - On an issue where, after the pair's first recorded comment, another comment was deleted that the ledger does not count (a
+    copy of ours, one never copied, one of a visibility the rule no longer syncs, or one whose row is `UNKNOWN`), a hidden
+    comment can still be taken for deleted. It is copied again when it becomes visible.
   - On such an issue a hidden copy can likewise be taken for deleted; it then keeps the text of the deleted note. So can one
     when a copied Jira comment was deleted in the same time and the Jira → Freshworks pass has not settled that one yet.
   - A rule with both linked-record checks off has no sweep, so a policy left `PENDING` waits for the next 404 of the pair.
@@ -5273,14 +5281,18 @@ docs/database.md (the trace file); behaviour: docs/sync-engine.md (Debug traces)
   - A restored record neither gets the status of the closed one nor reopens it.
   - An edit of the survivor after the policy ran still tries to reach the deleted record and fails (§14). Unlink the pair (§17).
   - When the close was accepted but its answer (or the read after it) was lost, the retry finds the record closed and cannot
-    tell the other fields the close changed from an edit: the next poll of the survivor can fail and alert, and they are sent
-    if the record comes back. An edit made between the two reads of a close is taken for a change of the close.
+    tell the other fields the close or the note's automations changed from an edit: the next poll of the survivor can fail
+    and alert, and they are sent if the record comes back. An edit made between the two reads of a close is taken for a
+    change of the close.
+  - An automation that reopens the survivor only after it was read again (they run in the background) leaves it open, and the
+    next poll tries to send that status to the deleted record. The policy does not run twice.
   - A transition path that fails part way with an error other than "no transition" leaves the reached status outside the
     baseline until the retry, so one poll of the issue in between can fail.
 - **Check:** `src/tests/deletionPolicy.test.ts` (each policy both ways and its quiet polls, the second look, wrong 404s, lost
-  project, direction, rule off or changed, schedule, lost answers, undelivered edits, new deletion after a restore) and `src/tests/commentDeletion.test.ts`
-  (both directions, deleted copies, hidden comments, paging, visibility, rows without a source). Seen on a live Jira Cloud (2026-12-29): 404
-  for a deleted issue by key and by id, for its comments, for a deleted comment and for `mypermissions` of an unknown project;
-  deleting a comment moves the issue's `updated` and adds one `comment` entry to its history, also for an internal or a
-  restricted one; creating or editing one adds none. The Freshworks side (trash answers `deleted: true`, writes to it 405) is from
-  the official documentation only.
+  project, direction, rule off or changed, policy taken back, a note that reopens, schedule, lost answers, undelivered edits,
+  new deletion after a restore) and `src/tests/commentDeletion.test.ts` (both directions, deleted copies, hidden comments,
+  paging, visibility, rows without a source). Seen on a live Jira Cloud (2026-12-29): 404 for a deleted issue by key and by
+  id, for its comments, for a deleted comment and for `mypermissions` of an unknown project; deleting a comment moves the
+  issue's `updated` and adds one `comment` entry to its history, also for an internal or a restricted one; creating or
+  editing one adds none. The Freshworks side (trash answers `deleted: true`, writes to it 405) is from the official
+  documentation only.
