@@ -149,7 +149,7 @@ function choiceTexts(choices: unknown, into = new Set<string>()): Set<string> {
  */
 const TICKET_ATTRIBUTES = new Set(['id', 'name', 'phone', 'subject', 'title', 'description', 'description_text', 'structured_description', 'deleted', 'spam',
   'is_escalated', 'escalated', 'fr_escalated', 'nr_escalated', 'due_by', 'fr_due_by', 'nr_due_by', 'created_at', 'updated_at', 'cc_emails', 'fwd_emails', 'reply_cc_emails',
-  'ticket_cc_emails', 'to_emails', 'support_email', 'email_config_id', 'requested_for_id', 'requester', 'company', 'stats', 'conversations', 'attachments',
+  'ticket_cc_emails', 'to_emails', 'support_email', 'email_config_id', 'requested_for_id', 'requester', 'company', 'stats', 'attachments',
   'facebook_id', 'twitter_id', 'unique_external_id', 'association_type', 'associated_tickets_count', 'associated_tickets_list', 'form_id', 'internal_agent_id',
   'internal_group_id', 'sla_policy_id', 'applied_business_hours', 'created_within_business_hours', 'resolution_notes_html', 'planned_start_date',
   'planned_end_date', 'planned_effort', 'approval_status', 'approval_status_name', 'tasks_dependency_type', 'sentiment_score', 'initial_sentiment_score']);
@@ -365,7 +365,8 @@ class RuleSettings {
     const { kind, key } = classifyFreshField(field!);
     if (kind === 'standard') return;
     // With `custom_fields.` too: a read falls back to the ticket's own attribute (locateFieldValue).
-    if (!TICKET_ATTRIBUTES.has(lower(key)) && !key.includes('.')) this.freshFields.push({ value: key, setting, stage });
+    // A ticket is read without its conversations (JFSHD-197), so a path into them holds nothing either.
+    if ((!TICKET_ATTRIBUTES.has(lower(key)) && !key.includes('.')) || lower(key).startsWith('conversations.')) this.freshFields.push({ value: key, setting, stage });
   }
 }
 

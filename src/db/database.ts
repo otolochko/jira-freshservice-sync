@@ -116,7 +116,7 @@ export interface EnqueuedPollingEntity {
  * What a metadata check of a rule (`integrations i`) is made for: the version of the check itself (raise the leading
  * number when the check compares something else), the rule version and both connections as they were last saved.
  */
-const METADATA_BASIS_SQL = `('1|' || COALESCE((SELECT MAX(r.version) FROM integration_revisions r WHERE r.integration_id = i.id), 0)
+const METADATA_BASIS_SQL = `('2|' || COALESCE((SELECT MAX(r.version) FROM integration_revisions r WHERE r.integration_id = i.id), 0)
   || '|' || COALESCE((SELECT x.id || ' ' || x.updated_at FROM connections x WHERE x.id = i.jira_connection_id), '')
   || '|' || COALESCE((SELECT x.id || ' ' || x.updated_at FROM connections x WHERE x.id = i.fresh_connection_id), ''))`;
 

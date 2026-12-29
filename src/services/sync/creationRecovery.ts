@@ -56,7 +56,8 @@ export class CreationScanIncompleteError extends Error {
  * request) stops the scan after `maxPages` listing pages or at `deadline` (epoch ms, checked before each provider call)
  * with a CreationScanIncompleteError, returns at its first match, and lists Freshdesk by creation time (a ticket deleted or moved to spam on a page
  * already read still shifts the next one up unseen); without bounds the scan allows 100 pages in the polling order.
- * On Freshservice it reads the workspace `workspaceId`, or the primary one without it.
+ * On Freshservice it reads the workspace `workspaceId`, or the primary one without it. The descriptions come with the
+ * listing; a ticket listed without one is read by itself, because it proves nothing about the marker.
  */
 export async function findFreshCreationMarker(client: Pick<FreshClient, 'getUpdatedTickets' | 'getTicket'>, marker: string, createdAt: string,
   bounds?: { maxPages?: number; deadline?: number; now?: () => number }, workspaceId?: number): Promise<FreshTicket[]> {
@@ -85,7 +86,7 @@ export async function findFreshCreationMarker(client: Pick<FreshClient, 'getUpda
     checkDeadline();
     // A bounded (operator) scan lists Freshdesk by creation time, so a ticket updated meanwhile keeps its place and
     // cannot push an unread one onto a page already read; the default scan keeps the polling order.
-    const tickets = await client.getUpdatedTickets(since, page, { ...(bounds ? { orderBy: 'created_at' as const } : {}), workspaceId });
+    const tickets = await client.getUpdatedTickets(since, page, { ...(bounds ? { orderBy: 'created_at' as const } : {}), workspaceId, includeDescription: true });
     pages++;
     listed += tickets.length;
     let read = 0;

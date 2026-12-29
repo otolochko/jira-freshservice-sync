@@ -440,7 +440,7 @@ test('reject holds the source record lock through the marker search, so no sync 
     assert.equal((await f.app.inject(rejectRequest(rejectBody(toJira)))).statusCode, 200);
     assert.deepEqual(attempts, [{ acquired: false }, { acquired: false }]);
     // The operator scan lists by creation time, so an update during the scan does not move a ticket between pages.
-    assert.deepEqual(options, { orderBy: 'created_at', workspaceId: undefined });
+    assert.deepEqual(options, { orderBy: 'created_at', workspaceId: undefined, includeDescription: true });
     // Released afterwards.
     assert.deepEqual(await f.engine.withRecordLocks([`jira:${f.ids.jiraConnectionId}:P-1`, `fresh:${f.ids.freshConnectionId}:43`], async () => 'synced'),
       { acquired: true, value: 'synced' });
@@ -529,7 +529,7 @@ test('on Freshservice only a match counts: a scan without one is incomplete (one
     assert.equal(empty.statusCode, 409);
     assert.deepEqual(empty.json(), { searchIncomplete: true, error: 'The marker search could not be completed: '
       + 'Sync Hub reads one Freshservice workspace at a time, so a scan without a match is not proof that no ticket has the marker' });
-    assert.deepEqual(options, { orderBy: 'created_at', workspaceId: undefined });
+    assert.deepEqual(options, { orderBy: 'created_at', workspaceId: undefined, includeDescription: true });
     assertOpen(f, intent);
 
     f.clients.freshClient.getUpdatedTickets = async () => [{ id: 105, description: `<p>${intent.marker}</p>` }];
@@ -557,7 +557,7 @@ test('the marker scan of a reject lists the workspace of the rule, and a match t
     const match = await f.app.inject(rejectRequest(rejectBody(intent)));
     assert.equal(match.statusCode, 409);
     assert.deepEqual(match.json().found, [{ freshTicketId: 105 }]);
-    assert.deepEqual(options, { orderBy: 'created_at', workspaceId: 3 });
+    assert.deepEqual(options, { orderBy: 'created_at', workspaceId: 3, includeDescription: true });
     assertOpen(f, intent);
   } finally { await f.close(); }
 });

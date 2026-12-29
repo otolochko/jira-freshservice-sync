@@ -883,7 +883,7 @@ test('Jira migration on the offset fallback reads every page of a server that re
 const ALL_TICKETS = { page: 1, per_page: 100, updated_since: '1970-01-01T00:00:00Z' };
 /** The listing of the run itself, by update time. */
 const BY_UPDATE = { updated_since: '1970-01-01T00:00:00Z', page: 1, per_page: 100, order_type: 'asc', order_by: 'updated_at' };
-const ONE_TICKET = { include: 'conversations' };
+const ONE_TICKET = {};
 
 /**
  * A real database, sync engine and FreshClient on a Freshdesk connection (JFSHD-191): only the HTTP client of FreshClient

@@ -76,9 +76,9 @@ export function createSyncScenario(platform: FreshConfig['platform'], ticketType
       ticket = { ...stored(body), id: 42, type: platform === 'freshservice' ? 'Incident' : body.type, updated_at: '2026-01-01T00:00:01.000Z' };
       return readback();
     },
-    get: async (url: string, options: { params: { include: string } }) => {
+    get: async (url: string, options: { params: { include?: string } }) => {
       assert.equal(url, `/api/v2/tickets/${ticket.id}`);
-      assert.equal(options.params.include, platform === 'freshservice' ? 'conversations,tags' : 'conversations');
+      assert.equal(options.params.include, platform === 'freshservice' ? 'tags' : undefined);
       return readback();
     },
     put: async (url: string, body: Partial<FreshTicket>) => {
