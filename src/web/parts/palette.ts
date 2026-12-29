@@ -124,7 +124,7 @@ export function palettePart(api: ApiClient) {
     openPalette(): boolean {
       const dialog = this.$refs?.paletteDialog;
       if (!dialog || dialog.open || api.redirecting || this.loggingOut) return false;
-      if (this.wizardOpen || this.connectionModalOpen || this.fieldSettingsModalOpen || this.importModalOpen
+      if (this.wizardOpen || this.connectionModalOpen || this.fieldSettingsModalOpen || this.importModalOpen || this.csvLinkOpen
         || this.previewModalOpen || this.routingModalOpen || this.migrationDetailsModalOpen || this.$refs?.ruleHistoryDialog?.open || this.$refs?.metadataCheckDialog?.open || this.$refs?.diagnosticDialog?.open || this.$refs?.confirmDialog?.open
         || this.$refs?.manualSyncDialog?.open || this.$refs?.ruleFolderDialog?.open || this.$refs?.ruleOrganizeDialog?.open) return false;
       try { document.getElementById('health-popover')?.hidePopover(); } catch (_e) { /* the popover is not shown */ }

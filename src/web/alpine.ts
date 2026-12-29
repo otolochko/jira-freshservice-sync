@@ -9,6 +9,7 @@ export interface DashboardRefs {
   routingDialog: HTMLDialogElement;
   ruleHistoryDialog: HTMLDialogElement;
   metadataCheckDialog: HTMLDialogElement;
+  csvLinkDialog: HTMLDialogElement;
   diagnosticDialog: HTMLDialogElement;
   diagnosticPreview: HTMLTextAreaElement;
   paletteDialog: HTMLDialogElement;

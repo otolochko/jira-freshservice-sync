@@ -31,7 +31,7 @@ RUN npm run build:css && chmod -R a+rX ./public
 # data visibility report share with it (fieldMapping.ts, contentVisibility.ts), the status and priority rules its
 # mapping diagram shares with it (statusPriorityRules.ts), and the rule folder and tag
 # normalization the Sync rules page shares with it (ruleOrganization.ts), and the error category the diagnostic summary
-# shares with it (errorCategory.ts), and the CSV cell of the bulk rule preview's export (csv.ts). Each of them imports
+# shares with it (errorCategory.ts), and the CSV cell of the bulk rule preview's export and the CSV linking report (csv.ts). Each of them imports
 # only src/types.
 FROM deps AS web
 COPY scripts/build-web.mjs ./scripts/

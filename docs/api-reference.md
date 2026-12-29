@@ -118,6 +118,8 @@ The **Jira ⟷ Freshworks Sync Hub** exposes a RESTful management API and pollin
   - [GET /api/integrations/:id/links](#get-apiintegrationsidlinks)
   - [DELETE /api/integrations/:id/links/:linkId](#delete-apiintegrationsidlinkslinkid)
   - [POST /api/integrations/:id/links](#post-apiintegrationsidlinks)
+  - [POST /api/integrations/:id/links/bulk/check](#post-apiintegrationsidlinksbulkcheck)
+  - [POST /api/integrations/:id/links/bulk](#post-apiintegrationsidlinksbulk)
   - [POST /api/integrations/:id/links/:linkId/unlink](#post-apiintegrationsidlinkslinkidunlink)
   - [POST /api/integrations/:id/links/:linkId/resync](#post-apiintegrationsidlinkslinkidresync)
   - [GET /api/integrations/:id/ignored-records](#get-apiintegrationsidignored-records)
@@ -1424,8 +1426,8 @@ Pauses or resumes sync for maintenance. Rules keep their `enabled` flag. The sta
 
 - **Held:** polling starts no pass (a running direction stops at its next page without completing, so its checkpoint stays), the queue worker claims no job (waiting jobs use no attempt) and historical migrations wait before their next page or item. These background loops write nothing to Jira or Freshworks until the resume, except work that was already running when the pause started: a queue job finishes, and so does a migration item whose sync had begun (fields, comments, attachments, sub-tasks).
 - **Queued:** manual pushes, resyncs, retries, `POST /api/sync/manual`, creation-intent resolutions and rejections and the initial sync of a manual link are accepted; their jobs wait in the queue until the resume. A rejection's marker search still reads the target provider inside the request.
-- **Refused with 409:** `POST /api/migration/start` (a dry run is allowed), `POST /api/migration/resume/:id`, `POST /api/migration/retry-failed/:id`, Poll Now (`POST /api/integrations/:id/poll`) and a manual link with pairing artifacts (`POST /api/integrations/:id/links` with `pairingArtifacts` true, the default), whose ID fields, remote link and pairing comment and note would be written to Jira and Freshworks inside the request. A manual link with `pairingArtifacts: false` only reads both records and is accepted.
-- **Not held:** read-only requests (a settings check asked with `POST /api/integrations/:id/metadata-check`, connection tests, metadata including the Jira create screen, JQL tests, rule previews of saved rules and of drafts, routing checks, dry runs, the record reads of a manual link without artifacts or of retiring a pair) still call the providers.
+- **Refused with 409:** `POST /api/migration/start` (a dry run is allowed), `POST /api/migration/resume/:id`, `POST /api/migration/retry-failed/:id`, Poll Now (`POST /api/integrations/:id/poll`) and a manual link with pairing artifacts (`POST /api/integrations/:id/links` with `pairingArtifacts` true, the default), whose ID fields, remote link and pairing comment and note would be written to Jira and Freshworks inside the request. A manual link with `pairingArtifacts: false` only reads both records and is accepted, and so are the [bulk link](#post-apiintegrationsidlinksbulk) and its check, which write nothing to either provider.
+- **Not held:** read-only requests (a settings check asked with `POST /api/integrations/:id/metadata-check`, connection tests, metadata including the Jira create screen, JQL tests, rule previews of saved rules and of drafts, routing checks, dry runs, the record reads of a manual link without artifacts, of a bulk link and its check or of retiring a pair) still call the providers.
 
 - **Method**: `POST`
 - **Path**: `/api/settings/maintenance`
@@ -3749,13 +3751,13 @@ Downloads every trace that matches the filters as one text file.
 
 The admin audit log: who changed what through the management API or the dashboard, newest first. It is separate from the sync log above (`sync_logs`, the Activity logs): one row per administrative request, in `admin_audit_logs` ([Database](database.md#316-admin_audit_logs)), never purged by retention.
 
-**What is recorded.** Every authenticated mutation request (`POST`, `PUT`, `DELETE`) when it is answered, refused ones included: `outcome` is the HTTP status, so a `400` or `409` is listed next to the successes. A successful [login](#post-apilogin) and a [logout](#post-apilogout) that revoked a session are recorded too. Not recorded: `GET` requests, a failed login, requests the authentication hook refused (`401`, a cookie request without a same-origin `Origin` answered `403`, the `429` lockout), requests that match no route, and the read-only `POST` routes: `/api/connections/:id/test`, `/api/connections/:id/diagnostics`, `/api/notifications/test`, `/api/notifications/:id/test`, `/api/jira/jql/test`, `/api/integrations/auto-map`, `/api/integrations/:id/preview`, `/api/integrations/preview-draft`, `/api/integrations/preview-bulk/records`, `/api/integrations/preview-bulk`, `/api/integrations/routing-check`, `/api/integrations/apply/dry-run` and `/api/migration/dry-run`. One `onResponse` hook writes the row; a failure to write it is logged and never changes the response.
+**What is recorded.** Every authenticated mutation request (`POST`, `PUT`, `DELETE`) when it is answered, refused ones included: `outcome` is the HTTP status, so a `400` or `409` is listed next to the successes. A successful [login](#post-apilogin) and a [logout](#post-apilogout) that revoked a session are recorded too. Not recorded: `GET` requests, a failed login, requests the authentication hook refused (`401`, a cookie request without a same-origin `Origin` answered `403`, the `429` lockout), requests that match no route, and the read-only `POST` routes: `/api/connections/:id/test`, `/api/connections/:id/diagnostics`, `/api/notifications/test`, `/api/notifications/:id/test`, `/api/jira/jql/test`, `/api/integrations/auto-map`, `/api/integrations/:id/preview`, `/api/integrations/preview-draft`, `/api/integrations/preview-bulk/records`, `/api/integrations/preview-bulk`, `/api/integrations/routing-check`, `/api/integrations/:id/links/bulk/check`, `/api/integrations/apply/dry-run` and `/api/migration/dry-run`. One `onResponse` hook writes the row; a failure to write it is logged and never changes the response.
 
 **Actor.** `session:<first 8 hex characters of the session's token hash>` for a dashboard session (the hash SQLite stores, never any part of the cookie; one value per login), `management-token` for a bearer request (every bearer client shares the one token), or `insecure-local` (`ALLOW_INSECURE_LOCAL=true`). Rule [revisions](#get-apiintegrationsidrevisions) record the same string. `ipAddress` is the client address as the server saw it (`req.ip`, which follows `TRUST_PROXY`): informative, not proof.
 
-**Action and resource.** Each mutation route has a stable dotted action (the table `AUDITED_ROUTES` in [`src/services/http/adminAudit.ts`](../src/services/http/adminAudit.ts)): `session.login`, `session.logout`, `connection.create` / `.update` / `.delete`, `settings.notifications.update`, `settings.retention.update`, `settings.maintenance.update`, `settings.backup.update`, `backup.create`, `notification.create` / `.update` / `.delete` / `.discard`, `integration.save`, `integration.delete`, `integration.rollback`, `integration.import`, `integration.import_external`, `integration.apply`, `integration.organize`, `rule_folder.create` / `.rename` / `.delete`, `integration.resync`, `integration.poll`, `integration.metadata_check`, `creation_intent.resolve` / `.reject`, `link.create`, `link.unlink`, `link.resync`, `link.retire`, `link.reconcile`, `ignored_record.delete`, `migration.start` / `.pause` / `.resume` / `.retry_failed` / `.cancel` / `.delete` / `.clear`, `sync.manual`, `queue.retry`, `queue.retry_all`, `queue.dismiss`, `queue.dismiss_failed`. `resourceType` is `session`, `connection`, `settings`, `backup`, `notification`, `integration` (also for the link, creation-intent and ignored-record routes and a manual sync, with the rule's id), `rule_folder`, `migration` or `queue_job`. `resourceId` is the `:id` of the path; a create sets the id it generated (connection, notification, migration task, backup name, the rule of a save), an import or an apply sets none.
+**Action and resource.** Each mutation route has a stable dotted action (the table `AUDITED_ROUTES` in [`src/services/http/adminAudit.ts`](../src/services/http/adminAudit.ts)): `session.login`, `session.logout`, `connection.create` / `.update` / `.delete`, `settings.notifications.update`, `settings.retention.update`, `settings.maintenance.update`, `settings.backup.update`, `backup.create`, `notification.create` / `.update` / `.delete` / `.discard`, `integration.save`, `integration.delete`, `integration.rollback`, `integration.import`, `integration.import_external`, `integration.apply`, `integration.organize`, `rule_folder.create` / `.rename` / `.delete`, `integration.resync`, `integration.poll`, `integration.metadata_check`, `creation_intent.resolve` / `.reject`, `link.create`, `link.bulk_create`, `link.unlink`, `link.resync`, `link.retire`, `link.reconcile`, `ignored_record.delete`, `migration.start` / `.pause` / `.resume` / `.retry_failed` / `.cancel` / `.delete` / `.clear`, `sync.manual`, `queue.retry`, `queue.retry_all`, `queue.dismiss`, `queue.dismiss_failed`. `resourceType` is `session`, `connection`, `settings`, `backup`, `notification`, `integration` (also for the link, creation-intent and ignored-record routes and a manual sync, with the rule's id), `rule_folder`, `migration` or `queue_job`. `resourceId` is the `:id` of the path; a create sets the id it generated (connection, notification, migration task, backup name, the rule of a save), an import or an apply sets none.
 
-**Summary.** `summary` holds allowlisted details, never the request body and never a secret: the other path parameters (`linkId`, `recordId`, `version`), and per route for example a connection's `name`, `type`, `site` (Jira `baseUrl` or Freshworks `domain`) and `apiToken` / `apiKey` as `set`, `replaced` or `kept`; a notification's `name`, `channel`, `enabled`, `integrationIds`, `includeSystemAlerts` and `webhookUrl`, `apiKey`, `signingSecret` as `set`, `replaced`, `kept` or `cleared`, taken from what the write stored compared with the destination before (so a secret the channel ignores or drops is never `set` or `kept`, and a refused write reports none), also for the first destination written by `POST /api/settings/notifications`; a rule save's `name`, `revision` (the version it recorded), `kind` and `changed` (labels of the changed settings), or `unchanged: true` with the current version; a rule save's `organizationChanged` (`Folder`, `Rule tags`) when its `organization` field changed them; an organize request's `changed` (labels) or `unchanged: true`; a folder's `name`, `previousName` (rename) and `rulesMoved` (delete); a rollback's `restoredVersion`; an import's `count` and `integrationIds`; an apply's `count`, `create`, `update` and `unchanged`, with `integrationIds` (the rules it saved) or `refused` (the slugs of the rules it refused); the setting values of retention, maintenance and backup settings; a manual sync's `jobId`, `jiraKey` and `freshTicketId`; a link reconcile's `taskId` and `since` (the window start). A summary can carry details set before the handler refused the request. `null` when there are none.
+**Summary.** `summary` holds allowlisted details, never the request body and never a secret: the other path parameters (`linkId`, `recordId`, `version`), and per route for example a connection's `name`, `type`, `site` (Jira `baseUrl` or Freshworks `domain`) and `apiToken` / `apiKey` as `set`, `replaced` or `kept`; a notification's `name`, `channel`, `enabled`, `integrationIds`, `includeSystemAlerts` and `webhookUrl`, `apiKey`, `signingSecret` as `set`, `replaced`, `kept` or `cleared`, taken from what the write stored compared with the destination before (so a secret the channel ignores or drops is never `set` or `kept`, and a refused write reports none), also for the first destination written by `POST /api/settings/notifications`; a rule save's `name`, `revision` (the version it recorded), `kind` and `changed` (labels of the changed settings), or `unchanged: true` with the current version; a rule save's `organizationChanged` (`Folder`, `Rule tags`) when its `organization` field changed them; an organize request's `changed` (labels) or `unchanged: true`; a folder's `name`, `previousName` (rename) and `rulesMoved` (delete); a rollback's `restoredVersion`; an import's `count` and `integrationIds`; an apply's `count`, `create`, `update` and `unchanged`, with `integrationIds` (the rules it saved) or `refused` (the slugs of the rules it refused); the setting values of retention, maintenance and backup settings; a manual sync's `jobId`, `jiraKey` and `freshTicketId`; a bulk link's `pairs`, its row count per status and `unprocessed`; a link reconcile's `taskId` and `since` (the window start). A summary can carry details set before the handler refused the request. `null` when there are none.
 
 - **Method**: `GET`
 - **Path**: `/api/audit/admin`
@@ -4010,10 +4012,10 @@ Unknown keys are rejected with `400`.
 #### Processing
 
 1. The rule must exist and have both connections. A direction other than `NONE` needs an enabled rule whose direction allows it; `NONE` also works on a disabled rule.
-2. Both records are read (without a lock). The issue must belong to the rule's Jira project and, when the rule sets one, its issue type; a Jira sub-task cannot be a record of a pair. The Freshworks routing filters of the rule (ticket type, department, group, company, product, workspace) are not checked.
+2. Both records are read (without a lock). A Jira sub-task cannot be a record of a pair. An issue or a ticket that is already linked in the rule's connections answers "already linked" next, before the project and issue type check, so a linked issue that moved to another project is reported as linked. Then the issue must belong to the rule's Jira project and, when the rule sets one, its issue type. The Freshworks routing filters of the rule (ticket type, department, group, company, product, workspace) are not checked.
 3. Neither record may be linked already in its connection or in another connection to the same site (the Jira issue also by its issue id, so a moved issue is found), neither may have an open creation intent (also through such a connection; a same-type connection whose configuration cannot be read counts as such a connection, and through it a resolved creation intent naming either record refuses the link too, because that connection may be another site), and neither description may carry the `syncintent` marker of a stored creation intent from the other side, except the marker of a resolved creation of this very pair (its source record on this or a same-site connection, its result the other record), which the link re-homes.
 4. The comments, conversations and attachments of both records (ticket attachments and those of every conversation) are listed and recorded as already seen, so the first sync does not copy them. With sub-task sync enabled, the Jira sub-tasks without a `synced_tasks` row (unless the sub-task direction or the rule direction is `FRESH_TO_JIRA`) and the Freshworks tasks (unless either is `JIRA_TO_FRESH`) are counted: a one-way rule never runs the other handler, so that side's children are never mirrored. When no side is mirrored, the tasks are not listed. A damaged mirror marker in a child's description counts as no marker.
-5. Under the record locks `jira:<connection>:<KEY>`, `fresh:<connection>:<ID>` and `link:<new id>` (all or none), one transaction repeats the decisive checks, inserts the link with both snapshots, checksums and mapping signatures, removes resolved and rejected creation intents of both records (on the rule's connections and every connection to the same site whose configuration can be read, so a record created through a sibling connection is re-homed here) and their ignored-record rows, records the seen items and writes a `LINK` audit entry (`triggerSource: MANUAL`, payload with the options, the seeded counts and `actor`: `session`, `bearer` or `insecure_local`). The artifacts and the initial sync job follow under the same locks. An artifact write into a field that a field mapping reads also moves that side's baseline, so it is not echoed; other artifact writes leave the checksums alone.
+5. Under the record locks `jira:<connection>:<KEY>`, `jiraid:<site>:<issue id>`, `fresh:<connection>:<ID>` and `link:<new id>` (all or none), the rule's revision and its two connections and their sites are compared with what they were before the records were read, and a difference refuses the link. Then one transaction repeats the decisive checks, inserts the link with both snapshots, checksums and mapping signatures, removes resolved and rejected creation intents of both records (on the rule's connections and every connection to the same site whose configuration can be read, so a record created through a sibling connection is re-homed here) and their ignored-record rows, records the seen items and writes a `LINK` audit entry (`triggerSource: MANUAL`, payload with the options, the seeded counts and `actor`: `session`, `bearer` or `insecure_local`). The artifacts and the initial sync job follow under the same locks. An artifact write into a field that a field mapping reads also moves that side's baseline, so it is not echoed; other artifact writes leave the checksums alone.
 
 With a direction, the job is a `RESYNC_LINK` job in the `MANUAL` queue tier whose payload carries `direction`; it runs the chosen handler with `MANUAL` and forced field sync, so trigger filters and the rule's enabled state and direction still apply when it runs. If the link already has a waiting resync job (a bulk resync started while the link was being written), that job is returned instead; it takes the chosen direction and moves to the `MANUAL` tier. Track it with [`GET /api/queue/jobs/:id`](#get-apiqueuejobsid) and [`GET /api/logs/runs?runId=`](#get-apilogsruns).
 
@@ -4031,7 +4033,7 @@ With a direction, the job is a `RESYNC_LINK` job in the `MANUAL` queue tier whos
   ```
   `artifacts` says whether the artifact steps ran. `jobId` is present only with a direction. A failed artifact step does not undo the link; it is listed in `warnings` (sanitized provider error).
 - **400**: invalid body; rule without both connections; a direction on a disabled rule or one the rule does not sync; a Jira sub-task; an issue from another project or of another issue type.
-- **404**: unknown integration; Jira issue or Freshworks ticket not found (including a deleted ticket or a response for another id).
+- **404**: unknown integration; Jira issue or Freshworks ticket not found (including a deleted ticket or a response for another id). For the issue the text is `Jira issue ITSM-104 not found, or hidden from the connection's account`, because Jira answers 404 for both.
 - **409** (nothing is written), `error` plus, where shown, extra top-level fields:
   - sync is [paused for maintenance](#post-apisettingsmaintenance) and `pairingArtifacts` is `true` (the default), checked after the body and the rule and before either record is read: `{ "error": "Sync is paused for maintenance; resume it, or link without pairing artifacts (they are written to Jira and Freshworks at once)" }`. With `pairingArtifacts: false` the link is accepted while paused (it writes nothing to either provider); its initial sync job waits in the queue until the resume;
   - already linked: `{ "error": "Jira issue ITSM-104 is already linked", "existingLinkId": "…" }` (or the Freshworks ticket);
@@ -4039,13 +4041,121 @@ With a direction, the job is a `RESYNC_LINK` job in the `MANUAL` queue tier whos
   - a creation intent: `{ "error": "…", "intent": { "direction", "sourceId" } }` for an open intent of either record, or a resolved intent of another source whose result is one of these records (resolve or reject it first);
   - a `syncintent` marker in either description;
   - sub-tasks: `{ "error": "Sub-task sync would mirror …", "subtasks": 2, "tasks": 1 }`; send the same request with `allowSubtaskMirroring: true` to continue;
-  - a record lock is busy or a job of either record is `PROCESSING` (retry shortly).
+  - a record lock is busy or a job of either record is `PROCESSING` (retry shortly, `busy: true`);
+  - the rule was saved, or one of its connections now points at another site, while the records were read: `{ "error": "The rule or one of its connections changed while the records were read; try again", "busy": true }`.
 - **502**: reading either record, or listing comments, conversations or tasks, failed for a reason other than 404. Nothing is written.
 
 ```bash
 curl -H "Authorization: Bearer $MANAGEMENT_API_TOKEN" -X POST http://localhost:3000/api/integrations/INTEGRATION_ID/links \
   -H "Content-Type: application/json" \
   -d '{ "jiraKey": "ITSM-104", "freshTicketId": 2048 }'
+```
+
+### POST /api/integrations/:id/links/bulk/check
+
+Checks up to 10 pairs of existing records against one rule, before a [bulk link](#post-apiintegrationsidlinksbulk) ([`bulkLink.ts`](../src/services/sync/bulkLink.ts)). Every pair goes through the reads and checks of the [single link](#post-apiintegrationsidlinks) with `initialDirection: NONE`, no pairing artifacts and no sub-task mirroring, and an ignored record is refused. Nothing is stored and nothing is written to Jira or Freshworks. The dashboard reads a CSV file of pairs in the browser and sends them here in order; the server keeps no run state.
+
+- **Method**: `POST`
+- **Path**: `/api/integrations/:id/links/bulk/check`
+- **Headers**: `Content-Type: application/json`
+
+The rule may be on or off, and the route works while sync is [paused for maintenance](#post-apisettingsmaintenance). It is one of the read-only `POST` routes, never audited.
+
+#### Request Body
+
+Unknown keys are rejected with `400`.
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `pairs` | array | Yes | 1 to 10 objects `{ "jiraKey", "freshTicketId" }`, checked at the same time. `jiraKey` is a Jira issue key (case-insensitive), `freshTicketId` a positive integer. Each issue key and each ticket may appear once. |
+
+```json
+{ "pairs": [{ "jiraKey": "ITSM-104", "freshTicketId": 2048 }, { "jiraKey": "ITSM-105", "freshTicketId": 2050 }] }
+```
+
+#### Responses
+
+- **200 OK**:
+  ```json
+  {
+    "basis": "3f5a…",
+    "rows": [
+      { "jiraKey": "ITSM-104", "freshTicketId": 2048, "status": "READY", "reason": "", "jiraIssueId": "10023", "jiraUrl": "https://acme.atlassian.net/browse/ITSM-104", "freshUrl": "https://acme.freshservice.com/helpdesk/tickets/2048" },
+      { "jiraKey": "ITSM-105", "freshTicketId": 2050, "status": "NOT_FOUND", "reason": "Freshworks ticket #2050 not found", "jiraIssueId": "10024", "jiraUrl": "…", "freshUrl": "…" }
+    ],
+    "stopped": null
+  }
+  ```
+  - `basis` is a hash of the rule's two connection ids and the sites they point at. The link request sends it back. Renaming the rule, switching it on or off or replacing a credential does not change it.
+  - `rows` holds one row per processed pair, with the pair as asked, `status`, `reason` (Sync Hub's own text, `""` when there is nothing to say; never provider text), `jiraIssueId` once it is known (two keys of one moved issue share it) and the links to both records.
+  - `stopped` is `null`, or says why the request ended early. A pair without a row was not processed.
+
+| `status` | Meaning |
+|---|---|
+| `READY` | Can be linked (check only). `reason` names the current key when the issue moved: `The issue is NEW-1 now`. |
+| `LINKED` | Linked by this request (link only). |
+| `ALREADY_LINKED` | This rule already links these two records with each other (`Linked as OLD-1` when the link knows the issue by another key). A pair found by its stored Jira key costs no provider request. |
+| `CONFLICT` | One of the records is linked with another one, by this or another rule or through another connection to the same site, or the two are linked with each other by another rule. |
+| `IGNORED` | One of the records is among the rule's ignored records. A bulk link never lifts it. |
+| `CREATING` | An unfinished or unresolved creation names one of the records, or a description carries its marker. A creation that was resolved to one of them but never linked, and whose marker is gone from the description, is found only by the link. |
+| `SUBTASKS` | Sub-task sync would mirror existing sub-tasks and tasks of the pair; link it with **Link existing pair**, which asks first. |
+| `OUT_OF_SCOPE` | The issue is a sub-task, or not of the rule's project and issue type. The reason names the rule's scope, not the issue's own project or type. |
+| `NOT_FOUND` | The issue or the ticket does not exist, the ticket is deleted, or Jira hides the issue from the account. |
+| `NO_ACCESS` | HTTP 403: the connection's account may not read the record. |
+| `BUSY` | A record is being synchronized, or the rule or one of its connections changed during the read. Ask again. |
+| `FAILED` | A read failed (the reason names the site and the HTTP status), or Sync Hub met an internal error. |
+
+`stopped` has two forms:
+
+- **With `pausedUntil`** (ISO 8601): a site is rate limited. `{ "reason": "The Jira site is rate limited until …; try again after that", "pausedUntil": "…" }`. A pause already in force ends the request before any read (`rows: []`); an HTTP 429 during the request pauses its site, as in the sync, and the pairs that met it have no row. Send them again after `pausedUntil`.
+- **Without `pausedUntil`**: an operator has to act first. A connection's credentials were rejected (HTTP 401, or Freshworks answered 403 for every pair read in the request and refuses `GET /api/v2/agents/me` as well), and the pairs concerned have no row; or every pair read in the request, at least two, was `FAILED` (`None of the last 2 pairs could be processed; …`).
+
+- **400**: invalid body (no pairs, more than 10, a repeated key or ticket, an unknown key); `Jira and Freshworks connections are required`.
+- **404**: `Integration not found`.
+- **409**: a connection of the rule cannot be read.
+
+```bash
+curl -H "Authorization: Bearer $MANAGEMENT_API_TOKEN" -X POST http://localhost:3000/api/integrations/INTEGRATION_ID/links/bulk/check \
+  -H "Content-Type: application/json" \
+  -d '{ "pairs": [{ "jiraKey": "ITSM-104", "freshTicketId": 2048 }] }'
+```
+
+### POST /api/integrations/:id/links/bulk
+
+Links up to 10 pairs that a [check](#post-apiintegrationsidlinksbulkcheck) reported `READY`. Each pair is read and checked again and stored as a [single link](#post-apiintegrationsidlinks) with `initialDirection: NONE` and `pairingArtifacts: false`: nothing is written to Jira or Freshworks, existing comments, notes and attachments are recorded as seen, and no sync job is queued. It works on a rule that is on or off, also while sync is [paused for maintenance](#post-apisettingsmaintenance).
+
+- **Method**: `POST`
+- **Path**: `/api/integrations/:id/links/bulk`
+- **Headers**: `Content-Type: application/json`
+
+#### Request Body
+
+Unknown keys are rejected with `400`.
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `pairs` | array | Yes | As for the [check](#post-apiintegrationsidlinksbulkcheck). |
+| `basis` | string | Yes | `basis` of the check the pairs were ready in. |
+
+```json
+{ "basis": "3f5a…", "pairs": [{ "jiraKey": "ITSM-104", "freshTicketId": 2048 }] }
+```
+
+#### Responses
+
+- **200 OK**: the shape of the check, with the [row statuses](#post-apiintegrationsidlinksbulkcheck) above and `LINKED` instead of `READY`. A pair that is refused or fails is its own row and does not affect the others. Pairs linked by the request stay linked when it ends early, and a repeated request reports them `ALREADY_LINKED`.
+  ```json
+  { "basis": "3f5a…", "rows": [{ "jiraKey": "ITSM-104", "freshTicketId": 2048, "status": "LINKED", "reason": "", "jiraIssueId": "10023", "jiraUrl": "…", "freshUrl": "…" }], "stopped": null }
+  ```
+- **400**, **404**: as for the check.
+- **409**: the rule's connections or their sites differ from `basis`, checked before any read: `{ "error": "The connections of this rule changed since the check; check the rows again", "changed": true }`; or a connection of the rule cannot be read.
+
+Each linked pair writes a `LINK` log entry as a single link does, with `source: "CSV"` in its details. The admin audit records one `link.bulk_create` entry per request with counts only: the number of pairs, the number of rows per status and `unprocessed`, never the pairs.
+
+```bash
+curl -H "Authorization: Bearer $MANAGEMENT_API_TOKEN" -X POST http://localhost:3000/api/integrations/INTEGRATION_ID/links/bulk \
+  -H "Content-Type: application/json" \
+  -d '{ "basis": "BASIS_FROM_THE_CHECK", "pairs": [{ "jiraKey": "ITSM-104", "freshTicketId": 2048 }] }'
 ```
 
 ### POST /api/integrations/:id/links/:linkId/unlink
@@ -4297,6 +4407,8 @@ curl -H "Authorization: Bearer $MANAGEMENT_API_TOKEN" -X POST http://localhost:3
 | `GET` | `/api/integrations/:id/links` | Look up a sync link by entity | Query: `jiraKey` or `freshTicketId` | `{ link }` |
 | `DELETE` | `/api/integrations/:id/links/:linkId` | Retire a link whose provider records are both gone | None | `{ success: true, removed: true, pendingJobsRemoved }` |
 | `POST` | `/api/integrations/:id/links` | Link an existing Jira issue with an existing Freshworks ticket (`201`; `409` with pairing artifacts while sync is paused for maintenance) | `{ jiraKey, freshTicketId, initialDirection?, pairingArtifacts?, allowSubtaskMirroring? }` | `{ link, seeded, artifacts, jobId?, warnings }` |
+| `POST` | `/api/integrations/:id/links/bulk/check` | Check 1 to 10 pairs before a bulk link, read-only | `{ pairs }` | `{ basis, rows, stopped }` |
+| `POST` | `/api/integrations/:id/links/bulk` | Link 1 to 10 checked pairs; no remote writes (`409` `changed` when the rule's connections differ from `basis`) | `{ basis, pairs }` | `{ basis, rows, stopped }` |
 | `POST` | `/api/integrations/:id/links/:linkId/unlink` | Unlink a live pair; no remote writes | `{ jiraKey, freshTicketId, suppressRediscovery }` | `{ success: true, removed: true, suppressRediscovery, ...counts }` |
 | `POST` | `/api/integrations/:id/links/:linkId/resync` | Queue a forced resync of one pair (`RESYNC_LINK`, `MANUAL` tier, `202`); a waiting job of the pair is returned | `{ direction? }` | `{ success: true, jobId, queued }` |
 | `GET` | `/api/integrations/:id/ignored-records` | List records excluded from re-creation by an unlink | None | `{ records: [...] }` |

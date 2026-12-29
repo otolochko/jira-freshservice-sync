@@ -2,7 +2,7 @@ import crypto from 'node:crypto';
 import { connectionSiteKey, type AppDatabase } from '../../db/database.js';
 import type { FreshClient } from '../freshservice/freshClient.js';
 import { adfToHtml, normalizeDescription, stripCreationMarkersHtml } from '../jira/adfHelper.js';
-import type { FieldMapping, FreshTicket, IntegrationRule, JiraSyncEvent, SyncLink } from '../../types/index.js';
+import type { FieldMapping, FreshTicket, IntegrationRule, JiraConfig, JiraSyncEvent, SyncLink } from '../../types/index.js';
 import { ScheduleDeferredError } from './scheduleHelper.js';
 import { stampRunRuleVersion } from '../../db/logRun.js';
 import { acquireRecordLocks, assertWithinSchedule, cleanupCreationMarker, RecordBusyError, reportDiagnostic, ruleMappingsForTrace, skipSameSiteRecord, traceDetail, traceFieldDifference, traceHandlerStart, traceJiraSource, traceLink, traceRunFailure, writeLinkArtifacts } from './handlerSteps.js';
@@ -48,14 +48,17 @@ export function findExistingLinkByJiraId(db: AppDatabase, jiraConnectionId: stri
       };
     }
   }
-  if (typeof db.getAllIntegrations === 'function' && typeof db.getSyncLinksByIntegration === 'function') {
-    for (const rule of db.getAllIntegrations()) {
-      if (rule.jiraConnectionId !== jiraConnectionId) continue;
-      const match = db.getSyncLinksByIntegration(rule.id).find(l => l.jiraIssueId === jiraIssueId);
-      if (match) return match;
-    }
-  }
   return null;
+}
+
+/**
+ * The lock of an unlinked Jira issue by its id on its site, held beside its `jira:` key. Moved to another project while
+ * its creation is in flight, the issue is read under a new key that another rule on this connection, another connection
+ * to the same site (§18) or a manual link could pair a second time. A configuration without a site address (the
+ * connections API never stores one) keeps the lock to its connection.
+ */
+export function issueIdLockKey(config: JiraConfig | null | undefined, jiraConnectionId: string, issueId: string): string {
+  return `jiraid:${config?.baseUrl ? connectionSiteKey('jira', config) : jiraConnectionId}:${issueId}`;
 }
 
 /** Names a read that returned another key than the one requested (Jira answers a moved issue's old key with its new one). */
@@ -130,12 +133,7 @@ export async function handleJiraEvent(ctx: SyncHandlerContext, event: JiraSyncEv
   traceJiraSource(issue, fetchedIssue, ruleMappingsForTrace(ctx, event.integrationId, existingLink?.integrationId));
   currentTrace()?.phase('rule');
   const lockKey = existingLink ? `link:${existingLink.id}` : `jira:${jiraConnectionId}:${jiraKey}`;
-  // An unlinked issue is also locked by its id on its site: moved to another project while its creation is in flight, it
-  // is polled under a new key that another rule on this connection, or on another connection to the same site (§18), could
-  // create a second ticket for. A configuration without a site address (the connections API never stores one) keeps the
-  // lock to its connection.
-  const idSite = jiraConfig?.baseUrl ? connectionSiteKey('jira', jiraConfig) : jiraConnectionId;
-  const idLockKey = !existingLink && issue.id ? `jiraid:${idSite}:${issue.id}` : undefined;
+  const idLockKey = !existingLink && issue.id ? issueIdLockKey(jiraConfig, jiraConnectionId, String(issue.id)) : undefined;
   acquireRecordLocks(ctx, idLockKey ? [lockKey, idLockKey] : [lockKey], readMark);
 
   let acquiredLinkLockKey: string | undefined;

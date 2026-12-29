@@ -212,7 +212,7 @@ test('dashboard smoke without a token (ALLOW_INSECURE_LOCAL) over the seeded dat
     await expectClosed(manual, 'Manual sync');
   });
 
-  await smoke.step(t, 'the rule, connection, import, history, preview, settings check and migration dialogs open and close', async () => {
+  await smoke.step(t, 'the rule, connection, import, history, preview, settings check, CSV linking and migration dialogs open and close', async () => {
     const rules = () => main.locator('ul[aria-label="Integration rules"] > li');
     const cases: Array<[tab: string, opener: () => Locator, id: string, close: string]> = [
       ['Sync rules', () => main.getByRole('button', { name: 'Import configuration' }), 'import-dialog', 'Close dialog'],
@@ -222,6 +222,7 @@ test('dashboard smoke without a token (ALLOW_INSECURE_LOCAL) over the seeded dat
       ['Connections', () => main.getByRole('button', { name: /^Edit connection / }).first(), 'connection-dialog', 'Close dialog'],
       ['Connections', () => main.getByRole('button', { name: 'Add Jira connection' }), 'connection-dialog', 'Close dialog'],
       ['Bulk migration', () => main.getByRole('button', { name: exactName('Details') }).first(), 'migration-details-dialog', 'Close dialog'],
+      ['Synced issues', () => main.getByRole('button', { name: /Link pairs from CSV/ }), 'csv-link-dialog', 'Close CSV linking'],
     ];
     for (const [tab, opener, id, close] of cases) {
       await d.gotoTab(tab);
@@ -295,6 +296,77 @@ test('dashboard smoke without a token (ALLOW_INSECURE_LOCAL) over the seeded dat
       await dialog.getByRole('button', { name: 'Close preview' }).click();
       await expectClosed(dialog, 'preview');
 
+    } finally {
+      await page.setViewportSize({ width: 1280, height: 900 });
+      await smoke.context.unroute(answer, override);
+    }
+  });
+
+  await smoke.step(t, 'Link pairs from CSV: a stubbed check and link of a chosen file, also at 390 px, and Esc with results asks', async () => {
+    const answer = (url: URL) => url.pathname.startsWith('/api/integrations/rule-1/links/bulk');
+    const long = 'a-very-long-value-without-any-space-that-must-wrap-inside-the-table-cell-of-the-file';
+    const override = async (route: Route) => {
+      const check = route.request().url().endsWith('/check');
+      const pairs = route.request().postDataJSON().pairs as Array<{ jiraKey: string; freshTicketId: number }>;
+      const rows = pairs.map(pair => ({ ...pair, status: !check ? 'LINKED' : pair.jiraKey === 'SD-33' ? 'CONFLICT' : 'READY',
+        reason: pair.jiraKey === 'SD-33' ? `Freshworks ticket #133 is already linked by the rule "${long}"` : '',
+        jiraUrl: 'https://smoke-jira.invalid/browse/' + pair.jiraKey, freshUrl: 'https://smoke-fresh.invalid/a/tickets/' + pair.freshTicketId }));
+      await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ basis: 'smoke', rows, stopped: null }) });
+    };
+    const file = ['jira_key,fresh_ticket_id', 'SD-31,131', 'SD-32,132', 'SD-33,133', `${long},${long}`].join('\r\n');
+    const dialog = d.dialog('csv-link-dialog');
+    const rows = dialog.getByRole('region', { name: 'Rows of the file' }).locator('tbody tr');
+    const writes = [/^POST \/api\/integrations\/rule-1\/links\/bulk(\/check)?$/];
+    await smoke.context.route(answer, override);
+    try {
+      await d.gotoTab('Synced issues', 'SD-1');
+      await main.getByRole('button', { name: /Link pairs from CSV/ }).click();
+      await expectOpen(dialog, 'CSV linking');
+      await dialog.getByLabel('Integration rule').selectOption({ label: 'Service desk incidents (SD)' });
+      await dialog.getByText('This rule is on.').waitFor();
+      await dialog.getByLabel('CSV file').focus();
+      assert.equal(await dialog.getByLabel('CSV file').evaluate(el => el === el.ownerDocument.activeElement), true, 'the file input takes the focus');
+      await dialog.getByLabel('CSV file').setInputFiles({ name: 'pairs.csv', mimeType: 'text/csv', buffer: Buffer.from(file) });
+      await dialog.getByText('File: pairs.csv').waitFor();
+      await dialog.getByText('3 rows are not checked yet').waitFor();
+      await smoke.userAction(writes, async () => {
+        await dialog.getByRole('button', { name: exactName('Check 3 rows') }).click();
+        await dialog.getByText('2 pairs are ready to link').waitFor();
+      });
+      assert.equal(await rows.count(), 4);
+      assert.equal(await rows.first().getByRole('link', { name: 'SD-31' }).getAttribute('href'), 'https://smoke-jira.invalid/browse/SD-31');
+      const tile = dialog.getByRole('button', { name: /Invalid row/ });
+      await tile.click();
+      assert.equal(await tile.getAttribute('aria-pressed'), 'true');
+      await until(async () => (await rows.count()) === 1, 'only the invalid row');
+      await tile.click();
+      await until(async () => (await rows.count()) === 4, 'every row again');
+
+      await smoke.userAction(writes, async () => {
+        await dialog.getByRole('button', { name: exactName('Link 2 pairs') }).click();
+        await expectOpen(d.confirm, 'the link question');
+        await d.confirm.getByRole('button', { name: exactName('Link 2 pairs') }).click();
+        await dialog.getByText('2 pairs linked').waitFor();
+      });
+
+      for (const width of [1280, 390]) {
+        await page.setViewportSize({ width, height: 844 });
+        // The table scrolls in its own region; nothing else scrolls sideways.
+        const overflow = await dialog.evaluate(el => Math.max(el.scrollWidth - el.clientWidth,
+          ...Array.from(el.querySelectorAll('div:not([role="region"]), p, form')).map((node: any) => node.clientWidth ? node.scrollWidth - node.clientWidth : 0)));
+        assert.ok(overflow <= 1, `the CSV dialog scrolls sideways by ${overflow}px at ${width} px`);
+        assert.equal(await page.locator('html').evaluate(html => html.scrollWidth - html.clientWidth), 0, `the page does not scroll sideways at ${width} px`);
+      }
+      await page.setViewportSize({ width: 1280, height: 900 });
+
+      await page.keyboard.press('Escape');
+      await d.decline('Cancel', 'Keep open');
+      await expectOpen(dialog, 'CSV linking after Keep open');
+      await dialog.getByText('2 pairs linked').waitFor();
+      await dialog.getByRole('button', { name: 'Close CSV linking' }).click();
+      await expectOpen(d.confirm, 'the discard question');
+      await d.confirm.getByRole('button', { name: exactName('Discard and close') }).click();
+      await expectClosed(dialog, 'CSV linking');
     } finally {
       await page.setViewportSize({ width: 1280, height: 900 });
       await smoke.context.unroute(answer, override);

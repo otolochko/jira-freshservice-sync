@@ -39,7 +39,9 @@ function dashboard(options: { answer?: boolean; savedTab?: string | null; pendin
     if (typeof body === 'string') { try { body = JSON.parse(body); } catch { /* keep the raw text */ } }
     requests.push({ method: init.method || 'GET', url, ...(body === undefined ? {} : { body }) });
     if (hold.requests) await new Promise<void>(resolve => release.push(resolve));
-    const data = { success: true, jobId: 'job-1', job: { status: 'COMPLETED' }, runs: [], count: 0 };
+    // A bulk link answers one row per pair it was sent.
+    const rows = url.endsWith('/links/bulk') ? (body as { pairs: object[] }).pairs.map(pair => ({ ...pair, status: 'LINKED', reason: '', jiraUrl: null, freshUrl: null })) : undefined;
+    const data = { success: true, jobId: 'job-1', job: { status: 'COMPLETED' }, runs: [], count: 0, ...(rows && { basis: 'b1', rows, stopped: null }) };
     return { ok: true, status: 200, json: async () => data, text: async () => '{}', headers: { get: () => null } };
   };
   app.notify = () => {};
@@ -82,6 +84,14 @@ const scenarios: Record<string, (app: any) => Promise<unknown> | unknown> = {
     app.integrations = [rule];
     Object.assign(app.linkForm, { integrationId: 'i1', jiraKey: ' sd-1 ', freshTicketId: '#105', initialDirection: 'NONE', pairingArtifacts: true });
     return app.submitLinkForm();
+  },
+  // Eleven checked rows (JFSHD-185): one question, then one request per ten pairs.
+  confirmCsvLink: app => {
+    app.integrations = [rule];
+    app.connections = [];
+    Object.assign(app.csvLink, { integrationId: 'i1', basis: 'b1', rows: Array.from({ length: 11 }, (_, i) => (
+      { row: i + 2, jiraKey: 'SD-' + (i + 1), freshTicketId: String(101 + i), outcome: 'READY', reason: '', fileProblem: false, jiraIssueId: '', jiraUrl: null, freshUrl: null })) });
+    return app.confirmCsvLink();
   },
   unlinkLink: app => app.unlinkLink({ ...link }),
   'unlinkLink without suppression': app => { app.unlinkSuppress = { 'l 1': false }; return app.unlinkLink({ ...link }); },
@@ -236,6 +246,9 @@ const EXPECTED: Record<string, { confirms: number; requests: Array<[string, stri
   'pushLink fresh': { confirms: 1, requests: [['POST', '/api/sync/manual', { freshTicketId: 105, integrationId: 'i1' }]] },
   resyncPair: { confirms: 1, requests: [['POST', '/api/integrations/i1/links/l%201/resync']] },
   submitLinkForm: { confirms: 0, requests: [['POST', '/api/integrations/i1/links', { jiraKey: 'SD-1', freshTicketId: 105, initialDirection: 'NONE', pairingArtifacts: true }]] },
+  confirmCsvLink: { confirms: 1, requests: [[1, 10], [11, 11]].map(([from, to]) => ['POST', '/api/integrations/i1/links/bulk', {
+    basis: 'b1', pairs: Array.from({ length: to - from + 1 }, (_, i) => ({ jiraKey: 'SD-' + (from + i), freshTicketId: 100 + from + i })),
+  }]) },
   unlinkLink: { confirms: 1, requests: [['POST', '/api/integrations/i1/links/l%201/unlink', { jiraKey: 'SD-1', freshTicketId: 105, suppressRediscovery: true }]] },
   'unlinkLink without suppression': { confirms: 1, requests: [['POST', '/api/integrations/i1/links/l%201/unlink', { jiraKey: 'SD-1', freshTicketId: 105, suppressRediscovery: false }]] },
   'retryFailedJobs all': { confirms: 0, requests: [['POST', '/api/queue/retry-all']] },
@@ -349,6 +362,7 @@ test('declining a confirmation sends no change and leaves local state alone', as
     'pushLink jira': scenarios['pushLink jira'],
     resyncPair: scenarios.resyncPair,
     unlinkLink: scenarios.unlinkLink,
+    confirmCsvLink: scenarios.confirmCsvLink,
     retireLink: scenarios.retireLink,
     removeIgnoredRecord: scenarios.removeIgnoredRecord,
     'rejectInboxIntent jira': scenarios['rejectInboxIntent jira'],
@@ -429,7 +443,7 @@ test('declining a confirmation sends no change and leaves local state alone', as
   assert.deepEqual(discard.mutations(), []);
 });
 
-const WATCHED = ['connectionModalOpen', 'fieldSettingsModalOpen', 'importModalOpen', 'logQuery', 'logSearch', 'migrationDetailsModalOpen', 'previewModalOpen',
+const WATCHED = ['connectionModalOpen', 'csvLinkOpen', 'fieldSettingsModalOpen', 'importModalOpen', 'logQuery', 'logSearch', 'migrationDetailsModalOpen', 'previewModalOpen',
   'routingModalOpen', 'sidebarCollapsed', 'tab', 'wizardOpen'];
 
 test('init() only reads, starts one 4-second poll (plus the Queue page refresh on that tab) and registers each watcher once, for every saved tab', async () => {
@@ -459,6 +473,7 @@ test('a second click while a request runs sends nothing more', async () => {
     resyncPair: scenarios.resyncPair,
     submitLinkForm: scenarios.submitLinkForm,
     unlinkLink: scenarios.unlinkLink,
+    confirmCsvLink: scenarios.confirmCsvLink,
     retireLink: scenarios.retireLink,
     removeIgnoredRecord: scenarios.removeIgnoredRecord,
     'resolveInboxIntent jira': scenarios['resolveInboxIntent jira'],

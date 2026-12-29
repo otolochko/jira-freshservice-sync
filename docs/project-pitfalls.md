@@ -1558,6 +1558,46 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
   `suppressRediscovery` is required on the unlink API, so every caller decides; the dashboard defaults it on.
 - **Rule:** a manual link never re-binds an existing link: plain `INSERT`, both sides re-checked inside the
   transaction (Jira also by issue id), never `saveSyncLink`, which upserts by the Jira side.
+- **Rule:** a pair is stored only under the connections and sites its records were read from. `ManualLinkService.open`
+  notes `basis` (the rule's two connection ids and their sites) and the rule's revision before the reads, and `store`
+  compares both under the record locks with no `await` before the transaction; a difference is `409` with `busy`. A
+  bulk link request also names the `basis` of its check (`409` with `changed` otherwise), and link reconcile passes the
+  one it started under. The locks include the issue id (`issueIdLockKey`, §35).
+- **Why:** before JFSHD-185, a rule without links that was moved to other connections, or a connection pointed at
+  another site, while the records were read got a false pair: the same key or ticket id names another record there.
+  Link reconcile proves pairs through clients that keep reading the old sites, so it has to bind the pair to them. An
+  issue that moved to another project while its ticket was being created was linked a second time under its new key.
+- **Check:** `src/tests/apiBulkLink.test.ts` (a change during the read, another `basis`),
+  `src/tests/apiManualLink.test.ts`, `src/tests/reconcileLinksEngine.test.ts`; `src/tests/manualLinkEngine.test.ts` (an
+  issue that moves during its creation).
+- **Rule:** a bulk link (`bulkLink.ts`) is the single link without its consents: it never lifts an ignored record
+  (`refuseIgnored`, also inside `store`), refuses a pair that needs the sub-task consent and never writes to Jira or
+  Freshworks (`initialDirection: NONE`, no pairing artifacts). The documented way to move from another tool is to finish
+  the mappings, keep the rule off, link, then turn it on.
+- **Why:** a list of pairs says nothing about each record's unlink or sub-tasks, so one confirmation cannot stand for
+  them. An enabled rule creates copies of changed records whose rows are not linked yet, and a mapping changed after
+  linking is applied to the linked pairs (§49).
+- **Check:** `src/tests/apiBulkLink.test.ts` (ignored, sub-task and no-write cases).
+- **Rule:** in the CSV of a bulk link (`src/web/csvLinkFile.ts`) only the two named columns are data. A line that a
+  spreadsheet kept in one cell is taken apart at the separator of the header, and only when it is a row of one cell or
+  the header names just the two columns. The report holds no semicolon, tab or line break in a cell, and writes a
+  refused ticket number as text.
+- **Why:** read at its commas, a semicolon file with a comma in a summary gave a pair that is not in it, or hid that two
+  rows contradict each other, so one of them was linked. A spreadsheet that splits at semicolons ignores quotes inside a
+  line, and one that splits at commas saves `12.000` or `108,300` as another number.
+- **Check:** `src/tests/csvLinkFile.test.ts` (other columns, a report that a spreadsheet saved).
+- **Known remainders (bulk link):** the check does not prove that two records belong together, and there is no bulk
+  undo. With the rule on, a record that changes before its row is linked can get a new copy, and so can records of rows
+  left unlinked later. Two keys of one moved issue that name the same ticket are a contradiction of the file (keep one
+  row); with different tickets they are found by the issue id, but not while the issue of one of them could not be read.
+  Pairs linked without artifacts carry no pairing evidence, so link reconcile cannot rebuild them after a restore (run
+  the file again). Excel makes dates of the keys of a project named like a month: `MAR-2025` is saved as `Mar-25`, the
+  key of another issue. As for the single manual link:
+  - The rule's Freshworks routing (type, group, department, workspace), JQL filter and trigger filters are not checked.
+    A linked record that does not match a filter is skipped by later syncs.
+  - A creation that was resolved to one of the records but never linked, and whose marker is gone from the description,
+    is refused only by the link. One that was resolved from a record of the pair to a third record does not hold the
+    pair back: the link drops its intent, and the third record can later get a copy of its own.
 - **Rule:** ignored records are scoped by rule; saving a rule whose Jira or Freshworks connection changed deletes
   that provider's rows, so a record with the same key or id on the new connection is not skipped. The same save
   clears the `counterpart` of the other provider's rows, which stay ignored: their former pair lives on the old
@@ -1990,8 +2030,8 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
   preview for a fixed clock, the rule list summary, the markup).
 - **Rule:** the command palette (`src/web/parts/palette.ts`, `<dialog id="palette-dialog" x-ref="paletteDialog">`)
   opens with `showModal()` from `openPalette()` (no `$watch`), only while no other dialog is open (the wizard,
-  connection, field settings, import, preview and migration details flags, `$refs.ruleHistoryDialog.open`,
-  `$refs.confirmDialog.open`) and not after a
+  connection, field settings, import, preview, migration details and CSV linking (`csvLinkOpen`) flags,
+  `$refs.ruleHistoryDialog.open`, `$refs.confirmDialog.open`) and not after a
   login redirect or while logging out; the shortcut then keeps the browser's default, and so does any Shift or Alt
   combination (`Ctrl+Shift+K` is Firefox's Web Console). It is a top-level dialog before
   the confirmation, never nested, and closes before it acts. Every entry calls an existing helper (`tab`,
@@ -2008,6 +2048,12 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
   sequenced search, each action's helper after the close, the prefill sending nothing, only GETs in the whole flow, no
   interval or watcher, the dialog order), `src/tests/dashboardConfirm.test.ts` (the confirmation is still the last
   dialog), `src/tests/dashboardWriteSafety.test.ts` (no new write, the exact watcher list).
+- **Rule:** the CSV linking dialog (`src/web/parts/csvLink.ts`, flag `csvLinkOpen`) blocks the palette, the error
+  hints and the Queue overlay, and closes only through `requestCloseCsvLink()`: it asks while a check or a link run is
+  active and when a row has an answer from the server, and a dialog the browser closed by itself is shown again to ask.
+  Open, close, a new file and another rule bump `csvLinkSeq`, so a late answer is dropped.
+- **Why:** the results exist only in the page, and a run stopped unnoticed leaves part of the file unlinked.
+- **Check:** `src/tests/dashboardCsvLink.test.ts`.
 - **Rule:** the rule history dialog (`src/web/parts/ruleHistory.ts`, `<dialog id="rule-history-dialog"
   x-ref="ruleHistoryDialog">`, JFSHD-127) is a top-level dialog before the palette and the confirmation, opened with
   `showModal()` by `openRuleHistory` (no `$watch`, no flag), and every list of open dialogs names it
@@ -2170,6 +2216,10 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
 - **Why:** before JFSHD-210 every 429 inside a run left a FAILED entry, so Activity logs and the Overview Run success
   counted a deferred job as failed, and destinations with `notifyOnPermanentFailOnly: false` got an alert for it.
 - **Check:** `src/tests/rateLimitRunOutcome.test.ts`, `src/tests/sync.test.ts`, `src/tests/descriptionRecovery.test.ts` (JFSHD-210).
+- **Rule:** a rate limit ends a bulk link request without rows for the pairs that met it (`stopped.pausedUntil`), and
+  the dashboard waits until then and goes on with the pairs that have no answer.
+- **Why:** a `FAILED` row would ask the operator to retry pairs that nothing is wrong with.
+- **Check:** `src/tests/apiBulkLink.test.ts` (HTTP 429), `src/tests/dashboardCsvLink.test.ts`.
 - **Rule:** attribution depends on the error. Clients built by `getClients` tag every axios error with
   `err.connectionId`; code that rebuilds a provider error must keep `response`, `connectionId` and only an allowlist of
   rate-limit headers (`retry-after`, `x-ratelimit-reset`; never `location`), as `getAttachmentMediaId` and
@@ -2647,7 +2697,7 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
   decisions the mapping diagram imports, §55), `src/services/sync/contentVisibility.ts` (the visibility rules the
   data visibility report imports, §4), `src/services/config/ruleOrganization.ts` (the folder and tag
   normalization the Sync rules page imports, §47), `src/services/queue/errorCategory.ts` (the error category of the
-  diagnostic summary, §54), `src/services/http/csv.ts` (the CSV cell of the bulk rule preview's export, §10) and
+  diagnostic summary, §54), `src/services/http/csv.ts` (the CSV cell of the bulk rule preview's export, §10, and of the CSV linking report, §17) and
   `src/web`; `server` copies the tsconfigs and the src
   entries `tsconfig.build.json` compiles, one by one: `src/server.ts`, `src/types`, `src/db`, `src/routes`,
   `src/services`, `src/cli` (so a `src/web` or test edit never reruns `tsc`). The runtime image copies `node_modules` first and
@@ -3447,6 +3497,7 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
   `connectionSiteKey`) with its key lock and releases it in the same `finally`, so an issue moved to another project
   during its creation, polled under its new key by another rule on the same connection or on another connection to the
   same site (§18), is not created twice: that run waits, and its rerun finds the link by issue id or the same-site holder.
+  A manual link takes the same key and answers `409` with `busy`.
 - **Why:** with N slots a Jira job and a Freshworks job of one pair, or a job and a resync, overlap. A run that read
   the issue before the other run wrote it and then wrote with that copy would apply stale values (and could echo
   them back, §1); a lock check only at write time cannot see that.
@@ -3881,6 +3932,10 @@ docs/configuration.md §4.5 and §19 above.
   key, webhook URL or signing secret (a secret only as `set`, `replaced`, `kept` or `cleared`; a destination's from what
   the write stored, never from the request, whose blank or ignored fields would read as kept or set). The hook never
   throws and never changes the response.
+- **Rule:** a helper shared by routes that answers with `reply` also sets the audit details; the route returns what the
+  helper returned and never looks into it. `reply` is thenable: awaited after `send` it gives `undefined`, and the
+  `TypeError` that follows is only a line in the server log, because the client already has its answer. A route suite
+  sees it when it gives Fastify a logger and asserts that no error was written (`src/tests/apiBulkLink.test.ts`).
 - **Rule (the actor is never the cookie):** a session's actor is `session:` and the first 8 hex characters of its
   `token_hash` (`adminActor`), never any part of the raw cookie; bearer requests are `management-token`. Rule revisions
   record the same string. A failed login and requests refused by the authentication hook are not recorded, and a

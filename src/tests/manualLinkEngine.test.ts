@@ -2,6 +2,7 @@ import test, { type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import { QueueWorker } from '../services/queue/queueWorker.js';
 import { QUEUE_PRIORITY } from '../db/database.js';
+import { bulkLinkPairs } from '../services/sync/bulkLink.js';
 import { ManualLinkError, ManualLinkService, type ManualLinkRequest } from '../services/sync/manualLinkService.js';
 import { descriptionToAdf, textToAdf } from '../services/jira/adfHelper.js';
 import type { FieldMapping, FreshConfig, FreshTicket, IntegrationRule } from '../types/index.js';
@@ -235,6 +236,91 @@ for (const platform of PLATFORMS) {
       assert.equal(x.conversations.length, 3, 'only the pairing note was added');
     });
   }
+}
+
+for (const platform of PLATFORMS) {
+  for (const policy of ['LAST_WINS', 'JIRA_WINS', 'FRESH_WINS'] as const) {
+    test(platform + ', ' + policy + ': a pair linked from a CSV copies nothing on the next polls; only later changes sync, once (JFSHD-185)', async (t) => {
+      const x = manualLinkScenario(t, { platform, policy });
+      const pairs = [{ jiraKey: 'P-1', freshTicketId: 42 }];
+      const deps = { db: x.s.db, manualLinks: x.service };
+      const { basis, rows } = await bulkLinkPairs(deps, x.rule.id, pairs);
+      assert.equal(rows[0].status, 'READY');
+      assert.deepEqual(x.s.db.getSyncLinksByIntegration(x.rule.id), [], 'the check links nothing');
+      assert.equal((await bulkLinkPairs(deps, x.rule.id, pairs, { basis })).rows[0].status, 'LINKED');
+      await quietRounds(x);
+      assertNoTraffic(x, 'the link and the next polls, although the rule configures every pairing artifact');
+
+      // Of the comments, replies and files, only the new ones travel.
+      x.jiraComments.push({ id: '1003', body: textToAdf('New Jira comment'), author: HUMAN, properties: publicFlag });
+      x.issue.fields.attachment!.push({ id: '2002', filename: 'new.pdf', size: 7, mimeType: 'application/pdf', content: 'https://jira.example.invalid/att/2002' });
+      x.issue.fields.updated = x.tick();
+      await x.pollJira();
+      assert.deepEqual([x.writes, x.uploads], [['fresh.addNote'], ['fresh.addAttachmentAsNote new.pdf']]);
+      x.reset();
+      const files = [{ id: 3009, name: 'reply.png', size: 9, attachment_url: 'https://fresh.example.invalid/att/3009' }];
+      x.conversations.push(platform === 'freshdesk' ? freshdeskConversation('New reply', { id: 5003, private: false, incoming: true, user_id: 9, from_email: 'rita@example.com', attachments: files })
+        : { id: 5003, body: '<div>New reply</div>', body_text: 'New reply', private: false, incoming: true, user_id: 9, attachments: files });
+      x.s.ticket.updated_at = x.tick();
+      await x.pollFresh();
+      assert.deepEqual(x.writes, ['jira.addComment']);
+      assert.equal(x.uploads.length, 1);
+      assert.match(x.uploads[0], /^jira\.addAttachment reply\..*png$/);
+      x.reset();
+
+      // Of the differing fields, only an edited one travels, where the policy lets it; the rule's ID fields go along.
+      x.issue.fields.summary = 'Edited in Jira';
+      x.issue.fields.updated = x.tick();
+      await x.pollJira();
+      assert.deepEqual(x.writes, policy === 'FRESH_WINS' ? [] : ['fresh.updateTicket {"subject":"Edited in Jira","custom_fields":{"cf_jira_key":"P-1"}}',
+        'jira.updateIssue {"fields":{"customfield_300":"42"},"description":false}']);
+      x.reset();
+      x.s.ticket.subject = 'Edited in Freshworks';
+      x.s.ticket.updated_at = x.tick();
+      await x.pollFresh();
+      assert.deepEqual(x.writes, {
+        LAST_WINS: ['jira.updateIssue {"fields":{"summary":"Edited in Freshworks"},"description":false}'],
+        JIRA_WINS: [],
+        FRESH_WINS: ['jira.updateIssue {"fields":{"summary":"Edited in Freshworks","customfield_300":"42"},"description":false}',
+          'fresh.updateTicket {"custom_fields":{"cf_jira_key":"P-1"}}']
+      }[policy]);
+      x.reset();
+      await quietRounds(x);
+      assertNoTraffic(x, 'after the changes');
+      assert.equal(x.issue.fields.customfield_100, 'Hardware');
+      assert.equal(x.ticketCategory(), 'Software');
+    });
+  }
+}
+
+for (const named of ['P-1', 'P-900']) {
+  test(`an issue that moves to P-900 while its ticket is being created is not paired a second time (listed as ${named}, JFSHD-185)`, async (t) => {
+    const s = createSyncScenario('freshservice', 'Incident');
+    t.after(() => s.db.close());
+    const { jiraClient, freshClient } = s.engine.getClients(s.rule.id)!;
+    jiraClient.getComments = async () => [];
+    freshClient.getConversations = async () => [];
+    // The ticket the list names; the one the rule creates is #42.
+    s.ticket = { id: 7, subject: 'Listed', description: '<div>Listed</div>', status: 2, priority: 2, custom_fields: {}, attachments: [] } as unknown as FreshTicket;
+    const http = (freshClient as unknown as { client: { post(url: string, body: Partial<FreshTicket>): Promise<unknown> } }).client;
+    const { post } = http;
+    let answer!: () => void;
+    const answered = new Promise<void>(resolve => { answer = resolve; });
+    const posting = new Promise<void>(resolve => { http.post = async (url, body) => { resolve(); await answered; return post(url, body); }; });
+    const creation = s.engine.handleJiraEvent({ triggerSource: 'POLLING', integrationId: s.rule.id, issue: { key: 'P-1' } });
+    await posting;
+
+    s.issue.key = 'P-900';
+    const deps = { db: s.db, manualLinks: new ManualLinkService(s.db, s.engine) };
+    const pairs = [{ jiraKey: named, freshTicketId: 7 }];
+    const { basis } = await bulkLinkPairs(deps, s.rule.id, pairs);
+    assert.equal((await bulkLinkPairs(deps, s.rule.id, pairs, { basis })).rows[0].status, 'BUSY');
+    answer();
+    await creation;
+    assert.deepEqual(s.db.getSyncLinksByIntegration(s.rule.id).map(link => [link.jiraIssueId, link.freshTicketId]), [['10', 42]]);
+    s.ticket = { ...s.ticket, id: 7 };
+    assert.equal((await bulkLinkPairs(deps, s.rule.id, pairs, { basis })).rows[0].status, 'CONFLICT');
+  });
 }
 
 test('a NONE manual link stores both baselines, the mapping signatures, the seeds and a LINK log entry', async (t) => {

@@ -349,6 +349,31 @@ test('unlink and retire list the unfinished work and, on the Inbox, the failed j
   assert.deepEqual(retire.request.details, ['Deleted: the pending and failed queue jobs of this pair, including 1 failed sync job listed in the Inbox']);
 });
 
+test('linking pairs from a CSV file names the connections, what is left alone, the other rows and a rule that is on (JFSHD-185)', async () => {
+  const row = (i: number, outcome: string) => ({ row: i + 2, jiraKey: 'SD-' + i, freshTicketId: String(100 + i), outcome, reason: '', fileProblem: false, jiraIssueId: '', jiraUrl: null, freshUrl: null });
+  const { request, requests } = await ask(app => {
+    app.integrations = [rule];
+    app.connections = [
+      { id: 'j', name: 'Acme Jira', type: 'jira', usedBy: [], config: { baseUrl: 'https://acme.atlassian.net/' } },
+      { id: 'f', name: 'Acme Desk', type: 'fresh', usedBy: [], config: { domain: 'acme.freshservice.com' } },
+    ];
+    Object.assign(app.csvLink, { integrationId: 'i1', basis: 'b1', rows: [row(1, 'READY'), row(2, 'READY'), row(3, 'CONFLICT'), row(4, 'ALREADY_LINKED')] });
+  }, app => app.confirmCsvLink());
+  assert.deepEqual(requests, []);
+  assert.deepEqual([request.title, request.confirmLabel, request.tone], ['Link 2 pairs', 'Link 2 pairs', undefined]);
+  assert.equal(request.message, 'Sync Hub links 2 Jira issues with their Freshworks tickets under the rule "Service desk". Nothing is written to Jira or Freshworks.');
+  assert.deepEqual(request.details, [
+    'Jira: Acme Jira (acme.atlassian.net)',
+    'Freshworks: Acme Desk (acme.freshservice.com)',
+    'Existing comments, notes and attachments count as already synced and are not copied',
+    'Differences between the two records stay as they are; later changes sync by the rule',
+    'Sync Hub checked that the records exist, not that they belong together. There is no bulk undo: pairs are unlinked one by one',
+    "The rule's JQL and trigger filters were not checked: later changes of a record that does not match them can be skipped",
+    '2 other rows are left out',
+    'This rule is on: a record that changes before its row is linked can get a new copy on the other side',
+  ]);
+});
+
 test('rejecting an uncertain creation names the marker, source and rule, what the next sync does and the failed jobs it deletes', async () => {
   const intent = { integrationId: 'i1', integrationName: 'Service desk', ruleEnabled: true, ruleDirection: 'BIDIRECTIONAL', direction: 'JIRA_TO_FRESH',
     sourceId: 'SD-1', sourceUrl: null, marker: 'syncintenta', createdAt: '2026-11-30T10:00:00.000Z', failedJobs: 0, jobs: [] };

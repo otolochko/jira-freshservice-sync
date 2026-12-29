@@ -216,7 +216,7 @@ export function queuePart(api: ApiClient) {
 
     /** True while a dialog is open: the hold buttons then do nothing (as `openErrorHint`). */
     queueOverlayOpen(): boolean {
-      return Boolean(this.wizardOpen || this.connectionModalOpen || this.fieldSettingsModalOpen || this.importModalOpen
+      return Boolean(this.wizardOpen || this.connectionModalOpen || this.fieldSettingsModalOpen || this.importModalOpen || this.csvLinkOpen
         || this.previewModalOpen || this.routingModalOpen || this.migrationDetailsModalOpen || this.$refs?.ruleHistoryDialog?.open || this.$refs?.metadataCheckDialog?.open || this.$refs?.diagnosticDialog?.open || this.$refs?.confirmDialog?.open);
     },
 

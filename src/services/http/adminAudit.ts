@@ -61,6 +61,7 @@ export const AUDITED_ROUTES: Readonly<Record<string, AuditedRoute>> = {
   'POST /integrations/:id/creation-intents/resolve': { action: 'creation_intent.resolve', resourceType: 'integration' },
   'POST /integrations/:id/creation-intents/reject': { action: 'creation_intent.reject', resourceType: 'integration' },
   'POST /integrations/:id/links': { action: 'link.create', resourceType: 'integration' },
+  'POST /integrations/:id/links/bulk': { action: 'link.bulk_create', resourceType: 'integration' },
   'DELETE /integrations/:id/links/:linkId': { action: 'link.retire', resourceType: 'integration' },
   'POST /integrations/:id/links/:linkId/unlink': { action: 'link.unlink', resourceType: 'integration' },
   'POST /integrations/:id/links/:linkId/resync': { action: 'link.resync', resourceType: 'integration' },
@@ -94,6 +95,7 @@ export const READ_ONLY_POSTS: ReadonlySet<string> = new Set([
   'POST /integrations/preview-bulk/records',
   'POST /integrations/preview-bulk',
   'POST /integrations/routing-check',
+  'POST /integrations/:id/links/bulk/check',
   'POST /integrations/apply/dry-run',
   'POST /migration/dry-run'
 ]);

@@ -6,6 +6,15 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Added
+
+- **Link existing pairs from a CSV file** (JFSHD-185): for a move from another sync tool, the Synced issues page reads a file with the columns `jira_key` and `fresh_ticket_id` (at most 1,000 rows and 1 MB), checks every row against one rule and shows an outcome per row, then links the ready pairs after a confirmation. Nothing is written to Jira or Freshworks, existing comments, notes and attachments are not copied, ignored records stay ignored and pairs that need the sub-task consent are left to **Link existing pair**. A file can be run again, and the report can be downloaded and used as the next file. New routes `POST /api/integrations/:id/links/bulk/check` (read-only) and `POST /api/integrations/:id/links/bulk` (audited as `link.bulk_create` with counts only).
+
+### Fixed
+
+- A manual link or a link reconcile could store a false pair when the rule was moved to other connections, or a connection was pointed at another site, while the records were read. A pair is now stored only under the rule revision, connections and sites it was read from; a manual link answers `409` with `busy` and can be repeated. An issue that moved to another project while its ticket was being created could be linked a second time under its new key; the link now answers `busy`. A pair can be linked under a Freshdesk rule that is off and still has sub-task sync on. A linked Jira issue now answers "already linked" also when it moved out of the rule's project or issue type, and the Jira "not found" text says the issue may be hidden from the connection's account.
+- Looking up a Jira issue that has no link by its id read and parsed every stored link of the connection, for each such issue in polling, previews and links (38 ms with 5,000 pairs), and failed for all of them when one stored link was damaged. The indexed query alone answers now.
+
 ## [3.0.0] - 2026-12-28
 
 ### Highlights

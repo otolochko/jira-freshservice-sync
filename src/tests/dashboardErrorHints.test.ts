@@ -365,7 +365,7 @@ test('without the rule or the connection a hint opens their tab; without an acti
 });
 
 test('a hint does nothing while the wizard or another dialog is open', () => {
-  for (const open of ['wizardOpen', 'connectionModalOpen', 'fieldSettingsModalOpen', 'importModalOpen', 'previewModalOpen', 'routingModalOpen', 'migrationDetailsModalOpen', 'ruleHistory', 'diagnostic', 'confirm']) {
+  for (const open of ['wizardOpen', 'connectionModalOpen', 'fieldSettingsModalOpen', 'importModalOpen', 'csvLinkOpen', 'previewModalOpen', 'routingModalOpen', 'migrationDetailsModalOpen', 'ruleHistory', 'diagnostic', 'confirm']) {
     const { app, focused, requests } = dashboard();
     const opened: unknown[] = [];
     app.openWizardEdit = (r: unknown) => opened.push(r);
