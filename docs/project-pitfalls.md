@@ -5264,7 +5264,8 @@ docs/database.md (the trace file); behaviour: docs/sync-engine.md (Debug traces)
     project can be browsed. The note says "was deleted, or the sync account can no longer see it".
   - On an issue where another comment was deleted that the ledger does not count (a copy of ours, one never copied, one of a
     visibility the rule no longer syncs, or one whose row is `UNKNOWN`), a hidden comment can still be taken for deleted. It is copied again when it becomes visible.
-  - On such an issue a hidden copy can likewise be taken for deleted; it then keeps the text of the deleted note.
+  - On such an issue a hidden copy can likewise be taken for deleted; it then keeps the text of the deleted note. So can one
+    when a copied Jira comment was deleted in the same time and the Jira → Freshworks pass has not settled that one yet.
   - A rule with both linked-record checks off has no sweep, so a policy left `PENDING` waits for the next 404 of the pair.
   - A connection pointed at another Freshworks account with the confirmed site change makes its tickets answer 404, and the
     policy believes it. The confirmation warns that the pairs would name unrelated records.

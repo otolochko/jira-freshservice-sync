@@ -566,7 +566,8 @@ async function markDeletedComments(options: {
       if (copyGone && !await options.copyDeleted(row.copyId)) {
         // Settled now, it would keep the text of the deleted comment for good.
         const message = `${original} was deleted, but its copy, ${copy}, is not visible to the sync account; the next pass tries again`;
-        if (!db.hasLogMessage(integration.id, options.jiraKey, message)) log('SKIPPED', message);
+        // Not for a row of unknown origin: the hidden comment could be the original.
+        if (row.known && !db.hasLogMessage(integration.id, options.jiraKey, message)) log('SKIPPED', message);
         pass?.item('deleted, copy hidden', detailOf(() => ({ msg: message })));
         continue;
       }

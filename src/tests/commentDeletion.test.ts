@@ -275,7 +275,7 @@ test('a Jira copy that is hidden when its original is deleted says so once it is
       f.deleteNote(20);
       await f.toJira(); await f.toJira();
       assert.equal(f.writes.length, 0);
-      assert.deepEqual(f.logs().map(log => log.status), ['SKIPPED'], 'one entry for all passes');
+      assert.deepEqual(f.logs().map(log => log.status), known ? ['SKIPPED'] : [], 'one entry for all passes, none while the side is unknown');
       f.state.hidden.clear();
       await f.toJira(); await f.toJira(); await f.toFresh();
       assert.deepEqual(f.writes.map(write => write.jira), [comment]);
