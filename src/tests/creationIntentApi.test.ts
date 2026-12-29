@@ -525,6 +525,7 @@ test('on Freshservice only a match counts: a scan without one is incomplete (one
       options = listing;
       return [{ id: 104, description: 'other' }];
     };
+    f.clients.freshClient.getTicket = async (id: number) => ({ id, description: 'other' });
     const empty = await f.app.inject(rejectRequest(rejectBody(intent)));
     assert.equal(empty.statusCode, 409);
     assert.deepEqual(empty.json(), { searchIncomplete: true, error: 'The marker search could not be completed: '
@@ -689,7 +690,7 @@ test('reject marks the intent rejected, removes its failed jobs, queues the sour
   try {
     const intent = f.db.beginCreationIntent('JIRA_TO_FRESH', 'P-1', 'rule', f.ids.jiraConnectionId);
     f.clients.freshClient.getUpdatedTickets = async () => [{ id: 104, description: 'other' }];
-    f.clients.freshClient.getTicket = async () => { throw new Error('unexpected hydration'); };
+    f.clients.freshClient.getTicket = async (id: number) => ({ id, description: 'other' });
     addJob(f.db, 'a-failed-poll', 'POLL_SYNC', 'FAILED', { integrationId: 'rule', direction: 'JIRA_TO_FRESH', jiraKey: 'P-1' });
     addJob(f.db, 'b-failed-manual', 'MANUAL_SYNC', 'FAILED', { integrationId: 'rule', jiraKey: 'P-1' });
     addJob(f.db, 'c-failed-other-record', 'POLL_SYNC', 'FAILED', { integrationId: 'rule', direction: 'JIRA_TO_FRESH', jiraKey: 'P-2' });

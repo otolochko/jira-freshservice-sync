@@ -64,9 +64,10 @@ A second change closed five more entries:
 Later changes closed seventeen more entries:
 
 - **F6** (creation-marker scan on Freshdesk): the scan asks the Freshdesk listing for `include=description`, so a page of
-  30 tickets is one request on both products (JFSHD-197). `getTicket` no longer asks for `conversations` on either
-  product; the matrix and the table of handled differences describe the audit date. Checked against the API reference
-  only: the sandbox accounts were suspended on 2026-12-29. See Project Pitfalls §28.
+  30 tickets is one request on both products, plus usually one ticket read per scan (the match, or a check that the
+  listing does not cut descriptions; JFSHD-197). `getTicket` no longer asks for `conversations` on either product; the
+  matrix and the table of handled differences describe the audit date. Checked against the API reference only: the
+  sandbox accounts were suspended on 2026-12-29. See Project Pitfalls §28.
 - **F7** and **F20** (attachment size limits, JFSHD-192): a file over a size limit is skipped once, with one `SKIPPED`
   entry and a ledger row, instead of failing on every pass, and a new Jira comment with an inline image over a limit
   is delivered as text first and the images follow one by one. A live check on 2026-12-17 found that the limit counts

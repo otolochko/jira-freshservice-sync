@@ -2804,8 +2804,20 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
   and link reconcile do not read descriptions from the listing and do not ask for them.
   - **Why:** without the `include` the scan sent one more request per ticket on Freshdesk (31 for a page of 30), so an
     operator's search ran out of its 20 s and a recovery could pause the site for its rate limit.
-  - **Not checked live:** the sandbox accounts were suspended on 2026-12-29. Whether Freshdesk cuts a long description in a
-    listing is not stated in its reference; if it did, a marker at the end of one would be missed.
+  - **Not checked live:** the sandbox accounts were suspended on 2026-12-29. The Freshdesk reference states neither
+    whether a listing cuts a long description nor which fields a row lacks; the next two rules guard against both.
+- **Rule:** a scan that ends without a match checks that the listing does not cut descriptions. The marker is at the end
+  of the description, so a cut would hide it, and the clean scan would let an operator's reject create a duplicate. No
+  limit is guessed: a listing that cuts anything cuts the longest description, so the tickets are read by themselves,
+  longest listed description first, until one is no longer than its row. That is one read when nothing is cut. The check
+  comes last, never between the pages: its read can fail, and a failed read must not discard a marker the listing shows.
+  - **Left:** the check compares lengths in characters of the HTML. It can miss a cut that is made by bytes or by the
+    length of the text, that appends its own suffix, or that falls exactly on the length of a whole ticket, and a cut
+    ticket it reads first can be shortened between the listing and that read.
+- **Rule:** a match of the recovery scan (without bounds) is read by itself and returned whole. It becomes the stored
+  result of the creation and the pair's baseline, and a mapped field that the listing row lacks would then look like a
+  change on the Freshworks side: LAST_WINS would keep the ticket and drop the first Jira change. The operator's scan
+  returns the row, because it only names the ticket.
 - **Rule:** on Freshservice only a match counts. The scan sends no `order_by` there (the
   reference names none; only polling does, §8), and the listing covers one workspace, the rule's `freshWorkspaceId` or, without one, the primary workspace (§45), while
   a rule may create tickets in another workspace (`workspace_id` is a mappable field, and the operator's scan does not
@@ -2857,7 +2869,8 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
   incomplete-search reason with and without `markerSearchedManually`, Freshservice counting only a match, the 429 pause, lock and `PROCESSING` refusals,
   the lock held during the search, a different or reopened `createdAt`, the conditional update, removed `FAILED` and
   kept `PENDING` jobs, the `RECONCILE` entry), `src/tests/creationRecovery.test.ts` (bounded scan errors and
-  `created_at` ordering, the unchanged default, one request per page on both products, `created_at` reset on reopen),
+  `created_at` ordering, the unchanged default, one request per page and one checking read on both products, a cut
+  description, a listed marker before any such read, a whole recovered ticket, `created_at` reset on reopen),
   `src/tests/freshClient.test.ts` (the ordering and `include` parameters per product, what polling asks for), `src/tests/dashboardInbox.test.ts`,
   `src/tests/dashboardWriteSafety.test.ts` (confirmations, sequence checks, the second confirmation).
 

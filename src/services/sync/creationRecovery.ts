@@ -22,6 +22,11 @@ function recordRef(value: unknown): string {
   return String(ref?.key ?? ref?.id ?? 'unknown');
 }
 
+/** The text the marker scan searches. */
+function descriptionOf(ticket: FreshTicket): string {
+  return String(ticket.description ?? ticket.description_text ?? '');
+}
+
 /** One listing page of the marker scan: how many tickets it held, how many were read one by one, and which matched. */
 function traceScanPage(trace: TraceSession, page: number, tickets: FreshTicket[], read: number, matchIds: number[]): void {
   trace.debug(`Freshworks marker scan page ${page}: ${tickets.length} tickets, ${read} read for their description, matches [${matchIds.join(', ')}]`,
@@ -57,7 +62,9 @@ export class CreationScanIncompleteError extends Error {
  * with a CreationScanIncompleteError, returns at its first match, and lists Freshdesk by creation time (a ticket deleted or moved to spam on a page
  * already read still shifts the next one up unseen); without bounds the scan allows 100 pages in the polling order.
  * On Freshservice it reads the workspace `workspaceId`, or the primary one without it. The descriptions come with the
- * listing; a ticket listed without one is read by itself, because it proves nothing about the marker.
+ * listing; a ticket listed without one is read by itself, because it proves nothing about the marker. A scan without a
+ * match ends with a check that the listing does not cut descriptions, which would hide the marker at their end. Without
+ * bounds a match is the whole ticket, because the recovery keeps it as the created record; with bounds it can be the row.
  */
 export async function findFreshCreationMarker(client: Pick<FreshClient, 'getUpdatedTickets' | 'getTicket'>, marker: string, createdAt: string,
   bounds?: { maxPages?: number; deadline?: number; now?: () => number }, workspaceId?: number): Promise<FreshTicket[]> {
@@ -69,6 +76,8 @@ export async function findFreshCreationMarker(client: Pick<FreshClient, 'getUpda
   const trace = currentTrace();
   let pages = 0;
   let listed = 0;
+  /** Tickets judged by their listed description, with its length. */
+  const judged: Array<{ id: number; length: number }> = [];
   /** The scan's one INFO summary at its return. */
   const summarize = (found: FreshTicket[]): FreshTicket[] => {
     if (trace) {
@@ -81,6 +90,25 @@ export async function findFreshCreationMarker(client: Pick<FreshClient, 'getUpda
     if (bounds?.deadline !== undefined && (bounds.now ?? Date.now)() >= bounds.deadline) {
       throw new CreationScanIncompleteError('the Freshworks scan ran out of time');
     }
+  };
+  /**
+   * The tickets whose marker the listing cut off (with bounds the first one). A listing that cuts descriptions cuts the
+   * longest one, so the tickets are read by themselves, longest first, until one has no more text than its row: usually
+   * the first.
+   */
+  const findCutOff = async (): Promise<FreshTicket[]> => {
+    let read = 0;
+    const found: FreshTicket[] = [];
+    for (const row of judged.sort((a, b) => b.length - a.length)) {
+      checkDeadline();
+      read++;
+      const ticket = await client.getTicket(row.id);
+      if (descriptionOf(ticket).includes(marker)) found.push(ticket);
+      if ((bounds && found.length > 0) || descriptionOf(ticket).length <= row.length) break;
+    }
+    trace?.debug(`Freshworks marker scan: ${read} tickets read to check that the listing gives whole descriptions, matches [${found.map(ticket => ticket.id).join(', ')}]`,
+      { read, matches: found.map(ticket => ticket.id) });
+    return found;
   };
   for (let page = 1; page <= (bounds?.maxPages ?? 100); page++) {
     checkDeadline();
@@ -96,20 +124,23 @@ export async function findFreshCreationMarker(client: Pick<FreshClient, 'getUpda
       // Listings shift while tickets are updated during paging, so repeats are expected and harmless here.
       if (seen.has(Number(candidate.id))) continue;
       seen.add(Number(candidate.id));
-      if (candidate.description === undefined) { checkDeadline(); read++; }
-      const ticket = candidate.description === undefined ? await client.getTicket(Number(candidate.id)) : candidate;
-      if (String(ticket.description ?? ticket.description_text ?? '').includes(marker)) {
+      const described = candidate.description !== undefined;
+      if (!described) { checkDeadline(); read++; }
+      const ticket = described ? candidate : await client.getTicket(Number(candidate.id));
+      if (descriptionOf(ticket).includes(marker)) {
         // One match already refuses an operator's reject: stop, so a later bound or provider error cannot discard it.
         pageMatches.push(Number(ticket.id));
         if (bounds) {
           if (trace) traceScanPage(trace, page, tickets, read, pageMatches);
           return summarize([ticket]);
         }
-        matches.push(ticket);
+        matches.push(described ? await client.getTicket(Number(candidate.id)) : ticket);
+      } else if (described) {
+        judged.push({ id: Number(candidate.id), length: descriptionOf(candidate).length });
       }
     }
     if (trace) traceScanPage(trace, page, tickets, read, pageMatches);
-    if (tickets.length < 30) return summarize(matches);
+    if (tickets.length < 30) return summarize(matches.length > 0 ? matches : await findCutOff());
   }
   if (bounds?.maxPages !== undefined) {
     throw new CreationScanIncompleteError(`more than ${bounds.maxPages} pages of Freshworks tickets changed since the creation attempt`);
