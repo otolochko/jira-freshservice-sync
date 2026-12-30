@@ -13,6 +13,7 @@
     "dev:web": "node scripts/build-web.mjs --watch",
     "start": "node dist/server.js",
     "docker:up": "APP_BUILD=$(git describe --tags --always --dirty) docker compose up -d --build",
+    "docker:up:live": "APP_BUILD=$(git describe --tags --always --dirty) docker compose -f docker-compose.live-test.yml up -d --build",
     "dev": "tsx watch src/server.ts",
     "lint": "eslint .",
     "test": "npm run build && node --test dist/tests/*.test.js && node --test scripts/*.test.mjs",
