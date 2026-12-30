@@ -703,6 +703,15 @@ test('the condition section follows the directions of the row and the rule, and 
   assert.deepEqual(titles(held, 'JIRA_TO_FRESH').map((b: unknown[]) => [b[0], b[1]]), [['jiraFilters', false], ['freshFilters', true]]);
   d.app.removeFieldCondition('freshFilters');
   assert.equal(d.app.selectedFieldMapping.condition.freshFilters, undefined);
+  // One it can take is still sent with the rule, so it stays in view after the rule's direction changed.
+  const unused = { ...row, condition: { freshFilters: [leaf('')] } };
+  assert.deepEqual(titles(unused, 'JIRA_TO_FRESH').map((b: unknown[]) => b[2]), ['Jira → Freshworks: only when the Jira issue matches',
+    'Freshworks → Jira: only when the ticket matches (not used now: the rule does not sync this way)']);
+  d.app.saveFieldSettings();
+  assert.equal(d.app.fieldConditionError, 'The condition for Freshworks → Jira has a condition without a field. Fill it in or remove it.');
+  d.app.removeFilterNode('freshFilters', 'condition', [0]);
+  assert.deepEqual(plain(d.app.fieldConditionBlocks.map((b: any) => b.side)), ['jiraFilters']);
+  assert.equal(d.app.fieldConditionText({ ...unused, condition: { freshFilters: [leaf('status')] } }), '', 'the badge shows only what applies');
 });
 
 test('wizardPayload leaves out a side the row does not sync; the form keeps it', () => {

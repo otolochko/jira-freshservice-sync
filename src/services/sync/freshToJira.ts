@@ -16,7 +16,7 @@ import { jiraStatusLeftUnsynced } from './statusHold.js';
 import { hasConditions, ruleForRecord, traceMappingConditions } from './mappingCondition.js';
 import { describeTriggerFilters, matchesTriggerFilters, resolveActiveTriggerFilters, traceTriggerFilters } from './triggerFilters.js';
 import type { JiraClient } from '../jira/jiraClient.js';
-import { buildFreshBaseline, buildJiraBaseline, calculateChecksum, changedMappingSignatureKeys, comparedSignatures, completeJiraBaseline, firstFieldChange, jiraFieldMatches, jiraStatusCategory, jiraTargetSnapshot, keepValueMapping, mappingSignatures, recordJiraWrite, signaturesAfterRun, type SignatureRun, snapshotFieldChanges, startingSignatures, storedJiraDescription, valueMappingReplay, withValueMappings, type SnapshotFieldChange } from './linkSnapshots.js';
+import { buildFreshBaseline, buildJiraBaseline, calculateChecksum, changedMappingSignatureKeys, comparedSignatures, completeJiraBaseline, firstFieldChange, jiraFieldMatches, jiraFieldRoot, jiraStatusCategory, jiraTargetSnapshot, keepValueMapping, mappingSignatures, recordJiraWrite, signaturesAfterRun, type SignatureRun, snapshotFieldChanges, startingSignatures, storedJiraDescription, valueMappingReplay, withValueMappings, type SnapshotFieldChange } from './linkSnapshots.js';
 import { applyInitialJiraStatus, JiraTransitionUnavailableError, jiraTransitionHops, jiraTransitionOptions, transitionJiraIssue } from './jiraTransitions.js';
 import { hasStatusRowsFor, resolveFreshStatusToJira } from './statusPriorityMapping.js';
 import { inlineImageRegistry } from './attachmentSync.js';
@@ -462,8 +462,9 @@ export async function handleFreshEvent(ctx: SyncHandlerContext, event: FreshSync
       // rows are the ones of the last sync here, so this records nothing a later edit of them should be compared with.
       const recordedSnapshot = link.metadata?.freshSnapshot;
       const mappedSnapshot = recordedSnapshot && withValueMappings('FRESH', recordedSnapshot, integration);
-      // A condition that ended changes no mapped value, so it is recorded here (JFSHD-95).
-      const recordedSignatures = hasConditions(integration, 'FRESH_TO_JIRA') ? signaturesAfterRun(mappingRun, integration, 'FRESH_TO_JIRA') : previousFreshMappings ?? freshMappingSignatures;
+      // A condition that ended changes no mapped value, so it is recorded here (JFSHD-95), but never from an older read.
+      const recordedSignatures = hasConditions(integration, 'FRESH_TO_JIRA') && !staleUpdate ? signaturesAfterRun(mappingRun, integration, 'FRESH_TO_JIRA')
+        : link.metadata?.freshMappingSignatures ?? freshMappingSignatures;
       if (mappedSnapshot !== recordedSnapshot || !isDeepStrictEqual(recordedSignatures, link.metadata?.freshMappingSignatures)) {
         link.metadata = { ...link.metadata, freshMappingSignatures: recordedSignatures,
           ...(!previousFreshMappings ? { pendingJiraFields } : {}),
@@ -657,7 +658,7 @@ export async function handleFreshEvent(ctx: SyncHandlerContext, event: FreshSync
           }
           // What Jira put into a field this creation left out because of a condition, such as a default, is no later edit (JFSHD-95).
           if (!recoveredCreation) for (const mapping of integration.fieldMappings.filter(m => m.conditionUnmet === 'FRESH_TO_JIRA')) {
-            const key = jiraTargetField(mapping.jiraField);
+            const key = jiraFieldRoot(mapping.jiraField);
             if (!Object.hasOwn(appliedCustom, key) && Object.hasOwn(fields, key)) appliedCustom[key] = fields[key];
           }
         }
@@ -1461,6 +1462,9 @@ export async function handleFreshEvent(ctx: SyncHandlerContext, event: FreshSync
             if (!skipRecoveryStatus && Object.keys(currentSnapshot.customFields || {}).length === 0) {
               currentSnapshot.customFields = extractJiraCustomFields(fields, integration.fieldMappings, snapshotSource?.key ?? link.jiraIssueKey);
             }
+            // As on a creation: what Jira put into a field left out because of a condition is no later edit (JFSHD-95).
+            const leftOut = integration.fieldMappings.filter(m => m.conditionUnmet === 'FRESH_TO_JIRA' && !(skipRecoveryStatus && isJiraStatusField(m.jiraField)));
+            currentSnapshot.customFields = { ...extractJiraCustomFields(fields, leftOut, snapshotSource?.key ?? link.jiraIssueKey), ...currentSnapshot.customFields };
             link.metadata = { ...link.metadata, jiraSnapshot: withValueMappings('JIRA', currentSnapshot, integration) };
           }
         }

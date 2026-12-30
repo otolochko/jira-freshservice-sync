@@ -80,7 +80,9 @@ current remote state with that baseline via `normalizeDescription` / `fieldsChan
   update leaves out `impact` and `urgency` (and `tags`). After a Jira → Freshworks write of a mapped `impact` or `urgency`
   the baseline therefore holds the value as sent (`High (ID: 3)`), or none after a creation, and the next Freshworks poll
   takes the stored code for an edit and copies it back to Jira. A value mapping that is not one to one then changes the
-  Jira value (two Jira options for one code). A fix has to record the code or read the ticket back.
+  Jira value (two Jira options for one code). A creation that leaves the field out (a create switch off, a condition not met)
+  has no baseline for it either, so the default Freshservice gives the ticket goes to Jira. Reading the ticket back covers
+  both cases; recording the code that was sent covers only the first.
 - **Text templates and labels ⟷ tags (JFSHD-110, §36):** a created record's snapshot holds its stored, rendered title;
   a copy back removes only this pair's creation affix and leaves the snapshots raw; a labels ⟷ tags write records the
   merged list it wrote, and an equal set is not written. Check: the round tests of `src/tests/titleTemplates.test.ts` and
@@ -5332,7 +5334,8 @@ docs/database.md (the trace file); behaviour: docs/sync-engine.md (Debug traces)
   comparison do not see it. The mapping signatures do: a field that a conditional row can write has the signature of the one
   row that fills it for the record, and none when no row does. A row that starts to fill its field therefore sends its value
   once, and a condition that ends sends nothing: the target keeps its value. The end is recorded all the same, also by a run
-  that finds the checksum unchanged and returns early (`signaturesAfterRun`).
+  that finds the checksum unchanged and returns early (`signaturesAfterRun`), but never by a read that is older than the last
+  synced one (`staleUpdate`): its condition fields are old too.
   - **Why:** the field a condition reads is often not mapped. While the early return saved nothing, the pair still said that
     the row filled the field: the next row took over from it and cleared an agent's value with its empty one.
 - **Rule (in step):** a row that is **in step** sends nothing when it starts: its field has already had the present value of its
@@ -5360,14 +5363,15 @@ docs/database.md (the trace file); behaviour: docs/sync-engine.md (Debug traces)
   so an upgrade sends nothing; `isInStep` reads that form too, so a first condition on a field re-sends nothing either, and
   `comparedSignatures` knows the row that filled a field when its last condition is removed.
 - **Rule (creation):** what Jira puts into a field that a creation left out because of a condition (a default) becomes the
-  baseline, or the next run takes it for an edit and overwrites the ticket's value.
+  baseline, also when a recovery finishes the creation, or the next run takes it for an edit and overwrites the ticket's
+  value.
 - **Rule (conflicts):** the `LAST_WINS` comparison leaves out a mapped field whose row does not apply. The run writes nothing
   there, so an edit of that field in the target must not hold back the other fields. The status, priority and assignee /
   responder are always compared, as for a row that is switched off.
 - **Rule:** the API refuses a condition for a direction the row does not sync (nothing would check it, and the row would look
   conditional while it always syncs) and one on a row into the title or description (`conditionRefusal`). The condition object
   is strict for the same reason: a misspelt key would drop it. The editor must never drop a condition on its own except for a
-  direction the row does not sync.
+  direction the row does not sync. One for a direction that only the rule does not sync is kept, sent and shown as not used.
   - **Why no title or description:** a creation needs a subject and summary, and descriptions have image, file and marker
     paths of their own that would all have to follow the switch.
 - **Known remainders:**
@@ -5386,6 +5390,10 @@ docs/database.md (the trace file); behaviour: docs/sync-engine.md (Debug traces)
   - When the first run after a field gets its first condition, or loses its last one, is a write of the other direction, a
     row that reads the written field keeps the state it had before the edit. A row that was in step then sends the value
     only with the next change of its source; one that never applied sends it back once, as an added row does.
+  - When Jira cannot be read right after a creation, a default it gave a field left out by a condition goes to the ticket
+    once, as a default priority does (§30).
+  - On Freshservice a condition on `tags`, `impact` or `urgency` is not known at the start of a pair created from Jira: the
+    answer to the creation leaves them out (JFSHD-222). The first Freshworks run records which rows apply.
   - Two rows of one rule whose conditions both read a field that the other direction writes can switch each other. Each
     switch sends at most once per real change, so it settles, but the last writer decides.
 - **Check:** `src/tests/conditionalFieldMappings.test.ts` (creation, switches both ways, empty sources, echoes with a lossy

@@ -290,11 +290,14 @@ export function signaturesAfterRun(run: SignatureRun, integration: IntegrationRu
   const { current, stored = {}, compared } = run;
   const rows = conditionalRows(integration, direction);
   const filling = fillingRows(rows, direction);
-  const changed = (m: FieldMapping): boolean => Boolean(run.sourceChanged?.(m));
+  // The label/tag filter decides which items a labels <-> tags row sends, so an edit of it counts like a new source.
+  const changed = (m: FieldMapping): boolean => Boolean(run.sourceChanged?.(m)) || (isLabelTagMapping(m) && stored['@labelTagFilter'] !== current['@labelTagFilter']);
   const wrote = (m: FieldMapping): boolean => Boolean(run.forced) || changed(m) || compared?.[signatureKey(m, direction)] !== current[signatureKey(m, direction)];
   const inStep = rows.filter(m => {
     const filler = filling.find(other => mappingTarget(other, direction) === mappingTarget(m, direction));
     if (filler === m && wrote(m)) return !run.undelivered?.(m);
+    // It started without a change: in step, or with an empty source, which this pair is not to be cleared with later either.
+    if (filler === m && stored[signatureKey(m, direction)] !== current[signatureKey(m, direction)]) return true;
     return isInStep(stored, integration, direction, m) && !changed(m) && !(filler && wrote(filler));
   });
   return inStep.length ? { ...current, ...Object.fromEntries(inStep.map(m => [rowSignature(m), ''])) } : current;
@@ -327,7 +330,8 @@ function signaturesAfterWrite(stored: Record<string, string> | undefined, integr
   const [sameWritten, sameSource] = written === 'JIRA_TO_FRESH' ? [sameFresh, sameJira] : [sameJira, sameFresh];
   const signatures = { ...stored };
   for (const row of conditionalRows(integration, back).filter(m => fields.has(m) && !isLabelTagMapping(m))) {
-    const writer = integration.fieldMappings.find(m => isActiveMapping(m, written, false) && sameWritten(m, row));
+    // A row that is on only for creations writes the initial status, also when a later run finishes it.
+    const writer = [false, true].map(isCreate => integration.fieldMappings.find(m => isActiveMapping(m, written, isCreate) && sameWritten(m, row))).find(Boolean);
     if (writer && sameSource(writer, row)) signatures[rowSignature(row)] = '';
     else if (fields.get(row)) delete signatures[rowSignature(row)];
   }
@@ -476,7 +480,7 @@ export function fieldsChangedSince(previous: EntityFieldSnapshot | undefined, cu
 }
 
 /** A Jira field's root for comparing mappings: without `fields.` and sub-path, and `summary` for its `title` alias. */
-const jiraFieldRoot = (field: string): string => {
+export const jiraFieldRoot = (field: string): string => {
   const root = field.replace(/^fields\./, '').split('.')[0];
   return root === 'title' ? 'summary' : root;
 };

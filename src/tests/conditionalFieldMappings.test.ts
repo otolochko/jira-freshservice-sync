@@ -275,6 +275,36 @@ test('a condition that ends is recorded also when no mapped value changed with i
   assert.equal(back.issue.fields.customfield_1, 'user');
 });
 
+test('an older read of the record records no condition', async t => {
+  // The row fills its field and is not in step: the other direction replaced its source. A read from before the condition held must not end it.
+  const s = scenario(t, [row('customfield_1', 'cf_a'), row('customfield_1', 'cf_b', { direction: J2F, condition: { jiraFilters: BUG } })], { jira: { ...type('Bug'), customfield_1: 'one' } });
+  const back = scenario(t, [row('customfield_1', 'cf_a'), row('customfield_2', 'cf_a', { direction: F2J, condition: { freshFilters: KIND_BUG } })], { custom: { cf_kind: 'Bug', cf_a: 'one' } });
+  await s.fromJira();
+  await back.fromFresh();
+  s.editFresh({ cf_a: 'two' });
+  back.editJira({ customfield_1: 'two' });
+  assert.deepEqual([await s.fromFresh(), await back.fromJira()], [[{ customfield_1: 'two' }], [{ cf_a: 'two' }]]);
+  assert.deepEqual([await s.fromJira(), await back.fromFresh()], [[], []]);
+  s.editFresh({ cf_b: 'agent' });
+  back.editJira({ customfield_2: 'user' });
+  await s.fromFresh();
+  await back.fromJira();
+  const before = [s.link().metadata, back.link().metadata];
+  const older = '2026-01-01T09:00:00.000Z';
+  const issue = structuredClone(s.issue), ticket = structuredClone(back.ticket);
+  Object.assign(issue.fields, type('Task'), { updated: older });
+  Object.assign(ticket, { updated_at: older }).custom_fields.cf_kind = 'Other';
+  const { getIssue } = s.clients.jiraClient, { getTicket } = back.clients.freshClient;
+  s.clients.jiraClient.getIssue = async () => structuredClone(issue);
+  back.clients.freshClient.getTicket = async () => structuredClone(ticket);
+  assert.deepEqual([await s.fromJira({ issue }), await back.fromFresh({ ticket })], [[], []]);
+  assert.deepEqual([s.link().metadata, back.link().metadata], before);
+  s.clients.jiraClient.getIssue = getIssue;
+  back.clients.freshClient.getTicket = getTicket;
+  assert.deepEqual([await s.fromJira(), await back.fromFresh()], [[], []]);
+  assert.deepEqual([s.ticket.custom_fields.cf_b, back.issue.fields.customfield_2], ['agent', 'user']);
+});
+
 test('a value another row wrote into the source is sent when the condition holds again', async t => {
   for (const writtenWhile of ['Other', 'Bug']) {
     const s = scenario(t, [row('customfield_1', 'cf_b', { direction: J2F }), row('customfield_3', 'cf_b', { direction: F2J, condition: { freshFilters: KIND_BUG } })], { custom: { cf_kind: 'Bug', cf_b: 'one' } });
@@ -400,14 +430,29 @@ test('a write that changes nothing keeps a row in step', async t => {
 });
 
 test('a default Jira gave a field that the creation left out is not sent to the ticket', async t => {
-  for (const condition of [{ freshFilters: KIND_BUG }, { freshFilters: KIND_BUG, jiraFilters: BUG }]) {
-    const s = scenario(t, [row('customfield_1', 'cf_cause', { condition })], { custom: { cf_kind: 'Other', cf_cause: 'leak' }, jiraDefaults: { customfield_1: { value: 'Unknown' } } });
+  for (const field of ['customfield_1', 'fields.customfield_1.value']) for (const condition of [{ freshFilters: KIND_BUG }, { freshFilters: KIND_BUG, jiraFilters: BUG }]) {
+    const s = scenario(t, [row(field, 'cf_cause', { condition })], { custom: { cf_kind: 'Other', cf_cause: 'leak' }, jiraDefaults: { customfield_1: { value: 'Unknown' } } });
     assert.deepEqual(await s.fromFresh(), [{}]);
     assert.deepEqual(await s.fromJira(), []);
     s.editJira(type('Bug'));
     assert.deepEqual(await s.fromJira(), []);
     s.editJira({ customfield_1: { value: 'Outage' } });
     assert.deepEqual(await s.fromJira(), [{ cf_cause: 'Outage' }], 'an edit is');
+  }
+  // The answer of the creation is lost, and a later run recovers the issue by its marker.
+  for (const others of [[], [row('customfield_2', 'cf_other')]]) {
+    const s = scenario(t, [...others, row('customfield_1', 'cf_cause', { condition: { freshFilters: KIND_BUG } })],
+      { custom: { cf_kind: 'Other', cf_cause: 'leak', cf_other: 'x' }, jiraDefaults: { customfield_1: { value: 'Unknown' } }, rule: { jiraIssueType: 'Task' } });
+    const client = s.clients.jiraClient, create = client.createIssue;
+    client.createIssue = async (input: any) => { await create(input); s.issue.fields.priority = { name: input.priorityName }; throw Object.assign(new Error('socket hang up'), { code: 'ECONNRESET' }); };
+    client.findCreationMarker = async () => [structuredClone(s.issue)];
+    client.getCreationStatusHistory = async () => 'unchanged';
+    await assert.rejects(s.fromFresh());
+    await s.fromFresh();
+    await s.fromFresh();
+    assert.equal(s.link().metadata?.pendingCreationRecovery, undefined, 'the recovery is finished');
+    assert.deepEqual(await s.fromJira(), [], `recovered, ${others.length} other rows`);
+    assert.equal(s.ticket.custom_fields.cf_cause, 'leak');
   }
 });
 
@@ -620,6 +665,19 @@ test('an initial status that failed is applied when the condition holds again af
   await refused.fromFresh();
   refused.editFresh({ cf_kind: 'Bug' });
   assert.deepEqual(await refused.fromFresh(), [{ status: 'Done' }]);
+  // A retry that applies it through a row that is on only for creations keeps the way back in step.
+  const states = [{ from: 'Done', to: 'finished' }, { from: 'Done', to: 'closed' }];
+  const createOnly = scenario(t, [row('status', 'cf_state', { direction: F2J, syncOnUpdate: false, valueMapping: states }),
+    row('status', 'cf_state', { direction: J2F, valueMapping: states, condition: { jiraFilters: BUG } })], { custom: { cf_state: 'closed' } });
+  const apply = createOnly.clients.jiraClient.transitionIssueToStatus;
+  createOnly.clients.jiraClient.transitionIssueToStatus = async () => { throw new Error('unavailable'); };
+  await assert.rejects(createOnly.fromFresh());
+  createOnly.clients.jiraClient.transitionIssueToStatus = apply;
+  assert.deepEqual(await createOnly.fromFresh(), [{}, { status: 'Done' }], 'the creation and the retried status');
+  await createOnly.fromJira();
+  createOnly.editJira(type('Bug'));
+  assert.deepEqual(await createOnly.fromJira(), []);
+  assert.equal(createOnly.ticket.custom_fields.cf_state, 'closed');
   // The retry that applies no status leaves the way back in step.
   const both = scenario(t, [row('status', 'cf_state', { condition: { freshFilters: KIND_BUG, jiraFilters: BUG } })], { custom: { cf_kind: 'Bug', cf_state: 'Done' } });
   both.clients.jiraClient.transitionIssueToStatus = async () => { throw new Error('unavailable'); };
@@ -740,12 +798,17 @@ test('an edit of the conditions alone sends nothing where the same row fills the
   filling.editJira({ labels: ['touched'] });
   assert.deepEqual(await filling.fromJira(), []);
   // The row applied before the edit too, and started without sending its empty value.
-  const empty = scenario(t, [when(first, 'Bug')], { jira: { customfield_1: null }, custom: { cf_cause: 'agent' } });
-  await empty.fromJira();
-  empty.editJira(type('Bug'));
-  assert.deepEqual(await empty.fromJira(), []);
-  empty.saveRows([first]);
-  assert.deepEqual(await empty.fromJira(), []);
+  for (const removedAs of ['Bug', 'Task']) {
+    const empty = scenario(t, [when(first, 'Bug')], { jira: { customfield_1: null }, custom: { cf_cause: 'agent' } });
+    await empty.fromJira();
+    empty.editJira(type('Bug'));
+    assert.deepEqual(await empty.fromJira(), []);
+    empty.editJira(type(removedAs));
+    assert.deepEqual(await empty.fromJira(), []);
+    empty.saveRows([first]);
+    empty.editJira({ labels: ['touched'] });
+    assert.deepEqual(await empty.fromJira(), [], `removed while the issue is a ${removedAs}`);
+  }
 });
 
 test('a row without a condition added to a rule sends an empty value too, as before conditions existed', async t => {
@@ -804,6 +867,23 @@ test('labels and tags: a merge of the other direction does not count as the whol
   back.editFresh({ cf_kind: 'Bug' });
   assert.deepEqual(await back.fromFresh(), [{ labels: ['x', 'a', 'b'] }]);
   await back.assertSettled();
+});
+
+test('a label/tag filter edited while the condition is not met applies when the condition holds again', async t => {
+  for (const direction of [J2F, F2J]) {
+    const forward = direction === J2F, items = ['a', 'b'];
+    const s = scenario(t, [row('labels', 'tags', { direction, condition: forward ? { jiraFilters: BUG } : { freshFilters: KIND_BUG } })],
+      { jira: { ...type('Bug'), labels: forward ? items : [] }, custom: { cf_kind: 'Bug' }, fresh: { tags: forward ? [] : items }, rule: { labelTagFilter: { mode: 'ALLOW', patterns: ['a'] } } });
+    const run = forward ? s.fromJira : s.fromFresh, key = forward ? 'tags' : 'labels';
+    const turn = (name: string) => forward ? s.editJira(type(name)) : s.editFresh({ cf_kind: name });
+    assert.deepEqual(await run(), [{ [key]: ['a'] }]);
+    turn('Task');
+    await run();
+    s.saveRule({ labelTagFilter: { mode: 'ALLOW', patterns: ['a', 'b'] } });
+    assert.deepEqual(await run(), [], 'not while the condition is not met');
+    turn('Bug');
+    assert.deepEqual(await run(), [{ [key]: ['a', 'b'] }], direction);
+  }
 });
 
 // --- A manual link and the preview ---

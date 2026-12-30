@@ -176,8 +176,8 @@ export function wizardMappingsPart() {
     },
 
     /**
-     * The directions of the condition section of the open field settings: those the row and the rule sync, and any that
-     * holds a condition the row cannot take, whatever the rule syncs, so that it can be removed.
+     * The directions of the condition section of the open field settings: those the row and the rule sync, and any of the row
+     * that holds a condition, whatever the rule syncs. The save sends that one too, so it can be seen, completed and removed.
      */
     get fieldConditionBlocks(): FieldConditionBlock[] {
       const row = this.selectedFieldMapping;
@@ -186,10 +186,10 @@ export function wizardMappingsPart() {
         const refusal = conditionRefusal(row as unknown as FieldMapping, direction);
         const refused = refusal !== null;
         const held = !!row.condition?.[side]?.length;
-        if (refusal === 'DIRECTION' || (!this.ruleSyncs(direction) && !(refused && held))) return [];
+        if (refusal === 'DIRECTION' || (!this.ruleSyncs(direction) && !held)) return [];
         const way = this.conditionDirectionLabel(direction);
         const title = refused ? `${way}: this row writes the title or description, which takes no condition.`
-          : `${way}: only when the ${fieldSide === 'jira' ? 'Jira issue' : 'ticket'} matches`;
+          : `${way}: only when the ${fieldSide === 'jira' ? 'Jira issue' : 'ticket'} matches${this.ruleSyncs(direction) ? '' : ' (not used now: the rule does not sync this way)'}`;
         return [{ side, fieldSide, title, refused, held }];
       });
     },

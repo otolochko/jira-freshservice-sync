@@ -414,8 +414,9 @@ export async function handleJiraEvent(ctx: SyncHandlerContext, event: JiraSyncEv
       const categoryOutdated = recordedSnapshot !== undefined && recordedSnapshot.statusCategory !== currentJiraSnapshot.statusCategory;
       const mappedSnapshot = recordedSnapshot && withValueMappings('JIRA', recordedSnapshot, integration);
       const snapshotOutdated = categoryOutdated || mappedSnapshot !== recordedSnapshot;
-      // A condition that ended changes no mapped value, so it is recorded here (JFSHD-95).
-      const recordedSignatures = hasConditions(integration, 'JIRA_TO_FRESH') ? signaturesAfterRun(mappingRun, integration, 'JIRA_TO_FRESH') : previousJiraMappings ?? jiraMappingSignatures;
+      // A condition that ended changes no mapped value, so it is recorded here (JFSHD-95), but never from an older read.
+      const recordedSignatures = hasConditions(integration, 'JIRA_TO_FRESH') && !staleUpdate ? signaturesAfterRun(mappingRun, integration, 'JIRA_TO_FRESH')
+        : link.metadata?.jiraMappingSignatures ?? jiraMappingSignatures;
       if (snapshotOutdated || !isDeepStrictEqual(recordedSignatures, link.metadata?.jiraMappingSignatures)) {
         link.metadata = {
           ...link.metadata,
