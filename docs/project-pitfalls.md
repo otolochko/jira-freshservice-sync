@@ -76,7 +76,7 @@ current remote state with that baseline via `normalizeDescription` / `fieldsChan
   Freshworks custom-field change detection (`jiraToFresh.ts`) uses it instead of comparing JSON text, so the stored
   snapshots stay as read (raw) and existing links see no change after the upgrade. Check:
   `src/tests/jiraFieldShaping.test.ts`, `src/tests/typedJiraFieldSync.test.ts`.
-- **Known open defect (seen live 2026-12-30, without a ticket yet):** the answer of Freshservice to a ticket create or
+- **Known open defect (JFSHD-222, seen live 2026-12-30):** the answer of Freshservice to a ticket create or
   update leaves out `impact` and `urgency` (and `tags`). After a Jira → Freshworks write of a mapped `impact` or `urgency`
   the baseline therefore holds the value as sent (`High (ID: 3)`), or none after a creation, and the next Freshworks poll
   takes the stored code for an edit and copies it back to Jira. A value mapping that is not one to one then changes the
