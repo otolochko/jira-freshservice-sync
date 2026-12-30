@@ -144,7 +144,19 @@ export async function applyDeletionPolicy(ctx: SyncHandlerContext, integrationId
     const close = rule.onRemoteDelete === 'CLOSE_COUNTERPART';
     // The note first: a note added to a closed ticket can reopen it through the helpdesk's own automations.
     const noteKey = close && !rule.remoteDeleteClose?.addNote ? null : await addDeletionNote(ctx, survivor);
-    if (close) await closeSurvivor(ctx, survivor, noteKey !== null);
+    if (close) {
+      let now: Pick<Survivor, 'issue' | 'ticket'> = survivor;
+      if (noteKey) {
+        // An automation can have reopened the record because of the note, and the operator can have taken the closing back.
+        now = issue ? { issue: await clients.jiraClient.getIssue(link.jiraIssueKey), ticket: null }
+          : { issue: null, ticket: await clients.freshClient.getTicket(link.freshTicketId) };
+        if (activeRule()?.onRemoteDelete !== 'CLOSE_COUNTERPART') {
+          currentTrace()?.info(goneMeanwhile);
+          return;
+        }
+      }
+      await closeSurvivor(ctx, survivor, now);
+    }
     db.setDeletionPolicyState(link.id, 'DONE');
     // Last: until then a repeated job knows about its note by the reservation, also on a rule that writes no markers.
     if (noteKey) {
@@ -211,17 +223,17 @@ function withCloseChanges(recorded: EntityFieldSnapshot | undefined, before: Ent
  * Moves the surviving record to the status of `remoteDeleteClose`; one that is already closed stays as it is. The status
  * it has afterwards goes into its baseline, with whatever the close changed, or the next poll would take that for an edit
  * and send it to the deleted record. Nothing else does: an edit of the survivor that was never delivered stays one, for
- * the day the record comes back. After a note (`noted`) the record is read again: an automation can have reopened it, and
- * what that changed belongs to the policy, too.
+ * the day the record comes back. `now` is the record after the note: what an automation changed because of it belongs to
+ * the policy, too.
  */
-async function closeSurvivor({ db }: SyncHandlerContext, { rule, link, clients, reason, issue, ticket }: Survivor, noted: boolean): Promise<void> {
+async function closeSurvivor({ db }: SyncHandlerContext, { rule, link, clients, reason, issue, ticket }: Survivor, now: Pick<Survivor, 'issue' | 'ticket'>): Promise<void> {
   const { jiraClient, freshClient } = clients;
   const log = (status: 'SUCCESS' | 'SKIPPED', message: string) => db.addLog({ id: crypto.randomUUID(), integrationId: rule.id,
     jiraKey: link.jiraIssueKey, freshId: link.freshTicketId, triggerSource: 'POLLING', action: issue ? 'UPDATE_ISSUE' : 'UPDATE_TICKET', status, message });
   if (issue) {
     const target = rule.remoteDeleteClose?.jiraStatus;
     if (!target) throw new Error('The rule names no Jira status for the issue of a deleted ticket');
-    let current = noted ? await jiraClient.getIssue(link.jiraIssueKey) : issue;
+    let current = now.issue!;
     if (jiraStatusCategory(current.fields?.status) === 'done') log('SKIPPED', `Jira ${link.jiraIssueKey} is already closed; ${reason}`);
     else {
       try {
@@ -242,7 +254,7 @@ async function closeSurvivor({ db }: SyncHandlerContext, { rule, link, clients, 
   } else {
     const target = rule.remoteDeleteClose?.freshStatus;
     if (!target) throw new Error('The rule names no Freshworks status for the ticket of a deleted issue');
-    let current = noted ? await freshClient.getTicket(link.freshTicketId) : ticket!;
+    let current = now.ticket!;
     let update: Parameters<typeof freshClient.updateTicket>[1] = { status: current.status };
     if ([4, 5, target, ...(rule.freshClosedStatuses ?? [])].includes(Number(current.status))) log('SKIPPED', `Freshworks #${link.freshTicketId} is already closed; ${reason}`);
     else {

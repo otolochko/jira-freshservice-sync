@@ -291,6 +291,37 @@ test('a closed record that the note reopens is closed again, and nothing the aut
   });
 });
 
+test('closing taken back while the note is written: the note stays, the record is not closed', async t => {
+  const both = { ...CLOSE, remoteDeleteClose: { ...CLOSE.remoteDeleteClose, addNote: true } };
+  await t.test('only mark the pair', async t => {
+    const w = world(t, both);
+    await w.deleted('jira');
+    w.hooks.addNote = [act => { w.save({ onRemoteDelete: undefined, remoteDeleteClose: undefined }); return act(); }];
+    await w.wait(DELAY + 1); await w.sweep();
+    assert.deepEqual(w.writes.map(write => write.fresh), ['note']);
+    assert.equal(w.mark()!.policy, undefined);
+  });
+  await t.test('only the note', async t => {
+    const w = world(t, both);
+    await w.deleted('fresh');
+    w.hooks.addComment = [act => { w.save({ onRemoteDelete: 'ADD_INTERNAL_NOTE', remoteDeleteClose: undefined }); return act(); }];
+    await w.wait(DELAY + 1); await w.sweep();
+    assert.deepEqual(w.writes.map(write => write.jira), ['comment']);
+    assert.equal(w.mark()!.policy, 'DONE');
+  });
+  await t.test('switched off: closed once it is on again, without a second note', async t => {
+    const w = world(t, both);
+    await w.deleted('jira');
+    w.hooks.addNote = [act => { w.save({ enabled: false }); return act(); }];
+    await w.wait(DELAY + 1);
+    assert.deepEqual(w.writes.map(write => write.fresh), ['note']);
+    assert.equal(w.mark()!.policy, 'PENDING');
+    w.save({ enabled: true });
+    await w.sweep();
+    assert.deepEqual(w.writes.map(write => write.fresh), ['note', 'update']);
+  });
+});
+
 test('CLOSE_COUNTERPART leaves a record that is already closed, and its later poll does not reach the deleted one', async t => {
   await t.test('ticket Resolved', async t => {
     const w = world(t, CLOSE);

@@ -5219,7 +5219,7 @@ docs/database.md (the trace file); behaviour: docs/sync-engine.md (Debug traces)
   followed by one more read of the issue: the delay is long over by then, and with the access just restored the first 404 is
   old.
 - **Rule:** the rule is read again after the provider reads and decides then: an operator who switches it off, or changes the
-  policy, while the job reads must not see the record closed.
+  policy, while the job reads must not see the record closed. The same check follows the note, before the close.
 - **Rule:** a `REMOTE_DELETION` job never clears the mark. It completes whatever made the 404, so with a lasting 404 of a file
   every sweep would fail, alert, be cleared and start over. Finding both records, it sets `policy` to `FOUND`. The mark keeps
   the pair out of the sweep, so the sweep queues this job for it instead: with nothing in its place, a real deletion after one
@@ -5251,9 +5251,10 @@ docs/database.md (the trace file); behaviour: docs/sync-engine.md (Debug traces)
 - **Rule:** a Jira 404 alone is no deletion of a comment. An account that lost a role sees every comment restricted to it
   disappear, on every issue. `countDeletedComments` reads the deletions from the issue's history, where a hidden comment
   leaves nothing; minus the ones already settled (`countForgottenComments`) there must be one for each missing comment, or
-  none is marked. Only deletions since the first comment of the pair was recorded count (`commentLedgerStart`). The start is
-  one per pair, like the settled count: with a start per comment the subtraction would take away deletions that were not
-  counted. The history holds the old text as wiki markup, so an entry cannot be tied to one comment.
+  none is marked. Only deletions since ten minutes before the first comment of the pair was recorded count
+  (`commentLedgerStart`); the ten minutes are for a comment that is deleted while its copy is delivered. The start is one per
+  pair, like the settled count: with a start per comment the subtraction would take away deletions that were not counted. The
+  history holds the old text as wiki markup, so an entry cannot be tied to one comment.
 - **Rule:** only a copy is ever written. The two ids of a row look alike when the *copy* was deleted, and writing the wrong
   side would overwrite a person's comment. `synced_comments.source` names the side the comment was written on; a row from
   before that column needs our comment marker of the deleted original in the copy, read before the write: a copy missing from

@@ -501,8 +501,8 @@ export async function syncFreshConversationsToJira(
 }
 
 /**
- * How many comments were deleted from the Jira issue that the ledger of the pair has not settled. Only since its first
- * comment was recorded: an older deletion is none of a recorded comment, and would stand for one that is only hidden.
+ * How many comments were deleted from the Jira issue that the ledger of the pair has not settled. Only since about the time
+ * its first comment was recorded: an older deletion is none of a recorded comment, and would stand for one that is only hidden.
  */
 async function unsettledJiraDeletions(db: AppDatabase, jiraClient: JiraClient, jiraKey: string, syncLinkId: string): Promise<number> {
   return await jiraClient.countDeletedComments(jiraKey, db.commentLedgerStart(syncLinkId) ?? new Date(0)) - db.countForgottenComments(syncLinkId, 'JIRA');

@@ -1192,7 +1192,7 @@ With `ADD_INTERNAL_NOTE` or `CLOSE_COUNTERPART`, the 404 also sets the mark's `p
 | Both are gone | Nothing; one `SKIPPED` entry | `DONE` |
 | One is gone, and the rule does not sync from that side | Nothing; one `SKIPPED` entry | `DONE` |
 | One is gone | Applies the policy to the other record | `DONE` |
-| The rule is off, or was switched off while the job read the records | Nothing | stays `PENDING` |
+| The rule is off, or was switched off while the job read the records or wrote the note | Nothing more | stays `PENDING` |
 | Another error (401, 403, 5xx, timeout) | Retried like any job; a 429 defers it without an attempt | stays `PENDING` |
 
 - **Direction.** A deletion travels like any other change. A deleted Jira issue acts on the ticket only when the rule syncs Jira → Freshworks, and a deleted ticket acts on the issue only when it syncs Freshworks → Jira.
@@ -1224,7 +1224,7 @@ With `onCommentDelete: MARK_DELETED`, a comment pass lists all comments of the s
 - The author header goes with the text. The visibility of the copy does not change, and files and images that were already copied stay.
 - Each copy is written once. Deleting a copy never touches the original.
 - A copy of a visibility the rule no longer syncs is left alone.
-- **Jira.** A comment the sync account may not see is missing from the list and answers 404 exactly like a deleted one, for example after the account lost a role. Only the history of the issue tells them apart: Jira records each deletion there. So the missing comments that answer 404 are marked only when the history holds at least as many deletions as there are such comments, not counting deletions already handled and those from before the pair's first recorded comment. Otherwise all their copies are left as they are, with one `SKIPPED` entry per comment (none for a row saved before the ledger recorded the side), and the next pass looks again.
+- **Jira.** A comment the sync account may not see is missing from the list and answers 404 exactly like a deleted one, for example after the account lost a role. Only the history of the issue tells them apart: Jira records each deletion there. So the missing comments that answer 404 are marked only when the history holds at least as many deletions as there are such comments, not counting deletions already handled and those from more than ten minutes before the pair's first recorded comment. Otherwise all their copies are left as they are, with one `SKIPPED` entry per comment (none for a row saved before the ledger recorded the side), and the next pass looks again.
 - **Freshworks.** The conversations are listed a second time; there is no read of one conversation.
 - **The copy is not found, either.** A Jira copy that answers 404 may be hidden, too. While the history shows no deletion that is not handled yet, nothing is settled: one `SKIPPED` entry (none for a row without a recorded side), and the next pass tries again.
 - A copy that was marked is not used again: if the comment shows up again after all, it is copied as a new one.

@@ -3254,9 +3254,12 @@ export class AppDatabase {
     })();
   }
 
-  /** When the first comment of the pair was recorded; null without one. No recorded comment was deleted before. */
+  /**
+   * Since when a recorded comment of the pair can have been deleted; null without one. Ten minutes before the first record:
+   * a comment is recorded only after its copy was delivered and can be deleted meanwhile, and the provider's clock may differ.
+   */
   commentLedgerStart(syncLinkId: string): Date | null {
-    const { at } = this.db.prepare('SELECT MIN(created_at) AS at FROM synced_comments WHERE sync_link_id = ?').get(syncLinkId) as { at: string | null };
+    const { at } = this.db.prepare("SELECT datetime(MIN(created_at), '-10 minutes') AS at FROM synced_comments WHERE sync_link_id = ?").get(syncLinkId) as { at: string | null };
     return at ? new Date(`${at.replace(' ', 'T')}Z`) : null;
   }
 
