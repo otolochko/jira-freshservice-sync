@@ -12,6 +12,7 @@ import { classifySyncError } from '../queue/errorClassifier.js';
 import { applyRateLimit, rateLimitedConnections, type RateLimitPause } from '../queue/rateLimitPause.js';
 import { findPreferredFieldMapping, mappedJiraUsers } from './fieldMappers.js';
 import { closesFreshTicket } from './freshResolveFields.js';
+import { clearedFreshFields, sentFreshCodes, unknownAfterCreation } from './freshWriteAnswer.js';
 import type { IntegrationClients } from './handlerContext.js';
 import { jiraTransitionOptions, transitionSetup } from './jiraTransitions.js';
 import { isLabelTagMapping } from './labelTagMerge.js';
@@ -193,8 +194,10 @@ function addLinkArtifacts({ jira, fresh }: SyncRequests, rule: IntegrationRule):
   }
 }
 
-function addTicketCreate(requests: SyncRequests, rule: IntegrationRule): void {
+function addTicketCreate(requests: SyncRequests, rule: IntegrationRule, result: RulePreviewResult): void {
   requests.fresh.push('create ticket');
+  const { written, read } = unknownAfterCreation(rule, sentFreshCodes(sentFields(result)));
+  if (written.length || read.length) requests.fresh.push('read back after create');
   if (rule.jiraCustomFieldForTicketId) requests.jira.push('ticket id field');
   addLinkArtifacts(requests, rule);
   requests.fresh.push('marker cleanup: read', 'marker cleanup: write');
@@ -215,6 +218,7 @@ function addIssueCreate(requests: SyncRequests, rule: IntegrationRule, result: R
 
 /** The fields the sync writes on the target: without the rows of the source record and of the comment copies. */
 const targetRows = (result: RulePreviewResult) => result.fields.filter(field => !field.onSource && field.field !== 'comment header');
+const sentFields = (result: RulePreviewResult) => Object.fromEntries(targetRows(result).map(field => [field.field, field.proposed]));
 
 function addTicketUpdate({ jira, fresh }: SyncRequests, rule: IntegrationRule, result: RulePreviewResult, facts: SyncRequestFacts, targetRead: boolean): void {
   const rows = new Map(targetRows(result).map(field => [field.field, field]));
@@ -238,6 +242,7 @@ function addTicketUpdate({ jira, fresh }: SyncRequests, rule: IntegrationRule, r
   // An error of the payload stops the run after this read.
   if (result.errors.length > 0) return;
   if (writes) fresh.push('update ticket');
+  if (clearedFreshFields(sentFields(result)).length) fresh.push('read back after update');
   const idField = rule.jiraCustomFieldForTicketId;
   if (idField && !facts.issue?.fields?.[idField]) jira.push('ticket id field');
 }
@@ -299,7 +304,7 @@ export function estimateSyncRequests(stored: IntegrationRule, result: RulePrevie
   if (held || (result.errors.length > 0 && !(toFresh && result.action === 'UPDATE' && result.fields.length > 0))) return requests;
 
   if (result.action === 'CREATE') {
-    if (toFresh) addTicketCreate(requests, rule);
+    if (toFresh) addTicketCreate(requests, rule, result);
     else addIssueCreate(requests, rule, result);
   } else if (toFresh) addTicketUpdate(requests, rule, result, facts, targetRead);
   else addIssueUpdate(requests, rule, result, facts, targetRead);
