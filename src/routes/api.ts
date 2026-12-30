@@ -221,6 +221,8 @@ const integrationSchema = z.object({
   direction: directionSchema.optional(), conflictResolution: z.enum(['LAST_WINS', 'JIRA_WINS', 'FRESH_WINS']).optional(),
   syncComments: z.boolean().optional(), syncAttachments: z.boolean().optional(), syncOnlyPublicAttachments: z.boolean().optional(),
   syncInternalNotes: z.boolean().optional(), syncInlineImages: z.boolean().optional(), pairingCommentEnabled: z.boolean().optional(), technicalSignaturesEnabled: z.boolean().optional(), jiraUnflaggedCommentVisibility: z.enum(['INTERNAL', 'PUBLIC']).optional(),
+  onRemoteDelete: z.enum(['MARK_MISSING', 'ADD_INTERNAL_NOTE', 'CLOSE_COUNTERPART']).optional(), onCommentDelete: z.enum(['IGNORE', 'MARK_DELETED']).optional(),
+  remoteDeleteClose: z.object({ jiraStatus: statusName.optional(), freshStatus: positiveId.optional(), addNote: z.boolean().optional() }).optional(),
   jiraCustomFieldForTicketId: optionalText, freshCustomFieldForIssueKey: optionalText,
   freshResolveFields: z.array(freshResolveFieldSchema).max(20).optional(), freshBypassMandatoryOnResolve: z.boolean().optional(),
   jiraTransitionFields: jiraTransitionFieldsSchema.optional(), jiraTransitionPaths: jiraTransitionPathsSchema.optional(),
@@ -500,6 +502,9 @@ type BulkPreviewBody = { integrationId?: string; rule?: Parameters<typeof buildI
 /** Applies POST /integrations defaults for absent optional fields, preserving values from an existing rule. */
 function buildIntegrationRule(body: Omit<Partial<IntegrationRule>, keyof NullableRuleSettings> & NullableRuleSettings & Pick<IntegrationRule, 'jiraProjectKey' | 'jiraIssueType'>,
   existing: IntegrationRule | null): IntegrationRule {
+  // The defaults (MARK_MISSING, IGNORE) are stored as absent, so a rule saved before these settings records no change.
+  const onRemoteDelete = body.onRemoteDelete ?? existing?.onRemoteDelete;
+  const close = onRemoteDelete === 'CLOSE_COUNTERPART' ? body.remoteDeleteClose ?? existing?.remoteDeleteClose : undefined;
   const rule: IntegrationRule = {
     id: body.id || crypto.randomUUID(),
     name: body.name || `${body.jiraProjectKey} ⟷ Freshworks`,
@@ -530,6 +535,9 @@ function buildIntegrationRule(body: Omit<Partial<IntegrationRule>, keyof Nullabl
     jiraTransitionFields: body.jiraTransitionFields ?? existing?.jiraTransitionFields ?? [],
     jiraTransitionPaths: body.jiraTransitionPaths ?? existing?.jiraTransitionPaths ?? [],
     freshClosedStatuses: body.freshClosedStatuses ?? existing?.freshClosedStatuses ?? [],
+    onRemoteDelete: onRemoteDelete === 'MARK_MISSING' ? undefined : onRemoteDelete,
+    remoteDeleteClose: close && { ...close, addNote: close.addNote || undefined },
+    onCommentDelete: (body.onCommentDelete ?? existing?.onCommentDelete) === 'MARK_DELETED' ? 'MARK_DELETED' : undefined,
     titleTemplates: body.titleTemplates !== undefined ? normalizeTitleTemplates(body.titleTemplates) : existing?.titleTemplates,
     commentHeaderTemplates: body.commentHeaderTemplates !== undefined ? normalizeCommentHeaderTemplates(body.commentHeaderTemplates) : existing?.commentHeaderTemplates,
     labelTagFilter: body.labelTagFilter !== undefined ? body.labelTagFilter ?? undefined : existing?.labelTagFilter,
@@ -1805,6 +1813,10 @@ export async function apiRoutes(
     }
     if (rule.enabled && (!rule.jiraConnectionId || !rule.freshConnectionId)) {
       return { status: 400, error: 'An enabled integration requires both a Jira connection and a Freshworks connection' };
+    }
+    if (rule.onRemoteDelete === 'CLOSE_COUNTERPART') {
+      if (rule.direction !== 'FRESH_TO_JIRA' && !rule.remoteDeleteClose?.freshStatus) return { status: 400, error: 'Closing the other record needs a Freshworks status for the ticket of a deleted Jira issue' };
+      if (rule.direction !== 'JIRA_TO_FRESH' && !rule.remoteDeleteClose?.jiraStatus) return { status: 400, error: 'Closing the other record needs a Jira status for the issue of a deleted ticket' };
     }
     // Polling would rediscover, and duplicate, the pairs the reconcile has not linked yet.
     if (rule.enabled && db.hasRunningReconcile(rule.id)) return { status: 409, error: RECONCILE_RUNNING_ERROR };

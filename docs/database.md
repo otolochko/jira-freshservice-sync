@@ -90,6 +90,9 @@ erDiagram
         TEXT jira_transition_fields "JSON array of JiraTransitionField"
         TEXT jira_transition_paths "JSON array of JiraTransitionPath"
         TEXT fresh_closed_statuses "JSON array of custom closed Freshworks codes"
+        TEXT on_remote_delete "ADD_INTERNAL_NOTE | CLOSE_COUNTERPART (NULL = mark only)"
+        TEXT remote_delete_close "JSON RemoteDeleteClose"
+        TEXT on_comment_delete "MARK_DELETED (NULL = ignore)"
         TEXT title_templates "JSON TitleTemplates (NULL = unset)"
         TEXT comment_header_templates "JSON CommentHeaderTemplates (NULL = default headers)"
         TEXT label_tag_filter "JSON LabelTagFilter (NULL = no filter)"
@@ -150,6 +153,7 @@ erDiagram
         INTEGER fresh_note_id "Freshworks conversation note ID"
         TEXT content_hash "Cryptographic hash of normalized comment text"
         INTEGER target_private "Target copy visibility (1 private/internal, 0 public, NULL legacy)"
+        TEXT source "JIRA | FRESH: side the comment was written on; UNKNOWN: settled as unprovable (NULL: not recorded)"
         DATETIME created_at "Creation timestamp"
     }
 
@@ -184,7 +188,7 @@ erDiagram
 
     queue_jobs {
         TEXT id PK "Queue job UUID"
-        TEXT type "POLL_SYNC | MANUAL_SYNC | RESYNC_LINK"
+        TEXT type "POLL_SYNC | MANUAL_SYNC | RESYNC_LINK | REMOTE_DELETION"
         TEXT payload "JSON payload arguments"
         TEXT status "PENDING | PROCESSING | COMPLETED | FAILED"
         INTEGER attempts "Current attempt counter"
@@ -428,6 +432,9 @@ Databases created before the removal of the cosmetic rule group label keep an un
 | `jira_transition_fields` | `TEXT` | `NULL` (added via `ensureColumn`) | `'[]'` | JSON array of [`JiraTransitionField`](../src/types/index.ts): fields sent with the Jira transition into a status on Freshworks → Jira updates and creations. `NULL` or empty reads as `[]`. |
 | `jira_transition_paths` | `TEXT` | `NULL` (added via `ensureColumn`) | `'[]'` | JSON array of [`JiraTransitionPath`](../src/types/index.ts): intermediate statuses walked when the workflow has no direct transition. `NULL` or empty reads as `[]`. |
 | `fresh_closed_statuses` | `TEXT` | `NULL` (added via `ensureColumn`) | `'[]'` | JSON array of custom Freshworks status codes the linked-record sweep counts as closed besides 4 and 5. `NULL` or empty reads as `[]`. |
+| `on_remote_delete` | `TEXT` | `NULL` (added via `ensureColumn`) | `NULL` | `ADD_INTERNAL_NOTE` or `CLOSE_COUNTERPART`; `NULL` reads as `MARK_MISSING` ([Configuration §3.16](configuration.md#316-deleted-records-and-comments)). |
+| `remote_delete_close` | `TEXT` | `NULL` (added via `ensureColumn`) | `NULL` | JSON [`RemoteDeleteClose`](../src/types/index.ts) (`jiraStatus`, `freshStatus`, `addNote`) of `CLOSE_COUNTERPART`. |
+| `on_comment_delete` | `TEXT` | `NULL` (added via `ensureColumn`) | `NULL` | `MARK_DELETED`; `NULL` reads as `IGNORE`. |
 | `title_templates` | `TEXT` | `NULL` (added via `ensureColumn`) | `NULL` | JSON [`TitleTemplates`](../src/types/index.ts) (`freshSubject`, `jiraSummary`): titles of records the rule creates. `NULL` (written for an unset value) reads as unset. |
 | `comment_header_templates` | `TEXT` | `NULL` (added via `ensureColumn`) | `NULL` | JSON [`CommentHeaderTemplates`](../src/types/index.ts) (`freshNote`, `jiraComment`, each a template or `false`). `NULL` reads as unset: the default headers. |
 | `label_tag_filter` | `TEXT` | `NULL` (added via `ensureColumn`) | `NULL` | JSON [`LabelTagFilter`](../src/types/index.ts) (`mode`, `patterns`) for labels ⟷ tags field mappings. `NULL` reads as no filter. |
@@ -471,7 +478,7 @@ Maintains the authoritative bidirectional 1:1 mapping between a Jira issue and a
 | `jira_checksum` | `TEXT` | `NULL` | `NULL` | SHA-256 hash of last synced Jira issue payload for echo suppression. |
 | `fresh_checksum` | `TEXT` | `NULL` | `NULL` | SHA-256 hash of last synced Freshworks ticket payload for echo suppression. |
 | `last_synced_at` | `DATETIME` | `NULL` | `CURRENT_TIMESTAMP` | Timestamp when fields were last synchronized. |
-| `metadata` | `TEXT` | `NULL` | `NULL` | JSON `SyncLinkMetadata`: `jiraSnapshot`, `freshSnapshot`, mapping signatures and pending-recovery flags (including `pendingMarkerCleanup`, the target whose description still carries a creation marker); snapshots drive field diffs and stale-event checks. A snapshot's `statusMapping`, `priorityMapping` and `assigneeMapping` (`{ of, to }`) record what the rule mapped its `status`, `priority` and `assignee` to when the value was last sent or changed (the target of the row or user mapping, else the built-in guess or fallback). They are in no checksum. |
+| `metadata` | `TEXT` | `NULL` | `NULL` | JSON `SyncLinkMetadata`: `jiraSnapshot`, `freshSnapshot`, mapping signatures and pending-recovery flags (including `pendingMarkerCleanup`, the target whose description still carries a creation marker); snapshots drive field diffs and stale-event checks. A snapshot's `statusMapping`, `priorityMapping` and `assigneeMapping` (`{ of, to }`) record what the rule mapped its `status`, `priority` and `assignee` to when the value was last sent or changed (the target of the row or user mapping, else the built-in guess or fallback). They are in no checksum. `missingRemote` (`{ since, error, policy?, notBefore? }`) marks a pair one of whose records answered 404; `policy` is `PENDING` while the rule's [deletion policy](sync-engine.md#20-deleted-records-and-comments) has to run on that mark, `FOUND` when it found both records and the sweeps keep checking the pair, `DONE` after it ran, and absent when the rule only marks pairs; `notBefore` is when a `PENDING` policy may act. |
 
 ---
 
@@ -504,7 +511,8 @@ Tracks synced comments and conversation notes to prevent infinite duplicate loop
 | `jira_comment_id` | `TEXT` | `NULL` | `NULL` | Jira comment identifier. |
 | `fresh_note_id` | `INTEGER`| `NULL` | `NULL` | Freshworks conversation note identifier. |
 | `target_private` | `INTEGER` | `NULL` | `NULL` | Visibility the target copy was created with (`1` private/internal, `0` public); `NULL` for rows created before this column existed. Edits from an internal/private source are propagated only when this is `1`. Added by migration. |
-| `content_hash` | `TEXT` | `NOT NULL` | *None* | md5 of the source comment's plain text (`jiraCommentHash` / `freshNoteHash`). A row with only one id set is a comment or note seen but not copied: a manual link seeds one for every existing comment and conversation, and such a row is never copied or edited. Compared on every pass to detect source edits (formatting-only edits are not detected) and updated after an edit is propagated. |
+| `content_hash` | `TEXT` | `NOT NULL` | *None* | md5 of the source comment's plain text (`jiraCommentHash` / `freshNoteHash`). A row with only one id set is either a comment or note seen but not copied (a manual link seeds one for every existing comment and conversation; such a row is never copied or edited), or a copy whose original was deleted: after `onCommentDelete: MARK_DELETED` marked the copy, the id of the original is cleared. Compared on every pass to detect source edits (formatting-only edits are not detected) and updated after an edit is propagated. |
+| `source` | `TEXT` | `NULL` (added via `ensureColumn`) | `NULL` | `JIRA` or `FRESH`, the side the comment was written on; the other id is its copy. `NULL` for a row that records no copy and for a row saved before the column; such a row is acted on only when the copy carries our marker of the deleted comment, and becomes `UNKNOWN` (never acted on) when it does not. |
 | `created_at` | `DATETIME` | `NULL` | `CURRENT_TIMESTAMP` | Timestamp of comment sync. |
 
 ---
@@ -559,15 +567,15 @@ Persistent, retryable job queue for automatic `POLL_SYNC` jobs, manual sync, and
 | Column | Type | Constraints | Default | Description |
 | :--- | :--- | :--- | :--- | :--- |
 | `id` | `TEXT` | `PRIMARY KEY` | *None* | Queue job UUID. |
-| `type` | `TEXT` | `NOT NULL` | *None* | Job category: `'POLL_SYNC'`, `'MANUAL_SYNC'`, `'RESYNC_LINK'`. |
-| `payload` | `TEXT` | `NOT NULL` | *None* | JSON serialized arguments and event payload. A `RESYNC_LINK` payload (`ResyncLinkJobPayload`) may carry `direction`: the initial sync of a manual link, run that way only. |
+| `type` | `TEXT` | `NOT NULL` | *None* | Job category: `'POLL_SYNC'`, `'MANUAL_SYNC'`, `'RESYNC_LINK'`, `'REMOTE_DELETION'`. |
+| `payload` | `TEXT` | `NOT NULL` | *None* | JSON serialized arguments and event payload. A `RESYNC_LINK` payload (`ResyncLinkJobPayload`) may carry `direction`: the initial sync of a manual link, run that way only. A `REMOTE_DELETION` payload (`RemoteDeletionJobPayload`) is the same without `direction`. |
 | `status` | `TEXT` | `NOT NULL` | `'PENDING'` | Lifecycle state: `'PENDING'`, `'PROCESSING'`, `'COMPLETED'`, `'FAILED'`. |
 | `attempts` | `INTEGER` | `NOT NULL` | `0` | Number of executed execution attempts. |
 | `max_attempts` | `INTEGER` | `NOT NULL` | `5` | Maximum attempts before marking permanently `FAILED`. Gateway outage, network and authentication errors use `max(max_attempts, 12)`. |
 | `retry_budget` | `INTEGER` | `NULL` | `NULL` | Effective retry limit persisted for crash recovery; null uses `max_attempts`. Manual retry clears it. |
 | `last_error` | `TEXT` | `NULL` | `NULL` | The most recent real error (a failed attempt, a corrupt payload, crash recovery). Deferrals never write it. |
 | `dedup_key` | `TEXT` | `NULL` | `NULL` | Polling entity identity for coalescing waiting jobs; indexed with status. |
-| `priority` | `INTEGER` | `NOT NULL` | `0` | Claim tier (`QUEUE_PRIORITY` in `src/db/database.ts`; lower is claimed first): `10` `MANUAL` (`MANUAL_SYNC`, a manual link's initial `RESYNC_LINK`, the requeue of a creation-intent resolve or reject), `20` `DISCOVERY` (polling discovery and handler follow-ups; the default of `enqueuePollingEntities` and of `pushQueueJob` for types other than `MANUAL_SYNC`), `30` `RESYNC` (`enqueueResyncLinks`, the bulk resync), `40` `SWEEP` (the linked-record sweep). An enqueue of a record that already has a `PENDING` job sets `priority = MIN(priority, tier)`: a discovered change raises a waiting sweep job to `20`, and nothing lowers a tier. Every writer sets the tier explicitly; the column default `0` only exists for rows of older builds, which every start remaps (see below). |
+| `priority` | `INTEGER` | `NOT NULL` | `0` | Claim tier (`QUEUE_PRIORITY` in `src/db/database.ts`; lower is claimed first): `10` `MANUAL` (`MANUAL_SYNC`, a manual link's initial `RESYNC_LINK`, the requeue of a creation-intent resolve or reject), `20` `DISCOVERY` (polling discovery and handler follow-ups; the default of `enqueuePollingEntities` and of `pushQueueJob` for types other than `MANUAL_SYNC`), `30` `RESYNC` (`enqueueResyncLinks`, the bulk resync), `40` `SWEEP` (the linked-record sweep, and `enqueueRemoteDeletion`, which queues the deletion policy of a marked pair 15 minutes ahead, or at once from a sweep, and keeps a job of the pair that is already waiting). An enqueue of a record that already has a `PENDING` job sets `priority = MIN(priority, tier)`: a discovered change raises a waiting sweep job to `20`, and nothing lowers a tier. Every writer sets the tier explicitly; the column default `0` only exists for rows of older builds, which every start remaps (see below). |
 | `integration_id` | `TEXT` | `NULL` (added via `ensureColumn`) | `NULL` | The payload's `integrationId`, set by every insert, so the fair claim can group jobs by rule with an index. `NULL` (a payload without one) is a group of its own. |
 | `scheduled_at` | `DATETIME` | `NULL` | `CURRENT_TIMESTAMP` | Scheduled execution time (used for exponential backoff delays capped at 300 s, and for rate-limit parking and schedule, connection and busy-record postponement). What set it last is recorded in `scheduled_by`. |
 | `scheduled_by` | `TEXT` | `NULL` (added via `ensureColumn`) | `NULL` | What set `scheduled_at` last: `'RETRY'` (`failJob` with a delay) or a deferral kind, `'SCHEDULE'`, `'RATE_LIMIT'`, `'CONNECTION'` or `'RECORD_BUSY'` (`postponeJob`, and rate-limit parking for `'RATE_LIMIT'`). `NULL` when the job was queued or requeued (`retryFailedJobs` clears it) and for rows from before the column. The Queue page reads it as a stored hold while `scheduled_at` is in the future. |
@@ -670,7 +678,7 @@ Durable reservation table for non-idempotent comment, attachment, inline-image, 
 | Column | Type | Constraints | Default | Description |
 | :--- | :--- | :--- | :--- | :--- |
 | `intent_key` | `TEXT` | `PRIMARY KEY` | *None* | Deterministic composite key across `kind`, `integration_id`, `sync_link_id`, and `source_id`. |
-| `kind` | `TEXT` | `NOT NULL` | *None* | Side-effect kind (`COMMENT_*`, `ATTACHMENT_*`, `INLINE_*`, `TASK_*`). |
+| `kind` | `TEXT` | `NOT NULL` | *None* | Side-effect kind (`COMMENT_*`, `ATTACHMENT_*`, `INLINE_*`, `TASK_*`, `REMOTE_DELETED_NOTE`). |
 | `integration_id` | `TEXT` | `NOT NULL` | *None* | Integration that owns the reservation. |
 | `sync_link_id` | `TEXT` | `NOT NULL` | *None* | Parent `sync_links.id`. |
 | `source_id` | `TEXT` | `NOT NULL` | *None* | Source comment, attachment, or task identifier. |
@@ -792,7 +800,7 @@ One small row per execution; `rowid` follows the order traces were written, not 
 | `job_attempt` | `INTEGER` | The queue job's attempt number at the claim. |
 | `integration_id` | `TEXT` | The rule. No foreign key: traces outlive a deleted rule until retention removes them. |
 | `direction` | `TEXT` | `JIRA_TO_FRESH` or `FRESH_TO_JIRA`. |
-| `trigger_source` | `TEXT` | For `RUN` the Activity logs trigger source of the execution (`POLLING`, `MANUAL`, ...); for `POLL` `SCHEDULED` or `POLL_NOW`. |
+| `trigger_source` | `TEXT` | For `RUN` the Activity logs trigger source of the execution (`POLLING`, `MANUAL`, ..., `DELETION` for a deletion policy job); for `POLL` `SCHEDULED` or `POLL_NOW`. |
 | `jira_key`, `fresh_id` | `TEXT`, `INTEGER` | The record pair, when known (a counterpart created during the run is added). |
 | `rule_version` | `INTEGER` | The rule revision the run used (`stampRunRuleVersion`). |
 | `outcome` | `TEXT` | `NOT NULL`. See [Sync Engine §19](sync-engine.md#outcomes). |
@@ -1146,6 +1154,11 @@ export interface IntegrationRule {
   /** Custom Freshworks status codes the linked sweep counts as closed, besides Resolved (4) and Closed (5). */
   freshClosedStatuses?: number[];
 
+  /** What happens to the other record when a record of a pair was deleted; absent means MARK_MISSING. */
+  onRemoteDelete?: RemoteDeletePolicy; // 'MARK_MISSING' | 'ADD_INTERNAL_NOTE' | 'CLOSE_COUNTERPART'
+  remoteDeleteClose?: RemoteDeleteClose; // { jiraStatus?: string; freshStatus?: number; addNote?: boolean }
+  onCommentDelete?: 'IGNORE' | 'MARK_DELETED';
+
   /** Titles of records this rule creates; absent means the source title is copied unchanged. */
   titleTemplates?: TitleTemplates; // { freshSubject?: string; jiraSummary?: string }
   /** Header line of copied comments and notes; absent means the default headers. */
@@ -1219,6 +1232,14 @@ export interface SyncLinkMetadata {
   transferredDescriptionImages?: Array<[string, string, string?]>; // [omittedImageKey, Jira filename, Jira attachment id] of the description images transferred to Jira (no id in entries recorded before JFSHD-105)
   pendingMarkerCleanup?: { target: 'JIRA' | 'FRESH'; marker: string }; // creation marker still in the target description
   pendingJiraFields?: string[]; // Jira target fields rejected by the last update
+  missingRemote?: MissingRemote; // a record of the pair answered 404
+}
+
+export interface MissingRemote {
+  since: string;
+  error: string;
+  policy?: 'PENDING' | 'FOUND' | 'DONE'; // state of the rule's deletion policy for this mark
+  notBefore?: string; // when a PENDING policy may act
 }
 
 export interface SyncedTask {
@@ -1253,7 +1274,7 @@ export interface SyncLog {
 
 export interface QueueJob {
   id: string;
-  type: 'POLL_SYNC' | 'MANUAL_SYNC' | 'RESYNC_LINK';
+  type: 'POLL_SYNC' | 'MANUAL_SYNC' | 'RESYNC_LINK' | 'REMOTE_DELETION';
   payload: any;
   status: 'PENDING' | 'PROCESSING' | 'COMPLETED' | 'FAILED';
   attempts: number;
@@ -1271,6 +1292,8 @@ export interface ResyncLinkJobPayload {
   freshTicketId: number;
   direction?: 'JIRA_TO_FRESH' | 'FRESH_TO_JIRA'; // manual link's initial sync or a per-pair resync; without it the policy chooses
 }
+
+export type RemoteDeletionJobPayload = Omit<ResyncLinkJobPayload, 'direction'>;
 
 export interface IgnoredRecord {
   id: string;
@@ -1362,6 +1385,10 @@ ensureColumn('integrations', 'fresh_bypass_mandatory_on_resolve', 'INTEGER NOT N
 ensureColumn('integrations', 'jira_transition_fields', "TEXT DEFAULT '[]'");
 ensureColumn('integrations', 'jira_transition_paths', "TEXT DEFAULT '[]'");
 ensureColumn('integrations', 'fresh_closed_statuses', "TEXT DEFAULT '[]'");
+ensureColumn('integrations', 'on_remote_delete', 'TEXT');
+ensureColumn('integrations', 'remote_delete_close', 'TEXT');
+ensureColumn('integrations', 'on_comment_delete', 'TEXT');
+ensureColumn('synced_comments', 'source', 'TEXT');
 ensureColumn('integrations', 'title_templates', 'TEXT');
 ensureColumn('integrations', 'comment_header_templates', 'TEXT');
 ensureColumn('integrations', 'label_tag_filter', 'TEXT');
@@ -1440,6 +1467,9 @@ What changes:
 
 ### 2d. Folders and rule tags (no schema version change)
 The first start with JFSHD-179 creates [`rule_folders`](#317-rule_folders) and adds `integrations.folder_id` and `integrations.org_tags` with `ensureColumn`. `SCHEMA_VERSION` stays `3`; existing rules have no folder and no tags, and an earlier build ignores the table and the columns, so a rollback of the program needs no database step.
+
+### 2e. Deletion settings and comment origin (no schema version change)
+The first start with JFSHD-114 adds `integrations.on_remote_delete`, `remote_delete_close`, `on_comment_delete` and `synced_comments.source` with `ensureColumn`. `SCHEMA_VERSION` stays `3`; existing rules read the defaults, and existing comment rows have no `source` ([Sync Engine §20](sync-engine.md#deleted-comments-and-notes)).
 
 ### 3. ORM Mapping & Resilience
 Data reading methods (such as [`mapIntegrationRow()`](../src/db/database.ts)) provide safe defaults when parsing JSON columns:

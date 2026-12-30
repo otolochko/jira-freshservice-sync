@@ -86,15 +86,20 @@ Authentication uses HTTP Basic Auth with an Atlassian account email address and 
 | **Fields** | `GET` | `/rest/api/3/issue/{key}/editmeta` | `getEditMeta()` | Fetches editable fields with a five-minute cache (up to 200 issues) on the client, which the engine reuses until that connection's credentials change |
 | **Users** | `GET` | `/rest/api/3/user/assignable/search` | [`getAssignableUsers()`](../src/services/jira/jiraClient.ts) | Lists users assignable to a specific project; returns `[]` only on 403/404, other errors propagate |
 | **Comments** | `GET` | `/rest/api/3/issue/{key}/comment` | [`getComments()`](../src/services/jira/jiraClient.ts) | Retrieves all comments on an issue |
+| **Comments** | `GET` | `/rest/api/3/issue/{key}/comment/{id}` | [`getComment()`](../src/services/jira/jiraClient.ts) | Reads one comment that is missing from the listing, before its copy is marked as deleted; `null` on 404, other errors propagate |
+| **Issue history** | `GET` | `/rest/api/3/issue/{key}/changelog` | [`countDeletedComments()`](../src/services/jira/jiraClient.ts) | Counts the comments deleted from the issue since ten minutes before the pair's first recorded comment (a change of the field `comment` to nothing), all pages; read only when a copied comment is missing from the listing |
 | **Comments** | `POST` | `/rest/api/3/issue/{key}/comment` | [`addComment()`](../src/services/jira/jiraClient.ts) | Adds public or internal comment in ADF format |
 | **Attachments** | `POST` | `/rest/api/3/issue/{key}/attachments` | [`addAttachment()`](../src/services/jira/jiraClient.ts) | Uploads binary attachment via multipart form-data |
 | **Attachments** | `GET` | Content URL | [`downloadAttachment()`](../src/services/jira/jiraClient.ts) | Downloads binary attachment payload as an `ArrayBuffer` |
+| **Permissions** | `GET` | `/rest/api/3/mypermissions?projectKey=…&permissions=BROWSE_PROJECTS` | [`canBrowseProject()`](../src/services/jira/jiraClient.ts) | Asks whether the account may browse the project, before a deletion policy treats a 404 issue as deleted; `false` also on 404 |
 
 The connection diagnostics (`diagnosticRead()`, `diagnosticSearch()`; [`POST /api/connections/:id/diagnostics`](api-reference.md#post-apiconnectionsiddiagnostics)) read `myself`, `project`, `project/search`, `search/jql`, `project/{key}/statuses`, `field`, `priority`, `createmeta`, `user/assignable/search` and `GET /rest/api/3/mypermissions?projectKey=…&permissions=…`, one request each, ended after 10 seconds without data, at the 60-second deadline of the run or at 5 MiB.
 
 The settings check ([`POST /api/integrations/:id/metadata-check`](api-reference.md#post-apiintegrationsidmetadata-check)) also reads through `diagnosticRead()`: `myself`, the rule's project and its statuses, `field`, the create screen fields (options, and the priorities the project offers), `priority` and `user/bulk`, only those the rule needs after `myself`.
 
 ---
+
+Jira answers 404 for a deleted issue or comment, and also for one the account may not see. What the engine does with that before it acts on a deletion is in [Sync Engine §20](sync-engine.md#20-deleted-records-and-comments).
 
 ### Issue CRUD & State Transitions
 
@@ -267,6 +272,8 @@ The connection diagnostics (`diagnosticRead()`) read `agents/me`, one ticket, it
 The settings check reads through the same method: the ticket form fields (the other path on a 404) and, as the rule needs them, the pages of `agents`, `groups`, `companies` (Freshdesk), `departments` and `workspaces` (Freshservice).
 
 ---
+
+A deleted ticket stays in the trash for a while: per the Freshworks API documentation, `GET /api/v2/tickets/{id}` then answers with `deleted: true`, and an update of it is refused with HTTP 405. For a linked ticket the engine treats `deleted: true` as a 404 ([Sync Engine §20](sync-engine.md#marking-a-pair)).
 
 ### Incremental Polling Discovery
 

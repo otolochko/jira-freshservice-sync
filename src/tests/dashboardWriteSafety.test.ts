@@ -299,6 +299,7 @@ const EXPECTED: Record<string, { confirms: number; requests: Array<[string, stri
     name: 'Rule (copy)', jiraProjectKey: 'SD', jiraIssueType: 'Task', enabled: false, jiraConnectionId: 'j', freshConnectionId: 'f', slug: null,
     direction: 'BIDIRECTIONAL', conflictResolution: 'LAST_WINS', technicalSignaturesEnabled: true, jiraUnflaggedCommentVisibility: 'INTERNAL',
     freshResolveFields: [], freshBypassMandatoryOnResolve: false, jiraTransitionFields: [], jiraTransitionPaths: [], freshClosedStatuses: [],
+    onRemoteDelete: 'MARK_MISSING', onCommentDelete: 'IGNORE',
     workingOnWeekends: true, pollingIntervalSeconds: 120, resyncChecks: false,
     linkedSweep: { activeEnabled: true, activeIntervalMinutes: 15, closedEnabled: true, closedIntervalMinutes: 1440 },
     statusMappings: [], priorityMappings: [], userSync: { autoMapByEmail: true, userMappings: [] }, issueLinking: { syncRemoteLinks: true },

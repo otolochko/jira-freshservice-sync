@@ -1385,10 +1385,15 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
 
 ## 14. A completed job is not proof that both records exist
 
-- **Rule:** `missingRemote` is set and cleared only by the queue worker. It is cleared only after
+- **Rule:** a Freshworks ticket in the trash still answers its GET, with `deleted: true`. For a linked pair the Freshworks →
+  Jira run treats that like a 404 (it throws one before the lock), so the pair is marked whatever the rule's deletion policy
+  is (JFSHD-114). Before, such a pair went on syncing from the trashed ticket. A rule that syncs only Jira → Freshworks has no
+  such run. `spam: true` is not a deletion.
+- **Rule:** `missingRemote` is set and cleared only by the queue worker (the deletion policy changes only its `policy` and
+  `notBefore`, through `startDeletionPolicy` and `setDeletionPolicyState`, §56). It is cleared only after
   `SyncEngine.linkRecordsReadable` read both records of the pair with the pair's own rule (a ticket reported as
   deleted or answering with another id counts as missing). Never clear it from a handler result.
-- **Rule:** only `setSyncLinkMissingRemote` changes the mark. An update through `saveSyncLink` keeps the stored mark
+- **Rule:** only `setSyncLinkMissingRemote` sets or clears the mark. An update through `saveSyncLink` keeps the stored mark
   (or its absence) whatever the saved copy carries; only a new link takes the mark it is saved with. With several
   queue slots (§35) a run of the pair can hold a copy of the link read before another slot's 404 set the mark (that
   404 comes from a read, before the failing run took the pair's lock) or before a probe cleared it, and its snapshot
@@ -1403,7 +1408,9 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
   completes. Clearing the mark after any completed job re-admitted deleted pairs to the sweep and alerted again
   on every sweep (JFSHD-99). The check runs under the job watchdog, and a failed check (429, 5xx, timeout) keeps
   the mark without failing the job.
-- **Known remainders:** any 404 marks the pair, including a 404 from a sub-resource such as an attachment
+- What a rule does next with the surviving record is §56.
+- **Known remainders:** a Jira → Freshworks run that writes to a ticket in the trash still fails with the provider's 405
+  until a Freshworks read marks the pair. Any 404 marks the pair, including a 404 from a sub-resource such as an attachment
   download while both records exist (the next completed job then clears it again); a surviving-side job that does
   reach the missing record still logs `FAILED` and sends a non-permanent alert on each attempt; a one-way rule
   does not notice a deleted target while the source is unchanged. A pair with one surviving record cannot be
@@ -5190,3 +5197,103 @@ docs/database.md (the trace file); behaviour: docs/sync-engine.md (Debug traces)
   (`freshCustomFieldForIssueKey`, `jiraCustomFieldForTicketId`), the platform checks (ticket type on Freshservice, a
   field the product lacks: the warnings and the preview show those), conflict policy, filters, held statuses
   (`unsyncedStatus`, `pendingJiraTransition`) or whether Jira offers the transition (§30).
+
+## 56. A deletion is acted on once, after a second look
+
+`onRemoteDelete` and `onCommentDelete` (JFSHD-114) write to the record or the copy that is left.
+`src/services/sync/remoteDeletion.ts` does it for records, `markDeletedComments` in `commentSync.ts` for comments.
+
+- **Rule:** the 404 that marks a pair never triggers a write. It queues one `REMOTE_DELETION` job for 15 minutes later
+  (`REMOTE_DELETION_DELAY_MS`), which takes the pair's lock, reads both records from their own endpoints and acts only when
+  exactly one is gone (404, or `deleted: true`). Only a 404 is "gone": every other failure is thrown, so the job is retried.
+  Never act from an error message, the mark or a sub-resource answer.
+  - **Why:** any 404 marks a pair (§14), also one of a file or a comment list, a permission changed for a moment, or a ticket
+    trashed by mistake. Closing the other record cannot be taken back by the hub.
+- **Rule:** the delay belongs to the mark (`missingRemote.notBefore`), not to the job. A job of the pair can already be queued
+  or running when the policy starts (a sweep's, one of an earlier mark, one postponed by a gate), and the enqueue keeps it;
+  acting on it would close the other record moments after the first 404.
+- **Rule:** before it acts on a missing Jira issue, the job asks `mypermissions` whether the account can still browse the
+  project. If not, nothing is written and the policy waits. Jira gives the same 404 for a deleted and a hidden issue, and a
+  permission change or a removed project would otherwise close every ticket of the rule in one sweep. The question comes
+  before "both records are gone" and before the direction check, or a hidden issue would end the policy for good. A yes is
+  followed by one more read of the issue: the delay is long over by then, and with the access just restored the first 404 is
+  old.
+- **Rule:** the rule is read again after the provider reads and decides then: an operator who switches it off, or changes the
+  policy, while the job reads must not see the record closed. The same check follows the note, before the close.
+- **Rule:** a `REMOTE_DELETION` job never clears the mark. It completes whatever made the 404, so with a lasting 404 of a file
+  every sweep would fail, alert, be cleared and start over. Finding both records, it sets `policy` to `FOUND`. The mark keeps
+  the pair out of the sweep, so the sweep queues this job for it instead: with nothing in its place, a real deletion after one
+  false 404 would never be noticed. A record missing then gets its own delay (`PENDING`), not an action at once.
+- **Rule:** the policy runs once per mark. `missingRemote.policy` is `PENDING` from the 404 and `DONE` after the policy ran
+  or decided not to; a cleared mark takes it away. A pair marked without a policy has none, so choosing a policy never acts
+  on old deletions by itself; the next job that meets the 404 (a push, for example) starts it. For the same reason a
+  save that takes the rule back to `MARK_MISSING` cancels what is still `PENDING` or `FOUND`
+  (`dropWaitingDeletionPolicies`): an operator does that to stop the closing, and a policy chosen months later would act on
+  those pairs at once. A rule that is only switched off keeps them. The job's own 404 does not
+  queue it again (that would repeat every 15 minutes); the linked sweep queues what is still `PENDING`.
+- **Rule:** the policy follows the sync direction, like any other change: a deleted record acts only on a side the rule
+  writes to from there.
+- **Rule:** after `CLOSE_COUNTERPART` the survivor's status goes into its baseline (`recordFreshWrite` / `recordJiraWrite`),
+  also when it was already closed, with every field that differs between the reads before and after the close (a resolution,
+  an assignee set by the workflow). Those clear the checksum, and the next poll of the survivor would then
+  read the deleted record (`LAST_WINS`), fail and alert, so the checksum is set when nothing else differs from the baseline.
+  When something does, it is an edit that never reached the deleted record: a baseline that took it in would lose it if that
+  record comes back.
+- **Rule:** after the note the survivor is read again before its status is judged. A note can reopen a closed ticket through a
+  helpdesk automation; judged by the read from before, it would be logged as already closed and stay open.
+- **Rule:** the note goes through `deliverSideEffect`, before the status, and its reservation is completed only when the
+  policy is `DONE`: a rule without technical signatures has no marker to find it by. A reservation without an answer and
+  without a note to find does not hold the policy up: it is logged as maybe missing, never posted again. A cleared mark
+  deletes the reservation, because its source names that mark and nothing else would ever complete it.
+- **Rule:** a comment counts as deleted only when it is missing from a complete listing and from a second look (Jira: its own
+  GET; Freshworks: a second listing). Both listings are paged by offset, so a comment deleted while the pages are read moves
+  another one out of the list.
+- **Rule:** a Jira 404 alone is no deletion of a comment. An account that lost a role sees every comment restricted to it
+  disappear, on every issue. `countDeletedComments` reads the deletions from the issue's history, where a hidden comment
+  leaves nothing; minus the ones already settled (`countForgottenComments`) there must be one for each missing comment, or
+  none is marked. Only deletions since ten minutes before the first comment of the pair was recorded count
+  (`commentLedgerStart`); the ten minutes are for a comment that is deleted while its copy is delivered. The start is one per
+  pair, like the settled count: with a start per comment the subtraction would take away deletions that were not counted. The
+  history holds the old text as wiki markup, so an entry cannot be tied to one comment.
+- **Rule:** only a copy is ever written. The two ids of a row look alike when the *copy* was deleted, and writing the wrong
+  side would overwrite a person's comment. `synced_comments.source` names the side the comment was written on; a row from
+  before that column needs our comment marker of the deleted original in the copy, read before the write: a copy missing from
+  one listing is not known to be gone. The same holds for a copy that answers 404 in Jira: it can be hidden, and a row
+  settled then would keep the text of the deleted note for good. Never conclude the side from "neither our author
+  nor our marker": a copy written without markers under an earlier sync account looks like that, too. And a missing marker
+  proves nothing about the other side: the row becomes `UNKNOWN`, never the opposite source, which would later overwrite the
+  original when its copy is deleted.
+- **Rule:** settling a deleted comment deletes its reservations (`forgetDeletedComment`): a delivery is completed only while
+  its comment is listed, so they would keep the pair in the Inbox for good.
+- **Rule:** the placeholder carries an effect marker, not the comment's own marker, and the row forgets the original. So the
+  copy is written once, never flows back, and a comment that becomes visible again is copied as a new note.
+- **Known remainders:**
+  - An issue hidden by issue security, or moved to a project the account cannot browse, counts as deleted while the old
+    project can be browsed. The note says "was deleted, or the sync account can no longer see it".
+  - On an issue where, after the pair's first recorded comment, another comment was deleted that the ledger does not count (a
+    copy of ours, one never copied, one of a visibility the rule no longer syncs, or one whose row is `UNKNOWN`), a hidden
+    comment can still be taken for deleted. It is copied again when it becomes visible.
+  - On such an issue a hidden copy can likewise be taken for deleted; it then keeps the text of the deleted note. So can one
+    when a copied Jira comment was deleted in the same time and the Jira → Freshworks pass has not settled that one yet.
+  - A rule with both linked-record checks off has no sweep, so a policy left `PENDING` waits for the next 404 of the pair.
+  - A connection pointed at another Freshworks account with the confirmed site change makes its tickets answer 404, and the
+    policy believes it. The confirmation warns that the pairs would name unrelated records.
+  - Files and images already copied with a comment stay; so does a copy without markers whose row has no source.
+  - A restored record neither gets the status of the closed one nor reopens it.
+  - An edit of the survivor after the policy ran still tries to reach the deleted record and fails (§14). Unlink the pair (§17).
+  - When the close was accepted but its answer (or the read after it) was lost, the retry finds the record closed and cannot
+    tell the other fields the close or the note's automations changed from an edit: the next poll of the survivor can fail
+    and alert, and they are sent if the record comes back. An edit made between the two reads of a close is taken for a
+    change of the close.
+  - An automation that reopens the survivor only after it was read again (they run in the background) leaves it open, and the
+    next poll tries to send that status to the deleted record. The policy does not run twice.
+  - A transition path that fails part way with an error other than "no transition" leaves the reached status outside the
+    baseline until the retry, so one poll of the issue in between can fail.
+- **Check:** `src/tests/deletionPolicy.test.ts` (each policy both ways and its quiet polls, the second look, wrong 404s, lost
+  project, direction, rule off or changed, policy taken back, a note that reopens, schedule, lost answers, undelivered edits,
+  new deletion after a restore) and `src/tests/commentDeletion.test.ts` (both directions, deleted copies, hidden comments,
+  paging, visibility, rows without a source). Seen on a live Jira Cloud (2026-12-29): 404 for a deleted issue by key and by
+  id, for its comments, for a deleted comment and for `mypermissions` of an unknown project; deleting a comment moves the
+  issue's `updated` and adds one `comment` entry to its history, also for an internal or a restricted one; creating or
+  editing one adds none. The Freshworks side (trash answers `deleted: true`, writes to it 405) is from the official
+  documentation only.

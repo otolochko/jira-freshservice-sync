@@ -195,6 +195,11 @@ class RuleSettings {
     }
     for (const code of rule.freshClosedStatuses ?? []) this.freshStatuses.push({ value: code, setting: 'Closed statuses', stage: 'statuses' });
     if (toFresh) for (const row of rule.freshResolveFields ?? []) this.freshField(row.field, `Field on resolve / close ${row.field}`, 'statuses');
+    if (rule.onRemoteDelete === 'CLOSE_COUNTERPART') {
+      const { jiraStatus, freshStatus } = rule.remoteDeleteClose ?? {};
+      if (toJira && jiraStatus) this.statuses.push({ value: jiraStatus, setting: 'Status after a deletion', stage: 'features', moves: true });
+      if (toFresh && freshStatus) this.freshStatuses.push({ value: freshStatus, setting: 'Status after a deletion', stage: 'features' });
+    }
 
     this.jiraField(rule.jiraCustomFieldForTicketId, 'Jira field for the ticket ID', 'features');
     this.freshField(rule.freshCustomFieldForIssueKey, 'Freshworks field for the issue key', 'features');

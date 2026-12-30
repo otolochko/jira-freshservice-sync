@@ -4794,6 +4794,49 @@
               </div>
             </label>
 
+            <!-- Deleted records and comments -->
+            <div class="glass-card rounded-md p-4 border border-slate-800 sm:col-span-2 space-y-3">
+              <span class="block text-xs font-semibold text-fg">Deleted records and comments</span>
+              <div>
+                <label class="block text-xs font-medium text-fg" for="wizard-on-remote-delete">When a Jira issue or a ticket is deleted</label>
+                <select id="wizard-on-remote-delete" x-model="wizardForm.onRemoteDelete" class="mt-2 w-full rounded bg-slate-900 border border-slate-700 text-xs text-fg px-2 py-1.5">
+                  <option value="MARK_MISSING">Only mark the pair as missing a record</option>
+                  <option value="ADD_INTERNAL_NOTE">Add an internal note to the other record</option>
+                  <option value="CLOSE_COUNTERPART">Close the other record</option>
+                </select>
+                <span x-show="wizardForm.onRemoteDelete !== 'MARK_MISSING'" x-cloak class="block text-[11px] text-slate-400 mt-1.5">This runs once, 15 minutes after the sync first misses the record, if it is still missing then. It follows the sync direction. Jira gives the same answer for an issue the sync account may not see, so such an issue counts as deleted.</span>
+              </div>
+              <div x-show="wizardForm.onRemoteDelete === 'CLOSE_COUNTERPART'" x-cloak class="space-y-3">
+                <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div x-show="wizardForm.direction !== 'JIRA_TO_FRESH'">
+                    <label class="block text-[11px] text-slate-400 font-medium mb-1" for="wizard-remote-delete-jira-status">Jira status for the issue of a deleted ticket</label>
+                    <input id="wizard-remote-delete-jira-status" type="text" x-model="wizardForm.remoteDeleteClose.jiraStatus" list="wizard-jira-status-names" maxlength="255" placeholder="Done" class="w-full bg-slate-900 border border-slate-700 rounded-lg px-2.5 py-1.5 text-xs text-fg focus:border-blue-500">
+                  </div>
+                  <div x-show="wizardForm.direction !== 'FRESH_TO_JIRA'">
+                    <label class="block text-[11px] text-slate-400 font-medium mb-1" for="wizard-remote-delete-fresh-status">Status for the ticket of a deleted Jira issue</label>
+                    <select id="wizard-remote-delete-fresh-status" x-model="wizardForm.remoteDeleteClose.freshStatus" class="w-full bg-slate-900 border border-slate-700 rounded-lg px-2.5 py-1.5 text-xs text-fg">
+                      <option value="">Select a status...</option>
+                      <template x-for="st in getAvailableFreshStatuses(wizardForm.remoteDeleteClose.freshStatus)" :key="st.id">
+                        <option :value="st.id + ''" :selected="optionMatchesText(st.id, wizardForm.remoteDeleteClose.freshStatus)" x-text="st.id + ' - ' + st.name"></option>
+                      </template>
+                    </select>
+                  </div>
+                </div>
+                <label class="flex items-center gap-2 text-xs text-fg cursor-pointer" for="wizard-remote-delete-note">
+                  <input id="wizard-remote-delete-note" type="checkbox" x-model="wizardForm.remoteDeleteClose.addNote" class="rounded bg-slate-900 border-slate-700 text-blue-600 focus:ring-0">
+                  Also add an internal note
+                </label>
+              </div>
+              <div>
+                <label class="block text-xs font-medium text-fg" for="wizard-on-comment-delete">When a comment or note is deleted</label>
+                <select id="wizard-on-comment-delete" x-model="wizardForm.onCommentDelete" class="mt-2 w-full rounded bg-slate-900 border border-slate-700 text-xs text-fg px-2 py-1.5">
+                  <option value="IGNORE">Keep its copy</option>
+                  <option value="MARK_DELETED">Replace the text of its copy</option>
+                </select>
+                <span x-show="wizardForm.onCommentDelete === 'MARK_DELETED'" x-cloak class="block text-[11px] text-slate-400 mt-1.5">The copy then says [Original comment deleted]. Files that were already copied stay.</span>
+              </div>
+            </div>
+
             <!-- Remote Links sync -->
             <label class="glass-card rounded-md p-4 flex items-start gap-3 cursor-pointer border border-slate-800 hover:border-slate-700 transition-colors">
               <input type="checkbox" x-model="wizardForm.issueLinking.syncRemoteLinks" class="mt-0.5 rounded bg-slate-900 border-slate-700 text-blue-600 focus:ring-0">

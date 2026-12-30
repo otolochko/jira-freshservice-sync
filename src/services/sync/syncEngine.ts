@@ -19,6 +19,7 @@ import { syncJiraDescriptionImagesToFresh as embedJiraDescriptionImagesInFresh }
 import { handleFreshEvent as processFreshEvent } from './freshToJira.js';
 import { handleJiraEvent as processJiraEvent } from './jiraToFresh.js';
 import type { IntegrationClients, JiraResourceSyncOptions, RecordBusyDetail, SyncHandlerContext } from './handlerContext.js';
+import { applyDeletionPolicy as runDeletionPolicy } from './remoteDeletion.js';
 import { syncFreshTasksToJira as mirrorFreshTasksToJira, syncJiraSubtasksToFresh as mirrorJiraSubtasksToFresh } from './subtaskSync.js';
 
 /**
@@ -416,6 +417,12 @@ export class SyncEngine {
       message: `Resync queued for ${queued} linked records (${alreadyQueued} already queued)`
     });
     return { total: links.length, queued, alreadyQueued };
+  }
+
+  /** Applies the rule's `onRemoteDelete` to a pair marked as missing a record (a REMOTE_DELETION job). */
+  public async applyDeletionPolicy(integrationId: string, linkId: string, runId?: string): Promise<void> {
+    return this.traced({ kind: 'RUN', runId, integrationId, triggerSource: 'DELETION' },
+      () => withLogRun({ runId }, () => runDeletionPolicy(this.handlerContext(), integrationId, linkId)));
   }
 
   /** True only when both records of the link can be read with the link's own rule: the check before a "record missing" mark is cleared. */

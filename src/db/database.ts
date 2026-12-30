@@ -27,6 +27,8 @@ import {
   PollingScan,
   LinkedSweepConfig,
   MaintenanceResumeMode,
+  MissingRemote,
+  RemoteDeletionJobPayload,
   ResyncLinkJobPayload,
   ConnectionDependencies,
   ConnectionDependencyRule,
@@ -73,6 +75,12 @@ const PREVIOUS_KEY_ALONE_ERROR = 'SETTINGS_ENCRYPTION_KEY_PREVIOUS is set withou
 
 type CreationDirection = 'JIRA_TO_FRESH' | 'FRESH_TO_JIRA';
 
+/** Side-effect kind of the internal note about a deleted record (remoteDeletion.ts). */
+export const DELETION_NOTE_EFFECT = 'REMOTE_DELETED_NOTE';
+
+/** The side a copied comment was written on. */
+export type CommentSource = 'JIRA' | 'FRESH';
+
 /** Migration tasks that have not stopped: PAUSING and CANCELLING still finish the provider operation in flight. */
 const ACTIVE_MIGRATION_SQL = "('RUNNING', 'PAUSING', 'CANCELLING')";
 /** Finished tasks: `Clear Finished` deletes them and retention purges their items. A PAUSED one waits to be resumed. */
@@ -93,13 +101,15 @@ export const pollJobKey = (integrationId: string, direction: string, entityId: s
   JSON.stringify([integrationId, direction, entityId]);
 /** Dedup key of the RESYNC_LINK job of one link. */
 export const resyncJobKey = (integrationId: string, linkId: string): string => JSON.stringify(['RESYNC_LINK', integrationId, linkId]);
+/** Dedup key of the REMOTE_DELETION job of one link. */
+export const deletionJobKey = (integrationId: string, linkId: string): string => JSON.stringify(['REMOTE_DELETION', integrationId, linkId]);
 
 /**
  * Priority tiers of `queue_jobs.priority`; a lower value is claimed first. Disjoint from the 0 (normal) and 1 (background)
  * of older builds, which every start maps to these tiers.
  * MANUAL: work an operator started and waits for (manual sync and pushes, a manual link's initial sync, creation-intent
  * resolve and reject, a forced resync of one pair). DISCOVERY: records polling found changed, and handler follow-ups. RESYNC: a rule's bulk resync.
- * SWEEP: the linked-record sweep.
+ * SWEEP: the linked-record sweep and the deletion policy of a pair that misses a record.
  */
 export const QUEUE_PRIORITY = { MANUAL: 10, DISCOVERY: 20, RESYNC: 30, SWEEP: 40 } as const;
 export type QueuePriority = typeof QUEUE_PRIORITY[keyof typeof QUEUE_PRIORITY];
@@ -117,7 +127,7 @@ export interface EnqueuedPollingEntity {
  * What a metadata check of a rule (`integrations i`) is made for: the version of the check itself (raise the leading
  * number when the check compares something else), the rule version and both connections as they were last saved.
  */
-const METADATA_BASIS_SQL = `('2|' || COALESCE((SELECT MAX(r.version) FROM integration_revisions r WHERE r.integration_id = i.id), 0)
+const METADATA_BASIS_SQL = `('3|' || COALESCE((SELECT MAX(r.version) FROM integration_revisions r WHERE r.integration_id = i.id), 0)
   || '|' || COALESCE((SELECT x.id || ' ' || x.updated_at FROM connections x WHERE x.id = i.jira_connection_id), '')
   || '|' || COALESCE((SELECT x.id || ' ' || x.updated_at FROM connections x WHERE x.id = i.fresh_connection_id), ''))`;
 
@@ -179,7 +189,7 @@ export interface ClaimFairness {
 }
 
 /** The job types the worker runs as sync jobs: the connection and rate-limit gates apply to them (queueGates.ts). */
-export const SYNC_JOB_TYPES = ['POLL_SYNC', 'MANUAL_SYNC', 'RESYNC_LINK'] as const;
+export const SYNC_JOB_TYPES = ['POLL_SYNC', 'MANUAL_SYNC', 'RESYNC_LINK', 'REMOTE_DELETION'] as const;
 
 /** Fixed deferral reason of a job held back by its site's rate-limit pause (the worker's gate and parking). */
 export const RATE_LIMIT_DEFERRAL_REASON = 'Waiting for the provider rate limit of its connection';
@@ -214,10 +224,10 @@ const SCHEDULED_BY_KINDS = `('RETRY', 'SCHEDULE', 'RATE_LIMIT', 'CONNECTION', 'R
 /** A condition as 0 or 1: `x IN (...)` of a NULL column is NULL, which NOT would keep NULL. */
 const flagSql = (condition: string) => `IFNULL((${condition}), 0)`;
 /**
- * The jobs whose run checks the rule's operating schedule: polling jobs, and a job the schedule deferred before (a
- * resync that checks a pending status runs under it). Manual sync and other resyncs bypass it.
+ * The jobs whose run checks the rule's operating schedule: polling and deletion policy jobs, and a job the schedule
+ * deferred before (a resync that checks a pending status runs under it). Manual sync and other resyncs bypass it.
  */
-const SCHEDULED_JOB_SQL = `(type = 'POLL_SYNC' OR scheduled_by = 'SCHEDULE')`;
+const SCHEDULED_JOB_SQL = `(type IN ('POLL_SYNC', 'REMOTE_DELETION') OR scheduled_by = 'SCHEDULE')`;
 /**
  * The single definition of what holds a PENDING job, used for both its explanation and the `hold` filter, so the two
  * cannot disagree. Live holds mirror the worker's gates in claim order: maintenance before the claim, then the
@@ -989,6 +999,9 @@ export class AppDatabase {
         jira_transition_fields TEXT DEFAULT '[]',
         jira_transition_paths TEXT DEFAULT '[]',
         fresh_closed_statuses TEXT DEFAULT '[]',
+        on_remote_delete TEXT,
+        remote_delete_close TEXT,
+        on_comment_delete TEXT,
         title_templates TEXT,
         comment_header_templates TEXT,
         label_tag_filter TEXT,
@@ -1051,6 +1064,7 @@ export class AppDatabase {
         fresh_note_id INTEGER,
         content_hash TEXT NOT NULL,
         target_private INTEGER,
+        source TEXT,
         created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
         FOREIGN KEY (sync_link_id) REFERENCES sync_links(id) ON DELETE CASCADE
       );
@@ -1142,6 +1156,7 @@ export class AppDatabase {
     ensureColumn('queue_jobs', 'retry_budget', 'INTEGER');
     ensureColumn('synced_comments', 'target_private', 'INTEGER');
     ensureColumn('synced_comments', 'inline_media_complete', 'INTEGER');
+    ensureColumn('synced_comments', 'source', 'TEXT');
     ensureColumn('side_effect_intents', 'source_snapshot', 'TEXT');
     ensureColumn('creation_intents', 'source_snapshot', 'TEXT');
     ensureColumn('integrations', 'conflict_resolution', "TEXT DEFAULT 'LAST_WINS'");
@@ -1155,6 +1170,9 @@ export class AppDatabase {
     ensureColumn('integrations', 'jira_transition_fields', "TEXT DEFAULT '[]'");
     ensureColumn('integrations', 'jira_transition_paths', "TEXT DEFAULT '[]'");
     ensureColumn('integrations', 'fresh_closed_statuses', "TEXT DEFAULT '[]'");
+    ensureColumn('integrations', 'on_remote_delete', 'TEXT');
+    ensureColumn('integrations', 'remote_delete_close', 'TEXT');
+    ensureColumn('integrations', 'on_comment_delete', 'TEXT');
     ensureColumn('integrations', 'title_templates', 'TEXT');
     ensureColumn('integrations', 'comment_header_templates', 'TEXT');
     ensureColumn('integrations', 'label_tag_filter', 'TEXT');
@@ -1891,6 +1909,9 @@ export class AppDatabase {
       jiraTransitionFields: r.jira_transition_fields ? JSON.parse(r.jira_transition_fields) : [],
       jiraTransitionPaths: r.jira_transition_paths ? JSON.parse(r.jira_transition_paths) : [],
       freshClosedStatuses: r.fresh_closed_statuses ? JSON.parse(r.fresh_closed_statuses) : [],
+      onRemoteDelete: r.on_remote_delete ?? undefined,
+      remoteDeleteClose: r.remote_delete_close ? JSON.parse(r.remote_delete_close) : undefined,
+      onCommentDelete: r.on_comment_delete ?? undefined,
       titleTemplates: r.title_templates ? JSON.parse(r.title_templates) : undefined,
       commentHeaderTemplates: r.comment_header_templates ? JSON.parse(r.comment_header_templates) : undefined,
       labelTagFilter: r.label_tag_filter ? JSON.parse(r.label_tag_filter) : undefined,
@@ -1933,10 +1954,22 @@ export class AppDatabase {
       const existed = this.integrationExists(rule.id);
       this.dropIgnoredRecordsOfMovedConnections(rule);
       this.dropWorkOfMovedConnections(rule);
+      this.dropWaitingDeletionPolicies(rule);
       this.upsertIntegration(rule);
       this.backfillLegacyConnectionIds(rule);
       return this.recordRevision(rule.id, revision?.kind ?? (existed ? 'UPDATE' : 'CREATE'), revision ?? { actor: 'system' });
     })();
+  }
+
+  /**
+   * When a rule goes back to only marking pairs, the deletion policies that still wait are cancelled: left PENDING, they
+   * would act on old deletions, without a new delay, once a policy is chosen again. A rule that is only switched off keeps them.
+   */
+  private dropWaitingDeletionPolicies(rule: IntegrationRule): void {
+    if (rule.onRemoteDelete && rule.onRemoteDelete !== 'MARK_MISSING') return;
+    if (!this.db.prepare('SELECT 1 FROM integrations WHERE id = ? AND on_remote_delete IS NOT NULL').get(rule.id)) return;
+    this.db.prepare(`UPDATE sync_links SET metadata = json_remove(metadata, '$.missingRemote.policy', '$.missingRemote.notBefore')
+      WHERE integration_id = ? AND CASE WHEN json_valid(metadata) THEN metadata ->> '$.missingRemote.policy' END IN ('PENDING', 'FOUND')`).run(rule.id);
   }
 
   /** The rule as a revision stores it. */
@@ -2076,9 +2109,9 @@ export class AppDatabase {
         working_on_weekends, working_hours_from, working_hours_to, schedule_timezone, working_days, holiday_dates,
         resync_checks, polling_interval_seconds, linked_sweep,
         fresh_resolve_fields, fresh_bypass_mandatory_on_resolve, jira_transition_fields, jira_transition_paths, fresh_closed_statuses,
-        title_templates, comment_header_templates, label_tag_filter,
+        on_remote_delete, remote_delete_close, on_comment_delete, title_templates, comment_header_templates, label_tag_filter,
         jira_connection_id, fresh_connection_id, slug, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
       ON CONFLICT(id) DO UPDATE SET
         name = excluded.name,
         enabled = excluded.enabled,
@@ -2124,6 +2157,9 @@ export class AppDatabase {
         jira_transition_fields = excluded.jira_transition_fields,
         jira_transition_paths = excluded.jira_transition_paths,
         fresh_closed_statuses = excluded.fresh_closed_statuses,
+        on_remote_delete = excluded.on_remote_delete,
+        remote_delete_close = excluded.remote_delete_close,
+        on_comment_delete = excluded.on_comment_delete,
         title_templates = excluded.title_templates,
         comment_header_templates = excluded.comment_header_templates,
         label_tag_filter = excluded.label_tag_filter,
@@ -2177,6 +2213,9 @@ export class AppDatabase {
       JSON.stringify(rule.jiraTransitionFields || []),
       JSON.stringify(rule.jiraTransitionPaths || []),
       JSON.stringify(rule.freshClosedStatuses || []),
+      rule.onRemoteDelete || null,
+      rule.remoteDeleteClose ? JSON.stringify(rule.remoteDeleteClose) : null,
+      rule.onCommentDelete || null,
       rule.titleTemplates ? JSON.stringify(rule.titleTemplates) : null,
       rule.commentHeaderTemplates ? JSON.stringify(rule.commentHeaderTemplates) : null,
       rule.labelTagFilter ? JSON.stringify(rule.labelTagFilter) : null,
@@ -2543,12 +2582,35 @@ export class AppDatabase {
     return row.jira_issue_key;
   }
 
-  /** Sets or clears the "remote record not found" mark without touching the rest of the link. */
-  setSyncLinkMissingRemote(linkId: string, missing: { since: string; error: string } | null): void {
+  /**
+   * Sets or clears the "remote record not found" mark without touching the rest of the link. A cleared mark takes the
+   * reservation of its deletion note along: the note names that mark, so nothing would ever complete it.
+   */
+  setSyncLinkMissingRemote(linkId: string, missing: MissingRemote | null): void {
     const row = this.db.prepare('SELECT metadata FROM sync_links WHERE id = ?').get(linkId) as { metadata: string | null } | undefined;
     if (!row) return;
     const metadata = { ...(row.metadata ? JSON.parse(row.metadata) : {}), missingRemote: missing ?? undefined };
     this.db.prepare('UPDATE sync_links SET metadata = ? WHERE id = ?').run(JSON.stringify(metadata), linkId);
+    if (!missing) this.db.prepare('DELETE FROM side_effect_intents WHERE sync_link_id = ? AND kind = ?').run(linkId, DELETION_NOTE_EFFECT);
+  }
+
+  /**
+   * Starts the deletion policy of a marked pair: it may act from `notBefore`. The time is kept in the mark, since a job of
+   * the pair that is already queued or running keeps its own; a policy that is already PENDING keeps its time.
+   */
+  startDeletionPolicy(link: SyncLink, notBefore: Date): void {
+    this.db.transaction(() => {
+      this.db.prepare(`UPDATE sync_links SET metadata = json_set(metadata, '$.missingRemote.policy', 'PENDING', '$.missingRemote.notBefore', ?)
+        WHERE id = ? AND json_type(metadata, '$.missingRemote') = 'object' AND metadata ->> '$.missingRemote.policy' IS NOT 'PENDING'`)
+        .run(notBefore.toISOString(), link.id);
+      this.enqueueRemoteDeletion(link, notBefore);
+    })();
+  }
+
+  /** Records what the deletion policy of a marked pair came to; nothing when the mark was cleared meanwhile. */
+  setDeletionPolicyState(linkId: string, policy: 'FOUND' | 'DONE'): void {
+    this.db.prepare(`UPDATE sync_links SET metadata = json_set(metadata, '$.missingRemote.policy', ?)
+      WHERE id = ? AND json_type(metadata, '$.missingRemote') = 'object'`).run(policy, linkId);
   }
 
   /** The link of a Freshworks ticket, identified by the Freshworks connection it lives in and its id. */
@@ -3157,13 +3219,54 @@ export class AppDatabase {
   }
 
   /** The synced_comments row for a Jira comment or Freshworks note, if any. */
-  getSyncedComment(syncLinkId: string, jiraCommentId?: string, freshNoteId?: number): { id: number; jiraCommentId: string | null; freshNoteId: number | null; contentHash: string; targetPrivate: boolean | null; inlineMediaComplete: boolean | null } | undefined {
+  getSyncedComment(syncLinkId: string, jiraCommentId?: string, freshNoteId?: number): { id: number; jiraCommentId: string | null; freshNoteId: number | null; contentHash: string; targetPrivate: boolean | null; inlineMediaComplete: boolean | null; source: CommentSource | null } | undefined {
     const row: any = jiraCommentId
       ? this.db.prepare('SELECT * FROM synced_comments WHERE sync_link_id = ? AND jira_comment_id = ?').get(syncLinkId, jiraCommentId)
       : freshNoteId
         ? this.db.prepare('SELECT * FROM synced_comments WHERE sync_link_id = ? AND fresh_note_id = ?').get(syncLinkId, freshNoteId)
         : undefined;
-    return row ? { id: row.id, jiraCommentId: row.jira_comment_id, freshNoteId: row.fresh_note_id, contentHash: row.content_hash, targetPrivate: row.target_private == null ? null : Boolean(row.target_private), inlineMediaComplete: row.inline_media_complete == null ? null : Boolean(row.inline_media_complete) } : undefined;
+    return row ? { id: row.id, jiraCommentId: row.jira_comment_id, freshNoteId: row.fresh_note_id, contentHash: row.content_hash, targetPrivate: row.target_private == null ? null : Boolean(row.target_private), inlineMediaComplete: row.inline_media_complete == null ? null : Boolean(row.inline_media_complete), source: row.source } : undefined;
+  }
+
+  /** Settles that nothing tells which side a comment was written on: the row belongs to neither `listCommentCopies` from now on. */
+  markCommentSourceUnknown(rowId: number): void {
+    this.db.prepare("UPDATE synced_comments SET source = 'UNKNOWN' WHERE id = ?").run(rowId);
+  }
+
+  /** The copies of comments written on `source`, and the rows from before the ledger kept that (`known` false: the "copy" could be the original). */
+  listCommentCopies(syncLinkId: string, source: CommentSource): Array<{ id: number; sourceId: string; copyId: string; targetPrivate: boolean | null; known: boolean }> {
+    const [own, copy] = source === 'JIRA' ? ['jira_comment_id', 'fresh_note_id'] : ['fresh_note_id', 'jira_comment_id'];
+    return (this.db.prepare(`SELECT id, CAST(${own} AS TEXT) AS source_id, CAST(${copy} AS TEXT) AS copy_id, target_private, source FROM synced_comments
+      WHERE sync_link_id = ? AND (source = ? OR source IS NULL) AND ${own} IS NOT NULL AND ${copy} IS NOT NULL ORDER BY id`).all(syncLinkId, source) as any[])
+      .map(row => ({ id: row.id, sourceId: row.source_id, copyId: row.copy_id, targetPrivate: row.target_private == null ? null : Boolean(row.target_private), known: row.source != null }));
+  }
+
+  /**
+   * Forgets the deleted original of a copy: the copy stays known (never copied back) and is not looked at again. Its
+   * reservations go too: a delivery is completed only while its comment is listed.
+   */
+  forgetDeletedComment(syncLinkId: string, row: { id: number; sourceId: string }, source: CommentSource): void {
+    this.db.transaction(() => {
+      this.db.prepare(`UPDATE synced_comments SET ${source === 'JIRA' ? 'jira_comment_id' : 'fresh_note_id'} = NULL, source = ? WHERE id = ?`).run(source, row.id);
+      this.db.prepare(`DELETE FROM side_effect_intents WHERE sync_link_id = @link AND ((kind = @kind AND source_id = @id)
+        OR (kind = 'COMMENT_INLINE_JIRA_TO_FRESH' AND @kind = 'COMMENT_JIRA_TO_FRESH' AND substr(source_id, 1, length(@id) + 1) = @id || ':'))`)
+        .run({ link: syncLinkId, id: row.sourceId, kind: source === 'JIRA' ? 'COMMENT_JIRA_TO_FRESH' : 'COMMENT_FRESH_TO_JIRA' });
+    })();
+  }
+
+  /**
+   * Since when a recorded comment of the pair can have been deleted; null without one. Ten minutes before the first record:
+   * a comment is recorded only after its copy was delivered and can be deleted meanwhile, and the provider's clock may differ.
+   */
+  commentLedgerStart(syncLinkId: string): Date | null {
+    const { at } = this.db.prepare("SELECT datetime(MIN(created_at), '-10 minutes') AS at FROM synced_comments WHERE sync_link_id = ?").get(syncLinkId) as { at: string | null };
+    return at ? new Date(`${at.replace(' ', 'T')}Z`) : null;
+  }
+
+  /** How many deleted originals of `source` the ledger has already settled (`forgetDeletedComment`). */
+  countForgottenComments(syncLinkId: string, source: CommentSource): number {
+    return (this.db.prepare(`SELECT COUNT(*) AS n FROM synced_comments WHERE sync_link_id = ? AND source = ?
+      AND ${source === 'JIRA' ? 'jira_comment_id' : 'fresh_note_id'} IS NULL`).get(syncLinkId, source) as { n: number }).n;
   }
 
   updateSyncedCommentHash(rowId: number, contentHash: string): void {
@@ -3178,11 +3281,11 @@ export class AppDatabase {
     this.db.prepare('UPDATE synced_comments SET inline_media_complete = ? WHERE id = ?').run(complete == null ? null : complete ? 1 : 0, rowId);
   }
 
-  recordSyncedComment(syncLinkId: string, jiraCommentId: string | null, freshNoteId: number | null, contentHash: string, targetPrivate: boolean | null = null): void {
+  recordSyncedComment(syncLinkId: string, jiraCommentId: string | null, freshNoteId: number | null, contentHash: string, targetPrivate: boolean | null = null, source: CommentSource | null = null): void {
     this.db.prepare(`
-      INSERT INTO synced_comments (sync_link_id, jira_comment_id, fresh_note_id, content_hash, target_private)
-      VALUES (?, ?, ?, ?, ?)
-    `).run(syncLinkId, jiraCommentId, freshNoteId, contentHash, targetPrivate == null ? null : targetPrivate ? 1 : 0);
+      INSERT INTO synced_comments (sync_link_id, jira_comment_id, fresh_note_id, content_hash, target_private, source)
+      VALUES (?, ?, ?, ?, ?, ?)
+    `).run(syncLinkId, jiraCommentId, freshNoteId, contentHash, targetPrivate == null ? null : targetPrivate ? 1 : 0, source);
   }
 
   /** Every exact destination identity for one source file on this link (visibility is checked remotely). */
@@ -3613,6 +3716,22 @@ export class AppDatabase {
         (id, type, payload, status, attempts, max_attempts, scheduled_at, dedup_key, priority, integration_id)
         VALUES (?, 'RESYNC_LINK', ?, 'PENDING', 0, 5, ?, ?, ${QUEUE_PRIORITY.MANUAL}, ?)`).run(jobId, JSON.stringify(payload), new Date().toISOString(), key, integrationId);
       return { jobId, queued: true };
+    })();
+  }
+
+  /**
+   * Queue the deletion policy of a pair marked as missing a record: one SWEEP-tier REMOTE_DELETION job, not before
+   * `runAt`. A waiting job of the pair is kept as it is.
+   */
+  enqueueRemoteDeletion(link: SyncLink, runAt: Date): void {
+    this.db.transaction(() => {
+      const key = deletionJobKey(link.integrationId, link.id);
+      if (this.db.prepare("SELECT 1 FROM queue_jobs WHERE dedup_key = ? AND status = 'PENDING'").get(key)) return;
+      const payload: RemoteDeletionJobPayload = { integrationId: link.integrationId, linkId: link.id, jiraKey: link.jiraIssueKey, freshTicketId: link.freshTicketId };
+      this.db.prepare(`INSERT INTO queue_jobs
+        (id, type, payload, status, attempts, max_attempts, scheduled_at, dedup_key, priority, integration_id)
+        VALUES (?, 'REMOTE_DELETION', ?, 'PENDING', 0, 5, ?, ?, ${QUEUE_PRIORITY.SWEEP}, ?)`)
+        .run(crypto.randomUUID(), JSON.stringify(payload), runAt.toISOString(), key, link.integrationId);
     })();
   }
 

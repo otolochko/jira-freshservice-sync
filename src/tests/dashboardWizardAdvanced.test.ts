@@ -651,6 +651,71 @@ test('a rejected save naming a title template, comment header or the labels <-> 
 });
 
 // ---------------------------------------------------------------------------------------------
+// Deleted records and comments (JFSHD-114)
+// ---------------------------------------------------------------------------------------------
+
+test('a new rule and a rule without the deletion settings open with the defaults and are unchanged', () => {
+  const { app } = dashboard();
+  for (const open of [() => app.openWizardNew(), () => app.openWizardEdit(savedRule())]) {
+    open();
+    assert.equal(app.wizardForm.onRemoteDelete, 'MARK_MISSING');
+    assert.equal(app.wizardForm.onCommentDelete, 'IGNORE');
+    assert.deepEqual(plain(app.wizardForm.remoteDeleteClose), { jiraStatus: '', freshStatus: '', addNote: false });
+    const body = plain(app.wizardPayload());
+    assert.equal(body.onRemoteDelete, 'MARK_MISSING');
+    assert.equal(body.onCommentDelete, 'IGNORE');
+    assert.equal('remoteDeleteClose' in body, false);
+    assert.equal(app.isWizardDirty(), false);
+  }
+  app.wizardForm.onRemoteDelete = 'CLOSE_COUNTERPART';
+  app.wizardForm.onCommentDelete = 'MARK_DELETED';
+  app.wizardForm.remoteDeleteClose.jiraStatus = 'Done';
+  assert.equal(app.isWizardDirty(), true);
+  app.wizardForm.onRemoteDelete = 'MARK_MISSING';
+  app.wizardForm.onCommentDelete = 'IGNORE';
+  app.wizardForm.remoteDeleteClose.jiraStatus = '';
+  assert.equal(app.isWizardDirty(), false);
+});
+
+test('the close targets are loaded as saved and sent only with Close, for the sides the direction can close', () => {
+  const { app } = dashboard();
+  app.openWizardEdit({ ...savedRule(), onRemoteDelete: 'CLOSE_COUNTERPART', remoteDeleteClose: { jiraStatus: 'Done', freshStatus: 5, addNote: true }, onCommentDelete: 'MARK_DELETED' });
+  assert.deepEqual(plain(app.wizardForm.remoteDeleteClose), { jiraStatus: 'Done', freshStatus: '5', addNote: true });
+  assert.equal(app.isWizardDirty(), false);
+  const sent = () => plain(app.wizardPayload().remoteDeleteClose);
+  assert.deepEqual(sent(), { jiraStatus: 'Done', freshStatus: 5, addNote: true });
+  app.wizardForm.direction = 'JIRA_TO_FRESH';
+  assert.deepEqual(sent(), { freshStatus: 5, addNote: true });
+  app.wizardForm.direction = 'FRESH_TO_JIRA';
+  assert.deepEqual(sent(), { jiraStatus: 'Done', addNote: true });
+  app.wizardForm.direction = 'BIDIRECTIONAL';
+  app.wizardForm.remoteDeleteClose = { jiraStatus: '  ', freshStatus: '', addNote: false };
+  assert.deepEqual(sent(), { addNote: false });
+  app.wizardForm.onRemoteDelete = 'ADD_INTERNAL_NOTE';
+  assert.equal(app.wizardPayload().remoteDeleteClose, undefined);
+});
+
+test('a save without a close status is held back, and a rejected one naming a deletion setting opens the Features stage', async () => {
+  const { app } = dashboard();
+  const notes: string[] = [];
+  app.notify = (message: string) => { notes.push(message); };
+  app.openWizardEdit({ ...savedRule(), onRemoteDelete: 'CLOSE_COUNTERPART' });
+  await app.saveWizardIntegration();
+  app.wizardForm.remoteDeleteClose.freshStatus = '5';
+  app.wizardTab = 'general';
+  await app.saveWizardIntegration();
+  assert.deepEqual(notes, ['Choose the Freshworks status for the ticket of a deleted Jira issue', 'Choose the Jira status for the issue of a deleted ticket']);
+  assert.equal(app.wizardTab, 'features');
+  const invalid = (path: string) => ({ error: 'Invalid request body', details: { fields: { [path]: ['Invalid'] } } });
+  for (const err of [...['onRemoteDelete', 'remoteDeleteClose.freshStatus', 'onCommentDelete'].map(invalid),
+    { error: 'Closing the other record needs a status' }]) {
+    app.wizardTab = 'fields';
+    app.wizardRequestError(err, 'x');
+    assert.equal(app.wizardTab, 'features', JSON.stringify(err));
+  }
+});
+
+// ---------------------------------------------------------------------------------------------
 // Markup
 // ---------------------------------------------------------------------------------------------
 
@@ -691,7 +756,8 @@ test('the new pickers are native datalists that exist, with labelled inputs that
   }
   for (const id of ['wizard-fallback-fresh-agent', 'wizard-fallback-jira-user', 'wizard-jira-ticket-id-field', 'wizard-fresh-issue-key-field',
     'wizard-fresh-jira-link-field', 'wizard-subtask-direction', 'wizard-title-fresh-subject', 'wizard-title-jira-summary', 'wizard-header-fresh-note',
-    'wizard-header-jira-comment', 'wizard-label-tag-filter-mode']) {
+    'wizard-header-jira-comment', 'wizard-label-tag-filter-mode',
+    'wizard-on-remote-delete', 'wizard-remote-delete-jira-status', 'wizard-remote-delete-fresh-status', 'wizard-remote-delete-note', 'wizard-on-comment-delete']) {
     assert.ok(html.includes(`for="${id}"`) && html.includes(`id="${id}"`), id);
   }
   assert.match(html, /x-model="wizardForm\.syncInternalNotes"/);

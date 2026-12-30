@@ -48,7 +48,7 @@ const NOT_RECORDED = word('not recorded');
 const DIRECTIONS: Record<NonNullable<SyncLog['direction']>, true> = { JIRA_TO_FRESH: true, FRESH_TO_JIRA: true };
 const OPERATIONS: Record<SyncLog['action'] | QueueJob['type'], true> = {
   CREATE_ISSUE: true, CREATE_TICKET: true, UPDATE_ISSUE: true, UPDATE_TICKET: true, SYNC_COMMENTS: true, SYNC_ATTACHMENTS: true,
-  SYNC_SUBTASK: true, RECONCILE: true, LINK: true, UNLINK: true, POLL_SYNC: true, MANUAL_SYNC: true, RESYNC_LINK: true
+  SYNC_SUBTASK: true, RECONCILE: true, LINK: true, UNLINK: true, POLL_SYNC: true, MANUAL_SYNC: true, RESYNC_LINK: true, REMOTE_DELETION: true
 };
 const STATES: Record<SyncLogStatus | QueueJob['status'] | LinkState | InboxSystemItem['kind'], true> = {
   SUCCESS: true, FAILED: true, SKIPPED: true, PENDING: true, PROCESSING: true, COMPLETED: true,

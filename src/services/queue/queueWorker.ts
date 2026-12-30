@@ -6,6 +6,7 @@ import { AlertService } from '../notifications/alertService.js';
 import { classifySyncError, isAuthErrorMessage } from './errorClassifier.js';
 import { ScheduleDeferredError } from '../sync/scheduleHelper.js';
 import { RecordBusyError } from '../sync/handlerSteps.js';
+import { hasDeletionPolicy, REMOTE_DELETION_DELAY_MS } from '../sync/remoteDeletion.js';
 import { serializeErrorSafely } from '../http/logSafety.js';
 import { MAX_RATE_LIMIT_PAUSE_SEC, RateLimitPause, applyRateLimit, parkPausedJobs, rateLimitedConnections } from './rateLimitPause.js';
 import { connectionIdsOf, isSyncJob, rateLimitedConnectionIds, ruleConnectionProblem } from './queueGates.js';
@@ -53,7 +54,7 @@ export interface QueueWorkerOptions {
   traceSink?: TraceSink;
 }
 
-const TRACE_TRIGGER: Record<QueueJob['type'], string> = { POLL_SYNC: 'POLLING', MANUAL_SYNC: 'MANUAL', RESYNC_LINK: 'RESYNC' };
+const TRACE_TRIGGER: Record<QueueJob['type'], string> = { POLL_SYNC: 'POLLING', MANUAL_SYNC: 'MANUAL', RESYNC_LINK: 'RESYNC', REMOTE_DELETION: 'DELETION' };
 
 /** The trace identity of one job execution, read from its payload (never throws on a malformed one). */
 function jobTraceMeta(job: QueueJob): TraceMeta {
@@ -230,6 +231,11 @@ export class QueueWorker {
     return null;
   }
 
+  /** Whether the link's own rule acts on a deleted record; false for a rule that cannot be read. */
+  private hasDeletionPolicy(link: SyncLink): boolean {
+    try { return hasDeletionPolicy(this.db.getIntegration(link.integrationId)); } catch { return false; }
+  }
+
   /** Dedup keys of the jobs running now: a waiting job with one of them is not claimed until that run ends (read-only). */
   runningDedupKeys(): string[] {
     return [...this.running.values()].map(job => job.dedupKey).filter((key): key is string => Boolean(key));
@@ -374,13 +380,18 @@ export class QueueWorker {
         }
         if (direction) await this.syncEngine.resyncLink(job.payload.integrationId, job.payload.linkId, job.id, direction);
         else await this.syncEngine.resyncLink(job.payload.integrationId, job.payload.linkId, job.id);
+      } else if (job.type === 'REMOTE_DELETION') {
+        if (!job.payload.linkId) throw { status: 400, message: 'Invalid remote deletion job' };
+        await this.syncEngine.applyDeletionPolicy(job.payload.integrationId, job.payload.linkId, job.id);
       } else {
         throw { status: 400, message: `Unsupported job type: ${job.type}` };
       }
 
       if (timedOut) return false;
       // A job can complete without reaching the other record, so the mark is cleared only after both were read.
-      const synced = this.linkOf(job.payload);
+      // Not by a deletion policy job: it needs no record to change, so a lasting 404 of a file would be met, reported and
+      // cleared again by every sweep.
+      const synced = job.type === 'REMOTE_DELETION' ? null : this.linkOf(job.payload);
       if (synced?.metadata?.missingRemote) {
         let readable = false;
         const notFoundBefore = this.lastNotFound.get(synced.id);
@@ -484,9 +495,13 @@ export class QueueWorker {
         if (classification.category === 'NOT_FOUND') {
           const link = this.linkOf(job.payload);
           if (link) this.lastNotFound.set(link.id, ++this.notFoundSeq);
-          if (link?.metadata?.missingRemote) return true;
+          const marked = link?.metadata?.missingRemote;
+          // Once per mark, after a second look (applyDeletionPolicy). Not for that job's own 404, which the next sweep repeats.
+          const policyDue = Boolean(link) && marked?.policy !== 'DONE' && job.type !== 'REMOTE_DELETION' && this.hasDeletionPolicy(link!);
+          if (link && !marked) this.db.setSyncLinkMissingRemote(link.id, { since: new Date().toISOString(), error: errorMsg });
+          if (link && policyDue) this.db.startDeletionPolicy(link, new Date(Date.now() + REMOTE_DELETION_DELAY_MS));
+          if (marked) return true;
           if (link) {
-            this.db.setSyncLinkMissingRemote(link.id, { since: new Date().toISOString(), error: errorMsg });
             this.db.addLog({
               id: crypto.randomUUID(),
               integrationId: link.integrationId,
@@ -496,6 +511,7 @@ export class QueueWorker {
               action: 'RECONCILE',
               status: 'SKIPPED',
               message: `Jira ${link.jiraIssueKey} <-> Freshworks #${link.freshTicketId}: a record was not found; periodic sweeps skip this pair until both records can be read again`
+                + (policyDue ? `. The rule's deletion policy runs in ${REMOTE_DELETION_DELAY_MS / 60_000} minutes if the record is still missing then` : '')
             });
           }
         }

@@ -1,4 +1,4 @@
-import { QUEUE_PRIORITY, QUEUE_TIERS, pollJobKey, resyncJobKey, type AppDatabase, type QueueListRow } from '../../db/database.js';
+import { QUEUE_PRIORITY, QUEUE_TIERS, deletionJobKey, pollJobKey, resyncJobKey, type AppDatabase, type QueueListRow } from '../../db/database.js';
 import { describeWindow, readMaintenance } from '../../db/maintenance.js';
 import type { IgnoredRecord, IntegrationRule, LinkRow, LinkSideState, PollingState, QueueJobWait, SyncLink, TraceSummary } from '../../types/index.js';
 import { explainWait, queueWaitContext, queueWaitSql, type QueueWaitContext } from '../queue/pendingWait.js';
@@ -202,12 +202,12 @@ export function readRecordContext(db: AppDatabase, scope: TraceContextScope, dep
       }
       record.links = capped(linkItems);
 
-      // Jobs: the record's polling job under every rule, and the resync jobs of its links (dedup keys). Manual sync jobs
+      // Jobs: the record's polling job under every rule, and the resync and deletion policy jobs of its links (dedup keys). Manual sync jobs
       // carry no dedup key and are not found here.
       try {
         const entity = parsed.provider === 'JIRA' ? parsed.key : parsed.id;
         const direction = parsed.provider === 'JIRA' ? 'JIRA_TO_FRESH' : 'FRESH_TO_JIRA';
-        const dedupKeys = [...allRuleIds.map(id => pollJobKey(id, direction, entity)), ...links.map(link => resyncJobKey(link.integrationId, link.id))];
+        const dedupKeys = [...allRuleIds.map(id => pollJobKey(id, direction, entity)), ...links.flatMap(link => [resyncJobKey(link.integrationId, link.id), deletionJobKey(link.integrationId, link.id)])];
         const { jobs, total } = db.listQueueJobsByKeys({ dedupKeys, ids: [] }, TRACE_CONTEXT_MAX_ITEMS, waitSql);
         record.jobs = { items: jobs.map(toJob), more: Math.max(0, total - jobs.length) };
         for (const job of jobs) if (job.integrationId) ruleIds.add(job.integrationId);

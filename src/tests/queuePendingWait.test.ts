@@ -362,7 +362,8 @@ test('JFSHD-175 the connection and rate-limit gates hold every sync job type, as
     f.db.saveIntegration(rule('nocon'));
     f.addRule('rl');
     const pauseEnd = f.pauseJira('rl', 90);
-    const types: Array<[string, number]> = [['POLL_SYNC', QUEUE_PRIORITY.DISCOVERY], ['MANUAL_SYNC', QUEUE_PRIORITY.MANUAL], ['RESYNC_LINK', QUEUE_PRIORITY.RESYNC]];
+    const types: Array<[string, number]> = [['POLL_SYNC', QUEUE_PRIORITY.DISCOVERY], ['MANUAL_SYNC', QUEUE_PRIORITY.MANUAL], ['RESYNC_LINK', QUEUE_PRIORITY.RESYNC],
+      ['REMOTE_DELETION', QUEUE_PRIORITY.SWEEP]];
     for (const ruleId of ['nocon', 'rl']) {
       for (const [type, priority] of types) f.insertJob(`${ruleId}-${type}`, { rule: ruleId, type, priority });
     }
@@ -376,8 +377,8 @@ test('JFSHD-175 the connection and rate-limit gates hold every sync job type, as
         holds: [{ kind: 'RATE_LIMIT', until: iso(pauseEnd), detail: 'Jira rl' }], ready: false, notBefore: iso(pauseEnd), nextWindow: false
       }, type);
     }
-    assert.deepEqual((await f.pending('&hold=CONNECTION')).ids, ['nocon-MANUAL_SYNC', 'nocon-POLL_SYNC', 'nocon-RESYNC_LINK']);
-    assert.deepEqual((await f.pending('&hold=RATE_LIMIT')).ids, ['rl-MANUAL_SYNC', 'rl-POLL_SYNC', 'rl-RESYNC_LINK']);
+    assert.deepEqual((await f.pending('&hold=CONNECTION')).ids, ['nocon-MANUAL_SYNC', 'nocon-POLL_SYNC', 'nocon-REMOTE_DELETION', 'nocon-RESYNC_LINK']);
+    assert.deepEqual((await f.pending('&hold=RATE_LIMIT')).ids, ['rl-MANUAL_SYNC', 'rl-POLL_SYNC', 'rl-REMOTE_DELETION', 'rl-RESYNC_LINK']);
     assert.deepEqual((await f.pending('&hold=READY')).ids, []);
   } finally { await f.close(); }
 });
@@ -417,6 +418,21 @@ test('JFSHD-175 a job the schedule deferred keeps to the next working window wha
     assert.deepEqual(waitOf(listed.byId.get('resync-deferred')!), {
       holds: [{ kind: 'SCHEDULE', until: at }], ready: false, notBefore: at, nextWindow: false
     });
+  } finally { await f.close(); }
+});
+
+test('JFSHD-114 a deletion policy job waits for its stored time, then for the operating schedule, which its run checks', async () => {
+  const f = await fixture();
+  try {
+    f.addRule('hrs', { workingHoursFrom: '08:00', workingHoursTo: '12:10', scheduleTimezone: 'UTC', workingDays: [0, 1, 2, 3, 4, 5, 6] });
+    const at = iso(T0 + 15 * 60_000);
+    f.insertJob('policy', { rule: 'hrs', type: 'REMOTE_DELETION', priority: QUEUE_PRIORITY.SWEEP, scheduledAt: at });
+    assert.deepEqual(waitOf((await f.pending()).byId.get('policy')!), {
+      holds: [{ kind: 'DELAY', until: at }], ready: false, notBefore: '2026-12-20T08:00:00.000Z', nextWindow: true
+    });
+    f.state.clock = T0 + 16 * 60_000;
+    const due = waitOf((await f.pending()).byId.get('policy')!);
+    assert.deepEqual([due.holds.map(h => h.kind), due.ready, due.notBefore], [['SCHEDULE'], false, '2026-12-20T08:00:00.000Z']);
   } finally { await f.close(); }
 });
 

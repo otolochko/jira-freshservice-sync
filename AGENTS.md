@@ -61,7 +61,7 @@ All files are in [`docs/`](docs/). They are large (`api-reference.md` and `proje
 | Sync handlers, anti-loop, conflict policy, identity | `sync-engine.md` §1–3, §13 | 1, 2, 35, 42 |
 | Field, status, priority and user mapping; trigger filters | `sync-engine.md` §4–8, `configuration.md` §3 | 9, 11, 21, 31, 45, 49, 50, 51, 55 |
 | Jira transitions, templates, labels ⟷ tags | `configuration.md` §3.5, §3.13 | 30, 36 |
-| Comments, attachments, inline images, sub-tasks | `sync-engine.md` §9–12 | 1–4, 6, 43, 44 |
+| Comments, attachments, inline images, sub-tasks; deleted records and comments | `sync-engine.md` §9–12, (Deleted records and comments) | 1–4, 6, 14, 43, 44, 56 |
 | Record creation, recovery, creation intents | `database.md` §3.11, `api-reference.md` (Resolving uncertain remote creations) | 5, 7, 14, 28, 45 |
 | Rule preview (one and many records), routing check | `sync-engine.md` (Rule preview, Routing check) | 10, 42 |
 | Manual and CSV bulk link, unlink, pushes, resync of one pair | `sync-engine.md` §17 | 13, 17 |
@@ -79,9 +79,8 @@ All files are in [`docs/`](docs/). They are large (`api-reference.md` and `proje
 | Historical migration, configuration import and export | `migration.md` | 41, 45 |
 | Jira and Freshworks API calls, ADF | `external-integrations.md` | 16, 21, 33, 45 |
 | Dashboard code and markup | `ui-design.md`, `tools-and-scripts.md` §4, `configuration.md` §4 | 19, 32, 33, 55 |
-| Docker, environment variables, operations | `deployment.md`, `configuration.md` §1 | 26 |
+| Docker, environment variables, operations, operator setup, local run | `deployment.md`, `configuration.md` §1, `setup-guide-ua.md`, `local-testing-ngrok.md` | 26 |
 | Tests and the live sandbox | `testing-playbook.md`, `testing.md`, `live-testing.md` | |
-| Operator setup, local run | `setup-guide-ua.md`, `local-testing-ngrok.md` | |
 | Debug traces: collection, store, retention, export | `sync-engine.md` (Debug traces), `database.md` (trace file), `api-reference.md` (`/api/traces`), `configuration.md` (trace retention) | 48 |
 | Releases and hotfixes | `release.md` | |
 
@@ -125,6 +124,7 @@ Invariants that are easy to break. Each is one line; the details are in the docs
 - **Schedule:** `isWithinSchedule` in `scheduleHelper.ts` is the single implementation for polling, the queue, Poll Now, health and the dashboard preview; never re-implement time-zone logic. Manual sync and migration bypass the schedule (§37).
 - **Queue:** priority tiers are strict (`MANUAL`, `DISCOVERY`, `RESYNC`, `SWEEP`), and an enqueue of a waiting record raises its tier, never lowers it. Jobs run concurrently in `QUEUE_CONCURRENCY` slots (§35). The Queue page explains a PENDING job's holds from one SQL definition in `database.ts` (list row and `hold` filter alike), read through the worker's own gate predicates (`queueGates.ts`, `isWithinSchedule`, `readMaintenance`); it only reads (§46).
 - **Visibility:** `contentVisibility.ts` holds the rules that keep internal comments, their images and their files apart from public ones; the passes and the rule editor's data visibility report (`src/web/dataVisibility.ts`) both ask it, so a new visibility option changes it and the report together, and the report words portal access as a condition, never as a promise (§4).
+- **Deletions:** the 404 that marks a pair never writes to the other record; the rule's `onRemoteDelete` runs once per mark, in a later `REMOTE_DELETION` job that reads both records again, and only in a direction the rule syncs. `onCommentDelete` rewrites only a copy the ledger knows as ours (`synced_comments.source`), never an original (§56).
 - **Attachment size:** the provider limit counts all files of one note, and Sync Hub's own download cap is 25 MiB; a file over a limit is skipped once with one `SKIPPED` log and an `oversize:` ledger row, a comment image the note refuses stays a placeholder with the text delivered first, and new transfer code uses `isAttachmentTooLarge` (§44).
 - **Connection diagnostics** (`POST /api/connections/:id/diagnostics`) only read: no fallback hides a 401, 403, 429 or timeout, an empty list and a write right that no read proves stay unconfirmed, every text is Sync Hub's own and never the provider's, and a 429 stops the run and pauses the site like the sync (§52). **Settings check** (`/api/integrations/:id/metadata-check`) only reads providers: a finding needs a catalogue that was read (`diagnosticRead`, never the catalogue methods), health and the Inbox read only the stored result, a new rule option that names provider metadata is added to `RuleSettings`, and every finding can be ended by editing the rule (§53).
 - **Rate limits are per site:** HTTP 429 pauses only the site it came from, and header-based pacing waits but never fails a request (§20).
