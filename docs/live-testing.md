@@ -16,7 +16,7 @@ chmod 700 data/live-test
 Set a dedicated `MANAGEMENT_API_TOKEN` and `SETTINGS_ENCRYPTION_KEY` in `.env.live-test`. Generate each with `openssl rand -hex 48`. Keep the profile and database out of Git and the Docker image. Give container UID `1000` write access to `data/live-test`.
 
 ```bash
-docker compose -f docker-compose.live-test.yml up -d --build
+npm run docker:up:live
 ```
 
 Run this Compose file as a standalone project. It reads secrets from `.env.live-test`. Use dedicated test tenants, a separate test database, and a single Hub polling those test records.
@@ -34,7 +34,7 @@ Set `LIVE_TEST_INTEGRATION_ID`, `LIVE_TEST_JIRA_URL`, `LIVE_TEST_FRESH_DOMAIN`, 
 ### Running the live runner again
 
 ```bash
-docker compose -f docker-compose.live-test.yml up -d --build
+npm run docker:up:live
 npm run test:live:sandbox -- --platform freshservice
 npm run test:live:sandbox -- --platform freshdesk
 npm run test:live:sandbox -- --keep --timeout 300   # without typed custom field mappings; see below
