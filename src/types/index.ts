@@ -150,6 +150,17 @@ export interface JiraTransitionPath {
   via: string[];
 }
 
+/**
+ * When a field mapping applies (JFSHD-95). Each list is checked on the record the value comes from, like a trigger filter
+ * list: every node must hold, and a group combines its own. An absent or empty list always holds.
+ */
+export interface FieldMappingCondition {
+  /** Checked on the Jira issue when the mapping writes Jira -> Freshworks. */
+  jiraFilters?: TriggerFilterNode[];
+  /** Checked on the Freshworks ticket when the mapping writes Freshworks -> Jira. */
+  freshFilters?: TriggerFilterNode[];
+}
+
 export interface FieldMapping {
   id?: string;
   jiraField: string;
@@ -160,6 +171,9 @@ export interface FieldMapping {
   syncOnCreate?: boolean; // default true
   syncOnUpdate?: boolean; // default true
   emptyFallback?: string;
+  condition?: FieldMappingCondition;
+  /** Never stored: set by `ruleForRecord` on a run's copy of the rule to the direction whose condition the record does not meet. */
+  conditionUnmet?: 'JIRA_TO_FRESH' | 'FRESH_TO_JIRA';
 }
 
 export type TriggerFilterOperator =

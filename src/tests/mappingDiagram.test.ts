@@ -4,6 +4,7 @@ import vm from 'node:vm';
 import { AppDatabase } from '../db/database.js';
 import { mapCustomFieldsFreshToJira, mapCustomFieldsJiraToFresh } from '../services/sync/fieldMappers.js';
 import { findPreferredFieldMapping, freshTargetField, jiraTargetField } from '../services/sync/fieldMapping.js';
+import { ruleForRecord } from '../services/sync/mappingCondition.js';
 import { previewRule } from '../services/sync/rulePreview.js';
 import { resolveFreshToJiraValues, resolveJiraToFreshValues } from '../services/sync/ruleMapping.js';
 import { explainFreshPriorityToJira, explainFreshStatusToJira, explainJiraPriorityToFresh, explainJiraStatusToFresh } from '../services/sync/statusPriorityRules.js';
@@ -536,6 +537,43 @@ test('two Jira statuses into Pending show both lines, the way back and a neutral
     assert.doesNotMatch(merge, /error|warning|invalid/i, id);
   }
   assert.equal(build(valueInput(PENDING, 'update', true, 'statuses:jira:done')).details.merge, '');
+});
+
+test('fields with a condition: every row that can write is used, and says what it depends on', () => {
+  const on = (value: string) => [{ field: 'labels', operator: 'CONTAINS' as const, value }];
+  const fieldMappings: FieldMapping[] = [
+    { jiraField: 'customfield_1', freshField: 'cf_x', direction: 'BIDIRECTIONAL', condition: { jiraFilters: on('vip') } },
+    { jiraField: 'customfield_2', freshField: 'custom_fields.cf_x', direction: 'JIRA_TO_FRESH', condition: { jiraFilters: on('new') }, defaultValueOnCreate: 'none' },
+    { jiraField: 'customfield_3', freshField: 'cf_x', direction: 'JIRA_TO_FRESH' },
+    { jiraField: 'customfield_4', freshField: 'cf_x', direction: 'JIRA_TO_FRESH' },
+  ];
+  const input = (selectedId: string) => ({ kind: 'fields', event: 'create', selectedId, focusId: '', rule: { direction: 'BIDIRECTIONAL', fieldMappings }, freshName: 'Freshservice', jira: [], fresh: [] });
+  const diagram = build(input('fields:fresh:custom.cf_x'));
+  assert.deepEqual(plain(diagram.edges.filter(edge => !edge.implied).map(edge => edge.toFresh)), ['used', 'used', 'used', 'unused']);
+  assert.deepEqual(itemsOf(diagram, 'create', 1).map(item => [item.how, item.used]), [
+    ['only when labels CONTAINS "vip"', true],
+    ['when the condition of row 1 is not met; only when labels CONTAINS "new"; an empty value becomes "none"', true],
+    ['when the conditions of rows 1 and 2 are not met', true],
+    ['not written: row 3 already fills this field', false],
+  ]);
+  // The engine takes the value from the row the texts name, for a record of each kind.
+  const rule: IntegrationRule = { ...BASE, fieldMappings };
+  for (const [labels, from] of [[['vip', 'new'], 'one'], [['new'], 'two'], [[], 'three']] as const) {
+    const issue = { id: '1', key: 'P-1', fields: { labels: [...labels], customfield_1: 'one', customfield_2: 'two', customfield_3: 'three', customfield_4: 'four' } };
+    assert.equal(mapCustomFieldsJiraToFresh(ruleForRecord(rule, 'JIRA_TO_FRESH', issue as any), issue.fields, true, 'P-1').custom.cf_x, from);
+  }
+});
+
+test('a status that conditional field rows own: the details name each row with its condition, and when nothing is written', () => {
+  const condition = { jiraFilters: [{ field: 'labels', operator: 'CONTAINS' as const, value: 'vip' }] };
+  const how = (...fieldMappings: FieldMapping[]) => itemsOf(build({ kind: 'statuses', event: 'update', selectedId: 'statuses:jira:done', focusId: '', freshName: 'Freshservice',
+    rule: { direction: 'BIDIRECTIONAL', statusMappings: [{ jiraStatus: 'Done', freshStatus: 4 }], fieldMappings }, jira: values('Done'), fresh: [] }), 'update')[0].how;
+  const row: FieldMapping = { jiraField: 'customfield_1', freshField: 'status', direction: 'JIRA_TO_FRESH', condition };
+  const first = 'customfield_1 ⟷ status only when labels CONTAINS "vip"';
+  assert.equal(how({ ...row, condition: undefined }), 'customfield_1 ⟷ status; the rows of this matrix are not used');
+  assert.equal(how(row), first + '; the rows of this matrix are not used; nothing is written when its condition is not met');
+  assert.equal(how(row, { ...row, jiraField: 'customfield_2' }), first + ', otherwise customfield_2 ⟷ status only when labels CONTAINS "vip"; the rows of this matrix are not used; nothing is written when none of the conditions is met');
+  assert.equal(how(row, { ...row, jiraField: 'customfield_2', condition: undefined }), first + ', otherwise customfield_2 ⟷ status; the rows of this matrix are not used');
 });
 
 test('a one-way field has no arrowhead back', () => {

@@ -1,8 +1,25 @@
 import type { App } from '../../app.js';
 import { plural } from '../confirm.js';
+import { conditionRefusal } from '../../../services/sync/fieldMapping.js';
+import { describeTriggerFilters } from '../../../services/sync/triggerFilterText.js';
+import type { FieldMapping, TriggerFilterNode } from '../../../types/index.js';
 import { freshIdField, freshIdOf, hasLabelledId, optionKey, sentToFresh, type FreshIdField } from '../../wizardWarnings.js';
 import { defaultFreshFields, defaultJiraFields, freshTicketKey, FRESHSERVICE_ONLY_FIELD_IDS } from './catalogues.js';
-import type { FieldOption, FieldRow } from './types.js';
+import { cleanCondition, CONDITION_SIDES, filterNodesProblem } from './filters.js';
+import type { FieldOption, FieldRow, FilterSide } from './types.js';
+
+type ConditionDirection = typeof CONDITION_SIDES[number]['direction'];
+
+/** One direction of the condition section of the field settings. */
+export interface FieldConditionBlock {
+  side: FilterSide;
+  fieldSide: 'jira' | 'fresh';
+  title: string;
+  /** The row writes the title or description this way, which takes no condition. */
+  refused: boolean;
+  /** The form holds a condition for this side. */
+  held: boolean;
+}
 
 /** The one option with the name of `value` and an id (`Name (ID: 12)`); undefined when none or several have that name. */
 function namedIdOption(options: string[], value: unknown): string | undefined {
@@ -50,6 +67,8 @@ export function wizardMappingsPart() {
     fieldSettingsModalOpen: false,
     selectedFieldMapping: null as FieldRow | null,
     selectedFieldIndex: -1,
+    /** Why the last "Save Settings" kept the field settings open; '' for nothing. */
+    fieldConditionError: '',
 
     addStatusMappingRow(): void {
       this.wizardForm.statusMappings.push({ jiraStatus: '', freshStatus: '2', isCreationDefault: false, isCustom: false });
@@ -115,6 +134,68 @@ export function wizardMappingsPart() {
     },
     removeFieldMappingRow(idx: number): void {
       this.wizardForm.fieldMappings.splice(idx, 1);
+    },
+    /**
+     * Moves a row one place up (-1) or down (1): of the rows into one field, the first whose condition is met writes it.
+     * With the click event, the focus follows the row, so it can be moved again from the keyboard.
+     */
+    moveFieldMappingRow(idx: number, offset: number, event?: unknown): void {
+      const rows = this.wizardForm.fieldMappings;
+      const to = idx + offset;
+      if (to < 0 || to >= rows.length) return;
+      rows.splice(to, 0, ...rows.splice(idx, 1));
+      if (this.selectedFieldIndex === idx) this.selectedFieldIndex = to;
+      else if (this.selectedFieldIndex === to) this.selectedFieldIndex = idx;
+      if (event) void this.$nextTick(() => {
+        const row = document.getElementById('wizard-field-row-' + to);
+        (row?.querySelector<HTMLElement>(`[data-move="${offset}"]:not(:disabled)`) ?? row?.querySelector<HTMLElement>('[data-move]:not(:disabled)'))?.focus();
+      });
+    },
+
+    /** Whether the rule syncs a direction at all. */
+    ruleSyncs(direction: ConditionDirection): boolean {
+      return this.wizardForm.direction !== (direction === 'JIRA_TO_FRESH' ? 'FRESH_TO_JIRA' : 'JIRA_TO_FRESH');
+    },
+
+    /** A direction as the texts about conditions name it: `Jira → Freshservice`. */
+    conditionDirectionLabel(direction: ConditionDirection): string {
+      return direction === 'JIRA_TO_FRESH' ? `Jira → ${this.wizardFreshName}` : `${this.wizardFreshName} → Jira`;
+    },
+
+    /**
+     * The condition of a row as text, per direction, for its badge; '' for none. A side the row or the rule does not sync is
+     * left out, except one the row cannot take, which the save refuses.
+     */
+    fieldConditionText(row: FieldRow): string {
+      return CONDITION_SIDES.flatMap(({ direction, side }) => {
+        const nodes = row.condition?.[side];
+        const refusal = conditionRefusal(row as unknown as FieldMapping, direction);
+        if (!nodes?.length || refusal === 'DIRECTION' || (!refusal && !this.ruleSyncs(direction))) return [];
+        return [`${this.conditionDirectionLabel(direction)}: only when ${describeTriggerFilters(nodes as TriggerFilterNode[])}`];
+      }).join('; ');
+    },
+
+    /**
+     * The directions of the condition section of the open field settings: those the row and the rule sync, and any that
+     * holds a condition the row cannot take, whatever the rule syncs, so that it can be removed.
+     */
+    get fieldConditionBlocks(): FieldConditionBlock[] {
+      const row = this.selectedFieldMapping;
+      if (!row) return [];
+      return CONDITION_SIDES.flatMap(({ direction, side, fieldSide }) => {
+        const refusal = conditionRefusal(row as unknown as FieldMapping, direction);
+        const refused = refusal !== null;
+        const held = !!row.condition?.[side]?.length;
+        if (refusal === 'DIRECTION' || (!this.ruleSyncs(direction) && !(refused && held))) return [];
+        const way = this.conditionDirectionLabel(direction);
+        const title = refused ? `${way}: this row writes the title or description, which takes no condition.`
+          : `${way}: only when the ${fieldSide === 'jira' ? 'Jira issue' : 'ticket'} matches`;
+        return [{ side, fieldSide, title, refused, held }];
+      });
+    },
+
+    removeFieldCondition(side: FilterSide): void {
+      delete this.selectedFieldMapping?.condition?.[side];
     },
     async clearFieldMappings(): Promise<void> {
       if (!await this.askConfirm({
@@ -213,6 +294,7 @@ export function wizardMappingsPart() {
 
     openFieldSettings(row: FieldRow, idx: number): void {
       this.selectedFieldIndex = idx;
+      this.fieldConditionError = '';
       if (row.syncOnCreate === undefined) row.syncOnCreate = true;
       if (row.syncOnUpdate === undefined) row.syncOnUpdate = true;
       if (!row.valueMapping) row.valueMapping = [];
@@ -223,6 +305,18 @@ export function wizardMappingsPart() {
 
     saveFieldSettings(): void {
       if (this.selectedFieldIndex >= 0 && this.selectedFieldMapping) {
+        // An incomplete condition keeps the dialog open.
+        this.fieldConditionError = '';
+        for (const block of this.fieldConditionBlocks) {
+          const problem = block.refused ? null : filterNodesProblem(this.selectedFieldMapping.condition?.[block.side] || []);
+          if (!problem) continue;
+          const way = this.conditionDirectionLabel(block.side === 'jiraFilters' ? 'JIRA_TO_FRESH' : 'FRESH_TO_JIRA');
+          this.fieldConditionError = `The condition for ${way} ${problem}. Fill it in or remove it.`;
+          return;
+        }
+        const condition = cleanCondition(this.selectedFieldMapping.condition);
+        if (condition) this.selectedFieldMapping.condition = condition;
+        else delete this.selectedFieldMapping.condition;
         completeFreshIds(this.selectedFieldMapping, this.valueMappingOptions('fresh'));
         // An emptied input is '' (or spaces), which is no number and fails the write of a code (normalizeFreshPayload): saved as not set.
         if (this.selectedFreshIdField) for (const key of ['defaultValueOnCreate', 'emptyFallback']) {

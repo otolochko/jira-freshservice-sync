@@ -138,10 +138,31 @@ test('save clears the value of IS_EMPTY / IS_NOT_EMPTY conditions, including ins
   ]);
 });
 
-test('markup renders one filter-row template with all eight operators', () => {
-  assert.equal((html.match(/x-for="row in filterRows\(/g) || []).length, 1);
+test('markup renders the filter rows of the trigger filters and of a field condition with all eight operators', () => {
+  // Alpine has no partial templates: the field settings hold a second copy of the row editor, with the same operators.
+  assert.deepEqual([...html.matchAll(/x-for="row in filterRows\(([^)]*)\)/g)].map(m => m[1]), ["sc.side, sc.scope", "block.side, 'condition'"]);
   for (const op of ['CONTAINS', 'NOT_CONTAINS', 'EQUALS', 'NOT_EQUALS', 'STARTS_WITH', 'IN', 'IS_EMPTY', 'IS_NOT_EMPTY']) {
-    assert.equal((html.match(new RegExp(`<option value="${op}">`, 'g')) || []).length, 1, op);
+    assert.equal((html.match(new RegExp(`<option value="${op}">`, 'g')) || []).length, 2, op);
   }
   assert.doesNotMatch(dashboardSource, /newFilterInputs|addFilterFromInput/);
+});
+
+test('the tree editor serves the condition of the open field settings, and reading it writes nothing', () => {
+  const { app } = readyApp();
+  app.wizardForm.fieldMappings = [{ jiraField: 'customfield_1', freshField: 'custom_fields.cf_x', direction: 'BIDIRECTIONAL' }];
+  assert.deepEqual(plain(app.filterRows('jiraFilters', 'condition')), [], 'no field settings are open');
+  app.openFieldSettings(app.wizardForm.fieldMappings[0], 0);
+  assert.equal(app.countFilterConditions('jiraFilters', 'condition'), 0);
+  assert.equal(app.selectedFieldMapping.condition, undefined, 'reading creates nothing');
+  app.addFilterNode('jiraFilters', 'condition', [], app.newFilterCondition());
+  app.addFilterNode('jiraFilters', 'condition', [], app.newFilterGroup());
+  app.addFilterNode('jiraFilters', 'condition', [1], app.newFilterGroup());
+  app.addFilterNode('jiraFilters', 'condition', [1, 1], app.newFilterGroup());
+  assert.deepEqual(plain(app.filterRows('jiraFilters', 'condition').map((r: any) => [r.type, r.path.join('.')])),
+    [['condition', '0'], ['group', '1'], ['condition', '1.0'], ['group', '1.1'], ['condition', '1.1.0'], ['groupEnd', '1.1'], ['groupEnd', '1']]);
+  app.removeFilterNode('jiraFilters', 'condition', [1]);
+  assert.equal(app.selectedFieldMapping.condition.jiraFilters.length, 1);
+  assert.equal(app.selectedFieldMapping.condition.freshFilters, undefined);
+  assert.equal(app.wizardForm.fieldMappings[0].condition, undefined, 'the row is unchanged until the settings are saved');
+  assert.equal(app.countFilterConditions('jiraFilters', 'all'), 0, 'the trigger filters are another list');
 });

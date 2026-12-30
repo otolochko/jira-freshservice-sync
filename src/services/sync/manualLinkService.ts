@@ -6,7 +6,7 @@ import { adfToText } from '../jira/adfHelper.js';
 import { classifySyncError } from '../queue/errorClassifier.js';
 import { guardPendingCreationTarget } from './creationRecovery.js';
 import { findExistingLinkByJiraId, issueIdLockKey } from './jiraToFresh.js';
-import { buildFreshBaseline, buildJiraBaseline, mappingSignatures } from './linkSnapshots.js';
+import { buildFreshBaseline, buildJiraBaseline, startingSignatures } from './linkSnapshots.js';
 import { freshNoteHash, jiraCommentHash } from './commentSync.js';
 import type { IntegrationClients } from './handlerContext.js';
 import { describeSameSiteHolder, writeLinkArtifacts } from './handlerSteps.js';
@@ -327,8 +327,8 @@ export class ManualLinkService {
       metadata: {
         jiraSnapshot: jiraBaseline.snapshot,
         freshSnapshot: freshBaseline.snapshot,
-        jiraMappingSignatures: mappingSignatures(rule, 'JIRA_TO_FRESH'),
-        freshMappingSignatures: mappingSignatures(rule, 'FRESH_TO_JIRA')
+        jiraMappingSignatures: startingSignatures(rule, 'JIRA_TO_FRESH', issue),
+        freshMappingSignatures: startingSignatures(rule, 'FRESH_TO_JIRA', ticket)
       }
     };
     const jiraConfig = this.db.getJiraConnectionConfig(jiraConnectionId);

@@ -1,7 +1,7 @@
 /** Field extraction and Jira/Freshworks custom-field mapping helpers. */
 import { adfToHtml, adfToText, normalizeDescription, stripCreationMarkersHtml } from '../jira/adfHelper.js';
 import type { FieldMapping, FreshTicket, IntegrationRule, JiraIssueFields, ValueMapping } from '../../types/index.js';
-import { classifyFreshField, findPreferredFieldMapping, freshTargetField, isJiraIssueKeyField, jiraTargetField } from './fieldMapping.js';
+import { classifyFreshField, findPreferredFieldMapping, freshTargetField, isActiveMapping, isJiraIssueKeyField, jiraTargetField } from './fieldMapping.js';
 import { filterLabelTags, isLabelTagMapping } from './labelTagMerge.js';
 import { currentTrace, type TraceSession } from '../trace/traceContext.js';
 import { isSecretFieldName, traceFieldValue, traceValue } from '../trace/traceValues.js';
@@ -227,7 +227,7 @@ export function extractFreshCustomFields(ticket: Partial<FreshTicket> | undefine
 export function mappedJiraUsers(integration: IntegrationRule, jiraFields: JiraIssueFields): Map<string, any> {
   const users = new Map<string, any>();
   for (const mapping of integration.fieldMappings) {
-    if (mapping.direction === 'FRESH_TO_JIRA') continue;
+    if (mapping.direction === 'FRESH_TO_JIRA' || mapping.conditionUnmet === 'JIRA_TO_FRESH') continue;
     const value = extractFieldValue(jiraFields, mapping.jiraField);
     for (const item of Array.isArray(value) ? value : [value]) {
       if (item && typeof item === 'object' && typeof item.accountId === 'string') users.set(item.accountId, item);
@@ -408,6 +408,10 @@ export function mapCustomFieldsJiraToFresh(
       fieldTrace?.skip(position, mapping, mapping.jiraField, mapping.freshField, 'other direction', 'skipped: mapping of the other direction');
       continue;
     }
+    if (mapping.conditionUnmet === 'JIRA_TO_FRESH') {
+      fieldTrace?.skip(position, mapping, mapping.jiraField, mapping.freshField, 'condition not met', 'skipped: the record does not meet its condition');
+      continue;
+    }
     if (isCreate && mapping.syncOnCreate === false) {
       fieldTrace?.skip(position, mapping, mapping.jiraField, mapping.freshField, 'create switch off', 'skipped: create switch off');
       continue;
@@ -533,6 +537,10 @@ export function mapCustomFieldsFreshToJira(
       fieldTrace?.skip(position, mapping, mapping.freshField, mapping.jiraField, 'other direction', 'skipped: mapping of the other direction');
       continue;
     }
+    if (mapping.conditionUnmet === 'FRESH_TO_JIRA') {
+      fieldTrace?.skip(position, mapping, mapping.freshField, mapping.jiraField, 'condition not met', 'skipped: the record does not meet its condition');
+      continue;
+    }
     if (isJiraIssueKeyField(mapping.jiraField)) { // Jira key is read-only
       fieldTrace?.skip(position, mapping, mapping.freshField, mapping.jiraField, 'issue key read-only', 'skipped: the issue key is read-only');
       continue;
@@ -622,7 +630,7 @@ export function mapCustomFieldsFreshToJira(
 /**
  * The source values that a field mapping's own value mapping has no entry for, which the mapping passes send as they are
  * (rule preview, JFSHD-157). The mappings are selected as in {@link mapCustomFieldsJiraToFresh} and
- * {@link mapCustomFieldsFreshToJira}: direction, switches, and the first mapping into a target. Each value is read by the
+ * {@link mapCustomFieldsFreshToJira}: direction, switches, condition, and the first mapping into a target. Each value is read by the
  * pass itself, run on that mapping alone without its value mapping and fallbacks, so an empty source gives nothing.
  */
 export function findUnmappedValues(integration: IntegrationRule, record: JiraIssueFields | FreshTicket, direction: 'JIRA_TO_FRESH' | 'FRESH_TO_JIRA',
@@ -631,9 +639,8 @@ export function findUnmappedValues(integration: IntegrationRule, record: JiraIss
   const written = new Set<string>();
   const unmapped: Array<{ field: string; value: unknown }> = [];
   for (const mapping of integration.fieldMappings) {
-    if (mapping.direction === (toFresh ? 'FRESH_TO_JIRA' : 'JIRA_TO_FRESH')) continue;
+    if (!isActiveMapping(mapping, direction, isCreate)) continue;
     if (!toFresh && isJiraIssueKeyField(mapping.jiraField)) continue;
-    if ((isCreate ? mapping.syncOnCreate : mapping.syncOnUpdate) === false) continue;
     const jiraTarget = jiraTargetField(mapping.jiraField);
     const target = toFresh ? freshTargetField(mapping.freshField) : jiraTarget === 'title' ? 'summary' : jiraTarget;
     if (written.has(target)) continue;

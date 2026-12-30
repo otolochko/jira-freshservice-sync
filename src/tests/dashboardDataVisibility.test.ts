@@ -241,3 +241,13 @@ test('the markup binds the report to the open state and offers it on the rule ro
   assert.match(dashboardHtml, /:aria-label="'Data visibility of ' \+ \(item\.name \|\| item\.jiraProjectKey\)"/);
   assert.match(dashboardHtml, /:aria-label="'Go to the setting ' \+ setting\.label"/);
 });
+
+test('a description row behind a row with a condition can still copy the description (JFSHD-95)', async () => {
+  const d = await openReport({ fieldMappings: [
+    { jiraField: 'customfield_1', freshField: 'cf_note', direction: 'JIRA_TO_FRESH' },
+    { jiraField: 'description', freshField: 'cf_note', direction: 'JIRA_TO_FRESH' },
+  ] });
+  assert.doesNotMatch(cellOf(d.app, 'description', 'jiraToFresh').detail, /cf_note/);
+  d.app.wizardForm.fieldMappings[0].condition = { jiraFilters: [{ field: 'labels', operator: 'CONTAINS', value: 'vip' }] };
+  assert.match(cellOf(d.app, 'description', 'jiraToFresh').detail, /copies the Jira description into cf_note\./);
+});

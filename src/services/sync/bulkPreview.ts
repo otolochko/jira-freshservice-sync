@@ -273,7 +273,9 @@ function addIssueUpdate({ jira, fresh }: SyncRequests, rule: IntegrationRule, re
  * transition into it, and a transition into the status the issue already has, which a run makes; unfinished steps of an
  * earlier run other than the marker cleanup. The edit screen of an issue is cached per issue only, so it is counted.
  */
-export function estimateSyncRequests(rule: IntegrationRule, result: RulePreviewResult, facts: SyncRequestFacts): SyncRequests {
+export function estimateSyncRequests(stored: IntegrationRule, result: RulePreviewResult, facts: SyncRequestFacts): SyncRequests {
+  // Field mappings whose condition the record does not meet cost nothing.
+  const rule = facts.rule ?? stored;
   const requests: SyncRequests = { jira: [], fresh: [] };
   const toFresh = result.direction === 'JIRA_TO_FRESH';
   const [source, target] = toFresh ? [requests.jira, requests.fresh] : [requests.fresh, requests.jira];

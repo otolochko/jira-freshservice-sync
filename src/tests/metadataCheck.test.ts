@@ -283,6 +283,22 @@ test('a mapping switched off, or against the rule direction, is ignored', async 
   assert.deepEqual([states(result), result.findings], [{ jiraProject: 'CHECKED' }, []]);
 });
 
+test('conditions of field rows: their fields are checked, and a row behind one with a condition is used too', async t => {
+  const f = fixture(t);
+  const met = (field: string) => [{ field, operator: 'EQUALS' as const, value: 'x' }];
+  const result = await f.compare({ fieldMappings: [
+    { jiraField: 'summary', freshField: 'custom_fields.cf_note', direction: 'BIDIRECTIONAL', condition: { jiraFilters: met('customfield_990'), freshFilters: met('cf_gone') } },
+    { jiraField: 'customfield_991', freshField: 'cf_note', direction: 'JIRA_TO_FRESH', condition: { jiraFilters: [{ match: 'ANY', conditions: met('customfield_992') }] } },
+    { jiraField: 'customfield_993', freshField: 'cf_note', direction: 'JIRA_TO_FRESH' },
+    { jiraField: 'customfield_994', freshField: 'cf_note', direction: 'JIRA_TO_FRESH', condition: { jiraFilters: met('customfield_995') } }
+  ] });
+  const first = 'Field row 1 (summary ⟷ custom_fields.cf_note)', second = 'Field row 2 (customfield_991 ⟷ cf_note)';
+  assert.deepEqual(found(result), [
+    ['jiraFields', 'fields', `${first}, condition on customfield_990`], ['jiraFields', 'fields', second], ['jiraFields', 'fields', `${second}, condition on customfield_992`],
+    ['jiraFields', 'fields', 'Field row 3 (customfield_993 ⟷ cf_note)'], ['freshFields', 'fields', `${first}, condition on cf_gone`]
+  ]);
+});
+
 test('a missing sub-task type matters only when sub-tasks are created in Jira', async t => {
   const f = fixture(t);
   const subtaskSync = { enabled: true, jiraSubtaskTypeName: 'Child' };

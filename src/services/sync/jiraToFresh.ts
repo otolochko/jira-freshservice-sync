@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
 import { connectionSiteKey, type AppDatabase } from '../../db/database.js';
 import type { FreshClient } from '../freshservice/freshClient.js';
 import { adfToHtml, normalizeDescription, stripCreationMarkersHtml } from '../jira/adfHelper.js';
@@ -12,8 +13,9 @@ import { classifyFreshField } from './fieldMapping.js';
 import { holdsStatusMapping, jiraBaselineUnderHold, jiraStatusHold } from './statusHold.js';
 import { addFreshResolveFields, leavesFreshTicketClosed } from './freshResolveFields.js';
 import { extractFreshCustomFields, findPreferredFieldMapping, freshTargetField } from './fieldMappers.js';
+import { hasConditions, ruleForRecord, traceMappingConditions } from './mappingCondition.js';
 import { describeTriggerFilters, matchesTriggerFilters, resolveActiveTriggerFilters, traceTriggerFilters } from './triggerFilters.js';
-import { buildJiraBaseline, changedMappingSignatureKeys, compareJiraField, firstFieldChange, freshTargetSnapshot, jiraFieldMatches, keepValueMapping, mappingSignatures, recordFreshWrite, snapshotFieldChanges, valueMappingReplay, withValueMappings, type MappingReplayDecision } from './linkSnapshots.js';
+import { buildJiraBaseline, changedMappingSignatureKeys, comparedSignatures, compareJiraField, firstFieldChange, freshTargetSnapshot, jiraFieldMatches, keepValueMapping, mappingSignatures, recordFreshWrite, signaturesAfterRun, type SignatureRun, snapshotFieldChanges, startingSignatures, valueMappingReplay, withValueMappings, type MappingReplayDecision } from './linkSnapshots.js';
 import { jiraRoutingMismatch } from './jiraRouting.js';
 import { handleJiraSubtask } from './subtaskSync.js';
 import { freshDescriptionToWrite } from './descriptionImageSync.js';
@@ -275,7 +277,8 @@ export async function handleJiraEvent(ctx: SyncHandlerContext, event: JiraSyncEv
     // creation filters then, so neither the trigger filters nor the JQL filter apply again, or the pending flag
     // would never clear. A pair in review is completed only by an explicit resume, so without one they still apply.
     const completesRecoveredCreation = link?.metadata?.pendingCreationRecovery === 'JIRA_TO_FRESH' && (!reviewRequired || explicitRecoveryResume);
-    const logFilterBypass = (filter: string, condition: string) => ctx.db.addLog({ id: crypto.randomUUID(), integrationId: integration.id, jiraKey,
+    const storedRule = integration;
+    const logFilterBypass = (filter: string, condition: string) => ctx.db.addLog({ id: crypto.randomUUID(), integrationId: storedRule.id, jiraKey,
       freshId: link?.freshTicketId, triggerSource: event.triggerSource || 'POLLING', action: 'UPDATE_TICKET', status: 'SKIPPED',
       message: `${filter} not applied: this run completes the recovered creation of Freshworks ticket #${link?.freshTicketId} from Jira issue ${jiraKey}, which no longer matches: ${condition}` });
 
@@ -347,6 +350,10 @@ export async function handleJiraEvent(ctx: SyncHandlerContext, event: JiraSyncEv
       return false;
     }
 
+    // From here on the rule as it applies to this issue: a field mapping whose condition it does not meet is off (JFSHD-95).
+    integration = ruleForRecord(storedRule, 'JIRA_TO_FRESH', issue);
+    traceMappingConditions(integration, 'JIRA_TO_FRESH', issue);
+
     // Conflict policies govern field writes; comments and attachments still flow.
     currentTrace()?.phase('baseline');
     let suppressFieldSync = Boolean(link && integration.conflictResolution === 'FRESH_WINS' && event.triggerSource !== 'MANUAL');
@@ -378,12 +385,17 @@ export async function handleJiraEvent(ctx: SyncHandlerContext, event: JiraSyncEv
     }
 
     const jiraMappingSignatures = mappingSignatures(integration, 'JIRA_TO_FRESH');
-    const previousJiraMappings: Record<string, string> | undefined = link?.metadata?.jiraMappingSignatures;
+    const previousJiraMappings = comparedSignatures(link?.metadata?.jiraMappingSignatures, jiraMappingSignatures, integration, 'JIRA_TO_FRESH', currentJiraSnapshot);
+    const previousJiraFields = link?.metadata?.jiraSnapshot?.customFields;
+    const mappingRun: SignatureRun = {
+      current: jiraMappingSignatures, stored: link?.metadata?.jiraMappingSignatures, compared: previousJiraMappings, forced: event.forceFieldSync,
+      sourceChanged: mapping => !jiraFieldMatches(previousJiraFields?.[mapping.jiraField], currentJiraSnapshot.customFields?.[mapping.jiraField])
+    };
     const jiraMappingChanged = (key: string) => Boolean(previousJiraMappings && previousJiraMappings[key] !== jiraMappingSignatures[key]);
     // A removed label/tag filter leaves no current key, so it is checked by name (changedMappingSignatureKeys).
     const changedJiraConfigKeys = changedMappingSignatureKeys(previousJiraMappings, jiraMappingSignatures);
     const jiraConfigChanged = changedJiraConfigKeys.length > 0;
-    if (jiraConfigChanged) currentTrace()?.info('Mapping configuration changed since the last sync', { keys: changedJiraConfigKeys });
+    if (jiraConfigChanged) currentTrace()?.info(hasConditions(integration, 'JIRA_TO_FRESH') ? 'Mapping configuration, or the field rows whose condition is met, changed since the last sync' : 'Mapping configuration changed since the last sync', { keys: changedJiraConfigKeys });
 
     if (link && link.jiraChecksum === currentChecksum && !jiraConfigChanged && !event.forceFieldSync && !(wasRekeyed && integration.freshCustomFieldForIssueKey)) {
       const trace = currentTrace();
@@ -402,10 +414,12 @@ export async function handleJiraEvent(ctx: SyncHandlerContext, event: JiraSyncEv
       const categoryOutdated = recordedSnapshot !== undefined && recordedSnapshot.statusCategory !== currentJiraSnapshot.statusCategory;
       const mappedSnapshot = recordedSnapshot && withValueMappings('JIRA', recordedSnapshot, integration);
       const snapshotOutdated = categoryOutdated || mappedSnapshot !== recordedSnapshot;
-      if (!previousJiraMappings || snapshotOutdated) {
+      // A condition that ended changes no mapped value, so it is recorded here (JFSHD-95).
+      const recordedSignatures = hasConditions(integration, 'JIRA_TO_FRESH') ? signaturesAfterRun(mappingRun, integration, 'JIRA_TO_FRESH') : previousJiraMappings ?? jiraMappingSignatures;
+      if (snapshotOutdated || !isDeepStrictEqual(recordedSignatures, link.metadata?.jiraMappingSignatures)) {
         link.metadata = {
           ...link.metadata,
-          jiraMappingSignatures: previousJiraMappings ?? jiraMappingSignatures,
+          jiraMappingSignatures: recordedSignatures,
           ...(snapshotOutdated ? { jiraSnapshot: { ...mappedSnapshot, ...(categoryOutdated ? { statusCategory: currentJiraSnapshot.statusCategory } : {}) } } : {})
         };
         ctx.db.saveSyncLink(link);
@@ -466,9 +480,9 @@ export async function handleJiraEvent(ctx: SyncHandlerContext, event: JiraSyncEv
     // A Jira user with no Freshworks agent leaves its field out (JFSHD-106). Named once per Jira change, only by a run
     // that syncs fields, after its write and baseline (a retried run does not repeat it), and on a create only once
     // the ticket exists.
-    const previousJiraFields = link?.metadata?.jiraSnapshot?.customFields;
-    const newlySkipped = mappedCustomFields.skipped.filter(entry => !previousJiraFields || event.forceFieldSync ||
+    const newlySkipped = mappedCustomFields.skipped.filter(entry => !previousJiraFields || event.forceFieldSync || (hasConditions(integration, 'JIRA_TO_FRESH') && jiraMappingChanged(entry.field)) ||
       !jiraFieldMatches(previousJiraFields[entry.jiraField], currentJiraSnapshot.customFields?.[entry.jiraField]));
+    const undelivered = (mapping: FieldMapping) => mappedCustomFields.skipped.some(entry => entry.field === mapping.freshField && entry.jiraField === mapping.jiraField);
     const logSkippedFreshFields = (freshId: number, action: 'CREATE_TICKET' | 'UPDATE_TICKET') => {
       if (newlySkipped.length === 0) return;
       ctx.db.addLog({ id: crypto.randomUUID(), integrationId: integration.id, jiraKey, freshId, triggerSource: event.triggerSource || 'POLLING',
@@ -554,8 +568,8 @@ export async function handleJiraEvent(ctx: SyncHandlerContext, event: JiraSyncEv
         metadata: {
           pendingCreationRecovery: recoveredCreation ? 'JIRA_TO_FRESH' : undefined,
           pendingMarkerCleanup: { target: 'FRESH', marker: creationMarker },
-          jiraMappingSignatures,
-          freshMappingSignatures: mappingSignatures(integration, 'FRESH_TO_JIRA'),
+          jiraMappingSignatures: signaturesAfterRun({ current: jiraMappingSignatures, undelivered }, integration, 'JIRA_TO_FRESH'),
+          freshMappingSignatures: startingSignatures(integration, 'FRESH_TO_JIRA', createdTicket),
           jiraSnapshot: recoveredCreation ? undefined : currentJiraSnapshot,
           freshSnapshot: withValueMappings('FRESH', {
             summary: createdTicket.subject,
@@ -944,7 +958,7 @@ export async function handleJiraEvent(ctx: SyncHandlerContext, event: JiraSyncEv
           unsyncedStatus: statusLeftUnchanged && (!prevJiraSnapshot || prevJiraSnapshot.status !== currentJiraSnapshot.status) ? { side: 'JIRA', status: rawStatusName }
             // A marker of the Freshworks side is dropped on a rule that no longer syncs Freshworks -> Jira: nothing would clear it.
             : updatedFields.includes('status') || (integration.direction === 'JIRA_TO_FRESH' && unsynced?.side === 'FRESH') ? undefined : link.metadata?.unsyncedStatus,
-          jiraMappingSignatures,
+          jiraMappingSignatures: signaturesAfterRun({ ...mappingRun, stored: link.metadata?.jiraMappingSignatures, undelivered }, integration, 'JIRA_TO_FRESH'),
           jiraSnapshot: currentJiraSnapshot
         };
         link.jiraChecksum = currentChecksum;

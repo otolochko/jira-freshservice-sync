@@ -1,15 +1,13 @@
 /** Trigger filter resolution and evaluation helpers. */
-import type { FreshTicket, IntegrationRule, JiraIssue, RoutingFilterLine, TriggerFilterCondition, TriggerFilterGroup, TriggerFilterNode, TriggerFiltersListOrScope } from '../../types/index.js';
+import type { FreshTicket, IntegrationRule, JiraIssue, RoutingFilterLine, TriggerFilterCondition, TriggerFilterNode, TriggerFiltersListOrScope } from '../../types/index.js';
 import { adfToText } from '../jira/adfHelper.js';
 import { extractFieldValue, isJiraIssueKeyField } from './fieldMappers.js';
+import { describeTriggerFilters, isFilterGroup } from './triggerFilterText.js';
 import { currentTrace } from '../trace/traceContext.js';
 import { traceFieldName, traceFieldValue, traceText } from '../trace/traceValues.js';
 
-/** True when the node is a condition group (has `match` and a `conditions` array). */
-export function isFilterGroup(node: unknown): node is TriggerFilterGroup {
-  return typeof node === 'object' && node !== null
-    && 'match' in node && Array.isArray((node as { conditions?: unknown }).conditions);
-}
+/** Kept in triggerFilterText.ts, which the browser bundle can include. */
+export { describeTriggerFilters, isFilterGroup };
 
 function flattenConditions(nodes: TriggerFilterNode[]): TriggerFilterCondition[] {
   return nodes.flatMap(node => isFilterGroup(node) ? flattenConditions(node.conditions) : [node]);
@@ -24,19 +22,6 @@ export function extractFilterConditions(filters?: TriggerFiltersListOrScope): Tr
     ...(filters.newItems || []),
     ...(filters.synced || [])
   ]);
-}
-
-/** Renders filter nodes as text, e.g. `a CONTAINS "x" AND (b EQUALS "y" OR c IS_EMPTY)`. */
-export function describeTriggerFilters(nodes: TriggerFilterNode[]): string {
-  const describe = (node: TriggerFilterNode): string => {
-    if (isFilterGroup(node)) {
-      return `(${node.conditions.map(describe).join(node.match === 'ANY' ? ' OR ' : ' AND ')})`;
-    }
-    return node.operator === 'IS_EMPTY' || node.operator === 'IS_NOT_EMPTY'
-      ? `${node.field} ${node.operator}`
-      : `${node.field} ${node.operator} "${node.value}"`;
-  };
-  return nodes.map(describe).join(' AND ');
 }
 
 /** Returns the top-level nodes active for a record: `all` plus `synced` (linked) or `newItems` (unlinked). */
@@ -256,6 +241,43 @@ function conditionCount(nodes: TriggerFilterNodeEvaluation[]): number {
 }
 
 /**
+ * Writes every condition and group of `nodes` with its result to the debug trace at `level` and returns the evaluation. The
+ * record's values of a field with a credential name show as `[redacted]`.
+ */
+export function traceFilterNodes(
+  data: Partial<JiraIssue> | Partial<FreshTicket>,
+  nodes: TriggerFilterNode[],
+  integration: IntegrationRule,
+  side: 'jira' | 'fresh' | undefined,
+  level: 'debug' | 'info'
+): TriggerFilterNodeEvaluation[] {
+  const evaluated = evaluateTriggerFilterNodes(data, nodes, integration);
+  const trace = currentTrace();
+  if (!trace) return evaluated;
+  const write = (list: TriggerFilterNodeEvaluation[], prefix: string): void => {
+    list.forEach((node, index) => {
+      const path = `${prefix}${index + 1}`;
+      if (node.kind === 'group') {
+        trace[level](`Group ${path} ${node.match} of ${conditionCount(node.children)} conditions: ${node.result}`, { path, match: node.match, result: node.result });
+        write(node.children, `${path}.`);
+        return;
+      }
+      const unary = node.operator === 'IS_EMPTY' || node.operator === 'IS_NOT_EMPTY';
+      // A Jira field id mapped from a field with a credential name (cf_temporary_password ↔ customfield_200) is one too.
+      const name = traceFieldName(node.field, integration.fieldMappings, side);
+      const target = traceFieldValue(name, node.target);
+      const candidates = traceFieldValue(name, node.candidates);
+      trace[level](`Condition ${node.field} ${node.operator}${unary ? '' : ` ${JSON.stringify(target)}`}: ${node.result} (candidates: ${candidates === '[redacted]' ? candidates : candidatesText(node.candidates)})`, {
+        path, field: node.field, operator: node.operator, target,
+        candidates, actual: traceFieldValue(name, node.actual), result: node.result
+      });
+    });
+  };
+  write(evaluated, '#');
+  return evaluated;
+}
+
+/**
  * Writes the evaluation of a record's trigger filters to the debug trace (Project Pitfalls §48): which filter set
  * applied (INFO), every condition (all of them, not only up to the first that decided) and every group, and `matched`,
  * the result the handler decided on. The condition and group lines are INFO when the set did not match (they explain the
@@ -283,29 +305,8 @@ export function traceTriggerFilters(
         : { all: filters?.all?.length ?? 0, newItems: filters?.newItems?.length ?? 0 };
     trace.info(`Trigger filters (${scope} records): ${matched ? 'matched' : 'not matched'}`, { scope, sets, matched });
     if (!data || list.length === 0) return;
-    const evaluated = evaluateTriggerFilterNodes(data, list, integration);
     // INFO explains a skip; on a match the lines are detail a no-op sweep drops.
-    const level = matched ? 'debug' : 'info';
-    const write = (nodes: TriggerFilterNodeEvaluation[], prefix: string): void => {
-      nodes.forEach((node, index) => {
-        const path = `${prefix}${index + 1}`;
-        if (node.kind === 'group') {
-          trace[level](`Group ${path} ${node.match} of ${conditionCount(node.children)} conditions: ${node.result}`, { path, match: node.match, result: node.result });
-          write(node.children, `${path}.`);
-          return;
-        }
-        const unary = node.operator === 'IS_EMPTY' || node.operator === 'IS_NOT_EMPTY';
-        // A Jira field id mapped from a field with a credential name (cf_temporary_password ↔ customfield_200) is one too.
-        const name = traceFieldName(node.field, integration.fieldMappings, side);
-        const target = traceFieldValue(name, node.target);
-        const candidates = traceFieldValue(name, node.candidates);
-        trace[level](`Condition ${node.field} ${node.operator}${unary ? '' : ` ${JSON.stringify(target)}`}: ${node.result} (candidates: ${candidates === '[redacted]' ? candidates : candidatesText(node.candidates)})`, {
-          path, field: node.field, operator: node.operator, target,
-          candidates, actual: traceFieldValue(name, node.actual), result: node.result
-        });
-      });
-    };
-    write(evaluated, '#');
+    const evaluated = traceFilterNodes(data, list, integration, side, matched ? 'debug' : 'info');
     const overall = evaluated.every(node => node.result);
     if (overall !== matched) {
       trace.warn(`Trigger filter trace evaluation differs from the decision: evaluated ${overall ? 'matched' : 'not matched'}, decided ${matched ? 'matched' : 'not matched'}`, { evaluated: overall, matched });

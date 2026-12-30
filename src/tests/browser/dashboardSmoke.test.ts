@@ -1665,6 +1665,87 @@ test('dashboard smoke without a token (ALLOW_INSECURE_LOCAL) over the seeded dat
     await wizard.getByRole('button', { name: 'Close wizard' }).click();
     await expectClosed(wizard, 'unchanged rule editor');
   });
+
+  await smoke.step(t, 'field condition: added in the field settings, shown as a badge, moved with its row and saved, also at 390 px', async () => {
+    const wizard = d.dialog('wizard-dialog');
+    const settings = d.dialog('field-settings-dialog');
+    const rows = wizard.getByRole('group', { name: /^Field mapping \d+$/ });
+    const badge = wizard.getByRole('button', { name: /^Conditional: / });
+    const edit = async () => {
+      await main.locator('ul[aria-label="Integration rules"] > li').filter({ hasText: 'Service desk incidents' })
+        .getByRole('button', { name: exactName('Edit') }).click();
+      await expectOpen(wizard, 'rule editor');
+      await smoke.settle();
+      await wizard.locator('button').filter({ hasText: 'Field mappings' }).first().click();
+      await smoke.settle();
+    };
+
+    await d.gotoTab('Sync rules', 'Hardware requests');
+    await edit();
+    await wizard.getByRole('button', { name: exactName('Add field mapping') }).click();
+    const added = rows.nth(1);
+    await added.getByText('Select Jira Field').click();
+    await added.getByRole('button', { name: /^Summary/ }).click();
+    await added.getByText('Select Freshworks Field').click();
+    await added.getByPlaceholder('Type option name').filter({ visible: true }).fill('cf_note');
+    await added.getByRole('button', { name: /Use custom key: cf_note/ }).click();
+    assert.equal(await badge.count(), 0);
+
+    await rows.first().getByTitle('Configure field lifecycle, defaults and value mappings').click();
+    await expectOpen(settings, 'field settings');
+    const jira = settings.getByRole('group', { name: /^Jira → Freshservice: only when/ });
+    await settings.getByRole('group', { name: /^Freshservice → Jira: only when/ }).waitFor();
+    await jira.getByRole('button', { name: exactName('+ condition') }).click();
+    // A condition without a field keeps the dialog open.
+    await settings.getByRole('button', { name: exactName('Save Settings') }).click();
+    await settings.getByRole('alert').filter({ hasText: 'has a condition without a field' }).waitFor();
+    await expectOpen(settings, 'field settings with an incomplete condition');
+    await jira.getByRole('button', { name: exactName('Field') }).click();
+    await jira.getByPlaceholder('Type field name').fill('labels');
+    await jira.getByRole('button', { name: /Use custom key: labels/ }).click();
+    await jira.getByLabel('Condition value').fill(' vip ');
+    await jira.getByRole('button', { name: exactName('+ group') }).click();
+    await jira.getByRole('button', { name: exactName('Remove group') }).click();
+    await smoke.settle();
+    for (const width of [1280, 390]) {
+      await page.setViewportSize({ width, height: 844 });
+      const overflow = await settings.evaluate(el => Math.max(...[el, ...el.querySelectorAll('div, p')].map((node: any) => node.clientWidth ? node.scrollWidth - node.clientWidth : 0)));
+      assert.ok(overflow <= 1, `the field settings scroll sideways by ${overflow}px at ${width} px`);
+    }
+    await page.setViewportSize({ width: 1280, height: 900 });
+    await settings.getByRole('button', { name: exactName('Save Settings') }).click();
+    await expectClosed(settings, 'field settings');
+
+    const text = 'Conditional: Jira → Freshservice: only when labels CONTAINS "vip"';
+    assert.equal(await badge.getAttribute('aria-label'), text);
+    assert.equal(await rows.first().getByRole('button', { name: 'Move field mapping row 1 up' }).isDisabled(), true);
+    // The row moves with its settings, and the focus follows it.
+    await rows.first().getByRole('button', { name: 'Move field mapping row 1 down' }).press('Enter');
+    await rows.nth(1).getByRole('button', { name: text }).waitFor();
+    await until(() => rows.nth(1).getByRole('button', { name: 'Move field mapping row 2 up' }).evaluate(el => el === el.ownerDocument.activeElement), 'the focus on the moved row');
+    assert.equal(await rows.first().getByRole('button', { name: /^Conditional/ }).count(), 0);
+    await rows.first().getByText('(summary)').waitFor();
+    await page.setViewportSize({ width: 390, height: 844 });
+    const overflow = await wizard.locator('#wizard-field-row-1').evaluate(el => el.scrollWidth - el.clientWidth);
+    assert.ok(overflow <= 1, `the field row overflows by ${overflow}px at 390 px`);
+    await page.setViewportSize({ width: 1280, height: 900 });
+
+    const request = page.waitForRequest(r => r.method() === 'POST' && new URL(r.url()).pathname === '/api/integrations');
+    await smoke.userAction([/^POST \/api\/integrations$/], async () => {
+      await wizard.getByRole('button', { name: /Save/ }).click();
+      await expectClosed(wizard, 'saved rule editor');
+    });
+    const sent = (await request).postDataJSON().fieldMappings;
+    assert.deepEqual(sent.map((row: any) => [row.jiraField, row.freshField, row.condition]), [
+      ['summary', 'cf_note', undefined],
+      ['customfield_10010', 'category', { jiraFilters: [{ field: 'labels', operator: 'CONTAINS', value: 'vip' }] }],
+    ]);
+
+    await edit();
+    await rows.nth(1).getByRole('button', { name: text }).waitFor();
+    await wizard.getByRole('button', { name: 'Close wizard' }).click();
+    await expectClosed(wizard, 'unchanged rule editor');
+  });
 });
 
 test('dashboard smoke with a token: sign-in, expired session and credentials that cannot be read', RUN_TIMEOUT, async t => {

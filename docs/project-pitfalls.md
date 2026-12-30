@@ -76,6 +76,11 @@ current remote state with that baseline via `normalizeDescription` / `fieldsChan
   Freshworks custom-field change detection (`jiraToFresh.ts`) uses it instead of comparing JSON text, so the stored
   snapshots stay as read (raw) and existing links see no change after the upgrade. Check:
   `src/tests/jiraFieldShaping.test.ts`, `src/tests/typedJiraFieldSync.test.ts`.
+- **Known open defect (seen live 2026-12-30, without a ticket yet):** the answer of Freshservice to a ticket create or
+  update leaves out `impact` and `urgency` (and `tags`). After a Jira → Freshworks write of a mapped `impact` or `urgency`
+  the baseline therefore holds the value as sent (`High (ID: 3)`), or none after a creation, and the next Freshworks poll
+  takes the stored code for an edit and copies it back to Jira. A value mapping that is not one to one then changes the
+  Jira value (two Jira options for one code). A fix has to record the code or read the ticket back.
 - **Text templates and labels ⟷ tags (JFSHD-110, §36):** a created record's snapshot holds its stored, rendered title;
   a copy back removes only this pair's creation affix and leaves the snapshots raw; a labels ⟷ tags write records the
   merged list it wrote, and an equal set is not written. Check: the round tests of `src/tests/titleTemplates.test.ts` and
@@ -1212,7 +1217,8 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
   `{ match: 'ALL' | 'ANY', conditions }` groups. Read it only through `src/services/sync/triggerFilters.ts`:
   `matchesTriggerFilters` to evaluate, `extractFilterConditions` to list the fields involved (it flattens groups),
   `describeTriggerFilters` to show it, `explainTriggerFilters` to show each condition's and group's result for one
-  record (it redacts credential fields). Never iterate a scope array and treat each entry as a condition.
+  record (it redacts credential fields). Never iterate a scope array and treat each entry as a condition. The condition of a
+  field mapping (`condition.jiraFilters`, `condition.freshFilters`) is the same tree without scopes (§57).
 - **Rule:** the nesting depth the API accepts (`src/routes/api.ts`, two group levels) must equal what the
   dashboard wizard can edit; otherwise a rule saved through the API or an import cannot be edited in the UI.
 - **Why:** code written for flat lists (field lists for Jira searches, live-test fixtures, preview text) silently
@@ -2739,7 +2745,8 @@ one never ends the other.
   `server` each start from `deps`. `css` copies `tailwind.config.cjs`, `public` and `src/web` (the Tailwind `content`
   paths); `web` copies `scripts/build-web.mjs`, `src/types`, `src/services/sync/scheduleHelper.ts` (the operating
   schedule check the rule editor's preview imports, §37), `src/services/sync/fieldMapping.ts` (the field
-  classification the editor's warnings import, §43), `src/services/sync/statusPriorityRules.ts` (the status and priority
+  classification the editor's warnings import, §43), `src/services/sync/triggerFilterText.ts` (the condition texts of the
+  field rows, §57), `src/services/sync/statusPriorityRules.ts` (the status and priority
   decisions the mapping diagram imports, §55), `src/services/sync/contentVisibility.ts` (the visibility rules the
   data visibility report imports, §4), `src/services/config/ruleOrganization.ts` (the folder and tag
   normalization the Sync rules page imports, §47), `src/services/queue/errorCategory.ts` (the error category of the
@@ -3115,7 +3122,8 @@ one never ends the other.
 - **Rule:** summary/subject, description, status, priority and assignee/responder sync without a field mapping (the
   status and priority matrices, user mappings). `findPreferredFieldMapping` (`fieldMappers.ts`) decides which mapping
   owns such a destination in a direction: an active mapping of that direction (or bidirectional), else one of that
-  direction whose `syncOnCreate`/`syncOnUpdate` is off (it owns the destination and writes nothing), else an
+  direction whose `syncOnCreate`/`syncOnUpdate` is off or whose condition the record does not meet (§57; it owns the
+  destination and writes nothing), else an
   opposite-direction mapping **of the same default pair** (`isDefaultFieldPair`: `summary`/`title` ↔ `subject`/`title`,
   `description` ↔ `description`, `status` ↔ `status`, `priority` ↔ `priority`, `assignee` ↔ `responder_id`, Freshworks
   names through `classifyFreshField`). `hasExplicitFreshStandardMapping` (`ruleMapping.ts`) uses the same lookup for the
@@ -3140,7 +3148,8 @@ one never ends the other.
   Freshworks field, `mapCustomFieldsJiraToFresh` takes the value of the first, also when it has no value to write or its
   Jira user has no agent, as `mapCustomFieldsFreshToJira` does for a Jira field. That is the row
   `findPreferredFieldMapping` gives the change detection and `jiraDescriptionDoc` the embedded files. A row is active by
-  its direction and its `syncOnCreate`/`syncOnUpdate`, so create and update can have different owners.
+  its direction, its `syncOnCreate`/`syncOnUpdate` and its condition (§57), so create and update, and two records, can have
+  different owners.
   `freshTargetField` (`fieldMapping.ts`) is the one name of a Freshworks field (`subject` and `title`, `cf_x` and
   `custom_fields.cf_x`; `custom_fields.status` is not `status`); the mapper, the handler's custom-field lookups and the
   rule editor warning use it.
@@ -3244,10 +3253,11 @@ one never ends the other.
     counts only with user mappings or a fallback account (`resolveFreshAgentToJiraUser` ignores `autoMapByEmail`) and no
     mapping that owns the assignee (`findPreferredFieldMapping`: one into it that is not Jira → Freshworks, even off on
     create, or the pair assignee ⟷ `responder_id` in any direction, which replaces the user mappings), and
-    `issueLinking.jiraCustomFieldForFreshLink` does not count (nothing writes it).
+    `issueLinking.jiraCustomFieldForFreshLink` does not count (nothing writes it). A field that only rows with a condition
+    fill (`possibleWriters`, §57) has its own text: the create fails for a ticket that meets none of them.
   - **Field rows into one Freshworks field** (`mapCustomFieldsJiraToFresh`, the first active row wins, §31, JFSHD-220): a
-    Jira → Freshworks row is reported when an earlier active row writes the same `freshTargetField`, on create and on
-    update separately (the message names the event when only one is affected). It is shown for a rule that is not
+    Jira → Freshworks row is reported when an earlier active row without a condition (§57) writes the same
+    `freshTargetField`, on create and on update separately (the message names the event when only one is affected). It is shown for a rule that is not
     Freshworks → Jira only, at the row that is not used. Any of the rows can decide what
     Freshworks → Jira writes, a used one too: a one-way row of a default pair (`summary` → `subject`) claims it, and a row
     that is off still owns its field (§31). So in a rule that syncs both ways the message never advises removing a row: an
@@ -3256,6 +3266,9 @@ one never ends the other.
     the used one changes `mappingSignatures`, so the pair gets the used value again, over an agent's edit too (unless
     Freshworks wins the conflict), and the message says so. Check: the last two tests of `oneWayMappingClaims.test.ts`.
     Freshworks → Jira rows into one Jira field follow the same runtime rule and are not reported.
+  - **Conditional rows into the status, priority or assignee / responder** (§57): reported per direction when every row that
+    can write the field has a condition. A record that meets none of them gets no value, and the matrix or the user
+    mappings stay off for it, because the row still owns the field.
   - **Status and priority rows** (`statusPriorityRules.ts`, the first matching row wins): a row is reported only when
     every direction it takes part in that the rule syncs is shadowed by an earlier row (same Jira name for Jira →
     Freshworks, same `Number(code)` for Freshworks → Jira). Several Jira names for one Freshworks code is intended
@@ -4755,7 +4768,7 @@ docs/database.md (the trace file); behaviour: docs/sync-engine.md (Debug traces)
   fails the download.
 - **Rule (no trace there):** rule preview (§10), API routes (connection tests, catalogues, manual link, Poll Now,
   creation-intent resolution) and alerts never run inside a session; never open one there. Code the dashboard bundles
-  (`scheduleHelper.ts`, `fieldMapping.ts`, `statusPriorityRules.ts`, `contentVisibility.ts`, `ruleOrganization.ts`, `src/types`) never imports `traceContext.ts`
+  (`scheduleHelper.ts`, `fieldMapping.ts`, `triggerFilterText.ts`, `statusPriorityRules.ts`, `contentVisibility.ts`, `ruleOrganization.ts`, `src/types`) never imports `traceContext.ts`
   (`node:async_hooks` breaks the web build and the image's `web` stage, §26).
 - **Rule (a separate file, never in a backup):** the store (`src/db/traceStore.ts`) is `<db base>.traces.db` next to
   the main database (`data/sync.traces.db`), mode 0600, opened by `server.ts` after the main database. It is not
@@ -5079,7 +5092,8 @@ docs/database.md (the trace file); behaviour: docs/sync-engine.md (Debug traces)
   temporary (`gotNoAnswer`, shared with the connection diagnostics). A paused site is not asked (§20). Two checks never
   read one connection at the same time (**Check now** answers 409).
 - **Rule:** `RuleSettings` collects the settings as the engine uses them, in the directions the rule syncs: the first
-  status or priority row of a name or code per direction, the first active field row into a field, the option row that
+  status or priority row of a name or code per direction, the active field rows into a field up to
+  the first without a condition (§57), the option row that
   `findValueMappingEntry` picks, the first user row of an agent (Freshworks → Jira) or of a Jira user (Jira →
   Freshworks), and nothing a field mapping replaces (status rows, priority rows, the fallback user). A change of these
   rules in the engine changes this module in the same change.
@@ -5110,7 +5124,7 @@ docs/database.md (the trace file); behaviour: docs/sync-engine.md (Debug traces)
 - **Known remainders:**
   - Whether a transition is reachable from an issue's current status is not checked: it needs an issue.
   - A status row that holds a transition name instead of a status is reported, although the engine accepts it.
-  - Default values, `emptyFallback`, filter values and JQL are not checked. A JQL that fails shows as a polling error.
+  - Default values, `emptyFallback`, the values of filters and field mapping conditions, and JQL are not checked. A JQL that fails shows as a polling error.
   - Of a transition field (`jiraTransitionFields`) and a field on resolve or close (`freshResolveFields`) only the field is
     checked, not the value it writes: an option removed there gives no finding.
   - Priorities are compared with the project only when the create screen has the priority field; otherwise only with the
@@ -5168,16 +5182,18 @@ docs/database.md (the trace file); behaviour: docs/sync-engine.md (Debug traces)
 - **Rule:** the Table / Diagram view of the rule editor's status, priority and field mapping stages
   (`src/web/mappingDiagram.ts`, JFSHD-183; part `src/web/parts/wizard/diagram.ts`) computes no mapping of its own. It
   calls the `explain…` functions of `statusPriorityRules.ts` for statuses and priorities and
-  `findPreferredFieldMapping` (`fieldMapping.ts`) for field rows. A new reason for which the sync does not use a row is
-  added there, or to the diagram, in the same change.
+  `findPreferredFieldMapping` and `possibleWriters` (`fieldMapping.ts`) for field rows. A new reason for which the sync
+  does not use a row is added there, or to the diagram, in the same change.
   - **Why:** a picture that disagrees with the engine is worse than the table alone.
-- **Rule:** `statusPriorityRules.ts` and `fieldMapping.ts` import only types and never `traceContext.ts` (Node-only):
-  the browser bundle includes them, and the `Dockerfile` web stage copies them (§26).
+- **Rule:** `statusPriorityRules.ts`, `fieldMapping.ts` and `triggerFilterText.ts` import only types and never
+  `traceContext.ts` (Node-only): the browser bundle includes them, and the `Dockerfile` web stage copies them (§26).
 - **Rule:** row numbers are those of the form, although rows that are not filled in are left out.
 - **Rule:** a filled arrowhead means the sync uses the row in that direction for the chosen event (create or update). A
   hollow one means the row allows the direction but is not used (an earlier row comes first, the default for new tickets
   wins, "Sync on create" or "Sync on update" is off, a field mapping owns the value). No arrowhead means the row or the
   rule does not sync that way. A dashed line has no row: a built-in rule or the default for new tickets joins the two.
+  Which row with a condition fills a field depends on the record (§57), so every row of `possibleWriters` has a filled one
+  and its details name what it depends on.
 - **Rule:** several values that become one are allowed and never worded or coloured as an error (§32).
 - **Rule:** the view reads the form only: no request, no save and no change of the form, so the editor stays without
   unsaved changes. The `wizardDiagram` getter keeps the last diagram under the JSON of its inputs, because every binding
@@ -5297,3 +5313,86 @@ docs/database.md (the trace file); behaviour: docs/sync-engine.md (Debug traces)
   issue's `updated` and adds one `comment` entry to its history, also for an internal or a restricted one; creating or
   editing one adds none. The Freshworks side (trash answers `deleted: true`, writes to it 405) is from the official
   documentation only.
+
+## 57. A field mapping condition is a switch of one row for one record
+
+- **Rule (one evaluation, JFSHD-95):** `ruleForRecord` (`src/services/sync/mappingCondition.ts`) is the only place that
+  checks `FieldMapping.condition`. It checks `jiraFilters` on the Jira issue in Jira → Freshworks and `freshFilters` on the
+  ticket in Freshworks → Jira, always on the record the value comes from, and returns a copy of the rule in which a row that
+  does not apply has `conditionUnmet` set to that direction. Both handlers and the rule preview call it once, before the
+  baselines; everything after it reads the copy through `isActiveMapping`. The mark names the direction because the same rows
+  are also read for the other one in the same run. The mark is never stored.
+  - **Why:** a second evaluation later in a run could see another record (a readback) and disagree with the first.
+- **Rule:** a row whose condition is not met behaves like a row whose create or update switch is off (§31): it is left out
+  whole, default and fallback included, and it still owns its field, so the status rows, priority rows and user mappings stay
+  off for it. The first row in list order that is on and whose condition is met fills the field. Code that reads a stored rule
+  (settings check, warnings, diagram, visibility report) knows no record and asks `possibleWriters`: every active row up to
+  the first without a condition.
+- **Rule (what a switch sends):** a condition can change without a change of any mapped field, so the checksum and the value
+  comparison do not see it. The mapping signatures do: a field that a conditional row can write has the signature of the one
+  row that fills it for the record, and none when no row does. A row that starts to fill its field therefore sends its value
+  once, and a condition that ends sends nothing: the target keeps its value. The end is recorded all the same, also by a run
+  that finds the checksum unchanged and returns early (`signaturesAfterRun`).
+  - **Why:** the field a condition reads is often not mapped. While the early return saved nothing, the pair still said that
+    the row filled the field: the next row took over from it and cleared an agent's value with its empty one.
+- **Rule (in step):** a row that is **in step** sends nothing when it starts: its field has already had the present value of its
+  source. The link's `jiraMappingSignatures` / `freshMappingSignatures` record it per row: `<field>: ~<signature>` names the
+  row that fills the field, and a key `~<signature>` a row that is in step. The two are separate, because a row can fill its
+  field without being in step. A row gets there by filling the field, by a write of the other direction through a row of the
+  same two fields (`signaturesAfterWrite`), or by the start of a pair (`startingSignatures`: a creation, for the direction
+  that did not create, and a manual link; it also names the rows that fill their fields already, so a row that applied all
+  along never counts as one that starts). It leaves when its source changes while it does not fill the field, when a write of
+  another row or of the default sync changes its source, when another row writes its field, or when the value could not be
+  written (`undelivered`: a Jira user without an agent, a value the Jira field does not accept, a status without a
+  transition; also `pendingJiraFields` and a pending initial status). A write that stores the same value changes nothing.
+  - **Why:** without it a write that makes the other side's condition true (an issue becomes a bug, its type is copied to the
+    ticket, the ticket's condition reads that field) comes straight back. With a value mapping that is not one to one, or a
+    rich-text field, that overwrites the user's value with a poorer one. The first version kept one signature per field, which
+    cannot say that two rows are in step at a time (two Jira fields filled from one ticket field).
+- **Rule (labels and tags):** a write of labels or tags is a merge. It also carries items that only the written side has, so
+  it never puts the row of the other direction in step. A start of that row only adds items, so sending it is harmless.
+- **Rule:** a condition that starts to hold never clears the target: an empty source sends nothing unless the row has an empty
+  fallback. Empty is what the mapper would write as empty: also an empty Jira document, and an empty list, for which it does
+  not use the fallback (`hasEmptySource`). A row that takes over from another one does send an empty value, because the old
+  value was the other row's; two spellings of a field are one field here (`fieldOfKey`).
+- **Rule:** the signature leaves the condition out. An edit of a condition alone sends a value only to pairs it newly applies
+  to. A field without conditional rows has the signature it had before conditions existed (all rows of one spelling together),
+  so an upgrade sends nothing; `isInStep` reads that form too, so a first condition on a field re-sends nothing either, and
+  `comparedSignatures` knows the row that filled a field when its last condition is removed.
+- **Rule (creation):** what Jira puts into a field that a creation left out because of a condition (a default) becomes the
+  baseline, or the next run takes it for an edit and overwrites the ticket's value.
+- **Rule (conflicts):** the `LAST_WINS` comparison leaves out a mapped field whose row does not apply. The run writes nothing
+  there, so an edit of that field in the target must not hold back the other fields. The status, priority and assignee /
+  responder are always compared, as for a row that is switched off.
+- **Rule:** the API refuses a condition for a direction the row does not sync (nothing would check it, and the row would look
+  conditional while it always syncs) and one on a row into the title or description (`conditionRefusal`). The condition object
+  is strict for the same reason: a misspelt key would drop it. The editor must never drop a condition on its own except for a
+  direction the row does not sync.
+  - **Why no title or description:** a creation needs a subject and summary, and descriptions have image, file and marker
+    paths of their own that would all have to follow the switch.
+- **Known remainders:**
+  - A condition reads the record as the run read it. A value it needs that only another run writes (the ticket's copy of the
+    issue type, for example) counts from the next poll.
+  - Under `FRESH_WINS` a poll writes no field Jira → Freshworks on a linked pair, so a condition on that side matters only for
+    creations and manual syncs; the same holds for `JIRA_WINS` the other way.
+  - A row that reads the Jira status while that status is held (§30, §50) counts as sent when its condition starts to hold.
+  - A value that is cleared in the same poll in which the condition starts to hold is sent as empty: the source did change.
+  - Without its condition a row reads like a row added to the rule on the pairs it never applied to, so there an empty source
+    clears the target, as it does for every added row.
+  - A Jira user without an agent is not sent when the user is mapped later, as in a rule without conditions, but it is sent
+    when the condition starts to hold again.
+  - A field that is not on the Jira edit screen is pending by its name, not by the row whose value was left out. When another
+    row fills the field by the time it can be written, that row sends its value, also when it was in step.
+  - When the first run after a field gets its first condition, or loses its last one, is a write of the other direction, a
+    row that reads the written field keeps the state it had before the edit. A row that was in step then sends the value
+    only with the next change of its source; one that never applied sends it back once, as an added row does.
+  - Two rows of one rule whose conditions both read a field that the other direction writes can switch each other. Each
+    switch sends at most once per real change, so it settles, but the last writer decides.
+- **Check:** `src/tests/conditionalFieldMappings.test.ts` (creation, switches both ways, empty sources, echoes with a lossy
+  value mapping, several rows into one field, owned status, priority and assignee, every conflict policy, edits of the
+  condition, pending fields and statuses, labels and tags, manual link, preview, trace), `src/tests/integrationTransfer.test.ts` (schema, export,
+  import, apply), `src/tests/metadataCheck.test.ts` and `src/tests/bulkPreviewRequests.test.ts`. A change of this logic is
+  worth a random test: rows, conditions, edits and polls at random must end quiet, never write a value back to the field it
+  came from, and leave each field with the value of the row that applies. That test found the one-signature defect above; the
+  same steps against `main` with a rule without conditions must give the same writes and stored signatures, and a rule whose
+  conditions always hold the same writes as `main` without them.

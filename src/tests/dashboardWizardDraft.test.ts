@@ -1138,3 +1138,54 @@ test('the dashboard passes the platform of the selected Freshworks connection to
   app.wizardForm.freshConnectionId = '';
   assert.deepEqual(plain(lacking()), []);
 });
+
+// --- Field rows with a condition (JFSHD-95) --------------------------------------------------------
+
+const onLabels = { jiraFilters: [{ field: 'labels', operator: 'CONTAINS', value: 'vip' }] };
+const onStatus = { freshFilters: [{ field: 'status', operator: 'EQUALS', value: '2' }] };
+
+test('field rows with a condition: only a row behind one without a condition is not used', () => {
+  const at = (jiraField: string, over: object = {}) => ({ jiraField, freshField: 'cf_x', direction: 'JIRA_TO_FRESH', ...over });
+  const of = (fieldMappings: object[]) => warn({ fieldMappings }).filter(w => w.message.includes('is not used')).map(w => w.message);
+  assert.deepEqual(of([at('customfield_1', { condition: onLabels }), at('customfield_2')]), []);
+  assert.deepEqual(of([at('customfield_1', { condition: onLabels }), at('customfield_2', { condition: onLabels })]), []);
+  const [third, ...others] = of([at('customfield_1', { condition: onLabels }), at('customfield_2'), at('customfield_3')]);
+  assert.deepEqual(others, []);
+  assert.match(third, /^Field mapping row 3 .* is not used Jira → Freshworks: row 2 \(customfield_2 ⟷ cf_x\) already fills cf_x, and no row behind one without a condition is used\./);
+  // The condition of the other direction does not count; on an event the first row is off, the second is used.
+  assert.equal(of([at('customfield_1', { condition: onStatus }), at('customfield_2')]).length, 1);
+  assert.match(of([at('customfield_1', { syncOnCreate: false }), at('customfield_2', { condition: onLabels }), at('customfield_3')])[0], /^Field mapping row 2 .* on updates: row 1 /);
+});
+
+test('required create fields: a field that only conditional rows fill on create is reported with those rows', () => {
+  const screen = [{ fieldId: 'customfield_11', name: 'Team', required: true, hasDefaultValue: false }];
+  const at = (over: object = {}) => ({ jiraField: 'customfield_11', freshField: 'cf_team', direction: 'FRESH_TO_JIRA', ...over });
+  const of = (fieldMappings: object[]) => warn({ jiraIssueType: 'Task', fieldMappings }, [], screen).filter(w => w.message.startsWith('Jira requires')).map(w => w.message);
+  assert.deepEqual(of([at({ condition: onStatus })]), ['Jira requires "Team" (customfield_11) to create a Task, but it stays empty for a ticket that does not meet the condition of row 1, '
+    + 'so that create fails. Add a row without a condition after it for this field, or remove the condition.']);
+  assert.match(of([at({ condition: onStatus }), at({ condition: onStatus })])[0], /condition of rows 1 and 2, so .* after them /);
+  assert.deepEqual(of([at({ condition: onStatus }), at()]), []);
+  assert.deepEqual(of([at({ condition: onLabels })]), [], 'a condition on the Jira issue is not checked Freshworks → Jira');
+  assert.match(of([at({ condition: onStatus }), at({ syncOnCreate: false })])[0], /condition of row 1,/);
+  assert.match(of([at({ condition: onStatus, syncOnCreate: false })])[0], /leaves it empty/);
+});
+
+test('a conditional row that owns a status, priority or assignee field: nothing is written when the condition is not met', () => {
+  const at = (jiraField: string, freshField: string, condition: object, over: object = {}) => ({ jiraField, freshField, direction: 'BIDIRECTIONAL', condition, ...over });
+  const of = (fieldMappings: object[], direction = 'BIDIRECTIONAL') => warn({ direction, fieldMappings }).filter(w => /own(s)? the (Freshworks|Jira) /.test(w.message)).map(w => w.message);
+  const both = { ...onLabels, ...onStatus };
+  assert.deepEqual(of([at('status', 'status', both)]), [
+    'Field mapping row 1 has a condition and owns the Freshworks status: when the condition is not met, the status is not written, and the Status matrix is not used for it.',
+    'Field mapping row 1 has a condition and owns the Jira status: when the condition is not met, the status is not written, and the Status matrix is not used for it.']);
+  assert.deepEqual(of([at('customfield_1', 'priority', onLabels), at('fields.priority.name', 'cf_p', onStatus, { direction: 'FRESH_TO_JIRA' })]).map(m => m.split(': ')[0]), [
+    'Field mapping row 1 has a condition and owns the Freshworks priority', 'Field mapping row 2 has a condition and owns the Jira priority']);
+  assert.match(of([at('customfield_1', 'responder_id', onLabels), at('customfield_2', 'responderid', onLabels)], 'JIRA_TO_FRESH')[0],
+    /^Field mapping rows 1 and 2 have conditions and own the Freshworks responder: when none of the conditions is met, the responder is not written, and the user mappings and e-mail matching are not used for it\.$/);
+  assert.match(of([at('assignee', 'cf_owner', onStatus)], 'FRESH_TO_JIRA')[0], /owns the Jira assignee: .*the user mappings are not used for it\.$/);
+  assert.match(of([at('customfield_1', 'priority', onLabels, { syncOnCreate: false })])[0], /the Freshworks priority on updates:/);
+  // A row without a condition behind it for the field, a rule that does not sync the direction, or another field: nothing.
+  assert.deepEqual(of([at('status', 'status', both), at('customfield_1', 'status', {}), at('status', 'cf_s', {}, { direction: 'FRESH_TO_JIRA' })]), []);
+  assert.deepEqual(of([at('status', 'status', onStatus)], 'JIRA_TO_FRESH'), []);
+  assert.deepEqual(of([at('customfield_1', 'cf_x', both)]), []);
+  assert.deepEqual(of([at('status', 'status', both, { syncOnCreate: false, syncOnUpdate: false })]), []);
+});

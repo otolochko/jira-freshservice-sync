@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
 import { adfToHtml, descriptionToAdf, normalizeDescription, stripCreationMarkersHtml } from '../jira/adfHelper.js';
 import type { EntityFieldSnapshot, FieldMapping, IntegrationRule, FreshSyncEvent, FreshTicket, JiraIssue, SyncLink, TransferredDescriptionImage } from '../../types/index.js';
 import { ScheduleDeferredError } from './scheduleHelper.js';
@@ -10,11 +11,12 @@ import { buildFreshToJiraCreateInput, freshToJiraUpdateSummary, resolveFreshToJi
 import { describeSkippedJiraFields, type JiraFieldMetaMap } from './jiraFieldShaping.js';
 import { createWithRecovery, needsCreationRecoveryReview, guardPendingCreationTarget, CREATION_RECOVERY_REVIEW_MESSAGE } from './creationRecovery.js';
 import { extractJiraCustomFields, findPreferredFieldMapping, isJiraIssueKeyField, jiraMappedStatus, jiraTargetField, mapCustomFieldsFreshToJira } from './fieldMappers.js';
-import { isJiraStatusField } from './fieldMapping.js';
+import { isActiveMapping, isJiraStatusField } from './fieldMapping.js';
 import { jiraStatusLeftUnsynced } from './statusHold.js';
+import { hasConditions, ruleForRecord, traceMappingConditions } from './mappingCondition.js';
 import { describeTriggerFilters, matchesTriggerFilters, resolveActiveTriggerFilters, traceTriggerFilters } from './triggerFilters.js';
 import type { JiraClient } from '../jira/jiraClient.js';
-import { buildFreshBaseline, buildJiraBaseline, calculateChecksum, changedMappingSignatureKeys, completeJiraBaseline, firstFieldChange, jiraFieldMatches, jiraStatusCategory, jiraTargetSnapshot, keepValueMapping, mappingSignatures, recordJiraWrite, snapshotFieldChanges, storedJiraDescription, valueMappingReplay, withValueMappings, type SnapshotFieldChange } from './linkSnapshots.js';
+import { buildFreshBaseline, buildJiraBaseline, calculateChecksum, changedMappingSignatureKeys, comparedSignatures, completeJiraBaseline, firstFieldChange, jiraFieldMatches, jiraStatusCategory, jiraTargetSnapshot, keepValueMapping, mappingSignatures, recordJiraWrite, signaturesAfterRun, type SignatureRun, snapshotFieldChanges, startingSignatures, storedJiraDescription, valueMappingReplay, withValueMappings, type SnapshotFieldChange } from './linkSnapshots.js';
 import { applyInitialJiraStatus, JiraTransitionUnavailableError, jiraTransitionHops, jiraTransitionOptions, transitionJiraIssue } from './jiraTransitions.js';
 import { hasStatusRowsFor, resolveFreshStatusToJira } from './statusPriorityMapping.js';
 import { inlineImageRegistry } from './attachmentSync.js';
@@ -314,6 +316,10 @@ export async function handleFreshEvent(ctx: SyncHandlerContext, event: FreshSync
       return false;
     }
 
+    // From here on the rule as it applies to this ticket: a field mapping whose condition it does not meet is off (JFSHD-95).
+    integration = ruleForRecord(integration, 'FRESH_TO_JIRA', ticket);
+    traceMappingConditions(integration, 'FRESH_TO_JIRA', ticket);
+
     currentTrace()?.phase('baseline');
     // Conflict policies govern field writes; comments and attachments still flow.
     let suppressFieldSync = Boolean(link && integration.conflictResolution === 'JIRA_WINS' && event.triggerSource !== 'MANUAL');
@@ -417,19 +423,27 @@ export async function handleFreshEvent(ctx: SyncHandlerContext, event: FreshSync
     }
 
     const freshMappingSignatures = mappingSignatures(integration, 'FRESH_TO_JIRA');
-    const previousFreshMappings: Record<string, string> | undefined = link?.metadata?.freshMappingSignatures;
+    const previousFreshMappings = comparedSignatures(link?.metadata?.freshMappingSignatures, freshMappingSignatures, integration, 'FRESH_TO_JIRA', currentFreshSnapshot);
     const freshMappingChanged = (key: string) => Boolean(previousFreshMappings && previousFreshMappings[key] !== freshMappingSignatures[key]);
     // A removed label/tag filter leaves no current key: changedMappingSignatureKeys checks it by name.
     const changedFreshMappingKeys = changedMappingSignatureKeys(previousFreshMappings, freshMappingSignatures);
     const freshConfigChanged = changedFreshMappingKeys.length > 0;
-    if (freshConfigChanged) currentTrace()?.info('Mapping configuration changed since the last sync', { keys: changedFreshMappingKeys });
+    if (freshConfigChanged) currentTrace()?.info(hasConditions(integration, 'FRESH_TO_JIRA') ? 'Mapping configuration, or the field rows whose condition is met, changed since the last sync' : 'Mapping configuration changed since the last sync', { keys: changedFreshMappingKeys });
     const activeJiraTargets = new Set([
       'summary',
       'priority',
       'assignee',
-      ...integration.fieldMappings.filter(m => m.direction !== 'JIRA_TO_FRESH' && m.syncOnUpdate !== false).map(m => m.jiraField.replace(/^fields\./, ''))
+      ...integration.fieldMappings.filter(m => isActiveMapping(m, 'FRESH_TO_JIRA', false)).map(m => m.jiraField.replace(/^fields\./, ''))
     ]);
     const storedPendingJiraFields: string[] = link?.metadata?.pendingJiraFields || [];
+    const storedFreshFields = link?.metadata?.freshSnapshot?.customFields;
+    const initialStatusPending = Boolean(link?.metadata?.pendingPostCreate);
+    const mappingRun: SignatureRun = {
+      current: freshMappingSignatures, stored: link?.metadata?.freshMappingSignatures, compared: previousFreshMappings, forced: event.forceFieldSync,
+      // A value or an initial status still pending from an earlier run never reached Jira.
+      sourceChanged: mapping => storedPendingJiraFields.includes(jiraTargetField(mapping.jiraField)) || (initialStatusPending && jiraTargetField(mapping.jiraField) === 'status') ||
+        JSON.stringify(storedFreshFields?.[mapping.freshField]) !== JSON.stringify(currentFreshSnapshot.customFields?.[mapping.freshField])
+    };
     const pendingJiraFields: string[] = storedPendingJiraFields.filter((key: string) => activeJiraTargets.has(key));
 
     if (link && link.freshChecksum === currentChecksum && !freshConfigChanged && !pendingJiraFields.length && !event.forceFieldSync && !link.metadata?.pendingPostCreate &&
@@ -448,9 +462,11 @@ export async function handleFreshEvent(ctx: SyncHandlerContext, event: FreshSync
       // rows are the ones of the last sync here, so this records nothing a later edit of them should be compared with.
       const recordedSnapshot = link.metadata?.freshSnapshot;
       const mappedSnapshot = recordedSnapshot && withValueMappings('FRESH', recordedSnapshot, integration);
-      if (!previousFreshMappings || mappedSnapshot !== recordedSnapshot) {
-        link.metadata = { ...link.metadata,
-          ...(!previousFreshMappings ? { freshMappingSignatures, pendingJiraFields } : {}),
+      // A condition that ended changes no mapped value, so it is recorded here (JFSHD-95).
+      const recordedSignatures = hasConditions(integration, 'FRESH_TO_JIRA') ? signaturesAfterRun(mappingRun, integration, 'FRESH_TO_JIRA') : previousFreshMappings ?? freshMappingSignatures;
+      if (mappedSnapshot !== recordedSnapshot || !isDeepStrictEqual(recordedSignatures, link.metadata?.freshMappingSignatures)) {
+        link.metadata = { ...link.metadata, freshMappingSignatures: recordedSignatures,
+          ...(!previousFreshMappings ? { pendingJiraFields } : {}),
           ...(mappedSnapshot ? { freshSnapshot: mappedSnapshot } : {}) };
         ctx.db.saveSyncLink(link);
       }
@@ -575,6 +591,9 @@ export async function handleFreshEvent(ctx: SyncHandlerContext, event: FreshSync
     // its status keeps creation semantics, as the post-create resume does (JFSHD-214).
     const targetJiraStatus = link && explicitRecoveryResume && link.metadata?.pendingPostCreate && !statusMapping
       ? resolveFreshStatusToJira(rawStatus, integration, true) : resolved.targetJiraStatus;
+    // The fields whose value Jira does not accept, and the status without a transition: left out, and not retried.
+    const refusedJiraFields = new Set<string>();
+    const undelivered = (mapping: FieldMapping) => refusedJiraFields.has(jiraTargetField(mapping.jiraField));
 
     if (!link) {
       // --- CREATE ISSUE IN JIRA ---
@@ -591,6 +610,7 @@ export async function handleFreshEvent(ctx: SyncHandlerContext, event: FreshSync
       let recoveredCreation = false;
       const built = buildFreshToJiraCreateInput(integration, ticketId, rawSubject, rawDescription, resolved, createMeta ?? undefined, freshClient.dateTimezone);
       const { createSummary, createFields } = built;
+      built.skippedFields.forEach(({ field }) => refusedJiraFields.add(field));
       let description = built.description;
 
       // Set once the description images are written; the baseline is then what Jira stored.
@@ -634,6 +654,11 @@ export async function handleFreshEvent(ctx: SyncHandlerContext, event: FreshSync
           for (const [key, expected] of Object.entries(createFields)) {
             if (!Object.hasOwn(fields, key)) continue;
             if (jiraFieldMatches(expected, fields[key])) appliedCustom[key] = fields[key];
+          }
+          // What Jira put into a field this creation left out because of a condition, such as a default, is no later edit (JFSHD-95).
+          if (!recoveredCreation) for (const mapping of integration.fieldMappings.filter(m => m.conditionUnmet === 'FRESH_TO_JIRA')) {
+            const key = jiraTargetField(mapping.jiraField);
+            if (!Object.hasOwn(appliedCustom, key) && Object.hasOwn(fields, key)) appliedCustom[key] = fields[key];
           }
         }
         return withValueMappings('JIRA', {
@@ -725,13 +750,13 @@ export async function handleFreshEvent(ctx: SyncHandlerContext, event: FreshSync
           creationRecoveryNeedsReview: recoveredJiraSnapshot ? undefined : true,
           pendingPostCreate: targetJiraStatus ? true : undefined,
           pendingMarkerCleanup,
-          freshMappingSignatures,
-          jiraMappingSignatures: mappingSignatures(integration, 'JIRA_TO_FRESH'),
+          freshMappingSignatures: signaturesAfterRun({ current: freshMappingSignatures, undelivered }, integration, 'FRESH_TO_JIRA'),
+          jiraMappingSignatures: startingSignatures(integration, 'JIRA_TO_FRESH', undefined),
           jiraSnapshot: recoveredJiraSnapshot
         } : {
           pendingMarkerCleanup,
-          freshMappingSignatures,
-          jiraMappingSignatures: mappingSignatures(integration, 'JIRA_TO_FRESH'),
+          freshMappingSignatures: signaturesAfterRun({ current: freshMappingSignatures, undelivered }, integration, 'FRESH_TO_JIRA'),
+          jiraMappingSignatures: startingSignatures(integration, 'JIRA_TO_FRESH', undefined),
           freshSnapshot: currentFreshSnapshot,
           pendingPostCreate: targetJiraStatus ? true : undefined,
           jiraSnapshot: buildJiraSnapshot(undefined, undefined, jiraKey),
@@ -746,7 +771,8 @@ export async function handleFreshEvent(ctx: SyncHandlerContext, event: FreshSync
       if (!recoveredCreation && (targetJiraStatus || pendingDescription)) {
         createdReadBack = await readBackJiraIssue(jiraClient, jiraKey);
         const saved = createdReadBack && ctx.db.getSyncLinkByFreshId(freshConnectionId, ticketId);
-        if (saved) ctx.db.saveSyncLink({ ...saved, metadata: { ...saved.metadata, jiraSnapshot: buildJiraSnapshot(undefined, createdReadBack, jiraKey) } });
+        if (saved) ctx.db.saveSyncLink({ ...saved, metadata: { ...saved.metadata, jiraMappingSignatures: startingSignatures(integration, 'JIRA_TO_FRESH', createdReadBack),
+          jiraSnapshot: buildJiraSnapshot(undefined, createdReadBack, jiraKey) } });
       }
 
       // Linking steps: issue key field, remote link, Jira link field and pairing comment/note (JFSHD-108).
@@ -801,8 +827,8 @@ export async function handleFreshEvent(ctx: SyncHandlerContext, event: FreshSync
           lastSyncedAt: new Date().toISOString(),
           metadata: {
             pendingMarkerCleanup,
-            freshMappingSignatures,
-            jiraMappingSignatures: mappingSignatures(integration, 'JIRA_TO_FRESH'),
+            freshMappingSignatures: signaturesAfterRun({ current: freshMappingSignatures, undelivered }, integration, 'FRESH_TO_JIRA'),
+            jiraMappingSignatures: startingSignatures(integration, 'JIRA_TO_FRESH', createdReadBack ?? descReadBack),
             freshSnapshot: currentFreshSnapshot,
             pendingPostCreate: targetJiraStatus ? true : undefined,
             jiraSnapshot: buildJiraSnapshot(undefined, createdReadBack ?? descReadBack, jiraKey),
@@ -822,6 +848,7 @@ export async function handleFreshEvent(ctx: SyncHandlerContext, event: FreshSync
           const saved = ctx.db.getSyncLinkByFreshId(freshConnectionId, ticketId);
           if (saved) await recordReachedJiraStatus(ctx, jiraClient, integration, saved, hops);
         });
+        if (String(snapshotStatus ?? '').toLowerCase() !== targetJiraStatus.toLowerCase()) refusedJiraFields.add('status');
         finalReadBack = await readBackJiraIssue(jiraClient, jiraKey) ?? createdReadBack;
       } else if (!recoveredCreation && !finalReadBack) {
         finalReadBack = await readBackJiraIssue(jiraClient, jiraKey);
@@ -841,8 +868,8 @@ export async function handleFreshEvent(ctx: SyncHandlerContext, event: FreshSync
           creationRecoveryNeedsReview: recoveredCreation && !recoveredJiraSnapshot ? true : undefined,
           pendingPostCreate: recoveredCreation ? (targetJiraStatus ? true : undefined) : undefined,
           pendingMarkerCleanup,
-          freshMappingSignatures,
-          jiraMappingSignatures: mappingSignatures(integration, 'JIRA_TO_FRESH'),
+          freshMappingSignatures: signaturesAfterRun({ current: freshMappingSignatures, undelivered }, integration, 'FRESH_TO_JIRA'),
+          jiraMappingSignatures: startingSignatures(integration, 'JIRA_TO_FRESH', finalReadBack),
           jiraSnapshot: recoveredCreation
             ? recoveredJiraSnapshot
             : buildJiraSnapshot(snapshotStatus, finalReadBack, jiraKey),
@@ -910,8 +937,9 @@ export async function handleFreshEvent(ctx: SyncHandlerContext, event: FreshSync
         // does not copy it back to the ticket (JFSHD-217).
         if (resumedStatus !== undefined) recordJiraWrite(link, integration, {}, undefined, statusMatches ? observedStatus : String(resumedStatus), observed, true);
         // As on a creation: an initial status the workflow refused leaves the ticket status unsynced on purpose (JFSHD-214).
-        const initialRefused = !createStatusMappingSpec && createStatusMapping !== undefined &&
-          String(resumedStatus ?? '').toLowerCase() !== createStatusMapping.toLowerCase();
+        const refused = createStatusMapping !== undefined && String(resumedStatus ?? '').toLowerCase() !== createStatusMapping.toLowerCase();
+        if (refused) refusedJiraFields.add('status');
+        const initialRefused = !createStatusMappingSpec && refused;
         // The baseline takes the ticket status the marker names, so the Jira -> Freshworks hold engages also when a conflict
         // policy suppresses the rest of this run.
         const refusedFreshSnapshot = initialRefused && link.metadata.freshSnapshot
@@ -978,6 +1006,7 @@ export async function handleFreshEvent(ctx: SyncHandlerContext, event: FreshSync
             markUnsynced = skipIsReal && !statusMapping;
             withTrace(trace => trace.info(`Jira status left at "${error.currentStatus ?? 'unknown'}": no transition into "${status}" is available, the other fields are still synced`,
               { target: status, current: error.currentStatus ?? null, hops: hops ?? [] }));
+            refusedJiraFields.add('status');
             return 'skipped';
           }
           if (hops) await recordReachedJiraStatus(ctx, jiraClient, integration, link, hops, status);
@@ -1286,6 +1315,7 @@ export async function handleFreshEvent(ctx: SyncHandlerContext, event: FreshSync
           const shaped = shapeFreshToJiraFields(integration, Object.fromEntries(shapedKeys.map(key => [key, fieldsToUpdate[key]])), editMeta ?? undefined, freshClient.dateTimezone);
           for (const key of shapedKeys) delete fieldsToUpdate[key];
           Object.assign(fieldsToUpdate, shaped.fields);
+          shaped.skipped.forEach(({ field }) => refusedJiraFields.add(field));
           withTrace(() => {
             // A skip reason names the refused value: withheld for a field with a credential name (or mapped from one).
             for (const skipped of shaped.skipped) {
@@ -1464,7 +1494,7 @@ export async function handleFreshEvent(ctx: SyncHandlerContext, event: FreshSync
           pendingJiraDescription: explicitRecoveryResume && !droppedFields.length ? undefined : link.metadata?.pendingJiraDescription,
           omittedDescriptionImages,
           transferredDescriptionImages: transferredImages,
-          freshMappingSignatures,
+          freshMappingSignatures: signaturesAfterRun({ ...mappingRun, stored: link.metadata?.freshMappingSignatures, undelivered }, integration, 'FRESH_TO_JIRA'),
           pendingJiraFields: droppedFields.filter(key => activeJiraTargets.has(key)),
           freshSnapshot: currentFreshSnapshot
         };
@@ -1499,7 +1529,7 @@ export async function handleFreshEvent(ctx: SyncHandlerContext, event: FreshSync
             ...link.metadata,
             pendingCreationRecovery: undefined,
             pendingPostCreate: undefined,
-            freshMappingSignatures,
+            freshMappingSignatures: signaturesAfterRun({ current: freshMappingSignatures, undelivered }, integration, 'FRESH_TO_JIRA'),
             freshSnapshot: currentFreshSnapshot
           };
           link.freshChecksum = currentChecksum;

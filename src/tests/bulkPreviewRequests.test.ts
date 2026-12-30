@@ -154,6 +154,17 @@ test('J->F create', async t => {
   assert.deepEqual(estimate, { jira: ['source read'], fresh: ['create ticket', 'marker cleanup: read', 'marker cleanup: write'] });
 });
 
+test('J->F: a field mapping whose condition the issue does not meet looks up no agent and holds nothing back', async t => {
+  const person = { accountId: 'u9', emailAddress: 'u9@example.com', displayName: 'U9' };
+  const mapping = { jiraField: 'customfield_9', freshField: 'cf_owner', direction: 'JIRA_TO_FRESH' as const };
+  for (const value of ['Task', 'Bug']) {
+    const condition = { jiraFilters: [{ field: 'issuetype', operator: 'EQUALS' as const, value }] };
+    const { estimate } = await assertEstimate(t, 'JIRA_TO_FRESH', { rule: { userSync: { autoMapByEmail: true, userMappings: [] }, fieldMappings: [{ ...mapping, condition }] },
+      remote: { issue: issue({ issuetype: { name: 'Task' }, customfield_9: person }), agents: [{ id: 6, email: 'u9@example.com' }] } });
+    assert.equal(estimate.fresh.includes('agent lookup by e-mail'), value === 'Task', value);
+  }
+});
+
 test('J->F create with every link artifact, a JQL filter and an agent lookup', async t => {
   const { estimate } = await assertEstimate(t, 'JIRA_TO_FRESH', {
     rule: { ...ALL_ARTIFACTS, filterJiraJql: 'labels = sync', userSync: { autoMapByEmail: true, userMappings: [] } },
