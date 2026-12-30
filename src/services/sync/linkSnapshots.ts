@@ -4,6 +4,7 @@ import { adfToHtml, descriptionToAdf, normalizeDescription, stripCreationMarkers
 import type { EntityFieldSnapshot, FieldMapping, FreshTicket, IntegrationRule, JiraIssue, LinkState, PendingWork, StatusMappingRecord, SyncLink, SyncLinkMetadata } from '../../types/index.js';
 import { classifyFreshField, freshTargetField, isActiveMapping, isJiraStatusField, jiraTargetField, mappingCondition, type MappingDirection } from './fieldMapping.js';
 import { extractFieldValue, extractFreshCustomFields, extractJiraCustomFields } from './fieldMappers.js';
+import { sentFreshCodes } from './freshWriteAnswer.js';
 import { isLabelTagMapping } from './labelTagMerge.js';
 import { ruleForRecord } from './mappingCondition.js';
 import { explainFreshPriorityToJira, explainFreshStatusToJira, explainJiraPriorityToFresh, explainJiraStatusToFresh } from './statusPriorityMapping.js';
@@ -531,6 +532,7 @@ export function recordFreshWrite(link: SyncLink, integration: IntegrationRule, p
   const note = traced ? (field: string, value: unknown, readback: boolean) => {
     traced.fields[field] = { value: traceFieldValue(traceFieldName(field, integration.fieldMappings), value), from: readback ? 'readback' : 'written' };
   } : undefined;
+  const codes = sentFreshCodes(payload);
   const readbackHas = (key: string): boolean => Boolean(returned && Object.hasOwn(returned, key));
   const valueFor = (key: string) => readbackHas(key) ? returned?.[key] : applied[key];
   if (Object.hasOwn(payload, 'subject')) {
@@ -572,8 +574,10 @@ export function recordFreshWrite(link: SyncLink, integration: IntegrationRule, p
       traced?.mirrorsKept.push(`${mapping.jiraField} → ${mapping.freshField}`);
       continue;
     }
-    let value = extractFieldValue(returned, source);
-    const readback = value !== undefined;
+    // A code the answer leaves out, before a custom field of the same name is found in it (JFSHD-222).
+    const sentCode = field.kind === 'standard' && !readbackHas(field.key) ? codes[field.key] : undefined;
+    let value = sentCode ?? extractFieldValue(returned, source);
+    const readback = sentCode === undefined && value !== undefined;
     if (value === undefined) value = source === 'title' ? applied.subject : extractFieldValue(applied, source);
     if (value !== undefined) {
       snapshot.customFields![source] = source === 'description' ? normalizeDescription(value ?? '') : value;

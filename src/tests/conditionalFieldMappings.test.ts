@@ -32,7 +32,7 @@ interface Start { jira?: Record<string, unknown>; custom?: Record<string, unknow
 
 /**
  * One pair over a real database and engine, with two fake providers that keep what is written, stamp every edit and write
- * with a running clock (LAST_WINS compares it) and leave the tags out of a write's answer, as Freshservice does.
+ * with a running clock (LAST_WINS compares it) and leave impact and urgency out of a write's answer, as Freshservice does.
  */
 function scenario(t: TestContext, fieldMappings: FieldMapping[], start: Start = {}) {
   const db = new AppDatabase(':memory:');
@@ -54,7 +54,7 @@ function scenario(t: TestContext, fieldMappings: FieldMapping[], start: Start = 
     custom_fields: { ...start.custom }, updated_at: now() };
   const writes = { jira: [] as any[], fresh: [] as any[], moves: [] as string[] };
   const offScreen = new Set<string>();
-  const answered = () => { const { tags: _tags, ...answer } = structuredClone(ticket); return answer; };
+  const answered = () => { const { impact: _impact, urgency: _urgency, ...answer } = structuredClone(ticket); return answer; };
   const jiraClient: any = {
     getIssue: async () => structuredClone(issue),
     validateFieldsAgainstEditMeta: async (_key: string, fields: any) => ({
@@ -389,6 +389,19 @@ test('a row that reads a part of the Jira field is in step with a write of the w
   s.editJira(type('Bug'));
   assert.deepEqual(await s.fromJira(), []);
   assert.equal(s.ticket.custom_fields.cf_tier, 'Platinum');
+});
+
+test('a condition on impact or urgency is checked on the new ticket, not on the answer that leaves them out', async t => {
+  for (const field of ['impact', 'urgency']) {
+    // The row applies since the start of the pair, so a Jira edit of its source does not make it start.
+    const s = scenario(t, [row('customfield_9', 'cf_a', { direction: J2F }), row('customfield_1', 'cf_a', { direction: F2J, condition: { freshFilters: [{ field, operator: 'EQUALS', value: '3' }] } })],
+      { jira: { customfield_9: 'one', customfield_1: 'user' }, fresh: { [field]: 3 } });
+    await s.fromJira();
+    s.editJira({ customfield_9: 'two' });
+    assert.deepEqual(await s.fromJira(), [{ cf_a: 'two' }]);
+    assert.deepEqual(await s.fromFresh(), [], field);
+    assert.equal(s.issue.fields.customfield_1, 'user');
+  }
 });
 
 test('a row that applies since the start of a pair does not start later: it sends no value that another field gave its source', async t => {

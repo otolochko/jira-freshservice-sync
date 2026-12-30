@@ -12,6 +12,7 @@ import { createWithRecovery, findFreshCreationMarker, needsCreationRecoveryRevie
 import { classifyFreshField } from './fieldMapping.js';
 import { holdsStatusMapping, jiraBaselineUnderHold, jiraStatusHold } from './statusHold.js';
 import { addFreshResolveFields, leavesFreshTicketClosed } from './freshResolveFields.js';
+import { clearedFreshFields, completeFreshAnswer, sentFreshCodes, unknownAfterCreation } from './freshWriteAnswer.js';
 import { extractFreshCustomFields, findPreferredFieldMapping, freshTargetField } from './fieldMappers.js';
 import { hasConditions, ruleForRecord, traceMappingConditions } from './mappingCondition.js';
 import { describeTriggerFilters, matchesTriggerFilters, resolveActiveTriggerFilters, traceTriggerFilters } from './triggerFilters.js';
@@ -514,7 +515,7 @@ export async function handleJiraEvent(ctx: SyncHandlerContext, event: JiraSyncEv
         valid: (ticket: FreshTicket) => Number.isSafeInteger(Number(ticket?.id)) && Number(ticket.id) > 0,
         find: marker => findFreshCreationMarker(freshClient, marker, ctx.db.getCreationIntent('JIRA_TO_FRESH', jiraKey, jiraConnectionId)!.createdAt, undefined,
           freshCreateWorkspace(integration, mappedCustomFields)),
-        create: marker => {
+        create: async marker => {
           const createInput: Parameters<FreshClient['createTicket']>[0] = {
         subject: createSubject,
         description: `${description}<p>${marker}</p>`,
@@ -535,7 +536,8 @@ export async function handleJiraEvent(ctx: SyncHandlerContext, event: JiraSyncEv
             sentCreateFields = Object.values(topLevel).filter(value => value !== undefined).length +
               Object.keys(standardFields ?? {}).length + Object.keys(customFields ?? {}).length;
           });
-          return freshClient.createTicket(createInput);
+          // With the codes that were sent, so that a run that finishes this creation later does not take today's Jira value for them.
+          return { ...sentFreshCodes(mappedCustomFields.standard), ...await freshClient.createTicket(createInput) };
         }
       });
 
@@ -557,7 +559,7 @@ export async function handleJiraEvent(ctx: SyncHandlerContext, event: JiraSyncEv
 
       reportDiagnostic(event, 'SYNCED', `Created Freshworks ticket #${freshTicketId} from Jira ${jiraKey}`);
 
-      ctx.db.saveSyncLink({
+      const newLink: SyncLink = {
         id: newLinkId,
         integrationId: integration.id,
         jiraIssueId,
@@ -581,7 +583,18 @@ export async function handleJiraEvent(ctx: SyncHandlerContext, event: JiraSyncEv
             customFields: extractFreshCustomFields(createdTicket, integration.fieldMappings)
           }, integration)
         }
-      });
+      };
+      ctx.db.saveSyncLink(newLink);
+      // Only now, once the link is durable: what Freshservice put into fields its answer leaves out is no later edit (JFSHD-222).
+      const { written, read } = unknownAfterCreation(integration, createdTicket);
+      if (written.length || read.length) {
+        const stored = await completeFreshAnswer(freshClient, freshTicketId, createdTicket, [...written, ...read]);
+        const { freshSnapshot } = newLink.metadata!;
+        const rows = integration.fieldMappings.filter(m => written.some(key => freshTargetField(m.freshField) === `standard.${key}`));
+        newLink.metadata = { ...newLink.metadata, freshMappingSignatures: startingSignatures(integration, 'FRESH_TO_JIRA', stored),
+          freshSnapshot: { ...freshSnapshot, customFields: { ...freshSnapshot?.customFields, ...extractFreshCustomFields(stored, rows) } } };
+        ctx.db.saveSyncLink(newLink);
+      }
       if (recoveredCreation) ctx.db.enqueuePollingEntities(integration.id, 'JIRA_TO_FRESH', [jiraKey]);
 
       // Linking steps: ticket id field, remote link, Jira link field and pairing comment/note (JFSHD-108).
@@ -917,7 +930,7 @@ export async function handleJiraEvent(ctx: SyncHandlerContext, event: JiraSyncEv
             : await freshClient.updateTicket(link.freshTicketId, updatePayload);
           currentTrace()?.info(`Updated Freshworks ticket #${link.freshTicketId}`, { fields: updatedFields });
           if (writtenFieldCount !== undefined) currentTrace()?.count('fields.written', writtenFieldCount);
-          recordFreshWrite(link, integration, updatePayload, updatedTicket, true);
+          recordFreshWrite(link, integration, updatePayload, await completeFreshAnswer(freshClient, link.freshTicketId, updatedTicket, clearedFreshFields(updatePayload)), true);
         }
         // The written tags also hold the ticket's own tag edits not yet copied to Jira; a tags baseline that took them in
         // would hide them from the Freshworks -> Jira run. That baseline only moves by this run's difference, also when

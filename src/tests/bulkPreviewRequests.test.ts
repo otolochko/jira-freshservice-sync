@@ -6,7 +6,7 @@ import { estimateSyncRequests } from '../services/sync/bulkPreview.js';
 import { previewRule, type PreviewRecords } from '../services/sync/rulePreview.js';
 import { descriptionToAdf } from '../services/jira/adfHelper.js';
 import { addFreshConnection, addJiraConnection, saveConnectedIntegration } from './helpers/connections.js';
-import type { FreshTicket, IntegrationRule, JiraIssue, SyncLinkMetadata } from '../types/index.js';
+import type { FieldMapping, FreshTicket, IntegrationRule, JiraIssue, SyncLinkMetadata } from '../types/index.js';
 
 /**
  * The request estimate of the bulk preview against the requests the real handlers send (JFSHD-157): a preview of a
@@ -83,7 +83,9 @@ function provider(remote: Remote) {
     if (url.endsWith('/notes')) return { conversation: { id: 800 } };
     if (url === '/api/v2/tickets') saved = { ...body, id: 42, type: 'Incident', updated_at: NEWER };
     else if (method === 'put') saved = { ...saved, ...body, custom_fields: { ...saved.custom_fields, ...body.custom_fields } };
-    return { ticket: structuredClone(saved) };
+    // Freshservice returns impact and urgency only from a GET (JFSHD-222).
+    const { impact, urgency, ...answer } = structuredClone(saved);
+    return { ticket: method === 'get' ? { ...answer, impact: impact ?? 1, urgency: urgency ?? 1 } : answer };
   };
   return { calls, jira, fresh };
 }
@@ -162,6 +164,24 @@ test('J->F: a field mapping whose condition the issue does not meet looks up no 
     const { estimate } = await assertEstimate(t, 'JIRA_TO_FRESH', { rule: { userSync: { autoMapByEmail: true, userMappings: [] }, fieldMappings: [{ ...mapping, condition }] },
       remote: { issue: issue({ issuetype: { name: 'Task' }, customfield_9: person }), agents: [{ id: 6, email: 'u9@example.com' }] } });
     assert.equal(estimate.fresh.includes('agent lookup by e-mail'), value === 'Task', value);
+  }
+});
+
+test('J->F: impact and urgency are read back only when the write sends no code', async t => {
+  const levels = (freshField: string, over = {}) => ({ jiraField: 'customfield_9', freshField, direction: 'BIDIRECTIONAL' as const, valueMapping: [{ from: 'Gold', to: 'High (ID: 3)' }], ...over });
+  const readsUrgency = { jiraField: 'customfield_8', freshField: 'cf_x', direction: 'FRESH_TO_JIRA' as const, condition: { freshFilters: [{ field: 'urgency', operator: 'EQUALS' as const, value: '1' }] } };
+  const cases: Array<[string, unknown, FieldMapping[], boolean]> = [
+    ['sent', 'Gold', [levels('impact'), levels('urgency')], false], ['empty', null, [levels('impact'), levels('urgency')], true],
+    ['off for a create', 'Gold', [levels('urgency', { syncOnCreate: false })], true], ['read by a condition', 'Gold', [readsUrgency], true],
+    ['Freshworks to Jira only', 'Gold', [levels('impact', { direction: 'FRESH_TO_JIRA' })], false]
+  ];
+  for (const [name, value, fieldMappings, reads] of cases) {
+    const { estimate } = await assertEstimate(t, 'JIRA_TO_FRESH', { rule: { fieldMappings }, remote: { issue: issue({ customfield_9: value }) } });
+    assert.equal(estimate.fresh.includes('read back after create'), reads, name);
+  }
+  for (const value of ['Gold', null]) {
+    const { estimate } = await assertEstimate(t, 'JIRA_TO_FRESH', { linked: true, rule: { fieldMappings: [levels('impact')] }, remote: { issue: issue({ customfield_9: value }) } });
+    assert.equal(estimate.fresh.includes('read back after update'), value === null, String(value));
   }
 });
 

@@ -76,13 +76,30 @@ current remote state with that baseline via `normalizeDescription` / `fieldsChan
   Freshworks custom-field change detection (`jiraToFresh.ts`) uses it instead of comparing JSON text, so the stored
   snapshots stay as read (raw) and existing links see no change after the upgrade. Check:
   `src/tests/jiraFieldShaping.test.ts`, `src/tests/typedJiraFieldSync.test.ts`.
-- **Known open defect (JFSHD-222, seen live 2026-12-30):** the answer of Freshservice to a ticket create or
-  update leaves out `impact` and `urgency` (and `tags`). After a Jira → Freshworks write of a mapped `impact` or `urgency`
-  the baseline therefore holds the value as sent (`High (ID: 3)`), or none after a creation, and the next Freshworks poll
-  takes the stored code for an edit and copies it back to Jira. A value mapping that is not one to one then changes the
-  Jira value (two Jira options for one code). A creation that leaves the field out (a create switch off, a condition not met)
-  has no baseline for it either, so the default Freshservice gives the ticket goes to Jira. Reading the ticket back covers
-  both cases; recording the code that was sent covers only the first.
+- **Fields missing from the answer to a write (JFSHD-222, seen live 2026-12-30):** Freshservice leaves `impact` and
+  `urgency` out of its answer to a ticket create or update, also when the request wrote them; only a GET returns them.
+  `freshWriteAnswer.ts` alone fills the gap, for every baseline built from such an answer:
+  - A code that was sent goes into the baseline as the stored number (`High (ID: 3)` is `3`), without a request. An
+    agent's edit made right after the write therefore stays visible as an edit; a readback would hide it.
+  - A value Freshservice chose itself is read from the ticket: a creation that did not send the field (create switch off,
+    condition not met, empty Jira field), an update that cleared it (`null` sets it back to `1`), and a field that a
+    Freshworks → Jira condition reads at the start of the pair. A failed read is logged and never fails the run.
+  - The read of a creation comes after the link is saved, as in the other handler: a poll of the new ticket that runs
+    meanwhile finds the pair, and a restart does not have to recover it. The stored result of the creation holds the codes
+    it sent, so a run that finishes it later does not take the present Jira value for what the ticket got.
+  - A field that only a Freshworks → Jira mapping reads gets no baseline from the creation: Jira has no value for it, so the
+    first Freshworks run copies it.
+  - **Why:** without a baseline, or with the text that was sent, the next Freshworks poll took the stored code for an edit and
+    wrote it to Jira: `Silver` became `Gold` when both map to one code, a cleared field got the default back, and
+    LAST_WINS held back Jira edits of a ticket that had not changed.
+  - **Known remainders:** an edit made between a write and its read back becomes the baseline: it does not reach Jira, and
+    when a later run finishes an interrupted creation, the full sync from Jira can replace it. When the read fails, or the
+    process ends before it, the default goes to Jira once.
+  - **Priority:** an account can calculate the priority from impact and urgency (seen live), and the answer holds the
+    result. After an update that did not send the priority, the next Freshworks poll copies it to Jira as a change of the
+    ticket. After a creation, or an update that sent the priority too, the result is the baseline and Jira keeps its own.
+  - **Check:** `src/tests/freshWriteAnswers.test.ts` (the real client over a provider that answers like this). A new
+    standard field: compare the keys of a `PUT` answer with those of a GET on a live account.
 - **Text templates and labels ⟷ tags (JFSHD-110, §36):** a created record's snapshot holds its stored, rendered title;
   a copy back removes only this pair's creation affix and leaves the snapshots raw; a labels ⟷ tags write records the
   merged list it wrote, and an equal set is not written. Check: the round tests of `src/tests/titleTemplates.test.ts` and
@@ -5392,8 +5409,6 @@ docs/database.md (the trace file); behaviour: docs/sync-engine.md (Debug traces)
     only with the next change of its source; one that never applied sends it back once, as an added row does.
   - When Jira cannot be read right after a creation, a default it gave a field left out by a condition goes to the ticket
     once, as a default priority does (§30).
-  - On Freshservice a condition on `tags`, `impact` or `urgency` is not known at the start of a pair created from Jira: the
-    answer to the creation leaves them out (JFSHD-222). The first Freshworks run records which rows apply.
   - Two rows of one rule whose conditions both read a field that the other direction writes can switch each other. Each
     switch sends at most once per real change, so it settles, but the last writer decides.
 - **Check:** `src/tests/conditionalFieldMappings.test.ts` (creation, switches both ways, empty sources, echoes with a lossy
