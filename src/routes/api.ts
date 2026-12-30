@@ -56,6 +56,7 @@ import { listPreviewRecords, previewRecords, PreviewPausedError, type BulkRecord
 import { checkRouting, RoutingCheckError } from '../services/sync/routingCheck.js';
 import { ConnectionDiagnosticsError, diagnoseConnection, type ConnectionDiagnosticsInput } from '../services/health/connectionDiagnostics.js';
 import { MetadataCheckError, MetadataCheckService } from '../services/health/metadataCheckService.js';
+import { conditionRefusal, mappingCondition } from '../services/sync/fieldMapping.js';
 import { templatePlaceholders } from '../services/sync/textTemplate.js';
 import { buildHealthReport } from '../services/health/healthReport.js';
 import { inboxDetails, inboxDetailsWithJobGroups, inboxJobGroupPage, inboxSummary, type InboxErrorHandler } from '../services/health/inbox.js';
@@ -193,6 +194,18 @@ const workingDaysSchema = z.array(z.number().int().min(0, 'workingDays takes 0 (
   .min(1, 'workingDays needs at least one day').transform(days => [...new Set(days)].sort((a, b) => a - b)).nullable().optional();
 const holidayDatesSchema = z.array(z.string().trim().refine(isValidDateKey, 'holidayDates takes calendar dates written YYYY-MM-DD'))
   .max(MAX_HOLIDAY_DATES, `holidayDates takes at most ${MAX_HOLIDAY_DATES} dates`).transform(dates => [...new Set(dates)].sort()).nullable().optional();
+/** When a field mapping applies (JFSHD-95). Strict: a misspelt key would drop the condition and sync the field for every record. */
+const mappingConditionSchema = z.object({ jiraFilters: z.array(filterNode).optional(), freshFilters: z.array(filterNode).optional() }).strict().optional();
+/** Refuses a condition that nothing would check, and one on the title or the description. */
+const checkMappingCondition = (mapping: IntegrationRule['fieldMappings'][number], ctx: z.RefinementCtx) => {
+  for (const [direction, key, way] of [['JIRA_TO_FRESH', 'jiraFilters', 'Jira to Freshworks'], ['FRESH_TO_JIRA', 'freshFilters', 'Freshworks to Jira']] as const) {
+    if (!mappingCondition(mapping, direction).length) continue;
+    const refusal = conditionRefusal(mapping, direction);
+    if (refusal) ctx.addIssue({ code: 'custom', path: ['condition', key], message: refusal === 'DIRECTION'
+      ? `A condition on ${key} is never checked: this field mapping does not sync ${way}`
+      : 'A field mapping into the title or the description takes no condition' });
+  }
+};
 // null (or an empty string) explicitly unassigns a connection; absent keeps the stored one.
 const connectionRef = z.preprocess(value => value === '' ? null : value, z.string().trim().min(1).nullable().optional());
 /** A rule's config slug (JFSHD-165): what a declarative apply matches a rule of its file by. */
@@ -233,7 +246,8 @@ const integrationSchema = z.object({
   userSync: z.object({ autoMapByEmail: z.boolean(), userMappings: z.array(z.object({ jiraAccountId: text, jiraEmail: optionalText, jiraDisplayName: optionalText, freshUserId: positiveId, freshEmail: optionalText, freshName: optionalText })), fallbackJiraAccountId: optionalText, fallbackFreshUserId: positiveId.optional() }).optional(),
   issueLinking: z.object({ syncRemoteLinks: z.boolean(), jiraCustomFieldForFreshLink: optionalText, freshCustomFieldForJiraLink: optionalText }).optional(),
   subtaskSync: z.object({ enabled: z.boolean(), jiraSubtaskTypeName: optionalText, direction: directionSchema.optional() }).optional(),
-  fieldMappings: z.array(z.object({ id: optionalText, jiraField: text, freshField: text, direction: directionSchema, valueMapping: z.array(z.object({ from: z.string(), to: z.string() })).optional(), defaultValueOnCreate: optionalText, syncOnCreate: z.boolean().optional(), syncOnUpdate: z.boolean().optional(), emptyFallback: optionalText })).optional(),
+  fieldMappings: z.array(z.object({ id: optionalText, jiraField: text, freshField: text, direction: directionSchema, valueMapping: z.array(z.object({ from: z.string(), to: z.string() })).optional(), defaultValueOnCreate: optionalText, syncOnCreate: z.boolean().optional(), syncOnUpdate: z.boolean().optional(), emptyFallback: optionalText,
+    condition: mappingConditionSchema }).superRefine(checkMappingCondition)).optional(),
   triggerFilters: z.object({ jiraFilters: filterScopeSchema.optional(), freshFilters: filterScopeSchema.optional() }).optional(),
   filterJiraJql: optionalText, createdAt: optionalText, updatedAt: optionalText
 });

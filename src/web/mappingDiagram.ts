@@ -4,10 +4,12 @@
 //   rule preview use through statusPriorityMapping.ts;
 // - field rows: findPreferredFieldMapping (src/services/sync/fieldMapping.ts), whose answer is the row mapCustomFieldsJiraToFresh
 //   and mapCustomFieldsFreshToJira take the value from; it also says when a field mapping replaces the status or priority rows
-//   (resolveJiraToFreshValues and resolveFreshToJiraValues in ruleMapping.ts).
+//   (resolveJiraToFreshValues and resolveFreshToJiraValues in ruleMapping.ts). Which row writes a field with conditions is
+//   known only for a record, so every row of possibleWriters counts as used, with what it depends on.
 // This module is the model, the layout and the drawing of the lines. It makes no request, keeps no state and changes no row.
-import { findPreferredFieldMapping, freshTargetField, isJiraIssueKeyField, jiraTargetField } from '../services/sync/fieldMapping.js';
+import { findPreferredFieldMapping, freshTargetField, isJiraIssueKeyField, jiraTargetField, mappingCondition, possibleWriters } from '../services/sync/fieldMapping.js';
 import { explainFreshPriorityToJira, explainFreshStatusToJira, explainJiraPriorityToFresh, explainJiraStatusToFresh, type ResolvedWithVia } from '../services/sync/statusPriorityRules.js';
+import { describeTriggerFilters } from '../services/sync/triggerFilterText.js';
 import type { FieldMapping, IntegrationRule } from '../types/index.js';
 import { arrowhead, curve, num, TOPOLOGY_EDGE_CLASSES, type TopologyBox } from './topology.js';
 
@@ -262,14 +264,18 @@ function valueFlows(input: DiagramInput, rows: Row[], board: Board): Flow[] {
       const isCreate = event === 'create';
       const base = { direction, event, from: node.id };
       const field = statuses ? 'status' : 'priority';
-      const owner = findPreferredFieldMapping(mappings.map(row => row.mapping!), direction, isCreate,
-        m => direction === 'JIRA_TO_FRESH' ? freshTargetField(m.freshField) === `standard.${field}` : jiraTargetField(m.jiraField) === field);
+      const into = (m: FieldMapping): boolean => direction === 'JIRA_TO_FRESH' ? freshTargetField(m.freshField) === `standard.${field}` : jiraTargetField(m.jiraField) === field;
+      const all = mappings.map(row => row.mapping!);
+      const owner = findPreferredFieldMapping(all, direction, isCreate, into);
       if (owner) {
         const active = syncs(owner.direction, direction) && (isCreate ? owner.syncOnCreate : owner.syncOnUpdate) !== false;
-        const pair = `${owner.jiraField} ⟷ ${owner.freshField}`;
+        const pairOf = (m: FieldMapping): string => `${m.jiraField} ⟷ ${m.freshField}`;
+        const writers = possibleWriters(all, direction, isCreate, into);
+        const conditionOf = (m: FieldMapping): string => mappingCondition(m, direction).length ? ` only when ${describeTriggerFilters(mappingCondition(m, direction))}` : '';
+        const onlyIf = writers.every(conditionOf) ? `; nothing is written when ${writers.length === 1 ? 'its condition is not met' : 'none of the conditions is met'}` : '';
         flows.push({ ...base, to: null, used: active, owned: true, row: rowRef('fields', mappings.find(row => row.mapping === owner)!.index, kind),
           value: active ? 'Set by a field mapping' : 'Not written',
-          how: active ? `${pair}; the rows of this matrix are not used` : `the field mapping ${pair} owns the ${field} and does not write it here` });
+          how: active ? `${writers.map(m => pairOf(m) + conditionOf(m)).join(', otherwise ')}; the rows of this matrix are not used${onlyIf}` : `the field mapping ${pairOf(owner)} owns the ${field} and does not write it here` });
         continue;
       }
       const { value, via } = explain(node, isCreate);
@@ -299,6 +305,14 @@ function fieldExtras(mapping: FieldMapping, direction: Direction, event: Diagram
   return [property, filled(empty) ? `an empty value becomes "${empty}"` : '', options ? `${options} option ${options === 1 ? 'row translates' : 'rows translate'} the value` : ''].filter(Boolean).join('; ');
 }
 
+/** What a used row depends on: the rows before it that have a condition (`earlier`, their numbers) and its own. */
+function conditionText(mapping: FieldMapping, direction: Direction, earlier: number[]): string {
+  const own = mappingCondition(mapping, direction);
+  const numbers = earlier.length > 1 ? `${earlier.slice(0, -1).join(', ')} and ${earlier[earlier.length - 1]}` : String(earlier[0]);
+  return [earlier.length ? `when the ${earlier.length === 1 ? 'condition of row' : 'conditions of rows'} ${numbers} ${earlier.length === 1 ? 'is' : 'are'} not met` : '',
+    own.length ? `only when ${describeTriggerFilters(own)}` : ''].filter(Boolean).join('; ');
+}
+
 /** The flows of the field rows and of the fields that sync without a row. Adds the nodes of both. */
 function fieldFlows(input: DiagramInput, rows: Row[], board: Board): Flow[] {
   const flows: Flow[] = [];
@@ -317,9 +331,10 @@ function fieldFlows(input: DiagramInput, rows: Row[], board: Board): Flow[] {
   for (const direction of DIRECTIONS.filter(d => syncs(input.rule.direction, d))) {
     for (const event of EVENTS) {
       const isCreate = event === 'create';
+      const into = (jira: string, fresh: string) => (m: FieldMapping): boolean =>
+        direction === 'JIRA_TO_FRESH' ? freshTargetField(m.freshField) === fresh : jiraOwnerKey(m.jiraField) === jira;
       const ownerOf = (jira: string, fresh: string): Row | undefined => {
-        const owner = findPreferredFieldMapping(mappings, direction, isCreate,
-          m => direction === 'JIRA_TO_FRESH' ? freshTargetField(m.freshField) === fresh : jiraOwnerKey(m.jiraField) === jira);
+        const owner = findPreferredFieldMapping(mappings, direction, isCreate, into(jira, fresh));
         return owner && rows[mappings.indexOf(owner)];
       };
       const push = (list: Flow[], jira: string, fresh: string, row: Row | null, used: boolean, how: string) => {
@@ -330,10 +345,13 @@ function fieldFlows(input: DiagramInput, rows: Row[], board: Board): Flow[] {
         const mapping = row.mapping!;
         // The issue key is never written, so such a row has no way back.
         if (!syncs(mapping.direction, direction) || (direction === 'FRESH_TO_JIRA' && row.jira === 'key')) continue;
-        const owner = ownerOf(row.jira, row.fresh);
+        const writers = possibleWriters(mappings, direction, isCreate, into(row.jira, row.fresh));
+        const place = writers.indexOf(mapping);
+        // A row that is on and not among the writers stands behind the last of them, which has no condition.
         const reason = (isCreate ? mapping.syncOnCreate : mapping.syncOnUpdate) === false ? `Sync on ${event} is off`
-          : owner !== row ? `row ${owner!.index + 1} already fills this field` : '';
-        push(flows, row.jira, row.fresh, row, !reason, reason ? `not written: ${reason}` : fieldExtras(mapping, direction, event));
+          : place < 0 ? `row ${rows[mappings.indexOf(writers[writers.length - 1])].index + 1} already fills this field` : '';
+        push(flows, row.jira, row.fresh, row, !reason, reason ? `not written: ${reason}`
+          : [conditionText(mapping, direction, writers.slice(0, place).map(m => rows[mappings.indexOf(m)].index + 1)), fieldExtras(mapping, direction, event)].filter(Boolean).join('; '));
       }
       for (const pair of DEFAULT_PAIRS) {
         const owner = ownerOf(pair.jira, pair.fresh);

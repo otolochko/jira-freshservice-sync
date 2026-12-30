@@ -443,7 +443,7 @@ Databases created before the removal of the cosmetic rule group label keep an un
 | `user_sync` | `TEXT` | `NULL` | `'{"autoMapByEmail":true,"userMappings":[]}'` | JSON serialized [`UserSyncConfig`](../src/types/index.ts). |
 | `issue_linking` | `TEXT` | `NULL` | `'{"syncRemoteLinks":true}'` | JSON serialized [`IssueLinkingConfig`](../src/types/index.ts). |
 | `subtask_sync` | `TEXT` | `NULL` | `'{"enabled":false}'` | JSON serialized [`SubtaskSyncConfig`](../src/types/index.ts). |
-| `field_mappings` | `TEXT` | `NOT NULL` | *None* | JSON array of [`FieldMapping`](../src/types/index.ts). |
+| `field_mappings` | `TEXT` | `NOT NULL` | *None* | JSON array of [`FieldMapping`](../src/types/index.ts). A mapping's optional `condition` (`jiraFilters`, `freshFilters`, JFSHD-95) is part of this JSON, so it needs no migration. |
 | `filter_jira_jql` | `TEXT` | `NULL` | `NULL` | Additional JQL query expression to restrict sync scope. |
 | `filter_fresh_condition` | `TEXT` | `NULL` | `NULL` | Legacy column, no longer read or written. Use `trigger_filters` to qualify live events. |
 | `working_on_weekends` | `INTEGER` | `NOT NULL` | `1` | Allow Saturday/Sunday automatic processing (local days in `schedule_timezone`). Read only while `working_days` is `NULL`. |
@@ -478,7 +478,7 @@ Maintains the authoritative bidirectional 1:1 mapping between a Jira issue and a
 | `jira_checksum` | `TEXT` | `NULL` | `NULL` | SHA-256 hash of last synced Jira issue payload for echo suppression. |
 | `fresh_checksum` | `TEXT` | `NULL` | `NULL` | SHA-256 hash of last synced Freshworks ticket payload for echo suppression. |
 | `last_synced_at` | `DATETIME` | `NULL` | `CURRENT_TIMESTAMP` | Timestamp when fields were last synchronized. |
-| `metadata` | `TEXT` | `NULL` | `NULL` | JSON `SyncLinkMetadata`: `jiraSnapshot`, `freshSnapshot`, mapping signatures and pending-recovery flags (including `pendingMarkerCleanup`, the target whose description still carries a creation marker); snapshots drive field diffs and stale-event checks. A snapshot's `statusMapping`, `priorityMapping` and `assigneeMapping` (`{ of, to }`) record what the rule mapped its `status`, `priority` and `assignee` to when the value was last sent or changed (the target of the row or user mapping, else the built-in guess or fallback). They are in no checksum. `missingRemote` (`{ since, error, policy?, notBefore? }`) marks a pair one of whose records answered 404; `policy` is `PENDING` while the rule's [deletion policy](sync-engine.md#20-deleted-records-and-comments) has to run on that mark, `FOUND` when it found both records and the sweeps keep checking the pair, `DONE` after it ran, and absent when the rule only marks pairs; `notBefore` is when a `PENDING` policy may act. |
+| `metadata` | `TEXT` | `NULL` | `NULL` | JSON `SyncLinkMetadata`: `jiraSnapshot`, `freshSnapshot`, mapping signatures (for a [field with conditional rows](sync-engine.md#conditions), `~<signature>` of the row that fills it, and keys `~<signature>` with an empty value for the rows that are in step) and pending-recovery flags (including `pendingMarkerCleanup`, the target whose description still carries a creation marker); snapshots drive field diffs and stale-event checks. A snapshot's `statusMapping`, `priorityMapping` and `assigneeMapping` (`{ of, to }`) record what the rule mapped its `status`, `priority` and `assignee` to when the value was last sent or changed (the target of the row or user mapping, else the built-in guess or fallback). They are in no checksum. `missingRemote` (`{ since, error, policy?, notBefore? }`) marks a pair one of whose records answered 404; `policy` is `PENDING` while the rule's [deletion policy](sync-engine.md#20-deleted-records-and-comments) has to run on that mark, `FOUND` when it found both records and the sweeps keep checking the pair, `DONE` after it ran, and absent when the rule only marks pairs; `notBefore` is when a `PENDING` policy may act. |
 
 ---
 
@@ -1072,6 +1072,12 @@ export interface FieldMapping {
   syncOnCreate?: boolean; // default true
   syncOnUpdate?: boolean; // default true
   emptyFallback?: string;
+  condition?: FieldMappingCondition; // when the mapping applies (JFSHD-95); absent: always
+}
+
+export interface FieldMappingCondition {
+  jiraFilters?: TriggerFilterNode[]; // checked on the Jira issue, Jira -> Freshworks
+  freshFilters?: TriggerFilterNode[]; // checked on the ticket, Freshworks -> Jira
 }
 
 export type TriggerFilterOperator =
@@ -1220,6 +1226,7 @@ export interface SyncLinkMetadata {
   freshSnapshot?: EntityFieldSnapshot;
   jiraMappingSignatures?: Record<string, string>; // Mapping configuration last applied per target field
   freshMappingSignatures?: Record<string, string>;
+  // For a field with conditional rows both maps hold `<field>: ~<signature>`, the row that fills it, and keys `~<signature>` with an empty value, the rows that are in step (Pitfalls §57)
   // Each snapshot's `statusMapping?`, `priorityMapping?` and `assigneeMapping?` `{ of, to }`: what the rule mapped its status,
   // priority and assignee to when the value was last sent or changed (Pitfalls §49)
   pendingCreationRecovery?: 'JIRA_TO_FRESH' | 'FRESH_TO_JIRA'; // Remote creation with an unconfirmed outcome

@@ -2214,7 +2214,7 @@ Creates a new integration rule or updates an existing rule (upsert). This is not
 | `userSync` | UserSyncConfig | No | `{ autoMapByEmail: false }` | User auto-resolution and explicit user mapping |
 | `issueLinking` | IssueLinkingConfig | No | `{ syncRemoteLinks: true }` | Web linking configuration |
 | `subtaskSync` | SubtaskSyncConfig | No | `{ enabled: false }` | Subtask to Task sync configuration |
-| `fieldMappings` | FieldMapping[] | No | Summary & Description defaults | Dynamic field mappings |
+| `fieldMappings` | FieldMapping[] | No | Summary & Description defaults | Dynamic field mappings. Each may have `condition: { jiraFilters?, freshFilters? }`, lists of [trigger filter nodes](configuration.md#38-trigger-filters-triggerfilters) checked on the Jira issue (Jira → Freshworks) and on the ticket (Freshworks → Jira); see [Configuration §3.4](configuration.md#34-dynamic-field-mappings-fieldmappings) |
 | `filterJiraJql` | string | No | `null` | Optional JQL filter clause |
 | `triggerFilters` | TriggerFiltersConfig | No | `null` | Scoped qualification filters (`all`, `newItems`, `synced`) for Jira and Freshworks. A list holds conditions and `{ match: "ALL" \| "ANY", conditions }` groups (top level is an implicit AND; at most two group levels). Operators: `CONTAINS`, `NOT_CONTAINS`, `EQUALS`, `NOT_EQUALS`, `STARTS_WITH`, `IN`, `IS_EMPTY`, `IS_NOT_EMPTY`. Deeper nesting, empty groups and unknown operators return `400` |
 | `pairingCommentEnabled` | boolean | No | `true` | Post pairing comments on initial linking; omitted edits preserve the existing value |
@@ -2248,6 +2248,8 @@ Technical signatures apply only to future messages. Disabling them requires corr
 A field mapping between Jira labels and Freshworks tags always merges on updates, with or without `labelTagFilter`: only the items added to or removed from the source since the last sync change the target, so labels or tags that exist only on the target are kept ([Configuration §3.13](configuration.md#313-title-templates-comment-headers-and-labels--tags)).
 
 Invalid templates and filters return `400 Invalid request body`; the `details` carry a message that names the setting, for example `titleTemplates.freshSubject must contain {{summary}} exactly once`, `titleTemplates.jiraSummary may only use {{subject}}, {{freshId}}; unknown {{jiraKey}}`, `commentHeaderTemplates.freshNote must be a single line`, `commentHeaderTemplates.jiraComment must not contain "[###"` or `labelTagFilter needs at least one pattern`.
+
+A field mapping `condition` also returns `400 Invalid request body`, on save, import and apply: an empty group, a group nested deeper than two levels, an unknown key in `condition`, a non-empty list for a direction the mapping does not sync (`A condition on freshFilters is never checked: this field mapping does not sync Freshworks to Jira`), and a condition on a mapping that writes the title (subject, summary) or the description in that direction (`A field mapping into the title or the description takes no condition`).
 
 #### Request Example
 
@@ -2452,7 +2454,7 @@ The stored result of the last settings check of a rule: the comparison of its se
 - `running` is `true` while a check of the rule runs.
 - `requests` is the number of provider requests the check sent (at most 60).
 - `catalogues` lists only the lists the rule uses. `status` is `CHECKED`, `PARTIAL` (read, but some settings could not be confirmed, see `reason`) or `NOT_CHECKED` (not read, which proves nothing). `readAt` is when the list was last read; for a `NOT_CHECKED` list it is the time of an earlier read whose findings are kept, or `null`.
-- `findings` are settings that name something Jira or Freshworks no longer has. `stage` is the rule editor stage that holds the setting: `general`, `features`, `filters`, `statuses`, `priorities` or `fields`.
+- `findings` are settings that name something Jira or Freshworks no longer has. `stage` is the rule editor stage that holds the setting: `general`, `features`, `filters`, `statuses`, `priorities` or `fields`. Fields named in field mapping conditions are checked, their values are not; the `setting` reads, for example, `Field row 1 (customfield_1 ⟷ cf_cause), condition on customfield_9`. A row behind a row with a condition counts as used.
 
 | Status | When | Body |
 |---|---|---|
@@ -2520,7 +2522,7 @@ Rule dry-run: computes what the rule would do to one Jira issue or Freshworks ti
 |---|---|
 | `direction` | Direction the record would sync in. |
 | `action` | `CREATE` (no link yet), `UPDATE` (linked) or `SKIP` (see `reasons`: trigger filter or JQL not matched, out of rule scope, linked under another rule, unlinked with re-creation suppressed ([ignored records](#get-apiintegrationsidignored-records)), conflict policy blocks the write). |
-| `reasons` | Why the action was chosen, plus notes such as a disabled rule. |
+| `reasons` | Why the action was chosen, plus notes such as a disabled rule, and one per field row not used because of its condition: `Field row not used: customfield_1 → cf_cause (its condition is not met: issuetype EQUALS "Bug")`. |
 | `target` | The linked record, when one exists. |
 | `fields` | Proposed value per field. `current` is omitted for `CREATE`; `changes` marks fields that differ from the target. The subject or summary is rendered with the rule's `titleTemplates` on `CREATE` and shown without this pair's creation affix on `UPDATE`. The `tags` / `labels` row of a labels ⟷ tags mapping shows the merged list of a full sync: the target plus the managed source items, nothing removed (`changes: false` when it holds the same items as the target, in any order). When the rule syncs comments in the record's direction, a `comment header` row (`{ "field": "comment header", "proposed": "[Jira | Ada Lovelace]:", "changes": true }`, no `current`) shows the header the copy of the record's newest copyable comment would get, `(no header)` when the rule writes none; it is absent when no comment would be copied. For a linked pair the rows also hold what the sync adds outside the field mappings: the issue key field, the resolve fields of a ticket that ends up closed and, with `"onSource": true`, the link field it fills on the source record (`Jira <field>` or `Freshworks custom_fields.<field>`). |
 | `errors` | Validation failures the real create or update would hit (for example an empty subject). |

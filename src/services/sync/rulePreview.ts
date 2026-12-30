@@ -21,6 +21,7 @@ import { normalizeFreshPayload } from '../freshservice/freshPayload.js';
 import { buildFreshToJiraCreateInput, buildJiraToFreshCreateInput, freshToJiraUpdateSummary, freshUpdateWritesType, jiraToFreshUpdateSubject, preflightFreshCreatePayload, resolveFreshToJiraValues, resolveJiraToFreshValues, shapeFreshToJiraFields } from './ruleMapping.js';
 import type { JiraFieldMetaMap } from './jiraFieldShaping.js';
 import { ALWAYS_EDITABLE_FIELDS, type JiraClient } from '../jira/jiraClient.js';
+import { ruleForRecord, unmetConditions } from './mappingCondition.js';
 import { describeTriggerFilters, matchesTriggerFilters, resolveActiveTriggerFilters } from './triggerFilters.js';
 import { sameSiteSkipReason } from './handlerSteps.js';
 
@@ -43,6 +44,8 @@ export interface PreviewRecords {
   jiraFields?: string[];
   /** The custom Freshworks fields the rule's Jira -> Freshworks mappings give a value. */
   freshFields?: string[];
+  /** The rule as its field mapping conditions apply to the previewed record; absent when the record is skipped. */
+  rule?: IntegrationRule;
 }
 
 export interface PreviewOptions {
@@ -320,10 +323,12 @@ async function previewJiraToFresh(db: AppDatabase, clients: IntegrationClients, 
     }
   }
 
+  integration = records.rule = ruleForRecord(integration, 'JIRA_TO_FRESH', issue);
   const fields = issue.fields;
   const rawSummary = fields.summary || '';
   const rawDescHtml = stripCreationMarkersHtml(adfToHtml(fields.description));
   const isCreate = !link;
+  result.reasons.push(...unmetConditions(integration, 'JIRA_TO_FRESH', isCreate).map(row => `Field row not used: ${row}`));
   let mapped: Awaited<ReturnType<typeof resolveJiraToFreshValues>>;
   try {
     mapped = await resolveJiraToFreshValues(integration, issue, freshClient, isCreate);
@@ -506,6 +511,8 @@ async function previewFreshToJira(db: AppDatabase, clients: IntegrationClients, 
   }
 
   const isCreate = !link;
+  integration = records.rule = ruleForRecord(integration, 'FRESH_TO_JIRA', ticket);
+  result.reasons.push(...unmetConditions(integration, 'FRESH_TO_JIRA', isCreate).map(row => `Field row not used: ${row}`));
   const rawSubject = ticket.subject || '';
   const rawDescription = stripCreationMarkersHtml(ticket.description ?? ticket.description_text ?? '');
   let resolved: Awaited<ReturnType<typeof resolveFreshToJiraValues>>;

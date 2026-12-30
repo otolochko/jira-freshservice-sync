@@ -1,11 +1,11 @@
-import type { FreshConfig, FreshConnection, InboxMetadataItem, IntegrationRule, JiraConnection, MetadataCatalogue, MetadataCatalogueState, MetadataFinding } from '../../types/index.js';
+import type { FieldMapping, FreshConfig, FreshConnection, InboxMetadataItem, IntegrationRule, JiraConnection, MetadataCatalogue, MetadataCatalogueState, MetadataFinding } from '../../types/index.js';
 import type { AppDatabase } from '../../db/database.js';
 import type { SyncEngine } from '../sync/syncEngine.js';
 import { classifySyncError } from '../queue/errorClassifier.js';
 import { applyRateLimit, rateLimitedConnections, type RateLimitPause } from '../queue/rateLimitPause.js';
 import { choiceLabels, freshFieldOptions, freshProductChoices, freshStatusChoices } from '../setup/autoMapping.js';
 import { extractIdAndLabel, findValueMappingEntry, isJiraIssueKeyField, jiraMappedAssignee, jiraMappedPriority, jiraMappedStatus } from '../sync/fieldMappers.js';
-import { classifyFreshField, findPreferredFieldMapping, freshTargetField, jiraTargetField } from '../sync/fieldMapping.js';
+import { classifyFreshField, findPreferredFieldMapping, freshTargetField, jiraTargetField, mappingCondition, possibleWriters } from '../sync/fieldMapping.js';
 import { shapeJiraFieldValue, type JiraFieldMeta } from '../sync/jiraFieldShaping.js';
 import { extractFilterConditions } from '../sync/triggerFilters.js';
 import { resolveFreshValueToJiraAccount } from '../sync/userMapping.js';
@@ -292,20 +292,16 @@ class RuleSettings {
     }
   }
 
-  /** The field rows that write in a direction, on create or on update: the first active one into a field (mapCustomFieldsJiraToFresh, mapCustomFieldsFreshToJira). */
+  /** The field rows that write in a direction, on create or on update: `possibleWriters` of each field (mapCustomFieldsJiraToFresh, mapCustomFieldsFreshToJira). */
   private writers(direction: Direction): Set<number> {
-    const used = new Set<number>();
-    for (const event of ['syncOnCreate', 'syncOnUpdate'] as const) {
-      const written = new Set<string>();
-      this.rule.fieldMappings.forEach((mapping, index) => {
-        if (!this.syncs(direction, mapping.direction) || mapping[event] === false) return;
-        if (direction === 'FRESH_TO_JIRA' && isJiraIssueKeyField(mapping.jiraField)) return;
-        const target = direction === 'JIRA_TO_FRESH' ? freshTargetField(mapping.freshField) : jiraTargetField(mapping.jiraField).replace(/^title$/, 'summary');
-        if (!written.has(target)) used.add(index);
-        written.add(target);
-      });
+    const targetOf = (mapping: FieldMapping): string =>
+      direction === 'JIRA_TO_FRESH' ? freshTargetField(mapping.freshField) : jiraTargetField(mapping.jiraField).replace(/^title$/, 'summary');
+    const rows = this.rule.fieldMappings.filter(mapping => this.syncs(direction, mapping.direction) && !(direction === 'FRESH_TO_JIRA' && isJiraIssueKeyField(mapping.jiraField)));
+    const used = new Set<FieldMapping>();
+    for (const target of new Set(rows.map(targetOf))) {
+      for (const isCreate of [true, false]) for (const mapping of possibleWriters(rows, direction, isCreate, m => targetOf(m) === target)) used.add(mapping);
     }
-    return used;
+    return new Set(this.rule.fieldMappings.flatMap((mapping, index) => used.has(mapping) ? [index] : []));
   }
 
   private fieldRows(): void {
@@ -318,6 +314,8 @@ class RuleSettings {
       const row = `Field row ${index + 1} (${mapping.jiraField} ⟷ ${mapping.freshField})`;
       this.jiraField(mapping.jiraField, row, 'fields');
       this.freshField(mapping.freshField, row, 'fields');
+      if (toFresh) for (const { field } of extractFilterConditions(mappingCondition(mapping, 'JIRA_TO_FRESH'))) this.jiraField(field, `${row}, condition on ${field}`, 'fields');
+      if (toJira) for (const { field } of extractFilterConditions(mappingCondition(mapping, 'FRESH_TO_JIRA'))) this.freshField(field, `${row}, condition on ${field}`, 'fields');
 
       const options = mapping.valueMapping ?? [];
       options.forEach((option, position) => {

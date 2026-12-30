@@ -5946,7 +5946,20 @@
           <div class="space-y-3">
             <template x-for="(row, idx) in wizardForm.fieldMappings" :key="idx">
               <div :id="'wizard-field-row-' + idx" tabindex="-1" role="group" :aria-label="'Field mapping ' + (idx + 1)" class="glass-card rounded-md p-3.5 border border-slate-800/90 hover:border-slate-700/80 transition-colors flex flex-col md:flex-row items-stretch md:items-center gap-3">
-                
+
+                <!-- 0. ORDER: of the rows into one field, the first whose condition is met writes it -->
+                <div class="flex md:flex-col items-center justify-center gap-1 shrink-0">
+                  <button type="button" data-move="-1" @click="moveFieldMappingRow(idx, -1, $event)" :disabled="idx === 0" :aria-label="'Move field mapping row ' + (idx + 1) + ' up'" title="Move up"
+                    class="p-1 text-slate-500 hover:text-fg hover:bg-slate-900 rounded transition-colors cursor-pointer disabled:opacity-30 disabled:cursor-not-allowed">
+                    <i class="icon-chevron-up text-xs" aria-hidden="true"></i>
+                  </button>
+                  <span class="text-[11px] font-mono text-slate-400 min-w-5 text-center" x-text="idx + 1"></span>
+                  <button type="button" data-move="1" @click="moveFieldMappingRow(idx, 1, $event)" :disabled="idx === wizardForm.fieldMappings.length - 1" :aria-label="'Move field mapping row ' + (idx + 1) + ' down'" title="Move down"
+                    class="p-1 text-slate-500 hover:text-fg hover:bg-slate-900 rounded transition-colors cursor-pointer disabled:opacity-30 disabled:cursor-not-allowed">
+                    <i class="icon-chevron-down text-xs" aria-hidden="true"></i>
+                  </button>
+                </div>
+
                 <!-- 1. JIRA FIELD (Left) -->
                 <div class="flex-1 min-w-0" x-data="searchSelect">
                   <div class="relative">
@@ -6055,6 +6068,18 @@
                       class="mt-1 text-[11px] text-amber-400 hover:text-amber-300 font-medium flex items-center gap-1 cursor-pointer">
                       <i class="icon-list-checks text-[11px]"></i>
                       <span x-text="row.valueMapping.length + ' Options Mapped'"></span>
+                    </button>
+                  </template>
+                  <!-- Condition indicator -->
+                  <template x-if="fieldConditionText(row)">
+                    <button
+                      type="button"
+                      @click="openFieldSettings(row, idx)"
+                      :title="fieldConditionText(row)"
+                      :aria-label="'Conditional: ' + fieldConditionText(row)"
+                      class="mt-1 text-[11px] text-blue-400 hover:text-blue-300 font-medium flex items-center gap-1 cursor-pointer">
+                      <i class="icon-funnel text-[11px]" aria-hidden="true"></i>
+                      <span>Conditional</span>
                     </button>
                   </template>
                 </div>
@@ -6656,10 +6681,10 @@
     @close="fieldSettingsModalOpen = false"
     @click.self="fieldSettingsModalOpen = false"
     aria-labelledby="field-settings-title"
-    class="m-auto p-4 bg-transparent border-0 outline-none max-w-xl w-full">
+    class="m-auto p-4 bg-transparent border-0 outline-none max-w-2xl w-full">
     
     <div 
-      class="bg-slate-900 border border-slate-700/80 rounded-lg max-w-xl w-full shadow-2xl overflow-hidden flex flex-col max-h-[90vh]">
+      class="bg-slate-900 border border-slate-700/80 rounded-lg max-w-2xl w-full shadow-2xl overflow-hidden flex flex-col max-h-[90vh]">
       
       <!-- Header -->
       <div class="p-5 border-b border-slate-800 flex items-center justify-between bg-slate-950/60">
@@ -6703,6 +6728,110 @@
               </div>
             </label>
           </div>
+        </div>
+
+        <!-- Condition: the row tree of the trigger filters, on the record the value comes from -->
+        <div x-show="fieldConditionBlocks.length" class="space-y-3 pt-2 border-t border-slate-800">
+          <div>
+            <h4 class="text-xs font-medium text-slate-300">Condition</h4>
+            <p class="text-[11px] text-slate-400">Without a condition the field always syncs. When the condition is not met, the target field keeps its value. Rows into the same field are checked in list order, and the first one whose condition is met writes it.</p>
+          </div>
+          <template x-for="block in fieldConditionBlocks" :key="block.side">
+            <div class="space-y-1.5" role="group" :aria-label="block.title">
+              <p class="text-[11px] font-semibold" :class="block.refused ? 'text-slate-400' : 'text-slate-200'" x-text="block.title"></p>
+
+              <template x-if="block.refused">
+                <div x-show="block.held" class="flex flex-wrap items-center gap-2 rounded-md border border-amber-500/30 bg-amber-500/5 p-2.5">
+                  <p class="text-[11px] text-amber-400 flex-1 min-w-0">The row holds a condition here, so the rule cannot be saved. Remove it, or map another field.</p>
+                  <button type="button" @click="removeFieldCondition(block.side)" class="px-3 py-1 bg-card hover:bg-slate-800 text-fg rounded-lg text-xs font-medium shrink-0 cursor-pointer border border-slate-700">Remove condition</button>
+                </div>
+              </template>
+
+              <template x-if="!block.refused">
+                <div class="space-y-1.5">
+                  <template x-for="row in filterRows(block.side, 'condition')" :key="row.type + ':' + row.path.join('.')">
+                    <div :style="{ marginLeft: (row.depth * 14) + 'px' }"
+                         :class="row.depth > 0 ? 'border-l-2 pl-2 ' + (block.fieldSide === 'jira' ? 'border-blue-500/40' : 'border-emerald-500/40') : ''">
+                      <!-- Condition -->
+                      <template x-if="row.type === 'condition'">
+                        <div class="flex flex-wrap items-center gap-2 bg-slate-950 p-2 rounded-lg border border-slate-800/80 text-xs">
+                          <div class="w-full sm:w-1/3 min-w-0 relative" x-data="searchSelect">
+                            <button type="button" @click="toggle('conditionFieldSearch')" class="w-full text-left bg-slate-900 border border-slate-700 hover:border-slate-600 rounded-lg px-2 py-1.5 text-xs cursor-pointer flex items-center justify-between gap-1.5">
+                              <span class="truncate" :class="row.node.field ? 'text-fg' : 'text-slate-500'" x-text="row.node.field ? filterFieldLabel(block.fieldSide, row.node.field) : 'Field'"></span>
+                              <i class="icon-chevron-down text-[11px] text-slate-500 shrink-0" aria-hidden="true"></i>
+                            </button>
+                            <div x-show="open" x-cloak @click.outside="open = false" class="absolute left-0 top-full mt-1.5 w-64 bg-slate-950 border border-slate-700 rounded-md shadow-2xl p-2 z-50 text-xs">
+                              <div class="relative mb-2">
+                                <i class="icon-search absolute left-2.5 top-2.5 text-slate-500 text-xs"></i>
+                                <input type="text" x-ref="conditionFieldSearch" x-model="search" placeholder="Type field name" aria-label="Search fields" class="w-full bg-slate-900 border border-slate-700 rounded-lg pl-8 pr-3 py-1.5 text-xs text-fg focus:border-blue-500 outline-none">
+                              </div>
+                              <div class="max-h-52 overflow-y-auto space-y-0.5 custom-scroll">
+                                <template x-for="f in filterFieldOptions(block.fieldSide, search)" :key="f.id">
+                                  <button type="button" @click="assign(row.node, 'field', f.id)" class="w-full text-left px-2.5 py-2 rounded-lg transition-colors flex items-center justify-between gap-2 group cursor-pointer"
+                                    :class="(block.fieldSide === 'jira' ? 'hover:bg-blue-600/20 hover:text-blue-300 ' : 'hover:bg-emerald-600/20 hover:text-emerald-300 ') + (row.node.field === f.id ? (block.fieldSide === 'jira' ? 'bg-blue-600/30 text-blue-400 font-semibold' : 'bg-emerald-600/30 text-emerald-400 font-semibold') : 'text-slate-300')">
+                                    <span class="truncate" x-text="f.name"></span>
+                                    <span class="text-[11px] font-mono text-slate-500 shrink-0" x-text="f.id"></span>
+                                  </button>
+                                </template>
+                                <div x-show="offersCustomFilterField(block.fieldSide, search)" class="pt-1 border-t border-slate-800">
+                                  <button type="button" @click="assign(row.node, 'field', search.trim())" class="w-full text-left px-2.5 py-1.5 rounded-lg text-amber-400 hover:bg-amber-500/10 transition-colors text-xs flex items-center gap-1.5 cursor-pointer">
+                                    <i class="icon-plus text-[11px]"></i>
+                                    <span>Use custom key: <b class="font-mono text-[11px]" x-text="search.trim()"></b></span>
+                                  </button>
+                                </div>
+                              </div>
+                            </div>
+                          </div>
+                          <i x-show="filterFieldUnknown(block.fieldSide, row.node.field)" class="icon-triangle-alert text-amber-400 text-[11px] shrink-0" x-bind:title="'Field not found in the connected ' + (block.fieldSide === 'jira' ? 'Jira' : wizardFreshName) + ' instance — this condition may never be met'"></i>
+                          <select x-model="row.node.operator" aria-label="Condition operator" class="bg-slate-900 border border-slate-700 rounded-lg px-2 py-1.5 text-xs text-fg focus:border-blue-500">
+                            <option value="CONTAINS">contains</option>
+                            <option value="NOT_CONTAINS">does not contain</option>
+                            <option value="EQUALS">equals</option>
+                            <option value="NOT_EQUALS">not equals</option>
+                            <option value="STARTS_WITH">starts with</option>
+                            <option value="IN">is one of</option>
+                            <option value="IS_EMPTY">is empty</option>
+                            <option value="IS_NOT_EMPTY">is not empty</option>
+                          </select>
+                          <input type="text" x-show="row.node.operator !== 'IS_EMPTY' &amp;&amp; row.node.operator !== 'IS_NOT_EMPTY'" x-model="row.node.value" :placeholder="row.node.operator === 'IN' ? 'a, b, c' : 'Value'" aria-label="Condition value" class="flex-1 min-w-0 bg-slate-900 border border-slate-700 rounded-lg px-2 py-1.5 text-xs text-fg focus:border-blue-500">
+                          <span x-show="row.node.operator === 'IS_EMPTY' || row.node.operator === 'IS_NOT_EMPTY'" class="flex-1"></span>
+                          <button type="button" @click="removeFilterNode(block.side, 'condition', row.path)" class="text-slate-500 hover:text-rose-400 transition-colors p-1 cursor-pointer" title="Remove condition" aria-label="Remove condition">
+                            <i class="icon-trash-2 text-xs" aria-hidden="true"></i>
+                          </button>
+                        </div>
+                      </template>
+                      <!-- Group header -->
+                      <template x-if="row.type === 'group'">
+                        <div class="flex items-center gap-2 text-xs pt-1">
+                          <span class="text-[11px] text-slate-500 font-semibold">Match</span>
+                          <select x-model="row.node.match" aria-label="Group match" class="bg-slate-900 border border-slate-700 rounded-lg px-2 py-1 text-xs text-fg focus:border-blue-500">
+                            <option value="ALL">all of</option>
+                            <option value="ANY">any of</option>
+                          </select>
+                          <span class="flex-1"></span>
+                          <button type="button" @click="removeFilterNode(block.side, 'condition', row.path)" class="text-slate-500 hover:text-rose-400 transition-colors p-1 cursor-pointer" title="Remove group" aria-label="Remove group">
+                            <i class="icon-trash-2 text-xs" aria-hidden="true"></i>
+                          </button>
+                        </div>
+                      </template>
+                      <!-- Group end: add children -->
+                      <template x-if="row.type === 'groupEnd'">
+                        <div class="flex items-center gap-3 pb-1">
+                          <button type="button" @click="addFilterNode(block.side, 'condition', row.path, newFilterCondition())" class="text-[11px] font-mono transition-colors cursor-pointer" :class="block.fieldSide === 'jira' ? 'text-blue-400 hover:text-blue-300' : 'text-emerald-400 hover:text-emerald-300'">+ condition</button>
+                          <button type="button" x-show="row.path.length === 1" @click="addFilterNode(block.side, 'condition', row.path, newFilterGroup())" class="text-[11px] font-mono transition-colors cursor-pointer" :class="block.fieldSide === 'jira' ? 'text-blue-400 hover:text-blue-300' : 'text-emerald-400 hover:text-emerald-300'">+ subgroup</button>
+                        </div>
+                      </template>
+                    </div>
+                  </template>
+                  <div class="flex flex-wrap items-center gap-2">
+                    <button type="button" @click="addFilterNode(block.side, 'condition', [], newFilterCondition())" class="px-3 py-1 bg-card hover:bg-slate-800 text-fg rounded-lg text-xs font-medium shrink-0 cursor-pointer border border-slate-700">+ condition</button>
+                    <button type="button" @click="addFilterNode(block.side, 'condition', [], newFilterGroup())" class="px-3 py-1 bg-card hover:bg-slate-800 text-fg rounded-lg text-xs font-medium shrink-0 cursor-pointer border border-slate-700">+ group</button>
+                    <span x-show="countFilterConditions(block.side, 'condition') > 1" class="text-[11px] text-slate-500">Top-level rows are combined with AND</span>
+                  </div>
+                </div>
+              </template>
+            </div>
+          </template>
         </div>
 
         <!-- 2. Defaults & Fallbacks -->
@@ -6813,7 +6942,8 @@
       </template>
 
       <!-- Footer -->
-      <div class="p-4 border-t border-slate-800 bg-slate-950/80 flex items-center justify-end gap-2">
+      <div class="p-4 border-t border-slate-800 bg-slate-950/80 flex flex-wrap items-center justify-end gap-2">
+        <p x-show="fieldConditionError" x-cloak role="alert" class="w-full text-xs text-rose-400" x-text="fieldConditionError"></p>
         <button 
           type="button"
           @click="fieldSettingsModalOpen = false"

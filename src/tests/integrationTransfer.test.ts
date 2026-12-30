@@ -50,7 +50,8 @@ const richRules = [
     userSync: { autoMapByEmail: false, userMappings: [{ jiraAccountId: 'acc-1', jiraEmail: 'a@example.com', freshUserId: 42, freshName: 'Alice' }], fallbackFreshUserId: 5 },
     issueLinking: { syncRemoteLinks: false, jiraCustomFieldForFreshLink: 'customfield_1' },
     subtaskSync: { enabled: true, jiraSubtaskTypeName: 'Subtask', direction: 'JIRA_TO_FRESH' },
-    fieldMappings: [{ id: 'm1', jiraField: 'labels', freshField: 'tags', direction: 'BIDIRECTIONAL', valueMapping: [{ from: 'a', to: 'b' }], syncOnCreate: true, syncOnUpdate: false, emptyFallback: 'n/a' }],
+    fieldMappings: [{ id: 'm1', jiraField: 'labels', freshField: 'tags', direction: 'BIDIRECTIONAL', valueMapping: [{ from: 'a', to: 'b' }], syncOnCreate: true, syncOnUpdate: false, emptyFallback: 'n/a',
+      condition: { jiraFilters: [{ field: 'issuetype', operator: 'EQUALS', value: 'Bug' }, { match: 'ANY', conditions: [{ field: 'labels', operator: 'IS_NOT_EMPTY', value: '' }] }], freshFilters: [{ field: 'type', operator: 'IN', value: 'Incident, Problem' }] } }],
     triggerFilters: { jiraFilters: { all: [{ field: 'labels', operator: 'CONTAINS', value: 'sync' }], newItems: [] }, freshFilters: [{ field: 'tags', operator: 'EQUALS', value: 'x' }] },
     filterJiraJql: 'labels = sync',
     freshResolveFields: [{ field: 'resolution_notes', value: 'Resolved in Jira {{jiraKey}}' }], freshBypassMandatoryOnResolve: true,
@@ -90,6 +91,7 @@ test('export then import into a fresh database round-trips rules as new disabled
     const exported = file.integrations.find((r: any) => r.name === richRules[0].name);
     assert.deepEqual(exported.freshResolveFields, richRules[0].freshResolveFields);
     assert.equal(exported.freshBypassMandatoryOnResolve, true);
+    assert.deepEqual(exported.fieldMappings, richRules[0].fieldMappings);
     assert.equal(exported.freshWorkspaceId, 3);
     for (const key of ['jiraTransitionFields', 'jiraTransitionPaths', 'freshClosedStatuses', 'titleTemplates', 'commentHeaderTemplates', 'labelTagFilter', 'onRemoteDelete', 'remoteDeleteClose', 'onCommentDelete'] as const) assert.deepEqual(exported[key], richRules[0][key], key);
     assert.deepEqual(Object.keys(file).slice(0, 3), ['format', 'version', 'exportedAt']);
@@ -104,6 +106,7 @@ test('export then import into a fresh database round-trips rules as new disabled
       if (original.name === richRules[0].name) {
         assert.deepEqual(copy.freshResolveFields, richRules[0].freshResolveFields);
         assert.equal(copy.freshBypassMandatoryOnResolve, true);
+        assert.deepEqual(copy.fieldMappings, richRules[0].fieldMappings);
         assert.equal(copy.freshWorkspaceId, 3);
         for (const key of ['jiraTransitionFields', 'jiraTransitionPaths', 'freshClosedStatuses', 'titleTemplates', 'commentHeaderTemplates', 'labelTagFilter', 'onRemoteDelete', 'remoteDeleteClose', 'onCommentDelete'] as const) assert.deepEqual(copy[key], richRules[0][key], key);
       }
@@ -239,6 +242,38 @@ test('POST /api/integrations accepts and drops the legacy group label', async ()
     const stored = f.db.getIntegration(integration.id);
     assert.ok(stored);
     assert.equal('group' in stored, false);
+  } finally { await f.close(); }
+});
+
+test('a field mapping condition that nothing would check, or on the title or description, is refused by save, import and apply (JFSHD-95)', async () => {
+  const f = await fixture();
+  try {
+    const node = { field: 'issuetype', operator: 'EQUALS', value: 'Bug' };
+    const mapping = { jiraField: 'customfield_1', freshField: 'cf_a', direction: 'BIDIRECTIONAL' };
+    const refused: Array<[string, Record<string, unknown>, RegExp]> = [
+      ['the other direction', { ...mapping, direction: 'JIRA_TO_FRESH', condition: { freshFilters: [node] } }, /freshFilters is never checked: this field mapping does not sync Freshworks to Jira/],
+      ['the other direction', { ...mapping, direction: 'FRESH_TO_JIRA', condition: { jiraFilters: [node] } }, /jiraFilters is never checked: this field mapping does not sync Jira to Freshworks/],
+      ['the subject', { ...mapping, freshField: 'title', condition: { jiraFilters: [node] } }, /takes no condition/],
+      ['the Jira description', { ...mapping, jiraField: 'fields.description', condition: { freshFilters: [node] } }, /takes no condition/],
+      ['a misspelt side', { ...mapping, condition: { jira: [node] } }, /condition/],
+      ['an empty group', { ...mapping, condition: { jiraFilters: [{ match: 'ANY', conditions: [] }] } }, /condition/],
+      ['a third group level', { ...mapping, condition: { jiraFilters: [{ match: 'ALL', conditions: [{ match: 'ANY', conditions: [{ match: 'ALL', conditions: [node] }] }] }] } }, /condition/],
+      ['a condition without a field', { ...mapping, condition: { jiraFilters: [{ ...node, field: '' }] } }, /condition/]
+    ];
+    for (const [name, row, message] of refused) {
+      const rule = { ...minimal, fieldMappings: [row] };
+      for (const res of [await f.app.inject({ method: 'POST', url: '/api/integrations', headers: admin, payload: rule }), await importPost(f, envelope([rule])),
+        await f.app.inject({ method: 'POST', url: '/api/integrations/apply', headers: admin, payload: envelope([{ ...rule, slug: 'min' }]) })]) {
+        assert.equal(res.statusCode, 400, `${name}: ${res.body}`);
+        assert.match(res.body, message, name);
+      }
+    }
+    assert.equal(f.db.getAllIntegrations().length, 0);
+    // The description as a source, and empty lists, are fine.
+    for (const row of [{ jiraField: 'description', freshField: 'cf_a', direction: 'BIDIRECTIONAL', condition: { jiraFilters: [node] } }, { ...mapping, direction: 'JIRA_TO_FRESH', condition: { jiraFilters: [node], freshFilters: [] } }]) {
+      const res = await f.app.inject({ method: 'POST', url: '/api/integrations', headers: admin, payload: { ...minimal, enabled: false, fieldMappings: [row] } });
+      assert.equal(res.statusCode, 200, res.body);
+    }
   } finally { await f.close(); }
 });
 

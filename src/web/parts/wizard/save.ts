@@ -2,8 +2,11 @@ import type { ApiClient } from '../../apiClient.js';
 import type { App } from '../../app.js';
 import type { RemoteDeleteClose } from '../../../types/index.js';
 import { normalizeRuleTags } from '../../../services/config/ruleOrganization.js';
+import { conditionRefusal } from '../../../services/sync/fieldMapping.js';
+import type { FieldMapping } from '../../../types/index.js';
+import { cleanCondition, CONDITION_SIDES, filterNodesProblem } from './filters.js';
 import { schedulePayload } from './schedule.js';
-import type { WizardForm } from './types.js';
+import type { FieldRow, WizardForm } from './types.js';
 
 /** The wizard stages in order, with the top-level rule keys each one edits; the unsaved-changes question names them. */
 const WIZARD_SECTIONS: Array<[label: string, keys: string[]]> = [
@@ -110,6 +113,18 @@ function remoteDeleteClosePayload(form: WizardForm): RemoteDeleteClose {
   };
 }
 
+/**
+ * A field row as the save sends it: its condition cleaned, and without a side the row no longer syncs (the form keeps it,
+ * so switching the direction back brings it back). A side on the title or description is sent; the save refuses it first.
+ */
+function fieldRowPayload(row: FieldRow): Record<string, unknown> {
+  const { condition, ...rest } = row;
+  const sent = cleanCondition(Object.fromEntries(CONDITION_SIDES
+    .filter(({ direction }) => conditionRefusal(row as unknown as FieldMapping, direction) !== 'DIRECTION')
+    .map(({ side }) => [side, condition?.[side]])));
+  return sent ? { ...rest, condition: sent } : rest;
+}
+
 /** The error body of a rejected save or draft preview (400 `Invalid request body` carries the details). */
 interface WizardRequestError {
   error?: string;
@@ -122,7 +137,7 @@ export function wizardSavePart(api: ApiClient) {
     /**
      * The body of POST /api/integrations for the form: editor-only row fields removed, an empty status or priority
      * direction left out, trigger filters trimmed, unset connections null, the config slug trimmed (null when blank,
-     * which removes it), empty resolve-field, transition-field and transition-path rows dropped (a partly filled row is
+     * which removes it), field conditions as `fieldRowPayload` sends them, empty resolve-field, transition-field and transition-path rows dropped (a partly filled row is
      * sent, so the server names what is missing), blank intermediate statuses removed, the closed status codes as
      * sorted, distinct numbers, `remoteDeleteClose` sent only with CLOSE_COUNTERPART, `userSync` cleaned up by `userSyncPayload`, the title templates, comment headers and
      * labels <-> tags filter normalised (null when unset, since an absent key keeps the stored value), and the operating
@@ -141,7 +156,7 @@ export function wizardSavePart(api: ApiClient) {
         ...(this.wizardFreshPlatform === 'freshservice' ? { freshCompanyId: '', freshProductId: '' } : {}),
         statusMappings: dropEmptyDirection(stripAuto(this.wizardForm.statusMappings)),
         priorityMappings: dropEmptyDirection(stripAuto(this.wizardForm.priorityMappings)),
-        fieldMappings: stripAuto(this.wizardForm.fieldMappings),
+        fieldMappings: (stripAuto(this.wizardForm.fieldMappings) as FieldRow[]).map(fieldRowPayload),
         triggerFilters: this.triggerFiltersPayload(),
         jiraConnectionId: this.wizardForm.jiraConnectionId || null,
         freshConnectionId: this.wizardForm.freshConnectionId || null,
@@ -159,6 +174,25 @@ export function wizardSavePart(api: ApiClient) {
         ...(this.wizardForm.labelTagFilter ? { labelTagFilter: labelTagFilterPayload(this.wizardForm.labelTagFilter) } : {}),
         ...schedulePayload(this.wizardForm)
       };
+    },
+
+    /**
+     * Why a field mapping condition stops the save, naming its row; null when none does. A condition on the title or the
+     * description is not dropped without a word: the field would then sync for every record.
+     */
+    validateFieldConditions(): string | null {
+      for (const [index, row] of (this.wizardForm.fieldMappings || []).entries()) {
+        for (const { direction, side } of CONDITION_SIDES) {
+          const nodes = row.condition?.[side];
+          const refusal = conditionRefusal(row as unknown as FieldMapping, direction);
+          if (!nodes?.length || refusal === 'DIRECTION') continue;
+          const way = this.conditionDirectionLabel(direction);
+          if (refusal) return `Field mapping row ${index + 1}: it writes the title or description ${way}, which takes no condition. Open its settings to remove the condition, or map another field.`;
+          const problem = filterNodesProblem(nodes);
+          if (problem) return `Field mapping row ${index + 1}: the condition for ${way} ${problem}. Open its settings to fill it in or remove it.`;
+        }
+      }
+      return null;
     },
 
     /** Why the typed config slug would be refused; '' when it is blank (no slug) or valid. Shown under the input only. */
@@ -289,6 +323,14 @@ export function wizardSavePart(api: ApiClient) {
       if (filterProblem) {
         this.notify(filterProblem, 'error');
         this.wizardTab = 'filters';
+        return;
+      }
+
+      const conditionProblem = this.validateFieldConditions();
+      if (conditionProblem) {
+        this.notify(conditionProblem, 'error');
+        this.wizardTab = 'fields';
+        this.wizardMappingView = 'table';
         return;
       }
 

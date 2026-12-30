@@ -613,3 +613,178 @@ test('the wizard close expressions: Esc asks only when it can be cancelled, a cl
   await flush();
   assert.deepEqual([d.app.wizardOpen, d.app.tab], [false, 'connections']);
 });
+
+// --- Field mapping conditions (JFSHD-95) -----------------------------------------
+
+const leaf = (field: string, value = 'x', operator = 'CONTAINS') => ({ field, operator, value });
+const conditionRule = (condition: unknown, over: Record<string, unknown> = {}) => ({ ...savedRule(),
+  fieldMappings: [{ jiraField: 'summary', freshField: 'subject', direction: 'BIDIRECTIONAL' },
+    { jiraField: 'customfield_1', freshField: 'custom_fields.cf_x', direction: 'BIDIRECTIONAL', ...(condition === undefined ? {} : { condition }) }],
+  ...over });
+
+test('a field condition: opening, cancelling and saving the settings unchanged is no change; a saved edit is one', async () => {
+  const d = dashboard({ answer: false });
+  d.app.openWizardEdit(conditionRule({ jiraFilters: [leaf('labels'), { match: 'ANY', conditions: [leaf('status', '', 'IS_EMPTY')] }] }));
+  await flush();
+  const [, row] = d.app.wizardForm.fieldMappings;
+  const before = plain(row.condition);
+  d.app.openFieldSettings(row, 1);
+  d.app.saveFieldSettings();
+  assert.deepEqual(plain(d.app.wizardForm.fieldMappings[1].condition), before);
+  assert.equal(d.app.isWizardDirty(), false);
+
+  d.app.openFieldSettings(d.app.wizardForm.fieldMappings[1], 1);
+  d.app.addFilterNode('freshFilters', 'condition', [], d.app.newFilterCondition());
+  d.app.fieldSettingsModalOpen = false;
+  assert.equal(d.app.isWizardDirty(), false, 'Cancel discards the added condition');
+
+  // A side looked at and left empty is no change either.
+  d.app.openFieldSettings(d.app.wizardForm.fieldMappings[1], 1);
+  d.app.addFilterNode('freshFilters', 'condition', [], d.app.newFilterCondition());
+  d.app.removeFilterNode('freshFilters', 'condition', [0]);
+  d.app.saveFieldSettings();
+  assert.equal(d.app.isWizardDirty(), false);
+
+  d.app.openFieldSettings(d.app.wizardForm.fieldMappings[1], 1);
+  d.app.selectedFieldMapping.condition.jiraFilters[0].value = 'vip';
+  d.app.saveFieldSettings();
+  await d.app.requestCloseWizard();
+  assert.deepEqual(plain((d.asked[0] as { details: string[] }).details), ['Changed: Field mappings']);
+});
+
+test('saving the field settings cleans the condition and keeps the dialog open on an incomplete one', () => {
+  const d = dashboard();
+  d.app.openWizardEdit(conditionRule(undefined));
+  d.app.openFieldSettings(d.app.wizardForm.fieldMappings[1], 1);
+  d.app.addFilterNode('jiraFilters', 'condition', [], d.app.newFilterCondition());
+  d.app.addFilterNode('freshFilters', 'condition', [], { match: 'ANY', conditions: [] });
+  d.app.fieldSettingsModalOpen = true;
+  d.app.saveFieldSettings();
+  assert.equal(d.app.fieldSettingsModalOpen, true);
+  assert.equal(d.app.fieldConditionError, 'The condition for Jira → Freshworks has a condition without a field. Fill it in or remove it.');
+  assert.equal(d.app.wizardForm.fieldMappings[1].condition, undefined, 'nothing is written to the row');
+
+  Object.assign(d.app.selectedFieldMapping.condition.jiraFilters[0], { field: ' labels ', value: ' vip ' });
+  d.app.saveFieldSettings();
+  assert.equal(d.app.fieldConditionError, 'The condition for Freshworks → Jira has an empty group. Fill it in or remove it.');
+  d.app.removeFilterNode('freshFilters', 'condition', [0]);
+  d.app.addFilterNode('jiraFilters', 'condition', [], leaf('status', 'stale', 'IS_NOT_EMPTY'));
+  d.app.saveFieldSettings();
+  assert.equal(d.app.fieldSettingsModalOpen, false);
+  assert.deepEqual(plain(d.app.wizardForm.fieldMappings[1].condition), { jiraFilters: [leaf('labels', 'vip'), leaf('status', '', 'IS_NOT_EMPTY')] });
+
+  d.app.openFieldSettings(d.app.wizardForm.fieldMappings[1], 1);
+  assert.equal(d.app.fieldConditionError, '');
+  d.app.removeFilterNode('jiraFilters', 'condition', [1]);
+  d.app.removeFilterNode('jiraFilters', 'condition', [0]);
+  d.app.saveFieldSettings();
+  assert.equal('condition' in d.app.wizardForm.fieldMappings[1], false, 'no condition is left');
+});
+
+test('the condition section follows the directions of the row and the rule, and names a title or description row', () => {
+  const d = dashboard();
+  d.app.openWizardEdit(conditionRule(undefined));
+  const titles = (row: Record<string, unknown>, direction = 'BIDIRECTIONAL') => {
+    d.app.wizardForm.direction = direction;
+    d.app.openFieldSettings({ ...row }, 0);
+    return plain(d.app.fieldConditionBlocks.map((b: any) => [b.side, b.refused, b.title]));
+  };
+  const row = { jiraField: 'customfield_1', freshField: 'cf_x', direction: 'BIDIRECTIONAL' };
+  assert.deepEqual(titles(row), [['jiraFilters', false, 'Jira → Freshworks: only when the Jira issue matches'],
+    ['freshFilters', false, 'Freshworks → Jira: only when the ticket matches']]);
+  assert.deepEqual(titles(row, 'JIRA_TO_FRESH').map((b: unknown[]) => b[0]), ['jiraFilters']);
+  assert.deepEqual(titles({ ...row, direction: 'FRESH_TO_JIRA' }).map((b: unknown[]) => b[0]), ['freshFilters']);
+  assert.deepEqual(titles({ ...row, direction: 'FRESH_TO_JIRA' }, 'JIRA_TO_FRESH'), []);
+  const summary = { jiraField: 'summary', freshField: 'cf_x', direction: 'BIDIRECTIONAL' };
+  assert.deepEqual(titles(summary).map((b: unknown[]) => [b[0], b[1]]), [['jiraFilters', false], ['freshFilters', true]]);
+  assert.match(titles(summary)[1][2], /^Freshworks → Jira: this row writes the title or description, which takes no condition\.$/);
+  // A held condition it cannot take is listed whatever the rule syncs, so that it can be removed.
+  const held = { ...summary, condition: { freshFilters: [leaf('status')] } };
+  assert.deepEqual(titles(held, 'JIRA_TO_FRESH').map((b: unknown[]) => [b[0], b[1]]), [['jiraFilters', false], ['freshFilters', true]]);
+  d.app.removeFieldCondition('freshFilters');
+  assert.equal(d.app.selectedFieldMapping.condition.freshFilters, undefined);
+  // One it can take is still sent with the rule, so it stays in view after the rule's direction changed.
+  const unused = { ...row, condition: { freshFilters: [leaf('')] } };
+  assert.deepEqual(titles(unused, 'JIRA_TO_FRESH').map((b: unknown[]) => b[2]), ['Jira → Freshworks: only when the Jira issue matches',
+    'Freshworks → Jira: only when the ticket matches (not used now: the rule does not sync this way)']);
+  d.app.saveFieldSettings();
+  assert.equal(d.app.fieldConditionError, 'The condition for Freshworks → Jira has a condition without a field. Fill it in or remove it.');
+  d.app.removeFilterNode('freshFilters', 'condition', [0]);
+  assert.deepEqual(plain(d.app.fieldConditionBlocks.map((b: any) => b.side)), ['jiraFilters']);
+  assert.equal(d.app.fieldConditionText({ ...unused, condition: { freshFilters: [leaf('status')] } }), '', 'the badge shows only what applies');
+});
+
+test('wizardPayload leaves out a side the row does not sync; the form keeps it', () => {
+  const d = dashboard();
+  const condition = { jiraFilters: [leaf('labels', ' vip ')], freshFilters: [leaf('status', 'stale', 'IS_EMPTY')] };
+  d.app.openWizardEdit(conditionRule(condition));
+  const sent = () => plain(d.app.wizardPayload().fieldMappings[1]);
+  assert.deepEqual(sent().condition, { jiraFilters: [leaf('labels', 'vip')], freshFilters: [leaf('status', '', 'IS_EMPTY')] });
+  d.app.wizardForm.fieldMappings[1].direction = 'JIRA_TO_FRESH';
+  assert.deepEqual(sent().condition, { jiraFilters: [leaf('labels', 'vip')] });
+  d.app.wizardForm.fieldMappings[1].direction = 'FRESH_TO_JIRA';
+  assert.deepEqual(sent().condition, { freshFilters: [leaf('status', '', 'IS_EMPTY')] });
+  d.app.wizardForm.fieldMappings[1].condition = { jiraFilters: [leaf('labels')], freshFilters: [] };
+  assert.equal('condition' in sent(), false);
+  d.app.wizardForm.fieldMappings[1].direction = 'BIDIRECTIONAL';
+  assert.deepEqual(sent().condition, { jiraFilters: [leaf('labels')] }, 'switching the direction back brings it back');
+  assert.equal(d.app.validateFieldConditions(), null);
+});
+
+test('a condition on the title or description, or an incomplete one, stops the save and names the row', async () => {
+  const d = dashboard();
+  const saves = () => d.requests.filter(r => r.method === 'POST' && r.url === '/api/integrations');
+  const messages: string[] = [];
+  d.app.notify = (message: string) => messages.push(message);
+  d.app.openWizardEdit(conditionRule({ jiraFilters: [leaf('labels')] }));
+  d.app.wizardForm.fieldMappings[1].freshField = 'description';
+  d.app.wizardMappingView = 'diagram';
+  await d.app.saveWizardIntegration();
+  assert.deepEqual(saves(), []);
+  assert.deepEqual([d.app.wizardTab, d.app.wizardMappingView, d.app.wizardOpen], ['fields', 'table', true]);
+  assert.match(messages.at(-1)!, /^Field mapping row 2: it writes the title or description Jira → Freshworks, which takes no condition\./);
+
+  d.app.wizardForm.fieldMappings[1].freshField = 'cf_x';
+  d.app.wizardForm.fieldMappings[1].condition = { freshFilters: [{ match: 'ALL', conditions: [leaf('')] }] };
+  await d.app.saveWizardIntegration();
+  assert.deepEqual(saves(), []);
+  assert.match(messages.at(-1)!, /^Field mapping row 2: the condition for Freshworks → Jira has a condition without a field\./);
+
+  // A side the row does not sync is not sent, so it does not stop the save.
+  d.app.wizardForm.fieldMappings[1].direction = 'JIRA_TO_FRESH';
+  await d.app.saveWizardIntegration();
+  assert.equal(saves().length, 1);
+  assert.equal('condition' in saves()[0].body.fieldMappings[1], false);
+});
+
+test('moving a field row keeps all of its settings, and the badge text names each direction', async () => {
+  const d = dashboard({ answer: false });
+  d.app.openWizardEdit(conditionRule({ jiraFilters: [leaf('labels', 'vip')], freshFilters: [{ match: 'ANY', conditions: [leaf('status', '2', 'EQUALS'), leaf('priority', '', 'IS_EMPTY')] }] }));
+  await flush();
+  const rows = plain(d.app.wizardForm.fieldMappings);
+  assert.equal(d.app.fieldConditionText(d.app.wizardForm.fieldMappings[0]), '');
+  assert.equal(d.app.fieldConditionText(d.app.wizardForm.fieldMappings[1]),
+    'Jira → Freshservice: only when labels CONTAINS "vip"; Freshservice → Jira: only when (status EQUALS "2" OR priority IS_EMPTY)');
+
+  d.app.openFieldSettings(d.app.wizardForm.fieldMappings[1], 1);
+  d.app.moveFieldMappingRow(1, -1);
+  assert.equal(d.app.selectedFieldIndex, 0, 'the open settings stay with their row');
+  d.app.saveFieldSettings();
+  assert.deepEqual(plain(d.app.wizardForm.fieldMappings.map((r: any) => r.jiraField)), ['customfield_1', 'summary']);
+  assert.deepEqual(plain(d.app.wizardForm.fieldMappings[0].condition), rows[1].condition);
+  assert.equal(d.app.isWizardDirty(), true, 'the order is part of the rule');
+
+  d.app.moveFieldMappingRow(0, -1);
+  d.app.moveFieldMappingRow(1, 1);
+  assert.equal(d.app.wizardForm.fieldMappings.length, 2, 'nothing moves past an end');
+  d.app.moveFieldMappingRow(0, 1);
+  assert.equal(d.app.isWizardDirty(), false);
+});
+
+test('markup: each field row has its number, move buttons and the condition badge; the dialog shows why it stays open', () => {
+  assert.match(html, /:aria-label="'Move field mapping row ' \+ \(idx \+ 1\) \+ ' up'"/);
+  assert.match(html, /:aria-label="'Move field mapping row ' \+ \(idx \+ 1\) \+ ' down'"/);
+  assert.match(html, /:disabled="idx === wizardForm\.fieldMappings\.length - 1"/);
+  assert.match(html, /:aria-label="'Conditional: ' \+ fieldConditionText\(row\)"/);
+  assert.match(html, /<p x-show="fieldConditionError" x-cloak role="alert"[^>]*x-text="fieldConditionError">/);
+});

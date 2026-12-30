@@ -168,6 +168,27 @@ Then the `no_echo` step waits for two polling cycles of the rule that start afte
 
 Each running check waits for two polling cycles, so allow time: with a 30-second polling interval and all eight types mapped, run with `--timeout 1800`. Cleanup is unchanged: the values stay on the fixture records, which are deleted unless the run keeps them.
 
+### Conditional mapping row (JFSHD-95)
+
+`fresh_condition_switch_to_jira` runs after the typed field checks. It is optional in the same way: without a suitable row it is `skipped` with the reason. It checks a field mapping row with a condition on the ticket ([Project Pitfalls §57](project-pitfalls.md)). The typed checks leave such a row out. The runner writes a first text while the condition is not met, and Jira must not change. It then changes only the condition field, and Jira must get the first text. It writes a second text while the condition is not met, and Jira must keep the first one. It meets the condition again, and Jira must get the second text. Each step is a manual sync from Freshworks. The `no_echo` step of the typed checks follows.
+
+The sandbox needs one row like this. It needs no custom ticket field on Freshservice.
+
+```json
+{
+  "jiraField": "customfield_10555",
+  "freshField": "resolution_notes",
+  "direction": "FRESH_TO_JIRA",
+  "condition": {
+    "freshFilters": [{ "field": "urgency", "operator": "EQUALS", "value": "3" }]
+  }
+}
+```
+
+The Jira field must be a short text or paragraph custom field on the edit screen of the test issue. If Freshworks returns the notes as HTML, use a paragraph field, because a short text field gets the tags.
+
+The source is a custom field or `resolution_notes`. The condition must be one `EQUALS` or `NOT_EQUALS` condition with a value. It reads another custom field, `urgency` or `impact` (value `1`, `2` or `3`). A custom field here must be a single-line text field, not a dropdown, because the runner writes its own texts. The row needs **Sync on update** on, no value mapping and no empty fallback. No other row may write the Jira field. No trigger filter for **All items** or **Synced items** may name one of the three fields. The rule must not be `JIRA_TO_FRESH` or `JIRA_WINS`.
+
 ## Test accounts for comments
 
 Create two separate test authors on the same tenants as the rule. Keep the bots' `serviceAccountId` and `serviceAgentId` on the rule's connections so the Hub can identify and filter its own copies.

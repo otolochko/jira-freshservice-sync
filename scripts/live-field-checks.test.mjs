@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { customFieldChecks, customFieldQuiet, customFieldScenarios, fieldScenario, pollCycleSince, runFieldScenario, UnsupportedFieldCheck } from './live-field-checks.mjs';
+import { conditionCheck, conditionScenario, customFieldChecks, customFieldQuiet, customFieldScenarios, fieldScenario, pollCycleSince, runConditionScenario, runFieldScenario, UnsupportedFieldCheck } from './live-field-checks.mjs';
 
 const rule = { direction: 'BIDIRECTIONAL', conflictResolution: 'LAST_WINS', fieldMappings: [], statusMappings: [
   { jiraStatus: 'Open', freshStatus: '2' }, { jiraStatus: 'Pending', freshStatus: '3' },
@@ -275,4 +275,164 @@ test('customFieldQuiet waits for two cycles and an idle pair, then names the run
   // A Jira -> Freshworks write counts from the first test write; a Freshworks -> Jira write only after the last manual sync.
   assert.deepEqual(result.echoes, ['late-jira', 'echo', 'early-echo']);
   assert.deepEqual(result.runs[1], { jobId: 'echo', type: 'POLL_SYNC', direction: 'JIRA_TO_FRESH', finishedAt: '2026-12-04 10:00:30', updatedFields: ['customFields'] });
+});
+
+// Field mapping row with a condition (JFSHD-95).
+const textMeta = { customfield_20: { schema: { type: 'string', custom: 'com.atlassian.jira.plugin.system.customfieldtypes:textfield' } },
+  customfield_3: editmeta.customfield_3, customfield_4: editmeta.customfield_4 };
+const classifyStandard = field => ['urgency', 'impact', 'resolution_notes'].includes(field) ? { kind: 'standard', key: field } : classifyFreshField(field);
+const switchNode = { field: 'custom_fields.cf_switch', operator: 'EQUALS', value: 'yes' };
+const switchRow = { jiraField: 'fields.customfield_20', freshField: 'cf_source', direction: 'BIDIRECTIONAL', condition: { freshFilters: [switchNode] } };
+const urgencyNode = { field: 'urgency', operator: 'EQUALS', value: '3' };
+const notesRow = { jiraField: 'customfield_20', freshField: 'resolution_notes', direction: 'FRESH_TO_JIRA', condition: { freshFilters: [urgencyNode] } };
+const switchRule = (row = {}, rest = {}) => ({ direction: 'BIDIRECTIONAL', conflictResolution: 'LAST_WINS', fieldMappings: [{ ...switchRow, ...row }], ...rest });
+const switchScenario = (rule, meta = textMeta) => conditionScenario(rule, meta, { prefix, classifyFreshField: classifyStandard });
+
+test('the condition scenario takes a runnable row and builds its values, writes and reads', () => {
+  const scenario = switchScenario(switchRule());
+  assert.equal(scenario.reason, undefined);
+  assert.equal(scenario.check, conditionCheck);
+  assert.equal(scenario.check, 'fresh_condition_switch_to_jira');
+  assert.deepEqual(scenario.values, { met: 'yes', unmet: `${prefix}-other` });
+  assert.deepEqual(scenario.sources, [`${prefix} condition first`, `${prefix} condition second`]);
+  assert.deepEqual(scenario.freshUpdate({ condition: 'yes', source: 'a' }), { customFields: { cf_switch: 'yes', cf_source: 'a' } });
+  assert.deepEqual(scenario.freshUpdate({ condition: 'yes' }), { customFields: { cf_switch: 'yes' } });
+  assert.equal(scenario.readCondition({ custom_fields: { cf_switch: 'yes' } }), 'yes');
+  assert.equal(scenario.readFresh({ custom_fields: { cf_source: 'a ' } }), 'a');
+  assert.equal(scenario.readJira({ customfield_20: 'a' }), 'a');
+  assert.deepEqual(scenario.echoFields, { jira: ['customfield_20'], fresh: ['customFields'] });
+  assert.deepEqual(switchScenario(switchRule({ direction: 'FRESH_TO_JIRA' })).echoFields.fresh, []);
+  assert.deepEqual(switchScenario(switchRule({ condition: { freshFilters: [{ ...switchNode, operator: 'NOT_EQUALS', value: 'no' }] } })).values,
+    { met: `${prefix}-other`, unmet: 'no' });
+  const paragraph = switchScenario(switchRule({ jiraField: 'customfield_3' }));
+  assert.equal(paragraph.readJira({ customfield_3: { type: 'doc', content: [{ type: 'paragraph', content: [{ type: 'text', text: 'a' }] }] } }), 'a');
+  // The first runnable row wins over an earlier one that cannot run.
+  const second = switchScenario({ ...switchRule(), fieldMappings: [{ ...switchRow, jiraField: 'customfield_4' }, switchRow] });
+  assert.equal(second.jiraField, 'customfield_20');
+});
+
+test('the condition scenario writes urgency and impact as numbers and reads resolution notes without tags', () => {
+  const scenario = switchScenario(switchRule(notesRow));
+  assert.equal(scenario.reason, undefined);
+  assert.deepEqual(scenario.values, { met: 3, unmet: 1 });
+  assert.deepEqual(scenario.freshUpdate({ condition: 1, source: 'a' }), { urgency: 1, resolution_notes: 'a' });
+  assert.deepEqual(scenario.freshUpdate({ condition: 3 }), { urgency: 3 });
+  assert.equal(scenario.readCondition({ urgency: 3 }), '3');
+  assert.equal(scenario.readFresh({ resolution_notes: '<div>one&nbsp;two</div><p><b>three</b><br>four</p>' }), 'one two\nthree\nfour');
+  assert.equal(scenario.readFresh({ resolution_notes: 'plain' }), 'plain');
+  assert.equal(scenario.readFresh({ resolution_notes: null }), '');
+  assert.deepEqual(scenario.echoFields, { jira: ['customfield_20'], fresh: [] });
+  assert.deepEqual(switchScenario(switchRule({ ...notesRow, direction: 'BIDIRECTIONAL' })).echoFields.fresh, ['resolution_notes']);
+  const values = node => switchScenario(switchRule({ ...notesRow, condition: { freshFilters: [{ ...urgencyNode, ...node }] } })).values;
+  assert.deepEqual(values({ field: 'impact', value: '1' }), { met: 1, unmet: 2 });
+  assert.deepEqual(values({ operator: 'NOT_EQUALS', value: '2' }), { met: 1, unmet: 2 });
+  // The two kinds of field also mix in one update.
+  assert.deepEqual(switchScenario(switchRule({ condition: { freshFilters: [urgencyNode] } })).freshUpdate({ condition: 3, source: 'a' }),
+    { urgency: 3, customFields: { cf_source: 'a' } });
+});
+
+test('the condition scenario names why a row cannot run', () => {
+  const reason = (row, rest, meta) => switchScenario(switchRule(row, rest), meta).reason;
+  const node = change => ({ condition: { freshFilters: [{ ...switchNode, ...change }] } });
+  assert.match(reason({}, { direction: 'JIRA_TO_FRESH' }), /direction or conflict/);
+  assert.match(reason({}, { conflictResolution: 'JIRA_WINS' }), /direction or conflict/);
+  assert.match(reason({}, {}, {}), /metadata/);
+  assert.match(reason({ condition: undefined }), /No Freshworks -> Jira mapping row with a condition/);
+  assert.match(reason({ condition: { jiraFilters: [switchNode] } }), /No Freshworks -> Jira mapping row/);
+  assert.match(reason({ direction: 'JIRA_TO_FRESH' }), /No Freshworks -> Jira mapping row/);
+  assert.match(reason({ syncOnUpdate: false }), /customfield_20: The row does not sync on update/);
+  for (const change of [{ condition: { freshFilters: [switchNode, switchNode] } }, { condition: { freshFilters: [{ match: 'ALL', conditions: [switchNode] }] } },
+    node({ operator: 'CONTAINS' }), node({ operator: undefined }), node({ value: ' ' })]) {
+    assert.match(reason(change), /not a single EQUALS or NOT_EQUALS/);
+  }
+  for (const freshField of ['tags', 'subject', 'description', 'urgency']) assert.match(reason({ freshField }), /source is not a custom field/);
+  for (const field of ['tags', 'subject', 'resolution_notes', 'cf_source']) assert.match(reason(node({ field })), /another custom field, urgency or impact/);
+  for (const value of ['0', '4', 'High']) assert.match(reason(node({ field: 'urgency', value })), /not 1, 2 or 3/);
+  for (const jiraField of ['summary', 'customfield_4', 'customfield_21']) assert.match(reason({ jiraField }), /not a text custom field/);
+  assert.match(reason({}, { jiraCustomFieldForTicketId: 'customfield_20' }), /not a text custom field/);
+  assert.match(reason({ valueMapping: [{ from: 'a', to: 'b' }] }), /Value mappings/);
+  assert.match(reason({ emptyFallback: 'x' }), /empty fallbacks/);
+  assert.match(reason({}, { fieldMappings: [switchRow, { jiraField: 'customfield_20', freshField: 'cf_b' }] }), /More than one mapping/);
+  assert.equal(reason({}, { fieldMappings: [switchRow, { jiraField: 'customfield_20', freshField: 'cf_b', direction: 'JIRA_TO_FRESH' }] }), undefined);
+  for (const triggerFilters of [{ freshFilters: { synced: [{ field: 'cf_switch', operator: 'EQUALS', value: 'x' }] } },
+    { freshFilters: [{ field: 'custom_fields.cf_source', operator: 'IS_NOT_EMPTY', value: '' }] },
+    { jiraFilters: { all: [{ field: 'customfield_20', operator: 'IS_NOT_EMPTY', value: '' }] } }]) {
+    assert.match(reason({}, { triggerFilters }), /trigger filter/);
+  }
+  assert.match(reason(notesRow, { triggerFilters: { freshFilters: [{ field: 'urgency', operator: 'EQUALS', value: '3' }] } }), /trigger filter/);
+});
+
+test('typed custom field scenarios leave a row with a Freshworks condition to the condition check', () => {
+  const typed = rule => customFieldScenarios(rule, textMeta, { prefix, now, classifyFreshField: classifyStandard });
+  const [paragraph] = typed(switchRule({ ...notesRow, jiraField: 'customfield_3' }));
+  assert.equal(paragraph.type, 'textarea');
+  assert.match(paragraph.reason, /fresh_condition_switch_to_jira/);
+  const [jiraOnly] = typed(switchRule({ jiraField: 'customfield_3', condition: { jiraFilters: [switchNode], freshFilters: [] } }));
+  assert.equal(jiraOnly.reason, undefined);
+  const several = typed({ ...switchRule(), fieldMappings: [{ ...switchRow, jiraField: 'customfield_3' }, { jiraField: 'customfield_3', freshField: 'cf_b' }] });
+  assert.deepEqual(several.map(entry => entry.reason), ['More than one mapping writes this Jira field', 'More than one mapping writes this Jira field']);
+});
+
+/** A pair synced by a fake Hub; `fault` breaks one part of the condition behaviour. */
+async function runSwitch({ row = {}, fault, write: beforeWrite = () => {}, checkAbort } = {}) {
+  const scenario = switchScenario(switchRule(row));
+  const { freshField, condition: { freshFilters: [node] } } = { ...switchRow, ...row };
+  const ticket = { custom_fields: {} }, fields = { customfield_20: null };
+  const stored = name => name.startsWith('cf_') || name.startsWith('custom_fields.') ? ticket.custom_fields[name.replace('custom_fields.', '')] : ticket[name];
+  const writes = [], steps = [];
+  let seenSource;
+  const failures = await runConditionScenario({ scenario, checkAbort,
+    readCondition: async () => scenario.readCondition(ticket), readSource: async () => scenario.readFresh(ticket), readTarget: async () => scenario.readJira(fields),
+    write: async changes => {
+      beforeWrite(changes); writes.push(changes);
+      const { customFields, ...top } = scenario.freshUpdate(changes);
+      Object.assign(ticket, top); Object.assign(ticket.custom_fields, customFields);
+    },
+    sync: async () => {
+      const source = stored(freshField);
+      const met = fault === 'ignoresCondition' || String(stored(node.field)) === node.value;
+      if (met && !(fault === 'sendsOnlySourceChanges' && source === seenSource)) fields.customfield_20 = source;
+      if (!met && fault === 'clearsWhenUnmet') fields.customfield_20 = null;
+      seenSource = source;
+    },
+    waitSource: async (value, read) => assert.equal(String(await read()), String(value)),
+    waitMapped: async (value, target, readSource, readTarget) => {
+      assert.equal(await readSource(), value);
+      if (await readTarget() !== target) throw Object.assign(new Error('not observed'), { code: 'MAPPING_VALUE_NOT_OBSERVED' });
+    },
+    record: step => { if (!steps.includes(step)) steps.push(step); } });
+  return { failures, steps, writes, fields, ticket };
+}
+
+test('the condition switch passes against a pair that behaves and changes only the condition at a switch', async () => {
+  for (const [row, met, unmet] of [[{}, 'yes', `${prefix}-other`], [notesRow, 3, 1]]) {
+    const { failures, steps, writes, fields } = await runSwitch({ row });
+    assert.deepEqual(failures, []);
+    assert.deepEqual(steps.map(step => [step.phase, step.status]),
+      [['unmet', 'passed'], ['switch_on', 'passed'], ['unmet_again', 'passed'], ['switch_on_again', 'passed']]);
+    assert.deepEqual(writes, [{ condition: unmet, source: `${prefix} condition first` }, { condition: met },
+      { condition: unmet, source: `${prefix} condition second` }, { condition: met }]);
+    assert.equal(fields.customfield_20, `${prefix} condition second`);
+  }
+  assert.equal((await runSwitch({ row: notesRow })).ticket.urgency, 3);
+});
+
+test('the condition switch fails on each way of getting the condition wrong and stops there', async () => {
+  for (const [fault, phase, reason, count] of [
+    ['ignoresCondition', 'unmet', 'JIRA_CHANGED_WHILE_UNMET', 1],
+    ['sendsOnlySourceChanges', 'switch_on', 'MAPPING_VALUE_NOT_OBSERVED', 2],
+    ['clearsWhenUnmet', 'unmet_again', 'JIRA_CHANGED_WHILE_UNMET', 3]
+  ]) {
+    const { failures, steps } = await runSwitch({ fault });
+    assert.deepEqual(failures.map(step => [step.phase, step.status, step.reason]), [[phase, 'failed', reason]], fault);
+    assert.equal(steps.length, count, fault);
+  }
+});
+
+test('the condition switch reports an unsupported write and stops before a write after cancellation', async () => {
+  const unsupported = await runSwitch({ write: () => { throw new UnsupportedFieldCheck('No such field'); } });
+  assert.deepEqual(unsupported.failures.map(step => [step.status, step.reason]), [['unsupported', 'No such field']]);
+  let cancelled = false, attempts = 0;
+  await assert.rejects(runSwitch({ write: () => { attempts++; cancelled = true; }, checkAbort: () => { if (cancelled) throw new Error('Interrupted'); } }), /Interrupted/);
+  assert.equal(attempts, 1);
 });

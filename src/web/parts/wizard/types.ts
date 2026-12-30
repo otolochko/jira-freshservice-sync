@@ -94,6 +94,8 @@ export interface FieldRow {
   syncOnCreate?: boolean;
   syncOnUpdate?: boolean;
   valueMapping?: ValueMappingRow[];
+  /** When the row applies (the server's FieldMappingCondition, with the nodes as the editor holds them). */
+  condition?: FieldRowCondition;
   [key: string]: unknown;
 }
 
@@ -111,6 +113,10 @@ export interface FilterGroup {
 export type FilterNode = FilterCondition | FilterGroup;
 export type FilterSide = 'jiraFilters' | 'freshFilters';
 export type FilterScopeName = 'all' | 'newItems' | 'synced';
+/** A node list the tree editor works on: a trigger filter scope, or one side of the open field mapping's condition. */
+export type FilterListName = FilterScopeName | 'condition';
+/** Per side, the conditions on the record the value of a field mapping comes from. */
+export type FieldRowCondition = Partial<Record<FilterSide, FilterNode[]>>;
 export type EditorFilterScope = Record<FilterScopeName, FilterNode[]>;
 export type EditorTriggerFilters = Record<FilterSide, EditorFilterScope>;
 

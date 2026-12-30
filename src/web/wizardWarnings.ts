@@ -17,8 +17,11 @@
 //   Freshworks connection, UTC without one;
 // - the labels <-> tags filter: isLabelTagMapping (src/services/sync/labelTagMerge.ts), the only mappings it applies to;
 // - the product of a field: classifyFreshField (src/services/sync/fieldMapping.ts) sends a standard name top-level whatever
-//   the product, and the provider refuses one its product lacks (Project Pitfalls §43).
-import { classifyFreshField, freshTargetField } from '../services/sync/fieldMapping.js';
+//   the product, and the provider refuses one its product lacks (Project Pitfalls §43);
+// - field rows with a condition: possibleWriters (fieldMapping.ts) names the rows that can write one field; a row whose
+//   condition a record does not meet writes nothing and still owns its field (ruleForRecord in mappingCondition.ts).
+import { classifyFreshField, freshTargetField, jiraTargetField, mappingCondition, possibleWriters, type MappingDirection } from '../services/sync/fieldMapping.js';
+import type { FieldMapping, FieldMappingCondition } from '../types/index.js';
 import { FRESHDESK_ONLY_FIELD_IDS, FRESHSERVICE_ONLY_FIELD_IDS } from './parts/wizard/catalogues.js';
 import type { JiraCreateMetaFieldInfo } from './dto.js';
 
@@ -71,7 +74,9 @@ export interface WarningRule {
   priorityMappings?: Array<{ jiraPriority?: string; freshPriority?: unknown; direction?: string }>;
   freshResolveFields?: Array<{ field?: string; value?: string }>;
   fieldMappings?: Array<{ jiraField?: string; freshField?: string; direction?: string; syncOnCreate?: boolean; syncOnUpdate?: boolean;
-    defaultValueOnCreate?: unknown; emptyFallback?: unknown; valueMapping?: Array<{ from?: unknown; to?: unknown }> }>;
+    defaultValueOnCreate?: unknown; emptyFallback?: unknown; valueMapping?: Array<{ from?: unknown; to?: unknown }>;
+    /** The form's condition or the payload's: only whether a side has nodes is read. */
+    condition?: Partial<Record<keyof FieldMappingCondition, unknown[]>> }>;
   userSync?: { userMappings?: unknown[]; fallbackJiraAccountId?: unknown; [key: string]: unknown };
   /** The form's filter (mode '' is Off) or the payload's (null is Off). */
   labelTagFilter?: { mode?: string; patterns?: unknown[] } | null;
@@ -150,6 +155,24 @@ function keyMissingOnProduct(field: string | undefined, platform: string): strin
 }
 
 type WarningFieldMapping = NonNullable<WarningRule['fieldMappings']>[number];
+
+/** `possibleWriters` on the rows of the form: those into one field that can write it, in list order. */
+const writersOf = (mappings: WarningFieldMapping[], direction: MappingDirection, isCreate: boolean, predicate: (m: WarningFieldMapping) => boolean): WarningFieldMapping[] =>
+  possibleWriters(mappings as unknown as FieldMapping[], direction, isCreate, predicate as unknown as (m: FieldMapping) => boolean) as unknown as WarningFieldMapping[];
+/** True when a row has a condition in a direction. */
+const conditional = (mapping: WarningFieldMapping, direction: MappingDirection): boolean => mappingCondition(mapping as unknown as FieldMapping, direction).length > 0;
+/** `row 2` or `rows 1 and 3`, by their positions in the form. */
+const rowNames = (mappings: WarningFieldMapping[], rows: WarningFieldMapping[]): string => {
+  const numbers = rows.map(row => mappings.indexOf(row) + 1).sort((a, b) => a - b);
+  return numbers.length === 1 ? `row ${numbers[0]}` : `rows ${numbers.slice(0, -1).join(', ')} and ${numbers[numbers.length - 1]}`;
+};
+
+/** The fields a row can take from the status and priority matrices and the assignee settings: their names on both sides and what a row replaces. */
+const MATRIX_FIELDS = [
+  { fresh: 'standard.status', jira: 'status', name: 'status', offToFresh: 'the Status matrix is not used', offToJira: 'the Status matrix is not used' },
+  { fresh: 'standard.priority', jira: 'priority', name: 'priority', offToFresh: 'the Priority matrix is not used', offToJira: 'the Priority matrix is not used' },
+  { fresh: 'standard.responder_id', jira: 'assignee', name: 'responder', offToFresh: 'the user mappings and e-mail matching are not used', offToJira: 'the user mappings are not used' }
+] as const;
 
 /** Whether a mapping ever runs: on for create or update, and not against the rule direction. */
 const runs = (m: WarningFieldMapping, direction: string | undefined): boolean => (m.syncOnCreate !== false || m.syncOnUpdate !== false)
@@ -286,11 +309,23 @@ export function collectWizardWarnings(rule: WarningRule, jiraFields: WarningJira
       const assigneeOwned = fieldMappings.some(m => jiraTarget(m.jiraField) === 'assignee'
         && (m.direction !== 'JIRA_TO_FRESH' || freshStandard(m.freshField) === 'responder_id'));
       if (!assigneeOwned && ((rule.userSync?.userMappings || []).length > 0 || !blank(rule.userSync?.fallbackJiraAccountId))) filled.add('assignee');
-      for (const mapping of fieldMappings) {
-        if (mapping.direction !== 'JIRA_TO_FRESH' && mapping.syncOnCreate !== false) filled.add(jiraTarget(mapping.jiraField));
+      /** The rows that fill a Jira field on create, when each of them has a condition. */
+      const onlyWithCondition = new Map<string, WarningFieldMapping[]>();
+      for (const target of new Set(fieldMappings.map(mapping => jiraTarget(mapping.jiraField)))) {
+        const writers = writersOf(fieldMappings, 'FRESH_TO_JIRA', true, m => jiraTarget(m.jiraField) === target);
+        if (writers.length === 0) continue;
+        if (writers.every(m => conditional(m, 'FRESH_TO_JIRA'))) onlyWithCondition.set(target, writers);
+        else filled.add(target);
       }
       for (const field of createMeta) {
         if (!field.required || field.hasDefaultValue || filled.has(field.fieldId)) continue;
+        const writers = onlyWithCondition.get(field.fieldId);
+        if (writers) {
+          const rows = rowNames(fieldMappings, writers);
+          warnings.push({ stage: 'fields', check: 'requiredFields', subject: `${field.name} (${field.fieldId})`, summary: 'Required by Jira, but filled only when a condition is met', focusId: `wizard-field-row-${fieldMappings.indexOf(writers[0])}`,
+            message: `Jira requires "${field.name}" (${field.fieldId}) to create ${rule.jiraIssueType ? 'a ' + rule.jiraIssueType : 'an issue'}, but it stays empty for a ticket that does not meet the condition of ${rows}, so that create fails. Add a row without a condition after ${writers.length === 1 ? 'it' : 'them'} for this field, or remove the condition.` });
+          continue;
+        }
         if (field.fieldId === 'parent') {
           warnings.push({ stage: 'fields', check: 'requiredFields', subject: `Issue type ${rule.jiraIssueType || ''}`.trim(), summary: 'Jira requires a parent, so every create from Freshworks fails', focusId: FIELD_GROUP_ID,
             message: `Jira requires a parent to create ${rule.jiraIssueType ? 'a ' + rule.jiraIssueType : 'an issue'}, a sub-task type, but an issue created from Freshworks never has one, so every Freshworks → Jira create fails. Choose an issue type that is not a sub-task.` });
@@ -314,14 +349,19 @@ export function collectWizardWarnings(rule: WarningRule, jiraFields: WarningJira
     direction, -1, 'priority', 'priorities'));
 
   // c2. Field mapping rows an earlier row into the same Freshworks field shadows: the first active one gives the value, its change
-  // detection and its files (mapCustomFieldsJiraToFresh, findPreferredFieldMapping), on create and on update separately.
+  // detection and its files (mapCustomFieldsJiraToFresh, findPreferredFieldMapping), on create and on update separately. A row
+  // with a condition shadows none: the rows behind it write for the records that do not meet it (possibleWriters).
   if (direction !== 'FRESH_TO_JIRA') {
     const writes = (m: WarningFieldMapping, event: 'syncOnCreate' | 'syncOnUpdate'): boolean =>
       !blank(m.jiraField) && !blank(m.freshField) && m.direction !== 'FRESH_TO_JIRA' && m[event] !== false;
     for (const [index, mapping] of fieldMappings.entries()) {
-      const events = (['syncOnCreate', 'syncOnUpdate'] as const).filter(event => writes(mapping, event)).map(event => ({ event,
-        owner: fieldMappings.findIndex(m => writes(m, event) && freshTargetField(String(m.freshField)) === freshTargetField(String(mapping.freshField))) }));
-      const shadowed = events.filter(({ owner }) => owner < index);
+      const target = freshTargetField(String(mapping.freshField));
+      const events = (['syncOnCreate', 'syncOnUpdate'] as const).filter(event => writes(mapping, event)).map(event => {
+        const writers = writersOf(fieldMappings, 'JIRA_TO_FRESH', event === 'syncOnCreate', m => writes(m, event) && freshTargetField(String(m.freshField)) === target);
+        // A row left out stands behind the last writer, which has no condition.
+        return { event, owner: writers.includes(mapping) ? index : fieldMappings.indexOf(writers[writers.length - 1]), afterCondition: writers.length > 1 };
+      });
+      const shadowed = events.filter(({ owner }) => owner !== index);
       if (shadowed.length === 0) continue;
       const when = shadowed.length === events.length ? '' : shadowed[0].event === 'syncOnCreate' ? ' when a ticket is created' : ' on updates';
       const owners = [...new Set(shadowed.map(({ owner }) => owner))].map(owner => `row ${owner + 1} (${mappingRow(fieldMappings[owner], owner).subject})`).join(' and ');
@@ -335,7 +375,30 @@ export function collectWizardWarnings(rule: WarningRule, jiraFields: WarningJira
         : mapping.direction === 'JIRA_TO_FRESH' ? `If you do not need it, turn off its ${switches} rather than remove a row: without a row, Freshworks can start to write its Jira field.${resend}`
           : 'It still runs Freshworks → Jira, so it can stay as it is. Changing its direction makes the next sync send the values of linked pairs again, both ways, also over an agent\'s edit.';
       warnings.push({ ...at, check: 'form', summary: `Not used Jira → Freshworks${when}: an earlier row fills the field`,
-        message: `Field mapping row ${index + 1} (${at.subject}) is not used Jira → Freshworks${when}: ${owners} already fills ${String(mapping.freshField).trim()}, and the first row wins. ${advice}` });
+        message: `Field mapping row ${index + 1} (${at.subject}) is not used Jira → Freshworks${when}: ${owners} already fills ${String(mapping.freshField).trim()}, and ${shadowed.some(({ afterCondition }) => afterCondition) ? 'no row behind one without a condition is used' : 'the first row wins'}. ${advice}` });
+    }
+  }
+
+  // c3. A row with a condition into a field of the matrices or the assignee settings keeps them off (ruleForRecord: an unmet row
+  // still owns its field), so without a row that always writes it the field is left as it is when no condition is met.
+  for (const way of ['JIRA_TO_FRESH', 'FRESH_TO_JIRA'] as const) {
+    if (direction === (way === 'JIRA_TO_FRESH' ? 'FRESH_TO_JIRA' : 'JIRA_TO_FRESH')) continue;
+    for (const field of MATRIX_FIELDS) {
+      const into = (m: WarningFieldMapping): boolean => !blank(m.jiraField) && !blank(m.freshField) && (way === 'JIRA_TO_FRESH'
+        ? freshTargetField(String(m.freshField).trim()) === field.fresh : jiraTargetField(String(m.jiraField).trim()) === field.jira);
+      const events = [true, false].map(isCreate => {
+        const writers = writersOf(fieldMappings, way, isCreate, into);
+        return { isCreate, writers: writers.length && writers.every(m => conditional(m, way)) ? writers : [] };
+      }).filter(({ writers }) => writers.length > 0);
+      if (events.length === 0) continue;
+      const writers = fieldMappings.filter(m => events.some(event => event.writers.includes(m)));
+      const one = writers.length === 1;
+      const name = way === 'JIRA_TO_FRESH' ? field.name : field.jira;
+      const side = way === 'JIRA_TO_FRESH' ? 'Freshworks' : 'Jira';
+      const when = events.length === 2 ? '' : events[0].isCreate ? ' on create' : ' on updates';
+      const rows = rowNames(fieldMappings, writers);
+      warnings.push({ ...mappingRow(writers[0], fieldMappings.indexOf(writers[0])), check: 'form', summary: `The ${side} ${name} is not written when the condition is not met`,
+        message: `Field mapping ${rows} ${one ? 'has a condition and owns' : 'have conditions and own'} the ${side} ${name}${when}: when ${one ? 'the condition is not met' : 'none of the conditions is met'}, the ${name} is not written, and ${way === 'JIRA_TO_FRESH' ? field.offToFresh : field.offToJira} for it.` });
     }
   }
 

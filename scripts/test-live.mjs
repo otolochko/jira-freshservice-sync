@@ -7,7 +7,7 @@ import { createRequire } from 'node:module';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { customFieldChecks, customFieldQuiet, customFieldScenarios, customFieldTypes, fieldScenario, runFieldScenario, UnsupportedFieldCheck } from './live-field-checks.mjs';
+import { conditionCheck, conditionScenario, customFieldChecks, customFieldQuiet, customFieldScenarios, customFieldTypes, fieldScenario, runConditionScenario, runFieldScenario, UnsupportedFieldCheck } from './live-field-checks.mjs';
 import { CommentCheckError, runCommentScenario, verifyCommentAuthors } from './live-comment-checks.mjs';
 import { deleteScenarioLinks, imageNextToTextCheck, imageNextToTextScenario, mediaChecks, mediaScenarioRunner, mediaStagingAllowed, pairJobs } from './live-media-checks.mjs';
 import { loadSandboxProfile, assertSandboxTargets, acquireSandboxLock, validateFreshPlatform } from './live-test-profile.mjs';
@@ -52,8 +52,9 @@ if (media) {
   keep = true;
   checks.splice(checks.indexOf('jira_priority_to_fresh'), 0, ...mediaChecks.map(spec => spec.name));
 }
-// Optional typed custom field checks (JFSHD-106): skipped without a suitable mapping, never required.
-checks.splice(checks.indexOf('jira_priority_to_fresh'), 0, ...customFieldChecks);
+// Optional typed custom field checks (JFSHD-106) and conditional row check (JFSHD-95): skipped without a suitable mapping, never required.
+const optionalFieldChecks = [...customFieldChecks, conditionCheck];
+checks.splice(checks.indexOf('jira_priority_to_fresh'), 0, ...optionalFieldChecks);
 if ((resyncWholeRule || editNextToImage) && !imageNextToText) throw new Error('--resync-whole-rule and --edit-next-to-image require --image-next-to-text');
 if (imageNextToText) {
   if (!sandbox) throw new Error('--image-next-to-text requires --sandbox');
@@ -606,6 +607,39 @@ try {
       return { steps };
     });
   }
+  // Conditional field mapping row (JFSHD-95): optional like the typed checks, and before the status checks for the same reason.
+  await runCheck(conditionCheck, async () => {
+    needPair();
+    if (deadline - Date.now() < (3 * (Number(rule.pollingIntervalSeconds) || 120) + 120) * 1000) skip('Not enough time left before the required checks; raise --timeout');
+    const scenario = conditionScenario(rule, await jira.getEditMeta(jiraKey), { prefix, classifyFreshField });
+    if (scenario.reason) skip(scenario.reason);
+    const steps = [];
+    report.checks[conditionCheck] = { status: 'running', steps }; persist();
+    const since = Date.now();
+    const readTicket = () => fresh.getTicket(freshId);
+    const readSource = async () => scenario.readFresh(await readTicket());
+    const readTarget = async () => scenario.readJira((await jira.getIssue(jiraKey)).fields);
+    const failures = await runConditionScenario({ scenario, readSource, readTarget, checkAbort, waitSource, waitMapped,
+      readCondition: async () => scenario.readCondition(await readTicket()),
+      write: async changes => { checkAbort(); await fresh.updateTicket(freshId, scenario.freshUpdate(changes)); },
+      sync: () => manual({ freshTicketId: freshId }),
+      record: step => { if (!steps.includes(step)) steps.push(step); persist(); } });
+    if (failures.length) throw Object.assign(new Error('The condition switch could not be verified'), { code: 'MAPPING_CHECK_INCOMPLETE' });
+    const notChecked = manualOnly ? 'Polling disabled with --manual-only'
+      : (await api('GET', '/settings/maintenance')).paused ? 'Maintenance pause holds polling'
+        : !isWithinSchedule(rule, new Date()).allowed ? 'Rule is outside its operating schedule' : undefined;
+    if (notChecked) { steps.push({ step: 'no_echo', status: 'not_checked', reason: notChecked }); return { steps }; }
+    const quiet = await customFieldQuiet({ api, integrationId, pair: { jiraKey, freshId, integrationId },
+      directions: rule.direction === 'BIDIRECTIONAL' ? ['JIRA_TO_FRESH', 'FRESH_TO_JIRA'] : [rule.direction],
+      since, settledAt: Date.now(), exclude: new Set(report.jobs.map(job => job.id)), echoFields: scenario.echoFields,
+      pause: () => sleep(Math.min(1000, Math.max(1, deadline - Date.now()))), checkAbort, pairJobs });
+    const last = scenario.sources[1];
+    const changed = equalValue(await readSource(), last) && equalValue(await readTarget(), last) ? [] : [scenario.jiraField];
+    steps.push({ step: 'no_echo', ...quiet, changed }); persist();
+    if (quiet.failedJobs.length) throw Object.assign(new Error('Job of the pair failed'), { code: 'CUSTOM_FIELD_JOB_FAILED' });
+    if (quiet.echoes.length || changed.length) throw Object.assign(new Error('Conditional field written again'), { code: 'CUSTOM_FIELD_NOT_QUIET' });
+    return { jiraField: scenario.jiraField, freshField: scenario.freshField, conditionField: scenario.conditionField, steps };
+  });
   // Status changes come last: some workflows close the fixture and restrict further edits.
   for (const [name, field, direction] of [
     ['jira_priority_to_fresh', 'priority', 'JIRA_TO_FRESH'],
@@ -705,7 +739,7 @@ finally {
     persist();
   }
   report.interrupted = interrupted; report.finishedAt = new Date().toISOString(); persist();
-  const requiredChecks = selectedChecks.filter(name => name !== 'fresh_inline_metadata_download' && !customFieldChecks.includes(name) && (commentConnections || name !== 'bot_comments_and_private_notes'));
+  const requiredChecks = selectedChecks.filter(name => name !== 'fresh_inline_metadata_download' && !optionalFieldChecks.includes(name) && (commentConnections || name !== 'bot_comments_and_private_notes'));
   if (sandbox) {
     report.requiredChecks = requiredChecks;
     report.requiredChecksPassed = requiredChecks.every(name => report.checks[name]?.status === 'passed');

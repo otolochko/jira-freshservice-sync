@@ -2,8 +2,10 @@
 import crypto from 'node:crypto';
 import { adfToHtml, descriptionToAdf, normalizeDescription, stripCreationMarkersHtml } from '../jira/adfHelper.js';
 import type { EntityFieldSnapshot, FieldMapping, FreshTicket, IntegrationRule, JiraIssue, LinkState, PendingWork, StatusMappingRecord, SyncLink, SyncLinkMetadata } from '../../types/index.js';
-import { classifyFreshField, isJiraStatusField } from './fieldMapping.js';
+import { classifyFreshField, freshTargetField, isActiveMapping, isJiraStatusField, jiraTargetField, mappingCondition, type MappingDirection } from './fieldMapping.js';
 import { extractFieldValue, extractFreshCustomFields, extractJiraCustomFields } from './fieldMappers.js';
+import { isLabelTagMapping } from './labelTagMerge.js';
+import { ruleForRecord } from './mappingCondition.js';
 import { explainFreshPriorityToJira, explainFreshStatusToJira, explainJiraPriorityToFresh, explainJiraStatusToFresh } from './statusPriorityMapping.js';
 import { explainFreshAgentToJiraUser, explainJiraAccountToFreshAgent } from './userMapping.js';
 import { currentTrace } from '../trace/traceContext.js';
@@ -71,8 +73,9 @@ export function freshTargetSnapshot(target: FreshTicket, integration: Integratio
   return {
     summary: target.subject || '', description: target.description ?? target.description_text ?? '',
     status: target.status, priority: target.priority, assignee: target.responder_id,
-    // Only fields this direction maps: a Freshworks -> Jira only mapping may keep an older baseline (JFSHD-144).
-    customFields: extractFreshCustomFields(target, integration.fieldMappings.filter(m => m.direction !== 'FRESH_TO_JIRA'))
+    // Only fields this direction maps: a Freshworks -> Jira only mapping may keep an older baseline (JFSHD-144), and a
+    // mapping whose condition the issue does not meet writes nothing an edit could conflict with (JFSHD-95).
+    customFields: extractFreshCustomFields(target, integration.fieldMappings.filter(m => m.direction !== 'FRESH_TO_JIRA' && m.conditionUnmet !== 'JIRA_TO_FRESH'))
   };
 }
 
@@ -90,8 +93,9 @@ export function jiraTargetSnapshot(target: JiraIssue, integration: IntegrationRu
     summary: target.fields?.summary || '', description: adfToHtml(target.fields?.description),
     status: target.fields?.status?.name || '', priority: normalizedTargetPriority,
     assignee: target.fields?.assignee?.accountId,
-    // Only fields this direction maps: a Jira -> Freshworks only mapping may keep an older baseline (JFSHD-144).
-    customFields: extractJiraCustomFields(target.fields, integration.fieldMappings.filter(m => m.direction !== 'JIRA_TO_FRESH'), target.key)
+    // Only fields this direction maps: a Jira -> Freshworks only mapping may keep an older baseline (JFSHD-144), and a
+    // mapping whose condition the ticket does not meet writes nothing an edit could conflict with (JFSHD-95).
+    customFields: extractJiraCustomFields(target.fields, integration.fieldMappings.filter(m => m.direction !== 'JIRA_TO_FRESH' && m.conditionUnmet !== 'FRESH_TO_JIRA'), target.key)
   };
 }
 
@@ -170,20 +174,167 @@ export function buildFreshBaseline(ticket: FreshTicket, integration: Integration
   return { snapshot, checksum };
 }
 
-export function mappingSignatures(integration: IntegrationRule, direction: 'JIRA_TO_FRESH' | 'FRESH_TO_JIRA'): Record<string, string> {
+/** The key of a mapping's signature: the field it writes in `direction`, as the rule spells it. */
+const signatureKey = (mapping: FieldMapping, direction: MappingDirection): string => direction === 'JIRA_TO_FRESH' ? mapping.freshField : mapping.jiraField;
+/** The field a signature key names, the same string for every spelling of it. */
+const fieldOfKey = (key: string, direction: MappingDirection): string => direction === 'JIRA_TO_FRESH' ? freshTargetField(key) : jiraTargetField(key);
+const mappingTarget = (mapping: FieldMapping, direction: MappingDirection): string => fieldOfKey(signatureKey(mapping, direction), direction);
+/** A mapping as its signature covers it. Its condition decides for which pairs it applies, not what it writes, so an edit of the condition alone sends nothing to a pair it applied to before and after. */
+const signedMapping = ({ condition: _condition, conditionUnmet: _conditionUnmet, ...mapping }: FieldMapping): FieldMapping => mapping;
+const groupSignature = (mappings: FieldMapping[]): string => calculateChecksum(mappings.map(signedMapping));
+
+/**
+ * One row in the signatures of a field that a row with a condition can write (JFSHD-95, Project Pitfalls §57). As the value
+ * under the field's key it names the row that fills the field for the record. As a key of its own, with an empty value, it
+ * says that the row is in step: the field has had the present value of the row's source, so the row sends nothing when it
+ * starts to fill the field. Several rows can be in step at a time. The prefix tells it from a signature stored while no row
+ * of the field had a condition.
+ */
+const rowSignature = (mapping: FieldMapping): string => `~${groupSignature([mapping])}`;
+
+/** The update rows into every field that a row with a condition can write in `direction`: which of them fills it depends on the record. */
+function conditionalRows(integration: IntegrationRule, direction: MappingDirection): FieldMapping[] {
+  const rows = integration.fieldMappings.filter(m => isActiveMapping({ ...m, conditionUnmet: undefined }, direction, false));
+  const targets = new Set(rows.filter(m => mappingCondition(m, direction).length).map(m => mappingTarget(m, direction)));
+  return rows.filter(m => targets.has(mappingTarget(m, direction)));
+}
+
+/** The rows that fill their fields on an update of the record: per field, the first active one. */
+function fillingRows(mappings: FieldMapping[], direction: MappingDirection): FieldMapping[] {
+  const filled = new Set<string>();
+  return mappings.filter(m => {
+    if (!isActiveMapping(m, direction, false) || filled.has(mappingTarget(m, direction))) return false;
+    filled.add(mappingTarget(m, direction));
+    return true;
+  });
+}
+
+/**
+ * The signatures of the mappings that write in `direction` on an update. On a rule narrowed to a record (`ruleForRecord`) a
+ * field with conditional rows has the signature of the one row that fills it for that record, and none when no row applies,
+ * so a condition that starts to hold, or another row that takes over, reads like an edited mapping and sends the value.
+ */
+export function mappingSignatures(integration: IntegrationRule, direction: MappingDirection): Record<string, string> {
   const groups: Record<string, FieldMapping[]> = {};
+  const conditional = new Set(conditionalRows(integration, direction));
   for (const mapping of integration.fieldMappings) {
-    if (mapping.syncOnUpdate === false || (direction === 'JIRA_TO_FRESH' ? mapping.direction === 'FRESH_TO_JIRA' : mapping.direction === 'JIRA_TO_FRESH')) continue;
-    const key = direction === 'JIRA_TO_FRESH' ? mapping.freshField : mapping.jiraField;
-    (groups[key] ||= []).push(mapping);
+    if (isActiveMapping(mapping, direction, false) && !conditional.has(mapping)) (groups[signatureKey(mapping, direction)] ||= []).push(mapping);
   }
   const signatures: Record<string, string> = {};
-  for (const [key, mappings] of Object.entries(groups)) signatures[key] = calculateChecksum(mappings);
+  for (const [key, mappings] of Object.entries(groups)) signatures[key] = groupSignature(mappings);
+  for (const mapping of fillingRows([...conditional], direction)) signatures[signatureKey(mapping, direction)] = rowSignature(mapping);
   signatures['@status'] = calculateChecksum(integration.statusMappings || []);
   signatures['@priority'] = calculateChecksum(integration.priorityMappings || []);
   signatures['@assignee'] = calculateChecksum(integration.userSync || {});
   // Only a rule with a filter has the key: links saved before it existed see no change for a rule without one.
   if (integration.labelTagFilter) signatures['@labelTagFilter'] = calculateChecksum(integration.labelTagFilter);
+  return signatures;
+}
+
+/** Whether the stored signatures say that a row is in step (see {@link rowSignature}). */
+function isInStep(stored: Record<string, string>, integration: IntegrationRule, direction: MappingDirection, mapping: FieldMapping): boolean {
+  if (Object.hasOwn(stored, rowSignature(mapping))) return true;
+  // Stored while no row of the field had a condition: then the first row filled it, alone or with the later rows of its spelling.
+  const rows = conditionalRows(integration, direction).filter(m => mappingTarget(m, direction) === mappingTarget(mapping, direction));
+  return mapping === rows.find(m => {
+    const signature = stored[signatureKey(m, direction)];
+    if (signature === undefined || signature.startsWith('~')) return false;
+    return signature === groupSignature([m]) || signature === groupSignature(rows.filter(other => signatureKey(other, direction) === signatureKey(m, direction)));
+  });
+}
+
+/** Whether a row that starts to fill its field has no value for it. The mappers use the fallback for an empty value, not for an empty list. */
+function hasEmptySource(mapping: FieldMapping, direction: MappingDirection, source: EntityFieldSnapshot): boolean {
+  const field = direction === 'JIRA_TO_FRESH' ? mapping.jiraField : mapping.freshField;
+  const value = source.customFields?.[field] ?? (field === 'title' ? source.summary : undefined);
+  if (Array.isArray(value)) return value.length === 0;
+  return !mapping.emptyFallback && (isEmptyFieldValue(value) || value === '' || (isAdfDoc(value) && normalizeDescription(adfToHtml(value)) === normalizeDescription('')));
+}
+
+/**
+ * The stored signatures as a run compares them with `current` (JFSHD-95). A row that filled its field before counts as no
+ * change, also when the last condition of the field was removed. One that starts to fill it does when it is in step, and when its source is empty while no row filled the field before: a condition that starts to
+ * hold must not clear what the target holds. `source` is the snapshot of the record the values come from.
+ */
+export function comparedSignatures(stored: Record<string, string> | undefined, current: Record<string, string>, integration: IntegrationRule, direction: MappingDirection,
+  source: EntityFieldSnapshot): Record<string, string> | undefined {
+  if (!stored) return stored;
+  const conditional = conditionalRows(integration, direction);
+  // The field of a row whose condition was removed still has the signatures of a conditional one.
+  if (!conditional.length && !Object.entries(stored).some(entry => entry.some(text => text.startsWith('~')))) return stored;
+  const filledBefore = new Set(Object.keys(stored).filter(key => !/^[@~]/.test(key)).map(key => fieldOfKey(key, direction)));
+  const unchanged = fillingRows(integration.fieldMappings, direction).filter(m => stored[signatureKey(m, direction)] === rowSignature(m) || isInStep(stored, integration, direction, m) ||
+    (conditional.includes(m) && !filledBefore.has(mappingTarget(m, direction)) && hasEmptySource(m, direction, source)));
+  return { ...stored, ...Object.fromEntries(unchanged.map(m => [signatureKey(m, direction), current[signatureKey(m, direction)]])) };
+}
+
+/** What a run did with the mapped values of one direction, for {@link signaturesAfterRun}. Without `stored` (a creation) every row that fills a field sent its value. */
+export interface SignatureRun {
+  current: Record<string, string>;
+  stored?: Record<string, string>;
+  /** From {@link comparedSignatures}. */
+  compared?: Record<string, string>;
+  /** The run sent every value. */
+  forced?: boolean;
+  sourceChanged?: (mapping: FieldMapping) => boolean;
+  /** The row's value could not be written, and no later run retries it. */
+  undelivered?: (mapping: FieldMapping) => boolean;
+}
+
+/**
+ * The signatures a run stores: `current`, and which rows are in step (JFSHD-95). A row gets there by filling its field, and
+ * leaves when its source changes while it does not fill it or when another row writes the field; an edit made in the target
+ * system does not count.
+ */
+export function signaturesAfterRun(run: SignatureRun, integration: IntegrationRule, direction: MappingDirection): Record<string, string> {
+  const { current, stored = {}, compared } = run;
+  const rows = conditionalRows(integration, direction);
+  const filling = fillingRows(rows, direction);
+  // The label/tag filter decides which items a labels <-> tags row sends, so an edit of it counts like a new source.
+  const changed = (m: FieldMapping): boolean => Boolean(run.sourceChanged?.(m)) || (isLabelTagMapping(m) && stored['@labelTagFilter'] !== current['@labelTagFilter']);
+  const wrote = (m: FieldMapping): boolean => Boolean(run.forced) || changed(m) || compared?.[signatureKey(m, direction)] !== current[signatureKey(m, direction)];
+  const inStep = rows.filter(m => {
+    const filler = filling.find(other => mappingTarget(other, direction) === mappingTarget(m, direction));
+    if (filler === m && wrote(m)) return !run.undelivered?.(m);
+    // It started without a change: in step, or with an empty source, which this pair is not to be cleared with later either.
+    if (filler === m && stored[signatureKey(m, direction)] !== current[signatureKey(m, direction)]) return true;
+    return isInStep(stored, integration, direction, m) && !changed(m) && !(filler && wrote(filler));
+  });
+  return inStep.length ? { ...current, ...Object.fromEntries(inStep.map(m => [rowSignature(m), ''])) } : current;
+}
+
+/**
+ * The signatures a new pair starts with in a direction that did not create it: the pair counts as in step as it is, whichever
+ * rows apply, so nothing is sent until a value changes. `record` is the one the values of this direction come from; when it
+ * could not be read, the first run in this direction records which rows fill their fields.
+ */
+export function startingSignatures(integration: IntegrationRule, direction: MappingDirection, record: JiraIssue | FreshTicket | undefined): Record<string, string> {
+  const conditional = conditionalRows(integration, direction);
+  const rule = record ? ruleForRecord(integration, direction, record) : { ...integration, fieldMappings: integration.fieldMappings.filter(m => !conditional.includes(m)) };
+  return { ...mappingSignatures(rule, direction), ...Object.fromEntries(conditional.map(m => [rowSignature(m), ''])) };
+}
+
+/**
+ * The signatures of the other direction after a write in `written`; `fields` holds the mappings whose field on the written
+ * side the write carried, and whether it changed the value (JFSHD-95). A row that pairs the same two fields as the row that
+ * wrote is in step now, so its own condition that starts to hold, often through this very write, does not send the value back.
+ * Any other row that reads a changed field has a value its target has not had. Labels and tags stay as they were: their write is a merge, which also
+ * carries items only the written side has, and a start of that row only adds items.
+ */
+function signaturesAfterWrite(stored: Record<string, string> | undefined, integration: IntegrationRule, written: MappingDirection, fields: Map<FieldMapping, boolean>): Record<string, string> | undefined {
+  if (!stored) return stored;
+  const back: MappingDirection = written === 'JIRA_TO_FRESH' ? 'FRESH_TO_JIRA' : 'JIRA_TO_FRESH';
+  // By the roots: a row that reads `customfield_1.value` reads what a write of `customfield_1` stored.
+  const sameJira = (a: FieldMapping, b: FieldMapping) => jiraFieldRoot(a.jiraField) === jiraFieldRoot(b.jiraField);
+  const sameFresh = (a: FieldMapping, b: FieldMapping) => freshTargetField(a.freshField) === freshTargetField(b.freshField);
+  const [sameWritten, sameSource] = written === 'JIRA_TO_FRESH' ? [sameFresh, sameJira] : [sameJira, sameFresh];
+  const signatures = { ...stored };
+  for (const row of conditionalRows(integration, back).filter(m => fields.has(m) && !isLabelTagMapping(m))) {
+    // A row that is on only for creations writes the initial status, also when a later run finishes it.
+    const writer = [false, true].map(isCreate => integration.fieldMappings.find(m => isActiveMapping(m, written, isCreate) && sameWritten(m, row))).find(Boolean);
+    if (writer && sameSource(writer, row)) signatures[rowSignature(row)] = '';
+    else if (fields.get(row)) delete signatures[rowSignature(row)];
+  }
   return signatures;
 }
 
@@ -329,7 +480,7 @@ export function fieldsChangedSince(previous: EntityFieldSnapshot | undefined, cu
 }
 
 /** A Jira field's root for comparing mappings: without `fields.` and sub-path, and `summary` for its `title` alias. */
-const jiraFieldRoot = (field: string): string => {
+export const jiraFieldRoot = (field: string): string => {
   const root = field.replace(/^fields\./, '').split('.')[0];
   return root === 'title' ? 'summary' : root;
 };
@@ -406,6 +557,8 @@ export function recordFreshWrite(link: SyncLink, integration: IntegrationRule, p
     note?.('assignee', snapshot.assignee, readbackHas('responder_id'));
   }
   const mirrors = refreshMirrors ? mirrorsToRefresh(integration, 'FRESH') : undefined;
+  // The rows that read a written field, and whether its value changed. A mirror keeps its old baseline, so its next run sees the change.
+  const writtenRows = new Map<FieldMapping, boolean>();
   for (const mapping of integration.fieldMappings) {
     const source = mapping.freshField;
     const field = classifyFreshField(source);
@@ -424,10 +577,12 @@ export function recordFreshWrite(link: SyncLink, integration: IntegrationRule, p
     if (value === undefined) value = source === 'title' ? applied.subject : extractFieldValue(applied, source);
     if (value !== undefined) {
       snapshot.customFields![source] = source === 'description' ? normalizeDescription(value ?? '') : value;
+      writtenRows.set(mapping, JSON.stringify(link.metadata?.freshSnapshot?.customFields?.[source]) !== JSON.stringify(snapshot.customFields![source]));
       note?.(source, snapshot.customFields![source], readback);
     }
   }
-  link.metadata = { ...link.metadata, freshSnapshot: withValueMappings('FRESH', snapshot, integration, mapped) };
+  const freshMappingSignatures = signaturesAfterWrite(link.metadata?.freshMappingSignatures, integration, 'JIRA_TO_FRESH', writtenRows);
+  link.metadata = { ...link.metadata, freshSnapshot: withValueMappings('FRESH', snapshot, integration, mapped), ...(freshMappingSignatures ? { freshMappingSignatures } : {}) };
   // The last inbound checksum predates this write. A user can revert to that
   // older state before the next poll, so it must not bypass the new baseline.
   link.freshChecksum = undefined;
@@ -580,6 +735,8 @@ export function recordJiraWrite(link: SyncLink, integration: IntegrationRule, fi
     note?.('assignee', snapshot.assignee, 'assignee');
   }
   const mirrors = refreshMirrors ? mirrorsToRefresh(integration, 'JIRA') : undefined;
+  // The rows that read a written field, and whether its value changed. A mirror keeps its old baseline, so its next run sees the change.
+  const writtenRows = new Map<FieldMapping, boolean>();
   for (const mapping of integration.fieldMappings) {
     const canonical = mapping.jiraField.replace(/^fields\./, '');
     const root = canonical.split('.')[0];
@@ -591,10 +748,12 @@ export function recordJiraWrite(link: SyncLink, integration: IntegrationRule, fi
     const value = extractFieldValue(applied, canonical);
     if (value !== undefined) {
       snapshot.customFields![mapping.jiraField] = canonical === 'description' ? normalizeDescription(adfToHtml(value)) : value;
+      writtenRows.set(mapping, !jiraFieldMatches(link.metadata?.jiraSnapshot?.customFields?.[mapping.jiraField], snapshot.customFields![mapping.jiraField]));
       note?.(mapping.jiraField, snapshot.customFields![mapping.jiraField], traced?.readback.has(canonical) ? canonical : root);
     }
   }
-  link.metadata = { ...link.metadata, jiraSnapshot: withValueMappings('JIRA', snapshot, integration, mapped) };
+  const jiraMappingSignatures = signaturesAfterWrite(link.metadata?.jiraMappingSignatures, integration, 'FRESH_TO_JIRA', writtenRows);
+  link.metadata = { ...link.metadata, jiraSnapshot: withValueMappings('JIRA', snapshot, integration, mapped), ...(jiraMappingSignatures ? { jiraMappingSignatures } : {}) };
   // Keep the checksum shortcut consistent with the newly accepted baseline.
   link.jiraChecksum = undefined;
   if (traced) trace?.debug('Baseline after the Jira write', { fields: traced.fields, mirrorsKept: traced.mirrorsKept, checksumCleared: true });
