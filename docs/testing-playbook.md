@@ -17,7 +17,7 @@ Run commands from the repository root. Use the Node.js version in [`.nvmrc`](../
 | `npm run lint` | Checks ESLint rules, including promise handling. |
 | `node --import tsx --test src/tests/commentEdits.test.ts` | Quickly runs one source TypeScript suite. Run `npm test` to check types and compiled code. |
 | `node --enable-source-maps --test --test-name-pattern='missing' dist/tests/commentEdits.test.js` | Runs selected scenarios after `npm run build` and reports positions in the source TypeScript. |
-| `node --test scripts/*.test.mjs` | Runs the live runner helper unit tests separately. |
+| `node --test scripts/*.test.mjs` | Runs the script tests separately: the live runner helpers and every benchmark case. Run `npm run build` first. |
 | `npm run test:browser` | Builds, then runs the dashboard smoke suite in Google Chrome (it must be installed; `playwright-core` downloads no browser). `npm test` does not run it. See [Live and manual testing](#live-and-manual-testing). |
 | `npm run test:coverage` | Reports line, branch and function coverage for compiled code loaded by the `dist/tests` suites. Also inspect unloaded modules for gaps. |
 | `node scripts/test-live.mjs --list` | Lists live scenarios without reading credentials or contacting providers. |

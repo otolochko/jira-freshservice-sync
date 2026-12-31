@@ -399,6 +399,7 @@ public/
 
 scripts/
 ├── build-web.mjs                      # esbuild bundling of src/web into public/assets
+├── bench.mjs                          # Performance benchmark runner (bench-seed.mjs: data, bench-cases.mjs: cases)
 ├── test-live.mjs                      # Live-instance test runner
 ├── live-connections.mjs               # Connection selection for live tests
 ├── live-comment-checks.mjs            # Live comment scenario helpers
@@ -417,6 +418,7 @@ docs/                                  # Comprehensive documentation
 ├── external-integrations.md
 ├── deployment.md
 ├── migration.md
+├── performance.md
 ├── polling.md
 ├── project-pitfalls.md
 ├── release.md
@@ -753,6 +755,8 @@ POST /api/queue/:id/retry
 - SHA-256 hashing for change detection
 - SSRF-safe attachment downloads
 
+Measured with 10,000, 100,000 and 1,000,000 synthetic links: see [Performance](docs/performance.md) for the results, their limits and how to repeat them.
+
 ---
 
 ## 🔗 Related
@@ -764,6 +768,7 @@ POST /api/queue/:id/retry
 - [API Reference](docs/api-reference.md) — Full REST API specification
 - [Deployment Guide](docs/deployment.md) — Production setup instructions
 - [Migration Guide](docs/migration.md) — Historical data backfill
+- [Performance](docs/performance.md) — Benchmark method, results and size limits
 - [Setup Guide](docs/setup-guide-ua.md) — Step-by-step installation and configuration
 
 **Atlassian Forge Apps:**

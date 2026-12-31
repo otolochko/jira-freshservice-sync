@@ -5419,3 +5419,21 @@ docs/database.md (the trace file); behaviour: docs/sync-engine.md (Debug traces)
   came from, and leave each field with the value of the row that applies. That test found the one-signature defect above; the
   same steps against `main` with a rule without conditions must give the same writes and stored signatures, and a rule whose
   conditions always hold the same writes as `main` without them.
+
+## 58. A query over all links blocks everything
+
+- **Rule:** SQLite runs on the event loop of the one server process, so a query stops HTTP, polling and every queue slot until
+  it returns. Code that runs on a timer, in the health report or for a dashboard page finds its rows through an index, or
+  walks a bounded window (§27). It never searches or parses the `metadata` of all links, and never loads all links of a
+  rule to use a few columns.
+- **Why:** measured in JFSHD-162 ([Performance](performance.md)): the health report, which every open dashboard asks for
+  every 16 seconds, takes 1.4 s with 100,000 links and 13 s with 1,000,000, because it searches the metadata of every link
+  for two flags; with a partial index on the same condition and one on `queue_jobs(status, type)` it takes 0.02 s and
+  0.08 s. The links of a rule take about 10 KB of memory each while they are loaded, so the sweep of a rule with 500,000
+  pairs exceeds the default heap limit of Node.js and ends the server process.
+- **Known remainders:** the present code breaks the rule in the places listed in
+  [Performance §7](performance.md#7-what-limits-a-large-installation). They are fine at 10,000 links. Do not copy
+  them, and take a place off that list when it is fixed.
+- **Check:** `npm run bench -- --links 100000 --only '<case name or regex>'` before and after the change; a new query that
+  can grow with the links, jobs or log entries gets a case in `scripts/bench-cases.mjs`. `scripts/bench.test.mjs` runs
+  every case in CI but checks no timing.

@@ -20,6 +20,7 @@
     "test:browser": "npm run build && node --test dist/tests/browser/*.test.js",
     "test:freshdesk": "node --import tsx --test src/tests/jiraFreshdesk.test.ts",
     "test:freshservice": "node --import tsx --test src/tests/jiraFreshservice.test.ts",
+    "bench": "npm run build && node scripts/bench.mjs",
     "test:live": "npm run build && node scripts/test-live.mjs",
     "test:live:sandbox": "npm run build && node scripts/test-live.mjs --sandbox",
     "build:css": "tailwindcss -c tailwind.config.cjs -i public/tailwind.input.css -o public/tailwind.css --minify",

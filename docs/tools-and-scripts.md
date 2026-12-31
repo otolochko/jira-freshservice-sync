@@ -15,6 +15,7 @@ This document provides a reference for the command-line scripts, verification su
   - [npm test](#npm-test)
   - [npm run test:browser](#npm-run-testbrowser)
   - [npm run test:coverage](#npm-run-testcoverage)
+  - [npm run bench](#npm-run-bench)
   - [npm run test:live](#npm-run-testlive)
 - [2. Verification Test Suites](#2-verification-test-suites)
   - [externalImportVerification.test.ts](#externalimportverificationtestts)
@@ -52,6 +53,7 @@ The `package.json` scripts automate the build, development, execution, and testi
     "lint": "eslint .",
     "test": "npm run build && node --test dist/tests/*.test.js && node --test scripts/*.test.mjs",
     "test:browser": "npm run build && node --test dist/tests/browser/*.test.js",
+    "bench": "npm run build && node scripts/bench.mjs",
     "test:live": "npm run build && node scripts/test-live.mjs",
     "test:live:sandbox": "npm run build && node scripts/test-live.mjs --sandbox",
     "build:css": "tailwindcss -c tailwind.config.cjs -i public/tailwind.input.css -o public/tailwind.css --minify",
@@ -112,7 +114,7 @@ The `package.json` scripts automate the build, development, execution, and testi
 - **Command**: `npm run build && node --test dist/tests/*.test.js && node --test scripts/*.test.mjs`
 - **Description**: Executes the test suite using Node.js's native test runner (`node:test`).
 - **Details**:
-  - Builds CSS and TypeScript, runs compiled regressions and the three verification suites in `dist/tests/*.test.js`, then the live-test helper unit tests in `scripts/*.test.mjs` (including connection selection in `live-connections.test.mjs`).
+  - Builds CSS and TypeScript, runs compiled regressions and the three verification suites in `dist/tests/*.test.js`, then the script tests in `scripts/*.test.mjs`: the live-test helpers (including connection selection in `live-connections.test.mjs`) and a run of every benchmark case over 400 links (`bench.test.mjs`).
   - Uses native assertion utilities (`node:assert`) with zero heavy test runner overhead (such as Jest or Mocha).
   - The connection regressions (`connections.test.ts`, shared fixtures in `src/tests/helpers/connections.ts`) and the v1 → v2 schema upgrade cases in `schemaMigration.test.ts` are part of this run; see [Testing](testing.md#regression-suites-srctests).
 
@@ -123,6 +125,10 @@ The `package.json` scripts automate the build, development, execution, and testi
 ### `npm run test:coverage`
 - **Command**: `npm run build && node --test --experimental-test-coverage --test-coverage-exclude='dist/tests/**' dist/tests/*.test.js`
 - **Description**: Builds CSS and TypeScript, then runs the compiled `dist/tests/*.test.js` suites with Node's built-in test coverage report (excluding test files themselves).
+
+### `npm run bench`
+- **Command**: `npm run build && node scripts/bench.mjs`
+- **Description**: Measures queue claims, the Inbox, the dashboard, link searches, polling and memory over synthetic databases with 10,000, 100,000 and 1,000,000 links. It contacts no provider and touches no other database. Options (after `--`): `--links 10000,100000`, `--only <case name or regex>`, `--dir <directory>` (default `.artifacts/bench`), `--reuse` (keep the databases of a run of the last 12 hours). Method, data set and results: [Performance](performance.md).
 
 ### `npm run test:live`
 - **Command**: `npm run build && node scripts/test-live.mjs` (`test:live:sandbox` adds `--sandbox`)
