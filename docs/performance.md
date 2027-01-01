@@ -28,7 +28,7 @@ wait until it returns. So the question for each operation is how long it blocks 
 
 - **The sync path does not depend on the size.** Claiming and completing a job takes 0.73 ms, finding a pair 0.06 ms,
   saving one 0.17 ms and queueing 100 changed records 1.6 ms, with 10,000 links as with 1,000,000, also with two million
-  jobs waiting. The exception are changed records that already wait for the sweep ([§7](#7-what-limits-a-large-installation)).
+  jobs waiting.
 - **What grows are a few reads that go through all links, jobs or log entries**, and four places that load all links, or
   all links of a rule, into memory. Most of it is query shape, not a limit of SQLite: four indexes brought the health report
   at 1,000,000 links from 13 s to 0.08 s ([§8](#8-what-the-indexes-changed)).
@@ -86,6 +86,9 @@ samples of a sweep took almost six times the median. Claiming a job with 1,000,0
 were created and 0.73 to 0.74 ms in two repeats with `--reuse`; the tables have the first repeat. Repeat a number that looks wrong
 before you look for a reason.
 
+*Queue a discovery page of 100 waiting records* was added and measured later the same day, with the change that the end of
+[§8](#8-what-the-indexes-changed) describes.
+
 ## 4. Data set
 
 Everything but the dates is derived from the row number, so two runs create the same rows. The metadata of the links comes
@@ -136,6 +139,7 @@ Milliseconds unless noted: median (95th percentile). *Backlog* marks the cases o
 | idle claim (nothing due) | 0.08 (0.10) | 0.07 (0.09) | 0.08 (0.10) |
 | queue a discovery page of 100 new records | 1.5 (17) | 1.6 (42) | 1.6 (40) |
 | queue a sweep page of 250 waiting records | 1.1 (1.2) | 1.1 (1.3) | 1.2 (1.6) |
+| queue a discovery page of 100 waiting records | 0.69 (0.89) | 0.66 (1.1) | 0.69 (0.84) |
 | rate limit parks the waiting jobs | 124 (126) | 1,170 (3,308) | 17,052 (17,057) |
 | Queue page refresh | 124 (130) | 201 (208) | 241 (249) |
 
@@ -260,12 +264,9 @@ empties, and changes that only a sweep finds arrive later than the interval says
 | *Needs attention* filter | Reads and parses every link before it takes one page | `listSyncLinks` with `filter` |
 | Sweep, resync, saving a rule | Read and parse every link of the rule at once, the sweep of the open pairs too. A sweep that ends the process is still due after the restart | `getSyncLinksByIntegration` |
 | HTTP 429 with a large backlog | One statement moves every waiting job of the site; each new 429 moves them again | `parkQueueJobsForConnections` |
-| Changed records that already wait for a sweep | SQLite finds the job to raise by its status and priority instead of its key, so each record walks the whole backlog | `enqueuePollingEntities` |
 | Daily statistics (Overview, every 4 seconds) | Count 14 days of log entries again each time | `getDailyStats` |
 
-Saving a rule was not measured; it reads the links like the resync does (`SyncEngine.initializeMappingSignatures`). Raising waiting
-jobs is not a case of the benchmark: 100 changed records took 0.14 s with 20,000 jobs waiting, 2.7 s with 200,000 and
-28 s with 2,000,000.
+Saving a rule was not measured; it reads the links like the resync does (`SyncEngine.initializeMappingSignatures`).
 
 ## 8. What the indexes changed
 
@@ -316,13 +317,17 @@ Two limits of these indexes:
   all 100,000 links, as the *Needs attention* filter does, takes 5.5 s instead of 1.4 s when the file is not in the cache, before
   they are parsed. So the filter still scans the table and sorts.
 
+One query was changed without a new index. When polling finds a changed record that already waits for a sweep, it raises the
+waiting job. SQLite looked for that job by its status and priority instead of its key and walked the whole backlog for each
+record: a page of 100 such records took 0.14 s with 20,000 jobs waiting, 2.6 s with 200,000 and 27 s with
+2,000,000. By the key it takes 0.7 ms at every size.
+
 ## 9. What this means for the storage backend
 
 Input for the decision on a PostgreSQL backend (JFSHD-131):
 
 - **Size alone is no reason to change the storage now.** The part that must keep up with the sync does so at every size
-  measured, except for changed records that already wait for the sweep ([§7](#7-what-limits-a-large-installation)), and the
-  providers allow far fewer jobs than the queue can handle.
+  measured, and the providers allow far fewer jobs than the queue can handle.
 - **The slow reads should be fixed first, whatever the storage.** PostgreSQL would run the same scans, and the reads that load
   all links would fill the memory of the server just the same. An asynchronous driver would keep the event loop free during a
   slow query. That is a real difference, but a slow query then is still slow for its caller. This point is reasoning, not a
@@ -331,7 +336,7 @@ Input for the decision on a PostgreSQL backend (JFSHD-131):
   about them, and the database is only half of that work: Sync Hub allows one server process per database because the pair locks,
   the rate-limit pauses, the polling scheduler and the startup recovery live in the process. They would have to move out as well.
 
-The order suggested by the numbers: raising a waiting job by its key, cached daily statistics (JFSHD-226), then the reads of whole
+The order suggested by the numbers: cached daily statistics (JFSHD-226), then the reads of whole
 rules and the *Needs attention* filter in pages with only the columns they need (JFSHD-227), and parking without moving every job
 (JFSHD-228). The indexes came first (JFSHD-225). Measure again after each.
 

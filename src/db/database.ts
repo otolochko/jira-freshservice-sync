@@ -3642,7 +3642,9 @@ export class AppDatabase {
     const results: EnqueuedPollingEntity[] = [];
     this.db.transaction(() => {
       const waiting = this.db.prepare("SELECT id FROM queue_jobs WHERE dedup_key = ? AND status = 'PENDING'");
-      const raise = this.db.prepare("UPDATE queue_jobs SET priority = ? WHERE dedup_key = ? AND status = 'PENDING' AND priority > ?");
+      // The + leaves the key as the only way to the job. SQLite has no statistics here and would rather take the range of the
+      // priority, which walks the whole backlog for each record.
+      const raise = this.db.prepare("UPDATE queue_jobs SET priority = ? WHERE dedup_key = ? AND status = 'PENDING' AND +priority > ?");
       const insert = this.db.prepare(`INSERT INTO queue_jobs
         (id, type, payload, status, attempts, max_attempts, scheduled_at, dedup_key, priority, integration_id)
         VALUES (?, 'POLL_SYNC', ?, 'PENDING', 0, 5, ?, ?, ?, ?)`);

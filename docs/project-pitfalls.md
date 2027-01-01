@@ -5436,6 +5436,10 @@ docs/database.md (the trace file); behaviour: docs/sync-engine.md (Debug traces)
   for 100,000 links that were not in the file cache.
 - **Rule:** every index is written with each change of its columns, and a queue job changes its status several times. Look
   first for an index that a new one makes redundant (`idx_queue_status_type` took the place of `idx_queue_claim`).
+- **Rule:** read the plan of a statement that has both an equality and a range. The server never runs `ANALYZE`, and without
+  statistics SQLite prefers an index with a range on its second column to the index of the key. Raising a waiting job by its
+  `dedup_key` walked the whole backlog that way: a discovery page of 100 waiting records took 2.6 s with 200,000 waiting jobs.
+  A `+` before the column of the range (`+priority > ?`) leaves only the key, and the page takes 0.7 ms.
 - **Rule:** a schema step belongs in `initSchema`, which keeps SQLite's temporary data in memory (`temp_store`). Elsewhere a
   step over a large table needs a temporary file, and the server does not start where it cannot write one
   (`schemaMigration.test.ts`).

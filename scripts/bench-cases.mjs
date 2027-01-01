@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import { monitorEventLoopDelay, performance } from 'node:perf_hooks';
 import Fastify from 'fastify';
-import { AppDatabase, QUEUE_PRIORITY } from '../dist/db/database.js';
+import { AppDatabase, QUEUE_PRIORITY, pollJobKey } from '../dist/db/database.js';
 import { apiRoutes } from '../dist/routes/api.js';
 import { AlertService } from '../dist/services/notifications/alertService.js';
 import { PollingService } from '../dist/services/polling/pollingService.js';
@@ -201,6 +201,18 @@ export const CASES = [
       const { ms, result } = timed(() => ctx.db.enqueuePollingEntities(BIG_RULE, 'JIRA_TO_FRESH', keys, { priority: QUEUE_PRIORITY.SWEEP }));
       // Pairs with a missing record are not swept, so a few keys have no waiting job yet.
       assert.ok(result.filter(row => row.action === 'coalesced').length >= keys.length * 0.95, 'the sweep jobs are not waiting');
+      return ms;
+    },
+  },
+  {
+    name: 'queue a discovery page of 100 waiting records', group: 'Queue', state: 'backlog', writes: true,
+    run(ctx) {
+      const keys = takeBigRuleLinks(ctx, 100).map(link => link.jiraKey);
+      // All of them wait for the sweep again: an earlier sample raised some, and a few are queued for something more urgent.
+      const lower = ctx.db.db.prepare("UPDATE queue_jobs SET priority = ? WHERE dedup_key = ? AND status = 'PENDING'");
+      ctx.db.db.transaction(() => { for (const key of keys) lower.run(QUEUE_PRIORITY.SWEEP, pollJobKey(BIG_RULE, 'JIRA_TO_FRESH', key)); })();
+      const { ms, result } = timed(() => ctx.db.enqueuePollingEntities(BIG_RULE, 'JIRA_TO_FRESH', keys));
+      assert.ok(result.filter(row => row.action === 'raised').length >= keys.length * 0.95, 'the jobs were not raised');
       return ms;
     },
   },
