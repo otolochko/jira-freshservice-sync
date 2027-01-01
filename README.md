@@ -149,7 +149,7 @@ flowchart LR
 |---|---|---|---|
 | **Frontend** | Alpine.js, Tailwind CSS, Geist fonts, Lucide icons, Font Awesome Brands (vendored, no CDN) | `public/index.html`, `src/web/`, `public/vendor/` | Single-page dashboard: KPIs and activity charts, the Inbox of failed and blocked work, setup wizard, integration rules and mappings, sync links with per-pair details, queue, logs, alerts, a command palette (`Ctrl+K` / `⌘K`), error hints, a Local/UTC date switch and an Auto-refresh switch. Tailwind is compiled to `public/tailwind.css` by `npm run build:css`; the typed browser code in `src/web/` is bundled by esbuild into `public/assets/` by `npm run build:web` |
 | **HTTP server** | Fastify v5, `@fastify/static`, Pino | `src/server.ts` | Serves the static dashboard (unknown non-API paths fall back to `index.html`), registers the API under `/api`, starts the workers, purges old data, drains everything on `SIGTERM` |
-| **Management API** | Fastify routes, Zod | `src/routes/api.ts` | Connections, settings, backups, observability, integrations, links, queue, migration, logs, alerts. Session-cookie or Bearer-token check with failed-auth throttling; `GET /api/health`, `POST /api/login`, and `POST /api/logout` are exempt from prior auth |
+| **Management API** | Fastify routes, Zod | `src/routes/api.ts`, `src/routes/api/` | Connections, settings, backups, observability, integrations, links, queue, migration, logs, alerts. Session-cookie or Bearer-token check with failed-auth throttling; `GET /api/health`, `POST /api/login`, and `POST /api/logout` are exempt from prior auth |
 | **Background workers** | `setTimeout` loops inside the process | `src/services/polling/`, `src/services/queue/`, `src/services/migration/` | `PollingService` discovers changes and enqueues jobs; `QueueWorker` claims and executes them in `QUEUE_CONCURRENCY` slots (priority tiers, fair across rules) with retries/backoff/per-site 429 parking; `MigrationEngine` runs bulk backfills |
 | **Sync core** | TypeScript modules | `src/services/sync/` | Field/status/priority/user mapping, conflict policy, anti-loop checks, comments, attachments, inline images, subtasks |
 | **Provider clients** | Axios, `form-data` | `src/services/jira/`, `src/services/freshservice/`, `src/services/notifications/` | Jira REST v3, Freshworks REST v2, alert webhooks; SSRF-safe attachment downloads in `src/services/http/` |
@@ -333,7 +333,8 @@ src/
 │   ├── maintenance.ts                 # Maintenance pause and the gate for the pause and windows
 │   └── settingsCrypto.ts              # AES-256-GCM encryption at rest for credentials
 ├── routes/
-│   └── api.ts                         # Management REST API (85 routes under /api)
+│   ├── api.ts                         # Management REST API (hooks and routes under /api)
+│   └── api/                           # Its body schemas, rule defaults and query filters
 ├── services/
 │   ├── sync/
 │   │   ├── syncEngine.ts              # SyncEngine facade: clients, locks, dispatch

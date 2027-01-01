@@ -23,7 +23,7 @@ src/
 ├── server.ts          # Fastify bootstrap, plugins, retention timer, graceful shutdown
 ├── types/index.ts     # All shared TypeScript types and enums
 ├── db/                # database.ts (schema v2, migrations, query layer); backups, retention, maintenance.ts (the pause and planned windows), credential encryption
-├── routes/            # api.ts (management REST API under /api), dashboard.ts (session-gated HTML, /login, static assets)
+├── routes/            # api.ts (management REST API under /api); api/ (its body schemas, rule defaults, query filters); dashboard.ts (session-gated HTML, /login, static assets)
 ├── cli/               # syncHub.ts entry and configCli.ts: sync-hub config export|diff|apply, a client of the management API
 ├── services/
 │   ├── sync/          # syncEngine.ts (facade: clients, locks, dispatch); jiraToFresh.ts and freshToJira.ts (the two event handlers);
@@ -70,7 +70,7 @@ All files are in [`docs/`](docs/). They are large (`api-reference.md` and `proje
 | Operating schedule | `configuration.md` §3.12, `sync-engine.md` §16 | 37 |
 | Maintenance pause and planned windows | `configuration.md` §2.6, `polling.md` | 23 |
 | Connections, same-site identity, encryption, unreadable rows | `configuration.md` §2, `database.md` §6, `deployment.md` (Rotating the encryption key) | 16, 18, 25, 39, 43, 52 |
-| REST API, auth, sessions, audit logs | `api-reference.md` (Authentication; one section per route), `deployment.md` §2 | 27 |
+| REST API, auth, sessions, audit logs | `api-reference.md` (Authentication; one section per route), `deployment.md` §2 | 27, 59 |
 | Health, metrics, Inbox, error hints, diagnostic summary | `api-reference.md` (System & Monitoring), `deployment.md` (Monitoring) | 22, 29, 53, 54 |
 | Alerts | `external-integrations.md` §4, `configuration.md` §2.3 | 25, 34, 38 |
 | Rule history, rollback, admin audit log | `sync-engine.md` §18, `database.md` §3.15–3.16, `api-reference.md` (revisions, rollback, `GET /api/audit/admin`), `configuration.md` §4.5 | 19, 27, 40 |

@@ -1130,7 +1130,7 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
     clients) and `src/tests/dashboardWizardDraft.test.ts` checks
     that Preview draft posts `wizardPayload()` and leaves the editor clean.
 - **Rule:** the draft preview (`POST /api/integrations/preview-draft`, the rule editor's **Preview draft**, JFSHD-120) is
-  the same `previewRule` on the rule normalised by `buildIntegrationRule` (`src/routes/api.ts`, the normaliser of
+  the same `previewRule` on the rule normalised by `buildIntegrationRule` (`src/routes/api/ruleBody.ts`, the normaliser of
   `POST /api/integrations`), with clients from `SyncEngine.clientsForConnections` (the body of `getClients` after its
   rule lookup, so cache, pacing and rate-limit registration are the same). Never normalise a draft or build its
   clients another way, and never call the save's write steps (`initializeMappingSignatures`, `saveIntegration`) from
@@ -1238,7 +1238,7 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
   `describeTriggerFilters` to show it, `explainTriggerFilters` to show each condition's and group's result for one
   record (it redacts credential fields). Never iterate a scope array and treat each entry as a condition. The condition of a
   field mapping (`condition.jiraFilters`, `condition.freshFilters`) is the same tree without scopes (§57).
-- **Rule:** the nesting depth the API accepts (`src/routes/api.ts`, two group levels) must equal what the
+- **Rule:** the nesting depth the API accepts (`src/routes/api/bodySchemas.ts`, two group levels) must equal what the
   dashboard wizard can edit; otherwise a rule saved through the API or an import cannot be edited in the UI.
 - **Why:** code written for flat lists (field lists for Jira searches, live-test fixtures, preview text) silently
   ignores conditions inside groups — a field is not fetched and the filter never matches, or a summary hides an
@@ -3697,7 +3697,7 @@ that the opposite poll reads back, so each needs its own echo and loss guard. Co
     trace's header line names the cause (`author`: `fallback (user … is not readable (HTTP 403) …)`).
   - **Check:** `src/tests/commentFormatting.test.ts` ("an agent's conversation (incoming false) …", "the header trace
     line names …"), `src/tests/freshClient.test.ts` ("userLookupForbidden …").
-- **Rule (no `[###` in rule text):** title and header templates containing `[###` are rejected (`src/routes/api.ts`).
+- **Rule (no `[###` in rule text):** title and header templates containing `[###` are rejected (`src/routes/api/bodySchemas.ts`).
   - **Why:** `[###jira-sync-hub:…]` starts the pairing, creation and comment markers that pairing detection, marker
     stripping and creation recovery look for (§2, §5); rule text must never imitate one.
 - **Rule (merge, not overwrite):** every labels ⟷ tags mapping (`isLabelTagMapping` in `labelTagMerge.ts`: Jira
@@ -4239,7 +4239,7 @@ The 2026-12-14 audit of the differences is docs/freshdesk-parity-audit.md.
   and creates no task. This is the only runtime guard: the engine, manual link, link reconcile and polling have no
   platform check of their own, and none should be added beside it.
 - **Rule (connection):** the create and update schemas of a Freshworks connection (`platformMatchesDomain` in
-  `api.ts`) accept a `*.freshdesk.com` domain only with platform `freshdesk` and a `*.freshservice.com` domain only
+  `bodySchemas.ts`) accept a `*.freshdesk.com` domain only with platform `freshdesk` and a `*.freshservice.com` domain only
   with `freshservice`. An omitted platform is `freshservice`, so it is refused for a Freshdesk domain. Stored
   connections are not checked when read (§25).
 - **Why:** a task call on Freshdesk answered 404, which the queue classifies as `NOT_FOUND`: the job failed, the pair
@@ -5437,3 +5437,16 @@ docs/database.md (the trace file); behaviour: docs/sync-engine.md (Debug traces)
 - **Check:** `npm run bench -- --links 100000 --only '<case name or regex>'` before and after the change; a new query that
   can grow with the links, jobs or log entries gets a case in `scripts/bench-cases.mjs`. `scripts/bench.test.mjs` runs
   every case in CI but checks no timing.
+
+## 59. A request body is checked only when its route is in the schema table
+
+- **Rule:** the `preValidation` hook of `src/routes/api.ts` finds the body schema of a POST or PUT route by the text of its
+  path in `bodySchemas` (`src/routes/api/bodySchemas.ts`). A new, renamed or moved route gets its key in the same change.
+  A route whose handler checks the body itself, or reads none, goes on the list in `src/tests/apiBodySchemas.test.ts`
+  instead. It moves to the table when its handler begins to read a body: no test notices that.
+- **Why:** a missing or misspelt key raises no error: the hook finds no schema and lets the body through, neither checked
+  nor converted. Without its key, `POST /api/sync/manual` accepts a body that names both records, queues the ticket id
+  `"12"` as text and answers 500 instead of 400 to a numeric issue key. Before JFSHD-150 no test noticed a lost key of
+  that route, of `POST /api/migration/dry-run` or of `PUT /api/settings/maintenance/windows/:id`.
+- **Check:** `src/tests/apiBodySchemas.test.ts` compares the registered routes with the table and sends each route that has
+  a schema a body the schema refuses.

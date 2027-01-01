@@ -53,7 +53,7 @@ export function completeFreshIds(row: FieldRow, options: string[]): void {
   });
 }
 
-/** The most rows or codes the API accepts in each Status matrix list (src/routes/api.ts); the add buttons stop there. */
+/** The most rows or codes the API accepts in each Status matrix list (src/routes/api/bodySchemas.ts); the add buttons stop there. */
 export const MAX_TRANSITION_FIELD_ROWS = 20;
 export const MAX_TRANSITION_PATH_ROWS = 20;
 export const MAX_CLOSED_STATUSES = 50;
