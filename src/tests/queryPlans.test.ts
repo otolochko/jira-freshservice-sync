@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { AppDatabase } from '../db/database.js';
+import { AppDatabase, QUEUE_PRIORITY } from '../db/database.js';
 
 /** The plans of the statements a call runs, taken from the statements themselves: a changed query cannot leave the test behind. */
 function plansOf(db: AppDatabase, call: () => unknown): string[] {
@@ -9,7 +9,7 @@ function plansOf(db: AppDatabase, call: () => unknown): string[] {
   const plans: string[] = [];
   raw.prepare = (sql: string) => {
     const statement = prepare.call(raw, sql);
-    for (const method of ['all', 'get']) {
+    for (const method of ['all', 'get', 'run']) {
       const run = statement[method].bind(statement);
       statement[method] = (...params: unknown[]) => {
         plans.push(prepare.call(raw, `EXPLAIN QUERY PLAN ${sql}`).all(...params).map((row: { detail: string }) => row.detail).join(' | '));
@@ -65,8 +65,17 @@ test('a claim finds the tiers, the rules and the jobs with index probes only', t
     '(status=?)', '(status=? AND priority>?)', // The first tier and the next one.
     '(status=? AND priority=?)', '(status=? AND priority=? AND integration_id>?)', // The same for the rules of a tier.
     // The oldest due job without a rule and of a rule.
-    ...Array(2).fill('(status=? AND priority=? AND integration_id=? AND scheduled_at<?)')
+    ...Array(2).fill('(status=? AND priority=? AND integration_id=? AND scheduled_at<?)'),
+    'SEARCH queue_jobs USING INDEX sqlite_autoindex_queue_jobs_1 (id=?)' // The write that claims it.
   ]);
+});
+
+test('a waiting job is found and raised by its key, however many jobs wait', t => {
+  const db = new AppDatabase(':memory:');
+  t.after(() => db.close());
+  db.enqueuePollingEntities('r', 'JIRA_TO_FRESH', ['P-1'], { priority: QUEUE_PRIORITY.SWEEP });
+  const plans = plansOf(db, () => assert.equal(db.enqueuePollingEntities('r', 'JIRA_TO_FRESH', ['P-1'])[0].action, 'raised'));
+  assert.deepEqual(plans, Array(2).fill('SEARCH queue_jobs USING INDEX idx_queue_dedup (dedup_key=? AND status=?)'));
 });
 
 test('links are listed newest sync first, equal times by id and never-synced ones last, by every reader alike', t => {
