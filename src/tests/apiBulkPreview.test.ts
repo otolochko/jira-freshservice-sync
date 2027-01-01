@@ -41,7 +41,8 @@ async function createFixture(t: any, jira: Record<string, any> = {}) {
 
   const db = new AppDatabase(':memory:');
   const alertService = new AlertService(db);
-  const rateLimitPause = new RateLimitPause();
+  const clock = { now: Date.parse('2026-12-26T10:00:00Z') };
+  const rateLimitPause = new RateLimitPause(() => clock.now);
   const syncEngine = new SyncEngine(db, alertService, rateLimitPause);
   const migrationEngine = new MigrationEngine(db, syncEngine, rateLimitPause);
   const app = Fastify();
@@ -66,7 +67,7 @@ async function createFixture(t: any, jira: Record<string, any> = {}) {
   }) as any;
   t.mock.method(syncEngine, 'clientsForConnections', clientsFor);
   const post = (url: string, payload: unknown) => app.inject({ method: 'POST', url, headers: { authorization: `Bearer ${TOKEN}` }, payload: payload as object });
-  return { db, post, rateLimitPause };
+  return { db, post, rateLimitPause, clock };
 }
 
 test('both routes validate the body', async t => {
@@ -176,6 +177,7 @@ test('a 429 stops the batch and then the listing until the pause ends', async t 
   assert.deepEqual(res.json().rows, []);
   assert.match(res.json().stopped.reason, /^The Jira and Freshworks sites are rate limited until /);
 
+  f.clock.now += 1000; // a new pause would end later
   const listed = await f.post(RECORDS, listing);
   assert.equal(listed.statusCode, 429);
   assert.match(listed.json().error, /^The Jira site is rate limited until /);

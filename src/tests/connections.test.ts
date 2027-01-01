@@ -17,7 +17,7 @@ import { SyncEngine } from '../services/sync/syncEngine.js';
 import { connectionReader } from '../services/sync/linkRow.js';
 import { describeSameSiteHolder, RecordBusyError } from '../services/sync/handlerSteps.js';
 import type { FreshConfig, IntegrationRule } from '../types/index.js';
-import { addConnections, addFreshConnection, addJiraConnection, saveConnectedIntegration, TEST_FRESH_CONFIG, TEST_JIRA_CONFIG } from './helpers/connections.js';
+import { addConnections, addFreshConnection, addJiraConnection, pinRuleOrder, saveConnectedIntegration, TEST_FRESH_CONFIG, TEST_JIRA_CONFIG } from './helpers/connections.js';
 
 const TOKEN = 'connections-management-token';
 const admin = { authorization: `Bearer ${TOKEN}` };
@@ -847,6 +847,7 @@ test('connection dependencies: an enabled and a disabled rule with their pairs a
   f.db.saveIntegration(baseRule('on', ids));
   f.db.saveIntegration({ ...baseRule('off', ids), enabled: false, direction: 'JIRA_TO_FRESH' });
   f.db.saveIntegration(baseRule('elsewhere', other));
+  pinRuleOrder(f.db);
   addPairs(f.db, 'on', 1, 3);
   addPairs(f.db, 'off', 10, 2);
   addPairs(f.db, 'elsewhere', 20, 1);
@@ -900,6 +901,7 @@ test('connection dependencies of what cannot be read: exact counts from plain co
   addJiraConnection(f.db, { name: 'Same site' });
   f.db.saveIntegration(baseRule('good', ids));
   f.db.saveIntegration(baseRule('broken', ids));
+  pinRuleOrder(f.db);
   addPairs(f.db, 'broken', 1, 2);
   addJobs(f.db, 'broken', ['PENDING']);
   (f.db as any).db.prepare("UPDATE integrations SET field_mappings = '{\"x\":SECRET-FIELD' WHERE id = 'broken'").run();
