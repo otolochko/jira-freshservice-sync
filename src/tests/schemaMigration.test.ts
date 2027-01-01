@@ -6,8 +6,9 @@ import path from 'node:path';
 import Database from 'better-sqlite3';
 import { AppDatabase } from '../db/database.js';
 
-const NEW_INDEXES = ['idx_sync_links_integration', 'idx_synced_tasks_link', 'idx_comments_link', 'idx_attachments_link_hash', 'idx_logs_status_created'];
-const DROPPED_INDEXES = ['idx_sync_links_jira_key', 'idx_sync_links_fresh_id'];
+const LIST_INDEXES = ['idx_sync_links_recent', 'idx_sync_links_integration_recent', 'idx_sync_links_flagged', 'idx_queue_status_type'];
+const NEW_INDEXES = ['idx_sync_links_integration', 'idx_synced_tasks_link', 'idx_comments_link', 'idx_attachments_link_hash', 'idx_logs_status_created', ...LIST_INDEXES];
+const DROPPED_INDEXES = ['idx_sync_links_jira_key', 'idx_sync_links_fresh_id', 'idx_queue_claim'];
 
 function withTempDb(fn: (file: string) => void): void {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'schema-migration-'));
@@ -55,6 +56,47 @@ test('upgrade restores a missing column, drops old indexes, sets version and kee
       assert.equal(h.pragma('user_version', { simple: true }), 3);
       assert.equal(upgraded.getSetting('keep_me'), 'yes');
     } finally { upgraded.close(); }
+  });
+});
+
+test('an older database gets the indexes of the health report and the lists, filled from its rows, and loses idx_queue_claim (JFSHD-225)', () => {
+  withTempDb(file => {
+    const first = new AppDatabase(file);
+    first.saveIntegration({ id: 'i', name: 'I', enabled: false, jiraProjectKey: 'P', jiraIssueType: 'Task', direction: 'BIDIRECTIONAL', conflictResolution: 'LAST_WINS', fieldMappings: [] } as any);
+    for (const [id, n] of [['plain', 1], ['review', 2]] as const) {
+      first.saveSyncLink({ id, integrationId: 'i', jiraIssueId: String(n), jiraIssueKey: `P-${n}`, freshTicketId: n, lastSyncedAt: '', metadata: id === 'review' ? { creationRecoveryNeedsReview: true } : {} });
+    }
+    first.close();
+    const raw = new Database(file);
+    for (const name of LIST_INDEXES) raw.exec(`DROP INDEX ${name}`);
+    raw.exec('CREATE INDEX idx_queue_claim ON queue_jobs(status, priority, scheduled_at)');
+    raw.close();
+
+    const upgraded = new AppDatabase(file);
+    try {
+      const h: Database.Database = (upgraded as any).db;
+      for (const name of LIST_INDEXES) assert.ok(indexNames(h).includes(name), `missing ${name}`);
+      assert.ok(!indexNames(h).includes('idx_queue_claim'));
+      assert.equal(h.pragma('user_version', { simple: true }), 3);
+      assert.deepEqual(upgraded.listFlaggedSyncLinks().map(link => link.id), ['review']);
+      assert.equal(upgraded.listSyncLinks({ limit: 50, offset: 0 }).links.length, 2);
+    } finally { upgraded.close(); }
+  });
+});
+
+test('schema steps keep the temporary data of SQLite in memory, so an upgrade needs no writable temporary directory (JFSHD-225)', t => {
+  const exec = Database.prototype.exec, during = new Set<unknown>();
+  t.mock.method(Database.prototype, 'exec', function (this: Database.Database, sql: string) {
+    during.add(this.pragma('temp_store', { simple: true }));
+    return exec.call(this, sql);
+  });
+  withTempDb(file => {
+    const db = new AppDatabase(file);
+    try {
+      assert.deepEqual([...during], [2], 'MEMORY during every step');
+      // The default again afterwards: a sort of all links belongs in a file.
+      assert.equal(((db as any).db as Database.Database).pragma('temp_store', { simple: true }), 0);
+    } finally { db.close(); }
   });
 });
 

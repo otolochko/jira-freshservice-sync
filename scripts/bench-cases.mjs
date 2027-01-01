@@ -257,6 +257,15 @@ export const CASES = [
       return ms / ctx.pairs.length;
     },
   },
+  {
+    name: 'save a link', group: 'Links', state: 'steady', writes: true,
+    run(ctx, index) {
+      // 7,919 is a prime, so the samples are links from all over the table.
+      const { linkId, integrationId } = linkAt(index * 7919 % ctx.links);
+      const link = ctx.db.getSyncLinkById(integrationId, linkId);
+      return timed(() => ctx.db.saveSyncLink(link)).ms;
+    },
+  },
 
   {
     name: 'polling pass, no changes', group: 'Polling', state: 'steady', writes: true,

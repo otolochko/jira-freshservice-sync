@@ -360,8 +360,17 @@ export interface QueueListFilters {
  * Superset of the links `linkState` puts in NEEDS_REVIEW or MISSING_REMOTE. Both flags are cleared with `undefined`, so
  * their key is absent from the stored JSON when unset; the key is matched with its quotes, which an occurrence escaped
  * inside a string value never has. linkState decides.
+ * idx_sync_links_flagged has the same condition, and SQLite uses a partial index only for a query that repeats it. A stored
+ * database keeps the index it has, so a changed condition needs a new index name and a DROP of the old one.
  */
 const FLAGGED_LINK_SQL = `instr(metadata, '"missingRemote"') > 0 OR instr(metadata, '"creationRecoveryNeedsReview"') > 0`;
+
+/**
+ * The order of the links list: newest sync first, never-synced links last (SQLite sorts NULL as the smallest value).
+ * idx_sync_links_recent and idx_sync_links_integration_recent have it too, so a page is read without sorting all links;
+ * a changed order needs new names for them as well.
+ */
+const LINK_ORDER_SQL = 'last_synced_at DESC, id';
 
 /** A queue payload as JSON text; a corrupt payload reads as an empty object. */
 const JOB_PAYLOAD_SQL = `CASE WHEN json_valid(payload) THEN payload ELSE '{}' END`;
@@ -882,6 +891,9 @@ export class AppDatabase {
     if (found > SCHEMA_VERSION) {
       throw new Error(`Database schema version ${found} is newer than this build supports (${SCHEMA_VERSION})`);
     }
+    // A step over a large table needs a temporary file by default, and the server would not start where no directory for one
+    // is writable (a container with a read-only root file system).
+    this.db.pragma('temp_store = MEMORY');
     // Version-gated steps run once, before the idempotent schema that runs on every start.
     if (found < 2) this.migrateToConnectionScopedIdentity();
     // One transaction: a failing step leaves the database untouched.
@@ -891,6 +903,7 @@ export class AppDatabase {
       if (found < 3) this.seedBaselineRevisions();
       this.db.pragma(`user_version = ${SCHEMA_VERSION}`);
     })();
+    this.db.pragma('temp_store = DEFAULT');
   }
 
   /**
@@ -1037,6 +1050,10 @@ export class AppDatabase {
 
       CREATE INDEX IF NOT EXISTS idx_sync_links_integration ON sync_links(integration_id);
       CREATE INDEX IF NOT EXISTS idx_sync_links_jira_issue_id ON sync_links(jira_issue_id);
+      CREATE INDEX IF NOT EXISTS idx_sync_links_recent ON sync_links(${LINK_ORDER_SQL});
+      CREATE INDEX IF NOT EXISTS idx_sync_links_integration_recent ON sync_links(integration_id, ${LINK_ORDER_SQL});
+      -- Keyed by rule, so the marked links of a rule are read in the order of the table and not from all over the file.
+      CREATE INDEX IF NOT EXISTS idx_sync_links_flagged ON sync_links(integration_id) WHERE ${FLAGGED_LINK_SQL};
 
       CREATE TABLE IF NOT EXISTS creation_intents (${CREATION_INTENTS_COLUMNS});
 
@@ -1232,8 +1249,10 @@ export class AppDatabase {
       DROP INDEX IF EXISTS idx_sync_links_jira_key;
       DROP INDEX IF EXISTS idx_sync_links_fresh_id;
       CREATE INDEX IF NOT EXISTS idx_queue_dedup ON queue_jobs(dedup_key, status);
-      CREATE INDEX IF NOT EXISTS idx_queue_claim ON queue_jobs(status, priority, scheduled_at);
       CREATE INDEX IF NOT EXISTS idx_queue_fair ON queue_jobs(status, priority, integration_id, scheduled_at);
+      CREATE INDEX IF NOT EXISTS idx_queue_status_type ON queue_jobs(status, type);
+      -- Only the walk over the tiers used it, and idx_queue_fair starts with the two columns that walk needs.
+      DROP INDEX IF EXISTS idx_queue_claim;
       -- Every start, so rows an older build wrote land in the tiers too: its 0 (normal) and 1 (background) by job type.
       -- A RESYNC_LINK at 0 was a manual link's initial sync; a POLL_SYNC at 0 was discovery or an operator's requeue.
       UPDATE queue_jobs SET priority = CASE
@@ -2227,20 +2246,20 @@ export class AppDatabase {
 
   /**
    * Delete an integration. `queue_jobs`, `creation_intents` and `side_effect_intents` have no foreign key
-   * to `integrations` (the queue only carries the id in its JSON payload), so they are cleaned explicitly;
+   * to `integrations`, so they are cleaned explicitly;
    * so are `ignored_records` (they cascade too, but not with foreign keys off); the remaining children cascade. Refuses while a job or migration for it is running. `sync_logs` are kept.
    * A deletion records a DELETE revision (`revision.actor`, `system` by default); the rule's revisions are kept.
    */
   deleteIntegration(id: string, revision?: { actor: string; note?: string | null }): { status: 'removed'; jobsRemoved: number } | { status: 'busy' } {
     return this.db.transaction(() => {
-      const owned = `json_extract(CASE WHEN json_valid(payload) THEN payload ELSE '{}' END, '$.integrationId') = ?`;
       if (this.integrationIsBusy(id)) return { status: 'busy' as const };
       // The history is kept: a DELETE revision with the stored rule (none when its row cannot be read).
       if (this.integrationExists(id)) {
         const version = (this.currentRuleVersion(id) ?? 0) + 1;
         this.insertRevision(id, version, 'DELETE', this.storedSnapshot(id), revision ?? { actor: 'system' }, revisionSummary('DELETE', null));
       }
-      const jobs = this.db.prepare(`DELETE FROM queue_jobs WHERE status IN ('PENDING', 'FAILED') AND ${owned}`).run(id);
+      // The jobs countWorkByIntegration counts.
+      const jobs = this.db.prepare("DELETE FROM queue_jobs WHERE status IN ('PENDING', 'FAILED') AND integration_id = ?").run(id);
       this.db.prepare('DELETE FROM creation_intents WHERE integration_id = ?').run(id);
       this.db.prepare('DELETE FROM side_effect_intents WHERE integration_id = ?').run(id);
       this.db.prepare('DELETE FROM ignored_records WHERE integration_id = ?').run(id);
@@ -2654,15 +2673,17 @@ export class AppDatabase {
       params.unshift(options.integrationId);
     }
     const clause = conditions.length ? `WHERE ${conditions.join(' AND ')}` : '';
-    const order = `ORDER BY ${exact.length ? `(${exact.join(' OR ')}) DESC, ` : ''}last_synced_at IS NULL, last_synced_at DESC, id`;
+    const exactFirst = exact.length ? `(${exact.join(' OR ')}) DESC, ` : '';
     if (options.filter) {
-      // Evaluated in JS so the pending-work flags are listed in one place (pendingWork), not again in SQL.
-      const all = (this.db.prepare(`SELECT * FROM sync_links ${clause} ${order}`).all(...params, ...exactParams) as any[])
+      // Evaluated in JS so the pending-work flags are listed in one place (pendingWork), not again in SQL. Every link is
+      // read, so the + keeps the table scan with a sort: in index order each row comes from another place of the file,
+      // which takes four times as long when it is not cached.
+      const all = (this.db.prepare(`SELECT * FROM sync_links ${clause} ORDER BY ${exactFirst}+${LINK_ORDER_SQL}`).all(...params, ...exactParams) as any[])
         .map(row => this.syncLinkFromRow(row)).filter(options.filter);
       return { links: all.slice(options.offset, options.offset + options.limit), total: all.length };
     }
     const total = (this.db.prepare(`SELECT COUNT(*) AS n FROM sync_links ${clause}`).get(...params) as { n: number }).n;
-    const rows = this.db.prepare(`SELECT * FROM sync_links ${clause} ${order} LIMIT ? OFFSET ?`)
+    const rows = this.db.prepare(`SELECT * FROM sync_links ${clause} ORDER BY ${exactFirst}${LINK_ORDER_SQL} LIMIT ? OFFSET ?`)
       .all(...params, ...exactParams, options.limit, options.offset) as any[];
     return { links: rows.map(row => this.syncLinkFromRow(row)), total };
   }
@@ -2679,7 +2700,7 @@ export class AppDatabase {
   listNewestSyncLinks(integrationId: string, jiraConnectionId: string, freshConnectionId: string, limit: number): { links: SyncLink[]; total: number } {
     const where = 'integration_id = ? AND jira_connection_id = ? AND fresh_connection_id = ?';
     const scope = [integrationId, jiraConnectionId, freshConnectionId];
-    const rows = this.db.prepare(`SELECT * FROM sync_links WHERE ${where} ORDER BY last_synced_at IS NULL, last_synced_at DESC, id LIMIT ?`)
+    const rows = this.db.prepare(`SELECT * FROM sync_links WHERE ${where} ORDER BY ${LINK_ORDER_SQL} LIMIT ?`)
       .all(...scope, limit) as any[];
     const { n } = this.db.prepare(`SELECT COUNT(*) AS n FROM sync_links WHERE ${where}`).get(...scope) as { n: number };
     return { links: rows.map(row => this.syncLinkFromRow(row)), total: n };
@@ -3840,8 +3861,8 @@ export class AppDatabase {
   }
 
   /**
-   * Per integration: its sync links, and its PENDING and FAILED queue jobs by the integration named in their payload (exactly
-   * the jobs deleteIntegration deletes). One grouped query per table; integrations with nothing are absent.
+   * Per integration: its sync links, and its PENDING and FAILED queue jobs (exactly the jobs deleteIntegration deletes).
+   * One grouped query per table; integrations with nothing are absent.
    */
   countWorkByIntegration(): Map<string, Omit<IntegrationSummary, 'currentVersion'>> {
     const counts = new Map<string, Omit<IntegrationSummary, 'currentVersion'>>();
@@ -3853,22 +3874,21 @@ export class AppDatabase {
     for (const row of this.db.prepare('SELECT integration_id, COUNT(*) AS n FROM sync_links GROUP BY integration_id').all() as Array<{ integration_id: string; n: number }>) {
       entry(row.integration_id).links = row.n;
     }
-    const jobs = this.db.prepare(`SELECT json_extract(p, '$.integrationId') AS integration_id, status, COUNT(*) AS n
-      FROM (SELECT status, ${JOB_PAYLOAD_SQL} AS p FROM queue_jobs WHERE status IN ('PENDING', 'FAILED')) GROUP BY 1, 2`)
-      .all() as Array<{ integration_id: unknown; status: string; n: number }>;
+    // Grouped as idx_queue_fair is ordered, so no row is read and nothing is sorted; the tiers of a rule are added up here.
+    const jobs = this.db.prepare(`SELECT integration_id, status, COUNT(*) AS n FROM queue_jobs
+      WHERE status IN ('PENDING', 'FAILED') AND integration_id IS NOT NULL GROUP BY status, priority, integration_id`)
+      .all() as Array<{ integration_id: string; status: string; n: number }>;
     for (const row of jobs) {
-      if (typeof row.integration_id !== 'string') continue;
-      if (row.status === 'PENDING') entry(row.integration_id).pendingJobs = row.n;
-      else entry(row.integration_id).failedJobs = row.n;
+      if (row.status === 'PENDING') entry(row.integration_id).pendingJobs += row.n;
+      else entry(row.integration_id).failedJobs += row.n;
     }
     return counts;
   }
 
-  /** PENDING and PROCESSING jobs per integration named in their payload, for the given integrations. */
+  /** PENDING and PROCESSING jobs of the given integrations, per integration. */
   countOpenJobsByIntegration(integrationIds: string[]): Map<string, number> {
-    const rows = this.db.prepare(`SELECT json_extract(p, '$.integrationId') AS integration_id, COUNT(*) AS n
-      FROM (SELECT ${JOB_PAYLOAD_SQL} AS p FROM queue_jobs WHERE status IN ('PENDING', 'PROCESSING'))
-      WHERE json_extract(p, '$.integrationId') IN (SELECT value FROM json_each(?)) GROUP BY 1`)
+    const rows = this.db.prepare(`SELECT integration_id, COUNT(*) AS n FROM queue_jobs
+      WHERE status IN ('PENDING', 'PROCESSING') AND integration_id IN (SELECT value FROM json_each(?)) GROUP BY 1`)
       .all(JSON.stringify(integrationIds)) as Array<{ integration_id: string; n: number }>;
     return new Map(rows.map(row => [row.integration_id, row.n]));
   }
@@ -3988,7 +4008,7 @@ export class AppDatabase {
     return job;
   }
 
-  /** The priorities that have PENDING jobs, most urgent first (a skip scan of idx_queue_claim). */
+  /** The priorities that have PENDING jobs, most urgent first (a skip scan of idx_queue_fair). */
   private pendingTiers(): number[] {
     return (this.db.prepare(`
       WITH RECURSIVE t(p) AS (
@@ -4014,7 +4034,7 @@ export class AppDatabase {
   /**
    * The job a fair claim takes, read with index probes only (a claim runs on the event loop, and a sweep or bulk resync
    * can queue tens of thousands of rows): the tiers and each tier's integrations are walked with MIN() skip scans over
-   * idx_queue_claim and idx_queue_fair, and each integration's oldest eligible job is one ordered probe.
+   * idx_queue_fair, and each integration's oldest eligible job is one ordered probe.
    */
   private fairClaimCandidate(now: string, fairness: ClaimFairness): any {
     const runningKeys = JSON.stringify(fairness.running.map(job => job.dedupKey).filter((key): key is string => Boolean(key)));

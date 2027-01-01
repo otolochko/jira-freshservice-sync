@@ -128,7 +128,7 @@ The `package.json` scripts automate the build, development, execution, and testi
 
 ### `npm run bench`
 - **Command**: `npm run build && node scripts/bench.mjs`
-- **Description**: Measures queue claims, the Inbox, the dashboard, link searches, polling and memory over synthetic databases with 10,000, 100,000 and 1,000,000 links. It contacts no provider and touches no other database. Options (after `--`): `--links 10000,100000`, `--only <case name or regex>`, `--dir <directory>` (default `.artifacts/bench`), `--reuse` (keep the databases of a run of the last 12 hours). Method, data set and results: [Performance](performance.md).
+- **Description**: Measures queue claims, the Inbox, the dashboard, link searches and saves, polling and memory over synthetic databases with 10,000, 100,000 and 1,000,000 links. It contacts no provider and touches no other database. Options (after `--`): `--links 10000,100000`, `--only <case name or regex>`, `--dir <directory>` (default `.artifacts/bench`), `--reuse` (keep the databases of a run of the last 12 hours). Method, data set and results: [Performance](performance.md).
 
 ### `npm run test:live`
 - **Command**: `npm run build && node scripts/test-live.mjs` (`test:live:sandbox` adds `--sandbox`)

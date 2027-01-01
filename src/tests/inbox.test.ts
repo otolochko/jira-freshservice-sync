@@ -60,9 +60,9 @@ function addIntent(db: AppDatabase, direction: 'JIRA_TO_FRESH' | 'FRESH_TO_JIRA'
 }
 
 function addJob(db: AppDatabase, job: { id: string; type?: string; status?: string; key?: string | null; payload?: object; ageSec?: number; lastError?: string }) {
-  raw(db).prepare(`INSERT INTO queue_jobs (id, type, payload, status, attempts, max_attempts, last_error, dedup_key, updated_at)
-    VALUES (?, ?, ?, ?, 5, 5, ?, ?, ?)`).run(job.id, job.type ?? 'POLL_SYNC', JSON.stringify(job.payload ?? {}), job.status ?? 'FAILED',
-    job.lastError ?? 'HTTP 404', job.key ?? null, sqliteTime(-(job.ageSec ?? 60)));
+  raw(db).prepare(`INSERT INTO queue_jobs (id, type, payload, status, attempts, max_attempts, last_error, dedup_key, updated_at, integration_id)
+    VALUES (?, ?, ?, ?, 5, 5, ?, ?, ?, ?)`).run(job.id, job.type ?? 'POLL_SYNC', JSON.stringify(job.payload ?? {}), job.status ?? 'FAILED',
+    job.lastError ?? 'HTTP 404', job.key ?? null, sqliteTime(-(job.ageSec ?? 60)), (job.payload as { integrationId?: string } | undefined)?.integrationId ?? null);
 }
 
 /** Saves the enabled rule `id` named 'Bad' without connections, then corrupts its stored field mappings. */
@@ -115,10 +115,12 @@ test('rules without a connection count when enabled or when queued jobs wait for
   db.saveIntegration(rule('waiting', { name: 'A waiting', enabled: false }));
   db.saveIntegration(rule('draft', { name: 'C draft', enabled: false }));
   for (const id of ['w1', 'w2']) db.pushQueueJob({ id, type: 'POLL_SYNC', payload: { integrationId: 'waiting' }, maxAttempts: 5, scheduledAt: iso(60) });
-  addJob(db, { id: 'w3', status: 'COMPLETED', payload: { integrationId: 'waiting' } });
+  // Claimed: it goes back to waiting as soon as the worker sees that the rule has no connections.
+  addJob(db, { id: 'w3', status: 'PROCESSING', payload: { integrationId: 'waiting' } });
+  for (const status of ['COMPLETED', 'FAILED']) addJob(db, { id: status, status, payload: { integrationId: 'waiting' } });
   const { details } = evaluate(db);
   assert.deepEqual(details.items.rules, [
-    { integrationId: 'waiting', integrationName: 'A waiting', enabled: false, missing: ['jira', 'fresh'], waitingJobs: 2 },
+    { integrationId: 'waiting', integrationName: 'A waiting', enabled: false, missing: ['jira', 'fresh'], waitingJobs: 3 },
     { integrationId: 'enabled', integrationName: 'B enabled', enabled: true, missing: ['fresh'], waitingJobs: 0 }
   ]);
   assert.equal(details.counts.rules, 2);

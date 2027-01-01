@@ -94,7 +94,7 @@ test('a database created before the priority column gains it on open', () => {
   try {
     new AppDatabase(file).close();
     const raw = new Database(file);
-    raw.exec('DROP INDEX idx_queue_claim; DROP INDEX idx_queue_fair; ALTER TABLE queue_jobs DROP COLUMN priority');
+    raw.exec('DROP INDEX idx_queue_fair; ALTER TABLE queue_jobs DROP COLUMN priority');
     raw.close();
     const upgraded = new AppDatabase(file);
     try {
