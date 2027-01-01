@@ -334,7 +334,7 @@ src/
 │   └── settingsCrypto.ts              # AES-256-GCM encryption at rest for credentials
 ├── routes/
 │   ├── api.ts                         # Management REST API (hooks and routes under /api)
-│   └── api/                           # Its body schemas, rule defaults and query filters
+│   └── api/                           # Its connection, queue and link routes, body schemas, rule defaults and query filters
 ├── services/
 │   ├── sync/
 │   │   ├── syncEngine.ts              # SyncEngine facade: clients, locks, dispatch

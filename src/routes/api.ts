@@ -16,14 +16,14 @@ import {
   sessionTtlMs,
   verifySameOrigin
 } from '../services/http/sessionAuth.js';
-import { AppDatabase, ConnectionUnreadableError, LegacyLinkConflictError, QUEUE_PRIORITY, QUEUE_TIERS, RuleFolderNameTakenError, RuleFolderNotFoundError, connectionSiteKey, connectionTargetKey } from '../db/database.js';
-import type { UnreadableConnection, RevisionContext, RecordedRevision } from '../db/database.js';
+import { AppDatabase, ConnectionUnreadableError, LegacyLinkConflictError, RuleFolderNameTakenError, RuleFolderNotFoundError } from '../db/database.js';
+import type { RevisionContext, RecordedRevision } from '../db/database.js';
 import { adminActor, auditDetails, registerAdminAudit, type AuditIdentity } from '../services/http/adminAudit.js';
 import { diffRuleSnapshots, type RuleSnapshot } from '../services/config/ruleRevisions.js';
 import { organizationChanges, type NamedRuleOrganization } from '../services/config/ruleOrganization.js';
 import { logRetention, traceRetention, tracePurgeConfig } from '../db/retention.js';
 import type { TraceStore } from '../db/traceStore.js';
-import { maintenanceHoldOf, maintenanceRefusal, maintenanceState, maintenanceWindows, readMaintenance, setMaintenancePaused } from '../db/maintenance.js';
+import { maintenanceHoldOf, maintenanceRefusal, maintenanceState, maintenanceWindows, setMaintenancePaused } from '../db/maintenance.js';
 import { MaintenanceWindowError, createMaintenanceWindow, endMaintenanceWindow, previewMaintenanceWindow, updateMaintenanceWindow } from '../services/maintenance/maintenanceWindowService.js';
 import { BackupService, BackupInProgressError } from '../db/backup.js';
 import fs from 'node:fs';
@@ -34,16 +34,12 @@ import { isKnownProviderValidationError, MigrationEngine, MigrationError } from 
 import { AlertService } from '../services/notifications/alertService.js';
 import { SyncEngine } from '../services/sync/syncEngine.js';
 import { CreationIntentService, CreationIntentResolutionError } from '../services/sync/creationIntentService.js';
-import { ManualLinkError, ManualLinkService } from '../services/sync/manualLinkService.js';
-import { bulkLinkPairs, type PairRequest } from '../services/sync/bulkLink.js';
 import { exportMigrationItems } from '../services/migration/migrationExport.js';
 import { importExternalConfig, externalConfigWarnings } from '../services/migration/externalConfigImporter.js';
 import { duplicateSlug, exportIntegrations, parseIntegrationExport, type ExportedIntegration } from '../services/migration/integrationTransfer.js';
 import { RULE_TEMPLATES } from '../services/setup/ruleTemplates.js';
 import { allowedValueLabels, freshFieldOptions, freshProductChoices, isFreshCustom, freshStatusChoices, suggestFieldMappings, suggestPriorityMappings, suggestStatusMappings } from '../services/setup/autoMapping.js';
 import { classifySyncError, ERROR_CATEGORIES } from '../services/queue/errorClassifier.js';
-import { linkState } from '../services/sync/linkSnapshots.js';
-import { connectionReader, linkRow, linkSideState } from '../services/sync/linkRow.js';
 import { recordRefResolver } from '../services/sync/logRunUrls.js';
 import { exportLogs } from '../services/http/logExport.js';
 import { exportTraces, integrationNamer, renderTraceFile } from '../services/trace/traceExport.js';
@@ -52,26 +48,28 @@ import { appVersion } from '../services/health/appVersion.js';
 import { PreviewTargetMissingError, previewRule } from '../services/sync/rulePreview.js';
 import { listPreviewRecords, previewRecords, PreviewPausedError, type BulkRecordsRequest } from '../services/sync/bulkPreview.js';
 import { checkRouting, RoutingCheckError } from '../services/sync/routingCheck.js';
-import { ConnectionDiagnosticsError, diagnoseConnection, type ConnectionDiagnosticsInput } from '../services/health/connectionDiagnostics.js';
 import { MetadataCheckError, MetadataCheckService } from '../services/health/metadataCheckService.js';
 import { buildHealthReport } from '../services/health/healthReport.js';
 import { inboxDetails, inboxDetailsWithJobGroups, inboxJobGroupPage, inboxSummary, type InboxErrorHandler } from '../services/health/inbox.js';
-import { redactError, redactMarkers, serializeErrorSafely } from '../services/http/logSafety.js';
+import { serializeErrorSafely } from '../services/http/logSafety.js';
 import { SiteRateLimitedError } from '../services/http/metadataList.js';
 import { METRICS_CONTENT_TYPE, renderMetrics } from '../services/health/metrics.js';
 import { applyRateLimit, rateLimitedConnections, type RateLimitPause } from '../services/queue/rateLimitPause.js';
 import type { QueueWorker } from '../services/queue/queueWorker.js';
-import { explainWait, queueWaitContext, queueWaitSql } from '../services/queue/pendingWait.js';
 import type { PollingService } from '../services/polling/pollingService.js';
 import type { IntegrationClients } from '../services/sync/handlerContext.js';
 import { isWithinSchedule } from '../services/sync/scheduleHelper.js';
-import { IntegrationRule, Connection, JiraConfig, FreshConfig, NotificationConfig, AlertNotification, type LinkDetails,
+import { IntegrationRule, Connection, FreshConfig, NotificationConfig, AlertNotification,
   type JiraCreateMetaResult, type JqlTestResult, type RulePreviewResult, type AdminAuthMode, type IntegrationRevision, type IntegrationRevisionsPage, type MigrationItemsPage,
-  type AdminAuditPage, type IntegrationApplyItem, type IntegrationApplyResponse, type QueueListJob, type RuleOrganization,
-  type ExportedRuleOrganization, type IntegrationListResponse, type ConnectionDependencies,
-  type MaintenanceHold, type MaintenanceWindow, type MaintenanceWindowRequest, type MaintenanceWindowsResponse } from '../types/index.js';
-import { applyItemSchema, bodySchemas, connectionUpdateSchemas, importItemSchema, integrationSchema, optionalId, positiveId, text, validationDetails } from './api/bodySchemas.js';
+  type AdminAuditPage, type IntegrationApplyItem, type IntegrationApplyResponse, type RuleOrganization,
+  type ExportedRuleOrganization, type IntegrationListResponse,
+  type MaintenanceWindow, type MaintenanceWindowRequest, type MaintenanceWindowsResponse } from '../types/index.js';
+import type { ApiContext } from './api/apiContext.js';
+import { applyItemSchema, bodySchemas, importItemSchema, integrationSchema, optionalId, text, validationDetails } from './api/bodySchemas.js';
+import { registerConnectionRoutes } from './api/connectionRoutes.js';
+import { registerLinkRoutes } from './api/linkRoutes.js';
 import { blankAsAbsent, logFilterShape, parseLogBound, toLogFilters, toTraceFilters, traceFilterShape } from './api/queryFilters.js';
+import { registerQueueRoutes } from './api/queueRoutes.js';
 import { buildIntegrationRule } from './api/ruleBody.js';
 
 /** Failed-authentication limiter: at most this many failures per client IP per window. */
@@ -159,7 +157,6 @@ export async function apiRoutes(
   const traceStore = opts.traceStore;
   const creationIntents = new CreationIntentService(db, integrationId => syncEngine.getClients(integrationId),
     { withRecordLocks: (keys, work) => syncEngine.withRecordLocks(keys, work), rateLimitPause: opts.rateLimitPause, now: opts.now });
-  const manualLinks = new ManualLinkService(db, syncEngine);
   const metadataChecks = opts.metadataChecks ?? new MetadataCheckService({ db, syncEngine, rateLimitPause: opts.rateLimitPause, now: opts.now });
   const managementToken = process.env.MANAGEMENT_API_TOKEN?.trim();
   const now = opts.now ?? Date.now;
@@ -272,6 +269,13 @@ export async function apiRoutes(
   });
   // Every authenticated mutation request, refused ones included, is written to admin_audit_logs when it is answered.
   registerAdminAudit(fastify, db, identityOf);
+
+  // --- What the route groups in api/ share ---
+  const waitsFor: ApiContext['waitsFor'] = integrationId => {
+    const hold = integrationId ? maintenanceHoldOf(db, integrationId, now()) : null;
+    return hold ? { maintenance: hold } : {};
+  };
+  const context: ApiContext = { db, syncEngine, rateLimitPause: opts.rateLimitPause, queueWorker: opts.queueWorker, now, requestAuthMode, waitsFor };
 
   // --- Health Check ---
   fastify.get('/health', async (_req, reply) => {
@@ -414,239 +418,7 @@ export async function apiRoutes(
   fastify.get('/stats/queue-hourly', async () => ({ hours: db.getQueueHourlyStats(24) }));
 
   // --- Connections: named Jira sites and Freshworks accounts ---
-  /** Credentials never leave the server: only an allowlist of non-secret fields is returned. */
-  const safeConnection = (connection: Connection) => {
-    const usedBy = db.getIntegrationsUsingConnection(connection.id);
-    const base = { id: connection.id, name: connection.name, type: connection.type, createdAt: connection.createdAt, updatedAt: connection.updatedAt, usedBy };
-    if (connection.type === 'jira') {
-      const { baseUrl, email, serviceAccountId, cloudId } = connection.config;
-      return { ...base, config: { baseUrl, email, serviceAccountId, ...(cloudId ? { cloudId } : {}) } };
-    }
-    const { platform, domain, serviceAgentId, dateTimezone } = connection.config;
-    return { ...base, config: { platform, domain, serviceAgentId, dateTimezone } };
-  };
-  /** A connection whose configuration cannot be read: no `config`, only the fixed reason (never the stored text). */
-  const unreadableConnection = (connection: UnreadableConnection) => ({
-    id: connection.id, name: connection.name, type: connection.type, createdAt: connection.createdAt, updatedAt: connection.updatedAt,
-    usedBy: db.getIntegrationsUsingConnection(connection.id), unreadable: true as const, error: connection.unreadable.message
-  });
-
-  /** Tests the credentials against the provider and fills in the bot identity when none was given. */
-  const verifyConnection = async (type: Connection['type'], config: JiraConfig | FreshConfig, log: FastifyRequest['log']):
-    Promise<{ ok: true; config: JiraConfig | FreshConfig; user?: any; agent?: any } | { ok: false; error: string }> => {
-    if (type === 'jira') {
-      const jira = config as JiraConfig;
-      const test = await new JiraClient(jira).testConnection();
-      if (!test.success) {
-        // A scoped token (always the case for service accounts) is rejected on the site URL with a bare 401.
-        const hint = test.status === 401 && !jira.cloudId
-          ? '. If this is a scoped API token or a service account, enable "Scoped API token / service account"' : '';
-        return { ok: false, error: `Connection failed: ${test.error}${hint}` };
-      }
-      return { ok: true, user: test.user, config: { ...jira, serviceAccountId: jira.serviceAccountId || test.user?.accountId } };
-    }
-    // A removed time zone (null) is stored as an absent one.
-    const fresh = { ...config as FreshConfig, dateTimezone: (config as FreshConfig).dateTimezone ?? undefined };
-    const test = await new FreshClient(fresh).testConnection();
-    if (!test.success) {
-      log.warn({ error: test.error, domain: fresh.domain, platform: fresh.platform }, 'Freshworks connection test failed');
-      return { ok: false, error: `Connection failed: ${test.error}` };
-    }
-    return { ok: true, agent: test.agent, config: { ...fresh, serviceAgentId: fresh.serviceAgentId || test.agent?.id } };
-  };
-
-  /**
-   * Turns the `apiGateway` request flag into the stored route: a resolved `cloudId` for scoped tokens, none otherwise.
-   * Runs after the request checks and right before the credential test, so a rejected request makes no remote call.
-   */
-  const withJiraRoute = async (config: JiraConfig & { apiGateway?: boolean }): Promise<{ ok: true; config: JiraConfig } | { ok: false; error: string }> => {
-    const { apiGateway, ...rest } = config;
-    if (!apiGateway) return { ok: true, config: rest };
-    try {
-      return { ok: true, config: { ...rest, cloudId: await JiraClient.resolveCloudId(rest.baseUrl) } };
-    } catch (err) {
-      return { ok: false, error: `Could not resolve the Jira cloud ID: ${err instanceof Error ? err.message : 'unknown error'}` };
-    }
-  };
-
-  fastify.get('/connections', async (req: FastifyRequest, reply: FastifyReply) => {
-    const query = z.object({ type: z.enum(['jira', 'fresh']).optional() }).strict().safeParse(req.query);
-    if (!query.success) return reply.code(400).send({ error: 'Invalid connections query' });
-    // One connection that cannot be read is listed with its reason instead of failing the list, so it can be replaced.
-    return { connections: db.listConnections(query.data.type).map(entry => 'unreadable' in entry ? unreadableConnection(entry) : safeConnection(entry)) };
-  });
-
-  // What depends on a connection, for the operator to look at before changing it. Local data only: no provider is called.
-  fastify.get<{ Params: { id: string } }>('/connections/:id/dependencies', async (req, reply) => {
-    const dependencies = db.getConnectionDependencies(req.params.id);
-    if (!dependencies) return reply.code(404).send({ error: 'Connection not found' });
-    const response: ConnectionDependencies = { connectionId: req.params.id, generatedAt: new Date().toISOString(), ...dependencies };
-    return response;
-  });
-
-  /** Audit summary of a connection write: name, type and site, and whether the secret was set, replaced or kept. Never the email or the secret. */
-  const connectionAudit = (type: Connection['type'], name: string | undefined, config: { baseUrl?: string; domain?: string }, secret: 'set' | 'replaced' | 'kept') =>
-    ({ name, type, site: type === 'jira' ? config.baseUrl : config.domain, [type === 'jira' ? 'apiToken' : 'apiKey']: secret });
-
-  fastify.post('/connections', async (req: FastifyRequest, reply: FastifyReply) => {
-    const body = req.body as { type: Connection['type']; name: string; config: JiraConfig | FreshConfig };
-    auditDetails(req, { summary: connectionAudit(body.type, body.name, body.config as { baseUrl?: string; domain?: string }, 'set') });
-    const routed = body.type === 'jira' ? await withJiraRoute(body.config as JiraConfig) : { ok: true as const, config: body.config };
-    if (!routed.ok) return reply.code(400).send({ error: routed.error });
-    const verified = await verifyConnection(body.type, routed.config, req.log);
-    if (!verified.ok) return reply.code(400).send({ error: verified.error });
-    const now = new Date().toISOString();
-    const connection = { id: crypto.randomUUID(), type: body.type, name: body.name, config: verified.config, createdAt: now, updatedAt: now } as Connection;
-    db.saveConnection(connection);
-    auditDetails(req, { resourceId: connection.id });
-    return reply.code(201).send({ success: true, connection: safeConnection(db.getConnection(connection.id)!), user: verified.user, agent: verified.agent });
-  });
-
-  /** The 409 bodies of a site change name the rules that use the connection now: a list loaded earlier may be older. */
-  const unreadableSiteConflictBody = (id: string) => ({
-    error: 'This connection has synchronized records, and its stored configuration cannot be read, so the new site cannot be compared with the old one. ' +
-      'Confirm only if it is the site those records were synchronized with.',
-    requiresConfirmation: true,
-    usedBy: db.getIntegrationsUsingConnection(id)
-  });
-  /**
-   * PUT /connections/:id of a connection whose configuration cannot be read: the body replaces it whole. Nothing stored
-   * is reused, so the secret is required, and a connection with synchronized records needs `confirmSiteChange`, because
-   * its old site cannot be compared with the new one (Project Pitfalls §18, §25).
-   */
-  const replaceUnreadableConnection = async (req: FastifyRequest, reply: FastifyReply, unreadable: ConnectionUnreadableError) => {
-    const type = unreadable.connectionType;
-    const parsed = connectionUpdateSchemas[type].safeParse(req.body);
-    if (!parsed.success) return reply.code(400).send({ error: 'Invalid request body', details: validationDetails(parsed.error) });
-    const { name, config, confirmSiteChange } = parsed.data as { name?: string; config: any; confirmSiteChange?: boolean };
-    const secretField = type === 'jira' ? 'apiToken' : 'apiKey';
-    auditDetails(req, { summary: { ...connectionAudit(type, name, config, config[secretField] ? 'replaced' : 'kept'), unreadableReplaced: true } });
-    if (!config[secretField]) {
-      const message = `Enter the API ${type === 'jira' ? 'token' : 'key'}: the stored configuration of this connection cannot be read`;
-      return reply.code(400).send({ error: 'Invalid request body', details: { formErrors: [], fieldErrors: { config: [message] }, fields: { [`config.${secretField}`]: [message] } } });
-    }
-    if (confirmSiteChange !== true && db.connectionHasSyncData(unreadable.connectionId)) return reply.code(409).send(unreadableSiteConflictBody(unreadable.connectionId));
-    let replacement: JiraConfig | FreshConfig = config;
-    if (type === 'jira') {
-      const { serviceAccountId, ...rest } = config;
-      const routed = await withJiraRoute({ ...rest, ...(serviceAccountId ? { serviceAccountId } : {}) });
-      if (!routed.ok) return reply.code(400).send({ error: routed.error });
-      replacement = routed.config;
-    }
-    const verified = await verifyConnection(type, replacement, req.log);
-    if (!verified.ok) return reply.code(400).send({ error: verified.error });
-    const result = db.replaceUnreadableConnection({ id: unreadable.connectionId, name, config: verified.config, confirmSiteChange });
-    if (result.status === 'notFound') return reply.code(404).send({ error: 'Connection not found' });
-    if (result.status === 'siteChangeRequiresConfirmation') return reply.code(409).send(unreadableSiteConflictBody(unreadable.connectionId));
-    if (result.status === 'concurrentModification') {
-      return reply.code(409).send({ error: 'Connection was modified concurrently; retry the update' });
-    }
-    return { success: true, connection: safeConnection(result.connection), user: verified.user, agent: verified.agent };
-  };
-
-  fastify.put<{ Params: { id: string } }>('/connections/:id', async (req, reply) => {
-    let existing: Connection | null;
-    try {
-      existing = db.getConnection(req.params.id);
-    } catch (error) {
-      if (error instanceof ConnectionUnreadableError) return replaceUnreadableConnection(req, reply, error);
-      throw error;
-    }
-    if (!existing) return reply.code(404).send({ error: 'Connection not found' });
-    const parsed = connectionUpdateSchemas[existing.type].safeParse(req.body);
-    if (!parsed.success) return reply.code(400).send({ error: 'Invalid request body', details: validationDetails(parsed.error) });
-    const { name, config, confirmSiteChange } = parsed.data as { name?: string; config: any; confirmSiteChange?: boolean };
-    // A blank secret keeps the stored one, but only while the credential target is unchanged: otherwise the
-    // stored secret would be sent to the new host by the connection test.
-    const secretField = existing.type === 'jira' ? 'apiToken' : 'apiKey';
-    const reusedSecret = !config[secretField];
-    auditDetails(req, { summary: { ...connectionAudit(existing.type, name ?? existing.name, config, reusedSecret ? 'kept' : 'replaced'),
-      ...(confirmSiteChange === true && { siteChangeConfirmed: true }) } });
-    if (reusedSecret && connectionTargetKey(existing.type, config) !== connectionTargetKey(existing.type, existing.config)) {
-      const message = existing.type === 'jira'
-        ? 'Re-enter the API token when changing the site URL or email'
-        : 'Re-enter the API key when changing the domain or platform';
-      return reply.code(400).send({ error: 'Invalid request body', details: { formErrors: [], fieldErrors: { config: [message] }, fields: { [`config.${secretField}`]: [message] } } });
-    }
-    const siteChangeConflictBody = () => ({
-      error: 'This connection already has synchronized records; pointing it at a different site would pair them with unrelated records. Confirm the site change only if it is the same site under a new address.',
-      requiresConfirmation: true,
-      usedBy: db.getIntegrationsUsingConnection(existing.id)
-    });
-    // Existing links resolve the same keys/ids on whatever site the connection points at, so moving a connection
-    // that has synchronized records to another site needs an explicit confirmation.
-    if (connectionSiteKey(existing.type, config) !== connectionSiteKey(existing.type, existing.config)
-      && confirmSiteChange !== true && db.connectionHasSyncData(existing.id)) {
-      return reply.code(409).send(siteChangeConflictBody());
-    }
-    let merged: JiraConfig | FreshConfig;
-    if (existing.type === 'jira') {
-      const stored = existing.config as JiraConfig;
-      // Another account (e.g. a move to a service account) has another accountId: a bot ID carried over unchanged
-      // would make the echo filter skip the wrong author, so it is resolved again from the new credentials.
-      const staleBotId = config.email.trim().toLowerCase() !== stored.email.trim().toLowerCase()
-        && (config.serviceAccountId || '') === (stored.serviceAccountId || '');
-      const { serviceAccountId, ...rest } = config;
-      const routed = await withJiraRoute({ ...rest, ...(staleBotId || !serviceAccountId ? {} : { serviceAccountId }), apiToken: config.apiToken || stored.apiToken });
-      if (!routed.ok) return reply.code(400).send({ error: routed.error });
-      merged = routed.config;
-    } else {
-      const stored = existing.config as FreshConfig;
-      merged = { ...config, dateTimezone: config.dateTimezone === undefined ? stored.dateTimezone : config.dateTimezone, apiKey: config.apiKey || stored.apiKey };
-    }
-    const verified = await verifyConnection(existing.type, merged, req.log);
-    if (!verified.ok) return reply.code(400).send({ error: verified.error });
-    // Re-check existence, concurrent edits, and confirmSiteChange atomically after verification.
-    const result = db.updateConnectionIfSafe({
-      id: existing.id,
-      name,
-      config: verified.config,
-      expectedConfig: existing.config,
-      reusedSecret,
-      confirmSiteChange
-    });
-    if (result.status === 'notFound') return reply.code(404).send({ error: 'Connection not found' });
-    if (result.status === 'siteChangeRequiresConfirmation') return reply.code(409).send(siteChangeConflictBody());
-    if (result.status === 'concurrentModification') {
-      return reply.code(409).send({ error: 'Connection was modified concurrently; retry the update' });
-    }
-    return { success: true, connection: safeConnection(result.connection), user: verified.user, agent: verified.agent };
-  });
-
-  fastify.delete<{ Params: { id: string } }>('/connections/:id', async (req, reply) => {
-    const result = db.deleteConnection(req.params.id);
-    if (result.status === 'notFound') return reply.code(404).send({ error: 'Connection not found' });
-    if (result.status === 'inUse') {
-      return reply.code(409).send({ error: `Connection is used by integrations: ${result.integrations.map(item => item.name).join(', ')}`, usedBy: result.integrations });
-    }
-    return { success: true };
-  });
-
-  fastify.post<{ Params: { id: string } }>('/connections/:id/test', async (req, reply) => {
-    let existing: Connection | null;
-    try {
-      existing = db.getConnection(req.params.id);
-    } catch (error) {
-      // Nothing to test: the stored credentials cannot be read.
-      if (error instanceof ConnectionUnreadableError) return reply.code(409).send({ error: error.message });
-      throw error;
-    }
-    if (!existing) return reply.code(404).send({ error: 'Connection not found' });
-    const verified = await verifyConnection(existing.type, existing.config, req.log);
-    if (!verified.ok) return reply.code(400).send({ error: verified.error });
-    return { success: true, user: verified.user, agent: verified.agent };
-  });
-
-  // Read-only checks of what the connection can do (JFSHD-187); a failed check is a row of the 200 answer.
-  fastify.post<{ Params: { id: string } }>('/connections/:id/diagnostics', async (req, reply) => {
-    try {
-      return await diagnoseConnection({ db, syncEngine, rateLimitPause: opts.rateLimitPause, now }, req.params.id,
-        (req.body ?? {}) as ConnectionDiagnosticsInput);
-    } catch (error) {
-      if (error instanceof ConnectionDiagnosticsError) return reply.code(error.statusCode).send({ error: error.message });
-      throw error;
-    }
-  });
+  registerConnectionRoutes(fastify, context);
 
   // --- Settings: Alert Notifications (Slack / Teams / Discord / Opsgenie / Webhook) ---
   /**
@@ -778,12 +550,6 @@ export async function apiRoutes(
       return sendWindowError(reply, error);
     }
   });
-
-  /** `maintenance` of an answer to an accepted request: what holds the job it queued; nothing when the job can run. */
-  const waitsFor = (integrationId: string | null | undefined): { maintenance?: MaintenanceHold } => {
-    const hold = integrationId ? maintenanceHoldOf(db, integrationId, now()) : null;
-    return hold ? { maintenance: hold } : {};
-  };
 
   // --- Database backups ---
   const backupStatus = () => ({
@@ -2164,371 +1930,7 @@ export async function apiRoutes(
     return reply.send(renderTraceFile(db, [{ trace, lines: found.lines }], { version, build, filter: { id: trace.id } }, traceRecordContextDeps()));
   });
 
-  // --- Manual Sync Trigger ---
-  fastify.post('/sync/manual', async (req: FastifyRequest, reply: FastifyReply) => {
-    const body = req.body as { jiraKey?: string; freshTicketId?: number; integrationId?: string; resumeCreationRecovery?: true };
-
-    const jiraProject = body.jiraKey?.replace(/-\d+$/, '').toUpperCase();
-
-    // Records are identified within a connection, so the integration must be known: pick it when exactly one fits.
-    if (!body.integrationId) {
-      const candidates = db.getAllIntegrations().filter(rule => rule.enabled && rule.jiraConnectionId && rule.freshConnectionId &&
-        (jiraProject ? rule.direction !== 'FRESH_TO_JIRA' && rule.jiraProjectKey.toUpperCase() === jiraProject : rule.direction !== 'JIRA_TO_FRESH'));
-      // Several rules can match: the one that already links the record is the only sensible target.
-      const linked = candidates.length > 1 ? candidates.filter(c => (body.jiraKey
-        ? db.getSyncLinkByJiraKey(c.jiraConnectionId!, body.jiraKey)
-        : db.getSyncLinkByFreshId(c.freshConnectionId!, Number(body.freshTicketId)))?.integrationId === c.id) : [];
-      const chosen = linked.length === 1 ? linked : candidates;
-      if (chosen.length !== 1) {
-        return reply.code(400).send({ error: `integrationId is required: ${chosen.length ? 'several integrations match' : 'no enabled integration with connections matches'} this record` });
-      }
-      body.integrationId = chosen[0].id;
-    }
-    const integration = db.getIntegration(body.integrationId);
-    if (!integration) return reply.code(404).send({ error: 'Integration not found' });
-    if (!integration.enabled) return reply.code(400).send({ error: 'Integration is disabled' });
-    if (!integration.jiraConnectionId || !integration.freshConnectionId) return reply.code(400).send({ error: 'Integration has no Jira and Freshworks connections assigned' });
-    if ((body.jiraKey && integration.direction === 'FRESH_TO_JIRA') || (body.freshTicketId && integration.direction === 'JIRA_TO_FRESH')) {
-      return reply.code(400).send({ error: 'Integration does not permit the requested sync direction' });
-    }
-    if (body.jiraKey && jiraProject !== integration.jiraProjectKey.toUpperCase()) {
-      return reply.code(400).send({ error: `Jira issue ${body.jiraKey} does not belong to project ${integration.jiraProjectKey} of the selected integration` });
-    }
-    const link = body.jiraKey ? db.getSyncLinkByJiraKey(integration.jiraConnectionId, body.jiraKey) : db.getSyncLinkByFreshId(integration.freshConnectionId, body.freshTicketId!);
-    if (link && link.integrationId !== body.integrationId) return reply.code(409).send({ error: 'Entity is already linked under another integration' });
-    if (body.resumeCreationRecovery && !link?.metadata?.creationRecoveryNeedsReview) {
-      return reply.code(409).send({ error: 'The selected record does not have a linked creation that needs recovery review' });
-    }
-
-    const jobId = crypto.randomUUID();
-    auditDetails(req, { resourceId: body.integrationId, summary: { jobId, jiraKey: body.jiraKey, freshTicketId: body.freshTicketId } });
-    db.pushQueueJob({
-      id: jobId,
-      type: 'MANUAL_SYNC',
-      payload: body.resumeCreationRecovery && link ? { ...body, linkId: link.id } : body,
-      maxAttempts: 3
-    });
-
-    return { success: true, jobId, ...waitsFor(body.integrationId) };
-  });
-
-  fastify.get('/queue', async (req: FastifyRequest, reply: FastifyReply) => {
-    const upper = <T extends readonly [string, ...string[]]>(values: T) => z.string().transform(value => value.toUpperCase()).pipe(z.enum(values));
-    const query = z.object({
-      status: upper(['FAILED', 'PENDING', 'PROCESSING', 'COMPLETED'] as const).default('FAILED'),
-      limit: z.coerce.number().int().min(1).max(200).default(50),
-      offset: z.coerce.number().int().min(0).default(0),
-      integrationId: z.string().trim().min(1).max(200).optional(),
-      tier: upper(QUEUE_TIERS).optional(),
-      // What holds a PENDING job now; only PENDING jobs wait.
-      hold: upper(['READY', 'MAINTENANCE', 'SCHEDULE', 'RATE_LIMIT', 'CONNECTION', 'RECORD_BUSY', 'RETRY', 'DELAY'] as const).optional()
-    }).strict().safeParse(req.query);
-    if (!query.success || (query.data.hold && query.data.status !== 'PENDING')) return reply.code(400).send({ error: 'Invalid queue query' });
-    const { status, limit, offset, integrationId, tier, hold } = query.data;
-    const { rules, invalid } = db.listIntegrations();
-    // Every gate is read once for the whole page, the way the worker reads it; nothing here calls a provider.
-    const waitContext = status === 'PENDING' ? queueWaitContext({
-      db, rules, syncEngine, rateLimitPause: opts.rateLimitPause, runningKeys: opts.queueWorker?.runningDedupKeys(), now: now()
-    }) : null;
-    const { jobs, total } = db.listQueueJobs(status, limit, offset, {
-      integrationId, priority: tier ? QUEUE_PRIORITY[tier] : undefined, hold, wait: waitContext ? queueWaitSql(waitContext) : undefined
-    });
-    const ruleInfo = new Map<string, NonNullable<QueueListJob['rule']>>([
-      ...rules.map(rule => [rule.id, { name: rule.name, enabled: rule.enabled, unreadable: false }] as const),
-      ...invalid.map(rule => [rule.id, { name: rule.name, enabled: rule.enabled, unreadable: true }] as const)
-    ]);
-    const resolver = recordRefResolver(db);
-    return {
-      jobs: jobs.map((row): QueueListJob => {
-        const { jiraUrl, freshUrl } = resolver.refs(row.integrationId, row.jiraKey, row.freshTicketId);
-        // The rule lets the Queue page offer the error hint's fix; the payload itself is never returned.
-        return {
-          id: row.id, type: row.type as QueueListJob['type'], status: row.status as QueueListJob['status'],
-          attempts: row.attempts, maxAttempts: row.maxAttempts, retryBudget: row.retryBudget, lastError: redactError(row.lastError),
-          scheduledAt: row.scheduledAt, createdAt: row.createdAt, updatedAt: row.updatedAt, entity: row.entity,
-          integrationId: row.integrationId,
-          direction: row.direction ?? null, jiraKey: row.jiraKey ?? null, freshTicketId: row.freshTicketId ?? null,
-          rule: row.integrationId ? ruleInfo.get(row.integrationId) ?? null : null,
-          tier: QUEUE_TIERS.find(name => QUEUE_PRIORITY[name] === row.priority) ?? null,
-          lastDeferral: row.deferralReason && row.deferredAt ? { reason: redactError(row.deferralReason) ?? '', at: row.deferredAt } : null,
-          jiraUrl, freshUrl,
-          ...(waitContext ? { wait: explainWait(row, waitContext) } : {})
-        };
-      }),
-      total
-    };
-  });
-
-  // `held`: how many of the requeued jobs wait for maintenance; absent when none does.
-  fastify.post('/queue/retry-all', async () => {
-    const rules = new Map<string | null, number>();
-    const result = db.retryFailedJobs(undefined, rules);
-    const maintenance = readMaintenance(db, now());
-    const held = [...rules].reduce((sum, [id, count]) => sum + (maintenance.holds(id === null ? null : db.getRuleConnections(id)) ? count : 0), 0);
-    return { ...result, ...(held && { held }) };
-  });
-
-  fastify.post('/queue/:id/retry', async (req: FastifyRequest<{ Params: { id: string } }>, reply: FastifyReply) => {
-    const job = db.getQueueJob(req.params.id);
-    if (!job) return reply.code(404).send({ error: 'Queue job not found' });
-    if (job.status !== 'FAILED') return reply.code(409).send({ error: 'Only FAILED jobs can be retried' });
-    return { ...db.retryFailedJobs([job.id]), ...waitsFor(job.integrationId) };
-  });
-
-  fastify.delete('/queue/failed', async (req: FastifyRequest) => {
-    const deleted = db.deleteFailedJobs();
-    req.log.info({ deleted }, 'Dismissed failed queue jobs');
-    return { deleted };
-  });
-
-  fastify.delete('/queue/:id', async (req: FastifyRequest<{ Params: { id: string } }>, reply: FastifyReply) => {
-    const job = db.getQueueJob(req.params.id);
-    if (!job) return reply.code(404).send({ error: 'Queue job not found' });
-    if (job.status !== 'FAILED') return reply.code(409).send({ error: 'Only FAILED jobs can be dismissed' });
-    const deleted = db.deleteFailedJobs([job.id]);
-    req.log.info({ deleted }, 'Dismissed failed queue jobs');
-    return { deleted };
-  });
-
-  fastify.get('/queue/jobs/:id', async (req: FastifyRequest<{ Params: { id: string } }>, reply: FastifyReply) => {
-    const job = db.getQueueJob(req.params.id);
-    if (!job) return reply.code(404).send({ error: 'Queue job not found' });
-    const lastError = redactError(job.lastError);
-    return { job: { ...job, lastError } };
-  });
-
-  fastify.get('/links', async (req: FastifyRequest, reply: FastifyReply) => {
-    const query = z.object({
-      limit: z.coerce.number().int().min(1).max(200).default(50),
-      offset: z.coerce.number().int().min(0).default(0),
-      q: z.string().trim().max(100).optional(),
-      attention: z.literal('1').optional(),
-      integrationId: z.string().trim().min(1).max(200).optional()
-    }).strict().safeParse(req.query);
-    if (!query.success) return reply.code(400).send({ error: 'Invalid links query' });
-    const effects = new Map<string, ReturnType<typeof db.listSideEffectIntents>>();
-    const effectsOf = (integrationId: string) => {
-      if (!effects.has(integrationId)) effects.set(integrationId, db.listSideEffectIntents(integrationId));
-      return effects.get(integrationId)!;
-    };
-    const { attention, ...paging } = query.data;
-    const { links, total } = db.listSyncLinks({
-      ...paging,
-      filter: attention ? link => {
-        const state = linkState(link, effectsOf(link.integrationId).some(effect => effect.linkId === link.id));
-        return state === 'NEEDS_REVIEW' || state === 'MISSING_REMOTE' || state === 'RECOVERY_PENDING';
-      } : undefined
-    });
-    const integrations = new Map<string, IntegrationRule | null>();
-    const integrationOf = (id: string) => {
-      if (!integrations.has(id)) {
-        let rule: IntegrationRule | null;
-        // A rule whose configuration cannot be parsed gives no name and no URLs instead of a failed list.
-        try { rule = db.getIntegration(id); } catch { rule = null; }
-        integrations.set(id, rule);
-      }
-      return integrations.get(id)!;
-    };
-    // Unreadable credentials (encrypted rows without the key) give null URLs instead of a failed list.
-    const connectionOf = connectionReader(db);
-    return {
-      links: links.map(link => {
-        const rule = integrationOf(link.integrationId);
-        return linkRow(link, rule, connectionOf(rule?.jiraConnectionId), connectionOf(rule?.freshConnectionId),
-          effectsOf(link.integrationId).filter(effect => effect.linkId === link.id));
-      }),
-      total
-    };
-  });
-
-  // One pair for the expanded row of the Synced issues page: read-only, no provider call, a whitelist (Project Pitfalls §13).
-  fastify.get('/links/:id/details', async (req: FastifyRequest, reply: FastifyReply) => {
-    const params = z.object({ id: z.string().trim().min(1).max(200) }).safeParse(req.params);
-    const query = z.object({}).strict().safeParse(req.query);
-    if (!params.success || !query.success) return reply.code(400).send({ error: 'Invalid link details query' });
-    const link = db.getSyncLinkByLinkId(params.data.id);
-    if (!link) return reply.code(404).send({ error: 'Sync link not found' });
-    let rule: IntegrationRule | null;
-    // A rule whose configuration cannot be parsed gives no name and no URLs (Project Pitfalls §25).
-    try { rule = db.getIntegration(link.integrationId); } catch { rule = null; }
-    const connectionOf = connectionReader(db);
-    // The pair's history: the runs of its Freshworks ticket under its rule (an indexed walk, §27). The ticket id stays
-    // when the Jira issue moves, and sub-task runs carry their parent's ticket.
-    const { runs, nextCursor } = db.searchLogRuns({ limit: 5, filters: { q: `#${link.freshTicketId}`, integrationId: link.integrationId } });
-    const details: LinkDetails = {
-      link: linkRow(link, rule, connectionOf(rule?.jiraConnectionId), connectionOf(rule?.freshConnectionId),
-        db.listSideEffectIntents(link.integrationId).filter(effect => effect.linkId === link.id)),
-      jira: linkSideState(link.metadata?.jiraSnapshot),
-      fresh: linkSideState(link.metadata?.freshSnapshot),
-      runs: runs.map(run => ({
-        runId: run.runId, status: run.status, attempts: run.attempts, startedAt: run.startedAt, endedAt: run.endedAt,
-        triggerSource: run.triggerSource, action: run.action, direction: run.direction, ruleVersion: run.ruleVersion, jiraKey: run.jiraKey, freshId: run.freshId,
-        message: redactMarkers(run.message ?? ''),
-        error: run.error ? redactMarkers(redactError(run.error) ?? '') : undefined
-      })),
-      moreRuns: nextCursor !== null
-    };
-    return details;
-  });
-
-  fastify.get('/integrations/:id/links', async (req: FastifyRequest<{ Params: { id: string }; Querystring: { jiraKey?: string; freshTicketId?: string } }>, reply: FastifyReply) => {
-    const rule = db.getIntegration(req.params.id);
-    if (!rule) return reply.code(404).send({ error: 'Integration not found' });
-    const query = z.object({ jiraKey: text.optional(), freshTicketId: positiveId.optional() }).strict()
-      .refine(value => Boolean(value.jiraKey) !== Boolean(value.freshTicketId)).safeParse(req.query);
-    if (!query.success) return reply.code(400).send({ error: 'Provide exactly one valid entity identifier' });
-    if (!rule.jiraConnectionId || !rule.freshConnectionId) return { link: null };
-    const found = query.data.jiraKey ? db.getSyncLinkByJiraKey(rule.jiraConnectionId, query.data.jiraKey) : db.getSyncLinkByFreshId(rule.freshConnectionId, query.data.freshTicketId!);
-    if (!found || found.integrationId !== req.params.id) return { link: null };
-    return { link: { id: found.id, integrationId: found.integrationId, jiraIssueId: found.jiraIssueId,
-      jiraIssueKey: found.jiraIssueKey, freshTicketId: found.freshTicketId, lastSyncedAt: found.lastSyncedAt,
-      creationRecoveryNeedsReview: found.metadata?.creationRecoveryNeedsReview,
-      state: linkState(found, db.getLinkIdsWithSideEffectIntents(found.integrationId).has(found.id), rule.freshClosedStatuses) } };
-  });
-
-  fastify.delete('/integrations/:id/links/:linkId', async (req: FastifyRequest<{ Params: { id: string; linkId: string } }>, reply: FastifyReply) => {
-    const link = db.getSyncLinkById(req.params.id, req.params.linkId);
-    if (!link || link.integrationId !== req.params.id) return reply.code(404).send({ error: 'Sync link not found' });
-    const clients = syncEngine.getClients(link.integrationId);
-    if (!clients) return reply.code(502).send({ error: 'Provider configuration is unavailable' });
-    const result = await syncEngine.withLinkLock(link.id, async () => {
-      const checks = await Promise.allSettled([
-        clients.jiraClient.getIssue(link.jiraIssueKey),
-        clients.freshClient.getTicket(link.freshTicketId)
-      ]);
-      const [jiraCheck, freshCheck] = checks;
-      if (jiraCheck.status === 'fulfilled') return { status: 'exists' as const };
-      if (jiraCheck.reason?.response?.status !== 404) return { status: 'unconfirmed' as const };
-      if (freshCheck.status === 'fulfilled') {
-        const id = freshCheck.value?.id;
-        if (!((typeof id === 'number' && Number.isSafeInteger(id)) || (typeof id === 'string' && /^[1-9]\d*$/.test(id))) || Number(id) !== link.freshTicketId) {
-          return { status: 'unconfirmed' as const };
-        }
-        if (freshCheck.value?.deleted !== true) return { status: 'exists' as const };
-      } else if (freshCheck.reason?.response?.status !== 404) return { status: 'unconfirmed' as const };
-      return db.retireSyncLink(link.integrationId, link.id, link.jiraIssueKey, link.freshTicketId);
-    });
-    if (!result.acquired || result.value?.status === 'processing') return reply.code(409).send({ error: 'Sync link is being processed' });
-    if (result.value?.status === 'exists') return reply.code(409).send({ error: 'A linked provider record still exists' });
-    if (result.value?.status === 'unconfirmed') return reply.code(502).send({ error: 'Unable to confirm that both provider records are absent' });
-    if (result.value?.status !== 'removed') return reply.code(404).send({ error: 'Sync link not found' });
-    return { success: true, removed: true, pendingJobsRemoved: result.value.pendingJobsRemoved };
-  });
-
-  const sendManualLinkError = (reply: FastifyReply, error: unknown) => {
-    if (error instanceof ManualLinkError) return reply.code(error.statusCode).send({ error: error.message, ...error.details });
-    throw error;
-  };
-
-  // Link an existing Jira issue with an existing Freshworks ticket (JFSHD-108).
-  fastify.post('/integrations/:id/links', async (req: FastifyRequest<{ Params: { id: string } }>, reply: FastifyReply) => {
-    const request = req.body as Parameters<ManualLinkService['link']>[1];
-    // The pairing artifacts are written to Jira and Freshworks inside this request, not through the queue, so the
-    // maintenance pause cannot hold them: refuse them instead. Without artifacts a link writes nothing remote.
-    const maintenance = request.pairingArtifacts !== false ? maintenanceHoldOf(db, req.params.id, now()) : null;
-    if (maintenance) {
-      if (!db.integrationExists(req.params.id)) return reply.code(404).send({ error: 'Integration not found' });
-      const orLink = 'or link without pairing artifacts (they are written to Jira and Freshworks at once)';
-      return reply.code(409).send({ error: maintenanceState(db).paused ? `Sync is paused for maintenance; resume it, ${orLink}` : `${maintenance.detail}. Wait for its end, ${orLink}` });
-    }
-    try {
-      // The sub-task and task counts are for link reconcile; this route answers as before.
-      const { subtasks: _subtasks, tasks: _tasks, ...result } = await manualLinks.link(req.params.id, request, requestAuthMode.get(req));
-      auditDetails(req, { summary: { linkId: result.link?.id, jiraKey: request.jiraKey, freshTicketId: request.freshTicketId } });
-      return reply.code(201).send({ ...result, ...(result.jobId && waitsFor(req.params.id)) });
-    } catch (error) {
-      return sendManualLinkError(reply, error);
-    }
-  });
-
-  // Bulk link of existing pairs from the operator's list (JFSHD-185). The dashboard reads the file and sends its pairs a
-  // few at a time: first the check, which stores nothing, then the ready ones. Neither writes to Jira or Freshworks, so
-  // both work while sync is paused for maintenance.
-  const bulkLink = async (req: FastifyRequest<{ Params: { id: string } }>, reply: FastifyReply, link?: { basis: string; actor?: string }) => {
-    const { pairs } = req.body as { pairs: PairRequest[] };
-    try {
-      const result = await bulkLinkPairs({ db, manualLinks, rateLimitPause: opts.rateLimitPause }, req.params.id, pairs, link);
-      if (link) {
-        // Counts only: neither the pairs nor anything else of the operator's file.
-        const counts: Record<string, number> = {};
-        for (const { status } of result.rows) counts[status] = (counts[status] ?? 0) + 1;
-        auditDetails(req, { summary: { pairs: pairs.length, ...counts, unprocessed: pairs.length - result.rows.length } });
-      }
-      return result;
-    } catch (error) {
-      if (error instanceof ConnectionUnreadableError) return reply.code(409).send({ error: error.message });
-      return sendManualLinkError(reply, error);
-    }
-  };
-  fastify.post('/integrations/:id/links/bulk/check', async (req: FastifyRequest<{ Params: { id: string } }>, reply: FastifyReply) => bulkLink(req, reply));
-  fastify.post('/integrations/:id/links/bulk', async (req: FastifyRequest<{ Params: { id: string } }>, reply: FastifyReply) =>
-    bulkLink(req, reply, { basis: (req.body as { basis: string }).basis, actor: requestAuthMode.get(req) }));
-
-  // Unlink a live pair; both provider records stay as they are.
-  fastify.post('/integrations/:id/links/:linkId/unlink', async (req: FastifyRequest<{ Params: { id: string; linkId: string } }>, reply: FastifyReply) => {
-    try {
-      const result = await manualLinks.unlink(req.params.id, req.params.linkId, req.body as Parameters<ManualLinkService['unlink']>[2], requestAuthMode.get(req));
-      return { success: true, ...result };
-    } catch (error) {
-      return sendManualLinkError(reply, error);
-    }
-  });
-
-  /**
-   * Forced resync of one pair (JFSHD-104): a MANUAL-tier RESYNC_LINK job that `SyncEngine.resyncLink` runs with
-   * `forceFieldSync`, in the given direction or, without one, as the rule's resync chooses. A waiting resync job of the
-   * pair is returned instead. The link state gates of the push buttons apply (Project Pitfalls §13): a pair in review,
-   * with a creation still being recovered or with a record reported missing is refused, and so is a direction whose
-   * handler would throw on the pair's pending Jira work or copy its unfinished Jira status. Accepted while paused for maintenance; the job waits (§23).
-   */
-  fastify.post('/integrations/:id/links/:linkId/resync', async (req: FastifyRequest<{ Params: { id: string; linkId: string } }>, reply: FastifyReply) => {
-    const direction = (req.body as { direction?: 'JIRA_TO_FRESH' | 'FRESH_TO_JIRA' } | undefined)?.direction;
-    const rule = db.getIntegration(req.params.id);
-    if (!rule) return reply.code(404).send({ error: 'Integration not found' });
-    const link = db.getSyncLinkById(rule.id, req.params.linkId);
-    if (!link || link.integrationId !== rule.id) return reply.code(404).send({ error: 'Sync link not found' });
-    if (!rule.enabled) return reply.code(400).send({ error: 'Integration is disabled' });
-    if (!rule.jiraConnectionId || !rule.freshConnectionId) return reply.code(400).send({ error: 'Integration has no Jira and Freshworks connections assigned' });
-    if (direction && rule.direction !== 'BIDIRECTIONAL' && rule.direction !== direction) {
-      return reply.code(400).send({ error: 'Integration does not permit the requested sync direction' });
-    }
-    try {
-      if (!syncEngine.getClients(rule.id)) return reply.code(400).send({ error: 'Jira and Freshworks connections are required for resync' });
-    } catch (error) {
-      if (error instanceof ConnectionUnreadableError) return reply.code(409).send({ error: error.message });
-      throw error;
-    }
-    const metadata = link.metadata;
-    if (metadata?.creationRecoveryNeedsReview) {
-      return reply.code(409).send({ error: 'The pair is waiting for a creation recovery review; resume it from Freshworks (POST /api/sync/manual with resumeCreationRecovery) instead' });
-    }
-    if (metadata?.pendingCreationRecovery) return reply.code(409).send({ error: 'The creation of this pair is still being recovered; resync it once the recovery has finished' });
-    if (metadata?.missingRemote) return reply.code(409).send({ error: 'A record of this pair was reported missing; push the pair to check both records again, or retire or unlink it' });
-    // The Jira -> Freshworks handler throws while a Jira description image repair is pending; Freshworks -> Jira finishes it.
-    if (metadata?.pendingJiraDescription && direction !== 'FRESH_TO_JIRA') {
-      return reply.code(409).send({ error: 'A Jira description image repair of this pair is pending; resync it with direction FRESH_TO_JIRA, which finishes the repair' });
-    }
-    // A forced run from Jira would copy the intermediate status of an unfinished transition path to Freshworks (§30). On a
-    // JIRA_TO_FRESH rule a run without a direction is one too (resyncLink diverts only rules that sync Freshworks -> Jira);
-    // there the next ordinary Jira -> Freshworks run drops the flag.
-    if ((metadata?.pendingPostCreate || metadata?.pendingJiraTransition) && (direction ?? rule.direction) === 'JIRA_TO_FRESH') {
-      return reply.code(409).send({ error: rule.direction === 'JIRA_TO_FRESH'
-        ? 'A Jira status of this pair is still pending; the next scheduled Jira -> Freshworks sync of the pair clears it, then resync it'
-        : 'A Jira status of this pair is still being written; resync it without a direction or with FRESH_TO_JIRA' });
-    }
-    const queued = db.enqueueLinkResync(rule.id, link, direction);
-    if (!queued) return reply.code(409).send({ error: 'A resync of this pair in the other direction is already queued' });
-    return reply.code(202).send({ success: true, ...queued, ...waitsFor(rule.id) });
-  });
-
-  fastify.get('/integrations/:id/ignored-records', async (req: FastifyRequest<{ Params: { id: string } }>, reply: FastifyReply) => {
-    if (!db.integrationExists(req.params.id)) return reply.code(404).send({ error: 'Integration not found' });
-    return { records: db.listIgnoredRecords(req.params.id) };
-  });
-
-  fastify.delete('/integrations/:id/ignored-records/:recordId', async (req: FastifyRequest<{ Params: { id: string; recordId: string } }>, reply: FastifyReply) => {
-    if (!db.integrationExists(req.params.id)) return reply.code(404).send({ error: 'Integration not found' });
-    if (!db.deleteIgnoredRecord(req.params.id, req.params.recordId)) return reply.code(404).send({ error: 'Ignored record not found' });
-    return { success: true };
-  });
+  // --- Manual sync, queue, links ---
+  registerQueueRoutes(fastify, context);
+  registerLinkRoutes(fastify, context);
 }

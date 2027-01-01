@@ -1253,7 +1253,7 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
   (`src/services/sync/linkSnapshots.ts`) says so: Freshworks snapshot status 4, 5 or a code in the rule's
   `freshClosedStatuses` **and** Jira snapshot `statusCategory === 'done'`. The decision uses the link alone, never a
   remote call or a status label, and anything unknown is active. Every caller that tells closed from active passes
-  the rule's `freshClosedStatuses` (`pollingService.ts`, `linkRow`, the pair lookup of `api.ts`); the attention filter
+  the rule's `freshClosedStatuses` (`pollingService.ts`, `linkRow`, the pair lookup of `linkRoutes.ts`); the attention filter
   of `GET /api/links` and the Inbox read only the other states. A caller without the list classifies a pair in a
   custom closed status as active, which is the safe side.
 - **Rule:** new link state that is finished "on the next run" must keep the pair active. Today that is
@@ -2291,7 +2291,7 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
   `X-RateLimit-Sublimit-*`, no `X-RateLimit-Total`; the next request after that wait succeeded.
 - **Known remainders:** Freshservice sublimits share the site's one bucket: the spacing and the hold follow a sublimit
   only until the next response from another endpoint (budget of 500 again, not a new window) resets them, so with mixed
-  traffic a sublimit is normally met as a 429 with `Retry-After`; clients built per request in `src/routes/api.ts`
+  traffic a sublimit is normally met as a 429 with `Retry-After`; clients built per request in `src/routes`
   (connection checks, auto-map) and attachment downloads (`attachmentDownloader`) are not paced, and a downloader 429 is not classified as a rate limit;
   the metadata routes (`/api/jira/*`, `/api/fresh/metadata`) use the engine's paced clients and pause the site on a 429
   (`metadataFailure`, §33); catalogue reads send no page to a paused or held site, but the other metadata requests do
