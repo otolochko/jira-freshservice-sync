@@ -248,10 +248,12 @@ test('the link stores each pair as a single link without artifacts does, and wri
     const link = f.db.getSyncLinkByFreshId(f.ids.freshConnectionId, n)!;
     const seeds = ['synced_comments', 'synced_attachments'].map(table => f.raw.prepare(`SELECT * FROM ${table} WHERE sync_link_id = ?`).all(link.id)
       .map(({ id: _id, sync_link_id: _link, created_at: _created, synced_at: _synced, ...rest }: any) => rest));
-    return JSON.stringify([link.integrationId, link.jiraConnectionId, link.freshConnectionId, link.metadata, seeds]).replaceAll(String(1000 + n), 'ISSUE').replaceAll(String(5000 + n), 'NOTE')
+    // The connection ids stay out of the text: a random id can hold one of these numbers by chance.
+    const text = JSON.stringify([link.metadata, seeds]).replaceAll(String(1000 + n), 'ISSUE').replaceAll(String(5000 + n), 'NOTE')
       .replaceAll(`SD-${n}`, 'KEY').replaceAll(`att-${n}`, 'ATT').replace(/(issue|ticket) \d+/g, '$1');
+    return [link.integrationId, link.jiraConnectionId, link.freshConnectionId, text];
   });
-  assert.equal(byBulk, bySingle, 'same connections, baselines, signatures and seeds');
+  assert.deepEqual(byBulk, bySingle, 'same connections, baselines, signatures and seeds');
 
   assert.deepEqual(f.writes, [], 'no comment, note, link or field, although the rule configures them');
   assert.equal(f.raw.prepare('SELECT COUNT(*) AS n FROM queue_jobs').get().n, 0, 'no sync is queued');
@@ -493,7 +495,8 @@ test('the audit holds one entry with counts per link request, none per check, an
   const entries = f.raw.prepare('SELECT * FROM admin_audit_logs ORDER BY rowid').all() as any[];
   assert.deepEqual(entries.map(entry => [entry.action, entry.resource_id, entry.outcome]), [['link.bulk_create', 'rule-1', 200], ['link.bulk_create', 'rule-1', 409]]);
   assert.match(JSON.stringify(entries[0]), /\\"pairs\\":4,\\"LINKED\\":1,\\"ALREADY_LINKED\\":1,\\"FAILED\\":1,\\"unprocessed\\":1/);
-  assert.doesNotMatch(JSON.stringify(entries), new RegExp(`${SECRET}|7700|8800`));
+  // Without the random ids, which can hold these digits by chance.
+  assert.doesNotMatch(JSON.stringify(entries.map(({ id: _id, ...entry }) => entry)), new RegExp(`${SECRET}|7700|8800`));
 });
 
 test('no text of a provider or a record reaches an answer, the activity log or the server output', async t => {

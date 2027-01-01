@@ -24,7 +24,7 @@ function jiraAnswer(path: string): Fake {
     [/\/myself$/, { accountId: 'account-1', emailAddress: 'bot@example.invalid' }],
     [/\/project\/search$/, { values: [{ id: '10', key: 'PROJ' }] }],
     [/\/project\/PROJ$/, { id: '10', key: 'PROJ', issueTypes: [{ id: '10001', name: 'Task' }] }],
-    [/\/api\/3\/search(\/jql)?$/, { issues: [{ id: '555' }] }],
+    [/\/api\/3\/search(\/jql)?$/, { issues: [{ id: 'SECRET-ISSUE-ID' }] }],
     [/\/statuses$/, [{ id: '10001', name: 'Task', statuses: [] }]],
     [/\/field$/, [{ id: 'summary' }]],
     [/\/priority$/, [{ name: 'High' }]],
@@ -449,6 +449,6 @@ test('no result holds provider text, a credential or record content', async t =>
   }
   const f = fixture(t);
   for (const id of [f.jira(), f.fresh()]) {
-    assert.doesNotMatch(JSON.stringify(await f.run(id)), /SECRET|jira-secret-token|fresh-secret-key|bot@example|987654|555|account-1/);
+    assert.doesNotMatch(JSON.stringify(await f.run(id)), /SECRET|jira-secret-token|fresh-secret-key|bot@example|987654|account-1/);
   }
 });

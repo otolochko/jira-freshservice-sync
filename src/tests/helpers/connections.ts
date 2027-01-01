@@ -38,3 +38,11 @@ export function saveConnectedIntegration(db: AppDatabase, rule: IntegrationRule,
   db.saveIntegration({ ...rule, ...ids });
   return ids;
 }
+
+/**
+ * Puts every saved rule into the same second. Rule lists are sorted by `created_at DESC, rowid`, so they then have the
+ * order in which the rules were saved, also when a second ended between two of them. Call it after the last rule is saved.
+ */
+export function pinRuleOrder(db: AppDatabase): void {
+  (db as any).db.prepare("UPDATE integrations SET created_at = '2026-01-01 00:00:00'").run();
+}

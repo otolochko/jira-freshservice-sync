@@ -2,7 +2,7 @@ import type { BrowserContext } from 'playwright-core';
 import { AppDatabase } from '../../db/database.js';
 import { setMaintenancePaused } from '../../db/maintenance.js';
 import type { IntegrationRule, JiraCreateMetaResult, MetadataCheck } from '../../types/index.js';
-import { addFreshConnection, addJiraConnection } from '../helpers/connections.js';
+import { addFreshConnection, addJiraConnection, pinRuleOrder } from '../helpers/connections.js';
 
 const JIRA_STATUSES = [
   { id: '1', name: 'To Do', statusCategory: { name: 'To Do' } },
@@ -108,6 +108,7 @@ export function seedSmokeDatabase(dbPath: string, encryptionKey: string): void {
     // connections, and rule-1 and rule-2 stay between the same two nodes.
     addJiraConnection(db, { id: 'jira-2', name: 'Operations Jira', config: { baseUrl: 'https://smoke-jira.invalid' } });
     db.saveIntegration({ ...rule('rule-3', 'Platform operations', true), jiraConnectionId: 'jira-2', jiraProjectKey: 'OPS' });
+    pinRuleOrder(db);
 
     // Folders and tags of the Sync rules page (JFSHD-179): rule-3 has neither.
     const operations = db.createRuleFolder('Operations');
