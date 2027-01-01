@@ -23,7 +23,7 @@ src/
 ├── server.ts          # Fastify bootstrap, plugins, retention timer, graceful shutdown
 ├── types/index.ts     # All shared TypeScript types and enums
 ├── db/                # database.ts (schema v2, migrations, query layer); backups, retention, maintenance.ts (the pause and planned windows), credential encryption
-├── routes/            # api.ts (management REST API under /api); api/ (its body schemas, rule defaults, query filters); dashboard.ts (session-gated HTML, /login, static assets)
+├── routes/            # api.ts (management REST API under /api); api/ (its connection, queue and link routes, body schemas, rule defaults, query filters); dashboard.ts (session-gated HTML, /login, static assets)
 ├── cli/               # syncHub.ts entry and configCli.ts: sync-hub config export|diff|apply, a client of the management API
 ├── services/
 │   ├── sync/          # syncEngine.ts (facade: clients, locks, dispatch); jiraToFresh.ts and freshToJira.ts (the two event handlers);

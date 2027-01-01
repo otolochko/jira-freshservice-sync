@@ -1,7 +1,7 @@
 import test, { type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import Fastify from 'fastify';
-import type { InternalAxiosRequestConfig } from 'axios';
+import { AxiosError, type InternalAxiosRequestConfig } from 'axios';
 import { apiRoutes } from '../routes/api.js';
 import { AppDatabase } from '../db/database.js';
 import type { MigrationEngine } from '../services/migration/migrationEngine.js';
@@ -142,4 +142,16 @@ test('one run per connection at a time', async t => {
   release();
   assert.deepEqual([(await first).statusCode, (await other).statusCode], [200, 200]);
   assert.equal((await f.post(f.ids.jiraConnectionId, {})).statusCode, 200);
+});
+
+test('a 429 pauses the site like the sync does, so the next run sends nothing', async t => {
+  const f = await fixture(t);
+  f.gate.hold = Promise.reject(new AxiosError('limited', 'ERR_BAD_REQUEST', undefined, undefined, { status: 429, headers: { 'retry-after': '120' } } as any));
+  f.gate.hold.catch(() => {}); // awaited only once the first request is sent
+  const run = async (): Promise<ConnectionDiagnostics> => (await f.post(f.ids.jiraConnectionId, {})).json();
+  const first = await run();
+  assert.ok(first.pausedUntil);
+  assert.equal(f.sent.length, 1);
+  assert.equal((await run()).pausedUntil, first.pausedUntil);
+  assert.equal(f.sent.length, 1);
 });
