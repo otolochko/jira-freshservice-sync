@@ -24,7 +24,7 @@ const WIZARD_SECTIONS: Array<[label: string, keys: string[]]> = [
   ['Field mappings', ['fieldMappings']]
 ];
 
-/** The server's format of a config slug (SLUG_PATTERN in src/routes/api.ts); the server still checks it on save. */
+/** The server's format of a config slug (SLUG_PATTERN in src/routes/api/bodySchemas.ts); the server still checks it on save. */
 const SLUG_PATTERN = /^[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?$/;
 
 /** Values that compare equal to a missing key: an unset select, a cleared input, an empty list. */
