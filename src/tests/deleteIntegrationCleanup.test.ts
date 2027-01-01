@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import Fastify from 'fastify';
 import { apiRoutes } from '../routes/api.js';
-import { AppDatabase } from '../db/database.js';
+import { AppDatabase, QUEUE_PRIORITY } from '../db/database.js';
 import type { MigrationEngine } from '../services/migration/migrationEngine.js';
 import { AlertService } from '../services/notifications/alertService.js';
 import type { SyncEngine } from '../services/sync/syncEngine.js';
@@ -34,8 +34,8 @@ async function fixture() {
   }
   const raw = (db as any).db;
   const job = (id: string, integrationId: string, status: string) => raw.prepare(
-    `INSERT INTO queue_jobs (id, type, payload, status, attempts, max_attempts, scheduled_at, created_at, updated_at)
-     VALUES (?, 'POLL_SYNC', ?, ?, 0, 5, '2000-01-01T00:00:00.000Z', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)`).run(id, JSON.stringify({ integrationId }), status);
+    `INSERT INTO queue_jobs (id, type, payload, status, attempts, max_attempts, scheduled_at, created_at, updated_at, integration_id)
+     VALUES (?, 'POLL_SYNC', ?, ?, 0, 5, '2000-01-01T00:00:00.000Z', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP, ?)`).run(id, JSON.stringify({ integrationId }), status, integrationId);
   const jobIds = () => (raw.prepare('SELECT id FROM queue_jobs ORDER BY id').all() as Array<{ id: string }>).map(r => r.id);
   return {
     app, db, job, jobIds,
@@ -76,6 +76,29 @@ test('deleting an integration removes its waiting jobs and intents but keeps oth
     assert.ok(f.db.getSideEffectIntent('key-b'));
 
     assert.equal(f.db.beginCreationIntent('JIRA_TO_FRESH', 'P-1', 'b', '').integrationId, 'b');
+  } finally { await f.close(); }
+});
+
+test('a deletion removes exactly the jobs the rule list counts: from every writer and tier, and also one with a damaged payload', async () => {
+  const f = await fixture();
+  try {
+    f.db.enqueuePollingEntities('a', 'JIRA_TO_FRESH', ['P-1', 'P-2']);
+    f.db.enqueuePollingEntities('a', 'FRESH_TO_JIRA', [7], { priority: QUEUE_PRIORITY.SWEEP });
+    f.db.pushQueueJob({ id: 'a-manual', type: 'MANUAL_SYNC', payload: { integrationId: 'a', jiraKey: 'P-3' }, maxAttempts: 5, scheduledAt: '2000-01-01T00:00:00.000Z' });
+    const link = (id: string) => ({ id, integrationId: 'a', jiraIssueKey: 'P-4', freshTicketId: 4 }) as any;
+    f.db.enqueueResyncLinks('a', [link('bulk')]);
+    f.db.enqueueLinkSync('a', link('linked'), 'JIRA_TO_FRESH');
+    f.db.enqueueLinkResync('a', link('resync'));
+    f.db.enqueueRemoteDeletion(link('gone'), new Date());
+    f.job('a-failed', 'a', 'FAILED');
+    f.job('a-damaged', 'a', 'FAILED');
+    (f.db as any).db.prepare("UPDATE queue_jobs SET payload = '{not json', priority = ? WHERE id = 'a-damaged'").run(QUEUE_PRIORITY.DISCOVERY);
+    f.job('a-done', 'a', 'COMPLETED');
+    f.job('b-pending', 'b', 'PENDING');
+
+    assert.deepEqual(f.db.countWorkByIntegration().get('a'), { links: 0, pendingJobs: 8, failedJobs: 2 });
+    assert.deepEqual((await f.del('a')).json(), { success: true, jobsRemoved: 10 });
+    assert.deepEqual(f.jobIds(), ['a-done', 'b-pending']);
   } finally { await f.close(); }
 });
 

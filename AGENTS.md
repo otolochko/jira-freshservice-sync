@@ -75,7 +75,7 @@ All files are in [`docs/`](docs/). They are large (`api-reference.md` and `proje
 | Alerts | `external-integrations.md` §4, `configuration.md` §2.3 | 25, 34, 38 |
 | Rule history, rollback, admin audit log | `sync-engine.md` §18, `database.md` §3.15–3.16, `api-reference.md` (revisions, rollback, `GET /api/audit/admin`), `configuration.md` §4.5 | 19, 27, 40 |
 | Rule folders and tags (Sync rules organization) | `configuration.md` §3.15, `ui-design.md`, `api-reference.md` (`/api/rule-folders`, organization) | 19, 40, 41, 47 |
-| Schema, retention, backups, restore | `database.md`, `deployment.md` §7, `sync-engine.md` §17 | 15 |
+| Schema, retention, backups, restore | `database.md`, `deployment.md` §7, `sync-engine.md` §17 | 15, 58 |
 | Historical migration, configuration import and export | `migration.md` | 41, 45 |
 | Jira and Freshworks API calls, ADF | `external-integrations.md` | 16, 21, 33, 45 |
 | Dashboard code and markup | `ui-design.md`, `tools-and-scripts.md` §4, `configuration.md` §4 | 19, 32, 33, 55 |

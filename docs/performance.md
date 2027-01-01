@@ -1,7 +1,8 @@
 # Performance
 
 How Sync Hub behaves with 10,000, 100,000 and 1,000,000 linked pairs, how that was measured, and what it means for the
-choice of a storage backend. The numbers are from one run on 2026-12-31 (application 3.0.0, commit `15c39ea`).
+choice of a storage backend. The numbers are from one run on 2027-01-01 (application 3.0.0, commit `d9d41b7` with the indexes of
+JFSHD-225). [§8](#8-what-the-indexes-changed) compares them with a run before the indexes.
 
 - [1. Summary](#1-summary)
 - [2. Running the benchmark](#2-running-the-benchmark)
@@ -10,7 +11,7 @@ choice of a storage backend. The numbers are from one run on 2026-12-31 (applica
 - [5. Environment](#5-environment)
 - [6. Results](#6-results)
 - [7. What limits a large installation](#7-what-limits-a-large-installation)
-- [8. What indexes alone change](#8-what-indexes-alone-change)
+- [8. What the indexes changed](#8-what-the-indexes-changed)
 - [9. What this means for the storage backend](#9-what-this-means-for-the-storage-backend)
 - [10. Limits of these numbers](#10-limits-of-these-numbers)
 
@@ -22,14 +23,15 @@ wait until it returns. So the question for each operation is how long it blocks 
 | Links | Verdict |
 | ---: | --- |
 | 10,000 | Works well. The longest regular block is 0.5 s (the daily sweep of a rule with 5,000 pairs). |
-| 100,000 | Works, with pauses. Every open dashboard blocks the server for 1.4 s every 16 seconds, a rule with 50,000 pairs for 1.7 s per direction every 15 minutes and for 4.9 s once a day. |
-| 1,000,000 | Not usable with the present code. One open Overview page asks for 26 s of work every 16 seconds, and the sweep of a rule with 500,000 pairs ends the server process: it runs out of memory. |
+| 100,000 | Works, with pauses. A rule with 50,000 pairs blocks the server for 1.7 s per direction every 15 minutes and for 5.0 s once a day. |
+| 1,000,000 | Not usable with the present code. One open Overview page asks for 14 s of work every 16 seconds, and the sweep of a rule with 500,000 pairs ends the server process: it runs out of memory. |
 
-- **The sync path does not depend on the size.** Claiming and completing a job takes 0.7 ms, finding a pair 0.06 ms and
-  queueing 100 changed records 1.6 ms, with 10,000 links as with 1,000,000, also with two million jobs waiting.
+- **The sync path does not depend on the size.** Claiming and completing a job takes 0.73 ms, finding a pair 0.06 ms,
+  saving one 0.17 ms and queueing 100 changed records 1.6 ms, with 10,000 links as with 1,000,000, also with two million
+  jobs waiting. The exception are changed records that already wait for the sweep ([§7](#7-what-limits-a-large-installation)).
 - **What grows are a few reads that go through all links, jobs or log entries**, and four places that load all links, or
-  all links of a rule, into memory. Most of it is query shape, not a limit of SQLite: four indexes bring the health report
-  at 1,000,000 links from 13 s to 0.08 s ([§8](#8-what-indexes-alone-change)).
+  all links of a rule, into memory. Most of it is query shape, not a limit of SQLite: four indexes brought the health report
+  at 1,000,000 links from 13 s to 0.08 s ([§8](#8-what-the-indexes-changed)).
 - **The providers' request limits come first.** On the largest Freshservice plan without an add-on, the default 15-minute
   sweep can check at most 2,400 open pairs ([§7](#7-what-limits-a-large-installation)).
 
@@ -43,7 +45,7 @@ npm run bench -- --only 'GET /api/inbox?view=groups'    # one case by its full n
 npm run bench -- --reuse                             # keep the databases of an earlier run instead of creating them again
 ```
 
-The full run takes about 30 minutes, 6 of them to create the databases, and needs 40 GB of free disk space;
+The full run takes about 25 minutes, 6 of them to create the databases, and needs 40 GB of free disk space;
 10,000 and 100,000 links together take about 6 minutes. Databases and results go to `.artifacts/bench` (git-ignored) or
 to `--dir`: `results-<start>.json` has every number (also the slowest sample and the time to open the database),
 `results-<start>.md` the tables. Run it on an idle machine and never twice at the same time. No provider is contacted: the
@@ -76,8 +78,13 @@ It checks no timing.
   are several requests, each a block of its own).
 - **Memory** is the peak resident size of the process (`VmHWM`). An idle process with an open database takes about 120 MB.
 
-A second run with 10,000 and 100,000 links gave the same medians: the typical difference was 1%. The cases that write much
-(parking, discovery, sweeps, resync) differed by up to 36%, because they wait for the disk; all others by at most 8%.
+On 2026-12-31 a second run with 10,000 and 100,000 links gave the same medians: the typical difference was 1%. The cases that write
+much (parking, discovery, sweeps, resync) differed by up to 36%, because they wait for the disk; all others by at most 8%.
+
+A case that writes is slower while the system is still busy with the copies of the databases. In this run the slowest of three
+samples of a sweep took almost six times the median. Claiming a job with 1,000,000 links took 1.0 ms right after the databases
+were created and 0.73 to 0.74 ms in two repeats with `--reuse`; the tables have the first repeat. Repeat a number that looks wrong
+before you look for a reason.
 
 ## 4. Data set
 
@@ -97,9 +104,9 @@ from the server's own baseline builders. `ANALYZE` is not run, because the serve
 
 | Links | Database, steady | Database, backlog |
 | ---: | ---: | ---: |
-| 10,000 | 187 MB | 197 MB |
-| 100,000 | 918 MB | 1,026 MB |
-| 1,000,000 | 7,680 MB | 8,768 MB |
+| 10,000 | 184 MB | 195 MB |
+| 100,000 | 927 MB | 1,031 MB |
+| 1,000,000 | 7,824 MB | 8,875 MB |
 
 The sandbox links, whose descriptions are short, have 2.4 KB of metadata on average.
 
@@ -124,13 +131,13 @@ Milliseconds unless noted: median (95th percentile). *Backlog* marks the cases o
 
 | Case | 10,000 | 100,000 | 1,000,000 |
 | --- | ---: | ---: | ---: |
-| claim and complete one job | 0.73 (0.89) | 0.74 (0.96) | 0.72 (0.86) |
-| claim and complete one job (backlog) | 0.73 (1.1) | 0.74 (1.0) | 0.74 (0.98) |
-| idle claim (nothing due) | 0.08 (0.10) | 0.08 (0.10) | 0.08 (0.09) |
-| queue a discovery page of 100 new records | 1.5 (17) | 1.6 (17) | 1.5 (40) |
-| queue a sweep page of 250 waiting records | 1.1 (1.3) | 1.1 (1.3) | 1.2 (1.9) |
-| rate limit parks the waiting jobs | 147 (151) | 1,410 (1,450) | 20,798 (20,798) |
-| Queue page refresh | 119 (122) | 194 (207) | 266 (272) |
+| claim and complete one job | 0.73 (0.94) | 0.73 (0.92) | 0.73 (0.87) |
+| claim and complete one job (backlog) | 0.72 (0.99) | 0.73 (0.97) | 0.74 (1.0) |
+| idle claim (nothing due) | 0.08 (0.10) | 0.07 (0.09) | 0.08 (0.10) |
+| queue a discovery page of 100 new records | 1.5 (17) | 1.6 (42) | 1.6 (40) |
+| queue a sweep page of 250 waiting records | 1.1 (1.2) | 1.1 (1.3) | 1.2 (1.6) |
+| rate limit parks the waiting jobs | 124 (126) | 1,170 (3,308) | 17,052 (17,057) |
+| Queue page refresh | 124 (130) | 201 (208) | 241 (249) |
 
 The samples above 10 ms while queueing are checkpoints of the write-ahead log: with automatic checkpoints off there were none.
 
@@ -138,51 +145,52 @@ The samples above 10 ms while queueing are checkpoints of the write-ahead log: w
 
 | Case | 10,000 | 100,000 | 1,000,000 |
 | --- | ---: | ---: | ---: |
-| `GET /api/health/details` | 195 (197) | 1,380 (1,385) | 12,923 (12,966) |
-| `GET /api/health/details` (backlog) | 200 (202) | 1,470 (1,486) | 13,788 (13,797) |
-| `GET /api/inbox` | 203 (214) | 1,386 (1,390) | 12,946 (12,947) |
-| `GET /api/inbox?view=groups` | 199 (203) | 1,398 (1,400) | 13,098 (13,109) |
+| `GET /api/health/details` | 14 (15) | 23 (25) | 77 (86) |
+| `GET /api/health/details` (backlog) | 15 (17) | 34 (37) | 187 (195) |
+| `GET /api/inbox` | 16 (17) | 27 (30) | 90 (99) |
+| `GET /api/inbox?view=groups` | 18 (19) | 35 (41) | 167 (178) |
 
 | Case | 10,000 | 100,000 | 1,000,000 |
 | --- | ---: | ---: | ---: |
-| `GET /api/stats` | 1.0 (1.3) | 12 (13) | 116 (120) |
-| `GET /api/stats` (backlog) | 1.6 (1.8) | 19 (20) | 189 (197) |
-| `GET /api/integrations` | 1.2 (1.5) | 4.9 (5.5) | 48 (50) |
-| `GET /api/integrations` (backlog) | 14 (15) | 152 (156) | 1,600 (1,608) |
-| `GET /api/stats/daily?days=14` | 20 (21) | 268 (271) | 3,273 (3,290) |
-| `GET /api/stats/queue-hourly` | 103 (108) | 172 (186) | 168 (174) |
+| `GET /api/stats` | 0.97 (1.3) | 12 (13) | 115 (119) |
+| `GET /api/stats` (backlog) | 1.5 (1.8) | 18 (19) | 178 (184) |
+| `GET /api/integrations` | 1.0 (1.4) | 4.2 (4.8) | 39 (41) |
+| `GET /api/integrations` (backlog) | 2.6 (3.1) | 20 (21) | 211 (215) |
+| `GET /api/stats/daily?days=14` | 21 (21) | 264 (268) | 3,338 (3,363) |
+| `GET /api/stats/queue-hourly` | 104 (114) | 165 (179) | 165 (172) |
 | `GET /api/logs/runs?limit=5` | 2.4 (3.2) | 2.3 (3.2) | 2.3 (3.1) |
-| log search, text without a match | 7.4 (8.3) | 27 (28) | 27 (28) |
-| `GET /api/metrics` | 66 (68) | 108 (111) | 218 (222) |
-| Overview open for 16 s | 297 (303) | 2,530 (2,542) | 26,476 (26,476) |
+| log search, text without a match | 7.5 (9.4) | 26 (28) | 27 (46) |
+| `GET /api/metrics` | 14 (15) | 30 (31) | 134 (143) |
+| Overview open for 16 s | 112 (115) | 1,176 (1,180) | 14,096 (14,149) |
 
 `Overview open for 16 s` is what one open Overview page requests in that time: four times the statistics, the daily
-statistics and the recent activity, once the health report and the rules. Its share of the event loop is 2% with 10,000
-links, 16% with 100,000 and 165% with 1,000,000. On every other page a visible dashboard still requests the statistics every 4
-seconds and the health report every 16.
+statistics and the recent activity, once the health report and the rules. Its share of the event loop is 1% with 10,000
+links, 7% with 100,000 and 88% with 1,000,000, most of it for the daily statistics. On every other page a visible dashboard
+still requests the statistics every 4 seconds and the health report every 16.
 
-### 6.3 Link searches
+### 6.3 Links
 
 | Case | 10,000 | 100,000 | 1,000,000 |
 | --- | ---: | ---: | ---: |
-| `GET /api/links` first page | 12 (13) | 79 (83) | 760 (760) |
-| `GET /api/links` deep page | 118 (123) | 2,228 (2,268) | 32,092 (32,092) |
-| `GET /api/links` one rule | 8.3 (9.1) | 59 (61) | 556 (560) |
-| link search, exact key | 8.1 (9.0) | 68 (70) | 645 (649) |
-| link search, ticket number | 15 (16) | 133 (137) | 1,253 (1,255) |
-| link search, no match | 7.4 (8.1) | 65 (110) | 625 (634) |
-| `GET /api/links` needs attention | 156 (190) | 2,197 (2,198) | out of memory |
+| `GET /api/links` first page | 2.1 (2.9) | 2.1 (2.9) | 7.8 (8.8) |
+| `GET /api/links` deep page | 2.2 (3.1) | 3.6 (4.4) | 26 (28) |
+| `GET /api/links` one rule | 1.3 (2.0) | 2.4 (3.1) | 14 (16) |
+| link search, exact key | 8.3 (9.1) | 67 (69) | 660 (665) |
+| link search, ticket number | 15 (19) | 130 (133) | 1,271 (1,272) |
+| link search, no match | 7.8 (8.5) | 64 (66) | 628 (632) |
+| `GET /api/links` needs attention | 153 (202) | 2,191 (2,323) | out of memory |
 | link lookup by key and by ticket | 0.06 (0.11) | 0.06 (0.11) | 0.06 (0.11) |
+| save a link | 0.16 (0.26) | 0.17 (0.26) | 0.17 (0.26) |
 
 ### 6.4 Polling, sweep and resync
 
 | Case | 10,000 | longest stall | 100,000 | longest stall | 1,000,000 | longest stall |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| polling pass, no changes | 9.3 (20) | 13 | 9.3 (21) | 18 | 9.3 (20) | 21 |
-| discovery of 1,000 changed tickets | 99 (111) | 32 | 153 (160) | 77 | 101 (1,461) | 704 |
-| sweep of the largest rule, active pairs | 310 (366) | 167 | 3,249 (3,250) | 1,693 | out of memory | out of memory |
-| sweep of the largest rule, all pairs | 781 (977) | 498 | 9,731 (9,807) | 4,941 | out of memory | out of memory |
-| resync of the largest rule | 235 (235) | 235 | 1,751 (1,756) | 1,751 | out of memory | out of memory |
+| polling pass, no changes | 9.4 (20) | 12 | 9.3 (20) | 12 | 9.2 (20) | 21 |
+| discovery of 1,000 changed tickets | 99 (107) | 27 | 151 (195) | 81 | 110 (156) | 66 |
+| sweep of the largest rule, active pairs | 273 (283) | 146 | 3,246 (3,266) | 1,670 | out of memory | out of memory |
+| sweep of the largest rule, all pairs | 1,009 (5,865) | 547 | 9,830 (12,670) | 4,966 | out of memory | out of memory |
+| resync of the largest rule | 233 (235) | 233 | 1,749 (1,750) | 1,749 | out of memory | out of memory |
 
 The largest rule has 5,000, 50,000 and 500,000 pairs. A sweep covers both directions, one after the other, and each direction is
 one block. So is the resync. Provider time is not included.
@@ -193,14 +201,14 @@ A sweep queues 250 pairs per transaction, and checkpoints of the write-ahead log
 
 ### 6.5 Memory
 
-Peak resident memory in MB. All other cases stay between 118 and 210 MB at every size.
+Peak resident memory in MB. All other cases stay between 119 and 304 MB at every size.
 
 | Case | 10,000 | 100,000 | 1,000,000 |
 | --- | ---: | ---: | ---: |
-| `GET /api/links` needs attention | 590 | 2,073 | out of memory |
-| sweep of the largest rule, active pairs | 213 | 1,060 | out of memory |
-| sweep of the largest rule, all pairs | 221 | 1,072 | out of memory |
-| resync of the largest rule | 181 | 599 | out of memory |
+| `GET /api/links` needs attention | 513 | 2,190 | out of memory |
+| sweep of the largest rule, active pairs | 212 | 1,058 | out of memory |
+| sweep of the largest rule, all pairs | 218 | 928 | out of memory |
+| resync of the largest rule | 180 | 599 | out of memory |
 
 The links of a rule take about 10 KB each while they are loaded; the peak above that depends on when Node.js frees memory. The
 process ends with "heap out of memory" at the heap limit of Node.js, 4,144 MB here. On a host with less memory the limit is
@@ -212,17 +220,20 @@ for the process and its file cache, on an NVMe disk:
 
 | Case | File in memory | 2 GB |
 | --- | ---: | ---: |
-| claim and complete one job | 0.72 | 0.71 |
-| `GET /api/health/details` | 12,923 | 17,009 |
-| `GET /api/stats` | 116 | 117 |
-| `GET /api/stats/daily?days=14` | 3,273 | 3,506 |
-| `GET /api/links` first page | 760 | 13,832 |
+| claim and complete one job | 0.73 | 0.71 |
+| `GET /api/health/details` | 77 | 85 |
+| `GET /api/stats` | 115 | 121 |
+| `GET /api/stats/daily?days=14` | 3,338 | 3,536 |
+| `GET /api/links` first page | 7.8 | 7.9 |
+| link search, no match | 628 | 23,055 |
 
-The daily statistics read 1.3 GB of log entries and their indexes, which just fits: two of six runs took 15 and 17 s instead.
+The link search reads the rows of all links. The *Needs attention* filter, the sweeps and the resync do so too.
+
+The daily statistics read 1.3 GB of log entries and their indexes, which just fits: on 2026-12-31 two of six runs took 15 and 17 s.
 
 ```bash
 dd if=.artifacts/bench/links-1000000-steady.db iflag=nocache count=0    # drop the file from the cache
-systemd-run --user --scope -p MemoryMax=2G -p MemorySwapMax=0 node scripts/bench.mjs --reuse --links 1000000 --only 'stats$|daily|details$|first page|one job$'
+systemd-run --user --scope -p MemoryMax=2G -p MemorySwapMax=0 node scripts/bench.mjs --reuse --links 1000000 --only 'stats$|daily|details$|first page|no match|one job$'
 ```
 
 ## 7. What limits a large installation
@@ -246,49 +257,72 @@ empties, and changes that only a sweep finds arrive later than the interval says
 
 | What | Why | Where |
 | --- | --- | --- |
-| Health report, Inbox | Search the metadata text of every link for two flags | `listFlaggedSyncLinks` |
-| Health report, Inbox, metrics | Group every queue job by status and type | `getQueueJobGroups` |
 | *Needs attention* filter | Reads and parses every link before it takes one page | `listSyncLinks` with `filter` |
 | Sweep, resync, saving a rule | Read and parse every link of the rule at once, the sweep of the open pairs too. A sweep that ends the process is still due after the restart | `getSyncLinksByIntegration` |
 | HTTP 429 with a large backlog | One statement moves every waiting job of the site; each new 429 moves them again | `parkQueueJobsForConnections` |
+| Changed records that already wait for a sweep | SQLite finds the job to raise by its status and priority instead of its key, so each record walks the whole backlog | `enqueuePollingEntities` |
 | Daily statistics (Overview, every 4 seconds) | Count 14 days of log entries again each time | `getDailyStats` |
-| Synced issues | Sort all links for each page; a late page also carries the full rows it skips | `listSyncLinks` |
-| Rules list with a large backlog | Reads the rule of every waiting and failed job from its JSON payload | `countWorkByIntegration` |
 
-Saving a rule was not measured; it reads the links like the resync does (`SyncEngine.initializeMappingSignatures`).
+Saving a rule was not measured; it reads the links like the resync does (`SyncEngine.initializeMappingSignatures`). Raising waiting
+jobs is not a case of the benchmark: 100 changed records took 0.14 s with 20,000 jobs waiting, 2.7 s with 200,000 and
+28 s with 2,000,000.
 
-## 8. What indexes alone change
+## 8. What the indexes changed
 
-The same code on a copy with four more indexes. They are an experiment, not part of the schema:
+JFSHD-225 added four [indexes](database.md#4-indexes): two in the order of the links list, for all rules and for one, one with the
+few links that have a flag the health report looks for, and one on the status and type of the queue jobs. The waiting and failed
+jobs of a rule are counted and deleted by their `integration_id` column instead of their JSON payload. Milliseconds, the run of
+2026-12-31 against the run above:
 
-```sql
-CREATE INDEX whatif_links_recent ON sync_links(last_synced_at IS NULL, last_synced_at DESC, id);
-CREATE INDEX whatif_links_rule_recent ON sync_links(integration_id, last_synced_at IS NULL, last_synced_at DESC, id);
-CREATE INDEX whatif_links_flagged ON sync_links(id)
-  WHERE instr(metadata, '"missingRemote"') > 0 OR instr(metadata, '"creationRecoveryNeedsReview"') > 0;
-CREATE INDEX whatif_queue_groups ON queue_jobs(status, type);
-```
-
-| Case | 100,000 now | with indexes | 1,000,000 now | with indexes |
+| Case | 100,000 before | after | 1,000,000 before | after |
 | --- | ---: | ---: | ---: | ---: |
-| `GET /api/links` first page | 79 | 2.1 | 760 | 7.7 |
-| `GET /api/links` deep page | 2,228 | 3.5 | 32,092 | 22 |
-| `GET /api/links` one rule | 59 | 2.4 | 556 | 15 |
-| `GET /api/links` needs attention | 2,197 | 1,702 | out of memory | out of memory |
-| `GET /api/health/details` | 1,380 | 23 | 12,923 | 79 |
-| `GET /api/inbox` | 1,386 | 26 | 12,946 | 91 |
-| `GET /api/metrics` | 108 | 29 | 218 | 139 |
-| Overview open for 16 s | 2,530 | 1,176 | 26,476 | 13,999 |
+| `GET /api/health/details` | 1,380 | 23 | 12,923 | 77 |
+| `GET /api/health/details` (backlog) | 1,470 | 34 | 13,788 | 187 |
+| `GET /api/inbox` | 1,386 | 27 | 12,946 | 90 |
+| `GET /api/inbox?view=groups` | 1,398 | 35 | 13,098 | 167 |
+| `GET /api/metrics` | 108 | 30 | 218 | 134 |
+| `GET /api/integrations` (backlog) | 152 | 20 | 1,600 | 211 |
+| `GET /api/links` first page | 79 | 2.1 | 760 | 7.8 |
+| `GET /api/links` deep page | 2,228 | 3.6 | 32,092 | 26 |
+| `GET /api/links` one rule | 59 | 2.4 | 556 | 14 |
+| rate limit parks the waiting jobs | 1,410 | 1,170 | 20,798 | 17,052 |
+| Overview open for 16 s | 2,530 | 1,176 | 26,476 | 14,096 |
 
-What is left of the Overview is the daily statistics. Creating the four indexes took 17 s at 1,000,000 links. What they cost
-on every write was not measured.
+What they cost, with 100,000 links, in milliseconds and in pages of 4 KB written to the write-ahead log:
+
+| Write | before | after | pages before | after |
+| --- | ---: | ---: | ---: | ---: |
+| claim and complete one job | 0.71 | 0.71 | 23.1 | 23.0 |
+| queue 100 new records | 1.8 | 1.8 | 175.3 | 168.3 |
+| queue 250 sweep records | 7.2 | 7.5 | 380.5 | 375.8 |
+| save a link | 0.12 | 0.17 | 5.4 | 12.8 |
+
+- **A queue job costs what it did.** `idx_queue_status_type` took the place of `idx_queue_claim`. Only the walk over the priority
+  tiers used that one, and `idx_queue_fair` starts with the two columns the walk needs. Parking writes one index less per job.
+- **Saving a link takes 0.05 ms longer**, or 0.17 ms with the checkpoints that its pages cause. A sync saves the link a few
+  times per record, next to provider requests that take hundreds of milliseconds.
+- **Deleting a large rule takes longer.** Deleting one with 50,000 links and 100,000 jobs took 4.0 s instead of 3.2 s:
+  SQLite reads the metadata of each link to know whether the index of the flagged links holds it.
+- **The first start after the upgrade creates the indexes before the port opens.** It took
+  1.7 s with 100,000 links and 16 s with 1,000,000, or 2.6 s and 36 s when the file was not in the cache. Most
+  of it is reading the metadata of every link. The file grew by 21 MB and 141 MB. The process took up to 94 MB and 197 MB
+  of memory: the sort does not use a temporary file ([why](database.md#2a-schema-version-transaction-and-busy-timeout)).
+
+Two limits of these indexes:
+
+- Every flagged link is still read and parsed, so the health report is fast while few links have a flag. With 50,000 of 100,000
+  links flagged, as after the loss of a large project, reading them takes 0.75 s, or 1.7 s when the file is not in the cache.
+- An index makes a page fast, not a read of everything. In index order each row comes from another place of the file: reading
+  all 100,000 links, as the *Needs attention* filter does, takes 5.5 s instead of 1.4 s when the file is not in the cache, before
+  they are parsed. So the filter still scans the table and sorts.
 
 ## 9. What this means for the storage backend
 
 Input for the decision on a PostgreSQL backend (JFSHD-131):
 
 - **Size alone is no reason to change the storage now.** The part that must keep up with the sync does so at every size
-  measured, and the providers allow far fewer jobs than the queue can handle.
+  measured, except for changed records that already wait for the sweep ([§7](#7-what-limits-a-large-installation)), and the
+  providers allow far fewer jobs than the queue can handle.
 - **The slow reads should be fixed first, whatever the storage.** PostgreSQL would run the same scans, and the reads that load
   all links would fill the memory of the server just the same. An asynchronous driver would keep the event loop free during a
   slow query. That is a real difference, but a slow query then is still slow for its caller. This point is reasoning, not a
@@ -297,9 +331,9 @@ Input for the decision on a PostgreSQL backend (JFSHD-131):
   about them, and the database is only half of that work: Sync Hub allows one server process per database because the pair locks,
   the rate-limit pauses, the polling scheduler and the startup recovery live in the process. They would have to move out as well.
 
-The order suggested by the numbers: the indexes for the flags and the links list, cached daily statistics, then the
-reads of whole rules and the *Needs attention* filter in pages with only the columns they need, and parking without moving
-every job. Measure again after each.
+The order suggested by the numbers: raising a waiting job by its key, cached daily statistics (JFSHD-226), then the reads of whole
+rules and the *Needs attention* filter in pages with only the columns they need (JFSHD-227), and parking without moving every job
+(JFSHD-228). The indexes came first (JFSHD-225). Measure again after each.
 
 ## 10. Limits of these numbers
 

@@ -2361,7 +2361,8 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
   never read every `queue_jobs` payload or every `sync_links` metadata into JavaScript: candidate pairs are pre-filtered
   in SQL by the quoted keys of the two flags (`FLAGGED_LINK_SQL`, a superset that `linkState` then decides), and
   failed jobs are counted by dedup key. A new flag that makes `linkState` return `NEEDS_REVIEW` or `MISSING_REMOTE`
-  must be added to `FLAGGED_LINK_SQL` in the same change.
+  must be added to `FLAGGED_LINK_SQL` in the same change, and `idx_sync_links_flagged` gets a new name with a DROP of the
+  old one (§58).
 - **Rule:** side-effect reservations and unresolved creation intents count only after `STUCK_AFTER_MS` (the 15-minute
   job watchdog, `DEFAULT_JOB_TIMEOUT_MS`), an intent earlier when its job failed. A younger one is still in flight;
   counting it would make the badge flicker on every creation and delivery.
@@ -2576,8 +2577,8 @@ one never ends the other.
 - **Rule:** the rule row reads last and next poll from the health report (16-second refresh, plus one `setTimeout` read
   five seconds after a Poll now), never from a new interval (§19). Per-rule counts are the sibling `summary` of
   `GET /api/integrations`, never fields on the rule objects: `toggleIntegration` posts a row back as it is and the wizard
-  copies it. `summary.pendingJobs`/`failedJobs` count exactly what `deleteIntegration` deletes; keep the two queries
-  in step. The summary is reloaded when the Sync rules tab is entered, and the delete question reloads it before it
+  copies it. `summary.pendingJobs`/`failedJobs` count exactly what `deleteIntegration` deletes, both by
+  `queue_jobs.integration_id`; keep the two queries in step. The summary is reloaded when the Sync rules tab is entered, and the delete question reloads it before it
   asks: counts shown as facts right before a destructive action must not be hours old, and a failed reload gives the
   uncounted wording, never the older numbers.
 - **Known remainders:** the dashboard's Next poll does not evaluate the operating hours (it shows "due" outside them; the
@@ -3549,8 +3550,8 @@ one never ends the other.
   winner is the integration with the fewest running jobs, then the one claimed least recently (`lastClaimed`, never
   claimed first), then the oldest job, then rowid. `claimNextJob()` without arguments keeps the plain order (tier,
   `scheduled_at`, rowid) for direct callers. The claim reads only index probes (`MIN()` skip scans over
-  `idx_queue_claim` and `idx_queue_fair`, one ordered probe per integration): it runs on the event loop, and a sweep
-  or bulk resync can queue tens of thousands of rows.
+  `idx_queue_fair`, one ordered probe per integration): it runs on the event loop, and a sweep or bulk resync can
+  queue tens of thousands of rows.
 - **Why:** with one job at a time (before JFSHD-124) a large sweep or bulk resync of one rule delayed every rule's
   discovery and manual pushes. Strict tiers keep operator work and discovered changes ahead of background work, the
   N − 1 cap keeps a slot for them while background work fills the others, and the per-integration choice keeps one
@@ -5426,17 +5427,30 @@ docs/database.md (the trace file); behaviour: docs/sync-engine.md (Debug traces)
   it returns. Code that runs on a timer, in the health report or for a dashboard page finds its rows through an index, or
   walks a bounded window (§27). It never searches or parses the `metadata` of all links, and never loads all links of a
   rule to use a few columns.
+- **Rule:** an index and its query take their condition or order from one constant (`FLAGGED_LINK_SQL`, `LINK_ORDER_SQL`),
+  because SQLite uses a partial index only for a query that repeats its condition. A stored database keeps the index it has:
+  `CREATE INDEX IF NOT EXISTS` looks at the name only. So a changed constant needs a new index name and a `DROP` of the old
+  one, and no test notices when that is forgotten, because the tests create their databases anew.
+- **Rule:** an index in the order of a list is for one page. A query that reads every row keeps the table scan and sorts (the
+  `+` in `listSyncLinks`): in index order each row comes from another place of the file, which took 5.5 s instead of 1.4 s
+  for 100,000 links that were not in the file cache.
+- **Rule:** every index is written with each change of its columns, and a queue job changes its status several times. Look
+  first for an index that a new one makes redundant (`idx_queue_status_type` took the place of `idx_queue_claim`).
+- **Rule:** a schema step belongs in `initSchema`, which keeps SQLite's temporary data in memory (`temp_store`). Elsewhere a
+  step over a large table needs a temporary file, and the server does not start where it cannot write one
+  (`schemaMigration.test.ts`).
 - **Why:** measured in JFSHD-162 ([Performance](performance.md)): the health report, which every open dashboard asks for
-  every 16 seconds, takes 1.4 s with 100,000 links and 13 s with 1,000,000, because it searches the metadata of every link
-  for two flags; with a partial index on the same condition and one on `queue_jobs(status, type)` it takes 0.02 s and
-  0.08 s. The links of a rule take about 10 KB of memory each while they are loaded, so the sweep of a rule with 500,000
-  pairs exceeds the default heap limit of Node.js and ends the server process.
+  every 16 seconds, took 1.4 s with 100,000 links and 13 s with 1,000,000, because it searched the metadata of every link
+  for two flags. A partial index on the same condition and one on `queue_jobs(status, type)` brought it to 0.02 s and
+  0.08 s (JFSHD-225). The links of a rule take about 10 KB of memory each while they are loaded, so the sweep of a rule with
+  500,000 pairs exceeds the default heap limit of Node.js and ends the server process.
 - **Known remainders:** the present code breaks the rule in the places listed in
   [Performance §7](performance.md#7-what-limits-a-large-installation). They are fine at 10,000 links. Do not copy
   them, and take a place off that list when it is fixed.
 - **Check:** `npm run bench -- --links 100000 --only '<case name or regex>'` before and after the change; a new query that
   can grow with the links, jobs or log entries gets a case in `scripts/bench-cases.mjs`. `scripts/bench.test.mjs` runs
-  every case in CI but checks no timing.
+  every case in CI but checks no timing. `src/tests/queryPlans.test.ts` checks the query plans of the health report, the lists
+  and the claim; it takes the statements from the calls themselves.
 
 ## 59. A request body is checked only when its route is in the schema table
 
