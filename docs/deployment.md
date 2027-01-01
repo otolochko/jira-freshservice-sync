@@ -331,7 +331,7 @@ docker compose pull
 docker compose up -d
 ```
 
-Before upgrading across minor or major versions, review [CHANGELOG.md](../CHANGELOG.md) for upgrade notes and ensure a recent SQLite backup exists in `./data/backups/`. To roll back, point `image:` at the previous version tag (and restore the matching backup if a schema migration ran). When rolling back from a release with the concurrent queue (JFSHD-124) to an earlier one, run this first, with the service stopped, so the older build claims the waiting jobs in its own order (it would otherwise run the jobs written by the newer build, tiers 10–40, after its own `0`/`1` jobs):
+Before upgrading across minor or major versions, review [CHANGELOG.md](../CHANGELOG.md) for upgrade notes and ensure a recent SQLite backup exists in `./data/backups/`. To roll back, read the rollback note of the newer version in the changelog, then point `image:` at the previous version tag (and restore the matching backup if a schema migration ran). Settings that the older version does not know stop working, for example the field conditions and maintenance windows of 3.1.0. When rolling back from a release with the concurrent queue (JFSHD-124) to an earlier one, run this first, with the service stopped, so the older build claims the waiting jobs in its own order (it would otherwise run the jobs written by the newer build, tiers 10–40, after its own `0`/`1` jobs):
 
 ```bash
 sqlite3 ./data/sync.db "UPDATE queue_jobs SET priority = CASE WHEN priority <= 20 THEN 0 ELSE 1 END WHERE priority >= 10;"
