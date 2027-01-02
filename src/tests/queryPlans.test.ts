@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { AppDatabase, QUEUE_PRIORITY } from '../db/database.js';
+import { addConnections } from './helpers/connections.js';
 
 /** The plans of the statements a call runs, taken from the statements themselves: a changed query cannot leave the test behind. */
 function plansOf(db: AppDatabase, call: () => unknown): string[] {
@@ -55,19 +56,21 @@ test('the pairs that need attention are found through their index and the reserv
   }
 });
 
-test('the links of a rule are read in pages through its index, and its save reads only the marked ones', t => {
+test('the links of a rule are read in pages through its index, and storing the rule reads none that it does not change', t => {
   const db = new AppDatabase(':memory:');
   t.after(() => db.close());
-  db.saveIntegration({ id: 'r', name: 'R', enabled: true, jiraProjectKey: 'P', jiraIssueType: 'Task', direction: 'BIDIRECTIONAL', conflictResolution: 'LAST_WINS', fieldMappings: [] } as any);
+  db.saveIntegration({ id: 'r', name: 'R', enabled: true, jiraProjectKey: 'P', jiraIssueType: 'Task', direction: 'BIDIRECTIONAL', conflictResolution: 'LAST_WINS', fieldMappings: [], ...addConnections(db) } as any);
   db.saveSyncLink({ id: 'l', integrationId: 'r', jiraIssueId: '1', jiraIssueKey: 'P-1', freshTicketId: 1, lastSyncedAt: '' });
   // The newest link, then the page. A sweep queues the pairs of a rule in the order of this read: as they were linked.
   assert.deepEqual(plansOf(db, () => [...db.syncLinkPages('r')]), ['SEARCH sync_links USING COVERING INDEX idx_sync_links_integration (integration_id=?)',
     'SEARCH sync_links USING INDEX idx_sync_links_integration (integration_id=? AND rowid>? AND rowid<?)']);
 
   // A rule that goes back to only marking pairs takes the waiting deletion policies back: of the marked links, not of all.
+  // And every save stamps the links without a connection, of which there are none since connections exist.
   db.saveIntegration({ ...db.getIntegration('r')!, onRemoteDelete: 'ADD_INTERNAL_NOTE' });
   const plans = plansOf(db, () => db.saveIntegration({ ...db.getIntegration('r')!, onRemoteDelete: undefined }));
-  assert.deepEqual(plans.filter(plan => plan.includes('sync_links')), ['SEARCH sync_links USING INDEX idx_sync_links_flagged (integration_id=?)']);
+  assert.deepEqual(plans.filter(plan => /^(SEARCH|SCAN) sync_links/.test(plan)), ['SEARCH sync_links USING INDEX idx_sync_links_flagged (integration_id=?)',
+    'SEARCH sync_links USING INDEX sqlite_autoindex_sync_links_2 (jira_connection_id=?)', 'SEARCH sync_links USING INDEX sqlite_autoindex_sync_links_3 (fresh_connection_id=?)']);
 });
 
 test('a claim finds the tiers, the rules and the jobs with index probes only', t => {
