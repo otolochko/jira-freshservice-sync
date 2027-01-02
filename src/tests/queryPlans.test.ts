@@ -61,17 +61,20 @@ test('the links of a rule are read in pages through its index, and storing the r
   t.after(() => db.close());
   db.saveIntegration({ id: 'r', name: 'R', enabled: true, jiraProjectKey: 'P', jiraIssueType: 'Task', direction: 'BIDIRECTIONAL', conflictResolution: 'LAST_WINS', fieldMappings: [], ...addConnections(db) } as any);
   db.saveSyncLink({ id: 'l', integrationId: 'r', jiraIssueId: '1', jiraIssueKey: 'P-1', freshTicketId: 1, lastSyncedAt: '' });
+  db.saveSyncedTask({ id: 't', syncLinkId: 'l', jiraSubtaskKey: 'P-2', freshTaskId: 1, freshTicketId: 1, status: 'open', lastSyncedAt: '' });
   // The newest link, then the page. A sweep queues the pairs of a rule in the order of this read: as they were linked.
   assert.deepEqual(plansOf(db, () => [...db.syncLinkPages('r')]), ['SEARCH sync_links USING COVERING INDEX idx_sync_links_integration (integration_id=?)',
     'SEARCH sync_links USING INDEX idx_sync_links_integration (integration_id=? AND rowid>? AND rowid<?)']);
 
   // A rule that goes back to only marking pairs takes the waiting deletion policies back: of the marked links, not of all.
-  // And every save stamps the links without a connection, of which there are none since connections exist.
+  // And every save stamps the links and sub-tasks without a connection, of which there are none since connections exist.
   db.saveIntegration({ ...db.getIntegration('r')!, onRemoteDelete: 'ADD_INTERNAL_NOTE' });
-  const readsOfSave = () => plansOf(db, () => db.saveIntegration({ ...db.getIntegration('r')!, onRemoteDelete: undefined })).filter(plan => /^(SEARCH|SCAN) sync_links/.test(plan));
-  const byConnection = ['SEARCH sync_links USING INDEX sqlite_autoindex_sync_links_2 (jira_connection_id=?)', 'SEARCH sync_links USING INDEX sqlite_autoindex_sync_links_3 (fresh_connection_id=?)'];
+  const readsOfSave = () => plansOf(db, () => db.saveIntegration({ ...db.getIntegration('r')!, onRemoteDelete: undefined }))
+    .map(plan => plan.split(' | ')[0]).filter(step => /^(SEARCH|SCAN) sync(_links|ed_tasks)/.test(step));
+  const byConnection = ['SEARCH sync_links USING INDEX sqlite_autoindex_sync_links_2 (jira_connection_id=?)',
+    'SEARCH synced_tasks USING INDEX sqlite_autoindex_synced_tasks_2 (jira_connection_id=?)', 'SEARCH sync_links USING INDEX sqlite_autoindex_sync_links_3 (fresh_connection_id=?)'];
   assert.deepEqual(readsOfSave(), ['SEARCH sync_links USING INDEX idx_sync_links_flagged (integration_id=?)', ...byConnection]);
-  // The statistics that the sqlite3 program of a distribution leaves: they say only that all links have one connection.
+  // The statistics that the sqlite3 program of a distribution leaves: they say only that all of them have one connection.
   (db as any).db.exec('ANALYZE; DROP TABLE sqlite_stat4; ANALYZE sqlite_schema');
   assert.deepEqual(readsOfSave(), byConnection);
 });

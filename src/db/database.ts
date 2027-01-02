@@ -2087,12 +2087,12 @@ export class AppDatabase {
   private backfillLegacyConnectionIds(rule: IntegrationRule): void {
     if (!rule.jiraConnectionId && !rule.freshConnectionId) return;
     try {
-      // The + and unlikely() make SQLite look for these links by their connection, also when the statistics of an ANALYZE say that
-      // every link has the same one. Otherwise each save reads all links of the rule, or of all rules, to find none.
+      // The + and unlikely() make SQLite look for these links and sub-tasks by their connection, also when the statistics of an ANALYZE
+      // say that all of them have the same one. Otherwise each save reads all links of the rule, or of all rules, to find none.
       if (rule.jiraConnectionId) {
         this.db.prepare("UPDATE sync_links SET jira_connection_id = ? WHERE +integration_id = ? AND unlikely(jira_connection_id = '')").run(rule.jiraConnectionId, rule.id);
-        this.db.prepare(`UPDATE synced_tasks SET jira_connection_id = ? WHERE jira_connection_id = ''
-          AND sync_link_id IN (SELECT id FROM sync_links WHERE integration_id = ?)`).run(rule.jiraConnectionId, rule.id);
+        this.db.prepare(`UPDATE synced_tasks SET jira_connection_id = ? WHERE unlikely(jira_connection_id = '')
+          AND +sync_link_id IN (SELECT id FROM sync_links WHERE integration_id = ?)`).run(rule.jiraConnectionId, rule.id);
         this.db.prepare("UPDATE creation_intents SET source_connection_id = ? WHERE integration_id = ? AND direction = 'JIRA_TO_FRESH' AND source_connection_id = ''").run(rule.jiraConnectionId, rule.id);
       }
       if (rule.freshConnectionId) {
@@ -3114,7 +3114,7 @@ export class AppDatabase {
 
   saveSyncLink(link: SyncLink): void {
     // Prepared once: the save of a rule can write every link of the rule in one step (initializeMappingSignatures), and the
-    // 20 KB that SQLite keeps for each prepared statement are freed only after that step.
+    // 30 KB that SQLite keeps for these two statements are freed only after that step.
     const statements = this.linkStatements ??= {
       mark: this.db.prepare(`SELECT CASE WHEN json_valid(metadata) THEN metadata -> '$.missingRemote' END AS mark
         FROM sync_links WHERE jira_connection_id = (SELECT COALESCE(jira_connection_id, '') FROM integrations WHERE id = ?)
