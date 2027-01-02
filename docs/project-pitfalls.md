@@ -951,17 +951,21 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
   queues the due ones in one transaction, and only then the event loop gets a turn and `isActive` is asked again. Never
   carry links or ids over a turn and never read the pages ahead. `SyncEngine.enqueueResync` does the same without
   `isActive`: a deleted rule has no links left to read. The pages end with the newest link of the start. A link whose
-  metadata cannot be parsed is queued like an active one, so only its own job fails, with an alert, until the row is
-  repaired. An error would end the cycle after its first pages, and each retry would sweep them again.
+  metadata cannot be parsed is queued like an active one, so the sweep goes on and only the job of that pair fails, with an
+  alert, until the row is repaired. An error would end the cycle after its first pages, and each retry would sweep them again.
   - **Why:** an unlink deletes the waiting jobs of the pair (§17). A `POLL_SYNC` job queued after it from an older read is the
     discovery of an unlinked record, and its run creates a second counterpart. A resync writes every field, so a pair linked
     after the request must not get its job: a manual link promises to copy nothing (§17).
   - **Rule:** the time budget of a direction is for its provider requests. It is checked before the sweep: a sweep that
     failed its cycle by its own length would be repeated by every cycle.
-  - **Known remainder:** SQLite gives the row number of the newest link again after that link was unlinked. A pair linked
-    right after it, while a resync still queues its pages, takes the number and gets a job.
+  - **Known remainders:** SQLite gives the row number of the newest link again after that link was unlinked. A pair linked
+    right after it, while a resync still queues its pages, takes the number and gets a job. Everything else that reads a link
+    still fails on damaged metadata: discovery looks up the link of each listed ticket, so after an update of such a ticket
+    every rule that polls its Freshworks connection fails that direction until the row is repaired, and *Synced issues* and a
+    save that changes a mapping of the rule answer 500.
   - **Check:** `src/tests/linkPages.test.ts` (a turn after each page, a pair linked or unlinked and a rule disabled, turned,
-    deleted or held between two pages, the same for the resync), `src/tests/pollingRobustness.test.ts` (the budget).
+    deleted or held or the server stopped between two pages, the same for the resync), `src/tests/pollingRobustness.test.ts`
+    (the budget).
 - **`isActive` covers only what a queued job cannot check again (JFSHD-153):** the connection, the direction and the
   enabled flag. A change of the rule's scope during a request (Jira project or issue type, Freshworks routing) is not
   checked there: the page is filtered and queued with the rule as the cycle read it, and the handler applies the rule
@@ -3630,6 +3634,10 @@ one never ends the other.
   claims, then stops pacing (`rateLimitPause.stop()`) and drains polling, then awaits the queue drain with the
   migration drain. Stopping pacing while slots could still claim would let a job start unpaced during the drain. The
   60 s forced exit covers the slowest running job.
+- **Rule:** an answer sent during the shutdown carries `Connection: close` (the `onSend` hook in `src/server.ts`). Fastify
+  begins the order above only when the last connection is closed, and it closes the idle ones once, at the signal. A browser
+  keeps its connection, so a request that was running at the signal (a resync of a large rule, a bulk preview) would hold the
+  shutdown for 72 s: the slots go on claiming, and the forced exit cuts their jobs.
 - **Known remainders:**
   - A watchdog exit takes the jobs of the other slots with it: their claimed attempts count at the next start, a job on
     its last attempt becomes `FAILED` (`Interrupted job exhausted its retry budget`), and an interrupted creation goes
@@ -3654,7 +3662,8 @@ one never ends the other.
 - **Check:** `src/tests/queueConcurrency.test.ts` (slots, drain, watchdog, log runs, busy waits, background cap, both
   fairness rules), `src/tests/queueFairness.test.ts` (tiers, claim order, upgrade), `src/tests/staleSourceRead.test.ts`
   (read guards, the id lock across same-site connections), `src/tests/missingRemoteProbe.test.ts` (saves of copies
-  read before the mark or the clear), `src/tests/serverLifecycle.test.ts` (QUEUE_CONCURRENCY wiring, shutdown order),
+  read before the mark or the clear), `src/tests/serverLifecycle.test.ts` (QUEUE_CONCURRENCY wiring, shutdown order,
+  a request that runs at the signal),
   `src/tests/queuePriority.test.ts`, `src/tests/lockRelease.test.ts`, `src/tests/concurrentOperations.test.ts` (real
   engine and worker with two slots: a manual and a discovery job of one unlinked record, a migration item and a
   discovery job in either order, both directions of one pair; one counterpart, no attempt used, no echo).
@@ -5452,7 +5461,7 @@ docs/database.md (the trace file); behaviour: docs/sync-engine.md (Debug traces)
   all links at once and is for tests.
 - **Rule:** a step that writes many links runs the same prepared statements for all of them (`saveSyncLink`). SQLite keeps
   about 20 KB for a prepared statement, and Node.js frees them only after the step: a rule save that had to complete 50,000
-  links took 2 GB for statements alone.
+  links took 1.4 GB for statements alone.
 - **Rule:** an index and its query take their condition or order from one constant (`FLAGGED_LINK_SQL`, `PENDING_LINK_SQL`,
   `LINK_ORDER_SQL`), because SQLite uses a partial index only for a query that repeats its condition. A stored database
   keeps the index it has: `CREATE INDEX IF NOT EXISTS` looks at the name only. So a changed constant needs a new index name
@@ -5471,7 +5480,8 @@ docs/database.md (the trace file); behaviour: docs/sync-engine.md (Debug traces)
   `dedup_key` walked the whole backlog that way: a discovery page of 100 waiting records took 2.6 s with 200,000 waiting jobs.
   A `+` before the column of the range (`+priority > ?`) leaves only the key, and the page takes 0.7 ms. Of two equalities it
   took the wrong one as well: every save of a rule looked for its links without a connection by the rule, and read all of
-  them to find none (`backfillLegacyConnectionIds`).
+  them to find none (`backfillLegacyConnectionIds`). An operator can run `ANALYZE` all the same. Its statistics say there that
+  every link has the same connection, and SQLite scans the table; `unlikely()` around the comparison keeps the index.
 - **Rule:** a number that no index can answer and that every dashboard asks for on a timer is counted once for all of them
   and reused for a multiple of the time its count took, for a minute at most (`src/routes/api/dailyStatsCache.ts`,
   JFSHD-226). A slow count then runs rarely, and a fast one still gives current numbers; a fixed lifetime would make a small
@@ -5486,7 +5496,7 @@ docs/database.md (the trace file); behaviour: docs/sync-engine.md (Debug traces)
   for two flags. A partial index on the same condition and one on `queue_jobs(status, type)` brought it to 0.02 s and
   0.08 s (JFSHD-225). The links of a rule take about 10 KB of memory each while they are loaded, so the sweep of a rule with
   500,000 pairs exceeded the default heap limit of Node.js and ended the server process, again after every restart; one of
-  50,000 stopped the server for 5 s (JFSHD-227).
+  50,000 stopped the server for 3 s at a time (JFSHD-227).
 - **Known remainders:** the present code breaks the rule in the places listed in
   [Performance §7](performance.md#7-what-limits-a-large-installation). They are fine at 10,000 links. Do not copy
   them, and take a place off that list when it is fixed.

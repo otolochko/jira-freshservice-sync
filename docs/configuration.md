@@ -793,7 +793,7 @@ Outside the operating window, `ScheduleDeferredError` causes the queue to postpo
 
 See [Scheduled Synchronization](polling.md) for automatic discovery, checkpoints, and linked-record sweeps. Initial activation picks up recent changes; historical backfill remains a separate migration action.
 
-`POST /api/integrations/:id/resync` explicitly scans existing links using the conflict policy to choose a source. It answers with `{ total, queued, alreadyQueued }` when one `RESYNC_LINK` job per link is queued in the `RESYNC` queue tier, without waiting for the jobs (after manual and discovery work, before linked-record sweeps). See [Sync Engine](sync-engine.md#16-operating-schedule--reconciliation).
+`POST /api/integrations/:id/resync` explicitly scans existing links using the conflict policy to choose a source. It answers with `{ total, queued, alreadyQueued }` when one `RESYNC_LINK` job per link is queued in the `RESYNC` queue tier (after manual and discovery work, before linked-record sweeps), without waiting for the jobs. See [Sync Engine](sync-engine.md#16-operating-schedule--reconciliation).
 
 `POST /api/integrations/:id/poll` (the **Poll now** button of a rule row) runs the rule's next discovery cycle now instead of after `pollingIntervalSeconds`. Unlike manual sync it does not bypass the operating window: outside it the request returns 409 with the next window, and so it does for a disabled rule, missing connections or one that cannot be read, a rate-limited site, the maintenance pause or a maintenance window that holds the rule. See [Scheduled Synchronization](polling.md#poll-now).
 
