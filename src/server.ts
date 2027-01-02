@@ -69,7 +69,7 @@ async function bootstrap() {
   fastify.setErrorHandler(safeErrorHandler);
   applySecurityHeaders(fastify);
   // The drain starts when the last connection is closed. One whose request was still running at the signal would stay open for
-  // 72 more seconds if the client keeps it, so its answer closes it.
+  // 72 more seconds if the client keeps it, so its answer closes it (a download that had begun has already sent its headers).
   let shuttingDown = false;
   fastify.addHook('onSend', async (_req, reply, payload) => {
     if (shuttingDown) reply.header('connection', 'close');
@@ -211,6 +211,7 @@ async function bootstrap() {
   const shutdown = async () => {
     if (shuttingDown) return;
     shuttingDown = true;
+    void queueWorker.stop(); // Not only in onClose, which waits for the last connection: the forced exit would cut a job claimed meanwhile.
     try {
       await fastify.close();
     } catch (err) {
